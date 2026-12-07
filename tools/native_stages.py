@@ -3,10 +3,105 @@
 import ctypes as ct
 import json
 import math
+import re
 from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+
+
+SOURCES = Path(__file__).resolve().parents[1] / "src"
+
+
+def _closing(text, start):
+    depth = 0
+    for i in range(start, len(text)):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        if depth == 0:
+            return i
+    raise ValueError("unbalanced kernel signature")
+
+
+def _buffers(params):
+    """Buffer slots and the slots a kernel may write, from its parameter list.
+
+    A device pointer without const may be written; atomics count as writes.
+    Slots follow parameter order unless a [[buffer(n)]] attribute names one.
+    """
+    slots, writes, depth, part = [], set(), 0, ""
+    parts = []
+    for ch in params:
+        depth += {"(": 1, ")": -1, "[": 1, "]": -1, "<": 1, ">": -1}.get(ch, 0)
+        if ch == "," and depth == 0:
+            parts.append(part)
+            part = ""
+        else:
+            part += ch
+    parts.append(part)
+    for raw in parts:
+        text = " ".join(raw.replace("\\", " ").split())
+        if not text.startswith("device "):
+            continue
+        explicit = re.search(r"\[\[\s*buffer\((\d+)\)", text)
+        slot = int(explicit.group(1)) if explicit else len(slots)
+        slots.append(slot)
+        if not text.startswith("device const "):
+            writes.add(slot)
+    return len(slots), frozenset(writes)
+
+
+def kernel_signatures(sources=SOURCES):
+    """Map kernel names to (buffer slot count, writable slots) from MSL sources."""
+    found, macros = {}, {}
+    for path in sorted(Path(sources).glob("*.metal")):
+        text = path.read_text()
+        for m in re.finditer(r"\bkernel\s+void\s+(\w+)\s*(?:<[^>]*>)?\s*\(", text):
+            sig = _buffers(text[m.end() : _closing(text, m.end() - 1)])
+            define = text.rfind("#define", 0, m.start())
+            head = re.match(r"#define\s+(\w+)\(\s*(\w+)", text[define:]) if define >= 0 else None
+            if head and head.group(2) == m.group(1):
+                macros[head.group(1)] = sig
+            else:
+                found.setdefault(m.group(1), sig)
+        for name, sig in macros.items():
+            for call in re.finditer(rf"^{name}\(\s*(\w+)", text, re.M):
+                found[call.group(1)] = sig
+    return found
+
+
+def lookup(signatures, kernel):
+    """Exact name, else the longest template base name the kernel extends."""
+    if kernel in signatures:
+        return signatures[kernel]
+    bases = [k for k in signatures if kernel.startswith(k + "_")]
+    return signatures[max(bases, key=len)] if bases else None
+
+
+def barrier_plan(ops, signatures):
+    """One flag per op: keep the dispatch barrier before it.
+
+    A barrier is kept before an op that touches a buffer written since the
+    last barrier, or writes a buffer read since then. Kernels whose signature
+    is unknown keep a barrier on both sides.
+    """
+    plan, written, read = [], set(), set()
+    for i, (kernel, buffers) in enumerate(ops):
+        sig = lookup(signatures, kernel)
+        if sig is None or sig[0] != len(buffers):
+            touched, writes, unknown = set(buffers), set(buffers), True
+        else:
+            touched = set(buffers)
+            writes = {b for slot, b in enumerate(buffers) if slot in sig[1]}
+            unknown = False
+        keep = i > 0 and (unknown or touched & written or writes & read)
+        if keep:
+            written, read = set(), set()
+        plan.append(bool(keep))
+        written |= writes
+        read |= touched
+        if unknown:
+            written, read = set(touched), set(touched)
+    return plan
 
 
 def tiles(n):
@@ -43,7 +138,14 @@ class Weights:
 
 
 class Device:
-    def __init__(self, host, lib):
+    def __init__(self, host, lib, barriers="hazards"):
+        """barriers: "hazards" keeps a dispatch barrier only before an op that
+        depends on an earlier one; "all" keeps one before every op."""
+        if barriers not in ("hazards", "all"):
+            raise ValueError(barriers)
+        self.barriers = barriers
+        self.graph = []
+        self.signatures = kernel_signatures()
         self.api = a = ct.CDLL(str(Path(host).resolve()))
         u = ct.c_uint32
         a.stage_open.argtypes = [ct.c_char_p]
@@ -94,11 +196,18 @@ class Device:
             width,
         ):
             raise RuntimeError(f"failed to encode {kernel}")
+        self.graph.append((kernel, tuple(buffers)))
 
     def flat(self, kernel, buffers, count, *params):
         self.op(kernel, buffers, params, ((count + 127) // 128, 1, 1), 128)
 
+    def plan(self, begin=0, end=None):
+        end = len(self.graph) if end is None else end
+        return barrier_plan(self.graph[begin:end], self.signatures)
+
     def run(self):
+        if self.barriers == "hazards":
+            return self.run_range(0, len(self.graph), self.plan())
         seconds = self.api.stage_run()
         if not math.isfinite(seconds) or seconds <= 0:
             raise RuntimeError("Metal dispatch failed")

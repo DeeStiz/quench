@@ -7,13 +7,54 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from native_stages import Device
+from native_stages import Device, barrier_plan, kernel_signatures
 
 
 class StageTest(unittest.TestCase):
     def setUp(self):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
+
+    def test_barrier_plan_follows_buffer_hazards(self):
+        sig = kernel_signatures()
+        self.assertEqual(sig["affine_staged_q4"], (7, frozenset({4})))
+        self.assertEqual(sig["delta_qk"], (1, frozenset({0})))
+        ops = [
+            ("hc_low", (1, 2)),  # reads 1, writes 2
+            ("hc_low", (1, 3)),  # independent of the first
+            ("hc_low", (2, 4)),  # reads 2: needs the first
+            ("hc_low", (5, 1)),  # writes 1, read before the last barrier
+            ("hc_low", (6, 7)),
+            ("no_such_kernel", (8,)),  # unknown: barrier before
+            ("hc_low", (9, 10)),
+            ("hc_low", (8, 11)),  # touches the unknown kernel's buffer
+        ]
+        self.assertEqual(
+            barrier_plan(ops, sig),
+            [False, False, True, False, False, True, False, True],
+        )
+        # Slot counts that disagree with the signature keep every barrier.
+        self.assertEqual(barrier_plan([("hc_low", (1,)), ("hc_low", (2,))], sig), [False, True])
+
+    def test_hazard_barriers_match_full_barriers(self):
+        d = self.d
+        rows = 3
+        logits = d.upload(np.zeros((rows, 256), np.uint16))
+        ids, ordinal, inverse = [d.alloc(rows * 8 * 4) for _ in range(3)]
+        prob, counts, base = d.alloc(rows * 8 * 2), d.alloc(1024), d.alloc(1024)
+        owner, used, runs = d.alloc(1024), d.alloc(4), d.alloc(1024)
+        src = d.upload(np.arange(rows * 2048, dtype=np.uint16).reshape(rows, 2048))
+        packed = d.alloc(256 * 2048 * 2)
+        d.flat("clear_counts", [counts], 256)
+        d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
+        d.op("expert_offsets", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+        d.op("pack_tokens", [src, ids, ordinal, base, packed, inverse], [], (rows * 8, 1, 1))
+        self.assertEqual(d.plan(), [False, True, True, True])
+        d.run_range(0, d.count())
+        expected = d.read(packed, (256, 2048), "uint16")
+        d.view(packed, (256, 2048), "uint16")[:] = 0
+        d.run()
+        np.testing.assert_array_equal(d.read(packed, (256, 2048), "uint16"), expected)
 
     def test_expert_ties_and_inverse_scatter(self):
         d = self.d
