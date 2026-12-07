@@ -406,6 +406,11 @@ inline uint fragment_column(uint lane) {
   return 4 * ((lane % 2) + 2 * ((lane / 8) % 2));
 }
 
+// LOAD 0 gathers keys and values where they are used. LOAD 1 also reads the
+// next tile's token indices and all of a tile's key fragments before the dot
+// products. LOAD 2 also reads the tile's value fragments before the softmax.
+// The arithmetic is the same in every variant.
+template <int LOAD>
 kernel void attention_selected(device const B *query, device const B *keys,
                                device const B *values,
                                device const uint *selected,
@@ -447,14 +452,38 @@ kernel void attention_selected(device const B *query, device const B *keys,
     c2[i] = 0;
     c3[i] = 0;
   }
-  for (uint first = 0; first < visible; first += 32) {
-    uint token[4];
+  auto tokens = [&](uint first, thread uint *token) {
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 4; i++) {
       uint ordinal = first + i * 8 + head, b = ordinal / 4;
       token[i] = b < kept ? 4 * selected[row * 512 + b] + ordinal % 4
                           : min(end - 1, 4 * complete + ordinal % 4);
     }
+  };
+  uint token[4];
+  if (LOAD)
+    tokens(0, token);
+  for (uint first = 0; first < visible; first += 32) {
+    if (!LOAD)
+      tokens(first, token);
+    vec<B, 8> kd[4][4], vd[2][4][2];
+    if (LOAD) {
+#pragma clang loop unroll(full)
+      for (uint d = 0; d < 4; d++)
+        for (uint r = 0; r < 4; r++)
+          kd[d][r] = *(device const vec<B, 8> *)(kbase + token[r] * 256 + d * 32);
+    }
+    if (LOAD > 1) {
+#pragma clang loop unroll(full)
+      for (uint block = 0; block < 2; block++)
+        for (uint t = 0; t < 4; t++)
+          for (uint r = 0; r < 2; r++)
+            vd[block][t][r] = *(device const vec<B, 8> *)(
+                vbase + token[2 * block + r] * 256 + t * 32);
+    }
+    uint upcoming[4];
+    if (LOAD)
+      tokens(first + 32, upcoming);
     for (uint i = 0; i < 16; i++)
       score[i] = 0;
 #pragma clang loop unroll(full)
@@ -464,7 +493,8 @@ kernel void attention_selected(device const B *query, device const B *keys,
         q[j] = j % 8 < 4 ? a[(j / 8) * 4 + j % 4] : B(0);
 #pragma clang loop unroll(full)
       for (uint r = 0; r < 4; r++) {
-        auto b = *(device const vec<B, 8> *)(kbase + token[r] * 256 + d);
+        auto b = LOAD ? kd[d / 32][r]
+                      : *(device const vec<B, 8> *)(kbase + token[r] * 256 + d);
         for (uint j = 0; j < 8; j++)
           k[(j / 4) * 16 + r * 4 + j % 4] = b[j];
       }
@@ -516,8 +546,10 @@ kernel void attention_selected(device const B *query, device const B *keys,
       for (uint t = 0; t < 4; t++) {
         for (uint r = 0; r < 2; r++) {
           auto data =
-              *(device const vec<B, 8> *)(vbase + token[2 * block + r] * 256 +
-                                          t * 32);
+              LOAD > 1 ? vd[block][t][r]
+                       : *(device const vec<B, 8> *)(vbase +
+                                                     token[2 * block + r] * 256 +
+                                                     t * 32);
           for (uint j = 0; j < 8; j++) {
             uint pos = (j / 4) * 8 + r * 4 + j % 4;
             v[pos] = v[16 + pos] = data[j];
@@ -533,6 +565,9 @@ kernel void attention_selected(device const B *query, device const B *keys,
           weighted.run(w, v, c3);
       }
     }
+    if (LOAD)
+      for (uint i = 0; i < 4; i++)
+        token[i] = upcoming[i];
   }
   uint base = ((row * 2 + kv) * 8 + head) * 258;
   for (uint j = 0; j < 8; j++) {
@@ -548,3 +583,10 @@ kernel void attention_selected(device const B *query, device const B *keys,
     partial[base + 257] = denom;
   }
 }
+#define SELECTED(LOAD, NAME)                                                   \
+  template [[host_name(NAME)]] kernel void attention_selected<LOAD>(            \
+      device const B *, device const B *, device const B *, device const uint *, \
+      device float *, PARAM, GROUP, LANE, uint);
+SELECTED(0, "attention_selected")
+SELECTED(1, "attention_selected_prefetch")
+SELECTED(2, "attention_selected_prefetch_values")

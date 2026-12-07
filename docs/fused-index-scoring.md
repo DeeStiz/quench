@@ -53,7 +53,7 @@ The full alternating gate passed all 20 cases at nominal thermal state on AC pow
 | Next tile's indices and all key fragments read before the dot products | 4.97, 4.86 | 5.32, 5.34 |
 | Also the tile's value fragments, before the softmax | 7.81, 7.79 | 8.04, 7.97 |
 
-Neither is faster. The second holds 16 more 16-byte vectors, 64 more registers, per lane and is much slower, consistent with register pressure; occupancy was not measured. The variants are saved on the `claude/attention-selected-loads` branch.
+Neither is faster. The second holds 16 more 16-byte vectors, 64 more registers, per lane and is much slower, consistent with register pressure; occupancy was not measured. Both variants are in [sparse.metal](../src/sparse.metal) as `attention_selected_prefetch` and `attention_selected_prefetch_values`; the graph does not use them.
 
 ## Evidence
 

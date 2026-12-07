@@ -37,24 +37,27 @@ class StageTest(unittest.TestCase):
         self.assertEqual(barrier_plan([("hc_low", (1,)), ("hc_low", (2,))], sig), [False, True])
 
     def test_hazard_barriers_match_full_barriers(self):
+        # Two independent elementwise ops share no barrier; the third reads
+        # the first one's output and keeps one. Each op is deterministic.
         d = self.d
-        rows = 3
-        logits = d.upload(np.zeros((rows, 256), np.uint16))
-        ids, ordinal, inverse = [d.alloc(rows * 8 * 4) for _ in range(3)]
-        prob, counts, base = d.alloc(rows * 8 * 2), d.alloc(1024), d.alloc(1024)
-        owner, used, runs = d.alloc(1024), d.alloc(4), d.alloc(1024)
-        src = d.upload(np.arange(rows * 2048, dtype=np.uint16).reshape(rows, 2048))
-        packed = d.alloc(256 * 2048 * 2)
-        d.flat("clear_counts", [counts], 256)
-        d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
-        d.op("expert_offsets", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
-        d.op("pack_tokens", [src, ids, ordinal, base, packed, inverse], [], (rows * 8, 1, 1))
-        self.assertEqual(d.plan(), [False, True, True, True])
+        n = 1 << 16
+        rng = np.random.default_rng(3)
+        bits = lambda: (rng.standard_normal(n, dtype=np.float32).view(np.uint32) >> 16).astype(np.uint16)
+        x1, x2 = d.upload(bits()), d.upload(bits())
+        y1, y2, z = d.alloc(n * 2), d.alloc(n * 2), d.alloc(n * 2)
+        d.flat("hc_low", [x1, y1], n, n)
+        d.flat("hc_low", [x2, y2], n, n)
+        d.flat("hc_low", [y1, z], n, n)
+        self.assertEqual(d.plan(), [False, False, True])
+        outputs = lambda: [d.read(b, (n,), "uint16") for b in (y1, y2, z)]
         d.run_range(0, d.count())
-        expected = d.read(packed, (256, 2048), "uint16")
-        d.view(packed, (256, 2048), "uint16")[:] = 0
+        expected = outputs()
+        self.assertTrue(all(np.any(e) for e in expected))
+        for b in (y1, y2, z):
+            d.view(b, (n,), "uint16")[:] = 0
         d.run()
-        np.testing.assert_array_equal(d.read(packed, (256, 2048), "uint16"), expected)
+        for actual, e in zip(outputs(), expected):
+            np.testing.assert_array_equal(actual, e)
 
     def test_expert_ties_and_inverse_scatter(self):
         d = self.d
