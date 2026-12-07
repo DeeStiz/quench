@@ -75,6 +75,76 @@ class TimingTest(unittest.TestCase):
             measure_tool.measure(1, "local-test", {})
         opened.assert_not_called()
 
+    def test_archive_keeps_success_and_interrupted_server_runs(self):
+        from contextlib import redirect_stdout
+        from tempfile import TemporaryDirectory
+
+        import benchmark_history
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            request = root / "request.json"
+            request.write_text("{}")
+            key = root / "key"
+            key.write_text("test")
+            archive = root / "runs"
+            args = [
+                "measure_tool",
+                str(request),
+                "--port",
+                "1",
+                "--key-file",
+                str(key),
+                "--archive",
+                str(archive),
+                "--backend",
+                "native",
+                "--revision",
+                "test-revision",
+                "--checkpoint",
+                "test-model",
+            ]
+
+            def record(cached):
+                return {
+                    "input_sha256": measure_tool.REQUEST_SHA256,
+                    "ttft_s": 2.0,
+                    "call": {
+                        "name": "lookup_inventory",
+                        "arguments": '{"station":"Cedar"}',
+                    },
+                    "usage": {"prompt_tokens_details": {"cached_tokens": cached}},
+                }
+
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()):
+                with patch.object(
+                    measure_tool, "measure", side_effect=[record(0), record(4)]
+                ):
+                    measure_tool.main()
+                with (
+                    patch.object(
+                        measure_tool,
+                        "measure",
+                        side_effect=[record(0), ValueError("interrupted")],
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    measure_tool.main()
+            folders = list(archive.iterdir())
+            self.assertEqual(len(folders), 2)
+            states = {
+                json.loads((path / "outcome.json").read_bytes())["status"]: path
+                for path in folders
+            }
+            self.assertEqual(
+                len((states["incomplete"] / "client.jsonl").read_text().splitlines()), 1
+            )
+            data = list(benchmark_history.rows(archive, True))
+            self.assertEqual(len(data), 2)
+            for row in data:
+                self.assertIn("test-revision", row)
+                self.assertEqual(row[2:4], ["server", "native"])
+
 
 if __name__ == "__main__":
     unittest.main()

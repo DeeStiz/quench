@@ -4,7 +4,9 @@ import argparse
 import hashlib
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import mkdtemp
 from urllib.request import Request, urlopen
 
 REQUEST_SHA256 = "9e69b52150ecda829cb621cea71c593592400634e3ecdf50cf20922d0c8e4ae0"
@@ -71,19 +73,68 @@ def measure(port, key, body):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("request", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--archive", type=Path, help="reserve a dated run directory")
+    parser.add_argument("--backend", choices=("omlx", "native"), default="omlx")
+    parser.add_argument("--revision", help="exact serving engine revision")
+    parser.add_argument("--checkpoint", help="served checkpoint identifier")
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
     body = json.loads(args.request.read_bytes())
     key = args.key_file.read_text().strip()
-    with args.output.open("x") as f:
-        for mode in ("cold", "warm"):
-            result = measure(args.port, key, body)
-            cached = result["usage"]["prompt_tokens_details"]["cached_tokens"]
-            if (mode == "cold" and cached != 0) or (mode == "warm" and cached <= 0):
-                raise ValueError(f"unexpected prefix cache state for {mode}: {cached}")
-            print(json.dumps({"mode": mode, **result}), file=f, flush=True)
+    if (args.archive is None) == (args.output is None):
+        parser.error("provide exactly one output file or --archive")
+    if args.archive is not None:
+        if not args.revision or not args.checkpoint:
+            parser.error("--archive requires --revision and --checkpoint")
+        now = datetime.now(UTC)
+        args.archive.mkdir(parents=True, exist_ok=True)
+        folder = Path(
+            mkdtemp(dir=args.archive, prefix=f"{now:%Y%m%dT%H%M%SZ}-{args.backend}-")
+        )
+        print(folder, flush=True)
+        (folder / "run.json").write_text(
+            json.dumps(
+                {
+                    "started_utc": now.isoformat(),
+                    "kind": "server",
+                    "backend": args.backend,
+                    "engine_revision": args.revision,
+                    "checkpoint": args.checkpoint,
+                    "request_sha256": REQUEST_SHA256,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        args.output = folder / "client.jsonl"
+    else:
+        folder = None
+    completed = False
+    try:
+        with args.output.open("x") as f:
+            for mode in ("cold", "warm"):
+                result = measure(args.port, key, body)
+                cached = result["usage"]["prompt_tokens_details"]["cached_tokens"]
+                if (mode == "cold" and cached != 0) or (mode == "warm" and cached <= 0):
+                    raise ValueError(
+                        f"unexpected prefix cache state for {mode}: {cached}"
+                    )
+                print(json.dumps({"mode": mode, **result}), file=f, flush=True)
+        completed = True
+    finally:
+        if folder is not None:
+            (folder / "outcome.json").write_text(
+                json.dumps(
+                    {
+                        "finished_utc": datetime.now(UTC).isoformat(),
+                        "status": "finished" if completed else "incomplete",
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
 
 
 if __name__ == "__main__":
