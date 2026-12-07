@@ -1,6 +1,8 @@
 # DeltaNet parity and sparse-attention timings
 
-**Hold before Step 3.** Seven of 20 stage/offset cases passed the frozen oQ4 numerical gate, up from one in the [first full run](four-stage-gate.md). All four DeltaNet cases now reproduce every output and outgoing cache byte. Sparse attention passes two cases. The routed MoE still fails all four, the attention hyper-connection passes one, and the MLP hyper-connection fails all four. Both Step 2 routes require all four stages to pass. [Decision criteria](benchmarks.md#kernel-gate)
+The [subsequent full gate](step2-parity.md) records the current decision.
+
+**Earlier decision.** Seven of 20 stage/offset cases passed the frozen oQ4 numerical gate, up from one in the [first full run](four-stage-gate.md). All four DeltaNet cases now reproduce every output and outgoing cache byte. Sparse attention passes two cases. The routed MoE still fails all four, the attention hyper-connection passes one, and the MLP hyper-connection fails all four. Both Step 2 routes require all four stages to pass. [Decision criteria](benchmarks.md#kernel-gate)
 
 ## First DeltaNet divergence
 

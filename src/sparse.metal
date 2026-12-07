@@ -14,23 +14,31 @@ typedef bfloat B;
 // coordinates use the same position on all three mRoPE axes.
 kernel void normalize_rope(device const B *x, device const B *weight,
                            device const int *positions, device B *out, PARAM,
-                           GROUP, LANE) {
+                           GROUP, LANE,
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[2];
   uint d = p[0], heads = p[1], stride = p[2], step = p[3], row = g.y, h = g.x;
   uint base = row * stride + h * step;
   float sq = 0;
-  for (uint j = lane; j < d; j += 32) {
+  for (uint j = 4 * tid; j < 4 * tid + 4; j++) {
     float v = x[base + j];
     sq = fma(v, v, sq);
   }
-  float inv = rsqrt(simd_sum(sq) / float(d) + 1e-6f);
-  for (uint j = lane; j < d; j += 32) {
+  sq = simd_sum(sq);
+  if (!lane)
+    partial[sg] = sq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = precise::rsqrt(
+      (partial[0] + (d == 256 ? partial[1] : 0.f)) / float(d) + 1e-6f);
+  for (uint j = 4 * tid; j < 4 * tid + 4; j++) {
     float v = B(float(x[base + j]) * inv * (1.f + float(weight[j])));
     if (j < 64) {
       uint peer = j ^ 32u, frequency = j % 32;
       float u = B(float(x[base + peer]) * inv * (1.f + float(weight[peer])));
       float angle = float(positions[row]) *
                     (1.f / precise::pow(10000000.f, float(frequency) / 32.f));
-      v = v * cos(angle) + (j < 32 ? -u : u) * sin(angle);
+      v = fma(v, fast::cos(angle), (j < 32 ? -u : u) * fast::sin(angle));
     }
     out[(row * heads + h) * d + j] = B(v);
   }
@@ -206,17 +214,18 @@ kernel void attention_gate(device const float *partial, device const B *qgate,
                            device B *out, PARAM, GLOBAL) {
   if (i >= p[0] * 4096)
     return;
-  uint head = i / 256, d = i % 256, base = head * 8 * 258;
+  uint head = i / 256, d = i % 256, base = head * p[1] * 258;
   float peak = -INFINITY, z = 0, v = 0;
-  for (uint s = 0; s < 8; s++)
+  for (uint s = 0; s < p[1]; s++)
     peak = max(peak, partial[base + s * 258 + 256]);
-  for (uint s = 0; s < 8; s++) {
+  for (uint s = 0; s < p[1]; s++) {
     float w = exp(partial[base + s * 258 + 256] - peak);
     z += partial[base + s * 258 + 257] * w;
     v += partial[base + s * 258 + d] * w;
   }
   B gate = qgate[head * 512 + 256 + d];
-  out[i] = B(float(B(v / z)) * float(gate_probability(gate)));
+  out[i] = B(float(B(p[1] == 1 ? v * (1.f / z) : v / z)) *
+             float(gate_probability(gate)));
 }
 
 // Pack four queries from the same KV head for a 32-row tensor tile.
@@ -236,10 +245,12 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
                                  GROUP, LANE,
                                  uint tid [[thread_index_in_threadgroup]],
                                  uint sg [[simdgroup_index_in_threadgroup]]) {
-  uint total = p[0] + p[1], row0 = g.y * 4, kv = g.x, split = g.z;
+  uint total = p[0] + p[1], row0 = g.y * 4, kv = g.x;
   uint limit = min(total, p[0] + row0 + 4);
-  threadgroup B bank[32 * 256], high[32 * 32], low[32 * 32];
-  threadgroup float logits[32 * 32], maxima[32], sums[32], scale[32];
+  threadgroup B bank[32 * 256];
+  threadgroup float probability[32 * 32];
+  threadgroup float logits[32 * 32], other[32 * 32], maxima[32], sums[32],
+      scale[32];
 
   using shape = dextents<int, 2>;
   tensor<device B, shape, tensor_inline> query(
@@ -249,17 +260,18 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
       value_cache(values + kv * total * 256, shape(256, total));
   tensor<threadgroup B, shape, tensor_inline> key_bank(bank, shape(256, 32)),
       value_bank(bank, shape(256, 32));
-  tensor<threadgroup B, shape, tensor_inline> upper(high, shape(32, 32)),
-      lower(low, shape(32, 32));
-  tensor<threadgroup float, shape, tensor_inline> dots(logits, shape(32, 32));
-  constexpr auto qspec = matmul2d_descriptor(32, 32, 256, false, true);
+  tensor<threadgroup float, shape, tensor_inline> probs(probability,
+                                                        shape(32, 32));
+  tensor<threadgroup float, shape, tensor_inline> dots(logits, shape(32, 32)),
+      second(other, shape(32, 32));
+  constexpr auto qspec = matmul2d_descriptor(32, 32, 128, false, true);
   constexpr auto vspec =
-      matmul2d_descriptor(32, 256, 32, false, false, false,
+      matmul2d_descriptor(32, 256, 32, false, false, true,
                           matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qspec, execution_simdgroups<4>> qk;
   matmul2d<vspec, execution_simdgroups<4>> pv;
   auto acc =
-      pv.get_destination_cooperative_tensor<decltype(upper),
+      pv.get_destination_cooperative_tensor<decltype(probs),
                                             decltype(value_bank), float>();
 #pragma clang loop unroll(full)
   for (uint i = 0; i < acc.get_capacity(); i++)
@@ -270,11 +282,14 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
     sums[tid] = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint first = split * 32; first < limit; first += 8 * 32) {
+  for (uint first = 0; first < limit; first += 32) {
     bool full = first + 32 <= total;
     if (full) {
       auto slice = key_cache.slice(0, first);
-      qk.run(query, slice, dots);
+      auto q0 = query.slice(0, 0), q1 = query.slice(128, 0);
+      auto k1 = key_cache.slice(128, first);
+      qk.run(q0, slice, dots);
+      qk.run(q1, k1, second);
     } else {
       for (uint i = tid; i < 32 * 64; i += 128) {
         uint t = first + i / 64;
@@ -285,21 +300,27 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
                 : bfloat4(0);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      qk.run(query, key_bank, dots);
+      auto q0 = query.slice(0, 0), q1 = query.slice(128, 0);
+      auto k0 = key_bank.slice(0, 0), k1 = key_bank.slice(128, 0);
+      qk.run(q0, k0, dots);
+      qk.run(q1, k1, second);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint h = sg; h < 32; h += 4) {
       bool valid = first + lane < limit && first + lane <= p[0] + row0 + h / 8;
-      float score = valid ? logits[h * 32 + lane] * (1.f / 16.f) : -INFINITY;
+      float score = valid ? (logits[h * 32 + lane] + other[h * 32 + lane]) *
+                                (1.44269504089f / 16.f)
+                          : -INFINITY;
       float peak = max(maxima[h], simd_max(score));
-      float prev = isinf(peak) ? 1.f : exp(maxima[h] - peak),
-            w = valid ? exp(score - peak) : 0.f;
-      B top = B(w);
-      high[h * 32 + lane] = top;
-      low[h * 32 + lane] = B(w - float(top));
-      float sum = simd_sum(w);
+      float prev = isinf(peak) ? 1.f : fast::exp2(maxima[h] - peak),
+            w = valid ? fast::exp2(score - peak) : 0.f;
+      probability[h * 32 + lane] = w;
+      float sub = w;
+      for (ushort step = 1; step < 16; step *= 2)
+        sub += simd_shuffle_xor(sub, step);
+      float right = simd_shuffle(sub, 16);
       if (!lane) {
-        sums[h] = sums[h] * prev + sum;
+        sums[h] = (sums[h] * prev + sub) + right;
         maxima[h] = peak;
         scale[h] = prev;
       }
@@ -320,11 +341,10 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
         acc[j] *= scale[acc.get_multidimensional_index(j)[1]];
     if (full) {
       auto slice = value_cache.slice(0, first);
-      pv.run(upper, slice, acc);
-      pv.run(lower, slice, acc);
+      pv.run(probs, slice, acc);
+
     } else {
-      pv.run(upper, value_bank, acc);
-      pv.run(lower, value_bank, acc);
+      pv.run(probs, value_bank, acc);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -334,7 +354,7 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
       auto pos = acc.get_multidimensional_index(j);
       uint head = pos[1], d = pos[0], row = row0 + head / 8;
       if (row < p[1]) {
-        uint base = (((row * 2 + kv) * 8 + head % 8) * 8 + split) * 258;
+        uint base = ((row * 2 + kv) * 8 + head % 8) * 258;
         partial[base + d] = acc[j];
         if (!d) {
           partial[base + 256] = maxima[head];
@@ -343,60 +363,151 @@ kernel void attention_dense_tile(device B *packed, device B *keys,
       }
     }
 }
-// Each selected block owns four adjacent KV tokens. Update the online softmax
-// once per block, loading two contiguous BF16 vectors per lane and token.
-kernel void attention_blocks(device const B *q, device const B *k,
-                             device const B *v, device const uint *selected,
-                             device float *partial, PARAM, GROUP, LANE) {
-  uint row = g.y, head = g.x, split = g.z, total = p[0] + p[1],
-       end = p[0] + row + 1;
-  uint full = end / 4, kept = min(full, 512u),
-       blocks = kept + uint(end % 4 != 0);
-  uint qbase = (row * 16 + head) * 256 + lane * 8;
-  float4 lo = float4(*(device const bfloat4 *)(q + qbase)) * .0625f;
-  float4 hi = float4(*(device const bfloat4 *)(q + qbase + 4)) * .0625f;
-  float4 a = 0, b = 0;
-  float peak = -INFINITY, sum = 0;
-  for (uint block = split; block < blocks; block += 8) {
-    uint physical = block == kept
-                        ? full
-                        : (full <= 512 ? block : selected[row * 512 + block]);
-    uint count = block == kept ? end % 4 : 4;
-    uint base = ((head / 8) * total + physical * 4) * 256 + lane * 8;
-    float4 scores = -INFINITY;
+// Coordinates of one lane's four adjacent values in a Metal 16x16 fragment.
+inline uint fragment_row(uint lane) { return (lane / 16) * 4 + (lane / 2) % 4; }
+inline uint fragment_column(uint lane) {
+  return 4 * ((lane % 2) + 2 * ((lane / 8) % 2));
+}
+
+kernel void attention_selected(device const B *query, device const B *keys,
+                               device const B *values,
+                               device const uint *selected,
+                               device float *partial, PARAM, GROUP, LANE,
+                               uint half_dim
+                               [[simdgroup_index_in_threadgroup]]) {
+  // Two SIMD groups share the dot product and each writes 128 output channels.
+  // Eight heads share the gathered keys. A lane supplies four keys in each
+  // sixteen-key fragment. Keep the key and value fragments in registers.
+  constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
+  constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
+  constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
+  matmul2d<qt, execution_simdgroup> dots;
+  matmul2d<vt, execution_simdgroup> weighted;
+  auto q = dots.get_left_input_cooperative_tensor<B, B, float>();
+  auto k = dots.get_right_input_cooperative_tensor<B, B, float>();
+  auto w = weighted.get_left_input_cooperative_tensor<half, B, float>();
+  auto v = weighted.get_right_input_cooperative_tensor<half, B, float>();
+  auto score = dots.get_destination_cooperative_tensor<decltype(q), decltype(k),
+                                                       float>();
+  using Acc = decltype(weighted.get_destination_cooperative_tensor<
+                       decltype(w), decltype(v), float>());
+  Acc c0, c1, c2, c3;
+  uint head = fragment_row(lane), col = fragment_column(lane), row = g.y,
+       kv = g.x;
+  uint end = p[0] + row + 1, complete = end / 4, kept = min(complete, 512u),
+       total = p[0] + p[1];
+  uint visible = 4 * kept + end % 4;
+  device const B *qbase =
+      query + ((row * 2 + kv) * 8 + head) * 256 + half_dim * 128 + 2 * col;
+  device const B *kbase = keys + kv * total * 256 + half_dim * 128 + 2 * col;
+  device const B *vbase = values + kv * total * 256 + half_dim * 128 + 2 * col;
+  threadgroup float exchange[2][32][8];
+  float largest = -INFINITY, denom = 0;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; i++) {
+    c0[i] = 0;
+    c1[i] = 0;
+    c2[i] = 0;
+    c3[i] = 0;
+  }
+  for (uint first = 0; first < visible; first += 32) {
+    uint token[4];
+#pragma clang loop unroll(full)
     for (uint i = 0; i < 4; i++) {
-      if (i < count) {
-        uint pos = base + i * 256;
-        auto k0 = float4(*(device const bfloat4 *)(k + pos));
-        auto k1 = float4(*(device const bfloat4 *)(k + pos + 4));
-        scores[i] = simd_sum(dot(lo, k0) + dot(hi, k1));
+      uint ordinal = first + i * 8 + head, b = ordinal / 4;
+      token[i] = b < kept ? 4 * selected[row * 512 + b] + ordinal % 4
+                          : min(end - 1, 4 * complete + ordinal % 4);
+    }
+    for (uint i = 0; i < 16; i++)
+      score[i] = 0;
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < 128; d += 32) {
+      auto a = *(device const vec<B, 8> *)(qbase + d);
+      for (uint j = 0; j < 16; j++)
+        q[j] = j % 8 < 4 ? a[(j / 8) * 4 + j % 4] : B(0);
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 4; r++) {
+        auto b = *(device const vec<B, 8> *)(kbase + token[r] * 256 + d);
+        for (uint j = 0; j < 8; j++)
+          k[(j / 4) * 16 + r * 4 + j % 4] = b[j];
+      }
+      dots.run(q, k, score);
+    }
+    float prob[8], tile_peak = -INFINITY;
+    for (uint j = 0; j < 8; j++)
+      exchange[half_dim][lane][j] = score[(j / 4) * 8 + j % 4];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0; j < 8; j++) {
+      float logit =
+          (score[(j / 4) * 8 + j % 4] + exchange[1 - half_dim][lane][j]) *
+          (1.44269504089f / 16.f);
+      prob[j] =
+          first + (j / 4) * 16 + col + j % 4 < visible ? logit : -INFINITY;
+      tile_peak = max(tile_peak, prob[j]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 1));
+    tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 8));
+    float next = max(largest, tile_peak), adjust = fast::exp2(largest - next),
+          mass = 0;
+    for (uint j = 0; j < 8; j++) {
+      prob[j] = fast::exp2(prob[j] - next);
+      mass += prob[j];
+    }
+    mass += simd_shuffle_xor(mass, 1);
+    mass += simd_shuffle_xor(mass, 8);
+    denom = fma(denom, adjust, mass);
+    largest = next;
+    if (simd_any(adjust != 1.f)) {
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16; j++) {
+        c0[j] *= adjust;
+        c1[j] *= adjust;
+        c2[j] *= adjust;
+        c3[j] *= adjust;
       }
     }
-    float top =
-        max(peak, max(max(scores.x, scores.y), max(scores.z, scores.w)));
-    float rescale = exp(peak - top);
-    float4 weights = exp(scores - top);
-    a *= rescale;
-    b *= rescale;
-    for (uint i = 0; i < 4; i++)
-      if (i < count) {
-        uint pos = base + i * 256;
-        a = fma(float4(*(device const bfloat4 *)(v + pos)), float4(weights[i]),
-                a);
-        b = fma(float4(*(device const bfloat4 *)(v + pos + 4)),
-                float4(weights[i]), b);
+#pragma clang loop unroll(full)
+    for (uint block = 0; block < 2; block++) {
+      for (uint j = 0; j < 4; j++) {
+        float value = prob[block * 4 + j];
+        w[j] = half(value);
+        w[8 + j] = half(value - float(w[j]));
+        w[4 + j] = w[12 + j] = half(0);
       }
-    sum = sum * rescale + dot(weights, float4(1));
-    peak = top;
+#pragma clang loop unroll(full)
+      for (uint t = 0; t < 4; t++) {
+        for (uint r = 0; r < 2; r++) {
+          auto data =
+              *(device const vec<B, 8> *)(vbase + token[2 * block + r] * 256 +
+                                          t * 32);
+          for (uint j = 0; j < 8; j++) {
+            uint pos = (j / 4) * 8 + r * 4 + j % 4;
+            v[pos] = v[16 + pos] = data[j];
+          }
+        }
+        if (t == 0)
+          weighted.run(w, v, c0);
+        else if (t == 1)
+          weighted.run(w, v, c1);
+        else if (t == 2)
+          weighted.run(w, v, c2);
+        else
+          weighted.run(w, v, c3);
+      }
+    }
   }
-  uint base = ((row * 16 + head) * 8 + split) * 258;
-  // Partial records have a 258-float stride, so use scalar stores.
-  for (uint i = 0; i < 4; i++) {
-    partial[base + lane * 8 + i] = a[i];
-    partial[base + lane * 8 + 4 + i] = b[i];
+  uint base = ((row * 2 + kv) * 8 + head) * 258;
+  for (uint j = 0; j < 8; j++) {
+    uint slot = (j / 4) * 8 + j % 4;
+    uint out = base + half_dim * 128 + 2 * col + j;
+    partial[out] = c0[slot];
+    partial[out + 32] = c1[slot];
+    partial[out + 64] = c2[slot];
+    partial[out + 96] = c3[slot];
   }
-  if (!lane) {
-    partial[base + 256] = peak;
-    partial[base + 257] = sum;
+  if (!half_dim && !col) {
+    partial[base + 256] = 0;
+    partial[base + 257] = denom;
   }
 }

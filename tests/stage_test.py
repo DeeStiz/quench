@@ -29,7 +29,7 @@ class StageTest(unittest.TestCase):
         src = d.upload(src_bits)
         packed = d.alloc(256 * 2048 * 2)
         d.flat("clear_counts", [counts], 256)
-        d.op("route", [logits, ids, prob, ordinal, counts], [], (rows, 1, 1))
+        d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
         d.op("expert_offsets", [counts, base, owner, used], [], (1, 1, 1), 1)
         d.op(
             "pack_tokens",
@@ -41,7 +41,7 @@ class StageTest(unittest.TestCase):
             d.run()
             chosen = d.read(ids, (rows, 8), "uint32")
             np.testing.assert_array_equal(
-                chosen, np.tile(np.arange(248, 256), (rows, 1))
+                chosen, np.tile(np.arange(255, 247, -1), (rows, 1))
             )
             mapping = d.read(inverse, (rows, 8), "uint32")
             self.assertEqual(np.unique(mapping).size, 24)
@@ -142,17 +142,18 @@ class StageTest(unittest.TestCase):
             by_head = np.stack([values, values + 32])
             bits = (by_head.view(np.uint32) >> 16).astype(np.uint16)
             v = d.upload(np.repeat(bits[:, :, None], 256, axis=-1))
-            partial = d.alloc(rows * 16 * 8 * 258 * 4)
+            partial = d.alloc(rows * 16 * 258 * 4)
             chosen = np.zeros((rows, 512), np.uint32)
             if past:
                 for i in range(rows):
                     full = (past + i + 1) // 4
                     chosen[i] = np.arange(full - 512, full)
                 d.op(
-                    "attention_blocks",
+                    "attention_selected",
                     [q, k, v, d.upload(chosen), partial],
                     [past, rows],
-                    (16, rows, 8),
+                    (2, rows, 1),
+                    64,
                 )
             else:
                 groups = (rows + 3) // 4
@@ -162,13 +163,13 @@ class StageTest(unittest.TestCase):
                     "attention_dense_tile",
                     [packed, k, v, partial],
                     [past, rows],
-                    (2, groups, 8),
+                    (2, groups, 1),
                     128,
                 )
             d.run()
-            parts = d.read(partial, (rows, 16, 8, 258), "float32")
-            numerator = parts[:, :, :, 0].sum(axis=2)
-            denominator = parts[:, :, :, 257].sum(axis=2)
+            parts = d.read(partial, (rows, 16, 258), "float32")
+            numerator = parts[:, :, 0]
+            denominator = parts[:, :, 257]
             for i in range(rows):
                 end = past + i + 1
                 first = max(0, (end // 4 - 512) * 4)

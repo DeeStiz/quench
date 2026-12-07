@@ -12,8 +12,8 @@ inline float rounded_bf(float value) {
   uint bits = as_type<uint>(value);
   return as_type<float>((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
 }
-inline float sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
-inline float silu(float x) { return x * sigmoid(x); }
+#include "bf16_gate.h"
+inline float logistic(float x) { return 1.f / (1.f + exp(-x)); }
 
 // Materialize affine groups as part of the timed graph. Each thread expands one
 // packed word. The source checkpoint stores the low-order code first.
@@ -89,37 +89,46 @@ kernel void residual_write(device const B *x, device const B *branch,
                                     float(gate[row * 4 + stream])));
 }
 kernel void hc_norm(device const B *x, device const B *weight, device B *y,
-                    GROUP, LANE) {
+                    GROUP, LANE, uint tid [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
   uint base = g.x * 2048;
   float sum = 0;
-  for (uint j = lane; j < 2048; j += 32) {
+  for (uint j = tid; j < 2048; j += 256) {
     float v = x[base + j];
     sum = fma(v, v, sum);
   }
-  float inv = rsqrt(simd_sum(sum) / 2048.f + 1e-6f);
-  for (uint j = lane; j < 2048; j += 32)
+  sum = simd_sum(sum);
+  if (!lane)
+    partial[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  sum = 0;
+  for (uint j = 0; j < 8; j++)
+    sum += partial[j];
+  float inv = precise::rsqrt(sum / 2048.f + 1e-6f);
+  for (uint j = tid; j < 2048; j += 256)
     y[base + j] =
         B(float(x[base + j]) * inv * (1.f + float(weight[(base + j) % 8192])));
 }
 kernel void hc_low(device const B *x, device B *y, PARAM, GLOBAL) {
   if (i < p[0])
-    y[i] = B(silu(float(x[i]) * .25f));
+    y[i] = (x[i] * B(.25f)) * gate_probability(x[i] * B(.25f));
 }
 kernel void hc_combine(device const B *mix, device const B *norm, device B *y,
                        PARAM, GLOBAL) {
   if (i >= p[0] * 2048)
     return;
   uint base = i / 2048 * 8192 + i % 2048;
-  float sum = 0;
+  B sum = B(0);
   for (uint s = 0; s < 4; s++) {
     uint idx = base + s * 2048;
-    sum += float(B(float(B(sigmoid(float(mix[idx])))) * float(norm[idx])));
+    sum = B(sum + B(B(logistic(float(mix[idx]))) * norm[idx]));
   }
   y[i] = B(sum * .25f);
 }
 kernel void hc_injection(device const B *x, device B *y, PARAM, GLOBAL) {
   if (i < p[0])
-    y[i] = B(2.f * sigmoid(float(x[i]) * .25f));
+    y[i] = B(2.f * logistic(float(x[i]) * .25f));
 }
 
 kernel void clear_counts(device atomic_uint *count, GLOBAL) {
@@ -129,8 +138,8 @@ kernel void clear_counts(device atomic_uint *count, GLOBAL) {
 // Softmax, top eight and within-expert offsets. Stable higher index breaks
 // exact ties.
 kernel void route(device const B *logits, device uint *ids, device B *weights,
-                  device uint *ordinal, device atomic_uint *counts, GROUP,
-                  LANE) {
+                  device uint *ordinal, device atomic_uint *counts, PARAM,
+                  GROUP, LANE) {
   uint row = g.x;
   float v[8], mx = -INFINITY, sum = 0;
   uint selected[8];
@@ -164,10 +173,15 @@ kernel void route(device const B *logits, device uint *ids, device B *weights,
     prob[7 - r] = winning;
     total += winning;
   }
+  B rounded_total = B(0);
+  for (uint j = 0; j < 8; j++)
+    rounded_total += B(prob[j]);
   if (lane < 8) {
-    uint pos = row * 8 + lane, expert = selected[lane];
+    uint pos = row * 8 + lane, slot = p[0] <= 8 ? 7 - lane : lane,
+         expert = selected[slot];
     ids[pos] = expert;
-    weights[pos] = B(prob[lane] / float(B(total)));
+    weights[pos] = (p[0] <= 8 ? B(prob[slot] * (1.f / total))
+                              : B(prob[slot] / float(rounded_total)));
     ordinal[pos] =
         atomic_fetch_add_explicit(counts + expert, 1u, memory_order_relaxed);
   }
@@ -198,7 +212,7 @@ kernel void pack_tokens(device const B *x, device const uint *ids,
 kernel void swiglu(device const B *gate, device const B *up, device B *y, PARAM,
                    GLOBAL) {
   if (i < p[0])
-    y[i] = B(float(B(silu(float(gate[i])))) * float(up[i]));
+    y[i] = B(gate[i] * gate_probability(gate[i])) * up[i];
 }
 kernel void moe_scatter(device const B *expert, device const uint *inverse,
                         device const B *weights, device const B *shared,
@@ -210,10 +224,10 @@ kernel void moe_scatter(device const B *expert, device const uint *inverse,
   float sum = 0;
   for (uint r = 0; r < 8; r++) {
     uint tag = row * 8 + r;
-    sum +=
-        float(B(float(expert[inverse[tag] * 2048 + d]) * float(weights[tag])));
+    float value = float(expert[inverse[tag] * 2048 + d]) * float(weights[tag]);
+    sum = p[0] <= 8 ? float(B(B(sum) + B(value))) : sum + value;
   }
-  B sh = B(float(shared[i]) * float(B(sigmoid(float(shared_gate[row])))));
+  B sh = B(float(shared[i]) * float(gate_probability(shared_gate[row])));
   y[i] = B(float(B(sum)) + float(sh));
 }
 kernel void affine_vector(device const B *x, device const uint *code,
@@ -274,4 +288,45 @@ kernel void affine_short_batch(device const B *x, device const uint *codes,
     if (!part)
       out[(first_row + r) * n + col] = B(y);
   }
+}
+
+// Small-window HC keeps each projection in float through the nonlinear gate.
+kernel void hc_window_linear(device const B *x, device const uint *codes,
+                             device const B *scales, device const B *biases,
+                             device float *out, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], size = p[3], per = 32 / bits;
+  float sum = 0;
+  for (uint i = lane; i < k / per; i += 32) {
+    uint base = g.x * k + i * per, word = codes[base / per];
+    float scale = scales[base / size], bias = biases[base / size];
+    for (uint j = 0; j < per; j++) {
+      sum = fma(float(x[g.y * k + i * per + j]),
+                fma(float(word & ((1u << bits) - 1)), scale, bias), sum);
+      word >>= bits;
+    }
+  }
+  sum = simd_sum(sum);
+  if (!lane)
+    out[g.y * n + g.x] = sum;
+}
+kernel void hc_window_low(device const float *x, device B *out, PARAM, GLOBAL) {
+  if (i < p[0]) {
+    float z = x[i] * .25f;
+    out[i] = B(z * logistic(z));
+  }
+}
+kernel void hc_window_mix(device const float *x, device const B *norm,
+                          device B *out, PARAM, GLOBAL) {
+  if (i >= p[0] * 2048)
+    return;
+  uint first = (i / 2048) * 8192 + i % 2048;
+  float prod[4];
+  for (uint j = 0; j < 4; j++)
+    prod[j] = logistic(x[first + j * 2048]) * float(norm[first + j * 2048]);
+  out[i] = B(((prod[0] + prod[1]) + (prod[2] + prod[3])) * .25f);
+}
+kernel void hc_window_inject(device const float *x, device B *out, PARAM,
+                             GLOBAL) {
+  if (i < p[0])
+    out[i] = B(2.f * logistic(x[i] * .25f));
 }

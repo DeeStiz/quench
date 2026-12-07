@@ -133,6 +133,13 @@ def reference(model, index, name, fields):
     return time.perf_counter() - start, arrays, meta
 
 
+def timed_submission(device):
+    start = time.thread_time()
+    wall = device.run()
+    cpu = time.thread_time() - start
+    return wall, cpu, device.api.stage_gpu_seconds()
+
+
 def run_cases(args, model, weights, report, case_dir):
     root = args.bundle / "chunks"
     hashes = json.loads((root / "hashes.json").read_bytes())
@@ -162,10 +169,10 @@ def run_cases(args, model, weights, report, case_dir):
                         monitor.check()
                         thermal = device.api.stage_thermal()
                         if trial % 2:
-                            ns = stage.d.run()
+                            ns, cpu, gpu = timed_submission(stage.d)
                         ref, arrays, meta = reference(model, index, name, inputs)
                         if not trial % 2:
-                            ns = stage.d.run()
+                            ns, cpu, gpu = timed_submission(stage.d)
                         checks = check_outputs(expected, arrays, meta)
                         if not all(c["equal"] for c in checks.values()):
                             raise ValueError(f"reference replay disagreed in {case}")
@@ -179,6 +186,8 @@ def run_cases(args, model, weights, report, case_dir):
                             runs.append(
                                 {
                                     "native_s": ns,
+                                    "native_gpu_s": gpu,
+                                    "native_submitter_cpu_s": cpu,
                                     "reference_s": ref,
                                     "thermal_before": thermal,
                                     "thermal_after": device.api.stage_thermal(),

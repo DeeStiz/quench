@@ -118,6 +118,18 @@ def gate_series(payload, meta):
                 (revision, inventory, lib),
             )
 
+        for field, metric in (
+            ("native_gpu_s", "gpu_execution_interval"),
+            ("native_submitter_cpu_s", "submitter_cpu_time"),
+        ):
+            if all(field in pair for pair in pairs):
+                yield (
+                    (kind, "native", case, metric, "ms"),
+                    [pair[field] * 1000 for pair in pairs],
+                    correct,
+                    (meta.get("git_commit", ""), inventory, report["metallib_sha256"]),
+                )
+
 
 def rows(root, samples):
     files = chain.from_iterable(

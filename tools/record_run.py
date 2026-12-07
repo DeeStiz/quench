@@ -1,4 +1,4 @@
-"""Keep one immutable directory per kernel gate, DeltaNet trace, or sparse profile."""
+"""Keep one immutable directory per kernel gate, numerical trace, or dispatch profile."""
 
 import argparse
 import hashlib
@@ -13,7 +13,13 @@ from shutil import copy2
 from tempfile import mkdtemp
 
 ROOT = Path(__file__).resolve().parents[1]
-DRIVERS = {"gate": "bench_stages", "delta": "trace_delta", "sparse": "profile_sparse"}
+DRIVERS = {
+    "gate": "bench_stages",
+    "delta": "trace_delta",
+    "sparse": "profile_sparse",
+    "remaining": "trace_remaining",
+    "hardware": "profile_hardware",
+}
 
 
 def checksum(path):

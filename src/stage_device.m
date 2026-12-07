@@ -131,6 +131,10 @@ int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
   }
 }
 
+// Single-owner stage context. Read after the completion semaphore fires.
+static double last_gpu_seconds;
+double stage_gpu_seconds(void) { return last_gpu_seconds; }
+
 double stage_run_range(uint32_t begin, uint32_t end) {
   if (begin >= end || end > ops.count)
     return -1;
@@ -166,6 +170,7 @@ double stage_run_range(uint32_t begin, uint32_t end) {
     __block NSError *failure = nil;
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       failure = feedback.error;
+      last_gpu_seconds = feedback.GPUEndTime - feedback.GPUStartTime;
       dispatch_semaphore_signal(done);
     }];
     [queue commit:&command count:1 options:opts];
