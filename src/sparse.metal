@@ -87,6 +87,43 @@ kernel void index_scores(device B *queries, device B *keys,
   auto c = dst.slice(g.x * 32, g.y * 32);
   op.run(a, b, c);
 }
+// index_scores followed by reduce_scores without the FP32 score matrix in
+// device memory. A tile holds M / 4 query rows by four heads against N
+// blocks; it stays in threadgroup memory and each output sums the four heads'
+// positive scores in head order, as reduce_scores does. At the 64K chunk, 32x128
+// took 0.55 ms against 1.1 ms for 32x64 and 2.1 ms for 32x32; 64x64,
+// 64x128, 32x256 and 16x256 were slower than 32x128.
+template <int M, int N>
+kernel void index_scores_reduced(device B *queries, device B *keys,
+                                 device float *out, PARAM, GROUP,
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  using shape = dextents<int, 2>;
+  threadgroup float tile[M * N];
+  tensor<device B, shape, tensor_inline> lhs(queries, shape(128, p[0])),
+      rhs(keys, shape(128, p[1]));
+  tensor<threadgroup float, shape, tensor_inline> dst(tile, shape(N, M));
+  constexpr auto spec = matmul2d_descriptor(M, N, 128, false, true);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto a = lhs.slice(0, g.y * M);
+  auto b = rhs.slice(0, g.x * N);
+  op.run(a, b, dst);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint n = p[1];
+  for (uint k = tid; k < M / 4 * N; k += 128) {
+    uint r = k / N, c = k % N, row = g.y * (M / 4) + r, block = g.x * N + c;
+    if (row >= p[2] || block >= n)
+      continue;
+    float s = 0;
+    for (uint h = 0; h < 4; h++)
+      s += max(tile[(r * 4 + h) * N + c], 0.f);
+    out[row * n + block] = s;
+  }
+}
+#define SCORES(M, N)                                                           \
+  template [[host_name("index_scores_reduced_" #M "x" #N)]] kernel void         \
+  index_scores_reduced<M, N>(device B *, device B *, device float *, PARAM,     \
+                             GROUP, uint);
+SCORES(32, 128)
 kernel void reduce_scores(device const float *scores, device float *out, PARAM,
                           GLOBAL) {
   uint n = p[1], row = i / n, b = i % n;
