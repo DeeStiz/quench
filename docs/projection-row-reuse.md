@@ -25,7 +25,7 @@ Warm per-dispatch GPU times for the 32K DeltaNet graph, same inputs:
 | --- | ---: | ---: |
 | `in_proj_qkv` (2,048 → 8,192) | 4.6 | 2.15 |
 | `in_proj_z` (2,048 → 4,096) | 2.27 | 1.12 |
-| `out_proj` (4,096 → 2,048) | 2.28 | 1.1 |
+| `out_proj` (4,096 → 2,048) | 2.28 | 1.17 |
 | Whole stage | 10.8 | 6.2 |
 
 - **Tile count.** On `in_proj_qkv`, two row tiles took 2.83 ms, four took 2.17 ms and eight took 2.55 ms.
