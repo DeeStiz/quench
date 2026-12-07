@@ -40,6 +40,6 @@ Development is split into **Phase 1 (Steps 0–5)**—a vertical local Qwen4 pro
 
 ## Naming and public release
 
-The engine is named **Quench**, for the fast cooling step that hardens metal. The private working repository is still `mac-inference-plan`.
+The engine is named **Quench**, for the fast cooling step that hardens metal. The private working repository is `DeeStiz/quench`.
 
 For a public release, settle the software license, record dependency and model provenance, publish reproducible benchmark fixtures with redistribution rights, and document the combinations of checkpoint, quantization, and hardware actually tested. Model files come from their original publishers. Changing the repository’s visibility is a separate release decision.
