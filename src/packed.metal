@@ -64,66 +64,88 @@ kernel void affine_projection(device bfloat *x, device const uint *codes,
     }
 }
 
-// A dense projection with whole 128-row groups unpacks each weight tile once
-// for four row tiles. Every accumulator sees the same 64-channel sequence as
-// affine_projection, so each output keeps its reduction order.
-#define EACH_ROW_TILE(F) F(0) F(1) F(2) F(3)
-#define ACC_ZERO(r)                                                            \
-  auto acc##r = op.get_destination_cooperative_tensor<decltype(lhs),           \
-                                                      decltype(rhs), float>(); \
+// Unpack each weight tile once for several 32-row output tiles. A dense
+// projection takes whole groups of ROWS tiles. An expert-grouped one takes a
+// run of consecutive tiles owned by one expert. Every accumulator sees the
+// same 64-channel sequence as affine_projection, so each output keeps its
+// reduction order. Measured on the M5 Max, four row tiles suit dense
+// projections and two rows by two column tiles suit expert runs.
+#define ACC_ZERO(r, c)                                                         \
+  auto acc##r##c = op.get_destination_cooperative_tensor<decltype(lhs),        \
+                                                  decltype(rhs0), float>();    \
   _Pragma("clang loop unroll(full)")                                           \
-  for (uint a = 0; a < acc##r.get_capacity(); a++)                             \
-    if (acc##r.is_valid_element(a))                                            \
-      acc##r[a] = 0.f;
-#define ACC_RUN(r)                                                             \
-  {                                                                            \
+  for (uint a = 0; a < acc##r##c.get_capacity(); a++)                          \
+    if (acc##r##c.is_valid_element(a))                                         \
+      acc##r##c[a] = 0.f;
+#define ACC_RUN(r, c)                                                          \
+  if (r < count) {                                                             \
     auto left = tokens.slice(first, row + 32 * r);                             \
-    op.run(left, rhs, acc##r);                                                 \
+    op.run(left, rhs##c, acc##r##c);                                           \
   }
-#define ACC_STORE(r)                                                           \
+#define ACC_STORE(r, c)                                                        \
   _Pragma("clang loop unroll(full)")                                           \
-  for (uint a = 0; a < acc##r.get_capacity(); a++)                             \
-    if (acc##r.is_valid_element(a)) {                                          \
-      auto xy = acc##r.get_multidimensional_index(a);                          \
-      out[(row + 32 * r + xy[1]) * n + col + xy[0]] = bfloat(acc##r[a]);       \
+  for (uint a = 0; r < count && a < acc##r##c.get_capacity(); a++)             \
+    if (acc##r##c.is_valid_element(a)) {                                       \
+      auto xy = acc##r##c.get_multidimensional_index(a);                       \
+      out[(row + 32 * r + xy[1]) * n + col + 32 * c + xy[0]] =                 \
+          bfloat(acc##r##c[a]);                                                \
     }
-kernel void affine_projection_rows(device bfloat *x, device const uint *codes,
-                                   device const bfloat *scales,
-                                   device const bfloat *biases,
-                                   device bfloat *out,
-                                   constant uint *p [[buffer(15)]],
-                                   uint3 g [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]]) {
-  uint k = p[0], n = p[1], m = p[2], bits = p[3], per = 32 / bits, group = p[4];
-  uint col = g.x * 32, row = g.y * 128;
-  using shape = dextents<int, 2>;
-  tensor<device bfloat, shape, tensor_inline> tokens(x, shape(k, m));
-  threadgroup bfloat block[32 * 64];
-  tensor<threadgroup bfloat, shape, tensor_inline> rhs(block, shape(64, 32));
-  constexpr auto spec =
-      matmul2d_descriptor(32, 32, 64, false, true, false,
-                          matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<spec, execution_simdgroups<4>> op;
-  auto lhs = tokens.slice(0, row);
-  EACH_ROW_TILE(ACC_ZERO)
-  for (uint first = 0; first < k; first += 64) {
-    for (uint i = tid; i < 32 * 64 / per; i += 128) {
-      uint channel = i / (64 / per), offset = i % (64 / per) * per;
-      uint base = (col + channel) * k + first + offset;
-      uint word = codes[base / per], mask = (1u << bits) - 1;
-      float scale = scales[base / group], bias = biases[base / group];
-      for (uint j = 0; j < per; j++) {
-        block[channel * 64 + offset + j] =
-            bfloat(fma(float(word & mask), scale, bias));
-        word >>= bits;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    EACH_ROW_TILE(ACC_RUN)
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+#define RHS(c)                                                                 \
+  tensor<threadgroup bfloat, shape, tensor_inline> rhs##c(block + c * 2048,    \
+                                                          shape(64, 32));
+#define TILE_KERNEL(NAME, ROWS, COLS, EACH, EACH_COL)                          \
+  kernel void NAME(device bfloat *x, device const uint *codes,                 \
+                   device const bfloat *scales, device const bfloat *biases,   \
+                   device bfloat *out, device const uint *owner,               \
+                   device const uint *runs, constant uint *p [[buffer(15)]],   \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint tid [[thread_index_in_threadgroup]]) {                 \
+    uint k = p[0], n = p[1], m = p[2], bits = p[3], per = 32 / bits,           \
+         group = p[4];                                                         \
+    uint col = g.x * 32 * COLS, row = g.y * 32 * ROWS, count = ROWS,           \
+         expert = 0;                                                           \
+    if (p[5]) {                                                                \
+      if (g.y >= runs[0])                                                      \
+        return;                                                                \
+      uint run = runs[1 + g.y];                                                \
+      row = (run & 0xffffffu) * 32;                                            \
+      count = run >> 24;                                                       \
+      expert = owner[row / 32];                                                \
+    }                                                                          \
+    using shape = dextents<int, 2>;                                            \
+    tensor<device bfloat, shape, tensor_inline> tokens(x, shape(k, m));        \
+    threadgroup bfloat block[COLS * 32 * 64];                                  \
+    EACH_COL(RHS)                                                              \
+    constexpr auto spec =                                                      \
+        matmul2d_descriptor(32, 32, 64, false, true, false,                    \
+                            matmul2d_descriptor::mode::multiply_accumulate);   \
+    matmul2d<spec, execution_simdgroups<4>> op;                                \
+    auto lhs = tokens.slice(0, row);                                           \
+    EACH(ACC_ZERO)                                                             \
+    for (uint first = 0; first < k; first += 64) {                             \
+      for (uint i = tid; i < COLS * 32 * 64 / per; i += 128) {                 \
+        uint channel = i / (64 / per), offset = i % (64 / per) * per;          \
+        uint base = (expert * n + col + channel) * k + first + offset;         \
+        uint word = codes[base / per], mask = (1u << bits) - 1;                \
+        float scale = scales[base / group], bias = biases[base / group];       \
+        for (uint j = 0; j < per; j++) {                                       \
+          block[channel * 64 + offset + j] =                                   \
+              bfloat(fma(float(word & mask), scale, bias));                    \
+          word >>= bits;                                                       \
+        }                                                                      \
+      }                                                                        \
+      threadgroup_barrier(mem_flags::mem_threadgroup);                         \
+      EACH(ACC_RUN)                                                            \
+      threadgroup_barrier(mem_flags::mem_threadgroup);                         \
+    }                                                                          \
+    EACH(ACC_STORE)                                                            \
   }
-  EACH_ROW_TILE(ACC_STORE)
-}
+#define COLS_1(F) F(0)
+#define COLS_2(F) F(0) F(1)
+#define TILES_4X1(F) F(0, 0) F(1, 0) F(2, 0) F(3, 0)
+#define TILES_2X2(F) F(0, 0) F(0, 1) F(1, 0) F(1, 1)
+TILE_KERNEL(affine_projection_rows, 4, 1, TILES_4X1, COLS_1)
+TILE_KERNEL(affine_projection_runs, 2, 2, TILES_2X2, COLS_2)
 
 kernel void sum_partitions(device const float *partial, device bfloat *out,
                            constant uint *p [[buffer(15)]],
