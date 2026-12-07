@@ -30,7 +30,8 @@ class StageTest(unittest.TestCase):
         packed = d.alloc(256 * 2048 * 2)
         d.flat("clear_counts", [counts], 256)
         d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
-        d.op("expert_offsets", [counts, base, owner, used], [], (1, 1, 1), 1)
+        runs = d.alloc(1024)
+        d.op("expert_offsets", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
         d.op(
             "pack_tokens",
             [src, ids, ordinal, base, packed, inverse],
@@ -46,6 +47,9 @@ class StageTest(unittest.TestCase):
             mapping = d.read(inverse, (rows, 8), "uint32")
             self.assertEqual(np.unique(mapping).size, 24)
             self.assertEqual(d.read(used, (1,), "uint32")[0], 256)
+            np.testing.assert_array_equal(
+                d.read(runs, (9,), "uint32"), [8, *(np.arange(8) | 1 << 24)]
+            )
             recovered = d.read(packed, (256, 2048), "uint16")[mapping]
             np.testing.assert_array_equal(
                 recovered, np.repeat(src_bits[:, None, :], 8, axis=1)

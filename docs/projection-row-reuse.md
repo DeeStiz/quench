@@ -1,12 +1,12 @@
 # Projection row reuse
 
-**Step 3 stays on hold.** Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. The native median remains slower than pinned oMLX in 19 of 20 cases, and DeltaNet is still about 1.7 times the reference. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
+**Step 3 stays on hold.** Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and took that stage from about 8.7 ms to about 8 ms. On the three 2,048-row offsets, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
 
 ## What changed
 
 `affine_projection` unpacks a 32-channel by 64-input weight tile for every 32-row output tile. `affine_projection_rows` in [packed.metal](../src/packed.metal) unpacks the tile once and runs the same 32×32×64 multiply-accumulate against four row tiles, each with its own FP32 accumulator. Every output element sees the same sequence of operations, so results match the old kernel bit-for-bit.
 
-The [graph builder](../tools/native_stages.py) selects it for dense packed projections with whole 128-row groups and at least 128 output channels. Expert-grouped MoE projections, the partitioned hyper-connection down-projection and the short tail chunks keep the old kernel.
+The [graph builder](../tools/native_stages.py) selects it for dense packed projections with whole 128-row groups and at least 128 output channels. The partitioned hyper-connection down-projection and the short tail chunks keep the old kernel. Expert-grouped MoE projections are covered [below](#expert-grouped-moe-projections).
 
 ## Measurements
 
@@ -35,7 +35,33 @@ Warm per-dispatch GPU times for the 32K DeltaNet graph, same inputs. The "after"
 
 ## What is left in these stages
 
-The three expert-grouped MoE projections still take 2.2–2.3 ms each and now make up most of that stage. Row tiles there belong to different experts, so reuse needs runs of tiles owned by one expert. In DeltaNet, the three large projections take 4.4 ms of the 6.2 ms warm stage, and the recurrent scan takes 1.14 ms.
+In DeltaNet, the three large projections take 4.4 ms of the 6.2 ms warm stage, and the recurrent scan takes 1.14 ms.
+
+## Expert-grouped MoE projections
+
+`expert_offsets` now also writes a table of runs: up to two consecutive 32-row tiles owned by one expert. `affine_projection_runs` handles one run and two 32-channel column tiles per threadgroup, so each unpacked weight tile serves two row tiles and each token tile serves two weight tiles. Outputs match the old kernel bit-for-bit, and two more full gates passed all 20 cases.
+
+Median synchronized MoE stage times in milliseconds. "Before" is the second dense row-reuse run above.
+
+| Incoming offset | Native before | Native after | Native after, repeat | oMLX, same two runs |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 9.28 | 8.30 | 8.19 | 4.01, 3.88 |
+| 32,768 | 8.74 | 8.30 | 7.93 | 4.20, 4.19 |
+| 63,488 | 8.74 | 7.51 | 7.61 | 3.93, 3.74 |
+
+In a warm A/B on identical 32K inputs, MoE GPU time went from 7.9 ms to 6.9 ms, and each expert projection from about 2.2 ms to 1.83–1.93 ms. The 32K chunk fills 610 expert tiles: 251 runs of two and 108 single tiles.
+
+Warm 32K MoE stage time by tile shape, rows × columns per threadgroup:
+
+| Shape | 1×1 | 2×1 | 4×1 | 1×2 | 2×2 | 1×4 | 2×4 | 4×2 | 4×4 | 1×8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stage ms | 7.9 | 7.2 | 7.4 | 7.6 | 6.95 | 9.4 | 9.0 | 8.3 | 10.2 | 13.5 |
+
+- **Wide column groups lose.** With four or more column tiles per threadgroup, every shape was slower than the same row count with one column tile, in both MoE and DeltaNet.
+- **Dense projections keep 4×1.** On DeltaNet, 4×1 took 6.2 ms warm against 8.0 ms for 2×2.
+- **Remaining gap.** The dense 4×1 projections run at about 15 trillion multiply-accumulates per second. The expert projections reach about 10.7 trillion, with short runs: the 32K chunk's 610 tiles are spread over up to 256 experts.
+
+In both follow-up gates sparse attention had the lower native median at offsets 63,488 and 65,531. Those kernels did not change, and the same cases went either way in earlier runs.
 
 ## Evidence
 
@@ -45,5 +71,8 @@ Under `<archive>/step2`:
 - Full gate: `20261207T205202Z-row-reuse-full-f8gxj8_w`, `results.json` SHA-256 `b64a9faeac4c49a4208a4e8074d74bf1190c6752e7be2f53007576947c31af34`
 - Full gate repeat: `20261207T205321Z-row-reuse-full-repeat-6nxp7rf0`, `results.json` SHA-256 `15cacd422c98f0370b409ce4321910ce5c00401681d12229b0452adfdbfc239e`
 - Per-dispatch and A/B probes, with their scripts: `20261207T205500Z-row-reuse-probes`
+- Expert-run full gate: `20261207T210341Z-expert-runs-full-oc4yv3ac`, `results.json` SHA-256 `b89c50bddae2e2ed2018ac6081b438834939c218f6b11ad45254ef1fc15034ca`
+- Expert-run full gate repeat: `20261207T210443Z-expert-runs-full-repeat-59i2scpl`, `results.json` SHA-256 `3b4514b6f058341dab4bb4d54e6850fad585eef88f65175a9b0993373a86a00e`
+- Expert-run and tile-shape probes, with their scripts: `20261207T210600Z-expert-runs-probes`
 
-All runs were on AC power with normal memory pressure and zero new host swapouts. The [run summaries](../benchmarks/speed-history.csv) and [individual trials](../benchmarks/trials.csv) include the three gate runs.
+All runs were on AC power with normal memory pressure and zero new host swapouts. The [run summaries](../benchmarks/speed-history.csv) and [individual trials](../benchmarks/trials.csv) include all five gate runs.

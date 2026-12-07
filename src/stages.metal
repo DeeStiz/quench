@@ -186,19 +186,25 @@ kernel void route(device const B *logits, device uint *ids, device B *weights,
         atomic_fetch_add_explicit(counts + expert, 1u, memory_order_relaxed);
   }
 }
+// runs[0] counts the entries that follow. Each entry packs a first tile with,
+// in its high byte, how many consecutive tiles (at most two) one expert owns.
 kernel void expert_offsets(device uint *counts, device uint *base,
-                           device uint *owner, device uint *total, GLOBAL) {
+                           device uint *owner, device uint *total,
+                           device uint *runs, GLOBAL) {
   if (i)
     return;
-  uint at = 0;
+  uint at = 0, used = 0;
   for (uint e = 0; e < 256; e++) {
     base[e] = at;
     uint tiles = (counts[e] + 31) / 32;
     for (uint j = 0; j < tiles; j++)
       owner[at / 32 + j] = e;
+    for (uint j = 0; j < tiles; j += 2)
+      runs[++used] = (at / 32 + j) | min(2u, tiles - j) << 24;
     at += tiles * 32;
   }
   total[0] = at;
+  runs[0] = used;
 }
 kernel void pack_tokens(device const B *x, device const uint *ids,
                         device const uint *ordinal, device const uint *base,

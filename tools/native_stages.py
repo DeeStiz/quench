@@ -246,11 +246,21 @@ class Stage:
                         parts *= 2
                 # One column tile leaves too few threadgroups to gain from
                 # sharing weights across rows.
-                if grouped is None and parts == 1 and m % 128 == 0 and n >= 128:
+                # Expert runs share weights across two row and two column tiles.
+                if parts == 1 and n >= 128 and grouped and n % 64 == 0:
+                    d.op(
+                        "affine_projection_runs",
+                        [x, w, scale, bias, y, owner, self.runs],
+                        [k, n, m, bits, group_size, 1],
+                        (n // 64, m // 32, 1),
+                        128,
+                    )
+                    return y
+                if parts == 1 and n >= 128 and grouped is None and m % 128 == 0:
                     d.op(
                         "affine_projection_rows",
-                        [x, w, scale, bias, y],
-                        [k, n, m, bits, group_size],
+                        [x, w, scale, bias, y, owner, owner],
+                        [k, n, m, bits, group_size, 0],
                         (n // 32, m // 128, 1),
                         128,
                     )
@@ -355,7 +365,8 @@ class Stage:
         owner, total = d.alloc(capacity // 32 * 4), d.alloc(4)
         d.flat("clear_counts", [counts], 256)
         d.op("route", [logits, ids, probs, ordinal, counts], [r], (r, 1, 1))
-        d.op("expert_offsets", [counts, base, owner, total], [], (1, 1, 1), 1)
+        self.runs = d.alloc(capacity // 32 * 4 + 4)
+        d.op("expert_offsets", [counts, base, owner, total, self.runs], [], (1, 1, 1), 1)
         packed = d.alloc(capacity * 2048 * 2)
         d.op(
             "pack_tokens",
