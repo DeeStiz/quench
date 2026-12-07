@@ -1,6 +1,7 @@
 """Alternate synchronized oMLX and native dispatches at the captured stage boundaries."""
 
 import argparse
+import ctypes as ct
 import json
 import math
 import os
@@ -11,9 +12,9 @@ from tempfile import NamedTemporaryFile
 
 import mlx.core as mx
 import numpy as np
-from memory_probe import MemoryProbe
+from memory_probe import MemoryProbe, wait_for_idle_memory
 from native_stages import Device, Stage, Weights
-from pin_check import digest, verify
+from pin_check import digest, verify_gate_bundle
 from prefill_hooks import flatten
 from stage_replay import check_outputs, load_boundary, model_for_replay, unpack
 
@@ -43,13 +44,14 @@ def compare(device, stage, expected, policy):
         raw = np.asarray(
             target.view(mx.uint16) if dtype == "uint16" else target
         ).reshape(-1)
-        actual = device.read(handle, shape, dtype).reshape(-1)
+        actual = device.view(handle, shape, dtype).reshape(-1)
         outside = unequal = 0
         peak = 0.0
         square = energy = 0.0
         for i in range(0, raw.size, 65536):
             a, b = actual[i : i + 65536], raw[i : i + 65536]
-            unequal += int(np.count_nonzero(a != b))
+            unsigned = np.uint16 if a.itemsize == 2 else np.uint32
+            unequal += int(np.count_nonzero(a.view(unsigned) != b.view(unsigned)))
             if dtype == "uint16":
                 a = (a.astype(np.uint32) << 16).view(np.float32)
                 b = (b.astype(np.uint32) << 16).view(np.float32)
@@ -131,67 +133,10 @@ def reference(model, index, name, fields):
     return time.perf_counter() - start, arrays, meta
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for k in ("checkpoint", "bundle", "host", "metallib", "report"):
-        parser.add_argument(k, type=Path)
-    parser.add_argument(
-        "--offsets",
-        type=int,
-        nargs="+",
-        default=[0, 32768, 63488, 65531],
-        choices=[0, 32768, 63488, 65531],
-    )
-    parser.add_argument(
-        "--stages",
-        nargs="+",
-        choices=[name for _, name in CASES],
-        default=[name for _, name in CASES],
-    )
-    parser.add_argument("--trials", type=int, default=5)
-    args = parser.parse_args()
-    if args.trials < 1:
-        parser.error("expected positive trial count")
-    if args.report.exists():
-        parser.error("output exists")
-    (wheel,) = list((args.bundle / "wheels").glob("*.whl"))
-    identity = json.loads((args.bundle / "identity.json").read_bytes())
-    checksum_path = args.bundle / "sha256.json"
-    if (
-        digest(checksum_path)
-        != "7ba0f98ca43376b379352b26f9218704580f054e0f048b46fd4eed51b550e2d0"
-    ):
-        parser.error("expected the pinned 64K fixture bundle")
-    checksums = json.loads(checksum_path.read_bytes())
-    for name in ("inputs.json", "identity.json", "chunks/hashes.json"):
-        if digest(args.bundle / name) != checksums[name]:
-            parser.error(f"bundle member digest mismatch: {name}")
-    policy = identity["native_tolerances"]
-    print("Verifying checkpoint and wheel", flush=True)
-    verify(
-        args.checkpoint, json.loads((args.bundle / "inputs.json").read_bytes()), wheel
-    )
-    mx.set_memory_limit(28 << 30)
-    mx.set_wired_limit(8 << 30)
-    mx.set_cache_limit(512 << 20)
-    print("Loading pinned lazy reference", flush=True)
-    model = model_for_replay(args.checkpoint)
-    weights = Weights(args.checkpoint)
+def run_cases(args, model, weights, report, case_dir):
     root = args.bundle / "chunks"
     hashes = json.loads((root / "hashes.json").read_bytes())
-    if len(set(args.offsets)) != len(args.offsets):
-        parser.error("duplicate fixture offset")
-    power = subprocess.check_output(["pmset", "-g", "batt"], text=True).splitlines()[0]
-    report = {
-        "power": power,
-        "host_sha256": digest(args.host),
-        "metallib_sha256": digest(args.metallib),
-        "reference_commit": identity["reference_commit"],
-        "tolerances": policy,
-        "cases": {},
-    }
-    case_dir = args.report.with_suffix(".cases")
-    case_dir.mkdir(exist_ok=False)
+    policy = report["tolerances"]
     passed = True
     for offset in args.offsets:
         for index, name in CASES:
@@ -241,6 +186,20 @@ def main():
                                     "routing": route_stats,
                                 }
                             )
+                            # Keep completed pairs even when a later trial invalidates the window.
+                            # A case enters the comparative report only after MemoryProbe exits.
+                            with (case_dir / "pairs.jsonl").open("a") as journal:
+                                print(
+                                    json.dumps(
+                                        {
+                                            "case": case,
+                                            "trial": trial,
+                                            "pair": runs[-1],
+                                        },
+                                        allow_nan=False,
+                                    ),
+                                    file=journal,
+                                )
                         del arrays
                 report["cases"][case] = {
                     "pairs": runs,
@@ -269,6 +228,65 @@ def main():
                 device.close()
             del inputs, expected
             mx.clear_cache()
+    return passed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for k in ("checkpoint", "bundle", "host", "metallib", "report"):
+        parser.add_argument(k, type=Path)
+    parser.add_argument(
+        "--offsets",
+        type=int,
+        nargs="+",
+        default=[0, 32768, 63488, 65531],
+        choices=[0, 32768, 63488, 65531],
+    )
+    parser.add_argument(
+        "--stages",
+        nargs="+",
+        choices=[name for _, name in CASES],
+        default=[name for _, name in CASES],
+    )
+    parser.add_argument("--trials", type=int, default=5)
+    args = parser.parse_args()
+    if args.trials < 1:
+        parser.error("expected positive trial count")
+    if args.report.exists():
+        parser.error("output exists")
+    print("Verifying checkpoint, fixture inventory and wheel", flush=True)
+    identity = verify_gate_bundle(args.checkpoint, args.bundle)
+    policy = identity["native_tolerances"]
+    mx.set_memory_limit(28 << 30)
+    mx.set_wired_limit(8 << 30)
+    mx.set_cache_limit(512 << 20)
+    print("Loading pinned lazy reference", flush=True)
+    model = model_for_replay(args.checkpoint)
+    weights = Weights(args.checkpoint)
+    if len(set(args.offsets)) != len(args.offsets):
+        parser.error("duplicate fixture offset")
+    power = subprocess.check_output(["pmset", "-g", "batt"], text=True).splitlines()[0]
+    report = {
+        "power": power,
+        "host_sha256": digest(args.host),
+        "metallib_sha256": digest(args.metallib),
+        "reference_commit": identity["reference_commit"],
+        "tolerances": policy,
+        "cases": {},
+    }
+    case_dir = args.report.with_suffix(".cases")
+    case_dir.mkdir(exist_ok=False)
+    api = ct.CDLL(str(args.host.resolve()))
+    api.stage_footprint.restype = ct.c_uint64
+    wait_for_idle_memory()
+    with MemoryProbe(api.stage_footprint) as monitor:
+        passed = run_cases(args, model, weights, report, case_dir)
+    report["run_memory"] = {
+        "normal_pressure": True,
+        "host_swapout_delta": 0,
+        "peak_process_footprint_bytes": monitor.peak,
+        "samples": monitor.count,
+    }
     report["parity_passed"] = passed
     report["full_fixture_coverage"] = (
         set(args.offsets) == {0, 32768, 63488, 65531}

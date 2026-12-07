@@ -2,6 +2,7 @@
 
 import subprocess
 import threading
+import time
 
 
 def host_state():
@@ -19,6 +20,21 @@ def host_state():
         )
     )
     return level, swaps
+
+
+def wait_for_idle_memory(timeout=90):
+    """Give checkpoint verification I/O time to settle before paired timing."""
+    deadline = time.monotonic() + timeout
+    prior = host_state()
+    stable = 0
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        sample = host_state()
+        stable = stable + 1 if sample == prior and sample[0] == 1 else 0
+        if stable >= 8:
+            return
+        prior = sample
+    raise RuntimeError("host memory did not settle before the timing window")
 
 
 class MemoryProbe:

@@ -131,7 +131,9 @@ int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
   }
 }
 
-double stage_run(void) {
+double stage_run_range(uint32_t begin, uint32_t end) {
+  if (begin >= end || end > ops.count)
+    return -1;
   @autoreleasepool {
     [residency commit];
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -145,7 +147,8 @@ double stage_run(void) {
     if (!enc)
       return -1;
     BOOL first = YES;
-    for (StageOp *op in ops) {
+    for (uint32_t i = begin; i < end; ++i) {
+      StageOp *op = ops[i];
       if (!first)
         [enc barrierAfterEncoderStages:MTLStageDispatch
                    beforeEncoderStages:MTLStageDispatch
@@ -174,6 +177,8 @@ double stage_run(void) {
     return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9;
   }
 }
+double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
+
 void stage_close(void) {
   ops = nil;
   constants = nil;

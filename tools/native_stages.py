@@ -102,11 +102,16 @@ class Device:
         return seconds
 
     def read(self, handle, shape, dtype):
+        return self.view(handle, shape, dtype).copy()
+
+    def view(self, handle, shape, dtype):
+        """Borrow shared Metal storage. Valid until close or the next dispatch."""
+
         size = math.prod(shape) * np.dtype(dtype).itemsize
         if size > self.sizes[handle]:
             raise ValueError("output exceeds buffer")
         return np.frombuffer(
-            ct.string_at(self.api.stage_data(handle), size), dtype=dtype
+            (ct.c_ubyte * size).from_address(self.api.stage_data(handle)), dtype=dtype
         ).reshape(shape)
 
     def close(self):
@@ -156,6 +161,7 @@ def validate_boundary(name, fields, start, rows):
 class Stage:
     def __init__(self, device, weights, layer, name, fields, start):
         self.d, self.weights, self.fields = device, weights, fields
+        self.name = name
         self.prefix = f"language_model.model.layers.{layer}.{name}."
         self.rows = fields["input"].shape[1]
         self.padded = tiles(self.rows) * 32
@@ -202,6 +208,14 @@ class Stage:
             ):
                 raise ValueError("unexpected affine layout " + name)
             scale, bias = d.upload(scales), d.upload(biases)
+            if 2 <= self.rows <= 8 and self.name in ("linear_attn", "self_attn"):
+                d.op(
+                    "affine_short_batch",
+                    [x, w, scale, bias, y],
+                    [k, n, bits, group_size, self.rows],
+                    ((n + 3) // 4, (self.rows + 3) // 4, 1),
+                )
+                return y
             if self.rows <= 8:
                 ids, inverse = self.route_map if grouped else (d.dummy, d.dummy)
                 d.op(
@@ -211,7 +225,7 @@ class Stage:
                     (n, self.rows * (8 if grouped else 1), 1),
                 )
                 return y
-            if n >= 32:
+            if n >= 32 and self.name != "self_attn":
                 if n % 32 or k % 64:
                     raise ValueError(name)
                 d.op(
@@ -234,7 +248,9 @@ class Stage:
             w = unpacked
         elif raw.shape[-1] != k:
             raise ValueError(name)
-        if n < 32:
+        if self.name == "self_attn" and self.rows >= 32 and n % 64 == 0 and m % 64 == 0:
+            d.op("projection_wide", [x, w, y], [k, n, m], (n // 64, m // 64, 1), 128)
+        elif n < 32:
             d.op("skinny", [x, w, y], [k, n], (n, self.rows, 1))
         else:
             if n % 32 or k % 32:
@@ -353,7 +369,13 @@ class Stage:
         prev = self.prior("cache_state.1", 32 * 128 * 128 * 4)
         state = d.alloc(32 * 128 * 128 * 4)
         recur = d.alloc(self.padded * 4096 * 2)
-        d.op("delta_scan", [conv, gb, prev, state, recur], [r], (128, 32, 1))
+        prefill = r >= 64
+        d.op(
+            "delta_scan_prefill" if prefill else "delta_scan",
+            [conv, gb, prev, state, recur],
+            [r],
+            (32 if prefill else 128, 32, 1),
+        )
         d.op(
             "delta_norm_gate",
             [recur, z, self.weight("norm.weight"), recur],
@@ -449,7 +471,25 @@ class Stage:
             d.op("select_blocks", [combined, picks], [past, width], (r, 1, 1), 256)
         partial = d.alloc(r * 16 * 8 * 258 * 4)
         gated = d.alloc(self.padded * 4096 * 2)
-        d.op("attention_partial", [q, *caches, picks, partial], [past, r], (16, r, 8))
+        if blocks > 512 and r >= 32:
+            d.op(
+                "attention_blocks", [q, *caches, picks, partial], [past, r], (16, r, 8)
+            )
+        elif r >= 32:
+            groups = (r + 3) // 4
+            packed = d.alloc(groups * 2 * 32 * 256 * 2)
+            d.flat("pack_queries", [q, packed], groups * 2 * 32 * 256, r)
+            d.op(
+                "attention_dense_tile",
+                [packed, *caches, partial],
+                [past, r],
+                (2, groups, 8),
+                128,
+            )
+        else:
+            d.op(
+                "attention_partial", [q, *caches, picks, partial], [past, r], (16, r, 8)
+            )
         d.flat("attention_gate", [partial, query, gated], r * 4096, r)
         out = self.linear(gated, "o_proj", 4096)
         self.output("output", out, (1, r, 2048))

@@ -6,6 +6,8 @@ typedef bfloat B;
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
 #define LANE uint lane [[thread_index_in_simdgroup]]
 
+#include "bf16_gate.h"
+
 kernel void causal_conv(device const B *qkv, device const B *prior,
                         device const B *w, device B *value, device B *next,
                         PARAM, GLOBAL) {
@@ -19,8 +21,8 @@ kernel void causal_conv(device const B *qkv, device const B *prior,
         at < 3 ? float(prior[at * 8192 + d]) : float(qkv[(at - 3) * 8192 + d]);
     sum = fma(x, float(w[d * 4 + j]), sum);
   }
-  float v = float(B(sum));
-  value[i] = B(v * float(B(1.f / (1.f + exp(-v)))));
+  B value_before_gate = B(sum);
+  value[i] = value_before_gate * gate_probability(value_before_gate);
   if (row == 0 && p[0] < 3)
     for (uint j = 0; j < 3 - p[0]; j++)
       next[j * 8192 + d] = prior[(j + p[0]) * 8192 + d];
@@ -34,7 +36,10 @@ kernel void delta_qk(device B *qkv, GROUP, LANE) {
     float x = qkv[base + j];
     s = float(B(s + float(B(x * x))));
   }
-  float inv = float(B(rsqrt(float(B(simd_sum(s))) + 1e-6f)));
+  for (uint span = 16; span; span >>= 1)
+    s += simd_shuffle_xor(s, span);
+  B denominator = B(s) + B(1e-6f);
+  float inv = float(B(precise::rsqrt(float(denominator))));
   for (uint j = lane; j < 128; j += 32) {
     B unit = B(float(qkv[base + j]) * inv);
     qkv[base + j] =
@@ -47,9 +52,16 @@ kernel void delta_gates(device const B *a, device const B *b,
   if (i >= p[0] * 32)
     return;
   float x = B(float(a[i]) + float(bias[i % 32]));
-  float sp = B(max(x, 0.f) + log(1.f + exp(-abs(x))));
-  decay_beta[i] = float2(exp(-exp(float(log_rate[i % 32])) * sp),
-                         float(B(1.f / (1.f + exp(-float(b[i]))))));
+  float exponential = float(B(precise::exp(-abs(x))));
+  float plus_one = 1.f + exponential;
+  float log_term =
+      plus_one == 1.f
+          ? exponential
+          : exponential * (precise::log(plus_one) / (plus_one - 1.f));
+  float sp = B(max(x, 0.f) + float(B(log_term)));
+  decay_beta[i] =
+      float2(precise::exp(-precise::exp(float(log_rate[i % 32])) * sp),
+             float(gate_probability(b[i])));
 }
 // A SIMD group owns one value row of one recurrent head; the key dimension
 // is distributed across lanes. Keep its FP32 state in registers over time.
@@ -59,31 +71,83 @@ kernel void delta_scan(device const B *qkv, device const float2 *decay_beta,
   uint h = g.y, d = g.x, state = (h * 128 + d) * 128;
   float s[4];
   for (uint j = 0; j < 4; j++)
-    s[j] = prior[state + lane + 32 * j];
+    s[j] = prior[state + lane * 4 + j];
   for (uint row = 0; row < p[0]; row++) {
     uint base = row * 8192 + (h / 2) * 128;
     float k[4], q[4], dot = 0;
     float2 gb = decay_beta[row * 32 + h];
     for (uint j = 0; j < 4; j++) {
-      k[j] = float(qkv[base + 2048 + lane + j * 32]);
-      q[j] = float(qkv[base + lane + j * 32]);
+      k[j] = float(qkv[base + 2048 + lane * 4 + j]);
+      q[j] = float(qkv[base + lane * 4 + j]);
       s[j] *= gb.x;
       dot = fma(s[j], k[j], dot);
     }
+    for (ushort span = 1; span < 32; span <<= 1)
+      dot += simd_shuffle_xor(dot, span);
     float correction =
-        (float(qkv[row * 8192 + 4096 + h * 128 + d]) - simd_sum(dot)) * gb.y;
+        (float(qkv[row * 8192 + 4096 + h * 128 + d]) - dot) * gb.y;
     float y = 0;
     for (uint j = 0; j < 4; j++) {
       s[j] = fma(k[j], correction, s[j]);
       y = fma(q[j], s[j], y);
     }
-    y = simd_sum(y);
+    for (ushort span = 1; span < 32; span <<= 1)
+      y += simd_shuffle_xor(y, span);
     if (!lane)
       out[(row * 32 + h) * 128 + d] = B(y);
   }
   for (uint j = 0; j < 4; j++)
-    next[state + lane + j * 32] = s[j];
+    next[state + lane * 4 + j] = s[j];
 }
+// Eight lanes cooperate on each 128-wide key dot product. The two FP32
+// partial sums per lane and the reduction order preserve the prefill contract.
+static inline float reduce_key(float2 partial) {
+  float result = partial.x + partial.y;
+  for (ushort span = 4; span; span >>= 1)
+    result += simd_shuffle_xor(result, span);
+  return result;
+}
+kernel void delta_scan_prefill(device const B *qkv,
+                               device const float2 *decay_beta,
+                               device const float *prior, device float *next,
+                               device B *out, PARAM, GROUP, LANE) {
+  uint part = lane % 8, value = g.x * 4 + lane / 8, head = g.y;
+  uint state_row = (head * 128 + value) * 128;
+  float4 state[4];
+  for (uint tile = 0; tile < 4; tile++) {
+    uint at = state_row + 4 * part + tile * 32;
+    state[tile] = *(device const float4 *)(prior + at);
+  }
+  for (uint row = 0; row < p[0]; row++) {
+    uint base = row * 8192 + head / 2 * 128 + 4 * part;
+    float2 gates = decay_beta[row * 32 + head];
+    float2 prediction = 0;
+    float4 keys[4];
+    for (uint tile = 0; tile < 4; tile++) {
+      keys[tile] =
+          float4(*(device const bfloat4 *)(qkv + base + 2048 + tile * 32));
+      state[tile] *= gates.x;
+      prediction = fma(state[tile].xy, keys[tile].xy, prediction);
+      prediction = fma(state[tile].zw, keys[tile].zw, prediction);
+    }
+    float diff = (float(qkv[row * 8192 + 4096 + head * 128 + value]) -
+                  reduce_key(prediction)) *
+                 gates.y;
+    float2 readout = 0;
+    for (uint tile = 0; tile < 4; tile++) {
+      float4 query = float4(*(device const bfloat4 *)(qkv + base + tile * 32));
+      state[tile] = fma(keys[tile], float4(diff), state[tile]);
+      readout = fma(state[tile].xy, query.xy, readout);
+      readout = fma(state[tile].zw, query.zw, readout);
+    }
+    float y = reduce_key(readout);
+    if (!part)
+      out[(row * 32 + head) * 128 + value] = B(y);
+  }
+  for (uint tile = 0; tile < 4; tile++)
+    *(device float4 *)(next + state_row + 4 * part + tile * 32) = state[tile];
+}
+
 kernel void delta_norm_gate(device const B *value, device const B *z,
                             device const B *weight, device B *out, GROUP,
                             LANE) {
@@ -97,6 +161,8 @@ kernel void delta_norm_gate(device const B *value, device const B *z,
   for (uint j = lane; j < 128; j += 32) {
     B normalized = B(float(value[base + j]) * inv);
     B norm = B(float(normalized) * float(weight[j]));
-    out[base + j] = B(float(norm) / (1.f + exp(-float(z[base + j]))));
+    float gate = float(z[base + j]);
+    float tail = 1.f / (1.f + precise::exp(abs(gate)));
+    out[base + j] = B(float(norm) * (gate < 0 ? tail : 1.f - tail));
   }
 }

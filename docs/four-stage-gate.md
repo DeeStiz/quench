@@ -1,6 +1,8 @@
 # Qwen4 oQ4 native stage results
 
-**Hold before Step 3.** The native implementation exceeded the frozen numerical tolerance in 19 of 20 stage/offset cases. Pinned oMLX returned the captured bytes for every field on all 120 invocations, including warmups. Native median dispatch and completion took longer in every case. Neither Step 2 route qualifies. [Gate criteria](benchmarks.md#kernel-gate)
+The [follow-up DeltaNet and sparse-attention run](delta-sparse-gate.md) records the current decision.
+
+**Initial decision.** The native implementation exceeded the frozen numerical tolerance in 19 of 20 stage/offset cases. Pinned oMLX returned the captured bytes for every field on all 120 invocations, including warmups. Native median dispatch and completion took longer in every case. Neither Step 2 route qualifies. [Gate criteria](benchmarks.md#kernel-gate)
 
 ## What ran
 

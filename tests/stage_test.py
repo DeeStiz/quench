@@ -89,6 +89,95 @@ class StageTest(unittest.TestCase):
             np.concatenate([prior[8192:], current]),
         )
 
+    def test_delta_activation_and_gates_match_bfloat_rounding(self):
+        import mlx.core as mx
+        from mlx import nn
+
+        d = self.d
+        x = mx.linspace(-8, 8, 8192).astype(mx.bfloat16)
+        weights = np.zeros((8192, 4), np.uint16)
+        weights[:, 3] = 0x3F80
+        conv, state = d.alloc(8192 * 2), d.alloc(3 * 8192 * 2)
+        d.flat(
+            "causal_conv",
+            [
+                d.upload(x),
+                d.upload(np.zeros(3 * 8192, np.uint16)),
+                d.upload(weights),
+                conv,
+                state,
+            ],
+            8192,
+            1,
+        )
+        gates = d.alloc(32 * 2 * 4)
+        inputs = mx.linspace(-5, 5, 32).astype(mx.bfloat16)
+        zero = mx.zeros_like(inputs)
+        d.flat(
+            "delta_gates",
+            [d.upload(inputs), d.upload(inputs), d.upload(zero), d.upload(zero), gates],
+            32,
+            1,
+        )
+        d.run()
+        np.testing.assert_array_equal(
+            d.read(conv, (8192,), "uint16"), np.asarray(nn.silu(x).view(mx.uint16))
+        )
+        actual = d.read(gates, (32, 2), "float32")
+        np.testing.assert_array_equal(
+            actual[:, 1], np.asarray(mx.sigmoid(inputs).astype(mx.float32))
+        )
+        expected = mx.exp(-nn.softplus(inputs).astype(mx.float32))
+        np.testing.assert_allclose(actual[:, 0], np.asarray(expected), rtol=2e-7)
+
+    def test_dense_and_sparse_attention_respect_causal_tail(self):
+        d = self.d
+        # Constant logits give an independent mean over exactly the visible keys.
+        # V encodes time and KV head, exposing head, mask and tail indexing errors.
+        for past, rows in ((0, 37), (2047, 5)):
+            total = past + rows
+            q = d.upload(np.zeros((rows, 16, 256), np.uint16))
+            k = d.upload(np.zeros((2, total, 256), np.uint16))
+            values = (np.arange(total) % 29).astype(np.float32)
+            by_head = np.stack([values, values + 32])
+            bits = (by_head.view(np.uint32) >> 16).astype(np.uint16)
+            v = d.upload(np.repeat(bits[:, :, None], 256, axis=-1))
+            partial = d.alloc(rows * 16 * 8 * 258 * 4)
+            chosen = np.zeros((rows, 512), np.uint32)
+            if past:
+                for i in range(rows):
+                    full = (past + i + 1) // 4
+                    chosen[i] = np.arange(full - 512, full)
+                d.op(
+                    "attention_blocks",
+                    [q, k, v, d.upload(chosen), partial],
+                    [past, rows],
+                    (16, rows, 8),
+                )
+            else:
+                groups = (rows + 3) // 4
+                packed = d.alloc(groups * 2 * 32 * 256 * 2)
+                d.flat("pack_queries", [q, packed], groups * 2 * 32 * 256, rows)
+                d.op(
+                    "attention_dense_tile",
+                    [packed, k, v, partial],
+                    [past, rows],
+                    (2, groups, 8),
+                    128,
+                )
+            d.run()
+            parts = d.read(partial, (rows, 16, 8, 258), "float32")
+            numerator = parts[:, :, :, 0].sum(axis=2)
+            denominator = parts[:, :, :, 257].sum(axis=2)
+            for i in range(rows):
+                end = past + i + 1
+                first = max(0, (end // 4 - 512) * 4)
+                self.assertTrue(np.all(denominator[i] == end - first))
+                expected = np.repeat(by_head[:, first:end].mean(axis=1), 8)
+                np.testing.assert_allclose(
+                    numerator[i] / denominator[i], expected, rtol=1e-6
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

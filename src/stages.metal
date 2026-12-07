@@ -54,6 +54,21 @@ kernel void projection(device B *x, device B *w, device B *y,
   op.run(a, b, c);
 }
 
+// A wider output tile amortizes the full-K projection over repeated rows.
+kernel void projection_wide(device B *x, device B *w, device B *y, PARAM,
+                            GROUP) {
+  using shape = dextents<int, 2>;
+  tensor<device B, shape, tensor_inline> a(x, shape(p[0], p[2])),
+      b(w, shape(p[0], p[1])), c(y, shape(p[1], p[2]));
+  constexpr auto spec =
+      matmul2d_descriptor(64, 64, int(dynamic_extent), false, true);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto lhs = a.slice(0, g.y * 64);
+  auto rhs = b.slice(0, g.x * 64);
+  auto dst = c.slice(g.x * 64, g.y * 64);
+  op.run(lhs, rhs, dst);
+}
+
 // Skinny injection and shared-expert gates have fewer than 32 output channels.
 kernel void skinny(device const B *x, device const B *w, device B *y, PARAM,
                    GROUP, LANE) {
@@ -221,4 +236,42 @@ kernel void affine_vector(device const B *x, device const uint *code,
   sum = simd_sum(sum);
   if (!lane)
     out[row * n + g.x] = B(sum);
+}
+// Small dense batches share each unpacked octet across four input rows.
+// Eight lanes reduce independent affine groups for one output channel.
+kernel void affine_short_batch(device const B *x, device const uint *codes,
+                               device const B *scales, device const B *biases,
+                               device B *out, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], size = p[3], rows = p[4],
+       per = 32 / bits;
+  uint col = g.x * 4 + lane / 8, part = lane % 8, first_row = g.y * 4;
+  if (col >= n)
+    return;
+  float sum[4] = {};
+  for (uint group = part; group < k / size; group += 8) {
+    uint weight_group = col * (k / size) + group;
+    float scale = scales[weight_group], bias = biases[weight_group];
+    for (uint offset = 0; offset < size; offset += 8) {
+      uint start = group * size + offset;
+      float decoded[8];
+      for (uint j = 0; j < 8; j++) {
+        uint i = col * k + start + j;
+        uint code = (codes[i / per] >> ((i % per) * bits)) & ((1u << bits) - 1);
+        decoded[j] = fma(float(code), scale, bias);
+      }
+      for (uint r = 0; r < 4 && first_row + r < rows; r++) {
+        float dot = 0;
+        for (uint j = 0; j < 8; j++)
+          dot = fma(float(x[(first_row + r) * k + start + j]), decoded[j], dot);
+        sum[r] += dot;
+      }
+    }
+  }
+  for (uint r = 0; r < 4 && first_row + r < rows; r++) {
+    float y = sum[r];
+    for (ushort step = 4; step; step >>= 1)
+      y += simd_shuffle_down(y, step);
+    if (!part)
+      out[(first_row + r) * n + col] = B(y);
+  }
 }

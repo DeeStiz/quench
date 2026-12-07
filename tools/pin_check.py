@@ -47,3 +47,20 @@ def verify(checkpoint, inputs, wheel):
     for name, expected in inputs["shards"].items():
         if shard_identity(checkpoint / name) != expected:
             raise ValueError(f"checkpoint shard differs: {name}")
+
+
+def verify_gate_bundle(checkpoint, bundle):
+    """Verify the frozen gate inputs before loading weights or measuring either arm."""
+    inventory = bundle / "sha256.json"
+    if (
+        digest(inventory)
+        != "7ba0f98ca43376b379352b26f9218704580f054e0f048b46fd4eed51b550e2d0"
+    ):
+        raise ValueError("unexpected gate fixture inventory")
+    hashes = json.loads(inventory.read_bytes())
+    for name in ("inputs.json", "identity.json", "chunks/hashes.json"):
+        if digest(bundle / name) != hashes[name]:
+            raise ValueError(f"bundle member digest mismatch: {name}")
+    (wheel,) = (bundle / "wheels").glob("*.whl")
+    verify(checkpoint, json.loads((bundle / "inputs.json").read_bytes()), wheel)
+    return json.loads((bundle / "identity.json").read_bytes())
