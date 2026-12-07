@@ -27,6 +27,19 @@ These SHA-256 fingerprints identify the installed oQ4 metadata and prompt encode
 | `encoding_qwen4.py` | `65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7` |
 | `generation_config.json` | `fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc` |
 
+## December 7 MTP update
+
+Qwen refreshed the built-in speculative head for Qwen4-35B-A3B on December 7, 2026. Treat this as a weight revision of the existing adapter. The official BF16 release changed shards 31, 32, and 33 of 33. Those shards also contain backbone tensors. The local Phase 1 loader should open a complete, pinned checkpoint directory and discover the head through its index. [Qwen release diff](https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/e45bb9529f2e6c3f4c2c91984926a3e1619f296d)
+
+| Local checkpoint target | Prior revision | Refreshed revision | Weight shards changed in this pair |
+| --- | --- | --- | --- |
+| mlx-community/Qwen4-35B-A3B-oQ4e-mtp, Step 3 | `1818a053e7a73515b84be7661dd628c4db7e375f` | [`b2ba2a3`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp/commit/b2ba2a33a33b9885ec2795ad418bcf54735499d1) | 3, 4, 7 of 7 |
+| mlx-community/Qwen4-35B-A3B-oQ6e-mtp, Step 5 after memory admission | `4d0d781bd280aa98bddad170406e1837d10f01ce` | [`d60cd03`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp/commit/d60cd0314fde847dc6e2eae7ed757006fefbb7ed) | 4, 5, 10 of 10 |
+
+Each MLX index lists 76 `mtp.*` tensors. Validate their names, shapes, dtypes, affine scales and biases against that revision, including the per-module 8-bit overrides. For incremental acquisition from a matching parent, reuse files with identical content digests and fetch changed files into a separate snapshot. Verify the entire new manifest before selecting it. Key saved MTP state, draft fixtures and reference results by repository, revision and weight identity. Recreate them when the head changes.
+
+The installed TokenAI oQ4 and the planned TokenAI oQ6 use a separately derived backbone. Keep each with its publisher-matched head. A TokenAI refresh can enter the same test when its own provenance and weights are verified. The first base-only completion and the oQ4 kernel gate continue to use the installed checkpoint.
+
 ## Resident weights and SSD access
 
 All sizes below are GiB (2³⁰ bytes). Q4 storage was calculated from the installed safetensors headers. Q6 storage comes from the publisher’s breakdown. Totals were rounded after summation.
