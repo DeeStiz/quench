@@ -510,7 +510,7 @@ class Stage:
                 [q, *caches, picks, partial],
                 [past, r],
                 (2, r, 1),
-                128,
+                64,
             )
         elif r >= 32:
             groups = (r + 3) // 4

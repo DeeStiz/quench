@@ -95,20 +95,29 @@ def main():
             Stage(d, weights, index, name, fields, args.offset)
             with MemoryProbe(d.api.stage_footprint):
                 d.run()
+                print("Sustained graph", name, flush=True)
                 result = window(d, args.seconds)
                 # Per-dispatch timing has separate command submissions. It can
                 # rank costly operations, independently of the whole-stage gate.
-                isolated = []
-                for ordinal, kernel in enumerate(d.names):
-                    measurements = []
-                    for _ in range(5):
+                print("Individual dispatches", name, flush=True)
+                isolated = [{"kernel": kernel, "gpu_seconds": []} for kernel in d.names]
+                # Replay the graph in order. Routing atomics and in-place
+                # activations must see a fresh producer on every pass.
+                for _ in range(5):
+                    for ordinal, measurement in enumerate(isolated):
                         if d.api.stage_run_range(ordinal, ordinal + 1) <= 0:
-                            raise RuntimeError(kernel)
-                        measurements.append(d.api.stage_gpu_seconds())
-                    isolated.append({"kernel": kernel, "gpu_seconds": measurements})
+                            raise RuntimeError(measurement["kernel"])
+                        measurement["gpu_seconds"].append(d.api.stage_gpu_seconds())
                 result["per_dispatch"] = isolated
                 result["graph_buffer_bytes"] = sum(d.sizes.values())
                 report["stages"][name] = result
+                with (args.report.parent / "hardware-stages.jsonl").open(
+                    "a"
+                ) as journal:
+                    print(
+                        json.dumps({"stage": name, "measurements": result}),
+                        file=journal,
+                    )
         finally:
             d.close()
     with args.report.open("x") as stream:

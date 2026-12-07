@@ -153,7 +153,7 @@ class StageTest(unittest.TestCase):
                     [q, k, v, d.upload(chosen), partial],
                     [past, rows],
                     (2, rows, 1),
-                    128,
+                    64,
                 )
             else:
                 groups = (rows + 3) // 4
