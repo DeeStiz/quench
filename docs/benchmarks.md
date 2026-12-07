@@ -19,6 +19,16 @@ The historical December 6, 2026 matched comparison below used an 18-core CPU, 40
 
 The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would reduce that older median by about 10.5% (re-derive the exact delta after Step 0 re-baselining on `v0.8.6rc1`+). Cold and warm tool requests returned the expected call in all seven runs across the three comparison arms, and measured runs produced zero host swapouts. The [Q6 sizing table](qwen4.md) uses a separate two-slot study with affine 8-bit KV. Those footprints estimate the effect of larger weights under that study’s settings.
 
+### Capture reference inputs
+
+Run the capture with the installed TokenAI oQ4 checkpoint and a Python 3.15 environment containing the publisher tokenizer’s dependencies. The verified versions are Transformers 5.25.1, tiktoken 0.14.0, and tokenizers 0.23.3. Choose an existing output directory outside Git and the checkpoint. For example, from the repository root:
+
+```sh
+HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp" "$TMPDIR/qwen4-inputs.json"
+```
+
+The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the pinned oMLX target for the future timing run. Tokenization is offline and needs no model server. Layer activations, long-context workloads, speculative replay and performance samples are captured in subsequent runs.
+
 ### Baselines still to measure
 
 Complete these as **Step 0** on **current oMLX (`v0.8.6rc1` or newer)** (and optionally record **Splash 1.7.8+** where it supports the same checkpoint format) for the matched oQ4 reference arm. The Step 2 inputs are the oQ4 prefill profile, fixtures, and loader measurement below. Record availability of optional drafters and oQ6 separately.

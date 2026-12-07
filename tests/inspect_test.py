@@ -1,0 +1,93 @@
+"""Exercise the native CLI with tiny and deliberately malformed local shards."""
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+RUNNER = Path(sys.argv.pop(1)).resolve()
+WEIGHT = "language_model.model.layers.0.mlp.gate.weight"
+HEAD = "mtp.head.weight"
+SHARD = "weights.safetensors"
+
+
+class InspectTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.index({WEIGHT: SHARD})
+
+    def index(self, weights):
+        (self.root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+
+    def shard(self, header, data, name=SHARD):
+        raw = header.encode() if isinstance(header, str) else json.dumps(header).encode()
+        (self.root / name).write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+
+    def run_inspect(self):
+        return subprocess.run([RUNNER, "inspect", self.root], capture_output=True, text=True)
+
+    def rejects(self):
+        result = self.run_inspect()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr)
+
+    def test_inventory(self):
+        tensor = {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}
+        self.index({WEIGHT: SHARD, HEAD: "head.safetensors"})
+        self.shard({WEIGHT: tensor}, bytes(4))
+        self.shard({HEAD: tensor}, bytes(4), "head.safetensors")
+        result = self.run_inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        totals = json.loads(result.stdout)
+        self.assertEqual((totals["shards"], totals["tensors"]), (2, 2))
+        self.assertEqual(totals["payload_bytes"], {"backbone": 4, "mtp": 4, "ple": 0, "vision": 0})
+        self.assertEqual(totals["shard_file_bytes"], sum(p.stat().st_size for p in self.root.glob("*.safetensors")))
+
+    def test_header_and_ranges(self):
+        for shape, offsets, payload in [
+            ([2], [0, 4], b"x"), ([1], [0, 3], bytes(3)), ([1], [1, 3], bytes(3)),
+            ([-1], [0, 2], bytes(2)), ([2**62, 8], [0, 0], b""), ([0], [0, 0], b"x"),
+        ]:
+            with self.subTest(shape=shape, offsets=offsets):
+                self.shard({WEIGHT: {"dtype": "BF16", "shape": shape, "data_offsets": offsets}}, payload)
+                self.rejects()
+        (self.root / SHARD).write_bytes(struct.pack("<Q", 100))
+        self.rejects()
+
+    def test_overlap_and_index_mismatch(self):
+        tensor = {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}
+        self.index({WEIGHT: SHARD, HEAD: SHARD})
+        self.shard({WEIGHT: tensor, HEAD: tensor}, bytes(4))
+        self.rejects()
+        self.shard({WEIGHT: tensor}, bytes(2))
+        self.rejects()
+        self.index({WEIGHT: SHARD})
+        self.shard({HEAD: tensor}, bytes(2))
+        self.rejects()
+        raw = json.dumps({WEIGHT: tensor})
+        self.shard(raw[:-1] + "," + raw[1:], bytes(2))
+        self.rejects()
+
+    def test_snapshot_symlink(self):
+        tensor = {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}
+        self.shard({WEIGHT: tensor}, bytes(2), "cached-blob")
+        (self.root / SHARD).symlink_to("cached-blob")
+        result = self.run_inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_local_regular_files(self):
+        self.index({WEIGHT: "../elsewhere"})
+        self.rejects()
+        self.index({WEIGHT: SHARD})
+        (self.root / SHARD).symlink_to("/dev/null")
+        self.rejects()
+
+
+if __name__ == "__main__":
+    unittest.main()
