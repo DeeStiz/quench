@@ -19,7 +19,7 @@ Median synchronized stage times on full 2,048-row chunks, in milliseconds. "Befo
 | Gated DeltaNet, 63,488 | 11.21 | 6.66 | 6.67 | 3.85, 4.16 |
 | Routed MoE, 32,768 | 8.68 | 8.21 | 8.74 | 3.62, 3.97 |
 
-Warm per-dispatch GPU times for the 32K DeltaNet graph, same inputs:
+Warm per-dispatch GPU times for the 32K DeltaNet graph, same inputs. The "after" probe applied row reuse to every dense projection, including `in_proj_a` and `in_proj_b`, which the committed rule leaves on the old kernel:
 
 | Projection | Before | After |
 | --- | ---: | ---: |
@@ -29,9 +29,9 @@ Warm per-dispatch GPU times for the 32K DeltaNet graph, same inputs:
 | Whole stage | 10.8 | 6.2 |
 
 - **Tile count.** On `in_proj_qkv`, two row tiles took 2.83 ms, four took 2.17 ms and eight took 2.55 ms.
-- **Unpacking is not the whole cost.** Unpacking all QKV weights first and using the plain 32×32 `projection` kernel still took 4.2 ms. Most of the gain comes from running several row tiles against one resident weight tile.
+- **Unpacking is not the whole cost.** Unpacking all QKV weights first and using the plain 32×32 `projection` kernel still took 4.2 ms, against 4.6 ms with unpacking in the tile loop.
 - **Small outputs lose.** The 32-channel `in_proj_a` and `in_proj_b` projections went from 0.09 ms to 0.14 ms with row reuse, so they keep the old kernel.
-- **Other stages.** In a warm A/B on identical inputs, each hyper-connection stage fell from about 1.68 ms to 1.40 ms of GPU time and MoE from 8.4 ms to 7.9 ms. The gate's hyper-connection medians vary by several milliseconds between runs and do not resolve that difference.
+- **Other stages.** In a warm A/B on identical inputs, the attention hyper-connection fell from 1.68 ms to 1.40 ms of GPU time, the MLP hyper-connection from 1.82 ms to 1.54 ms and MoE from 8.4 ms to 7.9 ms. The gate's hyper-connection medians vary by several milliseconds between runs and do not resolve that difference.
 
 ## What is left in these stages
 
