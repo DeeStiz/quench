@@ -38,7 +38,7 @@ build/router.air: src/router.metal | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/stages.air build/packed.air build/delta.air build/sparse.air
+STAGE_AIR = build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
