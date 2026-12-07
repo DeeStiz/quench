@@ -44,15 +44,34 @@ The 12.0-second target needs 1.41 seconds off the 13.413-second median. With the
 Run the gate once the loader can read the installed oQ4 tensors, before building the rest of the engine.
 
 1. Write standalone Metal kernels for routed experts, Gated DeltaNet, and sparse attention. Use the checkpoint’s packed weights, its real shapes, and 16-bit activations. Include a variant that groups prompt tokens by expert, with its routing and scatter costs.
-2. Time each kernel against the oMLX path for the same stage, on the same tensors and inputs, on the same Mac. Alternate the order and record repeats and ranges. Check that outputs match within a documented tolerance.
+2. Time each kernel against the oMLX path for the same stage, on the same tensors and inputs, on the same Mac. Alternate the order and record repeats and ranges. Check that outputs match the [per-layer fixtures](#per-layer-activation-fixtures) within a documented tolerance.
 3. Weight each stage’s saving by its share of the 64K first-token window to project the end-to-end saving.
 
 Continue to the engine if the projected kernel saving plus any measured host saving reaches 1.41 seconds. Credit host time only where the host-sensitivity baseline or a non-GPU breakdown supports it, and credit none until then. An isolated 7% kernel gain disappeared end to end in the earlier trials, so treat a projection near the threshold as unproven. If the projection falls short, restate the speed target before building. Decode throughput and model load are the candidates, once their baselines exist.
 
+## Per-layer activation fixtures
+
+Final logits show that a 40-layer model diverged. They do not show where. Record intermediate values from the oMLX reference so the native engine can be checked one layer at a time.
+
+Capture each fixture from the pinned checkpoint and oMLX revision at 16-bit activations, with MTP off and then on. Use fixed prompt token IDs: a short prompt, a multi-turn chat, a tool call, and one prompt long enough to exercise sparse attention and prefix reuse. For long prompts, record a fixed set of token positions to bound the size.
+
+| Point | What to record |
+| --- | --- |
+| Input | Token IDs, embedding output, and the bigram and trigram row IDs and the lookup result at layer 2 |
+| Each of the 40 layers | Layer input and output, including the hyper-connection streams, and the output of the Gated DeltaNet or sparse-attention block |
+| Each MoE | Router scores, the eight selected expert IDs with their weights, and the combined expert output |
+| State | Gated DeltaNet recurrent state, attention keys and values, and sparse-attention indices after the prompt and after each decoded token |
+| Output | Final normalization output, logits, and the chosen token |
+| MTP | Draft tokens, the head’s own state, and each accept or reject decision |
+
+Compare IDs, indices, and decisions exactly. Compare floating-point tensors within a documented tolerance for each point, and report the first point that exceeds it. Record the margin between the eighth and ninth router scores, because a near tie can select a different expert within tolerance. Check the CPU reference against the fixtures first, then the Metal backend against both.
+
+The same fixtures supply inputs and expected outputs for the [kernel gate](#kernel-gate). Store them outside Git with a manifest of the checkpoint, oMLX revision, settings, prompt token IDs, and file hashes. They derive from the model weights, so settle redistribution rights before publishing them.
+
 ## How to claim a result
 
 1. Pin the checkpoint, tokenizer and chat serialization, engine revision, OS, hardware, model settings, and prompt token IDs. Record KV precision, MTP settings, context, prompt-cache state, output budget, and active request count.
-2. Compare token IDs with the reference tokenizer. Check base logits with a documented numerical tolerance and inspect greedy output at divergence points. Include multi-turn chat, tool arguments, long-context retrieval, and both accepted and rejected speculative drafts. Check that prefix reuse restores the same conversation state.
+2. Compare token IDs with the reference tokenizer. Check the [per-layer fixtures](#per-layer-activation-fixtures) and base logits with a documented numerical tolerance, and inspect greedy output at divergence points. Include multi-turn chat, tool arguments, long-context retrieval, and both accepted and rejected speculative drafts. Check that prefix reuse restores the same conversation state.
 3. Run the native candidate and the then-current oMLX baseline sequentially on the same Mac. Alternate their order, warm each as specified, and record repeats and ranges. Use isolated cache directories, distinguish process start from prompt-cache misses, and release the machine’s memory between engines.
 4. Report client time to first visible token or tool delta, steady-state decoded tokens per second, end-to-end response time, physical footprint, swap deltas, and correctness. Report process start to first token as its own figure. Include a short chat, cold and warm 8K coding, cold and warm 64K retrieval, a fixed-length guide, and an overlap run reported separately.
 5. A speed result needs repeatable improvement under equivalent conditions. Report the workload and precision with the result. Treat native oQ6 capacity, oQ6 quality, and oQ6 speed as separate measurements. Publish reusable fixtures and a baseline manifest alongside any public performance claim.

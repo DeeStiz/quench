@@ -10,13 +10,13 @@ The first deliverable is a native text completion from the existing **`TokenAI-z
 | --- | --- |
 | [Runtime and model compatibility](docs/runtime.md) | Native execution, architecture adapters, Hugging Face imports, and memory planning from small Macs to large workstations. |
 | [Qwen4 adapter and memory budget](docs/qwen4.md) | Exact first checkpoint, tokenizer, mixed precision, SSD-backed embeddings, MTP, and the Q6 fit estimate. |
-| [Benchmarks and acceptance](docs/benchmarks.md) | Measured oMLX baselines, the kernel gate, correctness checks, and the proposed 12-second time-to-first-token target. |
+| [Benchmarks and acceptance](docs/benchmarks.md) | Measured oMLX baselines, the kernel gate, per-layer fixtures, correctness checks, and the proposed 12-second time-to-first-token target. |
 
 ## Implementation order
 
 1. Open the installed Q4 in place. Verify tensor inventory, quantization layouts, and token IDs for plain text, multi-turn chat, and a tool call.
 2. Pass the [kernel gate](docs/benchmarks.md#kernel-gate) before building the rest of the engine. Write custom Metal kernels for routed experts, Gated DeltaNet, and sparse attention at the checkpoint’s shapes. Time them against oMLX’s kernels on the same tensors.
-3. Generate text through the C/Metal engine. Match the reference with base decoding first, then enable the checkpoint’s multi-token prediction (MTP) head and verify accepted and rejected drafts.
+3. Generate text through the C/Metal engine. Match the reference layer by layer with base decoding first, using the [per-layer fixtures](docs/benchmarks.md#per-layer-activation-fixtures), then enable the checkpoint’s multi-token prediction (MTP) head and verify accepted and rejected drafts.
 4. Bound memory during loading, prompt processing, and generation. Compare short, 8K, and 64K workloads on the M5 Max and profile the first GPU bottleneck.
 5. Run the matching published oQ6 through the same adapter. Measure quality, peak physical footprint, swap activity, and latency. Choose the available context and concurrency from those measurements.
 6. Add a second architecture and tokenizer, such as Llama 3.2, to exercise the adapter interface. Validate smaller machines and larger configurations as hardware becomes available. Physical memory, Metal limits, model layout, and user workload determine the supported range.
