@@ -151,7 +151,11 @@ static double uptime(void) {
   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 }
 
-double stage_run_range(uint32_t begin, uint32_t end) {
+// Encodes ops [begin, end) into one command buffer and waits for completion.
+// barrier[i - begin] selects a full dispatch barrier before op i; NULL keeps
+// one before every op after the first. Omitting a barrier between dependent
+// ops races, so callers may do that only for timing probes.
+double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
   if (begin >= end || end > ops.count)
     return -1;
   @autoreleasepool {
@@ -170,7 +174,7 @@ double stage_run_range(uint32_t begin, uint32_t end) {
     BOOL first = YES;
     for (uint32_t i = begin; i < end; ++i) {
       StageOp *op = ops[i];
-      if (!first)
+      if (!first && (!barrier || barrier[i - begin]))
         [enc barrierAfterEncoderStages:MTLStageDispatch
                    beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:MTL4VisibilityOptionDevice];
@@ -209,6 +213,10 @@ double stage_run_range(uint32_t begin, uint32_t end) {
     return woke - start;
   }
 }
+double stage_run_range(uint32_t begin, uint32_t end) {
+  return stage_run_mask(begin, end, NULL);
+}
+uint32_t stage_op_count(void) { return (uint32_t)ops.count; }
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
 
 void stage_close(void) {
