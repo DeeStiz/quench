@@ -2,7 +2,19 @@
 
 This repository holds the design for a local model runner. A user supplies a Hugging Face model ID or an existing checkpoint directory. Before downloading weights, the runner reports compatibility, download and disk requirements, and the context it expects to fit on that Mac. The engine uses C23 on the host, Objective-C at the Metal boundary, and the latest Metal frameworks (Metal 4, Metal Performance Primitives, and Metal Shading Language) for GPU compute. Runtime capability queries target Apple M1–M6 today and remain open-ended for future Apple M-series chips.
 
-The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. Engine implementation and native benchmarks are future work. The only code so far is [`include/stdbit.h`](include/stdbit.h) and its test. [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
+The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. The native CLI currently inspects the on-disk tensor inventory. Native generation and GPU benchmarks are upcoming milestones. [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
+
+## Inspect a local checkpoint
+
+Build on macOS with Apple Clang, Make, pkg-config and Jansson (Homebrew packages `pkgconf` and `jansson`). From the repository root:
+
+```sh
+make
+build/runner inspect "$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
+make test PYTHON=python3.15
+```
+
+The inspector reads the index and shard headers, validates tensor shapes and byte ranges, and reports exact payload bytes for the backbone, MTP, offloaded embedding table, and vision encoder. It supports the first checkpoint’s BF16, U32, and I64 storage types. Runtime memory admission also needs KV, scratch and staging measurements. The [offline reference capture](docs/benchmarks.md#capture-reference-inputs) produces the tokenizer fixtures and full shard identities used to anchor later comparisons.
 
 ## Engineering plan
 
