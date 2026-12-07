@@ -20,3 +20,20 @@ build:
 test: build/runner build/stdbit_test
 	build/stdbit_test
 	$(PYTHON) tests/inspect_test.py build/runner
+	$(PYTHON) tests/tool_timing_test.py
+
+# Override METALC when the optional Metal component is mounted outside xcrun's path.
+METALC ?= xcrun -sdk macosx metal
+MACOS_SDK = $(shell xcrun -sdk macosx --show-sdk-path)
+
+.PHONY: router-probe
+router-probe: build/router_gate build/router.metallib
+
+build/router_gate: src/router_gate.m | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework Metal $< -o $@
+
+build/router.air: src/router.metal | build
+	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
+
+build/router.metallib: build/router.air
+	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<

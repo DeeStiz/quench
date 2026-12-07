@@ -2,6 +2,8 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
+The December 7 pinned run includes cold and warm 64K timings, activation fixtures, representative stage timings, and a measured native router comparison. The four-stage gate remains open. [Pinned reference and gate results](kernel-gate-run.md)
+
 ## Existing oMLX measurements
 
 The historical December 6, 2026 matched comparison below used an 18-core CPU, 40-core GPU M5 Max MacBook Pro, macOS 27.2.1, and a local oMLX build at `b7a08502be611891f2bfc18639f2b796825fcbb3`. The figures are medians for the Python 3.15.2 JIT-off arm, with two runs. The model was loaded, MTP and SSD embedding offload were enabled, prefill used 16-bit activations, packed KV was disabled, and the server had one request slot and a 28 GiB memory guard. “Cold” here means a prefix-cache miss with the model already resident. Model loading is a separate measurement.
@@ -27,7 +29,7 @@ Run the capture with the installed TokenAI oQ4 checkpoint and a Python 3.15 envi
 HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp" "$TMPDIR/qwen4-inputs.json"
 ```
 
-The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the pinned oMLX target for the future timing run. Tokenization is offline and needs no model server. Layer activations, long-context workloads, speculative replay and performance samples are captured in subsequent runs.
+The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the oMLX revision used for the timing run. Tokenization is offline and needs no model server. The December 7 run used this manifest for four short activation fixtures and captured stage boundaries on a separate 64K serving request. Speculative draft replay remains pending. [Capture and replay](kernel-gate-run.md#reproduce-the-run)
 
 ### Baselines still to measure
 

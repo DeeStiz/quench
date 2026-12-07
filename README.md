@@ -2,7 +2,7 @@
 
 This repository holds the design for a local model runner. A user supplies a Hugging Face model ID or an existing checkpoint directory. Before downloading weights, the runner reports compatibility, download and disk requirements, and the context it expects to fit on that Mac. The engine uses C23 on the host, Objective-C at the Metal boundary, and the latest Metal frameworks (Metal 4, Metal Performance Primitives, and Metal Shading Language) for GPU compute. Runtime capability queries target Apple M1–M6 today and remain open-ended for future Apple M-series chips.
 
-The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. The native CLI currently inspects the on-disk tensor inventory. Native generation and GPU benchmarks are upcoming milestones. [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
+The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. The native CLI currently inspects the on-disk tensor inventory. The standalone Metal 4 router probe has been measured against the pinned oMLX reference. Native generation remains gated. [Kernel gate results](docs/kernel-gate-run.md) [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
 
 ## Inspect a local checkpoint
 
