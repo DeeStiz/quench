@@ -4,6 +4,7 @@
 using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
+#include "bf16_gate.h"
 #define PARAM constant uint *p [[buffer(15)]]
 #define GLOBAL uint i [[thread_position_in_grid]]
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -27,8 +28,8 @@ kernel void normalize_rope(device const B *x, device const B *weight,
     if (j < 64) {
       uint peer = j ^ 32u, frequency = j % 32;
       float u = B(float(x[base + peer]) * inv * (1.f + float(weight[peer])));
-      float angle =
-          float(positions[row]) * pow(10000000.f, -float(frequency) / 32.f);
+      float angle = float(positions[row]) *
+                    (1.f / precise::pow(10000000.f, float(frequency) / 32.f));
       v = v * cos(angle) + (j < 32 ? -u : u) * sin(angle);
     }
     out[(row * heads + h) * d + j] = B(v);
@@ -214,6 +215,188 @@ kernel void attention_gate(device const float *partial, device const B *qgate,
     z += partial[base + s * 258 + 257] * w;
     v += partial[base + s * 258 + d] * w;
   }
-  float gate = qgate[head * 512 + 256 + d];
-  out[i] = B(float(B(v / z)) * float(B(1.f / (1.f + exp(-gate)))));
+  B gate = qgate[head * 512 + 256 + d];
+  out[i] = B(float(B(v / z)) * float(gate_probability(gate)));
+}
+
+// Pack four queries from the same KV head for a 32-row tensor tile.
+kernel void pack_queries(device const B *q, device B *packed, PARAM, GLOBAL) {
+  uint tile = i / (32 * 256), local = i % (32 * 256),
+       row = tile / 2 * 4 + local / (8 * 256);
+  if (tile >= 2 * ((p[0] + 3) / 4))
+    return;
+  packed[i] =
+      row < p[0] ? q[(row * 2 + tile % 2) * 8 * 256 + local % (8 * 256)] : B(0);
+}
+
+// Adjacent causal queries share contiguous 32-token tiles. Most tiles
+// bind the original cache; only the last unaligned cache tile needs padding.
+kernel void attention_dense_tile(device B *packed, device B *keys,
+                                 device B *values, device float *partial, PARAM,
+                                 GROUP, LANE,
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint total = p[0] + p[1], row0 = g.y * 4, kv = g.x, split = g.z;
+  uint limit = min(total, p[0] + row0 + 4);
+  threadgroup B bank[32 * 256], high[32 * 32], low[32 * 32];
+  threadgroup float logits[32 * 32], maxima[32], sums[32], scale[32];
+
+  using shape = dextents<int, 2>;
+  tensor<device B, shape, tensor_inline> query(
+      packed + (g.y * 2 + kv) * 32 * 256, shape(256, 32));
+  tensor<device B, shape, tensor_inline> key_cache(keys + kv * total * 256,
+                                                   shape(256, total)),
+      value_cache(values + kv * total * 256, shape(256, total));
+  tensor<threadgroup B, shape, tensor_inline> key_bank(bank, shape(256, 32)),
+      value_bank(bank, shape(256, 32));
+  tensor<threadgroup B, shape, tensor_inline> upper(high, shape(32, 32)),
+      lower(low, shape(32, 32));
+  tensor<threadgroup float, shape, tensor_inline> dots(logits, shape(32, 32));
+  constexpr auto qspec = matmul2d_descriptor(32, 32, 256, false, true);
+  constexpr auto vspec =
+      matmul2d_descriptor(32, 256, 32, false, false, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qspec, execution_simdgroups<4>> qk;
+  matmul2d<vspec, execution_simdgroups<4>> pv;
+  auto acc =
+      pv.get_destination_cooperative_tensor<decltype(upper),
+                                            decltype(value_bank), float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < acc.get_capacity(); i++)
+    if (acc.is_valid_element(i))
+      acc[i] = 0;
+  if (tid < 32) {
+    maxima[tid] = -INFINITY;
+    sums[tid] = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint first = split * 32; first < limit; first += 8 * 32) {
+    bool full = first + 32 <= total;
+    if (full) {
+      auto slice = key_cache.slice(0, first);
+      qk.run(query, slice, dots);
+    } else {
+      for (uint i = tid; i < 32 * 64; i += 128) {
+        uint t = first + i / 64;
+        ((threadgroup bfloat4 *)bank)[i] =
+            t < total
+                ? *(device const bfloat4 *)(keys + (kv * total + t) * 256 +
+                                            4 * (i % 64))
+                : bfloat4(0);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      qk.run(query, key_bank, dots);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = sg; h < 32; h += 4) {
+      bool valid = first + lane < limit && first + lane <= p[0] + row0 + h / 8;
+      float score = valid ? logits[h * 32 + lane] * (1.f / 16.f) : -INFINITY;
+      float peak = max(maxima[h], simd_max(score));
+      float prev = isinf(peak) ? 1.f : exp(maxima[h] - peak),
+            w = valid ? exp(score - peak) : 0.f;
+      B top = B(w);
+      high[h * 32 + lane] = top;
+      low[h * 32 + lane] = B(w - float(top));
+      float sum = simd_sum(w);
+      if (!lane) {
+        sums[h] = sums[h] * prev + sum;
+        maxima[h] = peak;
+        scale[h] = prev;
+      }
+    }
+    if (!full)
+      for (uint i = tid; i < 32 * 64; i += 128) {
+        uint t = first + i / 64;
+        ((threadgroup bfloat4 *)bank)[i] =
+            t < total
+                ? *(device const bfloat4 *)(values + (kv * total + t) * 256 +
+                                            4 * (i % 64))
+                : bfloat4(0);
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < acc.get_capacity(); j++)
+      if (acc.is_valid_element(j))
+        acc[j] *= scale[acc.get_multidimensional_index(j)[1]];
+    if (full) {
+      auto slice = value_cache.slice(0, first);
+      pv.run(upper, slice, acc);
+      pv.run(lower, slice, acc);
+    } else {
+      pv.run(upper, value_bank, acc);
+      pv.run(lower, value_bank, acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < acc.get_capacity(); j++)
+    if (acc.is_valid_element(j)) {
+      auto pos = acc.get_multidimensional_index(j);
+      uint head = pos[1], d = pos[0], row = row0 + head / 8;
+      if (row < p[1]) {
+        uint base = (((row * 2 + kv) * 8 + head % 8) * 8 + split) * 258;
+        partial[base + d] = acc[j];
+        if (!d) {
+          partial[base + 256] = maxima[head];
+          partial[base + 257] = sums[head];
+        }
+      }
+    }
+}
+// Each selected block owns four adjacent KV tokens. Update the online softmax
+// once per block, loading two contiguous BF16 vectors per lane and token.
+kernel void attention_blocks(device const B *q, device const B *k,
+                             device const B *v, device const uint *selected,
+                             device float *partial, PARAM, GROUP, LANE) {
+  uint row = g.y, head = g.x, split = g.z, total = p[0] + p[1],
+       end = p[0] + row + 1;
+  uint full = end / 4, kept = min(full, 512u),
+       blocks = kept + uint(end % 4 != 0);
+  uint qbase = (row * 16 + head) * 256 + lane * 8;
+  float4 lo = float4(*(device const bfloat4 *)(q + qbase)) * .0625f;
+  float4 hi = float4(*(device const bfloat4 *)(q + qbase + 4)) * .0625f;
+  float4 a = 0, b = 0;
+  float peak = -INFINITY, sum = 0;
+  for (uint block = split; block < blocks; block += 8) {
+    uint physical = block == kept
+                        ? full
+                        : (full <= 512 ? block : selected[row * 512 + block]);
+    uint count = block == kept ? end % 4 : 4;
+    uint base = ((head / 8) * total + physical * 4) * 256 + lane * 8;
+    float4 scores = -INFINITY;
+    for (uint i = 0; i < 4; i++) {
+      if (i < count) {
+        uint pos = base + i * 256;
+        auto k0 = float4(*(device const bfloat4 *)(k + pos));
+        auto k1 = float4(*(device const bfloat4 *)(k + pos + 4));
+        scores[i] = simd_sum(dot(lo, k0) + dot(hi, k1));
+      }
+    }
+    float top =
+        max(peak, max(max(scores.x, scores.y), max(scores.z, scores.w)));
+    float rescale = exp(peak - top);
+    float4 weights = exp(scores - top);
+    a *= rescale;
+    b *= rescale;
+    for (uint i = 0; i < 4; i++)
+      if (i < count) {
+        uint pos = base + i * 256;
+        a = fma(float4(*(device const bfloat4 *)(v + pos)), float4(weights[i]),
+                a);
+        b = fma(float4(*(device const bfloat4 *)(v + pos + 4)),
+                float4(weights[i]), b);
+      }
+    sum = sum * rescale + dot(weights, float4(1));
+    peak = top;
+  }
+  uint base = ((row * 16 + head) * 8 + split) * 258;
+  // Partial records have a 258-float stride, so use scalar stores.
+  for (uint i = 0; i < 4; i++) {
+    partial[base + lane * 8 + i] = a[i];
+    partial[base + lane * 8 + 4 + i] = b[i];
+  }
+  if (!lane) {
+    partial[base + 256] = peak;
+    partial[base + 257] = sum;
+  }
 }
