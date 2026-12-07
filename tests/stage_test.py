@@ -177,6 +177,40 @@ class StageTest(unittest.TestCase):
                     actual[..., part], expected[..., part], f"{name} {past} {rows}"
                 )
 
+    def test_fused_index_scores_match_two_pass(self):
+        d = self.d
+        rng = np.random.default_rng(7)
+        for rows, width in ((5, 64), (37, 96), (64, 32), (40, 160)):
+            count = (rows * 4 + 31) // 32 * 32
+            bits = lambda n: (
+                rng.standard_normal(n, dtype=np.float32).view(np.uint32) >> 16
+            ).astype(np.uint16)
+            q = d.upload(bits(count * 128))
+            k = d.upload(bits(width * 128))
+            scores = d.alloc(count * width * 4)
+            two_pass, fused = d.alloc(rows * width * 4), d.alloc(rows * width * 4)
+            begin = d.count()
+            groups = (width // 32, count // 32, 1)
+            d.op("index_scores", [q, k, scores], [count, width], groups, 128)
+            d.flat("reduce_scores", [scores, two_pass], rows * width, rows, width)
+            d.run_range(begin, d.count())
+            expected = d.read(two_pass, (rows, width), "uint32")
+            self.assertTrue(np.any(expected))
+            for m, n in ((32, 128),):
+                begin = d.count()
+                d.op(
+                    f"index_scores_reduced_{m}x{n}",
+                    [q, k, fused],
+                    [count, width, rows],
+                    (-(-width // n), -(-count // m), 1),
+                    128,
+                )
+                d.view(fused, (rows, width), "uint32")[:] = 0
+                d.run_range(begin, d.count())
+                np.testing.assert_array_equal(
+                    d.read(fused, (rows, width), "uint32"), expected, f"{m}x{n}"
+                )
+
     def test_sparse_cutoff_ties_and_future_blocks(self):
         d = self.d
         past, rows, width = 4 * 520 - 2, 8, 544

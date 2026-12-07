@@ -528,16 +528,16 @@ class Stage:
             iq = normalized(
                 raw, "indexer.q_layernorm", 128, 4, 640, 128, r, pos, (count + 3) // 4
             )
-            scores = d.alloc(count * width * 4)
+            # Scores for the four heads are summed in the scoring tile, so
+            # the per-head FP32 matrix never reaches device memory.
+            combined = d.alloc(r * width * 4)
             d.op(
-                "index_scores",
-                [iq, bank, scores],
-                [count, width],
-                (width // 32, count // 32, 1),
+                "index_scores_reduced_32x128",
+                [iq, bank, combined],
+                [count, width, r],
+                ((width + 127) // 128, count // 32, 1),
                 128,
             )
-            combined = d.alloc(r * width * 4)
-            d.flat("reduce_scores", [scores, combined], r * width, r, width)
             d.op("select_blocks", [combined, picks], [past, width], (r, 1, 1), 256)
         splits = 1 if r >= 32 else 8
         partial = d.alloc(r * 16 * splits * 258 * 4)
