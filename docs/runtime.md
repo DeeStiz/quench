@@ -18,11 +18,21 @@ runner run MODEL
 
 | Component | Responsibility |
 | --- | --- |
-| C17 host | Checkpoint I/O, tokenization and chat formatting, request scheduling, cancellation, and streaming. Expose a small C interface for the CLI, local server, and future app integrations. |
+| C23 host | Checkpoint I/O, tokenization and chat formatting, request scheduling, cancellation, and streaming. Expose a small C interface for the CLI, local server, and future app integrations. |
 | Architecture adapter | Map published tensors to model operations. Declare attention and recurrent state shapes, routing, position encoding, optional heads and modalities, and state transitions for prompt, decode, and speculative rollback. |
 | Execution planner | Create reusable prompt and decode plans. Choose kernel variants by tensor shape, batch size, quantization, and detected device features. Allocate scratch space according to its lifetime. |
 | CPU backend | Provide a numerical reference for individual operations and a fallback where appropriate. Use Accelerate or ARM NEON when a measured CPU path is worthwhile. |
 | Metal backend | Submit compute through a small Objective-C bridge. Keep weights packed and combine unpacking with matrix multiplication where that reduces traffic. Retain attention and recurrent state across tokens. Return selected tokens or requested scores to the host. |
+
+### Language standard
+
+Build the engine as C23 (`-std=c23`) with Apple Clang. Keep the public C interface header valid as C11 so Swift and other compilers can import it. Set the standard per target, because a vendored C dependency may not compile as C23.
+
+Use `<stdckdint.h>` for offset and size arithmetic on checkpoint metadata. Use `<stdbit.h>` for bit counts, bit widths, and rounding to a power of two. The macOS 27.2 SDK does not ship `<stdbit.h>`, so the repository carries [`include/stdbit.h`](../include/stdbit.h). Put `include/` on the include path. The header forwards to a system `<stdbit.h>` when one exists. Its functions are `static inline`, and its type-generic macros accept the five standard unsigned integer types.
+
+```text
+mkdir -p build && clang -std=c23 -Wall -Wextra -Wconversion -Iinclude tests/stdbit_test.c -o build/stdbit_test && build/stdbit_test
+```
 
 Prompt processing can reuse weights across many tokens in a tiled matrix multiply. Single-chat decoding typically reads the active weights for each step, so memory bandwidth matters. Start with a baseline Metal path suitable for early Apple Silicon and select hardware-accelerated tensor operations where supported and measured. The CPU can prepare upcoming embedding reads while the GPU works. Routed experts that can execute independently are candidates for CPU/GPU overlap if the gain survives synchronization and shared bandwidth costs. [Apple’s M5 inference analysis](https://machinelearning.apple.com/research/exploring-llms-mlx-m5) · [Accelerate](https://developer.apple.com/documentation/accelerate)
 
