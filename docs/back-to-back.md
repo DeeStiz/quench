@@ -36,7 +36,7 @@ Medians of 32 kept dispatches per engine, in milliseconds, for two full runs:
 | MLP hyper-connection, 65,531 | 0.46 | 0.31 | 0.32 | 0.18 | 0.32 | 0.22 |
 
 - **Dense stages.** On full 2,048-row and 2,043-row chunks, MoE is 0.07 to 0.35 ms behind oMLX (the 32,768 case is unresolved: oMLX's four rounds span 3.81 to 4.02 ms in run 1 and one is slower than native), DeltaNet 0.35 to 0.51 ms and the hyper-connections 0.17 to 0.25 ms. Native GPU time alone is at or above the oMLX wall time in most of these cases, so the remainder is in the kernels as well as the harness.
-- **Sparse attention.** Native takes 6.8 ms against 3.5 to 3.6 ms at offset 0 and 13.4 to 13.5 ms against 12.0 to 12.1 ms at 63,488. It is level at 32,768 and about 2.7 ms ahead on the four-row tail. The last alternating gate, for comparison, in milliseconds:
+- **Sparse attention.** The offset-0 figures predate the [dense attention kernel](dense-attention.md). Native takes 6.8 ms against 3.5 to 3.6 ms at offset 0 and 13.4 to 13.5 ms against 12.0 to 12.1 ms at 63,488. It is level at 32,768 and about 2.7 ms ahead on the four-row tail. The last alternating gate, for comparison, in milliseconds:
 
   | Incoming offset | Native wall, gate | Back to back | oMLX wall, gate | Back to back |
   | --- | ---: | ---: | ---: | ---: |

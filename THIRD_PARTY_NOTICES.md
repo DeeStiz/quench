@@ -2,7 +2,7 @@
 
 ## MLX
 
-The tiling and double-buffered weight staging in [staged.metal](src/staged.metal) follow `qmm_t_nax_staged_impl` and the fragment layout in MLX 0.32.5 (`mlx/backend/metal/kernels/quantized_nax.h` and `steel/gemm/nax.h`), <https://github.com/ml-explore/mlx>. MLX is distributed under the following license.
+The tiling and double-buffered weight staging in [staged.metal](src/staged.metal) follow `qmm_t_nax_staged_impl` and the fragment layout in MLX 0.32.5 (`mlx/backend/metal/kernels/quantized_nax.h` and `steel/gemm/nax.h`), <https://github.com/ml-explore/mlx>. The tiling in [dense_attention.metal](src/dense_attention.metal) follows `attention_nax_dsplit` (`steel/attn/kernels/steel_attention_nax.h`). MLX is distributed under the following license.
 
 ```
 MIT License

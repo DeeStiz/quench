@@ -551,15 +551,12 @@ class Stage:
                 64,
             )
         elif r >= 32:
-            groups = (r + 3) // 4
-            packed = d.alloc(groups * 2 * 32 * 256 * 2)
-            d.flat("pack_queries", [q, packed], groups * 2 * 32 * 256, r)
             d.op(
-                "attention_dense_tile",
-                [packed, *caches, partial],
+                "attention_dense_staged",
+                [q, *caches, partial],
                 [past, r],
-                (2, groups, 1),
-                128,
+                (16, (r + 63) // 64, 1),
+                256,
             )
         else:
             d.op(
