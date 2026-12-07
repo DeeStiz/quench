@@ -1,8 +1,8 @@
 # Native LLM inference on Apple Silicon
 
-This repository holds the design for a local model runner. A user supplies a Hugging Face model ID or an existing checkpoint directory. Before downloading weights, the runner reports compatibility, download and disk requirements, and the context it expects to fit on that Mac. The engine uses C17 on the host, Objective-C at the Metal boundary, and Metal Shading Language for GPU compute.
+This repository holds the design for a local model runner. A user supplies a Hugging Face model ID or an existing checkpoint directory. Before downloading weights, the runner reports compatibility, download and disk requirements, and the context it expects to fit on that Mac. The engine uses C23 on the host, Objective-C at the Metal boundary, and Metal Shading Language for GPU compute.
 
-The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. Implementation and native benchmarks are future work. [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
+The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. Engine implementation and native benchmarks are future work. The only code so far is [`include/stdbit.h`](include/stdbit.h) and its test. [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
 
 ## Engineering plan
 
