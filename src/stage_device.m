@@ -161,8 +161,11 @@ double stage_run_range(uint32_t begin, uint32_t end) {
     [command beginCommandBufferWithAllocator:allocator];
     [command useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
-    if (!enc)
+    if (!enc) {
+      // Close the shared buffer so the next submission can begin it again.
+      [command endCommandBuffer];
       return -1;
+    }
     double created = uptime();
     BOOL first = YES;
     for (uint32_t i = begin; i < end; ++i) {

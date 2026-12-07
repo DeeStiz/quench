@@ -1,6 +1,6 @@
 # Stage submission overhead
 
-**Step 3 stays on hold.** Reusing one command allocator and command buffer removes about 0.3 ms of wall time per stage when stages are submitted back to back. The alternating gate does not show it: there the native wall median still exceeds native GPU time by 0.16 to 0.70 ms, and the native median is still higher than pinned oMLX in 18 of 20 cases. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Staged projection kernel](staged-projection.md)
+**Step 3 stays on hold.** Reusing one command allocator and command buffer removes 0.14 to 0.35 ms of wall time per stage in three of four back-to-back probes; the 32K MoE stage did not change. The alternating gate does not show it: there the native wall median still exceeds native GPU time by 0.16 to 0.70 ms, and the native median is still higher than pinned oMLX in 18 of 20 cases. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Staged projection kernel](staged-projection.md)
 
 ## Where the wall time went
 
@@ -16,7 +16,7 @@
 | GPU time | 4.17 | 12.82 | 4.21 | 12.59 |
 
 - **What changed.** The harness created a command allocator and command buffer for every submission. It now keeps one of each and resets the allocator, which is safe because each submission waits for completion.
-- **Back-to-back gain.** Wall minus GPU time fell from 0.50 to 0.18 ms for DeltaNet, 0.51 to 0.16 ms for the attention hyper-connection and 0.30 to 0.16 ms for the four-row MoE tail. The 32K MoE stage measured 0.32 and 0.33 ms.
+- **Back-to-back gain.** Wall minus GPU time fell from 0.50 to 0.18 ms for DeltaNet, 0.51 to 0.16 ms for the attention hyper-connection and 0.30 to 0.16 ms for the four-row MoE tail. The 32K MoE stage did not improve: 0.32 ms before and 0.33 ms after. The reason is unexplained.
 - **What remains back to back.** About 0.08 ms from commit to GPU start and 0.08 ms from GPU end to the waiting thread.
 
 ## Idle gaps dominate the gate
@@ -34,7 +34,7 @@ Gate medians with reused command objects, one full run at nominal thermal state,
 | Routed MoE, 63,488 | 4.36 | 4.08 | 4.16 |
 | Gated DeltaNet, 63,488 | 5.38 | 5.16 | 5.08 |
 
-Compared with the previous nominal run, the median gap between native wall and GPU time across all 20 cases went from 0.39 to 0.50 ms, within run-to-run variation. The gate does not resolve the back-to-back gain. Which phase holds the in-gate gap was not measured; the gate does not record phases.
+Compared with the previous nominal run, the median gap between native wall and GPU time across all 20 cases went from 0.39 to 0.50 ms. That compares one run with one run. The gate does not resolve the back-to-back gain. Which phase holds the in-gate gap was not measured; the gate does not record phases.
 
 A continuous prefill keeps the GPU busy, so the back-to-back figures are the closer model for it. That is an expectation until the 64K critical-path breakdown required for Step 3 is measured.
 
