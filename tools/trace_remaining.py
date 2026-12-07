@@ -8,9 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 from bench_stages import reference
+from mlx import nn
 from native_stages import Device, Stage, Weights
 from pin_check import verify_gate_bundle
 from stage_replay import check_outputs, load_boundary, model_for_replay
@@ -70,7 +70,7 @@ class TraceDevice(Device):
                 buffers[-1], (1, self.rows, col)
             )
         if kernel == "moe_scatter":
-            e, inv, probs, shared, gate, out = buffers
+            e, _inv, _probs, shared, gate, _out = buffers
             mapping = self.samples["inverse"]
             self.samples["experts"] = mx.array(
                 self.view(e, (self.sizes[e] // 4096, 2048), "uint16")[mapping]

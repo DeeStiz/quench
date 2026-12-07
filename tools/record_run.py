@@ -18,6 +18,7 @@ DRIVERS = {
     "delta": "trace_delta",
     "sparse": "profile_sparse",
     "remaining": "trace_remaining",
+    "hardware": "profile_hardware",
 }
 
 
