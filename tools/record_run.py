@@ -15,6 +15,7 @@ from tempfile import mkdtemp
 ROOT = Path(__file__).resolve().parents[1]
 DRIVERS = {
     "gate": "bench_stages",
+    "burst": "burst_stages",
     "delta": "trace_delta",
     "sparse": "profile_sparse",
     "remaining": "trace_remaining",
