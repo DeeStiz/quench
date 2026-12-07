@@ -55,6 +55,27 @@ class StageTest(unittest.TestCase):
                 recovered, np.repeat(src_bits[:, None, :], 8, axis=1)
             )
 
+    def test_ranges_and_barrier_masks(self):
+        d = self.d
+        rows = 3
+        logits = d.upload(np.zeros((rows, 256), np.uint16))
+        ids, ordinal = d.alloc(rows * 8 * 4), d.alloc(rows * 8 * 4)
+        prob, counts = d.alloc(rows * 8 * 2), d.alloc(1024)
+        d.flat("clear_counts", [counts], 256)
+        d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
+        self.assertEqual(d.count(), 2)
+        with self.assertRaises(ValueError):
+            d.run_range(0, 2, [True])
+        # A split run and a fully barriered masked run match the default run.
+        d.run_range(0, 1)
+        d.run_range(1, 2)
+        split = d.read(ids, (rows, 8), "uint32")
+        d.run_range(0, 2, [True, True])
+        np.testing.assert_array_equal(d.read(ids, (rows, 8), "uint32"), split)
+        np.testing.assert_array_equal(
+            split, np.tile(np.arange(255, 247, -1), (rows, 1))
+        )
+
     def test_expert_runs_split_three_tiles(self):
         d = self.d
         # Sixty-five tied rows give each selected expert three tiles: one run
