@@ -19,6 +19,10 @@
 
 static id<MTLDevice> gpu;
 static id<MTL4CommandQueue> queue;
+// Reused by every submission. Each one waits for completion before the next
+// resets the allocator.
+static id<MTL4CommandAllocator> allocator;
+static id<MTL4CommandBuffer> command;
 static id<MTLLibrary> library;
 static id<MTL4Compiler> compiler;
 static id<MTLResidencySet> residency;
@@ -38,10 +42,13 @@ int stage_open(const char *path) {
     compiler = [gpu newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
                                         error:&error];
     queue = [gpu newMTL4CommandQueue];
+    allocator = [gpu newCommandAllocator];
+    command = [gpu newCommandBuffer];
     residency =
         [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
                                      error:&error];
-    if (!library || !compiler || !queue || !residency) {
+    if (!library || !compiler || !queue || !residency || !allocator ||
+        !command) {
       fprintf(stderr, "Metal initialization: %s\n",
               error.description.UTF8String);
       return -1;
@@ -135,21 +142,31 @@ int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
 static double last_gpu_seconds;
 double stage_gpu_seconds(void) { return last_gpu_seconds; }
 
+// Where the last submission's wall time went, in seconds: command objects,
+// encoding, commit call, commit return to GPU start, GPU end to wake-up.
+static double phases[5];
+static double gpu_start, gpu_end;
+double stage_phase_seconds(uint32_t i) { return i < 5 ? phases[i] : -1; }
+static double uptime(void) {
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+}
+
 double stage_run_range(uint32_t begin, uint32_t end) {
   if (begin >= end || end > ops.count)
     return -1;
   @autoreleasepool {
     [residency commit];
-    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    id<MTL4CommandAllocator> allocator = [gpu newCommandAllocator];
-    id<MTL4CommandBuffer> command = [gpu newCommandBuffer];
-    if (!allocator || !command)
-      return -1;
+    double start = uptime();
+    [allocator reset];
     [command beginCommandBufferWithAllocator:allocator];
     [command useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
-    if (!enc)
+    if (!enc) {
+      // Close the shared buffer so the next submission can begin it again.
+      [command endCommandBuffer];
       return -1;
+    }
+    double created = uptime();
     BOOL first = YES;
     for (uint32_t i = begin; i < end; ++i) {
       StageOp *op = ops[i];
@@ -165,21 +182,31 @@ double stage_run_range(uint32_t begin, uint32_t end) {
     }
     [enc endEncoding];
     [command endCommandBuffer];
+    double encoded = uptime();
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
     __block NSError *failure = nil;
     [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
       failure = feedback.error;
-      last_gpu_seconds = feedback.GPUEndTime - feedback.GPUStartTime;
+      gpu_start = feedback.GPUStartTime;
+      gpu_end = feedback.GPUEndTime;
+      last_gpu_seconds = gpu_end - gpu_start;
       dispatch_semaphore_signal(done);
     }];
     [queue commit:&command count:1 options:opts];
+    double committed = uptime();
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    double woke = uptime();
     if (failure) {
       fprintf(stderr, "%s\n", failure.description.UTF8String);
       return -1;
     }
-    return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9;
+    phases[0] = created - start;
+    phases[1] = encoded - created;
+    phases[2] = committed - encoded;
+    phases[3] = gpu_start - committed;
+    phases[4] = woke - gpu_end;
+    return woke - start;
   }
 }
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
@@ -192,6 +219,8 @@ void stage_close(void) {
   residency = nil;
   compiler = nil;
   library = nil;
+  command = nil;
+  allocator = nil;
   queue = nil;
   gpu = nil;
 }

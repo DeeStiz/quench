@@ -52,7 +52,7 @@ Gate medians in milliseconds. "Before" is the two expert-run gates. "After" is o
 | Attention hyper-connection, 63,488 | 3.57, 6.34 | 3.32 | 2.97 | 2.97 |
 | MLP hyper-connection, 63,488 | 6.77, 5.55 | 3.93 | 3.20 | 2.91 |
 
-- **Remaining wall gap.** On these twelve cases the native wall median is 0.09 to 1.34 ms above the oMLX median. Native wall time exceeds native GPU time by 0.35 to 0.89 ms. The native harness creates a command allocator and buffer per stage, fences every dispatch and waits for completion; how much of the gap each accounts for is unmeasured.
+- **Remaining wall gap.** On these twelve cases the native wall median is 0.09 to 1.34 ms above the oMLX median. Native wall time exceeds native GPU time by 0.35 to 0.89 ms. The native harness creates a command allocator and buffer per stage, fences every dispatch and waits for completion; the [submission breakdown](submission-overhead.md) measures these back to back, not inside the gate.
 - **In-gate GPU time exceeds warm GPU time.** The hyper-connections take about 3 ms of GPU time in the alternating gate against 0.76 ms when replayed back to back. The reference shows the same pattern, so the gate does not resolve their warm gain.
 - **Two earlier gates ran warm.** Both passed parity, but every pair recorded thermal state 1 and reference medians rose with the native ones (DeltaNet at 32,768: 6.70 and 4.90 ms). An attempt before them stopped when the memory probe saw host swapouts.
 - **The tail chunk is still behind.** At offset 65,531 the four-row MoE and DeltaNet stages take 2.07 and 1.68 ms against 0.78 and 0.81 ms.
