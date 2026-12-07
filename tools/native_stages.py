@@ -244,26 +244,20 @@ class Stage:
                     output_tiles = ((self.rows + 63) // 64) * (n // 64)
                     while parts < 4 and 2 * parts * output_tiles <= 256:
                         parts *= 2
-                # Expert runs share weights across two row and two column tiles.
-                if parts == 1 and n >= 128 and grouped and n % 64 == 0:
+                # Whole 64-channel tiles take the staged kernel. An expert
+                # projection passes its runs of up to two 32-row tiles.
+                if n % 64 == 0 and k % (64 * parts) == 0:
+                    partials = d.alloc(parts * m * n * 4) if parts > 1 else y
                     d.op(
-                        "affine_projection_runs",
-                        [x, w, scale, bias, y, owner, self.runs],
-                        [k, n, m, bits, group_size, 1],
-                        (n // 64, m // 32, 1),
+                        f"affine_staged_q{bits}",
+                        [x, w, scale, bias, partials, owner]
+                        + [self.runs if grouped else owner],
+                        [k, n, m, group_size, int(grouped is not None), parts],
+                        (n // 64, m // 32 if grouped else (m + 63) // 64, parts),
                         128,
                     )
-                    return y
-                # One column tile leaves too few threadgroups to gain from
-                # sharing weights across rows.
-                if parts == 1 and n >= 128 and grouped is None and m % 128 == 0:
-                    d.op(
-                        "affine_projection_rows",
-                        [x, w, scale, bias, y, owner, owner],
-                        [k, n, m, bits, group_size, 0],
-                        (n // 32, m // 128, 1),
-                        128,
-                    )
+                    if parts > 1:
+                        d.flat("sum_partitions", [partials, y], m * n, m * n, parts)
                     return y
                 partials = d.alloc(parts * m * n * 4) if parts > 1 else y
                 d.op(

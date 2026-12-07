@@ -79,6 +79,42 @@ class StageTest(unittest.TestCase):
             d.read(owner, (24,), "uint32"), np.repeat(np.arange(248, 256), 3)
         )
 
+    def test_staged_projection_matches_tile_kernel(self):
+        d = self.d
+        # Three 32-row tiles exercise a full 64-row tile and a half tile.
+        k, n, m, group = 192, 128, 96, 64
+        rng = np.random.default_rng(7)
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        x = d.upload(bf16(rng.standard_normal((m, k))))
+        scale = d.upload(bf16(rng.uniform(0.001, 0.01, (n, k // group))))
+        bias = d.upload(bf16(rng.uniform(-0.5, 0.5, (n, k // group))))
+        for bits in (4, 8):
+            codes = d.upload(
+                rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32)
+            )
+            old, new = d.alloc(m * n * 2), d.alloc(m * n * 2)
+            d.op(
+                "affine_projection",
+                [x, codes, scale, bias, old, d.dummy, d.dummy],
+                [k, n, m, 0, bits, group, 1],
+                (n // 32, m // 32, 1),
+                128,
+            )
+            d.op(
+                f"affine_staged_q{bits}",
+                [x, codes, scale, bias, new, d.dummy, d.dummy],
+                [k, n, m, group, 0, 1],
+                (n // 64, (m + 63) // 64, 1),
+                128,
+            )
+            d.run()
+            expected = d.read(old, (m, n), "uint16")
+            self.assertGreater(np.unique(expected).size, 1000)
+            np.testing.assert_array_equal(d.read(new, (m, n), "uint16"), expected)
+
     def test_sparse_cutoff_ties_and_future_blocks(self):
         d = self.d
         past, rows, width = 4 * 520 - 2, 8, 544
