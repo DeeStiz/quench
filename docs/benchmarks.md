@@ -21,6 +21,7 @@ The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would
 
 Record these on the same oMLX build before comparing a native engine.
 
+- **64K stage shares.** Record each stage’s share of the cold 64K first-token window, and what the non-GPU time consists of. The kernel gate needs both, and the existing trace only ranks the stages.
 - **Decode profile.** Measure the GPU-active share and time by stage during the short writing and 768-token guide workloads, with MTP on and off. At the measured throughputs an accepted token takes roughly 6 to 7 ms, so fixed cost per step matters more here than in a long prompt.
 - **Model load.** Measure process start to ready and process start to first token, with the checkpoint in the file cache and after it has been evicted. Record peak physical footprint during load.
 - **Host sensitivity.** Report first-token and throughput medians for all three arms of the December 6 comparison. The spread between them shows how much of each workload depends on host overhead.
@@ -36,9 +37,9 @@ Earlier trials at oMLX revision `882afa12` put the optimization opportunity in p
 
 ## Kernel gate
 
-oMLX at `b7a08502` runs on MLX’s Metal backend and adds its own custom Metal kernels. The native runner will use custom kernels too. A speed result therefore depends on kernel design. The host language affects only the time the GPU spends idle.
+oMLX at `b7a08502` runs on MLX’s Metal backend and adds its own custom Metal kernels, including ones for Gated DeltaNet, sparse attention, and routed experts. The native runner will use custom kernels too. A speed result therefore depends on kernel design. The host language affects only the time the GPU spends idle.
 
-The 12.0-second target needs 1.41 seconds off the 13.413-second median. With the GPU active for about 92% of the first-token window, non-GPU time is about 1.1 seconds. Removing all of it would still leave about 0.3 seconds to find in GPU work, and a real host removes less.
+The 12.0-second target needs 1.41 seconds off the 13.413-second median. With the GPU active for about 92% of the first-token window, non-GPU time is about 1.1 seconds. Kernels must therefore save between 0.3 seconds, if the host removed all of it, and the full 1.41 seconds, if the host removed none.
 
 Run the gate once the loader can read the installed oQ4 tensors, before building the rest of the engine.
 
@@ -46,7 +47,7 @@ Run the gate once the loader can read the installed oQ4 tensors, before building
 2. Time each kernel against the oMLX path for the same stage, on the same tensors and inputs, on the same Mac. Alternate the order and record repeats and ranges. Check that outputs match within a documented tolerance.
 3. Weight each stage’s saving by its share of the 64K first-token window to project the end-to-end saving.
 
-Continue to the engine if the projected saving reaches 1.41 seconds, counting at most 1.1 seconds from the host. An isolated 7% kernel gain disappeared end to end in the earlier trials, so treat a projection near the threshold as unproven. If the projection falls short, restate the speed target before building. Decode throughput and model load are the candidates, once their baselines exist.
+Continue to the engine if the projected kernel saving plus any measured host saving reaches 1.41 seconds. Credit host time only where the host-sensitivity baseline or a non-GPU breakdown supports it, and credit none until then. An isolated 7% kernel gain disappeared end to end in the earlier trials, so treat a projection near the threshold as unproven. If the projection falls short, restate the speed target before building. Decode throughput and model load are the candidates, once their baselines exist.
 
 ## How to claim a result
 
