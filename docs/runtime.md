@@ -7,8 +7,8 @@ The implemented CLI validates checkpoint inventory. The Step 2 harness runs GPU 
 The long-term CLI and local streaming API share one engine. **Phase 1** executes local Qwen4 checkpoints directly (local directory only, single-session focus, no Hub HTTP or online quantization) to prove kernel speed, correctness, and 48 GiB oQ6 fit first. **Phase 2** adds Hub remote inspection, the general FP16/BF16 importer/quantizer, multi-session serving, and the generalized multi-architecture adapter interface. The command names below are illustrative.
 
 ```text
-runner inspect MODEL --context 8192
-runner run MODEL
+quench inspect MODEL --context 8192
+quench run MODEL
 ```
 
 1. **Resolve the input.** Pin a Hub request to a revision. Read the config, generation settings, tokenizer, chat format, shard index, and safetensors headers. Header range requests expose names, shapes, types, and offsets before downloading the payload. An existing directory follows the same path offline. [Safetensors metadata](https://huggingface.co/docs/safetensors/metadata_parsing) · [Checkpoint sharding](https://huggingface.co/docs/transformers/main/en/big_models)

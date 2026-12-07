@@ -1,4 +1,4 @@
-/* Offline inventory for the first Qwen4 text runner. All payloads stay on disk. */
+/* Offline inventory for the first Qwen4 text completion in Quench. All payloads stay on disk. */
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -167,7 +167,7 @@ static void inspect_shard(int directory, const char *name, json_t *map, struct i
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || strcmp(argv[1], "inspect")) errx(2, "usage: runner inspect CHECKPOINT");
+    if (argc != 3 || strcmp(argv[1], "inspect")) errx(2, "usage: quench inspect CHECKPOINT");
     int directory = open(argv[2], O_RDONLY | O_DIRECTORY);
     if (directory < 0) err(1, "%s", argv[2]);
     const char *index_name = "model.safetensors.index.json";

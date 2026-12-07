@@ -1,6 +1,6 @@
-# Native LLM inference on Apple Silicon
+# Quench
 
-This repository holds the design for a local model runner. A user supplies a Hugging Face model ID or an existing checkpoint directory. Before downloading weights, the runner reports compatibility, download and disk requirements, and the context it expects to fit on that Mac. The engine uses C23 on the host, Objective-C at the Metal boundary, and the latest Metal frameworks (Metal 4, Metal Performance Primitives, and Metal Shading Language) for GPU compute. Runtime capability queries target Apple M1–M6 today and remain open-ended for future Apple M-series chips.
+Quench is a native LLM inference engine for Apple Silicon. This repository holds its design and first implementation. A user supplies a Hugging Face model ID or an existing checkpoint directory. Before downloading weights, Quench reports compatibility, download and disk requirements, and the context it expects to fit on that Mac. The engine uses C23 on the host, Objective-C at the Metal boundary, and the latest Metal frameworks (Metal 4, Metal Performance Primitives, and Metal Shading Language) for GPU compute. Runtime capability queries target Apple M1–M6 today and remain open-ended for future Apple M-series chips.
 
 The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. The native CLI currently inspects the on-disk tensor inventory. All 20 native Metal 4 stage cases pass the pinned oMLX numerical gate. The performance gate still holds the forward pass at Step 2. [Current kernel gate and M5 Max timings](docs/step2-parity.md) [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
 
@@ -12,7 +12,7 @@ Build on macOS with Apple Clang, Make, pkg-config and Jansson (Homebrew packages
 
 ```sh
 make
-build/runner inspect "$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
+build/quench inspect "$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
 make test PYTHON=python3.15
 ```
 
@@ -40,6 +40,6 @@ Development is split into **Phase 1 (Steps 0–5)**—a vertical local Qwen4 pro
 
 ## Naming and public release
 
-`mac-inference-plan` is the private working repository. **Weightmill** suggests an engine for model weights, **Commonmill** reflects the aim of running models on an everyday Mac, **Weightspan** refers to the range of model and memory sizes, and **Pocketcrane** evokes a small machine carrying a large load.
+The engine is named **Quench**, for the fast cooling step that hardens metal. The private working repository is still `mac-inference-plan`.
 
-For a public release, settle the project name and software license, record dependency and model provenance, publish reproducible benchmark fixtures with redistribution rights, and document the combinations of checkpoint, quantization, and hardware actually tested. Model files come from their original publishers. Changing the repository’s visibility is a separate release decision.
+For a public release, settle the software license, record dependency and model provenance, publish reproducible benchmark fixtures with redistribution rights, and document the combinations of checkpoint, quantization, and hardware actually tested. Model files come from their original publishers. Changing the repository’s visibility is a separate release decision.
