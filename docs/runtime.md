@@ -22,7 +22,7 @@ runner run MODEL
 | Architecture adapter | Map published tensors to model operations. Declare attention and recurrent state shapes, routing, position encoding, optional heads and modalities, and state transitions for prompt, decode, and speculative rollback. |
 | Execution planner | Create reusable prompt and decode plans. Choose kernel variants by tensor shape, batch size, quantization, and detected device features. Allocate scratch space according to its lifetime. |
 | CPU backend | Provide a numerical reference for individual operations and a fallback where appropriate. Use Accelerate or ARM NEON when a measured CPU path is worthwhile. |
-| Metal backend | Submit compute through a small Objective-C bridge. Keep weights packed and combine unpacking with matrix multiplication where that reduces traffic. Retain attention and recurrent state across tokens. Return selected tokens or requested scores to the host. |
+| Metal backend | Submit compute through a small Objective-C bridge. Write custom kernels for each adapter’s dominant operations and keep a general path for the rest. Keep weights packed and combine unpacking with matrix multiplication where that reduces traffic. Retain attention and recurrent state across tokens. Return selected tokens or requested scores to the host. |
 
 ### Language standard
 
