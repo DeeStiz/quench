@@ -4,7 +4,7 @@ This repository holds the design for a local model runner. A user supplies a Hug
 
 The first deliverable is a native text completion from the existing **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** checkpoint on a **48 GiB M5 Max**. The matching oQ6 checkpoint is the next memory target. Both use the same model adapter. The native CLI currently inspects the on-disk tensor inventory. All 20 native Metal 4 stage cases pass the pinned oMLX numerical gate. The performance gate still holds the forward pass at Step 2. [Current kernel gate and M5 Max timings](docs/step2-parity.md) [First checkpoint](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp)
 
-**Continuing Step 2?** The [Fable handoff](docs/step2-handoff.md) has the tested commands for this Mac, the saved runs, and the first projection experiment. The [row-reuse result](docs/projection-row-reuse.md) records that experiment, and the [staged projection kernel](docs/staged-projection.md) replaces it.
+**Continuing Step 2?** The [Fable handoff](docs/step2-handoff.md) has the tested commands for this Mac, the saved runs, and the first projection experiment. The [row-reuse result](docs/projection-row-reuse.md) records that experiment, and the [staged projection kernel](docs/staged-projection.md) replaces it. [Submission overhead](docs/submission-overhead.md) covers the remaining wall-clock gap.
 
 ## Inspect a local checkpoint
 
