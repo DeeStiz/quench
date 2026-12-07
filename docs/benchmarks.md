@@ -17,6 +17,15 @@ The December 6, 2026 matched comparison used an 18-core CPU, 40-core GPU M5 Max 
 
 The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would reduce median latency by about 10.5%. Cold and warm tool requests returned the expected call in all seven runs across the three comparison arms, and measured runs produced zero host swapouts. The [Q6 sizing table](qwen4.md) uses a separate two-slot study with affine 8-bit KV. Those footprints estimate the effect of larger weights under that study’s settings.
 
+### Baselines still to measure
+
+Record these on the same oMLX build before comparing a native engine.
+
+- **Decode profile.** Measure the GPU-active share and time by stage during the short writing and 768-token guide workloads, with MTP on and off. At the measured throughputs an accepted token takes roughly 6 to 7 ms, so fixed cost per step matters more here than in a long prompt.
+- **Model load.** Measure process start to ready and process start to first token, with the checkpoint in the file cache and after it has been evicted. Record peak physical footprint during load.
+- **Host sensitivity.** Report first-token and throughput medians for all three arms of the December 6 comparison. The spread between them shows how much of each workload depends on host overhead.
+- **Repeats.** The two cold 64K runs span 0.5 seconds, about 3.7% of the median. Run enough repeats that the range is small beside the 10.5% improvement the target asks for.
+
 ## Where to optimize
 
 - **Long prompt.** In a separate 64K trace, the GPU was active for about 92% of the 13.84-second first-token window. Instrumented stage timings put routed experts, Gated DeltaNet, and sparse attention ahead of the embedding lookup. Test grouping prompt tokens assigned to the same expert to reuse packed weights. Measure routing and scatter costs, GPU time, and end-to-end latency at the same activation precision.
@@ -25,10 +34,24 @@ The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would
 
 Earlier trials at oMLX revision `882afa12` put the optimization opportunity in perspective. A 16-bit sparse-attention change improved an isolated 32K kernel test by about 7%, while end-to-end 64K ranges overlapped. A bit-identical expert down-projection tile was estimated to save about 61 ms in one 64K request. An 8-bit activation experiment reduced the two-run mean cold latency from 14.263 to 11.690 seconds and changed greedy wording. Keep 16-bit activations for the primary speed comparison.
 
+## Kernel gate
+
+oMLX at `b7a08502` runs on MLX’s Metal backend and adds its own custom Metal kernels. The native runner will use custom kernels too. A speed result therefore depends on kernel design. The host language affects only the time the GPU spends idle.
+
+The 12.0-second target needs 1.41 seconds off the 13.413-second median. With the GPU active for about 92% of the first-token window, non-GPU time is about 1.1 seconds. Removing all of it would still leave about 0.3 seconds to find in GPU work, and a real host removes less.
+
+Run the gate once the loader can read the installed oQ4 tensors, before building the rest of the engine.
+
+1. Write standalone Metal kernels for routed experts, Gated DeltaNet, and sparse attention. Use the checkpoint’s packed weights, its real shapes, and 16-bit activations. Include a variant that groups prompt tokens by expert, with its routing and scatter costs.
+2. Time each kernel against the oMLX path for the same stage, on the same tensors and inputs, on the same Mac. Alternate the order and record repeats and ranges. Check that outputs match within a documented tolerance.
+3. Weight each stage’s saving by its share of the 64K first-token window to project the end-to-end saving.
+
+Continue to the engine if the projected saving reaches 1.41 seconds, counting at most 1.1 seconds from the host. An isolated 7% kernel gain disappeared end to end in the earlier trials, so treat a projection near the threshold as unproven. If the projection falls short, restate the speed target before building. Decode throughput and model load are the candidates, once their baselines exist.
+
 ## How to claim a result
 
 1. Pin the checkpoint, tokenizer and chat serialization, engine revision, OS, hardware, model settings, and prompt token IDs. Record KV precision, MTP settings, context, prompt-cache state, output budget, and active request count.
 2. Compare token IDs with the reference tokenizer. Check base logits with a documented numerical tolerance and inspect greedy output at divergence points. Include multi-turn chat, tool arguments, long-context retrieval, and both accepted and rejected speculative drafts. Check that prefix reuse restores the same conversation state.
 3. Run the native candidate and the then-current oMLX baseline sequentially on the same Mac. Alternate their order, warm each as specified, and record repeats and ranges. Use isolated cache directories, distinguish process start from prompt-cache misses, and release the machine’s memory between engines.
-4. Report client time to first visible token or tool delta, steady-state decoded tokens per second, end-to-end response time, physical footprint, swap deltas, and correctness. Include a short chat, cold and warm 8K coding, cold and warm 64K retrieval, a fixed-length guide, and an overlap run reported separately.
+4. Report client time to first visible token or tool delta, steady-state decoded tokens per second, end-to-end response time, physical footprint, swap deltas, and correctness. Report process start to first token as its own figure. Include a short chat, cold and warm 8K coding, cold and warm 64K retrieval, a fixed-length guide, and an overlap run reported separately.
 5. A speed result needs repeatable improvement under equivalent conditions. Report the workload and precision with the result. Treat native oQ6 capacity, oQ6 quality, and oQ6 speed as separate measurements. Publish reusable fixtures and a baseline manifest alongside any public performance claim.
