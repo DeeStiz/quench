@@ -36,7 +36,7 @@ Gate medians with reused command objects, one full run at nominal thermal state,
 
 Compared with the previous nominal run, the median gap between native wall and GPU time across all 20 cases went from 0.39 to 0.50 ms. That compares one run with one run. The gate does not resolve the back-to-back gain. Which phase holds the in-gate gap was not measured; the gate does not record phases.
 
-A continuous prefill keeps the GPU busy, so the back-to-back figures are the closer model for it. That is an expectation until the 64K critical-path breakdown required for Step 3 is measured.
+A continuous prefill keeps the GPU busy, so the back-to-back figures are the closer model for it. [Back-to-back timing](back-to-back.md) measures both engines that way; the 64K critical-path breakdown required for Step 3 is still unmeasured.
 
 ## Evidence
 
