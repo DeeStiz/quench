@@ -31,6 +31,8 @@ The accepted local run is `step2/20261207T193052Z-delta-sparse-full-0x9g_249`. I
 
 ## Recording future runs
 
+The [handoff runbook](step2-handoff.md#reproduce-on-dereks-m5-max) gives the local paths, wheel setup and service isolation for the current build.
+
 Use the pinned Python environment, unpacked wheel and isolated service setup from the [reference run](kernel-gate-run.md#reproduce-the-run). Set `ARCHIVE` to the persistent project archive, `RUN` to the verified fixture directory, and `MODEL` to the checkpoint. The recorder creates a unique UTC directory, stores the source and binaries it executes, records hashes and settings, and retains the log and partial results on failure. A completed numerical failure writes a report and returns status 1.
 
 ```sh
