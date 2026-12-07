@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 
 import mlx.core as mx
 import numpy as np
-from memory_probe import MemoryProbe
+from memory_probe import MemoryProbe, wait_for_idle_memory
 from native_stages import Device, Stage, Weights
 from pin_check import digest, verify_gate_bundle
 from prefill_hooks import flatten
@@ -44,7 +44,7 @@ def compare(device, stage, expected, policy):
         raw = np.asarray(
             target.view(mx.uint16) if dtype == "uint16" else target
         ).reshape(-1)
-        actual = device.read(handle, shape, dtype).reshape(-1)
+        actual = device.view(handle, shape, dtype).reshape(-1)
         outside = unequal = 0
         peak = 0.0
         square = energy = 0.0
@@ -278,6 +278,7 @@ def main():
     case_dir.mkdir(exist_ok=False)
     api = ct.CDLL(str(args.host.resolve()))
     api.stage_footprint.restype = ct.c_uint64
+    wait_for_idle_memory()
     with MemoryProbe(api.stage_footprint) as monitor:
         passed = run_cases(args, model, weights, report, case_dir)
     report["run_memory"] = {

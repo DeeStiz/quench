@@ -102,11 +102,16 @@ class Device:
         return seconds
 
     def read(self, handle, shape, dtype):
+        return self.view(handle, shape, dtype).copy()
+
+    def view(self, handle, shape, dtype):
+        """Borrow shared Metal storage. Valid until close or the next dispatch."""
+
         size = math.prod(shape) * np.dtype(dtype).itemsize
         if size > self.sizes[handle]:
             raise ValueError("output exceeds buffer")
         return np.frombuffer(
-            ct.string_at(self.api.stage_data(handle), size), dtype=dtype
+            (ct.c_ubyte * size).from_address(self.api.stage_data(handle)), dtype=dtype
         ).reshape(shape)
 
     def close(self):
