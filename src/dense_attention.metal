@@ -2,7 +2,7 @@
 //
 // The tiling follows attention_nax_dsplit in MLX 0.32.5
 // (mlx/backend/metal/kernels/steel/attn/kernels/steel_attention_nax.h,
-// Copyright © 2024-2026 Apple Inc., MIT License; see THIRD_PARTY_NOTICES.md).
+// Copyright © 2024-26 Apple Inc., MIT License; see THIRD_PARTY_NOTICES.md).
 // A threadgroup takes 64 query rows of one head. Each simdgroup owns 16 rows
 // and half of the 256 channels, keeps its query slice and output accumulators
 // in registers, and runs 16x32x16 multiply-accumulates over 32-key blocks.
@@ -17,9 +17,6 @@ typedef bfloat B;
 typedef vec<B, 4> B4;
 typedef vec<B, 8> B8;
 typedef vec<float, 8> F8;
-#ifndef SCORE_REDUCED
-#define SCORE_REDUCED false
-#endif
 
 // One thread holds a 2x4 patch of each 16x16 fragment: rows y and y + 8,
 // columns x to x + 3.
@@ -34,9 +31,10 @@ inline B8 load(device const B *first, device const B *second) {
 }
 
 // scores[16 rows, 32 keys] += q[16 rows, 16 channels] * k[32 keys, 16 channels]^T
+// Scores are full precision; the value step below is reduced precision.
 inline void score_step(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   constexpr auto spec =
-      matmul2d_descriptor(16, 32, 16, false, true, SCORE_REDUCED,
+      matmul2d_descriptor(16, 32, 16, false, true, false,
                           matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<B, B, float>();
