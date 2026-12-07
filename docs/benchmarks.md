@@ -2,7 +2,7 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
-The December 7 pinned run includes cold and warm 64K timings, activation fixtures, representative stage timings, and a measured native router comparison. The four-stage gate remains open. [Pinned reference and gate results](kernel-gate-run.md)
+The December 7 pinned run includes cold and warm 64K timings, activation fixtures, representative stage timings, and a measured native router comparison. The complete four-stage comparison found numerical failures in 19 of 20 cases. Step 3 remains blocked. [Four-stage timings and parity](four-stage-gate.md) [Pinned reference and gate results](kernel-gate-run.md)
 
 ## Existing oMLX measurements
 

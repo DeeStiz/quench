@@ -1,6 +1,6 @@
 # Qwen4 oQ4 kernel gate on December 7, 2026
 
-**Hold at Step 2.** The Metal 4 router projection passes numerical replay. Across the original run and two repeat runs, MLX finished sooner in 59 of 60 synchronized dispatch pairs on the long-prompt fixtures. The routed-expert projections and scatter, Gated DeltaNet, sparse attention, and hyper-connections still need complete native comparisons. Neither the 12.0-second prefill route nor the GPU-ready loader route has a qualifying native result. [Decision criteria](benchmarks.md#kernel-gate)
+**Hold at Step 2.** The Metal 4 router projection passes numerical replay. Across the original run and two repeat runs, MLX finished sooner in 59 of 60 synchronized dispatch pairs on the long-prompt fixtures. The subsequent [four-stage comparison](four-stage-gate.md) covers the routed experts and scatter, Gated DeltaNet, sparse attention, and both hyper-connections. Neither the 12.0-second prefill route nor the GPU-ready loader route has a qualifying native result. [Decision criteria](benchmarks.md#kernel-gate)
 
 ## Pinned server timings
 

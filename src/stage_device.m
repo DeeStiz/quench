@@ -1,0 +1,187 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <libproc.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+// A single synchronous graph belongs to the benchmark process. Buffers, tables,
+// pipelines and parameter blocks stay alive until the final dispatch completes.
+@interface StageOp : NSObject
+@property(strong) id<MTLComputePipelineState> pipeline;
+@property(strong) id<MTL4ArgumentTable> table;
+@property MTLSize groups;
+@property NSUInteger width;
+@end
+@implementation StageOp
+@end
+
+static id<MTLDevice> gpu;
+static id<MTL4CommandQueue> queue;
+static id<MTLLibrary> library;
+static id<MTL4Compiler> compiler;
+static id<MTLResidencySet> residency;
+static NSMutableArray<id<MTLBuffer>> *buffers;
+static NSMutableArray<StageOp *> *ops;
+static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
+static NSMutableArray<id<MTLBuffer>> *constants;
+
+int stage_open(const char *path) {
+  @autoreleasepool {
+    NSError *error = nil;
+    gpu = MTLCreateSystemDefaultDevice();
+    if (![gpu supportsFamily:MTLGPUFamilyApple10])
+      return -1;
+    library = [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(path)]
+                               error:&error];
+    compiler = [gpu newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
+                                        error:&error];
+    queue = [gpu newMTL4CommandQueue];
+    residency =
+        [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
+                                     error:&error];
+    if (!library || !compiler || !queue || !residency) {
+      fprintf(stderr, "Metal initialization: %s\n",
+              error.description.UTF8String);
+      return -1;
+    }
+    buffers = [NSMutableArray new];
+    ops = [NSMutableArray new];
+    pipelines = [NSMutableDictionary new];
+    constants = [NSMutableArray new];
+    return 0;
+  }
+}
+int stage_buffer(size_t bytes) {
+  @autoreleasepool {
+    if (!bytes || bytes > gpu.maxBufferLength)
+      return -1;
+    id<MTLBuffer> b = [gpu newBufferWithLength:bytes
+                                       options:MTLResourceStorageModeShared];
+    if (!b)
+      return -1;
+    [residency addAllocation:b];
+    [buffers addObject:b];
+    return (int)buffers.count - 1;
+  }
+}
+void *stage_data(unsigned index) {
+  return index < buffers.count ? buffers[index].contents : NULL;
+}
+uint64_t stage_footprint(void) {
+  struct rusage_info_v4 usage = {};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage))
+    return 0;
+  return usage.ri_phys_footprint;
+}
+uint64_t stage_bytes(void) { return gpu.currentAllocatedSize; }
+int stage_thermal(void) { return (int)NSProcessInfo.processInfo.thermalState; }
+
+int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
+             const uint32_t *params, uint32_t gx, uint32_t gy, uint32_t gz,
+             uint32_t width) {
+  @autoreleasepool {
+    if (count > 15 || !width || !gx || !gy || !gz)
+      return -1;
+    NSError *error = nil;
+    NSString *name = @(kernel);
+    id<MTLComputePipelineState> p = pipelines[name];
+    if (!p) {
+      MTL4LibraryFunctionDescriptor *fn = [MTL4LibraryFunctionDescriptor new];
+      fn.library = library;
+      fn.name = name;
+      MTL4ComputePipelineDescriptor *desc = [MTL4ComputePipelineDescriptor new];
+      desc.computeFunctionDescriptor = fn;
+      p = [compiler newComputePipelineStateWithDescriptor:desc
+                                      compilerTaskOptions:nil
+                                                    error:&error];
+      if (!p) {
+        fprintf(stderr, "%s: %s\n", kernel, error.description.UTF8String);
+        return -1;
+      }
+      pipelines[name] = p;
+    }
+    if (width > p.maxTotalThreadsPerThreadgroup)
+      return -1;
+    MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new];
+    d.maxBufferBindCount = 16;
+    id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:d
+                                                                error:&error];
+    id<MTLBuffer> data = [gpu newBufferWithBytes:params
+                                          length:8 * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
+    if (!table || !data)
+      return -1;
+    for (unsigned i = 0; i < count; i++) {
+      if (ids[i] >= buffers.count)
+        return -1;
+      [table setAddress:buffers[ids[i]].gpuAddress atIndex:i];
+    }
+    [constants addObject:data];
+    [residency addAllocation:data];
+    [table setAddress:data.gpuAddress atIndex:15];
+    StageOp *op = [StageOp new];
+    op.pipeline = p;
+    op.table = table;
+    op.groups = MTLSizeMake(gx, gy, gz);
+    op.width = width;
+    [ops addObject:op];
+    return 0;
+  }
+}
+
+double stage_run(void) {
+  @autoreleasepool {
+    [residency commit];
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    id<MTL4CommandAllocator> allocator = [gpu newCommandAllocator];
+    id<MTL4CommandBuffer> command = [gpu newCommandBuffer];
+    if (!allocator || !command)
+      return -1;
+    [command beginCommandBufferWithAllocator:allocator];
+    [command useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
+    if (!enc)
+      return -1;
+    BOOL first = YES;
+    for (StageOp *op in ops) {
+      if (!first)
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+      first = NO;
+      [enc setComputePipelineState:op.pipeline];
+      [enc setArgumentTable:op.table];
+      [enc dispatchThreadgroups:op.groups
+          threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
+    }
+    [enc endEncoding];
+    [command endCommandBuffer];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    __block NSError *failure = nil;
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      failure = feedback.error;
+      dispatch_semaphore_signal(done);
+    }];
+    [queue commit:&command count:1 options:opts];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (failure) {
+      fprintf(stderr, "%s\n", failure.description.UTF8String);
+      return -1;
+    }
+    return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-9;
+  }
+}
+void stage_close(void) {
+  ops = nil;
+  constants = nil;
+  buffers = nil;
+  pipelines = nil;
+  residency = nil;
+  compiler = nil;
+  library = nil;
+  queue = nil;
+  gpu = nil;
+}

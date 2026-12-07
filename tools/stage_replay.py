@@ -70,9 +70,13 @@ def check_outputs(expected, outputs, scalars):
         same = mx.array_equal(
             mx.contiguous(array).view(mx.uint8), mx.contiguous(target).view(mx.uint8)
         ).item()
-        diff = mx.max(
-            mx.abs(array.astype(mx.float32) - target.astype(mx.float32))
-        ).item()
+        diff = (
+            0.0
+            if same
+            else mx.max(
+                mx.abs(array.astype(mx.float32) - target.astype(mx.float32))
+            ).item()
+        )
         checks[k] = {"equal": same, "max_abs": diff}
     return checks
 

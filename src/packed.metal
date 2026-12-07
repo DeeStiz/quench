@@ -1,0 +1,59 @@
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include <metal_stdlib>
+#include <metal_tensor>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// Consume the checkpoint in its packed layout. Only the tile used by this
+// threadgroup expands to BF16; the FP32 accumulator lives across K tiles.
+kernel void affine_projection(device bfloat *x, device const uint *codes,
+                              device const bfloat *scales,
+                              device const bfloat *biases, device bfloat *out,
+                              device const uint *owner, device const uint *used,
+                              constant uint *p [[buffer(15)]],
+                              uint3 g [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+  uint k = p[0], n = p[1], m = p[2], bits = p[4], per = 32 / bits, group = p[5];
+  if (p[3] && g.y * 32 >= used[0])
+    return;
+  uint expert = p[3] ? owner[g.y] : 0;
+  uint col = g.x * 32, row = g.y * 32;
+  using shape = dextents<int, 2>;
+  tensor<device bfloat, shape, tensor_inline> tokens(x, shape(k, m));
+  threadgroup bfloat block[32 * 64];
+  tensor<threadgroup bfloat, shape, tensor_inline> rhs(block, shape(64, 32));
+  constexpr auto spec =
+      matmul2d_descriptor(32, 32, 64, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto lhs = tokens.slice(0, row);
+  auto acc = op.get_destination_cooperative_tensor<decltype(lhs), decltype(rhs),
+                                                   float>();
+#pragma clang loop unroll(full)
+  for (uint a = 0; a < acc.get_capacity(); a++)
+    if (acc.is_valid_element(a))
+      acc[a] = 0.f;
+  for (uint first = 0; first < k; first += 64) {
+    for (uint i = tid; i < 32 * 64 / per; i += 128) {
+      uint channel = i / (64 / per), offset = i % (64 / per) * per;
+      uint base = ((expert * n + col + channel) * k + first + offset);
+      uint word = codes[base / per], mask = (1u << bits) - 1;
+      float scale = scales[base / group], bias = biases[base / group];
+      for (uint j = 0; j < per; j++) {
+        block[channel * 64 + offset + j] =
+            bfloat(fma(float(word & mask), scale, bias));
+        word >>= bits;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto left = tokens.slice(first, row);
+    op.run(left, rhs, acc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+#pragma clang loop unroll(full)
+  for (uint a = 0; a < acc.get_capacity(); a++)
+    if (acc.is_valid_element(a)) {
+      auto xy = acc.get_multidimensional_index(a);
+      out[(row + xy[1]) * n + col + xy[0]] = bfloat(acc[a]);
+    }
+}
