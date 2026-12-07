@@ -53,20 +53,24 @@ Continue to the engine if the projected kernel saving plus any measured host sav
 
 Final logits show that a 40-layer model diverged. They do not show where. Record intermediate values from the oMLX reference so the native engine can be checked one layer at a time.
 
-Capture each fixture from the pinned checkpoint and oMLX revision at 16-bit activations, with MTP off and then on. Use fixed prompt token IDs: a short prompt, a multi-turn chat, a tool call, and one prompt long enough to exercise sparse attention and prefix reuse. For long prompts, record a fixed set of token positions to bound the size.
+Capture each fixture from the pinned checkpoint and oMLX revision at 16-bit activations, with MTP off and then on. Use fixed prompt token IDs: a short prompt, a multi-turn chat, a tool call, a prompt that produces a rejected draft, and one prompt long enough to exercise sparse attention and prefix reuse. For long prompts, record a fixed set of token positions to bound the size.
+
+oMLX fuses some stages, including the hyper-connections, so an intermediate value may exist only on an unfused path. Record which kernel path produced each fixture. Accept an instrumented run only if its logits and tokens match the uninstrumented run.
 
 | Point | What to record |
 | --- | --- |
 | Input | Token IDs, embedding output, and the bigram and trigram row IDs and the lookup result at layer 2 |
-| Each of the 40 layers | Layer input and output, including the hyper-connection streams, and the output of the Gated DeltaNet or sparse-attention block |
-| Each MoE | Router scores, the eight selected expert IDs with their weights, and the combined expert output |
+| Each of the 40 layers | Layer input and output, the hyper-connection inputs and outputs, and the input, incoming state, and output of the Gated DeltaNet or sparse-attention block |
+| Each MoE | Block input, router scores, the eight selected expert IDs with their weights, the shared expert’s output, and the combined output |
 | State | Gated DeltaNet recurrent state, attention keys and values, and sparse-attention indices after the prompt and after each decoded token |
-| Output | Final normalization output, logits, and the chosen token |
+| Output | The hidden state passed to the output head, logits, and the chosen token |
 | MTP | Draft tokens, the head’s own state, and each accept or reject decision |
 
-Compare IDs, indices, and decisions exactly. Compare floating-point tensors within a documented tolerance for each point, and report the first point that exceeds it. Record the margin between the eighth and ninth router scores, because a near tie can select a different expert within tolerance. Check the CPU reference against the fixtures first, then the Metal backend against both.
+Run two comparisons. First check each layer in isolation: feed it the recorded input and state and compare its output. Then run end to end and report the first point that differs. The isolated check keeps one early difference from failing every later point.
 
-The same fixtures supply inputs and expected outputs for the [kernel gate](#kernel-gate). Store them outside Git with a manifest of the checkpoint, oMLX revision, settings, prompt token IDs, and file hashes. They derive from the model weights, so settle redistribution rights before publishing them.
+Compare floating-point tensors within a documented tolerance for each point. Compare token IDs, indices, and draft decisions exactly. Record the margin between the eighth and ninth router scores. When that margin is inside the tolerance, a different expert selection is a near tie: report it separately and continue the isolated checks with the recorded selection. Any other selection mismatch is a failure. Check the CPU reference against the fixtures first, then the Metal backend against both.
+
+The [kernel gate](#kernel-gate) runs before the engine exists, so capture its fixtures first. For the three gated stages, record the full contiguous input, incoming state, and output at the 64K prompt’s real shapes. Sampled positions are not enough to time a kernel. Store all fixtures outside Git with a manifest of the checkpoint, oMLX revision, settings, prompt token IDs, and file hashes. They derive from the model weights, so settle redistribution rights before publishing them.
 
 ## How to claim a result
 
