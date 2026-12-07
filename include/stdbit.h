@@ -13,8 +13,8 @@
  * integer types. `bool` and `unsigned _BitInt(N)` arguments are rejected at
  * compile time.
  */
-#ifndef MAC_INFERENCE_STDBIT_H
-#define MAC_INFERENCE_STDBIT_H
+#ifndef QUENCH_STDBIT_H
+#define QUENCH_STDBIT_H
 
 #if defined(__has_include_next) && __has_include_next(<stdbit.h>)
 #include_next <stdbit.h>
@@ -145,4 +145,4 @@ STDBIT_DEFINE_(ull, unsigned long long, sizeof(unsigned long long) * CHAR_BIT)
 
 #endif /* no system <stdbit.h> */
 
-#endif /* MAC_INFERENCE_STDBIT_H */
+#endif /* QUENCH_STDBIT_H */
