@@ -1,5 +1,7 @@
 # Runtime and model compatibility
 
+The implemented CLI validates checkpoint inventory. The Step 2 harness runs GPU stages against saved inputs with weights resident. The resident-backbone loader and native token loop are still open. [Current implementation and tests](step2-handoff.md)
+
 ## Running a model
 
 The long-term CLI and local streaming API share one engine. **Phase 1** executes local Qwen4 checkpoints directly (local directory only, single-session focus, no Hub HTTP or online quantization) to prove kernel speed, correctness, and 48 GiB oQ6 fit first. **Phase 2** adds Hub remote inspection, the general FP16/BF16 importer/quantizer, multi-session serving, and the generalized multi-architecture adapter interface. The command names below are illustrative.
