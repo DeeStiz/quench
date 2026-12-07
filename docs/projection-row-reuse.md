@@ -1,6 +1,6 @@
 # Projection row reuse
 
-**Step 3 stays on hold.** Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and took that stage from about 8.7 ms to about 8 ms. On the three 2,048-row offsets, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
+**Step 3 stays on hold.** Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and cut its warm GPU time from 7.9 ms to 6.9 ms. At every offset, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
 
 ## What changed
 
@@ -41,15 +41,15 @@ In DeltaNet, the three large projections take 4.4 ms of the 6.2 ms warm stage, a
 
 `expert_offsets` now also writes a table of runs: up to two consecutive 32-row tiles owned by one expert. `affine_projection_runs` handles one run and two 32-channel column tiles per threadgroup, so each unpacked weight tile serves two row tiles and each token tile serves two weight tiles. Outputs match the old kernel bit-for-bit, and two more full gates passed all 20 cases.
 
-Median synchronized MoE stage times in milliseconds. "Before" is the second dense row-reuse run above.
+Median synchronized MoE stage times in milliseconds. "Before" is the two dense row-reuse runs above.
 
-| Incoming offset | Native before | Native after | Native after, repeat | oMLX, same two runs |
-| --- | ---: | ---: | ---: | ---: |
-| 0 | 9.28 | 8.30 | 8.19 | 4.01, 3.88 |
-| 32,768 | 8.74 | 8.30 | 7.93 | 4.20, 4.19 |
-| 63,488 | 8.74 | 7.51 | 7.61 | 3.93, 3.74 |
+| Incoming offset | Native before (two runs) | Native after (two runs) | oMLX, after runs |
+| --- | ---: | ---: | ---: |
+| 0 | 8.84, 9.28 | 8.30, 8.19 | 4.01, 3.88 |
+| 32,768 | 8.21, 8.74 | 8.30, 7.93 | 4.20, 4.19 |
+| 63,488 | 8.35, 8.74 | 7.51, 7.61 | 3.93, 3.74 |
 
-In a warm A/B on identical 32K inputs, MoE GPU time went from 7.9 ms to 6.9 ms, and each expert projection from about 2.2 ms to 1.83–1.93 ms. The 32K chunk fills 610 expert tiles: 251 runs of two and 108 single tiles.
+The gate medians overlap at 32,768 and do not resolve the gain there. In a warm A/B on identical 32K inputs, MoE GPU time went from 7.9 ms to 6.9 ms, and each expert projection from about 2.2 ms to 1.83–1.93 ms. The 32K chunk fills 610 expert tiles: 251 runs of two and 108 single tiles.
 
 Warm 32K MoE stage time by tile shape, rows × columns per threadgroup:
 

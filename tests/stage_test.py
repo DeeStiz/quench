@@ -55,6 +55,30 @@ class StageTest(unittest.TestCase):
                 recovered, np.repeat(src_bits[:, None, :], 8, axis=1)
             )
 
+    def test_expert_runs_split_three_tiles(self):
+        d = self.d
+        # Sixty-five tied rows give each selected expert three tiles: one run
+        # of two and a single remainder.
+        rows = 65
+        logits = d.upload(np.zeros((rows, 256), np.uint16))
+        ids, ordinal = d.alloc(rows * 8 * 4), d.alloc(rows * 8 * 4)
+        prob = d.alloc(rows * 8 * 2)
+        counts, base = d.alloc(1024), d.alloc(1024)
+        owner, used, runs = d.alloc(1024), d.alloc(4), d.alloc(1024)
+        d.flat("clear_counts", [counts], 256)
+        d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
+        d.op("expert_offsets", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+        d.run()
+        self.assertEqual(d.read(used, (1,), "uint32")[0], 8 * 96)
+        first = 3 * np.arange(8)
+        expected = np.stack([first | 2 << 24, first + 2 | 1 << 24], axis=1)
+        np.testing.assert_array_equal(
+            d.read(runs, (17,), "uint32"), [16, *expected.ravel()]
+        )
+        np.testing.assert_array_equal(
+            d.read(owner, (24,), "uint32"), np.repeat(np.arange(248, 256), 3)
+        )
+
     def test_sparse_cutoff_ties_and_future_blocks(self):
         d = self.d
         past, rows, width = 4 * 520 - 2, 8, 544

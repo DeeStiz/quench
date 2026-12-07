@@ -244,8 +244,6 @@ class Stage:
                     output_tiles = ((self.rows + 63) // 64) * (n // 64)
                     while parts < 4 and 2 * parts * output_tiles <= 256:
                         parts *= 2
-                # One column tile leaves too few threadgroups to gain from
-                # sharing weights across rows.
                 # Expert runs share weights across two row and two column tiles.
                 if parts == 1 and n >= 128 and grouped and n % 64 == 0:
                     d.op(
@@ -256,6 +254,8 @@ class Stage:
                         128,
                     )
                     return y
+                # One column tile leaves too few threadgroups to gain from
+                # sharing weights across rows.
                 if parts == 1 and n >= 128 and grouped is None and m % 128 == 0:
                     d.op(
                         "affine_projection_rows",
