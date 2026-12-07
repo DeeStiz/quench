@@ -244,6 +244,17 @@ class Stage:
                     output_tiles = ((self.rows + 63) // 64) * (n // 64)
                     while parts < 4 and 2 * parts * output_tiles <= 256:
                         parts *= 2
+                # One column tile leaves too few threadgroups to gain from
+                # sharing weights across rows.
+                if grouped is None and parts == 1 and m % 128 == 0 and n >= 128:
+                    d.op(
+                        "affine_projection_rows",
+                        [x, w, scale, bias, y],
+                        [k, n, m, bits, group_size],
+                        (n // 32, m // 128, 1),
+                        128,
+                    )
+                    return y
                 partials = d.alloc(parts * m * n * 4) if parts > 1 else y
                 d.op(
                     "affine_projection",

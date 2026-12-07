@@ -59,7 +59,7 @@ The gate times resident inputs in one representative linear-attention layer and 
 
 The prefill route requires five paired projections at or below 12.0 seconds to the first correct tool delta, each beating its reference. The synchronized reference hooks change normal scheduling. A matched non-overlapping request breakdown is still missing. The loader route requires the native loader to reach GPU-ready in at most 80% of reference time in every pair. The CLI currently validates shard headers and extents. Loading tensors individually in the replay harness does not exercise a production resident-backbone loader. Neither route has qualifying evidence. [Reference timing and capture limits](kernel-gate-run.md#activation-and-stage-evidence)
 
-The [handoff and clean-checkout replay](step2-handoff.md) include repeat timings and commands for testing a candidate on the same Mac.
+The [handoff and clean-checkout replay](step2-handoff.md) include repeat timings and commands for testing a candidate on the same Mac. The [projection row-reuse result](projection-row-reuse.md) supersedes the DeltaNet timings above.
 
 ## Retained evidence
 
