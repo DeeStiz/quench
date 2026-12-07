@@ -115,6 +115,47 @@ class StageTest(unittest.TestCase):
             self.assertGreater(np.unique(expected).size, 1000)
             np.testing.assert_array_equal(d.read(new, (m, n), "uint16"), expected)
 
+    def test_staged_dense_attention_matches_tile_kernel(self):
+        d = self.d
+        rng = np.random.default_rng(11)
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        # Cached rows, a row count that fills neither a 64-row block nor a
+        # 4-row tile, and totals that do and do not end on a 32-key block.
+        for past, rows in ((0, 64), (40, 101), (27, 37), (0, 2048)):
+            total = past + rows
+            q = d.upload(bf16(rng.standard_normal((rows, 16, 256))))
+            keys = d.upload(bf16(rng.standard_normal((2, total, 256))))
+            values = d.upload(bf16(rng.standard_normal((2, total, 256))))
+            groups = (rows + 3) // 4
+            packed = d.alloc(groups * 2 * 32 * 256 * 2)
+            old, new = d.alloc(rows * 16 * 258 * 4), d.alloc(rows * 16 * 258 * 4)
+            d.flat("pack_queries", [q, packed], groups * 2 * 32 * 256, rows)
+            d.op(
+                "attention_dense_tile",
+                [packed, keys, values, old],
+                [past, rows],
+                (2, groups, 1),
+                128,
+            )
+            d.op(
+                "attention_dense_staged",
+                [q, keys, values, new],
+                [past, rows],
+                (16, (rows + 63) // 64, 1),
+                256,
+            )
+            d.run()
+            expected = d.read(old, (rows, 16, 258), "uint32")
+            self.assertGreater(np.unique(expected).size, rows * 1000)
+            actual = d.read(new, (rows, 16, 258), "uint32")
+            for name, part in (("peak", 256), ("sum", 257), ("values", slice(256))):
+                np.testing.assert_array_equal(
+                    actual[..., part], expected[..., part], f"{name} {past} {rows}"
+                )
+
     def test_sparse_cutoff_ties_and_future_blocks(self):
         d = self.d
         past, rows, width = 4 * 520 - 2, 8, 544
