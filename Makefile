@@ -48,7 +48,7 @@ build/stage_device.dylib: src/stage_device.m | build
 $(STAGE_AIR): build/%.air: src/%.metal | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -fno-fast-math -ffp-contract=off -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
 
-build/delta.air build/sparse.air: src/bf16_gate.h
+build/stages.air build/delta.air build/sparse.air: src/bf16_gate.h
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^

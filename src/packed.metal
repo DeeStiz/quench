@@ -8,7 +8,7 @@ using namespace mpp::tensor_ops;
 // threadgroup expands to BF16; the FP32 accumulator lives across K tiles.
 kernel void affine_projection(device bfloat *x, device const uint *codes,
                               device const bfloat *scales,
-                              device const bfloat *biases, device bfloat *out,
+                              device const bfloat *biases, device void *out,
                               device const uint *owner, device const uint *used,
                               constant uint *p [[buffer(15)]],
                               uint3 g [[threadgroup_position_in_grid]],
@@ -33,7 +33,9 @@ kernel void affine_projection(device bfloat *x, device const uint *codes,
   for (uint a = 0; a < acc.get_capacity(); a++)
     if (acc.is_valid_element(a))
       acc[a] = 0.f;
-  for (uint first = 0; first < k; first += 64) {
+  uint partition = k / p[6];
+  for (uint first = g.z * partition; first < (g.z + 1) * partition;
+       first += 64) {
     for (uint i = tid; i < 32 * 64 / per; i += 128) {
       uint channel = i / (64 / per), offset = i % (64 / per) * per;
       uint base = ((expert * n + col + channel) * k + first + offset);
@@ -54,6 +56,21 @@ kernel void affine_projection(device bfloat *x, device const uint *codes,
   for (uint a = 0; a < acc.get_capacity(); a++)
     if (acc.is_valid_element(a)) {
       auto xy = acc.get_multidimensional_index(a);
-      out[(row + xy[1]) * n + col + xy[0]] = bfloat(acc[a]);
+      uint index = (row + xy[1]) * n + col + xy[0];
+      if (p[6] == 1)
+        ((device bfloat *)out)[index] = bfloat(acc[a]);
+      else
+        ((device float *)out)[g.z * m * n + index] = acc[a];
     }
+}
+
+kernel void sum_partitions(device const float *partial, device bfloat *out,
+                           constant uint *p [[buffer(15)]],
+                           uint i [[thread_position_in_grid]]) {
+  if (i >= p[0])
+    return;
+  float sum = 0;
+  for (uint j = 0; j < p[1]; j++)
+    sum += partial[j * p[0] + i];
+  out[i] = bfloat(sum);
 }

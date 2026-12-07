@@ -51,7 +51,7 @@ class Device:
         a.stage_data.argtypes = [u]
         a.stage_data.restype = ct.c_void_p
         a.stage_op.argtypes = [ct.c_char_p, ct.POINTER(u), u, ct.POINTER(u), u, u, u, u]
-        a.stage_run.restype = ct.c_double
+        a.stage_run.restype = a.stage_gpu_seconds.restype = ct.c_double
         a.stage_bytes.restype = ct.c_uint64
         a.stage_footprint.restype = ct.c_uint64
         a.stage_close.restype = None
@@ -194,7 +194,8 @@ class Stage:
         d = self.d
         w = d.upload(raw)
         m, owner, total = grouped or (self.padded, d.dummy, d.dummy)
-        y = d.alloc(m * n * 2)
+        window = self.rows <= 8 and self.name.endswith("hyper_connection")
+        y = d.alloc(m * n * (4 if window else 2))
         if raw.dtype.itemsize == 4:
             bits = raw.shape[-1] * 32 // k
             scales = self.weights.tensor(self.prefix + name + ".scales")
@@ -208,7 +209,17 @@ class Stage:
             ):
                 raise ValueError("unexpected affine layout " + name)
             scale, bias = d.upload(scales), d.upload(biases)
-            if 2 <= self.rows <= 8 and self.name in ("linear_attn", "self_attn"):
+            if window:
+                d.op(
+                    "hc_window_linear",
+                    [x, w, scale, bias, y],
+                    [k, n, bits, group_size],
+                    (n, self.rows, 1),
+                )
+                return y
+            if (
+                2 <= self.rows <= 8 and grouped is None and n >= 4
+            ) or name == "block_inject_weight":
                 d.op(
                     "affine_short_batch",
                     [x, w, scale, bias, y],
@@ -228,13 +239,21 @@ class Stage:
             if n >= 32 and self.name != "self_attn":
                 if n % 32 or k % 64:
                     raise ValueError(name)
+                parts = 1
+                if name == "input_mix_weight_down":
+                    output_tiles = ((self.rows + 63) // 64) * (n // 64)
+                    while parts < 4 and 2 * parts * output_tiles <= 256:
+                        parts *= 2
+                partials = d.alloc(parts * m * n * 4) if parts > 1 else y
                 d.op(
                     "affine_projection",
-                    [x, w, scale, bias, y, owner, total],
-                    [k, n, m, int(grouped is not None), bits, group_size],
-                    (n // 32, m // 32, 1),
+                    [x, w, scale, bias, partials, owner, total],
+                    [k, n, m, int(grouped is not None), bits, group_size, parts],
+                    (n // 32, m // 32, parts),
                     128,
                 )
+                if parts > 1:
+                    d.flat("sum_partitions", [partials, y], m * n, m * n, parts)
                 return y
             unpacked = d.alloc(raw.size * (32 // bits) * 2)
             d.flat(
@@ -283,17 +302,29 @@ class Stage:
                 r,
             )
         norm = d.alloc(self.padded * 8192 * 2)
-        d.op("hc_norm", [x, self.weight("hc_norm.weight"), norm], [], (r * 4, 1, 1))
+        d.op(
+            "hc_norm", [x, self.weight("hc_norm.weight"), norm], [], (r * 4, 1, 1), 256
+        )
         low = self.linear(norm, "input_mix_weight_down", 8192)
-        d.flat("hc_low", [low, low], r * 256, r * 256)
-        mix = self.linear(low, "input_mix_weight_up", 256)
+        window = r <= 8
+        active = d.alloc(self.padded * 256 * 2) if window else low
+        d.flat("hc_window_low" if window else "hc_low", [low, active], r * 256, r * 256)
+        mix = self.linear(active, "input_mix_weight_up", 256)
         inject = self.linear(norm, "block_inject_weight", 8192)
         mixed = d.alloc(r * 2048 * 2)
-        d.flat("hc_combine", [mix, norm, mixed], r * 2048, r)
-        d.flat("hc_injection", [inject, inject], r * 4, r * 4)
+        d.flat(
+            "hc_window_mix" if window else "hc_combine", [mix, norm, mixed], r * 2048, r
+        )
+        injection = d.alloc(r * 4 * 2) if window else inject
+        d.flat(
+            "hc_window_inject" if window else "hc_injection",
+            [inject, injection],
+            r * 4,
+            r * 4,
+        )
         self.output("output.0", mixed, (1, r, 2048))
         self.output("output.1", x, (1, r, 8192))
-        self.output("output.2", inject, (1, r, 4))
+        self.output("output.2", injection, (1, r, 4))
 
     def glu(self, x, name, k, hidden, m, grouped=None):
         gate = self.linear(x, name + ".gate_proj", k, grouped=grouped)
@@ -312,7 +343,7 @@ class Stage:
         capacity = tiles(r * 8 + min(256, r * 8) * 31) * 32
         owner, total = d.alloc(capacity // 32 * 4), d.alloc(4)
         d.flat("clear_counts", [counts], 256)
-        d.op("route", [logits, ids, probs, ordinal, counts], [], (r, 1, 1))
+        d.op("route", [logits, ids, probs, ordinal, counts], [r], (r, 1, 1))
         d.op("expert_offsets", [counts, base, owner, total], [], (1, 1, 1), 1)
         packed = d.alloc(capacity * 2048 * 2)
         d.op(
@@ -408,6 +439,7 @@ class Stage:
                 [x, self.weight(weight + ".weight"), positions, out],
                 [dim, heads, stride, step],
                 (heads, rows, 1),
+                dim // 4,
             )
             return out
 
@@ -469,11 +501,16 @@ class Stage:
             combined = d.alloc(r * width * 4)
             d.flat("reduce_scores", [scores, combined], r * width, r, width)
             d.op("select_blocks", [combined, picks], [past, width], (r, 1, 1), 256)
-        partial = d.alloc(r * 16 * 8 * 258 * 4)
+        splits = 1 if r >= 32 else 8
+        partial = d.alloc(r * 16 * splits * 258 * 4)
         gated = d.alloc(self.padded * 4096 * 2)
         if blocks > 512 and r >= 32:
             d.op(
-                "attention_blocks", [q, *caches, picks, partial], [past, r], (16, r, 8)
+                "attention_selected",
+                [q, *caches, picks, partial],
+                [past, r],
+                (2, r, 1),
+                128,
             )
         elif r >= 32:
             groups = (r + 3) // 4
@@ -483,13 +520,13 @@ class Stage:
                 "attention_dense_tile",
                 [packed, *caches, partial],
                 [past, r],
-                (2, groups, 8),
+                (2, groups, 1),
                 128,
             )
         else:
             d.op(
                 "attention_partial", [q, *caches, picks, partial], [past, r], (16, r, 8)
             )
-        d.flat("attention_gate", [partial, query, gated], r * 4096, r)
+        d.flat("attention_gate", [partial, query, gated], r * 4096, r, splits)
         out = self.linear(gated, "o_proj", 4096)
         self.output("output", out, (1, r, 2048))
