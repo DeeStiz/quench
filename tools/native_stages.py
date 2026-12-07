@@ -52,6 +52,9 @@ class Device:
         a.stage_data.restype = ct.c_void_p
         a.stage_op.argtypes = [ct.c_char_p, ct.POINTER(u), u, ct.POINTER(u), u, u, u, u]
         a.stage_run.restype = a.stage_gpu_seconds.restype = ct.c_double
+        a.stage_run_mask.argtypes = [u, u, ct.POINTER(ct.c_uint8)]
+        a.stage_run_mask.restype = ct.c_double
+        a.stage_op_count.restype = u
         a.stage_bytes.restype = ct.c_uint64
         a.stage_footprint.restype = ct.c_uint64
         a.stage_close.restype = None
@@ -97,6 +100,25 @@ class Device:
 
     def run(self):
         seconds = self.api.stage_run()
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise RuntimeError("Metal dispatch failed")
+        return seconds
+
+    def count(self):
+        return self.api.stage_op_count()
+
+    def run_range(self, begin, end, barriers=None):
+        """Run ops [begin, end) as one submission.
+
+        barriers[i] is truthy to keep the barrier before op begin + i. Dropping
+        one between dependent ops races; only timing probes do that.
+        """
+        mask = None
+        if barriers is not None:
+            if len(barriers) != end - begin:
+                raise ValueError("one barrier flag per op")
+            mask = (ct.c_uint8 * len(barriers))(*(1 if b else 0 for b in barriers))
+        seconds = self.api.stage_run_mask(begin, end, mask)
         if not math.isfinite(seconds) or seconds <= 0:
             raise RuntimeError("Metal dispatch failed")
         return seconds
