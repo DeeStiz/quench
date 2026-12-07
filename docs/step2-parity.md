@@ -39,7 +39,7 @@ The first parity-passing candidate staged sparse tiles in threadgroup memory and
 
 ## Hardware utilization
 
-The host is a 48 GiB MacBook Pro with an 18-core CPU and 40-core M5 Max GPU. Native matrix operations use Metal Performance Primitives on the GPU. The separate 16-core Neural Engine has no execution path in these kernels. Apple rates this configuration at 614 GB/s peak unified-memory bandwidth. The gate does not measure achieved bandwidth or per-core occupancy. [Apple hardware specifications](https://www.apple.com/macbook-pro/specs/)
+The host is a 48 GiB MacBook Pro with an 18-core CPU and 40-core M5 Max GPU. Native matrix operations use Metal Performance Primitives on the GPU. The separate 16-core Neural Engine has no execution path in these kernels. Apple rates this configuration at 614 GB/s peak unified-memory bandwidth. The gate does not measure achieved bandwidth or per-core occupancy. [Apple hardware specifications](https://www.apple.com/macbook-pro/specs/) · [Apple’s M5 GPU matrix operations](https://machinelearning.apple.com/research/exploring-llms-mlx-m5)
 
 The separate 32K diagnostic repeatedly submitted a complete warm graph for four seconds per stage. The device-wide GPU percentage is the median of IORegistry samples during each burst. It includes other processes and uses the driver’s sampling window. The idle median was 18%. Process CPU seconds divided by elapsed seconds estimates the average number of CPU cores active in the benchmark process, including its sampler threads. The per-dispatch probe ran separately in graph order.
 
@@ -65,6 +65,6 @@ The December 7 project archive keeps each run under a unique directory with its 
 
 - Final full gate at `step2/20261207T201341Z-register-full-odqmpk9x` on kernel commit `8dab72f433e05580d63169bbbbc26996479b5cc3`. Report SHA-256 `640707cb43d4c116f7757899eb3d4e6e65394fdb63469907101549cf9c8c17f6`.
 - Earlier full gate at `step2/20261207T201008Z-moe-hc-sparse-full-wfnrk4yl`. Hardware profile at `step2/20261207T201450Z-register-utilization-ntauijjm`. The first hardware diagnostic was stopped because isolated replays needed to reset routing atomics in graph order. Its log and unsuccessful outcome are retained.
-- Numerical traces are labeled `mismatch-baseline`, `bf16-streams`, `serving-paths`, `reduction-order`, `mixed-precision`, `attention-dot-halves` `selected-tensor` and `final-boundary-check`. Each trace verifies that its instrumented oMLX response matches its frozen fixture.
+- Numerical traces are labeled `mismatch-baseline`, `bf16-streams`, `serving-paths`, `reduction-order`, `mixed-precision`, `attention-dot-halves`, `selected-tensor` and `final-boundary-check`. Each trace verifies that its instrumented oMLX response matches its frozen fixture.
 
 Use the [pinned isolation and recorder instructions](delta-sparse-gate.md#recording-future-runs) with the `gate`, `remaining` and `hardware` drivers. The hardware driver accepts `--offset 32768 --seconds 4`.
