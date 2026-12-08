@@ -129,6 +129,28 @@ Two variants were tried and dropped:
 - Reading each packed word pair as aligned 32-bit loads and shifting them into place gained nothing over byte loads.
 - Computing several columns per simdgroup in `hc_window_up8` was 5–30% slower than the existing kernel.
 
+### After these kernels
+
+On the Japan prompt, decode GPU time is 8.23 ms per token. Skipping each group lowers it by:
+
+| Skipped kernels | Saved per token |
+| --- | ---: |
+| `affine_vector_rows` (projections) | 2.67 ms |
+| `moe_one_glu` | 1.13 ms |
+| `route_rows` | 0.87 ms (overstated) |
+| `vocab_project_q6` | 0.70 ms |
+| `hc_window_down8_grouped` | 0.51 ms |
+| `hc_window_up8` | 0.45 ms |
+| `moe_one_down` | 0.36 ms |
+| `moe_router_vector` | 0.20 ms |
+| DeltaNet steps, attention steps, norms, residual writes, `hc_window_mix`, `hc_window_inject8_wide` | ≤ 0.17 ms each |
+
+The `route_rows` figure is overstated. Skipping it leaves the previous expert IDs in place, which can make the expert kernels faster. Bracketed timestamps put routing near 0.2 ms.
+
+A one-threadgroup-per-column `hc_window_down8_grouped`, built like `hc_window_inject8_wide`, made no difference at 1, 2 or 4 terms per thread (254–256 ms per 31 tokens in every arm). It was not kept.
+
+The `affine_vector_rows_q4_*` instances are unused in decode. Only routed experts are 4-bit, and they take the grouped expert kernels. No checkpoint tensor has exercised their exactness check.
+
 ## Multi-token prediction
 
 Medians of three runs, 31 post-first-ID tokens:
