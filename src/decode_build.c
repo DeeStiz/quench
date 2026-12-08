@@ -9,6 +9,7 @@
 #include <string.h>
 
 int stage_buffer(size_t bytes);
+void *stage_data(unsigned index);
 int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
                             uint32_t count, const uint32_t *params, uint32_t gx,
                             uint32_t gy, uint32_t gz, uint32_t width,
@@ -125,6 +126,8 @@ struct qd_model {
   // Handles of byte-aligned weight views, one bit each.
   uint8_t *byte_aligned;
   uint32_t byte_aligned_size;
+  // qd_model_own_state: create unbound roles (and the batch roles).
+  int own_state, own_batch;
   char error[256];
 };
 
@@ -283,6 +286,32 @@ static uint32_t need(qd_model *m, uint64_t size, const char *format, ...) {
   return b->handle;
 }
 
+// A state or I/O role: bound by the caller, or with qd_model_own_state a
+// zero-filled buffer of size bytes created here.
+static uint32_t role(qd_model *m, uint64_t size, const char *format, ...) {
+  char name[256];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(name, sizeof name, format, args);
+  va_end(args);
+  if (m->own_state && !slot(m, name)->name && !m->error[0]) {
+    int created = stage_buffer(size);
+    void *data = created < 0 ? NULL : stage_data((unsigned)created);
+    if (!data || qd_bind(m, name, (uint32_t)created, size)) {
+      fail(m, "cannot create %s", name);
+      return 0;
+    }
+    memset(data, 0, size);
+  }
+  return need(m, size, "%s", name);
+}
+
+void qd_model_own_state(qd_model *m, int batch) {
+  m->own_state = 1;
+  m->own_batch = batch;
+  m->prepared = 0;
+}
+
 // An affine family `base`.{weight,scales,biases} of `experts` stacked [n, k]
 // matrices. Bits and group size come from the tensor sizes; when `bits` or
 // `group` is nonzero the checkpoint must match it.
@@ -352,8 +381,8 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     d->dt_bias = need(m, 0, "%s.%s.dt_bias", base, p);
     d->norm = need(m, 0, "%s.%s.norm.weight", base, p);
     for (uint32_t bank = 0; bank < 2; ++bank) {
-      d->conv[bank] = need(m, 3 * 8192 * 2, "%s.conv.%u", state, bank);
-      d->state[bank] = need(m, 32 * 128 * 128 * 4, "%s.recurrent.%u", state, bank);
+      d->conv[bank] = role(m, 3 * 8192 * 2, "%s.conv.%u", state, bank);
+      d->state[bank] = role(m, 32 * 128 * 128 * 4, "%s.recurrent.%u", state, bank);
     }
   } else {
     attention *a = &l->attention;
@@ -374,17 +403,17 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->q_norm = need(m, 0, "%s.%s.q_norm.weight", base, p);
     a->k_norm = need(m, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
-    a->keys = need(m, 2 * c * 256 * 2, "%s.keys", state);
-    a->values = need(m, 2 * c * 256 * 2, "%s.values", state);
-    a->index_cache = need(m, c * 128 * 2, "%s.index", state);
-    a->positions = need(m, c * 4, "%s.positions", state);
+    a->keys = role(m, 2 * c * 256 * 2, "%s.keys", state);
+    a->values = role(m, 2 * c * 256 * 2, "%s.values", state);
+    a->index_cache = role(m, c * 128 * 2, "%s.index", state);
+    a->positions = role(m, c * 4, "%s.positions", state);
     a->has_bank = c / 4 > 512;
     if (a->has_bank) {
       uint64_t width = (c / 4 + 31) / 32 * 32;
       a->index_norm = need(m, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
-      a->bank = need(m, width * 128 * 2, "%s.bank", state);
-      a->pooled = need(m, width * 128 * 2, "%s.pooled", state);
-      a->block_positions = need(m, width * 4, "%s.block_positions", state);
+      a->bank = role(m, width * 128 * 2, "%s.bank", state);
+      a->pooled = role(m, width * 128 * 2, "%s.pooled", state);
+      a->block_positions = role(m, width * 4, "%s.block_positions", state);
     }
   }
   moe *e = &l->moe;
@@ -433,12 +462,15 @@ int qd_prepare(qd_model *m) {
   ple *p = &m->ple;
   char base[96];
   snprintf(base, sizeof base, "language_model.model.layers.%u.ple", m->ple_layer);
+  // Up to eight rows (a prefill chunk) of 16 packed n-gram rows.
+  if (m->own_state && !slot(m, "ple.packed")->name)
+    role(m, 8 * 16 * 80, "ple.packed");
   p->packed = need(m, 16 * 80, "ple.packed");
   {
     const binding *packed = find(m, "ple.packed");
     m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
   }
-  p->conv_state = need(m, 9 * 8192 * 2, "ple.conv_state");
+  p->conv_state = role(m, 9 * 8192 * 2, "ple.conv_state");
   p->scale = need(m, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
   p->conv1d = need(m, 0, "%s.conv1d.weight", base);
   char name[160];
@@ -458,19 +490,19 @@ int qd_prepare(qd_model *m) {
     m->head[j] = need(m, j ? table : (uint64_t)VOCAB * 1536,
                       "language_model.lm_head.%s", suffixes[j]);
   }
-  m->dummy = need(m, 4, "dummy");
-  m->ids = need(m, PADDED * 4, "io.ids");
-  m->embedded = need(m, PADDED * STREAMS * 2, "io.embedded");
-  m->positions = need(m, PADDED * 4, "io.positions");
-  m->boundary = need(m, PADDED * STREAMS * 2, "io.boundary");
-  m->output = need(m, PADDED * HIDDEN * 2, "io.output");
-  m->gate = need(m, PADDED * 4 * 2, "io.gate");
-  m->mixed = need(m, PADDED * HIDDEN * 2, "io.mixed");
-  m->residual[0] = need(m, PADDED * STREAMS * 2, "io.residual.0");
-  m->residual[1] = need(m, PADDED * STREAMS * 2, "io.residual.1");
-  m->scores = need(m, (uint64_t)VOCAB * 2, "vocab.scores");
-  m->winners = need(m, (VOCAB + 255) / 256 * 4, "vocab.winners");
-  m->token = need(m, 4, "vocab.token");
+  m->dummy = role(m, 4, "dummy");
+  m->ids = role(m, PADDED * 4, "io.ids");
+  m->embedded = role(m, PADDED * STREAMS * 2, "io.embedded");
+  m->positions = role(m, PADDED * 4, "io.positions");
+  m->boundary = role(m, PADDED * STREAMS * 2, "io.boundary");
+  m->output = role(m, PADDED * HIDDEN * 2, "io.output");
+  m->gate = role(m, PADDED * 4 * 2, "io.gate");
+  m->mixed = role(m, PADDED * HIDDEN * 2, "io.mixed");
+  m->residual[0] = role(m, PADDED * STREAMS * 2, "io.residual.0");
+  m->residual[1] = role(m, PADDED * STREAMS * 2, "io.residual.1");
+  m->scores = role(m, (uint64_t)VOCAB * 2, "vocab.scores");
+  m->winners = role(m, (VOCAB + 255) / 256 * 4, "vocab.winners");
+  m->token = role(m, 4, "vocab.token");
   // The draft head is resolved when its weights are bound.
   uint32_t probe;
   m->has_head = !qd_binding(m, "mtp.fc_hidden.weight", &probe);
@@ -485,11 +517,11 @@ int qd_prepare(qd_model *m) {
       snprintf(name, sizeof name, "mtp.fc_%s", inputs[j]);
       resolve_affine(m, &m->head_fc[j], name, "", 1, HIDDEN, HIDDEN, 8, 64);
     }
-    m->head_ids = need(m, PADDED * 4, "mtp.ids");
-    m->head_embedded = need(m, PADDED * HIDDEN * 2, "mtp.embedded");
-    m->head_hidden = need(m, 8 * STREAMS * 2, "mtp.hidden");
-    m->head_positions = need(m, 8 * 4, "mtp.positions");
-    m->row_token = need(m, 4, "vocab.row_token.0");
+    m->head_ids = role(m, PADDED * 4, "mtp.ids");
+    m->head_embedded = role(m, PADDED * HIDDEN * 2, "mtp.embedded");
+    m->head_hidden = role(m, 8 * STREAMS * 2, "mtp.hidden");
+    m->head_positions = role(m, 8 * 4, "mtp.positions");
+    m->row_token = role(m, 4, "vocab.row_token.0");
     // Builder-owned draft inputs, readable through qd_binding.
     static const char *const kinds[4] = {"hidden", "positions", "token", "ids"};
     for (uint32_t kind = 0; kind < 4 && !m->error[0]; ++kind)
@@ -512,21 +544,22 @@ int qd_prepare(qd_model *m) {
         slot[i] = handle;
       }
   }
-  m->has_batch = m->has_head && !qd_binding(m, "ple.verify_normed", &probe);
+  m->has_batch = m->has_head && (m->own_batch ||
+                                  !qd_binding(m, "ple.verify_normed", &probe));
   m->error[0] = 0;
   if (m->has_batch) {
     for (uint32_t i = 0; i < m->layers; ++i)
       if (m->kinds[i] == QD_LINEAR) {
         delta *d = &m->layer[i].delta;
-        d->conv_snapshots = need(m, 4 * 3 * 8192 * 2, "state.layers.%u.conv_snapshots", i);
-        d->state_snapshots = need(m, 4 * 32 * 128 * 128 * 4, "state.layers.%u.state_snapshots", i);
+        d->conv_snapshots = role(m, 4 * 3 * 8192 * 2, "state.layers.%u.conv_snapshots", i);
+        d->state_snapshots = role(m, 4 * 32 * 128 * 128 * 4, "state.layers.%u.state_snapshots", i);
       }
-    m->verify_normed = need(m, 4 * 8192 * 2, "ple.verify_normed");
-    m->accepted = need(m, 8192 * 2, "io.accepted_residual");
-    m->batch_scores[0] = need(m, 3ull * VOCAB * 2, "vocab.batch_scores.3");
-    m->batch_scores[1] = need(m, 4ull * VOCAB * 2, "vocab.batch_scores.4");
+    m->verify_normed = role(m, 4 * 8192 * 2, "ple.verify_normed");
+    m->accepted = role(m, 8192 * 2, "io.accepted_residual");
+    m->batch_scores[0] = role(m, 3ull * VOCAB * 2, "vocab.batch_scores.3");
+    m->batch_scores[1] = role(m, 4ull * VOCAB * 2, "vocab.batch_scores.4");
     for (uint32_t j = 0; j < 4; ++j)
-      m->row_tokens[j] = need(m, 4, "vocab.row_token.%u", j);
+      m->row_tokens[j] = role(m, 4, "vocab.row_token.%u", j);
   }
   if (m->error[0])
     return -1;

@@ -183,7 +183,9 @@ uint32_t qd_decoder_variants(const qd_decoder *d);
 // number of drafts.
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
-                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);// Checkpoint binding (src/checkpoint_bind.c), as ForwardDevice.bind_extents:
+                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
+
+// Checkpoint binding (src/checkpoint_bind.c), as ForwardDevice.bind_extents:
 // each nonempty tensor of a component becomes a slice of a read-only file
 // mapping or, if its offset is not 16-byte aligned and it is not part of a
 // packed affine family, a sealed aligned copy. Derived bindings follow the
@@ -223,6 +225,11 @@ int qd_model_bind_weights(qd_model *m, const qd_weights *w);
 // kernel's byte_reads mask. The decode loop checks each graph variant when it
 // first encodes it; replays bind the same buffers.
 int qd_check_ops(qd_model *m, const qd_op *ops, uint32_t count);
+// Let qd_prepare create every state and I/O role left unbound (attention
+// caches, recurrent state, PLE window, residuals, vocabulary outputs, the draft
+// head's inputs and cache, and with batch the verification snapshots), each
+// zero-filled at the size the graph reads. Without it a missing role fails.
+void qd_model_own_state(qd_model *m, int batch);
 // qd_bind for a weight whose address is remainder modulo 16.
 int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
                    uint64_t size, uint32_t remainder);
