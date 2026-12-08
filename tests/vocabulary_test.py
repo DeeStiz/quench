@@ -41,6 +41,27 @@ class VocabularyTest(unittest.TestCase):
         a = d.read(score, (small,), "uint16")
         expected = np.array(reference.view(mx.uint16))[0]
         np.testing.assert_array_equal(a, expected)
+        # The fused verifier projection must retain the single-row arithmetic.
+        serial = [d.alloc(small * 2) for _ in range(3)]
+        combined = d.alloc(3 * small * 2)
+        for row, target in enumerate(serial):
+            d.op("vocab_project_q6", [hidden, *vocab.head, target],
+                 [row, small], ((small + 7) // 8, 1, 1), 64)
+        d.op("vocab_project_q6_three", [hidden, *vocab.head, combined],
+             [small], ((small + 7) // 8, 1, 1), 64)
+        d.run()
+        fused = d.read(combined, (3, small), "uint16")
+        for row, target in enumerate(serial):
+            np.testing.assert_array_equal(fused[row], d.read(target, (small,), "uint16"))
+        winners = d.alloc(4)
+        tokens = [d.alloc(4) for _ in range(3)]
+        for row, target in enumerate(tokens):
+            d.op("vocab_argmax", [combined, d.dummy, winners], [small, 1, 0, row * small], (1, 1, 1), 256)
+            d.op("vocab_argmax", [combined, winners, target], [1, 1, 1, row * small], (1, 1, 1), 256)
+        d.run()
+        for row, target in enumerate(tokens):
+            scores = (fused[row].astype(np.uint32) << 16).view(np.float32)
+            self.assertEqual(int(d.read(target, (1,), "uint32")[0]), int(np.argmax(scores)))
         # Repeated maxima straddle groups in the real vocabulary.
         ties = np.zeros(1024, dtype=np.uint16)
         ties[[717,348,378]] = 0x4000

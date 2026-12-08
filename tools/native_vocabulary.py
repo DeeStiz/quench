@@ -21,6 +21,8 @@ class NativeVocabulary:
         self.scores = alloc(self.size * 2)
         self.winners = alloc(self.blocks * 4)
         self.token = alloc(4)
+        self.row_tokens = []
+        self.three_scores = None
         self.embedding_buffers = {}
 
     def embed(self, token_ids, streams=4):
@@ -58,3 +60,26 @@ class NativeVocabulary:
         if token >= self.size:
             raise FloatingPointError("nonfinite vocabulary logits")
         return token
+
+    def greedy_rows(self, hidden, rows):
+        d = self.d
+        alloc = getattr(d, "persistent_alloc", d.alloc)
+        while len(self.row_tokens) < rows:
+            self.row_tokens.append(alloc(4))
+        if rows == 3:
+            if self.three_scores is None:
+                self.three_scores = alloc(3 * self.size * 2)
+            d.op("vocab_project_q6_three", [hidden, *self.head, self.three_scores],
+                 [self.size], ((self.size + 7) // 8, 1, 1), 64)
+        for row in range(rows):
+            logits = self.three_scores if rows == 3 else self.project(hidden, rows, row)
+            offset = row * self.size if rows == 3 else 0
+            d.op("vocab_argmax", [logits, d.dummy, self.winners],
+                 [self.size, self.blocks, 0, offset], (self.blocks, 1, 1), 256)
+            d.op("vocab_argmax", [logits, self.winners, self.row_tokens[row]],
+                 [self.blocks, 1, 1, offset], (1, 1, 1), 256)
+        d.flush()
+        tokens = [int(d.view(handle, (1,), "uint32")[0]) for handle in self.row_tokens[:rows]]
+        if any(token >= self.size for token in tokens):
+            raise FloatingPointError("nonfinite vocabulary logits")
+        return tokens

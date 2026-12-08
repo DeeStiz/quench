@@ -61,6 +61,92 @@ class StageTest(unittest.TestCase):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
 
+    def test_short_attention_matches_bf16_reference(self):
+        import mlx.core as mx
+
+        d = self.d
+        rng = np.random.default_rng(146)
+        def bf(shape):
+            value = rng.normal(size=shape).astype(np.float32)
+            return (value.view(np.uint32) >> 16).astype(np.uint16)
+
+        def array(bits):
+            return mx.array(bits).view(mx.bfloat16)
+        for rows, past in ((5, 0), (6, 8), (8, 0), (8, 24)):
+            with self.subTest(rows=rows, past=past):
+                total = rows + past
+                q, k, v = bf((rows, 16, 256)), bf((2, total, 256)), bf((2, total, 256))
+                gates = bf((rows, 16, 512))
+                handles = [d.upload(a) for a in (q, k, v, gates)]
+                output = d.alloc(rows * 16 * 256 * 2)
+                d.op("attention_bf16_short", [*handles, output], [past, total], (16, rows, 1), 32)
+                d.run()
+                query = mx.transpose(array(q), (1, 0, 2))[None]
+                expected = mx.fast.scaled_dot_product_attention(
+                    query, array(k)[None], array(v)[None], scale=0.0625, mask="causal"
+                )
+                expected = mx.transpose(expected[0], (1, 0, 2)) * mx.sigmoid(array(gates[:, :, 256:]))
+                reference = np.asarray(expected.view(mx.uint16))
+                np.testing.assert_array_equal(d.read(output, q.shape, np.uint16), reference)
+
+    def test_recurrent_checkpoints_match_each_single_row_state(self):
+        d = self.d
+        rng = np.random.default_rng(38492)
+
+        def bf(shape):
+            value = (rng.standard_normal(shape) * .1).astype(np.float32)
+            return (value.view(np.uint32) >> 16).astype(np.uint16)
+
+        for rows in (1, 2, 4, 8):
+            with self.subTest(rows=rows):
+                q, prior, weights = bf((rows, 8192)), bf((3, 8192)), bf((8192, 4))
+                state = (rng.standard_normal((32, 128, 128)) * .02).astype(np.float32)
+                gates = np.tile(np.array([.98, .3], np.float32), (rows, 32, 1))
+                qh, ph, wh, sh, gh = (d.upload(x) for x in (q, prior, weights, state, gates))
+                conv, end = d.alloc(rows * 8192 * 2), d.alloc(3 * 8192 * 2)
+                conv_snapshots = d.alloc(rows * 3 * 8192 * 2)
+                out, state_end = d.alloc(rows * 4096 * 2), d.alloc(state.nbytes)
+                snapshots = d.alloc(rows * state.nbytes)
+                d.flat("causal_conv_checkpoints", [qh, ph, wh, conv, end, conv_snapshots], rows * 8192, rows)
+                d.op("delta_scan_checkpoints", [qh, gh, sh, state_end, out, snapshots],
+                     [rows], (128, 32, 1))
+                old_conv, old_state, reference = ph, sh, []
+                for row in range(rows):
+                    qrow, grow = d.upload(q[row:row + 1]), d.upload(gates[row:row + 1])
+                    one_conv, next_conv = d.alloc(8192 * 2), d.alloc(3 * 8192 * 2)
+                    one_out, next_state = d.alloc(4096 * 2), d.alloc(state.nbytes)
+                    d.flat("causal_conv", [qrow, old_conv, wh, one_conv, next_conv], 8192, 1)
+                    d.op("delta_scan", [qrow, grow, old_state, next_state, one_out], [1], (128, 32, 1))
+                    reference.append((next_conv, next_state, one_out))
+                    old_conv, old_state = next_conv, next_state
+                d.run()
+                actual_conv = d.read(conv_snapshots, (rows, 3, 8192), np.uint16)
+                actual_state = d.read(snapshots, (rows, 32, 128, 128), np.float32)
+                actual_out = d.read(out, (rows, 4096), np.uint16)
+                for row, (conv_ref, state_ref, out_ref) in enumerate(reference):
+                    np.testing.assert_array_equal(actual_conv[row], d.read(conv_ref, (3, 8192), np.uint16))
+                    np.testing.assert_array_equal(actual_state[row], d.read(state_ref, (32, 128, 128), np.float32))
+                    np.testing.assert_array_equal(actual_out[row], d.read(out_ref, (4096,), np.uint16))
+
+    def test_three_row_affine_matches_single_row_arithmetic(self):
+        d = self.d
+        rng = np.random.default_rng(124)
+        k, n, rows = 512, 16, 3
+        x = rng.normal(size=(rows, k)).astype(np.float32)
+        inputs = d.upload((x.view(np.uint32) >> 16).astype(np.uint16))
+        for bits in (4, 8):
+            codes = d.upload(rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32))
+            scales = d.upload(np.full((n, k // 64), 0x3c00, dtype=np.uint16))
+            biases = d.upload(np.full((n, k // 64), 0xbc00, dtype=np.uint16))
+            old, new = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
+            d.op("affine_vector", [inputs, codes, scales, biases, old, d.dummy, d.dummy],
+                 [k, n, bits, 64, 0], (n, rows, 1), 32)
+            d.op("affine_vector_three", [inputs, codes, scales, biases, new],
+                 [k, n, bits, 64], (n, 1, 1), 32)
+            d.run()
+            np.testing.assert_array_equal(d.read(old, (rows, n), np.uint16),
+                                          d.read(new, (rows, n), np.uint16))
+
     def test_grouped_hyper_connection_down_matches_original(self):
         d = self.d
         rng = np.random.default_rng(984)

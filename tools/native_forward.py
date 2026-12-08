@@ -26,6 +26,7 @@ class ForwardDevice(Device):
         self.gpu_seconds = 0.0
         self.saved_layers = {}
         self.saved_operations = {}
+        self.verify_state_buffers = {}
         self.cache_operations = False
         self.barrier_plans = {}
         self.reuse_decode_layers = True
@@ -101,8 +102,8 @@ class ForwardDevice(Device):
         return self.resident
 
     _byte_reader_slots = dict.fromkeys((
-        "affine_vector", "affine_short_batch", "affine_short_nax",
-        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6",
+        "affine_vector", "affine_vector_three", "affine_short_batch", "affine_short_nax",
+        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three",
     ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
                      "moe_one_down": range(1, 7)}
 
@@ -125,7 +126,7 @@ class ForwardDevice(Device):
             return
         begin = len(self.graph)
         super().op(kernel, buffers, params, groups, width)
-        if len(self.saved_operations) < 1024:
+        if len(self.saved_operations) < 2048:
             saved = self.api.stage_save_range(begin, begin + 1)
             if saved < 0:
                 raise RuntimeError("failed to retain Metal operation")
@@ -317,11 +318,15 @@ class NativeForward:
     def encode_layer(self, prefix, streams, token_ids, start, *, attention_cache=None,
                      recurrent=None, write=None, positions=None, destinations=None):
         d = self.d
-        # A one-row recurrent layer reads only resident weights and the specified
-        # state banks. Attention and PLE carry a position-dependent schedule.
-        if (d.reuse_decode_layers and recurrent is not None and len(token_ids) == 1
+        # Recurrent layers have no position-dependent attention schedule.
+        # Verification checkpoints depend on the row count and capture mode.
+        rows = len(token_ids)
+        verify = getattr(d, "verify_rows", False)
+        if (d.reuse_decode_layers and recurrent is not None and
+                (rows == 1 or (verify and rows <= 4))
                 and d.cursor is not None and not d.cursor):
-            key = (prefix, streams, write, recurrent, destinations, d.fuse_decode_experts)
+            key = (prefix, streams, write, recurrent, destinations, d.fuse_decode_experts,
+                   rows, verify, getattr(d, "capture_verify_states", False))
             saved = d.saved_layers.get(key)
             if saved is not None:
                 index, ops, after, outputs = saved
@@ -330,7 +335,7 @@ class NativeForward:
                 d.graph.extend(ops)
                 d.cursor.update(after)
                 return outputs
-            if len(d.saved_layers) < 80:
+            if len(d.saved_layers) < 256:
                 before = dict(d.cpu_cursor)
                 begin = len(d.graph)
                 outputs = self._encode_layer(prefix, streams, token_ids, start,
@@ -393,7 +398,7 @@ class NativeForward:
         a submission. An exception invalidates this session before state is advanced.
         """
         rows = len(token_ids)
-        self.d.cache_operations = rows == 1
+        self.d.cache_operations = rows == 1 or (rows <= 4 and getattr(self.d, "verify_rows", False))
         padded = tiles(rows) * 32
         if self.failed:
             raise RuntimeError("native session encountered an earlier dispatch failure")
@@ -463,4 +468,37 @@ class NativeForward:
         self.ple.restore(checkpoint.ple)
         self.position, self.bank = checkpoint.position, checkpoint.bank
         self.last_residual = checkpoint.residual
+        self.serial += 1
+
+    def restore_prefix(self, checkpoint, tokens, count):
+        if (self.failed or checkpoint.owner is not self or self.serial != checkpoint.serial + 1
+                or self.d.graph or not 1 <= count < len(tokens) <= 4):
+            raise ValueError("invalid verifier prefix restoration")
+        d = self.d
+        if set(d.verify_state_buffers) != set(self.recurrent):
+            self.failed = True
+            raise ValueError("incomplete recurrent checkpoints")
+        try:
+            self.ple.restore(checkpoint.ple)
+            _, history = self.ple.rows.indices(tokens[:count], checkpoint.ple[1])
+            self.ple.history = history
+            self.ple.position = checkpoint.position + count
+            d.flat("ple_save_conv", [self.ple.verify_normed, self.ple.conv_state],
+                   count * 8192, count, checkpoint.position)
+            for prefix, banks in self.recurrent.items():
+                conv, state = banks[self.bank]
+                conv_snapshots, state_snapshots = d.verify_state_buffers[prefix]
+                d.flat("checkpoint_select_u16", [conv_snapshots, conv], 3 * 8192, 3 * 8192, count - 1)
+                d.flat("checkpoint_select_f32", [state_snapshots, state],
+                       32 * 128 * 128, 32 * 128 * 128, count - 1)
+            if not hasattr(self, "accepted_residual"):
+                self.accepted_residual = d.persistent_alloc(8192 * 2)
+            d.flat("checkpoint_select_u16", [self.last_residual, self.accepted_residual],
+                   8192, 8192, count - 1)
+            d.flush()
+        except BaseException:
+            self.failed = True
+            raise
+        self.last_residual = self.accepted_residual
+        self.position = checkpoint.position + count
         self.serial += 1

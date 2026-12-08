@@ -212,6 +212,9 @@ kernel void route(device const B *logits, device uint *ids, device B *weights,
 kernel void route_one(device const B *logits, device uint *ids, device B *weights, PARAM, LANE) {
   route_selected<false>(logits, ids, weights, nullptr, nullptr, p, 0, lane);
 }
+kernel void route_rows(device const B *logits, device uint *ids, device B *weights, PARAM, GROUP, LANE) {
+  route_selected<false>(logits, ids, weights, nullptr, nullptr, p, g.x, lane);
+}
 // Each entry packs a first tile and the number of tiles in a <=64-row run.
 template <uint TILE_ROWS>
 inline void build_expert_runs(device const uint *counts, device uint *base,
@@ -330,6 +333,47 @@ kernel void affine_vector(device const B *x, device const FileWord *code,
   float sum = affine_dot(x, code, scale, bias, k, n, bits, group, row, base, lane);
   if (!lane) out[row * n + g.x] = B(sum);
 }
+
+kernel void affine_vector_three(device const B *x, device const FileWord *code,
+                                device const FileBF16 *scale, device const FileBF16 *bias,
+                                device B *out, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], group = p[3], per = 32 / bits;
+  uint base = g.x * k, width = 2 * per;
+  float3 sum = 0;
+  for (uint start = lane * width; start < k; start += 32 * width) {
+    float3 dot = 0, total = 0;
+    for (uint word_id = 0; word_id < 2; ++word_id) {
+      uint word = code[(base + start) / per + word_id];
+      for (uint part = 0; part < per; part += 4) {
+        float3 v[4];
+        for (uint j = 0; j < 4; ++j) {
+          uint i = start + word_id * per + part + j;
+          v[j] = float3(x[i], x[k + i], x[2 * k + i]);
+        }
+        if (bits == 8) {
+          for (uint j = 0; j < 4; ++j) {
+            total += v[j];
+            dot = fma(v[j], float3((word >> (8 * j)) & 255), dot);
+          }
+        } else {
+          float3 partial = v[0] * float((word >> (4 * part)) & 15);
+          for (uint j = 1; j < 4; ++j)
+            partial = fma(v[j], float3((word >> (4 * (part + j))) & 15), partial);
+          total += ((v[0] + v[1]) + v[2]) + v[3];
+          dot += partial;
+        }
+      }
+    }
+    uint gr = (base + start) / group;
+    sum += fma(float3(float(scale[gr])), dot, float(bias[gr]) * total);
+  }
+  float a = simd_sum(sum.x), b = simd_sum(sum.y), c = simd_sum(sum.z);
+  if (!lane) {
+    out[g.x] = B(a);
+    out[n + g.x] = B(b);
+    out[2 * n + g.x] = B(c);
+  }
+}
 // The first eight rows are the selected experts in router order. Row eight
 // is the shared expert. One SIMD group owns a projected output channel.
 
@@ -349,6 +393,10 @@ kernel void moe_one_glu(device const B *x,
                         device const uint *ids, device B *out, GROUP, LANE,
                         uint sg [[simdgroup_index_in_threadgroup]]) {
   uint col = 4 * g.x + sg;
+  uint row = g.z;
+  x += row * 2048;
+  ids += row * 8;
+  out += row * 9 * 512;
   B gate, up;
   if (g.y < 8) {
     uint base = (ids[g.y] * 512 + col) * 2048;
@@ -368,6 +416,10 @@ kernel void moe_one_down(device const B *x,
                          device const uint *ids, device B *out, GROUP, LANE,
                          uint sg [[simdgroup_index_in_threadgroup]]) {
   uint col = 4 * g.x + sg;
+  uint row = g.z;
+  x += row * 9 * 512;
+  ids += row * 8;
+  out += row * 9 * 2048;
   B result;
   if (g.y < 8) {
     uint base = (ids[g.y] * 2048 + col) * 512;
@@ -379,10 +431,14 @@ kernel void moe_one_down(device const B *x,
 }
 
 kernel void moe_one_combine(device const B *expert, device const B *weights,
-                            device const B *shared_gate, device B *out, GLOBAL) {
+                            device const B *shared_gate, device B *out, PARAM, GLOBAL) {
+  if (i >= p[0] * 2048) return;
+  uint row = i / 2048, col = i % 2048;
+  expert += row * 9 * 2048;
+  weights += row * 8;
   B sum = 0;
-  for (uint j = 0; j < 8; ++j) sum = B(sum + B(expert[j * 2048 + i] * weights[j]));
-  B shared = B(expert[8 * 2048 + i] * gate_probability(shared_gate[0]));
+  for (uint j = 0; j < 8; ++j) sum = B(sum + B(expert[j * 2048 + col] * weights[j]));
+  B shared = B(expert[8 * 2048 + col] * gate_probability(shared_gate[row]));
   out[i] = B(sum + shared);
 }
 
