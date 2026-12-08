@@ -82,13 +82,15 @@ The matched reference uses oMLX’s in-process batch generator, fixed input IDs,
 
 ### Accuracy against oMLX's own noise
 
-`check_forward.py` allows about two BF16 rounding steps per value. That suits short runs, but a long one fails it even when nothing is wrong: a value that rounds the other way because a kernel adds in a different order spreads through every later layer. `tools/check_accuracy.py` judges accuracy instead. At every generated position whose history both runs share, it compares the logits (KL divergence, largest difference, greedy token) and, on one-row decode steps, each layer boundary's relative L2 error. With `--floor`, a second oMLX run with another chunk size supplies the yardstick. MLX picks different kernels for different row counts, so the two oMLX runs differ by the rounding noise of an accurate BF16 engine. The candidate passes when its errors stay within twice that noise and it picks a different greedy token only where oMLX's top two logits are closer than the noise's largest logit difference. Save the native report beside its boundaries directory as `DIR.json` (or inside it as `report.json`):
+`check_forward.py` allows about two BF16 rounding steps per value. That suits short runs, but a long one fails it even when nothing is wrong: a value that rounds the other way because a kernel adds in a different order spreads through every later layer. `tools/check_accuracy.py` judges accuracy instead. At every generated position whose history both runs share, it compares the logits (KL divergence, largest difference, greedy token) and, on one-row decode steps, each layer boundary's relative L2 error. With `--floor`, a second oMLX run with another chunk size supplies the yardstick. MLX picks different kernels for different row counts, so the two oMLX runs differ by the rounding noise of an accurate BF16 engine. The candidate passes when its errors stay within twice that noise and it picks a different greedy token only where oMLX's top two logits are closer than the noise's largest logit difference. A near-tie can make two accurate runs pick different tokens, after which their histories differ and nothing further compares. `--force-ids` (with `--python-decode` for native) feeds each decode step the reference's token instead, while each run still records its own greedy pick, so every position stays comparable; a greedy disagreement then passes only on a near-tie. Save the native report beside its boundaries directory as `DIR.json` (or inside it as `report.json`):
 
 ```sh
 "$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/omlx-c8" --ids $IDS --chunk 8 --tokens 32 --boundaries
-"$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/omlx-c5" --ids $IDS --chunk 5 --tokens 32 --boundaries
+FORCE=$("$PY" -c "import json,sys; print(*json.load(open(sys.argv[1]))['generated_ids'][:-1])" "$OUT/omlx-c8/reference.json")
+"$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/omlx-c5" --ids $IDS --chunk 5 --tokens 32 --boundaries \
+  --force-ids $FORCE
 "$PY" tools/native_generate.py "$MODEL" --ids $IDS --chunk 8 --tokens 32 --python-prefill --python-decode \
-  --boundaries "$OUT/native" > "$OUT/native.json"
+  --boundaries "$OUT/native" --force-ids $FORCE > "$OUT/native.json"
 "$PY" tools/check_accuracy.py "$OUT/omlx-c8" "$OUT/native" --floor "$OUT/omlx-c5"
 ```
 
