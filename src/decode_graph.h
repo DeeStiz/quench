@@ -48,6 +48,8 @@ const char *qd_error(const qd_model *m);
 // Name a buffer: a checkpoint tensor by its full name (a column slice as
 // "<name>[first:end]"), or a role such as "state.layers.0.conv.1".
 int qd_bind(qd_model *m, const char *name, uint32_t handle, uint64_t size);
+// The handle bound to name.
+int qd_binding(qd_model *m, const char *name, uint32_t *handle);
 // Resolve and validate every binding the graph reads.
 int qd_prepare(qd_model *m);
 // Record the ops for one decode token at `position` reading recurrent bank
@@ -56,3 +58,37 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
              uint32_t max, uint32_t *count);
 // Encode, plan and run ops as one submission. Returns GPU seconds or < 0.
 double qd_submit(const qd_op *ops, uint32_t count);
+
+// Greedy one-row decode loop over a prepared model. Each step writes the
+// token and position, reads the token's PLE rows, submits the decode graph
+// and returns the argmax. Graph variants are encoded once and patched.
+typedef struct qd_decoder qd_decoder;
+qd_decoder *qd_decoder_new(qd_model *m);
+void qd_decoder_free(qd_decoder *d);
+const char *qd_decoder_error(const qd_decoder *d);
+// N-gram tables: 16 heads, the first 8 hash token pairs and the rest
+// triples. Shard s stores rows[s] rows as three file pieces (code, scales,
+// biases) at fds[3s + j], starts[3s + j], with strides[3s + j] bytes per row.
+int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
+                   const uint64_t *sizes, const uint64_t *offsets,
+                   uint32_t shards, const int32_t *fds, const uint64_t *starts,
+                   const uint32_t *strides, const uint64_t *rows);
+// Continue after `position` tokens; bank holds the current recurrent state
+// and (older, last) are the two preceding tokens for the PLE n-grams.
+int qd_decoder_start(qd_decoder *d, uint32_t position, uint32_t bank,
+                     uint32_t older, uint32_t last);
+void qd_decoder_state(const qd_decoder *d, uint32_t *position, uint32_t *bank,
+                      uint32_t *older, uint32_t *last);
+double qd_decoder_gpu_seconds(const qd_decoder *d);
+// Accumulated host seconds: 0 row plan and graph build, 1 variant patch,
+// 2 command setup, 3 encode, 4 commit, 5 commit to GPU start, 6 GPU end to
+// wake, 7 waiting for PLE rows after encoding.
+enum { QD_PHASES = 8 };
+double qd_decoder_phase_seconds(const qd_decoder *d, uint32_t i);
+// Append token and return the greedy next token.
+int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next);
+// count steps from token: out[i] is the token after out[i - 1]. seconds, if
+// not NULL, receives each step's wall time. On failure the steps before the
+// failing one are complete; qd_decoder_state reports how far it got.
+int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
+                   uint32_t *out, double *seconds);

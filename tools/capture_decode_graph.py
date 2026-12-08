@@ -3,6 +3,7 @@
 Test oracle for the native decode graph builder. Usage:
   [CAPTURE_NO_CACHE=1] [CAPTURE_CAPACITY=8192] python tools/capture_decode_graph.py OUT.json MODEL <native_generate args>
 CAPTURE_NO_CACHE=1 with --rebuild-layers records params for every op.
+Decode runs in the Python runner (--python-decode) so its ops are recorded.
 """
 import json, runpy, sys
 sys.path.insert(0, "tools")
@@ -38,7 +39,7 @@ def flush(self):
     return orig_flush(self)
 native_forward.ForwardDevice.flush = flush
 out = sys.argv[1]
-sys.argv = ["tools/native_generate.py"] + sys.argv[2:]
+sys.argv = ["tools/native_generate.py"] + sys.argv[2:] + ["--python-decode"]
 try:
     runpy.run_path("tools/native_generate.py", run_name="__main__")
 finally:

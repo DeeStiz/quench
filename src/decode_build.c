@@ -167,6 +167,14 @@ int qd_bind(qd_model *m, const char *name, uint32_t handle, uint64_t size) {
   return 0;
 }
 
+int qd_binding(qd_model *m, const char *name, uint32_t *handle) {
+  binding *b = slot(m, name);
+  if (!b->name)
+    return fail(m, "missing binding %s", name);
+  *handle = b->handle;
+  return 0;
+}
+
 // Resolution. Each helper records the first missing name in m->error.
 
 static const binding *find(qd_model *m, const char *format, ...) {
