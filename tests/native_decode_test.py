@@ -209,6 +209,16 @@ def run(a, ids, d, recorded):
         if (engine.position, ple.history) != (steps[-1][0] + 1, tuple(python_ids[-3:-1])):
             raise AssertionError("loop: session state not advanced")
         print(f"loop: {a.tokens} tokens, IDs, logits and state identical")
+
+        # The runner's entry point: every step in one C call.
+        restore()
+        decoder.start()
+        run_ids, _ = decoder.run(first, a.tokens)
+        decoder.finish()
+        compare("run", [first] + run_ids, [])  # IDs and state
+        if not np.array_equal(d.read(vocab.scores, (vocab.size,), np.uint16), python_logits[-1]):
+            raise AssertionError("run: final logits differ")
+        print(f"run: {a.tokens} tokens in one call, IDs, final logits and state identical")
         print(json.dumps(dict(tokens=a.tokens, ops=len(python_ops[0]), banks=sorted(parities),
                               index_updates=sorted(updates))))
     finally:

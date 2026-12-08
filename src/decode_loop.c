@@ -63,7 +63,6 @@ struct qd_decoder {
   int32_t piece_fds[3 * HEADS];
   uint64_t piece_offsets[3 * HEADS], piece_targets[3 * HEADS];
   uint32_t piece_sizes[3 * HEADS], pieces;
-  int first[HEADS]; // first head that reads the same row
   dispatch_group_t group;
   int reading;
   volatile int read_status;
@@ -110,6 +109,8 @@ void qd_decoder_free(qd_decoder *d) {
     free(d->variants[i].plan);
   }
   free(d->ops);
+  if (d->group)
+    dispatch_release(d->group);
   free(d);
 }
 
@@ -182,19 +183,10 @@ static int ple_plan(qd_decoder *d, uint32_t token) {
     older = d->eos;
   uint64_t mixed = (token * d->multipliers[0]) ^ (last * d->multipliers[1]);
   uint64_t triple = mixed ^ (older * d->multipliers[2]);
-  uint64_t rows[HEADS];
   d->pieces = 0;
   for (uint32_t h = 0; h < HEADS; ++h) {
+    // A row repeated across heads is read once per head.
     uint64_t index = d->offsets[h] + (h < PLE_PAIRS ? mixed : triple) % d->sizes[h];
-    rows[h] = index;
-    d->first[h] = (int)h;
-    for (uint32_t g = 0; g < h; ++g)
-      if (rows[g] == index) {
-        d->first[h] = (int)g;
-        break;
-      }
-    if (d->first[h] != (int)h)
-      continue;
     uint32_t shard = 0;
     while (shard < d->shards && index >= d->stops[shard])
       ++shard;
@@ -230,7 +222,7 @@ static int ple_start(qd_decoder *d) {
   return 0;
 }
 
-// Wait for the rows and fill repeated heads. Returns nonzero on a short read.
+// Wait for the rows. Returns nonzero on a short read.
 static int ple_finish(void *context) {
   qd_decoder *d = context;
   if (!d->reading)
@@ -241,10 +233,6 @@ static int ple_finish(void *context) {
   d->phases[QD_PHASES - 1] += now() - t;
   if (d->read_status)
     return fail(d, "incomplete PLE checkpoint row");
-  uint8_t *packed = stage_data(d->packed);
-  for (uint32_t h = 0; h < HEADS; ++h)
-    if (d->first[h] != (int)h)
-      memcpy(packed + h * ROW, packed + d->first[h] * ROW, ROW);
   return 0;
 }
 
@@ -342,15 +330,13 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
   double seconds = stage_run_mask_then(0, count, v->plan, ple_finish, d);
   stage_truncate_ops(0);
   if (!(seconds > 0)) {
-    if (d->reading || d->read_status) {
-      // Nothing was committed.
-      ple_finish(d);
-      if (!d->error[0])
-        fail(d, "cannot submit the decode graph");
-      return -1;
-    }
+    // A short row read abandons the encoded command buffer uncommitted; that
+    // path is untested, so any failed submission ends the session.
+    ple_finish(d);
     d->broken = 1;
-    return fail(d, "Metal dispatch failed");
+    if (!d->error[0])
+      fail(d, "Metal dispatch failed");
+    return -1;
   }
   d->gpu_seconds += stage_gpu_seconds();
   d->phases[0] += t1 - t0;

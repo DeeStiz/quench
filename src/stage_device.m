@@ -435,7 +435,7 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
     double encoded = uptime();
     if (ready && ready(context))
       return -1;
-    encoded = uptime(); // the commit phase excludes the wait
+    double readied = uptime(); // the commit phase excludes the wait
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
     __block NSError *failure = nil;
@@ -467,7 +467,7 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
     }
     phases[0] = created - start;
     phases[1] = encoded - created;
-    phases[2] = committed - encoded;
+    phases[2] = committed - readied;
     phases[3] = gpu_start - committed;
     phases[4] = woke - gpu_end;
     return woke - start;
