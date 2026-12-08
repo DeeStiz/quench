@@ -1,5 +1,8 @@
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
+#include <metal_tensor>
 using namespace metal;
+using namespace mpp::tensor_ops;
 #include "file_affine.h"
 
 kernel void vocab_embed_q8(device const uint *ids, device const uchar *weight,
@@ -177,4 +180,102 @@ kernel void vocab_argmax(device const bfloat *logits, device const uint *ids,
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (!tid) out[group] = winners[0];
+}
+
+// One row of the Q6 head as pinned MLX projects 6 to 16 rows (affine_qmv_nax):
+// each threadgroup's eight SIMD groups split K in 128-wide steps for 32
+// tokens. A lane owns 32 values of one affine group per step and feeds four
+// of them to each of eight 16-deep matrix steps; SIMD group 0 then adds the
+// other seven partial tiles in order. Rows are independent, so the other
+// fifteen left-operand rows stay zero.
+kernel void vocab_project_q6_nax(device const bfloat *hidden, device const uchar *weight,
+                                 device const FileBF16 *scale, device const FileBF16 *bias,
+                                 device bfloat *out, constant uint *p [[buffer(15)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  device const FileWord *words = (device const FileWord *)weight;
+  uint quad = lane >> 2;
+  uint cx = ((quad & 2) | (lane & 1)) * 4, fm = (quad & 4) | ((lane >> 1) & 3);
+  uint k_lane = 8 * cx, first = group * 32;
+  device const bfloat *x = hidden + p[0] * 2048;
+  constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, true, true,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = mma.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  for (uint i = 0; i < 16; ++i) acc[i] = 0;
+  for (uint k = sg * 128; k < 2048; k += 1024) {
+    uint span = k + k_lane, g = span / 64;
+    for (uint f = 0; f < 8; ++f) {
+      for (uint i = 0; i < 8; ++i)
+        left[i] = fm == 0 && i < 4 ? x[span + 4 * f + i] : bfloat(0);
+      for (uint t = 0; t < 2; ++t)
+        for (uint r = 0; r < 2; ++r) {
+          uint token = min(first + 16 * t + 8 * r + fm, p[1] - 1);
+          float s = scale[token * 32 + g], b = bias[token * 32 + g];
+          uint bit = span * 6 + 24 * f, word = bit / 32, shift = bit % 32;
+          device const FileWord *row = words + token * 384;
+          uint q = uint(row[word]) >> shift;
+          if (shift + 24 > 32) q |= uint(row[word + 1]) << (32 - shift);
+          for (uint j = 0; j < 4; ++j)
+            right[8 * t + 4 * r + j] = bfloat(s * float((q >> (6 * j)) & 63) + b);
+        }
+      mma.run(left, right, acc);
+    }
+  }
+  threadgroup float parts[7 * 32];
+  // Only the first destination row is real: lanes with fm == 0 hold it in
+  // elements 0-3 and 8-11.
+  if (sg > 0 && fm == 0)
+    for (uint i = 0; i < 16; ++i)
+      if (i % 8 < 4) parts[(sg - 1) * 32 + 16 * (i / 8) + cx + i % 4] = acc[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && fm == 0)
+    for (uint i = 0; i < 16; ++i) {
+      if (i % 8 >= 4) continue;
+      uint column = 16 * (i / 8) + cx + i % 4;
+      float v = acc[i];
+      for (uint part = 0; part < 7; ++part) v += parts[part * 32 + column];
+      if (first + column < p[1]) out[first + column] = bfloat(v);
+    }
+}
+
+// One row of the Q6 head as pinned MLX projects 2 to 5 rows (affine_qmv_wide):
+// eight lanes per token each take every eighth affine group, add each 8-value
+// sub-chunk's dot to the row total, then shuffle down by 4, 2 and 1.
+kernel void vocab_project_q6_wide(device const bfloat *hidden, device const uchar *weight,
+                                  device const FileBF16 *scale, device const FileBF16 *bias,
+                                  device bfloat *out, constant uint *p [[buffer(15)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint owner = lane % 8, token = group * 8 + sg * 4 + lane / 8;
+  uint row = min(token, p[1] - 1);
+  device const uchar *codes = weight + row * 1536;
+  device const bfloat *x = hidden + p[0] * 2048;
+  float result = 0;
+  for (uint g = owner; g < 32; g += 8) {
+    float s = scale[row * 32 + g], b = bias[row * 32 + g];
+    for (uint chunk = 0; chunk < 8; ++chunk) {
+      uint k0 = g * 64 + chunk * 8;
+      device const uchar *c = codes + k0 * 3 / 4;
+      float w[8];
+      for (uint i = 0; i < 2; ++i) {
+        uint a0 = c[3 * i], a1 = c[3 * i + 1], a2 = c[3 * i + 2];
+        w[4 * i] = fma(float(a0 & 63), s, b);
+        w[4 * i + 1] = fma(float(((a0 >> 6) & 3) + ((a1 & 15) << 2)), s, b);
+        w[4 * i + 2] = fma(float(((a1 >> 4) & 15) + ((a2 & 3) << 4)), s, b);
+        w[4 * i + 3] = fma(float((a2 >> 2) & 63), s, b);
+      }
+      float acc = 0;
+      for (uint i = 0; i < 8; ++i) acc = fma(float(x[k0 + i]), w[i], acc);
+      result += acc;
+    }
+  }
+  result += simd_shuffle_down(result, 4);
+  result += simd_shuffle_down(result, 2);
+  result += simd_shuffle_down(result, 1);
+  if (owner == 0 && token < p[1]) out[token] = bfloat(result);
 }
