@@ -89,7 +89,7 @@ kernel void residual_write(device const B *x, device const B *branch,
                                     float(gate[row * 4 + stream])));
 }
 kernel void hc_norm(device const B *x, device const B *weight, device B *y,
-                    GROUP, LANE, uint tid [[thread_index_in_threadgroup]],
+                    PARAM, GROUP, LANE, uint tid [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[8];
   uint base = g.x * 2048;
@@ -105,7 +105,8 @@ kernel void hc_norm(device const B *x, device const B *weight, device B *y,
   sum = 0;
   for (uint j = 0; j < 8; j++)
     sum += partial[j];
-  float inv = precise::rsqrt(sum / 2048.f + 1e-6f);
+  float ms = sum / 2048.f + 1e-6f;
+  float inv = p[0] ? fast::rsqrt(ms) : precise::rsqrt(ms);
   for (uint j = tid; j < 2048; j += 256)
     y[base + j] =
         B(float(x[base + j]) * inv * (1.f + float(weight[(base + j) % 8192])));
@@ -186,25 +187,35 @@ kernel void route(device const B *logits, device uint *ids, device B *weights,
         atomic_fetch_add_explicit(counts + expert, 1u, memory_order_relaxed);
   }
 }
-// runs[0] counts the entries that follow. Each entry packs a first tile with,
-// in its high byte, how many consecutive tiles (at most two) one expert owns.
-kernel void expert_offsets(device uint *counts, device uint *base,
-                           device uint *owner, device uint *total,
-                           device uint *runs, GLOBAL) {
-  if (i)
-    return;
+// Each entry packs a first tile and the number of tiles in a <=64-row run.
+template <uint TILE_ROWS>
+inline void build_expert_runs(device const uint *counts, device uint *base,
+                              device uint *owner, device uint *total,
+                              device uint *runs) {
   uint at = 0, used = 0;
   for (uint e = 0; e < 256; e++) {
     base[e] = at;
-    uint tiles = (counts[e] + 31) / 32;
+    uint tiles = (counts[e] + TILE_ROWS - 1) / TILE_ROWS;
     for (uint j = 0; j < tiles; j++)
-      owner[at / 32 + j] = e;
-    for (uint j = 0; j < tiles; j += 2)
-      runs[++used] = (at / 32 + j) | min(2u, tiles - j) << 24;
-    at += tiles * 32;
+      owner[at / TILE_ROWS + j] = e;
+    for (uint j = 0; j < tiles; j += 64 / TILE_ROWS)
+      runs[++used] = (at / TILE_ROWS + j) | min(64u / TILE_ROWS, tiles - j) << 24;
+    at += tiles * TILE_ROWS;
   }
   total[0] = at;
   runs[0] = used;
+}
+kernel void expert_offsets(device const uint *counts, device uint *base,
+                           device uint *owner, device uint *total,
+                           device uint *runs, GLOBAL) {
+  if (!i)
+    build_expert_runs<32>(counts, base, owner, total, runs);
+}
+kernel void expert_offsets16(device const uint *counts, device uint *base,
+                             device uint *owner, device uint *total,
+                             device uint *runs, GLOBAL) {
+  if (!i)
+    build_expert_runs<16>(counts, base, owner, total, runs);
 }
 kernel void pack_tokens(device const B *x, device const uint *ids,
                         device const uint *ordinal, device const uint *base,
@@ -315,10 +326,48 @@ kernel void hc_window_linear(device const B *x, device const uint *codes,
   if (!lane)
     out[g.y * n + g.x] = sum;
 }
+// A small Q8 hyper-connection applies each affine scale to a local dot and
+// the bias to its activation sum. The four long-projection partials follow
+// the four residual streams, so each stream is reduced before combining.
+kernel void hc_window_linear8(device const B *x, device const uchar *codes,
+                              device const B *scales, device const B *biases,
+                              device float *out, PARAM, GROUP, LANE,
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint k = p[0], n = p[1], group = p[2], pack = n == 4 ? 4 : 8;
+  bool up = k == 256;
+  uint begin = up ? 0 : sg * k / 4, end = up ? k : begin + k / 4;
+  float sum = 0;
+  for (uint j = begin + lane * pack; j < end; j += 32 * pack) {
+    float dot = 0, total = 0;
+    uint base = g.x * k + j;
+    for (uint t = 0; t < pack; ++t) {
+      float v = x[g.y * k + j + t];
+      dot = fma(v, float(codes[base + t]), dot);
+      total += v;
+    }
+    sum += fma(float(scales[base / group]), dot, float(biases[base / group]) * total);
+  }
+  if (up) {
+    float combined = 0;
+    for (ushort i = 0; i < 32; ++i)
+      combined += simd_shuffle(sum, i);
+    if (!lane)
+      out[g.y * n + g.x] = combined;
+    return;
+  }
+  threadgroup float partial[4];
+  sum = simd_sum(sum);
+  if (!lane)
+    partial[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    out[g.y * n + g.x] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+}
+
 kernel void hc_window_low(device const float *x, device B *out, PARAM, GLOBAL) {
   if (i < p[0]) {
     float z = x[i] * .25f;
-    out[i] = B(z * logistic(z));
+    out[i] = B(z / (1.f + fast::exp(-z)));
   }
 }
 kernel void hc_window_mix(device const float *x, device const B *norm,
@@ -335,4 +384,34 @@ kernel void hc_window_inject(device const float *x, device B *out, PARAM,
                              GLOBAL) {
   if (i < p[0])
     out[i] = B(2.f * logistic(x[i] * .25f));
+}
+
+// Preserve the packed-word, SIMD-group and four-stream summation order of the
+// Q8 prefill injection projection. Its four gates feed the next residual.
+kernel void hc_prefill_inject_q8(device const B *x, device const uchar *codes,
+    device const B *scales, device const B *biases, device B *out,
+    GROUP, LANE, uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float totals[8];
+  uint col = g.x, row = g.y;
+  uint first = tid * 32, base = col * 8192 + first;
+  float scale = scales[base / 64], bias = biases[base / 64], sum = 0;
+  for (uint j = 0; j < 32; j += 4) {
+    float dot = 0, input_sum = 0;
+    for (uint n = 0; n < 4; ++n) {
+      float value = x[row * 8192 + first + j + n];
+      dot = fma(value, float(codes[base + j + n]), dot);
+      input_sum += value;
+    }
+    sum += fma(dot, scale, input_sum * bias);
+  }
+  sum = simd_sum(sum);
+  if (!lane) totals[simd] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!tid) {
+    float combined = 0;
+    for (uint i = 0; i < 8; ++i) combined += totals[i];
+    B gate = B(logistic(float(B(combined)) * .25f));
+    out[row * 4 + col] = B(2.f * float(gate));
+  }
 }

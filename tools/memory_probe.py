@@ -44,9 +44,13 @@ class MemoryProbe:
         self.failed = None
         self.peak = 0
         self.count = 0
+        self.max_pressure = None
+        self.swapout_delta = None
 
     def sample(self):
         level, swaps = host_state()
+        self.max_pressure = max(self.max_pressure or 0, level)
+        self.swapout_delta = swaps - self.initial
         current = self.footprint()
         self.peak = max(self.peak, current)
         self.count += 1

@@ -591,3 +591,72 @@ kernel void attention_selected(device const B *query, device const B *keys,
 SELECTED(0, "attention_selected")
 SELECTED(1, "attention_selected_prefetch")
 SELECTED(2, "attention_selected_prefetch_values")
+
+// The short masked attention path uses the original token position to assign
+// partitions. Compacting the winning keys first changes BF16 rounding.
+kernel void attention_mask_blocks(device const uint *selected, device uchar *mask,
+                                  PARAM, GLOBAL) {
+  uint width = p[0], block = i % width, row = i / width;
+  if (row >= p[1]) return;
+  uint count = min((p[2] + row + 1) / 4, 512u);
+  uint lo = 0, hi = count;
+  while (lo < hi) {
+    uint mid = (lo + hi) / 2;
+    if (selected[row * 512 + mid] < block) lo = mid + 1;
+    else hi = mid;
+  }
+  mask[i] = lo < count && selected[row * 512 + lo] == block;
+}
+
+kernel void attention_masked_partition(device const B *q, device const B *k,
+    device const B *v, device const uchar *mask, device float *partial,
+    PARAM, GROUP, LANE) {
+  uint row = g.y, h = g.x, split = g.z, stride = p[2], parts = p[3];
+  uint end = p[0] + row + 1, width = (p[0] + p[1] + 3) / 4;
+  uint head = row * 16 + h, column = 8 * lane;
+  float query[8], numerator[8] = {};
+  for (uint j = 0; j < 8; ++j)
+    query[j] = float(q[head * 256 + column + j]) * .0625f;
+  float peak = -FLT_MAX, sum = 0;
+  for (uint pos = split; pos < end; pos += parts) {
+    if (pos / 4 < end / 4 && !mask[row * width + pos / 4]) continue;
+    uint addr = ((h / 8) * stride + pos) * 256 + column;
+    float score = 0;
+    for (uint j = 0; j < 8; ++j) score = fma(query[j], float(k[addr + j]), score);
+    score = simd_sum(score);
+    float updated = max(peak, score);
+    float old_weight = fast::exp(peak - updated), new_weight = fast::exp(score - updated);
+    sum = fma(sum, old_weight, new_weight);
+    // MLX rounds the new term, then fuses rescaling the previous numerator.
+    for (uint j = 0; j < 8; ++j)
+      numerator[j] = fma(numerator[j], old_weight, new_weight * float(v[addr + j]));
+    peak = updated;
+  }
+  uint base = (head * parts + split) * 258;
+  for (uint j = 0; j < 8; ++j) partial[base + column + j] = float(B(numerator[j]));
+  if (!lane) {
+    partial[base + 256] = peak;
+    partial[base + 257] = sum;
+  }
+}
+
+kernel void attention_masked_gate(device const float *partial, device const B *query,
+    device B *out, PARAM, GROUP, LANE) {
+  uint column = g.x, head = g.y, parts = p[0];
+  uint base = head * parts * 258;
+  float peak = -FLT_MAX;
+  for (uint s = lane; s < parts; s += 32)
+    peak = max(peak, partial[base + s * 258 + 256]);
+  peak = simd_max(peak);
+  float sum = 0, value = 0;
+  for (uint s = lane; s < parts; s += 32) {
+    uint at = base + s * 258;
+    float w = fast::exp(partial[at + 256] - peak);
+    sum = fma(w, partial[at + 257], sum);
+    value = fma(w, partial[at + column], value);
+  }
+  value = simd_sum(value);
+  sum = simd_sum(sum);
+  if (!lane)
+    out[head * 256 + column] = B(value / sum) * gate_probability(query[head * 512 + 256 + column]);
+}

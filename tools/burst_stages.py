@@ -135,6 +135,8 @@ def main():
     variants = parser.add_mutually_exclusive_group()
     variants.add_argument("--tune-native", action="store_true", default=None, help="evaluate the experimental kernels")
     variants.add_argument("--compare-tuning", action="store_true", help="alternate both native variants and oMLX")
+    variants.add_argument("--pair-qkv-z", action="store_true",
+                          help="compare separate and shared-input DeltaNet QKV/Z projections")
     args = parser.parse_args()
     if args.report.exists() or not 0 <= args.skip < args.burst:
         parser.error("output exists or skip is not below burst")
@@ -158,6 +160,7 @@ def main():
         "rounds": args.rounds,
         "tune_native": args.tune_native,
         "compare_tuning": args.compare_tuning,
+        "pair_qkv_z": args.pair_qkv_z,
         "burst_cases": {},
     }
     matched = True
@@ -180,15 +183,21 @@ def main():
             try:
                 stages = {}
                 use_tuned = False if args.compare_tuning else args.tune_native
-                candidates = [("native", use_tuned, False)]
+                native_options = {"tune": use_tuned}
+                if args.pair_qkv_z:
+                    native_options["pair_qkv_z"] = False
+                candidates = [("native", native_options)]
                 if args.compare_tuning and name in ("linear_attn", "mlp"):
-                    candidates.append(("tuned", True, False))
+                    candidates.append(("tuned", {"tune": True}))
                     if name == "linear_attn" and inputs["input"].shape[1] >= 256:
-                        candidates.append(("wide_delta", False, True))
-                for variant, tune, wide in candidates:
+                        candidates.append(("wide_delta", {"tune": False, "wide_delta": True}))
+                if args.pair_qkv_z and name == "linear_attn" and inputs["input"].shape[1] >= 64:
+                    candidates = [("native", {"pair_qkv_z": False})]
+                    candidates.append(("paired_qkv_z", {"pair_qkv_z": True}))
+                for variant, options in candidates:
                     begin = device.count()
                     stage = Stage(
-                        device, weights, index, name, inputs, offset, tune=tune, wide_delta=wide,
+                        device, weights, index, name, inputs, offset, **options,
                     )
                     end = device.count()
                     stages[variant] = (stage, (begin, end, device.plan(begin, end)))
@@ -237,10 +246,12 @@ def main():
                             counts = device.read(stage.expert_counts, (256,), "uint32")
                             details["routing"] = routing
                             details["expert_counts"] = counts.tolist()
-                            details["padded_expert_rows"] = int((((counts + 31) // 32) * 32).sum())
+                            tile = stage.expert_tile
+                            details["expert_tile"] = tile
+                            details["padded_expert_rows"] = int((((counts + tile - 1) // tile) * tile).sum())
                             passed &= routing["outside_exact_cutoff_tie"] == 0
                         details["passed"] = passed
-                        if args.compare_tuning:
+                        if args.compare_tuning or args.pair_qkv_z:
                             details["dispatch_profile"] = profile_dispatches(device, window)
                         checks_by_variant[variant] = details
                         ok &= passed

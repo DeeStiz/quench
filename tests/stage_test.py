@@ -3,17 +3,71 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from native_stages import AttentionCache, Device, barrier_plan, kernel_signatures
+from native_stages import AttentionCache, Device, Stage, barrier_plan, kernel_signatures
+
+
+class StageLayoutTest(unittest.TestCase):
+    def test_expert_tile_selection_preserves_other_projection_paths(self):
+        fields = {"input": SimpleNamespace(shape=(1, 2048, 2048))}
+        for tune, dtype, packed_width, explicit, expected, inspections in (
+            (False, np.uint16, 512, None, 32, 0),
+            (True, np.uint16, 512, None, 32, 1),
+            (True, np.uint32, 64, None, 16, 1),
+            (True, np.uint32, 128, None, 16, 1),
+            (False, np.uint32, 64, 16, 16, 0),
+        ):
+            with self.subTest(tune=tune, dtype=dtype, width=packed_width, explicit=explicit):
+                weights = Mock()
+                weights.tensor.return_value = SimpleNamespace(dtype=dtype, shape=(256, 2048, packed_width))
+                with patch("native_stages.validate_boundary"), patch.object(Stage, "moe"):
+                    stage = Stage(None, weights, 0, "mlp", fields, 0, input_handle=1,
+                                  tune=tune, expert_tile=explicit)
+                self.assertEqual(stage.expert_tile, expected)
+                self.assertEqual(weights.tensor.call_count, inspections)
 
 
 class StageTest(unittest.TestCase):
     def setUp(self):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
+
+    def test_paired_delta_gates_keep_each_32_column_projection_order(self):
+        import mlx.core as mx
+
+        rows, k, n = 512, 2048, 32
+        rng = np.random.default_rng(20)
+        x = mx.array(rng.normal(size=(rows, k)).astype(np.float32)).astype(mx.bfloat16)
+        weights = mx.array(rng.normal(size=(2 * n, k)).astype(np.float32)).astype(mx.bfloat16)
+        codes, scales, biases = mx.quantize(weights, group_size=64, bits=8)
+        expected = mx.concatenate([
+            mx.quantized_matmul(x, codes[i:i+n], scales=scales[i:i+n],
+                                biases=biases[i:i+n], transpose=True, group_size=64, bits=8)
+            for i in (0, n)
+        ], axis=-1)
+        class GateProjections(Stage):
+            def weight_tensor(self, name):
+                return self.weights[name]
+
+            def delta(self):
+                self.result = self.linear(self.x, "in_proj_a", k, paired="in_proj_b")
+
+        packed = {}
+        for i, name in enumerate(("in_proj_a", "in_proj_b")):
+            for suffix, values in (("weight", codes), ("scales", scales), ("biases", biases)):
+                part = values[i * n:(i + 1) * n]
+                packed[f"{name}.{suffix}"] = np.asarray(
+                    part.view(mx.uint16) if part.dtype == mx.bfloat16 else part
+                )
+        stage = GateProjections(self.d, packed, 0, "linear_attn", {"input": x[None]}, 0)
+        self.d.run()
+        np.testing.assert_array_equal(self.d.read(stage.result, (rows, 2 * n), "uint16"),
+                                      np.asarray(expected.view(mx.uint16)))
 
     def test_barrier_plan_follows_buffer_hazards(self):
         sig = kernel_signatures()
@@ -142,6 +196,20 @@ class StageTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(
             d.read(owner, (24,), "uint32"), np.repeat(np.arange(248, 256), 3)
+        )
+        # A 16-row tail after 64 rows keeps four full tiles and one trailing
+        # tile in distinct runs; all following experts move to new bases.
+        begin = d.count()
+        d.op("expert_offsets16", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+        d.run_range(begin, d.count())
+        self.assertEqual(d.read(used, (1,), "uint32")[0], 8 * 80)
+        first = 5 * np.arange(8)
+        expected = np.stack([first | 4 << 24, first + 4 | 1 << 24], axis=1)
+        np.testing.assert_array_equal(
+            d.read(runs, (17,), "uint32"), [16, *expected.ravel()]
+        )
+        np.testing.assert_array_equal(
+            d.read(owner, (40,), "uint32"), np.repeat(np.arange(248, 256), 5)
         )
 
     def test_staged_projection_matches_tile_kernel(self):
@@ -377,6 +445,48 @@ class StageTest(unittest.TestCase):
         )
         expected = mx.exp(-nn.softplus(inputs).astype(mx.float32))
         np.testing.assert_allclose(actual[:, 0], np.asarray(expected), rtol=2e-7)
+
+    def test_sparse_four_row_tail_matches_masked_bf16_attention(self):
+        import mlx.core as mx
+        from native_stages import masked_attention_partitions
+
+        rows, past = 4, 4095
+        total = rows + past
+        partitions = masked_attention_partitions(rows, total)
+        if not partitions:
+            self.skipTest("requires Max-class masked vector attention")
+        rng = np.random.default_rng(39)
+
+        def random_bf16(shape):
+            return mx.array(rng.standard_normal(shape, dtype=np.float32)).astype(mx.bfloat16)
+
+        q = random_bf16((rows, 16, 256))
+        k, v = (random_bf16((2, total, 256)) for _ in range(2))
+        winners = np.empty((rows, 512), dtype=np.uint32)
+        selected = np.zeros((rows, total), dtype=bool)
+        for row in range(rows):
+            end = past + row + 1
+            winners[row] = np.sort(rng.choice(end // 4, 512, replace=False))
+            for sub in range(4):
+                selected[row, winners[row] * 4 + sub] = True
+            selected[row, end // 4 * 4:end] = True
+        expected = mx.fast.scaled_dot_product_attention(
+            q.transpose(1, 0, 2)[None], k[None], v[None], scale=1 / 16,
+            mask=mx.array(selected)[None, None],
+        )[0].transpose(1, 0, 2) * 0.5
+
+        d = self.d
+        width = (total + 3) // 4
+        mask, parts = d.alloc(rows * width), d.alloc(rows * 16 * partitions * 258 * 4)
+        gate = d.upload(np.zeros((rows, 16, 512), np.uint16))
+        out = d.alloc(rows * 16 * 256 * 2)
+        d.flat("attention_mask_blocks", [d.upload(winners), mask], rows * width, width, rows, past)
+        d.op("attention_masked_partition", [d.upload(q), d.upload(k), d.upload(v), mask, parts],
+             [past, rows, total, partitions], (16, rows, partitions))
+        d.op("attention_masked_gate", [parts, gate, out], [partitions], (256, rows * 16, 1))
+        d.run()
+        np.testing.assert_array_equal(d.read(out, expected.shape, "uint16"),
+                                      np.asarray(expected.view(mx.uint16)))
 
     def test_dense_and_sparse_attention_respect_causal_tail(self):
         d = self.d

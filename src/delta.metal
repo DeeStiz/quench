@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 typedef bfloat B;
 #define PARAM constant uint *p [[buffer(15)]]
@@ -7,6 +8,38 @@ typedef bfloat B;
 #define LANE uint lane [[thread_index_in_simdgroup]]
 
 #include "bf16_gate.h"
+
+// MLX accumulates each 32-output gate with 8x8 FP32 SIMD matrix products,
+// summing independent K partitions before the single BF16 output rounding.
+kernel void delta_gate_partials(device const B *x, device const uchar *codes,
+                                device const B *scales, device const B *biases,
+                                device float *out, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], rows = p[2], width = k / p[4];
+  uint row = g.y * 16, col = g.x * 16;
+  uint frag_row = ((lane / 4) & 4) + ((lane / 2) & 3);
+  uint frag_col = ((lane / 4) & 2) * 2 + (lane & 1) * 2;
+  simdgroup_float8x8 acc[2][2];
+  for (uint y = 0; y < 2; ++y)
+    for (uint x = 0; x < 2; ++x)
+      acc[y][x] = make_filled_simdgroup_matrix<float, 8>(0.f);
+  for (uint start = g.z * width; start < (g.z + 1) * width; start += 8) {
+    simdgroup_float8x8 left[2], right[2];
+    for (uint tile = 0; tile < 2; ++tile) {
+      for (uint j = 0; j < 2; ++j) {
+        left[tile].thread_elements()[j] = x[(row + 8 * tile + frag_row) * k + start + frag_col + j];
+        uint index = (col + 8 * tile + frag_col + j) * k + start + frag_row;
+        right[tile].thread_elements()[j] = float(B(fma(float(codes[index]), float(scales[index / p[3]]),
+                                                       float(biases[index / p[3]]))));
+      }
+    }
+    for (uint y = 0; y < 2; ++y)
+      for (uint x = 0; x < 2; ++x)
+        simdgroup_multiply_accumulate(acc[y][x], left[y], right[x], acc[y][x]);
+  }
+  for (uint y = 0; y < 2; ++y)
+    for (uint x = 0; x < 2; ++x)
+      simdgroup_store(acc[y][x], out + (g.z * rows + row + 8 * y) * n + col + 8 * x, n);
+}
 
 kernel void causal_conv(device const B *qkv, device const B *prior,
                         device const B *w, device B *value, device B *next,

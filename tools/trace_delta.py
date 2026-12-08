@@ -44,6 +44,7 @@ class TraceDevice(Device):
     def op(self, kernel, buffers, params, groups, width=32):
         super().op(kernel, buffers, params, groups, width)
         if kernel in (
+            "delta_qkv_z",
             "causal_conv",
             "delta_qk",
             "delta_gates",
@@ -52,6 +53,9 @@ class TraceDevice(Device):
             "delta_norm_gate",
         ):
             self.run()
+            if kernel == "delta_qkv_z":
+                self.samples["in_proj_qkv"] = self.read(buffers[7], (self.rows, 8192), "uint16")
+                self.samples["in_proj_z"] = self.read(buffers[8], (self.rows, 4096), "uint16")
             if kernel == "causal_conv":
                 self.samples["conv_silu"] = self.read(
                     buffers[3], (self.rows, 8192), "uint16"
@@ -76,26 +80,29 @@ class TraceDevice(Device):
 
 
 class TraceStage(Stage):
-    def linear(self, x, name, k, *, grouped=None):
-        y = super().linear(x, name, k, grouped=grouped)
+    def linear(self, x, name, k, *, grouped=None, paired=None):
+        y = super().linear(x, name, k, grouped=grouped, paired=paired)
         self.d.run()
         n = self.weights.tensor(self.prefix + name + ".weight").shape[-2]
-        self.d.samples[name] = self.d.read(y, (self.rows, n), "uint16")
+        if paired is None:
+            self.d.samples[name] = self.d.read(y, (self.rows, n), "uint16")
+        else:
+            values = self.d.read(y, (self.rows, 2 * n), "uint16")
+            self.d.samples[name], self.d.samples[paired] = np.split(values, 2, axis=-1)
         return y
 
 
-def trace(model, weights, bundle, offset, host, lib):
+def trace(model, weights, root, offset, host, lib, layer_id=0, connected=False):
     from mlx_vlm.models.qwen3_5 import gated_delta as gd
     from mlx_vlm.models.qwen3_5 import language as q35
 
-    root = bundle / "chunks"
     hashes = json.loads((root / "hashes.json").read_bytes())
-    case = f"{offset}-layers.0.linear_attn"
+    case = f"{offset}-layers.{layer_id}.linear_attn"
     fields, expected = [
         load_boundary(root / f"{case}-{end}.safetensors", hashes)
         for end in ("in", "out")
     ]
-    layer = model.model.layers[0].linear_attn
+    layer = model.model.layers[layer_id].linear_attn
     samples = {}
     original = q35.gated_delta_update
 
@@ -107,7 +114,7 @@ def trace(model, weights, bundle, offset, host, lib):
         return y, state
 
     with patch.object(q35, "gated_delta_update", capture):
-        _, arrays, meta = reference(model, 0, "linear_attn", fields)
+        _, arrays, meta = reference(model, layer_id, "linear_attn", fields)
     if not all(c["equal"] for c in check_outputs(expected, arrays, meta).values()):
         raise ValueError("instrumented reference differs from fixture")
     x = fields["input"]
@@ -127,7 +134,17 @@ def trace(model, weights, bundle, offset, host, lib):
         raise ValueError("gated diagnostic reconstruction differs")
     device = TraceDevice(host, lib, x.shape[1])
     try:
-        stage = TraceStage(device, weights, 0, "linear_attn", fields, offset, tune=False)
+        input_handle = None
+        if connected:
+            path = root / f"{offset}-layers.{layer_id}.attn_hyper_connection-in.safetensors"
+            upstream = Stage(device, weights, layer_id, "attn_hyper_connection",
+                             load_boundary(path, hashes), offset)
+            input_handle = upstream.outputs["output.0"][0]
+            device.run()
+            device.samples["stage_input"] = device.read(input_handle, x.shape, "uint16")
+            samples["stage_input"] = x
+        stage = TraceStage(device, weights, layer_id, "linear_attn", fields, offset,
+                           input_handle=input_handle)
         findings = {
             name: compare_array(got, samples[name])
             for name, got in device.samples.items()
@@ -147,6 +164,10 @@ def main():
     for name in ("checkpoint", "bundle", "host", "metallib", "report"):
         p.add_argument(name, type=Path)
     p.add_argument("--offsets", type=int, nargs="+", default=[32768, 65531])
+    p.add_argument("--fixtures", type=Path, help="alternate captured activation directory")
+    p.add_argument("--layer", type=int, default=0)
+    p.add_argument("--connected", action="store_true",
+                   help="feed the preceding native hyper-connection into DeltaNet")
     a = p.parse_args()
     if a.report.exists():
         p.error("report exists")
@@ -158,7 +179,8 @@ def main():
     report = {}
     for offset in a.offsets:
         report[str(offset)] = trace(
-            model, Weights(a.checkpoint), a.bundle, offset, a.host, a.metallib
+            model, Weights(a.checkpoint), a.fixtures or a.bundle / "chunks", offset,
+            a.host, a.metallib, a.layer, a.connected,
         )
         print(
             offset,
