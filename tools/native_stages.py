@@ -180,6 +180,7 @@ class Device:
         if a.stage_open(str(Path(lib).resolve()).encode()) != 0:
             raise RuntimeError("could not open the Metal 4 stage library")
         self.sizes = {}
+        self.mapped = set()
         self.dummy = self.alloc(4)
 
     def alloc(self, n):
@@ -198,6 +199,36 @@ class Device:
             raise OSError(code, os.strerror(code))
         return handle
 
+    def map_file(self, fd, offset, size):
+        if not (0 <= offset < 2**63 and 0 < size <= 2**63 - 1 - offset):
+            raise ValueError("invalid mapped file range")
+        api = self.api
+        if not self.mapped:
+            api.stage_map_file.argtypes = [ct.c_int, ct.c_uint64, ct.c_size_t]
+            api.stage_mapped_slice.argtypes = [ct.c_uint32, ct.c_size_t, ct.c_size_t]
+            api.stage_mapped_data.argtypes = [ct.c_uint32]
+            api.stage_mapped_data.restype = ct.c_void_p
+            api.stage_op_with_read_mask.argtypes = [*api.stage_op.argtypes, ct.c_uint32]
+        handle = api.stage_map_file(fd, offset, size)
+        if handle < 0:
+            error = ct.get_errno()
+            raise OSError(error, os.strerror(error))
+        self.mapped.add(handle)
+        self.sizes[handle] = size
+        return handle
+
+    def mapped_slice(self, source, skip, size):
+        if source not in self.mapped or skip < 0 or size <= 0 or skip + size > self.sizes[source]:
+            raise ValueError("invalid mapped tensor range")
+        if skip == 0 and size == self.sizes[source]:
+            return source
+        handle = self.api.stage_mapped_slice(source, skip, size)
+        if handle < 0:
+            raise ValueError("invalid mapped tensor range")
+        self.mapped.add(handle)
+        self.sizes[handle] = size
+        return handle
+
     def upload(self, array, reserve=0):
         if isinstance(array, mx.array):
             if array.dtype == mx.bfloat16:
@@ -211,13 +242,24 @@ class Device:
     def op(self, kernel, buffers, params, groups, width=32):
         if len(params) > 8 or min(groups) <= 0 or len(buffers) > 15:
             raise ValueError(kernel)
-        if self.api.stage_op(
+        encode = self.api.stage_op
+        extra = ()
+        if self.mapped and not self.mapped.isdisjoint(buffers):
+            signature = lookup(self.signatures, kernel)
+            if signature is None or signature[0] != len(buffers):
+                raise ValueError("unknown access to read-only mapping in " + kernel)
+            if any(buffers[i] in self.mapped for i in signature[1]):
+                raise ValueError("write to read-only mapping in " + kernel)
+            encode = self.api.stage_op_with_read_mask
+            extra = (sum(1 << i for i in range(len(buffers)) if i not in signature[1]),)
+        if encode(
             kernel.encode(),
             (ct.c_uint32 * len(buffers))(*buffers),
             len(buffers),
             (ct.c_uint32 * 8)(*params),
             *groups,
             width,
+            *extra,
         ):
             raise RuntimeError(f"failed to encode {kernel}")
         self.graph.append((kernel, tuple(buffers)))
@@ -278,9 +320,12 @@ class Device:
         size = math.prod(shape) * np.dtype(dtype).itemsize
         if size > self.sizes[handle]:
             raise ValueError("output exceeds buffer")
-        return np.frombuffer(
-            (ct.c_ubyte * size).from_address(self.api.stage_data(handle)), dtype=dtype
-        ).reshape(shape)
+        if handle in self.mapped:
+            address = self.api.stage_mapped_data(handle)
+            data = memoryview((ct.c_ubyte * size).from_address(address)).toreadonly()
+        else:
+            data = (ct.c_ubyte * size).from_address(self.api.stage_data(handle))
+        return np.frombuffer(data, dtype=dtype).reshape(shape)
 
     def close(self):
         self.api.stage_close()

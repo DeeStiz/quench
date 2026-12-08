@@ -62,17 +62,44 @@ def reference_touch():
     return touch
 
 
-def read_native(device, checkpoint, extents):
+def mapped_spans(tensors):
+    """Group adjacent backbone payloads in file order, keeping other tensors out."""
+    page = os.sysconf("SC_PAGESIZE")
+    span = []
+    start = end = 0
+    for name, extent in tensors:
+        off, size = extent["offset"], extent["bytes"]
+        if span and (off != end or off + size - (start // page * page) > 1 << 30):
+            yield start, end, span
+            span = []
+        if not span:
+            start = off
+        end = off + size
+        span.append((name, off, size))
+    if span:
+        yield start, end, span
+
+
+def read_native(device, checkpoint, extents, mode="pread"):
+    if mode not in ("pread", "mmap"):
+        raise ValueError("unknown native loader " + mode)
     results = {}
     for shard, tensors in groupby(extents, key=lambda entry: entry[1]["shard"]):
         fd = os.open(checkpoint / shard, os.O_RDONLY | os.O_NONBLOCK)
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError(f"{shard}: expected a regular file")
-            for name, extent in tensors:
-                size = extent["bytes"]
-                handle = device.load_file(fd, extent["offset"], size)
-                results[name] = native_touch(device, handle, size)
+            if mode == "mmap":
+                for start, end, span in mapped_spans(tensors):
+                    backing = device.map_file(fd, start, end - start)
+                    for name, offset, size in span:
+                        handle = device.mapped_slice(backing, offset - start, size)
+                        results[name] = native_touch(device, handle, size)
+            else:
+                for name, extent in tensors:
+                    size = extent["bytes"]
+                    handle = device.load_file(fd, extent["offset"], size)
+                    results[name] = native_touch(device, handle, size)
         finally:
             os.close(fd)
     device.run()
@@ -120,6 +147,7 @@ def compare_loaders(args, extents):
             output = subprocess.check_output([
                 sys.executable, __file__, arm, args.checkpoint,
                 args.inspector, args.host, args.metallib,
+                "--native-loader", args.native_loader,
             ], text=True)
             pair[arm] = json.loads(output)
         native, reference = pair["native"], pair["reference"]
@@ -134,6 +162,7 @@ def compare_loaders(args, extents):
         print(f"pair {trial + 1}: {pair['native_reference_ratio']:.3f}", file=sys.stderr, flush=True)
     return {
         "reference": "MLX raw safetensors loader",
+        "native_loader": args.native_loader,
         "file_cache_preparation": "read all resident backbone extents before each fresh process",
         "pairs": trials,
         "loader_threshold_met": all(p["native_reference_ratio"] <= .8 for p in trials),
@@ -144,6 +173,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arm", choices=("native", "reference", "pair"))
     parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--native-loader", choices=("pread", "mmap"), default="pread",
+                        help="read into shared buffers or map read-only shard ranges")
     for name in ("checkpoint", "inspector", "host", "metallib"):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
@@ -182,7 +213,7 @@ def main():
         with MemoryProbe(device.api.stage_footprint) as memory:
             start = time.perf_counter()
             if args.arm == "native":
-                results = read_native(device, args.checkpoint, extents)
+                results = read_native(device, args.checkpoint, extents, args.native_loader)
             else:
                 results, resident_weights = read_reference(touch, args.checkpoint, extents)
             elapsed = time.perf_counter() - start
@@ -196,6 +227,7 @@ def main():
             checksums.update(np.asarray(value, dtype="<u4").tobytes())
         print(json.dumps({
             "arm": args.arm,
+            "load_method": args.native_loader if args.arm == "native" else "MLX raw safetensors",
             "mlx_version": version("mlx"),
             "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
             "gpu_touch_sha256": checksums.hexdigest(),

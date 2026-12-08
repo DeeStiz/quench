@@ -37,6 +37,40 @@ class StageTest(unittest.TestCase):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
 
+    def test_file_mapping_slices_keep_cpu_and_gpu_offsets(self):
+        import os
+        from tempfile import TemporaryFile
+        from bench_loader import native_touch
+
+        d = self.d
+        page = os.sysconf("SC_PAGESIZE")
+        payload = np.arange(page + 904, dtype=np.uint8)
+        with TemporaryFile() as file:
+            file.write(payload.tobytes())
+            file.flush()
+            fd = file.fileno()
+            backing = d.map_file(fd, page - 45, 949)
+            first = d.mapped_slice(backing, 37, 912)
+            last = d.mapped_slice(first, 5, 907)
+            self.assertEqual(d.mapped_slice(last, 0, 907), last)
+            with self.assertRaises(ValueError):
+                d.mapped_slice(first, 909, 4)
+            with self.assertRaises(OSError):
+                d.map_file(fd, len(payload) - 1, 2)
+            self.assertNotEqual(d.api.stage_read_file(last, fd, 0, 1), 0)
+        # Closing the descriptor leaves the mapping valid through GPU completion.
+        view = d.view(last, (907,), "uint8")
+        np.testing.assert_array_equal(view, payload[page - 3:])
+        with self.assertRaises(ValueError):
+            view.setflags(write=True)
+        self.assertIsNone(d.api.stage_data(last))
+        with self.assertRaisesRegex(ValueError, "read-only"):
+            d.flat("clear_counts", [last], 1)
+        actual = native_touch(d, last, len(view))
+        reference = native_touch(d, d.upload(payload[page - 3:]), len(view))
+        d.run()
+        np.testing.assert_array_equal(d.read(actual, (2,), "uint32"), d.read(reference, (2,), "uint32"))
+
     def test_paired_delta_gates_keep_each_32_column_projection_order(self):
         import mlx.core as mx
 
