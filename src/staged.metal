@@ -61,11 +61,11 @@ inline void staged_accumulate(device const B *x, device const uint *codes,
                               uint k, uint n, uint group, uint begin, uint end,
                               uint row, uint col, uint limit, uint expert,
                               threadgroup B *weights, uint sg, uint lane,
-                              thread F8 (&acc)[4]) {
+                              thread F8 (&acc)[4], uint source_mask = 63) {
   // Each thread dequantizes 32 values of one output channel.
   constexpr uint WORDS = BITS, PER = 32 / BITS, MASK = (1u << BITS) - 1;
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
-  uint value = (expert * n + col + channel) * k + shift;
+  uint value = (expert * n + col + (channel & source_mask)) * k + shift;
   uint raw[WORDS];
   float scale, bias;
 #define FETCH(first)                                                           \
@@ -92,7 +92,9 @@ inline void staged_accumulate(device const B *x, device const uint *codes,
 
   uint2 at = fragment_coord(lane);
   bool active = sg * 16 < limit;
-  device const B *x0 = x + ulong(row + sg * 16 + at.y) * k + at.x;
+  // Keep even inactive SIMD groups' base pointers inside the final allocation.
+  uint input_row = active ? row + sg * 16 + at.y : 0;
+  device const B *x0 = x + ulong(input_row) * k + at.x;
   device const B *x1 = x0 + 8 * ulong(k);
   B4 current[4][2], next[4][2];
 #pragma clang loop unroll(full)
@@ -169,8 +171,8 @@ inline void staged_accumulate(device const B *x, device const uint *codes,
 }
 
 // p: inputs, outputs, rows, affine group size, expert-grouped, K partitions.
-// An expert-grouped dispatch takes one run of up to two 32-row tiles owned by
-// one expert per threadgroup; see expert_offsets. With several K partitions,
+// A grouped dispatch takes a run of up to 64 rows owned by one expert;
+// grouping mode 1 pads runs to 32 rows and mode 2 to 16. With K partitions,
 // grid z selects one and the FP32 partial sums go to sum_partitions.
 template <uint BITS, uint ROWS, bool GLU = false>
 inline void staged(device const B *x, device const uint *codes,
@@ -188,9 +190,11 @@ inline void staged(device const B *x, device const uint *codes,
     if (g.y >= runs[0])
       return;
     uint run = runs[1 + g.y];
-    row = (run & 0xffffffu) * 32;
-    limit = (run >> 24) * 32;
-    expert = owner[row / 32];
+    uint tile_rows = p[4] == 2 ? 16 : 32;
+    uint first_tile = run & 0xffffffu;
+    row = first_tile * tile_rows;
+    limit = (run >> 24) * tile_rows;
+    expert = owner[first_tile];
   } else {
     limit = min(ROWS, m - row);
   }
@@ -244,6 +248,46 @@ STAGED_KERNEL(affine_staged_q4, 4, 64)
 STAGED_KERNEL(affine_staged_q8, 8, 64)
 STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
 STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
+
+// A mixed 64-channel tile uses the same left fragment for 32 QKV and 32 Z
+// channels. The wider QKV projection finishes in ordinary 64-channel tiles.
+kernel void delta_qkv_z(device const B *x, device const uint *qkv_codes,
+                        device const B *qkv_scales, device const B *qkv_biases,
+                        device const uint *z_codes, device const B *z_scales,
+                        device const B *z_biases, device B *qkv, device B *z,
+                        constant uint *p [[buffer(15)]],
+                        uint3 g [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  uint k = p[0], nq = p[1], nz = p[2], rows = p[3];
+  uint mixed_tiles = nz / 32, row = g.y * 64;
+  bool mixed = g.x < mixed_tiles;
+  uint col = mixed ? g.x * 32 : nz + (g.x - mixed_tiles) * 64;
+  bool load_z = mixed && sg >= 2;
+  uint limit = min(64u, rows - row);
+  threadgroup B weights[2 * TILE];
+  F8 acc[4];
+  staged_accumulate<8, 64>(x, load_z ? z_codes : qkv_codes,
+      load_z ? z_scales : qkv_scales, load_z ? z_biases : qkv_biases,
+      k, nq, p[4], 0, k, row, col, limit, 0, weights, sg, lane, acc,
+      mixed ? 31 : 63);
+  if (sg * 16 >= limit)
+    return;
+  uint2 at = fragment_coord(lane);
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; ++j) {
+    bool write_z = mixed && j >= 2;
+    uint stride = write_z ? nz : nq;
+    device B *out = write_z ? z : qkv;
+    uint channel = col + at.x + (write_z ? j - 2 : j) * 16;
+    ulong first = ulong(row + sg * 16 + at.y) * stride + channel;
+#pragma clang loop unroll(full)
+    for (uint h = 0; h < 2; ++h)
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4; ++c)
+        out[first + h * 8 * stride + c] = B(acc[j][h * 4 + c]);
+  }
+}
 
 kernel void affine_staged_q4_glu(
     device const B *x, device const uint *gate, device const B *gate_scales,

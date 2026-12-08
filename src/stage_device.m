@@ -4,6 +4,8 @@
 #include <libproc.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +30,8 @@ static id<MTLLibrary> library;
 static id<MTL4Compiler> compiler;
 static id<MTLResidencySet> residency;
 static NSMutableArray<id<MTLBuffer>> *buffers;
+// Only mapped handles have a logical byte range within their backing buffer.
+static NSMutableDictionary<NSNumber *, NSValue *> *mappedRanges;
 static NSMutableArray<StageOp *> *ops;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 static NSMutableArray<id<MTLBuffer>> *constants;
@@ -55,6 +59,7 @@ int stage_open(const char *path) {
       return -1;
     }
     buffers = [NSMutableArray new];
+    mappedRanges = nil;
     ops = [NSMutableArray new];
     pipelines = [NSMutableDictionary new];
     constants = [NSMutableArray new];
@@ -75,7 +80,59 @@ int stage_buffer(size_t bytes) {
   }
 }
 void *stage_data(unsigned index) {
+  if (mappedRanges && mappedRanges[@(index)])
+    return NULL;
   return index < buffers.count ? buffers[index].contents : NULL;
+}
+const void *stage_mapped_data(unsigned index) {
+  NSValue *value = mappedRanges[@(index)];
+  if (!value) return NULL;
+  return (const char *)buffers[index].contents + value.rangeValue.location;
+}
+
+int stage_map_file(int fd, uint64_t offset, size_t bytes) {
+  @autoreleasepool {
+    struct stat info;
+    if (fstat(fd, &info) < 0) return -1;
+    size_t page = (size_t)getpagesize(), skip = offset % page;
+    if (!S_ISREG(info.st_mode) || info.st_size < 0 || !bytes ||
+        offset > (uint64_t)info.st_size || bytes > (uint64_t)info.st_size - offset ||
+        bytes > SIZE_MAX - skip - (page - 1)) {
+      errno = EINVAL;
+      return -1;
+    }
+    size_t length = (skip + bytes + page - 1) / page * page;
+    if (length > gpu.maxBufferLength) { errno = EFBIG; return -1; }
+    void *ptr = mmap(NULL, length, PROT_READ, MAP_SHARED, fd, (off_t)(offset - skip));
+    if (ptr == MAP_FAILED) return -1;
+    id<MTLBuffer> b = [gpu newBufferWithBytesNoCopy:ptr length:length
+                       options:MTLResourceStorageModeShared
+                       deallocator:^(void *base, NSUInteger n) { munmap(base, n); }];
+    if (!b) { munmap(ptr, length); errno = ENOMEM; return -1; }
+    [residency addAllocation:b];
+    unsigned index = (unsigned)buffers.count;
+    [buffers addObject:b];
+    if (!mappedRanges) mappedRanges = [NSMutableDictionary new];
+    mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(skip, bytes)];
+    return (int)index;
+  }
+}
+
+int stage_mapped_slice(unsigned source, size_t skip, size_t size) {
+  @autoreleasepool {
+    NSValue *value = mappedRanges[@(source)];
+    if (!value) { errno = EINVAL; return -1; }
+    NSRange parent = value.rangeValue;
+    if (!size || skip > parent.length || size > parent.length - skip) {
+      errno = EINVAL;
+      return -1;
+    }
+    if (skip == 0 && size == parent.length) return (int)source;
+    unsigned index = (unsigned)buffers.count;
+    [buffers addObject:buffers[source]];
+    mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(parent.location + skip, size)];
+    return (int)index;
+  }
 }
 uint64_t stage_footprint(void) {
   struct rusage_info_v4 usage = {};
@@ -85,6 +142,10 @@ uint64_t stage_footprint(void) {
 }
 // Read directly into the final shared allocation, with bounded read sizes.
 int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
+  if (mappedRanges && mappedRanges[@(index)]) {
+    errno = EACCES;
+    return -1;
+  }
   if (index >= buffers.count || size > buffers[index].length ||
       offset > INT64_MAX || size > INT64_MAX - offset) {
     errno = EINVAL;
@@ -111,9 +172,9 @@ int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
 uint64_t stage_bytes(void) { return gpu.currentAllocatedSize; }
 int stage_thermal(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 
-int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
+int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t count,
              const uint32_t *params, uint32_t gx, uint32_t gy, uint32_t gz,
-             uint32_t width) {
+             uint32_t width, uint32_t readMask) {
   @autoreleasepool {
     if (count > 15 || !width || !gx || !gy || !gz)
       return -1;
@@ -149,7 +210,15 @@ int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
     for (unsigned i = 0; i < count; i++) {
       if (ids[i] >= buffers.count)
         return -1;
-      [table setAddress:buffers[ids[i]].gpuAddress atIndex:i];
+      MTLGPUAddress address = buffers[ids[i]].gpuAddress;
+      if (mappedRanges) {
+        NSValue *range = mappedRanges[@(ids[i])];
+        if (range) {
+          if (!(readMask & (1u << i))) return -1;
+          address += range.rangeValue.location;
+        }
+      }
+      [table setAddress:address atIndex:i];
     }
     [constants addObject:data];
     [residency addAllocation:data];
@@ -162,6 +231,12 @@ int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
     [ops addObject:op];
     return 0;
   }
+}
+
+int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
+             const uint32_t *params, uint32_t gx, uint32_t gy, uint32_t gz,
+             uint32_t width) {
+  return stage_op_with_read_mask(kernel, ids, count, params, gx, gy, gz, width, 0);
 }
 
 // Single-owner stage context. Read after the completion semaphore fires.
@@ -256,6 +331,7 @@ void stage_truncate_ops(uint32_t count) {
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
 
 void stage_close(void) {
+  mappedRanges = nil;
   ops = nil;
   constants = nil;
   buffers = nil;

@@ -21,6 +21,7 @@ def measure(port, key, body):
         headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         data=json.dumps(body).encode(),
     )
+    request_started_unix_ns = time.time_ns()
     start = time.monotonic()
     first = usage = finish = None
     text, calls = [], {}
@@ -63,6 +64,7 @@ def measure(port, key, body):
         raise ValueError(f"incorrect usage: {usage}")
     return {
         "input_sha256": digest,
+        "request_started_unix_ns": request_started_unix_ns,
         "ttft_s": first - start,
         "wall_s": end - start,
         "usage": usage,

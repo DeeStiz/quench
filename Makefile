@@ -56,3 +56,6 @@ build/stages.metallib: $(STAGE_AIR)
 
 stage-test: stage-probe
 	$(PYTHON) tests/stage_test.py
+
+build/command_times.dylib: tools/command_times.m | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -framework Foundation -framework Metal $< -o $@

@@ -109,6 +109,19 @@ def tiles(n):
     return (n + 31) // 32
 
 
+def masked_attention_partitions(rows, total):
+    # Short masked vector attention on Max-class Apple GPUs rounds each
+    # partial value to BF16. Match its partition count at each context length.
+    if total // 4 <= 512 or not 2 <= rows <= 4:
+        return 0
+    if not mx.device_info()["architecture"].endswith("s"):
+        return 0
+    for limit, partitions in ((8192, 128), (32768, 256), (65536, 512)):
+        if total <= limit:
+            return partitions
+    return 1024
+
+
 class Weights:
     def __init__(self, root):
         self.root = Path(root)
@@ -167,6 +180,7 @@ class Device:
         if a.stage_open(str(Path(lib).resolve()).encode()) != 0:
             raise RuntimeError("could not open the Metal 4 stage library")
         self.sizes = {}
+        self.mapped = set()
         self.dummy = self.alloc(4)
 
     def alloc(self, n):
@@ -185,6 +199,36 @@ class Device:
             raise OSError(code, os.strerror(code))
         return handle
 
+    def map_file(self, fd, offset, size):
+        if not (0 <= offset < 2**63 and 0 < size <= 2**63 - 1 - offset):
+            raise ValueError("invalid mapped file range")
+        api = self.api
+        if not self.mapped:
+            api.stage_map_file.argtypes = [ct.c_int, ct.c_uint64, ct.c_size_t]
+            api.stage_mapped_slice.argtypes = [ct.c_uint32, ct.c_size_t, ct.c_size_t]
+            api.stage_mapped_data.argtypes = [ct.c_uint32]
+            api.stage_mapped_data.restype = ct.c_void_p
+            api.stage_op_with_read_mask.argtypes = [*api.stage_op.argtypes, ct.c_uint32]
+        handle = api.stage_map_file(fd, offset, size)
+        if handle < 0:
+            error = ct.get_errno()
+            raise OSError(error, os.strerror(error))
+        self.mapped.add(handle)
+        self.sizes[handle] = size
+        return handle
+
+    def mapped_slice(self, source, skip, size):
+        if source not in self.mapped or skip < 0 or size <= 0 or skip + size > self.sizes[source]:
+            raise ValueError("invalid mapped tensor range")
+        if skip == 0 and size == self.sizes[source]:
+            return source
+        handle = self.api.stage_mapped_slice(source, skip, size)
+        if handle < 0:
+            raise ValueError("invalid mapped tensor range")
+        self.mapped.add(handle)
+        self.sizes[handle] = size
+        return handle
+
     def upload(self, array, reserve=0):
         if isinstance(array, mx.array):
             if array.dtype == mx.bfloat16:
@@ -198,13 +242,24 @@ class Device:
     def op(self, kernel, buffers, params, groups, width=32):
         if len(params) > 8 or min(groups) <= 0 or len(buffers) > 15:
             raise ValueError(kernel)
-        if self.api.stage_op(
+        encode = self.api.stage_op
+        extra = ()
+        if self.mapped and not self.mapped.isdisjoint(buffers):
+            signature = lookup(self.signatures, kernel)
+            if signature is None or signature[0] != len(buffers):
+                raise ValueError("unknown access to read-only mapping in " + kernel)
+            if any(buffers[i] in self.mapped for i in signature[1]):
+                raise ValueError("write to read-only mapping in " + kernel)
+            encode = self.api.stage_op_with_read_mask
+            extra = (sum(1 << i for i in range(len(buffers)) if i not in signature[1]),)
+        if encode(
             kernel.encode(),
             (ct.c_uint32 * len(buffers))(*buffers),
             len(buffers),
             (ct.c_uint32 * 8)(*params),
             *groups,
             width,
+            *extra,
         ):
             raise RuntimeError(f"failed to encode {kernel}")
         self.graph.append((kernel, tuple(buffers)))
@@ -265,9 +320,12 @@ class Device:
         size = math.prod(shape) * np.dtype(dtype).itemsize
         if size > self.sizes[handle]:
             raise ValueError("output exceeds buffer")
-        return np.frombuffer(
-            (ct.c_ubyte * size).from_address(self.api.stage_data(handle)), dtype=dtype
-        ).reshape(shape)
+        if handle in self.mapped:
+            address = self.api.stage_mapped_data(handle)
+            data = memoryview((ct.c_ubyte * size).from_address(address)).toreadonly()
+        else:
+            data = (ct.c_ubyte * size).from_address(self.api.stage_data(handle))
+        return np.frombuffer(data, dtype=dtype).reshape(shape)
 
     def close(self):
         self.api.stage_close()
@@ -397,14 +455,29 @@ class Stage:
     def __init__(
         self, device, weights, layer, name, fields, start, *, input_handle=None,
         incoming_write=None, attention_cache=None, tune=None, wide_delta=False,
+        expert_tile=None, pair_qkv_z=None, compact_expert_grid=False,
     ):
         self.d, self.weights, self.fields = device, weights, fields
         self.name = name
         self.prefix = f"language_model.model.layers.{layer}.{name}."
         self.rows = fields["input"].shape[1]
         self.padded = tiles(self.rows) * 32
-        if not 1 <= self.rows <= 2048 or fields["input"].shape[0] != 1:
-            raise ValueError("expected one observed oQ4 prefill chunk")
+        max_rows = 4096 if name == "mlp" else 2048
+        if not 1 <= self.rows <= max_rows or fields["input"].shape[0] != 1:
+            raise ValueError("unsupported batch or prefill length for " + name)
+        self.tune = self.rows >= 64 if tune is None else tune
+        if expert_tile is None:
+            expert_tile = 32
+            if name == "mlp" and self.tune and self.rows >= 2043:
+                # The fused gate/up path validates its Q4 layout. The down
+                # projection can also be BF16 and needs the older 32-row layout.
+                down = self.weight_tensor("switch_mlp.down_proj.weight")
+                if down.dtype == np.uint32 and down.shape in ((256, 2048, 64), (256, 2048, 128)):
+                    expert_tile = 16
+        if expert_tile not in (16, 32):
+            raise ValueError("expert_tile must be 16 or 32")
+        self.expert_tile = expert_tile if self.rows > 8 else 32
+        self.compact_expert_grid = compact_expert_grid or self.expert_tile == 16
         validate_boundary(name, fields, start, self.rows)
         self.x = input_handle
         if self.x is None:
@@ -413,8 +486,8 @@ class Stage:
             )
         self.incoming_write = incoming_write
         self.attention_cache = attention_cache
-        self.tune = self.rows >= 64 if tune is None else tune
         self.wide_delta = wide_delta
+        self.pair_qkv_z = self.rows in (2043, 2048) if pair_qkv_z is None else pair_qkv_z
         self.outputs = {}
         self.scalars = {}
         if name == "mlp":
@@ -447,6 +520,8 @@ class Stage:
 
         raw = parameter(".weight")
         n = raw.shape[-2]
+        if grouped and self.expert_tile == 16 and (raw.dtype != np.uint32 or n % 64 or k % 64):
+            raise ValueError("16-row expert tiles need staged packed affine projections")
         d = self.d
         w = d.upload(raw)
         m, owner, total = grouped or (self.padded, d.dummy, d.dummy)
@@ -465,7 +540,23 @@ class Stage:
             ):
                 raise ValueError("unexpected affine layout " + name)
             scale, bias = d.upload(scales), d.upload(biases)
+            if (self.name == "linear_attn" and name in ("in_proj_a", "in_proj_b")
+                    and self.rows >= 64 and bits == 8):
+                # Match MLX's split for the original 32-column projection even
+                # when A and B share a single dispatch.
+                parts = min(k // max(32, group_size), max(1, 512 // tiles(self.rows)))
+                while k % (parts * max(32, group_size)):
+                    parts -= 1
+                partial = d.alloc(parts * m * n * 4)
+                d.op("delta_gate_partials", [x, w, scale, bias, partial],
+                     [k, n, m, group_size, parts], (n // 16, m // 16, parts))
+                d.flat("sum_partitions", [partial, y], m * n, m * n, parts)
+                return y
             if window:
+                if bits == 8:
+                    d.op("hc_window_linear8", [x, w, scale, bias, y],
+                         [k, n, group_size], (n, self.rows, 1), 32 if k == 256 else 128)
+                    return y
                 d.op(
                     "hc_window_linear",
                     [x, w, scale, bias, y],
@@ -500,8 +591,8 @@ class Stage:
                     output_tiles = ((self.rows + 63) // 64) * (n // 64)
                     while parts < 4 and 2 * parts * output_tiles <= 256:
                         parts *= 2
-                # Whole 64-channel tiles take the staged kernel. An expert
-                # projection passes its runs of up to two 32-row tiles.
+                # Whole 64-channel tiles take the staged kernel. A grouped
+                # projection passes the per-expert runs of at most 64 rows.
                 if n % 64 == 0 and k % (64 * parts) == 0:
                     wide = (
                         self.wide_delta and self.name == "linear_attn" and self.rows >= 256
@@ -514,8 +605,8 @@ class Stage:
                         kernel,
                         [x, w, scale, bias, partials, owner]
                         + [self.runs if grouped else owner],
-                        [k, n, m, group_size, int(grouped is not None), parts],
-                        (n // 64, m // 32 if grouped else (m + tile_rows - 1) // tile_rows, parts),
+                        [k, n, m, group_size, 32 // self.expert_tile if grouped else 0, parts],
+                        (n // 64, self.expert_run_bound if grouped else (m + tile_rows - 1) // tile_rows, parts),
                         256 if wide else 128,
                     )
                     if parts > 1:
@@ -585,25 +676,31 @@ class Stage:
             )
         norm = d.alloc(self.padded * 8192 * 2)
         d.op(
-            "hc_norm", [x, self.weight("hc_norm.weight"), norm], [], (r * 4, 1, 1), 256
+            "hc_norm", [x, self.weight("hc_norm.weight"), norm], [int(r <= 8)], (r * 4, 1, 1), 256
         )
         low = self.linear(norm, "input_mix_weight_down", 8192)
         window = r <= 8
         active = d.alloc(self.padded * 256 * 2) if window else low
         d.flat("hc_window_low" if window else "hc_low", [low, active], r * 256, r * 256)
         mix = self.linear(active, "input_mix_weight_up", 256)
-        inject = self.linear(norm, "block_inject_weight", 8192)
         mixed = d.alloc(self.padded * 2048 * 2)
         d.flat(
             "hc_window_mix" if window else "hc_combine", [mix, norm, mixed], r * 2048, r
         )
-        injection = d.alloc(r * 4 * 2) if window else inject
-        d.flat(
-            "hc_window_inject" if window else "hc_injection",
-            [inject, injection],
-            r * 4,
-            r * 4,
-        )
+        packed = self.weight_tensor("block_inject_weight.weight")
+        q8 = not window and packed.shape == (4, 2048) and packed.dtype.itemsize == 4
+        if q8:
+            scales = self.weight_tensor("block_inject_weight.scales")
+            biases = self.weight_tensor("block_inject_weight.biases")
+        if q8 and scales.shape == biases.shape == (4, 128):
+            injection = d.alloc(r * 4 * 2)
+            d.op("hc_prefill_inject_q8", [norm, d.upload(packed), d.upload(scales),
+                 d.upload(biases), injection], [], (4, r, 1), 256)
+        else:
+            inject = self.linear(norm, "block_inject_weight", 8192)
+            injection = d.alloc(r * 4 * 2) if window else inject
+            d.flat("hc_window_inject" if window else "hc_injection",
+                   [inject, injection], r * 4, r * 4)
         self.output("output.0", mixed, (1, r, 2048))
         self.output("output.1", x, (1, r, 8192))
         self.output("output.2", injection, (1, r, 4))
@@ -642,8 +739,8 @@ class Stage:
         d.op(
             "affine_staged_q4_glu",
             [x, *gate, out, owner, self.runs, *up],
-            [k, hidden, capacity, group, 1, 1],
-            (hidden // 64, capacity // 32, 1), 128,
+            [k, hidden, capacity, group, 32 // self.expert_tile, 1],
+            (hidden // 64, self.expert_run_bound, 1), 128,
         )
         return out
 
@@ -656,12 +753,19 @@ class Stage:
         self.routing = (ids, probs)
         counts, base = d.alloc(256 * 4), d.alloc(256 * 4)
         self.expert_counts = counts
-        capacity = tiles(r * 8 + min(256, r * 8) * 31) * 32
-        owner, total = d.alloc(capacity // 32 * 4), d.alloc(4)
+        tile = self.expert_tile
+        active_bound = min(256, r * 8)
+        capacity = tiles(r * 8 + active_bound * (tile - 1)) * 32
+        # At most one partial 64-row run per active expert.
+        self.expert_run_bound = capacity // tile
+        if self.compact_expert_grid:
+            self.expert_run_bound = min(self.expert_run_bound, active_bound + (r * 8 - 1) // 64)
+        owner, total = d.alloc(capacity // tile * 4), d.alloc(4)
         d.flat("clear_counts", [counts], 256)
         d.op("route", [logits, ids, probs, ordinal, counts], [r], (r, 1, 1))
-        self.runs = d.alloc(capacity // 32 * 4 + 4)
-        d.op("expert_offsets", [counts, base, owner, total, self.runs], [], (1, 1, 1), 1)
+        self.runs = d.alloc((self.expert_run_bound + 1) * 4)
+        d.op("expert_offsets16" if tile == 16 else "expert_offsets",
+             [counts, base, owner, total, self.runs], [], (1, 1, 1), 1)
         packed = d.alloc(capacity * 2048 * 2)
         d.op(
             "pack_tokens",
@@ -691,10 +795,34 @@ class Stage:
             else self.d.upload(np.zeros(n, np.uint8))
         )
 
+    def delta_inputs(self):
+        k, nq, nz = 2048, 8192, 4096
+        if self.pair_qkv_z and self.rows >= 64:
+            projections, group_size = [], None
+            for name, channels in (("in_proj_qkv", nq), ("in_proj_z", nz)):
+                raw = self.weight_tensor(name + ".weight")
+                if raw.dtype != np.uint32 or raw.shape != (channels, k // 4):
+                    break
+                scales = self.weight_tensor(name + ".scales")
+                biases = self.weight_tensor(name + ".biases")
+                group = k // scales.shape[-1]
+                if (group not in (32, 64, 128) or group_size not in (None, group)
+                        or scales.shape != (channels, k // group) or biases.shape != scales.shape):
+                    break
+                group_size = group
+                projections.extend((raw, scales, biases))
+            else:
+                buffers = [self.d.upload(tensor) for tensor in projections]
+                qkv, z = (self.d.alloc(self.padded * channels * 2) for channels in (nq, nz))
+                self.d.op("delta_qkv_z", [self.x, *buffers, qkv, z],
+                          [k, nq, nz, self.padded, group_size],
+                          ((nq + nz) // 64, (self.padded + 63) // 64, 1), 128)
+                return qkv, z
+        return self.linear(self.x, "in_proj_qkv", k), self.linear(self.x, "in_proj_z", k)
+
     def delta(self):
         r, d = self.rows, self.d
-        qkv = self.linear(self.x, "in_proj_qkv", 2048)
-        z = self.linear(self.x, "in_proj_z", 2048)
+        qkv, z = self.delta_inputs()
         if self.tune:
             a = self.linear(self.x, "in_proj_a", 2048, paired="in_proj_b")
             b = a
@@ -801,7 +929,8 @@ class Stage:
                 128,
             )
             d.op("select_blocks", [combined, picks], [past, width], (r, 1, 1), 256)
-        splits = 1 if r >= 32 else 8
+        masked = masked_attention_partitions(r, total)
+        splits = masked or (1 if r >= 32 else 8)
         partial = d.alloc(r * 16 * splits * 258 * 4)
         gated = d.alloc(self.padded * 4096 * 2)
         if blocks > 512 and r >= 32:
@@ -812,6 +941,12 @@ class Stage:
                 (2, r, 1),
                 64,
             )
+        elif masked:
+            width = (total + 3) // 4
+            mask = d.alloc(r * width)
+            d.flat("attention_mask_blocks", [picks, mask], r * width, width, r, past)
+            d.op("attention_masked_partition", [q, cache.k, cache.v, mask, partial],
+                 [past, r, cache.capacity, splits], (16, r, splits))
         elif r >= 32:
             d.op(
                 "attention_dense_staged",
@@ -824,6 +959,9 @@ class Stage:
             d.op(
                 "attention_partial", [q, cache.k, cache.v, picks, partial], [past, r, cache.capacity], (16, r, 8)
             )
-        d.flat("attention_gate", [partial, query, gated], r * 4096, r, splits)
+        if masked:
+            d.op("attention_masked_gate", [partial, query, gated], [splits], (256, r * 16, 1))
+        else:
+            d.flat("attention_gate", [partial, query, gated], r * 4096, r, splits)
         out = self.linear(gated, "o_proj", 4096)
         self.output("output", out, (1, r, 2048))

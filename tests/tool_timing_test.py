@@ -146,5 +146,91 @@ class TimingTest(unittest.TestCase):
                 self.assertEqual(row[2:4], ["server", "native"])
 
 
+
+class TimelineTest(unittest.TestCase):
+    def test_retries_complete_pair_in_original_order_after_thermal_change(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        import bench_prefill_chunks as bench
+
+        with TemporaryDirectory() as tmp:
+            args = SimpleNamespace(output=Path(tmp), pairs=2, thermal_retries=1, widths=[2048, 4096])
+            outcomes = [{"eligible": value} for value in (False, True, True, True, True, True)]
+            with patch.object(bench, "run_arm", side_effect=outcomes):
+                bench.run_pairs(args, lambda: 0)
+            rows = [json.loads(line) for line in (args.output / "pairs.jsonl").read_text().splitlines()]
+        self.assertEqual([row["eligible"] for row in rows], [False, True, True])
+        self.assertEqual([a["folder"] for a in rows[1]["arms"]],
+                         ["pair-1-retry-1-2048", "pair-1-retry-1-4096"])
+        self.assertEqual([a["folder"] for a in rows[2]["arms"]], ["pair-2-4096", "pair-2-2048"])
+
+    def test_dynamic_chunk_limits_preserve_ordinary_client_measurement(self):
+        from contextlib import nullcontext, redirect_stdout
+        from tempfile import TemporaryDirectory
+        import bench_prefill_chunks as bench
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "schedule.json").write_text(json.dumps([2048] * 32))
+            (folder / "schedule.scheduler.jsonl").write_text(
+                '{"configured_before_alignment":4096,"initialized":4096}\n'
+            )
+            with (
+                patch("memory_probe.host_state", return_value=(1, 10)),
+                patch.object(bench, "measure", return_value={
+                    "ttft_s": 13.1, "usage": {"prompt_tokens_details": {"cached_tokens": 0}}
+                }),
+                patch.object(bench.subprocess, "check_output", return_value="AC Power\n"),
+                redirect_stdout(io.StringIO()),
+            ):
+                row = bench.measure_arm(folder, 1, "key", {}, 4096, lambda: 0,
+                                        lambda: 1024, nullcontext())
+                self.assertEqual(row["max_observed_chunk"], 2048)
+                self.assertTrue(row["eligible"])
+                with self.assertRaisesRegex(ValueError, "capture has no 4096-row chunk"):
+                    bench.measure_arm(folder, 1, "key", {}, 4096, lambda: 0,
+                                      lambda: 1024, nullcontext(), capture=True)
+
+    def test_rejected_memory_window_retains_client_and_reason(self):
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        import bench_prefill_chunks as bench
+
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with (
+                patch("memory_probe.host_state", side_effect=[(1, 100), (1, 100), (1, 101)]),
+                patch.object(bench, "measure", return_value={"ttft_s": 14.25}),
+                patch.object(bench.subprocess, "check_output", return_value="AC Power\n"),
+                self.assertRaisesRegex(RuntimeError, "swapout delta=1"),
+            ):
+                bench.measure_arm(folder, 1, "test", {}, 2048, lambda: 0,
+                                  lambda: 1024, nullcontext())
+            receipt = json.loads((folder / "rejected.json").read_bytes())
+            self.assertEqual(receipt["ttft_s"], 14.25)
+            self.assertEqual(receipt["host_swapout_delta"], 1)
+            self.assertIn("swapout delta=1", receipt["error"])
+            self.assertFalse((folder / "result.json").exists())
+
+    def test_nested_ple_spans_and_overlapping_gpu_buffers(self):
+        import tempfile
+        import request_timeline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "gpu.csv").write_text("90,120\n110,140\n180,230\n")
+            (folder / "ple.jsonl").write_text(
+                '["_gather_owned",115,160]\n["_assemble",120,150]\n'
+            )
+            report = request_timeline.command_summary(
+                folder, {"request_started_unix_ns": 100, "ttft_s": 100e-9}
+            )
+        self.assertEqual(report["gpu_window_s"], 60e-9)
+        self.assertEqual(report["ple_host_s"], 45e-9)
+        self.assertEqual(report["ple_overlapping_gpu_window_s"], 25e-9)
+        self.assertEqual(report["ple_outside_gpu_window_s"], 20e-9)
+        self.assertEqual(report["neither_ple_nor_gpu_window_s"], 20e-9)
+
+
 if __name__ == "__main__":
     unittest.main()
