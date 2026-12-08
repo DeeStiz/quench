@@ -2,11 +2,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Buffer slot count and writable-slot mask of a kernel, or NULL if unknown.
+// Buffer slot count, writable-slot mask and the slots that read through
+// byte-aligned loads (ForwardDevice._byte_reader_slots), or NULL if unknown.
 typedef struct {
   const char *name;
   uint8_t count;
   uint16_t writes;
+  uint16_t byte_reads;
 } qd_signature;
 const qd_signature *qd_lookup(const char *kernel);
 // The i-th table entry, or NULL past the end.
@@ -181,15 +183,20 @@ uint32_t qd_decoder_variants(const qd_decoder *d);
 // number of drafts.
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
-                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);// Backbone checkpoint binding (src/checkpoint_bind.c), as
-// ForwardDevice.bind_extents: each nonempty backbone tensor becomes a slice of
-// a read-only file mapping or, if its offset is not 16-byte aligned and it is
-// not part of a packed affine family, a sealed aligned copy.
+                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);// Checkpoint binding (src/checkpoint_bind.c), as ForwardDevice.bind_extents:
+// each nonempty tensor of a component becomes a slice of a read-only file
+// mapping or, if its offset is not 16-byte aligned and it is not part of a
+// packed affine family, a sealed aligned copy. Derived bindings follow the
+// checkpoint tensors: rows 512:640 of each indexer query-key projection
+// ("<name>[512:640]") and, after qd_weights_align, aligned copies
+// ("<name>@aligned").
 typedef struct {
   const char *name, *shard;
   uint64_t offset, bytes; // file offset and size
+  uint64_t rows;          // leading dimension
   uint32_t handle;
-  uint32_t remainder; // file offset modulo 16 for a mapping, else 0
+  uint32_t remainder; // address modulo 16 of a file-backed view, else 0
+  uint32_t source;    // 1 + index of the tensor a derived binding views
   uint8_t mapped, quantized;
 } qd_bound_tensor;
 typedef struct {
@@ -197,14 +204,26 @@ typedef struct {
   const char *shard;
   uint64_t offset, bytes;
 } qd_bound_span;
-typedef struct qd_backbone qd_backbone;
-qd_backbone *qd_backbone_bind(const char *directory, char *error,
-                              size_t error_size);
+typedef struct qd_weights qd_weights;
+// component is QD_BACKBONE (0) or QD_MTP (1) from src/checkpoint.h.
+qd_weights *qd_weights_bind(const char *directory, uint32_t component,
+                            char *error, size_t error_size);
+// Aligned copies of the byte-aligned tensors whose names contain pattern.
+int qd_weights_align(qd_weights *w, const char *pattern, char *error,
+                     size_t error_size);
 // Frees the description; the buffers stay with the device.
-void qd_backbone_free(qd_backbone *b);
-uint32_t qd_backbone_count(const qd_backbone *b);
-const qd_bound_tensor *qd_backbone_tensor(const qd_backbone *b, uint32_t i);
-uint32_t qd_backbone_spans(const qd_backbone *b);
-const qd_bound_span *qd_backbone_span(const qd_backbone *b, uint32_t i);
-
+void qd_weights_free(qd_weights *w);
+uint32_t qd_weights_count(const qd_weights *w);
+const qd_bound_tensor *qd_weights_tensor(const qd_weights *w, uint32_t i);
+uint32_t qd_weights_spans(const qd_weights *w);
+const qd_bound_span *qd_weights_span(const qd_weights *w, uint32_t i);
+// Bind every tensor of w by name.
+int qd_model_bind_weights(qd_model *m, const qd_weights *w);
+// -1 if an op passes a byte-aligned weight through a slot outside its
+// kernel's byte_reads mask. The decode loop checks each graph variant when it
+// first encodes it; replays bind the same buffers.
+int qd_check_ops(qd_model *m, const qd_op *ops, uint32_t count);
+// qd_bind for a weight whose address is remainder modulo 16.
+int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
+                   uint64_t size, uint32_t remainder);
 
