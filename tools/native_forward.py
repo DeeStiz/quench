@@ -24,6 +24,8 @@ class ForwardDevice(Device):
     def __init__(self, host, lib, barriers="hazards"):
         self.gpu_seconds = 0.0
         self.saved_layers = {}
+        self.saved_operations = {}
+        self.cache_operations = False
         self.barrier_plans = {}
         self.reuse_decode_layers = True
         self.resident = {}
@@ -107,7 +109,25 @@ class ForwardDevice(Device):
             allowed = self._byte_reader_slots.get(kernel, ())
             if any(handle in self.byte_aligned and slot not in allowed for slot, handle in enumerate(buffers)):
                 raise ValueError(f"{kernel} needs an aligned weight binding")
+        if not self.cache_operations:
+            super().op(kernel, buffers, params, groups, width)
+            return
+        # The handles and immutable dispatch parameters define the argument
+        # table. Buffer contents may change before the next submission.
+        key = (kernel, tuple(buffers), tuple(params), tuple(groups), width)
+        saved = self.saved_operations.get(key)
+        if saved is not None:
+            if self.api.stage_replay_saved(saved):
+                raise RuntimeError("failed to replay Metal operation")
+            self.graph.append((kernel, tuple(buffers)))
+            return
+        begin = len(self.graph)
         super().op(kernel, buffers, params, groups, width)
+        if len(self.saved_operations) < 1024:
+            saved = self.api.stage_save_range(begin, begin + 1)
+            if saved < 0:
+                raise RuntimeError("failed to retain Metal operation")
+            self.saved_operations[key] = saved
 
     def map_file(self, fd, offset, size):
         handle = super().map_file(fd, offset, size)
@@ -351,6 +371,7 @@ class NativeForward:
         a submission. An exception invalidates this session before state is advanced.
         """
         rows = len(token_ids)
+        self.d.cache_operations = rows == 1
         padded = tiles(rows) * 32
         if self.failed:
             raise RuntimeError("native session encountered an earlier dispatch failure")

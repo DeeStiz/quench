@@ -332,7 +332,7 @@ double stage_run_range(uint32_t begin, uint32_t end) {
 }
 uint32_t stage_op_count(void) { return (uint32_t)ops.count; }
 int stage_save_range(uint32_t begin, uint32_t end) {
-  if (end > ops.count || end <= begin || savedOps.count >= 80) return -1;
+  if (end > ops.count || end <= begin || savedOps.count >= 2048) return -1;
   if (!savedOps) {
     savedOps = [NSMutableArray new];
     savedConstants = [NSMutableArray new];
