@@ -27,6 +27,10 @@ static id<MTL4CommandQueue> queue;
 // resets the allocator.
 static id<MTL4CommandAllocator> allocator;
 static id<MTL4CommandBuffer> command;
+// Slot 1 of the split submissions below; slot 0 is the pair above.
+static id<MTL4CommandAllocator> second_allocator;
+static id<MTL4CommandBuffer> second_command;
+static BOOL slotEncoded[2], slotPending[2];
 static id<MTLLibrary> library;
 static id<MTL4Compiler> compiler;
 static id<MTLResidencySet> residency;
@@ -55,11 +59,13 @@ int stage_open(const char *path) {
     queue = [gpu newMTL4CommandQueue];
     allocator = [gpu newCommandAllocator];
     command = [gpu newCommandBuffer];
+    second_allocator = [gpu newCommandAllocator];
+    second_command = [gpu newCommandBuffer];
     residency =
         [gpu newResidencySetWithDescriptor:[MTLResidencySetDescriptor new]
                                      error:&error];
     if (!library || !compiler || !queue || !residency || !allocator ||
-        !command) {
+        !command || !second_allocator || !second_command) {
       fprintf(stderr, "Metal initialization: %s\n",
               error.description.UTF8String);
       return -1;
@@ -374,8 +380,9 @@ static double uptime(void) {
 // overlap the encoding this way.
 double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
                            int (*ready)(void *), void *context) {
-  if (begin >= end || end > ops.count)
+  if (begin >= end || end > ops.count || slotPending[0])
     return -1;
+  slotEncoded[0] = NO;
   @autoreleasepool {
     [residency commit];
     double start = uptime();
@@ -479,6 +486,119 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
 double stage_run_range(uint32_t begin, uint32_t end) {
   return stage_run_mask(begin, end, NULL);
 }
+
+// Split submissions: two command buffers (slots 0 and 1), so one can be
+// encoded while the other runs. Slot 0 shares the buffer of stage_run_mask, so
+// neither may be used while the other's submission is pending. Encoding a
+// slot waits for nothing; wait for a slot before encoding into it again.
+// Dispatch timestamps are not supported: stage_encode_slot refuses while
+// they are enabled. Timing (stage_gpu_seconds, stage_phase_seconds) describes
+// the last slot waited for; its wake phase includes any host work done
+// between the GPU finishing and the wait.
+static dispatch_semaphore_t slotDone[2];
+static NSError *slotFailure[2];
+static double slotGPU[2][2];
+static double slotTimes[2][4]; // start, created, encoded, committed
+static double slotCommit[2];
+
+int stage_profiling(void) { return stamps != nil; }
+
+int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
+                      const uint8_t *barrier) {
+  if (slot > 1 || begin >= end || end > ops.count || stamps || slotPending[slot])
+    return -1;
+  id<MTL4CommandAllocator> alloc = slot ? second_allocator : allocator;
+  id<MTL4CommandBuffer> cb = slot ? second_command : command;
+  @autoreleasepool {
+    [residency commit];
+    double start = uptime();
+    [alloc reset];
+    [cb beginCommandBufferWithAllocator:alloc];
+    [cb useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) {
+      [cb endCommandBuffer];
+      return -1;
+    }
+    double created = uptime();
+    BOOL first = YES, pending = NO;
+    for (uint32_t i = begin; i < end; ++i) {
+      StageOp *op = ops[i];
+      if (skipPrefixes && skipped(op)) {
+        pending = pending || (!first && (!barrier || barrier[i - begin]));
+        continue;
+      }
+      if (!first && (pending || !barrier || barrier[i - begin]))
+        [enc barrierAfterEncoderStages:MTLStageDispatch
+                   beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+      pending = NO;
+      first = NO;
+      [enc setComputePipelineState:op.pipeline];
+      [enc setArgumentTable:op.table];
+      [enc dispatchThreadgroups:op.groups
+          threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
+    }
+    [enc endEncoding];
+    [cb endCommandBuffer];
+    slotTimes[slot][0] = start;
+    slotTimes[slot][1] = created;
+    slotTimes[slot][2] = uptime();
+    slotEncoded[slot] = YES;
+    return 0;
+  }
+}
+
+int stage_commit_slot(uint32_t slot) {
+  if (slot > 1 || !slotEncoded[slot])
+    return -1;
+  @autoreleasepool {
+    if (!slotDone[slot])
+      slotDone[slot] = dispatch_semaphore_create(0);
+    dispatch_semaphore_t done = slotDone[slot];
+    slotFailure[slot] = nil;
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      slotFailure[slot] = feedback.error;
+      slotGPU[slot][0] = feedback.GPUStartTime;
+      slotGPU[slot][1] = feedback.GPUEndTime;
+      dispatch_semaphore_signal(done);
+    }];
+    id<MTL4CommandBuffer> cb = slot ? second_command : command;
+    double before = uptime();
+    [queue commit:&cb count:1 options:opts];
+    slotTimes[slot][3] = uptime();
+    slotCommit[slot] = slotTimes[slot][3] - before;
+    slotEncoded[slot] = NO;
+    slotPending[slot] = YES;
+    return 0;
+  }
+}
+
+// Wait for a committed slot. Returns its wall seconds from the start of
+// encoding to wake-up, or -1 on a GPU error.
+double stage_wait_slot(uint32_t slot) {
+  if (slot > 1 || !slotPending[slot])
+    return -1;
+  dispatch_semaphore_wait(slotDone[slot], DISPATCH_TIME_FOREVER);
+  double woke = uptime();
+  slotPending[slot] = NO;
+  if (slotFailure[slot]) {
+    fprintf(stderr, "%s\n", slotFailure[slot].description.UTF8String);
+    return -1;
+  }
+  gpu_start = slotGPU[slot][0];
+  gpu_end = slotGPU[slot][1];
+  last_gpu_seconds = gpu_end - gpu_start;
+  stampCount = 0;
+  phases[0] = slotTimes[slot][1] - slotTimes[slot][0];
+  phases[1] = slotTimes[slot][2] - slotTimes[slot][1];
+  phases[2] = slotCommit[slot];
+  phases[3] = gpu_start - slotTimes[slot][3];
+  phases[4] = woke - gpu_end;
+  return woke - slotTimes[slot][0];
+}
+
 uint32_t stage_op_count(void) { return (uint32_t)ops.count; }
 int stage_save_range(uint32_t begin, uint32_t end) {
   if (end > ops.count || end <= begin || savedOps.count >= 4096) return -1;
@@ -535,6 +655,8 @@ void stage_close(void) {
   library = nil;
   command = nil;
   allocator = nil;
+  second_command = nil;
+  second_allocator = nil;
   queue = nil;
   gpu = nil;
 }

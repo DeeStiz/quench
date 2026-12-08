@@ -139,6 +139,12 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
 int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                    uint32_t head_offset, int batch);
 uint32_t qd_decoder_head_offset(const qd_decoder *d);
+// With batched verification, each block's verification is encoded while its
+// drafts run (on by default). Off encodes it after the drafts are read, as
+// single-row verification always does.
+void qd_decoder_overlap(qd_decoder *d, int on);
+// Verifications encoded while their drafts ran, over the decoder's life.
+uint32_t qd_decoder_overlapped(const qd_decoder *d);
 // Encode and save the graphs a run will replay before it starts: plain
 // decode (depth 0) or the MTP loop at this depth, draft limit and verifier.
 // Shapes the model's capacity cannot hold are skipped. The loop still

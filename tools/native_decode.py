@@ -56,6 +56,9 @@ def declare(lib):
     lib.qd_decoder_mtp.argtypes = [p, u, u, u, ct.c_int]
     lib.qd_decoder_head_offset.argtypes = [p]
     lib.qd_decoder_head_offset.restype = u
+    lib.qd_decoder_overlap.argtypes = [p, ct.c_int]
+    lib.qd_decoder_overlapped.argtypes = [p]
+    lib.qd_decoder_overlapped.restype = u
     lib.qd_decoder_speculate.argtypes = [p, u, ct.POINTER(ct.c_uint16), u, P32, P32, P32]
 
 
@@ -250,7 +253,7 @@ class NativeDecoder:
             self.check(status)
         return result.value
 
-    def speculate(self, head, first, first_hidden, max_tokens, depth, batch_verify=False):
+    def speculate(self, head, first, first_hidden, max_tokens, depth, batch_verify=False, overlap=True):
         """native_mtp.speculative_greedy (single-row or batched verification) in C.
 
         Returns the tokens, the stats dict and every draft guess. The head's
@@ -261,6 +264,8 @@ class NativeDecoder:
             raise ValueError("MTP needs one four-stream residual")
         self.check(self.lib.qd_decoder_mtp(self.handle, depth, head.draft_vocab_limit, head.offset,
                                             int(batch_verify)))
+        self.lib.qd_decoder_overlap(self.handle, int(overlap))
+        overlapped = self.lib.qd_decoder_overlapped(self.handle)
         tokens = (ct.c_uint32 * max_tokens)()
         drafts = (ct.c_uint32 * max(1, max_tokens * depth))()
         stats = (ct.c_uint32 * 5)()
@@ -268,6 +273,9 @@ class NativeDecoder:
             self.handle, first, hidden.ctypes.data_as(ct.POINTER(ct.c_uint16)), max_tokens,
             tokens, drafts, stats)
         head.offset = self.lib.qd_decoder_head_offset(self.handle)
+        # Verifications encoded while their drafts ran; not part of the stats
+        # compared with the Python loop.
+        self.overlapped = self.lib.qd_decoder_overlapped(self.handle) - overlapped
         if status:
             self.engine.failed = True
             self.check(status)
