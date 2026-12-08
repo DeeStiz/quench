@@ -63,6 +63,8 @@ def generate(a, device, resources):
     request_start = perf_counter()
     for step in range(count):
         tokens = chunks[step] if step < len(chunks) else [generated[-1]]
+        if a.profile_dispatches and step == len(chunks):
+            device.reset_profile()
         t = perf_counter()
         cpu, gpu = process_time(), device.gpu_seconds
         rows = len(tokens)
@@ -110,6 +112,8 @@ def generate(a, device, resources):
             np.savez(a.boundaries / f"step-{step}.npz", **fields)
     stats = None
     if head:
+        if a.profile_dispatches:
+            device.reset_profile()
         cpu, gpu = process_time(), device.gpu_seconds
         generated, stats = speculative_greedy(NativeTarget(engine, vocab), head, generated[0],
                                                residual[-1], a.tokens, a.mtp,
@@ -126,7 +130,29 @@ def generate(a, device, resources):
                 step_s=timings, decode_wall_s=decode_wall,
                 decode_gpu_s=decode_gpu, decode_process_cpu_s=decode_cpu,
                 decode_tokens_s=(a.tokens - 1)/decode_wall if a.tokens > 1 else None,
-                diagnostics=bool(a.boundaries), saved_layers=len(device.saved_layers))
+                diagnostics=bool(a.boundaries), saved_layers=len(device.saved_layers),
+                dispatch_profile=summarize_profile(device.profile, a.tokens - 1) if a.profile_dispatches else None)
+
+
+def summarize_profile(prof, tokens):
+    """Per-token GPU interval time grouped by kernel family, largest first."""
+    per = max(tokens, 1)
+    families = {}
+    for label, (seconds, count) in prof["groups"].items():
+        family = "+".join(sorted({name.split("_")[0] for name in label.split("+")}))
+        entry = families.setdefault(family, [0.0, 0])
+        entry[0] += seconds
+        entry[1] += count
+    def table(items):
+        return [dict(kernels=k, ms_per_token=round(s * 1e3 / per, 4), intervals_per_token=round(c / per, 2))
+                for k, (s, c) in sorted(items.items(), key=lambda kv: -kv[1][0])]
+    names = ("objects", "encode", "commit", "commit_to_gpu", "gpu_to_wake")
+    return dict(tokens=tokens, submissions_per_token=prof["submissions"] / per,
+                ops_per_token=prof["ops"] / per, intervals_per_token=prof["intervals"] / per,
+                stamped_gpu_ms_per_token=prof["stamped_s"] * 1e3 / per,
+                feedback_gpu_ms_per_token=prof["gpu_s"] * 1e3 / per,
+                host_ms_per_token={n: round(v * 1e3 / per, 4) for n, v in zip(names, prof["phases"])},
+                families=table(families), groups=table(prof["groups"])[:60])
 
 
 def main():
@@ -151,6 +177,10 @@ def main():
     p.add_argument("--unfused-experts", action="store_true", help="measure the grouped expert path during decode")
     p.add_argument("--build", type=Path, default=ROOT / "build")
     p.add_argument("--boundaries", type=Path, help="write all layer residuals for parity checks")
+    p.add_argument("--profile-dispatches", choices=("host", "precise", "relaxed"),
+                   help="record host phases, plus GPU timestamps per barrier interval unless 'host' (slows the run)")
+    p.add_argument("--profile-skip", help="timing probe: do not encode kernels with these comma-separated prefixes (garbage output)")
+    p.add_argument("--profile-only", help="comma-separated kernel-name prefixes; time only intervals starting with them")
     a = p.parse_args()
     if a.experimental_batch_verify and not a.mtp:
         p.error("experimental batch verification requires --mtp")
@@ -165,6 +195,8 @@ def main():
     if any(not 0 <= ident < NativeVocabulary.size for ident in a.ids):
         p.error("token ID outside the vocabulary")
     device = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
+    if a.profile_dispatches:
+        device.enable_profile(a.profile_dispatches, a.profile_only, a.profile_skip)
     try:
         thermal = [device.api.stage_thermal()]
         with ExitStack() as resources, MemoryProbe(device.api.stage_footprint) as mem:
