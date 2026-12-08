@@ -109,7 +109,9 @@ class ForwardDevice(Device):
 
     _byte_reader_slots = dict.fromkeys((
         "affine_vector", "affine_vector_three", "affine_vector_four", "affine_short_batch", "affine_short_nax",
-        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four",
+        "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
+        "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",
+        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_inject8_wide", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four",
     ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
                      "moe_one_down": range(1, 7)}
 

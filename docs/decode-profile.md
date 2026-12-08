@@ -96,6 +96,39 @@ One token reads about 60 MiB of weights per layer:
 
 With the 0.41 GB q6 vocabulary, that is about 2.8 GB per token. `vocab_project_q6` streams at about 560 GB/s. At that rate the whole token would take about 5.0 ms, against 9.0 ms measured.
 
+## One-row projection and block injection kernels
+
+Two exact kernel changes target one-row decode. Both keep each output's lane assignment, accumulation order and final reduction. On 8 Japan steps, all 40 layer residuals, the final mixer and the logits matched the previous build bit for bit.
+
+- **`affine_vector_rows_q{4,8}_r{R}`.** The attention and DeltaNet projections now use two simdgroups per threadgroup. Each simdgroup computes 2 adjacent output rows, or 4 when `k ≥ 4096`, sharing the activation loads, and the bit width is a compile-time constant.
+- **`hc_window_inject8_wide`.** It replaces `hc_window_linear8` for the 8192→4 block injection. The old kernel ran 4 threadgroups of 128 threads, with each lane adding 16 group terms in sequence. That made it the slowest dispatch in its interval, although it reads only 32 KB. The new kernel computes all 2,048 terms in parallel, then each original lane adds its 16 terms in the same order.
+
+`tools/bench_matvec.py` times the projection kernels on the mapped checkpoint tensors, one dispatch per layer with a barrier between layers, and checks every candidate bit for bit against `affine_vector`. Median of 40 repetitions:
+
+| Projection, all layers | Weights | `affine_vector` | Two-simdgroup rows |
+| --- | ---: | ---: | ---: |
+| `in_proj_qkv` (k 2048, n 8192) | 510 MiB | 1.105 ms | 1.001 ms |
+| `in_proj_z` (k 2048, n 4096) | 255 MiB | 0.640 ms | 0.550 ms |
+| `out_proj` (k 4096, n 2048) | 255 MiB | 0.650 ms | 0.547 ms |
+| `q_proj` (k 2048, n 8192) | 170 MiB | 0.370 ms | 0.335 ms |
+| `o_proj` (k 4096, n 2048) | 85 MiB | 0.215 ms | 0.182 ms |
+
+In decode, the four DeltaNet input projections already run concurrently. The projection change alone lowered GPU time from about 281 to 277 ms per 31 tokens. Most of the gain came from the block injection.
+
+Six alternating pairs, 32 outputs, rows cached:
+
+| Prompt | Previous decode | New decode | Previous GPU per token | New GPU per token |
+| --- | ---: | ---: | ---: | ---: |
+| Japan | 94.6 tokens/s | 101.2 tokens/s | 9.26 ms | 8.48 ms |
+| Coffee | 96.0 tokens/s | 103.6 tokens/s | 9.26 ms | 8.47 ms |
+
+All 24 runs emitted the pinned IDs.
+
+Two variants were tried and dropped:
+
+- Reading each packed word pair as aligned 32-bit loads and shifting them into place gained nothing over byte loads.
+- Computing several columns per simdgroup in `hc_window_up8` was 5–30% slower than the existing kernel.
+
 ## Multi-token prediction
 
 Medians of three runs, 31 post-first-ID tokens:
@@ -113,7 +146,7 @@ The first run of each batched configuration was slower, at 73–93 tokens/s.
 ## What this implies
 
 1. **Read PLE rows concurrently.** Done: see [Concurrent PLE row reads](#concurrent-ple-row-reads).
-2. **Speed up the weight-streaming kernels.** `affine_vector` and the hyper-connection `up8`, `down8` and `linear8` kernels account for about 5.5 ms between them. Bringing them nearer the vocabulary kernel's bandwidth is the largest GPU lever.
+2. **Speed up the weight-streaming kernels.** Partly done: see [One-row projection and block injection kernels](#one-row-projection-and-block-injection-kernels). The projections now reach 470–530 GB/s in isolation. `hc_window_up8` is already near 410 GB/s.
 3. **Deprioritize fusion that only cuts dispatches.** Removing the short DeltaNet, norm and residual steps would save little GPU time on its own.
 4. **Host submission is a small lever.** Encode plus commit-to-start is about 0.35 ms per token with cached rows.
 5. **Use depth 2 with the batched verifier for MTP.** It is the only depth here that beat base decode.

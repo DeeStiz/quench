@@ -557,6 +557,10 @@ class Stage:
                         d.op("hc_window_up8", [x, w, scale, bias, y],
                              [k, n, group_size], ((n + 3) // 4, self.rows, 1), 128)
                         return y
+                    if k == 8192 and n == 4:
+                        d.op("hc_window_inject8_wide", [x, w, scale, bias, y],
+                             [k, n, group_size], (n, self.rows, 1), 1024)
+                        return y
                     d.op("hc_window_linear8", [x, w, scale, bias, y],
                          [k, n, group_size], (n, self.rows, 1), 32 if k == 256 else 128)
                     return y
@@ -604,6 +608,14 @@ class Stage:
                     d.op("affine_vector_three" if self.rows == 3 else "affine_vector_four", [x, w, scale, bias, y],
                          [k, n, bits, group_size], (n, 1, 1))
                     return y
+                if self.rows == 1 and grouped is None and k % 512 == 0 and bits in (4, 8):
+                    # Same per-row arithmetic as affine_vector, two simdgroups
+                    # per threadgroup and several output rows per simdgroup.
+                    per = 4 if k >= 4096 else 2
+                    if n % (2 * per) == 0:
+                        d.op(f"affine_vector_rows_q{bits}_r{per}", [x, w, scale, bias, y],
+                             [k, n, bits, group_size], (n // (2 * per), 1, 1), 64)
+                        return y
                 d.op(
                     "affine_vector",
                     [x, w, scale, bias, y, ids, inverse],
