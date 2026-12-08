@@ -416,7 +416,7 @@ class NativeForward:
                 expected = (*prefix_ops, "select_blocks", "attention_partial")
             else:
                 expected = (*prefix_ops, "select_blocks", "attention_mask_blocks", "attention_masked_partition")
-            if (before == d.cpu_cursor and tuple(dynamic) == expected and len(d.saved_attention) < 256):
+            if (before == d.cpu_cursor and tuple(dynamic) == expected and len(d.saved_attention) < 1024):
                 index = d.api.stage_save_range(begin, len(d.graph))
                 if index < 0:
                     raise RuntimeError("failed to retain attention layer")
