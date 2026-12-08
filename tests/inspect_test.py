@@ -49,6 +49,21 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(totals["payload_bytes"], {"backbone": 4, "mtp": 4, "ple": 0, "vision": 0})
         self.assertEqual(totals["shard_file_bytes"], sum(p.stat().st_size for p in self.root.glob("*.safetensors")))
 
+    def test_backbone_manifest_exports_file_offsets(self):
+        self.index({WEIGHT: SHARD, HEAD: SHARD})
+        payload = b"abcd"
+        self.shard({
+            HEAD: {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]},
+            WEIGHT: {"dtype": "BF16", "shape": [1], "data_offsets": [2, 4]},
+        }, payload)
+        manifest = json.loads(subprocess.check_output([RUNNER, "backbone-manifest", self.root]))
+        self.assertEqual(set(manifest), {WEIGHT})
+        extent = manifest[WEIGHT]
+        self.assertEqual(extent["shard"], SHARD)
+        self.assertEqual(extent["bytes"], 2)
+        raw = (self.root / SHARD).read_bytes()
+        self.assertEqual(raw[extent["offset"]:extent["offset"] + extent["bytes"]], b"cd")
+
     def test_header_and_ranges(self):
         for shape, offsets, payload in [
             ([2], [0, 4], b"x"), ([1], [0, 3], bytes(3)), ([1], [1, 3], bytes(3)),

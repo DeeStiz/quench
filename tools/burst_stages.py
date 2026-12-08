@@ -62,11 +62,11 @@ def reference_block(layer, fields, calls):
     return samples, last
 
 
-def native_block(device, count):
+def native_block(device, count, window):
     samples, end = [], None
     for _ in range(count):
         start = time.perf_counter()
-        wall = device.run()
+        wall = device.run_range(*window)
         stop = time.perf_counter()
         samples.append(
             {
@@ -79,6 +79,20 @@ def native_block(device, count):
     return samples
 
 
+def profile_dispatches(device, window, repeats=5):
+    """Isolated GPU timings for diagnosis after the stage-level samples."""
+    start, end, _ = window
+    samples = [[] for _ in range(start, end)]
+    for _ in range(repeats):
+        for i, times in zip(range(start, end), samples):
+            device.run_range(i, i + 1)
+            times.append(device.api.stage_gpu_seconds())
+    return [
+        {"kernel": device.graph[i][0], "samples_gpu_s": times, "median_gpu_s": median(times)}
+        for i, times in zip(range(start, end), samples)
+    ]
+
+
 def cool(api, limit):
     deadline = time.monotonic() + limit
     while api.stage_thermal() and time.monotonic() < deadline:
@@ -88,7 +102,8 @@ def cool(api, limit):
 
 def summarize(blocks, skip):
     out = {}
-    for engine, fields in (("native", ("wall_s", "gpu_s")), ("reference", ("wall_s",))):
+    for engine in dict.fromkeys(b["engine"] for b in blocks):
+        fields = ("wall_s",) if engine == "reference" else ("wall_s", "gpu_s")
         chosen = [b for b in blocks if b["engine"] == engine]
         nominal = [b for b in chosen if not (b["thermal_before"] or b["thermal_after"])]
         kept = [s for b in nominal for s in b["samples"][skip:]]
@@ -117,6 +132,9 @@ def main():
     parser.add_argument("--skip", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--cooldown", type=float, default=120)
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--tune-native", action="store_true", default=None, help="evaluate the experimental kernels")
+    variants.add_argument("--compare-tuning", action="store_true", help="alternate both native variants and oMLX")
     args = parser.parse_args()
     if args.report.exists() or not 0 <= args.skip < args.burst:
         parser.error("output exists or skip is not below burst")
@@ -138,6 +156,8 @@ def main():
         "burst": args.burst,
         "skip": args.skip,
         "rounds": args.rounds,
+        "tune_native": args.tune_native,
+        "compare_tuning": args.compare_tuning,
         "burst_cases": {},
     }
     matched = True
@@ -158,10 +178,24 @@ def main():
             mx.eval(layer.parameters())
             device = Device(args.host, args.metallib)
             try:
-                stage = Stage(device, weights, index, name, inputs, offset)
+                stages = {}
+                use_tuned = False if args.compare_tuning else args.tune_native
+                candidates = [("native", use_tuned, False)]
+                if args.compare_tuning and name in ("linear_attn", "mlp"):
+                    candidates.append(("tuned", True, False))
+                    if name == "linear_attn" and inputs["input"].shape[1] >= 256:
+                        candidates.append(("wide_delta", False, True))
+                for variant, tune, wide in candidates:
+                    begin = device.count()
+                    stage = Stage(
+                        device, weights, index, name, inputs, offset, tune=tune, wide_delta=wide,
+                    )
+                    end = device.count()
+                    stages[variant] = (stage, (begin, end, device.plan(begin, end)))
                 start_thermal = cool(device.api, args.cooldown)
                 with MemoryProbe(device.api.stage_footprint) as monitor:
-                    device.run()
+                    for _, window in stages.values():
+                        device.run_range(*window)
                     reference_block(layer, inputs, [prepare(model, index, name, inputs, state)])
                     blocks = []
                     for r in range(args.rounds):
@@ -169,11 +203,11 @@ def main():
                             prepare(model, index, name, inputs, state)
                             for _ in range(args.burst)
                         ]
-                        for engine in ("native", "reference")[:: 1 if r % 2 == 0 else -1]:
+                        for engine in (*stages, "reference")[:: 1 if r % 2 == 0 else -1]:
                             monitor.check()
                             before = device.api.stage_thermal()
-                            if engine == "native":
-                                samples = native_block(stage.d, args.burst)
+                            if engine in stages:
+                                samples = native_block(device, args.burst, stages[engine][1])
                             else:
                                 samples, last = reference_block(layer, inputs, calls)
                             blocks.append(
@@ -188,15 +222,28 @@ def main():
                         del calls
                     # Untimed checks of each engine's last call of the last round.
                     checks = check_outputs(expected, *last)
-                    native = compare(device, stage, expected, policy)
-                    ok = all(c["equal"] for c in checks.values()) and all(
-                        c["outside"] == 0 for c in native.values()
+                    checks_by_variant = {}
+                    ok = all(c["equal"] for c in checks.values())
+                    logits = (
+                        load_boundary(root / (case + ".gate-out.safetensors"), hashes)
+                        if name == "mlp" else None
                     )
-                    if name == "mlp":
-                        logits = load_boundary(root / (case + ".gate-out.safetensors"), hashes)
-                        ok &= not routing_check(device, stage, logits["output"])[
-                            "outside_exact_cutoff_tie"
-                        ]
+                    for variant, (stage, window) in stages.items():
+                        native = compare(device, stage, expected, policy)
+                        passed = all(c["outside"] == 0 for c in native.values())
+                        details = {"outputs": native}
+                        if logits is not None:
+                            routing = routing_check(device, stage, logits["output"])
+                            counts = device.read(stage.expert_counts, (256,), "uint32")
+                            details["routing"] = routing
+                            details["expert_counts"] = counts.tolist()
+                            details["padded_expert_rows"] = int((((counts + 31) // 32) * 32).sum())
+                            passed &= routing["outside_exact_cutoff_tie"] == 0
+                        details["passed"] = passed
+                        if args.compare_tuning:
+                            details["dispatch_profile"] = profile_dispatches(device, window)
+                        checks_by_variant[variant] = details
+                        ok &= passed
                     del last
                 matched &= ok
                 summary = summarize(blocks, args.skip)
@@ -206,6 +253,7 @@ def main():
                     "peak_process_footprint_bytes": monitor.peak,
                     "host_swapout_delta": 0,
                     "summary": summary,
+                    "native_checks": checks_by_variant,
                     "blocks": blocks,
                 }
                 print(case, json.dumps(summary), flush=True)

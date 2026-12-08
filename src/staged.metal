@@ -53,30 +53,15 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
   }
 }
 
-// p: inputs, outputs, rows, affine group size, expert-grouped, K partitions.
-// An expert-grouped dispatch takes one run of up to two 32-row tiles owned by
-// one expert per threadgroup; see expert_offsets. With several K partitions,
-// grid z selects one and the FP32 partial sums go to sum_partitions.
-template <uint BITS>
-inline void staged(device const B *x, device const uint *codes,
-                   device const B *scales, device const B *biases,
-                   device void *out, device const uint *owner,
-                   device const uint *runs, constant uint *p,
-                   threadgroup B *weights, uint3 g, uint sg, uint lane) {
-  uint k = p[0], n = p[1], m = p[2], group = p[3], parts = p[5];
-  uint begin = g.z * (k / parts), end = begin + k / parts;
-  uint col = g.x * 64, row = g.y * 64, limit, expert = 0;
-  if (p[4]) {
-    if (g.y >= runs[0])
-      return;
-    uint run = runs[1 + g.y];
-    row = (run & 0xffffffu) * 32;
-    limit = (run >> 24) * 32;
-    expert = owner[row / 32];
-  } else {
-    limit = min(64u, m - row);
-  }
+#include "bf16_gate.h"
 
+template <uint BITS, uint ROWS>
+inline void staged_accumulate(device const B *x, device const uint *codes,
+                              device const B *scales, device const B *biases,
+                              uint k, uint n, uint group, uint begin, uint end,
+                              uint row, uint col, uint limit, uint expert,
+                              threadgroup B *weights, uint sg, uint lane,
+                              thread F8 (&acc)[4]) {
   // Each thread dequantizes 32 values of one output channel.
   constexpr uint WORDS = BITS, PER = 32 / BITS, MASK = (1u << BITS) - 1;
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
@@ -109,14 +94,18 @@ inline void staged(device const B *x, device const uint *codes,
   bool active = sg * 16 < limit;
   device const B *x0 = x + ulong(row + sg * 16 + at.y) * k + at.x;
   device const B *x1 = x0 + 8 * ulong(k);
-  F8 acc[4];
   B4 current[4][2], next[4][2];
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 4; j++)
     acc[j] = F8(0);
 
-  FETCH(begin)
-  STORE(0)
+  // With eight SIMD groups, the first four unpack weights for the whole tile.
+  // All eight consume the shared weights and take the same barriers.
+  bool load_weights = ROWS == 64 || sg < 4;
+  if (load_weights) {
+    FETCH(begin)
+    STORE(0)
+  }
   if (active) {
 #pragma clang loop unroll(full)
     for (uint s = 0; s < 4; s++) {
@@ -128,7 +117,7 @@ inline void staged(device const B *x, device const uint *codes,
 
   for (uint first = begin, step = 0; first < end; first += 64, step++) {
     bool more = first + 64 < end;
-    if (more)
+    if (more && load_weights)
       FETCH(first + 64)
     if (active) {
       uint ahead = more ? first + 64 : first;
@@ -171,15 +160,56 @@ inline void staged(device const B *x, device const uint *codes,
         current[s][1] = next[s][1];
       }
     }
-    if (more)
+    if (more && load_weights)
       STORE((step + 1) & 1)
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 #undef FETCH
 #undef STORE
+}
 
-  if (!active)
+// p: inputs, outputs, rows, affine group size, expert-grouped, K partitions.
+// An expert-grouped dispatch takes one run of up to two 32-row tiles owned by
+// one expert per threadgroup; see expert_offsets. With several K partitions,
+// grid z selects one and the FP32 partial sums go to sum_partitions.
+template <uint BITS, uint ROWS, bool GLU = false>
+inline void staged(device const B *x, device const uint *codes,
+                   device const B *scales, device const B *biases,
+                   device void *out, device const uint *owner,
+                   device const uint *runs, constant uint *p,
+                   threadgroup B *weights, uint3 g, uint sg, uint lane,
+                   device const uint *up_codes = nullptr,
+                   device const B *up_scales = nullptr,
+                   device const B *up_biases = nullptr) {
+  uint k = p[0], n = p[1], m = p[2], group = p[3], parts = p[5];
+  uint begin = g.z * (k / parts), end = begin + k / parts;
+  uint col = g.x * 64, row = g.y * ROWS, limit, expert = 0;
+  if (p[4]) {
+    if (g.y >= runs[0])
+      return;
+    uint run = runs[1 + g.y];
+    row = (run & 0xffffffu) * 32;
+    limit = (run >> 24) * 32;
+    expert = owner[row / 32];
+  } else {
+    limit = min(ROWS, m - row);
+  }
+
+  F8 acc[4];
+  staged_accumulate<BITS, ROWS>(x, codes, scales, biases, k, n, group, begin, end,
+                          row, col, limit, expert, weights, sg, lane, acc);
+  B8 gate[4];
+  if constexpr (GLU) {
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j)
+      gate[j] = B8(acc[j]);
+    staged_accumulate<BITS, ROWS>(x, up_codes, up_scales, up_biases, k, n, group,
+                            begin, end, row, col, limit, expert, weights, sg,
+                            lane, acc);
+  }
+  if (sg * 16 >= limit)
     return;
+  uint2 at = fragment_coord(lane);
   ulong base = ulong(row + sg * 16 + at.y) * n + col + at.x;
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 4; j++)
@@ -188,14 +218,17 @@ inline void staged(device const B *x, device const uint *codes,
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4; c++) {
         ulong index = base + h * 8 * ulong(n) + j * 16 + c;
-        if (parts == 1)
+        if constexpr (GLU) {
+          B a = gate[j][h * 4 + c], up = B(acc[j][h * 4 + c]);
+          ((device B *)out)[index] = B(a * gate_probability(a)) * up;
+        } else if (parts == 1)
           ((device B *)out)[index] = B(acc[j][h * 4 + c]);
         else
           ((device float *)out)[g.z * ulong(m) * n + index] = acc[j][h * 4 + c];
       }
 }
 
-#define STAGED_KERNEL(NAME, BITS)                                              \
+#define STAGED_KERNEL(NAME, BITS, ROWS)                                              \
   kernel void NAME(device const B *x, device const uint *codes,                \
                    device const B *scales, device const B *biases,             \
                    device void *out, device const uint *owner,                 \
@@ -204,8 +237,23 @@ inline void staged(device const B *x, device const uint *codes,
                    uint sg [[simdgroup_index_in_threadgroup]],                 \
                    uint lane [[thread_index_in_simdgroup]]) {                  \
     threadgroup B weights[2 * TILE];                                           \
-    staged<BITS>(x, codes, scales, biases, out, owner, runs, p, weights, g,    \
+    staged<BITS, ROWS>(x, codes, scales, biases, out, owner, runs, p, weights, g,    \
                  sg, lane);                                                    \
   }
-STAGED_KERNEL(affine_staged_q4, 4)
-STAGED_KERNEL(affine_staged_q8, 8)
+STAGED_KERNEL(affine_staged_q4, 4, 64)
+STAGED_KERNEL(affine_staged_q8, 8, 64)
+STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
+STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
+
+kernel void affine_staged_q4_glu(
+    device const B *x, device const uint *gate, device const B *gate_scales,
+    device const B *gate_biases, device B *out, device const uint *owner,
+    device const uint *runs, device const uint *up, device const B *up_scales,
+    device const B *up_biases, constant uint *p [[buffer(15)]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup B weights[2 * TILE];
+  staged<4, 64, true>(x, gate, gate_scales, gate_biases, out, owner, runs, p,
+                  weights, g, sg, lane, up, up_scales, up_biases);
+}

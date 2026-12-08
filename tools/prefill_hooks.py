@@ -23,7 +23,7 @@ def flatten(arrays, scalars, name, value):
         raise TypeError(f"unsupported replay field {name}: {type(value).__name__}")
 
 
-def install(output, *, timings=False):
+def install(output, *, timings=False, layers=None, all_chunks=False):
     """Install before the server accepts the single cold 64K request."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpModel
@@ -43,6 +43,12 @@ def install(output, *, timings=False):
             metadata={"scalars": json.dumps(scalars)},
         )
 
+    def finish(result):
+        if history == 65536:
+            hashes = {p.name: digest(p) for p in sorted(output.iterdir()) if p.is_file()}
+            (output / "hashes.json").write_text(json.dumps(hashes, indent=2) + "\n")
+        return result
+
     def model_call(model, inputs, *args, **kwargs):
         nonlocal history
         rows = inputs.shape[1]
@@ -54,33 +60,44 @@ def install(output, *, timings=False):
         history += rows
         with (output / "chunks.jsonl").open("a") as log:
             print(json.dumps({"start": start, "rows": rows}), file=log)
-        if timings or start in {0, 32768, 63488, 65531}:
+        selected = start in {0, 32768, 63488, 65531} or all_chunks
+        if timings or selected:
             save(f"{start}-tokens", {"tokens": inputs})
-        if start not in {0, 32768, 63488, 65531}:
-            result = original(model, inputs, *args, **kwargs)
-            if history == 65536:
-                hashes = {
-                    p.name: digest(p) for p in sorted(output.iterdir()) if p.is_file()
-                }
-                (output / "hashes.json").write_text(json.dumps(hashes, indent=2) + "\n")
-            return result
+        if not selected:
+            return finish(original(model, inputs, *args, **kwargs))
         targets = {}
         linear = next(i for i, layer in enumerate(model.layers) if layer.is_linear)
         attention = next(
             i for i, layer in enumerate(model.layers) if not layer.is_linear
         )
-        for i, name in [
-            (linear, "linear_attn"),
-            (linear, "mlp"),
-            (linear, "attn_hyper_connection"),
-            (linear, "mlp_hyper_connection"),
-            (attention, "self_attn"),
-        ]:
+        if layers is None:
+            stages = [
+                (linear, "linear_attn"),
+                (linear, "mlp"),
+                (linear, "attn_hyper_connection"),
+                (linear, "mlp_hyper_connection"),
+                (attention, "self_attn"),
+            ]
+            routers = [linear]
+        else:
+            stages = [
+                (i, name)
+                for i in layers
+                for name in (
+                    "attn_hyper_connection",
+                    "linear_attn" if model.layers[i].is_linear else "self_attn",
+                    "mlp_hyper_connection",
+                    "mlp",
+                )
+            ]
+            routers = layers
+        for i, name in stages:
             child = model.layers[i][name]
             targets[id(child)] = (type(child), f"{start}-layers.{i}.{name}")
-        gate = model.layers[linear].mlp.gate
         if not timings:
-            targets[id(gate)] = (type(gate), f"{start}-layers.{linear}.mlp.gate")
+            for i in routers:
+                gate = model.layers[i].mlp.gate
+                targets[id(gate)] = (type(gate), f"{start}-layers.{i}.mlp.gate")
 
         def observe(call):
             def wrapped(instance, x, *extra, **options):
@@ -132,6 +149,7 @@ def install(output, *, timings=False):
                 hooks.enter_context(
                     patch.object(cls, "__call__", observe(cls.__call__))
                 )
-            return original(model, inputs, *args, **kwargs)
+            result = original(model, inputs, *args, **kwargs)
+        return finish(result)
 
     Qwen4ExpModel.__call__ = model_call

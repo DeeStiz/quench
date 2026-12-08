@@ -123,7 +123,7 @@ static int order_spans(const void *a, const void *b)
     return (x->end > y->end) - (x->end < y->end);
 }
 
-static void inspect_shard(int directory, const char *name, json_t *map, struct inventory *inv)
+static void inspect_shard(int directory, const char *name, json_t *map, struct inventory *inv, json_t *manifest)
 {
     uint64_t size;
     int fd = open_file(directory, name, &size);
@@ -148,8 +148,16 @@ static void inspect_shard(int directory, const char *name, json_t *map, struct i
         if (strcmp(assigned, name)) errx(1, "%s: wrong shard for %s", name, key);
         struct span s = tensor_span(key, value, payload_size);
         spans[count++] = s;
-        uint64_t *total = &inv->payload[classify(key)];
+        enum component part = classify(key);
+        uint64_t *total = &inv->payload[part];
         if (ckd_add(total, *total, s.end - s.begin)) errx(1, "payload total overflow");
+        if (manifest && part == BACKBONE && s.begin != s.end) {
+            json_t *extent = json_pack("{s:s,s:I,s:I}", "shard", name,
+                                       "offset", (json_int_t)(8 + header_size + s.begin),
+                                       "bytes", (json_int_t)(s.end - s.begin));
+            if (!extent || json_object_set_new(manifest, key, extent) < 0)
+                errx(1, "out of memory building backbone manifest");
+        }
     }
     qsort(spans, count, sizeof(*spans), order_spans);
     uint64_t end = 0;
@@ -167,7 +175,13 @@ static void inspect_shard(int directory, const char *name, json_t *map, struct i
 
 int main(int argc, char **argv)
 {
-    if (argc != 3 || strcmp(argv[1], "inspect")) errx(2, "usage: quench inspect CHECKPOINT");
+    if (argc != 3 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "backbone-manifest")))
+        errx(2, "usage: quench {inspect|backbone-manifest} CHECKPOINT");
+    json_t *manifest = NULL;
+    if (!strcmp(argv[1], "backbone-manifest")) {
+        manifest = json_object();
+        if (!manifest) errx(1, "out of memory building backbone manifest");
+    }
     int directory = open(argv[2], O_RDONLY | O_DIRECTORY);
     if (directory < 0) err(1, "%s", argv[2]);
     const char *index_name = "model.safetensors.index.json";
@@ -191,14 +205,21 @@ int main(int argc, char **argv)
     }
     struct inventory inv = {0};
     json_object_foreach(files, key, value) {
-        inspect_shard(directory, key, map, &inv);
+        inspect_shard(directory, key, map, &inv, manifest);
     }
     if (inv.tensors != (uint64_t)json_object_size(map)) errx(1, "missing indexed tensors");
-    printf("{\"shards\":%" PRIu64 ",\"tensors\":%" PRIu64 ",\"shard_file_bytes\":%" PRIu64
-           ",\"payload_bytes\":{", inv.files, inv.tensors, inv.disk_bytes);
-    for (size_t i = 0; i < COMPONENTS; ++i)
-        printf("%s\"%s\":%" PRIu64, i ? "," : "", labels[i], inv.payload[i]);
-    puts("}}");
+    if (manifest) {
+        if (json_dumpf(manifest, stdout, JSON_COMPACT | JSON_SORT_KEYS) < 0)
+            errx(1, "could not write backbone manifest");
+        puts("");
+        json_decref(manifest);
+    } else {
+        printf("{\"shards\":%" PRIu64 ",\"tensors\":%" PRIu64 ",\"shard_file_bytes\":%" PRIu64
+               ",\"payload_bytes\":{", inv.files, inv.tensors, inv.disk_bytes);
+        for (size_t i = 0; i < COMPONENTS; ++i)
+            printf("%s\"%s\":%" PRIu64, i ? "," : "", labels[i], inv.payload[i]);
+        puts("}}");
+    }
     json_decref(files);
     json_decref(index);
     close(directory);

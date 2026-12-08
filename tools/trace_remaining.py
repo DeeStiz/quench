@@ -156,7 +156,7 @@ def trace(args, model, weights, hashes, name, offset):
         refs = {"reference_path": sorted(calls)}
 
         class Traced(Stage):
-            def linear(self, inp, name, k, *, grouped=None):
+            def linear(self, inp, name, k, *, grouped=None, columns=None):
                 if name == "o_proj" and "out_proj" in ref_input:
                     refs["attention_gated"] = checked(
                         d.bf(inp, (1, self.rows, k)), ref_input["out_proj"]
@@ -171,11 +171,11 @@ def trace(args, model, weights, hashes, name, offset):
                             np.argsort(-a[a != 0], kind="stable")[:6]
                         ].tolist(),
                     }
-                return super().linear(inp, name, k, grouped=grouped)
+                return super().linear(inp, name, k, grouped=grouped, columns=columns)
 
-        stage = Traced(d, weights, layer_num, name, fields, offset)
-        for field, (handle, shape, dtype) in stage.outputs.items():
-            refs[field] = compare_array(d.read(handle, shape, dtype), expected[field])
+        stage = Traced(d, weights, layer_num, name, fields, offset, tune=False)
+        for field in stage.outputs:
+            refs[field] = compare_array(stage.view_output(field), expected[field])
         if blocks and "selected_blocks" in d.samples:
             native = d.samples["selected_blocks"]
             ref = np.asarray(mx.concatenate(blocks, axis=1))[0]

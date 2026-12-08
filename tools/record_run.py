@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DRIVERS = {
     "gate": "bench_stages",
     "burst": "burst_stages",
+    "layers": "bench_layers",
     "delta": "trace_delta",
     "sparse": "profile_sparse",
     "remaining": "trace_remaining",
@@ -59,7 +60,7 @@ def main():
     paths = [
         ROOT / "Makefile",
         *sorted((ROOT / "src").glob("*.metal")),
-        ROOT / "src/bf16_gate.h",
+        *sorted((ROOT / "src").glob("*.h")),
         ROOT / "src/stage_device.m",
         *(
             ROOT / "tools" / (name + ".py")
