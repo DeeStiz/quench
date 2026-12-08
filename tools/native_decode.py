@@ -27,6 +27,8 @@ def declare(lib):
     lib.qd_bind.argtypes = [p, ct.c_char_p, u, u64]
     lib.qd_bind_weight.argtypes = [p, ct.c_char_p, u, u64, u]
     lib.qd_model_bind_weights.argtypes = [p, p]
+    lib.qd_model_own_state.argtypes = [p, ct.c_int]
+    lib.qd_binding.argtypes = [p, ct.c_char_p, ct.POINTER(u)]
     lib.qd_prepare.argtypes = [p]
     lib.qd_build.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
     lib.qd_build_verify.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
@@ -220,6 +222,24 @@ class NativeModel:
             self.handle = None
 
 
+def ple_tables(rows):
+    """qd_decoder_ple's arguments after the decoder for an NGramRows reader."""
+    fds, starts, strides, counts = [], [], [], []
+    previous = 0
+    for parts, stop in zip(rows.tables, rows.stops):
+        for fd, offset, stride in parts:
+            fds.append(fd)
+            starts.append(offset)
+            strides.append(stride)
+        counts.append(stop - previous)
+        previous = stop
+    u64 = ct.c_uint64
+    return (rows.eos, (u64 * 3)(*rows.multipliers), (u64 * 16)(*rows.sizes),
+            (u64 * 16)(*rows.offsets), len(counts), (ct.c_int32 * len(fds))(*fds),
+            (u64 * len(starts))(*starts), (ct.c_uint32 * len(strides))(*strides),
+            (u64 * len(counts))(*counts))
+
+
 class NativeDecoder:
     """Greedy decode steps in C, continuing the Python runner's session."""
 
@@ -230,22 +250,7 @@ class NativeDecoder:
         self.handle = lib.qd_decoder_new(model.handle)
         if not self.handle:
             raise RuntimeError("native decoder needs io.ids, io.positions, vocab.token and ple.packed")
-        rows = ple.rows
-        fds, starts, strides, counts = [], [], [], []
-        previous = 0
-        for parts, stop in zip(rows.tables, rows.stops):
-            for fd, offset, stride in parts:
-                fds.append(fd)
-                starts.append(offset)
-                strides.append(stride)
-            counts.append(stop - previous)
-            previous = stop
-        u64 = ct.c_uint64
-        self.check(lib.qd_decoder_ple(
-            self.handle, rows.eos, (u64 * 3)(*rows.multipliers), (u64 * 16)(*rows.sizes),
-            (u64 * 16)(*rows.offsets), len(counts), (ct.c_int32 * len(fds))(*fds),
-            (u64 * len(starts))(*starts), (ct.c_uint32 * len(strides))(*strides),
-            (u64 * len(counts))(*counts)))
+        self.check(lib.qd_decoder_ple(self.handle, *ple_tables(ple.rows)))
 
     def check(self, status):
         if status:

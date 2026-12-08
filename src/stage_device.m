@@ -96,6 +96,12 @@ void *stage_data(unsigned index) {
     return NULL;
   return index < buffers.count ? buffers[index].contents : NULL;
 }
+// Bytes a handle covers: its range for a mapping view, else the buffer.
+size_t stage_length(unsigned index) {
+  if (index >= buffers.count) return 0;
+  NSValue *value = mappedRanges[@(index)];
+  return value ? value.rangeValue.length : buffers[index].length;
+}
 const void *stage_mapped_data(unsigned index) {
   NSValue *value = mappedRanges[@(index)];
   if (!value) return NULL;

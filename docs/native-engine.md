@@ -5,7 +5,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
 2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
 3. **MTP loop (done).** Draft and verify in C, with single-row or batched verification.
-4. **Prefill and request entry point (in progress).** Load the checkpoint, prefill and serve a request in C. Prefill chunks run in C, and the backbone and MTP weights are bound from the checkpoint to the decode graph in C (below); creating the state and the entry point follow.
+4. **Prefill and request entry point (in progress).** Load the checkpoint, prefill and serve a request in C. Prefill chunks run in C, the backbone and MTP weights are bound from the checkpoint to the decode graph in C, and the graph can create its own state (below); the entry point follows.
 
 ## Decode graph builder
 
@@ -13,7 +13,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 
 The builder covers the short-context regime: one row, fused experts and dense attention while the position plus one is below 1,024. It refuses positions outside that range. It emits the block-index update on every fourth token when the cache capacity exceeds 2,048. Scratch comes from a size-keyed arena reset at each layer, the same allocation order as `ForwardDevice.scratch_scope`, so buffer aliasing and the barrier plan match the Python runner.
 
-Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`) and state by role, such as `state.layers.0.conv.1`. Weights come from the C checkpoint binder (below); state is still bound to the Python runner's buffers until step 4.
+Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`) and state by role, such as `state.layers.0.conv.1`. Weights come from the C checkpoint binder (below). The Python runner still binds its own state buffers, so it can continue a session the C loop started; a model told to own its state creates them instead (below).
 
 ## Decode loop
 
@@ -168,6 +168,16 @@ The signature table now records which slots of each kernel read through byte-ali
 On the installed checkpoint both paths bound the same 2,467 tensors: 20,966,151,168 mapped bytes and 45,378,074 copied bytes, with 2,178 byte-aligned affine handles. A digest over each tensor's name, size, contents, address remainder and handle classes, plus the extents and origins tables, was identical. Binding took 0.048 s in C and 0.087 s in Python, including the inspector process. With `--omlx-prefill-schedule --chunk 8`, depth 2, batched verification and the 32,768-ID draft vocabulary, the coding and reasoning prompts emitted their expected 64 IDs. Three alternating fresh-process pairs on the reasoning prompt measured 187.2–188.4 tok/s with the C binding and 187.8–188.1 with `QUENCH_PYTHON_BIND=1`; the first ID came after 0.242–0.251 s on both. `tests/forward_binding_test.py` binds synthetic checkpoints with an odd payload start through the C path: it runs an affine projection over a byte-aligned family, and checks the index slices, aligned copies and MTP binding.
 
 With the MTP head, batched verification and prefill, the decode graph received the same 2,696 weight bindings on both paths (including 33 index slices and 120 aligned copies), with identical sizes, contents and address remainders; mapped and copied byte totals also matched (21,475,093,632 and 89,751,578). With `--omlx-prefill-schedule --chunk 8`, depth 2, batched verification and the 32,768-ID draft vocabulary, three alternating fresh-process pairs per prompt all emitted the expected 64 IDs. Median decode was 189.2 tok/s (coding) and 190.3 (reasoning) with the C binding, against 190.1 and 190.9 with `QUENCH_PYTHON_BIND=1`; the two slowest C runs (182.2 and 180.6) were the first runs of the series, and the later C runs measured 189.2–190.8. First-ID times matched (0.18 s coding, 0.25 s reasoning).
+
+## Model-owned state
+
+After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O role left unbound, zero-filled, at the size the graph reads. These are the attention caches and index banks, the recurrent state of both banks, the PLE window, the 8-row packed n-gram buffer, the residuals and vocabulary outputs, and the draft head's inputs and cache. With `batch` they also include the verification snapshots and row outputs. Python's buffers start the same way: fresh shared Metal buffers, and an uploaded zero PLE window.
+
+`tests/native_state_test.py` drives such a model through the C API alone (checkpoint-bound weights, `qd_decoder_ple`, `_mtp`, `_start`, `_prefill`, then `_run` or `_speculate`), next to a model bound to the Python runner's state. Fresh, the owned model created all 284 roles the Python model binds, all zero, and the 268 state buffers matched Python's sizes. For plain decoding and for MTP at depth 1 and 2 with batched verification and at depth 3 with single-row verification, prefilling the prompt in 8-row chunks and generating 24 tokens gave the same IDs, drafts, MTP stats, position, bank, PLE history and head offset, and all 268 state buffers matched bit for bit. At capacity 160, where attention has no index bank, the same four cases passed with 251 roles and 235 state buffers. The PLE table description still comes from the Python reader (`ple_tables`).
+
+```sh
+"$PY" tests/native_state_test.py "$MODEL" IDS_FILE [--tokens 24] [--capacity 8192]
+```
 
 ## Checks
 
