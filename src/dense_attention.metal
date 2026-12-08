@@ -94,6 +94,7 @@ kernel void attention_dense_staged(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   uint past = p[0], count = p[1], total = past + count;
+  uint stride = p[2] ? p[2] : total;
   uint head = g.x, kv = head / 8, group = sg / 2, side = sg % 2;
   uint2 at = patch(lane);
   uint rows[2] = {g.y * 64 + group * 16 + at.y, g.y * 64 + group * 16 + at.y + 8};
@@ -107,8 +108,8 @@ kernel void attention_dense_staged(
 #pragma clang loop unroll(full)
   for (uint d = 0; d < 8; d++)
     q[d] = load(q0 + d * 16, q1 + d * 16);
-  device const B *kbase = keys + ulong(kv) * total * 256 + channel;
-  device const B *vbase = values + ulong(kv) * total * 256 + channel;
+  device const B *kbase = keys + ulong(kv) * stride * 256 + channel;
+  device const B *vbase = values + ulong(kv) * stride * 256 + channel;
   F8 out[4][2];
 #pragma clang loop unroll(full)
   for (uint t = 0; t < 4; t++)

@@ -51,7 +51,9 @@ kernel void delta_gates(device const B *a, device const B *b,
                         device float2 *decay_beta, PARAM, GLOBAL) {
   if (i >= p[0] * 32)
     return;
-  float x = B(float(a[i]) + float(bias[i % 32]));
+  uint row = i / 32, head = i % 32;
+  uint index = p[1] ? row * 64 + head : i;
+  float x = B(float(a[index]) + float(bias[head]));
   float exponential = float(B(precise::exp(-abs(x))));
   float plus_one = 1.f + exponential;
   float log_term =
@@ -61,7 +63,7 @@ kernel void delta_gates(device const B *a, device const B *b,
   float sp = B(max(x, 0.f) + float(B(log_term)));
   decay_beta[i] =
       float2(precise::exp(-precise::exp(float(log_rate[i % 32])) * sp),
-             float(gate_probability(b[i])));
+             float(gate_probability(b[index + (p[1] ? 32 : 0)])));
 }
 // A SIMD group owns one value row of one recurrent head; the key dimension
 // is distributed across lanes. Keep its FP32 state in registers over time.

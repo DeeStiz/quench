@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from native_stages import Device, barrier_plan, kernel_signatures
+from native_stages import AttentionCache, Device, barrier_plan, kernel_signatures
 
 
 class StageTest(unittest.TestCase):
@@ -192,23 +192,26 @@ class StageTest(unittest.TestCase):
         for past, rows in ((0, 64), (40, 101), (27, 37), (0, 2048)):
             total = past + rows
             q = d.upload(bf16(rng.standard_normal((rows, 16, 256))))
-            keys = d.upload(bf16(rng.standard_normal((2, total, 256))))
-            values = d.upload(bf16(rng.standard_normal((2, total, 256))))
+            keys, values = (bf16(rng.standard_normal((2, total, 256))) for _ in range(2))
+            stride = total + 7
+            wide_keys, wide_values = (
+                d.upload(np.pad(kv, ((0, 0), (0, 7), (0, 0)))) for kv in (keys, values)
+            )
             groups = (rows + 3) // 4
             packed = d.alloc(groups * 2 * 32 * 256 * 2)
             old, new = d.alloc(rows * 16 * 258 * 4), d.alloc(rows * 16 * 258 * 4)
             d.flat("pack_queries", [q, packed], groups * 2 * 32 * 256, rows)
             d.op(
                 "attention_dense_tile",
-                [packed, keys, values, old],
+                [packed, d.upload(keys), d.upload(values), old],
                 [past, rows],
                 (2, groups, 1),
                 128,
             )
             d.op(
                 "attention_dense_staged",
-                [q, keys, values, new],
-                [past, rows],
+                [q, wide_keys, wide_values, new],
+                [past, rows, stride],
                 (16, (rows + 63) // 64, 1),
                 256,
             )
@@ -254,6 +257,47 @@ class StageTest(unittest.TestCase):
                 np.testing.assert_array_equal(
                     d.read(fused, (rows, width), "uint32"), expected, f"{m}x{n}"
                 )
+
+    def test_attention_cache_append_and_rewind(self):
+        d = self.d
+        rng = np.random.default_rng(42)
+        capacity, total = 2072, 2061
+
+        def bf16(shape):
+            return (rng.standard_normal(shape).astype("float32").view("uint32") >> 16).astype("uint16")
+
+        k, v = (bf16((total, 2, 256)) for _ in range(2))
+        raw = bf16((total, 640))
+        positions = np.arange(total, dtype="int32")
+        norm = d.upload(bf16((128,)))
+        cache = AttentionCache(d, capacity, norm)
+        full = AttentionCache(d, total, norm)
+
+        def append(target, first, end, key_only=False, temporary=False):
+            index = raw[first:end, -128:] if key_only else raw[first:end]
+            if temporary:
+                index = index.copy()
+                index[2053 - first:] ^= 0x8000
+            target.append(
+                first, end - first, d.upload(k[first:end]), d.upload(v[first:end]),
+                d.upload(index), d.upload(positions[first:end]), index.shape[1],
+            )
+
+        append(cache, 0, 2049, key_only=True)
+        append(cache, 2049, 2058, temporary=True)
+        append(cache, 2053, total)  # rewind inside a completed block
+        append(full, 0, total)
+        d.run()
+
+        expected = (k.transpose(1, 0, 2)[None], v.transpose(1, 0, 2)[None],
+                    raw[None, :, -128:], positions[None])
+        for actual, reference in zip(cache.state(total), expected):
+            np.testing.assert_array_equal(actual, reference)
+        completed = total // 4
+        shape = completed, 128
+        np.testing.assert_array_equal(
+            d.read(cache.bank, shape, "uint16"), d.read(full.bank, shape, "uint16"),
+        )
 
     def test_sparse_cutoff_ties_and_future_blocks(self):
         d = self.d

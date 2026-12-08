@@ -38,7 +38,7 @@ build/router.air: src/router.metal | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air
+STAGE_AIR = build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
@@ -48,7 +48,8 @@ build/stage_device.dylib: src/stage_device.m | build
 $(STAGE_AIR): build/%.air: src/%.metal | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -fno-fast-math -ffp-contract=off -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
 
-build/stages.air build/delta.air build/sparse.air: src/bf16_gate.h
+build/stages.air build/delta.air build/sparse.air build/staged.air: src/bf16_gate.h
+build/weight_touch.air: src/weight_touch.h
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^

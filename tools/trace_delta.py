@@ -127,7 +127,7 @@ def trace(model, weights, bundle, offset, host, lib):
         raise ValueError("gated diagnostic reconstruction differs")
     device = TraceDevice(host, lib, x.shape[1])
     try:
-        stage = TraceStage(device, weights, 0, "linear_attn", fields, offset)
+        stage = TraceStage(device, weights, 0, "linear_attn", fields, offset, tune=False)
         findings = {
             name: compare_array(got, samples[name])
             for name, got in device.samples.items()

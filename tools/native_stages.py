@@ -3,6 +3,7 @@
 import ctypes as ct
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -146,10 +147,11 @@ class Device:
         self.barriers = barriers
         self.graph = []
         self.signatures = kernel_signatures()
-        self.api = a = ct.CDLL(str(Path(host).resolve()))
+        self.api = a = ct.CDLL(str(Path(host).resolve()), use_errno=True)
         u = ct.c_uint32
         a.stage_open.argtypes = [ct.c_char_p]
         a.stage_buffer.argtypes = [ct.c_size_t]
+        a.stage_read_file.argtypes = [u, ct.c_int, ct.c_uint64, ct.c_size_t]
         a.stage_data.argtypes = [u]
         a.stage_data.restype = ct.c_void_p
         a.stage_op.argtypes = [ct.c_char_p, ct.POINTER(u), u, ct.POINTER(u), u, u, u, u]
@@ -157,6 +159,8 @@ class Device:
         a.stage_run_mask.argtypes = [u, u, ct.POINTER(ct.c_uint8)]
         a.stage_run_mask.restype = ct.c_double
         a.stage_op_count.restype = u
+        a.stage_truncate_ops.argtypes = [u]
+        a.stage_truncate_ops.restype = None
         a.stage_bytes.restype = ct.c_uint64
         a.stage_footprint.restype = ct.c_uint64
         a.stage_close.restype = None
@@ -172,6 +176,13 @@ class Device:
         if handle < 0:
             raise MemoryError(f"Metal buffer of {n} bytes")
         self.sizes[handle] = n
+        return handle
+
+    def load_file(self, fd, offset, size):
+        handle = self.alloc(size)
+        if self.api.stage_read_file(handle, fd, offset, size):
+            code = ct.get_errno()
+            raise OSError(code, os.strerror(code))
         return handle
 
     def upload(self, array, reserve=0):
@@ -200,6 +211,19 @@ class Device:
 
     def flat(self, kernel, buffers, count, *params):
         self.op(kernel, buffers, params, ((count + 127) // 128, 1, 1), 128)
+
+    def initialize(self, ops):
+        """Build imported cache state once, before timing the replay graph."""
+        begin = len(self.graph)
+        try:
+            for op in ops:
+                Device.op(self, *op)
+            end = len(self.graph)
+            if end > begin:
+                self.run_range(begin, end, self.plan(begin, end))
+        finally:
+            self.api.stage_truncate_ops(begin)
+            del self.graph[begin:]
 
     def plan(self, begin=0, end=None):
         end = len(self.graph) if end is None else end
@@ -289,8 +313,91 @@ def validate_boundary(name, fields, start, rows):
             raise ValueError("expected empty attention history")
 
 
+class AttentionCache:
+    """Fixed-stride BF16 KV and a bank of normalized, completed index blocks.
+
+    The caller records appends in order and carries the logical length. Rewinding
+    means appending again at the shorter length, overwriting the exposed tail.
+    """
+
+    def __init__(self, device, capacity, index_norm=None):
+        if not 1 <= capacity <= 65536:
+            raise ValueError("invalid attention cache capacity")
+        sparse = capacity // 4 > 512
+        if sparse and index_norm is None:
+            raise ValueError("sparse attention requires an index normalization weight")
+        self.device = device
+        self.capacity = capacity
+        self.k, self.v = (device.alloc(2 * capacity * 256 * 2) for _ in range(2))
+        self.index = device.alloc(capacity * 128 * 2)
+        self.positions = device.alloc(capacity * 4)
+        self.bank = None
+        if sparse:
+            width = tiles(capacity // 4) * 32
+            self.bank = device.alloc(width * 128 * 2)
+            self.pooled = device.alloc(width * 128 * 2)
+            self.block_positions = device.alloc(width * 4)
+            self.index_norm = index_norm
+
+    def state(self, total):
+        if not 1 <= total <= self.capacity:
+            raise ValueError("invalid visible attention history")
+        d = self.device
+        dims = (1, 2, self.capacity, 256)
+        return (
+            d.view(self.k, dims, "uint16")[:, :, :total, :],
+            d.view(self.v, dims, "uint16")[:, :, :total, :],
+            d.view(self.index, (1, total, 128), "uint16"),
+            d.view(self.positions, (1, total), "int32"),
+        )
+
+    def seed(self, fields, past):
+        if past:
+            for j, destination in enumerate(self.state(past)):
+                value = fields[f"cache_state.{j}"]
+                destination[...] = np.asarray(value.view(mx.uint16) if j < 3 else value)
+            self.device.initialize(self.index_ops(0, past // 4))
+
+    def index_ops(self, first, end):
+        if self.bank is None or end <= first:
+            return []
+        count = end - first
+        return [
+            (
+                "pool_index",
+                [self.index, self.positions, self.pooled, self.block_positions],
+                [end, first], (count, 1, 1), 128,
+            ),
+            (
+                "normalize_rope",
+                [self.pooled, self.index_norm, self.block_positions, self.bank],
+                [128, 1, 128, 128, first], (1, count, 1), 32,
+            ),
+        ]
+
+    def append(self, start, rows, key, value, index, positions, index_width):
+        if not 0 <= start < start + rows <= self.capacity or index_width not in (128, 640):
+            raise ValueError("invalid attention append")
+        inputs = (key, value, index, positions)
+        widths = (512 * 2, 512 * 2, index_width * 2, 4)
+        if any(self.device.sizes.get(handle, 0) < rows * width
+               for handle, width in zip(inputs, widths)):
+            raise ValueError("attention append input is too small")
+        self.device.flat(
+            "attention_append",
+            [*inputs, self.k, self.v, self.index, self.positions],
+            rows * 512, start, rows, self.capacity, index_width,
+        )
+        # A resumed chunk or rewind can change its first, previously partial block.
+        for op in self.index_ops(start // 4, (start + rows) // 4):
+            self.device.op(*op)
+
+
 class Stage:
-    def __init__(self, device, weights, layer, name, fields, start):
+    def __init__(
+        self, device, weights, layer, name, fields, start, *, input_handle=None,
+        incoming_write=None, attention_cache=None, tune=None, wide_delta=False,
+    ):
         self.d, self.weights, self.fields = device, weights, fields
         self.name = name
         self.prefix = f"language_model.model.layers.{layer}.{name}."
@@ -299,9 +406,15 @@ class Stage:
         if not 1 <= self.rows <= 2048 or fields["input"].shape[0] != 1:
             raise ValueError("expected one observed oQ4 prefill chunk")
         validate_boundary(name, fields, start, self.rows)
-        self.x = self.d.upload(
-            fields["input"], self.padded * fields["input"].shape[2] * 2
-        )
+        self.x = input_handle
+        if self.x is None:
+            self.x = self.d.upload(
+                fields["input"], self.padded * fields["input"].shape[2] * 2
+            )
+        self.incoming_write = incoming_write
+        self.attention_cache = attention_cache
+        self.tune = self.rows >= 64 if tune is None else tune
+        self.wide_delta = wide_delta
         self.outputs = {}
         self.scalars = {}
         if name == "mlp":
@@ -309,18 +422,30 @@ class Stage:
         elif name == "linear_attn":
             self.delta()
         elif name == "self_attn":
-            self.attention()
+            self.attention(start)
         elif name in ("attn_hyper_connection", "mlp_hyper_connection"):
             self.hyper()
         else:
             raise ValueError(name)
 
-    def weight(self, name):
-        return self.d.upload(self.weights.tensor(self.prefix + name))
+    def weight_tensor(self, name):
+        return self.weights.tensor(self.prefix + name)
 
-    def linear(self, x, name, k, *, grouped=None):
+    def weight(self, name):
+        return self.d.upload(self.weight_tensor(name))
+
+    def linear(self, x, name, k, *, grouped=None, columns=None, paired=None):
         """Decode the checkpoint's actual affine group layout inside the graph."""
-        raw = self.weights.tensor(self.prefix + name + ".weight")
+        def parameter(suffix):
+            value = self.weight_tensor(name + suffix)
+            if paired is not None:
+                other = self.weight_tensor(paired + suffix)
+                if value.shape != other.shape or value.dtype != other.dtype:
+                    raise ValueError("paired projections must have the same layout")
+                return np.concatenate((value, other), axis=-2)
+            return value if columns is None else value[..., columns, :]
+
+        raw = parameter(".weight")
         n = raw.shape[-2]
         d = self.d
         w = d.upload(raw)
@@ -329,8 +454,8 @@ class Stage:
         y = d.alloc(m * n * (4 if window else 2))
         if raw.dtype.itemsize == 4:
             bits = raw.shape[-1] * 32 // k
-            scales = self.weights.tensor(self.prefix + name + ".scales")
-            biases = self.weights.tensor(self.prefix + name + ".biases")
+            scales = parameter(".scales")
+            biases = parameter(".biases")
             group_size = k // scales.shape[-1]
             if (
                 bits not in (4, 8)
@@ -378,14 +503,20 @@ class Stage:
                 # Whole 64-channel tiles take the staged kernel. An expert
                 # projection passes its runs of up to two 32-row tiles.
                 if n % 64 == 0 and k % (64 * parts) == 0:
+                    wide = (
+                        self.wide_delta and self.name == "linear_attn" and self.rows >= 256
+                        and name in ("in_proj_qkv", "in_proj_z", "out_proj")
+                    )
+                    tile_rows = 128 if wide else 64
+                    kernel = f"affine_staged_q{bits}" + ("_rows128" if wide else "")
                     partials = d.alloc(parts * m * n * 4) if parts > 1 else y
                     d.op(
-                        f"affine_staged_q{bits}",
+                        kernel,
                         [x, w, scale, bias, partials, owner]
                         + [self.runs if grouped else owner],
                         [k, n, m, group_size, int(grouped is not None), parts],
-                        (n // 64, m // 32 if grouped else (m + 63) // 64, parts),
-                        128,
+                        (n // 64, m // 32 if grouped else (m + tile_rows - 1) // tile_rows, parts),
+                        256 if wide else 128,
                     )
                     if parts > 1:
                         d.flat("sum_partitions", [partials, y], m * n, m * n, parts)
@@ -432,18 +563,23 @@ class Stage:
     def output(self, key, handle, dims, dtype="uint16"):
         self.outputs[key] = (handle, tuple(dims), dtype)
 
+    def view_output(self, key):
+        handle, shape, dtype = self.outputs[key]
+        if self.name == "self_attn" and key in ("cache_state.0", "cache_state.1"):
+            storage = self.d.view(handle, (1, 2, self.attention_cache.capacity, 256), dtype)
+            return storage[:, :, :shape[2], :]
+        return self.d.view(handle, shape, dtype)
+
     def hyper(self):
         r, d, x = self.rows, self.d, self.x
-        if "write.0" in self.fields:
+        write = self.incoming_write
+        if write is None and "write.0" in self.fields:
+            write = tuple(d.upload(self.fields[f"write.{j}"]) for j in range(2))
+        if write is not None:
             x = d.alloc(self.padded * 8192 * 2)
             d.flat(
                 "residual_write",
-                [
-                    self.x,
-                    d.upload(self.fields["write.0"]),
-                    d.upload(self.fields["write.1"]),
-                    x,
-                ],
+                [self.x, *write, x],
                 r * 8192,
                 r,
             )
@@ -457,7 +593,7 @@ class Stage:
         d.flat("hc_window_low" if window else "hc_low", [low, active], r * 256, r * 256)
         mix = self.linear(active, "input_mix_weight_up", 256)
         inject = self.linear(norm, "block_inject_weight", 8192)
-        mixed = d.alloc(r * 2048 * 2)
+        mixed = d.alloc(self.padded * 2048 * 2)
         d.flat(
             "hc_window_mix" if window else "hc_combine", [mix, norm, mixed], r * 2048, r
         )
@@ -473,10 +609,43 @@ class Stage:
         self.output("output.2", injection, (1, r, 4))
 
     def glu(self, x, name, k, hidden, m, grouped=None):
-        gate = self.linear(x, name + ".gate_proj", k, grouped=grouped)
-        up = self.linear(x, name + ".up_proj", k, grouped=grouped)
-        self.d.flat("swiglu", [gate, up, gate], m * hidden, m * hidden)
+        if self.tune and grouped is not None and self.rows > 8:
+            gate = self.routed_glu(x, name, k, hidden, grouped)
+        else:
+            gate = self.linear(x, name + ".gate_proj", k, grouped=grouped)
+            up = self.linear(x, name + ".up_proj", k, grouped=grouped)
+            self.d.flat("swiglu", [gate, up, gate], m * hidden, m * hidden)
         return self.linear(gate, name + ".down_proj", hidden, grouped=grouped)
+
+    def routed_glu(self, x, name, k, hidden, grouped):
+        capacity, owner, _ = grouped
+        projections = [
+            tuple(
+                self.weight_tensor(f"{name}.{kind}_proj.{suffix}")
+                for suffix in ("weight", "scales", "biases")
+            )
+            for kind in ("gate", "up")
+        ]
+        group = k // projections[0][1].shape[-1]
+        if group not in (32, 64, 128):
+            raise ValueError("unexpected routed Q4 group size")
+        for code, scale, bias in projections:
+            if (
+                code.shape != (256, hidden, k // 8) or code.dtype != np.uint32
+                or scale.shape != (256, hidden, k // group) or bias.shape != scale.shape
+                or scale.dtype != np.uint16 or bias.dtype != np.uint16
+            ):
+                raise ValueError("unexpected routed Q4 gate/up layout")
+        d = self.d
+        gate, up = [[d.upload(v) for v in p] for p in projections]
+        out = d.alloc(capacity * hidden * 2)
+        d.op(
+            "affine_staged_q4_glu",
+            [x, *gate, out, owner, self.runs, *up],
+            [k, hidden, capacity, group, 1, 1],
+            (hidden // 64, capacity // 32, 1), 128,
+        )
+        return out
 
     def moe(self):
         r, d = self.rows, self.d
@@ -486,6 +655,7 @@ class Stage:
         probs = d.alloc(r * 8 * 2)
         self.routing = (ids, probs)
         counts, base = d.alloc(256 * 4), d.alloc(256 * 4)
+        self.expert_counts = counts
         capacity = tiles(r * 8 + min(256, r * 8) * 31) * 32
         owner, total = d.alloc(capacity // 32 * 4), d.alloc(4)
         d.flat("clear_counts", [counts], 256)
@@ -525,8 +695,12 @@ class Stage:
         r, d = self.rows, self.d
         qkv = self.linear(self.x, "in_proj_qkv", 2048)
         z = self.linear(self.x, "in_proj_z", 2048)
-        a = self.linear(self.x, "in_proj_a", 2048)
-        b = self.linear(self.x, "in_proj_b", 2048)
+        if self.tune:
+            a = self.linear(self.x, "in_proj_a", 2048, paired="in_proj_b")
+            b = a
+        else:
+            a = self.linear(self.x, "in_proj_a", 2048)
+            b = self.linear(self.x, "in_proj_b", 2048)
         conv = d.alloc(r * 8192 * 2)
         recent = d.alloc(3 * 8192 * 2)
         prior = self.prior("cache_state.0", 3 * 8192 * 2)
@@ -543,6 +717,7 @@ class Stage:
             [a, b, self.weight("A_log"), self.weight("dt_bias"), gb],
             r * 32,
             r,
+            int(self.tune),
         )
         prev = self.prior("cache_state.1", 32 * 128 * 128 * 4)
         state = d.alloc(32 * 128 * 128 * 4)
@@ -566,18 +741,28 @@ class Stage:
         self.output("cache_state.1", state, (1, 32, 128, 128), "float32")
         self.scalars["cache_meta"] = self.fields["cache_meta"]
 
-    def attention(self):
+    def attention(self, past):
         r, d = self.rows, self.d
-        old = self.fields.get("cache_state.0")
-        past = old.shape[2] if old is not None else 0
         total = past + r
-        if total > 65536 or self.fields.get("mask") not in ("causal", None):
-            raise ValueError("unsupported attention history or mask")
+        blocks = total // 4
+        sparse = blocks > 512
+        cache = self.attention_cache
+        if cache is None:
+            norm = self.weight("indexer.k_layernorm.weight") if sparse else None
+            cache = self.attention_cache = AttentionCache(d, total, norm)
+            cache.seed(self.fields, past)
+        elif cache.device is not d or cache.capacity < total:
+            raise ValueError("attention cache belongs to another device or is too small")
+
         pos = d.upload(self.fields["position_ids"])
         query = self.linear(self.x, "q_proj", 2048)
         key = self.linear(self.x, "k_proj", 2048)
         value = self.linear(self.x, "v_proj", 2048)
-        raw = self.linear(self.x, "indexer.index_qk_proj", 2048)
+        # The dense path only needs the last 128 channels to extend the cache.
+        raw = self.linear(
+            self.x, "indexer.index_qk_proj", 2048,
+            columns=None if sparse else slice(512, 640),
+        )
 
         def normalized(x, weight, dim, heads, stride, step, rows, positions, capacity):
             out = d.alloc(capacity * heads * dim * 2)
@@ -592,47 +777,15 @@ class Stage:
 
         q = normalized(query, "q_norm", 256, 16, 8192, 512, r, pos, r)
         k = normalized(key, "k_norm", 256, 2, 512, 256, r, pos, r)
-        caches = []
-        for j, src in enumerate((k, value)):
-            dst = d.alloc(2 * total * 256 * 2)
-            d.flat(
-                "kv_append",
-                [self.prior(f"cache_state.{j}", 2), src, dst],
-                2 * total * 256,
-                past,
-                r,
-            )
-            self.output(f"cache_state.{j}", dst, (1, 2, total, 256))
-            caches.append(dst)
-        keys = d.alloc(total * 128 * 2)
-        positions = d.alloc(total * 4)
-        d.flat(
-            "index_append",
-            [
-                self.prior("cache_state.2", 2),
-                raw,
-                self.prior("cache_state.3", 4),
-                pos,
-                keys,
-                positions,
-            ],
-            total * 128,
-            past,
-            r,
-        )
-        self.output("cache_state.2", keys, (1, total, 128))
-        self.output("cache_state.3", positions, (1, total), "int32")
+        cache.append(past, r, k, value, raw, pos, 640 if sparse else 128)
+        self.output("cache_state.0", cache.k, (1, 2, total, 256))
+        self.output("cache_state.1", cache.v, (1, 2, total, 256))
+        self.output("cache_state.2", cache.index, (1, total, 128))
+        self.output("cache_state.3", cache.positions, (1, total), "int32")
         self.scalars["cache_meta"] = self.fields["cache_meta"]
-        picks = d.alloc(r * 512 * 4)
-        blocks = total // 4
-        if blocks > 512:
+        picks = d.alloc(r * 512 * 4) if sparse else d.dummy
+        if sparse:
             width = tiles(blocks) * 32
-            pooled = d.alloc(width * 128 * 2)
-            pp = d.alloc(width * 4)
-            d.flat("pool_index", [keys, positions, pooled, pp], blocks * 128, blocks)
-            bank = normalized(
-                pooled, "indexer.k_layernorm", 128, 1, 128, 128, blocks, pp, width
-            )
             count = tiles(r * 4) * 32
             iq = normalized(
                 raw, "indexer.q_layernorm", 128, 4, 640, 128, r, pos, (count + 3) // 4
@@ -642,7 +795,7 @@ class Stage:
             combined = d.alloc(r * width * 4)
             d.op(
                 "index_scores_reduced_32x128",
-                [iq, bank, combined],
+                [iq, cache.bank, combined],
                 [count, width, r],
                 ((width + 127) // 128, count // 32, 1),
                 128,
@@ -654,22 +807,22 @@ class Stage:
         if blocks > 512 and r >= 32:
             d.op(
                 "attention_selected",
-                [q, *caches, picks, partial],
-                [past, r],
+                [q, cache.k, cache.v, picks, partial],
+                [past, r, cache.capacity],
                 (2, r, 1),
                 64,
             )
         elif r >= 32:
             d.op(
                 "attention_dense_staged",
-                [q, *caches, partial],
-                [past, r],
+                [q, cache.k, cache.v, partial],
+                [past, r, cache.capacity],
                 (16, (r + 63) // 64, 1),
                 256,
             )
         else:
             d.op(
-                "attention_partial", [q, *caches, picks, partial], [past, r], (16, r, 8)
+                "attention_partial", [q, cache.k, cache.v, picks, partial], [past, r, cache.capacity], (16, r, 8)
             )
         d.flat("attention_gate", [partial, query, gated], r * 4096, r, splits)
         out = self.linear(gated, "o_proj", 4096)

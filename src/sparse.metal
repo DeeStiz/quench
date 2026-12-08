@@ -18,7 +18,7 @@ kernel void normalize_rope(device const B *x, device const B *weight,
                            uint tid [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partial[2];
-  uint d = p[0], heads = p[1], stride = p[2], step = p[3], row = g.y, h = g.x;
+  uint d = p[0], heads = p[1], stride = p[2], step = p[3], row = g.y + p[4], h = g.x;
   uint base = row * stride + h * step;
   float sq = 0;
   for (uint j = 4 * tid; j < 4 * tid + 4; j++) {
@@ -43,34 +43,34 @@ kernel void normalize_rope(device const B *x, device const B *weight,
     out[(row * heads + h) * d + j] = B(v);
   }
 }
-kernel void kv_append(device const B *prior, device const B *recent,
-                      device B *out, PARAM, GLOBAL) {
-  uint past = p[0], rows = p[1], total = past + rows;
-  if (i >= 2 * total * 256)
+// Keep the head stride independent of the visible history. This writes
+// only new rows and pairs contiguous source and destination channels.
+kernel void attention_append(device const B *k, device const B *v,
+                             device const B *qk, device const int *pos,
+                             device B *keys, device B *values,
+                             device B *index, device int *positions,
+                             PARAM, GLOBAL) {
+  uint row = i / 512, channel = i % 512;
+  if (row >= p[1])
     return;
-  uint h = i / (total * 256), row = (i / 256) % total, d = i % 256;
-  out[i] = row < past ? prior[(h * past + row) * 256 + d]
-                      : recent[((row - past) * 2 + h) * 256 + d];
-}
-kernel void index_append(device const B *old_keys, device const B *qk,
-                         device const int *old_pos, device const int *pos,
-                         device B *keys, device int *positions, PARAM, GLOBAL) {
-  uint past = p[0], total = past + p[1], row = i / 128, d = i % 128;
-  if (row >= total)
-    return;
-  keys[i] = row < past ? old_keys[i] : qk[(row - past) * 640 + 512 + d];
-  if (!d)
-    positions[row] = row < past ? old_pos[row] : pos[row - past];
+  uint dest = ((channel / 256) * p[2] + p[0] + row) * 256 + channel % 256;
+  keys[dest] = k[i];
+  values[dest] = v[i];
+  if (channel < 128)
+    index[(p[0] + row) * 128 + channel] =
+        qk[row * p[3] + p[3] - 128 + channel];
+  if (!channel)
+    positions[p[0] + row] = pos[row];
 }
 kernel void pool_index(device const B *keys, device const int *positions,
                        device B *pooled, device int *position, PARAM, GLOBAL) {
-  uint block = i / 128, j = i % 128;
+  uint block = p[1] + i / 128, j = i % 128;
   if (block >= p[0])
     return;
   float v = 0;
   for (uint r = 0; r < 4; r++)
     v += float(keys[(block * 4 + r) * 128 + j]);
-  pooled[i] = B(v * .25f);
+  pooled[block * 128 + j] = B(v * .25f);
   if (!j)
     position[block] = positions[4 * block];
 }
@@ -228,7 +228,7 @@ kernel void attention_partial(device const B *q, device const B *k,
     if (full > 512)
       key = t < winners * 4 ? selected[row * 512 + t / 4] * 4 + t % 4
                             : full * 4 + t % 4;
-    uint addr = ((h / 8) * total + key) * 256;
+    uint addr = ((h / 8) * (p[2] ? p[2] : total) + key) * 256;
     float dot = 0;
     for (uint j = 0; j < 8; j++)
       dot = fma(query[j], float(k[addr + j * 32 + lane]), dot);
@@ -438,11 +438,12 @@ kernel void attention_selected(device const B *query, device const B *keys,
        kv = g.x;
   uint end = p[0] + row + 1, complete = end / 4, kept = min(complete, 512u),
        total = p[0] + p[1];
+  uint stride = p[2] ? p[2] : total;
   uint visible = 4 * kept + end % 4;
   device const B *qbase =
       query + ((row * 2 + kv) * 8 + head) * 256 + half_dim * 128 + 2 * col;
-  device const B *kbase = keys + kv * total * 256 + half_dim * 128 + 2 * col;
-  device const B *vbase = values + kv * total * 256 + half_dim * 128 + 2 * col;
+  device const B *kbase = keys + kv * stride * 256 + half_dim * 128 + 2 * col;
+  device const B *vbase = values + kv * stride * 256 + half_dim * 128 + 2 * col;
   threadgroup float exchange[2][32][8];
   float largest = -INFINITY, denom = 0;
 #pragma clang loop unroll(full)

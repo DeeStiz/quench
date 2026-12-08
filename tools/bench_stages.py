@@ -27,13 +27,13 @@ CASES = [
 ]
 
 
-def compare(device, stage, expected, policy):
+def compare(_device, stage, expected, policy):
     if stage.outputs.keys() | stage.scalars.keys() != expected.keys():
         raise ValueError("different output layout")
     if any(expected[k] != v for k, v in stage.scalars.items()):
         raise ValueError("different scalar state")
     result = {}
-    for key, (handle, shape, dtype) in stage.outputs.items():
+    for key, (_, shape, dtype) in stage.outputs.items():
         target = expected[key]
         if (
             tuple(target.shape) != shape
@@ -44,7 +44,7 @@ def compare(device, stage, expected, policy):
         raw = np.asarray(
             target.view(mx.uint16) if dtype == "uint16" else target
         ).reshape(-1)
-        actual = device.view(handle, shape, dtype).reshape(-1)
+        actual = stage.view_output(key).reshape(-1)
         outside = unequal = 0
         peak = 0.0
         square = energy = 0.0
@@ -157,7 +157,7 @@ def run_cases(args, model, weights, report, case_dir):
             mx.eval(model.model.layers[index][name].parameters())
             device = Device(args.host, args.metallib)
             try:
-                stage = Stage(device, weights, index, name, inputs, offset)
+                stage = Stage(device, weights, index, name, inputs, offset, tune=args.tune_native)
                 router_logits = None
                 if name == "mlp":
                     router_logits = load_boundary(
@@ -258,6 +258,7 @@ def main():
         default=[name for _, name in CASES],
     )
     parser.add_argument("--trials", type=int, default=5)
+    parser.add_argument("--tune-native", action="store_true", default=None, help="try paired DeltaNet gates and fused routed SwiGLU")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("expected positive trial count")
@@ -281,6 +282,7 @@ def main():
         "metallib_sha256": digest(args.metallib),
         "reference_commit": identity["reference_commit"],
         "tolerances": policy,
+        "tune_native": args.tune_native,
         "cases": {},
     }
     case_dir = args.report.with_suffix(".cases")

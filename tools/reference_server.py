@@ -17,8 +17,13 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--activations", type=Path)
     group.add_argument("--stage-times", type=Path)
+    parser.add_argument("--layers", nargs="+", type=int, help="capture all four stages for these layers")
+    parser.add_argument("--all-profile-chunks", action="store_true",
+                        help="record synchronized stage times for every prefill chunk")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
+    if options.all_profile_chunks and not options.stage_times:
+        parser.error("--all-profile-chunks requires --stage-times")
     if options.args[:2] != ["--", "serve"]:
         parser.error("expected -- serve followed by oMLX server arguments")
     verify_wheel(options.wheel)
@@ -30,6 +35,8 @@ def main():
         install(
             options.activations or options.stage_times,
             timings=bool(options.stage_times),
+            layers=options.layers,
+            all_chunks=options.all_profile_chunks,
         )
     sys.argv[1:] = options.args[1:]
     serve()

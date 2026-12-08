@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <errno.h>
 #include <libproc.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,6 +83,31 @@ uint64_t stage_footprint(void) {
     return 0;
   return usage.ri_phys_footprint;
 }
+// Read directly into the final shared allocation, with bounded read sizes.
+int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
+  if (index >= buffers.count || size > buffers[index].length ||
+      offset > INT64_MAX || size > INT64_MAX - offset) {
+    errno = EINVAL;
+    return -1;
+  }
+  char *dst = buffers[index].contents;
+  while (size) {
+    size_t request = MIN(size, 8u * 1024u * 1024u);
+    ssize_t n = pread(fd, dst, request, (off_t)offset);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      if (!n)
+        errno = EIO;
+      return -1;
+    }
+    dst += n;
+    size -= (size_t)n;
+    offset += (uint64_t)n;
+  }
+  return 0;
+}
+
 uint64_t stage_bytes(void) { return gpu.currentAllocatedSize; }
 int stage_thermal(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 
@@ -217,6 +243,16 @@ double stage_run_range(uint32_t begin, uint32_t end) {
   return stage_run_mask(begin, end, NULL);
 }
 uint32_t stage_op_count(void) { return (uint32_t)ops.count; }
+void stage_truncate_ops(uint32_t count) {
+  if (count >= ops.count)
+    return;
+  NSRange tail = NSMakeRange(count, ops.count - count);
+  for (NSUInteger i = count; i < constants.count; ++i)
+    [residency removeAllocation:constants[i]];
+  [residency commit];
+  [ops removeObjectsInRange:tail];
+  [constants removeObjectsInRange:tail];
+}
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
 
 void stage_close(void) {
