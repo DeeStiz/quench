@@ -7,6 +7,11 @@ writes reference.json inside it; save the tools/native_generate.py report as
 report.json inside it or as DIR.json beside it. The runs must share the input
 IDs; chunk schedules may differ.
 
+A near-tie can make the runs pick different tokens, after which their histories
+differ. Run the candidate and the noise run with --force-ids set to the
+reference's generated IDs: each decode step is then fed the reference's token,
+every position stays comparable, and each run still records its own greedy pick.
+
 Summation order changes BF16 roundings, and one changed rounding spreads through
 the layers that follow, so per-value tolerances fail on long runs that are
 accurate. This check compares what matters instead, at every generated
@@ -64,10 +69,12 @@ def compare(reference, candidate):
     if ref["input_ids"] != cand["input_ids"]:
         raise ValueError("input IDs differ")
     a, b = ref["generated_ids"], cand["generated_ids"]
+    # Decode step k is fed the forced ID k-1 when present, else the run's own pick.
+    fed_a, fed_b = ref.get("forced_ids", a), cand.get("forced_ids", b)
     positions = []
     for k in range(min(len(a), len(b))):
-        # Position k's logits follow the prompt and generated IDs 0..k-1.
-        if a[:k] != b[:k]:
+        # Position k's logits follow the prompt and the IDs fed before it.
+        if fed_a[:k] != fed_b[:k]:
             break
         with np.load(reference / f"step-{position_step(ref, k)}.npz") as x, \
                 np.load(candidate / f"step-{position_step(cand, k)}.npz") as y:

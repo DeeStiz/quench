@@ -17,7 +17,7 @@ def bf16(values):
     return (np.asarray(values, np.float32).view(np.uint32) >> 16).astype(np.uint16)
 
 
-def write_run(folder, logits, layers, ids, chunk=CHUNK):
+def write_run(folder, logits, layers, ids, chunk=CHUNK, forced=None):
     """One run: a two-step prompt, then one-row steps for generated IDs 1..TOKENS-1."""
     folder.mkdir()
     prefill = -(-len(PROMPT) // chunk)
@@ -28,6 +28,8 @@ def write_run(folder, logits, layers, ids, chunk=CHUNK):
         fields["logits"] = bf16(logits[position][None])
         np.savez(folder / f"step-{prefill - 1 + position}.npz", **fields)
     report = dict(input_ids=PROMPT, chunk=chunk, generated_ids=ids)
+    if forced:
+        report["forced_ids"] = forced
     (folder / "report.json").write_text(json.dumps(report))
 
 
@@ -48,8 +50,8 @@ class CheckAccuracyTest(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def judge(self, logits, layers, ids=None):
-        write_run(self.root / "cand", logits, layers, ids or self.ids)
+    def judge(self, logits, layers, ids=None, forced=None):
+        write_run(self.root / "cand", logits, layers, ids or self.ids, forced=forced)
         result = check_accuracy.compare(self.root / "ref", self.root / "cand")
         noise = check_accuracy.compare(self.root / "ref", self.root / "noise")
         return result, check_accuracy.judge(result, noise, 2.0)
@@ -79,6 +81,15 @@ class CheckAccuracyTest(unittest.TestCase):
         result, failures = self.judge(logits, self.layers, ids=[7, 7, 9, 7, 7])
         self.assertEqual(result["first_divergence"], 2)
         self.assertEqual(result["positions"], 3)  # positions after a divergence are not comparable
+        self.assertTrue(any("greedy token differs" in f for f in failures))
+
+    def test_forced_history_keeps_later_positions(self):
+        logits = self.logits.copy()
+        logits[2, 9] = logits[2, 7] + 1
+        result, failures = self.judge(logits, self.layers, ids=[7, 7, 9, 7, 7], forced=self.ids[:-1])
+        self.assertEqual(result["first_divergence"], 2)
+        self.assertEqual(result["positions"], TOKENS)  # fed the reference's IDs throughout
+        self.assertEqual([f["position"] for f in result["greedy_flips"]], [2])
         self.assertTrue(any("greedy token differs" in f for f in failures))
 
     def test_disagreement_on_a_near_tie_passes(self):
