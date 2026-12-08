@@ -1,6 +1,6 @@
-# Short-context attention replay
+# Attention replay
 
-For short dense attention, Quench retains the layer's Metal operations and refreshes the append, attention and completed index-block positions before replay. This applies only to one-row decode or verification with up to four rows and dense-attention positions through 2,051. Other paths use ordinary encoding. Saved parameter buffers are updated only between completed submissions. Operations eligible for replay must have exactly the expected append, index-update and dense-attention position parameters and must not use temporary CPU uploads.
+For short-row attention, Quench retains the layer's Metal operations and refreshes the append, selection, mask, attention and completed index-block positions before replay. This applies only to one-row decode or verification with up to four rows and context lengths through 8,192 tokens. Other paths use ordinary encoding. Saved parameter buffers are updated only between completed submissions. Operations eligible for replay must have exactly the expected position-dependent operations for its attention layout and must not use temporary CPU uploads.
 
 On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint, three fresh-process alternating 64-token pairs against pinned oMLX `9f86abb` produced these median decode rates (tokens/s):
 
@@ -20,3 +20,7 @@ With a 4,096-token cache allocated, two warm control/candidate pairs were 99.21/
 For a 1,000-token prompt and 256 output tokens with a 4,096-token cache, alternating control/candidate pairs were 131.70/145.71 and 130.95/143.35 tokens/s. IDs, acceptance counts and completed index-bank hashes matched. A separate no-index-bank comparison matched IDs and acceptance, and a 2,050-output-token generation matched all IDs, acceptance counts and index-bank hashes across both the 1,024-token kernel switch and sparse-attention transition.
 
 A separate two-pair comparison of that 1,000-token prompt against pinned oMLX returned identical 256-token outputs in all four configurations. Quench MTP decoded at 146.50 and 146.08 tokens/s; oMLX MTP decoded at 190.96 and 276.93 tokens/s. The reference varied substantially between these two runs, and both runs remained faster than Quench.
+
+For a 2,050-token prompt and 256 outputs with a 4,096-token cache, alternating control/candidate pairs were 121.80/135.64 and 120.88/134.26 tokens/s. Generated IDs, acceptance and all completed index-bank hashes matched. Additional 64-token sparse-context comparisons matched IDs, acceptance and index banks at depths 1–3. Sparse masks are allocated and dispatched at a padded width while their logical width stays exact; positions beyond 8,192 use the existing encoding path.
+
+In two separate fresh-process comparisons of the 2,050-token prompt against pinned oMLX, all four configurations returned the same 64 output IDs. Quench MTP decoded at 117.25 and 121.61 tokens/s; oMLX MTP decoded at 169.63 and 199.71. The reference varied between runs and was faster in both.
