@@ -95,6 +95,17 @@ On December 8, 2026, prewarmed runs were compared with `--no-prewarm` in alterna
 
 Prewarming saved 17 MTP variants in about 28 ms and 2 decode variants in 8 ms, moving that time from decoding into setup; first-ID time was unchanged. Graph preparation per token fell from 0.13–0.17 ms to about 0.015 ms. All runs emitted the expected IDs with nominal thermal state and no swap-outs. The memory-pressure guard rejected both arms of the first coding MTP pair three times each, while other applications held about 10 GB of compressed memory, so that pair is excluded. These rates are higher than the earlier tables for the same configurations from the same day, so compare only within a table.
 
+Prewarming also compiles the pipeline of every kernel in the signature table and commits one tiny submission that uses the residency set. Before this, the first submission of a request waited 340–375 ms between commit and GPU start while the mapped checkpoint became resident; an empty submission did not trigger that wait, but a single small dispatch did. Pipeline compilation itself was cheap (all 63 in a few milliseconds, with the system shader cache warm). On December 8, 2026, alternating fresh-process pairs with `--no-prewarm` as the control (same configuration as above, medians) measured:
+
+| Prompt | Decode | First ID | `--no-prewarm` | Pairs won | First chunk | Prewarm |
+| --- | --- | --- | --- | --- | --- | --- |
+| Coding | MTP | 0.178 s | 0.558 s | 2 of 2 | 43 / 423 ms | 0.58 s |
+| Coding | Plain | 0.167 s | 0.546 s | 3 of 3 | 41 / 413 ms | 0.36 s |
+| Reasoning | MTP | 0.246 s | 0.637 s | 3 of 3 | 43 / 436 ms | 0.44 s |
+| Reasoning | Plain | 0.236 s | 0.612 s | 3 of 3 | 41 / 413 ms | 0.37 s |
+
+The residency wait moves into setup, which a server pays once per model load. All 22 runs emitted the expected IDs, with nominal thermal state and no swap-outs. The memory-pressure guard rejected both arms of the first coding MTP pair, so that pair is excluded.
+
 ### Batched verification
 
 With `--experimental-batch-verify`, step 2 of each block becomes one submission. `qd_build_verify_rows` builds the trunk graph for the pending token and all guesses (2 to 4 rows; 1,292–1,315 ops). It follows `NativeTarget.verify`: per-row affine kernels (`affine_vector_three`/`_four` or `affine_vector` over rows), fused experts for every row, the checkpointing convolution and scan kernels that keep each row's recurrent state, a copy of each row's PLE convolution input, and one argmax per row into `vocab.row_token.<r>`. Before a block with guesses the loop copies the PLE convolution window (147 KB) to the host. On a rejected guess, `qd_build_restore` (62 ops) keeps the accepted prefix: it restores that window, replays the kept rows into it, and selects the kept row's recurrent state and residual. The bank flips once per block, and the PLE history is recomputed from the kept tokens. The stats report `experimental_batch` and one target call per block, as in Python.
@@ -142,7 +153,7 @@ On December 8, 2026, three alternating fresh-process pairs per configuration (64
 | Reasoning | MTP | 0.586 s | 0.728 s | 3 of 3 | 37.8 / 53.5 ms |
 | Reasoning | Plain | 0.575 s | 0.692 s | 3 of 3 | 36.9 / 51.8 ms |
 
-All 24 runs emitted the expected IDs, with nominal thermal state and no swap-outs; decode rates did not change beyond run-to-run spread. An 8-row chunk now costs little more than its GPU time (about 35 ms). The first chunk still takes about 350–385 ms, mostly Metal pipeline compilation on first use, which prewarming does not cover yet. A 1,015-ID coding prompt (128 chunks) gave identical IDs and MTP stats with either prefill, at depth 3 with either verifier and without MTP; the first ID came after 5.7–6.0 s in C and 7.3–7.5 s in Python. Prompts that long would need larger chunks, which this graph does not build.
+All 24 runs emitted the expected IDs, with nominal thermal state and no swap-outs; decode rates did not change beyond run-to-run spread. An 8-row chunk now costs little more than its GPU time (about 35 ms). The first chunk still took about 350–385 ms; that turned out to be the wait for the mapped checkpoint to become resident, which prewarming now takes at setup (above). A 1,015-ID coding prompt (128 chunks) gave identical IDs and MTP stats with either prefill, at depth 3 with either verifier and without MTP; the first ID came after 5.7–6.0 s in C and 7.3–7.5 s in Python. Prompts that long would need larger chunks, which this graph does not build.
 
 On December 8, 2026, the Python runner spent about 15–20 ms building each 8-row chunk's graph of about 1,700 ops, plus about 38 ms in the submission, 35 ms of it on the GPU. The first chunk's submission took about 320 ms because Metal pipelines are compiled on first use. Of the 0.55 s to the first ID on the 32-ID coding prompt, about 290 ms was pipeline compilation and about 80 ms graph building in Python.
 

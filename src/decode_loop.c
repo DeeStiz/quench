@@ -34,6 +34,8 @@ int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
 int stage_commit_slot(uint32_t slot);
 double stage_wait_slot(uint32_t slot);
 int stage_profiling(void);
+int stage_compile_pipelines(const char *const *kernels, uint32_t count);
+double stage_warm_residency(void);
 int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
                        const uint32_t *sizes, const uint64_t *targets,
                        uint32_t count, void *dst);
@@ -712,6 +714,17 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   if (depth > MAX_DEPTH || (depth && (!vocab_limit || vocab_limit > VOCAB)))
     return fail(d, "unsupported draft depth or vocabulary");
   qd_model *m = d->model;
+  // Every kernel the C graphs can use, prefill included, so no request
+  // compiles a pipeline.
+  const char *kernels[128];
+  uint32_t kinds = 0;
+  for (const qd_signature *s; kinds < 128 && (s = qd_signature_at(kinds));)
+    kernels[kinds++] = s->name;
+  if (stage_compile_pipelines(kernels, kinds))
+    return fail(d, "cannot compile the graph pipelines");
+  // The first submission waits while the mapped model becomes resident.
+  if (stage_warm_residency() < 0)
+    return fail(d, "cannot make the model resident");
   const uint32_t zero = 0;
   uint32_t count, starts[SEGMENTS], segments;
   // Graph structure depends on the bank, the row count and whether the rows

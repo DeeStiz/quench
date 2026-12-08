@@ -292,6 +292,114 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
   }
 }
 
+static double uptime(void);
+
+// Commit an empty submission that uses the residency set and wait for it.
+// The first submission after buffers are mapped waits while they become
+// resident (hundreds of milliseconds for the mapped checkpoint); doing it at
+// setup keeps that wait out of the first request. Returns the seconds taken,
+// or -1.
+double stage_warm_residency(void) {
+  if (slotPending[0])
+    return -1;
+  @autoreleasepool {
+    [residency commit];
+    double start = uptime();
+    [allocator reset];
+    [command beginCommandBufferWithAllocator:allocator];
+    [command useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
+    // One small real dispatch: clear_counts over a scratch buffer.
+    id<MTLComputePipelineState> p = pipelines[@"clear_counts"];
+    id<MTLBuffer> scratch = [gpu newBufferWithLength:4096
+                                             options:MTLResourceStorageModeShared];
+    MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
+    td.maxBufferBindCount = 16;
+    id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:td error:nil];
+    if (enc && p && scratch && table) {
+      [residency addAllocation:scratch];
+      [residency commit];
+      [table setAddress:scratch.gpuAddress atIndex:0];
+      [table setAddress:scratch.gpuAddress atIndex:15];
+      [enc setComputePipelineState:p];
+      [enc setArgumentTable:table];
+      [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    if (enc)
+      [enc endEncoding];
+    [command endCommandBuffer];
+    if (!enc)
+      return -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    __block NSError *failure = nil;
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+      failure = feedback.error;
+      dispatch_semaphore_signal(done);
+    }];
+    [queue commit:&command count:1 options:opts];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    if (scratch) {
+      [residency removeAllocation:scratch];
+      [residency commit];
+    }
+    if (failure) {
+      fprintf(stderr, "%s\n", failure.description.UTF8String);
+      return -1;
+    }
+    return uptime() - start;
+  }
+}
+
+// Compile the named compute pipelines that are not compiled yet, several at
+// a time, so a later stage_op does not compile on first use. Returns -1 if
+// any fails.
+int stage_compile_pipelines(const char *const *kernels, uint32_t count) {
+  @autoreleasepool {
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    for (uint32_t i = 0; i < count; ++i) {
+      NSString *name = @(kernels[i]);
+      if (!pipelines[name] && ![names containsObject:name])
+        [names addObject:name];
+    }
+    NSUInteger n = names.count;
+    NSMutableArray *compiled = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; ++i)
+      [compiled addObject:[NSNull null]];
+    id<MTL4Compiler> shared = compiler;
+    id<MTLLibrary> source = library;
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(size_t i) {
+                     MTL4LibraryFunctionDescriptor *fn =
+                         [MTL4LibraryFunctionDescriptor new];
+                     fn.library = source;
+                     fn.name = names[i];
+                     MTL4ComputePipelineDescriptor *desc =
+                         [MTL4ComputePipelineDescriptor new];
+                     desc.computeFunctionDescriptor = fn;
+                     NSError *error = nil;
+                     id<MTLComputePipelineState> p =
+                         [shared newComputePipelineStateWithDescriptor:desc
+                                                   compilerTaskOptions:nil
+                                                                 error:&error];
+                     @synchronized(compiled) {
+                       compiled[i] = p ? (id)p : (id)[NSNull null];
+                     }
+                   });
+    int status = 0;
+    for (NSUInteger i = 0; i < n; ++i) {
+      if (compiled[i] == [NSNull null]) {
+        fprintf(stderr, "%s: pipeline compilation failed\n", names[i].UTF8String);
+        status = -1;
+        continue;
+      }
+      pipelines[names[i]] = compiled[i];
+    }
+    return status;
+  }
+}
+
 int stage_op(const char *kernel, const uint32_t *ids, uint32_t count,
              const uint32_t *params, uint32_t gx, uint32_t gy, uint32_t gz,
              uint32_t width) {
