@@ -12,6 +12,25 @@ from native_forward import ForwardDevice
 
 
 class BindingTest(unittest.TestCase):
+    def test_checkpoint_view_cache_rechecks_extent_metadata(self):
+        from unittest.mock import patch
+        import native_forward
+
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "weights"
+            path.write_bytes(bytes(range(128)))
+            mapping = np.memmap(path, dtype=np.uint8, mode="r")
+            d.bind_extents(Path(tmp), {"weights": {"shard": path.name, "offset": 0, "bytes": 128}})
+            with patch("native_forward.file_extent", wraps=native_forward.file_extent) as extent:
+                original = d.upload(mapping)
+                self.assertEqual(d.upload(mapping), original)
+                self.assertEqual(extent.call_count, 1)
+                mapping.offset = 16
+                d.upload(mapping)
+                self.assertEqual(extent.call_count, 2)
+
     def test_saved_operation_reuses_bindings_and_keeps_parameters_distinct(self):
         d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
         self.addCleanup(d.close)

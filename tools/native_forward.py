@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import weakref
 
 import numpy as np
 
@@ -30,6 +31,7 @@ class ForwardDevice(Device):
         self.reuse_decode_layers = True
         self.resident = {}
         self.extents = {}
+        self.view_handles = {}
         self.byte_aligned = set()
         self.address_remainders = {}
         self.affine_handles = set()
@@ -175,9 +177,29 @@ class ForwardDevice(Device):
 
     def upload(self, array, reserve=0):
         if isinstance(array, np.memmap) and array.flags.c_contiguous and reserve <= array.nbytes:
+            # Tensor views recur across decode steps. Weak references avoid
+            # keeping transient slices and their file mappings alive.
+            cached = self.view_handles.get(id(array))
+            if cached is not None:
+                ref, root_ref, pointer, size, offset, root_offset, filename, handle = cached
+                root = root_ref()
+                if (ref() is array and root is not None and array.ctypes.data == pointer
+                        and array.nbytes == size and array.offset == offset
+                        and root.offset == root_offset and str(root.filename) == filename):
+                    return handle
             key = file_extent(array)
             if key in self.extents:
-                return self.extents[key]
+                handle = self.extents[key]
+                root = array
+                while isinstance(root.base, np.memmap):
+                    root = root.base
+                if len(self.view_handles) >= 4096:
+                    self.view_handles.clear()
+                self.view_handles[id(array)] = (
+                    weakref.ref(array), weakref.ref(root), array.ctypes.data, array.nbytes,
+                    array.offset, root.offset, str(root.filename), handle,
+                )
+                return handle
             path, start, size = key
             origin = array.offset
             parent = self.origins.get((path, origin))
