@@ -64,6 +64,40 @@ class BindingTest(unittest.TestCase):
         self.assertEqual(len(d.saved_operations), 2)
         d.flush()
 
+    def test_saved_parameter_update_is_visible_to_replay(self):
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        source = d.upload(np.array([1, 2, 3, 4], dtype=np.uint16))
+        target = d.upload(np.zeros(4, dtype=np.uint16))
+        d.op("forward_copy_bf16", [source, target], [2], (1, 1, 1), 128)
+        saved = d.api.stage_save_range(0, 1)
+        self.assertGreaterEqual(saved, 0)
+        d.flush()
+        np.testing.assert_array_equal(d.read(target, (4,), np.uint16), [1, 2, 0, 0])
+        self.assertEqual(d.api.stage_patch_saved_u32(saved, 0, 0, 4), 0)
+        self.assertNotEqual(d.api.stage_patch_saved_u32(saved, 1, 0, 4), 0)
+        self.assertNotEqual(d.api.stage_patch_saved_u32(saved, 0, 8, 4), 0)
+        self.assertEqual(d.api.stage_replay_saved(saved), 0)
+        d.graph.append(("forward_copy_bf16", (source, target)))
+        d.flush()
+        np.testing.assert_array_equal(d.read(target, (4,), np.uint16), [1, 2, 3, 4])
+
+    def test_sparse_mask_padded_dispatch_preserves_logical_rows(self):
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        rows, past = 3, 2050
+        width = (past + rows + 3) // 4
+        padded = ((width + 31) // 32) * 32
+        picks = d.upload(np.tile(np.arange(512, dtype=np.uint32), rows))
+        original = d.alloc(rows * width)
+        extended = d.alloc(rows * padded)
+        d.flat("attention_mask_blocks", [picks, original], rows * width, width, rows, past)
+        d.op("attention_mask_blocks", [picks, extended], [width, rows, past],
+             ((rows * padded + 127) // 128, 1, 1), 128)
+        d.flush()
+        np.testing.assert_array_equal(d.read(original, (rows, width), np.uint8),
+                                      d.read(extended, (rows, width), np.uint8))
+
     def test_unaligned_uint32_and_bf16_in_affine_projection(self):
         d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
         self.addCleanup(d.close)

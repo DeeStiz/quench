@@ -16,7 +16,7 @@ import numpy as np
 
 from bench_loader import mapped_spans
 from checkpoint_weights import file_extent
-from native_stages import AttentionCache, Device, Stage, tiles
+from native_stages import AttentionCache, Device, Stage, masked_attention_partitions, tiles
 
 
 class ForwardDevice(Device):
@@ -25,6 +25,7 @@ class ForwardDevice(Device):
     def __init__(self, host, lib, barriers="hazards"):
         self.gpu_seconds = 0.0
         self.saved_layers = {}
+        self.saved_attention = {}
         self.saved_operations = {}
         self.verify_state_buffers = {}
         self.cache_operations = False
@@ -46,6 +47,8 @@ class ForwardDevice(Device):
         self.cpu_arena = defaultdict(list)
         self.cpu_cursor = defaultdict(int)
         super().__init__(host, lib, barriers)
+        self.api.stage_patch_saved_u32.argtypes = [ct.c_uint32] * 4
+        self.api.stage_patch_saved_u32.restype = ct.c_int
         self.fuse_decode_experts = True
 
     def bind_backbone(self, checkpoint, inspector):
@@ -340,6 +343,85 @@ class NativeForward:
         # Verification checkpoints depend on the row count and capture mode.
         rows = len(token_ids)
         verify = getattr(d, "verify_rows", False)
+        # Attention has stable graphs for index updates and
+        # non-updates. Patch their positions only after the prior submission
+        # has completed; keep their constants separate from immutable replays.
+        if (d.reuse_decode_layers and attention_cache is not None and
+                prefix.startswith(self.model + ".layers.") and
+                positions is not None and start + rows <= 8192 and rows <= 4 and
+                (rows == 1 or verify) and d.cursor is not None and not d.cursor):
+            updates_index = attention_cache.bank is not None and start // 4 != (start + rows) // 4
+            total = start + rows
+            if total < 1024:
+                attention_layout = (0,)
+            elif total == 1024:
+                attention_layout = (1,)
+            elif total <= 2051:
+                attention_layout = (2,)
+            else:
+                width = ((total // 4 + 31) // 32) * 32
+                partitions = masked_attention_partitions(rows, total)
+                mask_padded = ((((total + 3) // 4) + 31) // 32) * 32
+                attention_layout = (3, width, partitions, mask_padded)
+            key = (prefix, streams, write, id(attention_cache), positions, destinations,
+                   d.fuse_decode_experts, rows, verify, getattr(d, "capture_verify_states", False),
+                   updates_index, attention_layout)
+            saved = d.saved_attention.get(key)
+            if saved is not None:
+                index, ops, after, outputs, patch = saved
+                values = {"start": start, "first": start // 4, "end": (start + rows) // 4,
+                          "mask_width": (start + rows + 3) // 4}
+                for op, slot, value in patch:
+                    if d.api.stage_patch_saved_u32(index, op, slot, values[value]):
+                        raise RuntimeError("failed to update cached attention position")
+                if d.api.stage_replay_saved(index):
+                    raise RuntimeError("failed to replay cached attention layer")
+                d.graph.extend(ops)
+                d.cursor.update(after)
+                return outputs
+            before = dict(d.cpu_cursor)
+            begin = len(d.graph)
+            old_cache = d.cache_operations
+            d.cache_operations = False
+            try:
+                outputs = self._encode_layer(prefix, streams, token_ids, start,
+                                             attention_cache=attention_cache, write=write,
+                                             positions=positions, destinations=destinations)
+            finally:
+                d.cache_operations = old_cache
+            ops = tuple(d.graph[begin:])
+            patch = []
+            dynamic = []
+            for i, (name, buffers) in enumerate(ops):
+                if name in ("attention_append", "attention_dense_vector", "attention_masked_partition",
+                            "attention_partial", "select_blocks"):
+                    patch.append((i, 0, "start"))
+                    dynamic.append(name)
+                elif name == "attention_mask_blocks":
+                    patch.extend(((i, 0, "mask_width"), (i, 2, "start")))
+                    dynamic.append(name)
+                elif name == "pool_index" and attention_cache.bank is not None:
+                    patch.extend(((i, 0, "end"), (i, 1, "first")))
+                    dynamic.append(name)
+                elif name == "normalize_rope" and attention_cache.bank is not None and buffers[-1] == attention_cache.bank:
+                    patch.append((i, 4, "first"))
+                    dynamic.append("normalize_index_bank")
+            prefix_ops = (("attention_append", "pool_index", "normalize_index_bank")
+                          if updates_index else ("attention_append",))
+            if attention_layout[0] == 0:
+                expected = (*prefix_ops, "attention_dense_vector")
+            elif attention_layout[0] < 3:
+                expected = (*prefix_ops, "attention_masked_partition")
+            elif attention_layout[2] == 0:
+                expected = (*prefix_ops, "select_blocks", "attention_partial")
+            else:
+                expected = (*prefix_ops, "select_blocks", "attention_mask_blocks", "attention_masked_partition")
+            if (before == d.cpu_cursor and tuple(dynamic) == expected and len(d.saved_attention) < 256):
+                index = d.api.stage_save_range(begin, len(d.graph))
+                if index < 0:
+                    raise RuntimeError("failed to retain attention layer")
+                d.saved_attention[key] = (index, ops, dict(d.cursor), outputs, patch)
+            return outputs
         if (d.reuse_decode_layers and recurrent is not None and
                 (rows == 1 or (verify and rows <= 4))
                 and d.cursor is not None and not d.cursor):

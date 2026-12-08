@@ -1055,8 +1055,10 @@ class Stage:
             )
         elif masked:
             width = (total + 3) // 4
-            mask = d.alloc(r * width)
-            d.flat("attention_mask_blocks", [picks, mask], r * width, width, r, past)
+            padded_width = tiles(width) * 32
+            mask = d.alloc(r * padded_width)
+            d.op("attention_mask_blocks", [picks, mask], [width, r, past],
+                 ((r * padded_width + 127) // 128, 1, 1), 128)
             d.op("attention_masked_partition", [q, cache.k, cache.v, mask, partial],
                  [past, r, cache.capacity, splits], (16, r, splits))
         elif r >= 32:

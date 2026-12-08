@@ -345,6 +345,14 @@ int stage_save_range(uint32_t begin, uint32_t end) {
   [retainedConstants addObjectsFromArray:params];
   return (int)savedOps.count - 1;
 }
+// Call only after the previous submission has completed and only for
+// privately saved graphs whose constants are not shared with immutable replays.
+int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot, uint32_t value) {
+  if (index >= savedConstants.count || op >= savedConstants[index].count || slot >= 8) return -1;
+  id<MTLBuffer> data = savedConstants[index][op];
+  ((uint32_t *)data.contents)[slot] = value;
+  return 0;
+}
 int stage_replay_saved(uint32_t index) {
   if (index >= savedOps.count) return -1;
   [ops addObjectsFromArray:savedOps[index]];
