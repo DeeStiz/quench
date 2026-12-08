@@ -181,7 +181,7 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 ## Entry point
 
-`build/quench-generate` serves one greedy request from token IDs with no Python in the process. `src/engine.c` reads the layer kinds and PLE configuration from `config.json` and binds the backbone (and, with `--mtp`, the MTP head) with `qd_weights_bind`. It makes the aligned shared down copies, creates a model that owns its state, and reads the PLE n-gram tables as `NGramRows` does: hash constants from the checkpoint, then three file pieces per table partition, with the shard files held open for the decoder's row reads. After prewarming, `qd_engine_generate` splits the prompt as `prompt_chunks` does, prefills in C, and decodes the rest with `qd_decoder_run` or `qd_decoder_speculate`. The capacity is the prompt plus the output minus one, as in `native_generate.py`; requests past position 1,022 are refused rather than handed to Python. An engine serves one request, because its state is zeroed only when created.
+`build/quench-generate` serves one greedy request from token IDs with no Python in the process. `src/engine.c` reads the layer kinds and PLE configuration from `config.json` and binds the backbone (and, with `--mtp`, the MTP head) with `qd_weights_bind`. It makes the aligned shared down copies, creates a model that owns its state, and reads the PLE n-gram tables as `NGramRows` does: hash constants from the checkpoint, then three file pieces per table partition, with the shard files held open for the decoder's row reads. After prewarming, `qd_engine_generate` splits the prompt as `prompt_chunks` does, prefills in C, and decodes the rest with `qd_decoder_run` or `qd_decoder_speculate`. The capacity is the prompt plus the output minus one, as in `native_generate.py`; requests past position 1,022 are refused rather than handed to Python. An engine serves any number of requests within its capacity. Before each request after the first, `qd_model_reset_state` zeroes every buffer the model created, and the draft head's cache offset returns to zero. The saved graph variants are kept, and a failed request ends the engine. The binary serves one request; `tests/native_engine_reset_test.py` drives the library.
 
 ```sh
 make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
@@ -202,6 +202,10 @@ Four alternating fresh-process pairs per prompt (depth 2, batched verification, 
 | Reasoning | Python | 1.36 s | 0.527 s | 0.253 s | 189.1 tok/s | 0.699 GiB |
 
 Process wall time runs from spawn to exit; Python's includes the interpreter, imports and decoding the text. Setup covers binding and prewarming, which was 0.37–0.41 s on both. The binary saves about 0.15 s per process and 30 MB of footprint, and leaves first-ID latency and decode speed unchanged, as expected for the same C loops. One C run, the first measured of the series, decoded at 169.0 tok/s; the other seven C runs measured 181.3–190.6. The first run of a newly built binary prewarmed in 1.7 s, against 0.39 s later, while its pipelines compiled.
+
+### Several requests per engine
+
+`tests/native_engine_reset_test.py` opens one engine per configuration and serves the coding, reasoning and 32-ID test prompts, a request past position 1,022 (refused, leaving the engine usable), and the coding prompt again. It then runs `build/quench-generate` in a fresh process for each request. On December 8, 2026, all 12 requests over three configurations (depth 2 with batched verification and the 32,768-ID draft vocabulary, plain decoding, depth 3 single-row) gave the same IDs and MTP stats as their fresh processes. Resets took 0.6–16.4 ms; the largest was for the first reset with batched verification, which also zeroes the 258 MB of verification snapshots. With the engine warm, the repeated coding request reached its first ID in 0.153 s at depth 2 and 0.201 s without MTP, against 0.179 s and 0.233 s for the engine's first request. Prompts with new chunk shapes still encode their graph variants on first use.
 
 ## Checks
 
@@ -258,6 +262,6 @@ The execution check reads back the IDs, logits and final persistent state, not e
 ## Owed by step 4
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
-- An engine serves one request. A second needs its state zeroed (or the decoder reset); prompts past position 1,022, text decoding and sampling remain with the Python runner.
+- Prompts past position 1,022, text decoding and sampling remain with the Python runner.
 - After a batched block that rolled back, Python's `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
 - Each block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.

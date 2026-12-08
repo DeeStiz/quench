@@ -230,6 +230,9 @@ int qd_check_ops(qd_model *m, const qd_op *ops, uint32_t count);
 // head's inputs and cache, and with batch the verification snapshots), each
 // zero-filled at the size the graph reads. Without it a missing role fails.
 void qd_model_own_state(qd_model *m, int batch);
+// Zero every buffer qd_prepare created, as when it created them. The device
+// must be idle.
+int qd_model_reset_state(qd_model *m);
 // qd_bind for a weight whose address is remainder modulo 16.
 int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
                    uint64_t size, uint32_t remainder);

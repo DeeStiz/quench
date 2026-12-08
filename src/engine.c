@@ -28,7 +28,7 @@ struct qd_engine {
   qd_ple_tables ple;
   qd_model *model;
   qd_decoder *decoder;
-  int opened, used;
+  int opened, used, failed;
   double bind_s, prewarm_s;
   uint32_t prewarm_variants;
   char error[512];
@@ -344,9 +344,8 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->prewarm_variants = e->prewarm_variants;
-  if (e->used)
-    return fail(e->error, sizeof e->error, "the engine serves one request");
-  e->used = 1;
+  if (e->failed)
+    return fail(e->error, sizeof e->error, "an earlier request failed");
   if (!count || !tokens || count + tokens - 1 > LIMIT ||
       count + tokens - 1 > o->capacity)
     return fail(e->error, sizeof e->error,
@@ -364,6 +363,19 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
     chunks[n++] = 1;
   r->chunks = n;
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
+  // Later requests start from zeroed state, as the first did, and an empty
+  // draft-head cache.
+  e->failed = 1; // until the request completes
+  if (e->used) {
+    double reset = now();
+    if (qd_model_reset_state(e->model))
+      return model_error(e, "reset");
+    if (o->depth &&
+        qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
+      return decoder_error(e, "MTP");
+    r->reset_s = now() - reset;
+  }
+  e->used = 1;
   double seconds[MAX_CHUNKS];
   uint16_t hidden[8192];
   double start = now();
@@ -397,6 +409,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   r->decode_gpu_s = qd_decoder_gpu_seconds(d) - gpu;
   r->overlapped = qd_decoder_overlapped(d) - overlapped;
   r->variants = qd_decoder_variants(d);
+  e->failed = 0;
   return 0;
 }
 
