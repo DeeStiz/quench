@@ -138,7 +138,7 @@ All 20 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 - Projections use `affine_short_batch`, or `affine_short_nax` for 6 to 8 rows of the delta qkv, z and out projections, attention and the shared expert. As in Python, the delta a and b projections never take `affine_short_nax`, and the one-column shared-expert gate uses `affine_vector`.
 - Experts are grouped, not fused: `route`, `expert_offsets` and `pack_tokens` sort the rows by expert into 32-row tiles, `affine_vector` in grouped mode runs the routed GLU, and `moe_scatter` combines it with the shared expert. With 8 rows the shared down projection uses `affine_staged_q8` and `sum_partitions`, which read the aligned copy bound as `<name>@aligned` when the file-backed tensor starts on an odd byte.
-- Attention uses `attention_dense_vector` for up to 4 rows below 1,024 keys and the masked partition plan from 1,024. For 5 to 8 rows it uses `attention_bf16_probs` and `_value` while the chunk ends below 128 tokens, and `attention_short_split` and its gate from 128 on.
+- Attention uses `attention_dense_vector` for up to 4 rows below 1,024 keys and the masked partition plan from 1,024. For 5 to 8 rows it uses `attention_bf16_probs` and `_value` while the chunk ends below 128 tokens (scores are summed in the order of MLX's wide GEMV: 32 lanes, or 16 from six rows above 64 keys), and `attention_short_split` and its gate from 128 on.
 
 The PLE buffer must hold the chunk's rows: `ple.packed` holds `size / 1280` rows.
 
