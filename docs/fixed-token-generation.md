@@ -105,7 +105,7 @@ Across five fresh native A/B pairs on each prompt, median throughput increased f
 
 Use `--unfused-experts` with the same fixed-token request to reproduce the control. Run `"$PY" tests/moe_one_test.py "$MODEL"` after building to compare both paths with real checkpoint weights and explicitly selected first and last experts.
 
-A separate batched MTP verifier prototype reproduced the 16-token sequences on both prompts by preserving per-row affine arithmetic. Replaying rejected prefixes reduced throughput from 46.33 to 20.94 tokens/s for Coffee and from 45.15 to 24.53 for Japan. The single-row verifier remains the default.
+The opt-in batched MTP verifier can restore accepted recurrent prefixes without replaying them. Matched measurements, coverage and the remaining token-parity limitation are in [experimental batched verification](experimental-verifier.md). The single-row verifier remains the default.
 
 The next host-side target is encoding the remaining per-token Metal operations. A separate requesting-thread profile of 27 warmed Japan trunk calls counted 357 operation encodes and 460 checkpoint byte-range lookups per call. Command encoding was the largest named function by exclusive thread CPU time. Cache more immutable argument tables and their synchronization plans, then repeat the matched comparison. The fused control also measured about 9.7 ms of GPU work per post-first token. Reaching oMLX's roughly 9 ms total on Japan will require further GPU savings as well.
 

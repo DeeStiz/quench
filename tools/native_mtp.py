@@ -129,13 +129,24 @@ class NativeTarget:
 
     def verify(self, ids):
         rows = len(ids)
-        mixed = self.engine.forward(ids, self.vocabulary.embed(ids))
+        self.engine.d.verify_rows = rows <= 4
+        self.engine.d.capture_verify_states = 1 < rows <= 4
+        try:
+            mixed = self.engine.forward(ids, self.vocabulary.embed(ids))
+        finally:
+            self.engine.d.verify_rows = False
+            self.engine.d.capture_verify_states = False
         residuals = self.engine.d.read(self.engine.last_residual, (rows, 8192), np.uint16)
+        if rows > 1:
+            return list(zip(self.vocabulary.greedy_rows(mixed, rows), residuals, strict=True))
         predictions = []
         for row in range(rows):
             logits = self.vocabulary.project(mixed, rows, row=row)
             predictions.append((self.vocabulary.greedy(logits), residuals[row]))
         return predictions
+
+    def restore_prefix(self, checkpoint, ids, count):
+        self.engine.restore_prefix(checkpoint, ids, count)
 
 
 def speculative_greedy(target, head, first_token, first_hidden, max_tokens, depth=3,
@@ -171,13 +182,17 @@ def speculative_greedy(target, head, first_token, first_hidden, max_tokens, dept
                 raise ValueError("target verification returned a different row count")
             keep = next((i for i, g in enumerate(guesses) if verified[i][0] != g), len(guesses))
             if keep < len(guesses):
-                target.restore(snapshot)
-                verified = target.verify(inputs[:keep + 1])
-                target_calls += 1
-                if (len(verified) != keep + 1 or
-                        any(verified[i][0] != guesses[i] for i in range(keep))):
-                    raise RuntimeError("replayed target disagrees with an accepted draft")
-                replays += 1
+                if hasattr(target, "restore_prefix") and len(inputs) <= 4:
+                    target.restore_prefix(snapshot, inputs, keep + 1)
+                    verified = verified[:keep + 1]
+                else:
+                    target.restore(snapshot)
+                    verified = target.verify(inputs[:keep + 1])
+                    target_calls += 1
+                    if (len(verified) != keep + 1 or
+                            any(verified[i][0] != guesses[i] for i in range(keep))):
+                        raise RuntimeError("replayed target disagrees with an accepted draft")
+                    replays += 1
         else:
             # A rejected token never reaches the trunk's KV, recurrent or PLE history.
             verified = []

@@ -62,6 +62,32 @@ kernel void causal_conv(device const B *qkv, device const B *prior,
   if (row + 3 >= p[0])
     next[(row + 3 - p[0]) * 8192 + d] = qkv[i];
 }
+kernel void causal_conv_checkpoints(device const B *qkv, device const B *prior,
+                        device const B *w, device B *value, device B *next, device B *checkpoints,
+                        PARAM, GLOBAL) {
+  if (i >= p[0] * 8192)
+    return;
+  uint row = i / 8192, d = i % 8192;
+  float sum = 0;
+  for (uint j = 0; j < 4; j++) {
+    uint at = row + j;
+    float x =
+        at < 3 ? float(prior[at * 8192 + d]) : float(qkv[(at - 3) * 8192 + d]);
+    sum = fma(x, float(w[d * 4 + j]), sum);
+  }
+  B value_before_gate = B(sum);
+  value[i] = value_before_gate * gate_probability(value_before_gate);
+  for (uint j = 0; j < 3; ++j) {
+    uint at = row + j + 1;
+    checkpoints[(row * 3 + j) * 8192 + d] =
+        at < 3 ? prior[at * 8192 + d] : qkv[(at - 3) * 8192 + d];
+  }
+  if (row == 0 && p[0] < 3)
+    for (uint j = 0; j < 3 - p[0]; j++)
+      next[j * 8192 + d] = prior[(j + p[0]) * 8192 + d];
+  if (row + 3 >= p[0])
+    next[(row + 3 - p[0]) * 8192 + d] = qkv[i];
+}
 kernel void delta_qk(device B *qkv, GROUP, LANE) {
   uint head = g.x % 32, base = g.y * 8192 + head * 128;
   float s = 0;
@@ -128,6 +154,42 @@ kernel void delta_scan(device const B *qkv, device const float2 *decay_beta,
     }
     for (ushort span = 1; span < 32; span <<= 1)
       y += simd_shuffle_xor(y, span);
+    if (!lane)
+      out[(row * 32 + h) * 128 + d] = B(y);
+  }
+  for (uint j = 0; j < 4; j++)
+    next[state + lane * 4 + j] = s[j];
+}
+kernel void delta_scan_checkpoints(device const B *qkv, device const float2 *decay_beta,
+                       device const float *prior, device float *next,
+                       device B *out, device float *checkpoints, PARAM, GROUP, LANE) {
+  uint h = g.y, d = g.x, state = (h * 128 + d) * 128;
+  float s[4];
+  for (uint j = 0; j < 4; j++)
+    s[j] = prior[state + lane * 4 + j];
+  for (uint row = 0; row < p[0]; row++) {
+    uint base = row * 8192 + (h / 2) * 128;
+    float k[4], q[4], dot = 0;
+    float2 gb = decay_beta[row * 32 + h];
+    for (uint j = 0; j < 4; j++) {
+      k[j] = float(qkv[base + 2048 + lane * 4 + j]);
+      q[j] = float(qkv[base + lane * 4 + j]);
+      s[j] *= gb.x;
+      dot = fma(s[j], k[j], dot);
+    }
+    for (ushort span = 1; span < 32; span <<= 1)
+      dot += simd_shuffle_xor(dot, span);
+    float correction =
+        (float(qkv[row * 8192 + 4096 + h * 128 + d]) - dot) * gb.y;
+    float y = 0;
+    for (uint j = 0; j < 4; j++) {
+      s[j] = fma(k[j], correction, s[j]);
+      y = fma(q[j], s[j], y);
+    }
+    for (ushort span = 1; span < 32; span <<= 1)
+      y += simd_shuffle_xor(y, span);
+    for (uint j = 0; j < 4; ++j)
+      checkpoints[row * (32 * 128 * 128) + state + lane * 4 + j] = s[j];
     if (!lane)
       out[(row * 32 + h) * 128 + d] = B(y);
   }

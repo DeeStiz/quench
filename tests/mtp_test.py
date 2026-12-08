@@ -100,6 +100,28 @@ class MTPTest(unittest.TestCase):
         out, _ = speculative_greedy(NearTie(), Draft(set()), 10, residual(0), 6)
         self.assertEqual(out, list(range(10, 16)))
 
+    def test_prefix_restore_preserves_each_rejection_position(self):
+        class PrefixTarget(Target):
+            def __init__(self):
+                super().__init__()
+                self.restored = []
+
+            def restore_prefix(self, checkpoint, ids, count):
+                self.restore(checkpoint)
+                self.verify(ids[:count])
+                self.restored.append(count)
+
+        for wrong, expected_count in (({10}, 1), ({11}, 2), ({12}, 3)):
+            with self.subTest(wrong=wrong):
+                base, head = PrefixTarget(), Draft(wrong)
+                out, stats = speculative_greedy(base, head, 10, residual(0), 8, 3, batch_verify=True)
+                expected = Target()
+                expected.verify(out[:-1])
+                self.assertEqual(base.checkpoint(), expected.checkpoint())
+                self.assertEqual(out, list(range(10, 18)))
+                self.assertIn(expected_count, base.restored)
+                self.assertEqual(stats["replayed_prefixes"], 0)
+
     def test_fixed_budget_and_recurrent_state_for_all_supported_depths(self):
         class Recurrent(Target):
             def verify(self, ids):

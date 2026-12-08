@@ -12,6 +12,22 @@ from native_forward import ForwardDevice
 
 
 class BindingTest(unittest.TestCase):
+    def test_failed_prefix_restore_invalidates_session(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from native_forward import NativeForward
+
+        engine = NativeForward.__new__(NativeForward)
+        engine.failed = False
+        engine.serial = 1
+        engine.recurrent = {}
+        engine.d = SimpleNamespace(graph=[], verify_state_buffers={})
+        engine.ple = SimpleNamespace(restore=Mock(side_effect=RuntimeError("restore failed")))
+        checkpoint = SimpleNamespace(owner=engine, serial=0, ple=None)
+        with self.assertRaisesRegex(RuntimeError, "restore failed"):
+            engine.restore_prefix(checkpoint, [1, 2], 1)
+        self.assertTrue(engine.failed)
+
     def test_checkpoint_view_cache_rechecks_extent_metadata(self):
         from unittest.mock import patch
         import native_forward

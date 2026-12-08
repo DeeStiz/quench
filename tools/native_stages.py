@@ -567,8 +567,17 @@ class Stage:
                     (n, self.rows, 1),
                 )
                 return y
+            if (6 <= self.rows <= 8 and n % 32 == 0 and k % 128 == 0
+                    and not getattr(d, "verify_rows", False)
+                    and ((self.name == "linear_attn" and name in ("in_proj_qkv", "in_proj_z", "out_proj"))
+                         or (self.name == "mlp" and name.startswith("shared_expert."))
+                         or self.name == "self_attn")):
+                d.op("affine_short_nax", [x, w, scale, bias, y],
+                     [k, n, bits, group_size, self.rows], (n // 32, 1, 1), 256)
+                return y
             if (
                 2 <= self.rows <= 8 and grouped is None and n >= 4
+                and not getattr(d, "verify_rows", False)
             ) or name == "block_inject_weight":
                 d.op(
                     "affine_short_batch",
@@ -579,6 +588,11 @@ class Stage:
                 return y
             if self.rows <= 8:
                 ids, inverse = self.route_map if grouped else (d.dummy, d.dummy)
+                if (self.rows == 3 and getattr(d, "verify_rows", False) and grouped is None
+                        and k % 512 == 0 and n % 8 == 0):
+                    d.op("affine_vector_three", [x, w, scale, bias, y],
+                         [k, n, bits, group_size], (n, 1, 1))
+                    return y
                 d.op(
                     "affine_vector",
                     [x, w, scale, bias, y, ids, inverse],
@@ -783,27 +797,28 @@ class Stage:
 
     def moe_one(self, weights):
         d = self.d
+        rows = self.rows
         logits = self.linear(self.x, "gate", 2048)
-        ids, probs = d.alloc(8 * 4), d.alloc(8 * 2)
-        d.op("route_one", [logits, ids, probs], [1], (1, 1, 1))
+        ids, probs = d.alloc(rows * 8 * 4), d.alloc(rows * 8 * 2)
+        d.op("route_rows", [logits, ids, probs], [rows], (rows, 1, 1))
         self.routing = ids, probs
         # Group rows 0–7 select routed experts; row 8 is the shared expert.
-        hidden, projected = d.alloc(9 * 512 * 2), d.alloc(9 * 2048 * 2)
+        hidden, projected = d.alloc(rows * 9 * 512 * 2), d.alloc(rows * 9 * 2048 * 2)
         d.op("moe_one_glu",
              [self.x, *weights["switch_mlp", "gate_proj"], *weights["switch_mlp", "up_proj"],
               *weights["shared_expert", "gate_proj"], *weights["shared_expert", "up_proj"],
-              ids, hidden], [], (512 // 4, 9, 1), 128)
+              ids, hidden], [], (512 // 4, 9, rows), 128)
         d.op("moe_one_down",
              [hidden, *weights["switch_mlp", "down_proj"], *weights["shared_expert", "down_proj"],
-              ids, projected], [], (2048 // 4, 9, 1), 128)
+              ids, projected], [], (2048 // 4, 9, rows), 128)
         gate = self.linear(self.x, "shared_expert_gate", 2048)
-        out = self.output_buffer("output", 2048 * 2)
-        d.flat("moe_one_combine", [projected, probs, gate, out], 2048)
-        self.output("output", out, (1, 1, 2048))
+        out = self.output_buffer("output", rows * 2048 * 2)
+        d.flat("moe_one_combine", [projected, probs, gate, out], rows * 2048, rows)
+        self.output("output", out, (1, rows, 2048))
 
     def moe(self):
         r, d = self.rows, self.d
-        if r == 1 and d.fuse_decode_experts:
+        if (r == 1 or (r <= 4 and getattr(d, "verify_rows", False))) and d.fuse_decode_experts:
             key = self.weights, self.prefix
             if key not in d.decode_expert_handles:
                 d.decode_expert_handles[key] = self.decode_expert_weights()
@@ -902,9 +917,19 @@ class Stage:
             state = d.alloc(32 * 128 * 128 * 4)
         else:
             prior, prev, recent, state = self.recurrent_state
+        capture = getattr(d, "capture_verify_states", False) and 1 < r <= 4
+        if capture:
+            layer_prefix = self.prefix.removesuffix(".linear_attn.")
+            if layer_prefix not in d.verify_state_buffers:
+                d.verify_state_buffers[layer_prefix] = (
+                    d.persistent_alloc(4 * 3 * 8192 * 2),
+                    d.persistent_alloc(4 * 32 * 128 * 128 * 4),
+                )
+            conv_snapshots, state_snapshots = d.verify_state_buffers[layer_prefix]
         d.flat(
-            "causal_conv",
-            [qkv, prior, self.weight("conv1d.weight"), conv, recent],
+            "causal_conv_checkpoints" if capture else "causal_conv",
+            [qkv, prior, self.weight("conv1d.weight"), conv, recent] +
+            ([conv_snapshots] if capture else []),
             r * 8192,
             r,
         )
@@ -920,8 +945,8 @@ class Stage:
         recur = d.alloc(self.padded * 4096 * 2)
         prefill = r >= 64
         d.op(
-            "delta_scan_prefill" if prefill else "delta_scan",
-            [conv, gb, prev, state, recur],
+            "delta_scan_checkpoints" if capture else ("delta_scan_prefill" if prefill else "delta_scan"),
+            [conv, gb, prev, state, recur] + ([state_snapshots] if capture else []),
             [r],
             (32 if prefill else 128, 32, 1),
         )
@@ -1047,7 +1072,10 @@ class Stage:
         d, rows = self.d, self.rows
         total = past + rows
         gated = d.alloc(self.padded * 4096 * 2)
-        if rows > 4 and total >= 128:
+        if 5 <= rows <= 8 and total <= 32 and not getattr(d, "verify_rows", False):
+            d.op("attention_bf16_short", [q, cache.k, cache.v, query, gated],
+                 [past, cache.capacity], (16, rows, 1), 32)
+        elif rows > 4 and total >= 128:
             # Sixteen packed rows per matrix tile across the eight query heads
             # sharing each KV head. Distribute 32-key tiles over 320 groups.
             key_tiles = (total + 31) // 32
