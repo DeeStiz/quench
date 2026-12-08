@@ -1,6 +1,6 @@
 # Fixed-token Qwen4 generation on the M5 Max
 
-The engineering runner reads the installed TokenAI oQ4 checkpoint and generates text from token IDs. Python builds the command graph and gathers the required file-backed PLE rows. Metal executes the embedding, 40 transformer layers, output projection, and greedy selection. The same base path verifies the optional checkpoint MTP head. The standalone C executable supplies the validated backbone manifest.
+The engineering runner reads the installed TokenAI oQ4 checkpoint and generates text from token IDs. Python builds the command graph. The native library reads the required file-backed PLE rows concurrently. Metal executes the embedding, 40 transformer layers, output projection, and greedy selection. The same base path verifies the optional checkpoint MTP head. The standalone C executable supplies the validated backbone manifest.
 
 ## Run
 
