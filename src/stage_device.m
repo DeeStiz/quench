@@ -303,7 +303,13 @@ uint64_t stage_bytes(void) { return gpu.currentAllocatedSize; }
 // The GPU architecture name, such as applegpu_g17s (MLX's device_info
 // "architecture"), or NULL before stage_open.
 const char *stage_architecture(void) {
-  return gpu ? gpu.architecture.name.UTF8String : NULL;
+  static char name[64];
+  if (!gpu)
+    return NULL;
+  @autoreleasepool {
+    snprintf(name, sizeof name, "%s", gpu.architecture.name.UTF8String);
+  }
+  return name;
 }
 int stage_thermal(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 

@@ -169,20 +169,32 @@ The bank width, the mask width and their buffers grow every 128 keys, so each st
 
 Prewarm covers the shapes below 2,052 keys only. Past that, a request encodes each new width of each graph kind on first use, once per 128 keys, and a verification whose variant is new waits for its drafts instead of overlapping them.
 
-On December 8, 2026 the sparse graphs matched the Python runner op for op and bit for bit with prompts repeated to 2,030, 2,100, 8,180 and 8,190 IDs:
+The scratch buffers for block scores and masks change size with each bank width and row count. The builder keeps scratch pools by exact size, as `ForwardDevice` does, so its pool table now grows as a hash table instead of stopping at 256 sizes. Like Python's, these buffers are never freed. At 65,536 keys, the score buffers for decoding, verification and 8-row prefill would total about 300 MB.
+
+On December 8, 2026 the sparse graphs matched the Python runner op for op and bit for bit with prompts repeated to 2,030, 2,100, 8,180, 8,190 and 32,766 IDs:
 
 - decode across 2,052 and 8,192 keys
 - single-row and batched MTP at depths 1 to 3
-- batched verification of 2 to 4 rows from 2,100 and 8,190 IDs, the latter crossing to 256 partitions
-- prefill chunks of 1 to 8 rows from 2,044, 2,100 and 2,300
-- the prefill loop over 2,300 IDs, with 126 evictions per decoder
+- batched verification of 2 to 4 rows from 2,100, 8,190 and 32,766 IDs, the last two crossing to 256 and 512 partitions
+- prefill chunks of 1 to 8 rows from 2,044 and 2,300
+- the prefill loop over 4,200 IDs (336 evictions per decoder)
 - model-owned state
 - the engine reset test with 12 variants
-- `quench-generate` against `native_generate.py` on 2,100 IDs
+- batched MTP with the Python binding path (`QUENCH_PYTHON_BIND=1`)
 
-The short-prompt suites and `make forward-test` passed unchanged.
+The short-prompt suites and `make forward-test` passed unchanged. Parity is verified to 32,771 keys. The 1,024-partition plan beyond 65,536 is out of range, and the `attention_partial` plan for 2 to 4 rows on non-Max GPUs cannot run on this machine.
 
-A 2,100-ID request (`--omlx-prefill-schedule --chunk 8`, 64 tokens; thermal state fair) reached its first ID in 15.0 s and decoded at 112.4 tok/s with depth 2, batched verification and the 32,768-ID draft vocabulary (41 of 43 guesses accepted, 17 verifications overlapped, 139 variants, no evictions, 0.96 GiB peak), and at 72.7 tok/s without MTP (0.66 GiB). In one pair through `native_generate.py`, the C loop decoded the same request at 84.0 tok/s and the Python runner (`--python-decode`) at 68.7, with the same IDs. Index scoring and block selection make decoding past 2,052 keys slower than the 165 and 96 tok/s measured at 2,030.
+Single requests with `--omlx-prefill-schedule --chunk 8` and 64 tokens, at thermal state fair:
+
+| Prompt | Path | First ID | Decode | Notes |
+| --- | --- | --- | --- | --- |
+| 2,100 IDs | `quench-generate`, depth 2, batched, 32,768-ID draft vocabulary | 15.0 s | 112.4 tok/s | 41 of 43 accepted; 139 variants; 0.96 GiB peak |
+| 2,100 IDs | `quench-generate`, plain | 15.6 s | 72.7 tok/s | 0.66 GiB peak |
+| 2,100 IDs | `native_generate.py`, C prefill and decode | 12.1 s | 86.9 tok/s | all 64 IDs equal the Python run |
+| 2,100 IDs | `native_generate.py --python-prefill --python-decode` | 14.3 s | 83.6 tok/s | |
+| 8,300 IDs | `quench-generate`, depth 2, batched, 32,768-ID draft vocabulary | 50.1 s | 136.1 tok/s | 41 of 43 accepted; 244 variants, no evictions; 1.24 GiB peak |
+
+These are single runs, not alternating pairs, so read only their scale: prefill runs at about 165–175 IDs per second, as in Python, and sparse decoding is slower than the 165 and 96 tok/s measured at 2,030.
 
 The split plan sizes its partitions from the key count, so prefill meets a new graph shape every 32 positions for each row count and bank, and a 2,051-ID prompt needs more than the decoder's 256 saved variants. When every slot is saved, the least recently used variant that the pending submission does not use is evicted, and its saved range is replaced when the new graph is encoded. Eviction releases argument tables, so it never happens while a command buffer is encoded or pending: with the draft submission pending the batched verification waits for it, as for an unencoded variant, and otherwise the request fails. `qd_decoder_evictions` counts evictions and `native_evictions` reports them. `qd_decoder_variant_limit` (`variant_limit` in the engine options, `QUENCH_TEST_VARIANT_LIMIT` for the Python tests) lowers the limit so tests can force eviction.
 

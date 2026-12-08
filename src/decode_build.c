@@ -26,7 +26,6 @@ enum {
   VOCAB = 248320,
   MAX_LAYERS = 64,
   TABLE = 8192, // binding hash slots, a power of two
-  POOLS = 256,
 };
 
 typedef struct {
@@ -117,8 +116,12 @@ struct qd_model {
   // Batched verification (optional): per-row states and outputs.
   int has_batch;
   uint32_t verify_normed, accepted, batch_scores[2], row_tokens[4];
-  pool pools[POOLS];
-  uint32_t pool_count;
+  // Scratch pools by exact size, as ForwardDevice keeps them: sparse
+  // attention adds sizes as the index grows, so the table grows too.
+  pool *pools;
+  uint32_t pool_count, pool_capacity;
+  uint32_t *pool_slots, pool_slot_count; // size hash -> pool index + 1
+  uint32_t *touched, touched_count;      // pools used since the last scope
   // Per build.
   int max_class; // the GPU architecture name ends in "s" (Max class)
   int verify_rows; // NativeTarget.verify: per-row projections for 2-4 rows
@@ -182,6 +185,9 @@ void qd_model_free(qd_model *m) {
     free(m->table[i].name);
   for (uint32_t i = 0; i < m->pool_count; ++i)
     free(m->pools[i].handles);
+  free(m->pools);
+  free(m->pool_slots);
+  free(m->touched);
   free(m->byte_aligned);
   free(m->created);
   free(m);
@@ -615,19 +621,71 @@ int qd_prepare(qd_model *m) {
 
 // Emission.
 
-static uint32_t alloc(qd_model *m, uint64_t size) {
-  pool *p = NULL;
-  for (uint32_t i = 0; i < m->pool_count; ++i)
-    if (m->pools[i].size == size)
-      p = &m->pools[i];
-  if (!p) {
-    if (m->pool_count == POOLS) {
-      fail(m, "too many scratch sizes");
-      return 0;
-    }
-    p = &m->pools[m->pool_count++];
-    p->size = size;
+// Scratch stays valid until the next scope, as in ForwardDevice.scratch_scope.
+static void scope(qd_model *m) {
+  for (uint32_t i = 0; i < m->touched_count; ++i)
+    m->pools[m->touched[i]].cursor = 0;
+  m->touched_count = 0;
+}
+
+static uint32_t size_hash(uint64_t size) {
+  size *= 0x9e3779b97f4a7c15ull;
+  return (uint32_t)(size >> 32);
+}
+
+// The pool for size, created if new; NULL when out of memory.
+static pool *find_pool(qd_model *m, uint64_t size) {
+  uint32_t mask = m->pool_slot_count - 1;
+  if (m->pool_slot_count)
+    for (uint32_t i = size_hash(size) & mask; m->pool_slots[i]; i = (i + 1) & mask)
+      if (m->pools[m->pool_slots[i] - 1].size == size)
+        return &m->pools[m->pool_slots[i] - 1];
+  if (m->pool_count == m->pool_capacity) {
+    uint32_t capacity = m->pool_capacity ? 2 * m->pool_capacity : 256;
+    pool *pools = realloc(m->pools, capacity * sizeof *pools);
+    if (!pools)
+      return NULL;
+    m->pools = pools;
+    uint32_t *touched = realloc(m->touched, capacity * sizeof *touched);
+    if (!touched)
+      return NULL;
+    m->touched = touched;
+    m->pool_capacity = capacity;
   }
+  if (2 * (m->pool_count + 1) > m->pool_slot_count) {
+    uint32_t count = m->pool_slot_count ? 2 * m->pool_slot_count : 512;
+    uint32_t *slots = calloc(count, sizeof *slots);
+    if (!slots)
+      return NULL;
+    for (uint32_t j = 0; j < m->pool_count; ++j) {
+      uint32_t i = size_hash(m->pools[j].size) & (count - 1);
+      while (slots[i])
+        i = (i + 1) & (count - 1);
+      slots[i] = j + 1;
+    }
+    free(m->pool_slots);
+    m->pool_slots = slots;
+    m->pool_slot_count = count;
+    mask = count - 1;
+  }
+  uint32_t i = size_hash(size) & mask;
+  while (m->pool_slots[i])
+    i = (i + 1) & mask;
+  m->pool_slots[i] = m->pool_count + 1;
+  pool *p = &m->pools[m->pool_count++];
+  memset(p, 0, sizeof *p);
+  p->size = size;
+  return p;
+}
+
+static uint32_t alloc(qd_model *m, uint64_t size) {
+  pool *p = find_pool(m, size);
+  if (!p) {
+    fail(m, "out of memory");
+    return 0;
+  }
+  if (!p->cursor)
+    m->touched[m->touched_count++] = (uint32_t)(p - m->pools);
   if (p->cursor == p->count) {
     if (p->count == p->capacity) {
       uint32_t capacity = p->capacity ? 2 * p->capacity : 8;
@@ -649,11 +707,6 @@ static uint32_t alloc(qd_model *m, uint64_t size) {
   return p->handles[p->cursor++];
 }
 
-// Scratch stays valid until the next scope, as in ForwardDevice.scratch_scope.
-static void scope(qd_model *m) {
-  for (uint32_t i = 0; i < m->pool_count; ++i)
-    m->pools[i].cursor = 0;
-}
 
 static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
                  uint32_t count, const uint32_t *params, uint32_t param_count,
