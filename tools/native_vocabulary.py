@@ -61,7 +61,8 @@ class NativeVocabulary:
             raise FloatingPointError("nonfinite vocabulary logits")
         return token
 
-    def greedy_rows(self, hidden, rows):
+    def encode_greedy_rows(self, hidden, rows):
+        """Append row projections and argmax; the caller must submit before reading."""
         d = self.d
         alloc = getattr(d, "persistent_alloc", d.alloc)
         while len(self.row_tokens) < rows:
@@ -79,8 +80,16 @@ class NativeVocabulary:
                  [self.size, self.blocks, 0, offset], (self.blocks, 1, 1), 256)
             d.op("vocab_argmax", [logits, self.winners, self.row_tokens[row]],
                  [self.blocks, 1, 1, offset], (1, 1, 1), 256)
-        d.flush()
+
+    def read_greedy_rows(self, rows):
+        """Read the results after the encoded GPU work has completed."""
+        d = self.d
         tokens = [int(d.view(handle, (1,), "uint32")[0]) for handle in self.row_tokens[:rows]]
         if any(token >= self.size for token in tokens):
             raise FloatingPointError("nonfinite vocabulary logits")
         return tokens
+
+    def greedy_rows(self, hidden, rows):
+        self.encode_greedy_rows(hidden, rows)
+        self.d.flush()
+        return self.read_greedy_rows(rows)
