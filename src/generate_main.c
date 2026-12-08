@@ -1,0 +1,159 @@
+// build/quench-generate: one greedy request from token IDs, entirely in C.
+//
+// quench-generate MODEL --ids ID... [--tokens N] [--chunk N]
+//   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
+//   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
+//   [--metallib PATH]
+//
+// Prints one JSON object whose fields follow tools/native_generate.py.
+#include "engine.h"
+
+#include <libproc.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+int stage_thermal(void);
+
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static uint64_t peak_footprint(void) {
+  struct rusage_info_v4 usage = {0};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage))
+    return 0;
+  return usage.ri_lifetime_max_phys_footprint;
+}
+
+static int usage(const char *message) {
+  fprintf(stderr,
+          "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
+          "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] "
+          "[--experimental-batch-verify] [--experimental-draft-vocab SIZE] "
+          "[--no-prewarm] [--no-overlap] [--metallib PATH]\n",
+          message);
+  return 2;
+}
+
+static int number(const char *s, uint32_t *out) {
+  char *end;
+  unsigned long v = strtoul(s, &end, 10);
+  if (!*s || *end || v > UINT32_MAX)
+    return -1;
+  *out = (uint32_t)v;
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  double started = now();
+  if (argc < 2)
+    return usage("missing model directory");
+  const char *model = argv[1];
+  qd_engine_options o = {.chunk = 4, .prewarm = 1, .overlap = 1};
+  uint32_t tokens = 8, count = 0;
+  uint32_t *ids = calloc((size_t)argc, sizeof *ids);
+  char metallib[PATH_MAX];
+  // Default: stages.metallib beside the executable.
+  snprintf(metallib, sizeof metallib, "%s", argv[0]);
+  char *slash = strrchr(metallib, '/');
+  snprintf(slash ? slash + 1 : metallib,
+           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
+           "stages.metallib");
+  for (int i = 2; i < argc; ++i) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--ids")) {
+      while (i + 1 < argc && argv[i + 1][0] != '-')
+        if (number(argv[++i], &ids[count++]))
+          return usage("invalid token ID");
+    } else if (!strcmp(a, "--tokens") && i + 1 < argc) {
+      if (number(argv[++i], &tokens) || !tokens)
+        return usage("invalid --tokens");
+    } else if (!strcmp(a, "--chunk") && i + 1 < argc) {
+      if (number(argv[++i], &o.chunk))
+        return usage("invalid --chunk");
+    } else if (!strcmp(a, "--mtp") && i + 1 < argc) {
+      if (number(argv[++i], &o.depth))
+        return usage("invalid --mtp");
+    } else if (!strcmp(a, "--experimental-draft-vocab") && i + 1 < argc) {
+      if (number(argv[++i], &o.vocab_limit) || !o.vocab_limit)
+        return usage("invalid --experimental-draft-vocab");
+    } else if (!strcmp(a, "--metallib") && i + 1 < argc) {
+      snprintf(metallib, sizeof metallib, "%s", argv[++i]);
+    } else if (!strcmp(a, "--omlx-prefill-schedule")) {
+      o.reserve_last = 1;
+    } else if (!strcmp(a, "--experimental-batch-verify")) {
+      o.batch_verify = 1;
+    } else if (!strcmp(a, "--no-prewarm")) {
+      o.prewarm = 0;
+    } else if (!strcmp(a, "--no-overlap")) {
+      o.overlap = 0;
+    } else {
+      return usage("unknown argument");
+    }
+  }
+  if (!count)
+    return usage("--ids is required");
+  if (o.batch_verify && !o.depth)
+    return usage("experimental batch verification requires --mtp");
+  if (o.vocab_limit && !o.depth)
+    return usage("draft vocabulary requires --mtp");
+  o.capacity = count + tokens - 1;
+  int thermal[2] = {stage_thermal(), 0};
+  char error[512];
+  qd_engine *e = qd_engine_open(model, metallib, &o, error, sizeof error);
+  if (!e) {
+    fprintf(stderr, "quench-generate: %s\n", error);
+    return 1;
+  }
+  double ready = now();
+  uint32_t *out = calloc(tokens, sizeof *out);
+  qd_engine_result r;
+  if (!out || qd_engine_generate(e, ids, count, tokens, out, &r)) {
+    fprintf(stderr, "quench-generate: %s\n", out ? qd_engine_error(e) : "out of memory");
+    qd_engine_close(e);
+    return 1;
+  }
+  thermal[1] = stage_thermal();
+  printf("{\"generated_ids\": [");
+  for (uint32_t i = 0; i < tokens; ++i)
+    printf("%s%u", i ? ", " : "", out[i]);
+  printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
+         "\"mtp_depth\": %u, ",
+         count, o.chunk, r.chunks, o.depth);
+  if (o.depth)
+    printf("\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
+           "\"target_calls\": %u, \"verification_blocks\": %u, "
+           "\"replayed_prefixes\": 0}, \"draft_vocab_limit\": %u, ",
+           o.batch_verify ? "experimental_batch" : "single_row", r.mtp[0],
+           r.mtp[1], r.mtp[2], r.mtp[3], o.vocab_limit ? o.vocab_limit : 248320);
+  else
+    printf("\"mtp\": null, \"draft_vocab_limit\": null, ");
+  printf("\"load_and_setup_s\": %.6f, \"bind_s\": %.6f, ", ready - started, r.bind_s);
+  if (o.prewarm)
+    printf("\"native_prewarm\": {\"seconds\": %.4f, \"variants\": %u}, ",
+           r.prewarm_s, r.prewarm_variants);
+  else
+    printf("\"native_prewarm\": null, ");
+  printf("\"first_id_s\": %.6f, \"decode_wall_s\": %.6f, \"decode_gpu_s\": %.6f, ",
+         r.first_id_s, r.decode_wall_s, r.decode_gpu_s);
+  if (tokens > 1)
+    printf("\"decode_tokens_s\": %.4f, ", (tokens - 1) / r.decode_wall_s);
+  else
+    printf("\"decode_tokens_s\": null, ");
+  printf("\"native_prefill\": true, \"native_variants\": %u, "
+         "\"native_overlapped_verifications\": %u, \"thermal\": [%d, %d], "
+         "\"peak_process_bytes\": %llu}\n",
+         r.variants, r.overlapped, thermal[0], thermal[1],
+         (unsigned long long)peak_footprint());
+  qd_engine_close(e);
+  free(out);
+  free(ids);
+  return 0;
+}

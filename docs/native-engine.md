@@ -5,7 +5,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
 2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
 3. **MTP loop (done).** Draft and verify in C, with single-row or batched verification.
-4. **Prefill and request entry point (in progress).** Load the checkpoint, prefill and serve a request in C. Prefill chunks run in C, the backbone and MTP weights are bound from the checkpoint to the decode graph in C, and the graph can create its own state (below); the entry point follows.
+4. **Prefill and request entry point.** Load the checkpoint, prefill and serve a request in C. `build/quench-generate` runs a request from token IDs to token IDs without Python (below).
 
 ## Decode graph builder
 
@@ -179,6 +179,30 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 "$PY" tests/native_state_test.py "$MODEL" IDS_FILE [--tokens 24] [--capacity 8192]
 ```
 
+## Entry point
+
+`build/quench-generate` serves one greedy request from token IDs with no Python in the process. `src/engine.c` reads the layer kinds and PLE configuration from `config.json` and binds the backbone (and, with `--mtp`, the MTP head) with `qd_weights_bind`. It makes the aligned shared down copies, creates a model that owns its state, and reads the PLE n-gram tables as `NGramRows` does: hash constants from the checkpoint, then three file pieces per table partition, with the shard files held open for the decoder's row reads. After prewarming, `qd_engine_generate` splits the prompt as `prompt_chunks` does, prefills in C, and decodes the rest with `qd_decoder_run` or `qd_decoder_speculate`. The capacity is the prompt plus the output minus one, as in `native_generate.py`; requests past position 1,022 are refused rather than handed to Python. An engine serves one request, because its state is zeroed only when created.
+
+```sh
+make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
+build/quench-generate "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
+```
+
+The flags and JSON fields follow `native_generate.py` where the C paths cover them: `--chunk`, `--omlx-prefill-schedule`, `--mtp`, `--experimental-batch-verify`, `--experimental-draft-vocab`, `--no-prewarm` and `--no-overlap`. The binary reports the peak footprint from `proc_pid_rusage` and the thermal state, but it does not decode text and has no memory-pressure guard; a benchmark driver checks pressure and swap-outs around it.
+
+The PLE description matched Python's field by field: the same constants, 128 partitions in four shard files, and file pieces matched by file identity and offset. `tests/native_entry_test.py` runs the binary and `native_generate.py` as fresh processes with the same flags. Its seven configurations cover plain decoding, depth 1 to 3, both verifiers, chunks of 3, 4, 5 and 8 with and without the oMLX schedule, `--no-prewarm --no-overlap`, and the 1,015-ID prompt. On December 8, 2026 all gave identical IDs and MTP stats, and the first reproduced the coding prompt's expected IDs. On the 1,015-ID prompt at most 84 of the 256 graph variants were used (depth 3, batched, 8-row chunks), and the peak footprint was 0.99 GiB, against 0.69 GiB without MTP.
+
+Four alternating fresh-process pairs per prompt (depth 2, batched verification, the 32,768-ID draft vocabulary, `--omlx-prefill-schedule --chunk 8`, 64 tokens; one discarded warm-up each; pressure level 1, no swap-outs, nominal thermal state) measured medians of:
+
+| Prompt | Runner | Process wall | Setup | First ID | Decode | Peak footprint |
+|---|---|---|---|---|---|---|
+| Coding | C binary | 1.12 s | 0.495 s | 0.181 s | 188.3 tok/s | 0.671 GiB |
+| Coding | Python | 1.28 s | 0.500 s | 0.178 s | 187.0 tok/s | 0.702 GiB |
+| Reasoning | C binary | 1.22 s | 0.511 s | 0.252 s | 188.8 tok/s | 0.669 GiB |
+| Reasoning | Python | 1.36 s | 0.527 s | 0.253 s | 189.1 tok/s | 0.699 GiB |
+
+Process wall time runs from spawn to exit; Python's includes the interpreter, imports and decoding the text. Setup covers binding and prewarming, which was 0.37–0.41 s on both. The binary saves about 0.15 s per process and 30 MB of footprint, and leaves first-ID latency and decode speed unchanged, as expected for the same C loops. One C run, the first measured of the series, decoded at 169.0 tok/s; the other seven C runs measured 181.3–190.6. The first run of a newly built binary prewarmed in 1.7 s, against 0.39 s later, while its pipelines compiled.
+
 ## Checks
 
 `tests/native_graph_test.py` compares the C kernel signature table with the Metal sources and the C barrier planner with the Python planner (part of `make forward-test`). Pass a graph captured with `tools/capture_decode_graph.py` to replay its decode submissions too.
@@ -234,5 +258,6 @@ The execution check reads back the IDs, logits and final persistent state, not e
 ## Owed by step 4
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
+- An engine serves one request. A second needs its state zeroed (or the decoder reset); prompts past position 1,022, text decoding and sampling remain with the Python runner.
 - After a batched block that rolled back, Python's `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
 - Each block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.

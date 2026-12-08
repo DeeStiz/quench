@@ -6,7 +6,7 @@ JSON_CFLAGS = $(shell pkg-config --cflags jansson)
 JSON_LIBS = $(shell pkg-config --libs jansson)
 
 .PHONY: all test
-all: build/quench
+all: build/quench build/quench-generate
 
 build/quench: src/inspect.c src/checkpoint.c src/checkpoint.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) src/inspect.c src/checkpoint.c $(LDFLAGS) $(JSON_LIBS) -o $@
@@ -42,8 +42,14 @@ STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/checkpoint.h src/decode_graph.h | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c $(JSON_LIBS) -o $@
+build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c src/checkpoint.h src/decode_graph.h src/engine.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c $(JSON_LIBS) -o $@
+
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c
+
+# One greedy request from token IDs, without Python.
+build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c src/checkpoint.h src/decode_graph.h src/engine.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/generate_main.c $(JSON_LIBS) -o $@
 
 # Match the safe floating-point ordering and fast elementary functions used by
 # the pinned short hyper-connection kernels.

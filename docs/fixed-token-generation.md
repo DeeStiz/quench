@@ -12,6 +12,8 @@ make build/quench stage-probe
 "$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
 ```
 
+Below position 1,023, `build/quench-generate` runs the same request without Python; see [the entry point](native-engine.md#entry-point).
+
 The JSON result contains generated IDs and their decoded text, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
 
 The runner handles one request at a time and accepts chunks of one to eight tokens. Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
