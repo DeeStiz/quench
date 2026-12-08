@@ -3,6 +3,7 @@
 #include <metal_tensor>
 using namespace metal;
 using namespace mpp::tensor_ops;
+#include "file_affine.h"
 typedef bfloat B;
 #define GLOBAL uint i [[thread_position_in_grid]]
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -32,8 +33,8 @@ kernel void affine(device const uint *codes, device const B *scale,
 
 // The expert-grouped input has whole 32-row tiles. One lookup assigns a tile
 // to its expert. The dense variant uses the same tensor operation at offset 0.
-kernel void projection(device B *x, device B *w, device B *y,
-                       device uint *owner, device uint *valid, PARAM, GROUP) {
+kernel void projection(device const B *x, device const B *w, device B *y,
+                       device const uint *owner, device const uint *valid, PARAM, GROUP) {
   uint k = p[0], n = p[1], m = p[2], expert = 0;
   if (p[3]) {
     if (g.y * 32 >= valid[0])
@@ -41,8 +42,8 @@ kernel void projection(device B *x, device B *w, device B *y,
     expert = owner[g.y];
   }
   using shape = dextents<int, 2>;
-  tensor<device B, shape, tensor_inline> lhs(x, shape(k, m));
-  tensor<device B, shape, tensor_inline> rhs(w + ulong(expert) * k * n,
+  tensor<device B, shape, tensor_inline> lhs(const_cast<device B *>(x), shape(k, m));
+  tensor<device B, shape, tensor_inline> rhs(const_cast<device B *>(w) + ulong(expert) * k * n,
                                              shape(k, n));
   tensor<device B, shape, tensor_inline> dst(y, shape(n, m));
   constexpr auto spec =
@@ -55,11 +56,12 @@ kernel void projection(device B *x, device B *w, device B *y,
 }
 
 // A wider output tile amortizes the full-K projection over repeated rows.
-kernel void projection_wide(device B *x, device B *w, device B *y, PARAM,
+kernel void projection_wide(device const B *x, device const B *w, device B *y, PARAM,
                             GROUP) {
   using shape = dextents<int, 2>;
-  tensor<device B, shape, tensor_inline> a(x, shape(p[0], p[2])),
-      b(w, shape(p[0], p[1])), c(y, shape(p[1], p[2]));
+  tensor<device B, shape, tensor_inline> a(const_cast<device B *>(x), shape(p[0], p[2])),
+      b(const_cast<device B *>(w), shape(p[0], p[1]));
+  tensor<device B, shape, tensor_inline> c(y, shape(p[1], p[2]));
   constexpr auto spec =
       matmul2d_descriptor(64, 64, int(dynamic_extent), false, true);
   matmul2d<spec, execution_simdgroups<4>> op;
@@ -106,7 +108,7 @@ kernel void hc_norm(device const B *x, device const B *weight, device B *y,
   for (uint j = 0; j < 8; j++)
     sum += partial[j];
   float ms = sum / 2048.f + 1e-6f;
-  float inv = p[0] ? fast::rsqrt(ms) : precise::rsqrt(ms);
+  float inv = precise::rsqrt(ms);
   for (uint j = tid; j < 2048; j += 256)
     y[base + j] =
         B(float(x[base + j]) * inv * (1.f + float(weight[(base + j) % 8192])));
@@ -138,10 +140,25 @@ kernel void clear_counts(device atomic_uint *count, GLOBAL) {
 }
 // Softmax, top eight and within-expert offsets. Stable higher index breaks
 // exact ties.
-kernel void route(device const B *logits, device uint *ids, device B *weights,
-                  device uint *ordinal, device atomic_uint *counts, PARAM,
-                  GROUP, LANE) {
-  uint row = g.x;
+// The one-token router accumulates four adjacent products per lane before
+// advancing by 128. A one-ULP logit shift can change a selected BF16 score.
+kernel void moe_router_vector(device const B *x, device const B *w, device B *out,
+                              PARAM, GROUP, LANE) {
+  float sum = 0;
+  for (uint block = 0; block < p[0]; block += 128) {
+    uint first = block + 4 * lane;
+    for (uint j = 0; j < 4; ++j)
+      sum = fma(float(x[g.y * p[0] + first + j]), float(w[g.x * p[0] + first + j]), sum);
+  }
+  for (ushort stride = 16; stride; stride >>= 1)
+    sum += simd_shuffle_down(sum, stride);
+  if (lane == 0) out[g.y * p[1] + g.x] = B(sum);
+}
+
+template <bool count>
+inline void route_selected(device const B *logits, device uint *ids, device B *weights,
+                           device uint *ordinal, device atomic_uint *counts, constant uint *p,
+                           uint row, uint lane) {
   float v[8], mx = -INFINITY, sum = 0;
   uint selected[8];
   float prob[8];
@@ -183,9 +200,17 @@ kernel void route(device const B *logits, device uint *ids, device B *weights,
     ids[pos] = expert;
     weights[pos] = (p[0] <= 8 ? B(prob[slot] * (1.f / total))
                               : B(prob[slot] / float(rounded_total)));
-    ordinal[pos] =
+    if (count) ordinal[pos] =
         atomic_fetch_add_explicit(counts + expert, 1u, memory_order_relaxed);
   }
+}
+kernel void route(device const B *logits, device uint *ids, device B *weights,
+                  device uint *ordinal, device atomic_uint *counts, PARAM,
+                  GROUP, LANE) {
+  route_selected<true>(logits, ids, weights, ordinal, counts, p, g.x, lane);
+}
+kernel void route_one(device const B *logits, device uint *ids, device B *weights, PARAM, LANE) {
+  route_selected<false>(logits, ids, weights, nullptr, nullptr, p, 0, lane);
 }
 // Each entry packs a first tile and the number of tiles in a <=64-row run.
 template <uint TILE_ROWS>
@@ -247,31 +272,124 @@ kernel void moe_scatter(device const B *expert, device const uint *inverse,
   B sh = B(float(shared[i]) * float(gate_probability(shared_gate[row])));
   y[i] = B(float(B(sum)) + float(sh));
 }
-kernel void affine_vector(device const B *x, device const uint *code,
-                          device const B *scale, device const B *bias,
-                          device B *out, device const uint *ids,
-                          device const uint *inverse, PARAM, GROUP, LANE) {
-  uint k = p[0], n = p[1], bits = p[2], group = p[3], per = 32 / bits;
-  uint row = p[4] ? inverse[g.y] : g.y, e = p[4] ? ids[g.y] : 0;
-  uint base = (e * n + g.x) * k;
+static inline float affine_dot(device const B *x, device const FileWord *code,
+                               device const FileBF16 *scale, device const FileBF16 *bias,
+                               uint k, uint n, uint bits, uint group, uint row,
+                               uint base, uint lane) {
+  uint per = 32 / bits;
   float sum = 0;
-  for (uint i = lane; i < k / per; i += 32) {
-    uint word = code[base / per + i], gr = (base + per * i) / group;
-    float sc = scale[gr], offset = bias[gr];
-    for (uint j = 0; j < per; j++) {
-      float w = fma(float(word & ((1u << bits) - 1)), sc, offset);
-      sum = fma(float(x[row * k + per * i + j]), w, sum);
-      word >>= bits;
+  if (k % 512 == 0 && n % 8 == 0) {
+    // The fast QMV assigns two packed words to each lane, accumulating the
+    // activation sum separately for the affine bias before the SIMD reduction.
+    uint width = 2 * per;
+    for (uint start = lane * width; start < k; start += 32 * width) {
+      float dot = 0.f, total = 0.f;
+      for (uint word_id = 0; word_id < 2; ++word_id) {
+        uint word = code[(base + start) / per + word_id];
+        for (uint part = 0; part < per; part += 4) {
+          float values[4];
+          for (uint j = 0; j < 4; ++j)
+            values[j] = float(x[row * k + start + word_id * per + part + j]);
+          if (bits == 8) {
+            for (uint j = 0; j < 4; ++j) {
+              total += values[j];
+              dot = fma(values[j], float((word >> (8 * j)) & 255), dot);
+            }
+          } else {
+            float packed_dot = values[0] * float((word >> (4 * part)) & 15);
+            for (uint j = 1; j < 4; ++j)
+              packed_dot = fma(values[j], float((word >> (4 * (part + j))) & 15), packed_dot);
+            total += ((values[0] + values[1]) + values[2]) + values[3];
+            dot += packed_dot;
+          }
+        }
+      }
+      uint gr = (base + start) / group;
+      sum += fma(float(scale[gr]), dot, float(bias[gr]) * total);
+    }
+  } else {
+    for (uint i = lane; i < k / per; i += 32) {
+      uint word = code[base / per + i], gr = (base + per * i) / group;
+      float sc = scale[gr], offset = bias[gr];
+      for (uint j = 0; j < per; j++) {
+        float w = fma(float(word & ((1u << bits) - 1)), sc, offset);
+        sum = fma(float(x[row * k + per * i + j]), w, sum);
+        word >>= bits;
+      }
     }
   }
-  sum = simd_sum(sum);
-  if (!lane)
-    out[row * n + g.x] = B(sum);
+  return simd_sum(sum);
 }
+kernel void affine_vector(device const B *x, device const FileWord *code,
+                          device const FileBF16 *scale, device const FileBF16 *bias,
+                          device B *out, device const uint *ids,
+                          device const uint *inverse, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], group = p[3];
+  uint row = p[4] ? inverse[g.y] : g.y, e = p[4] ? ids[g.y] : 0;
+  uint base = (e * n + g.x) * k;
+  float sum = affine_dot(x, code, scale, bias, k, n, bits, group, row, base, lane);
+  if (!lane) out[row * n + g.x] = B(sum);
+}
+// The first eight rows are the selected experts in router order. Row eight
+// is the shared expert. One SIMD group owns a projected output channel.
+
+kernel void moe_one_glu(device const B *x,
+                        device const FileWord *routed_gate,
+                        device const FileBF16 *routed_gate_scales,
+                        device const FileBF16 *routed_gate_biases,
+                        device const FileWord *routed_up,
+                        device const FileBF16 *routed_up_scales,
+                        device const FileBF16 *routed_up_biases,
+                        device const FileWord *shared_gate,
+                        device const FileBF16 *shared_gate_scales,
+                        device const FileBF16 *shared_gate_biases,
+                        device const FileWord *shared_up,
+                        device const FileBF16 *shared_up_scales,
+                        device const FileBF16 *shared_up_biases,
+                        device const uint *ids, device B *out, GROUP, LANE,
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 4 * g.x + sg;
+  B gate, up;
+  if (g.y < 8) {
+    uint base = (ids[g.y] * 512 + col) * 2048;
+    gate = B(affine_dot(x, routed_gate, routed_gate_scales, routed_gate_biases, 2048, 512, 4, 64, 0, base, lane));
+    up = B(affine_dot(x, routed_up, routed_up_scales, routed_up_biases, 2048, 512, 4, 64, 0, base, lane));
+  } else {
+    uint base = col * 2048;
+    gate = B(affine_dot(x, shared_gate, shared_gate_scales, shared_gate_biases, 2048, 512, 8, 128, 0, base, lane));
+    up = B(affine_dot(x, shared_up, shared_up_scales, shared_up_biases, 2048, 512, 8, 128, 0, base, lane));
+  }
+  if (lane == 0) out[g.y * 512 + col] = B(gate * gate_probability(gate)) * up;
+}
+
+kernel void moe_one_down(device const B *x,
+                         device const FileWord *routed, device const FileBF16 *routed_scales, device const FileBF16 *routed_biases,
+                         device const FileWord *shared, device const FileBF16 *shared_scales, device const FileBF16 *shared_biases,
+                         device const uint *ids, device B *out, GROUP, LANE,
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 4 * g.x + sg;
+  B result;
+  if (g.y < 8) {
+    uint base = (ids[g.y] * 2048 + col) * 512;
+    result = B(affine_dot(x, routed, routed_scales, routed_biases, 512, 2048, 4, 64, g.y, base, lane));
+  } else {
+    result = B(affine_dot(x, shared, shared_scales, shared_biases, 512, 2048, 8, 128, g.y, col * 512, lane));
+  }
+  if (lane == 0) out[g.y * 2048 + col] = result;
+}
+
+kernel void moe_one_combine(device const B *expert, device const B *weights,
+                            device const B *shared_gate, device B *out, GLOBAL) {
+  B sum = 0;
+  for (uint j = 0; j < 8; ++j) sum = B(sum + B(expert[j * 2048 + i] * weights[j]));
+  B shared = B(expert[8 * 2048 + i] * gate_probability(shared_gate[0]));
+  out[i] = B(sum + shared);
+}
+
 // Small dense batches share each unpacked octet across four input rows.
 // Eight lanes reduce independent affine groups for one output channel.
-kernel void affine_short_batch(device const B *x, device const uint *codes,
-                               device const B *scales, device const B *biases,
+kernel void affine_short_batch(device const B *x, device const FileWord *codes,
+                               device const FileBF16 *scales, device const FileBF16 *biases,
                                device B *out, PARAM, GROUP, LANE) {
   uint k = p[0], n = p[1], bits = p[2], size = p[3], rows = p[4],
        per = 32 / bits;
@@ -308,8 +426,8 @@ kernel void affine_short_batch(device const B *x, device const uint *codes,
 }
 
 // Small-window HC keeps each projection in float through the nonlinear gate.
-kernel void hc_window_linear(device const B *x, device const uint *codes,
-                             device const B *scales, device const B *biases,
+kernel void hc_window_linear(device const B *x, device const FileWord *codes,
+                             device const FileBF16 *scales, device const FileBF16 *biases,
                              device float *out, PARAM, GROUP, LANE) {
   uint k = p[0], n = p[1], bits = p[2], size = p[3], per = 32 / bits;
   float sum = 0;
@@ -330,7 +448,7 @@ kernel void hc_window_linear(device const B *x, device const uint *codes,
 // the bias to its activation sum. The four long-projection partials follow
 // the four residual streams, so each stream is reduced before combining.
 kernel void hc_window_linear8(device const B *x, device const uchar *codes,
-                              device const B *scales, device const B *biases,
+                              device const FileBF16 *scales, device const FileBF16 *biases,
                               device float *out, PARAM, GROUP, LANE,
                               uint sg [[simdgroup_index_in_threadgroup]]) {
   uint k = p[0], n = p[1], group = p[2], pack = n == 4 ? 4 : 8;
@@ -362,28 +480,6 @@ kernel void hc_window_linear8(device const B *x, device const uchar *codes,
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!sg && !lane)
     out[g.y * n + g.x] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
-}
-
-kernel void hc_window_low(device const float *x, device B *out, PARAM, GLOBAL) {
-  if (i < p[0]) {
-    float z = x[i] * .25f;
-    out[i] = B(z / (1.f + fast::exp(-z)));
-  }
-}
-kernel void hc_window_mix(device const float *x, device const B *norm,
-                          device B *out, PARAM, GLOBAL) {
-  if (i >= p[0] * 2048)
-    return;
-  uint first = (i / 2048) * 8192 + i % 2048;
-  float prod[4];
-  for (uint j = 0; j < 4; j++)
-    prod[j] = logistic(x[first + j * 2048]) * float(norm[first + j * 2048]);
-  out[i] = B(((prod[0] + prod[1]) + (prod[2] + prod[3])) * .25f);
-}
-kernel void hc_window_inject(device const float *x, device B *out, PARAM,
-                             GLOBAL) {
-  if (i < p[0])
-    out[i] = B(2.f * logistic(x[i] * .25f));
 }
 
 // Preserve the packed-word, SIMD-group and four-stream summation order of the

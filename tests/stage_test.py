@@ -13,6 +13,30 @@ from native_stages import AttentionCache, Device, Stage, barrier_plan, kernel_si
 
 
 class StageLayoutTest(unittest.TestCase):
+    def test_one_row_expert_buffer_slots(self):
+        signatures = kernel_signatures()
+        for name, count, writes in (("route_one", 3, {1, 2}), ("moe_one_glu", 15, {14}),
+                                    ("moe_one_down", 9, {8}), ("moe_one_combine", 4, {3})):
+            with self.subTest(kernel=name):
+                self.assertEqual(signatures[name], (count, writes))
+
+    def test_one_row_expert_layout_fallback(self):
+        stage = Stage.__new__(Stage)
+        stage.d = Mock()
+        for code, scale, bias in (
+            (SimpleNamespace(dtype=np.uint16, shape=(256, 512, 2048)), None, None),
+            (SimpleNamespace(dtype=np.uint32, shape=(256, 512, 256)),
+             SimpleNamespace(dtype=np.uint16, shape=(256, 512, 16)),
+             SimpleNamespace(dtype=np.uint16, shape=(256, 512, 16))),
+        ):
+            # A dense checkpoint has no affine tables. A Q4 checkpoint can
+            # have a valid group size that differs from the fused kernel's.
+            tensors = [code] if scale is None else [code, scale, bias]
+            stage.weight_tensor = Mock(side_effect=tensors)
+            self.assertIsNone(stage.decode_expert_weights())
+            self.assertEqual(stage.weight_tensor.call_count, len(tensors))
+        stage.d.upload.assert_not_called()
+
     def test_expert_tile_selection_preserves_other_projection_paths(self):
         fields = {"input": SimpleNamespace(shape=(1, 2048, 2048))}
         for tune, dtype, packed_width, explicit, expected, inspections in (
@@ -359,6 +383,31 @@ class StageTest(unittest.TestCase):
                 np.testing.assert_array_equal(
                     d.read(fused, (rows, width), "uint32"), expected, f"{m}x{n}"
                 )
+
+    def test_short_dense_attention_dispatch_matches_mlx(self):
+        import mlx.core as mx
+
+        rng = np.random.default_rng(302)
+        def sample(shape):
+            return mx.array(rng.standard_normal(shape).astype("float32")).astype(mx.bfloat16)
+
+        for rows, total in ((4, 4), (1, 67), (5, 128), (8, 511), (4, 1024), (1, 2048)):
+            q = sample((rows, 16, 256))
+            qgate = sample((rows, 16, 512))
+            k, v = (sample((1, 2, total, 256)) for _ in range(2))
+            logits = mx.fast.scaled_dot_product_attention(
+                q.transpose(1, 0, 2)[None], k, v, scale=0.0625, mask="causal")
+            expected = logits.transpose(0, 2, 1, 3)[0] * mx.sigmoid(qgate[:, :, 256:])
+            stage = Stage.__new__(Stage)
+            stage.d, stage.rows, stage.padded = self.d, rows, 32
+            cache = AttentionCache(self.d, total)
+            for handle, source in ((cache.k, k), (cache.v, v)):
+                self.d.view(handle, source.shape, "uint16")[:] = np.asarray(source.view(mx.uint16))
+            begin = self.d.count()
+            output = stage.short_dense_attention(self.d.upload(q), self.d.upload(qgate), cache, total - rows)
+            self.d.run_range(begin, self.d.count())
+            actual = self.d.read(output, (rows, 16, 256), "uint16")
+            np.testing.assert_array_equal(actual, np.asarray(expected.view(mx.uint16)))
 
     def test_attention_cache_append_and_rewind(self):
         d = self.d

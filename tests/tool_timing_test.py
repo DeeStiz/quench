@@ -26,6 +26,21 @@ def fragment(**function):
 
 
 class TimingTest(unittest.TestCase):
+    def test_fixed_tokens_keep_trial_accuracy_and_engine_identity(self):
+        from benchmark_history import fixed_token_series
+
+        pairs = [dict(first=.4, rate=50, peak=200, matches=True),
+                 dict(first=.5, rate=45, peak=210, matches=False)]
+        trials = dict(workload_sha256="workload", arms={"quench-base": pairs, "omlx-mtp": pairs})
+        payload = json.dumps(dict(reference_commit="pinned", metallib_sha256="lib", cases={"short": trials}))
+        series = {key: (values, good, provenance) for key, values, good, provenance
+                  in fixed_token_series(payload, {"git_commit": "native"})}
+        self.assertEqual(len(series), 6)
+        self.assertEqual(series["fixed_token_generation", "quench-base", "short", "decode_rate", "tokens/s"],
+                         ([50, 45], [True, False], ("native", "workload", "lib")))
+        self.assertEqual(series["fixed_token_generation", "omlx-mtp", "short", "first_id", "s"],
+                         ([.4, .5], [True, False], ("pinned", "workload", "")))
+
     def measure(self, *events):
         body = {"stream": True}
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()

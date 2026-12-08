@@ -87,12 +87,11 @@ inline void value_step(thread F8 &c0, thread F8 &c1, F8 w, B8 v0, B8 v1) {
 // are [2 heads, cached + new rows, 256]. Each output record holds 256
 // unnormalized channels, the row's largest score and its probability sum,
 // the layout attention_gate reads.
-kernel void attention_dense_staged(
-    device const B *query, device const B *keys, device const B *values,
-    device float *partial, constant uint *p [[buffer(15)]],
-    uint3 g [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+template <bool split>
+inline void dense_attention(device const B *query, device const B *keys,
+                            device const B *values, device float *partial,
+                            constant uint *p, uint3 g, uint lane, uint sg,
+                            threadgroup float (&exchange)[4][2][32 * 16]) {
   uint past = p[0], count = p[1], total = past + count;
   uint stride = p[2] ? p[2] : total;
   uint head = g.x, kv = head / 8, group = sg / 2, side = sg % 2;
@@ -100,7 +99,6 @@ kernel void attention_dense_staged(
   uint rows[2] = {g.y * 64 + group * 16 + at.y, g.y * 64 + group * 16 + at.y + 8};
   uint limit = min(total, past + min(count, g.y * 64 + 64));
   uint channel = side * 128 + at.x;
-  threadgroup float exchange[4][2][32 * 16];
 
   B8 q[8];
   device const B *q0 = query + (ulong(min(rows[0], count - 1)) * 16 + head) * 256 + channel;
@@ -116,7 +114,10 @@ kernel void attention_dense_staged(
     out[t][0] = out[t][1] = F8(0);
   float2 largest = float2(-INFINITY), denom = float2(0);
 
-  for (uint first = 0; first < limit; first += 32) {
+  uint first_key = split ? g.z * p[3] * 32 : 0;
+  if (split)
+    limit = min(limit, (g.z + 1) * p[3] * 32);
+  for (uint first = first_key; first < limit; first += 32) {
     // Token rows of this thread's two patches in each 16-key fragment. A
     // block past the end of the cache reads its last row; those scores are
     // masked.
@@ -195,7 +196,10 @@ kernel void attention_dense_staged(
   for (uint h = 0; h < 2; h++) {
     if (rows[h] >= count)
       continue;
-    device float *record = partial + (ulong(rows[h]) * 16 + head) * 258;
+    ulong index = ulong(rows[h]) * 16 + head;
+    if (split)
+      index = index * p[4] + g.z;
+    device float *record = partial + index * 258;
 #pragma clang loop unroll(full)
     for (uint t = 0; t < 4; t++)
 #pragma clang loop unroll(full)
@@ -204,8 +208,53 @@ kernel void attention_dense_staged(
         for (uint c = 0; c < 4; c++)
           record[channel + t * 32 + j * 16 + c] = out[t][j][h * 4 + c];
     if (!side && !at.x) {
-      record[256] = largest[h];
+      record[256] = split ? largest[h] * 0.6931471805599453f : largest[h];
       record[257] = denom[h];
     }
+  }
+}
+
+
+#define DENSE_ATTENTION(NAME, SPLIT)                                           \
+  kernel void NAME(device const B *query, device const B *keys,                \
+                   device const B *values, device float *partial,              \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup float exchange[4][2][32 * 16];                                \
+    dense_attention<SPLIT>(query, keys, values, partial, p, g, lane, sg, exchange);       \
+  }
+DENSE_ATTENTION(attention_dense_staged, false)
+DENSE_ATTENTION(attention_short_split, true)
+
+#include "bf16_gate.h"
+// The split matrix kernel stores an FP32 numerator per partition. MLX
+// reduces the denominator across lanes and the numerator in partition order.
+kernel void attention_short_split_gate(device const float *partial, device const B *query,
+                                       device B *out, constant uint *p [[buffer(15)]],
+                                       uint3 g [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+  uint parts = p[0], head = g.y * 16 + g.x, base = head * parts * 258;
+  float peak = -FLT_MAX;
+  for (uint s = lane; s < parts; s += 32)
+    peak = max(peak, partial[base + s * 258 + 256]);
+  peak = simd_max(peak);
+  float sum = 0;
+  for (uint s = lane; s < parts; s += 32) {
+    uint at = base + s * 258;
+    sum = fma(fast::exp(partial[at + 256] - peak), partial[at + 257], sum);
+  }
+  float inv = 1.f / simd_sum(sum);
+  float value[8] = {};
+  for (uint s = 0; s < parts; ++s) {
+    uint at = base + s * 258;
+    float w = fast::exp(partial[at + 256] - peak);
+    for (uint j = 0; j < 8; ++j)
+      value[j] = fma(w, partial[at + lane * 8 + j], value[j]);
+  }
+  for (uint j = 0; j < 8; ++j) {
+    uint col = lane * 8 + j;
+    out[head * 256 + col] = B(value[j] * inv) * gate_probability(query[head * 512 + 256 + col]);
   }
 }

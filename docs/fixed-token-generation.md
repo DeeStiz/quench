@@ -1,0 +1,112 @@
+# Fixed-token Qwen4 generation on the M5 Max
+
+The engineering runner reads the installed TokenAI oQ4 checkpoint and generates text from token IDs. Python builds the command graph and gathers the required file-backed PLE rows. Metal executes the embedding, 40 transformer layers, output projection, and greedy selection. The same base path verifies the optional checkpoint MTP head. The standalone C executable supplies the validated backbone manifest.
+
+## Run
+
+Use the Python environment and model paths in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max). Build the native shaders and run the short prompt “ the capital of Japan” as follows.
+
+```sh
+make build/quench stage-probe
+"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6
+"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
+```
+
+The JSON result contains generated IDs and their decoded text, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
+
+The runner handles one request at a time and accepts chunks of one to eight tokens. Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
+
+## Matched results with expert fusion
+
+The final build ran the same five alternating comparisons per prompt against pinned oMLX. Every arm produced the same 32 IDs for its prompt. Throughput and first-ID latency are medians. Peak footprint is the maximum reported by macOS. Reclaimable read-only mapped pages are excluded from this counter.
+
+| Prompt | Engine | Decode (tokens/s) | First ID (s) | Peak process footprint (GiB) |
+| --- | --- | ---: | ---: | ---: |
+| Japan | Quench base | 66.09 | 1.947 | 0.354 |
+| Japan | oMLX base | 109.26 | 0.945 | 20.234 |
+| Japan | Quench MTP depth 3 | 55.85 | 2.120 | 0.360 |
+| Japan | oMLX MTP depth 3 | 103.91 | 1.017 | 21.307 |
+| Coffee | Quench base | 66.58 | 2.610 | 0.345 |
+| Coffee | oMLX base | 107.89 | 1.393 | 20.235 |
+| Coffee | Quench MTP depth 3 | 52.74 | 2.389 | 0.351 |
+| Coffee | oMLX MTP depth 3 | 71.86 | 1.212 | 21.330 |
+
+## Numerical results
+
+The base model produced these greedy IDs on pinned oMLX and on the native M5 Max runner. Each recorded step includes all 40 merged layer residuals, the final mixer and the complete vocabulary logits.
+
+| Input IDs | Prompt chunk | Generated IDs | Recorded BF16 values | Bitwise differences | Outside frozen tolerance |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `34 2492 933 220` (Coffee) | 1 | `16 24 15 15 11 264` | 5,202,432 | 0 | 0 |
+| `279 6511 314 6124` (Japan) | 4 | `11 25358 11 369 264 86088` | 4,457,472 | 45 | 0 |
+
+The tolerance is `2^-10 + 2^-7 × abs(reference)`. In a separate replay, the one- and four-row MoE router matched every BF16 logit in all 171 saved short router fixtures. The PLE test checked 42 tokens at widths one through eight, including EOS, repeated tokens, history wraparound and rollback.
+
+## MTP verification
+
+`--mtp 3` asks the checkpoint head for up to three candidate IDs at a time. The default verifier scores each candidate with the same one-row native forward used by base greedy decode. A rejected candidate never enters the target history. The head rewinds its speculative positions and rebuilds accepted positions using the target’s verified residuals. The JSON reports proposed and accepted tokens, target calls and the verifier mode. The optional `--experimental-batch-verify` scores several target rows together. On the 16-token Coffee control, chunked verification changed the third generated ID from 15 to 18.
+
+On three captured head calls at the start of the Japan request, embedding fusion, final mixed and residual outputs, and all 248,320 vocabulary logits per call matched pinned oMLX bit for bit. The head predicted IDs 11, 25358 and 369. A separate width sweep covered one through eight token rows and all four hidden streams. Widths five through eight each had two fused BF16 values within the frozen tolerance. Widths one through four were bit-exact.
+
+During prompt priming and confirmed-token folding, the head computes only the keys, values, index and position history needed for subsequent predictions. On a three-row fold, six alternating warm pairs took 2.61 ms median for cache-only execution and 9.08 ms for the full head at offset zero. At offset 2,049 the medians were 2.45 ms and 5.84 ms. Every saved cache field, including the sparse index bank at the later offset, matched bit for bit. The next greedy ID and four-stream residual also matched. Use `--full-mtp-history` for this control.
+
+## Loading the original shards
+
+Safetensors payloads in this checkpoint can start on an odd byte. A byte checksum can succeed while subsequent typed GPU reads return incorrect values. The short-token affine kernels use byte-aligned packed readers. The loader copies tensors required by other kernels into aligned storage and keeps them read-only. On the installed backbone, 20,966,151,168 bytes stay file-backed and 45,378,074 bytes use aligned copies.
+
+On the final expert-fusion build, the same bindings used for generation reached GPU-ready in **0.227 s median**, compared with **0.731 s** for raw MLX. The native/reference ratios in five alternating warm-file-cache pairs were **0.096, 0.402, 0.237, 0.408 and 0.317**. An earlier typed-loader run measured 0.234 s and 0.694 s respectively. Every pair touched all 21,011,529,242 bytes and produced the same GPU checksum at nominal thermals, normal pressure and zero new swapouts. The typed reads produced bit-identical layer and logit buffers to an aligned-copy control across 630 captured tensors.
+
+```sh
+"$PY" tools/bench_loader.py pair "$MODEL" build/quench \
+  build/stage_device.dylib build/stages.metallib --native-loader forward
+```
+
+## Checking a completion
+
+Run hardware comparisons in the [isolated benchmark window](step2-handoff.md#reproduce-on-dereks-m5-max). Keep the pinned oMLX package on the reference process's Python path. The reference and candidate run in separate processes. The checker compares all 40 merged residuals, the final mixer and the vocabulary logits at every step, then checks the emitted token sequence. Boundary collection changes latency.
+
+```sh
+"$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/reference" \
+  --ids 279 6511 314 6124 --chunk 4 --tokens 6 --boundaries
+"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 \
+  --tokens 6 --boundaries "$OUT/native" > "$OUT/native.json"
+"$PY" tools/check_forward.py "$OUT/reference" "$OUT/native" "$OUT/native.json"
+"$PY" tools/mtp_reference.py "$MODEL" "$RUN" --ids 279 6511 314 6124 \
+  --chunk 4 --tokens 16 --mtp 3
+"$PY" tools/bench_fixed_tokens.py "$MODEL" "$RUN" "$OUT/latency" --tokens 32 --pairs 5
+```
+
+The matched reference uses oMLX’s in-process batch generator, fixed input IDs, greedy sampling, one request slot and the selected MTP depth. Both arms reserve the last prompt token for a singleton call. The resulting prompt calls have widths 3 and 1 for Japan, and four singleton calls for Coffee. Pass `--omlx-prefill-schedule` to reproduce these boundaries in a standalone native run. An initial Japan control using one four-row call diverged at output 15. The harness checks the complete emitted sequence and whether oMLX activated the draft head.
+
+First-ID latency starts when the newly initialized engine receives the request and includes deferred work. Post-first-ID throughput covers the next 31 tokens. Each process runs one request. These timings exclude executable startup and HTTP transport. Base and MTP use the same prompt boundaries, while each engine follows its own draft-priming policy.
+
+## Matched 32-token baseline before expert fusion
+
+Five alternating comparisons on AC power produced the same 32 greedy IDs in all four arms for each prompt. All 40 requests finished at nominal thermals with normal memory pressure and zero new swapouts. The values below are medians. Peak footprint is the largest observed process footprint across the five trials.
+
+| Prompt | Engine | Decode (tokens/s) | First ID (s) | Peak process footprint (GiB) |
+| --- | --- | ---: | ---: | ---: |
+| Japan | Quench base | 53.82 | 1.683 | 0.353 |
+| Japan | oMLX base | 110.88 | 0.978 | 20.233 |
+| Japan | Quench MTP depth 3 | 46.81 | 1.818 | 0.360 |
+| Japan | oMLX MTP depth 3 | 104.46 | 0.965 | 21.187 |
+| Coffee | Quench base | 54.95 | 1.740 | 0.346 |
+| Coffee | oMLX base | 110.41 | 0.942 | 20.235 |
+| Coffee | Quench MTP depth 3 | 46.39 | 1.840 | 0.351 |
+| Coffee | oMLX MTP depth 3 | 72.04 | 0.878 | 21.187 |
+
+oMLX decoded faster in every matched pair. Native base reached 49% of oMLX throughput on Japan and 50% on Coffee by median paired ratio. Native MTP still called the target 31 times for the 31 post-first-ID tokens in each prompt. The macOS footprint counter accounts for read-only checkpoint mappings differently from MLX allocations. Quench maps 19.53 GiB of backbone data, plus the optional MTP tensors and PLE rows, so the footprint column alone cannot establish total unified-memory savings. Individual timings and numerical acceptance are in the [trial history](../benchmarks/trials.csv).
+
+## Single-token expert fusion
+
+The decoder selects eight routed experts for each token and also evaluates the shared expert. The single-token path operates on those nine rows directly. It preserves the existing BF16 rounding points at the gate, activation, down projection and final combine. This reduced the MoE from 15 GPU dispatches to 6. All expert IDs, weights and final outputs matched bit-for-bit on 145 recorded single-row inputs covering 25 layers and on added cases selecting experts 0 and 255. The isolated stage median fell from 604 to 338 µs.
+
+Across five fresh native A/B pairs on each prompt, median throughput increased from 53.35 to 62.54 tokens/s for Japan and from 54.41 to 63.80 for Coffee. Median paired gains were 17.4% and 17.6%, with wins in five and four pairs respectively. All 20 arms emitted the 32 pinned greedy IDs. GPU time for the 31 decode transitions fell from 361 to 300 ms on Japan and from 362 to 301 ms on Coffee.
+
+Use `--unfused-experts` with the same fixed-token request to reproduce the control. Run `"$PY" tests/moe_one_test.py "$MODEL"` after building to compare both paths with real checkpoint weights and explicitly selected first and last experts.
+
+A separate batched MTP verifier prototype reproduced the 16-token sequences on both prompts by preserving per-row affine arithmetic. Replaying rejected prefixes reduced throughput from 46.33 to 20.94 tokens/s for Coffee and from 45.15 to 24.53 for Japan. The single-row verifier remains the default.
+
+The next host-side target is encoding the remaining per-token Metal operations. A separate requesting-thread profile of 27 warmed Japan trunk calls counted 357 operation encodes and 460 checkpoint byte-range lookups per call. Command encoding was the largest named function by exclusive thread CPU time. Cache more immutable argument tables and their synchronization plans, then repeat the matched comparison. The fused control also measured about 9.7 ms of GPU work per post-first token. Reaching oMLX's roughly 9 ms total on Japan will require further GPU savings as well.
+
+The ordinary 65,536-token oMLX tool request measured a median 12.961 s to the first correct tool fragment at the 2,048-token chunk limit. Full-request native prefill at 64K remains a separate benchmark from short native generation and long-context layer replay. [64K workload and timing](prefill-request-timing.md)

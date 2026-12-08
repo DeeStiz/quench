@@ -2,7 +2,7 @@
 
 ## MLX
 
-The tiling and double-buffered weight staging in [staged.metal](src/staged.metal) follow `qmm_t_nax_staged_impl` and the fragment layout in MLX 0.32.5 (`mlx/backend/metal/kernels/quantized_nax.h` and `steel/gemm/nax.h`), <https://github.com/ml-explore/mlx>. The tiling in [dense_attention.metal](src/dense_attention.metal) follows `attention_nax_dsplit` (`steel/attn/kernels/steel_attention_nax.h`). The short masked-attention reduction in [sparse.metal](src/sparse.metal) follows the partitioning and BF16 rounding in MLX’s `sdpa_vector_2pass` (`mlx/backend/metal/scaled_dot_product_attention.cpp` and `kernels/sdpa_vector.h`). MLX is distributed under the following license.
+The tiling and double-buffered weight staging in [staged.metal](src/staged.metal) follow `qmm_t_nax_staged_impl` and the fragment layout in MLX 0.32.5 (`mlx/backend/metal/kernels/quantized_nax.h` and `steel/gemm/nax.h`), <https://github.com/ml-explore/mlx>. The tiling in [dense_attention.metal](src/dense_attention.metal) follows `attention_nax_dsplit` (`steel/attn/kernels/steel_attention_nax.h`). The short masked-attention reduction in [sparse.metal](src/sparse.metal) follows the partitioning and BF16 rounding in MLX’s `sdpa_vector_2pass` (`mlx/backend/metal/scaled_dot_product_attention.cpp` and `kernels/sdpa_vector.h`). The Q6 vocabulary projection in [vocabulary.metal](src/vocabulary.metal) follows the packed arithmetic in `quantized.h`. The short Q8 PLE projection in [ple.metal](src/ple.metal) follows `affine_qmv_nax` in `quantized_nax.h`. MLX is distributed under the following license.
 
 ```
 MIT License

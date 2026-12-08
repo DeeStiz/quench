@@ -131,10 +131,27 @@ def gate_series(payload, meta):
                 )
 
 
+def fixed_token_series(payload, meta):
+    report = json.loads(payload)
+    for case, data in report["cases"].items():
+        for arm, pairs in data["arms"].items():
+            native = arm.startswith("quench-")
+            revision = meta.get("git_commit", "") if native else report["reference_commit"]
+            lib = report["metallib_sha256"] if native else ""
+            metrics = (("decode_rate", "tokens/s", "rate"), ("first_id", "s", "first"),
+                       ("peak_process_footprint", "bytes", "peak"))
+            for metric, unit, key in metrics:
+                yield (
+                    ("fixed_token_generation", arm, case, metric, unit),
+                    [p[key] for p in pairs], [p["matches"] for p in pairs],
+                    (revision, data["workload_sha256"], lib),
+                )
+
+
 def rows(root, samples):
     files = chain.from_iterable(
         root.rglob(n)
-        for n in ("timings.json", "results.json", "client.jsonl", "timings.jsonl")
+        for n in ("timings.json", "results.json", "client.jsonl", "timings.jsonl", "fixed-tokens.json")
     )
     for p in sorted(files):
         run = p.parent
@@ -146,11 +163,12 @@ def rows(root, samples):
         )
         payload = p.read_bytes()
         sha = hashlib.sha256(payload).hexdigest()
-        series = (
-            gate_series(payload, meta)
-            if p.name == "results.json"
-            else server_series(p, payload, meta)
-        )
+        if p.name == "fixed-tokens.json":
+            series = fixed_token_series(payload, meta)
+        elif p.name == "results.json":
+            series = gate_series(payload, meta)
+        else:
+            series = server_series(p, payload, meta)
         for identity, values, correct, provenance in series:
             fields = [utc, str(run.relative_to(root)), *identity]
             if samples:

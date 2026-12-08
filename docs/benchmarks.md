@@ -4,6 +4,8 @@ The first target is 12.0 seconds to the first correct tool delta on oQ4 with a l
 
 The December 7 pinned run includes cold and warm 64K timings, activation fixtures, representative stage timings, and a measured native router comparison. All 20 native stage cases now pass the frozen numerical checks. The read-only GPU-ready loader has since qualified in all five pairs. [Matched loading measurements](speed-experiments.md#full-backbone-read-only-mapping) [Current results and speed history](step2-parity.md) [Pinned reference and gate results](kernel-gate-run.md)
 
+The native fixed-token gate compares all 40 layer residuals, the final mixer, vocabulary logits and free-running greedy IDs on the Japan and Coffee prompts. Separate runs measure end-to-end decode with boundary collection disabled. The 65,536-token tool-call measurements use pinned oMLX. [Fixed-token numerical and performance checks](fixed-token-generation.md) · [Ordinary 64K request](prefill-request-timing.md)
+
 ## Existing oMLX measurements
 
 The historical December 6, 2026 matched comparison below used an 18-core CPU, 40-core GPU M5 Max MacBook Pro, macOS 27.2.1, and a local oMLX build at `b7a08502be611891f2bfc18639f2b796825fcbb3`. The figures are medians for the Python 3.15.2 JIT-off arm, with two runs. The model was loaded, MTP and SSD embedding offload were enabled, prefill used 16-bit activations, packed KV was disabled, and the server had one request slot and a 28 GiB memory guard. “Cold” here means a prefix-cache miss with the model already resident. Model loading is a separate measurement.

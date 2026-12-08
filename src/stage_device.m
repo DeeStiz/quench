@@ -35,6 +35,11 @@ static NSMutableDictionary<NSNumber *, NSValue *> *mappedRanges;
 static NSMutableArray<StageOp *> *ops;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 static NSMutableArray<id<MTLBuffer>> *constants;
+// A recorded decode layer reuses the same immutable argument tables, including
+// their parameter buffers. Its model and scratch buffers belong to this device.
+static NSMutableArray<NSArray<StageOp *> *> *savedOps;
+static NSMutableArray<NSArray<id<MTLBuffer>> *> *savedConstants;
+static NSMutableSet<id<MTLBuffer>> *retainedConstants;
 
 int stage_open(const char *path) {
   @autoreleasepool {
@@ -133,6 +138,14 @@ int stage_mapped_slice(unsigned source, size_t skip, size_t size) {
     mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(parent.location + skip, size)];
     return (int)index;
   }
+}
+// An aligned copy of an unaligned file tensor has the same read-only binding
+// contract as a file mapping. Preserve subrange and typed host-view support.
+int stage_seal_buffer(unsigned index) {
+  if (index >= buffers.count || mappedRanges[@(index)]) return -1;
+  if (!mappedRanges) mappedRanges = [NSMutableDictionary new];
+  mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(0, buffers[index].length)];
+  return 0;
 }
 uint64_t stage_footprint(void) {
   struct rusage_info_v4 usage = {};
@@ -318,12 +331,33 @@ double stage_run_range(uint32_t begin, uint32_t end) {
   return stage_run_mask(begin, end, NULL);
 }
 uint32_t stage_op_count(void) { return (uint32_t)ops.count; }
+int stage_save_range(uint32_t begin, uint32_t end) {
+  if (end > ops.count || end <= begin || savedOps.count >= 80) return -1;
+  if (!savedOps) {
+    savedOps = [NSMutableArray new];
+    savedConstants = [NSMutableArray new];
+    retainedConstants = [NSMutableSet new];
+  }
+  NSRange range = NSMakeRange(begin, end - begin);
+  [savedOps addObject:[ops subarrayWithRange:range]];
+  NSArray *params = [constants subarrayWithRange:range];
+  [savedConstants addObject:params];
+  [retainedConstants addObjectsFromArray:params];
+  return (int)savedOps.count - 1;
+}
+int stage_replay_saved(uint32_t index) {
+  if (index >= savedOps.count) return -1;
+  [ops addObjectsFromArray:savedOps[index]];
+  [constants addObjectsFromArray:savedConstants[index]];
+  return 0;
+}
 void stage_truncate_ops(uint32_t count) {
   if (count >= ops.count)
     return;
   NSRange tail = NSMakeRange(count, ops.count - count);
   for (NSUInteger i = count; i < constants.count; ++i)
-    [residency removeAllocation:constants[i]];
+    if (![retainedConstants containsObject:constants[i]])
+      [residency removeAllocation:constants[i]];
   [residency commit];
   [ops removeObjectsInRange:tail];
   [constants removeObjectsInRange:tail];
@@ -331,6 +365,9 @@ void stage_truncate_ops(uint32_t count) {
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
 
 void stage_close(void) {
+  savedOps = nil;
+  savedConstants = nil;
+  retainedConstants = nil;
   mappedRanges = nil;
   ops = nil;
   constants = nil;

@@ -1,0 +1,67 @@
+"""Check typed Metal reads of checkpoint payloads behind odd-length headers."""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from native_forward import ForwardDevice
+
+
+class BindingTest(unittest.TestCase):
+    def test_unaligned_uint32_and_bf16_in_affine_projection(self):
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shard"
+            blob = Path(tmp) / "blob"
+            path.symlink_to(blob)
+            manifest = {}
+            with blob.open("wb") as file:
+                file.write(b"odd")
+                # Dot([1]*64, [1,2,3,4]*16) = 160, with exactly one BF16 group.
+                for name, data in (
+                    ("input", np.full(64, 0x3F80, "<u2")),
+                    ("weight", np.full(16, 0x04030201, "<u4")),
+                    ("scales", np.array([0x3F80], "<u2")),
+                    ("biases", np.array([0], "<u2")),
+                ):
+                    manifest[name] = dict(shard=path.name, offset=file.tell(), bytes=data.nbytes)
+                    file.write(data.tobytes())
+            handles = d.bind_extents(Path(tmp), manifest)
+            weight = manifest["weight"]
+            source = np.memmap(path, mode="r", dtype="<u4", offset=weight["offset"], shape=(16,))
+            self.assertEqual(d.upload(source), handles["weight"])
+            sub = d.upload(source[1:4])
+            self.assertIn(sub, d.mapped)
+            self.assertEqual(sub, d.upload(source[1:4]))
+            np.testing.assert_array_equal(d.view(sub, (3,), "uint32"), source[1:4])
+            dense = np.memmap(path, mode="r", dtype="<u2", offset=manifest["input"]["offset"], shape=(64,))
+            aligned_copy = d.upload(dense[1:])
+            self.assertNotIn(aligned_copy, d.byte_aligned)
+            self.assertIn(aligned_copy, d.mapped)
+            np.testing.assert_array_equal(d.view(aligned_copy, (63,), "uint16"), dense[1:])
+
+            # A nested slice can both lose and recover natural GPU alignment.
+            with path.open("rb") as file:
+                mapped = d.map_file(file.fileno(), 0, 64)
+            odd = d.mapped_slice(mapped, 1, 48)
+            with self.assertRaisesRegex(ValueError, "aligned weight binding"):
+                d.op("hc_norm", [mapped, odd, d.dummy], [], (1, 1, 1))
+            aligned = d.mapped_slice(odd, 15, 16)
+            self.assertNotIn(aligned, d.byte_aligned)
+            self.assertEqual(d.view(aligned, (16,), "uint8").tobytes(), blob.read_bytes()[16:32])
+
+            output = d.alloc(2)
+            parameters = [handles[key] for key in ("input", "weight", "scales", "biases")]
+            d.op("affine_vector", [*parameters, output, d.dummy, d.dummy],
+                 [64, 1, 8, 64, 0], (1, 1, 1))
+            d.flush()
+            self.assertEqual(d.read(output, (1,), np.uint16).item(), 0x4320)
+
+
+if __name__ == "__main__":
+    unittest.main()
