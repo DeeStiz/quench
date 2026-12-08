@@ -11,6 +11,7 @@
 #include <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <time.h>
+#include <stdio.h>
 #include <string.h>
 
 void *stage_data(unsigned index);
@@ -34,7 +35,7 @@ int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
 
 enum {
   MAX_OPS = 2048,
-  VARIANTS = 32,
+  VARIANTS = 64,
   MAX_DEPTH = 3, // head folds hold at most this many rows
   HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
   PLE_PAIRS = 8,
@@ -63,9 +64,9 @@ struct qd_decoder {
   uint32_t strides[MAX_SHARDS][3];
   int ple_ready;
   // This step's row reads.
-  int32_t piece_fds[3 * HEADS];
-  uint64_t piece_offsets[3 * HEADS], piece_targets[3 * HEADS];
-  uint32_t piece_sizes[3 * HEADS], pieces;
+  int32_t piece_fds[4 * 3 * HEADS];
+  uint64_t piece_offsets[4 * 3 * HEADS], piece_targets[4 * 3 * HEADS];
+  uint32_t piece_sizes[4 * 3 * HEADS], pieces;
   dispatch_group_t group;
   int reading;
   volatile int read_status;
@@ -76,6 +77,10 @@ struct qd_decoder {
   int mtp;
   uint32_t depth, vocab_limit, head_offset;
   uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
+  // Batched verification.
+  int batch;
+  uint32_t row_tokens[4], conv_state;
+  uint16_t ple_checkpoint[9 * 8192];
   uint16_t verified_hidden[MAX_DEPTH + 1][8192], draft_hidden[2][8192];
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
@@ -183,33 +188,48 @@ double qd_decoder_phase_seconds(const qd_decoder *d, uint32_t i) {
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
-// NGramRows.indices for one token: the file pieces of its unique rows.
-static int ple_plan(qd_decoder *d, uint32_t token) {
+static void advance_history(qd_decoder *d, uint32_t history[2],
+                            const uint32_t *tokens, uint32_t rows) {
+  (void)d;
+  for (uint32_t r = 0; r < rows; ++r) {
+    history[0] = history[1];
+    history[1] = tokens[r];
+  }
+}
+
+// NGramRows.indices for rows tokens after d->history: the file pieces of
+// each token's 16 rows, packed row after row.
+static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
   uint64_t older = d->history[0], last = d->history[1];
-  // An EOS belongs to its preceding segment.
-  if (last == d->eos)
-    older = d->eos;
-  uint64_t mixed = (token * d->multipliers[0]) ^ (last * d->multipliers[1]);
-  uint64_t triple = mixed ^ (older * d->multipliers[2]);
   d->pieces = 0;
-  for (uint32_t h = 0; h < HEADS; ++h) {
-    // A row repeated across heads is read once per head.
-    uint64_t index = d->offsets[h] + (h < PLE_PAIRS ? mixed : triple) % d->sizes[h];
-    uint32_t shard = 0;
-    while (shard < d->shards && index >= d->stops[shard])
-      ++shard;
-    if (shard == d->shards)
-      return fail(d, "invalid global PLE row");
-    uint64_t row = index - (shard ? d->stops[shard - 1] : 0);
-    uint64_t at = (uint64_t)h * ROW;
-    for (uint32_t j = 0; j < 3; ++j) {
-      uint32_t k = d->pieces++;
-      d->piece_fds[k] = d->fds[shard][j];
-      d->piece_offsets[k] = d->starts[shard][j] + row * d->strides[shard][j];
-      d->piece_sizes[k] = d->strides[shard][j];
-      d->piece_targets[k] = at;
-      at += d->strides[shard][j];
+  for (uint32_t r = 0; r < rows; ++r) {
+    uint64_t token = tokens[r];
+    // An EOS belongs to its preceding segment.
+    if (last == d->eos)
+      older = d->eos;
+    uint64_t mixed = (token * d->multipliers[0]) ^ (last * d->multipliers[1]);
+    uint64_t triple = mixed ^ (older * d->multipliers[2]);
+    for (uint32_t h = 0; h < HEADS; ++h) {
+      // A row repeated across heads is read once per head.
+      uint64_t index = d->offsets[h] + (h < PLE_PAIRS ? mixed : triple) % d->sizes[h];
+      uint32_t shard = 0;
+      while (shard < d->shards && index >= d->stops[shard])
+        ++shard;
+      if (shard == d->shards)
+        return fail(d, "invalid global PLE row");
+      uint64_t row = index - (shard ? d->stops[shard - 1] : 0);
+      uint64_t at = (uint64_t)(r * HEADS + h) * ROW;
+      for (uint32_t j = 0; j < 3; ++j) {
+        uint32_t k = d->pieces++;
+        d->piece_fds[k] = d->fds[shard][j];
+        d->piece_offsets[k] = d->starts[shard][j] + row * d->strides[shard][j];
+        d->piece_sizes[k] = d->strides[shard][j];
+        d->piece_targets[k] = at;
+        at += d->strides[shard][j];
+      }
     }
+    older = last;
+    last = token;
   }
   return 0;
 }
@@ -359,24 +379,27 @@ static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
   return 0;
 }
 
-// One trunk token; verify writes the greedy ID to the MTP row token.
-static int trunk_step(qd_decoder *d, uint32_t token, int verify,
-                      uint32_t *next) {
+// Append rows (1-4) trunk tokens. verify writes row r's greedy ID to
+// vocab.row_token.<r> (NativeTarget.verify) and, for more than one row, keeps
+// each row's state for restore_prefix. The PLE history advances by all rows.
+static int trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
+                      int verify, uint32_t *next) {
   d->error[0] = 0;
   if (d->broken)
     return fail(d, "an earlier decode step failed");
   if (!d->ple_ready)
     return fail(d, "PLE tables are not set");
-  if (token >= VOCAB)
-    return fail(d, "token outside the vocabulary");
+  for (uint32_t r = 0; r < rows; ++r)
+    if (tokens[r] >= VOCAB)
+      return fail(d, "token outside the vocabulary");
   double t0 = now();
-  // The rows depend only on the token and its history; read them while the
-  // graph is built and encoded, and wait just before the commit.
-  if (ple_plan(d, token) || ple_start(d))
+  // The rows depend only on the tokens and their history; read them while
+  // the graph is built and encoded, and wait just before the commit.
+  if (ple_plan(d, tokens, rows) || ple_start(d))
     return -1;
   uint32_t count;
-  int status = verify ? qd_build_verify(d->model, d->position, d->bank, d->ops,
-                                        MAX_OPS, &count)
+  int status = verify ? qd_build_verify_rows(d->model, d->position, d->bank,
+                                             rows, d->ops, MAX_OPS, &count)
                       : qd_build(d->model, d->position, d->bank, d->ops,
                                  MAX_OPS, &count);
   uint32_t *ids = stage_data(d->ids);
@@ -386,8 +409,10 @@ static int trunk_step(qd_decoder *d, uint32_t token, int verify,
     ple_finish(d);
     return -1;
   }
-  ids[0] = token;
-  positions[0] = (int32_t)d->position;
+  for (uint32_t r = 0; r < rows; ++r) {
+    ids[r] = tokens[r];
+    positions[r] = (int32_t)(d->position + r);
+  }
   double t1 = now();
   d->phases[0] += t1 - t0;
   status = submit(d, count, ple_finish, t1);
@@ -396,19 +421,25 @@ static int trunk_step(qd_decoder *d, uint32_t token, int verify,
       ple_finish(d);
     return -1;
   }
-  d->history[0] = d->history[1];
-  d->history[1] = token;
-  d->position += 1;
+  advance_history(d, d->history, tokens, rows);
+  d->position += rows;
   d->bank = 1 - d->bank;
-  uint32_t winner = *(const uint32_t *)stage_data(verify ? d->row_token : d->token);
   // The argmax reports the vocabulary size for nonfinite logits; the state
   // has advanced, so the session cannot continue.
-  if (winner >= VOCAB) {
-    d->broken = 1;
-    return fail(d, "nonfinite vocabulary logits");
+  for (uint32_t r = 0; r < rows; ++r) {
+    uint32_t out = !verify ? d->token : r ? d->row_tokens[r] : d->row_token;
+    next[r] = *(const uint32_t *)stage_data(out);
+    if (next[r] >= VOCAB) {
+      d->broken = 1;
+      return fail(d, "nonfinite vocabulary logits");
+    }
   }
-  *next = winner;
   return 0;
+}
+
+static int trunk_step(qd_decoder *d, uint32_t token, int verify,
+                      uint32_t *next) {
+  return trunk_rows(d, &token, 1, verify, next);
 }
 
 int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
@@ -432,7 +463,7 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
 // (native_mtp.speculative_greedy without batch_verify).
 
 int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
-                   uint32_t head_offset) {
+                   uint32_t head_offset, int batch) {
   if (!depth || depth > MAX_DEPTH || !vocab_limit || vocab_limit > VOCAB)
     return fail(d, "unsupported draft depth or vocabulary");
   qd_model *m = d->model;
@@ -443,6 +474,17 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
       qd_binding(m, "io.residual.0", &d->residual[0]) ||
       qd_binding(m, "io.residual.1", &d->residual[1]))
     return fail(d, qd_error(m));
+  if (batch) {
+    char name[32];
+    for (uint32_t j = 0; j < 4; ++j) {
+      snprintf(name, sizeof name, "vocab.row_token.%u", j);
+      if (qd_binding(m, name, &d->row_tokens[j]))
+        return fail(d, qd_error(m));
+    }
+    if (qd_binding(m, "ple.conv_state", &d->conv_state))
+      return fail(d, qd_error(m));
+  }
+  d->batch = batch;
   d->mtp = 1;
   d->depth = depth;
   d->vocab_limit = vocab_limit;
@@ -492,6 +534,33 @@ static int head_advance(qd_decoder *d, uint32_t rows, const uint16_t *hidden,
   return 0;
 }
 
+// NativeForward.restore_prefix after a batched verify from start: keep the
+// first count rows. The PLE convolution window returns to its host checkpoint
+// and the graph replays the kept rows into it.
+static int restore_prefix(qd_decoder *d, uint32_t start,
+                          const uint32_t history[2], const uint32_t *tokens,
+                          uint32_t count) {
+  double t0 = now();
+  uint16_t *conv = stage_data(d->conv_state);
+  if (!conv)
+    return fail(d, "unmapped PLE convolution state");
+  memcpy(conv, d->ple_checkpoint, sizeof d->ple_checkpoint);
+  uint32_t ops;
+  if (qd_build_restore(d->model, start, d->bank, count, d->ops, MAX_OPS, &ops)) {
+    d->broken = 1;
+    return fail(d, qd_error(d->model));
+  }
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  if (submit(d, ops, NULL, t1))
+    return -1;
+  d->position = start + count;
+  d->history[0] = history[0];
+  d->history[1] = history[1];
+  advance_history(d, d->history, tokens, count);
+  return 0;
+}
+
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
@@ -521,9 +590,32 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         drafts[drafted++] = token;
       source = next;
     }
-    // A rejected token never reaches the trunk's KV, recurrent or PLE history.
     uint32_t verified[MAX_DEPTH + 1], rows = 0, keep = 0;
-    for (uint32_t i = 0; i <= count; ++i) {
+    if (d->batch) {
+      // Verify the pending token and all guesses in one submission, then keep
+      // the accepted prefix (speculative_greedy with batch_verify).
+      uint32_t inputs[MAX_DEPTH + 1] = {pending};
+      memcpy(inputs + 1, guesses, count * sizeof *guesses);
+      uint32_t start = d->position, history[2] = {d->history[0], d->history[1]};
+      if (count) {
+        const uint16_t *conv = stage_data(d->conv_state);
+        if (!conv)
+          return fail(d, "unmapped PLE convolution state");
+        memcpy(d->ple_checkpoint, conv, sizeof d->ple_checkpoint);
+      }
+      if (trunk_rows(d, inputs, count + 1, 1, verified))
+        return -1;
+      const uint16_t *rows_out = stage_data(d->residual[d->bank]);
+      memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
+      ++calls;
+      while (keep < count && verified[keep] == guesses[keep])
+        ++keep;
+      if (keep < count && restore_prefix(d, start, history, inputs, keep + 1))
+        return -1;
+      rows = keep + 1;
+    }
+    // A rejected token never reaches the trunk's KV, recurrent or PLE history.
+    for (uint32_t i = 0; !d->batch && i <= count; ++i) {
       uint32_t input = i ? guesses[i - 1] : pending;
       if (trunk_step(d, input, 1, &verified[rows]))
         return -1;

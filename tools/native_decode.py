@@ -48,7 +48,9 @@ def declare(lib):
     lib.qd_decoder_run.argtypes = [p, u, u, P32, ct.POINTER(ct.c_double)]
     lib.qd_decoder_phase_seconds.argtypes = [p, u]
     lib.qd_decoder_phase_seconds.restype = ct.c_double
-    lib.qd_decoder_mtp.argtypes = [p, u, u, u]
+    lib.qd_build_verify_rows.argtypes = [p, u, u, u, ct.POINTER(Op), u, P32]
+    lib.qd_build_restore.argtypes = [p, u, u, u, ct.POINTER(Op), u, P32]
+    lib.qd_decoder_mtp.argtypes = [p, u, u, u, ct.c_int]
     lib.qd_decoder_head_offset.argtypes = [p]
     lib.qd_decoder_head_offset.restype = u
     lib.qd_decoder_speculate.argtypes = [p, u, ct.POINTER(ct.c_uint16), u, P32, P32, P32]
@@ -82,10 +84,41 @@ def head_state(head):
     return {f"state.mtp.{role}": handle for role, handle in roles.items()}
 
 
+def batch_state(d, engine, vocab, ple):
+    """Role name -> handle for batched verification, shared with the Python runner.
+
+    The Python runner creates these lazily; creating them here first makes
+    both paths use the same buffers (about 258 MB of recurrent snapshots).
+    """
+    roles = {}
+    for i, kind in enumerate(engine.types):
+        if kind == "linear_attention":
+            prefix = f"{engine.model}.layers.{i}"
+            if prefix not in d.verify_state_buffers:
+                d.verify_state_buffers[prefix] = (d.persistent_alloc(4 * 3 * 8192 * 2),
+                                                  d.persistent_alloc(4 * 32 * 128 * 128 * 4))
+            conv, state = d.verify_state_buffers[prefix]
+            roles[f"state.layers.{i}.conv_snapshots"] = conv
+            roles[f"state.layers.{i}.state_snapshots"] = state
+    if not hasattr(ple, "verify_normed"):
+        ple.verify_normed = d.persistent_alloc(4 * 8192 * 2)
+    if not hasattr(engine, "accepted_residual"):
+        engine.accepted_residual = d.persistent_alloc(8192 * 2)
+    for rows in (3, 4):
+        if rows not in vocab.batch_scores:
+            vocab.batch_scores[rows] = d.persistent_alloc(rows * vocab.size * 2)
+        roles[f"vocab.batch_scores.{rows}"] = vocab.batch_scores[rows]
+    while len(vocab.row_tokens) < 4:
+        vocab.row_tokens.append(d.persistent_alloc(4))
+    roles.update({f"vocab.row_token.{j}": vocab.row_tokens[j] for j in range(4)})
+    roles.update({"ple.verify_normed": ple.verify_normed, "io.accepted_residual": engine.accepted_residual})
+    return roles
+
+
 class NativeModel:
     """A prepared C decode graph bound to the Python runner's buffers."""
 
-    def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None):
+    def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None, batch=False):
         d = self.d = device
         self.lib = lib = d.api
         declare(lib)
@@ -110,7 +143,8 @@ class NativeModel:
             if key not in vocab.embedding_buffers:
                 vocab.embedding_buffers[key] = d.persistent_alloc(32 * 4), d.persistent_alloc(32 * 4 * 2048 * 2)
             ids, embedded = vocab.embedding_buffers[key]
-            self.packed = d.persistent_alloc(16 * 80) if packed is None else packed
+            # Up to four rows of 16 packed n-gram rows.
+            self.packed = d.persistent_alloc(4 * 16 * 80) if packed is None else packed
             roles = {"dummy": d.dummy, "io.ids": ids, "io.embedded": embedded, "io.positions": positions,
                      "io.boundary": boundary, "io.output": output, "io.gate": gate, "io.mixed": mixed,
                      "vocab.scores": vocab.scores, "vocab.winners": vocab.winners, "vocab.token": vocab.token,
@@ -126,6 +160,8 @@ class NativeModel:
                 roles.update({"mtp.ids": self.head_ids, "mtp.embedded": self.head_embedded,
                               "mtp.hidden": self.head_hidden, "mtp.positions": self.head_positions,
                               "vocab.row_token.0": vocab.row_tokens[0], **head_state(head)})
+            if head is not None and batch:
+                roles.update(batch_state(d, engine, vocab, ple))
             for name, handle in roles.items():
                 self.bind(name, handle)
             self.check(lib.qd_prepare(self.handle), "prepare")
@@ -211,8 +247,8 @@ class NativeDecoder:
             self.check(status)
         return result.value
 
-    def speculate(self, head, first, first_hidden, max_tokens, depth):
-        """native_mtp.speculative_greedy with single-row verification, in C.
+    def speculate(self, head, first, first_hidden, max_tokens, depth, batch_verify=False):
+        """native_mtp.speculative_greedy (single-row or batched verification) in C.
 
         Returns the tokens, the stats dict and every draft guess. The head's
         offset follows the C loop.
@@ -220,7 +256,8 @@ class NativeDecoder:
         hidden = np.ascontiguousarray(first_hidden, dtype=np.uint16).reshape(-1)
         if hidden.size != 8192:
             raise ValueError("MTP needs one four-stream residual")
-        self.check(self.lib.qd_decoder_mtp(self.handle, depth, head.draft_vocab_limit, head.offset))
+        self.check(self.lib.qd_decoder_mtp(self.handle, depth, head.draft_vocab_limit, head.offset,
+                                            int(batch_verify)))
         tokens = (ct.c_uint32 * max_tokens)()
         drafts = (ct.c_uint32 * max(1, max_tokens * depth))()
         stats = (ct.c_uint32 * 5)()
@@ -232,7 +269,8 @@ class NativeDecoder:
             self.engine.failed = True
             self.check(status)
         proposed, accepted, calls, blocks, drafted = stats
-        return list(tokens), {"verifier": "single_row", "proposed": proposed,
+        verifier = "experimental_batch" if batch_verify else "single_row"
+        return list(tokens), {"verifier": verifier, "proposed": proposed,
                               "accepted": accepted, "target_calls": calls,
                               "verification_blocks": blocks,
                               "replayed_prefixes": 0}, list(drafts[:drafted])

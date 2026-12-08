@@ -51,6 +51,15 @@ static const qd_signature signatures[] = {
     {"vocab_project_q6", 5, BIT(4)},
     {"mtp_add_embedding", 3, BIT(2)},
     {"mtp_input_norm", 3, BIT(2)},
+    {"affine_vector_three", 5, BIT(4)},
+    {"affine_vector_four", 5, BIT(4)},
+    {"causal_conv_checkpoints", 6, BIT(3) | BIT(4) | BIT(5)},
+    {"delta_scan_checkpoints", 6, BIT(3) | BIT(4) | BIT(5)},
+    {"forward_copy_bf16", 2, BIT(1)},
+    {"vocab_project_q6_three", 5, BIT(4)},
+    {"vocab_project_q6_four", 5, BIT(4)},
+    {"checkpoint_select_u16", 2, BIT(1)},
+    {"checkpoint_select_f32", 2, BIT(1)},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

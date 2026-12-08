@@ -60,6 +60,19 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
 // MTP verifier does.
 int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
                     uint32_t max, uint32_t *count);
+// NativeTarget.verify of 1 to 4 rows: tokens in io.ids at positions from
+// io.positions; row r's greedy ID goes to "vocab.row_token.<r>". More than one
+// row needs the batched-verification bindings and keeps each row's recurrent
+// and PLE state for qd_build_restore.
+int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
+                         uint32_t rows, qd_op *ops, uint32_t max,
+                         uint32_t *count);
+// NativeForward.restore_prefix: after a verify from `position` that left the
+// trunk on `bank`, keep the first `count` (1-3) rows' PLE convolution,
+// recurrent state and residual ("io.accepted_residual").
+int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
+                     uint32_t count, qd_op *ops, uint32_t max,
+                     uint32_t *out_count);
 // One draft-head advance at head cache offset. predict: one row, full layer,
 // mixer and greedy over the first vocab_limit IDs into "vocab.token";
 // *residual receives the scratch buffer holding the next draft hidden row.
@@ -105,10 +118,12 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next);
 int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
                    uint32_t *out, double *seconds);
 
-// MTP with the checkpoint draft head and single-row verification. Configure
-// depth (1-3), the draft vocabulary limit and the head's cache offset.
+// MTP with the checkpoint draft head. Configure depth (1-3), the draft
+// vocabulary limit and the head's cache offset. Verification is single-row,
+// or with batch one submission per block followed by restore_prefix on a
+// rejected guess (needs the batched-verification bindings).
 int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
-                   uint32_t head_offset);
+                   uint32_t head_offset, int batch);
 uint32_t qd_decoder_head_offset(const qd_decoder *d);
 // Generate max_tokens starting with first, whose trunk residual is
 // first_hidden (8192 BF16 values); the last token stays pending. drafts, if
