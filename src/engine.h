@@ -38,7 +38,7 @@ typedef struct {
 } qd_engine_options;
 
 typedef struct {
-  double bind_s, prewarm_s, first_id_s, decode_wall_s, decode_gpu_s;
+  double bind_s, prewarm_s, reset_s, first_id_s, decode_wall_s, decode_gpu_s;
   uint32_t chunks, prewarm_variants, variants, overlapped;
   uint32_t mtp[4]; // proposed, accepted, target calls, verification blocks
 } qd_engine_result;
@@ -47,8 +47,10 @@ typedef struct qd_engine qd_engine;
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);
-// One request per engine: tokens IDs into out, the first from prefill. The
-// prompt and output must stay below position 1,023 and within the capacity.
+// tokens IDs into out, the first from prefill. The prompt and output must
+// stay below position 1,023 and within the capacity. Each request after the
+// first zeroes the state (reset_s); after a failed request the engine refuses
+// more.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r);
 const char *qd_engine_error(const qd_engine *e);

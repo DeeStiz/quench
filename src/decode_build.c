@@ -128,6 +128,12 @@ struct qd_model {
   uint32_t byte_aligned_size;
   // qd_model_own_state: create unbound roles (and the batch roles).
   int own_state, own_batch;
+  // Buffers created here, zeroed again by qd_model_reset_state.
+  struct created {
+    uint32_t handle;
+    uint64_t size;
+  } *created;
+  uint32_t created_count, created_capacity;
   char error[256];
 };
 
@@ -174,6 +180,7 @@ void qd_model_free(qd_model *m) {
   for (uint32_t i = 0; i < m->pool_count; ++i)
     free(m->pools[i].handles);
   free(m->byte_aligned);
+  free(m->created);
   free(m);
 }
 
@@ -286,6 +293,19 @@ static uint32_t need(qd_model *m, uint64_t size, const char *format, ...) {
   return b->handle;
 }
 
+static int remember(qd_model *m, uint32_t handle, uint64_t size) {
+  if (m->created_count == m->created_capacity) {
+    uint32_t capacity = m->created_capacity ? 2 * m->created_capacity : 64;
+    struct created *grown = realloc(m->created, capacity * sizeof *grown);
+    if (!grown)
+      return -1;
+    m->created = grown;
+    m->created_capacity = capacity;
+  }
+  m->created[m->created_count++] = (struct created){handle, size};
+  return 0;
+}
+
 // A state or I/O role: bound by the caller, or with qd_model_own_state a
 // zero-filled buffer of size bytes created here.
 static uint32_t role(qd_model *m, uint64_t size, const char *format, ...) {
@@ -297,13 +317,26 @@ static uint32_t role(qd_model *m, uint64_t size, const char *format, ...) {
   if (m->own_state && !slot(m, name)->name && !m->error[0]) {
     int created = stage_buffer(size);
     void *data = created < 0 ? NULL : stage_data((unsigned)created);
-    if (!data || qd_bind(m, name, (uint32_t)created, size)) {
+    if (!data || qd_bind(m, name, (uint32_t)created, size) ||
+        remember(m, (uint32_t)created, size)) {
       fail(m, "cannot create %s", name);
       return 0;
     }
     memset(data, 0, size);
   }
   return need(m, size, "%s", name);
+}
+
+int qd_model_reset_state(qd_model *m) {
+  if (!m->own_state)
+    return fail(m, "the model does not own its state");
+  for (uint32_t i = 0; i < m->created_count; ++i) {
+    void *data = stage_data(m->created[i].handle);
+    if (!data)
+      return fail(m, "cannot reset a created buffer");
+    memset(data, 0, m->created[i].size);
+  }
+  return 0;
 }
 
 void qd_model_own_state(qd_model *m, int batch) {
@@ -533,7 +566,8 @@ int qd_prepare(qd_model *m) {
         if (qd_binding(m, name, &handle)) {
           int created = stage_buffer(size);
           m->error[0] = 0;
-          if (created < 0 || qd_bind(m, name, (uint32_t)created, size)) {
+          if (created < 0 || qd_bind(m, name, (uint32_t)created, size) ||
+              (m->own_state && remember(m, (uint32_t)created, size))) {
             fail(m, "cannot create %s", name);
             break;
           }
