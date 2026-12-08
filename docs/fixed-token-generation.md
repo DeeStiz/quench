@@ -105,7 +105,7 @@ Across five fresh native A/B pairs on each prompt, median throughput increased f
 
 Use `--unfused-experts` with the same fixed-token request to reproduce the control. Run `"$PY" tests/moe_one_test.py "$MODEL"` after building to compare both paths with real checkpoint weights and explicitly selected first and last experts.
 
-Without `--mtp`, decode steps below position 1,023 run in the native C loop. With `--mtp 1` to `3`, with single-row or `--experimental-batch-verify` verification, the whole MTP loop runs in C when the request stays below position 1,024. `--python-decode` keeps either in the Python runner. Run `"$PY" tests/native_decode_test.py "$MODEL" IDS_FILE` to check the C graph and loop against the Python runner; see [native engine](native-engine.md).
+Without `--mtp`, decode steps below position 1,023 run in the native C loop. With `--mtp 1` to `3`, with single-row or `--experimental-batch-verify` verification, the whole MTP loop runs in C when the request stays below position 1,024. `--python-decode` keeps either in the Python runner. When the C loop decodes and the prompt has at most 1,023 IDs, the C loop also prefills it, folding the prompt into the draft head with MTP; `--python-prefill` keeps prefill in Python. Run `"$PY" tests/native_decode_test.py "$MODEL" IDS_FILE` to check the C graph and loop against the Python runner; see [native engine](native-engine.md).
 
 The opt-in batched MTP verifier can restore accepted recurrent prefixes without replaying them. Matched measurements, coverage and the remaining token-parity limitation are in [experimental batched verification](experimental-verifier.md). The single-row verifier remains the default.
 

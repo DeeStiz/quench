@@ -143,6 +143,16 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next);
 int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
                    uint32_t *out, double *seconds);
 
+// Prefill count prompt IDs from the decoder's position in chunks of chunks[i]
+// rows (1-8 each, covering the prompt) and write the greedy ID after the
+// prompt to next. With MTP configured, each chunk's residual rows and the
+// prompt IDs after them are folded into the draft head (NativeMTP.prime).
+// hidden, if not NULL, receives the last row's residual (8192 BF16 values);
+// seconds, if not NULL, each chunk's wall time. Positions stay below 1,024.
+int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
+                       const uint32_t *chunks, uint32_t chunk_count,
+                       uint32_t *next, uint16_t *hidden, double *seconds);
+
 // MTP with the checkpoint draft head. Configure depth (1-3), the draft
 // vocabulary limit and the head's cache offset. Verification is single-row,
 // or with batch one submission per block followed by restore_prefix on a

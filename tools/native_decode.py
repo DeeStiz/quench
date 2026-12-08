@@ -57,6 +57,9 @@ def declare(lib):
     lib.qd_decoder_head_offset.argtypes = [p]
     lib.qd_decoder_head_offset.restype = u
     lib.qd_decoder_overlap.argtypes = [p, ct.c_int]
+    lib.qd_build_prefill.argtypes = [p, u, u, u, ct.c_int, ct.POINTER(Op), u, P32]
+    lib.qd_decoder_prefill.argtypes = [p, P32, u, P32, u, P32, ct.POINTER(ct.c_uint16),
+                                       ct.POINTER(ct.c_double)]
     lib.qd_decoder_overlapped.argtypes = [p]
     lib.qd_decoder_overlapped.restype = u
     lib.qd_decoder_speculate.argtypes = [p, u, ct.POINTER(ct.c_uint16), u, P32, P32, P32]
@@ -124,7 +127,8 @@ def batch_state(d, engine, vocab, ple):
 class NativeModel:
     """A prepared C decode graph bound to the Python runner's buffers."""
 
-    def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None, batch=False):
+    def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None, batch=False,
+                 prefill=False):
         d = self.d = device
         self.lib = lib = d.api
         declare(lib)
@@ -149,8 +153,8 @@ class NativeModel:
             if key not in vocab.embedding_buffers:
                 vocab.embedding_buffers[key] = d.persistent_alloc(32 * 4), d.persistent_alloc(32 * 4 * 2048 * 2)
             ids, embedded = vocab.embedding_buffers[key]
-            # Up to four rows of 16 packed n-gram rows.
-            self.packed = d.persistent_alloc(4 * 16 * 80) if packed is None else packed
+            # Up to eight rows (a prefill chunk) of 16 packed n-gram rows.
+            self.packed = d.persistent_alloc(8 * 16 * 80) if packed is None else packed
             roles = {"dummy": d.dummy, "io.ids": ids, "io.embedded": embedded, "io.positions": positions,
                      "io.boundary": boundary, "io.output": output, "io.gate": gate, "io.mixed": mixed,
                      "vocab.scores": vocab.scores, "vocab.winners": vocab.winners, "vocab.token": vocab.token,
@@ -170,6 +174,15 @@ class NativeModel:
                 roles.update(batch_state(d, engine, vocab, ple))
             for name, handle in roles.items():
                 self.bind(name, handle)
+            if prefill:
+                # 8-row chunks read aligned copies of the shared down projection.
+                for i in range(len(kinds)):
+                    base = f"{engine.model}.layers.{i}.mlp.shared_expert.down_proj."
+                    for suffix in ("weight", "scales", "biases"):
+                        handle = self.bound[base + suffix]
+                        aligned = d.aligned_weight(handle)
+                        if aligned != handle:
+                            self.bind(base + suffix + "@aligned", aligned)
             self.check(lib.qd_prepare(self.handle), "prepare")
         except BaseException:
             self.close()
@@ -235,6 +248,33 @@ class NativeDecoder:
             raise RuntimeError("the Python session cannot hand over")
         self.check(self.lib.qd_decoder_start(self.handle, e.position, e.bank, *ple.history))
         self.gpu_start = self.gpu_seconds()
+
+    def prefill(self, ids, chunks, head=None, depth=0, batch_verify=False):
+        """Prefill the prompt in C from the Python session's position (normally 0).
+
+        chunks lists each chunk's rows. With head, its cache is primed as
+        NativeMTP.prime would. Returns the next ID, the last residual row and
+        each chunk's seconds; the Python session then continues from C.
+        """
+        if head is not None:
+            self.check(self.lib.qd_decoder_mtp(self.handle, depth, head.draft_vocab_limit, head.offset,
+                                                int(batch_verify)))
+        self.start()
+        hidden = np.zeros(8192, np.uint16)
+        seconds = (ct.c_double * len(chunks))()
+        result = ct.c_uint32()
+        status = self.lib.qd_decoder_prefill(
+            self.handle, (ct.c_uint32 * len(ids))(*ids), len(ids), (ct.c_uint32 * len(chunks))(*chunks),
+            len(chunks), ct.byref(result), hidden.ctypes.data_as(ct.POINTER(ct.c_uint16)), seconds)
+        if head is not None:
+            head.offset = self.lib.qd_decoder_head_offset(self.handle)
+        if status:
+            self.engine.failed = True
+            self.check(status)
+        self.finish()
+        # Phase totals from here on describe decoding.
+        self.phase_base = self.phases()
+        return result.value, hidden, list(seconds)
 
     def run(self, token, count):
         """Decode count tokens after token in C; returns the IDs and step times."""
@@ -310,7 +350,9 @@ class NativeDecoder:
     PHASES = ("build", "patch", "setup", "encode", "commit", "gpu_start", "wake", "ple_wait")
 
     def phases(self):
-        return {name: self.lib.qd_decoder_phase_seconds(self.handle, i) for i, name in enumerate(self.PHASES)}
+        base = getattr(self, "phase_base", {})
+        return {name: self.lib.qd_decoder_phase_seconds(self.handle, i) - base.get(name, 0.0)
+                for i, name in enumerate(self.PHASES)}
 
     def close(self):
         if self.handle:

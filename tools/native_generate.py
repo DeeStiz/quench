@@ -62,13 +62,13 @@ def generate(a, device, resources):
     if (head and not diagnostics and not a.full_mtp_history
             and a.mtp <= 3 and len(a.ids) + a.tokens - 1 <= LIMIT):
         model = NativeModel(device, weights, engine, vocab, ple, head=head,
-                            batch=a.experimental_batch_verify)
+                            batch=a.experimental_batch_verify, prefill=not a.python_prefill)
         resources.callback(model.close)
         native_mtp = NativeDecoder(model, engine, ple)
         resources.callback(native_mtp.close)
     if not (a.python_decode or head or a.boundaries or a.profile_dispatches or a.rebuild_layers
             or a.copy_boundaries or a.unfused_experts):
-        model = NativeModel(device, weights, engine, vocab, ple)
+        model = NativeModel(device, weights, engine, vocab, ple, prefill=not a.python_prefill)
         resources.callback(model.close)
         native = NativeDecoder(model, engine, ple)
         resources.callback(native.close)
@@ -92,7 +92,23 @@ def generate(a, device, resources):
     offset = 0
     decode_cpu = decode_gpu = 0.0
     request_start = perf_counter()
-    for step in range(count):
+    # The C loop prefills every chunk when the decode or MTP loop runs in C
+    # and the prompt stays in the short-context graph.
+    c_prefill = native_mtp or native
+    if a.python_prefill or len(a.ids) > LIMIT:
+        c_prefill = None
+    first_step = 0
+    if c_prefill is not None:
+        next_id, hidden_row, seconds = c_prefill.prefill(
+            a.ids, [len(c) for c in chunks], head=head if c_prefill is native_mtp else None,
+            depth=a.mtp, batch_verify=a.experimental_batch_verify)
+        first_id_at = last_id_at = perf_counter()
+        generated.append(next_id)
+        timings.extend(seconds)
+        residual = hidden_row.reshape(1, 8192)
+        offset = len(a.ids)
+        first_step = len(chunks)
+    for step in range(first_step, count):
         tokens = chunks[step] if step < len(chunks) else [generated[-1]]
         if native is not None and step >= len(chunks):
             # One call decodes every step the C graph covers.
@@ -190,6 +206,7 @@ def generate(a, device, resources):
                 step_s=timings, decode_wall_s=decode_wall,
                 decode_gpu_s=decode_gpu, decode_process_cpu_s=decode_cpu,
                 decode_tokens_s=(a.tokens - 1)/decode_wall if a.tokens > 1 else None,
+                native_prefill=c_prefill is not None,
                 native_decode_steps=native_steps, native_prewarm=prewarm, native_overlapped_verifications=native_overlapped,
                 native_host_ms_per_token=native_phases,
                 diagnostics=bool(a.boundaries), saved_layers=len(device.saved_layers),
@@ -239,6 +256,8 @@ def main():
                    help="decode in the Python runner instead of the native C loop (control)")
     p.add_argument("--no-prewarm", action="store_true",
                    help="encode native graphs on first use during decode instead of at setup (control)")
+    p.add_argument("--python-prefill", action="store_true",
+                   help="prefill in the Python runner instead of the native C loop (control)")
     p.add_argument("--no-overlap", action="store_true",
                    help="encode each batched verification after its drafts are read instead of while they run (control)")
     p.add_argument("--rebuild-layers", action="store_true", help="measure the per-token encoder control")
