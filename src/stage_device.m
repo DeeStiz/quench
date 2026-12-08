@@ -183,6 +183,44 @@ int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
   return 0;
 }
 
+// Reads count small file pieces concurrently into dst. PLE rows are scattered
+// across an 11.9 GiB table, so serial reads of cold rows wait on the SSD one at
+// a time. Each piece must fit in one pread call. Returns -1 with errno set if
+// any piece fails or comes back short.
+int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
+                       const uint32_t *sizes, const uint64_t *targets,
+                       uint32_t count, void *dst) {
+  if (!count) return 0;
+  if (!fds || !offsets || !sizes || !targets || !dst) {
+    errno = EINVAL;
+    return -1;
+  }
+  __block int failure = 0;
+  char *base = dst;
+  dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    char *out = base + targets[i];
+    size_t left = sizes[i];
+    off_t at = (off_t)offsets[i];
+    while (left) {
+      ssize_t n = pread(fds[i], out, left, at);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0) {
+        __atomic_store_n(&failure, n ? errno : EIO, __ATOMIC_RELAXED);
+        return;
+      }
+      out += n;
+      left -= (size_t)n;
+      at += n;
+    }
+  });
+  if (failure) {
+    errno = failure;
+    return -1;
+  }
+  return 0;
+}
+
 uint64_t stage_bytes(void) { return gpu.currentAllocatedSize; }
 int stage_thermal(void) { return (int)NSProcessInfo.processInfo.thermalState; }
 

@@ -57,7 +57,14 @@ def main():
     ids = ids[:sum(sizes)]
     indices, history = table.indices(ids, (eos, eos))
     assert indices[:16] == indices[48:64] and history == tuple(ids[-2:])
-    assert len(table.gather(indices)) == len(ids) * 16 * 20
+    serial = table.gather(indices)
+    assert len(serial) == len(ids) * 16 * 20
+    import ctypes
+    assert table.attach_reader(ctypes.CDLL(str(args.device)))
+    assert np.array_equal(table.gather(indices), serial)
+    rng = np.random.default_rng(7)
+    spread = [int(i) for i in rng.integers(0, table.stops[-1], 64)] + indices[:5]
+    assert np.array_equal(table.gather(spread), table.gather_serial(spread))
     table.close()
     if args.host:
         print("PLE host row lookup passed")

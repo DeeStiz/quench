@@ -3,6 +3,7 @@
 from bisect import bisect_right
 from contextlib import ExitStack
 import json
+import ctypes as ct
 import operator
 import os
 from pathlib import Path
@@ -42,6 +43,8 @@ class NGramRows:
         if any(m < 0 or (self.vocab - 1) * m >= 2**63 for m in self.multipliers):
             raise ValueError("invalid PLE hash multipliers")
 
+        # Set by attach_reader when the native library can read rows concurrently.
+        self.reader = None
         self.tables = []
         self.stops = []
         self.files = ExitStack()
@@ -92,7 +95,52 @@ class NGramRows:
             history = [last, token]
         return selected, tuple(history)
 
+    def attach_reader(self, api):
+        """Use the native concurrent reader; cold rows otherwise cost one SSD wait each."""
+        fn = getattr(api, "stage_pread_gather", None)
+        if fn is None:
+            return False
+        fn.argtypes = [ct.c_void_p] * 4 + [ct.c_uint32, ct.c_void_p]
+        fn.restype = ct.c_int
+        self.reader = fn
+        return True
+
+    def _locate(self, index):
+        if not 0 <= index < self.stops[-1]:
+            raise ValueError("invalid global PLE row")
+        shard = bisect_right(self.stops, index)
+        return self.tables[shard], index - (self.stops[shard - 1] if shard else 0)
+
     def gather(self, indices):
+        if self.reader is None:
+            return self.gather_serial(indices)
+        indices = [operator.index(i) for i in indices]
+        unique = list(dict.fromkeys(indices))
+        pieces = 3 * len(unique)
+        fds = np.empty(pieces, np.int32)
+        offsets = np.empty(pieces, np.uint64)
+        sizes = np.empty(pieces, np.uint32)
+        targets = np.empty(pieces, np.uint64)
+        k = 0
+        for slot, index in enumerate(unique):
+            parts, row = self._locate(index)
+            at = slot * 80
+            for fd, offset, stride in parts:
+                fds[k], offsets[k], sizes[k], targets[k] = fd, offset + row * stride, stride, at
+                at += stride
+                k += 1
+            if at != slot * 80 + 80:
+                raise ValueError("invalid PLE row width")
+        rows = np.empty((len(unique), 80), np.uint8)
+        if self.reader(fds.ctypes.data, offsets.ctypes.data, sizes.ctypes.data,
+                       targets.ctypes.data, pieces, rows.ctypes.data):
+            raise OSError("incomplete PLE checkpoint row")
+        if len(unique) != len(indices):
+            where = {index: slot for slot, index in enumerate(unique)}
+            rows = rows[[where[i] for i in indices]]
+        return rows.reshape(-1).view(np.uint32)
+
+    def gather_serial(self, indices):
         # Each logical row has 64 code bytes, eight scale bytes and eight bias
         # bytes. The checkpoint's 128 table partitions share seven shard files.
         result = bytearray(80 * len(indices))
@@ -123,6 +171,7 @@ class NativePLE:
     def __init__(self, device, weights, checkpoint):
         self.d = device
         self.rows = NGramRows(weights, checkpoint)
+        self.rows.attach_reader(getattr(device, "api", None))
         self.params = {}
         try:
             for name, shape in (("norm_key.weight", (8192,)), ("norm_query.weight", (8192,)),

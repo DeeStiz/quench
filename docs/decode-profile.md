@@ -41,6 +41,19 @@ Cold-row probe on 16 random rows (48 reads) per token:
 
 PLE enters at layer index 1. Only the embedding and layer 0, about 0.2 ms of GPU work, precede it, so overlapping the read with the GPU would hide little of a cold gather.
 
+## Concurrent PLE row reads
+
+`NGramRows.gather` now passes each step's row pieces to `stage_pread_gather`, which issues them concurrently with `dispatch_apply`. Without the native library it keeps the serial Python reader. Both return identical bytes, which `tests/ple_test.py` checks.
+
+Six alternating pairs at 32 outputs, each run on a new random four-token prompt so its PLE rows start uncached:
+
+| Reader | Decode (tokens/s), six runs | Median | GPU per run |
+| --- | --- | ---: | ---: |
+| Serial Python | 67.3, 67.5, 66.6, 68.8, 72.5, 67.5 | 67.5 | 285–294 ms |
+| Concurrent C | 94.6, 94.9, 94.5, 94.5, 78.9, 84.1 | 94.5 | 280–299 ms |
+
+With cached rows, six alternating Japan pairs gave medians of 91.2 and 89.5 tokens/s. The median paired difference was −0.5%, within run-to-run noise and close to the expected 0.05 ms per token. All twelve runs emitted the same IDs, and depth-3 and batched depth-2 MTP still emitted the pinned sequence.
+
 ## Host phases per token
 
 | Phase | Cached rows | PLE rows cold |
@@ -99,7 +112,7 @@ The first run of each batched configuration was slower, at 73–93 tokens/s.
 
 ## What this implies
 
-1. **Read PLE rows concurrently.** Move the gather to C with concurrent reads. This recovers about 3 ms per token whenever rows are cold, which covers most new text.
+1. **Read PLE rows concurrently.** Done: see [Concurrent PLE row reads](#concurrent-ple-row-reads).
 2. **Speed up the weight-streaming kernels.** `affine_vector` and the hyper-connection `up8`, `down8` and `linear8` kernels account for about 5.5 ms between them. Bringing them nearer the vocabulary kernel's bandwidth is the largest GPU lever.
 3. **Deprioritize fusion that only cuts dispatches.** Removing the short DeltaNet, norm and residual steps would save little GPU time on its own.
 4. **Host submission is a small lever.** Encode plus commit-to-start is about 0.35 ms per token with cached rows.
