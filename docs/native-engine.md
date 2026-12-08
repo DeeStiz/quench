@@ -94,7 +94,7 @@ On December 8, 2026, five alternating fresh-process pairs per prompt used the co
 | Coding | 178.4 tok/s | 154.3 tok/s | 5 of 5 | 39 of 48 |
 | Reasoning | 176.4 tok/s | 153.6 tok/s | 5 of 5 | 39 of 46 |
 
-All 20 runs emitted the expected IDs, with nominal thermal state and no swap-outs. Median GPU time per output token was about 5.0 ms on both paths; process CPU per output token fell from about 2.2 ms to 1.2–1.4 ms. These runs did not include oMLX, so they make no comparison with it. Through `native_generate.py`, the 1,015-ID request at depth 3 with batched verification matched its `--python-decode` twin in IDs and stats.
+All 20 runs emitted the expected IDs, with nominal thermal state and no swap-outs. Median GPU time per output token was about 5.0 ms on both paths; process CPU per output token fell from about 2.2 ms to 1.2–1.4 ms. Median peak process footprint was 0.683 GiB in C and 0.671–0.673 GiB in Python; as in the earlier measurements, it excludes the mapped checkpoint. These runs did not include oMLX, so they make no comparison with it. Through `native_generate.py`, the 1,015-ID request at depth 3 with batched verification matched its `--python-decode` twin in IDs and stats.
 
 ## Checks
 
