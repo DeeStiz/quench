@@ -25,6 +25,8 @@ def declare(lib):
     lib.qd_error.argtypes = [p]
     lib.qd_error.restype = ct.c_char_p
     lib.qd_bind.argtypes = [p, ct.c_char_p, u, u64]
+    lib.qd_bind_weight.argtypes = [p, ct.c_char_p, u, u64, u]
+    lib.qd_model_bind_weights.argtypes = [p, p]
     lib.qd_prepare.argtypes = [p]
     lib.qd_build.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
     lib.qd_build_verify.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
@@ -139,12 +141,16 @@ class NativeModel:
             raise RuntimeError("invalid native decode model")
         self.bound = {}
         try:
-            for name, handle in d.resident.items():
-                self.bind(name, handle)
-            for prefix in [*engine.attention, *(["mtp.layers.0"] if head else [])]:
-                base = prefix + ".self_attn.indexer.index_qk_proj."
-                for suffix in ("weight", "scales", "biases"):
-                    self.bind(f"{base}{suffix}[512:640]", d.upload(weights.tensor(base + suffix)[..., 512:640, :]))
+            if d.native_weights:
+                # src/checkpoint_bind.c bound the weights, index slices and
+                # (for 8-row chunks) aligned shared down projections.
+                if prefill:
+                    d.native_align(".mlp.shared_expert.down_proj.")
+                for bound, _ in d.native_weights.values():
+                    self.check(lib.qd_model_bind_weights(self.handle, bound), "bind weights")
+                self.bound.update(d.native_names())
+            else:
+                self._bind_python_weights(weights, engine, head, prefill)
             for name, handle in ple.params.items():
                 if PLE_PREFIX + name not in self.bound:
                     self.bind(PLE_PREFIX + name, handle)
@@ -174,22 +180,34 @@ class NativeModel:
                 roles.update(batch_state(d, engine, vocab, ple))
             for name, handle in roles.items():
                 self.bind(name, handle)
-            if prefill:
-                # 8-row chunks read aligned copies of the shared down projection.
-                for i in range(len(kinds)):
-                    base = f"{engine.model}.layers.{i}.mlp.shared_expert.down_proj."
-                    for suffix in ("weight", "scales", "biases"):
-                        handle = self.bound[base + suffix]
-                        aligned = d.aligned_weight(handle)
-                        if aligned != handle:
-                            self.bind(base + suffix + "@aligned", aligned)
             self.check(lib.qd_prepare(self.handle), "prepare")
         except BaseException:
             self.close()
             raise
 
+    def _bind_python_weights(self, weights, engine, head, prefill):
+        """QUENCH_PYTHON_BIND=1: bind the Python runner's weight buffers."""
+        d = self.d
+        for name, handle in d.resident.items():
+            self.bind(name, handle)
+        for prefix in [*engine.attention, *(["mtp.layers.0"] if head else [])]:
+            base = prefix + ".self_attn.indexer.index_qk_proj."
+            for suffix in ("weight", "scales", "biases"):
+                self.bind(f"{base}{suffix}[512:640]", d.upload(weights.tensor(base + suffix)[..., 512:640, :]))
+        if prefill:
+            # 8-row chunks read aligned copies of the shared down projection.
+            for i in range(len(engine.types)):
+                base = f"{engine.model}.layers.{i}.mlp.shared_expert.down_proj."
+                for suffix in ("weight", "scales", "biases"):
+                    handle = self.bound[base + suffix]
+                    aligned = d.aligned_weight(handle)
+                    if aligned != handle:
+                        self.bind(base + suffix + "@aligned", aligned)
+
     def bind(self, name, handle):
-        self.check(self.lib.qd_bind(self.handle, name.encode(), handle, self.d.sizes[handle]), "bind " + name)
+        remainder = self.d.address_remainders.get(handle, 0) if handle in self.d.byte_aligned else 0
+        self.check(self.lib.qd_bind_weight(self.handle, name.encode(), handle, self.d.sizes[handle], remainder),
+                   "bind " + name)
         self.bound[name] = handle
 
     def check(self, status, what):

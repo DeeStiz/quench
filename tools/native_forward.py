@@ -21,8 +21,9 @@ from native_stages import AttentionCache, Device, Stage, masked_attention_partit
 
 class BoundTensor(ct.Structure):
     _fields_ = [("name", ct.c_char_p), ("shard", ct.c_char_p), ("offset", ct.c_uint64),
-                ("bytes", ct.c_uint64), ("handle", ct.c_uint32), ("remainder", ct.c_uint32),
-                ("mapped", ct.c_uint8), ("quantized", ct.c_uint8)]
+                ("bytes", ct.c_uint64), ("rows", ct.c_uint64), ("handle", ct.c_uint32),
+                ("remainder", ct.c_uint32), ("source", ct.c_uint32), ("mapped", ct.c_uint8),
+                ("quantized", ct.c_uint8)]
 
 
 class BoundSpan(ct.Structure):
@@ -55,6 +56,8 @@ class ForwardDevice(Device):
         self.copied_bytes = 0
         self.file_bytes = 0
         self.origins = {}
+        # Checkpoint component -> (qd_weights pointer, directory).
+        self.native_weights = {}
         self.arena = defaultdict(list)
         self.cursor = None
         self.cpu_arena = defaultdict(list)
@@ -68,52 +71,105 @@ class ForwardDevice(Device):
         if os.environ.get("QUENCH_PYTHON_BIND") == "1":
             manifest = subprocess.check_output([inspector, "backbone-manifest", checkpoint])
             return self.bind_extents(checkpoint, json.loads(manifest))
-        return self._bind_native(checkpoint)
+        return self._bind_native(checkpoint, 0)
 
-    def _bind_native(self, checkpoint):
-        """Record the bindings src/checkpoint_bind.c made."""
+    def bind_mtp(self, checkpoint):
+        """Bind the checkpoint's MTP head; returns the resident bindings."""
+        if os.environ.get("QUENCH_PYTHON_BIND") == "1":
+            from native_mtp import mtp_extents
+            return self.bind_extents(checkpoint, mtp_extents(checkpoint))
+        return self._bind_native(checkpoint, 1)
+
+    def _weights_api(self):
         api = self.api
-        api.qd_backbone_bind.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_size_t]
-        api.qd_backbone_bind.restype = ct.c_void_p
-        api.qd_backbone_free.argtypes = [ct.c_void_p]
+        api.qd_weights_bind.argtypes = [ct.c_char_p, ct.c_uint32, ct.c_char_p, ct.c_size_t]
+        api.qd_weights_bind.restype = ct.c_void_p
+        api.qd_weights_align.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_char_p, ct.c_size_t]
+        api.qd_weights_free.argtypes = [ct.c_void_p]
         for name in ("count", "spans"):
-            getattr(api, f"qd_backbone_{name}").argtypes = [ct.c_void_p]
-            getattr(api, f"qd_backbone_{name}").restype = ct.c_uint32
-        api.qd_backbone_tensor.argtypes = api.qd_backbone_span.argtypes = [ct.c_void_p, ct.c_uint32]
-        api.qd_backbone_tensor.restype = ct.POINTER(BoundTensor)
-        api.qd_backbone_span.restype = ct.POINTER(BoundSpan)
-        root = Path(checkpoint).resolve()
+            getattr(api, f"qd_weights_{name}").argtypes = [ct.c_void_p]
+            getattr(api, f"qd_weights_{name}").restype = ct.c_uint32
+        api.qd_weights_tensor.argtypes = api.qd_weights_span.argtypes = [ct.c_void_p, ct.c_uint32]
+        api.qd_weights_tensor.restype = ct.POINTER(BoundTensor)
+        api.qd_weights_span.restype = ct.POINTER(BoundSpan)
         self._mapping_api()
+
+    def _bind_native(self, checkpoint, component):
+        """Bind with src/checkpoint_bind.c and record its bindings."""
+        if component in self.native_weights:
+            raise ValueError("checkpoint component already bound")
+        self._weights_api()
+        root = Path(checkpoint).resolve()
         error = ct.create_string_buffer(512)
-        bound = api.qd_backbone_bind(os.fsencode(root), error, len(error))
+        bound = self.api.qd_weights_bind(os.fsencode(root), component, error, len(error))
         if not bound:
             raise ValueError(error.value.decode(errors="replace"))
-        try:
-            for i in range(api.qd_backbone_spans(bound)):
-                span = api.qd_backbone_span(bound, i).contents
-                self.mapped.add(span.handle)
-                self.sizes[span.handle] = span.bytes
-                self._track_address(span.handle, span.offset)
-            for i in range(api.qd_backbone_count(bound)):
-                t = api.qd_backbone_tensor(bound, i).contents
-                name, path = t.name.decode(), str((root / t.shard.decode()).resolve())
-                if name in self.resident:
-                    raise ValueError(f"weight already bound: {name}")
-                handle, size = t.handle, t.bytes
-                self.mapped.add(handle)
-                self.sizes[handle] = size
-                if t.mapped:
-                    self._track_address(handle, t.offset)
-                    if t.quantized:
-                        self.affine_handles.add(handle)
-                    self.file_bytes += size
-                else:
-                    self.copied_bytes += size
-                self.resident[name] = self.extents[(path, t.offset, size)] = handle
-                self.origins[(path, t.offset)] = (size, handle)
-        finally:
-            api.qd_backbone_free(bound)
+        self.native_weights[component] = (bound, root)
+        api = self.api
+        for i in range(api.qd_weights_spans(bound)):
+            span = api.qd_weights_span(bound, i).contents
+            self.mapped.add(span.handle)
+            self.sizes[span.handle] = span.bytes
+            self._track_address(span.handle, span.offset)
+        self._record_native(component, 0)
         return self.resident
+
+    def native_align(self, pattern):
+        """Aligned copies of the byte-aligned backbone tensors matching pattern."""
+        if 0 not in self.native_weights:
+            return
+        bound, _ = self.native_weights[0]
+        start = self.api.qd_weights_count(bound)
+        error = ct.create_string_buffer(512)
+        if self.api.qd_weights_align(bound, pattern.encode(), error, len(error)):
+            raise ValueError(error.value.decode(errors="replace"))
+        self._record_native(0, start)
+
+    def _record_native(self, component, start):
+        api = self.api
+        bound, root = self.native_weights[component]
+        for i in range(start, api.qd_weights_count(bound)):
+            t = api.qd_weights_tensor(bound, i).contents
+            name, path = t.name.decode(), str((root / t.shard.decode()).resolve())
+            handle, size = t.handle, t.bytes
+            self.mapped.add(handle)
+            self.sizes[handle] = size
+            if t.mapped:
+                self._track_address(handle, t.offset)
+                if t.quantized and not t.source:
+                    self.affine_handles.add(handle)
+            if t.source:
+                source = api.qd_weights_tensor(bound, t.source - 1).contents.handle
+                if name.endswith("@aligned"):
+                    self.aligned_weights[source] = handle
+                    self.copied_bytes += size
+                else:
+                    self.extents[(path, t.offset, size)] = handle
+                    if not t.mapped:
+                        self.copied_bytes += size
+                continue
+            if name in self.resident:
+                raise ValueError(f"weight already bound: {name}")
+            if t.mapped:
+                self.file_bytes += size
+            else:
+                self.copied_bytes += size
+            self.resident[name] = self.extents[(path, t.offset, size)] = handle
+            self.origins[(path, t.offset)] = (size, handle)
+
+    def native_names(self):
+        """(name, handle) of every C binding, derived views included."""
+        api = self.api
+        for bound, _ in self.native_weights.values():
+            for i in range(api.qd_weights_count(bound)):
+                t = api.qd_weights_tensor(bound, i).contents
+                yield t.name.decode(), t.handle
+
+    def close(self):
+        for bound, _ in self.native_weights.values():
+            self.api.qd_weights_free(bound)
+        self.native_weights.clear()
+        super().close()
 
     def bind_extents(self, checkpoint, extents):
         root = Path(checkpoint).resolve()

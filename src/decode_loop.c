@@ -317,6 +317,8 @@ static int prepare_variant(qd_decoder *d, variant *v, const qd_op *ops,
     v->plan = malloc(count);
     if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan))
       return fail(d, "cannot plan the decode graph");
+    if (qd_check_ops(d->model, ops, count))
+      return fail(d, qd_error(d->model));
     for (uint32_t i = 0; i < count; ++i) {
       const qd_signature *sig = qd_lookup(ops[i].kernel);
       if (!sig || sig->count != ops[i].count)

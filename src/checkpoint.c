@@ -132,7 +132,7 @@ static int classify(context *x, const char *name) {
 }
 
 typedef struct {
-  uint64_t begin, end;
+  uint64_t begin, end, rows;
 } span;
 
 static int tensor_span(context *x, const char *name, json_t *tensor,
@@ -152,10 +152,13 @@ static int tensor_span(context *x, const char *name, json_t *tensor,
   json_t *shape = json_object_get(tensor, "shape");
   if (!json_is_array(shape))
     return bad(x, "%s: invalid shape", name);
+  out->rows = 1;
   for (size_t i = 0; i < json_array_size(shape); ++i) {
     uint64_t dim;
     if (unsigned_value(x, json_array_get(shape, i), name, &dim))
       return -1;
+    if (!i)
+      out->rows = dim;
     if (ckd_mul(&bytes, bytes, dim))
       return bad(x, "%s: shape overflow", name);
   }
@@ -180,7 +183,7 @@ static int order_spans(const void *a, const void *b) {
 
 static int add_tensor(context *x, qd_checkpoint *c, const char *name,
                       uint32_t shard, uint64_t offset, uint64_t bytes,
-                      int component) {
+                      uint64_t rows, int component) {
   if (c->count == c->capacity) {
     uint32_t capacity = c->capacity ? 2 * c->capacity : 1024;
     qd_tensor *grown = realloc(c->tensors, capacity * sizeof *grown);
@@ -193,7 +196,7 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   if (!copy)
     return bad(x, "out of memory indexing tensors");
   c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes,
-                                       (uint8_t)component};
+                                       rows, (uint8_t)component};
   return 0;
 }
 
@@ -258,7 +261,7 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
       break;
     }
     status = add_tensor(x, c, key, shard, 8 + header_size + s.begin,
-                        s.end - s.begin, part);
+                        s.end - s.begin, s.rows, part);
   }
   if (!status) {
     qsort(spans, count, sizeof *spans, order_spans);

@@ -196,8 +196,67 @@ class BindingTest(unittest.TestCase):
                  [64, 1, 8, 64, 0], (1, 1, 1))
             d.flush()
             self.assertEqual(d.read(output, (1,), np.uint16).item(), 0x4320)
-            with self.assertRaisesRegex(ValueError, "missing: No such file"):
-                d.bind_backbone(Path(tmp) / "missing", None)
+        other = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(other.close)
+        with self.assertRaisesRegex(ValueError, "missing: No such file"):
+            other.bind_backbone(Path(tmp) / "missing", None)
+
+    def test_native_index_slices_aligned_copies_and_mtp(self):
+        import json
+        from native_stages import Weights
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        rng = np.random.default_rng(5)
+        tensors = []
+        for stem, rows in (("language_model.l.self_attn.indexer.index_qk_proj.", 640),
+                           ("language_model.l.mlp.shared_expert.down_proj.", 2),
+                           ("mtp.layers.0.self_attn.indexer.index_qk_proj.", 640)):
+            tensors += [(stem + "weight", "U32", rng.integers(0, 2**32, (rows, 3), "<u4")),
+                        (stem + "scales", "BF16", rng.integers(0, 2**16, (rows, 1), "<u2")),
+                        (stem + "biases", "BF16", rng.integers(0, 2**16, (rows, 1), "<u2"))]
+        header, at = {}, 0
+        for name, dtype, data in tensors:
+            header[name] = {"dtype": dtype, "shape": list(data.shape), "data_offsets": [at, at + data.nbytes]}
+            at += data.nbytes
+        text = json.dumps(header).encode()
+        text += b" " * ((len(text) + 1) % 2)  # odd payload start
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = Path(tmp) / "model.safetensors"
+            shard.write_bytes(len(text).to_bytes(8, "little") + text +
+                              b"".join(data.tobytes() for *_, data in tensors))
+            (Path(tmp) / "model.safetensors.index.json").write_text(json.dumps(
+                {"metadata": {}, "weight_map": {name: shard.name for name, *_ in tensors}}))
+            weights = Weights(tmp)
+            handles = d.bind_backbone(tmp, None)
+            self.assertEqual(len(handles), 6)
+            allocated = len(d.sizes)
+            for suffix in ("weight", "scales", "biases"):
+                name = "language_model.l.self_attn.indexer.index_qk_proj." + suffix
+                view = weights.tensor(name)[..., 512:640, :]
+                handle = d.upload(view)  # the C view, not a new buffer
+                self.assertEqual(len(d.sizes), allocated)
+                self.assertNotEqual(handle, handles[name])
+                self.assertIn(handle, d.byte_aligned)
+                np.testing.assert_array_equal(d.view(handle, view.shape, view.dtype), view)
+            d.native_align(".mlp.shared_expert.down_proj.")
+            d.native_align(".mlp.shared_expert.down_proj.")  # idempotent
+            names = dict(d.native_names())
+            for suffix in ("weight", "scales", "biases"):
+                name = "language_model.l.mlp.shared_expert.down_proj." + suffix
+                source = handles[name]
+                self.assertIn(source, d.byte_aligned)
+                copy = d.aligned_weight(source)
+                self.assertEqual(copy, names[name + "@aligned"])
+                self.assertNotIn(copy, d.byte_aligned)
+                np.testing.assert_array_equal(d.view(copy, (d.sizes[copy],), "uint8"),
+                                              d.view(source, (d.sizes[source],), "uint8"))
+            self.assertEqual(sum(n.endswith("[512:640]") for n in names), 3)
+            self.assertEqual(sum(n.endswith("@aligned") for n in names), 3)
+            mtp = d.bind_mtp(tmp)
+            self.assertEqual(sum(n.startswith("mtp.") for n in mtp), 3)
+            self.assertEqual(sum(n.endswith("[512:640]") for n, _ in d.native_names()), 6)
+            with self.assertRaisesRegex(ValueError, "already bound"):
+                d.bind_mtp(tmp)
 
 class BarrierCacheTest(unittest.TestCase):
     def test_cache_keys_include_buffer_bindings_and_stays_bounded(self):

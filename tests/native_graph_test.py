@@ -10,6 +10,7 @@ import random
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from native_forward import ForwardDevice  # noqa: E402
 from native_stages import barrier_plan, kernel_signatures, lookup  # noqa: E402
 
 
@@ -18,7 +19,8 @@ PREFILL = ("affine_short_", "affine_staged_", "attention_bf16_", "clear_counts",
 
 
 class Signature(ct.Structure):
-    _fields_ = [("name", ct.c_char_p), ("count", ct.c_uint8), ("writes", ct.c_uint16)]
+    _fields_ = [("name", ct.c_char_p), ("count", ct.c_uint8), ("writes", ct.c_uint16),
+                ("byte_reads", ct.c_uint16)]
 
 
 def native(lib):
@@ -58,6 +60,8 @@ def main():
         sig = lookup(parsed, name)
         writes = {s for s in range(16) if ptr.contents.writes >> s & 1}
         assert sig is not None and (ptr.contents.count, writes) == (sig[0], set(sig[1])), name
+        byte_reads = {s for s in range(16) if ptr.contents.byte_reads >> s & 1}
+        assert byte_reads == set(ForwardDevice._byte_reader_slots.get(name, ())), name
     assert len(table) == 63 and not lib.qd_lookup(b"no_such_kernel")
 
     # The builder refuses to build before its bindings are resolved.

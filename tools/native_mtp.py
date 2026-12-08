@@ -62,7 +62,7 @@ class NativeMTP:
         from native_stages import AttentionCache
 
         self.device, self.engine, self.vocabulary = device, engine, vocabulary
-        self.bindings = device.bind_extents(checkpoint, mtp_extents(checkpoint))
+        self.bindings = device.bind_mtp(checkpoint)
         self.capacity = capacity
         self.full_history = full_history
         self.draft_vocab_limit = vocabulary.size if draft_vocab_limit is None else draft_vocab_limit

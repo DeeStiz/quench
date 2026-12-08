@@ -122,6 +122,9 @@ struct qd_model {
   int capture;     // keep each verified row's recurrent and PLE state
   qd_op *ops;
   uint32_t op_count, op_max;
+  // Handles of byte-aligned weight views, one bit each.
+  uint8_t *byte_aligned;
+  uint32_t byte_aligned_size;
   char error[256];
 };
 
@@ -167,6 +170,7 @@ void qd_model_free(qd_model *m) {
     free(m->table[i].name);
   for (uint32_t i = 0; i < m->pool_count; ++i)
     free(m->pools[i].handles);
+  free(m->byte_aligned);
   free(m);
 }
 
@@ -186,6 +190,56 @@ int qd_bind(qd_model *m, const char *name, uint32_t handle, uint64_t size) {
   b->size = size;
   m->bound++;
   m->prepared = 0;
+  return 0;
+}
+
+int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
+                   uint64_t size, uint32_t remainder) {
+  if (remainder % 16) {
+    uint32_t byte = handle / 8;
+    if (byte >= m->byte_aligned_size) {
+      uint32_t size = 2 * byte + 64;
+      uint8_t *grown = realloc(m->byte_aligned, size);
+      if (!grown)
+        return fail(m, "out of memory");
+      memset(grown + m->byte_aligned_size, 0, size - m->byte_aligned_size);
+      m->byte_aligned = grown;
+      m->byte_aligned_size = size;
+    }
+    m->byte_aligned[byte] |= (uint8_t)(1u << (handle % 8));
+  }
+  return qd_bind(m, name, handle, size);
+}
+
+int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
+  for (uint32_t i = 0, n = qd_weights_count(w); i < n; ++i) {
+    const qd_bound_tensor *t = qd_weights_tensor(w, i);
+    if (qd_bind_weight(m, t->name, t->handle, t->bytes, t->remainder))
+      return -1;
+  }
+  return 0;
+}
+
+static int byte_aligned(const qd_model *m, uint32_t handle) {
+  return handle / 8 < m->byte_aligned_size &&
+         m->byte_aligned[handle / 8] >> (handle % 8) & 1;
+}
+
+int qd_check_ops(qd_model *m, const qd_op *ops, uint32_t count) {
+  if (!m->byte_aligned)
+    return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const qd_signature *sig = NULL;
+    for (uint32_t s = 0; s < ops[i].count; ++s) {
+      if (!byte_aligned(m, ops[i].buffers[s]))
+        continue;
+      if (!sig)
+        sig = qd_lookup(ops[i].kernel);
+      if (!sig || !(sig->byte_reads >> s & 1))
+        return fail(m, "%s needs an aligned weight in slot %u", ops[i].kernel,
+                    s);
+    }
+  }
   return 0;
 }
 
