@@ -16,6 +16,7 @@
 @property(strong) id<MTL4ArgumentTable> table;
 @property MTLSize groups;
 @property NSUInteger width;
+@property(copy) NSString *kernel;
 @end
 @implementation StageOp
 @end
@@ -241,6 +242,7 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
     op.table = table;
     op.groups = MTLSizeMake(gx, gy, gz);
     op.width = width;
+    op.kernel = name;
     [ops addObject:op];
     return 0;
   }
@@ -261,6 +263,42 @@ double stage_gpu_seconds(void) { return last_gpu_seconds; }
 static double phases[5];
 static double gpu_start, gpu_end;
 double stage_phase_seconds(uint32_t i) { return i < 5 ? phases[i] : -1; }
+
+// Optional GPU timestamps at the start of every barrier interval and after the
+// last dispatch. Diagnostic only: precise timestamps can serialize the encoder.
+enum { STAMP_CAPACITY = 4096 };
+static id<MTL4CounterHeap> stamps;
+static double stampFrequency;
+static MTL4TimestampGranularity stampGranularity;
+static uint32_t stampCount;
+static uint32_t stampOps[STAMP_CAPACITY];
+static double stampSeconds[STAMP_CAPACITY];
+// mode 0 disables stamps, 1 requests precise and 2 relaxed timestamps.
+int stage_profile_dispatches(uint32_t mode) {
+  if (mode == 0 || mode > 2) {
+    stamps = nil;
+    stampCount = 0;
+    return 0;
+  }
+  MTL4CounterHeapDescriptor *d = [MTL4CounterHeapDescriptor new];
+  d.type = MTL4CounterHeapTypeTimestamp;
+  d.count = STAMP_CAPACITY;
+  NSError *error = nil;
+  stamps = [gpu newCounterHeapWithDescriptor:d error:&error];
+  if (!stamps) {
+    fprintf(stderr, "counter heap: %s\n", error.description.UTF8String);
+    return -1;
+  }
+  stampGranularity = mode == 1 ? MTL4TimestampGranularityPrecise : MTL4TimestampGranularityRelaxed;
+  stampFrequency = (double)[gpu queryTimestampFrequency];
+  return stampFrequency > 0 ? 0 : -1;
+}
+uint32_t stage_stamp_count(void) { return stampCount; }
+uint32_t stage_stamp_op(uint32_t k) { return k < stampCount ? stampOps[k] : UINT32_MAX; }
+double stage_stamp_seconds(uint32_t k) { return k < stampCount ? stampSeconds[k] : -1; }
+const char *stage_op_kernel(uint32_t i) {
+  return i < ops.count ? ops[i].kernel.UTF8String : NULL;
+}
 static double uptime(void) {
   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 }
@@ -286,17 +324,34 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
     }
     double created = uptime();
     BOOL first = YES;
+    uint32_t nstamps = 0;
     for (uint32_t i = begin; i < end; ++i) {
       StageOp *op = ops[i];
-      if (!first && (!barrier || barrier[i - begin]))
+      BOOL fence = !first && (!barrier || barrier[i - begin]);
+      if (fence)
         [enc barrierAfterEncoderStages:MTLStageDispatch
                    beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:MTL4VisibilityOptionDevice];
+      if (stamps && (first || fence) && nstamps + 1 < STAMP_CAPACITY) {
+        stampOps[nstamps] = i;
+        [enc writeTimestampWithGranularity:stampGranularity
+                                  intoHeap:stamps
+                                   atIndex:nstamps++];
+      }
       first = NO;
       [enc setComputePipelineState:op.pipeline];
       [enc setArgumentTable:op.table];
       [enc dispatchThreadgroups:op.groups
           threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
+    }
+    if (stamps && nstamps) {
+      [enc barrierAfterEncoderStages:MTLStageDispatch
+                 beforeEncoderStages:MTLStageDispatch
+                   visibilityOptions:MTL4VisibilityOptionDevice];
+      stampOps[nstamps] = end;
+      [enc writeTimestampWithGranularity:stampGranularity
+                                intoHeap:stamps
+                                 atIndex:nstamps++];
     }
     [enc endEncoding];
     [command endCommandBuffer];
@@ -318,6 +373,17 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
     if (failure) {
       fprintf(stderr, "%s\n", failure.description.UTF8String);
       return -1;
+    }
+    stampCount = 0;
+    if (stamps && nstamps) {
+      NSData *data = [stamps resolveCounterRange:NSMakeRange(0, nstamps)];
+      const MTL4TimestampHeapEntry *e = data.bytes;
+      if (data.length >= nstamps * sizeof(*e)) {
+        for (uint32_t k = 0; k < nstamps; k++)
+          stampSeconds[k] = (double)(e[k].timestamp - e[0].timestamp) / stampFrequency;
+        stampCount = nstamps;
+      }
+      [stamps invalidateCounterRange:NSMakeRange(0, nstamps)];
     }
     phases[0] = created - start;
     phases[1] = encoded - created;
