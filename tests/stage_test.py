@@ -13,6 +13,30 @@ from native_stages import AttentionCache, Device, Stage, barrier_plan, kernel_si
 
 
 class StageLayoutTest(unittest.TestCase):
+    def test_one_row_expert_buffer_slots(self):
+        signatures = kernel_signatures()
+        for name, count, writes in (("route_one", 3, {1, 2}), ("moe_one_glu", 15, {14}),
+                                    ("moe_one_down", 9, {8}), ("moe_one_combine", 4, {3})):
+            with self.subTest(kernel=name):
+                self.assertEqual(signatures[name], (count, writes))
+
+    def test_one_row_expert_layout_fallback(self):
+        stage = Stage.__new__(Stage)
+        stage.d = Mock()
+        for code, scale, bias in (
+            (SimpleNamespace(dtype=np.uint16, shape=(256, 512, 2048)), None, None),
+            (SimpleNamespace(dtype=np.uint32, shape=(256, 512, 256)),
+             SimpleNamespace(dtype=np.uint16, shape=(256, 512, 16)),
+             SimpleNamespace(dtype=np.uint16, shape=(256, 512, 16))),
+        ):
+            # A dense checkpoint has no affine tables. A Q4 checkpoint can
+            # have a valid group size that differs from the fused kernel's.
+            tensors = [code] if scale is None else [code, scale, bias]
+            stage.weight_tensor = Mock(side_effect=tensors)
+            self.assertIsNone(stage.decode_expert_weights())
+            self.assertEqual(stage.weight_tensor.call_count, len(tensors))
+        stage.d.upload.assert_not_called()
+
     def test_expert_tile_selection_preserves_other_projection_paths(self):
         fields = {"input": SimpleNamespace(shape=(1, 2048, 2048))}
         for tune, dtype, packed_width, explicit, expected, inspections in (
