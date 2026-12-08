@@ -98,7 +98,7 @@ class ForwardDevice(Device):
 
     _byte_reader_slots = dict.fromkeys((
         "affine_vector", "affine_short_batch", "affine_short_nax",
-        "hc_window_linear", "hc_window_linear8", "vocab_embed_q8", "vocab_project_q6",
+        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "vocab_embed_q8", "vocab_project_q6",
     ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
                      "moe_one_down": range(1, 7)}
 
