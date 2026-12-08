@@ -9,7 +9,7 @@ On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint and pin
 | Japan | 84.93 | 101.49 | 108.06 | 128.13 |
 | Coffee | 85.21 | 95.23 | 109.31 | 103.85 |
 
-All four configurations returned the same greedy IDs in those pairs. These are short fixed-token requests, not server throughput. The MTP path is faster than ordinary Quench on these samples, but does not beat either the fastest oMLX configuration or the project's full performance gate.
+All four configurations returned the same greedy IDs in those pairs. These are short fixed-token requests, not server throughput. The MTP path was faster than ordinary Quench on these samples, but did not beat the fastest oMLX configuration or the project's full performance gate. Later combined results include a 64-output coding win; see [current status](current-status.md#matched-decode-results).
 
 On a separate 2,050-token repeated prompt, one depth-3 comparison across the first sparse-attention boundary returned identical IDs in ordinary and experimental Quench (62.03 versus 76.42 tokens/s). This is one sample, not a comparison with oMLX.
 

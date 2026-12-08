@@ -1,5 +1,7 @@
 # Back-to-back stage timing
 
+> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+
 **Step 3 stays on hold.** Timed in blocks of consecutive dispatches, with no idle gaps, native is still slower than pinned oMLX in 18 of 20 cases in both runs. The idle gaps in the alternating gate were not hiding a native lead. This is a diagnostic and does not change the gate status. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Submission overhead](submission-overhead.md)
 
 ## Method

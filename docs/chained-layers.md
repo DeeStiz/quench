@@ -1,5 +1,7 @@
 # Chained layer timing
 
+> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+
 **Step 3 stays on hold.** One command buffer per layer saves the native engine 0.25 to 0.5 ms per layer over one submission per stage, but oMLX gains as much or more from one evaluation per layer, so native stays behind on every full chunk. Removing the dispatch barriers inside the hyper-connection and DeltaNet stages saves 0.6 to 0.7 ms of GPU time per DeltaNet layer, which makes dependency-aware barriers worth building. This is a diagnostic and does not change the gate status. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Back-to-back timing](back-to-back.md)
 
 ## Method

@@ -1,5 +1,7 @@
 # Step 2 results on the M5 Max
 
+> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+
 **Hold before Step 3.** All 20 oQ4 cases passed the original tolerance across 100 timed pairs. Pinned oMLX reproduced the frozen outputs on all 120 calls including warmups. Eighteen cases matched every output bit. The four-token tail had 3,169 differing attention output values and two differing MLP hyper-connection values, all within tolerance. Every outgoing cache field matched exactly. The native median exceeded the reference in 19 cases. [Decision criteria](benchmarks.md#kernel-gate)
 
 ## Correctness fixes
