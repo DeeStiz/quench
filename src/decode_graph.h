@@ -36,10 +36,11 @@ typedef struct {
 // Same planner over recorded ops.
 int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 
-// One-row decode graph for the Qwen4 text model while attention is dense: the
-// last position of a graph stays below QD_DENSE_LIMIT (the block index turns
-// sparse at 2,052 keys). Fused experts; masked partitions from 1,024 keys.
-enum { QD_DENSE_LIMIT = 2051 };
+// One-row decode graph for the Qwen4 text model: the last position of a graph
+// stays within QD_POSITION_LIMIT, the attention cache limit of the Python
+// runner. Fused experts; dense attention below 1,024 keys, masked partitions
+// from 1,024 and selected index blocks from 2,052.
+enum { QD_POSITION_LIMIT = 65536 };
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };

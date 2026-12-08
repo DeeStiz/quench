@@ -44,8 +44,8 @@ def main():
     while len(ids) < a.length:
         ids = ids + ids
     ids = ids[:a.length]
-    if a.length > min(2051, a.capacity):
-        raise SystemExit("the prompt must stay below position 2,051 and the capacity")
+    if a.length > min(65536, a.capacity):
+        raise SystemExit("the prompt must stay below position 65,536 and the capacity")
     d = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
     try:
         run(a, ids, d)

@@ -11,7 +11,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 
 `src/decode_build.c` records the dispatches for one decode token as a plain `qd_op` array: embedding, the 40 layers including PLE, the final mixer, vocabulary projection and argmax. `qd_submit` plans the barriers with `src/decode_graph.c`, encodes the ops and runs them as one submission. Kernel choice and parameters follow the layer types and the bound tensor sizes. Bits and group size are read from each affine family and checked against the layouts the decode kernels require.
 
-The builder covers the dense-attention regime: one row and fused experts while the position plus one is at most 2,051 (`QD_DENSE_LIMIT`), with `attention_dense_vector` below 1,024 keys and the masked partition plan from 1,024 (see [past 1,024 keys](#past-1024-keys)). It refuses positions outside that range. It emits the block-index update on every fourth token when the cache capacity exceeds 2,048. Scratch comes from a size-keyed arena reset at each layer, the same allocation order as `ForwardDevice.scratch_scope`, so buffer aliasing and the barrier plan match the Python runner.
+The builder covers one row and fused experts while the position plus one is at most 65,536 (`QD_POSITION_LIMIT`, the Python attention cache's limit), with `attention_dense_vector` below 1,024 keys, the masked partition plan from 1,024 and selected index blocks from 2,052 (see [past 1,024 keys](#past-1024-keys)). It refuses positions outside that range. It emits the block-index update on every fourth token when the cache capacity exceeds 2,048. Scratch comes from a size-keyed arena reset at each layer, the same allocation order as `ForwardDevice.scratch_scope`, so buffer aliasing and the barrier plan match the Python runner.
 
 Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`) and state by role, such as `state.layers.0.conv.1`. Weights come from the C checkpoint binder (below). The Python runner still binds its own state buffers, so it can continue a session the C loop started; a model told to own its state creates them instead (below).
 
@@ -27,7 +27,7 @@ Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`
 
 Each variant is encoded once. `qd_decoder_prewarm` encodes the variants a run will use before it starts: each graph is built at positions 0 and 3, which between them cover the bank, row-count and index-update structures, and again at 1,028 and 1,031 for the masked attention plan; later runs only patch parameters. A shape the request's capacity cannot hold is skipped, and the loop still encodes any shape it meets that was not warmed. `tools/native_generate.py` prewarms during setup, before the request clock starts, and reports `native_prewarm` (seconds and saved variants); `--no-prewarm` restores encoding on first use as a control. A server would do this once per model load. A failed row read, a failed submission or nonfinite logits end the session. After a failed read the command buffer is ended without a commit; that path has no test yet, so the decoder does not continue past it.
 
-`qd_decoder_run` takes all of these steps in one call. `tools/native_generate.py` hands decode to it after prefill when no MTP head, boundary capture, profiling or control flag is set. It returns to the Python runner at position 2,051 and reports `native_decode_steps` and `native_host_ms_per_token`. `--python-decode` keeps the Python steps as the control. `tools/capture_decode_graph.py` passes it so captures still record decode ops, and the `quench-base` arm of `tools/bench_fixed_tokens.py` now measures the native loop. Binding adds about 3 ms to request setup. `tools/native_decode.py` binds the loop to the runner's buffers and PLE tables once per request until step 4.
+`qd_decoder_run` takes all of these steps in one call. `tools/native_generate.py` hands decode to it after prefill when no MTP head, boundary capture, profiling or control flag is set. It returns to the Python runner at position 65,536 and reports `native_decode_steps` and `native_host_ms_per_token`. `--python-decode` keeps the Python steps as the control. `tools/capture_decode_graph.py` passes it so captures still record decode ops, and the `quench-base` arm of `tools/bench_fixed_tokens.py` now measures the native loop. Binding adds about 3 ms to request setup. `tools/native_decode.py` binds the loop to the runner's buffers and PLE tables once per request until step 4.
 
 On December 8, 2026, five alternating fresh-process pairs per prompt used the coding and reasoning prompts from the MTP measurements, 64 tokens, chunk 8 and the oMLX prefill schedule:
 
@@ -62,7 +62,7 @@ On the 1,015-ID prompt with 16 tokens, the loop decoded through position 1,022 a
 
 Each piece of a draft submission (rollback, fold, each guess) is saved and patched as its own graph segment and replayed into one command buffer, with a barrier between segments, so the number of saved variants stays small. On December 8, 2026, five alternating fresh-process pairs per prompt compared this two-submission loop with the previous one (PR #53), in the batched configuration below (depth 2, 32,768-ID draft vocabulary, 64 tokens, chunk 8). Median rates were 182.2 against 178.5 tok/s for coding (5 of 5 pairs) and 181.7 against 177.4 for reasoning (4 of 5 pairs). All 20 runs emitted the expected IDs with unchanged acceptance, nominal thermal state, no swap-outs and the same 0.683 GiB peak footprint. GPU time stayed at about 5.0 ms per token; commit-to-GPU-start plus GPU-end-to-wake fell from about 0.27 to 0.13 ms per token. The memory-pressure guard rejected three runs, which were repeated. If a guess's logits are nonfinite, the chained guesses after it read an out-of-range embedding row before the loop detects the bad token and ends the session, which is also where Python stops. With the full vocabulary that read lands one row past the embedding table, so the session may end with a Metal dispatch failure instead.
 
-Head positions and trunk positions must stay within 2,051. `tools/native_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
+Head positions and trunk positions must stay within 65,536. `tools/native_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
 
 The first port (PR #52) kept the Python submission pattern, with every guess and every verified row a separate round trip; with single-row verification it could not beat plain decode. On December 8, 2026, three alternating fresh-process rounds on the Japan prompt (`--chunk 4`, 64 tokens, oMLX prefill schedule, depth 2, full draft vocabulary, 32 of 62 guesses accepted) measured:
 
@@ -134,7 +134,7 @@ All 20 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 ## Prefill graph
 
-`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk of 1 to 8 rows ending at most at position 2,051, optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
+`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk of 1 to 8 rows ending at most at position 65,536, optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
 
 - Projections use `affine_short_batch`, or `affine_short_nax` for 6 to 8 rows of the delta qkv, z and out projections, attention and the shared expert. As in Python, the delta a and b projections never take `affine_short_nax`, and the one-column shared-expert gate uses `affine_vector`.
 - Experts are grouped, not fused: `route`, `expert_offsets` and `pack_tokens` sort the rows by expert into 32-row tiles, `affine_vector` in grouped mode runs the routed GLU, and `moe_scatter` combines it with the shared expert. With 8 rows the shared down projection uses `affine_staged_q8` and `sum_partitions`, which read the aligned copy bound as `<name>@aligned` when the file-backed tensor starts on an odd byte.
@@ -142,7 +142,7 @@ All 20 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 The PLE buffer must hold the chunk's rows: `ple.packed` holds `size / 1280` rows.
 
-`qd_decoder_prefill` runs a prompt through these graphs in the chunk sizes it is given (for now `prompt_chunks` in Python chooses them). Each chunk reads its PLE rows while the graph is prepared, then replays a saved variant as decode does. With MTP configured, the chunk's residual rows and the prompt IDs after them are then folded into the draft head (`NativeMTP.prime`), one fold of up to 8 rows per chunk. The last chunk ends with the greedy ID; the last residual row is returned for MTP. `tools/native_generate.py` uses it whenever the C decode or MTP loop runs and the prompt has at most 2,051 IDs; `--python-prefill` is the control. `NativeModel` now allocates PLE rows for eight tokens and, for prefill, binds the aligned shared-down copies.
+`qd_decoder_prefill` runs a prompt through these graphs in the chunk sizes it is given (for now `prompt_chunks` in Python chooses them). Each chunk reads its PLE rows while the graph is prepared, then replays a saved variant as decode does. With MTP configured, the chunk's residual rows and the prompt IDs after them are then folded into the draft head (`NativeMTP.prime`), one fold of up to 8 rows per chunk. The last chunk ends with the greedy ID; the last residual row is returned for MTP. `tools/native_generate.py` uses it whenever the C decode or MTP loop runs and the prompt has at most 65,536 IDs; `--python-prefill` is the control. `NativeModel` now allocates PLE rows for eight tokens and, for prefill, binds the aligned shared-down copies.
 
 On December 8, 2026, three alternating fresh-process pairs per configuration (64 tokens, chunk 8, oMLX prefill schedule; MTP at depth 2 with batched verification and the 32,768-ID draft vocabulary) compared C prefill with `--python-prefill`. Times are medians:
 
@@ -159,7 +159,30 @@ On December 8, 2026, the Python runner spent about 15–20 ms building each 8-ro
 
 ## Past 1,024 keys
 
-From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` uses there before sparse selection: `attention_masked_partition` over 64 partitions at exactly 1,024 keys and 128 after, then `attention_masked_gate`. Prefill chunks of 5 to 8 rows keep `attention_short_split`. From 2,052 keys (more than 512 index blocks) Python switches to sparse attention over selected blocks, which the C graph does not build yet, so `QD_DENSE_LIMIT` is 2,051 and the engine, the decode loop and `native_generate.py` stop there.
+From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` uses there before sparse selection: `attention_masked_partition` over 64 partitions at exactly 1,024 keys and 128 after, then `attention_masked_gate`. Prefill chunks of 5 to 8 rows keep `attention_short_split`. From 2,052 keys (more than 512 index blocks) attention is sparse, as in `Stage.attention`:
+
+- The index projection reads all 640 columns of `indexer.index_qk_proj` (the dense graphs read the `[512:640]` index keys only), and `attention_append` takes the index keys at stride 640. The draft head's fold still reads only the index keys.
+- `normalize_rope` with `indexer.q_layernorm` makes four 128-wide index queries per row, `index_scores_reduced_32x128` scores them against the normalized block bank, and `select_blocks` picks up to 512 blocks per row.
+- For 2 to 4 rows on a GPU whose architecture name ends in "s" (Max class, as MLX's `device_info` reports), `attention_mask_blocks` turns the picks into a mask for `attention_masked_partition` and `attention_masked_gate`, with 128 partitions up to 8,192 keys, 256 to 32,768, 512 to 65,536. Otherwise `attention_partial` over 8 splits and the flat `attention_gate` attend over the picks.
+
+The bank width, the mask width and their buffers grow every 128 keys, so each step to a new width is a new variant. `QD_POSITION_LIMIT` is 65,536, the Python runner's attention cache limit.
+
+Prewarm covers the shapes below 2,052 keys only. Past that, a request encodes each new width of each graph kind on first use, once per 128 keys, and a verification whose variant is new waits for its drafts instead of overlapping them.
+
+On December 8, 2026 the sparse graphs matched the Python runner op for op and bit for bit with prompts repeated to 2,030, 2,100, 8,180 and 8,190 IDs:
+
+- decode across 2,052 and 8,192 keys
+- single-row and batched MTP at depths 1 to 3
+- batched verification of 2 to 4 rows from 2,100 and 8,190 IDs, the latter crossing to 256 partitions
+- prefill chunks of 1 to 8 rows from 2,044, 2,100 and 2,300
+- the prefill loop over 2,300 IDs, with 126 evictions per decoder
+- model-owned state
+- the engine reset test with 12 variants
+- `quench-generate` against `native_generate.py` on 2,100 IDs
+
+The short-prompt suites and `make forward-test` passed unchanged.
+
+A 2,100-ID request (`--omlx-prefill-schedule --chunk 8`, 64 tokens; thermal state fair) reached its first ID in 15.0 s and decoded at 112.4 tok/s with depth 2, batched verification and the 32,768-ID draft vocabulary (41 of 43 guesses accepted, 17 verifications overlapped, 139 variants, no evictions, 0.96 GiB peak), and at 72.7 tok/s without MTP (0.66 GiB). In one pair through `native_generate.py`, the C loop decoded the same request at 84.0 tok/s and the Python runner (`--python-decode`) at 68.7, with the same IDs. Index scoring and block selection make decoding past 2,052 keys slower than the 165 and 96 tok/s measured at 2,030.
 
 The split plan sizes its partitions from the key count, so prefill meets a new graph shape every 32 positions for each row count and bank, and a 2,051-ID prompt needs more than the decoder's 256 saved variants. When every slot is saved, the least recently used variant that the pending submission does not use is evicted, and its saved range is replaced when the new graph is encoded. Eviction releases argument tables, so it never happens while a command buffer is encoded or pending: with the draft submission pending the batched verification waits for it, as for an unencoded variant, and otherwise the request fails. `qd_decoder_evictions` counts evictions and `native_evictions` reports them. `qd_decoder_variant_limit` (`variant_limit` in the engine options, `QUENCH_TEST_VARIANT_LIMIT` for the Python tests) lowers the limit so tests can force eviction.
 
@@ -195,7 +218,7 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 ## Entry point
 
-`build/quench-generate` serves one greedy request from token IDs with no Python in the process. `src/engine.c` reads the layer kinds and PLE configuration from `config.json` and binds the backbone (and, with `--mtp`, the MTP head) with `qd_weights_bind`. It makes the aligned shared down copies, creates a model that owns its state, and reads the PLE n-gram tables as `NGramRows` does: hash constants from the checkpoint, then three file pieces per table partition, with the shard files held open for the decoder's row reads. After prewarming, `qd_engine_generate` splits the prompt as `prompt_chunks` does, prefills in C, and decodes the rest with `qd_decoder_run` or `qd_decoder_speculate`. The capacity is the prompt plus the output minus one, as in `native_generate.py`; requests past position 2,051 are refused rather than handed to Python. An engine serves any number of requests within its capacity. Before each request after the first, `qd_model_reset_state` zeroes every buffer the model created, and the draft head's cache offset returns to zero. The saved graph variants are kept, and a failed request ends the engine. The binary serves one request; `tests/native_engine_reset_test.py` drives the library.
+`build/quench-generate` serves one greedy request from token IDs with no Python in the process. `src/engine.c` reads the layer kinds and PLE configuration from `config.json` and binds the backbone (and, with `--mtp`, the MTP head) with `qd_weights_bind`. It makes the aligned shared down copies, creates a model that owns its state, and reads the PLE n-gram tables as `NGramRows` does: hash constants from the checkpoint, then three file pieces per table partition, with the shard files held open for the decoder's row reads. After prewarming, `qd_engine_generate` splits the prompt as `prompt_chunks` does, prefills in C, and decodes the rest with `qd_decoder_run` or `qd_decoder_speculate`. The capacity is the prompt plus the output minus one, as in `native_generate.py`; requests past position 65,536 are refused rather than handed to Python. An engine serves any number of requests within its capacity. Before each request after the first, `qd_model_reset_state` zeroes every buffer the model created, and the draft head's cache offset returns to zero. The saved graph variants are kept, and a failed request ends the engine. The binary serves one request; `tests/native_engine_reset_test.py` drives the library.
 
 ```sh
 make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
@@ -219,7 +242,7 @@ Process wall time runs from spawn to exit; Python's includes the interpreter, im
 
 ### Several requests per engine
 
-`tests/native_engine_reset_test.py` opens one engine per configuration and serves the coding, reasoning and 32-ID test prompts, a request past position 2,051 (refused, leaving the engine usable), and the coding prompt again. It then runs `build/quench-generate` in a fresh process for each request. On December 8, 2026, all 12 requests over three configurations (depth 2 with batched verification and the 32,768-ID draft vocabulary, plain decoding, depth 3 single-row) gave the same IDs and MTP stats as their fresh processes. Resets took 0.6–16.4 ms; the largest was for the first reset with batched verification, which also zeroes the 258 MB of verification snapshots. With the engine warm, the repeated coding request reached its first ID in 0.153 s at depth 2 and 0.201 s without MTP, against 0.179 s and 0.233 s for the engine's first request. Prompts with new chunk shapes still encode their graph variants on first use.
+`tests/native_engine_reset_test.py` opens one engine per configuration and serves the coding, reasoning and 32-ID test prompts, a request past position 65,536 (refused, leaving the engine usable), and the coding prompt again. It then runs `build/quench-generate` in a fresh process for each request. On December 8, 2026, all 12 requests over three configurations (depth 2 with batched verification and the 32,768-ID draft vocabulary, plain decoding, depth 3 single-row) gave the same IDs and MTP stats as their fresh processes. Resets took 0.6–16.4 ms; the largest was for the first reset with batched verification, which also zeroes the 258 MB of verification snapshots. With the engine warm, the repeated coding request reached its first ID in 0.153 s at depth 2 and 0.201 s without MTP, against 0.179 s and 0.233 s for the engine's first request. Prompts with new chunk shapes still encode their graph variants on first use.
 
 ## Checks
 
@@ -276,6 +299,6 @@ The execution check reads back the IDs, logits and final persistent state, not e
 ## Owed by step 4
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
-- Positions past 2,051 (sparse attention), text decoding and sampling remain with the Python runner.
+- Positions past 65,536, text decoding and sampling remain with the Python runner.
 - After a batched block that rolled back, Python's `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
 - Each block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.

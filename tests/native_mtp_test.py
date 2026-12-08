@@ -65,8 +65,8 @@ def run(a, ids, d):
     d.reuse_decode_layers = True
     d.direct_outputs = True
     d.fuse_decode_experts = True
-    if len(ids) + 2 * a.tokens > min(a.capacity, 2051):
-        raise SystemExit("prompt and tokens must stay below 2,051 and the capacity")
+    if len(ids) + 2 * a.tokens > min(a.capacity, 65536):
+        raise SystemExit("prompt and tokens must stay below 65,536 and the capacity")
 
     selected = []
     chunks = prompt_chunks(ids, 8, reserve_last=True)
@@ -157,7 +157,10 @@ def run(a, ids, d):
                     raise AssertionError(f"{label}: IDs differ: C {c_ids}, Python {py_ids}")
                 if c_drafts != py_drafts:
                     raise AssertionError(f"{label}: drafts differ: C {c_drafts}, Python {py_drafts}")
+                # Prewarm covers every shape below 2,052 keys; past that the
+                # index width grows every 128 keys, so new widths encode first.
                 if a.batch and not (a.no_overlap or a.no_prewarm) and a.capacity >= 8192 and \
+                        len(ids) + 2 * a.tokens <= 2051 and \
                         c_stats["verification_blocks"] and not decoder.overlapped:
                     raise AssertionError(f"{label}: no verification was encoded during its drafts")
                 if c_stats != py_stats:

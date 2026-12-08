@@ -20,7 +20,7 @@
 int stage_open(const char *path);
 void stage_close(void);
 
-enum { LAYERS = 40, LIMIT = QD_DENSE_LIMIT, MAX_CHUNKS = LIMIT + 1 };
+enum { LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1 };
 
 struct qd_engine {
   qd_engine_options options;
@@ -31,6 +31,8 @@ struct qd_engine {
   int opened, used, failed;
   double bind_s, prewarm_s;
   uint32_t prewarm_variants;
+  uint32_t *chunks; // MAX_CHUNKS prefill chunk sizes
+  double *seconds;  // and their times
   char error[512];
 };
 
@@ -327,6 +329,12 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size) {
   qd_engine *e = calloc(1, sizeof *e);
+  if (e && (!(e->chunks = malloc(MAX_CHUNKS * sizeof *e->chunks)) ||
+            !(e->seconds = malloc(MAX_CHUNKS * sizeof *e->seconds)))) {
+    free(e->chunks);
+    free(e);
+    e = NULL;
+  }
   if (!e) {
     fail(error, error_size, "out of memory");
     return NULL;
@@ -359,7 +367,8 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
     if (ids[i] >= e->ple.vocab)
       return fail(e->error, sizeof e->error, "token ID outside the vocabulary");
   // tools/prompt_chunks.py.
-  uint32_t chunks[MAX_CHUNKS], n = 0, stop = count - (o->reserve_last ? 1 : 0);
+  uint32_t *chunks = e->chunks, n = 0,
+           stop = count - (o->reserve_last ? 1 : 0);
   for (uint32_t i = 0; i < stop; i += o->chunk)
     chunks[n++] = stop - i < o->chunk ? stop - i : o->chunk;
   if (o->reserve_last)
@@ -379,7 +388,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
     r->reset_s = now() - reset;
   }
   e->used = 1;
-  double seconds[MAX_CHUNKS];
+  double *seconds = e->seconds;
   uint16_t hidden[8192];
   double start = now();
   qd_decoder *d = e->decoder;
@@ -429,5 +438,7 @@ void qd_engine_close(qd_engine *e) {
   qd_ple_tables_free(&e->ple);
   if (e->opened)
     stage_close();
+  free(e->chunks);
+  free(e->seconds);
   free(e);
 }
