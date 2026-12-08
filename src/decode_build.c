@@ -40,7 +40,8 @@ typedef struct {
 
 typedef struct {
   uint32_t norm;
-  affine down, up, inject; // inject is absent from the mixer
+  affine down, up, inject;
+  uint8_t has_inject; // the final mixer has no block injection
 } hyper;
 
 typedef struct {
@@ -53,7 +54,8 @@ typedef struct {
   affine q, k, v, index, o;
   uint32_t q_norm, k_norm, index_norm;
   uint32_t keys, values, index_cache, positions;
-  uint32_t bank, pooled, block_positions; // bank is 0 without a block index
+  uint32_t bank, pooled, block_positions;
+  uint8_t has_bank; // a block index exists when capacity / 4 > 512
 } attention;
 
 typedef struct {
@@ -232,6 +234,7 @@ static void resolve_hyper(qd_model *m, hyper *h, const char *base, int inject) {
   resolve_affine(m, &h->down, name, "", 1, STREAMS, LOW, 8, 0);
   snprintf(name, sizeof name, "%s.input_mix_weight_up", base);
   resolve_affine(m, &h->up, name, "", 1, LOW, STREAMS, 8, 0);
+  h->has_inject = (uint8_t)inject;
   if (inject) {
     snprintf(name, sizeof name, "%s.block_inject_weight", base);
     resolve_affine(m, &h->inject, name, "", 1, STREAMS, 4, 8, 0);
@@ -291,8 +294,8 @@ static void resolve_layer(qd_model *m, uint32_t i) {
     a->values = need(m, 2 * c * 256 * 2, "state.layers.%u.values", i);
     a->index_cache = need(m, c * 128 * 2, "state.layers.%u.index", i);
     a->positions = need(m, c * 4, "state.layers.%u.positions", i);
-    a->bank = a->pooled = a->block_positions = 0;
-    if (c / 4 > 512) {
+    a->has_bank = c / 4 > 512;
+    if (a->has_bank) {
       uint64_t width = (c / 4 + 31) / 32 * 32;
       a->index_norm = need(m, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
       a->bank = need(m, width * 128 * 2, "state.layers.%u.bank", i);
@@ -498,7 +501,7 @@ static hyper_out hyper_block(qd_model *m, const hyper *h, uint32_t x,
   OP(m, "hc_window_mix", B(mix, norm, mixed), NONE, STREAMS / 128, 1, 1, 128);
   out.mixed = mixed;
   out.residual = x;
-  if (h->inject.w) {
+  if (h->has_inject) {
     uint32_t inject = linear(m, norm, &h->inject, 1);
     uint32_t injection = injection_to ? injection_to : alloc(m, 4 * 2);
     FLAT(m, "hc_window_inject", B(inject, injection), 4, P(4));
@@ -548,7 +551,7 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
        512, P(start, 1, m->capacity, 128));
   uint32_t first = start / 4, end = (start + 1) / 4;
-  if (a->bank && end > first) {
+  if (a->has_bank && end > first) {
     uint32_t count = end - first;
     OP(m, "pool_index",
        B(a->index_cache, a->positions, a->pooled, a->block_positions),
@@ -619,7 +622,7 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
     return fail(m, "qd_prepare has not succeeded");
   if (bank > 1)
     return fail(m, "invalid bank %u", bank);
-  if (position + 1 >= 1024 || position + 1 > m->capacity)
+  if (position >= 1023 || position >= m->capacity)
     return fail(m, "position %u is outside the short-context decode graph",
                 position);
   m->ops = ops;

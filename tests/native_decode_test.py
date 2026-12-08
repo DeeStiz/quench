@@ -218,6 +218,11 @@ def run(a, ids, d, recorded):
                 raise AssertionError(f"token {t}: barrier plans differ")
             if any(k == "pool_index" for k, *_ in built):
                 updates.add(t)
+        # Outside the short-context regime the builder fails instead of building.
+        refused = [(1023, 0), (0, 2)] + ([(a.capacity, 0)] if a.capacity < 1023 else [])
+        for position, bank in refused:
+            if not lib.qd_build(model, position, bank, ops, MAX_OPS, ct.byref(count)):
+                raise AssertionError(f"built position {position} bank {bank}")
         parities = {bank for _, bank in steps}
         print(f"structure: {a.tokens} tokens, {len(python_ops[0])}-op graphs identical; "
               f"banks {sorted(parities)}, index updates at tokens {sorted(updates)}")

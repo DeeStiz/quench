@@ -41,5 +41,13 @@ On December 8, 2026 the test passed in these configurations, all using the codin
 | Reasoning | 16 | 8,192 | Block index; 4 index-update tokens | 193 |
 | Coding | 16 | 2,048 | No block index | 163 |
 | Reasoning | 8 | 600 | No block index | 163 |
+| Coding, repeated to 1,015 IDs | 8 | 8,192 | Block index; positions 1,015–1,022 | 193 |
 
-Each run covered both recurrent banks. Moving the scratch allocation for one hyper-connection buffer makes the structural check fail at the first aliased op.
+Each run covered both recurrent banks. The builder refused position 1,023, a position equal to a 600-token capacity, and bank 2. Moving the scratch allocation for one hyper-connection buffer makes the structural check fail at the first aliased op.
+
+The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
+
+## Owed by step 4
+
+- Python's binding checks that byte-aligned weights reach only kernel slots with byte readers (`ForwardDevice._byte_reader_slots`). The C builder relies on that check until it binds the checkpoint itself.
+- `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.

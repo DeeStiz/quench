@@ -60,6 +60,19 @@ def main():
         assert sig is not None and (ptr.contents.count, writes) == (sig[0], set(sig[1])), name
     assert len(table) == 38 and not lib.qd_lookup(b"no_such_kernel")
 
+    # The builder refuses to build before its bindings are resolved.
+    lib.qd_model_new.argtypes = [ct.c_uint32, ct.c_uint32, ct.POINTER(ct.c_uint8), ct.c_uint32]
+    lib.qd_model_new.restype = ct.c_void_p
+    lib.qd_model_free.argtypes = [ct.c_void_p]
+    lib.qd_build.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_void_p, ct.c_uint32,
+                             ct.POINTER(ct.c_uint32)]
+    kinds = (ct.c_uint8 * 2)(0, 1)
+    assert not lib.qd_model_new(0, 2, kinds, 1) and not lib.qd_model_new(16, 2, kinds, 2)
+    model = lib.qd_model_new(16, 2, kinds, 1)
+    count = ct.c_uint32(7)
+    assert lib.qd_build(model, 0, 0, None, 0, ct.byref(count)) and count.value == 0
+    lib.qd_model_free(model)
+
     rng = random.Random(11)
     kinds = [(k, lookup(parsed, k)[0]) for k in table] + [("unknown_kernel", 3)]
     for _ in range(300):
