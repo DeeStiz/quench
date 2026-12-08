@@ -155,6 +155,50 @@ class BindingTest(unittest.TestCase):
             self.assertEqual(d.read(output, (1,), np.uint16).item(), 0x4320)
 
 
+    def test_native_backbone_bind_of_odd_payload(self):
+        import json
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        tensors = (
+            ("language_model.input", "BF16", np.full(64, 0x3F80, "<u2")),
+            ("language_model.p.weight", "U32", np.full(16, 0x04030201, "<u4")),
+            ("language_model.p.scales", "BF16", np.array([0x3F80], "<u2")),
+            ("language_model.p.biases", "BF16", np.array([0], "<u2")),
+            ("mtp.norm", "BF16", np.zeros(8, "<u2")),
+        )
+        header, at = {}, 0
+        for name, dtype, data in tensors:
+            header[name] = {"dtype": dtype, "shape": [data.size], "data_offsets": [at, at + data.nbytes]}
+            at += data.nbytes
+        text = json.dumps(header).encode()
+        text += b" " * ((len(text) + 1) % 2)  # odd payload start
+        with tempfile.TemporaryDirectory() as tmp:
+            shard = Path(tmp) / "model.safetensors"
+            shard.write_bytes(len(text).to_bytes(8, "little") + text +
+                              b"".join(data.tobytes() for *_, data in tensors))
+            (Path(tmp) / "model.safetensors.index.json").write_text(json.dumps(
+                {"metadata": {}, "weight_map": {name: shard.name for name, *_ in tensors}}))
+            handles = d.bind_backbone(tmp, None)
+            self.assertEqual(sorted(handles), sorted(name for name, *_ in tensors[:4]))
+            dense = handles["language_model.input"]
+            self.assertNotIn(dense, d.byte_aligned)
+            self.assertEqual(d.copied_bytes, 128)
+            for stem in ("weight", "scales", "biases"):
+                handle = handles["language_model.p." + stem]
+                self.assertIn(handle, d.affine_handles)
+                self.assertEqual(d.address_remainders[handle] % 2, 1)
+            self.assertEqual(d.file_bytes, 68)
+            np.testing.assert_array_equal(d.view(dense, (64,), "uint16"), tensors[0][2])
+            output = d.alloc(2)
+            parameters = [handles["language_model." + key]
+                          for key in ("input", "p.weight", "p.scales", "p.biases")]
+            d.op("affine_vector", [*parameters, output, d.dummy, d.dummy],
+                 [64, 1, 8, 64, 0], (1, 1, 1))
+            d.flush()
+            self.assertEqual(d.read(output, (1,), np.uint16).item(), 0x4320)
+            with self.assertRaisesRegex(ValueError, "missing: No such file"):
+                d.bind_backbone(Path(tmp) / "missing", None)
+
 class BarrierCacheTest(unittest.TestCase):
     def test_cache_keys_include_buffer_bindings_and_stays_bounded(self):
         from collections import defaultdict

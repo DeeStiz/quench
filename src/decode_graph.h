@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 // Buffer slot count and writable-slot mask of a kernel, or NULL if unknown.
@@ -180,4 +181,30 @@ uint32_t qd_decoder_variants(const qd_decoder *d);
 // number of drafts.
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
-                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
+                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);// Backbone checkpoint binding (src/checkpoint_bind.c), as
+// ForwardDevice.bind_extents: each nonempty backbone tensor becomes a slice of
+// a read-only file mapping or, if its offset is not 16-byte aligned and it is
+// not part of a packed affine family, a sealed aligned copy.
+typedef struct {
+  const char *name, *shard;
+  uint64_t offset, bytes; // file offset and size
+  uint32_t handle;
+  uint32_t remainder; // file offset modulo 16 for a mapping, else 0
+  uint8_t mapped, quantized;
+} qd_bound_tensor;
+typedef struct {
+  uint32_t handle;
+  const char *shard;
+  uint64_t offset, bytes;
+} qd_bound_span;
+typedef struct qd_backbone qd_backbone;
+qd_backbone *qd_backbone_bind(const char *directory, char *error,
+                              size_t error_size);
+// Frees the description; the buffers stay with the device.
+void qd_backbone_free(qd_backbone *b);
+uint32_t qd_backbone_count(const qd_backbone *b);
+const qd_bound_tensor *qd_backbone_tensor(const qd_backbone *b, uint32_t i);
+uint32_t qd_backbone_spans(const qd_backbone *b);
+const qd_bound_span *qd_backbone_span(const qd_backbone *b, uint32_t i);
+
+

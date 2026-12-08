@@ -1,0 +1,389 @@
+// Safetensors checkpoint index; see checkpoint.h. All payloads stay on disk.
+#include "checkpoint.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdckdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <jansson.h>
+
+struct qd_checkpoint {
+  int directory;
+  char **shards;
+  uint32_t shard_count;
+  qd_tensor *tensors;
+  uint32_t count, capacity;
+  uint64_t payload[QD_COMPONENTS], disk_bytes;
+};
+
+typedef struct {
+  char *error;
+  size_t size;
+} context;
+
+static int bad(context *x, const char *format, ...) {
+  if (x->size && !x->error[0]) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(x->error, x->size, format, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+static int open_file(context *x, int directory, const char *name,
+                     uint64_t *size) {
+  int fd = openat(directory, name, O_RDONLY | O_NONBLOCK);
+  if (fd < 0)
+    return bad(x, "%s: %s", name, strerror(errno));
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    close(fd);
+    return bad(x, "%s: expected regular file", name);
+  }
+  *size = (uint64_t)st.st_size;
+  return fd;
+}
+
+static int read_exact(context *x, int fd, void *buffer, size_t size,
+                      const char *name) {
+  char *p = buffer;
+  while (size) {
+    ssize_t n = read(fd, p, size);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0)
+      return bad(x, "read %s: %s", name, strerror(errno));
+    if (n == 0)
+      return bad(x, "%s: unexpected end of file", name);
+    size -= (size_t)n;
+    p += n;
+  }
+  return 0;
+}
+
+static json_t *read_object(context *x, int fd, uint64_t size,
+                           const char *name) {
+  // The safetensors limit also bounds the local index parser.
+  if (!size || size > 100000000) {
+    bad(x, "%s: invalid metadata length", name);
+    return NULL;
+  }
+  char *bytes = malloc((size_t)size);
+  if (!bytes) {
+    bad(x, "out of memory reading %s", name);
+    return NULL;
+  }
+  if (read_exact(x, fd, bytes, (size_t)size, name)) {
+    free(bytes);
+    return NULL;
+  }
+  json_error_t error;
+  json_t *obj = json_loadb(bytes, (size_t)size, JSON_REJECT_DUPLICATES, &error);
+  free(bytes);
+  if (!obj) {
+    bad(x, "%s: %s", name, error.text);
+    return NULL;
+  }
+  if (!json_is_object(obj)) {
+    json_decref(obj);
+    bad(x, "%s: expected JSON object", name);
+    return NULL;
+  }
+  return obj;
+}
+
+static const char *string_value(context *x, json_t *obj, const char *where) {
+  if (!json_is_string(obj)) {
+    bad(x, "%s: expected string", where);
+    return NULL;
+  }
+  const char *s = json_string_value(obj);
+  if (strlen(s) != (size_t)json_string_length(obj)) {
+    bad(x, "%s: embedded NUL", where);
+    return NULL;
+  }
+  return s;
+}
+
+static int unsigned_value(context *x, json_t *obj, const char *where,
+                          uint64_t *out) {
+  if (!json_is_integer(obj) || json_integer_value(obj) < 0)
+    return bad(x, "%s: expected nonnegative integer", where);
+  *out = (uint64_t)json_integer_value(obj);
+  return 0;
+}
+
+static int classify(context *x, const char *name) {
+  if (!strncmp(name, "language_model.", sizeof "language_model." - 1))
+    return strstr(name, ".ple_embedding.ngram_embedding.shards.") ? QD_PLE
+                                                                  : QD_BACKBONE;
+  if (!strncmp(name, "mtp.", 4))
+    return QD_MTP;
+  if (!strncmp(name, "vision_tower.", 13))
+    return QD_VISION;
+  return bad(x, "%s: unknown Qwen4 tensor namespace", name);
+}
+
+typedef struct {
+  uint64_t begin, end;
+} span;
+
+static int tensor_span(context *x, const char *name, json_t *tensor,
+                       uint64_t payload, span *out) {
+  const char *dtype = string_value(x, json_object_get(tensor, "dtype"), name);
+  if (!dtype)
+    return -1;
+  uint64_t bytes;
+  if (!strcmp(dtype, "BF16"))
+    bytes = 2;
+  else if (!strcmp(dtype, "U32"))
+    bytes = 4;
+  else if (!strcmp(dtype, "I64"))
+    bytes = 8;
+  else
+    return bad(x, "%s: unsupported tensor dtype %s", name, dtype);
+  json_t *shape = json_object_get(tensor, "shape");
+  if (!json_is_array(shape))
+    return bad(x, "%s: invalid shape", name);
+  for (size_t i = 0; i < json_array_size(shape); ++i) {
+    uint64_t dim;
+    if (unsigned_value(x, json_array_get(shape, i), name, &dim))
+      return -1;
+    if (ckd_mul(&bytes, bytes, dim))
+      return bad(x, "%s: shape overflow", name);
+  }
+  json_t *range = json_object_get(tensor, "data_offsets");
+  if (!json_is_array(range) || json_array_size(range) != 2)
+    return bad(x, "%s: invalid data_offsets", name);
+  if (unsigned_value(x, json_array_get(range, 0), name, &out->begin) ||
+      unsigned_value(x, json_array_get(range, 1), name, &out->end))
+    return -1;
+  if (out->end > payload || out->end < out->begin ||
+      out->end - out->begin != bytes)
+    return bad(x, "%s: payload range disagrees with file bounds or shape", name);
+  return 0;
+}
+
+static int order_spans(const void *a, const void *b) {
+  const span *p = a, *q = b;
+  if (p->begin != q->begin)
+    return p->begin < q->begin ? -1 : 1;
+  return (p->end > q->end) - (p->end < q->end);
+}
+
+static int add_tensor(context *x, qd_checkpoint *c, const char *name,
+                      uint32_t shard, uint64_t offset, uint64_t bytes,
+                      int component) {
+  if (c->count == c->capacity) {
+    uint32_t capacity = c->capacity ? 2 * c->capacity : 1024;
+    qd_tensor *grown = realloc(c->tensors, capacity * sizeof *grown);
+    if (!grown)
+      return bad(x, "out of memory indexing tensors");
+    c->tensors = grown;
+    c->capacity = capacity;
+  }
+  char *copy = strdup(name);
+  if (!copy)
+    return bad(x, "out of memory indexing tensors");
+  c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes,
+                                       (uint8_t)component};
+  return 0;
+}
+
+static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
+                      json_t *map) {
+  const char *name = c->shards[shard];
+  uint64_t size;
+  int fd = open_file(x, c->directory, name, &size);
+  if (fd < 0)
+    return -1;
+  unsigned char prefix[8];
+  if (size < sizeof prefix) {
+    close(fd);
+    return bad(x, "%s: truncated length prefix", name);
+  }
+  if (read_exact(x, fd, prefix, sizeof prefix, name)) {
+    close(fd);
+    return -1;
+  }
+  uint64_t header_size = 0;
+  for (unsigned i = 0; i < 8; ++i)
+    header_size |= (uint64_t)prefix[i] << (i * 8);
+  if (header_size > size - sizeof prefix) {
+    close(fd);
+    return bad(x, "%s: truncated header", name);
+  }
+  json_t *header = read_object(x, fd, header_size, name);
+  close(fd);
+  if (!header)
+    return -1;
+  uint64_t payload = size - sizeof prefix - header_size;
+  size_t capacity = json_object_size(header);
+  span *spans = calloc(capacity ? capacity : 1, sizeof *spans);
+  int status = spans ? 0 : bad(x, "out of memory indexing %s", name);
+  size_t count = 0;
+  const char *key;
+  json_t *value;
+  json_object_foreach(header, key, value) {
+    if (status)
+      break;
+    if (!strcmp(key, "__metadata__"))
+      continue;
+    const char *assigned = string_value(x, json_object_get(map, key), key);
+    if (!assigned) {
+      status = -1;
+      break;
+    }
+    if (strcmp(assigned, name)) {
+      status = bad(x, "%s: wrong shard for %s", name, key);
+      break;
+    }
+    span s;
+    int part = classify(x, key);
+    if (part < 0 || tensor_span(x, key, value, payload, &s)) {
+      status = -1;
+      break;
+    }
+    spans[count++] = s;
+    uint64_t *total = &c->payload[part];
+    if (ckd_add(total, *total, s.end - s.begin)) {
+      status = bad(x, "payload total overflow");
+      break;
+    }
+    status = add_tensor(x, c, key, shard, 8 + header_size + s.begin,
+                        s.end - s.begin, part);
+  }
+  if (!status) {
+    qsort(spans, count, sizeof *spans, order_spans);
+    uint64_t end = 0;
+    for (size_t i = 0; i < count && !status; ++i) {
+      if (spans[i].begin != end)
+        status = bad(x, "%s: gap or overlap in tensor ranges", name);
+      end = spans[i].end;
+    }
+    if (!status && end != payload)
+      status = bad(x, "%s: unindexed trailing data", name);
+    if (!status && ckd_add(&c->disk_bytes, c->disk_bytes, size))
+      status = bad(x, "disk size overflow");
+  }
+  free(spans);
+  json_decref(header);
+  return status;
+}
+
+static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
+  json_t *files = json_object();
+  if (!files)
+    return bad(x, "out of memory reading index");
+  int status = 0;
+  const char *key;
+  json_t *value;
+  json_object_foreach(map, key, value) {
+    const char *name = string_value(x, value, key);
+    if (!name) {
+      status = -1;
+      break;
+    }
+    if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
+      status = bad(x, "%s: shard must be a filename", key);
+      break;
+    }
+    if (json_object_set_new(files, name, json_true()) < 0) {
+      status = bad(x, "out of memory indexing shards");
+      break;
+    }
+  }
+  size_t n = json_object_size(files);
+  if (!status) {
+    c->shards = calloc(n ? n : 1, sizeof *c->shards);
+    if (!c->shards)
+      status = bad(x, "out of memory indexing shards");
+  }
+  json_object_foreach(files, key, value) {
+    if (status)
+      break;
+    char *copy = strdup(key);
+    if (!copy) {
+      status = bad(x, "out of memory indexing shards");
+      break;
+    }
+    c->shards[c->shard_count++] = copy;
+  }
+  json_decref(files);
+  for (uint32_t i = 0; i < c->shard_count && !status; ++i)
+    status = read_shard(x, c, i, map);
+  if (!status && c->count != json_object_size(map))
+    status = bad(x, "missing indexed tensors");
+  return status;
+}
+
+qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
+                                  size_t error_size) {
+  context x = {error, error_size};
+  if (error_size)
+    error[0] = 0;
+  qd_checkpoint *c = calloc(1, sizeof *c);
+  if (!c) {
+    bad(&x, "out of memory");
+    return NULL;
+  }
+  c->directory = open(directory, O_RDONLY | O_DIRECTORY);
+  if (c->directory < 0) {
+    bad(&x, "%s: %s", directory, strerror(errno));
+    qd_checkpoint_close(c);
+    return NULL;
+  }
+  const char *index_name = "model.safetensors.index.json";
+  uint64_t index_size;
+  int fd = open_file(&x, c->directory, index_name, &index_size);
+  json_t *index = fd < 0 ? NULL : read_object(&x, fd, index_size, index_name);
+  if (fd >= 0)
+    close(fd);
+  int status = index ? 0 : -1;
+  json_t *map = index ? json_object_get(index, "weight_map") : NULL;
+  if (!status && (!json_is_object(map) || !json_object_size(map)))
+    status = bad(&x, "%s: expected nonempty weight_map", index_name);
+  if (!status)
+    status = index_shards(&x, c, map);
+  json_decref(index);
+  if (status) {
+    qd_checkpoint_close(c);
+    return NULL;
+  }
+  return c;
+}
+
+void qd_checkpoint_close(qd_checkpoint *c) {
+  if (!c)
+    return;
+  for (uint32_t i = 0; i < c->count; ++i)
+    free(c->tensors[i].name);
+  free(c->tensors);
+  for (uint32_t i = 0; i < c->shard_count; ++i)
+    free(c->shards[i]);
+  free(c->shards);
+  if (c->directory >= 0)
+    close(c->directory);
+  free(c);
+}
+
+uint32_t qd_checkpoint_count(const qd_checkpoint *c) { return c->count; }
+const qd_tensor *qd_checkpoint_tensor(const qd_checkpoint *c, uint32_t i) {
+  return i < c->count ? &c->tensors[i] : NULL;
+}
+const char *qd_checkpoint_shard(const qd_checkpoint *c, uint32_t i) {
+  return i < c->shard_count ? c->shards[i] : NULL;
+}
+uint32_t qd_checkpoint_shards(const qd_checkpoint *c) { return c->shard_count; }
+int qd_checkpoint_directory(const qd_checkpoint *c) { return c->directory; }
+uint64_t qd_checkpoint_payload(const qd_checkpoint *c, uint32_t component) {
+  return component < QD_COMPONENTS ? c->payload[component] : 0;
+}
+uint64_t qd_checkpoint_disk_bytes(const qd_checkpoint *c) { return c->disk_bytes; }

@@ -19,6 +19,17 @@ from checkpoint_weights import file_extent
 from native_stages import AttentionCache, Device, Stage, masked_attention_partitions, tiles
 
 
+class BoundTensor(ct.Structure):
+    _fields_ = [("name", ct.c_char_p), ("shard", ct.c_char_p), ("offset", ct.c_uint64),
+                ("bytes", ct.c_uint64), ("handle", ct.c_uint32), ("remainder", ct.c_uint32),
+                ("mapped", ct.c_uint8), ("quantized", ct.c_uint8)]
+
+
+class BoundSpan(ct.Structure):
+    _fields_ = [("handle", ct.c_uint32), ("shard", ct.c_char_p), ("offset", ct.c_uint64),
+                ("bytes", ct.c_uint64)]
+
+
 class ForwardDevice(Device):
     """Read-only checkpoint mappings and writable layer-scoped temporary storage."""
 
@@ -54,8 +65,55 @@ class ForwardDevice(Device):
         self.fuse_decode_experts = True
 
     def bind_backbone(self, checkpoint, inspector):
-        manifest = subprocess.check_output([inspector, "backbone-manifest", checkpoint])
-        return self.bind_extents(checkpoint, json.loads(manifest))
+        if os.environ.get("QUENCH_PYTHON_BIND") == "1":
+            manifest = subprocess.check_output([inspector, "backbone-manifest", checkpoint])
+            return self.bind_extents(checkpoint, json.loads(manifest))
+        return self._bind_native(checkpoint)
+
+    def _bind_native(self, checkpoint):
+        """Record the bindings src/checkpoint_bind.c made."""
+        api = self.api
+        api.qd_backbone_bind.argtypes = [ct.c_char_p, ct.c_char_p, ct.c_size_t]
+        api.qd_backbone_bind.restype = ct.c_void_p
+        api.qd_backbone_free.argtypes = [ct.c_void_p]
+        for name in ("count", "spans"):
+            getattr(api, f"qd_backbone_{name}").argtypes = [ct.c_void_p]
+            getattr(api, f"qd_backbone_{name}").restype = ct.c_uint32
+        api.qd_backbone_tensor.argtypes = api.qd_backbone_span.argtypes = [ct.c_void_p, ct.c_uint32]
+        api.qd_backbone_tensor.restype = ct.POINTER(BoundTensor)
+        api.qd_backbone_span.restype = ct.POINTER(BoundSpan)
+        root = Path(checkpoint).resolve()
+        self._mapping_api()
+        error = ct.create_string_buffer(512)
+        bound = api.qd_backbone_bind(os.fsencode(root), error, len(error))
+        if not bound:
+            raise ValueError(error.value.decode(errors="replace"))
+        try:
+            for i in range(api.qd_backbone_spans(bound)):
+                span = api.qd_backbone_span(bound, i).contents
+                self.mapped.add(span.handle)
+                self.sizes[span.handle] = span.bytes
+                self._track_address(span.handle, span.offset)
+            for i in range(api.qd_backbone_count(bound)):
+                t = api.qd_backbone_tensor(bound, i).contents
+                name, path = t.name.decode(), str((root / t.shard.decode()).resolve())
+                if name in self.resident:
+                    raise ValueError(f"weight already bound: {name}")
+                handle, size = t.handle, t.bytes
+                self.mapped.add(handle)
+                self.sizes[handle] = size
+                if t.mapped:
+                    self._track_address(handle, t.offset)
+                    if t.quantized:
+                        self.affine_handles.add(handle)
+                    self.file_bytes += size
+                else:
+                    self.copied_bytes += size
+                self.resident[name] = self.extents[(path, t.offset, size)] = handle
+                self.origins[(path, t.offset)] = (size, handle)
+        finally:
+            api.qd_backbone_free(bound)
+        return self.resident
 
     def bind_extents(self, checkpoint, extents):
         root = Path(checkpoint).resolve()
