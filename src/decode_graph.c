@@ -60,6 +60,8 @@ static const qd_signature signatures[] = {
     {"forward_copy_bf16", 2, BIT(1), 0},
     {"vocab_project_q6_three", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"vocab_project_q6_four", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_nax", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_wide", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"checkpoint_select_u16", 2, BIT(1), 0},
     {"checkpoint_select_f32", 2, BIT(1), 0},
     // Prefill: grouped experts, short attention and the 8-row shared down.
