@@ -334,6 +334,90 @@ kernel void affine_vector(device const B *x, device const FileWord *code,
   if (!lane) out[row * n + g.x] = B(sum);
 }
 
+// One-row decode QMV computing R adjacent output rows per simdgroup. Each row
+// repeats affine_dot's fast-path arithmetic exactly: the same lane owns the
+// same elements, and dot, activation total and sum update in the same order.
+// Only the activation loads and their total are shared across the R rows.
+template <uint BITS, uint R>
+static inline void affine_rows_dot(device const B *x, device const FileWord *code,
+                                   device const FileBF16 *scale, device const FileBF16 *bias,
+                                   uint k, uint group, uint first, uint lane,
+                                   thread float (&sum)[R]) {
+  constexpr uint per = 32 / BITS, width = 2 * per;
+  for (uint r = 0; r < R; ++r)
+    sum[r] = 0;
+  for (uint start = lane * width; start < k; start += 32 * width) {
+    float v[width];
+    float total = 0.f;
+    for (uint word_id = 0; word_id < 2; ++word_id)
+      for (uint part = 0; part < per; part += 4) {
+        uint at = word_id * per + part;
+        for (uint j = 0; j < 4; ++j)
+          v[at + j] = float(x[start + at + j]);
+        if (BITS == 8) {
+          for (uint j = 0; j < 4; ++j)
+            total += v[at + j];
+        } else {
+          total += ((v[at] + v[at + 1]) + v[at + 2]) + v[at + 3];
+        }
+      }
+    for (uint r = 0; r < R; ++r) {
+      uint base = (first + r) * k;
+      float dot = 0.f;
+      for (uint word_id = 0; word_id < 2; ++word_id) {
+        uint word = code[(base + start) / per + word_id];
+        for (uint part = 0; part < per; part += 4) {
+          uint at = word_id * per + part;
+          if (BITS == 8) {
+            for (uint j = 0; j < 4; ++j)
+              dot = fma(v[at + j], float((word >> (8 * j)) & 255), dot);
+          } else {
+            float packed_dot = v[at] * float((word >> (4 * part)) & 15);
+            for (uint j = 1; j < 4; ++j)
+              packed_dot = fma(v[at + j], float((word >> (4 * (part + j))) & 15), packed_dot);
+            dot += packed_dot;
+          }
+        }
+      }
+      uint gr = (base + start) / group;
+      sum[r] += fma(float(scale[gr]), dot, float(bias[gr]) * total);
+    }
+  }
+}
+// p: k, n, bits, group. Requires k % 512 == 0 and n % (R * simdgroups) == 0.
+template <uint BITS, uint R>
+kernel void affine_vector_rows(device const B *x, device const FileWord *code,
+                               device const FileBF16 *scale, device const FileBF16 *bias,
+                               device B *out, PARAM,
+                               uint g [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint sgs [[simdgroups_per_threadgroup]], LANE) {
+  uint k = p[0], n = p[1], group = p[3];
+  uint first = (g * sgs + sg) * R;
+  if (first >= n)
+    return;
+  float sum[R];
+  affine_rows_dot<BITS, R>(x, code, scale, bias, k, group, first, lane, sum);
+  for (uint r = 0; r < R; ++r) {
+    float value = simd_sum(sum[r]);
+    if (!lane)
+      out[first + r] = B(value);
+  }
+}
+#define AFFINE_ROWS(BITS, R)                                                      \
+  template [[host_name("affine_vector_rows_q" #BITS "_r" #R)]] kernel void        \
+  affine_vector_rows<BITS, R>(device const B *, device const FileWord *,         \
+                              device const FileBF16 *, device const FileBF16 *,  \
+                              device B *, constant uint *, uint, uint, uint, uint);
+AFFINE_ROWS(4, 1)
+AFFINE_ROWS(4, 2)
+AFFINE_ROWS(4, 4)
+AFFINE_ROWS(4, 8)
+AFFINE_ROWS(8, 1)
+AFFINE_ROWS(8, 2)
+AFFINE_ROWS(8, 4)
+#undef AFFINE_ROWS
+
 kernel void affine_vector_three(device const B *x, device const FileWord *code,
                                 device const FileBF16 *scale, device const FileBF16 *bias,
                                 device B *out, PARAM, GROUP, LANE) {
@@ -624,6 +708,44 @@ kernel void hc_window_linear8(device const B *x, device const uchar *codes,
     partial[sg] = sum;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (!sg && !lane)
+    out[g.y * n + g.x] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+}
+
+// hc_window_linear8 for k = 8192, n = 4 (block injection) with the same
+// result bits. The original runs 128 threads per output, each lane adding 16
+// group terms in sequence. Here 1,024 threads compute all 2,048 terms at once,
+// then the original 128 lanes add their 16 terms in the original order and
+// reduce exactly as before. One threadgroup of 1,024 threads per output.
+kernel void hc_window_inject8_wide(device const B *x, device const uchar *codes,
+                                   device const FileBF16 *scales, device const FileBF16 *biases,
+                                   device float *out, PARAM, GROUP, LANE,
+                                   uint t [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint k = p[0], n = p[1], group = p[2];
+  threadgroup float terms[2048];
+  threadgroup float partial[4];
+  for (uint h = 0; h < 2; ++h) {
+    uint q = t + h * 1024, part = q / 512, ln = q % 32, it = (q / 32) % 16;
+    uint j = part * 2048 + ln * 4 + it * 128, base = g.x * k + j;
+    float dot = 0, total = 0;
+    for (uint u = 0; u < 4; ++u) {
+      float v = x[g.y * k + j + u];
+      dot = fma(v, float(codes[base + u]), dot);
+      total += v;
+    }
+    terms[q] = fma(float(scales[base / group]), dot, float(biases[base / group]) * total);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg < 4) {
+    float sum = 0;
+    for (uint it = 0; it < 16; ++it)
+      sum += terms[sg * 512 + it * 32 + lane];
+    sum = simd_sum(sum);
+    if (!lane)
+      partial[sg] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!t && g.x < n)
     out[g.y * n + g.x] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
 }
 
