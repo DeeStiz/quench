@@ -13,6 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from native_stages import barrier_plan, kernel_signatures, lookup  # noqa: E402
 
 
+PREFILL = ("affine_short_", "affine_staged_", "attention_bf16_", "clear_counts",
+           "expert_offsets", "moe_scatter", "pack_tokens", "sum_partitions", "swiglu")
+
+
 class Signature(ct.Structure):
     _fields_ = [("name", ct.c_char_p), ("count", ct.c_uint8), ("writes", ct.c_uint16)]
 
@@ -71,9 +75,11 @@ def main():
             if not graph or record["plan"] is None:
                 continue
             # The C table covers decode kernels only; prefill graphs are skipped.
-            if not all(lib.qd_lookup(k.encode()) for k, _ in graph):
+            if any(k == "route" or k.startswith(PREFILL) for k, _ in graph):
                 skipped += 1
                 continue
+            missing = {k for k, _ in graph if not lib.qd_lookup(k.encode())}
+            assert not missing, f"decode kernels missing from the C table: {sorted(missing)}"
             assert plan(graph) == [bool(x) for x in record["plan"]]
             checked += 1
         assert checked
