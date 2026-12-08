@@ -1,0 +1,38 @@
+// Safetensors checkpoint index: every tensor's shard, file offset and size.
+// Shared by the inspector (build/quench) and the native engine's loader.
+#ifndef QUENCH_CHECKPOINT_H
+#define QUENCH_CHECKPOINT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { QD_BACKBONE, QD_MTP, QD_PLE, QD_VISION, QD_COMPONENTS };
+
+typedef struct {
+  char *name;
+  uint32_t shard;  // index into the checkpoint's shard names
+  uint64_t offset; // absolute file offset of the payload
+  uint64_t bytes;
+  uint8_t component;
+} qd_tensor;
+
+typedef struct qd_checkpoint qd_checkpoint;
+
+// Parse model.safetensors.index.json and every shard header in directory,
+// checking that each shard's tensors tile its payload exactly. NULL on
+// failure, with a message in error.
+qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
+                                  size_t error_size);
+void qd_checkpoint_close(qd_checkpoint *c);
+
+uint32_t qd_checkpoint_count(const qd_checkpoint *c);
+const qd_tensor *qd_checkpoint_tensor(const qd_checkpoint *c, uint32_t i);
+const char *qd_checkpoint_shard(const qd_checkpoint *c, uint32_t i);
+uint32_t qd_checkpoint_shards(const qd_checkpoint *c);
+// The open checkpoint directory; shard names are relative to it.
+int qd_checkpoint_directory(const qd_checkpoint *c);
+// Payload bytes of a component, shard file bytes.
+uint64_t qd_checkpoint_payload(const qd_checkpoint *c, uint32_t component);
+uint64_t qd_checkpoint_disk_bytes(const qd_checkpoint *c);
+
+#endif

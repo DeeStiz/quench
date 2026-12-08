@@ -5,7 +5,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
 2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
 3. **MTP loop (done).** Draft and verify in C, with single-row or batched verification.
-4. **Prefill and request entry point (in progress).** Load the checkpoint, prefill and serve a request in C. Prefill chunks run in C (below); checkpoint binding and the entry point follow.
+4. **Prefill and request entry point (in progress).** Load the checkpoint, prefill and serve a request in C. Prefill chunks run in C, and the backbone weights are bound from the checkpoint in C (below); binding the MTP head, PLE tables and state, and the entry point follow.
 
 ## Decode graph builder
 
@@ -156,6 +156,14 @@ On December 8, 2026, three alternating fresh-process pairs per configuration (64
 All 24 runs emitted the expected IDs, with nominal thermal state and no swap-outs; decode rates did not change beyond run-to-run spread. An 8-row chunk now costs little more than its GPU time (about 35 ms). The first chunk still took about 350–385 ms; that turned out to be the wait for the mapped checkpoint to become resident, which prewarming now takes at setup (above). A 1,015-ID coding prompt (128 chunks) gave identical IDs and MTP stats with either prefill, at depth 3 with either verifier and without MTP; the first ID came after 5.7–6.0 s in C and 7.3–7.5 s in Python. Prompts that long would need larger chunks, which this graph does not build.
 
 On December 8, 2026, the Python runner spent about 15–20 ms building each 8-row chunk's graph of about 1,700 ops, plus about 38 ms in the submission, 35 ms of it on the GPU. The first chunk's submission took about 320 ms because Metal pipelines are compiled on first use. Of the 0.55 s to the first ID on the 32-ID coding prompt, about 290 ms was pipeline compilation and about 80 ms graph building in Python.
+
+## Checkpoint binding
+
+`src/checkpoint.c` parses `model.safetensors.index.json` and each shard header with jansson. It checks that every indexed tensor is present and that payloads neither overlap nor leave gaps. It keeps the checkpoint directory open, so shard files are opened relative to the directory that was validated. The `quench` inspector now uses the same parser; its `manifest` and `inspect` output are byte-identical to before.
+
+`qd_backbone_bind` (`src/checkpoint_bind.c`) binds every nonempty backbone tensor, following `ForwardDevice.bind_extents`. Adjacent payloads in one shard form spans of at most 1 GiB from the span's first page. A tensor whose file offset is a multiple of 16, or that belongs to a complete packed affine family (weight, scales and biases), becomes a slice of the span's read-only file mapping. Any other tensor is read into a sealed, aligned buffer. Python's `bind_backbone` records the result in the bookkeeping the Python runner still uses. `QUENCH_PYTHON_BIND=1` restores the old path, which runs `quench backbone-manifest` and binds in Python.
+
+On the installed checkpoint both paths bound the same 2,467 tensors: 20,966,151,168 mapped bytes and 45,378,074 copied bytes, with 2,178 byte-aligned affine handles. A digest over each tensor's name, size, contents, address remainder and handle classes, plus the extents and origins tables, was identical. Binding took 0.048 s in C and 0.087 s in Python, including the inspector process. With `--omlx-prefill-schedule --chunk 8`, depth 2, batched verification and the 32,768-ID draft vocabulary, the coding and reasoning prompts emitted their expected 64 IDs. Three alternating fresh-process pairs on the reasoning prompt measured 187.2–188.4 tok/s with the C binding and 187.8–188.1 with `QUENCH_PYTHON_BIND=1`; the first ID came after 0.242–0.251 s on both. `tests/forward_binding_test.py` binds a synthetic checkpoint with an odd payload start through the C path and runs an affine projection over the byte-aligned family.
 
 ## Checks
 

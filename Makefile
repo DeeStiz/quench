@@ -8,8 +8,8 @@ JSON_LIBS = $(shell pkg-config --libs jansson)
 .PHONY: all test
 all: build/quench
 
-build/quench: src/inspect.c | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) $< $(LDFLAGS) $(JSON_LIBS) -o $@
+build/quench: src/inspect.c src/checkpoint.c src/checkpoint.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) src/inspect.c src/checkpoint.c $(LDFLAGS) $(JSON_LIBS) -o $@
 
 build/stdbit_test: tests/stdbit_test.c include/stdbit.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) -o $@
@@ -42,8 +42,8 @@ STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/decode_graph.h | build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c -o $@
+build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/checkpoint.h src/decode_graph.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c $(JSON_LIBS) -o $@
 
 # Match the safe floating-point ordering and fast elementary functions used by
 # the pinned short hyper-connection kernels.
