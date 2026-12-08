@@ -78,6 +78,12 @@ static const qd_signature signatures[] = {
     // Dense attention from 1,024 keys.
     {"attention_masked_partition", 5, BIT(4), 0},
     {"attention_masked_gate", 3, BIT(2), 0},
+    // Selected index blocks from 2,052 keys.
+    {"index_scores_reduced_32x128", 3, BIT(0) | BIT(1) | BIT(2), 0},
+    {"select_blocks", 2, BIT(1), 0},
+    {"attention_mask_blocks", 2, BIT(1), 0},
+    {"attention_partial", 5, BIT(4), 0},
+    {"attention_gate", 3, BIT(2), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

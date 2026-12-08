@@ -10,7 +10,7 @@ import os
 import numpy as np
 
 PLE_PREFIX = "language_model.model.layers.1.ple."
-LIMIT = 2051  # the C graph covers positions below this (src/decode_graph.h QD_DENSE_LIMIT)
+LIMIT = 65536  # the C graph covers positions up to this (src/decode_graph.h QD_POSITION_LIMIT)
 
 
 class Op(ct.Structure):

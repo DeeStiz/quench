@@ -10,6 +10,7 @@
 
 int stage_buffer(size_t bytes);
 void *stage_data(unsigned index);
+const char *stage_architecture(void);
 int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
                             uint32_t count, const uint32_t *params, uint32_t gx,
                             uint32_t gy, uint32_t gz, uint32_t width,
@@ -25,7 +26,6 @@ enum {
   VOCAB = 248320,
   MAX_LAYERS = 64,
   TABLE = 8192, // binding hash slots, a power of two
-  POOLS = 256,
 };
 
 typedef struct {
@@ -54,7 +54,8 @@ typedef struct {
 
 typedef struct {
   affine q, k, v, index, o;
-  uint32_t q_norm, k_norm, index_norm;
+  affine index_full; // all 640 columns: index queries and keys (sparse)
+  uint32_t q_norm, k_norm, index_norm, index_q_norm;
   uint32_t keys, values, index_cache, positions;
   uint32_t bank, pooled, block_positions;
   uint8_t has_bank; // a block index exists when capacity / 4 > 512
@@ -115,9 +116,14 @@ struct qd_model {
   // Batched verification (optional): per-row states and outputs.
   int has_batch;
   uint32_t verify_normed, accepted, batch_scores[2], row_tokens[4];
-  pool pools[POOLS];
-  uint32_t pool_count;
+  // Scratch pools by exact size, as ForwardDevice keeps them: sparse
+  // attention adds sizes as the index grows, so the table grows too.
+  pool *pools;
+  uint32_t pool_count, pool_capacity;
+  uint32_t *pool_slots, pool_slot_count; // size hash -> pool index + 1
+  uint32_t *touched, touched_count;      // pools used since the last scope
   // Per build.
+  int max_class; // the GPU architecture name ends in "s" (Max class)
   int verify_rows; // NativeTarget.verify: per-row projections for 2-4 rows
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
   int capture;     // keep each verified row's recurrent and PLE state
@@ -179,6 +185,9 @@ void qd_model_free(qd_model *m) {
     free(m->table[i].name);
   for (uint32_t i = 0; i < m->pool_count; ++i)
     free(m->pools[i].handles);
+  free(m->pools);
+  free(m->pool_slots);
+  free(m->touched);
   free(m->byte_aligned);
   free(m->created);
   free(m);
@@ -444,6 +453,12 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     if (a->has_bank) {
       uint64_t width = (c / 4 + 31) / 32 * 32;
       a->index_norm = need(m, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
+      // From 2,052 keys attention selects index blocks with the full
+      // projection's index queries.
+      a->index_q_norm =
+          need(m, 0, "%s.%s.indexer.q_layernorm.weight", base, p);
+      snprintf(name, sizeof name, "%s.%s.indexer.index_qk_proj", base, p);
+      resolve_affine(m, &a->index_full, name, "", 1, HIDDEN, 640, 0, 0);
       a->bank = role(m, width * 128 * 2, "%s.bank", state);
       a->pooled = role(m, width * 128 * 2, "%s.pooled", state);
       a->block_positions = role(m, width * 4, "%s.block_positions", state);
@@ -483,6 +498,9 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
 int qd_prepare(qd_model *m) {
   m->error[0] = 0;
   m->prepared = 0;
+  const char *architecture = stage_architecture();
+  size_t length = architecture ? strlen(architecture) : 0;
+  m->max_class = length && architecture[length - 1] == 's';
   for (uint32_t i = 0; i < m->layers; ++i) {
     if (m->kinds[i] != QD_LINEAR && m->kinds[i] != QD_ATTENTION)
       return fail(m, "unsupported layer type at %u", i);
@@ -603,19 +621,71 @@ int qd_prepare(qd_model *m) {
 
 // Emission.
 
-static uint32_t alloc(qd_model *m, uint64_t size) {
-  pool *p = NULL;
-  for (uint32_t i = 0; i < m->pool_count; ++i)
-    if (m->pools[i].size == size)
-      p = &m->pools[i];
-  if (!p) {
-    if (m->pool_count == POOLS) {
-      fail(m, "too many scratch sizes");
-      return 0;
-    }
-    p = &m->pools[m->pool_count++];
-    p->size = size;
+// Scratch stays valid until the next scope, as in ForwardDevice.scratch_scope.
+static void scope(qd_model *m) {
+  for (uint32_t i = 0; i < m->touched_count; ++i)
+    m->pools[m->touched[i]].cursor = 0;
+  m->touched_count = 0;
+}
+
+static uint32_t size_hash(uint64_t size) {
+  size *= 0x9e3779b97f4a7c15ull;
+  return (uint32_t)(size >> 32);
+}
+
+// The pool for size, created if new; NULL when out of memory.
+static pool *find_pool(qd_model *m, uint64_t size) {
+  uint32_t mask = m->pool_slot_count - 1;
+  if (m->pool_slot_count)
+    for (uint32_t i = size_hash(size) & mask; m->pool_slots[i]; i = (i + 1) & mask)
+      if (m->pools[m->pool_slots[i] - 1].size == size)
+        return &m->pools[m->pool_slots[i] - 1];
+  if (m->pool_count == m->pool_capacity) {
+    uint32_t capacity = m->pool_capacity ? 2 * m->pool_capacity : 256;
+    pool *pools = realloc(m->pools, capacity * sizeof *pools);
+    if (!pools)
+      return NULL;
+    m->pools = pools;
+    uint32_t *touched = realloc(m->touched, capacity * sizeof *touched);
+    if (!touched)
+      return NULL;
+    m->touched = touched;
+    m->pool_capacity = capacity;
   }
+  if (2 * (m->pool_count + 1) > m->pool_slot_count) {
+    uint32_t count = m->pool_slot_count ? 2 * m->pool_slot_count : 512;
+    uint32_t *slots = calloc(count, sizeof *slots);
+    if (!slots)
+      return NULL;
+    for (uint32_t j = 0; j < m->pool_count; ++j) {
+      uint32_t i = size_hash(m->pools[j].size) & (count - 1);
+      while (slots[i])
+        i = (i + 1) & (count - 1);
+      slots[i] = j + 1;
+    }
+    free(m->pool_slots);
+    m->pool_slots = slots;
+    m->pool_slot_count = count;
+    mask = count - 1;
+  }
+  uint32_t i = size_hash(size) & mask;
+  while (m->pool_slots[i])
+    i = (i + 1) & mask;
+  m->pool_slots[i] = m->pool_count + 1;
+  pool *p = &m->pools[m->pool_count++];
+  memset(p, 0, sizeof *p);
+  p->size = size;
+  return p;
+}
+
+static uint32_t alloc(qd_model *m, uint64_t size) {
+  pool *p = find_pool(m, size);
+  if (!p) {
+    fail(m, "out of memory");
+    return 0;
+  }
+  if (!p->cursor)
+    m->touched[m->touched_count++] = (uint32_t)(p - m->pools);
   if (p->cursor == p->count) {
     if (p->count == p->capacity) {
       uint32_t capacity = p->capacity ? 2 * p->capacity : 8;
@@ -637,11 +707,6 @@ static uint32_t alloc(qd_model *m, uint64_t size) {
   return p->handles[p->cursor++];
 }
 
-// Scratch stays valid until the next scope, as in ForwardDevice.scratch_scope.
-static void scope(qd_model *m) {
-  for (uint32_t i = 0; i < m->pool_count; ++i)
-    m->pools[i].cursor = 0;
-}
 
 static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
                  uint32_t count, const uint32_t *params, uint32_t param_count,
@@ -820,6 +885,18 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   return linear_rows(m, recur, &d->out, 0, rows);
 }
 
+// out holds `capacity` rows.
+static uint32_t normalized_capacity(qd_model *m, uint32_t x, uint32_t weight,
+                                    uint32_t positions, uint32_t dim,
+                                    uint32_t heads, uint32_t stride,
+                                    uint32_t step, uint32_t rows,
+                                    uint32_t capacity) {
+  uint32_t out = alloc(m, (uint64_t)capacity * heads * dim * 2);
+  OP(m, "normalize_rope", B(x, weight, positions, out),
+     P(dim, heads, stride, step), heads, rows, 1, dim / 4);
+  return out;
+}
+
 static uint32_t normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
                                 uint32_t positions, uint32_t dim, uint32_t heads,
                                 uint32_t stride, uint32_t step, uint32_t rows) {
@@ -830,12 +907,14 @@ static uint32_t normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
 }
 
 // AttentionCache.append for `rows` new keys, then its block-index update.
+// raw holds the index keys alone (stride 128) or after the index queries in
+// the full projection (stride 640).
 static void append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t value, uint32_t raw, uint32_t pos,
-                        uint32_t start, uint32_t rows) {
+                        uint32_t start, uint32_t rows, uint32_t stride) {
   FLAT(m, "attention_append",
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
-       rows * 512, P(start, rows, m->capacity, 128));
+       rows * 512, P(start, rows, m->capacity, stride));
   uint32_t first = start / 4, end = (start + rows) / 4;
   if (a->has_bank && end > first) {
     uint32_t count = end - first;
@@ -848,18 +927,70 @@ static void append_rows(qd_model *m, const attention *a, uint32_t k,
   }
 }
 
+// masked_attention_partitions in tools/native_stages.py: MLX's masked vector
+// plan for 2-4 rows on Max-class GPUs once the index is sparse, or 0.
+static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
+                                  uint32_t total) {
+  if (total / 4 <= 512 || rows < 2 || rows > 4 || !m->max_class)
+    return 0;
+  return total <= 8192 ? 128 : total <= 32768 ? 256 : total <= 65536 ? 512 : 1024;
+}
+
+// Stage.attention once more than 512 index blocks exist: score the blocks
+// with the rows' index queries, select up to 512 and attend over them.
+static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
+                                 uint32_t query, uint32_t raw, uint32_t pos,
+                                 uint32_t start, uint32_t rows) {
+  uint32_t total = start + rows;
+  uint32_t width = (total / 4 + 31) / 32 * 32;
+  uint32_t count = (rows * 4 + 31) / 32 * 32;
+  uint32_t picks = alloc(m, (uint64_t)rows * 512 * 4);
+  uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
+                                    128, rows, (count + 3) / 4);
+  uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
+  OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
+     P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
+  OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  uint32_t masked = masked_partitions(m, rows, total);
+  uint32_t splits = masked ? masked : 8;
+  uint32_t partial = alloc(m, (uint64_t)rows * 16 * splits * 258 * 4);
+  uint32_t gated = alloc(m, PADDED * 4096 * 2);
+  if (masked) {
+    uint32_t mask_width = (total + 3) / 4;
+    uint32_t padded = (mask_width + 31) / 32 * 32;
+    uint32_t mask = alloc(m, (uint64_t)rows * padded);
+    OP(m, "attention_mask_blocks", B(picks, mask), P(mask_width, rows, start),
+       (rows * padded + 127) / 128, 1, 1, 128);
+    OP(m, "attention_masked_partition",
+       B(q, a->keys, a->values, mask, partial),
+       P(start, rows, m->capacity, splits), 16, rows, splits, 32);
+    OP(m, "attention_masked_gate", B(partial, query, gated), P(splits), 256,
+       rows * 16, 1, 32);
+  } else {
+    OP(m, "attention_partial", B(q, a->keys, a->values, picks, partial),
+       P(start, rows, m->capacity), 16, rows, 8, 32);
+    FLAT(m, "attention_gate", B(partial, query, gated), rows * 4096,
+         P(rows, splits));
+  }
+  return gated;
+}
+
 static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
                                 uint32_t start, uint32_t pos, uint32_t rows) {
   uint32_t query = linear_rows(m, x, &a->q, 0, rows);
   uint32_t key = linear_rows(m, x, &a->k, 0, rows);
   uint32_t value = linear_rows(m, x, &a->v, 0, rows);
-  uint32_t raw = linear_rows(m, x, &a->index, 0, rows);
+  uint32_t total = start + rows;
+  int sparse = total / 4 > 512;
+  uint32_t raw = linear_rows(m, x, sparse ? &a->index_full : &a->index, 0, rows);
   uint32_t q = normalized_rows(m, query, a->q_norm, pos, 256, 16, 8192, 512, rows);
   uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
-  append_rows(m, a, k, value, raw, pos, start, rows);
+  append_rows(m, a, k, value, raw, pos, start, rows, sparse ? 640 : 128);
+  if (sparse)
+    return linear_rows(m, sparse_attention(m, a, q, query, raw, pos, start, rows),
+                       &a->o, 0, rows);
   // Stage.short_dense_attention.
   uint32_t gated = alloc(m, PADDED * 4096 * 2);
-  uint32_t total = start + rows;
   if (rows > 4 && total < 128) {
     uint32_t probs = alloc(m, rows * 16 * 128 * 2);
     OP(m, "attention_bf16_probs", B(q, a->keys, probs), P(start, m->capacity),
@@ -1049,8 +1180,8 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return fail(m, "unsupported prefill rows %u", rows);
   if (rows > m->ple_rows)
     return fail(m, "ple.packed holds %u rows, not %u", m->ple_rows, rows);
-  if (position + rows > QD_DENSE_LIMIT || position + rows > m->capacity)
-    return fail(m, "position %u is outside the dense-attention decode graph",
+  if (position + rows > QD_POSITION_LIMIT || position + rows > m->capacity)
+    return fail(m, "position %u is outside the decode graph",
                 position);
   m->ops = ops;
   m->op_max = max;
@@ -1197,8 +1328,8 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
     fail(m, "unsupported draft head rows or vocabulary");
     return 0;
   }
-  if (offset + rows > QD_DENSE_LIMIT || offset + rows > m->capacity) {
-    fail(m, "head offset %u is outside the dense-attention graph", offset);
+  if (offset + rows > QD_POSITION_LIMIT || offset + rows > m->capacity) {
+    fail(m, "head offset %u is outside the decode graph", offset);
     return 0;
   }
   scope(m);
@@ -1215,7 +1346,7 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
     uint32_t value = linear_rows(m, h.mixed, &a->v, 0, rows);
     uint32_t raw = linear_rows(m, h.mixed, &a->index, 0, rows);
     uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
-    append_rows(m, a, k, value, raw, pos, offset, rows);
+    append_rows(m, a, k, value, raw, pos, offset, rows, 128);
     return 0;
   }
   uint32_t branch = attention_block(m, a, h.mixed, offset, pos, 1);

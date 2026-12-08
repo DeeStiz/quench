@@ -81,7 +81,7 @@ def run(a, ids, d, recorded):
     d.direct_outputs = True
     d.fuse_decode_experts = True
     need = max(150, max(a.starts) + 9)
-    if min(a.capacity, 2051) < need:
+    if min(a.capacity, 65536) < need:
         raise SystemExit(f"the capacity must leave positions up to {need}")
 
     # Up to eight rows of 16 packed n-gram rows.

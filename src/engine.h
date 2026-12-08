@@ -50,7 +50,7 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);
 // tokens IDs into out, the first from prefill. The prompt and output must
-// stay within QD_DENSE_LIMIT positions (2,051) and the capacity. Each request after the
+// stay within QD_POSITION_LIMIT positions (65,536) and the capacity. Each request after the
 // first zeroes the state (reset_s); after a failed request the engine refuses
 // more.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,

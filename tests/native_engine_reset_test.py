@@ -4,7 +4,7 @@ Usage: python tests/native_engine_reset_test.py MODEL IDS_FILE [IDS_FILE...] [--
 
 For a plain and an MTP configuration, one engine (src/engine.c, through the
 library) serves every prompt in order and then the first again, and in
-between refuses a request past position 2,051 without losing its state. Each
+between refuses a request past position 65,536 without losing its state. Each
 request must give the IDs and MTP stats that build/quench-generate gives in
 a fresh process with the same flags. --variant-limit keeps at most N saved
 graph variants in the engine (the fresh processes keep 256), so a low limit
@@ -95,11 +95,11 @@ def main():
             for n, which in enumerate(sequence):
                 result = Result()
                 if which == "too long":
-                    ids = prompts[0] * (2051 // len(prompts[0]) + 1)
+                    ids = prompts[0] * (65536 // len(prompts[0]) + 1)
                     status = lib.qd_engine_generate(engine, (u32 * len(ids))(*ids), len(ids), tokens,
                                                     (u32 * tokens)(), ct.byref(result))
                     if status == 0 or b"below position" not in lib.qd_engine_error(engine):
-                        raise AssertionError("a request past position 2,051 was not refused")
+                        raise AssertionError("a request past position 65,536 was not refused")
                     continue
                 ids = prompts[which]
                 out = (u32 * tokens)()

@@ -5,7 +5,7 @@ Usage: python tests/native_entry_test.py MODEL IDS_FILE [LONG_IDS_FILE] [--expec
 Each configuration runs as two fresh processes with the same flags: the C
 binary, and the Python-driven runner, whose C loops the binary replaces. The
 generated IDs and MTP stats must match; with --expected, the first
-configuration must also reproduce those IDs. A long prompt (up to 2,051 IDs)
+configuration must also reproduce those IDs. A long prompt (up to 65,536 IDs)
 adds a depth-3 batched case and a plain one. Requests past the short-context
 graph must be refused.
 """
@@ -73,11 +73,11 @@ def main():
         long_ids = json.loads(a.long.read_text())
         for flags in LONG:
             compare(a, long_ids, flags)
-    refused = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--tokens", "2048",
+    refused = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--tokens", "65536",
                               "--ids", *map(str, ids)], capture_output=True, text=True)
-    if refused.returncode == 0 or "below position 2051" not in refused.stderr:
-        raise AssertionError(f"a request past position 2,051 was not refused: {refused.stderr}")
-    print("a request past position 2,051 is refused")
+    if refused.returncode == 0 or "below position 65536" not in refused.stderr:
+        raise AssertionError(f"a request past position 65,536 was not refused: {refused.stderr}")
+    print("a request past position 65,536 is refused")
 
 
 if __name__ == "__main__":

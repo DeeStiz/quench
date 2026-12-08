@@ -62,7 +62,7 @@ def main():
         assert sig is not None and (ptr.contents.count, writes) == (sig[0], set(sig[1])), name
         byte_reads = {s for s in range(16) if ptr.contents.byte_reads >> s & 1}
         assert byte_reads == set(ForwardDevice._byte_reader_slots.get(name, ())), name
-    assert len(table) == 65 and not lib.qd_lookup(b"no_such_kernel")
+    assert len(table) == 70 and not lib.qd_lookup(b"no_such_kernel")
 
     # The builder refuses to build before its bindings are resolved.
     lib.qd_model_new.argtypes = [ct.c_uint32, ct.c_uint32, ct.POINTER(ct.c_uint8), ct.c_uint32]
