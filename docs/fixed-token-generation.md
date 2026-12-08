@@ -61,4 +61,33 @@ Run hardware comparisons in the [isolated benchmark window](step2-handoff.md#rep
 "$PY" tools/bench_fixed_tokens.py "$MODEL" "$RUN" "$OUT/latency" --tokens 32 --pairs 5
 ```
 
-The matched reference uses oMLX’s in-process batch generator, fixed input IDs, greedy sampling, one request slot and the selected MTP depth. It checks whether oMLX activated the draft head. The ordinary 65,536-token oMLX tool request measured a median 12.961 s to the first correct tool fragment at the 2,048-token chunk limit. Full-request native prefill at 64K remains a separate benchmark from short native generation and long-context layer replay. [64K workload and timing](prefill-request-timing.md)
+The matched reference uses oMLX’s in-process batch generator, fixed input IDs, greedy sampling, one request slot and the selected MTP depth. Both arms reserve the last prompt token for a singleton call. The resulting prompt calls have widths 3 and 1 for Japan, and four singleton calls for Coffee. Pass `--omlx-prefill-schedule` to reproduce these boundaries in a standalone native run. An initial Japan control using one four-row call diverged at output 15. The harness checks the complete emitted sequence and whether oMLX activated the draft head.
+
+First-ID latency starts when the newly initialized engine receives the request and includes deferred work. Post-first-ID throughput covers the next 31 tokens. Each process runs one request. These timings exclude executable startup and HTTP transport. Base and MTP use the same prompt boundaries, while each engine follows its own draft-priming policy.
+
+## Matched 32-token baseline before expert fusion
+
+Five alternating comparisons on AC power produced the same 32 greedy IDs in all four arms for each prompt. All 40 requests finished at nominal thermals with normal memory pressure and zero new swapouts. The values below are medians. Peak footprint is the largest observed process footprint across the five trials.
+
+| Prompt | Engine | Decode (tokens/s) | First ID (s) | Peak process footprint (GiB) |
+| --- | --- | ---: | ---: | ---: |
+| Japan | Quench base | 53.82 | 1.683 | 0.353 |
+| Japan | oMLX base | 110.88 | 0.978 | 20.233 |
+| Japan | Quench MTP depth 3 | 46.81 | 1.818 | 0.360 |
+| Japan | oMLX MTP depth 3 | 104.46 | 0.965 | 21.187 |
+| Coffee | Quench base | 54.95 | 1.740 | 0.346 |
+| Coffee | oMLX base | 110.41 | 0.942 | 20.235 |
+| Coffee | Quench MTP depth 3 | 46.39 | 1.840 | 0.351 |
+| Coffee | oMLX MTP depth 3 | 72.04 | 0.878 | 21.187 |
+
+oMLX decoded faster in every matched pair. Native base reached 49% of oMLX throughput on Japan and 50% on Coffee by median paired ratio. Native MTP still called the target 31 times for the 31 post-first-ID tokens in each prompt. The macOS footprint counter accounts for read-only checkpoint mappings differently from MLX allocations. Quench maps 19.53 GiB of backbone data, plus the optional MTP tensors and PLE rows, so the footprint column alone cannot establish total unified-memory savings. Individual timings and numerical acceptance are in the [trial history](../benchmarks/trials.csv).
+
+## Single-token expert fusion
+
+The decoder selects eight routed experts for each token and also evaluates the shared expert. The single-token path operates on those nine rows directly. It preserves the existing BF16 rounding points at the gate, activation, down projection and final combine. This reduced the MoE from 15 GPU dispatches to 6. All expert IDs, weights and final outputs matched bit-for-bit on 145 recorded single-row inputs covering 25 layers and on added cases selecting experts 0 and 255. The isolated stage median fell from 604 to 338 µs.
+
+Across five fresh native A/B pairs on each prompt, median throughput increased from 53.35 to 62.54 tokens/s for Japan and from 54.41 to 63.80 for Coffee. Median paired gains were 17.4% and 17.6%, with wins in five and four pairs respectively. All 20 arms emitted the 32 pinned greedy IDs. GPU time for the 31 decode transitions fell from 361 to 300 ms on Japan and from 362 to 301 ms on Coffee.
+
+A separate batched MTP verifier prototype reproduced the 16-token sequences on both prompts by preserving per-row affine arithmetic. Replaying rejected prefixes reduced throughput from 46.33 to 20.94 tokens/s for Coffee and from 45.15 to 24.53 for Japan. The single-row verifier remains the default.
+
+The ordinary 65,536-token oMLX tool request measured a median 12.961 s to the first correct tool fragment at the 2,048-token chunk limit. Full-request native prefill at 64K remains a separate benchmark from short native generation and long-context layer replay. [64K workload and timing](prefill-request-timing.md)

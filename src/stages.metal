@@ -155,10 +155,10 @@ kernel void moe_router_vector(device const B *x, device const B *w, device B *ou
   if (lane == 0) out[g.y * p[1] + g.x] = B(sum);
 }
 
-kernel void route(device const B *logits, device uint *ids, device B *weights,
-                  device uint *ordinal, device atomic_uint *counts, PARAM,
-                  GROUP, LANE) {
-  uint row = g.x;
+template <bool count>
+inline void route_selected(device const B *logits, device uint *ids, device B *weights,
+                           device uint *ordinal, device atomic_uint *counts, constant uint *p,
+                           uint row, uint lane) {
   float v[8], mx = -INFINITY, sum = 0;
   uint selected[8];
   float prob[8];
@@ -200,9 +200,17 @@ kernel void route(device const B *logits, device uint *ids, device B *weights,
     ids[pos] = expert;
     weights[pos] = (p[0] <= 8 ? B(prob[slot] * (1.f / total))
                               : B(prob[slot] / float(rounded_total)));
-    ordinal[pos] =
+    if (count) ordinal[pos] =
         atomic_fetch_add_explicit(counts + expert, 1u, memory_order_relaxed);
   }
+}
+kernel void route(device const B *logits, device uint *ids, device B *weights,
+                  device uint *ordinal, device atomic_uint *counts, PARAM,
+                  GROUP, LANE) {
+  route_selected<true>(logits, ids, weights, ordinal, counts, p, g.x, lane);
+}
+kernel void route_one(device const B *logits, device uint *ids, device B *weights, PARAM, LANE) {
+  route_selected<false>(logits, ids, weights, nullptr, nullptr, p, 0, lane);
 }
 // Each entry packs a first tile and the number of tiles in a <=64-row run.
 template <uint TILE_ROWS>
@@ -264,13 +272,11 @@ kernel void moe_scatter(device const B *expert, device const uint *inverse,
   B sh = B(float(shared[i]) * float(gate_probability(shared_gate[row])));
   y[i] = B(float(B(sum)) + float(sh));
 }
-kernel void affine_vector(device const B *x, device const FileWord *code,
-                          device const FileBF16 *scale, device const FileBF16 *bias,
-                          device B *out, device const uint *ids,
-                          device const uint *inverse, PARAM, GROUP, LANE) {
-  uint k = p[0], n = p[1], bits = p[2], group = p[3], per = 32 / bits;
-  uint row = p[4] ? inverse[g.y] : g.y, e = p[4] ? ids[g.y] : 0;
-  uint base = (e * n + g.x) * k;
+static inline float affine_dot(device const B *x, device const FileWord *code,
+                               device const FileBF16 *scale, device const FileBF16 *bias,
+                               uint k, uint n, uint bits, uint group, uint row,
+                               uint base, uint lane) {
+  uint per = 32 / bits;
   float sum = 0;
   if (k % 512 == 0 && n % 8 == 0) {
     // The fast QMV assigns two packed words to each lane, accumulating the
@@ -312,10 +318,74 @@ kernel void affine_vector(device const B *x, device const FileWord *code,
       }
     }
   }
-  sum = simd_sum(sum);
-  if (!lane)
-    out[row * n + g.x] = B(sum);
+  return simd_sum(sum);
 }
+kernel void affine_vector(device const B *x, device const FileWord *code,
+                          device const FileBF16 *scale, device const FileBF16 *bias,
+                          device B *out, device const uint *ids,
+                          device const uint *inverse, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], group = p[3];
+  uint row = p[4] ? inverse[g.y] : g.y, e = p[4] ? ids[g.y] : 0;
+  uint base = (e * n + g.x) * k;
+  float sum = affine_dot(x, code, scale, bias, k, n, bits, group, row, base, lane);
+  if (!lane) out[row * n + g.x] = B(sum);
+}
+// The first eight rows are the selected experts in router order. Row eight
+// is the shared expert. One SIMD group owns a projected output channel.
+
+kernel void moe_one_glu(device const B *x,
+                        device const FileWord *routed_gate,
+                        device const FileBF16 *routed_gate_scales,
+                        device const FileBF16 *routed_gate_biases,
+                        device const FileWord *routed_up,
+                        device const FileBF16 *routed_up_scales,
+                        device const FileBF16 *routed_up_biases,
+                        device const FileWord *shared_gate,
+                        device const FileBF16 *shared_gate_scales,
+                        device const FileBF16 *shared_gate_biases,
+                        device const FileWord *shared_up,
+                        device const FileBF16 *shared_up_scales,
+                        device const FileBF16 *shared_up_biases,
+                        device const uint *ids, device B *out, GROUP, LANE,
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 4 * g.x + sg;
+  B gate, up;
+  if (g.y < 8) {
+    uint base = (ids[g.y] * 512 + col) * 2048;
+    gate = B(affine_dot(x, routed_gate, routed_gate_scales, routed_gate_biases, 2048, 512, 4, 64, 0, base, lane));
+    up = B(affine_dot(x, routed_up, routed_up_scales, routed_up_biases, 2048, 512, 4, 64, 0, base, lane));
+  } else {
+    uint base = col * 2048;
+    gate = B(affine_dot(x, shared_gate, shared_gate_scales, shared_gate_biases, 2048, 512, 8, 128, 0, base, lane));
+    up = B(affine_dot(x, shared_up, shared_up_scales, shared_up_biases, 2048, 512, 8, 128, 0, base, lane));
+  }
+  if (lane == 0) out[g.y * 512 + col] = B(gate * gate_probability(gate)) * up;
+}
+
+kernel void moe_one_down(device const B *x,
+                         device const FileWord *routed, device const FileBF16 *routed_scales, device const FileBF16 *routed_biases,
+                         device const FileWord *shared, device const FileBF16 *shared_scales, device const FileBF16 *shared_biases,
+                         device const uint *ids, device B *out, GROUP, LANE,
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 4 * g.x + sg;
+  B result;
+  if (g.y < 8) {
+    uint base = (ids[g.y] * 2048 + col) * 512;
+    result = B(affine_dot(x, routed, routed_scales, routed_biases, 512, 2048, 4, 64, g.y, base, lane));
+  } else {
+    result = B(affine_dot(x, shared, shared_scales, shared_biases, 512, 2048, 8, 128, g.y, col * 512, lane));
+  }
+  if (lane == 0) out[g.y * 2048 + col] = result;
+}
+
+kernel void moe_one_combine(device const B *expert, device const B *weights,
+                            device const B *shared_gate, device B *out, GLOBAL) {
+  B sum = 0;
+  for (uint j = 0; j < 8; ++j) sum = B(sum + B(expert[j * 2048 + i] * weights[j]));
+  B shared = B(expert[8 * 2048 + i] * gate_probability(shared_gate[0]));
+  out[i] = B(sum + shared);
+}
+
 // Small dense batches share each unpacked octet across four input rows.
 // Eight lanes reduce independent affine groups for one output channel.
 kernel void affine_short_batch(device const B *x, device const FileWord *codes,

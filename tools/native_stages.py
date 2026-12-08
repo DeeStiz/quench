@@ -130,6 +130,8 @@ class Device:
         if barriers not in ("hazards", "all"):
             raise ValueError(barriers)
         self.barriers = barriers
+        self.fuse_decode_experts = False
+        self.decode_expert_handles = {}
         self.graph = []
         self.signatures = kernel_signatures()
         self.api = a = ct.CDLL(str(Path(host).resolve()), use_errno=True)
@@ -751,8 +753,56 @@ class Stage:
         )
         return out
 
+    def decode_expert_weights(self):
+        """Bind the exact layouts consumed by the one-token expert kernels."""
+        tensors = {}
+        for family, leading, bits, group in (
+            ("switch_mlp", (256,), 4, 64), ("shared_expert", (), 8, 128),
+        ):
+            for projection, k, n in (("gate_proj", 2048, 512), ("up_proj", 2048, 512),
+                                     ("down_proj", 512, 2048)):
+                name = f"{family}.{projection}"
+                code = self.weight_tensor(name + ".weight")
+                if code.dtype != np.uint32 or code.shape != (*leading, n, k * bits // 32):
+                    return None
+                scale = self.weight_tensor(name + ".scales")
+                bias = self.weight_tensor(name + ".biases")
+                if (scale.dtype != np.uint16 or scale.shape != (*leading, n, k // group)
+                    or bias.shape != scale.shape or bias.dtype != scale.dtype):
+                    return None
+                tensors[family, projection] = code, scale, bias
+        return {name: tuple(self.d.upload(a) for a in triplet) for name, triplet in tensors.items()}
+
+    def moe_one(self, weights):
+        d = self.d
+        logits = self.linear(self.x, "gate", 2048)
+        ids, probs = d.alloc(8 * 4), d.alloc(8 * 2)
+        d.op("route_one", [logits, ids, probs], [1], (1, 1, 1))
+        self.routing = ids, probs
+        # Group rows 0–7 select routed experts; row 8 is the shared expert.
+        hidden, projected = d.alloc(9 * 512 * 2), d.alloc(9 * 2048 * 2)
+        d.op("moe_one_glu",
+             [self.x, *weights["switch_mlp", "gate_proj"], *weights["switch_mlp", "up_proj"],
+              *weights["shared_expert", "gate_proj"], *weights["shared_expert", "up_proj"],
+              ids, hidden], [], (512 // 4, 9, 1), 128)
+        d.op("moe_one_down",
+             [hidden, *weights["switch_mlp", "down_proj"], *weights["shared_expert", "down_proj"],
+              ids, projected], [], (2048 // 4, 9, 1), 128)
+        gate = self.linear(self.x, "shared_expert_gate", 2048)
+        out = self.output_buffer("output", 2048 * 2)
+        d.flat("moe_one_combine", [projected, probs, gate, out], 2048)
+        self.output("output", out, (1, 1, 2048))
+
     def moe(self):
         r, d = self.rows, self.d
+        if r == 1 and d.fuse_decode_experts:
+            key = self.weights, self.prefix
+            if key not in d.decode_expert_handles:
+                d.decode_expert_handles[key] = self.decode_expert_weights()
+            weights = d.decode_expert_handles[key]
+            if weights is not None:
+                self.moe_one(weights)
+                return
         logits = self.linear(self.x, "gate", 2048)
         ids, ordinal, inverse = [d.alloc(r * 8 * 4) for _ in range(3)]
         self.route_map = (ids, inverse)

@@ -50,6 +50,7 @@ def generate(a, device, resources):
                       full_history=a.full_mtp_history) if a.mtp else None)
     device.reuse_decode_layers = not a.rebuild_layers
     device.direct_outputs = not a.copy_boundaries
+    device.fuse_decode_experts = not a.unfused_experts
     ready = perf_counter()
     if a.boundaries:
         a.boundaries.mkdir(parents=True, exist_ok=False)
@@ -108,7 +109,7 @@ def generate(a, device, resources):
         decode_cpu, decode_gpu = process_time() - cpu, device.gpu_seconds - gpu
     decode_wall = last_id_at - first_id_at
     return dict(input_ids=a.ids, generated_ids=generated, chunk=a.chunk, mtp_depth=a.mtp, mtp=stats,
-                prefill_rows=[len(tokens) for tokens in chunks],
+                prefill_rows=[len(tokens) for tokens in chunks], fused_decode_experts=device.fuse_decode_experts,
                 mtp_full_history=bool(head and head.full_history),
                 load_and_setup_s=ready-start, first_id_s=first_id_at-request_start,
                 step_s=timings, decode_wall_s=decode_wall,
@@ -134,6 +135,7 @@ def main():
     p.add_argument("--copy-boundaries", action="store_true",
                    help="copy each layer output into the next layer's persistent scratch")
     p.add_argument("--rebuild-layers", action="store_true", help="measure the per-token encoder control")
+    p.add_argument("--unfused-experts", action="store_true", help="measure the grouped expert path during decode")
     p.add_argument("--build", type=Path, default=ROOT / "build")
     p.add_argument("--boundaries", type=Path, help="write all layer residuals for parity checks")
     a = p.parse_args()

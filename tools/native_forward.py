@@ -39,6 +39,7 @@ class ForwardDevice(Device):
         self.cpu_arena = defaultdict(list)
         self.cpu_cursor = defaultdict(int)
         super().__init__(host, lib, barriers)
+        self.fuse_decode_experts = True
 
     def bind_backbone(self, checkpoint, inspector):
         manifest = subprocess.check_output([inspector, "backbone-manifest", checkpoint])
@@ -94,14 +95,15 @@ class ForwardDevice(Device):
                         self.origins[(str(path), offset)] = (size, handle)
         return self.resident
 
-    _affine_readers = frozenset((
+    _byte_reader_slots = dict.fromkeys((
         "affine_vector", "affine_short_batch", "affine_short_nax",
         "hc_window_linear", "hc_window_linear8", "vocab_embed_q8", "vocab_project_q6",
-    ))
+    ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
+                     "moe_one_down": range(1, 7)}
 
     def op(self, kernel, buffers, params, groups, width=32):
         if not self.byte_aligned.isdisjoint(buffers):
-            allowed = (1, 2, 3) if kernel in self._affine_readers else (0,) if kernel == "weight_touch" else ()
+            allowed = self._byte_reader_slots.get(kernel, ())
             if any(handle in self.byte_aligned and slot not in allowed for slot, handle in enumerate(buffers)):
                 raise ValueError(f"{kernel} needs an aligned weight binding")
         super().op(kernel, buffers, params, groups, width)
@@ -266,7 +268,7 @@ class NativeForward:
         # state banks. Attention and PLE carry a position-dependent schedule.
         if (d.reuse_decode_layers and recurrent is not None and len(token_ids) == 1
                 and d.cursor is not None and not d.cursor):
-            key = (prefix, streams, write, recurrent, destinations)
+            key = (prefix, streams, write, recurrent, destinations, d.fuse_decode_experts)
             saved = d.saved_layers.get(key)
             if saved is not None:
                 index, ops, after, outputs = saved
