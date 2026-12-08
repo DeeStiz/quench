@@ -24,7 +24,7 @@ enum {
   VOCAB = 248320,
   MAX_LAYERS = 64,
   TABLE = 8192, // binding hash slots, a power of two
-  POOLS = 64,
+  POOLS = 256,
 };
 
 typedef struct {
@@ -63,6 +63,10 @@ typedef struct {
   uint32_t gate;              // BF16 router
   uint32_t glu[12], down[6];  // switch then shared expert, (w, s, b) each
   affine shared_gate;
+  // Prefill: gate, up and down of the routed (switch) and shared experts,
+  // and the aligned shared down projection for the 8-row staged kernel.
+  affine expert[3], shared[3];
+  uint32_t shared_down_aligned[3];
 } moe;
 
 typedef struct {
@@ -114,6 +118,7 @@ struct qd_model {
   uint32_t pool_count;
   // Per build.
   int verify_rows; // NativeTarget.verify: per-row projections for 2-4 rows
+  uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
   int capture;     // keep each verified row's recurrent and PLE state
   qd_op *ops;
   uint32_t op_count, op_max;
@@ -341,8 +346,20 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
                      down ? HIDDEN : 512, family ? 8 : 4, family ? 128 : 64);
       uint32_t *out = down ? e->down + 3 * family : e->glu + 6 * family + 3 * j;
       out[0] = a.w, out[1] = a.s, out[2] = a.b;
+      (family ? e->shared : e->expert)[j] = a;
     }
   }
+  // ForwardDevice.aligned_weight copies of the shared down projection, bound
+  // as "<name>@aligned" when the file-backed tensor is byte aligned.
+  static const char *const suffixes[] = {"weight", "scales", "biases"};
+  int failed = m->error[0] != 0;
+  for (uint32_t j = 0; j < 3; ++j) {
+    const binding *copy = find(m, "%s.mlp.shared_expert.down_proj.%s@aligned",
+                               base, suffixes[j]);
+    e->shared_down_aligned[j] = copy ? copy->handle : e->down[3 + j];
+  }
+  if (!failed)
+    m->error[0] = 0;
   snprintf(name, sizeof name, "%s.mlp.shared_expert_gate", base);
   resolve_affine(m, &e->shared_gate, name, "", 1, HIDDEN, 1, 0, 0);
 }
@@ -362,7 +379,11 @@ int qd_prepare(qd_model *m) {
   ple *p = &m->ple;
   char base[96];
   snprintf(base, sizeof base, "language_model.model.layers.%u.ple", m->ple_layer);
-  p->packed = need(m, 0, "ple.packed");
+  p->packed = need(m, 16 * 80, "ple.packed");
+  {
+    const binding *packed = find(m, "ple.packed");
+    m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
+  }
   p->conv_state = need(m, 9 * 8192 * 2, "ple.conv_state");
   p->scale = need(m, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
   p->conv1d = need(m, 0, "%s.conv1d.weight", base);
@@ -534,8 +555,19 @@ static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
 // Stage.linear for up to eight rows outside verification: window
 // projections in hyper blocks; for one row, row kernels or affine_vector;
 // for more, the short batched kernels (attention projections only here).
+static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
+                                int window, uint32_t rows, int nax);
+
 static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
                             int window, uint32_t rows) {
+  return linear_rows_nax(m, x, a, window, rows, 1);
+}
+
+// nax: Stage.linear may pick affine_short_nax for 6-8 rows. Python allows it
+// only for the delta qkv, z and out projections, the shared expert and
+// attention; callers pass 0 for the delta a and b projections.
+static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
+                                int window, uint32_t rows, int nax) {
   uint32_t y = alloc(m, (uint64_t)PADDED * a->n * (window ? 4 : 2));
   uint32_t k = a->k, n = a->n;
   if (window) {
@@ -560,13 +592,20 @@ static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
          P(k, n, a->bits, a->group, 0), n, rows, 1, 32);
     return y;
   }
+  if (rows > 1 && nax && rows >= 6 && n % 32 == 0 && k >= 1024 &&
+      k % 128 == 0) {
+    OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
+       P(k, n, a->bits, a->group, rows), n / 32, 1, 1, 256);
+    return y;
+  }
+  if (rows > 1 && n >= 4) {
+    OP(m, "affine_short_batch", B(x, a->w, a->s, a->b, y),
+       P(k, n, a->bits, a->group, rows), (n + 3) / 4, (rows + 3) / 4, 1, 32);
+    return y;
+  }
   if (rows > 1) {
-    if (rows >= 6 && n % 32 == 0 && k >= 1024 && k % 128 == 0)
-      OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
-         P(k, n, a->bits, a->group, rows), n / 32, 1, 1, 256);
-    else
-      OP(m, "affine_short_batch", B(x, a->w, a->s, a->b, y),
-         P(k, n, a->bits, a->group, rows), (n + 3) / 4, (rows + 3) / 4, 1, 32);
+    OP(m, "affine_vector", B(x, a->w, a->s, a->b, y, m->dummy, m->dummy),
+       P(k, n, a->bits, a->group, 0), n, rows, 1, 32);
     return y;
   }
   uint32_t per = k >= 4096 ? 4 : 2;
@@ -630,8 +669,8 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
                             uint32_t bank, uint32_t rows) {
   uint32_t qkv = linear_rows(m, x, &d->qkv, 0, rows);
   uint32_t z = linear_rows(m, x, &d->z, 0, rows);
-  uint32_t a = linear_rows(m, x, &d->a, 0, rows);
-  uint32_t b = linear_rows(m, x, &d->b, 0, rows);
+  uint32_t a = linear_rows_nax(m, x, &d->a, 0, rows, 0);
+  uint32_t b = linear_rows_nax(m, x, &d->b, 0, rows, 0);
   uint32_t conv = alloc(m, (uint64_t)rows * 8192 * 2);
   uint32_t prior = d->conv[bank], prev = d->state[bank];
   uint32_t recent = d->conv[1 - bank], state = d->state[1 - bank];
@@ -697,14 +736,102 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
   uint32_t q = normalized_rows(m, query, a->q_norm, pos, 256, 16, 8192, 512, rows);
   uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
   append_rows(m, a, k, value, raw, pos, start, rows);
+  // Stage.short_dense_attention.
   uint32_t gated = alloc(m, PADDED * 4096 * 2);
-  OP(m, "attention_dense_vector", B(q, a->keys, a->values, query, gated),
-     P(start, m->capacity), 16, rows, 1, 1024);
+  uint32_t total = start + rows;
+  if (rows > 4 && total < 128) {
+    uint32_t probs = alloc(m, rows * 16 * 128 * 2);
+    OP(m, "attention_bf16_probs", B(q, a->keys, probs), P(start, m->capacity),
+       16, rows, 1, 32);
+    OP(m, "attention_bf16_value", B(probs, a->values, query, gated),
+       P(rows, total, m->capacity), 8, 16, 1, 32);
+  } else if (rows > 4) {
+    // Sixteen packed rows per tile; 32-key tiles spread over 320 groups.
+    uint32_t key_tiles = (total + 31) / 32, row_groups = (8 * rows + 15) / 16;
+    uint32_t target = 320 / (2 * row_groups);
+    uint32_t per = (key_tiles + target - 1) / target;
+    uint32_t parts = (key_tiles + per - 1) / per;
+    uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+    OP(m, "attention_short_split", B(q, a->keys, a->values, partial),
+       P(start, rows, m->capacity, per, parts), 16, 1, parts, 256);
+    OP(m, "attention_short_split_gate", B(partial, query, gated), P(parts), 16,
+       rows, 1, 32);
+  } else {
+    OP(m, "attention_dense_vector", B(q, a->keys, a->values, query, gated),
+       P(start, m->capacity), 16, rows, 1, 1024);
+  }
   return linear_rows(m, gated, &a->o, 0, rows);
+}
+
+static uint32_t tile_rows(uint32_t n) { return (n + 31) / 32 * 32; }
+
+// Stage.moe for 2-8 prefill rows: route, group the rows by expert in 32-row
+// tiles, run the routed GLU per group, the shared expert over all rows, and
+// scatter the weighted sum.
+static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
+                        uint32_t rows) {
+  uint32_t logits = alloc(m, PADDED * 256 * 2);
+  OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
+     1, 32);
+  uint32_t ids = alloc(m, rows * 8 * 4), ordinal = alloc(m, rows * 8 * 4);
+  uint32_t inverse = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+  uint32_t counts = alloc(m, 256 * 4), base = alloc(m, 256 * 4);
+  uint32_t active = rows * 8 < 256 ? rows * 8 : 256;
+  uint32_t capacity = tile_rows(rows * 8 + active * 31), bound = capacity / 32;
+  uint32_t owner = alloc(m, bound * 4), total = alloc(m, 4);
+  FLAT(m, "clear_counts", B(counts), 256, NONE);
+  OP(m, "route", B(logits, ids, probs, ordinal, counts), P(rows), rows, 1, 1,
+     32);
+  uint32_t runs = alloc(m, (bound + 1) * 4);
+  OP(m, "expert_offsets", B(counts, base, owner, total, runs), NONE, 1, 1, 1, 1);
+  uint32_t packed = alloc(m, (uint64_t)capacity * HIDDEN * 2);
+  OP(m, "pack_tokens", B(x, ids, ordinal, base, packed, inverse), NONE,
+     rows * 8, 1, 1, 32);
+  // Routed GLU over the grouped rows (Stage.linear with grouped).
+  uint32_t act[2];
+  for (uint32_t j = 0; j < 2; ++j) {
+    const affine *a = &e->expert[j];
+    act[j] = alloc(m, (uint64_t)capacity * a->n * 2);
+    OP(m, "affine_vector", B(packed, a->w, a->s, a->b, act[j], ids, inverse),
+       P(a->k, a->n, a->bits, a->group, 1), a->n, rows * 8, 1, 32);
+  }
+  FLAT(m, "swiglu", B(act[0], act[1], act[0]), capacity * 512,
+       P(capacity * 512));
+  const affine *down = &e->expert[2];
+  uint32_t experts = alloc(m, (uint64_t)capacity * down->n * 2);
+  OP(m, "affine_vector", B(act[0], down->w, down->s, down->b, experts, ids,
+                           inverse),
+     P(down->k, down->n, down->bits, down->group, 1), down->n, rows * 8, 1, 32);
+  // Shared expert over the padded rows.
+  uint32_t gate = linear_rows(m, x, &e->shared[0], 0, rows);
+  uint32_t up = linear_rows(m, x, &e->shared[1], 0, rows);
+  FLAT(m, "swiglu", B(gate, up, gate), PADDED * 512, P(PADDED * 512));
+  const affine *sd = &e->shared[2];
+  uint32_t shared;
+  if (rows == 8 && sd->k == 512 && sd->n == HIDDEN && sd->bits == 8 &&
+      sd->group == 128) {
+    const uint32_t *w = e->shared_down_aligned;
+    shared = alloc(m, PADDED * HIDDEN * 2);
+    uint32_t partials = alloc(m, 2ull * PADDED * HIDDEN * 4);
+    OP(m, "affine_staged_q8",
+       B(gate, w[0], w[1], w[2], partials, m->dummy, m->dummy),
+       P(512, HIDDEN, PADDED, 128, 0, 2), HIDDEN / 64, 1, 2, 128);
+    FLAT(m, "sum_partitions", B(partials, shared), PADDED * HIDDEN,
+         P(PADDED * HIDDEN, 2));
+  } else {
+    shared = linear_rows(m, gate, sd, 0, rows);
+  }
+  uint32_t shared_gate = linear_rows(m, x, &e->shared_gate, 0, rows);
+  FLAT(m, "moe_scatter", B(experts, inverse, probs, shared, shared_gate, out),
+       rows * HIDDEN, P(rows));
 }
 
 static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
+  if (rows > 1 && !m->verify_rows) {
+    moe_grouped(m, e, x, out, rows);
+    return;
+  }
   uint32_t logits = alloc(m, PADDED * 256 * 2);
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
@@ -733,6 +860,12 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
   if (rows >= 3 && m->verify_rows)
     OP(m, rows == 3 ? "affine_vector_three" : "affine_vector_four",
        B(x, a->w, a->s, a->b, y), P(HIDDEN, a->n, 8, 64), a->n, 1, 1, 32);
+  else if (rows >= 6 && !m->verify_rows)
+    OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
+       P(HIDDEN, a->n, 8, 64, rows), a->n / 32, 1, 1, 256);
+  else if (rows > 1 && !m->verify_rows)
+    OP(m, "affine_short_batch", B(x, a->w, a->s, a->b, y),
+       P(HIDDEN, a->n, 8, 64, rows), a->n / 4, (rows + 3) / 4, 1, 32);
   else
     OP(m, "affine_vector", B(x, a->w, a->s, a->b, y, m->dummy, m->dummy),
        P(HIDDEN, a->n, 8, 64, 0), a->n, rows, 1, 32);
@@ -767,17 +900,24 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   return output;
 }
 
+// rows trunk tokens from position. verify: NativeTarget.verify (2-4 rows,
+// per-row argmax). Otherwise NativeForward.forward for 1-8 rows; logits
+// appends the last row's projection and argmax into vocab.token.
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
-                       uint32_t rows, int verify, qd_op *ops, uint32_t max,
-                       uint32_t *count) {
+                       uint32_t rows, int verify, int logits, qd_op *ops,
+                       uint32_t max, uint32_t *count) {
   *count = 0;
   m->error[0] = 0;
   if (!m->prepared)
     return fail(m, "qd_prepare has not succeeded");
   if (bank > 1)
     return fail(m, "invalid bank %u", bank);
-  if (!rows || rows > 4 || (rows > 1 && !m->has_batch))
+  if (verify && (!rows || rows > 4 || (rows > 1 && !m->has_batch)))
     return fail(m, "unsupported verify rows %u", rows);
+  if (!verify && (!rows || rows > 8))
+    return fail(m, "unsupported prefill rows %u", rows);
+  if (rows > m->ple_rows)
+    return fail(m, "ple.packed holds %u rows, not %u", m->ple_rows, rows);
   if (position + rows > 1023 || position + rows > m->capacity)
     return fail(m, "position %u is outside the short-context decode graph",
                 position);
@@ -822,15 +962,16 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   hyper_rows(m, &m->mixer, streams, incoming, m->residual[1 - bank], m->mixed,
              0, rows);
   uint32_t blocks = (VOCAB + 255) / 256;
-  if (!verify) {
+  if (!verify && logits) {
+    // NativeVocabulary.project of the last row, then greedy.
     OP(m, "vocab_project_q6",
-       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores), P(0, VOCAB),
-       (VOCAB + 7) / 8, 1, 1, 64);
+       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(rows - 1, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
     OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
        P(VOCAB, blocks, 0), blocks, 1, 1, 256);
     OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1),
        1, 1, 1, 256);
-  } else {
+  } else if (verify) {
     // NativeVocabulary.encode_greedy_rows.
     uint32_t batch = rows >= 3 ? m->batch_scores[rows - 3] : 0;
     if (batch)
@@ -861,7 +1002,13 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
 
 int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
              uint32_t max, uint32_t *count) {
-  return build_trunk(m, position, bank, 1, 0, ops, max, count);
+  return build_trunk(m, position, bank, 1, 0, 1, ops, max, count);
+}
+
+int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
+                     uint32_t rows, int logits, qd_op *ops, uint32_t max,
+                     uint32_t *count) {
+  return build_trunk(m, position, bank, rows, 0, logits, ops, max, count);
 }
 
 int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
@@ -875,7 +1022,7 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
   *count = 0;
   if (!m->prepared || !m->has_head)
     return fail(m, "no prepared draft head");
-  return build_trunk(m, position, bank, rows, 1, ops, max, count);
+  return build_trunk(m, position, bank, rows, 1, 0, ops, max, count);
 }
 
 // fuse_inputs: centered norms, the two Q8 FCs and their BF16 sum. The hidden

@@ -45,6 +45,17 @@ qd_model *qd_model_new(uint32_t capacity, uint32_t layers, const uint8_t *kinds,
 void qd_model_free(qd_model *m);
 const char *qd_error(const qd_model *m);
 
+// NativeForward.forward for rows (1-8) prompt tokens at position: the prefill
+// graph outside verification, with grouped experts for 2-8 rows and short
+// attention for 5-8. logits appends the last row's projection and greedy
+// argmax into vocab.token. Positions stay below 1,024, and ple.packed must
+// hold rows packed n-gram rows. 8-row chunks use the
+// "<layer>.mlp.shared_expert.down_proj.{weight,scales,biases}@aligned"
+// bindings when they exist.
+int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
+                     uint32_t rows, int logits, qd_op *ops, uint32_t max,
+                     uint32_t *count);
+
 // Name a buffer: a checkpoint tensor by its full name (a column slice as
 // "<name>[first:end]"), or a role such as "state.layers.0.conv.1".
 int qd_bind(qd_model *m, const char *name, uint32_t handle, uint64_t size);
