@@ -25,6 +25,7 @@ class ForwardDevice(Device):
     def __init__(self, host, lib, barriers="hazards"):
         self.gpu_seconds = 0.0
         self.saved_layers = {}
+        self.saved_attention = {}
         self.saved_operations = {}
         self.verify_state_buffers = {}
         self.cache_operations = False
@@ -46,6 +47,8 @@ class ForwardDevice(Device):
         self.cpu_arena = defaultdict(list)
         self.cpu_cursor = defaultdict(int)
         super().__init__(host, lib, barriers)
+        self.api.stage_patch_saved_u32.argtypes = [ct.c_uint32] * 4
+        self.api.stage_patch_saved_u32.restype = ct.c_int
         self.fuse_decode_experts = True
 
     def bind_backbone(self, checkpoint, inspector):
@@ -340,6 +343,47 @@ class NativeForward:
         # Verification checkpoints depend on the row count and capture mode.
         rows = len(token_ids)
         verify = getattr(d, "verify_rows", False)
+        # Short dense attention has a stable graph; only the append offset and
+        # attention position vary. The prior submission completed before these
+        # shared parameter buffers are updated.
+        if (d.reuse_decode_layers and attention_cache is not None and
+                attention_cache.bank is None and prefix.startswith(self.model + ".layers.") and
+                positions is not None and start + rows < 1024 and rows <= 4 and
+                (rows == 1 or verify) and d.cursor is not None and not d.cursor):
+            key = (prefix, streams, write, id(attention_cache), positions, destinations,
+                   d.fuse_decode_experts, rows, verify, getattr(d, "capture_verify_states", False))
+            saved = d.saved_attention.get(key)
+            if saved is not None:
+                index, ops, after, outputs, patch = saved
+                for op in patch:
+                    if d.api.stage_patch_saved_u32(index, op, 0, start):
+                        raise RuntimeError("failed to update cached attention position")
+                if d.api.stage_replay_saved(index):
+                    raise RuntimeError("failed to replay cached attention layer")
+                d.graph.extend(ops)
+                d.cursor.update(after)
+                return outputs
+            before = dict(d.cpu_cursor)
+            begin = len(d.graph)
+            old_cache = d.cache_operations
+            d.cache_operations = False
+            try:
+                outputs = self._encode_layer(prefix, streams, token_ids, start,
+                                             attention_cache=attention_cache, write=write,
+                                             positions=positions, destinations=destinations)
+            finally:
+                d.cache_operations = old_cache
+            ops = tuple(d.graph[begin:])
+            patch = tuple(i for i, (name, _) in enumerate(ops)
+                          if name in ("attention_append", "attention_dense_vector"))
+            if (before == d.cpu_cursor and
+                    tuple(ops[i][0] for i in patch) == ("attention_append", "attention_dense_vector") and
+                    len(d.saved_attention) < 256):
+                index = d.api.stage_save_range(begin, len(d.graph))
+                if index < 0:
+                    raise RuntimeError("failed to retain attention layer")
+                d.saved_attention[key] = (index, ops, dict(d.cursor), outputs, patch)
+            return outputs
         if (d.reuse_decode_layers and recurrent is not None and
                 (rows == 1 or (verify and rows <= 4))
                 and d.cursor is not None and not d.cursor):
