@@ -61,6 +61,25 @@ class StageTest(unittest.TestCase):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
 
+    def test_grouped_hyper_connection_down_matches_original(self):
+        d = self.d
+        rng = np.random.default_rng(984)
+        rows, columns = 8, 256
+        values = rng.normal(size=(rows, 8192)).astype(np.float32)
+        inputs = d.upload((values.view(np.uint32) >> 16).astype(np.uint16))
+        codes = d.upload(rng.integers(0, 256, (columns, 8192), dtype=np.uint8))
+        scales = d.upload(np.full((columns, 128), 0x3c00, dtype=np.uint16))
+        biases = d.upload(np.full((columns, 128), 0xbc00, dtype=np.uint16))
+        original, grouped = d.alloc(rows * columns * 4), d.alloc(rows * columns * 4)
+        args = [8192, columns, 64]
+        d.op("hc_window_linear8", [inputs, codes, scales, biases, original],
+             args, (columns, rows, 1), 128)
+        d.op("hc_window_down8_grouped", [inputs, codes, scales, biases, grouped],
+             args, (columns // 4, rows, 1), 512)
+        d.run()
+        np.testing.assert_array_equal(d.read(original, (rows, columns), np.float32),
+                                      d.read(grouped, (rows, columns), np.float32))
+
     def test_grouped_hyper_connection_up_matches_original(self):
         d = self.d
         rng = np.random.default_rng(97)
