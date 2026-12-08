@@ -470,6 +470,31 @@ kernel void hc_window_up8(device const B *x, device const uchar *codes,
   if (!lane) out[g.y * n + col] = combined;
 }
 
+kernel void hc_window_down8_grouped(device const B *x, device const uchar *codes,
+                                    device const FileBF16 *scales, device const FileBF16 *biases,
+                                    device float *out, PARAM, GROUP, LANE,
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint n = p[1], group = p[2], col = g.x * 4 + sg / 4, part = sg % 4;
+  uint begin = part * 2048;
+  float sum = 0;
+  for (uint j = begin + lane * 8; j < begin + 2048; j += 256) {
+    float dot = 0, total = 0;
+    uint base = col * 8192 + j;
+    for (uint t = 0; t < 8; ++t) {
+      float v = x[g.y * 8192 + j + t];
+      dot = fma(v, float(codes[base + t]), dot);
+      total += v;
+    }
+    sum += fma(float(scales[base / group]), dot, float(biases[base / group]) * total);
+  }
+  threadgroup float partial[16];
+  sum = simd_sum(sum);
+  if (!lane) partial[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!part && !lane && col < n)
+    out[g.y * n + col] = ((partial[sg] + partial[sg + 1]) + partial[sg + 2]) + partial[sg + 3];
+}
+
 kernel void hc_window_linear8(device const B *x, device const uchar *codes,
                               device const FileBF16 *scales, device const FileBF16 *biases,
                               device float *out, PARAM, GROUP, LANE,
