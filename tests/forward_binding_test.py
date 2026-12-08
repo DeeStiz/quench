@@ -63,5 +63,36 @@ class BindingTest(unittest.TestCase):
             self.assertEqual(d.read(output, (1,), np.uint16).item(), 0x4320)
 
 
+class BarrierCacheTest(unittest.TestCase):
+    def test_cache_keys_include_buffer_bindings_and_stays_bounded(self):
+        from collections import defaultdict
+        from unittest.mock import Mock
+
+        device = ForwardDevice.__new__(ForwardDevice)
+        device.barriers = "hazards"
+        device.barrier_plans = {}
+        device.graph = []
+        device.cpu_cursor = defaultdict(int)
+        device.gpu_seconds = 0
+        device.api = Mock()
+        device.api.stage_gpu_seconds.return_value = 0.1
+        device.plan = Mock(side_effect=lambda: [False] * len(device.graph))
+        device.run_range = Mock(return_value=0.1)
+
+        def submit(binding):
+            device.graph.append(("kernel", (binding,)))
+            device.flush()
+
+        submit(1)
+        submit(1)
+        self.assertEqual(device.plan.call_count, 1)
+        for binding in range(2, 11):
+            submit(binding)
+        self.assertEqual(device.plan.call_count, 10)
+        self.assertEqual(len(device.barrier_plans), 8)
+        submit(1)
+        self.assertEqual(device.plan.call_count, 11)
+
+
 if __name__ == "__main__":
     unittest.main()
