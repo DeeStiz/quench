@@ -27,6 +27,8 @@ def declare(lib):
     lib.qd_bind.argtypes = [p, ct.c_char_p, u, u64]
     lib.qd_prepare.argtypes = [p]
     lib.qd_build.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
+    lib.qd_build_verify.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
+    lib.qd_build_head.argtypes = [p, u, u, ct.c_int, u, ct.POINTER(Op), u, ct.POINTER(u), ct.POINTER(u)]
     lib.qd_plan_ops.argtypes = [ct.POINTER(Op), u, ct.POINTER(ct.c_uint8)]
     lib.qd_submit.argtypes = [ct.POINTER(Op), u]
     lib.qd_submit.restype = ct.c_double
@@ -46,6 +48,10 @@ def declare(lib):
     lib.qd_decoder_run.argtypes = [p, u, u, P32, ct.POINTER(ct.c_double)]
     lib.qd_decoder_phase_seconds.argtypes = [p, u]
     lib.qd_decoder_phase_seconds.restype = ct.c_double
+    lib.qd_decoder_mtp.argtypes = [p, u, u, u]
+    lib.qd_decoder_head_offset.argtypes = [p]
+    lib.qd_decoder_head_offset.restype = u
+    lib.qd_decoder_speculate.argtypes = [p, u, ct.POINTER(ct.c_uint16), u, P32, P32, P32]
 
 
 def persistent_state(engine, ple):
@@ -67,10 +73,19 @@ def persistent_state(engine, ple):
     return state
 
 
+def head_state(head):
+    """Role name -> handle for the draft head's attention cache."""
+    cache = head.cache
+    roles = dict(keys=cache.k, values=cache.v, index=cache.index, positions=cache.positions)
+    if cache.bank is not None:
+        roles.update(bank=cache.bank, pooled=cache.pooled, block_positions=cache.block_positions)
+    return {f"state.mtp.{role}": handle for role, handle in roles.items()}
+
+
 class NativeModel:
     """A prepared C decode graph bound to the Python runner's buffers."""
 
-    def __init__(self, device, weights, engine, vocab, ple, packed=None):
+    def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None):
         d = self.d = device
         self.lib = lib = d.api
         declare(lib)
@@ -83,7 +98,7 @@ class NativeModel:
         try:
             for name, handle in d.resident.items():
                 self.bind(name, handle)
-            for prefix in engine.attention:
+            for prefix in [*engine.attention, *(["mtp.layers.0"] if head else [])]:
                 base = prefix + ".self_attn.indexer.index_qk_proj."
                 for suffix in ("weight", "scales", "biases"):
                     self.bind(f"{base}{suffix}[512:640]", d.upload(weights.tensor(base + suffix)[..., 512:640, :]))
@@ -100,6 +115,17 @@ class NativeModel:
                      "io.boundary": boundary, "io.output": output, "io.gate": gate, "io.mixed": mixed,
                      "vocab.scores": vocab.scores, "vocab.winners": vocab.winners, "vocab.token": vocab.token,
                      "ple.packed": self.packed, **persistent_state(engine, ple)}
+            if head is not None:
+                # The draft head's inputs are uploaded per call in Python.
+                self.head_ids, self.head_embedded = vocab.embedding_buffers.setdefault(
+                    (32, 1), (d.persistent_alloc(32 * 4), d.persistent_alloc(32 * 2048 * 2)))
+                self.head_hidden = d.persistent_alloc(8 * 8192 * 2)
+                self.head_positions = d.persistent_alloc(8 * 4)
+                if not vocab.row_tokens:
+                    vocab.row_tokens.append(d.persistent_alloc(4))
+                roles.update({"mtp.ids": self.head_ids, "mtp.embedded": self.head_embedded,
+                              "mtp.hidden": self.head_hidden, "mtp.positions": self.head_positions,
+                              "vocab.row_token.0": vocab.row_tokens[0], **head_state(head)})
             for name, handle in roles.items():
                 self.bind(name, handle)
             self.check(lib.qd_prepare(self.handle), "prepare")
@@ -184,6 +210,32 @@ class NativeDecoder:
             self.engine.failed = True
             self.check(status)
         return result.value
+
+    def speculate(self, head, first, first_hidden, max_tokens, depth):
+        """native_mtp.speculative_greedy with single-row verification, in C.
+
+        Returns the tokens, the stats dict and every draft guess. The head's
+        offset follows the C loop.
+        """
+        hidden = np.ascontiguousarray(first_hidden, dtype=np.uint16).reshape(-1)
+        if hidden.size != 8192:
+            raise ValueError("MTP needs one four-stream residual")
+        self.check(self.lib.qd_decoder_mtp(self.handle, depth, head.draft_vocab_limit, head.offset))
+        tokens = (ct.c_uint32 * max_tokens)()
+        drafts = (ct.c_uint32 * max(1, max_tokens * depth))()
+        stats = (ct.c_uint32 * 5)()
+        status = self.lib.qd_decoder_speculate(
+            self.handle, first, hidden.ctypes.data_as(ct.POINTER(ct.c_uint16)), max_tokens,
+            tokens, drafts, stats)
+        head.offset = self.lib.qd_decoder_head_offset(self.handle)
+        if status:
+            self.engine.failed = True
+            self.check(status)
+        proposed, accepted, calls, blocks, drafted = stats
+        return list(tokens), {"verifier": "single_row", "proposed": proposed,
+                              "accepted": accepted, "target_calls": calls,
+                              "verification_blocks": blocks,
+                              "replayed_prefixes": 0}, list(drafts[:drafted])
 
     def finish(self):
         """Advance the Python session to the native position."""

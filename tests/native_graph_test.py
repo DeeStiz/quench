@@ -58,7 +58,7 @@ def main():
         sig = lookup(parsed, name)
         writes = {s for s in range(16) if ptr.contents.writes >> s & 1}
         assert sig is not None and (ptr.contents.count, writes) == (sig[0], set(sig[1])), name
-    assert len(table) == 38 and not lib.qd_lookup(b"no_such_kernel")
+    assert len(table) == 42 and not lib.qd_lookup(b"no_such_kernel")
 
     # The builder refuses to build before its bindings are resolved.
     lib.qd_model_new.argtypes = [ct.c_uint32, ct.c_uint32, ct.POINTER(ct.c_uint8), ct.c_uint32]

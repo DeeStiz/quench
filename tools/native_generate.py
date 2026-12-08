@@ -10,7 +10,7 @@ import numpy as np
 
 from memory_probe import MemoryProbe
 from native_forward import ForwardDevice, NativeForward
-from native_decode import NativeDecoder, NativeModel
+from native_decode import LIMIT, NativeDecoder, NativeModel
 from native_mtp import NativeMTP, NativeTarget, speculative_greedy
 from native_ple import NativePLE
 from native_stages import Weights
@@ -53,6 +53,17 @@ def generate(a, device, resources):
     device.direct_outputs = not a.copy_boundaries
     device.fuse_decode_experts = not a.unfused_experts
     native = None
+    diagnostics = (a.python_decode or a.boundaries or a.profile_dispatches or a.rebuild_layers
+                   or a.copy_boundaries or a.unfused_experts)
+    # The C MTP loop covers single-row verification up to depth 3 while every
+    # position stays in the short-context graph; otherwise Python runs it all.
+    native_mtp = None
+    if (head and not diagnostics and not a.experimental_batch_verify and not a.full_mtp_history
+            and a.mtp <= 3 and len(a.ids) + a.tokens - 1 <= LIMIT):
+        model = NativeModel(device, weights, engine, vocab, ple, head=head)
+        resources.callback(model.close)
+        native_mtp = NativeDecoder(model, engine, ple)
+        resources.callback(native_mtp.close)
     if not (a.python_decode or head or a.boundaries or a.profile_dispatches or a.rebuild_layers
             or a.copy_boundaries or a.unfused_experts):
         model = NativeModel(device, weights, engine, vocab, ple)
@@ -143,9 +154,17 @@ def generate(a, device, resources):
         if a.profile_dispatches:
             device.reset_profile()
         cpu, gpu = process_time(), device.gpu_seconds
-        generated, stats = speculative_greedy(NativeTarget(engine, vocab), head, generated[0],
-                                               residual[-1], a.tokens, a.mtp,
-                                               batch_verify=a.experimental_batch_verify)
+        if native_mtp:
+            native_mtp.start()
+            generated, stats, _ = native_mtp.speculate(head, generated[0], residual[-1], a.tokens, a.mtp)
+            native_steps = stats["target_calls"]
+            native_phases = {k: round(v * 1e3 / max(1, a.tokens - 1), 4)
+                             for k, v in native_mtp.phases().items()}
+            native_mtp.finish()
+        else:
+            generated, stats = speculative_greedy(NativeTarget(engine, vocab), head, generated[0],
+                                                   residual[-1], a.tokens, a.mtp,
+                                                   batch_verify=a.experimental_batch_verify)
         if a.tokens > 1:
             last_id_at = perf_counter()
         decode_cpu, decode_gpu = process_time() - cpu, device.gpu_seconds - gpu

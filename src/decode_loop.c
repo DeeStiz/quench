@@ -1,10 +1,11 @@
-// Native one-row decode loop: PLE rows, graph replay and greedy argmax in C.
+// Native one-row decode and MTP loops: PLE rows, graph replay and greedy
+// argmax in C.
 //
 // Encoding a Metal op (argument table and parameter buffer) is the costly
-// part of a submission. Each graph variant, keyed by recurrent bank and
-// block-index update, is encoded once and saved. Later tokens rebuild the
-// cheap qd_op list, check that its structure matches the saved variant, patch
-// the parameters that differ, and replay it.
+// part of a submission. Each graph variant (same kernels, buffers and
+// threadgroups) is encoded once and saved. Later submissions rebuild the
+// cheap qd_op list, find the saved variant with the same structure, patch the
+// parameters that differ, and replay it.
 #include "decode_graph.h"
 
 #include <dispatch/dispatch.h>
@@ -33,7 +34,8 @@ int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
 
 enum {
   MAX_OPS = 2048,
-  VARIANTS = 4,
+  VARIANTS = 32,
+  MAX_DEPTH = 3, // head folds hold at most this many rows
   HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
   PLE_PAIRS = 8,
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
@@ -42,7 +44,8 @@ enum {
 };
 
 typedef struct {
-  int saved; // stage_save_range index, or -1
+  uint64_t key; // structure hash
+  int saved;    // stage_save_range index, or -1
   uint32_t count;
   qd_op *ops; // params as last patched
   uint8_t *plan;
@@ -69,6 +72,11 @@ struct qd_decoder {
   int broken; // a submission failed; GPU state may be partial
   qd_op *ops;
   variant variants[VARIANTS];
+  // MTP draft head.
+  int mtp;
+  uint32_t depth, vocab_limit, head_offset;
+  uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
+  uint16_t verified_hidden[MAX_DEPTH + 1][8192], draft_hidden[2][8192];
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
@@ -243,12 +251,30 @@ static int same_shape(const qd_op *a, const qd_op *b) {
          !memcmp(a->buffers, b->buffers, a->count * sizeof *a->buffers);
 }
 
+static uint64_t shape_key(const qd_op *ops, uint32_t count) {
+  uint64_t h = 1469598103934665603ull ^ count;
+#define MIX(v) (h = (h ^ (uint64_t)(v)) * 1099511628211ull)
+  for (uint32_t i = 0; i < count; ++i) {
+    MIX((uintptr_t)ops[i].kernel);
+    MIX(ops[i].count);
+    MIX(ops[i].width);
+    for (uint32_t j = 0; j < 3; ++j)
+      MIX(ops[i].groups[j]);
+    for (uint32_t j = 0; j < ops[i].count; ++j)
+      MIX(ops[i].buffers[j]);
+  }
+#undef MIX
+  return h;
+}
+
 // Encode ops once into a saved range, or patch the saved range to match ops.
 static int prepare_variant(qd_decoder *d, variant *v, const qd_op *ops,
                            uint32_t count) {
   if (v->saved < 0) {
     if (stage_op_count())
       return fail(d, "the device has pending ops");
+    free(v->ops);
+    free(v->plan);
     v->ops = malloc(count * sizeof *ops);
     v->plan = malloc(count);
     if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan))
@@ -289,7 +315,53 @@ static int prepare_variant(qd_decoder *d, variant *v, const qd_op *ops,
   return 0;
 }
 
-int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
+static variant *find_variant(qd_decoder *d, const qd_op *ops, uint32_t count) {
+  uint64_t key = shape_key(ops, count);
+  for (uint32_t i = 0; i < VARIANTS; ++i) {
+    variant *v = &d->variants[i];
+    if (v->saved < 0) {
+      v->key = key;
+      return v;
+    }
+    if (v->key == key)
+      return v; // prepare_variant checks the structure op by op
+  }
+  fail(d, "too many decode graph variants");
+  return NULL;
+}
+
+// Replay d->ops as one submission; ready(d) runs between encoding and commit.
+// A failed run ends the session.
+static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
+                  double built) {
+  variant *v = find_variant(d, d->ops, count);
+  if (!v || prepare_variant(d, v, d->ops, count))
+    return -1;
+  double patched = now();
+  if (stage_replay_saved((uint32_t)v->saved))
+    return fail(d, "cannot replay the decode graph");
+  double seconds = stage_run_mask_then(0, count, v->plan, ready, d);
+  stage_truncate_ops(0);
+  if (!(seconds > 0)) {
+    // A short row read abandons the encoded command buffer uncommitted; that
+    // path is untested, so any failed submission ends the session.
+    if (ready)
+      ready(d);
+    d->broken = 1;
+    if (!d->error[0])
+      fail(d, "Metal dispatch failed");
+    return -2;
+  }
+  d->gpu_seconds += stage_gpu_seconds();
+  d->phases[1] += patched - built;
+  for (uint32_t i = 0; i < 5; ++i)
+    d->phases[2 + i] += stage_phase_seconds(i);
+  return 0;
+}
+
+// One trunk token; verify writes the greedy ID to the MTP row token.
+static int trunk_step(qd_decoder *d, uint32_t token, int verify,
+                      uint32_t *next) {
   d->error[0] = 0;
   if (d->broken)
     return fail(d, "an earlier decode step failed");
@@ -303,51 +375,32 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
   if (ple_plan(d, token) || ple_start(d))
     return -1;
   uint32_t count;
-  if (qd_build(d->model, d->position, d->bank, d->ops, MAX_OPS, &count)) {
-    fail(d, qd_error(d->model));
-    goto abandon;
-  }
-  uint32_t update = 0;
-  for (uint32_t i = 0; i < count && !update; ++i)
-    update = !strcmp(d->ops[i].kernel, "pool_index");
-  variant *v = &d->variants[2 * d->bank + update];
+  int status = verify ? qd_build_verify(d->model, d->position, d->bank, d->ops,
+                                        MAX_OPS, &count)
+                      : qd_build(d->model, d->position, d->bank, d->ops,
+                                 MAX_OPS, &count);
   uint32_t *ids = stage_data(d->ids);
   int32_t *positions = stage_data(d->positions);
-  if (!ids || !positions) {
-    fail(d, "unmapped input buffer");
-    goto abandon;
+  if (status || !ids || !positions) {
+    fail(d, status ? qd_error(d->model) : "unmapped input buffer");
+    ple_finish(d);
+    return -1;
   }
   ids[0] = token;
   positions[0] = (int32_t)d->position;
   double t1 = now();
-  if (prepare_variant(d, v, d->ops, count))
-    goto abandon;
-  double t2 = now();
-  if (stage_replay_saved((uint32_t)v->saved)) {
-    fail(d, "cannot replay the decode graph");
-    goto abandon;
-  }
-  double seconds = stage_run_mask_then(0, count, v->plan, ple_finish, d);
-  stage_truncate_ops(0);
-  if (!(seconds > 0)) {
-    // A short row read abandons the encoded command buffer uncommitted; that
-    // path is untested, so any failed submission ends the session.
-    ple_finish(d);
-    d->broken = 1;
-    if (!d->error[0])
-      fail(d, "Metal dispatch failed");
+  d->phases[0] += t1 - t0;
+  status = submit(d, count, ple_finish, t1);
+  if (status) {
+    if (status == -1)
+      ple_finish(d);
     return -1;
   }
-  d->gpu_seconds += stage_gpu_seconds();
-  d->phases[0] += t1 - t0;
-  d->phases[1] += t2 - t1;
-  for (uint32_t i = 0; i < 5; ++i)
-    d->phases[2 + i] += stage_phase_seconds(i);
   d->history[0] = d->history[1];
   d->history[1] = token;
   d->position += 1;
   d->bank = 1 - d->bank;
-  uint32_t winner = *(const uint32_t *)stage_data(d->token);
+  uint32_t winner = *(const uint32_t *)stage_data(verify ? d->row_token : d->token);
   // The argmax reports the vocabulary size for nonfinite logits; the state
   // has advanced, so the session cannot continue.
   if (winner >= VOCAB) {
@@ -356,9 +409,10 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
   }
   *next = winner;
   return 0;
-abandon:
-  ple_finish(d);
-  return -1;
+}
+
+int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
+  return trunk_step(d, token, 0, next);
 }
 
 int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
@@ -371,5 +425,136 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
     if (seconds)
       seconds[i] = now() - start;
   }
+  return 0;
+}
+
+// MTP: the checkpoint draft head with single-row verification
+// (native_mtp.speculative_greedy without batch_verify).
+
+int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
+                   uint32_t head_offset) {
+  if (!depth || depth > MAX_DEPTH || !vocab_limit || vocab_limit > VOCAB)
+    return fail(d, "unsupported draft depth or vocabulary");
+  qd_model *m = d->model;
+  if (qd_binding(m, "mtp.ids", &d->head_ids) ||
+      qd_binding(m, "mtp.hidden", &d->head_hidden) ||
+      qd_binding(m, "mtp.positions", &d->head_positions) ||
+      qd_binding(m, "vocab.row_token.0", &d->row_token) ||
+      qd_binding(m, "io.residual.0", &d->residual[0]) ||
+      qd_binding(m, "io.residual.1", &d->residual[1]))
+    return fail(d, qd_error(m));
+  d->mtp = 1;
+  d->depth = depth;
+  d->vocab_limit = vocab_limit;
+  d->head_offset = head_offset;
+  return 0;
+}
+
+uint32_t qd_decoder_head_offset(const qd_decoder *d) { return d->head_offset; }
+
+// Append rows of (hidden, token) pairs to the head at its offset. predict
+// (one row) also returns the draft token and its hidden row.
+static int head_advance(qd_decoder *d, uint32_t rows, const uint16_t *hidden,
+                        const uint32_t *tokens, int predict, uint32_t *draft,
+                        uint16_t *draft_hidden) {
+  if (d->broken)
+    return fail(d, "an earlier decode step failed");
+  double t0 = now();
+  uint32_t count, residual = 0;
+  if (qd_build_head(d->model, d->head_offset, rows, predict, d->vocab_limit,
+                    d->ops, MAX_OPS, &count, &residual))
+    return fail(d, qd_error(d->model));
+  uint32_t *ids = stage_data(d->head_ids);
+  int32_t *positions = stage_data(d->head_positions);
+  uint16_t *x = stage_data(d->head_hidden);
+  if (!ids || !positions || !x)
+    return fail(d, "unmapped head input buffer");
+  for (uint32_t i = 0; i < rows; ++i) {
+    ids[i] = tokens[i];
+    positions[i] = (int32_t)(d->head_offset + i);
+  }
+  memcpy(x, hidden, (size_t)rows * 8192 * 2);
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  if (submit(d, count, NULL, t1))
+    return -1;
+  d->head_offset += rows;
+  if (predict) {
+    uint32_t winner = *(const uint32_t *)stage_data(d->token);
+    const uint16_t *row = stage_data(residual);
+    if (winner >= d->vocab_limit || !row) {
+      d->broken = 1;
+      return fail(d, "nonfinite draft logits");
+    }
+    *draft = winner;
+    memcpy(draft_hidden, row, 8192 * 2);
+  }
+  return 0;
+}
+
+int qd_decoder_speculate(qd_decoder *d, uint32_t first,
+                         const uint16_t *first_hidden, uint32_t max_tokens,
+                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
+  if (!d->mtp)
+    return fail(d, "MTP is not configured");
+  uint16_t (*verified_hidden)[8192] = d->verified_hidden;
+  uint16_t (*draft_hidden)[8192] = d->draft_hidden;
+  uint16_t hidden[8192];
+  memcpy(hidden, first_hidden, sizeof hidden);
+  uint32_t n = 0, drafted = 0;
+  uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
+  if (max_tokens)
+    tokens[n++] = first;
+  while (n < max_tokens) {
+    uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
+    uint32_t head_start = d->head_offset;
+    uint32_t guesses[MAX_DEPTH], count = 0;
+    uint32_t want = remaining - 1 < d->depth ? remaining - 1 : d->depth;
+    uint32_t token = pending;
+    const uint16_t *source = hidden;
+    for (; count < want; ++count) {
+      uint16_t *next = draft_hidden[count & 1];
+      if (head_advance(d, 1, source, &token, 1, &token, next))
+        return -1;
+      guesses[count] = token;
+      if (drafts)
+        drafts[drafted++] = token;
+      source = next;
+    }
+    // A rejected token never reaches the trunk's KV, recurrent or PLE history.
+    uint32_t verified[MAX_DEPTH + 1], rows = 0, keep = 0;
+    for (uint32_t i = 0; i <= count; ++i) {
+      uint32_t input = i ? guesses[i - 1] : pending;
+      if (trunk_step(d, input, 1, &verified[rows]))
+        return -1;
+      memcpy(verified_hidden[rows], stage_data(d->residual[d->bank]), 8192 * 2);
+      ++rows;
+      ++calls;
+      if (i == count || verified[i] != guesses[i])
+        break;
+      ++keep;
+    }
+    ++blocks;
+    proposed += count;
+    accepted += keep;
+    if (count) {
+      // The first draft append used the actual trunk residual; later ones
+      // used the chained draft hidden and are folded again.
+      d->head_offset = head_start + 1;
+      if (keep && head_advance(d, keep, verified_hidden[0], guesses, 0, NULL, NULL))
+        return -1;
+    } else if (head_advance(d, 1, hidden, &pending, 0, NULL, NULL)) {
+      return -1;
+    }
+    for (uint32_t i = 0; i < keep; ++i)
+      tokens[n++] = guesses[i];
+    tokens[n++] = verified[rows - 1];
+    memcpy(hidden, verified_hidden[rows - 1], sizeof hidden);
+  }
+  stats[0] = proposed;
+  stats[1] = accepted;
+  stats[2] = calls;
+  stats[3] = blocks;
+  stats[4] = drafted;
   return 0;
 }

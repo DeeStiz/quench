@@ -95,6 +95,13 @@ struct qd_model {
   uint32_t embed[3], head[3];
   uint32_t dummy, ids, embedded, positions, boundary, output, gate, mixed;
   uint32_t residual[2], scores, winners, token;
+  // Checkpoint draft head (optional): one attention layer, its own cache.
+  int has_head;
+  layer draft;
+  hyper head_mixer;
+  uint32_t head_norm[2]; // pre-FC norms: embedding, hidden
+  affine head_fc[2];     // fc_embedding, fc_hidden
+  uint32_t head_ids, head_embedded, head_hidden, head_positions, row_token;
   pool pools[POOLS];
   uint32_t pool_count;
   // Per build.
@@ -249,15 +256,16 @@ static void resolve_hyper(qd_model *m, hyper *h, const char *base, int inject) {
   }
 }
 
-static void resolve_layer(qd_model *m, uint32_t i) {
-  layer *l = &m->layer[i];
-  char base[160], name[200];
-  snprintf(base, sizeof base, "language_model.model.layers.%u", i);
+// A layer named `base` of the given kind whose state roles start with
+// `state` (such as "state.layers.3").
+static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
+                          const char *base, const char *state) {
+  char name[200];
   snprintf(name, sizeof name, "%s.attn_hyper_connection", base);
   resolve_hyper(m, &l->attn_hyper, name, 1);
   snprintf(name, sizeof name, "%s.mlp_hyper_connection", base);
   resolve_hyper(m, &l->mlp_hyper, name, 1);
-  if (m->kinds[i] == QD_LINEAR) {
+  if (kind == QD_LINEAR) {
     delta *d = &l->delta;
     const char *p = "linear_attn";
     struct { affine *a; const char *name; uint32_t k, n; } projections[] = {
@@ -275,9 +283,8 @@ static void resolve_layer(qd_model *m, uint32_t i) {
     d->dt_bias = need(m, 0, "%s.%s.dt_bias", base, p);
     d->norm = need(m, 0, "%s.%s.norm.weight", base, p);
     for (uint32_t bank = 0; bank < 2; ++bank) {
-      d->conv[bank] = need(m, 3 * 8192 * 2, "state.layers.%u.conv.%u", i, bank);
-      d->state[bank] =
-          need(m, 32 * 128 * 128 * 4, "state.layers.%u.recurrent.%u", i, bank);
+      d->conv[bank] = need(m, 3 * 8192 * 2, "%s.conv.%u", state, bank);
+      d->state[bank] = need(m, 32 * 128 * 128 * 4, "%s.recurrent.%u", state, bank);
     }
   } else {
     attention *a = &l->attention;
@@ -298,17 +305,17 @@ static void resolve_layer(qd_model *m, uint32_t i) {
     a->q_norm = need(m, 0, "%s.%s.q_norm.weight", base, p);
     a->k_norm = need(m, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
-    a->keys = need(m, 2 * c * 256 * 2, "state.layers.%u.keys", i);
-    a->values = need(m, 2 * c * 256 * 2, "state.layers.%u.values", i);
-    a->index_cache = need(m, c * 128 * 2, "state.layers.%u.index", i);
-    a->positions = need(m, c * 4, "state.layers.%u.positions", i);
+    a->keys = need(m, 2 * c * 256 * 2, "%s.keys", state);
+    a->values = need(m, 2 * c * 256 * 2, "%s.values", state);
+    a->index_cache = need(m, c * 128 * 2, "%s.index", state);
+    a->positions = need(m, c * 4, "%s.positions", state);
     a->has_bank = c / 4 > 512;
     if (a->has_bank) {
       uint64_t width = (c / 4 + 31) / 32 * 32;
       a->index_norm = need(m, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
-      a->bank = need(m, width * 128 * 2, "state.layers.%u.bank", i);
-      a->pooled = need(m, width * 128 * 2, "state.layers.%u.pooled", i);
-      a->block_positions = need(m, width * 4, "state.layers.%u.block_positions", i);
+      a->bank = need(m, width * 128 * 2, "%s.bank", state);
+      a->pooled = need(m, width * 128 * 2, "%s.pooled", state);
+      a->block_positions = need(m, width * 4, "%s.block_positions", state);
     }
   }
   moe *e = &l->moe;
@@ -336,7 +343,10 @@ int qd_prepare(qd_model *m) {
   for (uint32_t i = 0; i < m->layers; ++i) {
     if (m->kinds[i] != QD_LINEAR && m->kinds[i] != QD_ATTENTION)
       return fail(m, "unsupported layer type at %u", i);
-    resolve_layer(m, i);
+    char base[64], state[64];
+    snprintf(base, sizeof base, "language_model.model.layers.%u", i);
+    snprintf(state, sizeof state, "state.layers.%u", i);
+    resolve_layer(m, &m->layer[i], m->kinds[i], base, state);
   }
   resolve_hyper(m, &m->mixer, "language_model.model.hyper_connection_mixer", 0);
   ple *p = &m->ple;
@@ -376,6 +386,26 @@ int qd_prepare(qd_model *m) {
   m->scores = need(m, (uint64_t)VOCAB * 2, "vocab.scores");
   m->winners = need(m, (VOCAB + 255) / 256 * 4, "vocab.winners");
   m->token = need(m, 4, "vocab.token");
+  // The draft head is resolved when its weights are bound.
+  uint32_t probe;
+  m->has_head = !qd_binding(m, "mtp.fc_hidden.weight", &probe);
+  m->error[0] = 0;
+  if (m->has_head) {
+    resolve_layer(m, &m->draft, QD_ATTENTION, "mtp.layers.0", "state.mtp");
+    resolve_hyper(m, &m->head_mixer, "mtp.hyper_connection_mixer", 0);
+    static const char *const inputs[] = {"embedding", "hidden"};
+    for (uint32_t j = 0; j < 2; ++j) {
+      char name[64];
+      m->head_norm[j] = need(m, (j ? STREAMS : HIDDEN) * 2, "mtp.pre_fc_norm_%s.weight", inputs[j]);
+      snprintf(name, sizeof name, "mtp.fc_%s", inputs[j]);
+      resolve_affine(m, &m->head_fc[j], name, "", 1, HIDDEN, HIDDEN, 8, 64);
+    }
+    m->head_ids = need(m, PADDED * 4, "mtp.ids");
+    m->head_embedded = need(m, PADDED * HIDDEN * 2, "mtp.embedded");
+    m->head_hidden = need(m, 8 * STREAMS * 2, "mtp.hidden");
+    m->head_positions = need(m, 8 * 4, "mtp.positions");
+    m->row_token = need(m, 4, "vocab.row_token.0");
+  }
   if (m->error[0])
     return -1;
   m->prepared = 1;
@@ -454,21 +484,32 @@ static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
 #define FLAT(m, kernel, buffers, count, params)                                 \
   emit(m, kernel, buffers, params, ((count) + 127) / 128, 1, 1, 128)
 
-// Stage.linear for one row: window projections in hyper blocks, row kernels
-// otherwise, and affine_vector when the rows do not tile.
-static uint32_t linear(qd_model *m, uint32_t x, const affine *a, int window) {
+// Stage.linear for up to eight rows outside verification: window
+// projections in hyper blocks; for one row, row kernels or affine_vector;
+// for more, the short batched kernels (attention projections only here).
+static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
+                            int window, uint32_t rows) {
   uint32_t y = alloc(m, (uint64_t)PADDED * a->n * (window ? 4 : 2));
   uint32_t k = a->k, n = a->n;
   if (window) {
     if (k == STREAMS && n == LOW)
       OP(m, "hc_window_down8_grouped", B(x, a->w, a->s, a->b, y),
-         P(k, n, a->group), n / 4, 1, 1, 512);
+         P(k, n, a->group), n / 4, rows, 1, 512);
     else if (k == LOW)
       OP(m, "hc_window_up8", B(x, a->w, a->s, a->b, y), P(k, n, a->group),
-         (n + 3) / 4, 1, 1, 128);
+         (n + 3) / 4, rows, 1, 128);
     else
       OP(m, "hc_window_inject8_wide", B(x, a->w, a->s, a->b, y),
-         P(k, n, a->group), n, 1, 1, 1024);
+         P(k, n, a->group), n, rows, 1, 1024);
+    return y;
+  }
+  if (rows > 1) {
+    if (rows >= 6 && n % 32 == 0 && k >= 1024 && k % 128 == 0)
+      OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
+         P(k, n, a->bits, a->group, rows), n / 32, 1, 1, 256);
+    else
+      OP(m, "affine_short_batch", B(x, a->w, a->s, a->b, y),
+         P(k, n, a->bits, a->group, rows), (n + 3) / 4, (rows + 3) / 4, 1, 32);
     return y;
   }
   uint32_t per = k >= 4096 ? 4 : 2;
@@ -485,37 +526,51 @@ static uint32_t linear(qd_model *m, uint32_t x, const affine *a, int window) {
   return y;
 }
 
+static uint32_t linear(qd_model *m, uint32_t x, const affine *a, int window) {
+  return linear_rows(m, x, a, window, 1);
+}
+
 typedef struct {
   uint32_t mixed, residual, injection;
 } hyper_out;
 
-// Stage.hyper with incoming write (output, gate) when write_out != 0.
-static hyper_out hyper_block(qd_model *m, const hyper *h, uint32_t x,
-                             const uint32_t *write, uint32_t residual_to,
-                             uint32_t mixed_to, uint32_t injection_to) {
+// Stage.hyper for `rows` rows with incoming write (output, gate) when write
+// is not NULL. Nonzero *_to handles are the caller's destinations.
+static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
+                            const uint32_t *write, uint32_t residual_to,
+                            uint32_t mixed_to, uint32_t injection_to,
+                            uint32_t rows) {
   hyper_out out = {0};
   if (write) {
     uint32_t merged = residual_to ? residual_to : alloc(m, PADDED * STREAMS * 2);
-    FLAT(m, "residual_write", B(x, write[0], write[1], merged), STREAMS, P(1));
+    FLAT(m, "residual_write", B(x, write[0], write[1], merged), rows * STREAMS,
+         P(rows));
     x = merged;
   }
   uint32_t norm = alloc(m, PADDED * STREAMS * 2);
-  OP(m, "hc_window_norm", B(x, h->norm, norm), NONE, 4, 1, 1, 256);
-  uint32_t low = linear(m, norm, &h->down, 1);
+  OP(m, "hc_window_norm", B(x, h->norm, norm), NONE, rows * 4, 1, 1, 256);
+  uint32_t low = linear_rows(m, norm, &h->down, 1, rows);
   uint32_t active = alloc(m, PADDED * LOW * 2);
-  FLAT(m, "hc_window_low", B(low, active), LOW, P(LOW));
-  uint32_t mix = linear(m, active, &h->up, 1);
+  FLAT(m, "hc_window_low", B(low, active), rows * LOW, P(rows * LOW));
+  uint32_t mix = linear_rows(m, active, &h->up, 1, rows);
   uint32_t mixed = mixed_to ? mixed_to : alloc(m, PADDED * HIDDEN * 2);
-  OP(m, "hc_window_mix", B(mix, norm, mixed), NONE, STREAMS / 128, 1, 1, 128);
+  OP(m, "hc_window_mix", B(mix, norm, mixed), NONE, rows * STREAMS / 128, 1, 1,
+     128);
   out.mixed = mixed;
   out.residual = x;
   if (h->has_inject) {
-    uint32_t inject = linear(m, norm, &h->inject, 1);
-    uint32_t injection = injection_to ? injection_to : alloc(m, 4 * 2);
-    FLAT(m, "hc_window_inject", B(inject, injection), 4, P(4));
+    uint32_t inject = linear_rows(m, norm, &h->inject, 1, rows);
+    uint32_t injection = injection_to ? injection_to : alloc(m, rows * 4 * 2);
+    FLAT(m, "hc_window_inject", B(inject, injection), rows * 4, P(rows * 4));
     out.injection = injection;
   }
   return out;
+}
+
+static hyper_out hyper_block(qd_model *m, const hyper *h, uint32_t x,
+                             const uint32_t *write, uint32_t residual_to,
+                             uint32_t mixed_to, uint32_t injection_to) {
+  return hyper_rows(m, h, x, write, residual_to, mixed_to, injection_to, 1);
 }
 
 static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
@@ -537,28 +592,29 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   return linear(m, recur, &d->out, 0);
 }
 
-static uint32_t normalized(qd_model *m, uint32_t x, uint32_t weight,
-                           uint32_t positions, uint32_t dim, uint32_t heads,
-                           uint32_t stride, uint32_t step) {
-  uint32_t out = alloc(m, heads * dim * 2);
+static uint32_t normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
+                                uint32_t positions, uint32_t dim, uint32_t heads,
+                                uint32_t stride, uint32_t step, uint32_t rows) {
+  uint32_t out = alloc(m, (uint64_t)rows * heads * dim * 2);
   OP(m, "normalize_rope", B(x, weight, positions, out),
-     P(dim, heads, stride, step), heads, 1, 1, dim / 4);
+     P(dim, heads, stride, step), heads, rows, 1, dim / 4);
   return out;
 }
 
-static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
-                                uint32_t start) {
-  uint32_t pos = m->positions;
-  uint32_t query = linear(m, x, &a->q, 0);
-  uint32_t key = linear(m, x, &a->k, 0);
-  uint32_t value = linear(m, x, &a->v, 0);
-  uint32_t raw = linear(m, x, &a->index, 0);
-  uint32_t q = normalized(m, query, a->q_norm, pos, 256, 16, 8192, 512);
-  uint32_t k = normalized(m, key, a->k_norm, pos, 256, 2, 512, 256);
+static uint32_t normalized(qd_model *m, uint32_t x, uint32_t weight,
+                           uint32_t positions, uint32_t dim, uint32_t heads,
+                           uint32_t stride, uint32_t step) {
+  return normalized_rows(m, x, weight, positions, dim, heads, stride, step, 1);
+}
+
+// AttentionCache.append for `rows` new keys, then its block-index update.
+static void append_rows(qd_model *m, const attention *a, uint32_t k,
+                        uint32_t value, uint32_t raw, uint32_t pos,
+                        uint32_t start, uint32_t rows) {
   FLAT(m, "attention_append",
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
-       512, P(start, 1, m->capacity, 128));
-  uint32_t first = start / 4, end = (start + 1) / 4;
+       rows * 512, P(start, rows, m->capacity, 128));
+  uint32_t first = start / 4, end = (start + rows) / 4;
   if (a->has_bank && end > first) {
     uint32_t count = end - first;
     OP(m, "pool_index",
@@ -568,6 +624,17 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
        B(a->pooled, a->index_norm, a->block_positions, a->bank),
        P(128, 1, 128, 128, first), 1, count, 1, 32);
   }
+}
+
+static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
+                                uint32_t start, uint32_t pos) {
+  uint32_t query = linear(m, x, &a->q, 0);
+  uint32_t key = linear(m, x, &a->k, 0);
+  uint32_t value = linear(m, x, &a->v, 0);
+  uint32_t raw = linear(m, x, &a->index, 0);
+  uint32_t q = normalized(m, query, a->q_norm, pos, 256, 16, 8192, 512);
+  uint32_t k = normalized(m, key, a->k_norm, pos, 256, 2, 512, 256);
+  append_rows(m, a, k, value, raw, pos, start, 1);
   uint32_t gated = alloc(m, PADDED * 4096 * 2);
   OP(m, "attention_dense_vector", B(q, a->keys, a->values, query, gated),
      P(start, m->capacity), 16, 1, 1, 1024);
@@ -622,8 +689,9 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start) {
   return output;
 }
 
-int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
-             uint32_t max, uint32_t *count) {
+static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
+                       uint32_t token_out, qd_op *ops, uint32_t max,
+                       uint32_t *count) {
   *count = 0;
   m->error[0] = 0;
   if (!m->prepared)
@@ -658,7 +726,8 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
     hyper_out h = hyper_block(m, &l->attn_hyper, streams, incoming, 0, 0, 0);
     uint32_t branch = m->kinds[i] == QD_LINEAR
                           ? delta_block(m, &l->delta, h.mixed, bank)
-                          : attention_block(m, &l->attention, h.mixed, position);
+                          : attention_block(m, &l->attention, h.mixed, position,
+                                            m->positions);
     const uint32_t attn_write[2] = {branch, h.injection};
     hyper_out mlp = hyper_block(m, &l->mlp_hyper, h.residual, attn_write,
                                 m->boundary, 0, m->gate);
@@ -675,8 +744,107 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
   uint32_t blocks = (VOCAB + 255) / 256;
   OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners), P(VOCAB, blocks, 0),
      blocks, 1, 1, 256);
-  OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1), 1,
+  OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1), 1,
      1, 1, 256);
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *count = m->op_count;
+  return 0;
+}
+
+int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
+             uint32_t max, uint32_t *count) {
+  return build_trunk(m, position, bank, m->token, ops, max, count);
+}
+
+int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
+                    uint32_t max, uint32_t *count) {
+  *count = 0;
+  if (!m->prepared || !m->has_head)
+    return fail(m, "no prepared draft head");
+  return build_trunk(m, position, bank, m->row_token, ops, max, count);
+}
+
+// fuse_inputs: centered norms, the two Q8 FCs and their BF16 sum. The hidden
+// FC treats each four-stream row as four 2,048-wide rows.
+static uint32_t head_inputs(qd_model *m, uint32_t rows) {
+  const uint32_t sources[2] = {m->head_embedded, m->head_hidden};
+  uint32_t fused[2];
+  for (uint32_t j = 0; j < 2; ++j) {
+    uint32_t width = j ? STREAMS : HIDDEN, fc_rows = rows * (width / HIDDEN);
+    uint32_t normalized = alloc(m, PADDED * width * 2);
+    OP(m, "mtp_input_norm", B(sources[j], m->head_norm[j], normalized),
+       P(width), rows, 1, 1, 256);
+    const affine *a = &m->head_fc[j];
+    uint32_t out = alloc(m, (uint64_t)(fc_rows + 31) / 32 * 32 * HIDDEN * 2);
+    if (fc_rows == 1)
+      OP(m, "affine_vector", B(normalized, a->w, a->s, a->b, out, m->dummy, m->dummy),
+         P(HIDDEN, HIDDEN, 8, 64, 0), HIDDEN, 1, 1, 32);
+    else if (fc_rows <= 5)
+      OP(m, "affine_short_batch", B(normalized, a->w, a->s, a->b, out),
+         P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 4, (fc_rows + 3) / 4, 1, 32);
+    else
+      OP(m, "affine_short_nax", B(normalized, a->w, a->s, a->b, out),
+         P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 32, (fc_rows + 15) / 16, 1,
+         256);
+    fused[j] = out;
+  }
+  uint32_t out = alloc(m, PADDED * STREAMS * 2);
+  FLAT(m, "mtp_add_embedding", B(fused[0], fused[1], out), rows * STREAMS,
+       P(rows));
+  return out;
+}
+
+int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
+                  uint32_t vocab_limit, qd_op *ops, uint32_t max,
+                  uint32_t *count, uint32_t *residual) {
+  *count = 0;
+  m->error[0] = 0;
+  if (!m->prepared || !m->has_head)
+    return fail(m, "no prepared draft head");
+  if (!rows || rows > (predict ? 1u : 3u) || !vocab_limit || vocab_limit > VOCAB)
+    return fail(m, "unsupported draft head rows or vocabulary");
+  if (offset + rows >= 1024 || offset + rows > m->capacity)
+    return fail(m, "head offset %u is outside the short-context graph", offset);
+  m->ops = ops;
+  m->op_max = max;
+  m->op_count = 0;
+  scope(m);
+  FLAT(m, "vocab_embed_q8", B(m->head_ids, m->embed[0], m->embed[1], m->embed[2],
+                              m->head_embedded),
+       rows * HIDDEN, P(rows, 1));
+  uint32_t fused = head_inputs(m, rows);
+  const layer *l = &m->draft;
+  hyper_out h = hyper_rows(m, &l->attn_hyper, fused, NULL, 0, 0, 0, rows);
+  const attention *a = &l->attention;
+  if (!predict) {
+    // Only the K/V and index history of a confirmed token survives a fold.
+    uint32_t pos = m->head_positions;
+    uint32_t key = linear_rows(m, h.mixed, &a->k, 0, rows);
+    uint32_t value = linear_rows(m, h.mixed, &a->v, 0, rows);
+    uint32_t raw = linear_rows(m, h.mixed, &a->index, 0, rows);
+    uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
+    append_rows(m, a, k, value, raw, pos, offset, rows);
+  } else {
+    uint32_t branch = attention_block(m, a, h.mixed, offset, m->head_positions);
+    const uint32_t attn_write[2] = {branch, h.injection};
+    hyper_out mlp = hyper_block(m, &l->mlp_hyper, h.residual, attn_write, 0, 0, 0);
+    uint32_t out = alloc(m, HIDDEN * 2);
+    moe_block(m, &l->moe, mlp.mixed, out);
+    const uint32_t mix_write[2] = {out, mlp.injection};
+    hyper_out mixer = hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
+    OP(m, "vocab_project_q6",
+       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
+    uint32_t blocks = (vocab_limit + 255) / 256;
+    OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
+       P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
+    OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1), 1,
+       1, 1, 256);
+    if (residual)
+      *residual = mixer.residual;
+  }
   m->ops = NULL;
   if (m->error[0])
     return -1;
