@@ -199,6 +199,8 @@ def run(a, ids, d, recorded):
         # The native loop: PLE rows, patched graph replay and argmax in C.
         restore()
         decoder = NativeDecoder(native, engine, ple)
+        # Graphs encoded at other positions are then patched for this run.
+        decoder.prewarm()
         decoder.start()
         loop_ids, logits = [first], []
         for _ in steps:

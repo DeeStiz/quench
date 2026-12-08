@@ -25,7 +25,7 @@ Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`
 4. Checks that the kernels, buffers and threadgroups still match the saved variant, and patches only the parameters that changed.
 5. Waits for the rows after encoding, then commits and reads the argmax.
 
-Each variant is encoded once. A failed row read, a failed submission or nonfinite logits end the session. After a failed read the command buffer is ended without a commit; that path has no test yet, so the decoder does not continue past it.
+Each variant is encoded once. `qd_decoder_prewarm` encodes the variants a run will use before it starts: each graph is built at positions 0 and 3, which between them cover the bank, row-count and index-update structures, and later runs only patch parameters. A shape the request's capacity cannot hold is skipped, and the loop still encodes any shape it meets that was not warmed. `tools/native_generate.py` prewarms during setup, before the request clock starts, and reports `native_prewarm` (seconds and saved variants); `--no-prewarm` restores encoding on first use as a control. A server would do this once per model load. A failed row read, a failed submission or nonfinite logits end the session. After a failed read the command buffer is ended without a commit; that path has no test yet, so the decoder does not continue past it.
 
 `qd_decoder_run` takes all of these steps in one call. `tools/native_generate.py` hands decode to it after prefill when no MTP head, boundary capture, profiling or control flag is set. It returns to the Python runner at position 1,023 and reports `native_decode_steps` and `native_host_ms_per_token`. `--python-decode` keeps the Python steps as the control. `tools/capture_decode_graph.py` passes it so captures still record decode ops, and the `quench-base` arm of `tools/bench_fixed_tokens.py` now measures the native loop. Binding adds about 3 ms to request setup. `tools/native_decode.py` binds the loop to the runner's buffers and PLE tables once per request until step 4.
 
@@ -82,6 +82,18 @@ Through `native_generate.py`, these runs matched their `--python-decode` twins i
 | Coding repeated to 1,015 IDs, depth 3, 9 tokens (last position 1,022) | 8 | Identical |
 
 With 10 tokens the same request exceeds the limit and runs entirely in Python, producing the same first 9 IDs.
+
+### Prewarming
+
+On December 8, 2026, prewarmed runs were compared with `--no-prewarm` in alternating fresh-process pairs (64 tokens, chunk 8, oMLX prefill schedule; the MTP rows use depth 2, batched verification and the 32,768-ID draft vocabulary). Rates are medians:
+
+| Workload | Prewarmed | `--no-prewarm` | Pairs won |
+| --- | --- | --- | --- |
+| Coding, MTP | 189.1 tok/s | 184.3 tok/s | 4 of 4 |
+| Reasoning, MTP | 190.3 tok/s | 183.4 tok/s | 5 of 5 |
+| Coding, plain decode | 113.0 tok/s | 111.5 tok/s | 3 of 3 |
+
+Prewarming saved 17 MTP variants in about 28 ms and 2 decode variants in 8 ms, moving that time from decoding into setup; first-ID time was unchanged. Graph preparation per token fell from 0.13–0.17 ms to about 0.015 ms. All runs emitted the expected IDs with nominal thermal state and no swap-outs. The memory-pressure guard rejected both arms of the first coding MTP pair three times each, while other applications held about 10 GB of compressed memory, so that pair is excluded. These rates are higher than the earlier tables for the same configurations from the same day, so compare only within a table.
 
 ### Batched verification
 
@@ -142,7 +154,7 @@ After a Python prefill that primes the head, it generates each configuration wit
 "$PY" tests/native_verify_test.py "$MODEL" IDS_FILE [--capacity 160]
 ```
 
-From two starting states (both recurrent banks), it verifies 2, 3 and 4 rows and keeps every prefix length from 1 to all rows. The C verify and restore graphs must match the Python submissions op for op, including scratch aliasing and the barrier plan. Executing them from the same state must reproduce every row's ID and residual, the accepted residual, the trunk state and the per-row snapshots. On December 8, 2026 all 18 cases passed at capacity 8,192 (4-row blocks crossing an index update) and at capacity 160. `tests/native_mtp_test.py --batch` then compares the whole loop with `speculative_greedy(batch_verify=True)`. The same depth and vocabulary matrix passed at capacity 8,192 (262 buffers) and 160 (229 buffers), covering blocks of 2, 3 and 4 rows with rejected and fully accepted guesses. After each block's work was merged into two submissions, both matrices, single-row and batched, passed again at capacities 8,192 and 160, as did `native_verify_test.py`. The 1,015-ID request at depth 3 also matched `--python-decode` with each verifier.
+From two starting states (both recurrent banks), it verifies 2, 3 and 4 rows and keeps every prefix length from 1 to all rows. The C verify and restore graphs must match the Python submissions op for op, including scratch aliasing and the barrier plan. Executing them from the same state must reproduce every row's ID and residual, the accepted residual, the trunk state and the per-row snapshots. On December 8, 2026 all 18 cases passed at capacity 8,192 (4-row blocks crossing an index update) and at capacity 160. `tests/native_mtp_test.py --batch` then compares the whole loop with `speculative_greedy(batch_verify=True)`. The same depth and vocabulary matrix passed at capacity 8,192 (262 buffers) and 160 (229 buffers), covering blocks of 2, 3 and 4 rows with rejected and fully accepted guesses. `native_mtp_test.py` and `native_decode_test.py` now prewarm before running the C loop, so they check graphs encoded at other positions and then patched. After each block's work was merged into two submissions, both matrices, single-row and batched, passed again at capacities 8,192 and 160, as did `native_verify_test.py`. The 1,015-ID request at depth 3 also matched `--python-decode` with each verifier.
 
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 

@@ -538,6 +538,81 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
 
 uint32_t qd_decoder_head_offset(const qd_decoder *d) { return d->head_offset; }
 
+// Encode and save the graph segments of d->ops without running them.
+static int warm(qd_decoder *d, const uint32_t *starts, uint32_t segments,
+                uint32_t count) {
+  for (uint32_t s = 0; s < segments; ++s) {
+    uint32_t begin = starts[s], end = s + 1 < segments ? starts[s + 1] : count;
+    variant *v = find_variant(d, d->ops + begin, end - begin);
+    if (!v || prepare_variant(d, v, d->ops + begin, end - begin))
+      return -1;
+  }
+  return 0;
+}
+
+uint32_t qd_decoder_variants(const qd_decoder *d) {
+  uint32_t n = 0;
+  while (n < VARIANTS && d->variants[n].saved >= 0)
+    ++n;
+  return n;
+}
+
+int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
+                       int batch) {
+  if (d->broken)
+    return fail(d, "an earlier decode step failed");
+  if (depth > MAX_DEPTH || (depth && (!vocab_limit || vocab_limit > VOCAB)))
+    return fail(d, "unsupported draft depth or vocabulary");
+  qd_model *m = d->model;
+  const uint32_t zero = 0;
+  uint32_t count, starts[SEGMENTS], segments;
+  // Graph structure depends on the bank, the row count and whether the rows
+  // complete an index block; positions only change patched parameters.
+  // Position 0 completes no block for up to three rows, position 3 does.
+  // A shape the request's capacity cannot hold fails to build and is skipped.
+  static const uint32_t positions[2] = {0, 3};
+  for (uint32_t bank = 0; bank < 2; ++bank)
+    for (uint32_t p = 0; p < 2; ++p)
+      for (uint32_t rows = 1; rows <= (depth && batch ? 4u : 1u); ++rows) {
+        int status = depth ? qd_build_verify_rows(m, positions[p], bank, rows,
+                                                  d->ops, MAX_OPS, &count)
+                           : qd_build(m, positions[p], bank, d->ops, MAX_OPS,
+                                      &count);
+        if (!status && warm(d, &zero, 1, count))
+          return -1;
+      }
+  if (!depth)
+    return 0;
+  qd_block b = {0};
+  b.vocab_limit = vocab_limit;
+  for (uint32_t bank = 0; batch && bank < 2; ++bank)
+    for (uint32_t keep = 1; keep <= depth; ++keep) {
+      b.restore_count = keep, b.restore_bank = bank;
+      if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
+          warm(d, starts, segments, count))
+        return -1;
+    }
+  b.restore_count = 0;
+  for (uint32_t p = 0; p < 2; ++p)
+    for (uint32_t rows = 1; rows <= depth; ++rows) {
+      b.fold_rows = rows, b.fold_offset = positions[p];
+      if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
+          warm(d, starts, segments, count))
+        return -1;
+    }
+  b.fold_rows = 0;
+  // Each chained draft, with or without the copy for a following draft,
+  // completing an index block or not.
+  for (uint32_t offset = 0; offset < 4; ++offset)
+    for (uint32_t n = 1; n <= depth; ++n) {
+      b.predicts = n, b.predict_offset = offset;
+      if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
+          warm(d, starts, segments, count))
+        return -1;
+    }
+  return 0;
+}
+
 // Head and rollback work owed before the next verification. The inputs it
 // reads (fold rows, the PLE convolution window) are written to the device
 // when the work is decided, while the GPU is idle.
