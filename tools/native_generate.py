@@ -73,16 +73,26 @@ def generate(a, device, resources):
                 traces[key] = device.persistent_alloc(rows * 8192 * 2)
             device.copy_bf16(merged, traces[key], rows * 8192)
 
-        hidden = engine.forward(tokens, vocab.embed(tokens), observe=record if a.boundaries else None)
+        last = step >= len(chunks) - 1
+        selected = []
+
+        def select(hidden):
+            logits = vocab.project(hidden, rows)
+            selected.append((logits, vocab.greedy(logits)))
+
+        hidden = engine.forward(tokens, vocab.embed(tokens), observe=record if a.boundaries else None,
+                                on_encoded=select if last and head is None else None)
         if head:
             residual = device.read(engine.last_residual, (rows, 8192), "uint16")
             following = a.ids[offset + 1:offset + 1 + rows]
             head.prime(residual[:len(following)], following)
             offset += rows
-        last = step >= len(chunks) - 1
         if last or a.boundaries:
-            logits = vocab.project(hidden, rows)
-            next_id = vocab.greedy(logits)
+            if selected:
+                logits, next_id = selected[0]
+            else:
+                logits = vocab.project(hidden, rows)
+                next_id = vocab.greedy(logits)
             if last:
                 generated.append(next_id)
                 last_id_at = perf_counter()

@@ -344,7 +344,12 @@ class NativeForward:
             )
         return self.boundaries[padded]
 
-    def forward(self, token_ids, embedded_streams, observe=None):
+    def forward(self, token_ids, embedded_streams, observe=None, *, on_encoded=None):
+        """Append tokens and finish GPU work before committing the new state.
+
+        on_encoded may append work that consumes the mixed output, including
+        a submission. An exception invalidates this session before state is advanced.
+        """
         rows = len(token_ids)
         padded = tiles(rows) * 32
         if self.failed:
@@ -390,6 +395,8 @@ class NativeForward:
                 if not d.direct_outputs:
                     d.copy_bf16(residual, residuals[1 - self.bank], rows * 8192)
                     d.copy_bf16(mixed, mixed_out, rows * 2048)
+            if on_encoded is not None:
+                on_encoded(mixed_out)
             d.flush()
         except BaseException:
             self.failed = True
