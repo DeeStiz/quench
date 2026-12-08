@@ -1,6 +1,6 @@
 # Runtime and model compatibility
 
-The implemented CLI validates checkpoint inventory. The Step 2 harness runs GPU stages against saved inputs with weights resident. The resident-backbone loader and native token loop are still open. [Current implementation and tests](step2-handoff.md)
+The CLI validates checkpoint inventory, and the Python-orchestrated engineering runner loads the resident backbone and generates greedy fixed-token completions with Metal. The standalone C runtime and streaming API described below remain design goals. [Current implementation and tests](current-status.md)
 
 ## Running a model
 

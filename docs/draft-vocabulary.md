@@ -17,6 +17,6 @@ In separate 256-token runs, the 32,768-token shortlist returned the same coding 
 
 A 2,050-token prompt with 64 outputs matched the full-draft result and acceptance counts at depth 2. A separate 16-output ordinary-verifier test with a one-token shortlist rejected all 27 proposed drafts and still matched the full-draft output.
 
-With the separate verifier-submission change from PR #39 also applied, a fresh three-pair comparison matched all output IDs. Coding medians were 157.88 tokens/s for Quench MTP and 154.21 for oMLX MTP; Quench won all three coding pairs. Reasoning medians were 152.61 and 160.69 respectively, with oMLX faster. These are 64-output-token workloads and the combined build includes unmerged changes from PRs #39 and #40.
+With the separate verifier-submission change from PR #39 also applied, a fresh three-pair comparison matched all output IDs. Coding medians were 157.88 tokens/s for Quench MTP and 154.21 for oMLX MTP; Quench won all three coding pairs. Reasoning medians were 152.61 and 160.69 respectively, with oMLX faster. These are 64-output-token workloads and the combined build includes changes from PRs #39 and #40, which have since been merged.
 
 A separate two-pair comparison of that combined build with 256 output tokens also matched every ID. Coding medians were 158.57 tokens/s for Quench MTP versus 180.61 for oMLX MTP; reasoning medians were 159.55 versus 178.95. The shorter coding win therefore does not extend to these longer responses.

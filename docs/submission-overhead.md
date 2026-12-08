@@ -1,5 +1,7 @@
 # Stage submission overhead
 
+> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+
 **Step 3 stays on hold.** Reusing one command allocator and command buffer removes 0.14 to 0.35 ms of wall time per stage in three of four back-to-back probes; the 32K MoE stage did not change. The alternating gate does not show it: there the native wall median still exceeds native GPU time by 0.16 to 0.70 ms, and the native median is still higher than pinned oMLX in 18 of 20 cases. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Staged projection kernel](staged-projection.md)
 
 ## Where the wall time went

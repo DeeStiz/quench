@@ -1,5 +1,7 @@
 # Dense attention on the first chunk
 
+> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+
 **Step 3 stays on hold.** A new dense attention kernel cuts the native sparse-attention stage at offset 0 from 6.8 ms to 4.0 to 4.2 ms back to back. Pinned oMLX takes 3.4 to 3.8 ms, so native is still 0.4 to 0.6 ms behind there, and the later offsets are unchanged. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Back-to-back timing](back-to-back.md)
 
 ## Scope
