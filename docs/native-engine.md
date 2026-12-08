@@ -4,7 +4,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
 2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
-3. **MTP loop (single-row verification done).** Draft and verify in C. Batched verification remains in Python.
+3. **MTP loop (done).** Draft and verify in C, with single-row or batched verification.
 4. **Prefill and request entry point.** Load the checkpoint, prefill and serve a request in C.
 
 ## Decode graph builder
@@ -54,13 +54,13 @@ On the 1,015-ID prompt with 16 tokens, the loop decoded through position 1,022 a
 
 ## MTP loop
 
-`qd_decoder_speculate` runs `native_mtp.speculative_greedy` with the single-row verifier in C, for draft depths 1 to 3 and an optional draft vocabulary limit. Each block:
+`qd_decoder_speculate` runs `native_mtp.speculative_greedy` in C, with the single-row verifier or the batched one (below), for draft depths 1 to 3 and an optional draft vocabulary limit. Each block:
 
 1. Asks the draft head for up to `depth` guesses. Each guess is one submission of 45 ops (`qd_build_head` with predict): embedding, input fusion, the head layer with fused experts, the mixer, the vocabulary projection over the draft limit and the argmax. The mixer residual feeds the next guess.
 2. Verifies the pending token and the guesses one row at a time with the decode graph (`qd_build_verify`), stopping at the first mismatch. The verify graph is the decode graph with its argmax writing `vocab.row_token.0`. A rejected guess never enters the trunk's KV, recurrent or PLE history. Each verified row's residual is copied out after its submission.
 3. Rewinds the head to one past the block's start and folds the accepted guesses with their verified residuals: 18 cache-only ops for the keys, values and index. A block without guesses folds the pending token instead.
 
-Head positions and trunk positions must stay below 1,024. `tools/native_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless batched verification, `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
+Head positions and trunk positions must stay below 1,024. `tools/native_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
 
 This port keeps the Python submission pattern: every guess and every verified row is a separate round trip. It cannot beat plain decode, and is the base for moving batched verification into C. On December 8, 2026, three alternating fresh-process rounds on the Japan prompt (`--chunk 4`, 64 tokens, oMLX prefill schedule, depth 2, full draft vocabulary, 32 of 62 guesses accepted) measured:
 
@@ -80,6 +80,21 @@ Through `native_generate.py`, these runs matched their `--python-decode` twins i
 | Coding repeated to 1,015 IDs, depth 3, 9 tokens (last position 1,022) | 8 | Identical |
 
 With 10 tokens the same request exceeds the limit and runs entirely in Python, producing the same first 9 IDs.
+
+### Batched verification
+
+With `--experimental-batch-verify`, step 2 of each block becomes one submission. `qd_build_verify_rows` builds the trunk graph for the pending token and all guesses (2 to 4 rows; 1,292–1,315 ops). It follows `NativeTarget.verify`: per-row affine kernels (`affine_vector_three`/`_four` or `affine_vector` over rows), fused experts for every row, the checkpointing convolution and scan kernels that keep each row's recurrent state, a copy of each row's PLE convolution input, and one argmax per row into `vocab.row_token.<r>`. Before a block with guesses the loop copies the PLE convolution window (147 KB) to the host. On a rejected guess, `qd_build_restore` (62 ops) keeps the accepted prefix: it restores that window, replays the kept rows into it, and selects the kept row's recurrent state and residual. The bank flips once per block, and the PLE history is recomputed from the kept tokens. The stats report `experimental_batch` and one target call per block, as in Python.
+
+The per-row snapshots take about 258 MB. `NativeModel(batch=True)` creates them only for this mode and shares the handles with the Python runner.
+
+On December 8, 2026, five alternating fresh-process pairs per prompt used the coding and reasoning prompts from the MTP measurements, at depth 2 with batched verification, a 32,768-ID draft vocabulary, 64 tokens, chunk 8 and the oMLX prefill schedule. Rates are medians:
+
+| Prompt | C loop | Python loop (`--python-decode`) | Pairs won | Accepted |
+| --- | --- | --- | --- | --- |
+| Coding | 178.4 tok/s | 154.3 tok/s | 5 of 5 | 39 of 48 |
+| Reasoning | 176.4 tok/s | 153.6 tok/s | 5 of 5 | 39 of 46 |
+
+All 20 runs emitted the expected IDs, with nominal thermal state and no swap-outs. Median GPU time per output token was about 5.0 ms on both paths; process CPU per output token fell from about 2.2 ms to 1.2–1.4 ms. These runs did not include oMLX, so they make no comparison with it. Through `native_generate.py`, the 1,015-ID request at depth 3 with batched verification matched its `--python-decode` twin in IDs and stats.
 
 ## Checks
 
@@ -119,9 +134,19 @@ Each run covered both recurrent banks. The same check with the coding prompt end
 
 After a Python prefill that primes the head, it generates each configuration with `speculative_greedy` and again with the C loop from the same restored state. The IDs, every draft guess, the stats, all trunk and head state buffers and the head offset must be identical. On December 8, 2026 it passed for depths 1 to 3 with the full vocabulary and a 32,768-ID draft limit, 48 tokens from the 32-ID coding prompt at capacity 8,192. The head crossed index blocks from offset 31 to 78; 200 state buffers were compared. At capacity 160, without a block index (as `native_generate.py` sizes short requests), the same matrix compared 167 buffers and passed. The runs covered blocks with no, some and all guesses accepted, and a final block without guesses. The test compares execution, not each head submission's ops; the verify graph differs from the decode graph that `native_decode_test.py` checks op by op only in its argmax output.
 
+`tests/native_verify_test.py` checks the batched graphs directly:
+
+```sh
+"$PY" tests/native_verify_test.py "$MODEL" IDS_FILE [--capacity 160]
+```
+
+From two starting states (both recurrent banks), it verifies 2, 3 and 4 rows and keeps every prefix length from 1 to all rows. The C verify and restore graphs must match the Python submissions op for op, including scratch aliasing and the barrier plan. Executing them from the same state must reproduce every row's ID and residual, the accepted residual, the trunk state and the per-row snapshots. On December 8, 2026 all 18 cases passed at capacity 8,192 (4-row blocks crossing an index update) and at capacity 160. `tests/native_mtp_test.py --batch` then compares the whole loop with `speculative_greedy(batch_verify=True)`. The same depth and vocabulary matrix passed at capacity 8,192 (262 buffers) and 160 (229 buffers), covering blocks of 2, 3 and 4 rows with rejected and fully accepted guesses.
+
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 
 ## Owed by step 4
 
 - Python's binding checks that byte-aligned weights reach only kernel slots with byte readers (`ForwardDevice._byte_reader_slots`). The C builder relies on that check until it binds the checkpoint itself.
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
+- After a batched block that rolled back, Python's `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
+- The loop keeps Python's submission pattern: a draft, verify, restore and fold are separate round trips. Merging them is the next speed step.
