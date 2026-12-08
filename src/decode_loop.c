@@ -40,7 +40,7 @@ int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
 
 enum {
   MAX_OPS = 2048,
-  VARIANTS = 128,
+  VARIANTS = 256, // decode, MTP and prefill chunk shapes
   SEGMENTS = 5, // rollback, fold and up to three drafts
   MAX_DEPTH = 3, // head folds hold at most this many rows
   HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
@@ -69,10 +69,10 @@ struct qd_decoder {
   uint64_t starts[MAX_SHARDS][3], stops[MAX_SHARDS];
   uint32_t strides[MAX_SHARDS][3];
   int ple_ready;
-  // This step's row reads.
-  int32_t piece_fds[4 * 3 * HEADS];
-  uint64_t piece_offsets[4 * 3 * HEADS], piece_targets[4 * 3 * HEADS];
-  uint32_t piece_sizes[4 * 3 * HEADS], pieces;
+  // This step's row reads, for up to eight rows.
+  int32_t piece_fds[8 * 3 * HEADS];
+  uint64_t piece_offsets[8 * 3 * HEADS], piece_targets[8 * 3 * HEADS];
+  uint32_t piece_sizes[8 * 3 * HEADS], pieces;
   dispatch_group_t group;
   int reading;
   volatile int read_status;
@@ -121,7 +121,9 @@ qd_decoder *qd_decoder_new(qd_model *m) {
   if (!d->ops || !d->group || qd_binding(m, "io.ids", &d->ids) ||
       qd_binding(m, "io.positions", &d->positions) ||
       qd_binding(m, "vocab.token", &d->token) ||
-      qd_binding(m, "ple.packed", &d->packed)) {
+      qd_binding(m, "ple.packed", &d->packed) ||
+      qd_binding(m, "io.residual.0", &d->residual[0]) ||
+      qd_binding(m, "io.residual.1", &d->residual[1])) {
     qd_decoder_free(d);
     return NULL;
   }
@@ -544,9 +546,7 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   if (qd_binding(m, "mtp.ids", &d->head_ids) ||
       qd_binding(m, "mtp.hidden", &d->head_hidden) ||
       qd_binding(m, "mtp.positions", &d->head_positions) ||
-      qd_binding(m, "vocab.row_token.0", &d->row_token) ||
-      qd_binding(m, "io.residual.0", &d->residual[0]) ||
-      qd_binding(m, "io.residual.1", &d->residual[1]))
+      qd_binding(m, "vocab.row_token.0", &d->row_token))
     return fail(d, qd_error(m));
   if (batch) {
     char name[32];
@@ -579,6 +579,109 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
 }
 
 uint32_t qd_decoder_head_offset(const qd_decoder *d) { return d->head_offset; }
+
+// NativeMTP.prime: fold rows confirmed prompt pairs (the trunk residual of
+// each chunk row and the prompt ID after it) into the head's cache.
+static int prime_head(qd_decoder *d, const uint16_t *hidden,
+                      const uint32_t *tokens, uint32_t rows) {
+  double t0 = now();
+  uint32_t count;
+  if (qd_build_head(d->model, d->head_offset, rows, 0, d->vocab_limit, d->ops,
+                    MAX_OPS, &count, NULL))
+    return fail(d, qd_error(d->model));
+  uint32_t *ids = stage_data(d->head_ids);
+  int32_t *positions = stage_data(d->head_positions);
+  uint16_t *x = stage_data(d->head_hidden);
+  if (!ids || !positions || !x)
+    return fail(d, "unmapped head input buffer");
+  for (uint32_t i = 0; i < rows; ++i) {
+    ids[i] = tokens[i];
+    positions[i] = (int32_t)(d->head_offset + i);
+  }
+  memcpy(x, hidden, (size_t)rows * 8192 * 2);
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  if (submit(d, count, NULL, t1))
+    return -1;
+  d->head_offset += rows;
+  return 0;
+}
+
+int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
+                       const uint32_t *chunks, uint32_t chunk_count,
+                       uint32_t *next, uint16_t *hidden, double *seconds) {
+  d->error[0] = 0;
+  if (d->broken)
+    return fail(d, "an earlier decode step failed");
+  if (!d->ple_ready)
+    return fail(d, "PLE tables are not set");
+  uint32_t total = 0;
+  for (uint32_t c = 0; c < chunk_count; ++c) {
+    if (!chunks[c] || chunks[c] > 8)
+      return fail(d, "prefill chunks take one to eight rows");
+    total += chunks[c];
+  }
+  if (!count || total != count)
+    return fail(d, "the chunks do not cover the prompt");
+  for (uint32_t i = 0; i < count; ++i)
+    if (ids[i] >= VOCAB)
+      return fail(d, "token outside the vocabulary");
+  uint32_t done = 0, rows = 0;
+  for (uint32_t c = 0; c < chunk_count; ++c, done += rows) {
+    rows = chunks[c];
+    const uint32_t *tokens = ids + done;
+    int last = c + 1 == chunk_count;
+    double t0 = now();
+    if (ple_plan(d, tokens, rows) || ple_start(d))
+      return -1;
+    uint32_t n;
+    int status = qd_build_prefill(d->model, d->position, d->bank, rows, last,
+                                  d->ops, MAX_OPS, &n);
+    uint32_t *in = stage_data(d->ids);
+    int32_t *positions = stage_data(d->positions);
+    if (status || !in || !positions) {
+      fail(d, status ? qd_error(d->model) : "unmapped input buffer");
+      ple_finish(d);
+      return -1;
+    }
+    for (uint32_t r = 0; r < rows; ++r) {
+      in[r] = tokens[r];
+      positions[r] = (int32_t)(d->position + r);
+    }
+    double t1 = now();
+    d->phases[0] += t1 - t0;
+    status = submit(d, n, ple_finish, t1);
+    if (status) {
+      if (status == -1)
+        ple_finish(d);
+      return -1;
+    }
+    advance_history(d, d->history, tokens, rows);
+    d->position += rows;
+    d->bank = 1 - d->bank;
+    const uint16_t *residual = stage_data(d->residual[d->bank]);
+    if (!residual) {
+      d->broken = 1;
+      return fail(d, "unmapped residual buffer");
+    }
+    // The head learns each row's residual with the prompt ID that follows.
+    uint32_t following = count - done - 1 < rows ? count - done - 1 : rows;
+    if (d->mtp && following && prime_head(d, residual, tokens + 1, following))
+      return -1;
+    if (last) {
+      *next = *(const uint32_t *)stage_data(d->token);
+      if (*next >= VOCAB) {
+        d->broken = 1;
+        return fail(d, "nonfinite vocabulary logits");
+      }
+      if (hidden)
+        memcpy(hidden, residual + (size_t)(rows - 1) * 8192, 8192 * 2);
+    }
+    if (seconds)
+      seconds[c] = now() - t0;
+  }
+  return 0;
+}
 
 void qd_decoder_overlap(qd_decoder *d, int on) { d->no_overlap = !on; }
 uint32_t qd_decoder_overlapped(const qd_decoder *d) { return d->overlapped; }

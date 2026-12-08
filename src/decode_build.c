@@ -1061,7 +1061,8 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t hidden) {
 static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
                           int predict, uint32_t vocab_limit, uint32_t ids,
                           uint32_t hidden, uint32_t pos, uint32_t token_out) {
-  if (!rows || rows > (predict ? 1u : 3u) || !vocab_limit || vocab_limit > VOCAB) {
+  // A fold takes up to eight rows (NativeMTP.prime with a prefill chunk).
+  if (!rows || rows > (predict ? 1u : 8u) || !vocab_limit || vocab_limit > VOCAB) {
     fail(m, "unsupported draft head rows or vocabulary");
     return 0;
   }
