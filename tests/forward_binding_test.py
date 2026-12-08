@@ -12,6 +12,23 @@ from native_forward import ForwardDevice
 
 
 class BindingTest(unittest.TestCase):
+    def test_saved_operation_reuses_bindings_and_keeps_parameters_distinct(self):
+        d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+        self.addCleanup(d.close)
+        d.cache_operations = True
+        source = d.upload(np.array([1, 2, 3, 4], dtype=np.uint16))
+        target = d.alloc(8)
+        d.op("forward_copy_bf16", [source, target], [4], (1, 1, 1), 128)
+        d.flush()
+        d.view(source, (4,), np.uint16)[:] = [5, 6, 7, 8]
+        d.op("forward_copy_bf16", [source, target], [4], (1, 1, 1), 128)
+        self.assertEqual(len(d.saved_operations), 1)
+        d.flush()
+        np.testing.assert_array_equal(d.read(target, (4,), np.uint16), [5, 6, 7, 8])
+        d.op("forward_copy_bf16", [source, target], [2], (1, 1, 1), 128)
+        self.assertEqual(len(d.saved_operations), 2)
+        d.flush()
+
     def test_unaligned_uint32_and_bf16_in_affine_projection(self):
         d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
         self.addCleanup(d.close)
