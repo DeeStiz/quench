@@ -92,6 +92,44 @@ class StageTest(unittest.TestCase):
                 reference = np.asarray(expected.view(mx.uint16))
                 np.testing.assert_array_equal(d.read(output, q.shape, np.uint16), reference)
 
+    def test_short_attention_scores_follow_mlx_summation_order(self):
+        import mlx.core as mx
+
+        # Each key cancels large values at its own dimensions among ones (or
+        # small values), so a score depends on which partial sums absorb them.
+        # MLX's wide GEMV uses 32 lanes, or 16 from six rows above 64 keys.
+        d = self.d
+        rng = np.random.default_rng(7)
+        bits = lambda a: (np.asarray(a, np.float32).view(np.uint32) >> 16).astype(np.uint16)
+        cases = [(style, rows, past) for style in ("ones", "mixed")
+                 for rows, past in ((5, 100), (8, 40), (6, 59), (6, 100), (8, 119))]
+        for style, rows, past in cases:
+            with self.subTest(style=style, rows=rows, past=past):
+                total = rows + past
+                q = bits(np.full((rows, 16, 256), 16.0))
+                small = [1] if style == "ones" else [0.25, 0.5, 0.75, 1]
+                large = (2.0**24,) if style == "ones" else (2.0**24, 2.0**23)
+                k = rng.choice(np.float32(small), (2, total, 256))
+                for kv in range(2):
+                    for pos in range(total):
+                        for big in large:
+                            a, b = rng.choice(256, 2, replace=False)
+                            k[kv, pos, a], k[kv, pos, b] = big, -big
+                k = bits(k)
+                probabilities = d.alloc(rows * 16 * 128 * 2)
+                d.op("attention_bf16_probs", [d.upload(q), d.upload(k), probabilities],
+                     [past, total], (16, rows, 1), 32)
+                d.run()
+                query = mx.array(q).view(mx.bfloat16).transpose(1, 0, 2).reshape(1, 2, 8, rows, 256)
+                keys = mx.array(k).view(mx.bfloat16)[None, :, None]
+                scores = (mx.array(0.0625, dtype=mx.bfloat16) * query) @ keys.swapaxes(-1, -2)
+                causal = mx.arange(past, total)[:, None] >= mx.arange(total)[None]
+                scores = mx.where(causal, scores, mx.array(np.finfo(np.float32).min).astype(mx.bfloat16))
+                expected = mx.softmax(scores, axis=-1, precise=True).reshape(16, rows, total)
+                expected = np.asarray(expected.transpose(1, 0, 2).view(mx.uint16))
+                actual = d.read(probabilities, (rows, 16, 128), np.uint16)[..., :total]
+                np.testing.assert_array_equal(actual, expected)
+
     def test_recurrent_checkpoints_match_each_single_row_state(self):
         d = self.d
         rng = np.random.default_rng(38492)
