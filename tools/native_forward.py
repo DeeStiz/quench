@@ -275,7 +275,7 @@ class ForwardDevice(Device):
             else:
                 elapsed = super().run()
             self.gpu_seconds += self.api.stage_gpu_seconds()
-            if self.profile is not None:
+            if getattr(self, "profile", None) is not None:
                 self._record_profile()
             return elapsed
         finally:
@@ -283,7 +283,7 @@ class ForwardDevice(Device):
             self.graph.clear()
             self.cpu_cursor.clear()
 
-    def enable_profile(self, mode="precise"):
+    def enable_profile(self, mode="precise", only=None, skip=None):
         api = self.api
         api.stage_profile_dispatches.argtypes = [ct.c_uint32]
         api.stage_stamp_op.argtypes = [ct.c_uint32]
@@ -295,6 +295,13 @@ class ForwardDevice(Device):
         api.stage_op_kernel.restype = ct.c_char_p
         api.stage_phase_seconds.argtypes = [ct.c_uint32]
         api.stage_phase_seconds.restype = ct.c_double
+        api.stage_profile_filter.argtypes = [ct.c_char_p]
+        api.stage_profile_filter.restype = None
+        api.stage_profile_filter(only.encode() if only else None)
+        api.stage_profile_skip.argtypes = [ct.c_char_p]
+        api.stage_profile_skip.restype = None
+        api.stage_profile_skip(skip.encode() if skip else None)
+        self.profile_only = tuple(only.split(",")) if only else None
         if api.stage_profile_dispatches({"host": 0, "precise": 1, "relaxed": 2}[mode]):
             raise RuntimeError("GPU timestamp heap unavailable")
         self.reset_profile()
@@ -314,12 +321,17 @@ class ForwardDevice(Device):
             return
         names = [api.stage_op_kernel(i).decode() for i in range(api.stage_stamp_op(n - 1))]
         prof["ops"] += len(names)
-        prof["intervals"] += n - 1
-        prof["stamped_s"] += api.stage_stamp_seconds(n - 1)
         groups = prof["groups"]
         for k in range(n - 1):
+            first = names[api.stage_stamp_op(k)]
+            # With a filter, a stamp may close a selected interval and open
+            # an unselected stretch; only selected intervals are measured.
+            if self.profile_only and not first.startswith(self.profile_only):
+                continue
             label = "+".join(names[api.stage_stamp_op(k):api.stage_stamp_op(k + 1)])
             dt = api.stage_stamp_seconds(k + 1) - api.stage_stamp_seconds(k)
+            prof["intervals"] += 1
+            prof["stamped_s"] += dt
             entry = groups.setdefault(label, [0.0, 0])
             entry[0] += dt
             entry[1] += 1

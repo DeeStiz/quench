@@ -293,6 +293,29 @@ int stage_profile_dispatches(uint32_t mode) {
   stampFrequency = (double)[gpu queryTimestampFrequency];
   return stampFrequency > 0 ? 0 : -1;
 }
+// Comma-separated kernel-name prefixes. When set, only intervals whose first
+// op matches are bracketed, which keeps the timestamp perturbation small.
+static NSArray<NSString *> *stampPrefixes;
+void stage_profile_filter(const char *csv) {
+  stampPrefixes = csv && *csv ? [@(csv) componentsSeparatedByString:@","] : nil;
+}
+static BOOL stamp_selected(StageOp *op) {
+  if (!stampPrefixes) return YES;
+  for (NSString *prefix in stampPrefixes)
+    if ([op.kernel hasPrefix:prefix]) return YES;
+  return NO;
+}
+// Timing probe only: ops whose kernel starts with one of these prefixes are
+// not encoded, so results are garbage. The removal delta bounds a group's cost.
+static NSArray<NSString *> *skipPrefixes;
+void stage_profile_skip(const char *csv) {
+  skipPrefixes = csv && *csv ? [@(csv) componentsSeparatedByString:@","] : nil;
+}
+static BOOL skipped(StageOp *op) {
+  for (NSString *prefix in skipPrefixes)
+    if ([op.kernel hasPrefix:prefix]) return YES;
+  return NO;
+}
 uint32_t stage_stamp_count(void) { return stampCount; }
 uint32_t stage_stamp_op(uint32_t k) { return k < stampCount ? stampOps[k] : UINT32_MAX; }
 double stage_stamp_seconds(uint32_t k) { return k < stampCount ? stampSeconds[k] : -1; }
@@ -324,19 +347,30 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
     }
     double created = uptime();
     BOOL first = YES;
+    BOOL selected = NO;
+    BOOL pending = NO;
     uint32_t nstamps = 0;
     for (uint32_t i = begin; i < end; ++i) {
       StageOp *op = ops[i];
-      BOOL fence = !first && (!barrier || barrier[i - begin]);
+      if (skipPrefixes && skipped(op)) {
+        pending = pending || (!first && (!barrier || barrier[i - begin]));
+        continue;
+      }
+      BOOL fence = !first && (pending || !barrier || barrier[i - begin]);
+      pending = NO;
       if (fence)
         [enc barrierAfterEncoderStages:MTLStageDispatch
                    beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:MTL4VisibilityOptionDevice];
-      if (stamps && (first || fence) && nstamps + 1 < STAMP_CAPACITY) {
-        stampOps[nstamps] = i;
-        [enc writeTimestampWithGranularity:stampGranularity
-                                  intoHeap:stamps
-                                   atIndex:nstamps++];
+      if (stamps && (first || fence)) {
+        BOOL next = stamp_selected(op);
+        if ((selected || next) && nstamps + 1 < STAMP_CAPACITY) {
+          stampOps[nstamps] = i;
+          [enc writeTimestampWithGranularity:stampGranularity
+                                    intoHeap:stamps
+                                     atIndex:nstamps++];
+        }
+        selected = next;
       }
       first = NO;
       [enc setComputePipelineState:op.pipeline];
@@ -344,7 +378,7 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
       [enc dispatchThreadgroups:op.groups
           threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
     }
-    if (stamps && nstamps) {
+    if (stamps && selected) {
       [enc barrierAfterEncoderStages:MTLStageDispatch
                  beforeEncoderStages:MTLStageDispatch
                    visibilityOptions:MTL4VisibilityOptionDevice];

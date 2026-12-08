@@ -179,6 +179,8 @@ def main():
     p.add_argument("--boundaries", type=Path, help="write all layer residuals for parity checks")
     p.add_argument("--profile-dispatches", choices=("host", "precise", "relaxed"),
                    help="record host phases, plus GPU timestamps per barrier interval unless 'host' (slows the run)")
+    p.add_argument("--profile-skip", help="timing probe: do not encode kernels with these comma-separated prefixes (garbage output)")
+    p.add_argument("--profile-only", help="comma-separated kernel-name prefixes; time only intervals starting with them")
     a = p.parse_args()
     if a.experimental_batch_verify and not a.mtp:
         p.error("experimental batch verification requires --mtp")
@@ -194,7 +196,7 @@ def main():
         p.error("token ID outside the vocabulary")
     device = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
     if a.profile_dispatches:
-        device.enable_profile(a.profile_dispatches)
+        device.enable_profile(a.profile_dispatches, a.profile_only, a.profile_skip)
     try:
         thermal = [device.api.stage_thermal()]
         with ExitStack() as resources, MemoryProbe(device.api.stage_footprint) as mem:

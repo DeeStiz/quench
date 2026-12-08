@@ -1,27 +1,34 @@
 # Where a decode token's time goes
 
-Measured December 8, 2026 on the M5 Max at `02d284b`, with the local model service stopped. The prompt was “ the capital of Japan” (`--ids 279 6511 314 6124 --chunk 4 --omlx-prefill-schedule`) and 32 greedy outputs. All profiled and unprofiled runs emitted the same 32 IDs.
+Measured December 8, 2026 on the M5 Max with the local model service stopped. Kernel and runner code matched `02d284b`; the profiling options below were added afterward. The prompt was “ the capital of Japan” (`--ids 279 6511 314 6124 --chunk 4 --omlx-prefill-schedule`) with 32 greedy outputs. Every profiled, skipped-free and MTP run emitted the same 32 IDs.
 
 ## Run
 
 ```sh
 "$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 32 \
-  --omlx-prefill-schedule --profile-dispatches host      # host phases only, no GPU perturbation
-"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 32 \
-  --omlx-prefill-schedule --profile-dispatches precise   # plus a GPU timestamp per barrier interval
+  --omlx-prefill-schedule --profile-dispatches host
 ```
 
-`dispatch_profile` in the JSON reports per-token host phases for each submission, plus GPU time per barrier interval grouped by the kernels in that interval. Precise timestamps raise decode GPU time from 9.0 to 12.9 ms per token. The cost is roughly 3–4 µs per interval, so short intervals are overstated. Use the precise table to rank kernels, not as absolute times. Relaxed timestamps were batched by the driver and gave no per-interval data. A Metal 4 timestamp heap holds at most 4,096 entries on this GPU, and a decode token uses 925.
+`--profile-dispatches host` adds `dispatch_profile` to the JSON with per-token host phases for each submission. It does not change GPU time.
 
-## Warm and idle machine states
+Two diagnostic modes measure GPU time:
+
+- `precise` writes a Metal 4 GPU timestamp at every barrier interval, and `--profile-only PREFIXES` limits them to intervals whose first kernel matches. Each bracketed interval forces a drain of roughly 3–10 µs. Full stamping raises decode GPU time from 9.0 to 12.9 ms per token, so these numbers overstate short kernels. Relaxed timestamps were batched by the driver and returned no per-interval data. A timestamp heap holds at most 4,096 entries on this GPU, and a decode token has 924 intervals.
+- `--profile-skip PREFIXES` leaves matching kernels unencoded. The output is garbage, so use it only for timing. The drop in GPU time bounds what removing or fully hiding that group could save.
+
+## Decode in different machine states
 
 | State | Decode (tokens/s) | Wall per token | GPU per token | PLE row gather per token |
 | --- | ---: | ---: | ---: | ---: |
-| Back-to-back runs | 97–98 | 9.8–10.2 ms | 9.0 ms | 0.05 ms |
-| After 60 s idle, same prompt | 68–71 | 13.8–14.4 ms | 9.0 ms | 3.5 ms |
-| First run of unseen prompt IDs | 65–73 | 13.7–15.1 ms | 9.2 ms | (cold rows) |
+| Rows and weights in the file cache | 93–99 | 9.8–10.6 ms | 9.0 ms | 0.05 ms |
+| PLE and backbone pages evicted | 63–71 | 13.8–14.4 ms | 9.0 ms | 3.5–4.8 ms |
+| First run of unseen prompt IDs | 65–73 | 13.7–15.1 ms | 9.2 ms | cold rows |
 
-The README's 66 tokens/s matches the idle state. GPU time is the same in every state. The difference is the 48 serial `pread` calls per token for PLE rows: 16 n-gram rows, each split across three tensors. Their pages had left the file cache 60 s after the previous run. The table is 11.9 GiB of randomly addressed 80-byte rows, so new text reads mostly cold rows.
+GPU execution time was the same in every state.
+
+On the slow runs, only 34–44 of the 1,680 PLE pages that the gather was about to read were resident. In a back-to-back run, 1,641–1,680 were. Four runs after a 60 s pause found the pages evicted. Two later repeats of the same sequence did not, and neither did a separate process that read rows, exited and checked again after 75 s. The cause of the earlier eviction was other activity on the machine, which was not isolated.
+
+The table is 11.9 GiB of randomly addressed 80-byte rows. Each token reads 16 rows, each split across three tensors, so the current Python reader issues 48 serial `pread` calls. New text mostly reads rows that are not cached.
 
 Cold-row probe on 16 random rows (48 reads) per token:
 
@@ -32,47 +39,68 @@ Cold-row probe on 16 random rows (48 reads) per token:
 | C, serial | 3.46 ms | 3.76 ms | 0.016 ms |
 | C, `dispatch_apply` | 0.40 ms | 0.85 ms | 0.064 ms |
 
-## Host phases per token, back to back
+PLE enters at layer index 1. Only the embedding and layer 0, about 0.2 ms of GPU work, precede it, so overlapping the read with the GPU would hide little of a cold gather.
 
-| Phase | Back to back | After idle |
+## Host phases per token
+
+| Phase | Cached rows | PLE rows cold |
 | --- | ---: | ---: |
 | Encode 1,288 ops | 0.22–0.26 ms | 0.22–0.25 ms |
 | Commit returns to GPU start | 0.11–0.13 ms | 0.54–0.62 ms |
 | GPU end to waiting thread wakes | 0.08–0.10 ms | 0.08–0.09 ms |
 
-Each decode token is one submission of 1,288 dispatches in 924 barrier intervals. Wall time minus GPU time, back to back, is about 0.9 ms per token.
+The longer commit-to-start time comes with the 3.5 ms gather that precedes every commit in those runs. Each decode token is one submission of 1,288 dispatches in 924 barrier intervals. With cached rows, wall time minus GPU time is about 0.9 ms per token.
 
 ## GPU time by kernel group
 
-Precise timestamps, per token, largest first (including the timestamp overhead):
+Each row skips one kernel group, compared with 9.06–9.10 ms per token across three interleaved baselines:
 
-| ms | Intervals | Kernels in the interval |
-| ---: | ---: | --- |
-| 2.44 | 40 | `hc_window_inject` + 4 × `affine_vector` (input projections) |
-| 1.52 | 40 | `moe_one_down` + `affine_vector` |
-| 1.34 | 40 | `moe_one_glu` |
-| 0.94 | 40 | `affine_vector` (output projection) |
-| 0.85 | 80 | `hc_window_mix` + `hc_window_linear8` |
-| 0.74 | 1 | `vocab_project_q6` |
-| 0.60 | 40 | `route_rows` |
-| 0.60 | 81 | `hc_window_down8_grouped` |
-| 0.58 | 81 | `hc_window_up8` |
-| 0.54 | 40 | `hc_window_inject` + `moe_router_vector` |
-| 0.45 | 30 | `delta_scan` |
-| 0.36 each | 30 | `delta_qk` + `delta_gates`, `causal_conv`, `delta_norm_gate` |
-| 0.35 | 10 | `attention_dense_vector` |
-| 0.22 | 79 | `residual_write` |
+| Skipped kernels | Intervals per token | GPU ms per token | Saved |
+| --- | ---: | ---: | ---: |
+| `affine_vector` (attention, DeltaNet and shared-expert projections) | many | 5.66 | 3.42 |
+| All hyper-connection glue except `hc_window_inject`, plus `residual_write` | ~560 | 6.96 | 2.12 |
+| `vocab_project_q6` | 1 | 8.34 | 0.74 |
+| `moe_one_glu` | 40 | 8.36 | 0.72 |
+| `hc_window_linear8` | 80 | 8.56 | 0.52 |
+| `hc_window_down8_grouped` | 81 | 8.57 | 0.52 |
+| `hc_window_up8` | 81 | 8.60 | 0.48 |
+| `delta_scan` | 30 | 8.91 | 0.17 |
+| `moe_one_down` | 40 | 8.95 | 0.14 |
+| Each of `delta_qk`, `delta_gates`, `causal_conv`, `delta_norm_gate`, attention kernels, `hc_window_low`, `hc_window_norm`, `residual_write`, `moe_router_vector` | 10–80 each | 8.97–9.19 | ≤ 0.10 |
 
-One token reads about 60 MiB of weights per layer: 13.5 MiB of routed experts, 3.1 MiB of shared expert, 25.5 MiB of input projections, 8.5 MiB of output projection, 8.5 MiB of hyper-connection mixes and 1 MiB of router. With the 0.41 GB q6 vocabulary that is about 2.8 GB per token. `vocab_project_q6` streams at about 560 GB/s. At that rate the whole token would take about 5.0 ms against 9.0 ms measured. The large projection intervals reach roughly 300–440 GB/s. About 2–2.5 ms goes to short serial steps: routing, hyper-connection glue, the DeltaNet scan chain and residual writes.
+Removing a group also removes its barrier intervals, so a step's fixed dispatch and barrier cost is only about 1–2 µs. Short serial steps are not where the time goes. The large savings come from kernels that stream weights.
+
+One token reads about 60 MiB of weights per layer:
+
+| Weights | Per layer |
+| --- | ---: |
+| Routed experts | 13.5 MiB |
+| Shared expert | 3.1 MiB |
+| Input projections | 25.5 MiB |
+| Output projection | 8.5 MiB |
+| Hyper-connection mixes | 8.5 MiB |
+| Router | 1 MiB |
+
+With the 0.41 GB q6 vocabulary, that is about 2.8 GB per token. `vocab_project_q6` streams at about 560 GB/s. At that rate the whole token would take about 5.0 ms, against 9.0 ms measured.
 
 ## Multi-token prediction
 
-Depth-3 MTP decoded at 77–80 tokens/s against 96–98 for base on the same prompt, with identical outputs. The single-row verifier made 31 target calls for 31 tokens. It accepted 16 of 43 proposals.
+Medians of three runs, 31 post-first-ID tokens:
+
+| Mode | Decode (tokens/s) | GPU (ms) | Accepted / proposed | Target calls |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 97.9 | 281 | — | 31 |
+| Depth 3, single-row verifier | 77–80 | 327 | 16 / 43 | 31 |
+| Depth 2, `--experimental-batch-verify` | 106.4 | 223 | 16 / 29 | 15 |
+| Depth 2, batch verify + `--experimental-draft-vocab 32768` | 104.9 | 220 | 15 / 31 | 16 |
+| Depth 3, batch verify | 86.1 | 277 | 16 / 43 | 15 |
+
+The first run of each batched configuration was slower, at 73–93 tokens/s.
 
 ## What this implies
 
-1. PLE rows: gather in C with concurrent reads and overlap them with embedding and layers 0–1, because PLE first enters at layer 2. This recovers up to 3.5 ms per token whenever rows are cold, which covers most new text.
-2. One-row matvec efficiency: bring the projection and expert kernels closer to the vocabulary kernel's bandwidth. This is worth about 1.5 ms of the 9.0 ms.
-3. Serial chain: fusing routing, hyper-connection glue and DeltaNet steps targets the remaining 2–2.5 ms.
-4. Host submission: encode plus commit-to-start is about 0.35 ms back to back and up to 0.85 ms after idle.
-5. MTP needs a verifier that checks several drafted tokens per target call before it can pay off.
+1. **Read PLE rows concurrently.** Move the gather to C with concurrent reads. This recovers about 3 ms per token whenever rows are cold, which covers most new text.
+2. **Speed up the weight-streaming kernels.** `affine_vector` and the hyper-connection `up8`, `down8` and `linear8` kernels account for about 5.5 ms between them. Bringing them nearer the vocabulary kernel's bandwidth is the largest GPU lever.
+3. **Deprioritize fusion that only cuts dispatches.** Removing the short DeltaNet, norm and residual steps would save little GPU time on its own.
+4. **Host submission is a small lever.** Encode plus commit-to-start is about 0.35 ms per token with cached rows.
+5. **Use depth 2 with the batched verifier for MTP.** It is the only depth here that beat base decode.
