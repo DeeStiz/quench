@@ -76,6 +76,7 @@ struct qd_decoder {
   int mtp;
   uint32_t depth, vocab_limit, head_offset;
   uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
+  uint16_t verified_hidden[MAX_DEPTH + 1][8192], draft_hidden[2][8192];
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
@@ -496,7 +497,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
   if (!d->mtp)
     return fail(d, "MTP is not configured");
-  static uint16_t verified_hidden[MAX_DEPTH + 1][8192], draft_hidden[2][8192];
+  uint16_t (*verified_hidden)[8192] = d->verified_hidden;
+  uint16_t (*draft_hidden)[8192] = d->draft_hidden;
   uint16_t hidden[8192];
   memcpy(hidden, first_hidden, sizeof hidden);
   uint32_t n = 0, drafted = 0;

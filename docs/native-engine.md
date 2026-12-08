@@ -70,7 +70,16 @@ This port keeps the Python submission pattern: every guess and every verified ro
 | Python MTP loop (`--python-decode`) | 89.6–90.3 tok/s |
 | Plain C decode | 110.9–111.3 tok/s |
 
-All nine runs emitted the same IDs, with nominal thermal state and no swap-outs.
+All nine runs emitted the same IDs, with nominal thermal state and no swap-outs. Only this configuration was timed. The `quench-mtp` arm of `tools/bench_fixed_tokens.py` (depth 3 by default) now measures the C loop.
+
+Through `native_generate.py`, these runs matched their `--python-decode` twins in IDs and `mtp` stats:
+
+| Request | Native steps | Result |
+| --- | --- | --- |
+| Japan, depth 3, 32,768-ID draft vocabulary, 64 tokens | 63 | Identical |
+| Coding repeated to 1,015 IDs, depth 3, 9 tokens (last position 1,022) | 8 | Identical |
+
+With 10 tokens the same request exceeds the limit and runs entirely in Python, producing the same first 9 IDs.
 
 ## Checks
 
@@ -108,7 +117,7 @@ Each run covered both recurrent banks. The same check with the coding prompt end
 "$PY" tests/native_mtp_test.py "$MODEL" IDS_FILE --tokens 48 [--depths 1 2 3] [--limits 0 32768]
 ```
 
-After a Python prefill that primes the head, it generates each configuration with `speculative_greedy` and again with the C loop from the same restored state. The IDs, every draft guess, the stats, all trunk and head state buffers and the head offset must be identical. On December 8, 2026 it passed for depths 1 to 3 with the full vocabulary and a 32,768-ID draft limit, 48 tokens from the 32-ID coding prompt at capacity 8,192. The head crossed index blocks from offset 31 to 78; 200 state buffers were compared. The runs covered blocks with no, some and all guesses accepted, and a final block without guesses. The test compares execution, not each head submission's ops; the verify graph differs from the decode graph that `native_decode_test.py` checks op by op only in its argmax output.
+After a Python prefill that primes the head, it generates each configuration with `speculative_greedy` and again with the C loop from the same restored state. The IDs, every draft guess, the stats, all trunk and head state buffers and the head offset must be identical. On December 8, 2026 it passed for depths 1 to 3 with the full vocabulary and a 32,768-ID draft limit, 48 tokens from the 32-ID coding prompt at capacity 8,192. The head crossed index blocks from offset 31 to 78; 200 state buffers were compared. At capacity 160, without a block index (as `native_generate.py` sizes short requests), the same matrix compared 167 buffers and passed. The runs covered blocks with no, some and all guesses accepted, and a final block without guesses. The test compares execution, not each head submission's ops; the verify graph differs from the decode graph that `native_decode_test.py` checks op by op only in its argmax output.
 
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 
