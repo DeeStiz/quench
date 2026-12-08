@@ -447,6 +447,29 @@ kernel void hc_window_linear(device const B *x, device const FileWord *codes,
 // A small Q8 hyper-connection applies each affine scale to a local dot and
 // the bias to its activation sum. The four long-projection partials follow
 // the four residual streams, so each stream is reduced before combining.
+kernel void hc_window_up8(device const B *x, device const uchar *codes,
+                          device const FileBF16 *scales, device const FileBF16 *biases,
+                          device float *out, PARAM, GROUP, LANE,
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint n = p[1], group = p[2], col = g.x * 4 + sg;
+  if (col >= n) return;
+  float sum = 0;
+  for (uint j = lane * 8; j < 256; j += 256) {
+    float dot = 0, total = 0;
+    uint base = col * 256 + j;
+    for (uint t = 0; t < 8; ++t) {
+      float v = x[g.y * 256 + j + t];
+      dot = fma(v, float(codes[base + t]), dot);
+      total += v;
+    }
+    sum += fma(float(scales[base / group]), dot, float(biases[base / group]) * total);
+  }
+  float combined = 0;
+  for (ushort i = 0; i < 32; ++i)
+    combined += simd_shuffle(sum, i);
+  if (!lane) out[g.y * n + col] = combined;
+}
+
 kernel void hc_window_linear8(device const B *x, device const uchar *codes,
                               device const FileBF16 *scales, device const FileBF16 *biases,
                               device float *out, PARAM, GROUP, LANE,

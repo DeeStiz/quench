@@ -61,6 +61,25 @@ class StageTest(unittest.TestCase):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
 
+    def test_grouped_hyper_connection_up_matches_original(self):
+        d = self.d
+        rng = np.random.default_rng(97)
+        rows, columns = 8, 131
+        floats = rng.normal(size=(rows, 256)).astype(np.float32)
+        inputs = d.upload((floats.view(np.uint32) >> 16).astype(np.uint16))
+        codes = d.upload(rng.integers(0, 256, (columns, 256), dtype=np.uint8))
+        scales = d.upload(np.full((columns, 4), 0x3c00, dtype=np.uint16))
+        biases = d.upload(np.full((columns, 4), 0xbc00, dtype=np.uint16))
+        original, grouped = d.alloc(rows * columns * 4), d.alloc(rows * columns * 4)
+        args = [256, columns, 64]
+        d.op("hc_window_linear8", [inputs, codes, scales, biases, original],
+             args, (columns, rows, 1), 32)
+        d.op("hc_window_up8", [inputs, codes, scales, biases, grouped],
+             args, ((columns + 3) // 4, rows, 1), 128)
+        d.run()
+        np.testing.assert_array_equal(d.read(original, (rows, columns), np.float32),
+                                      d.read(grouped, (rows, columns), np.float32))
+
     def test_file_mapping_slices_keep_cpu_and_gpu_offsets(self):
         import os
         from tempfile import TemporaryFile

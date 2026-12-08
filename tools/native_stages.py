@@ -549,6 +549,10 @@ class Stage:
                 return y
             if window:
                 if bits == 8:
+                    if k == 256 and n != 4:
+                        d.op("hc_window_up8", [x, w, scale, bias, y],
+                             [k, n, group_size], ((n + 3) // 4, self.rows, 1), 128)
+                        return y
                     d.op("hc_window_linear8", [x, w, scale, bias, y],
                          [k, n, group_size], (n, self.rows, 1), 32 if k == 256 else 128)
                     return y
