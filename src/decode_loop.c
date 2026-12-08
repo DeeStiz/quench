@@ -29,6 +29,11 @@ int stage_save_range(uint32_t begin, uint32_t end);
 int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
                           uint32_t value);
 int stage_replay_saved(uint32_t index);
+int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
+                      const uint8_t *barrier);
+int stage_commit_slot(uint32_t slot);
+double stage_wait_slot(uint32_t slot);
+int stage_profiling(void);
 int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
                        const uint32_t *sizes, const uint64_t *targets,
                        uint32_t count, void *dst);
@@ -81,6 +86,10 @@ struct qd_decoder {
   uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
   // Batched verification.
   int batch;
+  int no_overlap; // encode each verification only after its drafts
+  uint32_t overlapped; // verifications encoded during their drafts
+  variant *in_flight[SEGMENTS]; // the pending head submission's segments
+  uint32_t in_flight_count;
   uint32_t row_tokens[4], conv_state;
   // Chained draft inputs and outputs (qd_build_block).
   uint32_t draft_ids, draft_hidden, draft_positions[MAX_DEPTH],
@@ -358,25 +367,38 @@ static variant *find_variant(qd_decoder *d, const qd_op *ops, uint32_t count) {
 // Replay d->ops as one submission of separately saved segments, each
 // starting at starts[i], with a barrier between segments. ready(d) runs
 // between encoding and commit. A failed run ends the session.
-static int submit_segments(qd_decoder *d, const uint32_t *starts,
-                           uint32_t segments, uint32_t count,
-                           int (*ready)(void *), double built) {
-  variant *used[SEGMENTS];
+// Patch the saved variants of d->ops' segments and replay them onto the
+// device's op list, with d->plan as the combined barrier plan. Unless
+// d->in_flight_count is zero, only saved variants that the pending head
+// submission does not use may be patched; otherwise return 1 and change
+// nothing that the GPU reads.
+static int replay_segments(qd_decoder *d, const uint32_t *starts,
+                           uint32_t segments, uint32_t count, variant **used) {
   if (!segments || segments > SEGMENTS)
     return fail(d, "invalid graph segments");
   for (uint32_t s = 0; s < segments; ++s) {
     uint32_t begin = starts[s], end = s + 1 < segments ? starts[s + 1] : count;
     variant *v = find_variant(d, d->ops + begin, end - begin);
-    if (!v || prepare_variant(d, v, d->ops + begin, end - begin))
+    if (!v)
       return -1;
+    if (d->in_flight_count) {
+      // Encoding a new variant or patching one the GPU is reading must wait.
+      if (v->saved < 0)
+        return 1;
+      for (uint32_t t = 0; t < d->in_flight_count; ++t)
+        if (d->in_flight[t] == v)
+          return 1;
+    }
     // Saved parameters are patched in place, so a variant runs once per
     // submission.
     for (uint32_t t = 0; t < s; ++t)
       if (used[t] == v)
         return fail(d, "repeated graph segment in one submission");
+    // A new variant is saved before the next segment looks for its own.
+    if (prepare_variant(d, v, d->ops + begin, end - begin))
+      return -1;
     used[s] = v;
   }
-  double patched = now();
   for (uint32_t s = 0; s < segments; ++s) {
     if (stage_replay_saved((uint32_t)used[s]->saved)) {
       stage_truncate_ops(0);
@@ -386,6 +408,16 @@ static int submit_segments(qd_decoder *d, const uint32_t *starts,
     if (s)
       d->plan[starts[s]] = 1;
   }
+  return 0;
+}
+
+static int submit_segments(qd_decoder *d, const uint32_t *starts,
+                           uint32_t segments, uint32_t count,
+                           int (*ready)(void *), double built) {
+  variant *used[SEGMENTS];
+  if (replay_segments(d, starts, segments, count, used))
+    return -1;
+  double patched = now();
   double seconds = stage_run_mask_then(0, count, d->plan, ready, d);
   stage_truncate_ops(0);
   if (!(seconds > 0)) {
@@ -410,6 +442,9 @@ static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
   const uint32_t start = 0;
   return submit_segments(d, &start, 1, count, ready, built);
 }
+
+static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
+                         int verify, uint32_t *next);
 
 // Append rows (1-4) trunk tokens. verify writes row r's greedy ID to
 // vocab.row_token.<r> (NativeTarget.verify) and, for more than one row, keeps
@@ -453,6 +488,13 @@ static int trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
       ple_finish(d);
     return -1;
   }
+  return trunk_advance(d, tokens, rows, verify, next);
+}
+
+// After a trunk submission of rows tokens: advance the history, position and
+// bank, and read each row's greedy ID.
+static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
+                         int verify, uint32_t *next) {
   advance_history(d, d->history, tokens, rows);
   d->position += rows;
   d->bank = 1 - d->bank;
@@ -538,6 +580,9 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
 
 uint32_t qd_decoder_head_offset(const qd_decoder *d) { return d->head_offset; }
 
+void qd_decoder_overlap(qd_decoder *d, int on) { d->no_overlap = !on; }
+uint32_t qd_decoder_overlapped(const qd_decoder *d) { return d->overlapped; }
+
 // Encode and save the graph segments of d->ops without running them.
 static int warm(qd_decoder *d, const uint32_t *starts, uint32_t segments,
                 uint32_t count) {
@@ -620,11 +665,46 @@ typedef struct {
   qd_block block;
 } owed;
 
+// Wait for a slot committed by head_begin or verify_encode and account it.
+static int finish_slot(qd_decoder *d, uint32_t slot) {
+  double seconds = stage_wait_slot(slot);
+  if (!slot)
+    d->in_flight_count = 0;
+  if (!(seconds > 0)) {
+    d->broken = 1;
+    if (!d->error[0])
+      fail(d, "Metal dispatch failed");
+    return -2;
+  }
+  d->gpu_seconds += stage_gpu_seconds();
+  for (uint32_t i = 0; i < 5; ++i)
+    d->phases[2 + i] += stage_phase_seconds(i);
+  return 0;
+}
+
 // Submit the owed rollback and fold with `predicts` chained drafts after
-// pending (hidden row `hidden`), and read the drafts.
+// pending (hidden row `hidden`), and read the drafts. With async, commit the
+// head work in slot 0 and return with *pending_head set; head_end waits for
+// it and reads the drafts.
+static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
+                      uint32_t pending, const uint16_t *hidden, int async,
+                      int *pending_head);
+static int head_end(qd_decoder *d, owed *o, uint32_t predicts, int submitted,
+                    uint32_t *drafts);
+
 static int head_submission(qd_decoder *d, owed *o, uint32_t predicts,
                            uint32_t pending, const uint16_t *hidden,
                            uint32_t *drafts) {
+  int submitted;
+  if (head_begin(d, o, predicts, pending, hidden, 0, &submitted))
+    return -1;
+  return head_end(d, o, predicts, submitted, drafts);
+}
+
+static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
+                      uint32_t pending, const uint16_t *hidden, int async,
+                      int *pending_head) {
+  *pending_head = 0;
   if (d->broken)
     return fail(d, "an earlier decode step failed");
   qd_block *b = &o->block;
@@ -633,6 +713,7 @@ static int head_submission(qd_decoder *d, owed *o, uint32_t predicts,
   b->vocab_limit = d->vocab_limit;
   if (!b->restore_count && !b->fold_rows && !predicts)
     return 0;
+  *pending_head = 1;
   double t0 = now();
   uint32_t count, starts[SEGMENTS], segments;
   if (qd_build_block(d->model, b, d->ops, MAX_OPS, &count, starts, &segments)) {
@@ -655,7 +736,31 @@ static int head_submission(qd_decoder *d, owed *o, uint32_t predicts,
   }
   double t1 = now();
   d->phases[0] += t1 - t0;
-  if (submit_segments(d, starts, segments, count, NULL, t1))
+  if (!async) {
+    *pending_head = 0;
+    return submit_segments(d, starts, segments, count, NULL, t1);
+  }
+  variant *used[SEGMENTS];
+  if (replay_segments(d, starts, segments, count, used))
+    return -1;
+  d->phases[1] += now() - t1;
+  int encoded = stage_encode_slot(0, 0, count, d->plan);
+  stage_truncate_ops(0);
+  if (encoded || stage_commit_slot(0)) {
+    d->broken = 1;
+    return fail(d, "cannot submit the draft head");
+  }
+  memcpy(d->in_flight, used, segments * sizeof *used);
+  d->in_flight_count = segments;
+  return 0;
+}
+
+static int head_end(qd_decoder *d, owed *o, uint32_t predicts, int submitted,
+                    uint32_t *drafts) {
+  qd_block *b = &o->block;
+  if (!b->restore_count && !b->fold_rows && !predicts)
+    return 0;
+  if (submitted && finish_slot(d, 0))
     return -1;
   memset(b, 0, sizeof *b);
   d->head_offset += predicts;
@@ -668,6 +773,70 @@ static int head_submission(qd_decoder *d, owed *o, uint32_t predicts,
     }
   }
   return 0;
+}
+
+// While the head submission runs, build a batched verification of rows
+// tokens at the current position and encode it into slot 1. Returns 1 when it
+// must wait for the head instead: its variant is not encoded yet, or
+// dispatch timestamps are on.
+static int verify_encode(qd_decoder *d, uint32_t rows) {
+  if (d->broken)
+    return fail(d, "an earlier decode step failed");
+  if (stage_profiling())
+    return 1;
+  double t0 = now();
+  uint32_t count;
+  if (qd_build_verify_rows(d->model, d->position, d->bank, rows, d->ops,
+                           MAX_OPS, &count))
+    return fail(d, qd_error(d->model));
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  const uint32_t start = 0;
+  variant *used[1];
+  int status = replay_segments(d, &start, 1, count, used);
+  if (status)
+    return status;
+  d->phases[1] += now() - t1;
+  status = stage_encode_slot(1, 0, count, d->plan);
+  stage_truncate_ops(0);
+  if (status) {
+    d->broken = 1;
+    return fail(d, "cannot encode the verification");
+  }
+  return 0;
+}
+
+// Write the inputs of the verification encoded by verify_encode, read its PLE
+// rows, and run it; then as trunk_rows.
+static int verify_commit(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
+                         uint32_t *next) {
+  d->error[0] = 0;
+  for (uint32_t r = 0; r < rows; ++r)
+    if (tokens[r] >= VOCAB) {
+      d->broken = 1; // slot 1 stays encoded and uncommitted
+      return fail(d, "token outside the vocabulary");
+    }
+  double t0 = now();
+  uint32_t *ids = stage_data(d->ids);
+  int32_t *positions = stage_data(d->positions);
+  if (!ids || !positions || ple_plan(d, tokens, rows) || ple_start(d)) {
+    d->broken = 1;
+    return ids && positions ? -1 : fail(d, "unmapped input buffer");
+  }
+  for (uint32_t r = 0; r < rows; ++r) {
+    ids[r] = tokens[r];
+    positions[r] = (int32_t)(d->position + r);
+  }
+  d->phases[0] += now() - t0;
+  if (ple_finish(d) || stage_commit_slot(1)) {
+    d->broken = 1;
+    if (!d->error[0])
+      fail(d, "cannot commit the verification");
+    return -1;
+  }
+  if (finish_slot(d, 1))
+    return -1;
+  return trunk_advance(d, tokens, rows, 1, next);
 }
 
 // Owe a head fold of rows (hidden, token) pairs at the head offset.
@@ -727,8 +896,23 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_DEPTH], count;
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
-    // The previous block's rollback and fold, then this block's drafts.
-    if (head_submission(d, &o, count, pending, hidden, guesses))
+    // The previous block's rollback and fold, then this block's drafts. A
+    // batched verification of count + 1 rows is encoded while they run.
+    int head_pending, encoded = 0;
+    if (head_begin(d, &o, count, pending, hidden, d->batch && !d->no_overlap,
+                   &head_pending))
+      return -1;
+    if (head_pending) {
+      int status = verify_encode(d, count + 1);
+      if (status < 0) {
+        finish_slot(d, 0); // leave no submission pending
+        d->broken = 1;
+        return -1;
+      }
+      encoded = !status;
+      d->overlapped += encoded;
+    }
+    if (head_end(d, &o, count, head_pending, guesses))
       return -1;
     if (drafts)
       for (uint32_t i = 0; i < count; ++i)
@@ -748,7 +932,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           return fail(d, "unmapped PLE convolution state");
         memcpy(d->ple_checkpoint, conv, sizeof d->ple_checkpoint);
       }
-      if (trunk_rows(d, inputs, count + 1, 1, verified))
+      if (encoded ? verify_commit(d, inputs, count + 1, verified)
+                  : trunk_rows(d, inputs, count + 1, 1, verified))
         return -1;
       const uint16_t *rows_out = stage_data(d->residual[d->bank]);
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);

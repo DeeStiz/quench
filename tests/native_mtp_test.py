@@ -41,6 +41,10 @@ def main():
                    help="draft vocabulary limits; 0 means the full vocabulary")
     p.add_argument("--depths", type=int, nargs="+", default=[1, 2, 3])
     p.add_argument("--batch", action="store_true", help="compare batched verification")
+    p.add_argument("--no-overlap", action="store_true",
+                   help="encode each batched verification after its drafts are read")
+    p.add_argument("--no-prewarm", action="store_true",
+                   help="encode graphs on first use, so verifications meet unencoded variants")
     p.add_argument("--build", type=Path, default=ROOT / "build")
     a = p.parse_args()
     ids = [int(x) for x in a.ids.read_text().replace("[", " ").replace("]", " ").replace(",", " ").split()]
@@ -143,15 +147,19 @@ def run(a, ids, d):
 
                 restore()
                 # Graphs encoded at other positions are then patched for this run.
-                decoder.prewarm(depth, head.draft_vocab_limit, a.batch)
+                if not a.no_prewarm:
+                    decoder.prewarm(depth, head.draft_vocab_limit, a.batch)
                 decoder.start()
                 c_ids, c_stats, c_drafts = decoder.speculate(head, first, first_hidden, a.tokens, depth,
-                                                             batch_verify=a.batch)
+                                                             batch_verify=a.batch, overlap=not a.no_overlap)
                 decoder.finish()
                 if c_ids != py_ids:
                     raise AssertionError(f"{label}: IDs differ: C {c_ids}, Python {py_ids}")
                 if c_drafts != py_drafts:
                     raise AssertionError(f"{label}: drafts differ: C {c_drafts}, Python {py_drafts}")
+                if a.batch and not (a.no_overlap or a.no_prewarm) and a.capacity >= 8192 and \
+                        c_stats["verification_blocks"] and not decoder.overlapped:
+                    raise AssertionError(f"{label}: no verification was encoded during its drafts")
                 if c_stats != py_stats:
                     raise AssertionError(f"{label}: stats differ: C {c_stats}, Python {py_stats}")
                 current = snapshot()
@@ -163,7 +171,7 @@ def run(a, ids, d):
                         (py_scalars[0], py_scalars[1], py_scalars[5], py_scalars[6]):
                     raise AssertionError(f"{label}: positions differ: C {c_scalars}, Python {py_scalars}")
                 print(f"{label}: {a.tokens} tokens, {len(c_drafts)} drafts, accepted "
-                      f"{c_stats['accepted']}/{c_stats['proposed']} in {c_stats['verification_blocks']} blocks, "
+                      f"{c_stats['accepted']}/{c_stats['proposed']} in {c_stats['verification_blocks']} blocks ({decoder.overlapped} overlapped), "
                       f"head offset {head.offset}; IDs, drafts, stats and {len(state)} state buffers identical")
     finally:
         decoder.close()

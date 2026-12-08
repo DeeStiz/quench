@@ -80,6 +80,7 @@ def generate(a, device, resources):
                              if native_mtp else native.prewarm())
         prewarm = dict(seconds=round(seconds, 4), variants=variants)
     native_steps = 0
+    native_overlapped = None
     native_phases = None
     ready = perf_counter()
     if a.boundaries:
@@ -166,8 +167,10 @@ def generate(a, device, resources):
         if native_mtp:
             native_mtp.start()
             generated, stats, _ = native_mtp.speculate(head, generated[0], residual[-1], a.tokens, a.mtp,
-                                                       batch_verify=a.experimental_batch_verify)
+                                                       batch_verify=a.experimental_batch_verify,
+                                                       overlap=not a.no_overlap)
             native_steps = stats["target_calls"]
+            native_overlapped = native_mtp.overlapped
             native_phases = {k: round(v * 1e3 / max(1, a.tokens - 1), 4)
                              for k, v in native_mtp.phases().items()}
             native_mtp.finish()
@@ -187,7 +190,8 @@ def generate(a, device, resources):
                 step_s=timings, decode_wall_s=decode_wall,
                 decode_gpu_s=decode_gpu, decode_process_cpu_s=decode_cpu,
                 decode_tokens_s=(a.tokens - 1)/decode_wall if a.tokens > 1 else None,
-                native_decode_steps=native_steps, native_prewarm=prewarm, native_host_ms_per_token=native_phases,
+                native_decode_steps=native_steps, native_prewarm=prewarm, native_overlapped_verifications=native_overlapped,
+                native_host_ms_per_token=native_phases,
                 diagnostics=bool(a.boundaries), saved_layers=len(device.saved_layers),
                 dispatch_profile=summarize_profile(device.profile, a.tokens - 1) if a.profile_dispatches else None)
 
@@ -235,6 +239,8 @@ def main():
                    help="decode in the Python runner instead of the native C loop (control)")
     p.add_argument("--no-prewarm", action="store_true",
                    help="encode native graphs on first use during decode instead of at setup (control)")
+    p.add_argument("--no-overlap", action="store_true",
+                   help="encode each batched verification after its drafts are read instead of while they run (control)")
     p.add_argument("--rebuild-layers", action="store_true", help="measure the per-token encoder control")
     p.add_argument("--unfused-experts", action="store_true", help="measure the grouped expert path during decode")
     p.add_argument("--build", type=Path, default=ROOT / "build")
