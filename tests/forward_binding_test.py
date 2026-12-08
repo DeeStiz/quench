@@ -103,6 +103,12 @@ class BindingTest(unittest.TestCase):
             odd = d.mapped_slice(mapped, 1, 48)
             with self.assertRaisesRegex(ValueError, "aligned weight binding"):
                 d.op("hc_norm", [mapped, odd, d.dummy], [], (1, 1, 1))
+            copy = d.aligned_weight(odd)
+            self.assertEqual(copy, d.aligned_weight(odd))
+            self.assertNotIn(copy, d.byte_aligned)
+            self.assertIn(copy, d.mapped)
+            np.testing.assert_array_equal(d.view(copy, (48,), "uint8"),
+                                          d.view(odd, (48,), "uint8"))
             aligned = d.mapped_slice(odd, 15, 16)
             self.assertNotIn(aligned, d.byte_aligned)
             self.assertEqual(d.view(aligned, (16,), "uint8").tobytes(), blob.read_bytes()[16:32])

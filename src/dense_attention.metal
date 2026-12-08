@@ -258,3 +258,39 @@ kernel void attention_short_split_gate(device const float *partial, device const
     out[head * 256 + col] = B(value[j] * inv) * gate_probability(query[head * 512 + 256 + col]);
   }
 }
+
+// Multiply BF16 probabilities by values using the reference's matrix arithmetic.
+kernel void attention_bf16_value(device const B *probs, device const B *values,
+                                 device const B *query, device B *out,
+                                 constant uint *p [[buffer(15)]],
+                                 uint3 g [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint rows = p[0], total = p[1], capacity = p[2], head = g.y, colbase = g.x * 32;
+  uint2 coord = patch(lane);
+  constexpr auto spec = matmul2d_descriptor(16, 32, 16, false, false, true,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
+  auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
+  auto acc = mma.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  for (uint i = 0; i < 16; ++i) acc[i] = 0;
+  for (uint block = 0; block < total; block += 16) {
+    for (uint i = 0; i < 8; ++i) {
+      uint row = coord.y + 8 * (i / 4), key = block + coord.x + i % 4;
+      left[i] = (row < rows && key < total) ? probs[(row * 16 + head) * 128 + key] : B(0);
+      uint krow = block + coord.y + 8 * (i / 4);
+      for (uint t = 0; t < 2; ++t) {
+        uint col = colbase + 16 * t + coord.x + i % 4;
+        right[8 * t + i] = krow < total ? values[((head / 8) * capacity + krow) * 256 + col] : B(0);
+      }
+    }
+    mma.run(left, right, acc);
+  }
+  for (uint i = 0; i < 16; ++i) {
+    uint row = coord.y + 8 * ((i % 8) / 4), col = colbase + 16 * (i / 8) + coord.x + i % 4;
+    if (row < rows) {
+      uint headrow = row * 16 + head;
+      out[headrow * 256 + col] = B(acc[i]) * gate_probability(query[headrow * 512 + 256 + col]);
+    }
+  }
+}

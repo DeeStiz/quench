@@ -374,6 +374,47 @@ kernel void affine_vector_three(device const B *x, device const FileWord *code,
     out[2 * n + g.x] = B(c);
   }
 }
+kernel void affine_vector_four(device const B *x, device const FileWord *code,
+                                device const FileBF16 *scale, device const FileBF16 *bias,
+                                device B *out, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], group = p[3], per = 32 / bits;
+  uint base = g.x * k, width = 2 * per;
+  float4 sum = 0;
+  for (uint start = lane * width; start < k; start += 32 * width) {
+    float4 dot = 0, total = 0;
+    for (uint word_id = 0; word_id < 2; ++word_id) {
+      uint word = code[(base + start) / per + word_id];
+      for (uint part = 0; part < per; part += 4) {
+        float4 v[4];
+        for (uint j = 0; j < 4; ++j) {
+          uint i = start + word_id * per + part + j;
+          v[j] = float4(x[i], x[k + i], x[2 * k + i], x[3 * k + i]);
+        }
+        if (bits == 8) {
+          for (uint j = 0; j < 4; ++j) {
+            total += v[j];
+            dot = fma(v[j], float4((word >> (8 * j)) & 255), dot);
+          }
+        } else {
+          float4 partial = v[0] * float((word >> (4 * part)) & 15);
+          for (uint j = 1; j < 4; ++j)
+            partial = fma(v[j], float4((word >> (4 * (part + j))) & 15), partial);
+          total += ((v[0] + v[1]) + v[2]) + v[3];
+          dot += partial;
+        }
+      }
+    }
+    uint gr = (base + start) / group;
+    sum += fma(float4(float(scale[gr])), dot, float(bias[gr]) * total);
+  }
+  float a = simd_sum(sum.x), b = simd_sum(sum.y), c = simd_sum(sum.z), d = simd_sum(sum.w);
+  if (!lane) {
+    out[g.x] = B(a);
+    out[n + g.x] = B(b);
+    out[2 * n + g.x] = B(c);
+    out[3 * n + g.x] = B(d);
+  }
+}
 // The first eight rows are the selected experts in router order. Row eight
 // is the shared expert. One SIMD group owns a projected output channel.
 

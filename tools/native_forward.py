@@ -36,6 +36,7 @@ class ForwardDevice(Device):
         self.byte_aligned = set()
         self.address_remainders = {}
         self.affine_handles = set()
+        self.aligned_weights = {}
         self.direct_outputs = True
         self.copied_bytes = 0
         self.file_bytes = 0
@@ -102,8 +103,8 @@ class ForwardDevice(Device):
         return self.resident
 
     _byte_reader_slots = dict.fromkeys((
-        "affine_vector", "affine_vector_three", "affine_short_batch", "affine_short_nax",
-        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three",
+        "affine_vector", "affine_vector_three", "affine_vector_four", "affine_short_batch", "affine_short_nax",
+        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four",
     ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
                      "moe_one_down": range(1, 7)}
 
@@ -152,6 +153,23 @@ class ForwardDevice(Device):
 
     def persistent_alloc(self, size):
         return super().alloc(size)
+
+    def aligned_weight(self, handle):
+        """Retain an aligned, read-only copy for kernels with typed file loads."""
+        if handle not in self.byte_aligned:
+            return handle
+        if handle not in self.aligned_weights:
+            self._mapping_api()
+            source = self.api.stage_mapped_data(handle)
+            if not source:
+                raise ValueError("unaligned weight is not a readable mapping")
+            size = self.sizes[handle]
+            target = self.persistent_alloc(size)
+            ct.memmove(self.api.stage_data(target), source, size)
+            self.seal(target)
+            self.aligned_weights[handle] = target
+            self.copied_bytes += size
+        return self.aligned_weights[handle]
 
     def _pooled(self, size, arena, cursor):
         slot = cursor[size]

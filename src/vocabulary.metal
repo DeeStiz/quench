@@ -101,6 +101,53 @@ kernel void vocab_project_q6_three(device const bfloat *hidden, device const uch
   }
 }
 
+kernel void vocab_project_q6_four(device const bfloat *hidden, device const uchar *weight,
+                                    device const FileBF16 *scale, device const FileBF16 *bias,
+                                    device bfloat *out, constant uint *p [[buffer(15)]],
+                                    uint group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint base = group * 8 + sg * 4;
+  float4 acc[4] = {};
+  for (uint start = lane * 8; start < 2048; start += 256) {
+    float4 x[8], sum = 0;
+    for (uint pack = 0; pack < 2; ++pack) {
+      for (uint j = 0; j < 4; ++j) {
+        uint pos = start + 4 * pack + j;
+        x[4 * pack + j] = float4(hidden[pos], hidden[2048 + pos], hidden[4096 + pos], hidden[6144 + pos]);
+      }
+      uint k = 4 * pack;
+      sum += ((x[k] + x[k + 1]) + x[k + 2]) + x[k + 3];
+    }
+    for (uint r = 0; r < 4; ++r) {
+      uint token = base + r;
+      if (token >= p[0]) continue;
+      device const uchar *codes = weight + token * 1536 + start * 3 / 4;
+      float4 dot = 0;
+      for (uint pack = 0; pack < 2; ++pack) {
+        uint k = 4 * pack, a = codes[3 * pack], b = codes[3 * pack + 1], c = codes[3 * pack + 2];
+        dot = fma(float4(a & 63), x[k], dot);
+        dot = fma(float4(a & 192), x[k+1] / 64, dot);
+        dot = fma(float4(b & 15), x[k+1] * 4, dot);
+        dot = fma(float4(b & 240), x[k+2] / 16, dot);
+        dot = fma(float4(c & 3), x[k+2] * 16, dot);
+        dot = fma(float4(c & 252), x[k+3] / 4, dot);
+      }
+      uint affine = token * 32 + start / 64;
+      acc[r] += fma(float4(float(scale[affine])), dot, sum * float(bias[affine]));
+    }
+  }
+  for (uint r = 0; r < 4; ++r) {
+    float a = simd_sum(acc[r].x), b = simd_sum(acc[r].y), c = simd_sum(acc[r].z), d = simd_sum(acc[r].w);
+    if (!lane && base + r < p[0]) {
+      out[base + r] = bfloat(a);
+      out[p[0] + base + r] = bfloat(b);
+      out[2 * p[0] + base + r] = bfloat(c);
+      out[3 * p[0] + base + r] = bfloat(d);
+    }
+  }
+}
+
 // First pass emits one winner per threadgroup, the second returns the lowest
 // vocabulary ID tied for the largest logit.
 kernel void vocab_argmax(device const bfloat *logits, device const uint *ids,
