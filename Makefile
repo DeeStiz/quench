@@ -42,8 +42,8 @@ STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-build/stage_device.dylib: src/stage_device.m | build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -framework Foundation -framework Metal $< -o $@
+build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_graph.h | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c -o $@
 
 # Match the safe floating-point ordering and fast elementary functions used by
 # the pinned short hyper-connection kernels.
@@ -68,6 +68,7 @@ forward-test: stage-test
 	$(PYTHON) tests/forward_binding_test.py
 	$(PYTHON) tests/vocabulary_test.py
 	$(PYTHON) tests/mtp_test.py
+	$(PYTHON) tests/native_graph_test.py build/stage_device.dylib
 
 build/command_times.dylib: tools/command_times.m | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -framework Foundation -framework Metal $< -o $@
