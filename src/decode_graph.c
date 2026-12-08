@@ -1,0 +1,109 @@
+#include "decode_graph.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define BIT(s) (1u << (s))
+
+// Writable slots follow the `device` (not `device const`) parameters of each
+// kernel in src/*.metal. tests/native_graph_test.py checks this table against
+// the Python MSL parser.
+static const qd_signature signatures[] = {
+    {"affine_vector", 7, BIT(4)},
+    {"affine_vector_rows_q4_r1", 5, BIT(4)},
+    {"affine_vector_rows_q4_r2", 5, BIT(4)},
+    {"affine_vector_rows_q4_r4", 5, BIT(4)},
+    {"affine_vector_rows_q4_r8", 5, BIT(4)},
+    {"affine_vector_rows_q8_r1", 5, BIT(4)},
+    {"affine_vector_rows_q8_r2", 5, BIT(4)},
+    {"affine_vector_rows_q8_r4", 5, BIT(4)},
+    {"attention_append", 8, BIT(4) | BIT(5) | BIT(6) | BIT(7)},
+    {"attention_dense_vector", 5, BIT(4)},
+    {"causal_conv", 5, BIT(3) | BIT(4)},
+    {"delta_gates", 5, BIT(4)},
+    {"delta_norm_gate", 4, BIT(3)},
+    {"delta_qk", 1, BIT(0)},
+    {"delta_scan", 5, BIT(3) | BIT(4)},
+    {"hc_window_down8_grouped", 5, BIT(4)},
+    {"hc_window_inject", 2, BIT(1)},
+    {"hc_window_inject8_wide", 5, BIT(4)},
+    {"hc_window_low", 2, BIT(1)},
+    {"hc_window_mix", 3, BIT(2)},
+    {"hc_window_norm", 3, BIT(2)},
+    {"hc_window_up8", 5, BIT(4)},
+    {"moe_one_combine", 4, BIT(3)},
+    {"moe_one_down", 9, BIT(8)},
+    {"moe_one_glu", 15, BIT(14)},
+    {"moe_router_vector", 3, BIT(2)},
+    {"normalize_rope", 4, BIT(3)},
+    {"ple_conv", 6, BIT(5)},
+    {"ple_dequantize", 3, BIT(2)},
+    {"ple_gate", 4, BIT(3)},
+    {"ple_norm", 3, BIT(2)},
+    {"ple_save_conv", 2, BIT(1)},
+    {"pool_index", 4, BIT(2) | BIT(3)},
+    {"residual_write", 4, BIT(3)},
+    {"route_rows", 3, BIT(1) | BIT(2)},
+    {"vocab_argmax", 3, BIT(2)},
+    {"vocab_embed_q8", 5, BIT(4)},
+    {"vocab_project_q6", 5, BIT(4)},
+};
+
+const qd_signature *qd_lookup(const char *kernel) {
+  if (!kernel)
+    return NULL;
+  for (size_t i = 0; i < sizeof signatures / sizeof *signatures; ++i)
+    if (!strcmp(signatures[i].name, kernel))
+      return &signatures[i];
+  return NULL;
+}
+
+const qd_signature *qd_signature_at(uint32_t i) {
+  return i < sizeof signatures / sizeof *signatures ? &signatures[i] : NULL;
+}
+
+int qd_barrier_plan(const char *const *kernels, const uint32_t *buffers,
+                    const uint32_t *offsets, uint32_t count, uint32_t limit,
+                    uint8_t *plan) {
+  // A buffer is in the written (read) set when its stamp equals the epoch;
+  // clearing both sets is one increment.
+  uint32_t *written = calloc(limit ? limit : 1, sizeof *written);
+  uint32_t *read = calloc(limit ? limit : 1, sizeof *read);
+  if (!written || !read) {
+    free(written);
+    free(read);
+    return -1;
+  }
+  uint32_t epoch = 1;
+  int status = 0;
+  for (uint32_t i = 0; i < count && !status; ++i) {
+    const uint32_t *b = buffers + offsets[i];
+    uint32_t n = offsets[i + 1] - offsets[i];
+    const qd_signature *sig = qd_lookup(kernels[i]);
+    int unknown = !sig || sig->count != n;
+    int keep = 0;
+    for (uint32_t s = 0; s < n; ++s) {
+      if (b[s] >= limit) {
+        status = -1;
+        break;
+      }
+      int writes = unknown || (sig->writes & (1u << s));
+      if (written[b[s]] == epoch || (writes && read[b[s]] == epoch))
+        keep = 1;
+    }
+    if (status)
+      break;
+    keep = i > 0 && (keep || unknown);
+    if (keep || unknown)
+      ++epoch;
+    plan[i] = (uint8_t)keep;
+    for (uint32_t s = 0; s < n; ++s) {
+      if (unknown || (sig->writes & (1u << s)))
+        written[b[s]] = epoch;
+      read[b[s]] = epoch;
+    }
+  }
+  free(written);
+  free(read);
+  return status;
+}
