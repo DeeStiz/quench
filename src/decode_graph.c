@@ -62,9 +62,16 @@ const qd_signature *qd_signature_at(uint32_t i) {
   return i < sizeof signatures / sizeof *signatures ? &signatures[i] : NULL;
 }
 
-int qd_barrier_plan(const char *const *kernels, const uint32_t *buffers,
-                    const uint32_t *offsets, uint32_t count, uint32_t limit,
-                    uint8_t *plan) {
+typedef struct {
+  const char *kernel;
+  const uint32_t *buffers;
+  uint32_t count;
+} op_view;
+
+typedef op_view (*op_at)(const void *ctx, uint32_t i);
+
+static int plan_core(const void *ctx, op_at at, uint32_t count, uint32_t limit,
+                     uint8_t *plan) {
   // A buffer is in the written (read) set when its stamp equals the epoch;
   // clearing both sets is one increment.
   uint32_t *written = calloc(limit ? limit : 1, sizeof *written);
@@ -77,9 +84,10 @@ int qd_barrier_plan(const char *const *kernels, const uint32_t *buffers,
   uint32_t epoch = 1;
   int status = 0;
   for (uint32_t i = 0; i < count && !status; ++i) {
-    const uint32_t *b = buffers + offsets[i];
-    uint32_t n = offsets[i + 1] - offsets[i];
-    const qd_signature *sig = qd_lookup(kernels[i]);
+    op_view op = at(ctx, i);
+    const uint32_t *b = op.buffers;
+    uint32_t n = op.count;
+    const qd_signature *sig = qd_lookup(op.kernel);
     int unknown = !sig || sig->count != n;
     int keep = 0;
     for (uint32_t s = 0; s < n; ++s) {
@@ -106,4 +114,37 @@ int qd_barrier_plan(const char *const *kernels, const uint32_t *buffers,
   free(written);
   free(read);
   return status;
+}
+
+typedef struct {
+  const char *const *kernels;
+  const uint32_t *buffers;
+  const uint32_t *offsets;
+} flat_ops;
+
+static op_view flat_at(const void *ctx, uint32_t i) {
+  const flat_ops *f = ctx;
+  return (op_view){f->kernels[i], f->buffers + f->offsets[i],
+                   f->offsets[i + 1] - f->offsets[i]};
+}
+
+int qd_barrier_plan(const char *const *kernels, const uint32_t *buffers,
+                    const uint32_t *offsets, uint32_t count, uint32_t limit,
+                    uint8_t *plan) {
+  flat_ops f = {kernels, buffers, offsets};
+  return plan_core(&f, flat_at, count, limit, plan);
+}
+
+static op_view record_at(const void *ctx, uint32_t i) {
+  const qd_op *op = (const qd_op *)ctx + i;
+  return (op_view){op->kernel, op->buffers, op->count};
+}
+
+int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan) {
+  uint32_t limit = 0;
+  for (uint32_t i = 0; i < count; ++i)
+    for (uint32_t s = 0; s < ops[i].count; ++s)
+      if (ops[i].buffers[s] >= limit)
+        limit = ops[i].buffers[s] + 1;
+  return plan_core(ops, record_at, count, limit, plan);
 }
