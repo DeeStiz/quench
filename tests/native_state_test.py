@@ -44,8 +44,8 @@ def main():
     p.add_argument("--build", type=Path, default=ROOT / "build")
     a = p.parse_args()
     ids = [int(x) for x in a.ids.read_text().replace("[", " ").replace("]", " ").replace(",", " ").split()]
-    if len(ids) + a.tokens > min(1023, a.capacity):
-        raise SystemExit("the request must stay below position 1,023 and the capacity")
+    if len(ids) + a.tokens > min(2051, a.capacity):
+        raise SystemExit("the request must stay below position 2,051 and the capacity")
     d = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
     try:
         run(a, ids, d)

@@ -65,8 +65,8 @@ def run(a, ids, d):
     d.reuse_decode_layers = True
     d.direct_outputs = True
     d.fuse_decode_experts = True
-    if len(ids) + 2 * a.tokens > min(a.capacity, 1023):
-        raise SystemExit("prompt and tokens must stay below 1,024 and the capacity")
+    if len(ids) + 2 * a.tokens > min(a.capacity, 2051):
+        raise SystemExit("prompt and tokens must stay below 2,051 and the capacity")
 
     selected = []
     chunks = prompt_chunks(ids, 8, reserve_last=True)
@@ -172,7 +172,8 @@ def run(a, ids, d):
                     raise AssertionError(f"{label}: positions differ: C {c_scalars}, Python {py_scalars}")
                 print(f"{label}: {a.tokens} tokens, {len(c_drafts)} drafts, accepted "
                       f"{c_stats['accepted']}/{c_stats['proposed']} in {c_stats['verification_blocks']} blocks ({decoder.overlapped} overlapped), "
-                      f"head offset {head.offset}; IDs, drafts, stats and {len(state)} state buffers identical")
+                      f"head offset {head.offset}; IDs, drafts, stats and {len(state)} state buffers identical; "
+                      f"variants, evictions {decoder.variants()}")
     finally:
         decoder.close()
         model.close()

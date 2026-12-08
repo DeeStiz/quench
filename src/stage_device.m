@@ -17,8 +17,15 @@
 @property MTLSize groups;
 @property NSUInteger width;
 @property(copy) NSString *kernel;
+@property uint32_t constant; // slot + 1 in the constant pool, or 0
+@property uint32_t generation; // the stage_open that made the slot
 @end
+static void release_constant(uint32_t slot, uint32_t generation);
 @implementation StageOp
+- (void)dealloc {
+  if (_constant)
+    release_constant(_constant - 1, _generation);
+}
 @end
 
 static id<MTLDevice> gpu;
@@ -31,6 +38,16 @@ static id<MTL4CommandBuffer> command;
 static id<MTL4CommandAllocator> second_allocator;
 static id<MTL4CommandBuffer> second_command;
 static BOOL slotEncoded[2], slotPending[2];
+// Each op's eight parameter words live in a 32-byte slot of a shared slab,
+// so the residency set holds a few slabs rather than one buffer per op (it
+// aborts near 870,000 allocations). A slot is freed when its last op is
+// released and reused only once no command buffer is encoded or pending.
+enum { SLAB_SLOTS = 8192 };
+static NSMutableArray<id<MTLBuffer>> *slabs;
+static uint32_t *freeSlots, *retiring;
+static size_t freeCount, retiringCount, retiringCap, slotsMade;
+static uint32_t generation;
+
 static id<MTLLibrary> library;
 static id<MTL4Compiler> compiler;
 static id<MTLResidencySet> residency;
@@ -39,12 +56,59 @@ static NSMutableArray<id<MTLBuffer>> *buffers;
 static NSMutableDictionary<NSNumber *, NSValue *> *mappedRanges;
 static NSMutableArray<StageOp *> *ops;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
-static NSMutableArray<id<MTLBuffer>> *constants;
 // A recorded decode layer reuses the same immutable argument tables, including
-// their parameter buffers. Its model and scratch buffers belong to this device.
+// their parameter slots. Its model and scratch buffers belong to this device.
 static NSMutableArray<NSArray<StageOp *> *> *savedOps;
-static NSMutableArray<NSArray<id<MTLBuffer>> *> *savedConstants;
-static NSMutableSet<id<MTLBuffer>> *retainedConstants;
+
+static void release_constant(uint32_t slot, uint32_t made) {
+  if (!slabs || made != generation)
+    return; // the device was closed, or closed and reopened
+  if (retiringCount == retiringCap) {
+    size_t cap = retiringCap ? 2 * retiringCap : 4096;
+    uint32_t *grown = realloc(retiring, cap * sizeof *grown);
+    if (!grown)
+      return; // the slot leaks
+    retiring = grown;
+    retiringCap = cap;
+  }
+  retiring[retiringCount++] = slot;
+}
+
+// A free slot's contents and GPU address, or -1.
+static int take_constant(uint32_t *slot, uint32_t **contents,
+                         uint64_t *address) {
+  if (retiringCount && !slotEncoded[0] && !slotEncoded[1] &&
+      !slotPending[0] && !slotPending[1]) {
+    // freeSlots holds every made slot at most once, so it never overflows.
+    memcpy(freeSlots + freeCount, retiring, retiringCount * sizeof *retiring);
+    freeCount += retiringCount;
+    retiringCount = 0;
+  }
+  if (!freeCount) {
+    id<MTLBuffer> slab = [gpu newBufferWithLength:SLAB_SLOTS * 32
+                                          options:MTLResourceStorageModeShared];
+    uint32_t *grown =
+        realloc(freeSlots, (slotsMade + SLAB_SLOTS) * sizeof *grown);
+    if (!slab || !grown) {
+      if (grown)
+        freeSlots = grown;
+      return -1;
+    }
+    freeSlots = grown;
+    [slabs addObject:slab];
+    [residency addAllocation:slab];
+    [residency commit];
+    for (size_t i = 0; i < SLAB_SLOTS; ++i)
+      freeSlots[freeCount++] = (uint32_t)(slotsMade + SLAB_SLOTS - 1 - i);
+    slotsMade += SLAB_SLOTS;
+  }
+  *slot = freeSlots[--freeCount];
+  id<MTLBuffer> slab = slabs[*slot / SLAB_SLOTS];
+  size_t offset = (size_t)(*slot % SLAB_SLOTS) * 32;
+  *contents = (uint32_t *)((char *)slab.contents + offset);
+  *address = slab.gpuAddress + offset;
+  return 0;
+}
 
 int stage_open(const char *path) {
   @autoreleasepool {
@@ -74,7 +138,9 @@ int stage_open(const char *path) {
     mappedRanges = nil;
     ops = [NSMutableArray new];
     pipelines = [NSMutableDictionary new];
-    constants = [NSMutableArray new];
+    slabs = [NSMutableArray new];
+    freeCount = retiringCount = slotsMade = 0;
+    ++generation;
     return 0;
   }
 }
@@ -266,11 +332,15 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
     d.maxBufferBindCount = 16;
     id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:d
                                                                 error:&error];
-    id<MTLBuffer> data = [gpu newBufferWithBytes:params
-                                          length:8 * sizeof(uint32_t)
-                                         options:MTLResourceStorageModeShared];
-    if (!table || !data)
+    uint32_t constant, *words;
+    uint64_t constantAddress;
+    if (!table || take_constant(&constant, &words, &constantAddress))
       return -1;
+    StageOp *op = [StageOp new];
+    op.constant = constant + 1; // released with op on any early return
+    op.generation = generation;
+    for (int i = 0; i < 8; i++)
+      words[i] = params ? params[i] : 0;
     for (unsigned i = 0; i < count; i++) {
       if (ids[i] >= buffers.count)
         return -1;
@@ -284,10 +354,7 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
       }
       [table setAddress:address atIndex:i];
     }
-    [constants addObject:data];
-    [residency addAllocation:data];
-    [table setAddress:data.gpuAddress atIndex:15];
-    StageOp *op = [StageOp new];
+    [table setAddress:constantAddress atIndex:15];
     op.pipeline = p;
     op.table = table;
     op.groups = MTLSizeMake(gx, gy, gz);
@@ -716,52 +783,65 @@ double stage_wait_slot(uint32_t slot) {
 uint32_t stage_op_count(void) { return (uint32_t)ops.count; }
 int stage_save_range(uint32_t begin, uint32_t end) {
   if (end > ops.count || end <= begin || savedOps.count >= 4096) return -1;
-  if (!savedOps) {
-    savedOps = [NSMutableArray new];
-    savedConstants = [NSMutableArray new];
-    retainedConstants = [NSMutableSet new];
+  @autoreleasepool {
+    if (!savedOps)
+      savedOps = [NSMutableArray new];
+    [savedOps addObject:[ops subarrayWithRange:NSMakeRange(begin, end - begin)]];
   }
-  NSRange range = NSMakeRange(begin, end - begin);
-  [savedOps addObject:[ops subarrayWithRange:range]];
-  NSArray *params = [constants subarrayWithRange:range];
-  [savedConstants addObject:params];
-  [retainedConstants addObjectsFromArray:params];
   return (int)savedOps.count - 1;
 }
+// Replace saved graph index with ops [begin, end); the old graph's ops and
+// argument tables are released and their slots retired. Call only when no
+// command buffer is encoded or pending (stage_slots_busy).
+int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end) {
+  if (end > ops.count || end <= begin || index >= savedOps.count) return -1;
+  @autoreleasepool {
+    savedOps[index] = [ops subarrayWithRange:NSMakeRange(begin, end - begin)];
+  }
+  return 0;
+}
 // Call only after the previous submission has completed and only for
-// privately saved graphs whose constants are not shared with immutable replays.
+// privately saved graphs whose parameters are not shared with immutable replays.
 int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot, uint32_t value) {
-  if (index >= savedConstants.count || op >= savedConstants[index].count || slot >= 8) return -1;
-  id<MTLBuffer> data = savedConstants[index][op];
-  ((uint32_t *)data.contents)[slot] = value;
+  if (index >= savedOps.count || op >= savedOps[index].count || slot >= 8) return -1;
+  uint32_t constant = savedOps[index][op].constant - 1;
+  id<MTLBuffer> slab = slabs[constant / SLAB_SLOTS];
+  ((uint32_t *)((char *)slab.contents + (size_t)(constant % SLAB_SLOTS) * 32))[slot] = value;
   return 0;
 }
 int stage_replay_saved(uint32_t index) {
   if (index >= savedOps.count) return -1;
-  [ops addObjectsFromArray:savedOps[index]];
-  [constants addObjectsFromArray:savedConstants[index]];
+  @autoreleasepool {
+    [ops addObjectsFromArray:savedOps[index]];
+  }
   return 0;
 }
 void stage_truncate_ops(uint32_t count) {
   if (count >= ops.count)
     return;
-  NSRange tail = NSMakeRange(count, ops.count - count);
-  for (NSUInteger i = count; i < constants.count; ++i)
-    if (![retainedConstants containsObject:constants[i]])
-      [residency removeAllocation:constants[i]];
-  [residency commit];
-  [ops removeObjectsInRange:tail];
-  [constants removeObjectsInRange:tail];
+  @autoreleasepool {
+    [ops removeObjectsInRange:NSMakeRange(count, ops.count - count)];
+  }
+}
+// Whether a slot holds an encoded or committed command buffer.
+int stage_slots_busy(void) {
+  return slotEncoded[0] || slotEncoded[1] || slotPending[0] || slotPending[1];
+}
+// Parameter slots made, and those held by live ops.
+uint64_t stage_constant_slots(int live) {
+  return live ? slotsMade - freeCount - retiringCount : slotsMade;
 }
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
 
 void stage_close(void) {
   savedOps = nil;
-  savedConstants = nil;
-  retainedConstants = nil;
   mappedRanges = nil;
   ops = nil;
-  constants = nil;
+  slabs = nil;
+  free(freeSlots);
+  free(retiring);
+  freeSlots = retiring = NULL;
+  freeCount = retiringCount = retiringCap = slotsMade = 0;
   buffers = nil;
   pipelines = nil;
   residency = nil;

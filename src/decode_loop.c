@@ -26,6 +26,8 @@ double stage_phase_seconds(uint32_t i);
 void stage_truncate_ops(uint32_t count);
 uint32_t stage_op_count(void);
 int stage_save_range(uint32_t begin, uint32_t end);
+int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
+int stage_slots_busy(void);
 int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
                           uint32_t value);
 int stage_replay_saved(uint32_t index);
@@ -55,6 +57,8 @@ enum {
 typedef struct {
   uint64_t key; // structure hash
   int saved;    // stage_save_range index, or -1
+  int reuse;    // an evicted variant's saved index to encode into, or -1
+  uint64_t used; // decoder tick of the last use, for eviction
   uint32_t count;
   qd_op *ops; // params as last patched
   uint8_t *plan;
@@ -82,6 +86,8 @@ struct qd_decoder {
   qd_op *ops;
   uint8_t plan[MAX_OPS];
   variant variants[VARIANTS];
+  uint64_t tick;
+  uint32_t evictions, variant_limit;
   // MTP draft head.
   int mtp;
   uint32_t depth, vocab_limit, head_offset;
@@ -119,7 +125,8 @@ qd_decoder *qd_decoder_new(qd_model *m) {
   d->ops = calloc(MAX_OPS, sizeof *d->ops);
   d->group = dispatch_group_create();
   for (uint32_t i = 0; i < VARIANTS; ++i)
-    d->variants[i].saved = -1;
+    d->variants[i].saved = d->variants[i].reuse = -1;
+  d->variant_limit = VARIANTS;
   if (!d->ops || !d->group || qd_binding(m, "io.ids", &d->ids) ||
       qd_binding(m, "io.positions", &d->positions) ||
       qd_binding(m, "vocab.token", &d->token) ||
@@ -332,7 +339,10 @@ static int prepare_variant(qd_decoder *d, variant *v, const qd_op *ops,
         return fail(d, "cannot encode the decode graph");
       }
     }
-    v->saved = stage_save_range(0, count);
+    if (v->reuse >= 0 && !stage_resave_range((uint32_t)v->reuse, 0, count))
+      v->saved = v->reuse;
+    else
+      v->saved = v->reuse >= 0 ? -1 : stage_save_range(0, count);
     stage_truncate_ops(0);
     if (v->saved < 0)
       return fail(d, "cannot save the decode graph");
@@ -355,19 +365,55 @@ static int prepare_variant(qd_decoder *d, variant *v, const qd_op *ops,
   return 0;
 }
 
-static variant *find_variant(qd_decoder *d, const qd_op *ops, uint32_t count) {
+// The variant for ops, or a free or evicted one keyed to them. When every
+// slot holds a saved graph, the least recently used one outside keep (this
+// submission's earlier segments) and the pending head submission is evicted;
+// its saved index is reused when the new graph is encoded. Eviction releases
+// argument tables, so it never happens while a command buffer is encoded or
+// pending: with the head submission pending *wait is set and NULL returned,
+// otherwise it fails.
+static variant *find_variant(qd_decoder *d, const qd_op *ops, uint32_t count,
+                             variant *const *keep, uint32_t kept, int *wait) {
   uint64_t key = shape_key(ops, count);
-  for (uint32_t i = 0; i < VARIANTS; ++i) {
+  variant *oldest = NULL;
+  ++d->tick;
+  for (uint32_t i = 0; i < d->variant_limit; ++i) {
     variant *v = &d->variants[i];
     if (v->saved < 0) {
       v->key = key;
+      v->used = d->tick;
       return v;
     }
-    if (v->key == key)
+    if (v->key == key) {
+      v->used = d->tick;
       return v; // prepare_variant checks the structure op by op
+    }
+    int busy = 0;
+    for (uint32_t t = 0; t < kept; ++t)
+      busy |= keep[t] == v;
+    for (uint32_t t = 0; t < d->in_flight_count; ++t)
+      busy |= d->in_flight[t] == v;
+    if (!busy && (!oldest || v->used < oldest->used))
+      oldest = v;
   }
-  fail(d, "too many decode graph variants");
-  return NULL;
+  if (d->in_flight_count) {
+    *wait = 1;
+    return NULL;
+  }
+  if (stage_slots_busy()) {
+    fail(d, "cannot evict a graph variant while a submission is pending");
+    return NULL;
+  }
+  if (!oldest) {
+    fail(d, "too many decode graph variants");
+    return NULL;
+  }
+  oldest->reuse = oldest->saved;
+  oldest->saved = -1;
+  oldest->key = key;
+  oldest->used = d->tick;
+  ++d->evictions;
+  return oldest;
 }
 
 // Replay d->ops as one submission of separately saved segments, each
@@ -384,9 +430,10 @@ static int replay_segments(qd_decoder *d, const uint32_t *starts,
     return fail(d, "invalid graph segments");
   for (uint32_t s = 0; s < segments; ++s) {
     uint32_t begin = starts[s], end = s + 1 < segments ? starts[s + 1] : count;
-    variant *v = find_variant(d, d->ops + begin, end - begin);
+    int wait = 0;
+    variant *v = find_variant(d, d->ops + begin, end - begin, used, s, &wait);
     if (!v)
-      return -1;
+      return wait ? 1 : -1;
     if (d->in_flight_count) {
       // Encoding a new variant or patching one the GPU is reading must wait.
       if (v->saved < 0)
@@ -695,16 +742,26 @@ static int warm(qd_decoder *d, const uint32_t *starts, uint32_t segments,
                 uint32_t count) {
   for (uint32_t s = 0; s < segments; ++s) {
     uint32_t begin = starts[s], end = s + 1 < segments ? starts[s + 1] : count;
-    variant *v = find_variant(d, d->ops + begin, end - begin);
+    int wait = 0;
+    variant *v = find_variant(d, d->ops + begin, end - begin, NULL, 0, &wait);
     if (!v || prepare_variant(d, v, d->ops + begin, end - begin))
       return -1;
   }
   return 0;
 }
 
+uint32_t qd_decoder_evictions(const qd_decoder *d) { return d->evictions; }
+
+int qd_decoder_variant_limit(qd_decoder *d, uint32_t limit) {
+  if (limit < 8 || limit > VARIANTS || qd_decoder_variants(d) > limit)
+    return fail(d, "variant limit outside 8-256 or below the saved count");
+  d->variant_limit = limit;
+  return 0;
+}
+
 uint32_t qd_decoder_variants(const qd_decoder *d) {
   uint32_t n = 0;
-  while (n < VARIANTS && d->variants[n].saved >= 0)
+  while (n < d->variant_limit && d->variants[n].saved >= 0)
     ++n;
   return n;
 }
@@ -732,10 +789,13 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   // Graph structure depends on the bank, the row count and whether the rows
   // complete an index block; positions only change patched parameters.
   // Position 0 completes no block for up to three rows, position 3 does.
-  // A shape the request's capacity cannot hold fails to build and is skipped.
-  static const uint32_t positions[2] = {0, 3};
+  // From 1,025 keys attention takes the masked plan, so 1,028 and 1,031
+  // repeat them there. (Exactly 1,024 keys, a single step, is left to the
+  // loop.) A shape the request's capacity cannot hold fails to build and is
+  // skipped.
+  static const uint32_t positions[4] = {0, 3, 1028, 1031};
   for (uint32_t bank = 0; bank < 2; ++bank)
-    for (uint32_t p = 0; p < 2; ++p)
+    for (uint32_t p = 0; p < 4; ++p)
       for (uint32_t rows = 1; rows <= (depth && batch ? 4u : 1u); ++rows) {
         int status = depth ? qd_build_verify_rows(m, positions[p], bank, rows,
                                                   d->ops, MAX_OPS, &count)
@@ -756,7 +816,7 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
         return -1;
     }
   b.restore_count = 0;
-  for (uint32_t p = 0; p < 2; ++p)
+  for (uint32_t p = 0; p < 4; ++p)
     for (uint32_t rows = 1; rows <= depth; ++rows) {
       b.fold_rows = rows, b.fold_offset = positions[p];
       if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
@@ -766,9 +826,9 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   b.fold_rows = 0;
   // Each chained draft, with or without the copy for a following draft,
   // completing an index block or not.
-  for (uint32_t offset = 0; offset < 4; ++offset)
+  for (uint32_t offset = 0; offset < 8; ++offset)
     for (uint32_t n = 1; n <= depth; ++n) {
-      b.predicts = n, b.predict_offset = offset;
+      b.predicts = n, b.predict_offset = offset < 4 ? offset : 1024 + offset;
       if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
           warm(d, starts, segments, count))
         return -1;

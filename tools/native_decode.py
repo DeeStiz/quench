@@ -5,11 +5,12 @@ once; every decode step (PLE rows, graph patching, submission, argmax) runs
 in C. The native entry point will replace this binding.
 """
 import ctypes as ct
+import os
 
 import numpy as np
 
 PLE_PREFIX = "language_model.model.layers.1.ple."
-LIMIT = 1023  # the C graph covers positions below this
+LIMIT = 2051  # the C graph covers positions below this (src/decode_graph.h QD_DENSE_LIMIT)
 
 
 class Op(ct.Structure):
@@ -57,6 +58,9 @@ def declare(lib):
     lib.qd_decoder_prewarm.argtypes = [p, u, u, ct.c_int]
     lib.qd_decoder_variants.argtypes = [p]
     lib.qd_decoder_variants.restype = u
+    lib.qd_decoder_evictions.argtypes = [p]
+    lib.qd_decoder_evictions.restype = u
+    lib.qd_decoder_variant_limit.argtypes = [p, u]
     lib.qd_decoder_mtp.argtypes = [p, u, u, u, ct.c_int]
     lib.qd_decoder_head_offset.argtypes = [p]
     lib.qd_decoder_head_offset.restype = u
@@ -248,6 +252,10 @@ class NativeDecoder:
         self.remaining = 0
         lib = self.lib = model.lib
         self.handle = lib.qd_decoder_new(model.handle)
+        # Tests set QUENCH_TEST_VARIANT_LIMIT to force graph variant eviction.
+        limit = int(os.environ.get("QUENCH_TEST_VARIANT_LIMIT", "0"))
+        if self.handle and limit:
+            self.check(lib.qd_decoder_variant_limit(self.handle, limit))
         if not self.handle:
             raise RuntimeError("native decoder needs io.ids, io.positions, vocab.token and ple.packed")
         self.check(lib.qd_decoder_ple(self.handle, *ple_tables(ple.rows)))
@@ -348,6 +356,10 @@ class NativeDecoder:
                               "accepted": accepted, "target_calls": calls,
                               "verification_blocks": blocks,
                               "replayed_prefixes": 0}, list(drafts[:drafted])
+
+    def variants(self):
+        """(saved graph variants, evictions so far)."""
+        return self.lib.qd_decoder_variants(self.handle), self.lib.qd_decoder_evictions(self.handle)
 
     def prewarm(self, depth=0, vocab_limit=0, batch_verify=False):
         """Encode the graphs a run will replay; returns (seconds, saved variants)."""

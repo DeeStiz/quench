@@ -76,8 +76,8 @@ def run(a, ids, d, recorded):
     d.reuse_decode_layers = False
     d.direct_outputs = True
     d.fuse_decode_experts = True
-    if len(ids) + a.tokens > min(a.capacity, 1023):
-        raise SystemExit("prompt and tokens must stay below 1,024 and the capacity")
+    if len(ids) + a.tokens > min(a.capacity, 2051):
+        raise SystemExit("prompt and tokens must stay below 2,051 and the capacity")
 
     selected = []
 
@@ -170,7 +170,7 @@ def run(a, ids, d, recorded):
             if any(k == "pool_index" for k, *_ in built):
                 updates.add(t)
         # Outside the short-context regime the builder fails instead of building.
-        refused = [(1023, 0), (0, 2)] + ([(a.capacity, 0)] if a.capacity < 1023 else [])
+        refused = [(2051, 0), (0, 2)] + ([(a.capacity, 0)] if a.capacity < 2051 else [])
         for position, bank in refused:
             if not lib.qd_build(model, position, bank, ops, MAX_OPS, ct.byref(count)):
                 raise AssertionError(f"built position {position} bank {bank}")
