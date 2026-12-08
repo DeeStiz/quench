@@ -705,17 +705,31 @@ kernel void attention_dense_vector(device const B *q, device const B *k,
   }
 }
 // Match BF16 score and probability rounding for short-context attention.
+// MLX scores these rows with its wide GEMV: each of k_lanes lanes adds the
+// four-element dots it owns in each 4 * k_lanes-wide chunk, then halving
+// shuffles reduce the lanes. It uses 16 lanes from six rows above 64 keys.
 kernel void attention_bf16_probs(device const B *q, device const B *k,
-                                 device B *probs, PARAM, GROUP, LANE) {
+                                 device B *probs, PARAM, GROUP, LANE,
+                                 uint3 groups [[threadgroups_per_grid]]) {
   threadgroup float scores[128];
-  uint head = g.y * 16 + g.x, col = lane * 8, end = p[0] + g.y + 1;
-  float query[8];
-  for (uint j = 0; j < 8; ++j) query[j] = float(q[head * 256 + col + j]) * 0.0625f;
+  uint head = g.y * 16 + g.x, end = p[0] + g.y + 1;
+  uint k_lanes = groups.y >= 6 && p[0] + groups.y > 64 ? 16 : 32;
+  uint owner = lane % k_lanes, chunks = 64 / k_lanes;
+  float query[16];
+  for (uint c = 0; c < chunks; ++c)
+    for (uint j = 0; j < 4; ++j)
+      query[c * 4 + j] = float(q[head * 256 + (c * k_lanes + owner) * 4 + j]) * 0.0625f;
   for (uint pos = 0; pos < end; ++pos) {
-    uint base = ((g.x / 8) * p[1] + pos) * 256 + col;
+    uint base = ((g.x / 8) * p[1] + pos) * 256;
     float score = 0;
-    for (uint j = 0; j < 8; ++j) score = fma(query[j], float(k[base + j]), score);
-    score = simd_sum(score);
+    for (uint c = 0; c < chunks; ++c) {
+      uint d = base + (c * k_lanes + owner) * 4;
+      float part = query[c * 4] * float(k[d]);
+      for (uint j = 1; j < 4; ++j) part += query[c * 4 + j] * float(k[d + j]);
+      score += part;
+    }
+    for (ushort offset = k_lanes / 2; offset >= 1; offset >>= 1)
+      score += simd_shuffle_down(score, offset);
     if (!lane) scores[pos] = float(B(score));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
