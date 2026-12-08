@@ -110,7 +110,7 @@ class NativeMTP:
             if predict:
                 mixed, residual = self.engine.encode_mixer(
                     "mtp.hyper_connection_mixer", streams, rows, write=(branch, inject))
-                logits = self.vocabulary.project(mixed, rows, size=self.draft_vocab_limit)
+                logits = self.vocabulary.project(mixed, rows, size=self.draft_vocab_limit, plan_rows=1)
                 token = self.vocabulary.greedy(logits, size=self.draft_vocab_limit)
             d.flush()
             tail = d.view(residual, (rows, 8192), "uint16")[-1].copy() if predict else None

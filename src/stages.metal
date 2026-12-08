@@ -154,15 +154,36 @@ kernel void clear_counts(device atomic_uint *count, GLOBAL) {
 // exact ties.
 // The one-token router accumulates four adjacent products per lane before
 // advancing by 128. A one-ULP logit shift can change a selected BF16 score.
+// Router logits in pinned MLX's order: gemv for one row; for more, its wide
+// GEMV (unroll 8), where each of k_lanes lanes adds eight four-element dots per
+// pass and the passes in turn, with 16 lanes from six rows (over 64 outputs).
 kernel void moe_router_vector(device const B *x, device const B *w, device B *out,
-                              PARAM, GROUP, LANE) {
+                              PARAM, GROUP, LANE,
+                              uint3 groups [[threadgroups_per_grid]]) {
+  device const B *xr = x + g.y * p[0], *wr = w + g.x * p[0];
   float sum = 0;
-  for (uint block = 0; block < p[0]; block += 128) {
-    uint first = block + 4 * lane;
-    for (uint j = 0; j < 4; ++j)
-      sum = fma(float(x[g.y * p[0] + first + j]), float(w[g.x * p[0] + first + j]), sum);
+  ushort k_lanes = 32;
+  if (groups.y == 1) {
+    for (uint block = 0; block < p[0]; block += 128) {
+      uint first = block + 4 * lane;
+      for (uint j = 0; j < 4; ++j)
+        sum = fma(float(xr[first + j]), float(wr[first + j]), sum);
+    }
+  } else {
+    k_lanes = groups.y >= 6 && p[1] > 64 ? 16 : 32;
+    uint owner = lane % k_lanes;
+    for (uint base = 0; base < p[0] / 4; base += k_lanes * 8) {
+      float pass = 0;
+      for (uint i = 0; i < 8; ++i) {
+        uint e = (base + i * k_lanes + owner) * 4;
+        float dot = float(wr[e]) * float(xr[e]);
+        for (uint j = 1; j < 4; ++j) dot += float(wr[e + j]) * float(xr[e + j]);
+        pass += dot;
+      }
+      sum += pass;
+    }
   }
-  for (ushort stride = 16; stride; stride >>= 1)
+  for (ushort stride = k_lanes / 2; stride; stride >>= 1)
     sum += simd_shuffle_down(sum, stride);
   if (lane == 0) out[g.y * p[1] + g.x] = B(sum);
 }
@@ -179,13 +200,28 @@ inline void route_selected(device const B *logits, device uint *ids, device B *w
     mx = max(mx, v[j]);
   }
   mx = simd_max(mx);
-  for (uint j = 0; j < 8; j++) {
-    v[j] = exp(v[j] - mx);
-    sum += v[j];
+  if (p[0] > 1) {
+    // Several rows take MLX's softmax_single_row: 64 threads sum the
+    // exponentials of four contiguous logits each, each SIMD group reduces
+    // its threads, the two groups add, and every value is scaled by 1/sum.
+    for (uint part = 0; part < 2; part++) {
+      float local = 0;
+      for (uint i = 0; i < 4; i++)
+        local += fast::exp(float(logits[row * 256 + part * 128 + lane * 4 + i]) - mx);
+      sum += simd_sum(local);
+    }
+    float inv = 1 / sum;
+    for (uint j = 0; j < 8; j++)
+      v[j] = float(B(fast::exp(v[j] - mx) * inv));
+  } else {
+    for (uint j = 0; j < 8; j++) {
+      v[j] = exp(v[j] - mx);
+      sum += v[j];
+    }
+    sum = simd_sum(sum);
+    for (uint j = 0; j < 8; j++)
+      v[j] = float(B(v[j] / sum));
   }
-  sum = simd_sum(sum);
-  for (uint j = 0; j < 8; j++)
-    v[j] = float(B(v[j] / sum));
   float total = 0;
   for (uint r = 0; r < 8; r++) {
     float best = -1;

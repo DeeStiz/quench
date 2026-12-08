@@ -130,6 +130,79 @@ class StageTest(unittest.TestCase):
                 actual = d.read(probabilities, (rows, 16, 128), np.uint16)[..., :total]
                 np.testing.assert_array_equal(actual, expected)
 
+    def test_router_logits_follow_mlx_row_plans(self):
+        import mlx.core as mx
+
+        # One row uses MLX's gemv; more use its wide GEMV, with 16 lanes from
+        # six rows. Each order changes a few logits in ten thousand.
+        d = self.d
+        rng = np.random.default_rng(11)
+        for rows in (1, 2, 5, 6, 8):
+            with self.subTest(rows=rows):
+                for _ in range(24):
+                    x = mx.array(rng.standard_normal((rows, 2048))).astype(mx.bfloat16)
+                    w = mx.array(rng.standard_normal((256, 2048)) * 0.03).astype(mx.bfloat16)
+                    logits = d.alloc(rows * 256 * 2)
+                    d.op("moe_router_vector", [d.upload(np.asarray(x.view(mx.uint16))),
+                                               d.upload(np.asarray(w.view(mx.uint16))), logits],
+                         [2048, 256], (256, rows, 1))
+                    d.run()
+                    expected = np.asarray((x @ w.T).view(mx.uint16))
+                    np.testing.assert_array_equal(d.read(logits, (rows, 256), np.uint16), expected)
+
+    def test_routing_weights_follow_mlx_softmax_for_several_rows(self):
+        import mlx.core as mx
+
+        # Two to eight rows take mx.softmax(precise=True) before pinned oMLX's
+        # fused top-k renormalizes the descending top 8 in FP32. The plan reads
+        # only the chunk's row count, so one launch scores many 8-row chunks;
+        # the softmax order changes about one routing weight in 50,000.
+        d = self.d
+        rng = np.random.default_rng(12)
+        for plan in (2, 8):
+            rows = 131072
+            logits = mx.array(rng.standard_normal((rows, 256)) * 2).astype(mx.bfloat16)
+            ids, weights = d.alloc(rows * 8 * 4), d.alloc(rows * 8 * 2)
+            d.op("route_rows", [d.upload(np.asarray(logits.view(mx.uint16))), ids, weights], [plan], (rows, 1, 1))
+            d.run()
+            probs = np.asarray(mx.softmax(logits, axis=-1, precise=True).astype(mx.float32))
+            # Equal probabilities select the higher expert first.
+            order = np.stack([np.lexsort((-np.arange(256), -p))[:8] for p in probs])
+            chosen = np.take_along_axis(probs, order, -1)
+            total = np.zeros(rows, np.float32)
+            for j in range(8):
+                total = (total + chosen[:, j]).astype(np.float32)
+            expected = mx.array(chosen * (np.float32(1) / total)[:, None]).astype(mx.bfloat16)
+            actual_ids = d.read(ids, (rows, 8), np.uint32)
+            np.testing.assert_array_equal(np.sort(actual_ids, -1), np.sort(order, -1))
+            np.testing.assert_array_equal(d.read(weights, (rows, 8), np.uint16),
+                                          np.asarray(expected.view(mx.uint16)))
+
+    def test_head_rows_follow_mlx_quantized_plans(self):
+        import mlx.core as mx
+
+        # Pinned MLX projects the Q6 head with affine_qmv_wide for 2 to 5 rows
+        # and affine_qmv_nax for 6 to 16; each kernel reproduces one row.
+        d = self.d
+        rng = np.random.default_rng(13)
+        tokens = 2048
+        weight = mx.array(rng.standard_normal((tokens, 2048)) * 0.05).astype(mx.bfloat16)
+        codes, scales, biases = mx.quantize(weight, group_size=64, bits=6)
+        head = [d.upload(np.asarray(codes).view(np.uint8)),
+                d.upload(np.asarray(scales.view(mx.uint16))), d.upload(np.asarray(biases.view(mx.uint16)))]
+        for rows, kernel, groups, width in ((2, "wide", tokens // 8, 64), (5, "wide", tokens // 8, 64),
+                                            (6, "nax", tokens // 32, 256), (16, "nax", tokens // 32, 256)):
+            with self.subTest(rows=rows):
+                x = mx.array(rng.standard_normal((rows, 2048))).astype(mx.bfloat16)
+                expected = np.asarray(mx.quantized_matmul(x, codes, scales, biases, transpose=True,
+                                                          group_size=64, bits=6).view(mx.uint16))
+                hidden = d.upload(np.asarray(x.view(mx.uint16)))
+                for row in (0, rows - 1):
+                    out = d.alloc(tokens * 2)
+                    d.op(f"vocab_project_q6_{kernel}", [hidden, *head, out], [row, tokens], (groups, 1, 1), width)
+                    d.run()
+                    np.testing.assert_array_equal(d.read(out, (tokens,), np.uint16), expected[row])
+
     def test_recurrent_checkpoints_match_each_single_row_state(self):
         d = self.d
         rng = np.random.default_rng(38492)

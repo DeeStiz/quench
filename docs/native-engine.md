@@ -139,6 +139,10 @@ All 20 runs emitted the expected IDs, with nominal thermal state and no swap-out
 - Projections use `affine_short_batch`, or `affine_short_nax` for 6 to 8 rows of the delta qkv, z and out projections, attention and the shared expert. As in Python, the delta a and b projections never take `affine_short_nax`, and the one-column shared-expert gate uses `affine_vector`.
 - Experts are grouped, not fused: `route`, `expert_offsets` and `pack_tokens` sort the rows by expert into 32-row tiles, `affine_vector` in grouped mode runs the routed GLU, and `moe_scatter` combines it with the shared expert. With 8 rows the shared down projection uses `affine_staged_q8` and `sum_partitions`, which read the aligned copy bound as `<name>@aligned` when the file-backed tensor starts on an odd byte.
 - Attention uses `attention_dense_vector` for up to 4 rows below 1,024 keys and the masked partition plan from 1,024. For 5 to 8 rows it uses `attention_bf16_probs` and `_value` while the chunk ends below 128 tokens (scores are summed in the order of MLX's wide GEMV: 32 lanes, or 16 from six rows above 64 keys), and `attention_short_split` and its gate from 128 on.
+- Routing follows pinned MLX's order for several rows: `moe_router_vector` sums the router logits in its wide-GEMV order (as for attention scores), and `route` takes the probabilities from `mx.softmax(precise=True)` (64 threads each summing four contiguous exponentials, scaled by the reciprocal sum) before the top 8 are renormalized.
+- The last row's logits follow the plan MLX uses for the chunk's row count: `vocab_project_q6_wide` (affine_qmv_wide) for 2 to 5 rows and `vocab_project_q6_nax` (affine_qmv_nax's matrix-unit order, one row) for 6 to 8. Verification rows keep `vocab_project_q6`, the one-row order of oMLX's row-exact verifier.
+
+On a 2,052-ID prompt in 8-row chunks, all 257 prefill chunks and the first decode step now match pinned oMLX bit for bit at every layer boundary and in the logits; the first difference is at layer 23 of the second decode step (one row, 2,054 keys).
 
 The PLE buffer must hold the chunk's rows: `ple.packed` holds `size / 1280` rows.
 

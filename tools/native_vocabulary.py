@@ -8,6 +8,9 @@ class NativeVocabulary:
     # pinned MLX projects the Q6 head with its tiled matmul from 17 rows; the
     # last row's logits then follow that kernel's order, not the vector form.
     tiled_rows = 17
+    # Below that it uses affine_qmv_wide from 2 rows and affine_qmv_nax from
+    # 6, whose orders vocab_project_q6_wide and _nax follow for one row.
+    nax_rows = 6
 
     def __init__(self, device, handles):
         self.d = device
@@ -46,16 +49,27 @@ class NativeVocabulary:
                len(token_ids) * self.hidden_size, len(token_ids), streams)
         return output
 
-    def project(self, hidden, rows, row=-1, size=None):
+    def project(self, hidden, rows, row=-1, size=None, plan_rows=None):
+        """Logits of one row, in the order pinned MLX projects a chunk of
+        plan_rows (default rows); verify rows pass 1, its row-exact order."""
         if row < 0:
             row += rows
         if not 0 <= row < rows:
             raise ValueError("logit row outside the hidden state")
+        plan = rows if plan_rows is None else plan_rows
         size = self.size if size is None else size
         if not 1 <= size <= self.size:
             raise ValueError("invalid vocabulary projection size")
-        if rows >= self.tiled_rows:
+        if plan >= self.tiled_rows:
             return self._project_tiled(hidden, row)
+        if plan >= self.nax_rows and size % 32 == 0:
+            self.d.op("vocab_project_q6_nax", [hidden, *self.head, self.scores],
+                      [row, size], (size // 32, 1, 1), 256)
+            return self.scores
+        if plan >= 2:
+            self.d.op("vocab_project_q6_wide", [hidden, *self.head, self.scores],
+                      [row, size], ((size + 7) // 8, 1, 1), 64)
+            return self.scores
         self.d.op("vocab_project_q6", [hidden, *self.head, self.scores],
                   [row, size], ((size + 7) // 8, 1, 1), 64)
         return self.scores
@@ -102,7 +116,7 @@ class NativeVocabulary:
                  [hidden, *self.head, self.batch_scores[rows]],
                  [self.size], ((self.size + 7) // 8, 1, 1), 64)
         for row in range(rows):
-            logits = self.batch_scores[rows] if rows in (3, 4) else self.project(hidden, rows, row)
+            logits = self.batch_scores[rows] if rows in (3, 4) else self.project(hidden, rows, row, plan_rows=1)
             offset = row * self.size if rows in (3, 4) else 0
             d.op("vocab_argmax", [logits, d.dummy, self.winners],
                  [self.size, self.blocks, 0, offset], (self.blocks, 1, 1), 256)

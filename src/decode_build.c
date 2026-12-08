@@ -1165,6 +1165,25 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
 // rows trunk tokens from position. verify: NativeTarget.verify (2-4 rows,
 // per-row argmax). Otherwise NativeForward.forward for 1-8 rows; logits
 // appends the last row's projection and argmax into vocab.token.
+// NativeVocabulary.project: one row of the Q6 head into m->scores, in the
+// order pinned MLX uses for a chunk of `rows` (vector for one row, wide GEMV
+// from 2, matrix unit from 6). Chunks here stay below the 17-row tiled
+// projection.
+static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
+  if (rows >= 6)
+    OP(m, "vocab_project_q6_nax",
+       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(row, VOCAB), VOCAB / 32, 1, 1, 256);
+  else if (rows >= 2)
+    OP(m, "vocab_project_q6_wide",
+       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(row, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
+  else
+    OP(m, "vocab_project_q6",
+       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(row, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
+}
+
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
                        uint32_t rows, int verify, int logits, qd_op *ops,
                        uint32_t max, uint32_t *count) {
@@ -1226,9 +1245,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   uint32_t blocks = (VOCAB + 255) / 256;
   if (!verify && logits) {
     // NativeVocabulary.project of the last row, then greedy.
-    OP(m, "vocab_project_q6",
-       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
-       P(rows - 1, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
+    head_project(m, rows, rows - 1);
     OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
        P(VOCAB, blocks, 0), blocks, 1, 1, 256);
     OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1),
@@ -1244,10 +1261,8 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
       uint32_t logits = batch ? batch : m->scores;
       uint32_t offset = batch ? row * VOCAB : 0;
       uint32_t out = row ? m->row_tokens[row] : m->row_token;
-      if (!batch)
-        OP(m, "vocab_project_q6",
-           B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
-           P(row, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
+      if (!batch) // Verify rows follow pinned oMLX's row-exact one-row order.
+        head_project(m, 1, row);
       OP(m, "vocab_argmax", B(logits, m->dummy, m->winners),
          P(VOCAB, blocks, 0, offset), blocks, 1, 1, 256);
       OP(m, "vocab_argmax", B(logits, m->winners, out), P(blocks, 1, 1, offset),
