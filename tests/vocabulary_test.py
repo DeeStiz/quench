@@ -7,13 +7,13 @@ import mlx.core as mx
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from native_stages import Device
+from native_forward import ForwardDevice
 from native_vocabulary import NativeVocabulary
 
 
 class VocabularyTest(unittest.TestCase):
     def test_fixed_token_math(self):
-        d = Device("build/stage_device.dylib", "build/stages.metallib")
+        d = ForwardDevice("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(d.close)
         mx.random.seed(31)
         small = 128
@@ -41,6 +41,18 @@ class VocabularyTest(unittest.TestCase):
         a = d.read(score, (small,), "uint16")
         expected = np.array(reference.view(mx.uint16))[0]
         np.testing.assert_array_equal(a, expected)
+        # Draft shortlists keep the full verifier vocabulary untouched and must
+        # handle sizes that do not end on a projection or argmax block.
+        for size in (1, 67, small):
+            logits = vocab.project(hidden, 4, 2, size=size)
+            token = vocab.greedy(logits, size=size)
+            scores = (expected[:size].astype(np.uint32) << 16).view(np.float32)
+            self.assertEqual(token, int(np.argmax(scores)))
+        for size in (0, small + 1):
+            with self.assertRaises(ValueError):
+                vocab.project(hidden, 4, 2, size=size)
+            with self.assertRaises(ValueError):
+                vocab.greedy(score, size=size)
         # The fused verifier projection must retain the single-row arithmetic.
         for rows, kernel in ((3, "vocab_project_q6_three"), (4, "vocab_project_q6_four")):
             serial = [d.alloc(small * 2) for _ in range(rows)]
