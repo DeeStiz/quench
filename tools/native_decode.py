@@ -50,6 +50,9 @@ def declare(lib):
     lib.qd_decoder_phase_seconds.restype = ct.c_double
     lib.qd_build_verify_rows.argtypes = [p, u, u, u, ct.POINTER(Op), u, P32]
     lib.qd_build_restore.argtypes = [p, u, u, u, ct.POINTER(Op), u, P32]
+    lib.qd_decoder_prewarm.argtypes = [p, u, u, ct.c_int]
+    lib.qd_decoder_variants.argtypes = [p]
+    lib.qd_decoder_variants.restype = u
     lib.qd_decoder_mtp.argtypes = [p, u, u, u, ct.c_int]
     lib.qd_decoder_head_offset.argtypes = [p]
     lib.qd_decoder_head_offset.restype = u
@@ -274,6 +277,13 @@ class NativeDecoder:
                               "accepted": accepted, "target_calls": calls,
                               "verification_blocks": blocks,
                               "replayed_prefixes": 0}, list(drafts[:drafted])
+
+    def prewarm(self, depth=0, vocab_limit=0, batch_verify=False):
+        """Encode the graphs a run will replay; returns (seconds, saved variants)."""
+        from time import perf_counter
+        start = perf_counter()
+        self.check(self.lib.qd_decoder_prewarm(self.handle, depth, vocab_limit, int(batch_verify)))
+        return perf_counter() - start, self.lib.qd_decoder_variants(self.handle)
 
     def finish(self):
         """Advance the Python session to the native position."""

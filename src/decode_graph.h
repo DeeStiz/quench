@@ -139,6 +139,13 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
 int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                    uint32_t head_offset, int batch);
 uint32_t qd_decoder_head_offset(const qd_decoder *d);
+// Encode and save the graphs a run will replay before it starts: plain
+// decode (depth 0) or the MTP loop at this depth, draft limit and verifier.
+// Shapes the model's capacity cannot hold are skipped. The loop still
+// encodes any shape it meets that was not warmed.
+int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
+                       int batch);
+uint32_t qd_decoder_variants(const qd_decoder *d);
 // Generate max_tokens starting with first, whose trunk residual is
 // first_hidden (8192 BF16 values); the last token stays pending. drafts, if
 // not NULL, receives every draft guess (at most max_tokens * depth). stats

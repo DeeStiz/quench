@@ -72,6 +72,13 @@ def generate(a, device, resources):
         resources.callback(model.close)
         native = NativeDecoder(model, engine, ple)
         resources.callback(native.close)
+    # Encode the graphs the C loop will replay before the request starts, as a
+    # server would at model load; reported separately from decode.
+    prewarm = None
+    if not a.no_prewarm and (native or native_mtp):
+        seconds, variants = (native_mtp.prewarm(a.mtp, head.draft_vocab_limit, a.experimental_batch_verify)
+                             if native_mtp else native.prewarm())
+        prewarm = dict(seconds=round(seconds, 4), variants=variants)
     native_steps = 0
     native_phases = None
     ready = perf_counter()
@@ -180,7 +187,7 @@ def generate(a, device, resources):
                 step_s=timings, decode_wall_s=decode_wall,
                 decode_gpu_s=decode_gpu, decode_process_cpu_s=decode_cpu,
                 decode_tokens_s=(a.tokens - 1)/decode_wall if a.tokens > 1 else None,
-                native_decode_steps=native_steps, native_host_ms_per_token=native_phases,
+                native_decode_steps=native_steps, native_prewarm=prewarm, native_host_ms_per_token=native_phases,
                 diagnostics=bool(a.boundaries), saved_layers=len(device.saved_layers),
                 dispatch_profile=summarize_profile(device.profile, a.tokens - 1) if a.profile_dispatches else None)
 
@@ -226,6 +233,8 @@ def main():
                    help="copy each layer output into the next layer's persistent scratch")
     p.add_argument("--python-decode", action="store_true",
                    help="decode in the Python runner instead of the native C loop (control)")
+    p.add_argument("--no-prewarm", action="store_true",
+                   help="encode native graphs on first use during decode instead of at setup (control)")
     p.add_argument("--rebuild-layers", action="store_true", help="measure the per-token encoder control")
     p.add_argument("--unfused-experts", action="store_true", help="measure the grouped expert path during decode")
     p.add_argument("--build", type=Path, default=ROOT / "build")

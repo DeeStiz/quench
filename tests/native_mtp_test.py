@@ -142,6 +142,8 @@ def run(a, ids, d):
                 cases |= block_cases(events, a.batch)
 
                 restore()
+                # Graphs encoded at other positions are then patched for this run.
+                decoder.prewarm(depth, head.draft_vocab_limit, a.batch)
                 decoder.start()
                 c_ids, c_stats, c_drafts = decoder.speculate(head, first, first_hidden, a.tokens, depth,
                                                              batch_verify=a.batch)
