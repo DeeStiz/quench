@@ -165,10 +165,25 @@ Medians of three runs, 31 post-first-ID tokens:
 
 The first run of each batched configuration was slower, at 73–93 tokens/s.
 
+### On current main
+
+After the PLE and kernel changes (`ba7c117`), three rounds of 64 outputs per prompt, cached rows, median tokens/s:
+
+| Prompt | Base | Depth 2, batch verify | Depth 2, batch verify, 32,768-ID draft vocabulary | Accepted / proposed | Target calls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Coding | 107.5 | 148.0 | 161.6 | 39 / 48 | 24 |
+| Reasoning | 107.4 | 147.1 | 157.5 | 39 / 46 | 24 |
+| Japan | 107.4 | 115.7 | 120.8 | 31 / 64 | 32 |
+| Coffee | 108.4 | 109.6 | 119.3 | 30 / 66 | 33 |
+
+Every mode emitted the same IDs for each prompt. Coding and reasoning matched the IDs recorded in the earlier pinned-oMLX matched runs. These are native-only numbers: the pinned reference could not load under the host memory guard while other applications were open.
+
+With `--profile-dispatches host`, depth-2 coding took 391 ms of wall time and 314 ms of GPU time over 63 tokens, in 99 submissions. Host time is now about 1.2 ms per token, roughly 20% of the wall. About 0.4 ms of that is inside the submission call (encode, commit to GPU start, wake). The rest is Python graph building and bookkeeping between submissions.
+
 ## What this implies
 
 1. **Read PLE rows concurrently.** Done: see [Concurrent PLE row reads](#concurrent-ple-row-reads).
 2. **Speed up the weight-streaming kernels.** Partly done: see [One-row projection and block injection kernels](#one-row-projection-and-block-injection-kernels). The projections now reach 470–530 GB/s in isolation. `hc_window_up8` is already near 410 GB/s.
 3. **Deprioritize fusion that only cuts dispatches.** Removing the short DeltaNet, norm and residual steps would save little GPU time on its own.
 4. **Host submission is a small lever.** Encode plus commit-to-start is about 0.35 ms per token with cached rows.
-5. **Use depth 2 with the batched verifier for MTP.** It is the only depth here that beat base decode.
+5. **Use depth 2 with the batched verifier for MTP.** It is the only depth here that beat base decode. On current main it reaches 158–162 tokens/s on coding and reasoning with the draft vocabulary. The next lever there is host time between submissions.
