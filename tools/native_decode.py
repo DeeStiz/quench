@@ -1,0 +1,210 @@
+"""Hand one-row greedy decode to the native C loop (src/decode_loop.c).
+
+Python only binds the C model to the runner's weights, state and PLE tables
+once; every decode step (PLE rows, graph patching, submission, argmax) runs
+in C. The native entry point will replace this binding.
+"""
+import ctypes as ct
+
+import numpy as np
+
+PLE_PREFIX = "language_model.model.layers.1.ple."
+LIMIT = 1023  # the C graph covers positions below this
+
+
+class Op(ct.Structure):
+    _fields_ = [("kernel", ct.c_char_p), ("buffers", ct.c_uint32 * 15), ("params", ct.c_uint32 * 8),
+                ("groups", ct.c_uint32 * 3), ("width", ct.c_uint32), ("count", ct.c_uint8)]
+
+
+def declare(lib):
+    u, p, u64 = ct.c_uint32, ct.c_void_p, ct.c_uint64
+    lib.qd_model_new.argtypes = [u, u, ct.POINTER(ct.c_uint8), u]
+    lib.qd_model_new.restype = p
+    lib.qd_model_free.argtypes = [p]
+    lib.qd_error.argtypes = [p]
+    lib.qd_error.restype = ct.c_char_p
+    lib.qd_bind.argtypes = [p, ct.c_char_p, u, u64]
+    lib.qd_prepare.argtypes = [p]
+    lib.qd_build.argtypes = [p, u, u, ct.POINTER(Op), u, ct.POINTER(u)]
+    lib.qd_plan_ops.argtypes = [ct.POINTER(Op), u, ct.POINTER(ct.c_uint8)]
+    lib.qd_submit.argtypes = [ct.POINTER(Op), u]
+    lib.qd_submit.restype = ct.c_double
+    lib.qd_decoder_new.argtypes = [p]
+    lib.qd_decoder_new.restype = p
+    lib.qd_decoder_free.argtypes = [p]
+    lib.qd_decoder_error.argtypes = [p]
+    lib.qd_decoder_error.restype = ct.c_char_p
+    P64, P32 = ct.POINTER(u64), ct.POINTER(u)
+    lib.qd_decoder_ple.argtypes = [p, u64, P64, P64, P64, u, ct.POINTER(ct.c_int32), P64, P32, P64]
+    lib.qd_decoder_start.argtypes = [p, u, u, u, u]
+    lib.qd_decoder_state.argtypes = [p, P32, P32, P32, P32]
+    lib.qd_decoder_state.restype = None
+    lib.qd_decoder_gpu_seconds.argtypes = [p]
+    lib.qd_decoder_gpu_seconds.restype = ct.c_double
+    lib.qd_decoder_step.argtypes = [p, u, P32]
+    lib.qd_decoder_run.argtypes = [p, u, u, P32, ct.POINTER(ct.c_double)]
+    lib.qd_decoder_phase_seconds.argtypes = [p, u]
+    lib.qd_decoder_phase_seconds.restype = ct.c_double
+
+
+def persistent_state(engine, ple):
+    """Role name -> handle for state the decode graph reads or writes."""
+    boundary, output, gate, residuals, mixed, positions = engine._storage(32)
+    state = {"ple.conv_state": ple.conv_state, "io.residual.0": residuals[0], "io.residual.1": residuals[1]}
+    for prefix, banks in engine.recurrent.items():
+        i = int(prefix.rsplit(".", 1)[1])
+        for bank, (conv, rec) in enumerate(banks):
+            state[f"state.layers.{i}.conv.{bank}"] = conv
+            state[f"state.layers.{i}.recurrent.{bank}"] = rec
+    for prefix, cache in engine.attention.items():
+        i = int(prefix.rsplit(".", 1)[1])
+        roles = dict(keys=cache.k, values=cache.v, index=cache.index, positions=cache.positions)
+        if cache.bank is not None:
+            roles.update(bank=cache.bank, pooled=cache.pooled, block_positions=cache.block_positions)
+        for role, handle in roles.items():
+            state[f"state.layers.{i}.{role}"] = handle
+    return state
+
+
+class NativeModel:
+    """A prepared C decode graph bound to the Python runner's buffers."""
+
+    def __init__(self, device, weights, engine, vocab, ple, packed=None):
+        d = self.d = device
+        self.lib = lib = d.api
+        declare(lib)
+        kinds = [0 if k == "linear_attention" else 1 for k in engine.types]
+        self.handle = lib.qd_model_new(engine.capacity, len(kinds), (ct.c_uint8 * len(kinds))(*kinds),
+                                       min(engine.ple_layers))
+        if not self.handle:
+            raise RuntimeError("invalid native decode model")
+        self.bound = {}
+        try:
+            for name, handle in d.resident.items():
+                self.bind(name, handle)
+            for prefix in engine.attention:
+                base = prefix + ".self_attn.indexer.index_qk_proj."
+                for suffix in ("weight", "scales", "biases"):
+                    self.bind(f"{base}{suffix}[512:640]", d.upload(weights.tensor(base + suffix)[..., 512:640, :]))
+            for name, handle in ple.params.items():
+                if PLE_PREFIX + name not in self.bound:
+                    self.bind(PLE_PREFIX + name, handle)
+            boundary, output, gate, _, mixed, positions = engine._storage(32)
+            key = 32, 4
+            if key not in vocab.embedding_buffers:
+                vocab.embedding_buffers[key] = d.persistent_alloc(32 * 4), d.persistent_alloc(32 * 4 * 2048 * 2)
+            ids, embedded = vocab.embedding_buffers[key]
+            self.packed = d.persistent_alloc(16 * 80) if packed is None else packed
+            roles = {"dummy": d.dummy, "io.ids": ids, "io.embedded": embedded, "io.positions": positions,
+                     "io.boundary": boundary, "io.output": output, "io.gate": gate, "io.mixed": mixed,
+                     "vocab.scores": vocab.scores, "vocab.winners": vocab.winners, "vocab.token": vocab.token,
+                     "ple.packed": self.packed, **persistent_state(engine, ple)}
+            for name, handle in roles.items():
+                self.bind(name, handle)
+            self.check(lib.qd_prepare(self.handle), "prepare")
+        except BaseException:
+            self.close()
+            raise
+
+    def bind(self, name, handle):
+        self.check(self.lib.qd_bind(self.handle, name.encode(), handle, self.d.sizes[handle]), "bind " + name)
+        self.bound[name] = handle
+
+    def check(self, status, what):
+        if status:
+            raise RuntimeError(f"{what}: {self.lib.qd_error(self.handle).decode()}")
+
+    def close(self):
+        if self.handle:
+            self.lib.qd_model_free(self.handle)
+            self.handle = None
+
+
+class NativeDecoder:
+    """Greedy decode steps in C, continuing the Python runner's session."""
+
+    def __init__(self, model, engine, ple):
+        self.model, self.engine, self.ple = model, engine, ple
+        self.remaining = 0
+        lib = self.lib = model.lib
+        self.handle = lib.qd_decoder_new(model.handle)
+        if not self.handle:
+            raise RuntimeError("native decoder needs io.ids, io.positions, vocab.token and ple.packed")
+        rows = ple.rows
+        fds, starts, strides, counts = [], [], [], []
+        previous = 0
+        for parts, stop in zip(rows.tables, rows.stops):
+            for fd, offset, stride in parts:
+                fds.append(fd)
+                starts.append(offset)
+                strides.append(stride)
+            counts.append(stop - previous)
+            previous = stop
+        u64 = ct.c_uint64
+        self.check(lib.qd_decoder_ple(
+            self.handle, rows.eos, (u64 * 3)(*rows.multipliers), (u64 * 16)(*rows.sizes),
+            (u64 * 16)(*rows.offsets), len(counts), (ct.c_int32 * len(fds))(*fds),
+            (u64 * len(starts))(*starts), (ct.c_uint32 * len(strides))(*strides),
+            (u64 * len(counts))(*counts)))
+
+    def check(self, status):
+        if status:
+            raise RuntimeError("native decode: " + self.lib.qd_decoder_error(self.handle).decode())
+
+    def available(self):
+        return self.engine.position < min(LIMIT, self.engine.capacity)
+
+    def gpu_seconds(self):
+        return self.lib.qd_decoder_gpu_seconds(self.handle)
+
+    def start(self):
+        """Continue from the Python session's current position."""
+        e, ple = self.engine, self.ple
+        # Steps the C graph can take before the attention layout changes.
+        self.remaining = max(0, min(LIMIT, e.capacity) - e.position)
+        if e.failed or e.d.graph or ple.position != e.position:
+            raise RuntimeError("the Python session cannot hand over")
+        self.check(self.lib.qd_decoder_start(self.handle, e.position, e.bank, *ple.history))
+        self.gpu_start = self.gpu_seconds()
+
+    def run(self, token, count):
+        """Decode count tokens after token in C; returns the IDs and step times."""
+        out, seconds = (ct.c_uint32 * count)(), (ct.c_double * count)()
+        status = self.lib.qd_decoder_run(self.handle, token, count, out, seconds)
+        if status:
+            self.engine.failed = True
+            self.check(status)
+        return list(out), list(seconds)
+
+    def step(self, token):
+        result = ct.c_uint32()
+        status = self.lib.qd_decoder_step(self.handle, token, ct.byref(result))
+        if status:
+            self.engine.failed = True
+            self.check(status)
+        return result.value
+
+    def finish(self):
+        """Advance the Python session to the native position."""
+        values = [ct.c_uint32() for _ in range(4)]
+        self.lib.qd_decoder_state(self.handle, *(ct.byref(v) for v in values))
+        position, bank, older, last = (v.value for v in values)
+        e, ple = self.engine, self.ple
+        e.serial += position - e.position
+        e.position, e.bank = position, bank
+        e.last_residual = e._storage(32)[3][bank]
+        ple.position, ple.history = position, (older, last)
+        gpu = self.lib.qd_decoder_gpu_seconds(self.handle) - self.gpu_start
+        e.d.gpu_seconds += gpu
+        return gpu
+
+    PHASES = ("build", "patch", "setup", "encode", "commit", "gpu_start", "wake", "ple_wait")
+
+    def phases(self):
+        return {name: self.lib.qd_decoder_phase_seconds(self.handle, i) for i, name in enumerate(self.PHASES)}
+
+    def close(self):
+        if self.handle:
+            self.lib.qd_decoder_free(self.handle)
+            self.handle = None

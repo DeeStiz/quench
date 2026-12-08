@@ -368,7 +368,12 @@ static double uptime(void) {
 // barrier[i - begin] selects a full dispatch barrier before op i; NULL keeps
 // one before every op after the first. Omitting a barrier between dependent
 // ops races, so callers may do that only for timing probes.
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
+// As stage_run_mask, calling ready(context) after encoding and before the
+// commit; a nonzero result abandons the submission. Host work the GPU needs
+// only at execution, such as reading file rows into a shared buffer, can
+// overlap the encoding this way.
+double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
+                           int (*ready)(void *), void *context) {
   if (begin >= end || end > ops.count)
     return -1;
   @autoreleasepool {
@@ -428,6 +433,9 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
     [enc endEncoding];
     [command endCommandBuffer];
     double encoded = uptime();
+    if (ready && ready(context))
+      return -1;
+    encoded = uptime(); // the commit phase excludes the wait
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
     __block NSError *failure = nil;
@@ -464,6 +472,9 @@ double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
     phases[4] = woke - gpu_end;
     return woke - start;
   }
+}
+double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
+  return stage_run_mask_then(begin, end, barrier, NULL, NULL);
 }
 double stage_run_range(uint32_t begin, uint32_t end) {
   return stage_run_mask(begin, end, NULL);

@@ -3,7 +3,7 @@
 The inference path is moving from the Python runner into C, Objective-C (only to bridge Apple frameworks) and Metal. Python remains for tests and tooling, such as parity checks and benchmark drivers. The work proceeds in four steps, each verified against the Python runner before it replaces anything:
 
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
-2. **Decode loop.** Build the graph once, patch positions and the recurrent bank, submit, then take the argmax and next PLE rows in C.
+2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
 3. **MTP loop.** Draft and verify in C.
 4. **Prefill and request entry point.** Load the checkpoint, prefill and serve a request in C.
 
@@ -14,6 +14,41 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 The builder covers the short-context regime: one row, fused experts and dense attention while the position plus one is below 1,024. It refuses positions outside that range. It emits the block-index update on every fourth token when the cache capacity exceeds 2,048. Scratch comes from a size-keyed arena reset at each layer, the same allocation order as `ForwardDevice.scratch_scope`, so buffer aliasing and the barrier plan match the Python runner.
 
 Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`) and state by role, such as `state.layers.0.conv.1`. Until step 4, the test binds the builder to the Python runner's buffers.
+
+## Decode loop
+
+`src/decode_loop.c` runs greedy one-row decode steps over a prepared model. Each step:
+
+1. Hashes the token's 16 PLE n-gram rows and starts reading them on a background queue.
+2. Rebuilds the `qd_op` list, which takes about 0.02 ms.
+3. Selects a saved encoding of the graph. There is one variant per recurrent bank, with or without the block-index update.
+4. Checks that the kernels, buffers and threadgroups still match the saved variant, and patches only the parameters that changed.
+5. Waits for the rows after encoding, then commits and reads the argmax.
+
+Each variant is encoded once. A failed row read abandons the step before anything is committed, so the session state is unchanged. A failed submission or nonfinite logits stop the session.
+
+`qd_decoder_run` takes all of these steps in one call. `tools/native_generate.py` hands decode to it after prefill when no MTP head, boundary capture, profiling or control flag is set. It returns to the Python runner at position 1,023 and reports `native_decode_steps` and `native_host_ms_per_token`. `--python-decode` keeps the Python steps as the control. `tools/native_decode.py` binds the loop to the runner's buffers and PLE tables once per request until step 4.
+
+On December 8, 2026, five alternating fresh-process pairs per prompt used the coding and reasoning prompts from the MTP measurements, 64 tokens, chunk 8 and the oMLX prefill schedule:
+
+| Prompt | Native loop | Python decode | Pairs won |
+| --- | --- | --- | --- |
+| Coding | 110.8 tok/s | 104.5 tok/s | 5 of 5 |
+| Reasoning | 110.3 tok/s | 105.1 tok/s | 5 of 5 |
+
+These are medians. All 20 runs emitted the expected IDs, with nominal thermal state and no swap-outs. Median GPU time per token was 8.35–8.4 ms on both paths, and process CPU per token fell from about 1.8 ms to 1.2–1.4 ms. An earlier set of pairs, which called the C step once per token from Python, measured 110.2 against 101.5 and 108.7 against 101.6 tok/s.
+
+Host time per native step averaged:
+
+| Phase | Time per step |
+| --- | --- |
+| Encoding 1,288 dispatches | 0.24 ms |
+| Commit to GPU start | 0.11 ms |
+| GPU end to wake | 0.10 ms |
+| One-time variant encoding, spread over the run | about 0.1 ms |
+| Waiting for PLE rows after encoding | 0 |
+
+Reading the rows before encoding, as the first version did, cost 0.33 ms per token and gave no gain over Python decode. The PLE rows were in the page cache in these runs.
 
 ## Checks
 
@@ -31,7 +66,7 @@ After a Python prefill, it compares every Python decode token with the C graph f
 - Bound buffers must be identical, and scratch buffers must correspond one to one across all tokens.
 - The barrier plans must be identical.
 
-It then restores the post-prefill state, decodes the same tokens by submitting the C graph, and requires identical IDs, full-vocabulary logits and persistent state.
+It then restores the post-prefill state twice and decodes the same tokens, first by submitting the C graph and then with the native decode loop. Each time it requires identical IDs, full-vocabulary logits and persistent state.
 
 On December 8, 2026 the test passed in these configurations, all using the coding and reasoning prompts from the MTP measurements:
 
