@@ -73,7 +73,7 @@ static const qd_signature signatures[] = {
     {"attention_bf16_value", 4, BIT(3), 0},
     {"attention_short_split", 4, BIT(3), 0},
     {"attention_short_split_gate", 3, BIT(2), 0},
-    {"affine_staged_q8", 7, BIT(4), 0},
+    {"affine_staged_q8", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"sum_partitions", 2, BIT(1), 0},
     // Dense attention from 1,024 keys.
     {"attention_masked_partition", 5, BIT(4), 0},

@@ -54,23 +54,39 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
 }
 
 #include "bf16_gate.h"
+#include "file_affine.h"
+
+// Code i of 32 packed in BITS words, before masking.
+template <uint BITS> inline uint code(thread const uint *raw, uint i) {
+  if constexpr (BITS == 6) {
+    uint bit = 6 * i, word = bit / 32, shift = bit % 32;
+    uint low = raw[word] >> shift;
+    return shift > 26 ? low | (raw[word + 1] << (32 - shift)) : low;
+  } else {
+    constexpr uint PER = 32 / BITS;
+    return raw[i / PER] >> (BITS * (i % PER));
+  }
+}
 
 template <uint BITS, uint ROWS>
-inline void staged_accumulate(device const B *x, device const uint *codes,
-                              device const B *scales, device const B *biases,
+inline void staged_accumulate(device const B *x, device const FileWord *codes,
+                              device const FileBF16 *scales,
+                              device const FileBF16 *biases,
                               uint k, uint n, uint group, uint begin, uint end,
                               uint row, uint col, uint limit, uint expert,
                               threadgroup B *weights, uint sg, uint lane,
                               thread F8 (&acc)[4], uint source_mask = 63) {
-  // Each thread dequantizes 32 values of one output channel.
-  constexpr uint WORDS = BITS, PER = 32 / BITS, MASK = (1u << BITS) - 1;
+  // Each thread dequantizes 32 values of one output channel: BITS words,
+  // which start on a word for 4, 6 and 8 bits. Six-bit codes form a
+  // little-endian bit stream (MLX packs four in three bytes).
+  constexpr uint WORDS = BITS, MASK = (1u << BITS) - 1;
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
   uint value = (expert * n + col + (channel & source_mask)) * k + shift;
   uint raw[WORDS];
   float scale, bias;
 #define FETCH(first)                                                           \
   {                                                                            \
-    device const uint *word = codes + (value + (first)) / PER;                 \
+    device const FileWord *word = codes + (value + (first)) / 32 * BITS;       \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < WORDS; i++)                                           \
       raw[i] = word[i];                                                        \
@@ -82,8 +98,7 @@ inline void staged_accumulate(device const B *x, device const uint *codes,
     B v[32];                                                                   \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < 32; i++)                                              \
-      v[i] = B(fma(float((raw[i / PER] >> (BITS * (i % PER))) & MASK), scale,  \
-                   bias));                                                     \
+      v[i] = B(fma(float(code<BITS>(raw, i) & MASK), scale, bias));            \
     threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;    \
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < 32; i += 8)                                           \
@@ -175,14 +190,14 @@ inline void staged_accumulate(device const B *x, device const uint *codes,
 // grouping mode 1 pads runs to 32 rows and mode 2 to 16. With K partitions,
 // grid z selects one and the FP32 partial sums go to sum_partitions.
 template <uint BITS, uint ROWS, bool GLU = false>
-inline void staged(device const B *x, device const uint *codes,
-                   device const B *scales, device const B *biases,
+inline void staged(device const B *x, device const FileWord *codes,
+                   device const FileBF16 *scales, device const FileBF16 *biases,
                    device void *out, device const uint *owner,
                    device const uint *runs, constant uint *p,
                    threadgroup B *weights, uint3 g, uint sg, uint lane,
-                   device const uint *up_codes = nullptr,
-                   device const B *up_scales = nullptr,
-                   device const B *up_biases = nullptr) {
+                   device const FileWord *up_codes = nullptr,
+                   device const FileBF16 *up_scales = nullptr,
+                   device const FileBF16 *up_biases = nullptr) {
   uint k = p[0], n = p[1], m = p[2], group = p[3], parts = p[5];
   uint begin = g.z * (k / parts), end = begin + k / parts;
   uint col = g.x * 64, row = g.y * ROWS, limit, expert = 0;
@@ -233,8 +248,9 @@ inline void staged(device const B *x, device const uint *codes,
 }
 
 #define STAGED_KERNEL(NAME, BITS, ROWS)                                              \
-  kernel void NAME(device const B *x, device const uint *codes,                \
-                   device const B *scales, device const B *biases,             \
+  kernel void NAME(device const B *x, device const FileWord *codes,            \
+                   device const FileBF16 *scales,                              \
+                   device const FileBF16 *biases,                              \
                    device void *out, device const uint *owner,                 \
                    device const uint *runs, constant uint *p [[buffer(15)]],   \
                    uint3 g [[threadgroup_position_in_grid]],                   \
@@ -246,15 +262,19 @@ inline void staged(device const B *x, device const uint *codes,
   }
 STAGED_KERNEL(affine_staged_q4, 4, 64)
 STAGED_KERNEL(affine_staged_q8, 8, 64)
+STAGED_KERNEL(affine_staged_q6, 6, 64)
 STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
 STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
 
 // A mixed 64-channel tile uses the same left fragment for 32 QKV and 32 Z
 // channels. The wider QKV projection finishes in ordinary 64-channel tiles.
-kernel void delta_qkv_z(device const B *x, device const uint *qkv_codes,
-                        device const B *qkv_scales, device const B *qkv_biases,
-                        device const uint *z_codes, device const B *z_scales,
-                        device const B *z_biases, device B *qkv, device B *z,
+kernel void delta_qkv_z(device const B *x, device const FileWord *qkv_codes,
+                        device const FileBF16 *qkv_scales,
+                        device const FileBF16 *qkv_biases,
+                        device const FileWord *z_codes,
+                        device const FileBF16 *z_scales,
+                        device const FileBF16 *z_biases, device B *qkv,
+                        device B *z,
                         constant uint *p [[buffer(15)]],
                         uint3 g [[threadgroup_position_in_grid]],
                         uint sg [[simdgroup_index_in_threadgroup]],
@@ -290,10 +310,11 @@ kernel void delta_qkv_z(device const B *x, device const uint *qkv_codes,
 }
 
 kernel void affine_staged_q4_glu(
-    device const B *x, device const uint *gate, device const B *gate_scales,
-    device const B *gate_biases, device B *out, device const uint *owner,
-    device const uint *runs, device const uint *up, device const B *up_scales,
-    device const B *up_biases, constant uint *p [[buffer(15)]],
+    device const B *x, device const FileWord *gate,
+    device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
+    device B *out, device const uint *owner, device const uint *runs,
+    device const FileWord *up, device const FileBF16 *up_scales,
+    device const FileBF16 *up_biases, constant uint *p [[buffer(15)]],
     uint3 g [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {

@@ -5,6 +5,9 @@ import numpy as np
 class NativeVocabulary:
     size = 248320
     hidden_size = 2048
+    # pinned MLX projects the Q6 head with its tiled matmul from 17 rows; the
+    # last row's logits then follow that kernel's order, not the vector form.
+    tiled_rows = 17
 
     def __init__(self, device, handles):
         self.d = device
@@ -23,6 +26,7 @@ class NativeVocabulary:
         self.token = alloc(4)
         self.row_tokens = []
         self.batch_scores = {}
+        self.tiled = None
         self.embedding_buffers = {}
 
     def embed(self, token_ids, streams=4):
@@ -50,9 +54,26 @@ class NativeVocabulary:
         size = self.size if size is None else size
         if not 1 <= size <= self.size:
             raise ValueError("invalid vocabulary projection size")
+        if rows >= self.tiled_rows:
+            return self._project_tiled(hidden, row)
         self.d.op("vocab_project_q6", [hidden, *self.head, self.scores],
                   [row, size], ((size + 7) // 8, 1, 1), 64)
         return self.scores
+
+    def _project_tiled(self, hidden, row):
+        """One row through the staged Q6 tile; logits start at the returned buffer."""
+        d = self.d
+        if self.tiled is None:
+            alloc = getattr(d, "persistent_alloc", d.alloc)
+            # The first SIMD group of a 64-row tile reads and writes 16 rows.
+            self.tiled = alloc(64 * self.hidden_size * 2), alloc(16 * self.size * 2)
+            d.view(self.tiled[0], (64 * self.hidden_size,), np.uint16)[:] = 0
+        source, logits = self.tiled
+        d.flat("copy_bf16_from", [hidden, source], self.hidden_size, self.hidden_size,
+               row * self.hidden_size)
+        d.op("affine_staged_q6", [source, *self.head, logits, d.dummy, d.dummy],
+             [self.hidden_size, self.size, 1, 64, 0, 1], (self.size // 64, 1, 1), 128)
+        return logits
 
     def greedy(self, logits, size=None):
         d = self.d

@@ -156,6 +156,8 @@ kernel void ple_conv(device const bfloat *hidden, device const bfloat *gated,
 
 kernel void ple_save_conv(device const bfloat *normed, device bfloat *state,
                           constant uint *p [[buffer(15)]], uint i [[thread_position_in_grid]]) {
-  if (i < p[0] * 8192)
+  // The ring keeps the last nine rows; earlier rows of a longer chunk would
+  // race for the same slots.
+  if (i < p[0] * 8192 && i / 8192 + 9 >= p[0])
     state[((p[1] + i / 8192) % 9) * 8192 + i % 8192] = normed[i];
 }

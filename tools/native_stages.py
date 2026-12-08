@@ -738,7 +738,8 @@ class Stage:
         if window:
             d.op("hc_window_mix", [mix, norm, mixed], [], (r * 8192 // 128, 1, 1), 128)
         else:
-            d.flat("hc_combine", [mix, norm, mixed], r * 2048, r)
+            d.flat("hc_combine", [mix, norm, mixed], r * 2048, r,
+                   int(self.name == "hyper_connection_mixer"))
         self.output("output.0", mixed, (1, r, 2048))
         self.output("output.1", x, (1, r, 8192))
         if self.name == "hyper_connection_mixer":

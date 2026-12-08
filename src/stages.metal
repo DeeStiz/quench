@@ -18,8 +18,8 @@ inline float logistic(float x) { return 1.f / (1.f + exp(-x)); }
 
 // Materialize affine groups as part of the timed graph. Each thread expands one
 // packed word. The source checkpoint stores the low-order code first.
-kernel void affine(device const uint *codes, device const B *scale,
-                   device const B *bias, device B *y, PARAM, GLOBAL) {
+kernel void affine(device const FileWord *codes, device const FileBF16 *scale,
+                   device const FileBF16 *bias, device B *y, PARAM, GLOBAL) {
   if (i >= p[0])
     return;
   uint bits = p[1], per = 32 / bits, group = i * per / p[2], v = codes[i],
@@ -117,6 +117,17 @@ kernel void hc_low(device const B *x, device B *y, PARAM, GLOBAL) {
   if (i < p[0])
     y[i] = (x[i] * B(.25f)) * gate_probability(x[i] * B(.25f));
 }
+// MLX's sigmoid on BF16 (mlx/backend/metal/kernels/unary_ops.h in MLX
+// 0.32.5, Copyright © 2023-2024 Apple Inc., MIT License; see
+// THIRD_PARTY_NOTICES.md) rounds each step to BF16.
+inline B mlx_sigmoid(B x) {
+  B e = B(precise::exp(fabs(float(x))));
+  B y = B(1.f / float(B(1.f + float(e))));
+  return x < B(0) ? y : B(1.f - float(y));
+}
+
+// p: rows, sigmoid (0: FP32 logistic as in the layer hyper-connections; 1:
+// MLX's BF16 sigmoid, as pinned oMLX's final mixer uses above eight rows).
 kernel void hc_combine(device const B *mix, device const B *norm, device B *y,
                        PARAM, GLOBAL) {
   if (i >= p[0] * 2048)
@@ -125,7 +136,8 @@ kernel void hc_combine(device const B *mix, device const B *norm, device B *y,
   B sum = B(0);
   for (uint s = 0; s < 4; s++) {
     uint idx = base + s * 2048;
-    sum = B(sum + B(B(logistic(float(mix[idx]))) * norm[idx]));
+    B gate = p[1] ? mlx_sigmoid(mix[idx]) : B(logistic(float(mix[idx])));
+    sum = B(sum + B(gate * norm[idx]));
   }
   y[i] = B(sum * .25f);
 }
@@ -752,7 +764,7 @@ kernel void hc_window_inject8_wide(device const B *x, device const uchar *codes,
 // Preserve the packed-word, SIMD-group and four-stream summation order of the
 // Q8 prefill injection projection. Its four gates feed the next residual.
 kernel void hc_prefill_inject_q8(device const B *x, device const uchar *codes,
-    device const B *scales, device const B *biases, device B *out,
+    device const FileBF16 *scales, device const FileBF16 *biases, device B *out,
     GROUP, LANE, uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]) {
   threadgroup float totals[8];
