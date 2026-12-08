@@ -62,6 +62,16 @@ class VocabularyTest(unittest.TestCase):
             for row, target in enumerate(tokens):
                 scores = (fused[row].astype(np.uint32) << 16).view(np.float32)
                 self.assertEqual(int(d.read(target, (1,), "uint32")[0]), int(np.argmax(scores)))
+        # Encoding can follow a producer in the same submission. This covers
+        # the single-row and batched verifier paths without an intervening wait.
+        for rows in range(1, 5):
+            produced = d.alloc(rows * 2048 * 2)
+            d.flat("forward_copy_bf16", [hidden, produced], rows * 2048, rows * 2048)
+            vocab.encode_greedy_rows(produced, rows)
+            d.run()
+            expected_scores = mx.quantized_matmul(x[:rows], *params[1], transpose=True, group_size=64, bits=6)
+            expected_tokens = np.array(mx.argmax(expected_scores, axis=-1)).tolist()
+            self.assertEqual(vocab.read_greedy_rows(rows), expected_tokens)
         # Repeated maxima straddle groups in the real vocabulary.
         ties = np.zeros(1024, dtype=np.uint16)
         ties[[717,348,378]] = 0x4000

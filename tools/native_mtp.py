@@ -132,18 +132,13 @@ class NativeTarget:
         self.engine.d.verify_rows = rows <= 4
         self.engine.d.capture_verify_states = 1 < rows <= 4
         try:
-            mixed = self.engine.forward(ids, self.vocabulary.embed(ids))
+            self.engine.forward(ids, self.vocabulary.embed(ids),
+                                on_encoded=lambda mixed: self.vocabulary.encode_greedy_rows(mixed, rows))
         finally:
             self.engine.d.verify_rows = False
             self.engine.d.capture_verify_states = False
         residuals = self.engine.d.read(self.engine.last_residual, (rows, 8192), np.uint16)
-        if rows > 1:
-            return list(zip(self.vocabulary.greedy_rows(mixed, rows), residuals, strict=True))
-        predictions = []
-        for row in range(rows):
-            logits = self.vocabulary.project(mixed, rows, row=row)
-            predictions.append((self.vocabulary.greedy(logits), residuals[row]))
-        return predictions
+        return list(zip(self.vocabulary.read_greedy_rows(rows), residuals, strict=True))
 
     def restore_prefix(self, checkpoint, ids, count):
         self.engine.restore_prefix(checkpoint, ids, count)
