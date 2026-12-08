@@ -24,6 +24,7 @@ class ForwardDevice(Device):
     def __init__(self, host, lib, barriers="hazards"):
         self.gpu_seconds = 0.0
         self.saved_layers = {}
+        self.barrier_plans = {}
         self.reuse_decode_layers = True
         self.resident = {}
         self.extents = {}
@@ -196,7 +197,17 @@ class ForwardDevice(Device):
         if not self.graph:
             return 0.0
         try:
-            elapsed = super().run()
+            if self.barriers == "hazards":
+                graph = tuple(self.graph)
+                plan = self.barrier_plans.get(graph)
+                if plan is None:
+                    plan = self.plan()
+                    if len(self.barrier_plans) >= 8:
+                        self.barrier_plans.pop(next(iter(self.barrier_plans)))
+                    self.barrier_plans[graph] = plan
+                elapsed = self.run_range(0, len(graph), plan)
+            else:
+                elapsed = super().run()
             self.gpu_seconds += self.api.stage_gpu_seconds()
             return elapsed
         finally:
