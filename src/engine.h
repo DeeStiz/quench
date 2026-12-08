@@ -1,0 +1,57 @@
+// A greedy Qwen4 request from token IDs to token IDs, in C (src/engine.c).
+// The engine binds the checkpoint, owns the decode state and runs the native
+// prefill, decode and MTP loops; tools/native_generate.py's C paths, without
+// Python.
+#ifndef QUENCH_ENGINE_H
+#define QUENCH_ENGINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+// The PLE n-gram reader's description, read from config.json and the
+// checkpoint as NGramRows does: hash constants and, per table partition, the
+// code, scales and biases pieces (open file, payload offset, row stride).
+typedef struct {
+  uint64_t eos, vocab;
+  uint64_t multipliers[3], sizes[16], offsets[16];
+  uint32_t shards;
+  int32_t *fds;      // 3 per shard; owned
+  uint64_t *starts;  // 3 per shard
+  uint32_t *strides; // 3 per shard
+  uint64_t *rows;    // 1 per shard
+  int32_t *open_fds; // distinct shard files, closed by qd_ple_free
+  uint32_t open_count;
+} qd_ple_tables;
+int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
+                       size_t error_size);
+void qd_ple_tables_free(qd_ple_tables *t);
+
+typedef struct {
+  uint32_t capacity;    // positions the caches hold: prompt + tokens - 1
+  uint32_t depth;       // MTP draft depth, 0 for plain decoding
+  uint32_t vocab_limit; // draft vocabulary; 0 for the full vocabulary
+  uint32_t chunk;       // prefill rows per chunk, 1 to 8
+  int batch_verify;     // batched verification (with depth)
+  int reserve_last;     // prefill the last prompt ID alone (oMLX schedule)
+  int prewarm;          // encode the replayed graphs at setup
+  int overlap;          // encode batched verification during the drafts
+} qd_engine_options;
+
+typedef struct {
+  double bind_s, prewarm_s, first_id_s, decode_wall_s, decode_gpu_s;
+  uint32_t chunks, prewarm_variants, variants, overlapped;
+  uint32_t mtp[4]; // proposed, accepted, target calls, verification blocks
+} qd_engine_result;
+
+typedef struct qd_engine qd_engine;
+qd_engine *qd_engine_open(const char *directory, const char *metallib,
+                          const qd_engine_options *options, char *error,
+                          size_t error_size);
+// One request per engine: tokens IDs into out, the first from prefill. The
+// prompt and output must stay below position 1,023 and within the capacity.
+int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
+                       uint32_t tokens, uint32_t *out, qd_engine_result *r);
+const char *qd_engine_error(const qd_engine *e);
+void qd_engine_close(qd_engine *e);
+
+#endif
