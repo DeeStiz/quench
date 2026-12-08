@@ -1,0 +1,213 @@
+"""Native prefill graphs against NativeForward.forward.
+
+Usage: python tests/native_prefill_test.py MODEL IDS_FILE [--capacity C] [--rows 1 2 ... 8]
+
+The prompt is repeated to at least 160 IDs and prefilled in Python up to two
+start positions: one where every chunk ends below 128 tokens and one past
+128, so 5-8 row chunks take both short-attention plans. From each start, and
+again one token later so both recurrent banks are covered, every row count
+(1-8) is appended as a prefill chunk, with and without the last row's greedy
+ID. The C graph from qd_build_prefill must match the Python submission op for
+op (kernel, parameters, threadgroups, width, bound buffers, scratch buffers
+one to one, barrier plan). Executing it from the same state must reproduce the
+greedy ID, the new residual rows and every persistent state buffer bit for bit.
+"""
+import argparse
+import ctypes as ct
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import native_stages  # noqa: E402
+from native_decode import NativeModel, Op, persistent_state  # noqa: E402
+from native_forward import ForwardDevice, NativeForward  # noqa: E402
+from native_ple import NativePLE  # noqa: E402
+from native_stages import Weights, barrier_plan  # noqa: E402
+from native_vocabulary import NativeVocabulary  # noqa: E402
+from prompt_chunks import prompt_chunks  # noqa: E402
+
+MAX_OPS = 2048
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("model", type=Path)
+    p.add_argument("ids", type=Path)
+    p.add_argument("--capacity", type=int, default=8192)
+    p.add_argument("--rows", type=int, nargs="+", default=list(range(1, 9)))
+    p.add_argument("--build", type=Path, default=ROOT / "build")
+    a = p.parse_args()
+    ids = [int(x) for x in a.ids.read_text().replace("[", " ").replace("]", " ").replace(",", " ").split()]
+    while len(ids) < 160:
+        ids = ids + ids
+
+    recorded = []
+    original_op = native_stages.Device.op
+
+    def record(self, kernel, buffers, params, groups, width=32):
+        recorded.append((kernel, tuple(int(b) for b in buffers), tuple(int(x) for x in params),
+                         tuple(int(g) for g in groups), int(width)))
+        return original_op(self, kernel, buffers, params, groups, width)
+
+    native_stages.Device.op = record
+    original_fop = ForwardDevice.op
+
+    def uncached(self, *args, **kwargs):
+        self.cache_operations = False
+        return original_fop(self, *args, **kwargs)
+
+    ForwardDevice.op = uncached
+    d = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
+    try:
+        run(a, ids, d, recorded)
+    finally:
+        d.close()
+
+
+def run(a, ids, d, recorded):
+    lib = d.api
+    handles = d.bind_backbone(a.model, a.build / "quench")
+    weights = Weights(a.model)
+    vocab = NativeVocabulary(d, handles)
+    ple = NativePLE(d, weights, a.model)
+    engine = NativeForward(d, weights, a.capacity, ple)
+    d.reuse_decode_layers = False
+    d.direct_outputs = True
+    d.fuse_decode_experts = True
+    if min(a.capacity, 1023) < 150:
+        raise SystemExit("the capacity must leave positions up to 150")
+
+    # Up to eight rows of 16 packed n-gram rows.
+    packed = d.persistent_alloc(8 * 16 * 80)
+    native = NativeModel(d, weights, engine, vocab, ple, packed=packed)
+    model = native.handle
+    lib.qd_build_prefill.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_int,
+                                     ct.POINTER(Op), ct.c_uint32, ct.POINTER(ct.c_uint32)]
+    # The 8-row shared expert down projection reads aligned copies.
+    for i in range(len(engine.types)):
+        base = f"{engine.model}.layers.{i}.mlp.shared_expert.down_proj."
+        for suffix in ("weight", "scales", "biases"):
+            handle = native.bound[base + suffix]
+            aligned = d.aligned_weight(handle)
+            if aligned != handle:
+                native.bind(base + suffix + "@aligned", aligned)
+    native.check(lib.qd_prepare(model), "prepare")
+    state = persistent_state(engine, ple)
+    residuals = engine._storage(32)[3]
+    fixed = set(native.bound.values()) - {native.packed}
+    ops = (Op * MAX_OPS)()
+    count = ct.c_uint32()
+
+    def snapshot(names):
+        return {n: d.read(h, (d.sizes[h],), np.uint8) for n, h in names.items()}
+
+    def compare_ops(label, built, expected):
+        if len(built) != len(expected):
+            names = lambda ops: [k for k, *_ in ops]  # noqa: E731
+            first = next((i for i, (x, y) in enumerate(zip(names(built), names(expected))) if x != y), None)
+            raise AssertionError(f"{label}: {len(built)} ops, Python {len(expected)}; first kernel difference "
+                                 f"at {first}: C {built[first][0] if first is not None else None}, "
+                                 f"Python {expected[first][0] if first is not None else None}")
+        forward, backward = {}, {}
+        for i, (c, py) in enumerate(zip(built, expected)):
+            params = py[2] + (0,) * (8 - len(py[2]))
+            if c[0] != py[0] or c[2] != params or c[3] != py[3] or c[4] != py[4] or len(c[1]) != len(py[1]):
+                raise AssertionError(f"{label} op {i}: C {c[0]} {c[2]} {c[3]} {c[4]}, "
+                                     f"Python {py[0]} {params} {py[3]} {py[4]}")
+            for slot, (ch, ph) in enumerate(zip(c[1], py[1])):
+                if ph in fixed or ch in fixed:
+                    ok = ch == ph
+                else:
+                    ok = forward.setdefault(ph, ch) == ch and backward.setdefault(ch, ph) == ph
+                if not ok:
+                    raise AssertionError(f"{label} op {i} {c[0]} slot {slot}: C buffer {ch}, Python {ph}")
+        plan = (ct.c_uint8 * len(built))()
+        native.check(lib.qd_plan_ops(ops, len(built), plan), "plan")
+        if [bool(x) for x in plan] != barrier_plan([(k, list(b)) for k, b, *_ in expected], d.signatures):
+            raise AssertionError(f"{label}: barrier plans differ")
+
+    def built_ops():
+        return [(ops[i].kernel.decode(), tuple(ops[i].buffers[:ops[i].count]), tuple(ops[i].params),
+                 tuple(ops[i].groups), ops[i].width) for i in range(count.value)]
+
+    def python_chunk(tokens, logits):
+        selected = []
+
+        def select(hidden):
+            selected.append(vocab.greedy(vocab.project(hidden, len(tokens))))
+
+        engine.forward(tokens, vocab.embed(tokens), on_encoded=select if logits else None)
+        return selected[0] if logits else None
+
+    def advance(target):
+        while engine.position < target:
+            chunk = ids[engine.position:min(target, engine.position + 8)]
+            python_chunk(chunk, False)
+
+    cases = 0
+    for start in (24, 133):
+        advance(start)
+        for extra in range(2):
+            if extra:
+                # One more token moves the trunk to the other bank.
+                python_chunk([ids[engine.position]], False)
+            recorded.clear()
+            base = snapshot(state)
+            base_scalars = (engine.position, engine.bank, engine.serial, engine.last_residual,
+                            ple.position, ple.history)
+
+            def reset():
+                for n, h in state.items():
+                    d.view(h, (d.sizes[h],), np.uint8)[:] = base[n]
+                (engine.position, engine.bank, engine.serial, engine.last_residual,
+                 ple.position, ple.history) = base_scalars
+
+            position, bank = base_scalars[0], base_scalars[1]
+            for rows in a.rows:
+                tokens = ids[position:position + rows]
+                for logits in (0, 1):
+                    label = f"position {position} bank {bank} rows {rows}{' logits' if logits else ''}"
+                    reset()
+                    recorded.clear()
+                    token = python_chunk(tokens, logits)
+                    python_ops = list(recorded)
+                    recorded.clear()
+                    python_rows = d.read(residuals[1 - bank], (rows, 8192), np.uint16)
+                    python_state = snapshot(state)
+
+                    native.check(lib.qd_build_prefill(model, position, bank, rows, logits, ops, MAX_OPS,
+                                                      ct.byref(count)), "prefill")
+                    compare_ops(label, built_ops(), python_ops)
+                    reset()
+                    d.view(native.bound["io.ids"], (rows,), np.uint32)[:] = tokens
+                    d.view(native.bound["io.positions"], (rows,), np.int32)[:] = np.arange(position, position + rows)
+                    row_ids, _ = ple.rows.indices(tokens, ple.history)
+                    data = np.ascontiguousarray(ple.rows.gather(row_ids))
+                    ct.memmove(lib.stage_data(native.packed), data.ctypes.data, data.nbytes)
+                    if not lib.qd_submit(ops, count.value) > 0:
+                        raise RuntimeError(f"{label}: native submission failed")
+                    if logits:
+                        c_token = int(d.view(vocab.token, (1,), np.uint32)[0])
+                        if c_token != token:
+                            raise AssertionError(f"{label}: token C {c_token}, Python {token}")
+                    if not np.array_equal(d.read(residuals[1 - bank], (rows, 8192), np.uint16), python_rows):
+                        raise AssertionError(f"{label}: residual rows differ")
+                    current = snapshot(state)
+                    different = [n for n in state if not np.array_equal(current[n], python_state[n])]
+                    if different:
+                        raise AssertionError(f"{label}: state differs: {different[:8]}")
+                    cases += 1
+                    updates = position // 4 != (position + rows) // 4
+                    print(f"{label}{' index update' if updates else ''}: {len(python_ops)} ops"
+                          f"{f', token {token}' if logits else ''}, state identical")
+            reset()
+    native.close()
+    print(f"{cases} cases matched")
+
+
+if __name__ == "__main__":
+    main()

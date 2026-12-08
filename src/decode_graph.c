@@ -60,6 +60,19 @@ static const qd_signature signatures[] = {
     {"vocab_project_q6_four", 5, BIT(4)},
     {"checkpoint_select_u16", 2, BIT(1)},
     {"checkpoint_select_f32", 2, BIT(1)},
+    // Prefill: grouped experts, short attention and the 8-row shared down.
+    {"clear_counts", 1, BIT(0)},
+    {"route", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4)},
+    {"expert_offsets", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4)},
+    {"pack_tokens", 6, BIT(4) | BIT(5)},
+    {"swiglu", 3, BIT(2)},
+    {"moe_scatter", 6, BIT(5)},
+    {"attention_bf16_probs", 3, BIT(2)},
+    {"attention_bf16_value", 4, BIT(3)},
+    {"attention_short_split", 4, BIT(3)},
+    {"attention_short_split_gate", 3, BIT(2)},
+    {"affine_staged_q8", 7, BIT(4)},
+    {"sum_partitions", 2, BIT(1)},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

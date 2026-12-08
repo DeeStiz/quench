@@ -5,7 +5,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
 2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
 3. **MTP loop (done).** Draft and verify in C, with single-row or batched verification.
-4. **Prefill and request entry point.** Load the checkpoint, prefill and serve a request in C.
+4. **Prefill and request entry point (in progress).** Load the checkpoint, prefill and serve a request in C. The prefill graph is built in C (below); the prefill loop, checkpoint binding and entry point follow.
 
 ## Decode graph builder
 
@@ -121,6 +121,18 @@ On December 8, 2026, five alternating fresh-process pairs per prompt used the co
 
 All 20 runs emitted the expected IDs, with nominal thermal state and no swap-outs. Median GPU time per output token was about 5.0 ms on both paths; process CPU per output token fell from about 2.2 ms to 1.2–1.4 ms. Median peak process footprint was 0.683 GiB in C and 0.671–0.673 GiB in Python; as in the earlier measurements, it excludes the mapped checkpoint. These runs did not include oMLX, so they make no comparison with it. Through `native_generate.py`, the 1,015-ID request at depth 3 with batched verification matched its `--python-decode` twin in IDs and stats.
 
+## Prefill graph
+
+`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk of 1 to 8 rows at positions below 1,024, optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
+
+- Projections use `affine_short_batch`, or `affine_short_nax` for 6 to 8 rows of the delta qkv, z and out projections, attention and the shared expert. As in Python, the delta a and b projections never take `affine_short_nax`, and the one-column shared-expert gate uses `affine_vector`.
+- Experts are grouped, not fused: `route`, `expert_offsets` and `pack_tokens` sort the rows by expert into 32-row tiles, `affine_vector` in grouped mode runs the routed GLU, and `moe_scatter` combines it with the shared expert. With 8 rows the shared down projection uses `affine_staged_q8` and `sum_partitions`, which read the aligned copy bound as `<name>@aligned` when the file-backed tensor starts on an odd byte.
+- Attention uses `attention_dense_vector` for up to 4 rows. For 5 to 8 rows it uses `attention_bf16_probs` and `_value` while the chunk ends below 128 tokens, and `attention_short_split` and its gate from 128 on.
+
+The PLE buffer must hold the chunk's rows: `ple.packed` holds `size / 1280` rows. Nothing calls this builder yet; the next step runs prefill chunks from C.
+
+On December 8, 2026, the Python runner spent about 15–20 ms building each 8-row chunk's graph of about 1,700 ops, plus about 38 ms in the submission, 35 ms of it on the GPU. The first chunk's submission took about 320 ms because Metal pipelines are compiled on first use. Of the 0.55 s to the first ID on the 32-ID coding prompt, about 290 ms was pipeline compilation and about 80 ms graph building in Python.
+
 ## Checks
 
 `tests/native_graph_test.py` compares the C kernel signature table with the Metal sources and the C barrier planner with the Python planner (part of `make forward-test`). Pass a graph captured with `tools/capture_decode_graph.py` to replay its decode submissions too.
@@ -165,7 +177,9 @@ After a Python prefill that primes the head, it generates each configuration wit
 "$PY" tests/native_verify_test.py "$MODEL" IDS_FILE [--capacity 160]
 ```
 
-From two starting states (both recurrent banks), it verifies 2, 3 and 4 rows and keeps every prefix length from 1 to all rows. The C verify and restore graphs must match the Python submissions op for op, including scratch aliasing and the barrier plan. Executing them from the same state must reproduce every row's ID and residual, the accepted residual, the trunk state and the per-row snapshots. On December 8, 2026 all 18 cases passed at capacity 8,192 (4-row blocks crossing an index update) and at capacity 160. `tests/native_mtp_test.py --batch` then compares the whole loop with `speculative_greedy(batch_verify=True)`. The same depth and vocabulary matrix passed at capacity 8,192 (262 buffers) and 160 (229 buffers), covering blocks of 2, 3 and 4 rows with rejected and fully accepted guesses. `native_mtp_test.py` and `native_decode_test.py` now prewarm before running the C loop, so they check graphs encoded at other positions and then patched. After each block's work was merged into two submissions, both matrices, single-row and batched, passed again at capacities 8,192 and 160, as did `native_verify_test.py`. With verification encoded during the drafts, the batched matrix passed at both capacities with prewarm (every verification overlapped), with `--no-prewarm` (unencoded variants fall back to encoding after the drafts) and with `--no-overlap`, and the single-row matrix and `native_verify_test.py` passed again at both capacities. The 1,015-ID request at depth 3 also matched `--python-decode` with each verifier.
+From two starting states (both recurrent banks), it verifies 2, 3 and 4 rows and keeps every prefix length from 1 to all rows. The C verify and restore graphs must match the Python submissions op for op, including scratch aliasing and the barrier plan. Executing them from the same state must reproduce every row's ID and residual, the accepted residual, the trunk state and the per-row snapshots. On December 8, 2026 all 18 cases passed at capacity 8,192 (4-row blocks crossing an index update) and at capacity 160. `tests/native_mtp_test.py --batch` then compares the whole loop with `speculative_greedy(batch_verify=True)`. The same depth and vocabulary matrix passed at capacity 8,192 (262 buffers) and 160 (229 buffers), covering blocks of 2, 3 and 4 rows with rejected and fully accepted guesses. `native_mtp_test.py` and `native_decode_test.py` now prewarm before running the C loop, so they check graphs encoded at other positions and then patched. `tests/native_prefill_test.py` repeats the prompt to at least 160 IDs, prefills in Python to positions 24 and 133, and one token later, so both banks and both short-attention plans are covered. At each start it appends chunks of 1 to 8 rows, with and without the greedy ID. The C graph must match the Python submission op for op, including scratch aliasing and the barrier plan. Executing it must reproduce the greedy ID, the new residual rows and every persistent state buffer. On December 8, 2026, all 64 cases passed at capacities 8,192 and 160, with index updates included.
+
+After each block's work was merged into two submissions, both matrices, single-row and batched, passed again at capacities 8,192 and 160, as did `native_verify_test.py`. With verification encoded during the drafts, the batched matrix passed at both capacities with prewarm (every verification overlapped), with `--no-prewarm` (unencoded variants fall back to encoding after the drafts) and with `--no-overlap`, and the single-row matrix and `native_verify_test.py` passed again at both capacities. The 1,015-ID request at depth 3 also matched `--python-decode` with each verifier.
 
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 
