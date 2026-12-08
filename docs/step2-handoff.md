@@ -1,6 +1,9 @@
 # Step 2 handoff
 
-**Hold Step 3.** On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. There is still no qualifying 64K prefill projection or GPU-ready loader comparison. [Step 2 decision rules](benchmarks.md#kernel-gate)
+**Step 3 qualified through GPU-ready loading.** The read-only mapped loader met the 80% threshold in all five full-checkpoint pairs. All 20 stage fixtures and 16 connected layer cases passed. [Latest matched results](speed-experiments.md#full-backbone-read-only-mapping)
+
+## Earlier Step 2 run
+ On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
 
 ## What passed
 
