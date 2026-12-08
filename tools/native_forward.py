@@ -1,0 +1,403 @@
+"""Connected batch-one Qwen4 forward on Metal, with retained attention and DeltaNet state."""
+
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import groupby
+import ctypes as ct
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+
+import numpy as np
+
+from bench_loader import mapped_spans
+from checkpoint_weights import file_extent
+from native_stages import AttentionCache, Device, Stage, tiles
+
+
+class ForwardDevice(Device):
+    """Read-only checkpoint mappings and writable layer-scoped temporary storage."""
+
+    def __init__(self, host, lib, barriers="hazards"):
+        self.gpu_seconds = 0.0
+        self.saved_layers = {}
+        self.reuse_decode_layers = True
+        self.resident = {}
+        self.extents = {}
+        self.byte_aligned = set()
+        self.address_remainders = {}
+        self.affine_handles = set()
+        self.direct_outputs = True
+        self.copied_bytes = 0
+        self.file_bytes = 0
+        self.origins = {}
+        self.arena = defaultdict(list)
+        self.cursor = None
+        self.cpu_arena = defaultdict(list)
+        self.cpu_cursor = defaultdict(int)
+        super().__init__(host, lib, barriers)
+
+    def bind_backbone(self, checkpoint, inspector):
+        manifest = subprocess.check_output([inspector, "backbone-manifest", checkpoint])
+        return self.bind_extents(checkpoint, json.loads(manifest))
+
+    def bind_extents(self, checkpoint, extents):
+        root = Path(checkpoint).resolve()
+        # Packed projection weights and their two BF16 affine tables have
+        # byte-aligned Metal readers on the short-token path.
+        quantized = set()
+        for name in extents:
+            prefix, _, suffix = name.rpartition(".")
+            if suffix == "scales":
+                stem = prefix + "." if prefix else ""
+                family = {stem + s for s in ("weight", "scales", "biases")}
+                if family <= extents.keys():
+                    quantized.update(family)
+        entries = sorted(extents.items(), key=lambda item: (item[1]["shard"], item[1]["offset"]))
+        for shard, tensors in groupby(entries, key=lambda item: item[1]["shard"]):
+            path = (root / shard).resolve()
+            with path.open("rb") as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"{shard}: expected a regular file")
+                for start, end, group in mapped_spans(tensors):
+                    if not 0 <= start < end <= info.st_size:
+                        raise ValueError(f"{shard}: invalid tensor range")
+                    # A safetensors data section can start on an odd file byte.
+                    # Align dense operands for typed/matrix loads and keep the
+                    # much larger packed affine families directly file-backed.
+                    backing = None
+                    source = None
+                    for name, offset, size in group:
+                        key = (str(path), offset, size)
+                        if name in self.resident:
+                            raise ValueError(f"weight already bound: {name}")
+                        if offset % 16 == 0 or name in quantized:
+                            if backing is None:
+                                backing = self.map_file(file.fileno(), start, end - start)
+                            handle = self.mapped_slice(backing, offset - start, size)
+                            if name in quantized:
+                                self.affine_handles.add(handle)
+                            self.file_bytes += size
+                        else:
+                            if source is None:
+                                source = np.memmap(path, mode="r", dtype=np.uint8,
+                                                   offset=start, shape=(end - start,))
+                            handle = self.persistent_alloc(size)
+                            ct.memmove(self.api.stage_data(handle), source.ctypes.data + offset - start, size)
+                            self.seal(handle)
+                            self.copied_bytes += size
+                        self.resident[name] = self.extents[key] = handle
+                        self.origins[(str(path), offset)] = (size, handle)
+        return self.resident
+
+    _affine_readers = frozenset((
+        "affine_vector", "affine_short_batch", "affine_short_nax",
+        "hc_window_linear", "hc_window_linear8", "vocab_embed_q8", "vocab_project_q6",
+    ))
+
+    def op(self, kernel, buffers, params, groups, width=32):
+        if not self.byte_aligned.isdisjoint(buffers):
+            allowed = (1, 2, 3) if kernel in self._affine_readers else (0,) if kernel == "weight_touch" else ()
+            if any(handle in self.byte_aligned and slot not in allowed for slot, handle in enumerate(buffers)):
+                raise ValueError(f"{kernel} needs an aligned weight binding")
+        super().op(kernel, buffers, params, groups, width)
+
+    def map_file(self, fd, offset, size):
+        handle = super().map_file(fd, offset, size)
+        self._track_address(handle, offset)
+        return handle
+
+    def mapped_slice(self, source, skip, size):
+        handle = super().mapped_slice(source, skip, size)
+        self._track_address(handle, self.address_remainders.get(source, 0) + skip)
+        return handle
+
+    def _track_address(self, handle, offset):
+        remainder = offset % 16
+        self.address_remainders[handle] = remainder
+        if remainder:
+            self.byte_aligned.add(handle)
+        else:
+            self.byte_aligned.discard(handle)
+
+    def persistent_alloc(self, size):
+        return super().alloc(size)
+
+    def _pooled(self, size, arena, cursor):
+        slot = cursor[size]
+        cursor[size] += 1
+        if slot == len(arena[size]):
+            arena[size].append(self.persistent_alloc(size))
+        return arena[size][slot]
+
+    def alloc(self, size):
+        if self.cursor is None:
+            return self.persistent_alloc(size)
+        return self._pooled(size, self.arena, self.cursor)
+
+    @contextmanager
+    def scratch_scope(self):
+        """GPU scratch stays valid until the next scope. Submission is explicit."""
+        if self.cursor is not None:
+            raise RuntimeError("nested scratch scope")
+        self.cursor = defaultdict(int)
+        try:
+            yield
+        finally:
+            self.cursor = None
+
+    def upload(self, array, reserve=0):
+        if isinstance(array, np.memmap) and array.flags.c_contiguous and reserve <= array.nbytes:
+            key = file_extent(array)
+            if key in self.extents:
+                return self.extents[key]
+            path, start, size = key
+            origin = array.offset
+            parent = self.origins.get((path, origin))
+            if parent is not None:
+                span, source = parent
+                skip = start - origin
+                aligned = (self.address_remainders.get(source, 0) + skip) % 16 == 0
+                if (0 <= skip <= span - size and source in self.mapped
+                        and (aligned or source in self.affine_handles)):
+                    handle = self.mapped_slice(source, skip, size)
+                    self.extents[key] = handle
+                    return handle
+            # A dense matrix subview can lose alignment even when its parent
+            # was aligned. Copy just that view, or the requested out-of-manifest
+            # tensor for PLE, without materializing its enclosing shard.
+            handle = self.persistent_alloc(size)
+            ct.memmove(self.api.stage_data(handle), array.ctypes.data, size)
+            if parent is not None:
+                self.seal(handle)
+            self.extents[key] = handle
+            return handle
+        if self.cursor is None:
+            return super().upload(array, reserve)
+        # CPU writes happen immediately. Keep uploads distinct until GPU completion,
+        # even when command construction has already moved on to the next layer.
+        data = np.ascontiguousarray(array)
+        handle = self._pooled(max(reserve, data.nbytes), self.cpu_arena, self.cpu_cursor)
+        ct.memmove(self.api.stage_data(handle), data.ctypes.data, data.nbytes)
+        return handle
+
+    def copy_bf16(self, source, destination, count):
+        if min(self.sizes[source], self.sizes[destination]) < count * 2 or count < 1:
+            raise ValueError("invalid BF16 copy extent")
+        self.flat("forward_copy_bf16", [source, destination], count, count)
+
+    def flush(self):
+        if not self.graph:
+            return 0.0
+        try:
+            elapsed = super().run()
+            self.gpu_seconds += self.api.stage_gpu_seconds()
+            return elapsed
+        finally:
+            self.api.stage_truncate_ops(0)
+            self.graph.clear()
+            self.cpu_cursor.clear()
+
+
+@dataclass(frozen=True)
+class ForwardCheckpoint:
+    owner: object
+    serial: int
+    position: int
+    bank: int
+    ple: object
+    residual: object
+
+
+class NativeForward:
+    """A single append-only session; a checkpoint can undo one speculative append."""
+
+    model = "language_model.model"
+    max_chunk = 8
+    max_capacity = 65536
+
+    def __init__(self, device, weights, capacity, ple):
+        self.d, self.weights, self.capacity, self.ple = device, weights, capacity, ple
+        if not 1 <= capacity <= self.max_capacity:
+            raise ValueError("unsupported token capacity")
+        # Cache immutable tensor metadata/views across decode steps.
+        self.weights.share_views()
+        self.position = self.bank = self.serial = 0
+        self.failed = False
+        self.last_residual = None
+        self.boundaries = {}
+        self.attention, self.recurrent = {}, {}
+        config = json.loads((weights.root / "config.json").read_bytes())["text_config"]
+        self.types = config["layer_types"]
+        self.ple_layers = set(i - 1 for i in config["ple_layer_ids"])
+        if len(self.types) != 40 or self.ple_layers != {1}:
+            raise ValueError("unsupported Qwen4 layer configuration")
+        for i, kind in enumerate(self.types):
+            prefix = f"{self.model}.layers.{i}"
+            if kind == "linear_attention":
+                # The inactive bank preserves exactly one previous checkpoint.
+                banks = []
+                for index in range(2):
+                    conv = device.persistent_alloc(3 * 8192 * 2)
+                    state = device.persistent_alloc(32 * 128 * 128 * 4)
+                    if index == 0:
+                        device.view(conv, (3, 8192), np.uint16).fill(0)
+                        device.view(state, (32, 128, 128), np.float32).fill(0)
+                    banks.append((conv, state))
+                self.recurrent[prefix] = banks
+            elif kind == "full_attention":
+                norm = device.upload(weights.tensor(prefix + ".self_attn.indexer.k_layernorm.weight"))
+                self.attention[prefix] = AttentionCache(device, capacity, norm)
+            else:
+                raise ValueError(f"unsupported layer type {kind}")
+
+    def _stage(self, prefix, name, x, rows, start, **kwargs):
+        return Stage(self.d, self.weights, None, name, {"cache_meta": ""}, start,
+                     input_handle=x, prefix=prefix, live_rows=rows, **kwargs)
+
+    def encode_layer(self, prefix, streams, token_ids, start, *, attention_cache=None,
+                     recurrent=None, write=None, positions=None, destinations=None):
+        d = self.d
+        # A one-row recurrent layer reads only resident weights and the specified
+        # state banks. Attention and PLE carry a position-dependent schedule.
+        if (d.reuse_decode_layers and recurrent is not None and len(token_ids) == 1
+                and d.cursor is not None and not d.cursor):
+            key = (prefix, streams, write, recurrent, destinations)
+            saved = d.saved_layers.get(key)
+            if saved is not None:
+                index, ops, after, outputs = saved
+                if d.api.stage_replay_saved(index):
+                    raise RuntimeError("invalid cached Metal layer")
+                d.graph.extend(ops)
+                d.cursor.update(after)
+                return outputs
+            if len(d.saved_layers) < 80:
+                before = dict(d.cpu_cursor)
+                begin = len(d.graph)
+                outputs = self._encode_layer(prefix, streams, token_ids, start,
+                                             recurrent=recurrent, write=write, positions=positions, destinations=destinations)
+                # Only retain a layer whose graph reads no per-call CPU uploads.
+                if before == d.cpu_cursor:
+                    index = d.api.stage_save_range(begin, len(d.graph))
+                    if index < 0:
+                        raise RuntimeError("failed to retain Metal layer")
+                    d.saved_layers[key] = (index, tuple(d.graph[begin:]), dict(d.cursor), outputs)
+                return outputs
+        return self._encode_layer(prefix, streams, token_ids, start, attention_cache=attention_cache,
+                                  recurrent=recurrent, write=write, positions=positions, destinations=destinations)
+
+    def _encode_layer(self, prefix, streams, token_ids, start, *, attention_cache=None,
+                      recurrent=None, write=None, positions=None, destinations=None):
+        rows = len(token_ids)
+        if (attention_cache is None) == (recurrent is None):
+            raise ValueError("each layer needs one attention cache or DeltaNet state")
+        def stage(name, x, **kwargs):
+            result = self._stage(prefix + "." + name, name, x, rows, start, **kwargs)
+            return result.outputs
+
+        hc = stage("attn_hyper_connection", streams, incoming_write=write)
+        mixed, residual, injection = [hc[f"output.{i}"][0] for i in range(3)]
+        if recurrent is None:
+            if positions is None:
+                positions = self.d.upload(np.arange(start, start + rows, dtype=np.int32))
+            attn = stage("self_attn", mixed, attention_cache=attention_cache, position_handle=positions)
+        else:
+            attn = stage("linear_attn", mixed, recurrent_state=recurrent)
+        hc_dest = {"output.1": destinations[0], "output.2": destinations[2]} if destinations else None
+        hc = stage("mlp_hyper_connection", residual, incoming_write=(attn["output"][0], injection),
+                   destinations=hc_dest)
+        mixed, residual, injection = [hc[f"output.{i}"][0] for i in range(3)]
+        moe_dest = {"output": destinations[1]} if destinations else None
+        branch = stage("mlp", mixed, destinations=moe_dest)["output"][0]
+        return residual, branch, injection
+
+    def encode_mixer(self, prefix, streams, rows, write=None, destinations=None):
+        mixer = self._stage(prefix, "hyper_connection_mixer", streams, rows, 0,
+                            incoming_write=write, destinations=destinations)
+        return mixer.outputs["output.0"][0], mixer.outputs["output.1"][0]
+
+    def _storage(self, padded):
+        if padded not in self.boundaries:
+            # Per-layer copies make the next layer independent of this layer's scratch.
+            allocate = self.d.persistent_alloc
+            self.boundaries[padded] = (
+                allocate(padded * 8192 * 2), allocate(padded * 2048 * 2), allocate(padded * 4 * 2),
+                [allocate(padded * 8192 * 2) for _ in range(2)], allocate(padded * 2048 * 2),
+                allocate(padded * 4),
+            )
+        return self.boundaries[padded]
+
+    def forward(self, token_ids, embedded_streams, observe=None):
+        rows = len(token_ids)
+        padded = tiles(rows) * 32
+        if self.failed:
+            raise RuntimeError("native session encountered an earlier dispatch failure")
+        if not 1 <= rows <= self.max_chunk or self.position + rows > self.capacity:
+            raise ValueError("invalid native token chunk length")
+        if self.d.sizes.get(embedded_streams, 0) < padded * 8192 * 2:
+            raise ValueError("undersized embedded streams")
+        d = self.d
+        boundary, output, gate, residuals, mixed_out, positions = self._storage(padded)
+        d.view(positions, (rows,), np.int32)[:] = np.arange(self.position, self.position + rows)
+        streams, write = embedded_streams, None
+        try:
+            for i, kind in enumerate(self.types):
+                prefix = f"{self.model}.layers.{i}"
+                with d.scratch_scope():
+                    if i in self.ple_layers:
+                        if write is not None:
+                            full = d.alloc(padded * 8192 * 2)
+                            d.flat("residual_write", [streams, *write, full], rows * 8192, rows)
+                            streams, write = full, None
+                        streams = self.ple.encode(streams, token_ids, self.position, padded)
+                    banks = self.recurrent.get(prefix)
+                    state = (*banks[self.bank], *banks[1 - self.bank]) if banks else None
+                    residual, branch, inject = self.encode_layer(
+                        prefix, streams, token_ids, self.position, write=write, positions=positions,
+                        attention_cache=self.attention.get(prefix), recurrent=state,
+                        destinations=(boundary, output, gate) if d.direct_outputs else None,
+                    )
+                    if observe is not None:
+                        merged = d.alloc(padded * 8192 * 2)
+                        d.flat("residual_write", [residual, branch, inject, merged], rows * 8192, rows)
+                        observe(i, merged)
+                    if not d.direct_outputs:
+                        d.copy_bf16(residual, boundary, rows * 8192)
+                        d.copy_bf16(branch, output, rows * 2048)
+                        d.copy_bf16(inject, gate, rows * 4)
+                streams, write = boundary, (output, gate)
+            with d.scratch_scope():
+                dest = {"output.0": mixed_out, "output.1": residuals[1 - self.bank]} if d.direct_outputs else None
+                mixed, residual = self.encode_mixer(self.model + ".hyper_connection_mixer",
+                                                    streams, rows, write, destinations=dest)
+                if not d.direct_outputs:
+                    d.copy_bf16(residual, residuals[1 - self.bank], rows * 8192)
+                    d.copy_bf16(mixed, mixed_out, rows * 2048)
+            d.flush()
+        except BaseException:
+            self.failed = True
+            raise
+        self.bank = 1 - self.bank
+        self.last_residual = residuals[self.bank]
+        self.position += rows
+        self.serial += 1
+        return mixed_out
+
+    def checkpoint(self):
+        if self.failed:
+            raise RuntimeError("cannot checkpoint a failed native session")
+        return ForwardCheckpoint(self, self.serial, self.position, self.bank,
+                                 self.ple.checkpoint(), self.last_residual)
+
+    def restore(self, checkpoint):
+        if (self.failed or checkpoint.owner is not self or self.serial != checkpoint.serial + 1
+                or self.d.graph):
+            raise ValueError("native rollback needs one completed forward since the checkpoint")
+        self.ple.restore(checkpoint.ple)
+        self.position, self.bank = checkpoint.position, checkpoint.bank
+        self.last_residual = checkpoint.residual
+        self.serial += 1

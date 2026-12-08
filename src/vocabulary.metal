@@ -1,0 +1,86 @@
+#include <metal_stdlib>
+using namespace metal;
+#include "file_affine.h"
+
+kernel void vocab_embed_q8(device const uint *ids, device const uchar *weight,
+                           device const FileBF16 *scale, device const FileBF16 *bias,
+                           device bfloat *out, constant uint *p [[buffer(15)]],
+                           uint i [[thread_position_in_grid]]) {
+  if (i >= p[0] * 2048) return;
+  uint row = i / 2048, col = i % 2048;
+  uint index = ids[row] * 2048 + col;
+  bfloat value = bfloat(fma(float(weight[index]), float(scale[index / 64]), float(bias[index / 64])));
+  for (uint stream = 0; stream < p[1]; ++stream)
+    out[(row * p[1] + stream) * 2048 + col] = value;
+}
+
+// Each lane reads two Q6 packs within one affine group. Accumulate a separate activation sum for the affine bias.
+kernel void vocab_project_q6(device const bfloat *hidden, device const uchar *weight,
+                             device const FileBF16 *scale, device const FileBF16 *bias,
+                             device bfloat *out, constant uint *p [[buffer(15)]],
+                             uint group [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint base = group * 8 + sg * 4;
+  float acc[4] = {};
+  for (uint start = lane * 8; start < 2048; start += 256) {
+    float x[8], sum = 0;
+    for (uint pack = 0; pack < 2; ++pack) {
+      for (uint j = 0; j < 4; ++j)
+        x[4 * pack + j] = float(hidden[p[0] * 2048 + start + 4 * pack + j]);
+      uint k = 4 * pack;
+      sum += ((x[k] + x[k + 1]) + x[k + 2]) + x[k + 3];
+    }
+    for (uint r = 0; r < 4; ++r) {
+      uint token = base + r;
+      if (token >= p[1]) continue;
+      device const uchar *codes = weight + token * 1536 + start * 3 / 4;
+      float dot = 0;
+      for (uint pack = 0; pack < 2; ++pack) {
+        uint k = 4 * pack, a = codes[3 * pack], b = codes[3 * pack + 1], c = codes[3 * pack + 2];
+        dot = fma(float(a & 63), x[k], dot);
+        dot = fma(float(a & 192), x[k+1] / 64, dot);
+        dot = fma(float(b & 15), x[k+1] * 4, dot);
+        dot = fma(float(b & 240), x[k+2] / 16, dot);
+        dot = fma(float(c & 3), x[k+2] * 16, dot);
+        dot = fma(float(c & 252), x[k+3] / 4, dot);
+      }
+      uint affine = token * 32 + start / 64;
+      acc[r] += fma(float(scale[affine]), dot, sum * float(bias[affine]));
+    }
+  }
+  for (uint r = 0; r < 4; ++r) {
+    float v = simd_sum(acc[r]);
+    if (!lane && base + r < p[1]) out[base + r] = bfloat(v);
+  }
+}
+
+// First pass emits one winner per threadgroup, the second returns the lowest
+// vocabulary ID tied for the largest logit.
+kernel void vocab_argmax(device const bfloat *logits, device const uint *ids,
+                         device uint *out, constant uint *p [[buffer(15)]],
+                         uint group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup uint winners[256];
+  constexpr uint invalid = UINT_MAX, empty = UINT_MAX - 1;
+  uint best = empty;
+  float score = -INFINITY;
+  for (uint at = group * 256 + tid; at < p[0]; at += 256 * p[1]) {
+    uint candidate = p[2] ? ids[at] : at;
+    if (candidate == invalid || !isfinite(float(logits[candidate]))) { best = invalid; break; }
+    float value = float(logits[candidate]);
+    if (value > score || (value == score && candidate < best)) { best = candidate; score = value; }
+  }
+  winners[tid] = best;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint width = 128; width; width >>= 1) {
+    if (tid < width) {
+      uint a = winners[tid], b = winners[tid + width];
+      if (a == invalid || b == invalid) winners[tid] = invalid;
+      else if (b != empty && (a == empty || logits[b] > logits[a] || (logits[b] == logits[a] && b < a)))
+        winners[tid] = b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (!tid) out[group] = winners[0];
+}

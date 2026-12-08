@@ -38,24 +38,36 @@ build/router.air: src/router.metal | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air
+STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
 build/stage_device.dylib: src/stage_device.m | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc -framework Foundation -framework Metal $< -o $@
 
+# Match the safe floating-point ordering and fast elementary functions used by
+# the pinned short hyper-connection kernels.
+build/hc_short.air: STAGE_MATH = -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast
+STAGE_MATH = -fno-fast-math -ffp-contract=off
 $(STAGE_AIR): build/%.air: src/%.metal | build
-	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -fno-fast-math -ffp-contract=off -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
+	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 $(STAGE_MATH) -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
 
-build/stages.air build/delta.air build/sparse.air build/staged.air: src/bf16_gate.h
+build/stages.air build/delta.air build/sparse.air build/staged.air build/ple.air build/dense_attention.air: src/bf16_gate.h
 build/weight_touch.air: src/weight_touch.h
+build/stages.air build/vocabulary.air build/ple.air: src/file_affine.h
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^
 
 stage-test: stage-probe
 	$(PYTHON) tests/stage_test.py
+
+.PHONY: forward-test
+forward-test: stage-test
+	$(PYTHON) tests/weights_test.py
+	$(PYTHON) tests/forward_binding_test.py
+	$(PYTHON) tests/vocabulary_test.py
+	$(PYTHON) tests/mtp_test.py
 
 build/command_times.dylib: tools/command_times.m | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -framework Foundation -framework Metal $< -o $@

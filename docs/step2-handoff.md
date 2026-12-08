@@ -1,6 +1,6 @@
 # Step 2 handoff
 
-**Step 3 qualified through GPU-ready loading.** The read-only mapped loader met the 80% threshold in all five full-checkpoint pairs. All 20 stage fixtures and 16 connected layer cases passed. [Latest matched results](speed-experiments.md#full-backbone-read-only-mapping)
+The short fixed-token runner now executes the qualified backbone and optional MTP head. The generation loader passed five warm-file-cache pairs with byte-safe packed-weight reads and aligned storage for typed operands. The earlier Step 2 reports below preserve the measurements that led to implementation. [Current fixed-token results and commands](fixed-token-generation.md) · [Original loading gate](speed-experiments.md#full-backbone-read-only-mapping)
 
 ## Earlier Step 2 run
  On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
@@ -29,7 +29,7 @@ Start with `affine_projection` in [packed.metal](../src/packed.metal). At 32K th
 
 The four-second resident graph probes reported 96–98% device-wide GPU activity and 0.05–0.06 process CPU cores for MoE and DeltaNet. The matrix operations use the M5 GPU’s Neural Accelerators. The separate Neural Engine has no execution path here. GPU activity alone cannot distinguish bandwidth stalls, unused matrix capacity or repeated unpacking. The existing probe records individual dispatch times. GPU counters would help distinguish those explanations. [Hardware profile and measurement limits](step2-parity.md#hardware-utilization)
 
-**Evidence needed for Step 3.** Passing fixtures is one prerequisite. The prefill route also needs a non-overlapping critical-path breakdown of a normal pinned 64K tool request. The real schedule is 31 chunks of 2,048 followed by 2,043, 4 and 1. It spans 40 layers, PLE reads and inter-layer submission gaps. Leave uncovered time at its measured cost. Each of five paired projections must beat pinned oMLX and reach the first correct tool delta in at most 12.0 s. The alternate route requires a GPU-ready loader reading the same resident backbone bytes in at most 80% of the reference interval in every pair. The current CLI stops after checking shard inventory and extents. Native generation, decode tokens/s and a complete model footprint have yet to be measured. [Pinned request and coverage](kernel-gate-run.md#activation-and-stage-evidence) · [Loader and prefill protocols](benchmarks.md#kernel-gate)
+**Step 3 qualification.** The typed GPU-ready loader met the 80% threshold on the same resident backbone bytes in all five pairs. The fixed-token runner now measures native generation and process footprint. The separate 12.0 s prefill route still requires a full native 64K tool request, including all 40 layers, PLE reads and inter-layer submission gaps. [Loader and generation evidence](fixed-token-generation.md) · [Pinned 64K request](prefill-request-timing.md)
 
 ## Reproduce on M5 Max
 

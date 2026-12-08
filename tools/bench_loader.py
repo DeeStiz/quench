@@ -81,6 +81,13 @@ def mapped_spans(tensors):
 
 
 def read_native(device, checkpoint, extents, mode="pread"):
+    if mode == "forward":
+        # Use the live token path's bindings, including aligned private copies
+        # for tensor types that require them. Time all materialization here.
+        handles = device.bind_extents(checkpoint, dict(extents))
+        results = {name: native_touch(device, handles[name], extent["bytes"]) for name, extent in extents}
+        device.run()
+        return results
     if mode not in ("pread", "mmap"):
         raise ValueError("unknown native loader " + mode)
     results = {}
@@ -173,7 +180,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arm", choices=("native", "reference", "pair"))
     parser.add_argument("--pairs", type=int, default=5)
-    parser.add_argument("--native-loader", choices=("pread", "mmap"), default="pread",
+    parser.add_argument("--native-loader", choices=("pread", "mmap", "forward"), default="pread",
                         help="read into shared buffers or map read-only shard ranges")
     for name in ("checkpoint", "inspector", "host", "metallib"):
         parser.add_argument(name, type=Path)
@@ -195,7 +202,11 @@ def main():
     mx.set_wired_limit(8 << 30)
     mx.set_cache_limit(512 << 20)
     with ExitStack() as cleanup:
-        device = Device(args.host, args.metallib)
+        if args.arm == "native" and args.native_loader == "forward":
+            from native_forward import ForwardDevice
+            device = ForwardDevice(args.host, args.metallib)
+        else:
+            device = Device(args.host, args.metallib)
         cleanup.callback(device.close)
         if args.arm == "native":
             # Warm pipeline creation with a synthetic input. No model bytes load here.
@@ -238,6 +249,8 @@ def main():
             "host_swapout_delta": 0,
             "thermal_before": thermal_before,
             "thermal_after": thermal_after,
+            **({"file_backed_bytes": device.file_bytes, "aligned_copy_bytes": device.copied_bytes}
+               if args.arm == "native" and args.native_loader == "forward" else {}),
         }, sort_keys=True))
 
 

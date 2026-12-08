@@ -32,11 +32,12 @@ def unpack(fields, key):
     ]
 
 
-def model_for_replay(checkpoint):
-    settings = ModelSettings(qwen4_ple_ssd_offload=True, mtp_enabled=False)
+def owner_for_replay(checkpoint, *, mtp_depth=0):
+    settings = ModelSettings(qwen4_ple_ssd_offload=True, mtp_enabled=bool(mtp_depth))
     maybe_apply_pre_load_patches(str(checkpoint), settings, for_vlm=True)
     with _force_qwen4_exp_sanitize_on_load(checkpoint):
-        model = vlm.load_model(checkpoint, lazy=True).language_model
+        owner = vlm.load_model(checkpoint, lazy=True)
+    model = owner.language_model
     for module, name in [
         ("sdpa256_attention", "sdpa256_attention"),
         ("qwen35_fa256_attention", "qwen35_fa256_attention"),
@@ -54,7 +55,11 @@ def model_for_replay(checkpoint):
     from omlx.patches.qwen35_q4_mlp import apply_qwen35_q4_prefill_linear_patch
 
     apply_qwen35_q4_prefill_linear_patch(model)
-    return model
+    return owner
+
+
+def model_for_replay(checkpoint):
+    return owner_for_replay(checkpoint).language_model
 
 
 def check_outputs(expected, outputs, scalars):

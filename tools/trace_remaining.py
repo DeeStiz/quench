@@ -64,9 +64,9 @@ class TraceDevice(Device):
             self.samples[key] = compare_array(
                 self.view(buffers[2], (extent, 512), "uint16")[rows], expected
             )
-        if kernel in ("hc_norm", "hc_low", "hc_window_low"):
-            col = 8192 if kernel == "hc_norm" else 256
-            self.samples["hc_low" if kernel == "hc_window_low" else kernel] = self.bf(
+        if kernel in ("hc_norm", "hc_window_norm", "hc_low", "hc_window_low"):
+            col = 8192 if kernel.endswith("norm") else 256
+            self.samples[kernel.replace("hc_window_", "hc_")] = self.bf(
                 buffers[-1], (1, self.rows, col)
             )
         if kernel == "moe_scatter":

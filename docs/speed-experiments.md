@@ -119,9 +119,15 @@ Quench can map contiguous resident tensor ranges from an open shard into a read-
 
 On the 48 GiB M5 Max the shipping implementation loaded all 2,467 tensors in **0.205 s median**, versus **0.729 s** for raw MLX. Each fresh process started with warm file data. Native/reference time ratios in the five alternating pairs were 0.119, 0.362, 0.239, 0.371 and 0.282. All checksums matched, thermals stayed nominal, pressure stayed normal and host swapouts stayed flat. The highest sampled process footprints were 0.16 GiB for Quench and 19.80 GiB for MLX. A preceding writable private mapping incurred 57,396 host swapouts and was discarded.
 
-This result qualifies the loading route into Step 3. End-to-end generation must be timed on a complete forward pass. The 2,048-token prefill policy remains the fastest measured oMLX policy on this request. [Cold 64K measurements](prefill-request-timing.md) · [Acceptance thresholds](benchmarks.md#kernel-gate)
+This byte-checksum result qualified the loading route into Step 3. The fixed-token runner subsequently tested typed GPU reads on odd-offset tensors and benchmarked the loader used for inference. [Generation loader measurements](fixed-token-generation.md#loading-the-original-shards) The 2,048-token prefill policy remains the fastest measured oMLX policy on this request. [Cold 64K measurements](prefill-request-timing.md) · [Acceptance thresholds](benchmarks.md#kernel-gate)
 
 ```sh
 "$PY" tools/bench_loader.py pair "$MODEL" build/quench \
   build/stage_device.dylib build/stages.metallib --native-loader mmap > mapped-loader.json
 ```
+
+## Fixed-token decode on the M5 Max
+
+The native runner reuses encoded dispatches for repeated one-row recurrent layers. On the Japan prompt with 32 output IDs, three alternating-order comparisons gave median decode rates of 34.28 tokens/s with graph reconstruction and 50.91 tokens/s with reuse. Across the 31 post-first tokens, median process CPU time fell from 0.498 s to 0.215 s. Median measured GPU time was 0.372 s and 0.369 s, respectively. All three pairs produced identical IDs under nominal thermals with zero new host swapouts. Use `--rebuild-layers` for the reconstruction control.
+
+Binding layer outputs directly to their next consumers removed 3,904 copies in the 32-token workload. It improved the paired decode rate by 4.5% at the median of five alternating-order pairs. Reported GPU time stayed between 0.360 s and 0.365 s in those ten arms. Compare against `--copy-boundaries`. The two changes address distinct costs in command encoding and output copying. [Fixed-token generation and controls](fixed-token-generation.md)

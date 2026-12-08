@@ -619,7 +619,7 @@ kernel void attention_masked_partition(device const B *q, device const B *k,
     query[j] = float(q[head * 256 + column + j]) * .0625f;
   float peak = -FLT_MAX, sum = 0;
   for (uint pos = split; pos < end; pos += parts) {
-    if (pos / 4 < end / 4 && !mask[row * width + pos / 4]) continue;
+    if (!p[4] && pos / 4 < end / 4 && !mask[row * width + pos / 4]) continue;
     uint addr = ((h / 8) * stride + pos) * 256 + column;
     float score = 0;
     for (uint j = 0; j < 8; ++j) score = fma(query[j], float(k[addr + j]), score);
@@ -659,4 +659,48 @@ kernel void attention_masked_gate(device const float *partial, device const B *q
   sum = simd_sum(sum);
   if (!lane)
     out[head * 256 + column] = B(value / sum) * gate_probability(query[head * 512 + 256 + column]);
+}
+
+// Short dense attention uses MLX's one-pass vector layout. A SIMD group
+// visits every 32nd key and each lane holds eight consecutive head channels.
+kernel void attention_dense_vector(device const B *q, device const B *k,
+                                  device const B *v, device const B *qgate,
+                                  device B *out, PARAM, GROUP, LANE,
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float peaks[32], sums[32], transpose[32 * 32];
+  uint head = g.y * 16 + g.x, column = lane * 8, end = p[0] + g.y + 1;
+  float query[8], numerator[8] = {};
+  for (uint j = 0; j < 8; ++j)
+    query[j] = float(q[head * 256 + column + j]) * 0.0625f;
+  float peak = -FLT_MAX, sum = 0;
+  for (uint pos = sg; pos < end; pos += 32) {
+    uint start = ((g.x / 8) * p[1] + pos) * 256 + column;
+    float score = 0;
+    for (uint j = 0; j < 8; ++j)
+      score = fma(query[j], float(k[start + j]), score);
+    score = simd_sum(score);
+    float next = max(peak, score);
+    float a = fast::exp(peak - next), b = fast::exp(score - next);
+    sum = fma(sum, a, b);
+    for (uint j = 0; j < 8; ++j)
+      numerator[j] = fma(numerator[j], a, b * float(v[start + j]));
+    peak = next;
+  }
+  if (!lane) {
+    peaks[sg] = peak;
+    sums[sg] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float factor = fast::exp(peaks[lane] - simd_max(peaks[lane]));
+  float denominator = simd_sum(sums[lane] * factor);
+  for (uint j = 0; j < 8; ++j) {
+    transpose[lane * 32 + sg] = numerator[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float value = simd_sum(transpose[sg * 32 + lane] * factor) / denominator;
+    if (!lane) {
+      uint d = sg * 8 + j;
+      out[head * 256 + d] = B(value) * gate_probability(qgate[head * 512 + 256 + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }

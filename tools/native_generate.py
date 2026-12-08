@@ -1,0 +1,164 @@
+"""Greedy fixed-token Qwen4 generation using native Metal for every model layer."""
+import argparse
+import base64
+from contextlib import ExitStack
+import json
+from pathlib import Path
+from time import perf_counter, process_time
+
+import numpy as np
+
+from memory_probe import MemoryProbe
+from native_forward import ForwardDevice, NativeForward
+from native_mtp import NativeMTP, NativeTarget, speculative_greedy
+from native_ple import NativePLE
+from native_stages import Weights
+from native_vocabulary import NativeVocabulary
+from prompt_chunks import prompt_chunks
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def decode_ids(checkpoint, ids):
+    """Decode the installed Qwen4 byte vocabulary, including split UTF-8 tokens."""
+    config = json.loads((checkpoint / "tokenizer_config.json").read_bytes())
+    wanted = set(ids)
+    pieces = {int(k): v["content"].encode() for k, v in config["added_tokens_decoder"].items()
+              if int(k) in wanted}
+    with (checkpoint / "tiktoken.model").open("rb") as stream:
+        for line in stream:
+            raw, rank = line.split()
+            ident = int(rank)
+            if ident in wanted:
+                pieces[ident] = base64.b64decode(raw, validate=True)
+            if len(pieces) == len(wanted):
+                break
+    if wanted - pieces.keys():
+        raise ValueError("generated ID absent from the checkpoint tokenizer")
+    return b"".join(pieces[i] for i in ids).decode("utf-8", errors="replace")
+
+
+def generate(a, device, resources):
+    start = perf_counter()
+    handles = device.bind_backbone(a.model, a.build / "quench")
+    weights = Weights(a.model)
+    vocab = NativeVocabulary(device, handles)
+    ple = NativePLE(device, weights, a.model)
+    resources.callback(ple.close)
+    engine = NativeForward(device, weights, len(a.ids) + a.tokens - 1, ple)
+    head = (NativeMTP(device, engine, vocab, a.model, engine.capacity,
+                      full_history=a.full_mtp_history) if a.mtp else None)
+    device.reuse_decode_layers = not a.rebuild_layers
+    device.direct_outputs = not a.copy_boundaries
+    ready = perf_counter()
+    if a.boundaries:
+        a.boundaries.mkdir(parents=True, exist_ok=False)
+    traces = {}
+    generated, timings = [], []
+    chunks = prompt_chunks(a.ids, a.chunk, reserve_last=a.omlx_prefill_schedule)
+    count = len(chunks) if head else len(chunks) + a.tokens - 1
+    offset = 0
+    decode_cpu = decode_gpu = 0.0
+    request_start = perf_counter()
+    for step in range(count):
+        tokens = chunks[step] if step < len(chunks) else [generated[-1]]
+        t = perf_counter()
+        cpu, gpu = process_time(), device.gpu_seconds
+        rows = len(tokens)
+
+        def record(layer, merged):
+            key = layer, rows
+            if key not in traces:
+                traces[key] = device.persistent_alloc(rows * 8192 * 2)
+            device.copy_bf16(merged, traces[key], rows * 8192)
+
+        hidden = engine.forward(tokens, vocab.embed(tokens), observe=record if a.boundaries else None)
+        if head:
+            residual = device.read(engine.last_residual, (rows, 8192), "uint16")
+            following = a.ids[offset + 1:offset + 1 + rows]
+            head.prime(residual[:len(following)], following)
+            offset += rows
+        last = step >= len(chunks) - 1
+        if last or a.boundaries:
+            logits = vocab.project(hidden, rows)
+            next_id = vocab.greedy(logits)
+            if last:
+                generated.append(next_id)
+                last_id_at = perf_counter()
+                if len(generated) == 1:
+                    first_id_at = last_id_at
+        timings.append(perf_counter() - t)
+        if step >= len(chunks):
+            decode_cpu += process_time() - cpu
+            decode_gpu += device.gpu_seconds - gpu
+        if a.boundaries:
+            fields = {f"layer_{idx}": device.read(handle, (1, rows, 8192), "uint16")
+                      for (idx, n), handle in traces.items() if n == rows}
+            fields["mixed"] = device.read(hidden, (1, rows, 2048), "uint16")
+            fields["logits"] = device.read(logits, (1, vocab.size), "uint16")
+            np.savez(a.boundaries / f"step-{step}.npz", **fields)
+    stats = None
+    if head:
+        cpu, gpu = process_time(), device.gpu_seconds
+        generated, stats = speculative_greedy(NativeTarget(engine, vocab), head, generated[0],
+                                               residual[-1], a.tokens, a.mtp,
+                                               batch_verify=a.experimental_batch_verify)
+        if a.tokens > 1:
+            last_id_at = perf_counter()
+        decode_cpu, decode_gpu = process_time() - cpu, device.gpu_seconds - gpu
+    decode_wall = last_id_at - first_id_at
+    return dict(input_ids=a.ids, generated_ids=generated, chunk=a.chunk, mtp_depth=a.mtp, mtp=stats,
+                prefill_rows=[len(tokens) for tokens in chunks],
+                mtp_full_history=bool(head and head.full_history),
+                load_and_setup_s=ready-start, first_id_s=first_id_at-request_start,
+                step_s=timings, decode_wall_s=decode_wall,
+                decode_gpu_s=decode_gpu, decode_process_cpu_s=decode_cpu,
+                decode_tokens_s=(a.tokens - 1)/decode_wall if a.tokens > 1 else None,
+                diagnostics=bool(a.boundaries), saved_layers=len(device.saved_layers))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("model", type=Path)
+    p.add_argument("--ids", nargs="+", type=int, required=True)
+    p.add_argument("--tokens", type=int, default=8)
+    p.add_argument("--chunk", type=int, default=4)
+    p.add_argument("--omlx-prefill-schedule", action="store_true",
+                   help="reserve the last prompt token for a singleton forward as in oMLX BatchGenerator")
+    p.add_argument("--mtp", type=int, choices=range(8), default=0, metavar="DEPTH",
+                   help="enable the checkpoint draft head with a depth from 1 to 7")
+    p.add_argument("--experimental-batch-verify", action="store_true",
+                   help="verify draft blocks with chunked arithmetic that can change greedy IDs")
+    p.add_argument("--full-mtp-history", action="store_true",
+                   help="measure full draft-head execution for confirmed history")
+    p.add_argument("--copy-boundaries", action="store_true",
+                   help="copy each layer output into the next layer's persistent scratch")
+    p.add_argument("--rebuild-layers", action="store_true", help="measure the per-token encoder control")
+    p.add_argument("--build", type=Path, default=ROOT / "build")
+    p.add_argument("--boundaries", type=Path, help="write all layer residuals for parity checks")
+    a = p.parse_args()
+    if a.experimental_batch_verify and not a.mtp:
+        p.error("experimental batch verification requires --mtp")
+    if a.full_mtp_history and not a.mtp:
+        p.error("full draft-head history requires --mtp")
+    if not 1 <= a.chunk <= NativeForward.max_chunk or a.tokens < 1:
+        p.error("invalid chunk size or output length")
+    if len(a.ids) + a.tokens - 1 > NativeForward.max_capacity:
+        p.error("request exceeds the 65,536-token cache capacity")
+    if any(not 0 <= ident < NativeVocabulary.size for ident in a.ids):
+        p.error("token ID outside the vocabulary")
+    device = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
+    try:
+        thermal = [device.api.stage_thermal()]
+        with ExitStack() as resources, MemoryProbe(device.api.stage_footprint) as mem:
+            result = generate(a, device, resources)
+        thermal.append(device.api.stage_thermal())
+        result.update(thermal=thermal, peak_process_bytes=mem.peak, memory_samples=mem.count, swapout_delta=mem.swapout_delta)
+        result["text"] = decode_ids(a.model, result["generated_ids"])
+        print(json.dumps(result, ensure_ascii=False))
+    finally:
+        device.close()
+
+
+if __name__ == "__main__":
+    main()

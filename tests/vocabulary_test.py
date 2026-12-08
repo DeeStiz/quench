@@ -1,0 +1,59 @@
+"""Compare native fixed-token embedding, Q6 logits and greedy IDs with MLX."""
+import sys
+from pathlib import Path
+import unittest
+
+import mlx.core as mx
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from native_stages import Device
+from native_vocabulary import NativeVocabulary
+
+
+class VocabularyTest(unittest.TestCase):
+    def test_fixed_token_math(self):
+        d = Device("build/stage_device.dylib", "build/stages.metallib")
+        self.addCleanup(d.close)
+        mx.random.seed(31)
+        small = 128
+        handles = {}
+        params = []
+        for prefix, bits in [("language_model.model.embed_tokens", 8), ("language_model.lm_head", 6)]:
+            values = mx.random.normal((small, 2048)).astype(mx.bfloat16)
+            quant = mx.quantize(values, group_size=64, bits=bits)
+            params.append(quant)
+            for suffix, a in zip(("weight", "scales", "biases"), quant, strict=True):
+                handles[f"{prefix}.{suffix}"] = d.upload(np.array(a if suffix=="weight" else a.view(mx.uint16)))
+        class SmallVocabulary(NativeVocabulary):
+            size = small
+        vocab = SmallVocabulary(d, handles)
+        embedded = vocab.embed([7, 12, 31, 47])
+        x = mx.random.normal((4, 2048)).astype(mx.bfloat16)
+        hidden = d.upload(np.array(x.view(mx.uint16)))
+        score = vocab.project(hidden, 4, 2)
+        d.run()
+        embed_ref = mx.dequantize(*params[0], group_size=64, bits=8)[mx.array([7, 12, 31, 47])]
+        ref = np.array(embed_ref.view(mx.uint16))
+        actual = d.read(embedded, (4,4,2048),"uint16")
+        np.testing.assert_array_equal(actual, np.broadcast_to(ref[:,None,:], actual.shape))
+        reference = mx.quantized_matmul(x[2:3], *params[1], transpose=True, group_size=64, bits=6)
+        a = d.read(score, (small,), "uint16")
+        expected = np.array(reference.view(mx.uint16))[0]
+        np.testing.assert_array_equal(a, expected)
+        # Repeated maxima straddle groups in the real vocabulary.
+        ties = np.zeros(1024, dtype=np.uint16)
+        ties[[717,348,378]] = 0x4000
+        logits = d.upload(ties)
+        blocks, winner = d.alloc(4*4), d.alloc(4)
+        d.op("vocab_argmax", [logits,d.dummy,blocks], [1024,4,0], (4,1,1),256)
+        d.op("vocab_argmax", [logits,blocks,winner], [4,1,1], (1,1,1),256)
+        d.run()
+        self.assertEqual(d.read(winner, (1,), "uint32").item(), 348)
+        d.view(logits, (1024,), "uint16")[10] = 0x7fc0
+        d.run()
+        self.assertEqual(d.read(winner, (1,), "uint32").item(), 0xffffffff)
+
+
+if __name__ == "__main__":
+    unittest.main()

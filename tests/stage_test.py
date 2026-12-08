@@ -360,6 +360,31 @@ class StageTest(unittest.TestCase):
                     d.read(fused, (rows, width), "uint32"), expected, f"{m}x{n}"
                 )
 
+    def test_short_dense_attention_dispatch_matches_mlx(self):
+        import mlx.core as mx
+
+        rng = np.random.default_rng(302)
+        def sample(shape):
+            return mx.array(rng.standard_normal(shape).astype("float32")).astype(mx.bfloat16)
+
+        for rows, total in ((4, 4), (1, 67), (5, 128), (8, 511), (4, 1024), (1, 2048)):
+            q = sample((rows, 16, 256))
+            qgate = sample((rows, 16, 512))
+            k, v = (sample((1, 2, total, 256)) for _ in range(2))
+            logits = mx.fast.scaled_dot_product_attention(
+                q.transpose(1, 0, 2)[None], k, v, scale=0.0625, mask="causal")
+            expected = logits.transpose(0, 2, 1, 3)[0] * mx.sigmoid(qgate[:, :, 256:])
+            stage = Stage.__new__(Stage)
+            stage.d, stage.rows, stage.padded = self.d, rows, 32
+            cache = AttentionCache(self.d, total)
+            for handle, source in ((cache.k, k), (cache.v, v)):
+                self.d.view(handle, source.shape, "uint16")[:] = np.asarray(source.view(mx.uint16))
+            begin = self.d.count()
+            output = stage.short_dense_attention(self.d.upload(q), self.d.upload(qgate), cache, total - rows)
+            self.d.run_range(begin, self.d.count())
+            actual = self.d.read(output, (rows, 16, 256), "uint16")
+            np.testing.assert_array_equal(actual, np.asarray(expected.view(mx.uint16)))
+
     def test_attention_cache_append_and_rewind(self):
         d = self.d
         rng = np.random.default_rng(42)
