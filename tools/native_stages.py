@@ -567,7 +567,18 @@ class Stage:
                     (n, self.rows, 1),
                 )
                 return y
-            if (6 <= self.rows <= 8 and n % 32 == 0 and k % 128 == 0
+            if (self.name == "mlp" and name == "shared_expert.down_proj"
+                    and self.rows == 8 and k == 512 and n == 2048 and bits == 8
+                    and group_size == 128 and not getattr(d, "verify_rows", False)):
+                if hasattr(d, "aligned_weight"):
+                    w, scale, bias = (d.aligned_weight(handle) for handle in (w, scale, bias))
+                parts = 2
+                partials = d.alloc(parts * m * n * 4)
+                d.op("affine_staged_q8", [x, w, scale, bias, partials, owner, owner],
+                     [k, n, m, group_size, 0, parts], (n // 64, (m + 63) // 64, parts), 128)
+                d.flat("sum_partitions", [partials, y], m * n, m * n, parts)
+                return y
+            if (6 <= self.rows <= 8 and n % 32 == 0 and k >= 1024 and k % 128 == 0
                     and not getattr(d, "verify_rows", False)
                     and ((self.name == "linear_attn" and name in ("in_proj_qkv", "in_proj_z", "out_proj"))
                          or (self.name == "mlp" and name.startswith("shared_expert."))
@@ -588,9 +599,9 @@ class Stage:
                 return y
             if self.rows <= 8:
                 ids, inverse = self.route_map if grouped else (d.dummy, d.dummy)
-                if (self.rows == 3 and getattr(d, "verify_rows", False) and grouped is None
+                if (self.rows in (3, 4) and getattr(d, "verify_rows", False) and grouped is None
                         and k % 512 == 0 and n % 8 == 0):
-                    d.op("affine_vector_three", [x, w, scale, bias, y],
+                    d.op("affine_vector_three" if self.rows == 3 else "affine_vector_four", [x, w, scale, bias, y],
                          [k, n, bits, group_size], (n, 1, 1))
                     return y
                 d.op(
@@ -652,7 +663,7 @@ class Stage:
             w = unpacked
         elif raw.shape[-1] != k:
             raise ValueError(name)
-        if self.name == "mlp" and name == "gate" and self.rows <= 4 and k == 2048 and n == 256:
+        if self.name == "mlp" and name == "gate" and self.rows <= 8 and k == 2048 and n == 256:
             d.op("moe_router_vector", [x, w, y], [k, n], (n, self.rows, 1))
         elif self.name == "self_attn" and self.rows >= 32 and n % 64 == 0 and m % 64 == 0:
             d.op("projection_wide", [x, w, y], [k, n, m], (n // 64, m // 64, 1), 128)
@@ -1072,9 +1083,12 @@ class Stage:
         d, rows = self.d, self.rows
         total = past + rows
         gated = d.alloc(self.padded * 4096 * 2)
-        if 5 <= rows <= 8 and total <= 32 and not getattr(d, "verify_rows", False):
-            d.op("attention_bf16_short", [q, cache.k, cache.v, query, gated],
+        if 5 <= rows <= 8 and total < 128 and not getattr(d, "verify_rows", False):
+            probs = d.alloc(rows * 16 * 128 * 2)
+            d.op("attention_bf16_probs", [q, cache.k, probs],
                  [past, cache.capacity], (16, rows, 1), 32)
+            d.op("attention_bf16_value", [probs, cache.v, query, gated],
+                 [rows, total, cache.capacity], (8, 16, 1), 32)
         elif rows > 4 and total >= 128:
             # Sixteen packed rows per matrix tile across the eight query heads
             # sharing each KV head. Distribute 32-key tiles over 320 groups.

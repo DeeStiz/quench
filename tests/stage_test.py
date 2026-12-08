@@ -72,14 +72,17 @@ class StageTest(unittest.TestCase):
 
         def array(bits):
             return mx.array(bits).view(mx.bfloat16)
-        for rows, past in ((5, 0), (6, 8), (8, 0), (8, 24)):
+        for rows, past in ((5, 0), (6, 8), (8, 0), (8, 24), (7, 33), (8, 119)):
             with self.subTest(rows=rows, past=past):
                 total = rows + past
                 q, k, v = bf((rows, 16, 256)), bf((2, total, 256)), bf((2, total, 256))
                 gates = bf((rows, 16, 512))
-                handles = [d.upload(a) for a in (q, k, v, gates)]
+                query, keys, values, gate = (d.upload(a) for a in (q, k, v, gates))
                 output = d.alloc(rows * 16 * 256 * 2)
-                d.op("attention_bf16_short", [*handles, output], [past, total], (16, rows, 1), 32)
+                probabilities = d.alloc(rows * 16 * 128 * 2)
+                d.op("attention_bf16_probs", [query, keys, probabilities], [past, total], (16, rows, 1), 32)
+                d.op("attention_bf16_value", [probabilities, values, gate, output],
+                     [rows, total, total], (8, 16, 1), 32)
                 d.run()
                 query = mx.transpose(array(q), (1, 0, 2))[None]
                 expected = mx.fast.scaled_dot_product_attention(
@@ -128,24 +131,54 @@ class StageTest(unittest.TestCase):
                     np.testing.assert_array_equal(actual_state[row], d.read(state_ref, (32, 128, 128), np.float32))
                     np.testing.assert_array_equal(actual_out[row], d.read(out_ref, (4096,), np.uint16))
 
-    def test_three_row_affine_matches_single_row_arithmetic(self):
+    def test_batched_affine_matches_single_row_arithmetic(self):
         d = self.d
         rng = np.random.default_rng(124)
-        k, n, rows = 512, 16, 3
-        x = rng.normal(size=(rows, k)).astype(np.float32)
-        inputs = d.upload((x.view(np.uint32) >> 16).astype(np.uint16))
-        for bits in (4, 8):
-            codes = d.upload(rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32))
-            scales = d.upload(np.full((n, k // 64), 0x3c00, dtype=np.uint16))
-            biases = d.upload(np.full((n, k // 64), 0xbc00, dtype=np.uint16))
-            old, new = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
-            d.op("affine_vector", [inputs, codes, scales, biases, old, d.dummy, d.dummy],
-                 [k, n, bits, 64, 0], (n, rows, 1), 32)
-            d.op("affine_vector_three", [inputs, codes, scales, biases, new],
-                 [k, n, bits, 64], (n, 1, 1), 32)
-            d.run()
-            np.testing.assert_array_equal(d.read(old, (rows, n), np.uint16),
-                                          d.read(new, (rows, n), np.uint16))
+        k, n = 512, 16
+        for rows, kernel in ((3, "affine_vector_three"), (4, "affine_vector_four")):
+            x = rng.normal(size=(rows, k)).astype(np.float32)
+            inputs = d.upload((x.view(np.uint32) >> 16).astype(np.uint16))
+            for bits in (4, 8):
+                codes = d.upload(rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32))
+                scales = d.upload(np.full((n, k // 64), 0x3c00, dtype=np.uint16))
+                biases = d.upload(np.full((n, k // 64), 0xbc00, dtype=np.uint16))
+                old, new = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
+                d.op("affine_vector", [inputs, codes, scales, biases, old, d.dummy, d.dummy],
+                     [k, n, bits, 64, 0], (n, rows, 1), 32)
+                d.op(kernel, [inputs, codes, scales, biases, new],
+                     [k, n, bits, 64], (n, 1, 1), 32)
+                d.run()
+                np.testing.assert_array_equal(d.read(old, (rows, n), np.uint16),
+                                              d.read(new, (rows, n), np.uint16))
+
+    def test_short_shared_down_matches_mlx_dispatch(self):
+        import mlx.core as mx
+
+        d = self.d
+        mx.random.seed(284)
+        weights = mx.random.normal((2048, 512)).astype(mx.bfloat16)
+        quant = mx.quantize(weights, group_size=128, bits=8)
+        names = ("weight", "scales", "biases")
+        tensors = {f"shared_expert.down_proj.{name}": np.asarray(
+            value if name == "weight" else value.view(mx.uint16)
+        ) for name, value in zip(names, quant, strict=True)}
+        for rows in (6, 7, 8):
+            with self.subTest(rows=rows):
+                x = mx.random.normal((32, 512)).astype(mx.bfloat16)
+                stage = Stage.__new__(Stage)
+                stage.d, stage.name, stage.rows, stage.padded = d, "mlp", rows, 32
+                stage.weight_tensor = tensors.__getitem__
+                handle = d.upload(np.asarray(x.view(mx.uint16)))
+                begin = d.count()
+                output = stage.linear(handle, "shared_expert.down_proj", 512)
+                end = d.count()
+                d.run_range(begin, end, d.plan(begin, end))
+                expected = mx.quantized_matmul(x[:rows], *quant, transpose=True,
+                                               group_size=128, bits=8)
+                np.testing.assert_array_equal(
+                    d.read(output, (32, 2048), np.uint16)[:rows],
+                    np.asarray(expected.view(mx.uint16)),
+                )
 
     def test_grouped_hyper_connection_down_matches_original(self):
         d = self.d

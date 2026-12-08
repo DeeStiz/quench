@@ -704,12 +704,10 @@ kernel void attention_dense_vector(device const B *q, device const B *k,
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
-// Short-context unfused attention rounds its score and probability matrices to BF16.
-kernel void attention_bf16_short(device const B *q, device const B *k,
-                                 device const B *v, device const B *qgate,
-                                 device B *out, PARAM, GROUP, LANE) {
-  threadgroup float scores[32];
-  threadgroup B probabilities[32];
+// Match BF16 score and probability rounding for short-context attention.
+kernel void attention_bf16_probs(device const B *q, device const B *k,
+                                 device B *probs, PARAM, GROUP, LANE) {
+  threadgroup float scores[128];
   uint head = g.y * 16 + g.x, col = lane * 8, end = p[0] + g.y + 1;
   float query[8];
   for (uint j = 0; j < 8; ++j) query[j] = float(q[head * 256 + col + j]) * 0.0625f;
@@ -721,20 +719,21 @@ kernel void attention_bf16_short(device const B *q, device const B *k,
     if (!lane) scores[pos] = float(B(score));
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  float score = lane < end ? scores[lane] : -INFINITY;
-  float peak = simd_max(score);
-  float weight = fast::exp(score - peak);
-  float inv = 1.0f / simd_sum(weight);
-  if (lane < end) probabilities[lane] = B(weight * inv);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  float values[8] = {};
-  for (uint pos = 0; pos < end; ++pos) {
-    uint base = ((g.x / 8) * p[1] + pos) * 256 + col;
-    float pval = float(probabilities[pos]);
-    for (uint j = 0; j < 8; ++j) values[j] = fma(pval, float(v[base + j]), values[j]);
+  float value[4], peak = -INFINITY;
+  for (uint j = 0; j < 4; ++j) {
+    uint pos = lane * 4 + j;
+    value[j] = pos < end ? scores[pos] : -INFINITY;
+    peak = max(peak, value[j]);
   }
-  for (uint j = 0; j < 8; ++j) {
-    uint idx = col + j;
-    out[head * 256 + idx] = B(values[j]) * gate_probability(qgate[head * 512 + 256 + idx]);
+  peak = simd_max(peak);
+  float normalizer = 0;
+  for (uint j = 0; j < 4; ++j) {
+    value[j] = fast::exp(value[j] - peak);
+    normalizer += value[j];
+  }
+  float inv = 1.0f / simd_sum(normalizer);
+  for (uint j = 0; j < 4; ++j) {
+    uint pos = lane * 4 + j;
+    if (pos < 128) probs[head * 128 + pos] = B(value[j] * inv);
   }
 }

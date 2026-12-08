@@ -151,8 +151,8 @@ class NativePLE:
     def _project(self, name, source, rows, columns):
         dest = self.d.alloc(rows * columns * 2)
         handles = [source, *(self.params[name + suffix] for suffix in (".weight", ".scales", ".biases")), dest]
-        if rows == 3 and getattr(self.d, "verify_rows", False):
-            self.d.op("affine_vector_three", handles,
+        if rows in (3, 4) and getattr(self.d, "verify_rows", False):
+            self.d.op("affine_vector_three" if rows == 3 else "affine_vector_four", handles,
                       [2048, columns, 8, 64], (columns, 1, 1))
         elif rows == 1 or getattr(self.d, "verify_rows", False):
             self.d.op("affine_vector", [*handles, self.d.dummy, self.d.dummy],
