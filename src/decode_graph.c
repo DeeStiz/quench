@@ -17,6 +17,8 @@ static const qd_signature signatures[] = {
     {"affine_vector_rows_q8_r1", 5, BIT(4)},
     {"affine_vector_rows_q8_r2", 5, BIT(4)},
     {"affine_vector_rows_q8_r4", 5, BIT(4)},
+    {"affine_short_batch", 5, BIT(4)},
+    {"affine_short_nax", 5, BIT(4)},
     {"attention_append", 8, BIT(4) | BIT(5) | BIT(6) | BIT(7)},
     {"attention_dense_vector", 5, BIT(4)},
     {"causal_conv", 5, BIT(3) | BIT(4)},
@@ -47,6 +49,8 @@ static const qd_signature signatures[] = {
     {"vocab_argmax", 3, BIT(2)},
     {"vocab_embed_q8", 5, BIT(4)},
     {"vocab_project_q6", 5, BIT(4)},
+    {"mtp_add_embedding", 3, BIT(2)},
+    {"mtp_input_norm", 3, BIT(2)},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

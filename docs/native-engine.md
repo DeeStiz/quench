@@ -4,7 +4,7 @@ The inference path is moving from the Python runner into C, Objective-C (only to
 
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
 2. **Decode loop (done).** Read PLE rows, patch and replay the encoded graph, submit and take the argmax in C.
-3. **MTP loop.** Draft and verify in C.
+3. **MTP loop (single-row verification done).** Draft and verify in C. Batched verification remains in Python.
 4. **Prefill and request entry point.** Load the checkpoint, prefill and serve a request in C.
 
 ## Decode graph builder
@@ -21,7 +21,7 @@ Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`
 
 1. Hashes the token's 16 PLE n-gram rows and starts reading them on a background queue.
 2. Rebuilds the `qd_op` list, which takes about 0.02 ms.
-3. Selects a saved encoding of the graph. There is one variant per recurrent bank, with or without the block-index update.
+3. Selects a saved encoding of the graph by a hash of its kernels, buffers and threadgroups. Plain decode has one variant per recurrent bank, with or without the block-index update.
 4. Checks that the kernels, buffers and threadgroups still match the saved variant, and patches only the parameters that changed.
 5. Waits for the rows after encoding, then commits and reads the argmax.
 
@@ -52,6 +52,26 @@ Reading the rows before encoding, as the first version did, cost 0.33 ms per tok
 
 On the 1,015-ID prompt with 16 tokens, the loop decoded through position 1,022 and handed the remaining steps to the Python runner. All 16 IDs matched a `--python-decode` run.
 
+## MTP loop
+
+`qd_decoder_speculate` runs `native_mtp.speculative_greedy` with the single-row verifier in C, for draft depths 1 to 3 and an optional draft vocabulary limit. Each block:
+
+1. Asks the draft head for up to `depth` guesses. Each guess is one submission of 45 ops (`qd_build_head` with predict): embedding, input fusion, the head layer with fused experts, the mixer, the vocabulary projection over the draft limit and the argmax. The mixer residual feeds the next guess.
+2. Verifies the pending token and the guesses one row at a time with the decode graph (`qd_build_verify`), stopping at the first mismatch. The verify graph is the decode graph with its argmax writing `vocab.row_token.0`. A rejected guess never enters the trunk's KV, recurrent or PLE history. Each verified row's residual is copied out after its submission.
+3. Rewinds the head to one past the block's start and folds the accepted guesses with their verified residuals: 18 cache-only ops for the keys, values and index. A block without guesses folds the pending token instead.
+
+Head positions and trunk positions must stay below 1,024. `tools/native_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless batched verification, `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
+
+This port keeps the Python submission pattern: every guess and every verified row is a separate round trip. It cannot beat plain decode, and is the base for moving batched verification into C. On December 8, 2026, three alternating fresh-process rounds on the Japan prompt (`--chunk 4`, 64 tokens, oMLX prefill schedule, depth 2, full draft vocabulary, 32 of 62 guesses accepted) measured:
+
+| Path | Decode rate |
+| --- | --- |
+| C MTP loop | 96.4–97.1 tok/s |
+| Python MTP loop (`--python-decode`) | 89.6–90.3 tok/s |
+| Plain C decode | 110.9–111.3 tok/s |
+
+All nine runs emitted the same IDs, with nominal thermal state and no swap-outs.
+
 ## Checks
 
 `tests/native_graph_test.py` compares the C kernel signature table with the Metal sources and the C barrier planner with the Python planner (part of `make forward-test`). Pass a graph captured with `tools/capture_decode_graph.py` to replay its decode submissions too.
@@ -81,6 +101,14 @@ On December 8, 2026 the test passed in these configurations, all using the codin
 | Coding, repeated to 1,015 IDs | 8 | 8,192 | Block index; positions 1,015–1,022 | 193 |
 
 Each run covered both recurrent banks. The same check with the coding prompt ending in EOS (ID 248044) put EOS in the first decode step's PLE history and passed. The builder refused position 1,023, a position equal to a 600-token capacity, and bank 2. Moving the scratch allocation for one hyper-connection buffer makes the structural check fail at the first aliased op.
+
+`tests/native_mtp_test.py` needs the checkpoint:
+
+```sh
+"$PY" tests/native_mtp_test.py "$MODEL" IDS_FILE --tokens 48 [--depths 1 2 3] [--limits 0 32768]
+```
+
+After a Python prefill that primes the head, it generates each configuration with `speculative_greedy` and again with the C loop from the same restored state. The IDs, every draft guess, the stats, all trunk and head state buffers and the head offset must be identical. On December 8, 2026 it passed for depths 1 to 3 with the full vocabulary and a 32,768-ID draft limit, 48 tokens from the 32-ID coding prompt at capacity 8,192. The head crossed index blocks from offset 31 to 78; 200 state buffers were compared. The runs covered blocks with no, some and all guesses accepted, and a final block without guesses. The test compares execution, not each head submission's ops; the verify graph differs from the decode graph that `native_decode_test.py` checks op by op only in its argmax output.
 
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 

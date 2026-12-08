@@ -56,6 +56,18 @@ int qd_prepare(qd_model *m);
 // `bank`. Scratch comes from the model's size-keyed arena.
 int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
              uint32_t max, uint32_t *count);
+// The same trunk token, writing its greedy ID to "vocab.row_token.0" as the
+// MTP verifier does.
+int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
+                    uint32_t max, uint32_t *count);
+// One draft-head advance at head cache offset. predict: one row, full layer,
+// mixer and greedy over the first vocab_limit IDs into "vocab.token";
+// *residual receives the scratch buffer holding the next draft hidden row.
+// Otherwise a fold of 1 to 3 confirmed rows that only appends their keys,
+// values and index keys. Inputs: "mtp.ids", "mtp.hidden", "mtp.positions".
+int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
+                  uint32_t vocab_limit, qd_op *ops, uint32_t max,
+                  uint32_t *count, uint32_t *residual);
 // Encode, plan and run ops as one submission. Returns GPU seconds or < 0.
 double qd_submit(const qd_op *ops, uint32_t count);
 
@@ -92,3 +104,17 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next);
 // failing one are complete; qd_decoder_state reports how far it got.
 int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
                    uint32_t *out, double *seconds);
+
+// MTP with the checkpoint draft head and single-row verification. Configure
+// depth (1-3), the draft vocabulary limit and the head's cache offset.
+int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
+                   uint32_t head_offset);
+uint32_t qd_decoder_head_offset(const qd_decoder *d);
+// Generate max_tokens starting with first, whose trunk residual is
+// first_hidden (8192 BF16 values); the last token stays pending. drafts, if
+// not NULL, receives every draft guess (at most max_tokens * depth). stats
+// receives proposed, accepted, target calls, verification blocks and the
+// number of drafts.
+int qd_decoder_speculate(qd_decoder *d, uint32_t first,
+                         const uint16_t *first_hidden, uint32_t max_tokens,
+                         uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
