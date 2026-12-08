@@ -76,8 +76,8 @@ def run(a, ids, d, recorded):
     d.reuse_decode_layers = False
     d.direct_outputs = True
     d.fuse_decode_experts = True
-    if len(ids) + 8 > min(a.capacity, 1023):
-        raise SystemExit("the prompt must leave eight positions below 1,024 and the capacity")
+    if len(ids) + 8 > min(a.capacity, 2051):
+        raise SystemExit("the prompt must leave eight positions below 2,051 and the capacity")
     for chunk in prompt_chunks(ids, 8, reserve_last=True):
         engine.forward(chunk, vocab.embed(chunk))
     recorded.clear()

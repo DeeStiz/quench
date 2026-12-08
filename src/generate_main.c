@@ -148,9 +148,10 @@ int main(int argc, char **argv) {
   else
     printf("\"decode_tokens_s\": null, ");
   printf("\"native_prefill\": true, \"native_variants\": %u, "
+         "\"native_evictions\": %u, "
          "\"native_overlapped_verifications\": %u, \"thermal\": [%d, %d], "
          "\"peak_process_bytes\": %llu}\n",
-         r.variants, r.overlapped, thermal[0], thermal[1],
+         r.variants, r.evictions, r.overlapped, thermal[0], thermal[1],
          (unsigned long long)peak_footprint());
   qd_engine_close(e);
   free(out);

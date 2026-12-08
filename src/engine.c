@@ -20,7 +20,7 @@
 int stage_open(const char *path);
 void stage_close(void);
 
-enum { LAYERS = 40, LIMIT = 1023, MAX_CHUNKS = 1024 };
+enum { LAYERS = 40, LIMIT = QD_DENSE_LIMIT, MAX_CHUNKS = LIMIT + 1 };
 
 struct qd_engine {
   qd_engine_options options;
@@ -308,6 +308,9 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (o->depth && qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
     return decoder_error(e, "MTP");
   qd_decoder_overlap(e->decoder, o->overlap);
+  if (o->variant_limit &&
+      qd_decoder_variant_limit(e->decoder, o->variant_limit))
+    return decoder_error(e, "variant limit");
   e->bind_s = now() - start;
   if (o->prewarm) {
     start = now();
@@ -409,6 +412,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   r->decode_gpu_s = qd_decoder_gpu_seconds(d) - gpu;
   r->overlapped = qd_decoder_overlapped(d) - overlapped;
   r->variants = qd_decoder_variants(d);
+  r->evictions = qd_decoder_evictions(d);
   e->failed = 0;
   return 0;
 }

@@ -12,6 +12,7 @@ offset, and every trunk and head state buffer bit for bit. Each schedule runs
 with the head and without it.
 """
 import argparse
+import ctypes as ct
 import sys
 from pathlib import Path
 
@@ -43,8 +44,8 @@ def main():
     while len(ids) < a.length:
         ids = ids + ids
     ids = ids[:a.length]
-    if a.length > min(1023, a.capacity):
-        raise SystemExit("the prompt must stay below position 1,023 and the capacity")
+    if a.length > min(2051, a.capacity):
+        raise SystemExit("the prompt must stay below position 2,051 and the capacity")
     d = ForwardDevice(a.build / "stage_device.dylib", a.build / "stages.metallib")
     try:
         run(a, ids, d)
@@ -97,6 +98,9 @@ def run(a, ids, d):
         token = selected[0] if selected else vocab.greedy(vocab.project(hidden, rows))
         return token, residual[-1].copy()
 
+    d.api.stage_constant_slots.argtypes = [ct.c_int]
+    d.api.stage_constant_slots.restype = ct.c_uint64
+    slots = d.api.stage_constant_slots
     cases = 0
     for chunk, reserve in SCHEDULES:
         chunks = prompt_chunks(ids, chunk, reserve_last=reserve)
@@ -126,7 +130,8 @@ def run(a, ids, d):
             cases += 1
             print(f"{label}: {len(ids)} IDs in {len(sizes)} chunks, next ID {token}, "
                   f"head offset {head.offset}, {len(state)} state buffers identical "
-                  f"({sum(seconds) * 1e3:.1f} ms in C)")
+                  f"({sum(seconds) * 1e3:.1f} ms in C; variants, evictions {decoders[kind].variants()}; "
+                  f"parameter slots live, made {slots(1)}, {slots(0)})")
     for decoder in decoders.values():
         decoder.close()
     for model in models.values():

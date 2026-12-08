@@ -1,13 +1,14 @@
 """Native prefill graphs against NativeForward.forward.
 
-Usage: python tests/native_prefill_test.py MODEL IDS_FILE [--capacity C] [--rows 1 2 ... 8]
+Usage: python tests/native_prefill_test.py MODEL IDS_FILE [--capacity C] [--rows 1 2 ... 8] [--starts 24 133]
 
-The prompt is repeated to at least 160 IDs and prefilled in Python up to two
-start positions: one where every chunk ends below 128 tokens and one past
-128, so 5-8 row chunks take both short-attention plans. From each start, and
-again one token later so both recurrent banks are covered, every row count
-(1-8) is appended as a prefill chunk, with and without the last row's greedy
-ID. The C graph from qd_build_prefill must match the Python submission op for
+The prompt is repeated to at least 160 IDs and prefilled in Python up to each
+start position. The default two are one where every chunk ends below 128
+tokens and one past 128, so 5-8 row chunks take both short-attention plans;
+starts such as 1016 and 2040 cover the masked plans from 1,024 keys. From
+each start, and again one token later so both recurrent banks are covered,
+every row count (1-8) is appended as a prefill chunk, with and without the
+last row's greedy ID. The C graph from qd_build_prefill must match the Python submission op for
 op (kernel, parameters, threadgroups, width, bound buffers, scratch buffers
 one to one, barrier plan). Executing it from the same state must reproduce the
 greedy ID, the new residual rows and every persistent state buffer bit for bit.
@@ -39,10 +40,11 @@ def main():
     p.add_argument("ids", type=Path)
     p.add_argument("--capacity", type=int, default=8192)
     p.add_argument("--rows", type=int, nargs="+", default=list(range(1, 9)))
+    p.add_argument("--starts", type=int, nargs="+", default=[24, 133])
     p.add_argument("--build", type=Path, default=ROOT / "build")
     a = p.parse_args()
     ids = [int(x) for x in a.ids.read_text().replace("[", " ").replace("]", " ").replace(",", " ").split()]
-    while len(ids) < 160:
+    while len(ids) < max(160, max(a.starts) + 10):
         ids = ids + ids
 
     recorded = []
@@ -78,8 +80,9 @@ def run(a, ids, d, recorded):
     d.reuse_decode_layers = False
     d.direct_outputs = True
     d.fuse_decode_experts = True
-    if min(a.capacity, 1023) < 150:
-        raise SystemExit("the capacity must leave positions up to 150")
+    need = max(150, max(a.starts) + 9)
+    if min(a.capacity, 2051) < need:
+        raise SystemExit(f"the capacity must leave positions up to {need}")
 
     # Up to eight rows of 16 packed n-gram rows.
     packed = d.persistent_alloc(8 * 16 * 80)
@@ -149,7 +152,7 @@ def run(a, ids, d, recorded):
             python_chunk(chunk, False)
 
     cases = 0
-    for start in (24, 133):
+    for start in a.starts:
         advance(start)
         for extra in range(2):
             if extra:

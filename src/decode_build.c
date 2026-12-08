@@ -877,6 +877,16 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
        P(start, rows, m->capacity, per, parts), 16, 1, parts, 256);
     OP(m, "attention_short_split_gate", B(partial, query, gated), P(parts), 16,
        rows, 1, 32);
+  } else if (total >= 1024) {
+    // MLX's masked vector plan without a mask, 64 partitions at exactly 1,024
+    // keys and 128 after.
+    uint32_t parts = total == 1024 ? 64 : 128;
+    uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+    OP(m, "attention_masked_partition",
+       B(q, a->keys, a->values, m->dummy, partial),
+       P(start, rows, m->capacity, parts, 1), 16, rows, parts, 32);
+    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+       rows * 16, 1, 32);
   } else {
     OP(m, "attention_dense_vector", B(q, a->keys, a->values, query, gated),
        P(start, m->capacity), 16, rows, 1, 1024);
@@ -1039,8 +1049,8 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return fail(m, "unsupported prefill rows %u", rows);
   if (rows > m->ple_rows)
     return fail(m, "ple.packed holds %u rows, not %u", m->ple_rows, rows);
-  if (position + rows > 1023 || position + rows > m->capacity)
-    return fail(m, "position %u is outside the short-context decode graph",
+  if (position + rows > QD_DENSE_LIMIT || position + rows > m->capacity)
+    return fail(m, "position %u is outside the dense-attention decode graph",
                 position);
   m->ops = ops;
   m->op_max = max;
@@ -1187,8 +1197,8 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
     fail(m, "unsupported draft head rows or vocabulary");
     return 0;
   }
-  if (offset + rows >= 1024 || offset + rows > m->capacity) {
-    fail(m, "head offset %u is outside the short-context graph", offset);
+  if (offset + rows > QD_DENSE_LIMIT || offset + rows > m->capacity) {
+    fail(m, "head offset %u is outside the dense-attention graph", offset);
     return 0;
   }
   scope(m);

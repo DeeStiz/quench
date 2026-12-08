@@ -36,8 +36,10 @@ typedef struct {
 // Same planner over recorded ops.
 int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 
-// One-row decode graph for the Qwen4 text model in the short-context regime:
-// one row, fused experts, dense attention while position + 1 < 1024.
+// One-row decode graph for the Qwen4 text model while attention is dense: the
+// last position of a graph stays below QD_DENSE_LIMIT (the block index turns
+// sparse at 2,052 keys). Fused experts; masked partitions from 1,024 keys.
+enum { QD_DENSE_LIMIT = 2051 };
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
@@ -175,7 +177,12 @@ uint32_t qd_decoder_overlapped(const qd_decoder *d);
 // encodes any shape it meets that was not warmed.
 int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                        int batch);
+// Saved graph variants, at most 256. When all are in use the least recently
+// used one is evicted and its saved slot reused; evictions counts them.
 uint32_t qd_decoder_variants(const qd_decoder *d);
+uint32_t qd_decoder_evictions(const qd_decoder *d);
+// For tests: keep at most limit (8-256) saved variants, to exercise eviction.
+int qd_decoder_variant_limit(qd_decoder *d, uint32_t limit);
 // Generate max_tokens starting with first, whose trunk residual is
 // first_hidden (8192 BF16 values); the last token stays pending. drafts, if
 // not NULL, receives every draft guess (at most max_tokens * depth). stats

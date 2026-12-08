@@ -12,7 +12,7 @@ make build/quench stage-probe
 "$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
 ```
 
-Below position 1,023, `build/quench-generate` runs the same request without Python; see [the entry point](native-engine.md#entry-point).
+Up to position 2,051, `build/quench-generate` runs the same request without Python; see [the entry point](native-engine.md#entry-point).
 
 The JSON result contains generated IDs and their decoded text, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
 
@@ -107,7 +107,7 @@ Across five fresh native A/B pairs on each prompt, median throughput increased f
 
 Use `--unfused-experts` with the same fixed-token request to reproduce the control. Run `"$PY" tests/moe_one_test.py "$MODEL"` after building to compare both paths with real checkpoint weights and explicitly selected first and last experts.
 
-Without `--mtp`, decode steps below position 1,023 run in the native C loop. With `--mtp 1` to `3`, with single-row or `--experimental-batch-verify` verification, the whole MTP loop runs in C when the request stays below position 1,024. `--python-decode` keeps either in the Python runner. When the C loop decodes and the prompt has at most 1,023 IDs, the C loop also prefills it, folding the prompt into the draft head with MTP; `--python-prefill` keeps prefill in Python. Run `"$PY" tests/native_decode_test.py "$MODEL" IDS_FILE` to check the C graph and loop against the Python runner; see [native engine](native-engine.md).
+Without `--mtp`, decode steps up to position 2,051 run in the native C loop. With `--mtp 1` to `3`, with single-row or `--experimental-batch-verify` verification, the whole MTP loop runs in C when the request stays within position 2,051. `--python-decode` keeps either in the Python runner. When the C loop decodes and the prompt has at most 2,051 IDs, the C loop also prefills it, folding the prompt into the draft head with MTP; `--python-prefill` keeps prefill in Python. Run `"$PY" tests/native_decode_test.py "$MODEL" IDS_FILE` to check the C graph and loop against the Python runner; see [native engine](native-engine.md).
 
 The opt-in batched MTP verifier can restore accepted recurrent prefixes without replaying them. Matched measurements, coverage and the remaining token-parity limitation are in [experimental batched verification](experimental-verifier.md). The single-row verifier remains the default.
 

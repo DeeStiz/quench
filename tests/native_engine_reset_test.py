@@ -1,12 +1,14 @@
 """One C engine serving several requests against a fresh process for each.
 
-Usage: python tests/native_engine_reset_test.py MODEL IDS_FILE [IDS_FILE...]
+Usage: python tests/native_engine_reset_test.py MODEL IDS_FILE [IDS_FILE...] [--variant-limit N]
 
 For a plain and an MTP configuration, one engine (src/engine.c, through the
 library) serves every prompt in order and then the first again, and in
-between refuses a request past position 1,022 without losing its state. Each
+between refuses a request past position 2,051 without losing its state. Each
 request must give the IDs and MTP stats that build/quench-generate gives in
-a fresh process with the same flags.
+a fresh process with the same flags. --variant-limit keeps at most N saved
+graph variants in the engine (the fresh processes keep 256), so a low limit
+checks that evicting and re-encoding variants leaves the results unchanged.
 """
 import argparse
 import ctypes as ct
@@ -29,24 +31,25 @@ u32 = ct.c_uint32
 class Options(ct.Structure):
     _fields_ = [("capacity", u32), ("depth", u32), ("vocab_limit", u32), ("chunk", u32),
                 ("batch_verify", ct.c_int), ("reserve_last", ct.c_int), ("prewarm", ct.c_int),
-                ("overlap", ct.c_int)]
+                ("overlap", ct.c_int), ("variant_limit", u32)]
 
 
 class Result(ct.Structure):
     _fields_ = [("bind_s", ct.c_double), ("prewarm_s", ct.c_double), ("reset_s", ct.c_double),
                 ("first_id_s", ct.c_double), ("decode_wall_s", ct.c_double), ("decode_gpu_s", ct.c_double),
                 ("chunks", u32), ("prewarm_variants", u32), ("variants", u32), ("overlapped", u32),
-                ("mtp", u32 * 4)]
+                ("evictions", u32), ("mtp", u32 * 4)]
 
 
-def options(flags, capacity):
+def options(flags, capacity, variant_limit=0):
     words = flags.split()
 
     def value(name, default=0):
         return int(words[words.index(name) + 1]) if name in words else default
     return Options(capacity=capacity, depth=value("--mtp"), vocab_limit=value("--experimental-draft-vocab"),
                    chunk=value("--chunk", 4), batch_verify="--experimental-batch-verify" in words,
-                   reserve_last="--omlx-prefill-schedule" in words, prewarm=1, overlap=1)
+                   reserve_last="--omlx-prefill-schedule" in words, prewarm=1, overlap=1,
+                   variant_limit=variant_limit)
 
 
 def fresh(a, flags, ids):
@@ -65,6 +68,7 @@ def main():
     p.add_argument("model", type=Path)
     p.add_argument("ids", type=Path, nargs="+")
     p.add_argument("--build", type=Path, default=ROOT / "build")
+    p.add_argument("--variant-limit", type=int, default=0)
     a = p.parse_args()
     prompts = [json.loads(f.read_text()) for f in a.ids]
     lib = ct.CDLL(str(a.build / "stage_device.dylib"))
@@ -81,7 +85,8 @@ def main():
         capacity = max(len(ids) for ids in prompts) + tokens - 1
         error = ct.create_string_buffer(512)
         engine = lib.qd_engine_open(str(a.model).encode(), str(a.build / "stages.metallib").encode(),
-                                    ct.byref(options(flags, capacity)), error, len(error))
+                                    ct.byref(options(flags, capacity, a.variant_limit)), error,
+                                    len(error))
         if not engine:
             raise AssertionError(error.value.decode())
         served = []
@@ -90,11 +95,11 @@ def main():
             for n, which in enumerate(sequence):
                 result = Result()
                 if which == "too long":
-                    ids = prompts[0] * (1023 // len(prompts[0]) + 1)
+                    ids = prompts[0] * (2051 // len(prompts[0]) + 1)
                     status = lib.qd_engine_generate(engine, (u32 * len(ids))(*ids), len(ids), tokens,
                                                     (u32 * tokens)(), ct.byref(result))
                     if status == 0 or b"below position" not in lib.qd_engine_error(engine):
-                        raise AssertionError("a request past position 1,022 was not refused")
+                        raise AssertionError("a request past position 2,051 was not refused")
                     continue
                 ids = prompts[which]
                 out = (u32 * tokens)()
@@ -103,18 +108,19 @@ def main():
                     raise AssertionError(lib.qd_engine_error(engine).decode())
                 stats = tuple(result.mtp) if "--mtp" in words else None
                 served.append((n, which, ids, list(out), stats, result.reset_s, result.first_id_s,
-                               (tokens - 1) / result.decode_wall_s))
+                               (tokens - 1) / result.decode_wall_s, result.evictions))
         finally:
             lib.qd_engine_close(engine)
         # Fresh processes only after the engine's requests, so they do not
         # disturb its timings.
-        for n, which, ids, out, stats, reset, first, rate in served:
+        for n, which, ids, out, stats, reset, first, rate, evictions in served:
             expected = fresh(a, flags, ids)
             if (out, stats) != expected:
                 raise AssertionError(f"[{flags}] request {n} ({a.ids[which].name}): "
                                      f"C engine {out} {stats}, fresh {expected}")
             print(f"[{flags}] request {n} ({a.ids[which].name}, {len(ids)} IDs): IDs and stats match "
-                  f"a fresh process; reset {reset * 1e3:.1f} ms, first ID {first:.3f} s, {rate:.1f} tok/s")
+                  f"a fresh process; reset {reset * 1e3:.1f} ms, first ID {first:.3f} s, {rate:.1f} tok/s, "
+                  f"{evictions} evictions so far")
 
 
 if __name__ == "__main__":
