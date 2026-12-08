@@ -109,7 +109,9 @@ def generate(a, device, resources):
         offset = len(a.ids)
         first_step = len(chunks)
     for step in range(first_step, count):
-        tokens = chunks[step] if step < len(chunks) else [generated[-1]]
+        # --force-ids feeds a reference's IDs; generated still records greedy picks.
+        fed = a.force_ids[step - len(chunks)] if a.force_ids and step >= len(chunks) else generated[-1:]
+        tokens = chunks[step] if step < len(chunks) else ([fed] if a.force_ids else fed)
         if native is not None and step >= len(chunks):
             # One call decodes every step the C graph covers.
             if native.available():
@@ -199,6 +201,7 @@ def generate(a, device, resources):
         decode_cpu, decode_gpu = process_time() - cpu, device.gpu_seconds - gpu
     decode_wall = last_id_at - first_id_at
     return dict(input_ids=a.ids, generated_ids=generated, chunk=a.chunk, mtp_depth=a.mtp, mtp=stats,
+                **({"forced_ids": a.force_ids} if a.force_ids else {}),
                 prefill_rows=[len(tokens) for tokens in chunks], fused_decode_experts=device.fuse_decode_experts,
                 mtp_full_history=bool(head and head.full_history),
                 draft_vocab_limit=head.draft_vocab_limit if head else None,
@@ -264,6 +267,9 @@ def main():
     p.add_argument("--unfused-experts", action="store_true", help="measure the grouped expert path during decode")
     p.add_argument("--build", type=Path, default=ROOT / "build")
     p.add_argument("--boundaries", type=Path, help="write all layer residuals for parity checks")
+    p.add_argument("--force-ids", nargs="+", type=int, metavar="ID",
+                   help="accuracy check: feed these IDs to the decode steps instead of the greedy picks "
+                        "(requires --python-decode and no MTP)")
     p.add_argument("--profile-dispatches", choices=("host", "precise", "relaxed"),
                    help="record host phases, plus GPU timestamps per barrier interval unless 'host' (slows the run)")
     p.add_argument("--profile-skip", help="timing probe: do not encode kernels with these comma-separated prefixes (garbage output)")
@@ -275,6 +281,8 @@ def main():
         p.error("draft vocabulary requires --mtp and a size within the full vocabulary")
     if a.full_mtp_history and not a.mtp:
         p.error("full draft-head history requires --mtp")
+    if a.force_ids and (not a.python_decode or a.mtp or len(a.force_ids) < a.tokens - 1):
+        p.error("--force-ids needs --python-decode, no MTP and one ID per decode step")
     if not 1 <= a.chunk <= NativeForward.max_chunk or a.tokens < 1:
         p.error("invalid chunk size or output length")
     if len(a.ids) + a.tokens - 1 > NativeForward.max_capacity:
