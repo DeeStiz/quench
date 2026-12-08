@@ -47,7 +47,7 @@ def generate(a, device, resources):
     resources.callback(ple.close)
     engine = NativeForward(device, weights, len(a.ids) + a.tokens - 1, ple)
     head = (NativeMTP(device, engine, vocab, a.model, engine.capacity,
-                      full_history=a.full_mtp_history) if a.mtp else None)
+                      full_history=a.full_mtp_history, draft_vocab_limit=a.experimental_draft_vocab) if a.mtp else None)
     device.reuse_decode_layers = not a.rebuild_layers
     device.direct_outputs = not a.copy_boundaries
     device.fuse_decode_experts = not a.unfused_experts
@@ -121,6 +121,7 @@ def generate(a, device, resources):
     return dict(input_ids=a.ids, generated_ids=generated, chunk=a.chunk, mtp_depth=a.mtp, mtp=stats,
                 prefill_rows=[len(tokens) for tokens in chunks], fused_decode_experts=device.fuse_decode_experts,
                 mtp_full_history=bool(head and head.full_history),
+                draft_vocab_limit=head.draft_vocab_limit if head else None,
                 load_and_setup_s=ready-start, first_id_s=first_id_at-request_start,
                 step_s=timings, decode_wall_s=decode_wall,
                 decode_gpu_s=decode_gpu, decode_process_cpu_s=decode_cpu,
@@ -140,6 +141,8 @@ def main():
                    help="enable the checkpoint draft head with a depth from 1 to 7")
     p.add_argument("--experimental-batch-verify", action="store_true",
                    help="verify draft blocks with chunked arithmetic that can change greedy IDs")
+    p.add_argument("--experimental-draft-vocab", type=int, metavar="SIZE",
+                   help="restrict draft guesses to the first SIZE token IDs; verification remains full vocabulary")
     p.add_argument("--full-mtp-history", action="store_true",
                    help="measure full draft-head execution for confirmed history")
     p.add_argument("--copy-boundaries", action="store_true",
@@ -151,6 +154,8 @@ def main():
     a = p.parse_args()
     if a.experimental_batch_verify and not a.mtp:
         p.error("experimental batch verification requires --mtp")
+    if a.experimental_draft_vocab is not None and (not a.mtp or not 1 <= a.experimental_draft_vocab <= NativeVocabulary.size):
+        p.error("draft vocabulary requires --mtp and a size within the full vocabulary")
     if a.full_mtp_history and not a.mtp:
         p.error("full draft-head history requires --mtp")
     if not 1 <= a.chunk <= NativeForward.max_chunk or a.tokens < 1:

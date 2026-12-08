@@ -42,22 +42,29 @@ class NativeVocabulary:
                len(token_ids) * self.hidden_size, len(token_ids), streams)
         return output
 
-    def project(self, hidden, rows, row=-1):
+    def project(self, hidden, rows, row=-1, size=None):
         if row < 0:
             row += rows
         if not 0 <= row < rows:
             raise ValueError("logit row outside the hidden state")
+        size = self.size if size is None else size
+        if not 1 <= size <= self.size:
+            raise ValueError("invalid vocabulary projection size")
         self.d.op("vocab_project_q6", [hidden, *self.head, self.scores],
-                  [row, self.size], ((self.size + 7) // 8, 1, 1), 64)
+                  [row, size], ((size + 7) // 8, 1, 1), 64)
         return self.scores
 
-    def greedy(self, logits):
+    def greedy(self, logits, size=None):
         d = self.d
-        d.op("vocab_argmax", [logits, d.dummy, self.winners], [self.size, self.blocks, 0], (self.blocks, 1, 1), 256)
-        d.op("vocab_argmax", [logits, self.winners, self.token], [self.blocks, 1, 1], (1, 1, 1), 256)
+        size = self.size if size is None else size
+        if not 1 <= size <= self.size:
+            raise ValueError("invalid vocabulary projection size")
+        blocks = (size + 255) // 256
+        d.op("vocab_argmax", [logits, d.dummy, self.winners], [size, blocks, 0], (blocks, 1, 1), 256)
+        d.op("vocab_argmax", [logits, self.winners, self.token], [blocks, 1, 1], (1, 1, 1), 256)
         d.flush()
         token = int(d.view(self.token, (1,), "uint32")[0])
-        if token >= self.size:
+        if token >= size:
             raise FloatingPointError("nonfinite vocabulary logits")
         return token
 

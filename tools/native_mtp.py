@@ -57,13 +57,17 @@ def fuse_inputs(device, bindings, embedding, hidden, rows):
 
 
 class NativeMTP:
-    def __init__(self, device, engine, vocabulary, checkpoint, capacity, *, full_history=False):
+    def __init__(self, device, engine, vocabulary, checkpoint, capacity, *, full_history=False,
+                 draft_vocab_limit=None):
         from native_stages import AttentionCache
 
         self.device, self.engine, self.vocabulary = device, engine, vocabulary
         self.bindings = device.bind_extents(checkpoint, mtp_extents(checkpoint))
         self.capacity = capacity
         self.full_history = full_history
+        self.draft_vocab_limit = vocabulary.size if draft_vocab_limit is None else draft_vocab_limit
+        if not 1 <= self.draft_vocab_limit <= vocabulary.size:
+            raise ValueError("invalid draft vocabulary limit")
         index_norm = self.bindings["mtp.layers.0.self_attn.indexer.k_layernorm.weight"]
         self.cache = AttentionCache(device, capacity, index_norm)
         self.offset = 0
@@ -106,8 +110,8 @@ class NativeMTP:
             if predict:
                 mixed, residual = self.engine.encode_mixer(
                     "mtp.hyper_connection_mixer", streams, rows, write=(branch, inject))
-                logits = self.vocabulary.project(mixed, rows)
-                token = self.vocabulary.greedy(logits)
+                logits = self.vocabulary.project(mixed, rows, size=self.draft_vocab_limit)
+                token = self.vocabulary.greedy(logits, size=self.draft_vocab_limit)
             d.flush()
             tail = d.view(residual, (rows, 8192), "uint16")[-1].copy() if predict else None
         self.offset += rows
