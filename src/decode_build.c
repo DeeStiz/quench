@@ -103,6 +103,10 @@ struct qd_model {
   uint32_t head_norm[2]; // pre-FC norms: embedding, hidden
   affine head_fc[2];     // fc_embedding, fc_hidden
   uint32_t head_ids, head_embedded, head_hidden, head_positions, row_token;
+  // Chained drafts in one submission: draft i reads draft_ids (i = 0) or
+  // draft_token[i - 1], draft_hidden[i] and draft_positions[i], and writes
+  // draft_token[i]; its residual is copied to draft_hidden[i + 1].
+  uint32_t draft_ids, draft_hidden[3], draft_positions[3], draft_token[3];
   // Batched verification (optional): per-row states and outputs.
   int has_batch;
   uint32_t verify_normed, accepted, batch_scores[2], row_tokens[4];
@@ -411,6 +415,27 @@ int qd_prepare(qd_model *m) {
     m->head_hidden = need(m, 8 * STREAMS * 2, "mtp.hidden");
     m->head_positions = need(m, 8 * 4, "mtp.positions");
     m->row_token = need(m, 4, "vocab.row_token.0");
+    // Builder-owned draft inputs, readable through qd_binding.
+    static const char *const kinds[4] = {"hidden", "positions", "token", "ids"};
+    for (uint32_t kind = 0; kind < 4 && !m->error[0]; ++kind)
+      for (uint32_t i = 0; i < (kind == 3 ? 1u : 3u); ++i) {
+        uint64_t size = kind ? PADDED * 4 : STREAMS * 2;
+        char name[48];
+        snprintf(name, sizeof name, "mtp.draft.%s.%u", kinds[kind], i);
+        uint32_t handle;
+        if (qd_binding(m, name, &handle)) {
+          int created = stage_buffer(size);
+          m->error[0] = 0;
+          if (created < 0 || qd_bind(m, name, (uint32_t)created, size)) {
+            fail(m, "cannot create %s", name);
+            break;
+          }
+          handle = (uint32_t)created;
+        }
+        uint32_t *slot = kind == 0 ? m->draft_hidden : kind == 1 ? m->draft_positions
+                       : kind == 2 ? m->draft_token : &m->draft_ids;
+        slot[i] = handle;
+      }
   }
   m->has_batch = m->has_head && !qd_binding(m, "ple.verify_normed", &probe);
   m->error[0] = 0;
@@ -853,44 +878,10 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
   return build_trunk(m, position, bank, rows, 1, ops, max, count);
 }
 
-// NativeForward.restore_prefix after a verify at position that flipped to
-// bank: keep the first count rows' PLE, recurrent state and residual.
-int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
-                     uint32_t count, qd_op *ops, uint32_t max,
-                     uint32_t *out_count) {
-  *out_count = 0;
-  m->error[0] = 0;
-  if (!m->prepared || !m->has_batch)
-    return fail(m, "no prepared batched verifier");
-  if (bank > 1 || !count || count > 3)
-    return fail(m, "invalid verifier prefix");
-  m->ops = ops;
-  m->op_max = max;
-  m->op_count = 0;
-  FLAT(m, "ple_save_conv", B(m->verify_normed, m->ple.conv_state),
-       count * 8192, P(count, position));
-  for (uint32_t i = 0; i < m->layers; ++i) {
-    if (m->kinds[i] != QD_LINEAR)
-      continue;
-    const delta *d = &m->layer[i].delta;
-    FLAT(m, "checkpoint_select_u16", B(d->conv_snapshots, d->conv[bank]),
-         3 * 8192, P(3 * 8192, count - 1));
-    FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
-         32 * 128 * 128, P(32 * 128 * 128, count - 1));
-  }
-  FLAT(m, "checkpoint_select_u16", B(m->residual[bank], m->accepted), 8192,
-       P(8192, count - 1));
-  m->ops = NULL;
-  if (m->error[0])
-    return -1;
-  *out_count = m->op_count;
-  return 0;
-}
-
 // fuse_inputs: centered norms, the two Q8 FCs and their BF16 sum. The hidden
 // FC treats each four-stream row as four 2,048-wide rows.
-static uint32_t head_inputs(qd_model *m, uint32_t rows) {
-  const uint32_t sources[2] = {m->head_embedded, m->head_hidden};
+static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t hidden) {
+  const uint32_t sources[2] = {m->head_embedded, hidden};
   uint32_t fused[2];
   for (uint32_t j = 0; j < 2; ++j) {
     uint32_t width = j ? STREAMS : HIDDEN, fc_rows = rows * (width / HIDDEN);
@@ -917,6 +908,55 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows) {
   return out;
 }
 
+// One head advance appended to m->ops: a fold of `rows` confirmed rows, or a
+// one-row prediction writing its greedy ID to token_out. Returns the mixer
+// residual handle (scratch) for a prediction.
+static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
+                          int predict, uint32_t vocab_limit, uint32_t ids,
+                          uint32_t hidden, uint32_t pos, uint32_t token_out) {
+  if (!rows || rows > (predict ? 1u : 3u) || !vocab_limit || vocab_limit > VOCAB) {
+    fail(m, "unsupported draft head rows or vocabulary");
+    return 0;
+  }
+  if (offset + rows >= 1024 || offset + rows > m->capacity) {
+    fail(m, "head offset %u is outside the short-context graph", offset);
+    return 0;
+  }
+  scope(m);
+  FLAT(m, "vocab_embed_q8", B(ids, m->embed[0], m->embed[1], m->embed[2],
+                              m->head_embedded),
+       rows * HIDDEN, P(rows, 1));
+  uint32_t fused = head_inputs(m, rows, hidden);
+  const layer *l = &m->draft;
+  hyper_out h = hyper_rows(m, &l->attn_hyper, fused, NULL, 0, 0, 0, rows);
+  const attention *a = &l->attention;
+  if (!predict) {
+    // Only the K/V and index history of a confirmed token survives a fold.
+    uint32_t key = linear_rows(m, h.mixed, &a->k, 0, rows);
+    uint32_t value = linear_rows(m, h.mixed, &a->v, 0, rows);
+    uint32_t raw = linear_rows(m, h.mixed, &a->index, 0, rows);
+    uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
+    append_rows(m, a, k, value, raw, pos, offset, rows);
+    return 0;
+  }
+  uint32_t branch = attention_block(m, a, h.mixed, offset, pos, 1);
+  const uint32_t attn_write[2] = {branch, h.injection};
+  hyper_out mlp = hyper_block(m, &l->mlp_hyper, h.residual, attn_write, 0, 0, 0);
+  uint32_t out = alloc(m, HIDDEN * 2);
+  moe_block(m, &l->moe, mlp.mixed, out, 1);
+  const uint32_t mix_write[2] = {out, mlp.injection};
+  hyper_out mixer = hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
+  OP(m, "vocab_project_q6",
+     B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
+     P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
+  uint32_t blocks = (vocab_limit + 255) / 256;
+  OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
+     P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
+  OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1), 1,
+     1, 1, 256);
+  return mixer.residual;
+}
+
 int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
                   uint32_t vocab_limit, qd_op *ops, uint32_t max,
                   uint32_t *count, uint32_t *residual) {
@@ -924,47 +964,93 @@ int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
   m->error[0] = 0;
   if (!m->prepared || !m->has_head)
     return fail(m, "no prepared draft head");
-  if (!rows || rows > (predict ? 1u : 3u) || !vocab_limit || vocab_limit > VOCAB)
-    return fail(m, "unsupported draft head rows or vocabulary");
-  if (offset + rows >= 1024 || offset + rows > m->capacity)
-    return fail(m, "head offset %u is outside the short-context graph", offset);
   m->ops = ops;
   m->op_max = max;
   m->op_count = 0;
+  uint32_t r = emit_head(m, offset, rows, predict, vocab_limit, m->head_ids,
+                         m->head_hidden, m->head_positions, m->token);
+  if (residual)
+    *residual = r;
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *count = m->op_count;
+  return 0;
+}
+
+static void emit_restore(qd_model *m, uint32_t position, uint32_t bank,
+                         uint32_t count) {
+  if (!m->has_batch) {
+    fail(m, "no prepared batched verifier");
+    return;
+  }
+  if (bank > 1 || !count || count > 3) {
+    fail(m, "invalid verifier prefix");
+    return;
+  }
   scope(m);
-  FLAT(m, "vocab_embed_q8", B(m->head_ids, m->embed[0], m->embed[1], m->embed[2],
-                              m->head_embedded),
-       rows * HIDDEN, P(rows, 1));
-  uint32_t fused = head_inputs(m, rows);
-  const layer *l = &m->draft;
-  hyper_out h = hyper_rows(m, &l->attn_hyper, fused, NULL, 0, 0, 0, rows);
-  const attention *a = &l->attention;
-  if (!predict) {
-    // Only the K/V and index history of a confirmed token survives a fold.
-    uint32_t pos = m->head_positions;
-    uint32_t key = linear_rows(m, h.mixed, &a->k, 0, rows);
-    uint32_t value = linear_rows(m, h.mixed, &a->v, 0, rows);
-    uint32_t raw = linear_rows(m, h.mixed, &a->index, 0, rows);
-    uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
-    append_rows(m, a, k, value, raw, pos, offset, rows);
-  } else {
-    uint32_t branch = attention_block(m, a, h.mixed, offset, m->head_positions, 1);
-    const uint32_t attn_write[2] = {branch, h.injection};
-    hyper_out mlp = hyper_block(m, &l->mlp_hyper, h.residual, attn_write, 0, 0, 0);
-    uint32_t out = alloc(m, HIDDEN * 2);
-    moe_block(m, &l->moe, mlp.mixed, out, 1);
-    const uint32_t mix_write[2] = {out, mlp.injection};
-    hyper_out mixer = hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
-    OP(m, "vocab_project_q6",
-       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
-       P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
-    uint32_t blocks = (vocab_limit + 255) / 256;
-    OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
-       P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
-    OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1), 1,
-       1, 1, 256);
-    if (residual)
-      *residual = mixer.residual;
+  FLAT(m, "ple_save_conv", B(m->verify_normed, m->ple.conv_state),
+       count * 8192, P(count, position));
+  for (uint32_t i = 0; i < m->layers; ++i) {
+    if (m->kinds[i] != QD_LINEAR)
+      continue;
+    const delta *d = &m->layer[i].delta;
+    FLAT(m, "checkpoint_select_u16", B(d->conv_snapshots, d->conv[bank]),
+         3 * 8192, P(3 * 8192, count - 1));
+    FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
+         32 * 128 * 128, P(32 * 128 * 128, count - 1));
+  }
+  FLAT(m, "checkpoint_select_u16", B(m->residual[bank], m->accepted), 8192,
+       P(8192, count - 1));
+}
+
+int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
+                     uint32_t count, qd_op *ops, uint32_t max,
+                     uint32_t *out_count) {
+  *out_count = 0;
+  m->error[0] = 0;
+  if (!m->prepared)
+    return fail(m, "qd_prepare has not succeeded");
+  m->ops = ops;
+  m->op_max = max;
+  m->op_count = 0;
+  emit_restore(m, position, bank, count);
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *out_count = m->op_count;
+  return 0;
+}
+
+int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
+                   uint32_t *count, uint32_t *starts, uint32_t *segments) {
+  *count = *segments = 0;
+  m->error[0] = 0;
+  if (!m->prepared || !m->has_head)
+    return fail(m, "no prepared draft head");
+  if (b->predicts > 3)
+    return fail(m, "at most three chained drafts");
+  m->ops = ops;
+  m->op_max = max;
+  m->op_count = 0;
+  if (b->restore_count) {
+    starts[(*segments)++] = m->op_count;
+    emit_restore(m, b->restore_position, b->restore_bank, b->restore_count);
+  }
+  if (b->fold_rows) {
+    starts[(*segments)++] = m->op_count;
+    emit_head(m, b->fold_offset, b->fold_rows, 0, VOCAB, m->head_ids,
+              m->head_hidden, m->head_positions, m->token);
+  }
+  for (uint32_t i = 0; i < b->predicts && !m->error[0]; ++i) {
+    starts[(*segments)++] = m->op_count;
+    uint32_t residual =
+        emit_head(m, b->predict_offset + i, 1, 1, b->vocab_limit,
+                  i ? m->draft_token[i - 1] : m->draft_ids, m->draft_hidden[i],
+                  m->draft_positions[i], m->draft_token[i]);
+    if (i + 1 < b->predicts)
+      FLAT(m, "forward_copy_bf16", B(residual, m->draft_hidden[i + 1]), STREAMS,
+           P(STREAMS));
   }
   m->ops = NULL;
   if (m->error[0])

@@ -73,6 +73,20 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
 int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t count, qd_op *ops, uint32_t max,
                      uint32_t *out_count);
+// One submission of head and rollback work between verifications: the
+// previous block's restore_prefix (restore_count 0-3), its head fold
+// (fold_rows 0-3 confirmed rows from mtp.ids, mtp.hidden, mtp.positions), then
+// `predicts` chained drafts from predict_offset. Draft 0 reads
+// mtp.draft.ids.0 and mtp.draft.hidden.0; draft i writes mtp.draft.token.<i>
+// and reads mtp.draft.positions.<i>. starts receives the first op of each of
+// the (at most 5) segments, which replay as separately saved graphs.
+typedef struct {
+  uint32_t restore_count, restore_position, restore_bank;
+  uint32_t fold_rows, fold_offset;
+  uint32_t predicts, predict_offset, vocab_limit;
+} qd_block;
+int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
+                   uint32_t *count, uint32_t *starts, uint32_t *segments);
 // One draft-head advance at head cache offset. predict: one row, full layer,
 // mixer and greedy over the first vocab_limit IDs into "vocab.token";
 // *residual receives the scratch buffer holding the next draft hidden row.
