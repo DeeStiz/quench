@@ -343,20 +343,23 @@ class NativeForward:
         # Verification checkpoints depend on the row count and capture mode.
         rows = len(token_ids)
         verify = getattr(d, "verify_rows", False)
-        # Short dense attention has a stable graph; only the append offset and
-        # attention position vary. The prior submission completed before these
-        # shared parameter buffers are updated.
+        # Short dense attention has stable graphs for index updates and
+        # non-updates. Patch their positions only after the prior submission
+        # has completed; keep their constants separate from immutable replays.
         if (d.reuse_decode_layers and attention_cache is not None and
-                attention_cache.bank is None and prefix.startswith(self.model + ".layers.") and
+                prefix.startswith(self.model + ".layers.") and
                 positions is not None and start + rows < 1024 and rows <= 4 and
                 (rows == 1 or verify) and d.cursor is not None and not d.cursor):
+            updates_index = attention_cache.bank is not None and start // 4 != (start + rows) // 4
             key = (prefix, streams, write, id(attention_cache), positions, destinations,
-                   d.fuse_decode_experts, rows, verify, getattr(d, "capture_verify_states", False))
+                   d.fuse_decode_experts, rows, verify, getattr(d, "capture_verify_states", False),
+                   updates_index)
             saved = d.saved_attention.get(key)
             if saved is not None:
                 index, ops, after, outputs, patch = saved
-                for op in patch:
-                    if d.api.stage_patch_saved_u32(index, op, 0, start):
+                values = {"start": start, "first": start // 4, "end": (start + rows) // 4}
+                for op, slot, value in patch:
+                    if d.api.stage_patch_saved_u32(index, op, slot, values[value]):
                         raise RuntimeError("failed to update cached attention position")
                 if d.api.stage_replay_saved(index):
                     raise RuntimeError("failed to replay cached attention layer")
@@ -374,11 +377,21 @@ class NativeForward:
             finally:
                 d.cache_operations = old_cache
             ops = tuple(d.graph[begin:])
-            patch = tuple(i for i, (name, _) in enumerate(ops)
-                          if name in ("attention_append", "attention_dense_vector"))
-            if (before == d.cpu_cursor and
-                    tuple(ops[i][0] for i in patch) == ("attention_append", "attention_dense_vector") and
-                    len(d.saved_attention) < 256):
+            patch = []
+            dynamic = []
+            for i, (name, buffers) in enumerate(ops):
+                if name in ("attention_append", "attention_dense_vector"):
+                    patch.append((i, 0, "start"))
+                    dynamic.append(name)
+                elif name == "pool_index" and attention_cache.bank is not None:
+                    patch.extend(((i, 0, "end"), (i, 1, "first")))
+                    dynamic.append(name)
+                elif name == "normalize_rope" and attention_cache.bank is not None and buffers[-1] == attention_cache.bank:
+                    patch.append((i, 4, "first"))
+                    dynamic.append("normalize_index_bank")
+            expected = (("attention_append", "pool_index", "normalize_index_bank", "attention_dense_vector")
+                        if updates_index else ("attention_append", "attention_dense_vector"))
+            if (before == d.cpu_cursor and tuple(dynamic) == expected and len(d.saved_attention) < 256):
                 index = d.api.stage_save_range(begin, len(d.graph))
                 if index < 0:
                     raise RuntimeError("failed to retain attention layer")
