@@ -52,6 +52,8 @@ A separate 4,090-output comparison raised the replay graph cap from 256 to 1,024
 
 The combined integration suite passed `make test forward-test` with the project Python environment after the changes were integrated. These results are specific to the recorded checkpoint, machine, revisions and workloads. Fresh comparisons should pin the revisions, settings, token IDs and prefill schedule, alternate fresh processes, check complete outputs and record temperature, memory, swap and timing conditions. Keep decode, first-token and full-request timings distinct. [Benchmark protocol and acceptance](benchmarks.md)
 
+The fastest configuration measured is depth-2 MTP with batched verification, the 32,768-ID draft vocabulary and `--copy-drafts`: a geometric mean of 199 tok/s over the four prompts against 114 plain ([fastest configuration](baseline.md#fastest-configuration)). These options are still opt-in.
+
 ## Experiments and findings
 
 | Direction | What was learned |
