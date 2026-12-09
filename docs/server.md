@@ -21,7 +21,12 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--metallib PATH` | beside the executable | Metal library |
 
-Setup takes about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, so stop the oMLX Qwen4 service first.
+Setup takes about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, plus parked conversations. Only one engine fits on the GPU at a time.
+
+On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/LaunchAgents/<label>.plist`, log `~/.local/state/quench/server.log`). Killing the process only restarts it.
+- Stop: `launchctl bootout gui/$(id -u)/<label>`
+- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
+- Load a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
 
 ## API
 
