@@ -26,7 +26,7 @@ These are single-machine engineering measurements in fresh processes, not server
 | --- | --- | --- |
 | Decode, depth-2 MTP | 204–206 / 154–158 / 126–127 / 143–144 tok/s | 120 IDs / 3,000 code / 4,100 document / 8,300 repeated; batched verification and the 32,768-ID draft vocabulary |
 | Decode, plain | 113 / 95–97 tok/s, then +7.5–13% past 2,052 keys and +2–3% from [overlapped steps](baseline.md#plain-decode-overlap) (114–116 / 107–108 / 105–106 tok/s at 120 / 4,100 / 8,300 IDs) | 120 IDs / 2,100–8,300 IDs; Phase 0 figures, then the [sparse decode change](baseline.md#sparse-attention-decode) measured at thermal state fair |
-| First ID | 0.07 / 0.70 / 1.15 / 2.19 / 13.7 s | 120 / 2,100 / 4,100 / 8,300 / 65,000 IDs, 2,048-row chunks (65,000: [64K prefill](baseline.md#64k-prefill); the rest Phase 0) |
+| First ID | 0.07 / 0.70 / 1.15 / 2.19 / 13.7 s | 120 / 2,100 / 4,100 / 8,300 / 65,000 IDs, 2,048-row chunks (65,000: [64K prefill](baseline.md#64k-prefill); the rest Phase 0). With MTP the head is now primed in one fold per chunk, within 0.04 s of these ([prefill graph](native-engine.md#prefill-graph)) |
 | Peak footprint at 65,000 IDs | 5.4 GiB | oMLX: 22.5 GiB |
 
 Against oMLX 0.8.6rc1 in the same harness: Quench decodes short prompts faster and long ones 3–6% slower plain; with MTP head drafts it is 16–43% faster, but oMLX's drafts copied from repeated context put it ahead on repetitive text. With `--copy-drafts` (up to seven copied drafts per block), Quench drafts from repeated context too and leads on all four prompts measured (125–285 tok/s against 98–202; [copy drafts](copy-drafts.md)). Quench reaches the first ID sooner at every length measured, including 65,000 IDs (17.7 s against 19.6–20.3 s). [Baseline against oMLX](baseline.md)

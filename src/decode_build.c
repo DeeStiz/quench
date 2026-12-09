@@ -580,10 +580,13 @@ int qd_prepare(qd_model *m) {
       snprintf(name, sizeof name, "mtp.fc_%s", inputs[j]);
       resolve_affine(m, &m->head_fc[j], name, "", 1, HIDDEN, HIDDEN, 8, 64);
     }
-    m->head_ids = role(m, PADDED * 4, "mtp.ids");
+    // A prefill chunk above eight rows primes the head in one fold
+    // (qd_build_prime), with an ID and position for each row.
+    uint32_t prime = m->max_rows > 8 ? tile_rows(m->max_rows) : 0;
+    m->head_ids = role(m, (uint64_t)(prime > PADDED ? prime : PADDED) * 4, "mtp.ids");
     m->head_embedded = role(m, PADDED * HIDDEN * 2, "mtp.embedded");
     m->head_hidden = role(m, 8 * STREAMS * 2, "mtp.hidden");
-    m->head_positions = role(m, 8 * 4, "mtp.positions");
+    m->head_positions = role(m, (uint64_t)(prime ? prime : 8) * 4, "mtp.positions");
     m->row_token = role(m, 4, "vocab.row_token.0");
     // Builder-owned draft inputs, readable through qd_binding.
     static const char *const kinds[4] = {"hidden", "positions", "token", "ids"};
@@ -1703,15 +1706,21 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
 
 // fuse_inputs: centered norms, the two Q8 FCs and their BF16 sum. The hidden
 // FC treats each four-stream row as four 2,048-wide rows.
-static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t hidden) {
-  const uint32_t sources[2] = {m->head_embedded, hidden};
-  uint32_t fused[2];
+static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
+                            uint32_t hidden) {
+  const uint32_t sources[2] = {embedded, hidden};
+  uint32_t fused[2], padded = rows > 8 ? tile_rows(rows) : PADDED;
   for (uint32_t j = 0; j < 2; ++j) {
     uint32_t width = j ? STREAMS : HIDDEN, fc_rows = rows * (width / HIDDEN);
-    uint32_t normalized = alloc(m, PADDED * width * 2);
+    uint32_t normalized = alloc(m, (uint64_t)padded * width * 2);
     OP(m, "mtp_input_norm", B(sources[j], m->head_norm[j], normalized),
        P(width), rows, 1, 1, 256);
     const affine *a = &m->head_fc[j];
+    if (rows > 8) {
+      // A large prime: staged tiles over the 2,048-wide rows.
+      fused[j] = linear_large(m, normalized, a, fc_rows, IN_MLP);
+      continue;
+    }
     uint32_t out = alloc(m, (uint64_t)(fc_rows + 31) / 32 * 32 * HIDDEN * 2);
     if (fc_rows == 1)
       OP(m, "affine_vector", B(normalized, a->w, a->s, a->b, out, m->dummy, m->dummy),
@@ -1725,7 +1734,7 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t hidden) {
          256);
     fused[j] = out;
   }
-  uint32_t out = alloc(m, PADDED * STREAMS * 2);
+  uint32_t out = alloc(m, (uint64_t)padded * STREAMS * 2);
   FLAT(m, "mtp_add_embedding", B(fused[0], fused[1], out), rows * STREAMS,
        P(rows));
   return out;
@@ -1737,8 +1746,10 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t hidden) {
 static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
                           int predict, uint32_t vocab_limit, uint32_t ids,
                           uint32_t hidden, uint32_t pos, uint32_t token_out) {
-  // A fold takes up to eight rows (NativeMTP.prime with a prefill chunk).
-  if (!rows || rows > (predict ? 1u : 8u) || !vocab_limit || vocab_limit > VOCAB) {
+  // A fold takes up to eight rows (NativeMTP.prime with a prefill chunk),
+  // or with qd_build_prime a whole chunk.
+  uint32_t most = predict ? 1 : m->max_rows > 8 ? m->max_rows : 8;
+  if (!rows || rows > most || !vocab_limit || vocab_limit > VOCAB) {
     fail(m, "unsupported draft head rows or vocabulary");
     return 0;
   }
@@ -1747,18 +1758,27 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
     return 0;
   }
   scope(m);
+  uint32_t embedded = rows > 8 ? alloc(m, (uint64_t)tile_rows(rows) * HIDDEN * 2)
+                               : m->head_embedded;
   FLAT(m, "vocab_embed_q8", B(ids, m->embed[0], m->embed[1], m->embed[2],
-                              m->head_embedded),
+                              embedded),
        rows * HIDDEN, P(rows, 1));
-  uint32_t fused = head_inputs(m, rows, hidden);
+  uint32_t fused = head_inputs(m, rows, embedded, hidden);
   const layer *l = &m->draft;
   hyper_out h = hyper_rows(m, &l->attn_hyper, fused, NULL, 0, 0, 0, rows);
   const attention *a = &l->attention;
   if (!predict) {
     // Only the K/V and index history of a confirmed token survives a fold.
-    uint32_t key = linear_rows(m, h.mixed, &a->k, 0, rows);
-    uint32_t value = linear_rows(m, h.mixed, &a->v, 0, rows);
-    uint32_t raw = linear_rows(m, h.mixed, &a->index, 0, rows);
+    uint32_t key, value, raw;
+    if (rows > 8) {
+      key = linear_large(m, h.mixed, &a->k, rows, IN_ATTENTION);
+      value = linear_large(m, h.mixed, &a->v, rows, IN_ATTENTION);
+      raw = linear_large(m, h.mixed, &a->index, rows, IN_ATTENTION);
+    } else {
+      key = linear_rows(m, h.mixed, &a->k, 0, rows);
+      value = linear_rows(m, h.mixed, &a->v, 0, rows);
+      raw = linear_rows(m, h.mixed, &a->index, 0, rows);
+    }
     uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
     append_rows(m, a, k, value, raw, pos, offset, rows, 128);
     return 0;
@@ -1795,6 +1815,26 @@ int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
                          m->head_hidden, m->head_positions, m->token);
   if (residual)
     *residual = r;
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *count = m->op_count;
+  return 0;
+}
+
+int qd_build_prime(qd_model *m, uint32_t offset, uint32_t rows, uint32_t bank,
+                   qd_op *ops, uint32_t max, uint32_t *count) {
+  *count = 0;
+  m->error[0] = 0;
+  if (!m->prepared || !m->has_head)
+    return fail(m, "no prepared draft head");
+  if (bank > 1 || rows <= 8)
+    return fail(m, "a prime folds more than eight rows of bank 0 or 1");
+  m->ops = ops;
+  m->op_max = max;
+  m->op_count = 0;
+  emit_head(m, offset, rows, 0, VOCAB, m->head_ids, m->residual[bank],
+            m->head_positions, m->token);
   m->ops = NULL;
   if (m->error[0])
     return -1;

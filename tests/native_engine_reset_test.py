@@ -23,8 +23,10 @@ CONFIGS = (
      "--experimental-draft-vocab 32768"),
     "--chunk 4 --tokens 32",
     "--chunk 5 --tokens 24 --mtp 3",
-    # Chunks above 8 rows: the large-chunk graph and head priming in 8-row parts.
+    # Chunks above 8 rows: the large-chunk graph, the head primed with each
+    # chunk in one fold, and in 8-row parts.
     "--chunk 64 --tokens 24 --mtp 2 --experimental-batch-verify",
+    "--chunk 64 --tokens 24 --mtp 2 --experimental-batch-verify --prime-parts",
     # Drafts copied from repeated context, in shapes the prewarm covers.
     "--chunk 64 --tokens 48 --mtp 1 --experimental-batch-verify --copy-drafts 4",
 )
@@ -36,7 +38,8 @@ class Options(ct.Structure):
     _fields_ = [("capacity", u32), ("depth", u32), ("vocab_limit", u32), ("chunk", u32),
                 ("batch_verify", ct.c_int), ("reserve_last", ct.c_int), ("prewarm", ct.c_int),
                 ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64),
-                ("copy_gram", u32), ("copy_limit", u32)]
+                ("copy_gram", u32), ("copy_limit", u32),
+                ("prime_parts", ct.c_int)]
 
 
 class Result(ct.Structure):
@@ -55,7 +58,8 @@ def options(flags, capacity, variant_limit=0):
     return Options(capacity=capacity, depth=value("--mtp"), vocab_limit=value("--experimental-draft-vocab"),
                    chunk=value("--chunk", 4), batch_verify="--experimental-batch-verify" in words,
                    reserve_last="--omlx-prefill-schedule" in words, prewarm=1, overlap=1,
-                   variant_limit=variant_limit, copy_gram=value("--copy-drafts"))
+                   variant_limit=variant_limit, copy_gram=value("--copy-drafts"),
+                   prime_parts="--prime-parts" in words)
 
 
 def fresh(a, flags, ids):
