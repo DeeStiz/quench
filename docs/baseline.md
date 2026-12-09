@@ -114,6 +114,18 @@ December 9, 2026, main `8eb39a9`. First a sweep: 128 tokens, one run each over M
 
 The runs varied by under 2% within each cell. One p120 run started at thermal state fair; the rest were nominal. Depth 3 ranked below depth 2 in every sweep cell that had copied drafts, and the full draft vocabulary ranked below 32,768.
 
+The first row is now the default in `build/quench-generate` for requests of 32 or more IDs; `--mtp 0` decodes plainly. Shorter requests still decode plainly, because the head's setup costs more than it saves there. Total wall time, two fresh runs each (December 9, 2026):
+
+| Prompt | Output IDs | Plain | First row | Peak memory, plain → first row |
+| --- | ---: | ---: | ---: | --- |
+| p120 | 8 | 0.56 s | 0.62 s | 0.70 → 1.25 GB |
+| p120 | 16 | 0.62 s | 0.66 s | |
+| p120 | 32 | 0.79 s | 0.69 s | |
+| doc4100 | 16 | 1.45 s | 1.61 s | 1.53 → 2.18 GB |
+| doc4100 | 32 | 1.61 s | 1.70 s | |
+
+Setup with the head takes about 0.1 s longer (0.30 s of it is graph prewarm). The faster decode recovers that after about 20 output IDs at p120 and about 70 at doc4100, where the gain per ID is smallest. A threshold of 32 favors the prompts where MTP helps most; the doc4100 kind of prompt loses up to about 0.1 s between 32 and 70 output IDs.
+
 Ideas measured and set aside:
 
 - **Encoding the next head during verification**, for the outcome that accepts every draft. It hit in 50–74% of blocks, but the host gap per block stayed at about 0.5–0.8 ms and the rates did not move, so encoding is not on the critical path.

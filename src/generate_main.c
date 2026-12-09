@@ -2,8 +2,16 @@
 //
 // quench-generate MODEL --ids ID... [--tokens N] [--chunk N (default 2,048)]
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
+//   [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
 //   [--scratch-limit-gib GIB] [--metallib PATH]
+//
+// Without --mtp, a request for FAST_MIN_TOKENS or more IDs, or one that sets
+// batch verification, the draft vocabulary or copied drafts, decodes with the
+// fastest measured configuration: --mtp 2 --experimental-batch-verify
+// --experimental-draft-vocab 32768 --copy-drafts. Shorter requests decode
+// plainly, since the draft head's setup costs more than it saves there.
+// --mtp 0 always decodes plainly; --mtp N sets every option explicitly.
 //
 // Prints one JSON object whose fields follow tools/native_generate.py.
 #include "engine.h"
@@ -32,6 +40,8 @@ static uint64_t peak_footprint(void) {
   return usage.ri_lifetime_max_phys_footprint;
 }
 
+enum { FAST_MIN_TOKENS = 32 };
+
 static int usage(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
@@ -59,6 +69,7 @@ int main(int argc, char **argv) {
   const char *model = argv[1];
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0;
+  int depth_set = 0;
   uint32_t *ids = calloc((size_t)argc, sizeof *ids);
   char metallib[PATH_MAX];
   // Default: stages.metallib beside the executable.
@@ -82,6 +93,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--mtp") && i + 1 < argc) {
       if (number(argv[++i], &o.depth))
         return usage("invalid --mtp");
+      depth_set = 1;
     } else if (!strcmp(a, "--experimental-draft-vocab") && i + 1 < argc) {
       if (number(argv[++i], &o.vocab_limit) || !o.vocab_limit)
         return usage("invalid --experimental-draft-vocab");
@@ -117,6 +129,15 @@ int main(int argc, char **argv) {
   }
   if (!count)
     return usage("--ids is required");
+  if (!depth_set && (tokens >= FAST_MIN_TOKENS || o.batch_verify ||
+                     o.vocab_limit || o.copy_gram || o.copy_limit)) {
+    o.depth = 2;
+    o.batch_verify = 1;
+    if (!o.vocab_limit)
+      o.vocab_limit = 32768;
+    if (!o.copy_gram)
+      o.copy_gram = 8;
+  }
   if (o.batch_verify && !o.depth)
     return usage("experimental batch verification requires --mtp");
   if (o.vocab_limit && !o.depth)

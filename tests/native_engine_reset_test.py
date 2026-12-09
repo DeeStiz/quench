@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = (
     ("--omlx-prefill-schedule --chunk 8 --tokens 48 --mtp 2 --experimental-batch-verify "
      "--experimental-draft-vocab 32768"),
-    "--chunk 4 --tokens 32",
+    "--chunk 4 --tokens 32 --mtp 0",
     "--chunk 5 --tokens 24 --mtp 3",
     # Chunks above 8 rows: the large-chunk graph, the head primed with each
     # chunk in one fold, and in 8-row parts.
@@ -116,7 +116,7 @@ def main():
                 if lib.qd_engine_generate(engine, (u32 * len(ids))(*ids), len(ids), tokens, out,
                                           ct.byref(result)):
                     raise AssertionError(lib.qd_engine_error(engine).decode())
-                stats = tuple(result.mtp) if "--mtp" in words else None
+                stats = tuple(result.mtp) if options(flags, 0).depth else None
                 served.append((n, which, ids, list(out), stats, result.reset_s, result.first_id_s,
                                (tokens - 1) / result.decode_wall_s, result.evictions))
         finally:

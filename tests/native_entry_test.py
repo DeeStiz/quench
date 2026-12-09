@@ -21,12 +21,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIGS = (
     ("--omlx-prefill-schedule --chunk 8 --tokens 64 --mtp 2 --experimental-batch-verify "
      "--experimental-draft-vocab 32768"),
-    "--chunk 8 --tokens 32",
+    "--chunk 8 --tokens 32 --mtp 0",
     "--chunk 4 --tokens 32 --mtp 3",
     "--omlx-prefill-schedule --chunk 5 --tokens 24 --mtp 1 --experimental-batch-verify",
     "--chunk 3 --tokens 24 --mtp 2 --experimental-batch-verify --no-prewarm --no-overlap",
 )
-LONG = ("--chunk 8 --tokens 8 --mtp 3 --experimental-batch-verify", "--chunk 8 --tokens 8")
+LONG = ("--chunk 8 --tokens 8 --mtp 3 --experimental-batch-verify", "--chunk 8 --tokens 8 --mtp 0")
 
 
 def run(command):
