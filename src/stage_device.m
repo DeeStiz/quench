@@ -261,6 +261,50 @@ int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
   return 0;
 }
 
+// A read-only map of each file the gather reads, made on first use. PLE
+// pieces are 8 to 64 bytes: a pread per piece costs a system call, a copy from
+// the map costs none once the page is cached. A map is found by the file's
+// device and inode, checked with fstat on each gather, because a descriptor
+// number is reused once its file closes. NULL if the file cannot be mapped;
+// the gather then reads it with pread.
+enum { MAPPED_FILES = 64 };
+static struct {
+  dev_t device;
+  ino_t inode;
+  const char *base;
+  uint64_t size;
+} mapped[MAPPED_FILES];
+static uint32_t mapped_count;
+
+static const char *file_map(int32_t fd, uint64_t *size) {
+  struct stat st;
+  *size = 0;
+  if (fstat(fd, &st) || st.st_size <= 0)
+    return NULL;
+  for (uint32_t i = 0; i < mapped_count; ++i)
+    if (mapped[i].device == st.st_dev && mapped[i].inode == st.st_ino) {
+      if (mapped[i].size == (uint64_t)st.st_size) {
+        *size = mapped[i].size;
+        return mapped[i].base;
+      }
+      // The file changed size: drop the old map and make a new one here.
+      munmap((void *)mapped[i].base, (size_t)mapped[i].size);
+      mapped[i] = mapped[--mapped_count];
+      break;
+    }
+  if (mapped_count == MAPPED_FILES)
+    return NULL;
+  void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+  if (m == MAP_FAILED)
+    return NULL;
+  mapped[mapped_count].device = st.st_dev;
+  mapped[mapped_count].inode = st.st_ino;
+  mapped[mapped_count].base = m;
+  mapped[mapped_count].size = (uint64_t)st.st_size;
+  *size = mapped[mapped_count++].size;
+  return m;
+}
+
 // Reads count small file pieces concurrently into dst. PLE rows are scattered
 // across an 11.9 GiB table, so serial reads of cold rows wait on the SSD one at
 // a time. Each piece must fit in one pread call. Returns -1 with errno set if
@@ -273,12 +317,41 @@ int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
     errno = EINVAL;
     return -1;
   }
+  // Maps are made here, on the calling thread, before the concurrent copies.
+  const char *bases[MAPPED_FILES];
+  uint64_t limits[MAPPED_FILES];
+  int32_t keys[MAPPED_FILES];
+  uint32_t known = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t k = 0;
+    while (k < known && keys[k] != fds[i])
+      ++k;
+    if (k == known) {
+      if (known == MAPPED_FILES) {
+        errno = EMFILE;
+        return -1;
+      }
+      keys[known] = fds[i];
+      bases[known] = file_map(fds[i], &limits[known]);
+      ++known;
+    }
+  }
   __block int failure = 0;
   char *base = dst;
+  const char *const *map_bases = bases;
+  const uint64_t *map_limits = limits;
+  const int32_t *map_keys = keys;
   dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
     char *out = base + targets[i];
     size_t left = sizes[i];
     off_t at = (off_t)offsets[i];
+    uint32_t k = 0;
+    while (map_keys[k] != fds[i])
+      ++k;
+    if (map_bases[k] && (uint64_t)at + left <= map_limits[k]) {
+      memcpy(out, map_bases[k] + at, left);
+      return;
+    }
     while (left) {
       ssize_t n = pread(fds[i], out, left, at);
       if (n < 0 && errno == EINTR)
