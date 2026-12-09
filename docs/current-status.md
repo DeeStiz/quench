@@ -8,7 +8,7 @@ Status as of December 8, 2026, with main at `78995d4` (PRs through #77). This pa
 
 - **Loading.** C parses the checkpoint index and shard headers, maps the weights and binds them to the graph. The same parser serves the `build/quench` inspector. Setup prewarms the graphs and makes the mapped weights resident.
 - **Prefill.** C prefills in chunks of up to 2,048 rows (`--chunk`, default 2,048). The native library reads each chunk's file-backed PLE rows concurrently. A scratch limit, 6 GiB by default, stops a graph before submission if it would need more memory.
-- **Decode.** Greedy decoding runs in a native C loop that replays saved graphs, with optional MTP drafting at depths 1 to 3. Single-row verification is the default. Batched verification and the restricted draft vocabulary are opt-in experiments; the target verifier always uses the full vocabulary.
+- **Decode.** Greedy decoding runs in a native C loop that replays saved graphs, with optional MTP drafting at depths 1 to 3. `build/quench-generate` decodes requests for 32 or more IDs with depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. It decodes shorter requests plainly, because the draft head's setup costs more than it saves there. `--mtp 0` decodes plainly. With an explicit `--mtp N`, single-row verification is the default and batched verification, the draft vocabulary and copied drafts are opt-in. The target verifier always uses the full vocabulary.
 - **Context.** Requests stay below position 65,536. From 2,052 keys, attention is sparse over selected index blocks.
 
 **Not built yet:** tokenization and text output, sampling (decoding is greedy only), chat and tool parsing, a streaming API, multi-session serving and general model support. The full native 64K tool-request performance gate is also not done. The project uses CPU orchestration and Metal GPU execution, not the Neural Engine; the earlier ANE exploration found no useful advantage for this workload.
@@ -44,7 +44,7 @@ These comparisons were made after PRs #37–#42, when Python still orchestrated 
 | Coding | 256 | 2 | 158.57 | 180.61 |
 | Reasoning | 256 | 2 | 159.55 | 178.95 |
 
-Quench won all three coding pairs at 64 outputs, but oMLX led the other comparisons. These small samples do not establish a general lead, universal token parity, or production serving performance. The restricted draft head covers leading token IDs, not a probability-ranked vocabulary; reduced acceptance can offset its savings. Both experimental options remain off by default. [Detailed shortlist results](draft-vocabulary.md)
+Quench won all three coding pairs at 64 outputs, but oMLX led the other comparisons. These small samples do not establish a general lead, universal token parity, or production serving performance. The restricted draft head covers leading token IDs, not a probability-ranked vocabulary; reduced acceptance can offset its savings. Both options were off by default when these comparisons were made. [Detailed shortlist results](draft-vocabulary.md)
 
 Earlier long-context comparisons, with attention replay but before the draft shortlist, also matched all output IDs: a 1,000-token prompt and 256 outputs ran at 146.50/146.08 tokens/s in Quench versus 190.96/276.93 in oMLX; a 2,050-token prompt and 64 outputs ran at 117.25/121.61 versus 169.63/199.71. Each comparison had two pairs and the reference varied substantially. [Attention replay and configuration](attention-replay.md)
 
@@ -52,7 +52,7 @@ A separate 4,090-output comparison raised the replay graph cap from 256 to 1,024
 
 The combined integration suite passed `make test forward-test` with the project Python environment after the changes were integrated. These results are specific to the recorded checkpoint, machine, revisions and workloads. Fresh comparisons should pin the revisions, settings, token IDs and prefill schedule, alternate fresh processes, check complete outputs and record temperature, memory, swap and timing conditions. Keep decode, first-token and full-request timings distinct. [Benchmark protocol and acceptance](benchmarks.md)
 
-The fastest configuration measured is depth-2 MTP with batched verification, the 32,768-ID draft vocabulary and `--copy-drafts`: a geometric mean of 199 tok/s over the four prompts against 114 plain ([fastest configuration](baseline.md#fastest-configuration)). These options are still opt-in.
+The fastest configuration measured is depth-2 MTP with batched verification, the 32,768-ID draft vocabulary and `--copy-drafts`: a geometric mean of 199 tok/s over the four prompts against 114 plain ([fastest configuration](baseline.md#fastest-configuration)). It is the default in `build/quench-generate` for requests of 32 or more IDs. Below that, plain decoding finishes sooner: the head adds about 0.1 s of setup and 0.55 GB of peak memory, and at 120 prompt IDs the two break even between 16 and 32 IDs.
 
 ## Experiments and findings
 

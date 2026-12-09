@@ -34,8 +34,7 @@ def arm(engine, ids, mode, a, log):
     if engine == "quench":
         command = [str(ROOT / "build/quench-generate"), str(a.model), "--ids", *map(str, ids),
                    "--tokens", str(a.tokens), "--chunk", str(a.chunk)]
-        if depth:
-            command += ["--mtp", str(depth), *a.quench_mtp_flags.split()]
+        command += ["--mtp", str(depth), *(a.quench_mtp_flags.split() if depth else ())]
         return run(command, log)
     env = dict(os.environ, PYTHONPATH=a.omlx_pythonpath)
     command = [a.omlx_python, "-u", str(ROOT / "tools/mtp_reference.py"), str(a.model), "--ids", *map(str, ids),
@@ -54,7 +53,7 @@ def main():
     p.add_argument("--tokens", type=int, default=64)
     p.add_argument("--chunk", type=int, default=2048)
     p.add_argument("--depth", type=int, choices=(1, 2, 3), default=2)
-    p.add_argument("--quench-mtp-flags", default="--experimental-batch-verify --experimental-draft-vocab 32768")
+    p.add_argument("--quench-mtp-flags", default="--experimental-batch-verify --experimental-draft-vocab 32768 --copy-drafts")
     p.add_argument("--omlx-python", required=True)
     p.add_argument("--omlx-flags", default="", help="extra tools/mtp_reference.py flags, such as --no-context-copy")
     p.add_argument("--omlx-pythonpath", required=True)
