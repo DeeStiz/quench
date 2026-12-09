@@ -117,6 +117,11 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
                      qd_engine_result *r);
 uint32_t qd_engine_capacity(const qd_engine *e);
 
+// The model folder a command-line argument names: the argument itself when
+// it contains a slash or names an existing directory, else that name in
+// $QUENCH_MODELS, or in ~/.quench/models without it. Writes into out.
+const char *qd_model_dir(const char *arg, char *out, size_t size);
+
 const char *qd_engine_error(const qd_engine *e);
 void qd_engine_close(qd_engine *e);
 

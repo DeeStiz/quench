@@ -674,8 +674,10 @@ static int usage_exit(const char *message) {
 
 int main(int argc, char **argv) {
   if (argc < 2)
-    return usage_exit("missing model directory");
-  config cfg = {.model = argv[1], .capacity = 65536, .reuse = 1, .park = 8,
+    return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
+  char model_dir[PATH_MAX];
+  config cfg = {.model = qd_model_dir(argv[1], model_dir, sizeof model_dir),
+                .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8};
   const char *host = "127.0.0.1";
   int port = 8090;
