@@ -64,7 +64,7 @@ Each tool call is sent whole when its closing tag arrives, with arguments typed 
   - the parked conversations and how many prompt IDs the request shares with a held one.
 
   At 36,000 tokens decode GPU time is about 8.8 ms a token, against 5.5 on short prompts, so long-context decoding is limited by GPU work rather than host time. Attention over the selected keys (see [current status](current-status.md#experiments-and-findings)) has since reduced it.
-- **Idle wake-up.** After about 2 s or more idle, the first request's prefill takes 0.2–0.5 s longer (measured on a 30-token prompt: 0.06 s back to back, 0.48–0.51 s after 5–20 s idle).
+- **Idle wake-up.** Without `--keep-warm`, after about 1 s or more idle the first request's prefill takes 0.2–0.5 s longer (a 30-token prompt: 0.10 s back to back, 0.29–0.52 s after 1–20 s idle). With the default `--keep-warm 300` it stays at 0.07 s for five minutes after a request.
 
 ## Pointing a client at it
 
