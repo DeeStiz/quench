@@ -163,7 +163,7 @@ On December 8, 2026, the Python runner spent about 15–20 ms building each 8-ro
 
 ## Large chunks (Python reference)
 
-The C prefill graph takes at most 8 rows. `tests/large_chunk_reference.py` runs the Python runner with chunks of up to 2,048 rows as the reference for porting larger chunks to C. Above 8 rows, `Stage` uses the staged Q4, Q6 and Q8 projections (`affine_staged_q*`, the Q4 GLU and the 128-row variants), the DeltaNet QKV/Z and packed projections, and the Q8 hyper-connection injection. These kernels read the mapped checkpoint through byte-safe loads (`file_affine.h`), so a 2,048-row chunk binds the file's weights instead of copying them. Its first chunk allocates 0.85 GiB of new buffers. The wrapper stops a run before submission if new buffers pass `QUENCH_REFERENCE_CAP_GIB` (default 6), and `QUENCH_REFERENCE_DRY_RUN=1` stops after encoding the first chunk. PLE takes the staged Q8 projection above 8 rows, and `ple_save_conv` writes only the last nine rows of a chunk to its ring. `tests/byte_weight_test.py` checks the kernels on weights at odd byte offsets.
+The C prefill graph used to take at most 8 rows. `tests/large_chunk_reference.py` runs the Python runner with chunks of up to 2,048 rows as the reference for porting larger chunks to C. Above 8 rows, `Stage` uses the staged Q4, Q6 and Q8 projections (`affine_staged_q*`, the Q4 GLU and the 128-row variants), the DeltaNet QKV/Z and packed projections, and the Q8 hyper-connection injection. These kernels read the mapped checkpoint through byte-safe loads (`file_affine.h`), so a 2,048-row chunk binds the file's weights instead of copying them. Its first chunk allocates 0.85 GiB of new buffers. The wrapper stops a run before submission if new buffers pass `QUENCH_REFERENCE_CAP_GIB` (default 6), and `QUENCH_REFERENCE_DRY_RUN=1` stops after encoding the first chunk. PLE takes the staged Q8 projection above 8 rows, and `ple_save_conv` writes only the last nine rows of a chunk to its ring. `tests/byte_weight_test.py` checks the kernels on weights at odd byte offsets.
 
 On December 8, 2026, `check_accuracy.py` judged 2,048-row chunks against pinned oMLX at 2,048-row chunks, each run 32 tokens fed oMLX's IDs (`--force-ids`). The noise is the largest measure over three oMLX runs with other chunk sizes:
 
@@ -199,7 +199,7 @@ The suites for 1 to 8 rows passed unchanged.
 
 #### In the engine
 
-`quench-generate --chunk` takes up to 2,048 rows, and the engine prefills in chunks of that size (`tools/prompt_chunks.py`'s schedule). Its default stays 4.
+`quench-generate --chunk` takes up to 2,048 rows, and the engine prefills in chunks of that size (`tools/prompt_chunks.py`'s schedule). The default is 2,048, the fastest measured below. A chunk longer than the prompt is cut to the prompt's length, which leaves the schedule unchanged and sizes the I/O buffers for the prompt. `native_generate.py` keeps its default of 4, because its Python prefill takes at most 8 rows.
 
 The memory guard is `qd_model_scratch_limit`. Building a graph fails before anything is submitted when its new scratch buffers would take the model's scratch past the limit. Scratch is kept for reuse and never freed. The engine's limit is 6 GiB (`QD_ENGINE_SCRATCH_LIMIT`), or `--scratch-limit-gib`. The JSON reports `scratch_bytes` and each chunk's `prefill_chunk_s`. A 2,052-ID prompt in chunks of 2,048 and 4 created 0.74 GiB of scratch and peaked at a 1.42 GiB process footprint. At `--scratch-limit-gib 0.3`, the 3,000-ID prompt failed on its first chunk with "scratch would reach 0.36 GiB".
 
@@ -223,7 +223,7 @@ Speed was measured with `build/quench-generate` in fresh processes, plain decodi
 
 2,048-row chunks reach the first ID 19 times faster than 8-row chunks, and 512-row chunks are within 0.1–0.3 s of them. A 2,048-row chunk takes about 0.5 s, or 0.25 ms per row; an 8-row chunk takes about 5 ms per row. Each chunk size gave the same IDs in all three rounds.
 
-Between chunk sizes, the IDs agree on the 2,052-ID prompt. On the other two prompts they differ at near-ties, as with oMLX at different chunk sizes; `check_accuracy.py` covers that above. Decode after the larger chunks was slower on the two longer prompts (83–86 against 91–93 tok/s). The thermal state differed between runs, and decode after prefill is not what this change targets, so this is noted, not explained. Whether to make large chunks the default is a separate decision; the default stays 4.
+Between chunk sizes, the IDs agree on the 2,052-ID prompt. On the other two prompts they differ at near-ties, as with oMLX at different chunk sizes; `check_accuracy.py` covers that above. Decode after the larger chunks was slower on the two longer prompts (83–86 against 91–93 tok/s). The thermal state differed between runs, and decode after prefill is not what this change targets, so this is noted, not explained. On December 8, 2026, `quench-generate`'s default became 2,048.
 
 ## Past 1,024 keys
 
