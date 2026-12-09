@@ -53,6 +53,17 @@ def main() -> int:
         c["ids"] = c["ids"] + r["out"] + source[c["at"]:c["at"] + add]
         c["at"] += add
     e.close()
+    # A rewritten history (as after compaction): keep the first 20,000 IDs
+    # of main and replace the rest; it must restart from the 16,384 save point.
+    e = Engine(cli, model, metallib, 65536, 2048, park=8, park_bytes=8 << 30)
+    m = convs["main"]["ids"]
+    e.run(m, 8, True)
+    e.run(convs["sub1"]["ids"], 8, True)
+    rw = e.run(m[:20000] + source[:3000], 24, True)
+    ok = rw["source"] == 4 and rw["reused"] == 16384
+    failures += not ok
+    print("ok  " if ok else "FAIL", f"rewritten history: source {rw['source']} reused {rw['reused']} first_id {rw['first_id_s']:.2f} s park {rw['park_s']:.3f} s")
+    e.close()
     print(f"{turns} turns, main at {len(convs['main']['ids'])} IDs; {failures} failures")
     return 1 if failures else 0
 
