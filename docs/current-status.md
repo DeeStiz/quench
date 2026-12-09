@@ -37,7 +37,7 @@ The Neural Engine is not used; an earlier exploration found no advantage.
 
 ## How correctness is checked
 
-- **Python reference, bit for bit.** `tests/reference/` holds the runner the engine was ported from, as a test oracle. Parity tests compare each C graph with it op for op, then compare output tokens and every state buffer. This covers decode, MTP with both verifiers, and prefill chunks of 1–2,048 rows, dense and sparse, verified to 32,771 keys.
+- **Python reference, bit for bit.** `tests/reference/` holds the runner the engine was ported from, as a test oracle. It takes MLX's masked attention plan, which the engine now replaces past 2,051 keys (`--masked-attention` restores it), so parity holds with that plan. Parity tests compare each C graph with it op for op, then compare output tokens and every state buffer. This covers decode, MTP with both verifiers, and prefill chunks of 1–2,048 rows, dense and sparse, verified to 32,771 keys.
 - **Pinned oMLX (`9f86abb`), for accuracy.** `tools/check_accuracy.py` judges logits and per-layer error against oMLX's own differences across chunk sizes. With 2,048-row chunks, prompts of 2,052, 3,000 and 4,100 IDs passed; every greedy disagreement was a near-tie, as oMLX's own are.
 - **Server state, exactly.** Reused, parked and save-point state must give the same output IDs as a fresh engine with the same chunk boundaries. The draft statistics must match too, except after prefix reuse, which is checked within 0.15 of fresh acceptance. Tokenizer and chat rendering are checked against the checkpoint's Python. [Server tests](server.md#tests)
 
@@ -84,7 +84,7 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
    - Index scoring and block selection still grow with context.
    - The draft head's attention likely reads its whole cache; that is not yet measured.
 3. **Decode dependency chain.** Merge the router, selection and expert GLU, and the DeltaNet input chain.
-4. **Idle wake-up.** The first request after a pause pays 0.2–0.5 s extra prefill. Keeping residency and the GPU warm is untested.
+4. **Idle wake-up.** The first request after a pause pays 0.2–0.5 s extra prefill. The server now submits a small dispatch each second for 300 s after a request (`--keep-warm`); whether that removes the wake-up is not yet measured.
 5. **64K prefill.** 0.41–0.45 s a chunk against about 0.39 for the oMLX server; the routed-expert kernels (about 34 TFLOP/s against 50 for dense projections) are the place to look.
 
 Model files and bulk traces are not committed.

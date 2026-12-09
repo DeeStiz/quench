@@ -516,6 +516,12 @@ static void forget(qd_engine *e) {
     e->marks[i].valid = 0;
 }
 
+double stage_warm_residency(void);
+
+double qd_engine_warm(qd_engine *e) {
+  return e && e->decoder ? stage_warm_residency() : -1;
+}
+
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r) {
   const qd_engine_options *o = &e->options;

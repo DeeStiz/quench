@@ -19,6 +19,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--capacity N` | 65,536 | Context positions, prompt plus output |
 | `--no-reuse` | reuse on | Start every request from zeroed state |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
+| `--keep-warm S` | 300 | For S seconds after a request, submit one small GPU dispatch a second so the next request does not pay the idle wake-up; 0 turns it off |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 
@@ -59,7 +60,7 @@ Each tool call is sent whole when its closing tag arrives, with arguments typed 
   - the prompt, the reused positions and where they came from;
   - the time to the first token, and the tokens and their rate;
   - the finish reason and the sampling settings;
-  - accepted of proposed drafts, and decode GPU time per token;
+  - accepted of proposed drafts, then the copied drafts alone (accepted of proposed, and their blocks), and decode GPU time per token;
   - the parked conversations and how many prompt IDs the request shares with a held one.
 
   At 36,000 tokens decode GPU time is about 8.8 ms a token, against 5.5 on short prompts, so long-context decoding is limited by GPU work rather than host time. Attention over the selected keys (see [current status](current-status.md#experiments-and-findings)) has since reduced it.

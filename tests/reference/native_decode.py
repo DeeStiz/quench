@@ -182,6 +182,12 @@ class NativeModel:
                     self.bind(PLE_PREFIX + name, handle)
             if rows > 8:
                 self.check(lib.qd_model_max_rows(self.handle, rows), "max rows")
+            # QUENCH_REFERENCE_PICKED=PARTS: the engine's attention over the
+            # selected keys (qd_model_long_attention), for accuracy checks.
+            picked = int(os.environ.get("QUENCH_REFERENCE_PICKED", "0"))
+            if picked:
+                lib.qd_model_long_attention.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_int]
+                lib.qd_model_long_attention(self.handle, picked, 1)
                 share_storage(d, engine, vocab, rows)
             boundary, output, gate, _, mixed, positions = engine._storage(32)
             key = 32, 4
