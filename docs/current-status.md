@@ -29,7 +29,7 @@ These are single-machine engineering measurements in fresh processes, not server
 | First ID | 0.07 / 0.70 / 1.15 / 2.19 / 17.7 s | 120 / 2,100 / 4,100 / 8,300 / 65,000 IDs, 2,048-row chunks |
 | Peak footprint at 65,000 IDs | 5.4 GiB | oMLX: 22.5 GiB |
 
-Against oMLX 0.8.6rc1 in the same harness: Quench decodes short prompts faster and long ones 3–6% slower plain; with MTP head drafts it is 16–43% faster, but oMLX's drafts copied from repeated context put it ahead on repetitive text. Quench reaches the first ID sooner at every length measured, including 65,000 IDs (17.7 s against 19.6–20.3 s). [Baseline against oMLX](baseline.md)
+Against oMLX 0.8.6rc1 in the same harness: Quench decodes short prompts faster and long ones 3–6% slower plain; with MTP head drafts it is 16–43% faster, but oMLX's drafts copied from repeated context put it ahead on repetitive text. With `--copy-drafts`, Quench drafts from repeated context too and leads on all four prompts measured (127–253 tok/s against 97–192; [copy drafts](copy-drafts.md)). Quench reaches the first ID sooner at every length measured, including 65,000 IDs (17.7 s against 19.6–20.3 s). [Baseline against oMLX](baseline.md)
 
 [Decode loop and MTP measurements](native-engine.md) · [Large-chunk prefill](native-engine.md#in-the-engine)
 
@@ -68,7 +68,7 @@ The native 256-output coding profile recorded about 1,566 ms warm wall time, inc
 
 ## Where to go next
 
-1. **Draft from repeated context.** oMLX copies up to 15 tokens once the last 12 match earlier text; on repetitive prompts that beats any head. Add it to the MTP loop as an extra draft source, verified like head drafts.
+1. **Copy longer repeats.** `--copy-drafts` copies at most three drafts, the batched verifier's limit; oMLX copies up to 15. [Copy drafts](copy-drafts.md)
 2. **Raise MTP acceptance on documents.** Acceptance falls from 95% on short prompts to 74–79% on documents; check the draft head's inputs at long context against oMLX's head-only acceptance.
 3. **Speed up the one-row weight kernels.** Plain decode moves about 350 GB/s; the projections reach 470–530 GB/s in isolation.
 4. **Cut sparse attention's decode cost** (about 1 ms per token from 2,052 keys) and **64K prefill** (0.55 s per 2,048-row chunk; the oMLX server's 12.96 s on the frozen tool request is the target).

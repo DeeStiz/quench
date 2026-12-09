@@ -36,7 +36,7 @@ static int usage(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] "
-          "[--experimental-batch-verify] [--experimental-draft-vocab SIZE] "
+          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--experimental-draft-vocab SIZE] "
           "[--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
           "[--metallib PATH]\n",
           message);
@@ -95,6 +95,11 @@ int main(int argc, char **argv) {
       snprintf(metallib, sizeof metallib, "%s", argv[++i]);
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
+    } else if (!strcmp(a, "--copy-drafts")) {
+      o.copy_gram = 8;
+      if (i + 1 < argc && argv[i + 1][0] != '-' &&
+          (number(argv[++i], &o.copy_gram) || !o.copy_gram || o.copy_gram > 64))
+        return usage("invalid --copy-drafts");
     } else if (!strcmp(a, "--experimental-batch-verify")) {
       o.batch_verify = 1;
     } else if (!strcmp(a, "--no-prewarm")) {
@@ -111,6 +116,8 @@ int main(int argc, char **argv) {
     return usage("experimental batch verification requires --mtp");
   if (o.vocab_limit && !o.depth)
     return usage("draft vocabulary requires --mtp");
+  if (o.copy_gram && !o.batch_verify)
+    return usage("--copy-drafts requires --mtp and --experimental-batch-verify");
   // A chunk longer than the prompt prefills the same single chunk; size the
   // engine's I/O buffers for the prompt instead.
   if (o.chunk > count)
@@ -141,9 +148,15 @@ int main(int argc, char **argv) {
   if (o.depth)
     printf("\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
            "\"target_calls\": %u, \"verification_blocks\": %u, "
-           "\"replayed_prefixes\": 0}, \"draft_vocab_limit\": %u, ",
+           "\"replayed_prefixes\": 0",
            o.batch_verify ? "experimental_batch" : "single_row", r.mtp[0],
-           r.mtp[1], r.mtp[2], r.mtp[3], o.vocab_limit ? o.vocab_limit : 248320);
+           r.mtp[1], r.mtp[2], r.mtp[3]);
+  if (o.depth && o.copy_gram)
+    printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
+           "\"copy_accepted\": %u",
+           o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
+  if (o.depth)
+    printf("}, \"draft_vocab_limit\": %u, ", o.vocab_limit ? o.vocab_limit : 248320);
   else
     printf("\"mtp\": null, \"draft_vocab_limit\": null, ");
   printf("\"load_and_setup_s\": %.6f, \"bind_s\": %.6f, ", ready - started, r.bind_s);
