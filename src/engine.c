@@ -411,6 +411,13 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
   return e;
 }
 
+static void forget(qd_engine *e) {
+  e->live_len = 0;
+  e->live_ok = 0;
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i)
+    e->snapshots[i].valid = 0;
+}
+
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r) {
   const qd_engine_options *o = &e->options;
@@ -441,6 +448,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   // Later requests start from zeroed state, as the first did, and an empty
   // draft-head cache.
   e->failed = 1; // until the request completes
+  forget(e); // streamed requests cannot reuse this one's state
   if (e->used) {
     double reset = now();
     if (qd_model_reset_state(e->model))
@@ -511,23 +519,6 @@ static int state_copy(qd_engine *e, uint32_t bank, uint8_t *data, int save) {
     data += e->state_sizes[i];
   }
   return 0;
-}
-
-static int state_zero(qd_engine *e, uint32_t bank) {
-  for (uint32_t i = 0; i < e->state_count; ++i) {
-    void *buffer = stage_data(e->state_handles[bank][i]);
-    if (!buffer)
-      return -1;
-    memset(buffer, 0, e->state_sizes[i]);
-  }
-  return 0;
-}
-
-static void forget(qd_engine *e) {
-  e->live_len = 0;
-  e->live_ok = 0;
-  for (uint32_t i = 0; i < SNAPSHOTS; ++i)
-    e->snapshots[i].valid = 0;
 }
 
 // Record the state after a prompt's prefill (the device is idle).
@@ -629,8 +620,9 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
   }
   e->live_ok = 0;
   if (source == QD_REUSE_NONE) {
-    if (q->reuse && e->used && state_zero(e, 0))
-      return fail(e->error, sizeof e->error, "cannot reset the state");
+    // Nothing reusable: zero everything, as a fresh engine starts.
+    if (q->reuse && e->used && qd_model_reset_state(e->model))
+      return model_error(e, "reset");
     if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
         qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify))
       return decoder_error(e, "start");

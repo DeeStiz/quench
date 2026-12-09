@@ -76,10 +76,11 @@ int main(void) {
       int status = e ? qd_engine_stream(e, &q, &r) : -1;
       json_t *result = status
           ? json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine")
-          : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f}", "out", s.out, "reused",
-                      (int)r.reused, "source", (int)r.reuse_source, "generated",
-                      (int)r.generated, "first_id_s", r.first_id_s,
-                      "decode_s", r.decode_wall_s, "reset_s", r.reset_s);
+          : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i}", "out", s.out,
+                      "reused", (int)r.reused, "source", (int)r.reuse_source,
+                      "generated", (int)r.generated, "first_id_s", r.first_id_s,
+                      "decode_s", r.decode_wall_s, "reset_s", r.reset_s,
+                      "proposed", (int)r.mtp[0], "accepted", (int)r.mtp[1]);
       if (status)
         json_decref(s.out);
       char *text = json_dumps(result, JSON_COMPACT);
