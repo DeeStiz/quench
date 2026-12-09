@@ -227,7 +227,8 @@ class ForwardDevice(Device):
         "affine_vector", "affine_vector_three", "affine_vector_four", "affine_short_batch", "affine_short_nax",
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",
-        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_inject8_wide", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_nax", "vocab_project_q6_wide",
+        "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_up8_mix", "hc_window_inject8_wide", "hc_window_down8_grouped",
+        "hc_window_down8_low", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_nax", "vocab_project_q6_wide",
         # Large-row prefill projections.
         "affine_staged_q4", "affine_staged_q6", "affine_staged_q8", "affine_staged_q4_rows128",
         "affine_staged_q8_rows128",

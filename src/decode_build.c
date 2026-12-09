@@ -967,21 +967,38 @@ static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
     return hyper_large(m, h, x, write, residual_to, mixed_to, injection_to,
                        rows);
   hyper_out out = {0};
+  // The fused kernels repeat the unfused chain's arithmetic exactly
+  // (residual_write + hc_window_norm, the down projection + hc_window_low,
+  // the up projection + hc_window_mix), one dispatch fewer each.
+  uint32_t norm;
   if (write) {
     uint32_t merged = residual_to ? residual_to : alloc(m, PADDED * STREAMS * 2);
-    FLAT(m, "residual_write", B(x, write[0], write[1], merged), rows * STREAMS,
-         P(rows));
+    norm = alloc(m, PADDED * STREAMS * 2);
+    OP(m, "hc_window_merge_norm", B(x, write[0], write[1], h->norm, merged, norm),
+       NONE, rows * 4, 1, 1, 256);
     x = merged;
+  } else {
+    norm = alloc(m, PADDED * STREAMS * 2);
+    OP(m, "hc_window_norm", B(x, h->norm, norm), NONE, rows * 4, 1, 1, 256);
   }
-  uint32_t norm = alloc(m, PADDED * STREAMS * 2);
-  OP(m, "hc_window_norm", B(x, h->norm, norm), NONE, rows * 4, 1, 1, 256);
-  uint32_t low = linear_rows(m, norm, &h->down, 1, rows);
+  const affine *down = &h->down, *up = &h->up;
   uint32_t active = alloc(m, PADDED * LOW * 2);
-  FLAT(m, "hc_window_low", B(low, active), rows * LOW, P(rows * LOW));
-  uint32_t mix = linear_rows(m, active, &h->up, 1, rows);
+  if (down->k == STREAMS && down->n == LOW) {
+    OP(m, "hc_window_down8_low", B(norm, down->w, down->s, down->b, active),
+       P(down->k, down->n, down->group), down->n / 4, rows, 1, 512);
+  } else {
+    uint32_t low = linear_rows(m, norm, down, 1, rows);
+    FLAT(m, "hc_window_low", B(low, active), rows * LOW, P(rows * LOW));
+  }
   uint32_t mixed = mixed_to ? mixed_to : alloc(m, PADDED * HIDDEN * 2);
-  OP(m, "hc_window_mix", B(mix, norm, mixed), NONE, rows * STREAMS / 128, 1, 1,
-     128);
+  if (up->k == LOW && up->n == STREAMS) {
+    OP(m, "hc_window_up8_mix", B(active, up->w, up->s, up->b, norm, mixed),
+       P(up->k, up->n, up->group), HIDDEN, rows, 1, 128);
+  } else {
+    uint32_t mix = linear_rows(m, active, up, 1, rows);
+    OP(m, "hc_window_mix", B(mix, norm, mixed), NONE, rows * STREAMS / 128, 1, 1,
+       128);
+  }
   out.mixed = mixed;
   out.residual = x;
   if (h->has_inject) {

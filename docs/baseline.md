@@ -41,7 +41,36 @@ In-process, Quench reaches the first ID sooner than oMLX. Every 2,048-row chunk 
 
 ## Where the time goes
 
-A plain decode token reads about 2.9 GB of weights (1.8 GiB dense layers, 8 of 256 experts per layer, 0.39 GiB output head): about 350 GB/s at 8.3 ms. The one-row projection kernels have reached 470–530 GB/s in isolation, so short-context decode has headroom. With `--profile-dispatches precise` the totals per token are usable, but time shifts between kernel groups from run to run, so per-group figures are not.
+A plain decode token reads about 2.9 GB of weights (1.8 GiB dense layers, 8 of 256 experts per layer, 0.39 GiB output head): about 360 GB/s at 8.1 ms of GPU time. With `--profile-dispatches precise` the totals per token are usable, but time shifts between kernel groups from run to run, so per-group figures are not.
+
+### Decode kernels
+
+`tools/bench_kernels.py` times one kernel over 80 dependent dispatches in one submission, cycling through eight sets of random weights so they stream from memory. Medians of five rounds:
+
+| Kernel | Shape | Time | Weight bytes | Bandwidth |
+| --- | --- | ---: | ---: | ---: |
+| `affine_vector_rows_q8_r1` | 2,048 → 8,192 | 35.0 µs | 17.8 MB | 510 GB/s |
+| `affine_vector_rows_q8_r4` | 4,096 → 2,048 | 21.2 µs | 8.9 MB | 421 GB/s |
+| `affine_vector_rows_q8_r1` | 2,048 → 4,096 | 25.8 µs | 8.9 MB | 346 GB/s |
+| `affine_vector_rows_q8_r1` | 2,048 → 512 | 6.3 µs | 1.1 MB | 176 GB/s |
+| `moe_one_glu` | 8 experts + shared | 29.5 µs | 11.6 MB | 393 GB/s |
+| `moe_one_down` | 8 experts + shared | 21.5 µs | 5.8 MB | 270 GB/s |
+
+The smaller the matrix, the lower the rate: each dependent dispatch carries a fixed cost of several microseconds, so the large projections run near 500 GB/s and the small ones far below. Giving `moe_one_down`'s SIMD groups two or four output columns each did not change its time. About 924 dependent intervals make up a token, so the chain of small dependent steps, not the bandwidth of the big kernels, holds decode below the memory limit.
+
+Three fused kernels remove 241 of a decode token's 1,288 ops: `hc_window_merge_norm` (the residual write and the hyper-connection norm), `hc_window_down8_low` (the down projection and its activation) and `hc_window_up8_mix` (the up projection and the stream mix). Each repeats the unfused kernels' arithmetic, including `hc_short.metal`'s fast `exp` and `rsqrt`, so output is bit-identical; the Python reference uses them too. Three alternating fresh-process rounds against main `890845e`, 64 tokens:
+
+| Prompt | Plain, main | Plain, fused | MTP depth 2, main | MTP depth 2, fused |
+| --- | ---: | ---: | ---: | ---: |
+| p120 | 114.5 | 117.5 (+2.7%) | 207.4 | 209.3 (+0.9%) |
+| doc2100 | 96.9 | 98.5 (+1.8%) | 153.1 | 154.8 (+1.1%) |
+| doc8300 | 95.8 | 98.0 (+2.3%) | 146.0 | 146.5 (+0.3%) |
+
+Every run of a prompt and mode emitted the same IDs on both builds. One round started at thermal state fair; the rest were nominal. The saving is about 0.7 µs per removed dispatch: in the decode graph, independent ops overlap the barriers that the isolated benchmark serializes.
+
+### MTP acceptance
+
+Where the two engines' outputs agree, Quench's draft head is accepted as often as oMLX's: 62 of 64 depth-1 drafts on code3000 in both, and 21–27 at depth 1 over the first 56 tokens of doc2100 and doc4100. Document text is simply harder to predict. oMLX drafts a second token only in some cycles (17 of 30 on doc4100); a depth controller for Quench, choosing one to three drafts from the measured acceptance and fixed block-cost ratios, matched fixed depth 2 (122–162 against 122–161 tok/s) and only rescued depth 3 (105 → 125 on doc4100). A depth-2 block costs about 10% more GPU time than a depth-1 block, so depth 2 is already the best fixed choice; the controller was not merged.
 
 ## Reproduce
 

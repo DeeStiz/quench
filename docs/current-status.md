@@ -69,9 +69,8 @@ The native 256-output coding profile recorded about 1,566 ms warm wall time, inc
 ## Where to go next
 
 1. **Copy longer repeats.** `--copy-drafts` copies at most three drafts, the batched verifier's limit; oMLX copies up to 15. [Copy drafts](copy-drafts.md)
-2. **Raise MTP acceptance on documents.** Acceptance falls from 95% on short prompts to 74–79% on documents; check the draft head's inputs at long context against oMLX's head-only acceptance.
-3. **Speed up the one-row weight kernels.** Plain decode moves about 350 GB/s; the projections reach 470–530 GB/s in isolation.
-4. **Cut sparse attention's decode cost** (about 1 ms per token from 2,052 keys) and **64K prefill** (0.55 s per 2,048-row chunk; the oMLX server's 12.96 s on the frozen tool request is the target).
-5. **Cut MTP host time** (0.23–0.35 ms per token outside the GPU).
+2. **Shorten the decode dependency chain.** The big kernels run near 500 GB/s; small dependent steps hold decode at about 360 GB/s. Three exact hyper-connection fusions gained 0.3–2.7% ([decode kernels](baseline.md#decode-kernels)); larger merges (router, selection and expert GLU; the DeltaNet input chain) are next. MTP acceptance already matches oMLX's ([MTP acceptance](baseline.md#mtp-acceptance)).
+3. **Cut sparse attention's decode cost** (about 1 ms per token from 2,052 keys) and **64K prefill** (0.55 s per 2,048-row chunk; the oMLX server's 12.96 s on the frozen tool request is the target).
+4. **Cut MTP host time** (0.23–0.35 ms per token outside the GPU).
 
 The archived Step 0 bundle and the December 7 local artifacts no longer exist; the pinned reference is now the oMLX 0.8.6rc1 release ([setup](fixed-token-generation.md#checking-a-completion)). The linked reports contain the main reproducible findings; model files and bulk traces are not committed here.
