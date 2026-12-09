@@ -1,6 +1,7 @@
 """Native prefill graphs against NativeForward.forward.
 
 Usage: python tests/native_prefill_test.py MODEL IDS_FILE [--capacity C] [--rows 1 2 ... 8] [--starts 24 133]
+       [--large]
 
 The prompt is repeated to at least 160 IDs and prefilled in Python up to each
 start position. The default two are one where every chunk ends below 128
@@ -12,6 +13,11 @@ last row's greedy ID. The C graph from qd_build_prefill must match the Python su
 op (kernel, parameters, threadgroups, width, bound buffers, scratch buffers
 one to one, barrier plan). Executing it from the same state must reproduce the
 greedy ID, the new residual rows and every persistent state buffer bit for bit.
+
+--large allows --rows up to 2,048 while chunks above 8 rows are ported to the C
+graph (qd_model_allow_large_rows): the Python runner takes
+tests/large_chunk_reference.py's PLE path, and every chunk size uses one set of
+I/O buffers sized for the largest, which the model binds.
 """
 import argparse
 import ctypes as ct
@@ -42,9 +48,19 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=list(range(1, 9)))
     p.add_argument("--starts", type=int, nargs="+", default=[24, 133])
     p.add_argument("--build", type=Path, default=ROOT / "build")
+    p.add_argument("--large", action="store_true", help="test chunks above 8 rows (port in progress)")
     a = p.parse_args()
+    if any(not 1 <= r <= (2048 if a.large else 8) for r in a.rows):
+        p.error("rows must be 1-8, or 1-2,048 with --large")
+    if a.large:
+        sys.path.insert(0, str(ROOT / "tests"))
+        import large_chunk_reference as large
+        import native_ple
+        NativeForward.max_chunk = large.LIMIT
+        native_ple.NativePLE._project = large.ple_project
+        native_ple.NativePLE.encode = large.ple_encode
     ids = [int(x) for x in a.ids.read_text().replace("[", " ").replace("]", " ").replace(",", " ").split()]
-    while len(ids) < max(160, max(a.starts) + 10):
+    while len(ids) < max(160, max(a.starts) + max(a.rows) + 10):
         ids = ids + ids
 
     recorded = []
@@ -80,14 +96,23 @@ def run(a, ids, d, recorded):
     d.reuse_decode_layers = False
     d.direct_outputs = True
     d.fuse_decode_experts = True
-    need = max(150, max(a.starts) + 9)
+    need = max(150, max(a.starts) + max(a.rows) + 1)
     if min(a.capacity, 65536) < need:
         raise SystemExit(f"the capacity must leave positions up to {need}")
 
-    # Up to eight rows of 16 packed n-gram rows.
-    packed = d.persistent_alloc(8 * 16 * 80)
+    # Up to eight rows (or the largest --rows) of 16 packed n-gram rows.
+    packed = d.persistent_alloc(max(8, *a.rows) * 16 * 80)
+    if a.large:
+        # One storage set for every chunk size, so the model binds it once.
+        largest = max(32, *((r + 31) // 32 * 32 for r in a.rows))
+        storage = engine._storage(largest)
+        engine._storage = lambda padded: storage
+        buffers = d.persistent_alloc(largest * 4), d.persistent_alloc(largest * 4 * 2048 * 2)
+        for padded in range(32, largest + 1, 32):
+            vocab.embedding_buffers[padded, 4] = buffers
     native = NativeModel(d, weights, engine, vocab, ple, packed=packed)
     model = native.handle
+    lib.qd_model_allow_large_rows.argtypes = [ct.c_void_p, ct.c_uint32]
     lib.qd_build_prefill.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_int,
                                      ct.POINTER(Op), ct.c_uint32, ct.POINTER(ct.c_uint32)]
     # The 8-row shared expert down projection reads aligned copies.
@@ -99,6 +124,8 @@ def run(a, ids, d, recorded):
             if aligned != handle:
                 native.bind(base + suffix + "@aligned", aligned)
     native.check(lib.qd_prepare(model), "prepare")
+    if a.large:
+        lib.qd_model_allow_large_rows(model, max(a.rows))
     state = persistent_state(engine, ple)
     residuals = engine._storage(32)[3]
     fixed = set(native.bound.values()) - {native.packed}

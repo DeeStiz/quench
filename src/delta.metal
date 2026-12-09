@@ -8,11 +8,13 @@ typedef bfloat B;
 #define LANE uint lane [[thread_index_in_simdgroup]]
 
 #include "bf16_gate.h"
+#include "file_affine.h"
 
 // MLX accumulates each 32-output gate with 8x8 FP32 SIMD matrix products,
 // summing independent K partitions before the single BF16 output rounding.
 kernel void delta_gate_partials(device const B *x, device const uchar *codes,
-                                device const B *scales, device const B *biases,
+                                device const FileBF16 *scales,
+                                device const FileBF16 *biases,
                                 device float *out, PARAM, GROUP, LANE) {
   uint k = p[0], n = p[1], rows = p[2], width = k / p[4];
   uint row = g.y * 16, col = g.x * 16;

@@ -232,7 +232,8 @@ class ForwardDevice(Device):
         "affine_projection", "hc_prefill_inject_q8",
     ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
                      "moe_one_down": range(1, 7), "affine": (0, 1, 2),
-                     "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9), "delta_qkv_z": range(1, 7)}
+                     "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9), "delta_qkv_z": range(1, 7),
+                     "delta_gate_partials": (1, 2, 3)}
 
     def op(self, kernel, buffers, params, groups, width=32):
         if not self.byte_aligned.isdisjoint(buffers):

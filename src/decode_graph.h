@@ -62,6 +62,11 @@ int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t rows, int logits, qd_op *ops, uint32_t max,
                      uint32_t *count);
 
+// Test only, while chunks above 8 rows are ported from the Python runner:
+// let qd_build_prefill take up to rows (9-2,048; anything else restores the
+// 8-row limit). The I/O roles must hold the chunk padded to 32-row tiles.
+void qd_model_allow_large_rows(qd_model *m, uint32_t rows);
+
 // Name a buffer: a checkpoint tensor by its full name (a column slice as
 // "<name>[first:end]"), or a role such as "state.layers.0.conv.1".
 int qd_bind(qd_model *m, const char *name, uint32_t handle, uint64_t size);

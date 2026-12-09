@@ -926,12 +926,11 @@ class Stage:
     def delta(self):
         r, d = self.rows, self.d
         qkv, z = self.delta_inputs()
-        if self.tune:
-            a = self.linear(self.x, "in_proj_a", 2048, paired="in_proj_b")
-            b = a
-        else:
-            a = self.linear(self.x, "in_proj_a", 2048)
-            b = self.linear(self.x, "in_proj_b", 2048)
+        # Separate a and b projections: delta_gate_partials computes each
+        # column alone, so pairing them in one dispatch gave the same values
+        # but needed a concatenated copy of the weights.
+        a = self.linear(self.x, "in_proj_a", 2048)
+        b = self.linear(self.x, "in_proj_b", 2048)
         conv = d.alloc(r * 8192 * 2)
         if self.recurrent_state is None:
             prior = self.prior("cache_state.0", 3 * 8192 * 2)
@@ -963,7 +962,7 @@ class Stage:
             [a, b, self.weight("A_log"), self.weight("dt_bias"), gb],
             r * 32,
             r,
-            int(self.tune),
+            0,
         )
         recur = d.alloc(self.padded * 4096 * 2)
         prefill = r >= 64
