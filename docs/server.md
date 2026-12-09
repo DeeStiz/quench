@@ -1,0 +1,71 @@
+# Chat server
+
+`build/quench-server` serves the C engine behind an OpenAI-compatible chat API, with no Python in the process. It tokenizes with the checkpoint's tiktoken ranks, renders messages with the checkpoint's own chat protocol, streams reasoning and text back, parses Qwen4's XML tool calls into OpenAI `tool_calls`, and keeps recent prompt state so the next turn of a conversation only prefills what is new.
+
+## Run
+
+```sh
+make build/quench-server build/stages.metallib METALC="$METALC"
+build/quench-server "$MODEL" --port 8090 --model-name Qwen4-35B-A3B-abliterated-oQ4-mtp
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
+| `--model-name` | model folder name | Name reported by `/v1/models` (any requested name is accepted) |
+| `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
+| `--capacity N` | 65,536 | Context positions, prompt plus output |
+| `--no-reuse` | reuse on | Start every request from zeroed state |
+| `--metallib PATH` | beside the executable | Metal library |
+
+Setup takes about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, so stop the oMLX Qwen4 service first.
+
+## API
+
+- `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
+- `GET /v1/models`, `GET /health`.
+
+Request fields read: `messages` (system, developer, user, assistant, tool; text and image/video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+
+Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
+
+Each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
+
+## Behaviour and limits
+
+- **Greedy decoding.** `temperature`, `top_p`, `top_k`, penalties and `seed` are accepted and ignored; `n` above 1 is refused.
+- **One request at a time.** Other connections wait to be accepted. A client that disconnects, or stops reading for 30 s, ends its request after the current verification block.
+- **Context.** Prompt plus output stays within 65,536 positions. A longer prompt gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
+- **Decoding** always uses the fastest measured configuration: depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
+- **Prefix reuse.** The engine keeps the state the last request left (prompt and output but the last ID) and snapshots of the rolling state (DeltaNet convolution and recurrent banks, PLE convolution window) at the end of the four most recent prompts. The attention and draft-head caches are indexed by position, so they are reused in place. A new prompt continues from the deepest state whose IDs are its prefix, or replays the stored first token when it repeats a prompt exactly. Because there is one set of attention caches, a request that diverges early (a different conversation) invalidates the state beyond the divergence: alternating between two long conversations re-prefills each. Measured on a 36,069-token prompt with tools: first token 11.3 s cold, 0.06–0.09 s for the follow-up turn.
+- **Idle wake-up.** After about 2 s or more idle, the first request's prefill takes 0.2–0.5 s longer (measured on a 30-token prompt: 0.06 s back to back, 0.48–0.51 s after 5–20 s idle).
+
+## Pointing a client at it
+
+For opencode, add a provider such as:
+
+```json
+"quench": {
+  "name": "Quench",
+  "package": "@opencode/ai/providers/openai-compatible",
+  "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
+  "models": {
+    "Qwen4-35B-A3B-abliterated-oQ4-mtp": {
+      "name": "Qwen4 35B A3B oQ4-MTP (Quench)",
+      "limit": { "context": 65536, "input": 57344, "output": 8192 },
+      "variants": [{ "id": "off", "body": { "reasoning_effort": "off" } }]
+    }
+  }
+}
+```
+
+## Tests
+
+| Command | Checks |
+| --- | --- |
+| `make tokenizer-test MODEL=... PYTHON=...` | `src/tokenizer.c` against tiktoken on every Unicode scalar in several contexts, 40,000 random strings, whitespace runs, the repository's sources and special tokens (1,152,267 cases), and every ID's bytes |
+| `make chat-test MODEL=... PYTHON=...` | `src/chat.c` rendering against `encoding_qwen4.py` (tools, tool-result reordering, efforts, preserved and dropped reasoning, JSON number and escape formatting, errors) and tool-call reading against `qwen4_detector.py` |
+| `make reuse-test MODEL=... PYTHON=...` | `qd_engine_stream` with reuse against a fresh engine with the same prefill chunk boundaries: snapshot reuse, an exact repeat, a cancelled request, an unrelated prompt in between, and continuing from the output (against one-row prefill of it) |
+| `tests/server_test.py URL` | A running server: plain and streamed replies, a tool call and its follow-up turn, a stop string, errors, a client leaving mid-stream, and a 36,000-token tool-style prompt with its follow-up |
+
+The Python is the oMLX environment, which has tiktoken (`$PY` in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max)).

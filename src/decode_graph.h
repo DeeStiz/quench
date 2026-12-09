@@ -215,6 +215,25 @@ int qd_decoder_variant_limit(qd_decoder *d, uint32_t limit);
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
+// Streaming for qd_decoder_speculate: emit (if not NULL) receives each
+// block's new IDs and returns nonzero to end the run after that block. A stop
+// ID ends the run too: a draft equal to one is not accepted, so a stop ID is
+// always the run's last ID and is never fed to the trunk. Afterwards the
+// trunk holds every ID but the last (qd_decoder_generated of them were
+// produced), and the head has folded all pairs before the last fed row.
+enum { QD_STOP_IDS = 8 };
+int qd_decoder_stream(qd_decoder *d,
+                      int (*emit)(void *, const uint32_t *, uint32_t),
+                      void *context, const uint32_t *stops, uint32_t count);
+uint32_t qd_decoder_generated(const qd_decoder *d);
+// The trunk residual of the last fed row after qd_decoder_speculate (8192
+// BF16 values), valid until the next run.
+const uint16_t *qd_decoder_last_hidden(const qd_decoder *d);
+// Continue a sequence: the next qd_decoder_prefill first folds hidden (the
+// residual of the row before its first ID, 8192 BF16 values) into the head
+// with that first ID. NULL clears it.
+void qd_decoder_carry(qd_decoder *d, const uint16_t *hidden);
+
 // Draft from the context in qd_decoder_speculate (batched verification
 // only): when the last gram (1-64) IDs occurred before, verify up to limit
 // (1 to QD_VERIFY_ROWS - 1) of the IDs that followed instead of the head's

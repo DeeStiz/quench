@@ -379,7 +379,7 @@ The execution check reads back the IDs, logits and final persistent state, not e
 ## Open items
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
-- Positions past 65,536 (the Python reference refuses them too), tokenization, text output and sampling are not implemented anywhere yet.
+- Positions past 65,536 (the Python reference refuses them too) and sampling are not implemented anywhere yet; tokenization and text output live in the [chat server](server.md).
 - In the Python reference, after a batched block that rolled back, `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
 - Each MTP block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.
 - Decoding after 512- and 2,048-row chunks measured slower on the two longer prompts ([In the engine](#in-the-engine)); not yet explained.

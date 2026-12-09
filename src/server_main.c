@@ -1,0 +1,756 @@
+// build/quench-server: an OpenAI-compatible chat server over the C engine.
+//
+// quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
+//   [--api-key KEY | --api-key-file PATH] [--capacity N (65,536)]
+//   [--no-reuse] [--metallib PATH]
+//
+// POST /v1/chat/completions (streaming or not), GET /v1/models, GET /health.
+// One request runs at a time; others wait for the connection to be accepted.
+// Decoding is greedy: temperature, top_p and the like are accepted and
+// ignored. Messages are rendered with the checkpoint's chat protocol
+// (src/chat.c); reasoning comes back as reasoning_content and Qwen4's XML
+// tool calls as OpenAI tool_calls. The engine keeps the state of recent
+// prompts and continues from the longest one the next prompt extends.
+#include "chat.h"
+#include "engine.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { IM_END = 248046, END_OF_TEXT = 248044, MAX_HEADER = 65536,
+       MAX_BODY = 256 << 20, MAX_STOPS = 4 };
+
+typedef struct {
+  const char *model, *metallib, *name, *key;
+  uint32_t capacity;
+  int reuse;
+} config;
+
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void say(const char *format, ...) {
+  char stamp[32];
+  time_t t = time(NULL);
+  strftime(stamp, sizeof stamp, "%H:%M:%S", localtime(&t));
+  fprintf(stderr, "[%s] ", stamp);
+  va_list args;
+  va_start(args, format);
+  vfprintf(stderr, format, args);
+  va_end(args);
+  fputc('\n', stderr);
+}
+
+// ---- Connection I/O -------------------------------------------------------
+
+typedef struct {
+  int fd;
+  int broken; // a write failed: the client has gone
+} connection;
+
+static int send_all(connection *c, const char *data, size_t len) {
+  while (len && !c->broken) {
+    ssize_t n = write(c->fd, data, len);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      c->broken = 1;
+      return -1;
+    }
+    data += n;
+    len -= (size_t)n;
+  }
+  return c->broken ? -1 : 0;
+}
+
+// The client closed its end (checked between verification blocks).
+static int gone(connection *c) {
+  if (c->broken)
+    return 1;
+  struct pollfd p = {c->fd, POLLIN, 0};
+  if (poll(&p, 1, 0) > 0) {
+    char b;
+    ssize_t n = recv(c->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0 || (p.revents & (POLLHUP | POLLERR)))
+      c->broken = 1;
+  }
+  return c->broken;
+}
+
+static const char *status_text(int status) {
+  switch (status) {
+  case 200: return "OK";
+  case 204: return "No Content";
+  case 400: return "Bad Request";
+  case 401: return "Unauthorized";
+  case 404: return "Not Found";
+  case 413: return "Payload Too Large";
+  case 500: return "Internal Server Error";
+  default: return "Error";
+  }
+}
+
+static void respond(connection *c, int status, const char *type,
+                    const char *body, size_t len) {
+  char head[512];
+  int n = snprintf(head, sizeof head,
+                   "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                   "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                   status, status_text(status), type, len);
+  send_all(c, head, (size_t)n);
+  send_all(c, body, len);
+}
+
+static void respond_json(connection *c, int status, json_t *body) {
+  char *text = json_dumps(body, JSON_COMPACT);
+  respond(c, status, "application/json", text, strlen(text));
+  free(text);
+  json_decref(body);
+}
+
+static void respond_error(connection *c, int status, const char *type,
+                          const char *code, const char *message) {
+  respond_json(c, status,
+               json_pack("{s:{s:s,s:s,s:s?}}", "error", "message", message,
+                         "type", type, "code", code));
+}
+
+typedef struct {
+  char method[16], path[256];
+  char *authorization;
+  char *body;
+  size_t body_len;
+} request;
+
+static char *header(char *headers, const char *name) {
+  size_t n = strlen(name);
+  for (char *line = headers; line && *line;) {
+    char *end = strstr(line, "\r\n");
+    if (!end)
+      break;
+    if ((size_t)(end - line) > n && !strncasecmp(line, name, n) && line[n] == ':') {
+      char *v = line + n + 1;
+      while (*v == ' ' || *v == '\t')
+        ++v;
+      size_t len = (size_t)(end - v);
+      char *copy = malloc(len + 1);
+      memcpy(copy, v, len);
+      copy[len] = 0;
+      return copy;
+    }
+    line = end + 2;
+  }
+  return NULL;
+}
+
+// Reads one request. Returns 0, or an HTTP status for a bad request, or -1
+// when the connection ends first.
+static int read_request(connection *c, request *r) {
+  memset(r, 0, sizeof *r);
+  size_t cap = MAX_HEADER, len = 0;
+  char *buf = malloc(cap + 1);
+  char *end = NULL;
+  while (!end) {
+    if (len == cap) {
+      free(buf);
+      return 413;
+    }
+    ssize_t n = read(c->fd, buf + len, cap - len);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      free(buf);
+      return -1;
+    }
+    len += (size_t)n;
+    buf[len] = 0;
+    end = strstr(buf, "\r\n\r\n");
+  }
+  size_t head = (size_t)(end - buf) + 4;
+  if (sscanf(buf, "%15s %255s", r->method, r->path) != 2) {
+    free(buf);
+    return 400;
+  }
+  char *line_end = strstr(buf, "\r\n");
+  char *headers = line_end + 2;
+  end[2] = 0;
+  r->authorization = header(headers, "Authorization");
+  char *length = header(headers, "Content-Length");
+  char *encoding = header(headers, "Transfer-Encoding");
+  char *expect = header(headers, "Expect");
+  if (expect && !strncasecmp(expect, "100-continue", 12))
+    send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+  free(expect);
+  int chunked = encoding && strcasestr(encoding, "chunked");
+  free(encoding);
+  size_t want = length ? strtoull(length, NULL, 10) : 0;
+  free(length);
+  if (want > MAX_BODY) {
+    free(buf);
+    return 413;
+  }
+  // Body bytes already read.
+  size_t have = len - head;
+  size_t body_cap = chunked ? (have > 65536 ? have : 65536) : want;
+  char *raw = malloc(body_cap + 1);
+  memcpy(raw, buf + head, have < body_cap ? have : body_cap);
+  free(buf);
+  size_t got = have < body_cap ? have : body_cap;
+  if (!chunked) {
+    while (got < want) {
+      ssize_t n = read(c->fd, raw + got, want - got);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0) {
+        free(raw);
+        return -1;
+      }
+      got += (size_t)n;
+    }
+    raw[want] = 0;
+    r->body = raw;
+    r->body_len = want;
+    return 0;
+  }
+  // Chunked: read until the terminating zero-size chunk, then decode.
+  for (;;) {
+    raw[got] = 0;
+    // Decode what we have; stop when a 0 chunk is complete.
+    size_t pos = 0, out = 0;
+    int done = 0, ok = 1;
+    char *decoded = malloc(got + 1);
+    while (pos < got) {
+      char *crlf = strstr(raw + pos, "\r\n");
+      if (!crlf) {
+        ok = 0;
+        break;
+      }
+      size_t size = strtoull(raw + pos, NULL, 16);
+      size_t data = (size_t)(crlf - raw) + 2;
+      if (!size) {
+        done = 1;
+        break;
+      }
+      if (data + size + 2 > got) {
+        ok = 0;
+        break;
+      }
+      memcpy(decoded + out, raw + data, size);
+      out += size;
+      pos = data + size + 2;
+    }
+    if (done) {
+      free(raw);
+      decoded[out] = 0;
+      r->body = decoded;
+      r->body_len = out;
+      return 0;
+    }
+    free(decoded);
+    (void)ok;
+    if (got == body_cap) {
+      if (body_cap >= MAX_BODY) {
+        free(raw);
+        return 413;
+      }
+      body_cap *= 2;
+      raw = realloc(raw, body_cap + 1);
+    }
+    ssize_t n = read(c->fd, raw + got, body_cap - got);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      free(raw);
+      return -1;
+    }
+    got += (size_t)n;
+  }
+}
+
+static void request_free(request *r) {
+  free(r->authorization);
+  free(r->body);
+}
+
+// ---- Chat completions -----------------------------------------------------
+
+typedef struct {
+  connection *c;
+  int stream;
+  const char *id, *model;
+  long created;
+  qc_parser *parser;
+  // Accumulated output (not streaming) and streaming state.
+  qc_buf reasoning, content;
+  json_t *calls;
+  uint32_t call_count;
+  // Stop strings over the content.
+  char *stops[MAX_STOPS];
+  uint32_t stop_count;
+  size_t longest_stop;
+  qc_buf pending;
+  int stopped_by_string, ended;
+  uint32_t generated;
+} reply;
+
+static void sse(reply *x, json_t *chunk) {
+  char *text = json_dumps(chunk, JSON_COMPACT);
+  qc_buf b = {0};
+  qc_buf_puts(&b, "data: ");
+  qc_buf_puts(&b, text);
+  qc_buf_puts(&b, "\n\n");
+  send_all(x->c, b.data, b.len);
+  qc_buf_free(&b);
+  free(text);
+  json_decref(chunk);
+}
+
+static json_t *chunk(reply *x, json_t *delta, const char *finish) {
+  return json_pack("{s:s,s:s,s:I,s:s,s:[{s:i,s:o,s:s?}]}", "id", x->id, "object",
+                   "chat.completion.chunk", "created", (json_int_t)x->created,
+                   "model", x->model, "choices", "index", 0, "delta", delta,
+                   "finish_reason", finish);
+}
+
+static void out_reasoning(void *context, const char *text, size_t len) {
+  reply *x = context;
+  if (x->stream)
+    sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content", text, len), NULL));
+  else
+    qc_buf_put(&x->reasoning, text, len);
+}
+
+static void deliver_content(reply *x, const char *text, size_t len) {
+  if (!len)
+    return;
+  if (x->stream)
+    sse(x, chunk(x, json_pack("{s:s%}", "content", text, len), NULL));
+  else
+    qc_buf_put(&x->content, text, len);
+}
+
+// Content passes through the stop strings, holding back a possible start.
+static void out_content(void *context, const char *text, size_t len) {
+  reply *x = context;
+  if (x->stopped_by_string)
+    return;
+  if (!x->stop_count) {
+    deliver_content(x, text, len);
+    return;
+  }
+  qc_buf_put(&x->pending, text, len);
+  for (uint32_t i = 0; i < x->stop_count; ++i) {
+    char *hit = x->pending.len ? strstr(x->pending.data, x->stops[i]) : NULL;
+    if (hit) {
+      deliver_content(x, x->pending.data, (size_t)(hit - x->pending.data));
+      x->pending.len = 0;
+      x->stopped_by_string = 1;
+      return;
+    }
+  }
+  if (x->pending.len >= x->longest_stop) {
+    size_t keep = x->longest_stop - 1, n = x->pending.len - keep;
+    while (n && ((unsigned char)x->pending.data[n] & 0xC0) == 0x80)
+      --n; // whole characters only
+    deliver_content(x, x->pending.data, n);
+    memmove(x->pending.data, x->pending.data + n, x->pending.len - n + 1);
+    x->pending.len -= n;
+  }
+}
+
+static void out_call(void *context, const char *name, const char *arguments) {
+  reply *x = context;
+  char id[40];
+  snprintf(id, sizeof id, "call_%08x%08x%08x", arc4random(), arc4random(),
+           arc4random());
+  json_t *call = json_pack("{s:i,s:s,s:s,s:{s:s,s:s}}", "index",
+                           (int)x->call_count, "id", id, "type", "function",
+                           "function", "name", name, "arguments", arguments);
+  ++x->call_count;
+  if (x->stream) {
+    sse(x, chunk(x, json_pack("{s:[o]}", "tool_calls", call), NULL));
+  } else {
+    json_object_del(call, "index");
+    json_array_append_new(x->calls, call);
+  }
+}
+
+static int on_ids(void *context, const uint32_t *ids, uint32_t count) {
+  reply *x = context;
+  for (uint32_t i = 0; i < count && !x->ended; ++i) {
+    ++x->generated;
+    int r = qc_parser_push(x->parser, ids[i]);
+    if (r)
+      x->ended = 1; // an end ID (or a parser error)
+  }
+  return x->ended || x->stopped_by_string || gone(x->c);
+}
+
+static const char *effort_name(const char *requested) {
+  if (!requested)
+    return NULL;
+  static const struct { const char *from, *to; } map[] = {
+      {"none", "off"}, {"off", "off"},       {"minimal", "low"}, {"low", "low"},
+      {"medium", "high"}, {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}};
+  for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
+    if (!strcasecmp(requested, map[i].from))
+      return map[i].to;
+  return requested; // qc_effort rejects it
+}
+
+static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached) {
+  return json_pack("{s:i,s:i,s:i,s:{s:i}}", "prompt_tokens", (int)prompt,
+                   "completion_tokens", (int)completion, "total_tokens",
+                   (int)(prompt + completion), "prompt_tokens_details",
+                   "cached_tokens", (int)cached);
+}
+
+typedef struct {
+  const config *cfg;
+  qd_engine *engine;
+  qt_tokenizer *tokenizer;
+} server;
+
+static int reopen(server *s) {
+  char error[512];
+  qd_engine_close(s->engine);
+  qd_engine_options o = {.capacity = s->cfg->capacity, .chunk = 2048, .depth = 2,
+                         .batch_verify = 1, .vocab_limit = 32768,
+                         .copy_gram = 8, .prewarm = 1, .overlap = 1};
+  s->engine = qd_engine_open(s->cfg->model, s->cfg->metallib, &o, error,
+                             sizeof error);
+  if (!s->engine)
+    say("cannot open the engine: %s", error);
+  return s->engine ? 0 : -1;
+}
+
+static void chat(server *s, connection *c, request *r) {
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(body)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  json_t *messages = json_object_get(body, "messages");
+  json_t *tools = json_object_get(body, "tools");
+  const char *choice = json_string_value(json_object_get(body, "tool_choice"));
+  if (choice && !strcmp(choice, "none"))
+    tools = NULL;
+  json_t *kwargs = json_object_get(body, "chat_template_kwargs");
+  json_t *thinking = json_object_get(kwargs, "enable_thinking");
+  if (!thinking)
+    thinking = json_object_get(body, "enable_thinking");
+  json_t *effort_v = json_object_get(kwargs, "reasoning_effort");
+  if (!effort_v)
+    effort_v = json_object_get(body, "reasoning_effort");
+  json_t *preserve = json_object_get(kwargs, "preserve_thinking");
+  json_t *n_choices = json_object_get(body, "n");
+  char error[512];
+  qc_options o = {.generation_prompt = 1,
+                  .preserve_thinking = !json_is_false(preserve)};
+  if (n_choices && json_integer_value(n_choices) > 1) {
+    respond_error(c, 400, "invalid_request_error", NULL, "n > 1 is not supported");
+    json_decref(body);
+    return;
+  }
+  if (qc_effort(json_is_boolean(thinking) ? json_is_true(thinking) : -1,
+                effort_name(json_string_value(effort_v)), &o.effort, error,
+                sizeof error)) {
+    respond_error(c, 400, "invalid_request_error", NULL, error);
+    json_decref(body);
+    return;
+  }
+  qt_ids ids = {0};
+  if (qc_render(s->tokenizer, messages, tools, &o, &ids, NULL, error, sizeof error)) {
+    respond_error(c, 400, "invalid_request_error", NULL, error);
+    qt_ids_free(&ids);
+    json_decref(body);
+    return;
+  }
+  uint32_t capacity = qd_engine_capacity(s->engine);
+  uint32_t count = (uint32_t)ids.count;
+  if (count >= capacity) {
+    snprintf(error, sizeof error,
+             "the prompt has %u tokens; this server holds %u tokens of context",
+             count, capacity);
+    respond_error(c, 400, "invalid_request_error", "context_length_exceeded", error);
+    qt_ids_free(&ids);
+    json_decref(body);
+    return;
+  }
+  uint32_t room = capacity - count + 1;
+  json_t *limit = json_object_get(body, "max_completion_tokens");
+  if (!json_is_integer(limit))
+    limit = json_object_get(body, "max_tokens");
+  uint32_t max_tokens = room;
+  if (json_is_integer(limit) && json_integer_value(limit) > 0 &&
+      (uint64_t)json_integer_value(limit) < room)
+    max_tokens = (uint32_t)json_integer_value(limit);
+  reply x = {.c = c, .stream = json_is_true(json_object_get(body, "stream")),
+             .created = (long)time(NULL), .calls = json_array()};
+  char id[48];
+  snprintf(id, sizeof id, "chatcmpl-%08x%08x", arc4random(), arc4random());
+  x.id = id;
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  x.model = requested ? requested : s->cfg->name;
+  json_t *stop = json_object_get(body, "stop");
+  if (json_is_string(stop))
+    x.stops[x.stop_count++] = strdup(json_string_value(stop));
+  size_t i;
+  json_t *v;
+  json_array_foreach(json_is_array(stop) ? stop : NULL, i, v) if (
+      json_is_string(v) && json_string_length(v) && x.stop_count < MAX_STOPS)
+      x.stops[x.stop_count++] = strdup(json_string_value(v));
+  for (uint32_t k = 0; k < x.stop_count; ++k)
+    if (strlen(x.stops[k]) > x.longest_stop)
+      x.longest_stop = strlen(x.stops[k]);
+  x.parser = qc_parser_new(s->tokenizer, tools, o.effort != QC_EFFORT_OFF,
+                           (qc_sink){out_reasoning, out_content, out_call, &x});
+  if (x.stream) {
+    const char *head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                       "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+                       "Connection: close\r\n\r\n";
+    send_all(c, head, strlen(head));
+    sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
+  }
+  static const uint32_t stops[] = {IM_END, END_OF_TEXT};
+  qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
+                         .stops = stops, .stop_count = 2, .emit = on_ids,
+                         .context = &x, .reuse = s->cfg->reuse};
+  qd_engine_result result;
+  double start = now();
+  int status = qd_engine_stream(s->engine, &q, &result);
+  double wall = now() - start;
+  if (!status) {
+    qc_parser_finish(x.parser);
+    if (x.pending.len && !x.stopped_by_string)
+      deliver_content(&x, x.pending.data, x.pending.len);
+  }
+  const char *finish = x.call_count ? "tool_calls"
+                       : (x.ended || x.stopped_by_string) ? "stop"
+                                                          : "length";
+  uint32_t completion = result.generated;
+  if (status) {
+    say("request failed: %s", qd_engine_error(s->engine));
+    if (x.stream)
+      sse(&x, json_pack("{s:{s:s,s:s}}", "error", "message", qd_engine_error(s->engine),
+                        "type", "server_error"));
+    else
+      respond_error(c, 500, "server_error", NULL, qd_engine_error(s->engine));
+    reopen(s);
+  } else if (x.stream) {
+    sse(&x, chunk(&x, json_object(), finish));
+    json_t *options = json_object_get(body, "stream_options");
+    if (json_is_true(json_object_get(options, "include_usage")))
+      sse(&x, json_pack("{s:s,s:s,s:I,s:s,s:[],s:o}", "id", x.id, "object",
+                        "chat.completion.chunk", "created", (json_int_t)x.created,
+                        "model", x.model, "choices", "usage",
+                        usage(count, completion, result.reused)));
+    send_all(c, "data: [DONE]\n\n", 14);
+  } else {
+    json_t *message = json_pack("{s:s}", "role", "assistant");
+    json_object_set_new(message, "content",
+                        x.content.len ? json_stringn(x.content.data, x.content.len)
+                                      : json_null());
+    if (x.reasoning.len)
+      json_object_set_new(message, "reasoning_content",
+                          json_stringn(x.reasoning.data, x.reasoning.len));
+    if (x.call_count)
+      json_object_set(message, "tool_calls", x.calls);
+    respond_json(c, 200,
+                 json_pack("{s:s,s:s,s:I,s:s,s:[{s:i,s:o,s:s}],s:o}", "id", x.id,
+                           "object", "chat.completion", "created",
+                           (json_int_t)x.created, "model", x.model, "choices",
+                           "index", 0, "message", message, "finish_reason", finish,
+                           "usage", usage(count, completion, result.reused)));
+  }
+  if (!status) {
+    static const char *const sources[] = {"none", "snapshot", "live", "exact"};
+    double tps = result.decode_wall_s > 0 ? completion / result.decode_wall_s : 0;
+    say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
+        "%s%s, %.2f s",
+        count, result.reused, sources[result.reuse_source % 4],
+        result.first_id_s, completion, tps, finish,
+        c->broken ? " (client left)" : "", wall);
+  }
+  qc_parser_free(x.parser);
+  qc_buf_free(&x.reasoning);
+  qc_buf_free(&x.content);
+  qc_buf_free(&x.pending);
+  json_decref(x.calls);
+  for (uint32_t k = 0; k < x.stop_count; ++k)
+    free(x.stops[k]);
+  qt_ids_free(&ids);
+  json_decref(body);
+}
+
+static void handle(server *s, int fd) {
+  connection c = {fd, 0};
+  request r;
+  int status = read_request(&c, &r);
+  if (status) {
+    if (status > 0)
+      respond_error(&c, status, "invalid_request_error", NULL, status_text(status));
+    request_free(&r);
+    return;
+  }
+  char *query = strchr(r.path, '?');
+  if (query)
+    *query = 0;
+  const char *path = r.path;
+  if (!strncmp(path, "/v1/", 4))
+    path += 3;
+  if (!strcmp(r.method, "OPTIONS")) {
+    const char *h = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
+                    "Access-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: "
+                    "GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+    send_all(&c, h, strlen(h));
+  } else if (!strcmp(path, "/health")) {
+    respond_json(&c, 200, json_pack("{s:s}", "status", "ok"));
+  } else if (s->cfg->key && (!r.authorization || strncmp(r.authorization, "Bearer ", 7) ||
+                             strcmp(r.authorization + 7, s->cfg->key))) {
+    respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
+                  "missing or wrong API key");
+  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
+    respond_json(&c, 200,
+                 json_pack("{s:s,s:[{s:s,s:s,s:i,s:s,s:i}]}", "object", "list",
+                           "data", "id", s->cfg->name, "object", "model",
+                           "created", 0, "owned_by", "quench", "context_length",
+                           (int)s->cfg->capacity));
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
+    chat(s, &c, &r);
+  } else {
+    respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
+  }
+  request_free(&r);
+}
+
+static char *read_key(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return NULL;
+  char line[512] = {0};
+  if (!fgets(line, sizeof line, f))
+    line[0] = 0;
+  fclose(f);
+  line[strcspn(line, "\r\n")] = 0;
+  return line[0] ? strdup(line) : NULL;
+}
+
+static int usage_exit(const char *message) {
+  fprintf(stderr,
+          "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
+          "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
+          "[--capacity N] [--no-reuse] [--metallib PATH]\n",
+          message);
+  return 2;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2)
+    return usage_exit("missing model directory");
+  config cfg = {.model = argv[1], .capacity = 65536, .reuse = 1};
+  const char *host = "127.0.0.1";
+  int port = 8090;
+  char metallib[PATH_MAX];
+  snprintf(metallib, sizeof metallib, "%s", argv[0]);
+  char *slash = strrchr(metallib, '/');
+  snprintf(slash ? slash + 1 : metallib,
+           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
+           "stages.metallib");
+  cfg.metallib = metallib;
+  const char *base = strrchr(cfg.model, '/');
+  char name[256];
+  snprintf(name, sizeof name, "%s", base && base[1] ? base + 1 : cfg.model);
+  if (!name[0] && base) // a trailing slash
+    snprintf(name, sizeof name, "quench");
+  cfg.name = name;
+  for (int i = 2; i < argc; ++i) {
+    const char *a = argv[i];
+    const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--no-reuse")) {
+      cfg.reuse = 0;
+      continue;
+    }
+    if (!value)
+      return usage_exit("missing value");
+    ++i;
+    if (!strcmp(a, "--host"))
+      host = value;
+    else if (!strcmp(a, "--port"))
+      port = atoi(value);
+    else if (!strcmp(a, "--model-name"))
+      cfg.name = value;
+    else if (!strcmp(a, "--api-key"))
+      cfg.key = value;
+    else if (!strcmp(a, "--api-key-file")) {
+      if (!(cfg.key = read_key(value)))
+        return usage_exit("cannot read the API key file");
+    } else if (!strcmp(a, "--capacity"))
+      cfg.capacity = (uint32_t)strtoul(value, NULL, 10);
+    else if (!strcmp(a, "--metallib"))
+      cfg.metallib = value;
+    else
+      return usage_exit("unknown option");
+  }
+  if (cfg.capacity < 64 || cfg.capacity > QD_ENGINE_MAX_CAPACITY)
+    return usage_exit("capacity outside 64-65,536");
+  signal(SIGPIPE, SIG_IGN);
+  char error[512];
+  server s = {.cfg = &cfg};
+  double t0 = now();
+  if (!(s.tokenizer = qt_open(cfg.model, error, sizeof error))) {
+    fprintf(stderr, "%s\n", error);
+    return 1;
+  }
+  if (reopen(&s))
+    return 1;
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  int one = 1;
+  setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+  if (inet_pton(AF_INET, host, &address.sin_addr) != 1 ||
+      bind(listener, (struct sockaddr *)&address, sizeof address) ||
+      listen(listener, 64)) {
+    fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
+    return 1;
+  }
+  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s) after %.1f s",
+      cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off", now() - t0);
+  for (;;) {
+    int fd = accept(listener, NULL, NULL);
+    if (fd < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    // A client that stops reading for this long counts as gone.
+    struct timeval wait = {.tv_sec = 30};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+    handle(&s, fd);
+    close(fd);
+  }
+  qd_engine_close(s.engine);
+  qt_free(s.tokenizer);
+  return 0;
+}

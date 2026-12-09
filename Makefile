@@ -6,7 +6,7 @@ JSON_CFLAGS = $(shell pkg-config --cflags jansson)
 JSON_LIBS = $(shell pkg-config --libs jansson)
 
 .PHONY: all test
-all: build/quench build/quench-generate
+all: build/quench build/quench-generate build/quench-server
 
 build/quench: src/inspect.c src/checkpoint.c src/checkpoint.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) src/inspect.c src/checkpoint.c $(LDFLAGS) $(JSON_LIBS) -o $@
@@ -16,6 +16,29 @@ build/stdbit_test: tests/stdbit_test.c include/stdbit.h | build
 
 build:
 	mkdir -p $@
+
+build/tokenizer_cli: tests/tokenizer_cli.c src/tokenizer.c src/tokenizer.h src/unicode_tables.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) tests/tokenizer_cli.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
+
+build/chat_cli: tests/chat_cli.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) tests/chat_cli.c src/chat.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
+
+# The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
+.PHONY: tokenizer-test
+tokenizer-test: build/tokenizer_cli
+	$(PYTHON) tests/tokenizer_test.py $(MODEL) build/tokenizer_cli
+
+# Streamed requests with prefix reuse against a fresh engine (GPU).
+.PHONY: reuse-test
+reuse-test: build/stream_cli build/stages.metallib
+	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib
+	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib 256 6000
+	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 14000
+
+# The C chat rendering and tool-call reading against the checkpoint's Python.
+.PHONY: chat-test
+chat-test: build/chat_cli
+	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
 test: build/quench build/stdbit_test
 	build/stdbit_test
@@ -46,6 +69,13 @@ build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c $(JSON_LIBS) -o $@
 
 ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c
+
+build/stream_cli: $(ENGINE_SOURCES) tests/stream_cli.c src/checkpoint.h src/decode_graph.h src/engine.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/stream_cli.c $(JSON_LIBS) -o $@
+
+# The OpenAI-compatible chat server.
+build/quench-server: $(ENGINE_SOURCES) src/server_main.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/checkpoint.h src/decode_graph.h src/engine.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/server_main.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
 
 # One greedy request from token IDs, without Python.
 build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c src/checkpoint.h src/decode_graph.h src/engine.h | build
