@@ -20,14 +20,15 @@ Token IDs in, token IDs out, one greedy request at a time. For 32 or more IDs it
 ### `build/quench-server` ([chat server](server.md))
 
 - OpenAI-compatible chat completions with streamed reasoning and text and Qwen4 tool calls.
+- Sampling (temperature, top-p/top-k, min-p, presence penalty, seed). It is exact under MTP: each ID is drawn from the target distribution, and drafts only decide how many rows a verification covers.
+- A guard that closes reasoning stuck restating itself.
 - A C tokenizer and chat renderer that match the checkpoint's own.
 - Prefix reuse across turns.
 - Conversation parking: when another conversation takes the GPU caches, the current one is copied to RAM and restored when it returns.
-- Save points every 8,192 positions, so a rewritten history restarts partway through.
+- Save points every 8,192 positions, plus one where a prompt leaves a held conversation, so a rewritten or forked history restarts partway through.
 - Runs as the LaunchAgent `<label>` and serves the user's coding tools.
 
 **Not built:**
-- sampling (decoding is greedy);
 - concurrent requests;
 - support for other models;
 - the full 64K tool-request performance gate.
@@ -72,11 +73,12 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 | PLE reads | Rows depend on the token and the two-token history. Concurrent reads from mapped shards raised cold-prompt decode from 67.5 to 94.5 tok/s. A row LRU and prefetch gave no reliable win. |
 | Kernels | Exact hyper-connection fusions gained 0.3–2.7%. Expert-overlap, grouped-expert, vector-width and chained-draft variants gave no consistent win. Large projections run near 500 GB/s; small dependent steps hold decode near 360 GB/s. |
 | Prefill | Hyper-connection fusions and faster block selection brought 65,000 IDs to 13.7 s (0.41–0.45 s a chunk). 4,096-row chunks, 128-row expert runs and deeper prefetch were rejected. |
+| Sampling | With argmax drafts, decode at 36,000 tokens runs at 102 tok/s greedy, 87 at temperature 0.55 and 64 at 1.0 (acceptance 0.65 / 0.51 / 0.22). Hence the server's thinking default of 0.6. |
 | Serving | Exact scratch sizes grew without bound over a session (14 GiB by 36,000 positions); power-of-two rounding holds it at 1.1–1.3 GiB. Before parking, subagent and compaction requests displaced the main conversation and about half of a live session's requests prefilled from zero; with parking, 46 of 80 restored from RAM and 16 started from zero. |
 
 ## Next
 
-1. **Sampling.** Temperature, top-p/top-k and presence penalty, with the checkpoint's recommended defaults.
+1. **Speculative sampling with draft distributions.** Drafts are the head's argmax, so under sampling a draft is accepted only when the sampled ID matches it. At 36,000 tokens acceptance falls from 0.65 greedy to 0.51 at temperature 0.55 and 0.22 at 1.0. Sampling drafts on the GPU (for example with Gumbel noise) and accepting with min(1, p/q) would recover much of that.
 2. **Long-context decode.** Agent sessions run at 25,000–50,000 tokens, where decode is about 80–100 tok/s against 190+ on short prompts. Faster sparse attention would help them most.
 3. **Decode dependency chain.** Merge the router, selection and expert GLU, and the DeltaNet input chain.
 4. **Idle wake-up.** The first request after a pause pays 0.2–0.5 s extra prefill. Keeping residency and the GPU warm is untested.

@@ -1,6 +1,8 @@
 // Test driver for qd_engine_stream. Each stdin line is a JSON command:
 //   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N}}
 //   {"ids": [...], "max_tokens": N, "reuse": bool, "splits": [...],
+//    "sampling": {"temperature": T, "top_p": P, "top_k": K, "min_p": M,
+//                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"close": true}
 // and prints one JSON result line per request.
@@ -16,7 +18,7 @@ typedef struct {
   uint32_t stop_after;
 } sink;
 
-static int emit(void *context, const uint32_t *ids, uint32_t count) {
+static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
   for (uint32_t i = 0; i < count; ++i)
     json_array_append_new(s->out, json_integer(ids[i]));
@@ -76,11 +78,21 @@ int main(void) {
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .reuse = json_is_true(json_object_get(c, "reuse")),
           .splits = split, .split_count = splits};
+      json_t *sj = json_object_get(c, "sampling");
+      qd_engine_sampling sampling = {
+          .temperature = (float)json_number_value(json_object_get(sj, "temperature")),
+          .top_p = (float)json_number_value(json_object_get(sj, "top_p")),
+          .top_k = (uint32_t)json_integer_value(json_object_get(sj, "top_k")),
+          .min_p = (float)json_number_value(json_object_get(sj, "min_p")),
+          .presence = (float)json_number_value(json_object_get(sj, "presence")),
+          .seed = (uint64_t)json_integer_value(json_object_get(sj, "seed"))};
+      if (sj)
+        q.sampling = &sampling;
       qd_engine_result r;
       int status = e ? qd_engine_stream(e, &q, &r) : -1;
       json_t *result = status
           ? json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine")
-          : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i}", "out", s.out,
+          : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i,s:i}", "out", s.out,
                       "reused", (int)r.reused, "source", (int)r.reuse_source,
                       "generated", (int)r.generated, "first_id_s", r.first_id_s,
                       "decode_s", r.decode_wall_s, "reset_s", r.reset_s,
@@ -88,7 +100,8 @@ int main(void) {
                       "scratch", (json_int_t)r.scratch_bytes,
                       "parked", (int)r.parked,
                       "parked_bytes", (json_int_t)r.parked_bytes,
-                      "park_s", r.park_s, "shared", (int)r.shared);
+                      "park_s", r.park_s, "shared", (int)r.shared,
+                      "fork", (int)r.fork);
       if (status)
         json_decref(s.out);
       char *text = json_dumps(result, JSON_COMPACT);

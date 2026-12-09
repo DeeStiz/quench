@@ -37,6 +37,16 @@ reuse-test: build/stream_cli build/stages.metallib
 
 # Switching conversations restores parked state exactly (GPU).
 .PHONY: park-test
+.PHONY: sampling-test loop-test
+sampling-test: build/stream_cli build/stages.metallib
+	$(PYTHON) tests/sampling_test.py $(MODEL) build/stream_cli build/stages.metallib
+
+build/loop_test: tests/loop_test.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror $(JSON_CFLAGS) tests/loop_test.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
+
+loop-test: build/loop_test
+	build/loop_test
+
 park-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 256

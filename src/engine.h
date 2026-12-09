@@ -1,4 +1,5 @@
-// A greedy Qwen4 request from token IDs to token IDs, in C (src/engine.c).
+// A Qwen4 request from token IDs to token IDs, in C (src/engine.c): greedy,
+// or sampled when streamed with qd_engine_request.sampling.
 // The engine binds the checkpoint, owns the decode state and runs the native
 // prefill, decode and MTP loops; tools/native_generate.py's C paths, without
 // Python.
@@ -73,6 +74,8 @@ typedef struct {
   double park_s;
   uint32_t shared; // prompt IDs shared with the resident or a parked
                    // conversation (with parking), reusable or not
+  uint32_t fork;   // a save point taken where the prompt leaves a held
+                   // conversation (0 for none)
 } qd_engine_result;
 
 enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
@@ -102,16 +105,26 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 // and the attention and draft-head caches up to its length) to host memory;
 // a later request that continues a parked conversation copies it back
 // instead of prefilling it again (QD_REUSE_PARKED).
+//
+// sampling (NULL or temperature 0 for greedy) draws each output ID; see
+// qd_sampling in decode_graph.h. emit may replace the last ID of the IDs it
+// receives, and generation continues from the replacement.
+typedef struct {
+  float temperature, top_p, min_p, presence;
+  uint32_t top_k;
+  uint64_t seed;
+} qd_engine_sampling;
 typedef struct {
   const uint32_t *ids;
   uint32_t count, max_tokens;
   const uint32_t *stops;
   uint32_t stop_count;
-  int (*emit)(void *context, const uint32_t *ids, uint32_t count);
+  int (*emit)(void *context, uint32_t *ids, uint32_t count);
   void *context;
   int reuse;
   const uint32_t *splits;
   uint32_t split_count;
+  const qd_engine_sampling *sampling;
 } qd_engine_request;
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
                      qd_engine_result *r);

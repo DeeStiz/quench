@@ -63,5 +63,26 @@ int qc_parser_push(qc_parser *p, uint32_t id);
 uint32_t qc_parser_finish(qc_parser *p);
 // 1 while the parser is inside an unfinished tool call.
 int qc_parser_in_call(const qc_parser *p);
+// 1 while the parser reads reasoning (before </think>).
+int qc_parser_in_reasoning(const qc_parser *p);
+
+// A reasoning loop: of the last QC_LOOP_WINDOW sentences of two or more
+// words (letters and digits only, lowercased), at least QC_LOOP_REPEATS repeat a
+// sentence seen earlier in the same reasoning. Ordinary reasoning, including
+// reasoning over code and tool output, stays well below; a model stuck
+// restating the same few lines does not.
+enum { QC_LOOP_WINDOW = 40, QC_LOOP_REPEATS = 36, QC_LOOP_SET = 8192 };
+typedef struct {
+  char sentence[512];
+  size_t len;
+  char last;
+  uint64_t set[QC_LOOP_SET];
+  uint32_t set_count;
+  uint8_t ring[QC_LOOP_WINDOW];
+  uint32_t sentences, repeats;
+  int looping;
+} qc_loop;
+// Feed reasoning text; returns 1 once a loop is found.
+int qc_loop_feed(qc_loop *l, const char *text, size_t len);
 
 #endif

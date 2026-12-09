@@ -33,9 +33,12 @@ class Engine:
         self.p.stdin.flush()
         return json.loads(self.p.stdout.readline())
 
-    def run(self, ids, n, reuse, splits=(), stop_after=0):
-        r = self.send({"ids": ids, "max_tokens": n, "reuse": reuse, "splits": list(splits),
-                       "stops": [IM_END, EOS], "stop_after": stop_after})
+    def run(self, ids, n, reuse, splits=(), stop_after=0, sampling=None):
+        command = {"ids": ids, "max_tokens": n, "reuse": reuse, "splits": list(splits),
+                   "stops": [IM_END, EOS], "stop_after": stop_after}
+        if sampling:
+            command["sampling"] = sampling
+        r = self.send(command)
         assert "error" not in r, r
         return r
 

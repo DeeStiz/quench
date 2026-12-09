@@ -9,6 +9,7 @@
 #include "decode_graph.h"
 
 #include <dispatch/dispatch.h>
+#include <math.h>
 #include <stdlib.h>
 #include <time.h>
 #include <stdio.h>
@@ -127,8 +128,15 @@ struct qd_decoder {
   uint16_t copy_fold[MAX_COPY + 1][8192]; // a copy block's head fold rows
   // Streaming: emit receives each block's new IDs; a stop ID ends the run
   // and is never fed to the trunk.
-  int (*emit)(void *, const uint32_t *, uint32_t);
+  int (*emit)(void *, uint32_t *, uint32_t);
   void *emit_context;
+  // Sampling (qd_decoder_sampling): the verification logits and the IDs
+  // output so far for the presence penalty.
+  int sampling;
+  qd_sampling sample;
+  uint32_t scores, batch_scores[QD_VERIFY_ROWS + 1];
+  uint8_t *seen; // VOCAB bits
+  struct candidate { float logit; uint32_t id; } *candidates;
   uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;
   // A residual row to fold into the head with the next prefill's first ID.
   int carry;
@@ -189,6 +197,8 @@ void qd_decoder_free(qd_decoder *d) {
   free(d->piece_sizes);
   free(d->copy.ids);
   free(d->copy.latest);
+  free(d->seen);
+  free(d->candidates);
   if (d->group)
     dispatch_release(d->group);
   free(d);
@@ -1331,18 +1341,147 @@ static int is_stop(const qd_decoder *d, uint32_t id) {
   return 0;
 }
 
-// Pass new IDs on; 1 when the run should end (a stop ID or the receiver).
-static int emit_new(qd_decoder *d, const uint32_t *ids, uint32_t count) {
-  int stop = 0;
-  for (uint32_t i = 0; i < count; ++i)
+// Pass new IDs on (the receiver may replace the last); 1 when the run should
+// end (a stop ID or the receiver).
+static int emit_new(qd_decoder *d, uint32_t *ids, uint32_t count) {
+  int stop = d->emit && d->emit(d->emit_context, ids, count);
+  for (uint32_t i = 0; i < count; ++i) {
     stop |= is_stop(d, ids[i]);
-  if (d->emit && d->emit(d->emit_context, ids, count))
-    stop = 1;
+    if (d->seen && ids[i] < VOCAB)
+      d->seen[ids[i] >> 3] |= (uint8_t)(1u << (ids[i] & 7));
+  }
   return stop;
 }
 
+// ---- Sampling ---------------------------------------------------------------
+
+enum { CANDIDATES = 8192 };
+
+void qd_decoder_seen(qd_decoder *d, uint32_t id) {
+  if (d->seen && id < VOCAB)
+    d->seen[id >> 3] |= (uint8_t)(1u << (id & 7));
+}
+
+int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
+  d->sampling = s && s->temperature > 0;
+  if (!d->sampling)
+    return 0;
+  if (!d->batch)
+    return fail(d, "sampling needs batched verification");
+  d->sample = *s;
+  if (!d->seen && !(d->seen = malloc(VOCAB / 8 + 1)))
+    return fail(d, "out of memory");
+  if (!d->candidates && !(d->candidates = malloc(CANDIDATES * sizeof *d->candidates)))
+    return fail(d, "out of memory");
+  memset(d->seen, 0, VOCAB / 8 + 1);
+  qd_model *m = d->model;
+  if (qd_binding(m, "vocab.scores", &d->scores))
+    return fail(d, "no vocabulary scores");
+  for (uint32_t r = 3; r <= QD_VERIFY_ROWS; ++r) {
+    char name[48];
+    snprintf(name, sizeof name, "vocab.batch_scores.%u", r);
+    if (qd_binding(m, name, &d->batch_scores[r]))
+      return fail(d, "no batched vocabulary scores");
+  }
+  return 0;
+}
+
+const uint16_t *qd_decoder_prefill_logits(const qd_decoder *d) {
+  uint32_t scores;
+  if (qd_binding(d->model, "vocab.scores", &scores))
+    return NULL;
+  return stage_data(scores);
+}
+
+static inline float bf16(uint16_t v) {
+  union { uint32_t u; float f; } x = {(uint32_t)v << 16};
+  return x.f;
+}
+
+static uint64_t mix64(uint64_t z) {
+  z += 0x9E3779B97F4A7C15ull;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+// Largest logit first; ties go to the lower ID, as vocab_argmax breaks them.
+static int by_logit(const void *a, const void *b) {
+  const struct candidate *x = a, *y = b;
+  if (x->logit != y->logit)
+    return x->logit < y->logit ? 1 : -1;
+  return x->id < y->id ? -1 : x->id > y->id;
+}
+
+uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index) {
+  uint32_t best = 0;
+  float top = -INFINITY;
+  for (uint32_t i = 0; i < VOCAB; ++i) {
+    float v = bf16(logits[i]);
+    if (v > top)
+      top = v, best = i;
+  }
+  if (!d->sampling || !isfinite(top))
+    return best;
+  const qd_sampling *s = &d->sample;
+  float t = s->temperature, presence = s->presence > 0 ? s->presence : 0;
+  // IDs more than margin/t below the best are below e^-margin of it: none
+  // of them can matter. Narrow the margin if too many are left.
+  uint32_t n = 0;
+  for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
+    float floor = top - presence - margin * t;
+    n = 0;
+    for (uint32_t i = 0; i < VOCAB && n <= CANDIDATES; ++i) {
+      float v = bf16(logits[i]);
+      if (v >= floor) {
+        if (n == CANDIDATES) {
+          ++n;
+          break;
+        }
+        d->candidates[n++] = (struct candidate){v, i};
+      }
+    }
+    if (n <= CANDIDATES)
+      break;
+  }
+  if (n > CANDIDATES)
+    n = CANDIDATES;
+  struct candidate *c = d->candidates;
+  if (presence > 0)
+    for (uint32_t i = 0; i < n; ++i)
+      if (d->seen[c[i].id >> 3] & (1u << (c[i].id & 7)))
+        c[i].logit -= presence;
+  qsort(c, n, sizeof *c, by_logit);
+  if (s->top_k && n > s->top_k)
+    n = s->top_k;
+  double total = 0, weights[CANDIDATES];
+  for (uint32_t i = 0; i < n; ++i)
+    total += weights[i] = exp((double)(c[i].logit - c[0].logit) / t);
+  if (s->top_p > 0 && s->top_p < 1) {
+    double run = 0;
+    for (uint32_t i = 0; i < n; ++i)
+      if ((run += weights[i]) >= s->top_p * total) {
+        n = i + 1, total = run;
+        break;
+      }
+  }
+  if (s->min_p > 0) {
+    uint32_t k = 1;
+    while (k < n && weights[k] >= s->min_p * weights[0])
+      ++k;
+    for (uint32_t i = k; i < n; ++i)
+      total -= weights[i];
+    n = k;
+  }
+  double u = (double)(mix64(s->seed ^ mix64(index)) >> 11) * 0x1.0p-53 * total;
+  for (uint32_t i = 0; i < n; ++i)
+    if ((u -= weights[i]) < 0)
+      return c[i].id;
+  return c[n - 1].id;
+}
+
 int qd_decoder_stream(qd_decoder *d,
-                      int (*emit)(void *, const uint32_t *, uint32_t),
+                      int (*emit)(void *, uint32_t *, uint32_t),
                       void *context, const uint32_t *stops, uint32_t count) {
   if (count > QD_STOP_IDS)
     return fail(d, "too many stop IDs");
@@ -1381,15 +1520,19 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   d->generated = 0;
   if (max_tokens) {
     tokens[n++] = first;
-    if (c->gram)
-      copy_add(c, first);
     stopped = emit_new(d, tokens, 1);
+    if (c->gram)
+      copy_add(c, tokens[0]);
   }
   while (!stopped && n < max_tokens) {
     uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_COPY], count;
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
+    // Sampling reads every row's logits; a two-row verification keeps only
+    // the second's, so verify one row instead.
+    if (d->sampling && count == 1)
+      count = 0;
     // Drafts copied from the context replace the head's when the last IDs
     // repeat; they are verified like the head's, in one batch.
     uint32_t copied = 0;
@@ -1449,6 +1592,22 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       const uint16_t *rows_out = stage_data(d->residual[d->bank]);
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
       ++calls;
+      if (d->sampling) {
+        // Draw each row's ID from its logits, keeping drafts while they
+        // match the draw (exact for drafts that are fixed IDs).
+        for (uint32_t r = 0; r <= count; ++r) {
+          const uint16_t *logits =
+              count + 1 >= 3 ? (const uint16_t *)stage_data(d->batch_scores[count + 1]) +
+                                   (size_t)r * VOCAB
+                             : stage_data(d->scores);
+          if (!logits)
+            return fail(d, "unmapped vocabulary scores");
+          verified[r] = qd_decoder_draw(d, logits, n + r);
+          if (r == count || verified[r] != guesses[r] || is_stop(d, guesses[r]))
+            break;
+          qd_decoder_seen(d, guesses[r]);
+        }
+      }
       while (keep < count && verified[keep] == guesses[keep] &&
              !is_stop(d, guesses[keep]))
         ++keep;
@@ -1497,11 +1656,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     for (uint32_t i = 0; i < keep; ++i)
       tokens[n++] = guesses[i];
     tokens[n++] = verified[rows - 1];
+    memcpy(hidden, verified_hidden[rows - 1], 8192 * 2);
+    stopped = emit_new(d, tokens + n - rows, rows);
     if (c->gram)
       for (uint32_t i = n - rows; i < n; ++i)
         copy_add(c, tokens[i]);
-    memcpy(hidden, verified_hidden[rows - 1], 8192 * 2);
-    stopped = emit_new(d, tokens + n - rows, rows);
   }
   d->generated = n;
   // Leave the trunk and head where speculative_greedy leaves them.

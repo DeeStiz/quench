@@ -221,10 +221,31 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
 // always the run's last ID and is never fed to the trunk. Afterwards the
 // trunk holds every ID but the last (qd_decoder_generated of them were
 // produced), and the head has folded all pairs before the last fed row.
+// emit may replace the block's last ID (the one not yet fed to the trunk);
+// the run continues from the replacement.
 enum { QD_STOP_IDS = 8 };
 int qd_decoder_stream(qd_decoder *d,
-                      int (*emit)(void *, const uint32_t *, uint32_t),
+                      int (*emit)(void *, uint32_t *, uint32_t),
                       void *context, const uint32_t *stops, uint32_t count);
+
+// Sampling for qd_decoder_speculate (batched verification). temperature 0
+// (or NULL settings) is greedy. Each output ID is drawn from the target's
+// distribution at its row with a random number fixed by seed and the ID's
+// index in the output, so the drafts only decide how many rows one
+// verification covers, never which IDs come out. top_k 0 and top_p 1 keep
+// everything; presence is subtracted from the logits of IDs already output.
+typedef struct {
+  float temperature, top_p, min_p, presence;
+  uint32_t top_k;
+  uint64_t seed;
+} qd_sampling;
+int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s);
+// Draw output ID index from 248,320 BF16 logits (greedy without sampling).
+uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index);
+// The last row's logits after qd_decoder_prefill (248,320 BF16 values).
+const uint16_t *qd_decoder_prefill_logits(const qd_decoder *d);
+// Mark an ID as output (for the presence penalty), e.g. the first ID.
+void qd_decoder_seen(qd_decoder *d, uint32_t id);
 uint32_t qd_decoder_generated(const qd_decoder *d);
 // The trunk residual of the last fed row after qd_decoder_speculate (8192
 // BF16 values), valid until the next run.
