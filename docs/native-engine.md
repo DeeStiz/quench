@@ -161,6 +161,20 @@ All 24 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 On December 8, 2026, the Python runner spent about 15–20 ms building each 8-row chunk's graph of about 1,700 ops, plus about 38 ms in the submission, 35 ms of it on the GPU. The first chunk's submission took about 320 ms because Metal pipelines are compiled on first use. Of the 0.55 s to the first ID on the 32-ID coding prompt, about 290 ms was pipeline compilation and about 80 ms graph building in Python.
 
+## Large chunks (Python reference)
+
+The C prefill graph takes at most 8 rows. `tests/large_chunk_reference.py` runs the Python runner with chunks of up to 2,048 rows as the reference for porting larger chunks to C. Above 8 rows, `Stage` uses the staged Q4, Q6 and Q8 projections (`affine_staged_q*`, the Q4 GLU and the 128-row variants), the DeltaNet QKV/Z and packed projections, and the Q8 hyper-connection injection. These kernels read the mapped checkpoint through byte-safe loads (`file_affine.h`), so a 2,048-row chunk binds the file's weights instead of copying them. Its first chunk allocates 0.85 GiB of new buffers. The wrapper stops a run before submission if new buffers pass `QUENCH_REFERENCE_CAP_GIB` (default 6), and `QUENCH_REFERENCE_DRY_RUN=1` stops after encoding the first chunk. PLE takes the staged Q8 projection above 8 rows, and `ple_save_conv` writes only the last nine rows of a chunk to its ring. `tests/byte_weight_test.py` checks the kernels on weights at odd byte offsets.
+
+On December 8, 2026, `check_accuracy.py` judged 2,048-row chunks against pinned oMLX at 2,048-row chunks, each run 32 tokens fed oMLX's IDs (`--force-ids`). The noise is the largest measure over three oMLX runs with other chunk sizes:
+
+| Prompt | Chunks | Native max / mean KL | Noise max / mean KL | Native largest layer error (noise) | Different greedy picks |
+| --- | --- | --- | --- | --- | --- |
+| Repeated passage, 2,052 IDs | 2,048 + 4 | 3.3e-4 / 2.0e-5 | 1.1e-3 / 6.1e-5 | 0.62 (1.2) | 0 |
+| Document, 4,100 IDs | 2,048 + 2,048 + 4 | 0.032 / 0.010 | 0.095 / 0.022 | 0.40 (0.42) | 6, all near-ties |
+| C source, 3,000 IDs | 2,048 + 952 | 0.069 / 2.4e-3 | 0.12 / 3.9e-3 | 0.84 (0.96) | 1, a near-tie |
+
+All three pass. Every greedy disagreement fell where oMLX's top two logits were at most 0.5 apart, and oMLX with other chunk sizes disagrees with itself on near-ties as often. These runs were base-only: priming the MTP draft head from a long chunk has not been checked.
+
 ## Past 1,024 keys
 
 From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` uses there before sparse selection: `attention_masked_partition` over 64 partitions at exactly 1,024 keys and 128 after, then `attention_masked_gate`. Prefill chunks of 5 to 8 rows keep `attention_short_split`. From 2,052 keys (more than 512 index blocks) attention is sparse, as in `Stage.attention`:

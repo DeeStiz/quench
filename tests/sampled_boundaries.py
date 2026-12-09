@@ -6,7 +6,7 @@ A 2,048-row chunk traces 40 layers x 2,048 rows x 4 streams x 8,192 BF16
 values, about 5.4 GB per step. This wrapper keeps every 31st row and the last
 16 rows of each layer and the mixer, so a pinned oMLX reference
 (tools/forward_reference.py) and the native runner (tools/native_generate.py
-or tests/large_chunk_reference.py) can be compared with tools/check_forward.py
+or tests/large_chunk_reference.py) can be compared with tools/check_accuracy.py
 in a few hundred megabytes. The stride is odd, so the sampled rows fall at
 varying positions within 64-row tiles; attention and the recurrent state carry
 any row's error into later rows. Logits and single-row steps are unchanged.

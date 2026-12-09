@@ -7,10 +7,10 @@ that limit in its own process only, and lets PLE take chunks above 8 rows
 with Stage.linear's staged projection. The large-row kernels read the mapped,
 byte-aligned checkpoint directly; a kernel that cannot still fails the
 device's check rather than copying weights. It then runs native_generate.py
-unchanged, so --python-prefill, --python-decode and
---boundaries produce the reports tools/check_forward.py compares with pinned
-oMLX (tools/forward_reference.py). It exists to check the large-chunk C graph;
-the request path itself stays at 8 rows.
+unchanged, so --python-prefill, --python-decode, --force-ids and
+--boundaries produce the reports tools/check_accuracy.py judges against pinned
+oMLX (tools/forward_reference.py). It is the reference for porting large
+chunks to the C graph; the request path itself stays at 8 rows.
 
 Scratch is capped: once the first chunk starts encoding, new Metal buffers
 may total at most QUENCH_REFERENCE_CAP_GIB (default 6) GiB, or the run stops
