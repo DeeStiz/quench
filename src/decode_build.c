@@ -126,7 +126,9 @@ struct qd_model {
   int max_class; // the GPU architecture name ends in "s" (Max class)
   int verify_rows; // NativeTarget.verify: per-row projections for 2-4 rows
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
-  uint32_t large_rows; // prefill rows allowed above 8 while that port is tested
+  uint32_t max_rows; // largest prefill chunk (qd_model_max_rows), 8 by default
+  // Scratch buffers created so far, and the most allowed (0: no limit).
+  uint64_t scratch_bytes, scratch_limit;
   int capture;     // keep each verified row's recurrent and PLE state
   qd_op *ops;
   uint32_t op_count, op_max;
@@ -315,6 +317,9 @@ static int remember(qd_model *m, uint32_t handle, uint64_t size) {
   m->created[m->created_count++] = (struct created){handle, size};
   return 0;
 }
+
+// Rows padded to 32-row tiles.
+static uint32_t tile_rows(uint32_t n) { return (n + 31) / 32 * 32; }
 
 // A state or I/O role: bound by the caller, or with qd_model_own_state a
 // zero-filled buffer of size bytes created here.
@@ -514,9 +519,10 @@ int qd_prepare(qd_model *m) {
   ple *p = &m->ple;
   char base[96];
   snprintf(base, sizeof base, "language_model.model.layers.%u.ple", m->ple_layer);
-  // Up to eight rows (a prefill chunk) of 16 packed n-gram rows.
+  // The largest prefill chunk's rows of 16 packed n-gram rows.
+  uint32_t chunk = m->max_rows > 8 ? m->max_rows : 8;
   if (m->own_state && !slot(m, "ple.packed")->name)
-    role(m, 8 * 16 * 80, "ple.packed");
+    role(m, (uint64_t)chunk * 16 * 80, "ple.packed");
   p->packed = need(m, 16 * 80, "ple.packed");
   {
     const binding *packed = find(m, "ple.packed");
@@ -543,15 +549,18 @@ int qd_prepare(qd_model *m) {
                       "language_model.lm_head.%s", suffixes[j]);
   }
   m->dummy = role(m, 4, "dummy");
-  m->ids = role(m, PADDED * 4, "io.ids");
-  m->embedded = role(m, PADDED * STREAMS * 2, "io.embedded");
-  m->positions = role(m, PADDED * 4, "io.positions");
-  m->boundary = role(m, PADDED * STREAMS * 2, "io.boundary");
-  m->output = role(m, PADDED * HIDDEN * 2, "io.output");
-  m->gate = role(m, PADDED * 4 * 2, "io.gate");
-  m->mixed = role(m, PADDED * HIDDEN * 2, "io.mixed");
-  m->residual[0] = role(m, PADDED * STREAMS * 2, "io.residual.0");
-  m->residual[1] = role(m, PADDED * STREAMS * 2, "io.residual.1");
+  // Owned I/O roles hold the largest chunk in 32-row tiles; bound ones are
+  // checked against each chunk in build_trunk.
+  uint64_t io = m->own_state ? tile_rows(chunk) : PADDED;
+  m->ids = role(m, io * 4, "io.ids");
+  m->embedded = role(m, io * STREAMS * 2, "io.embedded");
+  m->positions = role(m, io * 4, "io.positions");
+  m->boundary = role(m, io * STREAMS * 2, "io.boundary");
+  m->output = role(m, io * HIDDEN * 2, "io.output");
+  m->gate = role(m, io * 4 * 2, "io.gate");
+  m->mixed = role(m, io * HIDDEN * 2, "io.mixed");
+  m->residual[0] = role(m, io * STREAMS * 2, "io.residual.0");
+  m->residual[1] = role(m, io * STREAMS * 2, "io.residual.1");
   m->scores = role(m, (uint64_t)VOCAB * 2, "vocab.scores");
   m->winners = role(m, (VOCAB + 255) / 256 * 4, "vocab.winners");
   m->token = role(m, 4, "vocab.token");
@@ -698,11 +707,20 @@ static uint32_t alloc(qd_model *m, uint64_t size) {
       p->handles = grown;
       p->capacity = capacity;
     }
+    // The memory guard: a graph that would pass the scratch limit fails to
+    // build, so nothing of it is submitted.
+    if (m->scratch_limit && m->scratch_bytes + size > m->scratch_limit) {
+      fail(m, "scratch would reach %.2f GiB, above the %.2f GiB limit",
+           (double)(m->scratch_bytes + size) / (1u << 30),
+           (double)m->scratch_limit / (1u << 30));
+      return 0;
+    }
     int handle = stage_buffer(size);
     if (handle < 0) {
       fail(m, "Metal buffer of %llu bytes", (unsigned long long)size);
       return 0;
     }
+    m->scratch_bytes += size;
     p->handles[p->count++] = (uint32_t)handle;
   }
   return p->handles[p->cursor++];
@@ -819,8 +837,6 @@ enum {
   IN_ATTENTION, // self-attention projections
   IN_MLP,       // shared expert and router
 };
-
-static uint32_t tile_rows(uint32_t n) { return (n + 31) / 32 * 32; }
 
 // Split-K sums: partial products in FP32, added by sum_partitions into y.
 static void sum_parts(qd_model *m, uint32_t partials, uint32_t y,
@@ -1494,7 +1510,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return fail(m, "invalid bank %u", bank);
   if (verify && (!rows || rows > 4 || (rows > 1 && !m->has_batch)))
     return fail(m, "unsupported verify rows %u", rows);
-  if (!verify && (!rows || rows > (rows > 8 && m->large_rows ? m->large_rows : 8)))
+  if (!verify && (!rows || rows > (m->max_rows > 8 ? m->max_rows : 8)))
     return fail(m, "unsupported prefill rows %u", rows);
   if (rows > 8) {
     // The I/O roles hold the chunk's rows padded to 32-row tiles.
@@ -1591,9 +1607,23 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   return 0;
 }
 
-void qd_model_allow_large_rows(qd_model *m, uint32_t rows) {
-  m->large_rows = rows > 8 && rows <= 2048 ? rows : 0;
+int qd_model_max_rows(qd_model *m, uint32_t rows) {
+  if (!rows || rows > QD_MAX_CHUNK)
+    return fail(m, "prefill chunks take 1 to %u rows", QD_MAX_CHUNK);
+  m->max_rows = rows;
+  m->prepared = 0;
+  return 0;
 }
+
+uint32_t qd_model_rows(const qd_model *m) {
+  return m->max_rows > 8 ? m->max_rows : 8;
+}
+
+void qd_model_scratch_limit(qd_model *m, uint64_t bytes) {
+  m->scratch_limit = bytes;
+}
+
+uint64_t qd_model_scratch_bytes(const qd_model *m) { return m->scratch_bytes; }
 
 int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
              uint32_t max, uint32_t *count) {

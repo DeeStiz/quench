@@ -40,7 +40,7 @@ int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 // stays within QD_POSITION_LIMIT, the attention cache limit of the Python
 // runner. Fused experts; dense attention below 1,024 keys, masked partitions
 // from 1,024 and selected index blocks from 2,052.
-enum { QD_POSITION_LIMIT = 65536 };
+enum { QD_POSITION_LIMIT = 65536, QD_MAX_CHUNK = 2048 };
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
@@ -51,21 +51,30 @@ qd_model *qd_model_new(uint32_t capacity, uint32_t layers, const uint8_t *kinds,
 void qd_model_free(qd_model *m);
 const char *qd_error(const qd_model *m);
 
-// NativeForward.forward for rows (1-8) prompt tokens at position: the prefill
-// graph outside verification, with grouped experts for 2-8 rows and short
-// attention for 5-8. logits appends the last row's projection and greedy
-// argmax into vocab.token. Positions stay below 1,024, and ple.packed must
-// hold rows packed n-gram rows. 8-row chunks use the
+// NativeForward.forward for rows prompt tokens at position (1-8 rows, or up
+// to qd_model_max_rows): the prefill graph outside verification, with grouped
+// experts for 2-8 rows and short attention for 5-8. logits appends the last
+// row's projection and greedy argmax into vocab.token. ple.packed must hold
+// rows packed n-gram rows. 8-row chunks use the
 // "<layer>.mlp.shared_expert.down_proj.{weight,scales,biases}@aligned"
 // bindings when they exist.
 int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t rows, int logits, qd_op *ops, uint32_t max,
                      uint32_t *count);
 
-// Test only, while chunks above 8 rows are ported from the Python runner:
-// let qd_build_prefill take up to rows (9-2,048; anything else restores the
-// 8-row limit). The I/O roles must hold the chunk padded to 32-row tiles.
-void qd_model_allow_large_rows(qd_model *m, uint32_t rows);
+// The largest prefill chunk qd_build_prefill takes: 1 to QD_MAX_CHUNK rows,
+// 8 by default (rows below 8 keep 8). Call before qd_prepare. Owned I/O roles
+// and ple.packed are sized for it; bound ones must hold each chunk's rows
+// padded to 32-row tiles and its packed n-gram rows. Above 8 rows the graph
+// follows the Python runner's large-chunk Stage paths.
+int qd_model_max_rows(qd_model *m, uint32_t rows);
+uint32_t qd_model_rows(const qd_model *m);
+
+// The memory guard: building a graph fails, before anything is submitted,
+// when its new scratch buffers would take the model's scratch past bytes
+// (0, the default: no limit). Scratch is kept for reuse and never freed.
+void qd_model_scratch_limit(qd_model *m, uint64_t bytes);
+uint64_t qd_model_scratch_bytes(const qd_model *m);
 
 // Name a buffer: a checkpoint tensor by its full name (a column slice as
 // "<name>[first:end]"), or a role such as "state.layers.0.conv.1".

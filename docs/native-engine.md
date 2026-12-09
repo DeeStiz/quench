@@ -177,7 +177,7 @@ All three pass. Every greedy disagreement fell where oMLX's top two logits were 
 
 ### The C graph above 8 rows
 
-`qd_model_allow_large_rows` lets the C builder take one prefill chunk of up to 2,048 rows. It is a test-only switch until the engine sizes its own buffers and schedules large chunks. Above 8 rows, the hyper-connections, DeltaNet, attention, MoE and PLE follow `Stage`:
+`qd_model_max_rows`, called before `qd_prepare`, sets the largest prefill chunk, up to 2,048 rows (`QD_MAX_CHUNK`). A model that owns its state sizes the I/O roles and `ple.packed` for that chunk; bound roles must hold each chunk. The decoder sizes its PLE row reads for that chunk too. It primes the draft head eight rows at a time, because the head folds at most eight rows. Above 8 rows, the hyper-connections, DeltaNet, attention, MoE and PLE follow `Stage`:
 
 - Linear projections choose kernels in the same order (`linear_large`).
 - Hyper-connections use `hc_norm`, `hc_low`, `hc_combine` and the Q8 injection.
@@ -197,7 +197,33 @@ The DeltaNet a and b gate projections are now two dispatches in both runners. Py
 
 The suites for 1 to 8 rows passed unchanged.
 
-C large-chunk speed and an end-to-end accuracy run with C large chunks have not been measured.
+#### In the engine
+
+`quench-generate --chunk` takes up to 2,048 rows, and the engine prefills in chunks of that size (`tools/prompt_chunks.py`'s schedule). Its default stays 4.
+
+The memory guard is `qd_model_scratch_limit`. Building a graph fails before anything is submitted when its new scratch buffers would take the model's scratch past the limit. Scratch is kept for reuse and never freed. The engine's limit is 6 GiB (`QD_ENGINE_SCRATCH_LIMIT`), or `--scratch-limit-gib`. The JSON reports `scratch_bytes` and each chunk's `prefill_chunk_s`. A 2,052-ID prompt in chunks of 2,048 and 4 created 0.74 GiB of scratch and peaked at a 1.42 GiB process footprint. At `--scratch-limit-gib 0.3`, the 3,000-ID prompt failed on its first chunk with "scratch would reach 0.36 GiB".
+
+`native_generate.py --c-prefill --python-decode` prefills in C and decodes in Python. With `--boundaries` it saves the logits the last chunk leaves in `vocab.scores`, so `check_accuracy.py` can compare the first position. `NativeModel(rows=...)` gives every chunk size one set of I/O buffers (`share_storage`). `tests/native_engine_reset_test.py` adds a configuration with 64-row chunks, depth 2 and batched verification.
+
+On December 8, 2026, `check_accuracy.py` judged C prefill in 2,048-row chunks, with Python decoding fed oMLX's IDs, against the same oMLX runs and noise floors as the Python reference above. All three prompts passed with the reference's figures: largest KL 3.3e-4, 0.032 and 0.069, and the same near-tie greedy disagreements. This is expected, because the C graph is bit-identical to the Python runner. On the 3,000-ID prompt, depth 2 with single-row verification produced the same 32 IDs as plain decoding.
+
+Speed was measured with `build/quench-generate` in fresh processes, plain decoding, 32 tokens. The chunk sizes 8, 512 and 2,048 alternated within each prompt, over three rounds. Thermal state was nominal at the start of each series and fair from the second round on. Swap use was unchanged (12.0 GiB in use before and after). Medians:
+
+| Prompt | Chunk | First ID | Per chunk | Scratch | Peak footprint | Decode |
+| --- | --- | --- | --- | --- | --- | --- |
+| Repeated passage, 2,052 IDs | 8 | 10.40 s | 0.04 s × 257 | 0.14 GiB | 0.62 GiB | 92.5 tok/s |
+| | 512 | 0.62 s | 0.14–0.17 s × 5 | 0.30 GiB | 0.87 GiB | 91.8 tok/s |
+| | 2,048 | 0.55 s | 0.51 s + 0.04 s | 0.74 GiB | 1.42 GiB | 90.6 tok/s |
+| C source, 3,000 IDs | 8 | 15.56 s | 0.04 s × 375 | 0.13 GiB | 0.64 GiB | 92.5 tok/s |
+| | 512 | 1.07 s | 0.16–0.17 s × 6 | 0.53 GiB | 1.12 GiB | 84.9 tok/s |
+| | 2,048 | 0.86 s | 0.52 s + 0.33 s | 1.14 GiB | 1.85 GiB | 83.8 tok/s |
+| Document, 4,100 IDs | 8 | 22.01 s | 0.04 s × 513 | 0.15 GiB | 0.69 GiB | 90.7 tok/s |
+| | 512 | 1.49 s | 0.16–0.17 s × 9 | 0.31 GiB | 0.93 GiB | 85.6 tok/s |
+| | 2,048 | 1.16 s | 0.53 s + 0.63 s + 0.04 s | 0.76 GiB | 1.48 GiB | 82.6 tok/s |
+
+2,048-row chunks reach the first ID 19 times faster than 8-row chunks, and 512-row chunks are within 0.1–0.3 s of them. A 2,048-row chunk takes about 0.5 s, or 0.25 ms per row; an 8-row chunk takes about 5 ms per row. Each chunk size gave the same IDs in all three rounds.
+
+Between chunk sizes, the IDs agree on the 2,052-ID prompt. On the other two prompts they differ at near-ties, as with oMLX at different chunk sizes; `check_accuracy.py` covers that above. Decode after the larger chunks was slower on the two longer prompts (83–86 against 91–93 tok/s). The thermal state differed between runs, and decode after prefill is not what this change targets, so this is noted, not explained. Whether to make large chunks the default is a separate decision; the default stays 4.
 
 ## Past 1,024 keys
 
@@ -279,7 +305,7 @@ make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
 ```
 
-The flags and JSON fields follow `native_generate.py` where the C paths cover them: `--chunk`, `--omlx-prefill-schedule`, `--mtp`, `--experimental-batch-verify`, `--experimental-draft-vocab`, `--no-prewarm` and `--no-overlap`. The binary reports the peak footprint from `proc_pid_rusage` and the thermal state, but it does not decode text and has no memory-pressure guard; a benchmark driver checks pressure and swap-outs around it.
+The flags and JSON fields follow `native_generate.py` where the C paths cover them: `--chunk`, `--omlx-prefill-schedule`, `--mtp`, `--experimental-batch-verify`, `--experimental-draft-vocab`, `--no-prewarm` and `--no-overlap`. The binary reports the peak footprint from `proc_pid_rusage` and the thermal state. It does not decode text. Its only memory guard is the scratch limit (`--scratch-limit-gib`, see [large chunks](#in-the-engine)), so a benchmark driver checks pressure and swap-outs around it.
 
 The PLE description matched Python's field by field: the same constants, 128 partitions in four shard files, and file pieces matched by file identity and offset. `tests/native_entry_test.py` runs the binary and `native_generate.py` as fresh processes with the same flags. Its seven configurations cover plain decoding, depth 1 to 3, both verifiers, chunks of 3, 4, 5 and 8 with and without the oMLX schedule, `--no-prewarm --no-overlap`, and the 1,015-ID prompt. On December 8, 2026 all gave identical IDs and MTP stats, and the first reproduced the coding prompt's expected IDs. On the 1,015-ID prompt at most 84 of the 256 graph variants were used (depth 3, batched, 8-row chunks), and the peak footprint was 0.99 GiB, against 0.69 GiB without MTP.
 

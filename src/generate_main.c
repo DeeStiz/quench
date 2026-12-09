@@ -3,7 +3,7 @@
 // quench-generate MODEL --ids ID... [--tokens N] [--chunk N]
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
-//   [--metallib PATH]
+//   [--scratch-limit-gib GIB] [--metallib PATH]
 //
 // Prints one JSON object whose fields follow tools/native_generate.py.
 #include "engine.h"
@@ -37,7 +37,8 @@ static int usage(const char *message) {
           "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] "
           "[--experimental-batch-verify] [--experimental-draft-vocab SIZE] "
-          "[--no-prewarm] [--no-overlap] [--metallib PATH]\n",
+          "[--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
+          "[--metallib PATH]\n",
           message);
   return 2;
 }
@@ -84,6 +85,12 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--experimental-draft-vocab") && i + 1 < argc) {
       if (number(argv[++i], &o.vocab_limit) || !o.vocab_limit)
         return usage("invalid --experimental-draft-vocab");
+    } else if (!strcmp(a, "--scratch-limit-gib") && i + 1 < argc) {
+      char *end;
+      double gib = strtod(argv[++i], &end);
+      if (*end || !(gib > 0) || gib > 1024)
+        return usage("invalid --scratch-limit-gib");
+      o.scratch_limit = (uint64_t)(gib * (1ull << 30));
     } else if (!strcmp(a, "--metallib") && i + 1 < argc) {
       snprintf(metallib, sizeof metallib, "%s", argv[++i]);
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
@@ -141,8 +148,11 @@ int main(int argc, char **argv) {
            r.prewarm_s, r.prewarm_variants);
   else
     printf("\"native_prewarm\": null, ");
-  printf("\"first_id_s\": %.6f, \"decode_wall_s\": %.6f, \"decode_gpu_s\": %.6f, ",
-         r.first_id_s, r.decode_wall_s, r.decode_gpu_s);
+  printf("\"first_id_s\": %.6f, \"prefill_chunk_s\": [", r.first_id_s);
+  for (uint32_t i = 0; i < r.chunks; ++i)
+    printf("%s%.6f", i ? ", " : "", r.chunk_seconds[i]);
+  printf("], \"scratch_bytes\": %llu, \"decode_wall_s\": %.6f, \"decode_gpu_s\": %.6f, ",
+         (unsigned long long)r.scratch_bytes, r.decode_wall_s, r.decode_gpu_s);
   if (tokens > 1)
     printf("\"decode_tokens_s\": %.4f, ", (tokens - 1) / r.decode_wall_s);
   else

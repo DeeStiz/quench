@@ -30,19 +30,27 @@ typedef struct {
   uint32_t capacity;    // positions the caches hold: prompt + tokens - 1
   uint32_t depth;       // MTP draft depth, 0 for plain decoding
   uint32_t vocab_limit; // draft vocabulary; 0 for the full vocabulary
-  uint32_t chunk;       // prefill rows per chunk, 1 to 8
+  uint32_t chunk;       // prefill rows per chunk, 1 to 2,048
   int batch_verify;     // batched verification (with depth)
   int reserve_last;     // prefill the last prompt ID alone (oMLX schedule)
   int prewarm;          // encode the replayed graphs at setup
   int overlap;          // encode batched verification during the drafts
   uint32_t variant_limit; // saved graph variants (8-256); 0 for 256. Tests
                           // lower it to exercise eviction.
+  uint64_t scratch_limit; // graph scratch bytes allowed; 0 for
+                          // QD_ENGINE_SCRATCH_LIMIT. A graph that would pass
+                          // it fails to build before anything is submitted.
 } qd_engine_options;
+
+#define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
 
 typedef struct {
   double bind_s, prewarm_s, reset_s, first_id_s, decode_wall_s, decode_gpu_s;
   uint32_t chunks, prewarm_variants, variants, overlapped, evictions;
   uint32_t mtp[4]; // proposed, accepted, target calls, verification blocks
+  uint64_t scratch_bytes;      // graph scratch created so far
+  const double *chunk_seconds; // each prefill chunk's wall time (chunks);
+                               // valid until the next request
 } qd_engine_result;
 
 typedef struct qd_engine qd_engine;

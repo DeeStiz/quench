@@ -62,16 +62,23 @@ def generate(a, device, resources):
     if (head and not diagnostics and not a.full_mtp_history
             and a.mtp <= 3 and len(a.ids) + a.tokens - 1 <= LIMIT):
         model = NativeModel(device, weights, engine, vocab, ple, head=head,
-                            batch=a.experimental_batch_verify, prefill=not a.python_prefill)
+                            batch=a.experimental_batch_verify, prefill=not a.python_prefill, rows=a.chunk)
         resources.callback(model.close)
         native_mtp = NativeDecoder(model, engine, ple)
         resources.callback(native_mtp.close)
     if not (a.python_decode or head or a.boundaries or a.profile_dispatches or a.rebuild_layers
             or a.copy_boundaries or a.unfused_experts):
-        model = NativeModel(device, weights, engine, vocab, ple, prefill=not a.python_prefill)
+        model = NativeModel(device, weights, engine, vocab, ple, prefill=not a.python_prefill, rows=a.chunk)
         resources.callback(model.close)
         native = NativeDecoder(model, engine, ple)
         resources.callback(native.close)
+    # --c-prefill: the C loop prefills, then Python decodes.
+    prefill_only = None
+    if a.c_prefill and not (native or native_mtp):
+        model = NativeModel(device, weights, engine, vocab, ple, prefill=True, rows=a.chunk)
+        resources.callback(model.close)
+        prefill_only = NativeDecoder(model, engine, ple)
+        resources.callback(prefill_only.close)
     # Encode the graphs the C loop will replay before the request starts, as a
     # server would at model load; reported separately from decode.
     prewarm = None
@@ -94,9 +101,12 @@ def generate(a, device, resources):
     request_start = perf_counter()
     # The C loop prefills every chunk when the decode or MTP loop runs in C
     # and the prompt stays in the short-context graph.
-    c_prefill = native_mtp or native
+    c_prefill = native_mtp or native or prefill_only
     if a.python_prefill or len(a.ids) > LIMIT:
         c_prefill = None
+    # Python prefills up to NativeForward.max_chunk rows; the C graph to 2,048.
+    if c_prefill is None and a.chunk > NativeForward.max_chunk:
+        raise SystemExit(f"chunks above {NativeForward.max_chunk} rows need the C prefill")
     first_step = 0
     if c_prefill is not None:
         next_id, hidden_row, seconds = c_prefill.prefill(
@@ -108,6 +118,11 @@ def generate(a, device, resources):
         residual = hidden_row.reshape(1, 8192)
         offset = len(a.ids)
         first_step = len(chunks)
+        if a.boundaries:
+            # The C graph keeps no layer residuals; its last chunk leaves the
+            # last row's logits in vocab.scores.
+            np.savez(a.boundaries / f"step-{len(chunks) - 1}.npz",
+                     logits=device.read(vocab.scores, (1, vocab.size), "uint16"))
     for step in range(first_step, count):
         # --force-ids feeds a reference's IDs; generated still records greedy picks.
         fed = a.force_ids[step - len(chunks)] if a.force_ids and step >= len(chunks) else generated[-1:]
@@ -261,6 +276,8 @@ def main():
                    help="encode native graphs on first use during decode instead of at setup (control)")
     p.add_argument("--python-prefill", action="store_true",
                    help="prefill in the Python runner instead of the native C loop (control)")
+    p.add_argument("--c-prefill", action="store_true",
+                   help="prefill in the native C loop even when Python decodes (with --python-decode)")
     p.add_argument("--no-overlap", action="store_true",
                    help="encode each batched verification after its drafts are read instead of while they run (control)")
     p.add_argument("--rebuild-layers", action="store_true", help="measure the per-token encoder control")
@@ -283,8 +300,11 @@ def main():
         p.error("full draft-head history requires --mtp")
     if a.force_ids and (not a.python_decode or a.mtp or len(a.force_ids) < a.tokens - 1):
         p.error("--force-ids needs --python-decode, no MTP and one ID per decode step")
-    if not 1 <= a.chunk <= NativeForward.max_chunk or a.tokens < 1:
+    if not 1 <= a.chunk <= 2048 or a.tokens < 1:
         p.error("invalid chunk size or output length")
+    if a.c_prefill and a.python_prefill:
+        p.error("--c-prefill and --python-prefill exclude each other")
+
     if len(a.ids) + a.tokens - 1 > NativeForward.max_capacity:
         p.error("request exceeds the 65,536-token cache capacity")
     if any(not 0 <= ident < NativeVocabulary.size for ident in a.ids):
