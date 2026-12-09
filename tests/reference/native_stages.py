@@ -115,7 +115,9 @@ def tiles(n):
 def masked_attention_partitions(rows, total):
     # Short masked vector attention on Max-class Apple GPUs rounds each
     # partial value to BF16. Match its partition count at each context length.
-    if total // 4 <= 512 or not 2 <= rows <= 4:
+    # One row takes the same plan: 128 or more partitions per head keep the GPU
+    # busier than eight splits over the 2,048 selected keys.
+    if total // 4 <= 512 or not 1 <= rows <= 4:
         return 0
     if not mx.device_info()["architecture"].endswith("s"):
         return 0

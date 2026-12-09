@@ -168,17 +168,22 @@ kernel void select_blocks(device const float *scores, device uint *selected,
                                   memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!tid) {
-      for (int j = 255; j >= 0; j--) {
-        uint k = atomic_load_explicit(hist + j, memory_order_relaxed);
-        if (rank <= k) {
-          prefix |= uint(j) << shift;
-          mask |= 255u << shift;
-          break;
-        }
-        rank -= k;
-        above += k;
-      }
+    // The bin holding the rank-th largest value: the one whose higher bins
+    // count fewer than rank values and which reaches rank with its own.
+    uint k = atomic_load_explicit(hist + tid, memory_order_relaxed);
+    uint inclusive = simd_prefix_inclusive_sum(k), total = simd_sum(k);
+    if (!lane)
+      sums[simd] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint higher = total - inclusive, want = rank;
+    for (uint j = simd + 1; j < 8; j++)
+      higher += sums[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (higher < want && want <= higher + k) {
+      prefix |= tid << shift;
+      mask |= 255u << shift;
+      rank = want - higher;
+      above += higher;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

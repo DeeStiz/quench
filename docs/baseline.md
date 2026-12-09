@@ -72,6 +72,34 @@ Every run of a prompt and mode emitted the same IDs on both builds. One round st
 
 Where the two engines' outputs agree, Quench's draft head is accepted as often as oMLX's: 62 of 64 depth-1 drafts on code3000 in both, and 21–27 at depth 1 over the first 56 tokens of doc2100 and doc4100. Document text is simply harder to predict. oMLX drafts a second token only in some cycles (17 of 30 on doc4100); a depth controller for Quench, choosing one to three drafts from the measured acceptance and fixed block-cost ratios, matched fixed depth 2 (122–162 against 122–161 tok/s) and only rescued depth 3 (105 → 125 on doc4100). A depth-2 block costs about 10% more GPU time than a depth-1 block, so depth 2 is already the best fixed choice; the controller was not merged.
 
+### Sparse attention decode
+
+From 2,052 keys, one decode row cost about 1.0 ms more per token than dense attention at 2,000 keys (8.78 → 9.78 ms of GPU time on main `765581f`). `tools/bench_kernels.py` timed each sparse step of one attention layer (10 of the 40 layers attend):
+
+| Kernel | 2,100 keys | 8,300 keys |
+| --- | ---: | ---: |
+| `index_scores_reduced_32x128` | 5.1 µs | 2.7 µs |
+| `select_blocks` | 20.2 µs → 6.0 µs | 9.8 µs → 11.0 µs |
+| `attention_partial` (8 splits) | 26.5 µs | 27.4 µs |
+| `attention_gate` | 2.8 µs | 2.8 µs |
+
+Two changes:
+
+- **`select_blocks`.** One thread scanned the 256 histogram bins for the 512th-largest score, four times per row. A SIMD prefix sum now finds the bin in parallel; the integer counts are the same, so the selection is unchanged. At 2,100 keys nearly every bin is scanned (512 of about 525 blocks are taken), hence the gain there. At 8,300 keys the remaining time goes to atomic contention on the histogram.
+- **One row takes the masked plan.** Two to four rows already ran MLX's masked vector plan (`attention_mask_blocks`, `attention_masked_partition` over 128 or more partitions, `attention_masked_gate`). One row now does too, in the engine and the Python reference. The 8-split kernel did not speed up with 16, 32 or 64 splits, nor when the eight query heads of a KV head shared staged keys in threadgroup memory; neither was kept.
+
+The masked plan sums in a different order, so output can change at a near-tie. It moves toward oMLX: on doc2100 the plain IDs now match oMLX for 25 tokens (6 before), on code3000 for all 64 (13 before), and on doc8300 for all 64 (as before). The C graph matches the Python reference bit for bit on the sparse path (decode and batched MTP at doc2100) and on the full suite.
+
+Three alternating fresh-process rounds against main `765581f`, 64 tokens, tokens per second (thermal state fair throughout, each output stable across runs):
+
+| Prompt | Plain, main | Plain, new | MTP depth 2, main | MTP depth 2, new |
+| --- | ---: | ---: | ---: | ---: |
+| doc2100 | 89.6 | 100.1 (+11.7%) | 132.8 | 131.6 (−0.9%) |
+| code3000 | 87.1 | 98.7 (+13.3%) | 133.8 | 142.2 (+6.3%) |
+| doc8300 | 86.2 | 92.7 (+7.5%) | 125.0 | 129.7 (+3.8%) |
+
+MTP verification of two or more rows already used the masked plan, so MTP gains less: only its one-row steps change.
+
 ## Reproduce
 
 See [Checking a completion](fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:
