@@ -922,19 +922,31 @@ static hyper_out hyper_large(qd_model *m, const hyper *h, uint32_t x,
                              uint32_t rows) {
   hyper_out out = {0};
   uint64_t padded = tile_rows(rows);
+  // hc_merge_norm and hc_up_combine repeat residual_write + hc_norm and the
+  // up projection + hc_combine exactly, without the intermediate buffers.
+  uint32_t norm;
   if (write) {
     uint32_t merged = residual_to ? residual_to : alloc(m, padded * STREAMS * 2);
-    FLAT(m, "residual_write", B(x, write[0], write[1], merged), rows * STREAMS,
-         P(rows));
+    norm = alloc(m, padded * STREAMS * 2);
+    OP(m, "hc_merge_norm", B(x, write[0], write[1], h->norm, merged, norm), NONE,
+       rows * 4, 1, 1, 256);
     x = merged;
+  } else {
+    norm = alloc(m, padded * STREAMS * 2);
+    OP(m, "hc_norm", B(x, h->norm, norm), NONE, rows * 4, 1, 1, 256);
   }
-  uint32_t norm = alloc(m, padded * STREAMS * 2);
-  OP(m, "hc_norm", B(x, h->norm, norm), NONE, rows * 4, 1, 1, 256);
   uint32_t low = linear_large(m, norm, &h->down, rows, IN_MIX_DOWN);
   FLAT(m, "hc_low", B(low, low), rows * LOW, P(rows * LOW));
-  uint32_t mix = linear_large(m, low, &h->up, rows, IN_HYPER);
   uint32_t mixed = mixed_to ? mixed_to : alloc(m, padded * HIDDEN * 2);
-  FLAT(m, "hc_combine", B(mix, norm, mixed), rows * HIDDEN, P(rows));
+  const affine *up = &h->up;
+  if (up->bits == 8 && up->k == LOW && up->n == STREAMS) {
+    OP(m, "hc_up_combine", B(low, up->w, up->s, up->b, norm, mixed),
+       P(up->k, (uint32_t)padded, up->group, rows), HIDDEN / 16,
+       (uint32_t)(padded + 63) / 64, 1, 128);
+  } else {
+    uint32_t mix = linear_large(m, low, up, rows, IN_HYPER);
+    FLAT(m, "hc_combine", B(mix, norm, mixed), rows * HIDDEN, P(rows));
+  }
   out.mixed = mixed;
   out.residual = x;
   if (h->has_inject) {

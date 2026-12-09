@@ -75,13 +75,18 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
                               uint k, uint n, uint group, uint begin, uint end,
                               uint row, uint col, uint limit, uint expert,
                               threadgroup B *weights, uint sg, uint lane,
-                              thread F8 (&acc)[4], uint source_mask = 63) {
+                              thread F8 (&acc)[4], uint source_mask = 63,
+                              uint block_stride = 16) {
   // Each thread dequantizes 32 values of one output channel: BITS words,
   // which start on a word for 4, 6 and 8 bits. Six-bit codes form a
   // little-endian bit stream (MLX packs four in three bytes).
   constexpr uint WORDS = BITS, MASK = (1u << BITS) - 1;
+  // Tile channel c reads output channel col + c % 16 + c / 16 * block_stride
+  // (contiguous for the default stride of 16).
   uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
-  uint value = (expert * n + col + (channel & source_mask)) * k + shift;
+  uint source = channel & source_mask;
+  uint value =
+      (expert * n + col + source % 16 + source / 16 * block_stride) * k + shift;
   uint raw[WORDS];
   float scale, bias;
 #define FETCH(first)                                                           \
@@ -306,6 +311,49 @@ kernel void delta_qkv_z(device const B *x, device const FileWord *qkv_codes,
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4; ++c)
         out[first + h * 8 * stride + c] = B(acc[j][h * 4 + c]);
+  }
+}
+
+inline float logistic(float x) { return 1.f / (1.f + exp(-x)); }
+
+// The hyper-connection up projection (8-bit, K inputs to four 2,048-wide
+// streams) followed by hc_combine. Fragment j of a tile holds stream j of the
+// same 16 output columns, so each thread finishes hc_combine for its values:
+// the BF16 projection output, its logistic, the product with the norm and the
+// stream sum in stream order, as hc_combine computes them. p: K, rows (padded
+// to 64), affine group size, rows to write. Grid (2048 / 16, padded / 64).
+kernel void hc_up_combine(device const B *x, device const FileWord *codes,
+                          device const FileBF16 *scales,
+                          device const FileBF16 *biases, device const B *norm,
+                          device B *y, constant uint *p [[buffer(15)]],
+                          uint3 g [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+  uint k = p[0], m = p[1], group = p[2], rows = p[3];
+  uint col = g.x * 16, row = g.y * 64, limit = min(64u, m - row);
+  threadgroup B weights[2 * TILE];
+  F8 acc[4];
+  staged_accumulate<8, 64>(x, codes, scales, biases, k, 8192, group, 0, k, row,
+                           col, limit, 0, weights, sg, lane, acc, 63, 2048);
+  if (sg * 16 >= limit)
+    return;
+  uint2 at = fragment_coord(lane);
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2; h++) {
+    uint r = row + sg * 16 + at.y + h * 8;
+    if (r >= rows)
+      continue;
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < 4; c++) {
+      uint d = col + at.x + c;
+      B sum = B(0);
+#pragma clang loop unroll(full)
+      for (uint s = 0; s < 4; s++) {
+        B mix = B(acc[s][h * 4 + c]);
+        sum = B(sum + B(B(logistic(float(mix))) * norm[r * 8192 + s * 2048 + d]));
+      }
+      y[r * 2048 + d] = B(sum * .25f);
+    }
   }
 }
 

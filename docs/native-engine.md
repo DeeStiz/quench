@@ -180,7 +180,7 @@ All three pass. Every greedy disagreement fell where oMLX's top two logits were 
 `qd_model_max_rows`, called before `qd_prepare`, sets the largest prefill chunk, up to 2,048 rows (`QD_MAX_CHUNK`). A model that owns its state sizes the I/O roles and `ple.packed` for that chunk; bound roles must hold each chunk. The decoder sizes its PLE row reads for that chunk too. It primes the draft head eight rows at a time, because the head folds at most eight rows. Above 8 rows, the hyper-connections, DeltaNet, attention, MoE and PLE follow `Stage`:
 
 - Linear projections choose kernels in the same order (`linear_large`).
-- Hyper-connections use `hc_norm`, `hc_low`, `hc_combine` and the Q8 injection.
+- Hyper-connections use `hc_merge_norm` (or `hc_norm` without an incoming write), `hc_low`, `hc_up_combine` for the 8-bit up projection (else the projection and `hc_combine`) and the Q8 injection.
 - DeltaNet runs `delta_qkv_z` at 2,043 and 2,048 rows, then `delta_scan_prefill` from 64 rows.
 - Attention runs `attention_dense_staged` from 32 rows, `attention_selected` once sparse, and otherwise `attention_partial`.
 - The MoE routes with the tiled `projection`, groups experts in 32-row tiles (16 from 2,043 rows) and runs `affine_staged_q4_glu` from 64 rows.

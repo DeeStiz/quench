@@ -26,7 +26,7 @@ These are single-machine engineering measurements in fresh processes, not server
 | --- | --- | --- |
 | Decode, depth-2 MTP | 204–206 / 154–158 / 126–127 / 143–144 tok/s | 120 IDs / 3,000 code / 4,100 document / 8,300 repeated; batched verification and the 32,768-ID draft vocabulary |
 | Decode, plain | 113 / 95–97 tok/s, then +7.5–13% past 2,052 keys | 120 IDs / 2,100–8,300 IDs; Phase 0 figures, then the [sparse decode change](baseline.md#sparse-attention-decode) measured at thermal state fair |
-| First ID | 0.07 / 0.70 / 1.15 / 2.19 / 17.7 s | 120 / 2,100 / 4,100 / 8,300 / 65,000 IDs, 2,048-row chunks |
+| First ID | 0.07 / 0.70 / 1.15 / 2.19 / 13.7 s | 120 / 2,100 / 4,100 / 8,300 / 65,000 IDs, 2,048-row chunks (65,000: [64K prefill](baseline.md#64k-prefill); the rest Phase 0) |
 | Peak footprint at 65,000 IDs | 5.4 GiB | oMLX: 22.5 GiB |
 
 Against oMLX 0.8.6rc1 in the same harness: Quench decodes short prompts faster and long ones 3–6% slower plain; with MTP head drafts it is 16–43% faster, but oMLX's drafts copied from repeated context put it ahead on repetitive text. With `--copy-drafts`, Quench drafts from repeated context too and leads on all four prompts measured (127–253 tok/s against 97–192; [copy drafts](copy-drafts.md)). Quench reaches the first ID sooner at every length measured, including 65,000 IDs (17.7 s against 19.6–20.3 s). [Baseline against oMLX](baseline.md)
@@ -70,7 +70,7 @@ The native 256-output coding profile recorded about 1,566 ms warm wall time, inc
 
 1. **Copy longer repeats.** `--copy-drafts` copies at most three drafts, the batched verifier's limit; oMLX copies up to 15. [Copy drafts](copy-drafts.md)
 2. **Shorten the decode dependency chain.** The big kernels run near 500 GB/s; small dependent steps hold decode at about 360 GB/s. Three exact hyper-connection fusions gained 0.3–2.7% ([decode kernels](baseline.md#decode-kernels)); larger merges (router, selection and expert GLU; the DeltaNet input chain) are next. MTP acceptance already matches oMLX's ([MTP acceptance](baseline.md#mtp-acceptance)).
-3. **Cut sparse attention's remaining decode cost and 64K prefill.** One-row decode now takes the masked plan and a parallel block selection: plain decode +7.5–13% past 2,052 keys ([sparse attention decode](baseline.md#sparse-attention-decode)). Next: `select_blocks`' histogram contention at long context and **64K prefill** (0.55 s per 2,048-row chunk; the oMLX server's 12.96 s on the frozen tool request is the target).
+3. **Speed up 64K prefill further.** Hyper-connection fusions and a faster block selection brought 65,000 IDs to 13.7 s (0.41–0.45 s per chunk; [64K prefill](baseline.md#64k-prefill)). The oMLX server took about 0.39 s per chunk on its tool request; the routed-expert kernels, at about 1 TFLOP/s, are the gap.
 4. **Cut MTP host time.** Mapped PLE reads cut the host gap by 15–20% ([MTP host time](baseline.md#mtp-host-time)); the rest is two submissions' launch and wake latency per block.
 
 The archived Step 0 bundle and the December 7 local artifacts no longer exist; the pinned reference is now the oMLX 0.8.6rc1 release ([setup](fixed-token-generation.md#checking-a-completion)). The linked reports contain the main reproducible findings; model files and bulk traces are not committed here.

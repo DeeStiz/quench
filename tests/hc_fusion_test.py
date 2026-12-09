@@ -1,0 +1,114 @@
+"""The fused hyper-connection kernels against the kernel chains they replace.
+
+Usage: python tests/hc_fusion_test.py [--host build/stage_device.dylib] [--metallib build/stages.metallib]
+
+The graph parity tests compare the C graph with the Python reference, and
+both use the fused kernels, so they cannot show that a fusion computes what
+the unfused chain did. This test runs each fused kernel and its unfused chain
+on the same random inputs and requires identical bytes:
+
+- one to eight rows: hc_window_merge_norm (residual_write, hc_window_norm),
+  hc_window_down8_low (hc_window_down8_grouped, hc_window_low) and
+  hc_window_up8_mix (hc_window_up8, hc_window_mix);
+- more rows: hc_merge_norm (residual_write, hc_norm) and hc_up_combine
+  (affine_staged_q8, hc_combine).
+"""
+import argparse
+from pathlib import Path
+import sys
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests" / "reference"))
+from native_stages import Device  # noqa: E402
+
+rng = np.random.default_rng(80)
+
+
+def bf16(shape, scale=1.0):
+    values = (rng.standard_normal(shape).astype(np.float32) * scale).view(np.uint32)
+    # Round to nearest even, as BF16 conversion does.
+    return ((values + 0x7FFF + ((values >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def affine8(d, n, k, group):
+    codes = d.upload(rng.integers(0, 2**32, size=(n, k // 4), dtype=np.uint32))
+    return codes, d.upload(bf16((n, k // group), 0.01)), d.upload(bf16((n, k // group), 0.01))
+
+
+def same(d, name, a, b, count):
+    x, y = d.read(a, (count,), np.uint16), d.read(b, (count,), np.uint16)
+    if not np.array_equal(x, y):
+        bad = int(np.argmax(x != y))
+        raise AssertionError(f"{name}: {int((x != y).sum())} of {count} values differ, first at {bad}")
+
+
+def window(d, rows):
+    padded = 32
+    x, branch = d.upload(bf16((padded, 8192))), d.upload(bf16((padded, 2048)))
+    gate, weight = d.upload(bf16((padded, 4), 0.5)), d.upload(bf16(8192, 0.1))
+    down, up = affine8(d, 256, 8192, 64), affine8(d, 8192, 256, 64)
+    merged = [d.alloc(padded * 8192 * 2) for _ in range(2)]
+    norm = [d.alloc(padded * 8192 * 2) for _ in range(2)]
+    low, active = d.alloc(padded * 256 * 4), [d.alloc(padded * 256 * 2) for _ in range(2)]
+    mix, mixed = d.alloc(padded * 8192 * 4), [d.alloc(padded * 2048 * 2) for _ in range(2)]
+    # Unfused chains.
+    d.flat("residual_write", [x, branch, gate, merged[0]], rows * 8192, rows)
+    d.op("hc_window_norm", [merged[0], weight, norm[0]], [], (rows * 4, 1, 1), 256)
+    d.op("hc_window_down8_grouped", [norm[0], *down, low], [8192, 256, 64], (64, rows, 1), 512)
+    d.flat("hc_window_low", [low, active[0]], rows * 256, rows * 256)
+    d.op("hc_window_up8", [active[0], *up, mix], [256, 8192, 64], (2048, rows, 1), 128)
+    d.op("hc_window_mix", [mix, norm[0], mixed[0]], [], (rows * 8192 // 128, 1, 1), 128)
+    # Fused kernels, from the unfused chain's inputs at each step.
+    d.op("hc_window_merge_norm", [x, branch, gate, weight, merged[1], norm[1]], [], (rows * 4, 1, 1), 256)
+    d.op("hc_window_down8_low", [norm[0], *down, active[1]], [8192, 256, 64], (64, rows, 1), 512)
+    d.op("hc_window_up8_mix", [active[0], *up, norm[0], mixed[1]], [256, 8192, 64], (2048, rows, 1), 128)
+    d.run()
+    same(d, f"hc_window_merge_norm residual, {rows} rows", merged[0], merged[1], rows * 8192)
+    same(d, f"hc_window_merge_norm, {rows} rows", norm[0], norm[1], rows * 8192)
+    same(d, f"hc_window_down8_low, {rows} rows", active[0], active[1], rows * 256)
+    same(d, f"hc_window_up8_mix, {rows} rows", mixed[0], mixed[1], rows * 2048)
+
+
+def large(d, rows):
+    padded = (rows + 31) // 32 * 32
+    x, branch = d.upload(bf16((padded, 8192))), d.upload(bf16((padded, 2048)))
+    gate, weight = d.upload(bf16((padded, 4), 0.5)), d.upload(bf16(8192, 0.1))
+    low = d.upload(bf16((padded, 256)))
+    up = affine8(d, 8192, 256, 64)
+    merged = [d.alloc(padded * 8192 * 2) for _ in range(2)]
+    norm = [d.alloc(padded * 8192 * 2) for _ in range(2)]
+    mix, mixed = d.alloc(padded * 8192 * 2), [d.alloc(padded * 2048 * 2) for _ in range(2)]
+    dummy = d.alloc(4)
+    d.flat("residual_write", [x, branch, gate, merged[0]], rows * 8192, rows)
+    d.op("hc_norm", [merged[0], weight, norm[0]], [], (rows * 4, 1, 1), 256)
+    d.op("affine_staged_q8", [low, *up, mix, dummy, dummy], [256, 8192, padded, 64, 0, 1],
+         (8192 // 64, (padded + 63) // 64, 1), 128)
+    d.flat("hc_combine", [mix, norm[0], mixed[0]], rows * 2048, rows)
+    d.op("hc_merge_norm", [x, branch, gate, weight, merged[1], norm[1]], [], (rows * 4, 1, 1), 256)
+    d.op("hc_up_combine", [low, *up, norm[0], mixed[1]], [256, padded, 64, rows],
+         (2048 // 16, (padded + 63) // 64, 1), 128)
+    d.run()
+    same(d, f"hc_merge_norm residual, {rows} rows", merged[0], merged[1], rows * 8192)
+    same(d, f"hc_merge_norm, {rows} rows", norm[0], norm[1], rows * 8192)
+    same(d, f"hc_up_combine, {rows} rows", mixed[0], mixed[1], rows * 2048)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--host", type=Path, default=ROOT / "build/stage_device.dylib")
+    p.add_argument("--metallib", type=Path, default=ROOT / "build/stages.metallib")
+    a = p.parse_args()
+    cases = [("window", r) for r in (1, 2, 3, 4, 8)] + [("large", r) for r in (9, 100, 2048)]
+    for kind, rows in cases:
+        d = Device(a.host, a.metallib)
+        try:
+            (window if kind == "window" else large)(d, rows)
+        finally:
+            d.close()
+    print(f"fused hyper-connection kernels matched their chains: {len(cases)} cases")
+
+
+if __name__ == "__main__":
+    main()

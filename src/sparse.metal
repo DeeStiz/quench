@@ -147,25 +147,40 @@ kernel void select_blocks(device const float *scores, device uint *selected,
     return;
   }
   threadgroup atomic_uint hist[256];
-  threadgroup uint prefix, mask, rank, above, ties_written, written;
+  threadgroup uint prefix, mask, rank, above;
   threadgroup uint sums[8], ties[8];
   if (!tid) {
     prefix = 0;
     mask = 0;
     rank = 512;
     above = 0;
-    ties_written = 0;
-    written = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int shift = 24; shift >= 0; shift -= 8) {
     atomic_store_explicit(hist + tid, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint b = tid; b < count; b += 256) {
-      uint v = as_type<uint>(scores[row * n + b]);
-      if ((v & mask) == prefix)
-        atomic_fetch_add_explicit(hist + ((v >> shift) & 255), 1,
-                                  memory_order_relaxed);
+    // Scores share few top bytes (sign and exponent), so in the first pass
+    // lanes holding the same bin add their count once: one atomic per
+    // distinct bin in each SIMD group.
+    for (uint base = 0; base < count; base += 256) {
+      uint b = base + tid;
+      uint v = b < count ? as_type<uint>(scores[row * n + b]) : 0;
+      bool pending = b < count && (v & mask) == prefix;
+      uint bin = (v >> shift) & 255;
+      if (shift < 24) {
+        // Later passes spread over more bins: add directly.
+        if (pending)
+          atomic_fetch_add_explicit(hist + bin, 1, memory_order_relaxed);
+        continue;
+      }
+      while (simd_any(pending)) {
+        uint lead = simd_min(pending ? bin : 256u);
+        bool mine = pending && bin == lead;
+        uint same = simd_sum(uint(mine));
+        if (mine && simd_prefix_exclusive_sum(uint(mine)) == 0)
+          atomic_fetch_add_explicit(hist + lead, same, memory_order_relaxed);
+        pending = pending && !mine;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // The bin holding the rank-th largest value: the one whose higher bins
@@ -187,35 +202,43 @@ kernel void select_blocks(device const float *scores, device uint *selected,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  for (uint base = 0; base < count; base += 256) {
-    uint b = base + tid, v = b < count ? as_type<uint>(scores[row * n + b]) : 0;
-    uint tie = uint(b < count && v == prefix),
-         local = simd_prefix_exclusive_sum(tie), st = simd_sum(tie);
-    if (!lane)
-      ties[simd] = st;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint before = ties_written + local;
-    for (uint j = 0; j < simd; j++)
-      before += ties[j];
-    uint take =
-        uint(b < count && (v > prefix || (tie && before < 512 - above)));
-    local = simd_prefix_exclusive_sum(take);
-    st = simd_sum(take);
-    if (!lane)
-      sums[simd] = st;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint at = written + local;
-    for (uint j = 0; j < simd; j++)
-      at += sums[j];
+  // Take every score above the threshold and the first 512 - above scores
+  // equal to it, in index order. Each thread scans a contiguous slice, so two
+  // block-wide prefix sums give the ties before it and its write position.
+  uint per = (count + 255) / 256, lo = min(tid * per, count),
+       hi = min(lo + per, count), greater = 0, equal = 0;
+  for (uint b = lo; b < hi; ++b) {
+    uint v = as_type<uint>(scores[row * n + b]);
+    greater += uint(v > prefix);
+    equal += uint(v == prefix);
+  }
+  uint local = simd_prefix_exclusive_sum(equal), total = simd_sum(equal);
+  if (!lane)
+    ties[simd] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint ties_before = local;
+  for (uint j = 0; j < simd; j++)
+    ties_before += ties[j];
+  uint quota = 512 - above;
+  uint tie_takes = ties_before >= quota ? 0 : min(equal, quota - ties_before);
+  uint takes = greater + tie_takes;
+  local = simd_prefix_exclusive_sum(takes);
+  total = simd_sum(takes);
+  if (!lane)
+    sums[simd] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint at = local;
+  for (uint j = 0; j < simd; j++)
+    at += sums[j];
+  for (uint b = lo; b < hi; ++b) {
+    uint v = as_type<uint>(scores[row * n + b]);
+    bool take = v > prefix;
+    if (v == prefix && tie_takes) {
+      take = true;
+      --tie_takes;
+    }
     if (take)
-      selected[row * 512 + at] = b;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!tid)
-      for (uint j = 0; j < 8; j++) {
-        written += sums[j];
-        ties_written += ties[j];
-      }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+      selected[row * 512 + at++] = b;
   }
 }
 kernel void attention_partial(device const B *q, device const B *k,
