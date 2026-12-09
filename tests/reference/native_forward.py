@@ -224,7 +224,7 @@ class ForwardDevice(Device):
         return self.resident
 
     _byte_reader_slots = dict.fromkeys((
-        "affine_vector", "affine_vector_three", "affine_vector_four", "affine_vector_n_5", "affine_vector_n_6",
+        "affine_vector", "affine_vector_three", "affine_vector_three_q4_r2", "affine_vector_three_q8_r2", "affine_vector_four", "affine_vector_n_5", "affine_vector_n_6",
         "affine_vector_n_7", "affine_vector_n_8", "affine_short_batch", "affine_short_nax",
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",

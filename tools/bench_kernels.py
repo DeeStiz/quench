@@ -93,6 +93,18 @@ def case_three(n, k, bits):
     return build
 
 
+def case_three_rows(n, k, bits, per):
+    """affine_vector_three_q{bits}_r{per}: the same three rows, per output rows a simdgroup sharing the activation loads."""
+    def build(dev, layers):
+        x, out = bf16(dev, 3 * k, 1.0), dev.alloc(3 * n * 2)
+        sets, size = [], 0
+        for _ in range(layers):
+            w, size = affine(dev, n, k, bits, 64)
+            sets.append([x, *w, out])
+        return [(f"affine_vector_three_q{bits}_r{per}", b, (k, n, bits, 64), (n // (2 * per), 1, 1), 64) for b in sets], size
+    return build
+
+
 def case_sparse(kernel, total, splits=8):  # attention_partial: 8 splits
     """One decode row's sparse attention step at TOTAL keys (one attention layer per set)."""
     def build(dev, layers):
@@ -137,6 +149,8 @@ for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048),
 for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048), ("kv", 2048, 512)):
     for bits in (8, 4):
         CASES[f"three_q{bits} {label} {k}x{n}"] = case_three(n, k, bits)
+        for per in (1, 2, 4):
+            CASES[f"three_q{bits}_r{per} {label} {k}x{n}"] = case_three_rows(n, k, bits, per)
 
 
 for total in (2100, 8300, 65000):

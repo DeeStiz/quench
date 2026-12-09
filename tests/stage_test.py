@@ -243,6 +243,27 @@ class StageTest(unittest.TestCase):
                     np.testing.assert_array_equal(actual_state[row], d.read(state_ref, (32, 128, 128), np.float32))
                     np.testing.assert_array_equal(actual_out[row], d.read(out_ref, (4096,), np.uint16))
 
+    def test_three_rows_kernels_match_affine_vector_three(self):
+        d = self.d
+        rng = np.random.default_rng(125)
+        for k, n in ((512, 16), (2048, 512), (4096, 2048)):
+            x = rng.normal(size=(3, k)).astype(np.float32)
+            inputs = d.upload((x.view(np.uint32) >> 16).astype(np.uint16))
+            for bits in (4, 8):
+                codes = d.upload(rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32))
+                scales = d.upload(((rng.normal(size=(n, k // 64)).astype(np.float32) * 0.01).view(np.uint32) >> 16).astype(np.uint16))
+                biases = d.upload(((rng.normal(size=(n, k // 64)).astype(np.float32) * 0.01).view(np.uint32) >> 16).astype(np.uint16))
+                old = d.alloc(3 * n * 2)
+                d.op("affine_vector_three", [inputs, codes, scales, biases, old], [k, n, bits, 64], (n, 1, 1), 32)
+                new = {}
+                for per in (1, 2, 4):
+                    new[per] = d.alloc(3 * n * 2)
+                    d.op(f"affine_vector_three_q{bits}_r{per}", [inputs, codes, scales, biases, new[per]],
+                         [k, n, bits, 64], (n // (2 * per), 1, 1), 64)
+                d.run()
+                for per, out in new.items():
+                    np.testing.assert_array_equal(d.read(out, (3, n), np.uint16), d.read(old, (3, n), np.uint16))
+
     def test_batched_affine_matches_single_row_arithmetic(self):
         d = self.d
         rng = np.random.default_rng(124)

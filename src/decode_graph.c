@@ -57,6 +57,8 @@ static const qd_signature signatures[] = {
     {"mtp_add_embedding", 3, BIT(2), 0},
     {"mtp_input_norm", 3, BIT(2), 0},
     {"affine_vector_three", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_vector_three_q4_r2", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_vector_three_q8_r2", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_vector_four", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_vector_n_5", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_vector_n_6", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},

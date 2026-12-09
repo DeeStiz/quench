@@ -796,6 +796,17 @@ static const char *multi_row_kernel(uint32_t rows) {
   return names[rows];
 }
 
+// The three-row verifier's projection with the bit width a compile-time
+// constant and two output rows a simdgroup sharing the activation loads: the
+// same arithmetic as affine_vector_three. NULL when it does not apply.
+static const char *three_rows_kernel(uint32_t rows, uint32_t n, uint32_t bits) {
+  if (rows != 3 || n % 4)
+    return NULL;
+  return bits == 8 ? "affine_vector_three_q8_r2"
+         : bits == 4 ? "affine_vector_three_q4_r2"
+                     : NULL;
+}
+
 static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
                             int window, uint32_t rows) {
   return linear_rows_nax(m, x, a, window, rows, 1);
@@ -822,7 +833,11 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   }
   if (rows > 1 && m->verify_rows) {
     // Stage.linear under verify_rows: no short batched kernels.
-    if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
+    const char *three = three_rows_kernel(rows, n, a->bits);
+    if (rows >= 3 && k % 512 == 0 && n % 8 == 0 && three)
+      OP(m, three, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
+         n / 4, 1, 1, 64);
+    else if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
       OP(m, multi_row_kernel(rows), B(x, a->w, a->s, a->b, y),
          P(k, n, a->bits, a->group), n, 1, 1, 32);
     else
@@ -1513,7 +1528,10 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   uint32_t y = alloc(m, (uint64_t)rows * a->n * 2);
-  if (rows >= 3 && m->verify_rows)
+  if (rows >= 3 && m->verify_rows && three_rows_kernel(rows, a->n, 8))
+    OP(m, three_rows_kernel(rows, a->n, 8), B(x, a->w, a->s, a->b, y),
+       P(HIDDEN, a->n, 8, 64), a->n / 4, 1, 1, 64);
+  else if (rows >= 3 && m->verify_rows)
     OP(m, multi_row_kernel(rows), B(x, a->w, a->s, a->b, y),
        P(HIDDEN, a->n, 8, 64), a->n, 1, 1, 32);
   else if (rows >= 6 && !m->verify_rows)

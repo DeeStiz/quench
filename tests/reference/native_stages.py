@@ -116,6 +116,13 @@ def tiles(n):
 VERIFY_ROWS = 8
 
 
+def three_rows_kernel(rows, n, bits):
+    """decode_build.c's three_rows_kernel: affine_vector_three's arithmetic, two output rows a simdgroup."""
+    if rows != 3 or n % 4 or bits not in (4, 8):
+        return None
+    return f"affine_vector_three_q{bits}_r2"
+
+
 def multi_row_kernel(rows):
     """The batched verifier's projection of 3 to 8 rows, each row with the same arithmetic."""
     return {3: "affine_vector_three", 4: "affine_vector_four"}.get(rows, f"affine_vector_n_{rows}")
@@ -619,8 +626,12 @@ class Stage:
                 ids, inverse = self.route_map if grouped else (d.dummy, d.dummy)
                 if (self.rows >= 3 and getattr(d, "verify_rows", False) and grouped is None
                         and k % 512 == 0 and n % 8 == 0):
-                    d.op(multi_row_kernel(self.rows), [x, w, scale, bias, y],
-                         [k, n, bits, group_size], (n, 1, 1))
+                    three = three_rows_kernel(self.rows, n, bits)
+                    if three:
+                        d.op(three, [x, w, scale, bias, y], [k, n, bits, group_size], (n // 4, 1, 1), 64)
+                    else:
+                        d.op(multi_row_kernel(self.rows), [x, w, scale, bias, y],
+                             [k, n, bits, group_size], (n, 1, 1))
                     return y
                 if self.rows == 1 and grouped is None and k % 512 == 0 and bits in (4, 8):
                     # Same per-row arithmetic as affine_vector, two simdgroups
