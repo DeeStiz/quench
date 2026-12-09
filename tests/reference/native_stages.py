@@ -1091,7 +1091,11 @@ class Stage:
             gated = self.short_dense_attention(q, query, cache, past)
             self.output("output", self.linear(gated, "o_proj", 4096), (1, r, 2048))
             return
-        masked = masked_attention_partitions(r, total, getattr(d, "verify_rows", False))
+        # QUENCH_REFERENCE_PICKED=PARTS: the engine's partitions over the
+        # selected keys (qd_model_long_attention) for sparse rows, for accuracy
+        # checks.
+        picked = int(os.environ.get("QUENCH_REFERENCE_PICKED", "0")) if sparse and r <= 8 else 0
+        masked = picked or masked_attention_partitions(r, total, getattr(d, "verify_rows", False))
         splits = masked or (1 if r >= 32 else 8)
         partial = d.alloc(r * 16 * splits * 258 * 4)
         gated = d.alloc(self.padded * 4096 * 2)
@@ -1103,6 +1107,9 @@ class Stage:
                 (2, r, 1),
                 64,
             )
+        elif picked:
+            d.op("attention_picked_partition", [q, cache.k, cache.v, picks, partial],
+                 [past, r, cache.capacity, splits], (16, r, splits))
         elif masked:
             width = (total + 3) // 4
             padded_width = tiles(width) * 32
