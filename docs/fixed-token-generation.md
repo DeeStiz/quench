@@ -16,7 +16,7 @@ build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 
 Requests stay below position 65,536; see [the entry point](native-engine.md#entry-point). Nothing in the repository turns IDs into text yet.
 
-The JSON result contains generated IDs, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
+The JSON result contains the generated IDs, setup and prewarm time, first-ID latency after setup, each prefill chunk's time, the graph scratch created, decode wall and GPU time and throughput, the MTP stats, the thermal state, and the peak process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
 
 The engine handles one request at a time and prefills in chunks of up to 2,048 tokens ([large chunks](native-engine.md#in-the-engine)); the Python reference prefills at most 8 rows at a time. Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
 

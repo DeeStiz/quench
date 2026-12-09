@@ -1,5 +1,7 @@
 # DeltaNet parity and sparse-attention timings
 
+> Historical report: the measurements, paths and open items below describe this work when it was done, not the current implementation. The Python runner it refers to (`tools/native_*.py`) is now the test oracle in `tests/reference/`; `tools/native_generate.py` is `tests/reference/reference_generate.py`. See [current status](current-status.md).
+
 The [subsequent full gate](step2-parity.md) records the current decision.
 
 **Earlier decision.** Seven of 20 stage/offset cases passed the frozen oQ4 numerical gate, up from one in the [first full run](four-stage-gate.md). All four DeltaNet cases now reproduce every output and outgoing cache byte. Sparse attention passes two cases. The routed MoE still fails all four, the attention hyper-connection passes one, and the MLP hyper-connection fails all four. Both Step 2 routes require all four stages to pass. [Decision criteria](benchmarks.md#kernel-gate)

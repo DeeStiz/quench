@@ -2,7 +2,7 @@
 
 The first target is the installed seven-shard **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** on the 48 GiB M5 Max. The intended Q6 comparison is **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp`** from the same publisher. Use each checkpoint’s original weights, guided by the upstream model card and the [Qwen4-35B-A3B vLLM serving recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B). [oQ4 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) · [oQ6 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp)
 
-The tested native scope is oQ4 text prefill at four recorded offsets with BF16 activations and 16-bit KV. Reference captures also cover short-prompt logits. Native greedy token generation, speculative decoding, long-context cache compression and oQ6 capacity still need their own runs. [Test coverage](step2-handoff.md)
+The native engine runs oQ4 text with BF16 activations and 16-bit KV: prefill in chunks of up to 2,048 tokens, greedy decoding and MTP speculative decoding (depths 1–3) up to position 65,536, checked for accuracy against pinned oMLX. Long-context cache compression, oQ6 capacity, the tokenizer, parsers and sampling still need their own work. [Current status](current-status.md)
 
 ## Checkpoint contract
 

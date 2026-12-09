@@ -6,7 +6,7 @@
 
 ## What changed
 
-[native_stages.py](../tools/native_stages.py) reads every kernel's buffer parameters from the Metal sources. A `device` pointer without `const` may be written, and an atomic counts as a write. Macro-defined kernels are matched through their macro calls and template instantiations through their base name.
+[native_stages.py](../tests/reference/native_stages.py) reads every kernel's buffer parameters from the Metal sources. A `device` pointer without `const` may be written, and an atomic counts as a write. Macro-defined kernels are matched through their macro calls and template instantiations through their base name.
 
 `Device.run()` builds a barrier plan for the graph and passes it to `stage_run_mask`. It keeps the barrier before a dispatch that touches a buffer written since the last barrier, or writes a buffer read since then. A kernel the parser cannot match, or whose buffer count differs from its signature, keeps a barrier on both sides. `Device(host, lib, barriers="all")` restores a barrier before every dispatch.
 
