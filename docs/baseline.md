@@ -100,6 +100,28 @@ Three alternating fresh-process rounds against main `765581f`, 64 tokens, tokens
 
 MTP verification of two or more rows already used the masked plan, so MTP gains less: only its one-row steps change.
 
+### Fastest configuration
+
+December 9, 2026, main `8eb39a9`. First a sweep: 128 tokens, one run each over MTP depth 1–3, draft vocabulary 16,384 / 32,768 / full, and copied drafts on or off, every arm with batched verification. Every run's output matched plain decoding. The sweep ran under sustained load, so it only ranked configurations. Then the five leading configurations ran in three alternating rounds with 20-second cooldowns. Median tokens per second:
+
+| Configuration | p120 | code3000 | doc4100 | doc8300 | Geometric mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--mtp 2 --experimental-batch-verify --experimental-draft-vocab 32768 --copy-drafts` | 284.8 | 223.0 | 131.6 | 187.9 | 199.1 |
+| The same with a 16,384-ID draft vocabulary | 284.7 | 223.7 | 121.2 | 188.1 | 195.2 |
+| The first row at depth 1 | 284.6 | 188.1 | 115.2 | 187.4 | 184.4 |
+| The first row without `--copy-drafts` | 204.5 | 175.7 | 130.0 | 153.8 | 163.7 |
+| Plain | 121.0 | 113.0 | 113.0 | 108.8 | 113.9 |
+
+The runs varied by under 2% within each cell. One p120 run started at thermal state fair; the rest were nominal. Depth 3 ranked below depth 2 in every sweep cell that had copied drafts, and the full draft vocabulary ranked below 32,768.
+
+Ideas measured and set aside:
+
+- **Encoding the next head during verification**, for the outcome that accepts every draft. It hit in 50–74% of blocks, but the host gap per block stayed at about 0.5–0.8 ms and the rates did not move, so encoding is not on the critical path.
+- **One graph for every sparse attention width.** Over 1,024 tokens at 8,300 IDs, plain decode encoded 48 new variants, and the time per token outside the GPU stayed at 0.29 ms against 0.26 ms on a short prompt: at most 0.5%.
+- **Mixing copied and head drafts in one block.** A copy needs the last eight IDs to repeat, so head drafts could start one at most two IDs sooner in each repeated stretch.
+- **Reading PLE rows on the GPU.** The 11.9 GiB table would have to be GPU-resident.
+- **The routed-expert prefill kernels** run at about 34 TFLOP/s (gate and up) against about 50 for the dense projections, not about 1 TFLOP/s as noted earlier; a 2,048-row chunk now takes about 0.405 s against oMLX's about 0.39.
+
 ### Plain decode overlap
 
 `qd_decoder_run` now encodes each plain step while the previous one runs ([decode loop](native-engine.md#decode-loop)). December 9, 2026, 256 tokens, three alternating fresh-process pairs against main `7ae270d`, identical output in every run:
