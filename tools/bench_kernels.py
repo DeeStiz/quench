@@ -81,6 +81,18 @@ def case_rows(kernel, n, k, per, bits=8):
     return build
 
 
+def case_three(n, k, bits):
+    """affine_vector_three, the depth-2 verification's projection: three rows, one simdgroup an output."""
+    def build(dev, layers):
+        x, out = bf16(dev, 3 * k, 1.0), dev.alloc(3 * n * 2)
+        sets, size = [], 0
+        for _ in range(layers):
+            w, size = affine(dev, n, k, bits, 64)
+            sets.append([x, *w, out])
+        return [("affine_vector_three", b, (k, n, bits, 64), (n, 1, 1), 32) for b in sets], size
+    return build
+
+
 def case_sparse(kernel, total, splits=8):  # attention_partial: 8 splits
     """One decode row's sparse attention step at TOTAL keys (one attention layer per set)."""
     def build(dev, layers):
@@ -119,6 +131,12 @@ for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048),
         # The same shapes at 4 bits: whether time follows bytes (a lower-bit
         # dense checkpoint's speed bound).
         CASES[f"rows_q4_r{per} {label} {k}x{n}"] = case_rows(f"affine_vector_rows_q4_r{per}", n, k, per, 4)
+
+
+# The same shapes through the verification kernel, at 8 and 4 bits.
+for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048), ("kv", 2048, 512)):
+    for bits in (8, 4):
+        CASES[f"three_q{bits} {label} {k}x{n}"] = case_three(n, k, bits)
 
 
 for total in (2100, 8300, 65000):
