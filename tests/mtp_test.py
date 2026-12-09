@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_mtp import fuse_inputs, speculative_greedy
 from prompt_chunks import prompt_chunks
 

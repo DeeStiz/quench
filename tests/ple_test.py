@@ -8,6 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_ple import NativePLE, NGramRows, PREFIX
 from native_forward import ForwardDevice
 from native_stages import Weights

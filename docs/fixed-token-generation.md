@@ -1,22 +1,24 @@
 # Fixed-token Qwen4 generation on the M5 Max
 
-The engineering runner reads the installed TokenAI oQ4 checkpoint and generates text from token IDs. Python builds the command graph. The native library reads the required file-backed PLE rows concurrently. Metal executes the embedding, 40 transformer layers, output projection, and greedy selection. The same base path verifies the optional checkpoint MTP head. The standalone C executable supplies the validated backbone manifest.
+`build/quench-generate` reads the installed TokenAI oQ4 checkpoint and generates token IDs from token IDs, with no Python in the process. C builds the command graph and runs the prefill, decode and MTP loops. The native library reads the required file-backed PLE rows concurrently. Metal executes the embedding, 40 transformer layers, output projection, and greedy selection. The same base path verifies the optional checkpoint MTP head.
+
+The Python runner the engine was ported from now lives in `tests/reference/` as a test oracle only: the parity tests compare the C graphs against it op for op, and `tests/reference/reference_generate.py` drives it, alone or mixed with the C loops, to produce reports for the checks below. It is not an engine, and nothing on the inference path imports it.
 
 ## Run
 
 Use the Python environment and model paths in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max). Build the native shaders and run the short prompt “ the capital of Japan” as follows.
 
 ```sh
-make build/quench stage-probe
-"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6
-"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
+make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
+build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
+build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
-Up to position 65,536, `build/quench-generate` runs the same request without Python; see [the entry point](native-engine.md#entry-point).
+Requests stay below position 65,536; see [the entry point](native-engine.md#entry-point). Nothing in the repository turns IDs into text yet.
 
-The JSON result contains generated IDs and their decoded text, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
+The JSON result contains generated IDs, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
 
-The runner handles one request at a time and accepts chunks of one to eight tokens; the C prefill (`build/quench-generate`, or `native_generate.py` without `--python-prefill`) takes up to 2,048 ([large chunks](native-engine.md#in-the-engine)). Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
+The engine handles one request at a time and prefills in chunks of up to 2,048 tokens ([large chunks](native-engine.md#in-the-engine)); the Python reference prefills at most 8 rows at a time. Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
 
 ## Matched results with expert fusion
 
@@ -70,7 +72,7 @@ Run hardware comparisons in the [isolated benchmark window](step2-handoff.md#rep
 ```sh
 "$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/reference" \
   --ids 279 6511 314 6124 --chunk 4 --tokens 6 --boundaries
-"$PY" tools/native_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 \
+"$PY" tests/reference/reference_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 \
   --tokens 6 --boundaries "$OUT/native" > "$OUT/native.json"
 "$PY" tools/check_forward.py "$OUT/reference" "$OUT/native" "$OUT/native.json"
 "$PY" tools/mtp_reference.py "$MODEL" "$RUN" --ids 279 6511 314 6124 \
@@ -91,7 +93,7 @@ for chunk in 5 16 64; do
   "$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/omlx-c$chunk" --ids $IDS --chunk $chunk --tokens 32 \
     --boundaries --force-ids $FORCE
 done
-"$PY" tools/native_generate.py "$MODEL" --ids $IDS --chunk 8 --tokens 32 --python-prefill --python-decode \
+"$PY" tests/reference/reference_generate.py "$MODEL" --ids $IDS --chunk 8 --tokens 32 --python-prefill --python-decode \
   --boundaries "$OUT/native" --force-ids $FORCE > "$OUT/native.json"
 "$PY" tools/check_accuracy.py "$OUT/omlx-c8" "$OUT/native" --floor "$OUT"/omlx-c{5,16,64}
 ```

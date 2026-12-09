@@ -5,14 +5,16 @@ import math
 import os
 import re
 from pathlib import Path
+import sys
 
 import mlx.core as mx
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))  # shared tools
 from checkpoint_weights import Weights
 
 
-SOURCES = Path(__file__).resolve().parents[1] / "src"
+SOURCES = Path(__file__).resolve().parents[2] / "src"
 
 
 def _closing(text, start):

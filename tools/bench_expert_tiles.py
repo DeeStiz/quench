@@ -11,6 +11,7 @@ import mlx.core as mx
 from bench_stages import compare, routing_check
 from burst_stages import cool
 from memory_probe import MemoryProbe, wait_for_idle_memory
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, Stage, Weights
 from pin_check import digest, verify_gate_bundle
 from stage_replay import check_outputs, load_boundary, model_for_replay

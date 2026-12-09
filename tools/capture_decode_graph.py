@@ -1,12 +1,13 @@
 """Record the op list of every submission from the Python runner.
 
 Test oracle for the native decode graph builder. Usage:
-  [CAPTURE_NO_CACHE=1] [CAPTURE_CAPACITY=8192] python tools/capture_decode_graph.py OUT.json MODEL <native_generate args>
+  [CAPTURE_NO_CACHE=1] [CAPTURE_CAPACITY=8192] python tools/capture_decode_graph.py OUT.json MODEL <reference_generate args>
 CAPTURE_NO_CACHE=1 with --rebuild-layers records params for every op.
 Decode runs in the Python runner (--python-decode) so its ops are recorded.
 """
 import json, runpy, sys
 sys.path.insert(0, "tools")
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 import native_stages, native_forward
 records, current = [], []
 orig_op = native_stages.Device.op
@@ -39,9 +40,9 @@ def flush(self):
     return orig_flush(self)
 native_forward.ForwardDevice.flush = flush
 out = sys.argv[1]
-sys.argv = ["tools/native_generate.py"] + sys.argv[2:] + ["--python-decode"]
+sys.argv = ["tests/reference/reference_generate.py"] + sys.argv[2:] + ["--python-decode"]
 try:
-    runpy.run_path("tools/native_generate.py", run_name="__main__")
+    runpy.run_path("tests/reference/reference_generate.py", run_name="__main__")
 finally:
     d = dev.get("d")
     names = {}

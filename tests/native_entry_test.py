@@ -1,4 +1,4 @@
-"""build/quench-generate against tools/native_generate.py.
+"""build/quench-generate against tests/reference/reference_generate.py.
 
 Usage: python tests/native_entry_test.py MODEL IDS_FILE [LONG_IDS_FILE] [--expected FILE]
 
@@ -30,7 +30,7 @@ LONG = ("--chunk 8 --tokens 8 --mtp 3 --experimental-batch-verify", "--chunk 8 -
 
 
 def run(command):
-    # native_generate.py refuses to measure under memory pressure; wait it out.
+    # reference_generate.py refuses to measure under memory pressure; wait it out.
     for attempt in range(6):
         done = subprocess.run(command, capture_output=True, text=True)
         if done.returncode == 0 or "pressure=" not in done.stderr:
@@ -44,7 +44,7 @@ def run(command):
 def compare(a, ids, flags):
     args = [str(a.model), *flags.split(), "--ids", *map(str, ids)]
     c = run([str(a.build / "quench-generate"), *args])
-    py = run([sys.executable, str(ROOT / "tools/native_generate.py"), *args, "--build", str(a.build)])
+    py = run([sys.executable, str(ROOT / "tests/reference/reference_generate.py"), *args, "--build", str(a.build)])
     if c["generated_ids"] != py["generated_ids"]:
         raise AssertionError(f"[{flags}] IDs differ:\n C {c['generated_ids']}\n Python {py['generated_ids']}")
     if c["mtp"] != py["mtp"]:

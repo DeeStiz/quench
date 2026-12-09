@@ -4,7 +4,7 @@ Usage: python tests/native_prefill_loop_test.py MODEL IDS_FILE [--length N] [--c
 
 The prompt is repeated to --length IDs (default 160, so chunks reach both
 short-attention plans). For several chunk schedules, Python prefills it as
-tools/native_generate.py does: NativeForward.forward per chunk, then, with
+tests/reference/reference_generate.py does: NativeForward.forward per chunk, then, with
 the draft head, NativeMTP.prime with each chunk's residual rows and the prompt
 IDs after them. From the same initial state, qd_decoder_prefill must produce
 the same next ID, last residual row, position, bank, PLE history and head
@@ -21,6 +21,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_decode import NativeDecoder, NativeModel, head_state, persistent_state  # noqa: E402
 from native_forward import ForwardDevice, NativeForward  # noqa: E402
 from native_mtp import NativeMTP  # noqa: E402

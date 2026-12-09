@@ -1,12 +1,12 @@
 """The Python runner with prompt chunks above 8 rows, as a test reference.
 
-Usage: python tests/large_chunk_reference.py MODEL --chunk 2048 --ids ... [native_generate.py flags]
+Usage: python tests/large_chunk_reference.py MODEL --chunk 2048 --ids ... [reference_generate.py flags]
 
-tools/native_generate.py accepts at most 8-row chunks. This wrapper raises
+tests/reference/reference_generate.py accepts at most 8-row chunks. This wrapper raises
 that limit in its own process only, and lets PLE take chunks above 8 rows
 with Stage.linear's staged projection. The large-row kernels read the mapped,
 byte-aligned checkpoint directly; a kernel that cannot still fails the
-device's check rather than copying weights. It then runs native_generate.py
+device's check rather than copying weights. It then runs reference_generate.py
 unchanged, so --python-prefill, --python-decode, --force-ids and
 --boundaries produce the reports tools/check_accuracy.py judges against pinned
 oMLX (tools/forward_reference.py). It is the reference for porting large
@@ -25,9 +25,11 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-TOOLS = Path(__file__).resolve().parents[1] / "tools"
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
 
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 import native_forward  # noqa: E402
 import native_ple  # noqa: E402
 import native_stages  # noqa: E402
@@ -149,8 +151,8 @@ def main():
         return flush(self)
 
     native_forward.ForwardDevice.flush = guarded_flush
-    sys.argv = [str(TOOLS / "native_generate.py"), *sys.argv[1:]]
-    runpy.run_path(str(TOOLS / "native_generate.py"), run_name="__main__")
+    sys.argv = [str(ROOT / "tests" / "reference" / "reference_generate.py"), *sys.argv[1:]]
+    runpy.run_path(str(ROOT / "tests" / "reference" / "reference_generate.py"), run_name="__main__")
 
 
 if __name__ == "__main__":

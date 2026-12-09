@@ -3,7 +3,7 @@
 Usage: python tests/native_state_test.py MODEL IDS_FILE [--tokens N] [--capacity C]
 
 One decode model is bound to the Python runner's state buffers, as
-tools/native_generate.py does. A second gets the same C-bound weights and
+tests/reference/reference_generate.py does. A second gets the same C-bound weights and
 creates every state and I/O role itself (qd_model_own_state); it is driven
 through the C API alone. Fresh, every role the Python model binds must exist
 in the C model, at least as large and zero-filled like the Python state. Then,
@@ -22,6 +22,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_decode import (NativeDecoder, NativeModel, batch_state, head_state,  # noqa: E402
                            persistent_state, ple_tables)
 from native_forward import ForwardDevice, NativeForward  # noqa: E402

@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 import mlx.core as mx
 import numpy as np
 from memory_probe import MemoryProbe, wait_for_idle_memory
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, Stage, Weights
 from pin_check import digest, verify_gate_bundle
 from prefill_hooks import flatten
