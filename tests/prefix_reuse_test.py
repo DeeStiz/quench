@@ -20,10 +20,11 @@ IM_END, EOS = 248046, 248044
 
 
 class Engine:
-    def __init__(self, cli, model, metallib, capacity, chunk):
+    def __init__(self, cli, model, metallib, capacity, chunk, scratch_limit=0):
         self.p = subprocess.Popen([cli], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert self.send({"open": {"model": str(model), "metallib": metallib,
-                                   "capacity": capacity, "chunk": chunk}})["opened"]
+                                   "capacity": capacity, "chunk": chunk,
+                                   "scratch_limit": scratch_limit}})["opened"]
 
     def send(self, command):
         self.p.stdin.write(json.dumps(command) + "\n")

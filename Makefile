@@ -35,6 +35,11 @@ reuse-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib 256 6000
 	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 14000
 
+# Graph scratch over a long served conversation (GPU).
+.PHONY: scratch-test
+scratch-test: build/stream_cli build/stages.metallib
+	$(PYTHON) tests/scratch_growth_test.py $(MODEL) build/stream_cli build/stages.metallib 60000
+
 # The C chat rendering and tool-call reading against the checkpoint's Python.
 .PHONY: chat-test
 chat-test: build/chat_cli
