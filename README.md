@@ -53,7 +53,7 @@ Phase 1 is a vertical Qwen4 prototype on the M5 Max. Phase 2 generalizes it.
 0. **Baselines and fixtures.** Done. oMLX 0.8.6rc1 is pinned as the reference ([baseline](docs/baseline.md)).
 1. **Checkpoint loader.** Done. C parses and binds the checkpoint, maps the weights and makes them resident.
 2. **Kernel gate.** Run on December 7 ([report](docs/kernel-gate-run.md)). Later work compares whole requests instead ([baseline](docs/baseline.md)).
-3. **Forward pass and speculative decoding.** Done. Prefill in chunks of up to 2,048 rows, sparse attention to position 65,536, and MTP at depths 1–3 with batched verification and copied drafts. It matches the Python reference bit for bit, and its accuracy against oMLX is within oMLX's own variation.
+3. **Forward pass and speculative decoding.** Done. Prefill in chunks of up to 2,048 rows, sparse attention to position 65,536, and MTP at depths 1–3 with batched verification and copied drafts. With `--masked-attention` it matches the Python reference bit for bit, and its accuracy against oMLX is within oMLX's own variation.
 4. **Tokenizer, parsers and sampling.** The tokenizer, chat protocol, tool-call parser and server are done. Sampling, including the creator-recommended defaults and `presence_penalty`, and optional strict-thinking EOS masking are open.
 5. **Memory, I/O and caching.**
    - Done: bounded graph scratch, prefix reuse, conversation parking in RAM, and prefill save points.

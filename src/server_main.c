@@ -2,7 +2,8 @@
 //
 // quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
 //   [--api-key KEY | --api-key-file PATH] [--capacity N (65,536)]
-//   [--no-reuse] [--park N (8)] [--park-gib GIB (8)] [--metallib PATH]
+//   [--no-reuse] [--park N (8)] [--park-gib GIB (8)] [--keep-warm S (300)]
+//   [--metallib PATH]
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models, GET /health.
@@ -42,6 +43,7 @@ typedef struct {
   int reuse;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
+  double warm;     // seconds after a request to keep the GPU busy; 0 for off
   // Default sampling for requests that leave it out (negative: unset, so
   // thinking and non-thinking replies take their own defaults).
   double temperature, top_p, presence;
@@ -649,17 +651,18 @@ static void chat(server *s, connection *c, request *r) {
     char fork[32] = "";
     if (result.fork)
       snprintf(fork, sizeof fork, ", save point %u", result.fork);
-    // drafts: accepted of proposed (head and copied); gpu: decode GPU time
-    // per output token.
+    // drafts: accepted of proposed (head and copied), then the copied drafts
+    // alone and their blocks; gpu: decode GPU time per output token.
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
-        "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u, gpu %.2f "
+        "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u (copied %u/%u "
+        "in %u blocks), gpu %.2f "
         "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s",
         count, result.reused, sources[result.reuse_source % 5],
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : "",
         c->broken ? " (client left)" : "", wall, sampling.temperature,
         sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
-        result.mtp[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
+        result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
         result.shared, fork);
   }
@@ -732,7 +735,7 @@ static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
-          "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] "
+          "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
@@ -745,7 +748,7 @@ int main(int argc, char **argv) {
   char model_dir[PATH_MAX];
   config cfg = {.model = qd_model_dir(argv[1], model_dir, sizeof model_dir),
                 .capacity = 65536, .reuse = 1, .park = 8,
-                .park_gib = 8, .temperature = -1, .top_p = -1,
+                .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = -1, .top_k = -1};
   const char *host = "127.0.0.1";
   int port = 8090;
@@ -789,6 +792,8 @@ int main(int argc, char **argv) {
       cfg.park = (uint32_t)strtoul(value, NULL, 10);
     else if (!strcmp(a, "--park-gib"))
       cfg.park_gib = strtod(value, NULL);
+    else if (!strcmp(a, "--keep-warm"))
+      cfg.warm = strtod(value, NULL);
     else if (!strcmp(a, "--temperature"))
       cfg.temperature = strtod(value, NULL);
     else if (!strcmp(a, "--top-p"))
@@ -826,7 +831,21 @@ int main(int argc, char **argv) {
   }
   say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s) after %.1f s",
       cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off", now() - t0);
+  // Within cfg.warm seconds of a request, a small submission each second keeps
+  // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
+  // request.
+  double last = now();
   for (;;) {
+    if (cfg.warm > 0 && now() - last < cfg.warm) {
+      struct pollfd p = {.fd = listener, .events = POLLIN};
+      int ready = poll(&p, 1, 1000);
+      if (ready == 0) {
+        qd_engine_warm(s.engine);
+        continue;
+      }
+      if (ready < 0 && errno == EINTR)
+        continue;
+    }
     int fd = accept(listener, NULL, NULL);
     if (fd < 0) {
       if (errno == EINTR)
@@ -840,6 +859,7 @@ int main(int argc, char **argv) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
     handle(&s, fd);
     close(fd);
+    last = now();
   }
   qd_engine_close(s.engine);
   qt_free(s.tokenizer);
