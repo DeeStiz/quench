@@ -1,6 +1,6 @@
 // build/quench-generate: one greedy request from token IDs, entirely in C.
 //
-// quench-generate MODEL --ids ID... [--tokens N] [--chunk N]
+// quench-generate MODEL --ids ID... [--tokens N] [--chunk N (default 2,048)]
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
 //   [--scratch-limit-gib GIB] [--metallib PATH]
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
   if (argc < 2)
     return usage("missing model directory");
   const char *model = argv[1];
-  qd_engine_options o = {.chunk = 4, .prewarm = 1, .overlap = 1};
+  qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0;
   uint32_t *ids = calloc((size_t)argc, sizeof *ids);
   char metallib[PATH_MAX];
@@ -111,6 +111,10 @@ int main(int argc, char **argv) {
     return usage("experimental batch verification requires --mtp");
   if (o.vocab_limit && !o.depth)
     return usage("draft vocabulary requires --mtp");
+  // A chunk longer than the prompt prefills the same single chunk; size the
+  // engine's I/O buffers for the prompt instead.
+  if (o.chunk > count)
+    o.chunk = count;
   o.capacity = count + tokens - 1;
   int thermal[2] = {stage_thermal(), 0};
   char error[512];
