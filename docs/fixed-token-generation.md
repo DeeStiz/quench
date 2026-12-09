@@ -16,7 +16,7 @@ Up to position 65,536, `build/quench-generate` runs the same request without Pyt
 
 The JSON result contains generated IDs and their decoded text, setup time, first-ID latency after setup, and subsequent decode throughput. GPU and CPU time cover the decode interval. CPU time includes work on every process thread. The memory sample is the process footprint reported by macOS. The file-backed pages still consume physical memory while resident.
 
-The runner handles one request at a time and accepts chunks of one to eight tokens. Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
+The runner handles one request at a time and accepts chunks of one to eight tokens; the C prefill (`build/quench-generate`, or `native_generate.py` without `--python-prefill`) takes up to 2,048 ([large chunks](native-engine.md#in-the-engine)). Each DeltaNet layer keeps its recurrent and convolution state. Sparse layers retain keys, values, index entries and positions. The PLE layer reads only the required quantized embedding rows and carries the two-token hash history and the nine-row convolution window between calls.
 
 ## Matched results with expert fusion
 

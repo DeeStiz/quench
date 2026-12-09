@@ -75,10 +75,11 @@ struct qd_decoder {
   uint64_t starts[MAX_SHARDS][3], stops[MAX_SHARDS];
   uint32_t strides[MAX_SHARDS][3];
   int ple_ready;
-  // This step's row reads, for up to eight rows.
-  int32_t piece_fds[8 * 3 * HEADS];
-  uint64_t piece_offsets[8 * 3 * HEADS], piece_targets[8 * 3 * HEADS];
-  uint32_t piece_sizes[8 * 3 * HEADS], pieces;
+  // This step's row reads, for up to the model's largest chunk.
+  uint32_t max_rows;
+  int32_t *piece_fds;
+  uint64_t *piece_offsets, *piece_targets;
+  uint32_t *piece_sizes, pieces;
   dispatch_group_t group;
   int reading;
   volatile int read_status;
@@ -127,7 +128,14 @@ qd_decoder *qd_decoder_new(qd_model *m) {
   for (uint32_t i = 0; i < VARIANTS; ++i)
     d->variants[i].saved = d->variants[i].reuse = -1;
   d->variant_limit = VARIANTS;
-  if (!d->ops || !d->group || qd_binding(m, "io.ids", &d->ids) ||
+  d->max_rows = qd_model_rows(m);
+  size_t pieces = (size_t)d->max_rows * 3 * HEADS;
+  d->piece_fds = malloc(pieces * sizeof *d->piece_fds);
+  d->piece_offsets = malloc(pieces * sizeof *d->piece_offsets);
+  d->piece_targets = malloc(pieces * sizeof *d->piece_targets);
+  d->piece_sizes = malloc(pieces * sizeof *d->piece_sizes);
+  if (!d->ops || !d->group || !d->piece_fds || !d->piece_offsets ||
+      !d->piece_targets || !d->piece_sizes || qd_binding(m, "io.ids", &d->ids) ||
       qd_binding(m, "io.positions", &d->positions) ||
       qd_binding(m, "vocab.token", &d->token) ||
       qd_binding(m, "ple.packed", &d->packed) ||
@@ -147,6 +155,10 @@ void qd_decoder_free(qd_decoder *d) {
     free(d->variants[i].plan);
   }
   free(d->ops);
+  free(d->piece_fds);
+  free(d->piece_offsets);
+  free(d->piece_targets);
+  free(d->piece_sizes);
   if (d->group)
     dispatch_release(d->group);
   free(d);
@@ -225,6 +237,8 @@ static void advance_history(qd_decoder *d, uint32_t history[2],
 // NGramRows.indices for rows tokens after d->history: the file pieces of
 // each token's 16 rows, packed row after row.
 static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
+  if (rows > d->max_rows)
+    return fail(d, "more PLE rows than the largest chunk");
   uint64_t older = d->history[0], last = d->history[1];
   d->pieces = 0;
   for (uint32_t r = 0; r < rows; ++r) {
@@ -668,8 +682,8 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     return fail(d, "PLE tables are not set");
   uint32_t total = 0;
   for (uint32_t c = 0; c < chunk_count; ++c) {
-    if (!chunks[c] || chunks[c] > 8)
-      return fail(d, "prefill chunks take one to eight rows");
+    if (!chunks[c] || chunks[c] > d->max_rows)
+      return fail(d, "a prefill chunk is empty or above the model's largest");
     total += chunks[c];
   }
   if (!count || total != count)
@@ -717,8 +731,12 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     // The head learns each row's residual with the prompt ID that follows.
     uint32_t following = count - done - 1 < rows ? count - done - 1 : rows;
-    if (d->mtp && following && prime_head(d, residual, tokens + 1, following))
-      return -1;
+    // The head folds at most eight rows at a time.
+    for (uint32_t at = 0; d->mtp && at < following; at += 8) {
+      uint32_t part = following - at < 8 ? following - at : 8;
+      if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part))
+        return -1;
+    }
     if (last) {
       *next = *(const uint32_t *)stage_data(d->token);
       if (*next >= VOCAB) {

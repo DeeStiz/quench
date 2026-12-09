@@ -23,6 +23,10 @@ def declare(lib):
     lib.qd_model_new.argtypes = [u, u, ct.POINTER(ct.c_uint8), u]
     lib.qd_model_new.restype = p
     lib.qd_model_free.argtypes = [p]
+    lib.qd_model_max_rows.argtypes = [p, u]
+    lib.qd_model_scratch_limit.argtypes = [p, u64]
+    lib.qd_model_scratch_bytes.argtypes = [p]
+    lib.qd_model_scratch_bytes.restype = u64
     lib.qd_error.argtypes = [p]
     lib.qd_error.restype = ct.c_char_p
     lib.qd_bind.argtypes = [p, ct.c_char_p, u, u64]
@@ -132,11 +136,25 @@ def batch_state(d, engine, vocab, ple):
     return roles
 
 
+def share_storage(d, engine, vocab, rows):
+    """Give every chunk up to rows one set of I/O buffers, as the C graph's
+    roles are bound once: the Python session's storage and embedding buffers
+    for each 32-row tile count up to rows become the largest one's."""
+    padded = (rows + 31) // 32 * 32
+    if padded <= 32:
+        return
+    storage, original = engine._storage(padded), engine._storage
+    engine._storage = lambda tiles: storage if tiles <= padded else original(tiles)
+    buffers = d.persistent_alloc(padded * 4), d.persistent_alloc(padded * 4 * 2048 * 2)
+    for tiles in range(32, padded + 1, 32):
+        vocab.embedding_buffers[tiles, 4] = buffers
+
+
 class NativeModel:
     """A prepared C decode graph bound to the Python runner's buffers."""
 
     def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None, batch=False,
-                 prefill=False):
+                 prefill=False, rows=8):
         d = self.d = device
         self.lib = lib = d.api
         declare(lib)
@@ -160,13 +178,16 @@ class NativeModel:
             for name, handle in ple.params.items():
                 if PLE_PREFIX + name not in self.bound:
                     self.bind(PLE_PREFIX + name, handle)
+            if rows > 8:
+                self.check(lib.qd_model_max_rows(self.handle, rows), "max rows")
+                share_storage(d, engine, vocab, rows)
             boundary, output, gate, _, mixed, positions = engine._storage(32)
             key = 32, 4
             if key not in vocab.embedding_buffers:
                 vocab.embedding_buffers[key] = d.persistent_alloc(32 * 4), d.persistent_alloc(32 * 4 * 2048 * 2)
             ids, embedded = vocab.embedding_buffers[key]
-            # Up to eight rows (a prefill chunk) of 16 packed n-gram rows.
-            self.packed = d.persistent_alloc(8 * 16 * 80) if packed is None else packed
+            # The largest prefill chunk's rows of 16 packed n-gram rows.
+            self.packed = d.persistent_alloc(max(8, rows) * 16 * 80) if packed is None else packed
             roles = {"dummy": d.dummy, "io.ids": ids, "io.embedded": embedded, "io.positions": positions,
                      "io.boundary": boundary, "io.output": output, "io.gate": gate, "io.mixed": mixed,
                      "vocab.scores": vocab.scores, "vocab.winners": vocab.winners, "vocab.token": vocab.token,

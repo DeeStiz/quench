@@ -274,7 +274,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   const qd_engine_options *o = &e->options;
   char *error = e->error;
   size_t size = sizeof e->error;
-  if (!o->capacity || o->depth > 3 || !o->chunk || o->chunk > 8 ||
+  if (!o->capacity || o->depth > 3 || !o->chunk || o->chunk > QD_MAX_CHUNK ||
       (o->batch_verify && !o->depth))
     return fail(error, size, "invalid engine options");
   uint8_t kinds[LAYERS];
@@ -297,6 +297,10 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (qd_model_bind_weights(e->model, e->backbone) ||
       (e->mtp && qd_model_bind_weights(e->model, e->mtp)))
     return model_error(e, "bind weights");
+  if (qd_model_max_rows(e->model, o->chunk))
+    return model_error(e, "chunk");
+  qd_model_scratch_limit(e->model, o->scratch_limit ? o->scratch_limit
+                                                     : QD_ENGINE_SCRATCH_LIMIT);
   qd_model_own_state(e->model, o->depth && o->batch_verify);
   if (qd_prepare(e->model))
     return model_error(e, "prepare");
@@ -422,6 +426,8 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   r->overlapped = qd_decoder_overlapped(d) - overlapped;
   r->variants = qd_decoder_variants(d);
   r->evictions = qd_decoder_evictions(d);
+  r->scratch_bytes = qd_model_scratch_bytes(e->model);
+  r->chunk_seconds = seconds;
   e->failed = 0;
   return 0;
 }
