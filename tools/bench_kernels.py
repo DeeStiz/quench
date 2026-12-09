@@ -118,7 +118,7 @@ for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048),
         CASES[f"rows_q8_r{per} {label} {k}x{n}"] = case_rows(f"affine_vector_rows_q8_r{per}", n, k, per)
 
 
-for total in (2100, 8300):
+for total in (2100, 8300, 65000):
     for kernel in ("index_scores_reduced_32x128", "select_blocks", "attention_partial", "attention_gate"):
         CASES[f"{kernel} {total}"] = case_sparse(kernel, total)
 def main():

@@ -116,6 +116,50 @@ Three alternating fresh-process rounds against main `5f4e4ab`, 64 tokens, depth 
 
 Plain decode did not change: its PLE read already overlaps the encoding of the step. What remains of MTP host time is mostly the two submissions' commit-to-start and wake latency, about 0.36 ms per block, and the head's encoding; removing a submission would need the verification to read the drafts and their PLE rows on the GPU.
 
+### 64K prefill
+
+`tools/profile_prefill.py` runs one engine request and times the last prefill chunk's barrier intervals with precise GPU timestamps; each interval goes to its first kernel. Relaxed timestamps came back unusable. On main `ea4b4a5`, a 2,048-row chunk at position 6,144 took 429 ms:
+
+| Kernel | Time | Calls |
+| --- | ---: | ---: |
+| `affine_staged_q4_glu` (routed gate and up) | 79 ms | 40 |
+| `delta_qkv_z` | 62 ms | 30 |
+| `affine_staged_q8` | 61 ms | 233 |
+| `affine_staged_q4` (routed down) | 46 ms | 40 |
+| `attention_selected` | 38 ms | 10 |
+| `delta_scan_prefill` | 35 ms | 30 |
+| `hc_combine` | 26 ms | 81 |
+| `projection_wide` | 21 ms | 50 |
+| `residual_write` + `hc_norm` | 20 ms | 160 |
+| `select_blocks` at 63,488 keys | 10–16 ms | 10 |
+
+Three changes, each exact:
+
+- **`hc_up_combine`.** The hyper-connection up projection (256 inputs to four 2,048-wide streams) arranges each 64-channel tile as the four streams of 16 output columns, so each thread finishes `hc_combine` from its own accumulators. The 8,192-wide intermediate never reaches memory.
+- **`hc_merge_norm`.** The residual write and the hyper-connection norm in one pass, as `hc_window_merge_norm` does for one to eight rows.
+- **`select_blocks`.** In the first radix pass, where scores share few top bytes, the lanes of a SIMD group holding the same bin add their count with one atomic. The final pick gives each thread a contiguous slice and uses two block-wide prefix sums instead of a barrier-separated step per 256 blocks. One row at 65,000 keys: 41 → 16 µs; at 8,300: 12.5 → 9.7 µs.
+
+The chain each fusion replaces produces the same bytes on random inputs (`tests/hc_fusion_test.py`, also covering the one-row fusions), and the selections match a NumPy reference with and without ties (`tests/stage_test.py`).
+
+Three alternating fresh processes per build, each after a 60-second cooldown, 65,000 IDs at 2,048-row chunks, thermal state nominal (one main run started fair):
+
+| | Main `ea4b4a5` | New |
+| --- | ---: | ---: |
+| First ID, median | 14.51 s | 13.74 s (−5.3%) |
+| Mean chunk, chunks 2–9 | 0.432 s | 0.410 s |
+| Mean chunk, the eight before the last | 0.477 s | 0.453 s |
+| Peak footprint | 5.44 GiB | 5.33 GiB |
+
+Both builds emitted the same IDs. Chunk time rises through the prompt, but under sustained load every kernel slows alike (the routed GLU from 79 to 91 ms in the late chunk), so most of the rise is clock, not position; attention and block selection add the rest.
+
+The oMLX server's prompt evaluation on its frozen 65,536-token tool request took 12.64 s, about 0.39 s per 2,048-row chunk ([request timing](prefill-request-timing.md)); that request no longer exists here, so the per-chunk time is the comparison. Tried and not kept:
+
+- **4,096-row chunks** (`QD_MAX_CHUNK` raised): 0.79 s per 4,096 rows against 2 × 0.405 s, with scratch nearly doubled.
+- **128-row expert runs** with the 128-row staged kernels, so each expert's weights are unpacked once: the routed GLU slowed from 79 to 101 ms.
+- **Prefetching expert weights two K steps ahead**: 79 → 84 ms.
+
+The routed projections reach about 1 TFLOP/s: with about 64 rows per expert, unpacking each 64-channel weight tile costs more than its matrix work. Closing the rest of the gap to 0.39 s needs a different routed-expert kernel.
+
 ## Reproduce
 
 See [Checking a completion](fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:

@@ -734,13 +734,10 @@ class Stage:
             x = self.output_buffer("output.1", self.padded * 8192 * 2)
         norm = d.alloc(self.padded * 8192 * 2)
         if write is not None:
-            if window:
-                # residual_write and hc_window_norm in one dispatch (src/stages.metal).
-                d.op("hc_window_merge_norm", [self.x, *write, self.weight("hc_norm.weight"), x, norm],
-                     [], (r * 4, 1, 1), 256)
-            else:
-                d.flat("residual_write", [self.x, *write, x], r * 8192, r)
-        if write is None or not window:
+            # residual_write and the norm in one dispatch (src/stages.metal).
+            d.op("hc_window_merge_norm" if window else "hc_merge_norm",
+                 [self.x, *write, self.weight("hc_norm.weight"), x, norm], [], (r * 4, 1, 1), 256)
+        else:
             d.op(
                 "hc_window_norm" if window else "hc_norm", [x, self.weight("hc_norm.weight"), norm],
                 [], (r * 4, 1, 1), 256
@@ -756,11 +753,15 @@ class Stage:
             active = d.alloc(self.padded * 256 * 2) if window else low
             d.flat("hc_window_low" if window else "hc_low", [low, active], r * 256, r * 256)
         mixed = self.output_buffer("output.0", self.padded * 2048 * 2)
-        up = self.window_affine("input_mix_weight_up", 256, 8192) if window else None
-        if up:
+        up = self.window_affine("input_mix_weight_up", 256, 8192)
+        if up and window:
             # The up projection and hc_window_mix in one dispatch.
             d.op("hc_window_up8_mix", [active, *up[0], norm, mixed], [256, 8192, up[1]],
                  (2048, r, 1), 128)
+        elif up:
+            # The up projection and hc_combine in one dispatch (src/staged.metal).
+            d.op("hc_up_combine", [active, *up[0], norm, mixed], [256, self.padded, up[1], r],
+                 (2048 // 16, (self.padded + 63) // 64, 1), 128)
         else:
             mix = self.linear(active, "input_mix_weight_up", 256)
             if window:

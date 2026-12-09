@@ -67,6 +67,7 @@ build/stages.metallib: $(STAGE_AIR)
 
 stage-test: stage-probe
 	$(PYTHON) tests/stage_test.py
+	$(PYTHON) tests/hc_fusion_test.py
 
 .PHONY: forward-test
 forward-test: stage-test

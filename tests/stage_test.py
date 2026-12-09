@@ -734,6 +734,26 @@ class StageTest(unittest.TestCase):
             expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
             np.testing.assert_array_equal(actual, expected)
 
+    def test_sparse_selection_long_rows(self):
+        # Rows far past 512 blocks, with distinct scores and with heavy ties:
+        # the 512 highest, earliest first among equal scores, in index order.
+        d = self.d
+        rng = np.random.default_rng(81)
+        for total in (8300, 65000):
+            rows = 3
+            past, width = total - rows, (total // 4 + 31) // 32 * 32
+            for tied in (False, True):
+                scores = np.abs(rng.standard_normal((rows, width))).astype(np.float32)
+                if tied:
+                    scores = np.round(scores * 4) / 4
+                picks = d.alloc(rows * 512 * 4)
+                d.op("select_blocks", [d.upload(scores), picks], [past, width], (rows, 1, 1), 256)
+                d.run()
+                for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
+                    valid = (past + row + 1) // 4
+                    expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
+                    np.testing.assert_array_equal(actual, expected, f"{total} keys, tied={tied}")
+
     def test_single_token_convolution_carries_history(self):
         d = self.d
         prior = np.repeat(np.array([0x3F80, 0x4000, 0x4040], np.uint16), 8192)

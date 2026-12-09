@@ -69,6 +69,8 @@ static const qd_signature signatures[] = {
     {"hc_norm", 3, BIT(2), 0},
     {"hc_low", 2, BIT(1), 0},
     {"hc_combine", 3, BIT(2), 0},
+    {"hc_merge_norm", 6, BIT(4) | BIT(5), 0},
+    {"hc_up_combine", 6, BIT(5), BIT(1) | BIT(2) | BIT(3)},
     {"hc_injection", 2, BIT(1), 0},
     {"hc_prefill_inject_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_staged_q4", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},

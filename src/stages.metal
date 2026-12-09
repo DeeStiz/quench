@@ -113,6 +113,43 @@ kernel void hc_norm(device const B *x, device const B *weight, device B *y,
     y[base + j] =
         B(float(x[base + j]) * inv * (1.f + float(weight[(base + j) % 8192])));
 }
+// residual_write followed by hc_norm for rows above eight: each threadgroup
+// writes one row's 2,048-value stream of the merged residual and normalizes
+// it with the values it just computed. p: rows.
+kernel void hc_merge_norm(device const B *x, device const B *branch,
+                          device const B *gate, device const B *weight,
+                          device B *merged, device B *y, GROUP, LANE,
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float partial[8];
+  uint base = g.x * 2048, row = g.x / 4, stream = g.x % 4;
+  float gain = float(gate[row * 4 + stream]);
+  B values[8];
+  float sum = 0;
+  for (uint t = 0; t < 8; t++) {
+    uint j = tid + t * 256;
+    B v = B(float(x[base + j]) +
+            rounded_bf(float(branch[row * 2048 + j]) * gain));
+    merged[base + j] = v;
+    values[t] = v;
+    float f = v;
+    sum = fma(f, f, sum);
+  }
+  sum = simd_sum(sum);
+  if (!lane)
+    partial[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  sum = 0;
+  for (uint j = 0; j < 8; j++)
+    sum += partial[j];
+  float ms = sum / 2048.f + 1e-6f;
+  float inv = precise::rsqrt(ms);
+  for (uint t = 0; t < 8; t++) {
+    uint j = tid + t * 256;
+    y[base + j] =
+        B(float(values[t]) * inv * (1.f + float(weight[(base + j) % 8192])));
+  }
+}
 kernel void hc_low(device const B *x, device B *y, PARAM, GLOBAL) {
   if (i < p[0])
     y[i] = (x[i] * B(.25f)) * gate_probability(x[i] * B(.25f));

@@ -582,6 +582,9 @@ static MTL4TimestampGranularity stampGranularity;
 static uint32_t stampCount;
 static uint32_t stampOps[STAMP_CAPACITY];
 static double stampSeconds[STAMP_CAPACITY];
+// Each interval's first kernel, kept because the op list is truncated after
+// a submission.
+static char stampKernels[STAMP_CAPACITY][48];
 // mode 0 disables stamps, 1 requests precise and 2 relaxed timestamps.
 int stage_profile_dispatches(uint32_t mode) {
   if (mode == 0 || mode > 2) {
@@ -628,6 +631,7 @@ static BOOL skipped(StageOp *op) {
 uint32_t stage_stamp_count(void) { return stampCount; }
 uint32_t stage_stamp_op(uint32_t k) { return k < stampCount ? stampOps[k] : UINT32_MAX; }
 double stage_stamp_seconds(uint32_t k) { return k < stampCount ? stampSeconds[k] : -1; }
+const char *stage_stamp_kernel(uint32_t k) { return k < stampCount ? stampKernels[k] : NULL; }
 const char *stage_op_kernel(uint32_t i) {
   return i < ops.count ? ops[i].kernel.UTF8String : NULL;
 }
@@ -681,6 +685,7 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
         BOOL next = stamp_selected(op);
         if ((selected || next) && nstamps + 1 < STAMP_CAPACITY) {
           stampOps[nstamps] = i;
+          snprintf(stampKernels[nstamps], sizeof stampKernels[0], "%s", op.kernel.UTF8String);
           [enc writeTimestampWithGranularity:stampGranularity
                                     intoHeap:stamps
                                      atIndex:nstamps++];
@@ -698,6 +703,7 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
                  beforeEncoderStages:MTLStageDispatch
                    visibilityOptions:MTL4VisibilityOptionDevice];
       stampOps[nstamps] = end;
+      stampKernels[nstamps][0] = 0;
       [enc writeTimestampWithGranularity:stampGranularity
                                 intoHeap:stamps
                                  atIndex:nstamps++];
