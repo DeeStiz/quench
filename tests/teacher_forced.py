@@ -19,6 +19,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import large_chunk_reference as large  # noqa: E402
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 import native_forward  # noqa: E402
 
 LAYER = re.compile(r"\.layers\.(\d+)$")

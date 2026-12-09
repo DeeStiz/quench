@@ -7,6 +7,7 @@ from pathlib import Path
 
 import mlx.core as mx
 from memory_probe import MemoryProbe
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, Stage, Weights
 from pin_check import verify_gate_bundle
 from stage_replay import load_boundary

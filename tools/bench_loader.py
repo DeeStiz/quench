@@ -17,6 +17,7 @@ import mlx.core as mx
 import numpy as np
 
 from memory_probe import MemoryProbe, host_state
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import Device, SOURCES
 
 WIDTH = 32

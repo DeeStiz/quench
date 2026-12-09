@@ -3,7 +3,7 @@
 Usage: python tools/check_accuracy.py REFERENCE CANDIDATE [--floor OTHER...] [--slack 2]
 
 Each argument is a boundaries directory with its report: tools/forward_reference.py
-writes reference.json inside it; save the tools/native_generate.py report as
+writes reference.json inside it; save the tests/reference/reference_generate.py report as
 report.json inside it or as DIR.json beside it. The runs must share the input
 IDs; chunk schedules may differ.
 

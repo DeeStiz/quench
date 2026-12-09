@@ -8,12 +8,14 @@ import ctypes as ct
 import json
 import os
 from pathlib import Path
+import sys
 import stat
 import subprocess
 import weakref
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))  # shared tools
 from bench_loader import mapped_spans
 from checkpoint_weights import file_extent
 from native_stages import AttentionCache, Device, Stage, masked_attention_partitions, tiles

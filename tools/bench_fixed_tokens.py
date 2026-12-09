@@ -11,6 +11,7 @@ from pin_check import PIN, digest
 from prompt_chunks import prompt_chunks
 
 TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
 CASES = {"japan": ([279, 6511, 314, 6124], 4), "coffee": ([34, 2492, 933, 220], 1)}
 
 
@@ -25,7 +26,7 @@ def run_arm(arm, case, folder, args):
         command = [*prefix, TOOLS / "mtp_reference.py", args.model, args.bundle,
                    "--mtp", str(args.depth if arm == "omlx-mtp" else 0)]
     else:
-        command = [*prefix, TOOLS / "native_generate.py", args.model, "--omlx-prefill-schedule"]
+        command = [*prefix, ROOT / "tests" / "reference" / "reference_generate.py", args.model, "--omlx-prefill-schedule"]
         if arm == "quench-mtp":
             command.extend(["--mtp", str(args.depth)])
     command.extend(["--ids", *map(str, ids), "--chunk", str(width), "--tokens", str(args.tokens)])

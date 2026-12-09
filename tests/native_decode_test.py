@@ -21,6 +21,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 import native_stages  # noqa: E402
 from native_forward import ForwardDevice, NativeForward  # noqa: E402
 from native_ple import NativePLE  # noqa: E402

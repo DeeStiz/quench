@@ -1,13 +1,22 @@
-"""Greedy fixed-token Qwen4 generation using native Metal for every model layer."""
+"""Test oracle: the Python runner's greedy fixed-token request, as a report.
+
+Not an engine. build/quench-generate serves requests; this driver runs the
+Python runner the C engine was ported from (tests/reference) so the parity and
+accuracy checks can compare against it, alone or mixed with the C loops
+(--python-prefill, --python-decode, --c-prefill). It prints a JSON report of
+IDs, stats and timings, and with --boundaries saves per-step layer residuals
+and logits for tools/check_accuracy.py. It outputs IDs only, no text.
+"""
 import argparse
-import base64
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import sys
 from time import perf_counter, process_time
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))  # shared tools
 from memory_probe import MemoryProbe
 from native_forward import ForwardDevice, NativeForward
 from native_decode import LIMIT, NativeDecoder, NativeModel
@@ -17,26 +26,7 @@ from native_stages import Weights
 from native_vocabulary import NativeVocabulary
 from prompt_chunks import prompt_chunks
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def decode_ids(checkpoint, ids):
-    """Decode the installed Qwen4 byte vocabulary, including split UTF-8 tokens."""
-    config = json.loads((checkpoint / "tokenizer_config.json").read_bytes())
-    wanted = set(ids)
-    pieces = {int(k): v["content"].encode() for k, v in config["added_tokens_decoder"].items()
-              if int(k) in wanted}
-    with (checkpoint / "tiktoken.model").open("rb") as stream:
-        for line in stream:
-            raw, rank = line.split()
-            ident = int(rank)
-            if ident in wanted:
-                pieces[ident] = base64.b64decode(raw, validate=True)
-            if len(pieces) == len(wanted):
-                break
-    if wanted - pieces.keys():
-        raise ValueError("generated ID absent from the checkpoint tokenizer")
-    return b"".join(pieces[i] for i in ids).decode("utf-8", errors="replace")
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def generate(a, device, resources):
@@ -48,7 +38,7 @@ def generate(a, device, resources):
     resources.callback(ple.close)
     engine = NativeForward(device, weights, len(a.ids) + a.tokens - 1, ple)
     head = (NativeMTP(device, engine, vocab, a.model, engine.capacity,
-                      full_history=a.full_mtp_history, draft_vocab_limit=a.experimental_draft_vocab) if a.mtp else None)
+                      full_history=False, draft_vocab_limit=a.experimental_draft_vocab) if a.mtp else None)
     device.reuse_decode_layers = not a.rebuild_layers
     device.direct_outputs = not a.copy_boundaries
     device.fuse_decode_experts = not a.unfused_experts
@@ -59,8 +49,7 @@ def generate(a, device, resources):
     # while every position stays in the short-context graph; otherwise
     # Python runs it all.
     native_mtp = None
-    if (head and not diagnostics and not a.full_mtp_history
-            and a.mtp <= 3 and len(a.ids) + a.tokens - 1 <= LIMIT):
+    if (head and not diagnostics and a.mtp <= 3 and len(a.ids) + a.tokens - 1 <= LIMIT):
         model = NativeModel(device, weights, engine, vocab, ple, head=head,
                             batch=a.experimental_batch_verify, prefill=not a.python_prefill, rows=a.chunk)
         resources.callback(model.close)
@@ -260,14 +249,12 @@ def main():
     p.add_argument("--chunk", type=int, default=4)
     p.add_argument("--omlx-prefill-schedule", action="store_true",
                    help="reserve the last prompt token for a singleton forward as in oMLX BatchGenerator")
-    p.add_argument("--mtp", type=int, choices=range(8), default=0, metavar="DEPTH",
-                   help="enable the checkpoint draft head with a depth from 1 to 7")
+    p.add_argument("--mtp", type=int, choices=range(4), default=0, metavar="DEPTH",
+                   help="enable the checkpoint draft head with a depth from 1 to 3, as the C engine")
     p.add_argument("--experimental-batch-verify", action="store_true",
                    help="verify draft blocks with chunked arithmetic that can change greedy IDs")
     p.add_argument("--experimental-draft-vocab", type=int, metavar="SIZE",
                    help="restrict draft guesses to the first SIZE token IDs; verification remains full vocabulary")
-    p.add_argument("--full-mtp-history", action="store_true",
-                   help="measure full draft-head execution for confirmed history")
     p.add_argument("--copy-boundaries", action="store_true",
                    help="copy each layer output into the next layer's persistent scratch")
     p.add_argument("--python-decode", action="store_true",
@@ -296,8 +283,6 @@ def main():
         p.error("experimental batch verification requires --mtp")
     if a.experimental_draft_vocab is not None and (not a.mtp or not 1 <= a.experimental_draft_vocab <= NativeVocabulary.size):
         p.error("draft vocabulary requires --mtp and a size within the full vocabulary")
-    if a.full_mtp_history and not a.mtp:
-        p.error("full draft-head history requires --mtp")
     if a.force_ids and (not a.python_decode or a.mtp or len(a.force_ids) < a.tokens - 1):
         p.error("--force-ids needs --python-decode, no MTP and one ID per decode step")
     if not 1 <= a.chunk <= 2048 or a.tokens < 1:
@@ -318,7 +303,6 @@ def main():
             result = generate(a, device, resources)
         thermal.append(device.api.stage_thermal())
         result.update(thermal=thermal, peak_process_bytes=mem.peak, memory_samples=mem.count, swapout_delta=mem.swapout_delta)
-        result["text"] = decode_ids(a.model, result["generated_ids"])
         print(json.dumps(result, ensure_ascii=False))
     finally:
         device.close()
