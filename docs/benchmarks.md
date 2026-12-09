@@ -28,7 +28,7 @@ The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would
 Run the capture with the installed TokenAI oQ4 checkpoint and a Python 3.15 environment containing the publisher tokenizer’s dependencies. The verified versions are Transformers 5.25.1, tiktoken 0.14.0, and tokenizers 0.23.3. Choose an existing output directory outside Git and the checkpoint. For example, from the repository root:
 
 ```sh
-HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp" "$TMPDIR/qwen4-inputs.json"
+HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp" "$TMPDIR/qwen4-inputs.json"
 ```
 
 The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the oMLX revision used for the timing run. Tokenization is offline and needs no model server. The December 7 run used this manifest for four short activation fixtures and captured stage boundaries on a separate 64K serving request. Speculative draft replay remains pending. [Capture and replay](kernel-gate-run.md#reproduce-the-run)
