@@ -695,7 +695,19 @@ static pool *find_pool(qd_model *m, uint64_t size) {
   return p;
 }
 
+// Scratch sizes are rounded up to a power of two (at least 16 KiB). Graphs
+// for different row counts and positions then share buffers instead of each
+// keeping its own: a served conversation prefills a different number of rows
+// every turn, and exact sizes grew scratch without bound.
+static uint64_t size_class(uint64_t size) {
+  uint64_t c = 16384;
+  while (c < size)
+    c <<= 1;
+  return c;
+}
+
 static uint32_t alloc(qd_model *m, uint64_t size) {
+  size = size_class(size);
   pool *p = find_pool(m, size);
   if (!p) {
     fail(m, "out of memory");

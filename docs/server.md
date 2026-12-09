@@ -67,6 +67,7 @@ For opencode, add a provider such as:
 | `make tokenizer-test MODEL=... PYTHON=...` | `src/tokenizer.c` against tiktoken on every Unicode scalar in several contexts, 40,000 random strings, whitespace runs, the repository's sources and special tokens (1,152,267 cases), and every ID's bytes |
 | `make chat-test MODEL=... PYTHON=...` | `src/chat.c` rendering against `encoding_qwen4.py` (tools, tool-result reordering, efforts, preserved and dropped reasoning, JSON number and escape formatting, errors) and tool-call reading against `qwen4_detector.py` |
 | `make reuse-test MODEL=... PYTHON=...` | `qd_engine_stream` with reuse against a fresh engine with the same prefill chunk boundaries: snapshot reuse, an exact repeat, a cancelled request, an unrelated prompt in between, and continuing from the output (against one-row prefill of it) |
+| `make scratch-test MODEL=... PYTHON=...` | Graph scratch over a 93-turn conversation growing to 60,000 positions with turns of 20–1,800 new IDs: at most 1.30 GiB (before rounding scratch sizes it reached 14 GiB by 36,000 positions and the GPU ran out of memory) |
 | `tests/server_test.py URL` | A running server: plain and streamed replies, a tool call and its follow-up turn, a stop string, errors, a client leaving mid-stream, and a 36,000-token tool-style prompt with its follow-up |
 
 The Python is the oMLX environment, which has tiktoken (`$PY` in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max)).
