@@ -45,6 +45,10 @@ typedef struct {
   uint32_t copy_limit;    // copied drafts per block, 1-7; 0 for
                           // QD_ENGINE_COPY_LIMIT
   int prime_parts;        // prime the draft head in eight-row folds
+  // qd_engine_stream: conversations kept in host memory when another
+  // request takes the caches over (0 for none), and the bytes they may use.
+  uint32_t park_count;
+  uint64_t park_bytes;
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -62,9 +66,17 @@ typedef struct {
   // qd_engine_stream: prompt positions taken from earlier state, where they
   // came from (QD_REUSE_*) and IDs generated.
   uint32_t reused, reuse_source, generated;
+  // Conversations parked in host memory after the request, their bytes, and
+  // the seconds spent parking and restoring for it.
+  uint32_t parked;
+  uint64_t parked_bytes;
+  double park_s;
+  uint32_t shared; // prompt IDs shared with the resident or a parked
+                   // conversation (with parking), reusable or not
 } qd_engine_result;
 
-enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT };
+enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
+       QD_REUSE_PARKED };
 
 typedef struct qd_engine qd_engine;
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
@@ -84,6 +96,12 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 // of a recent prompt's prefill. Without reuse every request starts from
 // zeroed state as qd_engine_generate does. splits (tests) force prefill chunk
 // boundaries at those positions.
+//
+// With park_count, a request that would overwrite the state of another
+// conversation first copies that conversation's deepest state (rolling state,
+// and the attention and draft-head caches up to its length) to host memory;
+// a later request that continues a parked conversation copies it back
+// instead of prefilling it again (QD_REUSE_PARKED).
 typedef struct {
   const uint32_t *ids;
   uint32_t count, max_tokens;

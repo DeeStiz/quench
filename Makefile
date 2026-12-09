@@ -35,6 +35,14 @@ reuse-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib 256 6000
 	$(PYTHON) tests/prefix_reuse_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 14000
 
+# Switching conversations restores parked state exactly (GPU).
+.PHONY: park-test
+park-test: build/stream_cli build/stages.metallib
+	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib
+	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 256
+	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 5
+	$(PYTHON) tests/park_replay_test.py $(MODEL) build/stream_cli build/stages.metallib
+
 # Graph scratch over a long served conversation (GPU).
 .PHONY: scratch-test
 scratch-test: build/stream_cli build/stages.metallib

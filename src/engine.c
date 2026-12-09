@@ -25,7 +25,26 @@ int stage_open(const char *path);
 void stage_close(void);
 
 enum { LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
-       SNAPSHOTS = 4 };
+       SNAPSHOTS = 4, MAX_PARKED = 16, CACHE_PARTS = 7 * (LAYERS + 1),
+       // A shorter conversation is cheaper to prefill again than to keep.
+       PARK_MIN = 1024 };
+
+// A buffer indexed by position: heads blocks of stride bytes, each holding
+// unit bytes for every per positions.
+typedef struct {
+  uint32_t handle, heads, per;
+  uint64_t stride, unit;
+} cache_part;
+
+// A conversation's state in host memory: the rolling state of bank, then the
+// position-indexed caches for its len IDs; carry is the last row's residual.
+typedef struct {
+  uint32_t *ids, len, bank;
+  uint8_t *data;
+  uint64_t bytes, tick;
+  uint16_t carry[8192];
+  int valid;
+} parked;
 
 // The rolling state after a prompt's prefill, with what continues from it:
 // the greedy first ID and the last row's residual.
@@ -60,6 +79,11 @@ struct qd_engine {
   uint16_t live_carry[8192];
   snapshot snapshots[SNAPSHOTS];
   uint64_t tick;
+  uint32_t live_bank;
+  // Parking (qd_engine_stream with park_count).
+  cache_part parts[CACHE_PARTS];
+  uint32_t part_count;
+  parked parks[MAX_PARKED];
   char error[512];
 };
 
@@ -297,6 +321,58 @@ static int decoder_error(qd_engine *e, const char *what) {
               qd_decoder_error(e->decoder));
 }
 
+size_t stage_length(unsigned index);
+
+// The position-indexed caches of each attention layer and the draft head:
+// keys and values (two heads of 256 bf16 per position), index keys (128 bf16)
+// and positions, and above 2,048 keys the block bank (one row per four
+// positions). See attention_append and pool_index.
+static int find_parts(qd_engine *e, const uint8_t *kinds) {
+  static const struct {
+    const char *name;
+    uint32_t heads, per, unit;
+    int optional;
+  } shapes[] = {{"keys", 2, 1, 512, 0},      {"values", 2, 1, 512, 0},
+                {"index", 1, 1, 256, 0},     {"positions", 1, 1, 4, 0},
+                {"bank", 1, 4, 256, 1},      {"pooled", 1, 4, 256, 1},
+                {"block_positions", 1, 4, 4, 1}};
+  uint64_t capacity = e->options.capacity;
+  e->part_count = 0;
+  for (uint32_t i = 0; i <= LAYERS; ++i) {
+    char state[32], name[64];
+    if (i < LAYERS && !kinds[i])
+      continue;
+    if (i == LAYERS && !e->options.depth)
+      break;
+    if (i < LAYERS)
+      snprintf(state, sizeof state, "state.layers.%u", i);
+    else
+      snprintf(state, sizeof state, "state.mtp");
+    for (size_t j = 0; j < sizeof shapes / sizeof *shapes; ++j) {
+      uint32_t handle;
+      snprintf(name, sizeof name, "%s.%s", state, shapes[j].name);
+      if (qd_binding(e->model, name, &handle)) {
+        if (shapes[j].optional)
+          continue;
+        return -1;
+      }
+      cache_part *c = &e->parts[e->part_count++];
+      c->handle = handle;
+      c->heads = shapes[j].heads;
+      c->per = shapes[j].per;
+      c->unit = shapes[j].unit;
+      uint64_t rows = (capacity + c->per - 1) / c->per;
+      c->stride = rows * c->unit;
+      // The buffer must hold every head at that stride; with two heads its
+      // length fixes the stride.
+      uint64_t length = stage_length(handle);
+      if (c->heads > 1 ? length != c->heads * c->stride : length < c->stride)
+        return -1;
+    }
+  }
+  return 0;
+}
+
 static int setup(qd_engine *e, const char *directory, const char *metallib) {
   const qd_engine_options *o = &e->options;
   char *error = e->error;
@@ -357,6 +433,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (!(e->live = malloc((size_t)o->capacity * sizeof *e->live)))
       return fail(error, size, "out of memory");
   }
+  if (o->park_count && find_parts(e, kinds))
+    return fail(error, size, "cannot find the attention caches to park");
   if (!(e->decoder = qd_decoder_new(e->model)))
     return fail(error, size, "cannot create the decoder");
   const qd_ple_tables *t = &e->ple;
@@ -562,6 +640,152 @@ static int prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
   return len <= count && !memcmp(a, ids, (size_t)len * sizeof *a);
 }
 
+
+static uint64_t cache_bytes(const qd_engine *e, uint32_t len) {
+  uint64_t bytes = 0;
+  for (uint32_t i = 0; i < e->part_count; ++i) {
+    const cache_part *c = &e->parts[i];
+    bytes += c->heads * ((len + c->per - 1) / c->per) * c->unit;
+  }
+  return bytes;
+}
+
+// Copy the caches for len positions out of the device (save) or in.
+static int cache_copy(qd_engine *e, uint32_t len, uint8_t *data, int save) {
+  for (uint32_t i = 0; i < e->part_count; ++i) {
+    const cache_part *c = &e->parts[i];
+    uint8_t *buffer = stage_data(c->handle);
+    if (!buffer)
+      return -1;
+    uint64_t bytes = (len + c->per - 1) / c->per * c->unit;
+    for (uint32_t h = 0; h < c->heads; ++h, data += bytes) {
+      if (save)
+        memcpy(data, buffer + h * c->stride, bytes);
+      else
+        memcpy(buffer + h * c->stride, data, bytes);
+    }
+  }
+  return 0;
+}
+
+static void drop_parked(parked *p) {
+  free(p->ids);
+  free(p->data);
+  memset(p, 0, sizeof *p);
+}
+
+// Bytes and count of the parked conversations other than skip.
+static uint64_t parked_total(const qd_engine *e, const parked *skip,
+                             uint32_t *count) {
+  uint64_t bytes = 0;
+  *count = 0;
+  for (uint32_t i = 0; i < MAX_PARKED; ++i)
+    if (e->parks[i].valid && &e->parks[i] != skip)
+      bytes += e->parks[i].bytes, ++*count;
+  return bytes;
+}
+
+// The deepest state the device holds: the live sequence or a snapshot.
+typedef struct {
+  const uint32_t *ids;
+  uint32_t len, bank;
+  const uint8_t *rolling; // NULL: the device's bank
+  const uint16_t *carry;
+} point;
+
+static point resident(const qd_engine *e) {
+  point p = {0};
+  if (e->live_ok)
+    p = (point){e->live, e->live_len, e->live_bank, NULL, e->live_carry};
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
+    const snapshot *s = &e->snapshots[i];
+    if (s->valid && s->len > p.len)
+      p = (point){s->ids, s->len, s->bank, s->data, s->hidden};
+  }
+  return p;
+}
+
+// Copy the resident conversation to host memory before a request overwrites
+// it. Skipped (0) when it is short or does not fit; -1 on a device error.
+// keep (the copy the request will restore) is never dropped.
+static int park(qd_engine *e, const point *p, const parked *keep) {
+  const qd_engine_options *o = &e->options;
+  if (p->len < PARK_MIN)
+    return 0;
+  uint64_t bytes = e->state_bytes + cache_bytes(e, p->len);
+  if (bytes > o->park_bytes)
+    return 0;
+  // An earlier copy of the same conversation is superseded.
+  for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+    parked *q = &e->parks[i];
+    if (q != keep && q->valid && q->len <= p->len &&
+        prefix_of(q->ids, q->len, p->ids, p->len))
+      drop_parked(q);
+  }
+  uint32_t limit = o->park_count < MAX_PARKED ? o->park_count : MAX_PARKED, count;
+  // keep is restored and freed right after, so it does not count.
+  while (parked_total(e, keep, &count) + bytes > o->park_bytes || count >= limit) {
+    parked *oldest = NULL;
+    for (uint32_t i = 0; i < MAX_PARKED; ++i)
+      if (&e->parks[i] != keep && e->parks[i].valid &&
+          (!oldest || e->parks[i].tick < oldest->tick))
+        oldest = &e->parks[i];
+    if (!oldest)
+      return 0;
+    drop_parked(oldest);
+  }
+  parked *q = NULL;
+  for (uint32_t i = 0; i < MAX_PARKED && !q; ++i)
+    if (!e->parks[i].valid)
+      q = &e->parks[i];
+  if (!q)
+    return 0;
+  q->ids = malloc((size_t)p->len * sizeof *q->ids);
+  q->data = malloc(bytes);
+  if (!q->ids || !q->data) {
+    drop_parked(q);
+    return 0;
+  }
+  if (p->rolling)
+    memcpy(q->data, p->rolling, e->state_bytes);
+  else if (state_copy(e, p->bank, q->data, 1)) {
+    drop_parked(q);
+    return -1;
+  }
+  if (cache_copy(e, p->len, q->data + e->state_bytes, 1)) {
+    drop_parked(q);
+    return -1;
+  }
+  memcpy(q->ids, p->ids, (size_t)p->len * sizeof *q->ids);
+  memcpy(q->carry, p->carry, sizeof q->carry);
+  q->len = p->len;
+  q->bank = p->bank;
+  q->bytes = bytes;
+  q->tick = ++e->tick;
+  q->valid = 1;
+  return 0;
+}
+
+// Make a parked conversation the live sequence: its state goes back to the
+// device and the decoder continues from its end.
+static int unpark(qd_engine *e, parked *q) {
+  if (state_copy(e, q->bank, q->data, 0) ||
+      cache_copy(e, q->len, q->data + e->state_bytes, 0))
+    return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
+  uint32_t older = q->len >= 2 ? q->ids[q->len - 2] : (uint32_t)e->ple.eos;
+  if (qd_decoder_start(e->decoder, q->len, q->bank, older, q->ids[q->len - 1]))
+    return decoder_error(e, "unpark");
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i)
+    e->snapshots[i].valid = 0;
+  memcpy(e->live, q->ids, (size_t)q->len * sizeof *q->ids);
+  e->live_len = q->len;
+  e->live_bank = q->bank;
+  memcpy(e->live_carry, q->carry, sizeof e->live_carry);
+  e->live_ok = 1;
+  drop_parked(q);
+  return 0;
+}
+
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
                      qd_engine_result *r) {
   const qd_engine_options *o = &e->options;
@@ -589,6 +813,10 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
   // The deepest reusable state.
   uint32_t start = 0, source = QD_REUSE_NONE;
   snapshot *from = NULL;
+  int unparked = 0;
+  double park_begin = now();
+select:
+  start = 0, source = QD_REUSE_NONE, from = NULL;
   if (q->reuse && e->used) {
     if (e->live_ok && e->live_len < count && prefix_of(e->live, e->live_len, ids, count))
       start = e->live_len, source = QD_REUSE_LIVE;
@@ -606,6 +834,44 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
     if (source == QD_REUSE_LIVE)
       from = NULL;
   }
+  if (q->reuse && e->used && e->options.park_count && !unparked) {
+    // A parked conversation this prompt continues further than the device's
+    // state, or a request that overwrites the resident conversation.
+    parked *best = NULL;
+    for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+      parked *p = &e->parks[i];
+      if (p->valid && p->len < count && p->len > start &&
+          (!best || p->len > best->len) && prefix_of(p->ids, p->len, ids, count))
+        best = p;
+    }
+    point here = resident(e);
+    // How much of the prompt the resident or a parked conversation shares,
+    // for the log: a long share with no reuse means a rewritten history.
+    uint32_t share = 0;
+    while (share < here.len && share < count && here.ids[share] == ids[share])
+      ++share;
+    for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+      parked *p = &e->parks[i];
+      uint32_t k = 0;
+      while (p->valid && k < p->len && k < count && p->ids[k] == ids[k])
+        ++k;
+      if (k > share)
+        share = k;
+    }
+    r->shared = share;
+    e->failed = 1;
+    if (here.len > start && park(e, &here, best))
+      return fail(e->error, sizeof e->error, "cannot park the conversation");
+    if (best) {
+      if (unpark(e, best))
+        return -1;
+      unparked = 1;
+      e->failed = 0;
+      goto select;
+    }
+    e->failed = 0;
+  }
+  r->park_s = now() - park_begin;
   e->failed = 1; // until the request completes
   double reset = now();
   if (!q->reuse || !e->used) {
@@ -643,7 +909,7 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
   }
   r->reset_s = now() - reset;
   r->reused = start;
-  r->reuse_source = source;
+  r->reuse_source = unparked && source == QD_REUSE_LIVE ? QD_REUSE_PARKED : source;
   e->used = 1;
   uint32_t *out = malloc((size_t)tokens * sizeof *out);
   if (!out)
@@ -711,12 +977,14 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
     memcpy(e->live, ids, (size_t)count * sizeof *ids);
     memcpy(e->live + count, out, (size_t)(n - 1) * sizeof *out);
     e->live_len = position;
+    e->live_bank = bank;
     memcpy(e->live_carry, qd_decoder_last_hidden(d), sizeof e->live_carry);
     e->live_ok = 1;
   } else {
     e->live_len = 0;
   }
   free(out);
+  r->parked_bytes = parked_total(e, NULL, &r->parked);
   e->failed = 0;
   return 0;
 }
@@ -740,5 +1008,7 @@ void qd_engine_close(qd_engine *e) {
     free(e->snapshots[i].ids);
     free(e->snapshots[i].data);
   }
+  for (uint32_t i = 0; i < MAX_PARKED; ++i)
+    drop_parked(&e->parks[i]);
   free(e);
 }
