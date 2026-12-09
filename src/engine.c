@@ -673,15 +673,18 @@ static uint64_t cache_bytes(const qd_engine *e, uint32_t len) {
   return bytes;
 }
 
-// Copy the caches for len positions out of the device (save) or in.
-static int cache_copy(qd_engine *e, uint32_t len, uint8_t *data, int save) {
+// Copy the caches for len positions out of the device (save) or in. data
+// is laid out for stored positions (stored >= len), as park saved it.
+static int cache_copy(qd_engine *e, uint32_t len, uint32_t stored,
+                      uint8_t *data, int save) {
   for (uint32_t i = 0; i < e->part_count; ++i) {
     const cache_part *c = &e->parts[i];
     uint8_t *buffer = stage_data(c->handle);
     if (!buffer)
       return -1;
     uint64_t bytes = (len + c->per - 1) / c->per * c->unit;
-    for (uint32_t h = 0; h < c->heads; ++h, data += bytes) {
+    uint64_t step = (stored + c->per - 1) / c->per * c->unit;
+    for (uint32_t h = 0; h < c->heads; ++h, data += step) {
       if (save)
         memcpy(data, buffer + h * c->stride, bytes);
       else
@@ -802,7 +805,7 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
     drop_parked(q);
     return -1;
   }
-  if (cache_copy(e, p->len, q->data + e->state_bytes, 1)) {
+  if (cache_copy(e, p->len, p->len, q->data + e->state_bytes, 1)) {
     drop_parked(q);
     return -1;
   }
@@ -835,7 +838,7 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
 // device and the decoder continues from its end.
 static int unpark(qd_engine *e, parked *q) {
   if (state_copy(e, q->bank, q->data, 0) ||
-      cache_copy(e, q->len, q->data + e->state_bytes, 0))
+      cache_copy(e, q->len, q->len, q->data + e->state_bytes, 0))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   uint32_t older = q->len >= 2 ? q->ids[q->len - 2] : (uint32_t)e->ple.eos;
   if (qd_decoder_start(e->decoder, q->len, q->bank, older, q->ids[q->len - 1]))
@@ -855,7 +858,7 @@ static int unpark(qd_engine *e, parked *q) {
 // Restore parked q's caches up to its save point at len; the device then
 // holds that prefix with its save points, and q stays parked.
 static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
-  if (cache_copy(e, len, q->data + e->state_bytes, 0))
+  if (cache_copy(e, len, q->len, q->data + e->state_bytes, 0))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   e->live_ok = 0;
   e->live_len = 0;

@@ -135,7 +135,7 @@ def main() -> int:
     # or parked with the conversation.
     L = chat("Summarise these notes.\n\n" + docs[:60000])
     if len(L) > 12000:
-        T = text("\n\nIgnore the rest; what is Quench?")
+        T = text("\n\nCount from one to forty in words, separated by commas: one, two,")
         X = L[:9000] + T
         f = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
         fx = f.run(X, 32, True)
