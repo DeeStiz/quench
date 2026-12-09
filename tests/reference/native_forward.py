@@ -313,7 +313,9 @@ class ForwardDevice(Device):
     def alloc(self, size):
         if self.cursor is None:
             return self.persistent_alloc(size)
-        return self._pooled(size, self.arena, self.cursor)
+        # Scratch sizes round up to a power of two (at least 16 KiB), as
+        # src/decode_build.c size_class does, so both share buffers alike.
+        return self._pooled(max(16384, 1 << (size - 1).bit_length()), self.arena, self.cursor)
 
     @contextmanager
     def scratch_scope(self):
