@@ -46,6 +46,9 @@ typedef struct {
   uint32_t copy_limit;    // copied drafts per block, 1-7; 0 for
                           // QD_ENGINE_COPY_LIMIT
   int prime_parts;        // prime the draft head in eight-row folds
+  int masked_attention;   // sparse rows take MLX's masked plan and the
+                          // 256-thread block selection (the reference's
+                          // graphs), not qd_model_long_attention
   // qd_engine_stream: conversations kept in host memory when another
   // request takes the caches over (0 for none), and the bytes they may use.
   uint32_t park_count;

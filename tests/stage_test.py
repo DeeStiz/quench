@@ -726,33 +726,36 @@ class StageTest(unittest.TestCase):
         scores[:, ::3] = 2
         scores[:, 520:] = 20
         data = d.upload(scores)
-        picks = d.alloc(rows * 512 * 4)
-        d.op("select_blocks", [data, picks], [past, width], (rows, 1, 1), 256)
-        d.run()
-        for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
-            valid = (past + row + 1) // 4
-            expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
-            np.testing.assert_array_equal(actual, expected)
+        for kernel, threads in (("select_blocks", 256), ("select_blocks_wide", 1024)):
+            picks = d.alloc(rows * 512 * 4)
+            d.op(kernel, [data, picks], [past, width], (rows, 1, 1), threads)
+            d.run()
+            for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
+                valid = (past + row + 1) // 4
+                expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
+                np.testing.assert_array_equal(actual, expected, kernel)
 
     def test_sparse_selection_long_rows(self):
         # Rows far past 512 blocks, with distinct scores and with heavy ties:
         # the 512 highest, earliest first among equal scores, in index order.
         d = self.d
         rng = np.random.default_rng(81)
-        for total in (8300, 65000):
+        for total in (8300, 45000, 65000):
             rows = 3
             past, width = total - rows, (total // 4 + 31) // 32 * 32
             for tied in (False, True):
                 scores = np.abs(rng.standard_normal((rows, width))).astype(np.float32)
                 if tied:
                     scores = np.round(scores * 4) / 4
-                picks = d.alloc(rows * 512 * 4)
-                d.op("select_blocks", [d.upload(scores), picks], [past, width], (rows, 1, 1), 256)
-                d.run()
-                for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
-                    valid = (past + row + 1) // 4
-                    expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
-                    np.testing.assert_array_equal(actual, expected, f"{total} keys, tied={tied}")
+                for kernel, threads in (("select_blocks", 256), ("select_blocks_wide", 1024)):
+                    picks = d.alloc(rows * 512 * 4)
+                    d.op(kernel, [d.upload(scores), picks], [past, width], (rows, 1, 1), threads)
+                    d.run()
+                    for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
+                        valid = (past + row + 1) // 4
+                        expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
+                        np.testing.assert_array_equal(actual, expected,
+                                                      f"{kernel}, {total} keys, tied={tied}")
 
     def test_single_token_convolution_carries_history(self):
         d = self.d
@@ -859,6 +862,48 @@ class StageTest(unittest.TestCase):
         d.run()
         np.testing.assert_array_equal(d.read(out, expected.shape, "uint16"),
                                       np.asarray(expected.view(mx.uint16)))
+
+    def test_picked_partitions_match_masked_attention(self):
+        # Partitions over the selected keys give the attention of the masked
+        # plan, up to the order of the sums, at any context length.
+        import mlx.core as mx
+
+        rng = np.random.default_rng(41)
+        d = self.d
+        for rows, past in ((3, 4095), (8, 9000), (3, 45000)):
+            total = rows + past
+
+            def random_bf16(shape):
+                return mx.array(rng.standard_normal(shape, dtype=np.float32)).astype(mx.bfloat16)
+
+            q = random_bf16((rows, 16, 256))
+            k, v = (random_bf16((2, total, 256)) for _ in range(2))
+            winners = np.empty((rows, 512), dtype=np.uint32)
+            selected = np.zeros((rows, total), dtype=bool)
+            for row in range(rows):
+                end = past + row + 1
+                winners[row] = np.sort(rng.choice(end // 4, 512, replace=False))
+                for sub in range(4):
+                    selected[row, winners[row] * 4 + sub] = True
+                selected[row, end // 4 * 4:end] = True
+            expected = mx.fast.scaled_dot_product_attention(
+                q.transpose(1, 0, 2)[None], k[None], v[None], scale=1 / 16,
+                mask=mx.array(selected)[None, None],
+            )[0].transpose(1, 0, 2) * 0.5
+            want = np.asarray(expected.astype(mx.float32))
+            for partitions in (32, 64, 128):
+                parts = d.alloc(rows * 16 * partitions * 258 * 4)
+                gate = d.upload(np.zeros((rows, 16, 512), np.uint16))
+                out = d.alloc(rows * 16 * 256 * 2)
+                d.op("attention_picked_partition",
+                     [d.upload(q), d.upload(k), d.upload(v), d.upload(winners), parts],
+                     [past, rows, total, partitions], (16, rows, partitions))
+                d.op("attention_masked_gate", [parts, gate, out], [partitions], (256, rows * 16, 1))
+                d.run()
+                bits = d.read(out, expected.shape, "uint16").astype(np.uint32) << 16
+                got = bits.view(np.float32)
+                np.testing.assert_allclose(got, want, rtol=0.02, atol=2e-3,
+                                           err_msg=f"{rows} rows after {past}, {partitions} parts")
 
     def test_dense_and_sparse_attention_respect_causal_tail(self):
         d = self.d

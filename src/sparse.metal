@@ -241,6 +241,115 @@ kernel void select_blocks(device const float *scores, device uint *selected,
       selected[row * 512 + at++] = b;
   }
 }
+// select_blocks with 1,024 threads a row: the same four radix passes and
+// the same picks, with four times the threads scanning long rows. The
+// histogram stays 256 bins, kept by the first eight SIMD groups.
+kernel void select_blocks_wide(device const float *scores, device uint *selected,
+                          PARAM, GROUP,
+                          uint tid [[thread_index_in_threadgroup]], LANE,
+                          uint simd [[simdgroup_index_in_threadgroup]]) {
+  uint row = g.x, end = p[0] + row + 1, count = end / 4, n = p[1];
+  if (count <= 512) {
+    for (uint b = tid; b < count; b += 1024)
+      selected[row * 512 + b] = b;
+    return;
+  }
+  threadgroup atomic_uint hist[256];
+  threadgroup uint prefix, mask, rank, above;
+  threadgroup uint sums[32], ties[32];
+  if (!tid) {
+    prefix = 0;
+    mask = 0;
+    rank = 512;
+    above = 0;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    if (tid < 256)
+      atomic_store_explicit(hist + tid, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Scores share few top bytes (sign and exponent), so in the first pass
+    // lanes holding the same bin add their count once: one atomic per
+    // distinct bin in each SIMD group.
+    for (uint base = 0; base < count; base += 1024) {
+      uint b = base + tid;
+      uint v = b < count ? as_type<uint>(scores[row * n + b]) : 0;
+      bool pending = b < count && (v & mask) == prefix;
+      uint bin = (v >> shift) & 255;
+      if (shift < 24) {
+        // Later passes spread over more bins: add directly.
+        if (pending)
+          atomic_fetch_add_explicit(hist + bin, 1, memory_order_relaxed);
+        continue;
+      }
+      while (simd_any(pending)) {
+        uint lead = simd_min(pending ? bin : 256u);
+        bool mine = pending && bin == lead;
+        uint same = simd_sum(uint(mine));
+        if (mine && simd_prefix_exclusive_sum(uint(mine)) == 0)
+          atomic_fetch_add_explicit(hist + lead, same, memory_order_relaxed);
+        pending = pending && !mine;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The bin holding the rank-th largest value: the one whose higher bins
+    // count fewer than rank values and which reaches rank with its own.
+    uint k = tid < 256 ? atomic_load_explicit(hist + tid, memory_order_relaxed) : 0;
+    uint inclusive = simd_prefix_inclusive_sum(k), total = simd_sum(k);
+    if (!lane && simd < 8)
+      sums[simd] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint higher = total - inclusive, want = rank;
+    for (uint j = simd + 1; j < 8; j++)
+      higher += sums[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256 && higher < want && want <= higher + k) {
+      prefix |= tid << shift;
+      mask |= 255u << shift;
+      rank = want - higher;
+      above += higher;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  // Take every score above the threshold and the first 512 - above scores
+  // equal to it, in index order. Each thread scans a contiguous slice, so two
+  // block-wide prefix sums give the ties before it and its write position.
+  uint per = (count + 1023) / 1024, lo = min(tid * per, count),
+       hi = min(lo + per, count), greater = 0, equal = 0;
+  for (uint b = lo; b < hi; ++b) {
+    uint v = as_type<uint>(scores[row * n + b]);
+    greater += uint(v > prefix);
+    equal += uint(v == prefix);
+  }
+  uint local = simd_prefix_exclusive_sum(equal), total = simd_sum(equal);
+  if (!lane)
+    ties[simd] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint ties_before = local;
+  for (uint j = 0; j < simd; j++)
+    ties_before += ties[j];
+  uint quota = 512 - above;
+  uint tie_takes = ties_before >= quota ? 0 : min(equal, quota - ties_before);
+  uint takes = greater + tie_takes;
+  local = simd_prefix_exclusive_sum(takes);
+  total = simd_sum(takes);
+  if (!lane)
+    sums[simd] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint at = local;
+  for (uint j = 0; j < simd; j++)
+    at += sums[j];
+  for (uint b = lo; b < hi; ++b) {
+    uint v = as_type<uint>(scores[row * n + b]);
+    bool take = v > prefix;
+    if (v == prefix && tie_takes) {
+      take = true;
+      --tie_takes;
+    }
+    if (take)
+      selected[row * 512 + at++] = b;
+  }
+}
 kernel void attention_partial(device const B *q, device const B *k,
                               device const B *v, device const uint *selected,
                               device float *partial, PARAM, GROUP, LANE) {
@@ -662,6 +771,46 @@ kernel void attention_masked_partition(device const B *q, device const B *k,
   }
   uint base = (head * parts + split) * 258;
   for (uint j = 0; j < 8; ++j) partial[base + column + j] = float(B(numerator[j]));
+  if (!lane) {
+    partial[base + 256] = peak;
+    partial[base + 257] = sum;
+  }
+}
+
+// attention_masked_partition over the selected blocks only: split s takes
+// every parts-th of the (at most 2,051) selected keys, so the work and the
+// partial sums stay the same however long the context grows, where the
+// masked plan visits every position and keeps up to 1,024 partitions.
+kernel void attention_picked_partition(device const B *q, device const B *k,
+    device const B *v, device const uint *selected, device float *partial,
+    PARAM, GROUP, LANE) {
+  uint row = g.y, h = g.x, split = g.z, stride = p[2], parts = p[3];
+  uint end = p[0] + row + 1, full = end / 4, winners = min(full, 512u);
+  uint limit = 4 * winners + end % 4;
+  uint head = row * 16 + h, column = 8 * lane;
+  float query[8], numerator[8] = {};
+  for (uint j = 0; j < 8; ++j)
+    query[j] = float(q[head * 256 + column + j]) * .0625f;
+  float peak = -FLT_MAX, sum = 0;
+  for (uint t = split; t < limit; t += parts) {
+    uint pos = t;
+    if (full > 512)
+      pos = t < winners * 4 ? selected[row * 512 + t / 4] * 4 + t % 4
+                            : full * 4 + t % 4;
+    uint addr = ((h / 8) * stride + pos) * 256 + column;
+    float score = 0;
+    for (uint j = 0; j < 8; ++j) score = fma(query[j], float(k[addr + j]), score);
+    score = simd_sum(score);
+    float updated = max(peak, score);
+    float old_weight = fast::exp(peak - updated), new_weight = fast::exp(score - updated);
+    sum = fma(sum, old_weight, new_weight);
+    for (uint j = 0; j < 8; ++j)
+      numerator[j] = fma(numerator[j], old_weight, new_weight * float(v[addr + j]));
+    peak = updated;
+  }
+  uint base = (head * parts + split) * 258;
+  // Unlike MLX's masked plan, the partial numerators stay in FP32.
+  for (uint j = 0; j < 8; ++j) partial[base + column + j] = numerator[j];
   if (!lane) {
     partial[base + 256] = peak;
     partial[base + 257] = sum;

@@ -69,6 +69,13 @@ int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
 // padded to 32-row tiles and its packed n-gram rows. Above 8 rows the graph
 // follows the Python runner's large-chunk Stage paths.
 int qd_model_max_rows(qd_model *m, uint32_t rows);
+// Sparse attention for up to QD_VERIFY_ROWS rows (decode, verification,
+// short prefill chunks): with parts, split the selected keys into that many
+// partitions instead of MLX's masked plan, which visits every position and
+// grows to 512 partitions past 32,768 keys; with wide_select, select blocks
+// with 1,024 threads a row (the same picks). Both off by default, which the
+// reference parity tests expect; the engine turns them on.
+void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
 uint32_t qd_model_rows(const qd_model *m);
 
 // The memory guard: building a graph fails, before anything is submitted,

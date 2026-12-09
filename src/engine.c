@@ -417,6 +417,11 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     return model_error(e, "chunk");
   qd_model_scratch_limit(e->model, o->scratch_limit ? o->scratch_limit
                                                      : QD_ENGINE_SCRATCH_LIMIT);
+  if (!o->masked_attention) {
+    // QUENCH_PICKED_PARTS: partitions of the selected keys (tuning).
+    const char *parts = getenv("QUENCH_PICKED_PARTS");
+    qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
+  }
   qd_model_own_state(e->model, o->depth && o->batch_verify);
   if (qd_prepare(e->model))
     return model_error(e, "prepare");

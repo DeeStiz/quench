@@ -129,6 +129,10 @@ struct qd_model {
   int verify_rows; // NativeTarget.verify: per-row projections for 2-8 rows
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
   uint32_t max_rows; // largest prefill chunk (qd_model_max_rows), 8 by default
+  // qd_model_long_attention: partitions over the selected keys for up to
+  // QD_VERIFY_ROWS sparse rows (0: the masked plan), and select_blocks_wide.
+  uint32_t picked_parts;
+  int wide_select;
   // Scratch buffers created so far, and the most allowed (0: no limit).
   uint64_t scratch_bytes, scratch_limit;
   int capture;     // keep each verified row's recurrent and PLE state
@@ -1185,7 +1189,20 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
   uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
   OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
      P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-  OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  if (m->wide_select)
+    OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1, 1024);
+  else
+    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  if (m->picked_parts && rows <= QD_VERIFY_ROWS) {
+    uint32_t parts = m->picked_parts;
+    uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+    uint32_t gated = alloc(m, PADDED * 4096 * 2);
+    OP(m, "attention_picked_partition", B(q, a->keys, a->values, picks, partial),
+       P(start, rows, m->capacity, parts), 16, rows, parts, 32);
+    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+       rows * 16, 1, 32);
+    return gated;
+  }
   uint32_t masked = masked_partitions(m, rows, total);
   uint32_t splits = masked ? masked : 8;
   uint32_t partial = alloc(m, (uint64_t)rows * 16 * splits * 258 * 4);
@@ -1671,6 +1688,11 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return -1;
   *count = m->op_count;
   return 0;
+}
+
+void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select) {
+  m->picked_parts = parts;
+  m->wide_select = wide_select;
 }
 
 int qd_model_max_rows(qd_model *m, uint32_t rows) {
