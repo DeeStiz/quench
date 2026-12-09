@@ -100,6 +100,18 @@ Three alternating fresh-process rounds against main `765581f`, 64 tokens, tokens
 
 MTP verification of two or more rows already used the masked plan, so MTP gains less: only its one-row steps change.
 
+### Plain decode overlap
+
+`qd_decoder_run` now encodes each plain step while the previous one runs ([decode loop](native-engine.md#decode-loop)). December 9, 2026, 256 tokens, three alternating fresh-process pairs against main `7ae270d`, identical output in every run:
+
+| Prompt | Main | Overlapped | Wall minus GPU per token |
+| --- | ---: | ---: | ---: |
+| p120 | 110.0–112.8 tok/s | 113.6–115.8 tok/s | 0.45 → 0.26 ms |
+| doc4100 | 104.9–106.2 tok/s | 107.3–108.5 tok/s | 0.49 → 0.30 ms |
+| doc8300 | 102.3–103.1 tok/s | 105.0–106.1 tok/s | 0.50 → 0.30 ms |
+
+What remains between steps is the PLE row read, the commit and the wake.
+
 ### MTP host time
 
 With batched verification each block has two submissions: the draft head (the previous block's rollback and fold, then the drafts) and the verification. The GPU waits on the host twice per block: after the head, while the host reads the drafts, gathers their PLE rows and commits the encoded verification; after the verification, while it reads the result and builds, encodes and commits the next head. The decoder's phase counters, summed over a 64-token depth-2 run at p120 (22 blocks, 44 submissions, 14 ms of wall time beyond GPU time): Metal encoding 5.4 ms (the verification's overlaps the head), commit-to-start 4.2 ms, end-to-wake 3.8 ms, PLE row reads 4.3 ms.

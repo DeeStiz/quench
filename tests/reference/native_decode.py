@@ -9,6 +9,8 @@ import os
 
 import numpy as np
 
+from native_stages import VERIFY_ROWS
+
 PLE_PREFIX = "language_model.model.layers.1.ple."
 LIMIT = 65536  # the C graph covers positions up to this (src/decode_graph.h QD_POSITION_LIMIT)
 
@@ -116,22 +118,22 @@ def batch_state(d, engine, vocab, ple):
         if kind == "linear_attention":
             prefix = f"{engine.model}.layers.{i}"
             if prefix not in d.verify_state_buffers:
-                d.verify_state_buffers[prefix] = (d.persistent_alloc(4 * 3 * 8192 * 2),
-                                                  d.persistent_alloc(4 * 32 * 128 * 128 * 4))
+                d.verify_state_buffers[prefix] = (d.persistent_alloc(VERIFY_ROWS * 3 * 8192 * 2),
+                                                  d.persistent_alloc(VERIFY_ROWS * 32 * 128 * 128 * 4))
             conv, state = d.verify_state_buffers[prefix]
             roles[f"state.layers.{i}.conv_snapshots"] = conv
             roles[f"state.layers.{i}.state_snapshots"] = state
     if not hasattr(ple, "verify_normed"):
-        ple.verify_normed = d.persistent_alloc(4 * 8192 * 2)
+        ple.verify_normed = d.persistent_alloc(VERIFY_ROWS * 8192 * 2)
     if not hasattr(engine, "accepted_residual"):
         engine.accepted_residual = d.persistent_alloc(8192 * 2)
-    for rows in (3, 4):
+    for rows in range(3, VERIFY_ROWS + 1):
         if rows not in vocab.batch_scores:
             vocab.batch_scores[rows] = d.persistent_alloc(rows * vocab.size * 2)
         roles[f"vocab.batch_scores.{rows}"] = vocab.batch_scores[rows]
-    while len(vocab.row_tokens) < 4:
+    while len(vocab.row_tokens) < VERIFY_ROWS:
         vocab.row_tokens.append(d.persistent_alloc(4))
-    roles.update({f"vocab.row_token.{j}": vocab.row_tokens[j] for j in range(4)})
+    roles.update({f"vocab.row_token.{j}": vocab.row_tokens[j] for j in range(VERIFY_ROWS)})
     roles.update({"ple.verify_normed": ple.verify_normed, "io.accepted_residual": engine.accepted_residual})
     return roles
 

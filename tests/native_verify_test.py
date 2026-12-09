@@ -13,6 +13,7 @@ the trunk's persistent state and the per-row recurrent snapshots bit for bit.
 """
 import argparse
 import ctypes as ct
+import difflib
 import sys
 from pathlib import Path
 
@@ -99,6 +100,8 @@ def run(a, ids, d, recorded):
 
     def compare_ops(label, built, expected):
         if len(built) != len(expected):
+            for line in list(difflib.unified_diff([c[0] for c in built], [p[0] for p in expected], lineterm="", n=2))[:40]:
+                print(line)
             raise AssertionError(f"{label}: {len(built)} ops, Python {len(expected)}")
         forward, backward = {}, {}
         for i, (c, py) in enumerate(zip(built, expected)):
@@ -142,7 +145,7 @@ def run(a, ids, d, recorded):
             (engine.position, engine.bank, engine.serial, engine.last_residual,
              ple.position, ple.history) = base_scalars
 
-        for rows in (2, 3, 4):
+        for rows in range(2, 9):
             inputs = [ids[(start + rows * 7 + j * 5) % len(ids)] for j in range(rows)]
             for keep in range(1, rows + 1):
                 label = f"start {start} rows {rows} keep {keep}"

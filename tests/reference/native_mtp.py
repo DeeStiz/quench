@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from native_stages import VERIFY_ROWS
+
 
 def mtp_extents(checkpoint):
     from native_stages import Weights
@@ -133,8 +135,8 @@ class NativeTarget:
 
     def verify(self, ids):
         rows = len(ids)
-        self.engine.d.verify_rows = rows <= 4
-        self.engine.d.capture_verify_states = 1 < rows <= 4
+        self.engine.d.verify_rows = rows <= VERIFY_ROWS
+        self.engine.d.capture_verify_states = 1 < rows <= VERIFY_ROWS
         try:
             self.engine.forward(ids, self.vocabulary.embed(ids),
                                 on_encoded=lambda mixed: self.vocabulary.encode_greedy_rows(mixed, rows))
@@ -181,7 +183,7 @@ def speculative_greedy(target, head, first_token, first_hidden, max_tokens, dept
                 raise ValueError("target verification returned a different row count")
             keep = next((i for i, g in enumerate(guesses) if verified[i][0] != g), len(guesses))
             if keep < len(guesses):
-                if hasattr(target, "restore_prefix") and len(inputs) <= 4:
+                if hasattr(target, "restore_prefix") and len(inputs) <= VERIFY_ROWS:
                     target.restore_prefix(snapshot, inputs, keep + 1)
                     verified = verified[:keep + 1]
                 else:

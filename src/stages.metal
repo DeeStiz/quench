@@ -572,6 +572,68 @@ kernel void affine_vector_four(device const B *x, device const FileWord *code,
     out[3 * n + g.x] = B(d);
   }
 }
+// affine_vector_four for N rows (5 to 8): each row's arithmetic is
+// affine_vector_four's, so batched verification of up to eight rows gives
+// every row the result of the three- and four-row kernels.
+template <uint N>
+kernel void affine_vector_n(device const B *x, device const FileWord *code,
+                            device const FileBF16 *scale, device const FileBF16 *bias,
+                            device B *out, PARAM, GROUP, LANE) {
+  uint k = p[0], n = p[1], bits = p[2], group = p[3], per = 32 / bits;
+  uint base = g.x * k, width = 2 * per;
+  float sum[N];
+  for (uint r = 0; r < N; ++r)
+    sum[r] = 0;
+  for (uint start = lane * width; start < k; start += 32 * width) {
+    float dot[N], total[N];
+    for (uint r = 0; r < N; ++r)
+      dot[r] = total[r] = 0;
+    for (uint word_id = 0; word_id < 2; ++word_id) {
+      uint word = code[(base + start) / per + word_id];
+      for (uint part = 0; part < per; part += 4) {
+        float v[4][N];
+        for (uint j = 0; j < 4; ++j) {
+          uint i = start + word_id * per + part + j;
+          for (uint r = 0; r < N; ++r)
+            v[j][r] = x[r * k + i];
+        }
+        if (bits == 8) {
+          for (uint j = 0; j < 4; ++j)
+            for (uint r = 0; r < N; ++r) {
+              total[r] += v[j][r];
+              dot[r] = fma(v[j][r], float((word >> (8 * j)) & 255), dot[r]);
+            }
+        } else {
+          for (uint r = 0; r < N; ++r) {
+            float partial = v[0][r] * float((word >> (4 * part)) & 15);
+            for (uint j = 1; j < 4; ++j)
+              partial = fma(v[j][r], float((word >> (4 * (part + j))) & 15), partial);
+            total[r] += ((v[0][r] + v[1][r]) + v[2][r]) + v[3][r];
+            dot[r] += partial;
+          }
+        }
+      }
+    }
+    uint gr = (base + start) / group;
+    for (uint r = 0; r < N; ++r)
+      sum[r] += fma(float(scale[gr]), dot[r], float(bias[gr]) * total[r]);
+  }
+  for (uint r = 0; r < N; ++r) {
+    float value = simd_sum(sum[r]);
+    if (!lane)
+      out[r * n + g.x] = B(value);
+  }
+}
+#define AFFINE_N(N)                                                            \
+  template [[host_name("affine_vector_n_" #N)]] kernel void affine_vector_n<N>( \
+      device const B *, device const FileWord *, device const FileBF16 *,     \
+      device const FileBF16 *, device B *, constant uint *, uint3, uint);
+AFFINE_N(5)
+AFFINE_N(6)
+AFFINE_N(7)
+AFFINE_N(8)
+#undef AFFINE_N
+
 // The first eight rows are the selected experts in router order. Row eight
 // is the shared expert. One SIMD group owns a projected output channel.
 

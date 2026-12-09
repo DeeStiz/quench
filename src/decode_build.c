@@ -115,7 +115,9 @@ struct qd_model {
   uint32_t draft_ids, draft_hidden[3], draft_positions[3], draft_token[3];
   // Batched verification (optional): per-row states and outputs.
   int has_batch;
-  uint32_t verify_normed, accepted, batch_scores[2], row_tokens[4];
+  // batch_scores[r - 3] holds the logits of an r-row verification, 3 <= r <= 8.
+  uint32_t verify_normed, accepted, batch_scores[QD_VERIFY_ROWS - 2],
+      row_tokens[QD_VERIFY_ROWS];
   // Scratch pools by exact size, as ForwardDevice keeps them: sparse
   // attention adds sizes as the index grows, so the table grows too.
   pool *pools;
@@ -124,7 +126,7 @@ struct qd_model {
   uint32_t *touched, touched_count;      // pools used since the last scope
   // Per build.
   int max_class; // the GPU architecture name ends in "s" (Max class)
-  int verify_rows; // NativeTarget.verify: per-row projections for 2-4 rows
+  int verify_rows; // NativeTarget.verify: per-row projections for 2-8 rows
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
   uint32_t max_rows; // largest prefill chunk (qd_model_max_rows), 8 by default
   // Scratch buffers created so far, and the most allowed (0: no limit).
@@ -613,14 +615,16 @@ int qd_prepare(qd_model *m) {
     for (uint32_t i = 0; i < m->layers; ++i)
       if (m->kinds[i] == QD_LINEAR) {
         delta *d = &m->layer[i].delta;
-        d->conv_snapshots = role(m, 4 * 3 * 8192 * 2, "state.layers.%u.conv_snapshots", i);
-        d->state_snapshots = role(m, 4 * 32 * 128 * 128 * 4, "state.layers.%u.state_snapshots", i);
+        d->conv_snapshots = role(m, QD_VERIFY_ROWS * 3 * 8192 * 2,
+                                 "state.layers.%u.conv_snapshots", i);
+        d->state_snapshots = role(m, QD_VERIFY_ROWS * 32 * 128 * 128 * 4,
+                                  "state.layers.%u.state_snapshots", i);
       }
-    m->verify_normed = role(m, 4 * 8192 * 2, "ple.verify_normed");
+    m->verify_normed = role(m, QD_VERIFY_ROWS * 8192 * 2, "ple.verify_normed");
     m->accepted = role(m, 8192 * 2, "io.accepted_residual");
-    m->batch_scores[0] = role(m, 3ull * VOCAB * 2, "vocab.batch_scores.3");
-    m->batch_scores[1] = role(m, 4ull * VOCAB * 2, "vocab.batch_scores.4");
-    for (uint32_t j = 0; j < 4; ++j)
+    for (uint32_t r = 3; r <= QD_VERIFY_ROWS; ++r)
+      m->batch_scores[r - 3] = role(m, (uint64_t)r * VOCAB * 2, "vocab.batch_scores.%u", r);
+    for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j)
       m->row_tokens[j] = role(m, 4, "vocab.row_token.%u", j);
   }
   if (m->error[0])
@@ -763,6 +767,16 @@ static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
 static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
                                 int window, uint32_t rows, int nax);
 
+// The batched verifier's projection of 3 to 8 rows, each row with the same
+// arithmetic.
+static const char *multi_row_kernel(uint32_t rows) {
+  static const char *const names[QD_VERIFY_ROWS + 1] = {
+      [3] = "affine_vector_three", [4] = "affine_vector_four",
+      [5] = "affine_vector_n_5",    [6] = "affine_vector_n_6",
+      [7] = "affine_vector_n_7",    [8] = "affine_vector_n_8"};
+  return names[rows];
+}
+
 static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
                             int window, uint32_t rows) {
   return linear_rows_nax(m, x, a, window, rows, 1);
@@ -790,8 +804,8 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   if (rows > 1 && m->verify_rows) {
     // Stage.linear under verify_rows: no short batched kernels.
     if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
-      OP(m, rows == 3 ? "affine_vector_three" : "affine_vector_four",
-         B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group), n, 1, 1, 32);
+      OP(m, multi_row_kernel(rows), B(x, a->w, a->s, a->b, y),
+         P(k, n, a->bits, a->group), n, 1, 1, 32);
     else
       OP(m, "affine_vector", B(x, a->w, a->s, a->b, y, m->dummy, m->dummy),
          P(k, n, a->bits, a->group, 0), n, rows, 1, 32);
@@ -1135,7 +1149,9 @@ static void append_rows(qd_model *m, const attention *a, uint32_t k,
 // decode by about 0.5-0.8 ms per token.
 static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
                                   uint32_t total) {
-  if (total / 4 <= 512 || rows < 1 || rows > 4 || !m->max_class)
+  // Prefill takes it for up to four rows, batched verification for all.
+  if (total / 4 <= 512 || rows < 1 ||
+      rows > (m->verify_rows ? QD_VERIFY_ROWS : 4) || !m->max_class)
     return 0;
   return total <= 8192 ? 128 : total <= 32768 ? 256 : total <= 65536 ? 512 : 1024;
 }
@@ -1241,13 +1257,14 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
                        &a->o, 0, rows);
   // Stage.short_dense_attention.
   uint32_t gated = alloc(m, PADDED * 4096 * 2);
-  if (rows > 4 && total < 128) {
+  // Verification rows take the one-row plans below.
+  if (rows > 4 && total < 128 && !m->verify_rows) {
     uint32_t probs = alloc(m, rows * 16 * 128 * 2);
     OP(m, "attention_bf16_probs", B(q, a->keys, probs), P(start, m->capacity),
        16, rows, 1, 32);
     OP(m, "attention_bf16_value", B(probs, a->values, query, gated),
        P(rows, total, m->capacity), 8, 16, 1, 32);
-  } else if (rows > 4) {
+  } else if (rows > 4 && !m->verify_rows) {
     // Sixteen packed rows per tile; 32-key tiles spread over 320 groups.
     uint32_t key_tiles = (total + 31) / 32, row_groups = (8 * rows + 15) / 16;
     uint32_t target = 320 / (2 * row_groups);
@@ -1465,8 +1482,8 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
   }
   uint32_t y = alloc(m, (uint64_t)rows * a->n * 2);
   if (rows >= 3 && m->verify_rows)
-    OP(m, rows == 3 ? "affine_vector_three" : "affine_vector_four",
-       B(x, a->w, a->s, a->b, y), P(HIDDEN, a->n, 8, 64), a->n, 1, 1, 32);
+    OP(m, multi_row_kernel(rows), B(x, a->w, a->s, a->b, y),
+       P(HIDDEN, a->n, 8, 64), a->n, 1, 1, 32);
   else if (rows >= 6 && !m->verify_rows)
     OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
        P(HIDDEN, a->n, 8, 64, rows), a->n / 32, 1, 1, 256);
@@ -1508,7 +1525,7 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   return output;
 }
 
-// rows trunk tokens from position. verify: NativeTarget.verify (2-4 rows,
+// rows trunk tokens from position. verify: NativeTarget.verify (2-8 rows,
 // per-row argmax). Otherwise NativeForward.forward for 1-8 rows; logits
 // appends the last row's projection and argmax into vocab.token.
 // NativeVocabulary.project: one row of the Q6 head into m->scores, in the
@@ -1539,7 +1556,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return fail(m, "qd_prepare has not succeeded");
   if (bank > 1)
     return fail(m, "invalid bank %u", bank);
-  if (verify && (!rows || rows > 4 || (rows > 1 && !m->has_batch)))
+  if (verify && (!rows || rows > QD_VERIFY_ROWS || (rows > 1 && !m->has_batch)))
     return fail(m, "unsupported verify rows %u", rows);
   if (!verify && (!rows || rows > (m->max_rows > 8 ? m->max_rows : 8)))
     return fail(m, "unsupported prefill rows %u", rows);
@@ -1614,10 +1631,13 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   } else if (verify) {
     // NativeVocabulary.encode_greedy_rows.
     uint32_t batch = rows >= 3 ? m->batch_scores[rows - 3] : 0;
+    static const char *const heads[QD_VERIFY_ROWS + 1] = {
+        [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
+        [5] = "vocab_project_q6_n_5", [6] = "vocab_project_q6_n_6",
+        [7] = "vocab_project_q6_n_7", [8] = "vocab_project_q6_n_8"};
     if (batch)
-      OP(m, rows == 3 ? "vocab_project_q6_three" : "vocab_project_q6_four",
-         B(m->mixed, m->head[0], m->head[1], m->head[2], batch), P(VOCAB),
-         (VOCAB + 7) / 8, 1, 1, 64);
+      OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
+         P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
     for (uint32_t row = 0; row < rows; ++row) {
       uint32_t logits = batch ? batch : m->scores;
       uint32_t offset = batch ? row * VOCAB : 0;
@@ -1788,7 +1808,7 @@ static void emit_restore(qd_model *m, uint32_t position, uint32_t bank,
     fail(m, "no prepared batched verifier");
     return;
   }
-  if (bank > 1 || !count || count > 3) {
+  if (bank > 1 || !count || count >= QD_VERIFY_ROWS) {
     fail(m, "invalid verifier prefix");
     return;
   }

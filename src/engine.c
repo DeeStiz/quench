@@ -17,6 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 
+static uint32_t copy_limit(const qd_engine_options *o) {
+  return o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT;
+}
+
 int stage_open(const char *path);
 void stage_close(void);
 
@@ -316,7 +320,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   qd_decoder_overlap(e->decoder, o->overlap);
   if (o->copy_gram && (!o->depth || !o->batch_verify))
     return fail(error, size, "copy drafts require MTP with batched verification");
-  if (o->copy_gram && qd_decoder_copy(e->decoder, o->copy_gram, NULL, 0, o->capacity + 1))
+  if (o->copy_gram && qd_decoder_copy(e->decoder, o->copy_gram, copy_limit(o), NULL, 0,
+                                       o->capacity + 1))
     return decoder_error(e, "copy drafts");
   if (o->variant_limit &&
       qd_decoder_variant_limit(e->decoder, o->variant_limit))
@@ -413,7 +418,8 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
     int status = !drafts ||
                  qd_decoder_mtp(d, o->depth, limit, qd_decoder_head_offset(d),
                                 o->batch_verify) ||
-                 qd_decoder_copy(d, o->copy_gram, ids, count, count + tokens) ||
+                 qd_decoder_copy(d, o->copy_gram, copy_limit(o), ids, count,
+                                 count + tokens) ||
                  qd_decoder_speculate(d, out[0], hidden, tokens, out, drafts, stats);
     free(drafts);
     if (status)

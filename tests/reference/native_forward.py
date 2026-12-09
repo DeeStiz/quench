@@ -18,7 +18,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))  # shared tools
 from bench_loader import mapped_spans
 from checkpoint_weights import file_extent
-from native_stages import AttentionCache, Device, Stage, masked_attention_partitions, tiles
+from native_stages import AttentionCache, Device, Stage, VERIFY_ROWS, masked_attention_partitions, tiles
 
 
 class BoundTensor(ct.Structure):
@@ -224,11 +224,13 @@ class ForwardDevice(Device):
         return self.resident
 
     _byte_reader_slots = dict.fromkeys((
-        "affine_vector", "affine_vector_three", "affine_vector_four", "affine_short_batch", "affine_short_nax",
+        "affine_vector", "affine_vector_three", "affine_vector_four", "affine_vector_n_5", "affine_vector_n_6",
+        "affine_vector_n_7", "affine_vector_n_8", "affine_short_batch", "affine_short_nax",
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",
         "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_up8_mix", "hc_window_inject8_wide", "hc_window_down8_grouped",
-        "hc_window_down8_low", "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_nax", "vocab_project_q6_wide",
+        "hc_window_down8_low", "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
+        "vocab_project_q6_n_6", "vocab_project_q6_n_7", "vocab_project_q6_n_8", "vocab_project_q6_nax", "vocab_project_q6_wide",
         # Large-row prefill projections.
         "affine_staged_q4", "affine_staged_q6", "affine_staged_q8", "affine_staged_q4_rows128",
         "affine_staged_q8_rows128",
@@ -530,7 +532,7 @@ class NativeForward:
         # has completed; keep their constants separate from immutable replays.
         if (d.reuse_decode_layers and attention_cache is not None and
                 prefix.startswith(self.model + ".layers.") and
-                positions is not None and start + rows <= 8192 and rows <= 4 and
+                positions is not None and start + rows <= 8192 and rows <= VERIFY_ROWS and
                 (rows == 1 or verify) and d.cursor is not None and not d.cursor):
             updates_index = attention_cache.bank is not None and start // 4 != (start + rows) // 4
             total = start + rows
@@ -542,7 +544,7 @@ class NativeForward:
                 attention_layout = (2,)
             else:
                 width = ((total // 4 + 31) // 32) * 32
-                partitions = masked_attention_partitions(rows, total)
+                partitions = masked_attention_partitions(rows, total, verify)
                 mask_padded = ((((total + 3) // 4) + 31) // 32) * 32
                 attention_layout = (3, width, partitions, mask_padded)
             key = (prefix, streams, write, id(attention_cache), positions, destinations,
@@ -605,7 +607,7 @@ class NativeForward:
                 d.saved_attention[key] = (index, ops, dict(d.cursor), outputs, patch)
             return outputs
         if (d.reuse_decode_layers and recurrent is not None and
-                (rows == 1 or (verify and rows <= 4))
+                (rows == 1 or (verify and rows <= VERIFY_ROWS))
                 and d.cursor is not None and not d.cursor):
             key = (prefix, streams, write, recurrent, destinations, d.fuse_decode_experts,
                    rows, verify, getattr(d, "capture_verify_states", False))
@@ -680,7 +682,7 @@ class NativeForward:
         a submission. An exception invalidates this session before state is advanced.
         """
         rows = len(token_ids)
-        self.d.cache_operations = rows == 1 or (rows <= 4 and getattr(self.d, "verify_rows", False))
+        self.d.cache_operations = rows == 1 or (rows <= VERIFY_ROWS and getattr(self.d, "verify_rows", False))
         padded = tiles(rows) * 32
         if self.failed:
             raise RuntimeError("native session encountered an earlier dispatch failure")
@@ -754,7 +756,7 @@ class NativeForward:
 
     def restore_prefix(self, checkpoint, tokens, count):
         if (self.failed or checkpoint.owner is not self or self.serial != checkpoint.serial + 1
-                or self.d.graph or not 1 <= count < len(tokens) <= 4):
+                or self.d.graph or not 1 <= count < len(tokens) <= VERIFY_ROWS):
             raise ValueError("invalid verifier prefix restoration")
         d = self.d
         if set(d.verify_state_buffers) != set(self.recurrent):

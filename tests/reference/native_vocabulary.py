@@ -89,15 +89,17 @@ class NativeVocabulary:
         alloc = getattr(d, "persistent_alloc", d.alloc)
         while len(self.row_tokens) < rows:
             self.row_tokens.append(alloc(4))
-        if rows in (3, 4):
+        batched = rows >= 3
+        if batched:
             if rows not in self.batch_scores:
                 self.batch_scores[rows] = alloc(rows * self.size * 2)
-            d.op("vocab_project_q6_three" if rows == 3 else "vocab_project_q6_four",
+            name = {3: "vocab_project_q6_three", 4: "vocab_project_q6_four"}.get(rows, f"vocab_project_q6_n_{rows}")
+            d.op(name,
                  [hidden, *self.head, self.batch_scores[rows]],
                  [self.size], ((self.size + 7) // 8, 1, 1), 64)
         for row in range(rows):
-            logits = self.batch_scores[rows] if rows in (3, 4) else self.project(hidden, rows, row, plan_rows=1)
-            offset = row * self.size if rows in (3, 4) else 0
+            logits = self.batch_scores[rows] if batched else self.project(hidden, rows, row, plan_rows=1)
+            offset = row * self.size if batched else 0
             d.op("vocab_argmax", [logits, d.dummy, self.winners],
                  [self.size, self.blocks, 0, offset], (self.blocks, 1, 1), 256)
             d.op("vocab_argmax", [logits, self.winners, self.row_tokens[row]],

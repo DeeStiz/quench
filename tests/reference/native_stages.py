@@ -112,12 +112,22 @@ def tiles(n):
     return (n + 31) // 32
 
 
-def masked_attention_partitions(rows, total):
+# The most rows one batched verification takes (QD_VERIFY_ROWS).
+VERIFY_ROWS = 8
+
+
+def multi_row_kernel(rows):
+    """The batched verifier's projection of 3 to 8 rows, each row with the same arithmetic."""
+    return {3: "affine_vector_three", 4: "affine_vector_four"}.get(rows, f"affine_vector_n_{rows}")
+
+
+def masked_attention_partitions(rows, total, verify=False):
     # Short masked vector attention on Max-class Apple GPUs rounds each
     # partial value to BF16. Match its partition count at each context length.
     # One row takes the same plan: 128 or more partitions per head keep the GPU
     # busier than eight splits over the 2,048 selected keys.
-    if total // 4 <= 512 or not 1 <= rows <= 4:
+    # Prefill takes it for up to four rows, batched verification for all.
+    if total // 4 <= 512 or not 1 <= rows <= (VERIFY_ROWS if verify else 4):
         return 0
     if not mx.device_info()["architecture"].endswith("s"):
         return 0
@@ -607,9 +617,9 @@ class Stage:
                 return y
             if self.rows <= 8:
                 ids, inverse = self.route_map if grouped else (d.dummy, d.dummy)
-                if (self.rows in (3, 4) and getattr(d, "verify_rows", False) and grouped is None
+                if (self.rows >= 3 and getattr(d, "verify_rows", False) and grouped is None
                         and k % 512 == 0 and n % 8 == 0):
-                    d.op("affine_vector_three" if self.rows == 3 else "affine_vector_four", [x, w, scale, bias, y],
+                    d.op(multi_row_kernel(self.rows), [x, w, scale, bias, y],
                          [k, n, bits, group_size], (n, 1, 1))
                     return y
                 if self.rows == 1 and grouped is None and k % 512 == 0 and bits in (4, 8):
@@ -870,7 +880,7 @@ class Stage:
 
     def moe(self):
         r, d = self.rows, self.d
-        if (r == 1 or (r <= 4 and getattr(d, "verify_rows", False))) and d.fuse_decode_experts:
+        if (r == 1 or (r <= VERIFY_ROWS and getattr(d, "verify_rows", False))) and d.fuse_decode_experts:
             key = self.weights, self.prefix
             if key not in d.decode_expert_handles:
                 d.decode_expert_handles[key] = self.decode_expert_weights()
@@ -968,13 +978,13 @@ class Stage:
             state = d.alloc(32 * 128 * 128 * 4)
         else:
             prior, prev, recent, state = self.recurrent_state
-        capture = getattr(d, "capture_verify_states", False) and 1 < r <= 4
+        capture = getattr(d, "capture_verify_states", False) and 1 < r <= VERIFY_ROWS
         if capture:
             layer_prefix = self.prefix.removesuffix(".linear_attn.")
             if layer_prefix not in d.verify_state_buffers:
                 d.verify_state_buffers[layer_prefix] = (
-                    d.persistent_alloc(4 * 3 * 8192 * 2),
-                    d.persistent_alloc(4 * 32 * 128 * 128 * 4),
+                    d.persistent_alloc(VERIFY_ROWS * 3 * 8192 * 2),
+                    d.persistent_alloc(VERIFY_ROWS * 32 * 128 * 128 * 4),
                 )
             conv_snapshots, state_snapshots = d.verify_state_buffers[layer_prefix]
         d.flat(
@@ -1081,7 +1091,7 @@ class Stage:
             gated = self.short_dense_attention(q, query, cache, past)
             self.output("output", self.linear(gated, "o_proj", 4096), (1, r, 2048))
             return
-        masked = masked_attention_partitions(r, total)
+        masked = masked_attention_partitions(r, total, getattr(d, "verify_rows", False))
         splits = masked or (1 if r >= 32 else 8)
         partial = d.alloc(r * 16 * splits * 258 * 4)
         gated = d.alloc(self.padded * 4096 * 2)
@@ -1131,7 +1141,7 @@ class Stage:
                  [past, cache.capacity], (16, rows, 1), 32)
             d.op("attention_bf16_value", [probs, cache.v, query, gated],
                  [rows, total, cache.capacity], (8, 16, 1), 32)
-        elif rows > 4 and total >= 128:
+        elif rows > 4 and total >= 128 and not getattr(d, "verify_rows", False):
             # Sixteen packed rows per matrix tile across the eight query heads
             # sharing each KV head. Distribute 32-key tiles over 320 groups.
             key_tiles = (total + 31) // 32
