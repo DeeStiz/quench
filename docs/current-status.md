@@ -79,7 +79,7 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 
 ## Next
 
-1. **Checks owed for the attention over selected keys (#95).** Only the stage, reuse, park and sampling suites ran. Still to run: `make forward-test`, the `tests/native_*` tests, `copy_drafts_test.py`, `head_prime_test.py` and `make scratch-test`, and `check_accuracy.py` against pinned oMLX with `QUENCH_REFERENCE_PICKED=32` in the reference.
+1. **Checks owed for the attention over selected keys (#95).** The suites passed on December 9: `make forward-test`, the `tests/native_*` tests (`native_entry_test.py` on 1,015 IDs; its 4,100-ID run stopped at the memory probe), `copy_drafts_test.py`, `head_prime_test.py` and `make scratch-test`. Still to run, with memory free (the oMLX reference needs about 22 GB): `check_accuracy.py` against pinned oMLX with `QUENCH_REFERENCE_PICKED=32` in the reference, and the 4,100- and 45,000-token decode profiles.
 2. **Longer copied drafts.** An extra verified row costs about 3 ms, so 16-row copy blocks would gain about 10% on fully copied stretches over 8. The server log now reports copied drafts (`copied A/P in B blocks`); build 9–16-row verification only if live sessions show copies firing often and being accepted.
 3. **Long-context decode.** Agent sessions run at 25,000–50,000 tokens, where decode is about 90–110 tok/s against 190+ on short prompts. Index scoring (about 34 µs a layer at 45,000 keys) and block selection (35 µs) still grow with context. The draft head's attention cost at long context is not yet measured.
 4. **64K prefill.** 0.41–0.45 s a chunk against about 0.39 for the oMLX server; the routed-expert kernels (about 34 TFLOP/s against 50 for dense projections) are the place to look.
