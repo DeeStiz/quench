@@ -36,7 +36,7 @@ static int usage(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] "
-          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--experimental-draft-vocab SIZE] "
+          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--experimental-draft-vocab SIZE] "
           "[--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
           "[--metallib PATH]\n",
           message);
@@ -107,6 +107,8 @@ int main(int argc, char **argv) {
       o.batch_verify = 1;
     } else if (!strcmp(a, "--no-prewarm")) {
       o.prewarm = 0;
+    } else if (!strcmp(a, "--prime-parts")) {
+      o.prime_parts = 1;
     } else if (!strcmp(a, "--no-overlap")) {
       o.overlap = 0;
     } else {

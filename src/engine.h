@@ -44,6 +44,7 @@ typedef struct {
                           // repeat (with depth and batch_verify); 0 for off
   uint32_t copy_limit;    // copied drafts per block, 1-7; 0 for
                           // QD_ENGINE_COPY_LIMIT
+  int prime_parts;        // prime the draft head in eight-row folds
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)

@@ -116,6 +116,7 @@ struct qd_decoder {
   uint32_t overlapped; // verifications encoded during their drafts
   variant *in_flight[SEGMENTS]; // the pending head submission's segments
   uint32_t in_flight_count;
+  int prime_parts; // prime the head eight rows at a time, as Python does
   uint32_t row_tokens[QD_VERIFY_ROWS], conv_state;
   // Chained draft inputs and outputs (qd_build_block).
   uint32_t draft_ids, draft_hidden, draft_positions[MAX_DEPTH],
@@ -694,6 +695,31 @@ static int prime_head(qd_decoder *d, const uint16_t *hidden,
   return 0;
 }
 
+// Prime the head with a whole chunk's rows at once: the residual rows are
+// read in place from bank.
+static int prime_chunk(qd_decoder *d, uint32_t bank, const uint32_t *tokens,
+                       uint32_t rows) {
+  double t0 = now();
+  uint32_t count;
+  if (qd_build_prime(d->model, d->head_offset, rows, bank, d->ops, MAX_OPS,
+                     &count))
+    return fail(d, qd_error(d->model));
+  uint32_t *ids = stage_data(d->head_ids);
+  int32_t *positions = stage_data(d->head_positions);
+  if (!ids || !positions)
+    return fail(d, "unmapped head input buffer");
+  for (uint32_t i = 0; i < rows; ++i) {
+    ids[i] = tokens[i];
+    positions[i] = (int32_t)(d->head_offset + i);
+  }
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  if (submit(d, count, NULL, t1))
+    return -1;
+  d->head_offset += rows;
+  return 0;
+}
+
 int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
                        const uint32_t *chunks, uint32_t chunk_count,
                        uint32_t *next, uint16_t *hidden, double *seconds) {
@@ -753,7 +779,13 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     // The head learns each row's residual with the prompt ID that follows.
     uint32_t following = count - done - 1 < rows ? count - done - 1 : rows;
-    // The head folds at most eight rows at a time.
+    // The head folds more than eight rows in one prime, otherwise as
+    // NativeMTP.prime does.
+    if (d->mtp && following > 8 && !d->prime_parts) {
+      if (prime_chunk(d, d->bank, tokens + 1, following))
+        return -1;
+      following = 0;
+    }
     for (uint32_t at = 0; d->mtp && at < following; at += 8) {
       uint32_t part = following - at < 8 ? following - at : 8;
       if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part))
@@ -775,6 +807,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
 }
 
 void qd_decoder_overlap(qd_decoder *d, int on) { d->no_overlap = !on; }
+void qd_decoder_prime_parts(qd_decoder *d, int on) { d->prime_parts = on; }
 uint32_t qd_decoder_overlapped(const qd_decoder *d) { return d->overlapped; }
 
 // Encode and save the graph segments of d->ops without running them.

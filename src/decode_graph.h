@@ -124,6 +124,11 @@ int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
 // *residual receives the scratch buffer holding the next draft hidden row.
 // Otherwise a fold of 1 to 3 confirmed rows that only appends their keys,
 // values and index keys. Inputs: "mtp.ids", "mtp.hidden", "mtp.positions".
+// NativeMTP.prime for a prefill chunk of more than eight rows in one fold:
+// rows confirmed pairs from mtp.ids and mtp.positions, with the hidden rows
+// read in place from io.residual.<bank>.
+int qd_build_prime(qd_model *m, uint32_t offset, uint32_t rows, uint32_t bank,
+                   qd_op *ops, uint32_t max, uint32_t *count);
 int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
                   uint32_t vocab_limit, qd_op *ops, uint32_t max,
                   uint32_t *count, uint32_t *residual);
@@ -185,6 +190,9 @@ uint32_t qd_decoder_head_offset(const qd_decoder *d);
 // drafts run (on by default). Off encodes it after the drafts are read, as
 // single-row verification always does.
 void qd_decoder_overlap(qd_decoder *d, int on);
+// Prime the draft head in eight-row folds after each prefill chunk, as
+// NativeMTP.prime does, instead of one fold per chunk (a control).
+void qd_decoder_prime_parts(qd_decoder *d, int on);
 // Verifications encoded while their drafts ran, over the decoder's life.
 uint32_t qd_decoder_overlapped(const qd_decoder *d);
 // Encode and save the graphs a run will replay before it starts: plain

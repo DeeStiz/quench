@@ -318,6 +318,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (o->depth && qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
     return decoder_error(e, "MTP");
   qd_decoder_overlap(e->decoder, o->overlap);
+  qd_decoder_prime_parts(e->decoder, o->prime_parts);
   if (o->copy_gram && (!o->depth || !o->batch_verify))
     return fail(error, size, "copy drafts require MTP with batched verification");
   if (o->copy_gram && qd_decoder_copy(e->decoder, o->copy_gram, copy_limit(o), NULL, 0,
