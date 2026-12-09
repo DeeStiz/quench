@@ -10,7 +10,7 @@ The [staged projection kernel](staged-projection.md) has replaced the kernels de
 
 `affine_projection` unpacks a 32-channel by 64-input weight tile for every 32-row output tile. `affine_projection_rows` in [packed.metal](../src/packed.metal) unpacks the tile once and runs the same 32×32×64 multiply-accumulate against four row tiles, each with its own FP32 accumulator. Every output element sees the same sequence of operations, so results match the old kernel bit-for-bit.
 
-The [graph builder](../tools/native_stages.py) selects it for dense packed projections with whole 128-row groups and at least 128 output channels. The partitioned hyper-connection down-projection and the short tail chunks keep the old kernel. Expert-grouped MoE projections are covered [below](#expert-grouped-moe-projections).
+The [graph builder](../tests/reference/native_stages.py) selects it for dense packed projections with whole 128-row groups and at least 128 output channels. The partitioned hyper-connection down-projection and the short tail chunks keep the old kernel. Expert-grouped MoE projections are covered [below](#expert-grouped-moe-projections).
 
 ## Measurements
 

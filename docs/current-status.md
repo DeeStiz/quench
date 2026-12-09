@@ -1,18 +1,45 @@
 # Current implementation and performance
 
-Status as of December 8, 2026, after merged PRs #37–#42 (main at `c55e913` when this summary was written). This page summarizes the results; the linked reports retain the configurations and earlier measurements. The original design and stage-gate reports are historical, not a description of everything implemented today.
+Status as of December 8, 2026, with main at `dab3316` (PRs through #76). This page summarizes what runs and what has been measured. The linked reports keep the configurations and earlier measurements. The original design and stage-gate reports are historical: they record decisions as they were made, not everything implemented today.
 
 ## What runs
 
-The local engineering runner loads the installed `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` checkpoint and generates greedy tokens from supplied token IDs. The native library reads each step's file-backed PLE rows concurrently; Metal executes the model's embedding, 40 layers, output projection and optional checkpoint MTP draft head. `build/quench-generate` serves a request from token IDs to token IDs with no Python in the process, for prompts and outputs up to position 65,536, including the sparse attention over selected index blocks from 2,052 keys (bit-identical to the Python test reference in `tests/reference/` where tested, up to 32,771 keys); its IDs match the Python-driven runner's, and it starts about 0.15 s sooner per process. The native library parses the checkpoint index and shard headers and binds the backbone and MTP weights to the decode graph; the C inspector uses the same parser. The ordinary verifier processes one target row at a time. Batched verification and a restricted draft vocabulary are separate, opt-in experiments; the target verifier still uses the full vocabulary. The engine is being moved from Python into C and Metal. Below 1,024 tokens without MTP, greedy decode steps now run in a native C loop that matches the Python runner bit for bit in the tested configurations and decodes 5–6% faster on the coding and reasoning prompts. MTP also runs in C there. With depth 2, batched verification and the 32,768-ID draft vocabulary, the C loop measured 178.4 and 176.4 tok/s on the coding and reasoning prompts, against 154.3 and 153.6 in Python (five alternating pairs each). Merging each block's rollback, head fold and drafts into one submission then raised them to 182.2 and 181.7 tok/s. Encoding the graphs at setup instead of on first use measured 189.1 and 190.3 tok/s against 184.3 and 183.4 in the same session. Prompts of up to 1,023 IDs are now also prefilled in C, which brought the first ID from about 0.61–0.73 s to 0.48–0.59 s on those prompts. Making the mapped checkpoint resident during setup then brought it to 0.17–0.25 s, with setup 0.36–0.58 s longer. Encoding each batched verification while its drafts run measured 189.7 and 191.6 tok/s against 187.9 and 188.6 (`--no-overlap`, six pairs each). [Commands and numerical tests](fixed-token-generation.md) · [Batched verification](experimental-verifier.md) · [Draft vocabulary](draft-vocabulary.md) · [Native engine](native-engine.md)
+`build/quench-generate` serves one greedy request for the installed `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` checkpoint on the 48 GiB M5 Max. It takes token IDs in and gives token IDs out, with no Python in the process. [Commands](fixed-token-generation.md) · [Native engine](native-engine.md)
 
-`quench-generate` now prefills in chunks of up to 2,048 rows by default. That reaches the first ID 19 times faster than with 8-row chunks: 1.16 s against 22.0 s for a 4,100-ID prompt. Its accuracy against pinned oMLX is within oMLX's own variation across chunk sizes. [Large chunks](native-engine.md#in-the-engine)
+- **Loading.** C parses the checkpoint index and shard headers, maps the weights and binds them to the graph. The same parser serves the `build/quench` inspector. Setup prewarms the graphs and makes the mapped weights resident.
+- **Prefill.** C prefills in chunks of up to 2,048 rows (`--chunk`, default 2,048). The native library reads each chunk's file-backed PLE rows concurrently. A scratch limit, 6 GiB by default, stops a graph before submission if it would need more memory.
+- **Decode.** Greedy decoding runs in a native C loop that replays saved graphs, with optional MTP drafting at depths 1 to 3. Single-row verification is the default. Batched verification and the restricted draft vocabulary are opt-in experiments; the target verifier always uses the full vocabulary.
+- **Context.** Requests stay below position 65,536. From 2,052 keys, attention is sparse over selected index blocks.
 
-This is not yet a standalone production server: tokenization, chat and tool parsing, general sampling, streaming API, multi-session serving, general model support and the full native 64K tool-request performance gate remain work to do. The project uses CPU orchestration and Metal GPU execution, not the Neural Engine. The earlier ANE exploration did not establish a useful advantage for this workload; no ANE path is being pursued based on those tests.
+**Not built yet:** tokenization and text output, sampling (decoding is greedy only), chat and tool parsing, a streaming API, multi-session serving and general model support. The full native 64K tool-request performance gate is also not done. The project uses CPU orchestration and Metal GPU execution, not the Neural Engine; the earlier ANE exploration found no useful advantage for this workload.
+
+## How correctness is checked
+
+- **Against the Python reference, bit for bit.** The Python runner the engine was ported from is kept in `tests/reference/` as a test oracle only. The parity tests compare each C graph with it op for op (kernel, parameters, buffers, barriers), then compare the output token and every state buffer bit for bit. That covers decode, MTP with both verifiers, and prefill chunks from 1 to 2,048 rows, from dense attention to sparse. It is verified to 32,771 keys.
+- **Against pinned oMLX (`9f86abb`), for accuracy.** The goal is accurate output, not matching MLX's arithmetic. `tools/check_accuracy.py` compares logits (KL, the largest difference, greedy picks) and the per-layer error of one-row decode steps. It judges them against oMLX's own differences across chunk sizes. With 2,048-row chunks, all three long prompts passed (2,052, 3,000 and 4,100 IDs); every greedy disagreement was a near-tie, as oMLX's own are. [Accuracy method](fixed-token-generation.md) · [Results](native-engine.md#in-the-engine)
+
+## Current performance
+
+These are single-machine engineering measurements in fresh processes, not server throughput.
+
+| Measurement | Result | Conditions |
+| --- | --- | --- |
+| Decode, short prompts, depth-2 MTP | 188–192 tok/s | coding and reasoning prompts; batched verification and the 32,768-ID draft vocabulary; overlap and prewarm on |
+| Decode, short prompts, plain | 111–113 tok/s | coding prompt |
+| Decode after 2,052–4,100-ID prompts, plain | 83–93 tok/s | slower after large chunks on the longer prompts; see below |
+| Decode at 2,100 / 8,300 IDs, depth-2 MTP | 112 / 136 tok/s | single runs, thermal state fair |
+| First ID, 2,052 IDs | 0.55 s | 2,048-row chunks; 10.4 s at 8-row chunks |
+| First ID, 3,000 IDs | 0.86 s | 2,048-row chunks; 15.6 s at 8-row chunks |
+| First ID, 4,100 IDs | 1.16 s | 2,048-row chunks; 22.0 s at 8-row chunks |
+| First ID, short prompts | 0.18–0.25 s | after setup with prewarm and residency (setup about 0.5 s) |
+
+[Decode loop and MTP measurements](native-engine.md) · [Large-chunk prefill](native-engine.md#in-the-engine)
+
+**Open question:** after 512- and 2,048-row chunks, plain decoding on the 3,000- and 4,100-ID prompts ran at 83–86 tok/s, against 91–93 after 8-row chunks. The cause has not been found; the thermal state differed between those runs.
 
 ## Matched decode results
 
-These are fixed-token, greedy engineering tests on the 48 GiB M5 Max using the installed oQ4 MTP checkpoint and oMLX pinned at `9f86abb`. Both arms used the same inputs and generated the same complete token IDs in every pair. Quench used depth-2 MTP, experimental batched verification and the opt-in 32,768-ID draft vocabulary. Rates are median output tokens per second, not server throughput or time to first token.
+These comparisons were made after PRs #37–#42, when Python still orchestrated decoding. They predate the native C loops, which now decode these prompts at about 188–192 tok/s, and no matched oMLX comparison has been run since. They are fixed-token, greedy engineering tests on the 48 GiB M5 Max using the installed oQ4 MTP checkpoint and oMLX pinned at `9f86abb`. Both arms used the same inputs and generated the same complete token IDs in every pair. Quench used depth-2 MTP, experimental batched verification and the opt-in 32,768-ID draft vocabulary. Rates are median output tokens per second, not server throughput or time to first token.
 
 | Workload | Output tokens | Alternating pairs | Quench MTP | oMLX MTP |
 | --- | ---: | ---: | ---: | ---: |
@@ -45,6 +72,10 @@ The native 256-output coding profile recorded about 1,566 ms warm wall time, inc
 
 ## Where to go next
 
-Prioritize measured GPU work and submission overhead on representative coding, reasoning, long-prompt and long-output cases. Test a specialized two-row path only with complete token/state parity and matched reference runs; investigate acceptance and batching costs before changing defaults. Recheck the reference version, thermal conditions and memory accounting before making a speed claim. Full 64K tool-call latency, production usability, wider correctness coverage, and a comparable memory measurement remain open. Keep the original [acceptance criteria](benchmarks.md) separate from the decode results above.
+1. **Find the decode slowdown after large chunks.** Run fresh processes alternating chunk sizes at a nominal thermal state, with decode phase times. Check whether the scratch the large chunks leave behind (0.7–1.1 GiB) is the cause.
+2. **Speed up long-context decoding.** Depth-2 MTP drops from about 188–192 tok/s on short prompts to 112 at 2,100 IDs. Profile one step at 2,100 and 8,000 keys, separating sparse block scoring and selection from the rest.
+3. **Cut MTP host time.** Each block makes two submissions, and verification waits for a host round trip to read its PLE rows.
+4. **Measure the 64K request against oMLX.** oMLX's recorded figure is 12.96 s to the first tool fragment; Quench's has not been measured.
+5. **Rerun matched comparisons against oMLX** before making any speed claim. Pin revisions, inputs and the prefill schedule, alternate fresh processes, check complete output IDs, and record thermal state, memory and swap. [Benchmark protocol and acceptance](benchmarks.md)
 
 Detailed local experiment artifacts, including the combined 64- and 256-output summaries, are under `~/Documents/Codex/2026-12-07/mac-inference-plan/step3/` on the measurement machine. They are not portable repository fixtures. The linked reports contain the main reproducible findings; model files and bulk traces are not committed here.

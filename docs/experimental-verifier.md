@@ -1,6 +1,6 @@
 # Experimental batched verification
 
-`--experimental-batch-verify` remains opt-in. Below position 1,024 at depths 1–3 it now runs in the native C loop; see [native engine](native-engine.md#batched-verification). At draft depths 1–3, verification retains each row's DeltaNet convolution and recurrent state, then restores the accepted prefix on rejection. PLE history and the live attention-cache length are restored to the same prefix. Wider blocks retain the existing checkpoint-and-replay fallback. The canonical verifier still checks one token at a time.
+`--experimental-batch-verify` remains opt-in. At depths 1–3 it runs in the native C loop for every position up to 65,536; see [native engine](native-engine.md#batched-verification). At draft depths 1–3, verification retains each row's DeltaNet convolution and recurrent state, then restores the accepted prefix on rejection. PLE history and the live attention-cache length are restored to the same prefix. Depths above 3 are no longer supported. The canonical verifier still checks one token at a time.
 
 On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint and pinned oMLX `9f86abb`, five alternating 64-token pairs at depth 2 gave these median decode rates (tokens/s):
 

@@ -134,7 +134,7 @@ All 20 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 ## Prefill graph
 
-`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk of 1 to 8 rows ending at most at position 65,536, optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
+`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk ending at most at position 65,536: 1 to 8 rows as described here, or up to 2,048 rows with `qd_model_max_rows` ([above 8 rows](#the-c-graph-above-8-rows)), optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
 
 - Projections use `affine_short_batch`, or `affine_short_nax` for 6 to 8 rows of the delta qkv, z and out projections, attention and the shared expert. As in Python, the delta a and b projections never take `affine_short_nax`, and the one-column shared-expert gate uses `affine_vector`.
 - Experts are grouped, not fused: `route`, `expert_offsets` and `pack_tokens` sort the rows by expert into 32-row tiles, `affine_vector` in grouped mode runs the routed GLU, and `moe_scatter` combines it with the shared expert. With 8 rows the shared down projection uses `affine_staged_q8` and `sum_partitions`, which read the aligned copy bound as `<name>@aligned` when the file-backed tensor starts on an odd byte.
@@ -146,7 +146,7 @@ On a 2,052-ID prompt in 8-row chunks, all 257 prefill chunks and the first decod
 
 The PLE buffer must hold the chunk's rows: `ple.packed` holds `size / 1280` rows.
 
-`qd_decoder_prefill` runs a prompt through these graphs in the chunk sizes it is given (for now `prompt_chunks` in Python chooses them). Each chunk reads its PLE rows while the graph is prepared, then replays a saved variant as decode does. With MTP configured, the chunk's residual rows and the prompt IDs after them are then folded into the draft head (`NativeMTP.prime`), one fold of up to 8 rows per chunk. The last chunk ends with the greedy ID; the last residual row is returned for MTP. `tests/reference/reference_generate.py` uses it whenever the C decode or MTP loop runs and the prompt has at most 65,536 IDs; `--python-prefill` is the control. `NativeModel` now allocates PLE rows for eight tokens and, for prefill, binds the aligned shared-down copies.
+`qd_decoder_prefill` runs a prompt through these graphs in the chunk sizes it is given; `src/engine.c` cuts the prompt into chunks of `--chunk` rows (default 2,048), as `tools/prompt_chunks.py` does. Each chunk reads its PLE rows while the graph is prepared, then replays a saved variant as decode does. With MTP configured, the chunk's residual rows and the prompt IDs after them are then folded into the draft head (`NativeMTP.prime`), in folds of up to 8 rows. The last chunk ends with the greedy ID; the last residual row is returned for MTP. `tests/reference/reference_generate.py` uses it whenever the C decode or MTP loop runs and the prompt has at most 65,536 IDs; `--python-prefill` is the control. `NativeModel` now allocates PLE rows for eight tokens and, for prefill, binds the aligned shared-down copies.
 
 On December 8, 2026, three alternating fresh-process pairs per configuration (64 tokens, chunk 8, oMLX prefill schedule; MTP at depth 2 with batched verification and the 32,768-ID draft vocabulary) compared C prefill with `--python-prefill`. Times are medians:
 
@@ -161,7 +161,7 @@ All 24 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 On December 8, 2026, the Python runner spent about 15–20 ms building each 8-row chunk's graph of about 1,700 ops, plus about 38 ms in the submission, 35 ms of it on the GPU. The first chunk's submission took about 320 ms because Metal pipelines are compiled on first use. Of the 0.55 s to the first ID on the 32-ID coding prompt, about 290 ms was pipeline compilation and about 80 ms graph building in Python.
 
-## Large chunks (Python reference)
+## Large chunks
 
 The C prefill graph used to take at most 8 rows. `tests/large_chunk_reference.py` runs the Python runner with chunks of up to 2,048 rows as the reference for porting larger chunks to C. Above 8 rows, `Stage` uses the staged Q4, Q6 and Q8 projections (`affine_staged_q*`, the Q4 GLU and the 128-row variants), the DeltaNet QKV/Z and packed projections, and the Q8 hyper-connection injection. These kernels read the mapped checkpoint through byte-safe loads (`file_affine.h`), so a 2,048-row chunk binds the file's weights instead of copying them. Its first chunk allocates 0.85 GiB of new buffers. The wrapper stops a run before submission if new buffers pass `QUENCH_REFERENCE_CAP_GIB` (default 6), and `QUENCH_REFERENCE_DRY_RUN=1` stops after encoding the first chunk. PLE takes the staged Q8 projection above 8 rows, and `ple_save_conv` writes only the last nine rows of a chunk to its ring. `tests/byte_weight_test.py` checks the kernels on weights at odd byte offsets.
 
@@ -252,7 +252,7 @@ On December 8, 2026 the sparse graphs matched the Python runner op for op and bi
 
 The short-prompt suites and `make forward-test` passed unchanged. Parity is verified to 32,771 keys. The 1,024-partition plan beyond 65,536 is out of range, and the `attention_partial` plan for 2 to 4 rows on non-Max GPUs cannot run on this machine.
 
-Single requests with `--omlx-prefill-schedule --chunk 8` and 64 tokens, at thermal state fair:
+Single requests with `--omlx-prefill-schedule --chunk 8` and 64 tokens, at thermal state fair. These ran before large chunks; [2,048-row chunks](#in-the-engine) cut the first-ID times below to about a second:
 
 | Prompt | Path | First ID | Decode | Notes |
 | --- | --- | --- | --- | --- |
@@ -302,7 +302,7 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 ```sh
 make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
-build/quench-generate "$MODEL" --ids 279 6511 314 6124 --chunk 4 --tokens 6 --mtp 3
+build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
 The flags and JSON fields follow `reference_generate.py` where the C paths cover them: `--chunk`, `--omlx-prefill-schedule`, `--mtp`, `--experimental-batch-verify`, `--experimental-draft-vocab`, `--no-prewarm` and `--no-overlap`. The binary reports the peak footprint from `proc_pid_rusage` and the thermal state. It does not decode text. Its only memory guard is the scratch limit (`--scratch-limit-gib`, see [large chunks](#in-the-engine)), so a benchmark driver checks pressure and swap-outs around it.
@@ -376,9 +376,11 @@ After each block's work was merged into two submissions, both matrices, single-r
 
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 
-## Owed by step 4
+## Open items
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
 - Positions past 65,536 (the Python reference refuses them too), tokenization, text output and sampling are not implemented anywhere yet.
-- After a batched block that rolled back, Python's `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
-- Each block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.
+- In the Python reference, after a batched block that rolled back, `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
+- Each MTP block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.
+- Decoding after 512- and 2,048-row chunks measured slower on the two longer prompts ([In the engine](#in-the-engine)); not yet explained.
+- The draft head is primed in 8-row folds even after a 2,048-row chunk, about 0.16 s at 3,000 IDs.

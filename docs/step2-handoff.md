@@ -1,6 +1,6 @@
 # Step 2 handoff
 
-The short fixed-token runner now executes the qualified backbone and optional MTP head. The generation loader passed five warm-file-cache pairs with byte-safe packed-weight reads and aligned storage for typed operands. The earlier Step 2 reports below preserve the measurements that led to implementation. [Current fixed-token results and commands](fixed-token-generation.md) · [Original loading gate](speed-experiments.md#full-backbone-read-only-mapping)
+Since this handoff, the native engine (`build/quench-generate`) runs the qualified backbone and optional MTP head in C and Metal; see [current status](current-status.md). The generation loader passed five warm-file-cache pairs with byte-safe packed-weight reads and aligned storage for typed operands. The earlier Step 2 reports below preserve the measurements that led to implementation. [Current fixed-token results and commands](fixed-token-generation.md) · [Original loading gate](speed-experiments.md#full-backbone-read-only-mapping)
 
 ## Earlier Step 2 run
  On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
@@ -23,13 +23,15 @@ Median synchronized stage times at 32,768 incoming tokens, in milliseconds. The 
 | Attention hyper-connection | 7.01 | 4.78 | 2.42 | 1.75 |
 | MLP hyper-connection | 6.02 | 5.61 | 2.09 | 2.53 |
 
-## First experiment for Fable
+## First experiment for Fable (done)
 
-Start with `affine_projection` in [packed.metal](../src/packed.metal). At 32K the DeltaNet QKV projection alone took 4.68 ms versus 1.14 ms for its recurrent scan. The three routed expert projections each took 2.20–2.31 ms versus 0.18 ms for scatter. Try a tile shape that reuses unpacked weights across more rows in the DeltaNet projection. Compare that one change on the same inputs before extending it to expert routing. The graph builder selects the dispatch geometry and preserves the serving path’s BF16 rounding points. [Native stage graph](../tools/native_stages.py) · [Boundary trace](../tools/trace_remaining.py)
+> Done: the row-reuse change and then the staged projection kernels replaced this path ([projection row reuse](projection-row-reuse.md), [staged projection](staged-projection.md)).
+
+Start with `affine_projection` in [packed.metal](../src/packed.metal). At 32K the DeltaNet QKV projection alone took 4.68 ms versus 1.14 ms for its recurrent scan. The three routed expert projections each took 2.20–2.31 ms versus 0.18 ms for scatter. Try a tile shape that reuses unpacked weights across more rows in the DeltaNet projection. Compare that one change on the same inputs before extending it to expert routing. The graph builder selects the dispatch geometry and preserves the serving path’s BF16 rounding points. [Native stage graph](../tests/reference/native_stages.py) · [Boundary trace](../tools/trace_remaining.py)
 
 The four-second resident graph probes reported 96–98% device-wide GPU activity and 0.05–0.06 process CPU cores for MoE and DeltaNet. The matrix operations use the M5 GPU’s Neural Accelerators. The separate Neural Engine has no execution path here. GPU activity alone cannot distinguish bandwidth stalls, unused matrix capacity or repeated unpacking. The existing probe records individual dispatch times. GPU counters would help distinguish those explanations. [Hardware profile and measurement limits](step2-parity.md#hardware-utilization)
 
-**Step 3 qualification.** The typed GPU-ready loader met the 80% threshold on the same resident backbone bytes in all five pairs. The fixed-token runner now measures native generation and process footprint. The separate 12.0 s prefill route still requires a full native 64K tool request, including all 40 layers, PLE reads and inter-layer submission gaps. [Loader and generation evidence](fixed-token-generation.md) · [Pinned 64K request](prefill-request-timing.md)
+**Step 3 qualification.** The typed GPU-ready loader met the 80% threshold on the same resident backbone bytes in all five pairs. The fixed-token runner now measures native generation and process footprint. The separate 12.0 s prefill route requires timing a full native 64K tool request. The engine can now prefill 65,536 positions in C in 2,048-row chunks, but that request has not been timed. [Loader and generation evidence](fixed-token-generation.md) · [Pinned 64K request](prefill-request-timing.md)
 
 ## Reproduce on M5 Max
 

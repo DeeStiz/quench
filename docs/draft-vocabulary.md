@@ -1,6 +1,6 @@
 # Experimental draft vocabulary
 
-`--experimental-draft-vocab SIZE` restricts only the MTP draft head to token IDs `[0, SIZE)`. The target verifier still projects and selects from the entire vocabulary. The option requires `--mtp`, accepts sizes from 1 through the checkpoint vocabulary size, and is disabled by default. It applies to this greedy fixed-token runner; it is not a general sampling implementation.
+`--experimental-draft-vocab SIZE` restricts only the MTP draft head to token IDs `[0, SIZE)`. The target verifier still projects and selects from the entire vocabulary. The option requires `--mtp`, accepts sizes from 1 through the checkpoint vocabulary size, and is disabled by default. `build/quench-generate` supports it; it is not a general sampling implementation.
 
 A draft whose correct next token is outside the shortlist is rejected by full-vocabulary verification. The final output can remain the same, but more rejections can make generation slower. Existing experimental batched verification has its own numerical-parity limitations; the shortlist does not remove them.
 

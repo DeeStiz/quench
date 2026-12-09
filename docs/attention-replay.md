@@ -1,5 +1,9 @@
 # Attention replay
 
+> Historical report: the measurements, paths and open items below describe this work when it was done, not the current implementation. The Python runner it refers to (`tools/native_*.py`) is now the test oracle in `tests/reference/`; `tools/native_generate.py` is `tests/reference/reference_generate.py`. See [current status](current-status.md).
+
+> This describes the Python runner's layer replay. The C decode loop instead saves each whole graph variant and patches its position-dependent parameters before replaying it, at every position up to 65,536 ([native engine](native-engine.md#decode-loop)).
+
 For short-row attention, Quench retains the layer's Metal operations and refreshes the append, selection, mask, attention and completed index-block positions before replay. This applies only to one-row decode or verification with up to four rows and context lengths through 8,192 tokens. Other paths use ordinary encoding. Saved parameter buffers are updated only between completed submissions. Operations eligible for replay must have exactly the expected position-dependent operations for its attention layout and must not use temporary CPU uploads.
 
 On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint, three fresh-process alternating 64-token pairs against pinned oMLX `9f86abb` produced these median decode rates (tokens/s):

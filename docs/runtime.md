@@ -1,6 +1,6 @@
 # Runtime and model compatibility
 
-The CLI validates checkpoint inventory, and the Python-orchestrated engineering runner loads the resident backbone and generates greedy fixed-token completions with Metal. The standalone C runtime and streaming API described below remain design goals. [Current implementation and tests](current-status.md)
+The CLI validates checkpoint inventory, and the native engine (`build/quench-generate`, C and Metal, no Python in the process) loads the resident backbone and generates greedy fixed-token completions from token IDs. Tokenization, chat parsing, sampling, the `quench run` command and the streaming API described below remain design goals. [Current implementation and tests](current-status.md)
 
 ## Running a model
 

@@ -17,7 +17,7 @@ The MLX kernel differs from the row-reuse kernel in four ways. Their separate co
 
 ## What changed
 
-`affine_staged_q4` and `affine_staged_q8` in [staged.metal](../src/staged.metal) implement that design for this checkpoint's layouts. The [graph builder](../tools/native_stages.py) uses them for every packed projection with whole 64-channel output tiles outside sparse attention:
+`affine_staged_q4` and `affine_staged_q8` in [staged.metal](../src/staged.metal) implement that design for this checkpoint's layouts. The [graph builder](../tests/reference/native_stages.py) uses them for every packed projection with whole 64-channel output tiles outside sparse attention:
 
 - dense projections, including a trailing 32-row half tile;
 - expert-grouped MoE projections, one run of up to two 32-row tiles per threadgroup;
