@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from native_stages import VERIFY_ROWS, multi_row_kernel
+
 
 PREFIX = "language_model.model.layers.1.ple."
 
@@ -200,8 +202,8 @@ class NativePLE:
     def _project(self, name, source, rows, columns):
         dest = self.d.alloc(rows * columns * 2)
         handles = [source, *(self.params[name + suffix] for suffix in (".weight", ".scales", ".biases")), dest]
-        if rows in (3, 4) and getattr(self.d, "verify_rows", False):
-            self.d.op("affine_vector_three" if rows == 3 else "affine_vector_four", handles,
+        if rows >= 3 and getattr(self.d, "verify_rows", False):
+            self.d.op(multi_row_kernel(rows), handles,
                       [2048, columns, 8, 64], (columns, 1, 1))
         elif rows == 1 or getattr(self.d, "verify_rows", False):
             self.d.op("affine_vector", [*handles, self.d.dummy, self.d.dummy],
@@ -239,9 +241,9 @@ class NativePLE:
         gated = d.alloc(rows * 8192 * 2)
         d.op("ple_gate", [keys, queries, values, gated], [], (rows * 4, 1, 1), 512)
         normed = norm(gated, "norm_conv")
-        if getattr(d, "capture_verify_states", False) and 1 < rows <= 4:
+        if getattr(d, "capture_verify_states", False) and 1 < rows <= VERIFY_ROWS:
             if not hasattr(self, "verify_normed"):
-                self.verify_normed = d.persistent_alloc(4 * 8192 * 2)
+                self.verify_normed = d.persistent_alloc(VERIFY_ROWS * 8192 * 2)
             d.copy_bf16(normed, self.verify_normed, rows * 8192)
         output = d.alloc(padded * 8192 * 2)
         d.flat("ple_conv", [hidden, gated, normed, self.conv_state,

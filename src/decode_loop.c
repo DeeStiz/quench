@@ -46,7 +46,8 @@ enum {
   MAX_OPS = 2048,
   VARIANTS = 256, // decode, MTP and prefill chunk shapes
   SEGMENTS = 5, // rollback, fold and up to three drafts
-  MAX_DEPTH = 3, // head folds hold at most this many rows
+  MAX_DEPTH = 3, // chained head drafts
+  MAX_COPY = QD_VERIFY_ROWS - 1, // copied drafts in one verification
   HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
   PLE_PAIRS = 8,
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
@@ -65,6 +66,7 @@ typedef struct {
   uint32_t gram; // 0 when off
   uint32_t *ids, count, capacity;
   int32_t *latest; // COPY_TABLE slots, -1 for empty
+  uint32_t limit; // most copied drafts in one block, 1 to MAX_COPY
   uint32_t misses, pause;
   uint32_t blocks, proposed, accepted;
 } copier;
@@ -114,14 +116,14 @@ struct qd_decoder {
   uint32_t overlapped; // verifications encoded during their drafts
   variant *in_flight[SEGMENTS]; // the pending head submission's segments
   uint32_t in_flight_count;
-  uint32_t row_tokens[4], conv_state;
+  uint32_t row_tokens[QD_VERIFY_ROWS], conv_state;
   // Chained draft inputs and outputs (qd_build_block).
   uint32_t draft_ids, draft_hidden, draft_positions[MAX_DEPTH],
       draft_token[MAX_DEPTH];
   uint16_t ple_checkpoint[9 * 8192];
-  uint16_t verified_hidden[MAX_DEPTH + 1][8192], draft_hidden_host[8192];
+  uint16_t verified_hidden[MAX_COPY + 1][8192], draft_hidden_host[8192];
   copier copy;
-  uint16_t copy_fold[MAX_DEPTH + 1][8192]; // a copy block's head fold rows
+  uint16_t copy_fold[MAX_COPY + 1][8192]; // a copy block's head fold rows
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
@@ -606,8 +608,9 @@ int qd_decoder_step(qd_decoder *d, uint32_t token, uint32_t *next) {
   return trunk_step(d, token, 0, next);
 }
 
-int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
-                   uint32_t *out, double *seconds) {
+// qd_decoder_run one step after another (with dispatch timestamps on).
+static int run_serial(qd_decoder *d, uint32_t token, uint32_t count,
+                      uint32_t *out, double *seconds) {
   for (uint32_t i = 0; i < count; ++i) {
     double start = now();
     if (qd_decoder_step(d, token, &out[i]))
@@ -634,7 +637,7 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     return fail(d, qd_error(m));
   if (batch) {
     char name[32];
-    for (uint32_t j = 0; j < 4; ++j) {
+    for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j) {
       snprintf(name, sizeof name, "vocab.row_token.%u", j);
       if (qd_binding(m, name, &d->row_tokens[j]))
         return fail(d, qd_error(m));
@@ -831,9 +834,13 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   // loop.) A shape the request's capacity cannot hold fails to build and is
   // skipped.
   static const uint32_t positions[4] = {0, 3, 1028, 1031};
+  // Copied drafts verify up to limit + 1 rows and fold the pending row too.
+  uint32_t copies = d->copy.gram && batch ? d->copy.limit : 0;
+  uint32_t most = copies > depth ? copies : depth;
+  uint32_t verify_rows = depth && batch ? most + 1 : 1;
   for (uint32_t bank = 0; bank < 2; ++bank)
     for (uint32_t p = 0; p < 4; ++p)
-      for (uint32_t rows = 1; rows <= (depth && batch ? 4u : 1u); ++rows) {
+      for (uint32_t rows = 1; rows <= verify_rows; ++rows) {
         int status = depth ? qd_build_verify_rows(m, positions[p], bank, rows,
                                                   d->ops, MAX_OPS, &count)
                            : qd_build(m, positions[p], bank, d->ops, MAX_OPS,
@@ -845,9 +852,7 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     return 0;
   qd_block b = {0};
   b.vocab_limit = vocab_limit;
-  // Copied drafts verify up to MAX_DEPTH + 1 rows and fold the pending row too.
-  uint32_t kept = d->copy.gram && batch ? MAX_DEPTH : depth;
-  uint32_t folds = d->copy.gram && batch ? MAX_DEPTH + 1 : depth;
+  uint32_t kept = most, folds = copies ? copies + 1 : depth;
   for (uint32_t bank = 0; batch && bank < 2; ++bank)
     for (uint32_t keep = 1; keep <= kept; ++keep) {
       b.restore_count = keep, b.restore_bank = bank;
@@ -1057,6 +1062,111 @@ static int verify_commit(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   return trunk_advance(d, tokens, rows, 1, next);
 }
 
+// Build the plain step at the current position and bank and encode it into
+// slot while the other slot's step runs. Returns 1 when it must wait for that
+// step instead: its variant is not encoded yet, the step uses it, or eviction
+// is needed.
+static int step_encode(qd_decoder *d, uint32_t slot, variant **used) {
+  double t0 = now();
+  uint32_t count;
+  if (qd_build(d->model, d->position, d->bank, d->ops, MAX_OPS, &count))
+    return fail(d, qd_error(d->model));
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  const uint32_t start = 0;
+  int status = replay_segments(d, &start, 1, count, used);
+  if (status)
+    return status;
+  d->phases[1] += now() - t1;
+  status = stage_encode_slot(slot, 0, count, d->plan);
+  stage_truncate_ops(0);
+  if (status)
+    return fail(d, "cannot encode the decode step");
+  return 0;
+}
+
+// Write the encoded step's input, read its PLE rows and commit it; advance
+// the history, position and bank as trunk_advance does.
+static int step_commit(qd_decoder *d, uint32_t slot, uint32_t token) {
+  if (token >= VOCAB)
+    return fail(d, "token outside the vocabulary");
+  double t0 = now();
+  uint32_t *ids = stage_data(d->ids);
+  int32_t *positions = stage_data(d->positions);
+  if (!ids || !positions)
+    return fail(d, "unmapped input buffer");
+  if (ple_plan(d, &token, 1) || ple_start(d))
+    return -1;
+  ids[0] = token;
+  positions[0] = (int32_t)d->position;
+  d->phases[0] += now() - t0;
+  if (ple_finish(d) || stage_commit_slot(slot))
+    return d->error[0] ? -1 : fail(d, "cannot commit the decode step");
+  advance_history(d, d->history, &token, 1);
+  d->position += 1;
+  d->bank = 1 - d->bank;
+  return 0;
+}
+
+// Greedy decode steps, each encoded while the previous one runs: after a step
+// completes only its ID, the next step's PLE rows and the commit remain.
+int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
+                   uint32_t *out, double *seconds) {
+  d->error[0] = 0;
+  if (d->broken)
+    return fail(d, "an earlier decode step failed");
+  if (!d->ple_ready)
+    return fail(d, "PLE tables are not set");
+  if (stage_profiling() || d->in_flight_count || stage_slots_busy())
+    return run_serial(d, token, count, out, seconds);
+  uint32_t slot = 0;
+  int encoded = 0; // the step for out[i] is encoded in slot
+  variant *used = NULL;
+  for (uint32_t i = 0; i < count; ++i) {
+    double start = now();
+    if (!encoded && step_encode(d, slot, &used))
+      goto broken;
+    if (step_commit(d, slot, token))
+      goto broken; // an encoded, uncommitted slot ends the session
+    // The next step, unless it needs the running step's variant or an
+    // eviction; then it is encoded after the wait.
+    encoded = 0;
+    if (i + 1 < count) {
+      d->in_flight[0] = used;
+      d->in_flight_count = 1;
+      variant *next = NULL;
+      int status = step_encode(d, 1 - slot, &next);
+      d->in_flight_count = 0;
+      if (status < 0) {
+        stage_wait_slot(slot);
+        goto broken;
+      }
+      if (!status)
+        encoded = 1, used = next;
+    }
+    if (finish_slot(d, slot))
+      return -1;
+    out[i] = *(const uint32_t *)stage_data(d->token);
+    if (out[i] >= VOCAB) {
+      fail(d, "nonfinite vocabulary logits");
+      if (encoded)
+        goto broken;
+      d->broken = 1;
+      return -1;
+    }
+    token = out[i];
+    slot = 1 - slot;
+    if (seconds)
+      seconds[i] = now() - start;
+  }
+  return 0;
+broken:
+  d->broken = 1;
+  if (!d->error[0])
+    fail(d, "Metal dispatch failed");
+  return -1;
+}
+
 // Owe a head fold of rows (hidden, token) pairs at the head offset.
 static int owe_fold(qd_decoder *d, owed *o, uint32_t rows,
                     const uint16_t *hidden, const uint32_t *tokens) {
@@ -1133,10 +1243,13 @@ static uint32_t copy_propose(const copier *c, uint32_t *out, uint32_t limit) {
   return n;
 }
 
-int qd_decoder_copy(qd_decoder *d, uint32_t gram, const uint32_t *ids,
-                    uint32_t count, uint32_t capacity) {
+int qd_decoder_copy(qd_decoder *d, uint32_t gram, uint32_t limit,
+                    const uint32_t *ids, uint32_t count, uint32_t capacity) {
   copier *c = &d->copy;
   c->gram = 0;
+  if (gram && (!limit || limit > MAX_COPY))
+    return fail(d, "unsupported copied drafts per block");
+  c->limit = limit;
   c->count = c->misses = c->pause = 0;
   c->blocks = c->proposed = c->accepted = 0;
   if (!gram)
@@ -1185,7 +1298,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   while (n < max_tokens) {
     uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
     uint32_t head_start = d->head_offset;
-    uint32_t guesses[MAX_DEPTH], count;
+    uint32_t guesses[MAX_COPY], count;
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
     // Drafts copied from the context replace the head's when the last IDs
     // repeat; they are verified like the head's, in one batch.
@@ -1194,7 +1307,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       if (c->pause) {
         --c->pause;
       } else {
-        uint32_t room = remaining - 1 < MAX_DEPTH ? remaining - 1 : MAX_DEPTH;
+        uint32_t room = remaining - 1 < c->limit ? remaining - 1 : c->limit;
         copied = copy_propose(c, guesses, room);
         if (copied < 2 && copied < room)
           copied = 0;
@@ -1227,11 +1340,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         drafts[drafted++] = guesses[i];
     else
       drafted += count;
-    uint32_t verified[MAX_DEPTH + 1], rows = 0, keep = 0;
+    uint32_t verified[MAX_COPY + 1], rows = 0, keep = 0;
     if (d->batch) {
       // Verify the pending token and all guesses in one submission, then keep
       // the accepted prefix (speculative_greedy with batch_verify).
-      uint32_t inputs[MAX_DEPTH + 1] = {pending};
+      uint32_t inputs[MAX_COPY + 1] = {pending};
       memcpy(inputs + 1, guesses, count * sizeof *guesses);
       uint32_t start = d->position, history[2] = {d->history[0], d->history[1]};
       if (count) {
@@ -1275,7 +1388,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       c->misses = keep ? 0 : c->misses + 1;
       if (c->misses >= COPY_MISSES)
         c->misses = 0, c->pause = COPY_PAUSE;
-      uint32_t fold_ids[MAX_DEPTH + 1] = {pending};
+      uint32_t fold_ids[MAX_COPY + 1] = {pending};
       memcpy(fold_ids + 1, guesses, keep * sizeof *guesses);
       memcpy(d->copy_fold[0], hidden, 8192 * 2);
       memcpy(d->copy_fold[1], verified_hidden[0], (size_t)keep * 8192 * 2);

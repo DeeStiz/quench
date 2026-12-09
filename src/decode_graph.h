@@ -40,7 +40,8 @@ int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 // stays within QD_POSITION_LIMIT, the attention cache limit of the Python
 // runner. Fused experts; dense attention below 1,024 keys, masked partitions
 // from 1,024 and selected index blocks from 2,052.
-enum { QD_POSITION_LIMIT = 65536, QD_MAX_CHUNK = 2048 };
+// QD_VERIFY_ROWS: the most rows one batched verification takes.
+enum { QD_POSITION_LIMIT = 65536, QD_MAX_CHUNK = 2048, QD_VERIFY_ROWS = 8 };
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
@@ -105,7 +106,7 @@ int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t count, qd_op *ops, uint32_t max,
                      uint32_t *out_count);
 // One submission of head and rollback work between verifications: the
-// previous block's restore_prefix (restore_count 0-3), its head fold
+// previous block's restore_prefix (restore_count 0-7), its head fold
 // (fold_rows 0-3 confirmed rows from mtp.ids, mtp.hidden, mtp.positions), then
 // `predicts` chained drafts from predict_offset. Draft 0 reads
 // mtp.draft.ids.0 and mtp.draft.hidden.0; draft i writes mtp.draft.token.<i>
@@ -207,12 +208,13 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
 // Draft from the context in qd_decoder_speculate (batched verification
-// only): when the last gram (1-64) IDs occurred before, verify up to three of
-// the IDs that followed instead of the head's drafts. ids (count) is the
-// prompt; capacity bounds prompt plus output. gram 0 turns it off. Set it
-// before qd_decoder_prewarm to encode the copy blocks' shapes too.
-int qd_decoder_copy(qd_decoder *d, uint32_t gram, const uint32_t *ids,
-                    uint32_t count, uint32_t capacity);
+// only): when the last gram (1-64) IDs occurred before, verify up to limit
+// (1 to QD_VERIFY_ROWS - 1) of the IDs that followed instead of the head's
+// drafts. ids (count) is the prompt; capacity bounds prompt plus output. gram
+// 0 turns it off. Set it before qd_decoder_prewarm to encode the copy blocks'
+// shapes too.
+int qd_decoder_copy(qd_decoder *d, uint32_t gram, uint32_t limit,
+                    const uint32_t *ids, uint32_t count, uint32_t capacity);
 // Copy blocks, copied drafts and accepted copied drafts since qd_decoder_copy.
 void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats);
 

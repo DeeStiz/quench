@@ -42,9 +42,12 @@ typedef struct {
                           // it fails to build before anything is submitted.
   uint32_t copy_gram;     // draft from repeated context once this many IDs
                           // repeat (with depth and batch_verify); 0 for off
+  uint32_t copy_limit;    // copied drafts per block, 1-7; 0 for
+                          // QD_ENGINE_COPY_LIMIT
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
+#define QD_ENGINE_COPY_LIMIT 7
 
 typedef struct {
   double bind_s, prewarm_s, reset_s, first_id_s, decode_wall_s, decode_gpu_s;

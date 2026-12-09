@@ -151,6 +151,74 @@ kernel void vocab_project_q6_four(device const bfloat *hidden, device const ucha
   }
 }
 
+// vocab_project_q6_four for N rows (5 to 8), with its per-row arithmetic.
+template <uint N>
+kernel void vocab_project_q6_n(device const bfloat *hidden, device const uchar *weight,
+                               device const FileBF16 *scale, device const FileBF16 *bias,
+                               device bfloat *out, constant uint *p [[buffer(15)]],
+                               uint group [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint base = group * 8 + sg * 4;
+  float acc[4][N];
+  for (uint t = 0; t < 4; ++t)
+    for (uint r = 0; r < N; ++r)
+      acc[t][r] = 0;
+  for (uint start = lane * 8; start < 2048; start += 256) {
+    float x[8][N], sum[N];
+    for (uint r = 0; r < N; ++r)
+      sum[r] = 0;
+    for (uint pack = 0; pack < 2; ++pack) {
+      for (uint j = 0; j < 4; ++j) {
+        uint pos = start + 4 * pack + j;
+        for (uint r = 0; r < N; ++r)
+          x[4 * pack + j][r] = float(hidden[r * 2048 + pos]);
+      }
+      uint k = 4 * pack;
+      for (uint r = 0; r < N; ++r)
+        sum[r] += ((x[k][r] + x[k + 1][r]) + x[k + 2][r]) + x[k + 3][r];
+    }
+    for (uint t = 0; t < 4; ++t) {
+      uint token = base + t;
+      if (token >= p[0]) continue;
+      device const uchar *codes = weight + token * 1536 + start * 3 / 4;
+      float dot[N];
+      for (uint r = 0; r < N; ++r)
+        dot[r] = 0;
+      for (uint pack = 0; pack < 2; ++pack) {
+        uint k = 4 * pack, a = codes[3 * pack], b = codes[3 * pack + 1], c = codes[3 * pack + 2];
+        for (uint r = 0; r < N; ++r) {
+          dot[r] = fma(float(a & 63), x[k][r], dot[r]);
+          dot[r] = fma(float(a & 192), x[k+1][r] / 64, dot[r]);
+          dot[r] = fma(float(b & 15), x[k+1][r] * 4, dot[r]);
+          dot[r] = fma(float(b & 240), x[k+2][r] / 16, dot[r]);
+          dot[r] = fma(float(c & 3), x[k+2][r] * 16, dot[r]);
+          dot[r] = fma(float(c & 252), x[k+3][r] / 4, dot[r]);
+        }
+      }
+      uint affine = token * 32 + start / 64;
+      for (uint r = 0; r < N; ++r)
+        acc[t][r] += fma(float(scale[affine]), dot[r], sum[r] * float(bias[affine]));
+    }
+  }
+  for (uint t = 0; t < 4; ++t)
+    for (uint r = 0; r < N; ++r) {
+      float v = simd_sum(acc[t][r]);
+      if (!lane && base + t < p[0])
+        out[r * p[0] + base + t] = bfloat(v);
+    }
+}
+#define VOCAB_N(N)                                                             \
+  template [[host_name("vocab_project_q6_n_" #N)]] kernel void                 \
+  vocab_project_q6_n<N>(device const bfloat *, device const uchar *,          \
+                        device const FileBF16 *, device const FileBF16 *,     \
+                        device bfloat *, constant uint *, uint, uint, uint);
+VOCAB_N(5)
+VOCAB_N(6)
+VOCAB_N(7)
+VOCAB_N(8)
+#undef VOCAB_N
+
 // First pass emits one winner per threadgroup, the second returns the lowest
 // vocabulary ID tied for the largest logit.
 kernel void vocab_argmax(device const bfloat *logits, device const uint *ids,

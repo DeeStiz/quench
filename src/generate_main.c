@@ -36,7 +36,7 @@ static int usage(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] "
-          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--experimental-draft-vocab SIZE] "
+          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--experimental-draft-vocab SIZE] "
           "[--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
           "[--metallib PATH]\n",
           message);
@@ -100,6 +100,9 @@ int main(int argc, char **argv) {
       if (i + 1 < argc && argv[i + 1][0] != '-' &&
           (number(argv[++i], &o.copy_gram) || !o.copy_gram || o.copy_gram > 64))
         return usage("invalid --copy-drafts");
+    } else if (!strcmp(a, "--copy-limit") && i + 1 < argc) {
+      if (number(argv[++i], &o.copy_limit) || !o.copy_limit || o.copy_limit > 7)
+        return usage("invalid --copy-limit");
     } else if (!strcmp(a, "--experimental-batch-verify")) {
       o.batch_verify = 1;
     } else if (!strcmp(a, "--no-prewarm")) {
@@ -116,6 +119,8 @@ int main(int argc, char **argv) {
     return usage("experimental batch verification requires --mtp");
   if (o.vocab_limit && !o.depth)
     return usage("draft vocabulary requires --mtp");
+  if (o.copy_limit && !o.copy_gram)
+    return usage("--copy-limit requires --copy-drafts");
   if (o.copy_gram && !o.batch_verify)
     return usage("--copy-drafts requires --mtp and --experimental-batch-verify");
   // A chunk longer than the prompt prefills the same single chunk; size the
