@@ -24,12 +24,17 @@ static uint32_t copy_limit(const qd_engine_options *o) {
 int stage_open(const char *path);
 void stage_close(void);
 
-enum { LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
+enum { VOCAB_IDS = 248320, LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
        SNAPSHOTS = 4, MAX_PARKED = 16,
        // Save points: the rolling state every MARK_EVERY positions of a
        // prefill, so a prompt that shares only part of a conversation
        // restarts from the last point it shares.
-       MARK_EVERY = 8192, MARKS = QD_POSITION_LIMIT / MARK_EVERY, CACHE_PARTS = 7 * (LAYERS + 1),
+       // Besides those, a save point is taken where a prompt leaves the
+       // conversation it shares most with (a fork: a rewritten history, or a
+       // subagent with the same system prompt), so the next prompt sharing
+       // that much restarts there.
+       MARK_EVERY = 8192, FORK_MARKS = 4, FORK_MIN = 1024,
+       MARKS = QD_POSITION_LIMIT / MARK_EVERY + FORK_MARKS, CACHE_PARTS = 7 * (LAYERS + 1),
        // A shorter conversation is cheaper to prefill again than to keep.
        PARK_MIN = 1024 };
 
@@ -45,6 +50,8 @@ typedef struct {
 typedef struct {
   uint32_t *ids, len, bank, first;
   uint8_t *data;
+  uint16_t *logits; // the last row's, for sampling an exact repeat
+  int has_logits;
   uint16_t hidden[8192];
   uint64_t tick;
   int valid;
@@ -654,6 +661,7 @@ static void take_into(qd_engine *e, snapshot *pool, uint32_t n,
   s->bank = bank;
   s->first = first;
   memcpy(s->hidden, hidden, sizeof s->hidden);
+  s->has_logits = 0;
   s->tick = ++e->tick;
   s->valid = 1;
 }
@@ -897,6 +905,7 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
   uint32_t start = 0, source = QD_REUSE_NONE;
   snapshot *from = NULL;
   int unparked = 0;
+  uint32_t shared = 0;
   double park_begin = now();
 select:
   start = 0, source = QD_REUSE_NONE, from = NULL;
@@ -958,7 +967,7 @@ select:
       if (k > share)
         share = k;
     }
-    r->shared = share;
+    r->shared = shared = share;
     e->failed = 1;
     if (here.len > start && park(e, &here, best))
       return fail(e->error, sizeof e->error, "cannot park the conversation");
@@ -1012,6 +1021,15 @@ select:
   }
   r->reset_s = now() - reset;
   r->reused = start;
+  const qd_engine_sampling *qs = q->sampling;
+  int sampling = qs && qs->temperature > 0;
+  if (qd_decoder_sampling(d, sampling ? &(qd_sampling){qs->temperature, qs->top_p,
+                                                       qs->min_p, qs->presence,
+                                                       qs->top_k, qs->seed}
+                                      : NULL)) {
+    qd_decoder_sampling(d, NULL);
+    return decoder_error(e, "sampling");
+  }
   r->reuse_source = unparked && source != QD_REUSE_NONE ? QD_REUSE_PARKED : source;
   e->used = 1;
   uint32_t *out = malloc((size_t)tokens * sizeof *out);
@@ -1021,7 +1039,8 @@ select:
   double begin = now();
   uint32_t first;
   if (source == QD_REUSE_EXACT) {
-    first = from->first;
+    first = sampling && from->has_logits ? qd_decoder_draw(d, from->logits, 0)
+                                         : from->first;
     memcpy(hidden, from->hidden, sizeof hidden);
     qd_decoder_carry(d, NULL);
   } else {
@@ -1029,11 +1048,18 @@ select:
     // parking the prefill also stops at every MARK_EVERY positions to keep
     // a save point.
     int marking = q->reuse && o->park_count;
+    uint32_t fork = marking && shared >= start + FORK_MIN && shared < count &&
+                            shared % MARK_EVERY
+                        ? shared
+                        : 0;
+    r->fork = fork;
     uint32_t total = 0, position, bank, older, last;
     for (uint32_t from_at = start; from_at < count;) {
       uint32_t stop = count;
       if (marking && (from_at / MARK_EVERY + 1) * MARK_EVERY < count)
         stop = (from_at / MARK_EVERY + 1) * MARK_EVERY;
+      if (fork > from_at && fork < stop)
+        stop = fork;
       uint32_t *chunks = e->chunks + total, n = 0;
       for (uint32_t at = from_at; at < stop;) {
         uint32_t end = at + o->chunk < stop ? at + o->chunk : stop;
@@ -1059,24 +1085,41 @@ select:
     }
     r->chunks = total;
     r->chunk_seconds = e->seconds;
-    if (q->reuse)
+    const uint16_t *logits = qd_decoder_prefill_logits(d);
+    if (q->reuse) {
       take_snapshot(e, ids, count, bank, first, hidden);
+      // Keep the logits with it so an exact repeat can be sampled again.
+      for (uint32_t i = 0; i < SNAPSHOTS && logits; ++i) {
+        snapshot *s = &e->snapshots[i];
+        if (s->valid && s->len == count && prefix_of(s->ids, count, ids, count) &&
+            (s->logits || (s->logits = malloc(VOCAB_IDS * 2)))) {
+          memcpy(s->logits, logits, VOCAB_IDS * 2);
+          s->has_logits = 1;
+        }
+      }
+    }
+    if (sampling && logits)
+      first = qd_decoder_draw(d, logits, 0);
   }
   double first_at = now();
   r->first_id_s = first_at - begin;
   double gpu = qd_decoder_gpu_seconds(d);
   uint32_t overlapped = qd_decoder_overlapped(d);
   uint32_t stats[5];
+  if (sampling)
+    qd_decoder_seen(d, first);
   if (qd_decoder_stream(d, q->emit, q->context, q->stops, q->stop_count) ||
       qd_decoder_copy(d, o->copy_gram, copy_limit(o), ids, count,
                       count + tokens) ||
       qd_decoder_speculate(d, first, hidden, tokens, out, NULL, stats)) {
     qd_decoder_stream(d, NULL, NULL, NULL, 0);
+    qd_decoder_sampling(d, NULL);
     free(out);
     forget(e);
     return decoder_error(e, "speculate");
   }
   qd_decoder_stream(d, NULL, NULL, NULL, 0);
+  qd_decoder_sampling(d, NULL);
   uint32_t n = qd_decoder_generated(d);
   memcpy(r->mtp, stats, sizeof r->mtp);
   qd_decoder_copy_stats(d, r->copy);
@@ -1139,6 +1182,7 @@ void qd_engine_close(qd_engine *e) {
   for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
     free(e->snapshots[i].ids);
     free(e->snapshots[i].data);
+    free(e->snapshots[i].logits);
   }
   for (uint32_t i = 0; i < MARKS; ++i) {
     free(e->marks[i].ids);

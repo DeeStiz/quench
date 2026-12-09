@@ -16,7 +16,7 @@ On the test machine:
 | First token when continuing or returning to a conversation | median 0.21 s (continued) / 0.44 s (from RAM) |
 | Peak footprint at 65,000 tokens | 5.4 GiB, against oMLX's 22.5 GiB |
 
-Decoding is greedy, and the server handles one request at a time. [Current status and results](docs/current-status.md)
+The server samples with the request's settings, closes reasoning that loops, and handles one request at a time. [Current status and results](docs/current-status.md)
 
 ## Build and run
 

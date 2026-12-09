@@ -3,6 +3,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -877,6 +878,60 @@ void qc_parser_free(qc_parser *p) {
 }
 
 int qc_parser_in_call(const qc_parser *p) { return p->state == CALL; }
+
+int qc_parser_in_reasoning(const qc_parser *p) { return p->state == REASONING; }
+
+static void loop_sentence(qc_loop *l) {
+  char words[512];
+  size_t n = 0;
+  uint32_t count = 0;
+  for (size_t i = 0; i < l->len; ++i) {
+    unsigned char c = (unsigned char)l->sentence[i];
+    if (c < 128 && isalnum(c)) {
+      if (!n || words[n - 1] == ' ')
+        ++count;
+      words[n++] = (char)tolower(c);
+    } else if (n && words[n - 1] != ' ') {
+      words[n++] = ' ';
+    }
+  }
+  l->len = 0;
+  if (count < 2)
+    return;
+  while (n && words[n - 1] == ' ')
+    --n;
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < n; ++i)
+    h = (h ^ (unsigned char)words[i]) * 1099511628211ull;
+  h |= 1; // 0 marks an empty slot
+  int seen = 0;
+  uint32_t slot = (uint32_t)(h >> 40) % QC_LOOP_SET;
+  while (l->set[slot] && !(seen = l->set[slot] == h))
+    slot = (slot + 1) % QC_LOOP_SET;
+  if (!seen && l->set_count < QC_LOOP_SET * 3 / 4)
+    l->set[slot] = h, ++l->set_count;
+  uint32_t at = l->sentences++ % QC_LOOP_WINDOW;
+  if (l->sentences > QC_LOOP_WINDOW)
+    l->repeats -= l->ring[at];
+  l->ring[at] = (uint8_t)seen;
+  l->repeats += (uint32_t)seen;
+  if (l->sentences >= QC_LOOP_WINDOW && l->repeats >= QC_LOOP_REPEATS)
+    l->looping = 1;
+}
+
+int qc_loop_feed(qc_loop *l, const char *text, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    char c = text[i];
+    if (c == '\n' || ((c == ' ' || c == '\t' || c == '\r') &&
+                      (l->last == '.' || l->last == '!' || l->last == '?'))) {
+      loop_sentence(l);
+    } else if (l->len < sizeof l->sentence) {
+      l->sentence[l->len++] = c;
+    }
+    l->last = c;
+  }
+  return l->looping;
+}
 
 // The length of the longest prefix of s that ends on a whole UTF-8 character.
 static size_t complete(const char *s, size_t n) {

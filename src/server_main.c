@@ -3,11 +3,13 @@
 // quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
 //   [--api-key KEY | --api-key-file PATH] [--capacity N (65,536)]
 //   [--no-reuse] [--park N (8)] [--park-gib GIB (8)] [--metallib PATH]
+//   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models, GET /health.
 // One request runs at a time; others wait for the connection to be accepted.
-// Decoding is greedy: temperature, top_p and the like are accepted and
-// ignored. Messages are rendered with the checkpoint's chat protocol
+// IDs are sampled with the request's temperature, top_p, top_k, min_p,
+// presence_penalty and seed (temperature 0 is greedy); a reasoning that
+// loops is closed with </think>. Messages are rendered with the checkpoint's chat protocol
 // (src/chat.c); reasoning comes back as reasoning_content and Qwen4's XML
 // tool calls as OpenAI tool_calls. The engine keeps the state of recent
 // prompts and continues from the longest one the next prompt extends.
@@ -40,6 +42,10 @@ typedef struct {
   int reuse;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
+  // Default sampling for requests that leave it out (negative: unset, so
+  // thinking and non-thinking replies take their own defaults).
+  double temperature, top_p, presence;
+  long top_k;
 } config;
 
 static double now(void) {
@@ -310,6 +316,11 @@ typedef struct {
   qc_buf pending;
   int stopped_by_string, ended;
   uint32_t generated;
+  // The reasoning loop guard: once the reasoning loops, the next block's
+  // last ID becomes </think> so the model moves on to its answer.
+  qc_loop *loop;
+  uint32_t think_close;
+  int closed_loop;
 } reply;
 
 static void sse(reply *x, json_t *chunk) {
@@ -333,6 +344,8 @@ static json_t *chunk(reply *x, json_t *delta, const char *finish) {
 
 static void out_reasoning(void *context, const char *text, size_t len) {
   reply *x = context;
+  if (x->loop)
+    qc_loop_feed(x->loop, text, len);
   if (x->stream)
     sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content", text, len), NULL));
   else
@@ -394,10 +407,15 @@ static void out_call(void *context, const char *name, const char *arguments) {
   }
 }
 
-static int on_ids(void *context, const uint32_t *ids, uint32_t count) {
+static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
   for (uint32_t i = 0; i < count && !x->ended; ++i) {
     ++x->generated;
+    if (i + 1 == count && x->loop && x->loop->looping && !x->closed_loop &&
+        qc_parser_in_reasoning(x->parser)) {
+      ids[i] = x->think_close;
+      x->closed_loop = 1;
+    }
     int r = qc_parser_push(x->parser, ids[i]);
     if (r)
       x->ended = 1; // an end ID (or a parser error)
@@ -508,8 +526,45 @@ static void chat(server *s, connection *c, request *r) {
   if (json_is_integer(limit) && json_integer_value(limit) > 0 &&
       (uint64_t)json_integer_value(limit) < room)
     max_tokens = (uint32_t)json_integer_value(limit);
+  // Sampling: the request's settings, else the server's (--temperature
+  // and so on), else for thinking replies temperature 0.6, top_p 0.95,
+  // top_k 20 (the checkpoint suggests 1.0, which costs a third of the
+  // decode speed at long context: a sampled ID matches a draft less often)
+  // and for non-thinking ones the checkpoint's 0.7, 0.8, 20 and presence
+  // penalty 1.5. temperature 0 is greedy.
+  const config *cfg = s->cfg;
+  int thinks = o.effort != QC_EFFORT_OFF;
+  qd_engine_sampling sampling = {
+      .temperature = cfg->temperature >= 0 ? (float)cfg->temperature : thinks ? 0.6f : 0.7f,
+      .top_p = cfg->top_p >= 0 ? (float)cfg->top_p : thinks ? 0.95f : 0.8f,
+      .top_k = cfg->top_k >= 0 ? (uint32_t)cfg->top_k : 20,
+      .presence = cfg->presence >= 0 ? (float)cfg->presence : thinks ? 0.0f : 1.5f,
+      .seed = ((uint64_t)arc4random() << 32) | arc4random()};
+  json_t *setting;
+  if (json_is_number(setting = json_object_get(body, "temperature")))
+    sampling.temperature = (float)json_number_value(setting);
+  if (json_is_number(setting = json_object_get(body, "top_p")))
+    sampling.top_p = (float)json_number_value(setting);
+  if (json_is_integer(setting = json_object_get(body, "top_k")))
+    sampling.top_k = json_integer_value(setting) > 0 ? (uint32_t)json_integer_value(setting) : 0;
+  if (json_is_number(setting = json_object_get(body, "min_p")))
+    sampling.min_p = (float)json_number_value(setting);
+  if (json_is_number(setting = json_object_get(body, "presence_penalty")))
+    sampling.presence = (float)json_number_value(setting);
+  if (json_is_integer(setting = json_object_get(body, "seed")))
+    sampling.seed = (uint64_t)json_integer_value(setting);
+  if (sampling.temperature < 0 || sampling.top_p < 0 || sampling.top_p > 1 ||
+      sampling.min_p < 0 || sampling.min_p > 1) {
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "temperature, top_p or min_p is out of range");
+    qt_ids_free(&ids);
+    json_decref(body);
+    return;
+  }
+  qc_loop *loop = thinks ? calloc(1, sizeof *loop) : NULL;
   reply x = {.c = c, .stream = json_is_true(json_object_get(body, "stream")),
-             .created = (long)time(NULL), .calls = json_array()};
+             .created = (long)time(NULL), .calls = json_array(), .loop = loop,
+             .think_close = (uint32_t)qt_special(s->tokenizer, "</think>")};
   char id[48];
   snprintf(id, sizeof id, "chatcmpl-%08x%08x", arc4random(), arc4random());
   x.id = id;
@@ -538,7 +593,8 @@ static void chat(server *s, connection *c, request *r) {
   static const uint32_t stops[] = {IM_END, END_OF_TEXT};
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = 2, .emit = on_ids,
-                         .context = &x, .reuse = s->cfg->reuse};
+                         .context = &x, .reuse = s->cfg->reuse,
+                         .sampling = &sampling};
   qd_engine_result result;
   double start = now();
   int status = qd_engine_stream(s->engine, &q, &result);
@@ -590,15 +646,25 @@ static void chat(server *s, connection *c, request *r) {
     static const char *const sources[] = {"none", "snapshot", "live", "exact",
                                           "parked"};
     double tps = result.decode_wall_s > 0 ? completion / result.decode_wall_s : 0;
+    char fork[32] = "";
+    if (result.fork)
+      snprintf(fork, sizeof fork, ", save point %u", result.fork);
+    // drafts: accepted of proposed (head and copied); gpu: decode GPU time
+    // per output token.
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
-        "%s%s, %.2f s; %u parked (%.1f GiB, %.2f s), shares %u",
+        "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u, gpu %.2f "
+        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s",
         count, result.reused, sources[result.reuse_source % 5],
         result.first_id_s, completion, tps, finish,
-        c->broken ? " (client left)" : "", wall, result.parked,
-        (double)result.parked_bytes / (1ull << 30), result.park_s,
-        result.shared);
+        x.closed_loop ? " (reasoning loop closed)" : "",
+        c->broken ? " (client left)" : "", wall, sampling.temperature,
+        sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
+        result.mtp[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
+        result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
+        result.shared, fork);
   }
   qc_parser_free(x.parser);
+  free(loop);
   qc_buf_free(&x.reasoning);
   qc_buf_free(&x.content);
   qc_buf_free(&x.pending);
@@ -667,6 +733,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] "
+          "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
   return 2;
@@ -678,7 +745,8 @@ int main(int argc, char **argv) {
   char model_dir[PATH_MAX];
   config cfg = {.model = qd_model_dir(argv[1], model_dir, sizeof model_dir),
                 .capacity = 65536, .reuse = 1, .park = 8,
-                .park_gib = 8};
+                .park_gib = 8, .temperature = -1, .top_p = -1,
+                .presence = -1, .top_k = -1};
   const char *host = "127.0.0.1";
   int port = 8090;
   char metallib[PATH_MAX];
@@ -721,6 +789,14 @@ int main(int argc, char **argv) {
       cfg.park = (uint32_t)strtoul(value, NULL, 10);
     else if (!strcmp(a, "--park-gib"))
       cfg.park_gib = strtod(value, NULL);
+    else if (!strcmp(a, "--temperature"))
+      cfg.temperature = strtod(value, NULL);
+    else if (!strcmp(a, "--top-p"))
+      cfg.top_p = strtod(value, NULL);
+    else if (!strcmp(a, "--top-k"))
+      cfg.top_k = strtol(value, NULL, 10);
+    else if (!strcmp(a, "--presence-penalty"))
+      cfg.presence = strtod(value, NULL);
     else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
     else
