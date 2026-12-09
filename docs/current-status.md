@@ -79,9 +79,9 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 
 ## Next
 
-1. **Decode profiles at long context.** Profile 4,100- and 45,000-token decode (`reference_generate.py --profile-dispatches precise`) to find what still grows with context: GPU time is about 9.7 ms a token at 45,000 tokens against about 6 on short prompts, and index scoring, block selection and attention account for well under half of the gap. The draft head's attention is the first suspect.
+1. **Draft acceptance under sampling.** Long context now costs little (below), so live decode speed mostly follows acceptance: about 0.6 under the server's sampling defaults against 0.65 greedy. Gumbel-coupled drafts did not raise it. Verifying the head's top two candidates for the first draft is the next idea; it pays only if acceptance rises well beyond the about 3 ms an extra row costs.
 2. **Longer copied drafts.** An extra verified row costs about 3 ms, so 16-row copy blocks would gain about 10% on fully copied stretches over 8. The server log now reports copied drafts (`copied A/P in B blocks`); build 9–16-row verification only if live sessions show copies firing often and being accepted.
-3. **Long-context decode.** Agent sessions run at 25,000–50,000 tokens, where decode is about 90–110 tok/s against 190+ on short prompts. Index scoring (about 34 µs a layer at 45,000 keys) and block selection (35 µs) still grow with context. The draft head's attention cost at long context is not yet measured.
+3. **Long-context decode.** Measured on December 9 with greedy 128-token runs: plain decode GPU time is 8.5–8.9 ms a token at 4,100 IDs and 8.8–9.3 at 45,000, and a depth-2 verification block 14.4–14.9 ms against 14.6–16.6 (145 and 134–150 tok/s). Long context now costs 0–10%. In the Python reference's per-kernel profile, block selection (+0.22 ms a token, the 256-thread kernel the engine no longer uses) and index scoring (+0.05 ms) grow the most.
 4. **64K prefill.** 0.41–0.45 s a chunk against about 0.39 for the oMLX server; the routed-expert kernels (about 34 TFLOP/s against 50 for dense projections) are the place to look.
 
 Model files and bulk traces are not committed.
