@@ -1,6 +1,8 @@
 """Collect host pressure, swap and process-footprint evidence around a gate run."""
 
+import os
 import subprocess
+import sys
 import threading
 import time
 
@@ -81,7 +83,13 @@ class MemoryProbe:
         return self
 
     def check(self):
+        # QUENCH_ALLOW_PRESSURE=1: report memory pressure and swapping on
+        # stderr instead of failing, for runs judged by their values (accuracy
+        # checks) rather than their timing.
         if self.failed is not None:
+            if os.environ.get("QUENCH_ALLOW_PRESSURE") == "1":
+                print(f"memory probe: {self.failed} (allowed)", file=sys.stderr)
+                return
             raise RuntimeError("invalid measurement window") from self.failed
 
     def __exit__(self, exc_type, exc, tb):
@@ -89,4 +97,8 @@ class MemoryProbe:
         self.thread.join()
         if exc is None:
             self.check()
-            self.sample()
+            try:
+                self.sample()
+            except RuntimeError as failed:
+                self.failed = failed
+                self.check()
