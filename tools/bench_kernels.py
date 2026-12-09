@@ -70,14 +70,14 @@ def case_moe_down(dev, layers):
     return [("moe_one_down", b, (), (2048 // 4, 9, 1), 128) for b in sets], 8 * per_expert + shared
 
 
-def case_rows(kernel, n, k, per):
+def case_rows(kernel, n, k, per, bits=8):
     def build(dev, layers):
         x, out = bf16(dev, k, 1.0), dev.alloc(n * 2)
         sets, size = [], 0
         for _ in range(layers):
-            w, size = affine(dev, n, k, 8, 64)
+            w, size = affine(dev, n, k, bits, 64)
             sets.append([x, *w, out])
-        return [(kernel, b, (k, n, 8, 64), (n // (2 * per), 1, 1), 64) for b in sets], size
+        return [(kernel, b, (k, n, bits, 64), (n // (2 * per), 1, 1), 64) for b in sets], size
     return build
 
 
@@ -116,6 +116,9 @@ CASES = {
 for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048), ("kv", 2048, 512)):
     for per in (1, 2, 4):
         CASES[f"rows_q8_r{per} {label} {k}x{n}"] = case_rows(f"affine_vector_rows_q8_r{per}", n, k, per)
+        # The same shapes at 4 bits: whether time follows bytes (a lower-bit
+        # dense checkpoint's speed bound).
+        CASES[f"rows_q4_r{per} {label} {k}x{n}"] = case_rows(f"affine_vector_rows_q4_r{per}", n, k, per, 4)
 
 
 for total in (2100, 8300, 65000):
