@@ -11,7 +11,7 @@ from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mlx_lm_mtp import batch_generator
 
 from memory_probe import MemoryProbe, wait_for_idle_memory
-from pin_check import PIN, verify_gate_bundle
+from pin_check import PIN, verify_release
 from prompt_chunks import prompt_chunks
 from stage_replay import owner_for_replay
 
@@ -30,6 +30,7 @@ def generate(owner, ids, count, chunk, depth):
     gen = BatchGenerator(model=adapter, max_tokens=count, prefill_step_size=chunk,
                          prefill_batch_size=1, completion_batch_size=1, stop_tokens=None)
     seen = False
+    stats = None
     tokens = []
     try:
         # BatchGenerator sets its default Metal wired limit in its constructor.
@@ -44,28 +45,36 @@ def generate(owner, ids, count, chunk, depth):
                 tokens.append(int(item.token))
                 if len(tokens) == 1:
                     first = perf_counter()
-            seen |= getattr(gen._generation_batch, "_omlx_mtp_state", None) is not None
+            state = getattr(gen._generation_batch, "_omlx_mtp_state", None)
+            seen |= state is not None
+            for each in state if isinstance(state, (list, tuple)) else state.values() if isinstance(state, dict) else [state]:
+                if getattr(each, "stats", None) is not None:
+                    stats = {k: v for k, v in vars(each.stats).items() if isinstance(v, (int, float, list))}
         done = perf_counter()
     finally:
         gen.close()
     if len(tokens) != count or (seen != bool(depth) and count > 1):
         raise RuntimeError("unexpected output length or MTP activation")
-    return dict(generated_ids=tokens, mtp_observed=seen, first_id_s=first-start,
+    return dict(generated_ids=tokens, mtp_observed=seen, mtp_stats=stats, first_id_s=first-start,
                 decode_wall_s=done-first, decode_tokens_s=(count-1)/(done-first) if count > 1 else None)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
-    parser.add_argument("bundle", type=Path)
     parser.add_argument("--ids", type=int, nargs="+", required=True)
     parser.add_argument("--tokens", type=int, default=16)
     parser.add_argument("--chunk", type=int, default=4)
     parser.add_argument("--mtp", type=int, choices=range(8), default=0, metavar="DEPTH")
+    parser.add_argument("--no-context-copy", action="store_true",
+                        help="draft only with the MTP head: disable oMLX's drafts copied from repeated context")
     args = parser.parse_args()
     if args.tokens < 1 or args.chunk < 1 or any(not 0 <= t < 248320 for t in args.ids):
         parser.error("expected positive request length and valid input IDs")
-    verify_gate_bundle(args.model, args.bundle)
+    verify_release(args.model)
+    if args.no_context_copy:
+        from omlx.patches.mlx_lm_mtp import context_copy
+        context_copy.ContextCopy.propose = lambda self, limit, wide_limit=None: []
     mx.set_memory_limit(28 << 30)
     mx.set_cache_limit(512 << 20)
     mx.set_wired_limit(8 << 30)
@@ -81,7 +90,7 @@ def main():
     thermal.append(api.stage_thermal())
     print(json.dumps(dict(reference=PIN, runner="omlx BatchGenerator", input_ids=args.ids,
                           prefill_rows=[len(t) for t in prompt_chunks(args.ids, args.chunk, reserve_last=True)],
-                          mtp_depth=args.mtp, chunk=args.chunk, load_and_setup_s=load,
+                          mtp_depth=args.mtp, context_copy=not args.no_context_copy, chunk=args.chunk, load_and_setup_s=load,
                           thermal=thermal, peak_process_bytes=mem.peak,
                           swapout_delta=mem.swapout_delta, **result)))
 

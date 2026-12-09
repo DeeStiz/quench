@@ -72,7 +72,7 @@ The first port (PR #52) kept the Python submission pattern, with every guess and
 | Python MTP loop (`--python-decode`) | 89.6–90.3 tok/s |
 | Plain C decode | 110.9–111.3 tok/s |
 
-All nine runs emitted the same IDs, with nominal thermal state and no swap-outs. Only this configuration was timed. The `quench-mtp` arm of `tools/bench_fixed_tokens.py` (depth 3 by default) now measures the C loop.
+All nine runs emitted the same IDs, with nominal thermal state and no swap-outs. Only this configuration was timed. `tools/bench_engine.py` now compares `build/quench-generate` with oMLX directly ([Checking a completion](fixed-token-generation.md#checking-a-completion)).
 
 Through `reference_generate.py`, these runs matched their `--python-decode` twins in IDs and `mtp` stats:
 
