@@ -1,6 +1,6 @@
 # Current implementation and performance
 
-Status as of December 8, 2026, with main at `dab3316` (PRs through #76). This page summarizes what runs and what has been measured. The linked reports keep the configurations and earlier measurements. The original design and stage-gate reports are historical: they record decisions as they were made, not everything implemented today.
+Status as of December 8, 2026, with main at `78995d4` (PRs through #77). This page summarizes what runs and what has been measured. The linked reports keep the configurations and earlier measurements. The original design and stage-gate reports are historical: they record decisions as they were made, not everything implemented today.
 
 ## What runs
 
@@ -24,18 +24,14 @@ These are single-machine engineering measurements in fresh processes, not server
 
 | Measurement | Result | Conditions |
 | --- | --- | --- |
-| Decode, short prompts, depth-2 MTP | 188–192 tok/s | coding and reasoning prompts; batched verification and the 32,768-ID draft vocabulary; overlap and prewarm on |
-| Decode, short prompts, plain | 111–113 tok/s | coding prompt |
-| Decode after 2,052–4,100-ID prompts, plain | 83–93 tok/s | slower after large chunks on the longer prompts; see below |
-| Decode at 2,100 / 8,300 IDs, depth-2 MTP | 112 / 136 tok/s | single runs, thermal state fair |
-| First ID, 2,052 IDs | 0.55 s | 2,048-row chunks; 10.4 s at 8-row chunks |
-| First ID, 3,000 IDs | 0.86 s | 2,048-row chunks; 15.6 s at 8-row chunks |
-| First ID, 4,100 IDs | 1.16 s | 2,048-row chunks; 22.0 s at 8-row chunks |
-| First ID, short prompts | 0.18–0.25 s | after setup with prewarm and residency (setup about 0.5 s) |
+| Decode, depth-2 MTP | 204–206 / 154–158 / 126–127 / 143–144 tok/s | 120 IDs / 3,000 code / 4,100 document / 8,300 repeated; batched verification and the 32,768-ID draft vocabulary |
+| Decode, plain | 113 / 95–97 tok/s | 120 IDs / 2,100–8,300 IDs |
+| First ID | 0.07 / 0.70 / 1.15 / 2.19 / 17.7 s | 120 / 2,100 / 4,100 / 8,300 / 65,000 IDs, 2,048-row chunks |
+| Peak footprint at 65,000 IDs | 5.4 GiB | oMLX: 22.5 GiB |
+
+Against oMLX 0.8.6rc1 in the same harness: Quench decodes short prompts faster and long ones 3–6% slower plain; with MTP head drafts it is 16–43% faster, but oMLX's drafts copied from repeated context put it ahead on repetitive text. Quench reaches the first ID sooner at every length measured, including 65,000 IDs (17.7 s against 19.6–20.3 s). [Baseline against oMLX](baseline.md)
 
 [Decode loop and MTP measurements](native-engine.md) · [Large-chunk prefill](native-engine.md#in-the-engine)
-
-**Open question:** after 512- and 2,048-row chunks, plain decoding on the 3,000- and 4,100-ID prompts ran at 83–86 tok/s, against 91–93 after 8-row chunks. The cause has not been found; the thermal state differed between those runs.
 
 ## Matched decode results
 
@@ -72,10 +68,10 @@ The native 256-output coding profile recorded about 1,566 ms warm wall time, inc
 
 ## Where to go next
 
-1. **Find the decode slowdown after large chunks.** Run fresh processes alternating chunk sizes at a nominal thermal state, with decode phase times. Check whether the scratch the large chunks leave behind (0.7–1.1 GiB) is the cause.
-2. **Speed up long-context decoding.** Depth-2 MTP drops from about 188–192 tok/s on short prompts to 112 at 2,100 IDs. Profile one step at 2,100 and 8,000 keys, separating sparse block scoring and selection from the rest.
-3. **Cut MTP host time.** Each block makes two submissions, and verification waits for a host round trip to read its PLE rows.
-4. **Measure the 64K request against oMLX.** oMLX's recorded figure is 12.96 s to the first tool fragment; Quench's has not been measured.
-5. **Rerun matched comparisons against oMLX** before making any speed claim. Pin revisions, inputs and the prefill schedule, alternate fresh processes, check complete output IDs, and record thermal state, memory and swap. [Benchmark protocol and acceptance](benchmarks.md)
+1. **Draft from repeated context.** oMLX copies up to 15 tokens once the last 12 match earlier text; on repetitive prompts that beats any head. Add it to the MTP loop as an extra draft source, verified like head drafts.
+2. **Raise MTP acceptance on documents.** Acceptance falls from 95% on short prompts to 74–79% on documents; check the draft head's inputs at long context against oMLX's head-only acceptance.
+3. **Speed up the one-row weight kernels.** Plain decode moves about 350 GB/s; the projections reach 470–530 GB/s in isolation.
+4. **Cut sparse attention's decode cost** (about 1 ms per token from 2,052 keys) and **64K prefill** (0.55 s per 2,048-row chunk; the oMLX server's 12.96 s on the frozen tool request is the target).
+5. **Cut MTP host time** (0.23–0.35 ms per token outside the GPU).
 
-Detailed local experiment artifacts, including the combined 64- and 256-output summaries, are under `~/Documents/Codex/2026-12-07/mac-inference-plan/step3/` on the measurement machine. They are not portable repository fixtures. The linked reports contain the main reproducible findings; model files and bulk traces are not committed here.
+The archived Step 0 bundle and the December 7 local artifacts no longer exist; the pinned reference is now the oMLX 0.8.6rc1 release ([setup](fixed-token-generation.md#checking-a-completion)). The linked reports contain the main reproducible findings; model files and bulk traces are not committed here.

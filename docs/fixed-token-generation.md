@@ -67,30 +67,40 @@ On the final expert-fusion build, the same bindings used for generation reached 
 
 ## Checking a completion
 
-Run hardware comparisons in the [isolated benchmark window](step2-handoff.md#reproduce-on-dereks-m5-max). Keep the pinned oMLX package on the reference process's Python path. The reference and candidate run in separate processes. The checker compares all 40 merged residuals, the final mixer and the vocabulary logits at every step, then checks the emitted token sequence. Boundary collection changes latency.
+Run hardware comparisons in the [isolated benchmark window](step2-handoff.md#reproduce-on-dereks-m5-max). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
 
 ```sh
-"$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/reference" \
+gh release download v0.8.6rc1 -R jundot/omlx -p 'oMLX-0.8.6rc1-macos26-27.dmg' -D "$TMPDIR"
+hdiutil attach -nobrowse -readonly -mountpoint "$TMPDIR/omlx-rc" "$TMPDIR/oMLX-0.8.6rc1-macos26-27.dmg"
+R="$TMPDIR/omlx-rc/oMLX.app/Contents/Resources"
+OPY="$R/Python/cpython-3.11/bin/python3"; OPP="$R:$R/Python/framework-mlx-base/lib/python3.11/site-packages"
+```
+
+The reference process uses `PYTHONPATH="$OPP" "$OPY"`. The reference and candidate run in separate processes. The checker compares all 40 merged residuals, the final mixer and the vocabulary logits at every step, then checks the emitted token sequence. Boundary collection changes latency.
+
+```sh
+PYTHONPATH="$OPP" "$OPY" tools/forward_reference.py "$MODEL" "$OUT/reference" \
   --ids 279 6511 314 6124 --chunk 4 --tokens 6 --boundaries
 "$PY" tests/reference/reference_generate.py "$MODEL" --ids 279 6511 314 6124 --chunk 4 \
   --tokens 6 --boundaries "$OUT/native" > "$OUT/native.json"
 "$PY" tools/check_forward.py "$OUT/reference" "$OUT/native" "$OUT/native.json"
-"$PY" tools/mtp_reference.py "$MODEL" "$RUN" --ids 279 6511 314 6124 \
+PYTHONPATH="$OPP" "$OPY" tools/mtp_reference.py "$MODEL" --ids 279 6511 314 6124 \
   --chunk 4 --tokens 16 --mtp 3
-"$PY" tools/bench_fixed_tokens.py "$MODEL" "$RUN" "$OUT/latency" --tokens 32 --pairs 5
+"$PY" tools/bench_engine.py "$MODEL" "$OUT/latency" --prompt prompt.ids --pairs 3 \
+  --omlx-python "$OPY" --omlx-pythonpath "$OPP"
 ```
 
-The matched reference uses oMLX’s in-process batch generator, fixed input IDs, greedy sampling, one request slot and the selected MTP depth. Both arms reserve the last prompt token for a singleton call. The resulting prompt calls have widths 3 and 1 for Japan, and four singleton calls for Coffee. Pass `--omlx-prefill-schedule` to reproduce these boundaries in a standalone native run. An initial Japan control using one four-row call diverged at output 15. The harness checks the complete emitted sequence and whether oMLX activated the draft head.
+`bench_engine.py` alternates fresh `build/quench-generate` and oMLX processes on the same prompt IDs, plain and with MTP (depth 2; Quench with batched verification and a 32,768-token draft vocabulary by default), and reports median decode rate, first-ID time, peak footprint, whether outputs repeat and where the two engines' outputs first differ. Rows above nominal thermal state or with new swap are marked ineligible. The matched reference uses oMLX’s in-process batch generator, fixed input IDs, greedy sampling, one request slot and the selected MTP depth. Both arms reserve the last prompt token for a singleton call. The resulting prompt calls have widths 3 and 1 for Japan, and four singleton calls for Coffee. Pass `--omlx-prefill-schedule` to reproduce these boundaries in a standalone native run. An initial Japan control using one four-row call diverged at output 15. The harness checks the complete emitted sequence and whether oMLX activated the draft head.
 
 ### Accuracy against oMLX's own noise
 
 `check_forward.py` allows about two BF16 rounding steps per value. That suits short runs, but a long one fails it even when nothing is wrong: a value that rounds the other way because a kernel adds in a different order spreads through every later layer. `tools/check_accuracy.py` judges accuracy instead. At every generated position whose history both runs share, it compares the logits (KL divergence, largest difference, greedy token) and, on one-row decode steps, each layer boundary's relative L2 error. With `--floor`, oMLX runs with other chunk sizes supply the yardstick, the largest of each measure over them. MLX picks different kernels for different row counts, so the two oMLX runs differ by the rounding noise of an accurate BF16 engine. The candidate passes when its errors stay within twice that noise and it picks a different greedy token only where oMLX's top two logits are closer than the noise's largest logit difference. A near-tie can make two accurate runs pick different tokens, after which their histories differ and nothing further compares. `--force-ids` (with `--python-decode` for native) feeds each decode step the reference's token instead, while each run still records its own greedy pick, so every position stays comparable; a greedy disagreement then passes only on a near-tie. Save the native report beside its boundaries directory as `DIR.json` (or inside it as `report.json`):
 
 ```sh
-"$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/omlx-c8" --ids $IDS --chunk 8 --tokens 32 --boundaries
+PYTHONPATH="$OPP" "$OPY" tools/forward_reference.py "$MODEL" "$OUT/omlx-c8" --ids $IDS --chunk 8 --tokens 32 --boundaries
 FORCE=$("$PY" -c "import json,sys; print(*json.load(open(sys.argv[1]))['generated_ids'][:-1])" "$OUT/omlx-c8/reference.json")
 for chunk in 5 16 64; do
-  "$PY" tools/forward_reference.py "$MODEL" "$RUN" "$OUT/omlx-c$chunk" --ids $IDS --chunk $chunk --tokens 32 \
+  PYTHONPATH="$OPP" "$OPY" tools/forward_reference.py "$MODEL" "$OUT/omlx-c$chunk" --ids $IDS --chunk $chunk --tokens 32 \
     --boundaries --force-ids $FORCE
 done
 "$PY" tests/reference/reference_generate.py "$MODEL" --ids $IDS --chunk 8 --tokens 32 --python-prefill --python-decode \

@@ -10,6 +10,10 @@ from capture_inputs import PINS, shard_identity
 
 PIN = "9f86abb63f5c23066933cc9a96e0f35e4b3c40c7"
 WHEEL_SHA256 = "a1bef864a95a7c2984f2892b8de2c39a19f435912ee079f175f949293a91dd54"
+# github.com/jundot/omlx release v0.8.6rc1 (commit PIN): oMLX-0.8.6rc1-macos26-27.dmg.
+# Run the reference with the Python inside that app, which loads its compiled kernels.
+RELEASE = "0.8.6rc1"
+RELEASE_DMG_SHA256 = "409b8dfac8374c03332325c8ce4ed34340e07a0a4d6e50b865bddc8774497f1c"
 
 
 def digest(path):
@@ -64,3 +68,19 @@ def verify_gate_bundle(checkpoint, bundle):
     (wheel,) = (bundle / "wheels").glob("*.whl")
     verify(checkpoint, json.loads((bundle / "inputs.json").read_bytes()), wheel)
     return json.loads((bundle / "identity.json").read_bytes())
+
+
+def verify_release(checkpoint):
+    """Check the running oMLX is release 0.8.6rc1 with its compiled kernels, and the checkpoint metadata."""
+    import importlib
+    import mlx.core as mx
+    import omlx
+
+    if omlx.__version__ != RELEASE or mx.__version__ != "0.32.5":
+        raise ValueError(f"expected oMLX {RELEASE} with MLX 0.32.5, got {omlx.__version__} / {mx.__version__}")
+    for kernel in ("attention", "quant_matmul", "sparse_index"):
+        importlib.import_module(f"omlx.custom_kernels.{kernel}._ext")
+    for name, expected in PINS.items():
+        if digest(checkpoint / name) != expected:
+            raise ValueError(f"checkpoint metadata differs: {name}")
+    return dict(omlx=omlx.__version__, commit=PIN, mlx=mx.__version__, omlx_path=str(Path(omlx.__file__).parent))

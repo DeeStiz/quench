@@ -10,7 +10,7 @@ from unittest.mock import patch
 import mlx.core as mx
 import numpy as np
 
-from pin_check import PIN, verify_gate_bundle
+from pin_check import PIN, verify_release
 from memory_probe import MemoryProbe, wait_for_idle_memory
 from stage_replay import model_for_replay
 
@@ -76,7 +76,6 @@ def capture(model, ids, chunk, count, directory, forced=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
-    p.add_argument("bundle", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--ids", type=int, nargs="+", required=True)
     p.add_argument("--chunk", type=int, default=4)
@@ -89,7 +88,7 @@ def main():
         p.error("expected valid token IDs, chunk size and output length")
     if a.force_ids and len(a.force_ids) < a.tokens - 1:
         p.error("--force-ids needs one ID per decode step")
-    verify_gate_bundle(a.model, a.bundle)
+    verify_release(a.model)
     a.output.mkdir(parents=True, exist_ok=False)
     mx.set_memory_limit(28 << 30)
     mx.set_cache_limit(512 << 20)
