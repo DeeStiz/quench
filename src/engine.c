@@ -1107,6 +1107,20 @@ select:
   return 0;
 }
 
+const char *qd_model_dir(const char *arg, char *out, size_t size) {
+  struct stat st;
+  if (strchr(arg, '/') || (stat(arg, &st) == 0 && S_ISDIR(st.st_mode))) {
+    snprintf(out, size, "%s", arg);
+    return out;
+  }
+  const char *base = getenv("QUENCH_MODELS");
+  if (base && base[0])
+    snprintf(out, size, "%s/%s", base, arg);
+  else
+    snprintf(out, size, "%s/.quench/models/%s", getenv("HOME") ? getenv("HOME") : "", arg);
+  return out;
+}
+
 const char *qd_engine_error(const qd_engine *e) { return e->error; }
 
 void qd_engine_close(qd_engine *e) {

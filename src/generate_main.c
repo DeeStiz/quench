@@ -65,8 +65,9 @@ static int number(const char *s, uint32_t *out) {
 int main(int argc, char **argv) {
   double started = now();
   if (argc < 2)
-    return usage("missing model directory");
-  const char *model = argv[1];
+    return usage("missing model (a folder, or a name in ~/.quench/models)");
+  char model_dir[PATH_MAX];
+  const char *model = qd_model_dir(argv[1], model_dir, sizeof model_dir);
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0;
   int depth_set = 0;
