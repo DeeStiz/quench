@@ -117,17 +117,6 @@ kernel void hc_low(device const B *x, device B *y, PARAM, GLOBAL) {
   if (i < p[0])
     y[i] = (x[i] * B(.25f)) * gate_probability(x[i] * B(.25f));
 }
-// MLX's sigmoid on BF16 (mlx/backend/metal/kernels/unary_ops.h in MLX
-// 0.32.5, Copyright © 2023-2024 Apple Inc., MIT License; see
-// THIRD_PARTY_NOTICES.md) rounds each step to BF16.
-inline B mlx_sigmoid(B x) {
-  B e = B(precise::exp(fabs(float(x))));
-  B y = B(1.f / float(B(1.f + float(e))));
-  return x < B(0) ? y : B(1.f - float(y));
-}
-
-// p: rows, sigmoid (0: FP32 logistic as in the layer hyper-connections; 1:
-// MLX's BF16 sigmoid, as pinned oMLX's final mixer uses above eight rows).
 kernel void hc_combine(device const B *mix, device const B *norm, device B *y,
                        PARAM, GLOBAL) {
   if (i >= p[0] * 2048)
@@ -136,8 +125,7 @@ kernel void hc_combine(device const B *mix, device const B *norm, device B *y,
   B sum = B(0);
   for (uint s = 0; s < 4; s++) {
     uint idx = base + s * 2048;
-    B gate = p[1] ? mlx_sigmoid(mix[idx]) : B(logistic(float(mix[idx])));
-    sum = B(sum + B(gate * norm[idx]));
+    sum = B(sum + B(B(logistic(float(mix[idx]))) * norm[idx]));
   }
   y[i] = B(sum * .25f);
 }
