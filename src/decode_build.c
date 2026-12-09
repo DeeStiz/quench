@@ -126,6 +126,7 @@ struct qd_model {
   int max_class; // the GPU architecture name ends in "s" (Max class)
   int verify_rows; // NativeTarget.verify: per-row projections for 2-4 rows
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
+  uint32_t large_rows; // prefill rows allowed above 8 while that port is tested
   int capture;     // keep each verified row's recurrent and PLE state
   qd_op *ops;
   uint32_t op_count, op_max;
@@ -808,9 +809,137 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   return y;
 }
 
+// Where Stage.linear runs a projection above eight rows: the stage, and
+// within it the projections that take their own kernels.
+enum {
+  IN_HYPER,     // hyper-connection mix projections
+  IN_MIX_DOWN,  // the hyper-connection's input_mix_weight_down
+  IN_DELTA,     // DeltaNet qkv, z and out projections
+  IN_DELTA_AB,  // DeltaNet a and b gate projections
+  IN_ATTENTION, // self-attention projections
+  IN_MLP,       // shared expert and router
+};
+
+static uint32_t tile_rows(uint32_t n) { return (n + 31) / 32 * 32; }
+
+// Split-K sums: partial products in FP32, added by sum_partitions into y.
+static void sum_parts(qd_model *m, uint32_t partials, uint32_t y,
+                      uint32_t count, uint32_t parts) {
+  FLAT(m, "sum_partitions", B(partials, y), count, P(count, parts));
+}
+
+// Stage.linear for an ungrouped projection of more than eight rows outside
+// verification, padded to 32-row tiles.
+static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
+                             uint32_t rows, int where) {
+  uint32_t padded = tile_rows(rows), k = a->k, n = a->n;
+  uint64_t count = (uint64_t)padded * n;
+  uint32_t y = alloc(m, count * 2);
+  if (where == IN_DELTA_AB && rows >= 64 && a->bits == 8) {
+    // MLX's split for the original 32-column gate projection.
+    uint32_t span = a->group > 32 ? a->group : 32;
+    uint32_t parts = 512 / (padded / 32);
+    parts = parts ? parts : 1;
+    if (k / span < parts)
+      parts = k / span;
+    while (k % (parts * span))
+      --parts;
+    uint32_t partial = alloc(m, (uint64_t)parts * count * 4);
+    OP(m, "delta_gate_partials", B(x, a->w, a->s, a->b, partial),
+       P(k, n, padded, a->group, parts), n / 16, padded / 16, parts, 32);
+    sum_parts(m, partial, y, (uint32_t)count, parts);
+    return y;
+  }
+  if (n >= 32 && where != IN_ATTENTION) {
+    if (n % 32 || k % 64)
+      return fail(m, "no large-row kernel for a %u x %u projection", k, n), y;
+    uint32_t parts = 1;
+    if (where == IN_MIX_DOWN) {
+      uint32_t output_tiles = (rows + 63) / 64 * (n / 64);
+      while (parts < 4 && 2 * parts * output_tiles <= 256)
+        parts *= 2;
+    }
+    uint32_t partials =
+        parts > 1 ? alloc(m, (uint64_t)parts * count * 4) : y;
+    if (n % 64 == 0 && k % (64 * parts) == 0) {
+      static const char *const staged[9] = {[4] = "affine_staged_q4",
+                                            [6] = "affine_staged_q6",
+                                            [8] = "affine_staged_q8"};
+      OP(m, staged[a->bits], B(x, a->w, a->s, a->b, partials, m->dummy, m->dummy),
+         P(k, n, padded, a->group, 0, parts), n / 64, (padded + 63) / 64, parts,
+         128);
+    } else {
+      OP(m, "affine_projection",
+         B(x, a->w, a->s, a->b, partials, m->dummy, m->dummy),
+         P(k, n, padded, 0, a->bits, a->group, parts), n / 32, padded / 32,
+         parts, 128);
+    }
+    if (parts > 1)
+      sum_parts(m, partials, y, (uint32_t)count, parts);
+    return y;
+  }
+  // Dequantize the whole projection, then a BF16 product.
+  uint32_t words = n * k / 32 * a->bits;
+  uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
+  FLAT(m, "affine", B(a->w, a->s, a->b, unpacked), words,
+       P(words, a->bits, a->group));
+  if (where == IN_ATTENTION && rows >= 32 && n % 64 == 0 && padded % 64 == 0)
+    OP(m, "projection_wide", B(x, unpacked, y), P(k, n, padded), n / 64,
+       padded / 64, 1, 128);
+  else if (n < 32)
+    OP(m, "skinny", B(x, unpacked, y), P(k, n), n, rows, 1, 32);
+  else
+    OP(m, "projection", B(x, unpacked, y, m->dummy, m->dummy),
+       P(k, n, padded, 0), n / 32, padded / 32, 1, 128);
+  return y;
+}
+
 typedef struct {
   uint32_t mixed, residual, injection;
 } hyper_out;
+
+// Stage.hyper above eight rows: full-width norm, staged down projection, and
+// the Q8 block injection kernel for the checkpoint's 4 x 8,192 layout.
+static hyper_out hyper_large(qd_model *m, const hyper *h, uint32_t x,
+                             const uint32_t *write, uint32_t residual_to,
+                             uint32_t mixed_to, uint32_t injection_to,
+                             uint32_t rows) {
+  hyper_out out = {0};
+  uint64_t padded = tile_rows(rows);
+  if (write) {
+    uint32_t merged = residual_to ? residual_to : alloc(m, padded * STREAMS * 2);
+    FLAT(m, "residual_write", B(x, write[0], write[1], merged), rows * STREAMS,
+         P(rows));
+    x = merged;
+  }
+  uint32_t norm = alloc(m, padded * STREAMS * 2);
+  OP(m, "hc_norm", B(x, h->norm, norm), NONE, rows * 4, 1, 1, 256);
+  uint32_t low = linear_large(m, norm, &h->down, rows, IN_MIX_DOWN);
+  FLAT(m, "hc_low", B(low, low), rows * LOW, P(rows * LOW));
+  uint32_t mix = linear_large(m, low, &h->up, rows, IN_HYPER);
+  uint32_t mixed = mixed_to ? mixed_to : alloc(m, padded * HIDDEN * 2);
+  FLAT(m, "hc_combine", B(mix, norm, mixed), rows * HIDDEN, P(rows));
+  out.mixed = mixed;
+  out.residual = x;
+  if (h->has_inject) {
+    const affine *a = &h->inject;
+    uint32_t injection;
+    if (a->bits == 8 && a->n == 4 && a->k == STREAMS && a->group == 64) {
+      injection = injection_to ? injection_to : alloc(m, rows * 4 * 2);
+      OP(m, "hc_prefill_inject_q8", B(norm, a->w, a->s, a->b, injection), NONE,
+         4, rows, 1, 256);
+    } else {
+      uint32_t inject = alloc(m, padded * a->n * 2);
+      OP(m, "affine_short_batch", B(norm, a->w, a->s, a->b, inject),
+         P(a->k, a->n, a->bits, a->group, rows), (a->n + 3) / 4, (rows + 3) / 4,
+         1, 32);
+      injection = injection_to ? injection_to : inject;
+      FLAT(m, "hc_injection", B(inject, injection), rows * 4, P(rows * 4));
+    }
+    out.injection = injection;
+  }
+  return out;
+}
 
 // Stage.hyper for `rows` rows with incoming write (output, gate) when write
 // is not NULL. Nonzero *_to handles are the caller's destinations.
@@ -818,6 +947,9 @@ static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
                             const uint32_t *write, uint32_t residual_to,
                             uint32_t mixed_to, uint32_t injection_to,
                             uint32_t rows) {
+  if (rows > 8)
+    return hyper_large(m, h, x, write, residual_to, mixed_to, injection_to,
+                       rows);
   hyper_out out = {0};
   if (write) {
     uint32_t merged = residual_to ? residual_to : alloc(m, PADDED * STREAMS * 2);
@@ -853,10 +985,31 @@ static hyper_out hyper_block(qd_model *m, const hyper *h, uint32_t x,
 
 static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
                             uint32_t bank, uint32_t rows) {
-  uint32_t qkv = linear_rows(m, x, &d->qkv, 0, rows);
-  uint32_t z = linear_rows(m, x, &d->z, 0, rows);
-  uint32_t a = linear_rows_nax(m, x, &d->a, 0, rows, 0);
-  uint32_t b = linear_rows_nax(m, x, &d->b, 0, rows, 0);
+  uint32_t qkv, z, a, b, padded = tile_rows(rows);
+  if (rows <= 8) {
+    qkv = linear_rows(m, x, &d->qkv, 0, rows);
+    z = linear_rows(m, x, &d->z, 0, rows);
+    a = linear_rows_nax(m, x, &d->a, 0, rows, 0);
+    b = linear_rows_nax(m, x, &d->b, 0, rows, 0);
+  } else {
+    // Stage.delta_inputs: one dispatch for both Q8 projections of a 2,043-
+    // or 2,048-row chunk.
+    if ((rows == 2043 || rows == 2048) && d->qkv.bits == 8 && d->z.bits == 8 &&
+        d->qkv.k == HIDDEN && d->z.k == HIDDEN && d->qkv.n == 8192 &&
+        d->z.n == 4096 && d->qkv.group == d->z.group) {
+      qkv = alloc(m, (uint64_t)padded * 8192 * 2);
+      z = alloc(m, (uint64_t)padded * 4096 * 2);
+      OP(m, "delta_qkv_z",
+         B(x, d->qkv.w, d->qkv.s, d->qkv.b, d->z.w, d->z.s, d->z.b, qkv, z),
+         P(HIDDEN, 8192, 4096, padded, d->qkv.group), (8192 + 4096) / 64,
+         (padded + 63) / 64, 1, 128);
+    } else {
+      qkv = linear_large(m, x, &d->qkv, rows, IN_DELTA);
+      z = linear_large(m, x, &d->z, rows, IN_DELTA);
+    }
+    a = linear_large(m, x, &d->a, rows, IN_DELTA_AB);
+    b = linear_large(m, x, &d->b, rows, IN_DELTA_AB);
+  }
   uint32_t conv = alloc(m, (uint64_t)rows * 8192 * 2);
   uint32_t prior = d->conv[bank], prev = d->state[bank];
   uint32_t recent = d->conv[1 - bank], state = d->state[1 - bank];
@@ -872,8 +1025,11 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   uint32_t gb = alloc(m, (uint64_t)rows * 32 * 8);
   FLAT(m, "delta_gates", B(a, b, d->a_log, d->dt_bias, gb), rows * 32,
        P(rows, 0));
-  uint32_t recur = alloc(m, PADDED * 4096 * 2);
-  if (capture)
+  uint32_t recur = alloc(m, (uint64_t)(rows > 8 ? padded : PADDED) * 4096 * 2);
+  if (rows >= 64)
+    OP(m, "delta_scan_prefill", B(conv, gb, prev, state, recur), P(rows), 32,
+       32, 1, 32);
+  else if (capture)
     OP(m, "delta_scan_checkpoints",
        B(conv, gb, prev, state, recur, d->state_snapshots), P(rows), 128, 32, 1,
        32);
@@ -882,7 +1038,8 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
        32);
   OP(m, "delta_norm_gate", B(recur, z, d->norm, recur), NONE, rows * 32, 1, 1,
      32);
-  return linear_rows(m, recur, &d->out, 0, rows);
+  return rows > 8 ? linear_large(m, recur, &d->out, rows, IN_DELTA)
+                  : linear_rows(m, recur, &d->out, 0, rows);
 }
 
 // out holds `capacity` rows.
@@ -975,8 +1132,54 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
   return gated;
 }
 
+// Stage.attention above eight rows: BF16 projections after dequantizing,
+// then partial sums over the keys (selected blocks once sparse from 32 rows,
+// 64-row tiles from 32 dense rows, else eight splits) and their gate.
+static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
+                                uint32_t start, uint32_t pos, uint32_t rows) {
+  uint32_t query = linear_large(m, x, &a->q, rows, IN_ATTENTION);
+  uint32_t key = linear_large(m, x, &a->k, rows, IN_ATTENTION);
+  uint32_t value = linear_large(m, x, &a->v, rows, IN_ATTENTION);
+  uint32_t total = start + rows;
+  int sparse = total / 4 > 512;
+  uint32_t raw = linear_large(m, x, sparse ? &a->index_full : &a->index, rows,
+                              IN_ATTENTION);
+  uint32_t q = normalized_rows(m, query, a->q_norm, pos, 256, 16, 8192, 512, rows);
+  uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
+  append_rows(m, a, k, value, raw, pos, start, rows, sparse ? 640 : 128);
+  uint32_t picks = m->dummy;
+  if (sparse) {
+    uint32_t width = (total / 4 + 31) / 32 * 32;
+    uint32_t count = (rows * 4 + 31) / 32 * 32;
+    picks = alloc(m, (uint64_t)rows * 512 * 4);
+    uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
+                                      128, rows, (count + 3) / 4);
+    uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
+    OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
+       P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
+    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  }
+  uint32_t splits = rows >= 32 ? 1 : 8;
+  uint32_t partial = alloc(m, (uint64_t)rows * 16 * splits * 258 * 4);
+  uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
+  if (sparse && rows >= 32)
+    OP(m, "attention_selected", B(q, a->keys, a->values, picks, partial),
+       P(start, rows, m->capacity), 2, rows, 1, 64);
+  else if (rows >= 32)
+    OP(m, "attention_dense_staged", B(q, a->keys, a->values, partial),
+       P(start, rows, m->capacity), 16, (rows + 63) / 64, 1, 256);
+  else
+    OP(m, "attention_partial", B(q, a->keys, a->values, picks, partial),
+       P(start, rows, m->capacity), 16, rows, 8, 32);
+  FLAT(m, "attention_gate", B(partial, query, gated), rows * 4096,
+       P(rows, splits));
+  return linear_large(m, gated, &a->o, rows, IN_ATTENTION);
+}
+
 static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
                                 uint32_t start, uint32_t pos, uint32_t rows) {
+  if (rows > 8)
+    return attention_large(m, a, x, start, pos, rows);
   uint32_t query = linear_rows(m, x, &a->q, 0, rows);
   uint32_t key = linear_rows(m, x, &a->k, 0, rows);
   uint32_t value = linear_rows(m, x, &a->v, 0, rows);
@@ -1025,7 +1228,6 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
   return linear_rows(m, gated, &a->o, 0, rows);
 }
 
-static uint32_t tile_rows(uint32_t n) { return (n + 31) / 32 * 32; }
 
 // Stage.moe for 2-8 prefill rows: route, group the rows by expert in 32-row
 // tiles, run the routed GLU per group, the shared expert over all rows, and
@@ -1088,8 +1290,96 @@ static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        rows * HIDDEN, P(rows));
 }
 
+// Stage.linear for a routed projection of a chunk above eight rows over the
+// grouped rows: per-expert runs of `tile` rows (bound runs).
+static uint32_t linear_grouped(qd_model *m, uint32_t x, const affine *a,
+                               uint32_t capacity, uint32_t owner,
+                               uint32_t runs, uint32_t total, uint32_t tile,
+                               uint32_t bound) {
+  uint32_t k = a->k, n = a->n;
+  uint32_t y = alloc(m, (uint64_t)capacity * n * 2);
+  if (n % 32 || k % 64)
+    return fail(m, "no grouped kernel for a %u x %u projection", k, n), y;
+  if (n % 64 == 0) {
+    static const char *const staged[9] = {[4] = "affine_staged_q4",
+                                          [6] = "affine_staged_q6",
+                                          [8] = "affine_staged_q8"};
+    OP(m, staged[a->bits], B(x, a->w, a->s, a->b, y, owner, runs),
+       P(k, n, capacity, a->group, 32 / tile, 1), n / 64, bound, 1, 128);
+  } else {
+    OP(m, "affine_projection", B(x, a->w, a->s, a->b, y, owner, total),
+       P(k, n, capacity, 1, a->bits, a->group, 1), n / 32, capacity / 32, 1,
+       128);
+  }
+  return y;
+}
+
+// Stage.moe above eight rows: tiled router, grouped experts in 32-row tiles
+// (16 from 2,043 rows), the fused Q4 gate/up kernel from 64 rows.
+static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
+                      uint32_t rows) {
+  uint32_t padded = tile_rows(rows);
+  uint32_t logits = alloc(m, (uint64_t)padded * 256 * 2);
+  OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
+     P(HIDDEN, 256, padded, 0), 256 / 32, padded / 32, 1, 128);
+  uint32_t ids = alloc(m, rows * 8 * 4), ordinal = alloc(m, rows * 8 * 4);
+  uint32_t inverse = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+  uint32_t counts = alloc(m, 256 * 4), base = alloc(m, 256 * 4);
+  const affine *down = &e->expert[2];
+  int tune = rows >= 64;
+  uint32_t tile = tune && rows >= 2043 && down->k == 512 && down->n == HIDDEN &&
+                          (down->bits == 4 || down->bits == 8)
+                      ? 16
+                      : 32;
+  uint32_t active = rows * 8 < 256 ? rows * 8 : 256;
+  uint32_t capacity = tile_rows(rows * 8 + active * (tile - 1));
+  uint32_t bound = capacity / tile;
+  if (tile == 16 && active + (rows * 8 - 1) / 64 < bound)
+    bound = active + (rows * 8 - 1) / 64;
+  uint32_t owner = alloc(m, capacity / tile * 4), total = alloc(m, 4);
+  FLAT(m, "clear_counts", B(counts), 256, NONE);
+  OP(m, "route", B(logits, ids, probs, ordinal, counts), P(rows), rows, 1, 1,
+     32);
+  uint32_t runs = alloc(m, (bound + 1) * 4);
+  OP(m, tile == 16 ? "expert_offsets16" : "expert_offsets",
+     B(counts, base, owner, total, runs), NONE, 1, 1, 1, 1);
+  uint32_t packed = alloc(m, (uint64_t)capacity * HIDDEN * 2);
+  OP(m, "pack_tokens", B(x, ids, ordinal, base, packed, inverse), NONE,
+     rows * 8, 1, 1, 32);
+  const affine *g = &e->expert[0], *u = &e->expert[1];
+  uint32_t act;
+  if (tune) {
+    if (g->bits != 4 || u->bits != 4 || g->group != u->group)
+      return (void)fail(m, "the routed gate/up projections are not Q4");
+    act = alloc(m, (uint64_t)capacity * g->n * 2);
+    OP(m, "affine_staged_q4_glu",
+       B(packed, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b),
+       P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1,
+       128);
+  } else {
+    act = linear_grouped(m, packed, g, capacity, owner, runs, total, tile, bound);
+    uint32_t up =
+        linear_grouped(m, packed, u, capacity, owner, runs, total, tile, bound);
+    FLAT(m, "swiglu", B(act, up, act), capacity * g->n, P(capacity * g->n));
+  }
+  uint32_t experts =
+      linear_grouped(m, act, down, capacity, owner, runs, total, tile, bound);
+  uint32_t gate = linear_large(m, x, &e->shared[0], rows, IN_MLP);
+  uint32_t up = linear_large(m, x, &e->shared[1], rows, IN_MLP);
+  FLAT(m, "swiglu", B(gate, up, gate), padded * e->shared[0].n,
+       P(padded * e->shared[0].n));
+  uint32_t shared = linear_large(m, gate, &e->shared[2], rows, IN_MLP);
+  uint32_t shared_gate = linear_large(m, x, &e->shared_gate, rows, IN_MLP);
+  FLAT(m, "moe_scatter", B(experts, inverse, probs, shared, shared_gate, out),
+       rows * HIDDEN, P(rows));
+}
+
 static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
+  if (rows > 8) {
+    moe_large(m, e, x, out, rows);
+    return;
+  }
   if (rows > 1 && !m->verify_rows) {
     moe_grouped(m, e, x, out, rows);
     return;
@@ -1118,6 +1408,14 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 // NativePLE._project.
 static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows) {
+  if (rows > 8) {
+    // The staged Q8 projection over 32-row tiles.
+    uint32_t padded = tile_rows(rows);
+    uint32_t y = alloc(m, (uint64_t)padded * a->n * 2);
+    OP(m, "affine_staged_q8", B(x, a->w, a->s, a->b, y, m->dummy, m->dummy),
+       P(HIDDEN, a->n, padded, 64, 0, 1), a->n / 64, (padded + 63) / 64, 1, 128);
+    return y;
+  }
   uint32_t y = alloc(m, (uint64_t)rows * a->n * 2);
   if (rows >= 3 && m->verify_rows)
     OP(m, rows == 3 ? "affine_vector_three" : "affine_vector_four",
@@ -1137,7 +1435,8 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
 static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
                           uint32_t rows) {
   const ple *p = &m->ple;
-  uint32_t embedding = alloc(m, rows * HIDDEN * 2);
+  uint64_t padded = rows > 8 ? tile_rows(rows) : PADDED;
+  uint32_t embedding = alloc(m, (rows > 8 ? padded : rows) * HIDDEN * 2);
   FLAT(m, "ple_dequantize", B(p->packed, p->scale, embedding), rows * HIDDEN,
        P(rows));
   uint32_t key = ple_project(m, embedding, &p->key, rows);
@@ -1153,10 +1452,10 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   if (m->capture && rows > 1)
     FLAT(m, "forward_copy_bf16", B(normed, m->verify_normed), rows * 8192,
          P(rows * 8192));
-  uint32_t output = alloc(m, PADDED * STREAMS * 2);
+  uint32_t output = alloc(m, padded * STREAMS * 2);
   FLAT(m, "ple_conv",
        B(hidden, gated, normed, p->conv_state, p->conv1d, output),
-       PADDED * STREAMS, P(rows, start));
+       padded * STREAMS, P(rows, start));
   FLAT(m, "ple_save_conv", B(normed, p->conv_state), rows * STREAMS,
        P(rows, start));
   return output;
@@ -1195,8 +1494,22 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return fail(m, "invalid bank %u", bank);
   if (verify && (!rows || rows > 4 || (rows > 1 && !m->has_batch)))
     return fail(m, "unsupported verify rows %u", rows);
-  if (!verify && (!rows || rows > 8))
+  if (!verify && (!rows || rows > (rows > 8 && m->large_rows ? m->large_rows : 8)))
     return fail(m, "unsupported prefill rows %u", rows);
+  if (rows > 8) {
+    // The I/O roles hold the chunk's rows padded to 32-row tiles.
+    uint64_t padded = tile_rows(rows);
+    need(m, padded * 4, "io.ids");
+    need(m, padded * STREAMS * 2, "io.embedded");
+    need(m, padded * 4, "io.positions");
+    need(m, padded * STREAMS * 2, "io.boundary");
+    need(m, padded * HIDDEN * 2, "io.output");
+    need(m, padded * 4 * 2, "io.gate");
+    need(m, padded * HIDDEN * 2, "io.mixed");
+    need(m, padded * STREAMS * 2, "io.residual.%u", 1 - bank);
+    if (m->error[0])
+      return -1;
+  }
   if (rows > m->ple_rows)
     return fail(m, "ple.packed holds %u rows, not %u", m->ple_rows, rows);
   if (position + rows > QD_POSITION_LIMIT || position + rows > m->capacity)
@@ -1218,7 +1531,8 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     scope(m);
     if (i == m->ple_layer) {
       if (incoming) {
-        uint32_t full = alloc(m, PADDED * STREAMS * 2);
+        uint32_t full =
+            alloc(m, (uint64_t)(rows > 8 ? tile_rows(rows) : PADDED) * STREAMS * 2);
         FLAT(m, "residual_write",
              B(streams, incoming[0], incoming[1], full), rows * STREAMS,
              P(rows));
@@ -1275,6 +1589,10 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     return -1;
   *count = m->op_count;
   return 0;
+}
+
+void qd_model_allow_large_rows(qd_model *m, uint32_t rows) {
+  m->large_rows = rows > 8 && rows <= 2048 ? rows : 0;
 }
 
 int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,

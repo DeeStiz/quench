@@ -175,6 +175,30 @@ On December 8, 2026, `check_accuracy.py` judged 2,048-row chunks against pinned 
 
 All three pass. Every greedy disagreement fell where oMLX's top two logits were at most 0.5 apart, and oMLX with other chunk sizes disagrees with itself on near-ties as often. These runs were base-only: priming the MTP draft head from a long chunk has not been checked.
 
+### The C graph above 8 rows
+
+`qd_model_allow_large_rows` lets the C builder take one prefill chunk of up to 2,048 rows. It is a test-only switch until the engine sizes its own buffers and schedules large chunks. Above 8 rows, the hyper-connections, DeltaNet, attention, MoE and PLE follow `Stage`:
+
+- Linear projections choose kernels in the same order (`linear_large`).
+- Hyper-connections use `hc_norm`, `hc_low`, `hc_combine` and the Q8 injection.
+- DeltaNet runs `delta_qkv_z` at 2,043 and 2,048 rows, then `delta_scan_prefill` from 64 rows.
+- Attention runs `attention_dense_staged` from 32 rows, `attention_selected` once sparse, and otherwise `attention_partial`.
+- The MoE routes with the tiled `projection`, groups experts in 32-row tiles (16 from 2,043 rows) and runs `affine_staged_q4_glu` from 64 rows.
+- PLE uses the staged Q8 projection.
+
+Scratch and output buffers are sized for each 32-row tile count.
+
+The DeltaNet a and b gate projections are now two dispatches in both runners. Python previously paired them into one, which needed a concatenated copy of the weights. `delta_gate_partials` computes each output column on its own, so the values do not change. It now reads weights through `file_affine.h`, as the other large-row kernels do.
+
+`tests/native_prefill_test.py --large` binds one set of I/O buffers sized for the largest chunk. It checks the C graph against the Python runner op for op and checks the token, residual rows and state bit for bit. On December 8, 2026 it passed:
+
+- at 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 256, 952, 2,043 and 2,048 rows from positions 24 and 25;
+- at 9, 31, 32 and 2,048 rows from 2,040, 2,041, 4,100 and 4,101, so chunks end past 2,052 keys or are sparse throughout.
+
+The suites for 1 to 8 rows passed unchanged.
+
+C large-chunk speed and an end-to-end accuracy run with C large chunks have not been measured.
+
 ## Past 1,024 keys
 
 From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` uses there before sparse selection: `attention_masked_partition` over 64 partitions at exactly 1,024 keys and 128 after, then `attention_masked_gate`. Prefill chunks of 5 to 8 rows keep `attention_short_split`. From 2,052 keys (more than 512 index blocks) attention is sparse, as in `Stage.attention`:

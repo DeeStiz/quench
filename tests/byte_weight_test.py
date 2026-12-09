@@ -118,6 +118,13 @@ class ByteWeightTest(unittest.TestCase):
                       ((nq + nz) // 64, 1, 1), 128,
                       lambda i, w, o, d: [i[0], *w, *o])
 
+    def test_delta_gate_partials(self):
+        k, n, rows, group, parts = 512, 32, 64, 64, 2
+        x = bf16(RNG.normal(0, 1, (rows, k)))
+        self.run_both("delta_gate_partials", [x], affine(n, k, 8, group), [parts * rows * n * 4],
+                      [k, n, rows, group, parts], (n // 16, rows // 16, parts), 32,
+                      lambda i, w, o, d: [i[0], *w, o[0]])
+
     def test_dequantize(self):
         for bits in (8, 4):
             codes, scales, biases = affine(64, 256, bits, 64)
