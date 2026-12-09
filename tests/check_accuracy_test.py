@@ -92,6 +92,12 @@ class CheckAccuracyTest(unittest.TestCase):
         self.assertEqual([f["position"] for f in result["greedy_flips"]], [2])
         self.assertTrue(any("greedy token differs" in f for f in failures))
 
+    def test_noise_is_the_largest_over_several_runs(self):
+        runs = [dict(max_kl=1e-3, mean_kl=1e-4, max_logit_diff=2.0, max_layer_error=None),
+                dict(max_kl=5e-2, mean_kl=2e-4, max_logit_diff=1.0, max_layer_error=0.3)]
+        self.assertEqual(check_accuracy.noise_envelope(runs),
+                         dict(max_kl=5e-2, mean_kl=2e-4, max_logit_diff=2.0, max_layer_error=0.3))
+
     def test_disagreement_on_a_near_tie_passes(self):
         logits, ref = self.logits.copy(), self.logits.copy()
         ref[2, 9] = ref[2, 7] - 0.125
