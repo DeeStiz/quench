@@ -226,8 +226,13 @@ class ForwardDevice(Device):
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",
         "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_inject8_wide", "hc_window_down8_grouped", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_nax", "vocab_project_q6_wide",
+        # Large-row prefill projections.
+        "affine_staged_q4", "affine_staged_q6", "affine_staged_q8", "affine_staged_q4_rows128",
+        "affine_staged_q8_rows128",
+        "affine_projection", "hc_prefill_inject_q8",
     ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
-                     "moe_one_down": range(1, 7)}
+                     "moe_one_down": range(1, 7), "affine": (0, 1, 2),
+                     "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9), "delta_qkv_z": range(1, 7)}
 
     def op(self, kernel, buffers, params, groups, width=32):
         if not self.byte_aligned.isdisjoint(buffers):

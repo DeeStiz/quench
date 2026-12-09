@@ -3,12 +3,13 @@
 #include <metal_tensor>
 using namespace metal;
 using namespace mpp::tensor_ops;
+#include "file_affine.h"
 
 // Consume the checkpoint in its packed layout. Only the tile used by this
 // threadgroup expands to BF16; the FP32 accumulator lives across K tiles.
-kernel void affine_projection(device bfloat *x, device const uint *codes,
-                              device const bfloat *scales,
-                              device const bfloat *biases, device void *out,
+kernel void affine_projection(device bfloat *x, device const FileWord *codes,
+                              device const FileBF16 *scales,
+                              device const FileBF16 *biases, device void *out,
                               device const uint *owner, device const uint *used,
                               constant uint *p [[buffer(15)]],
                               uint3 g [[threadgroup_position_in_grid]],

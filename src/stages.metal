@@ -18,8 +18,8 @@ inline float logistic(float x) { return 1.f / (1.f + exp(-x)); }
 
 // Materialize affine groups as part of the timed graph. Each thread expands one
 // packed word. The source checkpoint stores the low-order code first.
-kernel void affine(device const uint *codes, device const B *scale,
-                   device const B *bias, device B *y, PARAM, GLOBAL) {
+kernel void affine(device const FileWord *codes, device const FileBF16 *scale,
+                   device const FileBF16 *bias, device B *y, PARAM, GLOBAL) {
   if (i >= p[0])
     return;
   uint bits = p[1], per = 32 / bits, group = i * per / p[2], v = codes[i],
@@ -788,7 +788,7 @@ kernel void hc_window_inject8_wide(device const B *x, device const uchar *codes,
 // Preserve the packed-word, SIMD-group and four-stream summation order of the
 // Q8 prefill injection projection. Its four gates feed the next residual.
 kernel void hc_prefill_inject_q8(device const B *x, device const uchar *codes,
-    device const B *scales, device const B *biases, device B *out,
+    device const FileBF16 *scales, device const FileBF16 *biases, device B *out,
     GROUP, LANE, uint tid [[thread_index_in_threadgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]) {
   threadgroup float totals[8];
