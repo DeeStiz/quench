@@ -1,0 +1,67 @@
+// Qwen4's chat protocol in C (src/chat.c): the checkpoint's
+// encoding_qwen4.py message rendering, and its qwen4_detector.py reading of
+// the generated reasoning, content and XML tool calls.
+#ifndef QUENCH_CHAT_H
+#define QUENCH_CHAT_H
+
+#include "tokenizer.h"
+
+#include <jansson.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+  char *data;
+  size_t len, capacity;
+} qc_buf;
+int qc_buf_put(qc_buf *b, const void *data, size_t len);
+int qc_buf_puts(qc_buf *b, const char *s);
+void qc_buf_free(qc_buf *b);
+
+// Python's json.dumps(value, ensure_ascii=False): ", " and ": " separators,
+// keys in object order, floats as repr() writes them.
+int qc_dumps(const json_t *value, qc_buf *out);
+
+enum { QC_EFFORT_OFF, QC_EFFORT_LOW, QC_EFFORT_HIGH, QC_EFFORT_XHIGH };
+// Qwen4ChatEncoder.normalize_thinking_controls: enable_thinking is -1 (unset),
+// 0 or 1; effort is NULL or "xhigh", "high", "low" or "off".
+int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
+              size_t error_size);
+
+typedef struct {
+  int effort;            // QC_EFFORT_*
+  int preserve_thinking; // keep reasoning of turns before the last user turn
+  int generation_prompt; // end with the assistant header and <think>
+} qc_options;
+
+// Qwen4ChatEncoder.encode + to_tokens for OpenAI-style messages and tools
+// (NULL for none). Appends the IDs to ids and, if text is not NULL, the
+// rendered string to text. Returns 0, or -1 with the reason in error.
+int qc_render(const qt_tokenizer *t, const json_t *messages,
+              const json_t *tools, const qc_options *o, qt_ids *ids,
+              qc_buf *text, char *error, size_t error_size);
+
+// Reads generated IDs as they arrive. Reasoning (until </think>) and content
+// are passed on as UTF-8 text, holding back incomplete characters; each
+// complete <tool_call> becomes one call with its arguments as a JSON object,
+// typed by the tool's parameter schema as Qwen4Detector does. Content after
+// the first tool call is dropped, as the detector drops it.
+typedef struct {
+  void (*reasoning)(void *context, const char *text, size_t len);
+  void (*content)(void *context, const char *text, size_t len);
+  void (*tool_call)(void *context, const char *name, const char *arguments);
+  void *context;
+} qc_sink;
+typedef struct qc_parser qc_parser;
+// in_reasoning: the prompt ended inside <think> (thinking not off).
+qc_parser *qc_parser_new(const qt_tokenizer *t, const json_t *tools,
+                         int in_reasoning, qc_sink sink);
+void qc_parser_free(qc_parser *p);
+// Returns 1 for an end ID (<|im_end|> or <|endoftext|>), else 0; -1 on error.
+int qc_parser_push(qc_parser *p, uint32_t id);
+// Flushes held text. Returns the number of tool calls emitted.
+uint32_t qc_parser_finish(qc_parser *p);
+// 1 while the parser is inside an unfinished tool call.
+int qc_parser_in_call(const qc_parser *p);
+
+#endif

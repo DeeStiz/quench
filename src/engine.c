@@ -24,7 +24,18 @@ static uint32_t copy_limit(const qd_engine_options *o) {
 int stage_open(const char *path);
 void stage_close(void);
 
-enum { LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1 };
+enum { LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
+       SNAPSHOTS = 4 };
+
+// The rolling state after a prompt's prefill, with what continues from it:
+// the greedy first ID and the last row's residual.
+typedef struct {
+  uint32_t *ids, len, bank, first;
+  uint8_t *data;
+  uint16_t hidden[8192];
+  uint64_t tick;
+  int valid;
+} snapshot;
 
 struct qd_engine {
   qd_engine_options options;
@@ -37,6 +48,18 @@ struct qd_engine {
   uint32_t prewarm_variants;
   uint32_t *chunks; // MAX_CHUNKS prefill chunk sizes
   double *seconds;  // and their times
+  // Prefix reuse (qd_engine_stream). The rolling state is the DeltaNet
+  // convolution and recurrent banks and the PLE convolution window; the
+  // attention and head caches are indexed by position and only appended.
+  uint32_t state_count;
+  uint32_t state_handles[2][2 * LAYERS + 1]; // per bank
+  uint64_t state_sizes[2 * LAYERS + 1], state_bytes;
+  uint32_t *live; // IDs the trunk holds, live_len of them
+  uint32_t live_len;
+  int live_ok; // live_carry is the last fed row's residual
+  uint16_t live_carry[8192];
+  snapshot snapshots[SNAPSHOTS];
+  uint64_t tick;
   char error[512];
 };
 
@@ -308,6 +331,32 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   qd_model_own_state(e->model, o->depth && o->batch_verify);
   if (qd_prepare(e->model))
     return model_error(e, "prepare");
+  {
+    char name[64];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < LAYERS; ++i) {
+      if (kinds[i])
+        continue;
+      static const char *const parts[] = {"conv", "recurrent"};
+      for (uint32_t p = 0; p < 2; ++p, ++n) {
+        e->state_sizes[n] = p ? 32 * 128 * 128 * 4 : 3 * 8192 * 2;
+        for (uint32_t bank = 0; bank < 2; ++bank) {
+          snprintf(name, sizeof name, "state.layers.%u.%s.%u", i, parts[p], bank);
+          if (qd_binding(e->model, name, &e->state_handles[bank][n]))
+            return model_error(e, "state");
+        }
+      }
+    }
+    if (qd_binding(e->model, "ple.conv_state", &e->state_handles[0][n]))
+      return model_error(e, "state");
+    e->state_handles[1][n] = e->state_handles[0][n];
+    e->state_sizes[n++] = 9 * 8192 * 2;
+    e->state_count = n;
+    for (uint32_t i = 0; i < n; ++i)
+      e->state_bytes += e->state_sizes[i];
+    if (!(e->live = malloc((size_t)o->capacity * sizeof *e->live)))
+      return fail(error, size, "out of memory");
+  }
   if (!(e->decoder = qd_decoder_new(e->model)))
     return fail(error, size, "cannot create the decoder");
   const qd_ple_tables *t = &e->ple;
@@ -362,6 +411,13 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
   return e;
 }
 
+static void forget(qd_engine *e) {
+  e->live_len = 0;
+  e->live_ok = 0;
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i)
+    e->snapshots[i].valid = 0;
+}
+
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r) {
   const qd_engine_options *o = &e->options;
@@ -392,6 +448,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   // Later requests start from zeroed state, as the first did, and an empty
   // draft-head cache.
   e->failed = 1; // until the request completes
+  forget(e); // streamed requests cannot reuse this one's state
   if (e->used) {
     double reset = now();
     if (qd_model_reset_state(e->model))
@@ -445,6 +502,225 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
+uint32_t qd_engine_capacity(const qd_engine *e) { return e->options.capacity; }
+
+void *stage_data(uint32_t handle);
+
+// Copy the rolling state of bank out (save) or in.
+static int state_copy(qd_engine *e, uint32_t bank, uint8_t *data, int save) {
+  for (uint32_t i = 0; i < e->state_count; ++i) {
+    void *buffer = stage_data(e->state_handles[bank][i]);
+    if (!buffer)
+      return -1;
+    if (save)
+      memcpy(data, buffer, e->state_sizes[i]);
+    else
+      memcpy(buffer, data, e->state_sizes[i]);
+    data += e->state_sizes[i];
+  }
+  return 0;
+}
+
+// Record the state after a prompt's prefill (the device is idle).
+static void take_snapshot(qd_engine *e, const uint32_t *ids, uint32_t len,
+                          uint32_t bank, uint32_t first, const uint16_t *hidden) {
+  // Replace a snapshot of the same length (the same IDs: every valid
+  // snapshot agrees with the trunk), else a free one, else the oldest.
+  snapshot *s = NULL;
+  for (uint32_t i = 0; i < SNAPSHOTS && !s; ++i)
+    if (e->snapshots[i].valid && e->snapshots[i].len == len)
+      s = &e->snapshots[i];
+  for (uint32_t i = 0; i < SNAPSHOTS && !s; ++i)
+    if (!e->snapshots[i].valid)
+      s = &e->snapshots[i];
+  if (!s) {
+    s = &e->snapshots[0];
+    for (uint32_t i = 1; i < SNAPSHOTS; ++i)
+      if (e->snapshots[i].tick < s->tick)
+        s = &e->snapshots[i];
+  }
+  if (!s->data && !(s->data = malloc(e->state_bytes)))
+    return;
+  uint32_t *grown = realloc(s->ids, (size_t)len * sizeof *grown);
+  if (!grown)
+    return;
+  s->ids = grown;
+  s->valid = 0;
+  if (state_copy(e, bank, s->data, 1))
+    return;
+  memcpy(s->ids, ids, (size_t)len * sizeof *ids);
+  s->len = len;
+  s->bank = bank;
+  s->first = first;
+  memcpy(s->hidden, hidden, sizeof s->hidden);
+  s->tick = ++e->tick;
+  s->valid = 1;
+}
+
+static int prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
+                     uint32_t count) {
+  return len <= count && !memcmp(a, ids, (size_t)len * sizeof *a);
+}
+
+int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
+                     qd_engine_result *r) {
+  const qd_engine_options *o = &e->options;
+  memset(r, 0, sizeof *r);
+  r->bind_s = e->bind_s;
+  r->prewarm_s = e->prewarm_s;
+  r->prewarm_variants = e->prewarm_variants;
+  const uint32_t *ids = q->ids;
+  uint32_t count = q->count, tokens = q->max_tokens;
+  if (e->failed)
+    return fail(e->error, sizeof e->error, "an earlier request failed");
+  if (!o->depth)
+    return fail(e->error, sizeof e->error, "streaming needs an MTP engine");
+  if (!count || !tokens || count + tokens - 1 > LIMIT ||
+      count + tokens - 1 > o->capacity)
+    return fail(e->error, sizeof e->error,
+                "the request must stay below position %u and within the "
+                "capacity %u",
+                LIMIT, o->capacity);
+  for (uint32_t i = 0; i < count; ++i)
+    if (ids[i] >= e->ple.vocab)
+      return fail(e->error, sizeof e->error, "token ID outside the vocabulary");
+  qd_decoder *d = e->decoder;
+  uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
+  // The deepest reusable state.
+  uint32_t start = 0, source = QD_REUSE_NONE;
+  snapshot *from = NULL;
+  if (q->reuse && e->used) {
+    if (e->live_ok && e->live_len < count && prefix_of(e->live, e->live_len, ids, count))
+      start = e->live_len, source = QD_REUSE_LIVE;
+    for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
+      snapshot *s = &e->snapshots[i];
+      if (!s->valid || !prefix_of(s->ids, s->len, ids, count))
+        continue;
+      if (s->len == count) {
+        from = s, start = count, source = QD_REUSE_EXACT;
+        break;
+      }
+      if (s->len > start)
+        from = s, start = s->len, source = QD_REUSE_SNAPSHOT;
+    }
+    if (source == QD_REUSE_LIVE)
+      from = NULL;
+  }
+  e->failed = 1; // until the request completes
+  double reset = now();
+  if (!q->reuse || !e->used) {
+    if (e->used && qd_model_reset_state(e->model))
+      return model_error(e, "reset");
+    forget(e);
+  } else {
+    // State past the start will be rewritten.
+    for (uint32_t i = 0; i < SNAPSHOTS; ++i)
+      if (e->snapshots[i].len > start)
+        e->snapshots[i].valid = 0;
+  }
+  e->live_ok = 0;
+  if (source == QD_REUSE_NONE) {
+    // Nothing reusable: zero everything, as a fresh engine starts.
+    if (q->reuse && e->used && qd_model_reset_state(e->model))
+      return model_error(e, "reset");
+    if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
+        qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify))
+      return decoder_error(e, "start");
+    qd_decoder_carry(d, NULL);
+  } else if (from) {
+    uint32_t p = from->len;
+    if (state_copy(e, from->bank, from->data, 0))
+      return fail(e->error, sizeof e->error, "cannot restore the state");
+    uint32_t older = p >= 2 ? ids[p - 2] : (uint32_t)e->ple.eos;
+    if (qd_decoder_start(d, p, from->bank, older, ids[p - 1]) ||
+        qd_decoder_mtp(d, o->depth, limit, p - 1, o->batch_verify))
+      return decoder_error(e, "restore");
+    qd_decoder_carry(d, from->hidden);
+  } else {
+    qd_decoder_carry(d, e->live_carry);
+    if (qd_decoder_mtp(d, o->depth, limit, start - 1, o->batch_verify))
+      return decoder_error(e, "continue");
+  }
+  r->reset_s = now() - reset;
+  r->reused = start;
+  r->reuse_source = source;
+  e->used = 1;
+  uint32_t *out = malloc((size_t)tokens * sizeof *out);
+  if (!out)
+    return fail(e->error, sizeof e->error, "out of memory");
+  uint16_t hidden[8192];
+  double begin = now();
+  uint32_t first;
+  if (source == QD_REUSE_EXACT) {
+    first = from->first;
+    memcpy(hidden, from->hidden, sizeof hidden);
+    qd_decoder_carry(d, NULL);
+  } else {
+    // Chunks of up to o->chunk rows from start, broken at the splits.
+    uint32_t *chunks = e->chunks, n = 0;
+    for (uint32_t at = start; at < count;) {
+      uint32_t end = at + o->chunk < count ? at + o->chunk : count;
+      for (uint32_t i = 0; i < q->split_count; ++i)
+        if (q->splits[i] > at && q->splits[i] < end)
+          end = q->splits[i];
+      chunks[n++] = end - at;
+      at = end;
+    }
+    r->chunks = n;
+    if (qd_decoder_prefill(d, ids + start, count - start, chunks, n, &first,
+                           hidden, e->seconds)) {
+      free(out);
+      return decoder_error(e, "prefill");
+    }
+    r->chunk_seconds = e->seconds;
+    uint32_t position, bank, older, last;
+    qd_decoder_state(d, &position, &bank, &older, &last);
+    if (q->reuse)
+      take_snapshot(e, ids, count, bank, first, hidden);
+  }
+  double first_at = now();
+  r->first_id_s = first_at - begin;
+  double gpu = qd_decoder_gpu_seconds(d);
+  uint32_t overlapped = qd_decoder_overlapped(d);
+  uint32_t stats[5];
+  if (qd_decoder_stream(d, q->emit, q->context, q->stops, q->stop_count) ||
+      qd_decoder_copy(d, o->copy_gram, copy_limit(o), ids, count,
+                      count + tokens) ||
+      qd_decoder_speculate(d, first, hidden, tokens, out, NULL, stats)) {
+    qd_decoder_stream(d, NULL, NULL, NULL, 0);
+    free(out);
+    forget(e);
+    return decoder_error(e, "speculate");
+  }
+  qd_decoder_stream(d, NULL, NULL, NULL, 0);
+  uint32_t n = qd_decoder_generated(d);
+  memcpy(r->mtp, stats, sizeof r->mtp);
+  qd_decoder_copy_stats(d, r->copy);
+  r->generated = n;
+  r->decode_wall_s = now() - first_at;
+  r->decode_gpu_s = qd_decoder_gpu_seconds(d) - gpu;
+  r->overlapped = qd_decoder_overlapped(d) - overlapped;
+  r->variants = qd_decoder_variants(d);
+  r->evictions = qd_decoder_evictions(d);
+  r->scratch_bytes = qd_model_scratch_bytes(e->model);
+  // The trunk now holds the prompt and every output ID but the last.
+  uint32_t position, bank, older, last;
+  qd_decoder_state(d, &position, &bank, &older, &last);
+  if (n && position == count + n - 1 &&
+      qd_decoder_head_offset(d) + 1 == position) {
+    memcpy(e->live, ids, (size_t)count * sizeof *ids);
+    memcpy(e->live + count, out, (size_t)(n - 1) * sizeof *out);
+    e->live_len = position;
+    memcpy(e->live_carry, qd_decoder_last_hidden(d), sizeof e->live_carry);
+    e->live_ok = 1;
+  } else {
+    e->live_len = 0;
+  }
+  free(out);
+  e->failed = 0;
+  return 0;
+}
+
 const char *qd_engine_error(const qd_engine *e) { return e->error; }
 
 void qd_engine_close(qd_engine *e) {
@@ -459,5 +735,10 @@ void qd_engine_close(qd_engine *e) {
     stage_close();
   free(e->chunks);
   free(e->seconds);
+  free(e->live);
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
+    free(e->snapshots[i].ids);
+    free(e->snapshots[i].data);
+  }
   free(e);
 }

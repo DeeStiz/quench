@@ -125,6 +125,14 @@ struct qd_decoder {
   uint16_t verified_hidden[MAX_COPY + 1][8192], draft_hidden_host[8192];
   copier copy;
   uint16_t copy_fold[MAX_COPY + 1][8192]; // a copy block's head fold rows
+  // Streaming: emit receives each block's new IDs; a stop ID ends the run
+  // and is never fed to the trunk.
+  int (*emit)(void *, const uint32_t *, uint32_t);
+  void *emit_context;
+  uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;
+  // A residual row to fold into the head with the next prefill's first ID.
+  int carry;
+  uint16_t carry_hidden[8192];
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
@@ -739,6 +747,11 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
   for (uint32_t i = 0; i < count; ++i)
     if (ids[i] >= VOCAB)
       return fail(d, "token outside the vocabulary");
+  // Continuing a sequence: the head learns the last row before this prompt
+  // with the prompt's first ID, as the chunk loop pairs every other row.
+  if (d->carry && d->mtp && prime_head(d, d->carry_hidden, ids, 1))
+    return -1;
+  d->carry = 0;
   uint32_t done = 0, rows = 0;
   for (uint32_t c = 0; c < chunk_count; ++c, done += rows) {
     rows = chunks[c];
@@ -1311,6 +1324,47 @@ void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats) {
   stats[2] = d->copy.accepted;
 }
 
+static int is_stop(const qd_decoder *d, uint32_t id) {
+  for (uint32_t i = 0; i < d->stop_count; ++i)
+    if (d->stop_ids[i] == id)
+      return 1;
+  return 0;
+}
+
+// Pass new IDs on; 1 when the run should end (a stop ID or the receiver).
+static int emit_new(qd_decoder *d, const uint32_t *ids, uint32_t count) {
+  int stop = 0;
+  for (uint32_t i = 0; i < count; ++i)
+    stop |= is_stop(d, ids[i]);
+  if (d->emit && d->emit(d->emit_context, ids, count))
+    stop = 1;
+  return stop;
+}
+
+int qd_decoder_stream(qd_decoder *d,
+                      int (*emit)(void *, const uint32_t *, uint32_t),
+                      void *context, const uint32_t *stops, uint32_t count) {
+  if (count > QD_STOP_IDS)
+    return fail(d, "too many stop IDs");
+  d->emit = emit;
+  d->emit_context = context;
+  memcpy(d->stop_ids, stops, count * sizeof *stops);
+  d->stop_count = count;
+  return 0;
+}
+
+uint32_t qd_decoder_generated(const qd_decoder *d) { return d->generated; }
+
+const uint16_t *qd_decoder_last_hidden(const qd_decoder *d) {
+  return d->draft_hidden_host;
+}
+
+void qd_decoder_carry(qd_decoder *d, const uint16_t *hidden) {
+  d->carry = hidden != NULL;
+  if (hidden)
+    memcpy(d->carry_hidden, hidden, sizeof d->carry_hidden);
+}
+
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
@@ -1323,12 +1377,15 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   uint32_t n = 0, drafted = 0;
   uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
   copier *c = &d->copy;
+  int stopped = 0;
+  d->generated = 0;
   if (max_tokens) {
     tokens[n++] = first;
     if (c->gram)
       copy_add(c, first);
+    stopped = emit_new(d, tokens, 1);
   }
-  while (n < max_tokens) {
+  while (!stopped && n < max_tokens) {
     uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_COPY], count;
@@ -1392,7 +1449,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       const uint16_t *rows_out = stage_data(d->residual[d->bank]);
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
       ++calls;
-      while (keep < count && verified[keep] == guesses[keep])
+      while (keep < count && verified[keep] == guesses[keep] &&
+             !is_stop(d, guesses[keep]))
         ++keep;
       if (keep < count && owe_restore(d, &o, start, history, inputs, keep + 1))
         return -1;
@@ -1406,7 +1464,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       memcpy(verified_hidden[rows], stage_data(d->residual[d->bank]), 8192 * 2);
       ++rows;
       ++calls;
-      if (i == count || verified[i] != guesses[i])
+      if (i == count || verified[i] != guesses[i] || is_stop(d, guesses[i]))
         break;
       ++keep;
     }
@@ -1443,7 +1501,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       for (uint32_t i = n - rows; i < n; ++i)
         copy_add(c, tokens[i]);
     memcpy(hidden, verified_hidden[rows - 1], 8192 * 2);
+    stopped = emit_new(d, tokens + n - rows, rows);
   }
+  d->generated = n;
   // Leave the trunk and head where speculative_greedy leaves them.
   if (head_submission(d, &o, 0, 0, NULL, NULL))
     return -1;

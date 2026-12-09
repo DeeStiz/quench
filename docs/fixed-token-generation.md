@@ -14,7 +14,7 @@ build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
-Requests stay below position 65,536; see [the entry point](native-engine.md#entry-point). Nothing in the repository turns IDs into text yet.
+Requests stay below position 65,536; see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
 
 The parity tests compare the C graphs with the reference, which uses the same fused kernels, so a fusion's correctness rests on `tests/hc_fusion_test.py` (each fused hyper-connection kernel against the chain it replaces, byte for byte), `tests/verify_rows_test.py` (the five- to eight-row verification kernels against the four-row ones), `tests/head_prime_test.py` (one-fold head priming against 8-row folds) and `make stage-test`. To time kernels: `tools/bench_kernels.py` (decode kernels in isolation) and `tools/profile_prefill.py MODEL IDS_FILE --count N --granularity precise` (the last prefill chunk of one engine request, by kernel).
 

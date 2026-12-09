@@ -48,6 +48,7 @@ typedef struct {
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
+#define QD_ENGINE_MAX_CAPACITY 65536u
 #define QD_ENGINE_COPY_LIMIT 7
 
 typedef struct {
@@ -58,7 +59,12 @@ typedef struct {
   uint64_t scratch_bytes;      // graph scratch created so far
   const double *chunk_seconds; // each prefill chunk's wall time (chunks);
                                // valid until the next request
+  // qd_engine_stream: prompt positions taken from earlier state, where they
+  // came from (QD_REUSE_*) and IDs generated.
+  uint32_t reused, reuse_source, generated;
 } qd_engine_result;
+
+enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT };
 
 typedef struct qd_engine qd_engine;
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
@@ -70,6 +76,29 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
 // more.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r);
+// A streamed request (MTP engines only). emit receives each verification
+// block's new IDs and returns nonzero to stop; a stop ID ends the request
+// and is its last ID. With reuse, the engine starts from the deepest state
+// it holds whose IDs are a prefix of the prompt: the state the last request
+// left (prompt and output but its last ID), or a snapshot taken at the end
+// of a recent prompt's prefill. Without reuse every request starts from
+// zeroed state as qd_engine_generate does. splits (tests) force prefill chunk
+// boundaries at those positions.
+typedef struct {
+  const uint32_t *ids;
+  uint32_t count, max_tokens;
+  const uint32_t *stops;
+  uint32_t stop_count;
+  int (*emit)(void *context, const uint32_t *ids, uint32_t count);
+  void *context;
+  int reuse;
+  const uint32_t *splits;
+  uint32_t split_count;
+} qd_engine_request;
+int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
+                     qd_engine_result *r);
+uint32_t qd_engine_capacity(const qd_engine *e);
+
 const char *qd_engine_error(const qd_engine *e);
 void qd_engine_close(qd_engine *e);
 

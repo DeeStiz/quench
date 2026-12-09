@@ -1,0 +1,101 @@
+// Test driver for qd_engine_stream. Each stdin line is a JSON command:
+//   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N}}
+//   {"ids": [...], "max_tokens": N, "reuse": bool, "splits": [...],
+//    "stops": [...], "stop_after": N}
+//   {"close": true}
+// and prints one JSON result line per request.
+#include "../src/engine.h"
+
+#include <jansson.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  json_t *out;
+  uint32_t stop_after;
+} sink;
+
+static int emit(void *context, const uint32_t *ids, uint32_t count) {
+  sink *s = context;
+  for (uint32_t i = 0; i < count; ++i)
+    json_array_append_new(s->out, json_integer(ids[i]));
+  return s->stop_after && json_array_size(s->out) >= s->stop_after;
+}
+
+static uint32_t *array(json_t *a, uint32_t *count) {
+  *count = (uint32_t)json_array_size(a);
+  uint32_t *v = calloc(*count + 1, sizeof *v);
+  for (uint32_t i = 0; i < *count; ++i)
+    v[i] = (uint32_t)json_integer_value(json_array_get(a, i));
+  return v;
+}
+
+int main(void) {
+  qd_engine *e = NULL;
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t n;
+  while ((n = getline(&line, &cap, stdin)) > 0) {
+    json_error_t je;
+    json_t *c = json_loadb(line, (size_t)n, 0, &je);
+    if (!c)
+      return 1;
+    json_t *open = json_object_get(c, "open");
+    if (open) {
+      qd_engine_options o = {
+          .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
+          .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
+          .depth = 2, .batch_verify = 1, .vocab_limit = 32768, .copy_gram = 8,
+          .prewarm = 1, .overlap = 1};
+      char error[512];
+      e = qd_engine_open(json_string_value(json_object_get(open, "model")),
+                         json_string_value(json_object_get(open, "metallib")), &o,
+                         error, sizeof error);
+      printf("{\"opened\": %s}\n", e ? "true" : "false");
+      if (!e)
+        fprintf(stderr, "%s\n", error);
+    } else if (json_object_get(c, "close")) {
+      qd_engine_close(e);
+      e = NULL;
+      puts("{\"closed\": true}");
+    } else {
+      uint32_t count, splits, stops;
+      uint32_t *ids = array(json_object_get(c, "ids"), &count);
+      uint32_t *split = array(json_object_get(c, "splits"), &splits);
+      uint32_t *stop = array(json_object_get(c, "stops"), &stops);
+      sink s = {json_array(),
+                (uint32_t)json_integer_value(json_object_get(c, "stop_after"))};
+      qd_engine_request q = {
+          .ids = ids, .count = count,
+          .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
+          .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
+          .reuse = json_is_true(json_object_get(c, "reuse")),
+          .splits = split, .split_count = splits};
+      qd_engine_result r;
+      int status = e ? qd_engine_stream(e, &q, &r) : -1;
+      json_t *result = status
+          ? json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine")
+          : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i}", "out", s.out,
+                      "reused", (int)r.reused, "source", (int)r.reuse_source,
+                      "generated", (int)r.generated, "first_id_s", r.first_id_s,
+                      "decode_s", r.decode_wall_s, "reset_s", r.reset_s,
+                      "proposed", (int)r.mtp[0], "accepted", (int)r.mtp[1]);
+      if (status)
+        json_decref(s.out);
+      char *text = json_dumps(result, JSON_COMPACT);
+      puts(text);
+      fflush(stdout);
+      free(text);
+      json_decref(result);
+      free(ids);
+      free(split);
+      free(stop);
+    }
+    fflush(stdout);
+    json_decref(c);
+  }
+  qd_engine_close(e);
+  free(line);
+  return 0;
+}

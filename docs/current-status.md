@@ -11,7 +11,9 @@ Status as of December 8, 2026, with main at `78995d4` (PRs through #77). This pa
 - **Decode.** Greedy decoding runs in a native C loop that replays saved graphs, with optional MTP drafting at depths 1 to 3. `build/quench-generate` decodes requests for 32 or more IDs with depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. It decodes shorter requests plainly, because the draft head's setup costs more than it saves there. `--mtp 0` decodes plainly. With an explicit `--mtp N`, single-row verification is the default and batched verification, the draft vocabulary and copied drafts are opt-in. The target verifier always uses the full vocabulary.
 - **Context.** Requests stay below position 65,536. From 2,052 keys, attention is sparse over selected index blocks.
 
-**Not built yet:** tokenization and text output, sampling (decoding is greedy only), chat and tool parsing, a streaming API, multi-session serving and general model support. The full native 64K tool-request performance gate is also not done. The project uses CPU orchestration and Metal GPU execution, not the Neural Engine; the earlier ANE exploration found no useful advantage for this workload.
+- **Chat server.** `build/quench-server` serves OpenAI-compatible chat completions over the same engine: a C tiktoken tokenizer and chat renderer matched against the checkpoint's own, streamed reasoning and text, Qwen4 tool calls, stop handling, and prefix reuse that continues a conversation from the previous turn's state. [Chat server](server.md)
+
+**Not built yet:** sampling (decoding is greedy only), concurrent or multi-session serving (one set of attention caches, one request at a time) and general model support. The full native 64K tool-request performance gate is also not done. The project uses CPU orchestration and Metal GPU execution, not the Neural Engine; the earlier ANE exploration found no useful advantage for this workload.
 
 ## How correctness is checked
 
