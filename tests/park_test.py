@@ -8,7 +8,10 @@ IDs and the draft statistics must match exactly. Also checks that a byte
 budget too small for a conversation parks nothing, and that a one-slot
 limit keeps only the newest.
 
-    $PY tests/park_test.py MODEL build/stream_cli build/stages.metallib [chunk]
+    $PY tests/park_test.py MODEL build/stream_cli build/stages.metallib [chunk] [scale]
+
+scale multiplies the conversation lengths (1: about 1,700-2,300 IDs; 5:
+about 10,000, past the 2,052 keys where attention keeps its block bank).
 """
 
 import sys
@@ -25,6 +28,7 @@ NONE, SNAPSHOT, LIVE, EXACT, PARKED = range(5)
 def main() -> int:
     model, cli, metallib = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     chunk = int(sys.argv[4]) if len(sys.argv) > 4 else 2048
+    scale = int(sys.argv[5]) if len(sys.argv) > 5 else 1
     enc = reference(model)
     encoder = load(model, "encoding_qwen4").Qwen4ChatEncoder(Tok(enc))
     root = Path(__file__).resolve().parents[1]
@@ -35,8 +39,10 @@ def main() -> int:
     def text(s):
         return enc.encode(s, disallowed_special=())
 
-    A = chat("Summarise this status page in three bullet points.\n\n" + (root / "docs" / "current-status.md").read_text()[:6000])
-    B = chat("Explain what this C file does.\n\n" + (root / "src" / "tokenizer.c").read_text()[:7000])
+    docs = "\n".join(p.read_text() for p in sorted((root / "docs").glob("*.md")))
+    code = "\n".join(p.read_text() for p in sorted((root / "src").glob("*.c")))
+    A = chat("Summarise these notes in three bullet points.\n\n" + docs[:6000 * scale])
+    B = chat("Explain what this C code does.\n\n" + code[:7000 * scale])
     C = chat("List the options this server takes.\n\n" + (root / "docs" / "server.md").read_text()[:5000])
     MORE = text("\n\nNow give one more detail.")
     print(f"prompts A {len(A)}, B {len(B)}, C {len(C)} IDs, chunk {chunk}")
@@ -79,6 +85,11 @@ def main() -> int:
     a3 = x.run(A + a1["out"] + MORE + a2["out"] + MORE, 16, True)
     check("A's third turn continues its second", a3["source"] == PARKED and a3["reused"] == len(A) + len(a1["out"]) + len(MORE) + a2["generated"] - 1,
           f"source {a3['source']} reused {a3['reused']}")
+    # Repeating A's third prompt exactly replays its first ID and parks the
+    # deeper live state on the way; the copy time is the cost.
+    a3x = x.run(A + a1["out"] + MORE + a2["out"] + MORE, 16, True)
+    check("exact repeat", a3x["source"] == EXACT and a3x["out"] == a3["out"],
+          f"source {a3x['source']}, park {a3x['park_s']:.3f} s, {a3x['parked']} parked {a3x['parked_bytes'] / 2**20:.0f} MiB")
     x.close()
 
     # A third turn alone, for comparison.
@@ -95,6 +106,19 @@ def main() -> int:
     zb = z.run(B, 8, True)
     check("a 1 MiB budget parks nothing", zb["parked"] == 0, f"{zb['parked']} parked")
     z.close()
+
+    # One slot is enough to alternate two conversations: the one restored
+    # does not count against it.
+    v = Engine(cli, model, metallib, 65536, chunk, park=1, park_bytes=4 << 30)
+    pa, pb = A, B
+    for turn in range(3):
+        ra = v.run(pa, 16, True)
+        rb = v.run(pb, 16, True)
+        if turn:
+            check(f"one slot, turn {turn + 1}: both restored", ra["source"] == PARKED and rb["source"] == PARKED,
+                  f"sources {ra['source']}, {rb['source']}")
+        pa, pb = pa + ra["out"] + MORE, pb + rb["out"] + MORE
+    v.close()
 
     # One slot keeps the newest parked conversation.
     w = Engine(cli, model, metallib, 65536, chunk, park=1, park_bytes=4 << 30)

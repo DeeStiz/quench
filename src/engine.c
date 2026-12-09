@@ -363,8 +363,10 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
       c->unit = shapes[j].unit;
       uint64_t rows = (capacity + c->per - 1) / c->per;
       c->stride = rows * c->unit;
-      // The buffer must hold every head at that stride.
-      if (stage_length(handle) < c->heads * c->stride)
+      // The buffer must hold every head at that stride; with two heads its
+      // length fixes the stride.
+      uint64_t length = stage_length(handle);
+      if (c->heads > 1 ? length != c->heads * c->stride : length < c->stride)
         return -1;
     }
   }
@@ -672,11 +674,13 @@ static void drop_parked(parked *p) {
   memset(p, 0, sizeof *p);
 }
 
-static uint64_t parked_total(const qd_engine *e, uint32_t *count) {
+// Bytes and count of the parked conversations other than skip.
+static uint64_t parked_total(const qd_engine *e, const parked *skip,
+                             uint32_t *count) {
   uint64_t bytes = 0;
   *count = 0;
   for (uint32_t i = 0; i < MAX_PARKED; ++i)
-    if (e->parks[i].valid)
+    if (e->parks[i].valid && &e->parks[i] != skip)
       bytes += e->parks[i].bytes, ++*count;
   return bytes;
 }
@@ -719,7 +723,8 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
       drop_parked(q);
   }
   uint32_t limit = o->park_count < MAX_PARKED ? o->park_count : MAX_PARKED, count;
-  while (parked_total(e, &count) + bytes > o->park_bytes || count >= limit) {
+  // keep is restored and freed right after, so it does not count.
+  while (parked_total(e, keep, &count) + bytes > o->park_bytes || count >= limit) {
     parked *oldest = NULL;
     for (uint32_t i = 0; i < MAX_PARKED; ++i)
       if (&e->parks[i] != keep && e->parks[i].valid &&
@@ -840,6 +845,20 @@ select:
         best = p;
     }
     point here = resident(e);
+    // How much of the prompt the resident or a parked conversation shares,
+    // for the log: a long share with no reuse means a rewritten history.
+    uint32_t share = 0;
+    while (share < here.len && share < count && here.ids[share] == ids[share])
+      ++share;
+    for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+      parked *p = &e->parks[i];
+      uint32_t k = 0;
+      while (p->valid && k < p->len && k < count && p->ids[k] == ids[k])
+        ++k;
+      if (k > share)
+        share = k;
+    }
+    r->shared = share;
     e->failed = 1;
     if (here.len > start && park(e, &here, best))
       return fail(e->error, sizeof e->error, "cannot park the conversation");
@@ -965,7 +984,7 @@ select:
     e->live_len = 0;
   }
   free(out);
-  r->parked_bytes = parked_total(e, &r->parked);
+  r->parked_bytes = parked_total(e, NULL, &r->parked);
   e->failed = 0;
   return 0;
 }

@@ -40,6 +40,8 @@ reuse-test: build/stream_cli build/stages.metallib
 park-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 256
+	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 5
+	$(PYTHON) tests/park_replay_test.py $(MODEL) build/stream_cli build/stages.metallib
 
 # Graph scratch over a long served conversation (GPU).
 .PHONY: scratch-test

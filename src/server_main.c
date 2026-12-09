@@ -2,7 +2,7 @@
 //
 // quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
 //   [--api-key KEY | --api-key-file PATH] [--capacity N (65,536)]
-//   [--no-reuse] [--park N (4)] [--park-gib GIB (8)] [--metallib PATH]
+//   [--no-reuse] [--park N (8)] [--park-gib GIB (8)] [--metallib PATH]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models, GET /health.
 // One request runs at a time; others wait for the connection to be accepted.
@@ -591,11 +591,12 @@ static void chat(server *s, connection *c, request *r) {
                                           "parked"};
     double tps = result.decode_wall_s > 0 ? completion / result.decode_wall_s : 0;
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
-        "%s%s, %.2f s; %u parked (%.1f GiB, %.2f s)",
+        "%s%s, %.2f s; %u parked (%.1f GiB, %.2f s), shares %u",
         count, result.reused, sources[result.reuse_source % 5],
         result.first_id_s, completion, tps, finish,
         c->broken ? " (client left)" : "", wall, result.parked,
-        (double)result.parked_bytes / (1ull << 30), result.park_s);
+        (double)result.parked_bytes / (1ull << 30), result.park_s,
+        result.shared);
   }
   qc_parser_free(x.parser);
   qc_buf_free(&x.reasoning);
@@ -674,7 +675,7 @@ static int usage_exit(const char *message) {
 int main(int argc, char **argv) {
   if (argc < 2)
     return usage_exit("missing model directory");
-  config cfg = {.model = argv[1], .capacity = 65536, .reuse = 1, .park = 4,
+  config cfg = {.model = argv[1], .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8};
   const char *host = "127.0.0.1";
   int port = 8090;

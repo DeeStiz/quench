@@ -71,6 +71,8 @@ typedef struct {
   uint32_t parked;
   uint64_t parked_bytes;
   double park_s;
+  uint32_t shared; // prompt IDs shared with the resident or a parked
+                   // conversation (with parking), reusable or not
 } qd_engine_result;
 
 enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
