@@ -1,6 +1,6 @@
 """Judge a run's accuracy against pinned oMLX by the noise BF16 itself produces.
 
-Usage: python tools/check_accuracy.py REFERENCE CANDIDATE [--floor OTHER] [--slack 2]
+Usage: python tools/check_accuracy.py REFERENCE CANDIDATE [--floor OTHER...] [--slack 2]
 
 Each argument is a boundaries directory with its report: tools/forward_reference.py
 writes reference.json inside it; save the tools/native_generate.py report as
@@ -21,12 +21,15 @@ position whose history the runs share:
   the largest logit difference, and whether the greedy token agrees;
 - one-row decode steps: each layer boundary's relative L2 error.
 
-With --floor, OTHER is a second pinned oMLX run of the same request with another
-chunk size. MLX picks different kernels for different row counts, so REFERENCE
-against OTHER measures the rounding noise of an accurate BF16 engine. The
-candidate passes when its KL, logit and layer errors stay within SLACK times that
-noise and every greedy disagreement falls where the reference's top two logits
-are closer than the noise's largest logit difference. Without --floor it reports
+With --floor, each OTHER is another pinned oMLX run of the same request with a
+different chunk size. MLX picks different kernels for different row counts, so
+REFERENCE against OTHER measures the rounding noise of an accurate BF16 engine.
+The noise is the largest of each measure over the OTHER runs: a near-tie that
+rounding pushes over moves KL by far more than any other position, and one run
+may miss it where another does not. Give several (three or more). The candidate
+passes when its KL, logit and layer errors stay within SLACK times that noise
+and every greedy disagreement falls where the reference's top two logits are
+closer than the noise's largest logit difference. Without --floor it reports
 the measures only.
 """
 import argparse
@@ -112,6 +115,14 @@ def compare(reference, candidate):
     )
 
 
+def noise_envelope(runs):
+    """Largest of each measure over the noise runs (None where no run has one)."""
+    def largest(key):
+        values = [run[key] for run in runs if run[key] is not None]
+        return max(values) if values else None
+    return {key: largest(key) for key in ("max_kl", "mean_kl", "max_logit_diff", "max_layer_error")}
+
+
 def judge(result, floor, slack):
     failures = []
     for key in ("max_kl", "max_logit_diff", "max_layer_error"):
@@ -128,16 +139,20 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("reference", type=Path)
     p.add_argument("candidate", type=Path)
-    p.add_argument("--floor", type=Path, help="second pinned oMLX run with another chunk size")
+    p.add_argument("--floor", type=Path, nargs="+", metavar="OTHER",
+                   help="pinned oMLX runs of the same request with other chunk sizes")
     p.add_argument("--slack", type=float, default=2.0)
     a = p.parse_args()
     result = compare(a.reference, a.candidate)
     if a.floor:
-        noise = compare(a.reference, a.floor)
-        if not noise["positions"]:
-            raise SystemExit("the noise run shares no position with the reference")
-        result["noise"] = {k: noise[k] for k in ("positions", "max_kl", "mean_kl", "max_logit_diff",
-                                                  "max_layer_error", "first_divergence")}
+        runs = [compare(a.reference, other) for other in a.floor]
+        if not all(run["positions"] for run in runs):
+            raise SystemExit("a noise run shares no position with the reference")
+        noise = noise_envelope(runs)
+        result["noise"] = dict(noise, runs=[{k: run[k] for k in ("positions", "max_kl", "mean_kl",
+                                                               "max_logit_diff", "max_layer_error",
+                                                               "first_divergence")} | {"run": str(other)}
+                                            for run, other in zip(runs, a.floor)])
         result["failures"] = judge(result, noise, a.slack)
         result["passed"] = not result["failures"]
     print(json.dumps(result, indent=2))
