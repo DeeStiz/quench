@@ -60,8 +60,9 @@ def main() -> int:
 
     # Alone, without parking.
     ref = {}
+    # References park too, so their prefills stop at the same save points.
     for name, P in (("A", A), ("B", B)):
-        y = Engine(cli, model, metallib, 65536, chunk)
+        y = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
         one = y.run(P, 48, True)
         two = y.run(P + one["out"] + MORE, 32, True)
         assert two["source"] == LIVE, two
@@ -93,7 +94,7 @@ def main() -> int:
     x.close()
 
     # A third turn alone, for comparison.
-    y = Engine(cli, model, metallib, 65536, chunk)
+    y = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
     y.run(A, 48, True)
     y.run(A + a1["out"] + MORE, 32, True)
     r3 = y.run(A + a1["out"] + MORE + a2["out"] + MORE, 16, True)
@@ -128,6 +129,31 @@ def main() -> int:
     wa = w.run(A + w1["out"] + MORE, 8, True)
     check("one slot: A was dropped", wa["source"] == NONE and wa["parked"] == 1, f"source {wa['source']}, {wa['parked']} parked")
     w.close()
+
+    # Save points: a prompt that shares only the first 9,000 IDs of a long
+    # conversation restarts from the 8,192-ID save point, held on the device
+    # or parked with the conversation.
+    L = chat("Summarise these notes.\n\n" + docs[:60000])
+    if len(L) > 12000:
+        T = text("\n\nCount from one to forty in words, separated by commas: one, two,")
+        X = L[:9000] + T
+        f = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
+        fx = f.run(X, 32, True)
+        f.close()
+        s = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
+        s.run(L, 8, True)
+        sx = s.run(X, 32, True)
+        check("device save point", sx["source"] == SNAPSHOT and sx["reused"] == 8192,
+              f"source {sx['source']} reused {sx['reused']} first_id {sx['first_id_s']:.2f} s")
+        same("device save point matches a fresh prompt", sx, fx)
+        s.run(L, 8, True)  # full prefill again (parks X's conversation)
+        s.run(B, 8, True)  # parks L with its save points
+        px = s.run(X, 32, True)
+        check("parked save point", px["source"] == PARKED and px["reused"] == 8192,
+              f"source {px['source']} reused {px['reused']} first_id {px['first_id_s']:.2f} s park {px['park_s']:.3f} s")
+        same("parked save point matches a fresh prompt", px, fx)
+        s.close()
+        print(f"     save point prompts: L {len(L)}, X {len(X)} IDs")
 
     print(f"{failures} failures")
     return 1 if failures else 0
