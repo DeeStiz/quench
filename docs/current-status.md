@@ -73,13 +73,16 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 | PLE reads | Rows depend on the token and the two-token history. Concurrent reads from mapped shards raised cold-prompt decode from 67.5 to 94.5 tok/s. A row LRU and prefetch gave no reliable win. |
 | Kernels | Exact hyper-connection fusions gained 0.3–2.7%. Expert-overlap, grouped-expert, vector-width and chained-draft variants gave no consistent win. Large projections run near 500 GB/s; small dependent steps hold decode near 360 GB/s. |
 | Prefill | Hyper-connection fusions and faster block selection brought 65,000 IDs to 13.7 s (0.41–0.45 s a chunk). 4,096-row chunks, 128-row expert runs and deeper prefetch were rejected. |
+| Long-context attention | Up to eight sparse rows now attend over the selected keys in 32 partitions, not MLX's masked plan. That plan visits every position and grows to 512 partitions past 32,768 keys. Block selection uses 1,024 threads a row and picks the same blocks. Measurements:<br>• A 45,000-key layer takes 89 µs, against 631.<br>• Plain decode GPU time per token at 45,000 tokens is 9.7 ms, against 11.6 (16,000 tokens: 9.3 against 10.1).<br>• MTP GPU time per verification is 10–24% lower.<br>The FP32 partial sums sit slightly closer to an FP64 reference than the masked plan's. `--masked-attention` restores the old plan. |
 | Sampling | With argmax drafts, decode at 36,000 tokens runs at 102 tok/s greedy, 87 at temperature 0.55 and 64 at 1.0 (acceptance 0.65 / 0.51 / 0.22). Hence the server's thinking default of 0.6. |
 | Serving | Exact scratch sizes grew without bound over a session (14 GiB by 36,000 positions); power-of-two rounding holds it at 1.1–1.3 GiB. Before parking, subagent and compaction requests displaced the main conversation and about half of a live session's requests prefilled from zero; with parking, 46 of 80 restored from RAM and 16 started from zero. |
 
 ## Next
 
 1. **Speculative sampling with draft distributions.** Drafts are the head's argmax, so under sampling a draft is accepted only when the sampled ID matches it. At 36,000 tokens acceptance falls from 0.65 greedy to 0.51 at temperature 0.55 and 0.22 at 1.0. Sampling drafts on the GPU (for example with Gumbel noise) and accepting with min(1, p/q) would recover much of that.
-2. **Long-context decode.** Agent sessions run at 25,000–50,000 tokens, where decode is about 80–100 tok/s against 190+ on short prompts. Faster sparse attention would help them most.
+2. **Long-context decode.** Agent sessions run at 25,000–50,000 tokens, where decode is about 90–110 tok/s against 190+ on short prompts.
+   - Index scoring and block selection still grow with context.
+   - The draft head's attention likely reads its whole cache; that is not yet measured.
 3. **Decode dependency chain.** Merge the router, selection and expert GLU, and the DeltaNet input chain.
 4. **Idle wake-up.** The first request after a pause pays 0.2–0.5 s extra prefill. Keeping residency and the GPU warm is untested.
 5. **64K prefill.** 0.41–0.45 s a chunk against about 0.39 for the oMLX server; the routed-expert kernels (about 34 TFLOP/s against 50 for dense projections) are the place to look.

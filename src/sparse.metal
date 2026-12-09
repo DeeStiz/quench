@@ -809,7 +809,8 @@ kernel void attention_picked_partition(device const B *q, device const B *k,
     peak = updated;
   }
   uint base = (head * parts + split) * 258;
-  for (uint j = 0; j < 8; ++j) partial[base + column + j] = float(B(numerator[j]));
+  // Unlike MLX's masked plan, the partial numerators stay in FP32.
+  for (uint j = 0; j < 8; ++j) partial[base + column + j] = numerator[j];
   if (!lane) {
     partial[base + 256] = peak;
     partial[base + 257] = sum;
