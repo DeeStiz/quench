@@ -100,6 +100,22 @@ Three alternating fresh-process rounds against main `765581f`, 64 tokens, tokens
 
 MTP verification of two or more rows already used the masked plan, so MTP gains less: only its one-row steps change.
 
+### MTP host time
+
+With batched verification each block has two submissions: the draft head (the previous block's rollback and fold, then the drafts) and the verification. The GPU waits on the host twice per block: after the head, while the host reads the drafts, gathers their PLE rows and commits the encoded verification; after the verification, while it reads the result and builds, encodes and commits the next head. The decoder's phase counters, summed over a 64-token depth-2 run at p120 (22 blocks, 44 submissions, 14 ms of wall time beyond GPU time): Metal encoding 5.4 ms (the verification's overlaps the head), commit-to-start 4.2 ms, end-to-wake 3.8 ms, PLE row reads 4.3 ms.
+
+The PLE read was 144 `pread` calls per depth-2 block (16 heads × 3 pieces of 64, 8 and 8 bytes per row), each a system call. The gather now copies the pieces from a read-only map of each shard file, made on first use and found by device and inode, so a reused descriptor number never reads a stale map; it falls back to `pread` when a file cannot be mapped. The copies stay concurrent so cold rows still fault in parallel. PLE wait fell from 4.3 to 0.9–1.5 ms per run at p120 and from 5.3 to 1.7 ms at doc4100; the footprint is unchanged (mapped file pages are clean and not counted).
+
+Three alternating fresh-process rounds against main `5f4e4ab`, 64 tokens, depth 2 (wall time beyond GPU time in parentheses):
+
+| Prompt | Main | Mapped gather |
+| --- | ---: | ---: |
+| p120 | 207.6 (13.0 ms) | 208.8 (11.0 ms) |
+| code3000 | 164.2 (21.2 ms) | 167.3 (17.4 ms) |
+| doc4100 | 130.5 (23.8 ms) | 131.7 (18.9 ms) |
+
+Plain decode did not change: its PLE read already overlaps the encoding of the step. What remains of MTP host time is mostly the two submissions' commit-to-start and wake latency, about 0.36 ms per block, and the head's encoding; removing a submission would need the verification to read the drafts and their PLE rows on the GPU.
+
 ## Reproduce
 
 See [Checking a completion](fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:
