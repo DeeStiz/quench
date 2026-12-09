@@ -1117,11 +1117,13 @@ static void append_rows(qd_model *m, const attention *a, uint32_t k,
   }
 }
 
-// masked_attention_partitions in tools/native_stages.py: MLX's masked vector
-// plan for 2-4 rows on Max-class GPUs once the index is sparse, or 0.
+// masked_attention_partitions in tests/reference/native_stages.py: MLX's
+// masked vector plan for 1-4 rows on Max-class GPUs once the index is sparse,
+// or 0. One row took eight splits until 2026-12; the masked plan cut sparse
+// decode by about 0.5-0.8 ms per token.
 static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
                                   uint32_t total) {
-  if (total / 4 <= 512 || rows < 2 || rows > 4 || !m->max_class)
+  if (total / 4 <= 512 || rows < 1 || rows > 4 || !m->max_class)
     return 0;
   return total <= 8192 ? 128 : total <= 32768 ? 256 : total <= 65536 ? 512 : 1024;
 }

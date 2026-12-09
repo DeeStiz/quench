@@ -81,6 +81,33 @@ def case_rows(kernel, n, k, per):
     return build
 
 
+def case_sparse(kernel, total, splits=8):  # attention_partial: 8 splits
+    """One decode row's sparse attention step at TOTAL keys (one attention layer per set)."""
+    def build(dev, layers):
+        start, width = total - 1, (total // 4 + 31) // 32 * 32
+        sets, size = [], 0
+        for _ in range(layers):
+            if kernel == "index_scores_reduced_32x128":
+                q, bank, out = bf16(dev, 32 * 128, 1.0), bf16(dev, width * 128, 1.0), dev.alloc(width * 4)
+                sets.append((kernel, [q, bank, out], (32, width, 1), ((width + 127) // 128, 1, 1), 128))
+                size = width * 128 * 2
+            elif kernel == "select_blocks":
+                scores = dev.upload(np.abs(rng.standard_normal(width)).astype(np.float32))
+                sets.append((kernel, [scores, dev.alloc(512 * 4)], (start, width), (1, 1, 1), 256))
+                size = width * 4
+            elif kernel == "attention_partial":
+                q, kv = bf16(dev, 16 * 256, 1.0), [bf16(dev, 2 * total * 256, 1.0) for _ in range(2)]
+                picks = dev.upload(np.sort(rng.choice(total // 4, 512, replace=False)).astype(np.uint32))
+                sets.append((kernel, [q, *kv, picks, dev.alloc(16 * splits * 258 * 4)],
+                             (start, 1, 0), (16, 1, splits), 32))
+                size = 2 * 2 * min(total, 2052) * 256 * 2
+            else:  # attention_gate
+                partial = dev.upload(rng.standard_normal(16 * splits * 258).astype(np.float32))
+                sets.append((kernel, [partial, bf16(dev, 16 * 512, 1.0), dev.alloc(4096 * 2)], (1, splits),
+                             (4096 // 128, 1, 1), 128))
+                size = 16 * 8 * 258 * 4
+        return sets, size
+    return build
 CASES = {
     "moe_one_glu": case_moe_glu,
     "moe_one_down": case_moe_down,
@@ -91,6 +118,9 @@ for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048),
         CASES[f"rows_q8_r{per} {label} {k}x{n}"] = case_rows(f"affine_vector_rows_q8_r{per}", n, k, per)
 
 
+for total in (2100, 8300):
+    for kernel in ("index_scores_reduced_32x128", "select_blocks", "attention_partial", "attention_gate"):
+        CASES[f"{kernel} {total}"] = case_sparse(kernel, total)
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--case", nargs="+", choices=CASES, default=list(CASES))

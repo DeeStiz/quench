@@ -231,7 +231,7 @@ From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` use
 
 - The index projection reads all 640 columns of `indexer.index_qk_proj` (the dense graphs read the `[512:640]` index keys only), and `attention_append` takes the index keys at stride 640. The draft head's fold still reads only the index keys.
 - `normalize_rope` with `indexer.q_layernorm` makes four 128-wide index queries per row, `index_scores_reduced_32x128` scores them against the normalized block bank, and `select_blocks` picks up to 512 blocks per row.
-- For 2 to 4 rows on a GPU whose architecture name ends in "s" (Max class, as MLX's `device_info` reports), `attention_mask_blocks` turns the picks into a mask for `attention_masked_partition` and `attention_masked_gate`, with 128 partitions up to 8,192 keys, 256 to 32,768, 512 to 65,536. Otherwise `attention_partial` over 8 splits and the flat `attention_gate` attend over the picks.
+- For 1 to 4 rows on a GPU whose architecture name ends in "s" (Max class, as MLX's `device_info` reports), `attention_mask_blocks` turns the picks into a mask for `attention_masked_partition` and `attention_masked_gate`, with 128 partitions up to 8,192 keys, 256 to 32,768, 512 to 65,536. Otherwise `attention_partial` over 8 splits and the flat `attention_gate` attend over the picks. One row took the 8-split path until the [sparse decode change](baseline.md#sparse-attention-decode).
 
 The bank width, the mask width and their buffers grow every 128 keys, so each step to a new width is a new variant. `QD_POSITION_LIMIT` is 65,536, the Python runner's attention cache limit.
 
