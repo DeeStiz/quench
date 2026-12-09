@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from native_stages import VERIFY_ROWS, multi_row_kernel
+from native_stages import VERIFY_ROWS, multi_row_kernel, three_rows_kernel
 
 
 PREFIX = "language_model.model.layers.1.ple."
@@ -202,7 +202,10 @@ class NativePLE:
     def _project(self, name, source, rows, columns):
         dest = self.d.alloc(rows * columns * 2)
         handles = [source, *(self.params[name + suffix] for suffix in (".weight", ".scales", ".biases")), dest]
-        if rows >= 3 and getattr(self.d, "verify_rows", False):
+        if rows >= 3 and getattr(self.d, "verify_rows", False) and three_rows_kernel(rows, columns, 8):
+            self.d.op(three_rows_kernel(rows, columns, 8), handles,
+                      [2048, columns, 8, 64], (columns // 4, 1, 1), 64)
+        elif rows >= 3 and getattr(self.d, "verify_rows", False):
             self.d.op(multi_row_kernel(rows), handles,
                       [2048, columns, 8, 64], (columns, 1, 1))
         elif rows == 1 or getattr(self.d, "verify_rows", False):
