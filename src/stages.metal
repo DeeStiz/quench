@@ -752,6 +752,104 @@ kernel void hc_window_linear8(device const B *x, device const uchar *codes,
 // group terms in sequence. Here 1,024 threads compute all 2,048 terms at once,
 // then the original 128 lanes add their 16 terms in the original order and
 // reduce exactly as before. One threadgroup of 1,024 threads per output.
+// Decode fusions of the one-row hyper-connection chain. Each repeats its
+// unfused kernels' arithmetic exactly (same lane ownership, summation order
+// and rounding points) and saves one dependent dispatch per sublayer. The
+// hc_short.metal parts use its fast fp32 functions, spelled fast:: here.
+
+// residual_write then hc_window_norm: merge the branch into the residual
+// stream, store it, and normalize the stream. One threadgroup per row stream.
+kernel void hc_window_merge_norm(device const B *x, device const B *branch,
+                                 device const B *gate, device const B *weight,
+                                 device B *merged, device B *out,
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float partial[8];
+  uint base = group * 2048 + tid, row = group / 4, stream = group % 4;
+  float values[8], scales[8], sum = 0;
+  for (uint j = 0; j < 8; ++j) {
+    uint i = base + j * 256;
+    B value = B(float(x[i]) + rounded_bf(float(branch[row * 2048 + i % 2048]) *
+                                         float(gate[row * 4 + stream])));
+    merged[i] = value;
+    values[j] = value;
+    scales[j] = 1.f + float(weight[i % 8192]);
+    sum += values[j] * values[j];
+  }
+  sum = simd_sum(sum);
+  if (lane == 0) partial[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  sum = 0;
+  for (uint j = 0; j < 8; ++j) sum += partial[j];
+  float inv = fast::rsqrt(sum / 2048.f + 1e-6f);
+  for (uint j = 0; j < 8; ++j) out[base + j * 256] = B(values[j] * inv * scales[j]);
+}
+
+// hc_window_down8_grouped then hc_window_low: the activation applied to the
+// projected value before its single rounding to BF16.
+kernel void hc_window_down8_low(device const B *x, device const uchar *codes,
+                                device const FileBF16 *scales, device const FileBF16 *biases,
+                                device B *out, PARAM, GROUP, LANE,
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint n = p[1], group = p[2], col = g.x * 4 + sg / 4, part = sg % 4;
+  uint begin = part * 2048;
+  float sum = 0;
+  for (uint j = begin + lane * 8; j < begin + 2048; j += 256) {
+    float dot = 0, total = 0;
+    uint base = col * 8192 + j;
+    for (uint t = 0; t < 8; ++t) {
+      float v = x[g.y * 8192 + j + t];
+      dot = fma(v, float(codes[base + t]), dot);
+      total += v;
+    }
+    sum += fma(float(scales[base / group]), dot, float(biases[base / group]) * total);
+  }
+  threadgroup float partial[16];
+  sum = simd_sum(sum);
+  if (!lane) partial[sg] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!part && !lane && col < n) {
+    float z = (((partial[sg] + partial[sg + 1]) + partial[sg + 2]) + partial[sg + 3]) * .25f;
+    out[g.y * n + col] = B(z / (1.f + fast::exp(-z)));
+  }
+}
+
+// hc_window_up8 then hc_window_mix: one threadgroup per output column, one
+// SIMD group per stream. Each projects its stream's mix value as hc_window_up8
+// does, gates the normalized stream, and the four add as hc_window_mix's
+// shuffles do.
+kernel void hc_window_up8_mix(device const B *x, device const uchar *codes,
+                              device const FileBF16 *scales, device const FileBF16 *biases,
+                              device const B *normed, device B *out, PARAM, GROUP, LANE,
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint group = p[2], row = g.y, stream = sg, col = g.x;
+  uint j = stream * 2048 + col;
+  float sum = 0;
+  for (uint i = lane * 8; i < 256; i += 256) {
+    float dot = 0, total = 0;
+    uint base = j * 256 + i;
+    for (uint t = 0; t < 8; ++t) {
+      float v = x[row * 256 + i + t];
+      dot = fma(v, float(codes[base + t]), dot);
+      total += v;
+    }
+    sum += fma(float(scales[base / group]), dot, float(biases[base / group]) * total);
+  }
+  float combined = 0;
+  for (ushort i = 0; i < 32; ++i)
+    combined += simd_shuffle(sum, i);
+  threadgroup float terms[4];
+  if (!lane) {
+    float gate = 1.f / (1.f + fast::exp(-combined));
+    terms[stream] = gate * float(normed[row * 8192 + j]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    out[row * 2048 + col] = B(((terms[0] + terms[1]) + (terms[2] + terms[3])) * .25f);
+}
+
 kernel void hc_window_inject8_wide(device const B *x, device const uchar *codes,
                                    device const FileBF16 *scales, device const FileBF16 *biases,
                                    device float *out, PARAM, GROUP, LANE,

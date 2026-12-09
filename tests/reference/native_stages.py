@@ -713,34 +713,58 @@ class Stage:
             return storage[:, :, :shape[2], :]
         return self.d.view(handle, shape, dtype)
 
+    def window_affine(self, name, k, n):
+        """An 8-bit [n, k] hyper-connection projection's buffers and group size, or None."""
+        raw = self.weight_tensor(name + ".weight")
+        if raw.dtype.itemsize != 4 or raw.shape[-2] != n or raw.shape[-1] * 32 != k * 8:
+            return None
+        scales, biases = self.weight_tensor(name + ".scales"), self.weight_tensor(name + ".biases")
+        d = self.d
+        return (d.upload(raw), d.upload(scales), d.upload(biases)), k // scales.shape[-1]
+
     def hyper(self):
         r, d, x = self.rows, self.d, self.x
+        window = r <= 8
         write = self.incoming_write
         if write is None and "write.0" in self.fields:
             write = tuple(d.upload(self.fields[f"write.{j}"]) for j in range(2))
         if write is not None:
             x = self.output_buffer("output.1", self.padded * 8192 * 2)
-            d.flat(
-                "residual_write",
-                [self.x, *write, x],
-                r * 8192,
-                r,
-            )
         norm = d.alloc(self.padded * 8192 * 2)
-        d.op(
-            "hc_window_norm" if r <= 8 else "hc_norm", [x, self.weight("hc_norm.weight"), norm],
-            [], (r * 4, 1, 1), 256
-        )
-        low = self.linear(norm, "input_mix_weight_down", 8192)
-        window = r <= 8
-        active = d.alloc(self.padded * 256 * 2) if window else low
-        d.flat("hc_window_low" if window else "hc_low", [low, active], r * 256, r * 256)
-        mix = self.linear(active, "input_mix_weight_up", 256)
-        mixed = self.output_buffer("output.0", self.padded * 2048 * 2)
-        if window:
-            d.op("hc_window_mix", [mix, norm, mixed], [], (r * 8192 // 128, 1, 1), 128)
+        if write is not None:
+            if window:
+                # residual_write and hc_window_norm in one dispatch (src/stages.metal).
+                d.op("hc_window_merge_norm", [self.x, *write, self.weight("hc_norm.weight"), x, norm],
+                     [], (r * 4, 1, 1), 256)
+            else:
+                d.flat("residual_write", [self.x, *write, x], r * 8192, r)
+        if write is None or not window:
+            d.op(
+                "hc_window_norm" if window else "hc_norm", [x, self.weight("hc_norm.weight"), norm],
+                [], (r * 4, 1, 1), 256
+            )
+        down = self.window_affine("input_mix_weight_down", 8192, 256) if window else None
+        if down:
+            # The down projection and hc_window_low in one dispatch.
+            active = d.alloc(self.padded * 256 * 2)
+            d.op("hc_window_down8_low", [norm, *down[0], active], [8192, 256, down[1]],
+                 (256 // 4, r, 1), 512)
         else:
-            d.flat("hc_combine", [mix, norm, mixed], r * 2048, r)
+            low = self.linear(norm, "input_mix_weight_down", 8192)
+            active = d.alloc(self.padded * 256 * 2) if window else low
+            d.flat("hc_window_low" if window else "hc_low", [low, active], r * 256, r * 256)
+        mixed = self.output_buffer("output.0", self.padded * 2048 * 2)
+        up = self.window_affine("input_mix_weight_up", 256, 8192) if window else None
+        if up:
+            # The up projection and hc_window_mix in one dispatch.
+            d.op("hc_window_up8_mix", [active, *up[0], norm, mixed], [256, 8192, up[1]],
+                 (2048, r, 1), 128)
+        else:
+            mix = self.linear(active, "input_mix_weight_up", 256)
+            if window:
+                d.op("hc_window_mix", [mix, norm, mixed], [], (r * 8192 // 128, 1, 1), 128)
+            else:
+                d.flat("hc_combine", [mix, norm, mixed], r * 2048, r)
         self.output("output.0", mixed, (1, r, 2048))
         self.output("output.1", x, (1, r, 8192))
         if self.name == "hyper_connection_mixer":
