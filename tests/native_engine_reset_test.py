@@ -25,6 +25,8 @@ CONFIGS = (
     "--chunk 5 --tokens 24 --mtp 3",
     # Chunks above 8 rows: the large-chunk graph and head priming in 8-row parts.
     "--chunk 64 --tokens 24 --mtp 2 --experimental-batch-verify",
+    # Drafts copied from repeated context, in shapes the prewarm covers.
+    "--chunk 64 --tokens 48 --mtp 1 --experimental-batch-verify --copy-drafts 4",
 )
 
 u32 = ct.c_uint32
@@ -33,14 +35,15 @@ u32 = ct.c_uint32
 class Options(ct.Structure):
     _fields_ = [("capacity", u32), ("depth", u32), ("vocab_limit", u32), ("chunk", u32),
                 ("batch_verify", ct.c_int), ("reserve_last", ct.c_int), ("prewarm", ct.c_int),
-                ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64)]
+                ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64),
+                ("copy_gram", u32)]
 
 
 class Result(ct.Structure):
     _fields_ = [("bind_s", ct.c_double), ("prewarm_s", ct.c_double), ("reset_s", ct.c_double),
                 ("first_id_s", ct.c_double), ("decode_wall_s", ct.c_double), ("decode_gpu_s", ct.c_double),
                 ("chunks", u32), ("prewarm_variants", u32), ("variants", u32), ("overlapped", u32),
-                ("evictions", u32), ("mtp", u32 * 4), ("scratch_bytes", ct.c_uint64),
+                ("evictions", u32), ("mtp", u32 * 4), ("copy", u32 * 3), ("scratch_bytes", ct.c_uint64),
                 ("chunk_seconds", ct.POINTER(ct.c_double))]
 
 
@@ -52,7 +55,7 @@ def options(flags, capacity, variant_limit=0):
     return Options(capacity=capacity, depth=value("--mtp"), vocab_limit=value("--experimental-draft-vocab"),
                    chunk=value("--chunk", 4), batch_verify="--experimental-batch-verify" in words,
                    reserve_last="--omlx-prefill-schedule" in words, prewarm=1, overlap=1,
-                   variant_limit=variant_limit)
+                   variant_limit=variant_limit, copy_gram=value("--copy-drafts"))
 
 
 def fresh(a, flags, ids):

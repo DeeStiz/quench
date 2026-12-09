@@ -40,6 +40,8 @@ typedef struct {
   uint64_t scratch_limit; // graph scratch bytes allowed; 0 for
                           // QD_ENGINE_SCRATCH_LIMIT. A graph that would pass
                           // it fails to build before anything is submitted.
+  uint32_t copy_gram;     // draft from repeated context once this many IDs
+                          // repeat (with depth and batch_verify); 0 for off
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -48,6 +50,7 @@ typedef struct {
   double bind_s, prewarm_s, reset_s, first_id_s, decode_wall_s, decode_gpu_s;
   uint32_t chunks, prewarm_variants, variants, overlapped, evictions;
   uint32_t mtp[4]; // proposed, accepted, target calls, verification blocks
+  uint32_t copy[3]; // copy blocks, copied drafts, accepted copied drafts
   uint64_t scratch_bytes;      // graph scratch created so far
   const double *chunk_seconds; // each prefill chunk's wall time (chunks);
                                // valid until the next request

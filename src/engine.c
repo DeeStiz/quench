@@ -314,6 +314,10 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (o->depth && qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
     return decoder_error(e, "MTP");
   qd_decoder_overlap(e->decoder, o->overlap);
+  if (o->copy_gram && (!o->depth || !o->batch_verify))
+    return fail(error, size, "copy drafts require MTP with batched verification");
+  if (o->copy_gram && qd_decoder_copy(e->decoder, o->copy_gram, NULL, 0, o->capacity + 1))
+    return decoder_error(e, "copy drafts");
   if (o->variant_limit &&
       qd_decoder_variant_limit(e->decoder, o->variant_limit))
     return decoder_error(e, "variant limit");
@@ -409,11 +413,13 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
     int status = !drafts ||
                  qd_decoder_mtp(d, o->depth, limit, qd_decoder_head_offset(d),
                                 o->batch_verify) ||
+                 qd_decoder_copy(d, o->copy_gram, ids, count, count + tokens) ||
                  qd_decoder_speculate(d, out[0], hidden, tokens, out, drafts, stats);
     free(drafts);
     if (status)
       return decoder_error(e, "speculate");
     memcpy(r->mtp, stats, sizeof r->mtp);
+    qd_decoder_copy_stats(d, r->copy);
   } else if (tokens > 1) {
     double *steps = malloc((tokens - 1) * sizeof *steps);
     int status = !steps || qd_decoder_run(d, out[0], tokens - 1, out + 1, steps);

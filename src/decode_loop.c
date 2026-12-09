@@ -52,7 +52,22 @@ enum {
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
   MAX_SHARDS = 256,
   VOCAB = 248320,
+  COPY_TABLE = 1 << 16, // copy-draft n-gram slots (a power of two)
+  COPY_MISSES = 2,      // copy blocks rejected at once before a pause
+  COPY_PAUSE = 8,       // blocks without copying after COPY_MISSES
 };
+
+// Drafts copied from the context: the prompt and generated IDs so far, and
+// for each hashed n-gram the end of its latest occurrence that has a
+// continuation. When the last gram IDs occurred before, the IDs that followed
+// that occurrence are the drafts.
+typedef struct {
+  uint32_t gram; // 0 when off
+  uint32_t *ids, count, capacity;
+  int32_t *latest; // COPY_TABLE slots, -1 for empty
+  uint32_t misses, pause;
+  uint32_t blocks, proposed, accepted;
+} copier;
 
 typedef struct {
   uint64_t key; // structure hash
@@ -105,6 +120,8 @@ struct qd_decoder {
       draft_token[MAX_DEPTH];
   uint16_t ple_checkpoint[9 * 8192];
   uint16_t verified_hidden[MAX_DEPTH + 1][8192], draft_hidden_host[8192];
+  copier copy;
+  uint16_t copy_fold[MAX_DEPTH + 1][8192]; // a copy block's head fold rows
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
@@ -159,6 +176,8 @@ void qd_decoder_free(qd_decoder *d) {
   free(d->piece_offsets);
   free(d->piece_targets);
   free(d->piece_sizes);
+  free(d->copy.ids);
+  free(d->copy.latest);
   if (d->group)
     dispatch_release(d->group);
   free(d);
@@ -826,8 +845,11 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     return 0;
   qd_block b = {0};
   b.vocab_limit = vocab_limit;
+  // Copied drafts verify up to MAX_DEPTH + 1 rows and fold the pending row too.
+  uint32_t kept = d->copy.gram && batch ? MAX_DEPTH : depth;
+  uint32_t folds = d->copy.gram && batch ? MAX_DEPTH + 1 : depth;
   for (uint32_t bank = 0; batch && bank < 2; ++bank)
-    for (uint32_t keep = 1; keep <= depth; ++keep) {
+    for (uint32_t keep = 1; keep <= kept; ++keep) {
       b.restore_count = keep, b.restore_bank = bank;
       if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
           warm(d, starts, segments, count))
@@ -835,7 +857,7 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     }
   b.restore_count = 0;
   for (uint32_t p = 0; p < 4; ++p)
-    for (uint32_t rows = 1; rows <= depth; ++rows) {
+    for (uint32_t rows = 1; rows <= folds; ++rows) {
       b.fold_rows = rows, b.fold_offset = positions[p];
       if (!qd_build_block(m, &b, d->ops, MAX_OPS, &count, starts, &segments) &&
           warm(d, starts, segments, count))
@@ -1074,6 +1096,75 @@ static int owe_restore(qd_decoder *d, owed *o, uint32_t start,
   return 0;
 }
 
+static uint32_t copy_slot(const copier *c, uint32_t end) {
+  uint64_t h = 1469598103934665603ull;
+  for (uint32_t i = end + 1 - c->gram; i <= end; ++i)
+    h = (h ^ c->ids[i]) * 1099511628211ull;
+  return (uint32_t)(h ^ h >> 32) & (COPY_TABLE - 1);
+}
+
+// Append an ID; the gram ending just before it now has a continuation.
+static void copy_add(copier *c, uint32_t id) {
+  if (c->count == c->capacity)
+    return; // full: stop indexing, proposals stay valid
+  c->ids[c->count++] = id;
+  if (c->count > c->gram) {
+    uint32_t end = c->count - 2;
+    c->latest[copy_slot(c, end)] = (int32_t)end;
+  }
+}
+
+// Up to limit IDs that followed the latest earlier occurrence of the last
+// gram IDs, or 0.
+static uint32_t copy_propose(const copier *c, uint32_t *out, uint32_t limit) {
+  if (c->count <= c->gram || !limit)
+    return 0;
+  uint32_t end = c->count - 1;
+  int32_t found = c->latest[copy_slot(c, end)];
+  if (found < 0 || (uint32_t)found + 1 < c->gram)
+    return 0;
+  uint32_t j = (uint32_t)found;
+  if (memcmp(c->ids + j + 1 - c->gram, c->ids + end + 1 - c->gram,
+             c->gram * sizeof *c->ids))
+    return 0; // a hash collision
+  uint32_t n = 0;
+  while (n < limit && j + 1 + n <= end)
+    out[n] = c->ids[j + 1 + n], ++n;
+  return n;
+}
+
+int qd_decoder_copy(qd_decoder *d, uint32_t gram, const uint32_t *ids,
+                    uint32_t count, uint32_t capacity) {
+  copier *c = &d->copy;
+  c->gram = 0;
+  c->count = c->misses = c->pause = 0;
+  c->blocks = c->proposed = c->accepted = 0;
+  if (!gram)
+    return 0;
+  if (gram > 64 || count > capacity)
+    return fail(d, "unsupported copy gram or history");
+  if (capacity > c->capacity) {
+    uint32_t *grown = realloc(c->ids, (size_t)capacity * sizeof *grown);
+    if (!grown)
+      return fail(d, "cannot allocate the copy history");
+    c->ids = grown;
+    c->capacity = capacity;
+  }
+  if (!c->latest && !(c->latest = malloc(COPY_TABLE * sizeof *c->latest)))
+    return fail(d, "cannot allocate the copy table");
+  memset(c->latest, 0xff, COPY_TABLE * sizeof *c->latest);
+  c->gram = gram;
+  for (uint32_t i = 0; i < count; ++i)
+    copy_add(c, ids[i]);
+  return 0;
+}
+
+void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats) {
+  stats[0] = d->copy.blocks;
+  stats[1] = d->copy.proposed;
+  stats[2] = d->copy.accepted;
+}
+
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
@@ -1085,18 +1176,37 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   owed o = {0};
   uint32_t n = 0, drafted = 0;
   uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
-  if (max_tokens)
+  copier *c = &d->copy;
+  if (max_tokens) {
     tokens[n++] = first;
+    if (c->gram)
+      copy_add(c, first);
+  }
   while (n < max_tokens) {
     uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_DEPTH], count;
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
+    // Drafts copied from the context replace the head's when the last IDs
+    // repeat; they are verified like the head's, in one batch.
+    uint32_t copied = 0;
+    if (c->gram && d->batch) {
+      if (c->pause) {
+        --c->pause;
+      } else {
+        uint32_t room = remaining - 1 < MAX_DEPTH ? remaining - 1 : MAX_DEPTH;
+        copied = copy_propose(c, guesses, room);
+        if (copied < 2 && copied < room)
+          copied = 0;
+      }
+    }
+    if (copied)
+      count = copied;
     // The previous block's rollback and fold, then this block's drafts. A
     // batched verification of count + 1 rows is encoded while they run.
     int head_pending, encoded = 0;
-    if (head_begin(d, &o, count, pending, hidden, d->batch && !d->no_overlap,
-                   &head_pending))
+    if (head_begin(d, &o, copied ? 0 : count, pending, hidden,
+                   d->batch && !d->no_overlap, &head_pending))
       return -1;
     if (head_pending) {
       int status = verify_encode(d, count + 1);
@@ -1108,9 +1218,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       encoded = !status;
       d->overlapped += encoded;
     }
-    if (head_end(d, &o, count, head_pending, guesses))
+    if (head_end(d, &o, copied ? 0 : count, head_pending, guesses))
       return -1;
-    if (drafts)
+    if (copied)
+      ; // only the head's drafts are reported
+    else if (drafts)
       for (uint32_t i = 0; i < count; ++i)
         drafts[drafted++] = guesses[i];
     else
@@ -1155,7 +1267,21 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     ++blocks;
     proposed += count;
     accepted += keep;
-    if (count) {
+    if (copied) {
+      // The head drafted nothing, so fold the pending pair and the kept rows.
+      ++c->blocks;
+      c->proposed += copied;
+      c->accepted += keep;
+      c->misses = keep ? 0 : c->misses + 1;
+      if (c->misses >= COPY_MISSES)
+        c->misses = 0, c->pause = COPY_PAUSE;
+      uint32_t fold_ids[MAX_DEPTH + 1] = {pending};
+      memcpy(fold_ids + 1, guesses, keep * sizeof *guesses);
+      memcpy(d->copy_fold[0], hidden, 8192 * 2);
+      memcpy(d->copy_fold[1], verified_hidden[0], (size_t)keep * 8192 * 2);
+      if (owe_fold(d, &o, keep + 1, d->copy_fold[0], fold_ids))
+        return -1;
+    } else if (count) {
       // The first draft append used the actual trunk residual; later ones
       // used the chained draft hidden and are folded again.
       d->head_offset = head_start + 1;
@@ -1167,6 +1293,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     for (uint32_t i = 0; i < keep; ++i)
       tokens[n++] = guesses[i];
     tokens[n++] = verified[rows - 1];
+    if (c->gram)
+      for (uint32_t i = n - rows; i < n; ++i)
+        copy_add(c, tokens[i]);
     memcpy(hidden, verified_hidden[rows - 1], 8192 * 2);
   }
   // Leave the trunk and head where speculative_greedy leaves them.

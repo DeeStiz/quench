@@ -206,6 +206,15 @@ int qd_decoder_variant_limit(qd_decoder *d, uint32_t limit);
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
+// Draft from the context in qd_decoder_speculate (batched verification
+// only): when the last gram (1-64) IDs occurred before, verify up to three of
+// the IDs that followed instead of the head's drafts. ids (count) is the
+// prompt; capacity bounds prompt plus output. gram 0 turns it off. Set it
+// before qd_decoder_prewarm to encode the copy blocks' shapes too.
+int qd_decoder_copy(qd_decoder *d, uint32_t gram, const uint32_t *ids,
+                    uint32_t count, uint32_t capacity);
+// Copy blocks, copied drafts and accepted copied drafts since qd_decoder_copy.
+void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats);
 
 // Checkpoint binding (src/checkpoint_bind.c), as ForwardDevice.bind_extents:
 // each nonempty tensor of a component becomes a slice of a read-only file
