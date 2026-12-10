@@ -71,6 +71,35 @@ kernel void projection_wide(device const B *x, device const B *w, device B *y, P
   op.run(lhs, rhs, dst);
 }
 
+kernel void affine_q8_vec(device const FileWord *codes,
+                          device const FileBF16 *scale,
+                          device const FileBF16 *bias, device B *y, PARAM,
+                          GLOBAL) {
+  if (i >= p[0])
+    return;
+  uint group = (i * 4) / p[1], v = codes[i];
+  float s = float(scale[group]), b = float(bias[group]);
+  *(device bfloat4 *)(y + i * 4) = bfloat4(
+      B(fma(float(v & 255), s, b)), B(fma(float((v >> 8) & 255), s, b)),
+      B(fma(float((v >> 16) & 255), s, b)), B(fma(float(v >> 24), s, b)));
+}
+
+kernel void projection_128x64(device const B *x, device const B *w, device B *y,
+                              PARAM, GROUP) {
+  using shape = dextents<int, 2>;
+  tensor<device B, shape, tensor_inline> a(const_cast<device B *>(x),
+                                           shape(p[0], p[2])),
+      b(const_cast<device B *>(w), shape(p[0], p[1]));
+  tensor<device B, shape, tensor_inline> c(y, shape(p[1], p[2]));
+  constexpr auto spec =
+      matmul2d_descriptor(128, 64, int(dynamic_extent), false, true);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto lhs = a.slice(0, g.y * 128);
+  auto rhs = b.slice(0, g.x * 64);
+  auto dst = c.slice(g.x * 64, g.y * 128);
+  op.run(lhs, rhs, dst);
+}
+
 // Skinny injection and shared-expert gates have fewer than 32 output channels.
 kernel void skinny(device const B *x, device const B *w, device B *y, PARAM,
                    GROUP, LANE) {

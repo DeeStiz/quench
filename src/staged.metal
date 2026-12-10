@@ -370,3 +370,152 @@ kernel void affine_staged_q4_glu(
   staged<4, 64, true>(x, gate, gate_scales, gate_biases, out, owner, runs, p,
                   weights, g, sg, lane, up, up_scales, up_biases);
 }
+
+// Single-pass 64-gate + 64-up fused SwiGLU: loads each 64x64 activation tile
+// of `packed` ONCE into registers and reuses it for both gate (buffer 0) and
+// up (buffer 1), cutting packed DRAM reads in half (67 -> 33.5 MiB/layer).
+// Bit-exact to affine_staged_q4_glu. Grid: (n / 64, bound, 1), width 128.
+kernel void affine_staged_q4_glu_dual(
+    device const B *x, device const FileWord *gate,
+    device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
+    device B *out, device const uint *owner, device const uint *runs,
+    device const FileWord *up, device const FileBF16 *up_scales,
+    device const FileBF16 *up_biases, constant uint *p [[buffer(15)]],
+    uint3 g [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint k = p[0], n = p[1], m = p[2], group = p[3];
+  uint col = g.x * 64, row = g.y * 64, limit, expert = 0;
+  if (p[4]) {
+    if (g.y >= runs[0])
+      return;
+    uint run = runs[1 + g.y];
+    uint tile_rows = p[4] == 2 ? 16 : 32;
+    uint first_tile = run & 0xffffffu;
+    row = first_tile * tile_rows;
+    limit = (run >> 24) * tile_rows;
+    expert = owner[first_tile];
+  } else {
+    limit = min(64u, m - row);
+  }
+  threadgroup B weights[2 * TILE];
+  uint index = sg * 32 + lane, channel = index >> 1, shift = (index & 1) * 32;
+  uint value = (expert * n + col + channel) * k + shift;
+  uint raw[4];
+  float scale, bias;
+#define FETCH_Q4(C, S, BI, first)                                              \
+  {                                                                            \
+    device const FileWord *word = (C) + (value + (first)) / 8;                 \
+    raw[0] = word[0]; raw[1] = word[1]; raw[2] = word[2]; raw[3] = word[3];    \
+    scale = (S)[(value + (first)) / group];                                    \
+    bias = (BI)[(value + (first)) / group];                                    \
+  }
+#define STORE_Q4(tile)                                                         \
+  {                                                                            \
+    B v[32];                                                                   \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint i = 0; i < 32; i++)                                              \
+      v[i] = B(fma(float((raw[i >> 3] >> ((i & 7) * 4)) & 15u), scale, bias)); \
+    threadgroup B *dst = weights + (tile) * TILE + channel * STRIDE + shift;   \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint i = 0; i < 32; i += 8)                                           \
+      *(threadgroup B8 *)(dst + i) = *(thread B8 *)(v + i);                    \
+  }
+#define MMA_TILE(tile_idx, acc_arr)                                            \
+  {                                                                            \
+    threadgroup const B *tile =                                                \
+        weights + (tile_idx) * TILE + at.y * STRIDE + at.x;                    \
+    _Pragma("clang loop unroll(full)")                                         \
+    for (uint s = 0; s < 4; s++) {                                             \
+      B8 a;                                                                    \
+      _Pragma("clang loop unroll(full)")                                       \
+      for (uint c = 0; c < 4; c++) {                                           \
+        a[c] = current[s][0][c];                                               \
+        a[4 + c] = current[s][1][c];                                           \
+      }                                                                        \
+      _Pragma("clang loop unroll(full)")                                       \
+      for (uint j = 0; j < 4; j += 2) {                                        \
+        threadgroup const B *w0 = tile + j * 16 * STRIDE + s * 16;             \
+        threadgroup const B *w1 = w0 + 16 * STRIDE;                            \
+        B8 b0, b1;                                                             \
+        _Pragma("clang loop unroll(full)")                                     \
+        for (uint h = 0; h < 2; h++) {                                         \
+          B4 u0 = *(threadgroup const B4 *)(w0 + h * 8 * STRIDE);              \
+          B4 u1 = *(threadgroup const B4 *)(w1 + h * 8 * STRIDE);              \
+          _Pragma("clang loop unroll(full)")                                   \
+          for (uint c = 0; c < 4; c++) {                                       \
+            b0[h * 4 + c] = u0[c];                                             \
+            b1[h * 4 + c] = u1[c];                                             \
+          }                                                                    \
+        }                                                                      \
+        multiply_accumulate((acc_arr)[j], (acc_arr)[j + 1], a, b0, b1);        \
+      }                                                                        \
+    }                                                                          \
+  }
+
+  uint2 at = fragment_coord(lane);
+  bool active = sg * 16 < limit;
+  uint input_row = active ? row + sg * 16 + at.y : 0;
+  device const B *x0 = x + ulong(input_row) * k + at.x;
+  device const B *x1 = x0 + 8 * ulong(k);
+  B4 current[4][2];
+  F8 acc_g[4], acc_u[4];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; j++) {
+    acc_g[j] = F8(0);
+    acc_u[j] = F8(0);
+  }
+
+  FETCH_Q4(gate, gate_scales, gate_biases, 0)
+  STORE_Q4(0)
+  if (active) {
+#pragma clang loop unroll(full)
+    for (uint s = 0; s < 4; s++) {
+      current[s][0] = *(device const B4 *)(x0 + s * 16);
+      current[s][1] = *(device const B4 *)(x1 + s * 16);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint first = 0; first < k; first += 64) {
+    bool more = first + 64 < k;
+    FETCH_Q4(up, up_scales, up_biases, first)
+    if (active)
+      MMA_TILE(0, acc_g)
+    STORE_Q4(1)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (more)
+      FETCH_Q4(gate, gate_scales, gate_biases, first + 64)
+    if (active)
+      MMA_TILE(1, acc_u)
+    if (more) {
+      STORE_Q4(0)
+      if (active) {
+#pragma clang loop unroll(full)
+        for (uint s = 0; s < 4; s++) {
+          current[s][0] = *(device const B4 *)(x0 + first + 64 + s * 16);
+          current[s][1] = *(device const B4 *)(x1 + first + 64 + s * 16);
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+#undef FETCH_Q4
+#undef STORE_Q4
+#undef MMA_TILE
+
+  if (!active)
+    return;
+  ulong base = ulong(row + sg * 16 + at.y) * n + col + at.x;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4; j++)
+#pragma clang loop unroll(full)
+    for (uint h = 0; h < 2; h++)
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4; c++) {
+        B a = B(acc_g[j][h * 4 + c]), u = B(acc_u[j][h * 4 + c]);
+        out[base + h * 8 * ulong(n) + j * 16 + c] =
+            B(a * gate_probability(a)) * u;
+      }
+}

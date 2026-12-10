@@ -200,6 +200,11 @@ static const qd_signature signatures[] = {
     // Step 5B decode micro-fusions.
     {"causal_conv_qk", 6, BIT(3) | BIT(4) | BIT(5), 0},
     {"attention_picked_gqa", 5, BIT(4), 0},
+    // Step 6 prefill MPP projections and single-x-pass Q4 GLU.
+    {"affine_q8_vec", 4, BIT(3), BIT(0) | BIT(1) | BIT(2)},
+    {"projection_128x64", 3, BIT(2), 0},
+    {"affine_staged_q4_glu_dual", 10, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

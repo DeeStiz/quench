@@ -946,6 +946,15 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
   uint64_t count = (uint64_t)padded * n;
   uint32_t y = alloc(m, count * 2);
   if (where == IN_DELTA_AB && rows >= 64 && a->bits == 8) {
+    if (m->fast_decode && n == 32) {
+      uint32_t words = n * k / 4;
+      uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
+      FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
+           P(words, a->group));
+      OP(m, "projection", B(x, unpacked, y, m->dummy, m->dummy),
+         P(k, n, padded, 0), 1, padded / 32, 1, 128);
+      return y;
+    }
     // MLX's split for the original 32-column gate projection.
     uint32_t span = a->group > 32 ? a->group : 32;
     uint32_t parts = 512 / (padded / 32);
@@ -958,6 +967,24 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
     OP(m, "delta_gate_partials", B(x, a->w, a->s, a->b, partial),
        P(k, n, padded, a->group, parts), n / 16, padded / 16, parts, 32);
     sum_parts(m, partial, y, (uint32_t)count, parts);
+    return y;
+  }
+  // For large dense Q8 projections (rows >= 256), dequantizing once via
+  // affine_q8_vec and running Apple MPP matmul2d (projection_128x64 /
+  // projection_wide) runs 15-26% faster than staged.metal and eliminates
+  // IN_MIX_DOWN K-partition sum_partitions.
+  if (m->fast_decode && a->bits == 8 && rows >= 256 && n % 64 == 0 &&
+      padded % 64 == 0) {
+    uint32_t words = n * k / 4;
+    uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
+    FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
+         P(words, a->group));
+    if (padded % 128 == 0 && n >= 2048)
+      OP(m, "projection_128x64", B(x, unpacked, y), P(k, n, padded), n / 64,
+         padded / 128, 1, 128);
+    else
+      OP(m, "projection_wide", B(x, unpacked, y), P(k, n, padded), n / 64,
+         padded / 64, 1, 128);
     return y;
   }
   if (n >= 32 && where != IN_ATTENTION) {
@@ -991,8 +1018,12 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
   // Dequantize the whole projection, then a BF16 product.
   uint32_t words = n * k / 32 * a->bits;
   uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
-  FLAT(m, "affine", B(a->w, a->s, a->b, unpacked), words,
-       P(words, a->bits, a->group));
+  if (m->fast_decode && a->bits == 8)
+    FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
+         P(words, a->group));
+  else
+    FLAT(m, "affine", B(a->w, a->s, a->b, unpacked), words,
+         P(words, a->bits, a->group));
   if (where == IN_ATTENTION && rows >= 32 && n % 64 == 0 && padded % 64 == 0)
     OP(m, "projection_wide", B(x, unpacked, y), P(k, n, padded), n / 64,
        padded / 64, 1, 128);
@@ -1180,9 +1211,9 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   } else {
     // Stage.delta_inputs: one dispatch for both Q8 projections of a 2,043-
     // or 2,048-row chunk.
-    if ((rows == 2043 || rows == 2048) && d->qkv.bits == 8 && d->z.bits == 8 &&
-        d->qkv.k == HIDDEN && d->z.k == HIDDEN && d->qkv.n == 8192 &&
-        d->z.n == 4096 && d->qkv.group == d->z.group) {
+    if (!m->fast_decode && (rows == 2043 || rows == 2048) && d->qkv.bits == 8 &&
+        d->z.bits == 8 && d->qkv.k == HIDDEN && d->z.k == HIDDEN &&
+        d->qkv.n == 8192 && d->z.n == 4096 && d->qkv.group == d->z.group) {
       qkv = alloc(m, (uint64_t)padded * 8192 * 2);
       z = alloc(m, (uint64_t)padded * 4096 * 2);
       OP(m, "delta_qkv_z",
@@ -1581,8 +1612,12 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
   uint32_t padded = tile_rows(rows);
   uint32_t logits = alloc(m, (uint64_t)padded * 256 * 2);
-  OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
-     P(HIDDEN, 256, padded, 0), 256 / 32, padded / 32, 1, 128);
+  if (m->fast_decode && padded % 64 == 0)
+    OP(m, "projection_wide", B(x, e->gate, logits), P(HIDDEN, 256, padded),
+       256 / 64, padded / 64, 1, 128);
+  else
+    OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
+       P(HIDDEN, 256, padded, 0), 256 / 32, padded / 32, 1, 128);
   uint32_t ids = alloc(m, rows * 8 * 4), ordinal = alloc(m, rows * 8 * 4);
   uint32_t inverse = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
   uint32_t counts = alloc(m, 256 * 4), base = alloc(m, 256 * 4);
@@ -1613,7 +1648,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     if (g->bits != 4 || u->bits != 4 || g->group != u->group)
       return (void)fail(m, "the routed gate/up projections are not Q4");
     act = alloc(m, (uint64_t)capacity * g->n * 2);
-    OP(m, "affine_staged_q4_glu",
+    OP(m, m->fast_decode ? "affine_staged_q4_glu_dual" : "affine_staged_q4_glu",
        B(packed, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b),
        P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1,
        128);
@@ -1709,6 +1744,8 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows) {
   if (rows > 8) {
+    if (m->fast_decode && rows >= 256)
+      return linear_large(m, x, a, rows, IN_MLP);
     // The staged Q8 projection over 32-row tiles.
     uint32_t padded = tile_rows(rows);
     uint32_t y = alloc(m, (uint64_t)padded * a->n * 2);

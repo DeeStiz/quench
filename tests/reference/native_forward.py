@@ -245,7 +245,10 @@ class ForwardDevice(Device):
                          "moe_routed_glu"), range(1, 7)),
         "weight_touch": (0,), "moe_one_glu": range(1, 13),
         "moe_one_down": range(1, 7), "affine": (0, 1, 2),
-        "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9), "delta_qkv_z": range(1, 7),
+        "affine_q8_vec": (0, 1, 2),
+        "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9),
+        "affine_staged_q4_glu_dual": (1, 2, 3, 7, 8, 9),
+        "delta_qkv_z": range(1, 7),
         "delta_gate_partials": (1, 2, 3),
     }
 
