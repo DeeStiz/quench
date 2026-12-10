@@ -46,7 +46,7 @@ int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
 enum {
   MAX_OPS = 2048,
   VARIANTS = 256, // decode, MTP and prefill chunk shapes
-  SEGMENTS = 5, // rollback, fold and up to three drafts
+  SEGMENTS = 6, // rollback, delta flush, fold and up to three drafts
   MAX_DEPTH = 3, // chained head drafts
   MAX_COPY = QD_VERIFY_ROWS - 1, // copied drafts in one verification
   HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
@@ -113,6 +113,7 @@ struct qd_decoder {
   uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
   // Batched verification.
   int batch;
+  uint32_t pending_delta; // accepted DeltaNet rows owed from the prior rejected block
   int no_overlap; // encode each verification only after its drafts
   uint32_t overlapped; // verifications encoded during their drafts
   variant *in_flight[SEGMENTS]; // the pending head submission's segments
@@ -244,6 +245,7 @@ int qd_decoder_start(qd_decoder *d, uint32_t position, uint32_t bank,
     return fail(d, "invalid bank");
   d->position = position;
   d->bank = bank;
+  d->pending_delta = 0;
   d->history[0] = older;
   d->history[1] = last;
   return 0;
@@ -479,7 +481,8 @@ static variant *find_variant(qd_decoder *d, const qd_op *ops, uint32_t count,
 // submission does not use may be patched; otherwise return 1 and change
 // nothing that the GPU reads.
 static int replay_segments(qd_decoder *d, const uint32_t *starts,
-                           uint32_t segments, uint32_t count, variant **used) {
+                           uint32_t segments, uint32_t count, variant **used,
+                           int skip_first_barrier) {
   if (!segments || segments > SEGMENTS)
     return fail(d, "invalid graph segments");
   for (uint32_t s = 0; s < segments; ++s) {
@@ -512,7 +515,7 @@ static int replay_segments(qd_decoder *d, const uint32_t *starts,
       return fail(d, "cannot replay the decode graph");
     }
     memcpy(d->plan + starts[s], used[s]->plan, used[s]->count);
-    if (s)
+    if (s && !(s == 1 && skip_first_barrier))
       d->plan[starts[s]] = 1;
   }
   return 0;
@@ -520,9 +523,10 @@ static int replay_segments(qd_decoder *d, const uint32_t *starts,
 
 static int submit_segments(qd_decoder *d, const uint32_t *starts,
                            uint32_t segments, uint32_t count,
-                           int (*ready)(void *), double built) {
+                           int (*ready)(void *), double built,
+                           int skip_first_barrier) {
   variant *used[SEGMENTS];
-  if (replay_segments(d, starts, segments, count, used))
+  if (replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   double patched = now();
   double seconds = stage_run_mask_then(0, count, d->plan, ready, d);
@@ -547,7 +551,7 @@ static int submit_segments(qd_decoder *d, const uint32_t *starts,
 static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
                   double built) {
   const uint32_t start = 0;
-  return submit_segments(d, &start, 1, count, ready, built);
+  return submit_segments(d, &start, 1, count, ready, built, 0);
 }
 
 static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
@@ -572,6 +576,8 @@ static int trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   if (ple_plan(d, tokens, rows) || ple_start(d))
     return -1;
   uint32_t count;
+  if (verify)
+    qd_model_pending_delta(d->model, d->pending_delta);
   int status = verify ? qd_build_verify_rows(d->model, d->position, d->bank,
                                              rows, d->ops, MAX_OPS, &count)
                       : qd_build(d->model, d->position, d->bank, d->ops,
@@ -605,6 +611,8 @@ static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   advance_history(d, d->history, tokens, rows);
   d->position += rows;
   d->bank = 1 - d->bank;
+  if (verify)
+    d->pending_delta = 0;
   // The argmax reports the vocabulary size for nonfinite logits; the state
   // has advanced, so the session cannot continue.
   for (uint32_t r = 0; r < rows; ++r) {
@@ -871,9 +879,9 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   qd_model *m = d->model;
   // Every kernel the C graphs can use, prefill included, so no request
   // compiles a pipeline.
-  const char *kernels[128];
+  const char *kernels[256];
   uint32_t kinds = 0;
-  for (const qd_signature *s; kinds < 128 && (s = qd_signature_at(kinds));)
+  for (const qd_signature *s; kinds < 256 && (s = qd_signature_at(kinds));)
     kernels[kinds++] = s->name;
   if (stage_compile_pipelines(kernels, kinds))
     return fail(d, "cannot compile the graph pipelines");
@@ -894,6 +902,7 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   uint32_t copies = d->copy.gram && batch ? d->copy.limit : 0;
   uint32_t most = copies > depth ? copies : depth;
   uint32_t verify_rows = depth && batch ? most + 1 : 1;
+  qd_model_pending_delta(m, 0);
   for (uint32_t bank = 0; bank < 2; ++bank)
     for (uint32_t p = 0; p < 4; ++p)
       for (uint32_t rows = 1; rows <= verify_rows; ++rows) {
@@ -990,7 +999,7 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
   b->predicts = predicts;
   b->predict_offset = d->head_offset;
   b->vocab_limit = d->vocab_limit;
-  if (!b->restore_count && !b->fold_rows && !predicts)
+  if (!b->restore_count && !b->flush_delta && !b->fold_rows && !predicts)
     return 0;
   *pending_head = 1;
   double t0 = now();
@@ -1015,12 +1024,14 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
   }
   double t1 = now();
   d->phases[0] += t1 - t0;
+  int skip_first_barrier = b->restore_count && !b->flush_delta;
   if (!async) {
     *pending_head = 0;
-    return submit_segments(d, starts, segments, count, NULL, t1);
+    return submit_segments(d, starts, segments, count, NULL, t1,
+                           skip_first_barrier);
   }
   variant *used[SEGMENTS];
-  if (replay_segments(d, starts, segments, count, used))
+  if (replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   d->phases[1] += now() - t1;
   int encoded = stage_encode_slot(0, 0, count, d->plan);
@@ -1037,7 +1048,7 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
 static int head_end(qd_decoder *d, owed *o, uint32_t predicts, int submitted,
                     uint32_t *drafts) {
   qd_block *b = &o->block;
-  if (!b->restore_count && !b->fold_rows && !predicts)
+  if (!b->restore_count && !b->flush_delta && !b->fold_rows && !predicts)
     return 0;
   if (submitted && finish_slot(d, 0))
     return -1;
@@ -1065,6 +1076,7 @@ static int verify_encode(qd_decoder *d, uint32_t rows) {
     return 1;
   double t0 = now();
   uint32_t count;
+  qd_model_pending_delta(d->model, d->pending_delta);
   if (qd_build_verify_rows(d->model, d->position, d->bank, rows, d->ops,
                            MAX_OPS, &count))
     return fail(d, qd_error(d->model));
@@ -1072,7 +1084,7 @@ static int verify_encode(qd_decoder *d, uint32_t rows) {
   d->phases[0] += t1 - t0;
   const uint32_t start = 0;
   variant *used[1];
-  int status = replay_segments(d, &start, 1, count, used);
+  int status = replay_segments(d, &start, 1, count, used, 0);
   if (status)
     return status;
   d->phases[1] += now() - t1;
@@ -1130,7 +1142,7 @@ static int step_encode(qd_decoder *d, uint32_t slot, variant **used) {
   double t1 = now();
   d->phases[0] += t1 - t0;
   const uint32_t start = 0;
-  int status = replay_segments(d, &start, 1, count, used);
+  int status = replay_segments(d, &start, 1, count, used, 0);
   if (status)
     return status;
   d->phases[1] += now() - t1;
@@ -1255,6 +1267,8 @@ static int owe_restore(qd_decoder *d, owed *o, uint32_t start,
   o->block.restore_count = count;
   o->block.restore_position = start;
   o->block.restore_bank = d->bank;
+  if (qd_model_has_deferred_delta(d->model))
+    d->pending_delta = count;
   d->position = start + count;
   d->history[0] = history[0];
   d->history[1] = history[1];
@@ -1664,6 +1678,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   }
   d->generated = n;
   // Leave the trunk and head where speculative_greedy leaves them.
+  if (d->pending_delta) {
+    o.block.flush_delta = d->pending_delta;
+    o.block.flush_bank = d->bank;
+    d->pending_delta = 0;
+  }
   if (head_submission(d, &o, 0, 0, NULL, NULL))
     return -1;
   stats[0] = proposed;

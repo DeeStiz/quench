@@ -421,6 +421,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     // QUENCH_PICKED_PARTS: partitions of the selected keys (tuning).
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
+    if (o->depth && o->batch_verify)
+      qd_model_deferred_delta(e->model, 1);
   }
   qd_model_own_state(e->model, o->depth && o->batch_verify);
   if (qd_prepare(e->model))

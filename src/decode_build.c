@@ -50,6 +50,7 @@ typedef struct {
   uint32_t conv1d, a_log, dt_bias, norm;
   uint32_t conv[2], state[2];
   uint32_t conv_snapshots, state_snapshots; // batched verification only
+  uint32_t verify_conv[2], verify_gb[2];    // deferred DeltaNet rollback
 } delta;
 
 typedef struct {
@@ -133,6 +134,10 @@ struct qd_model {
   // QD_VERIFY_ROWS sparse rows (0: the masked plan), and select_blocks_wide.
   uint32_t picked_parts;
   int wide_select;
+  // qd_model_deferred_delta: replay accepted DeltaNet rows on the next verify
+  // instead of writing per-row state_snapshots (516 MiB).
+  int deferred_delta;
+  uint32_t pending_delta;
   // Scratch buffers created so far, and the most allowed (0: no limit).
   uint64_t scratch_bytes, scratch_limit;
   int capture;     // keep each verified row's recurrent and PLE state
@@ -624,8 +629,17 @@ int qd_prepare(qd_model *m) {
         delta *d = &m->layer[i].delta;
         d->conv_snapshots = role(m, QD_VERIFY_ROWS * 3 * 8192 * 2,
                                  "state.layers.%u.conv_snapshots", i);
-        d->state_snapshots = role(m, QD_VERIFY_ROWS * 32 * 128 * 128 * 4,
-                                  "state.layers.%u.state_snapshots", i);
+        if (m->deferred_delta) {
+          for (uint32_t bank = 0; bank < 2; ++bank) {
+            d->verify_conv[bank] = role(m, QD_VERIFY_ROWS * 8192 * 2,
+                                        "state.layers.%u.verify_conv.%u", i, bank);
+            d->verify_gb[bank] = role(m, QD_VERIFY_ROWS * 32 * 8,
+                                      "state.layers.%u.verify_gb.%u", i, bank);
+          }
+        } else {
+          d->state_snapshots = role(m, QD_VERIFY_ROWS * 32 * 128 * 128 * 4,
+                                    "state.layers.%u.state_snapshots", i);
+        }
       }
     m->verify_normed = role(m, QD_VERIFY_ROWS * 8192 * 2, "ple.verify_normed");
     m->accepted = role(m, 8192 * 2, "io.accepted_residual");
@@ -1127,7 +1141,9 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
     a = linear_large(m, x, &d->a, rows, IN_DELTA_AB);
     b = linear_large(m, x, &d->b, rows, IN_DELTA_AB);
   }
-  uint32_t conv = alloc(m, (uint64_t)rows * 8192 * 2);
+  int deferred = m->deferred_delta && m->verify_rows;
+  uint32_t conv = deferred ? d->verify_conv[bank]
+                           : alloc(m, (uint64_t)rows * 8192 * 2);
   uint32_t prior = d->conv[bank], prev = d->state[bank];
   uint32_t recent = d->conv[1 - bank], state = d->state[1 - bank];
   int capture = m->capture && rows > 1;
@@ -1139,13 +1155,18 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
     FLAT(m, "causal_conv", B(qkv, prior, d->conv1d, conv, recent), rows * 8192,
          P(rows));
   OP(m, "delta_qk", B(conv), NONE, 32, rows, 1, 32);
-  uint32_t gb = alloc(m, (uint64_t)rows * 32 * 8);
+  uint32_t gb = deferred ? d->verify_gb[bank] : alloc(m, (uint64_t)rows * 32 * 8);
   FLAT(m, "delta_gates", B(a, b, d->a_log, d->dt_bias, gb), rows * 32,
        P(rows, 0));
   uint32_t recur = alloc(m, (uint64_t)(rows > 8 ? padded : PADDED) * 4096 * 2);
   if (rows >= 64)
     OP(m, "delta_scan_prefill", B(conv, gb, prev, state, recur), P(rows), 32,
        32, 1, 32);
+  else if (deferred)
+    OP(m, "delta_scan_deferred",
+       B(d->verify_conv[1 - bank], d->verify_gb[1 - bank], conv, gb, prev,
+         state, recur),
+       P(rows, m->pending_delta), 128, 32, 1, 32);
   else if (capture)
     OP(m, "delta_scan_checkpoints",
        B(conv, gb, prev, state, recur, d->state_snapshots), P(rows), 128, 32, 1,
@@ -1737,6 +1758,19 @@ void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select) {
   m->wide_select = wide_select;
 }
 
+void qd_model_deferred_delta(qd_model *m, int on) {
+  m->deferred_delta = on;
+  m->prepared = 0;
+}
+
+int qd_model_has_deferred_delta(const qd_model *m) {
+  return m->deferred_delta;
+}
+
+void qd_model_pending_delta(qd_model *m, uint32_t count) {
+  m->pending_delta = count;
+}
+
 int qd_model_max_rows(qd_model *m, uint32_t rows) {
   if (!rows || rows > QD_MAX_CHUNK)
     return fail(m, "prefill chunks take 1 to %u rows", QD_MAX_CHUNK);
@@ -1937,11 +1971,30 @@ static void emit_restore(qd_model *m, uint32_t position, uint32_t bank,
     const delta *d = &m->layer[i].delta;
     FLAT(m, "checkpoint_select_u16", B(d->conv_snapshots, d->conv[bank]),
          3 * 8192, P(3 * 8192, count - 1));
-    FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
-         32 * 128 * 128, P(32 * 128 * 128, count - 1));
+    if (!m->deferred_delta)
+      FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
+           32 * 128 * 128, P(32 * 128 * 128, count - 1));
   }
   FLAT(m, "checkpoint_select_u16", B(m->residual[bank], m->accepted), 8192,
        P(8192, count - 1));
+}
+
+static void emit_flush_delta(qd_model *m, uint32_t bank, uint32_t count) {
+  if (!m->deferred_delta || bank > 1 || !count || count >= QD_VERIFY_ROWS) {
+    fail(m, "invalid deferred DeltaNet flush");
+    return;
+  }
+  scope(m);
+  for (uint32_t i = 0; i < m->layers; ++i) {
+    if (m->kinds[i] != QD_LINEAR)
+      continue;
+    const delta *d = &m->layer[i].delta;
+    OP(m, "delta_scan_deferred",
+       B(d->verify_conv[1 - bank], d->verify_gb[1 - bank],
+         d->verify_conv[bank], d->verify_gb[bank], d->state[bank],
+         d->state[1 - bank], m->dummy),
+       P(0, count), 128, 32, 1, 32);
+  }
 }
 
 int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
@@ -1976,6 +2029,10 @@ int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
   if (b->restore_count) {
     starts[(*segments)++] = m->op_count;
     emit_restore(m, b->restore_position, b->restore_bank, b->restore_count);
+  }
+  if (b->flush_delta) {
+    starts[(*segments)++] = m->op_count;
+    emit_flush_delta(m, b->flush_bank, b->flush_delta);
   }
   if (b->fold_rows) {
     starts[(*segments)++] = m->op_count;

@@ -90,6 +90,7 @@ static const qd_signature signatures[] = {
     {"affine_vector_n_8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"causal_conv_checkpoints", 6, BIT(3) | BIT(4) | BIT(5), 0},
     {"delta_scan_checkpoints", 6, BIT(3) | BIT(4) | BIT(5), 0},
+    {"delta_scan_deferred", 7, BIT(4) | BIT(5) | BIT(6), 0},
     {"forward_copy_bf16", 2, BIT(1), 0},
     {"vocab_project_q6_three", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"vocab_project_q6_four", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},

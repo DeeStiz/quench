@@ -128,39 +128,85 @@ kernel void delta_gates(device const B *a, device const B *b,
 }
 // A SIMD group owns one value row of one recurrent head; the key dimension
 // is distributed across lanes. Keep its FP32 state in registers over time.
+static inline void delta_step_state(device const B *qkv,
+                                    device const float2 *decay_beta,
+                                    uint row, uint h, uint d, uint lane,
+                                    thread float4 &s, thread float *y_out) {
+  uint base = row * 8192 + (h / 2) * 128 + lane * 4;
+  float4 k = float4(*(device const bfloat4 *)(qkv + base + 2048));
+  float2 gb = decay_beta[row * 32 + h];
+  s *= gb.x;
+  float dot = fma(s.x, k.x, 0.f);
+  dot = fma(s.y, k.y, dot);
+  dot = fma(s.z, k.z, dot);
+  dot = fma(s.w, k.w, dot);
+  for (ushort span = 1; span < 32; span <<= 1)
+    dot += simd_shuffle_xor(dot, span);
+  float correction =
+      (float(qkv[row * 8192 + 4096 + h * 128 + d]) - dot) * gb.y;
+  s = fma(k, float4(correction), s);
+  if (y_out) {
+    float4 q = float4(*(device const bfloat4 *)(qkv + base));
+    float y = fma(q.x, s.x, 0.f);
+    y = fma(q.y, s.y, y);
+    y = fma(q.z, s.z, y);
+    y = fma(q.w, s.w, y);
+    for (ushort span = 1; span < 32; span <<= 1)
+      y += simd_shuffle_xor(y, span);
+    *y_out = y;
+  }
+}
+
 kernel void delta_scan(device const B *qkv, device const float2 *decay_beta,
                        device const float *prior, device float *next,
                        device B *out, PARAM, GROUP, LANE) {
-  uint h = g.y, d = g.x, state = (h * 128 + d) * 128;
-  float s[4];
-  for (uint j = 0; j < 4; j++)
-    s[j] = prior[state + lane * 4 + j];
+  uint h = g.y, d = g.x, state = (h * 128 + d) * 128 + lane * 4;
+  float4 s = *(device const float4 *)(prior + state);
   for (uint row = 0; row < p[0]; row++) {
-    uint base = row * 8192 + (h / 2) * 128;
-    float k[4], q[4], dot = 0;
-    float2 gb = decay_beta[row * 32 + h];
-    for (uint j = 0; j < 4; j++) {
-      k[j] = float(qkv[base + 2048 + lane * 4 + j]);
-      q[j] = float(qkv[base + lane * 4 + j]);
-      s[j] *= gb.x;
-      dot = fma(s[j], k[j], dot);
-    }
-    for (ushort span = 1; span < 32; span <<= 1)
-      dot += simd_shuffle_xor(dot, span);
-    float correction =
-        (float(qkv[row * 8192 + 4096 + h * 128 + d]) - dot) * gb.y;
-    float y = 0;
-    for (uint j = 0; j < 4; j++) {
-      s[j] = fma(k[j], correction, s[j]);
-      y = fma(q[j], s[j], y);
-    }
-    for (ushort span = 1; span < 32; span <<= 1)
-      y += simd_shuffle_xor(y, span);
+    float y;
+    delta_step_state(qkv, decay_beta, row, h, d, lane, s, &y);
     if (!lane)
       out[(row * 32 + h) * 128 + d] = B(y);
   }
-  for (uint j = 0; j < 4; j++)
-    next[state + lane * 4 + j] = s[j];
+  *(device float4 *)(next + state) = s;
+}
+
+// Batched verification without per-row state_snapshots (516 MiB) or
+// checkpoint_select_f32 restores. p[0]: current block rows (0 to flush only),
+// p[1]: accepted rows to replay from the previous rejected block (0 when none).
+// Invariant:
+//   prev_count == 0: state_cur holds the anchor; scan rows into state_alt.
+//   prev_count >  0: state_alt holds the pre-previous-block anchor; replay
+//                    prev_count rows from (prev_qkv, prev_gb), store the
+//                    updated anchor into state_cur, then (if rows > 0) scan
+//                    rows from (qkv, decay_beta) into state_alt.
+kernel void delta_scan_deferred(device const B *prev_qkv,
+                                device const float2 *prev_gb,
+                                device const B *qkv,
+                                device const float2 *decay_beta,
+                                device float *state_cur,
+                                device float *state_alt,
+                                device B *out, PARAM, GROUP, LANE) {
+  uint rows = p[0], prev_count = p[1];
+  uint h = g.y, d = g.x, state = (h * 128 + d) * 128 + lane * 4;
+  float4 s;
+  if (prev_count) {
+    s = *(device const float4 *)(state_alt + state);
+    for (uint row = 0; row < prev_count; row++)
+      delta_step_state(prev_qkv, prev_gb, row, h, d, lane, s, nullptr);
+    *(device float4 *)(state_cur + state) = s;
+    if (!rows)
+      return;
+  } else {
+    s = *(device const float4 *)(state_cur + state);
+  }
+  for (uint row = 0; row < rows; row++) {
+    float y;
+    delta_step_state(qkv, decay_beta, row, h, d, lane, s, &y);
+    if (!lane)
+      out[(row * 32 + h) * 128 + d] = B(y);
+  }
+  *(device float4 *)(state_alt + state) = s;
 }
 kernel void delta_scan_checkpoints(device const B *qkv, device const float2 *decay_beta,
                        device const float *prior, device float *next,

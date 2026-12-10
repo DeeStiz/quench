@@ -76,6 +76,14 @@ int qd_model_max_rows(qd_model *m, uint32_t rows);
 // with 1,024 threads a row (the same picks). Both off by default, which the
 // reference parity tests expect; the engine turns them on.
 void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
+// Defer DeltaNet recurrent-state rollback instead of writing per-row
+// state_snapshots (516 MiB) and copying them with checkpoint_select_f32.
+// Call before qd_prepare.
+void qd_model_deferred_delta(qd_model *m, int on);
+int qd_model_has_deferred_delta(const qd_model *m);
+// Number of accepted rows from the previous rejected verify block for the next
+// qd_build_verify_rows to replay in registers (patched param, no new variants).
+void qd_model_pending_delta(qd_model *m, uint32_t count);
 uint32_t qd_model_rows(const qd_model *m);
 
 // The memory guard: building a graph fails, before anything is submitted,
@@ -121,6 +129,7 @@ int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
 // the (at most 5) segments, which replay as separately saved graphs.
 typedef struct {
   uint32_t restore_count, restore_position, restore_bank;
+  uint32_t flush_delta, flush_bank;
   uint32_t fold_rows, fold_offset;
   uint32_t predicts, predict_offset, vocab_limit;
 } qd_block;
