@@ -140,6 +140,8 @@ struct qd_model {
   uint32_t pending_delta;
   // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
   int fast_decode;
+  // qd_model_quant_kv: QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller).
+  int quant_kv;
   uint32_t ple_slot;
   // GPU top-64 and stochastic draft sampling (own_state + has_batch).
   int has_topk, sampling_mode;
@@ -471,8 +473,9 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->q_norm = need(m, 0, "%s.%s.q_norm.weight", base, p);
     a->k_norm = need(m, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
-    a->keys = role(m, 2 * c * 256 * 2, "%s.keys", state);
-    a->values = role(m, 2 * c * 256 * 2, "%s.values", state);
+    uint64_t kv_unit = m->quant_kv ? 160u : 256u * 2u;
+    a->keys = role(m, 2 * c * kv_unit, "%s.keys", state);
+    a->values = role(m, 2 * c * kv_unit, "%s.values", state);
     a->index_cache = role(m, c * 128 * 2, "%s.index", state);
     a->positions = role(m, c * 4, "%s.positions", state);
     a->has_bank = c / 4 > 512;
@@ -1332,9 +1335,14 @@ static uint32_t normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
 static void append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t value, uint32_t raw, uint32_t pos,
                         uint32_t start, uint32_t rows, uint32_t stride) {
-  FLAT(m, "attention_append",
+  if (m->quant_kv)
+    OP(m, "attention_append_q4",
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
-       rows * 512, P(start, rows, m->capacity, stride));
+       P(start, rows, m->capacity, stride), rows, 2, 1, 256);
+  else
+    FLAT(m, "attention_append",
+         B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
+         rows * 512, P(start, rows, m->capacity, stride));
   uint32_t first = start / 4, end = (start + rows) / 4;
   if (a->has_bank && end > first) {
     uint32_t count = end - first;
@@ -1378,6 +1386,16 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1, 1024);
   else
     OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
+    uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
+    uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+    uint32_t gated = alloc(m, PADDED * 4096 * 2);
+    OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
+       P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+       rows * 16, 1, 32);
+    return gated;
+  }
   if (m->picked_parts && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts;
     uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
@@ -1449,6 +1467,25 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
          256);
   }
   uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
+  if (m->quant_kv) {
+    if (sparse && rows >= 32) {
+      OP(m, "attention_selected_fast_q4",
+         B(q, a->keys, a->values, picks, query, gated),
+         P(start, rows, m->capacity), rows, 2, 1, 64);
+    } else if (rows >= 32) {
+      OP(m, "attention_dense_staged_q4",
+         B(q, a->keys, a->values, query, gated), P(start, rows, m->capacity),
+         16, (rows + 63) / 64, 1, 256);
+    } else {
+      uint32_t parts = 16u;
+      uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+      OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
+         P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+      OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+         rows * 16, 1, 32);
+    }
+    return linear_large(m, gated, &a->o, rows, IN_ATTENTION);
+  }
   if (m->fast_decode && sparse && rows >= 32) {
     OP(m, "attention_selected_fast",
        B(q, a->keys, a->values, picks, query, gated),
@@ -1489,6 +1526,22 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
                        &a->o, 0, rows);
   // Stage.short_dense_attention.
   uint32_t gated = alloc(m, PADDED * 4096 * 2);
+  if (m->quant_kv) {
+    if (total >= 1024) {
+      uint32_t parts = 32u;
+      uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+      OP(m, "attention_picked_gqa_q4",
+         B(q, a->keys, a->values, m->dummy, partial),
+         P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+      OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+         rows * 16, 1, 32);
+    } else {
+      OP(m, "attention_dense_vector_q4",
+         B(q, a->keys, a->values, query, gated), P(start, m->capacity), 16,
+         rows, 1, 1024);
+    }
+    return linear_rows(m, gated, &a->o, 0, rows);
+  }
   // Verification rows take the one-row plans below.
   if (rows > 4 && total < 128 && !m->verify_rows) {
     uint32_t probs = alloc(m, rows * 16 * 128 * 2);
@@ -2063,6 +2116,14 @@ void qd_model_fast_decode(qd_model *m, int on) {
 
 int qd_model_has_fast_decode(const qd_model *m) {
   return m->fast_decode;
+}
+
+void qd_model_quant_kv(qd_model *m, int on) {
+  m->quant_kv = on;
+}
+
+int qd_model_has_quant_kv(const qd_model *m) {
+  return m->quant_kv;
 }
 
 void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s) {

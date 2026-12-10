@@ -224,6 +224,12 @@ static const qd_signature signatures[] = {
     // Step 9 4-lane FP32 DeltaNet prefill scan and vectorized norm_gate.
     {"delta_scan_prefill_4", 5, BIT(3) | BIT(4), 0},
     {"delta_norm_gate_fast", 4, BIT(3), 0},
+    // Step 10 QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller than BF16).
+    {"attention_append_q4", 8, BIT(4) | BIT(5) | BIT(6) | BIT(7), 0},
+    {"attention_picked_gqa_q4", 5, BIT(4), 0},
+    {"attention_dense_vector_q4", 5, BIT(4), 0},
+    {"attention_selected_fast_q4", 6, BIT(5), 0},
+    {"attention_dense_staged_q4", 5, BIT(4), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

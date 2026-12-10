@@ -5,6 +5,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
 #include "bf16_gate.h"
+#include "nvfp4.h"
 #define PARAM constant uint *p [[buffer(15)]]
 #define GLOBAL uint i [[thread_position_in_grid]]
 #define GROUP uint3 g [[threadgroup_position_in_grid]]
@@ -1178,5 +1179,378 @@ kernel void attention_bf16_probs(device const B *q, device const B *k,
   for (uint j = 0; j < 4; ++j) {
     uint pos = lane * 4 + j;
     if (pos < 128) probs[head * 128 + pos] = B(value[j] * inv);
+  }
+}
+
+// ---- QAT-native NVFP4 KV cache (Step 10) ------------------------------------
+
+// Append rows new keys/values quantized to NVFP4 E2M1 (group-16, 160 B/head/pos)
+// and copy raw index keys + positions. Grid: (rows, 2, 1), width 256.
+// p: start, rows, capacity, index_stride.
+kernel void attention_append_q4(device const B *k, device const B *v,
+                                device const B *qk, device const int *pos,
+                                device uchar *keys, device uchar *values,
+                                device B *index, device int *positions,
+                                PARAM, GROUP,
+                                uint tid [[thread_index_in_threadgroup]]) {
+  uint row = g.x, kv = g.y;
+  if (row >= p[1])
+    return;
+  uint grp = tid >> 4, e = tid & 15u;
+  uint src_idx = (row * 2u + kv) * 256u + tid;
+  float fk = float(k[src_idx]);
+  float fv = float(v[src_idx]);
+
+  // 16-lane group amax (4 shuffles, zero TG memory).
+  float ak = fabs(fk), av = fabs(fv);
+  ak = max(ak, simd_shuffle_xor(ak, 8));
+  ak = max(ak, simd_shuffle_xor(ak, 4));
+  ak = max(ak, simd_shuffle_xor(ak, 2));
+  ak = max(ak, simd_shuffle_xor(ak, 1));
+  av = max(av, simd_shuffle_xor(av, 8));
+  av = max(av, simd_shuffle_xor(av, 4));
+  av = max(av, simd_shuffle_xor(av, 2));
+  av = max(av, simd_shuffle_xor(av, 1));
+
+  float sk = ak > 0.f ? ak / 6.f : 0.f;
+  float sv = av > 0.f ? av / 6.f : 0.f;
+  float invk = ak > 0.f ? 6.f / ak : 0.f;
+  float invv = av > 0.f ? 6.f / av : 0.f;
+
+  uint ck = nvfp4_encode(fk, invk) << ((e & 7u) * 4u);
+  uint cv = nvfp4_encode(fv, invv) << ((e & 7u) * 4u);
+  ck |= simd_shuffle_xor(ck, 1);
+  ck |= simd_shuffle_xor(ck, 2);
+  ck |= simd_shuffle_xor(ck, 4);
+  cv |= simd_shuffle_xor(cv, 1);
+  cv |= simd_shuffle_xor(cv, 2);
+  cv |= simd_shuffle_xor(cv, 4);
+
+  ulong row_off = (ulong(kv) * ulong(p[2]) + ulong(p[0] + row)) * NVFP4_ROW_BYTES;
+  if ((e & 7u) == 0u) {
+    uint word = grp * 2u + (e >> 3);
+    *(device uint *)(keys + row_off + word * 4u) = ck;
+    *(device uint *)(values + row_off + word * 4u) = cv;
+  }
+  if (e == 0u) {
+    *(device half *)(keys + row_off + 128u + grp * 2u) = half(sk);
+    *(device half *)(values + row_off + 128u + grp * 2u) = half(sv);
+  }
+  if (kv == 0u) {
+    if (tid < 128u)
+      index[(p[0] + row) * 128u + tid] =
+          qk[row * p[3] + p[3] - 128u + tid];
+    if (tid == 0u)
+      positions[p[0] + row] = pos[row];
+  }
+}
+
+// GQA-sharing decode & short-prefill attention over NVFP4 KV cache (160 B/row).
+// Handles both sparse (full > 512, using selected) and dense (full <= 512).
+// Each lane loads 1 uint32 + 1 half scale for 8 channels (3.2x less DRAM!).
+// Grid: (2, rows, parts), width 128. p: start, rows, capacity, parts.
+kernel void attention_picked_gqa_q4(device const B *q, device const uchar *k,
+                                    device const uchar *v,
+                                    device const uint *selected,
+                                    device float *partial, PARAM, GROUP, LANE,
+                                    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint kv = g.x, row = g.y, split = g.z, stride = p[2], parts = p[3];
+  uint end = p[0] + row + 1u, full = end >> 2, winners = min(full, 512u);
+  uint limit = 4u * winners + (end & 3u);
+  uint column = 8u * lane, grp = lane >> 1;
+  uint h0 = row * 16u + kv * 8u + sg * 2u;
+  uint h1 = h0 + 1u;
+  float4 q0a = float4(*(device const bfloat4 *)(q + h0 * 256u + column)) * .0625f;
+  float4 q0b = float4(*(device const bfloat4 *)(q + h0 * 256u + column + 4u)) * .0625f;
+  float4 q1a = float4(*(device const bfloat4 *)(q + h1 * 256u + column)) * .0625f;
+  float4 q1b = float4(*(device const bfloat4 *)(q + h1 * 256u + column + 4u)) * .0625f;
+  float4 num0a = 0, num0b = 0, num1a = 0, num1b = 0;
+  float peak0 = -FLT_MAX, sum0 = 0;
+  float peak1 = -FLT_MAX, sum1 = 0;
+  ulong kv_base = ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+  for (uint t = split; t < limit; t += parts) {
+    uint pos = t;
+    if (full > 512u)
+      pos = t < winners * 4u ? selected[row * 512u + (t >> 2)] * 4u + (t & 3u)
+                             : full * 4u + (t & 3u);
+    ulong row_off = kv_base + ulong(pos) * NVFP4_ROW_BYTES;
+    uint kw = *(device const uint *)(k + row_off + lane * 4u);
+    float ks = float(*(device const half *)(k + row_off + 128u + grp * 2u));
+    uint vw = *(device const uint *)(v + row_off + lane * 4u);
+    float vs = float(*(device const half *)(v + row_off + 128u + grp * 2u));
+    float4 ka, kb, va, vb;
+    nvfp4_decode8_f32(kw, ks, ka, kb);
+    nvfp4_decode8_f32(vw, vs, va, vb);
+
+    float s0 = fma(q0a.x, ka.x, 0.f);
+    s0 = fma(q0a.y, ka.y, s0); s0 = fma(q0a.z, ka.z, s0); s0 = fma(q0a.w, ka.w, s0);
+    s0 = fma(q0b.x, kb.x, s0); s0 = fma(q0b.y, kb.y, s0); s0 = fma(q0b.z, kb.z, s0); s0 = fma(q0b.w, kb.w, s0);
+    s0 = simd_sum(s0);
+
+    float s1 = fma(q1a.x, ka.x, 0.f);
+    s1 = fma(q1a.y, ka.y, s1); s1 = fma(q1a.z, ka.z, s1); s1 = fma(q1a.w, ka.w, s1);
+    s1 = fma(q1b.x, kb.x, s1); s1 = fma(q1b.y, kb.y, s1); s1 = fma(q1b.z, kb.z, s1); s1 = fma(q1b.w, kb.w, s1);
+    s1 = simd_sum(s1);
+
+    float up0 = max(peak0, s0);
+    float ow0 = fast::exp(peak0 - up0), nw0 = fast::exp(s0 - up0);
+    sum0 = fma(sum0, ow0, nw0);
+    num0a = fma(num0a, float4(ow0), nw0 * va);
+    num0b = fma(num0b, float4(ow0), nw0 * vb);
+    peak0 = up0;
+
+    float up1 = max(peak1, s1);
+    float ow1 = fast::exp(peak1 - up1), nw1 = fast::exp(s1 - up1);
+    sum1 = fma(sum1, ow1, nw1);
+    num1a = fma(num1a, float4(ow1), nw1 * va);
+    num1b = fma(num1b, float4(ow1), nw1 * vb);
+    peak1 = up1;
+  }
+  uint base0 = (h0 * parts + split) * 258u;
+  partial[base0 + column + 0] = num0a.x; partial[base0 + column + 1] = num0a.y;
+  partial[base0 + column + 2] = num0a.z; partial[base0 + column + 3] = num0a.w;
+  partial[base0 + column + 4] = num0b.x; partial[base0 + column + 5] = num0b.y;
+  partial[base0 + column + 6] = num0b.z; partial[base0 + column + 7] = num0b.w;
+  if (!lane) {
+    partial[base0 + 256u] = peak0;
+    partial[base0 + 257u] = sum0;
+  }
+  uint base1 = (h1 * parts + split) * 258u;
+  partial[base1 + column + 0] = num1a.x; partial[base1 + column + 1] = num1a.y;
+  partial[base1 + column + 2] = num1a.z; partial[base1 + column + 3] = num1a.w;
+  partial[base1 + column + 4] = num1b.x; partial[base1 + column + 5] = num1b.y;
+  partial[base1 + column + 6] = num1b.z; partial[base1 + column + 7] = num1b.w;
+  if (!lane) {
+    partial[base1 + 256u] = peak1;
+    partial[base1 + 257u] = sum1;
+  }
+}
+
+// One-pass short dense decode attention over NVFP4 KV cache (< 1024 keys).
+// Grid: (16, rows, 1), width 1024. p: start, capacity.
+kernel void attention_dense_vector_q4(device const B *q, device const uchar *k,
+                                      device const uchar *v,
+                                      device const B *qgate, device B *out,
+                                      PARAM, GROUP, LANE,
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float peaks[32], sums[32], transpose[32 * 32];
+  uint head = g.y * 16u + g.x, column = lane * 8u, grp = lane >> 1;
+  uint end = p[0] + g.y + 1u;
+  float4 qa = float4(*(device const bfloat4 *)(q + head * 256u + column)) * 0.0625f;
+  float4 qb = float4(*(device const bfloat4 *)(q + head * 256u + column + 4u)) * 0.0625f;
+  float4 numa = 0, numb = 0;
+  float peak = -FLT_MAX, sum = 0;
+  ulong kv_base = ulong(g.x >> 3) * ulong(p[1]) * NVFP4_ROW_BYTES;
+  for (uint pos = sg; pos < end; pos += 32u) {
+    ulong row_off = kv_base + ulong(pos) * NVFP4_ROW_BYTES;
+    uint kw = *(device const uint *)(k + row_off + lane * 4u);
+    float ks = float(*(device const half *)(k + row_off + 128u + grp * 2u));
+    uint vw = *(device const uint *)(v + row_off + lane * 4u);
+    float vs = float(*(device const half *)(v + row_off + 128u + grp * 2u));
+    float4 ka, kb, va, vb;
+    nvfp4_decode8_f32(kw, ks, ka, kb);
+    nvfp4_decode8_f32(vw, vs, va, vb);
+    float score = fma(qa.x, ka.x, fma(qa.y, ka.y, fma(qa.z, ka.z, qa.w * ka.w)));
+    score = fma(qb.x, kb.x, fma(qb.y, kb.y, fma(qb.z, kb.z, fma(qb.w, kb.w, score))));
+    score = simd_sum(score);
+    float next = max(peak, score);
+    float a = fast::exp(peak - next), b = fast::exp(score - next);
+    sum = fma(sum, a, b);
+    numa = fma(numa, float4(a), b * va);
+    numb = fma(numb, float4(a), b * vb);
+    peak = next;
+  }
+  if (!lane) {
+    peaks[sg] = peak;
+    sums[sg] = sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float factor = fast::exp(peaks[lane] - simd_max(peaks[lane]));
+  float denominator = simd_sum(sums[lane] * factor);
+  float num[8] = {numa.x, numa.y, numa.z, numa.w, numb.x, numb.y, numb.z, numb.w};
+  for (uint j = 0; j < 8u; ++j) {
+    transpose[lane * 32u + sg] = num[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float value = simd_sum(transpose[sg * 32u + lane] * factor) / denominator;
+    if (!lane) {
+      uint d = sg * 8u + j;
+      out[head * 256u + d] = B(value) * gate_probability(qgate[head * 512u + 256u + d]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// Fast prefill sparse NAX attention over NVFP4 KV cache + fused SiLU gate.
+// Grid: (rows, 2, 1), width 64 (2 simdgroups, 128 output channels each).
+kernel void attention_selected_fast_q4(device const B *query,
+                                       device const uchar *keys,
+                                       device const uchar *values,
+                                       device const uint *selected,
+                                       device const B *qgate, device B *out,
+                                       PARAM, GROUP, LANE,
+                                       uint half_dim
+                                       [[simdgroup_index_in_threadgroup]]) {
+  constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
+  constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
+  constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
+  matmul2d<qt, execution_simdgroup> dots;
+  matmul2d<vt, execution_simdgroup> weighted;
+  auto q = dots.get_left_input_cooperative_tensor<half, half, float>();
+  auto k = dots.get_right_input_cooperative_tensor<half, half, float>();
+  auto w = weighted.get_left_input_cooperative_tensor<half, half, float>();
+  auto v = weighted.get_right_input_cooperative_tensor<half, half, float>();
+  auto score =
+      dots.get_destination_cooperative_tensor<decltype(q), decltype(k), float>();
+  using Acc = decltype(weighted.get_destination_cooperative_tensor<
+                       decltype(w), decltype(v), float>());
+  Acc c0, c1, c2, c3;
+  uint head = fragment_row(lane), col = fragment_column(lane), row = g.x,
+       kv = g.y;
+  uint end = p[0] + row + 1u, complete = end >> 2, kept = min(complete, 512u),
+       total = p[0] + p[1];
+  uint stride = p[2] ? p[2] : total;
+  uint visible = 4u * kept + (end & 3u);
+  uint ch_base = half_dim * 128u + 2u * col;
+  device const B *qbase = query + ((row * 2u + kv) * 8u + head) * 256u + ch_base;
+  device const uchar *kbase = keys + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+  device const uchar *vbase = values + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+
+  vec<half, 8> qreg[4];
+#pragma clang loop unroll(full)
+  for (uint d = 0; d < 4u; ++d) {
+    vec<B, 8> qb = *(device const vec<B, 8> *)(qbase + d * 32u);
+    qreg[d] = vec<half, 8>(half(qb[0]), half(qb[1]), half(qb[2]), half(qb[3]),
+                           half(qb[4]), half(qb[5]), half(qb[6]), half(qb[7]));
+  }
+
+  threadgroup float exchange[2][2][32][8];
+  float largest = -INFINITY, denom = 0.f;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16u; ++i) {
+    c0[i] = 0.f;
+    c1[i] = 0.f;
+    c2[i] = 0.f;
+    c3[i] = 0.f;
+  }
+
+  uint step = 0u;
+  for (uint first = 0u; first < visible; first += 32u, ++step) {
+    uint token[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+      uint ordinal = first + i * 8u + head, b = ordinal >> 2;
+      token[i] = b < kept ? 4u * selected[row * 512u + b] + (ordinal & 3u)
+                          : min(end - 1u, 4u * complete + (ordinal & 3u));
+    }
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16u; ++i)
+      score[i] = 0.f;
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < 4u; ++d) {
+      vec<half, 8> a = qreg[d];
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16u; ++j)
+        q[j] = (j & 7u) < 4u ? a[(j >> 3) * 4u + (j & 3u)] : half(0);
+      uint ch = ch_base + d * 32u;
+      uint woff = (ch >> 3) * 4u, soff = 128u + (ch >> 4) * 2u;
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 4u; ++r) {
+        device const uchar *kr = kbase + ulong(token[r]) * NVFP4_ROW_BYTES;
+        uint kw = *(device const uint *)(kr + woff);
+        half ks = *(device const half *)(kr + soff);
+        vec<half, 8> b = nvfp4_decode8_h(kw, ks);
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 8u; ++j)
+          k[(j >> 2) * 16u + r * 4u + (j & 3u)] = b[j];
+      }
+      dots.run(q, k, score);
+    }
+    uint buf = step & 1u;
+    float prob[8], tile_peak = -INFINITY;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j)
+      exchange[buf][half_dim][lane][j] = score[(j >> 2) * 8u + (j & 3u)];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      float logit =
+          (score[(j >> 2) * 8u + (j & 3u)] + exchange[buf][1u - half_dim][lane][j]) *
+          (1.44269504089f / 16.f);
+      prob[j] =
+          first + (j >> 2) * 16u + col + (j & 3u) < visible ? logit : -INFINITY;
+      tile_peak = max(tile_peak, prob[j]);
+    }
+    tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 1));
+    tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 8));
+    float next = max(largest, tile_peak), adjust = fast::exp2(largest - next),
+          mass = 0.f;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      prob[j] = fast::exp2(prob[j] - next);
+      mass += prob[j];
+    }
+    mass += simd_shuffle_xor(mass, 1);
+    mass += simd_shuffle_xor(mass, 8);
+    denom = fma(denom, adjust, mass);
+    largest = next;
+    if (simd_any(adjust != 1.f)) {
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16u; ++j) {
+        c0[j] *= adjust;
+        c1[j] *= adjust;
+        c2[j] *= adjust;
+        c3[j] *= adjust;
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      w[j] = half(prob[j]);
+      w[8u + j] = half(prob[4u + j]);
+      w[4u + j] = w[12u + j] = half(0);
+    }
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < 4u; ++t) {
+      uint ch = ch_base + t * 32u;
+      uint woff = (ch >> 3) * 4u, soff = 128u + (ch >> 4) * 2u;
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 2u; ++r) {
+        device const uchar *vr0 = vbase + ulong(token[r]) * NVFP4_ROW_BYTES;
+        device const uchar *vr1 = vbase + ulong(token[2u + r]) * NVFP4_ROW_BYTES;
+        vec<half, 8> d0 = nvfp4_decode8_h(*(device const uint *)(vr0 + woff),
+                                          *(device const half *)(vr0 + soff));
+        vec<half, 8> d1 = nvfp4_decode8_h(*(device const uint *)(vr1 + woff),
+                                          *(device const half *)(vr1 + soff));
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 8u; ++j) {
+          uint pos = (j >> 2) * 8u + r * 4u + (j & 3u);
+          v[pos] = d0[j];
+          v[16u + pos] = d1[j];
+        }
+      }
+      if (t == 0u)
+        weighted.run(w, v, c0);
+      else if (t == 1u)
+        weighted.run(w, v, c1);
+      else if (t == 2u)
+        weighted.run(w, v, c2);
+      else
+        weighted.run(w, v, c3);
+    }
+  }
+  float inv_denom = 1.f / denom;
+  uint head_idx = (row * 2u + kv) * 8u + head;
+  uint gbase = head_idx * 512u + 256u + ch_base;
+  uint obase = head_idx * 256u + ch_base;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8u; ++j) {
+    uint slot = (j >> 2) * 8u + (j & 3u);
+    out[obase + j] =
+        B(c0[slot] * inv_denom) * gate_probability(qgate[gbase + j]);
+    out[obase + 32u + j] =
+        B(c1[slot] * inv_denom) * gate_probability(qgate[gbase + 32u + j]);
+    out[obase + 64u + j] =
+        B(c2[slot] * inv_denom) * gate_probability(qgate[gbase + 64u + j]);
+    out[obase + 96u + j] =
+        B(c3[slot] * inv_denom) * gate_probability(qgate[gbase + 96u + j]);
   }
 }

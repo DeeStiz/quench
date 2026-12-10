@@ -47,7 +47,7 @@ static int usage(const char *message) {
           "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] "
           "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
-          "[--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
+          "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
           "[--metallib PATH]\n",
           message);
   return 2;
@@ -106,6 +106,14 @@ int main(int argc, char **argv) {
       o.scratch_limit = (uint64_t)(gib * (1ull << 30));
     } else if (!strcmp(a, "--metallib") && i + 1 < argc) {
       snprintf(metallib, sizeof metallib, "%s", argv[++i]);
+    } else if (!strcmp(a, "--kv-cache") && i + 1 < argc) {
+      const char *v = argv[++i];
+      if (!strcmp(v, "nvfp4"))
+        o.kv_cache_q4 = 1;
+      else if (!strcmp(v, "bf16"))
+        o.kv_cache_q4 = 0;
+      else
+        return usage("invalid --kv-cache (use bf16 or nvfp4)");
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
     } else if (!strcmp(a, "--copy-drafts")) {

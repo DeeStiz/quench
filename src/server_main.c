@@ -40,7 +40,7 @@ enum { IM_END = 248046, END_OF_TEXT = 248044, MAX_HEADER = 65536,
 typedef struct {
   const char *model, *metallib, *name, *key;
   uint32_t capacity;
-  int reuse;
+  int reuse, kv_cache_q4;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
@@ -482,7 +482,8 @@ static int reopen(server *s) {
                          .batch_verify = 1, .vocab_limit = 32768,
                          .copy_gram = 8, .prewarm = 1, .overlap = 1,
                          .park_count = s->cfg->park,
-                         .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30))};
+                         .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
+                         .kv_cache_q4 = s->cfg->kv_cache_q4};
   s->engine = qd_engine_open(s->cfg->model, s->cfg->metallib, &o, error,
                              sizeof error);
   if (!s->engine)
@@ -765,6 +766,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
+          "[--kv-cache bf16|nvfp4] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
@@ -833,7 +835,14 @@ int main(int argc, char **argv) {
       cfg.presence = strtod(value, NULL);
     else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
-    else
+    else if (!strcmp(a, "--kv-cache")) {
+      if (!strcmp(value, "nvfp4"))
+        cfg.kv_cache_q4 = 1;
+      else if (!strcmp(value, "bf16"))
+        cfg.kv_cache_q4 = 0;
+      else
+        return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
+    } else
       return usage_exit("unknown option");
   }
   if (cfg.capacity < 64 || cfg.capacity > QD_ENGINE_MAX_CAPACITY)
@@ -858,8 +867,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
-  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s) after %.1f s",
-      cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off", now() - t0);
+  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s) after %.1f s",
+      cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off",
+      cfg.kv_cache_q4 ? "nvfp4" : "bf16", now() - t0);
   // Within cfg.warm seconds of a request, a small submission each second keeps
   // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
   // request.

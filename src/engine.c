@@ -353,12 +353,13 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
   // and consumed immediately by normalize_rope). index and positions are only
   // read for the trailing incomplete 4-token block [len & ~3u .. len - 1], so
   // we park only those <= 3 rows per saved point instead of all len positions.
-  static const struct {
+  uint32_t kv_unit = qd_model_has_quant_kv(e->model) ? 160u : 512u;
+  const struct {
     const char *name;
     uint32_t heads, per, unit;
     int optional, tail_only;
-  } shapes[] = {{"keys", 2, 1, 512, 0, 0},
-                {"values", 2, 1, 512, 0, 0},
+  } shapes[] = {{"keys", 2, 1, kv_unit, 0, 0},
+                {"values", 2, 1, kv_unit, 0, 0},
                 {"index", 1, 1, 256, 0, 1},
                 {"positions", 1, 1, 4, 0, 1},
                 {"bank", 1, 4, 256, 1, 0}};
@@ -441,6 +442,9 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
     qd_model_fast_decode(e->model, 1);
+    const char *kv_env = getenv("QUENCH_KV_CACHE");
+    if (o->kv_cache_q4 || (kv_env && !strcmp(kv_env, "nvfp4")))
+      qd_model_quant_kv(e->model, 1);
     if (o->depth && o->batch_verify)
       qd_model_deferred_delta(e->model, 1);
   }
