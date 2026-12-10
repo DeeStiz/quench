@@ -255,16 +255,19 @@ kernel void select_blocks_wide(device const float *scores, device uint *selected
     return;
   }
   threadgroup atomic_uint hist[256];
-  threadgroup uint prefix, mask, rank, above;
+  threadgroup uint prefix, mask, rank, above, done;
   threadgroup uint sums[32], ties[32];
   if (!tid) {
     prefix = 0;
     mask = 0;
     rank = 512;
     above = 0;
+    done = 0;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int shift = 24; shift >= 0; shift -= 8) {
+    if (done)
+      break;
     if (tid < 256)
       atomic_store_explicit(hist + tid, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -308,6 +311,8 @@ kernel void select_blocks_wide(device const float *scores, device uint *selected
       mask |= 255u << shift;
       rank = want - higher;
       above += higher;
+      if (k == want - higher)
+        done = 1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -728,6 +733,177 @@ kernel void attention_selected(device const B *query, device const B *keys,
 SELECTED(0, "attention_selected")
 SELECTED(1, "attention_selected_prefetch")
 SELECTED(2, "attention_selected_prefetch_values")
+
+// Fast prefill sparse attention:
+// 1. Hoists Q loads out of the 64-iteration `first` loop into registers.
+// 2. Uses double-buffered `exchange` (1 TG barrier per 32-key tile, not 2).
+// 3. Packs all 32 FP16 softmax probabilities into ONE 16x32x32 NAX P*V step
+//    per 32-channel output block (4 matmuls/tile instead of 8, no V dup).
+// 4. Fuses normalization (/ denom) and SiLU output gate directly into BF16
+//    output, eliminating the 34 MiB FP32 partial buffer, 338 MiB/chunk DRAM
+//    traffic, and 10 attention_gate dispatches/barriers.
+// Grid: (rows, 2, 1), width 64 (2 simdgroups, 128 output channels each).
+kernel void attention_selected_fast(device const B *query,
+                                    device const B *keys,
+                                    device const B *values,
+                                    device const uint *selected,
+                                    device const B *qgate,
+                                    device B *out, PARAM, GROUP, LANE,
+                                    uint half_dim
+                                    [[simdgroup_index_in_threadgroup]]) {
+  constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
+  constexpr auto qt = matmul2d_descriptor(16, 32, 32, false, true, true, mode);
+  constexpr auto vt = matmul2d_descriptor(16, 32, 32, false, false, true, mode);
+  matmul2d<qt, execution_simdgroup> dots;
+  matmul2d<vt, execution_simdgroup> weighted;
+  auto q = dots.get_left_input_cooperative_tensor<B, B, float>();
+  auto k = dots.get_right_input_cooperative_tensor<B, B, float>();
+  auto w = weighted.get_left_input_cooperative_tensor<half, B, float>();
+  auto v = weighted.get_right_input_cooperative_tensor<half, B, float>();
+  auto score =
+      dots.get_destination_cooperative_tensor<decltype(q), decltype(k), float>();
+  using Acc = decltype(weighted.get_destination_cooperative_tensor<
+                       decltype(w), decltype(v), float>());
+  Acc c0, c1, c2, c3;
+  uint head = fragment_row(lane), col = fragment_column(lane), row = g.x,
+       kv = g.y;
+  uint end = p[0] + row + 1, complete = end / 4, kept = min(complete, 512u),
+       total = p[0] + p[1];
+  uint stride = p[2] ? p[2] : total;
+  uint visible = 4 * kept + end % 4;
+  device const B *qbase =
+      query + ((row * 2 + kv) * 8 + head) * 256 + half_dim * 128 + 2 * col;
+  device const B *kbase = keys + kv * stride * 256 + half_dim * 128 + 2 * col;
+  device const B *vbase = values + kv * stride * 256 + half_dim * 128 + 2 * col;
+
+  // Hoist Q out of the `first` loop (4 x vec<B, 8> = 16 regs, read once).
+  vec<B, 8> qreg[4];
+#pragma clang loop unroll(full)
+  for (uint d = 0; d < 4; d++)
+    qreg[d] = *(device const vec<B, 8> *)(qbase + d * 32);
+
+  threadgroup float exchange[2][2][32][8];
+  float largest = -INFINITY, denom = 0;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; i++) {
+    c0[i] = 0;
+    c1[i] = 0;
+    c2[i] = 0;
+    c3[i] = 0;
+  }
+
+  uint step = 0;
+  for (uint first = 0; first < visible; first += 32, ++step) {
+    uint token[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; i++) {
+      uint ordinal = first + i * 8 + head, b = ordinal / 4;
+      token[i] = b < kept ? 4 * selected[row * 512 + b] + ordinal % 4
+                          : min(end - 1, 4 * complete + ordinal % 4);
+    }
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; i++)
+      score[i] = 0;
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < 4; d++) {
+      vec<B, 8> a = qreg[d];
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16; j++)
+        q[j] = j % 8 < 4 ? a[(j / 8) * 4 + j % 4] : B(0);
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 4; r++) {
+        auto b = *(device const vec<B, 8> *)(kbase + token[r] * 256 + d * 32);
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; j++)
+          k[(j / 4) * 16 + r * 4 + j % 4] = b[j];
+      }
+      dots.run(q, k, score);
+    }
+    uint buf = step & 1;
+    float prob[8], tile_peak = -INFINITY;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++)
+      exchange[buf][half_dim][lane][j] = score[(j / 4) * 8 + j % 4];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++) {
+      float logit =
+          (score[(j / 4) * 8 + j % 4] + exchange[buf][1 - half_dim][lane][j]) *
+          (1.44269504089f / 16.f);
+      prob[j] =
+          first + (j / 4) * 16 + col + j % 4 < visible ? logit : -INFINITY;
+      tile_peak = max(tile_peak, prob[j]);
+    }
+    tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 1));
+    tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 8));
+    float next = max(largest, tile_peak), adjust = fast::exp2(largest - next),
+          mass = 0;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8; j++) {
+      prob[j] = fast::exp2(prob[j] - next);
+      mass += prob[j];
+    }
+    mass += simd_shuffle_xor(mass, 1);
+    mass += simd_shuffle_xor(mass, 8);
+    denom = fma(denom, adjust, mass);
+    largest = next;
+    if (simd_any(adjust != 1.f)) {
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 16; j++) {
+        c0[j] *= adjust;
+        c1[j] *= adjust;
+        c2[j] *= adjust;
+        c3[j] *= adjust;
+      }
+    }
+    // Single-pass 32-key P*V: K=0..15 holds keys 0..15 (prob[0..3]),
+    // K=16..31 holds keys 16..31 (prob[4..7]). Halves NAX P*V matmuls!
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; j++) {
+      w[j] = half(prob[j]);
+      w[8 + j] = half(prob[4 + j]);
+      w[4 + j] = w[12 + j] = half(0);
+    }
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < 4; t++) {
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 2; r++) {
+        auto d0 = *(device const vec<B, 8> *)(vbase + token[r] * 256 + t * 32);
+        auto d1 = *(device const vec<B, 8> *)(vbase + token[2 + r] * 256 + t * 32);
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; j++) {
+          uint pos = (j / 4) * 8 + r * 4 + j % 4;
+          v[pos] = d0[j];
+          v[16 + pos] = d1[j];
+        }
+      }
+      if (t == 0)
+        weighted.run(w, v, c0);
+      else if (t == 1)
+        weighted.run(w, v, c1);
+      else if (t == 2)
+        weighted.run(w, v, c2);
+      else
+        weighted.run(w, v, c3);
+    }
+  }
+  float inv_denom = 1.f / denom;
+  uint head_idx = (row * 2 + kv) * 8 + head;
+  uint gbase = head_idx * 512 + 256 + half_dim * 128 + 2 * col;
+  uint obase = head_idx * 256 + half_dim * 128 + 2 * col;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 8; j++) {
+    uint slot = (j / 4) * 8 + j % 4;
+    out[obase + j] =
+        B(c0[slot] * inv_denom) * gate_probability(qgate[gbase + j]);
+    out[obase + 32 + j] =
+        B(c1[slot] * inv_denom) * gate_probability(qgate[gbase + 32 + j]);
+    out[obase + 64 + j] =
+        B(c2[slot] * inv_denom) * gate_probability(qgate[gbase + 64 + j]);
+    out[obase + 96 + j] =
+        B(c3[slot] * inv_denom) * gate_probability(qgate[gbase + 96 + j]);
+  }
+}
 
 // The short masked attention path uses the original token position to assign
 // partitions. Compacting the winning keys first changes BF16 rounding.

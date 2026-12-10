@@ -205,6 +205,8 @@ static const qd_signature signatures[] = {
     {"projection_128x64", 3, BIT(2), 0},
     {"affine_staged_q4_glu_dual", 10, BIT(4),
      BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
+    // Step 7 fused prefill sparse attention.
+    {"attention_selected_fast", 6, BIT(5), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

@@ -80,7 +80,7 @@ typedef struct {
 } layer;
 
 typedef struct {
-  uint32_t packed, scale, conv_state, conv1d;
+  uint32_t packed, packed_alt, scale, conv_state, conv1d;
   affine key, value;
   uint32_t norm_key, norm_query, norm_conv;
 } ple;
@@ -140,6 +140,7 @@ struct qd_model {
   uint32_t pending_delta;
   // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
   int fast_decode;
+  uint32_t ple_slot;
   // GPU top-64 and stochastic draft sampling (own_state + has_batch).
   int has_topk, sampling_mode;
   qd_sampling sample;
@@ -543,6 +544,9 @@ int qd_prepare(qd_model *m) {
   if (m->own_state && !slot(m, "ple.packed")->name)
     role(m, (uint64_t)chunk * 16 * 80, "ple.packed");
   p->packed = need(m, 16 * 80, "ple.packed");
+  p->packed_alt = m->own_state
+                      ? role(m, (uint64_t)chunk * 16 * 80, "ple.packed.1")
+                      : p->packed;
   {
     const binding *packed = find(m, "ple.packed");
     m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
@@ -1409,11 +1413,22 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
     uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
     OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
        P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+    if (m->fast_decode && m->wide_select)
+      OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1,
+         1, 1024);
+    else
+      OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1,
+         256);
+  }
+  uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
+  if (m->fast_decode && sparse && rows >= 32) {
+    OP(m, "attention_selected_fast",
+       B(q, a->keys, a->values, picks, query, gated),
+       P(start, rows, m->capacity), rows, 2, 1, 64);
+    return linear_large(m, gated, &a->o, rows, IN_ATTENTION);
   }
   uint32_t splits = rows >= 32 ? 1 : 8;
   uint32_t partial = alloc(m, (uint64_t)rows * 16 * splits * 258 * 4);
-  uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (sparse && rows >= 32)
     OP(m, "attention_selected", B(q, a->keys, a->values, picks, partial),
        P(start, rows, m->capacity), 2, rows, 1, 64);
@@ -1777,7 +1792,8 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   const ple *p = &m->ple;
   uint64_t padded = rows > 8 ? tile_rows(rows) : PADDED;
   uint32_t embedding = alloc(m, (rows > 8 ? padded : rows) * HIDDEN * 2);
-  FLAT(m, "ple_dequantize", B(p->packed, p->scale, embedding), rows * HIDDEN,
+  uint32_t packed = m->ple_slot ? p->packed_alt : p->packed;
+  FLAT(m, "ple_dequantize", B(packed, p->scale, embedding), rows * HIDDEN,
        P(rows));
   uint32_t key = ple_project(m, embedding, &p->key, rows);
   uint32_t values = ple_project(m, embedding, &p->value, rows);
@@ -1984,6 +2000,10 @@ int qd_model_has_deferred_delta(const qd_model *m) {
 
 void qd_model_pending_delta(qd_model *m, uint32_t count) {
   m->pending_delta = count;
+}
+
+void qd_model_ple_slot(qd_model *m, uint32_t slot) {
+  m->ple_slot = slot ? 1u : 0u;
 }
 
 void qd_model_fast_decode(qd_model *m, int on) {

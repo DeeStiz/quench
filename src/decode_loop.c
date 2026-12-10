@@ -87,7 +87,8 @@ typedef struct {
 
 struct qd_decoder {
   qd_model *model;
-  uint32_t ids, positions, token, packed;
+  uint32_t ids, positions, token, packed, packed_alt;
+  int has_packed_alt;
   uint32_t position, bank, history[2];
   // PLE n-gram tables.
   uint64_t eos, multipliers[3], sizes[HEADS], offsets[HEADS];
@@ -194,6 +195,7 @@ qd_decoder *qd_decoder_new(qd_model *m) {
     qd_decoder_free(d);
     return NULL;
   }
+  d->has_packed_alt = !qd_binding(m, "ple.packed.1", &d->packed_alt);
   return d;
 }
 
@@ -296,12 +298,13 @@ static void advance_history(qd_decoder *d, uint32_t history[2],
   }
 }
 
-// NGramRows.indices for rows tokens after d->history: the file pieces of
+// NGramRows.indices for rows tokens after history: the file pieces of
 // each token's 16 rows, packed row after row.
-static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
+static int ple_plan_from(qd_decoder *d, const uint32_t history[2],
+                         const uint32_t *tokens, uint32_t rows) {
   if (rows > d->max_rows)
     return fail(d, "more PLE rows than the largest chunk");
-  uint64_t older = d->history[0], last = d->history[1];
+  uint64_t older = history[0], last = history[1];
   d->pieces = 0;
   for (uint32_t r = 0; r < rows; ++r) {
     uint64_t token = tokens[r];
@@ -338,9 +341,13 @@ static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
   return 0;
 }
 
-// Read the planned rows on a background queue while the graph is encoded.
-static int ple_start(qd_decoder *d) {
-  uint8_t *packed = stage_data(d->packed);
+static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
+  return ple_plan_from(d, d->history, tokens, rows);
+}
+
+// Read the planned rows into `packed_handle` on a background queue.
+static int ple_start_into(qd_decoder *d, uint32_t packed_handle) {
+  uint8_t *packed = stage_data(packed_handle);
   if (!packed)
     return fail(d, "unmapped PLE row buffer");
   d->reading = 1;
@@ -359,6 +366,9 @@ static int ple_start(qd_decoder *d) {
                        });
   return 0;
 }
+
+// Read the planned rows on a background queue while the graph is encoded.
+static int ple_start(qd_decoder *d) { return ple_start_into(d, d->packed); }
 
 // Wait for the rows. Returns nonzero on a short read.
 static int ple_finish(void *context) {
@@ -585,6 +595,7 @@ static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
 
 static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
                          int verify, uint32_t *next);
+static int finish_slot(qd_decoder *d, uint32_t slot);
 
 // Append rows (1-4) trunk tokens. verify writes row r's greedy ID to
 // vocab.row_token.<r> (NativeTarget.verify) and, for more than one row, keeps
@@ -816,14 +827,22 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
   if (d->carry && d->mtp && prime_head(d, d->carry_hidden, ids, 1))
     return -1;
   d->carry = 0;
+  int overlap_ple = d->has_packed_alt && chunk_count > 1 && !stage_profiling() &&
+                    !d->in_flight_count && !stage_slots_busy();
   uint32_t done = 0, rows = 0;
+  if (overlap_ple && (ple_plan(d, ids, chunks[0]) || ple_start_into(d, d->packed)))
+    return -1;
   for (uint32_t c = 0; c < chunk_count; ++c, done += rows) {
     rows = chunks[c];
     const uint32_t *tokens = ids + done;
     int last = c + 1 == chunk_count;
     double t0 = now();
-    if (ple_plan(d, tokens, rows) || ple_start(d))
+    uint32_t pbuf = overlap_ple ? (c & 1u) : 0u;
+    qd_model_ple_slot(d->model, pbuf);
+    if (!overlap_ple && (ple_plan(d, tokens, rows) || ple_start(d))) {
+      qd_model_ple_slot(d->model, 0);
       return -1;
+    }
     uint32_t n;
     int status = qd_build_prefill(d->model, d->position, d->bank, rows, last,
                                   d->ops, MAX_OPS, &n);
@@ -832,6 +851,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     if (status || !in || !positions) {
       fail(d, status ? qd_error(d->model) : "unmapped input buffer");
       ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
       return -1;
     }
     for (uint32_t r = 0; r < rows; ++r) {
@@ -840,11 +860,49 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     double t1 = now();
     d->phases[0] += t1 - t0;
-    status = submit(d, n, ple_finish, t1);
-    if (status) {
-      if (status == -1)
+    if (overlap_ple) {
+      const uint32_t start = 0;
+      variant *used[1];
+      if (replay_segments(d, &start, 1, n, used, 0)) {
         ple_finish(d);
-      return -1;
+        qd_model_ple_slot(d->model, 0);
+        return -1;
+      }
+      d->phases[1] += now() - t1;
+      int encoded = stage_encode_slot(0, 0, n, d->plan);
+      stage_truncate_ops(0);
+      if (encoded || ple_finish(d) || stage_commit_slot(0)) {
+        d->broken = 1;
+        qd_model_ple_slot(d->model, 0);
+        if (!d->error[0])
+          fail(d, "cannot submit prefill chunk");
+        return -1;
+      }
+      // Overlap chunk c+1's PLE gather with chunk c executing on the GPU.
+      if (!last) {
+        uint32_t next_hist[2] = {d->history[0], d->history[1]};
+        advance_history(d, next_hist, tokens, rows);
+        uint32_t next_buf = (1u - pbuf) ? d->packed_alt : d->packed;
+        if (ple_plan_from(d, next_hist, ids + done + rows, chunks[c + 1]) ||
+            ple_start_into(d, next_buf)) {
+          stage_wait_slot(0);
+          qd_model_ple_slot(d->model, 0);
+          return -1;
+        }
+      }
+      if (finish_slot(d, 0)) {
+        ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
+        return -1;
+      }
+    } else {
+      status = submit(d, n, ple_finish, t1);
+      if (status) {
+        if (status == -1)
+          ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
+        return -1;
+      }
     }
     advance_history(d, d->history, tokens, rows);
     d->position += rows;
@@ -852,6 +910,8 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     const uint16_t *residual = stage_data(d->residual[d->bank]);
     if (!residual) {
       d->broken = 1;
+      ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
       return fail(d, "unmapped residual buffer");
     }
     // The head learns each row's residual with the prompt ID that follows.
@@ -859,19 +919,26 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     // The head folds more than eight rows in one prime, otherwise as
     // NativeMTP.prime does.
     if (d->mtp && following > 8 && !d->prime_parts) {
-      if (prime_chunk(d, d->bank, tokens + 1, following))
+      if (prime_chunk(d, d->bank, tokens + 1, following)) {
+        ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
         return -1;
+      }
       following = 0;
     }
     for (uint32_t at = 0; d->mtp && at < following; at += 8) {
       uint32_t part = following - at < 8 ? following - at : 8;
-      if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part))
+      if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part)) {
+        ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
         return -1;
+      }
     }
     if (last) {
       *next = *(const uint32_t *)stage_data(d->token);
       if (*next >= VOCAB) {
         d->broken = 1;
+        qd_model_ple_slot(d->model, 0);
         return fail(d, "nonfinite vocabulary logits");
       }
       if (hidden)
@@ -880,6 +947,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     if (seconds)
       seconds[c] = now() - t0;
   }
+  qd_model_ple_slot(d->model, 0);
   return 0;
 }
 

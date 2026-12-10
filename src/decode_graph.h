@@ -88,6 +88,8 @@ int qd_model_has_fast_decode(const qd_model *m);
 // Number of accepted rows from the previous rejected verify block for the next
 // qd_build_verify_rows to replay in registers (patched param, no new variants).
 void qd_model_pending_delta(qd_model *m, uint32_t count);
+// Select active PLE packed buffer slot (0 or 1) for chunk c+1 prefill overlap.
+void qd_model_ple_slot(qd_model *m, uint32_t slot);
 uint32_t qd_model_rows(const qd_model *m);
 
 // The memory guard: building a graph fails, before anything is submitted,
