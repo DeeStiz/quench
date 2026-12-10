@@ -1123,6 +1123,109 @@ kernel void hc_window_up8_mix(device const B *x, device const uchar *codes,
     out[row * 2048 + col] = B(((terms[0] + terms[1]) + (terms[2] + terms[3])) * .25f);
 }
 
+// hc_window_down8_low for R rows in one threadgroup: each code byte is read
+// once and applied to every row. Each row repeats hc_window_down8_low's
+// arithmetic exactly (the same lane owns the same elements; dot, total, sum and
+// the four-part reduction run in the same order). p: k, n, group.
+template <uint R>
+kernel void hc_window_down8_low_rows(device const B *x, device const uchar *codes,
+                                     device const FileBF16 *scales, device const FileBF16 *biases,
+                                     device B *out, PARAM, GROUP, LANE,
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint n = p[1], group = p[2], col = g.x * 4 + sg / 4, part = sg % 4;
+  uint begin = part * 2048;
+  float sum[R];
+  for (uint r = 0; r < R; ++r)
+    sum[r] = 0;
+  for (uint j = begin + lane * 8; j < begin + 2048; j += 256) {
+    float dot[R], total[R];
+    for (uint r = 0; r < R; ++r)
+      dot[r] = total[r] = 0;
+    uint base = col * 8192 + j;
+    for (uint t = 0; t < 8; ++t) {
+      float c = float(codes[base + t]);  // weights may sit at any byte offset
+      for (uint r = 0; r < R; ++r) {
+        float v = x[r * 8192 + j + t];
+        dot[r] = fma(v, c, dot[r]);
+        total[r] += v;
+      }
+    }
+    float s = float(scales[base / group]), b = float(biases[base / group]);
+    for (uint r = 0; r < R; ++r)
+      sum[r] += fma(s, dot[r], b * total[r]);
+  }
+  threadgroup float partial[R][16];
+  for (uint r = 0; r < R; ++r) {
+    float value = simd_sum(sum[r]);
+    if (!lane) partial[r][sg] = value;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!part && !lane && col < n)
+    for (uint r = 0; r < R; ++r) {
+      float z = (((partial[r][sg] + partial[r][sg + 1]) + partial[r][sg + 2]) + partial[r][sg + 3]) * .25f;
+      out[r * n + col] = B(z / (1.f + fast::exp(-z)));
+    }
+}
+#define HC_DOWN_ROWS(R)                                                           \
+  template [[host_name("hc_window_down8_low_r" #R)]] kernel void                  \
+  hc_window_down8_low_rows<R>(device const B *, device const uchar *,            \
+                              device const FileBF16 *, device const FileBF16 *,  \
+                              device B *, constant uint *, uint3, uint, uint);
+HC_DOWN_ROWS(1) HC_DOWN_ROWS(2) HC_DOWN_ROWS(3) HC_DOWN_ROWS(4) HC_DOWN_ROWS(5) HC_DOWN_ROWS(6) HC_DOWN_ROWS(7) HC_DOWN_ROWS(8)
+#undef HC_DOWN_ROWS
+
+// hc_window_up8_mix for R rows in one threadgroup, each row with
+// hc_window_up8_mix's arithmetic: the code bytes are read once.
+template <uint R>
+kernel void hc_window_up8_mix_rows(device const B *x, device const uchar *codes,
+                                   device const FileBF16 *scales, device const FileBF16 *biases,
+                                   device const B *normed, device B *out, PARAM, GROUP, LANE,
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint group = p[2], stream = sg, col = g.x;
+  uint j = stream * 2048 + col;
+  float sum[R];
+  for (uint r = 0; r < R; ++r)
+    sum[r] = 0;
+  for (uint i = lane * 8; i < 256; i += 256) {
+    float dot[R], total[R];
+    for (uint r = 0; r < R; ++r)
+      dot[r] = total[r] = 0;
+    uint base = j * 256 + i;
+    for (uint t = 0; t < 8; ++t) {
+      float c = float(codes[base + t]);  // weights may sit at any byte offset
+      for (uint r = 0; r < R; ++r) {
+        float v = x[r * 256 + i + t];
+        dot[r] = fma(v, c, dot[r]);
+        total[r] += v;
+      }
+    }
+    float s = float(scales[base / group]), b = float(biases[base / group]);
+    for (uint r = 0; r < R; ++r)
+      sum[r] += fma(s, dot[r], b * total[r]);
+  }
+  threadgroup float terms[R][4];
+  for (uint r = 0; r < R; ++r) {
+    float combined = 0;
+    for (ushort i = 0; i < 32; ++i)
+      combined += simd_shuffle(sum[r], i);
+    if (!lane) {
+      float gate = 1.f / (1.f + fast::exp(-combined));
+      terms[r][stream] = gate * float(normed[r * 8192 + j]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane)
+    for (uint r = 0; r < R; ++r)
+      out[r * 2048 + col] = B(((terms[r][0] + terms[r][1]) + (terms[r][2] + terms[r][3])) * .25f);
+}
+#define HC_UP_ROWS(R)                                                             \
+  template [[host_name("hc_window_up8_mix_r" #R)]] kernel void                    \
+  hc_window_up8_mix_rows<R>(device const B *, device const uchar *,              \
+                            device const FileBF16 *, device const FileBF16 *,    \
+                            device const B *, device B *, constant uint *, uint3, uint, uint);
+HC_UP_ROWS(1) HC_UP_ROWS(2) HC_UP_ROWS(3) HC_UP_ROWS(4) HC_UP_ROWS(5) HC_UP_ROWS(6) HC_UP_ROWS(7) HC_UP_ROWS(8)
+#undef HC_UP_ROWS
+
 kernel void hc_window_inject8_wide(device const B *x, device const uchar *codes,
                                    device const FileBF16 *scales, device const FileBF16 *biases,
                                    device float *out, PARAM, GROUP, LANE,

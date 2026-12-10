@@ -118,6 +118,24 @@ def case_n(kernel, n, k, bits, rows, per=0):
     return build
 
 
+def case_hc(kind, rows, fused):
+    """Hyper-connection down (8,192 -> 256, with its activation) or up (256 -> 8,192, with the stream mix) for rows rows:
+    the per-row kernels (grid y = rows) or the _r{rows} kernels that read each code byte once."""
+    def build(dev, layers):
+        k, n = (8192, 256) if kind == "down" else (256, 8192)
+        x, out = bf16(dev, rows * k, 1.0), dev.alloc(rows * 8192 * 2)
+        normed = bf16(dev, rows * 8192, 1.0)
+        sets, size = [], 0
+        for _ in range(layers):
+            w, size = affine(dev, n, k, 8, 64)
+            sets.append([x, *w, out] if kind == "down" else [x, *w, normed, out])
+        base = "hc_window_down8_low" if kind == "down" else "hc_window_up8_mix"
+        name = f"{base}_r{rows}" if fused else base
+        cols, width = (n // 4, 512) if kind == "down" else (2048, 128)
+        return [(name, b, (k, n, 64), (cols, 1 if fused else rows, 1), width) for b in sets], size
+    return build
+
+
 def case_sparse(kernel, total, splits=8):  # attention_partial: 8 splits
     """One decode row's sparse attention step at TOTAL keys (one attention layer per set)."""
     def build(dev, layers):
@@ -173,6 +191,12 @@ for label, k, n in (("qkv", 2048, 8192), ("out", 4096, 2048)):
         CASES[f"n{rows}_old {label} {k}x{n}"] = case_n(old, n, k, 8, rows)
         for per in (1, 2):
             CASES[f"n{rows}_r{per} {label} {k}x{n}"] = case_n(f"affine_vector_n{rows}_q8_r{per}", n, k, 8, rows, per)
+
+
+for kind in ("down", "up"):
+    for rows in (1, 3, 8):
+        CASES[f"hc_{kind} rows{rows} old"] = case_hc(kind, rows, False)
+        CASES[f"hc_{kind} rows{rows} new"] = case_hc(kind, rows, True)
 
 
 for total in (2100, 8300, 65000):

@@ -1049,7 +1049,22 @@ static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
   }
   const affine *down = &h->down, *up = &h->up;
   uint32_t active = alloc(m, PADDED * LOW * 2);
-  if (down->k == STREAMS && down->n == LOW) {
+  // Two to eight rows: one threadgroup reads each code byte once for every
+  // row (hc_window_down8_low_r*, hc_window_up8_mix_r*), same arithmetic.
+  static const char *const down_rows[9] = {
+      [2] = "hc_window_down8_low_r2", [3] = "hc_window_down8_low_r3",
+      [4] = "hc_window_down8_low_r4", [5] = "hc_window_down8_low_r5",
+      [6] = "hc_window_down8_low_r6", [7] = "hc_window_down8_low_r7",
+      [8] = "hc_window_down8_low_r8"};
+  static const char *const up_rows[9] = {
+      [2] = "hc_window_up8_mix_r2", [3] = "hc_window_up8_mix_r3",
+      [4] = "hc_window_up8_mix_r4", [5] = "hc_window_up8_mix_r5",
+      [6] = "hc_window_up8_mix_r6", [7] = "hc_window_up8_mix_r7",
+      [8] = "hc_window_up8_mix_r8"};
+  if (down->k == STREAMS && down->n == LOW && rows >= 2) {
+    OP(m, down_rows[rows], B(norm, down->w, down->s, down->b, active),
+       P(down->k, down->n, down->group), down->n / 4, 1, 1, 512);
+  } else if (down->k == STREAMS && down->n == LOW) {
     OP(m, "hc_window_down8_low", B(norm, down->w, down->s, down->b, active),
        P(down->k, down->n, down->group), down->n / 4, rows, 1, 512);
   } else {
@@ -1057,7 +1072,10 @@ static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
     FLAT(m, "hc_window_low", B(low, active), rows * LOW, P(rows * LOW));
   }
   uint32_t mixed = mixed_to ? mixed_to : alloc(m, PADDED * HIDDEN * 2);
-  if (up->k == LOW && up->n == STREAMS) {
+  if (up->k == LOW && up->n == STREAMS && rows >= 2) {
+    OP(m, up_rows[rows], B(active, up->w, up->s, up->b, norm, mixed),
+       P(up->k, up->n, up->group), HIDDEN, 1, 1, 128);
+  } else if (up->k == LOW && up->n == STREAMS) {
     OP(m, "hc_window_up8_mix", B(active, up->w, up->s, up->b, norm, mixed),
        P(up->k, up->n, up->group), HIDDEN, rows, 1, 128);
   } else {
