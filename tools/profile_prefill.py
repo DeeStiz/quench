@@ -1,7 +1,7 @@
 """Profile the C engine's last prefill chunk by kernel.
 
 Usage: python tools/profile_prefill.py MODEL IDS_FILE [--count N] [--chunk 2048]
-       [--granularity precise|relaxed] [--skip PREFIXES] [--top 25]
+       [--granularity precise|relaxed] [--skip PREFIXES] [--top 25] [--build DIR]
 
 One request of the first N IDs of IDS_FILE (one generated token) runs through
 the engine in build/stage_device.dylib with GPU timestamps at the start of
@@ -32,7 +32,9 @@ def main():
     p.add_argument("ids", type=Path)
     p.add_argument("--count", type=int, default=4096)
     p.add_argument("--chunk", type=int, default=2048)
-    p.add_argument("--granularity", choices=("precise", "relaxed"), default="relaxed")
+    # Relaxed timestamps read back as zeros after the first on the M5 Max
+    # (December 10, 2026), so precise is the default.
+    p.add_argument("--granularity", choices=("precise", "relaxed"), default="precise")
     p.add_argument("--skip", default="")
     p.add_argument("--top", type=int, default=25)
     p.add_argument("--build", type=Path, default=ROOT / "build")
