@@ -136,6 +136,36 @@ def case_hc(kind, rows, fused):
     return build
 
 
+def case_moe_rows(kind, rows, same):
+    """moe_one_glu or moe_one_down for rows rows (grid z = rows), each row choosing the same 8 experts or different ones."""
+    def build(dev, layers):
+        k_in, n_out = (2048, 512) if kind == "glu" else (512, 2048)
+        x = bf16(dev, rows * (2048 if kind == "glu" else 9 * 512), 1.0)
+        out = dev.alloc(rows * 9 * max(512, 2048) * 2)
+        sets, per_expert = [], 0
+        for _ in range(layers):
+            if kind == "glu":
+                gate, per_expert = experts(dev, 512, 2048, 4, 64)
+                up, _ = experts(dev, 512, 2048, 4, 64)
+                sg, shared = affine(dev, 512, 2048, 8, 128)
+                su, _ = affine(dev, 512, 2048, 8, 128)
+                weights = [*gate, *up, *sg, *su]
+            else:
+                routed, per_expert = experts(dev, 2048, 512, 4, 64)
+                sw, shared = affine(dev, 2048, 512, 8, 128)
+                weights = [*routed, *sw]
+            chosen = rng.choice(256, 8 * rows, replace=False).astype(np.uint32)
+            if same:
+                chosen = np.tile(chosen[:8], rows)
+            ids = dev.upload(chosen)
+            sets.append([x, *weights, ids, out])
+        unique = 8 if same else 8 * rows
+        total = (2 if kind == "glu" else 1) * (unique * per_expert + shared)
+        grid = (512 // 4, 9, rows) if kind == "glu" else (2048 // 4, 9, rows)
+        return [(f"moe_one_{kind}", b, (), grid, 128) for b in sets], total
+    return build
+
+
 def case_sparse(kernel, total, splits=8):  # attention_partial: 8 splits
     """One decode row's sparse attention step at TOTAL keys (one attention layer per set)."""
     def build(dev, layers):
@@ -197,6 +227,14 @@ for kind in ("down", "up"):
     for rows in (1, 3, 8):
         CASES[f"hc_{kind} rows{rows} old"] = case_hc(kind, rows, False)
         CASES[f"hc_{kind} rows{rows} new"] = case_hc(kind, rows, True)
+
+
+for kind in ("glu", "down"):
+    for rows in (1, 3):
+        for same in (True, False):
+            if rows == 1 and not same:
+                continue
+            CASES[f"moe_{kind} rows{rows} {'same' if same else 'distinct'}"] = case_moe_rows(kind, rows, same)
 
 
 for total in (2100, 8300, 65000):
