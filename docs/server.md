@@ -20,6 +20,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--no-reuse` | reuse on | Start every request from zeroed state |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | For S seconds after a request, submit one small GPU dispatch a second so the next request does not pay the idle wake-up; 0 turns it off |
+| `--kv-cache bf16\|nvfp4` | bf16 | KV cache precision (`nvfp4` uses 160 B/head/pos = 3.2× smaller KV and parked memory, faster at 45K–65K context; `bf16` stays bit-exact) |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 
