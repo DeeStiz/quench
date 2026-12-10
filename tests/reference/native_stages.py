@@ -117,10 +117,11 @@ VERIFY_ROWS = 8
 
 
 def three_rows_kernel(rows, n, bits):
-    """decode_build.c's three_rows_kernel: affine_vector_three's arithmetic, two output rows a simdgroup."""
-    if rows != 3 or n % 4 or bits not in (4, 8):
+    """decode_build.c's three_rows_kernel: the 3- to 8-row kernels' arithmetic, two output rows a simdgroup."""
+    if not 3 <= rows <= VERIFY_ROWS or n % 4 or bits not in (4, 8):
         return None
-    return f"affine_vector_three_q{bits}_r2"
+    base = {3: "affine_vector_three", 4: "affine_vector_four"}.get(rows, f"affine_vector_n_{rows}")
+    return f"{base}_q{bits}_r2"
 
 
 def multi_row_kernel(rows):

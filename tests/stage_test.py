@@ -264,6 +264,25 @@ class StageTest(unittest.TestCase):
                 for per, out in new.items():
                     np.testing.assert_array_equal(d.read(out, (3, n), np.uint16), d.read(old, (3, n), np.uint16))
 
+    def test_n_rows_kernels_match_affine_vector_n(self):
+        d = self.d
+        rng = np.random.default_rng(126)
+        for k, n in ((512, 16), (4096, 2048)):
+            for rows in range(4, 9):
+                x = rng.normal(size=(rows, k)).astype(np.float32)
+                inputs = d.upload((x.view(np.uint32) >> 16).astype(np.uint16))
+                for bits in (4, 8):
+                    codes = d.upload(rng.integers(0, 2**32, (n, k * bits // 32), dtype=np.uint32))
+                    scales = d.upload(((rng.normal(size=(n, k // 64)).astype(np.float32) * 0.01).view(np.uint32) >> 16).astype(np.uint16))
+                    biases = d.upload(((rng.normal(size=(n, k // 64)).astype(np.float32) * 0.01).view(np.uint32) >> 16).astype(np.uint16))
+                    old, new = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
+                    d.op("affine_vector_four" if rows == 4 else f"affine_vector_n_{rows}", [inputs, codes, scales, biases, old],
+                         [k, n, bits, 64], (n, 1, 1), 32)
+                    d.op(("affine_vector_four" if rows == 4 else f"affine_vector_n_{rows}") + f"_q{bits}_r2", [inputs, codes, scales, biases, new],
+                         [k, n, bits, 64], (n // 4, 1, 1), 64)
+                    d.run()
+                    np.testing.assert_array_equal(d.read(new, (rows, n), np.uint16), d.read(old, (rows, n), np.uint16))
+
     def test_batched_affine_matches_single_row_arithmetic(self):
         d = self.d
         rng = np.random.default_rng(124)

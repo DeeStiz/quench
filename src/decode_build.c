@@ -796,15 +796,21 @@ static const char *multi_row_kernel(uint32_t rows) {
   return names[rows];
 }
 
-// The three-row verifier's projection with the bit width a compile-time
+// The verifier's projection of 3 to 8 rows with the bit width a compile-time
 // constant and two output rows a simdgroup sharing the activation loads: the
-// same arithmetic as affine_vector_three. NULL when it does not apply.
+// same arithmetic as affine_vector_three, affine_vector_four and
+// affine_vector_n_*. NULL when it does not apply.
 static const char *three_rows_kernel(uint32_t rows, uint32_t n, uint32_t bits) {
-  if (rows != 3 || n % 4)
+  static const char *const names[2][QD_VERIFY_ROWS + 1] = {
+      {[3] = "affine_vector_three_q4_r2", [4] = "affine_vector_four_q4_r2",
+       [5] = "affine_vector_n_5_q4_r2", [6] = "affine_vector_n_6_q4_r2",
+       [7] = "affine_vector_n_7_q4_r2", [8] = "affine_vector_n_8_q4_r2"},
+      {[3] = "affine_vector_three_q8_r2", [4] = "affine_vector_four_q8_r2",
+       [5] = "affine_vector_n_5_q8_r2", [6] = "affine_vector_n_6_q8_r2",
+       [7] = "affine_vector_n_7_q8_r2", [8] = "affine_vector_n_8_q8_r2"}};
+  if (rows < 3 || rows > QD_VERIFY_ROWS || n % 4 || (bits != 4 && bits != 8))
     return NULL;
-  return bits == 8 ? "affine_vector_three_q8_r2"
-         : bits == 4 ? "affine_vector_three_q4_r2"
-                     : NULL;
+  return names[bits == 8][rows];
 }
 
 static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
