@@ -768,8 +768,12 @@ class Stage:
         if down:
             # The down projection and hc_window_low in one dispatch.
             active = d.alloc(self.padded * 256 * 2)
-            d.op("hc_window_down8_low", [norm, *down[0], active], [8192, 256, down[1]],
-                 (256 // 4, r, 1), 512)
+            if 2 <= r <= 8:  # one threadgroup reads each code byte once for every row
+                d.op(f"hc_window_down8_low_r{r}", [norm, *down[0], active], [8192, 256, down[1]],
+                     (256 // 4, 1, 1), 512)
+            else:
+                d.op("hc_window_down8_low", [norm, *down[0], active], [8192, 256, down[1]],
+                     (256 // 4, r, 1), 512)
         else:
             low = self.linear(norm, "input_mix_weight_down", 8192)
             active = d.alloc(self.padded * 256 * 2) if window else low
@@ -778,8 +782,12 @@ class Stage:
         up = self.window_affine("input_mix_weight_up", 256, 8192)
         if up and window:
             # The up projection and hc_window_mix in one dispatch.
-            d.op("hc_window_up8_mix", [active, *up[0], norm, mixed], [256, 8192, up[1]],
-                 (2048, r, 1), 128)
+            if 2 <= r <= 8:
+                d.op(f"hc_window_up8_mix_r{r}", [active, *up[0], norm, mixed], [256, 8192, up[1]],
+                     (2048, 1, 1), 128)
+            else:
+                d.op("hc_window_up8_mix", [active, *up[0], norm, mixed], [256, 8192, up[1]],
+                     (2048, r, 1), 128)
         elif up:
             # The up projection and hc_combine in one dispatch (src/staged.metal).
             d.op("hc_up_combine", [active, *up[0], norm, mixed], [256, self.padded, up[1], r],

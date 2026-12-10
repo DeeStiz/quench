@@ -229,7 +229,7 @@ class ForwardDevice(Device):
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",
         "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_up8_mix", "hc_window_inject8_wide", "hc_window_down8_grouped",
-        "hc_window_down8_low", "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
+        "hc_window_down8_low", "hc_window_down8_low_r2", "hc_window_up8_mix_r2", "hc_window_down8_low_r3", "hc_window_up8_mix_r3", "hc_window_down8_low_r4", "hc_window_up8_mix_r4", "hc_window_down8_low_r5", "hc_window_up8_mix_r5", "hc_window_down8_low_r6", "hc_window_up8_mix_r6", "hc_window_down8_low_r7", "hc_window_up8_mix_r7", "hc_window_down8_low_r8", "hc_window_up8_mix_r8", "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
         "vocab_project_q6_n_6", "vocab_project_q6_n_7", "vocab_project_q6_n_8", "vocab_project_q6_nax", "vocab_project_q6_wide",
         # Large-row prefill projections.
         "affine_staged_q4", "affine_staged_q6", "affine_staged_q8", "affine_staged_q4_rows128",

@@ -69,6 +69,14 @@ def window(d, rows):
     same(d, f"hc_window_merge_norm, {rows} rows", norm[0], norm[1], rows * 8192)
     same(d, f"hc_window_down8_low, {rows} rows", active[0], active[1], rows * 256)
     same(d, f"hc_window_up8_mix, {rows} rows", mixed[0], mixed[1], rows * 2048)
+    if 2 <= rows <= 8:
+        # The multi-row kernels: each code byte read once for every row, same arithmetic.
+        active_r, mixed_r = d.alloc(padded * 256 * 2), d.alloc(padded * 2048 * 2)
+        d.op(f"hc_window_down8_low_r{rows}", [norm[0], *down, active_r], [8192, 256, 64], (64, 1, 1), 512)
+        d.op(f"hc_window_up8_mix_r{rows}", [active[0], *up, norm[0], mixed_r], [256, 8192, 64], (2048, 1, 1), 128)
+        d.run()
+        same(d, f"hc_window_down8_low_r{rows}", active[1], active_r, rows * 256)
+        same(d, f"hc_window_up8_mix_r{rows}", mixed[1], mixed_r, rows * 2048)
 
 
 def large(d, rows):
