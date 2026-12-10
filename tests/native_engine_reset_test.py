@@ -39,7 +39,8 @@ class Options(ct.Structure):
                 ("batch_verify", ct.c_int), ("reserve_last", ct.c_int), ("prewarm", ct.c_int),
                 ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64),
                 ("copy_gram", u32), ("copy_limit", u32),
-                ("prime_parts", ct.c_int)]
+                ("prime_parts", ct.c_int), ("masked_attention", ct.c_int),
+                ("park_count", u32), ("park_bytes", ct.c_uint64)]  # qd_engine_options, in order
 
 
 class Result(ct.Structure):
@@ -47,7 +48,10 @@ class Result(ct.Structure):
                 ("first_id_s", ct.c_double), ("decode_wall_s", ct.c_double), ("decode_gpu_s", ct.c_double),
                 ("chunks", u32), ("prewarm_variants", u32), ("variants", u32), ("overlapped", u32),
                 ("evictions", u32), ("mtp", u32 * 4), ("copy", u32 * 3), ("scratch_bytes", ct.c_uint64),
-                ("chunk_seconds", ct.POINTER(ct.c_double))]
+                ("chunk_seconds", ct.POINTER(ct.c_double)),
+                ("reused", u32), ("reuse_source", u32), ("generated", u32),
+                ("parked", u32), ("parked_bytes", ct.c_uint64), ("park_s", ct.c_double),
+                ("shared", u32), ("fork", u32)]  # qd_engine_result, in order
 
 
 def options(flags, capacity, variant_limit=0):
