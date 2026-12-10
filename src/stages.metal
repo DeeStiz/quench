@@ -612,6 +612,99 @@ AFFINE_THREE(8, 1)
 AFFINE_THREE(8, 2)
 AFFINE_THREE(8, 4)
 #undef AFFINE_THREE
+// affine_vector_four and affine_vector_n<N> (4 to 8 rows) with BITS a
+// compile-time constant and R adjacent output rows a simdgroup, two simdgroups
+// a threadgroup. Each output repeats their arithmetic exactly (the same lane
+// owns the same elements; dot, activation total and sum update in the same
+// order); only the activation loads and totals are shared across the R rows.
+// p: k, n, bits, group. Requires n % (2 * R) == 0.
+template <uint BITS, uint R, uint N>
+kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
+                                 device const FileBF16 *scale, device const FileBF16 *bias,
+                                 device B *out, PARAM,
+                                 uint g [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint sgs [[simdgroups_per_threadgroup]], LANE) {
+  constexpr uint per = 32 / BITS, width = 2 * per;
+  uint k = p[0], n = p[1], group = p[3];
+  uint first = (g * sgs + sg) * R;
+  if (first >= n)
+    return;
+  float sum[R][N];
+  for (uint r = 0; r < R; ++r)
+    for (uint t = 0; t < N; ++t)
+      sum[r][t] = 0;
+  for (uint start = lane * width; start < k; start += 32 * width) {
+    float v[width][N];
+    float total[N];
+    for (uint t = 0; t < N; ++t)
+      total[t] = 0;
+    for (uint word_id = 0; word_id < 2; ++word_id)
+      for (uint part = 0; part < per; part += 4) {
+        uint at = word_id * per + part;
+        for (uint j = 0; j < 4; ++j)
+          for (uint t = 0; t < N; ++t)
+            v[at + j][t] = float(x[t * k + start + at + j]);
+        for (uint t = 0; t < N; ++t) {
+          if (BITS == 8) {
+            for (uint j = 0; j < 4; ++j)
+              total[t] += v[at + j][t];
+          } else {
+            total[t] += ((v[at][t] + v[at + 1][t]) + v[at + 2][t]) + v[at + 3][t];
+          }
+        }
+      }
+    for (uint r = 0; r < R; ++r) {
+      uint base = (first + r) * k;
+      float dot[N];
+      for (uint t = 0; t < N; ++t)
+        dot[t] = 0;
+      for (uint word_id = 0; word_id < 2; ++word_id) {
+        uint word = code[(base + start) / per + word_id];
+        for (uint part = 0; part < per; part += 4) {
+          uint at = word_id * per + part;
+          for (uint t = 0; t < N; ++t) {
+            if (BITS == 8) {
+              for (uint j = 0; j < 4; ++j)
+                dot[t] = fma(v[at + j][t], float((word >> (8 * j)) & 255), dot[t]);
+            } else {
+              float partial = v[at][t] * float((word >> (4 * part)) & 15);
+              for (uint j = 1; j < 4; ++j)
+                partial = fma(v[at + j][t], float((word >> (4 * (part + j))) & 15), partial);
+              dot[t] += partial;
+            }
+          }
+        }
+      }
+      uint gr = (base + start) / group;
+      float s = float(scale[gr]), b = float(bias[gr]);
+      for (uint t = 0; t < N; ++t)
+        sum[r][t] += fma(s, dot[t], b * total[t]);
+    }
+  }
+  for (uint r = 0; r < R; ++r)
+    for (uint t = 0; t < N; ++t) {
+      float value = simd_sum(sum[r][t]);
+      if (!lane)
+        out[t * n + first + r] = B(value);
+    }
+}
+#define AFFINE_N_ROWS(NAME, BITS, R, N)                                          \
+  template [[host_name(NAME "_q" #BITS "_r" #R)]] kernel void                     \
+  affine_vector_n_rows<BITS, R, N>(device const B *, device const FileWord *,     \
+                                   device const FileBF16 *, device const FileBF16 *, \
+                                   device B *, constant uint *, uint, uint, uint, uint);
+AFFINE_N_ROWS("affine_vector_four", 4, 1, 4) AFFINE_N_ROWS("affine_vector_four", 4, 2, 4)
+AFFINE_N_ROWS("affine_vector_four", 8, 1, 4) AFFINE_N_ROWS("affine_vector_four", 8, 2, 4)
+AFFINE_N_ROWS("affine_vector_n_5", 4, 1, 5) AFFINE_N_ROWS("affine_vector_n_5", 4, 2, 5)
+AFFINE_N_ROWS("affine_vector_n_5", 8, 1, 5) AFFINE_N_ROWS("affine_vector_n_5", 8, 2, 5)
+AFFINE_N_ROWS("affine_vector_n_6", 4, 1, 6) AFFINE_N_ROWS("affine_vector_n_6", 4, 2, 6)
+AFFINE_N_ROWS("affine_vector_n_6", 8, 1, 6) AFFINE_N_ROWS("affine_vector_n_6", 8, 2, 6)
+AFFINE_N_ROWS("affine_vector_n_7", 4, 1, 7) AFFINE_N_ROWS("affine_vector_n_7", 4, 2, 7)
+AFFINE_N_ROWS("affine_vector_n_7", 8, 1, 7) AFFINE_N_ROWS("affine_vector_n_7", 8, 2, 7)
+AFFINE_N_ROWS("affine_vector_n_8", 4, 1, 8) AFFINE_N_ROWS("affine_vector_n_8", 4, 2, 8)
+AFFINE_N_ROWS("affine_vector_n_8", 8, 1, 8) AFFINE_N_ROWS("affine_vector_n_8", 8, 2, 8)
+#undef AFFINE_N_ROWS
 kernel void affine_vector_four(device const B *x, device const FileWord *code,
                                 device const FileBF16 *scale, device const FileBF16 *bias,
                                 device B *out, PARAM, GROUP, LANE) {

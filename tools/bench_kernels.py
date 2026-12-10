@@ -105,6 +105,19 @@ def case_three_rows(n, k, bits, per):
     return build
 
 
+def case_n(kernel, n, k, bits, rows, per=0):
+    """Verification projections of 4 to 8 rows: the old kernels (per=0, one simdgroup an output) or the shared-load ones."""
+    def build(dev, layers):
+        x, out = bf16(dev, rows * k, 1.0), dev.alloc(rows * n * 2)
+        sets, size = [], 0
+        for _ in range(layers):
+            w, size = affine(dev, n, k, bits, 64)
+            sets.append([x, *w, out])
+        grid, width = ((n, 1, 1), 32) if not per else ((n // (2 * per), 1, 1), 64)
+        return [(kernel, b, (k, n, bits, 64), grid, width) for b in sets], size
+    return build
+
+
 def case_sparse(kernel, total, splits=8):  # attention_partial: 8 splits
     """One decode row's sparse attention step at TOTAL keys (one attention layer per set)."""
     def build(dev, layers):
@@ -151,6 +164,15 @@ for label, k, n in (("qkv", 2048, 8192), ("z", 2048, 4096), ("out", 4096, 2048),
         CASES[f"three_q{bits} {label} {k}x{n}"] = case_three(n, k, bits)
         for per in (1, 2, 4):
             CASES[f"three_q{bits}_r{per} {label} {k}x{n}"] = case_three_rows(n, k, bits, per)
+
+
+# Verification projections of 4 and 8 rows (copied drafts), old and shared-load kernels, 8 bits.
+for label, k, n in (("qkv", 2048, 8192), ("out", 4096, 2048)):
+    for rows in (4, 8):
+        old = "affine_vector_four" if rows == 4 else f"affine_vector_n_{rows}"
+        CASES[f"n{rows}_old {label} {k}x{n}"] = case_n(old, n, k, 8, rows)
+        for per in (1, 2):
+            CASES[f"n{rows}_r{per} {label} {k}x{n}"] = case_n(f"affine_vector_n{rows}_q8_r{per}", n, k, 8, rows, per)
 
 
 for total in (2100, 8300, 65000):
