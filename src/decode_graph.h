@@ -81,6 +81,9 @@ void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
 // Call before qd_prepare.
 void qd_model_deferred_delta(qd_model *m, int on);
 int qd_model_has_deferred_delta(const qd_model *m);
+// Fast decode/verify HC and MoE kernels (fused down+inject, simd_sum up+mix,
+// shared-expert overlapped with router, fused routed gate+up and down+combine).
+void qd_model_fast_decode(qd_model *m, int on);
 // Number of accepted rows from the previous rejected verify block for the next
 // qd_build_verify_rows to replay in registers (patched param, no new variants).
 void qd_model_pending_delta(qd_model *m, uint32_t count);

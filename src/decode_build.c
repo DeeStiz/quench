@@ -138,6 +138,8 @@ struct qd_model {
   // instead of writing per-row state_snapshots (516 MiB).
   int deferred_delta;
   uint32_t pending_delta;
+  // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
+  int fast_decode;
   // Scratch buffers created so far, and the most allowed (0: no limit).
   uint64_t scratch_bytes, scratch_limit;
   int capture;     // keep each verified row's recurrent and PLE state
@@ -1063,6 +1065,35 @@ static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
   }
   const affine *down = &h->down, *up = &h->up;
   uint32_t active = alloc(m, PADDED * LOW * 2);
+  if (m->fast_decode && down->k == STREAMS && down->n == LOW &&
+      up->k == LOW && up->n == STREAMS &&
+      (!h->has_inject || (h->inject.k == STREAMS && h->inject.n == 4 && h->inject.bits == 8))) {
+    static const char *const down_inj[9] = {
+        [1] = "hc_window_down8_inject_r1", [2] = "hc_window_down8_inject_r2",
+        [3] = "hc_window_down8_inject_r3", [4] = "hc_window_down8_inject_r4",
+        [5] = "hc_window_down8_inject_r5", [6] = "hc_window_down8_inject_r6",
+        [7] = "hc_window_down8_inject_r7", [8] = "hc_window_down8_inject_r8"};
+    static const char *const up_fast[9] = {
+        [1] = "hc_window_up8_mix_fast_r1", [2] = "hc_window_up8_mix_fast_r2",
+        [3] = "hc_window_up8_mix_fast_r3", [4] = "hc_window_up8_mix_fast_r4",
+        [5] = "hc_window_up8_mix_fast_r5", [6] = "hc_window_up8_mix_fast_r6",
+        [7] = "hc_window_up8_mix_fast_r7", [8] = "hc_window_up8_mix_fast_r8"};
+    const affine *inj = h->has_inject ? &h->inject : down;
+    uint32_t injection = h->has_inject ? (injection_to ? injection_to : alloc(m, rows * 4 * 2)) : active;
+    OP(m, down_inj[rows],
+       B(norm, down->w, down->s, down->b, inj->w, inj->s, inj->b, active, injection),
+       P(down->k, down->n, down->group, inj->group),
+       h->has_inject ? 65 : 64, 1, 1, 512);
+    uint32_t mixed = mixed_to ? mixed_to : alloc(m, PADDED * HIDDEN * 2);
+    uint32_t up_cols = rows <= 4 ? 2 : 1;
+    OP(m, up_fast[rows], B(active, up->w, up->s, up->b, norm, mixed),
+       P(up->k, up->n, up->group), HIDDEN / up_cols, 1, 1, 128);
+    out.mixed = mixed;
+    out.residual = x;
+    if (h->has_inject)
+      out.injection = injection;
+    return out;
+  }
   // Two to eight rows: one threadgroup reads each code byte once for every
   // row (hc_window_down8_low_r*, hc_window_up8_mix_r*), same arithmetic.
   static const char *const down_rows[9] = {
@@ -1390,6 +1421,45 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
 // scatter the weighted sum.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
+    static const char *const routers[9] = {
+        [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
+        [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
+        [7] = "moe_router_r7", [8] = "moe_router_r8"};
+    static const char *const sh_glu[9] = {
+        [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
+        [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
+        [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
+    static const char *const sh_down[9] = {
+        [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
+        [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
+        [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+    uint32_t logits = alloc(m, PADDED * 256 * 2);
+    uint32_t sh_hidden = alloc(m, rows * 512 * 2);
+    uint32_t sh_out = alloc(m, rows * HIDDEN * 2);
+    const uint32_t *g = e->glu, *d = e->down;
+    // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
+    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+    OP(m, sh_glu[rows],
+       B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
+       NONE, 512 / 2, 1, 1, 64);
+    uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
+    // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
+    uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+    OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
+    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+       NONE, HIDDEN / 4, 1, 1, 64);
+    // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
+    uint32_t hidden = alloc(m, rows * 8 * 512 * 2);
+    OP(m, "moe_routed_glu",
+       B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
+       NONE, 512 / 4, 8, rows, 128);
+    // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
+    OP(m, "moe_routed_down_combine",
+       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+       NONE, HIDDEN / 4, rows, 1, 128);
+    return;
+  }
   uint32_t logits = alloc(m, PADDED * 256 * 2);
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
@@ -1538,6 +1608,45 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   }
   if (rows > 1 && !m->verify_rows) {
     moe_grouped(m, e, x, out, rows);
+    return;
+  }
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
+    static const char *const routers[9] = {
+        [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
+        [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
+        [7] = "moe_router_r7", [8] = "moe_router_r8"};
+    static const char *const sh_glu[9] = {
+        [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
+        [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
+        [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
+    static const char *const sh_down[9] = {
+        [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
+        [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
+        [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+    uint32_t logits = alloc(m, PADDED * 256 * 2);
+    uint32_t sh_hidden = alloc(m, rows * 512 * 2);
+    uint32_t sh_out = alloc(m, rows * HIDDEN * 2);
+    const uint32_t *g = e->glu, *d = e->down;
+    // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
+    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+    OP(m, sh_glu[rows],
+       B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
+       NONE, 512 / 2, 1, 1, 64);
+    uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
+    // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
+    uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+    OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
+    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+       NONE, HIDDEN / 4, 1, 1, 64);
+    // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
+    uint32_t hidden = alloc(m, rows * 8 * 512 * 2);
+    OP(m, "moe_routed_glu",
+       B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
+       NONE, 512 / 4, 8, rows, 128);
+    // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
+    OP(m, "moe_routed_down_combine",
+       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+       NONE, HIDDEN / 4, rows, 1, 128);
     return;
   }
   uint32_t logits = alloc(m, PADDED * 256 * 2);
@@ -1769,6 +1878,10 @@ int qd_model_has_deferred_delta(const qd_model *m) {
 
 void qd_model_pending_delta(qd_model *m, uint32_t count) {
   m->pending_delta = count;
+}
+
+void qd_model_fast_decode(qd_model *m, int on) {
+  m->fast_decode = on;
 }
 
 int qd_model_max_rows(qd_model *m, uint32_t rows) {
