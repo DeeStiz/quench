@@ -380,3 +380,84 @@ kernel void causal_conv_qk(device const B *qkv, device const B *prior,
   *(device bfloat4 *)(next + 8192 + d0) = p1;
   *(device bfloat4 *)(next + 16384 + d0) = p2;
 }
+
+// 4-lane-per-value-row FP32 DeltaNet prefill scan (Step 9):
+// 8 value rows per simdgroup, only 2 shuffles per dot product, 2x fewer Q/K
+// reads than 8-lane delta_scan_prefill, compact bfloat4 keys[8] in registers,
+// zero scratch memory, and exact FP32 state (~3e-8 vs 8-lane).
+// Grid: (16, 32, 1), width 32. p[0] = rows.
+kernel void delta_scan_prefill_4(device const B *qkv,
+                                 device const float2 *decay_beta,
+                                 device const float *prior, device float *next,
+                                 device B *out, PARAM, GROUP, LANE) {
+  uint part = lane & 3u, value = g.x * 8u + (lane >> 2), head = g.y;
+  uint srow = (head * 128u + value) * 128u + 4u * part;
+  float4 state[8];
+#pragma clang loop unroll(full)
+  for (uint tile = 0; tile < 8u; ++tile)
+    state[tile] = *(device const float4 *)(prior + srow + tile * 16u);
+  uint rows = p[0], kh = head >> 1;
+  for (uint row = 0; row < rows; ++row) {
+    uint base = row * 8192u + kh * 128u + 4u * part;
+    float2 gates = decay_beta[row * 32u + head];
+    float2 pred = 0.f;
+    bfloat4 keys[8];
+#pragma clang loop unroll(full)
+    for (uint tile = 0; tile < 8u; ++tile) {
+      keys[tile] = *(device const bfloat4 *)(qkv + base + 2048u + tile * 16u);
+      float4 k = float4(keys[tile]);
+      state[tile] *= gates.x;
+      pred = fma(state[tile].xy, k.xy, pred);
+      pred = fma(state[tile].zw, k.zw, pred);
+    }
+    float dot = pred.x + pred.y;
+    dot += simd_shuffle_xor(dot, 2);
+    dot += simd_shuffle_xor(dot, 1);
+    float diff = (float(qkv[row * 8192u + 4096u + head * 128u + value]) - dot) *
+                 gates.y;
+    float2 rd = 0.f;
+#pragma clang loop unroll(full)
+    for (uint tile = 0; tile < 8u; ++tile) {
+      float4 k = float4(keys[tile]);
+      float4 q = float4(*(device const bfloat4 *)(qkv + base + tile * 16u));
+      state[tile] = fma(k, float4(diff), state[tile]);
+      rd = fma(state[tile].xy, q.xy, rd);
+      rd = fma(state[tile].zw, q.zw, rd);
+    }
+    float y = rd.x + rd.y;
+    y += simd_shuffle_xor(y, 2);
+    y += simd_shuffle_xor(y, 1);
+    if (!part)
+      out[(row * 32u + head) * 128u + value] = B(y);
+  }
+#pragma clang loop unroll(full)
+  for (uint tile = 0; tile < 8u; ++tile)
+    *(device float4 *)(next + srow + tile * 16u) = state[tile];
+}
+
+// Vectorized bfloat4 delta_norm_gate (bit-exact to delta_norm_gate, single read
+// of value, 4 heads/TG). Grid: (rows * 8, 1, 1), width 128.
+kernel void delta_norm_gate_fast(device const B *value, device const B *z,
+                                 device const B *weight, device B *out, GROUP,
+                                 LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint base = (g.x * 4u + sg) * 128u + lane * 4u;
+  bfloat4 vb = *(device const bfloat4 *)(value + base);
+  bfloat4 zb = *(device const bfloat4 *)(z + base);
+  bfloat4 wb = *(device const bfloat4 *)(weight + lane * 4u);
+  float4 v = float4(vb);
+  float sum = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
+  float inv = rsqrt(simd_sum(sum) / 128.f + 1e-6f);
+  float fv[4] = {v.x, v.y, v.z, v.w};
+  float fz[4] = {float(zb.x), float(zb.y), float(zb.z), float(zb.w)};
+  float fw[4] = {float(wb.x), float(wb.y), float(wb.z), float(wb.w)};
+  B r[4];
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 4u; ++j) {
+    B normalized = B(fv[j] * inv);
+    B norm = B(float(normalized) * fw[j]);
+    float gate = fz[j];
+    float tail = 1.f / (1.f + precise::exp(abs(gate)));
+    r[j] = B(float(norm) * (gate < 0.f ? tail : 1.f - tail));
+  }
+  *(device bfloat4 *)(out + base) = bfloat4(r[0], r[1], r[2], r[3]);
+}

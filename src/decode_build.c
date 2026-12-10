@@ -1277,7 +1277,10 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   FLAT(m, "delta_gates", B(a, b, d->a_log, d->dt_bias, gb), rows * 32,
        P(rows, 0));
   uint32_t recur = alloc(m, (uint64_t)(rows > 8 ? padded : PADDED) * 4096 * 2);
-  if (rows >= 64)
+  if (rows >= 64 && m->fast_decode)
+    OP(m, "delta_scan_prefill_4", B(conv, gb, prev, state, recur), P(rows), 16,
+       32, 1, 32);
+  else if (rows >= 64)
     OP(m, "delta_scan_prefill", B(conv, gb, prev, state, recur), P(rows), 32,
        32, 1, 32);
   else if (deferred)
@@ -1292,8 +1295,12 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   else
     OP(m, "delta_scan", B(conv, gb, prev, state, recur), P(rows), 128, 32, 1,
        32);
-  OP(m, "delta_norm_gate", B(recur, z, d->norm, recur), NONE, rows * 32, 1, 1,
-     32);
+  if (m->fast_decode)
+    OP(m, "delta_norm_gate_fast", B(recur, z, d->norm, recur), NONE, rows * 8,
+       1, 1, 128);
+  else
+    OP(m, "delta_norm_gate", B(recur, z, d->norm, recur), NONE, rows * 32, 1, 1,
+       32);
   return rows > 8 ? linear_large(m, recur, &d->out, rows, IN_DELTA)
                   : linear_rows(m, recur, &d->out, 0, rows);
 }

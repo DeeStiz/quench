@@ -221,6 +221,9 @@ static const qd_signature signatures[] = {
     {"affine_vector_fast_q4_r8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_short_nax_fast_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_short_nax_fast_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    // Step 9 4-lane FP32 DeltaNet prefill scan and vectorized norm_gate.
+    {"delta_scan_prefill_4", 5, BIT(3) | BIT(4), 0},
+    {"delta_norm_gate_fast", 4, BIT(3), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {
