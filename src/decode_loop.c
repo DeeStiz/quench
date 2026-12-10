@@ -42,6 +42,9 @@ double stage_warm_residency(void);
 int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
                        const uint32_t *sizes, const uint64_t *targets,
                        uint32_t count, void *dst);
+const char *stage_map_ple_fd(int32_t fd, uint64_t *size);
+int stage_ple_gather_mapped(const char *const *srcs, const uint32_t *sizes,
+                            const uint64_t *targets, uint32_t count, void *dst);
 
 enum {
   MAX_OPS = 2048,
@@ -54,7 +57,7 @@ enum {
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
   MAX_SHARDS = 256,
   VOCAB = 248320,
-  COPY_TABLE = 1 << 16, // copy-draft n-gram slots (a power of two)
+  COPY_TABLE = 1 << 18, // copy-draft n-gram slots (a power of two)
   COPY_MISSES = 2,      // copy blocks rejected at once before a pause
   COPY_PAUSE = 8,       // blocks without copying after COPY_MISSES
 };
@@ -92,10 +95,13 @@ struct qd_decoder {
   int32_t fds[MAX_SHARDS][3];
   uint64_t starts[MAX_SHARDS][3], stops[MAX_SHARDS];
   uint32_t strides[MAX_SHARDS][3];
-  int ple_ready;
+  const char *shard_base[MAX_SHARDS][3];
+  uint64_t shard_limit[MAX_SHARDS][3];
+  int ple_ready, ple_mapped;
   // This step's row reads, for up to the model's largest chunk.
   uint32_t max_rows;
   int32_t *piece_fds;
+  const char **piece_srcs;
   uint64_t *piece_offsets, *piece_targets;
   uint32_t *piece_sizes, pieces;
   dispatch_group_t group;
@@ -173,11 +179,13 @@ qd_decoder *qd_decoder_new(qd_model *m) {
   d->max_rows = qd_model_rows(m);
   size_t pieces = (size_t)d->max_rows * 3 * HEADS;
   d->piece_fds = malloc(pieces * sizeof *d->piece_fds);
+  d->piece_srcs = malloc(pieces * sizeof *d->piece_srcs);
   d->piece_offsets = malloc(pieces * sizeof *d->piece_offsets);
   d->piece_targets = malloc(pieces * sizeof *d->piece_targets);
   d->piece_sizes = malloc(pieces * sizeof *d->piece_sizes);
-  if (!d->ops || !d->group || !d->piece_fds || !d->piece_offsets ||
-      !d->piece_targets || !d->piece_sizes || qd_binding(m, "io.ids", &d->ids) ||
+  if (!d->ops || !d->group || !d->piece_fds || !d->piece_srcs ||
+      !d->piece_offsets || !d->piece_targets || !d->piece_sizes ||
+      qd_binding(m, "io.ids", &d->ids) ||
       qd_binding(m, "io.positions", &d->positions) ||
       qd_binding(m, "vocab.token", &d->token) ||
       qd_binding(m, "ple.packed", &d->packed) ||
@@ -198,6 +206,7 @@ void qd_decoder_free(qd_decoder *d) {
   }
   free(d->ops);
   free(d->piece_fds);
+  free(d->piece_srcs);
   free(d->piece_offsets);
   free(d->piece_targets);
   free(d->piece_sizes);
@@ -226,6 +235,7 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
     if (!sizes[h] || offsets[h] != (h ? offsets[h - 1] + sizes[h - 1] : 0))
       return fail(d, "invalid PLE head ranges");
   d->shards = shards;
+  d->ple_mapped = 1;
   for (uint32_t s = 0; s < shards; ++s) {
     uint32_t width = 0;
     for (uint32_t j = 0; j < 3; ++j) {
@@ -233,6 +243,10 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
       d->starts[s][j] = starts[3 * s + j];
       d->strides[s][j] = strides[3 * s + j];
       width += strides[3 * s + j];
+      d->shard_base[s][j] = stage_map_ple_fd(d->fds[s][j], &d->shard_limit[s][j]);
+      uint64_t end = d->starts[s][j] + rows[s] * d->strides[s][j];
+      if (!d->shard_base[s][j] || end > d->shard_limit[s][j])
+        d->ple_mapped = 0;
     }
     if (width != ROW)
       return fail(d, "invalid PLE row width");
@@ -308,8 +322,11 @@ static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
       uint64_t at = (uint64_t)(r * HEADS + h) * ROW;
       for (uint32_t j = 0; j < 3; ++j) {
         uint32_t k = d->pieces++;
+        uint64_t off = d->starts[shard][j] + row * d->strides[shard][j];
         d->piece_fds[k] = d->fds[shard][j];
-        d->piece_offsets[k] = d->starts[shard][j] + row * d->strides[shard][j];
+        d->piece_offsets[k] = off;
+        if (d->ple_mapped)
+          d->piece_srcs[k] = d->shard_base[shard][j] + off;
         d->piece_sizes[k] = d->strides[shard][j];
         d->piece_targets[k] = at;
         at += d->strides[shard][j];
@@ -330,9 +347,15 @@ static int ple_start(qd_decoder *d) {
   d->read_status = 0;
   dispatch_group_async(d->group,
                        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                         d->read_status = stage_pread_gather(
-                             d->piece_fds, d->piece_offsets, d->piece_sizes,
-                             d->piece_targets, d->pieces, packed);
+                         d->read_status =
+                             d->ple_mapped
+                                 ? stage_ple_gather_mapped(
+                                       d->piece_srcs, d->piece_sizes,
+                                       d->piece_targets, d->pieces, packed)
+                                 : stage_pread_gather(
+                                       d->piece_fds, d->piece_offsets,
+                                       d->piece_sizes, d->piece_targets,
+                                       d->pieces, packed);
                        });
   return 0;
 }
@@ -1148,7 +1171,8 @@ static int verify_commit(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   double t0 = now();
   uint32_t *ids = stage_data(d->ids);
   int32_t *positions = stage_data(d->positions);
-  if (!ids || !positions || ple_plan(d, tokens, rows) || ple_start(d)) {
+  if (!ids || !positions ||
+      (!d->reading && (ple_plan(d, tokens, rows) || ple_start(d)))) {
     d->broken = 1;
     return ids && positions ? -1 : fail(d, "unmapped input buffer");
   }
@@ -1782,9 +1806,22 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       }
       encoded = !status;
       d->overlapped += encoded;
+      // On copy blocks all verify tokens are already known: overlap their PLE
+      // gather with the in-flight restore + head fold on the GPU.
+      if (copied && encoded) {
+        uint32_t pre_inputs[MAX_COPY + 1] = {pending};
+        memcpy(pre_inputs + 1, guesses, count * sizeof *guesses);
+        if (ple_plan(d, pre_inputs, count + 1) || ple_start(d)) {
+          finish_slot(d, 0);
+          d->broken = 1;
+          return -1;
+        }
+      }
     }
-    if (head_end(d, &o, copied ? 0 : count, head_pending, guesses))
+    if (head_end(d, &o, copied ? 0 : count, head_pending, guesses)) {
+      ple_finish(d);
       return -1;
+    }
     if (copied)
       ; // only the head's drafts are reported
     else if (drafts)

@@ -309,6 +309,7 @@ typedef struct {
   qc_parser *parser;
   // Accumulated output (not streaming) and streaming state.
   qc_buf reasoning, content;
+  qc_buf sse_reasoning, sse_content; // coalesced within one verified block
   json_t *calls;
   uint32_t call_count;
   // Stop strings over the content.
@@ -344,23 +345,44 @@ static json_t *chunk(reply *x, json_t *delta, const char *finish) {
                    "finish_reason", finish);
 }
 
+static void flush_sse(reply *x) {
+  if (x->sse_reasoning.len) {
+    sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content",
+                              x->sse_reasoning.data, x->sse_reasoning.len),
+                 NULL));
+    x->sse_reasoning.len = 0;
+  }
+  if (x->sse_content.len) {
+    sse(x, chunk(x, json_pack("{s:s%}", "content", x->sse_content.data,
+                              x->sse_content.len),
+                 NULL));
+    x->sse_content.len = 0;
+  }
+}
+
 static void out_reasoning(void *context, const char *text, size_t len) {
   reply *x = context;
   if (x->loop)
     qc_loop_feed(x->loop, text, len);
-  if (x->stream)
-    sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content", text, len), NULL));
-  else
+  if (x->stream) {
+    if (x->sse_content.len)
+      flush_sse(x);
+    qc_buf_put(&x->sse_reasoning, text, len);
+  } else {
     qc_buf_put(&x->reasoning, text, len);
+  }
 }
 
 static void deliver_content(reply *x, const char *text, size_t len) {
   if (!len)
     return;
-  if (x->stream)
-    sse(x, chunk(x, json_pack("{s:s%}", "content", text, len), NULL));
-  else
+  if (x->stream) {
+    if (x->sse_reasoning.len)
+      flush_sse(x);
+    qc_buf_put(&x->sse_content, text, len);
+  } else {
     qc_buf_put(&x->content, text, len);
+  }
 }
 
 // Content passes through the stop strings, holding back a possible start.
@@ -402,6 +424,7 @@ static void out_call(void *context, const char *name, const char *arguments) {
                            "function", "name", name, "arguments", arguments);
   ++x->call_count;
   if (x->stream) {
+    flush_sse(x);
     sse(x, chunk(x, json_pack("{s:[o]}", "tool_calls", call), NULL));
   } else {
     json_object_del(call, "index");
@@ -422,6 +445,8 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
     if (r)
       x->ended = 1; // an end ID (or a parser error)
   }
+  if (x->stream)
+    flush_sse(x);
   return x->ended || x->stopped_by_string || gone(x->c);
 }
 
@@ -605,6 +630,8 @@ static void chat(server *s, connection *c, request *r) {
     qc_parser_finish(x.parser);
     if (x.pending.len && !x.stopped_by_string)
       deliver_content(&x, x.pending.data, x.pending.len);
+    if (x.stream)
+      flush_sse(&x);
   }
   const char *finish = x.call_count ? "tool_calls"
                        : (x.ended || x.stopped_by_string) ? "stop"
@@ -670,6 +697,8 @@ static void chat(server *s, connection *c, request *r) {
   free(loop);
   qc_buf_free(&x.reasoning);
   qc_buf_free(&x.content);
+  qc_buf_free(&x.sse_reasoning);
+  qc_buf_free(&x.sse_content);
   qc_buf_free(&x.pending);
   json_decref(x.calls);
   for (uint32_t k = 0; k < x.stop_count; ++k)

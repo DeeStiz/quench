@@ -51,7 +51,20 @@ static uint32_t generation;
 static id<MTLLibrary> library;
 static id<MTL4Compiler> compiler;
 static id<MTLResidencySet> residency;
+static BOOL residencyDirty, residencyAttached;
 static NSMutableArray<id<MTLBuffer>> *buffers;
+
+static void ensure_residency(void) {
+  if (residencyDirty) {
+    [residency commit];
+    residencyDirty = NO;
+  }
+  if (!residencyAttached && queue && residency) {
+    [residency requestResidency];
+    [queue addResidencySet:residency];
+    residencyAttached = YES;
+  }
+}
 // Only mapped handles have a logical byte range within their backing buffer.
 static NSMutableDictionary<NSNumber *, NSValue *> *mappedRanges;
 static NSMutableArray<StageOp *> *ops;
@@ -97,7 +110,8 @@ static int take_constant(uint32_t *slot, uint32_t **contents,
     freeSlots = grown;
     [slabs addObject:slab];
     [residency addAllocation:slab];
-    [residency commit];
+    residencyDirty = YES;
+    ensure_residency();
     for (size_t i = 0; i < SLAB_SLOTS; ++i)
       freeSlots[freeCount++] = (uint32_t)(slotsMade + SLAB_SLOTS - 1 - i);
     slotsMade += SLAB_SLOTS;
@@ -139,6 +153,8 @@ int stage_open(const char *path) {
     ops = [NSMutableArray new];
     pipelines = [NSMutableDictionary new];
     slabs = [NSMutableArray new];
+    residencyDirty = NO;
+    residencyAttached = NO;
     freeCount = retiringCount = slotsMade = 0;
     ++generation;
     return 0;
@@ -153,6 +169,7 @@ int stage_buffer(size_t bytes) {
     if (!b)
       return -1;
     [residency addAllocation:b];
+    residencyDirty = YES;
     [buffers addObject:b];
     return (int)buffers.count - 1;
   }
@@ -194,6 +211,7 @@ int stage_map_file(int fd, uint64_t offset, size_t bytes) {
                        deallocator:^(void *base, NSUInteger n) { munmap(base, n); }];
     if (!b) { munmap(ptr, length); errno = ENOMEM; return -1; }
     [residency addAllocation:b];
+    residencyDirty = YES;
     unsigned index = (unsigned)buffers.count;
     [buffers addObject:b];
     if (!mappedRanges) mappedRanges = [NSMutableDictionary new];
@@ -372,6 +390,36 @@ int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
   return 0;
 }
 
+// Map a read-only checkpoint shard once (cached by dev/ino) for zero-syscall
+// PLE gathers. Returns NULL if the fd cannot be mapped.
+const char *stage_map_ple_fd(int32_t fd, uint64_t *size) {
+  return file_map(fd, size);
+}
+
+// Gather pre-mapped PLE pieces concurrently without per-step fstat() syscalls.
+// Groups 3 pieces (weight, scale, bias of one row-head) per task when possible
+// to cut GCD task fan-out by 3x while keeping cold SSD page faults parallel.
+int stage_ple_gather_mapped(const char *const *srcs, const uint32_t *sizes,
+                            const uint64_t *targets, uint32_t count, void *dst) {
+  if (!count)
+    return 0;
+  char *base = dst;
+  if (count % 3 == 0) {
+    uint32_t groups = count / 3;
+    dispatch_apply(groups, DISPATCH_APPLY_AUTO, ^(size_t g) {
+      size_t i = g * 3;
+      memcpy(base + targets[i], srcs[i], sizes[i]);
+      memcpy(base + targets[i + 1], srcs[i + 1], sizes[i + 1]);
+      memcpy(base + targets[i + 2], srcs[i + 2], sizes[i + 2]);
+    });
+  } else {
+    dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+      memcpy(base + targets[i], srcs[i], sizes[i]);
+    });
+  }
+  return 0;
+}
+
 uint64_t stage_bytes(void) { return gpu.currentAllocatedSize; }
 // The GPU architecture name, such as applegpu_g17s (MLX's device_info
 // "architecture"), or NULL before stage_open.
@@ -460,11 +508,10 @@ double stage_warm_residency(void) {
   if (slotPending[0])
     return -1;
   @autoreleasepool {
-    [residency commit];
+    ensure_residency();
     double start = uptime();
     [allocator reset];
     [command beginCommandBufferWithAllocator:allocator];
-    [command useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
     // One small real dispatch: clear_counts over a scratch buffer.
     id<MTLComputePipelineState> p = pipelines[@"clear_counts"];
@@ -475,7 +522,8 @@ double stage_warm_residency(void) {
     id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:td error:nil];
     if (enc && p && scratch && table) {
       [residency addAllocation:scratch];
-      [residency commit];
+      residencyDirty = YES;
+      ensure_residency();
       [table setAddress:scratch.gpuAddress atIndex:0];
       [table setAddress:scratch.gpuAddress atIndex:15];
       [enc setComputePipelineState:p];
@@ -499,7 +547,8 @@ double stage_warm_residency(void) {
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     if (scratch) {
       [residency removeAllocation:scratch];
-      [residency commit];
+      residencyDirty = YES;
+      ensure_residency();
     }
     if (failure) {
       fprintf(stderr, "%s\n", failure.description.UTF8String);
@@ -653,11 +702,10 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
     return -1;
   slotEncoded[0] = NO;
   @autoreleasepool {
-    [residency commit];
+    ensure_residency();
     double start = uptime();
     [allocator reset];
     [command beginCommandBufferWithAllocator:allocator];
-    [command useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
     if (!enc) {
       // Close the shared buffer so the next submission can begin it again.
@@ -781,11 +829,10 @@ int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
   id<MTL4CommandAllocator> alloc = slot ? second_allocator : allocator;
   id<MTL4CommandBuffer> cb = slot ? second_command : command;
   @autoreleasepool {
-    [residency commit];
+    ensure_residency();
     double start = uptime();
     [alloc reset];
     [cb beginCommandBufferWithAllocator:alloc];
-    [cb useResidencySet:residency];
     id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (!enc) {
       [cb endCommandBuffer];
@@ -934,6 +981,8 @@ void stage_close(void) {
   freeCount = retiringCount = retiringCap = slotsMade = 0;
   buffers = nil;
   pipelines = nil;
+  residencyDirty = NO;
+  residencyAttached = NO;
   residency = nil;
   compiler = nil;
   library = nil;
