@@ -17,9 +17,11 @@ December 9, 2026, M5 Max, the same protocol with up to seven copied drafts (`too
 
 Each engine repeated its output in every run; the outputs matched except doc4100, which parts at the same near-tie at position 59. One p120 Quench run was above nominal thermal state.
 
-Each extra verification row costs about 3 ms of GPU time (a block of 4 rows took 15.0 ms, 8 rows 27.4 ms on p120), against about 8.5 ms for a plain step, so a longer copy pays off once a little over a third of its drafts are accepted. Over 256 tokens with identical output, raising the limit from three to seven changed p120 from 258 to 281 tok/s, code3000 from 208 to 222, doc8300 from 196 to 211, and left doc4100 at 161. A match length of 8 stayed best (3: doc8300 133 tok/s; 12: within 1–3%).
+Each extra verification row cost about 3 ms of GPU time (a block of 4 rows took 15.0 ms, 8 rows 27.4 ms on p120), against about 8.5 ms for a plain step, so a longer copy paid off once a little over a third of its drafts were accepted. Since the multi-row kernels of #106–#108 an extra row costs about 2.05 ms (3 rows 11.4 ms, 8 rows 21.6 ms, December 10, on a 2,847-ID prompt asking for a 260-line file back unchanged); there copied drafts at limits 2 to 7 gave 246, 285, 306, 309, 319 and 326 tok/s against 208 without. Over 256 tokens with identical output, raising the limit from three to seven changed p120 from 258 to 281 tok/s, code3000 from 208 to 222, doc8300 from 196 to 211, and left doc4100 at 161. A match length of 8 stayed best (3: doc8300 133 tok/s; 12: within 1–3%).
 
 Verifying five to eight rows uses `affine_vector_n_5` to `_8` and `vocab_project_q6_n_5` to `_8`, which repeat the four-row kernels' arithmetic for each row (`tests/verify_rows_test.py` checks the bytes against `affine_vector_four` and `vocab_project_q6_four`). Attention takes the one-row plans for every verified row, so a row's verified ID does not depend on the block's row count. `tests/native_verify_test.py` covers 2 to 8 rows with every kept prefix.
+
+Longer copies (December 10): a CPU replay of the copy rule over 60 recent Codex sessions found copy blocks producing about a third of output IDs, and 42% of copy blocks at the limit of 7 accepted in full, so 9–16-row blocks may pay; see [current status](current-status.md#next) for the numbers and the open modelling step.
 
 Mixing copied and head drafts in one block was not built: a copy needs the last eight IDs to repeat, so head drafts could start it at most two IDs sooner in each repeated stretch.
 
