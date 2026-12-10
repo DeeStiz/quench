@@ -191,6 +191,12 @@ static const qd_signature signatures[] = {
     {"moe_shared_down_r8", 6, BIT(5), BIT(1) | BIT(2) | BIT(3)},
     {"moe_routed_glu", 9, BIT(8), SPAN(1, 6)},
     {"moe_routed_down_combine", 8, BIT(7), BIT(1) | BIT(2) | BIT(3)},
+    // GPU top-64 and stochastic draft sampling.
+    {"vocab_topk_pass1", 5, BIT(2) | BIT(3) | BIT(4), 0},
+    {"vocab_topk_pass2", 6, BIT(3) | BIT(4) | BIT(5), 0},
+    {"vocab_topk_sample", 10, BIT(6) | BIT(7) | BIT(8) | BIT(9), 0},
+    {"vocab_argmax_rows_p1", 3, BIT(1) | BIT(2), 0},
+    {"vocab_argmax_rows_p2", 3, BIT(2), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

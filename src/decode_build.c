@@ -140,6 +140,12 @@ struct qd_model {
   uint32_t pending_delta;
   // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
   int fast_decode;
+  // GPU top-64 and stochastic draft sampling (own_state + has_batch).
+  int has_topk, sampling_mode;
+  qd_sampling sample;
+  uint32_t vocab_seen, topk_p1_vals, topk_p1_ids, topk_p1_bad;
+  uint32_t topk_vals, topk_ids, topk_meta;
+  uint32_t draft_dist_ids[3], draft_dist_probs[3], draft_dist_n[3];
   // Scratch buffers created so far, and the most allowed (0: no limit).
   uint64_t scratch_bytes, scratch_limit;
   int capture;     // keep each verified row's recurrent and PLE state
@@ -649,6 +655,24 @@ int qd_prepare(qd_model *m) {
       m->batch_scores[r - 3] = role(m, (uint64_t)r * VOCAB * 2, "vocab.batch_scores.%u", r);
     for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j)
       m->row_tokens[j] = role(m, 4, "vocab.row_token.%u", j);
+    if (m->own_state) {
+      m->vocab_seen = role(m, ((uint64_t)VOCAB / 32 + 1) * 4, "vocab.seen");
+      m->topk_p1_vals =
+          role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 64 * 4, "vocab.topk_p1_vals");
+      m->topk_p1_ids =
+          role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 64 * 4, "vocab.topk_p1_ids");
+      m->topk_p1_bad =
+          role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 4, "vocab.topk_p1_bad");
+      m->topk_vals = role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 4, "vocab.topk_vals");
+      m->topk_ids = role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 4, "vocab.topk_ids");
+      m->topk_meta = role(m, (uint64_t)QD_VERIFY_ROWS * 4, "vocab.topk_meta");
+      for (uint32_t i = 0; i < 3; ++i) {
+        m->draft_dist_ids[i] = role(m, 64 * 4, "mtp.draft.dist_ids.%u", i);
+        m->draft_dist_probs[i] = role(m, 64 * 4, "mtp.draft.dist_probs.%u", i);
+        m->draft_dist_n[i] = role(m, 4, "mtp.draft.dist_n.%u", i);
+      }
+      m->has_topk = 1;
+    }
   }
   if (m->error[0])
     return -1;
@@ -1751,6 +1775,12 @@ static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
        P(row, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
 }
 
+static inline uint32_t f32_bits(float v) {
+  uint32_t u;
+  memcpy(&u, &v, sizeof u);
+  return u;
+}
+
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
                        uint32_t rows, int verify, int logits, qd_op *ops,
                        uint32_t max, uint32_t *count) {
@@ -1833,7 +1863,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1),
        1, 1, 1, 256);
   } else if (verify) {
-    // NativeVocabulary.encode_greedy_rows.
+    // NativeVocabulary.encode_greedy_rows (or GPU top-64 when sampling).
     uint32_t batch = rows >= 3 ? m->batch_scores[rows - 3] : 0;
     static const char *const heads[QD_VERIFY_ROWS + 1] = {
         [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
@@ -1842,16 +1872,44 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
-    for (uint32_t row = 0; row < rows; ++row) {
-      uint32_t logits = batch ? batch : m->scores;
-      uint32_t offset = batch ? row * VOCAB : 0;
-      uint32_t out = row ? m->row_tokens[row] : m->row_token;
-      if (!batch) // Verify rows follow pinned oMLX's row-exact one-row order.
-        head_project(m, 1, row);
-      OP(m, "vocab_argmax", B(logits, m->dummy, m->winners),
-         P(VOCAB, blocks, 0, offset), blocks, 1, 1, 256);
-      OP(m, "vocab_argmax", B(logits, m->winners, out), P(blocks, 1, 1, offset),
-         1, 1, 1, 256);
+    if (m->sampling_mode && m->fast_decode && m->has_topk &&
+        (batch || rows == 1)) {
+      if (!batch)
+        head_project(m, 1, 0);
+      uint32_t logits_buf = batch ? batch : m->scores;
+      uint32_t apply_seen = m->sample.presence > 0.f ? 1u : 0u;
+      uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
+      OP(m, "vocab_topk_pass1",
+         B(logits_buf, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids,
+           m->topk_p1_bad),
+         P(VOCAB, 64, pres_bits, apply_seen), 64, rows, 1, 256);
+      OP(m, "vocab_topk_pass2",
+         B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->topk_vals,
+           m->topk_ids, m->topk_meta),
+         P(64, apply_seen), 1, rows, 1, 256);
+    } else if (!m->sampling_mode && m->fast_decode && m->has_topk &&
+               (batch || rows == 1)) {
+      if (!batch)
+        head_project(m, 1, 0);
+      uint32_t logits_buf = batch ? batch : m->scores;
+      OP(m, "vocab_argmax_rows_p1",
+         B(logits_buf, m->topk_p1_vals, m->topk_p1_ids),
+         P(VOCAB, 64), 64, rows, 1, 256);
+      OP(m, "vocab_argmax_rows_p2",
+         B(m->topk_p1_vals, m->topk_p1_ids, m->topk_meta),
+         P(64), 1, rows, 1, 64);
+    } else {
+      for (uint32_t row = 0; row < rows; ++row) {
+        uint32_t logits = batch ? batch : m->scores;
+        uint32_t offset = batch ? row * VOCAB : 0;
+        uint32_t out = row ? m->row_tokens[row] : m->row_token;
+        if (!batch) // Verify rows follow pinned oMLX's row-exact one-row order.
+          head_project(m, 1, row);
+        OP(m, "vocab_argmax", B(logits, m->dummy, m->winners),
+           P(VOCAB, blocks, 0, offset), blocks, 1, 1, 256);
+        OP(m, "vocab_argmax", B(logits, m->winners, out), P(blocks, 1, 1, offset),
+           1, 1, 1, 256);
+      }
     }
   }
   m->ops = NULL;
@@ -1882,6 +1940,16 @@ void qd_model_pending_delta(qd_model *m, uint32_t count) {
 
 void qd_model_fast_decode(qd_model *m, int on) {
   m->fast_decode = on;
+}
+
+int qd_model_has_fast_decode(const qd_model *m) {
+  return m->fast_decode;
+}
+
+void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s) {
+  m->sampling_mode = on && s && s->temperature > 0.f && m->has_topk;
+  if (m->sampling_mode)
+    m->sample = *s;
 }
 
 int qd_model_max_rows(qd_model *m, uint32_t rows) {
@@ -1968,7 +2036,8 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
 // residual handle (scratch) for a prediction.
 static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
                           int predict, uint32_t vocab_limit, uint32_t ids,
-                          uint32_t hidden, uint32_t pos, uint32_t token_out) {
+                          uint32_t hidden, uint32_t pos, uint32_t token_out,
+                          int draft_idx, uint32_t rng_u_bits) {
   // A fold takes up to eight rows (NativeMTP.prime with a prefill chunk),
   // or with qd_build_prime a whole chunk.
   uint32_t most = predict ? 1 : m->max_rows > 8 ? m->max_rows : 8;
@@ -2016,11 +2085,31 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   OP(m, "vocab_project_q6",
      B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
      P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
-  uint32_t blocks = (vocab_limit + 255) / 256;
-  OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
-     P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
-  OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1), 1,
-     1, 1, 256);
+  if (draft_idx >= 0 && m->sampling_mode && m->fast_decode && m->has_topk) {
+    uint32_t dblocks = vocab_limit <= 65536 ? 32u : 64u;
+    uint32_t apply_seen = m->sample.presence > 0.f ? 1u : 0u;
+    uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
+    OP(m, "vocab_topk_pass1",
+       B(m->scores, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids,
+         m->topk_p1_bad),
+       P(vocab_limit, dblocks, pres_bits, apply_seen), dblocks, 1, 1, 256);
+    uint32_t prev0 = draft_idx >= 1 ? m->draft_token[0] : m->dummy;
+    uint32_t prev1 = draft_idx >= 2 ? m->draft_token[1] : m->dummy;
+    OP(m, "vocab_topk_sample",
+       B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->vocab_seen, prev0,
+         prev1, token_out, m->draft_dist_ids[draft_idx],
+         m->draft_dist_probs[draft_idx], m->draft_dist_n[draft_idx]),
+       P(dblocks | ((uint32_t)draft_idx << 16), vocab_limit,
+         f32_bits(m->sample.temperature), f32_bits(m->sample.top_p),
+         f32_bits(m->sample.min_p), m->sample.top_k, pres_bits, rng_u_bits),
+       1, 1, 1, 256);
+  } else {
+    uint32_t blocks = (vocab_limit + 255) / 256;
+    OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
+       P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
+    OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1),
+       1, 1, 1, 256);
+  }
   return mixer.residual;
 }
 
@@ -2035,7 +2124,7 @@ int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
   m->op_max = max;
   m->op_count = 0;
   uint32_t r = emit_head(m, offset, rows, predict, vocab_limit, m->head_ids,
-                         m->head_hidden, m->head_positions, m->token);
+                         m->head_hidden, m->head_positions, m->token, -1, 0);
   if (residual)
     *residual = r;
   m->ops = NULL;
@@ -2057,7 +2146,7 @@ int qd_build_prime(qd_model *m, uint32_t offset, uint32_t rows, uint32_t bank,
   m->op_max = max;
   m->op_count = 0;
   emit_head(m, offset, rows, 0, VOCAB, m->head_ids, m->residual[bank],
-            m->head_positions, m->token);
+            m->head_positions, m->token, -1, 0);
   m->ops = NULL;
   if (m->error[0])
     return -1;
@@ -2150,14 +2239,14 @@ int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
   if (b->fold_rows) {
     starts[(*segments)++] = m->op_count;
     emit_head(m, b->fold_offset, b->fold_rows, 0, VOCAB, m->head_ids,
-              m->head_hidden, m->head_positions, m->token);
+              m->head_hidden, m->head_positions, m->token, -1, 0);
   }
   for (uint32_t i = 0; i < b->predicts && !m->error[0]; ++i) {
     starts[(*segments)++] = m->op_count;
-    uint32_t residual =
-        emit_head(m, b->predict_offset + i, 1, 1, b->vocab_limit,
-                  i ? m->draft_token[i - 1] : m->draft_ids, m->draft_hidden[i],
-                  m->draft_positions[i], m->draft_token[i]);
+    uint32_t residual = emit_head(
+        m, b->predict_offset + i, 1, 1, b->vocab_limit,
+        i ? m->draft_token[i - 1] : m->draft_ids, m->draft_hidden[i],
+        m->draft_positions[i], m->draft_token[i], (int)i, b->draft_rng_u[i]);
     if (i + 1 < b->predicts)
       FLAT(m, "forward_copy_bf16", B(residual, m->draft_hidden[i + 1]), STREAMS,
            P(STREAMS));
