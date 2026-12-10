@@ -882,6 +882,23 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   if (rows > 1 && m->verify_rows) {
+    if (m->fast_decode && nax && n % 32 == 0 && k >= 1024 && k % 128 == 0 &&
+        ((a->bits == 8 && rows >= 5) || (a->bits == 4 && rows >= 4))) {
+      OP(m,
+         a->bits == 8 ? "affine_short_nax_fast_q8" : "affine_short_nax_fast_q4",
+         B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group, rows), n / 32, 1,
+         1, 256);
+      return y;
+    }
+    if (m->fast_decode && rows >= 5 && a->bits == 4 && k % 512 == 0 &&
+        n % 4 == 0) {
+      static const char *const fast_q4[QD_VERIFY_ROWS + 1] = {
+          [5] = "affine_vector_fast_q4_r5", [6] = "affine_vector_fast_q4_r6",
+          [7] = "affine_vector_fast_q4_r7", [8] = "affine_vector_fast_q4_r8"};
+      OP(m, fast_q4[rows], B(x, a->w, a->s, a->b, y), P(k, n, 4, a->group),
+         n / 4, 1, 1, 128);
+      return y;
+    }
     // Stage.linear under verify_rows: no short batched kernels.
     const char *three = three_rows_kernel(rows, n, a->bits);
     if (rows >= 3 && k % 512 == 0 && n % 8 == 0 && three)
@@ -897,7 +914,11 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   }
   if (rows > 1 && nax && rows >= 6 && n % 32 == 0 && k >= 1024 &&
       k % 128 == 0) {
-    OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
+    const char *kn = (m->fast_decode && (a->bits == 4 || a->bits == 8))
+                         ? (a->bits == 8 ? "affine_short_nax_fast_q8"
+                                         : "affine_short_nax_fast_q4")
+                         : "affine_short_nax";
+    OP(m, kn, B(x, a->w, a->s, a->b, y),
        P(k, n, a->bits, a->group, rows), n / 32, 1, 1, 256);
     return y;
   }
@@ -1769,7 +1790,10 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   uint32_t y = alloc(m, (uint64_t)rows * a->n * 2);
-  if (rows >= 3 && m->verify_rows && three_rows_kernel(rows, a->n, 8))
+  if (m->fast_decode && rows >= 5 && a->n % 32 == 0)
+    OP(m, "affine_short_nax_fast_q8", B(x, a->w, a->s, a->b, y),
+       P(HIDDEN, a->n, 8, 64, rows), a->n / 32, 1, 1, 256);
+  else if (rows >= 3 && m->verify_rows && three_rows_kernel(rows, a->n, 8))
     OP(m, three_rows_kernel(rows, a->n, 8), B(x, a->w, a->s, a->b, y),
        P(HIDDEN, a->n, 8, 64), a->n / 4, 1, 1, 64);
   else if (rows >= 3 && m->verify_rows)
@@ -1825,7 +1849,11 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
 // from 2, matrix unit from 6). Chunks here stay below the 17-row tiled
 // projection.
 static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
-  if (rows >= 6)
+  if (m->fast_decode && rows < 6)
+    OP(m, "vocab_project_q6_fast_r1",
+       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(VOCAB, row), (VOCAB + 7) / 8, 1, 1, 64);
+  else if (rows >= 6)
     OP(m, "vocab_project_q6_nax",
        B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
        P(row, VOCAB), VOCAB / 32, 1, 1, 256);
@@ -1933,7 +1961,23 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
         [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
         [5] = "vocab_project_q6_n_5", [6] = "vocab_project_q6_n_6",
         [7] = "vocab_project_q6_n_7", [8] = "vocab_project_q6_n_8"};
-    if (batch)
+    if (batch && m->fast_decode) {
+      if (rows == 3 || rows == 4) {
+        OP(m,
+           rows == 3 ? "vocab_project_q6_fast_r3" : "vocab_project_q6_fast_r4",
+           B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
+           P(VOCAB, 0), (VOCAB + 7) / 8, 1, 1, 64);
+      } else {
+        static const char *const nax_heads[QD_VERIFY_ROWS + 1] = {
+            [5] = "vocab_project_q6_nax_batch_r5",
+            [6] = "vocab_project_q6_nax_batch_r6",
+            [7] = "vocab_project_q6_nax_batch_r7",
+            [8] = "vocab_project_q6_nax_batch_r8"};
+        OP(m, nax_heads[rows],
+           B(m->mixed, m->head[0], m->head[1], m->head[2], batch), P(VOCAB),
+           (VOCAB + 31) / 32, 1, 1, 256);
+      }
+    } else if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
     if (m->sampling_mode && m->fast_decode && m->has_topk &&
@@ -2088,7 +2132,8 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
       OP(m, "affine_short_batch", B(normalized, a->w, a->s, a->b, out),
          P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 4, (fc_rows + 3) / 4, 1, 32);
     else
-      OP(m, "affine_short_nax", B(normalized, a->w, a->s, a->b, out),
+      OP(m, m->fast_decode ? "affine_short_nax_fast_q8" : "affine_short_nax",
+         B(normalized, a->w, a->s, a->b, out),
          P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 32, (fc_rows + 15) / 16, 1,
          256);
     fused[j] = out;
@@ -2150,9 +2195,14 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   moe_block(m, &l->moe, mlp.mixed, out, 1);
   const uint32_t mix_write[2] = {out, mlp.injection};
   hyper_out mixer = hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
-  OP(m, "vocab_project_q6",
-     B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
-     P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
+  if (m->fast_decode)
+    OP(m, "vocab_project_q6_fast_r1",
+       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(vocab_limit, 0), (vocab_limit + 7) / 8, 1, 1, 64);
+  else
+    OP(m, "vocab_project_q6",
+       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
   if (draft_idx >= 0 && m->sampling_mode && m->fast_decode && m->has_topk) {
     uint32_t dblocks = vocab_limit <= 65536 ? 32u : 64u;
     uint32_t apply_seen = m->sample.presence > 0.f ? 1u : 0u;

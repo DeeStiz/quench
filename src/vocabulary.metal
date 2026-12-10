@@ -895,3 +895,222 @@ kernel void vocab_argmax_rows_p2(device const float *in_vals,
       out_meta[row] = a;
   }
 }
+
+// ---- Fast multi-row Q6 vocabulary head (Step 8) -----------------------------
+// Wide 8-lane-per-token Q6 matvec for N = 1..8 rows:
+// - 32-bit coalesced code loads (3 uints = 16 6-bit weights), unpacked once
+//   into integer floats before the N-row loop (zero float divs/muls, 33% fewer
+//   FMAs than vocab_project_q6_*).
+// - Scale and bias applied once per 64-weight group via s*dot + b*sum.
+// - Loads bfloat4 activations from L1 inside the row loop (~30 live regs even
+//   at N = 8, eliminating the >120-reg spill in vocab_project_q6_n_8).
+// p[0] = vocab_limit, p[1] = starting row index in hidden (0 for multi-row).
+// Grid: ((vocab + 7) / 8, 1, 1), width 64.
+template <uint N>
+kernel void vocab_project_q6_fast(device const bfloat *hidden,
+                                  device const uchar *weight,
+                                  device const FileBF16 *scale,
+                                  device const FileBF16 *bias,
+                                  device bfloat *out,
+                                  constant uint *p [[buffer(15)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint vocab = p[0], row0 = p[1];
+  uint owner = lane & 7u;
+  uint token = group * 8u + sg * 4u + (lane >> 3);
+  if (token >= vocab)
+    return;
+  device const FileWord *wbase = ((device const FileWord *)weight) + token * 384u;
+  device const FileBF16 *sbase = scale + token * 32u;
+  device const FileBF16 *bbase = bias + token * 32u;
+  device const bfloat *hbase = hidden + row0 * 2048u;
+  float acc[N];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < N; ++r)
+    acc[r] = 0.f;
+
+  for (uint g = owner; g < 32u; g += 8u) {
+    float s = float(sbase[g]), b = float(bbase[g]);
+    device const FileWord *w32 = wbase + g * 12u;
+    float dot[N], sum[N];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < N; ++r) {
+      dot[r] = 0.f;
+      sum[r] = 0.f;
+    }
+    for (uint ch = 0; ch < 4u; ++ch) {
+      uint u0 = uint(w32[ch * 3u]), u1 = uint(w32[ch * 3u + 1u]),
+           u2 = uint(w32[ch * 3u + 2u]);
+      float4 q0 = float4(float(u0 & 63u), float((u0 >> 6) & 63u),
+                         float((u0 >> 12) & 63u), float((u0 >> 18) & 63u));
+      float4 q1 = float4(float((u0 >> 24) & 63u),
+                         float(((u0 >> 30) | (u1 << 2)) & 63u),
+                         float((u1 >> 4) & 63u), float((u1 >> 10) & 63u));
+      float4 q2 = float4(float((u1 >> 16) & 63u), float((u1 >> 22) & 63u),
+                         float(((u1 >> 28) | (u2 << 4)) & 63u),
+                         float((u2 >> 2) & 63u));
+      float4 q3 = float4(float((u2 >> 8) & 63u), float((u2 >> 14) & 63u),
+                         float((u2 >> 20) & 63u), float((u2 >> 26) & 63u));
+      uint k = g * 64u + ch * 16u;
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < N; ++r) {
+        device const bfloat *xr = hbase + r * 2048u + k;
+        float4 x0 = float4(*(device const bfloat4 *)(xr));
+        float4 x1 = float4(*(device const bfloat4 *)(xr + 4));
+        float4 x2 = float4(*(device const bfloat4 *)(xr + 8));
+        float4 x3 = float4(*(device const bfloat4 *)(xr + 12));
+        sum[r] += ((x0.x + x0.y) + (x0.z + x0.w)) +
+                  ((x1.x + x1.y) + (x1.z + x1.w)) +
+                  ((x2.x + x2.y) + (x2.z + x2.w)) +
+                  ((x3.x + x3.y) + (x3.z + x3.w));
+        dot[r] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, fma(q0.w, x0.w, dot[r]))));
+        dot[r] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[r]))));
+        dot[r] = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot[r]))));
+        dot[r] = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot[r]))));
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < N; ++r)
+      acc[r] += fma(s, dot[r], b * sum[r]);
+  }
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < N; ++r) {
+    float v = acc[r];
+    v += simd_shuffle_down(v, 4);
+    v += simd_shuffle_down(v, 2);
+    v += simd_shuffle_down(v, 1);
+    if (owner == 0)
+      out[r * vocab + token] = bfloat(v);
+  }
+}
+#define VOCAB_FAST(N)                                                          \
+  template [[host_name("vocab_project_q6_fast_r" #N)]] kernel void             \
+  vocab_project_q6_fast<N>(device const bfloat *, device const uchar *,        \
+                           device const FileBF16 *, device const FileBF16 *,   \
+                           device bfloat *, constant uint *, uint, uint, uint);
+VOCAB_FAST(1)
+VOCAB_FAST(3)
+VOCAB_FAST(4)
+#undef VOCAB_FAST
+
+// Multi-row Q6 vocabulary head using NAX 16x32x16 matmul2d (for N = 5..8).
+// Feeds exact integer Q6 codes (0..63 are bit-exact in BF16!) into NAX per
+// 64-element affine group, then applies s * acc_g + b * xsum in FP32 once per
+// group: zero inner-loop dequant FMAs and ~99.99% BF16 parity with scalar Q6.
+// Grid: ((vocab + 31) / 32, 1, 1), width 256.
+template <uint N>
+kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
+                                       device const uchar *weight,
+                                       device const FileBF16 *scale,
+                                       device const FileBF16 *bias,
+                                       device bfloat *out,
+                                       constant uint *p [[buffer(15)]],
+                                       uint group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint vocab = p[0];
+  device const FileWord *words = (device const FileWord *)weight;
+  uint quad = lane >> 2;
+  uint cx = ((quad & 2) | (lane & 1)) * 4u;
+  uint fm = (quad & 4) | ((lane >> 1) & 3);
+  uint first = group * 32u;
+  constexpr auto spec = matmul2d_descriptor(
+      16, 32, 16, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = mma.get_destination_cooperative_tensor<decltype(left),
+                                                    decltype(right), float>();
+  auto grp = mma.get_destination_cooperative_tensor<decltype(left),
+                                                    decltype(right), float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; ++i)
+    acc[i] = 0.f;
+  uint tok[4];
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < 2; ++t)
+    for (uint r = 0; r < 2; ++r)
+      tok[2 * t + r] = min(first + 16u * t + 8u * r + fm, vocab - 1u);
+  uint out_tok[8];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    out_tok[i] = min(first + cx + i, vocab - 1u);
+    out_tok[4u + i] = min(first + 16u + cx + i, vocab - 1u);
+  }
+
+  for (uint g = sg; g < 32u; g += 8u) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      grp[i] = 0.f;
+    float xsum = 0.f;
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 4u; ++f) {
+      uint kpos = g * 64u + f * 16u + cx;
+      bfloat4 lx = fm < N ? *(device const bfloat4 *)(hidden + fm * 2048u + kpos)
+                          : bfloat4(0);
+      left[0] = lx.x; left[1] = lx.y; left[2] = lx.z; left[3] = lx.w;
+      left[4] = left[5] = left[6] = left[7] = bfloat(0);
+      xsum += (float(lx.x) + float(lx.y)) + (float(lx.z) + float(lx.w));
+      uint bit = kpos * 6u, word = bit >> 5, shift = bit & 31u;
+#pragma clang loop unroll(full)
+      for (uint m = 0; m < 4; ++m) {
+        device const FileWord *row = words + tok[m] * 384u;
+        uint q = uint(row[word]) >> shift;
+        if (shift > 8u)
+          q |= uint(row[word + 1u]) << (32u - shift);
+        right[4u * m + 0u] = bfloat(float(q & 63u));
+        right[4u * m + 1u] = bfloat(float((q >> 6) & 63u));
+        right[4u * m + 2u] = bfloat(float((q >> 12) & 63u));
+        right[4u * m + 3u] = bfloat(float((q >> 18) & 63u));
+      }
+      mma.run(left, right, grp);
+    }
+    xsum += simd_shuffle_xor(xsum, 1);
+    xsum += simd_shuffle_xor(xsum, 8);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      uint idx0 = out_tok[i] * 32u + g;
+      uint idx1 = out_tok[4u + i] * 32u + g;
+      acc[i] += fma(grp[i], float(scale[idx0]), xsum * float(bias[idx0]));
+      acc[8u + i] +=
+          fma(grp[8u + i], float(scale[idx1]), xsum * float(bias[idx1]));
+    }
+  }
+  threadgroup float parts[7][N][32];
+  if (sg > 0 && fm < N) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      parts[sg - 1][fm][cx + i] = acc[i];
+      parts[sg - 1][fm][16u + cx + i] = acc[8u + i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && fm < N) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      uint col0 = cx + i, col1 = 16u + cx + i;
+      float v0 = acc[i], v1 = acc[8u + i];
+      for (uint part = 0; part < 7; ++part) {
+        v0 += parts[part][fm][col0];
+        v1 += parts[part][fm][col1];
+      }
+      if (first + col0 < vocab)
+        out[fm * vocab + first + col0] = bfloat(v0);
+      if (first + col1 < vocab)
+        out[fm * vocab + first + col1] = bfloat(v1);
+    }
+  }
+}
+#define VOCAB_NAX(N)                                                           \
+  template [[host_name("vocab_project_q6_nax_batch_r" #N)]] kernel void        \
+  vocab_project_q6_nax_batch<N>(device const bfloat *, device const uchar *,   \
+                                device const FileBF16 *,                       \
+                                device const FileBF16 *, device bfloat *,      \
+                                constant uint *, uint, uint, uint);
+VOCAB_NAX(5)
+VOCAB_NAX(6)
+VOCAB_NAX(7)
+VOCAB_NAX(8)
+#undef VOCAB_NAX

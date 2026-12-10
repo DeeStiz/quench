@@ -161,3 +161,126 @@ kernel void ple_save_conv(device const bfloat *normed, device bfloat *state,
   if (i < p[0] * 8192 && i / 8192 + 9 >= p[0])
     state[((p[1] + i / 8192) % 9) * 8192 + i % 8192] = normed[i];
 }
+
+// Fast exact-code NAX short projection (Step 8): every Q4 (0..15) and Q8
+// (0..255) integer code is bit-exact in BF16 (8-bit significand), so feeding
+// raw integer codes into NAX per affine group and applying s*grp + b*xsum once
+// per group eliminates both inner-loop dequant FMAs and BF16 weight rounding.
+template <uint BITS>
+kernel void affine_short_nax_fast(device const bfloat *x,
+                                  device const FileWord *codes,
+                                  device const FileBF16 *scales,
+                                  device const FileBF16 *biases,
+                                  device bfloat *out,
+                                  constant uint *p [[buffer(15)]],
+                                  uint3 group [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  uint k = p[0], n = p[1], group_size = p[3], rows = p[4];
+  uint first_row = group.y * 16u;
+  x += first_row * k;
+  out += first_row * n;
+  rows = min(rows - first_row, 16u);
+  uint fm = ((lane >> 2) & 4u) | ((lane >> 1) & 3u);
+  uint fn = (((lane >> 2) & 2u) | (lane & 1u)) * 4u;
+  uint col = group.x * 32u;
+  uint ngroups = k / group_size;
+  uint steps_per_group = group_size >> 4; // 4 for group=64, 2 for group=32
+  constexpr auto spec = matmul2d_descriptor(
+      16, 32, 16, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = mma.get_destination_cooperative_tensor<decltype(left),
+                                                    decltype(right), float>();
+  auto grp = mma.get_destination_cooperative_tensor<decltype(left),
+                                                    decltype(right), float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; ++i)
+    acc[i] = 0.f;
+  for (uint g = sg; g < ngroups; g += 8u) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      grp[i] = 0.f;
+    float xs0 = 0.f, xs1 = 0.f;
+    uint gbase = g * group_size;
+    for (uint step = 0; step < steps_per_group; ++step) {
+      uint base = gbase + 16u * step + fn;
+      bfloat4 l0 = fm < rows ? *(device const bfloat4 *)(x + fm * k + base)
+                             : bfloat4(0);
+      bfloat4 l1 = (fm + 8u) < rows
+                       ? *(device const bfloat4 *)(x + (fm + 8u) * k + base)
+                       : bfloat4(0);
+      left[0] = l0.x; left[1] = l0.y; left[2] = l0.z; left[3] = l0.w;
+      left[4] = l1.x; left[5] = l1.y; left[6] = l1.z; left[7] = l1.w;
+      xs0 += (float(l0.x) + float(l0.y)) + (float(l0.z) + float(l0.w));
+      xs1 += (float(l1.x) + float(l1.y)) + (float(l1.z) + float(l1.w));
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < 2u; ++r) {
+        uint r_off = fm + 8u * r;
+#pragma clang loop unroll(full)
+        for (uint t = 0; t < 2u; ++t) {
+          uint wrow = col + 16u * t + r_off;
+          uint elem = wrow * k + base;
+          if (BITS == 8) {
+            uint w = uint(codes[elem >> 2]);
+            right[8u * t + 4u * r + 0u] = bfloat(float(w & 255u));
+            right[8u * t + 4u * r + 1u] = bfloat(float((w >> 8) & 255u));
+            right[8u * t + 4u * r + 2u] = bfloat(float((w >> 16) & 255u));
+            right[8u * t + 4u * r + 3u] = bfloat(float(w >> 24));
+          } else {
+            uint w = uint(codes[elem >> 3]) >> ((elem & 4u) << 2);
+            right[8u * t + 4u * r + 0u] = bfloat(float(w & 15u));
+            right[8u * t + 4u * r + 1u] = bfloat(float((w >> 4) & 15u));
+            right[8u * t + 4u * r + 2u] = bfloat(float((w >> 8) & 15u));
+            right[8u * t + 4u * r + 3u] = bfloat(float((w >> 12) & 15u));
+          }
+        }
+      }
+      mma.run(left, right, grp);
+    }
+    xs0 += simd_shuffle_xor(xs0, 1);
+    xs0 += simd_shuffle_xor(xs0, 8);
+    xs1 += simd_shuffle_xor(xs1, 1);
+    xs1 += simd_shuffle_xor(xs1, 8);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      uint idx0 = (col + fn + j) * ngroups + g;
+      uint idx1 = (col + 16u + fn + j) * ngroups + g;
+      float s0 = float(scales[idx0]), b0 = float(biases[idx0]);
+      float s1 = float(scales[idx1]), b1 = float(biases[idx1]);
+      acc[j] += fma(grp[j], s0, xs0 * b0);
+      acc[4u + j] += fma(grp[4u + j], s0, xs1 * b0);
+      acc[8u + j] += fma(grp[8u + j], s1, xs0 * b1);
+      acc[12u + j] += fma(grp[12u + j], s1, xs1 * b1);
+    }
+  }
+  threadgroup float partial[7][32][16];
+  if (sg) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      partial[sg - 1][lane][i] = acc[i];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i) {
+      uint row = fm + ((i % 8u) / 4u) * 8u;
+      if (row >= rows)
+        continue;
+      float sum = acc[i];
+      for (uint z = 0; z < 7; ++z)
+        sum += partial[z][lane][i];
+      out[row * n + col + 16u * (i / 8u) + fn + (i & 3u)] = bfloat(sum);
+    }
+  }
+}
+template [[host_name("affine_short_nax_fast_q4")]] kernel void
+affine_short_nax_fast<4>(device const bfloat *, device const FileWord *,
+                         device const FileBF16 *, device const FileBF16 *,
+                         device bfloat *, constant uint *, uint3, uint, uint);
+template [[host_name("affine_short_nax_fast_q8")]] kernel void
+affine_short_nax_fast<8>(device const bfloat *, device const FileWord *,
+                         device const FileBF16 *, device const FileBF16 *,
+                         device bfloat *, constant uint *, uint3, uint, uint);

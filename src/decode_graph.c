@@ -207,6 +207,20 @@ static const qd_signature signatures[] = {
      BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
     // Step 7 fused prefill sparse attention.
     {"attention_selected_fast", 6, BIT(5), 0},
+    // Step 8 fast multi-row Q6 vocab head and low-register/NAX verify projections.
+    {"vocab_project_q6_fast_r1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_fast_r3", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_fast_r4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_nax_batch_r5", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_nax_batch_r6", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_nax_batch_r7", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_nax_batch_r8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_vector_fast_q4_r5", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_vector_fast_q4_r6", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_vector_fast_q4_r7", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_vector_fast_q4_r8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_short_nax_fast_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_short_nax_fast_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {
