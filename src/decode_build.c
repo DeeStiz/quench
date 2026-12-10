@@ -50,6 +50,7 @@ typedef struct {
   uint32_t conv1d, a_log, dt_bias, norm;
   uint32_t conv[2], state[2];
   uint32_t conv_snapshots, state_snapshots; // batched verification only
+  uint32_t verify_conv[2], verify_gb[2];    // deferred DeltaNet rollback
 } delta;
 
 typedef struct {
@@ -79,7 +80,7 @@ typedef struct {
 } layer;
 
 typedef struct {
-  uint32_t packed, scale, conv_state, conv1d;
+  uint32_t packed, packed_alt, scale, conv_state, conv1d;
   affine key, value;
   uint32_t norm_key, norm_query, norm_conv;
 } ple;
@@ -133,6 +134,21 @@ struct qd_model {
   // QD_VERIFY_ROWS sparse rows (0: the masked plan), and select_blocks_wide.
   uint32_t picked_parts;
   int wide_select;
+  // qd_model_deferred_delta: replay accepted DeltaNet rows on the next verify
+  // instead of writing per-row state_snapshots (516 MiB).
+  int deferred_delta;
+  uint32_t pending_delta;
+  // qd_model_fast_decode: fused HC down+inject, simd_sum up+mix, router-overlapped MoE.
+  int fast_decode;
+  // qd_model_quant_kv: QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller).
+  int quant_kv;
+  uint32_t ple_slot;
+  // GPU top-64 and stochastic draft sampling (own_state + has_batch).
+  int has_topk, sampling_mode;
+  qd_sampling sample;
+  uint32_t vocab_seen, topk_p1_vals, topk_p1_ids, topk_p1_bad;
+  uint32_t topk_vals, topk_ids, topk_meta;
+  uint32_t draft_dist_ids[3], draft_dist_probs[3], draft_dist_n[3];
   // Scratch buffers created so far, and the most allowed (0: no limit).
   uint64_t scratch_bytes, scratch_limit;
   int capture;     // keep each verified row's recurrent and PLE state
@@ -457,8 +473,9 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->q_norm = need(m, 0, "%s.%s.q_norm.weight", base, p);
     a->k_norm = need(m, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
-    a->keys = role(m, 2 * c * 256 * 2, "%s.keys", state);
-    a->values = role(m, 2 * c * 256 * 2, "%s.values", state);
+    uint64_t kv_unit = m->quant_kv ? 160u : 256u * 2u;
+    a->keys = role(m, 2 * c * kv_unit, "%s.keys", state);
+    a->values = role(m, 2 * c * kv_unit, "%s.values", state);
     a->index_cache = role(m, c * 128 * 2, "%s.index", state);
     a->positions = role(m, c * 4, "%s.positions", state);
     a->has_bank = c / 4 > 512;
@@ -530,6 +547,9 @@ int qd_prepare(qd_model *m) {
   if (m->own_state && !slot(m, "ple.packed")->name)
     role(m, (uint64_t)chunk * 16 * 80, "ple.packed");
   p->packed = need(m, 16 * 80, "ple.packed");
+  p->packed_alt = m->own_state
+                      ? role(m, (uint64_t)chunk * 16 * 80, "ple.packed.1")
+                      : p->packed;
   {
     const binding *packed = find(m, "ple.packed");
     m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
@@ -624,8 +644,17 @@ int qd_prepare(qd_model *m) {
         delta *d = &m->layer[i].delta;
         d->conv_snapshots = role(m, QD_VERIFY_ROWS * 3 * 8192 * 2,
                                  "state.layers.%u.conv_snapshots", i);
-        d->state_snapshots = role(m, QD_VERIFY_ROWS * 32 * 128 * 128 * 4,
-                                  "state.layers.%u.state_snapshots", i);
+        if (m->deferred_delta) {
+          for (uint32_t bank = 0; bank < 2; ++bank) {
+            d->verify_conv[bank] = role(m, QD_VERIFY_ROWS * 8192 * 2,
+                                        "state.layers.%u.verify_conv.%u", i, bank);
+            d->verify_gb[bank] = role(m, QD_VERIFY_ROWS * 32 * 8,
+                                      "state.layers.%u.verify_gb.%u", i, bank);
+          }
+        } else {
+          d->state_snapshots = role(m, QD_VERIFY_ROWS * 32 * 128 * 128 * 4,
+                                    "state.layers.%u.state_snapshots", i);
+        }
       }
     m->verify_normed = role(m, QD_VERIFY_ROWS * 8192 * 2, "ple.verify_normed");
     m->accepted = role(m, 8192 * 2, "io.accepted_residual");
@@ -633,6 +662,24 @@ int qd_prepare(qd_model *m) {
       m->batch_scores[r - 3] = role(m, (uint64_t)r * VOCAB * 2, "vocab.batch_scores.%u", r);
     for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j)
       m->row_tokens[j] = role(m, 4, "vocab.row_token.%u", j);
+    if (m->own_state) {
+      m->vocab_seen = role(m, ((uint64_t)VOCAB / 32 + 1) * 4, "vocab.seen");
+      m->topk_p1_vals =
+          role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 64 * 4, "vocab.topk_p1_vals");
+      m->topk_p1_ids =
+          role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 64 * 4, "vocab.topk_p1_ids");
+      m->topk_p1_bad =
+          role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 4, "vocab.topk_p1_bad");
+      m->topk_vals = role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 4, "vocab.topk_vals");
+      m->topk_ids = role(m, (uint64_t)QD_VERIFY_ROWS * 64 * 4, "vocab.topk_ids");
+      m->topk_meta = role(m, (uint64_t)QD_VERIFY_ROWS * 4, "vocab.topk_meta");
+      for (uint32_t i = 0; i < 3; ++i) {
+        m->draft_dist_ids[i] = role(m, 64 * 4, "mtp.draft.dist_ids.%u", i);
+        m->draft_dist_probs[i] = role(m, 64 * 4, "mtp.draft.dist_probs.%u", i);
+        m->draft_dist_n[i] = role(m, 4, "mtp.draft.dist_n.%u", i);
+      }
+      m->has_topk = 1;
+    }
   }
   if (m->error[0])
     return -1;
@@ -838,6 +885,23 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   if (rows > 1 && m->verify_rows) {
+    if (m->fast_decode && nax && n % 32 == 0 && k >= 1024 && k % 128 == 0 &&
+        ((a->bits == 8 && rows >= 5) || (a->bits == 4 && rows >= 4))) {
+      OP(m,
+         a->bits == 8 ? "affine_short_nax_fast_q8" : "affine_short_nax_fast_q4",
+         B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group, rows), n / 32, 1,
+         1, 256);
+      return y;
+    }
+    if (m->fast_decode && rows >= 5 && a->bits == 4 && k % 512 == 0 &&
+        n % 4 == 0) {
+      static const char *const fast_q4[QD_VERIFY_ROWS + 1] = {
+          [5] = "affine_vector_fast_q4_r5", [6] = "affine_vector_fast_q4_r6",
+          [7] = "affine_vector_fast_q4_r7", [8] = "affine_vector_fast_q4_r8"};
+      OP(m, fast_q4[rows], B(x, a->w, a->s, a->b, y), P(k, n, 4, a->group),
+         n / 4, 1, 1, 128);
+      return y;
+    }
     // Stage.linear under verify_rows: no short batched kernels.
     const char *three = three_rows_kernel(rows, n, a->bits);
     if (rows >= 3 && k % 512 == 0 && n % 8 == 0 && three)
@@ -853,7 +917,11 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   }
   if (rows > 1 && nax && rows >= 6 && n % 32 == 0 && k >= 1024 &&
       k % 128 == 0) {
-    OP(m, "affine_short_nax", B(x, a->w, a->s, a->b, y),
+    const char *kn = (m->fast_decode && (a->bits == 4 || a->bits == 8))
+                         ? (a->bits == 8 ? "affine_short_nax_fast_q8"
+                                         : "affine_short_nax_fast_q4")
+                         : "affine_short_nax";
+    OP(m, kn, B(x, a->w, a->s, a->b, y),
        P(k, n, a->bits, a->group, rows), n / 32, 1, 1, 256);
     return y;
   }
@@ -906,6 +974,15 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
   uint64_t count = (uint64_t)padded * n;
   uint32_t y = alloc(m, count * 2);
   if (where == IN_DELTA_AB && rows >= 64 && a->bits == 8) {
+    if (m->fast_decode && n == 32) {
+      uint32_t words = n * k / 4;
+      uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
+      FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
+           P(words, a->group));
+      OP(m, "projection", B(x, unpacked, y, m->dummy, m->dummy),
+         P(k, n, padded, 0), 1, padded / 32, 1, 128);
+      return y;
+    }
     // MLX's split for the original 32-column gate projection.
     uint32_t span = a->group > 32 ? a->group : 32;
     uint32_t parts = 512 / (padded / 32);
@@ -918,6 +995,24 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
     OP(m, "delta_gate_partials", B(x, a->w, a->s, a->b, partial),
        P(k, n, padded, a->group, parts), n / 16, padded / 16, parts, 32);
     sum_parts(m, partial, y, (uint32_t)count, parts);
+    return y;
+  }
+  // For large dense Q8 projections (rows >= 256), dequantizing once via
+  // affine_q8_vec and running Apple MPP matmul2d (projection_128x64 /
+  // projection_wide) runs 15-26% faster than staged.metal and eliminates
+  // IN_MIX_DOWN K-partition sum_partitions.
+  if (m->fast_decode && a->bits == 8 && rows >= 256 && n % 64 == 0 &&
+      padded % 64 == 0) {
+    uint32_t words = n * k / 4;
+    uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
+    FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
+         P(words, a->group));
+    if (padded % 128 == 0 && n >= 2048)
+      OP(m, "projection_128x64", B(x, unpacked, y), P(k, n, padded), n / 64,
+         padded / 128, 1, 128);
+    else
+      OP(m, "projection_wide", B(x, unpacked, y), P(k, n, padded), n / 64,
+         padded / 64, 1, 128);
     return y;
   }
   if (n >= 32 && where != IN_ATTENTION) {
@@ -951,8 +1046,12 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
   // Dequantize the whole projection, then a BF16 product.
   uint32_t words = n * k / 32 * a->bits;
   uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
-  FLAT(m, "affine", B(a->w, a->s, a->b, unpacked), words,
-       P(words, a->bits, a->group));
+  if (m->fast_decode && a->bits == 8)
+    FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
+         P(words, a->group));
+  else
+    FLAT(m, "affine", B(a->w, a->s, a->b, unpacked), words,
+         P(words, a->bits, a->group));
   if (where == IN_ATTENTION && rows >= 32 && n % 64 == 0 && padded % 64 == 0)
     OP(m, "projection_wide", B(x, unpacked, y), P(k, n, padded), n / 64,
        padded / 64, 1, 128);
@@ -1049,6 +1148,35 @@ static hyper_out hyper_rows(qd_model *m, const hyper *h, uint32_t x,
   }
   const affine *down = &h->down, *up = &h->up;
   uint32_t active = alloc(m, PADDED * LOW * 2);
+  if (m->fast_decode && down->k == STREAMS && down->n == LOW &&
+      up->k == LOW && up->n == STREAMS &&
+      (!h->has_inject || (h->inject.k == STREAMS && h->inject.n == 4 && h->inject.bits == 8))) {
+    static const char *const down_inj[9] = {
+        [1] = "hc_window_down8_inject_r1", [2] = "hc_window_down8_inject_r2",
+        [3] = "hc_window_down8_inject_r3", [4] = "hc_window_down8_inject_r4",
+        [5] = "hc_window_down8_inject_r5", [6] = "hc_window_down8_inject_r6",
+        [7] = "hc_window_down8_inject_r7", [8] = "hc_window_down8_inject_r8"};
+    static const char *const up_fast[9] = {
+        [1] = "hc_window_up8_mix_fast_r1", [2] = "hc_window_up8_mix_fast_r2",
+        [3] = "hc_window_up8_mix_fast_r3", [4] = "hc_window_up8_mix_fast_r4",
+        [5] = "hc_window_up8_mix_fast_r5", [6] = "hc_window_up8_mix_fast_r6",
+        [7] = "hc_window_up8_mix_fast_r7", [8] = "hc_window_up8_mix_fast_r8"};
+    const affine *inj = h->has_inject ? &h->inject : down;
+    uint32_t injection = h->has_inject ? (injection_to ? injection_to : alloc(m, rows * 4 * 2)) : active;
+    OP(m, down_inj[rows],
+       B(norm, down->w, down->s, down->b, inj->w, inj->s, inj->b, active, injection),
+       P(down->k, down->n, down->group, inj->group),
+       h->has_inject ? 65 : 64, 1, 1, 512);
+    uint32_t mixed = mixed_to ? mixed_to : alloc(m, PADDED * HIDDEN * 2);
+    uint32_t up_cols = rows <= 4 ? 2 : 1;
+    OP(m, up_fast[rows], B(active, up->w, up->s, up->b, norm, mixed),
+       P(up->k, up->n, up->group), HIDDEN / up_cols, 1, 1, 128);
+    out.mixed = mixed;
+    out.residual = x;
+    if (h->has_inject)
+      out.injection = injection;
+    return out;
+  }
   // Two to eight rows: one threadgroup reads each code byte once for every
   // row (hc_window_down8_low_r*, hc_window_up8_mix_r*), same arithmetic.
   static const char *const down_rows[9] = {
@@ -1111,9 +1239,9 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   } else {
     // Stage.delta_inputs: one dispatch for both Q8 projections of a 2,043-
     // or 2,048-row chunk.
-    if ((rows == 2043 || rows == 2048) && d->qkv.bits == 8 && d->z.bits == 8 &&
-        d->qkv.k == HIDDEN && d->z.k == HIDDEN && d->qkv.n == 8192 &&
-        d->z.n == 4096 && d->qkv.group == d->z.group) {
+    if (!m->fast_decode && (rows == 2043 || rows == 2048) && d->qkv.bits == 8 &&
+        d->z.bits == 8 && d->qkv.k == HIDDEN && d->z.k == HIDDEN &&
+        d->qkv.n == 8192 && d->z.n == 4096 && d->qkv.group == d->z.group) {
       qkv = alloc(m, (uint64_t)padded * 8192 * 2);
       z = alloc(m, (uint64_t)padded * 4096 * 2);
       OP(m, "delta_qkv_z",
@@ -1127,25 +1255,42 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
     a = linear_large(m, x, &d->a, rows, IN_DELTA_AB);
     b = linear_large(m, x, &d->b, rows, IN_DELTA_AB);
   }
-  uint32_t conv = alloc(m, (uint64_t)rows * 8192 * 2);
+  int deferred = m->deferred_delta && m->verify_rows;
+  uint32_t conv = deferred ? d->verify_conv[bank]
+                           : alloc(m, (uint64_t)rows * 8192 * 2);
   uint32_t prior = d->conv[bank], prev = d->state[bank];
   uint32_t recent = d->conv[1 - bank], state = d->state[1 - bank];
   int capture = m->capture && rows > 1;
-  if (capture)
-    FLAT(m, "causal_conv_checkpoints",
-         B(qkv, prior, d->conv1d, conv, recent, d->conv_snapshots), rows * 8192,
-         P(rows));
-  else
-    FLAT(m, "causal_conv", B(qkv, prior, d->conv1d, conv, recent), rows * 8192,
-         P(rows));
-  OP(m, "delta_qk", B(conv), NONE, 32, rows, 1, 32);
-  uint32_t gb = alloc(m, (uint64_t)rows * 32 * 8);
+  if (m->fast_decode && rows <= 8) {
+    OP(m, "causal_conv_qk",
+       B(qkv, prior, d->conv1d, conv, recent,
+         capture ? d->conv_snapshots : m->dummy),
+       P(rows, capture ? 1u : 0u), 64, 1, 1, 32);
+  } else {
+    if (capture)
+      FLAT(m, "causal_conv_checkpoints",
+           B(qkv, prior, d->conv1d, conv, recent, d->conv_snapshots),
+           rows * 8192, P(rows));
+    else
+      FLAT(m, "causal_conv", B(qkv, prior, d->conv1d, conv, recent),
+           rows * 8192, P(rows));
+    OP(m, "delta_qk", B(conv), NONE, 32, rows, 1, 32);
+  }
+  uint32_t gb = deferred ? d->verify_gb[bank] : alloc(m, (uint64_t)rows * 32 * 8);
   FLAT(m, "delta_gates", B(a, b, d->a_log, d->dt_bias, gb), rows * 32,
        P(rows, 0));
   uint32_t recur = alloc(m, (uint64_t)(rows > 8 ? padded : PADDED) * 4096 * 2);
-  if (rows >= 64)
+  if (rows >= 64 && m->fast_decode)
+    OP(m, "delta_scan_prefill_4", B(conv, gb, prev, state, recur), P(rows), 16,
+       32, 1, 32);
+  else if (rows >= 64)
     OP(m, "delta_scan_prefill", B(conv, gb, prev, state, recur), P(rows), 32,
        32, 1, 32);
+  else if (deferred)
+    OP(m, "delta_scan_deferred",
+       B(d->verify_conv[1 - bank], d->verify_gb[1 - bank], conv, gb, prev,
+         state, recur),
+       P(rows, m->pending_delta), 128, 32, 1, 32);
   else if (capture)
     OP(m, "delta_scan_checkpoints",
        B(conv, gb, prev, state, recur, d->state_snapshots), P(rows), 128, 32, 1,
@@ -1153,8 +1298,12 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   else
     OP(m, "delta_scan", B(conv, gb, prev, state, recur), P(rows), 128, 32, 1,
        32);
-  OP(m, "delta_norm_gate", B(recur, z, d->norm, recur), NONE, rows * 32, 1, 1,
-     32);
+  if (m->fast_decode)
+    OP(m, "delta_norm_gate_fast", B(recur, z, d->norm, recur), NONE, rows * 8,
+       1, 1, 128);
+  else
+    OP(m, "delta_norm_gate", B(recur, z, d->norm, recur), NONE, rows * 32, 1, 1,
+       32);
   return rows > 8 ? linear_large(m, recur, &d->out, rows, IN_DELTA)
                   : linear_rows(m, recur, &d->out, 0, rows);
 }
@@ -1186,9 +1335,14 @@ static uint32_t normalized_rows(qd_model *m, uint32_t x, uint32_t weight,
 static void append_rows(qd_model *m, const attention *a, uint32_t k,
                         uint32_t value, uint32_t raw, uint32_t pos,
                         uint32_t start, uint32_t rows, uint32_t stride) {
-  FLAT(m, "attention_append",
+  if (m->quant_kv)
+    OP(m, "attention_append_q4",
        B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
-       rows * 512, P(start, rows, m->capacity, stride));
+       P(start, rows, m->capacity, stride), rows, 2, 1, 256);
+  else
+    FLAT(m, "attention_append",
+         B(k, value, raw, pos, a->keys, a->values, a->index_cache, a->positions),
+         rows * 512, P(start, rows, m->capacity, stride));
   uint32_t first = start / 4, end = (start + rows) / 4;
   if (a->has_bank && end > first) {
     uint32_t count = end - first;
@@ -1232,12 +1386,26 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1, 1024);
   else
     OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
+    uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
+    uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+    uint32_t gated = alloc(m, PADDED * 4096 * 2);
+    OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
+       P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+       rows * 16, 1, 32);
+    return gated;
+  }
   if (m->picked_parts && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts;
     uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
     uint32_t gated = alloc(m, PADDED * 4096 * 2);
-    OP(m, "attention_picked_partition", B(q, a->keys, a->values, picks, partial),
-       P(start, rows, m->capacity, parts), 16, rows, parts, 32);
+    if (m->fast_decode)
+      OP(m, "attention_picked_gqa", B(q, a->keys, a->values, picks, partial),
+         P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+    else
+      OP(m, "attention_picked_partition", B(q, a->keys, a->values, picks, partial),
+         P(start, rows, m->capacity, parts), 16, rows, parts, 32);
     OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
        rows * 16, 1, 32);
     return gated;
@@ -1291,11 +1459,41 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
     uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
     OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
        P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+    if (m->fast_decode && m->wide_select)
+      OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1,
+         1, 1024);
+    else
+      OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1,
+         256);
+  }
+  uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
+  if (m->quant_kv) {
+    if (sparse && rows >= 32) {
+      OP(m, "attention_selected_fast_q4",
+         B(q, a->keys, a->values, picks, query, gated),
+         P(start, rows, m->capacity), rows, 2, 1, 64);
+    } else if (rows >= 32) {
+      OP(m, "attention_dense_staged_q4",
+         B(q, a->keys, a->values, query, gated), P(start, rows, m->capacity),
+         16, (rows + 63) / 64, 1, 256);
+    } else {
+      uint32_t parts = 16u;
+      uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+      OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
+         P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+      OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+         rows * 16, 1, 32);
+    }
+    return linear_large(m, gated, &a->o, rows, IN_ATTENTION);
+  }
+  if (m->fast_decode && sparse && rows >= 32) {
+    OP(m, "attention_selected_fast",
+       B(q, a->keys, a->values, picks, query, gated),
+       P(start, rows, m->capacity), rows, 2, 1, 64);
+    return linear_large(m, gated, &a->o, rows, IN_ATTENTION);
   }
   uint32_t splits = rows >= 32 ? 1 : 8;
   uint32_t partial = alloc(m, (uint64_t)rows * 16 * splits * 258 * 4);
-  uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (sparse && rows >= 32)
     OP(m, "attention_selected", B(q, a->keys, a->values, picks, partial),
        P(start, rows, m->capacity), 2, rows, 1, 64);
@@ -1328,6 +1526,22 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
                        &a->o, 0, rows);
   // Stage.short_dense_attention.
   uint32_t gated = alloc(m, PADDED * 4096 * 2);
+  if (m->quant_kv) {
+    if (total >= 1024) {
+      uint32_t parts = 32u;
+      uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
+      OP(m, "attention_picked_gqa_q4",
+         B(q, a->keys, a->values, m->dummy, partial),
+         P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+      OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+         rows * 16, 1, 32);
+    } else {
+      OP(m, "attention_dense_vector_q4",
+         B(q, a->keys, a->values, query, gated), P(start, m->capacity), 16,
+         rows, 1, 1024);
+    }
+    return linear_rows(m, gated, &a->o, 0, rows);
+  }
   // Verification rows take the one-row plans below.
   if (rows > 4 && total < 128 && !m->verify_rows) {
     uint32_t probs = alloc(m, rows * 16 * 128 * 2);
@@ -1369,6 +1583,45 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
 // scatter the weighted sum.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
+    static const char *const routers[9] = {
+        [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
+        [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
+        [7] = "moe_router_r7", [8] = "moe_router_r8"};
+    static const char *const sh_glu[9] = {
+        [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
+        [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
+        [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
+    static const char *const sh_down[9] = {
+        [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
+        [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
+        [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+    uint32_t logits = alloc(m, PADDED * 256 * 2);
+    uint32_t sh_hidden = alloc(m, rows * 512 * 2);
+    uint32_t sh_out = alloc(m, rows * HIDDEN * 2);
+    const uint32_t *g = e->glu, *d = e->down;
+    // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
+    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+    OP(m, sh_glu[rows],
+       B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
+       NONE, 512 / 2, 1, 1, 64);
+    uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
+    // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
+    uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+    OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
+    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+       NONE, HIDDEN / 4, 1, 1, 64);
+    // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
+    uint32_t hidden = alloc(m, rows * 8 * 512 * 2);
+    OP(m, "moe_routed_glu",
+       B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
+       NONE, 512 / 4, 8, rows, 128);
+    // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
+    OP(m, "moe_routed_down_combine",
+       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+       NONE, HIDDEN / 4, rows, 1, 128);
+    return;
+  }
   uint32_t logits = alloc(m, PADDED * 256 * 2);
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
@@ -1455,8 +1708,12 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
   uint32_t padded = tile_rows(rows);
   uint32_t logits = alloc(m, (uint64_t)padded * 256 * 2);
-  OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
-     P(HIDDEN, 256, padded, 0), 256 / 32, padded / 32, 1, 128);
+  if (m->fast_decode && padded % 64 == 0)
+    OP(m, "projection_wide", B(x, e->gate, logits), P(HIDDEN, 256, padded),
+       256 / 64, padded / 64, 1, 128);
+  else
+    OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
+       P(HIDDEN, 256, padded, 0), 256 / 32, padded / 32, 1, 128);
   uint32_t ids = alloc(m, rows * 8 * 4), ordinal = alloc(m, rows * 8 * 4);
   uint32_t inverse = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
   uint32_t counts = alloc(m, 256 * 4), base = alloc(m, 256 * 4);
@@ -1487,7 +1744,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     if (g->bits != 4 || u->bits != 4 || g->group != u->group)
       return (void)fail(m, "the routed gate/up projections are not Q4");
     act = alloc(m, (uint64_t)capacity * g->n * 2);
-    OP(m, "affine_staged_q4_glu",
+    OP(m, m->fast_decode ? "affine_staged_q4_glu_dual" : "affine_staged_q4_glu",
        B(packed, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b),
        P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1,
        128);
@@ -1519,6 +1776,45 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     moe_grouped(m, e, x, out, rows);
     return;
   }
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
+    static const char *const routers[9] = {
+        [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
+        [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
+        [7] = "moe_router_r7", [8] = "moe_router_r8"};
+    static const char *const sh_glu[9] = {
+        [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
+        [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
+        [7] = "moe_shared_glu_r7", [8] = "moe_shared_glu_r8"};
+    static const char *const sh_down[9] = {
+        [1] = "moe_shared_down_r1", [2] = "moe_shared_down_r2", [3] = "moe_shared_down_r3",
+        [4] = "moe_shared_down_r4", [5] = "moe_shared_down_r5", [6] = "moe_shared_down_r6",
+        [7] = "moe_shared_down_r7", [8] = "moe_shared_down_r8"};
+    uint32_t logits = alloc(m, PADDED * 256 * 2);
+    uint32_t sh_hidden = alloc(m, rows * 512 * 2);
+    uint32_t sh_out = alloc(m, rows * HIDDEN * 2);
+    const uint32_t *g = e->glu, *d = e->down;
+    // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
+    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+    OP(m, sh_glu[rows],
+       B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
+       NONE, 512 / 2, 1, 1, 64);
+    uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
+    // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
+    uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+    OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
+    OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
+       NONE, HIDDEN / 4, 1, 1, 64);
+    // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
+    uint32_t hidden = alloc(m, rows * 8 * 512 * 2);
+    OP(m, "moe_routed_glu",
+       B(x, g[0], g[1], g[2], g[3], g[4], g[5], ids, hidden),
+       NONE, 512 / 4, 8, rows, 128);
+    // Interval 4: pure Q4 routed down fused with weighted combine + shared sum.
+    OP(m, "moe_routed_down_combine",
+       B(hidden, d[0], d[1], d[2], ids, probs, sh_out, out),
+       NONE, HIDDEN / 4, rows, 1, 128);
+    return;
+  }
   uint32_t logits = alloc(m, PADDED * 256 * 2);
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
@@ -1544,6 +1840,8 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows) {
   if (rows > 8) {
+    if (m->fast_decode && rows >= 256)
+      return linear_large(m, x, a, rows, IN_MLP);
     // The staged Q8 projection over 32-row tiles.
     uint32_t padded = tile_rows(rows);
     uint32_t y = alloc(m, (uint64_t)padded * a->n * 2);
@@ -1552,7 +1850,10 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   uint32_t y = alloc(m, (uint64_t)rows * a->n * 2);
-  if (rows >= 3 && m->verify_rows && three_rows_kernel(rows, a->n, 8))
+  if (m->fast_decode && rows >= 5 && a->n % 32 == 0)
+    OP(m, "affine_short_nax_fast_q8", B(x, a->w, a->s, a->b, y),
+       P(HIDDEN, a->n, 8, 64, rows), a->n / 32, 1, 1, 256);
+  else if (rows >= 3 && m->verify_rows && three_rows_kernel(rows, a->n, 8))
     OP(m, three_rows_kernel(rows, a->n, 8), B(x, a->w, a->s, a->b, y),
        P(HIDDEN, a->n, 8, 64), a->n / 4, 1, 1, 64);
   else if (rows >= 3 && m->verify_rows)
@@ -1575,7 +1876,8 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   const ple *p = &m->ple;
   uint64_t padded = rows > 8 ? tile_rows(rows) : PADDED;
   uint32_t embedding = alloc(m, (rows > 8 ? padded : rows) * HIDDEN * 2);
-  FLAT(m, "ple_dequantize", B(p->packed, p->scale, embedding), rows * HIDDEN,
+  uint32_t packed = m->ple_slot ? p->packed_alt : p->packed;
+  FLAT(m, "ple_dequantize", B(packed, p->scale, embedding), rows * HIDDEN,
        P(rows));
   uint32_t key = ple_project(m, embedding, &p->key, rows);
   uint32_t values = ple_project(m, embedding, &p->value, rows);
@@ -1607,7 +1909,11 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
 // from 2, matrix unit from 6). Chunks here stay below the 17-row tiled
 // projection.
 static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
-  if (rows >= 6)
+  if (m->fast_decode && rows < 6)
+    OP(m, "vocab_project_q6_fast_r1",
+       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(VOCAB, row), (VOCAB + 7) / 8, 1, 1, 64);
+  else if (rows >= 6)
     OP(m, "vocab_project_q6_nax",
        B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
        P(row, VOCAB), VOCAB / 32, 1, 1, 256);
@@ -1619,6 +1925,12 @@ static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
     OP(m, "vocab_project_q6",
        B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
        P(row, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
+}
+
+static inline uint32_t f32_bits(float v) {
+  uint32_t u;
+  memcpy(&u, &v, sizeof u);
+  return u;
 }
 
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
@@ -1703,25 +2015,69 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     OP(m, "vocab_argmax", B(m->scores, m->winners, m->token), P(blocks, 1, 1),
        1, 1, 1, 256);
   } else if (verify) {
-    // NativeVocabulary.encode_greedy_rows.
+    // NativeVocabulary.encode_greedy_rows (or GPU top-64 when sampling).
     uint32_t batch = rows >= 3 ? m->batch_scores[rows - 3] : 0;
     static const char *const heads[QD_VERIFY_ROWS + 1] = {
         [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
         [5] = "vocab_project_q6_n_5", [6] = "vocab_project_q6_n_6",
         [7] = "vocab_project_q6_n_7", [8] = "vocab_project_q6_n_8"};
-    if (batch)
+    if (batch && m->fast_decode) {
+      if (rows == 3 || rows == 4) {
+        OP(m,
+           rows == 3 ? "vocab_project_q6_fast_r3" : "vocab_project_q6_fast_r4",
+           B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
+           P(VOCAB, 0), (VOCAB + 7) / 8, 1, 1, 64);
+      } else {
+        static const char *const nax_heads[QD_VERIFY_ROWS + 1] = {
+            [5] = "vocab_project_q6_nax_batch_r5",
+            [6] = "vocab_project_q6_nax_batch_r6",
+            [7] = "vocab_project_q6_nax_batch_r7",
+            [8] = "vocab_project_q6_nax_batch_r8"};
+        OP(m, nax_heads[rows],
+           B(m->mixed, m->head[0], m->head[1], m->head[2], batch), P(VOCAB),
+           (VOCAB + 31) / 32, 1, 1, 256);
+      }
+    } else if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
-    for (uint32_t row = 0; row < rows; ++row) {
-      uint32_t logits = batch ? batch : m->scores;
-      uint32_t offset = batch ? row * VOCAB : 0;
-      uint32_t out = row ? m->row_tokens[row] : m->row_token;
-      if (!batch) // Verify rows follow pinned oMLX's row-exact one-row order.
-        head_project(m, 1, row);
-      OP(m, "vocab_argmax", B(logits, m->dummy, m->winners),
-         P(VOCAB, blocks, 0, offset), blocks, 1, 1, 256);
-      OP(m, "vocab_argmax", B(logits, m->winners, out), P(blocks, 1, 1, offset),
-         1, 1, 1, 256);
+    if (m->sampling_mode && m->fast_decode && m->has_topk &&
+        (batch || rows == 1)) {
+      if (!batch)
+        head_project(m, 1, 0);
+      uint32_t logits_buf = batch ? batch : m->scores;
+      uint32_t apply_seen = m->sample.presence > 0.f ? 1u : 0u;
+      uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
+      OP(m, "vocab_topk_pass1",
+         B(logits_buf, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids,
+           m->topk_p1_bad),
+         P(VOCAB, 64, pres_bits, apply_seen), 64, rows, 1, 256);
+      OP(m, "vocab_topk_pass2",
+         B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->topk_vals,
+           m->topk_ids, m->topk_meta),
+         P(64, apply_seen), 1, rows, 1, 256);
+    } else if (!m->sampling_mode && m->fast_decode && m->has_topk &&
+               (batch || rows == 1)) {
+      if (!batch)
+        head_project(m, 1, 0);
+      uint32_t logits_buf = batch ? batch : m->scores;
+      OP(m, "vocab_argmax_rows_p1",
+         B(logits_buf, m->topk_p1_vals, m->topk_p1_ids),
+         P(VOCAB, 64), 64, rows, 1, 256);
+      OP(m, "vocab_argmax_rows_p2",
+         B(m->topk_p1_vals, m->topk_p1_ids, m->topk_meta),
+         P(64), 1, rows, 1, 64);
+    } else {
+      for (uint32_t row = 0; row < rows; ++row) {
+        uint32_t logits = batch ? batch : m->scores;
+        uint32_t offset = batch ? row * VOCAB : 0;
+        uint32_t out = row ? m->row_tokens[row] : m->row_token;
+        if (!batch) // Verify rows follow pinned oMLX's row-exact one-row order.
+          head_project(m, 1, row);
+        OP(m, "vocab_argmax", B(logits, m->dummy, m->winners),
+           P(VOCAB, blocks, 0, offset), blocks, 1, 1, 256);
+        OP(m, "vocab_argmax", B(logits, m->winners, out), P(blocks, 1, 1, offset),
+           1, 1, 1, 256);
+      }
     }
   }
   m->ops = NULL;
@@ -1735,6 +2091,45 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
 void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select) {
   m->picked_parts = parts;
   m->wide_select = wide_select;
+}
+
+void qd_model_deferred_delta(qd_model *m, int on) {
+  m->deferred_delta = on;
+  m->prepared = 0;
+}
+
+int qd_model_has_deferred_delta(const qd_model *m) {
+  return m->deferred_delta;
+}
+
+void qd_model_pending_delta(qd_model *m, uint32_t count) {
+  m->pending_delta = count;
+}
+
+void qd_model_ple_slot(qd_model *m, uint32_t slot) {
+  m->ple_slot = slot ? 1u : 0u;
+}
+
+void qd_model_fast_decode(qd_model *m, int on) {
+  m->fast_decode = on;
+}
+
+int qd_model_has_fast_decode(const qd_model *m) {
+  return m->fast_decode;
+}
+
+void qd_model_quant_kv(qd_model *m, int on) {
+  m->quant_kv = on;
+}
+
+int qd_model_has_quant_kv(const qd_model *m) {
+  return m->quant_kv;
+}
+
+void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s) {
+  m->sampling_mode = on && s && s->temperature > 0.f && m->has_topk;
+  if (m->sampling_mode)
+    m->sample = *s;
 }
 
 int qd_model_max_rows(qd_model *m, uint32_t rows) {
@@ -1805,7 +2200,8 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
       OP(m, "affine_short_batch", B(normalized, a->w, a->s, a->b, out),
          P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 4, (fc_rows + 3) / 4, 1, 32);
     else
-      OP(m, "affine_short_nax", B(normalized, a->w, a->s, a->b, out),
+      OP(m, m->fast_decode ? "affine_short_nax_fast_q8" : "affine_short_nax",
+         B(normalized, a->w, a->s, a->b, out),
          P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 32, (fc_rows + 15) / 16, 1,
          256);
     fused[j] = out;
@@ -1821,7 +2217,8 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
 // residual handle (scratch) for a prediction.
 static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
                           int predict, uint32_t vocab_limit, uint32_t ids,
-                          uint32_t hidden, uint32_t pos, uint32_t token_out) {
+                          uint32_t hidden, uint32_t pos, uint32_t token_out,
+                          int draft_idx, uint32_t rng_u_bits) {
   // A fold takes up to eight rows (NativeMTP.prime with a prefill chunk),
   // or with qd_build_prime a whole chunk.
   uint32_t most = predict ? 1 : m->max_rows > 8 ? m->max_rows : 8;
@@ -1866,14 +2263,39 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   moe_block(m, &l->moe, mlp.mixed, out, 1);
   const uint32_t mix_write[2] = {out, mlp.injection};
   hyper_out mixer = hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
-  OP(m, "vocab_project_q6",
-     B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
-     P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
-  uint32_t blocks = (vocab_limit + 255) / 256;
-  OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
-     P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
-  OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1), 1,
-     1, 1, 256);
+  if (m->fast_decode)
+    OP(m, "vocab_project_q6_fast_r1",
+       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(vocab_limit, 0), (vocab_limit + 7) / 8, 1, 1, 64);
+  else
+    OP(m, "vocab_project_q6",
+       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
+       P(0, vocab_limit), (vocab_limit + 7) / 8, 1, 1, 64);
+  if (draft_idx >= 0 && m->sampling_mode && m->fast_decode && m->has_topk) {
+    uint32_t dblocks = vocab_limit <= 65536 ? 32u : 64u;
+    uint32_t apply_seen = m->sample.presence > 0.f ? 1u : 0u;
+    uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
+    OP(m, "vocab_topk_pass1",
+       B(m->scores, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids,
+         m->topk_p1_bad),
+       P(vocab_limit, dblocks, pres_bits, apply_seen), dblocks, 1, 1, 256);
+    uint32_t prev0 = draft_idx >= 1 ? m->draft_token[0] : m->dummy;
+    uint32_t prev1 = draft_idx >= 2 ? m->draft_token[1] : m->dummy;
+    OP(m, "vocab_topk_sample",
+       B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->vocab_seen, prev0,
+         prev1, token_out, m->draft_dist_ids[draft_idx],
+         m->draft_dist_probs[draft_idx], m->draft_dist_n[draft_idx]),
+       P(dblocks | ((uint32_t)draft_idx << 16), vocab_limit,
+         f32_bits(m->sample.temperature), f32_bits(m->sample.top_p),
+         f32_bits(m->sample.min_p), m->sample.top_k, pres_bits, rng_u_bits),
+       1, 1, 1, 256);
+  } else {
+    uint32_t blocks = (vocab_limit + 255) / 256;
+    OP(m, "vocab_argmax", B(m->scores, m->dummy, m->winners),
+       P(vocab_limit, blocks, 0), blocks, 1, 1, 256);
+    OP(m, "vocab_argmax", B(m->scores, m->winners, token_out), P(blocks, 1, 1),
+       1, 1, 1, 256);
+  }
   return mixer.residual;
 }
 
@@ -1888,7 +2310,7 @@ int qd_build_head(qd_model *m, uint32_t offset, uint32_t rows, int predict,
   m->op_max = max;
   m->op_count = 0;
   uint32_t r = emit_head(m, offset, rows, predict, vocab_limit, m->head_ids,
-                         m->head_hidden, m->head_positions, m->token);
+                         m->head_hidden, m->head_positions, m->token, -1, 0);
   if (residual)
     *residual = r;
   m->ops = NULL;
@@ -1910,7 +2332,7 @@ int qd_build_prime(qd_model *m, uint32_t offset, uint32_t rows, uint32_t bank,
   m->op_max = max;
   m->op_count = 0;
   emit_head(m, offset, rows, 0, VOCAB, m->head_ids, m->residual[bank],
-            m->head_positions, m->token);
+            m->head_positions, m->token, -1, 0);
   m->ops = NULL;
   if (m->error[0])
     return -1;
@@ -1937,11 +2359,30 @@ static void emit_restore(qd_model *m, uint32_t position, uint32_t bank,
     const delta *d = &m->layer[i].delta;
     FLAT(m, "checkpoint_select_u16", B(d->conv_snapshots, d->conv[bank]),
          3 * 8192, P(3 * 8192, count - 1));
-    FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
-         32 * 128 * 128, P(32 * 128 * 128, count - 1));
+    if (!m->deferred_delta)
+      FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
+           32 * 128 * 128, P(32 * 128 * 128, count - 1));
   }
   FLAT(m, "checkpoint_select_u16", B(m->residual[bank], m->accepted), 8192,
        P(8192, count - 1));
+}
+
+static void emit_flush_delta(qd_model *m, uint32_t bank, uint32_t count) {
+  if (!m->deferred_delta || bank > 1 || !count || count >= QD_VERIFY_ROWS) {
+    fail(m, "invalid deferred DeltaNet flush");
+    return;
+  }
+  scope(m);
+  for (uint32_t i = 0; i < m->layers; ++i) {
+    if (m->kinds[i] != QD_LINEAR)
+      continue;
+    const delta *d = &m->layer[i].delta;
+    OP(m, "delta_scan_deferred",
+       B(d->verify_conv[1 - bank], d->verify_gb[1 - bank],
+         d->verify_conv[bank], d->verify_gb[bank], d->state[bank],
+         d->state[1 - bank], m->dummy),
+       P(0, count), 128, 32, 1, 32);
+  }
 }
 
 int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
@@ -1977,17 +2418,21 @@ int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
     starts[(*segments)++] = m->op_count;
     emit_restore(m, b->restore_position, b->restore_bank, b->restore_count);
   }
+  if (b->flush_delta) {
+    starts[(*segments)++] = m->op_count;
+    emit_flush_delta(m, b->flush_bank, b->flush_delta);
+  }
   if (b->fold_rows) {
     starts[(*segments)++] = m->op_count;
     emit_head(m, b->fold_offset, b->fold_rows, 0, VOCAB, m->head_ids,
-              m->head_hidden, m->head_positions, m->token);
+              m->head_hidden, m->head_positions, m->token, -1, 0);
   }
   for (uint32_t i = 0; i < b->predicts && !m->error[0]; ++i) {
     starts[(*segments)++] = m->op_count;
-    uint32_t residual =
-        emit_head(m, b->predict_offset + i, 1, 1, b->vocab_limit,
-                  i ? m->draft_token[i - 1] : m->draft_ids, m->draft_hidden[i],
-                  m->draft_positions[i], m->draft_token[i]);
+    uint32_t residual = emit_head(
+        m, b->predict_offset + i, 1, 1, b->vocab_limit,
+        i ? m->draft_token[i - 1] : m->draft_ids, m->draft_hidden[i],
+        m->draft_positions[i], m->draft_token[i], (int)i, b->draft_rng_u[i]);
     if (i + 1 < b->predicts)
       FLAT(m, "forward_copy_bf16", B(residual, m->draft_hidden[i + 1]), STREAMS,
            P(STREAMS));

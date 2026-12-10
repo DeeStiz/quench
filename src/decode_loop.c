@@ -42,11 +42,14 @@ double stage_warm_residency(void);
 int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
                        const uint32_t *sizes, const uint64_t *targets,
                        uint32_t count, void *dst);
+const char *stage_map_ple_fd(int32_t fd, uint64_t *size);
+int stage_ple_gather_mapped(const char *const *srcs, const uint32_t *sizes,
+                            const uint64_t *targets, uint32_t count, void *dst);
 
 enum {
   MAX_OPS = 2048,
   VARIANTS = 256, // decode, MTP and prefill chunk shapes
-  SEGMENTS = 5, // rollback, fold and up to three drafts
+  SEGMENTS = 6, // rollback, delta flush, fold and up to three drafts
   MAX_DEPTH = 3, // chained head drafts
   MAX_COPY = QD_VERIFY_ROWS - 1, // copied drafts in one verification
   HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
@@ -54,7 +57,7 @@ enum {
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
   MAX_SHARDS = 256,
   VOCAB = 248320,
-  COPY_TABLE = 1 << 16, // copy-draft n-gram slots (a power of two)
+  COPY_TABLE = 1 << 18, // copy-draft n-gram slots (a power of two)
   COPY_MISSES = 2,      // copy blocks rejected at once before a pause
   COPY_PAUSE = 8,       // blocks without copying after COPY_MISSES
 };
@@ -84,7 +87,8 @@ typedef struct {
 
 struct qd_decoder {
   qd_model *model;
-  uint32_t ids, positions, token, packed;
+  uint32_t ids, positions, token, packed, packed_alt;
+  int has_packed_alt;
   uint32_t position, bank, history[2];
   // PLE n-gram tables.
   uint64_t eos, multipliers[3], sizes[HEADS], offsets[HEADS];
@@ -92,10 +96,13 @@ struct qd_decoder {
   int32_t fds[MAX_SHARDS][3];
   uint64_t starts[MAX_SHARDS][3], stops[MAX_SHARDS];
   uint32_t strides[MAX_SHARDS][3];
-  int ple_ready;
+  const char *shard_base[MAX_SHARDS][3];
+  uint64_t shard_limit[MAX_SHARDS][3];
+  int ple_ready, ple_mapped;
   // This step's row reads, for up to the model's largest chunk.
   uint32_t max_rows;
   int32_t *piece_fds;
+  const char **piece_srcs;
   uint64_t *piece_offsets, *piece_targets;
   uint32_t *piece_sizes, pieces;
   dispatch_group_t group;
@@ -113,6 +120,7 @@ struct qd_decoder {
   uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
   // Batched verification.
   int batch;
+  uint32_t pending_delta; // accepted DeltaNet rows owed from the prior rejected block
   int no_overlap; // encode each verification only after its drafts
   uint32_t overlapped; // verifications encoded during their drafts
   variant *in_flight[SEGMENTS]; // the pending head submission's segments
@@ -132,11 +140,16 @@ struct qd_decoder {
   void *emit_context;
   // Sampling (qd_decoder_sampling): the verification logits and the IDs
   // output so far for the presence penalty.
-  int sampling;
+  int sampling, gpu_topk, has_topk_meta;
   qd_sampling sample;
   uint32_t scores, batch_scores[QD_VERIFY_ROWS + 1];
+  uint32_t seen_buf, topk_vals, topk_ids, topk_meta;
+  uint32_t draft_dist_ids[MAX_DEPTH], draft_dist_probs[MAX_DEPTH],
+      draft_dist_n[MAX_DEPTH];
+  uint32_t sample_cursor;
   uint8_t *seen; // VOCAB bits
   struct candidate { float logit; uint32_t id; } *candidates;
+  double *probs;
   uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;
   // A residual row to fold into the head with the next prefill's first ID.
   int carry;
@@ -167,11 +180,13 @@ qd_decoder *qd_decoder_new(qd_model *m) {
   d->max_rows = qd_model_rows(m);
   size_t pieces = (size_t)d->max_rows * 3 * HEADS;
   d->piece_fds = malloc(pieces * sizeof *d->piece_fds);
+  d->piece_srcs = malloc(pieces * sizeof *d->piece_srcs);
   d->piece_offsets = malloc(pieces * sizeof *d->piece_offsets);
   d->piece_targets = malloc(pieces * sizeof *d->piece_targets);
   d->piece_sizes = malloc(pieces * sizeof *d->piece_sizes);
-  if (!d->ops || !d->group || !d->piece_fds || !d->piece_offsets ||
-      !d->piece_targets || !d->piece_sizes || qd_binding(m, "io.ids", &d->ids) ||
+  if (!d->ops || !d->group || !d->piece_fds || !d->piece_srcs ||
+      !d->piece_offsets || !d->piece_targets || !d->piece_sizes ||
+      qd_binding(m, "io.ids", &d->ids) ||
       qd_binding(m, "io.positions", &d->positions) ||
       qd_binding(m, "vocab.token", &d->token) ||
       qd_binding(m, "ple.packed", &d->packed) ||
@@ -180,6 +195,7 @@ qd_decoder *qd_decoder_new(qd_model *m) {
     qd_decoder_free(d);
     return NULL;
   }
+  d->has_packed_alt = !qd_binding(m, "ple.packed.1", &d->packed_alt);
   return d;
 }
 
@@ -192,6 +208,7 @@ void qd_decoder_free(qd_decoder *d) {
   }
   free(d->ops);
   free(d->piece_fds);
+  free(d->piece_srcs);
   free(d->piece_offsets);
   free(d->piece_targets);
   free(d->piece_sizes);
@@ -199,6 +216,7 @@ void qd_decoder_free(qd_decoder *d) {
   free(d->copy.latest);
   free(d->seen);
   free(d->candidates);
+  free(d->probs);
   if (d->group)
     dispatch_release(d->group);
   free(d);
@@ -219,6 +237,7 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
     if (!sizes[h] || offsets[h] != (h ? offsets[h - 1] + sizes[h - 1] : 0))
       return fail(d, "invalid PLE head ranges");
   d->shards = shards;
+  d->ple_mapped = 1;
   for (uint32_t s = 0; s < shards; ++s) {
     uint32_t width = 0;
     for (uint32_t j = 0; j < 3; ++j) {
@@ -226,6 +245,10 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
       d->starts[s][j] = starts[3 * s + j];
       d->strides[s][j] = strides[3 * s + j];
       width += strides[3 * s + j];
+      d->shard_base[s][j] = stage_map_ple_fd(d->fds[s][j], &d->shard_limit[s][j]);
+      uint64_t end = d->starts[s][j] + rows[s] * d->strides[s][j];
+      if (!d->shard_base[s][j] || end > d->shard_limit[s][j])
+        d->ple_mapped = 0;
     }
     if (width != ROW)
       return fail(d, "invalid PLE row width");
@@ -244,6 +267,7 @@ int qd_decoder_start(qd_decoder *d, uint32_t position, uint32_t bank,
     return fail(d, "invalid bank");
   d->position = position;
   d->bank = bank;
+  d->pending_delta = 0;
   d->history[0] = older;
   d->history[1] = last;
   return 0;
@@ -274,12 +298,13 @@ static void advance_history(qd_decoder *d, uint32_t history[2],
   }
 }
 
-// NGramRows.indices for rows tokens after d->history: the file pieces of
+// NGramRows.indices for rows tokens after history: the file pieces of
 // each token's 16 rows, packed row after row.
-static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
+static int ple_plan_from(qd_decoder *d, const uint32_t history[2],
+                         const uint32_t *tokens, uint32_t rows) {
   if (rows > d->max_rows)
     return fail(d, "more PLE rows than the largest chunk");
-  uint64_t older = d->history[0], last = d->history[1];
+  uint64_t older = history[0], last = history[1];
   d->pieces = 0;
   for (uint32_t r = 0; r < rows; ++r) {
     uint64_t token = tokens[r];
@@ -300,8 +325,11 @@ static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
       uint64_t at = (uint64_t)(r * HEADS + h) * ROW;
       for (uint32_t j = 0; j < 3; ++j) {
         uint32_t k = d->pieces++;
+        uint64_t off = d->starts[shard][j] + row * d->strides[shard][j];
         d->piece_fds[k] = d->fds[shard][j];
-        d->piece_offsets[k] = d->starts[shard][j] + row * d->strides[shard][j];
+        d->piece_offsets[k] = off;
+        if (d->ple_mapped)
+          d->piece_srcs[k] = d->shard_base[shard][j] + off;
         d->piece_sizes[k] = d->strides[shard][j];
         d->piece_targets[k] = at;
         at += d->strides[shard][j];
@@ -313,21 +341,34 @@ static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
   return 0;
 }
 
-// Read the planned rows on a background queue while the graph is encoded.
-static int ple_start(qd_decoder *d) {
-  uint8_t *packed = stage_data(d->packed);
+static int ple_plan(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
+  return ple_plan_from(d, d->history, tokens, rows);
+}
+
+// Read the planned rows into `packed_handle` on a background queue.
+static int ple_start_into(qd_decoder *d, uint32_t packed_handle) {
+  uint8_t *packed = stage_data(packed_handle);
   if (!packed)
     return fail(d, "unmapped PLE row buffer");
   d->reading = 1;
   d->read_status = 0;
   dispatch_group_async(d->group,
                        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                         d->read_status = stage_pread_gather(
-                             d->piece_fds, d->piece_offsets, d->piece_sizes,
-                             d->piece_targets, d->pieces, packed);
+                         d->read_status =
+                             d->ple_mapped
+                                 ? stage_ple_gather_mapped(
+                                       d->piece_srcs, d->piece_sizes,
+                                       d->piece_targets, d->pieces, packed)
+                                 : stage_pread_gather(
+                                       d->piece_fds, d->piece_offsets,
+                                       d->piece_sizes, d->piece_targets,
+                                       d->pieces, packed);
                        });
   return 0;
 }
+
+// Read the planned rows on a background queue while the graph is encoded.
+static int ple_start(qd_decoder *d) { return ple_start_into(d, d->packed); }
 
 // Wait for the rows. Returns nonzero on a short read.
 static int ple_finish(void *context) {
@@ -479,7 +520,8 @@ static variant *find_variant(qd_decoder *d, const qd_op *ops, uint32_t count,
 // submission does not use may be patched; otherwise return 1 and change
 // nothing that the GPU reads.
 static int replay_segments(qd_decoder *d, const uint32_t *starts,
-                           uint32_t segments, uint32_t count, variant **used) {
+                           uint32_t segments, uint32_t count, variant **used,
+                           int skip_first_barrier) {
   if (!segments || segments > SEGMENTS)
     return fail(d, "invalid graph segments");
   for (uint32_t s = 0; s < segments; ++s) {
@@ -512,7 +554,7 @@ static int replay_segments(qd_decoder *d, const uint32_t *starts,
       return fail(d, "cannot replay the decode graph");
     }
     memcpy(d->plan + starts[s], used[s]->plan, used[s]->count);
-    if (s)
+    if (s && !(s == 1 && skip_first_barrier))
       d->plan[starts[s]] = 1;
   }
   return 0;
@@ -520,9 +562,10 @@ static int replay_segments(qd_decoder *d, const uint32_t *starts,
 
 static int submit_segments(qd_decoder *d, const uint32_t *starts,
                            uint32_t segments, uint32_t count,
-                           int (*ready)(void *), double built) {
+                           int (*ready)(void *), double built,
+                           int skip_first_barrier) {
   variant *used[SEGMENTS];
-  if (replay_segments(d, starts, segments, count, used))
+  if (replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   double patched = now();
   double seconds = stage_run_mask_then(0, count, d->plan, ready, d);
@@ -547,11 +590,12 @@ static int submit_segments(qd_decoder *d, const uint32_t *starts,
 static int submit(qd_decoder *d, uint32_t count, int (*ready)(void *),
                   double built) {
   const uint32_t start = 0;
-  return submit_segments(d, &start, 1, count, ready, built);
+  return submit_segments(d, &start, 1, count, ready, built, 0);
 }
 
 static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
                          int verify, uint32_t *next);
+static int finish_slot(qd_decoder *d, uint32_t slot);
 
 // Append rows (1-4) trunk tokens. verify writes row r's greedy ID to
 // vocab.row_token.<r> (NativeTarget.verify) and, for more than one row, keeps
@@ -572,6 +616,8 @@ static int trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   if (ple_plan(d, tokens, rows) || ple_start(d))
     return -1;
   uint32_t count;
+  if (verify)
+    qd_model_pending_delta(d->model, d->pending_delta);
   int status = verify ? qd_build_verify_rows(d->model, d->position, d->bank,
                                              rows, d->ops, MAX_OPS, &count)
                       : qd_build(d->model, d->position, d->bank, d->ops,
@@ -605,8 +651,26 @@ static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   advance_history(d, d->history, tokens, rows);
   d->position += rows;
   d->bank = 1 - d->bank;
+  if (verify)
+    d->pending_delta = 0;
   // The argmax reports the vocabulary size for nonfinite logits; the state
   // has advanced, so the session cannot continue.
+  if (verify && (rows == 1 || rows >= 3) && qd_model_has_fast_decode(d->model) &&
+      d->has_topk_meta) {
+    const uint32_t *meta = stage_data(d->topk_meta);
+    if (!meta) {
+      d->broken = 1;
+      return fail(d, "unmapped top-k metadata");
+    }
+    for (uint32_t r = 0; r < rows; ++r) {
+      next[r] = meta[r];
+      if (next[r] >= VOCAB) {
+        d->broken = 1;
+        return fail(d, "nonfinite vocabulary logits");
+      }
+    }
+    return 0;
+  }
   for (uint32_t r = 0; r < rows; ++r) {
     uint32_t out = !verify ? d->token : r ? d->row_tokens[r] : d->row_token;
     next[r] = *(const uint32_t *)stage_data(out);
@@ -663,6 +727,7 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
     }
     if (qd_binding(m, "ple.conv_state", &d->conv_state))
       return fail(d, qd_error(m));
+    d->has_topk_meta = !qd_binding(m, "vocab.topk_meta", &d->topk_meta);
   }
   char name[40];
   for (uint32_t i = 0; i < MAX_DEPTH; ++i) {
@@ -762,14 +827,22 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
   if (d->carry && d->mtp && prime_head(d, d->carry_hidden, ids, 1))
     return -1;
   d->carry = 0;
+  int overlap_ple = d->has_packed_alt && chunk_count > 1 && !stage_profiling() &&
+                    !d->in_flight_count && !stage_slots_busy();
   uint32_t done = 0, rows = 0;
+  if (overlap_ple && (ple_plan(d, ids, chunks[0]) || ple_start_into(d, d->packed)))
+    return -1;
   for (uint32_t c = 0; c < chunk_count; ++c, done += rows) {
     rows = chunks[c];
     const uint32_t *tokens = ids + done;
     int last = c + 1 == chunk_count;
     double t0 = now();
-    if (ple_plan(d, tokens, rows) || ple_start(d))
+    uint32_t pbuf = overlap_ple ? (c & 1u) : 0u;
+    qd_model_ple_slot(d->model, pbuf);
+    if (!overlap_ple && (ple_plan(d, tokens, rows) || ple_start(d))) {
+      qd_model_ple_slot(d->model, 0);
       return -1;
+    }
     uint32_t n;
     int status = qd_build_prefill(d->model, d->position, d->bank, rows, last,
                                   d->ops, MAX_OPS, &n);
@@ -778,6 +851,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     if (status || !in || !positions) {
       fail(d, status ? qd_error(d->model) : "unmapped input buffer");
       ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
       return -1;
     }
     for (uint32_t r = 0; r < rows; ++r) {
@@ -786,11 +860,49 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     double t1 = now();
     d->phases[0] += t1 - t0;
-    status = submit(d, n, ple_finish, t1);
-    if (status) {
-      if (status == -1)
+    if (overlap_ple) {
+      const uint32_t start = 0;
+      variant *used[1];
+      if (replay_segments(d, &start, 1, n, used, 0)) {
         ple_finish(d);
-      return -1;
+        qd_model_ple_slot(d->model, 0);
+        return -1;
+      }
+      d->phases[1] += now() - t1;
+      int encoded = stage_encode_slot(0, 0, n, d->plan);
+      stage_truncate_ops(0);
+      if (encoded || ple_finish(d) || stage_commit_slot(0)) {
+        d->broken = 1;
+        qd_model_ple_slot(d->model, 0);
+        if (!d->error[0])
+          fail(d, "cannot submit prefill chunk");
+        return -1;
+      }
+      // Overlap chunk c+1's PLE gather with chunk c executing on the GPU.
+      if (!last) {
+        uint32_t next_hist[2] = {d->history[0], d->history[1]};
+        advance_history(d, next_hist, tokens, rows);
+        uint32_t next_buf = (1u - pbuf) ? d->packed_alt : d->packed;
+        if (ple_plan_from(d, next_hist, ids + done + rows, chunks[c + 1]) ||
+            ple_start_into(d, next_buf)) {
+          stage_wait_slot(0);
+          qd_model_ple_slot(d->model, 0);
+          return -1;
+        }
+      }
+      if (finish_slot(d, 0)) {
+        ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
+        return -1;
+      }
+    } else {
+      status = submit(d, n, ple_finish, t1);
+      if (status) {
+        if (status == -1)
+          ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
+        return -1;
+      }
     }
     advance_history(d, d->history, tokens, rows);
     d->position += rows;
@@ -798,6 +910,8 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     const uint16_t *residual = stage_data(d->residual[d->bank]);
     if (!residual) {
       d->broken = 1;
+      ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
       return fail(d, "unmapped residual buffer");
     }
     // The head learns each row's residual with the prompt ID that follows.
@@ -805,19 +919,26 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     // The head folds more than eight rows in one prime, otherwise as
     // NativeMTP.prime does.
     if (d->mtp && following > 8 && !d->prime_parts) {
-      if (prime_chunk(d, d->bank, tokens + 1, following))
+      if (prime_chunk(d, d->bank, tokens + 1, following)) {
+        ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
         return -1;
+      }
       following = 0;
     }
     for (uint32_t at = 0; d->mtp && at < following; at += 8) {
       uint32_t part = following - at < 8 ? following - at : 8;
-      if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part))
+      if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part)) {
+        ple_finish(d);
+        qd_model_ple_slot(d->model, 0);
         return -1;
+      }
     }
     if (last) {
       *next = *(const uint32_t *)stage_data(d->token);
       if (*next >= VOCAB) {
         d->broken = 1;
+        qd_model_ple_slot(d->model, 0);
         return fail(d, "nonfinite vocabulary logits");
       }
       if (hidden)
@@ -826,6 +947,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     if (seconds)
       seconds[c] = now() - t0;
   }
+  qd_model_ple_slot(d->model, 0);
   return 0;
 }
 
@@ -871,9 +993,9 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   qd_model *m = d->model;
   // Every kernel the C graphs can use, prefill included, so no request
   // compiles a pipeline.
-  const char *kernels[128];
+  const char *kernels[256];
   uint32_t kinds = 0;
-  for (const qd_signature *s; kinds < 128 && (s = qd_signature_at(kinds));)
+  for (const qd_signature *s; kinds < 256 && (s = qd_signature_at(kinds));)
     kernels[kinds++] = s->name;
   if (stage_compile_pipelines(kernels, kinds))
     return fail(d, "cannot compile the graph pipelines");
@@ -894,6 +1016,7 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   uint32_t copies = d->copy.gram && batch ? d->copy.limit : 0;
   uint32_t most = copies > depth ? copies : depth;
   uint32_t verify_rows = depth && batch ? most + 1 : 1;
+  qd_model_pending_delta(m, 0);
   for (uint32_t bank = 0; bank < 2; ++bank)
     for (uint32_t p = 0; p < 4; ++p)
       for (uint32_t rows = 1; rows <= verify_rows; ++rows) {
@@ -990,7 +1113,22 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
   b->predicts = predicts;
   b->predict_offset = d->head_offset;
   b->vocab_limit = d->vocab_limit;
-  if (!b->restore_count && !b->fold_rows && !predicts)
+  if (d->sampling && d->gpu_topk && predicts) {
+    for (uint32_t i = 0; i < predicts; ++i) {
+      uint64_t z = d->sample.seed ^
+                   ((((uint64_t)(d->sample_cursor + i) << 3) | 3ull) *
+                    0x9E3779B97F4A7C15ull);
+      z += 0x9E3779B97F4A7C15ull;
+      z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+      z ^= z >> 31;
+      float uf = (float)((double)(z >> 11) * 0x1.0p-53);
+      if (uf >= 1.0f)
+        uf = 0x1.fffffep-1f;
+      memcpy(&b->draft_rng_u[i], &uf, sizeof uf);
+    }
+  }
+  if (!b->restore_count && !b->flush_delta && !b->fold_rows && !predicts)
     return 0;
   *pending_head = 1;
   double t0 = now();
@@ -1015,12 +1153,14 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
   }
   double t1 = now();
   d->phases[0] += t1 - t0;
+  int skip_first_barrier = b->restore_count && !b->flush_delta;
   if (!async) {
     *pending_head = 0;
-    return submit_segments(d, starts, segments, count, NULL, t1);
+    return submit_segments(d, starts, segments, count, NULL, t1,
+                           skip_first_barrier);
   }
   variant *used[SEGMENTS];
-  if (replay_segments(d, starts, segments, count, used))
+  if (replay_segments(d, starts, segments, count, used, skip_first_barrier))
     return -1;
   d->phases[1] += now() - t1;
   int encoded = stage_encode_slot(0, 0, count, d->plan);
@@ -1037,7 +1177,7 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
 static int head_end(qd_decoder *d, owed *o, uint32_t predicts, int submitted,
                     uint32_t *drafts) {
   qd_block *b = &o->block;
-  if (!b->restore_count && !b->fold_rows && !predicts)
+  if (!b->restore_count && !b->flush_delta && !b->fold_rows && !predicts)
     return 0;
   if (submitted && finish_slot(d, 0))
     return -1;
@@ -1065,6 +1205,7 @@ static int verify_encode(qd_decoder *d, uint32_t rows) {
     return 1;
   double t0 = now();
   uint32_t count;
+  qd_model_pending_delta(d->model, d->pending_delta);
   if (qd_build_verify_rows(d->model, d->position, d->bank, rows, d->ops,
                            MAX_OPS, &count))
     return fail(d, qd_error(d->model));
@@ -1072,7 +1213,7 @@ static int verify_encode(qd_decoder *d, uint32_t rows) {
   d->phases[0] += t1 - t0;
   const uint32_t start = 0;
   variant *used[1];
-  int status = replay_segments(d, &start, 1, count, used);
+  int status = replay_segments(d, &start, 1, count, used, 0);
   if (status)
     return status;
   d->phases[1] += now() - t1;
@@ -1098,7 +1239,8 @@ static int verify_commit(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   double t0 = now();
   uint32_t *ids = stage_data(d->ids);
   int32_t *positions = stage_data(d->positions);
-  if (!ids || !positions || ple_plan(d, tokens, rows) || ple_start(d)) {
+  if (!ids || !positions ||
+      (!d->reading && (ple_plan(d, tokens, rows) || ple_start(d)))) {
     d->broken = 1;
     return ids && positions ? -1 : fail(d, "unmapped input buffer");
   }
@@ -1130,7 +1272,7 @@ static int step_encode(qd_decoder *d, uint32_t slot, variant **used) {
   double t1 = now();
   d->phases[0] += t1 - t0;
   const uint32_t start = 0;
-  int status = replay_segments(d, &start, 1, count, used);
+  int status = replay_segments(d, &start, 1, count, used, 0);
   if (status)
     return status;
   d->phases[1] += now() - t1;
@@ -1255,6 +1397,8 @@ static int owe_restore(qd_decoder *d, owed *o, uint32_t start,
   o->block.restore_count = count;
   o->block.restore_position = start;
   o->block.restore_bank = d->bank;
+  if (qd_model_has_deferred_delta(d->model))
+    d->pending_delta = count;
   d->position = start + count;
   d->history[0] = history[0];
   d->history[1] = history[1];
@@ -1341,14 +1485,25 @@ static int is_stop(const qd_decoder *d, uint32_t id) {
   return 0;
 }
 
+static inline void mark_seen(qd_decoder *d, uint32_t id) {
+  if (id >= VOCAB)
+    return;
+  if (d->seen)
+    d->seen[id >> 3] |= (uint8_t)(1u << (id & 7));
+  if (d->gpu_topk) {
+    uint32_t *g = stage_data(d->seen_buf);
+    if (g)
+      g[id >> 5] |= 1u << (id & 31);
+  }
+}
+
 // Pass new IDs on (the receiver may replace the last); 1 when the run should
 // end (a stop ID or the receiver).
 static int emit_new(qd_decoder *d, uint32_t *ids, uint32_t count) {
   int stop = d->emit && d->emit(d->emit_context, ids, count);
   for (uint32_t i = 0; i < count; ++i) {
     stop |= is_stop(d, ids[i]);
-    if (d->seen && ids[i] < VOCAB)
-      d->seen[ids[i] >> 3] |= (uint8_t)(1u << (ids[i] & 7));
+    mark_seen(d, ids[i]);
   }
   return stop;
 }
@@ -1357,21 +1512,23 @@ static int emit_new(qd_decoder *d, uint32_t *ids, uint32_t count) {
 
 enum { CANDIDATES = 8192 };
 
-void qd_decoder_seen(qd_decoder *d, uint32_t id) {
-  if (d->seen && id < VOCAB)
-    d->seen[id >> 3] |= (uint8_t)(1u << (id & 7));
-}
+void qd_decoder_seen(qd_decoder *d, uint32_t id) { mark_seen(d, id); }
 
 int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
   d->sampling = s && s->temperature > 0;
-  if (!d->sampling)
+  d->gpu_topk = 0;
+  if (!d->sampling) {
+    qd_model_sampling_mode(d->model, 0, NULL);
     return 0;
+  }
   if (!d->batch)
     return fail(d, "sampling needs batched verification");
   d->sample = *s;
   if (!d->seen && !(d->seen = malloc(VOCAB / 8 + 1)))
     return fail(d, "out of memory");
   if (!d->candidates && !(d->candidates = malloc(CANDIDATES * sizeof *d->candidates)))
+    return fail(d, "out of memory");
+  if (!d->probs && !(d->probs = malloc(CANDIDATES * sizeof *d->probs)))
     return fail(d, "out of memory");
   memset(d->seen, 0, VOCAB / 8 + 1);
   qd_model *m = d->model;
@@ -1382,6 +1539,27 @@ int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
     snprintf(name, sizeof name, "vocab.batch_scores.%u", r);
     if (qd_binding(m, name, &d->batch_scores[r]))
       return fail(d, "no batched vocabulary scores");
+  }
+  int has_gpu = qd_model_has_fast_decode(m) &&
+                !qd_binding(m, "vocab.seen", &d->seen_buf) &&
+                !qd_binding(m, "vocab.topk_vals", &d->topk_vals) &&
+                !qd_binding(m, "vocab.topk_ids", &d->topk_ids) &&
+                !qd_binding(m, "vocab.topk_meta", &d->topk_meta);
+  for (uint32_t i = 0; has_gpu && i < MAX_DEPTH; ++i) {
+    char name[48];
+    snprintf(name, sizeof name, "mtp.draft.dist_ids.%u", i);
+    has_gpu &= !qd_binding(m, name, &d->draft_dist_ids[i]);
+    snprintf(name, sizeof name, "mtp.draft.dist_probs.%u", i);
+    has_gpu &= !qd_binding(m, name, &d->draft_dist_probs[i]);
+    snprintf(name, sizeof name, "mtp.draft.dist_n.%u", i);
+    has_gpu &= !qd_binding(m, name, &d->draft_dist_n[i]);
+  }
+  d->gpu_topk = has_gpu;
+  qd_model_sampling_mode(m, has_gpu, s);
+  if (has_gpu) {
+    void *gseen = stage_data(d->seen_buf);
+    if (gseen)
+      memset(gseen, 0, ((size_t)VOCAB / 32 + 1) * 4);
   }
   return 0;
 }
@@ -1480,6 +1658,138 @@ uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index) 
   return c[n - 1].id;
 }
 
+static inline double sample_uniform(uint64_t seed, uint32_t index, uint32_t tag) {
+  return (double)(mix64(seed ^ mix64(((uint64_t)index << 3) | tag)) >> 11) *
+         0x1.0p-53;
+}
+
+// Build exact normalized target distribution `probs[0..*out_n-1]` over
+// `cand[0..*out_n-1]` for verify row `row` of `total_rows`. Uses the GPU's
+// sorted top-64 candidates (applying `intra[0..intra_n-1]` presence penalties),
+// falling back to a full logit scan only for flat distributions with top_k==0
+// or top_k > 56.
+static int build_target_dist(qd_decoder *d, uint32_t row, uint32_t total_rows,
+                             const uint32_t *intra, uint32_t intra_n,
+                             struct candidate *cand, double *probs,
+                             uint32_t *out_n) {
+  const qd_sampling *s = &d->sample;
+  float t = s->temperature, presence = s->presence > 0 ? s->presence : 0.f;
+  const float *gvals = (const float *)stage_data(d->topk_vals) + (size_t)row * 64;
+  const uint32_t *gids = (const uint32_t *)stage_data(d->topk_ids) + (size_t)row * 64;
+  if (!gvals || !gids)
+    return fail(d, "unmapped top-k results");
+  uint32_t m = 0;
+  for (uint32_t i = 0; i < 64; ++i) {
+    if (gids[i] >= VOCAB || !isfinite(gvals[i]))
+      break;
+    cand[m++] = (struct candidate){gvals[i], gids[i]};
+  }
+  if (!m)
+    return fail(d, "empty top-k candidates");
+  if (presence > 0.f && intra_n > 0) {
+    int dirty = 0;
+    for (uint32_t i = 0; i < m; ++i)
+      for (uint32_t k = 0; k < intra_n; ++k)
+        if (cand[i].id == intra[k]) {
+          cand[i].logit -= presence;
+          dirty = 1;
+          break;
+        }
+    if (dirty) {
+      for (uint32_t i = 1; i < m; ++i) {
+        struct candidate key = cand[i];
+        uint32_t j = i;
+        while (j > 0 && (cand[j - 1].logit < key.logit ||
+                         (cand[j - 1].logit == key.logit &&
+                          cand[j - 1].id > key.id))) {
+          cand[j] = cand[j - 1];
+          --j;
+        }
+        cand[j] = key;
+      }
+    }
+  }
+  int need_full = 0;
+  if ((s->top_k == 0 || s->top_k > 56) && m == 64) {
+    double tail = exp((double)(cand[63].logit - cand[0].logit) / t);
+    if (!(s->min_p > 0.f && tail < (double)s->min_p) &&
+        (cand[0].logit - cand[63].logit) / t < 12.0f)
+      need_full = 1;
+  }
+  uint32_t n = m;
+  if (need_full) {
+    const uint16_t *logits =
+        total_rows >= 3 ? (const uint16_t *)stage_data(d->batch_scores[total_rows]) +
+                              (size_t)row * VOCAB
+                        : stage_data(d->scores);
+    if (!logits)
+      return fail(d, "unmapped vocabulary scores");
+    float top = -INFINITY;
+    for (uint32_t i = 0; i < VOCAB; ++i) {
+      float v = bf16(logits[i]);
+      if (v > top)
+        top = v;
+    }
+    n = 0;
+    for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
+      float floor = top - presence - margin * t;
+      n = 0;
+      for (uint32_t i = 0; i < VOCAB && n <= CANDIDATES; ++i) {
+        float v = bf16(logits[i]);
+        if (v >= floor) {
+          if (n == CANDIDATES) {
+            ++n;
+            break;
+          }
+          cand[n++] = (struct candidate){v, i};
+        }
+      }
+      if (n <= CANDIDATES)
+        break;
+    }
+    if (n > CANDIDATES)
+      n = CANDIDATES;
+    if (presence > 0.f)
+      for (uint32_t i = 0; i < n; ++i) {
+        uint32_t id = cand[i].id;
+        int seen = (d->seen[id >> 3] & (1u << (id & 7))) != 0;
+        for (uint32_t k = 0; !seen && k < intra_n; ++k)
+          if (intra[k] == id)
+            seen = 1;
+        if (seen)
+          cand[i].logit -= presence;
+      }
+    qsort(cand, n, sizeof *cand, by_logit);
+  }
+  if (s->top_k && n > s->top_k)
+    n = s->top_k;
+  double total = 0.0;
+  for (uint32_t i = 0; i < n; ++i)
+    total += probs[i] = exp((double)(cand[i].logit - cand[0].logit) / t);
+  if (s->top_p > 0.f && s->top_p < 1.f) {
+    double run = 0.0;
+    for (uint32_t i = 0; i < n; ++i)
+      if ((run += probs[i]) >= (double)s->top_p * total) {
+        n = i + 1;
+        total = run;
+        break;
+      }
+  }
+  if (s->min_p > 0.f) {
+    uint32_t k = 1;
+    while (k < n && probs[k] >= (double)s->min_p * probs[0])
+      ++k;
+    for (uint32_t i = k; i < n; ++i)
+      total -= probs[i];
+    n = k;
+  }
+  double inv = 1.0 / total;
+  for (uint32_t i = 0; i < n; ++i)
+    probs[i] *= inv;
+  *out_n = n;
+  return 0;
+}
+
 int qd_decoder_stream(qd_decoder *d,
                       int (*emit)(void *, uint32_t *, uint32_t),
                       void *context, const uint32_t *stops, uint32_t count) {
@@ -1550,6 +1860,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       count = copied;
     // The previous block's rollback and fold, then this block's drafts. A
     // batched verification of count + 1 rows is encoded while they run.
+    d->sample_cursor = n;
     int head_pending, encoded = 0;
     if (head_begin(d, &o, copied ? 0 : count, pending, hidden,
                    d->batch && !d->no_overlap, &head_pending))
@@ -1563,9 +1874,22 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       }
       encoded = !status;
       d->overlapped += encoded;
+      // On copy blocks all verify tokens are already known: overlap their PLE
+      // gather with the in-flight restore + head fold on the GPU.
+      if (copied && encoded) {
+        uint32_t pre_inputs[MAX_COPY + 1] = {pending};
+        memcpy(pre_inputs + 1, guesses, count * sizeof *guesses);
+        if (ple_plan(d, pre_inputs, count + 1) || ple_start(d)) {
+          finish_slot(d, 0);
+          d->broken = 1;
+          return -1;
+        }
+      }
     }
-    if (head_end(d, &o, copied ? 0 : count, head_pending, guesses))
+    if (head_end(d, &o, copied ? 0 : count, head_pending, guesses)) {
+      ple_finish(d);
       return -1;
+    }
     if (copied)
       ; // only the head's drafts are reported
     else if (drafts)
@@ -1592,9 +1916,119 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       const uint16_t *rows_out = stage_data(d->residual[d->bank]);
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
       ++calls;
-      if (d->sampling) {
-        // Draw each row's ID from its logits, keeping drafts while they
-        // match the draw (exact for drafts that are fixed IDs).
+      if (d->sampling && d->gpu_topk) {
+        // Exact Leviathan/Chen rejection sampling against GPU draft q for
+        // head drafts, and direct GPU top-64 draws for bonus / copied rows.
+        uint32_t intra[MAX_COPY], intra_n = 0;
+        for (uint32_t r = 0; r <= count; ++r) {
+          uint32_t np = 0;
+          struct candidate *pc = d->candidates;
+          double *pp = d->probs;
+          if (build_target_dist(d, r, count + 1, intra, intra_n, pc, pp, &np))
+            return -1;
+          if (r < count && !copied) {
+            uint32_t nq = *(const uint32_t *)stage_data(d->draft_dist_n[r]);
+            const uint32_t *qids = stage_data(d->draft_dist_ids[r]);
+            const float *qprobs_f = stage_data(d->draft_dist_probs[r]);
+            if (nq > 64)
+              nq = 64;
+            double qprobs[64], qsum = 0.0;
+            for (uint32_t j = 0; j < nq; ++j)
+              qsum += qprobs[j] = (double)qprobs_f[j];
+            if (qsum > 0.0) {
+              double inv_q = 1.0 / qsum;
+              for (uint32_t j = 0; j < nq; ++j)
+                qprobs[j] *= inv_q;
+            }
+            uint32_t x = guesses[r];
+            double qx = 0.0, px = 0.0;
+            for (uint32_t j = 0; j < nq; ++j)
+              if (qids[j] == x) {
+                qx = qprobs[j];
+                break;
+              }
+            for (uint32_t i = 0; i < np; ++i)
+              if (pc[i].id == x) {
+                px = pp[i];
+                break;
+              }
+            double u_acc = sample_uniform(d->sample.seed, n + r, 1);
+            if (qx > 0.0 && (px >= qx || u_acc * qx < px)) {
+              verified[r] = x;
+              if (is_stop(d, x))
+                break;
+              if (!(d->seen[x >> 3] & (1u << (x & 7)))) {
+                int dup = 0;
+                for (uint32_t k = 0; k < intra_n; ++k)
+                  if (intra[k] == x)
+                    dup = 1;
+                if (!dup && intra_n < MAX_COPY)
+                  intra[intra_n++] = x;
+              }
+              continue;
+            }
+            // Rejected: draw from residual norm(max(0, p - q)).
+            double rtotal = 0.0;
+            for (uint32_t i = 0; i < np; ++i) {
+              double qi = 0.0;
+              for (uint32_t j = 0; j < nq; ++j)
+                if (qids[j] == pc[i].id) {
+                  qi = qprobs[j];
+                  break;
+                }
+              double diff = pp[i] - qi;
+              pp[i] = diff > 0.0 ? diff : 0.0;
+              rtotal += pp[i];
+            }
+            double u_res = sample_uniform(d->sample.seed, n + r, 2);
+            if (rtotal > 0.0) {
+              double u = u_res * rtotal;
+              uint32_t pick = pc[np - 1].id;
+              for (uint32_t i = 0; i < np; ++i)
+                if (pp[i] > 0.0) {
+                  pick = pc[i].id;
+                  if ((u -= pp[i]) < 0.0)
+                    break;
+                }
+              verified[r] = pick;
+              break;
+            }
+            // Numerically p == q: accept x and continue to the next row.
+            verified[r] = x;
+            if (is_stop(d, x))
+              break;
+            if (!(d->seen[x >> 3] & (1u << (x & 7)))) {
+              int dup = 0;
+              for (uint32_t k = 0; k < intra_n; ++k)
+                if (intra[k] == x)
+                  dup = 1;
+              if (!dup && intra_n < MAX_COPY)
+                intra[intra_n++] = x;
+            }
+            continue;
+          } else {
+            double u = sample_uniform(d->sample.seed, n + r, 0);
+            uint32_t pick = pc[np - 1].id;
+            for (uint32_t i = 0; i < np; ++i)
+              if ((u -= pp[i]) < 0.0) {
+                pick = pc[i].id;
+                break;
+              }
+            verified[r] = pick;
+            if (r == count || verified[r] != guesses[r] || is_stop(d, guesses[r]))
+              break;
+            if (!(d->seen[pick >> 3] & (1u << (pick & 7)))) {
+              int dup = 0;
+              for (uint32_t k = 0; k < intra_n; ++k)
+                if (intra[k] == pick)
+                  dup = 1;
+              if (!dup && intra_n < MAX_COPY)
+                intra[intra_n++] = pick;
+            }
+          }
+        }
+      } else if (d->sampling) {
+        // Fallback when GPU top-k buffers are unavailable.
         for (uint32_t r = 0; r <= count; ++r) {
           const uint16_t *logits =
               count + 1 >= 3 ? (const uint16_t *)stage_data(d->batch_scores[count + 1]) +
@@ -1664,6 +2098,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   }
   d->generated = n;
   // Leave the trunk and head where speculative_greedy leaves them.
+  if (d->pending_delta) {
+    o.block.flush_delta = d->pending_delta;
+    o.block.flush_bank = d->bank;
+    d->pending_delta = 0;
+  }
   if (head_submission(d, &o, 0, 0, NULL, NULL))
     return -1;
   stats[0] = proposed;

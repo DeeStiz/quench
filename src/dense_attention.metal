@@ -229,6 +229,7 @@ DENSE_ATTENTION(attention_dense_staged, false)
 DENSE_ATTENTION(attention_short_split, true)
 
 #include "bf16_gate.h"
+#include "nvfp4.h"
 // The split matrix kernel stores an FP32 numerator per partition. MLX
 // reduces the denominator across lanes and the numerator in partition order.
 kernel void attention_short_split_gate(device const float *partial, device const B *query,
@@ -292,5 +293,150 @@ kernel void attention_bf16_value(device const B *probs, device const B *values,
       uint headrow = row * 16 + head;
       out[headrow * 256 + col] = B(acc[i]) * gate_probability(query[headrow * 512 + 256 + col]);
     }
+  }
+}
+
+// Causal dense prefill attention over NVFP4 KV cache (160 B/head/pos) with
+// fused output normalization and SiLU gate (replaces attention_dense_staged +
+// attention_gate for chunk 0 when quant_kv is active).
+// Grid: (16, (rows + 63) / 64, 1), width 256. p: past, count, capacity.
+inline B8 load_q4(device const uchar *row0, device const uchar *row1, uint ch) {
+  uint uoff = (ch >> 2) * 2u, soff = 128u + (ch >> 4) * 2u;
+  uint w0 = uint(*(device const ushort *)(row0 + uoff));
+  float s0 = float(*(device const half *)(row0 + soff));
+  uint w1 = uint(*(device const ushort *)(row1 + uoff));
+  float s1 = float(*(device const half *)(row1 + soff));
+  B4 a = nvfp4_decode4_bf16(w0, s0);
+  B4 b = nvfp4_decode4_bf16(w1, s1);
+  return B8(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+}
+
+kernel void attention_dense_staged_q4(device const B *query,
+                                      device const uchar *keys,
+                                      device const uchar *values,
+                                      device const B *qgate, device B *out_buf,
+                                      constant uint *p [[buffer(15)]],
+                                      uint3 g [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float exchange[4][2][32 * 16];
+  uint past = p[0], count = p[1], total = past + count;
+  uint stride = p[2] ? p[2] : total;
+  uint head = g.x, kv = head >> 3, group = sg >> 1, side = sg & 1u;
+  uint2 at = patch(lane);
+  uint rows[2] = {g.y * 64u + group * 16u + at.y,
+                  g.y * 64u + group * 16u + at.y + 8u};
+  uint limit = min(total, past + min(count, g.y * 64u + 64u));
+  uint channel = side * 128u + at.x;
+
+  B8 q[8];
+  device const B *q0 =
+      query + (ulong(min(rows[0], count - 1u)) * 16u + head) * 256u + channel;
+  device const B *q1 =
+      query + (ulong(min(rows[1], count - 1u)) * 16u + head) * 256u + channel;
+#pragma clang loop unroll(full)
+  for (uint d = 0; d < 8u; ++d)
+    q[d] = load(q0 + d * 16u, q1 + d * 16u);
+  device const uchar *kbase = keys + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+  device const uchar *vbase = values + ulong(kv) * ulong(stride) * NVFP4_ROW_BYTES;
+  F8 out[4][2];
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < 4u; ++t)
+    out[t][0] = out[t][1] = F8(0);
+  float2 largest = float2(-INFINITY), denom = float2(0);
+
+  for (uint first = 0u; first < limit; first += 32u) {
+    ulong token[2][2];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+#pragma clang loop unroll(full)
+      for (uint h = 0; h < 2u; ++h)
+        token[f][h] =
+            ulong(min(first + f * 16u + at.y + h * 8u, total - 1u)) *
+            NVFP4_ROW_BYTES;
+
+    F8 s[2] = {F8(0), F8(0)};
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < 8u; ++d) {
+      uint ch = channel + d * 16u;
+      score_step(s[0], s[1], q[d],
+                 load_q4(kbase + token[0][0], kbase + token[0][1], ch),
+                 load_q4(kbase + token[1][0], kbase + token[1][1], ch));
+    }
+
+    threadgroup float *mine = exchange[group][side] + lane * 16u;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16u; ++i)
+      mine[i] = s[i >> 3][i & 7u];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float *low = exchange[group][0] + lane * 16u;
+    threadgroup const float *high = exchange[group][1] + lane * 16u;
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16u; ++i)
+      s[i >> 3][i & 7u] = low[i] + high[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 peak = float2(-INFINITY);
+    bool valid[2][8];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f)
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i) {
+        uint key = first + f * 16u + at.x + (i & 3u), row = rows[i >> 2];
+        valid[f][i] = row < count && key <= past + row;
+        s[f][i] = valid[f][i] ? s[f][i] * (1.44269504089f / 16.f) : -INFINITY;
+        peak[i >> 2] = max(peak[i >> 2], s[f][i]);
+      }
+    peak = max(peak, simd_shuffle_xor(peak, 1));
+    peak = max(peak, simd_shuffle_xor(peak, 8));
+    peak = max(largest, peak);
+    float2 prev = select(fast::exp2(largest - peak), float2(1), isinf(peak));
+    float2 mass[2];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f) {
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i)
+        s[f][i] = valid[f][i] ? fast::exp2(s[f][i] - peak[i >> 2]) : 0.f;
+      mass[f] = float2((s[f][0] + s[f][1]) + (s[f][2] + s[f][3]),
+                       (s[f][4] + s[f][5]) + (s[f][6] + s[f][7]));
+      mass[f] += simd_shuffle_xor(mass[f], 1);
+      mass[f] += simd_shuffle_xor(mass[f], 8);
+    }
+    denom = (denom * prev + mass[0]) + mass[1];
+    largest = peak;
+    F8 rescale = F8(prev[0], prev[0], prev[0], prev[0], prev[1], prev[1],
+                    prev[1], prev[1]);
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < 4u; ++t) {
+      out[t][0] *= rescale;
+      out[t][1] *= rescale;
+      uint ch0 = channel + t * 32u, ch1 = ch0 + 16u;
+#pragma clang loop unroll(full)
+      for (uint f = 0; f < 2u; ++f)
+        value_step(out[t][0], out[t][1], s[f],
+                   load_q4(vbase + token[f][0], vbase + token[f][1], ch0),
+                   load_q4(vbase + token[f][0], vbase + token[f][1], ch1));
+    }
+  }
+
+  float2 inv_denom = 1.f / denom;
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    if (rows[h] >= count)
+      continue;
+    ulong head_idx = ulong(rows[h]) * 16u + head;
+    ulong gbase = head_idx * 512u + 256u + channel;
+    ulong obase = head_idx * 256u + channel;
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < 4u; ++t)
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 2u; ++j)
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+          uint off = t * 32u + j * 16u + c;
+          out_buf[obase + off] =
+              B(out[t][j][h * 4u + c] * inv_denom[h]) *
+              gate_probability(qgate[gbase + off]);
+        }
   }
 }

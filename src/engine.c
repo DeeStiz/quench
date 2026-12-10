@@ -6,6 +6,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jansson.h>
@@ -50,6 +51,7 @@ typedef struct {
 typedef struct {
   uint32_t *ids, len, bank, first;
   uint8_t *data;
+  uint8_t *tail; // trailing <= 4 rows of index & positions for unpark_to
   uint16_t *logits; // the last row's, for sampling an exact repeat
   int has_logits;
   uint16_t hidden[8192];
@@ -62,7 +64,8 @@ typedef struct {
 typedef struct {
   uint32_t *ids, len, bank;
   uint8_t *data;
-  uint64_t bytes, tick;
+  uint8_t *tail;
+  uint64_t bytes, cap, tick;
   uint16_t carry[8192];
   int valid;
   snapshot marks[MARKS]; // save points inside it (no IDs: a prefix of ids)
@@ -96,6 +99,11 @@ struct qd_engine {
   // Parking (qd_engine_stream with park_count).
   cache_part parts[CACHE_PARTS];
   uint32_t part_count;
+  cache_part tail_parts[2 * (LAYERS + 1)];
+  uint32_t tail_part_count;
+  uint64_t tail_bytes;
+  uint8_t *park_spare;
+  uint64_t park_spare_cap;
   parked parks[MAX_PARKED];
   char error[512];
 };
@@ -341,16 +349,24 @@ size_t stage_length(unsigned index);
 // and positions, and above 2,048 keys the block bank (one row per four
 // positions). See attention_append and pool_index.
 static int find_parts(qd_engine *e, const uint8_t *kinds) {
-  static const struct {
+  // pooled and block_positions are pure per-step scratch (written by pool_index
+  // and consumed immediately by normalize_rope). index and positions are only
+  // read for the trailing incomplete 4-token block [len & ~3u .. len - 1], so
+  // we park only those <= 3 rows per saved point instead of all len positions.
+  uint32_t kv_unit = qd_model_has_quant_kv(e->model) ? 160u : 512u;
+  const struct {
     const char *name;
     uint32_t heads, per, unit;
-    int optional;
-  } shapes[] = {{"keys", 2, 1, 512, 0},      {"values", 2, 1, 512, 0},
-                {"index", 1, 1, 256, 0},     {"positions", 1, 1, 4, 0},
-                {"bank", 1, 4, 256, 1},      {"pooled", 1, 4, 256, 1},
-                {"block_positions", 1, 4, 4, 1}};
+    int optional, tail_only;
+  } shapes[] = {{"keys", 2, 1, kv_unit, 0, 0},
+                {"values", 2, 1, kv_unit, 0, 0},
+                {"index", 1, 1, 256, 0, 1},
+                {"positions", 1, 1, 4, 0, 1},
+                {"bank", 1, 4, 256, 1, 0}};
   uint64_t capacity = e->options.capacity;
   e->part_count = 0;
+  e->tail_part_count = 0;
+  e->tail_bytes = 0;
   for (uint32_t i = 0; i <= LAYERS; ++i) {
     char state[32], name[64];
     if (i < LAYERS && !kinds[i])
@@ -369,7 +385,9 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
           continue;
         return -1;
       }
-      cache_part *c = &e->parts[e->part_count++];
+      cache_part *c = shapes[j].tail_only
+                          ? &e->tail_parts[e->tail_part_count++]
+                          : &e->parts[e->part_count++];
       c->handle = handle;
       c->heads = shapes[j].heads;
       c->per = shapes[j].per;
@@ -381,6 +399,8 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
       uint64_t length = stage_length(handle);
       if (c->heads > 1 ? length != c->heads * c->stride : length < c->stride)
         return -1;
+      if (shapes[j].tail_only)
+        e->tail_bytes += 4 * c->unit;
     }
   }
   return 0;
@@ -421,6 +441,12 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     // QUENCH_PICKED_PARTS: partitions of the selected keys (tuning).
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
+    qd_model_fast_decode(e->model, 1);
+    const char *kv_env = getenv("QUENCH_KV_CACHE");
+    if (o->kv_cache_q4 || (kv_env && !strcmp(kv_env, "nvfp4")))
+      qd_model_quant_kv(e->model, 1);
+    if (o->depth && o->batch_verify)
+      qd_model_deferred_delta(e->model, 1);
   }
   qd_model_own_state(e->model, o->depth && o->batch_verify);
   if (qd_prepare(e->model))
@@ -610,18 +636,27 @@ uint32_t qd_engine_capacity(const qd_engine *e) { return e->options.capacity; }
 
 void *stage_data(uint32_t handle);
 
-// Copy the rolling state of bank out (save) or in.
+// Copy the rolling state of bank out (save) or in, in parallel across layers.
 static int state_copy(qd_engine *e, uint32_t bank, uint8_t *data, int save) {
+  uint64_t offsets[2 * LAYERS + 1];
+  void *bufs[2 * LAYERS + 1];
+  uint64_t off = 0;
   for (uint32_t i = 0; i < e->state_count; ++i) {
-    void *buffer = stage_data(e->state_handles[bank][i]);
-    if (!buffer)
+    bufs[i] = stage_data(e->state_handles[bank][i]);
+    if (!bufs[i])
       return -1;
-    if (save)
-      memcpy(data, buffer, e->state_sizes[i]);
-    else
-      memcpy(buffer, data, e->state_sizes[i]);
-    data += e->state_sizes[i];
+    offsets[i] = off;
+    off += e->state_sizes[i];
   }
+  const uint64_t *offs = offsets;
+  void *const *ptrs = bufs;
+  const uint64_t *sizes = e->state_sizes;
+  dispatch_apply(e->state_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    if (save)
+      memcpy(data + offs[i], ptrs[i], sizes[i]);
+    else
+      memcpy(ptrs[i], data + offs[i], sizes[i]);
+  });
   return 0;
 }
 
@@ -692,32 +727,78 @@ static uint64_t cache_bytes(const qd_engine *e, uint32_t len) {
   return bytes;
 }
 
-// Copy the caches for len positions out of the device (save) or in. data
-// is laid out for stored positions (stored >= len), as park saved it.
+// Copy the caches for len positions out of the device (save) or in, in parallel
+// across cache parts. data is laid out for stored positions (stored >= len).
 static int cache_copy(qd_engine *e, uint32_t len, uint32_t stored,
                       uint8_t *data, int save) {
+  uint64_t offsets[CACHE_PARTS];
+  uint8_t *bufs[CACHE_PARTS];
+  uint64_t off = 0;
   for (uint32_t i = 0; i < e->part_count; ++i) {
     const cache_part *c = &e->parts[i];
+    bufs[i] = stage_data(c->handle);
+    if (!bufs[i])
+      return -1;
+    offsets[i] = off;
+    uint64_t step = (stored + c->per - 1) / c->per * c->unit;
+    off += c->heads * step;
+  }
+  const cache_part *parts = e->parts;
+  const uint64_t *offs = offsets;
+  uint8_t *const *ptrs = bufs;
+  dispatch_apply(e->part_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    const cache_part *c = &parts[i];
+    uint8_t *buffer = ptrs[i];
+    uint8_t *dst = data + offs[i];
+    uint64_t bytes = (len + c->per - 1) / c->per * c->unit;
+    uint64_t step = (stored + c->per - 1) / c->per * c->unit;
+    for (uint32_t h = 0; h < c->heads; ++h, dst += step) {
+      if (save)
+        memcpy(dst, buffer + h * c->stride, bytes);
+      else
+        memcpy(buffer + h * c->stride, dst, bytes);
+    }
+  });
+  return 0;
+}
+
+// Save or restore the <= 3 trailing rows [len & ~3u .. len - 1] of index and
+// positions needed when pool_index next completes block len / 4.
+static int tail_copy(qd_engine *e, uint32_t len, uint8_t *tail, int save) {
+  uint32_t base = len & ~3u, rem = len - base;
+  if (!rem || !e->tail_part_count)
+    return 0;
+  for (uint32_t i = 0; i < e->tail_part_count; ++i) {
+    const cache_part *c = &e->tail_parts[i];
     uint8_t *buffer = stage_data(c->handle);
     if (!buffer)
       return -1;
-    uint64_t bytes = (len + c->per - 1) / c->per * c->unit;
-    uint64_t step = (stored + c->per - 1) / c->per * c->unit;
-    for (uint32_t h = 0; h < c->heads; ++h, data += step) {
-      if (save)
-        memcpy(data, buffer + h * c->stride, bytes);
-      else
-        memcpy(buffer + h * c->stride, data, bytes);
-    }
+    uint64_t bytes = (uint64_t)rem * c->unit;
+    if (save)
+      memcpy(tail, buffer + (uint64_t)base * c->unit, bytes);
+    else
+      memcpy(buffer + (uint64_t)base * c->unit, tail, bytes);
+    tail += 4 * c->unit;
   }
   return 0;
 }
 
-static void drop_parked(parked *p) {
+static void drop_parked(qd_engine *e, parked *p) {
   free(p->ids);
-  free(p->data);
-  for (uint32_t i = 0; i < MARKS; ++i)
+  if (p->data) {
+    if (e && p->cap > e->park_spare_cap && p->cap <= e->options.park_bytes) {
+      free(e->park_spare);
+      e->park_spare = p->data;
+      e->park_spare_cap = p->cap;
+    } else {
+      free(p->data);
+    }
+  }
+  free(p->tail);
+  for (uint32_t i = 0; i < MARKS; ++i) {
     free(p->marks[i].data);
+    free(p->marks[i].tail);
+  }
   memset(p, 0, sizeof *p);
 }
 
@@ -784,7 +865,8 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
   uint32_t marks = 0;
   for (uint32_t i = 0; i < MARKS; ++i)
     marks += mark_in(&e->marks[i], p->ids, p->len);
-  uint64_t bytes = e->state_bytes * (1 + marks) + cache_bytes(e, p->len);
+  uint64_t bytes = e->state_bytes * (1 + marks) + cache_bytes(e, p->len) +
+                   e->tail_bytes * (1 + marks);
   if (bytes > o->park_bytes)
     return 0;
   // An earlier copy of the same conversation is superseded.
@@ -792,7 +874,7 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
     parked *q = &e->parks[i];
     if (q != keep && q->valid && q->len <= p->len &&
         prefix_of(q->ids, q->len, p->ids, p->len))
-      drop_parked(q);
+      drop_parked(e, q);
   }
   uint32_t limit = o->park_count < MAX_PARKED ? o->park_count : MAX_PARKED, count;
   // keep is restored and freed right after, so it does not count.
@@ -804,7 +886,7 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
         oldest = &e->parks[i];
     if (!oldest)
       return 0;
-    drop_parked(oldest);
+    drop_parked(e, oldest);
   }
   parked *q = NULL;
   for (uint32_t i = 0; i < MAX_PARKED && !q; ++i)
@@ -812,20 +894,31 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
       q = &e->parks[i];
   if (!q)
     return 0;
+  uint64_t main_bytes = e->state_bytes + cache_bytes(e, p->len);
   q->ids = malloc((size_t)p->len * sizeof *q->ids);
-  q->data = malloc(bytes);
-  if (!q->ids || !q->data) {
-    drop_parked(q);
+  if (e->park_spare && e->park_spare_cap >= main_bytes) {
+    q->data = e->park_spare;
+    q->cap = e->park_spare_cap;
+    e->park_spare = NULL;
+    e->park_spare_cap = 0;
+  } else {
+    q->data = malloc(main_bytes);
+    q->cap = q->data ? main_bytes : 0;
+  }
+  q->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
+  if (!q->ids || !q->data || (e->tail_bytes && !q->tail)) {
+    drop_parked(e, q);
     return 0;
   }
   if (p->rolling)
     memcpy(q->data, p->rolling, e->state_bytes);
   else if (state_copy(e, p->bank, q->data, 1)) {
-    drop_parked(q);
+    drop_parked(e, q);
     return -1;
   }
-  if (cache_copy(e, p->len, p->len, q->data + e->state_bytes, 1)) {
-    drop_parked(q);
+  if (cache_copy(e, p->len, p->len, q->data + e->state_bytes, 1) ||
+      tail_copy(e, p->len, q->tail, 1)) {
+    drop_parked(e, q);
     return -1;
   }
   for (uint32_t i = 0, j = 0; i < MARKS; ++i) {
@@ -833,11 +926,17 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
     if (!mark_in(m, p->ids, p->len))
       continue;
     snapshot *k = &q->marks[j++];
-    if (!(k->data = malloc(e->state_bytes))) {
-      drop_parked(q);
+    k->data = malloc(e->state_bytes);
+    k->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
+    if (!k->data || (e->tail_bytes && !k->tail)) {
+      drop_parked(e, q);
       return 0;
     }
     memcpy(k->data, m->data, e->state_bytes);
+    if (tail_copy(e, m->len, k->tail, 1)) {
+      drop_parked(e, q);
+      return -1;
+    }
     memcpy(k->hidden, m->hidden, sizeof k->hidden);
     k->len = m->len;
     k->bank = m->bank;
@@ -857,8 +956,12 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
 // device and the decoder continues from its end.
 static int unpark(qd_engine *e, parked *q) {
   if (state_copy(e, q->bank, q->data, 0) ||
-      cache_copy(e, q->len, q->len, q->data + e->state_bytes, 0))
+      cache_copy(e, q->len, q->len, q->data + e->state_bytes, 0) ||
+      tail_copy(e, q->len, q->tail, 0))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
+  for (uint32_t i = 0; i < MARKS; ++i)
+    if (q->marks[i].valid && tail_copy(e, q->marks[i].len, q->marks[i].tail, 0))
+      return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   uint32_t older = q->len >= 2 ? q->ids[q->len - 2] : (uint32_t)e->ple.eos;
   if (qd_decoder_start(e->decoder, q->len, q->bank, older, q->ids[q->len - 1]))
     return decoder_error(e, "unpark");
@@ -870,7 +973,7 @@ static int unpark(qd_engine *e, parked *q) {
   memcpy(e->live_carry, q->carry, sizeof e->live_carry);
   e->live_ok = 1;
   adopt_marks(e, q, q->len);
-  drop_parked(q);
+  drop_parked(e, q);
   return 0;
 }
 
@@ -879,6 +982,10 @@ static int unpark(qd_engine *e, parked *q) {
 static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
   if (cache_copy(e, len, q->len, q->data + e->state_bytes, 0))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
+  for (uint32_t i = 0; i < MARKS; ++i)
+    if (q->marks[i].valid && q->marks[i].len <= len &&
+        tail_copy(e, q->marks[i].len, q->marks[i].tail, 0))
+      return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   e->live_ok = 0;
   e->live_len = 0;
   for (uint32_t i = 0; i < SNAPSHOTS; ++i)
@@ -1200,6 +1307,7 @@ void qd_engine_close(qd_engine *e) {
     free(e->marks[i].data);
   }
   for (uint32_t i = 0; i < MAX_PARKED; ++i)
-    drop_parked(&e->parks[i]);
+    drop_parked(NULL, &e->parks[i]);
+  free(e->park_spare);
   free(e);
 }

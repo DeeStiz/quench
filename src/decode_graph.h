@@ -76,6 +76,23 @@ int qd_model_max_rows(qd_model *m, uint32_t rows);
 // with 1,024 threads a row (the same picks). Both off by default, which the
 // reference parity tests expect; the engine turns them on.
 void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
+// Defer DeltaNet recurrent-state rollback instead of writing per-row
+// state_snapshots (516 MiB) and copying them with checkpoint_select_f32.
+// Call before qd_prepare.
+void qd_model_deferred_delta(qd_model *m, int on);
+int qd_model_has_deferred_delta(const qd_model *m);
+// Fast decode/verify HC and MoE kernels (fused down+inject, simd_sum up+mix,
+// shared-expert overlapped with router, fused routed gate+up and down+combine).
+void qd_model_fast_decode(qd_model *m, int on);
+int qd_model_has_fast_decode(const qd_model *m);
+// QAT-native NVFP4 (group-16, 160 B/row) KV cache (must be enabled before qd_prepare).
+void qd_model_quant_kv(qd_model *m, int on);
+int qd_model_has_quant_kv(const qd_model *m);
+// Number of accepted rows from the previous rejected verify block for the next
+// qd_build_verify_rows to replay in registers (patched param, no new variants).
+void qd_model_pending_delta(qd_model *m, uint32_t count);
+// Select active PLE packed buffer slot (0 or 1) for chunk c+1 prefill overlap.
+void qd_model_ple_slot(qd_model *m, uint32_t slot);
 uint32_t qd_model_rows(const qd_model *m);
 
 // The memory guard: building a graph fails, before anything is submitted,
@@ -121,8 +138,10 @@ int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
 // the (at most 5) segments, which replay as separately saved graphs.
 typedef struct {
   uint32_t restore_count, restore_position, restore_bank;
+  uint32_t flush_delta, flush_bank;
   uint32_t fold_rows, fold_offset;
   uint32_t predicts, predict_offset, vocab_limit;
+  uint32_t draft_rng_u[3]; // float bits in [0, 1) when GPU draft sampling is on
 } qd_block;
 int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
                    uint32_t *count, uint32_t *starts, uint32_t *segments);
@@ -246,6 +265,9 @@ typedef struct {
   uint32_t top_k;
   uint64_t seed;
 } qd_sampling;
+// Enable GPU top-64 extraction and stochastic draft sampling in build_trunk
+// and qd_build_block (requires fast_decode and own_state top-k buffers).
+void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s);
 int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s);
 // Draw output ID index from 248,320 BF16 logits (greedy without sampling).
 uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index);

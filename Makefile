@@ -112,6 +112,7 @@ $(STAGE_AIR): build/%.air: src/%.metal | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 $(STAGE_MATH) -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
 
 build/stages.air build/delta.air build/sparse.air build/staged.air build/ple.air build/dense_attention.air: src/bf16_gate.h
+build/sparse.air build/dense_attention.air: src/nvfp4.h
 build/weight_touch.air: src/weight_touch.h
 build/stages.air build/vocabulary.air build/ple.air: src/file_affine.h
 

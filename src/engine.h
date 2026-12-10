@@ -53,6 +53,7 @@ typedef struct {
   // request takes the caches over (0 for none), and the bytes they may use.
   uint32_t park_count;
   uint64_t park_bytes;
+  int kv_cache_q4; // QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller)
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)

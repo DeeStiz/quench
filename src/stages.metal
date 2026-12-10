@@ -71,6 +71,35 @@ kernel void projection_wide(device const B *x, device const B *w, device B *y, P
   op.run(lhs, rhs, dst);
 }
 
+kernel void affine_q8_vec(device const FileWord *codes,
+                          device const FileBF16 *scale,
+                          device const FileBF16 *bias, device B *y, PARAM,
+                          GLOBAL) {
+  if (i >= p[0])
+    return;
+  uint group = (i * 4) / p[1], v = codes[i];
+  float s = float(scale[group]), b = float(bias[group]);
+  *(device bfloat4 *)(y + i * 4) = bfloat4(
+      B(fma(float(v & 255), s, b)), B(fma(float((v >> 8) & 255), s, b)),
+      B(fma(float((v >> 16) & 255), s, b)), B(fma(float(v >> 24), s, b)));
+}
+
+kernel void projection_128x64(device const B *x, device const B *w, device B *y,
+                              PARAM, GROUP) {
+  using shape = dextents<int, 2>;
+  tensor<device B, shape, tensor_inline> a(const_cast<device B *>(x),
+                                           shape(p[0], p[2])),
+      b(const_cast<device B *>(w), shape(p[0], p[1]));
+  tensor<device B, shape, tensor_inline> c(y, shape(p[1], p[2]));
+  constexpr auto spec =
+      matmul2d_descriptor(128, 64, int(dynamic_extent), false, true);
+  matmul2d<spec, execution_simdgroups<4>> op;
+  auto lhs = a.slice(0, g.y * 128);
+  auto rhs = b.slice(0, g.x * 64);
+  auto dst = c.slice(g.x * 64, g.y * 128);
+  op.run(lhs, rhs, dst);
+}
+
 // Skinny injection and shared-expert gates have fewer than 32 output channels.
 kernel void skinny(device const B *x, device const B *w, device B *y, PARAM,
                    GROUP, LANE) {
@@ -425,13 +454,12 @@ static inline void affine_rows_dot(device const B *x, device const FileWord *cod
     for (uint word_id = 0; word_id < 2; ++word_id)
       for (uint part = 0; part < per; part += 4) {
         uint at = word_id * per + part;
-        for (uint j = 0; j < 4; ++j)
-          v[at + j] = float(x[start + at + j]);
+        float4 xf = float4(*(device const bfloat4 *)(x + start + at));
+        v[at] = xf.x; v[at + 1] = xf.y; v[at + 2] = xf.z; v[at + 3] = xf.w;
         if (BITS == 8) {
-          for (uint j = 0; j < 4; ++j)
-            total += v[at + j];
+          total = (((total + xf.x) + xf.y) + xf.z) + xf.w;
         } else {
-          total += ((v[at] + v[at + 1]) + v[at + 2]) + v[at + 3];
+          total += ((xf.x + xf.y) + xf.z) + xf.w;
         }
       }
     for (uint r = 0; r < R; ++r) {
@@ -558,10 +586,13 @@ kernel void affine_vector_three_rows(device const B *x, device const FileWord *c
     for (uint word_id = 0; word_id < 2; ++word_id)
       for (uint part = 0; part < per; part += 4) {
         uint at = word_id * per + part;
-        for (uint j = 0; j < 4; ++j) {
-          uint i = start + at + j;
-          v[at + j] = float3(x[i], x[k + i], x[2 * k + i]);
-        }
+        float4 x0 = float4(*(device const bfloat4 *)(x + start + at));
+        float4 x1 = float4(*(device const bfloat4 *)(x + k + start + at));
+        float4 x2 = float4(*(device const bfloat4 *)(x + 2 * k + start + at));
+        v[at]     = float3(x0.x, x1.x, x2.x);
+        v[at + 1] = float3(x0.y, x1.y, x2.y);
+        v[at + 2] = float3(x0.z, x1.z, x2.z);
+        v[at + 3] = float3(x0.w, x1.w, x2.w);
         if (BITS == 8) {
           for (uint j = 0; j < 4; ++j)
             total += v[at + j];
@@ -642,15 +673,13 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
     for (uint word_id = 0; word_id < 2; ++word_id)
       for (uint part = 0; part < per; part += 4) {
         uint at = word_id * per + part;
-        for (uint j = 0; j < 4; ++j)
-          for (uint t = 0; t < N; ++t)
-            v[at + j][t] = float(x[t * k + start + at + j]);
         for (uint t = 0; t < N; ++t) {
+          float4 xf = float4(*(device const bfloat4 *)(x + t * k + start + at));
+          v[at][t] = xf.x; v[at + 1][t] = xf.y; v[at + 2][t] = xf.z; v[at + 3][t] = xf.w;
           if (BITS == 8) {
-            for (uint j = 0; j < 4; ++j)
-              total[t] += v[at + j][t];
+            total[t] = (((total[t] + xf.x) + xf.y) + xf.z) + xf.w;
           } else {
-            total[t] += ((v[at][t] + v[at + 1][t]) + v[at + 2][t]) + v[at + 3][t];
+            total[t] += ((xf.x + xf.y) + xf.z) + xf.w;
           }
         }
       }
@@ -1288,3 +1317,495 @@ kernel void hc_prefill_inject_q8(device const B *x, device const uchar *codes,
     out[row * 4 + col] = B(2.f * float(gate));
   }
 }
+
+// ---- Fast decode/verify kernels (Step 3) ------------------------------------
+
+// Fused HC down8+low (g.x < 64) and optional block_inject8+sigmoid (g.x == 64)
+// in one dispatch for R rows. Eliminates 160 inject dispatches/token and uses
+// bfloat4 activation loads. Bit-exact to hc_window_down8_low_r{R} + inject.
+template <uint R>
+kernel void hc_window_down8_inject(
+    device const B *x,
+    device const uchar *down_codes, device const FileBF16 *down_scales, device const FileBF16 *down_biases,
+    device const uchar *inj_codes, device const FileBF16 *inj_scales, device const FileBF16 *inj_biases,
+    device B *active_out, device B *inj_out,
+    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  bool is_inj = g.x == 64;
+  uint n = is_inj ? 4u : p[1];
+  uint group = is_inj ? p[3] : p[2];
+  uint col = is_inj ? (sg / 4) : (g.x * 4 + sg / 4);
+  uint part = sg % 4;
+  device const uchar *codes = is_inj ? inj_codes : down_codes;
+  device const FileBF16 *scales = is_inj ? inj_scales : down_scales;
+  device const FileBF16 *biases = is_inj ? inj_biases : down_biases;
+  uint begin = part * 2048;
+  float sum[R];
+  for (uint r = 0; r < R; ++r)
+    sum[r] = 0;
+  for (uint j = begin + lane * 8; j < begin + 2048; j += 256) {
+    float4 xv0[R], xv1[R];
+    float dot[R], total[R];
+    for (uint r = 0; r < R; ++r) {
+      xv0[r] = float4(*(device const bfloat4 *)(x + r * 8192 + j));
+      xv1[r] = float4(*(device const bfloat4 *)(x + r * 8192 + j + 4));
+      dot[r] = 0;
+      total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
+                    xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
+    }
+    uint base = col * 8192 + j;
+    float c0 = float(codes[base]),     c1 = float(codes[base + 1]),
+          c2 = float(codes[base + 2]), c3 = float(codes[base + 3]),
+          c4 = float(codes[base + 4]), c5 = float(codes[base + 5]),
+          c6 = float(codes[base + 6]), c7 = float(codes[base + 7]);
+    for (uint r = 0; r < R; ++r) {
+      float d = fma(xv0[r].x, c0, 0.f);
+      d = fma(xv0[r].y, c1, d);
+      d = fma(xv0[r].z, c2, d);
+      d = fma(xv0[r].w, c3, d);
+      d = fma(xv1[r].x, c4, d);
+      d = fma(xv1[r].y, c5, d);
+      d = fma(xv1[r].z, c6, d);
+      d = fma(xv1[r].w, c7, d);
+      dot[r] = d;
+    }
+    float s = float(scales[base / group]), b = float(biases[base / group]);
+    for (uint r = 0; r < R; ++r)
+      sum[r] += fma(s, dot[r], b * total[r]);
+  }
+  threadgroup float partial[R][16];
+  for (uint r = 0; r < R; ++r) {
+    float value = simd_sum(sum[r]);
+    if (!lane) partial[r][sg] = value;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!part && !lane && col < n) {
+    device B *dst = is_inj ? inj_out : active_out;
+    for (uint r = 0; r < R; ++r) {
+      float z = (((partial[r][sg] + partial[r][sg + 1]) + partial[r][sg + 2]) +
+                 partial[r][sg + 3]) * .25f;
+      dst[r * n + col] = is_inj ? B(2.f / (1.f + fast::exp(-z)))
+                                : B(z / (1.f + fast::exp(-z)));
+    }
+  }
+}
+#define HC_DOWN_INJ(R)                                                             \
+  template [[host_name("hc_window_down8_inject_r" #R)]] kernel void                \
+  hc_window_down8_inject<R>(                                                       \
+      device const B *, device const uchar *, device const FileBF16 *,             \
+      device const FileBF16 *, device const uchar *, device const FileBF16 *,      \
+      device const FileBF16 *, device B *, device B *, constant uint *, uint3,     \
+      uint, uint);
+HC_DOWN_INJ(1) HC_DOWN_INJ(2) HC_DOWN_INJ(3) HC_DOWN_INJ(4)
+HC_DOWN_INJ(5) HC_DOWN_INJ(6) HC_DOWN_INJ(7) HC_DOWN_INJ(8)
+#undef HC_DOWN_INJ
+
+// Fast HC up8+mix using hardware simd_sum (replacing the 32-step serial
+// simd_shuffle loop), bfloat4 activation loads, and C adjacent output columns
+// per threadgroup sharing x loads and the single barrier.
+template <uint R, uint C>
+kernel void hc_window_up8_mix_fast(
+    device const B *x, device const uchar *codes,
+    device const FileBF16 *scales, device const FileBF16 *biases,
+    device const B *normed, device B *out, PARAM, GROUP, LANE,
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint group = p[2], stream = sg, col0 = g.x * C;
+  uint i = lane * 8;
+  float4 xv0[R], xv1[R];
+  float total[R];
+  for (uint r = 0; r < R; ++r) {
+    xv0[r] = float4(*(device const bfloat4 *)(x + r * 256 + i));
+    xv1[r] = float4(*(device const bfloat4 *)(x + r * 256 + i + 4));
+    total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
+                  xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
+  }
+  threadgroup float terms[C][R][4];
+  for (uint c = 0; c < C; ++c) {
+    uint col = col0 + c;
+    uint j = stream * 2048 + col;
+    uint base = j * 256 + i;
+    float w0 = float(codes[base]),     w1 = float(codes[base + 1]),
+          w2 = float(codes[base + 2]), w3 = float(codes[base + 3]),
+          w4 = float(codes[base + 4]), w5 = float(codes[base + 5]),
+          w6 = float(codes[base + 6]), w7 = float(codes[base + 7]);
+    float s = float(scales[base / group]), b = float(biases[base / group]);
+    for (uint r = 0; r < R; ++r) {
+      float dot = fma(xv0[r].x, w0, 0.f);
+      dot = fma(xv0[r].y, w1, dot);
+      dot = fma(xv0[r].z, w2, dot);
+      dot = fma(xv0[r].w, w3, dot);
+      dot = fma(xv1[r].x, w4, dot);
+      dot = fma(xv1[r].y, w5, dot);
+      dot = fma(xv1[r].z, w6, dot);
+      dot = fma(xv1[r].w, w7, dot);
+      float combined = simd_sum(fma(s, dot, b * total[r]));
+      if (!lane) {
+        float gate = 1.f / (1.f + fast::exp(-combined));
+        terms[c][r][stream] = gate * float(normed[r * 8192 + j]);
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (!sg && !lane) {
+    for (uint c = 0; c < C; ++c)
+      for (uint r = 0; r < R; ++r)
+        out[r * 2048 + col0 + c] =
+            B(((terms[c][r][0] + terms[c][r][1]) +
+               (terms[c][r][2] + terms[c][r][3])) * .25f);
+  }
+}
+#define HC_UP_FAST(R, C)                                                           \
+  template [[host_name("hc_window_up8_mix_fast_r" #R)]] kernel void                \
+  hc_window_up8_mix_fast<R, C>(                                                    \
+      device const B *, device const uchar *, device const FileBF16 *,             \
+      device const FileBF16 *, device const B *, device B *, constant uint *,      \
+      uint3, uint, uint);
+HC_UP_FAST(1, 2) HC_UP_FAST(2, 2) HC_UP_FAST(3, 2) HC_UP_FAST(4, 2)
+HC_UP_FAST(5, 1) HC_UP_FAST(6, 1) HC_UP_FAST(7, 1) HC_UP_FAST(8, 1)
+#undef HC_UP_FAST
+
+// Multi-row BF16 router reading the 1 MiB router matrix once for all R rows
+// with bfloat4 loads. Grid (256/2, 1, 1), width 64 (2 simdgroups/TG).
+template <uint R>
+kernel void moe_router(device const B *x, device const B *w,
+                            device B *out, PARAM, GROUP, LANE,
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint k = p[0], n = p[1], col = g.x * 2 + sg;
+  if (col >= n) return;
+  device const B *wr = w + col * k;
+  float sum[R];
+  for (uint r = 0; r < R; ++r)
+    sum[r] = 0;
+  for (uint block = 0; block < k; block += 128) {
+    uint first = block + 4 * lane;
+    float4 wf = float4(*(device const bfloat4 *)(wr + first));
+    for (uint r = 0; r < R; ++r) {
+      float4 xf = float4(*(device const bfloat4 *)(x + r * k + first));
+      float acc = fma(xf.x, wf.x, sum[r]);
+      acc = fma(xf.y, wf.y, acc);
+      acc = fma(xf.z, wf.z, acc);
+      sum[r] = fma(xf.w, wf.w, acc);
+    }
+  }
+  for (uint r = 0; r < R; ++r) {
+    float v = simd_sum(sum[r]);
+    if (!lane) out[r * n + col] = B(v);
+  }
+}
+#define MOE_ROUTER(R)                                                              \
+  template [[host_name("moe_router_r" #R)]] kernel void moe_router<R>(             \
+      device const B *, device const B *, device B *, constant uint *, uint3,      \
+      uint, uint);
+MOE_ROUTER(1) MOE_ROUTER(2) MOE_ROUTER(3) MOE_ROUTER(4)
+MOE_ROUTER(5) MOE_ROUTER(6) MOE_ROUTER(7) MOE_ROUTER(8)
+#undef MOE_ROUTER
+
+// Shared expert 8-bit g128 gate+up+SwiGLU for R rows: reads weights once for
+// all R rows and loads x once for both gate and up. Runs concurrently with
+// moe_router_r{R}. Grid (512/2, 1, 1), width 64.
+template <uint R>
+kernel void moe_shared_glu(
+    device const B *x,
+    device const FileWord *gate_w, device const FileBF16 *gate_s, device const FileBF16 *gate_b,
+    device const FileWord *up_w, device const FileBF16 *up_s, device const FileBF16 *up_b,
+    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = g.x * 2 + sg;
+  uint base = col * 2048;
+  float gsum[R], usum[R];
+  for (uint r = 0; r < R; ++r)
+    gsum[r] = usum[r] = 0;
+  for (uint start = lane * 8; start < 2048; start += 256) {
+    float4 xv0[R], xv1[R];
+    float total[R];
+    for (uint r = 0; r < R; ++r) {
+      xv0[r] = float4(*(device const bfloat4 *)(x + r * 2048 + start));
+      xv1[r] = float4(*(device const bfloat4 *)(x + r * 2048 + start + 4));
+      total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
+                    xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
+    }
+    uint widx = (base + start) / 4;
+    uint gw0 = gate_w[widx], gw1 = gate_w[widx + 1];
+    uint uw0 = up_w[widx],   uw1 = up_w[widx + 1];
+    uint gr = (base + start) / 128;
+    float gs = float(gate_s[gr]), gb = float(gate_b[gr]);
+    float us = float(up_s[gr]),   ub = float(up_b[gr]);
+    for (uint r = 0; r < R; ++r) {
+      float gd = fma(xv0[r].x, float(gw0 & 255), 0.f);
+      gd = fma(xv0[r].y, float((gw0 >> 8) & 255), gd);
+      gd = fma(xv0[r].z, float((gw0 >> 16) & 255), gd);
+      gd = fma(xv0[r].w, float((gw0 >> 24) & 255), gd);
+      gd = fma(xv1[r].x, float(gw1 & 255), gd);
+      gd = fma(xv1[r].y, float((gw1 >> 8) & 255), gd);
+      gd = fma(xv1[r].z, float((gw1 >> 16) & 255), gd);
+      gd = fma(xv1[r].w, float((gw1 >> 24) & 255), gd);
+      gsum[r] += fma(gs, gd, gb * total[r]);
+
+      float ud = fma(xv0[r].x, float(uw0 & 255), 0.f);
+      ud = fma(xv0[r].y, float((uw0 >> 8) & 255), ud);
+      ud = fma(xv0[r].z, float((uw0 >> 16) & 255), ud);
+      ud = fma(xv0[r].w, float((uw0 >> 24) & 255), ud);
+      ud = fma(xv1[r].x, float(uw1 & 255), ud);
+      ud = fma(xv1[r].y, float((uw1 >> 8) & 255), ud);
+      ud = fma(xv1[r].z, float((uw1 >> 16) & 255), ud);
+      ud = fma(xv1[r].w, float((uw1 >> 24) & 255), ud);
+      usum[r] += fma(us, ud, ub * total[r]);
+    }
+  }
+  for (uint r = 0; r < R; ++r) {
+    B gate = B(simd_sum(gsum[r]));
+    B up = B(simd_sum(usum[r]));
+    if (!lane)
+      out[r * 512 + col] = B(gate * gate_probability(gate)) * up;
+  }
+}
+#define MOE_SH_GLU(R)                                                              \
+  template [[host_name("moe_shared_glu_r" #R)]] kernel void                        \
+  moe_shared_glu<R>(                                                               \
+      device const B *, device const FileWord *, device const FileBF16 *,          \
+      device const FileBF16 *, device const FileWord *, device const FileBF16 *,   \
+      device const FileBF16 *, device B *, uint3, uint, uint);
+MOE_SH_GLU(1) MOE_SH_GLU(2) MOE_SH_GLU(3) MOE_SH_GLU(4)
+MOE_SH_GLU(5) MOE_SH_GLU(6) MOE_SH_GLU(7) MOE_SH_GLU(8)
+#undef MOE_SH_GLU
+
+// Shared expert 8-bit g128 down projection + shared_gate scaling for R rows.
+// Runs concurrently with route_rows, hiding its latency. Grid (2048/4, 1, 1),
+// width 64 (2 simdgroups/TG, 2 cols/simdgroup).
+template <uint R>
+kernel void moe_shared_down(
+    device const B *x,
+    device const FileWord *w, device const FileBF16 *scales, device const FileBF16 *biases,
+    device const B *shared_gate, device B *out, GROUP, LANE,
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col0 = g.x * 4 + sg * 2;
+  float sum[2][R];
+  for (uint c = 0; c < 2; ++c)
+    for (uint r = 0; r < R; ++r)
+      sum[c][r] = 0;
+  for (uint start = lane * 8; start < 512; start += 256) {
+    float4 xv0[R], xv1[R];
+    float total[R];
+    for (uint r = 0; r < R; ++r) {
+      xv0[r] = float4(*(device const bfloat4 *)(x + r * 512 + start));
+      xv1[r] = float4(*(device const bfloat4 *)(x + r * 512 + start + 4));
+      total[r] = ((((((xv0[r].x + xv0[r].y) + xv0[r].z) + xv0[r].w) +
+                    xv1[r].x) + xv1[r].y) + xv1[r].z) + xv1[r].w;
+    }
+    for (uint c = 0; c < 2; ++c) {
+      uint base = (col0 + c) * 512 + start;
+      uint w0 = w[base / 4], w1 = w[base / 4 + 1];
+      uint gr = base / 128;
+      float s = float(scales[gr]), b = float(biases[gr]);
+      for (uint r = 0; r < R; ++r) {
+        float d = fma(xv0[r].x, float(w0 & 255), 0.f);
+        d = fma(xv0[r].y, float((w0 >> 8) & 255), d);
+        d = fma(xv0[r].z, float((w0 >> 16) & 255), d);
+        d = fma(xv0[r].w, float((w0 >> 24) & 255), d);
+        d = fma(xv1[r].x, float(w1 & 255), d);
+        d = fma(xv1[r].y, float((w1 >> 8) & 255), d);
+        d = fma(xv1[r].z, float((w1 >> 16) & 255), d);
+        d = fma(xv1[r].w, float((w1 >> 24) & 255), d);
+        sum[c][r] += fma(s, d, b * total[r]);
+      }
+    }
+  }
+  for (uint c = 0; c < 2; ++c)
+    for (uint r = 0; r < R; ++r) {
+      B v = B(simd_sum(sum[c][r]));
+      if (!lane)
+        out[r * 2048 + col0 + c] = B(v * gate_probability(shared_gate[r]));
+    }
+}
+#define MOE_SH_DOWN(R)                                                             \
+  template [[host_name("moe_shared_down_r" #R)]] kernel void                       \
+  moe_shared_down<R>(                                                              \
+      device const B *, device const FileWord *, device const FileBF16 *,          \
+      device const FileBF16 *, device const B *, device B *, uint3, uint, uint);
+MOE_SH_DOWN(1) MOE_SH_DOWN(2) MOE_SH_DOWN(3) MOE_SH_DOWN(4)
+MOE_SH_DOWN(5) MOE_SH_DOWN(6) MOE_SH_DOWN(7) MOE_SH_DOWN(8)
+#undef MOE_SH_DOWN
+
+// Pure Q4 routed-expert gate+up+SwiGLU: loads x once per K-step for both gate
+// and up using bfloat4, with no 8-bit shared-expert straggler. Bit-exact to
+// moe_one_glu (g.y < 8). Grid (512/4, 8, rows), width 128.
+kernel void moe_routed_glu(
+    device const B *x,
+    device const FileWord *gate_w, device const FileBF16 *gate_s, device const FileBF16 *gate_b,
+    device const FileWord *up_w, device const FileBF16 *up_s, device const FileBF16 *up_b,
+    device const uint *ids, device B *out, GROUP, LANE,
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 4 * g.x + sg;
+  uint row = g.z;
+  x += row * 2048;
+  uint expert = ids[row * 8 + g.y];
+  uint base = (expert * 512 + col) * 2048;
+  float gsum = 0, usum = 0;
+  for (uint start = lane * 16; start < 2048; start += 512) {
+    float4 x0 = float4(*(device const bfloat4 *)(x + start));
+    float4 x1 = float4(*(device const bfloat4 *)(x + start + 4));
+    float4 x2 = float4(*(device const bfloat4 *)(x + start + 8));
+    float4 x3 = float4(*(device const bfloat4 *)(x + start + 12));
+    float total = (((x0.x + x0.y) + x0.z) + x0.w) +
+                  (((x1.x + x1.y) + x1.z) + x1.w) +
+                  (((x2.x + x2.y) + x2.z) + x2.w) +
+                  (((x3.x + x3.y) + x3.z) + x3.w);
+    uint widx = (base + start) / 8;
+    uint gw0 = gate_w[widx], gw1 = gate_w[widx + 1];
+    uint uw0 = up_w[widx],   uw1 = up_w[widx + 1];
+    float gp0 = fma(x0.w, float((gw0 >> 12) & 15), fma(x0.z, float((gw0 >> 8) & 15), fma(x0.y, float((gw0 >> 4) & 15), x0.x * float(gw0 & 15))));
+    float gp1 = fma(x1.w, float((gw0 >> 28) & 15), fma(x1.z, float((gw0 >> 24) & 15), fma(x1.y, float((gw0 >> 20) & 15), x1.x * float((gw0 >> 16) & 15))));
+    float gp2 = fma(x2.w, float((gw1 >> 12) & 15), fma(x2.z, float((gw1 >> 8) & 15), fma(x2.y, float((gw1 >> 4) & 15), x2.x * float(gw1 & 15))));
+    float gp3 = fma(x3.w, float((gw1 >> 28) & 15), fma(x3.z, float((gw1 >> 24) & 15), fma(x3.y, float((gw1 >> 20) & 15), x3.x * float((gw1 >> 16) & 15))));
+    float gdot = ((gp0 + gp1) + gp2) + gp3;
+
+    float up0 = fma(x0.w, float((uw0 >> 12) & 15), fma(x0.z, float((uw0 >> 8) & 15), fma(x0.y, float((uw0 >> 4) & 15), x0.x * float(uw0 & 15))));
+    float up1 = fma(x1.w, float((uw0 >> 28) & 15), fma(x1.z, float((uw0 >> 24) & 15), fma(x1.y, float((uw0 >> 20) & 15), x1.x * float((uw0 >> 16) & 15))));
+    float up2 = fma(x2.w, float((uw1 >> 12) & 15), fma(x2.z, float((uw1 >> 8) & 15), fma(x2.y, float((uw1 >> 4) & 15), x2.x * float(uw1 & 15))));
+    float up3 = fma(x3.w, float((uw1 >> 28) & 15), fma(x3.z, float((uw1 >> 24) & 15), fma(x3.y, float((uw1 >> 20) & 15), x3.x * float((uw1 >> 16) & 15))));
+    float udot = ((up0 + up1) + up2) + up3;
+
+    uint gr = (base + start) / 64;
+    gsum += fma(float(gate_s[gr]), gdot, float(gate_b[gr]) * total);
+    usum += fma(float(up_s[gr]), udot, float(up_b[gr]) * total);
+  }
+  B gate = B(simd_sum(gsum)), up = B(simd_sum(usum));
+  if (!lane)
+    out[(row * 8 + g.y) * 512 + col] = B(gate * gate_probability(gate)) * up;
+}
+
+// Pure Q4 routed-expert down projection fused with weighted combine + shared
+// expert sum. Loops over all 8 routed experts per (row, col), eliminating the
+// projected scratch buffer and 40 moe_one_combine dispatches/barriers. Bit-exact
+// to moe_one_down + moe_one_combine. Grid (2048/4, rows, 1), width 128.
+kernel void moe_routed_down_combine(
+    device const B *x,
+    device const FileWord *routed, device const FileBF16 *routed_s, device const FileBF16 *routed_b,
+    device const uint *ids, device const B *weights, device const B *shared_out,
+    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint col = 4 * g.x + sg;
+  uint row = g.y;
+  device const B *xr = x + row * 8 * 512 + lane * 16;
+  device const uint *id = ids + row * 8;
+  device const B *w = weights + row * 8;
+  B sum = 0;
+  for (uint j = 0; j < 8; ++j) {
+    device const B *xj = xr + j * 512;
+    float4 x0 = float4(*(device const bfloat4 *)(xj));
+    float4 x1 = float4(*(device const bfloat4 *)(xj + 4));
+    float4 x2 = float4(*(device const bfloat4 *)(xj + 8));
+    float4 x3 = float4(*(device const bfloat4 *)(xj + 12));
+    float total = (((x0.x + x0.y) + x0.z) + x0.w) +
+                  (((x1.x + x1.y) + x1.z) + x1.w) +
+                  (((x2.x + x2.y) + x2.z) + x2.w) +
+                  (((x3.x + x3.y) + x3.z) + x3.w);
+    uint base = (id[j] * 2048 + col) * 512 + lane * 16;
+    uint widx = base / 8;
+    uint w0 = routed[widx], w1 = routed[widx + 1];
+    float p0 = fma(x0.w, float((w0 >> 12) & 15), fma(x0.z, float((w0 >> 8) & 15), fma(x0.y, float((w0 >> 4) & 15), x0.x * float(w0 & 15))));
+    float p1 = fma(x1.w, float((w0 >> 28) & 15), fma(x1.z, float((w0 >> 24) & 15), fma(x1.y, float((w0 >> 20) & 15), x1.x * float((w0 >> 16) & 15))));
+    float p2 = fma(x2.w, float((w1 >> 12) & 15), fma(x2.z, float((w1 >> 8) & 15), fma(x2.y, float((w1 >> 4) & 15), x2.x * float(w1 & 15))));
+    float p3 = fma(x3.w, float((w1 >> 28) & 15), fma(x3.z, float((w1 >> 24) & 15), fma(x3.y, float((w1 >> 20) & 15), x3.x * float((w1 >> 16) & 15))));
+    float dot = ((p0 + p1) + p2) + p3;
+    uint gr = base / 64;
+    B val = B(simd_sum(fma(float(routed_s[gr]), dot, float(routed_b[gr]) * total)));
+    if (!lane)
+      sum = B(sum + B(val * w[j]));
+  }
+  if (!lane)
+    out[row * 2048 + col] = B(sum + shared_out[row * 2048 + col]);
+}
+
+// Low-register-pressure multi-row quantized projection (Step 8) for N = 3..8.
+// Processes 1 output row per simdgroup (4 simdgroups/TG = 4 output rows/TG)
+// without holding float v[width][N] in registers (cuts live regs from 160 to
+// ~30 at Q4 N=8, eliminating register spilling). Weights are unpacked once per
+// word and reused across all N activation rows loaded via bfloat4 from L1.
+// p: k, n, bits, group. Grid: (n / 4, 1, 1), width 128.
+template <uint BITS, uint N>
+kernel void affine_vector_fast(device const B *x, device const FileWord *code,
+                               device const FileBF16 *scale,
+                               device const FileBF16 *bias, device B *out,
+                               PARAM, uint g [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint sgs [[simdgroups_per_threadgroup]], LANE) {
+  constexpr uint per = 32u / BITS, width = 2u * per;
+  uint k = p[0], n = p[1], group = p[3];
+  uint row = g * sgs + sg;
+  if (row >= n)
+    return;
+  uint base = row * k;
+  float sum[N];
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < N; ++t)
+    sum[t] = 0.f;
+
+  for (uint start = lane * width; start < k; start += 32u * width) {
+    uint widx = (base + start) / per;
+    uint w0 = code[widx], w1 = code[widx + 1u];
+    uint gr = (base + start) / group;
+    float s = float(scale[gr]), b = float(bias[gr]);
+    float dot[N], total[N];
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < N; ++t) {
+      dot[t] = 0.f;
+      total[t] = 0.f;
+    }
+    if (BITS == 8) {
+      float4 q0 = float4(float(w0 & 255u), float((w0 >> 8) & 255u),
+                         float((w0 >> 16) & 255u), float(w0 >> 24));
+      float4 q1 = float4(float(w1 & 255u), float((w1 >> 8) & 255u),
+                         float((w1 >> 16) & 255u), float(w1 >> 24));
+#pragma clang loop unroll(full)
+      for (uint t = 0; t < N; ++t) {
+        device const B *xt = x + t * k + start;
+        float4 x0 = float4(*(device const bfloat4 *)(xt));
+        float4 x1 = float4(*(device const bfloat4 *)(xt + 4));
+        total[t] = ((x0.x + x0.y) + (x0.z + x0.w)) +
+                   ((x1.x + x1.y) + (x1.z + x1.w));
+        dot[t] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
+        dot[t] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[t]))));
+      }
+    } else {
+      float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u),
+                         float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
+      float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u),
+                         float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
+      float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u),
+                         float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
+      float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u),
+                         float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
+#pragma clang loop unroll(full)
+      for (uint t = 0; t < N; ++t) {
+        device const B *xt = x + t * k + start;
+        float4 x0 = float4(*(device const bfloat4 *)(xt));
+        float4 x1 = float4(*(device const bfloat4 *)(xt + 4));
+        float4 x2 = float4(*(device const bfloat4 *)(xt + 8));
+        float4 x3 = float4(*(device const bfloat4 *)(xt + 12));
+        total[t] = ((x0.x + x0.y) + (x0.z + x0.w)) +
+                   ((x1.x + x1.y) + (x1.z + x1.w)) +
+                   ((x2.x + x2.y) + (x2.z + x2.w)) +
+                   ((x3.x + x3.y) + (x3.z + x3.w));
+        dot[t] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
+        dot[t] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[t]))));
+        dot[t] = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot[t]))));
+        dot[t] = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot[t]))));
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < N; ++t)
+      sum[t] += fma(s, dot[t], b * total[t]);
+  }
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < N; ++t) {
+    float v = simd_sum(sum[t]);
+    if (!lane)
+      out[t * n + row] = B(v);
+  }
+}
+#define AFFINE_FAST(BITS, N)                                                   \
+  template [[host_name("affine_vector_fast_q" #BITS "_r" #N)]] kernel void     \
+  affine_vector_fast<BITS, N>(device const B *, device const FileWord *,       \
+                              device const FileBF16 *, device const FileBF16 *, \
+                              device B *, constant uint *, uint, uint, uint,   \
+                              uint);
+AFFINE_FAST(4, 5) AFFINE_FAST(4, 6) AFFINE_FAST(4, 7) AFFINE_FAST(4, 8)
+#undef AFFINE_FAST

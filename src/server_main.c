@@ -40,7 +40,7 @@ enum { IM_END = 248046, END_OF_TEXT = 248044, MAX_HEADER = 65536,
 typedef struct {
   const char *model, *metallib, *name, *key;
   uint32_t capacity;
-  int reuse;
+  int reuse, kv_cache_q4;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
@@ -309,6 +309,7 @@ typedef struct {
   qc_parser *parser;
   // Accumulated output (not streaming) and streaming state.
   qc_buf reasoning, content;
+  qc_buf sse_reasoning, sse_content; // coalesced within one verified block
   json_t *calls;
   uint32_t call_count;
   // Stop strings over the content.
@@ -344,23 +345,44 @@ static json_t *chunk(reply *x, json_t *delta, const char *finish) {
                    "finish_reason", finish);
 }
 
+static void flush_sse(reply *x) {
+  if (x->sse_reasoning.len) {
+    sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content",
+                              x->sse_reasoning.data, x->sse_reasoning.len),
+                 NULL));
+    x->sse_reasoning.len = 0;
+  }
+  if (x->sse_content.len) {
+    sse(x, chunk(x, json_pack("{s:s%}", "content", x->sse_content.data,
+                              x->sse_content.len),
+                 NULL));
+    x->sse_content.len = 0;
+  }
+}
+
 static void out_reasoning(void *context, const char *text, size_t len) {
   reply *x = context;
   if (x->loop)
     qc_loop_feed(x->loop, text, len);
-  if (x->stream)
-    sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content", text, len), NULL));
-  else
+  if (x->stream) {
+    if (x->sse_content.len)
+      flush_sse(x);
+    qc_buf_put(&x->sse_reasoning, text, len);
+  } else {
     qc_buf_put(&x->reasoning, text, len);
+  }
 }
 
 static void deliver_content(reply *x, const char *text, size_t len) {
   if (!len)
     return;
-  if (x->stream)
-    sse(x, chunk(x, json_pack("{s:s%}", "content", text, len), NULL));
-  else
+  if (x->stream) {
+    if (x->sse_reasoning.len)
+      flush_sse(x);
+    qc_buf_put(&x->sse_content, text, len);
+  } else {
     qc_buf_put(&x->content, text, len);
+  }
 }
 
 // Content passes through the stop strings, holding back a possible start.
@@ -402,6 +424,7 @@ static void out_call(void *context, const char *name, const char *arguments) {
                            "function", "name", name, "arguments", arguments);
   ++x->call_count;
   if (x->stream) {
+    flush_sse(x);
     sse(x, chunk(x, json_pack("{s:[o]}", "tool_calls", call), NULL));
   } else {
     json_object_del(call, "index");
@@ -422,6 +445,8 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
     if (r)
       x->ended = 1; // an end ID (or a parser error)
   }
+  if (x->stream)
+    flush_sse(x);
   return x->ended || x->stopped_by_string || gone(x->c);
 }
 
@@ -457,7 +482,8 @@ static int reopen(server *s) {
                          .batch_verify = 1, .vocab_limit = 32768,
                          .copy_gram = 8, .prewarm = 1, .overlap = 1,
                          .park_count = s->cfg->park,
-                         .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30))};
+                         .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
+                         .kv_cache_q4 = s->cfg->kv_cache_q4};
   s->engine = qd_engine_open(s->cfg->model, s->cfg->metallib, &o, error,
                              sizeof error);
   if (!s->engine)
@@ -605,6 +631,8 @@ static void chat(server *s, connection *c, request *r) {
     qc_parser_finish(x.parser);
     if (x.pending.len && !x.stopped_by_string)
       deliver_content(&x, x.pending.data, x.pending.len);
+    if (x.stream)
+      flush_sse(&x);
   }
   const char *finish = x.call_count ? "tool_calls"
                        : (x.ended || x.stopped_by_string) ? "stop"
@@ -670,6 +698,8 @@ static void chat(server *s, connection *c, request *r) {
   free(loop);
   qc_buf_free(&x.reasoning);
   qc_buf_free(&x.content);
+  qc_buf_free(&x.sse_reasoning);
+  qc_buf_free(&x.sse_content);
   qc_buf_free(&x.pending);
   json_decref(x.calls);
   for (uint32_t k = 0; k < x.stop_count; ++k)
@@ -736,6 +766,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
+          "[--kv-cache bf16|nvfp4] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
@@ -804,7 +835,14 @@ int main(int argc, char **argv) {
       cfg.presence = strtod(value, NULL);
     else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
-    else
+    else if (!strcmp(a, "--kv-cache")) {
+      if (!strcmp(value, "nvfp4"))
+        cfg.kv_cache_q4 = 1;
+      else if (!strcmp(value, "bf16"))
+        cfg.kv_cache_q4 = 0;
+      else
+        return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
+    } else
       return usage_exit("unknown option");
   }
   if (cfg.capacity < 64 || cfg.capacity > QD_ENGINE_MAX_CAPACITY)
@@ -829,8 +867,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
-  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s) after %.1f s",
-      cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off", now() - t0);
+  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s) after %.1f s",
+      cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off",
+      cfg.kv_cache_q4 ? "nvfp4" : "bf16", now() - t0);
   // Within cfg.warm seconds of a request, a small submission each second keeps
   // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
   // request.

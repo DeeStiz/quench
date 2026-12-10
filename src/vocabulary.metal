@@ -347,3 +347,770 @@ kernel void vocab_project_q6_wide(device const bfloat *hidden, device const ucha
   result += simd_shuffle_down(result, 1);
   if (owner == 0 && token < p[1]) out[token] = bfloat(result);
 }
+
+// ---- Exact GPU top-64 and draft sampling (Step 4) ---------------------------
+
+static inline uint float_to_sort_key(float v) {
+  if (v == -INFINITY) return 0u;
+  uint u = (v == 0.f) ? 0u : as_type<uint>(v);
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+static inline float sort_key_to_float(uint key) {
+  if (key == 0u) return -INFINITY;
+  uint u = (key & 0x80000000u) ? (key ^ 0x80000000u) : ~key;
+  return as_type<float>(u);
+}
+
+static inline uint tg_prefix_256(uint val, uint sg, uint lane,
+                                 threadgroup uint *sg_totals,
+                                 threadgroup uint &total_out) {
+  uint local = simd_prefix_exclusive_sum(val);
+  uint ssum = simd_sum(val);
+  if (lane == 0) sg_totals[sg] = ssum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0) {
+    uint v = lane < 8 ? sg_totals[lane] : 0u;
+    uint p = simd_prefix_exclusive_sum(v);
+    if (lane < 8) sg_totals[lane] = p;
+    if (lane == 7) total_out = p + v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return local + sg_totals[sg];
+}
+
+static inline void bitonic_sort_64(threadgroup float *vals,
+                                   threadgroup uint *ids, uint tid) {
+  for (uint k = 2; k <= 64; k <<= 1) {
+    for (uint j = k >> 1; j > 0; j >>= 1) {
+      if (tid < 64) {
+        uint ixj = tid ^ j;
+        if (ixj > tid) {
+          float va = vals[tid], vb = vals[ixj];
+          uint ia = ids[tid], ib = ids[ixj];
+          bool a_better = (va > vb) || (va == vb && ia < ib);
+          bool want_a_first = ((tid & k) == 0);
+          if (want_a_first ? !a_better : a_better) {
+            vals[tid] = vb; vals[ixj] = va;
+            ids[tid] = ib;  ids[ixj] = ia;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+struct TopKScratch {
+  atomic_uint hist[256];
+  uint sg_totals[8];
+  uint total;
+  uint bin;
+  uint above;
+  uint eq;
+  uint found;
+  atomic_uint out_n;
+  float vals[64];
+  uint ids[64];
+};
+
+// Exact top-64 extraction over `iters` (<= 16) keys per thread across 256
+// threads, breaking ties by lowest ID. `fine_bits` enables lower-16-bit passes
+// when FP32 presence penalties may split a BF16 bucket.
+static inline void tg_extract_topk64(const thread uint *keys,
+                                     const thread uint *ids, uint iters,
+                                     bool fine_bits, bool ordered_ids,
+                                     uint tid, uint sg, uint lane,
+                                     threadgroup TopKScratch &s) {
+  uint prefix = 0u, mask_above = 0u, above = 0u, eq = 0u;
+  bool all_fit = false;
+  for (uint pass = 0; pass < 4; ++pass) {
+    if (pass >= 2 && (!fine_bits || above + eq <= 64u)) break;
+    uint shift = 24u - pass * 8u;
+    atomic_store_explicit(&s.hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint it = 0; it < iters; ++it) {
+      uint k = keys[it];
+      if (k != 0u && (k & mask_above) == prefix)
+        atomic_fetch_add_explicit(&s.hist[(k >> shift) & 255u], 1u,
+                                  memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint h = atomic_load_explicit(&s.hist[255u - tid], memory_order_relaxed);
+    uint before = tg_prefix_256(h, sg, lane, s.sg_totals, s.total);
+    uint need = 64u - above;
+    if (tid == 0) { s.bin = 0u; s.above = above; s.eq = 0u; s.found = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (before < need && before + h >= need) {
+      s.bin = 255u - tid;
+      s.above = above + before;
+      s.eq = h;
+      s.found = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!s.found) {
+      all_fit = true;
+      break;
+    }
+    prefix |= (s.bin << shift);
+    mask_above |= (0xFFu << shift);
+    above = s.above;
+    eq = s.eq;
+    if (above + eq <= 64u) break;
+  }
+
+  if (tid < 64) { s.vals[tid] = -INFINITY; s.ids[tid] = 0xFFFFFFFFu; }
+  if (tid == 0) atomic_store_explicit(&s.out_n, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (all_fit || above + eq <= 64u) {
+    for (uint it = 0; it < iters; ++it) {
+      uint k = keys[it];
+      if (k != 0u && (k & mask_above) >= prefix) {
+        uint pos = atomic_fetch_add_explicit(&s.out_n, 1u, memory_order_relaxed);
+        if (pos < 64u) {
+          s.vals[pos] = sort_key_to_float(k);
+          s.ids[pos] = ids[it];
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
+  }
+
+  // Strictly above cutoff: all `above` (< 64) items fit.
+  for (uint it = 0; it < iters; ++it) {
+    uint k = keys[it];
+    if (k != 0u && (k & mask_above) > prefix) {
+      uint pos = atomic_fetch_add_explicit(&s.out_n, 1u, memory_order_relaxed);
+      if (pos < 64u) {
+        s.vals[pos] = sort_key_to_float(k);
+        s.ids[pos] = ids[it];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Tie-overflow at `prefix`: pick the `rem = 64 - above` lowest-ID items.
+  if (ordered_ids) {
+    uint taken = above;
+    for (uint it = 0; it < iters && taken < 64u; ++it) {
+      uint k = keys[it];
+      uint match = (k != 0u && (k & mask_above) == prefix) ? 1u : 0u;
+      uint off = tg_prefix_256(match, sg, lane, s.sg_totals, s.total);
+      if (match && taken + off < 64u) {
+        s.vals[taken + off] = sort_key_to_float(k);
+        s.ids[taken + off] = ids[it];
+      }
+      taken += s.total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return;
+  }
+
+  // Unordered IDs (pass 2): ascending 3-pass radix on 24-bit unique token ID.
+  uint rem = 64u - above;
+  uint id_pref = 0u, id_mask = 0u, id_less = 0u;
+  for (uint pass = 0; pass < 3; ++pass) {
+    uint shift = 16u - pass * 8u;
+    atomic_store_explicit(&s.hist[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint it = 0; it < iters; ++it) {
+      uint k = keys[it];
+      if (k != 0u && (k & mask_above) == prefix &&
+          (ids[it] & id_mask) == id_pref)
+        atomic_fetch_add_explicit(&s.hist[(ids[it] >> shift) & 255u], 1u,
+                                  memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint h = atomic_load_explicit(&s.hist[tid], memory_order_relaxed);
+    uint before = tg_prefix_256(h, sg, lane, s.sg_totals, s.total);
+    uint need = rem - id_less;
+    if (tid == 0) { s.bin = 255u; s.above = id_less; s.found = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (before < need && before + h >= need) {
+      s.bin = tid;
+      s.above = id_less + before;
+      s.found = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    id_pref |= (s.bin << shift);
+    id_mask |= (0xFFu << shift);
+    id_less = s.above;
+  }
+  for (uint it = 0; it < iters; ++it) {
+    uint k = keys[it];
+    if (k != 0u && (k & mask_above) == prefix && ids[it] <= id_pref) {
+      uint pos = atomic_fetch_add_explicit(&s.out_n, 1u, memory_order_relaxed);
+      if (pos < 64u) {
+        s.vals[pos] = sort_key_to_float(k);
+        s.ids[pos] = ids[it];
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Pass 1: extract exact per-block top-64 logits (applying optional `seen`
+// presence penalty on GPU). Grid: (blocks, rows, 1), width 256.
+kernel void vocab_topk_pass1(device const bfloat *logits,
+                             device const uint *seen,
+                             device float *out_vals,
+                             device uint *out_ids,
+                             device uint *out_bad,
+                             constant uint *p [[buffer(15)]],
+                             uint3 g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  uint vocab = p[0], blocks = p[1], apply_seen = p[3];
+  float presence = as_type<float>(p[2]);
+  uint block = g.x, row = g.y;
+  uint chunk = (((vocab + blocks - 1u) / blocks) + 255u) & ~255u;
+  uint iters = min(16u, chunk / 256u);
+  uint base = block * chunk;
+  device const bfloat *row_logits = logits + row * vocab;
+
+  uint keys[16], ids[16];
+  bool bad = false;
+  for (uint it = 0; it < iters; ++it) {
+    uint id = base + it * 256u + tid;
+    ids[it] = id;
+    if (id < vocab) {
+      float v = float(row_logits[id]);
+      if (!isfinite(v)) {
+        bad = true;
+        keys[it] = 0u;
+      } else {
+        if (apply_seen && ((seen[id >> 5] >> (id & 31u)) & 1u))
+          v -= presence;
+        keys[it] = float_to_sort_key(v);
+      }
+    } else {
+      keys[it] = 0u;
+    }
+  }
+
+  threadgroup TopKScratch s;
+  threadgroup atomic_uint tg_bad;
+  if (tid == 0) atomic_store_explicit(&tg_bad, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_any(bad) && lane == 0)
+    atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
+
+  tg_extract_topk64(keys, ids, iters, apply_seen != 0u, true, tid, sg, lane, s);
+
+  uint dst = (row * blocks + block) * 64u;
+  if (tid < 64) {
+    out_vals[dst + tid] = s.vals[tid];
+    out_ids[dst + tid] = s.ids[tid];
+  }
+  if (tid == 0)
+    out_bad[row * blocks + block] =
+        atomic_load_explicit(&tg_bad, memory_order_relaxed);
+}
+
+// Pass 2: merge per-block top-64 into sorted global top-64 per row.
+// Grid: (1, rows, 1), width 256.
+kernel void vocab_topk_pass2(device const float *in_vals,
+                             device const uint *in_ids,
+                             device const uint *in_bad,
+                             device float *out_vals,
+                             device uint *out_ids,
+                             device uint *out_meta,
+                             constant uint *p [[buffer(15)]],
+                             uint3 g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+  uint blocks = p[0], apply_seen = p[1];
+  uint row = g.y;
+  uint total = blocks * 64u;
+  uint iters = (total + 255u) / 256u;
+  uint src = row * total;
+
+  uint keys[16], ids[16];
+  for (uint it = 0; it < iters; ++it) {
+    uint idx = it * 256u + tid;
+    if (idx < total) {
+      float v = in_vals[src + idx];
+      uint id = in_ids[src + idx];
+      ids[it] = id;
+      keys[it] = (id == 0xFFFFFFFFu) ? 0u : float_to_sort_key(v);
+    } else {
+      ids[it] = 0xFFFFFFFFu;
+      keys[it] = 0u;
+    }
+  }
+
+  threadgroup TopKScratch s;
+  threadgroup atomic_uint tg_bad;
+  if (tid == 0) atomic_store_explicit(&tg_bad, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  bool bad = (tid < blocks) && (in_bad[row * blocks + tid] != 0u);
+  if (simd_any(bad) && lane == 0)
+    atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
+
+  tg_extract_topk64(keys, ids, iters, apply_seen != 0u, false, tid, sg, lane, s);
+  bitonic_sort_64(s.vals, s.ids, tid);
+
+  if (tid < 64) {
+    out_vals[row * 64u + tid] = s.vals[tid];
+    out_ids[row * 64u + tid] = s.ids[tid];
+  }
+  if (tid == 0) {
+    uint any_bad = atomic_load_explicit(&tg_bad, memory_order_relaxed);
+    out_meta[row] = (any_bad || !isfinite(s.vals[0])) ? 0xFFFFFFFFu : s.ids[0];
+  }
+}
+
+// Draft head pass 2 + stochastic draw from filtered top-64 q distribution,
+// writing draft_token[i] for chained drafting and saving q's normalized
+// distribution for exact Leviathan/Chen rejection sampling. Grid: (1,1,1), 256.
+kernel void vocab_topk_sample(device const float *in_vals,
+                              device const uint *in_ids,
+                              device const uint *in_bad,
+                              device const uint *seen,
+                              device const uint *prev0,
+                              device const uint *prev1,
+                              device uint *out_token,
+                              device uint *out_dist_ids,
+                              device float *out_dist_probs,
+                              device uint *out_dist_n,
+                              constant uint *p [[buffer(15)]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint blocks = p[0] & 0xFFFFu;
+  uint draft_idx = p[0] >> 16;
+  uint vocab_limit = p[1];
+  float temp = as_type<float>(p[2]);
+  float top_p = as_type<float>(p[3]);
+  float min_p = as_type<float>(p[4]);
+  uint top_k = p[5];
+  float presence = as_type<float>(p[6]);
+  float rng_u = as_type<float>(p[7]);
+  bool apply_seen = presence > 0.f;
+
+  uint total = blocks * 64u;
+  uint iters = (total + 255u) / 256u;
+  uint keys[16], ids[16];
+  for (uint it = 0; it < iters; ++it) {
+    uint idx = it * 256u + tid;
+    if (idx < total) {
+      float v = in_vals[idx];
+      uint id = in_ids[idx];
+      ids[it] = id;
+      keys[it] = (id == 0xFFFFFFFFu) ? 0u : float_to_sort_key(v);
+    } else {
+      ids[it] = 0xFFFFFFFFu;
+      keys[it] = 0u;
+    }
+  }
+
+  threadgroup TopKScratch s;
+  threadgroup atomic_uint tg_bad;
+  if (tid == 0) atomic_store_explicit(&tg_bad, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  bool bad = (tid < blocks) && (in_bad[tid] != 0u);
+  if (simd_any(bad) && lane == 0)
+    atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
+
+  tg_extract_topk64(keys, ids, iters, apply_seen, false, tid, sg, lane, s);
+
+  // Penalize earlier chained draft tokens from this same submission if not
+  // already marked in `seen`.
+  if (apply_seen && draft_idx > 0u && tid < 64u) {
+    uint id = s.ids[tid];
+    if (id != 0xFFFFFFFFu && !((seen[id >> 5] >> (id & 31u)) & 1u)) {
+      uint p0 = prev0[0];
+      uint p1 = draft_idx >= 2u ? prev1[0] : 0xFFFFFFFFu;
+      if (id == p0 || id == p1)
+        s.vals[tid] -= presence;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  bitonic_sort_64(s.vals, s.ids, tid);
+
+  if (tid == 0) {
+    uint any_bad = atomic_load_explicit(&tg_bad, memory_order_relaxed);
+    if (any_bad || !isfinite(s.vals[0]) || s.ids[0] >= vocab_limit) {
+      out_token[0] = vocab_limit;
+      out_dist_n[0] = 0u;
+      return;
+    }
+    uint n = (top_k > 0u && top_k < 64u) ? top_k : 64u;
+    while (n > 1u && (s.ids[n - 1u] >= vocab_limit || !isfinite(s.vals[n - 1u])))
+      --n;
+    float w[64];
+    float sum = 0.f;
+    float top = s.vals[0];
+    for (uint i = 0; i < n; ++i) {
+      w[i] = exp((s.vals[i] - top) / temp);
+      sum += w[i];
+    }
+    if (top_p > 0.f && top_p < 1.f) {
+      float run = 0.f;
+      for (uint i = 0; i < n; ++i) {
+        run += w[i];
+        if (run >= top_p * sum) {
+          n = i + 1u;
+          sum = run;
+          break;
+        }
+      }
+    }
+    if (min_p > 0.f) {
+      uint k = 1u;
+      while (k < n && w[k] >= min_p * w[0]) ++k;
+      for (uint i = k; i < n; ++i) sum -= w[i];
+      n = k;
+    }
+    float inv = 1.f / sum;
+    for (uint i = 0; i < n; ++i) {
+      out_dist_ids[i] = s.ids[i];
+      out_dist_probs[i] = w[i] * inv;
+    }
+    for (uint i = n; i < 64u; ++i) {
+      out_dist_ids[i] = 0xFFFFFFFFu;
+      out_dist_probs[i] = 0.f;
+    }
+    out_dist_n[0] = n;
+    float u = rng_u * sum;
+    uint chosen = s.ids[n - 1u];
+    for (uint i = 0; i < n; ++i) {
+      if ((u -= w[i]) < 0.f) {
+        chosen = s.ids[i];
+        break;
+      }
+    }
+    out_token[0] = chosen;
+  }
+}
+
+// Fast 2-dispatch batched greedy argmax across all R verify rows in parallel.
+// Bit-exact to vocab_argmax (ties go to lowest ID, nonfinite -> UINT_MAX).
+// Grid pass1: (blocks, rows, 1), width 256; pass2: (1, rows, 1), width 64.
+kernel void vocab_argmax_rows_p1(device const bfloat *logits,
+                                 device float *out_vals,
+                                 device uint *out_ids,
+                                 constant uint *p [[buffer(15)]],
+                                 uint3 g [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint vocab = p[0], blocks = p[1];
+  uint block = g.x, row = g.y;
+  uint chunk = (((vocab + blocks - 1u) / blocks) + 255u) & ~255u;
+  uint base = block * chunk;
+  device const bfloat *row_logits = logits + row * vocab;
+
+  constexpr uint invalid = UINT_MAX, empty = UINT_MAX - 1u;
+  float best_v = -INFINITY;
+  uint best_i = empty;
+  bool bad = false;
+  for (uint off = tid; off < chunk; off += 256u) {
+    uint id = base + off;
+    if (id >= vocab) break;
+    float v = float(row_logits[id]);
+    if (!isfinite(v)) { bad = true; break; }
+    if (v > best_v || (v == best_v && id < best_i)) {
+      best_v = v;
+      best_i = id;
+    }
+  }
+  if (simd_any(bad)) {
+    best_i = invalid;
+  } else {
+    for (ushort d = 16; d > 0; d >>= 1) {
+      float ov = simd_shuffle_down(best_v, d);
+      uint oi = simd_shuffle_down(best_i, d);
+      if (oi != empty && (best_i == empty || ov > best_v || (ov == best_v && oi < best_i))) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+  }
+  threadgroup float sg_v[8];
+  threadgroup uint sg_i[8];
+  if (lane == 0) { sg_v[sg] = best_v; sg_i[sg] = best_i; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    float bv = -INFINITY;
+    uint bi = empty;
+    for (uint s = 0; s < 8; ++s) {
+      uint si = sg_i[s];
+      float sv = sg_v[s];
+      if (si == invalid) { bi = invalid; break; }
+      if (si != empty && (bi == empty || sv > bv || (sv == bv && si < bi))) {
+        bv = sv;
+        bi = si;
+      }
+    }
+    out_vals[row * blocks + block] = bv;
+    out_ids[row * blocks + block] = bi;
+  }
+}
+
+kernel void vocab_argmax_rows_p2(device const float *in_vals,
+                                 device const uint *in_ids,
+                                 device uint *out_meta,
+                                 constant uint *p [[buffer(15)]],
+                                 uint3 g [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  uint blocks = p[0], row = g.y;
+  constexpr uint invalid = UINT_MAX, empty = UINT_MAX - 1u;
+  float best_v = -INFINITY;
+  uint best_i = empty;
+  if (tid < blocks) {
+    best_v = in_vals[row * blocks + tid];
+    best_i = in_ids[row * blocks + tid];
+  }
+  if (simd_any(best_i == invalid)) {
+    best_i = invalid;
+  } else {
+    for (ushort d = 16; d > 0; d >>= 1) {
+      float ov = simd_shuffle_down(best_v, d);
+      uint oi = simd_shuffle_down(best_i, d);
+      if (oi != empty && (best_i == empty || ov > best_v || (ov == best_v && oi < best_i))) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+  }
+  threadgroup float sg_v[2];
+  threadgroup uint sg_i[2];
+  if (lane == 0) { sg_v[sg] = best_v; sg_i[sg] = best_i; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint a = sg_i[0], b = sg_i[1];
+    float va = sg_v[0], vb = sg_v[1];
+    if (a == invalid || b == invalid)
+      out_meta[row] = invalid;
+    else if (b != empty && (a == empty || vb > va || (vb == va && b < a)))
+      out_meta[row] = b;
+    else
+      out_meta[row] = a;
+  }
+}
+
+// ---- Fast multi-row Q6 vocabulary head (Step 8) -----------------------------
+// Wide 8-lane-per-token Q6 matvec for N = 1..8 rows:
+// - 32-bit coalesced code loads (3 uints = 16 6-bit weights), unpacked once
+//   into integer floats before the N-row loop (zero float divs/muls, 33% fewer
+//   FMAs than vocab_project_q6_*).
+// - Scale and bias applied once per 64-weight group via s*dot + b*sum.
+// - Loads bfloat4 activations from L1 inside the row loop (~30 live regs even
+//   at N = 8, eliminating the >120-reg spill in vocab_project_q6_n_8).
+// p[0] = vocab_limit, p[1] = starting row index in hidden (0 for multi-row).
+// Grid: ((vocab + 7) / 8, 1, 1), width 64.
+template <uint N>
+kernel void vocab_project_q6_fast(device const bfloat *hidden,
+                                  device const uchar *weight,
+                                  device const FileBF16 *scale,
+                                  device const FileBF16 *bias,
+                                  device bfloat *out,
+                                  constant uint *p [[buffer(15)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint vocab = p[0], row0 = p[1];
+  uint owner = lane & 7u;
+  uint token = group * 8u + sg * 4u + (lane >> 3);
+  if (token >= vocab)
+    return;
+  device const FileWord *wbase = ((device const FileWord *)weight) + token * 384u;
+  device const FileBF16 *sbase = scale + token * 32u;
+  device const FileBF16 *bbase = bias + token * 32u;
+  device const bfloat *hbase = hidden + row0 * 2048u;
+  float acc[N];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < N; ++r)
+    acc[r] = 0.f;
+
+  for (uint g = owner; g < 32u; g += 8u) {
+    float s = float(sbase[g]), b = float(bbase[g]);
+    device const FileWord *w32 = wbase + g * 12u;
+    float dot[N], sum[N];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < N; ++r) {
+      dot[r] = 0.f;
+      sum[r] = 0.f;
+    }
+    for (uint ch = 0; ch < 4u; ++ch) {
+      uint u0 = uint(w32[ch * 3u]), u1 = uint(w32[ch * 3u + 1u]),
+           u2 = uint(w32[ch * 3u + 2u]);
+      float4 q0 = float4(float(u0 & 63u), float((u0 >> 6) & 63u),
+                         float((u0 >> 12) & 63u), float((u0 >> 18) & 63u));
+      float4 q1 = float4(float((u0 >> 24) & 63u),
+                         float(((u0 >> 30) | (u1 << 2)) & 63u),
+                         float((u1 >> 4) & 63u), float((u1 >> 10) & 63u));
+      float4 q2 = float4(float((u1 >> 16) & 63u), float((u1 >> 22) & 63u),
+                         float(((u1 >> 28) | (u2 << 4)) & 63u),
+                         float((u2 >> 2) & 63u));
+      float4 q3 = float4(float((u2 >> 8) & 63u), float((u2 >> 14) & 63u),
+                         float((u2 >> 20) & 63u), float((u2 >> 26) & 63u));
+      uint k = g * 64u + ch * 16u;
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < N; ++r) {
+        device const bfloat *xr = hbase + r * 2048u + k;
+        float4 x0 = float4(*(device const bfloat4 *)(xr));
+        float4 x1 = float4(*(device const bfloat4 *)(xr + 4));
+        float4 x2 = float4(*(device const bfloat4 *)(xr + 8));
+        float4 x3 = float4(*(device const bfloat4 *)(xr + 12));
+        sum[r] += ((x0.x + x0.y) + (x0.z + x0.w)) +
+                  ((x1.x + x1.y) + (x1.z + x1.w)) +
+                  ((x2.x + x2.y) + (x2.z + x2.w)) +
+                  ((x3.x + x3.y) + (x3.z + x3.w));
+        dot[r] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, fma(q0.w, x0.w, dot[r]))));
+        dot[r] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[r]))));
+        dot[r] = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot[r]))));
+        dot[r] = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot[r]))));
+      }
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < N; ++r)
+      acc[r] += fma(s, dot[r], b * sum[r]);
+  }
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < N; ++r) {
+    float v = acc[r];
+    v += simd_shuffle_down(v, 4);
+    v += simd_shuffle_down(v, 2);
+    v += simd_shuffle_down(v, 1);
+    if (owner == 0)
+      out[r * vocab + token] = bfloat(v);
+  }
+}
+#define VOCAB_FAST(N)                                                          \
+  template [[host_name("vocab_project_q6_fast_r" #N)]] kernel void             \
+  vocab_project_q6_fast<N>(device const bfloat *, device const uchar *,        \
+                           device const FileBF16 *, device const FileBF16 *,   \
+                           device bfloat *, constant uint *, uint, uint, uint);
+VOCAB_FAST(1)
+VOCAB_FAST(3)
+VOCAB_FAST(4)
+#undef VOCAB_FAST
+
+// Multi-row Q6 vocabulary head using NAX 16x32x16 matmul2d (for N = 5..8).
+// Feeds exact integer Q6 codes (0..63 are bit-exact in BF16!) into NAX per
+// 64-element affine group, then applies s * acc_g + b * xsum in FP32 once per
+// group: zero inner-loop dequant FMAs and ~99.99% BF16 parity with scalar Q6.
+// Grid: ((vocab + 31) / 32, 1, 1), width 256.
+template <uint N>
+kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
+                                       device const uchar *weight,
+                                       device const FileBF16 *scale,
+                                       device const FileBF16 *bias,
+                                       device bfloat *out,
+                                       constant uint *p [[buffer(15)]],
+                                       uint group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint vocab = p[0];
+  device const FileWord *words = (device const FileWord *)weight;
+  uint quad = lane >> 2;
+  uint cx = ((quad & 2) | (lane & 1)) * 4u;
+  uint fm = (quad & 4) | ((lane >> 1) & 3);
+  uint first = group * 32u;
+  constexpr auto spec = matmul2d_descriptor(
+      16, 32, 16, false, true, true,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> mma;
+  auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto acc = mma.get_destination_cooperative_tensor<decltype(left),
+                                                    decltype(right), float>();
+  auto grp = mma.get_destination_cooperative_tensor<decltype(left),
+                                                    decltype(right), float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16; ++i)
+    acc[i] = 0.f;
+  uint tok[4];
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < 2; ++t)
+    for (uint r = 0; r < 2; ++r)
+      tok[2 * t + r] = min(first + 16u * t + 8u * r + fm, vocab - 1u);
+  uint out_tok[8];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    out_tok[i] = min(first + cx + i, vocab - 1u);
+    out_tok[4u + i] = min(first + 16u + cx + i, vocab - 1u);
+  }
+
+  for (uint g = sg; g < 32u; g += 8u) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 16; ++i)
+      grp[i] = 0.f;
+    float xsum = 0.f;
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 4u; ++f) {
+      uint kpos = g * 64u + f * 16u + cx;
+      bfloat4 lx = fm < N ? *(device const bfloat4 *)(hidden + fm * 2048u + kpos)
+                          : bfloat4(0);
+      left[0] = lx.x; left[1] = lx.y; left[2] = lx.z; left[3] = lx.w;
+      left[4] = left[5] = left[6] = left[7] = bfloat(0);
+      xsum += (float(lx.x) + float(lx.y)) + (float(lx.z) + float(lx.w));
+      uint bit = kpos * 6u, word = bit >> 5, shift = bit & 31u;
+#pragma clang loop unroll(full)
+      for (uint m = 0; m < 4; ++m) {
+        device const FileWord *row = words + tok[m] * 384u;
+        uint q = uint(row[word]) >> shift;
+        if (shift > 8u)
+          q |= uint(row[word + 1u]) << (32u - shift);
+        right[4u * m + 0u] = bfloat(float(q & 63u));
+        right[4u * m + 1u] = bfloat(float((q >> 6) & 63u));
+        right[4u * m + 2u] = bfloat(float((q >> 12) & 63u));
+        right[4u * m + 3u] = bfloat(float((q >> 18) & 63u));
+      }
+      mma.run(left, right, grp);
+    }
+    xsum += simd_shuffle_xor(xsum, 1);
+    xsum += simd_shuffle_xor(xsum, 8);
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      uint idx0 = out_tok[i] * 32u + g;
+      uint idx1 = out_tok[4u + i] * 32u + g;
+      acc[i] += fma(grp[i], float(scale[idx0]), xsum * float(bias[idx0]));
+      acc[8u + i] +=
+          fma(grp[8u + i], float(scale[idx1]), xsum * float(bias[idx1]));
+    }
+  }
+  threadgroup float parts[7][N][32];
+  if (sg > 0 && fm < N) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      parts[sg - 1][fm][cx + i] = acc[i];
+      parts[sg - 1][fm][16u + cx + i] = acc[8u + i];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg == 0 && fm < N) {
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) {
+      uint col0 = cx + i, col1 = 16u + cx + i;
+      float v0 = acc[i], v1 = acc[8u + i];
+      for (uint part = 0; part < 7; ++part) {
+        v0 += parts[part][fm][col0];
+        v1 += parts[part][fm][col1];
+      }
+      if (first + col0 < vocab)
+        out[fm * vocab + first + col0] = bfloat(v0);
+      if (first + col1 < vocab)
+        out[fm * vocab + first + col1] = bfloat(v1);
+    }
+  }
+}
+#define VOCAB_NAX(N)                                                           \
+  template [[host_name("vocab_project_q6_nax_batch_r" #N)]] kernel void        \
+  vocab_project_q6_nax_batch<N>(device const bfloat *, device const uchar *,   \
+                                device const FileBF16 *,                       \
+                                device const FileBF16 *, device bfloat *,      \
+                                constant uint *, uint, uint, uint);
+VOCAB_NAX(5)
+VOCAB_NAX(6)
+VOCAB_NAX(7)
+VOCAB_NAX(8)
+#undef VOCAB_NAX

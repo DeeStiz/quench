@@ -226,19 +226,35 @@ class ForwardDevice(Device):
     _byte_reader_slots = dict.fromkeys((
         "affine_vector", "affine_vector_three", "affine_vector_three_q4_r2", "affine_vector_three_q8_r2", "affine_vector_four_q4_r2", "affine_vector_four_q8_r2", "affine_vector_n_5_q4_r2", "affine_vector_n_5_q8_r2", "affine_vector_n_6_q4_r2", "affine_vector_n_6_q8_r2", "affine_vector_n_7_q4_r2", "affine_vector_n_7_q8_r2", "affine_vector_n_8_q4_r2", "affine_vector_n_8_q8_r2", "affine_vector_four", "affine_vector_n_5", "affine_vector_n_6",
         "affine_vector_n_7", "affine_vector_n_8", "affine_short_batch", "affine_short_nax",
+        "affine_short_nax_fast_q4", "affine_short_nax_fast_q8",
+        *(f"affine_vector_fast_q4_r{r}" for r in range(5, 9)),
+        "vocab_project_q6_fast_r1", "vocab_project_q6_fast_r3", "vocab_project_q6_fast_r4",
+        *(f"vocab_project_q6_nax_batch_r{r}" for r in range(5, 9)),
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",
         "hc_window_linear", "hc_window_linear8", "hc_window_up8", "hc_window_up8_mix", "hc_window_inject8_wide", "hc_window_down8_grouped",
-        "hc_window_down8_low", "hc_window_down8_low_r2", "hc_window_up8_mix_r2", "hc_window_down8_low_r3", "hc_window_up8_mix_r3", "hc_window_down8_low_r4", "hc_window_up8_mix_r4", "hc_window_down8_low_r5", "hc_window_up8_mix_r5", "hc_window_down8_low_r6", "hc_window_up8_mix_r6", "hc_window_down8_low_r7", "hc_window_up8_mix_r7", "hc_window_down8_low_r8", "hc_window_up8_mix_r8", "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
+        "hc_window_down8_low", "hc_window_down8_low_r2", "hc_window_up8_mix_r2", "hc_window_down8_low_r3", "hc_window_up8_mix_r3", "hc_window_down8_low_r4", "hc_window_up8_mix_r4", "hc_window_down8_low_r5", "hc_window_up8_mix_r5", "hc_window_down8_low_r6", "hc_window_up8_mix_r6", "hc_window_down8_low_r7", "hc_window_up8_mix_r7", "hc_window_down8_low_r8", "hc_window_up8_mix_r8",
+        *(f"hc_window_up8_mix_fast_r{r}" for r in range(1, 9)),
+        *(f"moe_shared_down_r{r}" for r in range(1, 9)),
+        "moe_routed_down_combine",
+        "hc_up_combine", "vocab_embed_q8", "vocab_project_q6", "vocab_project_q6_three", "vocab_project_q6_four", "vocab_project_q6_n_5",
         "vocab_project_q6_n_6", "vocab_project_q6_n_7", "vocab_project_q6_n_8", "vocab_project_q6_nax", "vocab_project_q6_wide",
         # Large-row prefill projections.
         "affine_staged_q4", "affine_staged_q6", "affine_staged_q8", "affine_staged_q4_rows128",
         "affine_staged_q8_rows128",
         "affine_projection", "hc_prefill_inject_q8",
-    ), (1, 2, 3)) | {"weight_touch": (0,), "moe_one_glu": range(1, 13),
-                     "moe_one_down": range(1, 7), "affine": (0, 1, 2),
-                     "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9), "delta_qkv_z": range(1, 7),
-                     "delta_gate_partials": (1, 2, 3)}
+    ), (1, 2, 3)) | {
+        **dict.fromkeys((*(f"hc_window_down8_inject_r{r}" for r in range(1, 9)),
+                         *(f"moe_shared_glu_r{r}" for r in range(1, 9)),
+                         "moe_routed_glu"), range(1, 7)),
+        "weight_touch": (0,), "moe_one_glu": range(1, 13),
+        "moe_one_down": range(1, 7), "affine": (0, 1, 2),
+        "affine_q8_vec": (0, 1, 2),
+        "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9),
+        "affine_staged_q4_glu_dual": (1, 2, 3, 7, 8, 9),
+        "delta_qkv_z": range(1, 7),
+        "delta_gate_partials": (1, 2, 3),
+    }
 
     def op(self, kernel, buffers, params, groups, width=32):
         if not self.byte_aligned.isdisjoint(buffers):
