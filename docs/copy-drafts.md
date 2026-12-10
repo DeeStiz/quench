@@ -21,7 +21,7 @@ Each extra verification row cost about 3 ms of GPU time (a block of 4 rows took 
 
 Verifying five to eight rows uses `affine_vector_n_5` to `_8` and `vocab_project_q6_n_5` to `_8`, which repeat the four-row kernels' arithmetic for each row (`tests/verify_rows_test.py` checks the bytes against `affine_vector_four` and `vocab_project_q6_four`). Attention takes the one-row plans for every verified row, so a row's verified ID does not depend on the block's row count. `tests/native_verify_test.py` covers 2 to 8 rows with every kept prefix.
 
-Longer copies (December 10): a CPU replay of the copy rule over 60 recent Codex sessions found copy blocks producing about a third of output IDs, and 42% of copy blocks at the limit of 7 accepted in full, so 9–16-row blocks may pay; see [current status](current-status.md#next) for the numbers and the open modelling step.
+Longer copies (December 10): a CPU replay of the copy rule over 60 recent Codex sessions found copy blocks producing about a third of output IDs, and 42% of copy blocks at the limit of 7 accepted in full, which suggested 9–16-row blocks might pay. Modelled with the measured block costs, they do not: fixed limits of 10 and 15 gain +6.3% and +1.2% over no copies against +8.8% at 7, and limits that widen after a fully accepted copy do no better, because rejected rows cost about 2 ms each ([current status](current-status.md) has the table). The limit stays 7.
 
 Mixing copied and head drafts in one block was not built: a copy needs the last eight IDs to repeat, so head drafts could start it at most two IDs sooner in each repeated stretch.
 
