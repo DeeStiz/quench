@@ -817,6 +817,82 @@ kernel void attention_picked_partition(device const B *q, device const B *k,
   }
 }
 
+// GQA-sharing variant of attention_picked_partition: one threadgroup (4 SIMD
+// groups = 128 threads) handles all 8 query heads belonging to one KV head
+// (2 query heads per SIMD group), reading K and V once as bfloat4 per step
+// instead of 8 separate scalar loads across 8 threadgroups.
+// Grid: (2, rows, parts), width 128.
+kernel void attention_picked_gqa(device const B *q, device const B *k,
+    device const B *v, device const uint *selected, device float *partial,
+    PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint kv = g.x, row = g.y, split = g.z, stride = p[2], parts = p[3];
+  uint end = p[0] + row + 1, full = end / 4, winners = min(full, 512u);
+  uint limit = 4 * winners + end % 4;
+  uint column = 8 * lane;
+  uint h0 = row * 16 + kv * 8 + sg * 2;
+  uint h1 = h0 + 1;
+  float4 q0a = float4(*(device const bfloat4 *)(q + h0 * 256 + column)) * .0625f;
+  float4 q0b = float4(*(device const bfloat4 *)(q + h0 * 256 + column + 4)) * .0625f;
+  float4 q1a = float4(*(device const bfloat4 *)(q + h1 * 256 + column)) * .0625f;
+  float4 q1b = float4(*(device const bfloat4 *)(q + h1 * 256 + column + 4)) * .0625f;
+  float4 num0a = 0, num0b = 0, num1a = 0, num1b = 0;
+  float peak0 = -FLT_MAX, sum0 = 0;
+  float peak1 = -FLT_MAX, sum1 = 0;
+  for (uint t = split; t < limit; t += parts) {
+    uint pos = t;
+    if (full > 512)
+      pos = t < winners * 4 ? selected[row * 512 + t / 4] * 4 + t % 4
+                            : full * 4 + t % 4;
+    uint addr = (kv * stride + pos) * 256 + column;
+    float4 ka = float4(*(device const bfloat4 *)(k + addr));
+    float4 kb = float4(*(device const bfloat4 *)(k + addr + 4));
+    float4 va = float4(*(device const bfloat4 *)(v + addr));
+    float4 vb = float4(*(device const bfloat4 *)(v + addr + 4));
+
+    float s0 = fma(q0a.x, ka.x, 0.f);
+    s0 = fma(q0a.y, ka.y, s0); s0 = fma(q0a.z, ka.z, s0); s0 = fma(q0a.w, ka.w, s0);
+    s0 = fma(q0b.x, kb.x, s0); s0 = fma(q0b.y, kb.y, s0); s0 = fma(q0b.z, kb.z, s0); s0 = fma(q0b.w, kb.w, s0);
+    s0 = simd_sum(s0);
+
+    float s1 = fma(q1a.x, ka.x, 0.f);
+    s1 = fma(q1a.y, ka.y, s1); s1 = fma(q1a.z, ka.z, s1); s1 = fma(q1a.w, ka.w, s1);
+    s1 = fma(q1b.x, kb.x, s1); s1 = fma(q1b.y, kb.y, s1); s1 = fma(q1b.z, kb.z, s1); s1 = fma(q1b.w, kb.w, s1);
+    s1 = simd_sum(s1);
+
+    float up0 = max(peak0, s0);
+    float ow0 = fast::exp(peak0 - up0), nw0 = fast::exp(s0 - up0);
+    sum0 = fma(sum0, ow0, nw0);
+    num0a = fma(num0a, float4(ow0), nw0 * va);
+    num0b = fma(num0b, float4(ow0), nw0 * vb);
+    peak0 = up0;
+
+    float up1 = max(peak1, s1);
+    float ow1 = fast::exp(peak1 - up1), nw1 = fast::exp(s1 - up1);
+    sum1 = fma(sum1, ow1, nw1);
+    num1a = fma(num1a, float4(ow1), nw1 * va);
+    num1b = fma(num1b, float4(ow1), nw1 * vb);
+    peak1 = up1;
+  }
+  uint base0 = (h0 * parts + split) * 258;
+  partial[base0 + column + 0] = num0a.x; partial[base0 + column + 1] = num0a.y;
+  partial[base0 + column + 2] = num0a.z; partial[base0 + column + 3] = num0a.w;
+  partial[base0 + column + 4] = num0b.x; partial[base0 + column + 5] = num0b.y;
+  partial[base0 + column + 6] = num0b.z; partial[base0 + column + 7] = num0b.w;
+  if (!lane) {
+    partial[base0 + 256] = peak0;
+    partial[base0 + 257] = sum0;
+  }
+  uint base1 = (h1 * parts + split) * 258;
+  partial[base1 + column + 0] = num1a.x; partial[base1 + column + 1] = num1a.y;
+  partial[base1 + column + 2] = num1a.z; partial[base1 + column + 3] = num1a.w;
+  partial[base1 + column + 4] = num1b.x; partial[base1 + column + 5] = num1b.y;
+  partial[base1 + column + 6] = num1b.z; partial[base1 + column + 7] = num1b.w;
+  if (!lane) {
+    partial[base1 + 256] = peak1;
+    partial[base1 + 257] = sum1;
+  }
+}
+
 kernel void attention_masked_gate(device const float *partial, device const B *query,
     device B *out, PARAM, GROUP, LANE) {
   uint column = g.x, head = g.y, parts = p[0];

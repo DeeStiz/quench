@@ -1202,14 +1202,21 @@ static uint32_t delta_block(qd_model *m, const delta *d, uint32_t x,
   uint32_t prior = d->conv[bank], prev = d->state[bank];
   uint32_t recent = d->conv[1 - bank], state = d->state[1 - bank];
   int capture = m->capture && rows > 1;
-  if (capture)
-    FLAT(m, "causal_conv_checkpoints",
-         B(qkv, prior, d->conv1d, conv, recent, d->conv_snapshots), rows * 8192,
-         P(rows));
-  else
-    FLAT(m, "causal_conv", B(qkv, prior, d->conv1d, conv, recent), rows * 8192,
-         P(rows));
-  OP(m, "delta_qk", B(conv), NONE, 32, rows, 1, 32);
+  if (m->fast_decode && rows <= 8) {
+    OP(m, "causal_conv_qk",
+       B(qkv, prior, d->conv1d, conv, recent,
+         capture ? d->conv_snapshots : m->dummy),
+       P(rows, capture ? 1u : 0u), 64, 1, 1, 32);
+  } else {
+    if (capture)
+      FLAT(m, "causal_conv_checkpoints",
+           B(qkv, prior, d->conv1d, conv, recent, d->conv_snapshots),
+           rows * 8192, P(rows));
+    else
+      FLAT(m, "causal_conv", B(qkv, prior, d->conv1d, conv, recent),
+           rows * 8192, P(rows));
+    OP(m, "delta_qk", B(conv), NONE, 32, rows, 1, 32);
+  }
   uint32_t gb = deferred ? d->verify_gb[bank] : alloc(m, (uint64_t)rows * 32 * 8);
   FLAT(m, "delta_gates", B(a, b, d->a_log, d->dt_bias, gb), rows * 32,
        P(rows, 0));
@@ -1312,8 +1319,12 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     uint32_t parts = m->picked_parts;
     uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
     uint32_t gated = alloc(m, PADDED * 4096 * 2);
-    OP(m, "attention_picked_partition", B(q, a->keys, a->values, picks, partial),
-       P(start, rows, m->capacity, parts), 16, rows, parts, 32);
+    if (m->fast_decode)
+      OP(m, "attention_picked_gqa", B(q, a->keys, a->values, picks, partial),
+         P(start, rows, m->capacity, parts), 2, rows, parts, 128);
+    else
+      OP(m, "attention_picked_partition", B(q, a->keys, a->values, picks, partial),
+         P(start, rows, m->capacity, parts), 16, rows, parts, 32);
     OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
        rows * 16, 1, 32);
     return gated;

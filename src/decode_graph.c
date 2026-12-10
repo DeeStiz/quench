@@ -197,6 +197,9 @@ static const qd_signature signatures[] = {
     {"vocab_topk_sample", 10, BIT(6) | BIT(7) | BIT(8) | BIT(9), 0},
     {"vocab_argmax_rows_p1", 3, BIT(1) | BIT(2), 0},
     {"vocab_argmax_rows_p2", 3, BIT(2), 0},
+    // Step 5B decode micro-fusions.
+    {"causal_conv_qk", 6, BIT(3) | BIT(4) | BIT(5), 0},
+    {"attention_picked_gqa", 5, BIT(4), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

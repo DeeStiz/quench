@@ -311,3 +311,72 @@ kernel void delta_norm_gate(device const B *value, device const B *z,
     out[base + j] = B(float(norm) * (gate < 0 ? tail : 1.f - tail));
   }
 }
+
+// Fused causal_conv (+ optional checkpoints) + delta_qk for R <= 8 decode/verify
+// rows. One SIMD group owns one 128-channel head (4 adjacent channels per lane)
+// across all R rows: loads conv1d weights and prior window once, shifts the
+// 3-row window in registers, writes checkpoints/next as bfloat4, and L2-norms
+// Q/K heads (head < 32) in registers before writing conv. Bit-exact to
+// causal_conv[_checkpoints] + delta_qk. Grid: (64, 1, 1), width 32.
+kernel void causal_conv_qk(device const B *qkv, device const B *prior,
+                           device const B *w, device B *value, device B *next,
+                           device B *checkpoints, PARAM, GROUP, LANE) {
+  uint rows = p[0], capture = p[1], head = g.x;
+  uint d0 = head * 128 + lane * 4;
+  float4 w0 = float4(w[d0 * 4 + 0], w[(d0 + 1) * 4 + 0],
+                     w[(d0 + 2) * 4 + 0], w[(d0 + 3) * 4 + 0]);
+  float4 w1 = float4(w[d0 * 4 + 1], w[(d0 + 1) * 4 + 1],
+                     w[(d0 + 2) * 4 + 1], w[(d0 + 3) * 4 + 1]);
+  float4 w2 = float4(w[d0 * 4 + 2], w[(d0 + 1) * 4 + 2],
+                     w[(d0 + 2) * 4 + 2], w[(d0 + 3) * 4 + 2]);
+  float4 w3 = float4(w[d0 * 4 + 3], w[(d0 + 1) * 4 + 3],
+                     w[(d0 + 2) * 4 + 3], w[(d0 + 3) * 4 + 3]);
+  bfloat4 p0 = *(device const bfloat4 *)(prior + d0);
+  bfloat4 p1 = *(device const bfloat4 *)(prior + 8192 + d0);
+  bfloat4 p2 = *(device const bfloat4 *)(prior + 16384 + d0);
+  for (uint r = 0; r < rows; ++r) {
+    bfloat4 cur = *(device const bfloat4 *)(qkv + r * 8192 + d0);
+    float4 sum = fma(float4(p0), w0, 0.f);
+    sum = fma(float4(p1), w1, sum);
+    sum = fma(float4(p2), w2, sum);
+    sum = fma(float4(cur), w3, sum);
+    B v0 = B(sum.x), v1 = B(sum.y), v2 = B(sum.z), v3 = B(sum.w);
+    v0 = v0 * gate_probability(v0);
+    v1 = v1 * gate_probability(v1);
+    v2 = v2 * gate_probability(v2);
+    v3 = v3 * gate_probability(v3);
+    p0 = p1;
+    p1 = p2;
+    p2 = cur;
+    if (capture) {
+      *(device bfloat4 *)(checkpoints + (r * 3 + 0) * 8192 + d0) = p0;
+      *(device bfloat4 *)(checkpoints + (r * 3 + 1) * 8192 + d0) = p1;
+      *(device bfloat4 *)(checkpoints + (r * 3 + 2) * 8192 + d0) = p2;
+    }
+    if (head < 32) {
+      float s = 0;
+      float fv[4] = {float(v0), float(v1), float(v2), float(v3)};
+      for (uint j = 0; j < 4; ++j)
+        s = float(B(s + float(B(fv[j] * fv[j]))));
+      for (uint span = 16; span; span >>= 1)
+        s += simd_shuffle_xor(s, span);
+      B denominator = B(s) + B(1e-6f);
+      float inv = float(B(precise::rsqrt(float(denominator))));
+      B u0 = B(fv[0] * inv), u1 = B(fv[1] * inv),
+        u2 = B(fv[2] * inv), u3 = B(fv[3] * inv);
+      if (head < 16) {
+        float sc = float(B(0.0883883476483f));
+        v0 = B(float(u0) * sc);
+        v1 = B(float(u1) * sc);
+        v2 = B(float(u2) * sc);
+        v3 = B(float(u3) * sc);
+      } else {
+        v0 = u0; v1 = u1; v2 = u2; v3 = u3;
+      }
+    }
+    *(device bfloat4 *)(value + r * 8192 + d0) = bfloat4(v0, v1, v2, v3);
+  }
+  *(device bfloat4 *)(next + d0) = p0;
+  *(device bfloat4 *)(next + 8192 + d0) = p1;
+  *(device bfloat4 *)(next + 16384 + d0) = p2;
+}
