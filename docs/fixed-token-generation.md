@@ -1,20 +1,37 @@
-# Fixed-token Qwen4 generation on the M5 Max
+# Fixed-token generation
 
-`build/quench-generate` reads the installed TokenAI oQ4 checkpoint and generates token IDs from token IDs, with no Python in the process. C builds the command graph and runs the prefill, decode and MTP loops. The native library reads the required file-backed PLE rows concurrently. Metal executes the embedding, 40 transformer layers, output projection, and greedy selection. The same base path verifies the optional checkpoint MTP head.
+`build/quench-generate` accepts a local checkpoint and a nonempty list of token IDs. It prints one JSON result for a greedy request. It does no chat rendering or tokenization. For text and sampling use the [server](server.md).
 
-The Python runner the engine was ported from now lives in `tests/reference/` as a test oracle only: the parity tests compare the C graphs against it op for op, and `tests/reference/reference_generate.py` drives it, alone or mixed with the C loops, to produce reports for the checks below. It is not an engine, and nothing on the inference path imports it.
+## Choosing a decoding path
+
+The default output budget is eight IDs. The default chunk size is 2,048, capped at the prompt length. The CLI checks `prompt IDs + requested output IDs − 1 ≤ 65,664`. An adapter can impose a smaller limit.
+
+| Adapter | Behaviour and options |
+| --- | --- |
+| Qwen4 | With no overrides, plain below 32 **output** IDs, otherwise depth-2 batched MTP, 32,768 draft IDs and copies (gram 8, limit 7). Setting batch verification, a draft vocabulary or copies also selects this preset on shorter requests unless depth or DFlash2 is explicit. |
+| Qwen4 explicit modes | `--mtp 0` for plain, `--mtp 1` through `--mtp 3` for the head with extras opt-in. `--dflash DIR` selects [DFlash2](dflash-performance.md) with batched verification. It rejects positive MTP depth and a draft vocabulary. Add `--copy-drafts` explicitly for copies with DFlash2. |
+| Inkling-2-Loop | At 32 output IDs the automatic path enables copies and looks for `mtp.safetensors`. Explicit `--mtp 1` through `--mtp 7` requests DSpark and caps drafts at the trained width. `--mtp 0` alone disables the automatic preset. |
+| Nemotron-H | Plain greedy generation. No draft or reuse options. |
+| Qwen3.5 | Plain greedy generation with BF16 KV. `--loop-depth 1` through `3` overrides a loop sidecar’s depth. See [ACE-Music](ace-music.md) for required sidecar files. |
+
+`--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`. On Qwen4, unset `QUENCH_KV_CACHE` for BF16 comparisons. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
 
 ## Run
 
-Use the Python environment and model paths in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max). Build the native shaders and run the short prompt “ the capital of Japan” as follows.
+Build from the repository root. Run the short Qwen4 prompt “ the capital of Japan” only in an [approved GPU window](../AGENTS.md).
 
 ```sh
-make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
+make build/quench-generate build/stages.metallib
+MODEL="$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
 `MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 65,664 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
+
+## Qwen4 checks and measurements
+
+The rest of this guide covers the installed TokenAI oQ4 model on the M5 Max. `tests/reference/reference_generate.py` drives the Python test oracle. Its controls are separate from the native CLI. The measured expert-fusion runs below are historical. For subsequent results see [current status](current-status.md).
 
 The parity tests compare the C graphs with the reference, which uses the same fused kernels, so a fusion's correctness rests on `tests/hc_fusion_test.py` (each fused hyper-connection kernel against the chain it replaces, byte for byte), `tests/verify_rows_test.py` (the five- to eight-row verification kernels against the four-row ones), `tests/head_prime_test.py` (one-fold head priming against 8-row folds) and `make stage-test`. To time kernels: `tools/bench_kernels.py` (decode kernels in isolation) and `tools/profile_prefill.py MODEL IDS_FILE --count N --granularity precise` (the last prefill chunk of one engine request, by kernel).
 
@@ -50,11 +67,11 @@ The tolerance is `2^-10 + 2^-7 × abs(reference)`. In a separate replay, the one
 
 ## MTP verification
 
-`--mtp 3` asks the checkpoint head for up to three candidate IDs at a time. The default verifier scores each candidate with the same one-row native forward used by base greedy decode. A rejected candidate never enters the target history. The head rewinds its speculative positions and rebuilds accepted positions using the target’s verified residuals. The JSON reports proposed and accepted tokens, target calls and the verifier mode. `build/quench-generate` decodes requests for 32 or more IDs with depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. It decodes shorter requests plainly, because the draft head's setup costs more than it saves there. `--mtp 0` decodes plainly, and an explicit `--mtp N` uses the single-row verifier unless other options are given. The optional `--experimental-batch-verify` scores several target rows together. On the 16-token Coffee control, chunked verification changed the third generated ID from 15 to 18.
+`--mtp 3` asks the checkpoint head for up to three candidate IDs at a time. With that explicit depth, the default verifier scores each candidate with the same one-row native forward used by base greedy decode. A rejected candidate never enters the target history. The head rewinds its speculative positions and rebuilds accepted positions using the target’s verified residuals. The JSON reports proposed and accepted tokens, target calls and the verifier mode. See [decoding options](#choosing-a-decoding-path). On the 16-token Coffee control, chunked verification changed the third generated ID from 15 to 18.
 
 On three captured head calls at the start of the Japan request, embedding fusion, final mixed and residual outputs, and all 248,320 vocabulary logits per call matched pinned oMLX bit for bit. The head predicted IDs 11, 25358 and 369. A separate width sweep covered one through eight token rows and all four hidden streams. Widths five through eight each had two fused BF16 values within the frozen tolerance. Widths one through four were bit-exact.
 
-During prompt priming and confirmed-token folding, the head computes only the keys, values, index and position history needed for subsequent predictions. On a three-row fold, six alternating warm pairs took 2.61 ms median for cache-only execution and 9.08 ms for the full head at offset zero. At offset 2,049 the medians were 2.45 ms and 5.84 ms. Every saved cache field, including the sparse index bank at the later offset, matched bit for bit. The next greedy ID and four-stream residual also matched. Use `--full-mtp-history` for this control.
+During prompt priming and confirmed-token folding, the head computes only the keys, values, index and position history needed for subsequent predictions. On a three-row fold, six alternating warm pairs took 2.61 ms median for cache-only execution and 9.08 ms for the full head at offset zero. At offset 2,049 the medians were 2.45 ms and 5.84 ms. Every saved cache field, including the sparse index bank at the later offset, matched bit for bit. The next greedy ID and four-stream residual also matched. These timings describe the original full-history control.
 
 ## Loading the original shards
 
@@ -69,7 +86,7 @@ On the final expert-fusion build, the same bindings used for generation reached 
 
 ## Checking a completion
 
-Run hardware comparisons in the [isolated benchmark window](step2-handoff.md#reproduce-on-dereks-m5-max). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
+Run hardware comparisons in an [approved isolated benchmark window](../AGENTS.md). For `PY` and fixture paths see the [historical setup](step2-handoff.md#reproduce-on-dereks-m5-max). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
 
 ```sh
 gh release download v0.8.6rc1 -R jundot/omlx -p 'oMLX-0.8.6rc1-macos26-27.dmg' -D "$TMPDIR"
@@ -137,12 +154,6 @@ The decoder selects eight routed experts for each token and also evaluates the s
 
 Across five fresh native A/B pairs on each prompt, median throughput increased from 53.35 to 62.54 tokens/s for Japan and from 54.41 to 63.80 for Coffee. Median paired gains were 17.4% and 17.6%, with wins in five and four pairs respectively. All 20 arms emitted the 32 pinned greedy IDs. GPU time for the 31 decode transitions fell from 361 to 300 ms on Japan and from 362 to 301 ms on Coffee.
 
-Use `--unfused-experts` with the same fixed-token request to reproduce the control. Run `"$PY" tests/moe_one_test.py "$MODEL"` after building to compare both paths with real checkpoint weights and explicitly selected first and last experts.
+Run `tests/moe_one_test.py` for the expert comparison and `tests/native_decode_test.py` for the graph and loop comparison. The [native engine report](native-engine.md) describes the original controls. See [batched verification](experimental-verifier.md) for the measured numerical differences.
 
-Without `--mtp`, decode steps up to position 65,536 run in the native C loop. With `--mtp 1` to `3`, with single-row or `--experimental-batch-verify` verification, the whole MTP loop runs in C when the request stays within position 65,536. `--python-decode` keeps either in the Python runner. When the C loop decodes and the prompt has at most 65,536 IDs, the C loop also prefills it, folding the prompt into the draft head with MTP; `--python-prefill` keeps prefill in Python. Run `"$PY" tests/native_decode_test.py "$MODEL" IDS_FILE` to check the C graph and loop against the Python runner; see [native engine](native-engine.md).
-
-The opt-in batched MTP verifier can restore accepted recurrent prefixes without replaying them. Matched measurements, coverage and the remaining token-parity limitation are in [experimental batched verification](experimental-verifier.md). The single-row verifier remains the default when `--mtp N` is given explicitly.
-
-The next host-side target is encoding the remaining per-token Metal operations. A separate requesting-thread profile of 27 warmed Japan trunk calls counted 357 operation encodes and 460 checkpoint byte-range lookups per call. Command encoding was the largest named function by exclusive thread CPU time. Cache more immutable argument tables and their synchronization plans, then repeat the matched comparison. The fused control also measured about 9.7 ms of GPU work per post-first token. Reaching oMLX's roughly 9 ms total on Japan will require further GPU savings as well.
-
-The ordinary 65,536-token oMLX tool request measured a median 12.961 s to the first correct tool fragment at the 2,048-token chunk limit. Full-request native prefill at 64K remains a separate benchmark from short native generation and long-context layer replay. [64K workload and timing](prefill-request-timing.md)
+The ordinary 65,536-token oMLX tool request measured a median 12.961 s to the first correct tool fragment at the 2,048-token chunk limit. The later [native tool runs](dflash-performance.md) used NVFP4 KV. Comparing these numbers directly would mix cache precisions. [64K workload and timing](prefill-request-timing.md)

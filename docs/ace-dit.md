@@ -1,10 +1,6 @@
 # ACE-Music DiT in Quench
 
-Status: on `feat/ace-music`. Synthetic-weight parity only; nothing here has run on the real
-checkpoint payloads. The DiT opens on a shared stage session (`ace_dit_open_in_session`) and is
-hosted by `build/quench-music` ([ace-music.md](ace-music.md)) next to the language model and the
-decoder. Design context: [ace-music.md](ace-music.md), flow solver:
-[ace-flow.md](ace-flow.md).
+[PR #118](https://github.com/DeeStiz/quench/pull/118) includes the DiT and `ace_dit_open_in_session` for [quench-music](ace-music.md). The synthetic first and guided windows passed the original gate. Continuation missed it. The revised gates and streaming correction have [outstanding checks](#validation). The shared-session path and real payloads are unverified. See the [flow solver](ace-flow.md) for scheduling and noise.
 
 Oracle: upstream `acemusic/backend/mlx/dit.py` at 7a47038 (`Tower`, `_gdn`,
 `_attention_with_query`, `_apply_refiner`, `AceMusicFlashDiT._forward` / `generate`), cross-read
@@ -224,9 +220,7 @@ when the GPU guard found no live server; see the status below.) No block, kind o
 refiner layer is worse than MLX BF16's by more than 2%, the accumulated residual is never more
 than 1.5% above MLX BF16's at any layer (mostly below it), and Quench's input sequence is closer
 to float32 than MLX's.
-That is rounding, not a bug: the two BF16 implementations have the same per-block error and
-diverge chaotically through 24 layers and 16 solver steps, which moves the end-to-end
-comparison by several percent either way (as the other cases show).
+These measurements are consistent with BF16 rounding accumulating across 24 layers and 16 solver steps. The incomplete trace leaves the final step unverified.
 
 Decision: the per-block comparison is the gate that separates rounding from a bug, and it is
 tight (`ace_dit_layers_test.py` fails above 1.1x MLX BF16's update error for any block). The
@@ -238,12 +232,14 @@ over cases) is unchanged in kind; its per-case numbers also swing both ways (pro
 
 The streaming failure ("rows 0-239 equal the single first window: False") was a test bug: the
 stream request took the continuation case's caption and lyric IDs, which the oracle draws per
-case, so its first window had a different condition from the single first window. The test now
+case, so its first window had a different condition from the single first window. The revised test, still awaiting a rerun,
 renders one song (the continuation's codes with the first case's caption and lyrics) and also
 requires the whole streamed song to equal a hand-built second window (single-window mode with
 the first window's 256 frames as reference, redo 16) bit for bit.
 
 ## Validation
+
+The guided float32 trace also needs a rerun. Observe the [synthetic GPU guard requirements](ace-music.md#validation-levels).
 
 See `tests/ace_dit_reference.py`, `tests/ace_dit_parity_test.py` and
 `tests/ace_dit_layers_test.py` (`make ace-dit-gpu-test` runs all three). Recorded results:

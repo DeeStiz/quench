@@ -2,15 +2,17 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
-The December 7 pinned run includes cold and warm 64K timings, activation fixtures, representative stage timings, and a measured native router comparison. All 20 native stage cases now pass the frozen numerical checks. The read-only GPU-ready loader has since qualified in all five pairs. [Matched loading measurements](speed-experiments.md#full-backbone-read-only-mapping) [Current results and speed history](step2-parity.md) [Pinned reference and gate results](kernel-gate-run.md)
+**December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. A matched comparison is still needed.
 
-Native output is judged for accuracy against pinned oMLX with `tools/check_accuracy.py`: logits (KL, largest difference, greedy picks) and one-row layer errors must stay within oMLX's own variation across chunk sizes, and greedy disagreements must be near-ties. Bit-for-bit parity is required only between the C engine and the Python test reference in `tests/reference/`. Separate runs measure end-to-end speed with boundary collection disabled. The 65,536-token tool-call measurements use pinned oMLX. [Fixed-token numerical and performance checks](fixed-token-generation.md) · [Ordinary 64K request](prefill-request-timing.md)
+The December 7 [stage gate](kernel-gate-run.md) and [loading tests](speed-experiments.md#full-backbone-read-only-mapping) are historical. See [current status](current-status.md) for whole-request evidence. For GPU measurements follow the [working guide](../AGENTS.md).
+
+Native output is judged for accuracy against pinned oMLX with `tools/check_accuracy.py`: logits (KL, largest difference, greedy picks) and one-row layer errors must stay within oMLX's own variation across chunk sizes, and greedy disagreements must be near-ties. Bit-for-bit parity is required only between the C engine and the Python test reference in `tests/reference/`. Separate runs measure end-to-end speed with boundary collection disabled. Use the same pinned prompt IDs for native and oMLX tool runs. [Fixed-token numerical and performance checks](fixed-token-generation.md) · [Ordinary 64K request](prefill-request-timing.md)
 
 ## Existing oMLX measurements
 
 The historical December 6, 2026 matched comparison below used an 18-core CPU, 40-core GPU M5 Max MacBook Pro, macOS 27.2.1, and a local oMLX build at `b7a08502be611891f2bfc18639f2b796825fcbb3`. The figures are medians for the Python 3.15.2 JIT-off arm, with two runs. The model was loaded, MTP and SSD embedding offload were enabled, prefill used 16-bit activations, packed KV was disabled, and the server had one request slot and a 28 GiB memory guard. “Cold” here means a prefix-cache miss with the model already resident. Model loading is a separate measurement.
 
-> **Baseline currency note:** Upstream `jundot/omlx` (`v0.8.6rc1`, Dec 7, 2026) has already moved past `b7a08502` with M5 NAX 6-bit MoE prefill, NAX QSA block scoring, inverse-norm hyper-connection prefill, host-side PLE hashing, coalesced `pread` + `mincore()` eviction recovery, fused QSA/GDN/sampler kernels, and DFlash2 block drafting (+30–44% decode over 0.8.5 MTP); **Splash 1.7.8** (`incoai/splash`) also serves Qwen4-35B-A3B natively in C++/Metal with SSD-streamed PLE, two-form SSD QSA KV spill (74 tok/s at 489K on M5 Max), reply-state folding for multi-turn agent loops, bit-identical HC dispatch fusions, and DFlash2 (`next_layer_mix`). The table below is the December 6 comparison. The December 7 oQ4 gate uses pinned `v0.8.6rc1` at `9f86abb`. A change to the reference version needs a new matched baseline. [Pinned run](kernel-gate-run.md)
+The December 7 comparison uses oMLX `v0.8.6rc1` at `9f86abb`. A changed reference needs a new matched baseline. Keep these December 6 measurements separate.
 
 | Workload | First visible token or tool delta | Decode throughput | Peak process footprint |
 | --- | ---: | ---: | ---: |
@@ -21,7 +23,7 @@ The historical December 6, 2026 matched comparison below used an 18-core CPU, 40
 | 64K tool retrieval, warm prefix | 0.980 s | — | 25.013 GiB |
 | 768-token guide, warm 64K context, one request | 0.334 s | **146.75 tokens/s** | 26.208 GiB |
 
-The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would reduce that older median by about 10.5% (re-derive the exact delta after Step 0 re-baselining on `v0.8.6rc1`+). Cold and warm tool requests returned the expected call in all seven runs across the three comparison arms, and measured runs produced zero host swapouts. The [Q6 sizing table](qwen4.md) uses a separate two-slot study with affine 8-bit KV. Those footprints estimate the effect of larger weights under that study’s settings.
+The two cold 64K runs took 13.163 and 13.663 seconds. The 12.0-second goal would reduce that older median by about 10.5%. Cold and warm tool requests returned the expected call in all seven runs across the three comparison arms, and measured runs produced zero host swapouts. The [Q6 sizing table](qwen4.md) uses a separate two-slot study with affine 8-bit KV. Those footprints estimate the effect of larger weights under that study’s settings.
 
 ### Capture reference inputs
 
@@ -33,18 +35,12 @@ HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.quench/models/Qwen4-
 
 The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the oMLX revision used for the timing run. Tokenization is offline and needs no model server. The December 7 run used this manifest for four short activation fixtures and captured stage boundaries on a separate 64K serving request. Speculative draft replay remains pending. [Capture and replay](kernel-gate-run.md#reproduce-the-run)
 
-### Baselines still to measure
+### Remaining measurements
 
-> Written before the native engine existed. The 64K oMLX request timeline ([prefill-request-timing](prefill-request-timing.md)) and a native decode profile ([decode-profile](decode-profile.md)) have since been measured; the full native 64K request, DFlash2, multi-turn reuse and post-idle residency remain open. [Current status](current-status.md)
-
-The December 7 oQ4 reference captured the 64K request, cold and warm server timings, all prompt IDs, actual prefill chunk widths, and stage boundaries at four offsets. All 20 native stage cases have now passed against those boundaries. The items below remain open. [Reference capture](kernel-gate-run.md#activation-and-stage-evidence) · [Current testing handoff](step2-handoff.md)
-
-- **64K critical path.** Measure non-overlapping stage time during a normal pinned serving request, including tokenization, SSD-backed PLE reads, GPU submission gaps, and the first streamed tool delta. The captured schedule contains 31 chunks of 2,048 tokens followed by 2,043, 4, and 1. The synchronized stage timers perturb that schedule. A qualifying projection needs five paired trials. The oQ6 comparison is a later capacity test.
-
-- **Decode profile (base, built-in MTP, and DFlash2) and multi-turn reuse.** Measure the GPU-active share and time by stage during the short writing and 768-token guide workloads with speculation off, built-in MTP on, and DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`) on. Also capture a multi-turn agent tool-loop trace (recording follow-up TTFT and re-prefilled token counts to measure reply-state folding). At high decode rates an accepted token takes ~3 to 7 ms, so fixed dispatch, sampling, rollback, and PLE lookup latency matter heavily.
-- **Model load and post-idle residency.** In Step 0 also time the oQ4 resident-weight loading interval defined in the [kernel gate](#kernel-gate) for the alternative decision criterion. Measure process start to ready and process start to first token with warm and evicted file caches. Measure first-token latency after more than five idle minutes under the available residency policies. Record the cache preparation, counter scope, and peak process footprint.
-- **Host sensitivity and fastest arm.** Report first-token and throughput medians for the fastest current oMLX configuration (including interactive QoS) rather than only the older Python 3.15.2 JIT-off arm.
-- **Thermal-controlled repeats.** The two December 6 cold 64K runs span 0.5 seconds, about 3.7% of the median. On a MacBook Pro, run enough repeats under controlled thermals (AC power, consistent warmup/cooldown, `pmset -g therm` / power logging, alternating engines) that run-to-run variance is small beside the target delta.
+- **Matched 64K tool latency.** Use the [fixture and serialization flag](dflash-performance.md#65536-token-tool-request). Compare the same KV precision, prefix state and output budget. Measure from the client through the first correct tool fragment. Report setup, first ID, peak memory and warm reuse separately. Profile routed experts and sparse attention by chunk in separate diagnostic runs.
+- **Drafting and reuse.** The [fixed-token baseline](baseline.md), [live session](current-status.md#earlier-qwen4-measurements) and [DFlash2 results](dflash-performance.md) cover different workloads. A direct comparison needs the same prompts, chunk boundaries, cache precision and sampling settings for plain, MTP and DFlash2. Record complete greedy outputs, accepted drafts, verification time and the prompt IDs reused on follow-ups.
+- **Load and idle time.** Separate process start to ready, process start to first token, and first-token latency after more than five idle minutes. Record warm or evicted file caches, residency policy, keep-warm interval and counter scope.
+- **Host variation.** Alternate fresh processes on AC power under consistent warmup and cooldown. Record thermals, compression and swap deltas. Rebaseline the fastest comparison configuration before a new speed claim.
 
 ### Comparing the December 7 MTP heads
 
@@ -62,7 +58,7 @@ Earlier trials at oMLX revision `882afa12` and later `v0.8.6rc1` and Splash `1.7
 
 ## Kernel gate
 
-Current oMLX (`v0.8.6rc1`+) runs on MLX’s Metal backend—using M5’s GPU Neural Accelerators across 4-bit and 6-bit MoE prefill, QSA block scoring, and hyper-connection prefill—plus custom Metal kernels for Gated DeltaNet, sparse attention, and fused decode/verify. The native runner must therefore target **Metal 4 / Metal Performance Primitives (`mpp::tensor_ops`)** directly on the M5 Max for the gate (compiled into a capability-gated metallib); an early-Apple-Silicon `simdgroup_matrix` kernel would not be competitive against MLX’s M5 path.
+The December 7 reference (`v0.8.6rc1`) runs on MLX’s Metal backend—using M5’s GPU Neural Accelerators across 4-bit and 6-bit MoE prefill, QSA block scoring, and hyper-connection prefill—plus custom Metal kernels for Gated DeltaNet, sparse attention, and fused decode/verify. The native runner must therefore target **Metal 4 / Metal Performance Primitives (`mpp::tensor_ops`)** directly on the M5 Max for the gate (compiled into a capability-gated metallib); an early-Apple-Silicon `simdgroup_matrix` kernel would not be competitive against MLX’s M5 path.
 
 The December 7 pinned cold median was 32.204 s across five trials, a 20.204 s gap to the target. A separate thermally recorded trial took 13.877 s cold, a 1.877 s gap. That spread makes a contemporaneous paired reference essential. The existing stage captures support the numerical check below. The GPU-ready loader route has since qualified in all five pairs; the projected-time route was not pursued further. [Pinned timings and conditions](kernel-gate-run.md#pinned-server-timings)
 

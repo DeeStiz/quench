@@ -1,5 +1,7 @@
 # DFlash2 on Qwen4 oQ4, December 11, 2026
 
+This report covers [PR #117](https://github.com/DeeStiz/quench/pull/117). For binary defaults and the local service configuration see [the server guide](server.md#local-service).
+
 ## What changed
 
 - The draft attention cache holds the 2,048 most recent positions. RoPE still uses absolute positions. At capacity 65,536, five layers × K and V × two heads × 128 BF16 values now reserve **10 MiB** instead of **320 MiB**. Below 2,048 positions the fixed ring can cost more. This is allocation arithmetic. Each rolling-state snapshot, including parked save points, now includes a 10 MiB ring image.
@@ -10,7 +12,9 @@
 
 ## How to reproduce
 
-Use the 48 GiB M5 Max on AC and one engine at a time. The native baseline is `c0955ac08e1c9a443010b1eaca6e2ea3ef95cdc3`. Use the installed `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` and `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoints. The SHA-256 of the seven lowercase oQ4 shard SHA-256 digests in filename order, each followed by LF, is `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44`. The draft weights have SHA-256 `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`.
+Use the 48 GiB M5 Max on AC and one engine at a time. The candidate code is `b0f7812`. The native baseline is `c0955ac08e1c9a443010b1eaca6e2ea3ef95cdc3`. Use the installed `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` and `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoints. The SHA-256 of the seven lowercase oQ4 shard SHA-256 digests in filename order, each followed by LF, is `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44`. The draft weights have SHA-256 `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`.
+
+Set `MODEL` and `DFLASH` to the two checkpoint directories, `PY` to the test interpreter, `REQ` to the pinned request file and `OUT` to the timing output path. Use the [approved isolation procedure](../AGENTS.md) for the GPU and benchmark commands.
 
 ```sh
 make portable-test

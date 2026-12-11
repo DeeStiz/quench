@@ -1,5 +1,7 @@
 # Native engine
 
+This report traces the Qwen4 port and its measurements. The public [engine API](../src/engine.h) now dispatches through [`src/adapter.c`](../src/adapter.c). See [runtime compatibility](runtime.md#running-a-model) for other adapters, [stage sessions](ace-music.md#one-process-one-stage-device) for component sharing and [current status](current-status.md) for subsequent changes.
+
 The inference path has moved from the Python runner into C, Objective-C (only to bridge Apple frameworks) and Metal. Python remains for tests and tooling, such as parity checks and benchmark drivers. The Python runner itself is now the test oracle in `tests/reference/`. Throughout this page, "the Python runner" means that reference. The work went in four steps, each verified against it before it replaced anything:
 
 1. **Decode graph builder (done).** Build the one-row decode token graph in C.
@@ -107,6 +109,10 @@ Prewarming also compiles the pipeline of every kernel in the signature table and
 The residency wait moves into setup, which a server pays once per model load. All 22 runs emitted the expected IDs, with nominal thermal state and no swap-outs. The memory-pressure guard rejected both arms of the first coding MTP pair, so that pair is excluded.
 
 ### Batched verification
+
+The optimized path changed in [PR #115](https://github.com/DeeStiz/quench/pull/115). With batched verification and the default attention plan, the engine keeps an untouched DeltaNet anchor bank and compact post-convolution and gate buffers. It replays accepted rows at the next block and flushes outstanding work on exit. The original per-row checkpoint scheme described below remains relevant to reference comparisons. The [change report](https://github.com/DeeStiz/quench/commit/68814f990aeea838be6ec2ac8f7f1ef3593cbaa1) measured 7.5 MiB of intermediate buffers in place of 516 MiB of snapshots.
+
+#### Original MTP implementation
 
 With `--experimental-batch-verify`, step 2 of each block becomes one submission. `qd_build_verify_rows` builds the trunk graph for the pending token and all guesses (2 to 8 rows: up to four with head drafts, up to eight with [copied drafts](copy-drafts.md); about 1,050–1,075 ops since the [hyper-connection fusions](baseline.md#decode-kernels), 1,292–1,315 before). It follows `NativeTarget.verify`: per-row affine kernels (`affine_vector_three_q{4,8}_r2`, `affine_vector_four_q{4,8}_r2` and `affine_vector_n_{5..8}_q{4,8}_r2`, which compute two output rows per SIMD group with the bit width fixed at compile time, or `affine_vector` over two rows), one-threadgroup hyper-connection kernels for 2–8 rows (`hc_window_down8_low_r{2..8}`, `hc_window_up8_mix_r{2..8}`), fused experts for every row, the checkpointing convolution and scan kernels that keep each row's recurrent state, a copy of each row's PLE convolution input, and one argmax per row into `vocab.row_token.<r>`. Before a block with guesses the loop copies the PLE convolution window (147 KB) to the host. On a rejected guess, `qd_build_restore` (62 ops) keeps the accepted prefix: it restores that window, replays the kept rows into it, and selects the kept row's recurrent state and residual. The bank flips once per block, and the PLE history is recomputed from the kept tokens. The stats report `experimental_batch` and one target call per block, as in Python.
 
@@ -227,13 +233,15 @@ Between chunk sizes, the IDs agree on the 2,052-ID prompt. On the other two prom
 
 ## Past 1,024 keys
 
+This section records the original masked attention path and scratch allocation experiments. Current Qwen4 uses selected keys past 2,051 and power-of-two scratch pools. `--masked-attention` restores the reference attention path for comparisons. See [later measurements](current-status.md#experiments-and-findings).
+
 From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` uses there before sparse selection: `attention_masked_partition` over 64 partitions at exactly 1,024 keys and 128 after, then `attention_masked_gate`. Prefill chunks of 5 to 8 rows keep `attention_short_split`. From 2,052 keys (more than 512 index blocks) attention is sparse, as in `Stage.attention`:
 
 - The index projection reads all 640 columns of `indexer.index_qk_proj` (the dense graphs read the `[512:640]` index keys only), and `attention_append` takes the index keys at stride 640. The draft head's fold still reads only the index keys.
 - `normalize_rope` with `indexer.q_layernorm` makes four 128-wide index queries per row, `index_scores_reduced_32x128` scores them against the normalized block bank, and `select_blocks` picks up to 512 blocks per row.
 - For 1 to 4 rows on a GPU whose architecture name ends in "s" (Max class, as MLX's `device_info` reports), `attention_mask_blocks` turns the picks into a mask for `attention_masked_partition` and `attention_masked_gate`, with 128 partitions up to 8,192 keys, 256 to 32,768, 512 to 65,536. Otherwise `attention_partial` over 8 splits and the flat `attention_gate` attend over the picks. One row took the 8-split path until the [sparse decode change](baseline.md#sparse-attention-decode).
 
-The bank width, the mask width and their buffers grow every 128 keys, so each step to a new width is a new variant. `QD_POSITION_LIMIT` is 65,536, the Python runner's attention cache limit.
+The bank width, the mask width and their buffers grow every 128 keys, so each step to a new width is a new variant. The Python reference stops at 65,536. The native `QD_POSITION_LIMIT` is 65,664.
 
 Prewarm covers the shapes below 2,052 keys only. Past that, a request encodes each new width of each graph kind on first use, once per 128 keys, and a verification whose variant is new waits for its drafts instead of overlapping them.
 
@@ -250,7 +258,7 @@ On December 8, 2026 the sparse graphs matched the Python runner op for op and bi
 - the engine reset test with 12 variants
 - batched MTP with the Python binding path (`QUENCH_PYTHON_BIND=1`)
 
-The short-prompt suites and `make forward-test` passed unchanged. Parity is verified to 32,771 keys. The 1,024-partition plan beyond 65,536 is out of range, and the `attention_partial` plan for 2 to 4 rows on non-Max GPUs cannot run on this machine.
+The short-prompt suites and `make forward-test` passed unchanged. Parity is verified to 32,771 keys. The 1,024-partition plan beyond 65,536 was outside that test, and the `attention_partial` plan for 2 to 4 rows on non-Max GPUs cannot run on this machine.
 
 Single requests with `--omlx-prefill-schedule --chunk 8` and 64 tokens, at thermal state fair. These ran before large chunks; [2,048-row chunks](#in-the-engine) cut the first-ID times below to about a second:
 
@@ -298,14 +306,11 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 ## Entry point
 
-`build/quench-generate` serves one greedy request from token IDs with no Python in the process. `src/engine.c` reads the layer kinds and PLE configuration from `config.json` and binds the backbone (and, with `--mtp`, the MTP head) with `qd_weights_bind`. It makes the aligned shared down copies, creates a model that owns its state, and reads the PLE n-gram tables as `NGramRows` does: hash constants from the checkpoint, then three file pieces per table partition, with the shard files held open for the decoder's row reads. After prewarming, `qd_engine_generate` splits the prompt as `prompt_chunks` does, prefills in C, and decodes the rest with `qd_decoder_run` or `qd_decoder_speculate`. The capacity is the prompt plus the output minus one, as in `reference_generate.py`; requests past position 65,536 are refused rather than handed to Python. An engine serves any number of requests within its capacity. Before each request after the first, `qd_model_reset_state` zeroes every buffer the model created, and the draft head's cache offset returns to zero. The saved graph variants are kept, and a failed request ends the engine. The binary serves one request; `tests/native_engine_reset_test.py` drives the library.
+[`build/quench-generate`](fixed-token-generation.md) opens one engine for a greedy request. The native capacity is prompt length plus requested output length minus one, up to 65,664 positions. The server normally reserves 65,536 positions. It can use 65,664 for a 65,536-ID prompt and 128 output positions.
 
-```sh
-make build/quench-generate build/stages.metallib PYTHON="$PY" METALC="$METALC"
-build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
-```
+For Qwen4, `src/engine.c` reads layer kinds and PLE configuration from `config.json`, binds the backbone and any enabled MTP head, makes aligned shared-down copies, and owns the model state. The PLE description includes the hash constants and three file pieces per table partition. The shard files stay open for row reads. After prewarming, the engine chunks the prompt and runs plain or speculative decoding. [DFlash2](dflash-performance.md) uses an external checkpoint and a rolling draft cache.
 
-The flags and JSON fields follow `reference_generate.py` where the C paths cover them: `--chunk`, `--omlx-prefill-schedule`, `--mtp`, `--experimental-batch-verify`, `--experimental-draft-vocab`, `--no-prewarm` and `--no-overlap`. `--copy-drafts` and `--copy-limit` have no Python counterpart ([copy drafts](copy-drafts.md)); its counts appear in the `mtp` object only when it is on. The binary reports the peak footprint from `proc_pid_rusage` and the thermal state. It does not decode text. Its only memory guard is the scratch limit (`--scratch-limit-gib`, see [large chunks](#in-the-engine)), so a benchmark driver checks pressure and swap-outs around it.
+`qd_engine_generate` resets state between requests while retaining graph variants. `qd_engine_stream` supports callbacks, sampling and optional [prefix reuse and parking](server.md#qwen4-behaviour-and-limits). The scratch limit bounds graph scratch only. Monitor total memory pressure and swap separately.
 
 The PLE description matched Python's field by field: the same constants, 128 partitions in four shard files, and file pieces matched by file identity and offset. `tests/native_entry_test.py` runs the binary and `reference_generate.py` as fresh processes with the same flags. Its seven configurations cover plain decoding, depth 1 to 3, both verifiers, chunks of 3, 4, 5 and 8 with and without the oMLX schedule, `--no-prewarm --no-overlap`, and the 1,015-ID prompt. On December 8, 2026 all gave identical IDs and MTP stats, and the first reproduced the coding prompt's expected IDs. On the 1,015-ID prompt at most 84 of the 256 graph variants were used (depth 3, batched, 8-row chunks), and the peak footprint was 0.99 GiB, against 0.69 GiB without MTP.
 
@@ -322,9 +327,11 @@ Process wall time runs from spawn to exit; Python's includes the interpreter, im
 
 ### Several requests per engine
 
-`tests/native_engine_reset_test.py` opens one engine per configuration and serves the coding, reasoning and 32-ID test prompts, a request past position 65,536 (refused, leaving the engine usable), and the coding prompt again. It then runs `build/quench-generate` in a fresh process for each request. On December 8, 2026, all 12 requests over three configurations (depth 2 with batched verification and the 32,768-ID draft vocabulary, plain decoding, depth 3 single-row) gave the same IDs and MTP stats as their fresh processes. Resets took 0.6–16.4 ms; the largest was for the first reset with batched verification, which also zeroes the 258 MB of verification snapshots. With the engine warm, the repeated coding request reached its first ID in 0.153 s at depth 2 and 0.201 s without MTP, against 0.179 s and 0.233 s for the engine's first request. Prompts with new chunk shapes still encode their graph variants on first use.
+`tests/native_engine_reset_test.py` opens one engine per configuration and serves the coding, reasoning and 32-ID test prompts, an over-capacity request (refused, leaving the engine usable), and the coding prompt again. It then runs `build/quench-generate` in a fresh process for each request. On December 8, 2026, all 12 requests over three configurations (depth 2 with batched verification and the 32,768-ID draft vocabulary, plain decoding, depth 3 single-row) gave the same IDs and MTP stats as their fresh processes. Resets took 0.6–16.4 ms; the largest was for the first reset with batched verification, which also zeroes the 258 MB of verification snapshots. With the engine warm, the repeated coding request reached its first ID in 0.153 s at depth 2 and 0.201 s without MTP, against 0.179 s and 0.233 s for the engine's first request. Prompts with new chunk shapes still encode their graph variants on first use.
 
 ## Checks
+
+The GPU commands below require an [approved isolated window](../AGENTS.md).
 
 `tests/native_graph_test.py` compares the C kernel signature table with the Metal sources and the C barrier planner with the Python planner (part of `make forward-test`). Pass a graph captured with `tools/capture_decode_graph.py` to replay its decode submissions too.
 
@@ -379,7 +386,6 @@ The execution check reads back the IDs, logits and final persistent state, not e
 ## Open items
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
-- Positions past 65,536 (the Python reference refuses them too) and sampling are not implemented anywhere yet; tokenization and text output live in the [chat server](server.md).
 - In the Python reference, after a batched block that rolled back, `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
 - Each MTP block still makes two submissions: drafts, then verification. With batched verification the verify graph is encoded during the drafts, but its PLE rows depend on the guesses, so the verification still waits for a host round trip after them.
 - Decoding after 512- and 2,048-row chunks measured slower on the two longer prompts ([In the engine](#in-the-engine)); not yet explained.

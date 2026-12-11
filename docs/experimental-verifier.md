@@ -1,6 +1,6 @@
 # Experimental batched verification
 
-`--experimental-batch-verify` remains opt-in. At depths 1–3 it runs in the native C loop for every position up to 65,536; see [native engine](native-engine.md#batched-verification). At draft depths 1–3, verification retains each row's DeltaNet convolution and recurrent state, then restores the accepted prefix on rejection. PLE history and the live attention-cache length are restored to the same prefix. Depths above 3 are no longer supported. The canonical verifier still checks one token at a time.
+The [Qwen4 automatic preset](fixed-token-generation.md#choosing-a-decoding-path) uses batched verification. With explicit `--mtp N`, add `--experimental-batch-verify` to select it. See the [native engine](native-engine.md#batched-verification) for the original measurements. The original verifier saved each row’s recurrent state. The [optimized Qwen4 path](native-engine.md#batched-verification) now defers DeltaNet replay. Both paths restore the accepted prefix, including convolution, PLE history and attention length.
 
 On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint and pinned oMLX `9f86abb`, five alternating 64-token pairs at depth 2 gave these median decode rates (tokens/s):
 
@@ -9,7 +9,7 @@ On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint and pin
 | Japan | 84.93 | 101.49 | 108.06 | 128.13 |
 | Coffee | 85.21 | 95.23 | 109.31 | 103.85 |
 
-All four configurations returned the same greedy IDs in those pairs. These are short fixed-token requests, not server throughput. The MTP path was faster than ordinary Quench on these samples, but did not beat the fastest oMLX configuration or the project's full performance gate. Later combined results include a 64-output coding win; see [current status](current-status.md#matched-decode-results).
+All four configurations returned the same greedy IDs in those pairs. These are short fixed-token requests, not server throughput. The MTP path was faster than ordinary Quench on these samples, but did not beat the fastest oMLX configuration or the project's full performance gate. Later combined results include a 64-output coding win; see [the combined shortlist results](draft-vocabulary.md).
 
 On a separate 2,050-token repeated prompt, one depth-3 comparison across the first sparse-attention boundary returned identical IDs in ordinary and experimental Quench (62.03 versus 76.42 tokens/s). This is one sample, not a comparison with oMLX.
 

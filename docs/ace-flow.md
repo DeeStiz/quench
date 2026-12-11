@@ -1,12 +1,10 @@
 # ACE Flash CPU components
 
-These modules are not yet wired into an inference CLI or server route. They can
-be built and exercised without GPU work, mapped weights, or a running server.
+[quench-music](ace-music.md) uses the CPU contract, condition and timeline modules. Both the standalone DiT and the integrated pipeline link the flow solver. The checks below require no GPU inference.
 
 ```sh
-export PYTHON_JIT=0
 export ACE_REF="$HOME/Worktrees/ace-music-ref"  # upstream commit 7a470387
-make -j5 ace-test ACE_PYTHON="$HOME/.local/share/omlx-python315/0.8.5/bin/python"
+make ace-test
 make ace-manifest ACE_MODEL="$HOME/models/ACE-Music-V1-Flash"
 ```
 
@@ -67,11 +65,7 @@ aligns the initial noise only, not the rest of an end-to-end model trajectory.
 Unicode trimming and 4096-code-point clipping), full contiguous music-token
 validation, token stops/ABC text boundary, stage output masks, draft caps, and
 duration budgets. Its automatic budget takes an already parsed finite number in
-checkpoint duration units. **Deferred:** parsing or replacing a CoT YAML
-`duration` field. Correct replacement needs YAML node spans (quoted keys,
-inline mappings, block scalars, aliases and duplicate detection), not line
-substitution. A future pipeline must parse/rewrite the plan before handing it
-to the music stage; this layer does not silently rewrite it.
+checkpoint duration units. The pipeline uses `src/ace_condition.c` to parse the supported plan YAML subset and rewrite duration before the music stage. It rejects unsupported syntax. See the [CLI restrictions](ace-music.md#buildquench-music).
 
 `ace_timeline.h` schedules the fixed 768-frame first window and subsequent
 256-frame overlap / 512 new frames. It also supports upstream's low-latency
@@ -79,8 +73,7 @@ to the music stage; this layer does not silently rewrite it.
 if EOS lands exactly on an already accepted window, the caller flushes its
 pending PCM rather than rendering it again. The stable boundary is a PCM
 ceiling (1,920 samples/frame); the codec may supply up to 480 fewer samples.
-The module calculates window coordinates only, not the acoustic crossfade or
-storage of pending PCM.
+The song timeline retains the pending PCM tail. `ace_song_accept` crossfades it with the next window and publishes stable samples. `ace_song_finish` flushes the remainder. `make ace-timeline-test` compares the published PCM with upstream.
 
 The shared tokenizer recognizes the two pinned NFC + ByteLevel pre-tokenizer
 variants (LM: letters; DiT: letters and marks), normalizing ordinary spans on

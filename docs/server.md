@@ -1,11 +1,13 @@
 # Chat server
 
-`build/quench-server` serves the C engine behind an OpenAI-compatible chat API, with no Python in the process. It tokenizes with the checkpoint's tiktoken ranks, renders messages with the checkpoint's own chat protocol, streams reasoning and text back, parses Qwen4's XML tool calls into OpenAI `tool_calls`, and keeps recent prompt state so the next turn of a conversation only prefills what is new.
+`build/quench-server` serves OpenAI-compatible chat completions from local checkpoints. It handles one request at a time. Tokenization, rendering, generation and streamed response parsing run natively. The [adapter matrix](runtime.md#running-a-model) lists the formats supported for chat.
 
 ## Run
 
+For a standalone instance on a free GPU, use the following commands. On the shared Mac, check the [local service](#local-service) first and follow the [GPU procedure](../AGENTS.md) before launching a second process.
+
 ```sh
-make build/quench-server build/stages.metallib METALC="$METALC"
+make build/quench-server build/stages.metallib
 build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 ```
 
@@ -14,21 +16,32 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
-| `--model-name` | model folder name | Name reported by `/v1/models` (any requested name is accepted) |
+| `--model-name` | model folder name | Primary model ID in `/v1/models` |
+| `--alt-model [NAME=]MODEL` | none | Register up to seven additional checkpoints, one flag per checkpoint |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
 | `--capacity N` | 65,536 | Context positions, prompt plus output, up to 65,664 |
-| `--dflash DIR` | off | Use a Qwen4 DFlash2 draft checkpoint in place of MTP |
+| `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request from zeroed state |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | For S seconds after a request, submit one small GPU dispatch a second so the next request does not pay the idle wake-up; 0 turns it off |
-| `--kv-cache bf16\|nvfp4` | bf16 | KV cache precision (`nvfp4` uses 160 B/head/pos = 3.2× smaller KV and parked memory, faster at 45K–65K context; `bf16` stays bit-exact) |
+| `--kv-cache bf16\|nvfp4` | bf16 | KV precision shared by all registered models. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 
-Setup takes about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, plus parked conversations. Only one engine fits on the GPU at a time.
+For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, plus parked conversations. Only one engine fits on the GPU at a time.
 
-On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/LaunchAgents/<label>.plist`, log `~/.local/state/quench/server.log`). Killing the process only restarts it.
+### Local service
+
+On December 11 the LaunchAgent specified Qwen4 oQ4 as primary with `--dflash` pointing at `Qwen4-35B-A3B-Dflash2` and `--kv-cache nvfp4`. The running service advertised `Qwen4-35B-A3B-abliterated-oQ4-mtp`, `Inkling-2-Mini-MLX-4bit` and `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit`. These read-only checks neither switch models nor run inference.
+
+```sh
+curl -fsS http://127.0.0.1:8090/health
+curl -fsS http://127.0.0.1:8090/v1/models
+```
+
+On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/LaunchAgents/<label>.plist`, log `~/.local/state/quench/server.log`). Killing the process only restarts it. For an authorized restart pause consumers, drain requests and use `quench-build restart --consumers-paused`. Check health before resuming. Restarting discards cached conversations. Manual recovery commands follow.
+
 - Stop: `launchctl bootout gui/$(id -u)/<label>`
 - Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
 - Load a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
@@ -36,13 +49,28 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 ## API
 
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
-- `GET /v1/models`, `GET /health`.
+- `GET /health` reports service health.
+- `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
 
-Request fields read: `messages` (system, developer, user, assistant, tool; text and image/video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+### Selecting a model
+
+For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
+
+**An absent or unknown chat model keeps the active model.** The response can echo the submitted name even when it did not match. Check the catalog before sending a request. Model names are case-sensitive.
+
+Only the primary loads at startup. On a switch the server opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. A catalog entry alone does not guarantee a successful load.
+
+### Messages and replies
+
+Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text and image/video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
 Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
-Each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
+For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
+
+### Inkling-2-Loop
+
+Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is specific to Qwen4.
 
 ### Nemotron-H
 
@@ -53,17 +81,17 @@ removed by default; set `chat_template_kwargs.truncate_history_thinking` to
 `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
 
 The adapter runs greedily (`temperature: 0`, the default for this model).
-Sampling filters and penalties do not affect its greedy output. It does not
+A positive request temperature is rejected with HTTP 400 unless `top_k` is 1. Filters and penalties do not affect greedy output. It does not
 use speculative decoding, prefix reuse or parking. The same checkpoint can
 be selected as the primary model or registered with `--alt-model`.
 
-## Behaviour and limits
+## Qwen4 behaviour and limits
 
 - **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` and `seed` are honoured; `temperature` 0 is greedy, and `n` above 1 is refused.
   - **Defaults.** Without these fields, the server's `--temperature`, `--top-p`, `--top-k` and `--presence-penalty` apply.
-    - Thinking replies: 0.6, 0.95 and 20. The checkpoint suggests 1.0, but drafts then match the sampled ID less often: at 36,000 tokens, 64 tok/s against 87 at 0.55 and 102 greedy.
+    - Thinking replies use 0.6, 0.95, 20 and presence penalty 0. The checkpoint suggests 1.0, but drafts then match the sampled ID less often: at 36,000 tokens, 64 tok/s against 87 at 0.55 and 102 greedy.
     - Non-thinking replies: the checkpoint's 0.7, 0.8, 20 and presence penalty 1.5.
-  - **Exactness.** Each output ID is drawn from the target's distribution with a random number fixed by the seed and the ID's position. Drafts only decide how many rows one verification covers, so the output is exact for the settings. With `top_k` 1 it is the greedy output.
+  - **Sampled verification.** The batched GPU top-k path uses rejection sampling for MTP and DFlash2 proposals. It draws copied and bonus rows directly from the target. A fixed seed is useful for replay on the same build and settings. Changes to the drafter or random number indexing can change the sequence. See [DFlash2 checks](dflash-performance.md#checks-and-experiments).
 - **Reasoning loop guard.** A reasoning that keeps restating the same lines is closed with `</think>`, and the model goes on to its answer; the log notes "reasoning loop closed".
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
@@ -72,7 +100,9 @@ be selected as the primary model or registered with `--alt-model`.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** A prompt that shares no reusable state zeroes the state first (about 0.08 s at full capacity).
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
-- **Prefix reuse.** The engine keeps the state the last request left (prompt and output but the last ID) and snapshots of the rolling state (DeltaNet convolution and recurrent banks, PLE convolution window and the optional 10 MiB DFlash2 ring) at the end of the four most recent prompts. The trunk attention and MTP caches are indexed by position, so they are reused in place. A new prompt continues from the deepest state whose IDs are its prefix, or replays the stored first token when it repeats a prompt exactly. There is one set of attention caches on the device. When a request would overwrite another conversation's state (a subagent, a title or a compaction request), the engine first copies that conversation's deepest state to host memory: the rolling state and the attention and draft-head caches up to its length, about 26 KB a token (about 1 GiB at 40,000 tokens). A later request that continues a parked conversation copies it back instead of prefilling it again; the log shows it as `parked`, with the conversations parked, their memory, the time spent copying, and how many prompt IDs the request shares with any held conversation (a long share with no reuse means the client rewrote earlier history). Copying takes 0.05–0.22 s each way for conversations of 12,000–39,000 tokens (measured in `park_replay_test.py`), against 5–19 s to prefill them again. While prefilling, the engine also keeps a save point of the rolling state every 8,192 positions (about 63 MB each), on the device's conversation and with each parked one. A prompt that shares only the start of a held conversation, such as a history rewritten after compaction, restarts from the last save point it shares instead of from zero: a 40,000-token history rewritten after its first 20,000 tokens restarts at 16,384 with its first token in 2.0 s, against about 9–10 s from zero. A prompt that leaves a held conversation partway (a forked or rewritten history, or a subagent with the same system prompt) also keeps a save point where it leaves, so the next prompt sharing that much restarts there; the log shows it as `save point N`. Conversations under 1,024 tokens are not parked, and the oldest is dropped when `--park` or `--park-gib` would be exceeded. Measured on a 36,000-token prompt with tools, with other work running on the machine: first token 9.8–11.3 s cold, 0.07–0.09 s for the follow-up turn.
+- **Prefix reuse.** The resident state covers the prompt and all but the last output ID. The engine also keeps snapshots for the four most recent prompts. It resumes at the deepest matching prefix. Only one conversation holds the device attention caches.
+- **Parking.** Before overwriting a conversation of at least 1,024 tokens, the engine can copy its rolling state and relevant cache rows to RAM. The oldest conversation is evicted when the configured count or byte budget would be exceeded. The Qwen4 count is capped at 16. Earlier BF16 measurements used about 26 KB per token. Copying 12,000–39,000 tokens took 0.05–0.22 s each way in `park_replay_test.py`.
+- **Save points.** The engine saves rolling state every 8,192 prefill positions and at eligible forks. A 40,000-token history rewritten after 20,000 tokens can resume at 16,384. The log identifies `parked` restores and `save point N`. Each DFlash2 snapshot includes a 10 MiB draft ring in addition to the DeltaNet and PLE state.
 - **Log.** Each request logs:
   - the prompt, the reused positions and where they came from;
   - the time to the first token, and the tokens and their rate;
@@ -85,24 +115,28 @@ be selected as the primary model or registered with `--alt-model`.
 
 ## Pointing a client at it
 
-For opencode, add a provider such as:
+For opencode, add the following entry to the provider map.
 
 ```json
-"quench": {
-  "name": "Quench",
-  "package": "@opencode/ai/providers/openai-compatible",
-  "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
-  "models": {
-    "Qwen4-35B-A3B-abliterated-oQ4-mtp": {
-      "name": "Qwen4 35B A3B oQ4-MTP (Quench)",
-      "limit": { "context": 65536, "input": 57344, "output": 8192 },
-      "variants": [{ "id": "off", "body": { "reasoning_effort": "off" } }]
+{
+  "quench": {
+    "name": "Quench",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
+    "models": {
+      "Qwen4-35B-A3B-abliterated-oQ4-mtp": {
+        "name": "Qwen4 35B A3B oQ4-MTP (Quench)",
+        "limit": { "context": 65536, "input": 57344, "output": 8192 },
+        "variants": [{ "id": "off", "body": { "reasoning_effort": "off" } }]
+      }
     }
   }
 }
 ```
 
 ## Tests
+
+Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratch and live server tests exercise the GPU. Follow the [working guide](../AGENTS.md) before running them. The Qwen4 stream tests do not substitute for the [DFlash2 replay checks](dflash-performance.md#how-to-reproduce).
 
 | Command | Checks |
 | --- | --- |

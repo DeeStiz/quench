@@ -1,10 +1,21 @@
 # Current implementation and performance
 
-The [December 11 DFlash2 report](dflash-performance.md) covers the latest cache and verification changes. Earlier measurements below are from December 10, 2026 (PRs through #110). This page summarizes what runs and what has been measured. Linked reports hold configurations and earlier measurements; stage-gate reports record decisions as they were made.
+As of December 11, 2026, through [PR #118](https://github.com/DeeStiz/quench/pull/118) (`575f81f`). The results below come from several builds. The local LaunchAgent and the latest source can differ.
 
 ## What runs
 
-Everything below runs on the 48 GiB M5 Max with the `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` checkpoint, in C and Metal, with no Python in the process.
+| Path | Implementation and evidence |
+| --- | --- |
+| Qwen4 oQ4 | Fixed-token generation and chat on the 48 GiB M5 Max. The [December 11 DFlash2 report](dflash-performance.md) covers the bounded draft ring, verification width, retry handling and tool timing. |
+| Inkling-2-Loop | Fixed IDs and chat, copies, optional DSpark, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
+| Nemotron-H | Greedy generation and chat. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
+| Qwen3.5 and ACE-Music | Qwen3.5 passed 107/107 synthetic oracle checks. The decoder passed 8/8 synthetic cases at ≥108 dB SNR. The [DiT continuation case](ace-dit.md#parity-gates-decision-and-evidence) missed the original gate. The revised checks, shared-session DiT, [complete GPU pipeline](ace-music.md#validation-levels) and real checkpoint runs remain open. |
+
+The [server](server.md) can switch between registered chat models by unloading one engine before opening the next. On December 11 the local health check returned `ok` and the catalog listed all three chat models at 65,536 positions. Listing a model does not exercise its weights. ACE has no server endpoint.
+
+## Qwen4 on the M5 Max
+
+These details apply to `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`. For other models see the [adapter matrix](runtime.md#running-a-model).
 
 ### Shared engine
 
@@ -15,12 +26,12 @@ Everything below runs on the 48 GiB M5 Max with the `TokenAI-zer/Qwen4-35B-A3B-a
 
 ### `build/quench-generate` ([commands](fixed-token-generation.md), [engine](native-engine.md))
 
-Token IDs in, token IDs out, one greedy request at a time. For 32 or more IDs it uses depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts; shorter requests decode plainly. `--mtp 0` decodes plainly, and `--mtp N` makes the other options opt-in.
+Token IDs in, token IDs out, one greedy request at a time. For 32 or more requested output IDs with no overrides it uses depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts; shorter requests decode plainly. `--mtp 0` decodes plainly, and `--mtp N` makes the other options opt-in. `--dflash DIR` selects an external drafter. Both entry points default to BF16 KV and accept `--kv-cache nvfp4`.
 
 ### `build/quench-server` ([chat server](server.md))
 
 - OpenAI-compatible chat completions with streamed reasoning and text and Qwen4 tool calls.
-- Sampling (temperature, top-p/top-k, min-p, presence penalty, seed). It is exact under MTP: each ID is drawn from the target distribution, and drafts only decide how many rows a verification covers.
+- Sampling (temperature, top-p/top-k, min-p, presence penalty, seed). The batched GPU top-k path verifies MTP and DFlash2 proposals with rejection sampling and draws copied and bonus rows directly from the target.
 - A guard that closes reasoning stuck restating itself.
 - A C tokenizer and chat renderer that match the checkpoint's own.
 - Prefix reuse across turns.
@@ -28,14 +39,13 @@ Token IDs in, token IDs out, one greedy request at a time. For 32 or more IDs it
 - Save points every 8,192 positions, plus one where a prompt leaves a held conversation, so a rewritten or forked history restarts partway through.
 - Runs as the LaunchAgent `<label>` and serves the user's coding tools.
 
-**Not built:**
-- concurrent requests;
-- support for other models;
-- the full 64K tool-request performance gate.
+The Qwen4 binary defaults to MTP. The [local service configuration](server.md#local-service) selects DFlash2 with NVFP4 KV. DFlash2 and Inkling DSpark adapt verification width. See [verification changes and test scope](dflash-performance.md#checks-and-experiments).
 
 The Neural Engine is not used; an earlier exploration found no advantage.
 
 ## How correctness is checked
+
+These checks concern Qwen4. The reference comparisons below predate the DFlash2 and NVFP4 results.
 
 - **Python reference, bit for bit.** `tests/reference/` holds the runner the engine was ported from, as a test oracle. It takes MLX's masked attention plan, which the engine now replaces past 2,051 keys (`--masked-attention` restores it), so parity holds with that plan. Parity tests compare each C graph with it op for op, then compare output tokens and every state buffer. This covers decode, MTP with both verifiers, and prefill chunks of 1–2,048 rows, dense and sparse, verified to 32,771 keys.
 - **Pinned oMLX (`9f86abb`), for accuracy.** `tools/check_accuracy.py` judges logits and per-layer error against oMLX's own differences across chunk sizes. With 2,048-row chunks, prompts of 2,052, 3,000 and 4,100 IDs passed; every greedy disagreement was a near-tie, as oMLX's own are.
@@ -43,7 +53,17 @@ The Neural Engine is not used; an earlier exploration found no advantage.
 
 ## Current performance
 
-Single-machine measurements in fresh processes, unless marked as a live session.
+**December 11, native server.** With DFlash2, NVFP4 KV, 65,664 positions and the pinned 65,536-ID tool prompt, all four requests returned `lookup_inventory` for Cedar in 28 tokens. Cold times to the first correct tool fragment were **20.330 and 22.004 s**, missing the 12 s target. Exact retries reused the entire prompt and took 0.206 and 0.214 s. Host swapouts rose during one cold run. The historical oMLX run used different cache precision.
+
+In the [fixed-token comparison](dflash-performance.md#fixed-token-comparisons), all 18 processes matched their task’s 256 IDs. The reasoning, review and summary medians moved from 234.6 to 261.4, 146.4 to 148.7 and 111.0 to 112.6 tok/s. Variance and host swapouts preclude a general speed claim.
+
+### Qwen4 changes after the December 10 baseline
+
+[PR #115](https://github.com/DeeStiz/quench/pull/115) added NVFP4 KV, GPU top-64 sampling and [deferred DeltaNet replay](native-engine.md#batched-verification). It also changed PLE reads, parking, sparse attention, prefill projections and streamed delta batching. Individual commit measurements used different intermediate builds. For example, [the projection change](https://github.com/DeeStiz/quench/commit/1b8f0e100f871b9aa70caa2c61d4690ec560c55d) brought the 16K code prompt from 3.909 to 3.221 s at thermal state 0 and 6.186 to 5.077 s at state 1, with matching output IDs.
+
+### Earlier Qwen4 measurements
+
+The December 10 baseline covers PRs through #110. These are fresh-process measurements unless marked as a live session. First ID excludes the rest of the generated tool call.
 
 | Measurement | Result | Conditions |
 | --- | --- | --- |
@@ -68,6 +88,11 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 
 ## Experiments and findings
 
+These Qwen4 trials predate the later sampling and verification changes. Depth 2 and the 32,768-ID shortlist performed best in the MTP sweep. Copying up to seven IDs helped repetitive text. Aligned weight copies, lower-bit dense projections and larger copy limits did not justify changing the defaults.
+
+<details>
+<summary>December 9–10 measurements and rejected experiments</summary>
+
 | Direction | What was learned |
 | --- | --- |
 | MTP | Depth 2 with batched verification is best. Depth 3 was never better, and adaptive depth gave nothing. Re-measured after the faster verification kernels (December 10): a depth-3 block took 15.3 ms against 13.15 for 2.42 against 2.21 IDs, 148–152 against 155–161 tok/s at 4,100 IDs. Acceptance matches oMLX's where outputs agree. Copied drafts (gram 8, up to 7 a block) win on repetitive text. |
@@ -85,9 +110,12 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 | Lower-bit dense weights | Dropped December 10. Every dense projection is 8-bit (routed experts 4-bit, head 6-bit). A 6-bit three-row verification kernel (`affine_vector_three_q6`, four values in three bytes as in `vocab_project_q6`, exact to half a bf16 step against MLX's own 6-bit packing) ran no faster than 8 bits on two of four shapes (medians of three alternating passes: qkv 33.3 against 37.0 µs, out 22.7 against 26.9, z 27.7 against 20.8, kv 7.3 against 6.8), and 4 bits gained only 10–26%. With 6-bit variants needed in about a dozen kernels (row, verification, hyper-connection, MoE shared expert, prefill, MTP) and a quality cost, it was not built. The BF16 source of the 624 8-bit tensors (Qwen revision `849378c`, before abliteration) is in `~/models/Qwen4-35B-A3B-bf16-dense-source`; `mx.quantize` at 8 bits reproduces the stored codes, scales and biases of untouched tensors exactly. |
 | Copied drafts in agent sessions | December 10, CPU replay of the engine's copy rule (gram 8, latest earlier occurrence, 2 misses pause 8 blocks) over 60 recent Codex sessions: each assistant output (message or tool-call input) scored against the session before it, 1.27 million output IDs. At the current limit of 7, copy blocks produced 33% of output IDs at 5.1 IDs a block, and 42% of copy blocks were accepted in full; at 15, 6.8 a block; at 31, 7.9. These are another model's outputs and exclude reasoning, which copies less, so live shares will be lower.<br>Cost, measured on the verbatim-copy prompt from block counts and GPU time (December 10): a copy block of 3 rows takes about 11.4 ms and each further row about 2.05 ms (8 rows: 21.6 ms), against 12.2 ms for a depth-2 block there. About half of each extra row is the MoE reading that row's 8 experts (about 0.57 GB), so it is memory-bound. A full 16-row copy block would yield 16 IDs in about 38 ms (0.42 IDs a ms) against 8 in 21.6 (0.37); rejected rows cost about 2 ms each. Modelled policies (December 10, `tools/copy_model.py` over the same 60 sessions, block costs above, depth-2 blocks at 2.21 IDs, rows past 8 extrapolated at 2.05 ms): against no copies, fixed limits of 4 / 5 / 7 / 8 / 10 / 15 gain +9.9 / +9.7 / +8.8 / +8.0 / +6.3 / +1.2%, and adaptive limits that widen after a fully accepted copy do worse than fixed 7 (7→10 +8.3%, 7→15 +7.3%, 4→15 +7.5%; 5→7 +9.6%). Partial matches are common and each rejected row costs about 2 ms, so 9–16-row copy blocks were dropped. Limit 4 models about 1% above 7 on agent sessions but measured 308 against 336 tok/s on the verbatim-copy prompt, so the limit stays 7. |
 
+</details>
+
 ## Next
 
-1. **64K prefill.** 0.41–0.45 s a chunk against about 0.39 for the oMLX server. About a quarter of a chunk is weight dequantization (probes below), but aligned word loads did not help (below); what remains is the dequantization arithmetic itself, done once per 64-row expert run.
-2. **Thinking temperature.** Acceptance under the server's sampling defaults is about 0.6 against 0.65 greedy; a lower thinking temperature than 0.6 would narrow it but changes output, so it is the user's choice.
+1. Profile routed experts and sparse attention by chunk on the cold 64K workload. Repeat with matched KV precision and record swap and thermal conditions per [benchmark acceptance](benchmarks.md).
+2. Recheck the [DiT gates](ace-dit.md#validation), including the corrected streaming comparison, then validate the integrated synthetic pipeline before using real ACE weights.
+3. Keep longer-context proposals (FP8 indexer, SSD spill, oQ6 sizing) separate from measured [Qwen4 results](qwen4.md).
 
 Model files and bulk traces are not committed.

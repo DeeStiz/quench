@@ -1,5 +1,7 @@
 # Speed baseline against oMLX 0.8.6rc1
 
+This report covers Qwen4 fixed-ID experiments. For later server and tool-call data see [current status](current-status.md) and [DFlash2](dflash-performance.md).
+
 Measured December 8, 2026 on the 48 GiB M5 Max with main at `78995d4`, the oQ4 MTP checkpoint, and the oMLX 0.8.6rc1 release (`9f86abb`) run from its app's own Python so its compiled kernels load. `tools/bench_engine.py` alternated fresh `build/quench-generate` and `tools/mtp_reference.py` processes on the same prompt IDs, three pairs per row unless noted, with 2,048-row prefill chunks for both. Unless marked, every arm ran at nominal thermal state with no new swap, and each engine repeated its output in every run. Quench's MTP arm uses depth 2, batched verification and the 32,768-ID draft vocabulary; oMLX's uses depth 2. Medians in tokens per second; first ID in seconds.
 
 The prompts: `p120` (120 IDs of short repeated text), `code3000` (3,000 IDs of source code), `doc4100` (4,100 IDs of a document), `doc2100` (its first 2,100 IDs), `doc8300` (the document repeated to 8,300 IDs), and `mix65000` (document and code repeated to 65,000 IDs).
@@ -114,7 +116,7 @@ December 9, 2026, main `8eb39a9`. First a sweep: 128 tokens, one run each over M
 
 The runs varied by under 2% within each cell. One p120 run started at thermal state fair; the rest were nominal. Depth 3 ranked below depth 2 in every sweep cell that had copied drafts, and the full draft vocabulary ranked below 32,768.
 
-The first row is now the default in `build/quench-generate` for requests of 32 or more IDs; `--mtp 0` decodes plainly. Shorter requests still decode plainly, because the head's setup costs more than it saves there. Total wall time, two fresh runs each (December 9, 2026):
+The first row is now the default in `build/quench-generate` for Qwen4 requests of 32 or more output IDs without explicit overrides; `--mtp 0` decodes plainly. Shorter requests still decode plainly, because the head's setup costs more than it saves there. Total wall time, two fresh runs each (December 9, 2026):
 
 | Prompt | Output IDs | Plain | First row | Peak memory, plain → first row |
 | --- | ---: | ---: | ---: | --- |
