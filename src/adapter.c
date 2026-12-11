@@ -32,6 +32,8 @@ const char *qd_arch_name(qd_arch arch) {
     return "inkling2_loop";
   case QD_ARCH_NEMOTRON_H:
     return "nemotron_h";
+  case QD_ARCH_QWEN35:
+    return "qwen3_5";
   default:
     return "unknown";
   }
@@ -59,6 +61,9 @@ qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
     arch = QD_ARCH_INKLING2;
   } else if (mt && !strcmp(mt, "nemotron_h")) {
     arch = QD_ARCH_NEMOTRON_H;
+  } else if ((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
+             (tmt && !strcmp(tmt, "qwen3_5_text"))) {
+    arch = QD_ARCH_QWEN35;
   } else if ((mt && !strncmp(mt, "qwen4", 5)) ||
              (tmt && !strncmp(tmt, "qwen4", 5)) ||
              (json_is_object(tc) && json_object_get(tc, "ple_layer_ids"))) {
@@ -97,6 +102,8 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
     ops = &qd_inkling2_adapter_ops;
   else if (arch == QD_ARCH_NEMOTRON_H)
     ops = &qd_nemotron_h_adapter_ops;
+  else if (arch == QD_ARCH_QWEN35)
+    ops = &qd_qwen35_adapter_ops;
   else
     return NULL;
 
@@ -143,6 +150,41 @@ const char *qd_engine_arch(const qd_engine *e) {
 const char *qd_engine_draft_mode(const qd_engine *e) {
   return e && e->impl && e->ops->draft_mode ? e->ops->draft_mode(e->impl)
                                             : "none";
+}
+
+static int unsupported(qd_engine *e, const char *what) {
+  if (e)
+    snprintf(e->error, sizeof e->error, "%s: %s is not supported",
+             e->ops ? e->ops->name : "engine", what);
+  return -1;
+}
+
+int qd_engine_set_head(qd_engine *e, const qd_head_restriction *h) {
+  if (!e || !e->impl || !e->ops->set_head)
+    return unsupported(e, "output head restriction");
+  return e->ops->set_head(e->impl, h);
+}
+
+int qd_engine_set_taps(qd_engine *e, const uint32_t *layers, uint32_t count) {
+  if (!e || !e->impl || !e->ops->set_taps)
+    return unsupported(e, "hidden taps");
+  return e->ops->set_taps(e->impl, layers, count);
+}
+
+const uint16_t *qd_engine_tap(const qd_engine *e, uint32_t i, uint32_t *rows,
+                              uint32_t *width) {
+  return e && e->impl && e->ops->tap ? e->ops->tap(e->impl, i, rows, width)
+                                     : NULL;
+}
+
+const uint16_t *qd_engine_logits(const qd_engine *e, uint32_t *count) {
+  return e && e->impl && e->ops->logits ? e->ops->logits(e->impl, count) : NULL;
+}
+
+uint32_t qd_engine_logical_layers(const qd_engine *e) {
+  return e && e->impl && e->ops->logical_layers
+             ? e->ops->logical_layers(e->impl)
+             : 0;
 }
 
 void qd_engine_close(qd_engine *e) {

@@ -1,0 +1,82 @@
+"""Check the q35_* signature table (src/qwen35_ops.c) against src/qwen35_ops.metal.
+
+Usage: python tests/qwen35_signature_test.py build/stage_device.dylib
+
+For every kernel in the .metal source: the table entry exists, its slot count is
+the number of `device` buffer arguments and its writable mask is exactly the
+non-const ones; the table has no extra or duplicate entries; registration makes
+qd_lookup find them (idempotently) and the kernel list the adapter precompiles
+covers the table. No GPU work.
+"""
+import ctypes as ct
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Signature(ct.Structure):
+    _fields_ = [("name", ct.c_char_p), ("count", ct.c_uint8), ("writes", ct.c_uint16),
+                ("byte_reads", ct.c_uint16)]
+
+
+def parse(source):
+    kernels = {}
+    for match in re.finditer(r"kernel\s+void\s+(\w+)\s*\((.*?)\)\s*\{", source, re.S):
+        name, args = match.group(1), match.group(2)
+        slots = [a.strip() for a in args.split(",") if a.strip().startswith("device")]
+        writes = {i for i, a in enumerate(slots) if not re.match(r"device\s+const\b", a)}
+        kernels[name] = (len(slots), writes)
+    return kernels
+
+
+def main():
+    lib = ct.CDLL(sys.argv[1])
+    lib.q35_ops_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.q35_ops_signatures.restype = ct.POINTER(Signature)
+    lib.q35_ops_kernels.argtypes = [ct.POINTER(ct.c_uint32)]
+    lib.q35_ops_kernels.restype = ct.POINTER(ct.c_char_p)
+    lib.q35_ops_register.restype = ct.c_int
+    lib.qd_lookup.argtypes = [ct.c_char_p]
+    lib.qd_lookup.restype = ct.POINTER(Signature)
+    lib.qd_registered_signature_at.argtypes = [ct.c_uint32]
+    lib.qd_registered_signature_at.restype = ct.POINTER(Signature)
+
+    parsed = parse((ROOT / "src" / "qwen35_ops.metal").read_text())
+    count = ct.c_uint32()
+    table = lib.q35_ops_signatures(ct.byref(count))
+    names = []
+    for i in range(count.value):
+        entry = table[i]
+        name = entry.name.decode()
+        names.append(name)
+        assert name in parsed, f"{name}: not in qwen35_ops.metal"
+        writes = {s for s in range(16) if entry.writes >> s & 1}
+        assert (entry.count, writes) == parsed[name], (name, entry.count, writes, parsed[name])
+        assert entry.byte_reads == 0, name
+    assert len(names) == len(set(names)), "duplicate entries"
+    assert set(names) == set(parsed), f"kernels without entries: {set(parsed) - set(names)}"
+
+    assert not lib.qd_lookup(b"q35_attention")  # not registered yet
+    assert lib.q35_ops_register() == 0 and lib.q35_ops_register() == 0
+    for name in names:
+        found = lib.qd_lookup(name.encode())
+        assert found and found.contents.name.decode() == name, name
+    registered = []
+    while lib.qd_registered_signature_at(len(registered)):
+        registered.append(lib.qd_registered_signature_at(len(registered)).contents.name.decode())
+    assert registered == names, "registered twice or out of order"
+
+    kcount = ct.c_uint32()
+    kernels = lib.q35_ops_kernels(ct.byref(kcount))
+    listed = {kernels[i].decode() for i in range(kcount.value)}
+    assert set(names) <= listed, set(names) - listed
+    # Projections reuse the built-in quant_bf16_linear_small entry.
+    reused = lib.qd_lookup(b"quant_bf16_linear_small")
+    assert reused and reused.contents.count == 3 and reused.contents.writes == 4
+    print(f"qwen35 signatures: {len(names)} kernels match qwen35_ops.metal")
+
+
+if __name__ == "__main__":
+    main()

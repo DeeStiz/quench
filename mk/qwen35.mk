@@ -1,6 +1,9 @@
 # Qwen3.5 hybrid language model (QD_ARCH_QWEN35) with the optional ACE-Music
 # loop sidecar: reusable op kernels (src/qwen35_ops.*), config and manifest
 # (src/qwen35_config.c) and the adapter (src/qwen35.c).
+ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35.c
+ENGINE_HEADERS += src/qwen35_ops.h src/qwen35.h
+STAGE_AIR += build/qwen35_ops.air
 
 # Config, loop sidecar and every tensor role against the safetensors headers
 # (CPU only: no Metal, no tensor payloads). QWEN35_MODEL defaults to the
@@ -13,3 +16,22 @@ build/qwen35_manifest_cli: tests/qwen35_manifest_cli.c src/qwen35_config.c src/q
 qwen35-manifest: build/qwen35_manifest_cli
 	build/qwen35_manifest_cli "$(QWEN35_MODEL)"
 
+# Per-op GPU parity on MB-sized synthetic buffers against MLX (CPU device).
+QWEN35_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
+QWEN35_TMP ?= $(or $(TMPDIR),/tmp)/qwen35-test
+build/qwen35_cli: $(ENGINE_SOURCES) tests/qwen35_cli.c $(ENGINE_HEADERS) | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/qwen35_cli.c $(JSON_LIBS) -o $@
+
+# Kernel signature table against src/qwen35_ops.metal (no GPU).
+.PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test
+qwen35-signature-test: build/stage_device.dylib
+	$(QWEN35_PYTHON) tests/qwen35_signature_test.py build/stage_device.dylib
+
+qwen35-ops-test: build/stage_device.dylib build/stages.metallib
+	$(QWEN35_PYTHON) tests/qwen35_ops_reference.py "$(QWEN35_TMP)/ops"
+	$(QWEN35_PYTHON) tests/qwen35_ops_test.py "$(QWEN35_TMP)/ops" build/stage_device.dylib build/stages.metallib
+
+# Whole-model greedy parity on a tiny synthetic checkpoint (GPU, short).
+qwen35-parity-test: build/qwen35_cli build/quench-generate build/stages.metallib
+	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
+	$(QWEN35_PYTHON) tests/qwen35_parity_test.py "$(QWEN35_TMP)/model" build

@@ -1,0 +1,559 @@
+// Reusable Qwen3.5 hybrid-block kernels (prefix q35_), parameterized by head
+// counts and dimensions: BF16 embedding gather and row-range linear, offset /
+// plain RMSNorm over strided head vectors, residual add + RMSNorm, partial
+// RoPE, KV-cache append, gated GQA attention (causal or bidirectional), output
+// gate, SiLU-GLU, the GatedDeltaNet mixer (causal depthwise conv + SiLU, L2
+// q/k normalization, gates, F32 recurrence, gated RMSNorm), the ACE loop
+// boundary (orthogonal injection in F32) and a restricted argmax.
+//
+// Rounding follows mlx_lm/models/qwen3_5.py and qwen3_next.py on BF16
+// activations: where MLX materializes a BF16 array the kernel rounds to BF16.
+// Projections are not here: they reuse quant_bf16_linear_small
+// (src/quant_decode.metal) or q35_linear_range below, which has the same
+// inner loop. Each kernel computes every row independently with a fixed
+// reduction order, so a prefill chunk gives the same bits as row-at-a-time.
+//
+// Weights are read with scalar (2-byte) loads unless noted; q35_linear_range
+// needs 8-byte aligned weight rows (the adapter copies any tensor that is
+// not). Parameters are eight words at buffer(15).
+#include <metal_simdgroup>
+#include <metal_stdlib>
+using namespace metal;
+
+typedef bfloat B;
+typedef vec<B, 4> B4;
+
+#define Q35_P constant uint *p [[buffer(15)]]
+#define Q35_GROUP uint3 g [[threadgroup_position_in_grid]]
+#define Q35_TID uint tid [[thread_index_in_threadgroup]]
+#define Q35_SG uint sg [[simdgroup_index_in_threadgroup]]
+#define Q35_LANE uint lane [[thread_index_in_simdgroup]]
+
+static inline float q35_bf(float x) { return float(B(x)); }
+
+static inline float q35_sigmoid(float x) {
+  return x >= 0.0f ? 1.0f / (1.0f + exp(-x)) : exp(x) / (1.0f + exp(x));
+}
+
+// MSL has no log1p: softplus = max(x, 0) + log(1 + exp(-|x|)).
+static inline float q35_softplus(float x) {
+  return max(x, 0.0f) + log(1.0f + exp(-fabs(x)));
+}
+
+// Sum over a threadgroup of `groups` simdgroups (at most 32).
+static inline float q35_tg_sum(float v, threadgroup float *sm, uint sg,
+                               uint lane, uint groups) {
+  v = simd_sum(v);
+  if (!lane)
+    sm[sg] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float t = 0.0f;
+  for (uint s = 0; s < groups; ++s)
+    t += sm[s];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return t;
+}
+
+// ---- Embedding --------------------------------------------------------------
+// out[r, :] = table[ids[r], :]. p: H. Grid ((H + 255) / 256, rows, 1), width 256.
+kernel void q35_embed(device const uint *ids, device const B *table,
+                      device B *out, Q35_P, Q35_GROUP, Q35_TID) {
+  uint H = p[0], c = g.x * 256u + tid;
+  if (c < H)
+    out[ulong(g.y) * H + c] = table[ulong(ids[g.y]) * H + c];
+}
+
+// ---- RMSNorm over strided vectors -------------------------------------------
+// mx.fast.rms_norm: out = bf16(w * bf16(x * rsqrt(mean(x^2) + eps))), with
+// w = bf16(1 + weight) for offset norms (flags bit 0) and no weight (flags
+// bit 1). Vector v = g.y is head v % heads of row v / heads:
+//   in  = x   + row * in_row  + head * in_head
+//   out = out + row * out_row + head * out_head
+// p: n, eps_bits, flags, heads, in_row, in_head, out_row, out_head.
+// Grid (1, rows * heads, 1), width 256.
+kernel void q35_rmsnorm(device const B *x, device const B *w, device B *out,
+                        Q35_P, Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  uint n = p[0], flags = p[2], heads = p[3];
+  float eps = as_type<float>(p[1]);
+  uint row = g.y / heads, head = g.y % heads;
+  device const B *xr = x + ulong(row) * p[4] + ulong(head) * p[5];
+  device B *o = out + ulong(row) * p[6] + ulong(head) * p[7];
+  float sq = 0.0f;
+  for (uint c = tid; c < n; c += 256u) {
+    float v = float(xr[c]);
+    sq = fma(v, v, sq);
+  }
+  threadgroup float sm[8];
+  float inv = rsqrt(q35_tg_sum(sq, sm, sg, lane, 8u) / float(n) + eps);
+  for (uint c = tid; c < n; c += 256u) {
+    float y = q35_bf(float(xr[c]) * inv);
+    if (!(flags & 2u)) {
+      float wc = float(w[c]);
+      if (flags & 1u)
+        wc = q35_bf(1.0f + wc);
+      y = wc * y;
+    }
+    o[c] = B(y);
+  }
+}
+
+// ---- Residual add, then RMSNorm ---------------------------------------------
+// sum = bf16(x + r) (r2 too when flags bit 2); with flags bit 1 also
+// normed = rmsnorm(sum, w) (offset weight with flags bit 0).
+// p: H, eps_bits, flags. Grid (1, rows, 1), width 256.
+kernel void q35_add_rmsnorm(device const B *x, device const B *r,
+                            device const B *r2, device const B *w,
+                            device B *sum, device B *normed, Q35_P, Q35_GROUP,
+                            Q35_TID, Q35_SG, Q35_LANE) {
+  uint H = p[0], flags = p[2];
+  float eps = as_type<float>(p[1]);
+  ulong base = ulong(g.y) * H;
+  float sq = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    float v = q35_bf(float(x[base + c]) + float(r[base + c]));
+    if (flags & 4u)
+      v = q35_bf(v + float(r2[base + c]));
+    sum[base + c] = B(v);
+    sq = fma(v, v, sq);
+  }
+  if (!(flags & 2u))
+    return;
+  threadgroup float sm[8];
+  float inv = rsqrt(q35_tg_sum(sq, sm, sg, lane, 8u) / float(H) + eps);
+  for (uint c = tid; c < H; c += 256u) {
+    float v = q35_bf(float(x[base + c]) + float(r[base + c]));
+    if (flags & 4u)
+      v = q35_bf(v + float(r2[base + c]));
+    float wc = float(w[c]);
+    if (flags & 1u)
+      wc = q35_bf(1.0f + wc);
+    normed[base + c] = B(wc * q35_bf(v * inv));
+  }
+}
+
+// ---- Partial rotary embedding (in place) --------------------------------------
+// mx.fast.rope(traditional=False) on the first `rot` channels of each head:
+// x1 = x[i], x2 = x[i + rot/2], theta = pos * base^(-2i/rot);
+// x1' = x1 cos - x2 sin, x2' = x1 sin + x2 cos. pos = pos0 + row.
+// p: heads, head_stride, row_stride, rot, pos0, log2(base) bits.
+// Grid (heads, rows, 1), width rot / 2.
+kernel void q35_rope(device B *x, Q35_P, Q35_GROUP, Q35_TID) {
+  uint half_rot = p[3] / 2u;
+  if (tid >= half_rot)
+    return;
+  device B *h = x + ulong(g.y) * p[2] + ulong(g.x) * p[1];
+  float pos = float(p[4] + g.y);
+  float inv_freq = exp2(-(float(tid) / float(half_rot)) * as_type<float>(p[5]));
+  float theta = pos * inv_freq;
+  float c = cos(theta), s = sin(theta);
+  float x1 = float(h[tid]), x2 = float(h[tid + half_rot]);
+  h[tid] = B(x1 * c - x2 * s);
+  h[tid + half_rot] = B(x1 * s + x2 * c);
+}
+
+// ---- KV cache append --------------------------------------------------------
+// k, v: [rows, kv_heads, D] -> caches [kv_heads, cap, D] at positions
+// start + row. p: start, cap, kv_heads, D. Grid (2 * kv_heads, rows, 1),
+// width 256.
+kernel void q35_kv_append(device const B *k, device const B *v,
+                          device B *k_cache, device B *v_cache, Q35_P,
+                          Q35_GROUP, Q35_TID) {
+  uint start = p[0], cap = p[1], kvh = p[2], D = p[3];
+  uint head = g.x % kvh;
+  device const B *src = (g.x < kvh ? k : v) + (ulong(g.y) * kvh + head) * D;
+  device B *dst = (g.x < kvh ? k_cache : v_cache) +
+                  (ulong(head) * cap + start + g.y) * D;
+  for (uint d = tid; d < D; d += 256u)
+    dst[d] = src[d];
+}
+
+// ---- Gated GQA attention ----------------------------------------------------
+// out[r, h, :] = softmax(q . K^T * scale) V for query head h over KV head
+// h / (heads / kv_heads). Causal (kv_len 0): row r attends to keys
+// [0, pos0 + r]; bidirectional: keys [0, kv_len). F32 scores and online
+// softmax per simdgroup (keys strided by 8), merged across the threadgroup.
+// q: [rows, heads, D]; caches [kv_heads, cap, D]; out [rows, heads, D].
+// p: pos0, rows, cap, heads, kv_heads, D (<= 256, % 32 == 0), scale_bits,
+// kv_len. Grid (heads, rows, 1), width 256.
+kernel void q35_attention(device const B *q, device const B *k_cache,
+                          device const B *v_cache, device B *out, Q35_P,
+                          Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  uint pos0 = p[0], cap = p[2], heads = p[3], kvh = p[4], D = p[5];
+  float scale = as_type<float>(p[6]);
+  uint head = g.x, row = g.y, kv = head / (heads / kvh);
+  uint keys = p[7] ? p[7] : pos0 + row + 1u;
+  uint per = D / 32u;
+  float qv[8], acc[8];
+  device const B *qr = q + (ulong(row) * heads + head) * D + lane * per;
+  for (uint i = 0; i < 8u; ++i) {
+    qv[i] = i < per ? float(qr[i]) * scale : 0.0f;
+    acc[i] = 0.0f;
+  }
+  float m = -INFINITY, l = 0.0f;
+  device const B *kb = k_cache + ulong(kv) * cap * D + lane * per;
+  device const B *vb = v_cache + ulong(kv) * cap * D + lane * per;
+  for (uint j = sg; j < keys; j += 8u) {
+    device const B *kr = kb + ulong(j) * D;
+    float s = 0.0f;
+    for (uint i = 0; i < per; ++i)
+      s = fma(qv[i], float(kr[i]), s);
+    s = simd_sum(s);
+    float nm = max(m, s);
+    float f = exp(m - nm), e = exp(s - nm);
+    l = l * f + e;
+    device const B *vr = vb + ulong(j) * D;
+    for (uint i = 0; i < per; ++i)
+      acc[i] = acc[i] * f + e * float(vr[i]);
+    m = nm;
+  }
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  if (!lane) {
+    sm_m[sg] = m;
+    sm_l[sg] = l;
+  }
+  for (uint i = 0; i < per; ++i)
+    sm_acc[sg][lane * per + i] = acc[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float M = -INFINITY;
+  for (uint s = 0; s < 8u; ++s)
+    M = max(M, sm_m[s]);
+  float L = 0.0f;
+  for (uint s = 0; s < 8u; ++s)
+    L += sm_m[s] == -INFINITY ? 0.0f : sm_l[s] * exp(sm_m[s] - M);
+  for (uint d = tid; d < D; d += 256u) {
+    float o = 0.0f;
+    for (uint s = 0; s < 8u; ++s)
+      o += sm_m[s] == -INFINITY ? 0.0f : sm_acc[s][d] * exp(sm_m[s] - M);
+    out[(ulong(row) * heads + head) * D + d] = B(o / L);
+  }
+}
+
+// ---- Output gate --------------------------------------------------------------
+// y[r, c] = bf16(a[r, c] * bf16(sigmoid(gate[r * g_row + (c / D) * g_head +
+// g_off + c % D]))) for c < width. p: width, D, g_row, g_head, g_off.
+// Grid ((width + 255) / 256, rows, 1), width 256.
+kernel void q35_gate_mul(device const B *a, device const B *gate, device B *y,
+                         Q35_P, Q35_GROUP, Q35_TID) {
+  uint W = p[0], D = p[1], c = g.x * 256u + tid;
+  if (c >= W)
+    return;
+  float gv = float(gate[ulong(g.y) * p[2] + (c / D) * p[3] + p[4] + c % D]);
+  ulong i = ulong(g.y) * W + c;
+  y[i] = B(float(a[i]) * q35_bf(q35_sigmoid(gv)));
+}
+
+// ---- SiLU-GLU -----------------------------------------------------------------
+// mlx_lm swiglu on BF16: y = bf16(bf16(g * bf16(sigmoid(g))) * u).
+// p: count. Grid ((count + 255) / 256, 1, 1), width 256.
+kernel void q35_swiglu(device const B *gate, device const B *up, device B *y,
+                       Q35_P, Q35_GROUP, Q35_TID) {
+  uint i = g.x * 256u + tid;
+  if (i >= p[0])
+    return;
+  float gv = float(gate[i]);
+  y[i] = B(q35_bf(gv * q35_bf(q35_sigmoid(gv))) * float(up[i]));
+}
+
+// ---- GatedDeltaNet: causal depthwise conv + SiLU --------------------------------
+// conv_input = concat(state [K - 1, C], x [rows, C]); y = silu(conv1d(.))
+// with BF16 conv output and MLX's BF16 SiLU; the state keeps the last K - 1
+// rows. Weight [C, K] (HF [C, 1, K] and mlx_lm [C, K, 1] share the bytes).
+// p: rows, C, K (<= 8), x_row (row stride of x). Grid ((C + 255) / 256, 1, 1),
+// width 256.
+kernel void q35_conv_silu(device const B *x, device const B *w,
+                          device B *state, device B *y, Q35_P, Q35_GROUP,
+                          Q35_TID) {
+  uint rows = p[0], C = p[1], K = p[2], xs = p[3];
+  uint c = g.x * 256u + tid;
+  if (c >= C)
+    return;
+  float win[8], wt[8];
+  for (uint k = 0; k < 8u; ++k) {
+    wt[k] = k < K ? float(w[ulong(c) * K + k]) : 0.0f;
+    win[k] = k + 1u < K ? float(state[ulong(k) * C + c]) : 0.0f;
+  }
+  for (uint t = 0; t < rows; ++t) {
+    win[K - 1u] = float(x[ulong(t) * xs + c]);
+    float s = 0.0f;
+    for (uint k = 0; k < K; ++k)
+      s = fma(wt[k], win[k], s);
+    s = q35_bf(s);
+    y[ulong(t) * C + c] = B(s * q35_bf(q35_sigmoid(s)));
+    for (uint k = 0; k + 1u < K; ++k)
+      win[k] = win[k + 1u];
+  }
+  for (uint k = 0; k + 1u < K; ++k)
+    state[ulong(k) * C + c] = B(win[k]);
+}
+
+// ---- GatedDeltaNet recurrence -----------------------------------------------------
+// mlx_lm normalize_qk + gated_delta_update for one value head hv (key head
+// hv / (Hv / Hk)) and four value channels per threadgroup (one per
+// simdgroup; Dk spread over the lanes, Dk / 32 <= 8 each):
+//   q = bf16(q_scale * bf16(q * rsqrt(mean(q^2) + eps / Dk)))
+//   k = bf16(k_scale * bf16(k * rsqrt(mean(k^2) + eps / Dk)))
+//   g = exp(-exp(A_log) * bf16(softplus(bf16(a + dt_bias)))), beta = bf16(sigmoid(b))
+//   S = S * g; kv = S k; S += k * ((v - kv) * beta); y = bf16(S q)
+// conv: [rows, x_row] with q at 0, k at Hk*Dk, v at 2*Hk*Dk; a, b: [rows, Hv];
+// state F32 [Hv, Dv, Dk]; y: [rows, Hv, Dv].
+// p: rows, Hk, Hv, Dk, Dv, x_row, eps_bits, scale_bits (q_scale in the low
+// half, k_scale in the high half, each a BF16). Grid (Hv, Dv / 4, 1),
+// width 128.
+kernel void q35_gdn_recur(device const B *conv, device const B *a,
+                          device const B *b, device const B *A_log,
+                          device const B *dt_bias, device float *state,
+                          device B *y, Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint rows = p[0], Hk = p[1], Hv = p[2], Dk = p[3], Dv = p[4], xs = p[5];
+  float eps = as_type<float>(p[6]) / float(Dk);
+  float q_scale = float(as_type<B>(ushort(p[7] & 0xffffu)));
+  float k_scale = float(as_type<B>(ushort(p[7] >> 16)));
+  uint hv = g.x, hk = hv / (Hv / Hk), dv = g.y * 4u + sg;
+  uint per = Dk / 32u;
+  device float *st = state + (ulong(hv) * Dv + dv) * Dk + lane * per;
+  float s[8];
+  for (uint i = 0; i < 8u; ++i)
+    s[i] = i < per ? st[i] : 0.0f;
+  float decay_rate = exp(float(A_log[hv]));
+  float bias = float(dt_bias[hv]);
+  for (uint t = 0; t < rows; ++t) {
+    device const B *row = conv + ulong(t) * xs;
+    device const B *qr = row + hk * Dk + lane * per;
+    device const B *kr = row + Hk * Dk + hk * Dk + lane * per;
+    float qv[8], kv[8], qq = 0.0f, kk = 0.0f;
+    for (uint i = 0; i < 8u; ++i) {
+      qv[i] = i < per ? float(qr[i]) : 0.0f;
+      kv[i] = i < per ? float(kr[i]) : 0.0f;
+      qq = fma(qv[i], qv[i], qq);
+      kk = fma(kv[i], kv[i], kk);
+    }
+    float qi = rsqrt(simd_sum(qq) / float(Dk) + eps);
+    float ki = rsqrt(simd_sum(kk) / float(Dk) + eps);
+    for (uint i = 0; i < 8u; ++i) {
+      qv[i] = q35_bf(q_scale * q35_bf(qv[i] * qi));
+      kv[i] = q35_bf(k_scale * q35_bf(kv[i] * ki));
+    }
+    float sp = q35_bf(q35_softplus(q35_bf(float(a[ulong(t) * Hv + hv]) + bias)));
+    float gate = exp(-decay_rate * sp);
+    float beta = q35_bf(q35_sigmoid(float(b[ulong(t) * Hv + hv])));
+    float v = float(row[2u * Hk * Dk + hv * Dv + dv]);
+    float mem = 0.0f;
+    for (uint i = 0; i < per; ++i) {
+      s[i] *= gate;
+      mem = fma(s[i], kv[i], mem);
+    }
+    mem = simd_sum(mem);
+    float delta = (v - mem) * beta;
+    float o = 0.0f;
+    for (uint i = 0; i < per; ++i) {
+      s[i] = fma(kv[i], delta, s[i]);
+      o = fma(s[i], qv[i], o);
+    }
+    o = simd_sum(o);
+    if (!lane)
+      y[(ulong(t) * Hv + hv) * Dv + dv] = B(o);
+  }
+  for (uint i = 0; i < per; ++i)
+    st[i] = s[i];
+}
+
+// ---- Gated RMSNorm (Qwen3NextRMSNormGated) ------------------------------------
+// x = bf16(w * bf16(y * rsqrt(mean(y^2) + eps))) per head of Dv channels;
+// out = bf16(silu(f32 z) * x) (precise_swiglu, F32 throughout).
+// y: [rows, heads, Dv]; z: [rows, z_row] (head h at h * Dv); out [rows,
+// heads * Dv]. p: Dv, eps_bits, heads, z_row. Grid (1, rows * heads, 1),
+// width 256.
+kernel void q35_gated_rmsnorm(device const B *y, device const B *z,
+                              device const B *w, device B *out, Q35_P,
+                              Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  uint Dv = p[0], heads = p[2];
+  float eps = as_type<float>(p[1]);
+  uint row = g.y / heads, head = g.y % heads;
+  device const B *yr = y + ulong(g.y) * Dv;
+  device const B *zr = z + ulong(row) * p[3] + head * Dv;
+  device B *o = out + ulong(g.y) * Dv;
+  float sq = 0.0f;
+  for (uint c = tid; c < Dv; c += 256u) {
+    float v = float(yr[c]);
+    sq = fma(v, v, sq);
+  }
+  threadgroup float sm[8];
+  float inv = rsqrt(q35_tg_sum(sq, sm, sg, lane, 8u) / float(Dv) + eps);
+  for (uint c = tid; c < Dv; c += 256u) {
+    float x = q35_bf(float(w[c]) * q35_bf(float(yr[c]) * inv));
+    float zv = float(zr[c]);
+    o[c] = B(zv * q35_sigmoid(zv) * x);
+  }
+}
+
+// ---- ACE loop boundary -----------------------------------------------------------
+// First visit (flags bit 0): write = bf16(proj * scale) (stored to `write`),
+// state = initial[pos0 + row]; later visits: state = h, write read back.
+// retained = bf16(state * decay); with orthoinj (flags bit 1) in F32:
+// retained = bf16(retained - <retained, write> / (<write, write> + eps) *
+// write); out = bf16(retained + write).
+// p: H, flags, pos0, eps_bits. Grid (1, rows, 1), width 256.
+kernel void q35_loop_boundary(device const B *h, device const B *proj,
+                              device B *write, device const B *initial,
+                              device const B *scale, device const B *decay,
+                              device B *out, Q35_P, Q35_GROUP, Q35_TID,
+                              Q35_SG, Q35_LANE) {
+  uint H = p[0], flags = p[1];
+  float eps = as_type<float>(p[3]);
+  ulong base = ulong(g.y) * H;
+  device const B *src = flags & 1u ? initial + ulong(p[2] + g.y) * H : h + base;
+  float dot = 0.0f, ww = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    float wv;
+    if (flags & 1u) {
+      wv = q35_bf(float(proj[base + c]) * float(scale[c]));
+      write[base + c] = B(wv);
+    } else {
+      wv = float(write[base + c]);
+    }
+    float r = q35_bf(float(src[c]) * float(decay[c]));
+    dot = fma(r, wv, dot);
+    ww = fma(wv, wv, ww);
+  }
+  float coef = 0.0f;
+  if (flags & 2u) {
+    threadgroup float sm[8];
+    dot = q35_tg_sum(dot, sm, sg, lane, 8u);
+    ww = q35_tg_sum(ww, sm, sg, lane, 8u);
+    coef = dot / (ww + eps);
+  }
+  for (uint c = tid; c < H; c += 256u) {
+    // The same thread wrote write[base + c] above.
+    float wv = float(write[base + c]);
+    float r = q35_bf(float(src[c]) * float(decay[c]));
+    if (flags & 2u)
+      r = q35_bf(r - coef * wv);
+    out[base + c] = B(r + wv);
+  }
+}
+
+// ---- BF16 linear over a range of weight rows --------------------------------------
+// y[r * y_row + y_col + n] = x[r, :] . W[w_row + n, :] for n < N, with the
+// inner loop of quant_bf16_linear_small (8-byte aligned weight rows, K % 8
+// == 0), so the same rows give the same bits. Used for restricted output
+// heads (allowed ID ranges of a tied embedding).
+// p: K, N, M, w_row, y_row, y_col. Grid ((N + 7) / 8, (M + 7) / 8, 1),
+// width 128.
+kernel void q35_linear_range(device const B *x, device const B *w, device B *y,
+                             Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint K = p[0], N = p[1], M = p[2];
+  uint col0 = g.x * 8u + sg * 2u;
+  uint row0 = g.y * 8u;
+  uint rows = min(8u, M > row0 ? M - row0 : 0u);
+  if (!rows || col0 >= N)
+    return;
+  bool has1 = (col0 + 1u) < N;
+  device const B *wr0 = w + ulong(p[3] + col0) * K;
+  device const B *wr1 = has1 ? (wr0 + K) : wr0;
+  float a0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float a1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint k = lane * 8u; k < K; k += 256u) {
+    float4 u0 = float4(*(device const B4 *)(wr0 + k));
+    float4 u1 = float4(*(device const B4 *)(wr0 + k + 4u));
+    float4 v0 = float4(*(device const B4 *)(wr1 + k));
+    float4 v1 = float4(*(device const B4 *)(wr1 + k + 4u));
+    for (uint r = 0; r < rows; ++r) {
+      device const B *xr = x + ulong(row0 + r) * K + k;
+      float4 x0 = float4(*(device const B4 *)(xr));
+      float4 x1 = float4(*(device const B4 *)(xr + 4u));
+      a0[r] = fma(x0.x, u0.x, fma(x0.y, u0.y, fma(x0.z, u0.z, fma(x0.w, u0.w,
+              fma(x1.x, u1.x, fma(x1.y, u1.y, fma(x1.z, u1.z, fma(x1.w, u1.w, a0[r]))))))));
+      a1[r] = fma(x0.x, v0.x, fma(x0.y, v0.y, fma(x0.z, v0.z, fma(x0.w, v0.w,
+              fma(x1.x, v1.x, fma(x1.y, v1.y, fma(x1.z, v1.z, fma(x1.w, v1.w, a1[r]))))))));
+    }
+  }
+  for (uint r = 0; r < rows; ++r) {
+    float s0 = simd_sum(a0[r]), s1 = simd_sum(a1[r]);
+    if (!lane) {
+      device B *yr = y + ulong(row0 + r) * p[4] + p[5];
+      yr[col0] = B(s0);
+      if (has1)
+        yr[col0 + 1u] = B(s1);
+    }
+  }
+}
+
+// ---- Restricted argmax -------------------------------------------------------------
+// Pass 1 (flags bit 2 clear): block g.x of `span` logits -> (value bits,
+// index) of its largest allowed logit, ties to the lowest index; IDs whose
+// bit is clear in `allow` (flags bit 0) or that fall in [lo, hi] (flags bit
+// 1) are skipped. Pass 2 (flags bit 2): reduce `count` pairs into token[0]
+// (UINT_MAX when nothing was allowed).
+// p: count (V or blocks), span, flags, lo, hi.
+// Grid (blocks or 1, 1, 1), width 256.
+static inline bool q35_better(float v, uint i, float best, uint at) {
+  return i != 0xffffffffu &&
+         (at == 0xffffffffu || v > best || (v == best && i < at));
+}
+
+kernel void q35_argmax(device const B *logits, device const uint *allow,
+                       device uint2 *pairs, device uint *token, Q35_P,
+                       Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  uint count = p[0], span = p[1], flags = p[2];
+  float best = -INFINITY;
+  uint at = 0xffffffffu;
+  if (!(flags & 4u)) {
+    uint begin = g.x * span, end = min(count, begin + span);
+    for (uint i = begin + tid; i < end; i += 256u) {
+      if ((flags & 1u) && !((allow[i >> 5] >> (i & 31u)) & 1u))
+        continue;
+      if ((flags & 2u) && i >= p[3] && i <= p[4])
+        continue;
+      float v = float(logits[i]);
+      if (!isnan(v) && q35_better(v, i, best, at)) {
+        best = v;
+        at = i;
+      }
+    }
+  } else {
+    for (uint i = tid; i < count; i += 256u) {
+      uint2 e = pairs[i];
+      float v = as_type<float>(e.x);
+      if (q35_better(v, e.y, best, at)) {
+        best = v;
+        at = e.y;
+      }
+    }
+  }
+  for (uint off = 16u; off; off >>= 1u) {
+    float ov = simd_shuffle_down(best, off);
+    uint oi = simd_shuffle_down(at, off);
+    if (lane + off < 32u && q35_better(ov, oi, best, at)) {
+      best = ov;
+      at = oi;
+    }
+  }
+  threadgroup float sv[8];
+  threadgroup uint si[8];
+  if (!lane) {
+    sv[sg] = best;
+    si[sg] = at;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid)
+    return;
+  for (uint s = 1; s < 8u; ++s)
+    if (q35_better(sv[s], si[s], best, at)) {
+      best = sv[s];
+      at = si[s];
+    }
+  if (flags & 4u)
+    token[0] = at;
+  else
+    pairs[g.x] = uint2(as_type<uint>(best), at);
+}
+
+// ---- Row copy (hidden taps) ---------------------------------------------------------
+// dst[dst_off + i] = src[src_off + i] for i < count (BF16 elements).
+// p: count, src_off, dst_off. Grid ((count + 255) / 256, 1, 1), width 256.
+kernel void q35_copy(device const B *src, device B *dst, Q35_P, Q35_GROUP,
+                     Q35_TID) {
+  uint i = g.x * 256u + tid;
+  if (i < p[0])
+    dst[ulong(p[2]) + i] = src[ulong(p[1]) + i];
+}
