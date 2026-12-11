@@ -6,7 +6,8 @@
 //   [--metallib PATH]
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
-// POST /v1/chat/completions (streaming or not), GET /v1/models, GET /health.
+// POST /v1/chat/completions (streaming or not), GET /v1/models,
+// GET /v1/models/:id, GET /health.
 // One request runs at a time; others wait for the connection to be accepted.
 // IDs are sampled with the request's temperature, top_p, top_k, min_p,
 // presence_penalty and seed (temperature 0 is greedy); a reasoning that
@@ -784,6 +785,39 @@ static void chat(server *s, connection *c, request *r) {
   json_decref(body);
 }
 
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F')
+    return 10 + (c - 'A');
+  return -1;
+}
+
+static void url_decode(const char *src, char *dst, size_t size) {
+  size_t out = 0;
+  for (; *src && out + 1 < size; ++src) {
+    if (*src == '%' && src[1] && src[2]) {
+      int hi = hex_val(src[1]), lo = hex_val(src[2]);
+      if (hi >= 0 && lo >= 0 && (hi || lo)) {
+        dst[out++] = (char)((hi << 4) | lo);
+        src += 2;
+        continue;
+      }
+    }
+    dst[out++] = *src;
+  }
+  dst[out] = 0;
+}
+
+static json_t *model_json(const config *cfg, uint32_t i) {
+  return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i}", "id", cfg->models[i].name,
+                   "object", "model", "created", 0, "owned_by", "quench",
+                   "context_length", (int)cfg->capacity, "max_model_len",
+                   (int)cfg->capacity);
+}
+
 static void handle(server *s, int fd) {
   connection c = {fd, 0};
   request r;
@@ -814,11 +848,18 @@ static void handle(server *s, int fd) {
   } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
     json_t *list = json_array();
     for (uint32_t i = 0; i < s->cfg->model_count; ++i)
-      json_array_append_new(
-          list, json_pack("{s:s,s:s,s:i,s:s,s:i}", "id", s->cfg->models[i].name,
-                          "object", "model", "created", 0, "owned_by", "quench",
-                          "context_length", (int)s->cfg->capacity));
+      json_array_append_new(list, model_json(s->cfg, i));
     respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
+  } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
+             path[8]) {
+    char id[256];
+    url_decode(path + 8, id, sizeof id);
+    int idx = find_model(s->cfg, id);
+    if (idx >= 0)
+      respond_json(&c, 200, model_json(s->cfg, (uint32_t)idx));
+    else
+      respond_error(&c, 404, "invalid_request_error", "model_not_found",
+                    "model not found");
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
   } else {
