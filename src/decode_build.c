@@ -2,6 +2,7 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_graph.h"
+#include "dflash.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -91,7 +92,7 @@ typedef struct {
   uint32_t q_proj, k_proj, v_proj, o_proj, q_norm, k_norm;
   uint32_t mlp_conv_base, mlp_conv_proj;
   uint32_t gate_proj, up_proj, down_proj;
-  uint32_t keys, values; // [2, capacity, 128] BF16
+  uint32_t keys, values; // [2, QD_DFLASH_WINDOW, 128] BF16
 } dflash_layer;
 
 typedef struct {
@@ -739,7 +740,7 @@ int qd_prepare(qd_model *m) {
                          "dflash.layers.%u.mlp.up_proj.weight", l);
       dl->down_proj = need(m, (uint64_t)HIDDEN * 6144 * 2,
                            "dflash.layers.%u.mlp.down_proj.weight", l);
-      uint64_t kv_bytes = 2ull * m->capacity * 128 * 2;
+      uint64_t kv_bytes = 2ull * QD_DFLASH_WINDOW * 128 * 2;
       dl->keys = role(m, kv_bytes, "dflash.layers.%u.keys", l);
       dl->values = role(m, kv_bytes, "dflash.layers.%u.values", l);
     }
@@ -750,12 +751,12 @@ int qd_prepare(qd_model *m) {
     m->dflash_ids = role(m, 16 * 4, "dflash.ids");
     m->dflash_proj_h = role(m, 16 * 256 * 2, "dflash.proj_h");
     m->dflash_topk_p1_vals =
-        role(m, 7ull * 64 * 64 * 4, "dflash.topk_p1_vals");
+        role(m, 7ull * 64 * QD_DFLASH_TOPK * 4, "dflash.topk_p1_vals");
     m->dflash_topk_p1_ids =
-        role(m, 7ull * 64 * 64 * 4, "dflash.topk_p1_ids");
+        role(m, 7ull * 64 * QD_DFLASH_TOPK * 4, "dflash.topk_p1_ids");
     m->dflash_topk_p1_bad = role(m, 7ull * 64 * 4, "dflash.topk_p1_bad");
-    m->dflash_topk_vals = role(m, 7ull * 64 * 4, "dflash.topk_vals");
-    m->dflash_topk_ids = role(m, 7ull * 64 * 4, "dflash.topk_ids");
+    m->dflash_topk_vals = role(m, 7ull * QD_DFLASH_TOPK * 4, "dflash.topk_vals");
+    m->dflash_topk_ids = role(m, 7ull * QD_DFLASH_TOPK * 4, "dflash.topk_ids");
     m->dflash_topk_meta = role(m, 7ull * 4, "dflash.topk_meta");
   }
   if (m->error[0])
@@ -2011,7 +2012,7 @@ static inline uint32_t f32_bits(float v) {
 }
 
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
-                       uint32_t rows, int verify, int logits, qd_op *ops,
+                       uint32_t rows, int verify, int logits, int capture, qd_op *ops,
                        uint32_t max, uint32_t *count) {
   *count = 0;
   m->error[0] = 0;
@@ -2069,7 +2070,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
       streams = ple_block(m, streams, position, rows);
     }
     hyper_out h = hyper_rows(m, &l->attn_hyper, streams, incoming, 0, 0, 0, rows);
-    if (m->has_dflash) {
+    if (capture && m->has_dflash) {
       for (uint32_t t = 0; t < 5; ++t) {
         if (m->dflash_tap_layers[t] == i) {
           OP(m, "dflash_capture_tap", B(h.mixed, m->dflash_taps),
@@ -2214,6 +2215,8 @@ int qd_model_has_quant_kv(const qd_model *m) {
 
 void qd_model_dflash(qd_model *m, uint32_t mask_token_id,
                      const uint32_t tap_layers[5]) {
+  _Static_assert(QD_MAX_CHUNK <= QD_DFLASH_WINDOW, "concurrent ring writes must be unique");
+  _Static_assert((QD_DFLASH_WINDOW & (QD_DFLASH_WINDOW - 1)) == 0, "power-of-two ring");
   m->has_dflash = 1;
   m->dflash_mask_token = mask_token_id;
   memcpy(m->dflash_tap_layers, tap_layers, sizeof m->dflash_tap_layers);
@@ -2250,13 +2253,20 @@ uint64_t qd_model_scratch_bytes(const qd_model *m) { return m->scratch_bytes; }
 
 int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
              uint32_t max, uint32_t *count) {
-  return build_trunk(m, position, bank, 1, 0, 1, ops, max, count);
+  return build_trunk(m, position, bank, 1, 0, 1, 1, ops, max, count);
 }
 
 int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t rows, int logits, qd_op *ops, uint32_t max,
                      uint32_t *count) {
-  return build_trunk(m, position, bank, rows, 0, logits, ops, max, count);
+  return build_trunk(m, position, bank, rows, 0, logits, 1, ops, max, count);
+}
+
+int qd_build_prefill_chunk(qd_model *m, uint32_t position, uint32_t bank,
+                           uint32_t rows, uint32_t remaining, qd_op *ops,
+                           uint32_t max, uint32_t *count) {
+  return build_trunk(m, position, bank, rows, 0, remaining == 0,
+                     remaining < QD_DFLASH_WINDOW, ops, max, count);
 }
 
 int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
@@ -2270,7 +2280,7 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
   *count = 0;
   if (!m->prepared || (!m->has_head && !m->has_dflash))
     return fail(m, "no prepared draft head");
-  return build_trunk(m, position, bank, rows, 1, 0, ops, max, count);
+  return build_trunk(m, position, bank, rows, 1, 0, 1, ops, max, count);
 }
 
 // fuse_inputs: centered norms, the two Q8 FCs and their BF16 sum. The hidden
@@ -2580,7 +2590,7 @@ static void emit_dflash_commit(qd_model *m, uint32_t position, uint32_t rows) {
       const dflash_layer *dl = &m->dflash_layer[l];
       OP(m, "dflash_k_norm_rope_append",
          B(k_tmp[l], v_tmp[l], dl->k_norm, dl->keys, dl->values),
-         P(rows, position, m->capacity), 2, gy_norm, 1, 32);
+         P(rows, position, QD_DFLASH_WINDOW), 2, gy_norm, 1, 32);
     }
   } else {
     uint32_t padded = (rows + 63u) / 64u * 64u;
@@ -2600,7 +2610,7 @@ static void emit_dflash_commit(qd_model *m, uint32_t position, uint32_t rows) {
          P(HIDDEN, 256, padded), 256 / 64, padded / 64, 1, 128);
       OP(m, "dflash_k_norm_rope_append",
          B(k_tmp, v_tmp, dl->k_norm, dl->keys, dl->values),
-         P(rows, position, m->capacity), 2, rows, 1, 32);
+         P(rows, position, QD_DFLASH_WINDOW), 2, rows, 1, 32);
     }
   }
 }
@@ -2610,7 +2620,9 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
     fail(m, "no prepared DFlash2 draft model");
     return;
   }
-  if (prefix_len > m->capacity || prefix_len + 8 > QD_POSITION_LIMIT) {
+  // Mask slots past the request end only use block-local K/V. Absolute
+  // positions for RoPE need no entries in the target's context buffers.
+  if (prefix_len >= m->capacity || prefix_len >= QD_POSITION_LIMIT) {
     fail(m, "DFlash2 draft prefix %u is outside the decode graph", prefix_len);
     return;
   }
@@ -2660,7 +2672,7 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
        P(8, prefix_len), 18, 8, 1, 32);
     OP(m, "dflash_attn_sliding",
        B(q_rot, k_rot, v_blk, dl->keys, dl->values, attn_out),
-       P(prefix_len, m->capacity, 8), 16, 8, 1, 256);
+       P(prefix_len, QD_DFLASH_WINDOW, 8), 16, 8, 1, 256);
     OP(m, "dflash_bf16_linear_small", B(attn_out, dl->o_proj, h_b),
        P(HIDDEN, HIDDEN, 8), HIDDEN / 8, 1, 1, 128);
     OP(m, "dflash_grouped_conv", B(h_b, delta, dl->attn_conv_base, h_c),
@@ -2697,11 +2709,11 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
   OP(m, "dflash_bf16_linear_small",
      B(h_a, m->dflash_hidden_proj, m->dflash_proj_h),
      P(HIDDEN, 256, 7), 256 / 8, 1, 1, 128);
-  OP(m, "vocab_topk_pass1",
+  OP(m, "vocab_topk_pass1_16",
      B(scores7, m->dummy, m->dflash_topk_p1_vals, m->dflash_topk_p1_ids,
        m->dflash_topk_p1_bad),
      P(VOCAB, 64, 0, 0), 64, 7, 1, 256);
-  OP(m, "vocab_topk_pass2",
+  OP(m, "vocab_topk_pass2_16",
      B(m->dflash_topk_p1_vals, m->dflash_topk_p1_ids, m->dflash_topk_p1_bad,
        m->dflash_topk_vals, m->dflash_topk_ids, m->dflash_topk_meta),
      P(64, 0), 1, 7, 1, 256);

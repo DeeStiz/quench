@@ -350,8 +350,7 @@ kernel void dflash_k_norm_rope_append(device const B *k_in,
   if (row >= p[0])
     return;
   uint pos_u = p[1] + row;
-  if (pos_u >= cap)
-    return;
+  // Position is absolute for RoPE. Only the physical ring address wraps.
   ulong src_off = (ulong(row) * 2u + kv) * 128u;
   device const B *ks = k_in + src_off;
   device const B *vs = v_in + src_off;
@@ -373,7 +372,7 @@ kernel void dflash_k_norm_rope_append(device const B *k_in,
   float a1 = pos / precise::pow(10000000.f, float(d1) / 64.f);
   float c1 = precise::cos(a1), s1 = precise::sin(a1);
 
-  ulong dst_off = (ulong(kv) * ulong(cap) + ulong(pos_u)) * 128u;
+  ulong dst_off = (ulong(kv) * ulong(cap) + ulong(pos_u & (cap - 1u))) * 128u;
   device B *kd = k_cache + dst_off;
   device B *vd = v_cache + dst_off;
   kd[d0] = B(fma(x0, c0, -y0 * s0));
@@ -399,7 +398,7 @@ kernel void dflash_attn_sliding(device const B *q, device const B *k_blk,
   uint qh = g.x, row = g.y, prefix_len = p[0], cap = p[1];
   uint kv = qh >> 3;
   uint q_pos = prefix_len + row;
-  uint win_start = q_pos >= 2047u ? q_pos - 2047u : 0u;
+  uint win_start = q_pos >= cap ? q_pos + 1u - cap : 0u;
   uint col = lane * 4u;
 
   float4 qv = float4(*(device const B4 *)(q + (ulong(row) * 16u + qh) * 128u + col)) *
@@ -412,7 +411,7 @@ kernel void dflash_attn_sliding(device const B *q, device const B *k_blk,
   for (uint k_pos = win_start + sg; k_pos <= q_pos; k_pos += 8u) {
     float4 kv4, vv4;
     if (k_pos < prefix_len) {
-      ulong off = cache_base + ulong(k_pos) * 128u;
+      ulong off = cache_base + ulong(k_pos & (cap - 1u)) * 128u;
       kv4 = float4(*(device const B4 *)(k_cache + off));
       vv4 = float4(*(device const B4 *)(v_cache + off));
     } else {

@@ -1,4 +1,5 @@
 #pragma once
+#include "engine.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,11 +38,11 @@ typedef struct {
 int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 
 // One-row decode graph for the Qwen4 text model: the last position of a graph
-// stays within QD_POSITION_LIMIT, the attention cache limit of the Python
-// runner. Fused experts; dense attention below 1,024 keys, masked partitions
+// stays within QD_POSITION_LIMIT, including up to 128 output positions
+// after a full 65,536-token prompt. Fused experts; dense attention below 1,024 keys, masked partitions
 // from 1,024 and selected index blocks from 2,052.
 // QD_VERIFY_ROWS: the most rows one batched verification takes.
-enum { QD_POSITION_LIMIT = 65536, QD_MAX_CHUNK = 2048, QD_VERIFY_ROWS = 8 };
+enum { QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY, QD_MAX_CHUNK = 2048, QD_VERIFY_ROWS = 8 };
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
@@ -62,6 +63,12 @@ const char *qd_error(const qd_model *m);
 int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t rows, int logits, qd_op *ops, uint32_t max,
                      uint32_t *count);
+
+// remaining counts rows until the next save point or prompt end. Skip
+// DFlash taps that cannot survive until then and score only the last chunk.
+int qd_build_prefill_chunk(qd_model *m, uint32_t position, uint32_t bank,
+                           uint32_t rows, uint32_t remaining, qd_op *ops,
+                           uint32_t max, uint32_t *count);
 
 // The largest prefill chunk qd_build_prefill takes: 1 to QD_MAX_CHUNK rows,
 // 8 by default (rows below 8 keep 8). Call before qd_prepare. Owned I/O roles

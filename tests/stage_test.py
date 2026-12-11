@@ -62,6 +62,46 @@ class StageTest(unittest.TestCase):
         self.d = Device("build/stage_device.dylib", "build/stages.metallib")
         self.addCleanup(self.d.close)
 
+    def test_dflash_ring_wraps_values_after_two_windows(self):
+        d = self.d
+        heads, width, rows = 2, 128, 5
+        source = np.arange(rows * heads * width, dtype=np.uint16).reshape(rows, heads, width)
+        zeros = np.zeros_like(source)
+        cache = [d.alloc(heads * 2048 * width * 2) for _ in range(2)]
+        buffers = [d.upload(zeros), d.upload(source), d.upload(zeros[0, 0]), *cache]
+        d.op("dflash_k_norm_rope_append", buffers, [rows, 6142, 2048], (2, 8, 1), 32)
+        d.run()
+        result = d.read(cache[1], (heads, 2048, width), "uint16")
+        np.testing.assert_array_equal(result[:, [2046, 2047, 0, 1, 2]], source.transpose(1, 0, 2))
+
+    def test_draft_top16_matches_full_sort(self):
+        d = self.d
+        vocab, blocks = 248320, 64
+        values = np.random.default_rng(101).normal(size=(4, vocab)).astype(np.float32)
+        values[1].fill(-1)
+        values[2, ::391] = 12  # tied cutoff spanning first-pass blocks
+        values[3, -1] = np.nan
+        bits = (values.view(np.uint32) >> 16).astype(np.uint16)
+        actual = (bits.astype(np.uint32) << 16).view(np.float32)
+        x = d.upload(bits)
+        for k, suffix in ((16, "_16"), (64, "")):
+            partial = [d.alloc(4 * blocks * n * 4) for n in (k, k, 1)]
+            result = [d.alloc(4 * n * 4) for n in (k, k, 1)]
+            d.op("vocab_topk_pass1" + suffix, [x, d.dummy, *partial],
+                 [vocab, blocks, 0, 0], (blocks, 4, 1), 256)
+            d.op("vocab_topk_pass2" + suffix, [*partial, *result],
+                 [blocks, 0], (1, 4, 1), 256)
+            d.run()
+            ids = d.read(result[1], (4, k), "uint32")
+            vals = d.read(result[0], (4, k), "float32")
+            meta = d.read(result[2], (4,), "uint32")
+            for row in range(3):
+                expected = np.argsort(-actual[row], kind="stable")[:k]
+                np.testing.assert_array_equal(ids[row, :k], expected)
+                np.testing.assert_array_equal(vals[row, :k], actual[row, expected])
+                self.assertEqual(meta[row], expected[0])
+            self.assertEqual(meta[3], 0xFFFFFFFF)
+
     def test_short_attention_matches_bf16_reference(self):
         import mlx.core as mx
 

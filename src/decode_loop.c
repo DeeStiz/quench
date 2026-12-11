@@ -891,8 +891,9 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
       return -1;
     }
     uint32_t n;
-    int status = qd_build_prefill(d->model, d->position, d->bank, rows, last,
-                                  d->ops, MAX_OPS, &n);
+    uint32_t remaining = count - done - rows;
+    int status = qd_build_prefill_chunk(d->model, d->position, d->bank, rows,
+                                        remaining, d->ops, MAX_OPS, &n);
     uint32_t *in = stage_data(d->ids);
     int32_t *positions = stage_data(d->positions);
     if (status || !in || !positions) {
@@ -981,7 +982,10 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
         return -1;
       }
     }
-    if (d->dflash && dflash_commit_chunk(d, d->position - rows, rows)) {
+    // The caller ends each segment at a snapshot or the prompt end.
+    // Earlier whole chunks will be fully overwritten before any draft reads.
+    if (d->dflash && remaining < QD_DFLASH_WINDOW &&
+        dflash_commit_chunk(d, d->position - rows, rows)) {
       ple_finish(d);
       qd_model_ple_slot(d->model, 0);
       return -1;
@@ -1961,7 +1965,7 @@ static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
 
 static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
                       int do_draft, int submitted, uint32_t *drafts,
-                      float *slot_conf) {
+                      float *slot_conf, double *selector_s) {
   if (!b->restore_count && !b->flush_delta && !b->commit_rows && !do_draft)
     return 0;
   if (submitted && finish_slot(d, 0))
@@ -1969,6 +1973,7 @@ static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
   memset(b, 0, sizeof *b);
   if (!do_draft)
     return 0;
+  double select_start = selector_s ? now() : 0;
   const uint32_t *meta = stage_data(d->dflash_topk_meta);
   const uint32_t *cids = stage_data(d->dflash_topk_ids);
   const float *unary = stage_data(d->dflash_topk_vals);
@@ -1982,21 +1987,25 @@ static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
       d->broken = 1;
       return fail(d, "nonfinite DFlash2 draft logits");
     }
-    memcpy(d->dflash_cand_ids + (size_t)s * QD_DFLASH_TOPK,
-           cids + (size_t)s * 64, QD_DFLASH_TOPK * sizeof(uint32_t));
   }
+  if (d->sampling)
+    memcpy(d->dflash_cand_ids, cids, sizeof d->dflash_cand_ids);
   float uniforms[QD_DFLASH_SLOTS] = {0};
   if (d->sampling) {
     for (uint32_t s = 0; s < QD_DFLASH_SLOTS; ++s) {
-      float u = (float)sample_uniform(d->sample.seed, d->sample_cursor + s, 3);
+      // Width hysteresis carries information about unused proposals.
+      // Give each block a disjoint range even after early rejection.
+      float u = (float)sample_uniform(d->sample.seed, d->sample_cursor * QD_DFLASH_SLOTS + s, 3);
       if (u >= 1.0f)
         u = 0x1.fffffep-1f;
       uniforms[s] = u;
     }
   }
-  qd_dflash_select(d->dflash, anchor, cids, unary, 64, proj_h, !d->sampling,
+  qd_dflash_select(d->dflash, anchor, cids, unary, QD_DFLASH_TOPK, proj_h, !d->sampling,
                    d->sampling ? d->sample.temperature : 1.0f, uniforms, drafts,
                    d->sampling ? d->dflash_q_probs : NULL, slot_conf);
+  if (selector_s)
+    *selector_s = now() - select_start;
   return 0;
 }
 
@@ -2012,6 +2021,17 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   owed o = {0};
   qd_dflash_block dfb = {0};
   uint32_t n = 0, drafted = 0, last_df_rows = QD_VERIFY_ROWS;
+  const int profile = d->dflash && getenv("QUENCH_PROFILE_DRAFT");
+  double phase_start[QD_PHASES], t_start = 0, gpu_start = 0;
+  struct {
+    uint32_t blocks, kept, reencoded;
+    double draft_gpu, verify_gpu, select, elapsed;
+  } timings[QD_VERIFY_ROWS + 1] = {0};
+  if (profile) {
+    memcpy(phase_start, d->phases, sizeof phase_start);
+    t_start = now();
+    gpu_start = d->gpu_seconds;
+  }
   uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
   copier *c = &d->copy;
   int stopped = 0;
@@ -2052,6 +2072,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     // selector's per-slot confidences.
     d->sample_cursor = n;
     int head_pending, encoded = 0;
+    double block_start_s = profile ? now() : 0;
+    double before_gpu = d->gpu_seconds, selector_s = 0;
     int df_draft = d->dflash && !copied && count > 0;
     uint32_t pre_rows = count + 1;
     if (df_draft && count >= 2 && last_df_rows < pre_rows)
@@ -2088,7 +2110,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     float df_conf[QD_DFLASH_SLOTS] = {0};
     if (d->dflash) {
       if (dflash_end(d, &dfb, pending, df_draft, head_pending, guesses,
-                     df_conf)) {
+                     df_conf, profile ? &selector_s : NULL)) {
         if (encoded)
           stage_discard_slot(1);
         ple_finish(d);
@@ -2110,6 +2132,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       ple_finish(d);
       return -1;
     }
+    double verify_start_gpu = d->gpu_seconds;
     d->overlapped += encoded;
     if (copied)
       ; // only the head's drafts are reported
@@ -2299,6 +2322,16 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     ++blocks;
     proposed += count;
     accepted += keep;
+    if (profile && df_draft) {
+      uint32_t w = count + 1;
+      timings[w].blocks++;
+      timings[w].kept += keep;
+      timings[w].reencoded += (pre_rows != w);
+      timings[w].draft_gpu += verify_start_gpu - before_gpu;
+      timings[w].verify_gpu += d->gpu_seconds - verify_start_gpu;
+      timings[w].select += selector_s;
+      timings[w].elapsed += now() - block_start_s;
+    }
     if (d->dflash) {
       if (copied) {
         ++c->blocks;
@@ -2352,7 +2385,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     }
     int sub = 0;
     if (dflash_begin(d, &dfb, 0, 0, 0, &sub) ||
-        dflash_end(d, &dfb, 0, 0, sub, NULL, NULL))
+        dflash_end(d, &dfb, 0, 0, sub, NULL, NULL, NULL))
       return -1;
   } else {
     if (d->pending_delta) {
@@ -2362,6 +2395,23 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     }
     if (head_submission(d, &o, 0, 0, NULL, NULL))
       return -1;
+  }
+  if (profile) {
+    fprintf(stderr, "dflash tokens=%u blocks=%u wall_ms=%.3f gpu_ms=%.3f "
+                    "phase_ms=", n, blocks, (now() - t_start) * 1e3,
+            (d->gpu_seconds - gpu_start) * 1e3);
+    for (uint32_t i = 0; i < QD_PHASES; ++i)
+      fprintf(stderr, "%s%.3f", i ? "," : "", (d->phases[i] - phase_start[i]) * 1e3);
+    fputc('\n', stderr);
+    for (uint32_t w = 1; w <= QD_VERIFY_ROWS; ++w) {
+      if (!timings[w].blocks)
+        continue;
+      fprintf(stderr, "dflash rows=%u blocks=%u kept=%u changed=%u "
+                      "draft_gpu_ms=%.3f verify_gpu_ms=%.3f selector_ms=%.3f block_ms=%.3f\n",
+              w, timings[w].blocks, timings[w].kept, timings[w].reencoded,
+              timings[w].draft_gpu * 1e3, timings[w].verify_gpu * 1e3,
+              timings[w].select * 1e3, timings[w].elapsed * 1e3);
+    }
   }
   stats[0] = proposed;
   stats[1] = accepted;

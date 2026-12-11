@@ -1,6 +1,7 @@
 // Reusable DSpark block-diffusion + Markov RNN speculative drafter.
 // See dspark.h for interface and dspark.metal for GPU kernels.
 #include "dspark.h"
+#include "verify_width.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1074,31 +1075,6 @@ uint32_t qd_dspark_choose_rows(const float *slot_conf, uint32_t max_rows,
   // On 128-expert top-8 MoE (Inkling-2-Mini), measured round cost T(R) is
   // nearly linear in R: T(R) / T(3) ~= 1.0 + 0.14 * (R - 3) for R in 2..8.
   // Allow dropping down to R=2 when slot 1 confidence is low.
-  const double alpha = sampling ? 0.85 : 0.95;
-  const double floor_p = sampling ? 0.15 : 0.0;
-  const double slope = 0.14;
-  const double switch_cost = 0.025;
-  uint32_t best_r = max_rows;
-  double best_rate = -1.0;
-  double reach = 1.0, expected = 1.0;
-  for (uint32_t r = 1; r <= max_rows; ++r) {
-    if (r >= 2u) {
-      double p = floor_p + alpha * (double)slot_conf[r - 2u];
-      if (p < 0.0)
-        p = 0.0;
-      else if (p > 1.0)
-        p = 1.0;
-      reach *= p;
-      expected += reach;
-      double cost = 1.0 + slope * ((double)r - 3.0);
-      if (r != pre_rows)
-        cost += switch_cost;
-      double rate = expected / cost;
-      if (rate > best_rate) {
-        best_rate = rate;
-        best_r = r;
-      }
-    }
-  }
-  return best_r;
+  return qd_verify_width(slot_conf, 2, max_rows, pre_rows, sampling,
+                         0.85, 0.14, 0.025);
 }

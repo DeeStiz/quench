@@ -29,6 +29,7 @@ void stage_close(void);
 
 enum { VOCAB_IDS = 248320, LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
        SNAPSHOTS = 4, MAX_PARKED = 16,
+       STATE_PARTS = 2 * LAYERS + 1 + 2 * QD_DFLASH_LAYERS,
        // Save points: the rolling state every MARK_EVERY positions of a
        // prefill, so a prompt that shares only part of a conversation
        // restarts from the last point it shares.
@@ -88,13 +89,14 @@ struct qwen4_engine {
   uint32_t *chunks; // MAX_CHUNKS prefill chunk sizes
   double *seconds;  // and their times
   // Prefix reuse (qd_engine_stream). The rolling state is the DeltaNet
-  // convolution and recurrent banks and the PLE convolution window; the
-  // attention and head caches are indexed by position and only appended.
+  // convolution and recurrent banks, the PLE convolution window and the
+  // DFlash ring. Trunk attention and MTP caches only append by position.
   uint32_t state_count;
-  uint32_t state_handles[2][2 * LAYERS + 1]; // per bank
-  uint64_t state_sizes[2 * LAYERS + 1], state_bytes;
+  uint32_t state_handles[2][STATE_PARTS]; // per bank
+  uint64_t state_sizes[STATE_PARTS], state_bytes;
   uint32_t *live; // IDs the trunk holds, live_len of them
   uint32_t live_len;
+  uint32_t greedy_prompt, greedy_budget; // last resident greedy request
   int live_ok; // live_carry is the last fed row's residual
   uint16_t live_carry[8192];
   snapshot snapshots[SNAPSHOTS];
@@ -408,26 +410,6 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
         e->tail_bytes += 4 * c->unit;
     }
   }
-  if (e->dflash) {
-    static const char *const df_names[2] = {"keys", "values"};
-    for (uint32_t l = 0; l < QD_DFLASH_LAYERS; ++l) {
-      for (uint32_t j = 0; j < 2; ++j) {
-        char name[64];
-        uint32_t handle;
-        snprintf(name, sizeof name, "dflash.layers.%u.%s", l, df_names[j]);
-        if (qd_binding(e->model, name, &handle))
-          return -1;
-        cache_part *c = &e->parts[e->part_count++];
-        c->handle = handle;
-        c->heads = 2;
-        c->per = 1;
-        c->unit = 128 * 2;
-        c->stride = capacity * c->unit;
-        if (stage_length(handle) != c->heads * c->stride)
-          return -1;
-      }
-    }
-  }
   return 0;
 }
 
@@ -501,6 +483,21 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
       return model_error(e, "state");
     e->state_handles[1][n] = e->state_handles[0][n];
     e->state_sizes[n++] = 9 * 8192 * 2;
+    // The drafter wraps independently of the trunk. Each exact repeat,
+    // fork, save point and parked conversation needs its own ring image.
+    if (e->dflash) {
+      for (uint32_t l = 0; l < QD_DFLASH_LAYERS; ++l) {
+        for (uint32_t v = 0; v < 2; ++v) {
+          snprintf(name, sizeof name, "dflash.layers.%u.%s", l, v ? "values" : "keys");
+          uint32_t h;
+          if (qd_binding(e->model, name, &h) ||
+              stage_length(h) != 2 * QD_DFLASH_WINDOW * 128 * 2)
+            return fail(error, size, "invalid DFlash2 ring %s", name);
+          e->state_handles[0][n] = e->state_handles[1][n] = h;
+          e->state_sizes[n++] = stage_length(h);
+        }
+      }
+    }
     e->state_count = n;
     for (uint32_t i = 0; i < n; ++i)
       e->state_bytes += e->state_sizes[i];
@@ -593,8 +590,8 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!count || !tokens || count + tokens - 1 > LIMIT ||
-      count + tokens - 1 > o->capacity)
+  if (!count || !tokens || (uint64_t)count + tokens - 1 > LIMIT ||
+      (uint64_t)count + tokens - 1 > o->capacity)
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
                 "capacity",
@@ -678,8 +675,8 @@ void *stage_data(uint32_t handle);
 
 // Copy the rolling state of bank out (save) or in, in parallel across layers.
 static int state_copy(qd_engine *e, uint32_t bank, uint8_t *data, int save) {
-  uint64_t offsets[2 * LAYERS + 1];
-  void *bufs[2 * LAYERS + 1];
+  uint64_t offsets[STATE_PARTS];
+  void *bufs[STATE_PARTS];
   uint64_t off = 0;
   for (uint32_t i = 0; i < e->state_count; ++i) {
     bufs[i] = stage_data(e->state_handles[bank][i]);
@@ -1009,6 +1006,7 @@ static int unpark(qd_engine *e, parked *q) {
     e->snapshots[i].valid = 0;
   memcpy(e->live, q->ids, (size_t)q->len * sizeof *q->ids);
   e->live_len = q->len;
+  e->greedy_prompt = 0;
   e->live_bank = q->bank;
   memcpy(e->live_carry, q->carry, sizeof e->live_carry);
   e->live_ok = 1;
@@ -1049,8 +1047,8 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     return fail(e->error, sizeof e->error, "an earlier request failed");
   if (!o->depth && !e->dflash)
     return fail(e->error, sizeof e->error, "streaming needs an MTP or DFlash2 engine");
-  if (!count || !tokens || count + tokens - 1 > LIMIT ||
-      count + tokens - 1 > o->capacity)
+  if (!count || !tokens || (uint64_t)count + tokens - 1 > LIMIT ||
+      (uint64_t)count + tokens - 1 > o->capacity)
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
                 "capacity %u",
@@ -1128,7 +1126,13 @@ select:
     }
     r->shared = shared = share;
     e->failed = 1;
-    if (here.len > start && park(e, &here, best))
+    // An immediate greedy retry with the same budget regenerates the
+    // resident suffix. Avoid parking an entire duplicate context. Still
+    // restore the prompt and run decode, including all stream callbacks.
+    int retry = source == QD_REUSE_EXACT && here.ids == e->live &&
+                count == e->greedy_prompt && tokens == e->greedy_budget &&
+                (!q->sampling || q->sampling->temperature == 0);
+    if (here.len > start && !retry && park(e, &here, best))
       return fail(e->error, sizeof e->error, "cannot park the conversation");
     if (best) {
       if (best_len == best->len ? unpark(e, best) : unpark_to(e, best, best_len))
@@ -1297,6 +1301,8 @@ select:
     memcpy(e->live, ids, (size_t)count * sizeof *ids);
     memcpy(e->live + count, out, (size_t)(n - 1) * sizeof *out);
     e->live_len = position;
+    e->greedy_prompt = sampling ? 0 : count;
+    e->greedy_budget = tokens;
     e->live_bank = bank;
     memcpy(e->live_carry, qd_decoder_last_hidden(d), sizeof e->live_carry);
     e->live_ok = 1;

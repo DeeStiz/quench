@@ -1976,7 +1976,9 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
           ds_samp.min_p = e->sample.min_p;
           ds_samp.top_k = e->sample.top_k;
           for (uint32_t s = 0; s < max_drafts; ++s) {
-            float u = (float)sample_u(e->sample.seed, n + s, 3);
+            // Width hysteresis carries information about unused proposals.
+            // Give each block a disjoint range even after early rejection.
+            float u = (float)sample_u(e->sample.seed, n * QD_DSPARK_MAX_BLOCK + s, 3);
             if (u >= 1.0f)
               u = 0x1.fffffep-1f;
             ds_samp.uniforms[s] = u;

@@ -194,6 +194,8 @@ static const qd_signature signatures[] = {
     // GPU top-64 and stochastic draft sampling.
     {"vocab_topk_pass1", 5, BIT(2) | BIT(3) | BIT(4), 0},
     {"vocab_topk_pass2", 6, BIT(3) | BIT(4) | BIT(5), 0},
+    {"vocab_topk_pass1_16", 5, BIT(2) | BIT(3) | BIT(4), 0},
+    {"vocab_topk_pass2_16", 6, BIT(3) | BIT(4) | BIT(5), 0},
     {"vocab_topk_sample", 10, BIT(6) | BIT(7) | BIT(8) | BIT(9), 0},
     {"vocab_argmax_rows_p1", 3, BIT(1) | BIT(2), 0},
     {"vocab_argmax_rows_p2", 3, BIT(2), 0},

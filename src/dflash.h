@@ -38,7 +38,7 @@ const uint32_t *qd_dflash_tap_layers(const qd_dflash *df);
 //   uniforms: [7] floats in [0, 1) (used only when !greedy)
 //   draft_ids: [7] output token IDs
 //   q_probs: [7 * 16] output draft probabilities (may be NULL if not needed)
-//   slot_conf: [7] output T=1 top-16 softmax probability of each picked token
+//   slot_conf: [7] output expected T=1 confidence under each proposal
 //              (may be NULL if not needed)
 void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
                       const uint32_t *cand_ids, const float *unary_logits,

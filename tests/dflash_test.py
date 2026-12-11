@@ -1,0 +1,67 @@
+"""Check DFlash2 ring wrap, branching, parking and seeded draws on Metal."""
+import sys
+from pathlib import Path
+
+from prefix_reuse_test import Engine
+from tokenizer_test import reference
+
+
+def main():
+    model, draft, cli, lib = sys.argv[1:]
+    enc = reference(Path(model))
+    text = Path("src/decode_loop.c").read_text()
+    ids = enc.encode(text, disallowed_special=())
+    assert len(ids) > 12000
+    sampling = dict(temperature=0.6, top_p=0.95, top_k=20, seed=117)
+    for kv, chunk in (("nvfp4", 2048), ("bf16", 513)):
+        e = Engine(cli, model, lib, 12288, chunk, park=4, park_bytes=3 << 30,
+                   dflash=draft, kv_cache=kv)
+        try:
+            def run(prompt, reuse=True, splits=()):
+                return e.run(prompt, 48, reuse, splits, sampling=sampling)
+
+            def check(name, a, b):
+                for key in ("out", "proposed", "accepted"):
+                    assert a[key] == b[key], (name, kv, key, a, b)
+                print(kv, name, a["reused"], a["accepted"], a["proposed"], flush=True)
+
+            prompt = ids[:9740]
+            other = ids[10000:12000]
+            # Force the first differing ID at the reference split even
+            # when both code fragments happen to start with whitespace.
+            branch = ids[:9371] + [(ids[9371] + 1) % 10000] + other[:63]
+            fresh = run(prompt, False, [8192])
+            fork = run(branch, False, [8192, 9371])
+            # Clear the non-reused reference branch before creating marks.
+            run(other, False)
+            check("wrap", run(prompt), fresh)
+            exact = run(prompt)
+            assert exact["source"] == 3
+            check("exact", exact, fresh)
+            assert exact["parked"] > 0, exact  # sampling can branch
+            run(other)
+            parked = run(branch)
+            assert parked["source"] == 4 and parked["reused"] == 8192, parked
+            assert parked["fork"] == 9371, parked
+            check("parked mark", parked, fork)
+            run(other)
+            again = run(branch)
+            assert again["reused"] == 9371, again
+            check("restored fork", again, fork)
+            # Use a new sequence, then retry it. Changing the budget
+            # must still preserve the longer suffix for continuation.
+            unique = ids[4800:6400]
+            first = e.run(unique, 24, True)
+            retry = e.run(unique, 24, True)
+            assert retry["source"] == 3 and retry["parked_bytes"] == first["parked_bytes"]
+            check("greedy retry", retry, first)
+            shorter = e.run(unique, 16, True)
+            resumed = e.run(unique + first["out"] + [1], 8, True)
+            assert shorter["source"] == 3 and resumed["source"] == 4, resumed
+            assert resumed["reused"] == len(unique) + 23, resumed
+        finally:
+            e.close()
+
+
+if __name__ == "__main__":
+    main()

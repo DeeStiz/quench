@@ -21,6 +21,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#include <libproc.h>
+#include <mach/mach.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -49,7 +51,7 @@ typedef struct {
   model_slot models[MAX_MODELS];
   uint32_t model_count;
   uint32_t capacity;
-  int reuse;
+  int reuse, omlx_tool_descriptions;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
@@ -77,16 +79,48 @@ static void say(const char *format, ...) {
   fputc('\n', stderr);
 }
 
+// Opt-in diagnostics only. Swap counters cover the host. Footprint,
+// compression and page-ins cover the server process.
+int stage_thermal(void);
+static void profile_memory(const char *event, double writes) {
+  struct rusage_info_v4 usage = {0};
+  task_vm_info_data_t vm = {0};
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  vm_statistics64_data_t stats = {0};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  mach_port_t host = mach_host_self();
+  kern_return_t status = host_statistics64(host, HOST_VM_INFO64,
+                                            (host_info64_t)&stats, &count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (status != KERN_SUCCESS ||
+      task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) != KERN_SUCCESS ||
+      proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage)) {
+    say("profile %s memory unavailable", event);
+    return;
+  }
+  say("profile %s thermal=%d footprint_mib=%.1f compressed_mib=%.1f "
+      "pageins=%llu host_swapins=%llu host_swapouts=%llu send_ms=%.3f",
+      event, stage_thermal(), (double)usage.ri_phys_footprint / (1 << 20),
+      (double)vm.compressed / (1 << 20), (unsigned long long)usage.ri_pageins,
+      (unsigned long long)stats.swapins, (unsigned long long)stats.swapouts,
+      writes * 1e3);
+}
+
 // ---- Connection I/O -------------------------------------------------------
 
 typedef struct {
   int fd;
   int broken; // a write failed: the client has gone
+  int profile;
+  double send_s;
 } connection;
 
 static int send_all(connection *c, const char *data, size_t len) {
   while (len && !c->broken) {
+    double start = c->profile ? now() : 0;
     ssize_t n = write(c->fd, data, len);
+    if (c->profile)
+      c->send_s += now() - start;
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0) {
@@ -614,6 +648,28 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
+  // The pinned oMLX API fills absent top-level parameter descriptions
+  // before invoking the Qwen4 template. Preserve the checkpoint default
+  // unless the operator explicitly requests matching that serialization.
+  if (s->cfg->omlx_tool_descriptions && format == QT_FORMAT_QWEN4) {
+    size_t i;
+    json_t *tool;
+    json_array_foreach(tools, i, tool) {
+      json_t *fn = json_object_get(tool, "function");
+      json_t *params = json_object_get(fn, "parameters");
+      json_t *props = json_object_get(params, "properties");
+      const char *name;
+      json_t *prop;
+      json_object_foreach(props, name, prop) {
+        if (json_is_object(prop) && !json_object_get(prop, "description") &&
+            json_object_set_new(prop, "description", json_string(""))) {
+          respond_error(c, 500, "server_error", NULL, "cannot normalize tool parameters");
+          json_decref(body);
+          return;
+        }
+      }
+    }
+  }
   qt_ids ids = {0};
   if (qc_render(s->tokenizer, messages, tools, &o, &ids, NULL, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
@@ -723,9 +779,13 @@ static void chat(server *s, connection *c, request *r) {
                          .context = &x, .reuse = s->cfg->reuse,
                          .sampling = &sampling};
   qd_engine_result result;
+  if (c->profile)
+    profile_memory("start", c->send_s);
   double start = now();
   int status = qd_engine_stream(s->engine, &q, &result);
   double wall = now() - start;
+  if (c->profile)
+    profile_memory("end", c->send_s);
   if (!status) {
     qc_parser_finish(x.parser);
     if (x.pending.len && !x.stopped_by_string)
@@ -841,7 +901,7 @@ static json_t *model_json(const config *cfg, uint32_t i) {
 }
 
 static void handle(server *s, int fd) {
-  connection c = {fd, 0};
+  connection c = {.fd = fd, .profile = getenv("QUENCH_PROFILE_DRAFT") != NULL};
   request r;
   int status = read_request(&c, &r);
   if (status) {
@@ -908,7 +968,7 @@ static int usage_exit(const char *message) {
           "[--model-name NAME] [--alt-model [NAME=]MODEL] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
-          "[--kv-cache bf16|nvfp4] [--dflash DIR] "
+          "[--kv-cache bf16|nvfp4] [--dflash DIR] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
@@ -946,6 +1006,10 @@ int main(int argc, char **argv) {
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--omlx-tool-descriptions")) {
+      cfg.omlx_tool_descriptions = 1;
+      continue;
+    }
     if (!strcmp(a, "--no-reuse")) {
       cfg.reuse = 0;
       continue;
@@ -1013,7 +1077,7 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < cfg.model_count; ++i)
     cfg.models[i].kv_cache_q4 = kv_cache_q4;
   if (cfg.capacity < 64 || cfg.capacity > QD_ENGINE_MAX_CAPACITY)
-    return usage_exit("capacity outside 64-65,536");
+    return usage_exit("capacity outside 64-65,664");
   signal(SIGPIPE, SIG_IGN);
   char error[512];
   server s = {.cfg = &cfg, .active = 0};

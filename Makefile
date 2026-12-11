@@ -68,6 +68,14 @@ accuracy-test:
 tokenizer-test: build/tokenizer_cli
 	$(PYTHON) tests/tokenizer_test.py $(MODEL) build/tokenizer_cli
 
+# The selector test links the native drafter with Darwin dead stripping.
+build/verify_width_test: $(OBJ)/tests/verify_width_test.o
+	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
+
+.PHONY: verify-width-test
+verify-width-test: build/verify_width_test
+	build/verify_width_test
+
 # Streamed requests with prefix reuse against a fresh engine (GPU).
 .PHONY: reuse-test
 reuse-test: build/stream_cli build/stages.metallib
