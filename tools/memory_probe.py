@@ -90,7 +90,7 @@ class MemoryProbe:
             if os.environ.get("QUENCH_ALLOW_PRESSURE") == "1":
                 print(f"memory probe: {self.failed} (allowed)", file=sys.stderr)
                 return
-            raise RuntimeError("invalid measurement window") from self.failed
+            raise RuntimeError(f"invalid measurement window: {self.failed}") from self.failed
 
     def __exit__(self, exc_type, exc, tb):
         self.stop.set()

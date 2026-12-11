@@ -1,6 +1,22 @@
+# Opt in per machine. Route the complete request once, even with multiple goals.
+# The inner Make and unconfigured hosts use the ordinary dependency graph.
+ifneq ($(and $(wildcard $(HOME)/.config/build-router/quench),$(if $(QUENCH_ROUTED),,yes)),)
+requested := $(or $(MAKECMDGOALS),all)
+export QUENCH_GOALS := $(requested)
+export MODEL
+.PHONY: $(requested) route-quench
+$(requested): route-quench
+route-quench:
+	@quench-build make
+else
+
+.DELETE_ON_ERROR:
 CC = clang
 PYTHON ?= python3.15
 CPPFLAGS += -Iinclude
+ifeq ($(shell uname -s),Linux)
+CPPFLAGS += -D_DEFAULT_SOURCE
+endif
 CFLAGS += -std=c23 -Wall -Wextra -Wconversion -O2
 JSON_CFLAGS = $(shell pkg-config --cflags jansson)
 JSON_LIBS = $(shell pkg-config --libs jansson)
@@ -8,20 +24,44 @@ JSON_LIBS = $(shell pkg-config --libs jansson)
 .PHONY: all test
 all: build/quench build/quench-generate build/quench-server
 
-build/quench: src/inspect.c src/checkpoint.c src/checkpoint.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) src/inspect.c src/checkpoint.c $(LDFLAGS) $(JSON_LIBS) -o $@
+# The server, generator, native test harnesses and dylib share translation
+# units. Keep the inspector and the CLI tools usable without Apple frameworks.
+DEPFLAGS = -MMD -MP -MF $@.d -MT $@
+OBJ := build/obj
+CHAT := $(OBJ)/src/chat.o $(OBJ)/src/tokenizer.o
+CHECKPOINT := $(OBJ)/src/checkpoint.o
+APPLE_LIBS := -framework Foundation -framework Metal
+STRICT = $(filter-out -Wconversion,$(CFLAGS)) -Werror
 
-build/stdbit_test: tests/stdbit_test.c include/stdbit.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LDFLAGS) -o $@
-
-build:
+build $(OBJ)/src $(OBJ)/tests:
 	mkdir -p $@
 
-build/tokenizer_cli: tests/tokenizer_cli.c src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) tests/tokenizer_cli.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
+$(OBJ)/src/%.o: src/%.c Makefile | $(OBJ)/src
+	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-build/chat_cli: tests/chat_cli.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) tests/chat_cli.c src/chat.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
+$(OBJ)/src/stage_device.o: src/stage_device.m Makefile | $(OBJ)/src
+	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
+	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+$(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
+
+build/quench: $(OBJ)/src/inspect.o $(CHECKPOINT)
+build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(OBJ)/src/tokenizer.o
+build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
+build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
+build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(CHECKPOINT)
+build/quench build/tokenizer_cli build/chat_cli build/loop_test build/nemotron_h_manifest_cli:
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
+build/stdbit_test: $(OBJ)/tests/stdbit_test.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: portable-test accuracy-test
+portable-test: test loop-test accuracy-test
+accuracy-test:
+	$(PYTHON) tests/check_accuracy_test.py
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test
@@ -40,9 +80,6 @@ reuse-test: build/stream_cli build/stages.metallib
 .PHONY: sampling-test loop-test
 sampling-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/sampling_test.py $(MODEL) build/stream_cli build/stages.metallib
-
-build/loop_test: tests/loop_test.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror $(JSON_CFLAGS) tests/loop_test.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
 
 loop-test: build/loop_test
 	build/loop_test
@@ -78,8 +115,8 @@ router-probe: build/router_gate build/router.metallib
 build/router_gate: src/router_gate.m | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework Metal $< -o $@
 
-build/router.air: src/router.metal | build
-	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
+build/router.air: src/router.metal Makefile | build
+	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
@@ -89,40 +126,29 @@ STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air
 stage-probe: build/stage_device.dylib build/stages.metallib
 
 ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/dspark.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c src/nemotron_h.c src/nemotron_h_config.c
-ENGINE_HEADERS := src/checkpoint.h src/decode_graph.h src/dflash.h src/dspark.h src/engine.h src/adapter.h src/inkling2.h src/nemotron_h.h
+ENGINE_OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(ENGINE_SOURCES))))
 
-build/stage_device.dylib: $(ENGINE_SOURCES) $(ENGINE_HEADERS) | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) $(JSON_LIBS) -o $@
+build/stage_device.dylib: $(ENGINE_OBJECTS)
+	$(CC) $(LDFLAGS) -dynamiclib -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
-build/stream_cli: $(ENGINE_SOURCES) tests/stream_cli.c $(ENGINE_HEADERS) | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/stream_cli.c $(JSON_LIBS) -o $@
-
-# The OpenAI-compatible chat server.
-build/quench-server: $(ENGINE_SOURCES) src/server_main.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h $(ENGINE_HEADERS) | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/server_main.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
-
-# One greedy request from token IDs, without Python.
-build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c $(ENGINE_HEADERS) | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/generate_main.c $(JSON_LIBS) -o $@
+build/stream_cli: $(ENGINE_OBJECTS) $(OBJ)/tests/stream_cli.o
+build/quench-server: $(ENGINE_OBJECTS) $(OBJ)/src/server_main.o $(CHAT)
+build/quench-generate: $(ENGINE_OBJECTS) $(OBJ)/src/generate_main.o
+build/stream_cli build/quench-server build/quench-generate:
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
 # Match the safe floating-point ordering and fast elementary functions used by
 # the pinned short hyper-connection kernels.
 build/hc_short.air: STAGE_MATH = -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast
 STAGE_MATH = -fno-fast-math -ffp-contract=off
-$(STAGE_AIR): build/%.air: src/%.metal | build
-	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 $(STAGE_MATH) -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
+$(STAGE_AIR): build/%.air: src/%.metal Makefile | build
+	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 $(STAGE_MATH) -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
-build/stages.air build/delta.air build/sparse.air build/staged.air build/ple.air build/dense_attention.air: src/bf16_gate.h
-build/sparse.air build/dense_attention.air build/kv_attention.air build/quant_decode.air build/dspark.air build/inkling2.air: src/nvfp4.h
-build/weight_touch.air: src/weight_touch.h
-build/stages.air build/vocabulary.air build/ple.air build/quant_decode.air build/dspark.air build/inkling2.air build/nemotron_h.air: src/file_affine.h
+# Include only files produced by a previous successful compilation.
+-include $(wildcard $(OBJ)/src/*.o.d $(OBJ)/tests/*.o.d build/*.air.d)
 
-# Nemotron-H config and every tensor role against the safetensors headers
-# (CPU only: no Metal, no tensor payloads). MODEL defaults to the pinned pack.
+# CPU-only manifest validation uses the pinned pack on the model host.
 NEMOTRON_H_MODEL ?= $(HOME)/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit
-build/nemotron_h_manifest_cli: tests/nemotron_h_manifest_cli.c src/nemotron_h_config.c src/nemotron_h.h src/checkpoint.c src/checkpoint.h | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror $(CPPFLAGS) $(JSON_CFLAGS) tests/nemotron_h_manifest_cli.c src/nemotron_h_config.c src/checkpoint.c $(JSON_LIBS) -o $@
-
 .PHONY: nemotron-h-manifest
 nemotron-h-manifest: build/nemotron_h_manifest_cli
 	build/nemotron_h_manifest_cli "$(NEMOTRON_H_MODEL)"
@@ -149,3 +175,5 @@ forward-test: stage-test
 
 build/command_times.dylib: tools/command_times.m | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -framework Foundation -framework Metal $< -o $@
+
+endif
