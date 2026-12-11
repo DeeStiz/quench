@@ -1,6 +1,8 @@
 # ACE-Music-V1-Flash in Quench (design)
 
 Status: in progress on `feat/ace-music`. Nothing here has run on real weights.
+`build/quench-music` (below) composes every stage in one process; its CPU paths are checked
+against upstream, its GPU paths are written but not yet run (see "Validation status").
 
 Checkpoint: `ACE-Music/ACE-Music-V1-Flash@cbb0eeb497e34a60f384457fe0ba91754ed1bcf6` in
 `~/models/ACE-Music-V1-Flash` (Apple-silicon set: `lm/`, `drafter/`, `dit/`, `decoder/`;
@@ -78,7 +80,8 @@ points.
 | ACE stage heads as engine head restrictions (plan, abc, music) | `src/ace_head.{h,c}` | ACE LM stages |
 | Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c,metal}` | DiT, future diffusion models (image, video, audio) |
 | Audio DSP: conv / transposed conv, snake, iSTFT, overlap-add; WAV/PCM output | `src/audio_dsp.{h,c,metal}`, `src/audio_io.{h,c}` | ACE decoder, future vocoders and codecs |
-| ACE components and pipeline: stage prompts and masks, DiT, decoder, windows, `quench-music` CLI | `src/ace_*.{h,c,metal}`, `src/music_main.c` | ACE only |
+| CPU sampling over an engine's last-row logits (windowed penalty, temperature, top-k, top-p) | `src/logit_sampler.{h,c}` | any pipeline that samples on the host |
+| ACE components and pipeline: stage prompts and masks, plan YAML subset and DiT condition text (`ace_condition`), DiT, decoder, window schedule and PCM timeline (`ace_timeline`), `quench-music` CLI | `src/ace_*.{h,c,metal}`, `src/music_main.c`, `mk/ace_music.mk` | ACE only |
 
 The token-in/token-out adapter boundary (`qd_adapter_ops`) carries only the language model. The
 DiT and the decoder are component APIs composed by the pipeline, not chat models; the chat
@@ -102,6 +105,64 @@ component closes: size and order components for the whole session.
 looped) and a small audio decoder on one session for three rounds, with another component's
 op pending during two of them, and requires bit-identical IDs, logits, taps and PCM to each
 component on a device of its own.
+
+## build/quench-music
+
+One process, one stage session: the Qwen3.5 engine (`qd_engine_open_in_session`), the DiT
+(`ace_dit_open_in_session`) and the decoder (borrowed around `ace_decoder_open`), opened in that
+order and resident until exit.
+
+    quench-music --model ~/models/ACE-Music-V1-Flash --caption "..." --lyrics "..." -o song.wav
+                 [--seed N] [--greedy] [--plan FILE] [--codes FILE] [--max-duration S]
+                 [--steps N --sampler ab3 --cfg 1 --redo 16] [--dump DIR] [--dry-run]
+
+1. Prompt: `ace_prepare_user_prompt` + "\n\n# Reference\nnone\nuse_abc: false" +
+   `ace_build_chat_prompt`, encoded with the LM tokenizer (special tokens recognized).
+2. Plan stage (plan head, stops `</think>`, EOS, `<|im_end|>`; at most 1,024 IDs): the text
+   through `</think>` must parse (`ace_parse_plan`) and carry a numeric duration, else the
+   stage is retried with seed + 1,000,003 per attempt, up to 5 (greedy: once). The DiT duration
+   is upstream's automatic one (max(30, min(plan, 600))) capped at `--max-duration`; when it
+   differs from the plan's, the plan's duration value is rewritten (`replace_cot_duration`).
+3. Music stage: chat + plan + "\n\n" re-encoded; music head; stops EOS / `<|im_end|>`; budget
+   floor(25 x max duration) codes (15,000 by default).
+4. Condition: `format_condition` texts (plan caption or the user's, bpm, metre, key,
+   ceil(duration), language line) encoded with the DiT tokenizer and truncated to 512 / 2,048.
+5. Windows: `ace_song_next` with every code known (first 256 frames, then 512 new with a 256-frame
+   overlap, redo 16), each rendered by `ace_dit_generate` with the song's noise (seeded
+   SplitMix64 normals or `--noise`), decoded from the first unpublished sample, and accepted by
+   `ace_song_accept` (upstream `Timeline.accept`: linear cross-fade of the pending tail,
+   publication up to the window's stable boundary); `ace_song_finish` publishes the rest. Staged
+   rendering publishes the same PCM as the streamed schedule: the window boundaries are the
+   same and a final window publishes what a non-final one leaves pending.
+
+Sampling: upstream's defaults per stage (plan T 1.0, top-k 30, top-p 0.9; music T 1.0, top-k 100,
+top-p 0.95, penalty 1.2 over the last 50 IDs; `--plan-sampling` / `--music-sampling` override),
+drawn on the CPU from the engine's BF16 logits restricted to the stage head
+(`src/logit_sampler.h`); seeds: plan = seed (+ retries), music = seed + 1. `--greedy` uses the
+engine's restricted argmax.
+
+Differences from upstream, all deliberate and documented in the CLI: no ABC stage
+(`use_abc: false`; upstream's default writes a score first), no DSpark drafter, no "given"
+plan fields (bpm, key, metre, duration forced into the plan), a different random generator
+(sampled IDs and the DiT noise never equal upstream's for a seed), the plan YAML subset of
+`src/ace_condition.h` (block scalars, flow collections, anchors, tags and multi-line quoted
+scalars are refused as an unusable plan), `--language` (default en) where upstream would run
+py3langid on the lyrics, and staged rather than concurrent LM/audio execution.
+
+## Validation status (quench-music)
+
+CPU, passing: `make ace-music-test` (`quench-music --dry-run` on 7 cases: LM prompt IDs, music
+prefix IDs, plan rewrite, DiT duration, caption/lyric texts and DiT IDs equal upstream's
+contract + conditions + HF tokenizers, from the real checkpoint's tokenizer files),
+`make ace-condition-test` (82 plans parsed as PyYAML does, 6 rejected as upstream rejects them, 6
+outside the subset refused, 996 condition texts byte-exact), `make ace-timeline-test` (the PCM
+timeline publishes upstream `Timeline`'s PCM bit for bit over 20 windows of 8 songs).
+
+GPU, written, **not yet run** (`make ace-music-gpu-test`, tiny random fixtures: a looped LM with
+the real 280,845-ID vocabulary, a DiT with the real 248,320-ID text vocabulary, a width-4
+decoder): plan and music IDs against `qwen35_cli` under the same heads, the song latent against
+`quench-dit --stream` bit for bit, windows and WAV against upstream's `Timeline` and MLX decoder
+(SNR >= 100 dB), `--codes` reproducing the WAV byte for byte, and sampling reproducibility.
 
 ## Synthetic Qwen3.5 parity gates
 
