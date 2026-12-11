@@ -21,7 +21,8 @@ qwen35-manifest: build/qwen35_manifest_cli
 
 # Per-op GPU parity on MB-sized synthetic buffers against MLX (CPU device).
 QWEN35_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
-QWEN35_TMP ?= $(or $(TMPDIR),/tmp)/qwen35-test
+# Per worktree, so parallel worktrees do not overwrite each other's fixtures.
+QWEN35_TMP ?= $(or $(TMPDIR),/tmp)/qwen35-test-$(notdir $(CURDIR))
 build/qwen35_cli: $(ENGINE_SOURCES) tests/qwen35_cli.c $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/qwen35_cli.c $(JSON_LIBS) -o $@
 
@@ -34,10 +35,14 @@ qwen35-ops-test: build/stage_device.dylib build/stages.metallib
 	$(QWEN35_PYTHON) tests/qwen35_ops_reference.py "$(QWEN35_TMP)/ops"
 	$(QWEN35_PYTHON) tests/qwen35_ops_test.py "$(QWEN35_TMP)/ops" build/stage_device.dylib build/stages.metallib
 
-# Whole-model greedy parity on a tiny synthetic checkpoint (GPU, short).
-qwen35-parity-test: build/qwen35_cli build/quench-generate build/stages.metallib
+# Whole-model parity on tiny synthetic checkpoints: Quench's outputs (GPU, short,
+# under the GPU guard), then the gates against a float32 oracle (CPU), with the
+# ACE stage heads from the pinned tokenizer (tokenizer files only).
+qwen35-parity-test: build/qwen35_cli build/quench-generate build/stages.metallib build/ace_head_cli
 	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
-	$(QWEN35_PYTHON) tests/qwen35_parity_test.py "$(QWEN35_TMP)/model" build
+	build/ace_head_cli "$(ACE_MODEL)/lm" 280845 > "$(QWEN35_TMP)/ace_heads.json"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_parity_test.py run "$(QWEN35_TMP)/model" build "$(QWEN35_TMP)/parity" --ace-heads "$(QWEN35_TMP)/ace_heads.json"
+	$(QWEN35_PYTHON) tests/qwen35_parity_test.py check "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/parity" --ace-ref "$(ACE_MUSIC_REF)"
 
 # Two Qwen3.5 engines and the audio decoder borrowing one stage session
 # (GPU, short; tiny synthetic checkpoints from the parity fixture).
@@ -45,5 +50,5 @@ build/qwen35_session_cli: $(ENGINE_SOURCES) $(AUDIO_SOURCES) tests/qwen35_sessio
 	$(AUDIO_CC) $(ENGINE_SOURCES) $(AUDIO_SOURCES) tests/qwen35_session_cli.c $(JSON_LIBS) -o $@
 
 qwen35-session-test: build/qwen35_session_cli build/stages.metallib
-	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
-	$(QWEN35_PYTHON) tests/qwen35_session_test.py "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/session" build
+	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/session-model" --ace-vocab 0
+	$(QWEN35_PYTHON) tests/qwen35_session_test.py "$(QWEN35_TMP)/session-model" "$(QWEN35_TMP)/session" build

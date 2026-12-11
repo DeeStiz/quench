@@ -5,11 +5,14 @@
 //             "loop_depth": N}}
 //   {"ids": [...], "max_tokens": N, "splits": [...], "stops": [...],
 //    "head": {"allow": [[first, last], ...], "block": [[first, last], ...]},
-//    "taps": [logical layers], "logits": bool}
+//    "taps": [logical layers], "logits": bool, "dump": PATH}
 //   {"close": true}
 // and prints one JSON line per command: generated IDs, with "logits" each
 // step's BF16 logits (uint16 bit patterns; with allow ranges only allowed
-// entries), and with "taps" the last forward's tap rows.
+// entries), and with "taps" the last forward's tap rows. With "dump" the
+// logits (steps x vocab) go to PATH.logits and the taps (in order, each
+// rows x width, listed in "tap_shapes") to PATH.taps as raw little-endian
+// uint16 instead of JSON.
 #include "../src/adapter.h"
 #include "../src/engine.h"
 
@@ -21,6 +24,8 @@
 typedef struct {
   qd_engine *e;
   json_t *out, *logits;
+  FILE *dump;
+  int failed;
 } sink;
 
 static json_t *u16_array(const uint16_t *v, size_t n) {
@@ -34,7 +39,12 @@ static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
   for (uint32_t i = 0; i < count; ++i)
     json_array_append_new(s->out, json_integer(ids[i]));
-  if (s->logits) {
+  if (s->dump) {
+    uint32_t n = 0;
+    const uint16_t *l = qd_engine_logits(s->e, &n);
+    if (!l || fwrite(l, sizeof *l, n, s->dump) != n)
+      s->failed = 1;
+  } else if (s->logits) {
     uint32_t n = 0;
     const uint16_t *l = qd_engine_logits(s->e, &n);
     json_array_append_new(s->logits, l ? u16_array(l, n) : json_null());
@@ -113,19 +123,33 @@ int main(void) {
       qd_id_range *allow = ranges(json_object_get(head, "allow"), &na);
       qd_id_range *block = ranges(json_object_get(head, "block"), &nb);
       qd_head_restriction h = {allow, na, block, nb};
+      const char *dump = json_string_value(json_object_get(c, "dump"));
+      char dump_path[4096];
       sink s = {e, json_array(),
-                json_is_true(json_object_get(c, "logits")) ? json_array() : NULL};
+                json_is_true(json_object_get(c, "logits")) ? json_array() : NULL,
+                NULL, 0};
+      if (dump) {
+        snprintf(dump_path, sizeof dump_path, "%s.logits", dump);
+        s.dump = fopen(dump_path, "wb");
+        s.failed = !s.dump;
+      }
       qd_engine_request q = {
           .ids = ids, .count = count,
           .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .splits = split, .split_count = splits};
       qd_engine_result r;
-      int status = !e || qd_engine_set_head(e, &h) ||
+      int status = !e || s.failed || qd_engine_set_head(e, &h) ||
                    qd_engine_set_taps(e, tap, taps) || qd_engine_stream(e, &q, &r);
+      if (s.dump && fclose(s.dump))
+        s.failed = 1;
+      status = status || s.failed;
       json_t *result;
       if (status) {
-        result = json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine");
+        result = json_pack("{s:s}", "error",
+                           s.failed ? "cannot write the dump"
+                           : e      ? qd_engine_error(e)
+                                    : "no engine");
         json_decref(s.out);
         json_decref(s.logits);
       } else {
@@ -133,9 +157,30 @@ int main(void) {
                            (int)r.generated, "chunks", (int)r.chunks,
                            "first_id_s", r.first_id_s, "decode_s", r.decode_wall_s,
                            "scratch", (json_int_t)r.scratch_bytes);
-        if (s.logits)
+        if (s.logits && !dump)
           json_object_set_new(result, "logits", s.logits);
-        if (taps) {
+        else
+          json_decref(s.logits);
+        if (taps && dump) {
+          snprintf(dump_path, sizeof dump_path, "%s.taps", dump);
+          FILE *f = fopen(dump_path, "wb");
+          json_t *shapes = json_array();
+          for (uint32_t i = 0; i < taps; ++i) {
+            uint32_t rows = 0, width = 0;
+            const uint16_t *v = qd_engine_tap(e, i, &rows, &width);
+            size_t n = v ? (size_t)rows * width : 0;
+            if (f && n && fwrite(v, sizeof *v, n, f) != n) {
+              fclose(f);
+              f = NULL;
+            }
+            json_array_append_new(shapes, json_pack("[i,i]", v ? (int)rows : 0,
+                                                    v ? (int)width : 0));
+          }
+          if (!f || fclose(f))
+            json_object_set_new(result, "error",
+                                json_string("cannot write the tap dump"));
+          json_object_set_new(result, "tap_shapes", shapes);
+        } else if (taps) {
           json_t *t = json_array();
           for (uint32_t i = 0; i < taps; ++i) {
             uint32_t rows = 0, width = 0;

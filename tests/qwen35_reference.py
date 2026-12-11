@@ -7,6 +7,9 @@ HF conv1d [C, 1, K], offset norms):
   OUT_DIR/plain/  config.json + model.safetensors              (no loop)
   OUT_DIR/loop/   the same, plus loop/{config.json, weights.safetensors,
                   initial_state.safetensors}                    (layout [2, 2, 2])
+  OUT_DIR/ace/    the looped model with the ACE LM's 280,845-ID vocabulary (another
+                  random tied embedding, ~144 MB) for the stage head checks at the
+                  real token IDs (--ace-vocab 0 skips it)
   OUT_DIR/reference.json
 The model keeps the production head geometry (attention 8 query / 2 KV heads of
 256 with 64 rotary channels and an output gate, GatedDeltaNet 16 / 16 heads of
@@ -43,6 +46,10 @@ KH, VH, KD, VD, CK = 16, 16, 128, 128, 4
 LAYOUT = [2, 2, 2]
 INITIAL_ROWS = 256
 PROMPTS = [[7], [11, 300, 42, 5, 99, 260, 1], [(i * 37 + 3) % VOCAB for i in range(23)]]
+ACE_VOCAB = 280845
+# Text, control and music-code IDs of the ACE LM's vocabulary (codes from 248077).
+ACE_PROMPTS = [[248045, 872, 198], [248045, 77091, 198, 248068, 1000, 248069, 248079],
+               [(i * 9973 + 11) % ACE_VOCAB for i in range(19)]]
 TOKENS = 12
 EOS = 2
 
@@ -141,6 +148,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out")
     parser.add_argument("--ace-ref", default="~/Worktrees/ace-music-ref")
+    parser.add_argument("--ace-vocab", type=int, default=ACE_VOCAB)
     args = parser.parse_args()
     out = Path(args.out)
     if out.exists():
@@ -157,8 +165,21 @@ def main():
     mx.save_safetensors(str(looped / "loop" / "weights.safetensors"), loop_tensors)
     mx.save_safetensors(str(looped / "loop" / "initial_state.safetensors"),
                         {"initial_state": initial})
+    if args.ace_vocab:
+        ace = out / "ace"
+        shutil.copytree(looped / "loop", ace / "loop")
+        cfg = config()
+        cfg["vocab_size"] = cfg["text_config"]["vocab_size"] = args.ace_vocab
+        cfg["text_config"]["eos_token_id"] = 248044
+        (ace / "config.json").write_text(json.dumps(cfg, indent=1))
+        big = dict(tensors)
+        big["model.language_model.embed_tokens.weight"] = (
+            mx.random.normal((args.ace_vocab, H), key=mx.random.key(7)) * 0.25).astype(BF)
+        mx.save_safetensors(str(ace / "model.safetensors"), big)
+        del big
 
-    ref = {"prompts": PROMPTS, "tokens": TOKENS, "vocab": VOCAB, "hidden": H, "runs": {}}
+    ref = {"prompts": PROMPTS, "tokens": TOKENS, "vocab": VOCAB, "hidden": H, "runs": {},
+           "ace": {"vocab": args.ace_vocab, "prompts": ACE_PROMPTS} if args.ace_vocab else None}
     model = load(plain)
     ref["runs"]["plain"] = [dict(zip(("ids", "logits"), greedy(model, p, TOKENS))) for p in PROMPTS]
 
