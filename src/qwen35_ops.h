@@ -110,6 +110,52 @@ void q35_op_argmax(q35_graph *g, uint32_t logits, uint32_t allow,
 void q35_op_copy(q35_graph *g, uint32_t src, uint32_t dst, uint32_t count,
                  uint32_t src_off, uint32_t dst_off);
 
+// ---- Bidirectional (diffusion) tower entries --------------------------------
+// y[r * y_row + y_off + c] = bf16(y + bias[c]) (bias nonzero), then
+// bf16(. + res[r * res_row + c]) (res nonzero), for c < N; in place.
+void q35_op_bias_add(q35_graph *g, uint32_t y, uint32_t bias, uint32_t res,
+                     uint32_t dummy, uint32_t N, uint32_t y_row,
+                     uint32_t y_off, uint32_t res_row, uint32_t rows);
+// y = bf16(x * bf16(sigmoid(x))) over count BF16 values.
+void q35_op_silu(q35_graph *g, uint32_t x, uint32_t y, uint32_t count);
+// Depthwise conv + SiLU of a whole sequence from a zero state; reverse scans
+// the rows last to first (the output stays in row order).
+void q35_op_conv_silu_dir(q35_graph *g, uint32_t x, uint32_t w, uint32_t y,
+                          uint32_t rows, uint32_t C, uint32_t K,
+                          uint32_t x_row, int reverse);
+// GatedDeltaNet recurrence of a whole sequence from a zero state with the
+// ACE DiT's L2 normalization (rsqrt(sum(x^2) + eps), query times Dk^-0.5) and
+// F32 gates; reverse scans the rows last to first.
+void q35_op_gdn_scan(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b,
+                     uint32_t a_log, uint32_t dt_bias, uint32_t y,
+                     uint32_t rows, uint32_t Hk, uint32_t Hv, uint32_t Dk,
+                     uint32_t Dv, uint32_t x_row, float eps, int reverse);
+// Per head: out_row += scale * softmax(q K^T / sqrt(D)) V against `slots`
+// fixed rows (key, value: [heads, slots, D]); rows query rows starting at
+// element q_off (stride q_row), written from out_off (stride out_row).
+void q35_op_refiner(q35_graph *g, uint32_t q, uint32_t key, uint32_t value,
+                    uint32_t out, uint32_t rows, uint32_t heads,
+                    uint32_t slots, uint32_t D, uint32_t q_row,
+                    uint32_t q_off, uint32_t out_row, uint32_t out_off,
+                    float scale);
+
+// Offset RMSNorm computed in F32 with the F32 weight (1 + w) and one BF16
+// rounding (upstream ACE `_rms`); strided vectors as q35_op_rmsnorm.
+void q35_op_rmsnorm_f32(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,
+                        uint32_t n, float eps, uint32_t vectors,
+                        uint32_t heads, uint32_t in_row, uint32_t in_head,
+                        uint32_t out_row, uint32_t out_head);
+// sum = bf16(x + r) (sum must not alias x or r); normed = the F32 offset
+// RMSNorm of sum.
+void q35_op_add_rmsnorm_f32(q35_graph *g, uint32_t x, uint32_t r, uint32_t w,
+                            uint32_t sum, uint32_t normed, uint32_t H,
+                            float eps, uint32_t rows);
+
+// BF16 addmm with one rounding, writing to a column range of y.
+void q35_op_linear_bias_range(q35_graph *g, uint32_t x, uint32_t w, uint32_t bias,
+                              uint32_t y, uint32_t K, uint32_t N, uint32_t M,
+                              uint32_t y_row, uint32_t y_off);
+
 enum { Q35_ARGMAX_SPAN = 4096 };
 
 #endif

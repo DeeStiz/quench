@@ -557,3 +557,260 @@ kernel void q35_copy(device const B *src, device B *dst, Q35_P, Q35_GROUP,
   if (i < p[0])
     dst[ulong(p[2]) + i] = src[ulong(p[1]) + i];
 }
+
+
+// ==== Diffusion-tower entries (ACE-Music DiT, src/ace_dit.c) ====================
+// Added for bidirectional Qwen3.5 towers; the kernels above are unchanged.
+
+// ---- Bias and residual add over a column range -------------------------------
+// v = y[r * y_row + y_off + c]; with flags bit 0 v = bf16(v + bias[c]); with
+// flags bit 1 v = bf16(v + res[r * res_row + c]). In place, c < N.
+// p: N, y_row, y_off, res_row, flags. Grid ((N + 255) / 256, rows, 1),
+// width 256.
+kernel void q35_bias_add(device B *y, device const B *bias,
+                         device const B *res, Q35_P, Q35_GROUP, Q35_TID) {
+  uint N = p[0], flags = p[4], c = g.x * 256u + tid;
+  if (c >= N)
+    return;
+  ulong i = ulong(g.y) * p[1] + p[2] + c;
+  float v = float(y[i]);
+  if (flags & 1u)
+    v = q35_bf(v + float(bias[c]));
+  if (flags & 2u)
+    v = q35_bf(v + float(res[ulong(g.y) * p[3] + c]));
+  y[i] = B(v);
+}
+
+// ---- SiLU on BF16 (mlx nn.silu: x * sigmoid(x), each op rounded) ------------
+// p: count. Grid ((count + 255) / 256, 1, 1), width 256.
+kernel void q35_silu(device const B *x, device B *y, Q35_P, Q35_GROUP,
+                     Q35_TID) {
+  uint i = g.x * 256u + tid;
+  if (i >= p[0])
+    return;
+  float v = float(x[i]);
+  y[i] = B(v * q35_bf(q35_sigmoid(v)));
+}
+
+// ---- Depthwise conv + SiLU over a whole sequence, either scan direction ------
+// Zero initial state. Forward: y_t = silu(bf16(sum_k w[c, k] x[t - K + 1 + k]));
+// reverse (the conv of the row-reversed sequence, written in original row
+// order): y_t = silu(bf16(sum_k w[c, k] x[t + K - 1 - k])); rows outside
+// [0, rows) are zero. BF16 conv output and MLX's BF16 SiLU, as q35_conv_silu.
+// x: [rows, x_row] (channel c at c); w: [C, K]; y: [rows, C].
+// p: rows, C, K (<= 8), x_row, reverse. Grid ((C + 255) / 256, rows, 1),
+// width 256.
+kernel void q35_conv_silu_dir(device const B *x, device const B *w,
+                              device B *y, Q35_P, Q35_GROUP, Q35_TID) {
+  uint rows = p[0], C = p[1], K = p[2], xs = p[3], rev = p[4];
+  uint c = g.x * 256u + tid, t = g.y;
+  if (c >= C)
+    return;
+  float s = 0.0f;
+  for (uint k = 0; k < K; ++k) {
+    int src = rev ? int(t + K - 1u - k) : int(t + k) - int(K - 1u);
+    float xv = (src >= 0 && src < int(rows)) ? float(x[ulong(src) * xs + c]) : 0.0f;
+    s = fma(float(w[ulong(c) * K + k]), xv, s);
+  }
+  s = q35_bf(s);
+  y[ulong(t) * C + c] = B(s * q35_bf(q35_sigmoid(s)));
+}
+
+// ---- GatedDeltaNet recurrence over a whole sequence (ACE DiT _gdn) -----------
+// Upstream acemusic/backend/mlx/dit.py _gdn numerics, zero initial state, scan
+// forward or (reverse) from the last row to the first:
+//   q = bf16(q * bf16(rsqrt(bf16(bf16(sum q^2) + eps)))) * q_scale (F32)
+//   k = bf16(k * bf16(rsqrt(bf16(bf16(sum k^2) + eps))))
+//   g = exp(-exp(A_log) * softplus(a + dt_bias)) (F32), beta = bf16(sigmoid(b))
+//   S = S * g; kv = S k; S += k * ((v - kv) * beta); y = bf16(S q)
+// conv: [rows, x_row] with q at 0, k at Hk*Dk, v at 2*Hk*Dk; a, b: [rows, Hv];
+// y: [rows, Hv, Dv]. p: rows | reverse << 31, Hk, Hv, Dk (% 32, <= 256), Dv
+// (% 4), x_row, eps_bits, q_scale_bits. Grid (Hv, Dv / 4, 1), width 128.
+static inline float q35_l2_inv(float ss, float eps) {
+  return q35_bf(rsqrt(q35_bf(q35_bf(ss) + eps)));
+}
+
+kernel void q35_gdn_scan(device const B *conv, device const B *a,
+                         device const B *b, device const B *A_log,
+                         device const B *dt_bias, device B *y, Q35_P,
+                         Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint rows = p[0] & 0x7fffffffu, rev = p[0] >> 31;
+  uint Hk = p[1], Hv = p[2], Dk = p[3], Dv = p[4], xs = p[5];
+  float eps = as_type<float>(p[6]), q_scale = as_type<float>(p[7]);
+  uint hv = g.x, hk = hv / (Hv / Hk), dv = g.y * 4u + sg;
+  uint per = Dk / 32u;
+  float s[8];
+  for (uint i = 0; i < 8u; ++i)
+    s[i] = 0.0f;
+  float decay_rate = exp(float(A_log[hv]));
+  float bias = float(dt_bias[hv]);
+  for (uint n = 0; n < rows; ++n) {
+    uint t = rev ? rows - 1u - n : n;
+    device const B *row = conv + ulong(t) * xs;
+    device const B *qr = row + hk * Dk + lane * per;
+    device const B *kr = row + Hk * Dk + hk * Dk + lane * per;
+    float qv[8], kv[8], qq = 0.0f, kk = 0.0f;
+    for (uint i = 0; i < 8u; ++i) {
+      qv[i] = i < per ? float(qr[i]) : 0.0f;
+      kv[i] = i < per ? float(kr[i]) : 0.0f;
+      qq += q35_bf(qv[i] * qv[i]);
+      kk += q35_bf(kv[i] * kv[i]);
+    }
+    float qi = q35_l2_inv(simd_sum(qq), eps);
+    float ki = q35_l2_inv(simd_sum(kk), eps);
+    for (uint i = 0; i < 8u; ++i) {
+      qv[i] = q35_bf(qv[i] * qi) * q_scale;
+      kv[i] = q35_bf(kv[i] * ki);
+    }
+    float x = float(a[ulong(t) * Hv + hv]) + bias;
+    float gate = exp(-decay_rate * q35_softplus(x));
+    float beta = q35_bf(q35_sigmoid(float(b[ulong(t) * Hv + hv])));
+    float v = float(row[2u * Hk * Dk + hv * Dv + dv]);
+    float mem = 0.0f;
+    for (uint i = 0; i < per; ++i) {
+      s[i] *= gate;
+      mem = fma(s[i], kv[i], mem);
+    }
+    mem = simd_sum(mem);
+    float delta = (v - mem) * beta;
+    float o = 0.0f;
+    for (uint i = 0; i < per; ++i) {
+      s[i] = fma(kv[i], delta, s[i]);
+      o = fma(s[i], qv[i], o);
+    }
+    o = simd_sum(o);
+    if (!lane)
+      y[(ulong(t) * Hv + hv) * Dv + dv] = B(o);
+  }
+}
+
+// ---- Attention against fixed key/value rows (ACE DiT refiner) ----------------
+// For query row r (absolute row r0 + g.y) and head h (D channels at
+// q + row * q_row + h * D): d = bf16(softmax(q K_h^T / sqrt(D)) V_h) over the
+// `slots` rows of K_h, V_h ([heads, slots, D], BF16); then in place
+// out[row * out_row + h * D + i] = bf16(out + bf16(d * scale)).
+// p: score_scale_bits (1 / sqrt(D) as F32), slots, D (% 32, <= 256), q_row,
+// q_off (elements), out_row, out_off (elements), scale_bits.
+// Grid (heads, rows, 1), width 32.
+kernel void q35_refiner(device const B *q, device const B *key,
+                        device const B *value, device B *out, Q35_P,
+                        Q35_GROUP, Q35_LANE) {
+  uint slots = p[1], D = p[2];
+  float inv = as_type<float>(p[0]), scale = as_type<float>(p[7]);
+  uint h = g.x, per = D / 32u;
+  device const B *qr = q + p[4] + ulong(g.y) * p[3] + h * D + lane * per;
+  float qv[8], acc[8];
+  for (uint i = 0; i < 8u; ++i) {
+    qv[i] = i < per ? float(qr[i]) : 0.0f;
+    acc[i] = 0.0f;
+  }
+  float m = -INFINITY, l = 0.0f;
+  device const B *kb = key + ulong(h) * slots * D + lane * per;
+  device const B *vb = value + ulong(h) * slots * D + lane * per;
+  for (uint j = 0; j < slots; ++j) {
+    float sc = 0.0f;
+    for (uint i = 0; i < per; ++i)
+      sc = fma(qv[i], float(kb[j * D + i]), sc);
+    sc = simd_sum(sc) * inv;
+    float nm = max(m, sc);
+    float f = exp(m - nm), e = exp(sc - nm);
+    l = l * f + e;
+    for (uint i = 0; i < per; ++i)
+      acc[i] = acc[i] * f + e * float(vb[j * D + i]);
+    m = nm;
+  }
+  device B *o = out + p[6] + ulong(g.y) * p[5] + h * D + lane * per;
+  for (uint i = 0; i < per; ++i) {
+    float d = q35_bf(acc[i] / l);
+    o[i] = B(float(o[i]) + q35_bf(d * scale));
+  }
+}
+
+// ---- RMSNorm in F32 with an F32 offset weight (upstream ACE `_rms`) -------------
+// out = bf16(x * rsqrt(mean(x^2) + eps) * (1 + w)) with (1 + w) kept in F32 and
+// one rounding (mx.fast.rms_norm on F32 input and weight, then astype BF16).
+// Strided vectors as q35_rmsnorm. p: n, eps_bits, heads, in_row, in_head,
+// out_row, out_head. Grid (1, rows * heads, 1), width 256.
+kernel void q35_rmsnorm_f32(device const B *x, device const B *w, device B *out,
+                            Q35_P, Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  uint n = p[0], heads = p[2];
+  float eps = as_type<float>(p[1]);
+  uint row = g.y / heads, head = g.y % heads;
+  device const B *xr = x + ulong(row) * p[3] + ulong(head) * p[4];
+  device B *o = out + ulong(row) * p[5] + ulong(head) * p[6];
+  float sq = 0.0f;
+  for (uint c = tid; c < n; c += 256u) {
+    float v = float(xr[c]);
+    sq = fma(v, v, sq);
+  }
+  threadgroup float sm[8];
+  float inv = rsqrt(q35_tg_sum(sq, sm, sg, lane, 8u) / float(n) + eps);
+  for (uint c = tid; c < n; c += 256u)
+    o[c] = B(float(xr[c]) * inv * (1.0f + float(w[c])));
+}
+
+// ---- Residual add, then the F32 offset RMSNorm ---------------------------------
+// sum = bf16(x + r); normed = bf16(sum * rsqrt(mean(sum^2) + eps) * (1 + w)),
+// F32 weight, one rounding. sum must not alias x or r.
+// p: H, eps_bits. Grid (1, rows, 1), width 256.
+kernel void q35_add_rmsnorm_f32(device const B *x, device const B *r,
+                                device const B *w, device B *sum,
+                                device B *normed, Q35_P, Q35_GROUP, Q35_TID,
+                                Q35_SG, Q35_LANE) {
+  uint H = p[0];
+  float eps = as_type<float>(p[1]);
+  ulong base = ulong(g.y) * H;
+  float sq = 0.0f;
+  for (uint c = tid; c < H; c += 256u) {
+    float v = q35_bf(float(x[base + c]) + float(r[base + c]));
+    sum[base + c] = B(v);
+    sq = fma(v, v, sq);
+  }
+  threadgroup float sm[8];
+  float inv = rsqrt(q35_tg_sum(sq, sm, sg, lane, 8u) / float(H) + eps);
+  for (uint c = tid; c < H; c += 256u) {
+    float v = q35_bf(float(x[base + c]) + float(r[base + c]));
+    normed[base + c] = B(v * inv * (1.0f + float(w[c])));
+  }
+}
+
+// BF16 addmm with a single rounding in the epilogue. p: K, N, M, w_row, y_row, y_col.
+kernel void q35_linear_bias_range(device const B *x, device const B *w,
+                                   device const B *bias, device B *y,
+                                   Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint K = p[0], N = p[1], M = p[2];
+  uint col0 = g.x * 8u + sg * 2u;
+  uint row0 = g.y * 8u;
+  uint rows = min(8u, M > row0 ? M - row0 : 0u);
+  if (!rows || col0 >= N)
+    return;
+  bool has1 = (col0 + 1u) < N;
+  device const B *wr0 = w + ulong(p[3] + col0) * K;
+  device const B *wr1 = has1 ? (wr0 + K) : wr0;
+  float a0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float a1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint k = lane * 8u; k < K; k += 256u) {
+    float4 u0 = float4(*(device const B4 *)(wr0 + k));
+    float4 u1 = float4(*(device const B4 *)(wr0 + k + 4u));
+    float4 v0 = float4(*(device const B4 *)(wr1 + k));
+    float4 v1 = float4(*(device const B4 *)(wr1 + k + 4u));
+    for (uint r = 0; r < rows; ++r) {
+      device const B *xr = x + ulong(row0 + r) * K + k;
+      float4 x0 = float4(*(device const B4 *)(xr));
+      float4 x1 = float4(*(device const B4 *)(xr + 4u));
+      a0[r] = fma(x0.x, u0.x, fma(x0.y, u0.y, fma(x0.z, u0.z, fma(x0.w, u0.w,
+              fma(x1.x, u1.x, fma(x1.y, u1.y, fma(x1.z, u1.z, fma(x1.w, u1.w, a0[r]))))))));
+      a1[r] = fma(x0.x, v0.x, fma(x0.y, v0.y, fma(x0.z, v0.z, fma(x0.w, v0.w,
+              fma(x1.x, v1.x, fma(x1.y, v1.y, fma(x1.z, v1.z, fma(x1.w, v1.w, a1[r]))))))));
+    }
+  }
+  for (uint r = 0; r < rows; ++r) {
+    float s0 = simd_sum(a0[r]), s1 = simd_sum(a1[r]);
+    if (!lane) {
+      device B *yr = y + ulong(row0 + r) * p[4] + p[5];
+      yr[col0] = B(s0 + float(bias[col0]));
+      if (has1)
+        yr[col0 + 1u] = B(s1 + float(bias[col0 + 1u]));
+    }
+  }
+}
