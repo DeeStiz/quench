@@ -74,6 +74,8 @@ points.
 | --- | --- | --- |
 | Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/qwen35_ops.metal`, `src/qwen35_ops.{h,c}` | LM, drafter, DiT tower and text encoders, future Qwen3.5 models |
 | Qwen3.5 LM adapter with optional loop sidecar (`QD_ARCH_QWEN35`), stage head restriction, hidden taps | `src/qwen35.{h,c}`, `src/qwen35_config.c` | plain Qwen3.5 checkpoints, ACE LM |
+| Stage session: one stage device that several components borrow (`qd_engine_open_in_session`) | `src/stage_session.{h,c}` | LM, DiT, decoder in one process |
+| ACE stage heads as engine head restrictions (plan, abc, music) | `src/ace_head.{h,c}` | ACE LM stages |
 | Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c,metal}` | DiT, future diffusion models (image, video, audio) |
 | Audio DSP: conv / transposed conv, snake, iSTFT, overlap-add; WAV/PCM output | `src/audio_dsp.{h,c,metal}`, `src/audio_io.{h,c}` | ACE decoder, future vocoders and codecs |
 | ACE components and pipeline: stage prompts and masks, DiT, decoder, windows, `quench-music` CLI | `src/ace_*.{h,c,metal}`, `src/music_main.c` | ACE only |
@@ -81,6 +83,42 @@ points.
 The token-in/token-out adapter boundary (`qd_adapter_ops`) carries only the language model. The
 DiT and the decoder are component APIs composed by the pipeline, not chat models; the chat
 server is untouched until a separate audio route is designed.
+
+## One process, one stage device
+
+The stage device (`src/stage_device.m`) is process-wide. A host that runs the LM, the DiT
+and the decoder together opens a `qd_stage_session` on a metallib with every component's
+kernels and opens the components on it: `qd_engine_open_in_session` for engines (the Qwen3.5
+adapter implements `open_in_session`), `qd_stage_session_borrow` / `_return` around modules
+without an engine entry point (`ace_decoder_open` / `_close`). While a session is open,
+`qd_engine_open` and a second session are refused, and the session will not close while
+anything still borrows it. Each component records its ops after the device's current op
+list, runs that range and truncates back, so it never runs or drops another component's
+recorded ops; calls are single-threaded. The device cannot free single buffers, so every
+component's weights and scratch stay resident until the session closes, including after the
+component closes: size and order components for the whole session.
+
+`make qwen35-session-test` (GPU, tiny fixtures) interleaves two Qwen3.5 engines (plain and
+looped) and a small audio decoder on one session for three rounds, with another component's
+op pending during two of them, and requires bit-identical IDs, logits, taps and PCM to each
+component on a device of its own.
+
+## Synthetic Qwen3.5 parity gates
+
+Quench's Qwen3.5 adapter and MLX's BF16 reference are two BF16 implementations, each a few
+percent (relative max logit error) from float32 arithmetic on the same weights, and on the
+random tiny fixture many greedy steps have top-2 gaps inside that error. Exact ID equality
+with the BF16 reference is therefore not a gate. `make qwen35-parity-test` runs Quench (GPU,
+under `tests/qwen35_gpu_guard.sh`), then measures it on its own trajectory against the
+upstream model cast to float32 on the CPU (`tests/qwen35_oracle.py`), with MLX BF16's distance
+from float32 on the same contexts as the yardstick: logit error (median within 1.25x and
+largest within 1.5x of MLX BF16's), greedy IDs within twice MLX BF16's error of the float32
+optimum, and taps within 1.5x per logical layer. Chunked prefill, restricted heads (plumbing),
+taps (row and step invariance, last layer to logits) and `quench-generate` are exact checks of
+Quench against itself. The ACE plan, abc and music heads (`src/ace_head.c`, from the pinned
+tokenizer, every ID checked against `ace_head_allows`) run at the real 280,845-ID vocabulary on
+a looped fixture with that vocabulary. A depth-swap control (depth 1 outputs against the
+depth-2 oracle) must be rejected.
 
 ## Validation levels
 
