@@ -1,6 +1,6 @@
 // Architecture adapter boundary (Phase 2): auto-detects model architecture
 // from config.json and dispatches engine lifecycle/generation calls to the
-// matching adapter (Qwen4 or Inkling-2-Loop) on top of the shared Metal 4
+// matching adapter on top of the shared Metal 4
 // runtime, hazard barrier planner, and safetensors loader.
 #ifndef QUENCH_ADAPTER_H
 #define QUENCH_ADAPTER_H
@@ -40,8 +40,17 @@ typedef struct {
   uint32_t block_count;
 } qd_head_restriction;
 
+// Static adapter support. Configured modes and loaded weights are separate.
+enum {
+  QD_CAP_CHAT = 1u, QD_CAP_SAMPLING = 2u, QD_CAP_REUSE = 4u, QD_CAP_PARK = 8u,
+  QD_CAP_NVFP4 = 16u, QD_CAP_COPIES = 32u, QD_CAP_MTP = 64u, QD_CAP_DFLASH = 128u,
+  QD_CAP_DSPARK = 256u
+};
+uint32_t qd_capabilities(qd_arch arch);
+
 typedef struct {
   qd_arch arch;
+  uint32_t capabilities;
   const char *name;
   qd_adapter *(*open)(const char *directory, const char *metallib,
                       const qd_engine_options *options, char *error,

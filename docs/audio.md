@@ -1,6 +1,6 @@
 # Audio modules and the ACE-Music audio decoder
 
-The decoder is part of [quench-music](ace-music.md). [PR #118](https://github.com/DeeStiz/quench/pull/118) records passing CPU checks and eight passing synthetic GPU decoder cases at ≥108 dB SNR. The shared-session test also matched isolated PCM. Real checkpoint validation covers headers only. The combined music pipeline still needs a GPU run.
+The decoder is part of [quench-music](ace-music.md). [PR #118](https://github.com/DeeStiz/quench/pull/118) records passing CPU checks and eight passing synthetic GPU decoder cases at ≥108 dB SNR. The shared-session test also matched isolated PCM. The [integrated GPU tests](ace-music.md#validation-levels) now cover a synthetic comparison and a 12-second real checkpoint run.
 
 ## Files
 

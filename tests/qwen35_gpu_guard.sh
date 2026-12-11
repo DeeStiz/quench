@@ -1,16 +1,21 @@
 #!/bin/sh
-# Run a short synthetic GPU test only while the live quench-server listens on
-# 127.0.0.1:8090, one GPU test at a time across worktrees, and check that the
-# same server process still listens afterwards.
-# Usage: tests/qwen35_gpu_guard.sh COMMAND...
-# Exit 3: no server before; 4: server gone or replaced after (stop GPU work);
-# 5: another GPU test held the lock for 30 minutes.
+# Synthetic tests require the same exclusive slot as real GPU work. The
+# router owns service shutdown and restoration. Keep the cross-worktree lock.
 LOCK="${QUENCH_GPU_LOCK:-$HOME/.hermes/cache/scratch/quench-gpu-test.lock}"
-listener() {
-  lsof -nP -iTCP:8090 -sTCP:LISTEN 2>/dev/null | awk '$1 ~ /^quench-se/ {print $2; exit}'
+isolated() {
+  case "$BUILD_ROUTER_PID" in ''|*[!0-9]*|0) return 1;; esac
+  [ "$QUENCH_SLOT" = exclusive ] &&
+    kill -0 "$BUILD_ROUTER_PID" 2>/dev/null || return 1
+  pgrep -x quench-server >/dev/null 2>&1
+  [ "$?" -eq 1 ]
 }
+if ! isolated; then
+  echo "gpu_guard: use an approved quench-build gpu window with the server stopped" >&2
+  exit 3
+fi
 waited=0
 until mkdir "$LOCK" 2>/dev/null; do
+  [ -d "$LOCK" ] || exit 5
   waited=$((waited + 1))
   if [ "$waited" -ge 1800 ]; then
     echo "gpu_guard: lock $LOCK held for 30 min; giving up" >&2
@@ -19,16 +24,11 @@ until mkdir "$LOCK" 2>/dev/null; do
   sleep 1
 done
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
-before=$(listener)
-if [ -z "$before" ]; then
-  echo "gpu_guard: no quench-server on 127.0.0.1:8090; not running the GPU test" >&2
-  exit 3
-fi
+isolated || exit 3
 "$@"
 status=$?
-after=$(listener)
-if [ "$after" != "$before" ]; then
-  echo "gpu_guard: quench-server on 8090 was pid $before before the test and '${after:-none}' after; stop GPU work" >&2
+if ! isolated; then
+  echo "gpu_guard: isolation lost during test" >&2
   exit 4
 fi
-exit $status
+exit "$status"

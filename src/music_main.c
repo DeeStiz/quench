@@ -313,6 +313,20 @@ static int collect(void *context, const float *stereo, size_t samples) {
   return 0;
 }
 
+// The first two windows share an origin. Retain raw PCM in the collection
+// buffer for complete decoder chunks whose input is byte-identical. Stop
+// before the half-overlap margin, just as ace_decoder_decode does. The
+// timeline still receives both full inputs and performs its usual fade.
+static size_t reusable_pcm(const ace_decoder_config *c, const ace_window *w,
+                           const float *reference, const float *latent) {
+  uint32_t chunk = c->chunk_frames, hop = chunk - c->chunk_overlap;
+  if (!reference || w->locked < chunk || w->locked >= w->overlap ||
+      memcmp(reference, latent, w->locked * LATENT * sizeof *latent))
+    return 0;
+  uint64_t last_start = (w->locked - chunk) / hop * hop;
+  return (size_t)(last_start + chunk - c->chunk_overlap / 2) * c->samples_per_latent;
+}
+
 // ---- Main ---------------------------------------------------------------------------
 
 int main(int argc, char **argv) {
@@ -818,9 +832,14 @@ int main(int argc, char **argv) {
       goto done;
     }
     const uint64_t pcm_start = song.committed - origin;
-    pcm.n = 0;
+    size_t reused = k == 1 && !origin && !pcm_start
+                        ? reusable_pcm(ace_decoder_get_config(dec), &w, dw.reference, latent)
+                        : 0;
+    pcm.n = reused <= pcm.n ? reused : 0;
+    if (pcm.n)
+      fprintf(stderr, "quench-music: reused %zu locked PCM frames\n", pcm.n);
     t0 = now();
-    if (ace_decoder_decode(dec, latent, frames, pcm_start, collect, &pcm)) {
+    if (ace_decoder_decode(dec, latent, frames, pcm_start + pcm.n, collect, &pcm)) {
       fprintf(stderr, "decoder: %s\n", ace_decoder_error(dec));
       goto done;
     }

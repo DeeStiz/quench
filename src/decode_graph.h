@@ -77,6 +77,8 @@ int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
 int qd_build_prefill_chunk(qd_model *m, uint32_t position, uint32_t bank,
                            uint32_t rows, uint32_t remaining, qd_op *ops,
                            uint32_t max, uint32_t *count);
+// Last prefill graph only. Embedding is -1, final mixer/head is layer count.
+int qd_prefill_layer(const qd_model *m, uint32_t op);
 
 // The largest prefill chunk qd_build_prefill takes: 1 to QD_MAX_CHUNK rows,
 // 8 by default (rows below 8 keep 8). Call before qd_prepare. Owned I/O roles

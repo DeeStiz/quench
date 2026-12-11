@@ -73,6 +73,7 @@ int main(void) {
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
           .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
+          .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_dir = df};
       char error[512];
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),

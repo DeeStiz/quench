@@ -5,7 +5,7 @@
 // the barrier planner (decode_graph.c) and the op helpers in qwen35_ops.c.
 //
 // First milestone: fixed-ID greedy generation, plain decoding. Each request
-// starts from zeroed state; no prefix reuse, parking, drafts or sampling yet.
+// starts from zeroed state; no prefix reuse, parking or drafts yet.
 // The adapter either owns the stage device (open: stage_open ... stage_close)
 // or borrows a stage session another host opened (open_in_session,
 // stage_session.h): then each submission runs only the ops it appended after
@@ -20,6 +20,7 @@
 #include "qwen35.h"
 
 #include "adapter.h"
+#include "logit_sampler.h"
 #include "decode_graph.h"
 #include "qwen35_ops.h"
 
@@ -95,6 +96,7 @@ typedef struct {
 
 typedef struct {
   qd_engine_options options;
+  qs_sampler *sampler;
   q35_config c;
   q35_loop loop;
   q35_manifest m;
@@ -865,7 +867,7 @@ static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
   return 0;
 }
 
-// Greedy only, always from zeroed state (no reuse yet). splits force prefill
+// Streamed greedy or seeded draws. splits force prefill
 // chunk boundaries (tests).
 static int q35_stream(qd_adapter *a, const qd_engine_request *q,
                       qd_engine_result *r) {
@@ -874,10 +876,9 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->reuse_source = QD_REUSE_NONE;
-  if (q->sampling && q->sampling->temperature > 0.f &&
-      !(q->sampling->top_k == 1))
-    return fail(e->error, sizeof e->error,
-                "Qwen3.5: sampling is not implemented yet (use temperature 0)");
+  int sample = q->sampling && q->sampling->temperature > 0.f;
+  if (sample && qs_begin(&e->sampler, e->c.vocab, q->sampling))
+    return fail(e->error, sizeof e->error, "invalid sampling parameters or allocation failure");
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;
   e->failed = 1;
@@ -885,10 +886,19 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   uint32_t id = 0, n = 0;
   if (prefill(e, q->ids, q->count, q->splits, q->split_count, &id, r))
     return -1;
-  double first_at = now();
-  r->first_id_s = first_at - start;
+  double first_at = 0;
   double gpu0 = e->gpu_seconds;
   for (;;) {
+    if (sample) {
+      int64_t choice = qs_draw(e->sampler, stage_data(e->logits), e->restricted ? stage_data(e->allow) : NULL);
+      if (choice < 0)
+        return fail(e->error, sizeof e->error, "no finite sampling candidates");
+      id = (uint32_t)choice;
+    }
+    if (!n) {
+      first_at = now();
+      r->first_id_s = first_at - start;
+    }
     ++n;
     uint32_t emitted = id;
     int stop = is_stop(q->stops, q->stop_count, id);
@@ -898,6 +908,10 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       id = emitted;
     if (stop || n >= q->max_tokens)
       break;
+    if (id >= e->c.vocab)
+      return fail(e->error, sizeof e->error, "replacement token outside vocabulary");
+    if (sample)
+      qs_record(e->sampler, id);
     if (run_rows(e, &id, 1, 1, &id))
       return -1;
   }
@@ -998,6 +1012,7 @@ static void q35_close(qd_adapter *a) {
   q35_engine *e = (q35_engine *)a;
   if (!e)
     return;
+  qs_close(e->sampler);
   if (e->session)
     qd_stage_session_return(e->session);
   else if (e->opened)
@@ -1147,6 +1162,7 @@ static const char *q35_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_qwen35_adapter_ops = {
     .arch = QD_ARCH_QWEN35,
+    .capabilities = QD_CAP_SAMPLING,
     .name = "qwen3_5",
     .open = q35_open,
     .close = q35_close,

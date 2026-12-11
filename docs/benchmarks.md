@@ -2,11 +2,26 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
-**December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. A matched comparison is still needed.
+**December 11 follow-up.** The [native KV comparison](adapter-qualification.md#cold-tool-retrieval) returned the right call on all eight requests. The best cold result was 14.003 s. Different thermals prevent attributing the change from the earlier runs to code.
+
+**Earlier December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. A matched comparison is still needed.
 
 The December 7 [stage gate](kernel-gate-run.md) and [loading tests](speed-experiments.md#full-backbone-read-only-mapping) are historical. See [current status](current-status.md) for whole-request evidence. For GPU measurements follow the [working guide](../AGENTS.md).
 
 Native output is judged for accuracy against pinned oMLX with `tools/check_accuracy.py`: logits (KL, largest difference, greedy picks) and one-row layer errors must stay within oMLX's own variation across chunk sizes, and greedy disagreements must be near-ties. Bit-for-bit parity is required only between the C engine and the Python test reference in `tests/reference/`. Separate runs measure end-to-end speed with boundary collection disabled. Use the same pinned prompt IDs for native and oMLX tool runs. [Fixed-token numerical and performance checks](fixed-token-generation.md) · [Ordinary 64K request](prefill-request-timing.md)
+
+## Adapter comparisons
+
+Build `make build/quench-generate build/chat_cli build/stages.metallib`. Run [adapter_bench.py](../tools/adapter_bench.py) inside an approved exclusive benchmark window. Choose a new output file each time.
+
+```sh
+quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py "$INKLING" build/ink.jsonl --compare inkling --kv-cache nvfp4
+quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py "$QWEN" build/qw.jsonl --compare qwen4 --dflash "$DFLASH" --kv-cache nvfp4 --chunk 2048
+```
+
+The default workloads use native chat rendering for code, arithmetic and repeated text. Pass `--ids FILE` with a JSON object mapping workload names to ID arrays for fixed fixtures or Qwen3.5. Omit `--compare` for plain generation. The harness hashes weights, the binary and Metal library before timing, alternates fresh processes in reverse order each round and records all prompts, outputs, thermal codes, swap counters, footprint, setup, prefill and decode. It exits nonzero on any ID mismatch. Inspect mismatches and host counters before using a timing result.
+
+For Qwen4 diagnostics, `tools/profile_prefill.py MODEL IDS --count 65536 --trace --kv-cache nvfp4 --dflash DIR` writes tab-separated `prefill` records to stderr for every chunk. Each interval is attributed to its first kernel. Profiling changes scheduling and disables PLE overlap. Measure normal client latency separately.
 
 ## Existing oMLX measurements
 

@@ -4,7 +4,7 @@ Usage:
     python tests/ace_dit_parity_test.py ORACLE_DIR BUILD_DIR --ref ~/Worktrees/ace-music-ref
 
 ORACLE_DIR comes from tests/ace_dit_reference.py. Every GPU process runs through
-tests/qwen35_gpu_guard.sh (one GPU test at a time, live server unchanged); exit 3/4/5 from
+tests/qwen35_gpu_guard.sh (one GPU test at a time, exclusive slot); exit 3/4/5 from
 the guard stops the test.
 
 Per case (first window; a continuation window with a 256-frame overlap, redo 16; a short
@@ -50,7 +50,7 @@ def rel(a, b):
 def guarded(cmd):
     run = subprocess.run(["sh", str(GUARD), *map(str, cmd)], capture_output=True, text=True)
     if run.returncode in (3, 4, 5):
-        sys.exit(f"GPU guard refused or the live server changed (exit {run.returncode}): "
+        sys.exit(f"GPU guard refused or isolation was lost (exit {run.returncode}): "
                  f"{run.stderr.strip()} -- stopping GPU work")
     if run.returncode:
         sys.exit(f"{cmd[0]} failed ({run.returncode}): {run.stderr.strip()}")

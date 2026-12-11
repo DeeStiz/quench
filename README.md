@@ -7,9 +7,9 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Stream chat, reasoning and tool calls | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. One active model and one request at a time. |
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | The three chat adapters plus Qwen3.5. Drafting and cache options depend on the adapter. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
-| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI pipeline. CPU dry runs and synthetic component tests have results. End-to-end GPU generation and real weights remain unverified. |
+| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Synthetic GPU checks passed and a real checkpoint rendered 12 seconds of stereo audio. |
 
-The main performance target is Qwen4-35B-A3B oQ4 on a 48 GiB M5 Max. The [65,536-token tool test](docs/dflash-performance.md) returned the correct call in both pairs. Time to the first correct tool fragment was 20.330 and 22.004 seconds cold, 0.206 and 0.214 seconds with exact prefix reuse. The cold target is 12 seconds. See [current status](docs/current-status.md) for the tested settings, other workloads and remaining work.
+The main performance target is Qwen4-35B-A3B oQ4 on a 48 GiB M5 Max. The [65,536-token tool test](docs/adapter-qualification.md#cold-tool-retrieval) returned the correct call on all eight requests. With DFlash2 and NVFP4 KV the first tool fragment arrived in 14.003 and 15.533 seconds cold, 0.156 and 0.164 seconds on exact retries. The cold target is 12 seconds. See [current status](docs/current-status.md) for the tested settings, other workloads and remaining work.
 
 ## Build and run
 
@@ -68,7 +68,7 @@ before using `quench-build gpu`, `benchmark` or `restart`.
 | [Native engine](docs/native-engine.md) | Graph, loops, prefill and their measurements |
 | [Baseline against oMLX](docs/baseline.md) | Matched comparisons with oMLX 0.8.6rc1 |
 | [Benchmarks and acceptance](docs/benchmarks.md) | Benchmark protocol and acceptance criteria |
-| [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, CPU checks and synthetic GPU evidence |
+| [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, synthetic comparisons and real checkpoint validation |
 | [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Hardware scope, memory planning, the Qwen4 architecture |
 
 The other reports in `docs/` record individual experiments and stage gates as they were decided.
@@ -76,7 +76,7 @@ The other reports in `docs/` record individual experiments and stage gates as th
 ## Remaining work
 
 - Measure the cold 64K tool workload at matched cache precision under controlled thermals and swap. Keep first-ID timing separate from the first correct tool fragment.
-- Finish the [ACE validation steps](docs/ace-music.md#validation-levels) before claiming real-checkpoint quality, memory use or throughput.
+- Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
 - Longer-term [runtime plans](docs/runtime.md) include Hub inspection, an importer and quantizer, and validation across Mac sizes. The [oQ6 estimates](docs/qwen4.md#what-oq6-could-fit-on-48-gib) are still sizing work.
 
 ## Naming and release

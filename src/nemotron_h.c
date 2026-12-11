@@ -4,14 +4,14 @@
 // over the shared Metal 4 runtime (stage_device.m), barrier planner
 // (decode_graph.c) and safetensors loader (checkpoint*.c).
 //
-// First milestone: fixed-ID greedy generation, plain decoding (the pinned
-// checkpoint declares one MTP layer but ships no MTP tensors). Each request
-// starts from zeroed state; no prefix reuse, parking, drafts or sampling yet.
+// Fixed-ID requests reset. Streamed requests optionally reuse live state,
+// retry a prompt snapshot, or restore a byte-budgeted parked conversation.
 // Forward equations follow mlx_lm/models/nemotron_h.py: every block is
 // x + mixer(rmsnorm(x)), and attention has no RoPE.
 #include "nemotron_h.h"
 
 #include "adapter.h"
+#include "logit_sampler.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
 
@@ -77,8 +77,21 @@ typedef struct {
   uint8_t *plan;
 } nh_variant;
 
+// Snapshot state is position-independent in size. K/V stays on the device
+// for a resident conversation. Parking packs just the occupied rows per head.
+enum { NH_PARK_MAX = 16 };
+typedef struct {
+  uint32_t *ids, length, prompt;
+  unsigned char *mark, *packed;
+  size_t bytes;
+} nh_history;
+
 typedef struct {
   qd_engine_options options;
+  nh_history live, parked[NH_PARK_MAX];
+  size_t rolling_bytes, kv_bytes_per_row, parked_bytes;
+  uint32_t parked_count;
+  qs_sampler *sampler;
   nh_config c;
   qd_weights *weights;
   int opened, failed;
@@ -102,7 +115,6 @@ typedef struct {
   uint64_t tick;
   double gpu_seconds;
 
-  uint32_t *chunks;
   double *chunk_s;
   char error[512];
 } nh_engine;
@@ -245,14 +257,17 @@ static int alloc_state(nh_engine *e) {
   for (uint32_t l = 0; l < c->layers; ++l) {
     nh_layer *L = &e->layer[l];
     if (c->kind[l] == 'M') {
+      e->rolling_bytes += e->conv_bytes + e->ssm_bytes;
       if (!(L->conv_state = zero_buf(e, e->conv_bytes)) ||
           !(L->ssm_state = zero_buf(e, e->ssm_bytes)))
         return -1;
     } else if (c->kind[l] == '*') {
+      e->kv_bytes_per_row += 2ull * c->n_kv * kv_row_bytes(e);
       if (!(L->k_cache = zero_buf(e, kv)) || !(L->v_cache = zero_buf(e, kv)))
         return -1;
     }
   }
+  e->rolling_bytes += (size_t)c->vocab * 2 + sizeof(uint32_t);
   uint32_t blocks = (c->vocab + 255u) / 256u;
   if (!(e->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
       !(e->dummy = zero_buf(e, 256)) ||
@@ -261,9 +276,8 @@ static int alloc_state(nh_engine *e) {
       !(e->token = zero_buf(e, 64)))
     return -1;
   e->ops = calloc(NH_MAX_OPS, sizeof *e->ops);
-  e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunks);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
-  if (!e->ops || !e->chunks || !e->chunk_s)
+  if (!e->ops || !e->chunk_s)
     return fail(e->error, sizeof e->error, "out of memory");
   return 0;
 }
@@ -277,6 +291,128 @@ static void reset_state(nh_engine *e) {
       memset(stage_data(e->layer[l].ssm_state), 0, e->ssm_bytes);
     }
   e->pos = 0;
+}
+
+// All transfers run after stage_run_mask has completed. Preserve logits
+// and the greedy ID so exact retries can use a different sampler or seed.
+static unsigned char *transfer(unsigned char *p, void *buf, size_t n, int restore) {
+  if (restore)
+    memcpy(buf, p, n);
+  else
+    memcpy(p, buf, n);
+  return p + n;
+}
+
+static void transfer_state(nh_engine *e, unsigned char *p, uint32_t rows, int restore) {
+  p = transfer(p, stage_data(e->logits), (size_t)e->c.vocab * 2, restore);
+  p = transfer(p, stage_data(e->token), sizeof(uint32_t), restore);
+  for (uint32_t l = 0; l < e->c.layers; ++l) {
+    nh_layer *a = &e->layer[l];
+    if (e->c.kind[l] == 'M') {
+      p = transfer(p, stage_data(a->conv_state), e->conv_bytes, restore);
+      p = transfer(p, stage_data(a->ssm_state), e->ssm_bytes, restore);
+    } else if (rows && e->c.kind[l] == '*') {
+      size_t stride = kv_row_bytes(e);
+      for (uint32_t h = 0; h < e->c.n_kv; ++h) {
+        size_t offset = h * stride * e->options.capacity;
+        p = transfer(p, (unsigned char *)stage_data(a->k_cache) + offset, rows * stride, restore);
+        p = transfer(p, (unsigned char *)stage_data(a->v_cache) + offset, rows * stride, restore);
+      }
+    }
+  }
+}
+
+static void discard(nh_history *h) {
+  free(h->packed);
+  free(h->mark);
+  free(h->ids);
+  *h = (nh_history){0};
+}
+
+static nh_history take_parked(nh_engine *e, uint32_t i) {
+  nh_history h = e->parked[i];
+  e->parked_bytes -= h.bytes;
+  --e->parked_count;
+  memmove(&e->parked[i], &e->parked[i + 1], (e->parked_count - i) * sizeof h);
+  e->parked[e->parked_count] = (nh_history){0};
+  return h;
+}
+
+static void park_live(nh_engine *e) {
+  nh_history *h = &e->live;
+  size_t packed = e->rolling_bytes + e->kv_bytes_per_row * h->length;
+  size_t bytes = packed + e->rolling_bytes + e->options.capacity * sizeof(uint32_t);
+  if (!h->length || !e->options.park_count || bytes > e->options.park_bytes) {
+    h->length = h->prompt = 0;
+    return;
+  }
+  while (e->parked_count >= NH_PARK_MAX || e->parked_count >= e->options.park_count ||
+         e->parked_bytes > e->options.park_bytes - bytes) {
+    nh_history old = take_parked(e, 0);
+    discard(&old);
+  }
+  h->packed = malloc(packed);
+  if (!h->packed) {
+    h->length = h->prompt = 0; // optional cache, recompute on the next miss
+    return;
+  }
+  transfer_state(e, h->packed, h->length, 0);
+  h->bytes = bytes;
+  e->parked_bytes += bytes;
+  e->parked[e->parked_count++] = *h;
+  *h = (nh_history){0};
+}
+
+static uint32_t matched(const nh_history *h, const qd_engine_request *q,
+                        qd_engine_result *r) {
+  uint32_t i = 0;
+  while (i < h->length && i < q->count && h->ids[i] == q->ids[i])
+    ++i;
+  if (i > r->shared)
+    r->shared = i;
+  return i == h->length ? i : i >= h->prompt ? h->prompt : 0;
+}
+
+static int resume(nh_engine *e, const qd_engine_request *q, qd_engine_result *r) {
+  nh_history *h = &e->live;
+  uint32_t best = matched(h, q, r), pick = NH_PARK_MAX;
+  for (uint32_t i = 0; i < e->parked_count; ++i) {
+    uint32_t n = matched(&e->parked[i], q, r);
+    if (n > best)
+      best = n, pick = i;
+  }
+  if (pick < NH_PARK_MAX || !best) {
+    double t = now();
+    // Remove the selected entry before eviction, even with a one-slot budget.
+    nh_history saved = {0};
+    if (pick < NH_PARK_MAX)
+      saved = take_parked(e, pick);
+    park_live(e);
+    if (saved.length) {
+      discard(h);
+      *h = saved;
+      transfer_state(e, h->packed, h->length, 1);
+      free(h->packed);
+      h->packed = NULL;
+      r->reuse_source = QD_REUSE_PARKED;
+    }
+    r->park_s = now() - t;
+  } else {
+    r->reuse_source = best == q->count ? QD_REUSE_EXACT :
+                      best == h->length ? QD_REUSE_LIVE : QD_REUSE_SNAPSHOT;
+  }
+  if (best && best < h->length)
+    transfer_state(e, h->mark, 0, 1);
+  if (!h->ids)
+    h->ids = malloc(e->options.capacity * sizeof(uint32_t));
+  if (!h->mark)
+    h->mark = malloc(e->rolling_bytes);
+  if (!h->ids || !h->mark)
+    return fail(e->error, sizeof e->error, "cannot allocate Nemotron prompt snapshot");
+  r->reused = e->pos = best;
+  r->parked = e->parked_count;
+  r->parked_bytes = e->parked_bytes;
+  return 0;
 }
 
 // ---- Scratch pool (same scheme as the Inkling2 adapter) ---------------------
@@ -730,7 +866,7 @@ static int check_request(nh_engine *e, const uint32_t *ids, uint32_t count,
                          uint32_t tokens) {
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!count || !tokens || count + tokens - 1 > e->options.capacity)
+  if (!count || !tokens || (uint64_t)count + tokens - 1 > e->options.capacity)
     return fail(e->error, sizeof e->error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)
@@ -739,24 +875,41 @@ static int check_request(nh_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
-// Fresh state, chunked prefill; the first output ID into *first.
+// Only prefill the unmatched suffix. Forced boundaries let the test driver
+// compare against a fresh request with exactly the same prefill arithmetic.
 static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
-                   uint32_t *first, qd_engine_result *r) {
-  double t = now();
-  reset_state(e);
-  r->reset_s = now() - t;
-  uint32_t n = 0, chunk = e->options.chunk;
-  for (uint32_t i = 0; i < count; i += chunk)
-    e->chunks[n++] = count - i < chunk ? count - i : chunk;
-  r->chunks = n;
-  for (uint32_t i = 0, done = 0; i < n; ++i) {
+                   const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
+  int reuse = q && q->reuse;
+  if (reuse && resume(e, q, r))
+    return -1;
+  if (!reuse)
+    e->live.prompt = e->live.length = 0;
+  if (!r->reused) {
+    double t = now();
+    reset_state(e);
+    r->reset_s = now() - t;
+  }
+  if (e->pos == count)
+    *first = *(const uint32_t *)stage_data(e->token);
+  while (e->pos < count) {
+    uint32_t end = e->pos + e->options.chunk;
+    if (end > count)
+      end = count;
+    for (uint32_t i = 0; q && i < q->split_count; ++i)
+      if (q->splits[i] > e->pos && q->splits[i] < end)
+        end = q->splits[i];
     double tc = now();
-    if (run_rows(e, ids + done, e->chunks[i], i + 1 == n, first))
+    if (run_rows(e, ids + e->pos, end - e->pos, end == count, first))
       return -1;
-    e->chunk_s[i] = now() - tc;
-    done += e->chunks[i];
+    e->chunk_s[r->chunks++] = now() - tc;
   }
   r->chunk_seconds = e->chunk_s;
+  if (reuse) {
+    memcpy(e->live.ids, ids, count * sizeof *ids);
+    if (e->live.prompt != count || r->reused != count)
+      transfer_state(e, e->live.mark, 0, 0);
+    e->live.prompt = e->live.length = count;
+  }
   return 0;
 }
 
@@ -776,7 +929,7 @@ static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
     return -1;
   e->failed = 1;
   double start = now();
-  if (prefill(e, ids, count, &out[0], r))
+  if (prefill(e, ids, count, NULL, &out[0], r))
     return -1;
   double first_at = now();
   r->first_id_s = first_at - start;
@@ -799,7 +952,7 @@ static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
   return 0;
 }
 
-// Greedy only, always from zeroed state (no reuse yet).
+// Streamed greedy or seeded draws.
 static int nh_stream(qd_adapter *a, const qd_engine_request *q,
                      qd_engine_result *r) {
   nh_engine *e = (nh_engine *)a;
@@ -807,21 +960,29 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->reuse_source = QD_REUSE_NONE;
-  if (q->sampling && q->sampling->temperature > 0.f &&
-      !(q->sampling->top_k == 1))
-    return fail(e->error, sizeof e->error,
-                "Nemotron-H: sampling is not implemented yet (use temperature 0)");
+  int sample = q->sampling && q->sampling->temperature > 0.f;
+  if (sample && qs_begin(&e->sampler, e->c.vocab, q->sampling))
+    return fail(e->error, sizeof e->error, "invalid sampling parameters or allocation failure");
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;
   e->failed = 1;
   double start = now();
   uint32_t id = 0, n = 0;
-  if (prefill(e, q->ids, q->count, &id, r))
+  if (prefill(e, q->ids, q->count, q, &id, r))
     return -1;
-  double first_at = now();
-  r->first_id_s = first_at - start;
+  double first_at = 0;
   double gpu0 = e->gpu_seconds;
   for (;;) {
+    if (sample) {
+      int64_t choice = qs_draw(e->sampler, stage_data(e->logits), NULL);
+      if (choice < 0)
+        return fail(e->error, sizeof e->error, "no finite sampling candidates");
+      id = (uint32_t)choice;
+    }
+    if (!n) {
+      first_at = now();
+      r->first_id_s = first_at - start;
+    }
     ++n;
     uint32_t emitted = id;
     int stop = is_stop(q->stops, q->stop_count, id);
@@ -831,6 +992,12 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
       id = emitted;
     if (stop || n >= q->max_tokens)
       break;
+    if (id >= e->c.vocab)
+      return fail(e->error, sizeof e->error, "replacement token outside vocabulary");
+    if (sample)
+      qs_record(e->sampler, id);
+    if (q->reuse)
+      e->live.ids[e->live.length++] = id;
     if (run_rows(e, &id, 1, 1, &id))
       return -1;
   }
@@ -859,6 +1026,10 @@ static void nh_close(qd_adapter *a) {
   nh_engine *e = (nh_engine *)a;
   if (!e)
     return;
+  qs_close(e->sampler);
+  discard(&e->live);
+  for (uint32_t i = 0; i < e->parked_count; ++i)
+    discard(&e->parked[i]);
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
@@ -870,7 +1041,6 @@ static void nh_close(qd_adapter *a) {
     free(e->variants[i].plan);
   }
   free(e->ops);
-  free(e->chunks);
   free(e->chunk_s);
   free(e);
 }
@@ -952,6 +1122,7 @@ static const char *nh_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .arch = QD_ARCH_NEMOTRON_H,
+    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4,
     .name = "nemotron_h",
     .open = nh_open,
     .close = nh_close,

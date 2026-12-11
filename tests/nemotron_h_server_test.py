@@ -68,9 +68,16 @@ def main():
     assert (choice["message"]["content"] or "").strip().lower().rstrip(".") == "teal" and choice["finish_reason"] == "stop", choice
     print("Tool round trip: lookup_color({item_id: 17}) → teal (stop)", flush=True)
 
-    status, text = post(base, dict(body, temperature=0.5), timeout=30)
-    assert status == 400 and "greedy" in json.loads(text)["error"]["message"], (status, text)
-    print("Unsupported sampling rejected with HTTP 400", flush=True)
+    sampled = dict(body, temperature=0.8, top_k=20, top_p=0.95, seed=321)
+    replies = []
+    for _ in range(2):
+        status, text = post(base, sampled, timeout=30)
+        assert status == 200, (status, text)
+        replies.append(json.loads(text))
+    assert replies[0]["choices"] == replies[1]["choices"]
+    usage = replies[-1]["usage"]
+    assert usage["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"]
+    print("Seeded sampling and exact prompt reuse passed", flush=True)
 
     for broken_model in args.broken_model:
         for _ in range(2):

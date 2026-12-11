@@ -15,6 +15,7 @@
 // (src/chat.c); reasoning comes back as reasoning_content and Qwen4's XML
 // tool calls as OpenAI tool_calls. The engine keeps the state of recent
 // prompts and continues from the longest one the next prompt extends.
+#include "adapter.h"
 #include "chat.h"
 #include "engine.h"
 
@@ -40,6 +41,7 @@
 enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4, MAX_MODELS = 8 };
 
 typedef struct {
+  qd_arch arch;
   char dir[PATH_MAX];
   char name[256];
   const char *dflash;
@@ -51,7 +53,7 @@ typedef struct {
   model_slot models[MAX_MODELS];
   uint32_t model_count;
   uint32_t capacity;
-  int reuse, omlx_tool_descriptions;
+  int reuse, omlx_tool_descriptions, strict_model, cache_tokenizers, no_dspark;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
@@ -526,7 +528,7 @@ typedef struct {
   const config *cfg;
   uint32_t active;
   qd_engine *engine;
-  qt_tokenizer *tokenizer;
+  qt_tokenizer *tokenizer, *cached[MAX_MODELS];
 } server;
 
 static int reopen(server *s) {
@@ -546,6 +548,7 @@ static int reopen(server *s) {
                          .park_count = s->cfg->park,
                          .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->kv_cache_q4,
+                         .no_dspark = s->cfg->no_dspark,
                          .dflash_dir = m->dflash};
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   if (!s->engine)
@@ -558,7 +561,9 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     return 0;
   double t0 = now();
   const model_slot *m = &s->cfg->models[idx];
-  qt_tokenizer *candidate = qt_open(m->dir, error, err_size);
+  int hit = s->cached[idx] != NULL;
+  qt_tokenizer *candidate = hit ? s->cached[idx] : qt_open(m->dir, error, err_size);
+  double tokenizer_s = now() - t0;
   if (!candidate) {
     say("cannot open tokenizer for %s: %s", m->name, error);
     return -1;
@@ -570,7 +575,8 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   s->tokenizer = candidate;
   s->active = idx;
   if (reopen(s)) {
-    qt_free(candidate);
+    if (!hit)
+      qt_free(candidate);
     s->tokenizer = previous;
     s->active = previous_idx;
     if (previous && previous_idx != idx && reopen(s))
@@ -578,7 +584,12 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     snprintf(error, err_size, "cannot load model %s", m->name);
     return -1;
   }
-  qt_free(previous);
+  if (s->cfg->cache_tokenizers)
+    s->cached[idx] = candidate;
+  else
+    qt_free(previous);
+  say("tokenizer %s %.3f s, engine replacement %.3f s", hit ? "cached" : "loaded",
+      tokenizer_s, now() - t0 - tokenizer_s);
   say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
       qd_engine_arch(s->engine), m->kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s->engine), now() - t0);
@@ -607,6 +618,11 @@ static void chat(server *s, connection *c, request *r) {
   json_t *messages = json_object_get(body, "messages");
   const char *requested = json_string_value(json_object_get(body, "model"));
   int want_idx = find_model(s->cfg, requested);
+  if (s->cfg->strict_model && want_idx < 0 && json_object_get(body, "model")) {
+    respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
+    json_decref(body);
+    return;
+  }
   uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : s->active;
   char error[512];
   if (switch_model(s, target, error, sizeof error)) {
@@ -706,15 +722,15 @@ static void chat(server *s, connection *c, request *r) {
   int is_inkling = format == QT_FORMAT_INKLING2;
   int thinks = o.effort != QC_EFFORT_OFF;
   qd_engine_sampling sampling = {
-      .temperature = plain ? 0.0f : cfg->temperature >= 0
+      .temperature = cfg->temperature >= 0
                          ? (float)cfg->temperature
-                         : (is_inkling ? 1.0f : (thinks ? 0.6f : 0.7f)),
+                         : plain ? 0.0f : (is_inkling ? 1.0f : (thinks ? 0.6f : 0.7f)),
       .top_p = cfg->top_p >= 0 ? (float)cfg->top_p
                                : (is_inkling ? 1.0f : (thinks ? 0.95f : 0.8f)),
       .top_k = cfg->top_k >= 0 ? (uint32_t)cfg->top_k : (is_inkling ? 0u : 20u),
       .presence = cfg->presence >= 0
                       ? (float)cfg->presence
-                      : (is_inkling ? 0.0f : (thinks ? 0.0f : 1.5f)),
+                      : (plain || is_inkling || thinks ? 0.0f : 1.5f),
       .seed = ((uint64_t)arc4random() << 32) | arc4random()};
   json_t *setting;
   if (json_is_number(setting = json_object_get(body, "temperature")))
@@ -733,13 +749,6 @@ static void chat(server *s, connection *c, request *r) {
       sampling.min_p < 0 || sampling.min_p > 1) {
     respond_error(c, 400, "invalid_request_error", NULL,
                   "temperature, top_p or min_p is out of range");
-    qt_ids_free(&ids);
-    json_decref(body);
-    return;
-  }
-  if (plain && sampling.temperature > 0 && sampling.top_k != 1) {
-    respond_error(c, 400, "invalid_request_error", NULL,
-                  "Nemotron-H only supports greedy decoding (use temperature 0)");
     qt_ids_free(&ids);
     json_decref(body);
     return;
@@ -893,11 +902,28 @@ static void url_decode(const char *src, char *dst, size_t size) {
   dst[out] = 0;
 }
 
-static json_t *model_json(const config *cfg, uint32_t i) {
-  return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i}", "id", cfg->models[i].name,
+static json_t *model_json(const server *s, uint32_t i) {
+  const config *cfg = s->cfg;
+  const model_slot *m = &cfg->models[i];
+  uint32_t flags = qd_capabilities(m->arch);
+  static const struct { uint32_t flag; const char *key; } features[] = {
+      {QD_CAP_CHAT, "chat"}, {QD_CAP_SAMPLING, "sampling"}, {QD_CAP_REUSE, "prefix_reuse"},
+      {QD_CAP_PARK, "parking"}, {QD_CAP_NVFP4, "nvfp4"}, {QD_CAP_COPIES, "copies"},
+      {QD_CAP_MTP, "mtp"}, {QD_CAP_DFLASH, "dflash2"}, {QD_CAP_DSPARK, "dspark"}};
+  json_t *caps = json_array();
+  for (size_t j = 0; j < sizeof features / sizeof *features; ++j)
+    if (flags & features[j].flag)
+      json_array_append_new(caps, json_string(features[j].key));
+  int active = s->engine && s->active == i;
+  json_t *meta = json_pack("{s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
+                           "capabilities", caps, "active", active, "kv_cache",
+                           m->kv_cache_q4 ? "nvfp4" : "bf16");
+  if (active)
+    json_object_set_new(meta, "draft_mode", json_string(qd_engine_draft_mode(s->engine)));
+  return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)cfg->capacity, "max_model_len",
-                   (int)cfg->capacity);
+                   (int)cfg->capacity, "quench", meta);
 }
 
 static void handle(server *s, int fd) {
@@ -930,7 +956,7 @@ static void handle(server *s, int fd) {
   } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
     json_t *list = json_array();
     for (uint32_t i = 0; i < s->cfg->model_count; ++i)
-      json_array_append_new(list, model_json(s->cfg, i));
+      json_array_append_new(list, model_json(s, i));
     respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
              path[8]) {
@@ -938,7 +964,7 @@ static void handle(server *s, int fd) {
     url_decode(path + 8, id, sizeof id);
     int idx = find_model(s->cfg, id);
     if (idx >= 0)
-      respond_json(&c, 200, model_json(s->cfg, (uint32_t)idx));
+      respond_json(&c, 200, model_json(s, (uint32_t)idx));
     else
       respond_error(&c, 404, "invalid_request_error", "model_not_found",
                     "model not found");
@@ -965,7 +991,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--kv-cache bf16|nvfp4] [--dflash DIR] [--omlx-tool-descriptions] "
@@ -1008,6 +1034,18 @@ int main(int argc, char **argv) {
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--omlx-tool-descriptions")) {
       cfg.omlx_tool_descriptions = 1;
+      continue;
+    }
+    if (!strcmp(a, "--no-dspark")) {
+      cfg.no_dspark = 1;
+      continue;
+    }
+    if (!strcmp(a, "--strict-model")) {
+      cfg.strict_model = 1;
+      continue;
+    }
+    if (!strcmp(a, "--cache-tokenizers")) {
+      cfg.cache_tokenizers = 1;
       continue;
     }
     if (!strcmp(a, "--no-reuse")) {
@@ -1080,12 +1118,22 @@ int main(int argc, char **argv) {
     return usage_exit("capacity outside 64-65,664");
   signal(SIGPIPE, SIG_IGN);
   char error[512];
+  // Config detection reads no weight payloads. A missing alternate is
+  // still allowed to fail lazily, without taking down the primary.
+  for (uint32_t i = 0; i < cfg.model_count; ++i) {
+    cfg.models[i].arch = qd_detect_arch(cfg.models[i].dir, error, sizeof error);
+    for (uint32_t j = 0; j < i; ++j)
+      if (!strcmp(cfg.models[i].name, cfg.models[j].name))
+        return usage_exit("duplicate model name");
+  }
   server s = {.cfg = &cfg, .active = 0};
   double t0 = now();
   if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error))) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
+  if (cfg.cache_tokenizers)
+    s.cached[0] = s.tokenizer;
   if (reopen(&s))
     return 1;
   int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -1134,6 +1182,12 @@ int main(int argc, char **argv) {
     last = now();
   }
   qd_engine_close(s.engine);
-  qt_free(s.tokenizer);
+  if (cfg.cache_tokenizers) {
+    for (uint32_t i = 0; i < cfg.model_count; ++i)
+      if (s.cached[i])
+        qt_free(s.cached[i]);
+  } else {
+    qt_free(s.tokenizer);
+  }
   return 0;
 }

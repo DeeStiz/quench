@@ -91,9 +91,7 @@ const char *qd_model_dir(const char *arg, char *out, size_t size) {
   return out;
 }
 
-static const qd_adapter_ops *adapter_for(const char *directory, char *error,
-                                         size_t error_size) {
-  qd_arch arch = qd_detect_arch(directory, error, error_size);
+static const qd_adapter_ops *ops_for(qd_arch arch) {
   if (arch == QD_ARCH_QWEN4)
     return &qd_qwen4_adapter_ops;
   if (arch == QD_ARCH_INKLING2)
@@ -103,6 +101,16 @@ static const qd_adapter_ops *adapter_for(const char *directory, char *error,
   if (arch == QD_ARCH_QWEN35)
     return &qd_qwen35_adapter_ops;
   return NULL;
+}
+
+uint32_t qd_capabilities(qd_arch arch) {
+  const qd_adapter_ops *ops = ops_for(arch);
+  return ops ? ops->capabilities : 0;
+}
+
+static const qd_adapter_ops *adapter_for(const char *directory, char *error,
+                                        size_t error_size) {
+  return ops_for(qd_detect_arch(directory, error, error_size));
 }
 
 qd_engine *qd_engine_open_in_session(qd_stage_session *s, const char *directory,

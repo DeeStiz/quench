@@ -74,7 +74,7 @@ def config():
             "text_config": text, "tie_word_embeddings": True, "vocab_size": VOCAB}
 
 
-def weights():
+def weights(initial_rows=INITIAL_ROWS):
     mx.random.seed(20261211)
 
     def w(*shape, scale):
@@ -111,7 +111,7 @@ def weights():
             t[a + "k_norm.weight"] = w(HD, scale=0.1)
     loop = {"projection.weight": w(H, H, scale=H ** -0.5), "dt_bias": w(H, scale=0.5),
             "log_a": w(H, scale=0.5)}
-    initial = (mx.random.normal((INITIAL_ROWS, H), dtype=BF, key=mx.random.key(42))
+    initial = (mx.random.normal((initial_rows, H), dtype=BF, key=mx.random.key(42))
                / math.sqrt(H))
     return t, loop, initial
 
@@ -148,6 +148,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out")
     parser.add_argument("--ace-ref", default="~/Worktrees/ace-music-ref")
+    parser.add_argument("--initial-rows", type=int, default=INITIAL_ROWS)
     parser.add_argument("--ace-vocab", type=int, default=ACE_VOCAB)
     args = parser.parse_args()
     out = Path(args.out)
@@ -156,7 +157,7 @@ def main():
     plain, looped = out / "plain", out / "loop"
     (looped / "loop").mkdir(parents=True)
     plain.mkdir()
-    tensors, loop_tensors, initial = weights()
+    tensors, loop_tensors, initial = weights(args.initial_rows)
     for d in (plain, looped):
         (d / "config.json").write_text(json.dumps(config(), indent=1))
         mx.save_safetensors(str(d / "model.safetensors"), tensors)

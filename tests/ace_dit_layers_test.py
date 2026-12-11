@@ -49,7 +49,7 @@ def rel(a, b):
 def guarded(cmd):
     run = subprocess.run(["sh", str(GUARD), *map(str, cmd)], capture_output=True, text=True)
     if run.returncode in (3, 4, 5):
-        sys.exit(f"GPU guard refused or the live server changed (exit {run.returncode}): "
+        sys.exit(f"GPU guard refused or isolation was lost (exit {run.returncode}): "
                  f"{run.stderr.strip()} -- stopping GPU work")
     if run.returncode:
         sys.exit(f"{cmd[0]} failed ({run.returncode}): {run.stderr.strip()}")

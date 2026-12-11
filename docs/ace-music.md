@@ -1,6 +1,6 @@
 # ACE-Music-V1-Flash in Quench
 
-[PR #118](https://github.com/DeeStiz/quench/pull/118) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The complete GPU pipeline and real checkpoint payloads have no recorded run. Quality, memory and speed on real weights are unknown. There is no audio server route.
+[PR #118](https://github.com/DeeStiz/quench/pull/118) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. There is no audio server route.
 
 ## CPU quick check
 
@@ -173,7 +173,7 @@ contract + conditions + HF tokenizers, from the real checkpoint's tokenizer file
 outside the subset refused, 996 condition texts byte-exact), `make ace-timeline-test` (the PCM
 timeline publishes upstream `Timeline`'s PCM bit for bit over 20 windows of 8 songs).
 
-GPU, written, **not yet run** (`make ace-music-gpu-test`, tiny random fixtures: a looped LM with
+GPU, passing (`make ace-music-gpu-test`, tiny random fixtures: a looped LM with
 the real 280,845-ID vocabulary, a DiT with the real 248,320-ID text vocabulary, a width-4
 decoder): plan and music IDs against `qwen35_cli` under the same heads, the song latent bit for bit against
 `quench-dit --request` with `"stream": true` in the request JSON, windows and WAV against upstream's `Timeline` and MLX decoder
@@ -198,13 +198,32 @@ depth-2 oracle) must be rejected.
 
 ## Validation levels
 
-Evidence from [the merge report](https://github.com/DeeStiz/quench/pull/118) separates the following checks.
+The [original merge report](https://github.com/DeeStiz/quench/pull/118) covers the CPU and component checks. The December 11 follow-up adds the DiT rerun, integrated test and real render.
 
 | Check | Recorded result |
 | --- | --- |
 | CPU suites | `ace-test`, `ace-head-test`, `ace-dit-test`, `audio-test`, `ace-condition-test`, `ace-music-test` and `qwen35-signature-test` passed. Real files supplied tokenizers, configs and headers only. |
 | Synthetic GPU components | Qwen3.5 passed 107/107 oracle gates. The decoder passed 8/8 cases at ≥108 dB SNR. Two LMs and a decoder sharing a session matched isolated execution bit for bit. |
-| Synthetic DiT | First and guided windows passed the original gate. Continuation missed. The [revised gate and streaming fix](ace-dit.md#validation), guided float32 trace and DiT in a shared session still need verification. |
-| Integrated GPU and real weights | `ace-music-gpu-test` remains unrun. Real-weight LM, latent and PCM comparisons, quality, peak memory and speed remain open. |
+| Synthetic DiT | [Revised gates and streaming](ace-dit.md#validation) passed, including the guided trace and all three continuation probes. |
+| Integrated GPU | 12 plan and 400 music IDs matched `qwen35_cli`. The 400 × 128 latent matched `quench-dit` bit for bit. The two-window WAV scored 112.0 dB SNR against upstream and replayed byte for byte from codes. Seed tests passed in both the stream and the music pipeline. |
+| Real weights | `ACE-Music-V1-Flash` produced 300 codes and 576,000 stereo frames at 48 kHz. The first plan was usable. All samples were finite, peak 0.681 and RMS 0.120. Independent upstream real-weight comparison and listening evaluation remain open. |
 
-GPU work needs approval and isolation under the [working guide](../AGENTS.md). The synthetic [GPU guard](../tests/qwen35_gpu_guard.sh) also expects the same live server PID on port 8090 before and after a test. It exits 3 if the listener is absent, including when the isolation wrapper has stopped it. Resolve that conflict before scheduling guarded runs. Keep the guard intact.
+The short real run used seed 42, `--max-duration 12`, `--lyrics "[Instrumental]"` and the default 15-step AB3 sampler. The caption was “Solo felt piano in 3/4 at 84 BPM, a quiet descending melody in D minor over softly broken chords, intimate room sound, no vocals.” The float WAV SHA-256 was `a732930fd0376d32b9bdc9fdecdfef035037818c453239cd484b440282bf2df1`.
+
+The first two windows start at zero. The second reuses decoded PCM only for full chunks inside its byte-identical locked latent prefix. With 128-frame chunks, 32-frame overlap and redo 16, the first two chunks end at 128 and 224. Excluding the half-overlap margin leaves 208 latent frames or 399,360 stereo PCM frames. The timeline still crossfades the full overlap. Later shifted windows decode normally.
+
+| Real run | Plan s | Codes s | DiT s | Decoder s | Wall s | Peak process footprint GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 1.71 | 3.04 | 9.57 | 31.57 | 48.24 | 4.26 |
+| Reused PCM | 1.72 | 2.94 | 6.53 | 21.01 | 33.29 | 4.25 |
+
+The same seed gave identical plan IDs, codes, conditions, window latents and WAV bytes before and after reuse. Standalone `quench-dit` with the saved noise produced the same 300 × 128 float32 payload. These are single observations from `time -l` and stage logs. Other stage timings changed too. The process footprint is separate from full device residency.
+
+GPU work needs approval and isolation under the [working guide](../AGENTS.md). After pausing consumers and draining requests, use separate foreground windows. The [guard](../tests/qwen35_gpu_guard.sh) checks for a live build coordinator, an exclusive slot and no running server before and after each child. The router restores the service outside the guard. Verify health before resuming consumers.
+
+```sh
+quench-build gpu --consumers-paused -- make ace-dit-gpu-test
+quench-build gpu --consumers-paused -- make ace-music-gpu-test
+```
+
+`sh tests/gpu_guard_test.sh` tests admission and cleanup without a GPU.

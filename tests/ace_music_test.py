@@ -67,7 +67,7 @@ CASES = [
 def guarded(cmd, ok=(0,)):
     run = subprocess.run(["sh", str(GUARD), *map(str, cmd)], capture_output=True, text=True)
     if run.returncode in (3, 4, 5):
-        sys.exit(f"GPU guard refused or the live server changed (exit {run.returncode}): "
+        sys.exit(f"GPU guard refused or isolation was lost (exit {run.returncode}): "
                  f"{run.stderr.strip()} -- stopping GPU work")
     if run.returncode not in ok:
         sys.exit(f"{Path(str(cmd[0])).name} failed ({run.returncode}): {run.stderr.strip()[-2000:]}")
@@ -165,12 +165,15 @@ def fixtures(args, work):
     from safetensors.numpy import save_file
 
     model = work / "model"
-    if (model / "ready").exists():
+    if (model / "ready-16384").exists():
         return model
     shutil.rmtree(model, ignore_errors=True)
     ace = Path(args.ace_model).expanduser()
     lm_fixture = work / "lm-fixture"
-    subprocess.run([sys.executable, str(TESTS / "qwen35_reference.py"), str(lm_fixture)], check=True)
+    # The plan-only attempt reserves the default 600 s music budget (15,000
+    # positions) plus prompt and plan. The standalone LM fixture has only 256.
+    subprocess.run([sys.executable, str(TESTS / "qwen35_reference.py"), str(lm_fixture),
+                    "--initial-rows", "16384"], check=True)
     shutil.copytree(lm_fixture / "ace", model / "lm")
     for name in ("tokenizer.json", "tokenizer_config.json"):
         shutil.copy(ace / "lm" / name, model / "lm" / name)
@@ -187,7 +190,7 @@ def fixtures(args, work):
                                                      samples_per_latent=1920, width=4, chunk_frames=128,
                                                      chunk_overlap=32)))
     save_file(audio.synthetic_weights(4, seed=0), str(dec / "weights.safetensors"))
-    (model / "ready").write_text("ok")
+    (model / "ready-16384").write_text("ok")
     return model
 
 
@@ -200,10 +203,11 @@ def cli_greedy(build, metallib, model_dir, prompt, tokens, head, capacity):
     proc = subprocess.run(["sh", str(GUARD), str(build / "qwen35_cli")], input="\n".join(map(json.dumps, commands)) + "\n",
                           capture_output=True, text=True)
     if proc.returncode in (3, 4, 5):
-        sys.exit(f"GPU guard refused or the live server changed (exit {proc.returncode}) -- stopping GPU work")
+        sys.exit(f"GPU guard refused or isolation was lost (exit {proc.returncode}) -- stopping GPU work")
     assert proc.returncode == 0, proc.stderr
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    return next(line["ids"] for line in lines if "ids" in line)
+    assert len(lines) == len(commands) and all("error" not in line for line in lines), lines
+    return lines[1]["out"]
 
 
 def gpu(args):
@@ -217,6 +221,23 @@ def gpu(args):
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
     model = fixtures(args, work)
+    # Independently exercise stream sampling on the looped LM without ACE's
+    # external sampler. The pipeline below covers ACE's restricted heads.
+    requests = [{"open": {"model": str(model / "lm"), "metallib": str(metallib),
+                          "capacity": 256, "chunk": 64}}]
+    for seed in (7, 7, 8):
+        requests.append({"ids": [5, 8, 12, 13], "max_tokens": 12,
+                         "sampling": {"temperature": 1, "top_k": 32, "top_p": .95, "seed": seed}})
+    requests.append({"close": True})
+    proc = subprocess.run(["sh", str(GUARD), str(build / "stream_cli")],
+                          input="".join(json.dumps(r) + "\n" for r in requests),
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    replies = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert len(replies) == len(requests) and replies[0]["opened"], replies
+    a, b, c = [r["out"] for r in replies[1:-1]]
+    assert len(a) == 12 and a == b and a != c, replies
+    print("Qwen3.5 stream sampling: identical seed replay and distinct second seed")
     timeline_mod = upstream("timeline")
     music = build / "quench-music"
     base = [music, "--model", model, "--metallib", metallib, "--caption", "Synthetic test song",
@@ -243,7 +264,8 @@ def gpu(args):
     # Whole pipeline with the plan given (greedy music codes, 400 codes at most: two windows).
     d = work / "full"
     shutil.rmtree(d, ignore_errors=True)
-    guarded([*base, "--plan", plan, "--music-limit", "400", "--dump", d, "-o", d / "song.wav"])
+    full = guarded([*base, "--plan", plan, "--music-limit", "400", "--dump", d, "-o", d / "song.wav"])
+    assert "reused 399360 locked PCM frames" in full.stderr, full.stderr
     lm = json.loads((d / "lm.json").read_text())
     cond = json.loads((d / "condition.json").read_text())
     ref = cli_greedy(build, metallib, model / "lm", lm["music_prefix_ids"], 400, heads["music"], 8192)
@@ -255,7 +277,7 @@ def gpu(args):
     codes = lm["codes"]
     # DiT: quench-dit streaming on the same inputs.
     req = dict(music_tokens=codes, caption_ids=cond["caption_ids"], lyric_ids=cond["lyric_ids"], stream=True,
-               redo=16, noise=str(d / "noise.f32"))
+               redo=16, noise="noise.f32")
     (d / "dit.json").write_text(json.dumps(req))
     guarded([build / "quench-dit", "--model", model / "dit", "--metallib", metallib, "--request", d / "dit.json",
              "-o", d / "dit_song.npy"])

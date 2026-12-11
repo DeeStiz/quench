@@ -6,7 +6,7 @@
 # (window schedule and the PCM timeline), plus the DiT, decoder and LM ones.
 # Other fragments' object lists are named as $$(...): second expansion reads
 # them after every fragment is loaded, whatever the load order.
-ACE_MUSIC_SOURCES := src/ace_condition.c src/logit_sampler.c
+ACE_MUSIC_SOURCES := src/ace_condition.c
 ACE_MUSIC_OBJECTS = $(sort $(call qd_objects,$(ACE_MUSIC_SOURCES)) $(ACE_DIT_OBJECTS) $(ACE_HEAD_OBJECTS) $(AUDIO_OBJECTS))
 
 all: build/quench-music
@@ -33,5 +33,5 @@ ace-music-test: build/quench-music ace-condition-test ace-timeline-test
 
 # GPU (tiny random fixtures, every process under tests/qwen35_gpu_guard.sh):
 # the whole pipeline against the standalone tools and the upstream oracles.
-ace-music-gpu-test: build/quench-music build/quench-dit build/quench-decode build/stages.metallib
+ace-music-gpu-test: build/stream_cli build/ace_head_cli build/qwen35_cli build/quench-music build/quench-dit build/quench-decode build/stages.metallib
 	$(ACE_MUSIC_PYTHON) tests/ace_music_test.py gpu build "$(ACE_MUSIC_TMP)" --ace-model "$(ACE_MODEL)"

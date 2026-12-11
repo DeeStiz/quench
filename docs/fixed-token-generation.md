@@ -14,6 +14,8 @@ The default output budget is eight IDs. The default chunk size is 2,048, capped 
 | Nemotron-H | Plain greedy generation. No draft or reuse options. |
 | Qwen3.5 | Plain greedy generation with BF16 KV. `--loop-depth 1` through `3` overrides a loop sidecar’s depth. See [ACE-Music](ace-music.md) for required sidecar files. |
 
+For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs instead of `--ids ID...`. The same position limit applies. For an Inkling copy-only baseline, use `--copy-drafts 8 --no-dspark` even when the sidecar is installed. See [matched comparisons](benchmarks.md#adapter-comparisons).
+
 `--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`. On Qwen4, unset `QUENCH_KV_CACHE` for BF16 comparisons. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
 
 ## Run

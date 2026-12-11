@@ -18,6 +18,9 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
 | `--alt-model [NAME=]MODEL` | none | Register up to seven additional checkpoints, one flag per checkpoint |
+| `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
+| `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
+| `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
 | `--capacity N` | 65,536 | Context positions, prompt plus output, up to 65,664 |
 | `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
@@ -56,9 +59,11 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 
 For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
 
-**An absent or unknown chat model keeps the active model.** The response can echo the submitted name even when it did not match. Check the catalog before sending a request. Model names are case-sensitive.
+An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
 
-Only the primary loads at startup. On a switch the server opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. A catalog entry alone does not guarantee a successful load.
+Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode`, which reports the loaded configuration. For example, an Inkling adapter can support DSpark without a sidecar installed.
+
+Only the primary loads at startup. On a switch the server opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
 
 ### Messages and replies
 
@@ -80,10 +85,16 @@ streams reasoning and content, and uses XML function calls. Old reasoning is
 removed by default; set `chat_template_kwargs.truncate_history_thinking` to
 `false` to keep it. `enable_thinking: false` closes the thought in the prompt.
 
-The adapter runs greedily (`temperature: 0`, the default for this model).
-A positive request temperature is rejected with HTTP 400 unless `top_k` is 1. Filters and penalties do not affect greedy output. It does not
-use speculative decoding, prefix reuse or parking. The same checkpoint can
-be selected as the primary model or registered with `--alt-model`.
+Nemotron defaults to greedy decoding. A positive temperature enables seeded
+BF16 logit sampling on the CPU with `top_k`, `top_p`, `min_p` and
+`presence_penalty`. The penalty applies to emitted IDs. There is no drafter.
+
+With reuse enabled the engine keeps the live prefix through the penultimate
+output ID. It snapshots recurrent state and logits at the prompt boundary,
+so a retry can change sampling settings or the seed. Other conversations
+can park in RAM with their used KV rows, recurrent state and snapshot.
+Nemotron evicts the oldest entry at the configured count (up to 16) or byte
+limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
 ## Qwen4 behaviour and limits
 

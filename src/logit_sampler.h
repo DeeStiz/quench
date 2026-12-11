@@ -14,6 +14,8 @@
 #ifndef QUENCH_LOGIT_SAMPLER_H
 #define QUENCH_LOGIT_SAMPLER_H
 
+#include "engine.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -35,6 +37,12 @@ void qs_close(qs_sampler *s);
 int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
                   const qs_params *p, const uint32_t *history, size_t history_count,
                   uint64_t *rng);
+
+// Stream draws use an additive presence penalty on previously emitted IDs.
+// A request resets the RNG and seen set. Record the ID after the emit callback.
+int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options);
+int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed);
+void qs_record(qs_sampler *s, uint32_t id);
 
 // SplitMix64 uniform in [0, 1) (53 bits).
 double qs_uniform(uint64_t *rng);

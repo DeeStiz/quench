@@ -13,21 +13,19 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from chat_test import Tok, load  # noqa: E402
-from tokenizer_test import reference  # noqa: E402
 
 IM_END, EOS = 248046, 248044
 
 
 class Engine:
     def __init__(self, cli, model, metallib, capacity, chunk, scratch_limit=0, park=0,
-                 park_bytes=0, *, dflash=None, kv_cache="bf16"):
+                 park_bytes=0, *, dflash=None, kv_cache="bf16", no_dspark=False):
         self.p = subprocess.Popen([cli], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert self.send({"open": {"model": str(model), "metallib": metallib,
                                    "capacity": capacity, "chunk": chunk,
                                    "scratch_limit": scratch_limit, "park": park,
                                    "park_bytes": park_bytes, "dflash": dflash,
-                                   "kv_cache": kv_cache}})["opened"]
+                                   "no_dspark": no_dspark, "kv_cache": kv_cache}})["opened"]
 
     def send(self, command):
         self.p.stdin.write(json.dumps(command) + "\n")
@@ -50,6 +48,9 @@ class Engine:
 
 
 def main() -> int:
+    from chat_test import Tok, load
+    from tokenizer_test import reference
+
     model, cli, metallib = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     chunk = int(sys.argv[4]) if len(sys.argv) > 4 else 2048
     chars = int(sys.argv[5]) if len(sys.argv) > 5 else 6000
