@@ -1,0 +1,167 @@
+// Test driver for the Qwen3.5 adapter's extensions (head restriction, hidden
+// taps, per-step logits) over qd_engine_stream. Each stdin line is a JSON
+// command:
+//   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N,
+//             "loop_depth": N}}
+//   {"ids": [...], "max_tokens": N, "splits": [...], "stops": [...],
+//    "head": {"allow": [[first, last], ...], "block": [[first, last], ...]},
+//    "taps": [logical layers], "logits": bool}
+//   {"close": true}
+// and prints one JSON line per command: generated IDs, with "logits" each
+// step's BF16 logits (uint16 bit patterns; with allow ranges only allowed
+// entries), and with "taps" the last forward's tap rows.
+#include "../src/adapter.h"
+#include "../src/engine.h"
+
+#include <jansson.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  qd_engine *e;
+  json_t *out, *logits;
+} sink;
+
+static json_t *u16_array(const uint16_t *v, size_t n) {
+  json_t *a = json_array();
+  for (size_t i = 0; i < n; ++i)
+    json_array_append_new(a, json_integer(v[i]));
+  return a;
+}
+
+static int emit(void *context, uint32_t *ids, uint32_t count) {
+  sink *s = context;
+  for (uint32_t i = 0; i < count; ++i)
+    json_array_append_new(s->out, json_integer(ids[i]));
+  if (s->logits) {
+    uint32_t n = 0;
+    const uint16_t *l = qd_engine_logits(s->e, &n);
+    json_array_append_new(s->logits, l ? u16_array(l, n) : json_null());
+  }
+  return 0;
+}
+
+static uint32_t *array(json_t *a, uint32_t *count) {
+  *count = (uint32_t)json_array_size(a);
+  uint32_t *v = calloc(*count + 1, sizeof *v);
+  for (uint32_t i = 0; i < *count; ++i)
+    v[i] = (uint32_t)json_integer_value(json_array_get(a, i));
+  return v;
+}
+
+static qd_id_range *ranges(json_t *a, uint32_t *count) {
+  *count = (uint32_t)json_array_size(a);
+  qd_id_range *r = calloc(*count + 1, sizeof *r);
+  for (uint32_t i = 0; i < *count; ++i) {
+    json_t *p = json_array_get(a, i);
+    r[i].first = (uint32_t)json_integer_value(json_array_get(p, 0));
+    r[i].last = (uint32_t)json_integer_value(json_array_get(p, 1));
+  }
+  return r;
+}
+
+int main(void) {
+  qd_engine *e = NULL;
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t n;
+  while ((n = getline(&line, &cap, stdin)) > 0) {
+    json_error_t je;
+    json_t *c = json_loadb(line, (size_t)n, 0, &je);
+    if (!c)
+      return 1;
+    json_t *open = json_object_get(c, "open");
+    if (open) {
+      json_t *ld = json_object_get(open, "loop_depth");
+      if (json_is_integer(ld)) {
+        char depth[16];
+        snprintf(depth, sizeof depth, "%d", (int)json_integer_value(ld));
+        setenv("QUENCH_LOOP_DEPTH", depth, 1);
+      } else {
+        unsetenv("QUENCH_LOOP_DEPTH");
+      }
+      qd_engine_options o = {
+          .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
+          .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
+          .prewarm = 1};
+      char error[512];
+      e = qd_engine_open(json_string_value(json_object_get(open, "model")),
+                         json_string_value(json_object_get(open, "metallib")), &o,
+                         error, sizeof error);
+      json_t *r = json_pack("{s:b}", "opened", e != NULL);
+      if (e)
+        json_object_set_new(r, "logical_layers",
+                            json_integer(qd_engine_logical_layers(e)));
+      else
+        json_object_set_new(r, "error", json_string(error));
+      char *text = json_dumps(r, JSON_COMPACT);
+      puts(text);
+      free(text);
+      json_decref(r);
+    } else if (json_object_get(c, "close")) {
+      qd_engine_close(e);
+      e = NULL;
+      puts("{\"closed\": true}");
+    } else {
+      uint32_t count, splits, stops, taps, na = 0, nb = 0;
+      uint32_t *ids = array(json_object_get(c, "ids"), &count);
+      uint32_t *split = array(json_object_get(c, "splits"), &splits);
+      uint32_t *stop = array(json_object_get(c, "stops"), &stops);
+      uint32_t *tap = array(json_object_get(c, "taps"), &taps);
+      json_t *head = json_object_get(c, "head");
+      qd_id_range *allow = ranges(json_object_get(head, "allow"), &na);
+      qd_id_range *block = ranges(json_object_get(head, "block"), &nb);
+      qd_head_restriction h = {allow, na, block, nb};
+      sink s = {e, json_array(),
+                json_is_true(json_object_get(c, "logits")) ? json_array() : NULL};
+      qd_engine_request q = {
+          .ids = ids, .count = count,
+          .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
+          .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
+          .splits = split, .split_count = splits};
+      qd_engine_result r;
+      int status = !e || qd_engine_set_head(e, &h) ||
+                   qd_engine_set_taps(e, tap, taps) || qd_engine_stream(e, &q, &r);
+      json_t *result;
+      if (status) {
+        result = json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine");
+        json_decref(s.out);
+        json_decref(s.logits);
+      } else {
+        result = json_pack("{s:o,s:i,s:i,s:f,s:f,s:I}", "out", s.out, "generated",
+                           (int)r.generated, "chunks", (int)r.chunks,
+                           "first_id_s", r.first_id_s, "decode_s", r.decode_wall_s,
+                           "scratch", (json_int_t)r.scratch_bytes);
+        if (s.logits)
+          json_object_set_new(result, "logits", s.logits);
+        if (taps) {
+          json_t *t = json_array();
+          for (uint32_t i = 0; i < taps; ++i) {
+            uint32_t rows = 0, width = 0;
+            const uint16_t *v = qd_engine_tap(e, i, &rows, &width);
+            json_array_append_new(t, v ? u16_array(v, (size_t)rows * width)
+                                       : json_null());
+          }
+          json_object_set_new(result, "taps", t);
+        }
+      }
+      char *text = json_dumps(result, JSON_COMPACT);
+      puts(text);
+      fflush(stdout);
+      free(text);
+      json_decref(result);
+      free(ids);
+      free(split);
+      free(stop);
+      free(tap);
+      free(allow);
+      free(block);
+    }
+    fflush(stdout);
+    json_decref(c);
+  }
+  free(line);
+  qd_engine_close(e);
+  return 0;
+}
