@@ -1,6 +1,6 @@
 // BPE tokenizer in C (src/tokenizer.c): supports both Qwen4's tiktoken.model
 // (+ tokenizer_config.json) and HuggingFace ByteLevel BPE tokenizer.json
-// (Inkling-2-Mini and Nemotron-H).
+// (Inkling-2-Mini, Nemotron-H, and the two ACE-Music Qwen tokenizer variants).
 #ifndef QUENCH_TOKENIZER_H
 #define QUENCH_TOKENIZER_H
 

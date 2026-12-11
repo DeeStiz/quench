@@ -3,7 +3,9 @@
 #include "unicode_case.h"
 #include "unicode_tables.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <jansson.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,9 @@ struct qt_tokenizer {
   uint32_t byte_id[256];
   uint32_t *special_ids;
   uint32_t special_count;
+  enum { HF_NFC_NONE, HF_NFC_LETTERS, HF_NFC_MARKS } hf_nfc;
+  uint32_t *added_table, added_mask;
+  size_t added_max_len;
 };
 
 static int fail(char *error, size_t size, const char *format, ...) {
@@ -132,6 +137,30 @@ static char *read_file(const char *path, size_t *size) {
   return data;
 }
 
+// The two NFC ByteLevel Qwen split variants, not the case-aware HF splitter.
+static int hf_nfc_mode(json_t *root) {
+  static const char letters[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}|"
+    " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+  static const char marks[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
+    " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+  const char *norm = json_string_value(json_object_get(json_object_get(root, "normalizer"), "type"));
+  if (!norm || strcmp(norm, "NFC"))
+    return HF_NFC_NONE;
+  json_t *stages = json_object_get(json_object_get(root, "pre_tokenizer"), "pretokenizers");
+  json_t *split = json_array_get(stages, 0), *byte = json_array_get(stages, 1);
+  const char *mode = json_string_value(json_object_get(split, "behavior"));
+  const char *regex = json_string_value(json_object_get(json_object_get(split, "pattern"), "Regex"));
+  const char *kind = json_string_value(json_object_get(byte, "type"));
+  if (json_array_size(stages) != 2 || !mode || strcmp(mode, "Isolated") ||
+      !json_is_false(json_object_get(split, "invert")) || !kind || strcmp(kind, "ByteLevel") ||
+      !json_is_false(json_object_get(byte, "use_regex")) ||
+      !json_is_false(json_object_get(byte, "add_prefix_space")) || !regex)
+    return -1;
+  return !strcmp(regex, letters) ? HF_NFC_LETTERS : !strcmp(regex, marks) ? HF_NFC_MARKS : -1;
+}
+
 static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
                        size_t size) {
   // Build GPT-2 ByteLevel unicode-to-byte inverse table (codepoints 0..323).
@@ -188,6 +217,12 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
       pool_need += strlen(c);
   }
 
+  int nfc = hf_nfc_mode(root);
+  if (nfc < 0 || n_added >= (1u << TABLE_BITS)) {
+    json_decref(root);
+    return fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens", path);
+  }
+  t->hf_nfc = nfc == HF_NFC_LETTERS ? HF_NFC_LETTERS : nfc == HF_NFC_MARKS ? HF_NFC_MARKS : HF_NFC_NONE;
   t->ignore_merges = t->format == QT_FORMAT_NEMOTRON_H &&
                       json_is_true(json_object_get(model, "ignore_merges"));
   t->base = base_max;
@@ -226,6 +261,14 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
     json_t *a = json_array_get(added, i);
     uint32_t id = (uint32_t)json_integer_value(json_object_get(a, "id"));
     const char *c = json_string_value(json_object_get(a, "content"));
+    if (t->hf_nfc && (!c || c[0] != '<' || strlen(c) < 3 || strchr(c, '>') != c + strlen(c) - 1 ||
+        json_is_true(json_object_get(a, "single_word")) || json_is_true(json_object_get(a, "lstrip")) ||
+        json_is_true(json_object_get(a, "rstrip")) || json_is_true(json_object_get(a, "normalized")))) {
+      free(by_id);
+      free(is_raw);
+      json_decref(root);
+      return fail(error, size, "%s: unsupported NFC tokenizer added token", path);
+    }
     if (id < t->vocab && c) {
       by_id[id] = c;
       is_raw[id] = 1;
@@ -271,6 +314,30 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
   }
   free(by_id);
   free(is_raw);
+
+  // For NFC tokenizers, exact lookup also serves the large music-token alphabet.
+  if (t->hf_nfc && t->special_count) {
+    uint32_t cap = 1;
+    while (cap / 2 < t->special_count)
+      cap *= 2;
+    t->added_table = calloc(cap, sizeof *t->added_table);
+    if (!t->added_table) {
+      json_decref(root);
+      return fail(error, size, "out of memory");
+    }
+    t->added_mask = cap - 1;
+    for (size_t j = 0; j < t->special_count; ++j) {
+      uint32_t id = t->special_ids[j];
+      size_t n;
+      const uint8_t *name = qt_bytes(t, id, &n);
+      if (n > t->added_max_len)
+        t->added_max_len = n;
+      uint64_t i = hash(name, n) & t->added_mask;
+      while (t->added_table[i])
+        i = (i + 1) & t->added_mask;
+      t->added_table[i] = id + 1;
+    }
+  }
 
   // Hash base vocab bytes -> id.
   for (uint32_t id = 0; id < t->base; ++id) {
@@ -464,6 +531,7 @@ void qt_free(qt_tokenizer *t) {
   free(t->table);
   free(t->merges);
   free(t->special_ids);
+  free(t->added_table);
   free(t);
 }
 
@@ -477,14 +545,29 @@ const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len) {
   return t->pool + t->offsets[id];
 }
 
+static int32_t find_added(const qt_tokenizer *t, const uint8_t *name, size_t n) {
+  for (uint64_t i = hash(name, n) & t->added_mask;; i = (i + 1) & t->added_mask) {
+    uint32_t entry = t->added_table[i];
+    if (!entry)
+      return -1;
+    uint32_t id = entry - 1;
+    size_t len;
+    const uint8_t *p = qt_bytes(t, id, &len);
+    if (p && n == len && !memcmp(p, name, n))
+      return (int32_t)id;
+  }
+}
+
 int32_t qt_special(const qt_tokenizer *t, const char *name) {
   size_t n = strlen(name);
+  if (t->added_table)
+    return find_added(t, (const uint8_t *)name, n);
   if (t->special_count) {
     for (uint32_t k = 0; k < t->special_count; ++k) {
       uint32_t id = t->special_ids[k];
       size_t len;
       const uint8_t *p = qt_bytes(t, id, &len);
-      if (len == n && !memcmp(p, name, n))
+      if (p && len == n && !memcmp(p, name, n))
         return (int32_t)id;
     }
     return -1;
@@ -618,7 +701,7 @@ static size_t run(text t, size_t i, unsigned want) {
 // The end of the pre-tokenizer match at i (pattern in tokenization_qwen4.py):
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
 //   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-static size_t piece_end(text t, size_t i) {
+static size_t piece_end(text t, size_t i, unsigned word) {
   const uint8_t *s = t.s;
   // Contractions; (?i) lets s also match U+017F.
   if (s[i] == '\'' && i + 1 < t.len) {
@@ -639,10 +722,10 @@ static size_t piece_end(text t, size_t i) {
   unsigned c0 = class_at(t, i, &w0);
   // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
   if (!(c0 & (NEWLINE | LETTER | NUMBER)) &&
-      (class_at(t, i + w0, &w1) & (LETTER | MARK)))
-    return run(t, i + w0, LETTER | MARK);
-  if (c0 & (LETTER | MARK))
-    return run(t, i, LETTER | MARK);
+      (class_at(t, i + w0, &w1) & word))
+    return run(t, i + w0, word);
+  if (c0 & word)
+    return run(t, i, word);
   if (c0 & NUMBER)
     return i + w0;
   //  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
@@ -651,8 +734,8 @@ static size_t piece_end(text t, size_t i) {
     ++j;
   size_t w;
   unsigned c = class_at(t, j, &w);
-  if (j < t.len && !(c & (SPACE | LETTER | MARK | NUMBER))) {
-    while (j < t.len && !(class_at(t, j, &w) & (SPACE | LETTER | MARK | NUMBER)))
+  if (j < t.len && !(c & (SPACE | word | NUMBER))) {
+    while (j < t.len && !(class_at(t, j, &w) & (SPACE | word | NUMBER)))
       j += w;
     while (j < t.len && (s[j] == '\r' || s[j] == '\n'))
       ++j;
@@ -905,12 +988,13 @@ static int merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n,
   return status;
 }
 
-static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
-                           qt_ids *out) {
+static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
+                         qt_ids *out) {
   text x = {s, len};
   for (size_t i = 0; i < len;) {
-    size_t end = t->merges ? piece_end_hf(x, i, t->format == QT_FORMAT_NEMOTRON_H)
-                           : piece_end(x, i);
+    size_t end = t->merges && !t->hf_nfc
+                   ? piece_end_hf(x, i, t->format == QT_FORMAT_NEMOTRON_H)
+                   : piece_end(x, i, t->hf_nfc == HF_NFC_LETTERS ? LETTER : LETTER | MARK);
     if (end <= i)
       end = i + 1;
     int st = t->merges ? merge_hf(t, s + i, end - i, out)
@@ -922,9 +1006,58 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
   return 0;
 }
 
+static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
+                           qt_ids *out) {
+  if (!t->hf_nfc)
+    return encode_pieces(t, s, len, out);
+  size_t i = 0;
+  while (i < len && s[i] < 128)
+    ++i;
+  if (i == len)
+    return encode_pieces(t, s, len, out);
+  if (len > (size_t)LONG_MAX)
+    return -1;
+  // CF interprets leading U+FEFF as a BOM even for non-external UTF-8.
+  // Keep it as text, alongside the normalized suffix during pretokenization.
+  size_t bom = 0;
+  while (len - bom >= 3 && !memcmp(s + bom, "\xef\xbb\xbf", 3))
+    bom += 3;
+  CFStringRef original = CFStringCreateWithBytes(kCFAllocatorDefault, s + bom, (CFIndex)(len - bom),
+                                                 kCFStringEncodingUTF8, false);
+  if (!original)
+    return -1;
+  CFMutableStringRef normalized = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, original);
+  CFRelease(original);
+  if (!normalized)
+    return -1;
+  CFStringNormalize(normalized, kCFStringNormalizationFormC);
+  CFIndex chars = CFStringGetLength(normalized), needed = 0;
+  CFRange all = CFRangeMake(0, chars);
+  int status = -1;
+  if (CFStringGetBytes(normalized, all, kCFStringEncodingUTF8, 0, false, NULL, 0, &needed) == chars &&
+      needed >= 0 && (size_t)needed <= SIZE_MAX - bom) {
+    size_t total = (size_t)needed + bom;
+    uint8_t *bytes = malloc(total ? total : 1);
+    if (bytes) {
+      memcpy(bytes, s, bom);
+      if (CFStringGetBytes(normalized, all, kCFStringEncodingUTF8, 0, false, bytes + bom, needed, NULL) == chars)
+        status = encode_pieces(t, bytes, total, out);
+      free(bytes);
+    }
+  }
+  CFRelease(normalized);
+  return status;
+}
+
 // The longest special token's name at s[i], or -1.
 static int32_t special_at(const qt_tokenizer *t, const uint8_t *s, size_t len,
                           size_t i) {
+  if (t->added_table) {
+    size_t left = len - i;
+    size_t limit = left < t->added_max_len ? left : t->added_max_len;
+    const uint8_t *end = memchr(s + i, '>', limit);
+    return end ? find_added(t, s + i, (size_t)(end - (s + i)) + 1) : -1;
+  }
   int32_t found = -1;
   size_t best = 0;
   if (t->special_count) {
@@ -932,7 +1065,7 @@ static int32_t special_at(const qt_tokenizer *t, const uint8_t *s, size_t len,
       uint32_t id = t->special_ids[k];
       size_t n;
       const uint8_t *name = qt_bytes(t, id, &n);
-      if (n > best && i + n <= len && name[0] == s[i] &&
+      if (name && n > best && n <= len - i && name[0] == s[i] &&
           !memcmp(name, s + i, n)) {
         found = (int32_t)id;
         best = n;
@@ -965,7 +1098,8 @@ int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
     if (id < 0)
       continue;
     size_t n;
-    qt_bytes(t, (uint32_t)id, &n);
+    if (!qt_bytes(t, (uint32_t)id, &n) || !n || n > len - i)
+      return -1;
     if (encode_ordinary(t, s + start, i - start, out) ||
         qt_ids_push(out, (uint32_t)id))
       return -1;
