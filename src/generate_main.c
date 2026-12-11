@@ -14,6 +14,7 @@
 // --mtp 0 always decodes plainly; --mtp N sets every option explicitly.
 //
 // Prints one JSON object whose fields follow tools/native_generate.py.
+#include "adapter.h"
 #include "engine.h"
 
 #include <libproc.h>
@@ -142,9 +143,22 @@ int main(int argc, char **argv) {
   }
   if (!count)
     return usage("--ids is required");
-  if (!depth_set && !o.dflash_dir &&
-      (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.vocab_limit ||
-       o.copy_gram || o.copy_limit)) {
+  char arch_err[256] = {0};
+  qd_arch arch = qd_detect_arch(model, arch_err, sizeof arch_err);
+  int is_inkling = arch == QD_ARCH_INKLING2;
+  if (is_inkling) {
+    if (!depth_set && !o.dflash_dir &&
+        (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.copy_gram ||
+         o.copy_limit)) {
+      o.batch_verify = 1;
+      if (!o.copy_gram)
+        o.copy_gram = 8;
+    }
+    if (o.copy_gram)
+      o.batch_verify = 1;
+  } else if (!depth_set && !o.dflash_dir &&
+             (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.vocab_limit ||
+              o.copy_gram || o.copy_limit)) {
     o.depth = 2;
     o.batch_verify = 1;
     if (!o.vocab_limit)
@@ -159,7 +173,7 @@ int main(int argc, char **argv) {
       return usage("--dflash cannot be combined with --experimental-draft-vocab");
     o.batch_verify = 1;
   }
-  if (o.batch_verify && !o.depth && !o.dflash_dir)
+  if (o.batch_verify && !o.depth && !o.dflash_dir && !(is_inkling && o.copy_gram))
     return usage("experimental batch verification requires --mtp or --dflash");
   if (o.vocab_limit && !o.depth)
     return usage("draft vocabulary requires --mtp");
@@ -194,20 +208,26 @@ int main(int argc, char **argv) {
   printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
          "\"mtp_depth\": %u, ",
          count, o.chunk, r.chunks, o.dflash_dir ? 7u : o.depth);
-  if (o.depth || o.dflash_dir)
+  int has_draft = o.depth || o.dflash_dir || (is_inkling && o.copy_gram);
+  if (has_draft)
     printf("\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
            "\"target_calls\": %u, \"verification_blocks\": %u, "
            "\"replayed_prefixes\": 0",
-           o.dflash_dir ? "dflash2"
-                        : (o.batch_verify ? "experimental_batch" : "single_row"),
+           is_inkling
+               ? "copy"
+               : (o.dflash_dir
+                      ? "dflash2"
+                      : (o.batch_verify ? "experimental_batch" : "single_row")),
            r.mtp[0], r.mtp[1], r.mtp[2], r.mtp[3]);
-  if ((o.depth || o.dflash_dir) && o.copy_gram)
+  if (has_draft && o.copy_gram)
     printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
            "\"copy_accepted\": %u",
            o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
-  if (o.depth || o.dflash_dir)
+  if (has_draft && !is_inkling)
     printf("}, \"draft_vocab_limit\": %u, ",
            o.vocab_limit ? o.vocab_limit : 248320);
+  else if (has_draft)
+    printf("}, \"draft_vocab_limit\": null, ");
   else
     printf("\"mtp\": null, \"draft_vocab_limit\": null, ");
   printf("\"load_and_setup_s\": %.6f, \"bind_s\": %.6f, ", ready - started, r.bind_s);

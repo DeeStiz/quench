@@ -56,7 +56,8 @@ static int ends_with(const char *s, const char *suffix) {
   return n >= k && !strcmp(s + n - k, suffix);
 }
 
-// Names of the weight, scales and biases of every complete affine family.
+// Names of the weight, scales (and optional biases) of every quantized family
+// (MLX affine weight+scales+biases, or microscaled NVFP4/MXFP8 weight+scales).
 static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
   const char **names = malloc((count ? count : 1) * sizeof *names);
   if (!names)
@@ -72,15 +73,10 @@ static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
     char name[512];
     if (stem + 8 > sizeof name)
       continue;
-    int complete = 1;
-    for (const char *const *s = (const char *const[]){"weight", "biases", NULL};
-         *s && complete; ++s) {
-      memcpy(name, t[i].name, stem);
-      strcpy(name + stem, *s);
-      const char *key = name;
-      complete = bsearch(&key, names, count, sizeof *names, by_name) != NULL;
-    }
-    if (!complete)
+    memcpy(name, t[i].name, stem);
+    strcpy(name + stem, "weight");
+    const char *key = name;
+    if (!bsearch(&key, names, count, sizeof *names, by_name))
       continue;
     for (uint32_t j = 0; j < count; ++j)
       if (!strncmp(t[j].name, t[i].name, stem) &&

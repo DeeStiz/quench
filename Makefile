@@ -17,10 +17,10 @@ build/stdbit_test: tests/stdbit_test.c include/stdbit.h | build
 build:
 	mkdir -p $@
 
-build/tokenizer_cli: tests/tokenizer_cli.c src/tokenizer.c src/tokenizer.h src/unicode_tables.h | build
+build/tokenizer_cli: tests/tokenizer_cli.c src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) tests/tokenizer_cli.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
 
-build/chat_cli: tests/chat_cli.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h | build
+build/chat_cli: tests/chat_cli.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(JSON_CFLAGS) tests/chat_cli.c src/chat.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
@@ -41,7 +41,7 @@ reuse-test: build/stream_cli build/stages.metallib
 sampling-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/sampling_test.py $(MODEL) build/stream_cli build/stages.metallib
 
-build/loop_test: tests/loop_test.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h | build
+build/loop_test: tests/loop_test.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror $(JSON_CFLAGS) tests/loop_test.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
 
 loop-test: build/loop_test
@@ -84,24 +84,25 @@ build/router.air: src/router.metal | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air
+STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air build/inkling2.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/engine.c src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/engine.c $(JSON_LIBS) -o $@
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c
+ENGINE_HEADERS := src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h src/adapter.h src/inkling2.h
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/engine.c
+build/stage_device.dylib: $(ENGINE_SOURCES) $(ENGINE_HEADERS) | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) $(JSON_LIBS) -o $@
 
-build/stream_cli: $(ENGINE_SOURCES) tests/stream_cli.c src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
+build/stream_cli: $(ENGINE_SOURCES) tests/stream_cli.c $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/stream_cli.c $(JSON_LIBS) -o $@
 
 # The OpenAI-compatible chat server.
-build/quench-server: $(ENGINE_SOURCES) src/server_main.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
+build/quench-server: $(ENGINE_SOURCES) src/server_main.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/server_main.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
 
 # One greedy request from token IDs, without Python.
-build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
+build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/generate_main.c $(JSON_LIBS) -o $@
 
 # Match the safe floating-point ordering and fast elementary functions used by
@@ -114,7 +115,7 @@ $(STAGE_AIR): build/%.air: src/%.metal | build
 build/stages.air build/delta.air build/sparse.air build/staged.air build/ple.air build/dense_attention.air: src/bf16_gate.h
 build/sparse.air build/dense_attention.air: src/nvfp4.h
 build/weight_touch.air: src/weight_touch.h
-build/stages.air build/vocabulary.air build/ple.air: src/file_affine.h
+build/stages.air build/vocabulary.air build/ple.air build/inkling2.air: src/file_affine.h
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^

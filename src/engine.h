@@ -141,6 +141,8 @@ uint32_t qd_engine_capacity(const qd_engine *e);
 const char *qd_model_dir(const char *arg, char *out, size_t size);
 
 const char *qd_engine_error(const qd_engine *e);
+const char *qd_engine_arch(const qd_engine *e);
+const char *qd_engine_draft_mode(const qd_engine *e);
 // One small GPU submission, so the GPU does not idle between requests;
 // returns its seconds, or -1 (also while a request runs).
 double qd_engine_warm(qd_engine *e);

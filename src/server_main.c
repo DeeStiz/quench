@@ -34,8 +34,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { IM_END = 248046, END_OF_TEXT = 248044, MAX_HEADER = 65536,
-       MAX_BODY = 256 << 20, MAX_STOPS = 4 };
+enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4 };
 
 typedef struct {
   const char *model, *metallib, *name, *key, *dflash;
@@ -450,9 +449,19 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   return x->ended || x->stopped_by_string || gone(x->c);
 }
 
-static const char *effort_name(const char *requested) {
+static const char *effort_name(const qt_tokenizer *t, const char *requested) {
   if (!requested)
     return NULL;
+  if (qt_format(t) == QT_FORMAT_INKLING2) {
+    static const struct { const char *from, *to; } map[] = {
+        {"none", "none"},     {"off", "off"},         {"minimal", "minimal"},
+        {"low", "low"},       {"medium", "medium"},   {"high", "high"},
+        {"xhigh", "xhigh"},   {"max", "max"}};
+    for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
+      if (!strcasecmp(requested, map[i].from))
+        return map[i].to;
+    return requested;
+  }
   static const struct { const char *from, *to; } map[] = {
       {"none", "off"}, {"off", "off"},       {"minimal", "low"}, {"low", "low"},
       {"medium", "high"}, {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}};
@@ -478,10 +487,12 @@ typedef struct {
 static int reopen(server *s) {
   char error[512];
   qd_engine_close(s->engine);
-  qd_engine_options o = {.capacity = s->cfg->capacity, .chunk = 2048,
-                         .depth = s->cfg->dflash ? 0 : 2,
+  int is_inkling = qt_format(s->tokenizer) == QT_FORMAT_INKLING2;
+  qd_engine_options o = {.capacity = s->cfg->capacity,
+                         .chunk = is_inkling ? 1024 : 2048,
+                         .depth = (is_inkling || s->cfg->dflash) ? 0 : 2,
                          .batch_verify = 1,
-                         .vocab_limit = s->cfg->dflash ? 0 : 32768,
+                         .vocab_limit = (is_inkling || s->cfg->dflash) ? 0 : 32768,
                          .copy_gram = 8, .prewarm = 1, .overlap = 1,
                          .park_count = s->cfg->park,
                          .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
@@ -524,9 +535,10 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
-  if (qc_effort(json_is_boolean(thinking) ? json_is_true(thinking) : -1,
-                effort_name(json_string_value(effort_v)), &o.effort, error,
-                sizeof error)) {
+  if (qc_effort_for(s->tokenizer,
+                    json_is_boolean(thinking) ? json_is_true(thinking) : -1,
+                    effort_name(s->tokenizer, json_string_value(effort_v)),
+                    &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     json_decref(body);
     return;
@@ -564,12 +576,18 @@ static void chat(server *s, connection *c, request *r) {
   // and for non-thinking ones the checkpoint's 0.7, 0.8, 20 and presence
   // penalty 1.5. temperature 0 is greedy.
   const config *cfg = s->cfg;
+  int is_inkling = qt_format(s->tokenizer) == QT_FORMAT_INKLING2;
   int thinks = o.effort != QC_EFFORT_OFF;
   qd_engine_sampling sampling = {
-      .temperature = cfg->temperature >= 0 ? (float)cfg->temperature : thinks ? 0.6f : 0.7f,
-      .top_p = cfg->top_p >= 0 ? (float)cfg->top_p : thinks ? 0.95f : 0.8f,
-      .top_k = cfg->top_k >= 0 ? (uint32_t)cfg->top_k : 20,
-      .presence = cfg->presence >= 0 ? (float)cfg->presence : thinks ? 0.0f : 1.5f,
+      .temperature = cfg->temperature >= 0
+                         ? (float)cfg->temperature
+                         : (is_inkling ? 1.0f : (thinks ? 0.6f : 0.7f)),
+      .top_p = cfg->top_p >= 0 ? (float)cfg->top_p
+                               : (is_inkling ? 1.0f : (thinks ? 0.95f : 0.8f)),
+      .top_k = cfg->top_k >= 0 ? (uint32_t)cfg->top_k : (is_inkling ? 0u : 20u),
+      .presence = cfg->presence >= 0
+                      ? (float)cfg->presence
+                      : (is_inkling ? 0.0f : (thinks ? 0.0f : 1.5f)),
       .seed = ((uint64_t)arc4random() << 32) | arc4random()};
   json_t *setting;
   if (json_is_number(setting = json_object_get(body, "temperature")))
@@ -595,7 +613,7 @@ static void chat(server *s, connection *c, request *r) {
   qc_loop *loop = thinks ? calloc(1, sizeof *loop) : NULL;
   reply x = {.c = c, .stream = json_is_true(json_object_get(body, "stream")),
              .created = (long)time(NULL), .calls = json_array(), .loop = loop,
-             .think_close = (uint32_t)qt_special(s->tokenizer, "</think>")};
+             .think_close = qc_reasoning_close_id(s->tokenizer)};
   char id[48];
   snprintf(id, sizeof id, "chatcmpl-%08x%08x", arc4random(), arc4random());
   x.id = id;
@@ -621,9 +639,10 @@ static void chat(server *s, connection *c, request *r) {
     send_all(c, head, strlen(head));
     sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
   }
-  static const uint32_t stops[] = {IM_END, END_OF_TEXT};
+  uint32_t stops[2];
+  uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
-                         .stops = stops, .stop_count = 2, .emit = on_ids,
+                         .stops = stops, .stop_count = stop_count, .emit = on_ids,
                          .context = &x, .reuse = s->cfg->reuse,
                          .sampling = &sampling};
   qd_engine_result result;
@@ -872,9 +891,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
-  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s) after %.1f s",
-      cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off",
-      cfg.kv_cache_q4 ? "nvfp4" : "bf16", cfg.dflash ? "dflash2" : "mtp", now() - t0);
+  say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s) after %.1f s",
+      cfg.name, qd_engine_arch(s.engine), host, port, cfg.capacity,
+      cfg.reuse ? "on" : "off", cfg.kv_cache_q4 ? "nvfp4" : "bf16",
+      qd_engine_draft_mode(s.engine), now() - t0);
   // Within cfg.warm seconds of a request, a small submission each second keeps
   // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
   // request.

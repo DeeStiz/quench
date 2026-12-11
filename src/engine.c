@@ -3,6 +3,7 @@
 // created in C.
 #include "engine.h"
 
+#include "adapter.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "dflash.h"
@@ -72,7 +73,9 @@ typedef struct {
   snapshot marks[MARKS]; // save points inside it (no IDs: a prefix of ids)
 } parked;
 
-struct qd_engine {
+typedef struct qwen4_engine qwen4_engine;
+#define qd_engine qwen4_engine
+struct qwen4_engine {
   qd_engine_options options;
   qd_weights *backbone, *mtp;
   qd_dflash *dflash;
@@ -538,9 +541,11 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   return 0;
 }
 
-qd_engine *qd_engine_open(const char *directory, const char *metallib,
-                          const qd_engine_options *options, char *error,
-                          size_t error_size) {
+static void qwen4_close(qd_adapter *a);
+
+static qd_adapter *qwen4_open(const char *directory, const char *metallib,
+                              const qd_engine_options *options, char *error,
+                              size_t error_size) {
   qd_engine *e = calloc(1, sizeof *e);
   if (e && (!(e->chunks = malloc(MAX_CHUNKS * sizeof *e->chunks)) ||
             !(e->seconds = malloc(MAX_CHUNKS * sizeof *e->seconds)))) {
@@ -555,10 +560,10 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
   e->options = *options;
   if (setup(e, directory, metallib)) {
     fail(error, error_size, "%s", e->error);
-    qd_engine_close(e);
+    qwen4_close((qd_adapter *)e);
     return NULL;
   }
-  return e;
+  return (qd_adapter *)e;
 }
 
 static void forget(qd_engine *e) {
@@ -572,12 +577,15 @@ static void forget(qd_engine *e) {
 
 double stage_warm_residency(void);
 
-double qd_engine_warm(qd_engine *e) {
+static double qwen4_warm(qd_adapter *a) {
+  qd_engine *e = (qd_engine *)a;
   return e && e->decoder ? stage_warm_residency() : -1;
 }
 
-int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
-                       uint32_t tokens, uint32_t *out, qd_engine_result *r) {
+static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
+                          uint32_t tokens, uint32_t *out,
+                          qd_engine_result *r) {
+  qd_engine *e = (qd_engine *)a;
   const qd_engine_options *o = &e->options;
   memset(r, 0, sizeof *r);
   r->bind_s = e->bind_s;
@@ -662,7 +670,9 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
-uint32_t qd_engine_capacity(const qd_engine *e) { return e->options.capacity; }
+static uint32_t qwen4_capacity(const qd_adapter *a) {
+  return ((const qd_engine *)a)->options.capacity;
+}
 
 void *stage_data(uint32_t handle);
 
@@ -1025,8 +1035,9 @@ static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
   return 0;
 }
 
-int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
-                     qd_engine_result *r) {
+static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
+                        qd_engine_result *r) {
+  qd_engine *e = (qd_engine *)a;
   const qd_engine_options *o = &e->options;
   memset(r, 0, sizeof *r);
   r->bind_s = e->bind_s;
@@ -1298,23 +1309,21 @@ select:
   return 0;
 }
 
-const char *qd_model_dir(const char *arg, char *out, size_t size) {
-  struct stat st;
-  if (strchr(arg, '/') || (stat(arg, &st) == 0 && S_ISDIR(st.st_mode))) {
-    snprintf(out, size, "%s", arg);
-    return out;
-  }
-  const char *base = getenv("QUENCH_MODELS");
-  if (base && base[0])
-    snprintf(out, size, "%s/%s", base, arg);
-  else
-    snprintf(out, size, "%s/.quench/models/%s", getenv("HOME") ? getenv("HOME") : "", arg);
-  return out;
+static const char *qwen4_error(const qd_adapter *a) {
+  return ((const qd_engine *)a)->error;
 }
 
-const char *qd_engine_error(const qd_engine *e) { return e->error; }
+static const char *qwen4_draft_mode(const qd_adapter *a) {
+  const qd_engine *e = (const qd_engine *)a;
+  if (e->dflash)
+    return "dflash2";
+  if (e->options.depth)
+    return "mtp";
+  return "plain";
+}
 
-void qd_engine_close(qd_engine *e) {
+static void qwen4_close(qd_adapter *a) {
+  qd_engine *e = (qd_engine *)a;
   if (!e)
     return;
   qd_decoder_free(e->decoder);
@@ -1342,3 +1351,18 @@ void qd_engine_close(qd_engine *e) {
   free(e->park_spare);
   free(e);
 }
+
+#undef qd_engine
+
+const qd_adapter_ops qd_qwen4_adapter_ops = {
+    .arch = QD_ARCH_QWEN4,
+    .name = "qwen4",
+    .open = qwen4_open,
+    .close = qwen4_close,
+    .generate = qwen4_generate,
+    .stream = qwen4_stream,
+    .capacity = qwen4_capacity,
+    .warm = qwen4_warm,
+    .error = qwen4_error,
+    .draft_mode = qwen4_draft_mode,
+};

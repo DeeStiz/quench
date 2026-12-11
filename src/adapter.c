@@ -1,0 +1,148 @@
+// Architecture detection and qd_engine adapter dispatch. See adapter.h.
+#include "adapter.h"
+
+#include <jansson.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+struct qd_engine {
+  const qd_adapter_ops *ops;
+  qd_adapter *impl;
+  char error[512];
+};
+
+static int fail(char *error, size_t size, const char *format, ...) {
+  if (size) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(error, size, format, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+const char *qd_arch_name(qd_arch arch) {
+  switch (arch) {
+  case QD_ARCH_QWEN4:
+    return "qwen4";
+  case QD_ARCH_INKLING2:
+    return "inkling2_loop";
+  default:
+    return "unknown";
+  }
+}
+
+qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!root || !json_is_object(root)) {
+    json_decref(root);
+    fail(error, error_size, "cannot read %s: %s", path,
+         root ? "not an object" : je.text);
+    return QD_ARCH_UNKNOWN;
+  }
+  const char *mt = json_string_value(json_object_get(root, "model_type"));
+  json_t *tc = json_object_get(root, "text_config");
+  const char *tmt =
+      json_is_object(tc) ? json_string_value(json_object_get(tc, "model_type"))
+                         : NULL;
+  qd_arch arch = QD_ARCH_UNKNOWN;
+  if ((mt && !strcmp(mt, "inkling2_loop")) ||
+      (tmt && !strcmp(tmt, "inkling2_loop_text"))) {
+    arch = QD_ARCH_INKLING2;
+  } else if ((mt && !strncmp(mt, "qwen4", 5)) ||
+             (tmt && !strncmp(tmt, "qwen4", 5)) ||
+             (json_is_object(tc) && json_object_get(tc, "ple_layer_ids"))) {
+    arch = QD_ARCH_QWEN4;
+  } else {
+    fail(error, error_size, "%s: unsupported model_type '%s'", path,
+         mt ? mt : (tmt ? tmt : ""));
+  }
+  json_decref(root);
+  return arch;
+}
+
+const char *qd_model_dir(const char *arg, char *out, size_t size) {
+  struct stat st;
+  if (strchr(arg, '/') || (stat(arg, &st) == 0 && S_ISDIR(st.st_mode))) {
+    snprintf(out, size, "%s", arg);
+    return out;
+  }
+  const char *base = getenv("QUENCH_MODELS");
+  if (base && base[0])
+    snprintf(out, size, "%s/%s", base, arg);
+  else
+    snprintf(out, size, "%s/.quench/models/%s",
+             getenv("HOME") ? getenv("HOME") : "", arg);
+  return out;
+}
+
+qd_engine *qd_engine_open(const char *directory, const char *metallib,
+                          const qd_engine_options *options, char *error,
+                          size_t error_size) {
+  qd_arch arch = qd_detect_arch(directory, error, error_size);
+  const qd_adapter_ops *ops = NULL;
+  if (arch == QD_ARCH_QWEN4)
+    ops = &qd_qwen4_adapter_ops;
+  else if (arch == QD_ARCH_INKLING2)
+    ops = &qd_inkling2_adapter_ops;
+  else
+    return NULL;
+
+  qd_engine *e = calloc(1, sizeof *e);
+  if (!e) {
+    fail(error, error_size, "out of memory");
+    return NULL;
+  }
+  e->ops = ops;
+  e->impl = ops->open(directory, metallib, options, error, error_size);
+  if (!e->impl) {
+    free(e);
+    return NULL;
+  }
+  return e;
+}
+
+int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
+                       uint32_t tokens, uint32_t *out, qd_engine_result *r) {
+  return e->ops->generate(e->impl, ids, count, tokens, out, r);
+}
+
+int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
+                     qd_engine_result *r) {
+  return e->ops->stream(e->impl, q, r);
+}
+
+uint32_t qd_engine_capacity(const qd_engine *e) {
+  return e->ops->capacity(e->impl);
+}
+
+double qd_engine_warm(qd_engine *e) {
+  return e && e->impl ? e->ops->warm(e->impl) : -1.0;
+}
+
+const char *qd_engine_error(const qd_engine *e) {
+  return e && e->impl ? e->ops->error(e->impl) : "no engine";
+}
+
+const char *qd_engine_arch(const qd_engine *e) {
+  return e && e->ops ? e->ops->name : "unknown";
+}
+
+const char *qd_engine_draft_mode(const qd_engine *e) {
+  return e && e->impl && e->ops->draft_mode ? e->ops->draft_mode(e->impl)
+                                            : "none";
+}
+
+void qd_engine_close(qd_engine *e) {
+  if (!e)
+    return;
+  if (e->impl)
+    e->ops->close(e->impl);
+  free(e);
+}
