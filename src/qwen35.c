@@ -6,6 +6,10 @@
 //
 // First milestone: fixed-ID greedy generation, plain decoding. Each request
 // starts from zeroed state; no prefix reuse, parking, drafts or sampling yet.
+// The adapter either owns the stage device (open: stage_open ... stage_close)
+// or borrows a stage session another host opened (open_in_session,
+// stage_session.h): then each submission runs only the ops it appended after
+// the device's current op list and truncates back to it.
 // The output head can be restricted (allowed ID ranges / blocked ranges) and
 // hidden rows tapped after chosen logical layers (adapter.h).
 //
@@ -95,7 +99,8 @@ typedef struct {
   q35_loop loop;
   q35_manifest m;
   uint32_t *handles; // per manifest tensor
-  int opened, failed;
+  int opened, failed;          // opened: owns the stage device
+  qd_stage_session *session;   // borrowed stage device, or NULL
   double bind_s, prewarm_s;
   uint32_t norm_flags;
 
@@ -728,15 +733,22 @@ static q35_variant *find_variant(q35_engine *e, const qd_op *ops,
   return slot;
 }
 
+// The graph runs as ops [base, base + count) after whatever the device's op
+// list holds (nothing when the adapter owns the device; on a shared session
+// another component's recorded ops), and the list is truncated back to base.
 static int submit_ops(q35_engine *e, const qd_op *ops, uint32_t count) {
   q35_variant *v = find_variant(e, ops, count);
   if (prepare_variant(e, v, ops, count))
     return -1;
-  stage_truncate_ops(0);
-  if (stage_replay_saved((uint32_t)v->saved))
+  uint32_t base = stage_op_count();
+  if (stage_replay_saved((uint32_t)v->saved)) {
+    stage_truncate_ops(base);
     return fail(e->error, sizeof e->error, "cannot replay saved ops");
-  double w = stage_run_mask(0, count, v->plan);
-  stage_truncate_ops(0);
+  }
+  double w = stage_op_count() == base + count
+                 ? stage_run_mask(base, base + count, v->plan)
+                 : -1.0;
+  stage_truncate_ops(base);
   if (w < 0)
     return fail(e->error, sizeof e->error, "Metal dispatch failed");
   e->gpu_seconds += stage_gpu_seconds();
@@ -986,7 +998,9 @@ static void q35_close(qd_adapter *a) {
   q35_engine *e = (q35_engine *)a;
   if (!e)
     return;
-  if (e->opened)
+  if (e->session)
+    qd_stage_session_return(e->session);
+  else if (e->opened)
     stage_close();
   q35_manifest_free(&e->m);
   free(e->handles);
@@ -1003,9 +1017,11 @@ static void q35_close(qd_adapter *a) {
   free(e);
 }
 
-static qd_adapter *q35_open(const char *directory, const char *metallib,
-                            const qd_engine_options *options, char *error,
-                            size_t error_size) {
+// Owned (session NULL: opens metallib) or borrowed (session: metallib unused).
+static qd_adapter *q35_open_with(qd_stage_session *session,
+                                 const char *directory, const char *metallib,
+                                 const qd_engine_options *options, char *error,
+                                 size_t error_size) {
   if (options->depth || options->dflash_dir || options->batch_verify ||
       options->copy_gram || options->vocab_limit || options->kv_cache_q4) {
     fail(error, error_size,
@@ -1065,11 +1081,17 @@ static qd_adapter *q35_open(const char *directory, const char *metallib,
   }
   if (!st && q35_ops_register())
     st = fail(e->error, sizeof e->error, "cannot register Qwen3.5 kernels");
-  if (!st && stage_open(metallib))
+  if (!st && session) {
+    if (qd_stage_session_borrow(session))
+      st = fail(e->error, sizeof e->error, "the stage session is not open");
+    else
+      e->session = session;
+  } else if (!st && stage_open(metallib)) {
     st = fail(e->error, sizeof e->error, "cannot open Metal library %s",
               metallib);
-  else if (!st)
+  } else if (!st) {
     e->opened = 1;
+  }
   double t0 = now();
   if (!st)
     st = bind_weights(e, directory) || bind_roles(e) ||
@@ -1092,6 +1114,23 @@ static qd_adapter *q35_open(const char *directory, const char *metallib,
     e->prewarm_s = now() - tp;
   }
   return (qd_adapter *)e;
+}
+
+static qd_adapter *q35_open(const char *directory, const char *metallib,
+                            const qd_engine_options *options, char *error,
+                            size_t error_size) {
+  return q35_open_with(NULL, directory, metallib, options, error, error_size);
+}
+
+static qd_adapter *q35_open_in_session(qd_stage_session *s,
+                                       const char *directory,
+                                       const qd_engine_options *options,
+                                       char *error, size_t error_size) {
+  if (!s) {
+    fail(error, error_size, "no stage session");
+    return NULL;
+  }
+  return q35_open_with(s, directory, NULL, options, error, error_size);
 }
 
 static uint32_t q35_capacity(const qd_adapter *a) {
@@ -1122,4 +1161,5 @@ const qd_adapter_ops qd_qwen35_adapter_ops = {
     .tap = q35_tap,
     .logits = q35_logits,
     .logical_layers = q35_logical_layers,
+    .open_in_session = q35_open_in_session,
 };

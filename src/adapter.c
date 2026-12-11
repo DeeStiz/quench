@@ -91,20 +91,59 @@ const char *qd_model_dir(const char *arg, char *out, size_t size) {
   return out;
 }
 
+static const qd_adapter_ops *adapter_for(const char *directory, char *error,
+                                         size_t error_size) {
+  qd_arch arch = qd_detect_arch(directory, error, error_size);
+  if (arch == QD_ARCH_QWEN4)
+    return &qd_qwen4_adapter_ops;
+  if (arch == QD_ARCH_INKLING2)
+    return &qd_inkling2_adapter_ops;
+  if (arch == QD_ARCH_NEMOTRON_H)
+    return &qd_nemotron_h_adapter_ops;
+  if (arch == QD_ARCH_QWEN35)
+    return &qd_qwen35_adapter_ops;
+  return NULL;
+}
+
+qd_engine *qd_engine_open_in_session(qd_stage_session *s, const char *directory,
+                                     const qd_engine_options *options,
+                                     char *error, size_t error_size) {
+  if (!s || s != qd_stage_session_current()) {
+    fail(error, error_size, "no open stage session");
+    return NULL;
+  }
+  const qd_adapter_ops *ops = adapter_for(directory, error, error_size);
+  if (!ops)
+    return NULL;
+  if (!ops->open_in_session) {
+    fail(error, error_size, "%s cannot share a stage session", ops->name);
+    return NULL;
+  }
+  qd_engine *e = calloc(1, sizeof *e);
+  if (!e) {
+    fail(error, error_size, "out of memory");
+    return NULL;
+  }
+  e->ops = ops;
+  e->impl = ops->open_in_session(s, directory, options, error, error_size);
+  if (!e->impl) {
+    free(e);
+    return NULL;
+  }
+  return e;
+}
+
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size) {
-  qd_arch arch = qd_detect_arch(directory, error, error_size);
-  const qd_adapter_ops *ops = NULL;
-  if (arch == QD_ARCH_QWEN4)
-    ops = &qd_qwen4_adapter_ops;
-  else if (arch == QD_ARCH_INKLING2)
-    ops = &qd_inkling2_adapter_ops;
-  else if (arch == QD_ARCH_NEMOTRON_H)
-    ops = &qd_nemotron_h_adapter_ops;
-  else if (arch == QD_ARCH_QWEN35)
-    ops = &qd_qwen35_adapter_ops;
-  else
+  if (qd_stage_session_current()) {
+    fail(error, error_size,
+         "a stage session is open in this process; open engines on it with "
+         "qd_engine_open_in_session");
+    return NULL;
+  }
+  const qd_adapter_ops *ops = adapter_for(directory, error, error_size);
+  if (!ops)
     return NULL;
 
   qd_engine *e = calloc(1, sizeof *e);

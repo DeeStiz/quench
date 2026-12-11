@@ -1,8 +1,11 @@
 # Qwen3.5 hybrid language model (QD_ARCH_QWEN35) with the optional ACE-Music
 # loop sidecar: reusable op kernels (src/qwen35_ops.*), config and manifest
 # (src/qwen35_config.c) and the adapter (src/qwen35.c).
-ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35.c
-ENGINE_HEADERS += src/qwen35_ops.h src/qwen35.h
+# src/stage_session.c is the shared stage device several components borrow
+# (qd_engine_open_in_session); adapter.c refers to it, so every engine binary
+# links it.
+ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35.c src/stage_session.c
+ENGINE_HEADERS += src/qwen35_ops.h src/qwen35.h src/stage_session.h
 STAGE_AIR += build/qwen35_ops.air
 
 # Config, loop sidecar and every tensor role against the safetensors headers
@@ -23,7 +26,7 @@ build/qwen35_cli: $(ENGINE_SOURCES) tests/qwen35_cli.c $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/qwen35_cli.c $(JSON_LIBS) -o $@
 
 # Kernel signature table against src/qwen35_ops.metal (no GPU).
-.PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test
+.PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test qwen35-session-test
 qwen35-signature-test: build/stage_device.dylib
 	$(QWEN35_PYTHON) tests/qwen35_signature_test.py build/stage_device.dylib
 
@@ -35,3 +38,12 @@ qwen35-ops-test: build/stage_device.dylib build/stages.metallib
 qwen35-parity-test: build/qwen35_cli build/quench-generate build/stages.metallib
 	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
 	$(QWEN35_PYTHON) tests/qwen35_parity_test.py "$(QWEN35_TMP)/model" build
+
+# Two Qwen3.5 engines and the audio decoder borrowing one stage session
+# (GPU, short; tiny synthetic checkpoints from the parity fixture).
+build/qwen35_session_cli: $(ENGINE_SOURCES) $(AUDIO_SOURCES) tests/qwen35_session_cli.c $(ENGINE_HEADERS) $(AUDIO_HEADERS) | build
+	$(AUDIO_CC) $(ENGINE_SOURCES) $(AUDIO_SOURCES) tests/qwen35_session_cli.c $(JSON_LIBS) -o $@
+
+qwen35-session-test: build/qwen35_session_cli build/stages.metallib
+	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
+	$(QWEN35_PYTHON) tests/qwen35_session_test.py "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/session" build

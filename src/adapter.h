@@ -6,6 +6,7 @@
 #define QUENCH_ADAPTER_H
 
 #include "engine.h"
+#include "stage_session.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -61,12 +62,26 @@ typedef struct {
                          uint32_t *width);
   const uint16_t *(*logits)(const qd_adapter *a, uint32_t *count);
   uint32_t (*logical_layers)(const qd_adapter *a);
+  // Open on a borrowed stage session (stage_session.h) instead of opening and
+  // closing the stage device itself; close returns the session.
+  qd_adapter *(*open_in_session)(qd_stage_session *s, const char *directory,
+                                 const qd_engine_options *options, char *error,
+                                 size_t error_size);
 } qd_adapter_ops;
 
 extern const qd_adapter_ops qd_qwen4_adapter_ops;
 extern const qd_adapter_ops qd_inkling2_adapter_ops;
 extern const qd_adapter_ops qd_nemotron_h_adapter_ops;
 extern const qd_adapter_ops qd_qwen35_adapter_ops;
+
+// An engine on a borrowed stage session (stage_session.h), for processes that
+// host several GPU components on one stage device: the engine neither opens
+// nor closes the device and follows the session's sharing contract. Only
+// adapters with open_in_session support it (Qwen3.5). While a session is
+// open, qd_engine_open refuses (it would reopen the shared device).
+qd_engine *qd_engine_open_in_session(qd_stage_session *s, const char *directory,
+                                     const qd_engine_options *options,
+                                     char *error, size_t error_size);
 
 // Adapter extensions on an open engine; each returns -1 (or NULL) with an
 // error when the adapter does not support it.
