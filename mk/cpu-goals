@@ -1,0 +1,20 @@
+# Make goals that never submit GPU work, one per line. The build router
+# (quench-build make) runs these as local CPU checks while the live server
+# runs, instead of requiring an isolated GPU window. They may compile Metal,
+# load dylibs to read kernel signature tables, link Apple frameworks and read
+# tokenizers or safetensors headers, so they stay on the Mac (not Linux).
+# A request is CPU-only only if every goal in it is listed here. Goals that
+# open the stage device (qwen35-ops/parity/session-test, *-gpu-test) must not
+# be listed.
+qwen35-signature-test
+ace-head-test
+ace-flow-test
+ace-timeline-test
+ace-tokenizer-test
+ace-contract-test
+ace-manifest-test
+ace-test
+ace-dit-test
+audio-test
+ace-condition-test
+ace-music-test

@@ -1,0 +1,321 @@
+// Qwen3.5 hybrid-block op helpers; see qwen35_ops.h.
+#include "qwen35_ops.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define BIT(n) (1u << (n))
+
+// Slot counts and writable slots, as declared in src/qwen35_ops.metal
+// (tests/qwen35_signature_test.py checks this table against the source).
+static const qd_signature q35_signatures[] = {
+    {"q35_embed", 3, BIT(2), 0},
+    {"q35_rmsnorm", 3, BIT(2), 0},
+    {"q35_add_rmsnorm", 6, BIT(4) | BIT(5), 0},
+    {"q35_rope", 1, BIT(0), 0},
+    {"q35_kv_append", 4, BIT(2) | BIT(3), 0},
+    {"q35_attention", 4, BIT(3), 0},
+    {"q35_gate_mul", 3, BIT(2), 0},
+    {"q35_swiglu", 3, BIT(2), 0},
+    {"q35_conv_silu", 4, BIT(2) | BIT(3), 0},
+    {"q35_gdn_recur", 7, BIT(5) | BIT(6), 0},
+    {"q35_gated_rmsnorm", 4, BIT(3), 0},
+    {"q35_loop_boundary", 7, BIT(2) | BIT(6), 0},
+    {"q35_linear_range", 3, BIT(2), 0},
+    {"q35_argmax", 4, BIT(2) | BIT(3), 0},
+    {"q35_copy", 2, BIT(1), 0},
+    {"q35_bias_add", 3, BIT(0), 0},
+    {"q35_silu", 2, BIT(1), 0},
+    {"q35_conv_silu_dir", 3, BIT(2), 0},
+    {"q35_gdn_scan", 6, BIT(5), 0},
+    {"q35_refiner", 4, BIT(3), 0},
+    {"q35_linear_bias_range", 4, BIT(3), 0},
+    {"q35_rmsnorm_f32", 3, BIT(2), 0},
+    {"q35_add_rmsnorm_f32", 5, BIT(3) | BIT(4), 0},
+};
+
+static const char *const q35_kernels[] = {
+    "q35_embed",         "q35_rmsnorm",       "q35_add_rmsnorm",
+    "q35_rope",          "q35_kv_append",     "q35_attention",
+    "q35_gate_mul",      "q35_swiglu",        "q35_conv_silu",
+    "q35_gdn_recur",     "q35_gated_rmsnorm", "q35_loop_boundary",
+    "q35_linear_range",  "q35_argmax",        "q35_copy",
+    "q35_bias_add",      "q35_silu",          "q35_conv_silu_dir",
+    "q35_gdn_scan",      "q35_refiner",       "q35_rmsnorm_f32",
+    "q35_add_rmsnorm_f32", "q35_linear_bias_range", "quant_bf16_linear_small",
+};
+
+int q35_ops_register(void) {
+  return qd_register_signatures(
+      q35_signatures, sizeof q35_signatures / sizeof *q35_signatures);
+}
+
+const qd_signature *q35_ops_signatures(uint32_t *count) {
+  *count = sizeof q35_signatures / sizeof *q35_signatures;
+  return q35_signatures;
+}
+
+const char *const *q35_ops_kernels(uint32_t *count) {
+  *count = sizeof q35_kernels / sizeof *q35_kernels;
+  return q35_kernels;
+}
+
+uint32_t q35_f32_bits(float v) {
+  uint32_t u;
+  memcpy(&u, &v, sizeof u);
+  return u;
+}
+
+uint16_t q35_bf16_bits(float v) {
+  uint32_t u = q35_f32_bits(v);
+  if ((u & 0x7fffffffu) > 0x7f800000u)
+    return (uint16_t)((u >> 16) | 0x40u); // quiet NaN
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return (uint16_t)(u >> 16);
+}
+
+float q35_bf16_round(float v) {
+  uint32_t u = (uint32_t)q35_bf16_bits(v) << 16;
+  float r;
+  memcpy(&r, &u, sizeof r);
+  return r;
+}
+
+void q35_emit(q35_graph *g, const char *kernel, const uint32_t *buffers,
+              uint32_t nbuf, const uint32_t *params, uint32_t nparam,
+              uint32_t gx, uint32_t gy, uint32_t gz, uint32_t width) {
+  if (g->failed)
+    return;
+  if (g->count >= g->max || nbuf > 15 || nparam > 8 || !gx || !gy || !gz) {
+    if (g->error_size && g->count >= g->max)
+      snprintf(g->error, g->error_size, "graph exceeded %u ops", g->max);
+    else if (g->error_size)
+      snprintf(g->error, g->error_size, "invalid dispatch for %s", kernel);
+    g->failed = 1;
+    return;
+  }
+  qd_op *o = &g->ops[g->count++];
+  memset(o, 0, sizeof *o);
+  o->kernel = kernel;
+  o->count = (uint8_t)nbuf;
+  memcpy(o->buffers, buffers, nbuf * sizeof *buffers);
+  memcpy(o->params, params, nparam * sizeof *params);
+  o->groups[0] = gx;
+  o->groups[1] = gy;
+  o->groups[2] = gz;
+  o->width = width;
+}
+
+#define B(...) ((const uint32_t[]){__VA_ARGS__})
+#define EMIT(g, k, bufs, params, gx, gy, gz, w)                                \
+  q35_emit((g), (k), bufs, (uint32_t)(sizeof(bufs) / sizeof(uint32_t)),        \
+           params, (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy),  \
+           (gz), (w))
+
+static uint32_t up(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
+
+void q35_op_embed(q35_graph *g, uint32_t ids, uint32_t table, uint32_t out,
+                  uint32_t H, uint32_t rows) {
+  EMIT(g, "q35_embed", B(ids, table, out), B(H), up(H, 256), rows, 1, 256);
+}
+
+void q35_op_linear(q35_graph *g, uint32_t x, uint32_t w, uint32_t y,
+                   uint32_t K, uint32_t N, uint32_t M) {
+  EMIT(g, "quant_bf16_linear_small", B(x, w, y), B(K, N, M), up(N, 8),
+       up(M, 8), 1, 128);
+}
+
+void q35_op_linear_range(q35_graph *g, uint32_t x, uint32_t w, uint32_t y,
+                         uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                         uint32_t y_row, uint32_t y_col) {
+  EMIT(g, "q35_linear_range", B(x, w, y), B(K, N, M, w_row, y_row, y_col),
+       up(N, 8), up(M, 8), 1, 128);
+}
+
+void q35_op_rmsnorm(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,
+                    uint32_t n, float eps, uint32_t flags, uint32_t vectors,
+                    uint32_t heads, uint32_t in_row, uint32_t in_head,
+                    uint32_t out_row, uint32_t out_head) {
+  EMIT(g, "q35_rmsnorm", B(x, w, out),
+       B(n, q35_f32_bits(eps), flags, heads, in_row, in_head, out_row,
+         out_head),
+       1, vectors, 1, 256);
+}
+
+void q35_op_add_rmsnorm(q35_graph *g, uint32_t x, uint32_t r, uint32_t r2,
+                        uint32_t w, uint32_t sum, uint32_t normed,
+                        uint32_t dummy, uint32_t H, float eps, uint32_t flags,
+                        uint32_t rows) {
+  flags &= Q35_NORM_OFFSET;
+  if (normed)
+    flags |= 2u;
+  if (r2)
+    flags |= 4u;
+  EMIT(g, "q35_add_rmsnorm",
+       B(x, r, r2 ? r2 : dummy, w ? w : dummy, sum, normed ? normed : dummy),
+       B(H, q35_f32_bits(eps), flags), 1, rows, 1, 256);
+}
+
+void q35_op_rope(q35_graph *g, uint32_t x, uint32_t heads,
+                 uint32_t head_stride, uint32_t row_stride, uint32_t rot,
+                 uint32_t pos0, float theta, uint32_t rows) {
+  EMIT(g, "q35_rope", B(x),
+       B(heads, head_stride, row_stride, rot, pos0,
+         q35_f32_bits((float)log2((double)theta))),
+       heads, rows, 1, rot / 2u);
+}
+
+void q35_op_kv_append(q35_graph *g, uint32_t k, uint32_t v, uint32_t k_cache,
+                      uint32_t v_cache, uint32_t start, uint32_t cap,
+                      uint32_t kv_heads, uint32_t D, uint32_t rows) {
+  EMIT(g, "q35_kv_append", B(k, v, k_cache, v_cache), B(start, cap, kv_heads, D),
+       2u * kv_heads, rows, 1, 256);
+}
+
+void q35_op_attention(q35_graph *g, uint32_t q, uint32_t k_cache,
+                      uint32_t v_cache, uint32_t out, uint32_t pos0,
+                      uint32_t rows, uint32_t cap, uint32_t heads,
+                      uint32_t kv_heads, uint32_t D, float scale,
+                      uint32_t kv_len) {
+  EMIT(g, "q35_attention", B(q, k_cache, v_cache, out),
+       B(pos0, rows, cap, heads, kv_heads, D, q35_f32_bits(scale), kv_len),
+       heads, rows, 1, 256);
+}
+
+void q35_op_gate_mul(q35_graph *g, uint32_t a, uint32_t gate, uint32_t y,
+                     uint32_t width, uint32_t D, uint32_t g_row,
+                     uint32_t g_head, uint32_t g_off, uint32_t rows) {
+  EMIT(g, "q35_gate_mul", B(a, gate, y), B(width, D, g_row, g_head, g_off),
+       up(width, 256), rows, 1, 256);
+}
+
+void q35_op_swiglu(q35_graph *g, uint32_t gate, uint32_t upb, uint32_t y,
+                   uint32_t count) {
+  EMIT(g, "q35_swiglu", B(gate, upb, y), B(count), up(count, 256), 1, 1, 256);
+}
+
+void q35_op_conv_silu(q35_graph *g, uint32_t x, uint32_t w, uint32_t state,
+                      uint32_t y, uint32_t rows, uint32_t C, uint32_t K,
+                      uint32_t x_row) {
+  EMIT(g, "q35_conv_silu", B(x, w, state, y), B(rows, C, K, x_row), up(C, 256),
+       1, 1, 256);
+}
+
+void q35_op_gdn_recur(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b,
+                      uint32_t a_log, uint32_t dt_bias, uint32_t state,
+                      uint32_t y, uint32_t rows, uint32_t Hk, uint32_t Hv,
+                      uint32_t Dk, uint32_t Dv, uint32_t x_row, float eps) {
+  // mlx_lm normalize_qk: q * (Dk^-0.5)^2 and k * Dk^-0.5, each scalar
+  // rounded to BF16 as MLX does for a Python float times a BF16 array.
+  double inv = pow((double)Dk, -0.5);
+  uint32_t scales = (uint32_t)q35_bf16_bits((float)(inv * inv)) |
+                    (uint32_t)q35_bf16_bits((float)inv) << 16;
+  EMIT(g, "q35_gdn_recur", B(conv, a, b, a_log, dt_bias, state, y),
+       B(rows, Hk, Hv, Dk, Dv, x_row, q35_f32_bits(eps), scales), Hv, Dv / 4u,
+       1, 128);
+}
+
+void q35_op_gated_rmsnorm(q35_graph *g, uint32_t y, uint32_t z, uint32_t w,
+                          uint32_t out, uint32_t Dv, float eps, uint32_t heads,
+                          uint32_t z_row, uint32_t rows) {
+  EMIT(g, "q35_gated_rmsnorm", B(y, z, w, out),
+       B(Dv, q35_f32_bits(eps), heads, z_row), 1, rows * heads, 1, 256);
+}
+
+void q35_op_loop_boundary(q35_graph *g, uint32_t h, uint32_t proj,
+                          uint32_t write, uint32_t initial, uint32_t scale,
+                          uint32_t decay, uint32_t out, uint32_t H, int first,
+                          int ortho, uint32_t pos0, float eps, uint32_t rows) {
+  uint32_t flags = (first ? 1u : 0u) | (ortho ? 2u : 0u);
+  EMIT(g, "q35_loop_boundary", B(h, proj, write, initial, scale, decay, out),
+       B(H, flags, pos0, q35_f32_bits(eps)), 1, rows, 1, 256);
+}
+
+void q35_op_argmax(q35_graph *g, uint32_t logits, uint32_t allow,
+                   uint32_t pairs, uint32_t token, uint32_t dummy, uint32_t V,
+                   int block, uint32_t lo, uint32_t hi) {
+  uint32_t flags = (allow ? 1u : 0u) | (block ? 2u : 0u);
+  uint32_t blocks = up(V, Q35_ARGMAX_SPAN);
+  EMIT(g, "q35_argmax", B(logits, allow ? allow : dummy, pairs, token),
+       B(V, Q35_ARGMAX_SPAN, flags, lo, hi), blocks, 1, 1, 256);
+  EMIT(g, "q35_argmax", B(logits, allow ? allow : dummy, pairs, token),
+       B(blocks, 0, 4u), 1, 1, 1, 256);
+}
+
+void q35_op_copy(q35_graph *g, uint32_t src, uint32_t dst, uint32_t count,
+                 uint32_t src_off, uint32_t dst_off) {
+  EMIT(g, "q35_copy", B(src, dst), B(count, src_off, dst_off), up(count, 256),
+       1, 1, 256);
+}
+
+void q35_op_bias_add(q35_graph *g, uint32_t y, uint32_t bias, uint32_t res,
+                     uint32_t dummy, uint32_t N, uint32_t y_row,
+                     uint32_t y_off, uint32_t res_row, uint32_t rows) {
+  uint32_t flags = (bias ? 1u : 0u) | (res ? 2u : 0u);
+  EMIT(g, "q35_bias_add", B(y, bias ? bias : dummy, res ? res : dummy),
+       B(N, y_row, y_off, res_row, flags), up(N, 256), rows, 1, 256);
+}
+
+void q35_op_silu(q35_graph *g, uint32_t x, uint32_t y, uint32_t count) {
+  EMIT(g, "q35_silu", B(x, y), B(count), up(count, 256), 1, 1, 256);
+}
+
+void q35_op_conv_silu_dir(q35_graph *g, uint32_t x, uint32_t w, uint32_t y,
+                          uint32_t rows, uint32_t C, uint32_t K,
+                          uint32_t x_row, int reverse) {
+  EMIT(g, "q35_conv_silu_dir", B(x, w, y),
+       B(rows, C, K, x_row, reverse ? 1u : 0u), up(C, 256), rows, 1, 256);
+}
+
+void q35_op_gdn_scan(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b,
+                     uint32_t a_log, uint32_t dt_bias, uint32_t y,
+                     uint32_t rows, uint32_t Hk, uint32_t Hv, uint32_t Dk,
+                     uint32_t Dv, uint32_t x_row, float eps, int reverse) {
+  if (rows >> 31) {
+    g->failed = 1;
+    return;
+  }
+  // Upstream multiplies the F32 query by the Python float Dk ** -0.5.
+  float q_scale = (float)pow((double)Dk, -0.5);
+  EMIT(g, "q35_gdn_scan", B(conv, a, b, a_log, dt_bias, y),
+       B(rows | (reverse ? 1u << 31 : 0u), Hk, Hv, Dk, Dv, x_row,
+         q35_f32_bits(eps), q35_f32_bits(q_scale)),
+       Hv, Dv / 4u, 1, 128);
+}
+
+void q35_op_refiner(q35_graph *g, uint32_t q, uint32_t key, uint32_t value,
+                    uint32_t out, uint32_t rows, uint32_t heads,
+                    uint32_t slots, uint32_t D, uint32_t q_row,
+                    uint32_t q_off, uint32_t out_row, uint32_t out_off,
+                    float scale) {
+  float inv = (float)pow((double)D, -0.5);
+  EMIT(g, "q35_refiner", B(q, key, value, out),
+       B(q35_f32_bits(inv), slots, D, q_row, q_off, out_row, out_off,
+         q35_f32_bits(scale)),
+       heads, rows, 1, 32);
+}
+
+void q35_op_rmsnorm_f32(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,
+                        uint32_t n, float eps, uint32_t vectors,
+                        uint32_t heads, uint32_t in_row, uint32_t in_head,
+                        uint32_t out_row, uint32_t out_head) {
+  EMIT(g, "q35_rmsnorm_f32", B(x, w, out),
+       B(n, q35_f32_bits(eps), heads, in_row, in_head, out_row, out_head), 1,
+       vectors, 1, 256);
+}
+
+void q35_op_add_rmsnorm_f32(q35_graph *g, uint32_t x, uint32_t r, uint32_t w,
+                            uint32_t sum, uint32_t normed, uint32_t H,
+                            float eps, uint32_t rows) {
+  EMIT(g, "q35_add_rmsnorm_f32", B(x, r, w, sum, normed), B(H, q35_f32_bits(eps)),
+       1, rows, 1, 256);
+}
+
+void q35_op_linear_bias_range(q35_graph *g, uint32_t x, uint32_t w, uint32_t bias,
+                              uint32_t y, uint32_t K, uint32_t N, uint32_t M,
+                              uint32_t y_row, uint32_t y_off) {
+  EMIT(g, "q35_linear_bias_range", B(x, w, bias, y), B(K, N, M, 0, y_row, y_off),
+       up(N, 8), up(M, 8), 1, 128);
+}

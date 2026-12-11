@@ -1,5 +1,6 @@
 // Test driver for qd_engine_stream. Each stdin line is a JSON command:
-//   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N}}
+//   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N,
+//             "loop_depth": N}}
 //   {"ids": [...], "max_tokens": N, "reuse": bool, "splits": [...],
 //    "sampling": {"temperature": T, "top_p": P, "top_k": K, "min_p": M,
 //                 "presence": R, "seed": S},
@@ -51,7 +52,14 @@ int main(void) {
       qd_arch arch = model_dir ? qd_detect_arch(model_dir, aerr, sizeof aerr)
                                : QD_ARCH_UNKNOWN;
       int is_ink = arch == QD_ARCH_INKLING2;
-      int plain = arch == QD_ARCH_NEMOTRON_H; // no drafts yet
+      int plain = arch == QD_ARCH_NEMOTRON_H ||
+                  arch == QD_ARCH_QWEN35; // no drafts yet
+      json_t *ld = json_object_get(open, "loop_depth");
+      if (json_is_integer(ld)) {
+        char depth[16];
+        snprintf(depth, sizeof depth, "%d", (int)json_integer_value(ld));
+        setenv("QUENCH_LOOP_DEPTH", depth, 1);
+      }
       const char *kv = json_string_value(json_object_get(open, "kv_cache"));
       const char *df = json_string_value(json_object_get(open, "dflash"));
       qd_engine_options o = {

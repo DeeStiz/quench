@@ -1,0 +1,680 @@
+// Qwen3.5 config.json reader, ACE loop sidecar reader and checkpoint manifest
+// check. CPU only: no Metal, no tensor payloads (see qwen35.h).
+#include "qwen35.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <jansson.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdckdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int fail(char *error, size_t size, const char *format, ...) {
+  if (size) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(error, size, format, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+// 0 found, 1 absent (optional), -1 invalid or absent (required).
+static int get_u32(json_t *o, const char *key, uint32_t *out, int required,
+                   char *error, size_t size) {
+  json_t *v = json_object_get(o, key);
+  if (!v || json_is_null(v))
+    return required ? fail(error, size, "config.json: missing %s", key) : 1;
+  if (!json_is_integer(v) || json_integer_value(v) < 0 ||
+      json_integer_value(v) > (json_int_t)UINT32_MAX)
+    return fail(error, size, "config.json: %s is not a nonnegative integer",
+                key);
+  *out = (uint32_t)json_integer_value(v);
+  return 0;
+}
+
+int q35_config_load(const char *directory, q35_config *c, char *error,
+                    size_t error_size) {
+  memset(c, 0, sizeof *c);
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!json_is_object(root)) {
+    json_decref(root);
+    return fail(error, error_size, "cannot read %s: %s", path, je.text);
+  }
+  json_t *tc = json_object_get(root, "text_config");
+  if (!json_is_object(tc))
+    tc = root;
+  int st = 0;
+  const char *mt = json_string_value(json_object_get(root, "model_type"));
+  const char *tmt = json_string_value(json_object_get(tc, "model_type"));
+  if (!((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
+        (tmt && !strcmp(tmt, "qwen3_5_text"))))
+    st = fail(error, error_size, "%s: model_type is not qwen3_5", path);
+
+#define U32(key, field)                                                        \
+  if (!st && get_u32(tc, key, &c->field, 1, error, error_size))                \
+  st = -1
+  U32("hidden_size", hidden);
+  U32("num_hidden_layers", layers);
+  U32("vocab_size", vocab);
+  U32("intermediate_size", inter);
+  U32("num_attention_heads", n_heads);
+  U32("num_key_value_heads", n_kv);
+  U32("linear_num_key_heads", k_heads);
+  U32("linear_num_value_heads", v_heads);
+  U32("linear_key_head_dim", k_dim);
+  U32("linear_value_head_dim", v_dim);
+  U32("linear_conv_kernel_dim", conv_kernel);
+#undef U32
+  if (!st) {
+    int r = get_u32(tc, "head_dim", &c->head_dim, 0, error, error_size);
+    if (r < 0)
+      st = -1;
+    else if (r == 1)
+      c->head_dim = c->n_heads ? c->hidden / c->n_heads : 0;
+  }
+  json_t *eps = json_object_get(tc, "rms_norm_eps");
+  c->eps = json_is_number(eps) ? (float)json_number_value(eps) : 1e-6f;
+
+  // mlx_lm TextModelArgs: rope_parameters (default type, theta 100000,
+  // partial factor 0.25 when absent) decides the rotary embedding; the
+  // multimodal sections reduce to one standard rotation for text positions.
+  double theta = 100000.0, factor = 0.25;
+  json_t *rp = json_object_get(tc, "rope_parameters");
+  if (!st && json_is_object(rp)) {
+    const char *type = json_string_value(json_object_get(rp, "type"));
+    if (!type)
+      type = json_string_value(json_object_get(rp, "rope_type"));
+    if (type && strcmp(type, "default"))
+      st = fail(error, error_size, "config.json: rope type %s is not supported",
+                type);
+    json_t *v = json_object_get(rp, "rope_theta");
+    if (json_is_number(v))
+      theta = json_number_value(v);
+    v = json_object_get(rp, "partial_rotary_factor");
+    if (json_is_number(v))
+      factor = json_number_value(v);
+  } else if (!st) {
+    json_t *v = json_object_get(tc, "rope_theta");
+    if (json_is_number(v) && json_number_value(v) != theta)
+      st = fail(error, error_size,
+                "config.json: rope_theta without rope_parameters (mlx_lm "
+                "would ignore it)");
+  }
+  c->rope_theta = (float)theta;
+  c->rot_dims = (uint32_t)(c->head_dim * factor);
+
+  json_t *gate = json_object_get(tc, "attn_output_gate");
+  if (!st && gate && json_is_false(gate))
+    st = fail(error, error_size, "config.json: attention without output gate");
+  if (!st && json_is_true(json_object_get(tc, "attention_bias")))
+    st = fail(error, error_size, "config.json: attention_bias is not supported");
+  uint32_t experts = 0;
+  if (!st && get_u32(tc, "num_experts", &experts, 0, error, error_size) < 0)
+    st = -1;
+  if (!st && experts)
+    st = fail(error, error_size, "config.json: MoE layers are not supported");
+  json_t *tied = json_object_get(tc, "tie_word_embeddings");
+  if (!tied)
+    tied = json_object_get(root, "tie_word_embeddings");
+  c->tied = json_is_true(tied);
+
+  json_t *eos = json_object_get(tc, "eos_token_id");
+  if (!eos || json_is_null(eos))
+    eos = json_object_get(root, "eos_token_id");
+  if (json_is_integer(eos)) {
+    c->eos[c->eos_count++] = (uint32_t)json_integer_value(eos);
+  } else if (json_is_array(eos)) {
+    for (size_t i = 0; i < json_array_size(eos) && c->eos_count < Q35_MAX_EOS;
+         ++i)
+      if (json_is_integer(json_array_get(eos, i)))
+        c->eos[c->eos_count++] =
+            (uint32_t)json_integer_value(json_array_get(eos, i));
+  }
+
+  // Layer kinds as mlx_lm decides them ((i + 1) % interval); layer_types,
+  // when given, must agree.
+  uint32_t interval = 4;
+  if (!st && get_u32(tc, "full_attention_interval", &interval, 0, error,
+                     error_size) < 0)
+    st = -1;
+  if (!st && (!interval || !c->layers || c->layers > Q35_MAX_LAYERS))
+    st = fail(error, error_size, "config.json: %u layers, interval %u",
+              c->layers, interval);
+  json_t *types = json_object_get(tc, "layer_types");
+  for (uint32_t i = 0; !st && i < c->layers; ++i) {
+    c->kind[i] = (i + 1) % interval ? 'L' : 'A';
+    if (json_is_array(types)) {
+      const char *s = json_string_value(json_array_get(types, i));
+      char want = !s ? 0
+                  : !strcmp(s, "linear_attention") ? 'L'
+                  : !strcmp(s, "full_attention")   ? 'A'
+                                                   : 0;
+      if (json_array_size(types) != c->layers || want != c->kind[i])
+        st = fail(error, error_size,
+                  "config.json: layer_types disagrees with "
+                  "full_attention_interval %u at layer %u",
+                  interval, i);
+    }
+    c->n_linear += c->kind[i] == 'L';
+    c->n_attn += c->kind[i] == 'A';
+  }
+  json_decref(root);
+  if (st)
+    return -1;
+
+  // What the kernels assume (src/qwen35_ops.metal).
+  if (!c->n_kv || c->n_heads % c->n_kv || c->head_dim % 32 ||
+      c->head_dim > 256 || c->rot_dims % 2 || c->rot_dims > c->head_dim ||
+      !c->rot_dims)
+    return fail(error, error_size,
+                "unsupported attention shape (%u heads, %u KV heads, head_dim "
+                "%u, rotary %u)",
+                c->n_heads, c->n_kv, c->head_dim, c->rot_dims);
+  if (!c->k_heads || c->v_heads % c->k_heads || c->k_dim % 32 ||
+      c->k_dim > 256 || !c->v_dim || c->v_dim > 1024 || !c->conv_kernel ||
+      c->conv_kernel > 8)
+    return fail(error, error_size,
+                "unsupported GatedDeltaNet shape (%u key heads of %u, %u value "
+                "heads of %u, conv %u)",
+                c->k_heads, c->k_dim, c->v_heads, c->v_dim, c->conv_kernel);
+  if (c->hidden % 8 || c->inter % 8 || q35_value_dim(c) % 8 ||
+      (c->n_heads * c->head_dim) % 8)
+    return fail(error, error_size, "unsupported widths (hidden %u, MLP %u)",
+                c->hidden, c->inter);
+  if (!c->vocab)
+    return fail(error, error_size, "config.json: no vocabulary");
+  return 0;
+}
+
+// ---- Loop sidecar ----------------------------------------------------------
+
+static int count_rows(void *context, const char *name, const char *dtype,
+                      uint32_t dims, const uint64_t *shape, uint64_t offset,
+                      uint64_t bytes) {
+  (void)dtype, (void)offset, (void)bytes;
+  if (!strcmp(name, "initial_state") && dims == 2)
+    *(uint64_t *)context = shape[0];
+  return 0;
+}
+
+int q35_loop_load(const char *directory, uint32_t depth, q35_loop *l,
+                  char *error, size_t error_size) {
+  memset(l, 0, sizeof *l);
+  char path[4096];
+  snprintf(path, sizeof path, "%s/loop/config.json", directory);
+  struct stat info;
+  if (stat(path, &info))
+    return depth > 1 ? fail(error, error_size,
+                            "loop depth %u needs %s", depth, path)
+                     : 0;
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!json_is_object(root)) {
+    json_decref(root);
+    return fail(error, error_size, "cannot read %s: %s", path, je.text);
+  }
+  int st = 0;
+  json_t *layout = json_object_get(root, "layout");
+  if (!json_is_array(layout) || json_array_size(layout) != 3)
+    st = fail(error, error_size, "%s: layout must be three counts", path);
+  for (size_t i = 0; !st && i < 3; ++i) {
+    json_t *v = json_array_get(layout, i);
+    if (!json_is_integer(v) || json_integer_value(v) <= 0 ||
+        json_integer_value(v) > Q35_MAX_LAYERS)
+      st = fail(error, error_size, "%s: invalid layout", path);
+    else
+      l->layout[i] = (uint32_t)json_integer_value(v);
+  }
+  if (!st && get_u32(root, "depth", &l->default_depth, 1, error, error_size))
+    st = -1;
+  const char *inj = json_string_value(json_object_get(root, "injection"));
+  l->ortho = inj && !strcmp(inj, "orthoinj");
+  if (!st && l->ortho) {
+    json_t *e = json_object_get(root, "ortho_eps");
+    double v = json_is_number(e) ? json_number_value(e) : NAN;
+    if (!isfinite(v) || v <= 0)
+      st = fail(error, error_size, "%s: ortho_eps must be positive", path);
+    l->eps = (float)v;
+  }
+  json_decref(root);
+  if (st)
+    return -1;
+  l->depth = depth ? depth : l->default_depth;
+  if (l->depth < 1 || l->depth > 3)
+    return fail(error, error_size, "loop depth %u (1 to 3 allowed)", l->depth);
+  l->present = 1;
+  snprintf(path, sizeof path, "%s/loop/initial_state.safetensors", directory);
+  uint64_t rows = 0;
+  if (!stat(path, &info) &&
+      q35_read_header(path, count_rows, &rows, error, error_size))
+    return -1;
+  l->initial_rows = rows > UINT32_MAX ? UINT32_MAX : (uint32_t)rows;
+  return 0;
+}
+
+uint32_t q35_visits(const q35_config *c, const q35_loop *l, uint16_t *visits) {
+  uint32_t n = 0;
+  if (!l || !l->present) {
+    for (uint32_t i = 0; i < c->layers; ++i)
+      visits[n++] = (uint16_t)i;
+    return n;
+  }
+  uint32_t a = l->layout[0], b = l->layout[1];
+  for (uint32_t i = 0; i < a; ++i)
+    visits[n++] = (uint16_t)i;
+  for (uint32_t d = 0; d < l->depth; ++d)
+    for (uint32_t i = a; i < a + b; ++i)
+      visits[n++] = (uint16_t)i;
+  for (uint32_t i = a + b; i < c->layers; ++i)
+    visits[n++] = (uint16_t)i;
+  return n;
+}
+
+uint32_t q35_core_entry(const q35_loop *l, uint32_t v) {
+  if (!l || !l->present || v >= l->depth)
+    return UINT32_MAX;
+  return l->layout[0] + v * l->layout[1];
+}
+
+// ---- Safetensors headers ---------------------------------------------------
+
+static int read_all(int fd, void *buffer, size_t size) {
+  char *p = buffer;
+  while (size) {
+    ssize_t n = read(fd, p, size);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return -1;
+    size -= (size_t)n;
+    p += n;
+  }
+  return 0;
+}
+
+static uint64_t dtype_size(const char *dtype) {
+  if (!strcmp(dtype, "U8") || !strcmp(dtype, "I8") || !strcmp(dtype, "BOOL"))
+    return 1;
+  if (!strcmp(dtype, "BF16") || !strcmp(dtype, "F16") || !strcmp(dtype, "I16"))
+    return 2;
+  if (!strcmp(dtype, "F32") || !strcmp(dtype, "U32") || !strcmp(dtype, "I32"))
+    return 4;
+  if (!strcmp(dtype, "F64") || !strcmp(dtype, "I64") || !strcmp(dtype, "U64"))
+    return 8;
+  return 0;
+}
+
+int q35_read_header(const char *path, q35_header_visit visit, void *context,
+                    char *error, size_t error_size) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return fail(error, error_size, "%s: %s", path, strerror(errno));
+  struct stat info;
+  unsigned char prefix[8];
+  if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size < 8 ||
+      read_all(fd, prefix, 8)) {
+    close(fd);
+    return fail(error, error_size, "%s: not a safetensors file", path);
+  }
+  uint64_t n = 0;
+  for (unsigned i = 0; i < 8; ++i)
+    n |= (uint64_t)prefix[i] << (8 * i);
+  uint64_t size = (uint64_t)info.st_size;
+  if (!n || n > 100000000 || n > size - 8) {
+    close(fd);
+    return fail(error, error_size, "%s: invalid header length", path);
+  }
+  char *bytes = malloc((size_t)n);
+  if (!bytes || read_all(fd, bytes, (size_t)n)) {
+    free(bytes);
+    close(fd);
+    return fail(error, error_size, "%s: cannot read header", path);
+  }
+  close(fd);
+  json_error_t je;
+  json_t *h = json_loadb(bytes, (size_t)n, JSON_REJECT_DUPLICATES, &je);
+  free(bytes);
+  if (!json_is_object(h)) {
+    json_decref(h);
+    return fail(error, error_size, "%s: %s", path, je.text);
+  }
+  uint64_t base = 8 + n, payload = size - base;
+  int st = 0;
+  const char *key;
+  json_t *t;
+  json_object_foreach(h, key, t) {
+    if (st)
+      break;
+    if (!strcmp(key, "__metadata__"))
+      continue;
+    const char *dtype = json_string_value(json_object_get(t, "dtype"));
+    json_t *shape = json_object_get(t, "shape");
+    json_t *range = json_object_get(t, "data_offsets");
+    uint64_t width = dtype ? dtype_size(dtype) : 0;
+    if (!width || !json_is_array(shape) || json_array_size(shape) > 4 ||
+        !json_is_array(range) || json_array_size(range) != 2) {
+      st = fail(error, error_size, "%s: %s: unsupported entry", path, key);
+      break;
+    }
+    uint64_t dims[4] = {0}, count = 1;
+    uint32_t nd = (uint32_t)json_array_size(shape);
+    for (uint32_t i = 0; i < nd && !st; ++i) {
+      json_t *d = json_array_get(shape, i);
+      if (!json_is_integer(d) || json_integer_value(d) < 0 ||
+          ckd_mul(&count, count, (uint64_t)json_integer_value(d)))
+        st = fail(error, error_size, "%s: %s: invalid shape", path, key);
+      else
+        dims[i] = (uint64_t)json_integer_value(d);
+    }
+    json_t *b0 = json_array_get(range, 0), *b1 = json_array_get(range, 1);
+    if (!st && (!json_is_integer(b0) || !json_is_integer(b1) ||
+                json_integer_value(b0) < 0 ||
+                json_integer_value(b1) < json_integer_value(b0) ||
+                (uint64_t)json_integer_value(b1) > payload ||
+                (uint64_t)(json_integer_value(b1) - json_integer_value(b0)) !=
+                    count * width))
+      st = fail(error, error_size, "%s: %s: payload range disagrees with shape",
+                path, key);
+    if (!st)
+      st = visit(context, key, dtype, nd, dims,
+                 base + (uint64_t)json_integer_value(b0), count * width);
+  }
+  json_decref(h);
+  return st;
+}
+
+// ---- Manifest --------------------------------------------------------------
+
+typedef struct {
+  q35_manifest *m;
+  uint32_t file;
+  char *error;
+  size_t size;
+} collect;
+
+static int add_tensor(void *context, const char *name, const char *dtype,
+                      uint32_t dims, const uint64_t *shape, uint64_t offset,
+                      uint64_t bytes) {
+  collect *x = context;
+  q35_manifest *m = x->m;
+  if (strlen(name) >= sizeof m->tensors[0].name)
+    return fail(x->error, x->size, "tensor name too long: %s", name);
+  q35_tensor *grown = realloc(m->tensors, (m->count + 1) * sizeof *grown);
+  if (!grown)
+    return fail(x->error, x->size, "out of memory");
+  m->tensors = grown;
+  q35_tensor *t = &m->tensors[m->count++];
+  memset(t, 0, sizeof *t);
+  snprintf(t->name, sizeof t->name, "%s", name);
+  snprintf(t->dtype, sizeof t->dtype, "%s", dtype);
+  t->file = x->file;
+  t->offset = offset;
+  t->bytes = bytes;
+  t->dims = dims;
+  for (uint32_t i = 0; i < dims; ++i) {
+    if (shape[i] > UINT32_MAX)
+      return fail(x->error, x->size, "%s: dimension too large", name);
+    t->shape[i] = (uint32_t)shape[i];
+  }
+  return 0;
+}
+
+static int read_file(q35_manifest *m, const char *directory, const char *name,
+                     char *error, size_t size) {
+  if (m->file_count == Q35_MAX_FILES)
+    return fail(error, size, "too many safetensors files");
+  snprintf(m->files[m->file_count], sizeof m->files[0], "%s", name);
+  char path[4096];
+  snprintf(path, sizeof path, "%s/%s", directory, name);
+  collect x = {m, m->file_count++, error, size};
+  return q35_read_header(path, add_tensor, &x, error, size);
+}
+
+void q35_manifest_free(q35_manifest *m) {
+  if (m) {
+    free(m->tensors);
+    m->tensors = NULL;
+    m->count = 0;
+  }
+}
+
+static q35_tensor *find(const q35_manifest *m, const char *name) {
+  for (uint32_t i = 0; i < m->count; ++i)
+    if (!strcmp(m->tensors[i].name, name))
+      return &m->tensors[i];
+  return NULL;
+}
+
+const q35_tensor *q35_manifest_find(const q35_manifest *m, const char *name) {
+  return find(m, name);
+}
+
+typedef struct {
+  q35_manifest *m;
+  char *error;
+  size_t size;
+} checker;
+
+// Bind name (dtype BF16) with exactly this shape.
+static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
+                  uint32_t d2, const char *fmt, ...) {
+  char name[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(name, sizeof name, fmt, ap);
+  va_end(ap);
+  q35_tensor *t = find(k->m, name);
+  if (!t)
+    return fail(k->error, k->size, "missing tensor %s", name);
+  uint32_t want[3] = {d0, d1, d2};
+  int ok = t->dims == dims && !strcmp(t->dtype, "BF16");
+  for (uint32_t i = 0; ok && i < dims; ++i)
+    ok = t->shape[i] == want[i];
+  if (!ok)
+    return fail(k->error, k->size,
+                "%s: %s [%u, %u, %u] (%u dims), expected BF16 [%u, %u, %u]",
+                name, t->dtype, t->shape[0], t->shape[1], t->shape[2], t->dims,
+                d0, d1, d2);
+  if (t->role++)
+    return fail(k->error, k->size, "%s bound twice", name);
+  ++k->m->bound;
+  k->m->bound_bytes += t->bytes;
+  return 0;
+}
+
+static int starts(const char *s, const char *prefix) {
+  return !strncmp(s, prefix, strlen(prefix));
+}
+
+int q35_manifest_check(const char *directory, const q35_config *c,
+                       const q35_loop *l, q35_manifest *m, char *error,
+                       size_t error_size) {
+  memset(m, 0, sizeof *m);
+  char path[4096];
+  struct stat info;
+  snprintf(path, sizeof path, "%s/model.safetensors.index.json", directory);
+  int st = 0;
+  if (!stat(path, &info)) {
+    json_error_t je;
+    json_t *index = json_load_file(path, 0, &je);
+    json_t *map = json_object_get(index, "weight_map");
+    if (!json_is_object(map)) {
+      json_decref(index);
+      return fail(error, error_size, "%s: no weight_map", path);
+    }
+    // Distinct shard names, each read once.
+    const char *key;
+    json_t *v;
+    json_object_foreach(map, key, v) {
+      const char *shard = json_string_value(v);
+      int known = 0;
+      if (!shard || strchr(shard, '/')) {
+        st = fail(error, error_size, "%s: bad shard for %s", path, key);
+        break;
+      }
+      for (uint32_t i = 0; i < m->file_count && !known; ++i)
+        known = !strcmp(m->files[i], shard);
+      if (!known && (st = read_file(m, directory, shard, error, error_size)))
+        break;
+    }
+    uint32_t indexed = st ? 0 : (uint32_t)json_object_size(map);
+    json_decref(index);
+    if (!st && indexed != m->count)
+      st = fail(error, error_size, "index lists %u tensors, shards hold %u",
+                indexed, m->count);
+  } else {
+    st = read_file(m, directory, "model.safetensors", error, error_size);
+  }
+  uint32_t model_tensors = m->count;
+  if (!st && l && l->present) {
+    st = read_file(m, directory, "loop/weights.safetensors", error, error_size);
+    snprintf(path, sizeof path, "%s/loop/initial_state.safetensors", directory);
+    if (!st && !stat(path, &info))
+      st = read_file(m, directory, "loop/initial_state.safetensors", error,
+                     error_size);
+  }
+  if (st) {
+    q35_manifest_free(m);
+    return -1;
+  }
+
+  // The model prefix: where embed_tokens lives.
+  static const char *const prefixes[] = {"model.language_model.",
+                                         "language_model.model.", "model."};
+  for (size_t i = 0; i < 3 && !m->prefix[0]; ++i) {
+    char name[160];
+    snprintf(name, sizeof name, "%sembed_tokens.weight", prefixes[i]);
+    if (find(m, name))
+      snprintf(m->prefix, sizeof m->prefix, "%s", prefixes[i]);
+  }
+  if (!m->prefix[0]) {
+    q35_manifest_free(m);
+    return fail(error, error_size, "%s: no embed_tokens.weight", directory);
+  }
+  const char *P = m->prefix;
+  checker k = {m, error, error_size};
+  uint32_t H = c->hidden, V = c->vocab, I = c->inter, cd = q35_conv_dim(c);
+  uint32_t vd = q35_value_dim(c), q = c->n_heads * c->head_dim;
+  uint32_t kv = c->n_kv * c->head_dim;
+  st = expect(&k, 2, V, H, 0, "%sembed_tokens.weight", P) ||
+       expect(&k, 1, H, 0, 0, "%snorm.weight", P);
+  // Without tied embeddings mlx_lm reads lm_head beside the model prefix.
+  static const char *const heads[] = {"lm_head.weight",
+                                      "language_model.lm_head.weight"};
+  const char *head = NULL;
+  for (size_t i = 0; i < 2 && !head; ++i)
+    if (find(m, heads[i]))
+      head = heads[i];
+  if (!st && !c->tied)
+    st = head ? expect(&k, 2, V, H, 0, "%s", head)
+              : fail(error, error_size, "missing lm_head.weight");
+  int offset = -1;
+  for (uint32_t i = 0; !st && i < c->layers; ++i) {
+    st = expect(&k, 1, H, 0, 0, "%slayers.%u.input_layernorm.weight", P, i) ||
+         expect(&k, 1, H, 0, 0, "%slayers.%u.post_attention_layernorm.weight",
+                P, i) ||
+         expect(&k, 2, I, H, 0, "%slayers.%u.mlp.gate_proj.weight", P, i) ||
+         expect(&k, 2, I, H, 0, "%slayers.%u.mlp.up_proj.weight", P, i) ||
+         expect(&k, 2, H, I, 0, "%slayers.%u.mlp.down_proj.weight", P, i);
+    if (st)
+      break;
+    if (c->kind[i] == 'L') {
+      // HF stores conv1d as [C, 1, K], mlx_lm as [C, K, 1]; the bytes agree.
+      char name[256];
+      snprintf(name, sizeof name, "%slayers.%u.linear_attn.conv1d.weight", P, i);
+      const q35_tensor *t = find(m, name);
+      int hf = t && t->dims == 3 && t->shape[2] != 1;
+      if (offset < 0 || hf)
+        offset = hf; // mlx_lm: any unsanitized conv1d means HF norms
+      st = expect(&k, 2, cd, H, 0, "%slayers.%u.linear_attn.in_proj_qkv.weight",
+                  P, i) ||
+           expect(&k, 2, vd, H, 0, "%slayers.%u.linear_attn.in_proj_z.weight", P,
+                  i) ||
+           expect(&k, 2, c->v_heads, H, 0,
+                  "%slayers.%u.linear_attn.in_proj_a.weight", P, i) ||
+           expect(&k, 2, c->v_heads, H, 0,
+                  "%slayers.%u.linear_attn.in_proj_b.weight", P, i) ||
+           expect(&k, 1, c->v_heads, 0, 0, "%slayers.%u.linear_attn.A_log", P,
+                  i) ||
+           expect(&k, 1, c->v_heads, 0, 0, "%slayers.%u.linear_attn.dt_bias", P,
+                  i) ||
+           expect(&k, 3, cd, hf ? 1 : c->conv_kernel, hf ? c->conv_kernel : 1,
+                  "%s", name) ||
+           expect(&k, 1, c->v_dim, 0, 0, "%slayers.%u.linear_attn.norm.weight",
+                  P, i) ||
+           expect(&k, 2, H, vd, 0, "%slayers.%u.linear_attn.out_proj.weight", P,
+                  i);
+    } else {
+      st = expect(&k, 2, 2 * q, H, 0, "%slayers.%u.self_attn.q_proj.weight", P,
+                  i) ||
+           expect(&k, 2, kv, H, 0, "%slayers.%u.self_attn.k_proj.weight", P, i) ||
+           expect(&k, 2, kv, H, 0, "%slayers.%u.self_attn.v_proj.weight", P, i) ||
+           expect(&k, 2, H, q, 0, "%slayers.%u.self_attn.o_proj.weight", P, i) ||
+           expect(&k, 1, c->head_dim, 0, 0,
+                  "%slayers.%u.self_attn.q_norm.weight", P, i) ||
+           expect(&k, 1, c->head_dim, 0, 0,
+                  "%slayers.%u.self_attn.k_norm.weight", P, i);
+    }
+  }
+  m->offset_norms = offset > 0;
+  if (!st && l && l->present) {
+    uint32_t sum = l->layout[0] + l->layout[1] + l->layout[2];
+    if (sum != c->layers)
+      st = fail(error, error_size, "loop layout %u+%u+%u != %u layers",
+                l->layout[0], l->layout[1], l->layout[2], c->layers);
+    for (uint32_t i = model_tensors; !st && i < m->count; ++i) {
+      q35_tensor *t = &m->tensors[i];
+      if (strcmp(m->files[t->file], "loop/weights.safetensors"))
+        continue;
+      if (!strcmp(t->name, "projection.weight"))
+        st = expect(&k, 2, H, H, 0, "projection.weight");
+      else if (!strcmp(t->name, "dt_bias"))
+        st = expect(&k, 1, H, 0, 0, "dt_bias");
+      else if (!strcmp(t->name, "log_a"))
+        st = expect(&k, 1, H, 0, 0, "log_a");
+    }
+    for (uint32_t i = model_tensors; !st && i < m->count; ++i) {
+      q35_tensor *t = &m->tensors[i];
+      if (!strcmp(m->files[t->file], "loop/initial_state.safetensors") &&
+          !strcmp(t->name, "initial_state"))
+        st = expect(&k, 2, t->shape[0], H, 0, "initial_state");
+    }
+    const char *need[] = {"projection.weight", "dt_bias", "log_a"};
+    for (size_t i = 0; !st && i < 3; ++i) {
+      const q35_tensor *t = find(m, need[i]);
+      if (!t || !t->role)
+        st = fail(error, error_size, "loop/weights.safetensors: missing %s",
+                  need[i]);
+    }
+  }
+  // Every other tensor must be one we know to skip.
+  for (uint32_t i = 0; !st && i < m->count; ++i) {
+    const q35_tensor *t = &m->tensors[i];
+    if (t->role)
+      continue;
+    const char *n = t->name;
+    int vision = starts(n, "model.visual.") || starts(n, "visual.") ||
+                 starts(n, "vision_tower.") || starts(n, "model.vision_tower.");
+    int mtp = starts(n, "mtp.") || strstr(n, ".mtp.") != NULL;
+    int tied_head = c->tied && head && !strcmp(n, head);
+    if (i < model_tensors && (vision || mtp || tied_head))
+      ++m->skipped;
+    else
+      st = fail(error, error_size, "unexpected tensor %s in %s", n,
+                m->files[t->file]);
+  }
+  if (st) {
+    q35_manifest_free(m);
+    return -1;
+  }
+  return 0;
+}

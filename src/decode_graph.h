@@ -14,6 +14,14 @@ typedef struct {
 const qd_signature *qd_lookup(const char *kernel);
 // The i-th table entry, or NULL past the end.
 const qd_signature *qd_signature_at(uint32_t i);
+// Modules with their own kernels (new adapters, audio, diffusion) register a
+// static table here instead of growing the built-in one; qd_lookup searches
+// the built-in table first, then registered tables in order. Registering the
+// same table twice is a no-op. qd_signature_at stays the built-in table only
+// (the Qwen4 engine compiles all of it); qd_registered_signature_at
+// enumerates the registered entries for tests and pipeline compilation.
+int qd_register_signatures(const qd_signature *table, uint32_t count);
+const qd_signature *qd_registered_signature_at(uint32_t i);
 
 // One flag per op: keep the dispatch barrier before it. ops[i] uses
 // buffers[offsets[i] .. offsets[i + 1]). Same rule as the Python planner: keep

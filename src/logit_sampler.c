@@ -1,0 +1,160 @@
+// CPU logit sampler. See logit_sampler.h.
+#include "logit_sampler.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  double p;
+  uint32_t id;
+} cand;
+
+struct qs_sampler {
+  uint32_t vocab;
+  float *logit;
+  cand *c;
+  uint32_t *count; // penalty occurrences per ID (sparse reset)
+};
+
+qs_sampler *qs_open(uint32_t vocab) {
+  qs_sampler *s = calloc(1, sizeof *s);
+  if (!s)
+    return NULL;
+  s->vocab = vocab;
+  s->logit = malloc((size_t)vocab * sizeof *s->logit);
+  s->c = malloc((size_t)vocab * sizeof *s->c);
+  s->count = calloc(vocab, sizeof *s->count);
+  if (!s->logit || !s->c || !s->count) {
+    qs_close(s);
+    return NULL;
+  }
+  return s;
+}
+
+void qs_close(qs_sampler *s) {
+  if (!s)
+    return;
+  free(s->logit);
+  free(s->c);
+  free(s->count);
+  free(s);
+}
+
+double qs_uniform(uint64_t *rng) {
+  uint64_t z = (*rng += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  z ^= z >> 31;
+  return (double)(z >> 11) * 0x1.0p-53;
+}
+
+static float bf16(uint16_t v) {
+  uint32_t u = (uint32_t)v << 16;
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
+}
+
+// Descending probability, then ascending ID.
+static int before(const cand *a, const cand *b) {
+  return a->p > b->p || (a->p == b->p && a->id < b->id);
+}
+
+static int compare(const void *x, const void *y) {
+  const cand *a = x, *b = y;
+  return before(a, b) ? -1 : before(b, a) ? 1 : 0;
+}
+
+// Min-heap on "before" (the worst candidate at the root).
+static void sift(cand *h, size_t n, size_t i) {
+  for (;;) {
+    size_t l = 2 * i + 1, r = l + 1, w = i;
+    if (l < n && before(&h[w], &h[l]))
+      w = l;
+    if (r < n && before(&h[w], &h[r]))
+      w = r;
+    if (w == i)
+      return;
+    cand t = h[i];
+    h[i] = h[w];
+    h[w] = t;
+    i = w;
+  }
+}
+
+int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
+                  const qs_params *p, const uint32_t *history, size_t history_count,
+                  uint64_t *rng) {
+  if (!s || !logits || !p || !rng || !(p->temperature > 0) || !(p->top_p > 0) ||
+      p->top_p > 1 || !(p->penalty >= 1))
+    return -1;
+  // Penalty: counts over the last `window` history IDs.
+  size_t first = p->window && history_count > p->window ? history_count - p->window : 0;
+  const int penalize = p->penalty != 1.0f && p->window && history_count;
+  if (penalize)
+    for (size_t i = first; i < history_count; ++i)
+      if (history[i] < s->vocab)
+        ++s->count[history[i]];
+  size_t n = 0;
+  float best = -INFINITY;
+  for (uint32_t id = 0; id < s->vocab; ++id) {
+    if (allowed && !(allowed[id >> 5] >> (id & 31) & 1u))
+      continue;
+    float l = bf16(logits[id]);
+    if (!isfinite(l))
+      continue;
+    if (penalize && s->count[id]) {
+      float m = powf(p->penalty, (float)s->count[id]);
+      l = l < 0 ? l * m : l / m;
+    }
+    l /= p->temperature;
+    s->c[n].id = id;
+    s->c[n].p = l;
+    if (l > best)
+      best = l;
+    ++n;
+  }
+  if (penalize)
+    for (size_t i = first; i < history_count; ++i)
+      if (history[i] < s->vocab)
+        s->count[history[i]] = 0;
+  if (!n)
+    return -1;
+  for (size_t i = 0; i < n; ++i)
+    s->c[i].p = exp(s->c[i].p - (double)best);
+  // Top-k: keep the k best (heap), then order them.
+  size_t keep = n;
+  if (p->top_k && p->top_k < n) {
+    size_t k = p->top_k;
+    for (size_t i = k / 2; i-- > 0;)
+      sift(s->c, k, i);
+    for (size_t i = k; i < n; ++i)
+      if (before(&s->c[i], &s->c[0])) {
+        s->c[0] = s->c[i];
+        sift(s->c, k, 0);
+      }
+    keep = k;
+  }
+  qsort(s->c, keep, sizeof *s->c, compare);
+  double total = 0;
+  for (size_t i = 0; i < keep; ++i)
+    total += s->c[i].p;
+  if (p->top_p < 1.0f) {
+    double limit = (double)p->top_p * total, run = 0;
+    size_t taken = 0;
+    while (taken < keep && run < limit)
+      run += s->c[taken++].p;
+    keep = taken ? taken : 1;
+    total = 0;
+    for (size_t i = 0; i < keep; ++i)
+      total += s->c[i].p;
+  }
+  double u = qs_uniform(rng) * total, run = 0;
+  for (size_t i = 0; i < keep; ++i) {
+    run += s->c[i].p;
+    if (u < run)
+      return s->c[i].id;
+  }
+  return s->c[keep - 1].id;
+}

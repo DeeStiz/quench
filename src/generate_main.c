@@ -4,7 +4,7 @@
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
 //   [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
-//   [--scratch-limit-gib GIB] [--metallib PATH]
+//   [--scratch-limit-gib GIB] [--metallib PATH] [--loop-depth N]
 //
 // Without --mtp, a request for FAST_MIN_TOKENS or more IDs, or one that sets
 // batch verification, the draft vocabulary or copied drafts, decodes with the
@@ -12,6 +12,8 @@
 // --experimental-draft-vocab 32768 --copy-drafts. Shorter requests decode
 // plainly, since the draft head's setup costs more than it saves there.
 // --mtp 0 always decodes plainly; --mtp N sets every option explicitly.
+// Nemotron-H and Qwen3.5 decode plainly. --loop-depth (1-3) sets a Qwen3.5
+// loop sidecar's core visits (QUENCH_LOOP_DEPTH; default the sidecar's).
 //
 // Prints one JSON object whose fields follow tools/native_generate.py.
 #include "adapter.h"
@@ -49,7 +51,7 @@ static int usage(const char *message) {
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] "
           "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
           "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
-          "[--metallib PATH]\n",
+          "[--metallib PATH] [--loop-depth N]\n",
           message);
   return 2;
 }
@@ -137,6 +139,11 @@ int main(int argc, char **argv) {
       o.masked_attention = 1;
     } else if (!strcmp(a, "--no-overlap")) {
       o.overlap = 0;
+    } else if (!strcmp(a, "--loop-depth") && i + 1 < argc) {
+      uint32_t d;
+      if (number(argv[++i], &d) || d < 1 || d > 3)
+        return usage("invalid --loop-depth (1 to 3)");
+      setenv("QUENCH_LOOP_DEPTH", argv[i], 1);
     } else {
       return usage("unknown argument");
     }
@@ -146,9 +153,9 @@ int main(int argc, char **argv) {
   char arch_err[256] = {0};
   qd_arch arch = qd_detect_arch(model, arch_err, sizeof arch_err);
   int is_inkling = arch == QD_ARCH_INKLING2;
-  if (arch == QD_ARCH_NEMOTRON_H) {
-    // Plain greedy decoding only (no MTP tensors in the pinned pack, no drafts
-    // yet); the adapter rejects draft options with a clear error.
+  if (arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35) {
+    // Plain greedy decoding only (no MTP tensors in the pinned packs, no drafts
+    // yet); the adapters reject draft options with a clear error.
   } else if (is_inkling) {
     if (!depth_set && !o.dflash_dir &&
         (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.copy_gram ||

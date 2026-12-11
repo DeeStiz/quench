@@ -1,0 +1,53 @@
+# Qwen3.5 hybrid language model (QD_ARCH_QWEN35) with the optional ACE-Music
+# loop sidecar: reusable op kernels (src/qwen35_ops.*), config and manifest
+# (src/qwen35_config.c) and the adapter (src/qwen35.c).
+# src/stage_session.c is the shared stage device several components borrow
+# (qd_engine_open_in_session); adapter.c refers to it, so every engine binary
+# links it.
+ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35.c src/stage_session.c
+STAGE_AIR += build/qwen35_ops.air
+
+# Config, loop sidecar and every tensor role against the safetensors headers
+# (CPU only: no Metal, no tensor payloads). QWEN35_MODEL defaults to the
+# pinned ACE-Music LM.
+QWEN35_MODEL ?= $(HOME)/models/ACE-Music-V1-Flash/lm
+build/qwen35_manifest_cli: $(OBJ)/tests/qwen35_manifest_cli.o $(OBJ)/src/qwen35_config.o
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
+.PHONY: qwen35-manifest
+qwen35-manifest: build/qwen35_manifest_cli
+	build/qwen35_manifest_cli "$(QWEN35_MODEL)"
+
+# Per-op GPU parity on MB-sized synthetic buffers against MLX (CPU device).
+QWEN35_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
+# Per worktree, so parallel worktrees do not overwrite each other's fixtures.
+QWEN35_TMP ?= $(or $(TMPDIR),/tmp)/qwen35-test-$(notdir $(CURDIR))
+build/qwen35_cli: $$(ENGINE_OBJECTS) $(OBJ)/tests/qwen35_cli.o
+	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
+# Kernel signature table against src/qwen35_ops.metal (no GPU).
+.PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test qwen35-session-test
+qwen35-signature-test: build/stage_device.dylib
+	$(QWEN35_PYTHON) tests/qwen35_signature_test.py build/stage_device.dylib
+
+qwen35-ops-test: build/stage_device.dylib build/stages.metallib
+	$(QWEN35_PYTHON) tests/qwen35_ops_reference.py "$(QWEN35_TMP)/ops"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_ops_test.py "$(QWEN35_TMP)/ops" build/stage_device.dylib build/stages.metallib
+
+# Whole-model parity on tiny synthetic checkpoints: Quench's outputs (GPU, short,
+# under the GPU guard), then the gates against a float32 oracle (CPU), with the
+# ACE stage heads from the pinned tokenizer (tokenizer files only).
+qwen35-parity-test: build/qwen35_cli build/quench-generate build/stages.metallib build/ace_head_cli
+	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
+	build/ace_head_cli "$(ACE_MODEL)/lm" 280845 > "$(QWEN35_TMP)/ace_heads.json"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_parity_test.py run "$(QWEN35_TMP)/model" build "$(QWEN35_TMP)/parity" --ace-heads "$(QWEN35_TMP)/ace_heads.json"
+	$(QWEN35_PYTHON) tests/qwen35_parity_test.py check "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/parity" --ace-ref "$(ACE_MUSIC_REF)"
+
+# Two Qwen3.5 engines and the audio decoder borrowing one stage session
+# (GPU, short; tiny synthetic checkpoints from the parity fixture).
+build/qwen35_session_cli: $$(ENGINE_OBJECTS) $$(AUDIO_OBJECTS) $(OBJ)/tests/qwen35_session_cli.o
+	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(AUDIO_LIBS) $(JSON_LIBS) -o $@
+
+qwen35-session-test: build/qwen35_session_cli build/stages.metallib
+	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/session-model" --ace-vocab 0
+	$(QWEN35_PYTHON) tests/qwen35_session_test.py "$(QWEN35_TMP)/session-model" "$(QWEN35_TMP)/session" build
