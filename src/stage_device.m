@@ -867,6 +867,11 @@ int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
   }
 }
 
+void stage_discard_slot(uint32_t slot) {
+  if (slot <= 1 && !slotPending[slot])
+    slotEncoded[slot] = NO;
+}
+
 int stage_commit_slot(uint32_t slot) {
   if (slot > 1 || !slotEncoded[slot])
     return -1;

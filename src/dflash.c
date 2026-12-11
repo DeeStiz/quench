@@ -380,7 +380,7 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
                       const uint32_t *cand_ids, const float *unary_logits,
                       uint32_t topk_stride, const uint16_t *proj_h, int greedy,
                       float temperature, const float *uniforms,
-                      uint32_t *draft_ids, float *q_probs) {
+                      uint32_t *draft_ids, float *q_probs, float *slot_conf) {
   const uint32_t vocab = df->vocab_size;
   const uint16_t *pred_cb = df->pred_cb;
   const uint16_t *succ_cb = df->succ_cb;
@@ -456,8 +456,68 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
       }
     }
 
+    if (slot_conf) {
+      float peak1 = -INFINITY;
+      for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c)
+        if (scores[c] > peak1)
+          peak1 = scores[c];
+      double sum1 = 0.0, w_pick = 0.0;
+      if (isfinite(peak1)) {
+        for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c) {
+          double wc =
+              isfinite(scores[c]) ? exp((double)(scores[c] - peak1)) : 0.0;
+          sum1 += wc;
+          if (c == pick)
+            w_pick = wc;
+        }
+      }
+      slot_conf[slot] = sum1 > 0.0 ? (float)(w_pick / sum1) : 0.0f;
+    }
+
     uint32_t chosen = cids[pick];
     draft_ids[slot] = chosen < vocab ? chosen : 0u;
     prev_tok = draft_ids[slot];
   }
+}
+
+uint32_t qd_dflash_choose_rows(const float *slot_conf, uint32_t max_rows,
+                               uint32_t pre_rows, int sampling) {
+  if (max_rows <= 3)
+    return max_rows;
+  if (max_rows > QD_DFLASH_BLOCK)
+    max_rows = QD_DFLASH_BLOCK;
+  // Measured M5 Max relative block cost (invariant across short and 11k ctx):
+  //   T(R) / T(3) ~= 1.0 + 0.082 * (R - 3)
+  // Re-encoding a different prewarmed verification width adds ~0.020 * T(3).
+  // Under rejection sampling (min(1, p/q)), low-confidence tail picks still
+  // accept ~15-25% of the time, so lift the floor slightly when sampling.
+  const double alpha = sampling ? 0.82 : 0.95;
+  const double floor_p = sampling ? 0.15 : 0.0;
+  const double slope = 0.082;
+  const double switch_cost = 0.020;
+  uint32_t best_r = max_rows;
+  double best_rate = -1.0;
+  double reach = 1.0, expected = 1.0;
+  for (uint32_t r = 1; r <= max_rows; ++r) {
+    if (r >= 2) {
+      double p = floor_p + alpha * (double)slot_conf[r - 2];
+      if (p < 0.0)
+        p = 0.0;
+      else if (p > 1.0)
+        p = 1.0;
+      reach *= p;
+      expected += reach;
+    }
+    if (r >= 3) {
+      double cost = 1.0 + slope * (double)(r - 3);
+      if (r != pre_rows)
+        cost += switch_cost;
+      double rate = expected / cost;
+      if (rate > best_rate) {
+        best_rate = rate;
+        best_r = r;
+      }
+    }
+  }
+  return best_r;
 }

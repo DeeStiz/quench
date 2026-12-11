@@ -38,8 +38,16 @@ const uint32_t *qd_dflash_tap_layers(const qd_dflash *df);
 //   uniforms: [7] floats in [0, 1) (used only when !greedy)
 //   draft_ids: [7] output token IDs
 //   q_probs: [7 * 16] output draft probabilities (may be NULL if not needed)
+//   slot_conf: [7] output T=1 top-16 softmax probability of each picked token
+//              (may be NULL if not needed)
 void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
                       const uint32_t *cand_ids, const float *unary_logits,
                       uint32_t topk_stride, const uint16_t *proj_h, int greedy,
                       float temperature, const float *uniforms,
-                      uint32_t *draft_ids, float *q_probs);
+                      uint32_t *draft_ids, float *q_probs, float *slot_conf);
+
+// Choose the throughput-maximizing verify row count R in [3, max_rows] from
+// per-slot T=1 confidence estimates (slot_conf[0..6]). pre_rows is the
+// pre-encoded row count in slot 1 (receives hysteresis against re-encoding).
+uint32_t qd_dflash_choose_rows(const float *slot_conf, uint32_t max_rows,
+                               uint32_t pre_rows, int sampling);

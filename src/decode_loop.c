@@ -35,6 +35,7 @@ int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
 int stage_replay_saved(uint32_t index);
 int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
                       const uint8_t *barrier);
+void stage_discard_slot(uint32_t slot);
 int stage_commit_slot(uint32_t slot);
 double stage_wait_slot(uint32_t slot);
 int stage_profiling(void);
@@ -1959,7 +1960,8 @@ static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
 }
 
 static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
-                      int do_draft, int submitted, uint32_t *drafts) {
+                      int do_draft, int submitted, uint32_t *drafts,
+                      float *slot_conf) {
   if (!b->restore_count && !b->flush_delta && !b->commit_rows && !do_draft)
     return 0;
   if (submitted && finish_slot(d, 0))
@@ -1994,7 +1996,7 @@ static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
   }
   qd_dflash_select(d->dflash, anchor, cids, unary, 64, proj_h, !d->sampling,
                    d->sampling ? d->sample.temperature : 1.0f, uniforms, drafts,
-                   d->sampling ? d->dflash_q_probs : NULL);
+                   d->sampling ? d->dflash_q_probs : NULL, slot_conf);
   return 0;
 }
 
@@ -2009,7 +2011,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     memcpy(hidden, first_hidden, 8192 * 2);
   owed o = {0};
   qd_dflash_block dfb = {0};
-  uint32_t n = 0, drafted = 0;
+  uint32_t n = 0, drafted = 0, last_df_rows = QD_VERIFY_ROWS;
   uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
   copier *c = &d->copy;
   int stopped = 0;
@@ -2045,11 +2047,15 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     if (copied)
       count = copied;
     // The previous block's rollback and fold (or DFlash2 commit), then this
-    // block's drafts. A batched verification of count + 1 rows is encoded
-    // while they run.
+    // block's drafts. A batched verification of pre_rows tokens is encoded
+    // while they run; DFlash2 may then shrink the verified width from the
+    // selector's per-slot confidences.
     d->sample_cursor = n;
     int head_pending, encoded = 0;
     int df_draft = d->dflash && !copied && count > 0;
+    uint32_t pre_rows = count + 1;
+    if (df_draft && count >= 2 && last_df_rows < pre_rows)
+      pre_rows = last_df_rows;
     if (d->dflash) {
       if (dflash_begin(d, &dfb, pending, df_draft, !d->no_overlap,
                        &head_pending))
@@ -2059,35 +2065,52 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       return -1;
     }
     if (head_pending) {
-      int status = verify_encode(d, count + 1);
+      int status = verify_encode(d, pre_rows);
       if (status < 0) {
         finish_slot(d, 0); // leave no submission pending
         d->broken = 1;
         return -1;
       }
       encoded = !status;
-      d->overlapped += encoded;
       // On copy blocks all verify tokens are already known: overlap their PLE
       // gather with the in-flight restore + head fold on the GPU.
       if (copied && encoded) {
         uint32_t pre_inputs[MAX_COPY + 1] = {pending};
         memcpy(pre_inputs + 1, guesses, count * sizeof *guesses);
         if (ple_plan(d, pre_inputs, count + 1) || ple_start(d)) {
+          stage_discard_slot(1);
           finish_slot(d, 0);
           d->broken = 1;
           return -1;
         }
       }
     }
+    float df_conf[QD_DFLASH_SLOTS] = {0};
     if (d->dflash) {
-      if (dflash_end(d, &dfb, pending, df_draft, head_pending, guesses)) {
+      if (dflash_end(d, &dfb, pending, df_draft, head_pending, guesses,
+                     df_conf)) {
+        if (encoded)
+          stage_discard_slot(1);
         ple_finish(d);
         return -1;
       }
+      if (df_draft && count >= 2) {
+        uint32_t opt_rows = qd_dflash_choose_rows(
+            df_conf, count + 1, pre_rows, d->sampling);
+        last_df_rows = opt_rows;
+        count = opt_rows - 1;
+        if (encoded && opt_rows != pre_rows) {
+          stage_discard_slot(1);
+          encoded = 0;
+        }
+      }
     } else if (head_end(d, &o, copied ? 0 : count, head_pending, guesses)) {
+      if (encoded)
+        stage_discard_slot(1);
       ple_finish(d);
       return -1;
     }
+    d->overlapped += encoded;
     if (copied)
       ; // only the head's drafts are reported
     else if (drafts)
@@ -2329,7 +2352,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     }
     int sub = 0;
     if (dflash_begin(d, &dfb, 0, 0, 0, &sub) ||
-        dflash_end(d, &dfb, 0, 0, sub, NULL))
+        dflash_end(d, &dfb, 0, 0, sub, NULL, NULL))
       return -1;
   } else {
     if (d->pending_delta) {
