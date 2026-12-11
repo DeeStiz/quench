@@ -976,25 +976,36 @@ uint64_t stage_constant_slots(int live) {
 double stage_run(void) { return stage_run_range(0, (uint32_t)ops.count); }
 
 void stage_close(void) {
-  savedOps = nil;
-  mappedRanges = nil;
-  ops = nil;
-  slabs = nil;
-  free(freeSlots);
-  free(retiring);
-  freeSlots = retiring = NULL;
-  freeCount = retiringCount = retiringCap = slotsMade = 0;
-  buffers = nil;
-  pipelines = nil;
-  residencyDirty = NO;
-  residencyAttached = NO;
-  residency = nil;
-  compiler = nil;
-  library = nil;
-  command = nil;
-  allocator = nil;
-  second_command = nil;
-  second_allocator = nil;
-  queue = nil;
-  gpu = nil;
+  @autoreleasepool {
+    if (residency) {
+      if (queue && residencyAttached)
+        [queue removeResidencySet:residency];
+      [residency endResidency];
+    }
+    savedOps = nil;
+    mappedRanges = nil;
+    ops = nil;
+    slabs = nil;
+    free(freeSlots);
+    free(retiring);
+    freeSlots = retiring = NULL;
+    freeCount = retiringCount = retiringCap = slotsMade = 0;
+    slotEncoded[0] = slotEncoded[1] = 0;
+    slotPending[0] = slotPending[1] = 0;
+    stamps = nil;
+    stampCount = 0;
+    buffers = nil;
+    pipelines = nil;
+    residencyDirty = NO;
+    residencyAttached = NO;
+    residency = nil;
+    compiler = nil;
+    library = nil;
+    command = nil;
+    allocator = nil;
+    second_command = nil;
+    second_allocator = nil;
+    queue = nil;
+    gpu = nil;
+  }
 }

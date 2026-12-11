@@ -34,12 +34,21 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4 };
+enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4, MAX_MODELS = 8 };
 
 typedef struct {
-  const char *model, *metallib, *name, *key, *dflash;
+  char dir[PATH_MAX];
+  char name[256];
+  const char *dflash;
+  int kv_cache_q4;
+} model_slot;
+
+typedef struct {
+  const char *metallib, *key;
+  model_slot models[MAX_MODELS];
+  uint32_t model_count;
   uint32_t capacity;
-  int reuse, kv_cache_q4;
+  int reuse;
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
@@ -480,29 +489,66 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached) {
 
 typedef struct {
   const config *cfg;
+  uint32_t active;
   qd_engine *engine;
   qt_tokenizer *tokenizer;
 } server;
 
 static int reopen(server *s) {
   char error[512];
+  const model_slot *m = &s->cfg->models[s->active];
   qd_engine_close(s->engine);
+  s->engine = NULL;
   int is_inkling = qt_format(s->tokenizer) == QT_FORMAT_INKLING2;
   qd_engine_options o = {.capacity = s->cfg->capacity,
                          .chunk = is_inkling ? 1024 : 2048,
-                         .depth = (is_inkling || s->cfg->dflash) ? 0 : 2,
+                         .depth = (is_inkling || m->dflash) ? 0 : 2,
                          .batch_verify = 1,
-                         .vocab_limit = (is_inkling || s->cfg->dflash) ? 0 : 32768,
+                         .vocab_limit = (is_inkling || m->dflash) ? 0 : 32768,
                          .copy_gram = 8, .prewarm = 1, .overlap = 1,
                          .park_count = s->cfg->park,
                          .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
-                         .kv_cache_q4 = s->cfg->kv_cache_q4,
-                         .dflash_dir = s->cfg->dflash};
-  s->engine = qd_engine_open(s->cfg->model, s->cfg->metallib, &o, error,
-                             sizeof error);
+                         .kv_cache_q4 = m->kv_cache_q4,
+                         .dflash_dir = m->dflash};
+  s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   if (!s->engine)
     say("cannot open the engine: %s", error);
   return s->engine ? 0 : -1;
+}
+
+static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
+  if (idx == s->active && s->engine && s->tokenizer)
+    return 0;
+  double t0 = now();
+  const model_slot *m = &s->cfg->models[idx];
+  qd_engine_close(s->engine);
+  s->engine = NULL;
+  qt_free(s->tokenizer);
+  s->tokenizer = NULL;
+  if (!(s->tokenizer = qt_open(m->dir, error, err_size))) {
+    say("cannot open tokenizer for %s: %s", m->name, error);
+    return -1;
+  }
+  s->active = idx;
+  if (reopen(s)) {
+    snprintf(error, err_size, "cannot load model %s", m->name);
+    return -1;
+  }
+  say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
+      qd_engine_arch(s->engine), m->kv_cache_q4 ? "nvfp4" : "bf16",
+      qd_engine_draft_mode(s->engine), now() - t0);
+  return 0;
+}
+
+static int find_model(const config *cfg, const char *requested) {
+  if (!requested || !*requested)
+    return -1;
+  if (!strncmp(requested, "quench/", 7))
+    requested += 7;
+  for (uint32_t i = 0; i < cfg->model_count; ++i)
+    if (!strcmp(cfg->models[i].name, requested))
+      return (int)i;
+  return -1;
 }
 
 static void chat(server *s, connection *c, request *r) {
@@ -514,6 +560,16 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   json_t *messages = json_object_get(body, "messages");
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  int want_idx = find_model(s->cfg, requested);
+  char error[512];
+  if (want_idx >= 0 && (uint32_t)want_idx != s->active) {
+    if (switch_model(s, (uint32_t)want_idx, error, sizeof error)) {
+      respond_error(c, 500, "server_error", NULL, error);
+      json_decref(body);
+      return;
+    }
+  }
   json_t *tools = json_object_get(body, "tools");
   const char *choice = json_string_value(json_object_get(body, "tool_choice"));
   if (choice && !strcmp(choice, "none"))
@@ -527,7 +583,6 @@ static void chat(server *s, connection *c, request *r) {
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
   json_t *n_choices = json_object_get(body, "n");
-  char error[512];
   qc_options o = {.generation_prompt = 1,
                   .preserve_thinking = !json_is_false(preserve)};
   if (n_choices && json_integer_value(n_choices) > 1) {
@@ -617,8 +672,7 @@ static void chat(server *s, connection *c, request *r) {
   char id[48];
   snprintf(id, sizeof id, "chatcmpl-%08x%08x", arc4random(), arc4random());
   x.id = id;
-  const char *requested = json_string_value(json_object_get(body, "model"));
-  x.model = requested ? requested : s->cfg->name;
+  x.model = requested ? requested : s->cfg->models[s->active].name;
   json_t *stop = json_object_get(body, "stop");
   if (json_is_string(stop))
     x.stops[x.stop_count++] = strdup(json_string_value(stop));
@@ -758,11 +812,13 @@ static void handle(server *s, int fd) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");
   } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
-    respond_json(&c, 200,
-                 json_pack("{s:s,s:[{s:s,s:s,s:i,s:s,s:i}]}", "object", "list",
-                           "data", "id", s->cfg->name, "object", "model",
-                           "created", 0, "owned_by", "quench", "context_length",
-                           (int)s->cfg->capacity));
+    json_t *list = json_array();
+    for (uint32_t i = 0; i < s->cfg->model_count; ++i)
+      json_array_append_new(
+          list, json_pack("{s:s,s:s,s:i,s:s,s:i}", "id", s->cfg->models[i].name,
+                          "object", "model", "created", 0, "owned_by", "quench",
+                          "context_length", (int)s->cfg->capacity));
+    respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
   } else {
@@ -786,7 +842,8 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] "
+          "[--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--kv-cache bf16|nvfp4] [--dflash DIR] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -795,14 +852,24 @@ static int usage_exit(const char *message) {
   return 2;
 }
 
+static void default_model_name(const char *dir, char *out, size_t size) {
+  const char *base = strrchr(dir, '/');
+  snprintf(out, size, "%s", base && base[1] ? base + 1 : dir);
+  if (!out[0])
+    snprintf(out, size, "quench");
+}
+
 int main(int argc, char **argv) {
   if (argc < 2)
     return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
-  char model_dir[PATH_MAX], dflash_dir[PATH_MAX];
-  config cfg = {.model = qd_model_dir(argv[1], model_dir, sizeof model_dir),
+  char dflash_dir[PATH_MAX];
+  config cfg = {.model_count = 1,
                 .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = -1, .top_k = -1};
+  qd_model_dir(argv[1], cfg.models[0].dir, sizeof cfg.models[0].dir);
+  default_model_name(cfg.models[0].dir, cfg.models[0].name,
+                     sizeof cfg.models[0].name);
   const char *host = "127.0.0.1";
   int port = 8090;
   char metallib[PATH_MAX];
@@ -812,12 +879,6 @@ int main(int argc, char **argv) {
            sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
            "stages.metallib");
   cfg.metallib = metallib;
-  const char *base = strrchr(cfg.model, '/');
-  char name[256];
-  snprintf(name, sizeof name, "%s", base && base[1] ? base + 1 : cfg.model);
-  if (!name[0] && base) // a trailing slash
-    snprintf(name, sizeof name, "quench");
-  cfg.name = name;
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
@@ -833,8 +894,24 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--port"))
       port = atoi(value);
     else if (!strcmp(a, "--model-name"))
-      cfg.name = value;
-    else if (!strcmp(a, "--api-key"))
+      snprintf(cfg.models[0].name, sizeof cfg.models[0].name, "%s", value);
+    else if (!strcmp(a, "--alt-model")) {
+      if (cfg.model_count >= MAX_MODELS)
+        return usage_exit("too many --alt-model entries");
+      model_slot *slot = &cfg.models[cfg.model_count++];
+      const char *eq = strchr(value, '=');
+      if (eq && eq > value) {
+        size_t nlen = (size_t)(eq - value);
+        if (nlen >= sizeof slot->name)
+          nlen = sizeof slot->name - 1;
+        memcpy(slot->name, value, nlen);
+        slot->name[nlen] = 0;
+        qd_model_dir(eq + 1, slot->dir, sizeof slot->dir);
+      } else {
+        qd_model_dir(value, slot->dir, sizeof slot->dir);
+        default_model_name(slot->dir, slot->name, sizeof slot->name);
+      }
+    } else if (!strcmp(a, "--api-key"))
       cfg.key = value;
     else if (!strcmp(a, "--api-key-file")) {
       if (!(cfg.key = read_key(value)))
@@ -858,12 +935,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
     else if (!strcmp(a, "--dflash"))
-      cfg.dflash = qd_model_dir(value, dflash_dir, sizeof dflash_dir);
+      cfg.models[0].dflash = qd_model_dir(value, dflash_dir, sizeof dflash_dir);
     else if (!strcmp(a, "--kv-cache")) {
       if (!strcmp(value, "nvfp4"))
-        cfg.kv_cache_q4 = 1;
+        cfg.models[0].kv_cache_q4 = 1;
       else if (!strcmp(value, "bf16"))
-        cfg.kv_cache_q4 = 0;
+        cfg.models[0].kv_cache_q4 = 0;
       else
         return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
     } else
@@ -873,9 +950,9 @@ int main(int argc, char **argv) {
     return usage_exit("capacity outside 64-65,536");
   signal(SIGPIPE, SIG_IGN);
   char error[512];
-  server s = {.cfg = &cfg};
+  server s = {.cfg = &cfg, .active = 0};
   double t0 = now();
-  if (!(s.tokenizer = qt_open(cfg.model, error, sizeof error))) {
+  if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error))) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
@@ -891,10 +968,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
-  say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s) after %.1f s",
-      cfg.name, qd_engine_arch(s.engine), host, port, cfg.capacity,
-      cfg.reuse ? "on" : "off", cfg.kv_cache_q4 ? "nvfp4" : "bf16",
-      qd_engine_draft_mode(s.engine), now() - t0);
+  say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
+      cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.capacity,
+      cfg.reuse ? "on" : "off", cfg.models[0].kv_cache_q4 ? "nvfp4" : "bf16",
+      qd_engine_draft_mode(s.engine), cfg.model_count,
+      cfg.model_count == 1 ? "" : "s", now() - t0);
   // Within cfg.warm seconds of a request, a small submission each second keeps
   // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
   // request.
