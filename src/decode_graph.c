@@ -230,6 +230,18 @@ static const qd_signature signatures[] = {
     {"attention_dense_vector_q4", 5, BIT(4), 0},
     {"attention_selected_fast_q4", 6, BIT(5), 0},
     {"attention_dense_staged_q4", 5, BIT(4), 0},
+    // DFlash2 block-diffusion parallel speculative drafting.
+    {"dflash_capture_tap", 2, BIT(1), 0},
+    {"dflash_bf16_linear_small", 3, BIT(2), 0},
+    {"dflash_bf16_linear_large", 3, BIT(2), 0},
+    {"dflash_bf16_glu_small", 4, BIT(3), 0},
+    {"dflash_rmsnorm", 3, BIT(2), 0},
+    {"dflash_add_rmsnorm", 5, BIT(3) | BIT(4), 0},
+    {"dflash_final_norm_pred", 4, BIT(3), 0},
+    {"dflash_grouped_conv", 4, BIT(3), 0},
+    {"dflash_qk_norm_rope", 6, BIT(4) | BIT(5), 0},
+    {"dflash_k_norm_rope_append", 5, BIT(3) | BIT(4), 0},
+    {"dflash_attn_sliding", 6, BIT(5), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

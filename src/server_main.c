@@ -38,7 +38,7 @@ enum { IM_END = 248046, END_OF_TEXT = 248044, MAX_HEADER = 65536,
        MAX_BODY = 256 << 20, MAX_STOPS = 4 };
 
 typedef struct {
-  const char *model, *metallib, *name, *key;
+  const char *model, *metallib, *name, *key, *dflash;
   uint32_t capacity;
   int reuse, kv_cache_q4;
   uint32_t park;   // conversations kept in host memory
@@ -478,12 +478,15 @@ typedef struct {
 static int reopen(server *s) {
   char error[512];
   qd_engine_close(s->engine);
-  qd_engine_options o = {.capacity = s->cfg->capacity, .chunk = 2048, .depth = 2,
-                         .batch_verify = 1, .vocab_limit = 32768,
+  qd_engine_options o = {.capacity = s->cfg->capacity, .chunk = 2048,
+                         .depth = s->cfg->dflash ? 0 : 2,
+                         .batch_verify = 1,
+                         .vocab_limit = s->cfg->dflash ? 0 : 32768,
                          .copy_gram = 8, .prewarm = 1, .overlap = 1,
                          .park_count = s->cfg->park,
                          .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
-                         .kv_cache_q4 = s->cfg->kv_cache_q4};
+                         .kv_cache_q4 = s->cfg->kv_cache_q4,
+                         .dflash_dir = s->cfg->dflash};
   s->engine = qd_engine_open(s->cfg->model, s->cfg->metallib, &o, error,
                              sizeof error);
   if (!s->engine)
@@ -766,7 +769,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
-          "[--kv-cache bf16|nvfp4] "
+          "[--kv-cache bf16|nvfp4] [--dflash DIR] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
@@ -776,7 +779,7 @@ static int usage_exit(const char *message) {
 int main(int argc, char **argv) {
   if (argc < 2)
     return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
-  char model_dir[PATH_MAX];
+  char model_dir[PATH_MAX], dflash_dir[PATH_MAX];
   config cfg = {.model = qd_model_dir(argv[1], model_dir, sizeof model_dir),
                 .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
@@ -835,6 +838,8 @@ int main(int argc, char **argv) {
       cfg.presence = strtod(value, NULL);
     else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
+    else if (!strcmp(a, "--dflash"))
+      cfg.dflash = qd_model_dir(value, dflash_dir, sizeof dflash_dir);
     else if (!strcmp(a, "--kv-cache")) {
       if (!strcmp(value, "nvfp4"))
         cfg.kv_cache_q4 = 1;
@@ -867,9 +872,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
-  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s) after %.1f s",
+  say("serving %s on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s) after %.1f s",
       cfg.name, host, port, cfg.capacity, cfg.reuse ? "on" : "off",
-      cfg.kv_cache_q4 ? "nvfp4" : "bf16", now() - t0);
+      cfg.kv_cache_q4 ? "nvfp4" : "bf16", cfg.dflash ? "dflash2" : "mtp", now() - t0);
   // Within cfg.warm seconds of a request, a small submission each second keeps
   // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
   // request.

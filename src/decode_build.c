@@ -86,6 +86,15 @@ typedef struct {
 } ple;
 
 typedef struct {
+  uint32_t input_norm, post_norm;
+  uint32_t attn_conv_base, attn_conv_proj;
+  uint32_t q_proj, k_proj, v_proj, o_proj, q_norm, k_norm;
+  uint32_t mlp_conv_base, mlp_conv_proj;
+  uint32_t gate_proj, up_proj, down_proj;
+  uint32_t keys, values; // [2, capacity, 128] BF16
+} dflash_layer;
+
+typedef struct {
   uint64_t size;
   uint32_t *handles;
   uint32_t count, capacity, cursor;
@@ -143,6 +152,15 @@ struct qd_model {
   // qd_model_quant_kv: QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller).
   int quant_kv;
   uint32_t ple_slot;
+  // DFlash2 block-diffusion draft model (optional).
+  int has_dflash;
+  uint32_t dflash_mask_token;
+  uint32_t dflash_tap_layers[5];
+  uint32_t dflash_fc, dflash_hidden_norm, dflash_norm, dflash_hidden_proj;
+  dflash_layer dflash_layer[5];
+  uint32_t dflash_taps, dflash_ids, dflash_proj_h;
+  uint32_t dflash_topk_p1_vals, dflash_topk_p1_ids, dflash_topk_p1_bad;
+  uint32_t dflash_topk_vals, dflash_topk_ids, dflash_topk_meta;
   // GPU top-64 and stochastic draft sampling (own_state + has_batch).
   int has_topk, sampling_mode;
   qd_sampling sample;
@@ -635,8 +653,8 @@ int qd_prepare(qd_model *m) {
         slot[i] = handle;
       }
   }
-  m->has_batch = m->has_head && (m->own_batch ||
-                                  !qd_binding(m, "ple.verify_normed", &probe));
+  m->has_batch = (m->has_head || m->has_dflash) &&
+                 (m->own_batch || !qd_binding(m, "ple.verify_normed", &probe));
   m->error[0] = 0;
   if (m->has_batch) {
     for (uint32_t i = 0; i < m->layers; ++i)
@@ -662,6 +680,7 @@ int qd_prepare(qd_model *m) {
       m->batch_scores[r - 3] = role(m, (uint64_t)r * VOCAB * 2, "vocab.batch_scores.%u", r);
     for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j)
       m->row_tokens[j] = role(m, 4, "vocab.row_token.%u", j);
+    m->row_token = m->row_tokens[0];
     if (m->own_state) {
       m->vocab_seen = role(m, ((uint64_t)VOCAB / 32 + 1) * 4, "vocab.seen");
       m->topk_p1_vals =
@@ -680,6 +699,64 @@ int qd_prepare(qd_model *m) {
       }
       m->has_topk = 1;
     }
+  }
+  if (m->has_dflash) {
+    m->dflash_fc = need(m, (uint64_t)HIDDEN * 5 * HIDDEN * 2, "dflash.fc.weight");
+    m->dflash_hidden_norm = need(m, HIDDEN * 2, "dflash.hidden_norm.weight");
+    m->dflash_norm = need(m, HIDDEN * 2, "dflash.norm.weight");
+    m->dflash_hidden_proj = need(
+        m, 256ull * HIDDEN * 2,
+        "dflash.candidate_selector.hidden_projection.weight");
+    for (uint32_t l = 0; l < 5; ++l) {
+      dflash_layer *dl = &m->dflash_layer[l];
+      dl->input_norm =
+          need(m, HIDDEN * 2, "dflash.layers.%u.input_layernorm.weight", l);
+      dl->post_norm = need(m, HIDDEN * 2,
+                           "dflash.layers.%u.post_attention_layernorm.weight", l);
+      dl->attn_conv_base =
+          need(m, 4ull * HIDDEN * 2, "dflash.layers.%u.attention_conv.base_kernel", l);
+      dl->attn_conv_proj =
+          need(m, 512ull * HIDDEN * 2,
+               "dflash.layers.%u.attention_conv.kernel_projection.weight", l);
+      dl->q_proj = need(m, (uint64_t)HIDDEN * HIDDEN * 2,
+                        "dflash.layers.%u.self_attn.q_proj.weight", l);
+      dl->k_proj = need(m, 256ull * HIDDEN * 2,
+                        "dflash.layers.%u.self_attn.k_proj.weight", l);
+      dl->v_proj = need(m, 256ull * HIDDEN * 2,
+                        "dflash.layers.%u.self_attn.v_proj.weight", l);
+      dl->o_proj = need(m, (uint64_t)HIDDEN * HIDDEN * 2,
+                        "dflash.layers.%u.self_attn.o_proj.weight", l);
+      dl->q_norm = need(m, 128 * 2, "dflash.layers.%u.self_attn.q_norm.weight", l);
+      dl->k_norm = need(m, 128 * 2, "dflash.layers.%u.self_attn.k_norm.weight", l);
+      dl->mlp_conv_base =
+          need(m, 4ull * HIDDEN * 2, "dflash.layers.%u.mlp_conv.base_kernel", l);
+      dl->mlp_conv_proj =
+          need(m, 512ull * HIDDEN * 2,
+               "dflash.layers.%u.mlp_conv.kernel_projection.weight", l);
+      dl->gate_proj = need(m, 6144ull * HIDDEN * 2,
+                           "dflash.layers.%u.mlp.gate_proj.weight", l);
+      dl->up_proj = need(m, 6144ull * HIDDEN * 2,
+                         "dflash.layers.%u.mlp.up_proj.weight", l);
+      dl->down_proj = need(m, (uint64_t)HIDDEN * 6144 * 2,
+                           "dflash.layers.%u.mlp.down_proj.weight", l);
+      uint64_t kv_bytes = 2ull * m->capacity * 128 * 2;
+      dl->keys = role(m, kv_bytes, "dflash.layers.%u.keys", l);
+      dl->values = role(m, kv_bytes, "dflash.layers.%u.values", l);
+    }
+    uint64_t tap_rows = ((uint64_t)chunk + 63u) / 64u * 64u;
+    if (tap_rows < 64u)
+      tap_rows = 64u;
+    m->dflash_taps = role(m, tap_rows * 5 * HIDDEN * 2, "dflash.taps");
+    m->dflash_ids = role(m, 16 * 4, "dflash.ids");
+    m->dflash_proj_h = role(m, 16 * 256 * 2, "dflash.proj_h");
+    m->dflash_topk_p1_vals =
+        role(m, 7ull * 64 * 64 * 4, "dflash.topk_p1_vals");
+    m->dflash_topk_p1_ids =
+        role(m, 7ull * 64 * 64 * 4, "dflash.topk_p1_ids");
+    m->dflash_topk_p1_bad = role(m, 7ull * 64 * 4, "dflash.topk_p1_bad");
+    m->dflash_topk_vals = role(m, 7ull * 64 * 4, "dflash.topk_vals");
+    m->dflash_topk_ids = role(m, 7ull * 64 * 4, "dflash.topk_ids");
+    m->dflash_topk_meta = role(m, 7ull * 4, "dflash.topk_meta");
   }
   if (m->error[0])
     return -1;
@@ -1992,6 +2069,15 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
       streams = ple_block(m, streams, position, rows);
     }
     hyper_out h = hyper_rows(m, &l->attn_hyper, streams, incoming, 0, 0, 0, rows);
+    if (m->has_dflash) {
+      for (uint32_t t = 0; t < 5; ++t) {
+        if (m->dflash_tap_layers[t] == i) {
+          OP(m, "dflash_capture_tap", B(h.mixed, m->dflash_taps),
+             P(rows, t, 5), 1, rows, 1, 256);
+          break;
+        }
+      }
+    }
     uint32_t branch = m->kinds[i] == QD_LINEAR
                           ? delta_block(m, &l->delta, h.mixed, bank, rows)
                           : attention_block(m, &l->attention, h.mixed, position,
@@ -2126,6 +2212,18 @@ int qd_model_has_quant_kv(const qd_model *m) {
   return m->quant_kv;
 }
 
+void qd_model_dflash(qd_model *m, uint32_t mask_token_id,
+                     const uint32_t tap_layers[5]) {
+  m->has_dflash = 1;
+  m->dflash_mask_token = mask_token_id;
+  memcpy(m->dflash_tap_layers, tap_layers, sizeof m->dflash_tap_layers);
+  m->prepared = 0;
+}
+
+int qd_model_has_dflash(const qd_model *m) {
+  return m->has_dflash;
+}
+
 void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s) {
   m->sampling_mode = on && s && s->temperature > 0.f && m->has_topk;
   if (m->sampling_mode)
@@ -2170,7 +2268,7 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
                          uint32_t rows, qd_op *ops, uint32_t max,
                          uint32_t *count) {
   *count = 0;
-  if (!m->prepared || !m->has_head)
+  if (!m->prepared || (!m->has_head && !m->has_dflash))
     return fail(m, "no prepared draft head");
   return build_trunk(m, position, bank, rows, 1, 0, ops, max, count);
 }
@@ -2436,6 +2534,221 @@ int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
     if (i + 1 < b->predicts)
       FLAT(m, "forward_copy_bf16", B(residual, m->draft_hidden[i + 1]), STREAMS,
            P(STREAMS));
+  }
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *count = m->op_count;
+  return 0;
+}
+
+static void emit_dflash_commit(qd_model *m, uint32_t position, uint32_t rows) {
+  if (!m->has_dflash) {
+    fail(m, "no prepared DFlash2 draft model");
+    return;
+  }
+  uint32_t most = m->max_rows > 8 ? m->max_rows : 8;
+  if (!rows || rows > most || position + rows > QD_POSITION_LIMIT ||
+      position + rows > m->capacity) {
+    fail(m, "invalid DFlash2 commit range (%u + %u)", position, rows);
+    return;
+  }
+  scope(m);
+  if (rows <= 16) {
+    uint32_t padded = 16;
+    // Fixed grid.y = 1 (and 8 for norms) on 1..8 verify commits so all commit lengths share 1 variant.
+    uint32_t gy_lin = rows <= 8 ? 1u : 2u;
+    uint32_t gy_norm = rows <= 8 ? 8u : rows;
+    uint32_t proj = alloc(m, (uint64_t)padded * HIDDEN * 2);
+    uint32_t ctx = alloc(m, (uint64_t)padded * HIDDEN * 2);
+    OP(m, "dflash_bf16_linear_small", B(m->dflash_taps, m->dflash_fc, proj),
+       P(5 * HIDDEN, HIDDEN, rows), HIDDEN / 8, gy_lin, 1, 128);
+    OP(m, "dflash_rmsnorm", B(proj, m->dflash_hidden_norm, ctx), P(rows),
+       1, gy_norm, 1, 256);
+    // Per-layer K/V scratch (80 KiB total) so all 10 projections run in parallel.
+    uint32_t k_tmp[5], v_tmp[5];
+    for (uint32_t l = 0; l < 5; ++l) {
+      k_tmp[l] = alloc(m, (uint64_t)padded * 256 * 2);
+      v_tmp[l] = alloc(m, (uint64_t)padded * 256 * 2);
+      const dflash_layer *dl = &m->dflash_layer[l];
+      OP(m, "dflash_bf16_linear_small", B(ctx, dl->k_proj, k_tmp[l]),
+         P(HIDDEN, 256, rows), 256 / 8, gy_lin, 1, 128);
+      OP(m, "dflash_bf16_linear_small", B(ctx, dl->v_proj, v_tmp[l]),
+         P(HIDDEN, 256, rows), 256 / 8, gy_lin, 1, 128);
+    }
+    for (uint32_t l = 0; l < 5; ++l) {
+      const dflash_layer *dl = &m->dflash_layer[l];
+      OP(m, "dflash_k_norm_rope_append",
+         B(k_tmp[l], v_tmp[l], dl->k_norm, dl->keys, dl->values),
+         P(rows, position, m->capacity), 2, gy_norm, 1, 32);
+    }
+  } else {
+    uint32_t padded = (rows + 63u) / 64u * 64u;
+    uint32_t proj = alloc(m, (uint64_t)padded * HIDDEN * 2);
+    uint32_t ctx = alloc(m, (uint64_t)padded * HIDDEN * 2);
+    OP(m, "dflash_bf16_linear_large", B(m->dflash_taps, m->dflash_fc, proj),
+       P(5 * HIDDEN, HIDDEN, padded), HIDDEN / 64, padded / 64, 1, 128);
+    OP(m, "dflash_rmsnorm", B(proj, m->dflash_hidden_norm, ctx), P(rows),
+       1, rows, 1, 256);
+    uint32_t k_tmp = alloc(m, (uint64_t)padded * 256 * 2);
+    uint32_t v_tmp = alloc(m, (uint64_t)padded * 256 * 2);
+    for (uint32_t l = 0; l < 5; ++l) {
+      const dflash_layer *dl = &m->dflash_layer[l];
+      OP(m, "dflash_bf16_linear_large", B(ctx, dl->k_proj, k_tmp),
+         P(HIDDEN, 256, padded), 256 / 64, padded / 64, 1, 128);
+      OP(m, "dflash_bf16_linear_large", B(ctx, dl->v_proj, v_tmp),
+         P(HIDDEN, 256, padded), 256 / 64, padded / 64, 1, 128);
+      OP(m, "dflash_k_norm_rope_append",
+         B(k_tmp, v_tmp, dl->k_norm, dl->keys, dl->values),
+         P(rows, position, m->capacity), 2, rows, 1, 32);
+    }
+  }
+}
+
+static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
+  if (!m->has_dflash || !m->has_batch) {
+    fail(m, "no prepared DFlash2 draft model");
+    return;
+  }
+  if (prefix_len > m->capacity || prefix_len + 8 > QD_POSITION_LIMIT) {
+    fail(m, "DFlash2 draft prefix %u is outside the decode graph", prefix_len);
+    return;
+  }
+  scope(m);
+  uint32_t h_a = alloc(m, 16 * HIDDEN * 2);
+  uint32_t h_b = alloc(m, 16 * HIDDEN * 2);
+  uint32_t h_c = alloc(m, 16 * HIDDEN * 2);
+  uint32_t res_a = alloc(m, 16 * HIDDEN * 2);
+  uint32_t res_b = alloc(m, 16 * HIDDEN * 2);
+  uint32_t delta = alloc(m, 16 * 512 * 2);
+  uint32_t q_raw = alloc(m, 16 * HIDDEN * 2);
+  uint32_t k_raw = alloc(m, 16 * 256 * 2);
+  uint32_t v_blk = alloc(m, 16 * 256 * 2);
+  uint32_t q_rot = alloc(m, 16 * HIDDEN * 2);
+  uint32_t k_rot = alloc(m, 16 * 256 * 2);
+  uint32_t attn_out = alloc(m, 16 * HIDDEN * 2);
+  uint32_t mlp_mid = alloc(m, 16 * 6144 * 2);
+
+  FLAT(m, "vocab_embed_q8",
+       B(m->dflash_ids, m->embed[0], m->embed[1], m->embed[2], res_a),
+       8 * HIDDEN, P(8, 1));
+
+  uint32_t cur_res = res_a;
+  uint32_t cur_x = 0;
+  for (uint32_t l = 0; l < 5; ++l) {
+    const dflash_layer *dl = &m->dflash_layer[l];
+    if (l == 0) {
+      OP(m, "dflash_rmsnorm", B(res_a, dl->input_norm, h_a), P(8), 1, 8, 1, 256);
+    } else {
+      uint32_t next_res = cur_res == res_a ? res_b : res_a;
+      OP(m, "dflash_add_rmsnorm",
+         B(cur_x, cur_res, dl->input_norm, h_a, next_res), P(8), 1, 8, 1, 256);
+      cur_res = next_res;
+    }
+    OP(m, "dflash_bf16_linear_small", B(h_a, dl->attn_conv_proj, delta),
+       P(HIDDEN, 512, 8), 512 / 8, 1, 1, 128);
+    OP(m, "dflash_grouped_conv", B(h_a, delta, dl->attn_conv_base, h_b),
+       P(8, 0), 8, 8, 1, 256);
+    OP(m, "dflash_bf16_linear_small", B(h_b, dl->q_proj, q_raw),
+       P(HIDDEN, HIDDEN, 8), HIDDEN / 8, 1, 1, 128);
+    OP(m, "dflash_bf16_linear_small", B(h_b, dl->k_proj, k_raw),
+       P(HIDDEN, 256, 8), 256 / 8, 1, 1, 128);
+    OP(m, "dflash_bf16_linear_small", B(h_b, dl->v_proj, v_blk),
+       P(HIDDEN, 256, 8), 256 / 8, 1, 1, 128);
+    OP(m, "dflash_qk_norm_rope",
+       B(q_raw, k_raw, dl->q_norm, dl->k_norm, q_rot, k_rot),
+       P(8, prefix_len), 18, 8, 1, 32);
+    OP(m, "dflash_attn_sliding",
+       B(q_rot, k_rot, v_blk, dl->keys, dl->values, attn_out),
+       P(prefix_len, m->capacity, 8), 16, 8, 1, 256);
+    OP(m, "dflash_bf16_linear_small", B(attn_out, dl->o_proj, h_b),
+       P(HIDDEN, HIDDEN, 8), HIDDEN / 8, 1, 1, 128);
+    OP(m, "dflash_grouped_conv", B(h_b, delta, dl->attn_conv_base, h_c),
+       P(8, 1), 8, 8, 1, 256);
+    uint32_t next_res = cur_res == res_a ? res_b : res_a;
+    OP(m, "dflash_add_rmsnorm", B(h_c, cur_res, dl->post_norm, h_a, next_res),
+       P(8), 1, 8, 1, 256);
+    cur_res = next_res;
+    OP(m, "dflash_bf16_linear_small", B(h_a, dl->mlp_conv_proj, delta),
+       P(HIDDEN, 512, 8), 512 / 8, 1, 1, 128);
+    OP(m, "dflash_grouped_conv", B(h_a, delta, dl->mlp_conv_base, h_b),
+       P(8, 0), 8, 8, 1, 256);
+    OP(m, "dflash_bf16_glu_small", B(h_b, dl->gate_proj, dl->up_proj, mlp_mid),
+       P(HIDDEN, 6144, 8), 6144 / 4, 1, 1, 128);
+    OP(m, "dflash_bf16_linear_small", B(mlp_mid, dl->down_proj, h_b),
+       P(6144, HIDDEN, 8), HIDDEN / 8, 1, 1, 128);
+    OP(m, "dflash_grouped_conv", B(h_b, delta, dl->mlp_conv_base, h_c),
+       P(8, 1), 8, 8, 1, 256);
+    cur_x = h_c;
+  }
+
+  OP(m, "dflash_final_norm_pred", B(cur_x, cur_res, m->dflash_norm, h_a),
+     P(7), 1, 7, 1, 256);
+
+  uint32_t scores7 = m->batch_scores[7 - 3];
+  if (m->fast_decode)
+    OP(m, "vocab_project_q6_nax_batch_r7",
+       B(h_a, m->head[0], m->head[1], m->head[2], scores7), P(VOCAB),
+       (VOCAB + 31) / 32, 1, 1, 256);
+  else
+    OP(m, "vocab_project_q6_n_7",
+       B(h_a, m->head[0], m->head[1], m->head[2], scores7), P(VOCAB),
+       (VOCAB + 7) / 8, 1, 1, 64);
+  OP(m, "dflash_bf16_linear_small",
+     B(h_a, m->dflash_hidden_proj, m->dflash_proj_h),
+     P(HIDDEN, 256, 7), 256 / 8, 1, 1, 128);
+  OP(m, "vocab_topk_pass1",
+     B(scores7, m->dummy, m->dflash_topk_p1_vals, m->dflash_topk_p1_ids,
+       m->dflash_topk_p1_bad),
+     P(VOCAB, 64, 0, 0), 64, 7, 1, 256);
+  OP(m, "vocab_topk_pass2",
+     B(m->dflash_topk_p1_vals, m->dflash_topk_p1_ids, m->dflash_topk_p1_bad,
+       m->dflash_topk_vals, m->dflash_topk_ids, m->dflash_topk_meta),
+     P(64, 0), 1, 7, 1, 256);
+}
+
+int qd_build_dflash_commit(qd_model *m, uint32_t position, uint32_t rows,
+                           qd_op *ops, uint32_t max, uint32_t *count) {
+  *count = 0;
+  m->error[0] = 0;
+  if (!m->prepared || !m->has_dflash)
+    return fail(m, "no prepared DFlash2 draft model");
+  m->ops = ops;
+  m->op_max = max;
+  m->op_count = 0;
+  emit_dflash_commit(m, position, rows);
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *count = m->op_count;
+  return 0;
+}
+
+int qd_build_dflash_block(qd_model *m, const qd_dflash_block *b, qd_op *ops,
+                          uint32_t max, uint32_t *count, uint32_t *starts,
+                          uint32_t *segments) {
+  *count = *segments = 0;
+  m->error[0] = 0;
+  if (!m->prepared || !m->has_dflash)
+    return fail(m, "no prepared DFlash2 draft model");
+  m->ops = ops;
+  m->op_max = max;
+  m->op_count = 0;
+  if (b->restore_count) {
+    starts[(*segments)++] = m->op_count;
+    emit_restore(m, b->restore_position, b->restore_bank, b->restore_count);
+  }
+  if (b->flush_delta) {
+    starts[(*segments)++] = m->op_count;
+    emit_flush_delta(m, b->flush_bank, b->flush_delta);
+  }
+  if (b->commit_rows) {
+    starts[(*segments)++] = m->op_count;
+    emit_dflash_commit(m, b->commit_position, b->commit_rows);
+  }
+  if (b->do_draft) {
+    starts[(*segments)++] = m->op_count;
+    emit_dflash_draft(m, b->draft_prefix);
   }
   m->ops = NULL;
   if (m->error[0])

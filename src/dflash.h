@@ -1,0 +1,45 @@
+// DFlash2 block-diffusion speculative draft model loader and CPU CandidateSelector
+// (RadixArk/Qwen4-35B-A3B-Dflash2: 5 causal sliding-window GQA layers, B=8,
+// grouped dynamic 2-tap conv, rank-256 top-16 bilinear candidate selector).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct qd_model qd_model;
+typedef struct qd_dflash qd_dflash;
+
+enum {
+  QD_DFLASH_LAYERS = 5,
+  QD_DFLASH_TAPS = 5,
+  QD_DFLASH_BLOCK = 8,
+  QD_DFLASH_SLOTS = 7,
+  QD_DFLASH_TOPK = 16,
+  QD_DFLASH_RANK = 256,
+  QD_DFLASH_WINDOW = 2048,
+};
+
+// Open a DFlash2 draft checkpoint directory (config.json + model.safetensors).
+// Maps active transformer/fc/projection weights into Metal via stage_map_file
+// and keeps the two 127 MB selector codebooks host-only via read-only mmap.
+qd_dflash *qd_dflash_open(const char *directory, char *error, size_t error_size);
+void qd_dflash_free(qd_dflash *df);
+
+// Bind all DFlash2 GPU weights onto m and configure m's tap layer IDs.
+int qd_dflash_bind(qd_model *m, const qd_dflash *df);
+
+uint32_t qd_dflash_mask_token(const qd_dflash *df);
+const uint32_t *qd_dflash_tap_layers(const qd_dflash *df);
+
+// Run the DFlash2 CandidateSelector walk over slots 0..6 using the top-16
+// candidates from the target lm_head and projected draft hidden states.
+//   cand_ids, unary_logits: [7, topk_stride] (reads first 16 entries per row)
+//   proj_h: [7, 256] BF16 (from hidden_projection)
+//   uniforms: [7] floats in [0, 1) (used only when !greedy)
+//   draft_ids: [7] output token IDs
+//   q_probs: [7 * 16] output draft probabilities (may be NULL if not needed)
+void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
+                      const uint32_t *cand_ids, const float *unary_logits,
+                      uint32_t topk_stride, const uint16_t *proj_h, int greedy,
+                      float temperature, const float *uniforms,
+                      uint32_t *draft_ids, float *q_probs);

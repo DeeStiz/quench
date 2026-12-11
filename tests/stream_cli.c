@@ -46,16 +46,18 @@ int main(void) {
     json_t *open = json_object_get(c, "open");
     if (open) {
       const char *kv = json_string_value(json_object_get(open, "kv_cache"));
+      const char *df = json_string_value(json_object_get(open, "dflash"));
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
-          .depth = 2, .batch_verify = 1, .vocab_limit = 32768, .copy_gram = 8,
-          .prewarm = 1, .overlap = 1,
+          .depth = df ? 0 : 2, .batch_verify = 1, .vocab_limit = df ? 0 : 32768,
+          .copy_gram = 8, .prewarm = 1, .overlap = 1,
           .scratch_limit = (uint64_t)json_integer_value(
               json_object_get(open, "scratch_limit")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
-          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4")};
+          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
+          .dflash_dir = df};
       char error[512];
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,

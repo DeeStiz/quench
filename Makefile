@@ -84,24 +84,24 @@ build/router.air: src/router.metal | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air
+STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c src/checkpoint.h src/decode_graph.h src/engine.h | build
-	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c $(JSON_LIBS) -o $@
+build/stage_device.dylib: src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/engine.c src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
+	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/engine.c $(JSON_LIBS) -o $@
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/checkpoint.c src/checkpoint_bind.c src/engine.c
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/engine.c
 
-build/stream_cli: $(ENGINE_SOURCES) tests/stream_cli.c src/checkpoint.h src/decode_graph.h src/engine.h | build
+build/stream_cli: $(ENGINE_SOURCES) tests/stream_cli.c src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) tests/stream_cli.c $(JSON_LIBS) -o $@
 
 # The OpenAI-compatible chat server.
-build/quench-server: $(ENGINE_SOURCES) src/server_main.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/checkpoint.h src/decode_graph.h src/engine.h | build
+build/quench-server: $(ENGINE_SOURCES) src/server_main.c src/chat.c src/chat.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/server_main.c src/chat.c src/tokenizer.c $(JSON_LIBS) -o $@
 
 # One greedy request from token IDs, without Python.
-build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c src/checkpoint.h src/decode_graph.h src/engine.h | build
+build/quench-generate: $(ENGINE_SOURCES) src/generate_main.c src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) src/generate_main.c $(JSON_LIBS) -o $@
 
 # Match the safe floating-point ordering and fast elementary functions used by
