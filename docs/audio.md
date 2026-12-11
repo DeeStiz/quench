@@ -1,8 +1,6 @@
 # Audio modules and the ACE-Music audio decoder
 
-Status: on `feat/ace-music-audio`. CPU checks pass and the GPU kernels match NumPy on synthetic
-buffers. The full decoder has not yet been compared on the GPU (`make audio-gpu-test` is still
-pending) and has never run on real weights. Design context is in [ace-music.md](ace-music.md).
+The decoder is part of [quench-music](ace-music.md). [PR #118](https://github.com/DeeStiz/quench/pull/118) records passing CPU checks and eight passing synthetic GPU decoder cases at ≥108 dB SNR. The shared-session test also matched isolated PCM. Real checkpoint validation covers headers only. The combined music pipeline still needs a GPU run.
 
 ## Files
 
@@ -80,7 +78,7 @@ build/quench-decode --model DIR --latent latent.npy -o out.wav [--pcm16|--pcm24]
   - `audio_ace_parity_test.py`: `quench-decode` against upstream on 8 cases. The cases cover
     one chunk, three chunks with an end-aligned last chunk, starts inside and past chunk 0's
     stable range, a short window, an exact hop multiple, and a 24/6 chunk config. The gates
-    are SNR >= 100 dB, max error <= 1e-4 of peak, and PCM16 within 1 LSB. **Not run yet.**
+    are SNR >= 100 dB, max error <= 1e-4 of peak, and PCM16 within 1 LSB. All eight synthetic cases passed. See the [validation scope](ace-music.md#validation-levels).
 
 The upstream oracle (`tests/audio_ace_reference.py`) runs MLX on the CPU device with
 `dtype=float32`. Three upstream custom Metal kernels are replaced by the same math in array ops:

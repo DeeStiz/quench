@@ -35,12 +35,14 @@ The four-second resident graph probes reported 96–98% device-wide GPU activity
 
 ## Reproduce on M5 Max
 
+The commands below reproduce the archived environment. For current isolation, build routing and service restoration follow the [working guide](../AGENTS.md). Do not combine the historical isolation helper with the current wrapper.
+
 Run from the repo root in zsh. The checkpoint, pinned wheel, frozen activations and service-isolation helper live on the host Mac. The historical Python environment directory is named `0.8.5`. Extracting the archived wheel and setting `PYTHONPATH` selects the pinned reference for this test.
 
 ```zsh
 ARCHIVE='<archive>'
 RUN="$ARCHIVE/step0/omlx-9f86abb"
-MODEL="$HOME/.omlx/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
+MODEL="$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
 PY="$HOME/.local/share/omlx-python315/0.8.5/bin/python"
 ISOLATE="$ARCHIVE/step2/20261207T192529Z-delta-tail/isolate.py"
 PINNED=$(mktemp -d "${TMPDIR:-/tmp}/qwen4-pinned.XXXXXXXX")

@@ -1,36 +1,36 @@
 # Quench
 
-Quench is a native LLM inference engine for Apple Silicon, written in C and Metal with no Python in the process. It runs **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** on a **48 GiB M5 Max** and serves it as an OpenAI-compatible chat API. The user's coding tools (opencode, Codex, Claude Code) use it in place of oMLX.
+Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
 
-- **`build/quench-server`** is the chat API. It has a C tokenizer and chat renderer that match the checkpoint's own, streams reasoning and text, and handles Qwen4 tool calls. Conversation state is reused across turns and kept in RAM while other conversations use the GPU. It runs as a login service. [Chat server](docs/server.md)
-- **`build/quench-generate`** takes token IDs and returns token IDs, for testing and benchmarks. [Fixed-token generation](docs/fixed-token-generation.md)
+| Task | Entry point | Scope |
+| --- | --- | --- |
+| Stream chat, reasoning and tool calls | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. One active model and one request at a time. |
+| Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | The three chat adapters plus Qwen3.5. Drafting and cache options depend on the adapter. |
+| Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
+| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI pipeline. CPU dry runs and synthetic component tests have results. End-to-end GPU generation and real weights remain unverified. |
 
-On the test machine:
-
-| | Result |
-| --- | --- |
-| Decoding, short prompts | 190–200 tokens/s |
-| Decoding in a live opencode session, up to 51,000-token contexts | median 94 tokens/s (80–152) |
-| Prefill, first token for a 4,100-token prompt | about 1.2 s |
-| Prefill, first token for a 65,000-token prompt | 13.7 s |
-| First token when continuing or returning to a conversation | median 0.21 s (continued) / 0.44 s (from RAM) |
-| Peak footprint at 65,000 tokens | 5.4 GiB, against oMLX's 22.5 GiB |
-
-The server samples with the request's settings, closes reasoning that loops, and handles one request at a time. [Current status and results](docs/current-status.md)
+The main performance target is Qwen4-35B-A3B oQ4 on a 48 GiB M5 Max. The [65,536-token tool test](docs/dflash-performance.md) returned the correct call in both pairs. Time to the first correct tool fragment was 20.330 and 22.004 seconds cold, 0.206 and 0.214 seconds with exact prefix reuse. The cold target is 12 seconds. See [current status](docs/current-status.md) for the tested settings, other workloads and remaining work.
 
 ## Build and run
 
-Build on macOS with Apple Clang, Make, pkg-config and Jansson (Homebrew `pkgconf` and `jansson`). Models live in `~/models`, and `~/.quench/models` links to it. Quench commands take either a model name from that folder or a path.
+Use Apple Clang with C23, the Metal 4 compiler, Make, pkg-config and Jansson (Homebrew `pkgconf` and `jansson`). From the repository root, build the executables **and** the shader library. The `all` target alone builds the six executables.
 
 ```sh
-make
-build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
-build/quench-generate Qwen4-35B-A3B-abliterated-oQ4-mtp --ids 279 6511 314 6124 --tokens 6
-build/quench inspect ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp
-make test PYTHON=python3.15
+make all build/stages.metallib
+MODEL="$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
+build/quench inspect "$MODEL"
+make portable-test
 ```
 
-The inspector validates the checkpoint index, shard headers, tensor shapes and byte ranges, and reports payload bytes for each component.
+Use a local checkpoint directory. The server and generator also resolve names in `~/.quench/models` (overridable with `QUENCH_MODELS`). On the configured Mac this directory links to `~/models`.
+
+If the login service is running, check it with `curl -fsS http://127.0.0.1:8090/v1/models`. For standalone use choose **one** command below on a free GPU. On the shared Mac follow the [working guide](AGENTS.md) for approval and isolation first.
+
+```sh
+build/quench-server "$MODEL" --port 8090
+# Or run a single fixed-token request
+build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
+```
 
 ### Incremental builds and test routing
 
@@ -39,8 +39,8 @@ stage library. Clang and Metal record their header dependencies in `build/`.
 Use a fresh build directory after changing the SDK or compiler flags.
 
 `make portable-test` runs the C bit operations and loop checks, inspector tests,
-timing-client tests and accuracy tooling tests. It requires Jansson, Python
-and NumPy. The optional `chat-test` and `tokenizer-test` also need tiktoken and
+timing-client tests and accuracy tooling tests. It requires Jansson, Python 3.15
+and NumPy. `make test` alone omits the loop and accuracy checks. The optional `chat-test` and `tokenizer-test` also need tiktoken and
 the Qwen4 tokenizer files in `MODEL`.
 
 Hosts with `~/.config/build-router/quench` opt into `quench-build`. Other hosts
@@ -49,6 +49,9 @@ root. Portable checks run on Linux. Local binaries, shader compilation,
 model-dependent checks and GPU work stay on the Mac. Mixed requests run
 portable checks first and stop on failure. Remote test artifacts are ephemeral.
 Request a binary target explicitly when you need the executable here.
+The [module fragments](mk/) add binaries, objects, shaders and test goals.
+[`mk/cpu-goals`](mk/cpu-goals) lists additional local CPU checks for the router.
+Some need checkpoint headers, tokenizers or an upstream reference checkout.
 
 Compiling a shader does not start an engine. Tests that execute Metal or
 launch another engine need an isolated window. See the [working guide](AGENTS.md)
@@ -65,23 +68,16 @@ before using `quench-build gpu`, `benchmark` or `restart`.
 | [Native engine](docs/native-engine.md) | Graph, loops, prefill and their measurements |
 | [Baseline against oMLX](docs/baseline.md) | Matched comparisons with oMLX 0.8.6rc1 |
 | [Benchmarks and acceptance](docs/benchmarks.md) | Benchmark protocol and acceptance criteria |
+| [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, CPU checks and synthetic GPU evidence |
 | [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Hardware scope, memory planning, the Qwen4 architecture |
 
 The other reports in `docs/` record individual experiments and stage gates as they were decided.
 
-## Roadmap
+## Remaining work
 
-Phase 1 is a vertical Qwen4 prototype on the M5 Max. Phase 2 generalizes it.
-
-0. **Baselines and fixtures.** Done. oMLX 0.8.6rc1 is pinned as the reference ([baseline](docs/baseline.md)).
-1. **Checkpoint loader.** Done. C parses and binds the checkpoint, maps the weights and makes them resident.
-2. **Kernel gate.** Run on December 7 ([report](docs/kernel-gate-run.md)). Later work compares whole requests instead ([baseline](docs/baseline.md)).
-3. **Forward pass and speculative decoding.** Done. Prefill in chunks of up to 2,048 rows, sparse attention to position 65,536, and MTP at depths 1–3 with batched verification and copied drafts. With `--masked-attention` it matches the Python reference bit for bit, and its accuracy against oMLX is within oMLX's own variation.
-4. **Tokenizer, parsers and sampling.** The tokenizer, chat protocol, tool-call parser and server are done. Sampling, including the creator-recommended defaults and `presence_penalty`, and optional strict-thinking EOS masking are open.
-5. **Memory, I/O and caching.**
-   - Done: bounded graph scratch, prefix reuse, conversation parking in RAM, and prefill save points.
-   - Open: 4-bit KV and FP8 indexer caches, SSD KV spill, idle residency release, and the 6-bit (oQ6) checkpoint.
-6. **Phase 2.** An architecture adapter validated with a second model, Hub inspection, an FP16/BF16 importer and quantizer, an M1–M4 fallback, and validation across Mac sizes.
+- Measure the cold 64K tool workload at matched cache precision under controlled thermals and swap. Keep first-ID timing separate from the first correct tool fragment.
+- Finish the [ACE validation steps](docs/ace-music.md#validation-levels) before claiming real-checkpoint quality, memory use or throughput.
+- Longer-term [runtime plans](docs/runtime.md) include Hub inspection, an importer and quantizer, and validation across Mac sizes. The [oQ6 estimates](docs/qwen4.md#what-oq6-could-fit-on-48-gib) are still sizing work.
 
 ## Naming and release
 

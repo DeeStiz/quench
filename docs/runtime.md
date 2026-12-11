@@ -1,15 +1,23 @@
 # Runtime and model compatibility
 
-The CLI validates checkpoint inventory, and the native engine (`build/quench-generate`, C and Metal, no Python in the process) loads the resident backbone and generates greedy fixed-token completions from token IDs. Tokenization, chat parsing, sampling, the `quench run` command and the streaming API described below remain design goals. [Current implementation and tests](current-status.md)
+The [current status](current-status.md) distinguishes implemented paths from benchmark evidence. This page covers local execution first, followed by design goals.
 
 ## Running a model
 
-The long-term CLI and local streaming API share one engine. **Phase 1** executes local Qwen4 checkpoints directly (local directory only, single-session focus, no Hub HTTP or online quantization) to prove kernel speed, correctness, and 48 GiB oQ6 fit first. **Phase 2** adds Hub remote inspection, the general FP16/BF16 importer/quantizer, multi-session serving, and the generalized multi-architecture adapter interface. The command names below are illustrative.
+`build/quench inspect CHECKPOINT` and `build/quench backbone-manifest CHECKPOINT` take a local path. For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Architecture detection reads `config.json`. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
 
-```text
-quench inspect MODEL --context 8192
-quench run MODEL
-```
+| Adapter | Fixed IDs | Chat | State and drafting |
+| --- | --- | --- | --- |
+| [Qwen4 oQ4](qwen4.md) | Greedy | Sampled or greedy | MTP or external DFlash2, copies, prefix reuse, parking and save points |
+| Inkling-2-Loop | Greedy | Sampled or greedy | Copies, optional DSpark sidecar, prefix reuse and parking |
+| Nemotron-H MLX 4-bit | Greedy | Greedy | Fresh state per request, no drafts |
+| [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | No | BF16, restricted heads and hidden taps. ACE can sample from logits on the host. |
+
+The first three adapters have BF16 and NVFP4 KV paths. The Qwen3.5 adapter rejects NVFP4 and draft options. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
+
+## Import and planning goals
+
+Remote inspection, cost estimates, general weight conversion and a unified `quench run` command are proposals. Today the Qwen4 engine maps existing packed shards and reads PLE rows as needed. The planned import sequence follows.
 
 1. **Resolve the input.** Pin a Hub request to a revision. Read the config, generation settings, tokenizer, chat format, shard index, and safetensors headers. Header range requests expose names, shapes, types, and offsets before downloading the payload. An existing directory follows the same path offline. [Safetensors metadata](https://huggingface.co/docs/safetensors/metadata_parsing) · [Checkpoint sharding](https://huggingface.co/docs/transformers/main/en/big_models)
 2. **Check compatibility.** Select an adapter for the architecture and validate tensor names, shapes, quantization overrides, tokenizer, and requested features. Report the specific unsupported operation, encoding, or input modality when a match fails. A fine-tune that retains supported layouts can use its own Hub ID. Chat control tokens, templates, and stop IDs are part of compatibility. [Hugging Face chat formats](https://huggingface.co/docs/transformers/main/en/chat_templating)
@@ -17,6 +25,8 @@ quench run MODEL
 4. **Open the weights.** Run a dry-run metadata memory plan first so impossible working sets fail cleanly before allocating GPU memory. Use compatible local shards directly, reading weights with `F_NOCACHE` across threads into double-buffered bounded staging chunks overlapped with GPU loading/repacking to avoid a second on-disk weight file and limit file-cache pressure, and verify source files were unchanged after loading. The general importer should also accept original FP16/BF16 safetensors, or convert them in bounded chunks to a documented packed layout. Key a derived cache by source revision or content fingerprint, quantization recipe, and layout version. Build it atomically so an interrupted conversion can be retried. The Qwen4 milestone starts with its existing mixed-precision affine safetensors. [MLX affine weight layout](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.quantize.html)
 
 ## Runtime boundaries
+
+This table describes design targets, including proposed optimizations. The [native engine report](native-engine.md) records which Qwen4 paths were implemented and measured.
 
 | Component | Responsibility |
 | --- | --- |
@@ -47,16 +57,17 @@ Use `<stdckdint.h>` for offset and size arithmetic on checkpoint metadata. Use `
 mkdir -p build && clang -std=c23 -Wall -Wextra -Wconversion -Iinclude tests/stdbit_test.c -o build/stdbit_test && build/stdbit_test
 ```
 
-Do not hand-roll complex host specifications in C23:
-- **Unicode pre-tokenization (`tiktoken`):** Use a proven Unicode regex engine (such as PCRE2 or ICU) rather than POSIX `regex.h`, which lacks Unicode property classes (`\p{L}`, `\p{N}`) and lookahead.
+#### Host dependencies and conventions
+
+- **Tokenization.** `src/tokenizer.c` uses Unicode tables and model-specific splitting. Hugging Face NFC normalization uses CoreFoundation on Apple platforms. The non-Apple path rejects non-ASCII spans requiring NFC. Qwen4 does not use this normalization.
 - **Chat and tool templates.** For Qwen4, implement the pinned checkpoint encoder's formatting and test it against rendered token fixtures. Its tokenizer configuration carries no Jinja template. Adapters for models that supply a template can use a focused Jinja subset verified against that template.
 - **JSON and HTTP/TLS:** Use a small C JSON parser for configs, safetensors headers, and tool schemas; in Phase 2, use Apple’s `Foundation`/`NSURLSession` (already reachable via the Objective-C bridge) or system `libcurl` for Hub range requests and downloads.
 
-### Latest Metal frameworks and Apple Silicon support (M1–M6+)
+### Metal portability goals
 
 Target the latest Metal frameworks—**Metal 4** (`MTL4` command execution, residency/heaps, and MSL 4 tensor operations), **Metal Performance Primitives** (`MetalPerformancePrimitives`), and **`MTLIOCommandQueue`**—rather than treating modern GPU hardware features as an afterthought.
 
-Support **Apple M1 through M6** today and stay **open-ended for all future Apple M-series chips** by selecting kernel paths via **runtime Metal capability and GPU-family queries** (`MTLGPUFamily` and tensor/feature probes) instead of hardcoded chip-name lists:
+The measured target is the 48 GiB M5 Max. Broader M-series coverage is a portability goal. Select kernel paths via **runtime Metal capability and GPU-family queries** (`MTLGPUFamily` and tensor/feature probes) instead of hardcoded chip-name lists:
 
 - **Hardware tensor-op fast path (M5, M6, and future M chips):** Build this path *first* for the M5 Max kernel gate using Metal 4 / MPP tensor operations so prefill competes fairly against MLX’s M5 Neural Accelerator kernels. Compile tensor-op kernels into a **separate capability-gated `.metallib`** loaded only when runtime probes confirm hardware tensor-op support (e.g., `macOS >= 26.2` and `applegpu` generation >= 17, or >= 18 for `'p'`-suffix parts), so older M1–M4 Macs never fail shader loading. Future Apple M chips automatically inherit and extend this path through runtime capability detection.
 - **Occupancy-sensitive megakernel and core-count calibration:** Separate runtime `DeviceCapabilities` (GPU family `Apple9` / `Apple10` / `Apple11`+ and reported GPU core count) from a single **table-driven `KernelCalibration`** holding measured tile heights, K-split bounds, and fusion gates—nothing else in the engine should branch on GPU chips. Gate register-heavy single-launch megakernels by GPU generation (earlier generations can lose occupancy where M5+ wins) and calibrate K-split thresholds by **core count** too (per-core bandwidth differs materially between Pro and Max chips).
@@ -69,6 +80,8 @@ Keep control-plane bookkeeping strictly on the host: never place tiny metadata u
 Prompt processing reuses weights across many tokens in a tiled matrix multiply (where chunk size directly controls MoE expert batching; split long prompts into **evenly sized chunks** rather than leaving a tiny tail chunk). Single-chat decoding reads active weights per step, so memory bandwidth and low step dispatch overhead matter. Stream the first prompt-sampled token to the client immediately before running a speculative drafter’s initialization pass. The CPU can prepare upcoming embedding reads while the GPU works. Routed experts that can execute independently are candidates for CPU/GPU overlap only if the gain survives synchronization and shared bandwidth costs. Keep Phase 1 on public Metal 4 and CPU frameworks rather than undocumented private `AppleNeuralEngine.framework` APIs (which require approximate INT8 requantization, offer narrow splits on M5 tensor-op GPUs, and risk breaking across macOS updates). [Apple’s M5 inference analysis](https://machinelearning.apple.com/research/exploring-llms-mlx-m5) · [Accelerate](https://developer.apple.com/documentation/accelerate)
 
 ## Memory across Mac sizes
+
+These are planning criteria. For the deployed server’s idle wake-up policy see [keep-warm](server.md#qwen4-behaviour-and-limits). The optimized Qwen4 implementation attaches the residency set to the command queue and commits changes when dirty.
 
 Apple Silicon shares physical memory between CPU and GPU. Count a shared allocation once. Budget resident weights, attention/recurrent/sparse-index state per session, speculative rollback snapshots, prefetched rows, temporary activations, and peak import buffers. Reserve headroom for macOS and other apps (leaving roughly 10% of system RAM unwired by default).
 

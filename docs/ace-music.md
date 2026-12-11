@@ -1,8 +1,21 @@
-# ACE-Music-V1-Flash in Quench (design)
+# ACE-Music-V1-Flash in Quench
 
-Status: in progress on `feat/ace-music`. Nothing here has run on real weights.
-`build/quench-music` (below) composes every stage in one process; its CPU paths are checked
-against upstream, its GPU paths are written but not yet run (see "Validation status").
+[PR #118](https://github.com/DeeStiz/quench/pull/118) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The complete GPU pipeline and real checkpoint payloads have no recorded run. Quality, memory and speed on real weights are unknown. There is no audio server route.
+
+## CPU quick check
+
+With the local Apple-silicon checkpoint layout below, these commands validate component headers and serialize the LM prompt without generating audio.
+
+```sh
+ACE="$HOME/models/ACE-Music-V1-Flash"
+make build/quench-music build/quench-dit build/quench-decode
+build/quench-dit --model "$ACE/dit" --check
+build/quench-decode --model "$ACE/decoder" --check
+build/quench-music --model "$ACE" --caption "Solo piano in 3/4" --dry-run --dump build/ace-dry
+cat build/ace-dry/lm.json
+```
+
+Supply `--plan FILE` to exercise plan parsing, duration rewriting, the music prefix and DiT conditioning too. `--codes FILE` requires a plan. GPU runs also require `build/stages.metallib` and the [GPU procedure](../AGENTS.md).
 
 Checkpoint: `ACE-Music/ACE-Music-V1-Flash@cbb0eeb497e34a60f384457fe0ba91754ed1bcf6` in
 `~/models/ACE-Music-V1-Flash` (Apple-silicon set: `lm/`, `drafter/`, `dit/`, `decoder/`;
@@ -13,11 +26,13 @@ used as a test oracle only, never on the inference path.
 
 ## Pipeline
 
+The checkpoint provides the following components. Quench skips the ABC score and the ACE drafter. Its first DiT window is 256 frames. The subsequent full windows are 768 frames.
+
 1. Looped language model (`lm/`, `lm/loop/`): prompt -> plan (`<think>` YAML) -> optional ABC
    score -> music tokens (25 per second, 32,768 codes `<|00000|>`..`<|32767|>`). Each stage
    restricts the output head (plan: block music codes; abc: block from `<|endoftext|>` up;
    music: allow codes + stop IDs only).
-2. DSpark drafter (`drafter/`): block-8 draft model reading 5 target hidden taps; taps depend on
+2. Upstream-only ACE DSpark drafter (`drafter/`): block-8 draft model reading 5 target hidden taps; taps depend on
    loop depth (`target_layer_ids_by_depth`).
 3. DiT (`dit/`): music codes + caption + lyrics -> 128-channel latent at 25 frames/s, flow
    matching, one 768-frame (30.72 s) window at a time; later windows re-render 256 frames and add
@@ -36,7 +51,7 @@ heads of 128, conv kernel 4, MLP 6144, vocab 280,845, tied embeddings.
 Loop sidecar: layout 8/8/8, default depth 2 (1-3 allowed), `orthoinj`, eps 1e-6; tensors
 `projection.weight` [2048, 2048], `dt_bias` [2048], `log_a` [2048]. No `initial_state` table
 ships, so upstream draws `normal((24576, 2048), bf16, key 42) / sqrt(2048)`; Quench reads it from
-a generated sidecar instead of reproducing MLX's RNG.
+`lm/loop/initial_state.safetensors`. [The sidecar tool](../tools/ace_loop_initial_state.py) writes this table. Its row count limits the looped LM context. CPU prompt dry runs do not need the table.
 
 Loop boundary (upstream `acemusic/lm/flash_loop.py`), before the first core layer of each visit:
 
@@ -74,14 +89,14 @@ points.
 
 | Layer | Files | Reused by |
 | --- | --- | --- |
-| Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/qwen35_ops.metal`, `src/qwen35_ops.{h,c}` | LM, drafter, DiT tower and text encoders, future Qwen3.5 models |
+| Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/qwen35_ops.metal`, `src/qwen35_ops.{h,c}` | LM, DiT tower and text encoders |
 | Qwen3.5 LM adapter with optional loop sidecar (`QD_ARCH_QWEN35`), stage head restriction, hidden taps | `src/qwen35.{h,c}`, `src/qwen35_config.c` | plain Qwen3.5 checkpoints, ACE LM |
 | Stage session: one stage device that several components borrow (`qd_engine_open_in_session`) | `src/stage_session.{h,c}` | LM, DiT, decoder in one process |
 | ACE stage heads as engine head restrictions (plan, abc, music) | `src/ace_head.{h,c}` | ACE LM stages |
-| Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c,metal}` | DiT, future diffusion models (image, video, audio) |
+| Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c}` | DiT, future diffusion models (image, video, audio) |
 | Audio DSP: conv / transposed conv, snake, iSTFT, overlap-add; WAV/PCM output | `src/audio_dsp.{h,c,metal}`, `src/audio_io.{h,c}` | ACE decoder, future vocoders and codecs |
 | CPU sampling over an engine's last-row logits (windowed penalty, temperature, top-k, top-p) | `src/logit_sampler.{h,c}` | any pipeline that samples on the host |
-| ACE components and pipeline: stage prompts and masks, plan YAML subset and DiT condition text (`ace_condition`), DiT, decoder, window schedule and PCM timeline (`ace_timeline`), `quench-music` CLI | `src/ace_*.{h,c,metal}`, `src/music_main.c`, `mk/ace_music.mk` | ACE only |
+| ACE components and pipeline: stage prompts and masks, plan YAML subset and DiT condition text (`ace_condition`), DiT, decoder, window schedule and PCM timeline (`ace_timeline`), `quench-music` CLI | `src/ace_*.{h,c}`, `src/music_main.c`, `mk/ace_music.mk` | ACE only |
 
 The token-in/token-out adapter boundary (`qd_adapter_ops`) carries only the language model. The
 DiT and the decoder are component APIs composed by the pipeline, not chat models; the chat
@@ -112,7 +127,7 @@ One process, one stage session: the Qwen3.5 engine (`qd_engine_open_in_session`)
 (`ace_dit_open_in_session`) and the decoder (borrowed around `ace_decoder_open`), opened in that
 order and resident until exit.
 
-    quench-music --model ~/models/ACE-Music-V1-Flash --caption "..." --lyrics "..." -o song.wav
+    build/quench-music --model ~/models/ACE-Music-V1-Flash --caption "..." --lyrics "..." -o song.wav
                  [--seed N] [--greedy] [--plan FILE] [--codes FILE] [--max-duration S]
                  [--steps N --sampler ab3 --cfg 1 --redo 16] [--dump DIR] [--dry-run]
 
@@ -160,8 +175,8 @@ timeline publishes upstream `Timeline`'s PCM bit for bit over 20 windows of 8 so
 
 GPU, written, **not yet run** (`make ace-music-gpu-test`, tiny random fixtures: a looped LM with
 the real 280,845-ID vocabulary, a DiT with the real 248,320-ID text vocabulary, a width-4
-decoder): plan and music IDs against `qwen35_cli` under the same heads, the song latent against
-`quench-dit --stream` bit for bit, windows and WAV against upstream's `Timeline` and MLX decoder
+decoder): plan and music IDs against `qwen35_cli` under the same heads, the song latent bit for bit against
+`quench-dit --request` with `"stream": true` in the request JSON, windows and WAV against upstream's `Timeline` and MLX decoder
 (SNR >= 100 dB), `--codes` reproducing the WAV byte for byte, and sampling reproducibility.
 
 ## Synthetic Qwen3.5 parity gates
@@ -183,7 +198,13 @@ depth-2 oracle) must be rejected.
 
 ## Validation levels
 
-1. Synthetic parity: upstream math on small random weights (MLX on the CPU device), against
-   Quench kernels in short GPU processes with MB-sized buffers. Authorized now.
-2. Real-checkpoint parity (fixed IDs, per-window latents, decoded samples). Needs the GPU free.
-3. Server deployment. Needs separate approval.
+Evidence from [the merge report](https://github.com/DeeStiz/quench/pull/118) separates the following checks.
+
+| Check | Recorded result |
+| --- | --- |
+| CPU suites | `ace-test`, `ace-head-test`, `ace-dit-test`, `audio-test`, `ace-condition-test`, `ace-music-test` and `qwen35-signature-test` passed. Real files supplied tokenizers, configs and headers only. |
+| Synthetic GPU components | Qwen3.5 passed 107/107 oracle gates. The decoder passed 8/8 cases at ≥108 dB SNR. Two LMs and a decoder sharing a session matched isolated execution bit for bit. |
+| Synthetic DiT | First and guided windows passed the original gate. Continuation missed. The [revised gate and streaming fix](ace-dit.md#validation), guided float32 trace and DiT in a shared session still need verification. |
+| Integrated GPU and real weights | `ace-music-gpu-test` remains unrun. Real-weight LM, latent and PCM comparisons, quality, peak memory and speed remain open. |
+
+GPU work needs approval and isolation under the [working guide](../AGENTS.md). The synthetic [GPU guard](../tests/qwen35_gpu_guard.sh) also expects the same live server PID on port 8090 before and after a test. It exits 3 if the listener is absent, including when the isolation wrapper has stopped it. Resolve that conflict before scheduling guarded runs. Keep the guard intact.
