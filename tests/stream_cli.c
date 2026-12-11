@@ -6,6 +6,7 @@
 //    "stops": [...], "stop_after": N}
 //   {"close": true}
 // and prints one JSON result line per request.
+#include "../src/adapter.h"
 #include "../src/engine.h"
 
 #include <jansson.h>
@@ -45,12 +46,17 @@ int main(void) {
       return 1;
     json_t *open = json_object_get(c, "open");
     if (open) {
+      const char *model_dir = json_string_value(json_object_get(open, "model"));
+      char aerr[128] = {0};
+      int is_ink = model_dir &&
+                   qd_detect_arch(model_dir, aerr, sizeof aerr) == QD_ARCH_INKLING2;
       const char *kv = json_string_value(json_object_get(open, "kv_cache"));
       const char *df = json_string_value(json_object_get(open, "dflash"));
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
-          .depth = df ? 0 : 2, .batch_verify = 1, .vocab_limit = df ? 0 : 32768,
+          .depth = (is_ink || df) ? 0 : 2, .batch_verify = 1,
+          .vocab_limit = (is_ink || df) ? 0 : 32768,
           .copy_gram = 8, .prewarm = 1, .overlap = 1,
           .scratch_limit = (uint64_t)json_integer_value(
               json_object_get(open, "scratch_limit")),

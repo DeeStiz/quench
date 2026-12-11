@@ -1,6 +1,6 @@
-// Qwen4's tiktoken BPE tokenizer in C (src/tokenizer.c): the checkpoint's
-// tiktoken.model ranks, its pre-tokenizer pattern and the 276 special tokens
-// after the base vocabulary, as tokenization_qwen4.py builds them.
+// BPE tokenizer in C (src/tokenizer.c): supports both Qwen4's tiktoken.model
+// (+ tokenizer_config.json) and HuggingFace ByteLevel BPE tokenizer.json
+// (Inkling-2-Mini, o200k_base pre-tokenizer).
 #ifndef QUENCH_TOKENIZER_H
 #define QUENCH_TOKENIZER_H
 
@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 enum { QT_SPECIALS = 276 };
+enum { QT_FORMAT_QWEN4 = 0, QT_FORMAT_INKLING2 = 1 };
 
 typedef struct {
   uint32_t *ids;
@@ -17,11 +18,11 @@ int qt_ids_push(qt_ids *v, uint32_t id);
 void qt_ids_free(qt_ids *v);
 
 typedef struct qt_tokenizer qt_tokenizer;
-// Reads tiktoken.model and the special-token names in tokenizer_config.json
-// from the checkpoint directory.
+// Auto-detects tiktoken.model (Qwen4) or tokenizer.json (HuggingFace BPE).
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);
+int qt_format(const qt_tokenizer *t);
 // Appends the IDs of len bytes of UTF-8 text. allow_special recognizes the
 // special-token strings (tiktoken's allowed_special="all"); otherwise they are
 // ordinary text (disallowed_special=()). Returns 0, or -1 out of memory.

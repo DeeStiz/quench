@@ -254,6 +254,16 @@ class ForwardDevice(Device):
         "affine_staged_q4_glu_dual": (1, 2, 3, 7, 8, 9),
         "delta_qkv_z": range(1, 7),
         "delta_gate_partials": (1, 2, 3),
+        "ink_embed_q4_norm": (1, 2, 3),
+        **dict.fromkeys((f"ink_affine_q4_r{r}" for r in range(1, 9)), (1, 2, 3)),
+        "ink_moe_nvfp4_glu": (2, 3, 5, 6),
+        "ink_moe_nvfp4_down_combine": (3, 4),
+        "ink_moe_mxfp8_glu": (2, 3, 4, 5),
+        "ink_moe_mxfp8_down_combine": (3, 4),
+        "ink_moe_nvfp4_glu_grouped": (3, 4, 6, 7),
+        "ink_moe_nvfp4_down_grouped": (3, 4),
+        "ink_moe_mxfp8_glu_grouped": (3, 4, 5, 6),
+        "ink_moe_mxfp8_down_grouped": (3, 4),
     }
 
     def op(self, kernel, buffers, params, groups, width=32):

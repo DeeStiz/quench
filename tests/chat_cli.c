@@ -74,9 +74,9 @@ int main(int argc, char **argv) {
                       .preserve_thinking = !pt || json_is_null(pt) || json_is_true(pt)};
       qt_ids ids = {0};
       qc_buf text = {0};
-      if (qc_effort(!et || json_is_null(et) ? -1 : json_is_true(et),
-                    json_string_value(json_object_get(r, "reasoning_effort")),
-                    &o.effort, error, sizeof error) ||
+      if (qc_effort_for(t, !et || json_is_null(et) ? -1 : json_is_true(et),
+                        json_string_value(json_object_get(r, "reasoning_effort")),
+                        &o.effort, error, sizeof error) ||
           qc_render(t, json_object_get(r, "messages"), tools, &o, &ids, &text,
                     error, sizeof error)) {
         out = json_pack("{s:s}", "error", error);

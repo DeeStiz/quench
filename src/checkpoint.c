@@ -141,11 +141,13 @@ static int tensor_span(context *x, const char *name, json_t *tensor,
   if (!dtype)
     return -1;
   uint64_t bytes;
-  if (!strcmp(dtype, "BF16"))
+  if (!strcmp(dtype, "U8") || !strcmp(dtype, "I8"))
+    bytes = 1;
+  else if (!strcmp(dtype, "BF16") || !strcmp(dtype, "F16"))
     bytes = 2;
-  else if (!strcmp(dtype, "U32"))
+  else if (!strcmp(dtype, "U32") || !strcmp(dtype, "F32") || !strcmp(dtype, "I32"))
     bytes = 4;
-  else if (!strcmp(dtype, "I64"))
+  else if (!strcmp(dtype, "I64") || !strcmp(dtype, "U64"))
     bytes = 8;
   else
     return bad(x, "%s: unsupported tensor dtype %s", name, dtype);

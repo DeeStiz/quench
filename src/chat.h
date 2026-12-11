@@ -1,6 +1,6 @@
-// Qwen4's chat protocol in C (src/chat.c): the checkpoint's
-// encoding_qwen4.py message rendering, and its qwen4_detector.py reading of
-// the generated reasoning, content and XML tool calls.
+// Chat protocols in C (src/chat.c): Qwen4 (encoding_qwen4.py +
+// qwen4_detector.py) and Inkling2 (chat_template.jinja + response_template),
+// dispatched by qt_format(t).
 #ifndef QUENCH_CHAT_H
 #define QUENCH_CHAT_H
 
@@ -22,11 +22,27 @@ void qc_buf_free(qc_buf *b);
 // keys in object order, floats as repr() writes them.
 int qc_dumps(const json_t *value, qc_buf *out);
 
-enum { QC_EFFORT_OFF, QC_EFFORT_LOW, QC_EFFORT_HIGH, QC_EFFORT_XHIGH };
+enum {
+  QC_EFFORT_OFF,
+  QC_EFFORT_MINIMAL,
+  QC_EFFORT_LOW,
+  QC_EFFORT_MEDIUM,
+  QC_EFFORT_HIGH,
+  QC_EFFORT_XHIGH
+};
 // Qwen4ChatEncoder.normalize_thinking_controls: enable_thinking is -1 (unset),
 // 0 or 1; effort is NULL or "xhigh", "high", "low" or "off".
 int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
               size_t error_size);
+// Model-aware effort resolution: Qwen4 uses qc_effort; Inkling2 also accepts
+// "none", "minimal", "medium", and "max".
+int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
+                  const char *effort, int *out, char *error, size_t error_size);
+
+// End-of-generation token IDs for t (writes up to 2 IDs, returns count).
+uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[2]);
+// Token ID that closes an active reasoning block (</think> or <|end_message|>).
+uint32_t qc_reasoning_close_id(const qt_tokenizer *t);
 
 typedef struct {
   int effort;            // QC_EFFORT_*
