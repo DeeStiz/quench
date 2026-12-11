@@ -47,7 +47,7 @@ int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 
 // One-row decode graph for the Qwen4 text model: the last position of a graph
 // stays within QD_POSITION_LIMIT, including up to 128 output positions
-// after a full 65,536-token prompt. Fused experts; dense attention below 1,024 keys, masked partitions
+// after a full 131,072-token prompt. Fused experts; dense attention below 1,024 keys, masked partitions
 // from 1,024 and selected index blocks from 2,052.
 // QD_VERIFY_ROWS: the most rows one batched verification takes.
 enum { QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY, QD_MAX_CHUNK = 2048, QD_VERIFY_ROWS = 8 };

@@ -529,15 +529,19 @@ typedef struct {
   uint32_t active;
   qd_engine *engine;
   qt_tokenizer *tokenizer, *cached[MAX_MODELS];
+  int report_setup;
 } server;
 
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
+  int switching = s->engine != NULL;
+  double start = now();
   qd_engine_close(s->engine);
+  double closed = now();
   s->engine = NULL;
   int format = qt_format(s->tokenizer);
-  int plain = format == QT_FORMAT_NEMOTRON_H;
+  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
   int mtp = format == QT_FORMAT_QWEN4 && !m->dflash;
   qd_engine_options o = {.capacity = s->cfg->capacity,
                          .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
@@ -551,6 +555,9 @@ static int reopen(server *s) {
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_dir = m->dflash};
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
+  s->report_setup = s->engine != NULL;
+  if (switching)
+    say("engine close %.3f s, open %.3f s", closed - start, now() - closed);
   if (!s->engine)
     say("cannot open the engine: %s", error);
   return s->engine ? 0 : -1;
@@ -643,7 +650,7 @@ static void chat(server *s, connection *c, request *r) {
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
   int format = qt_format(s->tokenizer);
-  int plain = format == QT_FORMAT_NEMOTRON_H;
+  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
   json_t *truncate = plain ? json_object_get(kwargs, "truncate_history_thinking") : NULL;
   json_t *n_choices = json_object_get(body, "n");
   qc_options o = {.generation_prompt = 1,
@@ -785,7 +792,7 @@ static void chat(server *s, connection *c, request *r) {
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
-                         .context = &x, .reuse = s->cfg->reuse,
+                         .context = &x, .reuse = s->cfg->reuse && format != QT_FORMAT_QWEN35,
                          .sampling = &sampling};
   qd_engine_result result;
   if (c->profile)
@@ -841,6 +848,10 @@ static void chat(server *s, connection *c, request *r) {
                            "usage", usage(count, completion, result.reused)));
   }
   if (!status) {
+    if (s->report_setup) {
+      say("engine bind %.3f s, prewarm %.3f s", result.bind_s, result.prewarm_s);
+      s->report_setup = 0;
+    }
     static const char *const sources[] = {"none", "snapshot", "live", "exact",
                                           "parked"};
     double tps = result.decode_wall_s > 0 ? completion / result.decode_wall_s : 0;
@@ -1082,9 +1093,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--api-key-file")) {
       if (!(cfg.key = read_key(value)))
         return usage_exit("cannot read the API key file");
-    } else if (!strcmp(a, "--capacity"))
-      cfg.capacity = (uint32_t)strtoul(value, NULL, 10);
-    else if (!strcmp(a, "--park"))
+    } else if (!strcmp(a, "--capacity")) {
+      char *end;
+      unsigned long capacity = strtoul(value, &end, 10);
+      if (*end || capacity < 64 || capacity > QD_ENGINE_MAX_CAPACITY)
+        return usage_exit("capacity outside 64-131,200");
+      cfg.capacity = (uint32_t)capacity;
+    } else if (!strcmp(a, "--park"))
       cfg.park = (uint32_t)strtoul(value, NULL, 10);
     else if (!strcmp(a, "--park-gib"))
       cfg.park_gib = strtod(value, NULL);
@@ -1114,14 +1129,21 @@ int main(int argc, char **argv) {
   }
   for (uint32_t i = 0; i < cfg.model_count; ++i)
     cfg.models[i].kv_cache_q4 = kv_cache_q4;
-  if (cfg.capacity < 64 || cfg.capacity > QD_ENGINE_MAX_CAPACITY)
-    return usage_exit("capacity outside 64-65,664");
   signal(SIGPIPE, SIG_IGN);
   char error[512];
   // Config detection reads no weight payloads. A missing alternate is
   // still allowed to fail lazily, without taking down the primary.
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
     cfg.models[i].arch = qd_detect_arch(cfg.models[i].dir, error, sizeof error);
+    if (cfg.models[i].arch == QD_ARCH_QWEN35) {
+      char loop[4096];
+      snprintf(loop, sizeof loop, "%s/loop/config.json", cfg.models[i].dir);
+      if (access(loop, F_OK) == 0)
+        return usage_exit("ACE loop models require quench-music or quench-generate");
+      if (!i && kv_cache_q4)
+        return usage_exit("Qwen3.5 requires --kv-cache bf16");
+      cfg.models[i].kv_cache_q4 = 0;
+    }
     for (uint32_t j = 0; j < i; ++j)
       if (!strcmp(cfg.models[i].name, cfg.models[j].name))
         return usage_exit("duplicate model name");
@@ -1148,7 +1170,7 @@ int main(int argc, char **argv) {
   }
   say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
       cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.capacity,
-      cfg.reuse ? "on" : "off", cfg.models[0].kv_cache_q4 ? "nvfp4" : "bf16",
+      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
   // Within cfg.warm seconds of a request, a small submission each second keeps

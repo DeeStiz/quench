@@ -4,15 +4,15 @@
 
 ## Choosing a decoding path
 
-The default output budget is eight IDs. The default chunk size is 2,048, capped at the prompt length. The CLI checks `prompt IDs + requested output IDs − 1 ≤ 65,664`. An adapter can impose a smaller limit.
+The default output budget is eight IDs. The default chunk size is 2,048, capped at the prompt length. The CLI checks `prompt IDs + requested output IDs − 1 ≤ 131,200`. An adapter can impose a smaller limit.
 
 | Adapter | Behaviour and options |
 | --- | --- |
 | Qwen4 | With no overrides, plain below 32 **output** IDs, otherwise depth-2 batched MTP, 32,768 draft IDs and copies (gram 8, limit 7). Setting batch verification, a draft vocabulary or copies also selects this preset on shorter requests unless depth or DFlash2 is explicit. |
 | Qwen4 explicit modes | `--mtp 0` for plain, `--mtp 1` through `--mtp 3` for the head with extras opt-in. `--dflash DIR` selects [DFlash2](dflash-performance.md) with batched verification. It rejects positive MTP depth and a draft vocabulary. Add `--copy-drafts` explicitly for copies with DFlash2. |
-| Inkling-2-Loop | At 32 output IDs the automatic path enables copies and looks for `mtp.safetensors`. Explicit `--mtp 1` through `--mtp 7` requests DSpark and caps drafts at the trained width. `--mtp 0` alone disables the automatic preset. |
+| Inkling-2-Loop | At 32 output IDs the automatic path enables copies and looks for `mtp.safetensors`. Automatic greedy decoding pauses DSpark proposals for 32 generated IDs when 12 eligible blocks accept fewer than 0.1 drafts per block plus 20% of the proposed drafts. Copy proposals and DSpark state updates continue. Explicit `--mtp 1` through `--mtp 7` requests DSpark and caps drafts at the trained width. `--mtp 0` alone disables the automatic preset. |
 | Nemotron-H | Plain greedy generation. No draft or reuse options. |
-| Qwen3.5 | Plain greedy generation with BF16 KV. `--loop-depth 1` through `3` overrides a loop sidecar’s depth. See [ACE-Music](ace-music.md) for required sidecar files. |
+| Qwen3.5 | Plain greedy generation with BF16 KV and [BF16 or affine weights](server.md#qwen35-text-chat). `--loop-depth 1` through `3` overrides a loop sidecar’s depth. See [ACE-Music](ace-music.md) for required sidecar files. |
 
 For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs instead of `--ids ID...`. The same position limit applies. For an Inkling copy-only baseline, use `--copy-drafts 8 --no-dspark` even when the sidecar is installed. See [matched comparisons](benchmarks.md#adapter-comparisons).
 
@@ -29,7 +29,7 @@ build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
-`MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 65,664 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
+`MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 131,200 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
 
 ## Qwen4 checks and measurements
 

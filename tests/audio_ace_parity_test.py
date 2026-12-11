@@ -93,6 +93,17 @@ def main():
         print(f"{name}: {case['frames']} frames from sample {case['start']}: {got.shape[0]} samples, "
               f"max abs error {err.max():.3e} (peak {peak:.3f}), SNR {snr:.1f} dB "
               f"{'ok' if ok else 'FAIL'}  [{run.stderr.strip().splitlines()[-1]}]")
+        if name == "multi":
+            # A seek deep into the end-aligned chunk must be bit-exact, even
+            # at a non-hop boundary and for a single remaining stereo sample.
+            for start in (len(got) - 41731, len(got) - 1):
+                suffix = work / "suffix.wav"
+                subprocess.run([args.decode, "--model", case["model"], "--latent",
+                                str(work / f"{name}.npy"), "-o", str(suffix),
+                                "--start-sample", str(start), "--metallib", args.metallib],
+                               check=True)
+                pcm, kind = read_wav(suffix)
+                assert kind == "float" and pcm.tobytes() == got[start:].tobytes()
     # PCM16: the same samples quantised as np.rint(x * 32768).clip(-32768, 32767).
     case = cases[0]
     name = case["case"]

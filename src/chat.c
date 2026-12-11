@@ -259,6 +259,8 @@ int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
 
 int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
                   const char *effort, int *out, char *error, size_t size) {
+  if (t && qt_format(t) == QT_FORMAT_QWEN35 && enable_thinking < 0 && !effort)
+    enable_thinking = 0;
   if (!t || qt_format(t) != QT_FORMAT_INKLING2)
     return qc_effort(enable_thinking, effort, out, error, size);
   int level = -1;
@@ -1409,7 +1411,7 @@ static int nh_text(segments *s, const json_t *value, qc_buf *b) {
   if (!value || json_is_null(value))
     return 0;
   if (!json_is_array(value))
-    return bad(s, "Nemotron content must be text");
+    return bad(s, "message content must be text");
   // Normalize OpenAI text parts to the model's text-only template.
   size_t i;
   json_t *part;
@@ -1417,7 +1419,7 @@ static int nh_text(segments *s, const json_t *value, qc_buf *b) {
     const char *type = json_string_value(json_object_get(part, "type"));
     const json_t *text = json_object_get(part, "text");
     if (!type || strcmp(type, "text") || !json_is_string(text))
-      return bad(s, "Nemotron only supports text content parts");
+      return bad(s, "only text content parts are supported");
     if (qc_buf_put(b, json_string_value(text), json_string_length(text)))
       return -1;
   }
@@ -1553,21 +1555,86 @@ static int encode_nemotron(segments *s, const json_t *messages,
   return st;
 }
 
+// Qwen3.5 text template. Historical reasoning is dropped up to the last
+// user query. A continuation after that query keeps the assistant's thoughts.
+static int encode_qwen35(segments *s, const json_t *messages,
+                         const json_t *tools, const qc_options *o, qc_buf *b) {
+  if (tools && !json_is_null(tools) && (!json_is_array(tools) || json_array_size(tools)))
+    return bad(s, "Qwen3.5 chat does not support tools");
+  size_t last = SIZE_MAX, i;
+  json_t *m;
+  json_array_foreach((json_t *)messages, i, m) {
+    const char *role = role_of(m);
+    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") &&
+                  (i || strcmp(role, "system"))))
+      return bad(s, "expected an optional leading system message and user or assistant text");
+    if (!strcmp(role, "user"))
+      last = i;
+    json_t *calls = json_object_get(m, "tool_calls");
+    if (calls && !json_is_null(calls) && (!json_is_array(calls) || json_array_size(calls)))
+      return bad(s, "Qwen3.5 chat does not support tool calls");
+  }
+  if (last == SIZE_MAX)
+    return bad(s, "Qwen3.5 requires a user query");
+  json_array_foreach((json_t *)messages, i, m) {
+    const char *role = role_of(m);
+    qc_buf raw = {0}, text = {0}, thought = {0};
+    int st = nh_text(s, json_object_get(m, "content"), &raw);
+    if (!st && raw.len && memchr(raw.data, 0, raw.len))
+      st = bad(s, "embedded NUL in Qwen3.5 message");
+    if (!st)
+      strip_copy(raw.data ? raw.data : "", raw.len, &text, s);
+    const char *content = text.data ? text.data : "";
+    if (!strcmp(role, "assistant")) {
+      const char *r = json_string_value(json_object_get(m, "reasoning_content"));
+      const char *end = strstr(content, "</think>");
+      if (r) {
+        if (strlen(r) != json_string_length(json_object_get(m, "reasoning_content")))
+          st = bad(s, "embedded NUL in Qwen3.5 reasoning");
+        strip_copy(r, strlen(r), &thought, s);
+      } else if (end) {
+        const char *start = strstr(content, "<think>");
+        start = start && start < end ? start + 7 : content;
+        strip_copy(start, (size_t)(end - start), &thought, s);
+        content = end + 8;
+        while (*content == '\n')
+          ++content;
+      }
+    }
+    st = st || s->failed || qc_buf_puts(b, "<|im_start|>") ||
+         qc_buf_puts(b, role) || qc_buf_puts(b, "\n") ||
+         (i > last && (qc_buf_puts(b, "<think>\n") ||
+                       qc_buf_puts(b, thought.data ? thought.data : "") ||
+                       qc_buf_puts(b, "\n</think>\n\n"))) ||
+         qc_buf_puts(b, content) || qc_buf_puts(b, "<|im_end|>\n");
+    qc_buf_free(&raw);
+    qc_buf_free(&text);
+    qc_buf_free(&thought);
+    if (st)
+      return -1;
+  }
+  if (!o->generation_prompt)
+    return 0;
+  return qc_buf_puts(b, "<|im_start|>assistant\n<think>\n") ||
+         (o->effort == QC_EFFORT_OFF && qc_buf_puts(b, "\n</think>\n\n"));
+}
+
 int qc_render(const qt_tokenizer *t, const json_t *messages,
               const json_t *tools, const qc_options *o, qt_ids *ids,
               qc_buf *text, char *error, size_t error_size) {
   segments s = {.error = error, .error_size = error_size};
   if (o->effort < QC_EFFORT_OFF || o->effort > QC_EFFORT_XHIGH)
     return fail(error, error_size, "invalid reasoning effort");
-  if (qt_format(t) == QT_FORMAT_NEMOTRON_H) {
+  int q35 = qt_format(t) == QT_FORMAT_QWEN35;
+  if (q35 || qt_format(t) == QT_FORMAT_NEMOTRON_H) {
     // HF tokenizes the completed template in one pass, including added tokens.
     qc_buf prompt = {0};
-    int st = encode_nemotron(&s, messages, tools, o, &prompt) ||
+    int st = (q35 ? encode_qwen35 : encode_nemotron)(&s, messages, tools, o, &prompt) ||
              qt_encode(t, prompt.data, prompt.len, 1, ids) ||
              (text && qc_buf_put(text, prompt.data, prompt.len));
     qc_buf_free(&prompt);
     if (st && !s.failed)
-      return fail(error, error_size, "cannot render Nemotron prompt");
+      return fail(error, error_size, "cannot render chat prompt");
     return st ? -1 : 0;
   }
   if (qt_format(t) == QT_FORMAT_INKLING2)

@@ -62,6 +62,7 @@ def main():
     modes = {"plain": ["--mtp", "0"]}
     if a.compare == "inkling":
         modes["copy"] = ["--copy-drafts", "8", "--no-dspark"]
+        modes["auto"] = ["--copy-drafts", "8"]
         modes["dspark"] = ["--mtp", "7"]
         modes["dspark+copy"] = ["--mtp", "7", "--copy-drafts", "8"]
     elif a.compare == "qwen4":

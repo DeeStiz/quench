@@ -8,7 +8,8 @@
 #include <stdint.h>
 
 enum { QT_SPECIALS = 276 };
-enum { QT_FORMAT_QWEN4 = 0, QT_FORMAT_INKLING2 = 1, QT_FORMAT_NEMOTRON_H = 2 };
+enum { QT_FORMAT_QWEN4 = 0, QT_FORMAT_INKLING2 = 1, QT_FORMAT_NEMOTRON_H = 2,
+       QT_FORMAT_QWEN35 = 3 };
 
 typedef struct {
   uint32_t *ids;

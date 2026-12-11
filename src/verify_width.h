@@ -31,3 +31,21 @@ static inline uint32_t qd_verify_width(const float *confidence, uint32_t min_row
   }
   return best;
 }
+
+// Count only greedy DSpark blocks. A narrow verification costs less than a
+// wide one. Use a conservative cost floor of 1.1 + 0.2 * drafts target rows
+// (see qd_dspark_choose_rows), avoiding wall-clock decisions during replay.
+typedef struct {
+  uint32_t blocks, offered, hits, resume;
+} qd_dspark_feedback;
+
+static inline void qd_dspark_observe(qd_dspark_feedback *w, uint32_t proposed,
+                                     uint32_t accepted, uint32_t next) {
+  w->offered += proposed;
+  w->hits += accepted;
+  if (++w->blocks == 12) {
+    if (10 * w->hits < w->blocks + 2 * w->offered)
+      w->resume = next + 32;
+    w->blocks = w->offered = w->hits = 0;
+  }
+}

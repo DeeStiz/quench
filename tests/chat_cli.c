@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
     } else {
       json_t *et = json_object_get(r, "enable_thinking");
       json_t *pt = json_object_get(r, "preserve_thinking");
-      qc_options o = {.generation_prompt = 1,
+      qc_options o = {.generation_prompt = !json_is_false(json_object_get(r, "add_generation_prompt")),
                       .preserve_thinking = qt_format(t) == QT_FORMAT_NEMOTRON_H
                                                ? json_is_true(pt)
                                                : !json_is_false(pt)};

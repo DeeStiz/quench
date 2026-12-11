@@ -13,7 +13,7 @@ The inference path has moved from the Python runner into C, Objective-C (only to
 
 `src/decode_build.c` records the dispatches for one decode token as a plain `qd_op` array: embedding, the 40 layers including PLE, the final mixer, vocabulary projection and argmax. `qd_submit` plans the barriers with `src/decode_graph.c`, encodes the ops and runs them as one submission. Kernel choice and parameters follow the layer types and the bound tensor sizes. Bits and group size are read from each affine family and checked against the layouts the decode kernels require.
 
-The builder covers one row and fused experts while the position plus one is at most 65,664 (`QD_POSITION_LIMIT`, versus 65,536 in the Python attention cache), with `attention_dense_vector` below 1,024 keys, the masked partition plan from 1,024 and selected index blocks from 2,052 (see [past 1,024 keys](#past-1024-keys)). It refuses positions outside that range. It emits the block-index update on every fourth token when the cache capacity exceeds 2,048. Scratch comes from a size-keyed arena reset at each layer, the same allocation order as `ForwardDevice.scratch_scope`, so buffer aliasing and the barrier plan match the Python runner.
+The builder covers one row and fused experts while the position plus one is at most 131,200 (`QD_POSITION_LIMIT`, versus 65,536 in the Python attention cache), with `attention_dense_vector` below 1,024 keys, the masked partition plan from 1,024 and selected index blocks from 2,052 (see [past 1,024 keys](#past-1024-keys)). It refuses positions outside that range. It emits the block-index update on every fourth token when the cache capacity exceeds 2,048. Scratch comes from a size-keyed arena reset at each layer, the same allocation order as `ForwardDevice.scratch_scope`, so buffer aliasing and the barrier plan match the Python runner.
 
 Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`) and state by role, such as `state.layers.0.conv.1`. Weights come from the C checkpoint binder (below). The Python runner still binds its own state buffers, so it can continue a session the C loop started; a model told to own its state creates them instead (below).
 
@@ -64,7 +64,7 @@ On the 1,015-ID prompt with 16 tokens, the loop decoded through position 1,022 a
 
 Each piece of a draft submission (rollback, fold, each guess) is saved and patched as its own graph segment and replayed into one command buffer, with a barrier between segments, so the number of saved variants stays small. On December 8, 2026, five alternating fresh-process pairs per prompt compared this two-submission loop with the previous one (PR #53), in the batched configuration below (depth 2, 32,768-ID draft vocabulary, 64 tokens, chunk 8). Median rates were 182.2 against 178.5 tok/s for coding (5 of 5 pairs) and 181.7 against 177.4 for reasoning (4 of 5 pairs). All 20 runs emitted the expected IDs with unchanged acceptance, nominal thermal state, no swap-outs and the same 0.683 GiB peak footprint. GPU time stayed at about 5.0 ms per token; commit-to-GPU-start plus GPU-end-to-wake fell from about 0.27 to 0.13 ms per token. The memory-pressure guard rejected three runs, which were repeated. If a guess's logits are nonfinite, the chained guesses after it read an out-of-range embedding row before the loop detects the bad token and ends the session, which is also where Python stops. With the full vocabulary that read lands one row past the embedding table, so the session may end with a Metal dispatch failure instead.
 
-Native head and trunk positions must stay within 65,664. `tests/reference/reference_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
+Native head and trunk positions must stay within 131,200. `tests/reference/reference_generate.py` uses the C loop for `--mtp 1` to `3` when the whole request fits, unless `--full-mtp-history`, a diagnostic flag or `--python-decode` is set; otherwise Python runs every block. The JSON `mtp` stats have the same fields as the Python loop.
 
 The first port (PR #52) kept the Python submission pattern, with every guess and every verified row a separate round trip; with single-row verification it could not beat plain decode. On December 8, 2026, three alternating fresh-process rounds on the Japan prompt (`--chunk 4`, 64 tokens, oMLX prefill schedule, depth 2, full draft vocabulary, 32 of 62 guesses accepted) measured:
 
@@ -140,7 +140,7 @@ All 20 runs emitted the expected IDs, with nominal thermal state and no swap-out
 
 ## Prefill graph
 
-`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk within the 65,664-position limit, 1 to 8 rows as described here, or up to 2,048 rows with `qd_model_max_rows` ([above 8 rows](#the-c-graph-above-8-rows)), optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
+`qd_build_prefill` builds `NativeForward.forward` for a prompt chunk within the 131,200-position limit, 1 to 8 rows as described here, or up to 2,048 rows with `qd_model_max_rows` ([above 8 rows](#the-c-graph-above-8-rows)), optionally ending with the last row's projection and greedy argmax into `vocab.token`. A one-row chunk is the decode graph. For 2 to 8 rows it follows the Python runner outside verification:
 
 - Projections use `affine_short_batch`, or `affine_short_nax` for 6 to 8 rows of the delta qkv, z and out projections, attention and the shared expert. As in Python, the delta a and b projections never take `affine_short_nax`, and the one-column shared-expert gate uses `affine_vector`.
 - Experts are grouped, not fused: `route`, `expert_offsets` and `pack_tokens` sort the rows by expert into 32-row tiles, `affine_vector` in grouped mode runs the routed GLU, and `moe_scatter` combines it with the shared expert. With 8 rows the shared down projection uses `affine_staged_q8` and `sum_partitions`, which read the aligned copy bound as `<name>@aligned` when the file-backed tensor starts on an odd byte.
@@ -241,7 +241,7 @@ From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` use
 - `normalize_rope` with `indexer.q_layernorm` makes four 128-wide index queries per row, `index_scores_reduced_32x128` scores them against the normalized block bank, and `select_blocks` picks up to 512 blocks per row.
 - For 1 to 4 rows on a GPU whose architecture name ends in "s" (Max class, as MLX's `device_info` reports), `attention_mask_blocks` turns the picks into a mask for `attention_masked_partition` and `attention_masked_gate`, with 128 partitions up to 8,192 keys, 256 to 32,768, 512 to 65,536. Otherwise `attention_partial` over 8 splits and the flat `attention_gate` attend over the picks. One row took the 8-split path until the [sparse decode change](baseline.md#sparse-attention-decode).
 
-The bank width, the mask width and their buffers grow every 128 keys, so each step to a new width is a new variant. The Python reference stops at 65,536. The native `QD_POSITION_LIMIT` is 65,664.
+The bank width, the mask width and their buffers grow every 128 keys, so each step to a new width is a new variant. The Python reference stops at 65,536. The native `QD_POSITION_LIMIT` is 131,200.
 
 Prewarm covers the shapes below 2,052 keys only. Past that, a request encodes each new width of each graph kind on first use, once per 128 keys, and a verification whose variant is new waits for its drafts instead of overlapping them.
 
@@ -306,7 +306,7 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 ## Entry point
 
-[`build/quench-generate`](fixed-token-generation.md) opens one engine for a greedy request. The native capacity is prompt length plus requested output length minus one, up to 65,664 positions. The server normally reserves 65,536 positions. It can use 65,664 for a 65,536-ID prompt and 128 output positions.
+[`build/quench-generate`](fixed-token-generation.md) opens one engine for a greedy request. The native capacity is prompt length plus requested output length minus one, up to 131,200 positions. The server normally reserves 65,536 positions. It can use 131,200 for a 131,072-ID prompt and 128 output positions.
 
 For Qwen4, `src/engine.c` reads layer kinds and PLE configuration from `config.json`, binds the backbone and any enabled MTP head, makes aligned shared-down copies, and owns the model state. The PLE description includes the hash constants and three file pieces per table partition. The shard files stay open for row reads. After prewarming, the engine chunks the prompt and runs plain or speculative decoding. [DFlash2](dflash-performance.md) uses an external checkpoint and a rolling draft cache.
 

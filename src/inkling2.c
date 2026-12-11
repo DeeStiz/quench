@@ -7,6 +7,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "dspark.h"
+#include "verify_width.h"
 
 #include <dispatch/dispatch.h>
 #include <jansson.h>
@@ -1925,6 +1926,10 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
   int stopped = 0;
   ink_copier *c = &e->copy;
   int use_dspark = e->dspark != NULL && e->options.batch_verify;
+  // Back off proposals only. Committing target rows keeps resumed drafting
+  // and parked state exact. Explicit depths and sampling are unaffected.
+  int adaptive = use_dspark && !e->options.depth && !e->sampling;
+  qd_dspark_feedback window = {0};
   ds_owed owed = {0};
   uint32_t last_ds_rows = e->ds_max_drafts + 1u;
 
@@ -1960,7 +1965,7 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
 
     if (use_dspark) {
       uint32_t max_drafts =
-          (!copied && remaining > 1)
+          (!copied && remaining > 1 && n >= window.resume)
               ? (remaining - 1 < e->ds_max_drafts ? remaining - 1
                                                   : e->ds_max_drafts)
               : 0u;
@@ -2116,6 +2121,8 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
       return -1;
     }
 
+    if (adaptive && !copied && count && remaining > e->ds_max_drafts)
+      qd_dspark_observe(&window, count, keep, n + keep + 1u);
     uint32_t emitted = keep + 1u;
     for (uint32_t i = 0; i < keep; ++i)
       out[n++] = guesses[i];

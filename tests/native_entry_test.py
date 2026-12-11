@@ -73,11 +73,11 @@ def main():
         long_ids = json.loads(a.long.read_text())
         for flags in LONG:
             compare(a, long_ids, flags)
-    refused = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--tokens", "65664",
+    refused = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--tokens", "131200",
                               "--ids", *map(str, ids)], capture_output=True, text=True)
-    if refused.returncode == 0 or "below position 65664" not in refused.stderr:
-        raise AssertionError(f"a request past position 65,664 was not refused: {refused.stderr}")
-    print("a request past position 65,664 is refused")
+    if refused.returncode == 0 or "below position 131200" not in refused.stderr:
+        raise AssertionError(f"a request past position 131,200 was not refused: {refused.stderr}")
+    print("a request past position 131,200 is refused")
 
 
 if __name__ == "__main__":

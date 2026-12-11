@@ -16,7 +16,7 @@ Apple M5 Max, 48 GiB, isolated GPU windows. These are local measurements. The ch
 | Qwen4 MTP and copies | 230.4 | 245.0 | 284.6 | 387 / 471 | 1.469 |
 | Qwen4 DFlash2 and copies | 271.2 | 300.7 | 288.5 | 450 / 621 | 1.512 |
 
-The counts sum nine trials per mode, including copied proposals. Peak process footprint excludes much of the file-backed model and cannot size a machine. All trials reported thermal code 1 at both ends, with zero new host swapouts. Results are specific to these prompts, output length and precision. For Inkling try `--no-dspark` for this workload. The default remains unchanged pending longer sampled and tool workloads.
+The counts sum nine trials per mode, including copied proposals. Peak process footprint excludes much of the file-backed model and cannot size a machine. All trials reported thermal code 1 at both ends, with zero new host swapouts. Results are specific to these prompts, output length and precision. For Inkling try `--no-dspark` for this workload. The later automatic greedy policy is described in [fixed-token generation](fixed-token-generation.md).
 
 | Checkpoint | Input lengths | Chunk cap | SHA-256 of sorted model hash map |
 | --- | --- | ---: | --- |
@@ -45,4 +45,59 @@ A separate NVFP4 trace over 32 chunks recorded 14.715 s in timestamp intervals. 
 - [Nemotron-H](../tests/nemotron_h_stream_test.py) on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` matched fresh runs at aligned chunk boundaries with BF16 and NVFP4 KV. Coverage includes seed changes, retry, cancellation, live extension, fork, parking and a one-byte budget. The [HTTP test](../tests/nemotron_h_server_test.py) verified default greedy output, streamed reasoning, a tool round trip, seeded replay and exact cached counts.
 - [Inkling](../tests/inkling2_park_test.py) matched uninterrupted output IDs and draft statistics for both conversations alternating through one parking slot with and without DSpark. The selected entry must leave the eviction pool before the outgoing conversation takes its slot.
 - The [switch test](../tests/adapter_switch_test.py) used a 4,096-position NVFP4 server with `--strict-model --cache-tokenizers`, primary `nem` and alternates `ink`, `qw` and `missing` (nonexistent folder). Both six-switch sequences passed, one with `--no-dspark`. Failed tokenizer loads left the primary usable. With DSpark enabled, the first Inkling tokenizer load took 0.542 s. Cached tokenizers measured 0.000 s at millisecond resolution, but return switches took 4.70–5.44 s. Engine replacement remains above the two-second goal.
-- [Qwen3.5 and ACE-Music](ace-music.md#validation-levels) cover seeded streaming, head restrictions, integrated synthetic parity and a real render. Qwen3.5 remains a BF16 token engine without a chat route.
+- [Qwen3.5 and ACE-Music](ace-music.md#validation-levels) cover seeded streaming, head restrictions, integrated synthetic parity and a real render. The [Qwen3.5 chat route](server.md#qwen35-text-chat) was added after this run.
+
+## December 11 follow-up
+
+The following tests used `f1ec1e8` as the baseline on the same 48 GiB M5 Max. The isolated windows ran one engine at a time. Measurements exclude setup unless indicated.
+
+### Decoder work
+
+The real ACE-Music-V1-Flash decoder processed the same saved 300×128 piano latent in six fresh processes, alternating baseline and candidate order across three pairs. The latent NPY SHA-256 was `cb02eacbced5e207dd0305dde92b16357d23c471af10771d49e539171358f9c8`. Use `quench-decode --model "$ACE_MODEL/decoder" --latent song.npy -o output.wav` from the checkout being measured.
+
+| Version | Decode seconds | Median GPU seconds | Device MiB |
+| --- | --- | ---: | ---: |
+| Full chunks | 15.74, 15.73, 16.06 | 15.64 | 3,790.9 |
+| [Bounded convolution input](audio.md#decoder) | 13.98, 13.97, 14.04 | 13.87 | 3,790.9 |
+
+All six float WAVs had SHA-256 `615f7960ac017afc4be90e7b6879802228a6c7358ec2561416dc308765b5841b`. Median decode wall time fell 11.2%. The 12-second clip still took longer than playback. These times exclude LM and DiT work. Host swap usage stayed at 11,277.81 MiB at the boundaries. Thermal data was unavailable for the audio CLI. Two earlier convolution kernel variants showed little improvement and were dropped.
+
+The synthetic suite passed eight decoder cases plus byte-exact partial seeks, including the final stereo sample alone. The integrated run matched 12 plan IDs, 400 music IDs and the full song latent, with 112.0 dB audio SNR and byte-identical WAV replay from codes.
+
+### Qwen3.5 validation
+
+`make qwen35-chat-test` compares text and IDs against the installed ACE LM template and tokenizer. `make qwen35-parity-test` requires GPU isolation. The 107 oracle checks passed. Synthetic MLX affine Q4 g32, Q4 g64 and Q8 g128 matrices matched their expanded BF16 controls on all eight output IDs and all per-step logits. Missing biases were rejected. A synthetic plain checkpoint with the large vocabulary passed HTTP chat, streaming, sampling and tool rejection. No general-purpose trained Qwen3.5 checkpoint was installed for quality evaluation.
+
+### Qwen4 context and prefill
+
+Two fresh NVFP4 DFlash2 runs with copies and 2,048-row chunks consumed the pinned 65,536-ID prompt twice in sequence as one 131,072-ID input. CLI first-ID times were 44.107 and 48.340 s, scratch 1,386,168,320 bytes, peak reported footprint 3.24 GiB excluding much file-backed memory. Both produced the same 32 IDs with no stops. Thermal codes were 0→1 and 1→1. This capacity experiment used a temporary vectorized Q4 kernel. It measures repeatability on a duplicated prompt.
+
+On the original 65,536 IDs, swapping NVFP4 lookup tables for bit arithmetic and vectorizing the Q4 GLU unpack both preserved 32/32 IDs across three fresh pairs each. Median first-ID times were 16.856 vs 16.485 s for the lookup experiment and 20.273 vs 20.263 s for GLU unpack. Neither change shipped. These CLI measurements exclude tool parsing and HTTP.
+
+The final build used the original Metal kernels. [The full-capacity test](../tests/qwen4_long_test.py) sent 131,072 IDs with DFlash2, NVFP4 and no stops. It matched all 129 outputs on exact retry, reusing the full prompt. The final ID needs no subsequent forward, so the request occupied 131,200 positions. Run `$PY tests/qwen4_long_test.py "$MODEL" "$DFLASH" prompt.json` in an isolated GPU window with the original 65,536-ID JSON array. The test duplicates it internally. This establishes capacity and replay for that configuration. Longer-context quality and other adapters at this length remain untested.
+
+One final [tool request](#cold-tool-retrieval) with the original 65,536 IDs returned the correct Cedar call in 28 tokens. Time to first correct tool fragment was 17.892 s cold and 0.174 s warm. The retry reused all IDs. This single pair missed the 12 s cold target.
+
+### Inkling automatic drafting
+
+The earlier table forced depth seven. This run compared automatic verification widths with and without [low-acceptance backoff](fixed-token-generation.md) at 128 output IDs, NVFP4 KV and 1,024-row chunks. All 21 fresh processes agreed on every ID within each task. The plain control ran once per task. Three alternating pairs gave these median decode IDs/s.
+
+| Workload | Plain control | Prior auto | Auto with backoff |
+| --- | ---: | ---: | ---: |
+| Code | 89.3 | 103.1 | 103.4 |
+| Arithmetic | 84.4 | 157.5 | 155.8 |
+| Repeated records | 85.9 | 116.7 | 115.5 |
+
+An early fixed threshold reduced all three rates and was discarded. The final policy accounts for verification width. These workloads kept drafting and show no clear gain over prior automatic selection. The CPU selector test exercises suspension and recovery. The benchmark tool now includes the automatic mode separately from forced DSpark.
+
+### Switching costs
+
+On a 4,096-position NVFP4 server with strict names and tokenizer caching, [the switch test](../tests/adapter_switch_test.py) completed six switches and recovered from two missing-model requests. Times below are seconds on the second visit to each model, including engine replacement. Binding and prewarming are parts of open time. Logging these phases separates setup from prompt processing.
+
+| Destination | Total | Close | Open | Bind | Prewarm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inkling | 4.74 | 0.093 | 4.644 | 4.618 | 0.019 |
+| Qwen4 MTP | 5.36 | 0.064 | 5.297 | 0.201 | 5.083 |
+| Nemotron-H | 4.49 | 0.100 | 4.385 | 0.031 | 4.344 |
+
+The two-second goal remains open. Touching mapped pages in parallel took 37.91 and 40.20 seconds for the first two switches and was stopped. Caching the Metal compiler and pipelines across engines produced no consistent win. Neither experiment is enabled.

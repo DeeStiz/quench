@@ -530,6 +530,31 @@ int ace_decoder_decode_chunk(ace_decoder *d, const float *latent, uint32_t T,
   return 0;
 }
 
+// Map the PCM interval back to the whole latent frames that can affect it.
+// Cropping by whole frames keeps every upsampling phase and FFT hop aligned.
+// The original chunk boundaries remain hard limits for zero padding.
+static void latent_span(const ace_decoder_config *c, uint32_t frames,
+                        uint64_t from, uint64_t end, uint32_t *first,
+                        uint32_t *count) {
+  uint64_t half = c->fft_size / 2;
+  uint64_t lo = from > half ? (from - half) / c->hop_size : 0;
+  uint64_t hi = (end - 1 + half) / c->hop_size; // inclusive
+  // The 7x7 spectral head sees three neighbouring rows on either side.
+  lo = lo > 3 ? lo - 3 : 0;
+  hi += 3;
+  // A transposed 3x3 (stride 1) or 4x4 (stride 2) reads at most one
+  // neighbour of floor(row / stride). The preceding 3x3 adds one more.
+  // This also covers the nearest-neighbour shortcut and the pre-split block.
+  for (int i = STREAMS - 1; i >= -1; --i) {
+    uint32_t stride = i < 0 ? 1 : stream_specs[i].st;
+    lo /= stride;
+    lo = lo > 2 ? lo - 2 : 0;
+    hi = hi / stride + 2;
+  }
+  *first = (uint32_t)lo;
+  *count = (uint32_t)(hi < frames ? hi + 1 : frames) - *first;
+}
+
 int ace_decoder_decode(ace_decoder *d, const float *latent, uint32_t total,
                        uint64_t start_sample, ace_pcm_sink sink, void *context) {
   const ace_decoder_config *c = &d->c;
@@ -558,15 +583,18 @@ int ace_decoder_decode(ace_decoder *d, const float *latent, uint32_t total,
     uint64_t group_end = (uint64_t)(start + frames) * spl - (last ? 0 : margin);
     if (group_end <= position)
       continue;
-    const uint64_t length = (uint64_t)frames * spl;
-    float *left = d->planar, *right = d->planar + length;
-    if (ace_decoder_decode_chunk(d, latent + (size_t)start * c->latent_channels,
-                                 frames, left, right)) {
+    uint64_t from = position - (uint64_t)start * spl;
+    uint64_t end = group_end - (uint64_t)start * spl;
+    uint32_t first, needed;
+    latent_span(c, frames, from, end, &first, &needed);
+    from -= (uint64_t)first * spl;
+    end -= (uint64_t)first * spl;
+    float *left = d->planar, *right = d->planar + (uint64_t)needed * spl;
+    if (ace_decoder_decode_chunk(d, latent + (size_t)(start + first) * c->latent_channels,
+                                 needed, left, right)) {
       status = -1;
       break;
     }
-    uint64_t end = length - (last ? 0 : margin);
-    uint64_t from = position - (uint64_t)start * spl;
     for (uint64_t k = from; k < end; ++k) {
       d->stereo[2 * (k - from)] = left[k];
       d->stereo[2 * (k - from) + 1] = right[k];
@@ -575,7 +603,7 @@ int ace_decoder_decode(ace_decoder *d, const float *latent, uint32_t total,
       status = fail(d->error, sizeof d->error, "PCM sink stopped decoding");
       break;
     }
-    position = (uint64_t)start * spl + end;
+    position = group_end;
   }
   free(starts);
   return status;
