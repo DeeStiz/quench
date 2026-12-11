@@ -214,7 +214,7 @@ int main(int argc, char **argv) {
            "\"target_calls\": %u, \"verification_blocks\": %u, "
            "\"replayed_prefixes\": 0",
            is_inkling
-               ? "copy"
+               ? qd_engine_draft_mode(e)
                : (o.dflash_dir
                       ? "dflash2"
                       : (o.batch_verify ? "experimental_batch" : "single_row")),

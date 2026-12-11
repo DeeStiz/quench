@@ -447,19 +447,24 @@ inline void kv_load_lane8(device const uchar *cache_head, uint slot, uint slane,
   }
 }
 
-template <uint STATIC_GQA, bool IS_Q4, bool HAS_REL, bool HAS_SINK>
+template <uint STATIC_GQA, bool IS_Q4, bool HAS_REL, bool HAS_SINK,
+          uint OUT_MODE = 0u, bool IS_BIDIR = false>
 inline void kv_decode_gqa_d128_impl(device const B *q,
                                     device const uchar *k_cache,
                                     device const uchar *v_cache,
                                     device const B *r,
                                     device const B *rel_proj,
                                     device const B *sinks,
-                                    device float *partial, constant uint *p,
-                                    uint3 g, uint sg, uint lane,
+                                    device float *partial,
+                                    device const B *gate, device B *out,
+                                    constant uint *p, uint3 g, uint sg,
+                                    uint lane,
                                     threadgroup float (&sm_m)[8],
                                     threadgroup float (&sm_l)[8],
                                     threadgroup float (&sm_o)[8][128]) {
-  uint start_pos = p[0], cap = p[1], parts = p[2], n_heads = p[3];
+  uint start_pos = p[0], cap = p[1], parts = p[2];
+  uint n_heads = p[3] & 0xFFFFu;
+  uint blk_rows = p[3] >> 16;
   uint n_kv = p[4], window = p[5], rel_ext = p[6];
   float scale = as_type<float>(p[7]);
 
@@ -471,13 +476,6 @@ inline void kv_decode_gqa_d128_impl(device const B *q,
   uint sub = lane >> 4;
   uint slane = lane & 15u;
   uint worker = sg * 2u + sub;
-
-  uint k_begin = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
-  uint k_end = q_pos + 1u;
-  uint span = k_end - k_begin;
-  uint per = (span + parts - 1u) / parts;
-  uint k_lo = k_begin + part * per;
-  uint k_hi = min(k_end, k_lo + per);
 
   constexpr uint MAX_G = STATIC_GQA ? STATIC_GQA : 8u;
   float4 qa[MAX_G], qb[MAX_G], oa[MAX_G], ob[MAX_G];
@@ -510,47 +508,37 @@ inline void kv_decode_gqa_d128_impl(device const B *q,
   device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
   device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
 
-  uint rel_lo = (HAS_REL && rel_ext > 0u)
-                    ? ((q_pos + 1u > rel_ext) ? (q_pos + 1u - rel_ext) : 0u)
-                    : k_end;
-  uint far_hi = min(k_hi, rel_lo);
+  if (IS_BIDIR) {
+    uint prefix_len = start_pos;
+    uint k_begin =
+        (window > 0u && prefix_len > window) ? (prefix_len - window) : 0u;
+    uint ctx_len = prefix_len - k_begin;
+    uint span = ctx_len + blk_rows;
+    uint per = (span + parts - 1u) / parts;
+    uint idx_lo = part * per;
+    uint idx_hi = min(span, idx_lo + per);
 
-  // Phase 1: Far keys (dist >= rel_ext) -- branchless, 8 keys/iter per TG.
-  for (uint kp = k_lo + worker; kp < far_hi; kp += 8u) {
-    uint slot = window ? (kp % cap) : kp;
-    float4 ka, kb, va, vb;
-    kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
-    kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
-    for (uint j = 0; j < gqa; ++j) {
-      float4 qaj = qa[j], qbj = qb[j];
-      float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
-      dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
-      float sc = kv_sub16_sum(dot);
-      float m_new = max(m[j], sc);
-      float alpha = fast::exp2(m[j] - m_new);
-      float beta = fast::exp2(sc - m_new);
-      oa[j] = fma(float4(beta), va, oa[j] * alpha);
-      ob[j] = fma(float4(beta), vb, ob[j] * alpha);
-      l[j] = fma(l[j], alpha, beta);
-      m[j] = m_new;
-    }
-  }
-
-  // Phase 2: Near keys (dist < rel_ext) -- fuse dot + rel_proj into 1 sub16_sum.
-  if (HAS_REL) {
-    uint near_lo = max(k_lo, rel_lo);
-    for (uint kp = near_lo + worker; kp < k_hi; kp += 8u) {
-      uint slot = window ? (kp % cap) : kp;
+    for (uint idx = idx_lo + worker; idx < idx_hi; idx += 8u) {
       float4 ka, kb, va, vb;
-      kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
-      kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
-      uint dist = q_pos - kp;
-      float rproj = float(rel_proj[ulong(slane) * rel_ext + dist]);
+      if (idx < ctx_len) {
+        uint kp = k_begin + idx;
+        uint slot = window ? (kp % cap) : kp;
+        kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+        kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+      } else {
+        uint br = idx - ctx_len;
+        ulong boff = (ulong(br) * n_kv + kv_h) * 128u + slane * 8u;
+        device const B4 *kbp = (device const B4 *)(r + boff);
+        device const B4 *vbp = (device const B4 *)(rel_proj + boff);
+        ka = float4(kbp[0]);
+        kb = float4(kbp[1]);
+        va = float4(vbp[0]);
+        vb = float4(vbp[1]);
+      }
       for (uint j = 0; j < gqa; ++j) {
         float4 qaj = qa[j], qbj = qb[j];
         float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
         dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
-        dot = fma(rv[j], rproj, dot);
         float sc = kv_sub16_sum(dot);
         float m_new = max(m[j], sc);
         float alpha = fast::exp2(m[j] - m_new);
@@ -559,6 +547,67 @@ inline void kv_decode_gqa_d128_impl(device const B *q,
         ob[j] = fma(float4(beta), vb, ob[j] * alpha);
         l[j] = fma(l[j], alpha, beta);
         m[j] = m_new;
+      }
+    }
+  } else {
+    uint k_begin =
+        (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    uint k_end = q_pos + 1u;
+    uint span = k_end - k_begin;
+    uint per = (span + parts - 1u) / parts;
+    uint k_lo = k_begin + part * per;
+    uint k_hi = min(k_end, k_lo + per);
+
+    uint rel_lo = (HAS_REL && rel_ext > 0u)
+                      ? ((q_pos + 1u > rel_ext) ? (q_pos + 1u - rel_ext) : 0u)
+                      : k_end;
+    uint far_hi = min(k_hi, rel_lo);
+
+    // Phase 1: Far keys (dist >= rel_ext) -- branchless, 8 keys/iter per TG.
+    for (uint kp = k_lo + worker; kp < far_hi; kp += 8u) {
+      uint slot = window ? (kp % cap) : kp;
+      float4 ka, kb, va, vb;
+      kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+      kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+      for (uint j = 0; j < gqa; ++j) {
+        float4 qaj = qa[j], qbj = qb[j];
+        float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+        dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+        float sc = kv_sub16_sum(dot);
+        float m_new = max(m[j], sc);
+        float alpha = fast::exp2(m[j] - m_new);
+        float beta = fast::exp2(sc - m_new);
+        oa[j] = fma(float4(beta), va, oa[j] * alpha);
+        ob[j] = fma(float4(beta), vb, ob[j] * alpha);
+        l[j] = fma(l[j], alpha, beta);
+        m[j] = m_new;
+      }
+    }
+
+    // Phase 2: Near keys (dist < rel_ext) -- fuse dot + rel_proj into 1 sub16_sum.
+    if (HAS_REL) {
+      uint near_lo = max(k_lo, rel_lo);
+      for (uint kp = near_lo + worker; kp < k_hi; kp += 8u) {
+        uint slot = window ? (kp % cap) : kp;
+        float4 ka, kb, va, vb;
+        kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+        kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+        uint dist = q_pos - kp;
+        float rproj = float(rel_proj[ulong(slane) * rel_ext + dist]);
+        for (uint j = 0; j < gqa; ++j) {
+          float4 qaj = qa[j], qbj = qb[j];
+          float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+          dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+          dot = fma(rv[j], rproj, dot);
+          float sc = kv_sub16_sum(dot);
+          float m_new = max(m[j], sc);
+          float alpha = fast::exp2(m[j] - m_new);
+          float beta = fast::exp2(sc - m_new);
+          oa[j] = fma(float4(beta), va, oa[j] * alpha);
+          ob[j] = fma(float4(beta), vb, ob[j] * alpha);
+          l[j] = fma(l[j], alpha, beta);
+          m[j] = m_new;
+        }
       }
     }
   }
@@ -596,15 +645,34 @@ inline void kv_decode_gqa_d128_impl(device const B *q,
         o3 = fma(w, sm_o[s][lane * 4u + 3u], o3);
       }
       uint h = h0 + j;
-      device float *dst = partial + (ulong(row * n_heads + h) * parts + part) * 130u;
-      if (!lane) {
-        dst[0] = gm;
-        dst[1] = gl;
+      if (OUT_MODE == 2u) {
+        ulong oidx = (ulong(row) * n_heads + h) * 128u + lane * 4u;
+        B4 gv = *(device const B4 *)(gate + oidx);
+        B4 ov;
+        ov[0] = B((gl > 0.0f ? (o0 / gl) : 0.0f) * kv_sigmoid(float(gv[0])));
+        ov[1] = B((gl > 0.0f ? (o1 / gl) : 0.0f) * kv_sigmoid(float(gv[1])));
+        ov[2] = B((gl > 0.0f ? (o2 / gl) : 0.0f) * kv_sigmoid(float(gv[2])));
+        ov[3] = B((gl > 0.0f ? (o3 / gl) : 0.0f) * kv_sigmoid(float(gv[3])));
+        *(device B4 *)(out + oidx) = ov;
+      } else if (OUT_MODE == 1u) {
+        ulong oidx = (ulong(row) * n_heads + h) * 128u + lane * 4u;
+        B4 ov;
+        ov[0] = B(gl > 0.0f ? (o0 / gl) : 0.0f);
+        ov[1] = B(gl > 0.0f ? (o1 / gl) : 0.0f);
+        ov[2] = B(gl > 0.0f ? (o2 / gl) : 0.0f);
+        ov[3] = B(gl > 0.0f ? (o3 / gl) : 0.0f);
+        *(device B4 *)(out + oidx) = ov;
+      } else {
+        device float *dst = partial + (ulong(row * n_heads + h) * parts + part) * 130u;
+        if (!lane) {
+          dst[0] = gm;
+          dst[1] = gl;
+        }
+        dst[2u + lane * 4u + 0u] = o0;
+        dst[2u + lane * 4u + 1u] = o1;
+        dst[2u + lane * 4u + 2u] = o2;
+        dst[2u + lane * 4u + 3u] = o3;
       }
-      dst[2u + lane * 4u + 0u] = o0;
-      dst[2u + lane * 4u + 1u] = o1;
-      dst[2u + lane * 4u + 2u] = o2;
-      dst[2u + lane * 4u + 3u] = o3;
     }
     if (j + 1u < gqa)
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -621,9 +689,55 @@ inline void kv_decode_gqa_d128_impl(device const B *q,
                    uint lane [[thread_index_in_simdgroup]]) {                  \
     threadgroup float sm_m[8], sm_l[8];                                        \
     threadgroup float sm_o[8][128];                                            \
-    kv_decode_gqa_d128_impl<STATIC_GQA, IS_Q4, HAS_REL, HAS_SINK>(             \
-        q, k_cache, v_cache, r, rel_proj, sinks, partial, p, g, sg, lane,      \
-        sm_m, sm_l, sm_o);                                                     \
+    kv_decode_gqa_d128_impl<STATIC_GQA, IS_Q4, HAS_REL, HAS_SINK, 0u, false>(  \
+        q, k_cache, v_cache, r, rel_proj, sinks, partial, nullptr, nullptr, p, \
+        g, sg, lane, sm_m, sm_l, sm_o);                                        \
+  }
+
+#define KV_DECODE_GQA_GATE(NAME, STATIC_GQA, IS_Q4, HAS_REL, HAS_SINK)         \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *r,             \
+                   device const B *rel_proj, device const B *sinks,            \
+                   device const B *gate, device B *out,                        \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_gqa_d128_impl<STATIC_GQA, IS_Q4, HAS_REL, HAS_SINK, 2u, false>(  \
+        q, k_cache, v_cache, r, rel_proj, sinks, nullptr, gate, out, p, g, sg, \
+        lane, sm_m, sm_l, sm_o);                                               \
+  }
+
+#define KV_DECODE_GQA_BIDIR(NAME, STATIC_GQA, IS_Q4)                           \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *k_blk,         \
+                   device const B *v_blk, device const B *dummy,               \
+                   device float *partial, constant uint *p [[buffer(15)]],     \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_gqa_d128_impl<STATIC_GQA, IS_Q4, false, false, 0u, true>(        \
+        q, k_cache, v_cache, k_blk, v_blk, dummy, partial, nullptr, nullptr,   \
+        p, g, sg, lane, sm_m, sm_l, sm_o);                                     \
+  }
+
+#define KV_DECODE_GQA_BIDIR_DIRECT(NAME, STATIC_GQA, IS_Q4)                    \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *k_blk,         \
+                   device const B *v_blk, device B *out,                       \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_gqa_d128_impl<STATIC_GQA, IS_Q4, false, false, 1u, true>(        \
+        q, k_cache, v_cache, k_blk, v_blk, nullptr, nullptr, nullptr, out, p,  \
+        g, sg, lane, sm_m, sm_l, sm_o);                                        \
   }
 
 KV_DECODE_GQA(kv_decode_gqa_d128_bf16, 0, false, false, false)
@@ -632,7 +746,18 @@ KV_DECODE_GQA(kv_decode_gqa4_d128_bf16, 4, false, false, false)
 KV_DECODE_GQA(kv_decode_gqa4_d128_q4, 4, true, false, false)
 KV_DECODE_GQA(kv_decode_gqa3_d128_rel_sink_bf16, 3, false, true, true)
 KV_DECODE_GQA(kv_decode_gqa3_d128_rel_sink_q4, 3, true, true, true)
+KV_DECODE_GQA_GATE(kv_decode_gqa3_d128_rel_sink_gate_bf16, 3, false, true, true)
+KV_DECODE_GQA_GATE(kv_decode_gqa3_d128_rel_sink_gate_q4, 3, true, true, true)
+KV_DECODE_GQA_BIDIR(kv_decode_gqa_d128_bidir_bf16, 0, false)
+KV_DECODE_GQA_BIDIR(kv_decode_gqa_d128_bidir_q4, 0, true)
+KV_DECODE_GQA_BIDIR(kv_decode_gqa3_d128_bidir_bf16, 3, false)
+KV_DECODE_GQA_BIDIR(kv_decode_gqa3_d128_bidir_q4, 3, true)
+KV_DECODE_GQA_BIDIR_DIRECT(kv_decode_gqa3_d128_bidir_direct_bf16, 3, false)
+KV_DECODE_GQA_BIDIR_DIRECT(kv_decode_gqa3_d128_bidir_direct_q4, 3, true)
 #undef KV_DECODE_GQA
+#undef KV_DECODE_GQA_GATE
+#undef KV_DECODE_GQA_BIDIR
+#undef KV_DECODE_GQA_BIDIR_DIRECT
 
 // Split-K partition reduction (optionally fused with sigmoid output gate).
 // Buffers: 0: partial, 1: gate (unused if !HAS_GATE), 2: out [rows, n_heads, 128].
@@ -682,3 +807,374 @@ kernel void kv_decode_reduce_gate_d128(device const float *partial,
                                        uint tid [[thread_index_in_threadgroup]]) {
   kv_decode_reduce_d128_impl<true>(partial, gate, out, p, g, tid);
 }
+
+// ---- 4. Multi-Row Shared-KV Split-K Decode / Block-Diffusion Attention -----
+// Processes up to TILE_R = 4 query rows per threadgroup for 1 Q head (tiling
+// rows > 4 across grid.y = (rows + 3) / 4), loading each K/V token ONCE from
+// DRAM and reusing it across the tile. Compile-time unrolling over TILE_R = 4
+// guarantees 100% scalar register allocation for oa/ob/m/l (zero stack spills
+// even at 45K+ context) while cutting speculative-verify & block-8 draft KV
+// bandwidth up to 4x (with L2 sharing across GQA heads and row tiles).
+//
+// Two modes share the same 7-buffer signature and identical partial output
+// layout to kv_decode_gqa (directly consumed by kv_decode_reduce[_gate]_d128):
+//   IS_BIDIR = false (causal verify):
+//     bufs: 0:q, 1:k_cache, 2:v_cache, 3:r, 4:rel_proj, 5:sinks, 6:partial
+//     p: start_pos, cap, parts, n_heads|(rows<<16), n_kv, window, rel_ext, scale_bits
+//   IS_BIDIR = true (bidirectional block-diffusion over context KV + block KV):
+//     bufs: 0:q, 1:k_cache, 2:v_cache, 3:k_blk, 4:v_blk, 5:dummy, 6:partial
+//     p: prefix_len, cap, parts, n_heads|(rows<<16), n_kv, window, 0, scale_bits
+// Grid: (n_heads, (rows + 3) / 4, parts), width 128.
+// OUT_MODE: 0=split-K partial, 1=direct BF16 out (parts==1), 2=direct gated BF16 out (parts==1)
+template <bool IS_Q4, bool IS_BIDIR, bool HAS_REL, bool HAS_SINK,
+          uint OUT_MODE = 0u>
+inline void kv_decode_multirow_d128_impl(
+    device const B *q, device const uchar *k_cache, device const uchar *v_cache,
+    device const B *aux3, device const B *aux4, device const B *sinks,
+    device float *partial, device const B *gate, device B *out,
+    constant uint *p, uint3 g, uint tid, uint sg, uint lane,
+    threadgroup float4 (&tg_qa)[4][16], threadgroup float4 (&tg_qb)[4][16],
+    threadgroup float (&tg_rv)[4][16], threadgroup float (&sm_m)[8],
+    threadgroup float (&sm_l)[8], threadgroup float (&sm_o)[8][128]) {
+  constexpr uint TILE_R = 4u;
+  uint start_pos = p[0], cap = p[1], parts = p[2];
+  uint n_heads = p[3] & 0xFFFFu;
+  uint rows = p[3] >> 16;
+  uint n_kv = p[4], window = p[5], rel_ext = p[6];
+  float scale = as_type<float>(p[7]);
+
+  uint head = g.x, row0 = g.y * TILE_R, part = g.z;
+  uint r_cnt = min(TILE_R, rows > row0 ? rows - row0 : 0u);
+  if (r_cnt == 0u)
+    return;
+
+  uint kv_h = head / (n_heads / n_kv);
+  uint sub = lane >> 4;
+  uint slane = lane & 15u;
+  uint worker = sg * 2u + sub;
+
+  float sc2 = scale * KV_LOG2E;
+  if (worker < r_cnt) {
+    uint gr = row0 + worker;
+    device const B4 *qp =
+        (device const B4 *)(q + (ulong(gr) * n_heads + head) * 128u +
+                            slane * 8u);
+    tg_qa[worker][slane] = float4(qp[0]) * sc2;
+    tg_qb[worker][slane] = float4(qp[1]) * sc2;
+    if (HAS_REL) {
+      device const B *rp = aux3 + (ulong(gr) * n_heads + head) * 16u;
+      tg_rv[worker][slane] = float(rp[slane]) * KV_LOG2E;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float4 oa[TILE_R], ob[TILE_R];
+  float m[TILE_R], l[TILE_R];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < TILE_R; ++r) {
+    oa[r] = float4(0.0f);
+    ob[r] = float4(0.0f);
+    if (HAS_SINK && part == 0u && worker == 0u && r < r_cnt) {
+      m[r] = float(sinks[ulong(row0 + r) * n_heads + head]) * KV_LOG2E;
+      l[r] = 1.0f;
+    } else {
+      m[r] = -1e30f;
+      l[r] = 0.0f;
+    }
+  }
+
+  ulong row_stride_b = IS_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul;
+  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+
+  if (IS_BIDIR) {
+    uint prefix_len = start_pos;
+    uint k_begin =
+        (window > 0u && prefix_len > window) ? (prefix_len - window) : 0u;
+    uint ctx_len = prefix_len - k_begin;
+    uint span = ctx_len + rows;
+    uint per = (span + parts - 1u) / parts;
+    uint idx_lo = part * per;
+    uint idx_hi = min(span, idx_lo + per);
+
+    for (uint idx = idx_lo + worker; idx < idx_hi; idx += 8u) {
+      float4 ka, kb, va, vb;
+      if (idx < ctx_len) {
+        uint kp = k_begin + idx;
+        uint slot = window ? (kp % cap) : kp;
+        kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+        kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+      } else {
+        uint br = idx - ctx_len;
+        ulong boff = (ulong(br) * n_kv + kv_h) * 128u + slane * 8u;
+        device const B4 *kbp = (device const B4 *)(aux3 + boff);
+        device const B4 *vbp = (device const B4 *)(aux4 + boff);
+        ka = float4(kbp[0]);
+        kb = float4(kbp[1]);
+        va = float4(vbp[0]);
+        vb = float4(vbp[1]);
+      }
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < TILE_R; ++r) {
+        if (r < r_cnt) {
+          float4 qaj = tg_qa[r][slane], qbj = tg_qb[r][slane];
+          float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+          dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+          float sc = kv_sub16_sum(dot);
+          float m_new = max(m[r], sc);
+          float alpha = fast::exp2(m[r] - m_new);
+          float beta = fast::exp2(sc - m_new);
+          oa[r] = fma(float4(beta), va, oa[r] * alpha);
+          ob[r] = fma(float4(beta), vb, ob[r] * alpha);
+          l[r] = fma(l[r], alpha, beta);
+          m[r] = m_new;
+        }
+      }
+    }
+  } else {
+    uint q_min = start_pos + row0;
+    uint q_max = start_pos + row0 + r_cnt - 1u;
+    uint k_begin =
+        (window > 0u && q_min + 1u > window) ? (q_min + 1u - window) : 0u;
+    uint k_end = q_max + 1u;
+    uint span = k_end - k_begin;
+    uint per = (span + parts - 1u) / parts;
+    uint k_lo = k_begin + part * per;
+    uint k_hi = min(k_end, k_lo + per);
+
+    // Interior keys [fast_lo, fast_hi): inside window and causal for ALL rows
+    // in this tile, and strictly outside rel_ext for ALL rows (worst = q_min).
+    uint fast_lo =
+        (window > 0u && q_max + 1u > window) ? (q_max + 1u - window) : 0u;
+    uint rel_lo = (HAS_REL && rel_ext > 0u)
+                      ? ((q_min + 1u > rel_ext) ? (q_min + 1u - rel_ext) : 0u)
+                      : (q_min + 1u);
+    uint fast_hi = min(q_min + 1u, rel_lo);
+    if (fast_lo < k_lo)
+      fast_lo = k_lo;
+    if (fast_hi > k_hi)
+      fast_hi = k_hi;
+
+    // Leading boundary (only when window > 0 and k_lo < fast_lo).
+    uint lead_hi = min(k_hi, fast_lo);
+    for (uint kp = k_lo + worker; kp < lead_hi; kp += 8u) {
+      uint slot = window ? (kp % cap) : kp;
+      float4 ka, kb, va, vb;
+      kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+      kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < TILE_R; ++r) {
+        uint qp = q_min + r;
+        if (r < r_cnt && kp <= qp && (window == 0u || (qp - kp) < window)) {
+          float4 qaj = tg_qa[r][slane], qbj = tg_qb[r][slane];
+          float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+          dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+          if (HAS_REL && (qp - kp) < rel_ext)
+            dot = fma(tg_rv[r][slane], float(aux4[ulong(slane) * rel_ext + (qp - kp)]), dot);
+          float sc = kv_sub16_sum(dot);
+          float m_new = max(m[r], sc);
+          float alpha = fast::exp2(m[r] - m_new);
+          float beta = fast::exp2(sc - m_new);
+          oa[r] = fma(float4(beta), va, oa[r] * alpha);
+          ob[r] = fma(float4(beta), vb, ob[r] * alpha);
+          l[r] = fma(l[r], alpha, beta);
+          m[r] = m_new;
+        }
+      }
+    }
+
+    // Fast branchless interior: all rows valid, no rel_proj needed.
+    if (fast_lo < fast_hi) {
+      for (uint kp = fast_lo + worker; kp < fast_hi; kp += 8u) {
+        uint slot = window ? (kp % cap) : kp;
+        float4 ka, kb, va, vb;
+        kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+        kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < TILE_R; ++r) {
+          if (r < r_cnt) {
+            float4 qaj = tg_qa[r][slane], qbj = tg_qb[r][slane];
+            float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+            dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+            float sc = kv_sub16_sum(dot);
+            float m_new = max(m[r], sc);
+            float alpha = fast::exp2(m[r] - m_new);
+            float beta = fast::exp2(sc - m_new);
+            oa[r] = fma(float4(beta), va, oa[r] * alpha);
+            ob[r] = fma(float4(beta), vb, ob[r] * alpha);
+            l[r] = fma(l[r], alpha, beta);
+            m[r] = m_new;
+          }
+        }
+      }
+    }
+
+    // Trailing near/causal keys [tail_lo, k_hi).
+    uint tail_lo = max(k_lo, max(lead_hi, fast_hi));
+    for (uint kp = tail_lo + worker; kp < k_hi; kp += 8u) {
+      uint slot = window ? (kp % cap) : kp;
+      float4 ka, kb, va, vb;
+      kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+      kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < TILE_R; ++r) {
+        uint qp = q_min + r;
+        if (r < r_cnt && kp <= qp && (window == 0u || (qp - kp) < window)) {
+          float4 qaj = tg_qa[r][slane], qbj = tg_qb[r][slane];
+          float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+          dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+          if (HAS_REL && (qp - kp) < rel_ext)
+            dot = fma(tg_rv[r][slane], float(aux4[ulong(slane) * rel_ext + (qp - kp)]), dot);
+          float sc = kv_sub16_sum(dot);
+          float m_new = max(m[r], sc);
+          float alpha = fast::exp2(m[r] - m_new);
+          float beta = fast::exp2(sc - m_new);
+          oa[r] = fma(float4(beta), va, oa[r] * alpha);
+          ob[r] = fma(float4(beta), vb, ob[r] * alpha);
+          l[r] = fma(l[r], alpha, beta);
+          m[r] = m_new;
+        }
+      }
+    }
+  }
+
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < TILE_R; ++r) {
+    if (r >= r_cnt)
+      break;
+    uint gr = row0 + r;
+    if (!slane) {
+      sm_m[worker] = m[r];
+      sm_l[worker] = l[r];
+    }
+    sm_o[worker][slane * 8u + 0u] = oa[r].x;
+    sm_o[worker][slane * 8u + 1u] = oa[r].y;
+    sm_o[worker][slane * 8u + 2u] = oa[r].z;
+    sm_o[worker][slane * 8u + 3u] = oa[r].w;
+    sm_o[worker][slane * 8u + 4u] = ob[r].x;
+    sm_o[worker][slane * 8u + 5u] = ob[r].y;
+    sm_o[worker][slane * 8u + 6u] = ob[r].z;
+    sm_o[worker][slane * 8u + 7u] = ob[r].w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+      float gm = -INFINITY;
+      for (uint s = 0u; s < 8u; ++s)
+        if (sm_l[s] > 0.0f)
+          gm = max(gm, sm_m[s]);
+      float gl = 0.0f;
+      float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+      for (uint s = 0u; s < 8u; ++s) {
+        if (sm_l[s] == 0.0f)
+          continue;
+        float w = fast::exp2(sm_m[s] - gm);
+        gl = fma(w, sm_l[s], gl);
+        o0 = fma(w, sm_o[s][lane * 4u + 0u], o0);
+        o1 = fma(w, sm_o[s][lane * 4u + 1u], o1);
+        o2 = fma(w, sm_o[s][lane * 4u + 2u], o2);
+        o3 = fma(w, sm_o[s][lane * 4u + 3u], o3);
+      }
+      if (OUT_MODE == 2u) {
+        ulong oidx = (ulong(gr) * n_heads + head) * 128u + lane * 4u;
+        B4 gv = *(device const B4 *)(gate + oidx);
+        B4 ov;
+        ov[0] = B((gl > 0.0f ? (o0 / gl) : 0.0f) * kv_sigmoid(float(gv[0])));
+        ov[1] = B((gl > 0.0f ? (o1 / gl) : 0.0f) * kv_sigmoid(float(gv[1])));
+        ov[2] = B((gl > 0.0f ? (o2 / gl) : 0.0f) * kv_sigmoid(float(gv[2])));
+        ov[3] = B((gl > 0.0f ? (o3 / gl) : 0.0f) * kv_sigmoid(float(gv[3])));
+        *(device B4 *)(out + oidx) = ov;
+      } else if (OUT_MODE == 1u) {
+        ulong oidx = (ulong(gr) * n_heads + head) * 128u + lane * 4u;
+        B4 ov;
+        ov[0] = B(gl > 0.0f ? (o0 / gl) : 0.0f);
+        ov[1] = B(gl > 0.0f ? (o1 / gl) : 0.0f);
+        ov[2] = B(gl > 0.0f ? (o2 / gl) : 0.0f);
+        ov[3] = B(gl > 0.0f ? (o3 / gl) : 0.0f);
+        *(device B4 *)(out + oidx) = ov;
+      } else {
+        device float *dst =
+            partial + (ulong(gr * n_heads + head) * parts + part) * 130u;
+        if (!lane) {
+          dst[0] = gm;
+          dst[1] = gl;
+        }
+        dst[2u + lane * 4u + 0u] = o0;
+        dst[2u + lane * 4u + 1u] = o1;
+        dst[2u + lane * 4u + 2u] = o2;
+        dst[2u + lane * 4u + 3u] = o3;
+      }
+    }
+    if (r + 1u < r_cnt)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  (void)tid;
+}
+
+#define KV_DECODE_MULTIROW(NAME, IS_Q4, IS_BIDIR, HAS_REL, HAS_SINK)           \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *aux3,          \
+                   device const B *aux4, device const B *sinks,                \
+                   device float *partial, constant uint *p [[buffer(15)]],     \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint tid [[thread_index_in_threadgroup]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float4 tg_qa[4][16], tg_qb[4][16];                             \
+    threadgroup float tg_rv[4][16];                                            \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_multirow_d128_impl<IS_Q4, IS_BIDIR, HAS_REL, HAS_SINK, 0u>(      \
+        q, k_cache, v_cache, aux3, aux4, sinks, partial, nullptr, nullptr, p,  \
+        g, tid, sg, lane, tg_qa, tg_qb, tg_rv, sm_m, sm_l, sm_o);              \
+  }
+
+#define KV_DECODE_MULTIROW_GATE(NAME, IS_Q4, HAS_REL, HAS_SINK)                \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *aux3,          \
+                   device const B *aux4, device const B *sinks,                \
+                   device const B *gate, device B *out,                        \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint tid [[thread_index_in_threadgroup]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float4 tg_qa[4][16], tg_qb[4][16];                             \
+    threadgroup float tg_rv[4][16];                                            \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_multirow_d128_impl<IS_Q4, false, HAS_REL, HAS_SINK, 2u>(         \
+        q, k_cache, v_cache, aux3, aux4, sinks, nullptr, gate, out, p, g, tid, \
+        sg, lane, tg_qa, tg_qb, tg_rv, sm_m, sm_l, sm_o);                      \
+  }
+
+#define KV_DECODE_MULTIROW_BIDIR_DIRECT(NAME, IS_Q4)                           \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *k_blk,         \
+                   device const B *v_blk, device B *out,                       \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint tid [[thread_index_in_threadgroup]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float4 tg_qa[4][16], tg_qb[4][16];                             \
+    threadgroup float tg_rv[4][16];                                            \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_multirow_d128_impl<IS_Q4, true, false, false, 1u>(               \
+        q, k_cache, v_cache, k_blk, v_blk, nullptr, nullptr, nullptr, out, p,  \
+        g, tid, sg, lane, tg_qa, tg_qb, tg_rv, sm_m, sm_l, sm_o);              \
+  }
+
+KV_DECODE_MULTIROW(kv_decode_multirow_d128_bf16, false, false, false, false)
+KV_DECODE_MULTIROW(kv_decode_multirow_d128_q4, true, false, false, false)
+KV_DECODE_MULTIROW(kv_decode_multirow_d128_rel_sink_bf16, false, false, true, true)
+KV_DECODE_MULTIROW(kv_decode_multirow_d128_rel_sink_q4, true, false, true, true)
+KV_DECODE_MULTIROW(kv_decode_multirow_d128_bidir_bf16, false, true, false, false)
+KV_DECODE_MULTIROW(kv_decode_multirow_d128_bidir_q4, true, true, false, false)
+KV_DECODE_MULTIROW_GATE(kv_decode_multirow_d128_rel_sink_gate_bf16, false, true, true)
+KV_DECODE_MULTIROW_GATE(kv_decode_multirow_d128_rel_sink_gate_q4, true, true, true)
+KV_DECODE_MULTIROW_BIDIR_DIRECT(kv_decode_multirow_d128_bidir_direct_bf16, false)
+KV_DECODE_MULTIROW_BIDIR_DIRECT(kv_decode_multirow_d128_bidir_direct_q4, true)
+#undef KV_DECODE_MULTIROW
+#undef KV_DECODE_MULTIROW_GATE
+#undef KV_DECODE_MULTIROW_BIDIR_DIRECT

@@ -84,12 +84,12 @@ build/router.air: src/router.metal | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air build/kv_attention.air build/inkling2.air
+STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air build/kv_attention.air build/quant_decode.air build/dspark.air build/inkling2.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c
-ENGINE_HEADERS := src/checkpoint.h src/decode_graph.h src/dflash.h src/engine.h src/adapter.h src/inkling2.h
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/dspark.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c
+ENGINE_HEADERS := src/checkpoint.h src/decode_graph.h src/dflash.h src/dspark.h src/engine.h src/adapter.h src/inkling2.h
 
 build/stage_device.dylib: $(ENGINE_SOURCES) $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) $(JSON_LIBS) -o $@
@@ -113,9 +113,9 @@ $(STAGE_AIR): build/%.air: src/%.metal | build
 	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 $(STAGE_MATH) -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache -c $< -o $@
 
 build/stages.air build/delta.air build/sparse.air build/staged.air build/ple.air build/dense_attention.air: src/bf16_gate.h
-build/sparse.air build/dense_attention.air build/kv_attention.air build/inkling2.air: src/nvfp4.h
+build/sparse.air build/dense_attention.air build/kv_attention.air build/quant_decode.air build/dspark.air build/inkling2.air: src/nvfp4.h
 build/weight_touch.air: src/weight_touch.h
-build/stages.air build/vocabulary.air build/ple.air build/inkling2.air: src/file_affine.h
+build/stages.air build/vocabulary.air build/ple.air build/quant_decode.air build/dspark.air build/inkling2.air: src/file_affine.h
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^

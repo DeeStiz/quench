@@ -6,6 +6,7 @@
 
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "dspark.h"
 
 #include <dispatch/dispatch.h>
 #include <jansson.h>
@@ -34,6 +35,12 @@ int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
 int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
                           uint32_t value);
 int stage_replay_saved(uint32_t index);
+int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
+                      const uint8_t *barrier);
+void stage_discard_slot(uint32_t slot);
+int stage_commit_slot(uint32_t slot);
+double stage_wait_slot(uint32_t slot);
+int stage_slots_busy(void);
 int stage_compile_pipelines(const char *const *kernels, uint32_t count);
 double stage_warm_residency(void);
 int stage_profiling(void);
@@ -42,7 +49,7 @@ enum {
   INK_MAX_LAYERS = 32,
   INK_MAX_VISITS = 64,
   INK_MAX_OPS = 4096,
-  INK_VARIANTS = 128,
+  INK_VARIANTS = 256,
   INK_RING_PAD = 8, // extra slots in sliding ring buffer so R<=8 rollback never overwrites live window
   INK_COPY_TABLE = 1 << 18,
   INK_COPY_LIMIT = 7,
@@ -118,6 +125,7 @@ typedef struct {
   uint32_t *ids, len, first;
   uint8_t *conv_data;    // all 48 visits' 4 conv states (3.66 MiB)
   uint8_t *sliding_data; // all sliding visits' KV ring buffers (up to ~161 MiB)
+  uint8_t *dspark_local; // optional DSpark local ring KV + last_taps (~8.4 MiB)
   uint16_t *logits;      // last row logits (unpadded_vocab * 2 B)
   int has_logits, valid;
   uint64_t tick;
@@ -127,7 +135,9 @@ typedef struct {
   uint32_t *ids, len;
   uint8_t *conv_data;
   uint8_t *sliding_data;
-  uint8_t *global_data; // 8 global visits' K+V for [0..len)
+  uint8_t *global_data;   // 8 global visits' K+V for [0..len)
+  uint8_t *dspark_local;  // optional DSpark local ring KV + last_taps
+  uint8_t *dspark_global; // optional DSpark global KV for [0..len)
   uint64_t bytes, tick;
   int valid;
 } ink_parked;
@@ -178,9 +188,17 @@ typedef struct {
   qd_op *ops;
   uint8_t plan[INK_MAX_OPS];
   ink_variant variants[INK_VARIANTS];
-  uint32_t variant_limit, evictions;
+  ink_variant *in_flight; // variant currently executing in slot 0 (never evict/patch)
+  uint32_t variant_limit, evictions, overlapped;
   uint64_t tick;
   double gpu_seconds;
+
+  // Optional reusable DSpark block-8 speculative drafter:
+  qd_dspark *dspark;
+  qd_dspark_lm dspark_lm;
+  uint32_t ds_max_drafts;
+  uint32_t ds_anchor_embed; // [H] BF16 anchor token embedding for DSpark
+  uint64_t ds_local_bytes;
 
   // Copy drafts & sampling:
   ink_copier copy;
@@ -432,13 +450,21 @@ static uint32_t emit_q4(builder *b, uint32_t x, const q4_proj *pr,
     return 0;
   }
   if (rows <= 8) {
-    static const char *const ksmall[9] = {
-        [1] = "ink_affine_q4_r1", [2] = "ink_affine_q4_r2",
-        [3] = "ink_affine_q4_r3", [4] = "ink_affine_q4_r4",
-        [5] = "ink_affine_q4_r5", [6] = "ink_affine_q4_r6",
-        [7] = "ink_affine_q4_r7", [8] = "ink_affine_q4_r8"};
-    EMIT(b, ksmall[rows], B(x, pr->w, pr->s, pr->b, y),
-         P(pr->k, pr->n, f32_bits(softcap)), (pr->n + 3u) / 4u, 1, 1, 128);
+    if (pr->n > 8192u && pr->k % 64u == 0) {
+      // Coalesced 4-SG exact-code NAX Q4 GEMM for wide vocab projections
+      // (lm_head: 6251 TGs, identical reduction across R=1..8 -> bit-exact + 10x faster!).
+      EMIT(b, "quant_affine_q4_nax", B(x, pr->w, pr->s, pr->b, y),
+           P(pr->k, pr->n, rows, f32_bits(softcap)), (pr->n + 31u) / 32u, 1, 1,
+           128);
+    } else {
+      static const char *const ksmall[9] = {
+          [1] = "quant_affine_q4_r1", [2] = "quant_affine_q4_r2",
+          [3] = "quant_affine_q4_r3", [4] = "quant_affine_q4_r4",
+          [5] = "quant_affine_q4_r5", [6] = "quant_affine_q4_r6",
+          [7] = "quant_affine_q4_r7", [8] = "quant_affine_q4_r8"};
+      EMIT(b, ksmall[rows], B(x, pr->w, pr->s, pr->b, y),
+           P(pr->k, pr->n, f32_bits(softcap)), (pr->n + 3u) / 4u, 1, 1, 64);
+    }
   } else if (softcap == 0.0f && pr->n % 64 == 0 && pr->k % 64 == 0) {
     // M5 Max NAX 64x64 tensor-core Q4 GEMM reused from src/staged.metal!
     EMIT(b, "affine_staged_q4",
@@ -454,9 +480,10 @@ static uint32_t emit_q4(builder *b, uint32_t x, const q4_proj *pr,
   return y;
 }
 
+// dspark_flags: bit0=capture taps, bit1=commit immediately (prefill), bit2=skip local layers.
 static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
-                         int logits_mode, int capture_snap, qd_op *ops,
-                         uint32_t max_ops, uint32_t *out_count) {
+                         int logits_mode, int capture_snap, int dspark_flags,
+                         qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
   e->error[0] = 0;
   builder b = {.e = e, .ops = ops, .max = max_ops};
@@ -465,6 +492,9 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
   uint32_t qk_u = f32_bits(e->qk_clip);
   uint32_t rel_u = f32_bits(e->rel_clip);
   uint32_t rscale_u = f32_bits(e->route_scale);
+  int cap_ds = e->dspark && (dspark_flags & 1);
+  uint32_t ds_ntaps = cap_ds ? qd_dspark_num_taps(e->dspark) : 0;
+  const uint32_t *ds_taps = cap_ds ? qd_dspark_tap_ids(e->dspark) : NULL;
 
   // Persistent across the 48 visits (allocated first, before per-visit scratch reset).
   scratch_reset_cursors(e);
@@ -519,6 +549,18 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
       }
     }
 
+    // DSpark taps the partial block entering visit `v` (after loop reset).
+    if (cap_ds) {
+      for (uint32_t t = 0; t < ds_ntaps && !b.failed; ++t) {
+        if (ds_taps[t] == v &&
+            qd_dspark_emit_capture(e->dspark, cur_x, rows, t, b.ops, &b.count,
+                                   b.max)) {
+          fail(e->error, sizeof e->error, "Inkling2 graph exceeded %u ops", b.max);
+          b.failed = 1;
+        }
+      }
+    }
+
     int use_msg = has_prev && l->is_loop;
     uint32_t messages = 0;
     if (use_msg) {
@@ -538,12 +580,10 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
            1, rows, 1, 256);
       k_in = v_in = q_in;
     } else if (l->is_sliding && !use_msg) {
-      uint32_t mixed = scratch_alloc(e, (uint64_t)rows * H * 4);
-      EMIT(&b, "ink_attn_res", B(blocks, cur_x, l->attn_query, mixed),
-           P(H, n_blocks, 1, rows, padded, 0, 0, 0), 1, rows, 1, 256);
       q_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-      EMIT(&b, "ink_rmsnorm", B(mixed, l->input_norm, q_in), P(H, eps_u, 1, 0),
-           1, rows, 1, 256);
+      EMIT(&b, "ink_attn_res_norm",
+           B(blocks, cur_x, l->attn_query, l->input_norm, q_in),
+           P(H, n_blocks, rows, padded, 0, eps_u, 0), 1, rows, 1, 256);
       k_in = v_in = q_in;
     } else {
       uint32_t n_q = l->is_sliding ? 1u : 3u;
@@ -652,26 +692,43 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
              e->rel_extent, scale_u),
            e->n_heads, (rows + 63u) / 64u, 1, 128);
     } else {
-      // Shared GQA-3 fused split-K decode attention (global & sliding, BF16 & NVFP4).
+      // Short context (<= 256 keys) uses fused single-part multirow gate-output
+      // kernel (24 TGs even for R=1, eliminating 48 reduce dispatches & barriers).
       uint32_t tot = start_pos + rows;
-      uint32_t parts = l->is_sliding ? 8u
-                       : (tot < 512u    ? 8u
-                          : tot < 4096u ? 16u
-                          : tot < 16384u ? 32u
-                                         : 64u);
-      uint32_t part_buf =
-          scratch_alloc(e, (uint64_t)rows * e->n_heads * parts * 130u * 4u);
-      EMIT(&b,
-           e->options.kv_cache_q4 ? "kv_decode_gqa3_d128_rel_sink_q4"
-                                  : "kv_decode_gqa3_d128_rel_sink_bf16",
-           B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
-             part_buf),
-           P(start_pos, kv_cap, parts, e->n_heads, e->n_kv, window,
-             e->rel_extent, scale_u),
-           e->n_kv, rows, parts, 128);
-      EMIT(&b, "kv_decode_reduce_gate_d128",
-           B(part_buf, gate_buf, attn_out), P(parts, e->n_heads), e->n_heads,
-           rows, 1, 128);
+      uint32_t row_tiles = (rows + 3u) / 4u;
+      if (tot <= 256u) {
+        EMIT(&b,
+             e->options.kv_cache_q4
+                 ? "kv_decode_multirow_d128_rel_sink_gate_q4"
+                 : "kv_decode_multirow_d128_rel_sink_gate_bf16",
+             B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
+               gate_buf, attn_out),
+             P(start_pos, kv_cap, 1u, e->n_heads | (rows << 16), e->n_kv,
+               window, e->rel_extent, scale_u),
+             e->n_heads, row_tiles, 1, 128);
+      } else {
+        // GQA-fused split-K decode (0 stack spills, 3x GQA register reuse, L2
+        // sharing across rows via grid=(n_kv, rows, parts), AND bit-exact
+        // per-row reduction order across R=1..8!).
+        uint32_t parts = l->is_sliding ? 8u
+                         : (tot < 512u    ? 8u
+                            : tot < 4096u ? 16u
+                            : tot < 16384u ? 32u
+                                           : 64u);
+        uint32_t part_buf =
+            scratch_alloc(e, (uint64_t)rows * e->n_heads * parts * 130u * 4u);
+        EMIT(&b,
+             e->options.kv_cache_q4 ? "kv_decode_gqa3_d128_rel_sink_q4"
+                                    : "kv_decode_gqa3_d128_rel_sink_bf16",
+             B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
+               part_buf),
+             P(start_pos, kv_cap, parts, e->n_heads, e->n_kv, window,
+               e->rel_extent, scale_u),
+             e->n_kv, rows, parts, 128);
+        EMIT(&b, "kv_decode_reduce_gate_d128",
+             B(part_buf, gate_buf, attn_out), P(parts, e->n_heads), e->n_heads,
+             rows, 1, 128);
+      }
     }
 
     uint32_t o_out = emit_q4(&b, attn_out, &l->o_proj, rows, 0.0f, 0);
@@ -694,12 +751,11 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
     }
 
     // --- MLP input (BlockAttentionResidual + optional MessageGate + RMSNorm) ---
-    uint32_t mlp_mix = scratch_alloc(e, (uint64_t)rows * H * 4);
-    EMIT(&b, "ink_attn_res", B(blocks, residual, l->mlp_query, mlp_mix),
-         P(H, n_blocks, 1, rows, padded, 0, 0, 1u), 1, rows, 1, 256);
-
     uint32_t mlp_in = scratch_alloc(e, (uint64_t)padded * H * 2);
     if (use_msg) {
+      uint32_t mlp_mix = scratch_alloc(e, (uint64_t)rows * H * 4);
+      EMIT(&b, "ink_attn_res", B(blocks, residual, l->mlp_query, mlp_mix),
+           P(H, n_blocks, 1, rows, padded, 0, 0, 1u), 1, rows, 1, 256);
       uint32_t msg_h = scratch_alloc(e, (uint64_t)rows * e->gate_rank * 4);
       uint32_t msg_y = scratch_alloc(e, (uint64_t)rows * H * 4);
       EMIT(&b, "ink_msg_down",
@@ -713,8 +769,9 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
       EMIT(&b, "ink_rmsnorm", B(msg_y, l->post_norm, mlp_in),
            P(H, eps_u, 1, 0), 1, rows, 1, 256);
     } else {
-      EMIT(&b, "ink_rmsnorm", B(mlp_mix, l->post_norm, mlp_in),
-           P(H, eps_u, 1, 0), 1, rows, 1, 256);
+      EMIT(&b, "ink_attn_res_norm",
+           B(blocks, residual, l->mlp_query, l->post_norm, mlp_in),
+           P(H, n_blocks, rows, padded, 1u, eps_u, 0), 1, rows, 1, 256);
     }
 
     // --- Sparse MoE (FP32 sigmoid+bias top-8 router + NVFP4 / MXFP8 experts) ---
@@ -728,31 +785,69 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
 
     uint32_t mid = scratch_alloc(e, (uint64_t)rows * e->top_k * e->inter_size * 2);
     uint32_t moe_out = scratch_alloc(e, (uint64_t)padded * H * 2);
-    if (rows <= 8) {
+    if (rows == 1u) {
+      // Shared parallel 8-expert 0%-idle-lane single-token MoE (16-lane NVFP4
+      // GLU, 8-lane NVFP4 down & MXFP8; 36 KiB slot_out stays L2-resident!).
+      uint32_t slot_out = scratch_alloc(e, (uint64_t)e->top_k * H * 2u);
       if (!l->is_mxfp8) {
-        EMIT(&b, "ink_moe_nvfp4_glu",
+        EMIT(&b, "quant_moe_nvfp4_glu_r1",
              B(mlp_in, tk_ids, l->gw, l->gs, l->gs2, l->uw, l->us, l->us2, mid),
-             P(H, e->inter_size, e->top_k), e->inter_size / 4u,
-             rows * e->top_k, 1, 128);
-        EMIT(&b, "ink_moe_nvfp4_down_combine",
-             B(mid, tk_ids, tk_wts, l->dw, l->ds, l->ds2, moe_out),
-             P(H, e->inter_size, e->top_k), H / 4u, rows, 1, 128);
+             P(H, e->inter_size, e->top_k, 1u), (e->inter_size + 7u) / 8u,
+             e->top_k, 1, 128);
+        EMIT(&b, "quant_moe_nvfp4_down_r1",
+             B(mid, tk_ids, l->dw, l->ds, l->ds2, slot_out),
+             P(H, e->inter_size, e->top_k), (H + 15u) / 16u, e->top_k, 1, 128);
       } else {
-        EMIT(&b, "ink_moe_mxfp8_glu",
+        EMIT(&b, "quant_moe_mxfp8_glu_r1",
              B(mlp_in, tk_ids, l->gw, l->gs, l->uw, l->us, mid),
-             P(H, e->inter_size, e->top_k), e->inter_size / 4u,
-             rows * e->top_k, 1, 128);
-        EMIT(&b, "ink_moe_mxfp8_down_combine",
-             B(mid, tk_ids, tk_wts, l->dw, l->ds, moe_out),
-             P(H, e->inter_size, e->top_k), H / 4u, rows, 1, 128);
+             P(H, e->inter_size, e->top_k, 1u), (e->inter_size + 15u) / 16u,
+             e->top_k, 1, 128);
+        EMIT(&b, "quant_moe_mxfp8_down_r1",
+             B(mid, tk_ids, l->dw, l->ds, slot_out),
+             P(H, e->inter_size, e->top_k), (H + 15u) / 16u, e->top_k, 1, 128);
       }
+      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
+           P(H, 1u, e->top_k), ((H >> 2) + 255u) / 256u, 1, 1, 256);
+    } else if (rows <= 8u) {
+      // Compact active-expert 0%-idle-lane small-batch (R=2..8 verify) MoE:
+      // grid.y = min(E, rows*top_k) eliminates 50-85% empty expert TGs!
+      uint32_t total_slots = rows * e->top_k;
+      uint32_t cap_act = total_slots < e->n_experts ? total_slots : e->n_experts;
+      uint32_t offsets = scratch_alloc(e, (e->n_experts + 1u) * 4u);
+      uint32_t sorted = scratch_alloc(e, (uint64_t)total_slots * 4u);
+      uint32_t active = scratch_alloc(e, (uint64_t)cap_act * 4u);
+      uint32_t slot_out = scratch_alloc(e, (uint64_t)total_slots * H * 2u);
+      EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted, active),
+           P(total_slots, e->n_experts, cap_act), 1, 1, 1, 128);
+      if (!l->is_mxfp8) {
+        EMIT(&b, "quant_moe_nvfp4_glu_grouped_small",
+             B(mlp_in, offsets, sorted, active, l->gw, l->gs, l->gs2, l->uw,
+               l->us, l->us2, mid),
+             P(H, e->inter_size, e->top_k, 1u, e->n_experts),
+             (e->inter_size + 7u) / 8u, cap_act, 1, 128);
+        EMIT(&b, "quant_moe_nvfp4_down_grouped_small",
+             B(mid, offsets, sorted, active, l->dw, l->ds, l->ds2, slot_out),
+             P(H, e->inter_size, e->n_experts), (H + 15u) / 16u, cap_act, 1,
+             128);
+      } else {
+        EMIT(&b, "quant_moe_mxfp8_glu_grouped_small",
+             B(mlp_in, offsets, sorted, active, l->gw, l->gs, l->uw, l->us, mid),
+             P(H, e->inter_size, e->top_k, 1u, e->n_experts),
+             (e->inter_size + 15u) / 16u, cap_act, 1, 128);
+        EMIT(&b, "quant_moe_mxfp8_down_grouped_small",
+             B(mid, offsets, sorted, active, l->dw, l->ds, slot_out),
+             P(H, e->inter_size, e->n_experts), (H + 15u) / 16u, cap_act, 1,
+             128);
+      }
+      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
+           P(H, rows, e->top_k), (rows * (H >> 2) + 255u) / 256u, 1, 1, 256);
     } else {
-      // Grouped expert prefill (bucket-sort by expert, 8-token weight reuse!).
+      // Grouped expert prefill (bucket-sort by expert, NAX 16x32x16!).
       uint32_t offsets = scratch_alloc(e, (e->n_experts + 1u) * 4u);
       uint32_t sorted = scratch_alloc(e, (uint64_t)rows * e->top_k * 4u);
       uint32_t slot_out = scratch_alloc(e, (uint64_t)rows * e->top_k * H * 2u);
-      EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted),
-           P(rows * e->top_k, e->n_experts), 1, 1, 1, 128);
+      EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted, e->dummy),
+           P(rows * e->top_k, e->n_experts, 0), 1, 1, 1, 128);
       if (!l->is_mxfp8) {
         EMIT(&b, "ink_moe_nvfp4_glu_grouped",
              B(mlp_in, offsets, sorted, l->gw, l->gs, l->gs2, l->uw, l->us,
@@ -772,7 +867,7 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
              P(H, e->inter_size), H / 32u, e->n_experts, 1, 128);
       }
       EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, rows, e->top_k), (rows * H + 255u) / 256u, 1, 1, 256);
+           P(H, rows, e->top_k), (rows * (H >> 2) + 255u) / 256u, 1, 1, 256);
     }
 
     // Post-MLP sconv + add FP32 residual -> BF16 next_x!
@@ -785,49 +880,83 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
     cur_x = next_x;
   }
 
-  // Final BlockAttentionResidual + final RMSNorm + softcapped LM head + argmax/topk
-  if (logits_mode && !b.failed) {
+  // Final BlockAttentionResidual + final RMSNorm (fused!) + optional DSpark tap 48 & commit + LM head
+  if ((logits_mode || cap_ds) && !b.failed) {
     for (uint32_t i = 0; i < e->pool_count; ++i)
       e->pools[i].cursor = e->pools[i].saved_cursor;
 
-    uint32_t final_mix = scratch_alloc(e, (uint64_t)rows * H * 4);
-    EMIT(&b, "ink_attn_res", B(blocks, cur_x, e->final_query, final_mix),
-         P(H, n_blocks, 1, rows, padded, 0, 0, 0), 1, rows, 1, 256);
-
+    uint32_t lm_in = 0;
     uint32_t lrows = logits_mode == 1 ? 1u : rows;
-    uint32_t row_off = logits_mode == 1 ? rows - 1u : 0u;
-    uint32_t normed = scratch_alloc(e, (uint64_t)lrows * H * 2);
-    EMIT(&b, "ink_rmsnorm", B(final_mix, e->final_norm, normed),
-         P(H, eps_u, 1, row_off), 1, lrows, 1, 256);
+    if (cap_ds) {
+      uint32_t normed_all = scratch_alloc(e, (uint64_t)rows * H * 2);
+      EMIT(&b, "ink_attn_res_norm",
+           B(blocks, cur_x, e->final_query, e->final_norm, normed_all),
+           P(H, n_blocks, rows, padded, 0, eps_u, 0), 1, rows, 1, 256);
+      for (uint32_t t = 0; t < ds_ntaps && !b.failed; ++t) {
+        if (ds_taps[t] == e->num_visits &&
+            qd_dspark_emit_capture(e->dspark, normed_all, rows, t, b.ops,
+                                   &b.count, b.max)) {
+          fail(e->error, sizeof e->error, "Inkling2 graph exceeded %u ops", b.max);
+          b.failed = 1;
+        }
+      }
+      if (!b.failed && (dspark_flags & 2)) {
+        if (qd_dspark_emit_commit(e->dspark, start_pos, rows, 0,
+                                  (dspark_flags & 4) != 0, b.ops, &b.count,
+                                  b.max)) {
+          fail(e->error, sizeof e->error, "Inkling2 graph exceeded %u ops", b.max);
+          b.failed = 1;
+        }
+      }
+      if (logits_mode == 1) {
+        if (rows == 1u) {
+          lm_in = normed_all;
+        } else {
+          lm_in = scratch_alloc(e, (uint64_t)H * 2);
+          EMIT(&b, "ink_copy_bf16", B(normed_all, lm_in),
+               P(H, 1, 0, rows - 1u), (H + 255u) / 256u, 1, 1, 256);
+        }
+      } else if (logits_mode == 2) {
+        lm_in = normed_all;
+      }
+    } else if (logits_mode) {
+      uint32_t row_off = logits_mode == 1 ? rows - 1u : 0u;
+      lm_in = scratch_alloc(e, (uint64_t)lrows * H * 2);
+      EMIT(&b, "ink_attn_res_norm",
+           B(blocks, cur_x, e->final_query, e->final_norm, lm_in),
+           P(H, n_blocks, rows, padded, 0, eps_u, row_off), 1, lrows, 1, 256);
+    }
 
-    emit_q4(&b, normed, &e->lm_head, lrows, e->logit_cap, e->logits_buf);
+    if (logits_mode && !b.failed) {
+      emit_q4(&b, lm_in, &e->lm_head, lrows, e->logit_cap, e->logits_buf);
 
-    uint32_t V = e->unpadded_vocab;
-    if (logits_mode == 1) {
-      uint32_t blk = (V + 255u) / 256u;
-      EMIT(&b, "vocab_argmax", B(e->logits_buf, e->dummy, e->vocab_winners),
-           P(V, blk, 0), blk, 1, 1, 256);
-      EMIT(&b, "vocab_argmax",
-           B(e->logits_buf, e->vocab_winners, e->vocab_token), P(blk, 1, 1), 1,
-           1, 1, 256);
-    } else if (e->sampling) {
-      uint32_t apply_seen = e->sample.presence > 0.f ? 1u : 0u;
-      uint32_t pres_bits = apply_seen ? f32_bits(e->sample.presence) : 0u;
-      EMIT(&b, "vocab_topk_pass1",
-           B(e->logits_buf, e->vocab_seen, e->topk_p1_vals, e->topk_p1_ids,
-             e->topk_p1_bad),
-           P(V, 64, pres_bits, apply_seen), 64, lrows, 1, 256);
-      EMIT(&b, "vocab_topk_pass2",
-           B(e->topk_p1_vals, e->topk_p1_ids, e->topk_p1_bad, e->topk_vals,
-             e->topk_ids, e->topk_meta),
-           P(64, apply_seen), 1, lrows, 1, 256);
-    } else {
-      EMIT(&b, "vocab_argmax_rows_p1",
-           B(e->logits_buf, e->topk_p1_vals, e->topk_p1_ids), P(V, 64), 64,
-           lrows, 1, 256);
-      EMIT(&b, "vocab_argmax_rows_p2",
-           B(e->topk_p1_vals, e->topk_p1_ids, e->topk_meta), P(64), 1, lrows, 1,
-           64);
+      uint32_t V = e->unpadded_vocab;
+      if (logits_mode == 1) {
+        uint32_t blk = (V + 255u) / 256u;
+        EMIT(&b, "vocab_argmax", B(e->logits_buf, e->dummy, e->vocab_winners),
+             P(V, blk, 0), blk, 1, 1, 256);
+        EMIT(&b, "vocab_argmax",
+             B(e->logits_buf, e->vocab_winners, e->vocab_token), P(blk, 1, 1),
+             1, 1, 1, 256);
+      } else if (e->sampling) {
+        uint32_t apply_seen = e->sample.presence > 0.f ? 1u : 0u;
+        uint32_t pres_bits = apply_seen ? f32_bits(e->sample.presence) : 0u;
+        EMIT(&b, "vocab_topk_pass1",
+             B(e->logits_buf, e->vocab_seen, e->topk_p1_vals, e->topk_p1_ids,
+               e->topk_p1_bad),
+             P(V, 64, pres_bits, apply_seen), 64, lrows, 1, 256);
+        EMIT(&b, "vocab_topk_pass2",
+             B(e->topk_p1_vals, e->topk_p1_ids, e->topk_p1_bad, e->topk_vals,
+               e->topk_ids, e->topk_meta),
+             P(64, apply_seen), 1, lrows, 1, 256);
+      } else {
+        EMIT(&b, "vocab_argmax_rows_p1",
+             B(e->logits_buf, e->topk_p1_vals, e->topk_p1_ids), P(V, 64), 64,
+             lrows, 1, 256);
+        EMIT(&b, "vocab_argmax_rows_p2",
+             B(e->topk_p1_vals, e->topk_p1_ids, e->topk_meta), P(64), 1, lrows,
+             1, 64);
+      }
     }
   }
 
@@ -852,6 +981,62 @@ static int build_restore(ink_engine *e, uint32_t keep, qd_op *ops,
          (3u * H + 255u) / 256u, 1, 1, 256);
     EMIT(&b, "ink_sconv_restore", B(st->snap_mlp, st->conv_mlp), P(H, keep),
          (3u * H + 255u) / 256u, 1, 1, 256);
+  }
+  if (b.failed)
+    return -1;
+  *out_count = b.count;
+  return 0;
+}
+
+typedef struct {
+  uint32_t restore_keep; // >0 if target conv state needs restore from snap[restore_keep - 1]
+  uint32_t commit_pos;   // start position of accepted rows to commit into DSpark KV
+  uint32_t commit_rows;  // number of accepted rows (keep + 1) to commit into DSpark KV
+} ds_owed;
+
+static int build_dspark_block(ink_engine *e, const ds_owed *owed,
+                              uint32_t prefix_len, uint32_t draft_count,
+                              const qd_dspark_sample *samp, qd_op *ops,
+                              uint32_t max_ops, uint32_t *out_count) {
+  *out_count = 0;
+  builder b = {.e = e, .ops = ops, .max = max_ops};
+  uint32_t kv_c = e->n_kv * e->head_dim, H = e->hidden;
+  if (owed->restore_keep) {
+    for (uint32_t v = 0; v < e->num_visits && !b.failed; ++v) {
+      const visit_state *st = &e->state[v];
+      EMIT(&b, "ink_sconv_restore", B(st->snap_k, st->conv_k),
+           P(kv_c, owed->restore_keep), (3u * kv_c + 255u) / 256u, 1, 1, 256);
+      EMIT(&b, "ink_sconv_restore", B(st->snap_v, st->conv_v),
+           P(kv_c, owed->restore_keep), (3u * kv_c + 255u) / 256u, 1, 1, 256);
+      EMIT(&b, "ink_sconv_restore", B(st->snap_attn, st->conv_attn),
+           P(H, owed->restore_keep), (3u * H + 255u) / 256u, 1, 1, 256);
+      EMIT(&b, "ink_sconv_restore", B(st->snap_mlp, st->conv_mlp),
+           P(H, owed->restore_keep), (3u * H + 255u) / 256u, 1, 1, 256);
+    }
+  }
+  if (!b.failed && owed->commit_rows) {
+    if (qd_dspark_emit_commit(e->dspark, owed->commit_pos, owed->commit_rows, 0,
+                              0, b.ops, &b.count, b.max)) {
+      fail(e->error, sizeof e->error, "Inkling2 DSpark commit exceeded %u ops",
+           b.max);
+      b.failed = 1;
+    }
+  }
+  if (!b.failed && draft_count) {
+    uint32_t eps_u = f32_bits(e->eps);
+    // Embed anchor token draft_ids[0] with target embed_tokens + embed_norm.
+    EMIT(&b, "ink_embed_q4_norm",
+         B(qd_dspark_draft_ids_buf(e->dspark), e->embed.w, e->embed.s,
+           e->embed.b, e->embed_norm, e->ds_anchor_embed),
+         P(H, 64, eps_u), 1, 1, 1, 256);
+    if (!b.failed &&
+        qd_dspark_emit_draft(e->dspark, e->ds_anchor_embed, prefix_len,
+                             draft_count, &e->dspark_lm, samp, b.ops, &b.count,
+                             b.max)) {
+      fail(e->error, sizeof e->error, "Inkling2 DSpark draft exceeded %u ops",
+           b.max);
+      b.failed = 1;
+    }
   }
   if (b.failed)
     return -1;
@@ -942,23 +1127,40 @@ static int prepare_variant(ink_engine *e, ink_variant *v, const qd_op *ops,
 }
 
 static ink_variant *find_variant(ink_engine *e, const qd_op *ops,
-                                 uint32_t count) {
+                                 uint32_t count, int *need_wait) {
+  if (need_wait)
+    *need_wait = 0;
   uint64_t key = hash_ops(ops, count);
   ink_variant *slot = NULL, *victim = NULL;
   for (uint32_t i = 0; i < e->variant_limit; ++i) {
     ink_variant *v = &e->variants[i];
     if (v->saved >= 0) {
       if (v->key == key && same_shape(v, ops, count)) {
+        if (e->in_flight && v == e->in_flight) {
+          if (need_wait)
+            *need_wait = 1;
+          return NULL;
+        }
         v->used = ++e->tick;
         return v;
       }
-      if (!victim || v->used < victim->used)
+      if (v != e->in_flight && (!victim || v->used < victim->used))
         victim = v;
     } else if (!slot) {
       slot = v;
     }
   }
+  if (e->in_flight) {
+    // Do not create or evict a variant while slot 0 is executing on the GPU.
+    if (need_wait)
+      *need_wait = 1;
+    return NULL;
+  }
   if (!slot) {
+    if (stage_slots_busy()) {
+      fail(e->error, sizeof e->error, "cannot evict variant while slot busy");
+      return NULL;
+    }
     slot = victim;
     free(slot->ops);
     free(slot->plan);
@@ -974,8 +1176,8 @@ static ink_variant *find_variant(ink_engine *e, const qd_op *ops,
 }
 
 static int submit_ops(ink_engine *e, const qd_op *ops, uint32_t count) {
-  ink_variant *v = find_variant(e, ops, count);
-  if (prepare_variant(e, v, ops, count))
+  ink_variant *v = find_variant(e, ops, count, NULL);
+  if (!v || prepare_variant(e, v, ops, count))
     return -1;
   stage_truncate_ops(0);
   if (stage_replay_saved((uint32_t)v->saved))
@@ -984,6 +1186,43 @@ static int submit_ops(ink_engine *e, const qd_op *ops, uint32_t count) {
   stage_truncate_ops(0);
   if (w < 0)
     return fail(e->error, sizeof e->error, "Metal dispatch failed");
+  e->gpu_seconds += stage_gpu_seconds();
+  return 0;
+}
+
+// Encode ops into command buffer slot (0 or 1). When e->in_flight != NULL (slot 0
+// pending), returns 1 if encoding would need to create/evict/patch an active
+// variant (caller then skips overlap and runs synchronously after slot 0 finishes).
+static int encode_slot_ops(ink_engine *e, uint32_t slot, const qd_op *ops,
+                           uint32_t count, ink_variant **out_var) {
+  int wait = 0;
+  ink_variant *v = find_variant(e, ops, count, &wait);
+  if (!v)
+    return wait ? 1 : -1;
+  if (e->in_flight && v->saved < 0)
+    return 1;
+  if (prepare_variant(e, v, ops, count))
+    return -1;
+  stage_truncate_ops(0);
+  if (stage_replay_saved((uint32_t)v->saved)) {
+    stage_truncate_ops(0);
+    return fail(e->error, sizeof e->error, "cannot replay saved ops");
+  }
+  int rc = stage_encode_slot(slot, 0, count, v->plan);
+  stage_truncate_ops(0);
+  if (rc)
+    return fail(e->error, sizeof e->error, "cannot encode Metal slot %u", slot);
+  if (out_var)
+    *out_var = v;
+  return 0;
+}
+
+static int wait_slot_ops(ink_engine *e, uint32_t slot) {
+  double w = stage_wait_slot(slot);
+  if (slot == 0)
+    e->in_flight = NULL;
+  if (w < 0)
+    return fail(e->error, sizeof e->error, "Metal slot %u failed", slot);
   e->gpu_seconds += stage_gpu_seconds();
   return 0;
 }
@@ -1160,9 +1399,11 @@ static uint32_t draw_from_logits(ink_engine *e, const uint16_t *logits,
   return e->cands[n - 1].id;
 }
 
-static uint32_t draw_from_topk(ink_engine *e, uint32_t row,
-                               const uint32_t *intra, uint32_t intra_n,
-                               uint32_t index) {
+// Build exact normalized target distribution probs[0..*out_n-1] over
+// cands[0..*out_n-1] for verify row `row` (uses GPU top-64 fast path with
+// exact full-logit fallback for flat distributions).
+static int build_target_dist(ink_engine *e, uint32_t row, const uint32_t *intra,
+                             uint32_t intra_n, uint32_t *out_n) {
   const qd_engine_sampling *s = &e->sample;
   float t = s->temperature, pres = s->presence > 0.f ? s->presence : 0.f;
   const float *gvals = (const float *)stage_data(e->topk_vals) + (size_t)row * 64;
@@ -1173,6 +1414,8 @@ static uint32_t draw_from_topk(ink_engine *e, uint32_t row,
       break;
     e->cands[m++] = (ink_cand){gvals[i], gids[i]};
   }
+  if (!m)
+    return fail(e->error, sizeof e->error, "empty top-k candidates");
   if (pres > 0.f && intra_n > 0) {
     int dirty = 0;
     for (uint32_t i = 0; i < m; ++i)
@@ -1185,16 +1428,53 @@ static uint32_t draw_from_topk(ink_engine *e, uint32_t row,
     if (dirty)
       qsort(e->cands, m, sizeof *e->cands, cmp_cand);
   }
+  uint32_t n = m;
   if ((s->top_k == 0 || s->top_k > 56) && m == 64) {
     double tail = exp((double)(e->cands[63].logit - e->cands[0].logit) / t);
     if (!(s->min_p > 0.f && tail < (double)s->min_p) &&
         (e->cands[0].logit - e->cands[63].logit) / t < 12.0f) {
+      uint32_t V = e->unpadded_vocab;
       const uint16_t *logits = (const uint16_t *)stage_data(e->logits_buf) +
-                               (size_t)row * e->unpadded_vocab;
-      return draw_from_logits(e, logits, intra, intra_n, index);
+                               (size_t)row * V;
+      float top = -INFINITY;
+      for (uint32_t i = 0; i < V; ++i) {
+        float v = bf16_to_f32(logits[i]);
+        if (v > top)
+          top = v;
+      }
+      n = 0;
+      for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
+        float floor = top - pres - margin * t;
+        n = 0;
+        for (uint32_t i = 0; i < V && n <= INK_CANDIDATES; ++i) {
+          float v = bf16_to_f32(logits[i]);
+          if (v >= floor) {
+            if (n == INK_CANDIDATES) {
+              ++n;
+              break;
+            }
+            e->cands[n++] = (ink_cand){v, i};
+          }
+        }
+        if (n <= INK_CANDIDATES)
+          break;
+      }
+      if (n > INK_CANDIDATES)
+        n = INK_CANDIDATES;
+      if (pres > 0.f) {
+        for (uint32_t i = 0; i < n; ++i) {
+          uint32_t id = e->cands[i].id;
+          int seen = (e->seen[id >> 3] & (1u << (id & 7))) != 0;
+          for (uint32_t k = 0; !seen && k < intra_n; ++k)
+            if (intra[k] == id)
+              seen = 1;
+          if (seen)
+            e->cands[i].logit -= pres;
+        }
+      }
+      qsort(e->cands, n, sizeof *e->cands, cmp_cand);
     }
   }
-  uint32_t n = m;
   if (s->top_k && n > s->top_k)
     n = s->top_k;
   double total = 0.0;
@@ -1217,11 +1497,11 @@ static uint32_t draw_from_topk(ink_engine *e, uint32_t row,
       total -= e->probs[i];
     n = k;
   }
-  double u = sample_u(s->seed, index, 0) * total;
+  double inv = 1.0 / total;
   for (uint32_t i = 0; i < n; ++i)
-    if ((u -= e->probs[i]) < 0.0)
-      return e->cands[i].id;
-  return e->cands[n - 1].id;
+    e->probs[i] *= inv;
+  *out_n = n;
+  return 0;
 }
 
 // ---- State reset, snapshots & parking --------------------------------------
@@ -1236,6 +1516,7 @@ static void reset_conv_state(ink_engine *e) {
     memset(stage_data(e->state[v].conv_mlp), 0, h_sz);
   }
   e->pos = 0;
+  qd_dspark_reset(e->dspark);
 }
 
 static void copy_conv_all(ink_engine *e, uint8_t *buf, int save) {
@@ -1320,6 +1601,8 @@ static void drop_park(ink_parked *p) {
   free(p->conv_data);
   free(p->sliding_data);
   free(p->global_data);
+  free(p->dspark_local);
+  free(p->dspark_global);
   memset(p, 0, sizeof *p);
 }
 
@@ -1353,13 +1636,18 @@ static void take_snapshot(ink_engine *e, const uint32_t *ids, uint32_t len,
     slot->sliding_data = malloc(e->sliding_bytes);
   if (!slot->logits)
     slot->logits = malloc((size_t)e->unpadded_vocab * 2u);
-  if (!slot->ids || !slot->conv_data || !slot->sliding_data || !slot->logits) {
+  if (e->dspark && !slot->dspark_local)
+    slot->dspark_local = malloc(e->ds_local_bytes);
+  if (!slot->ids || !slot->conv_data || !slot->sliding_data || !slot->logits ||
+      (e->dspark && !slot->dspark_local)) {
     slot->valid = 0;
     return;
   }
   memcpy(slot->ids, ids, (size_t)len * sizeof(uint32_t));
   copy_conv_all(e, slot->conv_data, 1);
   copy_sliding_all(e, slot->sliding_data, 1);
+  if (e->dspark)
+    qd_dspark_copy_local(e->dspark, slot->dspark_local, 1);
   if (logits) {
     memcpy(slot->logits, logits, (size_t)e->unpadded_vocab * 2u);
     slot->has_logits = 1;
@@ -1377,7 +1665,9 @@ static void park_live(ink_engine *e) {
       e->live_len < INK_PARK_MIN)
     return;
   uint64_t gbytes = global_kv_bytes(e, e->live_len);
-  uint64_t need = e->conv_bytes + e->sliding_bytes + gbytes;
+  uint64_t ds_gbytes = qd_dspark_global_bytes(e->dspark, e->live_len);
+  uint64_t need =
+      e->conv_bytes + e->sliding_bytes + gbytes + e->ds_local_bytes + ds_gbytes;
   if (need > e->options.park_bytes)
     return;
   uint32_t limit = e->options.park_count < INK_MAX_PARKED
@@ -1410,7 +1700,12 @@ static void park_live(ink_engine *e) {
   p->conv_data = malloc(e->conv_bytes);
   p->sliding_data = malloc(e->sliding_bytes);
   p->global_data = malloc(gbytes);
-  if (!p->ids || !p->conv_data || !p->sliding_data || !p->global_data) {
+  if (e->dspark) {
+    p->dspark_local = malloc(e->ds_local_bytes);
+    p->dspark_global = ds_gbytes ? malloc(ds_gbytes) : NULL;
+  }
+  if (!p->ids || !p->conv_data || !p->sliding_data || !p->global_data ||
+      (e->dspark && (!p->dspark_local || (ds_gbytes && !p->dspark_global)))) {
     drop_park(p);
     return;
   }
@@ -1418,6 +1713,11 @@ static void park_live(ink_engine *e) {
   copy_conv_all(e, p->conv_data, 1);
   copy_sliding_all(e, p->sliding_data, 1);
   copy_global_kv(e, p->global_data, e->live_len, 1);
+  if (e->dspark) {
+    qd_dspark_copy_local(e->dspark, p->dspark_local, 1);
+    if (ds_gbytes)
+      qd_dspark_copy_global(e->dspark, p->dspark_global, e->live_len, 1);
+  }
   p->len = e->live_len;
   p->bytes = need;
   p->tick = ++e->reuse_tick;
@@ -1427,13 +1727,19 @@ static void park_live(ink_engine *e) {
 // ---- Forward runners (prefill + decode/verify loop) ------------------------
 
 static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
-                             int want_logits, uint32_t *first_out) {
+                             int want_logits, uint32_t remaining_after,
+                             uint32_t *first_out) {
   uint32_t *dev_ids = stage_data(e->io_ids);
   if (!dev_ids)
     return fail(e->error, sizeof e->error, "unmapped io.ids");
   memcpy(dev_ids, ids, (size_t)rows * sizeof(uint32_t));
+  int ds_flags = 0;
+  if (e->dspark) {
+    int skip_local = remaining_after >= qd_dspark_window(e->dspark);
+    ds_flags = 1 | 2 | (skip_local ? 4 : 0);
+  }
   uint32_t op_count = 0;
-  if (build_forward(e, e->pos, rows, want_logits ? 1 : 0, 0, e->ops,
+  if (build_forward(e, e->pos, rows, want_logits ? 1 : 0, 0, ds_flags, e->ops,
                     INK_MAX_OPS, &op_count) ||
       submit_ops(e, e->ops, op_count))
     return -1;
@@ -1448,14 +1754,14 @@ static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
 }
 
 static int run_verify_rows(ink_engine *e, const uint32_t *inputs, uint32_t rows,
-                           uint32_t *next_out, int capture_snap) {
+                           uint32_t *next_out, int capture_snap, int ds_cap) {
   uint32_t *dev_ids = stage_data(e->io_ids);
   if (!dev_ids)
     return fail(e->error, sizeof e->error, "unmapped io.ids");
   memcpy(dev_ids, inputs, (size_t)rows * sizeof(uint32_t));
   uint32_t op_count = 0;
-  if (build_forward(e, e->pos, rows, 2, capture_snap, e->ops, INK_MAX_OPS,
-                    &op_count) ||
+  if (build_forward(e, e->pos, rows, 2, capture_snap, ds_cap ? 1 : 0, e->ops,
+                    INK_MAX_OPS, &op_count) ||
       submit_ops(e, e->ops, op_count))
     return -1;
   e->pos += rows;
@@ -1486,6 +1792,130 @@ static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
   return 0;
 }
 
+// Verify sampled rows [0..count] using exact Leviathan/Chen rejection sampling
+// against DSpark's q distribution (when use_q is true and r < count), and direct
+// target distribution draws for bonus or copied rows.
+static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
+                              const uint32_t *guesses, uint32_t *verified,
+                              uint32_t n_cursor, const uint32_t *stops,
+                              uint32_t stop_count) {
+  uint32_t intra[INK_COPY_LIMIT], intra_n = 0;
+  const uint32_t *qids_all =
+      use_q ? (const uint32_t *)stage_data(qd_dspark_q_ids_buf(e->dspark)) : NULL;
+  const float *qprobs_all =
+      use_q ? (const float *)stage_data(qd_dspark_q_probs_buf(e->dspark)) : NULL;
+
+  for (uint32_t r = 0; r <= count; ++r) {
+    uint32_t np = 0;
+    if (build_target_dist(e, r, intra, intra_n, &np))
+      return -1;
+    if (use_q && r < count && qids_all && qprobs_all) {
+      const uint32_t *qids = qids_all + (size_t)r * QD_DSPARK_TOPK;
+      const float *qprobs_f = qprobs_all + (size_t)r * QD_DSPARK_TOPK;
+      double qprobs[QD_DSPARK_TOPK], qsum = 0.0;
+      uint32_t nq = 0;
+      for (uint32_t j = 0; j < QD_DSPARK_TOPK; ++j) {
+        if (qids[j] >= e->unpadded_vocab)
+          break;
+        qprobs[nq] = (double)qprobs_f[j];
+        qsum += qprobs[nq];
+        ++nq;
+      }
+      if (qsum > 0.0) {
+        double inv_q = 1.0 / qsum;
+        for (uint32_t j = 0; j < nq; ++j)
+          qprobs[j] *= inv_q;
+      }
+      uint32_t x = guesses[r];
+      double qx = 0.0, px = 0.0;
+      for (uint32_t j = 0; j < nq; ++j)
+        if (qids[j] == x) {
+          qx = qprobs[j];
+          break;
+        }
+      for (uint32_t i = 0; i < np; ++i)
+        if (e->cands[i].id == x) {
+          px = e->probs[i];
+          break;
+        }
+      double u_acc = sample_u(e->sample.seed, n_cursor + r, 1);
+      if (qx > 0.0 && (px >= qx || u_acc * qx < px)) {
+        verified[r] = x;
+        if (is_stop(stops, stop_count, x))
+          break;
+        if (!(e->seen[x >> 3] & (1u << (x & 7)))) {
+          int dup = 0;
+          for (uint32_t k = 0; k < intra_n; ++k)
+            if (intra[k] == x)
+              dup = 1;
+          if (!dup && intra_n < INK_COPY_LIMIT)
+            intra[intra_n++] = x;
+        }
+        continue;
+      }
+      // Rejected: draw from residual norm(max(0, p - q)).
+      double rtotal = 0.0;
+      for (uint32_t i = 0; i < np; ++i) {
+        double qi = 0.0;
+        for (uint32_t j = 0; j < nq; ++j)
+          if (qids[j] == e->cands[i].id) {
+            qi = qprobs[j];
+            break;
+          }
+        double diff = e->probs[i] - qi;
+        e->probs[i] = diff > 0.0 ? diff : 0.0;
+        rtotal += e->probs[i];
+      }
+      if (rtotal > 0.0) {
+        double u = sample_u(e->sample.seed, n_cursor + r, 2) * rtotal;
+        uint32_t pick = e->cands[np - 1].id;
+        for (uint32_t i = 0; i < np; ++i)
+          if (e->probs[i] > 0.0) {
+            pick = e->cands[i].id;
+            if ((u -= e->probs[i]) < 0.0)
+              break;
+          }
+        verified[r] = pick;
+        break;
+      }
+      // Numerically p == q: accept x and continue.
+      verified[r] = x;
+      if (is_stop(stops, stop_count, x))
+        break;
+      if (!(e->seen[x >> 3] & (1u << (x & 7)))) {
+        int dup = 0;
+        for (uint32_t k = 0; k < intra_n; ++k)
+          if (intra[k] == x)
+            dup = 1;
+        if (!dup && intra_n < INK_COPY_LIMIT)
+          intra[intra_n++] = x;
+      }
+      continue;
+    } else {
+      double u = sample_u(e->sample.seed, n_cursor + r, 0);
+      uint32_t pick = e->cands[np - 1].id;
+      for (uint32_t i = 0; i < np; ++i)
+        if ((u -= e->probs[i]) < 0.0) {
+          pick = e->cands[i].id;
+          break;
+        }
+      verified[r] = pick;
+      if (r == count || verified[r] != guesses[r] ||
+          is_stop(stops, stop_count, guesses[r]))
+        break;
+      if (!(e->seen[pick >> 3] & (1u << (pick & 7)))) {
+        int dup = 0;
+        for (uint32_t k = 0; k < intra_n; ++k)
+          if (intra[k] == pick)
+            dup = 1;
+        if (!dup && intra_n < INK_COPY_LIMIT)
+          intra[intra_n++] = pick;
+      }
+    }
+  }
+  return 0;
+}
+
 static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
                        uint32_t *out, int (*emit)(void *, uint32_t *, uint32_t),
                        void *ctx, const uint32_t *stops, uint32_t stop_count,
@@ -1493,6 +1923,9 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
   uint32_t n = 0, proposed = 0, accepted = 0, calls = 0, blocks = 0;
   int stopped = 0;
   ink_copier *c = &e->copy;
+  int use_dspark = e->dspark != NULL && e->options.batch_verify;
+  ds_owed owed = {0};
+  uint32_t last_ds_rows = e->ds_max_drafts + 1u;
 
   if (max_tokens) {
     out[n++] = first;
@@ -1521,50 +1954,171 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
       }
     }
 
-    uint32_t rows = copied + 1;
-    uint32_t inputs[INK_COPY_LIMIT + 1] = {pending};
-    if (copied)
-      memcpy(inputs + 1, guesses, copied * sizeof(uint32_t));
-    uint32_t verified[INK_COPY_LIMIT + 1];
-    uint32_t block_start = e->pos;
+    uint32_t count = copied;
+    int slot1_encoded = 0;
 
-    if (run_verify_rows(e, inputs, rows, verified, copied > 0))
-      return -1;
-    ++calls;
-    ++blocks;
+    if (use_dspark) {
+      uint32_t max_drafts =
+          (!copied && remaining > 1)
+              ? (remaining - 1 < e->ds_max_drafts ? remaining - 1
+                                                  : e->ds_max_drafts)
+              : 0u;
+      qd_dspark_sample ds_samp;
+      const qd_dspark_sample *samp_ptr = NULL;
+      if (max_drafts) {
+        uint32_t *d_ids = stage_data(qd_dspark_draft_ids_buf(e->dspark));
+        if (!d_ids)
+          return fail(e->error, sizeof e->error, "unmapped DSpark draft_ids");
+        d_ids[0] = pending;
+        if (e->sampling) {
+          ds_samp.temperature = e->sample.temperature;
+          ds_samp.top_p = e->sample.top_p;
+          ds_samp.min_p = e->sample.min_p;
+          ds_samp.top_k = e->sample.top_k;
+          for (uint32_t s = 0; s < max_drafts; ++s) {
+            float u = (float)sample_u(e->sample.seed, n + s, 3);
+            if (u >= 1.0f)
+              u = 0x1.fffffep-1f;
+            ds_samp.uniforms[s] = u;
+          }
+          samp_ptr = &ds_samp;
+        }
+      }
 
-    if (e->sampling) {
-      uint32_t intra[INK_COPY_LIMIT], intra_n = 0;
-      for (uint32_t r = 0; r < rows; ++r) {
-        verified[r] = draw_from_topk(e, r, intra, intra_n, n + r);
-        if (r == copied || verified[r] != guesses[r] ||
-            is_stop(stops, stop_count, guesses[r]))
-          break;
-        if (!(e->seen[verified[r] >> 3] & (1u << (verified[r] & 7)))) {
-          int dup = 0;
-          for (uint32_t k = 0; k < intra_n; ++k)
-            if (intra[k] == verified[r])
-              dup = 1;
-          if (!dup && intra_n < INK_COPY_LIMIT)
-            intra[intra_n++] = verified[r];
+      uint32_t ds_ops = 0;
+      if (owed.restore_keep || owed.commit_rows || max_drafts) {
+        if (build_dspark_block(e, &owed, e->pos, max_drafts, samp_ptr, e->ops,
+                               INK_MAX_OPS, &ds_ops))
+          return -1;
+        int can_overlap = e->options.overlap && !stage_profiling();
+        uint32_t pre_rows =
+            copied ? (copied + 1u)
+                   : (max_drafts
+                          ? (max_drafts + 1u < last_ds_rows ? max_drafts + 1u
+                                                            : last_ds_rows)
+                          : 1u);
+        if (can_overlap) {
+          ink_variant *v0 = NULL;
+          if (encode_slot_ops(e, 0, e->ops, ds_ops, &v0) ||
+              stage_commit_slot(0))
+            return fail(e->error, sizeof e->error, "cannot submit DSpark slot 0");
+          e->in_flight = v0;
+          // Overlap: pre-encode target verify graph into slot 1 while GPU runs slot 0!
+          uint32_t v_ops = 0;
+          if (!build_forward(e, e->pos, pre_rows, 2, pre_rows > 1, 1, e->ops,
+                             INK_MAX_OPS, &v_ops)) {
+            int enc = encode_slot_ops(e, 1, e->ops, v_ops, NULL);
+            if (enc < 0) {
+              wait_slot_ops(e, 0);
+              return -1;
+            }
+            slot1_encoded = (enc == 0);
+          }
+          if (wait_slot_ops(e, 0)) {
+            if (slot1_encoded)
+              stage_discard_slot(1);
+            return -1;
+          }
+        } else {
+          if (submit_ops(e, e->ops, ds_ops))
+            return -1;
+        }
+        memset(&owed, 0, sizeof owed);
+
+        if (max_drafts) {
+          const uint32_t *d_ids = stage_data(qd_dspark_draft_ids_buf(e->dspark));
+          const float *sconf = stage_data(qd_dspark_slot_conf_buf(e->dspark));
+          if (!d_ids || !sconf) {
+            if (slot1_encoded)
+              stage_discard_slot(1);
+            return fail(e->error, sizeof e->error, "unmapped DSpark output");
+          }
+          for (uint32_t i = 0; i < max_drafts; ++i) {
+            if (d_ids[1u + i] >= e->unpadded_vocab) {
+              if (slot1_encoded)
+                stage_discard_slot(1);
+              return fail(e->error, sizeof e->error,
+                          "nonfinite DSpark draft logits");
+            }
+            guesses[i] = d_ids[1u + i];
+          }
+          if (!e->options.depth && max_drafts >= 2u) {
+            uint32_t opt_rows = qd_dspark_choose_rows(sconf, max_drafts + 1u,
+                                                      pre_rows, e->sampling);
+            last_ds_rows = opt_rows;
+            count = opt_rows - 1u;
+          } else {
+            count = max_drafts;
+          }
+          if (slot1_encoded && count + 1u != pre_rows) {
+            stage_discard_slot(1);
+            slot1_encoded = 0;
+          }
         }
       }
     }
 
+    uint32_t rows = count + 1u;
+    uint32_t inputs[INK_COPY_LIMIT + 1] = {pending};
+    if (count)
+      memcpy(inputs + 1, guesses, count * sizeof(uint32_t));
+    uint32_t verified[INK_COPY_LIMIT + 1];
+    uint32_t block_start = e->pos;
+
+    if (slot1_encoded) {
+      uint32_t *dev_ids = stage_data(e->io_ids);
+      if (!dev_ids) {
+        stage_discard_slot(1);
+        return fail(e->error, sizeof e->error, "unmapped io.ids");
+      }
+      memcpy(dev_ids, inputs, (size_t)rows * sizeof(uint32_t));
+      if (stage_commit_slot(1) || wait_slot_ops(e, 1))
+        return -1;
+      ++e->overlapped;
+      e->pos += rows;
+      const uint32_t *meta = stage_data(e->topk_meta);
+      if (!meta)
+        return fail(e->error, sizeof e->error, "unmapped topk_meta");
+      for (uint32_t r = 0; r < rows; ++r) {
+        verified[r] = meta[r];
+        if (verified[r] >= e->unpadded_vocab)
+          return fail(e->error, sizeof e->error, "nonfinite vocabulary logits");
+      }
+    } else {
+      if (run_verify_rows(e, inputs, rows, verified, count > 0, use_dspark))
+        return -1;
+    }
+    ++calls;
+    ++blocks;
+
+    if (e->sampling) {
+      int use_q = use_dspark && !copied && count > 0;
+      if (sample_verify_rows(e, count, use_q, guesses, verified, n, stops,
+                             stop_count))
+        return -1;
+    }
+
     uint32_t keep = 0;
-    while (keep < copied && verified[keep] == guesses[keep] &&
+    while (keep < count && verified[keep] == guesses[keep] &&
            !is_stop(stops, stop_count, guesses[keep]))
       ++keep;
 
-    if (keep < copied && run_restore(e, block_start, keep + 1))
+    if (use_dspark) {
+      e->pos = block_start + keep + 1u;
+      if (keep < count)
+        owed.restore_keep = keep + 1u;
+      owed.commit_pos = block_start;
+      owed.commit_rows = keep + 1u;
+    } else if (keep < count && run_restore(e, block_start, keep + 1u)) {
       return -1;
+    }
 
-    uint32_t emitted = keep + 1;
+    uint32_t emitted = keep + 1u;
     for (uint32_t i = 0; i < keep; ++i)
       out[n++] = guesses[i];
     out[n++] = verified[keep];
 
-    proposed += copied;
+    proposed += count;
     accepted += keep;
     if (copied) {
       ++c->blocks;
@@ -1585,6 +2139,16 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
         mark_seen(e, base[i]);
       copy_add(c, base[i]);
     }
+  }
+
+  // Flush any deferred rollback & DSpark context commit so resident state
+  // (for prefix reuse, snapshots, and parking) stays 100% synced at e->pos!
+  if (use_dspark && (owed.restore_keep || owed.commit_rows)) {
+    uint32_t ds_ops = 0;
+    if (build_dspark_block(e, &owed, e->pos, 0, NULL, e->ops, INK_MAX_OPS,
+                           &ds_ops) ||
+        submit_ops(e, e->ops, ds_ops))
+      return -1;
   }
 
   *out_n = n;
@@ -1618,7 +2182,13 @@ static int load_config(ink_engine *e, const char *directory) {
   e->d_rel = (uint32_t)json_integer_value(json_object_get(tc, "d_rel"));
   e->rel_extent = (uint32_t)json_integer_value(json_object_get(tc, "rel_extent"));
   e->window = (uint32_t)json_integer_value(json_object_get(tc, "sliding_window_size"));
-  e->ring_cap = e->window + INK_RING_PAD;
+  // Ring buffer must hold the entire live sliding window PLUS every new row
+  // written in a single prefill chunk (or R<=8 speculative verify block) so
+  // ink_prepare_heads_append never overwrites live keys before attention reads
+  // them or collides modulo ring_cap within a chunk.
+  uint32_t ring_pad =
+      e->options.chunk > INK_RING_PAD ? e->options.chunk : INK_RING_PAD;
+  e->ring_cap = e->window + ring_pad;
   e->n_experts = (uint32_t)json_integer_value(json_object_get(tc, "n_routed_experts"));
   e->top_k = (uint32_t)json_integer_value(json_object_get(tc, "num_experts_per_tok"));
   e->inter_size = (uint32_t)json_integer_value(json_object_get(tc, "intermediate_size"));
@@ -1892,10 +2462,11 @@ static int prewarm_inkling(ink_engine *e) {
   static const char *const kernels[] = {
       "clear_counts",
       "ink_embed_q4_norm", "ink_rmsnorm", "ink_copy_bf16", "ink_attn_res",
+      "ink_attn_res_norm",
       "ink_msg_down", "ink_msg_apply_norm",
-      "ink_affine_q4_r1", "ink_affine_q4_r2", "ink_affine_q4_r3",
-      "ink_affine_q4_r4", "ink_affine_q4_r5", "ink_affine_q4_r6",
-      "ink_affine_q4_r7", "ink_affine_q4_r8",
+      "quant_affine_q4_r1", "quant_affine_q4_r2", "quant_affine_q4_r3",
+      "quant_affine_q4_r4", "quant_affine_q4_r5", "quant_affine_q4_r6",
+      "quant_affine_q4_r7", "quant_affine_q4_r8", "quant_affine_q4_nax",
       "affine_staged_q4", "affine_short_batch",
       "ink_sconv_static", "ink_sconv_dynamic", "ink_sconv_restore",
       "ink_prepare_heads_append", "ink_prepare_heads_append_q4",
@@ -1903,11 +2474,19 @@ static int prewarm_inkling(ink_engine *e) {
       "kv_flash_prefill_d128_rel_sink_gate_q4",
       "kv_decode_gqa3_d128_rel_sink_bf16",
       "kv_decode_gqa3_d128_rel_sink_q4",
+      "kv_decode_gqa3_d128_rel_sink_gate_bf16",
+      "kv_decode_gqa3_d128_rel_sink_gate_q4",
+      "kv_decode_multirow_d128_rel_sink_bf16",
+      "kv_decode_multirow_d128_rel_sink_q4",
+      "kv_decode_multirow_d128_rel_sink_gate_bf16",
+      "kv_decode_multirow_d128_rel_sink_gate_q4",
       "kv_decode_reduce_gate_d128",
       "ink_moe_route_logits", "ink_moe_route_topk",
-      "ink_moe_nvfp4_glu", "ink_moe_nvfp4_down_combine",
-      "ink_moe_mxfp8_glu", "ink_moe_mxfp8_down_combine",
+      "quant_moe_nvfp4_glu_r1", "quant_moe_nvfp4_down_r1",
+      "quant_moe_mxfp8_glu_r1", "quant_moe_mxfp8_down_r1",
       "ink_moe_group_sort",
+      "quant_moe_nvfp4_glu_grouped_small", "quant_moe_nvfp4_down_grouped_small",
+      "quant_moe_mxfp8_glu_grouped_small", "quant_moe_mxfp8_down_grouped_small",
       "ink_moe_nvfp4_glu_grouped", "ink_moe_nvfp4_down_grouped",
       "ink_moe_mxfp8_glu_grouped", "ink_moe_mxfp8_down_grouped",
       "ink_moe_combine_slots",
@@ -1916,25 +2495,49 @@ static int prewarm_inkling(ink_engine *e) {
   };
   if (stage_compile_pipelines(kernels, (uint32_t)(sizeof kernels / sizeof *kernels)))
     return fail(e->error, sizeof e->error, "cannot compile Inkling2 pipelines");
+  if (e->dspark) {
+    uint32_t dkn = 0;
+    const char *const *dk = qd_dspark_kernels(&dkn);
+    if (stage_compile_pipelines(dk, dkn))
+      return fail(e->error, sizeof e->error, "cannot compile DSpark pipelines");
+  }
   if (stage_warm_residency() < 0)
     return fail(e->error, sizeof e->error, "cannot warm Inkling2 residency");
 
-  // Warm greedy R=1..8 variants (and restore variant if batch_verify).
+  // Warm greedy R=1..8 verify variants (and restore / DSpark variants).
   uint32_t max_r = e->options.batch_verify ? 8u : 1u;
+  int cap_ds = e->dspark ? 1 : 0;
   uint32_t cnt = 0;
   for (uint32_t r = 1; r <= max_r; ++r) {
-    if (build_forward(e, 0, r, 2, r > 1, e->ops, INK_MAX_OPS, &cnt))
+    if (build_forward(e, 0, r, 2, r > 1, cap_ds, e->ops, INK_MAX_OPS, &cnt))
       return -1;
-    ink_variant *v = find_variant(e, e->ops, cnt);
-    if (prepare_variant(e, v, e->ops, cnt))
+    ink_variant *v = find_variant(e, e->ops, cnt, NULL);
+    if (!v || prepare_variant(e, v, e->ops, cnt))
       return -1;
   }
-  if (e->options.batch_verify) {
+  if (e->options.batch_verify && !e->dspark) {
     if (build_restore(e, 1, e->ops, INK_MAX_OPS, &cnt))
       return -1;
-    ink_variant *v = find_variant(e, e->ops, cnt);
-    if (prepare_variant(e, v, e->ops, cnt))
+    ink_variant *v = find_variant(e, e->ops, cnt, NULL);
+    if (!v || prepare_variant(e, v, e->ops, cnt))
       return -1;
+  }
+  if (e->dspark && e->options.batch_verify) {
+    // Prewarm initial draft (commit=0) + common commit+draft variants so
+    // slot-0/slot-1 overlap engages from the very first speculative block!
+    for (uint32_t rest = 0; rest <= 1u; ++rest) {
+      for (uint32_t cr = 0; cr <= e->ds_max_drafts + 1u; ++cr) {
+        if (rest && !cr)
+          continue;
+        ds_owed o = {.restore_keep = rest ? 1u : 0u, .commit_pos = 0, .commit_rows = cr};
+        if (build_dspark_block(e, &o, 64, e->ds_max_drafts, NULL, e->ops,
+                               INK_MAX_OPS, &cnt))
+          return -1;
+        ink_variant *v = find_variant(e, e->ops, cnt, NULL);
+        if (!v || prepare_variant(e, v, e->ops, cnt))
+          return -1;
+      }
+    }
   }
   return 0;
 }
@@ -1943,6 +2546,7 @@ static void inkling2_close(qd_adapter *a) {
   ink_engine *e = (ink_engine *)a;
   if (!e)
     return;
+  qd_dspark_free(e->dspark);
   qd_weights_free(e->backbone);
   if (e->opened)
     stage_close();
@@ -1966,6 +2570,7 @@ static void inkling2_close(qd_adapter *a) {
     free(e->snaps[i].ids);
     free(e->snaps[i].conv_data);
     free(e->snaps[i].sliding_data);
+    free(e->snaps[i].dspark_local);
     free(e->snaps[i].logits);
   }
   for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
@@ -1976,12 +2581,13 @@ static void inkling2_close(qd_adapter *a) {
 static qd_adapter *inkling2_open(const char *directory, const char *metallib,
                                  const qd_engine_options *options, char *error,
                                  size_t error_size) {
-  if (options->depth) {
-    fail(error, error_size, "Inkling2 checkpoints do not include MTP draft heads");
-    return NULL;
-  }
   if (options->dflash_dir) {
     fail(error, error_size, "DFlash2 is not supported with Inkling2");
+    return NULL;
+  }
+  if (options->depth > QD_DSPARK_MAX_SLOTS) {
+    fail(error, error_size, "Inkling2 DSpark supports --mtp 1..%u",
+         QD_DSPARK_MAX_SLOTS);
     return NULL;
   }
   ink_engine *e = calloc(1, sizeof *e);
@@ -1990,6 +2596,8 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->options = *options;
+  if (e->options.depth > 0)
+    e->options.batch_verify = 1;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
   if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
@@ -2022,6 +2630,50 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     fail(error, error_size, "%s", e->error);
     inkling2_close((qd_adapter *)e);
     return NULL;
+  }
+
+  // Load standalone DSpark sidecar (mtp.safetensors) when batch_verify or --mtp N.
+  if (e->options.batch_verify || e->options.depth > 0) {
+    e->dspark_lm = (qd_dspark_lm){
+        .w = e->lm_head.w,
+        .s = e->lm_head.s,
+        .b = e->lm_head.b,
+        .k = e->hidden,
+        .vocab = e->unpadded_vocab,
+        .logit_cap = e->logit_cap,
+    };
+    qd_dspark_init ds_init = {
+        .max_rows = e->options.chunk > 8 ? e->options.chunk : 8,
+        .capacity = e->options.capacity,
+        .kv_cache_q4 = e->options.kv_cache_q4,
+        .dummy = e->dummy,
+        .vocab_seen = e->vocab_seen,
+    };
+    char ds_err[512] = {0};
+    e->dspark = qd_dspark_open(directory, &e->dspark_lm, &ds_init, ds_err,
+                               sizeof ds_err);
+    if (!e->dspark && (ds_err[0] || e->options.depth > 0)) {
+      fail(error, error_size, "%s",
+           ds_err[0] ? ds_err
+                     : "Inkling2 --mtp requires mtp.safetensors in model folder");
+      inkling2_close((qd_adapter *)e);
+      return NULL;
+    }
+    if (e->dspark) {
+      uint32_t trained = qd_dspark_block_size(e->dspark) - 1u;
+      e->ds_max_drafts =
+          (e->options.depth > 0 && e->options.depth < trained) ? e->options.depth
+                                                               : trained;
+      e->ds_anchor_embed = alloc_zero_buf(e, (size_t)e->hidden * 2u);
+      if (!e->ds_anchor_embed) {
+        fail(error, error_size, "%s", e->error);
+        inkling2_close((qd_adapter *)e);
+        return NULL;
+      }
+      e->ds_local_bytes = qd_dspark_local_bytes(e->dspark);
+      if (e->options.depth > 0)
+        e->options.batch_verify = 1;
+    }
   }
   e->bind_s = now() - t0;
 
@@ -2076,7 +2728,8 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   for (uint32_t c = 0; c < n_chunks; ++c) {
     double tc0 = now();
     int last = (c + 1 == n_chunks);
-    if (run_prefill_chunk(e, ids + done, e->chunks[c], last,
+    uint32_t rem_after = count - (done + e->chunks[c]);
+    if (run_prefill_chunk(e, ids + done, e->chunks[c], last, rem_after,
                           last ? &out[0] : NULL))
       return -1;
     e->chunk_s[c] = now() - tc0;
@@ -2086,6 +2739,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->first_id_s = first_at - start;
 
   double gpu0 = e->gpu_seconds;
+  uint32_t ov0 = e->overlapped;
   if (copy_init(e, e->options.copy_gram, e->options.copy_limit, ids, count,
                 count + tokens))
     return -1;
@@ -2095,6 +2749,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->generated = gen;
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
+  r->overlapped = e->overlapped - ov0;
   r->copy[0] = e->copy.blocks;
   r->copy[1] = e->copy.proposed;
   r->copy[2] = e->copy.accepted;
@@ -2157,6 +2812,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
         ink_snapshot *s = &e->snaps[best_s];
         copy_conv_all(e, s->conv_data, 0);
         copy_sliding_all(e, s->sliding_data, 0);
+        if (e->dspark && s->dspark_local)
+          qd_dspark_copy_local(e->dspark, s->dspark_local, 0);
         e->pos = s->len;
         from = s->len;
         first = e->sampling && s->has_logits
@@ -2169,6 +2826,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
         ink_snapshot *s = &e->snaps[best_s];
         copy_conv_all(e, s->conv_data, 0);
         copy_sliding_all(e, s->sliding_data, 0);
+        if (e->dspark && s->dspark_local)
+          qd_dspark_copy_local(e->dspark, s->dspark_local, 0);
         e->pos = s->len;
         from = s->len;
         r->reused = from;
@@ -2194,6 +2853,12 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
           copy_conv_all(e, p->conv_data, 0);
           copy_sliding_all(e, p->sliding_data, 0);
           copy_global_kv(e, p->global_data, p->len, 0);
+          if (e->dspark) {
+            if (p->dspark_local)
+              qd_dspark_copy_local(e->dspark, p->dspark_local, 0);
+            if (p->dspark_global)
+              qd_dspark_copy_global(e->dspark, p->dspark_global, p->len, 0);
+          }
           e->pos = p->len;
           from = p->len;
           r->reused = from;
@@ -2224,7 +2889,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     for (uint32_t c = 0; c < n_chunks; ++c) {
       double tc0 = now();
       int last = (c + 1 == n_chunks);
-      if (run_prefill_chunk(e, q->ids + done, e->chunks[c], last,
+      uint32_t rem_after = count - (done + e->chunks[c]);
+      if (run_prefill_chunk(e, q->ids + done, e->chunks[c], last, rem_after,
                             last ? &first : NULL))
         return -1;
       e->chunk_s[c] = now() - tc0;
@@ -2241,6 +2907,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   double first_at = now();
   r->first_id_s = first_at - begin;
   double gpu0 = e->gpu_seconds;
+  uint32_t ov0 = e->overlapped;
 
   uint32_t *out = malloc((size_t)tokens * sizeof(uint32_t));
   if (!out)
@@ -2263,6 +2930,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->generated = gen;
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
+  r->overlapped = e->overlapped - ov0;
   r->copy[0] = e->copy.blocks;
   r->copy[1] = e->copy.proposed;
   r->copy[2] = e->copy.accepted;
@@ -2296,6 +2964,8 @@ static const char *inkling2_error(const qd_adapter *a) {
 
 static const char *inkling2_draft_mode(const qd_adapter *a) {
   const ink_engine *e = (const ink_engine *)a;
+  if (e->dspark && e->options.batch_verify)
+    return e->options.copy_gram ? "dspark+copy" : "dspark";
   return (e->options.copy_gram && e->options.batch_verify) ? "copy" : "plain";
 }
 

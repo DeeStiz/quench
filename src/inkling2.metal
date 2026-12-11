@@ -346,6 +346,128 @@ kernel void ink_attn_res(device const B *blocks, device const uchar *partial_raw
   }
 }
 
+// Fused single-query BlockAttentionResidual + RMSNorm -> BF16 (bit-exact with
+// ink_attn_res(n_q=1) + ink_rmsnorm, eliminating the FP32 DRAM round-trip & barrier).
+// p: H, num_blocks(1..4), rows, block_row_stride, flags(bit0=partial_is_f32),
+//    norm_eps_bits, row_offset(for logits_mode==1 single-row final_norm).
+// Grid: (1, out_rows, 1), width 256.
+kernel void ink_attn_res_norm(device const B *blocks,
+                              device const uchar *partial_raw,
+                              device const float *query,
+                              device const B *norm_w, device B *out, PARAM,
+                              GROUP, LOCAL, SG, LANE) {
+  uint H = p[0], n_blk = p[1], blk_stride = p[3];
+  uint partial_f32 = p[4] & 1u;
+  float norm_eps = as_type<float>(p[5]);
+  uint row_off = p[6];
+  uint out_row = g.y;
+  uint row = row_off + out_row;
+  uint M = n_blk + 1u;
+  uint H4 = H >> 2;
+  constexpr float eps = 1e-6f;
+  float inv_sqrt_h = rsqrt(float(H));
+
+  threadgroup float sm_sq[8];
+  threadgroup float sm_q[8];
+  threadgroup float scores[5];
+  float4 cached[5][3];
+
+  for (uint m = 0; m < M; ++m) {
+    float sq = 0.0f;
+    float qdot = 0.0f;
+    uint k = 0;
+    if (m < n_blk) {
+      device const B4 *src =
+          (device const B4 *)(blocks + (ulong(m) * blk_stride + row) * H);
+      for (uint c4 = tid; c4 < H4; c4 += 256u) {
+        float4 v = float4(src[c4]);
+        cached[m][k++] = v;
+        sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+        float4 qv = ((device const float4 *)query)[c4];
+        qdot = fma(v.x, qv.x, fma(v.y, qv.y, fma(v.z, qv.z, fma(v.w, qv.w, qdot))));
+      }
+    } else if (partial_f32) {
+      device const float4 *src =
+          (device const float4 *)((device const float *)partial_raw + ulong(row) * H);
+      for (uint c4 = tid; c4 < H4; c4 += 256u) {
+        float4 v = src[c4];
+        cached[m][k++] = v;
+        sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+        float4 qv = ((device const float4 *)query)[c4];
+        qdot = fma(v.x, qv.x, fma(v.y, qv.y, fma(v.z, qv.z, fma(v.w, qv.w, qdot))));
+      }
+    } else {
+      device const B4 *src =
+          (device const B4 *)((device const B *)partial_raw + ulong(row) * H);
+      for (uint c4 = tid; c4 < H4; c4 += 256u) {
+        float4 v = float4(src[c4]);
+        cached[m][k++] = v;
+        sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+        float4 qv = ((device const float4 *)query)[c4];
+        qdot = fma(v.x, qv.x, fma(v.y, qv.y, fma(v.z, qv.z, fma(v.w, qv.w, qdot))));
+      }
+    }
+    sq = simd_sum(sq);
+    qdot = simd_sum(qdot);
+    if (!lane) {
+      sm_sq[sg] = sq;
+      sm_q[sg] = qdot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = sm_sq[0] + sm_sq[1] + sm_sq[2] + sm_sq[3] +
+                     sm_sq[4] + sm_sq[5] + sm_sq[6] + sm_sq[7];
+    float inv = rsqrt(total_sq / float(H) + eps);
+    for (uint j = 0; j < k; ++j)
+      cached[m][j] *= inv;
+    if (!tid) {
+      float tot = sm_q[0] + sm_q[1] + sm_q[2] + sm_q[3] +
+                  sm_q[4] + sm_q[5] + sm_q[6] + sm_q[7];
+      scores[m] = tot * inv * inv_sqrt_h;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (!tid) {
+    float mx = scores[0];
+    for (uint m = 1; m < M; ++m)
+      mx = max(mx, scores[m]);
+    float sum_e = 0.0f;
+    for (uint m = 0; m < M; ++m) {
+      float e = exp(scores[m] - mx);
+      scores[m] = e;
+      sum_e += e;
+    }
+    float inv_s = 1.0f / sum_e;
+    for (uint m = 0; m < M; ++m)
+      scores[m] *= inv_s;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  float4 mix[3];
+  float nsq = 0.0f;
+  uint k = 0;
+  for (uint c4 = tid; c4 < H4; c4 += 256u, ++k) {
+    float4 acc = float4(0.0f);
+    for (uint m = 0; m < M; ++m)
+      acc = fma(float4(scores[m]), cached[m][k], acc);
+    mix[k] = acc;
+    nsq = fma(acc.x, acc.x, fma(acc.y, acc.y, fma(acc.z, acc.z, fma(acc.w, acc.w, nsq))));
+  }
+  nsq = simd_sum(nsq);
+  if (!lane)
+    sm_sq[sg] = nsq;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total_n = sm_sq[0] + sm_sq[1] + sm_sq[2] + sm_sq[3] +
+                  sm_sq[4] + sm_sq[5] + sm_sq[6] + sm_sq[7];
+  float inv_n = rsqrt(total_n / float(H) + norm_eps);
+
+  device const B4 *w4 = (device const B4 *)norm_w;
+  device B4 *o4 = (device B4 *)(out + ulong(out_row) * H);
+  uint j = 0;
+  for (uint c4 = tid; c4 < H4; c4 += 256u, ++j)
+    o4[c4] = B4(mix[j] * inv_n * float4(w4[c4]));
+}
+
 // ---- Loop MessageController (rank-64 gated residual blend, multi-TG) -------
 // Stage 1: pair = [rms_norm(x), rms_norm(msg)] (BF16), hidden = pair @ down_w.T (FP32)
 // Parallelized across rank/4 = 16 threadgroups per row (4 simdgroups, 1 rank/SG)
@@ -1272,39 +1394,72 @@ kernel void ink_moe_mxfp8_down_combine(device const B *mid,
 // ---- Grouped Expert Prefill Kernels (NVFP4 & MXFP8 weight reuse!) ----------
 // Group all (row, k) assignments by expert id (0..127) so each expert's weights
 // are loaded once per 8 tokens instead of once per token!
-// Step 1: count & pack assignments per expert (host or tiny GPU prefix sum).
-// Here we run a 1-TG 128-thread GPU bucket-sort for up to 2048 * 8 = 16384 slots!
-// Buffers: (0: topk_ids [uint], 1: offsets [uint 129], 2: sorted_slots [uint])
-// p: total_slots (rows * top_k), E (128). Grid: (1, 1, 1), width 128.
+// Step 1: count & pack assignments per expert + emit compact active_experts[].
+// Buffers: (0: topk_ids, 1: offsets[E+1], 2: sorted_slots, 3: active_experts)
+// p: total_slots (rows * top_k), E (128), cap_active (0=unused, else <=128).
+// Grid: (1, 1, 1), width 128.
 kernel void ink_moe_group_sort(device const uint *topk_ids,
                                device uint *offsets, device uint *sorted_slots,
-                               PARAM, LOCAL) {
-  uint total = p[0], E = p[1];
-  threadgroup uint cnt[128];
-  threadgroup uint pos[128];
+                               device uint *active_experts, PARAM, LOCAL, SG,
+                               LANE) {
+  uint total = p[0], E = p[1], cap_act = p[2];
+  threadgroup uint sm_ids[64];
+  threadgroup uint sg_base[4];
+  threadgroup uint sg_act[4];
+  bool small = total <= 64u;
+  if (small) {
+    if (tid < total)
+      sm_ids[tid] = topk_ids[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   uint my_cnt = 0u;
   if (tid < E) {
-    for (uint s = 0; s < total; ++s)
-      if (topk_ids[s] == tid)
-        ++my_cnt;
-    cnt[tid] = my_cnt;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    uint run = 0u;
-    for (uint e = 0; e < E; ++e) {
-      offsets[e] = run;
-      pos[e] = run;
-      run += cnt[e];
+    if (small) {
+      for (uint s = 0; s < total; ++s)
+        my_cnt += uint(sm_ids[s] == tid);
+    } else {
+      for (uint s = 0; s < total; ++s)
+        my_cnt += uint(topk_ids[s] == tid);
     }
-    offsets[E] = run;
+  }
+  uint ex = simd_prefix_exclusive_sum(my_cnt);
+  uint sg_tot = simd_sum(my_cnt);
+  uint is_act = (tid < E && my_cnt > 0u) ? 1u : 0u;
+  uint act_ex = simd_prefix_exclusive_sum(is_act);
+  uint act_tot = simd_sum(is_act);
+  if (!lane) {
+    sg_base[sg] = sg_tot;
+    sg_act[sg] = act_tot;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < E) {
-    uint cursor = pos[tid];
-    for (uint s = 0; s < total; ++s)
-      if (topk_ids[s] == tid)
-        sorted_slots[cursor++] = s;
+  uint carry = 0u, act_carry = 0u;
+  for (uint s = 0; s < sg; ++s) {
+    carry += sg_base[s];
+    act_carry += sg_act[s];
+  }
+  uint my_off = ex + carry;
+  if (tid < E)
+    offsets[tid] = my_off;
+  if (tid == 0u)
+    offsets[E] = sg_base[0] + sg_base[1] + sg_base[2] + sg_base[3];
+  if (cap_act > 0u) {
+    uint total_act = sg_act[0] + sg_act[1] + sg_act[2] + sg_act[3];
+    if (is_act)
+      active_experts[act_ex + act_carry] = tid;
+    if (tid >= total_act && tid < cap_act)
+      active_experts[tid] = 0xFFFFFFFFu;
+  }
+  if (tid < E && my_cnt > 0u) {
+    uint cursor = my_off;
+    if (small) {
+      for (uint s = 0; s < total; ++s)
+        if (sm_ids[s] == tid)
+          sorted_slots[cursor++] = s;
+    } else {
+      for (uint s = 0; s < total; ++s)
+        if (topk_ids[s] == tid)
+          sorted_slots[cursor++] = s;
+    }
   }
 }
 
@@ -1731,21 +1886,22 @@ kernel void ink_moe_mxfp8_down_grouped(device const B *mid,
   }
 }
 
-// Combine per-slot grouped expert outputs into out[row, H] in FP32.
-// p: H(2304), rows, top_k(8). Grid: ((rows*H+255)/256, 1, 1), width 256.
+// Combine per-slot grouped expert outputs into out[row, H] in FP32 (vectorized B4).
+// p: H(2304, %4==0), rows, top_k(8). Grid: ((rows*(H/4)+255)/256, 1, 1), width 256.
 kernel void ink_moe_combine_slots(device const B *slot_out,
                                   device const float *weights, device B *out,
                                   PARAM, GLOBAL) {
-  uint H = p[0], rows = p[1], top_k = p[2];
-  uint total = rows * H;
+  uint H4 = p[0] >> 2, rows = p[1], top_k = p[2];
+  uint total = rows * H4;
   if (i >= total)
     return;
-  uint row = i / H;
-  uint c = i - row * H;
-  float sum = 0.0f;
+  uint row = i / H4;
+  uint c4 = i - row * H4;
+  device const B4 *s4 = (device const B4 *)slot_out;
+  float4 sum = float4(0.0f);
   for (uint k = 0; k < top_k; ++k) {
     uint slot = row * top_k + k;
-    sum = fma(float(slot_out[ulong(slot) * H + c]), weights[slot], sum);
+    sum = fma(float4(s4[ulong(slot) * H4 + c4]), float4(weights[slot]), sum);
   }
-  out[i] = B(sum);
+  ((device B4 *)out)[i] = B4(sum);
 }
