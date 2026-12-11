@@ -2,7 +2,7 @@
 
 The first target is the installed seven-shard **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** on the 48 GiB M5 Max. The intended Q6 comparison is **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp`** from the same publisher. Use each checkpoint’s original weights, guided by the upstream model card and the [Qwen4-35B-A3B vLLM serving recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B). [oQ4 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) · [oQ6 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp)
 
-The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 65,664 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](dflash-performance.md) used DFlash2 and NVFP4. oQ6 fit and throughput are unmeasured.
+The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](dflash-performance.md) used DFlash2 and NVFP4. oQ6 fit and throughput are unmeasured.
 
 ## Checkpoint contract
 
@@ -72,6 +72,10 @@ The engine gathers row pieces concurrently from mapped files. [PLE measurements]
   - *Prefill:* Deduplicate cold rows across all 128 shards and 3 tensor families, coalesce nearby cold rows within ~64 KiB windows into a single parallel `pread` thread-pool wave, and probe page residency with `mincore()` so evicted regions fall back to parallel `pread` instead of single-threaded major faults. Because prompt token IDs are known up front, prefetch chunk `k+1` during the 40-layer GPU pass of chunk `k`, leaving only chunk 0 on the critical path.
   - *Decode:* Batch-advise all ~48 touched pages for a token’s 16 n-gram rows with `MADV_WILLNEED` (or parallel async I/O) before copying, vectorize gathers per shard/tensor so NVMe overlaps reads into ~1 drive latency, and **overlap host PLE staging concurrently beside embeddings, RoPE setup, stream initialization, and Layer 0** (~0.55 ms of GPU work that does not touch PLE), synchronizing before the gather in `layers.1`.
 - **Optional interleaved `F_NOCACHE` row cache:** Provide an optional derived **interleaved n-gram cache file** packing each row’s `[weight | scales | biases]` contiguously (80 B at oQ4, 112 B at oQ6) to cut random SSD IOPS by 3×. Read with `F_NOCACHE` via parallel `pread` or `MTLIOCommandQueue` into an app-managed **bounded Zipfian LRU row cache**, sized independently of the 11.92 or 16.69 GiB on-disk table so OS unified buffer-cache bloat stays bounded on 48 GiB Macs. Measure cache misses, physical reads, and stalls on the GPU’s critical path.
+
+## Header inventory
+
+After `build/quench inspect CHECKPOINT`, run `$PY tools/qwen4_layout.py CHECKPOINT`. It checks affine matrix shapes against the configured defaults and overrides and counts packed bytes separately for PLE. On the installed oQ4 it found 128 Q4 group-32 PLE matrices, 123 other Q4 matrices, one Q6 output head and 624 Q8 matrices. Widening just those Q4 codes to six bits would add 5,120,114,688 bytes for PLE and 8,254,390,272 elsewhere. This estimate holds every scale, bias and other tensor fixed. A real oQ6 pack can use a different mix. Non-head Q6 matrices are reported as unqualified. The native PLE reader still expects 80-byte rows.
 
 ## What oQ6 could fit on 48 GiB
 

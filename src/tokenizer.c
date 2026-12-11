@@ -427,8 +427,12 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
       json_t *cfg = json_load_file(config_path, 0, NULL);
       const char *type = json_string_value(json_object_get(cfg, "model_type"));
+      const char *text_type = json_string_value(
+          json_object_get(json_object_get(cfg, "text_config"), "model_type"));
+      int q35 = (type && (!strcmp(type, "qwen3_5") || !strcmp(type, "qwen3_5_text"))) ||
+                (text_type && !strcmp(text_type, "qwen3_5_text"));
       t->format = type && !strcmp(type, "nemotron_h") ? QT_FORMAT_NEMOTRON_H
-                                                      : QT_FORMAT_INKLING2;
+                  : q35 ? QT_FORMAT_QWEN35 : QT_FORMAT_INKLING2;
       json_decref(cfg);
       return load_hf_bpe(t, path, error, size);
     }

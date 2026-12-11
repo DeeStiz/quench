@@ -37,11 +37,17 @@ qwen35-ops-test: build/stage_device.dylib build/stages.metallib
 # Whole-model parity on tiny synthetic checkpoints: Quench's outputs (GPU, short,
 # under the GPU guard), then the gates against a float32 oracle (CPU), with the
 # ACE stage heads from the pinned tokenizer (tokenizer files only).
-qwen35-parity-test: build/qwen35_cli build/quench-generate build/stages.metallib build/ace_head_cli
+qwen35-parity-test: build/quench-server build/qwen35_cli build/quench-generate build/stages.metallib build/ace_head_cli
 	$(QWEN35_PYTHON) tests/qwen35_reference.py "$(QWEN35_TMP)/model"
 	build/ace_head_cli "$(ACE_MODEL)/lm" 280845 > "$(QWEN35_TMP)/ace_heads.json"
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_parity_test.py run "$(QWEN35_TMP)/model" build "$(QWEN35_TMP)/parity" --ace-heads "$(QWEN35_TMP)/ace_heads.json"
 	$(QWEN35_PYTHON) tests/qwen35_parity_test.py check "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/parity" --ace-ref "$(ACE_MUSIC_REF)"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_affine_test.py "$(QWEN35_TMP)/model/plain"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_server_test.py "$(QWEN35_TMP)/model/ace" "$(ACE_MODEL)/lm"
+
+.PHONY: qwen35-chat-test
+qwen35-chat-test: build/chat_cli
+	$(QWEN35_PYTHON) tests/qwen35_chat_test.py "$(ACE_MODEL)/lm"
 
 # Two Qwen3.5 engines and the audio decoder borrowing one stage session
 # (GPU, short; tiny synthetic checkpoints from the parity fixture).

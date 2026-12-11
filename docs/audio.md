@@ -47,6 +47,8 @@ Chunking matches `iter_pcm` exactly:
 - Every chunk except the last stops `overlap / 2` frames early.
 - Decoding begins at `start_sample`, and chunks that end at or before it are skipped.
 
+Quench now limits each chunk to the latent frames that can affect the requested samples. It traces the interval back through the centred overlap-add, the 7×7 head, seven upsampling blocks and the pre-split block. Keeping whole frames preserves the FFT hop and convolution phases. Output chunk boundaries and zero padding are unchanged. [Decoder timings and exact replay](adapter-qualification.md#decoder-work).
+
 Upstream runs FP16 by default. Quench is F32 throughout, so it matches the FP32 path.
 
 **Lifecycle.** The host calls `stage_open` once, then `ace_decoder_open`. The decoder copies its

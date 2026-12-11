@@ -22,13 +22,13 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
-| `--capacity N` | 65,536 | Context positions, prompt plus output, up to 65,664 |
+| `--capacity N` | 65,536 | Context positions, prompt plus output, up to 131,200 |
 | `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request from zeroed state |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | For S seconds after a request, submit one small GPU dispatch a second so the next request does not pay the idle wake-up; 0 turns it off |
-| `--kv-cache bf16\|nvfp4` | bf16 | KV precision shared by all registered models. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
+| `--kv-cache bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 
@@ -55,11 +55,19 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - `GET /health` reports service health.
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
 
+### Qwen3.5 text chat
+
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Tool calls, media and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.
+
+For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. It expands packed matrices to BF16 once on open and retains mapped source spans. Budget for expanded weights. This path provides checkpoint compatibility without reducing runtime memory.
+
 ### Selecting a model
 
 For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
 
 An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
+
+The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
 Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode`, which reports the loaded configuration. For example, an Inkling adapter can support DSpark without a sidecar installed.
 
@@ -107,7 +115,7 @@ limit. Earlier forks without a matching prompt snapshot recompute from zero.
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
 - **One request at a time.** Other connections wait to be accepted. A client that disconnects, or stops reading for 30 s, ends its request after the current verification block.
-- **Context.** The default budget is 65,536 positions. Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. A longer prompt gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
+- **Context.** The default budget is 65,536 positions. Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above the configured capacity gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** A prompt that shares no reusable state zeroes the state first (about 0.08 s at full capacity).
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.

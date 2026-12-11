@@ -3,6 +3,19 @@
 #include <assert.h>
 
 int main(void) {
+  qd_dspark_feedback narrow = {0}, wide = {0}, misses = {0};
+  for (uint32_t i = 0; i < 12; ++i) {
+    assert(!wide.resume && !misses.resume);
+    qd_dspark_observe(&narrow, 2, 1, 2 * i + 2);
+    qd_dspark_observe(&wide, 7, 1, 2 * i + 2);
+    qd_dspark_observe(&misses, 1, 0, i + 1);
+  }
+  assert(!narrow.resume && wide.resume == 56 && misses.resume == 44);
+  assert(!wide.offered && !wide.hits && !wide.blocks);
+  for (uint32_t i = 0; i < 12; ++i)
+    qd_dspark_observe(&wide, 7, 5, 56 + 6 * (i + 1));
+  assert(wide.resume == 56); // a productive window does not extend the pause
+
   static const uint16_t zero[2 * QD_DFLASH_RANK];
   const qd_dflash df = {.vocab_size = 2, .pred_cb = zero, .succ_cb = zero};
   uint16_t h[7 * QD_DFLASH_RANK] = {0};

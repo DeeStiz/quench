@@ -320,6 +320,39 @@ static float bf16_value(const uint8_t *p) {
   return f;
 }
 
+// Expand once, after all shards are mapped. The kernels and cache stay BF16.
+// Read bytes so unaligned tensors and little-endian nibble order agree.
+static int expand_affine(q35_engine *e) {
+  for (uint32_t i = 0; i < e->m.count; ++i) {
+    const q35_tensor *t = &e->m.tensors[i];
+    if (!t->bits)
+      continue;
+    const uint8_t *w = stage_mapped_data(e->handles[i]);
+    const uint8_t *scale = stage_mapped_data(e->handles[t->scale_index]);
+    const uint8_t *bias = stage_mapped_data(e->handles[t->bias_index]);
+    uint32_t group = e->c.quant_group, per_byte = 8 / t->bits;
+    if (!w || !scale || !bias || t->bytes > SIZE_MAX / (2 * per_byte))
+      return fail(e->error, sizeof e->error, "invalid affine data for %s", t->name);
+    size_t count = t->bytes * per_byte;
+    int h = stage_buffer(count * sizeof(uint16_t));
+    uint16_t *out = h < 0 ? NULL : stage_data((unsigned)h);
+    if (!out)
+      return fail(e->error, sizeof e->error, "cannot expand %s", t->name);
+    for (size_t j = 0; j < count; j += group) {
+      float a = bf16_value(scale + 2 * (j / group));
+      float b = bf16_value(bias + 2 * (j / group));
+      for (size_t x = j; x < j + group; ++x) {
+        uint32_t code = w[x / per_byte] >> (x % per_byte * t->bits);
+        out[x] = q35_bf16_bits(fmaf((float)(code & ((1u << t->bits) - 1)), a, b));
+      }
+    }
+    if (stage_seal_buffer((unsigned)h))
+      return fail(e->error, sizeof e->error, "cannot seal %s", t->name);
+    e->handles[i] = (uint32_t)h;
+  }
+  return 0;
+}
+
 // flash_loop._Loop: step = softplus(f32(dt_bias)); scale = bf16(step);
 // decay = bf16(exp(-step * exp(f32(log_a)))). MLX softplus is
 // logaddexp(x, 0) in F32.
@@ -1109,7 +1142,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   }
   double t0 = now();
   if (!st)
-    st = bind_weights(e, directory) || bind_roles(e) ||
+    st = bind_weights(e, directory) || expand_affine(e) || bind_roles(e) ||
          (e->loop.present && loop_constants(e)) || alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->error);
@@ -1162,7 +1195,7 @@ static const char *q35_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_qwen35_adapter_ops = {
     .arch = QD_ARCH_QWEN35,
-    .capabilities = QD_CAP_SAMPLING,
+    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING,
     .name = "qwen3_5",
     .open = q35_open,
     .close = q35_close,

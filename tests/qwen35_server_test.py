@@ -1,0 +1,63 @@
+"""Probe plain Qwen3.5 chat using the wide-vocabulary synthetic fixture."""
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import urlopen
+
+from server_test import post
+
+
+def check(base):
+    with urlopen(base + "/models", timeout=5) as response:
+        info = json.load(response)["data"][0]["quench"]
+    assert info["architecture"] == "qwen3_5" and info["kv_cache"] == "bf16", info
+    assert set(info["capabilities"]) == {"chat", "sampling"}, info
+    body = dict(messages=[dict(role="user", content="Say hello")], max_tokens=5, temperature=0)
+    for request in (body, dict(body, enable_thinking=True, stream=True),
+                    dict(body, seed=123, temperature=0.7)):
+        status, raw = post(base, request, timeout=10)
+        assert status == 200, raw
+        if request.get("stream"):
+            assert "[DONE]" in raw, raw
+        else:
+            assert json.loads(raw)["usage"]["completion_tokens"] > 0, raw
+    assert post(base, dict(body, tools=[{"type": "function"}]))[0] == 400
+
+
+def run(root, fixture, tokenizer):
+    # Use ACE vocabulary IDs without its music loop or any real weights.
+    for name in ["config.json", "model.safetensors"]:
+        (root / name).symlink_to((fixture / name).resolve())
+    (root / "tokenizer.json").symlink_to((tokenizer / "tokenizer.json").resolve())
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+    url = "http://127.0.0.1:" + port
+    proc = subprocess.Popen(["build/quench-server", root, "--model-name", "q35",
+                             "--capacity", "512", "--port", port])
+    try:
+        for _ in range(120):
+            assert proc.poll() is None, "Qwen3.5 server exited"
+            try:
+                urlopen(url + "/health", timeout=2).close()
+                break
+            except OSError:
+                time.sleep(0.25)
+        else:
+            raise TimeoutError("Qwen3.5 server did not start")
+        check(url + "/v1")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+with tempfile.TemporaryDirectory(dir="build") as tmp:
+    run(Path(tmp), Path(sys.argv[1]), Path(sys.argv[2]))
