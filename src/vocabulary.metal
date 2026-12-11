@@ -379,11 +379,12 @@ static inline uint tg_prefix_256(uint val, uint sg, uint lane,
   return local + sg_totals[sg];
 }
 
-static inline void bitonic_sort_64(threadgroup float *vals,
+template <uint K>
+static inline void bitonic_sort_topk(threadgroup float *vals,
                                    threadgroup uint *ids, uint tid) {
-  for (uint k = 2; k <= 64; k <<= 1) {
+  for (uint k = 2; k <= K; k <<= 1) {
     for (uint j = k >> 1; j > 0; j >>= 1) {
-      if (tid < 64) {
+      if (tid < K) {
         uint ixj = tid ^ j;
         if (ixj > tid) {
           float va = vals[tid], vb = vals[ixj];
@@ -414,10 +415,11 @@ struct TopKScratch {
   uint ids[64];
 };
 
-// Exact top-64 extraction over `iters` (<= 16) keys per thread across 256
+// Exact top-K extraction over `iters` (<= 16) keys per thread across 256
 // threads, breaking ties by lowest ID. `fine_bits` enables lower-16-bit passes
 // when FP32 presence penalties may split a BF16 bucket.
-static inline void tg_extract_topk64(const thread uint *keys,
+template <uint K>
+static inline void tg_extract_topk(const thread uint *keys,
                                      const thread uint *ids, uint iters,
                                      bool fine_bits, bool ordered_ids,
                                      uint tid, uint sg, uint lane,
@@ -425,7 +427,7 @@ static inline void tg_extract_topk64(const thread uint *keys,
   uint prefix = 0u, mask_above = 0u, above = 0u, eq = 0u;
   bool all_fit = false;
   for (uint pass = 0; pass < 4; ++pass) {
-    if (pass >= 2 && (!fine_bits || above + eq <= 64u)) break;
+    if (pass >= 2 && (!fine_bits || above + eq <= K)) break;
     uint shift = 24u - pass * 8u;
     atomic_store_explicit(&s.hist[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -438,7 +440,7 @@ static inline void tg_extract_topk64(const thread uint *keys,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint h = atomic_load_explicit(&s.hist[255u - tid], memory_order_relaxed);
     uint before = tg_prefix_256(h, sg, lane, s.sg_totals, s.total);
-    uint need = 64u - above;
+    uint need = K - above;
     if (tid == 0) { s.bin = 0u; s.above = above; s.eq = 0u; s.found = 0u; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (before < need && before + h >= need) {
@@ -456,19 +458,19 @@ static inline void tg_extract_topk64(const thread uint *keys,
     mask_above |= (0xFFu << shift);
     above = s.above;
     eq = s.eq;
-    if (above + eq <= 64u) break;
+    if (above + eq <= K) break;
   }
 
-  if (tid < 64) { s.vals[tid] = -INFINITY; s.ids[tid] = 0xFFFFFFFFu; }
+  if (tid < K) { s.vals[tid] = -INFINITY; s.ids[tid] = 0xFFFFFFFFu; }
   if (tid == 0) atomic_store_explicit(&s.out_n, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  if (all_fit || above + eq <= 64u) {
+  if (all_fit || above + eq <= K) {
     for (uint it = 0; it < iters; ++it) {
       uint k = keys[it];
       if (k != 0u && (k & mask_above) >= prefix) {
         uint pos = atomic_fetch_add_explicit(&s.out_n, 1u, memory_order_relaxed);
-        if (pos < 64u) {
+        if (pos < K) {
           s.vals[pos] = sort_key_to_float(k);
           s.ids[pos] = ids[it];
         }
@@ -478,12 +480,12 @@ static inline void tg_extract_topk64(const thread uint *keys,
     return;
   }
 
-  // Strictly above cutoff: all `above` (< 64) items fit.
+  // Strictly above cutoff: all `above` (< K) items fit.
   for (uint it = 0; it < iters; ++it) {
     uint k = keys[it];
     if (k != 0u && (k & mask_above) > prefix) {
       uint pos = atomic_fetch_add_explicit(&s.out_n, 1u, memory_order_relaxed);
-      if (pos < 64u) {
+      if (pos < K) {
         s.vals[pos] = sort_key_to_float(k);
         s.ids[pos] = ids[it];
       }
@@ -491,14 +493,14 @@ static inline void tg_extract_topk64(const thread uint *keys,
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Tie-overflow at `prefix`: pick the `rem = 64 - above` lowest-ID items.
+  // Tie-overflow at `prefix`: pick the `rem = K - above` lowest-ID items.
   if (ordered_ids) {
     uint taken = above;
-    for (uint it = 0; it < iters && taken < 64u; ++it) {
+    for (uint it = 0; it < iters && taken < K; ++it) {
       uint k = keys[it];
       uint match = (k != 0u && (k & mask_above) == prefix) ? 1u : 0u;
       uint off = tg_prefix_256(match, sg, lane, s.sg_totals, s.total);
-      if (match && taken + off < 64u) {
+      if (match && taken + off < K) {
         s.vals[taken + off] = sort_key_to_float(k);
         s.ids[taken + off] = ids[it];
       }
@@ -509,7 +511,7 @@ static inline void tg_extract_topk64(const thread uint *keys,
   }
 
   // Unordered IDs (pass 2): ascending 3-pass radix on 24-bit unique token ID.
-  uint rem = 64u - above;
+  uint rem = K - above;
   uint id_pref = 0u, id_mask = 0u, id_less = 0u;
   for (uint pass = 0; pass < 3; ++pass) {
     uint shift = 16u - pass * 8u;
@@ -542,7 +544,7 @@ static inline void tg_extract_topk64(const thread uint *keys,
     uint k = keys[it];
     if (k != 0u && (k & mask_above) == prefix && ids[it] <= id_pref) {
       uint pos = atomic_fetch_add_explicit(&s.out_n, 1u, memory_order_relaxed);
-      if (pos < 64u) {
+      if (pos < K) {
         s.vals[pos] = sort_key_to_float(k);
         s.ids[pos] = ids[it];
       }
@@ -551,8 +553,9 @@ static inline void tg_extract_topk64(const thread uint *keys,
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Pass 1: extract exact per-block top-64 logits (applying optional `seen`
+// Pass 1: extract exact per-block top-K logits (applying optional `seen`
 // presence penalty on GPU). Grid: (blocks, rows, 1), width 256.
+template <uint K>
 kernel void vocab_topk_pass1(device const bfloat *logits,
                              device const uint *seen,
                              device float *out_vals,
@@ -598,10 +601,10 @@ kernel void vocab_topk_pass1(device const bfloat *logits,
   if (simd_any(bad) && lane == 0)
     atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
 
-  tg_extract_topk64(keys, ids, iters, apply_seen != 0u, true, tid, sg, lane, s);
+  tg_extract_topk<K>(keys, ids, iters, apply_seen != 0u, true, tid, sg, lane, s);
 
-  uint dst = (row * blocks + block) * 64u;
-  if (tid < 64) {
+  uint dst = (row * blocks + block) * K;
+  if (tid < K) {
     out_vals[dst + tid] = s.vals[tid];
     out_ids[dst + tid] = s.ids[tid];
   }
@@ -610,8 +613,9 @@ kernel void vocab_topk_pass1(device const bfloat *logits,
         atomic_load_explicit(&tg_bad, memory_order_relaxed);
 }
 
-// Pass 2: merge per-block top-64 into sorted global top-64 per row.
+// Pass 2: merge per-block top-K into sorted global top-K per row.
 // Grid: (1, rows, 1), width 256.
+template <uint K>
 kernel void vocab_topk_pass2(device const float *in_vals,
                              device const uint *in_ids,
                              device const uint *in_bad,
@@ -625,7 +629,7 @@ kernel void vocab_topk_pass2(device const float *in_vals,
                              uint lane [[thread_index_in_simdgroup]]) {
   uint blocks = p[0], apply_seen = p[1];
   uint row = g.y;
-  uint total = blocks * 64u;
+  uint total = blocks * K;
   uint iters = (total + 255u) / 256u;
   uint src = row * total;
 
@@ -651,18 +655,32 @@ kernel void vocab_topk_pass2(device const float *in_vals,
   if (simd_any(bad) && lane == 0)
     atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
 
-  tg_extract_topk64(keys, ids, iters, apply_seen != 0u, false, tid, sg, lane, s);
-  bitonic_sort_64(s.vals, s.ids, tid);
+  tg_extract_topk<K>(keys, ids, iters, apply_seen != 0u, false, tid, sg, lane, s);
+  bitonic_sort_topk<K>(s.vals, s.ids, tid);
 
-  if (tid < 64) {
-    out_vals[row * 64u + tid] = s.vals[tid];
-    out_ids[row * 64u + tid] = s.ids[tid];
+  if (tid < K) {
+    out_vals[row * K + tid] = s.vals[tid];
+    out_ids[row * K + tid] = s.ids[tid];
   }
   if (tid == 0) {
     uint any_bad = atomic_load_explicit(&tg_bad, memory_order_relaxed);
     out_meta[row] = (any_bad || !isfinite(s.vals[0])) ? 0xFFFFFFFFu : s.ids[0];
   }
 }
+
+// DFlash2 uses compact top-16 rows in both passes. Target sampling
+// and the other draft heads retain the original top-64 layout.
+#define VOCAB_TOPK(K, NAME)                                                   \
+  template [[host_name("vocab_topk_pass1" NAME)]] kernel void vocab_topk_pass1<K>(      \
+      device const bfloat *, device const uint *, device float *, device uint *, \
+      device uint *, constant uint *, uint3, uint, uint, uint);               \
+  template [[host_name("vocab_topk_pass2" NAME)]] kernel void vocab_topk_pass2<K>(      \
+      device const float *, device const uint *, device const uint *,         \
+      device float *, device uint *, device uint *, constant uint *, uint3,   \
+      uint, uint, uint);
+VOCAB_TOPK(64, "")
+VOCAB_TOPK(16, "_16")
+#undef VOCAB_TOPK
 
 // Draft head pass 2 + stochastic draw from filtered top-64 q distribution,
 // writing draft_token[i] for chained drafting and saving q's normalized
@@ -716,7 +734,7 @@ kernel void vocab_topk_sample(device const float *in_vals,
   if (simd_any(bad) && lane == 0)
     atomic_store_explicit(&tg_bad, 1u, memory_order_relaxed);
 
-  tg_extract_topk64(keys, ids, iters, apply_seen, false, tid, sg, lane, s);
+  tg_extract_topk<64>(keys, ids, iters, apply_seen, false, tid, sg, lane, s);
 
   // Penalize earlier chained draft tokens from this same submission if not
   // already marked in `seen`.
@@ -730,7 +748,7 @@ kernel void vocab_topk_sample(device const float *in_vals,
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  bitonic_sort_64(s.vals, s.ids, tid);
+  bitonic_sort_topk<64>(s.vals, s.ids, tid);
 
   if (tid == 0) {
     uint any_bad = atomic_load_explicit(&tg_bad, memory_order_relaxed);

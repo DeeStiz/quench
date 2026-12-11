@@ -926,13 +926,13 @@ kernel void dspark_sample_topk(device const float *topk_vals,
       q_probs_all[step * 64u + i] = i < n ? (probs[i] * inv) : 0.0f;
     }
     // T=1 confidence over top-64 for adaptive verify block sizing.
-    float sum1 = 0.0f, wpick1 = 0.0f;
+    float sum1 = 0.0f, confidence = 0.0f;
     for (uint i = 0; i < m; ++i) {
       float w1 = exp(vals[i] - peak);
       sum1 += w1;
-      if (i == pick)
-        wpick1 = w1;
+      if (i < n)
+        confidence += w1 * probs[i] * inv;
     }
-    slot_conf[step] = sum1 > 0.0f ? (wpick1 / sum1) : 0.0f;
+    slot_conf[step] = sum1 > 0.0f ? (confidence / sum1) : 0.0f;
   }
 }

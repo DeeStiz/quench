@@ -58,7 +58,7 @@ typedef struct {
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
-#define QD_ENGINE_MAX_CAPACITY 65536u
+#define QD_ENGINE_MAX_CAPACITY 65664u
 #define QD_ENGINE_COPY_LIMIT 7
 
 typedef struct {
@@ -91,7 +91,7 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);
 // tokens IDs into out, the first from prefill. The prompt and output must
-// stay within QD_POSITION_LIMIT positions (65,536) and the capacity. Each request after the
+// stay within QD_POSITION_LIMIT positions (65,664) and the capacity. Each request after the
 // first zeroes the state (reset_s); after a failed request the engine refuses
 // more.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,

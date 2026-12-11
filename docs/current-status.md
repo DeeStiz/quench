@@ -1,6 +1,6 @@
 # Current implementation and performance
 
-Status as of December 10, 2026 (PRs through #110). This page summarizes what runs and what has been measured. Linked reports hold configurations and earlier measurements; stage-gate reports record decisions as they were made.
+The [December 11 DFlash2 report](dflash-performance.md) covers the latest cache and verification changes. Earlier measurements below are from December 10, 2026 (PRs through #110). This page summarizes what runs and what has been measured. Linked reports hold configurations and earlier measurements; stage-gate reports record decisions as they were made.
 
 ## What runs
 
@@ -11,7 +11,7 @@ Everything below runs on the 48 GiB M5 Max with the `TokenAI-zer/Qwen4-35B-A3B-a
 - **Loading.** C parses the checkpoint index and shard headers, maps the weights, binds them to the graphs, prewarms the graphs and makes the weights resident. The same parser serves the `build/quench` inspector.
 - **Prefill.** Chunks of up to 2,048 rows. File-backed PLE rows are read concurrently. Graph scratch sizes are rounded to powers of two so graphs share buffers, and a 6 GiB cap stops a graph before submission.
 - **Decode.** A C loop replays saved graphs, with optional MTP drafting at depths 1–3. The target verifier always uses the full vocabulary.
-- **Context.** Up to position 65,536. From 2,052 keys, attention is sparse over selected index blocks.
+- **Context.** The server defaults to 65,536 positions. The native limit is 65,664. From 2,052 keys, attention is sparse over selected index blocks.
 
 ### `build/quench-generate` ([commands](fixed-token-generation.md), [engine](native-engine.md))
 

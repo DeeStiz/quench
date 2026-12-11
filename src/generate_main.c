@@ -188,6 +188,11 @@ int main(int argc, char **argv) {
   // engine's I/O buffers for the prompt instead.
   if (o.chunk > count)
     o.chunk = count;
+  if ((uint64_t)count + tokens - 1 > QD_ENGINE_MAX_CAPACITY) {
+    fprintf(stderr, "the request must stay below position %u\n", QD_ENGINE_MAX_CAPACITY);
+    free(ids);
+    return 1;
+  }
   o.capacity = count + tokens - 1;
   int thermal[2] = {stage_thermal(), 0};
   char error[512];

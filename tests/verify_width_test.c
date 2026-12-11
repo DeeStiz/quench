@@ -1,0 +1,37 @@
+// Exercise the production selector with tiny synthetic codebooks.
+#include "../src/dflash.c"
+#include <assert.h>
+
+int main(void) {
+  static const uint16_t zero[2 * QD_DFLASH_RANK];
+  const qd_dflash df = {.vocab_size = 2, .pred_cb = zero, .succ_cb = zero};
+  uint16_t h[7 * QD_DFLASH_RANK] = {0};
+  uint32_t candidates[7 * 16] = {0}, drafts[7];
+  float scores[7 * 16], conf[7], uniforms[7] = {0}, q[7 * 16];
+  for (int i = 0; i < 7; ++i) {
+    for (int k = 0; k < 16; ++k)
+      scores[i * 16 + k] = -INFINITY;
+    candidates[i * 16 + 1] = 1;
+    scores[i * 16] = i == 2 ? logf(9) : logf(1.5f);
+    scores[i * 16 + 1] = 0;
+  }
+  // p == q: the third output must have probability .90, even when
+  // inclusion is borderline. Vary the third draw over a uniform grid.
+  unsigned common = 0, width = 0;
+  for (unsigned i = 0; i < 10000; ++i) {
+    uniforms[2] = ((float)i + .5f) / 10000;
+    qd_dflash_select(&df, 0, candidates, scores, 16, h, 0, 1, uniforms, drafts, q, conf);
+    unsigned rows = qd_dflash_choose_rows(conf, 4, 3, 1);
+    if (!i)
+      width = rows;
+    assert(width == rows && fabsf(conf[2] - .82f) < 1e-5f);
+    assert(rows == 4);
+    common += drafts[2] == 0;
+  }
+  assert(common == 9000);
+  // Never revisit a rejected slot using later, conditional predictions.
+  float tail[7] = {.6f, .6f, .4f, 1, 1, 1, 1};
+  for (unsigned n = 4; n <= 8; ++n)
+    assert(qd_dflash_choose_rows(tail, n, 3, 1) == 3);
+  puts("sampled width: 9000/10000, independent of draw and suffix");
+}

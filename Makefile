@@ -1,6 +1,9 @@
 CC = clang
 PYTHON ?= python3.15
 CPPFLAGS += -Iinclude
+ifeq ($(shell uname -s),Linux)
+CPPFLAGS += -D_DEFAULT_SOURCE
+endif
 CFLAGS += -std=c23 -Wall -Wextra -Wconversion -O2
 JSON_CFLAGS = $(shell pkg-config --cflags jansson)
 JSON_LIBS = $(shell pkg-config --libs jansson)
@@ -27,6 +30,14 @@ build/chat_cli: tests/chat_cli.c src/chat.c src/chat.h src/tokenizer.c src/token
 .PHONY: tokenizer-test
 tokenizer-test: build/tokenizer_cli
 	$(PYTHON) tests/tokenizer_test.py $(MODEL) build/tokenizer_cli
+
+# The selector test links the native drafter with Darwin dead stripping.
+build/verify_width_test: tests/verify_width_test.c src/dflash.c src/dflash.h src/decode_graph.h src/engine.h src/verify_width.h | build
+	$(CC) $(CFLAGS) $(JSON_CFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
+
+.PHONY: verify-width-test
+verify-width-test: build/verify_width_test
+	build/verify_width_test
 
 # Streamed requests with prefix reuse against a fresh engine (GPU).
 .PHONY: reuse-test
@@ -89,7 +100,7 @@ STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air
 stage-probe: build/stage_device.dylib build/stages.metallib
 
 ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/dspark.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c src/nemotron_h.c src/nemotron_h_config.c
-ENGINE_HEADERS := src/checkpoint.h src/decode_graph.h src/dflash.h src/dspark.h src/engine.h src/adapter.h src/inkling2.h src/nemotron_h.h
+ENGINE_HEADERS := src/verify_width.h src/checkpoint.h src/decode_graph.h src/dflash.h src/dspark.h src/engine.h src/adapter.h src/inkling2.h src/nemotron_h.h
 
 build/stage_device.dylib: $(ENGINE_SOURCES) $(ENGINE_HEADERS) | build
 	$(CC) -std=c23 -O2 -Wall -Wextra -Werror -dynamiclib -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal $(ENGINE_SOURCES) $(JSON_LIBS) -o $@

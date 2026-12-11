@@ -86,10 +86,10 @@ def main() -> int:
     a3 = x.run(A + a1["out"] + MORE + a2["out"] + MORE, 16, True)
     check("A's third turn continues its second", a3["source"] == PARKED and a3["reused"] == len(A) + len(a1["out"]) + len(MORE) + a2["generated"] - 1,
           f"source {a3['source']} reused {a3['reused']}")
-    # Repeating A's third prompt exactly replays its first ID and parks the
-    # deeper live state on the way; the copy time is the cost.
+    # A same-budget greedy retry must not park a duplicate live suffix.
     a3x = x.run(A + a1["out"] + MORE + a2["out"] + MORE, 16, True)
-    check("exact repeat", a3x["source"] == EXACT and a3x["out"] == a3["out"],
+    check("exact repeat", a3x["source"] == EXACT and a3x["out"] == a3["out"] and
+          a3x["parked_bytes"] == a3["parked_bytes"],
           f"source {a3x['source']}, park {a3x['park_s']:.3f} s, {a3x['parked']} parked {a3x['parked_bytes'] / 2**20:.0f} MiB")
     x.close()
 

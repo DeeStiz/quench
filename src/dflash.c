@@ -6,6 +6,7 @@
 // touches only ~60 KB of codebook rows on CPU (~10 us). All 79 active GPU
 // tensors (536 MB) are mapped as two contiguous stage_map_file spans.
 #include "dflash.h"
+#include "verify_width.h"
 #include "decode_graph.h"
 
 #include <errno.h>
@@ -414,6 +415,7 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
     }
 
     uint32_t pick = 0;
+    double weights[QD_DFLASH_TOPK] = {0};
     if (greedy) {
       float best = -INFINITY;
       for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c) {
@@ -436,20 +438,21 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
       for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c)
         if (scores[c] > peak)
           peak = scores[c];
-      double w[QD_DFLASH_TOPK], sum = 0.0;
+      double sum = 0.0;
       for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c) {
-        w[c] = isfinite(scores[c]) ? exp((double)(scores[c] - peak) / (double)t) : 0.0;
-        sum += w[c];
+        weights[c] = isfinite(scores[c]) ? exp((double)(scores[c] - peak) / (double)t) : 0.0;
+        sum += weights[c];
       }
       double inv = sum > 0.0 ? 1.0 / sum : 0.0;
-      if (q_probs) {
-        for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c)
-          q_probs[slot * QD_DFLASH_TOPK + c] = (float)(w[c] * inv);
+      for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c) {
+        weights[c] *= inv;
+        if (q_probs)
+          q_probs[slot * QD_DFLASH_TOPK + c] = (float)weights[c];
       }
-      double u = (double)uniforms[slot] * sum;
+      double u = (double)uniforms[slot];
       pick = QD_DFLASH_TOPK - 1;
       for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c) {
-        if ((u -= w[c]) < 0.0) {
+        if ((u -= weights[c]) < 0.0) {
           pick = c;
           break;
         }
@@ -461,17 +464,18 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
       for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c)
         if (scores[c] > peak1)
           peak1 = scores[c];
-      double sum1 = 0.0, w_pick = 0.0;
+      // Expected T=1 confidence under the proposal, independent of this
+      // slot's draw. Later slots can still depend on this draw.
+      double sum1 = 0.0, confidence = 0.0;
       if (isfinite(peak1)) {
         for (uint32_t c = 0; c < QD_DFLASH_TOPK; ++c) {
           double wc =
               isfinite(scores[c]) ? exp((double)(scores[c] - peak1)) : 0.0;
           sum1 += wc;
-          if (c == pick)
-            w_pick = wc;
+          confidence += wc * (greedy ? (double)(c == pick) : weights[c]);
         }
       }
-      slot_conf[slot] = sum1 > 0.0 ? (float)(w_pick / sum1) : 0.0f;
+      slot_conf[slot] = sum1 > 0.0 ? (float)(confidence / sum1) : 0.0f;
     }
 
     uint32_t chosen = cids[pick];
@@ -491,33 +495,6 @@ uint32_t qd_dflash_choose_rows(const float *slot_conf, uint32_t max_rows,
   // Re-encoding a different prewarmed verification width adds ~0.020 * T(3).
   // Under rejection sampling (min(1, p/q)), low-confidence tail picks still
   // accept ~15-25% of the time, so lift the floor slightly when sampling.
-  const double alpha = sampling ? 0.82 : 0.95;
-  const double floor_p = sampling ? 0.15 : 0.0;
-  const double slope = 0.082;
-  const double switch_cost = 0.020;
-  uint32_t best_r = max_rows;
-  double best_rate = -1.0;
-  double reach = 1.0, expected = 1.0;
-  for (uint32_t r = 1; r <= max_rows; ++r) {
-    if (r >= 2) {
-      double p = floor_p + alpha * (double)slot_conf[r - 2];
-      if (p < 0.0)
-        p = 0.0;
-      else if (p > 1.0)
-        p = 1.0;
-      reach *= p;
-      expected += reach;
-    }
-    if (r >= 3) {
-      double cost = 1.0 + slope * (double)(r - 3);
-      if (r != pre_rows)
-        cost += switch_cost;
-      double rate = expected / cost;
-      if (rate > best_rate) {
-        best_rate = rate;
-        best_r = r;
-      }
-    }
-  }
-  return best_r;
+  return qd_verify_width(slot_conf, 3, max_rows, pre_rows, sampling,
+                         0.82, 0.082, 0.020);
 }

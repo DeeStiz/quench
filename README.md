@@ -37,6 +37,7 @@ The inspector validates the checkpoint index, shard headers, tensor shapes and b
 | Document | Covers |
 | --- | --- |
 | [Current status](docs/current-status.md) | What runs, how correctness is checked, measured performance, next steps |
+| [DFlash2 performance](docs/dflash-performance.md) | Draft cache, sampled verification, profiling and the 64K tool test |
 | [Chat server](docs/server.md) | Running the server, the API, prefix reuse and parking, client setup, tests |
 | [Fixed-token generation](docs/fixed-token-generation.md) | `quench-generate` commands, correctness and accuracy checks |
 | [Native engine](docs/native-engine.md) | Graph, loops, prefill and their measurements |
