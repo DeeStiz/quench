@@ -1,6 +1,8 @@
 # CPU modules and optional ACE checkpoint/test tools. No engine linkage yet.
 ACE_MODEL ?= $(HOME)/models/ACE-Music-V1-Flash
-ACE_PYTHON ?= $(PYTHON)
+# The reference environment (numpy, tokenizers, PyYAML, MLX), like the other
+# ACE fragments: the build router sets PYTHON to its own interpreter.
+ACE_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
 # macOS NFC for the HF Qwen tokenizers (the original tokenizer paths do not
 # use it); src/tokenizer.c calls CoreFoundation only on Apple platforms.
 ifeq ($(shell uname -s),Darwin)
