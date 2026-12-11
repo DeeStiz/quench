@@ -134,6 +134,10 @@ STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air
 stage-probe: build/stage_device.dylib build/stages.metallib
 
 ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/dspark.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c src/nemotron_h.c src/nemotron_h_config.c
+# Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
+# and add their own targets, so new models and components do not edit the
+# shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES.
+-include $(sort $(wildcard mk/*.mk))
 ENGINE_OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(ENGINE_SOURCES))))
 
 build/stage_device.dylib: $(ENGINE_OBJECTS)

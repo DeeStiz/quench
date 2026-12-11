@@ -1,0 +1,90 @@
+# ACE-Music-V1-Flash in Quench (design)
+
+Status: in progress on `feat/ace-music`. Nothing here has run on real weights.
+
+Checkpoint: `ACE-Music/ACE-Music-V1-Flash@cbb0eeb497e34a60f384457fe0ba91754ed1bcf6` in
+`~/models/ACE-Music-V1-Flash` (Apple-silicon set: `lm/`, `drafter/`, `dit/`, `decoder/`;
+the vLLM-only `lm-int*`/`lm-fp8` folders are not fetched). Weights license: ACE Music v1 Flash
+Community License (commercial use allowed under its section 4; converted weights are Model
+Derivatives). Reference code: `github.com/ACE-Music/ACE-Music-V1-Flash@7a47038` (Apache-2.0),
+used as a test oracle only, never on the inference path.
+
+## Pipeline
+
+1. Looped language model (`lm/`, `lm/loop/`): prompt -> plan (`<think>` YAML) -> optional ABC
+   score -> music tokens (25 per second, 32,768 codes `<|00000|>`..`<|32767|>`). Each stage
+   restricts the output head (plan: block music codes; abc: block from `<|endoftext|>` up;
+   music: allow codes + stop IDs only).
+2. DSpark drafter (`drafter/`): block-8 draft model reading 5 target hidden taps; taps depend on
+   loop depth (`target_layer_ids_by_depth`).
+3. DiT (`dit/`): music codes + caption + lyrics -> 128-channel latent at 25 frames/s, flow
+   matching, one 768-frame (30.72 s) window at a time; later windows re-render 256 frames and add
+   512.
+4. Audio decoder (`decoder/`): latent -> spectrum (convolutional, F32 weights) -> iSTFT
+   (FFT 4096, hop 480) -> 48 kHz stereo; 1,920 samples per latent frame, 128-frame chunks with
+   32-frame overlap.
+
+## Checkpoint layout (from the safetensors headers)
+
+LM (`Qwen3_5ForConditionalGeneration`, text only, BF16, 320 tensors): hidden 2048, 24 layers,
+`full_attention` every 4th (6 attention, 18 GatedDeltaNet), attention 8 q / 2 kv heads,
+head_dim 256, gated output (`q_proj` 4096 = query + gate), partial rotary 0.25 (64 channels,
+interleaved mrope [11, 11, 10], theta 1e7), offset RMSNorm (`1 + w`), GDN 16 key / 16 value
+heads of 128, conv kernel 4, MLP 6144, vocab 280,845, tied embeddings.
+Loop sidecar: layout 8/8/8, default depth 2 (1-3 allowed), `orthoinj`, eps 1e-6; tensors
+`projection.weight` [2048, 2048], `dt_bias` [2048], `log_a` [2048]. No `initial_state` table
+ships, so upstream draws `normal((24576, 2048), bf16, key 42) / sqrt(2048)`; Quench reads it from
+a generated sidecar instead of reproducing MLX's RNG.
+
+Loop boundary (upstream `acemusic/lm/flash_loop.py`), before the first core layer of each visit:
+
+    step = softplus(dt_bias); scale = bf16(step); decay = bf16(exp(-step * exp(log_a)))
+    first visit:  write = (h @ projection^T) * scale; state = initial[pos .. pos + rows]
+    later visits: state = h
+    retained = state * decay
+    orthoinj:     retained -= (<retained, write> / (<write, write> + eps)) * write   (F32)
+    h = retained + write
+
+Logical layers: 0-7, then 8-15 `depth` times, then 16-23 (16 + 8 * depth visits). Each visit
+keeps its own KV, convolution and recurrent state; weights exist once.
+
+Drafter (`Qwen3DSparkModel`, BF16, 64 tensors): 5 full-attention layers (hidden 2048, 8/2
+heads, head_dim 256), own `embed_tokens` and `lm_head` [280845, 2048], `fc` [2048, 10240]
+(5 taps), Markov head `markov_w1`/`markov_w2` [280845, 256], confidence head [1, 2304],
+mask token 248077.
+
+DiT (BF16 + F32, 1,003 tensors): 24-layer bidirectional hybrid tower (hidden 2048, same
+layer pattern as the LM), two 24-layer 1024-wide text encoders (`prompt_encoder`,
+`lyrics_encoder`, vocab 248,320) with null embeddings, music-code embedding [32768, 512] ->
+2048, time embedding, `proj_in` [2048, 8192, 1], `flow_head` [128, 2048], refiner constants on
+layers 18-23, `silence_latents` [1, 10000, 128].
+
+Decoder (F32, 76 tensors): bottleneck 128 -> 8192, `pre_split_block`, 7 `decoder_stream`
+blocks (3x3 conv, 4x4 transposed conv, 1024 channels, snake activations), `output_conv`
+[2, 7, 7, 128].
+
+## Module boundaries
+
+Reusable pieces live in their own files and register their kernels through
+`qd_register_signatures` (src/decode_graph.h); each module adds a `mk/<module>.mk` fragment.
+Existing kernels keep their entry points and numerics; new shapes get new, parameterized entry
+points.
+
+| Layer | Files | Reused by |
+| --- | --- | --- |
+| Qwen3.5 hybrid block ops: BF16 linear, offset RMSNorm, partial RoPE, gated GQA attention (causal + bidirectional), parameterized GatedDeltaNet | `src/qwen35_ops.metal`, `src/qwen35_ops.{h,c}` | LM, drafter, DiT tower and text encoders, future Qwen3.5 models |
+| Qwen3.5 LM adapter with optional loop sidecar (`QD_ARCH_QWEN35`), stage head restriction, hidden taps | `src/qwen35.{h,c}`, `src/qwen35_config.c` | plain Qwen3.5 checkpoints, ACE LM |
+| Flow matching: time schedules, Euler / AB3, APG and CFG guidance, seeded noise | `src/flow.{h,c,metal}` | DiT, future diffusion models (image, video, audio) |
+| Audio DSP: conv / transposed conv, snake, iSTFT, overlap-add; WAV/PCM output | `src/audio_dsp.{h,c,metal}`, `src/audio_io.{h,c}` | ACE decoder, future vocoders and codecs |
+| ACE components and pipeline: stage prompts and masks, DiT, decoder, windows, `quench-music` CLI | `src/ace_*.{h,c,metal}`, `src/music_main.c` | ACE only |
+
+The token-in/token-out adapter boundary (`qd_adapter_ops`) carries only the language model. The
+DiT and the decoder are component APIs composed by the pipeline, not chat models; the chat
+server is untouched until a separate audio route is designed.
+
+## Validation levels
+
+1. Synthetic parity: upstream math on small random weights (MLX on the CPU device), against
+   Quench kernels in short GPU processes with MB-sized buffers. Authorized now.
+2. Real-checkpoint parity (fixed IDs, per-window latents, decoded samples). Needs the GPU free.
+3. Server deployment. Needs separate approval.

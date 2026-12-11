@@ -375,12 +375,46 @@ static const qd_signature signatures[] = {
     {"nh_moe_combine", 4, BIT(3), 0},
 };
 
+// Tables registered by modules with their own kernels (static storage).
+enum { QD_MODULE_TABLES = 32 };
+static struct {
+  const qd_signature *table;
+  uint32_t count;
+} modules[QD_MODULE_TABLES];
+static uint32_t module_count;
+
+int qd_register_signatures(const qd_signature *table, uint32_t count) {
+  if (!table || !count)
+    return -1;
+  for (uint32_t i = 0; i < module_count; ++i)
+    if (modules[i].table == table)
+      return 0;
+  if (module_count == QD_MODULE_TABLES)
+    return -1;
+  modules[module_count].table = table;
+  modules[module_count++].count = count;
+  return 0;
+}
+
+const qd_signature *qd_registered_signature_at(uint32_t i) {
+  for (uint32_t t = 0; t < module_count; ++t) {
+    if (i < modules[t].count)
+      return &modules[t].table[i];
+    i -= modules[t].count;
+  }
+  return NULL;
+}
+
 const qd_signature *qd_lookup(const char *kernel) {
   if (!kernel)
     return NULL;
   for (size_t i = 0; i < sizeof signatures / sizeof *signatures; ++i)
     if (!strcmp(signatures[i].name, kernel))
       return &signatures[i];
+  for (uint32_t t = 0; t < module_count; ++t)
+    for (uint32_t i = 0; i < modules[t].count; ++i)
+      if (!strcmp(modules[t].table[i].name, kernel))
+        return &modules[t].table[i];
   return NULL;
 }
 
