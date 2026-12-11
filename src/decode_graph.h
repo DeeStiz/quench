@@ -88,6 +88,10 @@ int qd_model_has_fast_decode(const qd_model *m);
 // QAT-native NVFP4 (group-16, 160 B/row) KV cache (must be enabled before qd_prepare).
 void qd_model_quant_kv(qd_model *m, int on);
 int qd_model_has_quant_kv(const qd_model *m);
+// DFlash2 block-diffusion draft model (must be configured before qd_prepare).
+void qd_model_dflash(qd_model *m, uint32_t mask_token_id,
+                     const uint32_t tap_layers[5]);
+int qd_model_has_dflash(const qd_model *m);
 // Number of accepted rows from the previous rejected verify block for the next
 // qd_build_verify_rows to replay in registers (patched param, no new variants).
 void qd_model_pending_delta(qd_model *m, uint32_t count);
@@ -145,6 +149,20 @@ typedef struct {
 } qd_block;
 int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
                    uint32_t *count, uint32_t *starts, uint32_t *segments);
+// DFlash2 context KV commit (for prefill chunks of 1..max_rows) and combined
+// rollback + context commit + 8-row parallel draft block.
+int qd_build_dflash_commit(qd_model *m, uint32_t position, uint32_t rows,
+                           qd_op *ops, uint32_t max, uint32_t *count);
+typedef struct {
+  uint32_t restore_count, restore_position, restore_bank;
+  uint32_t flush_delta, flush_bank;
+  uint32_t commit_rows, commit_position;
+  uint32_t draft_prefix;
+  int do_draft;
+} qd_dflash_block;
+int qd_build_dflash_block(qd_model *m, const qd_dflash_block *b, qd_op *ops,
+                          uint32_t max, uint32_t *count, uint32_t *starts,
+                          uint32_t *segments);
 // One draft-head advance at head cache offset. predict: one row, full layer,
 // mixer and greedy over the first vocab_limit IDs into "vocab.token";
 // *residual receives the scratch buffer holding the next draft hidden row.
@@ -211,6 +229,8 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
 // rejected guess (needs the batched-verification bindings).
 int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                    uint32_t head_offset, int batch);
+struct qd_dflash;
+int qd_decoder_dflash(qd_decoder *d, const struct qd_dflash *df);
 uint32_t qd_decoder_head_offset(const qd_decoder *d);
 // With batched verification, each block's verification is encoded while its
 // drafts run (on by default). Off encodes it after the drafts are read, as

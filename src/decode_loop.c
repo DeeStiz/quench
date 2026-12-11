@@ -7,6 +7,7 @@
 // cheap qd_op list, find the saved variant with the same structure, patch the
 // parameters that differ, and replay it.
 #include "decode_graph.h"
+#include "dflash.h"
 
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -34,6 +35,7 @@ int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
 int stage_replay_saved(uint32_t index);
 int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
                       const uint8_t *barrier);
+void stage_discard_slot(uint32_t slot);
 int stage_commit_slot(uint32_t slot);
 double stage_wait_slot(uint32_t slot);
 int stage_profiling(void);
@@ -118,6 +120,12 @@ struct qd_decoder {
   int mtp;
   uint32_t depth, vocab_limit, head_offset;
   uint32_t head_ids, head_hidden, head_positions, row_token, residual[2];
+  // DFlash2 block-diffusion draft model.
+  const qd_dflash *dflash;
+  uint32_t dflash_ids, dflash_proj_h, dflash_topk_vals, dflash_topk_ids,
+      dflash_topk_meta;
+  float dflash_q_probs[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
+  uint32_t dflash_cand_ids[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
   // Batched verification.
   int batch;
   uint32_t pending_delta; // accepted DeltaNet rows owed from the prior rejected block
@@ -749,6 +757,45 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   return 0;
 }
 
+int qd_decoder_dflash(qd_decoder *d, const qd_dflash *df) {
+  if (!df)
+    return fail(d, "missing DFlash2 model");
+  qd_model *m = d->model;
+  if (!qd_model_has_dflash(m))
+    return fail(d, "model is not prepared for DFlash2");
+  char name[32];
+  for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j) {
+    snprintf(name, sizeof name, "vocab.row_token.%u", j);
+    if (qd_binding(m, name, &d->row_tokens[j]))
+      return fail(d, qd_error(m));
+  }
+  d->row_token = d->row_tokens[0];
+  if (qd_binding(m, "ple.conv_state", &d->conv_state) ||
+      qd_binding(m, "dflash.ids", &d->dflash_ids) ||
+      qd_binding(m, "dflash.proj_h", &d->dflash_proj_h) ||
+      qd_binding(m, "dflash.topk_vals", &d->dflash_topk_vals) ||
+      qd_binding(m, "dflash.topk_ids", &d->dflash_topk_ids) ||
+      qd_binding(m, "dflash.topk_meta", &d->dflash_topk_meta))
+    return fail(d, qd_error(m));
+  d->has_topk_meta = !qd_binding(m, "vocab.topk_meta", &d->topk_meta);
+  d->dflash = df;
+  d->mtp = 0;
+  d->batch = 1;
+  d->depth = QD_DFLASH_SLOTS;
+  d->vocab_limit = VOCAB;
+  return 0;
+}
+
+static int dflash_commit_chunk(qd_decoder *d, uint32_t position, uint32_t rows) {
+  double t0 = now();
+  uint32_t count;
+  if (qd_build_dflash_commit(d->model, position, rows, d->ops, MAX_OPS, &count))
+    return fail(d, qd_error(d->model));
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  return submit(d, count, NULL, t1);
+}
+
 uint32_t qd_decoder_head_offset(const qd_decoder *d) { return d->head_offset; }
 
 // NativeMTP.prime: fold rows confirmed prompt pairs (the trunk residual of
@@ -934,6 +981,11 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
         return -1;
       }
     }
+    if (d->dflash && dflash_commit_chunk(d, d->position - rows, rows)) {
+      ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
+      return -1;
+    }
     if (last) {
       *next = *(const uint32_t *)stage_data(d->token);
       if (*next >= VOCAB) {
@@ -988,14 +1040,15 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                        int batch) {
   if (d->broken)
     return fail(d, "an earlier decode step failed");
-  if (depth > MAX_DEPTH || (depth && (!vocab_limit || vocab_limit > VOCAB)))
+  if (!d->dflash &&
+      (depth > MAX_DEPTH || (depth && (!vocab_limit || vocab_limit > VOCAB))))
     return fail(d, "unsupported draft depth or vocabulary");
   qd_model *m = d->model;
   // Every kernel the C graphs can use, prefill included, so no request
   // compiles a pipeline.
-  const char *kernels[256];
+  const char *kernels[512];
   uint32_t kinds = 0;
-  for (const qd_signature *s; kinds < 256 && (s = qd_signature_at(kinds));)
+  for (const qd_signature *s; kinds < 512 && (s = qd_signature_at(kinds));)
     kernels[kinds++] = s->name;
   if (stage_compile_pipelines(kernels, kinds))
     return fail(d, "cannot compile the graph pipelines");
@@ -1012,6 +1065,49 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   // loop.) A shape the request's capacity cannot hold fails to build and is
   // skipped.
   static const uint32_t positions[4] = {0, 3, 1028, 1031};
+  if (d->dflash) {
+    qd_model_pending_delta(m, 0);
+    for (uint32_t bank = 0; bank < 2; ++bank)
+      for (uint32_t p = 0; p < 4; ++p)
+        for (uint32_t rows = 1; rows <= QD_VERIFY_ROWS; ++rows) {
+          if (!qd_build_verify_rows(m, positions[p], bank, rows, d->ops,
+                                    MAX_OPS, &count) &&
+              warm(d, &zero, 1, count))
+            return -1;
+        }
+    qd_dflash_block b = {0};
+    for (uint32_t bank = 0; bank < 2; ++bank)
+      for (uint32_t keep = 1; keep < QD_VERIFY_ROWS; ++keep) {
+        b.restore_count = keep, b.restore_bank = bank;
+        if (!qd_build_dflash_block(m, &b, d->ops, MAX_OPS, &count, starts,
+                                   &segments) &&
+            warm(d, starts, segments, count))
+          return -1;
+      }
+    b.restore_count = 0;
+    if (qd_model_has_deferred_delta(m)) {
+      for (uint32_t bank = 0; bank < 2; ++bank) {
+        b.flush_delta = 1, b.flush_bank = bank;
+        if (!qd_build_dflash_block(m, &b, d->ops, MAX_OPS, &count, starts,
+                                   &segments) &&
+            warm(d, starts, segments, count))
+          return -1;
+      }
+      b.flush_delta = 0;
+    }
+    b.commit_rows = 1, b.commit_position = 0;
+    if (!qd_build_dflash_block(m, &b, d->ops, MAX_OPS, &count, starts,
+                               &segments) &&
+        warm(d, starts, segments, count))
+      return -1;
+    b.commit_rows = 0;
+    b.do_draft = 1, b.draft_prefix = 0;
+    if (!qd_build_dflash_block(m, &b, d->ops, MAX_OPS, &count, starts,
+                               &segments) &&
+        warm(d, starts, segments, count))
+      return -1;
+    return 0;
+  }
   // Copied drafts verify up to limit + 1 rows and fold the pending row too.
   uint32_t copies = d->copy.gram && batch ? d->copy.limit : 0;
   uint32_t most = copies > depth ? copies : depth;
@@ -1545,7 +1641,7 @@ int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
                 !qd_binding(m, "vocab.topk_vals", &d->topk_vals) &&
                 !qd_binding(m, "vocab.topk_ids", &d->topk_ids) &&
                 !qd_binding(m, "vocab.topk_meta", &d->topk_meta);
-  for (uint32_t i = 0; has_gpu && i < MAX_DEPTH; ++i) {
+  for (uint32_t i = 0; has_gpu && !d->dflash && i < MAX_DEPTH; ++i) {
     char name[48];
     snprintf(name, sizeof name, "mtp.draft.dist_ids.%u", i);
     has_gpu &= !qd_binding(m, name, &d->draft_dist_ids[i]);
@@ -1814,16 +1910,108 @@ void qd_decoder_carry(qd_decoder *d, const uint16_t *hidden) {
     memcpy(d->carry_hidden, hidden, sizeof d->carry_hidden);
 }
 
+static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
+                        int do_draft, int async, int *pending) {
+  *pending = 0;
+  if (d->broken)
+    return fail(d, "an earlier decode step failed");
+  b->do_draft = do_draft;
+  b->draft_prefix = d->position;
+  if (!b->restore_count && !b->flush_delta && !b->commit_rows && !do_draft)
+    return 0;
+  *pending = 1;
+  double t0 = now();
+  uint32_t count, starts[SEGMENTS], segments;
+  if (qd_build_dflash_block(d->model, b, d->ops, MAX_OPS, &count, starts,
+                            &segments)) {
+    d->broken = 1;
+    return fail(d, qd_error(d->model));
+  }
+  if (do_draft) {
+    uint32_t *ids = stage_data(d->dflash_ids);
+    if (!ids)
+      return fail(d, "unmapped DFlash2 input buffer");
+    ids[0] = anchor;
+    uint32_t mask_id = qd_dflash_mask_token(d->dflash);
+    for (uint32_t i = 1; i < QD_DFLASH_BLOCK; ++i)
+      ids[i] = mask_id;
+  }
+  double t1 = now();
+  d->phases[0] += t1 - t0;
+  int skip_first_barrier = b->restore_count && !b->flush_delta;
+  if (!async) {
+    *pending = 0;
+    return submit_segments(d, starts, segments, count, NULL, t1,
+                           skip_first_barrier);
+  }
+  variant *used[SEGMENTS];
+  if (replay_segments(d, starts, segments, count, used, skip_first_barrier))
+    return -1;
+  d->phases[1] += now() - t1;
+  int encoded = stage_encode_slot(0, 0, count, d->plan);
+  stage_truncate_ops(0);
+  if (encoded || stage_commit_slot(0)) {
+    d->broken = 1;
+    return fail(d, "cannot submit DFlash2 draft block");
+  }
+  memcpy(d->in_flight, used, segments * sizeof *used);
+  d->in_flight_count = segments;
+  return 0;
+}
+
+static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
+                      int do_draft, int submitted, uint32_t *drafts,
+                      float *slot_conf) {
+  if (!b->restore_count && !b->flush_delta && !b->commit_rows && !do_draft)
+    return 0;
+  if (submitted && finish_slot(d, 0))
+    return -1;
+  memset(b, 0, sizeof *b);
+  if (!do_draft)
+    return 0;
+  const uint32_t *meta = stage_data(d->dflash_topk_meta);
+  const uint32_t *cids = stage_data(d->dflash_topk_ids);
+  const float *unary = stage_data(d->dflash_topk_vals);
+  const uint16_t *proj_h = stage_data(d->dflash_proj_h);
+  if (!meta || !cids || !unary || !proj_h) {
+    d->broken = 1;
+    return fail(d, "unmapped DFlash2 output buffer");
+  }
+  for (uint32_t s = 0; s < QD_DFLASH_SLOTS; ++s) {
+    if (meta[s] >= VOCAB) {
+      d->broken = 1;
+      return fail(d, "nonfinite DFlash2 draft logits");
+    }
+    memcpy(d->dflash_cand_ids + (size_t)s * QD_DFLASH_TOPK,
+           cids + (size_t)s * 64, QD_DFLASH_TOPK * sizeof(uint32_t));
+  }
+  float uniforms[QD_DFLASH_SLOTS] = {0};
+  if (d->sampling) {
+    for (uint32_t s = 0; s < QD_DFLASH_SLOTS; ++s) {
+      float u = (float)sample_uniform(d->sample.seed, d->sample_cursor + s, 3);
+      if (u >= 1.0f)
+        u = 0x1.fffffep-1f;
+      uniforms[s] = u;
+    }
+  }
+  qd_dflash_select(d->dflash, anchor, cids, unary, 64, proj_h, !d->sampling,
+                   d->sampling ? d->sample.temperature : 1.0f, uniforms, drafts,
+                   d->sampling ? d->dflash_q_probs : NULL, slot_conf);
+  return 0;
+}
+
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
-  if (!d->mtp)
-    return fail(d, "MTP is not configured");
+  if (!d->mtp && !d->dflash)
+    return fail(d, "MTP or DFlash2 is not configured");
   uint16_t (*verified_hidden)[8192] = d->verified_hidden;
   uint16_t *hidden = d->draft_hidden_host;
-  memcpy(hidden, first_hidden, 8192 * 2);
+  if (first_hidden)
+    memcpy(hidden, first_hidden, 8192 * 2);
   owed o = {0};
-  uint32_t n = 0, drafted = 0;
+  qd_dflash_block dfb = {0};
+  uint32_t n = 0, drafted = 0, last_df_rows = QD_VERIFY_ROWS;
   uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
   copier *c = &d->copy;
   int stopped = 0;
@@ -1858,38 +2046,71 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     }
     if (copied)
       count = copied;
-    // The previous block's rollback and fold, then this block's drafts. A
-    // batched verification of count + 1 rows is encoded while they run.
+    // The previous block's rollback and fold (or DFlash2 commit), then this
+    // block's drafts. A batched verification of pre_rows tokens is encoded
+    // while they run; DFlash2 may then shrink the verified width from the
+    // selector's per-slot confidences.
     d->sample_cursor = n;
     int head_pending, encoded = 0;
-    if (head_begin(d, &o, copied ? 0 : count, pending, hidden,
-                   d->batch && !d->no_overlap, &head_pending))
+    int df_draft = d->dflash && !copied && count > 0;
+    uint32_t pre_rows = count + 1;
+    if (df_draft && count >= 2 && last_df_rows < pre_rows)
+      pre_rows = last_df_rows;
+    if (d->dflash) {
+      if (dflash_begin(d, &dfb, pending, df_draft, !d->no_overlap,
+                       &head_pending))
+        return -1;
+    } else if (head_begin(d, &o, copied ? 0 : count, pending, hidden,
+                          d->batch && !d->no_overlap, &head_pending)) {
       return -1;
+    }
     if (head_pending) {
-      int status = verify_encode(d, count + 1);
+      int status = verify_encode(d, pre_rows);
       if (status < 0) {
         finish_slot(d, 0); // leave no submission pending
         d->broken = 1;
         return -1;
       }
       encoded = !status;
-      d->overlapped += encoded;
       // On copy blocks all verify tokens are already known: overlap their PLE
       // gather with the in-flight restore + head fold on the GPU.
       if (copied && encoded) {
         uint32_t pre_inputs[MAX_COPY + 1] = {pending};
         memcpy(pre_inputs + 1, guesses, count * sizeof *guesses);
         if (ple_plan(d, pre_inputs, count + 1) || ple_start(d)) {
+          stage_discard_slot(1);
           finish_slot(d, 0);
           d->broken = 1;
           return -1;
         }
       }
     }
-    if (head_end(d, &o, copied ? 0 : count, head_pending, guesses)) {
+    float df_conf[QD_DFLASH_SLOTS] = {0};
+    if (d->dflash) {
+      if (dflash_end(d, &dfb, pending, df_draft, head_pending, guesses,
+                     df_conf)) {
+        if (encoded)
+          stage_discard_slot(1);
+        ple_finish(d);
+        return -1;
+      }
+      if (df_draft && count >= 2) {
+        uint32_t opt_rows = qd_dflash_choose_rows(
+            df_conf, count + 1, pre_rows, d->sampling);
+        last_df_rows = opt_rows;
+        count = opt_rows - 1;
+        if (encoded && opt_rows != pre_rows) {
+          stage_discard_slot(1);
+          encoded = 0;
+        }
+      }
+    } else if (head_end(d, &o, copied ? 0 : count, head_pending, guesses)) {
+      if (encoded)
+        stage_discard_slot(1);
       ple_finish(d);
       return -1;
     }
+    d->overlapped += encoded;
     if (copied)
       ; // only the head's drafts are reported
     else if (drafts)
@@ -1898,12 +2119,13 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     else
       drafted += count;
     uint32_t verified[MAX_COPY + 1], rows = 0, keep = 0;
+    uint32_t block_start = d->position;
     if (d->batch) {
       // Verify the pending token and all guesses in one submission, then keep
       // the accepted prefix (speculative_greedy with batch_verify).
       uint32_t inputs[MAX_COPY + 1] = {pending};
       memcpy(inputs + 1, guesses, count * sizeof *guesses);
-      uint32_t start = d->position, history[2] = {d->history[0], d->history[1]};
+      uint32_t start = block_start, history[2] = {d->history[0], d->history[1]};
       if (count) {
         const uint16_t *conv = stage_data(d->conv_state);
         if (!conv)
@@ -1917,8 +2139,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
       ++calls;
       if (d->sampling && d->gpu_topk) {
-        // Exact Leviathan/Chen rejection sampling against GPU draft q for
-        // head drafts, and direct GPU top-64 draws for bonus / copied rows.
+        // Exact Leviathan/Chen rejection sampling against draft q for head /
+        // DFlash2 drafts, and direct GPU top-64 draws for bonus / copied rows.
         uint32_t intra[MAX_COPY], intra_n = 0;
         for (uint32_t r = 0; r <= count; ++r) {
           uint32_t np = 0;
@@ -1927,9 +2149,16 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           if (build_target_dist(d, r, count + 1, intra, intra_n, pc, pp, &np))
             return -1;
           if (r < count && !copied) {
-            uint32_t nq = *(const uint32_t *)stage_data(d->draft_dist_n[r]);
-            const uint32_t *qids = stage_data(d->draft_dist_ids[r]);
-            const float *qprobs_f = stage_data(d->draft_dist_probs[r]);
+            uint32_t nq =
+                d->dflash
+                    ? QD_DFLASH_TOPK
+                    : *(const uint32_t *)stage_data(d->draft_dist_n[r]);
+            const uint32_t *qids =
+                d->dflash ? d->dflash_cand_ids + (size_t)r * QD_DFLASH_TOPK
+                          : stage_data(d->draft_dist_ids[r]);
+            const float *qprobs_f =
+                d->dflash ? d->dflash_q_probs + (size_t)r * QD_DFLASH_TOPK
+                          : stage_data(d->draft_dist_probs[r]);
             if (nq > 64)
               nq = 64;
             double qprobs[64], qsum = 0.0;
@@ -2047,6 +2276,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         ++keep;
       if (keep < count && owe_restore(d, &o, start, history, inputs, keep + 1))
         return -1;
+      if (d->dflash && o.block.restore_count) {
+        dfb.restore_count = o.block.restore_count;
+        dfb.restore_position = o.block.restore_position;
+        dfb.restore_bank = o.block.restore_bank;
+        o.block.restore_count = 0;
+      }
       rows = keep + 1;
     }
     // A rejected token never reaches the trunk's KV, recurrent or PLE history.
@@ -2064,7 +2299,18 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     ++blocks;
     proposed += count;
     accepted += keep;
-    if (copied) {
+    if (d->dflash) {
+      if (copied) {
+        ++c->blocks;
+        c->proposed += copied;
+        c->accepted += keep;
+        c->misses = keep ? 0 : c->misses + 1;
+        if (c->misses >= COPY_MISSES)
+          c->misses = 0, c->pause = COPY_PAUSE;
+      }
+      dfb.commit_position = block_start;
+      dfb.commit_rows = keep + 1;
+    } else if (copied) {
       // The head drafted nothing, so fold the pending pair and the kept rows.
       ++c->blocks;
       c->proposed += copied;
@@ -2097,14 +2343,26 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         copy_add(c, tokens[i]);
   }
   d->generated = n;
-  // Leave the trunk and head where speculative_greedy leaves them.
-  if (d->pending_delta) {
-    o.block.flush_delta = d->pending_delta;
-    o.block.flush_bank = d->bank;
-    d->pending_delta = 0;
+  // Leave the trunk and head/DFlash2 caches synced through all fed rows.
+  if (d->dflash) {
+    if (d->pending_delta) {
+      dfb.flush_delta = d->pending_delta;
+      dfb.flush_bank = d->bank;
+      d->pending_delta = 0;
+    }
+    int sub = 0;
+    if (dflash_begin(d, &dfb, 0, 0, 0, &sub) ||
+        dflash_end(d, &dfb, 0, 0, sub, NULL, NULL))
+      return -1;
+  } else {
+    if (d->pending_delta) {
+      o.block.flush_delta = d->pending_delta;
+      o.block.flush_bank = d->bank;
+      d->pending_delta = 0;
+    }
+    if (head_submission(d, &o, 0, 0, NULL, NULL))
+      return -1;
   }
-  if (head_submission(d, &o, 0, 0, NULL, NULL))
-    return -1;
   stats[0] = proposed;
   stats[1] = accepted;
   stats[2] = calls;

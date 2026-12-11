@@ -5,6 +5,7 @@
 
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "dflash.h"
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -74,6 +75,7 @@ typedef struct {
 struct qd_engine {
   qd_engine_options options;
   qd_weights *backbone, *mtp;
+  qd_dflash *dflash;
   qd_ple_tables ple;
   qd_model *model;
   qd_decoder *decoder;
@@ -403,6 +405,26 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
         e->tail_bytes += 4 * c->unit;
     }
   }
+  if (e->dflash) {
+    static const char *const df_names[2] = {"keys", "values"};
+    for (uint32_t l = 0; l < QD_DFLASH_LAYERS; ++l) {
+      for (uint32_t j = 0; j < 2; ++j) {
+        char name[64];
+        uint32_t handle;
+        snprintf(name, sizeof name, "dflash.layers.%u.%s", l, df_names[j]);
+        if (qd_binding(e->model, name, &handle))
+          return -1;
+        cache_part *c = &e->parts[e->part_count++];
+        c->handle = handle;
+        c->heads = 2;
+        c->per = 1;
+        c->unit = 128 * 2;
+        c->stride = capacity * c->unit;
+        if (stage_length(handle) != c->heads * c->stride)
+          return -1;
+      }
+    }
+  }
   return 0;
 }
 
@@ -410,8 +432,11 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   const qd_engine_options *o = &e->options;
   char *error = e->error;
   size_t size = sizeof e->error;
+  int use_dflash = o->dflash_dir && o->dflash_dir[0];
+  int batch = (o->depth && o->batch_verify) || use_dflash;
   if (!o->capacity || o->depth > 3 || !o->chunk || o->chunk > QD_MAX_CHUNK ||
-      (o->batch_verify && !o->depth))
+      (o->batch_verify && !o->depth && !use_dflash) ||
+      (use_dflash && o->depth))
     return fail(error, size, "invalid engine options");
   uint8_t kinds[LAYERS];
   uint32_t ple_layer;
@@ -423,6 +448,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   double start = now();
   if (!(e->backbone = qd_weights_bind(directory, 0, error, size)) ||
       (o->depth && !(e->mtp = qd_weights_bind(directory, 1, error, size))) ||
+      (use_dflash && !(e->dflash = qd_dflash_open(o->dflash_dir, error, size))) ||
       qd_weights_align(e->backbone, ".mlp.shared_expert.down_proj.", error, size) ||
       qd_ple_tables_read(directory, &e->ple, error, size))
     return -1;
@@ -431,7 +457,8 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   if (!(e->model = qd_model_new(o->capacity, LAYERS, kinds, ple_layer)))
     return fail(error, size, "invalid capacity %u", o->capacity);
   if (qd_model_bind_weights(e->model, e->backbone) ||
-      (e->mtp && qd_model_bind_weights(e->model, e->mtp)))
+      (e->mtp && qd_model_bind_weights(e->model, e->mtp)) ||
+      (e->dflash && qd_dflash_bind(e->model, e->dflash)))
     return model_error(e, "bind weights");
   if (qd_model_max_rows(e->model, o->chunk))
     return model_error(e, "chunk");
@@ -445,10 +472,10 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *kv_env = getenv("QUENCH_KV_CACHE");
     if (o->kv_cache_q4 || (kv_env && !strcmp(kv_env, "nvfp4")))
       qd_model_quant_kv(e->model, 1);
-    if (o->depth && o->batch_verify)
+    if (batch)
       qd_model_deferred_delta(e->model, 1);
   }
-  qd_model_own_state(e->model, o->depth && o->batch_verify);
+  qd_model_own_state(e->model, batch);
   if (qd_prepare(e->model))
     return model_error(e, "prepare");
   {
@@ -486,12 +513,14 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
                      t->shards, t->fds, t->starts, t->strides, t->rows))
     return decoder_error(e, "PLE tables");
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)t->vocab;
+  if (e->dflash && qd_decoder_dflash(e->decoder, e->dflash))
+    return decoder_error(e, "DFlash2");
   if (o->depth && qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
     return decoder_error(e, "MTP");
   qd_decoder_overlap(e->decoder, o->overlap);
   qd_decoder_prime_parts(e->decoder, o->prime_parts);
-  if (o->copy_gram && (!o->depth || !o->batch_verify))
-    return fail(error, size, "copy drafts require MTP with batched verification");
+  if (o->copy_gram && !batch)
+    return fail(error, size, "copy drafts require MTP or DFlash2 with batched verification");
   if (o->copy_gram && qd_decoder_copy(e->decoder, o->copy_gram, copy_limit(o), NULL, 0,
                                        o->capacity + 1))
     return decoder_error(e, "copy drafts");
@@ -501,8 +530,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   e->bind_s = now() - start;
   if (o->prewarm) {
     start = now();
-    if (qd_decoder_prewarm(e->decoder, o->depth, o->depth ? limit : 0,
-                           o->batch_verify))
+    if (qd_decoder_prewarm(e->decoder, o->depth, o->depth ? limit : 0, batch))
       return decoder_error(e, "prewarm");
     e->prewarm_s = now() - start;
     e->prewarm_variants = qd_decoder_variants(e->decoder);
@@ -600,12 +628,14 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
   r->first_id_s = first - start;
   double gpu = qd_decoder_gpu_seconds(d);
   uint32_t overlapped = qd_decoder_overlapped(d);
-  if (o->depth) {
-    uint32_t *drafts = malloc((size_t)tokens * o->depth * sizeof *drafts);
+  if (o->depth || e->dflash) {
+    uint32_t ddepth = e->dflash ? QD_DFLASH_SLOTS : o->depth;
+    uint32_t *drafts = malloc((size_t)tokens * ddepth * sizeof *drafts);
     uint32_t stats[5];
     int status = !drafts ||
-                 qd_decoder_mtp(d, o->depth, limit, qd_decoder_head_offset(d),
-                                o->batch_verify) ||
+                 (o->depth && qd_decoder_mtp(d, o->depth, limit,
+                                             qd_decoder_head_offset(d),
+                                             o->batch_verify)) ||
                  qd_decoder_copy(d, o->copy_gram, copy_limit(o), ids, count,
                                  count + tokens) ||
                  qd_decoder_speculate(d, out[0], hidden, tokens, out, drafts, stats);
@@ -1006,8 +1036,8 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
   uint32_t count = q->count, tokens = q->max_tokens;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!o->depth)
-    return fail(e->error, sizeof e->error, "streaming needs an MTP engine");
+  if (!o->depth && !e->dflash)
+    return fail(e->error, sizeof e->error, "streaming needs an MTP or DFlash2 engine");
   if (!count || !tokens || count + tokens - 1 > LIMIT ||
       count + tokens - 1 > o->capacity)
     return fail(e->error, sizeof e->error,
@@ -1120,7 +1150,7 @@ select:
     if (q->reuse && e->used && qd_model_reset_state(e->model))
       return model_error(e, "reset");
     if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
-        qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify))
+        (o->depth && qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify)))
       return decoder_error(e, "start");
     qd_decoder_carry(d, NULL);
   } else if (from) {
@@ -1129,12 +1159,12 @@ select:
       return fail(e->error, sizeof e->error, "cannot restore the state");
     uint32_t older = p >= 2 ? ids[p - 2] : (uint32_t)e->ple.eos;
     if (qd_decoder_start(d, p, from->bank, older, ids[p - 1]) ||
-        qd_decoder_mtp(d, o->depth, limit, p - 1, o->batch_verify))
+        (o->depth && qd_decoder_mtp(d, o->depth, limit, p - 1, o->batch_verify)))
       return decoder_error(e, "restore");
-    qd_decoder_carry(d, from->hidden);
+    qd_decoder_carry(d, o->depth ? from->hidden : NULL);
   } else {
-    qd_decoder_carry(d, e->live_carry);
-    if (qd_decoder_mtp(d, o->depth, limit, start - 1, o->batch_verify))
+    qd_decoder_carry(d, o->depth ? e->live_carry : NULL);
+    if (o->depth && qd_decoder_mtp(d, o->depth, limit, start - 1, o->batch_verify))
       return decoder_error(e, "continue");
   }
   r->reset_s = now() - reset;
@@ -1252,7 +1282,7 @@ select:
   uint32_t position, bank, older, last;
   qd_decoder_state(d, &position, &bank, &older, &last);
   if (n && position == count + n - 1 &&
-      qd_decoder_head_offset(d) + 1 == position) {
+      (e->dflash || qd_decoder_head_offset(d) + 1 == position)) {
     memcpy(e->live, ids, (size_t)count * sizeof *ids);
     memcpy(e->live + count, out, (size_t)(n - 1) * sizeof *out);
     e->live_len = position;
@@ -1289,6 +1319,7 @@ void qd_engine_close(qd_engine *e) {
     return;
   qd_decoder_free(e->decoder);
   qd_model_free(e->model);
+  qd_dflash_free(e->dflash);
   qd_weights_free(e->mtp);
   qd_weights_free(e->backbone);
   qd_ple_tables_free(&e->ple);
