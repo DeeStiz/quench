@@ -354,6 +354,20 @@ static const qd_signature signatures[] = {
     {"ink_moe_mxfp8_glu_grouped", 8, BIT(7), BIT(3) | BIT(4) | BIT(5) | BIT(6)},
     {"ink_moe_mxfp8_down_grouped", 6, BIT(5), BIT(3) | BIT(4)},
     {"ink_moe_combine_slots", 3, BIT(2), 0},
+    // Nemotron-H architecture adapter kernels (src/nemotron_h.metal).
+    {"nh_embed_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"nh_rmsnorm", 3, BIT(2), 0},
+    {"nh_add", 3, BIT(2), 0},
+    {"nh_add_norm", 6, BIT(4) | BIT(5), 0},
+    {"nh_relu2", 2, BIT(1), 0},
+    {"nh_conv", 5, BIT(3) | BIT(4), 0},
+    {"nh_ssm", 7, BIT(5) | BIT(6), 0},
+    {"nh_gated_norm", 4, BIT(3), 0},
+    {"nh_kv_append", 4, BIT(2) | BIT(3), 0},
+    {"nh_attn_decode", 4, BIT(3), 0},
+    {"nh_moe_route", 5, BIT(3) | BIT(4), 0},
+    {"nh_moe_fc1", 6, BIT(5), BIT(2) | BIT(3) | BIT(4)},
+    {"nh_moe_fc2", 7, BIT(6), BIT(3) | BIT(4) | BIT(5)},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

@@ -48,16 +48,18 @@ int main(void) {
     if (open) {
       const char *model_dir = json_string_value(json_object_get(open, "model"));
       char aerr[128] = {0};
-      int is_ink = model_dir &&
-                   qd_detect_arch(model_dir, aerr, sizeof aerr) == QD_ARCH_INKLING2;
+      qd_arch arch = model_dir ? qd_detect_arch(model_dir, aerr, sizeof aerr)
+                               : QD_ARCH_UNKNOWN;
+      int is_ink = arch == QD_ARCH_INKLING2;
+      int plain = arch == QD_ARCH_NEMOTRON_H; // no drafts yet
       const char *kv = json_string_value(json_object_get(open, "kv_cache"));
       const char *df = json_string_value(json_object_get(open, "dflash"));
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
-          .depth = (is_ink || df) ? 0 : 2, .batch_verify = 1,
-          .vocab_limit = (is_ink || df) ? 0 : 32768,
-          .copy_gram = 8, .prewarm = 1, .overlap = 1,
+          .depth = (is_ink || df || plain) ? 0 : 2, .batch_verify = !plain,
+          .vocab_limit = (is_ink || df || plain) ? 0 : 32768,
+          .copy_gram = plain ? 0 : 8, .prewarm = 1, .overlap = 1,
           .scratch_limit = (uint64_t)json_integer_value(
               json_object_get(open, "scratch_limit")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),

@@ -14,6 +14,7 @@ typedef enum {
   QD_ARCH_UNKNOWN = 0,
   QD_ARCH_QWEN4 = 1,
   QD_ARCH_INKLING2 = 2,
+  QD_ARCH_NEMOTRON_H = 3,
 } qd_arch;
 
 // Inspect <directory>/config.json and return the detected architecture, or
@@ -42,5 +43,6 @@ typedef struct {
 
 extern const qd_adapter_ops qd_qwen4_adapter_ops;
 extern const qd_adapter_ops qd_inkling2_adapter_ops;
+extern const qd_adapter_ops qd_nemotron_h_adapter_ops;
 
 #endif

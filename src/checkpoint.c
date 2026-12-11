@@ -128,7 +128,10 @@ static int classify(context *x, const char *name) {
     return QD_MTP;
   if (!strncmp(name, "vision_tower.", 13))
     return QD_VISION;
-  return bad(x, "%s: unknown Qwen4 tensor namespace", name);
+  // Nemotron-H (mlx-lm nemotron_h layout): trunk under backbone., head apart.
+  if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8))
+    return QD_BACKBONE;
+  return bad(x, "%s: unknown tensor namespace", name);
 }
 
 typedef struct {

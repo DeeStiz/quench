@@ -30,6 +30,8 @@ const char *qd_arch_name(qd_arch arch) {
     return "qwen4";
   case QD_ARCH_INKLING2:
     return "inkling2_loop";
+  case QD_ARCH_NEMOTRON_H:
+    return "nemotron_h";
   default:
     return "unknown";
   }
@@ -55,6 +57,8 @@ qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
   if ((mt && !strcmp(mt, "inkling2_loop")) ||
       (tmt && !strcmp(tmt, "inkling2_loop_text"))) {
     arch = QD_ARCH_INKLING2;
+  } else if (mt && !strcmp(mt, "nemotron_h")) {
+    arch = QD_ARCH_NEMOTRON_H;
   } else if ((mt && !strncmp(mt, "qwen4", 5)) ||
              (tmt && !strncmp(tmt, "qwen4", 5)) ||
              (json_is_object(tc) && json_object_get(tc, "ple_layer_ids"))) {
@@ -91,6 +95,8 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
     ops = &qd_qwen4_adapter_ops;
   else if (arch == QD_ARCH_INKLING2)
     ops = &qd_inkling2_adapter_ops;
+  else if (arch == QD_ARCH_NEMOTRON_H)
+    ops = &qd_nemotron_h_adapter_ops;
   else
     return NULL;
 

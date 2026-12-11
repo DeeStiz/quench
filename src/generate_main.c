@@ -146,7 +146,10 @@ int main(int argc, char **argv) {
   char arch_err[256] = {0};
   qd_arch arch = qd_detect_arch(model, arch_err, sizeof arch_err);
   int is_inkling = arch == QD_ARCH_INKLING2;
-  if (is_inkling) {
+  if (arch == QD_ARCH_NEMOTRON_H) {
+    // Plain greedy decoding only (no MTP tensors in the pinned pack, no drafts
+    // yet); the adapter rejects draft options with a clear error.
+  } else if (is_inkling) {
     if (!depth_set && !o.dflash_dir &&
         (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.copy_gram ||
          o.copy_limit)) {
