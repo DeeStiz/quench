@@ -1,6 +1,7 @@
 // Nemotron-H (nemotron_h) kernels: quantized embedding, RMSNorm, the Mamba2
 // mixer (causal depthwise conv + SiLU, FP32 selective-state recurrence, gated
-// group RMSNorm), BF16 KV append, and the sigmoid-routed ReLU^2 MoE.
+// group RMSNorm), BF16 KV append, and the sigmoid-routed ReLU^2 MoE (per-slot
+// matvecs up to eight rows; expert-grouped affine_staged_q4 above).
 // Projections reuse ink_affine_q4_r* / affine_staged_q4, attention reuses
 // kv_flash_prefill_d128_* and the head reuses vocab_argmax.
 //
@@ -461,4 +462,75 @@ kernel void nh_moe_fc2(device const B *mid, device const uint *ids,
   }
   if (!lane)
     out[ulong(row) * H + o] = B(acc);
+}
+
+// ---- Routed experts grouped by expert (chunks above eight rows) ------------
+// The projections run as affine_staged_q4 in its expert-grouped mode (p[4] =
+// 1: runs of one or two 32-row tiles), so each weight tile is dequantized once
+// for up to 64 of an expert's rows instead of once per (row, slot).
+// Plan, per expert e in slot order (deterministic): pos[slot] = its packed
+// row; owner[tile] = e; runs[0] = run count, runs[1 + r] = first tile |
+// tiles << 24. Padded rows are computed but never read back.
+// p: slots (rows * K), experts (<= 256). Grid (1, 1, 1), width 256.
+kernel void nh_moe_plan(device const uint *ids, device uint *pos,
+                        device uint *owner, device uint *runs, NH_P, NH_TID) {
+  uint S = p[0], E = p[1];
+  threadgroup uint tiles_sm[256];
+  uint count = 0;
+  if (tid < E)
+    for (uint s = 0; s < S; ++s)
+      count += uint(ids[s] == tid);
+  uint tiles = (count + 31u) / 32u;
+  tiles_sm[tid] = tid < E ? tiles : 0u;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint first = 0, run0 = 0, all_runs = 0;
+  for (uint e = 0; e < 256u; ++e) {
+    uint t = tiles_sm[e], r = (t + 1u) / 2u;
+    if (e < tid) {
+      first += t;
+      run0 += r;
+    }
+    all_runs += r;
+  }
+  if (tid == 0)
+    runs[0] = all_runs;
+  if (tid >= E || !count)
+    return;
+  for (uint j = 0; j < tiles; ++j)
+    owner[first + j] = tid;
+  for (uint j = 0; j < tiles; j += 2u)
+    runs[1u + run0 + j / 2u] = (first + j) | (min(2u, tiles - j) << 24);
+  uint at = first * 32u;
+  for (uint s = 0; s < S; ++s)
+    if (ids[s] == tid)
+      pos[s] = at++;
+}
+
+// Each slot's input row into its packed row. p: H (multiple of 4), K.
+// Grid (slots, 1, 1), width 256.
+kernel void nh_moe_pack(device const B *x, device const uint *pos,
+                        device B *packed, NH_P, NH_GROUP, NH_TID) {
+  uint H = p[0], K = p[1], s = g.x;
+  device const bfloat4 *src = (device const bfloat4 *)(x + ulong(s / K) * H);
+  device bfloat4 *dst = (device bfloat4 *)(packed + ulong(pos[s]) * H);
+  for (uint j = tid; j < H / 4u; j += 256u)
+    dst[j] = src[j];
+}
+
+// out[row, o] = bf16(sum_k f32(y[pos[slot], o]) * w[slot]): nh_moe_fc2's
+// combine over the grouped fc2's per-slot BF16 outputs, in slot order.
+// p: H, K, rows. Grid ((rows * H + 255) / 256, 1, 1), width 256.
+kernel void nh_moe_combine(device const B *y, device const uint *pos,
+                           device const float *wts, device B *out, NH_P,
+                           uint i [[thread_position_in_grid]]) {
+  uint H = p[0], K = p[1];
+  if (i >= p[2] * H)
+    return;
+  uint row = i / H, o = i % H;
+  float acc = 0.0f;
+  for (uint k = 0; k < K; ++k) {
+    uint slot = row * K + k;
+    acc += float(y[ulong(pos[slot]) * H + o]) * wts[slot];
+  }
+  out[i] = B(acc);
 }

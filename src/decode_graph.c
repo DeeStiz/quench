@@ -368,6 +368,9 @@ static const qd_signature signatures[] = {
     {"nh_moe_route", 5, BIT(3) | BIT(4), 0},
     {"nh_moe_fc1", 6, BIT(5), BIT(2) | BIT(3) | BIT(4)},
     {"nh_moe_fc2", 7, BIT(6), BIT(3) | BIT(4) | BIT(5)},
+    {"nh_moe_plan", 4, BIT(1) | BIT(2) | BIT(3), 0},
+    {"nh_moe_pack", 3, BIT(2), 0},
+    {"nh_moe_combine", 4, BIT(3), 0},
 };
 
 const qd_signature *qd_lookup(const char *kernel) {

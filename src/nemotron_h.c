@@ -494,13 +494,42 @@ static int build_forward(nh_engine *e, uint32_t start, uint32_t rows, int logits
       EMIT(&b, "nh_moe_route", B(h, L->gate_w, L->gate_bias, ids, wts),
            P(H, c->n_experts, K, f32_bits(c->route_scale), (uint32_t)c->norm_topk),
            1, rows, 1, 256);
-      uint32_t mid = scratch_alloc(e, (uint64_t)rows * K * I * 2);
-      EMIT(&b, "nh_moe_fc1", B(h, ids, L->fc1.w, L->fc1.s, L->fc1.b, mid),
-           P(H, I, K), I / 4u, rows * K, 1, 128);
       uint32_t routed = scratch_alloc(e, (uint64_t)rows * H * 2);
-      EMIT(&b, "nh_moe_fc2",
-           B(mid, ids, wts, L->fc2.w, L->fc2.s, L->fc2.b, routed), P(H, I, K),
-           H / 4u, rows, 1, 128);
+      uint32_t S = rows * K, E = c->n_experts;
+      if (rows > 8 && H % 64u == 0 && I % 64u == 0 && E <= 256u) {
+        // Expert-grouped: each expert's slots fill 32-row tiles of packed
+        // rows (cap bounds the padding), runs of up to two tiles each.
+        uint32_t active = S < E ? S : E;
+        uint32_t cap = (S + active * 31u + 31u) & ~31u;
+        uint32_t bound = cap / 64u + active;
+        uint32_t pos = scratch_alloc(e, (uint64_t)S * 4);
+        uint32_t owner = scratch_alloc(e, (uint64_t)(cap / 32u) * 4);
+        uint32_t runs = scratch_alloc(e, (uint64_t)(bound + 1u) * 4);
+        EMIT(&b, "nh_moe_plan", B(ids, pos, owner, runs), P(S, E), 1, 1, 1,
+             256);
+        uint32_t packed = scratch_alloc(e, (uint64_t)cap * H * 2);
+        EMIT(&b, "nh_moe_pack", B(h, pos, packed), P(H, K), S, 1, 1, 256);
+        uint32_t f1 = scratch_alloc(e, (uint64_t)cap * I * 2);
+        EMIT(&b, "affine_staged_q4",
+             B(packed, L->fc1.w, L->fc1.s, L->fc1.b, f1, owner, runs),
+             P(H, I, cap, 64, 1, 1), I / 64u, bound, 1, 128);
+        uint32_t mid = scratch_alloc(e, (uint64_t)cap * I * 2);
+        EMIT(&b, "nh_relu2", B(f1, mid), P(cap * I),
+             elementwise_groups(cap * I), 1, 1, 256);
+        uint32_t y = scratch_alloc(e, (uint64_t)cap * H * 2);
+        EMIT(&b, "affine_staged_q4",
+             B(mid, L->fc2.w, L->fc2.s, L->fc2.b, y, owner, runs),
+             P(I, H, cap, 64, 1, 1), H / 64u, bound, 1, 128);
+        EMIT(&b, "nh_moe_combine", B(y, pos, wts, routed), P(H, K, rows),
+             elementwise_groups(rows * H), 1, 1, 256);
+      } else {
+        uint32_t mid = scratch_alloc(e, (uint64_t)S * I * 2);
+        EMIT(&b, "nh_moe_fc1", B(h, ids, L->fc1.w, L->fc1.s, L->fc1.b, mid),
+             P(H, I, K), I / 4u, S, 1, 128);
+        EMIT(&b, "nh_moe_fc2",
+             B(mid, ids, wts, L->fc2.w, L->fc2.s, L->fc2.b, routed),
+             P(H, I, K), H / 4u, rows, 1, 128);
+      }
       uint32_t up = emit_q4(&b, h, &L->sh_up, rows, 0);
       uint32_t act = scratch_alloc(e, (uint64_t)padded * SI * 2);
       EMIT(&b, "nh_relu2", B(up, act), P(rows * SI),
@@ -818,6 +847,7 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
 static const char *const nh_kernels[] = {
     "nh_embed_q4", "nh_rmsnorm", "nh_add", "nh_add_norm", "nh_relu2", "nh_conv", "nh_ssm",
     "nh_gated_norm", "nh_kv_append", "nh_attn_decode", "kv_decode_reduce_d128", "nh_moe_route", "nh_moe_fc1", "nh_moe_fc2",
+    "nh_moe_plan", "nh_moe_pack", "nh_moe_combine",
     "ink_affine_q4_r1", "ink_affine_q4_r2", "ink_affine_q4_r3",
     "ink_affine_q4_r4", "ink_affine_q4_r5", "ink_affine_q4_r6",
     "ink_affine_q4_r7", "ink_affine_q4_r8", "affine_staged_q4",
