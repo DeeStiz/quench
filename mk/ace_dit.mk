@@ -1,15 +1,14 @@
 # ACE-Music DiT (src/ace_dit.*, build/quench-dit): text encoders, music-code
 # conditioning, the bidirectional hybrid tower with its refiner and the window
 # sampler, on the reusable Qwen3.5 ops (src/qwen35_ops.*) and the flow solver
-# (src/flow.*). Not in ENGINE_SOURCES: only quench-dit links it.
+# (src/flow.*). Not in ENGINE_OBJECTS: only the DiT and pipeline binaries link it.
 ACE_DIT_SOURCES := src/ace_dit.c src/flow.c src/ace_timeline.c src/tokenizer.c
-ACE_DIT_HEADERS := src/ace_dit.h src/flow.h src/ace_timeline.h src/tokenizer.h src/unicode_tables.h src/unicode_case.h
-ACE_DIT_CC = $(CC) -std=c23 -O2 -Wall -Wextra -Werror -fobjc-arc $(JSON_CFLAGS) -framework Foundation -framework Metal
+ACE_DIT_OBJECTS = $(call qd_objects,$(ACE_DIT_SOURCES))
 
 all: build/quench-dit
 
-build/quench-dit: $(ENGINE_SOURCES) $(ACE_DIT_SOURCES) src/dit_main.c $(ENGINE_HEADERS) $(ACE_DIT_HEADERS) | build
-	$(ACE_DIT_CC) $(ENGINE_SOURCES) $(ACE_DIT_SOURCES) src/dit_main.c $(JSON_LIBS) -o $@
+build/quench-dit: $$(ENGINE_OBJECTS) $$(ACE_DIT_OBJECTS) $(OBJ)/src/dit_main.o
+	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
 ACE_DIT_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
 ACE_DIT_REF ?= $(HOME)/Worktrees/ace-music-ref

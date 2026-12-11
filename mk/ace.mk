@@ -1,8 +1,11 @@
 # CPU modules and optional ACE checkpoint/test tools. No engine linkage yet.
 ACE_MODEL ?= $(HOME)/models/ACE-Music-V1-Flash
 ACE_PYTHON ?= $(PYTHON)
-# macOS NFC for the HF Qwen tokenizers (the original tokenizer paths do not use it).
+# macOS NFC for the HF Qwen tokenizers (the original tokenizer paths do not
+# use it); src/tokenizer.c calls CoreFoundation only on Apple platforms.
+ifeq ($(shell uname -s),Darwin)
 JSON_LIBS += -framework CoreFoundation
+endif
 
 .PHONY: ace-flow-test ace-timeline-test ace-tokenizer-test ace-contract-test ace-manifest ace-manifest-test ace-test
 build/flow_test.dylib: src/flow.c src/flow.h | build

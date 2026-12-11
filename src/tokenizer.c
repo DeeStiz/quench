@@ -3,7 +3,9 @@
 #include "unicode_case.h"
 #include "unicode_tables.h"
 
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#endif
 #include <jansson.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -1017,6 +1019,11 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
     return encode_pieces(t, s, len, out);
   if (len > (size_t)LONG_MAX)
     return -1;
+#ifndef __APPLE__
+  // NFC needs CoreFoundation here; refuse non-ASCII text rather than
+  // tokenize it unnormalized. Tokenizers without hf_nfc (Qwen4) are unaffected.
+  return -1;
+#else
   // CF interprets leading U+FEFF as a BOM even for non-external UTF-8.
   // Keep it as text, alongside the normalized suffix during pretokenization.
   size_t bom = 0;
@@ -1047,6 +1054,7 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
   }
   CFRelease(normalized);
   return status;
+#endif
 }
 
 // The longest special token's name at s[i], or -1.
