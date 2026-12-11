@@ -12,6 +12,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 #include "file_affine.h"
+#include "nvfp4.h"
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
@@ -625,12 +626,12 @@ kernel void ink_sconv_restore(device const float *snap, device float *state,
 //   g.x in [40..63]: R head (D=16),  scale + L2 clip + optional log-scale (in-place)
 // p: start_pos, cache_cap, is_sliding, log_scale, qk_clip_bits, rel_clip_bits,
 //    eps_bits, log_floor.
-kernel void ink_prepare_heads_append(device B *q, device const B *k,
-                                     device const B *v, device B *r,
-                                     device const B *q_scale,
-                                     device const B *rel_scale,
-                                     device B *k_cache, device B *v_cache,
-                                     PARAM, GROUP, LANE) {
+template <bool IS_Q4>
+static inline void ink_prepare_heads_append_impl(
+    device B *q, device const B *k, device const B *v, device B *r,
+    device const B *q_scale, device const B *rel_scale,
+    device uchar *k_cache, device uchar *v_cache, constant uint *p, uint3 g,
+    uint lane) {
   uint start_pos = p[0], cap = p[1], is_sliding = p[2], log_scale = p[3];
   float qk_clip = as_type<float>(p[4]);
   float rel_clip = as_type<float>(p[5]);
@@ -667,31 +668,44 @@ kernel void ink_prepare_heads_append(device B *q, device const B *k,
   } else if (g.x < 32u) {
     uint h = g.x - 24u;
     device const B *kp = k + (ulong(row) * 8u + h) * 128u;
-    device B *dst = k_cache + (ulong(h) * cap + slot) * 128u;
     float x0 = float(kp[lane * 4u + 0u]);
     float x1 = float(kp[lane * 4u + 1u]);
     float x2 = float(kp[lane * 4u + 2u]);
     float x3 = float(kp[lane * 4u + 3u]);
     float sq = simd_sum(fma(x0, x0, fma(x1, x1, fma(x2, x2, x3 * x3))));
     float factor = min(qk_clip / (sqrt(sq) + 1e-6f), 1.0f);
-    dst[lane * 4u + 0u] = B(x0 * factor);
-    dst[lane * 4u + 1u] = B(x1 * factor);
-    dst[lane * 4u + 2u] = B(x2 * factor);
-    dst[lane * 4u + 3u] = B(x3 * factor);
+    if (!IS_Q4) {
+      device B *dst = (device B *)k_cache + (ulong(h) * cap + slot) * 128u;
+      dst[lane * 4u + 0u] = B(x0 * factor);
+      dst[lane * 4u + 1u] = B(x1 * factor);
+      dst[lane * 4u + 2u] = B(x2 * factor);
+      dst[lane * 4u + 3u] = B(x3 * factor);
+    } else {
+      device uchar *dst =
+          k_cache + (ulong(h) * cap + slot) * NVFP4_ROW_BYTES_D128;
+      nvfp4_store_d128(dst, lane, x0 * factor, x1 * factor, x2 * factor,
+                       x3 * factor);
+    }
   } else if (g.x < 40u) {
     uint h = g.x - 32u;
     device const B *vp = v + (ulong(row) * 8u + h) * 128u;
-    device B *dst = v_cache + (ulong(h) * cap + slot) * 128u;
     float x0 = float(vp[lane * 4u + 0u]);
     float x1 = float(vp[lane * 4u + 1u]);
     float x2 = float(vp[lane * 4u + 2u]);
     float x3 = float(vp[lane * 4u + 3u]);
     float sq = simd_sum(fma(x0, x0, fma(x1, x1, fma(x2, x2, x3 * x3))));
     float inv = rsqrt(sq * (1.0f / 128.0f) + eps);
-    dst[lane * 4u + 0u] = B(x0 * inv);
-    dst[lane * 4u + 1u] = B(x1 * inv);
-    dst[lane * 4u + 2u] = B(x2 * inv);
-    dst[lane * 4u + 3u] = B(x3 * inv);
+    if (!IS_Q4) {
+      device B *dst = (device B *)v_cache + (ulong(h) * cap + slot) * 128u;
+      dst[lane * 4u + 0u] = B(x0 * inv);
+      dst[lane * 4u + 1u] = B(x1 * inv);
+      dst[lane * 4u + 2u] = B(x2 * inv);
+      dst[lane * 4u + 3u] = B(x3 * inv);
+    } else {
+      device uchar *dst =
+          v_cache + (ulong(h) * cap + slot) * NVFP4_ROW_BYTES_D128;
+      nvfp4_store_d128(dst, lane, x0 * inv, x1 * inv, x2 * inv, x3 * inv);
+    }
   } else {
     uint h = g.x - 40u;
     device B *rp = r + (ulong(row) * 24u + h) * 16u;
@@ -702,6 +716,28 @@ kernel void ink_prepare_heads_append(device B *q, device const B *k,
     if (lane < 16u)
       rp[lane] = B(float(B(x * factor)) * tau);
   }
+}
+
+kernel void ink_prepare_heads_append(device B *q, device const B *k,
+                                     device const B *v, device B *r,
+                                     device const B *q_scale,
+                                     device const B *rel_scale,
+                                     device uchar *k_cache,
+                                     device uchar *v_cache, PARAM, GROUP,
+                                     LANE) {
+  ink_prepare_heads_append_impl<false>(q, k, v, r, q_scale, rel_scale, k_cache,
+                                       v_cache, p, g, lane);
+}
+
+kernel void ink_prepare_heads_append_q4(device B *q, device const B *k,
+                                        device const B *v, device B *r,
+                                        device const B *q_scale,
+                                        device const B *rel_scale,
+                                        device uchar *k_cache,
+                                        device uchar *v_cache, PARAM, GROUP,
+                                        LANE) {
+  ink_prepare_heads_append_impl<true>(q, k, v, r, q_scale, rel_scale, k_cache,
+                                      v_cache, p, g, lane);
 }
 
 // ---- Sliding-window & Prefill Attention (fused rel_proj + sink + gate) -----

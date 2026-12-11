@@ -867,6 +867,7 @@ int main(int argc, char **argv) {
                 .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = -1, .top_k = -1};
+  int kv_cache_q4 = 0;
   qd_model_dir(argv[1], cfg.models[0].dir, sizeof cfg.models[0].dir);
   default_model_name(cfg.models[0].dir, cfg.models[0].name,
                      sizeof cfg.models[0].name);
@@ -938,14 +939,16 @@ int main(int argc, char **argv) {
       cfg.models[0].dflash = qd_model_dir(value, dflash_dir, sizeof dflash_dir);
     else if (!strcmp(a, "--kv-cache")) {
       if (!strcmp(value, "nvfp4"))
-        cfg.models[0].kv_cache_q4 = 1;
+        kv_cache_q4 = 1;
       else if (!strcmp(value, "bf16"))
-        cfg.models[0].kv_cache_q4 = 0;
+        kv_cache_q4 = 0;
       else
         return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
     } else
       return usage_exit("unknown option");
   }
+  for (uint32_t i = 0; i < cfg.model_count; ++i)
+    cfg.models[i].kv_cache_q4 = kv_cache_q4;
   if (cfg.capacity < 64 || cfg.capacity > QD_ENGINE_MAX_CAPACITY)
     return usage_exit("capacity outside 64-65,536");
   signal(SIGPIPE, SIG_IGN);

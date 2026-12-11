@@ -413,6 +413,11 @@ static void emit_op(builder *b, const char *kernel, const uint32_t *bufs,
   emit_op((b), (k), bufs, (uint8_t)(sizeof(bufs) / sizeof(uint32_t)), params,  \
           (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
 
+static inline uint32_t kv_row_bytes(const ink_engine *e) {
+  return e->options.kv_cache_q4 ? ((e->head_dim >> 1) + (e->head_dim >> 3))
+                                : (e->head_dim * 2u);
+}
+
 static uint32_t tile_rows(uint32_t rows) {
   return rows <= 8 ? rows : ((rows + 31u) & ~31u);
 }
@@ -624,7 +629,9 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
 
     uint32_t kv_cap = l->is_sliding ? e->ring_cap : e->options.capacity;
     uint32_t log_sc = (!l->is_sliding && e->log_floor > 0) ? 1u : 0u;
-    EMIT(&b, "ink_prepare_heads_append",
+    EMIT(&b,
+         e->options.kv_cache_q4 ? "ink_prepare_heads_append_q4"
+                                : "ink_prepare_heads_append",
          B(q_buf, k_conv, v_conv, r_buf, l->q_scale, l->rel_scale, st->k_cache,
            st->v_cache),
          P(start_pos, kv_cap, (uint32_t)l->is_sliding, log_sc, qk_u, rel_u,
@@ -632,24 +639,39 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
          64, rows, 1, 32);
 
     uint32_t attn_out = scratch_alloc(e, (uint64_t)padded * (e->n_heads * e->head_dim) * 2);
-    if (!l->is_sliding && rows <= 8 && start_pos + rows >= 512) {
-      // Split-K global decode attention for high GPU core utilization at long ctx!
-      uint32_t parts = (start_pos + rows) >= 8192 ? 32u : 16u;
+    uint32_t scale_u = f32_bits(1.0f / sqrtf((float)e->head_dim));
+    uint32_t window = l->is_sliding ? e->window : 0u;
+    if (rows > 8) {
+      // Shared M5 Max NAX FlashAttention-2 prefill (global & sliding, BF16 & NVFP4).
+      EMIT(&b,
+           e->options.kv_cache_q4 ? "kv_flash_prefill_d128_rel_sink_gate_q4"
+                                  : "kv_flash_prefill_d128_rel_sink_gate_bf16",
+           B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
+             gate_buf, attn_out),
+           P(start_pos, rows, kv_cap, e->n_heads, e->n_kv, window,
+             e->rel_extent, scale_u),
+           e->n_heads, (rows + 63u) / 64u, 1, 128);
+    } else {
+      // Shared GQA-3 fused split-K decode attention (global & sliding, BF16 & NVFP4).
+      uint32_t tot = start_pos + rows;
+      uint32_t parts = l->is_sliding ? 8u
+                       : (tot < 512u    ? 8u
+                          : tot < 4096u ? 16u
+                          : tot < 16384u ? 32u
+                                         : 64u);
       uint32_t part_buf =
           scratch_alloc(e, (uint64_t)rows * e->n_heads * parts * 130u * 4u);
-      EMIT(&b, "ink_attn_global_part",
-           B(q_buf, r_buf, sink_buf, l->rel_proj, st->k_cache, st->v_cache,
+      EMIT(&b,
+           e->options.kv_cache_q4 ? "kv_decode_gqa3_d128_rel_sink_q4"
+                                  : "kv_decode_gqa3_d128_rel_sink_bf16",
+           B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
              part_buf),
-           P(start_pos, kv_cap, parts, e->rel_extent), e->n_heads, rows, parts,
-           128);
-      EMIT(&b, "ink_attn_global_reduce", B(part_buf, gate_buf, attn_out),
-           P(parts), e->n_heads, rows, 1, 128);
-    } else {
-      EMIT(&b, "ink_attn_fused",
-           B(q_buf, r_buf, sink_buf, gate_buf, l->rel_proj, st->k_cache,
-             st->v_cache, attn_out),
-           P(start_pos, kv_cap, (uint32_t)l->is_sliding, e->rel_extent),
-           e->n_heads, rows, 1, 256);
+           P(start_pos, kv_cap, parts, e->n_heads, e->n_kv, window,
+             e->rel_extent, scale_u),
+           e->n_kv, rows, parts, 128);
+      EMIT(&b, "kv_decode_reduce_gate_d128",
+           B(part_buf, gate_buf, attn_out), P(parts, e->n_heads), e->n_heads,
+           rows, 1, 128);
     }
 
     uint32_t o_out = emit_q4(&b, attn_out, &l->o_proj, rows, 0.0f, 0);
@@ -1240,7 +1262,7 @@ static void copy_conv_all(ink_engine *e, uint8_t *buf, int save) {
 }
 
 static void copy_sliding_all(ink_engine *e, uint8_t *buf, int save) {
-  size_t one = (size_t)e->n_kv * e->ring_cap * e->head_dim * 2u;
+  size_t one = (size_t)e->n_kv * e->ring_cap * kv_row_bytes(e);
   uint8_t *p = buf;
   for (uint32_t v = 0; v < e->num_visits; ++v) {
     if (!e->layer[e->visit_phys[v]].is_sliding)
@@ -1262,12 +1284,13 @@ static uint64_t global_kv_bytes(const ink_engine *e, uint32_t len) {
   for (uint32_t v = 0; v < e->num_visits; ++v)
     if (!e->layer[e->visit_phys[v]].is_sliding)
       ++gcount;
-  return (uint64_t)gcount * 2u * e->n_kv * len * e->head_dim * 2u;
+  return (uint64_t)gcount * 2u * e->n_kv * len * kv_row_bytes(e);
 }
 
 static void copy_global_kv(ink_engine *e, uint8_t *buf, uint32_t len, int save) {
-  size_t head_stride = (size_t)e->options.capacity * e->head_dim * 2u;
-  size_t copy_bytes = (size_t)len * e->head_dim * 2u;
+  uint32_t rb = kv_row_bytes(e);
+  size_t head_stride = (size_t)e->options.capacity * rb;
+  size_t copy_bytes = (size_t)len * rb;
   uint8_t *p = buf;
   for (uint32_t v = 0; v < e->num_visits; ++v) {
     if (e->layer[e->visit_phys[v]].is_sliding)
@@ -1801,8 +1824,9 @@ static int alloc_state(ink_engine *e) {
   uint32_t kv_c = e->n_kv * e->head_dim;
   size_t kv_conv_sz = (size_t)3u * kv_c * 4u;
   size_t h_conv_sz = (size_t)3u * e->hidden * 4u;
-  size_t slide_sz = (size_t)e->n_kv * e->ring_cap * e->head_dim * 2u;
-  size_t glob_sz = (size_t)e->n_kv * e->options.capacity * e->head_dim * 2u;
+  uint32_t rb = kv_row_bytes(e);
+  size_t slide_sz = (size_t)e->n_kv * e->ring_cap * rb;
+  size_t glob_sz = (size_t)e->n_kv * e->options.capacity * rb;
 
   e->conv_bytes = 0;
   e->sliding_bytes = 0;
@@ -1874,8 +1898,12 @@ static int prewarm_inkling(ink_engine *e) {
       "ink_affine_q4_r7", "ink_affine_q4_r8",
       "affine_staged_q4", "affine_short_batch",
       "ink_sconv_static", "ink_sconv_dynamic", "ink_sconv_restore",
-      "ink_prepare_heads_append", "ink_attn_fused",
-      "ink_attn_global_part", "ink_attn_global_reduce",
+      "ink_prepare_heads_append", "ink_prepare_heads_append_q4",
+      "kv_flash_prefill_d128_rel_sink_gate_bf16",
+      "kv_flash_prefill_d128_rel_sink_gate_q4",
+      "kv_decode_gqa3_d128_rel_sink_bf16",
+      "kv_decode_gqa3_d128_rel_sink_q4",
+      "kv_decode_reduce_gate_d128",
       "ink_moe_route_logits", "ink_moe_route_topk",
       "ink_moe_nvfp4_glu", "ink_moe_nvfp4_down_combine",
       "ink_moe_mxfp8_glu", "ink_moe_mxfp8_down_combine",
@@ -1954,10 +1982,6 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   }
   if (options->dflash_dir) {
     fail(error, error_size, "DFlash2 is not supported with Inkling2");
-    return NULL;
-  }
-  if (options->kv_cache_q4) {
-    fail(error, error_size, "Inkling2 uses BF16 KV caches (--kv-cache bf16)");
     return NULL;
   }
   ink_engine *e = calloc(1, sizeof *e);

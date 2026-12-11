@@ -1,0 +1,684 @@
+// Shared, architecture-agnostic Metal 4 attention & NVFP4 KV-cache backend
+// for head_dim = 128 across model adapters (Inkling-2, Llama, Mistral, Gemma,
+// Qwen, etc.).
+//
+// Provides three reusable kernel families parameterized by KV format (BF16 or
+// NVFP4 E2M1 group-16, 80 B/row = 3.2x smaller than BF16), causal or sliding
+// ring-buffer windowing, arbitrary GQA ratios, and optional model hooks
+// (relative position bias, query-dependent attention sinks, sigmoid output
+// gating) compiled out with zero overhead when unused:
+//   1. kv_append_q4_d128        -- standalone BF16 -> NVFP4 KV cache append
+//   2. kv_flash_prefill_d128_*  -- M5 Max NAX matmul2d(16,32,16) FlashAttention
+//   3. kv_decode_gqa*_d128_*    -- GQA-fused split-K decode + reduce
+//
+// NAX cooperative-tensor tiling follows dense_attention.metal / MLX steel NAX.
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include <metal_simdgroup>
+#include <metal_stdlib>
+#include <metal_tensor>
+
+#include "nvfp4.h"
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+typedef bfloat B;
+typedef vec<B, 4> B4;
+typedef vec<B, 8> B8;
+typedef vec<float, 8> F8;
+
+constant float KV_LOG2E = 1.4426950408889634f;
+
+// ---- Shared NAX 16x32x16 cooperative tensor helpers ------------------------
+
+inline uint2 kv_patch(uint lane) {
+  uint quad = lane >> 2;
+  return uint2(((quad & 2u) | (lane & 1u)) * 4u, (quad & 4u) | ((lane >> 1) & 3u));
+}
+
+inline B8 kv_load_dev(device const B *first, device const B *second) {
+  B4 a = *(device const B4 *)first;
+  B4 b = *(device const B4 *)second;
+  return B8(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+}
+
+inline B8 kv_load_tg(threadgroup const B *first, threadgroup const B *second) {
+  B4 a = *(threadgroup const B4 *)first;
+  B4 b = *(threadgroup const B4 *)second;
+  return B8(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]);
+}
+
+// scores[16 rows, 32 keys] += q[16 rows, 16 ch] * k[32 keys, 16 ch]^T
+inline void kv_score_step(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
+  constexpr auto spec =
+      matmul2d_descriptor(16, 32, 16, false, true, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> op;
+  auto left = op.get_left_input_cooperative_tensor<B, B, float>();
+  auto right = op.get_right_input_cooperative_tensor<B, B, float>();
+  auto acc = op.get_destination_cooperative_tensor<decltype(left),
+                                                   decltype(right), float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i) {
+    left[i] = a[i];
+    right[i] = b0[i];
+    right[8u + i] = b1[i];
+    acc[i] = c0[i];
+    acc[8u + i] = c1[i];
+  }
+  op.run(left, right, acc);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i) {
+    c0[i] = acc[i];
+    c1[i] = acc[8u + i];
+  }
+}
+
+// out[16 rows, 32 ch] += w[16 rows, 16 keys] * v[16 keys, 32 ch]
+inline void kv_value_step(thread F8 &c0, thread F8 &c1, F8 w, B8 v0, B8 v1) {
+  constexpr auto spec =
+      matmul2d_descriptor(16, 32, 16, false, false, true,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> op;
+  auto left = op.get_left_input_cooperative_tensor<float, B, float>();
+  auto right = op.get_right_input_cooperative_tensor<float, B, float>();
+  auto acc = op.get_destination_cooperative_tensor<decltype(left),
+                                                   decltype(right), float>();
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i) {
+    left[i] = w[i];
+    right[i] = v0[i];
+    right[8u + i] = v1[i];
+    acc[i] = c0[i];
+    acc[8u + i] = c1[i];
+  }
+  op.run(left, right, acc);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i) {
+    c0[i] = acc[i];
+    c1[i] = acc[8u + i];
+  }
+}
+
+static inline float kv_sigmoid(float x) {
+  return x >= 0.0f ? (1.0f / (1.0f + exp(-x)))
+                   : (exp(x) / (1.0f + exp(x)));
+}
+
+// ---- 1. Standalone NVFP4 KV-cache append (head_dim = 128) ------------------
+// Quantizes [rows, n_kv, 128] BF16 K and V into [n_kv, cap, 80 B] NVFP4 cache.
+// p: start_pos, cap, is_ring (0=linear, 1=ring), n_kv.
+// Grid: (2 * n_kv, rows, 1), width 32.
+kernel void kv_append_q4_d128(device const B *k_in, device const B *v_in,
+                              device uchar *k_cache, device uchar *v_cache,
+                              constant uint *p [[buffer(15)]],
+                              uint3 g [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint start_pos = p[0], cap = p[1], is_ring = p[2], n_kv = p[3];
+  uint row = g.y;
+  uint pos = start_pos + row;
+  uint slot = is_ring ? (pos % cap) : pos;
+  bool is_v = g.x >= n_kv;
+  uint h = is_v ? (g.x - n_kv) : g.x;
+  device const B *src =
+      (is_v ? v_in : k_in) + (ulong(row) * n_kv + h) * 128u + lane * 4u;
+  device uchar *dst =
+      (is_v ? v_cache : k_cache) + (ulong(h) * cap + slot) * NVFP4_ROW_BYTES_D128;
+  B4 x = *(device const B4 *)src;
+  nvfp4_store_d128(dst, lane, float(x[0]), float(x[1]), float(x[2]), float(x[3]));
+}
+
+// ---- 2. NAX FlashAttention-2 Prefill (head_dim = 128) ----------------------
+// 4 simdgroups (width 128) cover 64 Q rows of 1 head against 32-key tiles
+// staged once in threadgroup SRAM (8.7 KiB), dequantizing NVFP4 K/V once per
+// 64 Q rows. Zero inter-simdgroup score exchange because all 128 channels fit
+// in one simdgroup's registers.
+//
+// Buffers (uniform 8 slots across all adapters; pass dummy for unused ones):
+//   0: q        [count, n_heads, 128] BF16
+//   1: k_cache  [n_kv, cap, IS_Q4 ? 80 : 256]
+//   2: v_cache  [n_kv, cap, IS_Q4 ? 80 : 256]
+//   3: r        [count, n_heads, 16] BF16 (when HAS_REL)
+//   4: rel_proj [16, rel_ext] BF16        (when HAS_REL)
+//   5: sinks    [count, n_heads] BF16     (when HAS_SINK)
+//   6: gate     [count, n_heads, 128] BF16(when HAS_GATE)
+//   7: out      [count, n_heads, 128] BF16
+// Params:
+//   p[0]=past, p[1]=count, p[2]=cap, p[3]=n_heads,
+//   p[4]=n_kv, p[5]=window (0=global), p[6]=rel_ext, p[7]=scale_bits (float)
+// Grid: (n_heads, (count + 63) / 64, 1), width 128.
+
+template <bool IS_Q4>
+inline void kv_stage_tile32_d128(device const uchar *cache_head, uint cap,
+                                 uint window, uint first, uint k_limit,
+                                 uint tid, threadgroup B (&tg_kv)[32][136]) {
+  uint lk = tid >> 2;         // 0..31 key row
+  uint lc = (tid & 3u) * 32u; // 0, 32, 64, 96 channel start
+  uint kp = min(first + lk, k_limit - 1u);
+  uint slot = window ? (kp % cap) : kp;
+  threadgroup B4 *dst = (threadgroup B4 *)(&tg_kv[lk][lc]);
+  if (!IS_Q4) {
+    device const B4 *src =
+        (device const B4 *)(cache_head + ulong(slot) * 256u) + (lc >> 2);
+#pragma clang loop unroll(full)
+    for (uint u = 0; u < 8u; ++u)
+      dst[u] = src[u];
+  } else {
+    device const uchar *row = cache_head + ulong(slot) * NVFP4_ROW_BYTES_D128;
+    uint grp0 = lc >> 4;
+    half s0 = *(device const half *)(row + 64u + grp0 * 2u);
+    half s1 = *(device const half *)(row + 64u + (grp0 + 1u) * 2u);
+    device const uint *wp = (device const uint *)(row + (lc >> 1));
+#pragma clang loop unroll(full)
+    for (uint u = 0; u < 4u; ++u) {
+      uint w = wp[u];
+      half sc = (u < 2u) ? s0 : s1;
+      half4 a = half4(NVFP4_PAIR[w & 255u], NVFP4_PAIR[(w >> 8) & 255u]) * sc;
+      half4 b = half4(NVFP4_PAIR[(w >> 16) & 255u], NVFP4_PAIR[w >> 24]) * sc;
+      dst[u * 2u + 0u] = B4(B(a.x), B(a.y), B(a.z), B(a.w));
+      dst[u * 2u + 1u] = B4(B(b.x), B(b.y), B(b.z), B(b.w));
+    }
+  }
+}
+
+template <bool IS_Q4, bool HAS_REL, bool HAS_SINK, bool HAS_GATE>
+inline void kv_flash_prefill_d128_impl(
+    device const B *q, device const uchar *k_cache, device const uchar *v_cache,
+    device const B *r, device const B *rel_proj, device const B *sinks,
+    device const B *gate, device B *out, constant uint *p, uint3 g, uint tid,
+    uint lane, uint sg, threadgroup B (&tg_kv)[32][136],
+    threadgroup B (&tg_rel)[HAS_REL ? 96 : 1][HAS_REL ? 20 : 1]) {
+  uint past = p[0], count = p[1], cap = p[2], n_heads = p[3];
+  uint n_kv = p[4], window = p[5], rel_ext = p[6];
+  float scale = as_type<float>(p[7]);
+
+  uint head = g.x;
+  uint gqa = n_heads / n_kv;
+  uint kv_h = head / gqa;
+  uint2 at = kv_patch(lane);
+  uint q_blk_start = g.y * 64u;
+  uint q_blk_end = min(count, q_blk_start + 64u);
+  uint rows[2] = {q_blk_start + sg * 16u + at.y,
+                  q_blk_start + sg * 16u + at.y + 8u};
+
+  B8 q_reg[8];
+  device const B *q0 =
+      q + (ulong(min(rows[0], count - 1u)) * n_heads + head) * 128u + at.x;
+  device const B *q1 =
+      q + (ulong(min(rows[1], count - 1u)) * n_heads + head) * 128u + at.x;
+#pragma clang loop unroll(full)
+  for (uint d = 0; d < 8u; ++d)
+    q_reg[d] = kv_load_dev(q0 + d * 16u, q1 + d * 16u);
+
+  B4 r0[4], r1[4];
+  if (HAS_REL) {
+    device const B4 *rp0 =
+        (device const B4 *)(r + (ulong(min(rows[0], count - 1u)) * n_heads + head) * 16u);
+    device const B4 *rp1 =
+        (device const B4 *)(r + (ulong(min(rows[1], count - 1u)) * n_heads + head) * 16u);
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      r0[j] = rp0[j];
+      r1[j] = rp1[j];
+    }
+  }
+
+  F8 acc[4][2];
+#pragma clang loop unroll(full)
+  for (uint t = 0; t < 4u; ++t)
+    acc[t][0] = acc[t][1] = F8(0.0f);
+
+  float2 largest = float2(-INFINITY);
+  float2 denom = float2(0.0f);
+  if (HAS_SINK) {
+    if (rows[0] < count) {
+      largest[0] = float(sinks[ulong(rows[0]) * n_heads + head]) * KV_LOG2E;
+      denom[0] = 1.0f;
+    }
+    if (rows[1] < count) {
+      largest[1] = float(sinks[ulong(rows[1]) * n_heads + head]) * KV_LOG2E;
+      denom[1] = 1.0f;
+    }
+  }
+
+  ulong row_stride_b = IS_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul;
+  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+
+  uint q_min_pos = past + q_blk_start;
+  uint q_max_pos = past + q_blk_end - 1u;
+  uint k_start = (window > 0u && q_min_pos + 1u > window)
+                     ? (q_min_pos + 1u - window)
+                     : 0u;
+  uint k_limit = q_max_pos + 1u;
+
+  for (uint first = k_start; first < k_limit; first += 32u) {
+    kv_stage_tile32_d128<IS_Q4>(k_head, cap, window, first, k_limit, tid, tg_kv);
+
+    uint k_last = min(first + 31u, k_limit - 1u);
+    uint d_lo = (q_min_pos > k_last) ? (q_min_pos - k_last) : 0u;
+    bool has_rel_tile =
+        HAS_REL && (rel_ext > 0u) && (d_lo < rel_ext) && (q_max_pos >= first);
+    if (HAS_REL && has_rel_tile) {
+      uint d_hi = min(rel_ext - 1u, q_max_pos - first);
+      uint d_cnt = d_hi - d_lo + 1u;
+      uint dim = tid >> 3;
+      uint lane8 = tid & 7u;
+      for (uint off = lane8; off < d_cnt; off += 8u)
+        tg_rel[off][dim] = rel_proj[ulong(dim) * rel_ext + (d_lo + off)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    F8 s[2] = {F8(0.0f), F8(0.0f)};
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < 8u; ++d) {
+      uint ch = d * 16u + at.x;
+      kv_score_step(s[0], s[1], q_reg[d],
+                    kv_load_tg(&tg_kv[at.y][ch], &tg_kv[at.y + 8u][ch]),
+                    kv_load_tg(&tg_kv[16u + at.y][ch], &tg_kv[24u + at.y][ch]));
+    }
+
+    float2 peak = float2(-INFINITY);
+    bool valid[2][8];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f) {
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i) {
+        uint key = first + f * 16u + at.x + (i & 3u);
+        uint row = rows[i >> 2];
+        uint q_pos = past + row;
+        bool v = (row < count) && (key <= q_pos) &&
+                 (window == 0u || (q_pos - key) < window);
+        valid[f][i] = v;
+        if (v) {
+          float sc = s[f][i] * scale;
+          if (HAS_REL && has_rel_tile) {
+            uint dist = q_pos - key;
+            if (dist < rel_ext) {
+              threadgroup const B4 *rp =
+                  (threadgroup const B4 *)(&tg_rel[dist - d_lo][0]);
+              float rdot = 0.0f;
+#pragma clang loop unroll(full)
+              for (uint j = 0; j < 4u; ++j) {
+                float4 rv = float4((i < 4u) ? r0[j] : r1[j]);
+                float4 pv = float4(rp[j]);
+                rdot = fma(rv.x, pv.x,
+                           fma(rv.y, pv.y, fma(rv.z, pv.z, fma(rv.w, pv.w, rdot))));
+              }
+              sc += rdot;
+            }
+          }
+          s[f][i] = sc * KV_LOG2E;
+        } else {
+          s[f][i] = -INFINITY;
+        }
+        peak[i >> 2] = max(peak[i >> 2], s[f][i]);
+      }
+    }
+
+    peak = max(peak, simd_shuffle_xor(peak, 1));
+    peak = max(peak, simd_shuffle_xor(peak, 8));
+    peak = max(largest, peak);
+    float2 prev = select(fast::exp2(largest - peak), float2(1.0f), isinf(peak));
+    float2 mass[2];
+#pragma clang loop unroll(full)
+    for (uint f = 0; f < 2u; ++f) {
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i)
+        s[f][i] = valid[f][i] ? fast::exp2(s[f][i] - peak[i >> 2]) : 0.0f;
+      mass[f] = float2((s[f][0] + s[f][1]) + (s[f][2] + s[f][3]),
+                       (s[f][4] + s[f][5]) + (s[f][6] + s[f][7]));
+      mass[f] += simd_shuffle_xor(mass[f], 1);
+      mass[f] += simd_shuffle_xor(mass[f], 8);
+    }
+    denom = (denom * prev + mass[0]) + mass[1];
+    largest = peak;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    kv_stage_tile32_d128<IS_Q4>(v_head, cap, window, first, k_limit, tid, tg_kv);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    F8 rescale = F8(prev[0], prev[0], prev[0], prev[0],
+                    prev[1], prev[1], prev[1], prev[1]);
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < 4u; ++t) {
+      acc[t][0] *= rescale;
+      acc[t][1] *= rescale;
+      uint c0 = t * 32u + at.x;
+      uint c1 = c0 + 16u;
+#pragma clang loop unroll(full)
+      for (uint f = 0; f < 2u; ++f) {
+        uint k0 = f * 16u + at.y;
+        uint k1 = k0 + 8u;
+        kv_value_step(acc[t][0], acc[t][1], s[f],
+                      kv_load_tg(&tg_kv[k0][c0], &tg_kv[k1][c0]),
+                      kv_load_tg(&tg_kv[k0][c1], &tg_kv[k1][c1]));
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    if (rows[h] >= count)
+      continue;
+    float inv = denom[h] > 0.0f ? (1.0f / denom[h]) : 0.0f;
+    ulong base = (ulong(rows[h]) * n_heads + head) * 128u;
+#pragma clang loop unroll(full)
+    for (uint t = 0; t < 4u; ++t) {
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 2u; ++j) {
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < 4u; ++c) {
+          uint col = t * 32u + j * 16u + at.x + c;
+          float val = acc[t][j][h * 4u + c] * inv;
+          if (HAS_GATE)
+            val *= kv_sigmoid(float(gate[base + col]));
+          out[base + col] = B(val);
+        }
+      }
+    }
+  }
+}
+
+#define KV_FLASH_PREFILL(NAME, IS_Q4, HAS_REL, HAS_SINK, HAS_GATE)             \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *r,             \
+                   device const B *rel_proj, device const B *sinks,            \
+                   device const B *gate, device B *out,                        \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint tid [[thread_index_in_threadgroup]],                   \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint sg [[simdgroup_index_in_threadgroup]]) {               \
+    threadgroup B tg_kv[32][136];                                              \
+    threadgroup B tg_rel[(HAS_REL) ? 96 : 1][(HAS_REL) ? 20 : 1];              \
+    kv_flash_prefill_d128_impl<IS_Q4, HAS_REL, HAS_SINK, HAS_GATE>(            \
+        q, k_cache, v_cache, r, rel_proj, sinks, gate, out, p, g, tid, lane,   \
+        sg, tg_kv, tg_rel);                                                    \
+  }
+
+KV_FLASH_PREFILL(kv_flash_prefill_d128_bf16, false, false, false, false)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_q4, true, false, false, false)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_gate_bf16, false, false, false, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_gate_q4, true, false, false, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_rel_sink_gate_bf16, false, true, true, true)
+KV_FLASH_PREFILL(kv_flash_prefill_d128_rel_sink_gate_q4, true, true, true, true)
+#undef KV_FLASH_PREFILL
+
+// ---- 3. GQA-Fused Split-K Decode Attention (head_dim = 128) ----------------
+// One threadgroup owns 1 KV head (sharing K/V/rel_proj DRAM loads across all
+// GQA Q heads!), 1 query row, and 1 key partition. 4 simdgroups (width 128)
+// split into 8 independent 16-lane sub-workers (8 channels/lane, 2 keys per
+// simdgroup per loop iteration = 2x ALU/SFU/shuffle throughput and exact 1:1
+// lane match for d_rel=16 relative position bias).
+//
+// Buffers (uniform 7 slots):
+//   0: q, 1: k_cache, 2: v_cache, 3: r, 4: rel_proj, 5: sinks, 6: partial
+// Params:
+//   p[0]=start_pos, p[1]=cap, p[2]=parts, p[3]=n_heads,
+//   p[4]=n_kv, p[5]=window (0=global), p[6]=rel_ext, p[7]=scale_bits
+// Grid: (n_kv, rows, parts), width 128.
+
+static inline float kv_sub16_sum(float v) {
+  v += simd_shuffle_xor(v, 1);
+  v += simd_shuffle_xor(v, 2);
+  v += simd_shuffle_xor(v, 4);
+  v += simd_shuffle_xor(v, 8);
+  return v;
+}
+
+template <bool IS_Q4>
+inline void kv_load_lane8(device const uchar *cache_head, uint slot, uint slane,
+                          thread float4 &lo, thread float4 &hi) {
+  if (!IS_Q4) {
+    device const B4 *p =
+        (device const B4 *)(cache_head + ulong(slot) * 256u + slane * 16u);
+    lo = float4(p[0]);
+    hi = float4(p[1]);
+  } else {
+    device const uchar *row = cache_head + ulong(slot) * NVFP4_ROW_BYTES_D128;
+    uint w = *(device const uint *)(row + slane * 4u);
+    half hs = *(device const half *)(row + 64u + (slane >> 1) * 2u);
+    half4 a = half4(NVFP4_PAIR[w & 255u], NVFP4_PAIR[(w >> 8) & 255u]) * hs;
+    half4 b = half4(NVFP4_PAIR[(w >> 16) & 255u], NVFP4_PAIR[w >> 24]) * hs;
+    lo = float4(a);
+    hi = float4(b);
+  }
+}
+
+template <uint STATIC_GQA, bool IS_Q4, bool HAS_REL, bool HAS_SINK>
+inline void kv_decode_gqa_d128_impl(device const B *q,
+                                    device const uchar *k_cache,
+                                    device const uchar *v_cache,
+                                    device const B *r,
+                                    device const B *rel_proj,
+                                    device const B *sinks,
+                                    device float *partial, constant uint *p,
+                                    uint3 g, uint sg, uint lane,
+                                    threadgroup float (&sm_m)[8],
+                                    threadgroup float (&sm_l)[8],
+                                    threadgroup float (&sm_o)[8][128]) {
+  uint start_pos = p[0], cap = p[1], parts = p[2], n_heads = p[3];
+  uint n_kv = p[4], window = p[5], rel_ext = p[6];
+  float scale = as_type<float>(p[7]);
+
+  uint kv_h = g.x, row = g.y, part = g.z;
+  uint gqa = STATIC_GQA ? STATIC_GQA : (n_heads / n_kv);
+  uint h0 = kv_h * gqa;
+  uint q_pos = start_pos + row;
+
+  uint sub = lane >> 4;
+  uint slane = lane & 15u;
+  uint worker = sg * 2u + sub;
+
+  uint k_begin = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+  uint k_end = q_pos + 1u;
+  uint span = k_end - k_begin;
+  uint per = (span + parts - 1u) / parts;
+  uint k_lo = k_begin + part * per;
+  uint k_hi = min(k_end, k_lo + per);
+
+  constexpr uint MAX_G = STATIC_GQA ? STATIC_GQA : 8u;
+  float4 qa[MAX_G], qb[MAX_G], oa[MAX_G], ob[MAX_G];
+  float m[MAX_G], l[MAX_G];
+  float rv[HAS_REL ? MAX_G : 1];
+
+  float sc2 = scale * KV_LOG2E;
+  for (uint j = 0; j < gqa; ++j) {
+    uint h = h0 + j;
+    device const B4 *qp =
+        (device const B4 *)(q + (ulong(row) * n_heads + h) * 128u + slane * 8u);
+    qa[j] = float4(qp[0]) * sc2;
+    qb[j] = float4(qp[1]) * sc2;
+    oa[j] = float4(0.0f);
+    ob[j] = float4(0.0f);
+    if (HAS_SINK && part == 0u && worker == 0u) {
+      m[j] = float(sinks[ulong(row) * n_heads + h]) * KV_LOG2E;
+      l[j] = 1.0f;
+    } else {
+      m[j] = -1e30f;
+      l[j] = 0.0f;
+    }
+    if (HAS_REL) {
+      device const B *rp = r + (ulong(row) * n_heads + h) * 16u;
+      rv[j] = float(rp[slane]) * KV_LOG2E;
+    }
+  }
+
+  ulong row_stride_b = IS_Q4 ? ulong(NVFP4_ROW_BYTES_D128) : 256ul;
+  device const uchar *k_head = k_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+  device const uchar *v_head = v_cache + ulong(kv_h) * ulong(cap) * row_stride_b;
+
+  uint rel_lo = (HAS_REL && rel_ext > 0u)
+                    ? ((q_pos + 1u > rel_ext) ? (q_pos + 1u - rel_ext) : 0u)
+                    : k_end;
+  uint far_hi = min(k_hi, rel_lo);
+
+  // Phase 1: Far keys (dist >= rel_ext) -- branchless, 8 keys/iter per TG.
+  for (uint kp = k_lo + worker; kp < far_hi; kp += 8u) {
+    uint slot = window ? (kp % cap) : kp;
+    float4 ka, kb, va, vb;
+    kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+    kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+    for (uint j = 0; j < gqa; ++j) {
+      float4 qaj = qa[j], qbj = qb[j];
+      float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+      dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+      float sc = kv_sub16_sum(dot);
+      float m_new = max(m[j], sc);
+      float alpha = fast::exp2(m[j] - m_new);
+      float beta = fast::exp2(sc - m_new);
+      oa[j] = fma(float4(beta), va, oa[j] * alpha);
+      ob[j] = fma(float4(beta), vb, ob[j] * alpha);
+      l[j] = fma(l[j], alpha, beta);
+      m[j] = m_new;
+    }
+  }
+
+  // Phase 2: Near keys (dist < rel_ext) -- fuse dot + rel_proj into 1 sub16_sum.
+  if (HAS_REL) {
+    uint near_lo = max(k_lo, rel_lo);
+    for (uint kp = near_lo + worker; kp < k_hi; kp += 8u) {
+      uint slot = window ? (kp % cap) : kp;
+      float4 ka, kb, va, vb;
+      kv_load_lane8<IS_Q4>(k_head, slot, slane, ka, kb);
+      kv_load_lane8<IS_Q4>(v_head, slot, slane, va, vb);
+      uint dist = q_pos - kp;
+      float rproj = float(rel_proj[ulong(slane) * rel_ext + dist]);
+      for (uint j = 0; j < gqa; ++j) {
+        float4 qaj = qa[j], qbj = qb[j];
+        float dot = fma(qaj.x, ka.x, fma(qaj.y, ka.y, fma(qaj.z, ka.z, qaj.w * ka.w)));
+        dot = fma(qbj.x, kb.x, fma(qbj.y, kb.y, fma(qbj.z, kb.z, fma(qbj.w, kb.w, dot))));
+        dot = fma(rv[j], rproj, dot);
+        float sc = kv_sub16_sum(dot);
+        float m_new = max(m[j], sc);
+        float alpha = fast::exp2(m[j] - m_new);
+        float beta = fast::exp2(sc - m_new);
+        oa[j] = fma(float4(beta), va, oa[j] * alpha);
+        ob[j] = fma(float4(beta), vb, ob[j] * alpha);
+        l[j] = fma(l[j], alpha, beta);
+        m[j] = m_new;
+      }
+    }
+  }
+
+  for (uint j = 0; j < gqa; ++j) {
+    if (!slane) {
+      sm_m[worker] = m[j];
+      sm_l[worker] = l[j];
+    }
+    sm_o[worker][slane * 8u + 0u] = oa[j].x;
+    sm_o[worker][slane * 8u + 1u] = oa[j].y;
+    sm_o[worker][slane * 8u + 2u] = oa[j].z;
+    sm_o[worker][slane * 8u + 3u] = oa[j].w;
+    sm_o[worker][slane * 8u + 4u] = ob[j].x;
+    sm_o[worker][slane * 8u + 5u] = ob[j].y;
+    sm_o[worker][slane * 8u + 6u] = ob[j].z;
+    sm_o[worker][slane * 8u + 7u] = ob[j].w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+      float gm = -INFINITY;
+      for (uint s = 0u; s < 8u; ++s)
+        if (sm_l[s] > 0.0f)
+          gm = max(gm, sm_m[s]);
+      float gl = 0.0f;
+      float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+      for (uint s = 0u; s < 8u; ++s) {
+        if (sm_l[s] == 0.0f)
+          continue;
+        float w = fast::exp2(sm_m[s] - gm);
+        gl = fma(w, sm_l[s], gl);
+        o0 = fma(w, sm_o[s][lane * 4u + 0u], o0);
+        o1 = fma(w, sm_o[s][lane * 4u + 1u], o1);
+        o2 = fma(w, sm_o[s][lane * 4u + 2u], o2);
+        o3 = fma(w, sm_o[s][lane * 4u + 3u], o3);
+      }
+      uint h = h0 + j;
+      device float *dst = partial + (ulong(row * n_heads + h) * parts + part) * 130u;
+      if (!lane) {
+        dst[0] = gm;
+        dst[1] = gl;
+      }
+      dst[2u + lane * 4u + 0u] = o0;
+      dst[2u + lane * 4u + 1u] = o1;
+      dst[2u + lane * 4u + 2u] = o2;
+      dst[2u + lane * 4u + 3u] = o3;
+    }
+    if (j + 1u < gqa)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+#define KV_DECODE_GQA(NAME, STATIC_GQA, IS_Q4, HAS_REL, HAS_SINK)              \
+  kernel void NAME(device const B *q, device const uchar *k_cache,             \
+                   device const uchar *v_cache, device const B *r,             \
+                   device const B *rel_proj, device const B *sinks,            \
+                   device float *partial, constant uint *p [[buffer(15)]],     \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup float sm_m[8], sm_l[8];                                        \
+    threadgroup float sm_o[8][128];                                            \
+    kv_decode_gqa_d128_impl<STATIC_GQA, IS_Q4, HAS_REL, HAS_SINK>(             \
+        q, k_cache, v_cache, r, rel_proj, sinks, partial, p, g, sg, lane,      \
+        sm_m, sm_l, sm_o);                                                     \
+  }
+
+KV_DECODE_GQA(kv_decode_gqa_d128_bf16, 0, false, false, false)
+KV_DECODE_GQA(kv_decode_gqa_d128_q4, 0, true, false, false)
+KV_DECODE_GQA(kv_decode_gqa4_d128_bf16, 4, false, false, false)
+KV_DECODE_GQA(kv_decode_gqa4_d128_q4, 4, true, false, false)
+KV_DECODE_GQA(kv_decode_gqa3_d128_rel_sink_bf16, 3, false, true, true)
+KV_DECODE_GQA(kv_decode_gqa3_d128_rel_sink_q4, 3, true, true, true)
+#undef KV_DECODE_GQA
+
+// Split-K partition reduction (optionally fused with sigmoid output gate).
+// Buffers: 0: partial, 1: gate (unused if !HAS_GATE), 2: out [rows, n_heads, 128].
+// Params: p[0]=parts, p[1]=n_heads.
+// Grid: (n_heads, rows, 1), width 128.
+template <bool HAS_GATE>
+inline void kv_decode_reduce_d128_impl(device const float *partial,
+                                       device const B *gate, device B *out,
+                                       constant uint *p, uint3 g, uint tid) {
+  uint parts = p[0], n_heads = p[1];
+  uint h = g.x, row = g.y;
+  device const float *base = partial + ulong(row * n_heads + h) * parts * 130u;
+  float gm = -INFINITY;
+  for (uint pt = 0; pt < parts; ++pt) {
+    float pl = base[pt * 130u + 1u];
+    if (pl > 0.0f)
+      gm = max(gm, base[pt * 130u + 0u]);
+  }
+  float gl = 0.0f, acc = 0.0f;
+  for (uint pt = 0; pt < parts; ++pt) {
+    float pl = base[pt * 130u + 1u];
+    if (pl == 0.0f)
+      continue;
+    float w = fast::exp2(base[pt * 130u + 0u] - gm);
+    gl = fma(w, pl, gl);
+    acc = fma(w, base[pt * 130u + 2u + tid], acc);
+  }
+  float val = gl > 0.0f ? (acc / gl) : 0.0f;
+  ulong idx = (ulong(row) * n_heads + h) * 128u + tid;
+  if (HAS_GATE)
+    val *= kv_sigmoid(float(gate[idx]));
+  out[idx] = B(val);
+}
+
+kernel void kv_decode_reduce_d128(device const float *partial,
+                                  device const B *gate, device B *out,
+                                  constant uint *p [[buffer(15)]],
+                                  uint3 g [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+  kv_decode_reduce_d128_impl<false>(partial, gate, out, p, g, tid);
+}
+
+kernel void kv_decode_reduce_gate_d128(device const float *partial,
+                                       device const B *gate, device B *out,
+                                       constant uint *p [[buffer(15)]],
+                                       uint3 g [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+  kv_decode_reduce_d128_impl<true>(partial, gate, out, p, g, tid);
+}

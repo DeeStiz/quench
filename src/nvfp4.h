@@ -3,13 +3,18 @@
 using namespace metal;
 
 // QAT-native NVFP4 E2M1 (group-16 with FP16 group scales) KV cache layout.
-// One 256-channel KV head row occupies 160 bytes (16-byte aligned, 3.2x smaller
-// than 512-byte BF16):
-//   bytes [0 .. 127]:  32 uint32 words of 8 packed 4-bit FP4 E2M1 codes
-//                      (word 2*g holds channels 16*g + 0..7;
-//                       word 2*g+1 holds channels 16*g + 8..15).
-//   bytes [128 .. 159]: 16 FP16 scales (scales[g] = amax / 6.0f).
+// General layout for any head_dim D (% 16 == 0):
+//   bytes [0 .. D/2 - 1]:      D/8 uint32 words of 8 packed 4-bit FP4 E2M1 codes
+//                              (word 2*g holds channels 16*g + 0..7;
+//                               word 2*g+1 holds channels 16*g + 8..15).
+//   bytes [D/2 .. 5*D/8 - 1]:  D/16 FP16 scales (scales[g] = amax / 6.0f).
+// D=64 -> 40 B, D=128 -> 80 B (16-B aligned), D=256 -> 160 B (16-B aligned).
 constant uint NVFP4_ROW_BYTES = 160u;
+constant uint NVFP4_ROW_BYTES_D128 = 80u;
+
+static inline constexpr uint nvfp4_row_bytes(uint D) {
+  return (D >> 1) + (D >> 3);
+}
 
 // 256-entry byte-pair LUT (1 KiB, fits in L1C): maps 2 packed E2M1 nibbles
 // (lo = byte & 15, hi = byte >> 4) to half2 in one 32-bit load.
@@ -51,7 +56,30 @@ static inline vec<half, 8> nvfp4_decode8_h(uint w, half hs) {
   return vec<half, 8>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
 }
 
+static inline float4 nvfp4_decode4_f32(ushort w, half hs) {
+  half4 a = half4(NVFP4_PAIR[w & 255u], NVFP4_PAIR[w >> 8]) * hs;
+  return float4(a);
+}
+
 static inline vec<bfloat, 4> nvfp4_decode4_bf16(uint w, float s) {
   half4 a = half4(NVFP4_PAIR[w & 255u], NVFP4_PAIR[(w >> 8) & 255u]) * half(s);
   return vec<bfloat, 4>(bfloat(a.x), bfloat(a.y), bfloat(a.z), bfloat(a.w));
+}
+
+// Quantize a 128-channel vector distributed across 32 SIMD lanes (4 channels/lane)
+// into an 80-byte NVFP4 E2M1 group-16 row (64 B codes + 16 B FP16 scales).
+static inline void nvfp4_store_d128(device uchar *dst, uint lane,
+                                    float x0, float x1, float x2, float x3) {
+  float a = max(max(fabs(x0), fabs(x1)), max(fabs(x2), fabs(x3)));
+  a = max(a, simd_shuffle_xor(a, 1));
+  a = max(a, simd_shuffle_xor(a, 2));
+  float sc = a > 0.0f ? a * (1.0f / 6.0f) : 0.0f;
+  float inv = a > 0.0f ? (6.0f / a) : 0.0f;
+  uint code = nvfp4_encode(x0, inv) |
+              (nvfp4_encode(x1, inv) << 4u) |
+              (nvfp4_encode(x2, inv) << 8u) |
+              (nvfp4_encode(x3, inv) << 12u);
+  *(device ushort *)(dst + lane * 2u) = ushort(code);
+  if ((lane & 3u) == 0u)
+    *(device half *)(dst + 64u + (lane >> 2) * 2u) = half(sc);
 }
