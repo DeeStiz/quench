@@ -1,6 +1,6 @@
 // Chat protocols in C (src/chat.c): Qwen4 (encoding_qwen4.py +
-// qwen4_detector.py) and Inkling2 (chat_template.jinja + response_template),
-// dispatched by qt_format(t).
+// qwen4_detector.py), Inkling2 (chat_template.jinja + response_template),
+// and Nemotron-H (chat_template.jinja), dispatched by qt_format(t).
 #ifndef QUENCH_CHAT_H
 #define QUENCH_CHAT_H
 

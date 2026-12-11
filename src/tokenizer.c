@@ -19,7 +19,8 @@ typedef struct {
 } hf_merge;
 
 struct qt_tokenizer {
-  int format;        // QT_FORMAT_QWEN4 or QT_FORMAT_INKLING2
+  int format;        // QT_FORMAT_*
+  int ignore_merges; // use an existing whole-piece token before BPE
   uint32_t base, vocab;
   uint8_t *pool;     // every token's bytes
   uint64_t *offsets; // vocab + 1 offsets into pool
@@ -187,7 +188,8 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
       pool_need += strlen(c);
   }
 
-  t->format = QT_FORMAT_INKLING2;
+  t->ignore_merges = t->format == QT_FORMAT_NEMOTRON_H &&
+                      json_is_true(json_object_get(model, "ignore_merges"));
   t->base = base_max;
   t->vocab = max_id;
   t->mask = (1u << TABLE_BITS) - 1;
@@ -351,8 +353,16 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   snprintf(path, sizeof path, "%s/tiktoken.model", directory);
   if (stat(path, &st) != 0) {
     snprintf(path, sizeof path, "%s/tokenizer.json", directory);
-    if (stat(path, &st) == 0)
+    if (stat(path, &st) == 0) {
+      char config_path[4096];
+      snprintf(config_path, sizeof config_path, "%s/config.json", directory);
+      json_t *cfg = json_load_file(config_path, 0, NULL);
+      const char *type = json_string_value(json_object_get(cfg, "model_type"));
+      t->format = type && !strcmp(type, "nemotron_h") ? QT_FORMAT_NEMOTRON_H
+                                                      : QT_FORMAT_INKLING2;
+      json_decref(cfg);
       return load_hf_bpe(t, path, error, size);
+    }
     snprintf(path, sizeof path, "%s/tiktoken.model", directory);
   }
   char *text = read_file(path, &bytes);
@@ -736,7 +746,9 @@ static size_t match_contraction(text t, size_t i) {
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|...)?
 // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|...)?
 // | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-static size_t try_o200k_word(text t, size_t p, int branch) {
+// Nemotron uses the same word/punctuation branches, but no contraction suffix
+// and a single digit per piece.
+static size_t try_hf_word(text t, size_t p, int branch, int contractions) {
   const unsigned UP = UPPER | OTHER_L | MARK;
   const unsigned LO = LOWER | OTHER_L | MARK;
   if (branch == 1) {
@@ -744,7 +756,7 @@ static size_t try_o200k_word(text t, size_t p, int branch) {
     size_t e1 = run(t, p, UP);
     size_t e2 = run(t, e1, LO);
     if (e2 > e1)
-      return match_contraction(t, e2);
+      return contractions ? match_contraction(t, e2) : e2;
     // Check if the final char of [p, e1) belongs to LO (i.e. OTHER_L | MARK).
     if (e1 > p) {
       size_t prev = p, w;
@@ -753,7 +765,7 @@ static size_t try_o200k_word(text t, size_t p, int branch) {
         class_at(t, k, &w);
       }
       if (class_at(t, prev, &w) & LO)
-        return match_contraction(t, e1);
+        return contractions ? match_contraction(t, e1) : e1;
     }
     return 0;
   }
@@ -762,38 +774,40 @@ static size_t try_o200k_word(text t, size_t p, int branch) {
   if (e1 == p)
     return 0;
   size_t e2 = run(t, e1, LO);
-  return match_contraction(t, e2);
+  return contractions ? match_contraction(t, e2) : e2;
 }
 
-static size_t piece_end_o200k(text t, size_t i) {
+static size_t piece_end_hf(text t, size_t i, int nemotron) {
   const uint8_t *s = t.s;
   size_t w0;
   unsigned c0 = class_at(t, i, &w0);
   int can_pre = !(c0 & (NEWLINE | LETTER | NUMBER));
   // Branch 1: optional prefix + UP* LO+ + optional contraction
   if (can_pre && i + w0 < t.len) {
-    size_t e = try_o200k_word(t, i + w0, 1);
+    size_t e = try_hf_word(t, i + w0, 1, !nemotron);
     if (e)
       return e;
   }
   {
-    size_t e = try_o200k_word(t, i, 1);
+    size_t e = try_hf_word(t, i, 1, !nemotron);
     if (e)
       return e;
   }
   // Branch 2: optional prefix + UP+ LO* + optional contraction
   if (can_pre && i + w0 < t.len) {
-    size_t e = try_o200k_word(t, i + w0, 2);
+    size_t e = try_hf_word(t, i + w0, 2, !nemotron);
     if (e)
       return e;
   }
   {
-    size_t e = try_o200k_word(t, i, 2);
+    size_t e = try_hf_word(t, i, 2, !nemotron);
     if (e)
       return e;
   }
-  // Branch 3: \p{N}{1,3}
+  // Branch 3: \p{N} (Nemotron) or \p{N}{1,3} (Inkling).
   if (c0 & NUMBER) {
+    if (nemotron)
+      return i + w0;
     size_t j = i + w0, w;
     for (int k = 1; k < 3 && j < t.len && (class_at(t, j, &w) & NUMBER); ++k)
       j += w;
@@ -845,6 +859,11 @@ static int merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n,
                     qt_ids *out) {
   if (!n)
     return 0;
+  if (t->ignore_merges) {
+    uint32_t whole = rank(t, p, n);
+    if (whole != NO_RANK)
+      return qt_ids_push(out, whole);
+  }
   uint32_t stack[128];
   uint32_t *ids = n <= 128 ? stack : malloc(n * sizeof *ids);
   if (!ids)
@@ -890,7 +909,8 @@ static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
                            qt_ids *out) {
   text x = {s, len};
   for (size_t i = 0; i < len;) {
-    size_t end = t->merges ? piece_end_o200k(x, i) : piece_end(x, i);
+    size_t end = t->merges ? piece_end_hf(x, i, t->format == QT_FORMAT_NEMOTRON_H)
+                           : piece_end(x, i);
     if (end <= i)
       end = i + 1;
     int st = t->merges ? merge_hf(t, s + i, end - i, out)
@@ -939,7 +959,7 @@ int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
     return encode_ordinary(t, s, len, out);
   size_t start = 0;
   for (size_t i = 0; i < len; ++i) {
-    if (s[i] != '<')
+    if (s[i] != '<' && !(t->format == QT_FORMAT_NEMOTRON_H && s[i] == '['))
       continue;
     int32_t id = special_at(t, s, len, i);
     if (id < 0)

@@ -500,13 +500,15 @@ static int reopen(server *s) {
   const model_slot *m = &s->cfg->models[s->active];
   qd_engine_close(s->engine);
   s->engine = NULL;
-  int is_inkling = qt_format(s->tokenizer) == QT_FORMAT_INKLING2;
+  int format = qt_format(s->tokenizer);
+  int plain = format == QT_FORMAT_NEMOTRON_H;
+  int mtp = format == QT_FORMAT_QWEN4 && !m->dflash;
   qd_engine_options o = {.capacity = s->cfg->capacity,
-                         .chunk = is_inkling ? 1024 : 2048,
-                         .depth = (is_inkling || m->dflash) ? 0 : 2,
-                         .batch_verify = 1,
-                         .vocab_limit = (is_inkling || m->dflash) ? 0 : 32768,
-                         .copy_gram = 8, .prewarm = 1, .overlap = 1,
+                         .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
+                         .depth = mtp ? 2 : 0,
+                         .batch_verify = !plain,
+                         .vocab_limit = mtp ? 32768 : 0,
+                         .copy_gram = plain ? 0 : 8, .prewarm = 1, .overlap = !plain,
                          .park_count = s->cfg->park,
                          .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->kv_cache_q4,
@@ -522,19 +524,27 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     return 0;
   double t0 = now();
   const model_slot *m = &s->cfg->models[idx];
-  qd_engine_close(s->engine);
-  s->engine = NULL;
-  qt_free(s->tokenizer);
-  s->tokenizer = NULL;
-  if (!(s->tokenizer = qt_open(m->dir, error, err_size))) {
+  qt_tokenizer *candidate = qt_open(m->dir, error, err_size);
+  if (!candidate) {
     say("cannot open tokenizer for %s: %s", m->name, error);
     return -1;
   }
+  // Only one engine may hold the GPU. Keep the old tokenizer and model index
+  // until the new engine opens so a failed switch can restore the old model.
+  qt_tokenizer *previous = s->tokenizer;
+  uint32_t previous_idx = s->active;
+  s->tokenizer = candidate;
   s->active = idx;
   if (reopen(s)) {
+    qt_free(candidate);
+    s->tokenizer = previous;
+    s->active = previous_idx;
+    if (previous && previous_idx != idx && reopen(s))
+      say("could not restore model %s", s->cfg->models[previous_idx].name);
     snprintf(error, err_size, "cannot load model %s", m->name);
     return -1;
   }
+  qt_free(previous);
   say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
       qd_engine_arch(s->engine), m->kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s->engine), now() - t0);
@@ -563,13 +573,12 @@ static void chat(server *s, connection *c, request *r) {
   json_t *messages = json_object_get(body, "messages");
   const char *requested = json_string_value(json_object_get(body, "model"));
   int want_idx = find_model(s->cfg, requested);
+  uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : s->active;
   char error[512];
-  if (want_idx >= 0 && (uint32_t)want_idx != s->active) {
-    if (switch_model(s, (uint32_t)want_idx, error, sizeof error)) {
-      respond_error(c, 500, "server_error", NULL, error);
-      json_decref(body);
-      return;
-    }
+  if (switch_model(s, target, error, sizeof error)) {
+    respond_error(c, 500, "server_error", NULL, error);
+    json_decref(body);
+    return;
   }
   json_t *tools = json_object_get(body, "tools");
   const char *choice = json_string_value(json_object_get(body, "tool_choice"));
@@ -583,9 +592,15 @@ static void chat(server *s, connection *c, request *r) {
   if (!effort_v)
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
+  int format = qt_format(s->tokenizer);
+  int plain = format == QT_FORMAT_NEMOTRON_H;
+  json_t *truncate = plain ? json_object_get(kwargs, "truncate_history_thinking") : NULL;
   json_t *n_choices = json_object_get(body, "n");
   qc_options o = {.generation_prompt = 1,
-                  .preserve_thinking = !json_is_false(preserve)};
+                  .preserve_thinking = plain
+                      ? (json_is_boolean(truncate) ? json_is_false(truncate)
+                                                   : json_is_true(preserve))
+                      : !json_is_false(preserve)};
   if (n_choices && json_integer_value(n_choices) > 1) {
     respond_error(c, 400, "invalid_request_error", NULL, "n > 1 is not supported");
     json_decref(body);
@@ -632,10 +647,10 @@ static void chat(server *s, connection *c, request *r) {
   // and for non-thinking ones the checkpoint's 0.7, 0.8, 20 and presence
   // penalty 1.5. temperature 0 is greedy.
   const config *cfg = s->cfg;
-  int is_inkling = qt_format(s->tokenizer) == QT_FORMAT_INKLING2;
+  int is_inkling = format == QT_FORMAT_INKLING2;
   int thinks = o.effort != QC_EFFORT_OFF;
   qd_engine_sampling sampling = {
-      .temperature = cfg->temperature >= 0
+      .temperature = plain ? 0.0f : cfg->temperature >= 0
                          ? (float)cfg->temperature
                          : (is_inkling ? 1.0f : (thinks ? 0.6f : 0.7f)),
       .top_p = cfg->top_p >= 0 ? (float)cfg->top_p
@@ -662,6 +677,13 @@ static void chat(server *s, connection *c, request *r) {
       sampling.min_p < 0 || sampling.min_p > 1) {
     respond_error(c, 400, "invalid_request_error", NULL,
                   "temperature, top_p or min_p is out of range");
+    qt_ids_free(&ids);
+    json_decref(body);
+    return;
+  }
+  if (plain && sampling.temperature > 0 && sampling.top_k != 1) {
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "Nemotron-H only supports greedy decoding (use temperature 0)");
     qt_ids_free(&ids);
     json_decref(body);
     return;

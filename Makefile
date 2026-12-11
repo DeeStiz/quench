@@ -125,7 +125,11 @@ build/nemotron_h_manifest_cli: tests/nemotron_h_manifest_cli.c src/nemotron_h_co
 
 .PHONY: nemotron-h-manifest
 nemotron-h-manifest: build/nemotron_h_manifest_cli
-	build/nemotron_h_manifest_cli $(NEMOTRON_H_MODEL)
+	build/nemotron_h_manifest_cli "$(NEMOTRON_H_MODEL)"
+
+.PHONY: nemotron-h-chat-test
+nemotron-h-chat-test: build/tokenizer_cli build/chat_cli
+	$(PYTHON) tests/nemotron_h_chat_test.py "$(NEMOTRON_H_MODEL)"
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^

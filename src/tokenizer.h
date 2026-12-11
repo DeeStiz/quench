@@ -1,6 +1,6 @@
 // BPE tokenizer in C (src/tokenizer.c): supports both Qwen4's tiktoken.model
 // (+ tokenizer_config.json) and HuggingFace ByteLevel BPE tokenizer.json
-// (Inkling-2-Mini, o200k_base pre-tokenizer).
+// (Inkling-2-Mini and Nemotron-H).
 #ifndef QUENCH_TOKENIZER_H
 #define QUENCH_TOKENIZER_H
 
@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 enum { QT_SPECIALS = 276 };
-enum { QT_FORMAT_QWEN4 = 0, QT_FORMAT_INKLING2 = 1 };
+enum { QT_FORMAT_QWEN4 = 0, QT_FORMAT_INKLING2 = 1, QT_FORMAT_NEMOTRON_H = 2 };
 
 typedef struct {
   uint32_t *ids;

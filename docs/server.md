@@ -42,6 +42,19 @@ Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` 
 
 Each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
 
+### Nemotron-H
+
+The Nemotron 3.5 Lightning 30B-A3B MLX 4-bit checkpoint uses Hugging Face
+ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text,
+streams reasoning and content, and uses XML function calls. Old reasoning is
+removed by default; set `chat_template_kwargs.truncate_history_thinking` to
+`false` to keep it. `enable_thinking: false` closes the thought in the prompt.
+
+The adapter runs greedily (`temperature: 0`, the default for this model).
+Sampling filters and penalties do not affect its greedy output. It does not
+use speculative decoding, prefix reuse or parking. The same checkpoint can
+be selected as the primary model or registered with `--alt-model`.
+
 ## Behaviour and limits
 
 - **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` and `seed` are honoured; `temperature` 0 is greedy, and `n` above 1 is refused.
@@ -91,6 +104,7 @@ For opencode, add a provider such as:
 | Command | Checks |
 | --- | --- |
 | `make tokenizer-test MODEL=... PYTHON=...` | `src/tokenizer.c` against tiktoken on every Unicode scalar in several contexts, 40,000 random strings, whitespace runs, the repository's sources and special tokens (1,152,267 cases), and every ID's bytes |
+| `make nemotron-h-chat-test NEMOTRON_H_MODEL=... PYTHON=...` | CPU-only tokenizer and chat prompt parity against the checkpoint’s Hugging Face tokenizer and Jinja template, plus streamed response parsing |
 | `make chat-test MODEL=... PYTHON=...` | `src/chat.c` rendering against `encoding_qwen4.py` (tools, tool-result reordering, efforts, preserved and dropped reasoning, JSON number and escape formatting, errors) and tool-call reading against `qwen4_detector.py` |
 | `make reuse-test MODEL=... PYTHON=...` | `qd_engine_stream` with reuse against a fresh engine with the same prefill chunk boundaries: snapshot reuse, an exact repeat, a cancelled request, an unrelated prompt in between, and continuing from the output (against one-row prefill of it) |
 | `make park-test MODEL=... PYTHON=...` | Save points: a prompt sharing 9,000 IDs of a 12,000-ID conversation restarts at 8,192 from the device or from parking, with the IDs and draft statistics of a fresh prompt; a rewritten 40,000-ID history restarts at 16,384. Two conversations alternating through one engine with parking give exactly the IDs and draft statistics each gives continued alone; a too-small budget parks nothing; one slot alternates two conversations and keeps only the newest; at about 2,000 and 10,000 IDs per conversation; then four interleaved conversations, the main one growing to 40,000 IDs, each turn continuing from its own state |
