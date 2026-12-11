@@ -104,6 +104,7 @@ typedef struct {
 struct qd_model {
   uint32_t capacity, layers, ple_layer;
   uint8_t kinds[MAX_LAYERS];
+  uint32_t layer_start[MAX_LAYERS + 1];
   binding table[TABLE];
   uint32_t bound;
   int prepared;
@@ -2057,6 +2058,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   for (uint32_t i = 0; i < m->layers && !m->error[0]; ++i) {
     const layer *l = &m->layer[i];
     scope(m);
+    m->layer_start[i] = m->op_count;
     if (i == m->ple_layer) {
       if (incoming) {
         uint32_t full =
@@ -2090,6 +2092,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     streams = m->boundary;
     incoming = write;
   }
+  m->layer_start[m->layers] = m->op_count;
   scope(m);
   hyper_rows(m, &m->mixer, streams, incoming, m->residual[1 - bank], m->mixed,
              0, rows);
@@ -2260,6 +2263,13 @@ int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t rows, int logits, qd_op *ops, uint32_t max,
                      uint32_t *count) {
   return build_trunk(m, position, bank, rows, 0, logits, 1, ops, max, count);
+}
+
+int qd_prefill_layer(const qd_model *m, uint32_t op) {
+  int i = (int)m->layers;
+  while (i >= 0 && op < m->layer_start[i])
+    --i;
+  return i;
 }
 
 int qd_build_prefill_chunk(qd_model *m, uint32_t position, uint32_t bank,

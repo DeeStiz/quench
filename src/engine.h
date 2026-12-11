@@ -55,6 +55,7 @@ typedef struct {
   uint64_t park_bytes;
   int kv_cache_q4;       // QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller)
   const char *dflash_dir; // DFlash2 draft checkpoint directory (mutually exclusive with depth)
+  int no_dspark;          // Inkling copy-only benchmark, ignore the optional sidecar
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -96,7 +97,7 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
 // more.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r);
-// A streamed request (MTP engines only). emit receives each verification
+// A streamed request. See qd_capabilities for adapter-specific options. emit receives each verification
 // block's new IDs and returns nonzero to stop; a stop ID ends the request
 // and is its last ID. With reuse, the engine starts from the deepest state
 // it holds whose IDs are a prefix of the prompt: the state the last request

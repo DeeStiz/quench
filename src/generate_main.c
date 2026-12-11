@@ -2,7 +2,7 @@
 //
 // quench-generate MODEL --ids ID... [--tokens N] [--chunk N (default 2,048)]
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
-//   [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention]
+//   [--copy-drafts [GRAM]] [--copy-limit N] [--no-dspark] [--prime-parts] [--masked-attention]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
 //   [--scratch-limit-gib GIB] [--metallib PATH] [--loop-depth N]
 //
@@ -19,6 +19,7 @@
 #include "adapter.h"
 #include "engine.h"
 
+#include <jansson.h>
 #include <libproc.h>
 #include <limits.h>
 #include <stdio.h>
@@ -47,7 +48,7 @@ enum { FAST_MIN_TOKENS = 32 };
 
 static int usage(const char *message) {
   fprintf(stderr,
-          "%s\nusage: quench-generate MODEL --ids ID... [--tokens N] "
+          "%s\nusage: quench-generate MODEL (--ids ID... | --ids-stdin) [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] "
           "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
           "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
@@ -74,7 +75,10 @@ int main(int argc, char **argv) {
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0;
   int depth_set = 0;
-  uint32_t *ids = calloc((size_t)argc, sizeof *ids);
+  uint32_t *ids = calloc(QD_ENGINE_MAX_CAPACITY, sizeof *ids);
+  int from_stdin = 0;
+  if (!ids)
+    return usage("cannot allocate input buffer");
   char metallib[PATH_MAX];
   // Default: stages.metallib beside the executable.
   snprintf(metallib, sizeof metallib, "%s", argv[0]);
@@ -84,9 +88,28 @@ int main(int argc, char **argv) {
            "stages.metallib");
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
-    if (!strcmp(a, "--ids")) {
+    if (!strcmp(a, "--no-dspark")) {
+      o.no_dspark = 1;
+    } else if (!strcmp(a, "--ids-stdin")) {
+      if (count || from_stdin)
+        return usage("choose one prompt source");
+      from_stdin = 1;
+      json_t *list = json_loadf(stdin, 0, NULL);
+      if (!json_is_array(list) || json_array_size(list) > QD_ENGINE_MAX_CAPACITY)
+        return usage("expected a JSON array of token IDs within capacity");
+      size_t k;
+      json_t *v;
+      json_array_foreach(list, k, v) {
+        if (!json_is_integer(v) || json_integer_value(v) < 0 || json_integer_value(v) > UINT32_MAX)
+          return usage("invalid token ID");
+        ids[count++] = (uint32_t)json_integer_value(v);
+      }
+      json_decref(list);
+    } else if (!strcmp(a, "--ids")) {
+      if (from_stdin)
+        return usage("choose one prompt source");
       while (i + 1 < argc && argv[i + 1][0] != '-')
-        if (number(argv[++i], &ids[count++]))
+        if (count == QD_ENGINE_MAX_CAPACITY || number(argv[++i], &ids[count++]))
           return usage("invalid token ID");
     } else if (!strcmp(a, "--tokens") && i + 1 < argc) {
       if (number(argv[++i], &tokens) || !tokens)
@@ -149,7 +172,7 @@ int main(int argc, char **argv) {
     }
   }
   if (!count)
-    return usage("--ids is required");
+    return usage("--ids or --ids-stdin is required");
   char arch_err[256] = {0};
   qd_arch arch = qd_detect_arch(model, arch_err, sizeof arch_err);
   int is_inkling = arch == QD_ARCH_INKLING2;
@@ -176,6 +199,8 @@ int main(int argc, char **argv) {
     if (!o.copy_gram)
       o.copy_gram = 8;
   }
+  if (o.no_dspark && (!is_inkling || !o.copy_gram || o.depth))
+    return usage("--no-dspark requires Inkling copy drafts without positive --mtp");
   if (o.dflash_dir) {
     if (o.depth)
       return usage("--dflash cannot be combined with --mtp");

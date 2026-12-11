@@ -39,6 +39,10 @@ void stage_discard_slot(uint32_t slot);
 int stage_commit_slot(uint32_t slot);
 double stage_wait_slot(uint32_t slot);
 int stage_profiling(void);
+uint32_t stage_stamp_count(void);
+uint32_t stage_stamp_op(uint32_t k);
+double stage_stamp_seconds(uint32_t k);
+const char *stage_stamp_kernel(uint32_t k);
 int stage_compile_pipelines(const char *const *kernels, uint32_t count);
 double stage_warm_residency(void);
 int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
@@ -950,6 +954,16 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
           ple_finish(d);
         qd_model_ple_slot(d->model, 0);
         return -1;
+      }
+    }
+    // A later submission (including DFlash commit) replaces the stamp buffer.
+    if (stage_profiling() && getenv("QUENCH_TRACE_PREFILL")) {
+      uint32_t stamps = stage_stamp_count();
+      for (uint32_t k = 0; k + 1 < stamps; ++k) {
+        uint32_t op = stage_stamp_op(k);
+        fprintf(stderr, "prefill\t%u\t%u\t%d\t%u\t%s\t%.9f\n", d->position, rows,
+                qd_prefill_layer(d->model, op), op, stage_stamp_kernel(k),
+                stage_stamp_seconds(k + 1) - stage_stamp_seconds(k));
       }
     }
     advance_history(d, d->history, tokens, rows);

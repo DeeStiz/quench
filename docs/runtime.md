@@ -10,8 +10,8 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 | --- | --- | --- | --- |
 | [Qwen4 oQ4](qwen4.md) | Greedy | Sampled or greedy | MTP or external DFlash2, copies, prefix reuse, parking and save points |
 | Inkling-2-Loop | Greedy | Sampled or greedy | Copies, optional DSpark sidecar, prefix reuse and parking |
-| Nemotron-H MLX 4-bit | Greedy | Greedy | Fresh state per request, no drafts |
-| [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | No | BF16, restricted heads and hidden taps. ACE can sample from logits on the host. |
+| Nemotron-H MLX 4-bit | Greedy | Sampled or greedy | Live prefixes, prompt snapshots and bounded parking, no drafts |
+| [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | No | BF16, restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |
 
 The first three adapters have BF16 and NVFP4 KV paths. The Qwen3.5 adapter rejects NVFP4 and draft options. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 

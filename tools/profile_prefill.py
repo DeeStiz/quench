@@ -13,11 +13,16 @@ without them (also printed, from a second, untimed request in the same
 engine). --skip leaves kernels with these comma-separated prefixes out of
 both requests: their output is garbage, and the drop in chunk time bounds
 their cost.
+
+--trace writes tab-separated intervals to stderr for every trunk chunk before
+any draft submission. Fields are prefill, position, rows, layer, op, first
+kernel and seconds. Redirect stderr to a file and filter for prefill lines.
+Layer -1 is embedding and layer count is the final mixer and head.
 """
 import argparse
 import ctypes as ct
 from collections import defaultdict
-import json
+import os
 from pathlib import Path
 import sys
 
@@ -36,9 +41,16 @@ def main():
     # (December 10, 2026), so precise is the default.
     p.add_argument("--granularity", choices=("precise", "relaxed"), default="precise")
     p.add_argument("--skip", default="")
+    p.add_argument("--trace", action="store_true")
+    p.add_argument("--kv-cache", choices=("bf16", "nvfp4"), default="bf16")
+    p.add_argument("--dflash", type=Path)
     p.add_argument("--top", type=int, default=25)
     p.add_argument("--build", type=Path, default=ROOT / "build")
     a = p.parse_args()
+    if a.dflash and not a.trace:
+        p.error("--dflash requires --trace because draft commits replace the last trunk stamps")
+    if a.trace:
+        os.environ["QUENCH_TRACE_PREFILL"] = "1"
     text = a.ids.read_text()  # a JSON list or whitespace-separated IDs
     ids = [int(t) for t in text.replace("[", " ").replace("]", " ").replace(",", " ").split()][:a.count]
     lib = ct.CDLL(str(a.build / "stage_device.dylib"))
@@ -54,7 +66,9 @@ def main():
     lib.stage_profile_skip.argtypes = [ct.c_char_p]
 
     error = ct.create_string_buffer(512)
-    o = Options(capacity=len(ids) + 1, chunk=a.chunk, prewarm=1, overlap=1)
+    o = Options(capacity=len(ids) + 1, chunk=a.chunk, prewarm=1, overlap=1,
+                kv_cache_q4=int(a.kv_cache == "nvfp4"), batch_verify=int(bool(a.dflash)),
+                dflash_dir=os.fsencode(a.dflash) if a.dflash else None)
     engine = lib.qd_engine_open(str(a.model).encode(), str(a.build / "stages.metallib").encode(),
                                 ct.byref(o), error, len(error))
     if not engine:
@@ -74,7 +88,13 @@ def main():
         plain = request()
         if lib.stage_profile_dispatches(1 if a.granularity == "precise" else 2):
             raise SystemExit("no timestamp heap")
+        first = out[0]
         request()
+        if not a.skip and out[0] != first:
+            raise SystemExit(f"profiling changed first ID: {first} -> {out[0]}")
+        if a.trace:
+            print(f"first ID {first}, chunks {[round(s, 3) for s in plain]} s without stamps")
+            return
         count = lib.stage_stamp_count()
         if count < 2:
             raise SystemExit("no timestamps: the last submission was not a timed prefill chunk")

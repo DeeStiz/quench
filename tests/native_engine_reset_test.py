@@ -40,7 +40,9 @@ class Options(ct.Structure):
                 ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64),
                 ("copy_gram", u32), ("copy_limit", u32),
                 ("prime_parts", ct.c_int), ("masked_attention", ct.c_int),
-                ("park_count", u32), ("park_bytes", ct.c_uint64)]  # qd_engine_options, in order
+                ("park_count", u32), ("park_bytes", ct.c_uint64),
+                ("kv_cache_q4", ct.c_int), ("dflash_dir", ct.c_char_p),
+                ("no_dspark", ct.c_int)]  # qd_engine_options, in order
 
 
 class Result(ct.Structure):

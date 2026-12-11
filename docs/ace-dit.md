@@ -1,6 +1,6 @@
 # ACE-Music DiT in Quench
 
-[PR #118](https://github.com/DeeStiz/quench/pull/118) includes the DiT and `ace_dit_open_in_session` for [quench-music](ace-music.md). The synthetic first and guided windows passed the original gate. Continuation missed it. The revised gates and streaming correction have [outstanding checks](#validation). The shared-session path and real payloads are unverified. See the [flow solver](ace-flow.md) for scheduling and noise.
+[PR #118](https://github.com/DeeStiz/quench/pull/118) includes the DiT and `ace_dit_open_in_session` for [quench-music](ace-music.md). The synthetic first and guided windows passed the original gate. Continuation missed it. The [revised gates and streaming correction](#validation) passed on December 11. See [integrated checks](ace-music.md#validation-levels) for the shared session and real weights. See the [flow solver](ace-flow.md) for scheduling and noise.
 
 Oracle: upstream `acemusic/backend/mlx/dit.py` at 7a47038 (`Tower`, `_gdn`,
 `_attention_with_query`, `_apply_refiner`, `AceMusicFlashDiT._forward` / `generate`), cross-read
@@ -213,14 +213,11 @@ float32, on identical inputs (continuation case, the float32 trajectory's own st
 | --- | --- | --- | --- |
 | 0 (t = 1.0) | 0.0082 / 0.0118 | 0.1446 / 0.1477 | 0.98x - 1.01x (attention 1.00x, GDN forward and reversed 0.98-1.01x, refiner layers 0.99-1.00x) |
 | 8 (t = 0.533) | 0.0081 / 0.0117 | 0.1398 / 0.1411 | 0.98x - 1.02x |
+| 15 (t = 0.067) | 0.00791 / 0.01141 | 0.13445 / 0.13741 | 0.96x - 1.01x |
 
 (Single block: each layer alone on the float32 residual before it, rounded to BF16; the error of
-the block's update `out - in` against float32 on that same rounded input. Forward 15 was cut off
-when the GPU guard found no live server; see the status below.) No block, kind of block or
-refiner layer is worse than MLX BF16's by more than 2%, the accumulated residual is never more
-than 1.5% above MLX BF16's at any layer (mostly below it), and Quench's input sequence is closer
-to float32 than MLX's.
-These measurements are consistent with BF16 rounding accumulating across 24 layers and 16 solver steps. The incomplete trace leaves the final step unverified.
+the block's update `out - in` against float32 on that same rounded input.) The largest observed single-block ratio was 1.02×.
+These measurements are consistent with BF16 rounding accumulating across 24 layers and 16 solver steps.
 
 Decision: the per-block comparison is the gate that separates rounding from a bug, and it is
 tight (`ace_dit_layers_test.py` fails above 1.1x MLX BF16's update error for any block). The
@@ -232,22 +229,13 @@ over cases) is unchanged in kind; its per-case numbers also swing both ways (pro
 
 The streaming failure ("rows 0-239 equal the single first window: False") was a test bug: the
 stream request took the continuation case's caption and lyric IDs, which the oracle draws per
-case, so its first window had a different condition from the single first window. The revised test, still awaiting a rerun,
+case, so its first window had a different condition from the single first window. The revised test
 renders one song (the continuation's codes with the first case's caption and lyrics) and also
 requires the whole streamed song to equal a hand-built second window (single-window mode with
 the first window's 256 frames as reference, redo 16) bit for bit.
 
 ## Validation
 
-The guided float32 trace also needs a rerun. Observe the [synthetic GPU guard requirements](ace-music.md#validation-levels).
+On December 11, `make ace-dit-gpu-test` passed in an [isolated window](ace-music.md#validation-levels). The first, continuation and guided cases passed the 1.25× end-to-end gates with the float32 traces. Times and locked rows matched exactly. The largest single-block error relative to MLX BF16 was 1.02× on continuation forward 8, layer 2, below the 1.1× limit across forwards 0, 8 and 15.
 
-See `tests/ace_dit_reference.py`, `tests/ace_dit_parity_test.py` and
-`tests/ace_dit_layers_test.py` (`make ace-dit-gpu-test` runs all three). Recorded results:
-
-- Previous build (single-rounding biased projections; before the stream-test fix), parity on
-  the fixture: numbers above; times exact, locked rows exact, decode hand-off 768,000 samples at
-  112.0 dB SNR against upstream's MLX decoder.
-- This build: the per-layer / single-block table above (forwards 0 and 8).
-- **Not re-run on this build:** `ace_dit_parity_test.py` with the 1.25x gates and the fixed
-  streaming check, and `ace_dit_layers_test.py` on forward 15: the GPU guard reported no
-  `quench-server` on 127.0.0.1:8090 (exit 3) and GPU work stopped.
+In the 400-frame stream the first 240 rows matched the first window and the complete song matched the manually assembled second window bit for bit. Decoding the latent gave 768,000 samples at 112.0 dB SNR against the upstream MLX decoder. These comparisons use synthetic weights.

@@ -12,7 +12,8 @@ typedef struct {
 
 struct qs_sampler {
   uint32_t vocab;
-  float *logit;
+  qd_engine_sampling options;
+  uint64_t rng;
   cand *c;
   uint32_t *count; // penalty occurrences per ID (sparse reset)
 };
@@ -22,10 +23,9 @@ qs_sampler *qs_open(uint32_t vocab) {
   if (!s)
     return NULL;
   s->vocab = vocab;
-  s->logit = malloc((size_t)vocab * sizeof *s->logit);
   s->c = malloc((size_t)vocab * sizeof *s->c);
   s->count = calloc(vocab, sizeof *s->count);
-  if (!s->logit || !s->c || !s->count) {
+  if (!s->c || !s->count) {
     qs_close(s);
     return NULL;
   }
@@ -35,7 +35,6 @@ qs_sampler *qs_open(uint32_t vocab) {
 void qs_close(qs_sampler *s) {
   if (!s)
     return;
-  free(s->logit);
   free(s->c);
   free(s->count);
   free(s);
@@ -83,9 +82,9 @@ static void sift(cand *h, size_t n, size_t i) {
   }
 }
 
-int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
+static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
                   const qs_params *p, const uint32_t *history, size_t history_count,
-                  uint64_t *rng) {
+                  uint64_t *rng, int stream) {
   if (!s || !logits || !p || !rng || !(p->temperature > 0) || !(p->top_p > 0) ||
       p->top_p > 1 || !(p->penalty >= 1))
     return -1;
@@ -104,6 +103,8 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
     float l = bf16(logits[id]);
     if (!isfinite(l))
       continue;
+    if (stream && s->count[id])
+      l -= s->options.presence;
     if (penalize && s->count[id]) {
       float m = powf(p->penalty, (float)s->count[id]);
       l = l < 0 ? l * m : l / m;
@@ -121,8 +122,11 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
         s->count[history[i]] = 0;
   if (!n)
     return -1;
-  for (size_t i = 0; i < n; ++i)
-    s->c[i].p = exp(s->c[i].p - (double)best);
+  // The stream path can prune on logits before exponentiating the shortlist.
+  // Keep the original exp-before-ranking order for ACE reproducibility.
+  if (!stream)
+    for (size_t i = 0; i < n; ++i)
+      s->c[i].p = exp(s->c[i].p - (double)best);
   // Top-k: keep the k best (heap), then order them.
   size_t keep = n;
   if (p->top_k && p->top_k < n) {
@@ -136,7 +140,20 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
       }
     keep = k;
   }
-  qsort(s->c, keep, sizeof *s->c, compare);
+  if (stream) {
+    size_t n_valid = 0;
+    for (size_t i = 0; i < keep; ++i) {
+      cand c = s->c[i];
+      c.p = exp(c.p - best);
+      if (c.p >= s->options.min_p)
+        s->c[n_valid++] = c;
+    }
+    keep = n_valid;
+    if (!keep)
+      return -1;
+  }
+  if (!stream || p->top_p < 1.0f)
+    qsort(s->c, keep, sizeof *s->c, compare);
   double total = 0;
   for (size_t i = 0; i < keep; ++i)
     total += s->c[i].p;
@@ -157,4 +174,37 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
       return s->c[i].id;
   }
   return s->c[keep - 1].id;
+}
+
+int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
+                  const qs_params *p, const uint32_t *history, size_t history_count,
+                  uint64_t *rng) {
+  return sample(s, logits, allowed, p, history, history_count, rng, 0);
+}
+
+int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p) {
+  if (!slot || !vocab || !p || !isfinite(p->temperature) || p->temperature <= 0 ||
+      !(p->top_p >= 0 && p->top_p <= 1) || !(p->min_p >= 0 && p->min_p <= 1) ||
+      !isfinite(p->presence))
+    return -1;
+  if (!*slot)
+    *slot = qs_open(vocab);
+  qs_sampler *s = *slot;
+  if (!s || s->vocab != vocab)
+    return -1;
+  memset(s->count, 0, (size_t)vocab * sizeof *s->count);
+  s->options = *p;
+  s->rng = p->seed;
+  return 0;
+}
+
+void qs_record(qs_sampler *s, uint32_t id) {
+  if (s && id < s->vocab)
+    s->count[id] = 1;
+}
+
+int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed) {
+  const qd_engine_sampling *o = &s->options;
+  qs_params p = {o->temperature, o->top_k, o->top_p ? o->top_p : 1, 1, 0};
+  return sample(s, logits, allowed, &p, NULL, 0, &s->rng, 1);
 }

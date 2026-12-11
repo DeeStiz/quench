@@ -1667,7 +1667,8 @@ static void park_live(ink_engine *e) {
   uint64_t gbytes = global_kv_bytes(e, e->live_len);
   uint64_t ds_gbytes = qd_dspark_global_bytes(e->dspark, e->live_len);
   uint64_t need =
-      e->conv_bytes + e->sliding_bytes + gbytes + e->ds_local_bytes + ds_gbytes;
+      e->conv_bytes + e->sliding_bytes + gbytes + e->ds_local_bytes + ds_gbytes +
+      (uint64_t)e->live_len * sizeof(uint32_t);
   if (need > e->options.park_bytes)
     return;
   uint32_t limit = e->options.park_count < INK_MAX_PARKED
@@ -2635,7 +2636,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   }
 
   // Load standalone DSpark sidecar (mtp.safetensors) when batch_verify or --mtp N.
-  if (e->options.batch_verify || e->options.depth > 0) {
+  if (e->options.depth || (e->options.batch_verify && !e->options.no_dspark)) {
     e->dspark_lm = (qd_dspark_lm){
         .w = e->lm_head.w,
         .s = e->lm_head.s,
@@ -2847,11 +2848,18 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
           }
         }
         double tp0 = now();
+        // The selected entry can also be the eviction victim. Detach it
+        // before parking the outgoing conversation, even with one slot.
+        ink_parked selected = {0};
+        if (best_p >= 0) {
+          selected = e->parks[best_p];
+          e->parks[best_p] = (ink_parked){0};
+        }
         if (e->live_len >= INK_PARK_MIN)
           park_live(e);
         forget_reuse(e);
         if (best_p >= 0) {
-          ink_parked *p = &e->parks[best_p];
+          ink_parked *p = &selected;
           copy_conv_all(e, p->conv_data, 0);
           copy_sliding_all(e, p->sliding_data, 0);
           copy_global_kv(e, p->global_data, p->len, 0);
@@ -2973,6 +2981,7 @@ static const char *inkling2_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_inkling2_adapter_ops = {
     .arch = QD_ARCH_INKLING2,
+    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES | QD_CAP_DSPARK,
     .name = "inkling2_loop",
     .open = inkling2_open,
     .close = inkling2_close,

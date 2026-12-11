@@ -1,15 +1,15 @@
 # Current implementation and performance
 
-As of December 11, 2026, through [PR #118](https://github.com/DeeStiz/quench/pull/118) (`575f81f`). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+As of December 11, 2026, including [adapter qualification](adapter-qualification.md). The results below come from several builds. The local LaunchAgent and the latest source can differ.
 
 ## What runs
 
 | Path | Implementation and evidence |
 | --- | --- |
 | Qwen4 oQ4 | Fixed-token generation and chat on the 48 GiB M5 Max. The [December 11 DFlash2 report](dflash-performance.md) covers the bounded draft ring, verification width, retry handling and tool timing. |
-| Inkling-2-Loop | Fixed IDs and chat, copies, optional DSpark, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
-| Nemotron-H | Greedy generation and chat. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
-| Qwen3.5 and ACE-Music | Qwen3.5 passed 107/107 synthetic oracle checks. The decoder passed 8/8 synthetic cases at ≥108 dB SNR. The [DiT continuation case](ace-dit.md#parity-gates-decision-and-evidence) missed the original gate. The revised checks, shared-session DiT, [complete GPU pipeline](ace-music.md#validation-levels) and real checkpoint runs remain open. |
+| Inkling-2-Loop | Fixed IDs and chat, copy-only or DSpark drafting, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
+| Nemotron-H | Greedy generation, seeded chat sampling, prompt snapshots and bounded conversation parking. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
+| Qwen3.5 and ACE-Music | Qwen3.5 passed 107/107 synthetic oracle checks. The decoder passed 8/8 synthetic cases at ≥108 dB SNR. The [revised DiT gates and streaming test](ace-dit.md#validation) passed. See [integrated validation](ace-music.md#validation-levels) for scope. |
 
 The [server](server.md) can switch between registered chat models by unloading one engine before opening the next. On December 11 the local health check returned `ok` and the catalog listed all three chat models at 65,536 positions. Listing a model does not exercise its weights. ACE has no server endpoint.
 
@@ -53,7 +53,9 @@ These checks concern Qwen4. The reference comparisons below predate the DFlash2 
 
 ## Current performance
 
-**December 11, native server.** With DFlash2, NVFP4 KV, 65,664 positions and the pinned 65,536-ID tool prompt, all four requests returned `lookup_inventory` for Cedar in 28 tokens. Cold times to the first correct tool fragment were **20.330 and 22.004 s**, missing the 12 s target. Exact retries reused the entire prompt and took 0.206 and 0.214 s. Host swapouts rose during one cold run. The historical oMLX run used different cache precision.
+**December 11, follow-up.** [Adapter qualification](adapter-qualification.md) covers 63 fixed-ID trials, model switching, conversation recovery and four cold/warm server pairs. Cold tool retrieval took 14.003–15.533 s at nominal thermal state. The 12 s goal remains open.
+
+**Earlier December 11 server runs.** With DFlash2, NVFP4 KV, 65,664 positions and the pinned 65,536-ID tool prompt, all four requests returned `lookup_inventory` for Cedar in 28 tokens. Cold times to the first correct tool fragment were **20.330 and 22.004 s**, missing the 12 s target. Exact retries reused the entire prompt and took 0.206 and 0.214 s. Host swapouts rose during one cold run. The historical oMLX run used different cache precision.
 
 In the [fixed-token comparison](dflash-performance.md#fixed-token-comparisons), all 18 processes matched their task’s 256 IDs. The reasoning, review and summary medians moved from 234.6 to 261.4, 146.4 to 148.7 and 111.0 to 112.6 tok/s. Variance and host swapouts preclude a general speed claim.
 
