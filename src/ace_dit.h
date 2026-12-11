@@ -2,14 +2,19 @@
 // conditioning, the 24-layer bidirectional hybrid tower with its refiner, the
 // flow head and the streaming-window flow sampler. Math: docs/ace-dit.md.
 //
-// Lifecycle: the host calls stage_open (src/stage_device.m) once, then
-// ace_dit_open. Weights are mapped read-only from dit/weights.safetensors
-// (tensors at unaligned offsets are copied); scratch is allocated once for
-// the limits given at open and stays until stage_close. Every graph is one
-// synchronous submission appended after the current op list and truncated
-// back; do not run it while another module has a pending submission.
+// Lifecycle: either the host calls stage_open (src/stage_device.m) once, then
+// ace_dit_open (refused while a stage session is open), or the host opens a
+// stage session (src/stage_session.h) and ace_dit_open_in_session borrows it
+// (ace_dit_close returns it). Weights are mapped read-only from
+// dit/weights.safetensors (tensors at unaligned offsets are copied); scratch
+// is allocated once for the limits given at open and stays until the device
+// closes. Every graph is one synchronous submission appended after the
+// current op list (stage_op_count) and truncated back to it, so ops another
+// component recorded but has not run survive; calls are single-threaded.
 #ifndef QUENCH_ACE_DIT_H
 #define QUENCH_ACE_DIT_H
+
+#include "stage_session.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,6 +60,8 @@ int ace_dit_check(const char *dir, ace_dit_config *config, uint32_t *tensors, ch
 
 ace_dit *ace_dit_open(const char *dir, const ace_dit_limits *limits, char *error,
                       size_t size);
+ace_dit *ace_dit_open_in_session(qd_stage_session *s, const char *dir,
+                                 const ace_dit_limits *limits, char *error, size_t size);
 void ace_dit_close(ace_dit *d);
 const ace_dit_config *ace_dit_get_config(const ace_dit *d);
 const char *ace_dit_error(const ace_dit *d);
@@ -100,5 +107,15 @@ int ace_dit_generate(ace_dit *d, const ace_dit_window *w, float *latent);
 int ace_dit_prepare(ace_dit *d, const uint32_t *codes, uint32_t frames,
                     uint32_t valid);
 int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velocity);
+
+// Tests: rows of the prepared window's DiT sequence (P + L + 2 + frames; 0
+// before a condition and a window), and the tower's residual stream. With h
+// NULL (first 0) the sequence for state x at time t is assembled as in
+// ace_dit_forward; otherwise layers [first, last) run on the residual h
+// [rows, hidden] (rounded to BF16). out receives (last - first + 1) x rows x
+// hidden floats: the input residual, then the residual after each layer.
+uint32_t ace_dit_sequence_rows(const ace_dit *d);
+int ace_dit_debug_tower(ace_dit *d, const float *x, float t, int uncond, const float *h,
+                        uint32_t first, uint32_t last, float *out);
 
 #endif

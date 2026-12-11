@@ -5,6 +5,8 @@
 //              [--noise FILE] [--reference FILE] [--trace DIR] [--text DIR]
 //   quench-dit --model <dit dir> --request REQ.json --teacher STATES.npy
 //              --times TIMES.npy -o VELOCITY.npy
+//   quench-dit --model <dit dir> --request REQ.json --tower STATE.npy --time T
+//              [--hidden H.npy --range FIRST:LAST] -o RESIDUALS.npy
 //
 // --check validates config.json and every weights.safetensors header entry
 // without Metal or tensor payloads.
@@ -35,10 +37,17 @@
 // --trace DIR writes states.npy / times.npy / velocity.npy / uncond.npy (the
 // flag per forward) for every forward of the (last) window; --text DIR writes
 // prompt.npy and lyric.npy (the encoder outputs). --teacher evaluates the
-// conditional forward at each given state and time (no solver).
+// conditional forward at each given state and time (no solver). --tower (tests)
+// writes the DiT tower's residual stream for one conditional forward of
+// STATE [frames, 128] at time T: [layers + 1, rows, hidden] (the input, then
+// after each layer); with --hidden H [rows, hidden] it runs only layers
+// FIRST..LAST-1 on H instead ([LAST - FIRST + 1, rows, hidden]).
+//
+// The DiT runs on a stage session (src/stage_session.h) it opens itself.
 #include "ace_dit.h"
 #include "ace_timeline.h"
 #include "flow.h"
+#include "stage_session.h"
 #include "tokenizer.h"
 
 #include <errno.h>
@@ -50,9 +59,6 @@
 #include <string.h>
 #include <time.h>
 
-int stage_open(const char *path);
-void stage_close(void);
-
 enum { LATENT = 128 };
 
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -63,6 +69,8 @@ static void usage(void) {
           "                  [--noise FILE] [--reference FILE] [--trace DIR] [--text DIR]\n"
           "       quench-dit --model DIR --request REQ.json --teacher STATES.npy --times "
           "TIMES.npy -o VEL.npy\n"
+          "       quench-dit --model DIR --request REQ.json --tower STATE.npy --time T\n"
+          "                  [--hidden H.npy --range FIRST:LAST] -o RESIDUALS.npy\n"
           "       quench-dit --model DIR --check\n");
 }
 
@@ -338,6 +346,7 @@ int main(int argc, char **argv) {
   const char *model = NULL, *request = NULL, *out = NULL, *metallib = "build/stages.metallib";
   const char *noise_path = NULL, *reference_path = NULL, *trace_dir = NULL, *text_dir = NULL;
   const char *teacher = NULL, *times_path = NULL;
+  const char *tower_state = NULL, *tower_time = NULL, *tower_hidden = NULL, *tower_range = NULL;
   int check = 0;
   for (int i = 1; i < argc; ++i) {
     const char *a = argv[i];
@@ -351,6 +360,10 @@ int main(int argc, char **argv) {
                         : !strcmp(a, "--text")      ? &text_dir
                         : !strcmp(a, "--teacher")   ? &teacher
                         : !strcmp(a, "--times")     ? &times_path
+                        : !strcmp(a, "--tower")     ? &tower_state
+                        : !strcmp(a, "--time")      ? &tower_time
+                        : !strcmp(a, "--hidden")    ? &tower_hidden
+                        : !strcmp(a, "--range")     ? &tower_range
                                                     : NULL;
     if (slot && i + 1 < argc) {
       *slot = argv[++i];
@@ -379,7 +392,8 @@ int main(int argc, char **argv) {
            c.music_codes, c.music_width, c.time_rows, c.silence_rows);
     return 0;
   }
-  if (!request || !out || (teacher && !times_path)) {
+  if (!request || !out || (teacher && !times_path) || (tower_state && !tower_time) ||
+      (tower_hidden && !tower_range)) {
     usage();
     return 2;
   }
@@ -401,7 +415,7 @@ int main(int argc, char **argv) {
   float *states = NULL, *times = NULL, *velocity = NULL;
   trace_buf tb = {0};
   ace_dit *d = NULL;
-  int opened = 0;
+  qd_stage_session *session = NULL;
   if (json_ids(json_object_get(req, "music_tokens"), &codes, "music_tokens") ||
       text_ids(req, "caption_ids", "caption", ACE_DIT_PROMPT_LIMIT, &tok, model, &caption) ||
       text_ids(req, "lyric_ids", "lyrics", ACE_DIT_LYRIC_LIMIT, &tok, model, &lyric))
@@ -412,7 +426,7 @@ int main(int argc, char **argv) {
   }
   const int stream = json_is_true(json_object_get(req, "stream"));
   const int full = json_is_true(json_object_get(req, "full_context"));
-  if ((stream && (full || teacher)) || (teacher && full) ||
+  if ((stream && (full || teacher || tower_state)) || ((teacher || tower_state) && full) ||
       (!stream && codes.n > (full ? 16384u : ACE_DIT_WINDOW))) {
     fprintf(stderr, "request: unsupported window size or mode combination\n");
     goto done;
@@ -511,15 +525,15 @@ int main(int argc, char **argv) {
                     json_is_integer(seed) ? (uint64_t)json_integer_value(seed) : 0);
   }
 
-  if (stage_open(metallib)) {
-    fprintf(stderr, "cannot open Metal with %s\n", metallib);
+  session = qd_stage_session_open(metallib, error, sizeof error);
+  if (!session) {
+    fprintf(stderr, "%s\n", error);
     goto done;
   }
-  opened = 1;
   double t0 = now();
   ace_dit_limits lim = {.prompt = caption.n, .lyric = lyric.n,
                         .frames = full ? codes.n + codes.n % 2 : ACE_DIT_WINDOW};
-  d = ace_dit_open(model, &lim, error, sizeof error);
+  d = ace_dit_open_in_session(session, model, &lim, error, sizeof error);
   if (!d) {
     fprintf(stderr, "%s\n", error);
     goto done;
@@ -543,6 +557,39 @@ int main(int argc, char **argv) {
       }
       free(buf);
     }
+  }
+
+  if (tower_state) {
+    uint64_t ss[3], hs[3];
+    uint32_t sd, hd, first = 0, last = c->tower.layers;
+    char *end = NULL;
+    float t = strtof(tower_time, &end);
+    states = read_array(tower_state, ss, &sd);
+    if (!states || sd != 2 || ss[0] != codes.n || ss[1] != LATENT || !end || *end ||
+        !isfinite(t) || ace_dit_prepare(d, codes.v, codes.n, codes.n)) {
+      fprintf(stderr, "tower: STATE must be [frames, 128] and T a number\n");
+      goto done;
+    }
+    const uint32_t rows = ace_dit_sequence_rows(d), H = c->tower.hidden;
+    if (tower_hidden) {
+      times = read_array(tower_hidden, hs, &hd);
+      if (sscanf(tower_range, "%u:%u", &first, &last) != 2 || !times || hd != 2 ||
+          hs[0] != rows || hs[1] != H) {
+        fprintf(stderr, "tower: --hidden must be [%u, %u] and --range FIRST:LAST\n", rows, H);
+        goto done;
+      }
+    }
+    uint64_t shape[3] = {last > first ? last - first + 1 : 1, rows, H};
+    velocity = malloc(shape[0] * rows * H * sizeof *velocity);
+    if (!velocity || ace_dit_debug_tower(d, states, t, 0, tower_hidden ? times : NULL, first,
+                                         last, velocity)) {
+      fprintf(stderr, "%s\n", ace_dit_error(d));
+      goto done;
+    }
+    if (write_npy(out, velocity, shape, 3))
+      goto done;
+    status = 0;
+    goto done;
   }
 
   if (teacher) {
@@ -634,8 +681,8 @@ int main(int argc, char **argv) {
   status = 0;
 done:
   ace_dit_close(d);
-  if (opened)
-    stage_close();
+  if (qd_stage_session_close(session))
+    fprintf(stderr, "quench-dit: stage session still borrowed at exit\n");
   qt_free(tok);
   free(codes.v);
   free(caption.v);

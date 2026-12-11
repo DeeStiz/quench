@@ -1,7 +1,9 @@
 # ACE-Music DiT in Quench
 
-Status: on `feat/ace-music-dit`. Synthetic-weight parity only; nothing here has run on the real
-checkpoint payloads. Design context: [ace-music.md](ace-music.md), flow solver:
+Status: on `feat/ace-music`. Synthetic-weight parity only; nothing here has run on the real
+checkpoint payloads. The DiT opens on a shared stage session (`ace_dit_open_in_session`) and is
+hosted by `build/quench-music` ([ace-music.md](ace-music.md)) next to the language model and the
+decoder. Design context: [ace-music.md](ace-music.md), flow solver:
 [ace-flow.md](ace-flow.md).
 
 Oracle: upstream `acemusic/backend/mlx/dit.py` at 7a47038 (`Tower`, `_gdn`,
@@ -13,12 +15,13 @@ below is the MLX path; where the PyTorch path differs it is noted.
 
 | File | Role |
 | --- | --- |
-| `src/ace_dit.{h,c}` | config + header manifest, weight binding, text encoders, DiT forward graph, window sampler |
+| `src/ace_dit.{h,c}` | config + header manifest, weight binding, text encoders, DiT forward graph, window sampler, residual taps (tests) |
 | `src/qwen35_ops.{metal,c,h}` (additive entries) | `q35_bias_add`, `q35_silu`, `q35_conv_silu_dir`, `q35_gdn_scan`, `q35_refiner` |
 | `src/dit_main.c` | `build/quench-dit` |
 | `mk/ace_dit.mk` | binaries and test targets |
 | `tests/ace_dit_reference.py` | synthetic checkpoint + upstream MLX oracle (CPU, bf16 and float32) |
 | `tests/ace_dit_parity_test.py` | Quench vs oracle (GPU, through `tests/qwen35_gpu_guard.sh`) |
+| `tests/ace_dit_layers_test.py` | per-layer residuals and single blocks on identical inputs vs the oracle (GPU, guarded) |
 | `tests/ace_dit_manifest_test.py` | `quench-dit --check` on synthetic and real headers (CPU) |
 
 ## Checkpoint (`dit/`, 1,003 tensors)
@@ -169,13 +172,18 @@ ones re-render a 256-frame overlap (redo 16 by default: 240 locked frames, 16 bl
 
 ## Quench implementation notes
 
+- Lifecycle: `ace_dit_open_in_session` borrows a `qd_stage_session` (`ace_dit_close` returns
+  it); `ace_dit_open` (host called `stage_open`) is refused while a session is open.
+  `quench-dit` itself now opens a session. Every graph is recorded after `stage_op_count()`,
+  run and truncated back, so another component's pending ops survive.
 - Weights are mapped read-only in up-to-1-GiB spans (tensor slices); tensors at offsets that
   are not 8-byte aligned are copied. `proj_out` is transposed once into `[out, in]` and the
   refiner constants into `[heads, 16, dq]` at load (CPU).
 - Linear layers use `quant_bf16_linear_small` / `q35_linear_range` (the latter writes into a
   column range of a wider buffer: the `[target | static]` concatenation and the sequence rows);
-  biases are added by `q35_bias_add`. These kernels are correct for any row count but were
-  written for few rows; they are **not** tuned for the 800-3,300-row DiT sequence.
+  biased projections use `q35_linear_bias_range` (bias added in the F32 epilogue, one BF16
+  rounding, as MLX's `addmm`). These kernels are correct for any row count but were written for
+  few rows; they are **not** tuned for the 800-3,300-row DiT sequence.
 - The solver is `flow.h` (`qf_solve`, CPU float buffers, `qf_apg` / `qf_cfg` for guidance);
   the velocity callback uploads `bf16(x)` (after the locked-row interpolation in F32), records
   and submits one forward graph, and reads the BF16 velocity back.
@@ -187,14 +195,63 @@ ones re-render a 256-frame overlap (redo 16 by default: 240 locked frames, 16 bl
 
 ## Numerics
 
-Upstream rounds to BF16 wherever MLX materializes a BF16 array. Quench matches that, except:
-linear layers with bias round twice (matmul, then bias add) where MLX's `addmm` rounds once;
-`proj_in`'s music add is a separate BF16 add (as upstream). The GDN L2 norm follows upstream's
-`rsqrt(sum(x^2) + 1e-6)` in BF16 steps. The gate is the float32 oracle (every parameter and
-activation cast to F32 by running upstream's own code with `bfloat16` mapped to `float32`),
-compared with how far MLX's own BF16 run sits from it.
+Upstream rounds to BF16 wherever MLX materializes a BF16 array. Quench matches that: biased
+linear layers round once (as `addmm`), `proj_in`'s music add is a separate BF16 add (as
+upstream), and the GDN L2 norm follows upstream's `rsqrt(sum(x^2) + 1e-6)` in BF16 steps. The
+reference is the float32 oracle (every parameter and activation cast to F32 by running
+upstream's own code with `bfloat16` mapped to `float32`), compared with how far MLX's own BF16
+run sits from it.
+
+## Parity gates (decision and evidence)
+
+The first gate was "Quench's error <= MLX BF16's" on every end-to-end measure. On the
+synthetic fixture (`tests/ace_dit_reference.py`, oracle in `$TMPDIR/acedit2`) it failed on the
+continuation case only: teacher-forced velocity mean 0.0742 vs MLX BF16 0.0734 and final
+latent 0.0290 vs 0.0251, while the same build sat below MLX elsewhere (first: velocity 0.0700
+vs 0.0707, latent 0.0341 vs 0.0382; guided: 0.0765 vs 0.0893, latent 0.1457 vs 0.1900).
+
+Before changing the gate, `tests/ace_dit_layers_test.py` located where Quench departs from
+float32, on identical inputs (continuation case, the float32 trajectory's own states):
+
+| forward | input sequence (Quench / MLX BF16) | residual after 24 layers | single-block update error, Quench / MLX BF16, all 24 blocks |
+| --- | --- | --- | --- |
+| 0 (t = 1.0) | 0.0082 / 0.0118 | 0.1446 / 0.1477 | 0.98x - 1.01x (attention 1.00x, GDN forward and reversed 0.98-1.01x, refiner layers 0.99-1.00x) |
+| 8 (t = 0.533) | 0.0081 / 0.0117 | 0.1398 / 0.1411 | 0.98x - 1.02x |
+
+(Single block: each layer alone on the float32 residual before it, rounded to BF16; the error of
+the block's update `out - in` against float32 on that same rounded input. Forward 15 was cut off
+when the GPU guard found no live server; see the status below.) No block, kind of block or
+refiner layer is worse than MLX BF16's by more than 2%, the accumulated residual is never more
+than 1.5% above MLX BF16's at any layer (mostly below it), and Quench's input sequence is closer
+to float32 than MLX's.
+That is rounding, not a bug: the two BF16 implementations have the same per-block error and
+diverge chaotically through 24 layers and 16 solver steps, which moves the end-to-end
+comparison by several percent either way (as the other cases show).
+
+Decision: the per-block comparison is the gate that separates rounding from a bug, and it is
+tight (`ace_dit_layers_test.py` fails above 1.1x MLX BF16's update error for any block). The
+end-to-end gates in `ace_dit_parity_test.py` allow 1.25x MLX BF16's error (the same tolerance the
+Qwen3.5 parity gates use for the median logit error), plus the exact checks (forward times,
+locked rows, finite values, streaming windows, decoder hand-off). The text-encoder gate (mean
+over cases) is unchanged in kind; its per-case numbers also swing both ways (prompt 0.0625 vs
+0.0480 first, 0.0449 vs 0.0825 continue).
+
+The streaming failure ("rows 0-239 equal the single first window: False") was a test bug: the
+stream request took the continuation case's caption and lyric IDs, which the oracle draws per
+case, so its first window had a different condition from the single first window. The test now
+renders one song (the continuation's codes with the first case's caption and lyrics) and also
+requires the whole streamed song to equal a hand-built second window (single-window mode with
+the first window's 256 frames as reference, redo 16) bit for bit.
 
 ## Validation
 
-See `tests/ace_dit_reference.py` and `tests/ace_dit_parity_test.py`; results are recorded in
-the branch's commit messages and the section below.
+See `tests/ace_dit_reference.py`, `tests/ace_dit_parity_test.py` and
+`tests/ace_dit_layers_test.py` (`make ace-dit-gpu-test` runs all three). Recorded results:
+
+- Previous build (single-rounding biased projections; before the stream-test fix), parity on
+  the fixture: numbers above; times exact, locked rows exact, decode hand-off 768,000 samples at
+  112.0 dB SNR against upstream's MLX decoder.
+- This build: the per-layer / single-block table above (forwards 0 and 8).
+- **Not re-run on this build:** `ace_dit_parity_test.py` with the 1.25x gates and the fixed
+  streaming check, and `ace_dit_layers_test.py` on forward 15: the GPU guard reported no
+  `quench-server` on 127.0.0.1:8090 (exit 3) and GPU work stopped.

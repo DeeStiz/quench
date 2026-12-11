@@ -24,7 +24,9 @@ ace-dit-test: build/quench-dit
 
 # GPU (synthetic weights, through tests/qwen35_gpu_guard.sh): the upstream MLX
 # oracle on the CPU (BF16 and float32), then quench-dit against it, then the
-# latent through quench-decode.
+# latent through quench-decode, then every tower block alone on identical
+# inputs (per-block rounding gate).
 ace-dit-gpu-test: build/quench-dit build/quench-decode build/stages.metallib
 	$(ACE_DIT_PYTHON) tests/ace_dit_reference.py --ref "$(ACE_DIT_REF)" --out "$(ACE_DIT_TMP)/oracle"
 	$(ACE_DIT_PYTHON) tests/ace_dit_parity_test.py "$(ACE_DIT_TMP)/oracle" build --ref "$(ACE_DIT_REF)"
+	$(ACE_DIT_PYTHON) tests/ace_dit_layers_test.py "$(ACE_DIT_TMP)/oracle" build --ref "$(ACE_DIT_REF)" --out "$(ACE_DIT_TMP)/layers.json"

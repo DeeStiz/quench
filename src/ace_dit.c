@@ -4,6 +4,7 @@
 #include "decode_graph.h"
 #include "flow.h"
 #include "qwen35_ops.h"
+#include "stage_session.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -87,6 +88,8 @@ struct ace_dit {
   uint32_t kc, vc, dummy, ids;
   uint32_t patches, target_in, src_in, music_e, music_h, text_cond, text_null;
   uint32_t null_p, null_l, temb_in, th1, th2, audio, po, vel, prompt_enc, lyric_enc;
+  uint32_t taps; // debug residual taps (allocated on first use)
+  qd_stage_session *session; // borrowed stage session, or NULL
   // Window and condition state.
   uint32_t P, L, F;
   int have_condition, have_window;
@@ -610,12 +613,20 @@ static int refiner_heads(ace_dit *d, uint32_t raw, uint32_t heads, uint32_t *out
   return 0;
 }
 
-ace_dit *ace_dit_open(const char *dir, const ace_dit_limits *limits, char *error,
-                      size_t size) {
+static ace_dit *open_with(qd_stage_session *session, const char *dir,
+                          const ace_dit_limits *limits, char *error, size_t size) {
   ace_dit *d = calloc(1, sizeof *d);
   if (!d) {
     fail(error, size, "out of memory");
     return NULL;
+  }
+  if (session) {
+    if (qd_stage_session_borrow(session)) {
+      fail(error, size, "the stage session is not open");
+      free(d);
+      return NULL;
+    }
+    d->session = session;
   }
   d->lim.prompt = limits && limits->prompt ? limits->prompt : ACE_DIT_PROMPT_LIMIT;
   d->lim.lyric = limits && limits->lyric ? limits->lyric : ACE_DIT_LYRIC_LIMIT;
@@ -724,9 +735,29 @@ failed:
   return NULL;
 }
 
+ace_dit *ace_dit_open(const char *dir, const ace_dit_limits *limits, char *error,
+                      size_t size) {
+  if (qd_stage_session_current()) {
+    fail(error, size, "a stage session is open: use ace_dit_open_in_session");
+    return NULL;
+  }
+  return open_with(NULL, dir, limits, error, size);
+}
+
+ace_dit *ace_dit_open_in_session(qd_stage_session *s, const char *dir,
+                                 const ace_dit_limits *limits, char *error, size_t size) {
+  if (!s) {
+    fail(error, size, "no stage session");
+    return NULL;
+  }
+  return open_with(s, dir, limits, error, size);
+}
+
 void ace_dit_close(ace_dit *d) {
   if (!d)
     return;
+  if (d->session)
+    qd_stage_session_return(d->session);
   free_wants(d);
   free(d->prompt.layers);
   free(d->lyric.layers);
@@ -828,17 +859,22 @@ static void gdn(ace_dit *d, const ace_tower_config *c, const dit_layer *l, uint3
                    Dk, C, audio_start * C, H, audio_start * H, l->rscale);
 }
 
-// Tower over rows rows of x0 (BF16 [rows, hidden]); the final normalized
-// hidden states end in xn. bidirectional: the DiT (bidirectional attention,
-// reversed scans on odd GDN layers, refiner on audio rows).
-static void tower(ace_dit *d, const dit_tower *t, uint32_t rows, int bidirectional,
-                  uint32_t audio_start, uint32_t audio_rows) {
+// Layers [first, last) of a tower over rows rows of x0 (BF16 [rows, hidden]);
+// with last == layers the final normalized hidden states end in xn.
+// bidirectional: the DiT (bidirectional attention, reversed scans on odd GDN
+// layers, refiner on audio rows). taps (tests; 0 for none) receives the input
+// residual and the residual after each layer, rows x hidden apiece.
+static void tower_range(ace_dit *d, const dit_tower *t, uint32_t rows, int bidirectional,
+                        uint32_t audio_start, uint32_t audio_rows, uint32_t first,
+                        uint32_t last, uint32_t taps) {
   q35_graph *g = &d->g;
   const ace_tower_config *c = &t->c;
   const uint32_t H = c->hidden, I = c->intermediate;
   uint32_t cur = d->x0, next = d->x1;
-  q35_op_rmsnorm_f32(g, cur, t->layers[0].in_norm, d->xn, H, c->eps, rows, 1, H, 0, H, 0);
-  for (uint32_t i = 0; i < c->layers; ++i) {
+  q35_op_rmsnorm_f32(g, cur, t->layers[first].in_norm, d->xn, H, c->eps, rows, 1, H, 0, H, 0);
+  if (taps)
+    q35_op_copy(g, cur, taps, rows * H, 0, 0);
+  for (uint32_t i = first; i < last; ++i) {
     const dit_layer *l = &t->layers[i];
     if (l->attention)
       attention(d, c, l, rows, bidirectional, audio_start, audio_rows);
@@ -855,7 +891,14 @@ static void tower(ace_dit *d, const dit_tower *t, uint32_t rows, int bidirection
     q35_op_add_rmsnorm_f32(g, cur, d->u, w, next, d->xn, H, c->eps, rows);
     swap = cur;
     cur = next, next = swap;
+    if (taps)
+      q35_op_copy(g, cur, taps, rows * H, 0, (i - first + 1) * rows * H);
   }
+}
+
+static void tower(ace_dit *d, const dit_tower *t, uint32_t rows, int bidirectional,
+                  uint32_t audio_start, uint32_t audio_rows) {
+  tower_range(d, t, rows, bidirectional, audio_start, audio_rows, 0, t->c.layers, 0);
 }
 
 // ---- Text conditions -------------------------------------------------------------
@@ -964,12 +1007,11 @@ int ace_dit_prepare(ace_dit *d, const uint32_t *codes, uint32_t frames, uint32_t
   return 0;
 }
 
-int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velocity) {
-  if (!d->have_condition || !d->have_window)
-    return FAIL(d, "forward needs a condition and a prepared window");
+// Records the DiT input sequence for state x at time t into x0 (not submitted).
+static void assemble(ace_dit *d, const float *x, float t, int uncond) {
   const ace_dit_config *c = &d->c;
   const uint32_t H = c->tower.hidden, W = 4 * H, F = d->F;
-  const uint32_t text = d->P + d->L + 1, start = text + 1, S = start + F;
+  const uint32_t text = d->P + d->L + 1, start = text + 1;
   uint16_t *target = stage_data(d->target_in), *temb = stage_data(d->temb_in);
   for (size_t i = 0; i < (size_t)F * LATENT; ++i)
     target[i] = q35_bf16_bits(x[i]);
@@ -989,6 +1031,16 @@ int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velo
   q35_op_linear_bias_range(g, d->th2, d->t2.w, d->t2.b, d->x0, H, H, 1, H, text * H);
   q35_op_linear_bias_range(g, d->patches, d->proj_in.w, d->proj_in.b, d->x0, W, H, F, H, start * H);
   q35_op_bias_add(g, d->x0, 0, d->music_h, d->dummy, H, H, start * H, H, F);
+}
+
+int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velocity) {
+  if (!d->have_condition || !d->have_window)
+    return FAIL(d, "forward needs a condition and a prepared window");
+  const ace_dit_config *c = &d->c;
+  const uint32_t H = c->tower.hidden, F = d->F;
+  const uint32_t start = d->P + d->L + 2, S = start + F;
+  q35_graph *g = &d->g;
+  assemble(d, x, t, uncond);
   tower(d, &d->dit, S, 1, start, F);
   q35_op_copy(g, d->xn, d->audio, F * H, start * H, 0);
   q35_op_linear_bias_range(g, d->audio, d->proj_out_t, d->proj_out.b, d->po, H, H, F, H, 0);
@@ -998,6 +1050,38 @@ int ace_dit_forward(ace_dit *d, const float *x, float t, int uncond, float *velo
   const uint16_t *v = stage_data(d->vel);
   for (size_t i = 0; i < (size_t)F * LATENT; ++i)
     velocity[i] = bf16_float(v[i]);
+  return 0;
+}
+
+uint32_t ace_dit_sequence_rows(const ace_dit *d) {
+  return d->have_condition && d->have_window ? d->P + d->L + 2 + d->F : 0;
+}
+
+int ace_dit_debug_tower(ace_dit *d, const float *x, float t, int uncond, const float *h,
+                        uint32_t first, uint32_t last, float *out) {
+  if (!d->have_condition || !d->have_window)
+    return FAIL(d, "debug tower needs a condition and a prepared window");
+  const uint32_t H = d->c.tower.hidden, start = d->P + d->L + 2, S = start + d->F;
+  if (first >= last || last > d->c.tower.layers || (!h && first))
+    return FAIL(d, "debug tower: invalid layer range %u-%u", first, last);
+  if (!d->taps) {
+    const uint64_t rows = (uint64_t)d->lim.prompt + d->lim.lyric + 2 + d->lim.frames;
+    if (scratch(d, &d->taps, 2ull * (d->c.tower.layers + 1) * rows * H))
+      return -1;
+  }
+  if (h) {
+    uint16_t *dst = stage_data(d->x0);
+    for (size_t i = 0; i < (size_t)S * H; ++i)
+      dst[i] = q35_bf16_bits(h[i]);
+  } else {
+    assemble(d, x, t, uncond);
+  }
+  tower_range(d, &d->dit, S, 1, start, d->F, first, last, d->taps);
+  if (submit(d))
+    return -1;
+  const uint16_t *v = stage_data(d->taps);
+  for (size_t i = 0; i < (size_t)(last - first + 1) * S * H; ++i)
+    out[i] = bf16_float(v[i]);
   return 0;
 }
 
