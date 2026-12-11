@@ -13,11 +13,11 @@
 Use the 48 GiB M5 Max on AC and one engine at a time. The native baseline is `c0955ac08e1c9a443010b1eaca6e2ea3ef95cdc3`. Use the installed `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` and `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoints. The SHA-256 of the seven lowercase oQ4 shard SHA-256 digests in filename order, each followed by LF, is `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44`. The draft weights have SHA-256 `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`.
 
 ```sh
-quench-build make test
-quench-build make verify-width-test build/stream_cli build/stages.metallib build/quench-server
-# Run the following only in an approved exclusive Metal window
-"$PY" tests/dflash_test.py "$MODEL" "$DFLASH" build/stream_cli build/stages.metallib
-QUENCH_PROFILE_DRAFT=1 build/quench-server "$MODEL" --port 18093 \
+make portable-test
+make verify-width-test build/stream_cli build/stages.metallib build/quench-server
+# After approval, draining requests and pausing consumers
+quench-build gpu --consumers-paused -- "$PY" tests/dflash_test.py "$MODEL" "$DFLASH" build/stream_cli build/stages.metallib
+QUENCH_PROFILE_DRAFT=1 quench-build benchmark --consumers-paused -- build/quench-server "$MODEL" --port 18093 \
   --dflash "$DFLASH" --kv-cache nvfp4 --capacity 65664 \
   --presence-penalty 0 --omlx-tool-descriptions
 # From another shell while the isolated server is running

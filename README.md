@@ -32,6 +32,28 @@ make test PYTHON=python3.15
 
 The inspector validates the checkpoint index, shard headers, tensor shapes and byte ranges, and reports payload bytes for each component.
 
+### Incremental builds and test routing
+
+Make shares the engine objects across the server, generator, streaming CLI and
+stage library. Clang and Metal record their header dependencies in `build/`.
+Use a fresh build directory after changing the SDK or compiler flags.
+
+`make portable-test` runs the C bit operations and loop checks, inspector tests,
+timing-client tests and accuracy tooling tests. It requires Jansson, Python
+and NumPy. The optional `chat-test` and `tokenizer-test` also need tiktoken and
+the Qwen4 tokenizer files in `MODEL`.
+
+Hosts with `~/.config/build-router/quench` opt into `quench-build`. Other hosts
+use local Make rules. On the configured Mac, run Make directly from the project
+root. Portable checks run on Linux. Local binaries, shader compilation,
+model-dependent checks and GPU work stay on the Mac. Mixed requests run
+portable checks first and stop on failure. Remote test artifacts are ephemeral.
+Request a binary target explicitly when you need the executable here.
+
+Compiling a shader does not start an engine. Tests that execute Metal or
+launch another engine need an isolated window. See the [working guide](AGENTS.md)
+before using `quench-build gpu`, `benchmark` or `restart`.
+
 ## Documents
 
 | Document | Covers |
