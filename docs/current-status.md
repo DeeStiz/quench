@@ -1,6 +1,7 @@
 # Current implementation and performance
 
-As of December 11, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+As of December 12, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+See [M5 small-row measurements](m5-small-rows.md) for the December 12 Qwen4 projection trials and concurrent client check.
 
 ## What runs
 

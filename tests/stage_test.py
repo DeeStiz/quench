@@ -283,7 +283,7 @@ class StageTest(unittest.TestCase):
                     np.testing.assert_array_equal(actual_state[row], d.read(state_ref, (32, 128, 128), np.float32))
                     np.testing.assert_array_equal(actual_out[row], d.read(out_ref, (4096,), np.uint16))
 
-    def test_three_rows_kernels_match_affine_vector_three(self):
+    def test_short_projections_match_reference(self):
         d = self.d
         rng = np.random.default_rng(125)
         for k, n in ((512, 16), (2048, 512), (4096, 2048)):
@@ -295,12 +295,25 @@ class StageTest(unittest.TestCase):
                 biases = d.upload(((rng.normal(size=(n, k // 64)).astype(np.float32) * 0.01).view(np.uint32) >> 16).astype(np.uint16))
                 old = d.alloc(3 * n * 2)
                 d.op("affine_vector_three", [inputs, codes, scales, biases, old], [k, n, bits, 64], (n, 1, 1), 32)
+                if bits == 8:
+                    split = d.alloc(n * 2)
+                    d.op("affine_split_q8", [inputs, codes, scales, biases, split],
+                         [k, n, bits, 64], (n, 1, 1), 128)
+                pair = d.alloc(2 * n * 2)
+                ref = d.alloc(2 * n * 2)
+                d.op("affine_vector", [inputs, codes, scales, biases, ref, d.dummy, d.dummy],
+                     [k, n, bits, 64, 0], (n, 2, 1), 32)
+                d.op(f"affine_vector_n_2_q{bits}_r2", [inputs, codes, scales, biases, pair],
+                     [k, n, bits, 64], (n // 4, 1, 1), 64)
                 new = {}
                 for per in (1, 2, 4):
                     new[per] = d.alloc(3 * n * 2)
                     d.op(f"affine_vector_three_q{bits}_r{per}", [inputs, codes, scales, biases, new[per]],
                          [k, n, bits, 64], (n // (2 * per), 1, 1), 64)
                 d.run()
+                if bits == 8:
+                    np.testing.assert_array_equal(d.read(split, (n,), np.uint16), d.read(ref, (n,), np.uint16))
+                np.testing.assert_array_equal(d.read(pair, (2, n), np.uint16), d.read(ref, (2, n), np.uint16))
                 for per, out in new.items():
                     np.testing.assert_array_equal(d.read(out, (3, n), np.uint16), d.read(old, (3, n), np.uint16))
 

@@ -461,7 +461,7 @@ kernel void affine_vector(device const B *x, device const FileWord *code,
 // repeats affine_dot's fast-path arithmetic exactly: the same lane owns the
 // same elements, and dot, activation total and sum update in the same order.
 // Only the activation loads and their total are shared across the R rows.
-template <uint BITS, uint R>
+template <uint BITS, uint R, bool single = false>
 static inline void affine_rows_dot(device const B *x, device const FileWord *code,
                                    device const FileBF16 *scale, device const FileBF16 *bias,
                                    uint k, uint group, uint first, uint lane,
@@ -504,8 +504,33 @@ static inline void affine_rows_dot(device const B *x, device const FileWord *cod
       uint gr = (base + start) / group;
       sum[r] += fma(float(scale[gr]), dot, float(bias[gr]) * total);
     }
+    if (single) break;
   }
 }
+
+// One thread per eight Q8 weights. Reassemble the original per-lane
+// sequence before the SIMD sum. Launch 128 threads per output, k <= 4096.
+kernel void affine_split_q8(device const B *x, device const FileWord *code,
+                            device const FileBF16 *scale, device const FileBF16 *bias,
+                            device B *out, PARAM, uint col [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], LANE) {
+  threadgroup float part[512];
+  uint k = p[0];
+  for (uint i = tid; i < k / 8; i += 128) {
+    float v[1];
+    affine_rows_dot<8, 1, true>(x, code, scale, bias, k, p[3], col, i, v);
+    part[i] = v[0];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32) {
+    float total = 0;
+    for (uint i = lane; i < k / 8; i += 32)
+      total += part[i];
+    float z = simd_sum(total);
+    if (!lane) out[col] = B(z);
+  }
+}
+
 // p: k, n, bits, group. Requires k % 512 == 0 and n % (R * simdgroups) == 0.
 template <uint BITS, uint R>
 kernel void affine_vector_rows(device const B *x, device const FileWord *code,
@@ -744,6 +769,7 @@ kernel void affine_vector_n_rows(device const B *x, device const FileWord *code,
   affine_vector_n_rows<BITS, R, N>(device const B *, device const FileWord *,     \
                                    device const FileBF16 *, device const FileBF16 *, \
                                    device B *, constant uint *, uint, uint, uint, uint);
+AFFINE_N_ROWS("affine_vector_n_2", 4, 2, 2) AFFINE_N_ROWS("affine_vector_n_2", 8, 2, 2)
 AFFINE_N_ROWS("affine_vector_four", 4, 1, 4) AFFINE_N_ROWS("affine_vector_four", 4, 2, 4)
 AFFINE_N_ROWS("affine_vector_four", 8, 1, 4) AFFINE_N_ROWS("affine_vector_four", 8, 2, 4)
 AFFINE_N_ROWS("affine_vector_n_5", 4, 1, 5) AFFINE_N_ROWS("affine_vector_n_5", 4, 2, 5)
