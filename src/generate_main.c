@@ -18,6 +18,7 @@
 // Prints one JSON object whose fields follow tools/native_generate.py.
 #include "adapter.h"
 #include "engine.h"
+#include "tuning.h"
 
 #include <jansson.h>
 #include <libproc.h>
@@ -52,7 +53,7 @@ static int usage(const char *message) {
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] [--dflash-max-rows N] "
           "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
           "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
-          "[--metallib PATH] [--loop-depth N]\n",
+          "[--metallib PATH] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--loop-depth N]\n",
           message);
   return 2;
 }
@@ -75,6 +76,7 @@ int main(int argc, char **argv) {
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0;
   int depth_set = 0;
+  tune_options tune = {0};
   uint32_t *ids = calloc(QD_ENGINE_MAX_CAPACITY, sizeof *ids);
   int from_stdin = 0;
   if (!ids)
@@ -88,6 +90,12 @@ int main(int argc, char **argv) {
            "stages.metallib");
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
+    if (!strcmp(a, "--no-autotune")) { tune.disabled = 1; continue; }
+    if (!strcmp(a, "--explain")) { tune.explain = 1; continue; }
+    if (!strcmp(a, "--optimize") && i + 1 < argc) {
+      if (tune_mode(&tune, argv[++i])) return usage("invalid --optimize");
+      continue;
+    }
     if (!strcmp(a, "--no-dspark")) {
       o.no_dspark = 1;
     } else if (!strcmp(a, "--ids-stdin")) {
@@ -115,6 +123,7 @@ int main(int argc, char **argv) {
       if (number(argv[++i], &tokens) || !tokens)
         return usage("invalid --tokens");
     } else if (!strcmp(a, "--chunk") && i + 1 < argc) {
+      tune.chunk_set = 1;
       if (number(argv[++i], &o.chunk))
         return usage("invalid --chunk");
     } else if (!strcmp(a, "--mtp") && i + 1 < argc) {
@@ -222,6 +231,11 @@ int main(int argc, char **argv) {
     return usage("--copy-limit requires --copy-drafts");
   if (o.copy_gram && !o.batch_verify)
     return usage("--copy-drafts requires --mtp/--dflash with batched verification");
+  tune.depth_set = depth_set;
+  if (arch == QD_ARCH_QWEN4)
+    tune_apply(tune, model, metallib, &o);
+  if (count <= 4096 && o.short_chunk && o.short_chunk < o.chunk)
+    o.chunk = o.short_chunk;
   // A chunk longer than the prompt prefills the same single chunk; size the
   // engine's I/O buffers for the prompt instead.
   if (o.chunk > count)

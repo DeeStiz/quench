@@ -1215,6 +1215,8 @@ select:
     // Chunks of up to o->chunk rows from start, broken at the splits. With
     // parking the prefill also stops at every MARK_EVERY positions to keep
     // a save point.
+    uint32_t chunk = o->short_chunk && o->short_chunk < o->chunk && count <= 4096
+                         ? o->short_chunk : o->chunk;
     int marking = q->reuse && o->park_count;
     uint32_t fork = marking && shared >= start + FORK_MIN && shared < count &&
                             shared % MARK_EVERY
@@ -1230,7 +1232,7 @@ select:
         stop = fork;
       uint32_t *chunks = e->chunks + total, n = 0;
       for (uint32_t at = from_at; at < stop;) {
-        uint32_t end = at + o->chunk < stop ? at + o->chunk : stop;
+        uint32_t end = at + chunk < stop ? at + chunk : stop;
         for (uint32_t i = 0; i < q->split_count; ++i)
           if (q->splits[i] > at && q->splits[i] < end)
             end = q->splits[i];

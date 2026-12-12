@@ -8,6 +8,8 @@
 // parameters that differ, and replay it.
 #include "decode_graph.h"
 #include "dflash.h"
+#include "tuning.h"
+#include "verify_width.h"
 #include "vision.h"
 
 #include <dispatch/dispatch.h>
@@ -2159,8 +2161,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         return -1;
       }
       if (df_draft && count >= 2) {
-        uint32_t opt_rows = qd_dflash_choose_rows(
-            df_conf, count + 1, pre_rows, d->sampling);
+        // Selected by local whole-request trials. Never let a sampled
+        // continuation depend on timing or a greedy trial's fitted cost.
+        uint32_t opt_rows = qd_plan.slope && !d->sampling
+            ? qd_verify_width(df_conf, 3, count + 1, pre_rows, 0, 0.82,
+                              qd_plan.slope, 0.020)
+            : qd_dflash_choose_rows(df_conf, count + 1, pre_rows, d->sampling);
         last_df_rows = opt_rows;
         count = opt_rows - 1;
         if (encoded && opt_rows != pre_rows) {
