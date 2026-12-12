@@ -1554,8 +1554,9 @@ kernel void moe_shared_glu(
     device const B *x,
     device const FileWord *gate_w, device const FileBF16 *gate_s, device const FileBF16 *gate_b,
     device const FileWord *up_w, device const FileBF16 *up_s, device const FileBF16 *up_b,
-    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
-  uint col = g.x * 2 + sg;
+    device B *out, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]]) {
+  uint col = g.x * sgs + sg;
   uint base = col * 2048;
   float gsum[R], usum[R];
   for (uint r = 0; r < R; ++r)
@@ -1609,7 +1610,7 @@ kernel void moe_shared_glu(
   moe_shared_glu<R>(                                                               \
       device const B *, device const FileWord *, device const FileBF16 *,          \
       device const FileBF16 *, device const FileWord *, device const FileBF16 *,   \
-      device const FileBF16 *, device B *, uint3, uint, uint);
+      device const FileBF16 *, device B *, uint3, uint, uint, uint);
 MOE_SH_GLU(1) MOE_SH_GLU(2) MOE_SH_GLU(3) MOE_SH_GLU(4)
 MOE_SH_GLU(5) MOE_SH_GLU(6) MOE_SH_GLU(7) MOE_SH_GLU(8)
 #undef MOE_SH_GLU

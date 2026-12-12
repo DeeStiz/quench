@@ -3,6 +3,8 @@
 As of December 12, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
 See [M5 small-row measurements](m5-small-rows.md) for the December 12 Qwen4 projection trials and concurrent client check.
 
+[Local Qwen4 tuning](tuning.md) covers automatic GPU calibration, model profiles, overrides and the limits of the M5 Max results.
+
 ## What runs
 
 | Path | Implementation and evidence |

@@ -19,6 +19,7 @@
 #include "chat.h"
 #include "vision_input.h"
 #include "engine.h"
+#include "tuning.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -28,6 +29,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -54,6 +56,9 @@ typedef struct {
 typedef struct {
   const char *metallib, *key;
   model_slot models[MAX_MODELS];
+  unsigned parallel;
+  tune_options tune;
+  uint32_t chunk;
   uint32_t model_count;
   uint32_t capacity;
   int reuse, omlx_tool_descriptions, strict_model, cache_tokenizers, no_dspark;
@@ -538,6 +543,29 @@ typedef struct {
   qv_cache *images;
 } server;
 
+// Active connections may read concurrently. The Metal stage and model
+// switches have a single FIFO owner for the entire generation.
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t turn = PTHREAD_COND_INITIALIZER;
+static uint64_t next_ticket, serving;
+static double last_request;
+
+static void acquire_engine(void) {
+  pthread_mutex_lock(&queue_lock);
+  uint64_t ticket = next_ticket++;
+  while (ticket != serving)
+    pthread_cond_wait(&turn, &queue_lock);
+  pthread_mutex_unlock(&queue_lock);
+}
+
+static void release_engine(void) {
+  pthread_mutex_lock(&queue_lock);
+  last_request = now();
+  serving++;
+  pthread_cond_broadcast(&turn);
+  pthread_mutex_unlock(&queue_lock);
+}
+
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
@@ -563,6 +591,11 @@ static int reopen(server *s) {
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL};
+  qd_plan = (tune_plan){0};
+  if (format == QT_FORMAT_QWEN4) {
+    if (s->cfg->chunk) o.chunk = s->cfg->chunk;
+    tune_apply(s->cfg->tune, m->dir, s->cfg->metallib, &o);
+  }
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   s->report_setup = s->engine != NULL;
   if (switching)
@@ -957,7 +990,8 @@ static json_t *model_json(const server *s, uint32_t i) {
                            m->kv_cache_q4 ? "nvfp4" : "bf16");
   if (m->dflash[0])
     json_object_set_new(meta, "dflash_max_rows",
-                        json_integer(m->dflash_max_rows ? m->dflash_max_rows : 8));
+                        json_integer(m->dflash_max_rows ? m->dflash_max_rows :
+                                     active && qd_plan.cap ? qd_plan.cap : 8));
   if (active)
     json_object_set_new(meta, "draft_mode", json_string(qd_engine_draft_mode(s->engine)));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
@@ -1025,29 +1059,52 @@ static void handle(server *s, int fd) {
                              strcmp(r.authorization + 7, s->cfg->key))) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");
-  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
-    json_t *list = json_array();
-    for (uint32_t i = 0; i < s->cfg->model_count; ++i)
-      json_array_append_new(list, model_json(s, i));
-    respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
-  } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
-             path[8]) {
-    char id[256];
-    url_decode(path + 8, id, sizeof id);
-    int idx = find_model(s->cfg, id);
-    if (idx >= 0)
-      respond_json(&c, 200, model_json(s, (uint32_t)idx));
-    else
-      respond_error(&c, 404, "invalid_request_error", "model_not_found",
-                    "model not found");
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/models/load")) {
-    load_model(s, &c, &r);
-  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
-    chat(s, &c, &r);
   } else {
-    respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
+    acquire_engine();
+    if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
+      json_t *list = json_array();
+      for (uint32_t i = 0; i < s->cfg->model_count; ++i)
+        json_array_append_new(list, model_json(s, i));
+      respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
+    } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
+               path[8]) {
+      char id[256];
+      url_decode(path + 8, id, sizeof id);
+      int idx = find_model(s->cfg, id);
+      if (idx >= 0)
+        respond_json(&c, 200, model_json(s, (uint32_t)idx));
+      else
+        respond_error(&c, 404, "invalid_request_error", "model_not_found",
+                      "model not found");
+    } else if (!strcmp(r.method, "POST") && !strcmp(path, "/models/load")) {
+      load_model(s, &c, &r);
+    } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
+      chat(s, &c, &r);
+    } else {
+      respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
+    }
+    release_engine();
   }
   request_free(&r);
+}
+
+typedef struct { server *s; int listener; } worker_args;
+static void *serve_worker(void *ctx) {
+  worker_args *args = ctx;
+  for (;;) {
+    int fd = accept(args->listener, NULL, NULL);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      return NULL;
+    }
+    int one = 1;
+    struct timeval wait = {.tv_sec = 30};
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+    handle(args->s, fd);
+    close(fd);
+  }
 }
 
 static char *read_key(const char *path) {
@@ -1067,7 +1124,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
+          "[--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--kv-cache bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -1103,6 +1160,7 @@ int main(int argc, char **argv) {
                 .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = -1, .top_k = -1};
+  cfg.tune.server = 1;
   int kv_cache_q4 = 0;
   qd_model_dir(argv[1], cfg.models[0].dir, sizeof cfg.models[0].dir);
   default_model_name(cfg.models[0].dir, cfg.models[0].name,
@@ -1119,6 +1177,30 @@ int main(int argc, char **argv) {
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--no-autotune")) { cfg.tune.disabled = 1; continue; }
+    if (!strcmp(a, "--explain")) { cfg.tune.explain = 1; continue; }
+    if (!strcmp(a, "--park-gib")) cfg.tune.park_set = 1;
+    if (!strcmp(a, "--optimize")) {
+      if (!value || tune_mode(&cfg.tune, value)) return usage_exit("invalid --optimize");
+      ++i;
+      continue;
+    }
+    if (!strcmp(a, "--parallel")) {
+      if (!value || value[0] < '1' || value[0] > '8' || value[1])
+        return usage_exit("--parallel requires 1-8");
+      cfg.parallel = value[0] - '0';
+      ++i;
+      continue;
+    }
+    if (!strcmp(a, "--chunk")) {
+      char *end;
+      unsigned long n = value ? strtoul(value, &end, 10) : 0;
+      if (!n || n > 2048 || *end) return usage_exit("invalid --chunk");
+      cfg.chunk = (uint32_t)n;
+      cfg.tune.chunk_set = 1;
+      ++i;
+      continue;
+    }
     if (!strcmp(a, "--omlx-tool-descriptions")) {
       cfg.omlx_tool_descriptions = 1;
       continue;
@@ -1285,13 +1367,24 @@ int main(int argc, char **argv) {
   // Within cfg.warm seconds of a request, a small submission each second keeps
   // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
   // request.
-  double last = now();
+  worker_args work = {&s, listener};
+  last_request = now();
+  if (cfg.parallel > 1) {
+    for (unsigned i = 1; i < cfg.parallel; ++i) {
+      pthread_t thread;
+      if (pthread_create(&thread, NULL, serve_worker, &work)) return 1;
+      pthread_detach(thread);
+    }
+  }
   for (;;) {
-    if (cfg.warm > 0 && now() - last < cfg.warm) {
+    if (cfg.warm > 0) {
       struct pollfd p = {.fd = listener, .events = POLLIN};
       int ready = poll(&p, 1, 1000);
       if (ready == 0) {
-        qd_engine_warm(s.engine);
+        pthread_mutex_lock(&queue_lock);
+        if (next_ticket == serving && now() - last_request < cfg.warm)
+          qd_engine_warm(s.engine);
+        pthread_mutex_unlock(&queue_lock);
         continue;
       }
       if (ready < 0 && errno == EINTR)
@@ -1310,8 +1403,8 @@ int main(int argc, char **argv) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
     handle(&s, fd);
     close(fd);
-    last = now();
   }
+  if (cfg.parallel > 1) exit(1);
   qv_cache_close(s.images);
   qd_engine_close(s.engine);
   if (cfg.cache_tokenizers) {

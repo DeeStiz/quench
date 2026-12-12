@@ -1,0 +1,550 @@
+// Native first-run calibration. Profiles contain numeric choices, never code.
+#include "adapter.h"
+#include "tuning.h"
+#import <CommonCrypto/CommonDigest.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+static NSString *digest(NSData *data) {
+  unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(data.bytes, (CC_LONG)data.length, hash);
+  NSMutableString *s = [NSMutableString string];
+  for (unsigned i = 0; i < sizeof hash; i++)
+    [s appendFormat:@"%02x", hash[i]];
+  return s;
+}
+
+static NSDictionary *hardware(void) {
+  id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+  NSProcessInfo *host = NSProcessInfo.processInfo;
+  return @{
+    @"gpu" : gpu.name ?: @"unavailable",
+    @"architecture" : gpu.architecture.name ?: @"unknown",
+    @"registry" : @(gpu.registryID),
+    @"memory" : @(host.physicalMemory),
+    @"unified" : @(gpu.hasUnifiedMemory),
+    @"working_set" : @(gpu.recommendedMaxWorkingSetSize),
+    @"max_buffer" : @(gpu.maxBufferLength),
+    @"threadgroup_memory" : @(gpu.maxThreadgroupMemoryLength),
+    @"threads" : @(gpu.maxThreadsPerThreadgroup.width),
+    @"apple10" : @([gpu supportsFamily:MTLGPUFamilyApple10]),
+    @"os" : host.operatingSystemVersionString
+  };
+}
+
+static NSString *directory(void) {
+  const char *home = getenv("HOME");
+  return home && *home
+             ? [@(home) stringByAppendingPathComponent:@".quench/tuning"]
+             : nil;
+}
+
+static NSString *keyFor(NSDictionary *hw, NSString *library) {
+  NSData *lib = [NSData dataWithContentsOfFile:library
+                                       options:NSDataReadingMappedIfSafe
+                                         error:nil];
+  if (!lib.length || lib.length > UINT32_MAX)
+    return nil;
+  return digest([NSJSONSerialization dataWithJSONObject:@[ @3, hw, digest(lib) ]
+                                                options:NSJSONWritingSortedKeys
+                                                  error:nil]);
+}
+
+static NSDictionary *readProfile(NSString *path) {
+  if (!path)
+    return nil;
+  NSData *d = [NSData dataWithContentsOfFile:path];
+  if (!d.length || d.length > 65536)
+    return nil;
+  id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+  return [obj isKindOfClass:NSDictionary.class] ? obj : nil;
+}
+
+static BOOL writeProfile(NSString *path, NSDictionary *profile) {
+  if (!path ||
+      ![NSFileManager.defaultManager createDirectoryAtPath:directory()
+                               withIntermediateDirectories:YES
+                                                attributes:@{
+                                                  NSFilePosixPermissions : @0700
+                                                }
+                                                     error:nil])
+    return NO;
+  NSData *data = [NSJSONSerialization
+      dataWithJSONObject:profile
+                 options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                   error:nil];
+  return [data writeToFile:path atomically:YES];
+}
+
+static void printJSON(id value, FILE *f) {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:value
+                                                 options:NSJSONWritingSortedKeys
+                                                   error:nil];
+  if (data)
+    fwrite(data.bytes, 1, data.length, f);
+  fputc('\n', f);
+}
+
+static BOOL integer(id v, int lo, int hi) {
+  return [v isKindOfClass:NSNumber.class] && [v doubleValue] >= lo &&
+         [v doubleValue] <= hi && [v doubleValue] == [v intValue];
+}
+
+static BOOL unpack(NSDictionary *obj, NSString *key, tune_plan *plan) {
+  if (![obj[@"key"] isEqual:key])
+    return NO;
+  NSArray *values = obj[@"groups"];
+  if (![values isKindOfClass:NSArray.class] || values.count != 23)
+    return NO;
+  tune_plan t = {0};
+  unsigned cursor = 0;
+  for (int i = 0; i < 3; ++i)
+    for (int r = 1; r <= 4; ++r) {
+      NSNumber *v = values[cursor++];
+      if (!integer(v, 1, 8) || !tune_valid(v.intValue, r))
+        return NO;
+      t.projection[i][r] = v.intValue;
+    }
+  for (int r = 1; r <= 8; ++r) {
+    NSNumber *v = values[cursor++];
+    if (!integer(v, 1, 4) || !tune_valid(v.intValue, 2))
+      return NO;
+    t.expert[r] = v.intValue;
+  }
+  for (int i = 0; i < 3; ++i) {
+    NSNumber *v = values[cursor++];
+    if (!integer(v, 1, 2))
+      return NO;
+    t.selector[i] = v.intValue;
+  }
+  t.active = 1;
+  *plan = t;
+  return YES;
+}
+
+static NSDictionary *profile(NSString *library, BOOL refresh, BOOL deep,
+                             BOOL show) {
+  NSDictionary *hw = hardware();
+  NSString *key = keyFor(hw, library);
+  if (!key || ![hw[@"apple10"] boolValue])
+    return nil;
+  NSString *path = [directory()
+      stringByAppendingPathComponent:[key stringByAppendingString:@".json"]];
+  NSDictionary *obj = readProfile(path);
+  if (!refresh && unpack(obj, key, &qd_plan))
+    return obj;
+  if (show)
+    return nil;
+  tune_plan t = {0};
+  if (tune_measure(&t, library.fileSystemRepresentation, deep))
+    return nil;
+  NSMutableArray *groups = [NSMutableArray array];
+  for (int i = 0; i < 3; ++i)
+    for (int r = 1; r <= 4; ++r)
+      [groups addObject:@(t.projection[i][r])];
+  for (int r = 1; r <= 8; ++r)
+    [groups addObject:@(t.expert[r])];
+  for (int i = 0; i < 3; ++i)
+    [groups addObject:@(t.selector[i])];
+  obj = @{
+    @"key" : key,
+    @"hardware" : hw,
+    @"groups" : groups,
+    @"repetitions" : @(deep ? 15 : 5)
+  };
+  if (!unpack(obj, key, &qd_plan))
+    return nil;
+  if (!writeProfile(path, obj))
+    fprintf(stderr, "quench: using in-memory tuning only\n");
+  return obj;
+}
+
+static NSString *modelPath(NSString *model, NSString *key) {
+  if (!key)
+    return nil;
+  NSData *config =
+      [NSData dataWithContentsOfFile:
+                  [model stringByAppendingPathComponent:@"config.json"]];
+  if (!config.length)
+    return nil;
+  NSMutableString *identity = [NSMutableString
+      stringWithFormat:@"%@:%@:%@", key, model.stringByResolvingSymlinksInPath,
+                       digest(config)];
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSArray *files = [fm contentsOfDirectoryAtPath:model error:nil];
+  for (NSString *file in [files sortedArrayUsingSelector:@selector(compare:)]) {
+    if (![file hasSuffix:@".safetensors"] && ![file hasSuffix:@".index.json"])
+      continue;
+    NSDictionary *attr =
+        [fm attributesOfItemAtPath:[model stringByAppendingPathComponent:file]
+                             error:nil];
+    if (!attr)
+      return nil;
+    [identity
+        appendFormat:@":%@:%@:%f", file, attr[NSFileSize],
+                     [attr[NSFileModificationDate] timeIntervalSince1970]];
+  }
+  return [directory()
+      stringByAppendingPathComponent:
+          [digest([identity dataUsingEncoding:NSUTF8StringEncoding])
+              stringByAppendingString:@".model.json"]];
+}
+
+static NSString *sibling(NSString *file);
+static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
+                               NSString *draft, BOOL nvfp4);
+
+static NSString *modelKey(NSString *key, BOOL nvfp4) {
+  return [key stringByAppendingString:nvfp4 ? @"-nvfp4" : @"-bf16"];
+}
+
+static BOOL qualified(NSDictionary *plan, NSString *trial, NSString *choice,
+                      int low, int high) {
+  NSNumber *n = plan[choice];
+  if (!integer(n, low, high))
+    return NO;
+  NSDictionary *trials = plan[trial];
+  if (![trials isKindOfClass:NSDictionary.class])
+    return NO;
+  NSDictionary *entry = trials[n.stringValue];
+  return [entry isKindOfClass:NSDictionary.class] &&
+         [entry[@"exact"] isEqual:@YES];
+}
+
+void tune_apply(tune_options options, const char *model, const char *library,
+                qd_engine_options *engine) {
+  @autoreleasepool {
+    qd_plan = (tune_plan){0};
+    if (options.disabled) {
+      if (options.explain)
+        fprintf(stderr, "quench: --no-autotune, using built-in defaults\n");
+      return;
+    }
+    NSDictionary *obj = profile(@(library), NO, NO, NO);
+    if (!obj) {
+      fprintf(stderr,
+              "quench: no usable calibration, using built-in defaults\n");
+      return;
+    }
+    engine->park_bytes = tune_park(
+        engine->park_bytes, NSProcessInfo.processInfo.physicalMemory, options);
+    const char *env = getenv("QUENCH_KV_CACHE");
+    BOOL nvfp4 = engine->kv_cache_q4 || (env && !strcmp(env, "nvfp4"));
+    NSString *key = modelKey(obj[@"key"], nvfp4);
+    NSDictionary *modelPlan = readProfile(modelPath(@(model), key));
+    // Only the server pays for first-use prefill probes. A generator is also
+    // the probe executable and must never recursively launch calibration.
+    if (!modelPlan && options.server && !options.chunk_set &&
+        engine->capacity >= 2100 && !getenv("QUENCH_PICKED_PARTS") &&
+        [[NSURL fileURLWithPath:@(library)].path.stringByResolvingSymlinksInPath
+            isEqual:sibling(@"stages.metallib")
+                        .stringByResolvingSymlinksInPath] &&
+        [NSFileManager.defaultManager
+            isExecutableFileAtPath:sibling(@"quench-generate")]) {
+      modelPlan = modelTune(@(model), key, NO, nil, nvfp4);
+    }
+    if ([modelPlan[@"key"] isEqual:key] && !options.depth_set) {
+      if (engine->depth && qualified(modelPlan, @"mtp_trials", @"mtp", 1, 3))
+        engine->depth = [modelPlan[@"mtp"] intValue];
+      if (engine->dflash_dir && !engine->dflash_max_rows &&
+          qualified(modelPlan, @"dflash_trials", @"cap", 3, 8) &&
+          [modelPlan[@"drafter"] isEqual:modelPath(@(engine->dflash_dir), key)
+                                             .lastPathComponent]) {
+        engine->dflash_max_rows = [modelPlan[@"cap"] intValue];
+        qd_plan.cap = engine->dflash_max_rows;
+        if (qualified(modelPlan, @"slope_trials", @"slope_milli", 30, 200))
+          qd_plan.slope = [modelPlan[@"slope_milli"] doubleValue] / 1000;
+      }
+    }
+    if ([modelPlan[@"key"] isEqual:key] && !options.chunk_set) {
+      NSString *goal =
+          (@[ @"auto", @"latency", @"throughput", @"memory" ])[options.policy];
+      NSNumber *v = modelPlan[goal];
+      if (integer(v, 512, 2048) &&
+          (v.intValue == 512 || v.intValue == 1024 || v.intValue == 2048)) {
+        if (options.policy == MEMORY)
+          engine->chunk = v.intValue;
+        else
+          engine->short_chunk = v.intValue;
+      }
+    }
+    const char *cost = getenv("QUENCH_DFLASH_SLOPE");
+    if (cost && engine->dflash_dir) {
+      char *end;
+      double slope = strtod(cost, &end);
+      if (!*end && slope >= .03 && slope <= .20)
+        qd_plan.slope = slope;
+    }
+    if (options.explain)
+      printJSON(
+          @{
+            @"profile" : obj,
+            @"chunk" : @(engine->chunk),
+            @"explicit_chunk" : @(options.chunk_set),
+            @"short_chunk" : @(engine->short_chunk),
+            @"slope" : @(qd_plan.slope ?: .082),
+            @"mtp_depth" : @(engine->depth),
+            @"dflash_cap" : @(engine->dflash_max_rows),
+            @"park_bytes" : @(engine->park_bytes),
+            @"model_profile" : modelPlan ?: @{}
+          },
+          stderr);
+  }
+}
+
+static NSString *sibling(NSString *file) {
+  return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
+      stringByAppendingPathComponent:file];
+}
+
+static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,
+                           NSArray *mode, BOOL nvfp4, NSNumber *slope) {
+  NSTask *task = [NSTask new];
+  task.executableURL = [NSURL fileURLWithPath:sibling(@"quench-generate")];
+  NSMutableArray *args = [@[
+    model, @"--chunk", @(chunk).stringValue, @"--tokens", @(tokens).stringValue
+  ] mutableCopy];
+  [args addObjectsFromArray:mode];
+  [args addObjectsFromArray:@[ @"--kv-cache", nvfp4 ? @"nvfp4" : @"bf16" ]];
+  [args addObject:@"--ids"];
+  for (NSNumber *token in ids)
+    [args addObject:token.stringValue];
+  task.arguments = args;
+  if (slope) {
+    NSMutableDictionary *env =
+        [NSProcessInfo.processInfo.environment mutableCopy];
+    env[@"QUENCH_DFLASH_SLOPE"] = @(slope.doubleValue / 1000).stringValue;
+    task.environment = env;
+  }
+  NSPipe *pipe = [NSPipe pipe];
+  task.standardOutput = pipe;
+  if (![task launchAndReturnError:nil])
+    return nil;
+  NSData *d = [pipe.fileHandleForReading readDataToEndOfFile];
+  [task waitUntilExit];
+  if (task.terminationStatus || !d.length)
+    return nil;
+  NSDictionary *r = [NSJSONSerialization JSONObjectWithData:d
+                                                    options:0
+                                                      error:nil];
+  if (![r isKindOfClass:NSDictionary.class] ||
+      [r[@"generated_ids"] count] != (NSUInteger)tokens ||
+      [r[@"thermal"][1] intValue] >= 2)
+    return nil;
+  return r;
+}
+
+// Explicit model calibration runs fresh generators serially. The parent
+// stage is closed before child creation. Pin chunk to prevent recursion.
+static BOOL qualifyDrafts(NSString *model, NSString *draft,
+                          NSMutableDictionary *out, BOOL nvfp4) {
+  // Fixed token fixtures from tools/adapter_bench.py (Qwen4 code and reason).
+  NSArray *prompts = @[
+    @[
+      @248045, @8678,   @198,   @24342,  @286,    @4879,   @369, @716,
+      @310,    @974,    @13,    @248046, @198,    @248045, @846, @198,
+      @60856,  @14733,  @10562, @3269,   @303,    @351,    @440, @799,
+      @18211,  @23014,  @13,    @3301,   @1132,   @1970,   @13,  @248046,
+      @198,    @248045, @74455, @198,    @248068, @248069
+    ],
+    @[
+      @248045, @8678, @198,    @24342, @286,    @4879,   @369,
+      @716,    @310,  @974,    @13,    @248046, @198,    @248045,
+      @846,    @198,  @9592,   @279,   @23856,  @6572,   @7308,
+      @72364,  @539,  @1396,   @1324,  @494,    @220,    @16,
+      @310,    @220,  @16,     @17,    @13,     @79091,  @13,
+      @248046, @198,  @248045, @74455, @198,    @248068, @248069
+    ]
+  ];
+  NSArray *choices = draft ? @[ @4, @6, @8 ] : @[ @2, @1, @3 ];
+  NSMutableArray *reference = [NSMutableArray array];
+  NSArray *plain = @[ @"--mtp", @"0" ];
+  for (NSArray *ids in prompts) {
+    NSDictionary *r = probe(model, 2048, ids, 128, plain, nvfp4, nil);
+    if (!r)
+      return NO;
+    [reference addObject:r[@"generated_ids"]];
+  }
+  NSMutableDictionary *measurements = [NSMutableDictionary dictionary];
+  double best = INFINITY;
+  NSNumber *winner = nil;
+  for (NSNumber *n in choices) {
+    NSArray *mode = draft ? @[@"--dflash",draft,@"--dflash-max-rows",n.stringValue,
+                                @"--copy-drafts",@"8"] :
+        @[@"--mtp",n.stringValue,@"--experimental-batch-verify",
+          @"--experimental-draft-vocab",@"32768",@"--copy-drafts",@"8"];
+    double elapsed = 0;
+    BOOL exact = YES;
+    for (int i = 0; i < 2; ++i) {
+      NSDictionary *r =
+          probe(model, 2048, prompts[i], 128, mode, nvfp4, draft ? @82 : nil);
+      if (!r)
+        return NO;
+      exact &= [reference[i] isEqual:r[@"generated_ids"]];
+      elapsed += [r[@"decode_wall_s"] doubleValue];
+    }
+    measurements[n.stringValue] =
+        @{@"exact" : @(exact),
+          @"seconds" : @(elapsed)};
+    if (exact && elapsed < best * .97) {
+      best = elapsed;
+      winner = n;
+    }
+  }
+  out[draft ? @"dflash_trials" : @"mtp_trials"] = measurements;
+  if (winner)
+    out[draft ? @"cap" : @"mtp"] = winner;
+  if (draft && winner) {
+    NSMutableDictionary *costs =
+        [@{@"82" : measurements[winner.stringValue]} mutableCopy];
+    out[@"slope_milli"] = @82;
+    NSArray *mode = @[
+      @"--dflash", draft, @"--dflash-max-rows", winner.stringValue,
+      @"--copy-drafts", @"8"
+    ];
+    for (NSNumber *slope in @[ @40, @140 ]) {
+      double seconds = 0;
+      BOOL same = YES;
+      for (int i = 0; i < 2; i++) {
+        NSDictionary *r =
+            probe(model, 2048, prompts[i], 128, mode, nvfp4, slope);
+        if (!r)
+          return NO;
+        same &= [reference[i] isEqual:r[@"generated_ids"]];
+        seconds += [r[@"decode_wall_s"] doubleValue];
+      }
+      costs[slope.stringValue] = @{@"exact" : @(same), @"seconds" : @(seconds)};
+      if (same && seconds < best * .97) {
+        best = seconds;
+        out[@"slope_milli"] = slope;
+      }
+    }
+    out[@"slope_trials"] = costs;
+  }
+  return YES;
+}
+
+static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
+                               NSString *draft, BOOL nvfp4) {
+  int steps = deep ? 3 : 1, tokens = deep ? 64 : 16;
+  NSMutableDictionary *out = [@{@"key" : key} mutableCopy];
+  NSArray *goals = @[ @"auto", @"latency", @"throughput", @"memory" ];
+  double best[4] = {0};
+  NSMutableArray *ids = [NSMutableArray array];
+  for (int i = 0; i < (deep ? 3076 : 2052); ++i)
+    [ids addObject:@(100 + (7919 * i) % 30000)];
+  NSArray *reference = nil;
+  for (int i = 0; i < 3; ++i) {
+    int chunk = 2048 >> i;
+    double scores[4] = {0};
+    BOOL valid = YES;
+    for (int j = 0; j < steps; ++j) {
+      NSDictionary *r =
+          probe(model, chunk, ids, tokens, @[ @"--mtp", @"0" ], nvfp4, nil);
+      if (!r)
+        return nil;
+      if (!reference)
+        reference = r[@"generated_ids"];
+      if (![reference isEqual:r[@"generated_ids"]]) {
+        valid = NO;
+        break;
+      }
+      double first = [r[@"first_id_s"] doubleValue],
+             decode = [r[@"decode_wall_s"] doubleValue];
+      scores[0] += first + decode;
+      scores[1] += first;
+      scores[2] += decode;
+      scores[3] += [r[@"scratch_bytes"] doubleValue];
+    }
+    if (!valid)
+      continue;
+    for (int g = 0; g < 4; ++g)
+      if (!i || scores[g] < .97 * best[g]) {
+        best[g] = scores[g];
+        out[goals[g]] = @(chunk);
+      }
+  }
+  if (deep && !qualifyDrafts(model, nil, out, nvfp4))
+    return nil;
+  if (draft) {
+    NSString *identity = modelPath(draft, key).lastPathComponent;
+    if (!identity || !qualifyDrafts(model, draft, out, nvfp4))
+      return nil;
+    out[@"drafter"] = identity;
+  }
+  if (!writeProfile(modelPath(model, key), out))
+    return nil;
+  return out;
+}
+
+int tune_command(int argc, char **argv) {
+  @autoreleasepool {
+    if (argc == 2 && !strcmp(argv[1], "hardware")) {
+      printJSON(hardware(), stdout);
+      return 0;
+    }
+    const char *env = getenv("QUENCH_KV_CACHE");
+    BOOL nvfp4 = env && !strcmp(env, "nvfp4");
+    BOOL show = NO, refresh = NO, deep = NO, explain = NO;
+    NSString *model = nil, *draft = nil;
+    for (int i = 2; i < argc; ++i) {
+      if (!strcmp(argv[i], "--model") && i + 1 < argc) {
+        char path[PATH_MAX];
+        model = @(qd_model_dir(argv[++i], path, sizeof path));
+      } else if (!strcmp(argv[i], "--dflash") && i + 1 < argc) {
+        char path[PATH_MAX];
+        draft = @(qd_model_dir(argv[++i], path, sizeof path));
+      } else if (!strcmp(argv[i], "--kv-cache") && i + 1 < argc) {
+        const char *kv = argv[++i];
+        if (!strcmp(kv, "nvfp4"))
+          nvfp4 = YES;
+        else if (strcmp(kv, "bf16") || nvfp4)
+          return 2;
+      } else if (!strcmp(argv[i], "--deep"))
+        deep = YES;
+      else if (!strcmp(argv[i], "--refresh"))
+        refresh = YES;
+      else if (!strcmp(argv[i], "--show"))
+        show = YES;
+      else if (!strcmp(argv[i], "--explain"))
+        explain = show = YES;
+      else
+        return 2;
+    }
+    if ((draft && (!deep || !model)) || argc < 2 || strcmp(argv[1], "tune") ||
+        (show && (deep || refresh)))
+      return 2;
+    if (model) {
+      char error[256];
+      if (qd_detect_arch(model.fileSystemRepresentation, error, sizeof error) !=
+          QD_ARCH_QWEN4) {
+        fprintf(stderr, "tune --model requires a Qwen4 checkpoint\n");
+        return 2;
+      }
+    }
+    NSDictionary *obj =
+        profile(sibling(@"stages.metallib"), refresh || deep, deep, show);
+    if (!obj) {
+      fprintf(stderr, "No usable tuning profile\n");
+      return 1;
+    }
+    NSMutableDictionary *report = [obj mutableCopy];
+    if (model) {
+      NSString *key = modelKey(obj[@"key"], nvfp4);
+      NSDictionary *m = show ? readProfile(modelPath(model, key))
+                             : modelTune(model, key, deep, draft, nvfp4);
+      if (!m) {
+        fprintf(stderr, "No usable model profile\n");
+        return 1;
+      }
+      report[@"prefill"] = m;
+    }
+    if (explain)
+      report[@"legend"] =
+          @"SIMD groups for 2048x8192, 2048x4096, 4096x2048 at 1-4 rows (8 "
+          @"means split Q8), shared GLU 1-8 rows, sparse selector "
+          @"short/medium/long (1 wide, 2 narrow).";
+    printJSON(report, stdout);
+    return 0;
+  }
+}

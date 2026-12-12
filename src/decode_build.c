@@ -2,6 +2,7 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_graph.h"
+#include "tuning.h"
 #include "dflash.h"
 
 #include <stdarg.h>
@@ -965,6 +966,9 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
          P(k, n, a->group), n, rows, 1, 1024);
     return y;
   }
+  int shape = tune_shape(k, n);
+  int choice = qd_plan.active && a->bits == 8 && shape >= 0 && rows <= 4
+                   ? qd_plan.projection[shape][rows] : 0;
   if (rows > 1 && m->verify_rows) {
     if (m->fast_decode && nax && n % 32 == 0 && k >= 1024 && k % 128 == 0 &&
         ((a->bits == 8 && rows >= 5) || (a->bits == 4 && rows >= 4))) {
@@ -985,10 +989,11 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     }
     // Stage.linear under verify_rows: no short batched kernels.
     const char *three = three_rows_kernel(rows, n, a->bits);
-    if (k % 512 == 0 && n % 8 == 0 && three)
+    if (k % 512 == 0 && n % 8 == 0 && three) {
+      unsigned groups = choice ? choice : 2;
       OP(m, three, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
-         n / 4, 1, 1, 64);
-    else if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
+         n / (2 * groups), 1, 1, 32 * groups);
+    } else if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
       OP(m, multi_row_kernel(rows), B(x, a->w, a->s, a->b, y),
          P(k, n, a->bits, a->group), n, 1, 1, 32);
     else
@@ -1016,7 +1021,7 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
        P(k, n, a->bits, a->group, 0), n, rows, 1, 32);
     return y;
   }
-  if (a->bits == 8 && (k == 2048 || k == 4096) && n >= 2048) {
+  if ((!choice || choice == 8) && a->bits == 8 && (k == 2048 || k == 4096) && n >= 2048) {
     OP(m, "affine_split_q8", B(x, a->w, a->s, a->b, y),
        P(k, n, a->bits, a->group), n, 1, 1, 128);
     return y;
@@ -1026,8 +1031,9 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     static const char *const kernels[2][2] = {
         {"affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4"},
         {"affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4"}};
+    unsigned groups = choice ? choice : 2;
     OP(m, kernels[a->bits == 8][per == 4], B(x, a->w, a->s, a->b, y),
-       P(k, n, a->bits, a->group), n / (2 * per), 1, 1, 64);
+       P(k, n, a->bits, a->group), n / (groups * per), 1, 1, groups * 32);
     return y;
   }
   OP(m, "affine_vector", B(x, a->w, a->s, a->b, y, m->dummy, m->dummy),
@@ -1468,7 +1474,8 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
   uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
   OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
      P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-  if (m->wide_select)
+  if (m->wide_select && !(qd_plan.active && rows == 1 &&
+                         qd_plan.selector[tune_bucket(total)] == 2))
     OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1, 1024);
   else
     OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
@@ -1692,9 +1699,10 @@ static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     const uint32_t *g = e->glu, *d = e->down;
     // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
     OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+    unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
     OP(m, sh_glu[rows],
        B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
-       NONE, 512 / 2, 1, 1, 64);
+       NONE, 512 / groups, 1, 1, groups * 32);
     uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
     // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
     uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
@@ -1896,9 +1904,10 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     const uint32_t *g = e->glu, *d = e->down;
     // Interval 1: router + shared expert GLU + shared gate (all read x only, zero barriers between them).
     OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 256 / 2, 1, 1, 64);
+    unsigned groups = qd_plan.active ? qd_plan.expert[rows] : 2;
     OP(m, sh_glu[rows],
        B(x, g[6], g[7], g[8], g[9], g[10], g[11], sh_hidden),
-       NONE, 512 / 2, 1, 1, 64);
+       NONE, 512 / groups, 1, 1, groups * 32);
     uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
     // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
     uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
