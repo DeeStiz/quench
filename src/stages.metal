@@ -347,6 +347,23 @@ kernel void expert_offsets16(device const uint *counts, device uint *base,
   if (!i)
     build_expert_runs<16>(counts, base, owner, total, runs);
 }
+// The dual GLU can gather the original activation rows directly. Record
+// both directions of the permutation without materializing eight copies.
+// p: number of routes, rows per tile (16 or 32).
+kernel void expert_row_map(device const uint *ids, device const uint *ordinal,
+                           device const uint *base, device const uint *counts,
+                           device uint *source, device uint *inverse, PARAM, GLOBAL) {
+  if (i >= p[0])
+    return;
+  uint e = ids[i], rank = ordinal[i], pos = base[e] + rank;
+  inverse[i] = pos;
+  source[pos] = i / 8;
+  // Padded rows run the same matrix instructions, but never reach scatter.
+  // The last route owns the padding up to the next aligned expert base.
+  if (rank + 1 == counts[e])
+    for (uint j = pos + 1; (j & (p[1] - 1)) != 0; ++j)
+      source[j] = 0;
+}
 kernel void pack_tokens(device const B *x, device const uint *ids,
                         device const uint *ordinal, device const uint *base,
                         device B *packed, device uint *inverse, GROUP, LANE) {

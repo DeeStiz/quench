@@ -128,6 +128,7 @@ static const qd_signature signatures[] = {
     {"clear_counts", 1, BIT(0), 0},
     {"route", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"expert_offsets", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
+    {"expert_row_map", 6, BIT(4) | BIT(5), 0},
     {"pack_tokens", 6, BIT(4) | BIT(5), 0},
     {"swiglu", 3, BIT(2), 0},
     {"moe_scatter", 6, BIT(5), 0},
@@ -205,7 +206,7 @@ static const qd_signature signatures[] = {
     // Step 6 prefill MPP projections and single-x-pass Q4 GLU.
     {"affine_q8_vec", 4, BIT(3), BIT(0) | BIT(1) | BIT(2)},
     {"projection_128x64", 3, BIT(2), 0},
-    {"affine_staged_q4_glu_dual", 10, BIT(4),
+    {"affine_staged_q4_glu_dual", 11, BIT(4),
      BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
     // Step 7 fused prefill sparse attention.
     {"attention_selected_fast", 6, BIT(5), 0},

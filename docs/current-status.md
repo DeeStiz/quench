@@ -54,7 +54,9 @@ These checks concern Qwen4. The reference comparisons below predate the DFlash2 
 
 ## Current performance
 
-**December 11, cooled tool requests.** [Three matched pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) at nominal thermals reduced the cold 65,536-ID median from 13.205 to 13.083 s. The 12 s goal remains open.
+**December 11, Qwen4 prefill.** [Expert row gather and register NVFP4 expansion](adapter-qualification.md#qwen4-expert-row-gather) saved 128 MiB of scratch at 8K and 65,536 IDs. The new build returned the correct tool call sooner in all six cold pairs. With nominal starts the medians were 14.556 and 14.297 s. Host swap grew during that series. The 12 s target remains open.
+
+**December 11, earlier cooled tool requests.** [Three matched pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) at nominal thermals reduced the cold 65,536-ID median from 13.205 to 13.083 s. The 12 s goal remains open.
 
 **December 11, engine tests.** [DFlash2 intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks) now skip unused final-layer computation. Both prompt lengths matched all output IDs. Thermal changes limit the timing comparison. [Switching](adapter-qualification.md#switch-read-ahead-trial) still took 4.6–5.5 s to the first text delta.
 
@@ -121,7 +123,7 @@ These Qwen4 trials predate the later sampling and verification changes. Depth 2 
 
 ## Next
 
-1. Profile routed experts and sparse attention by chunk on the cold 64K workload. Repeat with matched KV precision and record swap and thermal conditions per [benchmark acceptance](benchmarks.md).
+1. Use the [32-chunk trace](adapter-qualification.md#qwen4-expert-row-gather) to separate dense Q8 weight expansion from matrix multiplication. Compare any new kernel on the same cooled tool requests and check every output ID.
 2. Compare longer real-weight ACE tracks with upstream and listen for changes from each optional precision mode.
 3. Keep longer-context proposals (FP8 indexer, SSD spill, oQ6 sizing) separate from measured [Qwen4 results](qwen4.md).
 

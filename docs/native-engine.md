@@ -194,6 +194,8 @@ All three pass. Every greedy disagreement fell where oMLX's top two logits were 
 
 Scratch and output buffers are sized for each 32-row tile count.
 
+The fast Qwen4 prefill path uses `expert_row_map` for chunks of at least 64 rows. For each route, it records the source token in expert order and the inverse index for `moe_scatter`. Only the last route of an expert fills that expert's padding, pointing unused rows at token zero. `affine_staged_q4_glu_dual` gathers the two halves of each SIMD tile independently and reuses the activations for gate and up. Outputs remain in expert order through the down projection. The short path and reference graphs keep `pack_tokens`. [Measurements](adapter-qualification.md#qwen4-expert-row-gather) cover scratch, output IDs and client time.
+
 The DeltaNet a and b gate projections are now two dispatches in both runners. Python previously paired them into one, which needed a concatenated copy of the weights. `delta_gate_partials` computes each output column on its own, so the values do not change. It now reads weights through `file_affine.h`, as the other large-row kernels do.
 
 `tests/native_prefill_test.py --large` binds one set of I/O buffers sized for the largest chunk. It checks the C graph against the Python runner op for op and checks the token, residual rows and state bit for bit. On December 8, 2026 it passed:

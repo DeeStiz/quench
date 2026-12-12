@@ -222,3 +222,53 @@ For two more `[Instrumental]` prompts, `quench-music` used standard projections,
 | Strings | 61.86 dB | 0.999944 | 26.91 dB |
 
 The decoder comparison uses identical latents. The DiT comparison uses the fast decoder on both sides. All WAVs were finite. The drum prompt exceeded full scale even in the FP32 reference (peak 1.021, fast decoder 1.022, both options 1.016). Allow headroom before converting the float samples to integer PCM. These comparisons measure numerical differences. They do not establish perceptual equivalence or independent upstream real-weight parity. Both options remain off by default.
+
+## Qwen4 expert row gather
+
+On the same M5 Max, `6f8463f` was the control. We used the [65,536-ID tool prompt](#cold-tool-retrieval), DFlash2, copies, NVFP4 KV and 2,048-row chunks unless specified.
+
+The [prefill trace](benchmarks.md#adapter-comparisons) recorded 14.945 s over 32 chunks. Intervals beginning with `projection_128x64` accounted for 3.483 s, `affine_staged_q4_glu_dual` 2.692 s, `attention_selected_fast_q4` 2.285 s, `affine_staged_q4` 1.321 s and `pack_tokens` 0.131 s. Each interval can include other operations. Precise timestamps change scheduling and prevent PLE overlap. One slow chunk at position 61,440 affected the totals.
+
+The [row map](native-engine.md#the-c-graph-above-8-rows) replaces the expanded expert inputs. [The stage test](../tests/stage_test.py) compares the forward and inverse maps and every BF16 gate/up result against a materialized input with 16- and 32-row tiles, shuffled routes and a one-row tail per expert.
+
+The initial gather trial matched all 32 output IDs and draft counts on 2,201 IDs in 1,023-row chunks, 8,192 IDs and 65,536 IDs. Scratch at 65,536 fell from 1,117,732,864 to 983,515,136 bytes, saving 128 MiB. At 8,192 the same saving took scratch from 916,406,272 to 782,188,544 bytes. The shorter partial-chunk test saved 64 MiB. All reported thermal states were 0 and host swap held at 11,908 MiB.
+
+### Sparse KV and dense projection trials
+
+The NVFP4 sparse prefill kernel now expands two E2M1 values at a time in registers. Their sign, exponent and mantissa bits move into two FP16 lanes. Multiplying by 16,384 restores the exponent bias before applying the group scale. This preserves the half-precision rounding point. The stored cache and the decode kernels are unchanged.
+
+The register conversion matched the table lookup on 262,144 synthetic half values. A separate synthetic GPU test used 2,048 queries, two KV heads, 512 randomly selected complete blocks per query and 12 interleaved timings per variant. Every BF16 output matched at each starting position.
+
+| Start position | Table median (ms) | Register median (ms) |
+| ---: | ---: | ---: |
+| 2,048 | 6.449 | 6.179 |
+| 32,768 | 6.880 | 6.489 |
+| 63,488 | 7.041 | 6.630 |
+
+A branchless selection between normal and subnormal values also matched but took 11.67–12.10 ms. We dropped it. Dense projection trials varied tile order and dimensions across five shapes at 2,048 rows. The best 2,048 × 8,192 projection median moved from 1.070 to 1.066 ms across 18 samples per variant. Larger 128 × 128 tiles took 1.131 ms. We kept the existing projection schedule. These isolated timings exclude engine overhead.
+
+### Combined prefill checks
+
+The combined build passed 38 stage tests, eight hyper-connection fusion comparisons and 12 verification cases. [DFlash2 replay](../tests/dflash_test.py) passed with 2,048-row NVFP4 and 513-row BF16 chunks, including ring wrap, parking, branching and seeded sampling. On [131,072 prompt IDs](../tests/qwen4_long_test.py), the exact retry matched all 129 output IDs.
+
+Fixed-ID checks used fresh processes at thermal state 1 and 11,844 MiB host swap. Each 8,192-ID run matched 32 outputs and 19 accepted drafts. Order was control/candidate, candidate/control, control/candidate. On the full prompt one candidate/control pair matched 96 outputs and 53 accepted drafts. Scratch savings matched the gather-only trial. The first-ID measurements exclude engine setup. They do not establish a sustained speedup.
+
+| Prompt IDs | Control first ID (s) | Combined first ID (s) | Peak footprint GiB, control → combined |
+| ---: | --- | --- | ---: |
+| 8,192 | 1.688, 1.814, 1.813 | 1.743, 1.736, 1.783 | 1.56 → 1.44 |
+| 65,536 | 17.450 | 15.876 | 2.33 → 2.20 |
+
+For client latency we repeated the [pinned HTTP test](#cold-tool-retrieval) with `QUENCH_PROFILE_DRAFT=1` and one cold tool request and exact retry per fresh server. Both builds used the same 65,664-position capacity, NVFP4 KV and DFlash2. The order within three pairs was control/candidate, candidate/control, control/candidate.
+
+With a 30 s pause per server, the first pair remained at thermal state 1 (17.158 vs 15.002 s cold). The next pairs recorded state 0 (14.752 vs 12.750 and 13.074 vs 12.672 s). Host swap fell from 11,844 to 11,748 MiB with no new swapouts. All 12 calls returned the correct Cedar arguments in 28 tokens. Mixing thermal states makes an overall speed estimate unreliable.
+
+We then waited at least 45 s before each launch and checked thermal state every five seconds until nominal. The third launch waited 100 s. All six servers started at state 0. The last candidate ended at 1. All 12 calls again returned the correct 28-token tool result with zero reused IDs cold and all 65,536 on retry.
+
+| Pair | Control cold (s) | Combined cold (s) | Control retry (s) | Combined retry (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 14.531 | 14.297 | 0.165 | 0.175 |
+| 2 | 14.556 | 13.419 | 0.157 | 0.157 |
+| 3 | 15.398 | 14.320 | 0.229 | 0.161 |
+| Median | 14.556 | 14.297 | 0.165 | 0.161 |
+
+The first control logged 87,905 page-ins by the end of the cold request. The candidate also won the other two pairs. Host swap rose from 11,716 to 12,997 MiB during this repeat. End-of-request footprint was about 2,966–2,970 MiB for the control and 2,838–2,842 MiB for the candidate. Memory pressure and thermal changes limit the speed conclusion. The cold median fell 0.259 s in this repeat. The fastest candidate across both series took 12.672 s, above the 12 s target.
