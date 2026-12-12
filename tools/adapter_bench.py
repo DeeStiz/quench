@@ -50,6 +50,7 @@ def main():
     p.add_argument("--ids", type=Path)
     p.add_argument("--compare", choices=["inkling", "qwen4"])
     p.add_argument("--dflash", type=Path)
+    p.add_argument("--dflash-max-rows", type=int, choices=range(3, 9))
     p.add_argument("--chunk", type=int, default=1024)
     p.add_argument("--tokens", type=int, default=64)
     p.add_argument("--rounds", type=int, default=3)
@@ -57,6 +58,8 @@ def main():
     a = p.parse_args()
     if a.tokens < 2 or a.rounds < 1 or not 1 <= a.chunk <= 2048:
         p.error("need >=2 tokens, >=1 round, chunk in [1, 2048]")
+    if a.dflash_max_rows and not a.dflash:
+        p.error("--dflash-max-rows requires --dflash")
     if a.dflash and a.compare != "qwen4":
         p.error("--dflash requires --compare qwen4")
     modes = {"plain": ["--mtp", "0"]}
@@ -70,6 +73,8 @@ def main():
                         "--experimental-draft-vocab", "32768", "--copy-drafts", "8"]
         if a.dflash:
             modes["dflash2"] = ["--dflash", str(a.dflash), "--copy-drafts", "8"]
+            if a.dflash_max_rows:
+                modes["dflash2"] += ["--dflash-max-rows", str(a.dflash_max_rows)]
     cases = json.loads(a.ids.read_text()) if a.ids else prompts(a.model)
     if not isinstance(cases, dict) or not cases or not all(isinstance(v, list) and v for v in cases.values()):
         p.error("expected named, nonempty ID arrays")

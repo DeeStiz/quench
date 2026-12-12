@@ -81,6 +81,17 @@ def main() -> int:
     check("plain reply", status == 200 and "hello" in (reply["choices"][0]["message"]["content"] or "").lower(),
           repr(reply["choices"][0]["message"]))
 
+    check("thinking disabled", reply["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0)
+    # Truncation inside a thought counts every payload ID, even before UTF-8 flush.
+    body = dict(messages=[dict(role="user", content="Prove there are infinitely many primes.")],
+                reasoning_effort="xhigh", max_tokens=4, temperature=0)
+    status, text = post(base, body)
+    truncated = json.loads(text)
+    check("reasoning usage", status == 200 and truncated["choices"][0]["finish_reason"] == "length"
+          and truncated["usage"]["completion_tokens_details"]["reasoning_tokens"] == 4)
+    _, _, _, _, replay, _ = stream(base, body)
+    check("streamed reasoning usage", replay["completion_tokens_details"]["reasoning_tokens"] == 4)
+
     messages = [{"role": "system", "content": "You are a coding agent. Use the tools."},
                 {"role": "user", "content": "List the files in the current directory with the bash tool."}]
     reasoning, content, calls, finish, usage, first = stream(base, {"messages": messages, "tools": TOOLS})
@@ -89,6 +100,8 @@ def main() -> int:
     check("streamed tool call", ok and isinstance(args.get("command"), str),
           f"{calls[:1]} reasoning {len(reasoning)} chars, first delta {first:.2f} s")
 
+    count = usage["completion_tokens_details"]["reasoning_tokens"]
+    check("tool IDs excluded", 0 <= count < usage["completion_tokens"] and bool(count) == bool(reasoning))
     messages += [{"role": "assistant", "content": content, "reasoning_content": reasoning,
                   "tool_calls": [{"id": c["id"], "type": "function", "function": c["function"]} for c in calls]}]
     messages += [{"role": "tool", "tool_call_id": c["id"], "content": "README.md\nsrc\ndocs\nMakefile"}

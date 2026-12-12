@@ -81,6 +81,8 @@ uint32_t qc_parser_finish(qc_parser *p);
 int qc_parser_in_call(const qc_parser *p);
 // 1 while the parser reads reasoning (before </think>).
 int qc_parser_in_reasoning(const qc_parser *p);
+// Payload IDs only, excluding channel markers and stop tokens.
+uint32_t qc_parser_reasoning_tokens(const qc_parser *p);
 
 // A reasoning loop: of the last QC_LOOP_WINDOW sentences of two or more
 // words (letters and digits only, lowercased), at least QC_LOOP_REPEATS repeat a

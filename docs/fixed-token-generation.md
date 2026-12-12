@@ -29,7 +29,7 @@ build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
-`MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 131,200 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
+`MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 131,200 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). The optional `--dflash-max-rows N` bounds target verification at 3–8 rows including the pending token (default 8). The reported `mtp_depth` is this limit minus one. Copied drafts still use `--copy-limit`. See the [four-row comparison](swift-qwen4.md). For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
 
 ## Qwen4 checks and measurements
 

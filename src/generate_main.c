@@ -49,7 +49,7 @@ enum { FAST_MIN_TOKENS = 32 };
 static int usage(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-generate MODEL (--ids ID... | --ids-stdin) [--tokens N] "
-          "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] "
+          "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] [--dflash-max-rows N] "
           "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
           "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
           "[--metallib PATH] [--loop-depth N]\n",
@@ -121,6 +121,10 @@ int main(int argc, char **argv) {
       if (number(argv[++i], &o.depth))
         return usage("invalid --mtp");
       depth_set = 1;
+    } else if (!strcmp(a, "--dflash-max-rows") && i + 1 < argc) {
+      if (number(argv[++i], &o.dflash_max_rows) || o.dflash_max_rows < 3 ||
+          o.dflash_max_rows > 8)
+        return usage("invalid --dflash-max-rows (3 to 8)");
     } else if (!strcmp(a, "--dflash") && i + 1 < argc) {
       o.dflash_dir = qd_model_dir(argv[++i], dflash_dir, sizeof dflash_dir);
     } else if (!strcmp(a, "--experimental-draft-vocab") && i + 1 < argc) {
@@ -201,6 +205,8 @@ int main(int argc, char **argv) {
   }
   if (o.no_dspark && (!is_inkling || !o.copy_gram || o.depth))
     return usage("--no-dspark requires Inkling copy drafts without positive --mtp");
+  if (o.dflash_max_rows && !o.dflash_dir)
+    return usage("--dflash-max-rows requires --dflash");
   if (o.dflash_dir) {
     if (o.depth)
       return usage("--dflash cannot be combined with --mtp");
@@ -247,7 +253,8 @@ int main(int argc, char **argv) {
     printf("%s%u", i ? ", " : "", out[i]);
   printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
          "\"mtp_depth\": %u, ",
-         count, o.chunk, r.chunks, o.dflash_dir ? 7u : o.depth);
+         count, o.chunk, r.chunks,
+         o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows - 1 : 7u) : o.depth);
   int has_draft = o.depth || o.dflash_dir || (is_inkling && o.copy_gram);
   if (has_draft)
     printf("\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
