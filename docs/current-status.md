@@ -28,7 +28,7 @@ These details apply to `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`. For othe
 - **Loading.** C parses the checkpoint index and shard headers, maps the weights, binds them to the graphs, prewarms the graphs and makes the weights resident. The same parser serves the `build/quench` inspector.
 - **Prefill.** Chunks of up to 2,048 rows. File-backed PLE rows are read concurrently. Graph scratch sizes are rounded to powers of two so graphs share buffers, and a 6 GiB cap stops a graph before submission.
 - **Decode.** A C loop replays saved graphs, with optional MTP drafting at depths 1–3. The target verifier always uses the full vocabulary.
-- **Context.** The server defaults to 65,536 positions. The native limit is 131,200. [Qwen4 replay](adapter-qualification.md#qwen4-context-and-prefill) matched all 129 outputs on a duplicated 131,072-ID prompt. From 2,052 keys, attention is sparse over selected index blocks.
+- **Context.** The server defaults to [131,072 for eligible Qwen4 NVFP4 models](tuning.md#context-capacity) and 65,536 otherwise. The native limit is 131,200. [Qwen4 replay](adapter-qualification.md#qwen4-context-and-prefill) matched all 129 outputs on a duplicated 131,072-ID prompt. From 2,052 keys, attention is sparse over selected index blocks.
 
 ### `build/quench-generate` ([commands](fixed-token-generation.md), [engine](native-engine.md))
 

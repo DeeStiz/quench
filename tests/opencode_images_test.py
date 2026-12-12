@@ -7,7 +7,7 @@ from unittest.mock import patch
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from sync_opencode_images import main, sync
+from sync_opencode_images import main, sync, sync_context
 
 models = {
     "vision": {"limit": 42},
@@ -39,3 +39,21 @@ with TemporaryDirectory() as folder:
         assert ("image" in saved["vision"]["capabilities"]["input"]) == apply
         assert saved["vision"]["limit"] == 42
 print("OpenCode capability sync passed")
+
+models["vision"]["limit"] = {"context": 65536, "input": 49152, "output": 16384}
+catalog["data"][0]["quench"]["architecture"] = "qwen4"
+catalog["data"][1]["quench"]["architecture"] = "inkling2"
+for capacity in (131072, 65536):
+    catalog["data"][0]["context_length"] = capacity
+    assert sync_context(config, catalog) == ["vision"]
+    assert sync_context(config, catalog) == []
+    assert models["vision"]["limit"] == {
+        "context": capacity, "input": capacity - 16384, "output": 16384}
+catalog["data"][0]["context_length"] = 16384
+try:
+    sync_context(config, catalog)
+except ValueError:
+    pass
+else:
+    raise AssertionError("invalid input budget")
+print("OpenCode context sync passed")

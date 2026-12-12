@@ -45,6 +45,7 @@ enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4, MAX_MODELS = 8 }
 
 typedef struct {
   qd_arch arch;
+  uint32_t capacity;
   qv_connector vision;
   char dir[PATH_MAX];
   char name[256];
@@ -579,7 +580,7 @@ static int reopen(server *s) {
   int format = qt_format(s->tokenizer);
   int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
   int mtp = format == QT_FORMAT_QWEN4 && !m->dflash[0];
-  qd_engine_options o = {.capacity = s->cfg->capacity,
+  qd_engine_options o = {.capacity = m->capacity,
                          .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
                          .depth = mtp ? 2 : 0,
                          .batch_verify = !plain,
@@ -996,8 +997,8 @@ static json_t *model_json(const server *s, uint32_t i) {
     json_object_set_new(meta, "draft_mode", json_string(qd_engine_draft_mode(s->engine)));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
-                   "context_length", (int)cfg->capacity, "max_model_len",
-                   (int)cfg->capacity, "quench", meta);
+                   "context_length", (int)m->capacity, "max_model_len",
+                   (int)m->capacity, "quench", meta);
 }
 
 // A model picker can start loading while the user composes a message.
@@ -1157,7 +1158,7 @@ int main(int argc, char **argv) {
   const char *row_limits[MAX_MODELS];
   uint32_t draft_count = 0, limit_count = 0;
   config cfg = {.model_count = 1,
-                .capacity = 65536, .reuse = 1, .park = 8,
+                .capacity = 0, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = -1, .top_k = -1};
   cfg.tune.server = 1;
@@ -1332,6 +1333,10 @@ int main(int argc, char **argv) {
         return usage_exit("Qwen3.5 requires --kv-cache bf16");
       cfg.models[i].kv_cache_q4 = 0;
     }
+    model_slot *slot = &cfg.models[i];
+    slot->capacity = cfg.capacity ? cfg.capacity : 65536;
+    if (!cfg.capacity && slot->arch == QD_ARCH_QWEN4 && slot->kv_cache_q4)
+      slot->capacity = tune_qwen4_capacity(slot->dir, slot->dflash, cfg.tune);
     cfg.models[i].vision = qv_probe(cfg.models[i].arch, cfg.models[i].dir);
     const char *backend = getenv("QUENCH_VISION_BACKEND");
     cfg.models[i].vision.metal = !backend || strcmp(backend, "cpu");
@@ -1360,7 +1365,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
-      cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.capacity,
+      cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].capacity,
       cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
