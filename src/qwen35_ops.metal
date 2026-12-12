@@ -59,7 +59,7 @@ static inline float q35_tg_sum(float v, threadgroup float *sm, uint sg,
 kernel void q35_embed(device const uint *ids, device const B *table,
                       device B *out, Q35_P, Q35_GROUP, Q35_TID) {
   uint H = p[0], c = g.x * 256u + tid;
-  if (c < H)
+  if (c < H && ids[g.y] != 0xffffffffu)
     out[ulong(g.y) * H + c] = table[ulong(ids[g.y]) * H + c];
 }
 
@@ -149,6 +149,20 @@ kernel void q35_rope(device B *x, Q35_P, Q35_GROUP, Q35_TID) {
   float x1 = float(h[tid]), x2 = float(h[tid + half_rot]);
   h[tid] = B(x1 * c - x2 * s);
   h[tid + half_rot] = B(x1 * s + x2 * c);
+}
+
+// The image connector validates 64 rotary dimensions and [11,11,10] interleaving.
+kernel void q35_mrope(device B *x, device const uint *positions,
+                      Q35_P, Q35_GROUP, Q35_TID) {
+  device B *h = x + ulong(g.y) * p[1] + ulong(g.x) * p[0];
+  uint packed = positions[g.y];
+  uint offset = tid % 3 == 1 ? ((packed >> 18) & 127u)
+                : tid % 3 == 2 ? (packed >> 25) : 0u;
+  float pos = float((packed & 0x3ffffu) + offset);
+  float angle = pos * exp2(-(float(tid) / 32.f) * as_type<float>(p[2]));
+  float c = cos(angle), s = sin(angle), a = float(h[tid]), b = float(h[tid+32]);
+  h[tid] = B(a*c - b*s);
+  h[tid+32] = B(a*s + b*c);
 }
 
 // ---- KV cache append --------------------------------------------------------
@@ -500,7 +514,7 @@ kernel void q35_affine_embed(device const uint *ids, device const uint *w,
                              device const B *scales, device const B *biases,
                              device B *y, Q35_P, Q35_GROUP, Q35_TID) {
   uint H = p[0], col = (g.x * 128 + tid) * 8;
-  if (col >= H)
+  if (col >= H || ids[g.y] == 0xffffffffu)
     return;
   B4 lo, hi;
   q35_unpack8(w, scales, biases, ulong(ids[g.y]) * H + col, p[1], p[2], lo, hi);

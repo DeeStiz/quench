@@ -300,17 +300,7 @@ static int visual_rows(qd_decoder *d, uint32_t *ids, uint32_t rows) {
     return -1;
   uint16_t *out = stage_data(handle);
   if (!out) return -1;
-  for (uint32_t i = 0; i < d->vision->count; ++i) {
-    const qv_image *im = &d->vision->images[i];
-    uint32_t end = im->start + im->width * im->height;
-    uint32_t from = im->start > d->position ? im->start : d->position;
-    for (uint32_t p = from; p < end && p < d->position + rows; ++p) {
-      uint32_t r = p - d->position;
-      ids[r] = UINT32_MAX;
-      for (uint32_t s = 0; s < 4; ++s)
-        memcpy(out + (4*r+s)*QV_DIM, im->features + (p-im->start)*QV_DIM, 2*QV_DIM);
-    }
-  }
+  qv_overlay(d->vision, d->position, rows, ids, out, 4);
   return 0;
 }
 

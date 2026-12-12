@@ -57,7 +57,7 @@ All sizes below are GiB (2³⁰ bytes). Q4 storage was calculated from the insta
 | Language model | 19.57 | 27.19 | Keep the packed backbone resident and GPU-accessible |
 | MTP head | 0.48 | 0.66 | Resident for built-in MTP |
 | N-gram embedding table | 11.92 | 16.69 | File-backed, with bounded row reads and caching |
-| Vision encoder | 0.83 | 0.83 | [Loaded on demand for still images](server.md#qwen4-image-input) |
+| Vision encoder | 0.83 | 0.83 | [Loaded on demand for still images](server.md#image-input) |
 | Whole checkpoint | **32.80** | **45.37** | On-disk weight inventory |
 | Text and MTP weights | **20.04** | **27.85** | Starting point for the text working set |
 

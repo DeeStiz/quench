@@ -1060,22 +1060,8 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
       return fail(e->error, sizeof e->error, "token ID outside the vocabulary");
   qd_decoder *d = e->decoder;
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
-  if (q->vision) {
-    if (q->reuse || q->vision->count > QV_IMAGES)
-      return fail(e->error, sizeof e->error, "invalid image request");
-    uint32_t end = 0;
-    for (uint32_t i = 0; i < q->vision->count; ++i) {
-      const qv_image *im = &q->vision->images[i];
-      if (!im->features || !im->height || !im->width || im->height > 128 ||
-          im->width > 128 || im->start < end || im->start >= count ||
-          im->height * im->width > count - im->start)
-        return fail(e->error, sizeof e->error, "invalid image span");
-      end = im->start + im->height * im->width;
-      for (uint32_t j = im->start; j < end; ++j)
-        if (ids[j] != QV_PAD)
-          return fail(e->error, sizeof e->error, "invalid image token");
-    }
-  }
+  if (q->vision && (q->reuse || !qv_valid(q->vision, ids, count, QV_DIM)))
+    return fail(e->error, sizeof e->error, "invalid image request");
   qd_decoder_vision(d, q->vision);
   // The deepest reusable state.
   uint32_t start = 0, source = QD_REUSE_NONE;

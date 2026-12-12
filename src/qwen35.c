@@ -18,6 +18,7 @@
 // logical layer v runs physical layer visits[v] with its own state; the loop
 // boundary runs in front of the core's first layer on every visit.
 #include "qwen35.h"
+#include "vision.h"
 
 #include "adapter.h"
 #include "logit_sampler.h"
@@ -117,7 +118,8 @@ typedef struct {
   q35_state state[Q35_MAX_VISITS];
   uint64_t conv_bytes, rec_bytes;
 
-  uint32_t io_ids, dummy, logits, pairs, token, allow;
+  uint32_t io_ids, dummy, logits, pairs, token, allow, image_positions;
+  const qv_prompt *vision;
   uint32_t pos;
 
   // Output head restriction (adapter.h): allowed ranges (none: all) and the
@@ -411,7 +413,8 @@ static int alloc_state(q35_engine *e) {
     }
   }
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN;
-  if (!(e->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+  if (!(e->image_positions = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+      !(e->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
       !(e->dummy = zero_buf(e, 256)) ||
       !(e->logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
       !(e->pairs = zero_buf(e, (size_t)blocks * 8u)) ||
@@ -558,8 +561,13 @@ static uint32_t mixer_attention(q35_engine *e, q35_graph *g, uint32_t hn,
                  2 * Q, 2 * D, Q, D);
   q35_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, e->norm_flags, rows * nkv, nkv,
                  KV, D, KV, D);
-  q35_op_rope(g, qn, nh, D, Q, c->rot_dims, start, c->rope_theta, rows);
-  q35_op_rope(g, kn, nkv, D, KV, c->rot_dims, start, c->rope_theta, rows);
+  if (e->vision) {
+    q35_op_mrope(g, qn, nh, D, Q, e->image_positions, c->rope_theta, rows);
+    q35_op_mrope(g, kn, nkv, D, KV, e->image_positions, c->rope_theta, rows);
+  } else {
+    q35_op_rope(g, qn, nh, D, Q, c->rot_dims, start, c->rope_theta, rows);
+    q35_op_rope(g, kn, nkv, D, KV, c->rot_dims, start, c->rope_theta, rows);
+  }
   q35_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
   q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
                    nkv, D, (float)pow((double)D, -0.5), 0);
@@ -592,6 +600,15 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
   uint32_t write = e->loop.present ? scratch_alloc(e, (uint64_t)rows * H * 2)
                                    : 0;
   scratch_save(e);
+  if (e->vision) {
+    uint32_t *positions = stage_data(e->image_positions);
+    uint16_t *embeddings = xa ? stage_data(xa) : NULL;
+    if (!positions || !embeddings)
+      return fail(e->error, sizeof e->error, "missing visual buffers");
+    for (uint32_t i = 0; i < rows; ++i)
+      positions[i] = qv_position(e->vision, start + i);
+    qv_overlay(e->vision, start, rows, stage_data(e->io_ids), embeddings, 1);
+  }
   q35_matrix_embed(&g, e->io_ids, e->embed, xa, H, rows);
   uint32_t x = xa;
   int normed = 0;
@@ -890,6 +907,7 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   memset(r, 0, sizeof *r);
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
+  e->vision = NULL;
   if (check_request(e, ids, count, tokens))
     return -1;
   e->failed = 1;
@@ -906,6 +924,7 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
   finish_result(e, r);
+  e->vision = NULL;
   e->failed = 0;
   return 0;
 }
@@ -929,6 +948,10 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   int sample = q->sampling && q->sampling->temperature > 0.f;
   if (sample && qs_begin(&e->sampler, e->c.vocab, q->sampling))
     return fail(e->error, sizeof e->error, "invalid sampling parameters or allocation failure");
+  if (q->vision && (e->loop.present || e->c.rot_dims != 64 ||
+                    !qv_valid(q->vision, q->ids, q->count, e->c.hidden)))
+    return fail(e->error, sizeof e->error, "invalid image request");
+  e->vision = q->vision;
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;
   e->failed = 1;
@@ -969,6 +992,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
   finish_result(e, r);
+  e->vision = NULL;
   e->failed = 0;
   return 0;
 }
@@ -1212,7 +1236,7 @@ static const char *q35_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_qwen35_adapter_ops = {
     .arch = QD_ARCH_QWEN35,
-    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING,
+    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_IMAGE,
     .name = "qwen3_5",
     .open = q35_open,
     .close = q35_close,

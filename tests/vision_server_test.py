@@ -42,10 +42,19 @@ def main(base, first, label1, second, label2):
     for url in ["file:///invalid", "https://example.invalid/", "data:image/png;base64,AA=="]:
         part = {"type": "image_url", "image_url": {"url": url}}
         assert post(base, {"messages": [{"role": "user", "content": [part]}]})[0] == 400
+    sample = message(first)
+    sample["content"] = sample["content"][:1] * 5
+    assert post(base, {"messages": [sample]})[0] == 400
     a = read(base, first, False)
     b = read(base, second, True)
     assert label1.casefold() in a and label2.casefold() in b and a != b
     assert read(base, first, False) == a
+    both = message(first)
+    both["content"].insert(1, message(second)["content"][0])
+    status, data = post(base, {"messages": [both], "max_tokens": 2,
+                               "temperature": 0, "enable_thinking": False})
+    assert status == 200, data[:240]
+    assert json.loads(data)["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
     status, data = post(base, {"messages": [{"role": "user", "content": "Reply only with HELLO."}],
                                "temperature": 0, "enable_thinking": False, "max_tokens": 20})
     assert status == 200 and "hello" in json.loads(data)["choices"][0]["message"]["content"].lower()

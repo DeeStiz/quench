@@ -1405,7 +1405,7 @@ static int nh_call(segments *s, qc_buf *b, const json_t *call) {
   return st;
 }
 
-static int nh_text(segments *s, const json_t *value, qc_buf *b) {
+static int content_parts(segments *s, const json_t *value, qc_buf *b, int images) {
   if (json_is_string(value))
     return qc_buf_put(b, json_string_value(value), json_string_length(value));
   if (!value || json_is_null(value))
@@ -1418,12 +1418,21 @@ static int nh_text(segments *s, const json_t *value, qc_buf *b) {
   json_array_foreach((json_t *)value, i, part) {
     const char *type = json_string_value(json_object_get(part, "type"));
     const json_t *text = json_object_get(part, "text");
+    if (images && type && (!strcmp(type, "image_url") || !strcmp(type, "image")) &&
+        json_object_get(part, type)) {
+      if (qc_buf_puts(b, "<|vision_start|><|image_pad|><|vision_end|>")) return -1;
+      continue;
+    }
     if (!type || strcmp(type, "text") || !json_is_string(text))
       return bad(s, "only text content parts are supported");
     if (qc_buf_put(b, json_string_value(text), json_string_length(text)))
       return -1;
   }
   return 0;
+}
+
+static int nh_text(segments *s, const json_t *value, qc_buf *b) {
+  return content_parts(s, value, b, 0);
 }
 
 static int nh_nonblank(const char *s, size_t len) {
@@ -1579,7 +1588,7 @@ static int encode_qwen35(segments *s, const json_t *messages,
   json_array_foreach((json_t *)messages, i, m) {
     const char *role = role_of(m);
     qc_buf raw = {0}, text = {0}, thought = {0};
-    int st = nh_text(s, json_object_get(m, "content"), &raw);
+    int st = content_parts(s, json_object_get(m, "content"), &raw, !strcmp(role, "user"));
     if (!st && raw.len && memchr(raw.data, 0, raw.len))
       st = bad(s, "embedded NUL in Qwen3.5 message");
     if (!st)

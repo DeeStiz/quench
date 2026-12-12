@@ -1,7 +1,9 @@
 // Keep image parsing local. Never resolve URLs or open user-supplied paths.
 #include "vision_input.h"
+#include <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#include <sys/sysctl.h>
 
 enum { MAX_IMAGE_BYTES = 16 << 20 };
 
@@ -85,14 +87,94 @@ static int decode(json_t *value, qv_image *im, uint8_t **pixels) {
   return ctx ? 0 : -1;
 }
 
+// Each active model owns one small LRU. Hash normalized pixels and grid,
+// never client-supplied filenames. Returned features are request-owned.
+typedef struct {
+  unsigned char key[CC_SHA256_DIGEST_LENGTH];
+  uint32_t width, height;
+  uint64_t tick;
+  uint16_t *data;
+} cached_image;
+
+struct qv_cache {
+  const qv_connector *owner;
+  uint64_t tick;
+  cached_image entries[QV_IMAGES];
+};
+
+qv_cache *qv_cache_open(const qv_connector *c) {
+  qv_cache *cache = c->ops ? calloc(1, sizeof *cache) : NULL;
+  if (cache)
+    cache->owner = c;
+  return cache;
+}
+
+static void clear_cache(qv_cache *cache) {
+  for (int i = 0; i < QV_IMAGES; i++) {
+    free(cache->entries[i].data);
+    cache->entries[i] = (cached_image){0};
+  }
+}
+
+void qv_cache_close(qv_cache *cache) {
+  if (cache)
+    clear_cache(cache);
+  free(cache);
+}
+
+static int encode(const qv_connector *c, qv_cache *cache, const char *dir,
+                  qd_checkpoint **ck, qv_prompt *v, qv_image *im,
+                  const uint8_t *pixels, char *error, size_t size) {
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  size_t bytes = (size_t)im->height * im->width * c->out * sizeof(uint16_t);
+  cached_image *old = NULL;
+  if (cache && cache->owner == c) {
+    CC_SHA256(pixels, im->width * im->height * 32 * 32 * 4, digest);
+    for (int i = 0; i < QV_IMAGES; i++) {
+      cached_image *e = cache->entries + i;
+      if (e->data && e->width == im->width && e->height == im->height &&
+          !memcmp(e->key, digest, sizeof digest)) {
+        im->features = malloc(bytes);
+        if (!im->features) {
+          snprintf(error, size, "cannot copy visual features");
+          return -1;
+        }
+        memcpy(im->features, e->data, bytes);
+        e->tick = ++cache->tick;
+        ++v->cache_hits;
+        return 0;
+      }
+      if (!old || e->tick < old->tick)
+        old = e;
+    }
+  }
+  if (!*ck)
+    *ck = qd_checkpoint_open(dir, error, size);
+  if (!*ck || c->ops->encode(c, *ck, im, pixels, c->metal, error, size))
+    return -1;
+  if (old) {
+    free(old->data);
+    *old = (cached_image){.width = im->width,
+                          .height = im->height,
+                          .tick = ++cache->tick,
+                          .data = malloc(bytes)};
+    if (old->data) {
+      memcpy(old->data, im->features, bytes);
+      memcpy(old->key, digest, sizeof digest);
+    }
+  }
+  return 0;
+}
+
 void qv_free(qv_prompt *v) {
   for (uint32_t i = 0; i < v->count; ++i)
     free(v->images[i].features);
   *v = (qv_prompt){0};
 }
 
-int qv_prepare(const char *dir, json_t *messages, qt_ids *ids,
-               uint32_t capacity, qv_prompt *v, char *error, size_t size) {
+int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
+               json_t *messages, qt_ids *ids, uint32_t capacity, qv_prompt *v,
+               char *error, size_t size) {
   uint8_t *pixels[QV_IMAGES] = {0};
   qd_checkpoint *ck = NULL;
   qt_ids expanded = {0};
@@ -105,6 +187,10 @@ int qv_prepare(const char *dir, json_t *messages, qt_ids *ids,
       const char *type = json_string_value(json_object_get(part, "type"));
       if (!type || (strcmp(type, "image_url") && strcmp(type, "image")))
         continue;
+      if (!c->ops) {
+        snprintf(error, size, "active checkpoint does not support image input");
+        goto done;
+      }
       if (v->count == QV_IMAGES) {
         snprintf(error, size, "at most %d images per request", QV_IMAGES);
         goto done;
@@ -123,6 +209,16 @@ int qv_prepare(const char *dir, json_t *messages, qt_ids *ids,
   }
   if (!v->count)
     return 0;
+  v->dim = c->out;
+  int pressure = 0;
+  size_t len = sizeof pressure;
+  if (cache &&
+      !sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &len,
+                    NULL, 0) &&
+      pressure > 1) {
+    clear_cache(cache);
+    cache = NULL;
+  }
   uint32_t k = 0;
   for (i = 0; i < ids->count; ++i) {
     uint32_t repeat = 1;
@@ -145,14 +241,11 @@ int qv_prepare(const char *dir, json_t *messages, qt_ids *ids,
   }
   if (k != v->count) {
   mismatch:
-    snprintf(error, size, "image parts do not match Qwen4 image tokens");
+    snprintf(error, size, "image parts do not match image tokens");
     goto done;
   }
-  ck = qd_checkpoint_open(dir, error, size);
-  if (!ck)
-    goto done;
   for (k = 0; k < v->count; ++k)
-    if (qv_encode(ck, &v->images[k], pixels[k], error, size))
+    if (encode(c, cache, dir, &ck, v, &v->images[k], pixels[k], error, size))
       goto done;
   qt_ids_free(ids);
   *ids = expanded;

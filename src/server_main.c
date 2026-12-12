@@ -43,6 +43,7 @@ enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4, MAX_MODELS = 8 }
 
 typedef struct {
   qd_arch arch;
+  qv_connector vision;
   char dir[PATH_MAX];
   char name[256];
   const char *dflash;
@@ -531,6 +532,7 @@ typedef struct {
   qd_engine *engine;
   qt_tokenizer *tokenizer, *cached[MAX_MODELS];
   int report_setup;
+  qv_cache *images;
 } server;
 
 static int reopen(server *s) {
@@ -538,6 +540,8 @@ static int reopen(server *s) {
   const model_slot *m = &s->cfg->models[s->active];
   int switching = s->engine != NULL;
   double start = now();
+  qv_cache_close(s->images);
+  s->images = qv_cache_open(&m->vision);
   qd_engine_close(s->engine);
   double closed = now();
   s->engine = NULL;
@@ -703,14 +707,16 @@ static void chat(server *s, connection *c, request *r) {
   }
   uint32_t capacity = qd_engine_capacity(s->engine);
   qv_prompt vision = {0};
-  if (format == QT_FORMAT_QWEN4 &&
-      qv_prepare(s->cfg->models[s->active].dir, messages, &ids, capacity,
+  const model_slot *active = &s->cfg->models[s->active];
+  if (qv_prepare(&active->vision, s->images, active->dir, messages, &ids, capacity,
                  &vision, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&ids);
     json_decref(body);
     return;
   }
+  if (vision.count)
+    say("images %u (cached features %u)", vision.count, vision.cache_hits);
   uint32_t count = (uint32_t)ids.count;
   if (count >= capacity) {
     qv_free(&vision);
@@ -931,6 +937,7 @@ static json_t *model_json(const server *s, uint32_t i) {
   const config *cfg = s->cfg;
   const model_slot *m = &cfg->models[i];
   uint32_t flags = qd_capabilities(m->arch);
+  if (!m->vision.ops) flags &= ~QD_CAP_IMAGE;
   static const struct { uint32_t flag; const char *key; } features[] = {
       {QD_CAP_CHAT, "chat"}, {QD_CAP_SAMPLING, "sampling"}, {QD_CAP_REUSE, "prefix_reuse"},
       {QD_CAP_PARK, "parking"}, {QD_CAP_NVFP4, "nvfp4"}, {QD_CAP_COPIES, "copies"},
@@ -1193,6 +1200,9 @@ int main(int argc, char **argv) {
         return usage_exit("Qwen3.5 requires --kv-cache bf16");
       cfg.models[i].kv_cache_q4 = 0;
     }
+    cfg.models[i].vision = qv_probe(cfg.models[i].arch, cfg.models[i].dir);
+    const char *backend = getenv("QUENCH_VISION_BACKEND");
+    cfg.models[i].vision.metal = !backend || strcmp(backend, "cpu");
     for (uint32_t j = 0; j < i; ++j)
       if (!strcmp(cfg.models[i].name, cfg.models[j].name))
         return usage_exit("duplicate model name");
@@ -1252,6 +1262,7 @@ int main(int argc, char **argv) {
     close(fd);
     last = now();
   }
+  qv_cache_close(s.images);
   qd_engine_close(s.engine);
   if (cfg.cache_tokenizers) {
     for (uint32_t i = 0; i < cfg.model_count; ++i)
