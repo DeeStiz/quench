@@ -8,6 +8,7 @@
 // parameters that differ, and replay it.
 #include "decode_graph.h"
 #include "dflash.h"
+#include "vision.h"
 
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -105,6 +106,7 @@ struct qd_decoder {
   const char *shard_base[MAX_SHARDS][3];
   uint64_t shard_limit[MAX_SHARDS][3];
   int ple_ready, ple_mapped;
+  const qv_prompt *vision;
   // This step's row reads, for up to the model's largest chunk.
   uint32_t max_rows;
   int32_t *piece_fds;
@@ -282,6 +284,33 @@ int qd_decoder_start(qd_decoder *d, uint32_t position, uint32_t bank,
   d->pending_delta = 0;
   d->history[0] = older;
   d->history[1] = last;
+  return 0;
+}
+
+void qd_decoder_vision(qd_decoder *d, const qv_prompt *v) {
+  d->vision = v;
+}
+
+// Stage merged patches directly in all four hyper-connection streams.
+// Only the GPU embedding lookup sees the sentinel. PLE and token history
+// retain real pad IDs. The preceding chunk is complete at this point.
+static int visual_rows(qd_decoder *d, uint32_t *ids, uint32_t rows) {
+  uint32_t handle;
+  if (qd_binding(d->model, "io.embedded", &handle))
+    return -1;
+  uint16_t *out = stage_data(handle);
+  if (!out) return -1;
+  for (uint32_t i = 0; i < d->vision->count; ++i) {
+    const qv_image *im = &d->vision->images[i];
+    uint32_t end = im->start + im->width * im->height;
+    uint32_t from = im->start > d->position ? im->start : d->position;
+    for (uint32_t p = from; p < end && p < d->position + rows; ++p) {
+      uint32_t r = p - d->position;
+      ids[r] = UINT32_MAX;
+      for (uint32_t s = 0; s < 4; ++s)
+        memcpy(out + (4*r+s)*QV_DIM, im->features + (p-im->start)*QV_DIM, 2*QV_DIM);
+    }
+  }
   return 0;
 }
 
@@ -643,7 +672,7 @@ static int trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   }
   for (uint32_t r = 0; r < rows; ++r) {
     ids[r] = tokens[r];
-    positions[r] = (int32_t)(d->position + r);
+    positions[r] = (int32_t)qv_position(d->vision, d->position + r);
   }
   double t1 = now();
   d->phases[0] += t1 - t0;
@@ -908,7 +937,12 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     for (uint32_t r = 0; r < rows; ++r) {
       in[r] = tokens[r];
-      positions[r] = (int32_t)(d->position + r);
+      positions[r] = (int32_t)qv_position(d->vision, d->position + r);
+    }
+    if (d->vision && visual_rows(d, in, rows)) {
+      ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
+      return fail(d, "unmapped image embedding buffer");
     }
     double t1 = now();
     d->phases[0] += t1 - t0;
@@ -1360,7 +1394,7 @@ static int verify_commit(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
   }
   for (uint32_t r = 0; r < rows; ++r) {
     ids[r] = tokens[r];
-    positions[r] = (int32_t)(d->position + r);
+    positions[r] = (int32_t)qv_position(d->vision, d->position + r);
   }
   d->phases[0] += now() - t0;
   if (ple_finish(d) || stage_commit_slot(1)) {
@@ -1410,7 +1444,7 @@ static int step_commit(qd_decoder *d, uint32_t slot, uint32_t token) {
   if (ple_plan(d, &token, 1) || ple_start(d))
     return -1;
   ids[0] = token;
-  positions[0] = (int32_t)d->position;
+  positions[0] = (int32_t)qv_position(d->vision, d->position);
   d->phases[0] += now() - t0;
   if (ple_finish(d) || stage_commit_slot(slot))
     return d->error[0] ? -1 : fail(d, "cannot commit the decode step");

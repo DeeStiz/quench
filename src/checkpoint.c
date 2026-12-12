@@ -201,7 +201,7 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   if (!copy)
     return bad(x, "out of memory indexing tensors");
   c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes,
-                                       rows, (uint8_t)component};
+                                       rows, (uint8_t)component, 0};
   return 0;
 }
 
@@ -267,6 +267,9 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
     }
     status = add_tensor(x, c, key, shard, 8 + header_size + s.begin,
                         s.end - s.begin, s.rows, part);
+    if (!status)
+      c->tensors[c->count - 1].bf16 =
+          !strcmp(json_string_value(json_object_get(value, "dtype")), "BF16");
   }
   if (!status) {
     qsort(spans, count, sizeof *spans, order_spans);

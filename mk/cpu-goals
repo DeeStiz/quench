@@ -20,3 +20,4 @@ ace-condition-test
 ace-music-test
 logit-sampler-test
 qwen35-chat-test
+vision-input-test

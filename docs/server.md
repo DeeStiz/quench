@@ -87,7 +87,7 @@ Only the primary loads at startup. On a switch the server opens the new tokenize
 
 ### Messages and replies
 
-Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text and image/video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text, inline images and video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
 Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
@@ -115,6 +115,37 @@ so a retry can change sampling settings or the seed. Other conversations
 can park in RAM with their used KV rows, recurrent state and snapshot.
 Nemotron evicts the oldest entry at the configured count (up to 16) or byte
 limit. Earlier forks without a matching prompt snapshot recompute from zero.
+
+## Qwen4 image input
+
+Use the oQ4 checkpoint with a BF16 `vision_tower` and a client that sends
+image bytes. The Qwen4 adapter advertises `image_input` in
+`quench.capabilities`. A text-only export lacks the required tensors.
+
+```json
+{"messages":[{"role":"user","content":[
+  {"type":"text","text":"What does the alert say?"},
+  {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BASE64_BYTES"}}
+]}]}
+```
+
+Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
+PNG are accepted. File paths and remote URLs are rejected. Send at most four
+images, each up to 16 MiB decoded file size, 40 megapixels, 16,384 pixels per
+side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
+The server resizes to a 32-pixel grid with up to 512 merged patches per image.
+Crop small text when necessary. Prompt usage includes those patches.
+
+The server runs the 27-layer vision tower with Accelerate and supplies the
+merged embeddings to the Metal decoder. Image requests recompute the prompt
+and report zero cached tokens because the placeholder IDs alone cannot identify
+the pixels. Plain text requests still use the ordinary cache. The fixed-token
+CLI accepts IDs only. Audio and video placeholders do not carry media features.
+
+For OpenCode, add `"image"` to the Qwen4 provider model's
+`capabilities.input` alongside `"text"`, remove any text-only hook replacing
+image parts and reload OpenCode. Confirm the client sends an inline data URL.
+Prior text-only summaries cannot reconstruct an attachment.
 
 ## Qwen4 behaviour and limits
 
@@ -166,6 +197,13 @@ For opencode, add the following entry to the provider map.
 ```
 
 ## Tests
+
+`make vision-input-test` runs CPU checks on the Mac. Add `MODEL=...` and
+`IMAGE_REQUEST=...` to exercise the tower with a JSON array of messages
+containing one inline image. Against a running Qwen4 server, use
+`python3.15 tests/vision_server_test.py http://127.0.0.1:8090/v1 a.jpg "phrase in a" b.png "phrase in b"`
+with two distinct screenshots. It checks malformed inputs, transcription,
+streaming, a greedy repeat and text recovery. Keep the images local.
 
 Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratch and live server tests exercise the GPU. Follow the [working guide](../AGENTS.md) before running them. The Qwen4 stream tests do not substitute for the [DFlash2 replay checks](dflash-performance.md#how-to-reproduce).
 

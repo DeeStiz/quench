@@ -14,7 +14,7 @@ typedef struct {
   uint64_t offset; // absolute file offset of the payload
   uint64_t bytes;
   uint64_t rows; // leading dimension; 1 for a scalar
-  uint8_t component;
+  uint8_t component, bf16;
 } qd_tensor;
 
 typedef struct qd_checkpoint qd_checkpoint;

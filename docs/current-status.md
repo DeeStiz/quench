@@ -6,7 +6,7 @@ As of December 11, 2026, including [latency experiments](adapter-qualification.m
 
 | Path | Implementation and evidence |
 | --- | --- |
-| Qwen4 oQ4 | Fixed-token generation and chat on the 48 GiB M5 Max. The [December 11 DFlash2 report](dflash-performance.md) covers the bounded draft ring, verification width, retry handling and tool timing. |
+| Qwen4 oQ4 | Fixed-token generation and chat with [inline image support](server.md#qwen4-image-input) on the 48 GiB M5 Max. The [December 11 DFlash2 report](dflash-performance.md) covers the bounded draft ring, verification width, retry handling and tool timing. |
 | Inkling-2-Loop | Fixed IDs and chat, copy-only or DSpark drafting, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
 | Nemotron-H | Greedy generation, seeded chat sampling, prompt snapshots and bounded conversation parking. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
 | Qwen3.5 | [Text chat](server.md#qwen35-text-chat) accepts plain checkpoints. The 0.8B and 4B packed Q4 models each matched the BF16 control on 32 IDs and all logits. On a 28-ID coding prompt, [median decode rates](adapter-qualification.md#qwen35-packed-decode) rose from 78 to 414 IDs/s for 0.8B and 12 to 123 IDs/s for 4B. |

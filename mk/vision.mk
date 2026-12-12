@@ -1,0 +1,13 @@
+VISION := $(OBJ)/src/vision.o $(OBJ)/src/vision_input.o
+build/quench-server: $(VISION)
+build/quench-server: LDFLAGS += -framework Accelerate -framework CoreGraphics -framework ImageIO
+
+$(OBJ)/src/vision_input.o: src/vision_input.m Makefile | $(OBJ)/src
+	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+build/vision_input_test: $(OBJ)/tests/vision_input_test.o $(VISION) $(CHECKPOINT) $(OBJ)/src/tokenizer.o
+	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -framework Accelerate -framework CoreGraphics -framework ImageIO -o $@
+
+.PHONY: vision-input-test
+vision-input-test: build/vision_input_test
+	build/vision_input_test $(if $(IMAGE_REQUEST),"$(MODEL)" "$(IMAGE_REQUEST)")

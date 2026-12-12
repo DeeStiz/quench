@@ -44,7 +44,7 @@ typedef struct {
 enum {
   QD_CAP_CHAT = 1u, QD_CAP_SAMPLING = 2u, QD_CAP_REUSE = 4u, QD_CAP_PARK = 8u,
   QD_CAP_NVFP4 = 16u, QD_CAP_COPIES = 32u, QD_CAP_MTP = 64u, QD_CAP_DFLASH = 128u,
-  QD_CAP_DSPARK = 256u
+  QD_CAP_DSPARK = 256u, QD_CAP_IMAGE = 512u
 };
 uint32_t qd_capabilities(qd_arch arch);
 

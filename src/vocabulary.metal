@@ -11,6 +11,7 @@ kernel void vocab_embed_q8(device const uint *ids, device const uchar *weight,
                            uint i [[thread_position_in_grid]]) {
   if (i >= p[0] * 2048) return;
   uint row = i / 2048, col = i % 2048;
+  if (ids[row] == 0xffffffffu) return; // prefilled visual row
   uint index = ids[row] * 2048 + col;
   bfloat value = bfloat(fma(float(weight[index]), float(scale[index / 64]), float(bias[index / 64])));
   for (uint stream = 0; stream < p[1]; ++stream)

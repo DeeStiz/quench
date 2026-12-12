@@ -17,6 +17,7 @@
 // prompts and continues from the longest one the next prompt extends.
 #include "adapter.h"
 #include "chat.h"
+#include "vision_input.h"
 #include "engine.h"
 
 #include <arpa/inet.h>
@@ -701,8 +702,18 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   uint32_t capacity = qd_engine_capacity(s->engine);
+  qv_prompt vision = {0};
+  if (format == QT_FORMAT_QWEN4 &&
+      qv_prepare(s->cfg->models[s->active].dir, messages, &ids, capacity,
+                 &vision, error, sizeof error)) {
+    respond_error(c, 400, "invalid_request_error", NULL, error);
+    qt_ids_free(&ids);
+    json_decref(body);
+    return;
+  }
   uint32_t count = (uint32_t)ids.count;
   if (count >= capacity) {
+    qv_free(&vision);
     snprintf(error, sizeof error,
              "the prompt has %u tokens; this server holds %u tokens of context",
              count, capacity);
@@ -754,6 +765,7 @@ static void chat(server *s, connection *c, request *r) {
     sampling.seed = (uint64_t)json_integer_value(setting);
   if (sampling.temperature < 0 || sampling.top_p < 0 || sampling.top_p > 1 ||
       sampling.min_p < 0 || sampling.min_p > 1) {
+    qv_free(&vision);
     respond_error(c, 400, "invalid_request_error", NULL,
                   "temperature, top_p or min_p is out of range");
     qt_ids_free(&ids);
@@ -792,13 +804,15 @@ static void chat(server *s, connection *c, request *r) {
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
-                         .context = &x, .reuse = s->cfg->reuse && format != QT_FORMAT_QWEN35,
+                         .context = &x, .reuse = !vision.count && s->cfg->reuse && format != QT_FORMAT_QWEN35,
+                         .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
   qd_engine_result result;
   if (c->profile)
     profile_memory("start", c->send_s);
   double start = now();
   int status = qd_engine_stream(s->engine, &q, &result);
+  qv_free(&vision);
   double wall = now() - start;
   if (c->profile)
     profile_memory("end", c->send_s);
@@ -920,7 +934,8 @@ static json_t *model_json(const server *s, uint32_t i) {
   static const struct { uint32_t flag; const char *key; } features[] = {
       {QD_CAP_CHAT, "chat"}, {QD_CAP_SAMPLING, "sampling"}, {QD_CAP_REUSE, "prefix_reuse"},
       {QD_CAP_PARK, "parking"}, {QD_CAP_NVFP4, "nvfp4"}, {QD_CAP_COPIES, "copies"},
-      {QD_CAP_MTP, "mtp"}, {QD_CAP_DFLASH, "dflash2"}, {QD_CAP_DSPARK, "dspark"}};
+      {QD_CAP_MTP, "mtp"}, {QD_CAP_DFLASH, "dflash2"}, {QD_CAP_DSPARK, "dspark"},
+      {QD_CAP_IMAGE, "image_input"}};
   json_t *caps = json_array();
   for (size_t j = 0; j < sizeof features / sizeof *features; ++j)
     if (flags & features[j].flag)

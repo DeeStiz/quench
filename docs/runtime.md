@@ -8,7 +8,7 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 
 | Adapter | Fixed IDs | Chat | State and drafting |
 | --- | --- | --- | --- |
-| [Qwen4 oQ4](qwen4.md) | Greedy | Sampled or greedy | MTP or external DFlash2, copies, prefix reuse, parking and save points |
+| [Qwen4 oQ4](qwen4.md) | Greedy | Sampled or greedy, [inline images](server.md#qwen4-image-input) | MTP or external DFlash2, copies, prefix reuse, parking and save points |
 | Inkling-2-Loop | Greedy | Sampled or greedy | Copies, optional DSpark sidecar, prefix reuse and parking |
 | Nemotron-H MLX 4-bit | Greedy | Sampled or greedy | Live prefixes, prompt snapshots and bounded parking, no drafts |
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | Text, no loop or tools | BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |

@@ -201,6 +201,8 @@ double qd_submit(const qd_op *ops, uint32_t count);
 // token and position, reads the token's PLE rows, submits the decode graph
 // and returns the argmax. Graph variants are encoded once and patched.
 typedef struct qd_decoder qd_decoder;
+struct qv_prompt;
+void qd_decoder_vision(qd_decoder *d, const struct qv_prompt *vision);
 qd_decoder *qd_decoder_new(qd_model *m);
 void qd_decoder_free(qd_decoder *d);
 const char *qd_decoder_error(const qd_decoder *d);
