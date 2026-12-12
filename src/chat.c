@@ -1676,7 +1676,7 @@ struct qc_parser {
   uint32_t msg_model, text_open, tool_err_open, tool_text_open, end_msg;
   qc_buf held; // undelivered bytes of the current channel
   qc_buf call; // the current tool call's text
-  uint32_t calls;
+  uint32_t calls, reasoning_tokens;
 };
 
 static uint32_t special_id(const qt_tokenizer *t, const char *name) {
@@ -1729,6 +1729,8 @@ void qc_parser_free(qc_parser *p) {
 }
 
 int qc_parser_in_call(const qc_parser *p) { return p->state == CALL; }
+
+uint32_t qc_parser_reasoning_tokens(const qc_parser *p) { return p->reasoning_tokens; }
 
 int qc_parser_in_reasoning(const qc_parser *p) { return p->state == REASONING; }
 
@@ -2245,6 +2247,8 @@ static int push_inkling(qc_parser *p, uint32_t id) {
     return -1;
   if (p->state == CALL)
     return qc_buf_put(&p->call, bytes, len);
+  if (p->state == REASONING)
+    ++p->reasoning_tokens;
   if (qc_buf_put(&p->held, bytes, len))
     return -1;
   flush(p, 0);
@@ -2282,6 +2286,8 @@ int qc_parser_push(qc_parser *p, uint32_t id) {
     return qc_buf_put(&p->call, bytes, len);
   if (p->state == AFTER_CALL)
     return 0;
+  if (p->state == REASONING)
+    ++p->reasoning_tokens;
   if (qc_buf_put(&p->held, bytes, len))
     return -1;
   flush(p, 0);

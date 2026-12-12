@@ -46,7 +46,8 @@ typedef struct {
   qv_connector vision;
   char dir[PATH_MAX];
   char name[256];
-  const char *dflash;
+  char dflash[PATH_MAX];
+  uint32_t dflash_max_rows;
   int kv_cache_q4;
 } model_slot;
 
@@ -519,11 +520,13 @@ static const char *effort_name(const qt_tokenizer *t, const char *requested) {
   return requested; // qc_effort rejects it
 }
 
-static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached) {
-  return json_pack("{s:i,s:i,s:i,s:{s:i}}", "prompt_tokens", (int)prompt,
+static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
+                     const qc_parser *parser) {
+  return json_pack("{s:i,s:i,s:i,s:{s:i},s:{s:i}}", "prompt_tokens", (int)prompt,
                    "completion_tokens", (int)completion, "total_tokens",
                    (int)(prompt + completion), "prompt_tokens_details",
-                   "cached_tokens", (int)cached);
+                   "cached_tokens", (int)cached, "completion_tokens_details",
+                   "reasoning_tokens", (int)qc_parser_reasoning_tokens(parser));
 }
 
 typedef struct {
@@ -547,7 +550,7 @@ static int reopen(server *s) {
   s->engine = NULL;
   int format = qt_format(s->tokenizer);
   int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
-  int mtp = format == QT_FORMAT_QWEN4 && !m->dflash;
+  int mtp = format == QT_FORMAT_QWEN4 && !m->dflash[0];
   qd_engine_options o = {.capacity = s->cfg->capacity,
                          .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
                          .depth = mtp ? 2 : 0,
@@ -558,7 +561,8 @@ static int reopen(server *s) {
                          .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
-                         .dflash_dir = m->dflash};
+                         .dflash_max_rows = m->dflash_max_rows,
+                         .dflash_dir = m->dflash[0] ? m->dflash : NULL};
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   s->report_setup = s->engine != NULL;
   if (switching)
@@ -848,7 +852,7 @@ static void chat(server *s, connection *c, request *r) {
       sse(&x, json_pack("{s:s,s:s,s:I,s:s,s:[],s:o}", "id", x.id, "object",
                         "chat.completion.chunk", "created", (json_int_t)x.created,
                         "model", x.model, "choices", "usage",
-                        usage(count, completion, result.reused)));
+                        usage(count, completion, result.reused, x.parser)));
     send_all(c, "data: [DONE]\n\n", 14);
   } else {
     json_t *message = json_pack("{s:s}", "role", "assistant");
@@ -865,7 +869,7 @@ static void chat(server *s, connection *c, request *r) {
                            "object", "chat.completion", "created",
                            (json_int_t)x.created, "model", x.model, "choices",
                            "index", 0, "message", message, "finish_reason", finish,
-                           "usage", usage(count, completion, result.reused)));
+                           "usage", usage(count, completion, result.reused, x.parser)));
   }
   if (!status) {
     if (s->report_setup) {
@@ -951,6 +955,9 @@ static json_t *model_json(const server *s, uint32_t i) {
   json_t *meta = json_pack("{s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
                            "capabilities", caps, "active", active, "kv_cache",
                            m->kv_cache_q4 ? "nvfp4" : "bf16");
+  if (m->dflash[0])
+    json_object_set_new(meta, "dflash_max_rows",
+                        json_integer(m->dflash_max_rows ? m->dflash_max_rows : 8));
   if (active)
     json_object_set_new(meta, "draft_mode", json_string(qd_engine_draft_mode(s->engine)));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
@@ -1061,7 +1068,8 @@ static int usage_exit(const char *message) {
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
-          "[--kv-cache bf16|nvfp4] [--dflash DIR] [--omlx-tool-descriptions] "
+          "[--kv-cache bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
+          "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
           message);
@@ -1075,10 +1083,22 @@ static void default_model_name(const char *dir, char *out, size_t size) {
     snprintf(out, size, "quench");
 }
 
+// Match a registration exactly, without the request-time provider prefix.
+static model_slot *named_slot(config *cfg, const char *name, size_t len) {
+  for (uint32_t i = 0; i < cfg->model_count; ++i) {
+    model_slot *m = &cfg->models[i];
+    if (len && strlen(m->name) == len && !memcmp(m->name, name, len))
+      return m;
+  }
+  return NULL;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2)
     return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
-  char dflash_dir[PATH_MAX];
+  const char *alt_drafts[MAX_MODELS - 1];
+  const char *row_limits[MAX_MODELS];
+  uint32_t draft_count = 0, limit_count = 0;
   config cfg = {.model_count = 1,
                 .capacity = 65536, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
@@ -1172,8 +1192,16 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
     else if (!strcmp(a, "--dflash"))
-      cfg.models[0].dflash = qd_model_dir(value, dflash_dir, sizeof dflash_dir);
-    else if (!strcmp(a, "--kv-cache")) {
+      qd_model_dir(value, cfg.models[0].dflash, sizeof cfg.models[0].dflash);
+    else if (!strcmp(a, "--dflash-max-rows")) {
+      if (limit_count >= MAX_MODELS)
+        return usage_exit("too many --dflash-max-rows entries");
+      row_limits[limit_count++] = value;
+    } else if (!strcmp(a, "--alt-dflash")) {
+      if (draft_count >= MAX_MODELS - 1)
+        return usage_exit("too many --alt-dflash entries");
+      alt_drafts[draft_count++] = value;
+    } else if (!strcmp(a, "--kv-cache")) {
       if (!strcmp(value, "nvfp4"))
         kv_cache_q4 = 1;
       else if (!strcmp(value, "bf16"))
@@ -1185,12 +1213,34 @@ int main(int argc, char **argv) {
   }
   for (uint32_t i = 0; i < cfg.model_count; ++i)
     cfg.models[i].kv_cache_q4 = kv_cache_q4;
+  // Resolve after parsing so option order cannot change the target model.
+  for (uint32_t i = 0; i < draft_count; ++i) {
+    const char *arg = alt_drafts[i], *eq = strchr(arg, '=');
+    if (!eq || eq == arg || !eq[1])
+      return usage_exit("--alt-dflash requires NAME=DIR");
+    model_slot *m = named_slot(&cfg, arg, (size_t)(eq - arg));
+    if (!m || m == cfg.models || m->dflash[0])
+      return usage_exit("--alt-dflash requires a unique alternate model");
+    qd_model_dir(eq + 1, m->dflash, sizeof m->dflash);
+  }
+  for (uint32_t i = 0; i < limit_count; ++i) {
+    const char *arg = row_limits[i], *eq = strchr(arg, '=');
+    const char *n = eq ? eq + 1 : arg;
+    if (n[0] < '3' || n[0] > '8' || n[1])
+      return usage_exit("invalid --dflash-max-rows (3 to 8)");
+    model_slot *m = eq ? named_slot(&cfg, arg, (size_t)(eq - arg)) : cfg.models;
+    if (!m || !m->dflash[0] || m->dflash_max_rows)
+      return usage_exit("--dflash-max-rows requires a unique DFlash2 model");
+    m->dflash_max_rows = (uint32_t)(n[0] - '0');
+  }
   signal(SIGPIPE, SIG_IGN);
   char error[512];
   // Config detection reads no weight payloads. A missing alternate is
   // still allowed to fail lazily, without taking down the primary.
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
     cfg.models[i].arch = qd_detect_arch(cfg.models[i].dir, error, sizeof error);
+    if (i && cfg.models[i].dflash[0] && cfg.models[i].arch != QD_ARCH_QWEN4)
+      return usage_exit("--alt-dflash requires a Qwen4 alternate");
     if (cfg.models[i].arch == QD_ARCH_QWEN35) {
       char loop[4096];
       snprintf(loop, sizeof loop, "%s/loop/config.json", cfg.models[i].dir);

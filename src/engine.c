@@ -514,7 +514,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
                      t->shards, t->fds, t->starts, t->strides, t->rows))
     return decoder_error(e, "PLE tables");
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)t->vocab;
-  if (e->dflash && qd_decoder_dflash(e->decoder, e->dflash))
+  if (e->dflash && qd_decoder_dflash(e->decoder, e->dflash, o->dflash_max_rows))
     return decoder_error(e, "DFlash2");
   if (o->depth && qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
     return decoder_error(e, "MTP");

@@ -780,7 +780,9 @@ int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   return 0;
 }
 
-int qd_decoder_dflash(qd_decoder *d, const qd_dflash *df) {
+int qd_decoder_dflash(qd_decoder *d, const qd_dflash *df, uint32_t max_rows) {
+  if (max_rows && (max_rows < 3 || max_rows > QD_DFLASH_BLOCK))
+    return fail(d, "DFlash2 verification needs 3-8 rows");
   if (!df)
     return fail(d, "missing DFlash2 model");
   qd_model *m = d->model;
@@ -804,7 +806,9 @@ int qd_decoder_dflash(qd_decoder *d, const qd_dflash *df) {
   d->dflash = df;
   d->mtp = 0;
   d->batch = 1;
-  d->depth = QD_DFLASH_SLOTS;
+  // The diffusion pass still predicts all seven slots. Only the target
+  // verification is bounded. Copy proposals retain their independent limit.
+  d->depth = max_rows ? max_rows - 1 : QD_DFLASH_SLOTS;
   d->vocab_limit = VOCAB;
   return 0;
 }

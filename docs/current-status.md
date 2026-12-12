@@ -18,6 +18,8 @@ As of December 11, 2026, including [latency experiments](adapter-qualification.m
 
 These details apply to `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`. For other models see the [adapter matrix](runtime.md#running-a-model).
 
+[Swift Qwen4 comparison](swift-qwen4.md) covers alternate model selection, reasoning tokens, full-task timing and greedy output differences across verification widths.
+
 ### Shared engine
 
 - **Loading.** C parses the checkpoint index and shard headers, maps the weights, binds them to the graphs, prewarms the graphs and makes the weights resident. The same parser serves the `build/quench` inspector.

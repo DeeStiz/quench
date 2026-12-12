@@ -24,6 +24,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
 | `--capacity N` | 65,536 | Context positions, prompt plus output, up to 131,200 |
 | `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
+| `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 alternate, by its exact model ID. Order is independent of `--alt-model`. |
+| `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request from zeroed state |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
@@ -66,6 +68,8 @@ For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always u
 
 For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
 
+To try [Swift Qwen4](swift-qwen4.md) as an alternate, add `--alt-model swift=Swift-Qwen4-35B-A3B-oQ4e-mtp`. It uses MTP by default. Add `--alt-dflash swift=Qwen4-35B-A3B-Dflash2` to try the external drafter instead. With that flag, `--dflash-max-rows swift=4` limits Swift alone. The model catalog reports `quench.dflash_max_rows` for configured DFlash2 entries. The service loads one checkpoint at a time.
+
 An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
 
 A model picker can start the switch while the user writes. For the example above, send the following when the user selects Inkling.
@@ -89,7 +93,7 @@ Only the primary loads at startup. On a switch the server opens the new tokenize
 
 Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text, inline images and video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
-Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
+Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `usage.completion_tokens_details.reasoning_tokens` counts generated payload IDs inside reasoning, including truncated reasoning. Channel markers, end tokens, answers and tool calls are excluded. These IDs already count toward `completion_tokens`. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
 

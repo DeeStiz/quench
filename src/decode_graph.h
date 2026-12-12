@@ -250,7 +250,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
 int qd_decoder_mtp(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
                    uint32_t head_offset, int batch);
 struct qd_dflash;
-int qd_decoder_dflash(qd_decoder *d, const struct qd_dflash *df);
+int qd_decoder_dflash(qd_decoder *d, const struct qd_dflash *df, uint32_t max_rows);
 uint32_t qd_decoder_head_offset(const qd_decoder *d);
 // With batched verification, each block's verification is encoded while its
 // drafts run (on by default). Off encodes it after the drafts are read, as
