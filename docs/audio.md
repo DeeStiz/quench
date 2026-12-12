@@ -51,7 +51,7 @@ Quench now limits each chunk to the latent frames that can affect the requested 
 
 Quench defaults to the F32 path. With `--fast-decoder`, the M5 tensor kernel uses half-precision activation and weight operands for convolutions with input channels divisible by 16 and output channels divisible by 64. Accumulation, bias, residuals, tensor storage, the narrow spectral head and inverse STFT stay F32. Upstream defaults to FP16 and follows a different rounding schedule.
 
-Use the default for reference comparisons. [The measured difference](adapter-qualification.md#mixed-precision-audio) is for a single piano latent. The option affects neither the LM nor the DiT. In C, call `ace_decoder_fast(decoder, 1)` after opening the decoder and before decoding.
+Use the default for reference comparisons. See [decoder timings](adapter-qualification.md#mixed-precision-audio) and [sample differences on three real latents](adapter-qualification.md#full-music-pipeline). The option affects neither the LM nor the DiT. In C, call `ace_decoder_fast(decoder, 1)` after opening the decoder and before decoding.
 
 **Lifecycle.** The host calls `stage_open` once, then `ace_decoder_open`. The decoder copies its
 weights into stage buffers (0.69 GiB real) and allocates scratch for one chunk (about 3 GiB at

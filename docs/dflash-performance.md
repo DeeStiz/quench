@@ -72,3 +72,5 @@ All 18 processes matched the 256 output IDs and verification statistics of the f
 ## Intermediate chunks
 
 The [follow-up comparison](adapter-qualification.md#qwen4-intermediate-prefill-chunks) covers the final-layer cache writes, draft acceptance and complete output IDs on two prompt lengths. Only fast DFlash2 prefill chunks with more than eight rows and another chunk pending can omit the unused final query, attention output and feed-forward work.
+
+The [next prefill trials](adapter-qualification.md#qwen4-prefill-and-tool-latency) cover chunk size, affine projection reads, expert input packing and time to the first correct tool delta.

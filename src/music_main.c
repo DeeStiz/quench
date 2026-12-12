@@ -77,7 +77,7 @@ static void usage(void) {
           "                    [--lyrics TEXT | --lyrics-file F] -o OUT.wav [--seed N] [--greedy]\n"
           "                    [--plan FILE] [--codes FILE] [--plan-limit N] [--max-duration S]\n"
           "                    [--music-limit N] [--language CODE] [--steps N] [--sampler NAME]\n"
-          "                    [--cfg S] [--redo N] [--noise FILE] [--pcm16 | --pcm24] [--fast-decoder]\n"
+          "                    [--cfg S] [--redo N] [--noise FILE] [--pcm16 | --pcm24] [--fast-dit] [--fast-decoder]\n"
           "                    [--plan-sampling T,K,P,PEN,WIN] [--music-sampling T,K,P,PEN,WIN]\n"
           "                    [--lm DIR] [--dit DIR] [--decoder DIR] [--dump DIR] [--dry-run]\n"
           "                    [--metallib PATH]\n");
@@ -338,7 +338,7 @@ int main(int argc, char **argv) {
   const char *n_seed = NULL, *n_plan_limit = NULL, *n_max = NULL, *n_music_limit = NULL;
   const char *n_steps = NULL, *n_cfg = NULL, *n_redo = NULL;
   int greedy = 0, dry = 0;
-  int fast_decoder = 0;
+  int fast_decoder = 0, fast_dit = 0;
   qa_wav_format format = QA_WAV_FLOAT32;
   for (int i = 1; i < argc; ++i) {
     const char *a = argv[i];
@@ -374,6 +374,8 @@ int main(int argc, char **argv) {
       greedy = 1;
     else if (!strcmp(a, "--dry-run"))
       dry = 1;
+    else if (!strcmp(a, "--fast-dit"))
+      fast_dit = 1;
     else if (!strcmp(a, "--fast-decoder"))
       fast_decoder = 1;
     else if (!strcmp(a, "--pcm16"))
@@ -756,6 +758,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "%s: %s\n", dit_dir, error);
     goto done;
   }
+  ace_dit_fast(dit, fast_dit);
   if (qd_stage_session_borrow(session))
     goto done;
   dec_borrowed = 1;

@@ -484,8 +484,11 @@ kernel void q35_linear_range(device const B *x, device const B *w, device B *y,
 static inline void q35_unpack8(device const uint *w, device const B *scales,
                                device const B *biases, ulong at, uint bits,
                                uint group, thread B4 &lo, thread B4 &hi) {
-  float s = float(scales[at / group]), b = float(biases[at / group]);
-  uint word = w[at / (32 / bits)];
+  // All validated groups are powers of two. Avoid 64-bit integer division
+  // for each half of each output pair on the decode path.
+  ulong index = at >> ctz(group);
+  float s = float(scales[index]), b = float(biases[index]);
+  uint word = w[at >> (bits == 4 ? 3u : 2u)];
   uint4 shift = uint4(0, 1, 2, 3) * bits;
   uint upper = bits == 4 ? word >> 16 : w[at / 4 + 1];
   uint mask = (1u << bits) - 1;

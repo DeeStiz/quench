@@ -77,7 +77,7 @@ kernel void affine_q8_vec(device const FileWord *codes,
                           GLOBAL) {
   if (i >= p[0])
     return;
-  uint group = (i * 4) / p[1], v = codes[i];
+  uint group = (i * 4) >> ctz(p[1]), v = codes[i];
   float s = float(scale[group]), b = float(bias[group]);
   *(device bfloat4 *)(y + i * 4) = bfloat4(
       B(fma(float(v & 255), s, b)), B(fma(float((v >> 8) & 255), s, b)),
@@ -353,8 +353,12 @@ kernel void pack_tokens(device const B *x, device const uint *ids,
   uint tag = g.x, pos = base[ids[tag]] + ordinal[tag];
   if (!lane)
     inverse[tag] = pos;
-  for (uint j = lane; j < 2048; j += 32)
-    packed[pos * 2048 + j] = x[tag / 8 * 2048 + j];
+  // Both rows start in aligned activation buffers. Copy eight BF16 values
+  // per lane at a time, keeping the inverse index in units of rows.
+  using Eight = vec<B, 8>;
+  for (uint j = lane; j < 256; j += 32)
+    ((device Eight *)packed)[pos * 256 + j] =
+        ((device const Eight *)x)[tag / 8 * 256 + j];
 }
 kernel void swiglu(device const B *gate, device const B *up, device B *y, PARAM,
                    GLOBAL) {

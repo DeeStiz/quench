@@ -4,7 +4,9 @@ server. Use nem as primary, ink and qw as alternates and missing as a broken pat
 import json
 import subprocess
 import sys
-from urllib.request import urlopen
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from server_test import post, stream
 
@@ -22,7 +24,27 @@ def catalog(base, active):
     print(active, models[active], flush=True)
 
 
+def load(base, body, expected=200):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    request = Request(base + "/models/load", data=data,
+                      headers={"Content-Type": "application/json"})
+    start = time.monotonic()
+    try:
+        with urlopen(request, timeout=120) as r:
+            status, result = r.status, json.load(r)
+    except HTTPError as e:
+        status, result = e.code, json.load(e)
+    assert status == expected, (status, result)
+    return result, time.monotonic() - start
+
+
 def main(base):
+    catalog(base, "nem")
+    for invalid in (b'{', b'{"model":"nem","model":"ink"}', {}, {"model": None}, {"model": ""}, {"model": "nem", "extra": True},
+                    {"model": "nem\x00other"}):
+        load(base, invalid, 400)
+    load(base, {"model": "/unknown"}, 404)
+    load(base, {"model": "missing"}, 500)
     catalog(base, "nem")
     body = {"messages": [{"role": "user", "content": "What is 2+2?"}],
             "temperature": 0, "max_tokens": 8, "enable_thinking": False}
@@ -51,6 +73,25 @@ def main(base):
         assert first is not None and not calls and usage, (model, first, calls, usage)
         assert (reasoning, content, finish) == expected[model], (model, content, expected)
         print(f"{model} switch to first delta {first:.3f} s", flush=True)
+        catalog(base, model)
+
+    # Explicit selection changes when loading happens. Account for that time
+    # separately and compare the first request with the implicit switch.
+    for model in ("ink", "qw", "nem"):
+        selected, elapsed = load(base, {"model": "quench/" + model})
+        assert selected["changed"] and selected["model"]["id"] == model, selected
+        assert selected["model"]["quench"]["active"] and selected["load_s"] >= 0
+        reasoning, content, calls, finish, usage, first = stream(base, dict(body, model=model))
+        assert first is not None and not calls and usage, (model, first, calls, usage)
+        assert (reasoning, content, finish) == expected[model], (model, content, expected)
+        print(f"{model} explicit load {elapsed:.3f} s, first delta after load {first:.3f} s, "
+              f"combined {elapsed + first:.3f} s", flush=True)
+        same, _ = load(base, {"model": model})
+        assert not same["changed"], same
+        status, raw = post(base, dict(body, model=model))
+        assert status == 200, raw
+        detail = json.loads(raw)["usage"]
+        assert detail["prompt_tokens_details"]["cached_tokens"] == detail["prompt_tokens"], detail
         catalog(base, model)
 
 

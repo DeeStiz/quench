@@ -326,6 +326,22 @@ def gpu(args):
     snr = 10 * math.log10(np.sum(wav.astype(np.float64) ** 2) / max(np.sum(err ** 2), 1e-300))
     assert snr >= 50, snr
     print(f"--fast-decoder: {snr:.1f} dB vs FP32 on identical codes")
+    # Reuse the same codes and noise. The tiled DiT uses a different
+    # reduction order, but the published audio must still be finite.
+    tiled = work / "tiled"
+    shutil.rmtree(tiled, ignore_errors=True)
+    guarded([*base, "--plan", plan, "--codes", d / "codes.json", "--fast-dit",
+             "--fast-decoder", "--dump", tiled, "-o", tiled / "song.wav"])
+    rate, output = wavfile.read(str(tiled / "song.wav"))
+    assert rate == 48000 and output.shape == wav.shape and np.isfinite(output).all()
+    target = np.load(d / "song.npy").astype(np.float64)
+    candidate = np.load(tiled / "song.npy").astype(np.float64)
+    guarded([build / "quench-dit", "--model", model / "dit", "--metallib", metallib,
+             "--request", d / "dit.json", "--fast-dit", "-o", tiled / "dit_song.npy"])
+    assert np.array_equal(candidate, np.load(tiled / "dit_song.npy")), "tiled DiT replay differs"
+    similarity = np.sum(candidate * target) / (np.linalg.norm(candidate) * np.linalg.norm(target))
+    assert similarity > 0.99, similarity
+    print(f"--fast-dit: latent cosine {similarity:.6f}")
     # Sampling.
     outs = []
     for seed in (7, 7, 8):

@@ -74,6 +74,7 @@ typedef struct {
 } want;
 
 struct ace_dit {
+  int fast_projections;
   ace_dit_config c;
   ace_dit_limits lim;
   dit_tower prompt, lyric, dit;
@@ -814,14 +815,31 @@ static int submit(ace_dit *d) {
   return 0;
 }
 
+void ace_dit_fast(ace_dit *d, int enabled) {
+  d->fast_projections = enabled;
+}
+
+// Wide tiles use BF16 tensor products and a different summation order.
+// Keep the reference reduction for small projections and by default.
+static void dit_linear(ace_dit *d, uint32_t x, uint32_t w, uint32_t y,
+                       uint32_t k, uint32_t n, uint32_t rows) {
+  if (d->fast_projections && rows >= 32 && n % 64 == 0 && k % 64 == 0) {
+    uint32_t buffers[] = {x, w, y}, params[] = {k, n, rows};
+    q35_emit(&d->g, "projection_wide", buffers, 3, params, 3,
+             n / 64, (rows + 63) / 64, 1, 128);
+  } else {
+    q35_op_linear(&d->g, x, w, y, k, n, rows);
+  }
+}
+
 // Attention mixer of layer l over rows rows of xn into u.
 static void attention(ace_dit *d, const ace_tower_config *c, const dit_layer *l, uint32_t rows,
                       int bidirectional, uint32_t audio_start, uint32_t audio_rows) {
   q35_graph *g = &d->g;
   const uint32_t H = c->hidden, D = c->head_dim, nh = c->heads, nkv = c->kv_heads;
-  q35_op_linear(g, d->xn, l->q, d->big1, H, 2 * nh * D, rows);
-  q35_op_linear(g, d->xn, l->k, d->kb, H, nkv * D, rows);
-  q35_op_linear(g, d->xn, l->v, d->vb, H, nkv * D, rows);
+  dit_linear(d, d->xn, l->q, d->big1, H, 2 * nh * D, rows);
+  dit_linear(d, d->xn, l->k, d->kb, H, nkv * D, rows);
+  dit_linear(d, d->xn, l->v, d->vb, H, nkv * D, rows);
   q35_op_rmsnorm_f32(g, d->big1, l->q_norm, d->qb, D, c->eps, rows * nh, nh, 2 * nh * D,
                      2 * D, nh * D, D);
   q35_op_rmsnorm_f32(g, d->kb, l->k_norm, d->kn, D, c->eps, rows * nkv, nkv, nkv * D, D,
@@ -832,7 +850,7 @@ static void attention(ace_dit *d, const ace_tower_config *c, const dit_layer *l,
   q35_op_attention(g, d->qb, d->kc, d->vc, d->att, 0, rows, rows, nh, nkv, D,
                    (float)pow((double)D, -0.5), bidirectional ? rows : 0);
   q35_op_gate_mul(g, d->att, d->big1, d->big3, nh * D, D, 2 * nh * D, 2 * D, D, rows);
-  q35_op_linear(g, d->big3, l->o, d->u, nh * D, H, rows);
+  dit_linear(d, d->big3, l->o, d->u, nh * D, H, rows);
   if (l->refiner)
     q35_op_refiner(g, d->qb, l->rkey, l->rvalue, d->u, audio_rows, nh, ACE_DIT_REFINER_SLOTS,
                    D, nh * D, audio_start * nh * D, H, audio_start * H, l->rscale);
@@ -844,15 +862,15 @@ static void gdn(ace_dit *d, const ace_tower_config *c, const dit_layer *l, uint3
   q35_graph *g = &d->g;
   const uint32_t H = c->hidden, Hk = c->lin_k_heads, Hv = c->lin_v_heads;
   const uint32_t Dk = c->lin_k_dim, Dv = c->lin_v_dim, C = 2 * Hk * Dk + Hv * Dv;
-  q35_op_linear(g, d->xn, l->qkv, d->big1, H, C, rows);
-  q35_op_linear(g, d->xn, l->z, d->zb, H, Hv * Dv, rows);
-  q35_op_linear(g, d->xn, l->b, d->bb, H, Hv, rows);
-  q35_op_linear(g, d->xn, l->a, d->ab, H, Hv, rows);
+  dit_linear(d, d->xn, l->qkv, d->big1, H, C, rows);
+  dit_linear(d, d->xn, l->z, d->zb, H, Hv * Dv, rows);
+  dit_linear(d, d->xn, l->b, d->bb, H, Hv, rows);
+  dit_linear(d, d->xn, l->a, d->ab, H, Hv, rows);
   q35_op_conv_silu_dir(g, d->big1, l->conv, d->big2, rows, C, c->conv_kernel, C, reverse);
   q35_op_gdn_scan(g, d->big2, d->ab, d->bb, l->a_log, l->dt_bias, d->yb, rows, Hk, Hv, Dk, Dv,
                   C, 1e-6f, reverse);
   q35_op_gated_rmsnorm(g, d->yb, d->zb, l->gdn_norm, d->gn, Dv, c->eps, Hv, Hv * Dv, rows);
-  q35_op_linear(g, d->gn, l->out, d->u, Hv * Dv, H, rows);
+  dit_linear(d, d->gn, l->out, d->u, Hv * Dv, H, rows);
   // The refiner reads the post-convolution query before its L2 normalization.
   if (l->refiner)
     q35_op_refiner(g, d->big2, l->rkey, l->rvalue, d->u, audio_rows, Hk, ACE_DIT_REFINER_SLOTS,
@@ -883,10 +901,10 @@ static void tower_range(ace_dit *d, const dit_tower *t, uint32_t rows, int bidir
     q35_op_add_rmsnorm_f32(g, cur, d->u, l->post_norm, next, d->xn, H, c->eps, rows);
     uint32_t swap = cur;
     cur = next, next = swap;
-    q35_op_linear(g, d->xn, l->gate, d->big1, H, I, rows);
-    q35_op_linear(g, d->xn, l->up, d->big2, H, I, rows);
+    dit_linear(d, d->xn, l->gate, d->big1, H, I, rows);
+    dit_linear(d, d->xn, l->up, d->big2, H, I, rows);
     q35_op_swiglu(g, d->big1, d->big2, d->big3, rows * I);
-    q35_op_linear(g, d->big3, l->down, d->u, I, H, rows);
+    dit_linear(d, d->big3, l->down, d->u, I, H, rows);
     uint32_t w = i + 1 < c->layers ? t->layers[i + 1].in_norm : t->norm;
     q35_op_add_rmsnorm_f32(g, cur, d->u, w, next, d->xn, H, c->eps, rows);
     swap = cur;
@@ -999,7 +1017,7 @@ int ace_dit_prepare(ace_dit *d, const uint32_t *codes, uint32_t frames, uint32_t
   q35_graph *g = &d->g;
   q35_op_linear_bias_range(g, d->src_in, d->src.w, d->src.b, d->patches, LATENT, H, frames, W, H);
   q35_op_embed(g, d->ids, d->music_embed, d->music_e, c->music_width, frames);
-  q35_op_linear(g, d->music_e, d->music_proj, d->music_h, c->music_width, H, frames);
+  dit_linear(d, d->music_e, d->music_proj, d->music_h, c->music_width, H, frames);
   if (submit(d))
     return -1;
   d->F = frames;

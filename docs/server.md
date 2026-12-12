@@ -54,18 +54,30 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
 - `GET /health` reports service health.
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
+- `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 
 ### Qwen3.5 text chat
 
 Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Tool calls, media and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.
 
-For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#packed-qwen35-matrices) compares all logits and Metal allocation with a BF16 control.
+For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 
 ### Selecting a model
 
 For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
 
 An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
+
+A model picker can start the switch while the user writes. For the example above, send the following when the user selects Inkling.
+
+```sh
+curl -fsS http://127.0.0.1:8090/v1/models/load \
+  -H 'Content-Type: application/json' -d '{"model":"inkling"}'
+```
+
+This Quench extension blocks until the switch finishes. The response includes the active catalog entry in `model`, a boolean `changed` and server-side `load_s` in seconds. Selecting the active ID again preserves the conversation cache. A different ID evicts it. Requests remain serial and another client can switch again, so include the intended model ID in the chat request too.
+
+Supply exactly one `model` field with a nonempty string. Malformed bodies return 400. Unknown IDs always return 404, even with chat fallback enabled. A load failure returns 500. [Switch measurements](adapter-qualification.md#explicit-model-selection) include both the load and the following request.
 
 The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
@@ -167,6 +179,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make sampling-test MODEL=... PYTHON=...` | Sampling with `top_k` 1 gives the greedy IDs; a seed fixes the output and another changes it; an exact repeat samples the same IDs; a large presence penalty avoids repeats; a prompt leaving a held conversation keeps a save point there, and the next one restarts from it with a fresh engine's IDs |
 | `make loop-test` | The reasoning loop guard finds restated lines and passes varied reasoning, lists and repeated code lines |
 | `make scratch-test MODEL=... PYTHON=...` | Graph scratch over a 93-turn conversation growing to 60,000 positions with turns of 20–1,800 new IDs: at most 1.30 GiB (before rounding scratch sizes it reached 14 GiB by 36,000 positions and the GPU ran out of memory) |
+| [`tests/adapter_switch_test.py URL`](../tests/adapter_switch_test.py) | Start an isolated server with the [switch test catalog](adapter-qualification.md#conversation-state-and-switching). Check failed requests, streamed replies, explicit selection and same-model cache reuse. |
 | `tests/server_test.py URL` | A running server: plain and streamed replies, a tool call and its follow-up turn, a stop string, errors, a client leaving mid-stream, and a 36,000-token tool-style prompt with its follow-up |
 
 The Python is the oMLX environment, which has tiktoken (`$PY` in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max)).

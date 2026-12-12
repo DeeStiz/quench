@@ -191,6 +191,8 @@ ones re-render a 256-frame overlap (redo 16 by default: 240 locked frames, 16 bl
 
 ## Numerics
 
+`quench-dit --fast-dit` and `quench-music --fast-dit` opt into `projection_wide` for BF16 tower and music projections with at least 32 rows and input and output widths divisible by 64. The 64 × 64 tiles use a different summation order. Small and unaligned projections keep the standard kernel. The [real-weight comparison](adapter-qualification.md#full-music-pipeline) measures the resulting drift. Omit this flag for the reference gates.
+
 Upstream rounds to BF16 wherever MLX materializes a BF16 array. Quench matches that: biased
 linear layers round once (as `addmm`), `proj_in`'s music add is a separate BF16 add (as
 upstream), and the GDN L2 norm follows upstream's `rsqrt(sum(x^2) + 1e-6)` in BF16 steps. The
