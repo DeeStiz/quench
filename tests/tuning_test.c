@@ -18,6 +18,18 @@ int main(void) {
   assert(tune_park(8 * gib, 512 * gib, o) == 8 * gib);
   assert(!tune_mode(&o, "memory") &&
          tune_park(8 * gib, 64 * gib, o) == 2 * gib);
+  assert(tune_context(48*gib, 37*gib, 34*gib, o) == 65536);
+  o.policy = AUTO;
+  assert(tune_context(48*gib, 37*gib, 34*gib, o) == 131072);
+  assert(tune_context(32*gib, 37*gib, 20*gib, o) == 65536);
+  assert(tune_context(48*gib, 37*gib, 35*gib, o) == 65536);
+  assert(tune_context(48*gib, 0, 30*gib, o) == 65536);
+  assert(tune_context(512*gib, 384*gib, 0, o) == 65536);
+  assert(tune_context(512*gib, 384*gib, 100*gib, o) == 131072);
+  o.disabled = 1;
+  assert(tune_context(512*gib, 384*gib, 100*gib, o) == 65536);
+  o.disabled = 0;
+  o.policy = MEMORY;
   o.park_set = 1;
   assert(tune_park(8 * gib, 16 * gib, o) == 8 * gib);
   assert(tune_mode(&o, "invalid") != 0);

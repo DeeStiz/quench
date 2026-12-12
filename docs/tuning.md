@@ -20,7 +20,7 @@ The first command reruns kernel timing. The second replaces the model profile fo
 
 ## Controls
 
-Both executables accept `--explain` to print the applied configuration on stderr. Generator JSON stays on stdout. `--no-autotune` skips calibration and profile use. Explicit `--chunk`, generator `--mtp`, `--dflash-max-rows` and server `--park-gib` take precedence for their respective settings. The tuner preserves context capacity, precision, model selection, sampling options and copy settings.
+Both executables accept `--explain` to print the applied configuration on stderr. Generator JSON stays on stdout. `--no-autotune` skips calibration and profile use. Explicit `--chunk`, generator `--mtp`, `--dflash-max-rows` and server `--park-gib` take precedence for their respective settings. The tuner preserves explicit context capacity, precision, model selection, sampling options and copy settings.
 
 | Option | Prefill trial objective |
 | --- | --- |
@@ -30,6 +30,14 @@ Both executables accept `--explain` to print the applied configuration on stderr
 | `--optimize memory` | Scratch bytes |
 
 The first three apply calibrated chunks only through 4,096 prompt IDs. Memory mode uses the smaller allocation across lengths. The server caps the default parked conversation budget at one sixth of physical memory, or one thirty-second in memory mode. This does not increase the normal budget or guarantee the checkpoint fits.
+
+## Context capacity
+
+At startup the server sizes each registered model independently. Qwen4 with NVFP4 KV gets 131,072 positions when Metal reports Apple10 support, unified memory, at least 48 GiB physical RAM and a recommended working set of at least 36 GiB. The combined on-disk safetensors sizes of the target and any configured drafter must leave at least 12 GiB of physical RAM and 3 GiB of the recommended working set. This is a conservative eligibility rule, not a measurement of free memory. It uses the same checks for base, Pro, Max and Ultra.
+
+Other configurations, unknown sizes, `--optimize memory` and `--no-autotune` keep 65,536 positions. An explicit `--capacity N` always wins for all models, up to 131,200. Read `context_length` from `/v1/models` for each entry. Check the [OpenCode sync instructions](server.md#image-input) after changing capacity.
+
+For a dedicated test use an exclusive GPU window with a server on port 18296, the target as its first model, NVFP4 KV, DFlash2, reuse enabled and no capacity override. Build `build/chat_cli` too. Run `python3.15 tests/context_http_test.py "$MODEL"` with an absolute checkpoint path. The test requires the exact token counts, three retrieved words, full cached retries, rejection of an oversized request and continued health.
 
 ## How choices are made
 
@@ -55,3 +63,9 @@ Median decode tokens/s for three fresh processes per cell, alternating order wit
 All 27 tuned outputs matched plain IDs. Built-in DFlash2 differed on all six code and reasoning runs. The deep sweep rejected caps 6 and 8 on these fixtures. The copy MTP increase did not repeat consistently across sweeps. Thermal state moved from nominal to fair, swap used started and ended at 17,790 MiB, peak reported process bytes reached 1,492,169,064 and scratch reached 781,467,648 bytes. Process memory excludes part of the mapped model footprint. These timings do not establish a general throughput gain.
 
 Four concurrent clients matched four solo responses with reuse disabled. Interleaving generation via conversation continuation changed three responses in an earlier experiment, so only HTTP handling overlaps. Device-key tests simulate future chip names, including Ultra. Physical performance evidence is limited to this Mac.
+
+## Context checks on December 12, 2026
+
+On the 48 GiB M5 Max, the installed Qwen4-35B-A3B-abliterated-oQ4-mtp with NVFP4 KV and Qwen4-35B-A3B-Dflash2 (four rows) selected 131,072 positions. The final HTTP run retrieved three distinct words in order from each of two synthetic prompts. The 130,944 and 114,688 token requests had zero cached tokens and took 29.58 and 26.05 seconds end to end, respectively. Full retries returned identical text in 0.06 and 0.09 seconds. One answer used Markdown emphasis. An oversized request returned HTTP 400 and health stayed OK.
+
+All 19 pressure samples were normal in the final run. System swap used went from 16,296.75 to 16,208.75 MiB. An earlier run under heavier load reached warning pressure and added about 1.3 GiB of swap. Large parked conversations compete for memory. Use `--capacity 65536` or reduce `--park-gib` on constrained hosts. A separate stream test at the explicit 131,200 ceiling replayed 129 IDs exactly after a duplicated 131,072-ID prompt. This tests capacity and state reuse, not general long-context reasoning.

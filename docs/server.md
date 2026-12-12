@@ -22,7 +22,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
-| `--capacity N` | 65,536 | Context positions, prompt plus output, up to 131,200 |
+| `--capacity N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
 | `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
 | `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 alternate, by its exact model ID. Order is independent of `--alt-model`. |
 | `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
@@ -154,6 +154,8 @@ hits. Image requests recompute the language prompt and report zero cached
 tokens because identical placeholder IDs can refer to different pixels.
 Text requests keep their usual cache rules. The fixed-token CLI takes IDs only.
 
+For OpenCode, check context separately after changing hardware, weights, KV precision or server flags. Run `python3.15 tools/sync_opencode_images.py --context` to preview Qwen4 limits from the running server. Add `--apply` to set the input budget to context minus the configured output reserve. Run `opencode reload` when idle. At 131,072 positions with 16,384 reserved for output this gives 114,688 input tokens before the client's compaction buffer. Automatic summarization and file read policies belong to the client.
+
 For OpenCode, preview changes with `python3.15 tools/sync_opencode_images.py`.
 Use `--apply` and run `opencode reload` after changing the server catalog.
 Run `python3.15 tests/opencode_images_test.py` for the offline sync test.
@@ -176,7 +178,7 @@ connectors share preprocessing, the encoder and merged patch positions.
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
 - **One request at a time.** Other connections wait to be accepted. A client that disconnects, or stops reading for 30 s, ends its request after the current verification block.
-- **Context.** The default budget is 65,536 positions. Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above the configured capacity gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
+- **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above the configured capacity gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** A prompt that shares no reusable state zeroes the state first (about 0.08 s at full capacity).
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
