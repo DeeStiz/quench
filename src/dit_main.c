@@ -1,7 +1,7 @@
 // build/quench-dit: ACE-Music DiT, music codes + caption/lyric IDs to latents.
 //
 //   quench-dit --model <dit dir> --check
-//   quench-dit --model <dit dir> --request REQ.json -o OUT.npy [--metallib PATH]
+//   quench-dit --model <dit dir> --request REQ.json -o OUT.npy [--fast-dit] [--metallib PATH]
 //              [--noise FILE] [--reference FILE] [--trace DIR] [--text DIR]
 //   quench-dit --model <dit dir> --request REQ.json --teacher STATES.npy
 //              --times TIMES.npy -o VELOCITY.npy
@@ -65,7 +65,7 @@ static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
 static void usage(void) {
   fprintf(stderr,
-          "usage: quench-dit --model DIR --request REQ.json -o OUT.npy [--metallib PATH]\n"
+          "usage: quench-dit --model DIR --request REQ.json -o OUT.npy [--fast-dit] [--metallib PATH]\n"
           "                  [--noise FILE] [--reference FILE] [--trace DIR] [--text DIR]\n"
           "       quench-dit --model DIR --request REQ.json --teacher STATES.npy --times "
           "TIMES.npy -o VEL.npy\n"
@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
   const char *noise_path = NULL, *reference_path = NULL, *trace_dir = NULL, *text_dir = NULL;
   const char *teacher = NULL, *times_path = NULL;
   const char *tower_state = NULL, *tower_time = NULL, *tower_hidden = NULL, *tower_range = NULL;
-  int check = 0;
+  int check = 0, fast_dit = 0;
   for (int i = 1; i < argc; ++i) {
     const char *a = argv[i];
     const char **slot = !strcmp(a, "--model")       ? &model
@@ -367,6 +367,8 @@ int main(int argc, char **argv) {
                                                     : NULL;
     if (slot && i + 1 < argc) {
       *slot = argv[++i];
+    } else if (!strcmp(a, "--fast-dit")) {
+      fast_dit = 1;
     } else if (!strcmp(a, "--check")) {
       check = 1;
     } else {
@@ -539,6 +541,7 @@ int main(int argc, char **argv) {
     goto done;
   }
   double t1 = now();
+  ace_dit_fast(d, fast_dit);
   if (ace_dit_set_condition(d, caption.v, caption.n, lyric.v, lyric.n)) {
     fprintf(stderr, "%s\n", ace_dit_error(d));
     goto done;

@@ -129,7 +129,9 @@ order and resident until exit.
 
     build/quench-music --model ~/models/ACE-Music-V1-Flash --caption "..." --lyrics "..." -o song.wav
                  [--seed N] [--greedy] [--plan FILE] [--codes FILE] [--max-duration S]
-                 [--steps N --sampler ab3 --cfg 1 --redo 16] [--fast-decoder] [--dump DIR] [--dry-run]
+                 [--steps N --sampler ab3 --cfg 1 --redo 16] [--fast-dit] [--fast-decoder] [--dump DIR] [--dry-run]
+
+`--fast-dit` uses [tiled BF16 projections](ace-dit.md#numerics) during conditioning and denoising. It can change the song latent and the WAV even with the same seed and music codes. The [full pipeline comparison](adapter-qualification.md#full-music-pipeline) holds decoder precision fixed.
 
 `--fast-decoder` opts into [mixed-precision convolutions](audio.md#decoder) for audio reconstruction. It changes the WAV samples and leaves the plan, codes and latent computation alone. Omit it to retain the FP32 reference path.
 
@@ -207,8 +209,8 @@ The [original merge report](https://github.com/DeeStiz/quench/pull/118) covers t
 | CPU suites | `ace-test`, `ace-head-test`, `ace-dit-test`, `audio-test`, `ace-condition-test`, `ace-music-test` and `qwen35-signature-test` passed. Real files supplied tokenizers, configs and headers only. |
 | Synthetic GPU components | Qwen3.5 passed 107/107 oracle gates. The decoder passed 8/8 cases at ≥108 dB SNR. Two LMs and a decoder sharing a session matched isolated execution bit for bit. |
 | Synthetic DiT | [Revised gates and streaming](ace-dit.md#validation) passed, including the guided trace and all three continuation probes. |
-| Integrated GPU | 12 plan and 400 music IDs matched `qwen35_cli`. The 400 × 128 latent matched `quench-dit` bit for bit. The two-window WAV scored 112.0 dB SNR against upstream and replayed byte for byte from codes. Seed tests passed in both the stream and the music pipeline. |
-| Real weights | `ACE-Music-V1-Flash` produced 300 codes and 576,000 stereo frames at 48 kHz. The first plan was usable. All samples were finite, peak 0.681 and RMS 0.120. Independent upstream real-weight comparison and listening evaluation remain open. |
+| Integrated GPU | 12 plan and 400 music IDs matched `qwen35_cli`. The 400 × 128 latent matched `quench-dit` bit for bit. The two-window WAV scored 112.0 dB SNR against upstream and replayed byte for byte from codes. The fast decoder scored 53.5 dB against FP32. Tiled DiT replay matched the standalone tiled CLI exactly and reached 0.999352 latent cosine against the standard path. Seed tests passed in both the stream and the music pipeline. |
+| Real weights | `ACE-Music-V1-Flash` produced 300 codes and 576,000 stereo frames at 48 kHz. The first plan was usable. All samples were finite, peak 0.681 and RMS 0.120. The [follow-up](adapter-qualification.md#full-music-pipeline) covers three instrumental prompts. Independent upstream real-weight comparison and listening evaluation remain open. |
 
 The short real run used seed 42, `--max-duration 12`, `--lyrics "[Instrumental]"` and the default 15-step AB3 sampler. The caption was “Solo felt piano in 3/4 at 84 BPM, a quiet descending melody in D minor over softly broken chords, intimate room sound, no vocals.” The float WAV SHA-256 was `a732930fd0376d32b9bdc9fdecdfef035037818c453239cd484b440282bf2df1`.
 

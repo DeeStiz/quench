@@ -1,6 +1,6 @@
 # Current implementation and performance
 
-As of December 11, 2026, including [adapter qualification and follow-up](adapter-qualification.md#december-11-follow-up). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+As of December 11, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
 
 ## What runs
 
@@ -9,10 +9,10 @@ As of December 11, 2026, including [adapter qualification and follow-up](adapter
 | Qwen4 oQ4 | Fixed-token generation and chat on the 48 GiB M5 Max. The [December 11 DFlash2 report](dflash-performance.md) covers the bounded draft ring, verification width, retry handling and tool timing. |
 | Inkling-2-Loop | Fixed IDs and chat, copy-only or DSpark drafting, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
 | Nemotron-H | Greedy generation, seeded chat sampling, prompt snapshots and bounded conversation parking. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
-| Qwen3.5 | [Text chat](server.md#qwen35-text-chat) accepts plain checkpoints. The [0.8B Q4 check](adapter-qualification.md#packed-qwen35-matrices) matched 32 IDs and all logits while reducing Metal allocation at open by 70.8% versus the BF16 expansion. All 107 synthetic oracle checks passed. |
-| ACE-Music | The [opt-in mixed-precision decoder](adapter-qualification.md#mixed-precision-audio) took 1.73 s median for a saved 12 s piano latent versus 14.17 s with FP32. Default FP32 passed 8/8 synthetic cases at ≥108 dB SNR. See the [DiT gates](ace-dit.md#validation) and [integrated validation](ace-music.md#validation-levels). |
+| Qwen3.5 | [Text chat](server.md#qwen35-text-chat) accepts plain checkpoints. The 0.8B and 4B packed Q4 models each matched the BF16 control on 32 IDs and all logits. On a 28-ID coding prompt, [median decode rates](adapter-qualification.md#qwen35-packed-decode) rose from 78 to 414 IDs/s for 0.8B and 12 to 123 IDs/s for 4B. |
+| ACE-Music | On a 12-second piano prompt, [median generation](adapter-qualification.md#full-music-pipeline) took 15.19 s with `--fast-decoder` and 10.37 s with `--fast-dit` added. Both options change samples and remain off by default. See [integrated validation](ace-music.md#validation-levels). |
 
-The [new switch timings](adapter-qualification.md#switching-costs) separate binding, prewarming and shutdown. The [server](server.md) can switch between registered chat models by unloading one engine before opening the next. On December 11 the local health check returned `ok` and the catalog listed all three chat models at 65,536 positions. Listing a model does not exercise its weights. ACE has no server endpoint.
+[Explicit model selection](server.md#selecting-a-model) lets a client load a model before sending chat. Across three [measured switches](adapter-qualification.md#explicit-model-selection), loading took 4.65–5.47 s and the following chat took 58–99 ms to the first text delta. The [server](server.md) can switch between registered chat models by unloading one engine before opening the next. On December 11 the local health check returned `ok` and the catalog listed all three chat models at 65,536 positions. Listing a model does not exercise its weights. ACE has no server endpoint.
 
 ## Qwen4 on the M5 Max
 
@@ -53,6 +53,8 @@ These checks concern Qwen4. The reference comparisons below predate the DFlash2 
 - **Server state, exactly.** Reused, parked and save-point state must give the same output IDs as a fresh engine with the same chunk boundaries. The draft statistics must match too, except after prefix reuse, which is checked within 0.15 of fresh acceptance. Tokenizer and chat rendering are checked against the checkpoint's Python. [Server tests](server.md#tests)
 
 ## Current performance
+
+**December 11, cooled tool requests.** [Three matched pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) at nominal thermals reduced the cold 65,536-ID median from 13.205 to 13.083 s. The 12 s goal remains open.
 
 **December 11, engine tests.** [DFlash2 intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks) now skip unused final-layer computation. Both prompt lengths matched all output IDs. Thermal changes limit the timing comparison. [Switching](adapter-qualification.md#switch-read-ahead-trial) still took 4.6–5.5 s to the first text delta.
 
@@ -120,7 +122,7 @@ These Qwen4 trials predate the later sampling and verification changes. Depth 2 
 ## Next
 
 1. Profile routed experts and sparse attention by chunk on the cold 64K workload. Repeat with matched KV precision and record swap and thermal conditions per [benchmark acceptance](benchmarks.md).
-2. Recheck the [DiT gates](ace-dit.md#validation), including the corrected streaming comparison, then validate the integrated synthetic pipeline before using real ACE weights.
+2. Compare longer real-weight ACE tracks with upstream and listen for changes from each optional precision mode.
 3. Keep longer-context proposals (FP8 indexer, SSD spill, oQ6 sizing) separate from measured [Qwen4 results](qwen4.md).
 
 Model files and bulk traces are not committed.

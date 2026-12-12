@@ -143,3 +143,82 @@ Replayed the [saved 12-second piano latent](#decoder-work) with `quench-decode` 
 | `--fast-decoder` | 1.05, 1.98, 1.73 | 1.38 | 1.73 |
 
 The median ratio was 8.2× on this latent. Each mode repeated its own WAV bytes in all three runs. The rebuilt default decoder also matched the baseline byte for byte in 14.15 s. The integrated synthetic test measured 53.5 dB against FP32 with identical codes. Partial seeks matched the corresponding full decode in each mode. The fast float WAV had SHA-256 `ffa76ad6e9964e1a3c5523e4a05e0c46212966049a3707e17d056deccb36040f`. Compared with FP32, the samples were finite with 62.92 dB SNR, 0.000179 absolute error at the 95th percentile and 0.000794 maximum absolute error. This measures numerical differences on one clip. Listening quality and end-to-end generation speed require separate evaluation. [Both CLIs](audio.md#decoder) retain FP32 by default.
+
+## Latency experiments
+
+These December 11 tests used the 48 GiB M5 Max, one engine at a time, with `aefedf2` as the baseline. Fixed-ID medians use three pairs of fresh processes in baseline/candidate, candidate/baseline, baseline/candidate order. First-ID time starts after setup. Peak footprint excludes some mapped pages. Swap readings are host-wide.
+
+### Qwen4 prefill and tool latency
+
+A discarded 4,096-row chunk experiment changed the output IDs at both 8,192 and 65,536 input IDs. At the longer length the first ID took 14.537 s versus 13.323 s at 2,048 rows, with 2.09 versus 1.12 GB of scratch. Thermal state was nominal. The engine keeps the 2,048-row schedule.
+
+A second trial used shifts for affine scale lookup and eight-value copies to pack expert inputs. It used the [pinned tool prompt](#cold-tool-retrieval) and its 8,192-ID prefix with oQ4, DFlash2, copies, NVFP4 KV, 2,048-row chunks and 32 outputs. All IDs and accepted draft counts matched in all 12 runs.
+
+| Prompt IDs | Baseline first ID (s) | Trial first ID (s) | Accepted | Peak across both (GiB) |
+| ---: | --- | --- | ---: | ---: |
+| 8,192 | 1.783, 1.544, 1.602 | 1.533, 1.535, 1.557 | 19 | 1.57 |
+| 65,536 | 13.804, 17.109, 17.853 | 14.269, 15.443, 18.356 | 20 | 2.33 |
+
+Thermal state rose from 0 to 1 during the third long run and stayed there. The trial lost both long pairs with matching thermal states. The next baseline and trial servers took 18.905 and 19.031 s to the correct cold tool fragment, then 0.192 and 0.189 s with all IDs reused. Host swap stayed at 12,839 MiB.
+
+We repeated the [same HTTP test](#cold-tool-retrieval) with NVFP4, `QUENCH_PROFILE_DRAFT=1` and a 30 s pause before **each** fresh server. Order was baseline/trial, trial/baseline, baseline/trial. All 12 calls returned the correct Cedar arguments in 28 tokens. Each retry reused all 65,536 IDs.
+
+| Server | Cold tool delta (s) | Cold median (s) | Retry median (s) |
+| --- | --- | ---: | ---: |
+| `aefedf2` | 13.425, 13.205, 13.127 | 13.205 | 0.155 |
+| Shift and pack | 13.083, 13.157, 13.036 | 13.083 | 0.156 |
+
+All sampled thermal states were 0. End footprint was about 2,966 MiB, swap stayed at 12,823 MiB and host swapouts did not increase. We kept the change because it preserved the IDs and reduced cold latency in each cooled pair. The median difference was 0.12 s (0.9%). The 12 s target remains open. The earlier runs show why this small difference cannot predict sustained throughput.
+
+### Explicit model selection
+
+[`POST /v1/models/load`](server.md#selecting-a-model) lets a client start replacing the active engine when the user selects a model. The [test](../tests/adapter_switch_test.py) uses the [same model catalog](#conversation-state-and-switching) with tokenizer caching and 4,096 positions. It compares a non-streamed reply, a streamed reply that triggers a switch and a streamed reply after explicit selection. The client times the full load request and the wait for the first nonempty delta separately.
+
+| Destination | Chat-triggered switch to first delta (s) | Explicit load (s) | Chat after load (s) | Combined (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Inkling with DSpark | 4.659 | 4.785 | 0.099 | 4.884 |
+| Qwen4 MTP | 6.532 | 5.467 | 0.095 | 5.562 |
+| Nemotron-H | 4.886 | 4.651 | 0.058 | 4.709 |
+
+All nine switches succeeded. Greedy replies matched on each model. Reselecting the active ID preserved exact prompt reuse on all three. Malformed, unknown and missing-model requests left the service usable. The server reported no thermal data. Swap fell from 12,855 to 12,847 MiB. This single sequence shows how much work a picker can overlap with typing. It provides no evidence of a faster engine load. Every full switch exceeded two seconds.
+
+### Qwen3.5 packed decode
+
+The packed reader now shifts indices for the supported power-of-two groups and bit widths. This removes 64-bit integer divisions from the inner loop while retaining BF16 rounding.
+
+The [checkpoint test](#packed-qwen35-matrices) also passed with `QWEN35_MODEL="$HOME/models/mlx-community/Qwen3.5-4B-4bit"` at `0e7ffd5c629ef7719d4cbc04069232580bfa9d9c` (safetensors SHA-256 `5fb9acd0246866381cf8c5c354c6db1019f6498eec4ccb4f5edcc71ffeacb2db`). The packed engine matched all 32 generated IDs and 7,946,240 logits against the BF16 expansion. Metal allocation at open fell from 8,468,381,696 to 2,424,422,400 bytes (71.4%). The 512-position HTTP test covered streaming, seeded sampling and tool rejection. The arithmetic reply was `4`.
+
+Both [0.8B](#packed-qwen35-matrices) and 4B ran with their original 4-bit weights, BF16 KV, 512-row chunks and 96 greedy outputs. The code input was the native non-thinking chat rendering of “Write a Python coroutine to merge two ordered async iterators. Include a small test.” The second input was the first 512 fixed IDs of the tool prompt, used here as a throughput workload. Each row matched all 96 output IDs across six runs.
+
+| Size and input | First ID (s), before → after | Decode IDs/s, before → after | Peak GiB, before → after |
+| --- | ---: | ---: | ---: |
+| 0.8B code, 28 IDs | 0.052 → 0.026 | 78.0 → 414.3 | 0.55 → 0.55 |
+| 0.8B fixed, 512 IDs | 0.606 → 0.215 | 67.5 → 339.3 | 0.59 → 0.59 |
+| 4B code, 28 IDs | 0.267 → 0.080 | 12.2 → 123.2 | 2.39 → 2.39 |
+| 4B fixed, 512 IDs | 5.080 → 1.367 | 12.7 → 102.6 | 2.50 → 2.48 |
+
+All 24 runs recorded thermal state 1 at both boundaries. Swap fell from 12,839 to 12,823 MiB. Every pair improved on both prompts. These rates apply to the two packed Q4 checkpoints. Q8 has synthetic correctness coverage only.
+
+### Full music pipeline
+
+The [12-second piano prompt](ace-music.md#validation-levels) used real ACE-Music-V1-Flash weights, seed 42, 15 AB3 steps and `--fast-decoder` in both builds. Only the candidate enabled `--fast-dit`. Each fresh `quench-music` process generated the plan, music codes, latent and stereo WAV. The CLI measures total time from text preparation through WAV close, including model loading. DiT time covers conditioning and denoising. The CLI does not report thermal state.
+
+| Mode | DiT times (s) | Total times (s) | Median total (s) |
+| --- | --- | --- | ---: |
+| Fast decoder | 8.65, 8.20, 8.29 | 16.59, 15.12, 15.19 | 15.19 |
+| Tiled DiT and fast decoder | 3.21, 4.31, 3.21 | 10.37, 11.94, 10.10 | 10.37 |
+
+Median total fell 31.7%. All six runs produced identical plan and music dumps (300 codes). Each mode repeated its own latent and WAV bytes three times. With the decoder held fixed, the tiled latent had cosine similarity 0.999947 to the original. The 48 kHz stereo WAVs differed by up to 0.09044 per sample. Swap stayed at 12,983 MiB during the first pair and 12,823 MiB during the other two.
+
+For two more `[Instrumental]` prompts, `quench-music` used standard projections, FP32 decoding and `--max-duration 8`. Each generated 200 codes and 384,000 stereo frames. We replayed the latent with `quench-decode --fast-decoder` and the saved condition, noise and music codes with `quench-dit --fast-dit`.
+
+- Seed 71 requested “Instrumental breakbeat at 120 BPM, close dry kick and snare with sharp hi-hat transients and a deep electric bass riff, no vocals.”
+- Seed 72 requested “Slow legato string quartet in E minor at 68 BPM, a high violin melody above sustained viola and cello, gentle crescendos, no vocals.”
+
+| Prompt | Fast decoder vs FP32, WAV SNR | Tiled vs standard DiT, latent cosine | Tiled vs standard DiT, WAV SNR |
+| --- | ---: | ---: | ---: |
+| Piano | 62.93 dB | 0.999947 | 27.00 dB |
+| Drums | 64.12 dB | 0.999957 | 30.86 dB |
+| Strings | 61.86 dB | 0.999944 | 26.91 dB |
+
+The decoder comparison uses identical latents. The DiT comparison uses the fast decoder on both sides. All WAVs were finite. The drum prompt exceeded full scale even in the FP32 reference (peak 1.021, fast decoder 1.022, both options 1.016). Allow headroom before converting the float samples to integer PCM. These comparisons measure numerical differences. They do not establish perceptual equivalence or independent upstream real-weight parity. Both options remain off by default.

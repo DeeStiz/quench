@@ -937,6 +937,38 @@ static json_t *model_json(const server *s, uint32_t i) {
                    (int)cfg->capacity, "quench", meta);
 }
 
+// A model picker can start loading while the user composes a message.
+// Never accept a filesystem path or use the chat endpoint's fallback.
+static void load_model(server *s, connection *c, const request *r) {
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len,
+                            JSON_REJECT_DUPLICATES, &je);
+  const char *name = json_string_value(json_object_get(body, "model"));
+  if (!name || !*name || json_object_size(body) != 1) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "expected a single nonempty model ID");
+    return;
+  }
+  int idx = find_model(s->cfg, name);
+  json_decref(body);
+  if (idx < 0) {
+    respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
+    return;
+  }
+  uint32_t target = (uint32_t)idx;
+  int changed = !s->engine || target != s->active;
+  double begin = now();
+  char error[512];
+  if (switch_model(s, target, error, sizeof error)) {
+    respond_error(c, 500, "server_error", NULL, error);
+    return;
+  }
+  double elapsed = now() - begin;
+  respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", model_json(s, target),
+                                 "changed", changed, "load_s", elapsed));
+}
+
 static void handle(server *s, int fd) {
   connection c = {.fd = fd, .profile = getenv("QUENCH_PROFILE_DRAFT") != NULL};
   request r;
@@ -979,6 +1011,8 @@ static void handle(server *s, int fd) {
     else
       respond_error(&c, 404, "invalid_request_error", "model_not_found",
                     "model not found");
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/models/load")) {
+    load_model(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
   } else {

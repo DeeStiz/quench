@@ -95,8 +95,8 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
     _Pragma("clang loop unroll(full)")                                         \
     for (uint i = 0; i < WORDS; i++)                                           \
       raw[i] = word[i];                                                        \
-    scale = scales[(value + (first)) / group];                                 \
-    bias = biases[(value + (first)) / group];                                  \
+    scale = scales[(value + (first)) >> ctz(group)];                           \
+    bias = biases[(value + (first)) >> ctz(group)];                            \
   }
 #define STORE(tile)                                                            \
   {                                                                            \
@@ -190,7 +190,8 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
 #undef STORE
 }
 
-// p: inputs, outputs, rows, affine group size, expert-grouped, K partitions.
+// p: inputs, outputs, rows, power-of-two affine group size, expert-grouped,
+// K partitions. Shift the code offset to select its scale and bias.
 // A grouped dispatch takes a run of up to 64 rows owned by one expert;
 // grouping mode 1 pads runs to 32 rows and mode 2 to 16. With K partitions,
 // grid z selects one and the FP32 partial sums go to sum_partitions.
@@ -407,8 +408,8 @@ kernel void affine_staged_q4_glu_dual(
   {                                                                            \
     device const FileWord *word = (C) + (value + (first)) / 8;                 \
     raw[0] = word[0]; raw[1] = word[1]; raw[2] = word[2]; raw[3] = word[3];    \
-    scale = (S)[(value + (first)) / group];                                    \
-    bias = (BI)[(value + (first)) / group];                                    \
+    scale = (S)[(value + (first)) >> ctz(group)];                              \
+    bias = (BI)[(value + (first)) >> ctz(group)];                              \
   }
 #define STORE_Q4(tile)                                                         \
   {                                                                            \

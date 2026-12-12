@@ -4,12 +4,12 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
-| Stream chat, reasoning and tool calls | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports text chat with [packed Q4 and Q8 weights](docs/adapter-qualification.md#packed-qwen35-matrices), without tools. One active model and one request at a time. |
+| Stream chat, reasoning and tool calls | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports text chat with [packed Q4 and Q8 weights](docs/adapter-qualification.md#packed-qwen35-matrices), without tools. One active model at a time. [Select it before chatting](docs/server.md#selecting-a-model) or in the chat request. |
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All four chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
-| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Add `--fast-decoder` for [mixed-precision audio](docs/adapter-qualification.md#mixed-precision-audio). Decoding a saved 12-second latent took 1.73 seconds median. |
+| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
-The main performance target is Qwen4-35B-A3B oQ4 on a 48 GiB M5 Max. The [65,536-token tool test](docs/adapter-qualification.md#cold-tool-retrieval) returned the correct call on all eight requests. With DFlash2 and NVFP4 KV the first tool fragment arrived in 14.003 and 15.533 seconds cold, 0.156 and 0.164 seconds on exact retries. [Two later pairs](docs/adapter-qualification.md#qwen4-intermediate-prefill-chunks) took 14.512 and 14.117 seconds cold, 0.165 and 0.155 on retry. Full replay matched all 129 outputs on a 131,072-ID prompt. The cold target is 12 seconds. See [current status](docs/current-status.md) for the tested settings, other workloads and remaining work.
+On the 48 GiB M5 Max, Qwen4-35B-A3B oQ4 with DFlash2 and NVFP4 KV returned the correct tool call on all 12 requests in the [cooled 65,536-token comparison](docs/adapter-qualification.md#qwen4-prefill-and-tool-latency). Median time to the first tool fragment fell from 13.205 to 13.083 seconds cold. Exact retries took 0.156 seconds on the new build. The cold target is 12 seconds. See [current status](docs/current-status.md) for longer prompts and the other adapters.
 
 ## Build and run
 
@@ -55,7 +55,8 @@ Some need checkpoint headers, tokenizers or an upstream reference checkout.
 
 Compiling a shader does not start an engine. Tests that execute Metal or
 launch another engine need an isolated window. See the [working guide](AGENTS.md)
-before using `quench-build gpu`, `benchmark` or `restart`.
+before using `quench-build gpu`, `benchmark` or `restart`. For `stage-test`,
+set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 
 ## Documents
 
@@ -75,7 +76,7 @@ The other reports in `docs/` record individual experiments and stage gates as th
 
 ## Remaining work
 
-- Measure the cold 64K tool workload at matched cache precision under controlled thermals and swap. Keep first-ID timing separate from the first correct tool fragment.
+- Profile the remaining cold 64K cost by chunk and repeat under controlled thermals. Keep first-ID timing separate from the first correct tool fragment.
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
 - Longer-term [runtime plans](docs/runtime.md) include Hub inspection, an importer and quantizer, and validation across Mac sizes. The [oQ6 estimates](docs/qwen4.md#what-oq6-could-fit-on-48-gib) are still sizing work.
 

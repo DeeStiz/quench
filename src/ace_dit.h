@@ -62,6 +62,8 @@ ace_dit *ace_dit_open(const char *dir, const ace_dit_limits *limits, char *error
                       size_t size);
 ace_dit *ace_dit_open_in_session(qd_stage_session *s, const char *dir,
                                  const ace_dit_limits *limits, char *error, size_t size);
+// Enable tiled BF16 projections before setting the condition.
+void ace_dit_fast(ace_dit *d, int enabled);
 void ace_dit_close(ace_dit *d);
 const ace_dit_config *ace_dit_get_config(const ace_dit *d);
 const char *ace_dit_error(const ace_dit *d);
