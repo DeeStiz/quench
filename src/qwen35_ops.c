@@ -17,6 +17,7 @@ static const qd_signature q35_signatures[] = {
     {"q35_rmsnorm", 3, BIT(2), 0},
     {"q35_add_rmsnorm", 6, BIT(4) | BIT(5), 0},
     {"q35_rope", 1, BIT(0), 0},
+    {"q35_mrope", 2, BIT(0), 0},
     {"q35_kv_append", 4, BIT(2) | BIT(3), 0},
     {"q35_attention", 4, BIT(3), 0},
     {"q35_gate_mul", 3, BIT(2), 0},
@@ -41,7 +42,7 @@ static const qd_signature q35_signatures[] = {
 static const char *const q35_kernels[] = {
     "q35_affine_embed",  "q35_affine_linear",
     "q35_embed",         "q35_rmsnorm",       "q35_add_rmsnorm",
-    "q35_rope",          "q35_kv_append",     "q35_attention",
+    "q35_mrope", "q35_rope",          "q35_kv_append",     "q35_attention",
     "q35_gate_mul",      "q35_swiglu",        "q35_conv_silu",
     "q35_gdn_recur",     "q35_gated_rmsnorm", "q35_loop_boundary",
     "q35_linear_range",  "q35_argmax",        "q35_copy",
@@ -187,6 +188,14 @@ void q35_op_add_rmsnorm(q35_graph *g, uint32_t x, uint32_t r, uint32_t r2,
   EMIT(g, "q35_add_rmsnorm",
        B(x, r, r2 ? r2 : dummy, w ? w : dummy, sum, normed ? normed : dummy),
        B(H, q35_f32_bits(eps), flags), 1, rows, 1, 256);
+}
+
+void q35_op_mrope(q35_graph *g, uint32_t x, uint32_t heads,
+                  uint32_t head_stride, uint32_t row_stride,
+                  uint32_t positions, float theta, uint32_t rows) {
+  EMIT(g, "q35_mrope", B(x, positions),
+       B(head_stride, row_stride, q35_f32_bits((float)log2((double)theta))),
+       heads, rows, 1, 32u);
 }
 
 void q35_op_rope(q35_graph *g, uint32_t x, uint32_t heads,

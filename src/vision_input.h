@@ -1,0 +1,34 @@
+#ifndef QUENCH_VISION_INPUT_H
+#define QUENCH_VISION_INPUT_H
+#include "adapter.h"
+#include "checkpoint.h"
+#include "tokenizer.h"
+#include "vision.h"
+#include <jansson.h>
+
+typedef struct qv_connector {
+  const struct qd_vision_adapter_ops *ops;
+  int width, head, ff, depth, out, metal;
+} qv_connector;
+
+typedef struct qd_vision_adapter_ops {
+  qd_arch arch;
+  int (*config)(json_t *, qv_connector *);
+  int (*weights)(const qv_connector *, const qd_checkpoint *);
+  int (*encode)(const qv_connector *, const qd_checkpoint *, qv_image *,
+                const uint8_t *, int metal, char *, size_t);
+} qd_vision_adapter_ops;
+
+qv_connector qv_probe(qd_arch arch, const char *directory);
+int qv_qwen_weights(const qv_connector *, const qd_checkpoint *);
+int qv_qwen_encode(const qv_connector *, const qd_checkpoint *, qv_image *,
+                   const uint8_t *, int metal, char *, size_t);
+
+typedef struct qv_cache qv_cache;
+void qv_cache_close(qv_cache *cache);
+qv_cache *qv_cache_open(const qv_connector *connector);
+int qv_prepare(const qv_connector *connector, qv_cache *cache, const char *dir,
+               json_t *messages, qt_ids *ids, uint32_t capacity,
+               qv_prompt *prompt, char *error, size_t size);
+void qv_free(qv_prompt *prompt);
+#endif

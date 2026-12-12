@@ -58,7 +58,7 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 
 ### Qwen3.5 text chat
 
-Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Tool calls, media and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](#image-input) in user messages. Tool calls, audio, video and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.
 
 For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 
@@ -87,7 +87,7 @@ Only the primary loads at startup. On a switch the server opens the new tokenize
 
 ### Messages and replies
 
-Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text and image/video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text, inline images and video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
 Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
@@ -115,6 +115,51 @@ so a retry can change sampling settings or the seed. Other conversations
 can park in RAM with their used KV rows, recurrent state and snapshot.
 Nemotron evicts the oldest entry at the configured count (up to 16) or byte
 limit. Earlier forks without a matching prompt snapshot recompute from zero.
+
+## Image input
+
+Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
+Quench checks the configuration and BF16 vision tensor headers before advertising
+support. Connectors cover Qwen4 35B-A3B oQ4 and the plain Qwen3.5 0.8B and 4B
+layouts. Text-only exports, Inkling and Nemotron cannot read images. Send
+image bytes in a user message.
+
+```json
+{"messages":[{"role":"user","content":[
+  {"type":"text","text":"What does the alert say?"},
+  {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BASE64_BYTES"}}
+]}]}
+```
+
+Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
+PNG are accepted. File paths and remote URLs are rejected. Send at most four
+images, each up to 16 MiB decoded file size, 40 megapixels, 16,384 pixels per
+side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
+The server resizes to a 32-pixel grid with up to 512 merged patches per image.
+Crop small text when necessary. Prompt usage includes those patches.
+
+The vision encoder uses Metal Performance Shaders for linear projections
+and Accelerate for attention. Set `QUENCH_VISION_BACKEND=cpu` before startup
+to use Accelerate for projections too. This is also the fallback when Metal
+vision setup is unavailable. The language decoder still requires Metal.
+
+The active model caches the last four encoded images by processed pixels
+and grid size. Changing models clears the cache. The next image request
+under memory pressure clears it and skips insertion. The log shows feature
+hits. Image requests recompute the language prompt and report zero cached
+tokens because identical placeholder IDs can refer to different pixels.
+Text requests keep their usual cache rules. The fixed-token CLI takes IDs only.
+
+For OpenCode, preview changes with `python3.15 tools/sync_opencode_images.py`.
+Use `--apply` and run `opencode reload` after changing the server catalog.
+Run `python3.15 tests/opencode_images_test.py` for the offline sync test.
+Only matching entries in `providers.quench.models` are updated. Remove hooks
+that replace image parts with text. Prior text summaries cannot recover pixels.
+
+To add a family, register configuration, tensor checks and encoding in
+`src/vision_adapter.c`. The decoder must also support its feature layout and
+positions, and the chat template must preserve image order. The two Qwen
+connectors share preprocessing, the encoder and merged patch positions.
 
 ## Qwen4 behaviour and limits
 
@@ -157,6 +202,7 @@ For opencode, add the following entry to the provider map.
     "models": {
       "Qwen4-35B-A3B-abliterated-oQ4-mtp": {
         "name": "Qwen4 35B A3B oQ4-MTP (Quench)",
+        "capabilities": { "input": ["text", "image"] },
         "limit": { "context": 65536, "input": 57344, "output": 8192 },
         "variants": [{ "id": "off", "body": { "reasoning_effort": "off" } }]
       }
@@ -166,6 +212,13 @@ For opencode, add the following entry to the provider map.
 ```
 
 ## Tests
+
+`make vision-input-test` runs CPU checks on the Mac. Add `MODEL=...` and
+`IMAGE_REQUEST=...` to exercise the tower with a JSON array of messages
+containing one inline image. Against a running Qwen4 server, use
+`python3.15 tests/vision_server_test.py http://127.0.0.1:8090/v1 a.jpg "phrase in a" b.png "phrase in b"`
+with two distinct screenshots. It checks malformed inputs, transcription,
+streaming, a greedy repeat, two images in one request and text recovery. Keep the images local.
 
 Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratch and live server tests exercise the GPU. Follow the [working guide](../AGENTS.md) before running them. The Qwen4 stream tests do not substitute for the [DFlash2 replay checks](dflash-performance.md#how-to-reproduce).
 

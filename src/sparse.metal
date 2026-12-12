@@ -37,7 +37,12 @@ kernel void normalize_rope(device const B *x, device const B *weight,
     if (j < 64) {
       uint peer = j ^ 32u, frequency = j % 32;
       float u = B(float(x[base + peer]) * inv * (1.f + float(weight[peer])));
-      float angle = float(positions[row]) *
+      // Qwen4 interleaved M-RoPE sections [11,11,10]. For text
+      // both offsets are zero and the low 18 bits hold the position.
+      uint packed = uint(positions[row]);
+      uint offset = frequency % 3 == 1 ? ((packed >> 18) & 127u)
+                    : frequency % 3 == 2 ? (packed >> 25) : 0u;
+      float angle = float((packed & 0x3ffffu) + offset) *
                     (1.f / precise::pow(10000000.f, float(frequency) / 32.f));
       v = fma(v, fast::cos(angle), (j < 32 ? -u : u) * fast::sin(angle));
     }

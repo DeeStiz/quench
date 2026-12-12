@@ -6,6 +6,7 @@
 #include "adapter.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "vision.h"
 #include "dflash.h"
 
 #include <dispatch/dispatch.h>
@@ -626,6 +627,7 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   uint16_t hidden[8192];
   double start = now();
   qd_decoder *d = e->decoder;
+  qd_decoder_vision(d, NULL);
   if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
       qd_decoder_prefill(d, ids, count, chunks, n, &out[0], hidden, seconds))
     return decoder_error(e, "prefill");
@@ -1058,6 +1060,9 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
       return fail(e->error, sizeof e->error, "token ID outside the vocabulary");
   qd_decoder *d = e->decoder;
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
+  if (q->vision && (q->reuse || !qv_valid(q->vision, ids, count, QV_DIM)))
+    return fail(e->error, sizeof e->error, "invalid image request");
+  qd_decoder_vision(d, q->vision);
   // The deepest reusable state.
   uint32_t start = 0, source = QD_REUSE_NONE;
   snapshot *from = NULL;
@@ -1309,6 +1314,10 @@ select:
   } else {
     e->live_len = 0;
   }
+  if (q->vision) {
+    forget(e);
+    qd_decoder_vision(d, NULL);
+  }
   free(out);
   r->parked_bytes = parked_total(e, NULL, &r->parked);
   e->failed = 0;
@@ -1362,7 +1371,7 @@ static void qwen4_close(qd_adapter *a) {
 
 const qd_adapter_ops qd_qwen4_adapter_ops = {
     .arch = QD_ARCH_QWEN4,
-    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH,
+    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH | QD_CAP_IMAGE,
     .name = "qwen4",
     .open = qwen4_open,
     .close = qwen4_close,

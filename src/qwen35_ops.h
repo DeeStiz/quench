@@ -81,6 +81,9 @@ void q35_op_add_rmsnorm(q35_graph *g, uint32_t x, uint32_t r, uint32_t r2,
                         uint32_t rows);
 // In-place rotary embedding of the first rot channels of each head at
 // positions pos0 + row.
+void q35_op_mrope(q35_graph *g, uint32_t x, uint32_t heads,
+                  uint32_t head_stride, uint32_t row_stride,
+                  uint32_t positions, float theta, uint32_t rows);
 void q35_op_rope(q35_graph *g, uint32_t x, uint32_t heads,
                  uint32_t head_stride, uint32_t row_stride, uint32_t rot,
                  uint32_t pos0, float theta, uint32_t rows);

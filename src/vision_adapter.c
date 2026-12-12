@@ -1,0 +1,85 @@
+// Resolve a connector once per catalog entry, without loading its weights.
+// A text-only export may retain a full vision_config.
+#include "vision_input.h"
+#include <stdio.h>
+#include <string.h>
+
+static int field(json_t *obj, const char *name) {
+  json_int_t x = json_integer_value(json_object_get(obj, name));
+  return x > 0 && x < 1000000 ? (int)x : 0;
+}
+
+static int qwen_config(json_t *config, qv_connector *c) {
+  json_t *v = json_object_get(config, "vision_config");
+  json_t *text = json_object_get(config, "text_config");
+  json_t *rope = json_object_get(text, "rope_parameters");
+  json_t *sec = json_object_get(rope, "mrope_section");
+  const char *act = json_string_value(json_object_get(v, "hidden_act"));
+  int d = field(v, "hidden_size"), heads = field(v, "num_heads");
+  if (!d || !heads || d % heads || !act || strcmp(act, "gelu_pytorch_tanh") ||
+      field(v, "patch_size") != 16 || field(v, "in_channels") != 3 ||
+      field(v, "temporal_patch_size") != 2 ||
+      field(v, "spatial_merge_size") != 2 ||
+      field(v, "num_position_embeddings") != 2304 ||
+      json_array_size(json_object_get(v, "deepstack_visual_indexes")) ||
+      field(config, "image_token_id") != QV_PAD ||
+      field(config, "vision_start_token_id") != 248053 ||
+      field(config, "vision_end_token_id") != 248054 ||
+      json_is_true(json_object_get(config, "language_model_only")) ||
+      !json_is_true(json_object_get(rope, "mrope_interleaved")) ||
+      json_array_size(sec) != 3 ||
+      json_integer_value(json_array_get(sec, 0)) != 11 ||
+      json_integer_value(json_array_get(sec, 1)) != 11 ||
+      json_integer_value(json_array_get(sec, 2)) != 10 ||
+      field(text, "head_dim") != 256 ||
+      json_number_value(json_object_get(rope, "partial_rotary_factor")) != 0.25)
+    return 0;
+  c->width = d;
+  c->head = d / heads;
+  c->ff = field(v, "intermediate_size");
+  c->depth = field(v, "depth");
+  c->out = field(v, "out_hidden_size");
+  return c->out == field(text, "hidden_size");
+}
+
+static int qwen4(json_t *j, qv_connector *c) {
+  return qwen_config(j, c) && c->width == 1152 && c->depth == 27 &&
+         c->head == 72 && c->out == 2048 && c->ff == 4304;
+}
+
+static int qwen35(json_t *j, qv_connector *c) {
+  return qwen_config(j, c) && c->head == 64 && c->ff == 4 * c->width &&
+         ((c->width == 768 && c->depth == 12 && c->out == 1024) ||
+          (c->width == 1024 && c->depth == 24 && c->out == 2560));
+}
+
+// Both families use the same patch ordering and trained merger layout.
+// Each connector owns compatibility, weight verification and encoding.
+static const qd_vision_adapter_ops adapters[] = {
+    {QD_ARCH_QWEN4, qwen4, qv_qwen_weights, qv_qwen_encode},
+    {QD_ARCH_QWEN35, qwen35, qv_qwen_weights, qv_qwen_encode},
+};
+
+qv_connector qv_probe(qd_arch arch, const char *directory) {
+  for (size_t i = 0; i < sizeof adapters / sizeof *adapters; ++i) {
+    const qd_vision_adapter_ops *ops = adapters + i;
+    if (ops->arch != arch)
+      continue;
+    qv_connector c = {.ops = ops};
+    char path[4096], error[256];
+    if (snprintf(path, sizeof path, "%s/config.json", directory) >=
+        (int)sizeof path)
+      break;
+    json_t *j = json_load_file(path, 0, NULL);
+    int match = j && ops->config(j, &c);
+    json_decref(j);
+    if (!match)
+      break;
+    qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
+    int valid = ck && ops->weights(&c, ck);
+    qd_checkpoint_close(ck);
+    if (valid)
+      return c;
+  }
+  return (qv_connector){0};
+}
