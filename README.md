@@ -9,7 +9,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
-On the 48 GiB M5 Max, Qwen4-35B-A3B oQ4 with DFlash2 and NVFP4 KV returned the correct tool call on all 12 requests in the [cooled 65,536-token comparison](docs/adapter-qualification.md#qwen4-prefill-and-tool-latency). Median time to the first tool fragment fell from 13.205 to 13.083 seconds cold. Exact retries took 0.156 seconds on the new build. The cold target is 12 seconds. See [current status](docs/current-status.md) for longer prompts and the other adapters.
+On the 48 GiB M5 Max, [Qwen4 prefill](docs/adapter-qualification.md#qwen4-expert-row-gather) now uses 128 MiB less scratch at 8,192 and 65,536 prompt IDs. With DFlash2 and NVFP4 KV, all 24 tool requests returned the correct call. The fastest cold request took 12.672 seconds. The 12-second target remains open. See [current status](docs/current-status.md) for the paired results and memory conditions.
 
 ## Build and run
 

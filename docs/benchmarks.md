@@ -12,6 +12,8 @@ Native output is judged for accuracy against pinned oMLX with `tools/check_accur
 
 The [latency experiments](adapter-qualification.md#latency-experiments) compare against `aefedf2`. Report model load separately from chat latency. For music, time the whole pipeline as well as the individual stages and compare the latent and waveform on identical codes.
 
+The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
+
 ## Adapter comparisons
 
 Build `make build/quench-generate build/chat_cli build/stages.metallib`. Run [adapter_bench.py](../tools/adapter_bench.py) inside an approved exclusive benchmark window. Choose a new output file each time.

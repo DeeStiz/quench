@@ -50,10 +50,21 @@ static inline void nvfp4_decode8_f32(uint w, float s, thread float4 &lo,
   hi = float4(b);
 }
 
+// Each nibble holds a sign, two exponent bits and one mantissa bit.
+// Put the low three bits in the least significant exponent fields and
+// the high mantissa bit of a half. Scaling by 2^14 corrects the exponent
+// bias, including the E2M1 subnormal (0.5). Keep the scale multiply last.
 static inline vec<half, 8> nvfp4_decode8_h(uint w, half hs) {
-  half4 a = half4(NVFP4_PAIR[w & 255u], NVFP4_PAIR[(w >> 8) & 255u]) * hs;
-  half4 b = half4(NVFP4_PAIR[(w >> 16) & 255u], NVFP4_PAIR[w >> 24]) * hs;
-  return vec<half, 8>(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+  vec<half, 8> values;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    uint pair = w >> (4 * i);
+    uint bits = ((pair & 0x00070007u) << 9) | ((pair & 0x00080008u) << 12);
+    half2 v = (as_type<half2>(bits) * half(16384)) * hs;
+    values[i] = v.x;
+    values[i + 4] = v.y;
+  }
+  return values;
 }
 
 static inline float4 nvfp4_decode4_f32(ushort w, half hs) {

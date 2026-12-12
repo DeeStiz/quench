@@ -372,16 +372,16 @@ kernel void affine_staged_q4_glu(
                   weights, g, sg, lane, up, up_scales, up_biases);
 }
 
-// Single-pass 64-gate + 64-up fused SwiGLU: loads each 64x64 activation tile
-// of `packed` ONCE into registers and reuses it for both gate (buffer 0) and
-// up (buffer 1), cutting packed DRAM reads in half (67 -> 33.5 MiB/layer).
-// Bit-exact to affine_staged_q4_glu. Grid: (n / 64, bound, 1), width 128.
+// Gather each activation from its original token row and reuse it for both
+// gate and up. The output stays in expert order for the down projection.
+// Grid: (n / 64, bound, 1), width 128.
 kernel void affine_staged_q4_glu_dual(
     device const B *x, device const FileWord *gate,
     device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
     device B *out, device const uint *owner, device const uint *runs,
     device const FileWord *up, device const FileBF16 *up_scales,
-    device const FileBF16 *up_biases, constant uint *p [[buffer(15)]],
+    device const FileBF16 *up_biases, device const uint *source,
+    constant uint *p [[buffer(15)]],
     uint3 g [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -457,8 +457,8 @@ kernel void affine_staged_q4_glu_dual(
   uint2 at = fragment_coord(lane);
   bool active = sg * 16 < limit;
   uint input_row = active ? row + sg * 16 + at.y : 0;
-  device const B *x0 = x + ulong(input_row) * k + at.x;
-  device const B *x1 = x0 + 8 * ulong(k);
+  device const B *x0 = x + ulong(source[input_row]) * k + at.x;
+  device const B *x1 = x + ulong(source[input_row + 8]) * k + at.x;
   B4 current[4][2];
   F8 acc_g[4], acc_u[4];
 #pragma clang loop unroll(full)

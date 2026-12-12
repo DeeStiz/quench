@@ -74,3 +74,5 @@ All 18 processes matched the 256 output IDs and verification statistics of the f
 The [follow-up comparison](adapter-qualification.md#qwen4-intermediate-prefill-chunks) covers the final-layer cache writes, draft acceptance and complete output IDs on two prompt lengths. Only fast DFlash2 prefill chunks with more than eight rows and another chunk pending can omit the unused final query, attention output and feed-forward work.
 
 The [next prefill trials](adapter-qualification.md#qwen4-prefill-and-tool-latency) cover chunk size, affine projection reads, expert input packing and time to the first correct tool delta.
+
+[Expert row gather and NVFP4 prefill](adapter-qualification.md#qwen4-expert-row-gather) reduced graph scratch by 128 MiB at 8,192 and 65,536 prompt IDs. Replay checks cover both KV modes and the 131,072-ID retry.

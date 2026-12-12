@@ -1818,19 +1818,30 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t runs = alloc(m, (bound + 1) * 4);
   OP(m, tile == 16 ? "expert_offsets16" : "expert_offsets",
      B(counts, base, owner, total, runs), NONE, 1, 1, 1, 1);
-  uint32_t packed = alloc(m, (uint64_t)capacity * HIDDEN * 2);
-  OP(m, "pack_tokens", B(x, ids, ordinal, base, packed, inverse), NONE,
-     rows * 8, 1, 1, 32);
+  uint32_t packed = 0, source = 0;
+  if (tune && m->fast_decode) {
+    source = alloc(m, capacity * 4);
+    FLAT(m, "expert_row_map", B(ids, ordinal, base, counts, source, inverse),
+         rows * 8, P(rows * 8, tile));
+  } else {
+    packed = alloc(m, (uint64_t)capacity * HIDDEN * 2);
+    OP(m, "pack_tokens", B(x, ids, ordinal, base, packed, inverse), NONE,
+       rows * 8, 1, 1, 32);
+  }
   const affine *g = &e->expert[0], *u = &e->expert[1];
   uint32_t act;
   if (tune) {
     if (g->bits != 4 || u->bits != 4 || g->group != u->group)
       return (void)fail(m, "the routed gate/up projections are not Q4");
     act = alloc(m, (uint64_t)capacity * g->n * 2);
-    OP(m, m->fast_decode ? "affine_staged_q4_glu_dual" : "affine_staged_q4_glu",
-       B(packed, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b),
-       P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1,
-       128);
+    if (m->fast_decode)
+      OP(m, "affine_staged_q4_glu_dual",
+         B(x, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b, source),
+         P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1, 128);
+    else
+      OP(m, "affine_staged_q4_glu",
+         B(packed, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b),
+         P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1, 128);
   } else {
     act = linear_grouped(m, packed, g, capacity, owner, runs, total, tile, bound);
     uint32_t up =

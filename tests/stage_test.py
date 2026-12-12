@@ -619,6 +619,78 @@ class StageTest(unittest.TestCase):
             d.read(owner, (40,), "uint32"), np.repeat(np.arange(248, 256), 5)
         )
 
+    def test_sparse_prefill_nvfp4_values(self):
+        # Every key has the same score and every token stores the same
+        # vector. The causal weighted mean must recover that vector, then
+        # the zero gate halves it. Cover all 256 pairs of E2M1 nibbles.
+        d, rows = self.d, 32
+        pairs = np.random.default_rng(231).permutation(256).astype(np.uint8).reshape(2, 128)
+        scales = np.tile(np.array([0.25, 0.5, 1, 2], np.float16), (2, 4))
+        values = np.zeros((2, rows, 160), np.uint8)
+        values[:, :, :128] = pairs[:, None, :]
+        values[:, :, 128:] = scales.view(np.uint8)[:, None, :]
+        query = d.upload(np.zeros((rows, 16, 256), np.uint16))
+        gate = d.upload(np.zeros((rows, 16, 512), np.uint16))
+        selected = d.upload(np.tile(np.arange(512, dtype=np.uint32), (rows, 1)))
+        keys = d.upload(np.zeros_like(values))
+        out = d.alloc(rows * 4096 * 2)
+        d.op("attention_selected_fast_q4", [query, keys, d.upload(values), selected, gate, out],
+             [0, rows, rows], (rows, 2, 1), 64)
+        d.run()
+        bits = d.read(out, (rows, 2, 8, 256), "uint16")
+        actual = (bits.astype(np.uint32) << 16).view(np.float32)
+        lut = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
+        codes = np.stack([pairs & 15, pairs >> 4], axis=2).reshape(2, 256)
+        expected = lut[codes] * np.repeat(scales, 16, axis=1) * .5
+        np.testing.assert_array_equal(actual, np.broadcast_to(expected[None, :, None], actual.shape))
+
+    def test_expert_row_gather_matches_packed_glu(self):
+        d, rng = self.d, np.random.default_rng(97)
+        rows, k, n, group = 65, 2048, 64, 64
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        def projection():
+            shape = (8, n, k // group)
+            return [d.upload(rng.integers(0, 2**32, (8, n, k // 8), dtype=np.uint32)),
+                    d.upload(bf16(rng.uniform(0.001, 0.01, shape))),
+                    d.upload(bf16(rng.uniform(-0.1, 0, shape)))]
+
+        # All eight experts get a full run and a one-row tail. Different
+        # atomic arrival orders make the two halves of each SIMD tile
+        # gather unrelated token rows.
+        tokens = bf16(rng.standard_normal((rows, k)))
+        x, gate, up = d.upload(tokens), projection(), projection()
+        ids = np.tile(np.arange(8, dtype=np.uint32), rows)
+        ranks = np.stack([rng.permutation(rows) for _ in range(8)], axis=1).astype(np.uint32)
+        counts = d.upload(np.pad(np.full(8, rows, dtype=np.uint32), (0, 248)))
+        for tile in (16, 32):
+            stride = 64 + tile
+            capacity = 8 * stride
+            expected = ids * stride + ranks.ravel()
+            mapping = np.zeros(capacity, np.uint32)
+            mapping[expected] = np.arange(len(ids)) // 8
+            base, owner, used, runs = [d.alloc(1024) for _ in range(4)]
+            source = d.upload(np.full(capacity, rows - 1, np.uint32))
+            inverse = d.alloc(len(ids) * 4)
+            d.op("expert_offsets16" if tile == 16 else "expert_offsets",
+                 [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+            d.flat("expert_row_map", [d.upload(ids), d.upload(ranks), base, counts, source, inverse],
+                   len(ids), len(ids), tile)
+            old, new = [d.alloc(capacity * n * 2) for _ in range(2)]
+            params = [k, n, capacity, group, 32 // tile, 1]
+            d.op("affine_staged_q4_glu", [d.upload(tokens[mapping]), *gate, old, owner, runs, *up],
+                 params, (1, 16, 1), 128)
+            d.op("affine_staged_q4_glu_dual", [x, *gate, new, owner, runs, *up, source],
+                 params, (1, 16, 1), 128)
+            d.run()
+            np.testing.assert_array_equal(d.read(inverse, ids.shape, "uint32"), expected)
+            np.testing.assert_array_equal(d.read(source, mapping.shape, "uint32"), mapping)
+            reference = d.read(old, (capacity, n), "uint16")
+            self.assertTrue(np.any(reference))
+            np.testing.assert_array_equal(d.read(new, (capacity, n), "uint16"), reference)
+
     def test_staged_projection_matches_tile_kernel(self):
         d = self.d
         # Three 32-row tiles exercise a full 64-row tile and a half tile.
