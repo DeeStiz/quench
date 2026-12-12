@@ -2,8 +2,10 @@
 // channels]; a 1-D signal is height = length, width = 1). Shared by the ACE
 // decoder and future vocoders and codecs; nothing here is model-specific.
 // Host recorders and their parameter packing live in audio_dsp.c.
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_simdgroup>
 #include <metal_stdlib>
+#include <metal_tensor>
 using namespace metal;
 
 #define QA_P constant uint *p [[buffer(15)]]
@@ -24,6 +26,133 @@ using namespace metal;
 // Grid: x = ceil(Cout / 64), y = ceil(rows of the largest phase / 64),
 // z = SH * SW; 128 threads.
 enum { QA_TILE = 64, QA_K = 16, QA_BS = QA_TILE + 4 };
+
+// Optional M5 tensor path. Each SIMD group computes 16 rows by 64
+// channels. Cast only the two matrix operands to half, keeping accumulator,
+// bias, residual and output in F32. Cin is divisible by 16 and Cout by 64.
+kernel void qa_conv2d_fast(device const float *x [[buffer(0)]],
+                          device const float *w [[buffer(1)]],
+                          device const float *bias [[buffer(2)]],
+                          device const float *res [[buffer(3)]],
+                          device float *y [[buffer(4)]], QA_P,
+                          uint3 g [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+  const uint B = p[0], H = p[1], W = p[2];
+  const uint Cin = p[3] & 0xffffu, Cout = p[3] >> 16;
+  const uint KH = p[4] & 0xffu, KW = (p[4] >> 8) & 0xffu;
+  const uint SH = (p[4] >> 16) & 0xffu, SW = p[4] >> 24;
+  const uint PH = p[5] & 0xffu, PW = (p[5] >> 8) & 0xffu, flags = p[5] >> 16;
+  const uint HO = p[6], WO = p[7];
+  const bool transposed = flags & 1u;
+  const uint rt = g.z / SW, rf = g.z % SW;
+  if (rt >= HO || rf >= WO)
+    return;
+  const uint HT = (HO - rt + SH - 1) / SH, WT = (WO - rf + SW - 1) / SW;
+  const uint M = B * HT * WT;
+  const uint row0 = g.y * QA_TILE, col0 = g.x * QA_TILE;
+  if (row0 >= M)
+    return;
+
+  // Taps of this phase along each axis.
+  int shiftT, shiftF, dirT, dirF;
+  uint firstT, firstF, stepT, stepF, countT, countF;
+  if (transposed) {
+    firstT = (rt + PH) % SH, shiftT = int((rt + PH) / SH), stepT = SH, dirT = -1;
+    firstF = (rf + PW) % SW, shiftF = int((rf + PW) / SW), stepF = SW, dirF = -1;
+    countT = firstT < KH ? (KH - firstT + SH - 1) / SH : 0;
+    countF = firstF < KW ? (KW - firstF + SW - 1) / SW : 0;
+  } else {
+    firstT = firstF = 0, stepT = stepF = 1, dirT = dirF = 1;
+    shiftT = -int(PH), shiftF = -int(PW);
+    countT = KH, countF = KW;
+  }
+
+  using namespace mpp::tensor_ops;
+  uint lane = tid & 31, quad = lane >> 2;
+  uint dx = ((quad & 2) | (lane & 1)) * 4, dy = (quad & 4) | ((lane >> 1) & 3);
+  uint base = row0 + sg * 16;
+  if (base >= M)
+    return;
+  uint batch[2], t[2], f[2];
+  for (uint h = 0; h < 2; h++) {
+    uint r = base + dy + 8 * h;
+    batch[h] = r / (HT * WT);
+    t[h] = (r / WT) % HT;
+    f[h] = r % WT;
+  }
+  constexpr auto spec = matmul2d_descriptor(
+      16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> op;
+  auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+  auto right = op.get_right_input_cooperative_tensor<half, half, float>();
+  auto acc0 = op.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  auto acc1 = op.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  for (uint i = 0; i < 16; ++i) {
+    acc0[i] = 0;
+    acc1[i] = 0;
+  }
+  for (uint mt = 0; mt < countT; ++mt) {
+    uint kt = firstT + stepT * mt;
+    for (uint mf = 0; mf < countF; ++mf) {
+      uint kf = firstF + stepF * mf;
+      long off[2];
+      for (uint h = 0; h < 2; ++h) {
+        int qt = int(t[h]) + shiftT + dirT * int(mt);
+        int qf = int(f[h]) + shiftF + dirF * int(mf);
+        off[h] = batch[h] < B && uint(qt) < H && uint(qf) < W
+                     ? long(((ulong(batch[h]) * H + uint(qt)) * W + uint(qf)) * Cin)
+                     : -1;
+      }
+      for (uint k = dx; k < Cin; k += 16) {
+#pragma clang loop unroll(full)
+        for (uint h = 0; h < 2; ++h) {
+          half4 a = off[h] < 0 ? half4(0) :
+              half4(*(device const float4 *)(x + off[h] + k));
+          for (uint c = 0; c < 4; ++c)
+            left[h * 4 + c] = a[c];
+        }
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 2; ++j) {
+#pragma clang loop unroll(full)
+          for (uint h = 0; h < 4; ++h) {
+            uint co = col0 + dy + j * 32 + h * 8;
+            ulong wi = ((ulong(co) * KH + kt) * KW + kf) * Cin + k;
+            half4 b = half4(*(device const float4 *)(w + wi));
+            for (uint c = 0; c < 4; ++c)
+              right[h * 4 + c] = b[c];
+          }
+          if (j == 0)
+            op.run(left, right, acc0);
+          else
+            op.run(left, right, acc1);
+        }
+      }
+    }
+  }
+  uint HR = (HO + SH - 1) / SH, WR = (WO + SW - 1) / SW;
+  for (uint h = 0; h < 2; ++h) {
+    if (batch[h] >= B)
+      continue;
+    uint ot = rt + SH * t[h], of = rf + SW * f[h];
+    ulong yi = ((ulong(batch[h]) * HO + ot) * WO + of) * Cout;
+    ulong si = ((ulong(batch[h]) * HR + t[h]) * WR + f[h]) * Cout;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+      uint co = col0 + dx + j * 16;
+      float4 v;
+      for (uint c = 0; c < 4; ++c) {
+        uint index = (j % 2) * 8 + h * 4 + c;
+        v[c] = j < 2 ? acc0[index] : acc1[index];
+      }
+      if (flags & 2u)
+        v += *(device const float4 *)(bias + co);
+      if (flags & 4u)
+        v += *(device const float4 *)(res + si + co);
+      *(device float4 *)(y + yi + co) = v;
+    }
+  }
+}
 
 kernel void qa_conv2d_f32(device const float *x [[buffer(0)]],
                           device const float *w [[buffer(1)]],

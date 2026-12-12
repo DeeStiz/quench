@@ -1,7 +1,7 @@
 // build/quench-decode: ACE-Music audio latents to a WAV file.
 //
 //   quench-decode --model <decoder dir> --latent <latent.npy | raw.f32> -o out.wav
-//                 [--pcm16 | --pcm24] [--start-sample N] [--metallib PATH]
+//                 [--pcm16 | --pcm24] [--fast-decoder] [--start-sample N] [--metallib PATH]
 //   quench-decode --model <decoder dir> --check
 //
 // --check validates config.json and every weights.safetensors header entry
@@ -27,7 +27,7 @@ static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
 
 static void usage(void) {
   fprintf(stderr,
-          "usage: quench-decode --model DIR --latent FILE -o OUT.wav [--pcm16 | --pcm24]\n"
+          "usage: quench-decode --model DIR --latent FILE -o OUT.wav [--pcm16 | --pcm24] [--fast-decoder]\n"
           "                     [--start-sample N] [--metallib build/stages.metallib]\n"
           "       quench-decode --model DIR --check\n");
 }
@@ -104,6 +104,7 @@ static int sink(void *context, const float *stereo, size_t samples) {
 int main(int argc, char **argv) {
   const char *model = NULL, *latent_path = NULL, *out = NULL;
   const char *metallib = "build/stages.metallib";
+  int fast_decoder = 0;
   qa_wav_format format = QA_WAV_FLOAT32;
   unsigned long long start = 0;
   int check = 0;
@@ -125,7 +126,9 @@ int main(int argc, char **argv) {
         usage();
         return 2;
       }
-    } else if (!strcmp(a, "--pcm16"))
+    } else if (!strcmp(a, "--fast-decoder"))
+      fast_decoder = 1;
+    else if (!strcmp(a, "--pcm16"))
       format = QA_WAV_PCM16;
     else if (!strcmp(a, "--pcm24"))
       format = QA_WAV_PCM24;
@@ -188,6 +191,7 @@ int main(int argc, char **argv) {
     stage_close();
     return 1;
   }
+  ace_decoder_fast(d, fast_decoder);
   double t1 = now();
   int status = 1;
   // 48 kHz: samples_per_latent at 25 latent frames per second.

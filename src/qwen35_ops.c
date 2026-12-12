@@ -11,6 +11,8 @@
 // Slot counts and writable slots, as declared in src/qwen35_ops.metal
 // (tests/qwen35_signature_test.py checks this table against the source).
 static const qd_signature q35_signatures[] = {
+    {"q35_affine_embed", 5, BIT(4), 0},
+    {"q35_affine_linear", 5, BIT(4), 0},
     {"q35_embed", 3, BIT(2), 0},
     {"q35_rmsnorm", 3, BIT(2), 0},
     {"q35_add_rmsnorm", 6, BIT(4) | BIT(5), 0},
@@ -37,6 +39,7 @@ static const qd_signature q35_signatures[] = {
 };
 
 static const char *const q35_kernels[] = {
+    "q35_affine_embed",  "q35_affine_linear",
     "q35_embed",         "q35_rmsnorm",       "q35_add_rmsnorm",
     "q35_rope",          "q35_kv_append",     "q35_attention",
     "q35_gate_mul",      "q35_swiglu",        "q35_conv_silu",
@@ -132,6 +135,34 @@ void q35_op_linear_range(q35_graph *g, uint32_t x, uint32_t w, uint32_t y,
                          uint32_t y_row, uint32_t y_col) {
   EMIT(g, "q35_linear_range", B(x, w, y), B(K, N, M, w_row, y_row, y_col),
        up(N, 8), up(M, 8), 1, 128);
+}
+
+void q35_matrix_embed(q35_graph *g, uint32_t ids, q35_matrix w, uint32_t out,
+                      uint32_t H, uint32_t rows) {
+  if (!w.bits)
+    q35_op_embed(g, ids, w.weight, out, H, rows);
+  else
+    EMIT(g, "q35_affine_embed", B(ids, w.weight, w.scales, w.biases, out),
+         B(H, w.bits, w.group), up(H / 8, 128), rows, 1, 128);
+}
+
+void q35_matrix_range(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                      uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                      uint32_t y_row, uint32_t y_col) {
+  if (!w.bits)
+    q35_op_linear_range(g, x, w.weight, y, K, N, M, w_row, y_row, y_col);
+  else
+    EMIT(g, "q35_affine_linear", B(x, w.weight, w.scales, w.biases, y),
+         B(K, N, M, w_row, y_row, y_col, w.bits, w.group), up(N, 8),
+         up(M, 8), 1, 128);
+}
+
+void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                       uint32_t K, uint32_t N, uint32_t M) {
+  if (!w.bits)
+    q35_op_linear(g, x, w.weight, y, K, N, M);
+  else
+    q35_matrix_range(g, x, w, y, K, N, M, 0, N, 0);
 }
 
 void q35_op_rmsnorm(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,

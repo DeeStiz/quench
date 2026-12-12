@@ -1,6 +1,6 @@
 // Qwen3.5 hybrid language model (Qwen3_5ForConditionalGeneration /
 // Qwen3_5ForCausalLM, model_type qwen3_5 / qwen3_5_text): GatedDeltaNet and
-// gated GQA attention blocks, dense SiLU-GLU MLP, BF16 weights, with the
+// gated GQA attention blocks, dense SiLU-GLU MLP, BF16 or affine weights, with the
 // optional ACE-Music loop sidecar (loop/config.json, loop/weights.safetensors,
 // loop/initial_state.safetensors).
 //
@@ -19,6 +19,7 @@ enum {
   Q35_MAX_VISITS = 512,
   Q35_MAX_EOS = 8,
   Q35_MAX_FILES = 64,
+  Q35_MAX_DIMS = 5, // includes the ignored vision patch convolution
 };
 
 typedef struct {
@@ -92,7 +93,7 @@ typedef struct {
   uint32_t file;   // index into q35_manifest.files
   uint64_t offset; // absolute file offset of the payload
   uint64_t bytes;
-  uint32_t dims, shape[4];
+  uint32_t dims, shape[Q35_MAX_DIMS];
   char dtype[8];
   uint32_t bits, scale_index, bias_index; // packed affine matrices only
   int role; // nonzero once the manifest bound it

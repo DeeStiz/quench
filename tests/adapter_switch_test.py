@@ -6,7 +6,7 @@ import subprocess
 import sys
 from urllib.request import urlopen
 
-from server_test import post
+from server_test import post, stream
 
 
 def catalog(base, active):
@@ -34,9 +34,23 @@ def main(base):
     assert status == 200 and json.loads(text)["model"] == "nem", text
     subprocess.run([sys.executable, "tests/nemotron_h_server_test.py", base, "nem",
                     "--broken-model", "missing"], check=True)
-    for model in ("ink", "qw", "nem", "ink", "qw", "nem"):
+    # Compare the full greedy response across visits. Time the second switch
+    # from the client's request through the first nonempty streamed delta.
+    expected = {}
+    for model in ("ink", "qw", "nem"):
         status, text = post(base, dict(body, model="quench/" + model), timeout=120)
         assert status == 200 and json.loads(text)["model"] == "quench/" + model, text
+        choice = json.loads(text)["choices"][0]
+        message = choice["message"]
+        expected[model] = (message.get("reasoning_content") or "",
+                           message.get("content") or "", choice["finish_reason"])
+        catalog(base, model)
+    for model in ("ink", "qw", "nem"):
+        reasoning, content, calls, finish, usage, first = stream(
+            base, dict(body, model="quench/" + model))
+        assert first is not None and not calls and usage, (model, first, calls, usage)
+        assert (reasoning, content, finish) == expected[model], (model, content, expected)
+        print(f"{model} switch to first delta {first:.3f} s", flush=True)
         catalog(base, model)
 
 

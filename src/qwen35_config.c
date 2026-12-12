@@ -381,12 +381,12 @@ int q35_read_header(const char *path, q35_header_visit visit, void *context,
     json_t *shape = json_object_get(t, "shape");
     json_t *range = json_object_get(t, "data_offsets");
     uint64_t width = dtype ? dtype_size(dtype) : 0;
-    if (!width || !json_is_array(shape) || json_array_size(shape) > 4 ||
+    if (!width || !json_is_array(shape) || json_array_size(shape) > Q35_MAX_DIMS ||
         !json_is_array(range) || json_array_size(range) != 2) {
       st = fail(error, error_size, "%s: %s: unsupported entry", path, key);
       break;
     }
-    uint64_t dims[4] = {0}, count = 1;
+    uint64_t dims[Q35_MAX_DIMS] = {0}, count = 1;
     uint32_t nd = (uint32_t)json_array_size(shape);
     for (uint32_t i = 0; i < nd && !st; ++i) {
       json_t *d = json_array_get(shape, i);
@@ -397,7 +397,7 @@ int q35_read_header(const char *path, q35_header_visit visit, void *context,
         dims[i] = (uint64_t)json_integer_value(d);
     }
     json_t *b0 = json_array_get(range, 0), *b1 = json_array_get(range, 1);
-    if (!st && (!json_is_integer(b0) || !json_is_integer(b1) ||
+    if (!st && (count > UINT64_MAX / width || !json_is_integer(b0) || !json_is_integer(b1) ||
                 json_integer_value(b0) < 0 ||
                 json_integer_value(b1) < json_integer_value(b0) ||
                 (uint64_t)json_integer_value(b1) > payload ||
@@ -500,6 +500,10 @@ static int expect(checker *k, uint32_t dims, uint32_t d0, uint32_t d1,
   uint32_t want[3] = {d0, d1, d2};
   int ok = t->dims == dims && !strcmp(t->dtype, "BF16");
   size_t len = strlen(name);
+  // MLX exports the per-head decay vector in either BF16 or F32.
+  if (dims == 1 && t->dims == 1 && len >= 6 &&
+      !strcmp(name + len - 6, ".A_log") && !strcmp(t->dtype, "F32"))
+    ok = 1;
   uint32_t bits = k->c->quant_bits, group = k->c->quant_group;
   if (bits && dims == 2 && !strcmp(t->dtype, "U32") &&
       len > 7 && !strcmp(name + len - 7, ".weight")) {

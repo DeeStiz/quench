@@ -27,6 +27,7 @@ const qd_signature *qa_dsp_signatures(uint32_t *count);
 typedef struct {
   qd_op *ops;
   uint32_t count, capacity;
+  int fast_conv; // allow half operands for aligned wide convolutions
 } qa_ops;
 
 // A channels-last tensor view: a stage handle and its shape.

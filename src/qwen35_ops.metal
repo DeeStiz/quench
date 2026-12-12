@@ -8,7 +8,7 @@
 //
 // Rounding follows mlx_lm/models/qwen3_5.py and qwen3_next.py on BF16
 // activations: where MLX materializes a BF16 array the kernel rounds to BF16.
-// Projections are not here: they reuse quant_bf16_linear_small
+// Dense BF16 projections reuse quant_bf16_linear_small
 // (src/quant_decode.metal) or q35_linear_range below, which has the same
 // inner loop. Each kernel computes every row independently with a fixed
 // reduction order, so a prefill chunk gives the same bits as row-at-a-time.
@@ -301,7 +301,7 @@ kernel void q35_conv_silu(device const B *x, device const B *w,
 // half, k_scale in the high half, each a BF16). Grid (Hv, Dv / 4, 1),
 // width 128.
 kernel void q35_gdn_recur(device const B *conv, device const B *a,
-                          device const B *b, device const B *A_log,
+                          device const B *b, device const float *A_log,
                           device const B *dt_bias, device float *state,
                           device B *y, Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
   uint rows = p[0], Hk = p[1], Hv = p[2], Dk = p[3], Dv = p[4], xs = p[5];
@@ -314,7 +314,7 @@ kernel void q35_gdn_recur(device const B *conv, device const B *a,
   float s[8];
   for (uint i = 0; i < 8u; ++i)
     s[i] = i < per ? st[i] : 0.0f;
-  float decay_rate = exp(float(A_log[hv]));
+  float decay_rate = exp(A_log[hv]);
   float bias = float(dt_bias[hv]);
   for (uint t = 0; t < rows; ++t) {
     device const B *row = conv + ulong(t) * xs;
@@ -457,6 +457,76 @@ kernel void q35_linear_range(device const B *x, device const B *w, device B *y,
     float4 u1 = float4(*(device const B4 *)(wr0 + k + 4u));
     float4 v0 = float4(*(device const B4 *)(wr1 + k));
     float4 v1 = float4(*(device const B4 *)(wr1 + k + 4u));
+    for (uint r = 0; r < rows; ++r) {
+      device const B *xr = x + ulong(row0 + r) * K + k;
+      float4 x0 = float4(*(device const B4 *)(xr));
+      float4 x1 = float4(*(device const B4 *)(xr + 4u));
+      a0[r] = fma(x0.x, u0.x, fma(x0.y, u0.y, fma(x0.z, u0.z, fma(x0.w, u0.w,
+              fma(x1.x, u1.x, fma(x1.y, u1.y, fma(x1.z, u1.z, fma(x1.w, u1.w, a0[r]))))))));
+      a1[r] = fma(x0.x, v0.x, fma(x0.y, v0.y, fma(x0.z, v0.z, fma(x0.w, v0.w,
+              fma(x1.x, v1.x, fma(x1.y, v1.y, fma(x1.z, v1.z, fma(x1.w, v1.w, a1[r]))))))));
+    }
+  }
+  for (uint r = 0; r < rows; ++r) {
+    float s0 = simd_sum(a0[r]), s1 = simd_sum(a1[r]);
+    if (!lane) {
+      device B *yr = y + ulong(row0 + r) * p[4] + p[5];
+      yr[col0] = B(s0);
+      if (has1)
+        yr[col0 + 1u] = B(s1);
+    }
+  }
+}
+
+// Affine matrices stay packed. Eight consecutive values never cross a
+// group or word boundary at the start of a lane. Round to BF16 before
+// multiplication, exactly as for the expanded checkpoint.
+static inline void q35_unpack8(device const uint *w, device const B *scales,
+                               device const B *biases, ulong at, uint bits,
+                               uint group, thread B4 &lo, thread B4 &hi) {
+  float s = float(scales[at / group]), b = float(biases[at / group]);
+  uint word = w[at / (32 / bits)];
+  uint4 shift = uint4(0, 1, 2, 3) * bits;
+  uint upper = bits == 4 ? word >> 16 : w[at / 4 + 1];
+  uint mask = (1u << bits) - 1;
+  lo = B4(fma(float4((uint4(word) >> shift) & mask), float4(s), float4(b)));
+  hi = B4(fma(float4((uint4(upper) >> shift) & mask), float4(s), float4(b)));
+}
+
+kernel void q35_affine_embed(device const uint *ids, device const uint *w,
+                             device const B *scales, device const B *biases,
+                             device B *y, Q35_P, Q35_GROUP, Q35_TID) {
+  uint H = p[0], col = (g.x * 128 + tid) * 8;
+  if (col >= H)
+    return;
+  B4 lo, hi;
+  q35_unpack8(w, scales, biases, ulong(ids[g.y]) * H + col, p[1], p[2], lo, hi);
+  device B4 *out = (device B4 *)(y + ulong(g.y) * H + col);
+  out[0] = lo;
+  out[1] = hi;
+}
+
+// Same row ranges, lane order and reductions as q35_linear_range.
+// p[6:8] are the code width and affine group size.
+kernel void q35_affine_linear(device const B *x, device const uint *w,
+                              device const B *scales, device const B *biases,
+                              device B *y, Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint K = p[0], N = p[1], M = p[2];
+  uint col0 = g.x * 8u + sg * 2u;
+  uint row0 = g.y * 8u;
+  uint rows = min(8u, M > row0 ? M - row0 : 0u);
+  if (!rows || col0 >= N)
+    return;
+  bool has1 = (col0 + 1u) < N;
+  ulong row = ulong(p[3] + col0) * K;
+  float a0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float a1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (uint k = lane * 8u; k < K; k += 256u) {
+    B4 lo, hi, lo1, hi1;
+    q35_unpack8(w, scales, biases, row + k, p[6], p[7], lo, hi);
+    q35_unpack8(w, scales, biases, row + (has1 ? K : 0) + k, p[6], p[7], lo1, hi1);
+    float4 u0 = float4(lo), u1 = float4(hi);
+    float4 v0 = float4(lo1), v1 = float4(hi1);
     for (uint r = 0; r < rows; ++r) {
       device const B *xr = x + ulong(row0 + r) * K + k;
       float4 x0 = float4(*(device const B4 *)(xr));

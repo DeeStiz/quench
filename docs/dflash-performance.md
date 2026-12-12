@@ -68,3 +68,7 @@ All 18 processes matched the 256 output IDs and verification statistics of the f
 - The CPU selector test varies a proposal across 10,000 quantiles. Its width stays fixed and the 90% candidate appears 9,000 times. This targets one source of bias. It does not establish model-wide distributional parity.
 - The DFlash2 stream test exercises NVFP4 with 2,048-row chunks and BF16 with 513-row chunks, seeded exact replay, a parked 8,192-token mark, a fork at 9,371, greedy retries and continuation after a shorter retry. Compare all IDs and draft counts against fresh, equally split prompts.
 - The initial NAX draft projection experiment changed a greedy reasoning output at zero-based ID 128. Interleaved routed experts and parallel offsets with 16-row tiles on partial chunks gave no consistent timing advantage in the exploratory runs. None of these experiments ship.
+
+## Intermediate chunks
+
+The [follow-up comparison](adapter-qualification.md#qwen4-intermediate-prefill-chunks) covers the final-layer cache writes, draft acceptance and complete output IDs on two prompt lengths. Only fast DFlash2 prefill chunks with more than eight rows and another chunk pending can omit the unused final query, attention output and feed-forward work.

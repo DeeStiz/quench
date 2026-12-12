@@ -316,6 +316,16 @@ def gpu(args):
     guarded([*base, "--plan", plan, "--codes", d / "codes.json", "--dump", e, "-o", e / "song.wav"])
     assert (e / "song.wav").read_bytes() == (d / "song.wav").read_bytes(), "--codes WAV differs"
     print("--codes: the WAV equals the full run's byte for byte")
+    # The opt-in decoder rounds convolution inputs. Keep the FP32
+    # reference gate above and compare the same codes at both precisions.
+    fast = work / "fast.wav"
+    guarded([*base, "--plan", plan, "--codes", d / "codes.json", "--fast-decoder", "-o", fast])
+    rate, approx = wavfile.read(str(fast))
+    assert rate == 48000 and approx.shape == wav.shape and np.isfinite(approx).all()
+    err = approx.astype(np.float64) - wav
+    snr = 10 * math.log10(np.sum(wav.astype(np.float64) ** 2) / max(np.sum(err ** 2), 1e-300))
+    assert snr >= 50, snr
+    print(f"--fast-decoder: {snr:.1f} dB vs FP32 on identical codes")
     # Sampling.
     outs = []
     for seed in (7, 7, 8):

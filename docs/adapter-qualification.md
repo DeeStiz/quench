@@ -66,7 +66,7 @@ The synthetic suite passed eight decoder cases plus byte-exact partial seeks, in
 
 ### Qwen3.5 validation
 
-`make qwen35-chat-test` compares text and IDs against the installed ACE LM template and tokenizer. `make qwen35-parity-test` requires GPU isolation. The 107 oracle checks passed. Synthetic MLX affine Q4 g32, Q4 g64 and Q8 g128 matrices matched their expanded BF16 controls on all eight output IDs and all per-step logits. Missing biases were rejected. A synthetic plain checkpoint with the large vocabulary passed HTTP chat, streaming, sampling and tool rejection. No general-purpose trained Qwen3.5 checkpoint was installed for quality evaluation.
+`make qwen35-chat-test` compares text and IDs against the installed ACE LM template and tokenizer. `make qwen35-parity-test` requires GPU isolation. The 107 oracle checks passed. Synthetic MLX affine Q4 g32, Q4 g64 and Q8 g128 matrices matched their expanded BF16 controls on all eight output IDs and all per-step logits. Missing biases were rejected. A synthetic plain checkpoint with the large vocabulary passed HTTP chat, streaming, sampling and tool rejection. The [later real-weight check](#packed-qwen35-matrices) uses a plain text checkpoint.
 
 ### Qwen4 context and prefill
 
@@ -101,3 +101,45 @@ On a 4,096-position NVFP4 server with strict names and tokenizer caching, [the s
 | Nemotron-H | 4.49 | 0.100 | 4.385 | 0.031 | 4.344 |
 
 The two-second goal remains open. Touching mapped pages in parallel took 37.91 and 40.20 seconds for the first two switches and was stopped. Caching the Metal compiler and pipelines across engines produced no consistent win. Neither experiment is enabled.
+
+## Engine follow-up
+
+### Qwen4 intermediate prefill chunks
+
+On the fast DFlash2 path, an intermediate chunk now stops the final attention layer after its K/V and index writes. Draft taps are captured before this point. The final chunk and MTP still run the full layer.
+
+Three alternating pairs of fresh `quench-generate` processes used the oQ4 and DFlash2 weights above, NVFP4 KV, copies, 2,048-row chunks, 32 outputs and the pinned [tool input](#cold-tool-retrieval) or its first 8,192 IDs. The baseline was `b703669`. Order was baseline/candidate, candidate/baseline, baseline/candidate. Each length matched all 32 IDs and accepted draft counts in every run.
+
+| Prompt IDs | Baseline first ID (s) | Candidate first ID (s) | Accepted | Peak footprint across both (GiB) |
+| ---: | --- | --- | ---: | ---: |
+| 8,192 | 1.844, 1.648, 1.684 | 1.544, 1.597, 1.660 | 19 | 1.56 |
+| 65,536 | 17.362, 19.954, 22.712 | 15.625, 17.120, 23.062 | 20 | 2.33 |
+
+Thermal codes stayed at 0 for the shorter input, rose from 0 to 1 on the third long run and stayed at 1. The last pair reversed the timing advantage. These data do not establish a sustained speedup. Host swap fell from 11,165.81 to 11,117.81 MiB. Process footprint excludes much file-backed memory.
+
+An additional baseline/candidate pair with 1,023-row chunks on the short prompt matched every ID across partial index blocks. The 131,072-ID [capacity replay](#qwen4-context-and-prefill) also matched all 129 outputs. The first HTTP pair with this change returned the correct Cedar call in 28 tokens at 14.512 s cold and 0.165 s on exact retry. The rebuilt candidate returned the same call in 28 tokens at 14.117 and 0.155 s, again reusing all 65,536 IDs on retry. Both cold times exceeded the 12 s target.
+
+### Switch read-ahead trial
+
+Two more six-switch runs used the [same test](#switching-costs). Each recovered from both missing-model requests. Advising the first 128 MiB of each large mapped span increased the second Qwen4 switch from 5.73 to 6.85 s. Inkling was 5.06 vs 5.05 s and Nemotron-H 5.13 vs 4.90 s. Read-ahead was dropped. The two-second target remains open.
+
+[The client test](../tests/adapter_switch_test.py) now compares a non-streamed reply on the first visit with the full streamed reply on the second visit, including reasoning and finish reason. All three matched. From request to first nonempty delta on the return visit, Inkling took 4.737 s, Qwen4 MTP 5.478 s and Nemotron-H 4.608 s. These times include prompt processing and the HTTP path.
+
+### Packed Qwen3.5 matrices
+
+The test checkpoint is `mlx-community/Qwen3.5-0.8B-4bit` at `da28692b5f139cb0ec58a356b437486b7dac7462`. Its single safetensors file has SHA-256 `f5a0d9dd3efa73510542a8023d610ff26be2b4b020d181cfc4bedaa1fcc5dd9e`. Run `make qwen35-checkpoint-test QWEN35_MODEL="$HOME/models/mlx-community/Qwen3.5-0.8B-4bit"` inside an approved isolated GPU window. The test writes a temporary expansion under `build/`, runs both engines in succession and exercises HTTP chat. This checks implementation parity for the text adapter. It does not grade language quality or exercise vision.
+
+With 128 positions and 16-row chunks, the packed and expanded engines matched 32 generated IDs and all 7,946,240 BF16 logits. Metal allocation at open fell from 1,527,398,400 to 446,480,384 bytes (70.8%). This is `currentAllocatedSize`, not process RSS or peak memory. The 512-position server passed greedy, streaming, seeded sampling and tool rejection checks and answered `4` to `2 + 2`. Its own Jinja template and tokenizer matched all 16 chat cases, with six invalid requests rejected. No vision layers ran.
+
+Synthetic Q4 and Q8 tests covered all three group sizes (32, 64 and 128), BF16 fallback matrices, full and restricted logits and rejection of missing biases. All 107 model checks, 37 op cases and 50 shared-session checks passed.
+
+### Mixed-precision audio
+
+Replayed the [saved 12-second piano latent](#decoder-work) with `quench-decode` in six fresh processes. Each run produced 576,000 stereo samples at 48 kHz. The three pairs ran FP32 first, fast first, then FP32 first. Wall times exclude loading, LM and DiT. Both modes reported 3,790.9 MiB device memory. Swap was 10,957.94 MiB at the measurement boundaries. The decoder CLI does not report thermal state.
+
+| Mode | Decode wall (s) | Median GPU (s) | Median wall (s) |
+| --- | --- | ---: | ---: |
+| `b703669` FP32 | 14.03, 14.25, 14.17 | 14.00 | 14.17 |
+| `--fast-decoder` | 1.05, 1.98, 1.73 | 1.38 | 1.73 |
+
+The median ratio was 8.2× on this latent. Each mode repeated its own WAV bytes in all three runs. The rebuilt default decoder also matched the baseline byte for byte in 14.15 s. The integrated synthetic test measured 53.5 dB against FP32 with identical codes. Partial seeks matched the corresponding full decode in each mode. The fast float WAV had SHA-256 `ffa76ad6e9964e1a3c5523e4a05e0c46212966049a3707e17d056deccb36040f`. Compared with FP32, the samples were finite with 62.92 dB SNR, 0.000179 absolute error at the 95th percentile and 0.000794 maximum absolute error. This measures numerical differences on one clip. Listening quality and end-to-end generation speed require separate evaluation. [Both CLIs](audio.md#decoder) retain FP32 by default.

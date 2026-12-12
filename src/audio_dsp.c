@@ -22,6 +22,7 @@ uint32_t stage_op_count(void);
 // Slot counts and writable slots, checked against audio_dsp.metal by
 // tests/audio_dsp_test.py.
 static const qd_signature qa_signatures[] = {
+    {"qa_conv2d_fast", 5, BIT(4), 0},
     {"qa_conv2d_f32", 5, BIT(4), 0},
     {"qa_conv2d_narrow_f32", 5, BIT(4), 0},
     {"qa_activation_f32", 4, BIT(3), 0},
@@ -119,7 +120,8 @@ static int conv_record(qa_ops *list, qa_tensor x, const qa_conv *c,
     return 0;
   }
   uint64_t rows = (uint64_t)x.batch * ((ho + sh - 1) / sh) * ((wo + sw - 1) / sw);
-  op->kernel = "qa_conv2d_f32";
+  op->kernel = list->fast_conv && c->in_channels % 16 == 0 && c->out_channels % 64 == 0
+                   ? "qa_conv2d_fast" : "qa_conv2d_f32";
   op->groups[0] = (c->out_channels + 63) / 64;
   op->groups[1] = (uint32_t)((rows + 63) / 64);
   op->groups[2] = sh * sw;

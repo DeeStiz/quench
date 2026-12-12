@@ -32,7 +32,8 @@ class Op(ct.Structure):
 
 
 class Ops(ct.Structure):
-    _fields_ = [("ops", ct.POINTER(Op)), ("count", ct.c_uint32), ("capacity", ct.c_uint32)]
+    _fields_ = [("ops", ct.POINTER(Op)), ("count", ct.c_uint32), ("capacity", ct.c_uint32),
+                ("fast_conv", ct.c_int)]
 
 
 class Tensor(ct.Structure):
@@ -218,8 +219,9 @@ class Device:
         size = int(np.prod(shape))
         return np.ctypeslib.as_array(ct.cast(self.lib.stage_data(h), F), (size,)).reshape(shape).copy()
 
-    def run(self, record, what=""):
+    def run(self, record, what="", fast=False):
         ops = Ops()
+        ops.fast_conv = fast
         assert record(ct.byref(ops)) == 0, f"recording failed: {what}"
         assert self.lib.qa_submit(ct.byref(ops)) >= 0
         self.lib.qa_ops_free(ct.byref(ops))
@@ -255,6 +257,9 @@ def check_conv(dev, rng):
     worst = 0.0
     cases = [
         # batch, h, w, cin, cout, kernel, stride, pad, transposed, bias, residual
+        (2, 5, 7, 32, 128, (3, 3), (1, 1), (1, 1), False, True, True),
+        (1, 7, 8, 64, 64, (4, 4), (2, 2), (1, 1), True, False, True),
+        (2, 3, 16, 16, 64, (3, 8), (1, 4), (1, 2), True, True, False),
         (2, 5, 7, 13, 70, (3, 3), (1, 1), (1, 1), False, True, True),
         (1, 33, 1, 128, 96, (1, 1), (1, 1), (0, 0), False, True, False),     # bottleneck-like 1-D
         (1, 9, 6, 20, 64, (3, 1), (1, 1), (1, 0), False, False, True),
@@ -287,13 +292,22 @@ def check_conv(dev, rng):
         yb = dev.empty((batch, ho, wo, cout))
         conv = Conv(wb, bb, cin, cout, k[0], k[1], s[0], s[1], p[0], p[1])
         fn = lib.qa_conv_transpose2d if transposed else lib.qa_conv2d
-        dev.run(lambda ops: fn(ops, Tensor(xb, batch, h, wd, cin), ct.byref(conv), rb,
-                               Tensor(yb, batch, ho, wo, cout)),
-                (batch, h, wd, cin, cout, k, s, p, transposed))
-        got = dev.read(yb, (batch, ho, wo, cout))
-        err = np.abs(got - ref).max() / np.abs(ref).max()
-        assert np.isfinite(got).all() and err < 1e-5, (batch, h, wd, cin, cout, k, s, p, transposed, err)
-        worst = max(worst, err)
+        def record(ops):
+            return fn(ops, Tensor(xb, batch, h, wd, cin), ct.byref(conv), rb,
+                      Tensor(yb, batch, ho, wo, cout))
+
+        for fast in (False, True):
+            shape = (batch, h, wd, cin, cout, k, s, p, transposed, fast)
+            dev.run(record, shape, fast=fast)
+            got = dev.read(yb, (batch, ho, wo, cout))
+            if fast and cin % 16 == 0 and cout % 64 == 0:
+                ref = conv_reference(x.astype(np.float16), w.astype(np.float16),
+                                     b, p, s, transposed, (ho, wo))
+                if has_res:
+                    ref += up
+            err = np.abs(got - ref).max() / np.abs(ref).max()
+            assert np.isfinite(got).all() and err < 1e-5, (shape, err)
+            worst = max(worst, err)
     # Rejected shapes record nothing.
     ops = Ops()
     bad = Conv(0, NONE, 3, 4, 3, 3, 1, 1, 1, 1)

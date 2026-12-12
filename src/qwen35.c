@@ -1,5 +1,5 @@
 // Qwen3.5 architecture adapter (QD_ARCH_QWEN35): GatedDeltaNet + gated GQA
-// attention hybrid with a dense SiLU-GLU MLP and BF16 weights, plus the
+// attention hybrid with a dense SiLU-GLU MLP and BF16 or affine weights, plus the
 // optional ACE-Music loop sidecar (src/qwen35.h). Implements
 // qd_qwen35_adapter_ops over the shared Metal 4 runtime (stage_device.m),
 // the barrier planner (decode_graph.c) and the op helpers in qwen35_ops.c.
@@ -68,11 +68,14 @@ enum {
 };
 
 typedef struct {
-  uint32_t in_norm, post_norm, gate, up, down;
+  uint32_t in_norm, post_norm;
+  q35_matrix gate, up, down;
   // GatedDeltaNet
-  uint32_t qkv, z, a, b, a_log, dt_bias, conv_w, gnorm, out;
+  q35_matrix qkv, z, a, b, out;
+  uint32_t a_log, dt_bias, conv_w, gnorm;
   // Attention
-  uint32_t q, k, v, o, q_norm, k_norm;
+  q35_matrix q, k, v, o;
+  uint32_t q_norm, k_norm;
 } q35_layer;
 
 typedef struct {
@@ -106,8 +109,8 @@ typedef struct {
   double bind_s, prewarm_s;
   uint32_t norm_flags;
 
-  uint32_t embed, head, norm_f;
-  uint32_t loop_proj, loop_scale, loop_decay, loop_initial;
+  q35_matrix embed, head, loop_proj;
+  uint32_t norm_f, loop_scale, loop_decay, loop_initial;
   q35_layer layer[Q35_MAX_LAYERS];
   uint16_t visits[Q35_MAX_VISITS];
   uint32_t visit_count;
@@ -248,7 +251,8 @@ static int bind_weights(q35_engine *e, const char *directory) {
   return st;
 }
 
-static int need(q35_engine *e, uint32_t *out, const char *fmt, ...) {
+static int bind_tensor(q35_engine *e, uint32_t *out, q35_matrix *matrix,
+                       const char *fmt, ...) {
   char name[256];
   va_list ap;
   va_start(ap, fmt);
@@ -257,49 +261,93 @@ static int need(q35_engine *e, uint32_t *out, const char *fmt, ...) {
   const q35_tensor *t = q35_manifest_find(&e->m, name);
   if (!t || !t->role)
     return fail(e->error, sizeof e->error, "missing Qwen3.5 tensor %s", name);
-  *out = e->handles[t - e->m.tensors];
+  uint32_t h = e->handles[t - e->m.tensors];
+  if (matrix) {
+    *matrix = (q35_matrix){.weight = h, .bits = t->bits, .group = e->c.quant_group};
+    if (t->bits) {
+      matrix->scales = e->handles[t->scale_index];
+      matrix->biases = e->handles[t->bias_index];
+    }
+  } else if (t->bits) {
+    return fail(e->error, sizeof e->error, "unexpected packed tensor %s", name);
+  } else {
+    *out = h;
+  }
   return 0;
 }
+
+// Keep exported F32 rates intact. Widen only the tiny per-head vector on
+// BF16 checkpoints, so the recurrence always reads F32 without a branch.
+static int bind_decay(q35_engine *e, uint32_t *out, uint32_t layer) {
+  char name[256];
+  snprintf(name, sizeof name, "%slayers.%u.linear_attn.A_log", e->m.prefix, layer);
+  const q35_tensor *t = q35_manifest_find(&e->m, name);
+  if (!t || !t->role)
+    return fail(e->error, sizeof e->error, "missing Qwen3.5 tensor %s", name);
+  uint32_t h = e->handles[t - e->m.tensors];
+  if (!strcmp(t->dtype, "F32")) {
+    *out = h;
+    return 0;
+  }
+  int wide = stage_buffer(e->c.v_heads * sizeof(float));
+  uint32_t *dst = wide > 0 ? stage_data((unsigned)wide) : NULL;
+  const uint16_t *src = stage_mapped_data(h);
+  if (!src)
+    src = stage_data(h);
+  if (!src || !dst)
+    return fail(e->error, sizeof e->error, "cannot widen %s", name);
+  for (uint32_t i = 0; i < e->c.v_heads; ++i)
+    dst[i] = (uint32_t)src[i] << 16;
+  *out = (uint32_t)wide;
+  return 0;
+}
+
+#define need(e, out, ...) bind_tensor(e, out, NULL, __VA_ARGS__)
+#define need_matrix(e, out, ...) bind_tensor(e, NULL, out, __VA_ARGS__)
 
 static int bind_roles(q35_engine *e) {
   const q35_config *c = &e->c;
   const char *P = e->m.prefix;
-  int err = need(e, &e->embed, "%sembed_tokens.weight", P) ||
+  int err = need_matrix(e, &e->embed, "%sembed_tokens.weight", P) ||
             need(e, &e->norm_f, "%snorm.weight", P);
   e->head = e->embed;
   if (!err && !c->tied)
-    err = need(e, &e->head, "lm_head.weight") &&
-          need(e, &e->head, "language_model.lm_head.weight");
+    err = need_matrix(e, &e->head, "lm_head.weight") &&
+          need_matrix(e, &e->head, "language_model.lm_head.weight");
   for (uint32_t l = 0; l < c->layers && !err; ++l) {
     q35_layer *L = &e->layer[l];
+#define M(field, suffix) need_matrix(e, &L->field, "%slayers.%u." suffix, P, l)
 #define W(field, suffix) need(e, &L->field, "%slayers.%u." suffix, P, l)
     err = W(in_norm, "input_layernorm.weight") ||
           W(post_norm, "post_attention_layernorm.weight") ||
-          W(gate, "mlp.gate_proj.weight") || W(up, "mlp.up_proj.weight") ||
-          W(down, "mlp.down_proj.weight");
+          M(gate, "mlp.gate_proj.weight") || M(up, "mlp.up_proj.weight") ||
+          M(down, "mlp.down_proj.weight");
     if (err)
       break;
     if (c->kind[l] == 'L')
-      err = W(qkv, "linear_attn.in_proj_qkv.weight") ||
-            W(z, "linear_attn.in_proj_z.weight") ||
-            W(a, "linear_attn.in_proj_a.weight") ||
-            W(b, "linear_attn.in_proj_b.weight") ||
-            W(a_log, "linear_attn.A_log") || W(dt_bias, "linear_attn.dt_bias") ||
+      err = M(qkv, "linear_attn.in_proj_qkv.weight") ||
+            M(z, "linear_attn.in_proj_z.weight") ||
+            M(a, "linear_attn.in_proj_a.weight") ||
+            M(b, "linear_attn.in_proj_b.weight") ||
+            bind_decay(e, &L->a_log, l) || W(dt_bias, "linear_attn.dt_bias") ||
             W(conv_w, "linear_attn.conv1d.weight") ||
             W(gnorm, "linear_attn.norm.weight") ||
-            W(out, "linear_attn.out_proj.weight");
+            M(out, "linear_attn.out_proj.weight");
     else
-      err = W(q, "self_attn.q_proj.weight") || W(k, "self_attn.k_proj.weight") ||
-            W(v, "self_attn.v_proj.weight") || W(o, "self_attn.o_proj.weight") ||
+      err = M(q, "self_attn.q_proj.weight") || M(k, "self_attn.k_proj.weight") ||
+            M(v, "self_attn.v_proj.weight") || M(o, "self_attn.o_proj.weight") ||
             W(q_norm, "self_attn.q_norm.weight") ||
             W(k_norm, "self_attn.k_norm.weight");
 #undef W
+#undef M
   }
   if (!err && e->loop.present)
-    err = need(e, &e->loop_proj, "projection.weight") ||
+    err = need_matrix(e, &e->loop_proj, "projection.weight") ||
           need(e, &e->loop_initial, "initial_state");
   return err ? -1 : 0;
 }
+
+#undef need_matrix
 
 static uint32_t zero_buf(q35_engine *e, size_t bytes) {
   int h = stage_buffer(bytes ? bytes : 16);
@@ -318,39 +366,6 @@ static float bf16_value(const uint8_t *p) {
   float f;
   memcpy(&f, &u, sizeof f);
   return f;
-}
-
-// Expand once, after all shards are mapped. The kernels and cache stay BF16.
-// Read bytes so unaligned tensors and little-endian nibble order agree.
-static int expand_affine(q35_engine *e) {
-  for (uint32_t i = 0; i < e->m.count; ++i) {
-    const q35_tensor *t = &e->m.tensors[i];
-    if (!t->bits)
-      continue;
-    const uint8_t *w = stage_mapped_data(e->handles[i]);
-    const uint8_t *scale = stage_mapped_data(e->handles[t->scale_index]);
-    const uint8_t *bias = stage_mapped_data(e->handles[t->bias_index]);
-    uint32_t group = e->c.quant_group, per_byte = 8 / t->bits;
-    if (!w || !scale || !bias || t->bytes > SIZE_MAX / (2 * per_byte))
-      return fail(e->error, sizeof e->error, "invalid affine data for %s", t->name);
-    size_t count = t->bytes * per_byte;
-    int h = stage_buffer(count * sizeof(uint16_t));
-    uint16_t *out = h < 0 ? NULL : stage_data((unsigned)h);
-    if (!out)
-      return fail(e->error, sizeof e->error, "cannot expand %s", t->name);
-    for (size_t j = 0; j < count; j += group) {
-      float a = bf16_value(scale + 2 * (j / group));
-      float b = bf16_value(bias + 2 * (j / group));
-      for (size_t x = j; x < j + group; ++x) {
-        uint32_t code = w[x / per_byte] >> (x % per_byte * t->bits);
-        out[x] = q35_bf16_bits(fmaf((float)(code & ((1u << t->bits) - 1)), a, b));
-      }
-    }
-    if (stage_seal_buffer((unsigned)h))
-      return fail(e->error, sizeof e->error, "cannot seal %s", t->name);
-    e->handles[i] = (uint32_t)h;
-  }
-  return 0;
 }
 
 // flash_loop._Loop: step = softplus(f32(dt_bias)); scale = bf16(step);
@@ -375,6 +390,8 @@ static int loop_constants(q35_engine *e) {
   }
   return 0;
 }
+
+#undef need
 
 static int alloc_state(q35_engine *e) {
   const q35_config *c = &e->c;
@@ -506,17 +523,17 @@ static uint32_t mixer_linear(q35_engine *e, q35_graph *g, uint32_t hn,
   uint32_t y = scratch_alloc(e, (uint64_t)rows * vd * 2);
   uint32_t gn = scratch_alloc(e, (uint64_t)rows * vd * 2);
   uint32_t r = scratch_alloc(e, (uint64_t)rows * H * 2);
-  q35_op_linear(g, hn, L->qkv, qkv, H, cd, rows);
-  q35_op_linear(g, hn, L->z, z, H, vd, rows);
-  q35_op_linear(g, hn, L->a, a, H, Hv, rows);
-  q35_op_linear(g, hn, L->b, b, H, Hv, rows);
+  q35_matrix_linear(g, hn, L->qkv, qkv, H, cd, rows);
+  q35_matrix_linear(g, hn, L->z, z, H, vd, rows);
+  q35_matrix_linear(g, hn, L->a, a, H, Hv, rows);
+  q35_matrix_linear(g, hn, L->b, b, H, Hv, rows);
   q35_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel,
                    cd);
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
   q35_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
                    c->k_heads, Hv, c->k_dim, c->v_dim, cd, 1e-6f);
   q35_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
-  q35_op_linear(g, gn, L->out, r, vd, H, rows);
+  q35_matrix_linear(g, gn, L->out, r, vd, H, rows);
   return r;
 }
 
@@ -534,9 +551,9 @@ static uint32_t mixer_attention(q35_engine *e, q35_graph *g, uint32_t hn,
   uint32_t att = scratch_alloc(e, (uint64_t)rows * Q * 2);
   uint32_t ga = scratch_alloc(e, (uint64_t)rows * Q * 2);
   uint32_t r = scratch_alloc(e, (uint64_t)rows * H * 2);
-  q35_op_linear(g, hn, L->q, qp, H, 2 * Q, rows);
-  q35_op_linear(g, hn, L->k, k, H, KV, rows);
-  q35_op_linear(g, hn, L->v, v, H, KV, rows);
+  q35_matrix_linear(g, hn, L->q, qp, H, 2 * Q, rows);
+  q35_matrix_linear(g, hn, L->k, k, H, KV, rows);
+  q35_matrix_linear(g, hn, L->v, v, H, KV, rows);
   q35_op_rmsnorm(g, qp, L->q_norm, qn, D, c->eps, e->norm_flags, rows * nh, nh,
                  2 * Q, 2 * D, Q, D);
   q35_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, e->norm_flags, rows * nkv, nkv,
@@ -547,7 +564,7 @@ static uint32_t mixer_attention(q35_engine *e, q35_graph *g, uint32_t hn,
   q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
                    nkv, D, (float)pow((double)D, -0.5), 0);
   q35_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
-  q35_op_linear(g, ga, L->o, r, Q, H, rows);
+  q35_matrix_linear(g, ga, L->o, r, Q, H, rows);
   return r;
 }
 
@@ -575,7 +592,7 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
   uint32_t write = e->loop.present ? scratch_alloc(e, (uint64_t)rows * H * 2)
                                    : 0;
   scratch_save(e);
-  q35_op_embed(&g, e->io_ids, e->embed, xa, H, rows);
+  q35_matrix_embed(&g, e->io_ids, e->embed, xa, H, rows);
   uint32_t x = xa;
   int normed = 0;
   for (uint32_t v = 0; v < e->visit_count && !g.failed && !e->error[0]; ++v) {
@@ -588,7 +605,7 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
       uint32_t proj = e->dummy, nx = x == xa ? xb : xa;
       if (d == 0) {
         proj = scratch_alloc(e, (uint64_t)rows * H * 2);
-        q35_op_linear(&g, x, e->loop_proj, proj, H, H, rows);
+        q35_matrix_linear(&g, x, e->loop_proj, proj, H, H, rows);
       }
       q35_op_loop_boundary(&g, x, proj, write, e->loop_initial, e->loop_scale,
                            e->loop_decay, nx, H, d == 0, e->loop.ortho, start,
@@ -609,10 +626,10 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
     uint32_t upb = scratch_alloc(e, (uint64_t)rows * I * 2);
     uint32_t act = scratch_alloc(e, (uint64_t)rows * I * 2);
     uint32_t down = scratch_alloc(e, (uint64_t)rows * H * 2);
-    q35_op_linear(&g, hn2, L->gate, gate, H, I, rows);
-    q35_op_linear(&g, hn2, L->up, upb, H, I, rows);
+    q35_matrix_linear(&g, hn2, L->gate, gate, H, I, rows);
+    q35_matrix_linear(&g, hn2, L->up, upb, H, I, rows);
     q35_op_swiglu(&g, gate, upb, act, rows * I);
-    q35_op_linear(&g, act, L->down, down, I, H, rows);
+    q35_matrix_linear(&g, act, L->down, down, I, H, rows);
     // Residual add fused with the next layer's input norm, unless the loop
     // boundary or the head comes next.
     int fuse = v + 1 < e->visit_count && core_entry(e, v + 1) < 0;
@@ -637,11 +654,11 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
     if (e->allow_count) {
       for (uint32_t i = 0; i < e->allow_count; ++i) {
         const qd_id_range *a = &e->allow_ranges[i];
-        q35_op_linear_range(&g, normed_last, e->head, e->logits, H,
+        q35_matrix_range(&g, normed_last, e->head, e->logits, H,
                             a->last - a->first + 1, 1, a->first, V, a->first);
       }
     } else {
-      q35_op_linear(&g, normed_last, e->head, e->logits, H, V, 1);
+      q35_matrix_linear(&g, normed_last, e->head, e->logits, H, V, 1);
     }
     q35_op_argmax(&g, e->logits, e->restricted ? e->allow : 0, e->pairs,
                   e->token, e->dummy, V, 0, 0, 0);
@@ -1142,7 +1159,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   }
   double t0 = now();
   if (!st)
-    st = bind_weights(e, directory) || expand_affine(e) || bind_roles(e) ||
+    st = bind_weights(e, directory) || bind_roles(e) ||
          (e->loop.present && loop_constants(e)) || alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->error);

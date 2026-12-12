@@ -241,7 +241,8 @@ def main():
             check(name + ".state", compare_bf16(dev.read(st, np.uint16), A("expect_state")),
                   max_ulp=0)
         elif op == "gdn_recur":
-            bufs = [dev.buffer(A(k)) for k in ("conv", "a", "b", "A_log", "dt_bias", "state")]
+            bufs = [dev.buffer(bf16_float(A(k)) if k == "A_log" else A(k))
+                    for k in ("conv", "a", "b", "A_log", "dt_bias", "state")]
             y = dev.buffer(nbytes=A("expect").nbytes)
             dev.run(lambda g: L.q35_op_gdn_recur(g, *bufs, y, c["rows"], c["Hk"], c["Hv"], c["Dk"],
                                                  c["Dv"], c["x_row"], f32(c["eps"])))

@@ -129,7 +129,9 @@ order and resident until exit.
 
     build/quench-music --model ~/models/ACE-Music-V1-Flash --caption "..." --lyrics "..." -o song.wav
                  [--seed N] [--greedy] [--plan FILE] [--codes FILE] [--max-duration S]
-                 [--steps N --sampler ab3 --cfg 1 --redo 16] [--dump DIR] [--dry-run]
+                 [--steps N --sampler ab3 --cfg 1 --redo 16] [--fast-decoder] [--dump DIR] [--dry-run]
+
+`--fast-decoder` opts into [mixed-precision convolutions](audio.md#decoder) for audio reconstruction. It changes the WAV samples and leaves the plan, codes and latent computation alone. Omit it to retain the FP32 reference path.
 
 1. Prompt: `ace_prepare_user_prompt` + "\n\n# Reference\nnone\nuse_abc: false" +
    `ace_build_chat_prompt`, encoded with the LM tokenizer (special tokens recognized).

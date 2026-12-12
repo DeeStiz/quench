@@ -44,6 +44,8 @@ int ace_decoder_check(const char *dir, char *error, size_t error_size);
 // against the shapes width implies) onto the open stage device. NULL on
 // failure, with a message.
 ace_decoder *ace_decoder_open(const char *dir, char *error, size_t error_size);
+// Opt in to half-precision convolution inputs and weights with float accumulation.
+void ace_decoder_fast(ace_decoder *d, int enabled);
 void ace_decoder_close(ace_decoder *d);
 const ace_decoder_config *ace_decoder_get_config(const ace_decoder *d);
 // Stage buffer bytes the decoder holds (weights and scratch).

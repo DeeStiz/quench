@@ -96,14 +96,19 @@ def main():
         if name == "multi":
             # A seek deep into the end-aligned chunk must be bit-exact, even
             # at a non-hop boundary and for a single remaining stereo sample.
-            for start in (len(got) - 41731, len(got) - 1):
-                suffix = work / "suffix.wav"
-                subprocess.run([args.decode, "--model", case["model"], "--latent",
-                                str(work / f"{name}.npy"), "-o", str(suffix),
-                                "--start-sample", str(start), "--metallib", args.metallib],
-                               check=True)
-                pcm, kind = read_wav(suffix)
-                assert kind == "float" and pcm.tobytes() == got[start:].tobytes()
+            for flags in ([], ["--fast-decoder"]):
+                cmd = [args.decode, "--model", case["model"], "--latent",
+                       str(work / f"{name}.npy"), "--metallib", args.metallib, *flags]
+                full = got
+                if flags:
+                    subprocess.run([*cmd, "-o", str(out)], check=True)
+                    full, kind = read_wav(out)
+                    assert kind == "float" and full.shape == got.shape and np.isfinite(full).all()
+                for start in (len(got) - 41731, len(got) - 1):
+                    suffix = work / "suffix.wav"
+                    subprocess.run([*cmd, "-o", str(suffix), "--start-sample", str(start)], check=True)
+                    pcm, kind = read_wav(suffix)
+                    assert kind == "float" and pcm.tobytes() == full[start:].tobytes()
     # PCM16: the same samples quantised as np.rint(x * 32768).clip(-32768, 32767).
     case = cases[0]
     name = case["case"]

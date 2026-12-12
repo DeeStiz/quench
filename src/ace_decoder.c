@@ -423,6 +423,10 @@ failed:
   return NULL;
 }
 
+void ace_decoder_fast(ace_decoder *d, int enabled) {
+  d->ops.fast_conv = enabled;
+}
+
 void ace_decoder_close(ace_decoder *d) {
   if (!d)
     return;
