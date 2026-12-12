@@ -117,8 +117,8 @@ VERIFY_ROWS = 8
 
 
 def three_rows_kernel(rows, n, bits):
-    """decode_build.c's three_rows_kernel: the 3- to 8-row kernels' arithmetic, two output rows a simdgroup."""
-    if not 3 <= rows <= VERIFY_ROWS or n % 4 or bits not in (4, 8):
+    """decode_build.c's three_rows_kernel: the 2- to 8-row kernels' arithmetic, two output rows a simdgroup."""
+    if not 2 <= rows <= VERIFY_ROWS or n % 4 or bits not in (4, 8):
         return None
     base = {3: "affine_vector_three", 4: "affine_vector_four"}.get(rows, f"affine_vector_n_{rows}")
     return f"{base}_q{bits}_r2"
@@ -625,7 +625,7 @@ class Stage:
                 return y
             if self.rows <= 8:
                 ids, inverse = self.route_map if grouped else (d.dummy, d.dummy)
-                if (self.rows >= 3 and getattr(d, "verify_rows", False) and grouped is None
+                if (self.rows >= 2 and bits in (4, 8) and getattr(d, "verify_rows", False) and grouped is None
                         and k % 512 == 0 and n % 8 == 0):
                     three = three_rows_kernel(self.rows, n, bits)
                     if three:
@@ -635,6 +635,10 @@ class Stage:
                              [k, n, bits, group_size], (n, 1, 1))
                     return y
                 if self.rows == 1 and grouped is None and k % 512 == 0 and bits in (4, 8):
+                    if bits == 8 and k in (2048, 4096) and n >= 2048:
+                        d.op("affine_split_q8", [x, w, scale, bias, y],
+                             [k, n, bits, group_size], (n, 1, 1), 128)
+                        return y
                     # Same per-row arithmetic as affine_vector, two simdgroups
                     # per threadgroup and several output rows per simdgroup.
                     per = 4 if k >= 4096 else 2

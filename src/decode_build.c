@@ -922,19 +922,21 @@ static const char *multi_row_kernel(uint32_t rows) {
   return names[rows];
 }
 
-// The verifier's projection of 3 to 8 rows with the bit width a compile-time
+// The verifier's projection of 2 to 8 rows with the bit width a compile-time
 // constant and two output rows a simdgroup sharing the activation loads: the
 // same arithmetic as affine_vector_three, affine_vector_four and
 // affine_vector_n_*. NULL when it does not apply.
 static const char *three_rows_kernel(uint32_t rows, uint32_t n, uint32_t bits) {
   static const char *const names[2][QD_VERIFY_ROWS + 1] = {
-      {[3] = "affine_vector_three_q4_r2", [4] = "affine_vector_four_q4_r2",
+      {[2] = "affine_vector_n_2_q4_r2",
+       [3] = "affine_vector_three_q4_r2", [4] = "affine_vector_four_q4_r2",
        [5] = "affine_vector_n_5_q4_r2", [6] = "affine_vector_n_6_q4_r2",
        [7] = "affine_vector_n_7_q4_r2", [8] = "affine_vector_n_8_q4_r2"},
-      {[3] = "affine_vector_three_q8_r2", [4] = "affine_vector_four_q8_r2",
+      {[2] = "affine_vector_n_2_q8_r2",
+       [3] = "affine_vector_three_q8_r2", [4] = "affine_vector_four_q8_r2",
        [5] = "affine_vector_n_5_q8_r2", [6] = "affine_vector_n_6_q8_r2",
        [7] = "affine_vector_n_7_q8_r2", [8] = "affine_vector_n_8_q8_r2"}};
-  if (rows < 3 || rows > QD_VERIFY_ROWS || n % 4 || (bits != 4 && bits != 8))
+  if (rows < 2 || rows > QD_VERIFY_ROWS || n % 4 || (bits != 4 && bits != 8))
     return NULL;
   return names[bits == 8][rows];
 }
@@ -983,7 +985,7 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
     }
     // Stage.linear under verify_rows: no short batched kernels.
     const char *three = three_rows_kernel(rows, n, a->bits);
-    if (rows >= 3 && k % 512 == 0 && n % 8 == 0 && three)
+    if (k % 512 == 0 && n % 8 == 0 && three)
       OP(m, three, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
          n / 4, 1, 1, 64);
     else if (rows >= 3 && k % 512 == 0 && n % 8 == 0)
@@ -1012,6 +1014,11 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   if (rows > 1) {
     OP(m, "affine_vector", B(x, a->w, a->s, a->b, y, m->dummy, m->dummy),
        P(k, n, a->bits, a->group, 0), n, rows, 1, 32);
+    return y;
+  }
+  if (a->bits == 8 && (k == 2048 || k == 4096) && n >= 2048) {
+    OP(m, "affine_split_q8", B(x, a->w, a->s, a->b, y),
+       P(k, n, a->bits, a->group), n, 1, 1, 128);
     return y;
   }
   uint32_t per = k >= 4096 ? 4 : 2;
