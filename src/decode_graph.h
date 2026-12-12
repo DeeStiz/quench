@@ -74,6 +74,7 @@ int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
 
 // remaining counts rows until the next save point or prompt end. Skip
 // DFlash taps that cannot survive until then and score only the last chunk.
+// Intermediate DFlash-only chunks need not produce output residuals.
 int qd_build_prefill_chunk(qd_model *m, uint32_t position, uint32_t bank,
                            uint32_t rows, uint32_t remaining, qd_op *ops,
                            uint32_t max, uint32_t *count);

@@ -71,6 +71,8 @@ static qd_id_range *ranges(json_t *a, uint32_t *count) {
   return r;
 }
 
+uint64_t stage_bytes(void);
+
 int main(void) {
   qd_engine *e = NULL;
   char *line = NULL;
@@ -100,10 +102,11 @@ int main(void) {
                          json_string_value(json_object_get(open, "metallib")), &o,
                          error, sizeof error);
       json_t *r = json_pack("{s:b}", "opened", e != NULL);
-      if (e)
+      if (e) {
+        json_object_set_new(r, "device_bytes", json_integer((json_int_t)stage_bytes()));
         json_object_set_new(r, "logical_layers",
                             json_integer(qd_engine_logical_layers(e)));
-      else
+      } else
         json_object_set_new(r, "error", json_string(error));
       char *text = json_dumps(r, JSON_COMPACT);
       puts(text);

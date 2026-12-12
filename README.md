@@ -4,12 +4,12 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
-| Stream chat, reasoning and tool calls | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports text chat without tools. One active model and one request at a time. |
+| Stream chat, reasoning and tool calls | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports text chat with [packed Q4 and Q8 weights](docs/adapter-qualification.md#packed-qwen35-matrices), without tools. One active model and one request at a time. |
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All four chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
-| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Synthetic GPU checks passed and a real checkpoint rendered 12 seconds of stereo audio. |
+| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Add `--fast-decoder` for [mixed-precision audio](docs/adapter-qualification.md#mixed-precision-audio). Decoding a saved 12-second latent took 1.73 seconds median. |
 
-The main performance target is Qwen4-35B-A3B oQ4 on a 48 GiB M5 Max. The [65,536-token tool test](docs/adapter-qualification.md#cold-tool-retrieval) returned the correct call on all eight requests. With DFlash2 and NVFP4 KV the first tool fragment arrived in 14.003 and 15.533 seconds cold, 0.156 and 0.164 seconds on exact retries. A [later check](docs/adapter-qualification.md#qwen4-context-and-prefill) took 17.892 seconds cold and 0.174 on retry. That build also replayed a 131,072-ID prompt exactly. The cold target is 12 seconds. See [current status](docs/current-status.md) for the tested settings, other workloads and remaining work.
+The main performance target is Qwen4-35B-A3B oQ4 on a 48 GiB M5 Max. The [65,536-token tool test](docs/adapter-qualification.md#cold-tool-retrieval) returned the correct call on all eight requests. With DFlash2 and NVFP4 KV the first tool fragment arrived in 14.003 and 15.533 seconds cold, 0.156 and 0.164 seconds on exact retries. [Two later pairs](docs/adapter-qualification.md#qwen4-intermediate-prefill-chunks) took 14.512 and 14.117 seconds cold, 0.165 and 0.155 on retry. Full replay matched all 129 outputs on a 131,072-ID prompt. The cold target is 12 seconds. See [current status](docs/current-status.md) for the tested settings, other workloads and remaining work.
 
 ## Build and run
 

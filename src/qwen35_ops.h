@@ -7,8 +7,8 @@
 //
 // Shapes are parameters: head counts, head dimensions (attention D <= 256,
 // % 32; GatedDeltaNet Dk <= 256, % 32; Dv % 4), rotary width, conv kernel
-// (<= 8). Linear layers use quant_bf16_linear_small (src/quant_decode.metal):
-// BF16 weights with 8-byte aligned rows and K % 8 == 0.
+// (<= 8). BF16 linear rows require 8-byte alignment and K % 8 == 0.
+// Packed affine rows have K divisible by the group size (32, 64 or 128).
 #ifndef QUENCH_QWEN35_OPS_H
 #define QUENCH_QWEN35_OPS_H
 
@@ -44,6 +44,18 @@ float q35_bf16_round(float v);
 enum { Q35_NORM_OFFSET = 1u, Q35_NORM_NO_WEIGHT = 2u };
 
 // out[r] = table[ids[r]] (BF16 rows of width H).
+typedef struct {
+  uint32_t weight, scales, biases, bits, group; // bits 0: BF16
+} q35_matrix;
+
+void q35_matrix_embed(q35_graph *g, uint32_t ids, q35_matrix w, uint32_t out,
+                      uint32_t H, uint32_t rows);
+void q35_matrix_range(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                      uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                      uint32_t y_row, uint32_t y_col);
+void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                       uint32_t K, uint32_t N, uint32_t M);
+
 void q35_op_embed(q35_graph *g, uint32_t ids, uint32_t table, uint32_t out,
                   uint32_t H, uint32_t rows);
 // y[M, N] = x[M, K] . W[N, K]^T.
@@ -90,6 +102,7 @@ void q35_op_swiglu(q35_graph *g, uint32_t gate, uint32_t up, uint32_t y,
 void q35_op_conv_silu(q35_graph *g, uint32_t x, uint32_t w, uint32_t state,
                       uint32_t y, uint32_t rows, uint32_t C, uint32_t K,
                       uint32_t x_row);
+// a_log contains one F32 log decay rate per value head.
 void q35_op_gdn_recur(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b,
                       uint32_t a_log, uint32_t dt_bias, uint32_t state,
                       uint32_t y, uint32_t rows, uint32_t Hk, uint32_t Hv,

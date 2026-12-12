@@ -45,6 +45,12 @@ qwen35-parity-test: build/quench-server build/qwen35_cli build/quench-generate b
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_affine_test.py "$(QWEN35_TMP)/model/plain"
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_server_test.py "$(QWEN35_TMP)/model/ace" "$(ACE_MODEL)/lm"
 
+# Opt-in real checkpoint control. Requires a single-file plain affine model.
+.PHONY: qwen35-checkpoint-test
+qwen35-checkpoint-test: build/qwen35_cli build/quench-server build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_checkpoint_test.py "$(QWEN35_MODEL)"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_server_test.py "$(QWEN35_MODEL)" "$(QWEN35_MODEL)" --trained
+
 .PHONY: qwen35-chat-test
 qwen35-chat-test: build/chat_cli
 	$(QWEN35_PYTHON) tests/qwen35_chat_test.py "$(ACE_MODEL)/lm"

@@ -1517,17 +1517,21 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
 // then partial sums over the keys (selected blocks once sparse from 32 rows,
 // 64-row tiles from 32 dense rows, else eight splits) and their gate.
 static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
-                                uint32_t start, uint32_t pos, uint32_t rows) {
-  uint32_t query = linear_large(m, x, &a->q, rows, IN_ATTENTION);
+                                uint32_t start, uint32_t pos, uint32_t rows,
+                                int cache_only) {
+  uint32_t query = cache_only ? 0 : linear_large(m, x, &a->q, rows, IN_ATTENTION);
   uint32_t key = linear_large(m, x, &a->k, rows, IN_ATTENTION);
   uint32_t value = linear_large(m, x, &a->v, rows, IN_ATTENTION);
   uint32_t total = start + rows;
   int sparse = total / 4 > 512;
   uint32_t raw = linear_large(m, x, sparse ? &a->index_full : &a->index, rows,
                               IN_ATTENTION);
-  uint32_t q = normalized_rows(m, query, a->q_norm, pos, 256, 16, 8192, 512, rows);
+  uint32_t q = cache_only ? 0 : normalized_rows(m, query, a->q_norm, pos,
+                                                 256, 16, 8192, 512, rows);
   uint32_t k = normalized_rows(m, key, a->k_norm, pos, 256, 2, 512, 256, rows);
   append_rows(m, a, k, value, raw, pos, start, rows, sparse ? 640 : 128);
+  if (cache_only)
+    return 0;
   uint32_t picks = m->dummy;
   if (sparse) {
     uint32_t width = (total / 4 + 31) / 32 * 32;
@@ -1590,7 +1594,7 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
 static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
                                 uint32_t start, uint32_t pos, uint32_t rows) {
   if (rows > 8)
-    return attention_large(m, a, x, start, pos, rows);
+    return attention_large(m, a, x, start, pos, rows, 0);
   uint32_t query = linear_rows(m, x, &a->q, 0, rows);
   uint32_t key = linear_rows(m, x, &a->k, 0, rows);
   uint32_t value = linear_rows(m, x, &a->v, 0, rows);
@@ -2013,7 +2017,8 @@ static inline uint32_t f32_bits(float v) {
 }
 
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
-                       uint32_t rows, int verify, int logits, int capture, qd_op *ops,
+                       uint32_t rows, int verify, int logits, int capture,
+                       int cache_tail, qd_op *ops,
                        uint32_t max, uint32_t *count) {
   *count = 0;
   m->error[0] = 0;
@@ -2080,6 +2085,14 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
           break;
         }
       }
+    }
+    // No following layer consumes this chunk's last attention output. DFlash
+    // has already captured any input tap. Keep K, V and the full sparse index
+    // projection identical, including the append at a partial block boundary.
+    if (cache_tail && i + 1 == m->layers && m->kinds[i] == QD_ATTENTION) {
+      attention_large(m, &l->attention, h.mixed, position, m->positions, rows, 1);
+      m->layer_start[m->layers] = m->op_count;
+      goto finish;
     }
     uint32_t branch = m->kinds[i] == QD_LINEAR
                           ? delta_block(m, &l->delta, h.mixed, bank, rows)
@@ -2170,6 +2183,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
       }
     }
   }
+finish:
   m->ops = NULL;
   m->verify_rows = m->capture = 0;
   if (m->error[0])
@@ -2256,13 +2270,13 @@ uint64_t qd_model_scratch_bytes(const qd_model *m) { return m->scratch_bytes; }
 
 int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
              uint32_t max, uint32_t *count) {
-  return build_trunk(m, position, bank, 1, 0, 1, 1, ops, max, count);
+  return build_trunk(m, position, bank, 1, 0, 1, 1, 0, ops, max, count);
 }
 
 int qd_build_prefill(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t rows, int logits, qd_op *ops, uint32_t max,
                      uint32_t *count) {
-  return build_trunk(m, position, bank, rows, 0, logits, 1, ops, max, count);
+  return build_trunk(m, position, bank, rows, 0, logits, 1, 0, ops, max, count);
 }
 
 int qd_prefill_layer(const qd_model *m, uint32_t op) {
@@ -2276,7 +2290,10 @@ int qd_build_prefill_chunk(qd_model *m, uint32_t position, uint32_t bank,
                            uint32_t rows, uint32_t remaining, qd_op *ops,
                            uint32_t max, uint32_t *count) {
   return build_trunk(m, position, bank, rows, 0, remaining == 0,
-                     remaining < QD_DFLASH_WINDOW, ops, max, count);
+                     remaining < QD_DFLASH_WINDOW,
+                     remaining && rows > 8 && m->has_dflash && !m->has_head &&
+                         m->fast_decode,
+                     ops, max, count);
 }
 
 int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
@@ -2290,7 +2307,7 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
   *count = 0;
   if (!m->prepared || (!m->has_head && !m->has_dflash))
     return fail(m, "no prepared draft head");
-  return build_trunk(m, position, bank, rows, 1, 0, 1, ops, max, count);
+  return build_trunk(m, position, bank, rows, 1, 0, 1, 0, ops, max, count);
 }
 
 // fuse_inputs: centered norms, the two Q8 FCs and their BF16 sum. The hidden

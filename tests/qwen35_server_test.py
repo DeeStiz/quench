@@ -1,4 +1,4 @@
-"""Probe plain Qwen3.5 chat using the wide-vocabulary synthetic fixture."""
+"""Probe plain Qwen3.5 chat using a synthetic fixture or a plain checkpoint."""
 import json
 from pathlib import Path
 import socket
@@ -25,11 +25,19 @@ def check(base):
             assert "[DONE]" in raw, raw
         else:
             assert json.loads(raw)["usage"]["completion_tokens"] > 0, raw
+    if "--trained" in sys.argv:
+        question = "What is 2 + 2? Reply with the number only."
+        status, raw = post(base, dict(body, messages=[dict(role="user", content=question)],
+                                      max_tokens=16), timeout=20)
+        assert status == 200, raw
+        reply = json.loads(raw)["choices"][0]["message"]["content"]
+        print("Qwen3.5 arithmetic reply", repr(reply))
+        assert reply and "4" in reply, raw
     assert post(base, dict(body, tools=[{"type": "function"}]))[0] == 400
 
 
 def run(root, fixture, tokenizer):
-    # Use ACE vocabulary IDs without its music loop or any real weights.
+    # Allow a synthetic fixture to borrow a compatible tokenizer.
     for name in ["config.json", "model.safetensors"]:
         (root / name).symlink_to((fixture / name).resolve())
     (root / "tokenizer.json").symlink_to((tokenizer / "tokenizer.json").resolve())
