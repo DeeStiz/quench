@@ -129,7 +129,6 @@ def measure_offset(args, model, weights, root, hashes, offset, policy):
                     pairs[layer].append({
                         "native_wall_s": native, "native_gpu_s": gpu, "reference_wall_s": reference,
                     })
-            peak = monitor.peak
         passed = all(
             result["routing"]["outside_exact_cutoff_tie"] == 0
             and all(field["outside"] == 0 for name, fields in result.items()
@@ -139,8 +138,8 @@ def measure_offset(args, model, weights, root, hashes, offset, policy):
         return {
             "parity_passed": passed,
             "parity": parity,
-            "peak_process_footprint_bytes": peak,
-            "host_swapout_delta": 0,
+            "peak_process_footprint_bytes": monitor.peak,
+            **monitor.report(),
             "layers": {
                 layer: {"pairs": runs, "median": {
                     field: median(r[field] for r in runs) for field in runs[0]

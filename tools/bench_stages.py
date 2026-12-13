@@ -216,8 +216,7 @@ def run_cases(args, model, weights, report, case_dir):
                     "process_metal_allocated_bytes": device.api.stage_bytes(),
                     "peak_process_footprint_bytes": monitor.peak,
                     "pressure_samples": monitor.count,
-                    "normal_pressure": True,
-                    "host_swapout_delta": 0,
+                    **monitor.report(),
                 }
                 receipt = {k: v for k, v in report.items() if k != "cases"}
                 receipt["case"] = case
@@ -294,8 +293,7 @@ def main():
     with MemoryProbe(api.stage_footprint) as monitor:
         passed = run_cases(args, model, weights, report, case_dir)
     report["run_memory"] = {
-        "normal_pressure": True,
-        "host_swapout_delta": 0,
+        **monitor.report(),
         "peak_process_footprint_bytes": monitor.peak,
         "samples": monitor.count,
     }

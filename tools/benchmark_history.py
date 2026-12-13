@@ -94,9 +94,14 @@ def gate_series(payload, meta):
         or "parity_passed" not in report
     ):
         return
+    # Preserve older archives that predate memory validity fields.
+    if report.get("run_memory", {}).get("memory_window_valid") is False:
+        return
     kind = "full_gate" if report["full_fixture_coverage"] else "stage_experiment"
     inventory = meta.get("bundle_inventory_sha256", "")
     for case, data in sorted(report["cases"].items()):
+        if data.get("memory_window_valid") is False:
+            continue
         pairs = data["pairs"]
         correct = [
             all(not f["outside"] for f in pair["outputs"].values())

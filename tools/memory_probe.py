@@ -1,5 +1,6 @@
 """Collect host pressure, swap and process-footprint evidence around a gate run."""
 
+import math
 import os
 import subprocess
 import sys
@@ -51,6 +52,7 @@ class MemoryProbe:
         self.peak = 0
         self.count = 0
         self.max_pressure = None
+        self.limit_hit = False
         self.swapout_delta = None
 
     def sample(self):
@@ -58,14 +60,29 @@ class MemoryProbe:
         self.max_pressure = max(self.max_pressure or 0, level)
         self.swapout_delta = swaps - self.initial
         current = self.footprint()
+        if not math.isfinite(current) or current <= 0:
+            raise RuntimeError(f"invalid footprint={current}")
         self.peak = max(self.peak, current)
         self.count += 1
-        if not current > 0:
-            raise RuntimeError(f"invalid footprint={current}")
         if level != 1 or swaps != self.initial or current > 28 * 2**30:
-            raise _MemoryLimit(
-                f"pressure={level}, swapout delta={swaps - self.initial}, footprint={current}"
+            failure = _MemoryLimit(
+                f"pressure={level}, swapout delta={self.swapout_delta}, footprint={current}"
             )
+            # An accuracy run can continue after a valid out-of-bounds sample.
+            # Keep watching for later peaks and actual sampling failures.
+            first = not self.limit_hit
+            self.limit_hit = True
+            if os.environ.get("QUENCH_ALLOW_PRESSURE") != "1":
+                raise failure
+            if first:
+                print(f"memory probe: {failure} (allowed)", file=sys.stderr)
+
+    def report(self):
+        return {
+            "normal_pressure": self.max_pressure == 1,
+            "host_swapout_delta": self.swapout_delta,
+            "memory_window_valid": self.count > 0 and not self.limit_hit and self.failed is None,
+        }
 
     def watch(self):
         try:
@@ -84,13 +101,7 @@ class MemoryProbe:
         return self
 
     def check(self):
-        # QUENCH_ALLOW_PRESSURE=1: report memory pressure and swapping on
-        # stderr instead of failing, for runs judged by their values (accuracy
-        # checks) rather than their timing.
         if self.failed is not None:
-            if isinstance(self.failed, _MemoryLimit) and os.environ.get("QUENCH_ALLOW_PRESSURE") == "1":
-                print(f"memory probe: {self.failed} (allowed)", file=sys.stderr)
-                return
             raise RuntimeError(f"invalid measurement window: {self.failed}") from self.failed
 
     def __exit__(self, exc_type, exc, tb):
