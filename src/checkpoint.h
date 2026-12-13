@@ -23,13 +23,18 @@ int qd_matches_draft_layout(const qd_draft_layout *layouts, const char *name,
 
 enum { QD_BACKBONE, QD_MTP, QD_PLE, QD_VISION, QD_COMPONENTS };
 
+// Typed layouts consumed directly by the native readers. Other supported
+// formats still pass through the generic checkpoint index.
+enum { QD_TYPE_OTHER, QD_TYPE_BF16, QD_TYPE_I64, QD_TYPE_U32 };
+
 typedef struct {
   char *name;
   uint32_t shard;  // index into the checkpoint's shard names
   uint64_t offset; // absolute file offset of the payload
   uint64_t bytes;
   uint64_t rows; // leading dimension; 1 for a scalar
-  uint8_t component, bf16;
+  uint32_t rank;
+  uint8_t component, dtype;
 } qd_tensor;
 
 typedef struct qd_checkpoint qd_checkpoint;

@@ -1,0 +1,61 @@
+// CPU only. Bind synthetic file metadata and placeholder handles, never a GPU.
+#include "../src/decode_graph.h"
+#include <assert.h>
+#include <stdio.h>
+
+static int attach(qd_decoder *d, const qd_ple_tables *t) {
+  return qd_decoder_ple(d, t->eos, t->multipliers, t->sizes, t->offsets,
+                        t->shards, t->fds, t->starts, t->strides, t->rows);
+}
+
+int main(int argc, char **argv) {
+  assert(argc == 2);
+  char error[256];
+  qd_ple_tables t;
+  if (qd_ple_tables_read(argv[1], &t, error, sizeof error)) {
+    fprintf(stderr, "%s\n", error);
+    return 1;
+  }
+  uint8_t kind = QD_LINEAR;
+  qd_model *m = qd_model_new(16, 1, &kind, 0);
+  const char *names[] = {"io.ids", "io.positions", "vocab.token",
+                         "ple.packed", "io.residual.0", "io.residual.1"};
+  assert(m);
+  for (unsigned i = 0; i < sizeof names / sizeof *names; ++i)
+    assert(!qd_bind(m, names[i], i, 1));
+  qd_decoder *d = qd_decoder_new(m);
+  assert(d && !attach(d, &t));
+
+  assert(!qd_decoder_start(d, 1, 0, 248044, 7));
+  assert(qd_decoder_start(d, 2, 1, 248320, 8));
+  assert(qd_decoder_start(d, 2, 1, 7, UINT32_MAX));
+  uint32_t position, bank, older, last;
+  qd_decoder_state(d, &position, &bank, &older, &last);
+  assert(position == 1 && bank == 0 && older == 248044 && last == 7);
+  t.multipliers[2] = UINT64_MAX;
+  assert(attach(d, &t));
+  t.multipliers[2] = 5;
+  t.eos = 248320;
+  assert(attach(d, &t));
+  t.eos = 248044;
+
+  // A valid 80-byte total does not imply compatible piece widths.
+  t.strides[0] = 60;
+  t.strides[1] = 12;
+  assert(attach(d, &t));
+  t.strides[0] = 64;
+  t.strides[1] = 8;
+  t.starts[0] = UINT64_MAX;
+  assert(attach(d, &t));
+  t.starts[0] = 0;
+  t.rows[0] = UINT64_MAX;
+  assert(attach(d, &t));
+  t.rows[0] = 16;
+  t.sizes[15] = UINT64_MAX;
+  assert(attach(d, &t));
+
+  qd_decoder_free(d);
+  qd_model_free(m);
+  qd_ple_tables_free(&t);
+  return 0;
+}

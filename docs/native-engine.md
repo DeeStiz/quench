@@ -27,6 +27,12 @@ Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`
 
 ## Decode loop
 
+Run `make ple-tables-test` for the Qwen4 n-gram reader and decoder metadata.
+The host checks the 248,320-ID vocabulary, history IDs, 16 contiguous head
+ranges and up to 256 partitions. Each packed row uses 64 bytes of U32
+codes and 8 bytes each of BF16 scales and biases. The multipliers, lengths
+and offsets are I64 vectors. The test uses a small temporary checkpoint.
+
 `src/decode_loop.c` runs greedy one-row decode steps over a prepared model. Each step:
 
 1. Hashes the token's 16 PLE n-gram rows and starts reading them on a background queue.

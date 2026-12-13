@@ -209,7 +209,7 @@ void qd_decoder_free(qd_decoder *d);
 const char *qd_decoder_error(const qd_decoder *d);
 // N-gram tables: 16 heads, the first 8 hash token pairs and the rest
 // triples. Shard s stores rows[s] rows as three file pieces (code, scales,
-// biases) at fds[3s + j], starts[3s + j], with strides[3s + j] bytes per row.
+// biases) at fds[3s + j], starts[3s + j], with strides of 64, 8 and 8 bytes per row.
 int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
                    const uint64_t *sizes, const uint64_t *offsets,
                    uint32_t shards, const int32_t *fds, const uint64_t *starts,
