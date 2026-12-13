@@ -1172,6 +1172,30 @@ class StageTest(unittest.TestCase):
         np.testing.assert_array_equal(d.read(out, expected.shape, "uint16"),
                                       np.asarray(expected.view(mx.uint16)))
 
+    def test_partition_gate_matches_each_bf16_channel(self):
+        rng = np.random.default_rng(76)
+        d = self.d
+        for rows, parts in ((1, 1), (3, 31), (8, 32), (6, 33), (2, 64), (4, 128), (1, 1024)):
+            heads = rows * 16
+            partial = rng.standard_normal((heads, parts, 258), dtype=np.float32)
+            partial[:, :, 256] *= 6
+            partial[:, :, 257] = 1 + np.abs(partial[:, :, 257])
+            # Empty partitions have no contribution. Keep the first nonempty.
+            partial[:, 1::5, :] = 0
+            partial[:, 1::5, 256] = -np.finfo(np.float32).max
+            query = rng.standard_normal((heads, 512), dtype=np.float32) * 4
+            inputs = [d.upload(partial), d.upload((query.view(np.uint32) >> 16).astype(np.uint16))]
+            size = heads * 256
+            ref, packed = [d.upload(np.full(size + 32, 0x7fc0, np.uint16)) for _ in range(2)]
+            begin = d.count()
+            d.op("attention_masked_gate", [*inputs, ref], [parts], (256, heads, 1))
+            d.op("attention_masked_gate4", [*inputs, packed], [parts], (8, heads, 1), 256)
+            d.run_range(begin, d.count())
+            got = d.read(packed, (size + 32,), np.uint16)
+            np.testing.assert_array_equal(got[:size], d.read(ref, (size,), np.uint16),
+                                          err_msg=f"{rows} rows, {parts} partitions")
+            self.assertTrue(np.all(got[size:] == 0x7fc0))
+
     def test_picked_partitions_match_masked_attention(self):
         # Partitions over the selected keys give the attention of the masked
         # plan, up to the order of the sums, at any context length.
