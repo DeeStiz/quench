@@ -6,6 +6,7 @@
 
 import http.client
 import json
+import socket
 import sys
 import time
 import urllib.error
@@ -108,6 +109,34 @@ def main() -> int:
     conn.close()
     check("chunked upload", response.status == 200 and chunked["choices"] == result["choices"]
           and chunked["usage"]["prompt_tokens"] == result["usage"]["prompt_tokens"])
+    # A client can finish sending without giving up the response.
+    multi = dict(plain, messages=[dict(role="user", content=(
+        "Print just the numbers 1 through 30 separated by spaces."))], max_tokens=82)
+    status, text = post(base, multi)
+    reference = json.loads(text)["choices"][0]
+    expected = reference["message"]["content"]
+    check("multi-token reply", status == 200 and expected and len(expected) > 8)
+    for streamed in (False, True):
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=60)
+        try:
+            payload = dict(multi, stream=streamed)
+            conn.request("POST", url.path + "/chat/completions", json.dumps(payload),
+                         {"Content-Type": "application/json"})
+            conn.sock.shutdown(socket.SHUT_WR)
+            with conn.getresponse() as response:
+                if streamed:
+                    events = [line[6:].strip() for line in response if line.startswith(b"data: ")]
+                    check("half-closed stream completed", events and events[-1] == b"[DONE]")
+                    choices = [c for e in events[:-1] for c in json.loads(e)["choices"]]
+                    content = "".join(c["delta"].get("content") or "" for c in choices)
+                    finish = choices[-1]["finish_reason"]
+                else:
+                    choice = json.load(response)["choices"][0]
+                    content, finish = choice["message"]["content"], choice["finish_reason"]
+                check(f"half-closed reply (stream={streamed})", response.status == 200
+                      and content == expected and finish == reference["finish_reason"])
+        finally:
+            conn.close()
     for key, value in (("stop", ""), ("stop", ["a", ""]), ("stop", "a\0b"),
                        ("stop", ["a"] * 5), ("stop", 3), ("max_tokens", 0),
                        ("max_completion_tokens", .5), ("temperature", 1e50),

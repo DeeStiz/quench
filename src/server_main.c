@@ -32,7 +32,6 @@
 #include <mach/mach.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -132,7 +131,7 @@ static void profile_memory(const char *event, double writes) {
 
 typedef struct {
   int fd;
-  int broken; // a write failed: the client has gone
+  int broken; // socket error or failed write
   int profile;
   double send_s;
 } connection;
@@ -155,17 +154,18 @@ static int send_all(connection *c, const char *data, size_t len) {
   return c->broken ? -1 : 0;
 }
 
-// The client closed its end (checked between verification blocks).
+// A client may finish writing and still be reading the response (RFC 9112
+// section 9.6). On Darwin even a write-half close reports POLLHUP. Check
+// for resets between blocks and let send_all detect failed writes.
 static int gone(connection *c) {
   if (c->broken)
     return 1;
-  struct pollfd p = {c->fd, POLLIN, 0};
-  if (poll(&p, 1, 0) > 0) {
-    char b;
-    ssize_t n = recv(c->fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (n == 0 || (p.revents & (POLLHUP | POLLERR)))
-      c->broken = 1;
-  }
+  int error = 0;
+  socklen_t size = sizeof error;
+  if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0)
+    c->broken = error != 0;
+  else if (errno != EINTR)
+    c->broken = 1;
   return c->broken;
 }
 
