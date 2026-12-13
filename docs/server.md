@@ -101,6 +101,10 @@ Only the primary loads at startup. On a switch the server opens the new tokenize
 
 Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text, inline images and video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
+Use a positive integer for either output limit. When both are present, `max_completion_tokens` wins. Omit the limits to use the remaining context. A request with `n` must ask for exactly one choice. Use a boolean for `stream` and integers for `seed` and `top_k`. Both `0` and `-1` disable top-k filtering. The server checks these options, sampling ranges and stop strings before switching to a requested model. Invalid values return HTTP 400.
+
+A stop can be a nonempty string or a list of up to four nonempty strings without null bytes. An empty list or `null` disables matching. The first completed match ends content in both streaming and ordinary responses. If multiple strings end at the same byte, the longest wins. The matched text is omitted. Completion usage counts through the token that completed the stop, excluding later tokens in the same speculative block.
+
 Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `usage.completion_tokens_details.reasoning_tokens` counts generated payload IDs inside reasoning, including truncated reasoning. Channel markers, end tokens, answers and tool calls are excluded. These IDs already count toward `completion_tokens`. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
@@ -247,7 +251,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 
 ## Qwen4 behaviour and limits
 
-- **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` and `seed` are honoured; `temperature` 0 is greedy, and `n` above 1 is refused.
+- **Sampling.** `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` and `seed` are honoured; `temperature` 0 is greedy, and only `n=1` is supported.
   - **Defaults.** Without these fields, the server's `--temperature`, `--top-p`, `--top-k` and `--presence-penalty` apply.
     - Thinking replies use 0.6, 0.95, 20 and presence penalty 0. The checkpoint suggests 1.0, but drafts then match the sampled ID less often: at 36,000 tokens, 64 tok/s against 87 at 0.55 and 102 greedy.
     - Non-thinking replies: the checkpoint's 0.7, 0.8, 20 and presence penalty 1.5.
@@ -315,6 +319,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make reuse-test MODEL=... PYTHON=...` | `qd_engine_stream` with reuse against a fresh engine with the same prefill chunk boundaries: snapshot reuse, an exact repeat, a cancelled request, an unrelated prompt in between, and continuing from the output (against one-row prefill of it) |
 | `make parking-pages-test` | CPU check for page ownership, cache byte mismatches, partial restores and eviction. No model or server interruption required. |
 | `make park-test MODEL=... PYTHON=...` | Exclusive GPU window. Includes shared NVFP4 branches, exact byte and slot limits, eviction and restoration. Save points: a prompt sharing 9,000 IDs of a 12,000-ID conversation restarts at 8,192 from the device or from parking, with the IDs and draft statistics of a fresh prompt; a rewritten 40,000-ID history restarts at 16,384. Two conversations alternating through one engine with parking give exactly the IDs and draft statistics each gives continued alone; a too-small budget parks nothing; one slot alternates two conversations and keeps only the newest; at about 2,000 and 10,000 IDs per conversation; then four interleaved conversations, the main one growing to 40,000 IDs, each turn continuing from its own state |
+| `make chat-request-test` | CPU checks for request validation and stop strings across chunk boundaries, overlaps and UTF-8 |
 | `make qwen4-sampler-test` | Host-only checks of full and shortlisted target distributions, wide ties, signed penalties and residual draws |
 | `make sampling-test MODEL=... PYTHON=...` | Sampling with `top_k` 1 gives the greedy IDs; a seed fixes the output and another changes it; an exact repeat samples the same IDs; a large presence penalty avoids repeats; a prompt leaving a held conversation keeps a save point there, and the next one restarts from it with a fresh engine's IDs |
 | `make loop-test` | The reasoning loop guard finds restated lines and passes varied reasoning, lists and repeated code lines |

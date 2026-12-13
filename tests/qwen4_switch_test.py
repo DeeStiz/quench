@@ -20,6 +20,11 @@ def main():
            "--port", str(args.port), "--strict-model", "--kv-cache", "nvfp4"]
     flag = ["--alt-dflash", "candidate=" + args.drafter]
     alt = ["--alt-model", "candidate=" + args.alternate]
+    for name, value in (("--port", "65536"), ("--park", "-1"), ("--park-gib", "17179869184"),
+                        ("--keep-warm", "-1"), ("--top-p", "1.01"), ("--temperature", "1e50"),
+                        ("--presence-penalty", "nan"), ("--top-k", "4294967296"), ("--top-k", "7x")):
+        result = subprocess.run(cmd + [name, value], capture_output=True, timeout=15)
+        assert result.returncode == 2 and name.encode() in result.stderr.splitlines()[0], result
     for bad in (["--alt-dflash", "candidate"], ["--alt-dflash", "candidate="],
                 ["--alt-dflash", "unknown=x"], ["--alt-dflash", "original=x"],
                 flag + flag):

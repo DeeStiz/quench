@@ -82,6 +82,27 @@ def main() -> int:
           repr(reply["choices"][0]["message"]))
 
     check("thinking disabled", reply["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0)
+    # Both stops occur in the same decoded token. Their order in the
+    # request must not change the response, including streamed deltas.
+    plain = dict(messages=[dict(role="user", content="Reply with exactly the word: hello")],
+                 reasoning_effort="none", temperature=0, max_tokens=15)
+    for stops in (["o", "e"], ["e", "o"]):
+        body = dict(plain, stop=stops)
+        status, text = post(base, body)
+        result = json.loads(text)
+        choice = result["choices"][0]
+        check(f"first stop {stops}", status == 200 and choice["message"]["content"] == "h"
+              and choice["finish_reason"] == "stop" and result["usage"]["completion_tokens"] == 1)
+        _, content, calls, finish, usage, _ = stream(base, body)
+        check(f"streamed first stop {stops}", content == "h" and not calls and finish == "stop"
+              and usage["completion_tokens"] == 1)
+    for key, value in (("stop", ""), ("stop", ["a", ""]), ("stop", "a\0b"),
+                       ("stop", ["a"] * 5), ("stop", 3), ("max_tokens", 0),
+                       ("max_completion_tokens", .5), ("temperature", 1e50),
+                       ("top_k", 2**32), ("presence_penalty", -1e50), ("stream", 1)):
+        status, text = post(base, dict(plain, **{key: value}))
+        check(f"reject {key}={value!r}", status == 400 and
+              json.loads(text)["error"]["type"] == "invalid_request_error", text[:120])
     # Truncation inside a thought counts every payload ID, even before UTF-8 flush.
     body = dict(messages=[dict(role="user", content="Prove there are infinitely many primes.")],
                 reasoning_effort="xhigh", max_tokens=4, temperature=0)

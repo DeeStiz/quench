@@ -17,13 +17,16 @@
 // prompts and continues from the longest one the next prompt extends.
 #include "adapter.h"
 #include "chat.h"
+#include "chat_request.h"
 #include "vision_input.h"
 #include "engine.h"
 #include "tuning.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <float.h>
 #include <limits.h>
+#include <math.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <netinet/in.h>
@@ -41,7 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_STOPS = 4, MAX_MODELS = 8 };
+enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_MODELS = 8 };
 
 typedef struct {
   qd_arch arch;
@@ -67,8 +70,8 @@ typedef struct {
   uint32_t park;   // conversations kept in host memory
   double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
-  // Default sampling for requests that leave it out (negative: unset, so
-  // thinking and non-thinking replies take their own defaults).
+  // A negative temperature, top_p or top_k means unset. Presence may
+  // be signed, so its unset sentinel is NaN.
   double temperature, top_p, presence;
   long top_k;
 } config;
@@ -368,11 +371,8 @@ typedef struct {
   json_t *calls;
   uint32_t call_count;
   // Stop strings over the content.
-  char *stops[MAX_STOPS];
-  uint32_t stop_count;
-  size_t longest_stop;
-  qc_buf pending;
-  int stopped_by_string, ended;
+  qc_stops stops;
+  int ended, parse_failed;
   uint32_t generated;
   // The reasoning loop guard: once the reasoning loops, the next block's
   // last ID becomes </think> so the model moves on to its answer.
@@ -417,20 +417,8 @@ static void flush_sse(reply *x) {
   }
 }
 
-static void out_reasoning(void *context, const char *text, size_t len) {
+static void deliver_content(void *context, const char *text, size_t len) {
   reply *x = context;
-  if (x->loop)
-    qc_loop_feed(x->loop, text, len);
-  if (x->stream) {
-    if (x->sse_content.len)
-      flush_sse(x);
-    qc_buf_put(&x->sse_reasoning, text, len);
-  } else {
-    qc_buf_put(&x->reasoning, text, len);
-  }
-}
-
-static void deliver_content(reply *x, const char *text, size_t len) {
   if (!len)
     return;
   if (x->stream) {
@@ -442,37 +430,32 @@ static void deliver_content(reply *x, const char *text, size_t len) {
   }
 }
 
-// Content passes through the stop strings, holding back a possible start.
+static void out_reasoning(void *context, const char *text, size_t len) {
+  reply *x = context;
+  if (x->stops.stopped)
+    return;
+  qc_stops_flush(&x->stops, deliver_content, x);
+  if (x->loop)
+    qc_loop_feed(x->loop, text, len);
+  if (x->stream) {
+    if (x->sse_content.len)
+      flush_sse(x);
+    qc_buf_put(&x->sse_reasoning, text, len);
+  } else {
+    qc_buf_put(&x->reasoning, text, len);
+  }
+}
+
 static void out_content(void *context, const char *text, size_t len) {
   reply *x = context;
-  if (x->stopped_by_string)
-    return;
-  if (!x->stop_count) {
-    deliver_content(x, text, len);
-    return;
-  }
-  qc_buf_put(&x->pending, text, len);
-  for (uint32_t i = 0; i < x->stop_count; ++i) {
-    char *hit = x->pending.len ? strstr(x->pending.data, x->stops[i]) : NULL;
-    if (hit) {
-      deliver_content(x, x->pending.data, (size_t)(hit - x->pending.data));
-      x->pending.len = 0;
-      x->stopped_by_string = 1;
-      return;
-    }
-  }
-  if (x->pending.len >= x->longest_stop) {
-    size_t keep = x->longest_stop - 1, n = x->pending.len - keep;
-    while (n && ((unsigned char)x->pending.data[n] & 0xC0) == 0x80)
-      --n; // whole characters only
-    deliver_content(x, x->pending.data, n);
-    memmove(x->pending.data, x->pending.data + n, x->pending.len - n + 1);
-    x->pending.len -= n;
-  }
+  qc_stops_push(&x->stops, text, len, deliver_content, x);
 }
 
 static void out_call(void *context, const char *name, const char *arguments) {
   reply *x = context;
+  if (x->stops.stopped)
+    return;
+  qc_stops_flush(&x->stops, deliver_content, x);
   char id[40];
   snprintf(id, sizeof id, "call_%08x%08x%08x", arc4random(), arc4random(),
            arc4random());
@@ -491,7 +474,7 @@ static void out_call(void *context, const char *name, const char *arguments) {
 
 static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
-  for (uint32_t i = 0; i < count && !x->ended; ++i) {
+  for (uint32_t i = 0; i < count && !x->ended && !x->stops.stopped; ++i) {
     ++x->generated;
     // Only the last ID in a verification block is replaceable. Leave
     // natural closes, final answers and tool JSON alone.
@@ -506,12 +489,14 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
       }
     }
     int r = qc_parser_push(x->parser, ids[i]);
-    if (r)
-      x->ended = 1; // an end ID (or a parser error)
+    if (r) {
+      x->ended = 1;
+      x->parse_failed = r < 0;
+    }
   }
   if (x->stream)
     flush_sse(x);
-  return x->ended || x->stopped_by_string || gone(x->c);
+  return x->ended || x->stops.stopped || gone(x->c);
 }
 
 static const char *effort_name(const qt_tokenizer *t, const char *requested) {
@@ -693,6 +678,12 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
+  const char *invalid = qc_request_error(body);
+  if (invalid) {
+    respond_error(c, 400, "invalid_request_error", NULL, invalid);
+    json_decref(body);
+    return;
+  }
   uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : s->active;
   char error[512];
   if (switch_model(s, target, error, sizeof error)) {
@@ -715,17 +706,11 @@ static void chat(server *s, connection *c, request *r) {
   int format = qt_format(s->tokenizer);
   int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
   json_t *truncate = plain ? json_object_get(kwargs, "truncate_history_thinking") : NULL;
-  json_t *n_choices = json_object_get(body, "n");
   qc_options o = {.generation_prompt = 1,
                   .preserve_thinking = plain
                       ? (json_is_boolean(truncate) ? json_is_false(truncate)
                                                    : json_is_true(preserve))
                       : !json_is_false(preserve)};
-  if (n_choices && json_integer_value(n_choices) > 1) {
-    respond_error(c, 400, "invalid_request_error", NULL, "n > 1 is not supported");
-    json_decref(body);
-    return;
-  }
   if (qc_effort_for(s->tokenizer,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
                     effort_name(s->tokenizer, json_string_value(effort_v)),
@@ -850,7 +835,7 @@ static void chat(server *s, connection *c, request *r) {
       .top_p = cfg->top_p >= 0 ? (float)cfg->top_p
                                : (is_inkling ? 1.0f : (thinks ? 0.95f : 0.8f)),
       .top_k = cfg->top_k >= 0 ? (uint32_t)cfg->top_k : (is_inkling ? 0u : 20u),
-      .presence = cfg->presence >= 0
+      .presence = isfinite(cfg->presence)
                       ? (float)cfg->presence
                       : (plain || is_inkling || thinks ? 0.0f : 1.5f),
       .seed = ((uint64_t)arc4random() << 32) | arc4random()};
@@ -867,15 +852,6 @@ static void chat(server *s, connection *c, request *r) {
     sampling.presence = (float)json_number_value(setting);
   if (json_is_integer(setting = json_object_get(body, "seed")))
     sampling.seed = (uint64_t)json_integer_value(setting);
-  if (sampling.temperature < 0 || sampling.top_p < 0 || sampling.top_p > 1 ||
-      sampling.min_p < 0 || sampling.min_p > 1) {
-    qv_free(&vision);
-    respond_error(c, 400, "invalid_request_error", NULL,
-                  "temperature, top_p or min_p is out of range");
-    qt_ids_free(&ids);
-    json_decref(body);
-    return;
-  }
   qc_loop *loop = thinks ? calloc(1, sizeof *loop) : NULL;
   if (loop && step) loop->detect_cycles = 1;
   reply x = {.c = c, .budget = limit_reasoning, .step = step,
@@ -887,19 +863,19 @@ static void chat(server *s, connection *c, request *r) {
   snprintf(id, sizeof id, "chatcmpl-%08x%08x", arc4random(), arc4random());
   x.id = id;
   x.model = requested ? requested : s->cfg->models[s->active].name;
-  json_t *stop = json_object_get(body, "stop");
-  if (json_is_string(stop))
-    x.stops[x.stop_count++] = strdup(json_string_value(stop));
-  size_t i;
-  json_t *v;
-  json_array_foreach(json_is_array(stop) ? stop : NULL, i, v) if (
-      json_is_string(v) && json_string_length(v) && x.stop_count < MAX_STOPS)
-      x.stops[x.stop_count++] = strdup(json_string_value(v));
-  for (uint32_t k = 0; k < x.stop_count; ++k)
-    if (strlen(x.stops[k]) > x.longest_stop)
-      x.longest_stop = strlen(x.stops[k]);
   x.parser = qc_parser_new(s->tokenizer, tools, o.effort != QC_EFFORT_OFF,
                            (qc_sink){out_reasoning, out_content, out_call, &x});
+  if (!x.parser || !x.calls || (thinks && !loop) ||
+      qc_stops_init(&x.stops, json_object_get(body, "stop"))) {
+    respond_error(c, 500, "server_error", NULL, "out of memory preparing reply");
+    qc_parser_free(x.parser);
+    free(loop);
+    json_decref(x.calls);
+    qv_free(&vision);
+    qt_ids_free(&ids);
+    json_decref(body);
+    return;
+  }
   if (x.stream) {
     const char *head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                        "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
@@ -915,7 +891,7 @@ static void chat(server *s, connection *c, request *r) {
                          .early_mark = s->cfg->early_mark && format == QT_FORMAT_QWEN4,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
-  qd_engine_result result;
+  qd_engine_result result = {0};
   if (c->profile)
     profile_memory("start", c->send_s);
   double start = now();
@@ -924,25 +900,27 @@ static void chat(server *s, connection *c, request *r) {
   double wall = now() - start;
   if (c->profile)
     profile_memory("end", c->send_s);
-  if (!status) {
-    qc_parser_finish(x.parser);
-    if (x.pending.len && !x.stopped_by_string)
-      deliver_content(&x, x.pending.data, x.pending.len);
+  if (!status && !x.parse_failed) {
+    if (!x.stops.stopped)
+      qc_parser_finish(x.parser);
+    qc_stops_flush(&x.stops, deliver_content, &x);
     if (x.stream)
       flush_sse(&x);
   }
   const char *finish = x.call_count ? "tool_calls"
-                       : (x.ended || x.stopped_by_string) ? "stop"
-                                                          : "length";
-  uint32_t completion = result.generated;
-  if (status) {
-    say("request failed: %s", qd_engine_error(s->engine));
+                       : (x.ended || x.stops.stopped) ? "stop"
+                                                       : "length";
+  // The engine may have verified a suffix beyond a string stop.
+  uint32_t completion = x.stops.stopped ? x.generated : result.generated;
+  if (status || x.parse_failed) {
+    const char *why = status ? qd_engine_error(s->engine) : "cannot decode generated ID";
+    say("request failed: %s", why);
     if (x.stream)
-      sse(&x, json_pack("{s:{s:s,s:s}}", "error", "message", qd_engine_error(s->engine),
-                        "type", "server_error"));
+      sse(&x, json_pack("{s:{s:s,s:s}}", "error", "message", why, "type", "server_error"));
     else
-      respond_error(c, 500, "server_error", NULL, qd_engine_error(s->engine));
-    reopen(s);
+      respond_error(c, 500, "server_error", NULL, why);
+    if (status)
+      reopen(s);
   } else if (x.stream) {
     sse(&x, chunk(&x, json_object(), finish));
     json_t *options = json_object_get(body, "stream_options");
@@ -969,7 +947,7 @@ static void chat(server *s, connection *c, request *r) {
                            "index", 0, "message", message, "finish_reason", finish,
                            "usage", usage(count, completion, result.reused, &x)));
   }
-  if (!status) {
+  if (!status && !x.parse_failed) {
     if (s->report_setup) {
       say("engine bind %.3f s, prewarm %.3f s", result.bind_s, result.prewarm_s);
       s->report_setup = 0;
@@ -1001,10 +979,8 @@ static void chat(server *s, connection *c, request *r) {
   qc_buf_free(&x.content);
   qc_buf_free(&x.sse_reasoning);
   qc_buf_free(&x.sse_content);
-  qc_buf_free(&x.pending);
+  qc_stops_free(&x.stops);
   json_decref(x.calls);
-  for (uint32_t k = 0; k < x.stop_count; ++k)
-    free(x.stops[k]);
   qt_ids_free(&ids);
   json_decref(body);
 }
@@ -1198,6 +1174,27 @@ static int usage_exit(const char *message) {
   return 2;
 }
 
+static int parse_real(const char *s, double min, double max, double *result) {
+  char *end;
+  errno = 0;
+  double v = strtod(s, &end);
+  if (errno || s == end || *end || !isfinite(v) || v < min || v > max ||
+      (v != 0 && (float)v == 0))
+    return -1;
+  *result = v;
+  return 0;
+}
+
+static int parse_int(const char *s, long min, long max, long *result) {
+  char *end;
+  errno = 0;
+  long v = strtol(s, &end, 10);
+  if (errno || s == end || *end || v < min || v > max)
+    return -1;
+  *result = v;
+  return 0;
+}
+
 static void default_model_name(const char *dir, char *out, size_t size) {
   const char *base = strrchr(dir, '/');
   snprintf(out, size, "%s", base && base[1] ? base + 1 : dir);
@@ -1224,7 +1221,7 @@ int main(int argc, char **argv) {
   config cfg = {.model_count = 1,
                 .capacity = 0, .reuse = 1, .park = 8,
                 .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
-                .presence = -1, .top_k = -1};
+                .presence = NAN, .top_k = -1};
   cfg.tune.server = 1;
   int kv_cache_q4 = 0;
   qd_model_dir(argv[1], cfg.models[0].dir, sizeof cfg.models[0].dir);
@@ -1295,9 +1292,12 @@ int main(int argc, char **argv) {
     ++i;
     if (!strcmp(a, "--host"))
       host = value;
-    else if (!strcmp(a, "--port"))
-      port = atoi(value);
-    else if (!strcmp(a, "--model-name"))
+    else if (!strcmp(a, "--port")) {
+      long n;
+      if (parse_int(value, 0, UINT16_MAX, &n))
+        return usage_exit("invalid --port");
+      port = (int)n;
+    } else if (!strcmp(a, "--model-name"))
       snprintf(cfg.models[0].name, sizeof cfg.models[0].name, "%s", value);
     else if (!strcmp(a, "--alt-model")) {
       if (cfg.model_count >= MAX_MODELS)
@@ -1326,21 +1326,33 @@ int main(int argc, char **argv) {
       if (*end || capacity < 64 || capacity > QD_ENGINE_MAX_CAPACITY)
         return usage_exit("capacity outside 64-131,200");
       cfg.capacity = (uint32_t)capacity;
-    } else if (!strcmp(a, "--park"))
-      cfg.park = (uint32_t)strtoul(value, NULL, 10);
-    else if (!strcmp(a, "--park-gib"))
-      cfg.park_gib = strtod(value, NULL);
-    else if (!strcmp(a, "--keep-warm"))
-      cfg.warm = strtod(value, NULL);
-    else if (!strcmp(a, "--temperature"))
-      cfg.temperature = strtod(value, NULL);
-    else if (!strcmp(a, "--top-p"))
-      cfg.top_p = strtod(value, NULL);
-    else if (!strcmp(a, "--top-k"))
-      cfg.top_k = strtol(value, NULL, 10);
-    else if (!strcmp(a, "--presence-penalty"))
-      cfg.presence = strtod(value, NULL);
-    else if (!strcmp(a, "--metallib"))
+    } else if (!strcmp(a, "--park")) {
+      long n;
+      if (parse_int(value, 0, UINT32_MAX, &n))
+        return usage_exit("invalid --park");
+      cfg.park = (uint32_t)n;
+    } else if (!strcmp(a, "--park-gib")) {
+      // The engine stores bytes in a uint64_t.
+      if (parse_real(value, 0, 0x1p34, &cfg.park_gib) || cfg.park_gib >= 0x1p34)
+        return usage_exit("invalid --park-gib");
+    } else if (!strcmp(a, "--keep-warm")) {
+      if (parse_real(value, 0, FLT_MAX, &cfg.warm))
+        return usage_exit("invalid --keep-warm");
+    } else if (!strcmp(a, "--temperature")) {
+      if (parse_real(value, 0, FLT_MAX, &cfg.temperature))
+        return usage_exit("invalid --temperature");
+    } else if (!strcmp(a, "--top-p")) {
+      if (parse_real(value, 0, 1, &cfg.top_p))
+        return usage_exit("invalid --top-p");
+    } else if (!strcmp(a, "--top-k")) {
+      if (parse_int(value, -1, UINT32_MAX, &cfg.top_k))
+        return usage_exit("invalid --top-k");
+      if (cfg.top_k == -1)
+        cfg.top_k = 0;
+    } else if (!strcmp(a, "--presence-penalty")) {
+      if (parse_real(value, -FLT_MAX, FLT_MAX, &cfg.presence))
+        return usage_exit("invalid --presence-penalty");
+    } else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
     else if (!strcmp(a, "--dflash"))
       qd_model_dir(value, cfg.models[0].dflash, sizeof cfg.models[0].dflash);

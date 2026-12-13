@@ -24,3 +24,4 @@ vision-input-test
 tuning-test
 parking-pages-test
 qwen4-sampler-test
+chat-request-test

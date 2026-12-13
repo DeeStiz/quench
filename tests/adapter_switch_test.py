@@ -48,6 +48,11 @@ def main(base):
     catalog(base, "nem")
     body = {"messages": [{"role": "user", "content": "What is 2+2?"}],
             "temperature": 0, "max_tokens": 8, "enable_thinking": False}
+    # A rejected request must not evict the current engine.
+    for invalid in (dict(max_tokens=0), dict(temperature=1e50), dict(stop=[""])):
+        status, text = post(base, dict(body, model="ink", **invalid))
+        assert status == 400 and json.loads(text)["error"]["type"] == "invalid_request_error"
+    catalog(base, "nem")
     for bad in ("unknown", "", None):
         status, text = post(base, dict(body, model=bad), timeout=30)
         assert status == 404 and json.loads(text)["error"]["code"] == "model_not_found", text
