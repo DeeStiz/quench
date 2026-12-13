@@ -1853,9 +1853,9 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
       return (void)fail(m, "the routed gate/up projections are not Q4");
     act = alloc(m, (uint64_t)capacity * g->n * 2);
     if (m->fast_decode)
-      OP(m, "affine_staged_q4_glu_dual",
+      OP(m, "affine_staged_q4_glu_dual32",
          B(x, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b, source),
-         P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 64, bound, 1, 128);
+         P(g->k, g->n, capacity, g->group, 32 / tile, 1), g->n / 32, bound, 1, 128);
     else
       OP(m, "affine_staged_q4_glu",
          B(packed, g->w, g->s, g->b, act, owner, runs, u->w, u->s, u->b),

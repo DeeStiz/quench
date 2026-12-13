@@ -276,3 +276,31 @@ We then waited at least 45 s before each launch and checked thermal state every 
 | Median | 14.556 | 14.297 | 0.165 | 0.161 |
 
 The first control logged 87,905 page-ins by the end of the cold request. The candidate also won the other two pairs. Host swap rose from 11,716 to 12,997 MiB during this repeat. End-of-request footprint was about 2,966–2,970 MiB for the control and 2,838–2,842 MiB for the candidate. Memory pressure and thermal changes limit the speed conclusion. The cold median fell 0.259 s in this repeat. The fastest candidate across both series took 12.672 s, above the 12 s target.
+
+### Narrow Q4 expert tiles
+
+On December 13, 2026 the control was `009d4db`. The fast path now computes 32 output channels per threadgroup instead of 64. Four threads unpack each 64-value weight row, each handling 16 codes. The gate and up projections share the same activations and keep the original accumulation and BF16 rounding order. Threadgroup storage fell from 18 to 12 KiB. The distinct kernel name makes an incompatible library fail lookup instead of launching a 64-column shader on a 32-column grid.
+
+On the 48 GiB M5 Max, 15 synthetic comparisons used 256 experts with K = 2,048, N = 512 and groups of 32, 64 and 128. Each group covered skewed assignments at 65, 512 and 2,048 rows, plus uniform random and full 64-row runs at 2,048. All output words matched. Over 31 interleaved timings per variant the kernel medians fell by 7.2–14.6%. Group 64 with 2,048 skewed rows went from 1.880 to 1.647 ms. [The regression test](../tests/stage_test.py) also compares both row maps with a packed reference at N = 512. API validation passed. Shader instrumentation doubles the packed reference's storage beyond the device's 32 KiB limit, so we compared the instrumented fast path separately with saved reference outputs.
+
+For the [pinned tool prompt](#cold-tool-retrieval) we used its first N IDs, the original oQ4 checkpoint, NVFP4 KV, DFlash2 capped at four rows with copies, 2,048-row chunks and no autotuning. Each pair alternated the launch order of fresh generator processes. Times in seconds are medians to the first ID after engine setup. All pairs matched every generated ID, draft count and scratch size. The shorter cases improved in all 12 pairs at nominal thermal state with zero swapouts.
+
+| Prompt IDs | Pairs × output IDs | Control | 32 channels | Scratch MiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 4 × 32 | 0.3873 | 0.3755 | 732 |
+| 8,192 | 4 × 32 | 1.5159 | 1.4819 | 746 |
+| 11,355 | 4 × 32 | 2.3420 | 2.2935 | 746 |
+| 65,536 | 2 × 96 | 13.7416 | 13.5970 | 938 |
+
+The 65,536-ID generator runs were consecutive without cooling. The first pair slowed from 12.791 to 13.352 s and the second improved from 14.693 to 13.842 s. Thermal state rose from 0 to 1, peak process footprint stayed within 2.21 GiB and no swapouts occurred. Use these runs for correctness only. All four runs accepted 47 of 124 drafts. Separate one-pair checks also matched 64 IDs each with Swift oQ4e (4,096 and 8,291 prompt IDs) and original oQ4 with MTP depth two, BF16 KV and 1,023-row chunks (2,101 and 4,117 IDs).
+
+The [HTTP test](#cold-tool-retrieval) used fresh servers, capacity 65,664, zero presence penalty, oMLX tool descriptions and `QUENCH_PROFILE_DRAFT=1`. Each launch followed at least 45 seconds of cooldown to nominal thermal state. Order was control/candidate, candidate/control, control/candidate. Timings start at the client after server readiness and end at the first correct tool fragment. All 12 requests called `lookup_inventory` for Cedar in 28 tokens. Cold requests reused zero IDs. Exact retries reused 65,536. Footprint at request end was 2,834–2,840 MiB, thermal state stayed nominal at the boundaries and host swap held at 14,325 MiB with no swapouts.
+
+| Pair | Control cold (s) | 32 channels cold (s) | Control retry (s) | 32 channels retry (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 12.6004 | 12.2709 | 0.1474 | 0.1458 |
+| 2 | 12.4792 | 12.2303 | 0.1449 | 0.1449 |
+| 3 | 12.7972 | 12.2088 | 0.1481 | 0.1445 |
+| Median | 12.6004 | 12.2303 | 0.1474 | 0.1449 |
+
+The cold median fell 2.9%. Even the fastest run was above the 12 s target. The retry difference is too small for a speed claim.

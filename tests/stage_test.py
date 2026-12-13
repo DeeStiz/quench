@@ -663,7 +663,7 @@ class StageTest(unittest.TestCase):
 
     def test_expert_row_gather_matches_packed_glu(self):
         d, rng = self.d, np.random.default_rng(97)
-        rows, k, n, group = 65, 2048, 64, 64
+        rows, k, n, group = 65, 2048, 512, 64
 
         def bf16(values):
             return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
@@ -698,9 +698,9 @@ class StageTest(unittest.TestCase):
             old, new = [d.alloc(capacity * n * 2) for _ in range(2)]
             params = [k, n, capacity, group, 32 // tile, 1]
             d.op("affine_staged_q4_glu", [d.upload(tokens[mapping]), *gate, old, owner, runs, *up],
-                 params, (1, 16, 1), 128)
-            d.op("affine_staged_q4_glu_dual", [x, *gate, new, owner, runs, *up, source],
-                 params, (1, 16, 1), 128)
+                 params, (n // 64, 16, 1), 128)
+            d.op("affine_staged_q4_glu_dual32", [x, *gate, new, owner, runs, *up, source],
+                 params, (n // 32, 16, 1), 128)
             d.run()
             np.testing.assert_array_equal(d.read(inverse, ids.shape, "uint32"), expected)
             np.testing.assert_array_equal(d.read(source, mapping.shape, "uint32"), mapping)
