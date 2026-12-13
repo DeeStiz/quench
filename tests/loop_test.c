@@ -2,6 +2,7 @@
 // varied reasoning, lists and repeated code lines are not. With files as
 // arguments, prints for each whether (and after how many bytes) it loops.
 #include "../src/chat.h"
+#include <assert.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +18,31 @@ static long loops_at(const char *text, size_t len) {
   return at;
 }
 
+/* Reasoning budgets share the stream loop guard. */
+static void budget_tests(void) {
+  json_t *messages = json_pack("[{s:s,s:s}]", "role", "user", "content", "What is 19 plus 23?");
+  json_t *user = json_array_get(messages, 0);
+  assert(qc_auto_budget(messages, NULL) == 32);
+  json_t *tools = json_loads("[{\"function\":{\"name\":\"read\",\"parameters\":{\"properties\":{\"path\":{}}}}}]", 0, NULL);
+  const char *full[] = {"Review the kernel", "Fix it", "1+1 then edit", "Reply only with a patch",
+                        "Read file kernel.c and fix it", "What is 1234+56?", "Read file ../config.json"};
+  for (size_t i = 0; i < sizeof full / sizeof full[0]; ++i) {
+    json_object_set_new(user, "content", json_string(full[i]));
+    assert(!qc_auto_budget(messages, tools));
+  }
+  json_object_set_new(user, "content", json_string("Read file src/chat.c"));
+  assert(!qc_auto_budget(messages, NULL));
+  assert(qc_auto_budget(messages, tools) == 96);
+  json_array_insert_new(messages, 0, json_pack("{s:s}", "role", "system"));
+  assert(qc_auto_budget(messages, tools) == 96);
+  json_array_insert_new(messages, 1, json_pack("{s:s}", "role", "tool"));
+  assert(!qc_auto_budget(messages, tools));
+  json_decref(messages);
+  json_decref(tools);
+}
+
 int main(int argc, char **argv) {
+  budget_tests();
   if (argc > 1) {
     for (int a = 1; a < argc; ++a) {
       FILE *f = fopen(argv[a], "rb");
