@@ -102,6 +102,10 @@ Earlier comparisons made while Python still orchestrated decoding are recorded i
 
 ## Experiments and findings
 
+[December 13 sparse attention and prefix trials](qwen4-sparse-trials.md) cover
+NVFP4 prefill and decode, rendered segment caching and the memory cost of
+parking conversations that share 16,384 positions.
+
 These Qwen4 trials predate the later sampling and verification changes. Depth 2 and the 32,768-ID shortlist performed best in the MTP sweep. Copying up to seven IDs helped repetitive text. Aligned weight copies, lower-bit dense projections and larger copy limits did not justify changing the defaults.
 
 <details>
