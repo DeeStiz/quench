@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -27,7 +28,6 @@ def fragment(**function):
 
 class MemoryProbeTest(unittest.TestCase):
     def test_background_error_invalidates_successful_endpoints(self):
-        import os
         import threading
         from memory_probe import MemoryProbe
 
@@ -47,7 +47,6 @@ class MemoryProbeTest(unittest.TestCase):
                         self.assertTrue(attempted.wait(5))
 
     def test_pressure_override_only_allows_valid_samples(self):
-        import os
         from memory_probe import MemoryProbe
 
         with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="1"),
@@ -56,9 +55,55 @@ class MemoryProbeTest(unittest.TestCase):
             with MemoryProbe(lambda: 1024) as probe:
                 probe.initial = 9
             self.assertIn("swapout delta=1", log.getvalue())
+            for value in (0, float("inf"), float("nan")):
+                with self.subTest(value=value), self.assertRaisesRegex(RuntimeError, "invalid footprint"):
+                    with MemoryProbe(lambda: 1024) as probe:
+                        probe.footprint = lambda: value
+
+    def test_allowed_pressure_keeps_sampling_and_marks_results(self):
+        from memory_probe import MemoryProbe
+
+        with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="1"),
+              patch("memory_probe.host_state", side_effect=[(2, 11), (1, 14)]),
+              patch("sys.stderr", new_callable=io.StringIO) as log):
+            probe = MemoryProbe(iter([1024, 4096]).__next__)
+            probe.initial = 10
+            with patch.object(probe.stop, "wait", side_effect=[False, False, True]):
+                probe.watch()
+            probe.check()
+            self.assertEqual((probe.count, probe.peak), (2, 4096))
+            self.assertEqual(probe.report(), dict(normal_pressure=False,
+                                                  host_swapout_delta=4,
+                                                  memory_window_valid=False))
+            self.assertEqual(log.getvalue().count("(allowed)"), 1)
+
+    def test_allowed_pressure_does_not_hide_later_probe_failure(self):
+        from memory_probe import MemoryProbe
+
+        with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="1"),
+              patch("memory_probe.host_state", return_value=(2, 10)),
+              patch("sys.stderr", new_callable=io.StringIO)):
+            probe = MemoryProbe(iter([1024, 0]).__next__)
+            probe.initial = 10
+            with patch.object(probe.stop, "wait", side_effect=[False, False, True]):
+                probe.watch()
             with self.assertRaisesRegex(RuntimeError, "invalid footprint"):
-                with MemoryProbe(lambda: 1024) as probe:
-                    probe.footprint = lambda: 0
+                probe.check()
+
+    def test_gate_history_skips_invalid_memory_windows(self):
+        from benchmark_history import gate_series
+
+        pair = dict(reference_s=1, native_s=2, outputs={}, routing={})
+        case = dict(pairs=[pair])
+        report = dict(cases={"sample": case}, parity_passed=True,
+                      full_fixture_coverage=True, reference_commit="ref",
+                      metallib_sha256="lib")
+        self.assertEqual(len(list(gate_series(json.dumps(report), {}))), 2)
+        case["memory_window_valid"] = False
+        self.assertEqual(list(gate_series(json.dumps(report), {})), [])
+        case["memory_window_valid"] = True
+        report["run_memory"] = dict(memory_window_valid=False)
+        self.assertEqual(list(gate_series(json.dumps(report), {})), [])
 
 
 class TimingTest(unittest.TestCase):
@@ -238,6 +283,12 @@ class TimelineTest(unittest.TestCase):
                                         lambda: 1024, nullcontext())
                 self.assertEqual(row["max_observed_chunk"], 2048)
                 self.assertTrue(row["eligible"])
+                with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="1"),
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    oversized = bench.measure_arm(folder, 1, "key", {}, 4096, lambda: 0,
+                                                  lambda: 29 * 2**30, nullcontext())
+                    self.assertFalse(oversized["eligible"])
+                    self.assertFalse(oversized["memory_window_valid"])
                 with self.assertRaisesRegex(ValueError, "capture has no 4096-row chunk"):
                     bench.measure_arm(folder, 1, "key", {}, 4096, lambda: 0,
                                       lambda: 1024, nullcontext(), capture=True)

@@ -92,7 +92,8 @@ def measure(args, device, layer, weights, tensors, policy):
                     "round": r, "thermal_before": before, "thermal_after": device.api.stage_thermal(),
                     "wall_s": wall, "gpu_s": gpu,
                 })
-    paired_rounds = [r for r in range(args.rounds) if all(
+    window = monitor.report()
+    paired_rounds = [r for r in range(args.rounds) if window["memory_window_valid"] and all(
         arm[r]["thermal_before"] == arm[r]["thermal_after"] == 0 for arm in samples.values()
     )]
     summary = {}
@@ -103,7 +104,7 @@ def measure(args, device, layer, weights, tensors, policy):
         "rows": total_rows, "checks": checks, "samples": samples, "summary": summary,
         "passed": all(c["passed"] for arm in checks.values() for c in arm),
         "nominal_paired_rounds": paired_rounds,
-        "combined_replay_peak_process_bytes": monitor.peak, "host_swapout_delta": 0,
+        "combined_replay_peak_process_bytes": monitor.peak, **window,
     }
 
 

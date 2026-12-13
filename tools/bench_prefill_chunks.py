@@ -77,11 +77,11 @@ def measure_arm(folder, port, key, body, width, thermal, footprint, timeline, ca
     finally:
         row.update(
             peak_process_bytes=mem.peak, memory_samples=mem.count,
-            max_pressure=mem.max_pressure, host_swapout_delta=mem.swapout_delta,
+            max_pressure=mem.max_pressure, **mem.report(),
             max_sampled_thermal=max(thermal_samples + row["thermal"], default=None),
         )
         row["eligible"] = (error is None and row["max_sampled_thermal"] == 0
-                           and row["host_swapout_delta"] == 0 and row["max_pressure"] == 1
+                           and row["memory_window_valid"]
                            and "AC Power" in row["power"])
         if error is not None:
             row["error"] = str(error.__cause__ or error) or type(error).__name__

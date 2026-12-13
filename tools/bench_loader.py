@@ -247,7 +247,7 @@ def main():
             "tensors": len(extents) if args.arm == "native" else len(resident_weights),
             "gpu_ready_s": elapsed,
             "peak_process_footprint_bytes": memory.peak,
-            "host_swapout_delta": 0,
+            **memory.report(),
             "thermal_before": thermal_before,
             "thermal_after": thermal_after,
             **({"file_backed_bytes": device.file_bytes, "aligned_copy_bytes": device.copied_bytes}

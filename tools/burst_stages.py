@@ -263,7 +263,7 @@ def main():
                     "outputs_matched": ok,
                     "thermal_at_start": start_thermal,
                     "peak_process_footprint_bytes": monitor.peak,
-                    "host_swapout_delta": 0,
+                    **monitor.report(),
                     "summary": summary,
                     "native_checks": checks_by_variant,
                     "blocks": blocks,
