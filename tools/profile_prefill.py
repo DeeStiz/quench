@@ -83,6 +83,8 @@ def main():
             status = lib.qd_engine_generate(engine, buffer, len(ids), 1, out, ct.byref(r))
             if status and not a.skip:
                 raise SystemExit(lib.qd_engine_error(engine).decode())
+            if not status and r.chunks != (len(ids) + a.chunk - 1) // a.chunk:
+                raise SystemExit(f"unexpected prefill schedule: {r.chunks} chunks for {len(ids)} IDs")
             return [r.chunk_seconds[i] for i in range(r.chunks)] if r.chunk_seconds else []
 
         plain = request()

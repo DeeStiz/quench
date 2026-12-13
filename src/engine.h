@@ -96,8 +96,8 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           size_t error_size);
 // tokens IDs into out, the first from prefill. The prompt and output must
 // stay within QD_POSITION_LIMIT positions (131,200) and the capacity. Each request after the
-// first zeroes the state (reset_s); after a failed request the engine refuses
-// more.
+// first starts with an empty prefix (reset_s). A failed generation can make
+// the engine refuse further requests.
 int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r);
 // A streamed request. See qd_capabilities for adapter-specific options. emit receives each verification

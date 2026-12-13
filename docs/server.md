@@ -27,7 +27,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 alternate, by its exact model ID. Order is independent of `--alt-model`. |
 | `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
-| `--no-reuse` | reuse on | Start every request from zeroed state |
+| `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | For S seconds after a request, submit one small GPU dispatch a second so the next request does not pay the idle wake-up; 0 turns it off |
 | `--kv-cache bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |

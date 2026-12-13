@@ -36,7 +36,7 @@ quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py "
 
 The default workloads use native chat rendering for code, arithmetic and repeated text. Pass `--ids FILE` with a JSON object mapping workload names to ID arrays for fixed fixtures or Qwen3.5. Omit `--compare` for plain generation. The harness hashes weights, the binary and Metal library before timing, alternates fresh processes in reverse order each round and records all prompts, outputs, thermal codes, swap counters, footprint, setup, prefill and decode. It exits nonzero on any ID mismatch. Inspect mismatches and host counters before using a timing result.
 
-For Qwen4 diagnostics, `tools/profile_prefill.py MODEL IDS --count 65536 --trace --kv-cache nvfp4 --dflash DIR` writes tab-separated `prefill` records to stderr for every chunk. Each interval is attributed to its first kernel. Profiling changes scheduling and disables PLE overlap. Measure normal client latency separately.
+Run `make engine-abi-test` to verify the profiling bindings. For Qwen4 diagnostics, `tools/profile_prefill.py MODEL IDS --count 65536 --trace --kv-cache nvfp4 --dflash DIR` writes tab-separated `prefill` records to stderr for every chunk. Each interval is attributed to its first kernel. Profiling changes scheduling and disables PLE overlap. Measure normal client latency separately.
 
 ## Existing oMLX measurements
 
