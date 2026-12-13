@@ -42,6 +42,11 @@ def main(base, first, label1, second, label2):
     for url in ["file:///invalid", "https://example.invalid/", "data:image/png;base64,AA=="]:
         part = {"type": "image_url", "image_url": {"url": url}}
         assert post(base, {"messages": [{"role": "user", "content": [part]}]})[0] == 400
+    for kind in ("audio", "audio_url", "video", "video_url"):
+        part = {"type": kind, kind: {"url": "https://example.invalid/unsupported"}}
+        body = {"messages": [{"role": "user", "content": [part]}], "max_tokens": 1}
+        status, raw = post(base, body)
+        assert status == 400 and json.loads(raw)["error"]["type"] == "invalid_request_error"
     sample = message(first)
     sample["content"] = sample["content"][:1] * 5
     assert post(base, {"messages": [sample]})[0] == 400

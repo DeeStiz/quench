@@ -226,6 +226,10 @@ side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
 The server resizes to a 32-pixel grid with up to 512 merged patches per image.
 Crop small text when necessary. Prompt usage includes those patches.
 
+For media input, use `image_url` or `image` on an image-capable checkpoint.
+The server returns HTTP 400 for unsupported content parts, including audio
+and video on Qwen4 and `input_image` on Inkling.
+
 The vision encoder uses Metal Performance Shaders for linear projections
 and Accelerate for attention. Set `QUENCH_VISION_BACKEND=cpu` before startup
 to use Accelerate for projections too. This is also the fallback when Metal

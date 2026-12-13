@@ -184,9 +184,22 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
   json_array_foreach(messages, i, message) {
     json_t *content = json_object_get(message, "content");
     json_array_foreach(content, j, part) {
-      const char *type = json_string_value(json_object_get(part, "type"));
-      if (!type || (strcmp(type, "image_url") && strcmp(type, "image")))
+      json_t *kind = json_object_get(part, "type");
+      const char *type = json_string_value(kind);
+      // A tokenizer may render placeholders for modalities the engine cannot
+      // encode. Never let an attachment reach inference as a bare placeholder.
+      if (!type)
         continue;
+      if (strlen(type) != json_string_length(kind)) {
+        snprintf(error, size, "invalid content part type");
+        goto done;
+      }
+      if (!strcmp(type, "text") || !strcmp(type, "input_text"))
+        continue;
+      if (strcmp(type, "image_url") && strcmp(type, "image")) {
+        snprintf(error, size, "unsupported content part type");
+        goto done;
+      }
       if (!c->ops) {
         snprintf(error, size, "active checkpoint does not support image input");
         goto done;
