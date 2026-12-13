@@ -3,6 +3,25 @@
 #include <assert.h>
 
 int main(void) {
+  // Position counts committed keys. The pending ID uses the first row.
+  const uint32_t ends[] = {1023, 1024, 2051, 8192, 32768, 65536};
+  for (uint32_t pos = 0; pos <= 65537; ++pos)
+    for (uint32_t left = 1; left <= 8; ++left) {
+      uint32_t rows = qd_verify_span(pos, left);
+      assert(rows && rows <= left);
+      int cut = 0;
+      for (unsigned i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+        assert(pos >= ends[i] || pos + rows <= ends[i]);
+        cut |= pos + rows == ends[i];
+      }
+      assert(rows == left || cut);
+    }
+  assert(qd_verify_span(1022, 4096) == 1);
+  assert(qd_verify_span(1023, 4096) == 1);
+  assert(qd_verify_span(2048, 4096) == 3);
+  assert(qd_verify_span(2051, 4096) == 4096);
+  assert(qd_verify_span(1024, 0) == 0);
+
   qd_dspark_feedback narrow = {0}, wide = {0}, misses = {0};
   for (uint32_t i = 0; i < 12; ++i) {
     assert(!wide.resume && !misses.resume);

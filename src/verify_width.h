@@ -2,6 +2,21 @@
 
 #include <stdint.h>
 
+// The target selects one attention plan for the whole batch from its
+// last key count. A verification row must use the same reduction as a
+// single-token call. Dense uses a separate plan at exactly 1024 keys,
+// sparse starts at 2052, and the masked plan changes its partition count
+// after 8192, 32768 and 65536. Keep the draft schedule shared by both plans.
+static inline uint32_t qd_verify_span(uint32_t position, uint32_t remaining) {
+  static const uint32_t ends[] = {1023, 1024, 2051, 8192, 32768, 65536};
+  for (unsigned i = 0; i < sizeof ends / sizeof ends[0]; ++i)
+    if (position < ends[i]) {
+      uint32_t room = ends[i] - position;
+      return remaining < room ? remaining : room;
+    }
+  return remaining;
+}
+
 // Scores are pre-draw expectations conditional on earlier proposals. For
 // sampling, include a slot or stop BEFORE looking at any subsequent score.
 // Searching past a local maximum leaks the excluded proposal through later

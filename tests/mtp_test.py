@@ -22,6 +22,10 @@ class Target:
         self.history = []
         self.recurrent = 0
 
+    @property
+    def position(self):
+        return len(self.history)
+
     def checkpoint(self):
         return len(self.history), self.recurrent
 
@@ -74,6 +78,28 @@ class MTPTest(unittest.TestCase):
                 offset += len(chunk)
             self.assertEqual(following, list(zip(ids, ids[1:])))
         self.assertEqual(prompt_chunks([1, 2, 3, 4], 4), [[1, 2, 3, 4]])
+
+    def test_verification_stays_within_each_attention_plan(self):
+        class RecordingTarget(Target):
+            @property
+            def position(self):
+                return start + len(self.history)
+
+            def verify(self, ids):
+                calls.append((self.position, len(ids)))
+                return super().verify(ids)
+
+        for start in (1020, 2048, 8190, 32766, 65534):
+            with self.subTest(start=start):
+                base = RecordingTarget()
+                calls = []
+                out, _ = speculative_greedy(base, Draft(set()), 10, residual(0), 12, 3,
+                                            batch_verify=True)
+                self.assertEqual(out, list(range(10, 22)))
+                self.assertEqual(base.history, out[:-1])
+                for position, rows in calls:
+                    for end in (1023, 1024, 2051, 8192, 32768, 65536):
+                        self.assertFalse(position < end < position + rows)
 
     def test_accepted_and_rejected_chains_match_base_state(self):
         patterns = (set(), {10}, {11, 15, 17}, set(range(10, 20)))

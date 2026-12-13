@@ -56,6 +56,37 @@ runner picked 307. Use the runner's `--fast-decode` for the fast plan.
 The reference has its own state buffers. Its verification test matched
 70 accepted-prefix cases including both recurrent banks.
 
+## When a block crosses an attention boundary
+
+The attention graph uses the last key count in a verification block.
+A block crossing 1,024 keys can change the reduction for earlier tokens.
+At 2,052 keys the graph switches from dense to sparse attention. End
+the block before each change, counting the pending token as one row.
+Use the same proposal schedule on both plans, including the partition
+changes in masked attention after 8,192, 32,768 and 65,536 keys.
+
+We took prefixes of the frozen 65,536-ID request at positions 994,
+1,020–1,024 and 2,047–2,051. With 2,048-row chunks and BF16 KV, the
+previous six-row DFlash2 verifier disagreed with plain decoding on 9 of
+the 11 prompts within 112 generated IDs. The new DFlash2 and batched
+MTP runs matched all 11. At 1,020 and 2,048, the C and Python-driven
+MTP loops agreed on drafts, IDs, counters and 262 state buffers for
+depths two and three. The comparison uses the same prompt chunks and
+the same cache format for each pair.
+
+A small reproduction needs no saved prompts. On the original checkpoint
+the old six-row path changed the fifth output for both 1,020 and 1,022
+ascending IDs. Run `make verify-width-test` for the host checks. For the
+GPU comparison, use a fresh output path and the exclusive window above.
+
+```sh
+python3.15 -c 'import json; print(json.dumps({str(n): list(range(n)) for n in (1020, 1022, 2048, 2049)}))' > build/edges.json
+quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py \
+  "$MODEL" build/edges.jsonl --compare qwen4 --dflash "$DF" \
+  --dflash-max-rows 6 --kv-cache bf16 --chunk 2048 --tokens 48 --rounds 1 \
+  --ids build/edges.json
+```
+
 ## Throughput
 
 Median decoded IDs/s after the first ID. Three fresh processes per cell,
