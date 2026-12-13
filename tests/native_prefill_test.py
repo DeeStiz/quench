@@ -40,6 +40,47 @@ from prompt_chunks import prompt_chunks  # noqa: E402
 MAX_OPS = 2048
 
 
+def check_binding_sizes(native, engine):
+    """Shorten one real binding at a time. Never submit these graphs."""
+    lib = native.lib
+    kinds = [0 if k == "linear_attention" else 1 for k in engine.types]
+    layers = f"{engine.model}.layers."
+    linear = layers + f"{kinds.index(0)}.linear_attn."
+    attn = layers + f"{kinds.index(1)}.self_attn."
+    ple = layers + f"{min(engine.ple_layers)}.ple."
+    required = {
+        linear + "conv1d.weight": 8192 * 4 * 2,
+        linear + "A_log": 32 * 2, linear + "dt_bias": 32 * 2,
+        linear + "norm.weight": 128 * 2,
+        attn + "q_norm.weight": 256 * 2, attn + "k_norm.weight": 256 * 2,
+        ple + "conv1d.weight": 8192 * 4 * 2,
+        ple + "ple_embedding.ngram_embedding.weight_scale": 2,
+        **{ple + f"norm_{name}.weight": 8192 * 2 for name in ("key", "query", "conv")},
+    }
+    if engine.capacity >= 2052:
+        for key in ("k", "q"):
+            required[attn + f"indexer.{key}_layernorm.weight"] = 128 * 2
+    bindings = dict(native.bound)
+    for suffix in ("weight", "scales", "biases"):
+        name = layers + "0.mlp.shared_expert.down_proj." + suffix
+        bindings.setdefault(name + "@aligned", bindings[name])
+        required[name + "@aligned"] = native.d.sizes[bindings[name]]
+
+    for short, size in required.items():
+        model = lib.qd_model_new(engine.capacity, len(kinds), (ct.c_uint8 * len(kinds))(*kinds),
+                                 min(engine.ple_layers))
+        assert model
+        try:
+            for name, handle in bindings.items():
+                length = size - 1 if name == short else native.d.sizes[handle]
+                assert not lib.qd_bind_weight(model, name.encode(), handle, length, 0), name
+            assert lib.qd_prepare(model), short
+            assert lib.qd_error(model).decode() == f"{short} holds {size - 1} bytes, needs {size}"
+        finally:
+            lib.qd_model_free(model)
+    print(f"Rejected {len(required)} truncated graph bindings")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("model", type=Path)
@@ -117,6 +158,7 @@ def run(a, ids, d, recorded):
             if aligned != handle:
                 native.bind(base + suffix + "@aligned", aligned)
     native.check(lib.qd_prepare(model), "prepare")
+    check_binding_sizes(native, engine)
     state = persistent_state(engine, ple)
     residuals = engine._storage(32)[3]
     fixed = set(native.bound.values()) - {native.packed}
