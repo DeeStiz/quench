@@ -22,7 +22,9 @@ position whose history the runs share:
 - one-row decode steps: each layer boundary's relative L2 error.
 
 With --floor, each OTHER is another pinned oMLX run of the same request with a
-different chunk size. MLX picks different kernels for different row counts, so
+different chunk size. A verdict requires complete, equal-length histories for
+the candidate and every noise run. Without a floor, a shared prefix can
+still be inspected. MLX picks different kernels for different row counts, so
 REFERENCE against OTHER measures the rounding noise of an accurate BF16 engine.
 The noise is the largest of each measure over the OTHER runs: a near-tie that
 rounding pushes over moves KL by far more than any other position, and one run
@@ -51,6 +53,8 @@ def load_report(folder):
     for path in (folder / "reference.json", folder / "report.json", folder.with_name(folder.name + ".json")):
         if path.exists():
             report = json.loads(path.read_bytes())
+            if not isinstance(report, dict):
+                raise ValueError(f"{path}: expected a trace report")
             if report.get("mtp_depth", 0):
                 raise ValueError(f"{folder}: collect base-only traces")
             return report
@@ -64,11 +68,50 @@ def log_softmax(logits):
 
 def position_step(report, position):
     """Step whose last row produced generated ID `position`."""
-    return -(-len(report["input_ids"]) // report["chunk"]) - 1 + position
+    rows = report.get("prefill_rows")
+    chunks = len(rows) if rows is not None else -(-len(report["input_ids"]) // report["chunk"])
+    return chunks - 1 + position
+
+
+def validate_schedule(report):
+    for key in ("input_ids", "generated_ids", "forced_ids"):
+        ids = report.get(key, [])
+        if not isinstance(ids, list) or any(type(token) is not int or token < 0 for token in ids):
+            raise ValueError(f"invalid {key}")
+    n = len(report["input_ids"])
+    width = report["chunk"]
+    if not n or type(width) is not int or width < 1:
+        raise ValueError("expected a nonempty prompt and a positive chunk size")
+    rows = report.get("prefill_rows")
+    if rows is not None and (
+        not isinstance(rows, list)
+        or any(type(v) is not int or not 0 < v <= width for v in rows)
+        or sum(rows) != n
+    ):
+        raise ValueError("invalid prefill row schedule")
+    count = len(report["generated_ids"])
+    if not count or ("forced_ids" in report and len(report["forced_ids"]) < count - 1):
+        raise ValueError("expected a generated ID and enough forced IDs for every decode step")
+
+
+def read_logits(trace, position):
+    values = as_float(trace["logits"])
+    if (values.ndim != 2 or values.shape[0] != 1 or values.shape[1] < 2
+            or not np.isfinite(values).all()):
+        raise ValueError(f"invalid logits at position {position}")
+    return values[0]
+
+
+def greedy_id(logits, token, position):
+    if token >= len(logits) or logits[token] != logits.max():
+        raise ValueError(f"reported greedy ID disagrees with logits at position {position}")
+    return token
 
 
 def compare(reference, candidate):
     ref, cand = load_report(reference), load_report(candidate)
+    validate_schedule(ref)
+    validate_schedule(cand)
     if ref["input_ids"] != cand["input_ids"]:
         raise ValueError("input IDs differ")
     a, b = ref["generated_ids"], cand["generated_ids"]
@@ -77,26 +120,28 @@ def compare(reference, candidate):
     positions = []
     for k in range(min(len(a), len(b))):
         # Position k's logits follow the prompt and the IDs fed before it.
-        if fed_a[:k] != fed_b[:k]:
+        if k and fed_a[k - 1] != fed_b[k - 1]:
             break
         with np.load(reference / f"step-{position_step(ref, k)}.npz") as x, \
                 np.load(candidate / f"step-{position_step(cand, k)}.npz") as y:
-            left, right = as_float(x["logits"]).ravel(), as_float(y["logits"]).ravel()
-            if left.shape != right.shape or not np.isfinite(left).all():
-                raise ValueError(f"invalid logits at position {k}")
-            if not np.isfinite(right).all():
-                raise ValueError(f"candidate logits are not finite at position {k}")
+            left, right = read_logits(x, k), read_logits(y, k)
+            if left.shape != right.shape:
+                raise ValueError(f"logit shapes differ at position {k}")
             lp, lq = log_softmax(left), log_softmax(right)
-            top = np.argsort(-left, kind="stable")[:2]
+            runner_up, winner = np.partition(left, -2)[-2:]
             entry = dict(position=k, kl=float(np.sum(np.exp(lp) * (lp - lq))),
                          logit_diff=float(np.abs(left - right).max()),
-                         agree=int(np.argmax(left)) == int(np.argmax(right)),
-                         margin=float(left[top[0]] - left[top[1]]))
+                         agree=greedy_id(left, a[k], k) == greedy_id(right, b[k], k),
+                         margin=float(winner - runner_up))
             # A one-row decode step compares like for like at every layer.
-            if k and x["layer_0"].shape[-2] == y["layer_0"].shape[-2] == 1:
+            if k:
                 errors = {}
                 for name in LAYERS:
-                    u, v = as_float(x[name]).ravel(), as_float(y[name]).ravel()
+                    u, v = as_float(x[name]), as_float(y[name])
+                    if (u.shape != v.shape or u.shape[:2] != (1, 1) or u.ndim != 3 or not u.size
+                            or not np.isfinite(u).all() or not np.isfinite(v).all()):
+                        raise ValueError(f"invalid {name} at decode position {k}")
+                    u, v = u.ravel(), v.ravel()
                     errors[name] = float(np.linalg.norm(u - v) / max(np.linalg.norm(u), 1e-30))
                 worst = max(errors, key=errors.get)
                 entry.update(layer_error=errors[worst], layer=worst)
@@ -115,8 +160,17 @@ def compare(reference, candidate):
     )
 
 
+def check_coverage(run):
+    if run["generated"] != [run["positions"]] * 2:
+        raise ValueError("incomplete comparison. Match output lengths and "
+                         "use --force-ids for a shared history.")
+
+
 def noise_envelope(runs):
     """Largest of each measure over the noise runs (None where no run has one)."""
+    for run in runs:
+        check_coverage(run)
+
     def largest(key):
         values = [run[key] for run in runs if run[key] is not None]
         return max(values) if values else None
@@ -124,6 +178,11 @@ def noise_envelope(runs):
 
 
 def judge(result, floor, slack):
+    if not np.isfinite(slack) or slack < 0:
+        raise ValueError("slack must be finite and nonnegative")
+    check_coverage(result)
+    if "generated" in floor:
+        check_coverage(floor)
     failures = []
     for key in ("max_kl", "max_logit_diff", "max_layer_error"):
         if result[key] is not None and floor[key] is not None and result[key] > slack * floor[key]:
@@ -143,18 +202,20 @@ def main():
                    help="pinned oMLX runs of the same request with other chunk sizes")
     p.add_argument("--slack", type=float, default=2.0)
     a = p.parse_args()
-    result = compare(a.reference, a.candidate)
-    if a.floor:
-        runs = [compare(a.reference, other) for other in a.floor]
-        if not all(run["positions"] for run in runs):
-            raise SystemExit("a noise run shares no position with the reference")
-        noise = noise_envelope(runs)
-        result["noise"] = dict(noise, runs=[{k: run[k] for k in ("positions", "max_kl", "mean_kl",
-                                                               "max_logit_diff", "max_layer_error",
-                                                               "first_divergence")} | {"run": str(other)}
-                                            for run, other in zip(runs, a.floor)])
-        result["failures"] = judge(result, noise, a.slack)
-        result["passed"] = not result["failures"]
+    try:
+        result = compare(a.reference, a.candidate)
+        if a.floor:
+            check_coverage(result)
+            runs = [compare(a.reference, other) for other in a.floor]
+            noise = noise_envelope(runs)
+            result["failures"] = judge(result, noise, a.slack)
+            result["passed"] = not result["failures"]
+            keys = ("positions", "max_kl", "mean_kl", "max_logit_diff",
+                    "max_layer_error", "first_divergence")
+            result["noise"] = dict(noise, runs=[{k: run[k] for k in keys} | {"run": str(other)}
+                                                for run, other in zip(runs, a.floor)])
+    except (ValueError, OSError, KeyError) as error:
+        p.error(str(error))
     print(json.dumps(result, indent=2))
     return 0 if result.get("passed", True) else 1
 
