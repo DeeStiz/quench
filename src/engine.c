@@ -1222,12 +1222,19 @@ select:
                             shared % MARK_EVERY
                         ? shared
                         : 0;
+    // Keep the last whole cold chunk below the normal mark interval.
+    // Do not repartition chunks or add marks during a continuation.
+    uint32_t early = marking && q->early_mark && !start && !fork && !q->split_count &&
+                             count < MARK_EVERY && count > 4096 && chunk
+                         ? ((count - 1) / chunk) * chunk : 0;
     r->fork = fork;
     uint32_t total = 0, position, bank, older, last;
     for (uint32_t from_at = start; from_at < count;) {
       uint32_t stop = count;
       if (marking && (from_at / MARK_EVERY + 1) * MARK_EVERY < count)
         stop = (from_at / MARK_EVERY + 1) * MARK_EVERY;
+      if (early > from_at && early < stop)
+        stop = early;
       if (fork > from_at && fork < stop)
         stop = fork;
       uint32_t *chunks = e->chunks + total, n = 0;

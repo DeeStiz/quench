@@ -130,6 +130,7 @@ typedef struct {
   int (*emit)(void *context, uint32_t *ids, uint32_t count);
   void *context;
   int reuse;
+  int early_mark; // optional first prompt checkpoint below the regular interval
   const uint32_t *splits;
   uint32_t split_count;
   const qd_engine_sampling *sampling;

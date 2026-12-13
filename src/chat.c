@@ -237,6 +237,51 @@ static int exact(const json_t *v, const char *s) {
          !memcmp(json_string_value(v), s, strlen(s));
 }
 
+// OpenCode 2.5.1 fingerprints cover the complete description, including
+// whitespace. Leave custom text, other versions and all schemas untouched.
+int qc_compact_tools(json_t *tools) {
+  static const struct {
+    const char *name;
+    size_t bytes;
+    uint64_t hash;
+    const char *brief;
+  } known[] = {
+    {"question", 596, 0x7c485a5d42b69f08ULL,
+     "Ask the user for clarification, preferences or decisions. Free text is automatic. "
+     "Set multiple for multi-select. Put any recommended choice first with (Recommended) suffix."},
+    {"subagent", 1380, 0x2a1d4e7e8810e2efULL,
+     "Start a background child with full instructions and fresh context or pass sessionID "
+     "to resume or join. Returns sessionID immediately and sends a subagent background-result "
+     "each time idle. Work independently or announce launch and end turn. Never sleep, poll "
+     "or proactively check. Use explore for files, keywords and code questions with quick, "
+     "medium or very thorough scope. Use general for complex research and parallel multi-step tasks."},
+    {"execute", 1025, 0x3e3d8ea6c99adea9ULL,
+     "Send plain JavaScript without wrappers. Fresh Code Mode per call. Use fetch for HTTP. "
+     "No imports, direct files, timers or sleep. Otherwise only tools from Code Mode catalog "
+     "or search, with exact paths and signatures including bracket notation. Ignore outside "
+     "tools. Await calls before exit or pending work is interrupted. Batch independent calls "
+     "with Promise.allSettled, dependent ones in order. Prefer explicit return, else last expression."},
+  };
+  size_t i;
+  json_t *tool;
+  json_array_foreach(tools, i, tool) {
+    json_t *fn = json_object_get(tool, "function");
+    json_t *desc = json_object_get(fn, "description");
+    for (size_t j = 0; j < sizeof known / sizeof *known; ++j) {
+      if (json_string_length(desc) != known[j].bytes ||
+          !exact(json_object_get(fn, "name"), known[j].name)) continue;
+      const unsigned char *s = (const unsigned char *)json_string_value(desc);
+      uint64_t hash = 1469598103934665603ULL;
+      for (size_t k = 0; k < known[j].bytes; k++)
+        hash = (hash ^ s[k]) * 1099511628211ULL;
+      if (hash == known[j].hash &&
+          json_object_set_new(fn, "description", json_string(known[j].brief))) return -1;
+      break;
+    }
+  }
+  return 0;
+}
+
 static int file_list(const char *s) {
   unsigned paths = 0;
   while (*s) {
@@ -2000,14 +2045,17 @@ static void loop_sentence(qc_loop *l) {
       uint64_t hash = 1469598103934665603ull;
       for (size_t i = 0; i < l->len; ++i)
         hash = (hash ^ (unsigned char)l->sentence[i]) * 1099511628211ull;
-      l->recent[l->recent_count++ % 12] = hash;
-      if (l->recent_count >= 12) {
-        for (unsigned period = 1; period <= 4; period++) {
-          unsigned j = period;
-          for (; j < 12; ++j)
-            if (l->recent[j] != l->recent[j - period]) break;
-          if (j == 12) l->cycle = 1;
+      unsigned cap = sizeof l->recent / sizeof *l->recent;
+      l->recent[l->recent_count++ % cap] = hash;
+      for (unsigned period = 1; period <= 8; period++) {
+        unsigned window = period <= 4 ? 12 : 3 * period;
+        if (l->recent_count < window) break;
+        unsigned j = period;
+        for (; j < window; j++) {
+          unsigned pos = l->recent_count - window + j;
+          if (l->recent[pos % cap] != l->recent[(pos - period) % cap]) break;
         }
+        if (j == window) l->cycle = 1;
       }
     }
     l->nonprose = 0;

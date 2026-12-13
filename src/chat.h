@@ -31,6 +31,7 @@ enum {
   QC_EFFORT_XHIGH
 };
 // Qwen4 only. Zero preserves the existing reasoning policy.
+int qc_compact_tools(json_t *tools);
 uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
                         const char **step);
 uint32_t qc_auto_budget(const json_t *messages, const json_t *tools);
@@ -105,7 +106,7 @@ typedef struct {
   int looping;
   // Opt-in detection of short, verbatim cycles of prose.
   int detect_cycles, cycle, nonprose;
-  uint64_t recent[12];
+  uint64_t recent[24];
   unsigned recent_count;
 } qc_loop;
 // Feed reasoning text; returns 1 once a loop is found.
