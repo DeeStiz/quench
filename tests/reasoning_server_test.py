@@ -4,6 +4,7 @@ Tool calls are graded, never executed. No prompts or raw reasoning are logged.
 """
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -120,11 +121,27 @@ def main():
                 if not ok:
                     failures.append((name, seed, mode))
 
+    # Balance which mode pays for prefill within both sampling regimes.
+    rng = random.Random(1212)
+    for idx in range(36):
+        x, y = rng.randrange(100, 1000), rng.randrange(100, 1000)
+        if idx % 3 == 0:
+            x, y = 999, rng.randrange(1, 999)
+        messages = user(f"What is {x} plus {y}? Return just the number.")
+        for mode in (["unlimited", "auto"] if idx % 4 < 2 else ["auto", "unlimited"]):
+            response, stats = ask(messages, reasoning_budget=mode,
+                                  temperature=0.6 if idx % 2 else 0, seed=500 + idx)
+            ok = grade(str(x + y), response) and stats["finish"] == "stop"
+            print(json.dumps(dict(case="carry", run=idx, mode=mode, ok=ok, **stats)), flush=True)
+            if not ok:
+                failures.append(("carry", idx, mode))
+
     # Negative control. A fixed budget is deliberately outside automatic
     # selection and should never change the subsequent default.
     for name, messages, expected, auto, options in cases[3:5] + cases[6:]:
         response, stats = ask(messages, reasoning_budget=128, **options)
-        print(json.dumps(dict(case=name, mode="fixed128", ok=grade(expected, response), **stats)), flush=True)
+        print(json.dumps(dict(case=name, mode="fixed128", ok=grade(expected, response),
+                              answer_chars=len(response.get("content") or ""), **stats)), flush=True)
     prompt = user("Reply only with READY_7")
     for value in (0, -1, 2.5, True, "unrecognized", 131201):
         try:

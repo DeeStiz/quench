@@ -112,6 +112,10 @@ Automatic selection uses the entire plain-text user request after any system or 
 When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
 
 For budget-enabled requests, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. The existing reasoning token count reports actual usage. For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with the flag enabled. The harness grades generated tool calls without executing them.
+On December 12, 2026 the 48 GiB M5 Max ran the suite with Qwen4 oQ4, NVFP4 KV and DFlash2 at four rows. Both adaptive and unrestricted modes passed 61/61 comparisons per mode, including repetitions. The five protected greedy cases matched reasoning and answer text across both orderings. The separate fixed 128-token control passed three of four exact checks. It returned 397 characters on the page-count task that asked for just `5`.
+
+On the 36 additional sums, adaptive used 863 reasoning tokens versus 1,192 and took 5.321 versus 6.464 seconds summed over local HTTP calls, with balanced request order and a warm server. Only 15 of those 36 reached their target. This small synthetic comparison does not establish faster kernel development or general quality parity.
+
 
 ### Inkling-2-Loop
 
