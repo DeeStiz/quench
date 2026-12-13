@@ -1,0 +1,66 @@
+// Exercise DSpark's local layer and capture numbering without GPU buffers.
+#include "../src/dspark.c"
+#include <assert.h>
+
+static void check(json_t *root, int valid) {
+  char error[256] = {0};
+  qd_dspark ds = {0};
+  qd_dspark_lm lm = {.k = 2304, .vocab = 201024, .last_tap = 48};
+  int rc = decode_config(root, &ds, &lm, error, sizeof error);
+  assert((rc == 0) == valid && (error[0] == 0) == valid);
+  if (valid) {
+    assert(ds.tap_ids[0] == 0 && ds.tap_ids[3] == 48);
+    assert(ds.layer[0].is_local && !ds.layer[1].is_local && ds.layer[2].is_local);
+  }
+}
+
+int main(void) {
+  json_t *root = json_loads(
+      "{\"mtp_config\":{\"hidden_size\":2304,\"intermediate_size\":9216,"
+      "\"num_hidden_layers\":3,\"num_attention_heads\":24,\"num_key_value_heads\":8,"
+      "\"head_dim\":128,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000,"
+      "\"local_layer_ids\":[0,2],\"sliding_window_size\":1024,\"block_size\":8,"
+      "\"markov_rank\":256,\"markov_head_type\":\"rnn_hidden\","
+      "\"target_layer_ids\":[0,23,41,48]}}", 0, NULL);
+  assert(root);
+  json_t *cfg = json_object_get(root, "mtp_config");
+  json_t *taps = json_object_get(cfg, "target_layer_ids");
+  json_t *locals = json_object_get(cfg, "local_layer_ids");
+  check(root, 1);
+  json_t *bad = json_loads("[null,true,\"0\",0.5,-1,49,4294967296]", 0, NULL);
+  assert(bad);
+  size_t i;
+  json_t *v;
+  json_array_foreach(bad, i, v) {
+    json_array_set(taps, 0, v);
+    check(root, 0);
+    json_array_set_new(taps, 0, json_integer(0));
+    json_array_set(locals, 0, v);
+    check(root, 0);
+    json_array_set_new(locals, 0, json_integer(0));
+  }
+  json_decref(bad);
+  json_array_set_new(locals, 0, json_integer(3));
+  check(root, 0);
+  json_array_set_new(locals, 0, json_integer(0));
+  const char *keys[] = {"intermediate_size", "num_attention_heads",
+                        "rms_norm_eps", "rope_theta"};
+  for (i = 0; i < sizeof keys / sizeof *keys; ++i) {
+    json_t *saved = json_incref(json_object_get(cfg, keys[i]));
+    json_object_set_new(cfg, keys[i], json_integer(0));
+    check(root, 0);
+    json_object_set_new(cfg, keys[i], saved);
+  }
+  json_object_set_new(cfg, "num_attention_heads", json_integer(65536));
+  check(root, 0);
+  json_object_set_new(cfg, "num_attention_heads", json_integer(4294967320LL));
+  check(root, 0);
+  json_object_set_new(cfg, "num_attention_heads", json_integer(24));
+  check(root, 1);
+  json_t *nested = json_pack("{s:O}", "text_config", root);
+  check(nested, 1);
+  json_decref(nested);
+  json_decref(root);
+  puts("DSpark dimensions, local layers and capture points passed");
+  return 0;
+}

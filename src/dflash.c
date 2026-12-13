@@ -74,14 +74,8 @@ static int read_exact(int fd, void *buf, size_t n, uint64_t off) {
   return 0;
 }
 
-static int parse_config(const char *dir, qd_dflash *df, char *error, size_t size) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", dir);
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  if (!root)
-    return fail(error, size, "%s: %s", path, je.text);
-
+static int decode_config(const json_t *root, const char *path, qd_dflash *df,
+                         char *error, size_t size) {
   int status = 0;
   json_int_t hidden = json_integer_value(json_object_get(root, "hidden_size"));
   json_int_t inter = json_integer_value(json_object_get(root, "intermediate_size"));
@@ -94,12 +88,11 @@ static int parse_config(const char *dir, qd_dflash *df, char *error, size_t size
   json_t *gemma = json_object_get(root, "use_gemma_norm");
   json_t *causal = json_object_get(root, "is_causal");
   json_t *dcfg = json_object_get(root, "dflash_config");
-  if (!json_is_object(dcfg)) {
-    json_decref(root);
+  if (!json_is_object(dcfg))
     return fail(error, size, "%s: missing dflash_config", path);
-  }
   json_int_t block = json_integer_value(json_object_get(dcfg, "block_size"));
-  json_int_t mask_id = json_integer_value(json_object_get(dcfg, "mask_token_id"));
+  json_t *mask = json_object_get(dcfg, "mask_token_id");
+  json_int_t mask_id = json_integer_value(mask);
   json_int_t conv_k = json_integer_value(json_object_get(dcfg, "conv_kernel_size"));
   json_int_t conv_g = json_integer_value(json_object_get(dcfg, "conv_group_size"));
   json_int_t rank = json_integer_value(json_object_get(dcfg, "selector_rank"));
@@ -110,24 +103,39 @@ static int parse_config(const char *dir, qd_dflash *df, char *error, size_t size
       q_heads != 16 || kv_heads != 2 || head_dim != 128 || vocab != 248320 ||
       win != QD_DFLASH_WINDOW || block != QD_DFLASH_BLOCK || conv_k != 2 ||
       conv_g != 16 || rank != QD_DFLASH_RANK || topk != QD_DFLASH_TOPK ||
-      json_is_true(gemma) || (causal && json_is_false(causal)) ||
-      mask_id < 0 || mask_id >= vocab ||
+      (gemma && !json_is_false(gemma)) || (causal && !json_is_true(causal)) ||
+      !json_is_integer(mask) || mask_id < 0 || mask_id >= vocab ||
       json_array_size(taps) != QD_DFLASH_TAPS) {
     status = fail(error, size, "%s: unsupported DFlash2 configuration", path);
   } else {
     df->vocab_size = (uint32_t)vocab;
     df->mask_token_id = (uint32_t)mask_id;
+    uint64_t seen = 0;
     for (uint32_t i = 0; i < QD_DFLASH_TAPS; ++i) {
-      json_int_t lid = json_integer_value(json_array_get(taps, i));
+      json_t *id = json_array_get(taps, i);
+      json_int_t lid = json_integer_value(id);
       // SGLang Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture
       // maps each 0-based layer output ID `lid` to entry of layer `lid + 1`.
-      if (lid < 0 || lid + 1 >= 40) {
+      // The graph writes one tap per layer. A duplicate leaves a slot unwritten.
+      if (!json_is_integer(id) || lid < 0 || lid >= 39 || (seen & (1ull << lid))) {
         status = fail(error, size, "%s: invalid target_layer_ids[%u]", path, i);
         break;
       }
+      seen |= 1ull << lid;
       df->tap_layers[i] = (uint32_t)(lid + 1);
     }
   }
+  return status;
+}
+
+static int parse_config(const char *dir, qd_dflash *df, char *error, size_t size) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!root)
+    return fail(error, size, "%s: %s", path, je.text);
+  int status = decode_config(root, path, df, error, size);
   json_decref(root);
   return status;
 }

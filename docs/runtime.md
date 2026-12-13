@@ -15,6 +15,8 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 
 The first three adapters have BF16 and NVFP4 KV paths. The Qwen3.5 adapter rejects NVFP4 and draft options. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 
+For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.
+
 ## Import and planning goals
 
 Remote inspection, cost estimates, general weight conversion and a unified `quench run` command are proposals. Today the Qwen4 engine maps existing packed shards and reads PLE rows as needed. The planned import sequence follows.

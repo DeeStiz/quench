@@ -2383,6 +2383,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
         .k = e->hidden,
         .vocab = e->unpadded_vocab,
         .logit_cap = e->logit_cap,
+        .last_tap = e->num_visits,
     };
     qd_dspark_init ds_init = {
         .max_rows = e->options.chunk > 8 ? e->options.chunk : 8,
