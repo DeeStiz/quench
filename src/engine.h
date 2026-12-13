@@ -64,6 +64,20 @@ typedef struct {
 #define QD_ENGINE_MAX_CAPACITY 131200u
 #define QD_ENGINE_COPY_LIMIT 7
 
+// Use a wider sum before comparing positions. A zero-length range is
+// useful for a cursor immediately after the last position in the cache.
+static inline int qd_positions_fit(uint32_t capacity, uint32_t start,
+                                   uint32_t rows) {
+  uint64_t end = (uint64_t)start + rows;
+  return end <= capacity && end <= QD_ENGINE_MAX_CAPACITY;
+}
+
+// Prefill produces the first output. The final output is never fed back.
+static inline int qd_request_fits(uint32_t capacity, uint32_t count,
+                                 uint32_t tokens) {
+  return count && tokens && qd_positions_fit(capacity, count, tokens - 1);
+}
+
 typedef struct {
   double bind_s, prewarm_s, reset_s, first_id_s, decode_wall_s, decode_gpu_s;
   uint32_t chunks, prewarm_variants, variants, overlapped, evictions;
@@ -105,8 +119,8 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 // and is its last ID. With reuse, the engine starts from the deepest state
 // it holds whose IDs are a prefix of the prompt: the state the last request
 // left (prompt and output but its last ID), or a snapshot taken at the end
-// of a recent prompt's prefill. Without reuse every request starts from
-// zeroed state as qd_engine_generate does. splits (tests) force prefill chunk
+// of a recent prompt's prefill. Without reuse every request starts with an
+// empty prefix as qd_engine_generate does. splits (tests) force prefill chunk
 // boundaries at those positions.
 //
 // With park_count, a request that would overwrite the state of another

@@ -213,7 +213,8 @@ static binding *slot(qd_model *m, const char *name) {
 
 qd_model *qd_model_new(uint32_t capacity, uint32_t layers, const uint8_t *kinds,
                        uint32_t ple_layer) {
-  if (!capacity || !layers || layers > MAX_LAYERS || ple_layer >= layers)
+  if (!capacity || capacity > QD_POSITION_LIMIT || !layers ||
+      layers > MAX_LAYERS || ple_layer >= layers)
     return NULL;
   qd_model *m = calloc(1, sizeof *m);
   if (!m)
@@ -2094,7 +2095,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   }
   if (rows > m->ple_rows)
     return fail(m, "ple.packed holds %u rows, not %u", m->ple_rows, rows);
-  if (position + rows > QD_POSITION_LIMIT || position + rows > m->capacity)
+  if (!qd_positions_fit(m->capacity, position, rows))
     return fail(m, "position %u is outside the decode graph",
                 position);
   m->ops = ops;
@@ -2295,6 +2296,8 @@ int qd_model_max_rows(qd_model *m, uint32_t rows) {
   return 0;
 }
 
+uint32_t qd_model_capacity(const qd_model *m) { return m->capacity; }
+
 uint32_t qd_model_rows(const qd_model *m) {
   return m->max_rows > 8 ? m->max_rows : 8;
 }
@@ -2398,7 +2401,7 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
     fail(m, "unsupported draft head rows or vocabulary");
     return 0;
   }
-  if (offset + rows > QD_POSITION_LIMIT || offset + rows > m->capacity) {
+  if (!qd_positions_fit(m->capacity, offset, rows)) {
     fail(m, "head offset %u is outside the decode graph", offset);
     return 0;
   }
@@ -2516,7 +2519,8 @@ static void emit_restore(qd_model *m, uint32_t position, uint32_t bank,
     fail(m, "no prepared batched verifier");
     return;
   }
-  if (bank > 1 || !count || count >= QD_VERIFY_ROWS) {
+  if (bank > 1 || !count || count >= QD_VERIFY_ROWS ||
+      !qd_positions_fit(m->capacity, position, count)) {
     fail(m, "invalid verifier prefix");
     return;
   }
@@ -2620,8 +2624,7 @@ static void emit_dflash_commit(qd_model *m, uint32_t position, uint32_t rows) {
     return;
   }
   uint32_t most = m->max_rows > 8 ? m->max_rows : 8;
-  if (!rows || rows > most || position + rows > QD_POSITION_LIMIT ||
-      position + rows > m->capacity) {
+  if (!rows || rows > most || !qd_positions_fit(m->capacity, position, rows)) {
     fail(m, "invalid DFlash2 commit range (%u + %u)", position, rows);
     return;
   }

@@ -429,7 +429,9 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   size_t size = sizeof e->error;
   int use_dflash = o->dflash_dir && o->dflash_dir[0];
   int batch = (o->depth && o->batch_verify) || use_dflash;
-  if (!o->capacity || o->depth > 3 || !o->chunk || o->chunk > QD_MAX_CHUNK ||
+  if (!o->capacity || o->capacity > LIMIT)
+    return fail(error, size, "invalid capacity %u", o->capacity);
+  if (o->depth > 3 || !o->chunk || o->chunk > QD_MAX_CHUNK ||
       (o->batch_verify && !o->depth && !use_dflash) ||
       (use_dflash && o->depth))
     return fail(error, size, "invalid engine options");
@@ -619,8 +621,7 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!count || !tokens || (uint64_t)count + tokens - 1 > LIMIT ||
-      (uint64_t)count + tokens - 1 > o->capacity)
+  if (!qd_request_fits(o->capacity, count, tokens))
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
                 "capacity",
@@ -1137,8 +1138,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
     return fail(e->error, sizeof e->error, "an earlier request failed");
   if (!o->depth && !e->dflash)
     return fail(e->error, sizeof e->error, "streaming needs an MTP or DFlash2 engine");
-  if (!count || !tokens || (uint64_t)count + tokens - 1 > LIMIT ||
-      (uint64_t)count + tokens - 1 > o->capacity)
+  if (!qd_request_fits(o->capacity, count, tokens))
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
                 "capacity %u",

@@ -73,6 +73,10 @@ def main():
                              ct.POINTER(ct.c_uint32)]
     kinds = (ct.c_uint8 * 2)(0, 1)
     assert not lib.qd_model_new(0, 2, kinds, 1) and not lib.qd_model_new(16, 2, kinds, 2)
+    assert not lib.qd_model_new(131201, 2, kinds, 1)
+    largest = lib.qd_model_new(131200, 2, kinds, 1)
+    assert largest
+    lib.qd_model_free(largest)
     lib.qd_prepare.argtypes = [ct.c_void_p]
     lib.qd_error.argtypes = [ct.c_void_p]
     lib.qd_error.restype = ct.c_char_p

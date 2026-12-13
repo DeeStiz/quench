@@ -282,6 +282,8 @@ int qd_decoder_start(qd_decoder *d, uint32_t position, uint32_t bank,
                      uint32_t older, uint32_t last) {
   if (bank > 1)
     return fail(d, "invalid bank");
+  if (position > qd_model_capacity(d->model))
+    return fail(d, "position beyond cache capacity");
   d->position = position;
   d->bank = bank;
   d->pending_delta = 0;
@@ -887,7 +889,11 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     return fail(d, "an earlier decode step failed");
   if (!d->ple_ready)
     return fail(d, "PLE tables are not set");
-  uint32_t total = 0;
+  if (!qd_positions_fit(qd_model_capacity(d->model), d->position, count))
+    return fail(d, "prefill beyond cache capacity");
+  if (chunk_count > count)
+    return fail(d, "more chunks than prompt IDs");
+  uint64_t total = 0;
   for (uint32_t c = 0; c < chunk_count; ++c) {
     if (!chunks[c] || chunks[c] > d->max_rows)
       return fail(d, "a prefill chunk is empty or above the model's largest");
@@ -1925,6 +1931,9 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
   if (!d->mtp && !d->dflash)
     return fail(d, "MTP or DFlash2 is not configured");
+  if (max_tokens && !qd_positions_fit(qd_model_capacity(d->model), d->position,
+                                      max_tokens - 1))
+    return fail(d, "speculation beyond cache capacity");
   uint16_t (*verified_hidden)[8192] = d->verified_hidden;
   uint16_t *hidden = d->draft_hidden_host;
   if (first_hidden)
