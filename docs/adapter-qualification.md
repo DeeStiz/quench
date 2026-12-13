@@ -341,7 +341,7 @@ On December 13, 2026 we compared against `f605532` on the 48 GiB M5 Max. One thr
 
 [Stage tests](../tests/stage_test.py) compare bases, tile owners, total rows, run count, packed entries and trailing sentinels against a CPU reference, including zero rows, 31/32 and 127/128 expert boundaries and concentrated assignments. API and shader validation passed with Metal 4.0 and 4.1. The C and Python graphs matched on both banks for 9, 33, 65 and 2,048 rows, with and without final logits. Plain decode and MTP depths one through three matched all 243 state buffers.
 
-Across 20 input shapes (16- and 32-row tiles, 0–2,048 rows), the parallel kernel took less GPU time in 619 of 620 shuffled pairs. We timed 48 dispatches with barriers per sample, 31 pairs per shape. For 2,048 rows and 16-row tiles, median time per dispatch fell from 43.37 to 10.60 µs with skewed random assignments and from 42.16 to 5.14 µs with uniform random assignments.
+Across 20 input shapes (16- and 32-row tiles, 0–2,048 rows), the parallel kernel took less time from encoding through completion in 619 of 620 shuffled pairs. We timed 48 dispatches with barriers per sample, 31 pairs per shape. For 2,048 rows and 16-row tiles, median time per dispatch fell from 43.37 to 10.60 µs with skewed random assignments and from 42.16 to 5.14 µs with uniform random assignments. A separate run using command-buffer GPU timestamps won all 620 pairs. GPU medians for the same two shapes fell from 39.93 to 7.50 µs and from 38.54 to 1.41 µs.
 
 With parallel offsets alone, 32 generator runs on 2,048, 4,096, 8,192 and 11,355 prompt IDs matched all 16 generated IDs, draft counts and scratch sizes. Median changes varied from 0.25% slower to 1.24% faster. Separate pairs matched 48 IDs per case with MTP depth two on 2,052 and 6,221 IDs using 1,023-row chunks, and with DFlash2 on Swift oQ4e at 8,192. Two full 65,536-ID pairs matched all 96 IDs, 47 of 124 accepted drafts and 938 MiB of scratch. Those longer generator checks reached thermal state 1 without swapouts.
 
@@ -365,3 +365,32 @@ We compared the original, 16-row padding alone and both changes, rotating and re
 Less padding alone won 46 of 48 comparisons against the original. Parallel offsets won 42 of 48 against less padding alone. Together they won all 48 against the original, with identical output IDs and draft statistics across all 144 runs. Scratch falls when a buffer crosses an allocation size class. Peak process footprint stayed below 1.36 GiB. Thermal state went from nominal to fair, with no swapouts. This short-prompt result is the reason for adopting both changes.
 
 The experimental generator linked the same compiled graph object in a different order. With the regular Makefile build, another three alternating pairs at each length except 768 won 20 of 21, with median improvements of 3.1–7.3%. Peak footprint was 1.36 GiB. Thermal state changed from nominal to fair on the final pair without swapouts. All 42 runs matched both IDs and draft counts. The regular build also matched 48 output IDs each on Swift at 65, 513, 1,582 and 8,291 prompt IDs, and original oQ4 with BF16 KV, MTP depth two and 1,023-row chunks at 2,101 and 4,117. C and reference graphs agreed on 36 cases at 63, 64, 65, 129, 513, 1,024, 1,496, 2,042 and 2,043 rows.
+
+### Sparse index selection
+
+On December 13, 2026 we compared the same M5 Max with `4879879`. A selector finds the 512 greatest scores of completed four-token blocks. It returns the block indices in increasing order, breaking cutoff ties in favor of the earliest blocks. Rows cannot attend to future blocks or to a partial block in the selection step.
+
+Each radix pass counts higher bins with a SIMD scan. A second scan combines two 16-bit counts per slice of the row, one for greater scores and one for ties. The 131,200-position cap bounds their sum to 32,800. Wider groups keep membership in two 64-bit masks per thread when the slice fits. The smaller kernel and longer slices can re-read scores. Prefill at 128 or more rows through 32,768 positions favors 256 threads. The usual fast path beyond that uses 512 and widens to 1,024 when there are more than 32,768 complete blocks. The tuner still compares the one-row path with 256 threads.
+
+[Regression tests](../tests/stage_test.py) compare all three widths with a stable CPU sort and check unused output, tied bins, future scores and the last legal position. They passed Metal API and shader validation with both 4.0 and 4.1. A separate 60-shape sweep covered 8–2,048 rows at 4,096–32,768 positions. The selected width beat the prior 1,024-thread kernel in 1,016 of 1,020 shuffled submission pairs. Another 23 shapes, including flat, finely separated and sorted scores, matched all expected indices and sentinels.
+
+Three inputs came from layer 3 in the [frozen reference](kernel-gate-run.md). Each timing is the median per dispatch over 23 shuffled pairs. Each submission repeated the dispatch five times for prefill and 36 times for the four-row case, with barriers. Wall time includes encoding, submission and waiting. The GPU column comes from a separate run using command-buffer timestamps.
+
+| Start | Rows | Wall, before → after (µs) | GPU, before → after (µs) |
+| ---: | ---: | ---: | ---: |
+| 32,768 | 2,048 | 596.12 → 315.79 | 564.63 → 285.76 |
+| 63,488 | 2,043 | 974.10 → 551.22 | 942.40 → 518.85 |
+| 65,531 | 4 | 33.06 → 21.49 | 28.92 → 17.58 |
+
+Across the three cases, the 512-thread selector matched every block ID and won 69 of 69 pairs by both measures. The 65,536-ID diagnostic trace recorded 127 ms in intervals starting with a selector, out of 15.112 s overall. Multiple operations can share an interval. The corresponding intervals in the earlier expert-offset trace totaled 209 ms.
+
+In 16 fresh generator pairs, outputs and draft counts matched on 2,052–32,769 prompt IDs. The set included both oQ4 and Swift, DFlash2, MTP, plain BF16 and chunk limits of 64, 128 and 2,048. Two additional pairs on 65,536 prompt IDs matched all 96 generated IDs, with 47 of 124 proposed drafts accepted and 938 MiB of scratch each. These uncooled runs crossed thermal states.
+
+On the [cooled server workload](#narrow-nvfp4-attention-accumulators), each fresh process started after at least 45 s of cooling and a nominal thermal reading. The fixed settings used NVFP4, 2,048-row chunks, the original Qwen4 oQ4 checkpoint, a four-row DFlash2 ceiling with copies and no autotuning. Latency starts at the HTTP request and ends at the first correct tool-call fragment. Startup took 0.53–0.78 s separately.
+
+| Build | Cold first fragment (s) | Cold median (s) | Exact retry median (s) |
+| --- | --- | ---: | ---: |
+| Before | 11.8622, 11.8876, 11.9123, 11.8998 | 11.8937 | 0.1460 |
+| After | 11.8864, 11.8935, 11.8500, 11.8452 | 11.8682 | 0.1446 |
+
+Neither build had a swapout during the series. Both builds met the 12-second goal on all four cold calls. Each won two pairs. The median difference of 26 ms is too small for a client speed claim. All 16 calls returned the expected 28-token Cedar lookup, with 0 cached IDs cold and 65,536 on retry. Thermal state stayed nominal at request boundaries. The first control incurred 7,956 page-ins. Peak process footprints through the cold request were 2.773 GiB before and 2.769 GiB after. Clean mapped weights are excluded from this charge. Neither footprint measures wired GPU memory.

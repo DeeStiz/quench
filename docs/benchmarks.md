@@ -2,7 +2,9 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
-**December 13.** [Narrow NVFP4 accumulators](adapter-qualification.md#narrow-nvfp4-attention-accumulators) reduced the cooled cold median from 12.2524 to 12.0009 s over four pairs. Two of four runs beat 12 s. All 16 cold and warm calls were correct. The cold median target remains open.
+**December 13.** [Sparse index selection](adapter-qualification.md#sparse-index-selection) met the cold target in four of four cooled trials. The prior build also passed all four. Medians were 11.8682 s and 11.8937 s respectively. Both won two pairs, so this result establishes the target latency on these runs without establishing a reliable end-to-end gain.
+
+**Earlier December 13 result.** [Narrow NVFP4 accumulators](adapter-qualification.md#narrow-nvfp4-attention-accumulators) reduced the cooled cold median from 12.2524 to 12.0009 s over four pairs. Two of four runs beat 12 s. All 16 cold and warm calls were correct. The median in that series missed the target by 0.9 ms.
 
 **Earlier December 13 result.** [Narrow Q4 expert tiles](adapter-qualification.md#narrow-q4-expert-tiles) reduced the cooled cold median from 12.600 to 12.230 s over three pairs. Every call was correct.
 
