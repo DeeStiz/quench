@@ -127,6 +127,10 @@ class NativeTarget:
         self.engine = engine
         self.vocabulary = vocabulary
 
+    @property
+    def position(self):
+        return self.engine.position
+
     def checkpoint(self):
         return self.engine.checkpoint()
 
@@ -167,6 +171,12 @@ def speculative_greedy(target, head, first_token, first_hidden, max_tokens, dept
     proposed = accepted = verifications = replays = target_calls = 0
     while len(tokens) < max_tokens:
         remaining = max_tokens - len(tokens)
+        if batch_verify:
+            # Mirror qd_verify_span before drafting, including the pending row.
+            for end in (1023, 1024, 2051, 8192, 32768, 65536):
+                if target.position < end:
+                    remaining = min(remaining, end - target.position)
+                    break
         guesses = []
         pending = tokens[-1]
         head_start = head.offset

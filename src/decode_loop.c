@@ -1981,6 +1981,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   }
   while (!stopped && n < max_tokens) {
     uint32_t remaining = max_tokens - n, pending = tokens[n - 1];
+    if (d->batch)
+      remaining = qd_verify_span(d->position, remaining);
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_COPY], count;
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
