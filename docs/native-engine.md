@@ -353,6 +353,20 @@ DFlash2 rolling state, save points, residuals and trailing index rows stay
 private. Restoring a partial page copies only the requested rows, rounding
 the pooled bank up to groups of four. The GPU still has one contiguous cache.
 
+When switching conversations, Quench can move one prompt snapshot into
+the parked slot. It chooses the longest matching prompt of at least 1,024
+IDs that is about to be overwritten and has prefill logits. The state,
+scores, IDs and index tail must fit the remaining parking budget. To fit
+another continuation, Quench may reclaim these optional snapshots before
+evicting a conversation. A request in the middle of a restore pins its slot.
+
+A full prompt match restores the prefix and runs generation again, including
+sampling and streaming callbacks. It never returns an old answer. For a greedy
+retry with the original output budget, the restored prompt can replace its
+parked copy. A different budget or a sampled request keeps the original
+suffix available for a subsequent continuation. With no snapshot, normal
+continuation and save-point matching still apply.
+
 See [host and GPU tests](server.md) and [measured workloads](qwen4-sparse-trials.md).
 
 ### Entry-point checks

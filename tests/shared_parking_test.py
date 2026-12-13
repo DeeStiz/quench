@@ -6,6 +6,53 @@ import sys
 from prefix_reuse_test import Engine
 
 
+def exact_retries(cli, model, lib, draft, prompt, other):
+    # One parked slot. Restore an unaligned prompt, resample it with a
+    # different budget and seed, then continue the newly generated branch.
+    engine = Engine(cli, model, lib, 16384, 2048, park=1, park_bytes=1 << 30,
+                    dflash=draft[0] if draft else None)
+    try:
+        def request(ids, n, **settings):
+            result = engine.send(dict(ids=ids, reuse=True, max_tokens=n, **settings))
+            assert "error" not in result and len(result["out"]) == n, result
+            assert result["parked"] <= 1 and result["parked_bytes"] <= 1 << 30
+            return result
+
+        def equal(x, y):
+            for key in ("out", "proposed", "accepted"):
+                assert x[key] == y[key], (key, x, y)
+
+        greedy = request(prompt, 17)
+        sampling = dict(temperature=0.9, top_k=20, top_p=0.95, seed=47)
+        sampled = request(prompt, 23, sampling=sampling)
+        assert sampled["source"] == 3
+        continuation = prompt + sampled["out"] + [91, 92]
+        expected = request(continuation, 12)
+        request(other, 8)
+        # Resume the conversation before replaying its original prompt.
+        restored = request(continuation, 12)
+        assert restored["source"] == 4 and restored["reused"] == len(continuation)
+        equal(restored, expected)
+
+        # Use a fresh prefill of the shorter prompt, then move its scores
+        # through the parked slot repeatedly. Never replay an old answer.
+        first = request(prompt, 17)
+        equal(first, greedy)
+        request(other, 8)
+        retry = request(prompt, 17)
+        assert retry["source"] == 4 and retry["reused"] == len(prompt), retry
+        equal(retry, greedy)
+        request(other, 8)
+        answer = request(prompt, 23, sampling=sampling)
+        assert answer["source"] == 4 and answer["reused"] == len(prompt), answer
+        equal(answer, sampled)
+        follow = request(continuation, 12)
+        assert follow["source"] == 2 and follow["reused"] == len(continuation) - 3
+        equal(follow, expected)
+    finally:
+        engine.close()
+
+
 def main():
     model, cli, lib, *draft = sys.argv[1:]
     rng = random.Random(73)
@@ -44,7 +91,8 @@ def main():
     for x, y in zip(wide + [a], tight + [b], strict=True):
         for key in ("out", "accepted", "proposed"):
             assert x[key] == y[key], (key, x, y)
-    print("shared pages, exact byte limit, eviction, unrelated prompt and restore passed")
+    exact_retries(cli, model, lib, draft, prompts[0], other[:1501])
+    print("shared pages, byte limit, eviction, continuation and exact retries passed")
 
 
 if __name__ == "__main__":

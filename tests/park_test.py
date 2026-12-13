@@ -146,7 +146,11 @@ def main() -> int:
         check("device save point", sx["source"] == SNAPSHOT and sx["reused"] == 8192,
               f"source {sx['source']} reused {sx['reused']} first_id {sx['first_id_s']:.2f} s")
         same("device save point matches a fresh prompt", sx, fx)
-        s.run(L, 8, True)  # full prefill again (parks X's conversation)
+        s.close()
+        # Start this check without X in the parked set. An exact retry
+        # would otherwise take priority over the partial save point.
+        s = Engine(cli, model, metallib, 65536, chunk, park=4, park_bytes=4 << 30)
+        s.run(L, 8, True)
         s.run(B, 8, True)  # parks L with its save points
         px = s.run(X, 32, True)
         check("parked save point", px["source"] == PARKED and px["reused"] == 8192,

@@ -83,6 +83,8 @@ typedef struct {
   uint64_t bytes, tick; // logical size before sharing
   uint16_t carry[8192];
   int valid;
+  snapshot prompt; // optional exact retry, charged to bytes and discarded first
+  uint32_t greedy_budget; // zero unless this prompt generated the parked suffix
   snapshot marks[MARKS]; // save points inside it (no IDs: a prefix of ids)
 } parked;
 
@@ -949,7 +951,16 @@ static int tail_copy(qd_engine *e, uint32_t len, uint8_t *tail, int save) {
   return 0;
 }
 
+static void release_snapshot(snapshot *s) {
+  free(s->ids);
+  free(s->data);
+  free(s->logits);
+  free(s->tail);
+  memset(s, 0, sizeof *s);
+}
+
 static void drop_parked(parked *p) {
+  release_snapshot(&p->prompt);
   free(p->ids);
   free(p->data);
   for (uint32_t i = 0; i < p->len / PAGE_IDS; ++i)
@@ -1038,11 +1049,46 @@ static point resident(const qd_engine *e) {
   return p;
 }
 
+static uint64_t prompt_bytes(const qd_engine *e, const snapshot *s) {
+  return e->state_bytes + e->tail_bytes + (uint64_t)s->len * sizeof *s->ids +
+         VOCAB_IDS * sizeof *s->logits;
+}
+
+// Move the deepest prompt that this switch would invalidate. Leave any
+// snapshot needed to start the incoming request on the device. Replaying a
+// prompt requires the prefill scores so the new request can sample afresh.
+static int park_prompt(qd_engine *e, parked *q, uint32_t retained,
+                       uint64_t room) {
+  snapshot *s = NULL;
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
+    snapshot *v = &e->snapshots[i];
+    if (v->valid && v->has_logits && v->len >= PARK_MIN && v->len > retained &&
+        (!s || v->len > s->len) && prefix_of(v->ids, v->len, q->ids, q->len))
+      s = v;
+  }
+  if (!s || prompt_bytes(e, s) > room)
+    return 0;
+  uint8_t *tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
+  if (e->tail_bytes && !tail)
+    return 0;
+  if (tail_copy(e, s->len, tail, 1)) {
+    free(tail);
+    return -1;
+  }
+  q->bytes += prompt_bytes(e, s);
+  q->prompt = *s;
+  q->prompt.tail = tail;
+  if (e->live_ok && e->live_len == q->len && e->greedy_prompt == s->len)
+    q->greedy_budget = e->greedy_budget;
+  memset(s, 0, sizeof *s);
+  return 0;
+}
+
 // Copy the resident conversation to host memory before a request overwrites
 // it. Skipped (0) when it is short or does not fit; -1 on a device error.
 // keep (the copy the request will restore) is never dropped.
 static int park(qd_engine *e, const point *p, const parked *keep,
-                int consuming) {
+                int consuming, uint32_t retained) {
   const qd_engine_options *o = &e->options;
   if (p->len < PARK_MIN)
     return 0;
@@ -1089,13 +1135,28 @@ static int park(qd_engine *e, const point *p, const parked *keep,
     q->pages[j] = peer->pages[j];
     ++q->pages[j]->refs;
   }
-  while (parked_total(e, consuming ? keep : NULL, q, &count) + bytes > o->park_bytes ||
-         count >= limit) {
-    parked *oldest = NULL;
-    for (uint32_t i = 0; i < PARK_SLOTS; ++i)
-      if (&e->parks[i] != keep && e->parks[i].valid &&
-          (!oldest || e->parks[i].tick < oldest->tick))
-        oldest = &e->parks[i];
+  uint64_t existing;
+  for (;;) {
+    existing = parked_total(e, consuming ? keep : NULL, q, &count);
+    if (existing + bytes <= o->park_bytes && count < limit)
+      break;
+    parked *oldest = NULL, *extra = NULL;
+    for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
+      parked *v = &e->parks[i];
+      if (!v->valid || v == keep)
+        continue;
+      if (!oldest || v->tick < oldest->tick)
+        oldest = v;
+      if (v->prompt.valid && (!extra || v->tick < extra->tick))
+        extra = v;
+    }
+    // A continuation takes priority over any optional prompt. Freeing
+    // just the prompt cannot help if we need a conversation slot.
+    if (extra && count < limit) {
+      extra->bytes -= prompt_bytes(e, &extra->prompt);
+      release_snapshot(&extra->prompt);
+      continue;
+    }
     if (!oldest) {
       drop_parked(q);
       return 0;
@@ -1153,6 +1214,10 @@ static int park(qd_engine *e, const point *p, const parked *keep,
   memcpy(q->carry, p->carry, sizeof q->carry);
   q->bank = p->bank;
   q->bytes = bytes;
+  if (park_prompt(e, q, retained, o->park_bytes - existing - bytes)) {
+    drop_parked(q);
+    return -1;
+  }
   q->tick = ++e->tick;
   q->valid = 1;
   return 0;
@@ -1199,6 +1264,25 @@ static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
     e->snapshots[i].valid = 0;
   adopt_marks(e, q, len);
   q->tick = ++e->tick;
+  return 0;
+}
+
+// Move just the prompt back to the device. A different budget or a sampled
+// request may branch, so leave the original continuation parked in that case.
+static int unpark_prompt(qd_engine *e, parked *q, int consuming) {
+  snapshot *s = &q->prompt;
+  if (unpark_to(e, q, s->len))
+    return -1;
+  if (tail_copy(e, s->len, s->tail, 0))
+    return fail(e->error, sizeof e->error, "cannot restore the parked prompt");
+  q->bytes -= prompt_bytes(e, s);
+  free(s->tail);
+  s->tail = NULL;
+  release_snapshot(&e->snapshots[0]);
+  e->snapshots[0] = *s;
+  memset(s, 0, sizeof *s);
+  if (consuming)
+    drop_parked(q);
   return 0;
 }
 
@@ -1270,6 +1354,13 @@ select:
       parked *p = &e->parks[i];
       if (!p->valid)
         continue;
+      // Only a prompt with its scores can satisfy an exact repeat.
+      if (start < count && p->prompt.valid && p->prompt.len == count &&
+          prefix_of(p->ids, count, ids, count)) {
+        best = p;
+        best_len = count;
+        break;
+      }
       if (p->len < count && p->len > best_len && prefix_of(p->ids, p->len, ids, count)) {
         best = p, best_len = p->len;
         continue;
@@ -1300,13 +1391,18 @@ select:
     // An immediate greedy retry with the same budget regenerates the
     // resident suffix. Avoid parking an entire duplicate context. Still
     // restore the prompt and run decode, including all stream callbacks.
-    int retry = source == QD_REUSE_EXACT && here.ids == e->live &&
-                count == e->greedy_prompt && tokens == e->greedy_budget &&
-                (!q->sampling || q->sampling->temperature == 0);
-    if (here.len > start && !retry && park(e, &here, best, best && best_len == best->len))
+    int greedy = !q->sampling || q->sampling->temperature == 0;
+    int retry = greedy && source == QD_REUSE_EXACT && here.ids == e->live &&
+                count == e->greedy_prompt && tokens == e->greedy_budget;
+    int exact = best && best_len == count;
+    int consuming = best && (best_len == best->len ||
+                             (exact && greedy && best->greedy_budget == tokens));
+    if (here.len > start && !retry && park(e, &here, best, consuming, start))
       return fail(e->error, sizeof e->error, "cannot park the conversation");
     if (best) {
-      if (best_len == best->len ? unpark(e, best) : unpark_to(e, best, best_len))
+      int rc = exact ? unpark_prompt(e, best, consuming)
+                     : consuming ? unpark(e, best) : unpark_to(e, best, best_len);
+      if (rc)
         return -1;
       unparked = 1;
       e->failed = 0;
@@ -1527,11 +1623,8 @@ static void qwen4_close(qd_adapter *a) {
   free(e->chunks);
   free(e->seconds);
   free(e->live);
-  for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
-    free(e->snapshots[i].ids);
-    free(e->snapshots[i].data);
-    free(e->snapshots[i].logits);
-  }
+  for (uint32_t i = 0; i < SNAPSHOTS; ++i)
+    release_snapshot(&e->snapshots[i]);
   for (uint32_t i = 0; i < MARKS; ++i) {
     free(e->marks[i].ids);
     free(e->marks[i].data);
