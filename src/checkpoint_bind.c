@@ -179,6 +179,9 @@ static int derive(qd_weights *w, uint32_t i, const char *suffix,
                          .offset = source.offset + skip,
                          .bytes = rows * width,
                          .rows = rows,
+                         .columns = source.columns,
+                         .rank = source.rank,
+                         .dtype = source.dtype,
                          .quantized = source.quantized,
                          .source = i + 1};
   uint32_t remainder = (uint32_t)((source.remainder + skip) % 16);
@@ -253,7 +256,10 @@ qd_weights *qd_weights_bind(const char *directory, uint32_t component,
                            .shard = qd_checkpoint_shard(c, t->shard),
                            .offset = t->offset,
                            .bytes = t->bytes,
-                           .rows = t->rows};
+                           .rows = t->rows,
+                           .columns = t->columns,
+                           .rank = t->rank,
+                           .dtype = t->dtype};
   }
   if (!w->count) {
     fail(error, error_size, "%s: no %s tensors", directory,

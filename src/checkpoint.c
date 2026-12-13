@@ -248,9 +248,11 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
                  : !strcmp(dtype, "I64") ? QD_TYPE_I64
                  : !strcmp(dtype, "U32") ? QD_TYPE_U32
                                          : QD_TYPE_OTHER;
-  uint32_t rank = (uint32_t)json_array_size(json_object_get(tensor, "shape"));
-  c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes,
-                                       rows, rank, (uint8_t)component, type};
+  const json_t *shape = json_object_get(tensor, "shape");
+  uint32_t rank = (uint32_t)json_array_size(shape);
+  uint64_t columns = (uint64_t)json_integer_value(json_array_get(shape, 1));
+  c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes, rows, columns,
+                                       rank, (uint8_t)component, type};
   return 0;
 }
 

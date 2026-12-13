@@ -2,6 +2,7 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_graph.h"
+#include "checkpoint.h"
 #include "target_sampling.h"
 #include "tuning.h"
 #include "dflash.h"
@@ -34,7 +35,10 @@ enum {
 typedef struct {
   char *name;
   uint32_t handle;
+  uint32_t rank;
   uint64_t size;
+  uint64_t rows, columns;
+  uint8_t dtype;
 } binding;
 
 typedef struct {
@@ -283,6 +287,11 @@ int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
     const qd_bound_tensor *t = qd_weights_tensor(w, i);
     if (qd_bind_weight(m, t->name, t->handle, t->bytes, t->remainder))
       return -1;
+    binding *b = slot(m, t->name);
+    b->rows = t->rows;
+    b->columns = t->columns;
+    b->rank = t->rank;
+    b->dtype = t->dtype;
   }
   return 0;
 }
@@ -348,6 +357,36 @@ static uint32_t need(qd_model *m, uint64_t size, const char *format, ...) {
     fail(m, "%s holds %llu bytes, needs %llu", name,
          (unsigned long long)b->size, (unsigned long long)size);
   return b->handle;
+}
+
+// Checkpoint tensors have a validated element count. For rank three the
+// leading two axes and exact byte count therefore determine the third.
+// Low-level qd_bind callers supply raw storage without shape metadata.
+static void check_weight(qd_model *m, const binding *b, uint8_t dtype,
+                         uint32_t rows, uint32_t columns, uint32_t depth) {
+  if (!b || m->error[0])
+    return;
+  uint64_t bytes = (uint64_t)rows * (columns ? columns : 1) *
+                   (depth ? depth : 1) * (dtype == QD_TYPE_U32 ? 4 : 2);
+  uint32_t rank = depth ? 3 : columns ? 2 : 1;
+  if (b->size < bytes)
+    fail(m, "%s holds %llu bytes, needs %llu", b->name,
+         (unsigned long long)b->size, (unsigned long long)bytes);
+  else if (b->rows && (b->dtype != dtype || b->rank != rank ||
+                       b->rows != rows || b->columns != columns || b->size != bytes))
+    fail(m, "unexpected tensor layout %s", b->name);
+}
+
+static uint32_t weight(qd_model *m, uint8_t dtype, uint32_t rows,
+                       uint32_t columns, uint32_t depth, const char *format, ...) {
+  char name[256];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(name, sizeof name, format, args);
+  va_end(args);
+  const binding *b = find(m, "%s", name);
+  check_weight(m, b, dtype, rows, columns, depth);
+  return b ? b->handle : 0;
 }
 
 static int remember(qd_model *m, uint32_t handle, uint64_t size) {
@@ -429,13 +468,21 @@ static void resolve_affine(qd_model *m, affine *a, const char *base,
       fail(m, "unexpected affine layout %s%s", base, suffix);
     return;
   }
+  uint32_t words = k * (uint32_t)found_bits / 32;
+  uint32_t rows = experts == 1 ? n : experts;
+  check_weight(m, w, QD_TYPE_U32, rows, experts == 1 ? words : n,
+               experts == 1 ? 0 : words);
+  check_weight(m, s, QD_TYPE_BF16, rows, experts == 1 ? groups : n,
+               experts == 1 ? 0 : groups);
+  check_weight(m, b, QD_TYPE_BF16, rows, experts == 1 ? groups : n,
+               experts == 1 ? 0 : groups);
   *a = (affine){w->handle, s->handle, b->handle, k, n, (uint32_t)found_bits,
                 (uint32_t)found_group};
 }
 
 static void resolve_hyper(qd_model *m, hyper *h, const char *base, int inject) {
   char name[200];
-  h->norm = need(m, STREAMS * 2, "%s.hc_norm.weight", base);
+  h->norm = weight(m, QD_TYPE_BF16, STREAMS, 0, 0, "%s.hc_norm.weight", base);
   snprintf(name, sizeof name, "%s.input_mix_weight_down", base);
   resolve_affine(m, &h->down, name, "", 1, STREAMS, LOW, 8, 0);
   snprintf(name, sizeof name, "%s.input_mix_weight_up", base);
@@ -469,10 +516,10 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       resolve_affine(m, projections[j].a, name, "", 1, projections[j].k,
                      projections[j].n, 0, 0);
     }
-    d->conv1d = need(m, 8192 * 4 * 2, "%s.%s.conv1d.weight", base, p);
-    d->a_log = need(m, 32 * 2, "%s.%s.A_log", base, p);
-    d->dt_bias = need(m, 32 * 2, "%s.%s.dt_bias", base, p);
-    d->norm = need(m, 128 * 2, "%s.%s.norm.weight", base, p);
+    d->conv1d = weight(m, QD_TYPE_BF16, STREAMS, 4, 1, "%s.%s.conv1d.weight", base, p);
+    d->a_log = weight(m, QD_TYPE_BF16, 32, 0, 0, "%s.%s.A_log", base, p);
+    d->dt_bias = weight(m, QD_TYPE_BF16, 32, 0, 0, "%s.%s.dt_bias", base, p);
+    d->norm = weight(m, QD_TYPE_BF16, 128, 0, 0, "%s.%s.norm.weight", base, p);
     for (uint32_t bank = 0; bank < 2; ++bank) {
       d->conv[bank] = role(m, 3 * 8192 * 2, "%s.conv.%u", state, bank);
       d->state[bank] = role(m, 32 * 128 * 128 * 4, "%s.recurrent.%u", state, bank);
@@ -493,8 +540,8 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       resolve_affine(m, projections[j].a, name, projections[j].suffix, 1,
                      projections[j].k, projections[j].n, 0, 0);
     }
-    a->q_norm = need(m, 256 * 2, "%s.%s.q_norm.weight", base, p);
-    a->k_norm = need(m, 256 * 2, "%s.%s.k_norm.weight", base, p);
+    a->q_norm = weight(m, QD_TYPE_BF16, 256, 0, 0, "%s.%s.q_norm.weight", base, p);
+    a->k_norm = weight(m, QD_TYPE_BF16, 256, 0, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
     uint64_t kv_unit = m->quant_kv ? 160u : 256u * 2u;
     a->keys = role(m, 2 * c * kv_unit, "%s.keys", state);
@@ -504,11 +551,11 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->has_bank = c / 4 > 512;
     if (a->has_bank) {
       uint64_t width = (c / 4 + 31) / 32 * 32;
-      a->index_norm = need(m, 128 * 2, "%s.%s.indexer.k_layernorm.weight", base, p);
+      a->index_norm = weight(m, QD_TYPE_BF16, 128, 0, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
       // From 2,052 keys attention selects index blocks with the full
       // projection's index queries.
       a->index_q_norm =
-          need(m, 128 * 2, "%s.%s.indexer.q_layernorm.weight", base, p);
+          weight(m, QD_TYPE_BF16, 128, 0, 0, "%s.%s.indexer.q_layernorm.weight", base, p);
       snprintf(name, sizeof name, "%s.%s.indexer.index_qk_proj", base, p);
       resolve_affine(m, &a->index_full, name, "", 1, HIDDEN, 640, 0, 0);
       a->bank = role(m, width * 128 * 2, "%s.bank", state);
@@ -517,7 +564,7 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     }
   }
   moe *e = &l->moe;
-  e->gate = need(m, 256 * HIDDEN * 2, "%s.mlp.gate.weight", base);
+  e->gate = weight(m, QD_TYPE_BF16, 256, HIDDEN, 0, "%s.mlp.gate.weight", base);
   static const char *const parts[] = {"gate_proj", "up_proj", "down_proj"};
   for (uint32_t family = 0; family < 2; ++family) {
     for (uint32_t j = 0; j < 3; ++j) {
@@ -581,23 +628,23 @@ int qd_prepare(qd_model *m) {
     m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
   }
   p->conv_state = role(m, 9 * 8192 * 2, "ple.conv_state");
-  p->scale = need(m, 2, "%s.ple_embedding.ngram_embedding.weight_scale", base);
-  p->conv1d = need(m, 8192 * 4 * 2, "%s.conv1d.weight", base);
+  p->scale = weight(m, QD_TYPE_BF16, 1, 0, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
+  p->conv1d = weight(m, QD_TYPE_BF16, STREAMS, 4, 1, "%s.conv1d.weight", base);
   char name[160];
   snprintf(name, sizeof name, "%s.key_proj", base);
   resolve_affine(m, &p->key, name, "", 1, HIDDEN, 8192, 8, 64);
   snprintf(name, sizeof name, "%s.value_proj", base);
   resolve_affine(m, &p->value, name, "", 1, HIDDEN, HIDDEN, 8, 64);
-  p->norm_key = need(m, STREAMS * 2, "%s.norm_key.weight", base);
-  p->norm_query = need(m, STREAMS * 2, "%s.norm_query.weight", base);
-  p->norm_conv = need(m, STREAMS * 2, "%s.norm_conv.weight", base);
+  p->norm_key = weight(m, QD_TYPE_BF16, STREAMS, 0, 0, "%s.norm_key.weight", base);
+  p->norm_query = weight(m, QD_TYPE_BF16, STREAMS, 0, 0, "%s.norm_query.weight", base);
+  p->norm_conv = weight(m, QD_TYPE_BF16, STREAMS, 0, 0, "%s.norm_conv.weight", base);
   static const char *const suffixes[] = {"weight", "scales", "biases"};
   // Q8 embedding and Q6 head rows, BF16 scales and biases per 64 columns.
   for (uint32_t j = 0; j < 3; ++j) {
-    uint64_t table = (uint64_t)VOCAB * 32 * 2;
-    m->embed[j] = need(m, j ? table : (uint64_t)VOCAB * 2048,
+    uint8_t dtype = j ? QD_TYPE_BF16 : QD_TYPE_U32;
+    m->embed[j] = weight(m, dtype, VOCAB, j ? 32 : 512, 0,
                        "language_model.model.embed_tokens.%s", suffixes[j]);
-    m->head[j] = need(m, j ? table : (uint64_t)VOCAB * 1536,
+    m->head[j] = weight(m, dtype, VOCAB, j ? 32 : 384, 0,
                       "language_model.lm_head.%s", suffixes[j]);
   }
   m->dummy = role(m, 4, "dummy");
@@ -626,7 +673,7 @@ int qd_prepare(qd_model *m) {
     static const char *const inputs[] = {"embedding", "hidden"};
     for (uint32_t j = 0; j < 2; ++j) {
       char name[64];
-      m->head_norm[j] = need(m, (j ? STREAMS : HIDDEN) * 2, "mtp.pre_fc_norm_%s.weight", inputs[j]);
+      m->head_norm[j] = weight(m, QD_TYPE_BF16, j ? STREAMS : HIDDEN, 0, 0, "mtp.pre_fc_norm_%s.weight", inputs[j]);
       snprintf(name, sizeof name, "mtp.fc_%s", inputs[j]);
       resolve_affine(m, &m->head_fc[j], name, "", 1, HIDDEN, HIDDEN, 8, 64);
     }

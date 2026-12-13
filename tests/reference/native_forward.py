@@ -25,7 +25,8 @@ class BoundTensor(ct.Structure):
     _fields_ = [("name", ct.c_char_p), ("shard", ct.c_char_p), ("offset", ct.c_uint64),
                 ("bytes", ct.c_uint64), ("rows", ct.c_uint64), ("handle", ct.c_uint32),
                 ("remainder", ct.c_uint32), ("source", ct.c_uint32), ("mapped", ct.c_uint8),
-                ("quantized", ct.c_uint8)]
+                ("quantized", ct.c_uint8), ("dtype", ct.c_uint8), ("rank", ct.c_uint32),
+                ("columns", ct.c_uint64)]
 
 
 class BoundSpan(ct.Structure):
