@@ -189,33 +189,30 @@ static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
   return h;
 }
 
-static int parse_config(const char *directory, qd_dspark *ds,
-                        const qd_dspark_lm *lm, char *error, size_t esz) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", directory);
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  if (!root)
-    return 1; // absent or unreadable -> let caller handle
+static uint32_t positive_dimension(const json_t *config, const char *key) {
+  json_int_t n = json_integer_value(json_object_get(config, key));
+  return n > 0 && n <= UINT32_MAX ? (uint32_t)n : 0;
+}
+
+static int decode_config(const json_t *root, qd_dspark *ds,
+                         const qd_dspark_lm *lm, char *error, size_t esz) {
   json_t *tc = json_object_get(root, "text_config");
   json_t *mtp = json_is_object(tc) ? json_object_get(tc, "mtp_config") : NULL;
   if (!json_is_object(mtp))
     mtp = json_object_get(root, "mtp_config");
-  if (!json_is_object(mtp)) {
-    json_decref(root);
+  if (!json_is_object(mtp))
     return 1; // no mtp_config -> optional absent
-  }
 
   const char *mh_type = json_string_value(json_object_get(mtp, "markov_head_type"));
-  ds->hidden = (uint32_t)json_integer_value(json_object_get(mtp, "hidden_size"));
-  ds->inter = (uint32_t)json_integer_value(json_object_get(mtp, "intermediate_size"));
-  ds->num_layers = (uint32_t)json_integer_value(json_object_get(mtp, "num_hidden_layers"));
-  ds->n_heads = (uint32_t)json_integer_value(json_object_get(mtp, "num_attention_heads"));
-  ds->n_kv = (uint32_t)json_integer_value(json_object_get(mtp, "num_key_value_heads"));
-  ds->head_dim = (uint32_t)json_integer_value(json_object_get(mtp, "head_dim"));
-  ds->block_size = (uint32_t)json_integer_value(json_object_get(mtp, "block_size"));
-  ds->rank = (uint32_t)json_integer_value(json_object_get(mtp, "markov_rank"));
-  ds->window = (uint32_t)json_integer_value(json_object_get(mtp, "sliding_window_size"));
+  ds->hidden = positive_dimension(mtp, "hidden_size");
+  ds->inter = positive_dimension(mtp, "intermediate_size");
+  ds->num_layers = positive_dimension(mtp, "num_hidden_layers");
+  ds->n_heads = positive_dimension(mtp, "num_attention_heads");
+  ds->n_kv = positive_dimension(mtp, "num_key_value_heads");
+  ds->head_dim = positive_dimension(mtp, "head_dim");
+  ds->block_size = positive_dimension(mtp, "block_size");
+  ds->rank = positive_dimension(mtp, "markov_rank");
+  ds->window = positive_dimension(mtp, "sliding_window_size");
   ds->eps = (float)json_number_value(json_object_get(mtp, "rms_norm_eps"));
   ds->rope_theta = (float)json_number_value(json_object_get(mtp, "rope_theta"));
   ds->unpadded_vocab = lm->vocab;
@@ -229,29 +226,49 @@ static int parse_config(const char *directory, qd_dspark *ds,
 
   int bad = !mh_type || strcmp(mh_type, "rnn_hidden") ||
             ds->hidden != lm->k || (ds->hidden % 64u) != 0 ||
-            ds->hidden > 4096u || (ds->inter % 64u) != 0 ||
+            ds->hidden > 4096u || !ds->inter || (ds->inter % 64u) != 0 ||
             ds->num_layers == 0 || ds->num_layers > QD_DSPARK_MAX_LAYERS ||
             ds->head_dim != 128u || ds->n_kv == 0 ||
-            (ds->n_heads % ds->n_kv) != 0 ||
+            // Dispatch parameters pack the head count in the low 16 bits.
+            !ds->n_heads || ds->n_heads > UINT16_MAX || ds->n_heads % ds->n_kv ||
+            !isfinite(ds->eps) || ds->eps <= 0 ||
+            !isfinite(ds->rope_theta) || ds->rope_theta <= 0 ||
             ds->block_size < 2 || ds->block_size > QD_DSPARK_MAX_BLOCK ||
             ds->rank != 256u || ds->window == 0 ||
-            ds->num_taps != QD_DSPARK_MAX_TAPS;
-
-  if (!bad) {
-    for (uint32_t i = 0; i < ds->num_taps; ++i)
-      ds->tap_ids[i] = (uint32_t)json_integer_value(json_array_get(taps, i));
-    if (json_is_array(locals)) {
-      for (size_t i = 0; i < json_array_size(locals); ++i) {
-        uint32_t lid = (uint32_t)json_integer_value(json_array_get(locals, i));
-        if (lid < ds->num_layers)
-          ds->layer[lid].is_local = 1;
-      }
-    }
-  }
-  json_decref(root);
+            ds->num_taps != QD_DSPARK_MAX_TAPS ||
+            (locals && !json_is_array(locals));
   if (bad)
     return fail(error, esz, "unsupported DSpark mtp_config");
+
+  for (uint32_t i = 0; i < ds->num_taps; ++i) {
+    json_t *id = json_array_get(taps, i);
+    json_int_t v = json_integer_value(id);
+    // The final target state is available after the last visit.
+    if (!json_is_integer(id) || v < 0 || v > lm->last_tap)
+      return fail(error, esz, "invalid DSpark target_layer_ids[%u]", i);
+    ds->tap_ids[i] = (uint32_t)v;
+  }
+  for (size_t i = 0; i < json_array_size(locals); ++i) {
+    json_t *id = json_array_get(locals, i);
+    json_int_t v = json_integer_value(id);
+    if (!json_is_integer(id) || v < 0 || v >= ds->num_layers)
+      return fail(error, esz, "invalid DSpark local_layer_ids[%zu]", i);
+    ds->layer[v].is_local = 1;
+  }
   return 0;
+}
+
+static int parse_config(const char *directory, qd_dspark *ds,
+                        const qd_dspark_lm *lm, char *error, size_t esz) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!root)
+    return 1; // absent or unreadable -> let caller handle
+  int status = decode_config(root, ds, lm, error, esz);
+  json_decref(root);
+  return status;
 }
 
 static int run_fold(qd_dspark *ds, const qd_dspark_lm *lm, char *error,

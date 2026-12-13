@@ -26,6 +26,7 @@ typedef struct {
   uint32_t w, s, b;     // target lm_head Q4 affine g=64 buffers
   uint32_t k, vocab;    // k = hidden_size, vocab = unpadded_vocab_size
   float logit_cap;      // final_logit_softcapping (0 = none)
+  uint32_t last_tap;    // highest target state the adapter captures (inclusive)
 } qd_dspark_lm;
 
 typedef struct {
