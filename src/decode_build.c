@@ -1739,7 +1739,8 @@ static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   OP(m, "route", B(logits, ids, probs, ordinal, counts), P(rows), rows, 1, 1,
      32);
   uint32_t runs = alloc(m, (bound + 1) * 4);
-  OP(m, "expert_offsets", B(counts, base, owner, total, runs), NONE, 1, 1, 1, 1);
+  OP(m, "expert_offsets32_parallel", B(counts, base, owner, total, runs), NONE,
+     1, 1, 1, 256);
   uint32_t packed = alloc(m, (uint64_t)capacity * HIDDEN * 2);
   OP(m, "pack_tokens", B(x, ids, ordinal, base, packed, inverse), NONE,
      rows * 8, 1, 1, 32);
@@ -1806,8 +1807,8 @@ static uint32_t linear_grouped(qd_model *m, uint32_t x, const affine *a,
   return y;
 }
 
-// Stage.moe above eight rows: tiled router, grouped experts in 32-row tiles
-// (16 from 2,043 rows), the fused Q4 gate/up kernel from 64 rows.
+// Stage.moe above eight rows. The fused Q4 gate/up path can use 16-row
+// expert tiles when the down projection also handles half tiles.
 static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
   uint32_t padded = tile_rows(rows);
@@ -1823,7 +1824,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t counts = alloc(m, 256 * 4), base = alloc(m, 256 * 4);
   const affine *down = &e->expert[2];
   int tune = rows >= 64;
-  uint32_t tile = tune && rows >= 2043 && down->k == 512 && down->n == HIDDEN &&
+  uint32_t tile = tune && down->k == 512 && down->n == HIDDEN &&
                           (down->bits == 4 || down->bits == 8)
                       ? 16
                       : 32;
@@ -1837,8 +1838,8 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   OP(m, "route", B(logits, ids, probs, ordinal, counts), P(rows), rows, 1, 1,
      32);
   uint32_t runs = alloc(m, (bound + 1) * 4);
-  OP(m, tile == 16 ? "expert_offsets16" : "expert_offsets",
-     B(counts, base, owner, total, runs), NONE, 1, 1, 1, 1);
+  OP(m, tile == 16 ? "expert_offsets16_parallel" : "expert_offsets32_parallel",
+     B(counts, base, owner, total, runs), NONE, 1, 1, 1, 256);
   uint32_t packed = 0, source = 0;
   if (tune && m->fast_decode) {
     source = alloc(m, capacity * 4);

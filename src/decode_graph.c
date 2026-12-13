@@ -122,7 +122,7 @@ static const qd_signature signatures[] = {
     {"delta_qkv_z", 9, BIT(7) | BIT(8), BIT(1) | BIT(2) | BIT(3) | BIT(4) | BIT(5) | BIT(6)},
     {"delta_scan_prefill", 5, BIT(3) | BIT(4), 0},
     {"affine_staged_q4_glu", 10, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
-    {"expert_offsets16", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
+    {"expert_offsets16_parallel", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"attention_selected", 5, BIT(4), 0},
     {"attention_dense_staged", 4, BIT(3), 0},
     {"checkpoint_select_u16", 2, BIT(1), 0},
@@ -130,7 +130,7 @@ static const qd_signature signatures[] = {
     // Prefill: grouped experts, short attention and the 8-row shared down.
     {"clear_counts", 1, BIT(0), 0},
     {"route", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
-    {"expert_offsets", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
+    {"expert_offsets32_parallel", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"expert_row_map", 6, BIT(4) | BIT(5), 0},
     {"pack_tokens", 6, BIT(4) | BIT(5), 0},
     {"swiglu", 3, BIT(2), 0},
