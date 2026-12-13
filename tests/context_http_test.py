@@ -8,10 +8,14 @@ import time
 import urllib.error
 import urllib.request
 
+from server_test import stream
+
+BASE = "http://127.0.0.1:18296"
+
 
 def request(route, body=None):
     data = json.dumps(body).encode() if body else None
-    req = urllib.request.Request("http://127.0.0.1:18296/" + route, data,
+    req = urllib.request.Request(BASE + "/" + route, data,
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as response:
         return json.load(response)
@@ -78,13 +82,28 @@ def main():
                 assert output == first
                 assert usage["prompt_tokens_details"]["cached_tokens"] == target
             first = output
-    body["messages"][0]["content"] += " brass" * (131072 - target + 256)
-    try:
-        request("v1/chat/completions", body)
-    except urllib.error.HTTPError as e:
-        assert e.code == 400 and b"context_length_exceeded" in e.read()
-    else:
-        raise AssertionError("oversized request accepted")
+    # The last generated ID still counts against the public token budget,
+    # even though the decoder never needs to store it in the KV cache.
+    capacity = models[0]["context_length"]
+    edge, _ = prompt(model, capacity - 1)
+    result = request("v1/chat/completions", edge)
+    _, _, _, finish, streamed, _ = stream(BASE + "/v1", dict(edge, max_completion_tokens=16))
+    for reason, usage in ((result["choices"][0]["finish_reason"], result["usage"]),
+                          (finish, streamed)):
+        assert reason == "length", usage
+        assert usage["prompt_tokens"] == capacity - 1, usage
+        assert usage["completion_tokens"] == 1 and usage["total_tokens"] == capacity, usage
+        print("Last available output token", usage, flush=True)
+
+    full, _ = prompt(model, capacity)
+    body["messages"][0]["content"] += " brass" * (capacity - target + 256)
+    for rejected in (full, body):
+        try:
+            request("v1/chat/completions", rejected)
+        except urllib.error.HTTPError as e:
+            assert e.code == 400 and b"context_length_exceeded" in e.read()
+        else:
+            raise AssertionError("full or oversized context accepted")
     assert request("health")["status"] == "ok"
     print("128K context checks passed")
 

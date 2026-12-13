@@ -82,8 +82,29 @@ static void splits(const char *patterns, const char *text, size_t n) {
   json_decref(stop);
 }
 
+static void completion_limits(void) {
+  json_t *body = json_pack("{s:[{}]}", "messages");
+  assert(body && !qc_request_error(body));
+  assert(qc_completion_limit(body, 102, 101) == 1);
+  assert(qc_completion_limit(body, 102, 102) == 0);
+  assert(qc_completion_limit(body, 102, 103) == 0);
+  json_object_set_new(body, "max_tokens", json_integer(16));
+  assert(qc_completion_limit(body, 102, 101) == 1);
+  assert(qc_completion_limit(body, 102, 64) == 16);
+  json_object_set_new(body, "max_completion_tokens", json_integer(2));
+  assert(qc_completion_limit(body, 102, 101) == 1);
+  assert(qc_completion_limit(body, 102, 64) == 2);
+  json_object_set_new(body, "max_completion_tokens", json_integer(INT64_MAX));
+  assert(!qc_request_error(body));
+  assert(qc_completion_limit(body, 102, 64) == 38);
+  json_object_set_new(body, "max_completion_tokens", json_null());
+  assert(qc_completion_limit(body, 102, 64) == 16);
+  json_decref(body);
+}
+
 int main(void) {
   requests();
+  completion_limits();
 #define SPLITS(p, t) splits((p), (t), sizeof(t) - 1)
   SPLITS("[\"o\",\"e\"]", "hello");
   SPLITS("[\"e\",\"o\"]", "hello");

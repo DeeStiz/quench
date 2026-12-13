@@ -68,6 +68,20 @@ const char *qc_request_error(const json_t *body) {
   return NULL;
 }
 
+uint32_t qc_completion_limit(const json_t *body, uint32_t capacity,
+                             uint32_t prompt) {
+  // The engine can predict an extra ID without feeding it back. HTTP counts
+  // every generated ID in usage.total_tokens, including the last one.
+  if (prompt >= capacity)
+    return 0;
+  uint32_t room = capacity - prompt;
+  const json_t *v = setting(body, "max_completion_tokens");
+  if (!v)
+    v = setting(body, "max_tokens");
+  json_int_t limit = json_integer_value(v);
+  return limit > 0 && (uint64_t)limit < room ? (uint32_t)limit : room;
+}
+
 static uint32_t advance(const qc_pattern *p, uint32_t n, char byte) {
   while (n && p->text[n] != byte)
     n = p->prefix[n - 1];
