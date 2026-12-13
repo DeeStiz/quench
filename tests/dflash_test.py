@@ -25,6 +25,19 @@ def main():
                     assert a[key] == b[key], (name, kv, key, a, b)
                 print(kv, name, a["reused"], a["accepted"], a["proposed"], flush=True)
 
+            # A copied token must not force the two-row graph, which
+            # overwrites the first target row before the sample is drawn.
+            records = enc.encode("".join(f"record {i:04d} value {7*i:05d}\n"
+                                         for i in range(60)), disallowed_special=())
+            repeated = records + records[:7]
+            greedy = e.run(repeated, 3, False)
+            one = e.run(repeated, 3, False, sampling=dict(temperature=1, top_k=1, seed=17))
+            assert one["out"] == greedy["out"] and one["proposed"] == 0, (one, greedy)
+            for k in (0, 100):
+                args = dict(temperature=.8, top_p=1, top_k=k, seed=93)
+                check(f"seeded top_k {k}", e.run(ids[:128], 32, False, sampling=args),
+                      e.run(ids[:128], 32, False, sampling=args))
+
             prompt = ids[:9740]
             other = ids[10000:12000]
             # Force the first differing ID at the reference split even

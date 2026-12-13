@@ -10,6 +10,7 @@
 #include "dflash.h"
 #include "tuning.h"
 #include "verify_width.h"
+#include "target_sampling.h"
 #include "vision.h"
 
 #include <dispatch/dispatch.h>
@@ -164,7 +165,7 @@ struct qd_decoder {
       draft_dist_n[MAX_DEPTH];
   uint32_t sample_cursor;
   uint8_t *seen; // VOCAB bits
-  struct candidate { float logit; uint32_t id; } *candidates;
+  qd_candidate *candidates;
   double *probs;
   uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;
   // A residual row to fold into the head with the next prefill's first ID.
@@ -1654,8 +1655,6 @@ static int emit_new(qd_decoder *d, uint32_t *ids, uint32_t count) {
 
 // ---- Sampling ---------------------------------------------------------------
 
-enum { CANDIDATES = 8192 };
-
 void qd_decoder_seen(qd_decoder *d, uint32_t id) { mark_seen(d, id); }
 
 int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
@@ -1670,9 +1669,10 @@ int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
   d->sample = *s;
   if (!d->seen && !(d->seen = malloc(VOCAB / 8 + 1)))
     return fail(d, "out of memory");
-  if (!d->candidates && !(d->candidates = malloc(CANDIDATES * sizeof *d->candidates)))
+  if (!d->candidates &&
+      !(d->candidates = malloc(2 * VOCAB * sizeof *d->candidates)))
     return fail(d, "out of memory");
-  if (!d->probs && !(d->probs = malloc(CANDIDATES * sizeof *d->probs)))
+  if (!d->probs && !(d->probs = malloc(VOCAB * sizeof *d->probs)))
     return fail(d, "out of memory");
   memset(d->seen, 0, VOCAB / 8 + 1);
   qd_model *m = d->model;
@@ -1702,8 +1702,9 @@ int qd_decoder_sampling(qd_decoder *d, const qd_sampling *s) {
   qd_model_sampling_mode(m, has_gpu, s);
   if (has_gpu) {
     void *gseen = stage_data(d->seen_buf);
-    if (gseen)
-      memset(gseen, 0, ((size_t)VOCAB / 32 + 1) * 4);
+    if (!gseen)
+      return fail(d, "unmapped sampling history");
+    memset(gseen, 0, ((size_t)VOCAB / 32 + 1) * 4);
   }
   return 0;
 }
@@ -1727,79 +1728,25 @@ static uint64_t mix64(uint64_t z) {
   return z ^ (z >> 31);
 }
 
-// Largest logit first; ties go to the lower ID, as vocab_argmax breaks them.
-static int by_logit(const void *a, const void *b) {
-  const struct candidate *x = a, *y = b;
-  if (x->logit != y->logit)
-    return x->logit < y->logit ? 1 : -1;
-  return x->id < y->id ? -1 : x->id > y->id;
-}
-
 uint32_t qd_decoder_draw(qd_decoder *d, const uint16_t *logits, uint32_t index) {
-  uint32_t best = 0;
-  float top = -INFINITY;
-  for (uint32_t i = 0; i < VOCAB; ++i) {
-    float v = bf16(logits[i]);
-    if (v > top)
-      top = v, best = i;
-  }
-  if (!d->sampling || !isfinite(top))
-    return best;
-  const qd_sampling *s = &d->sample;
-  float t = s->temperature, presence = s->presence > 0 ? s->presence : 0;
-  // IDs more than margin/t below the best are below e^-margin of it: none
-  // of them can matter. Narrow the margin if too many are left.
-  uint32_t n = 0;
-  for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
-    float floor = top - presence - margin * t;
-    n = 0;
-    for (uint32_t i = 0; i < VOCAB && n <= CANDIDATES; ++i) {
-      float v = bf16(logits[i]);
-      if (v >= floor) {
-        if (n == CANDIDATES) {
-          ++n;
-          break;
-        }
-        d->candidates[n++] = (struct candidate){v, i};
+  if (!d->sampling) {
+    uint32_t best = VOCAB;
+    float peak = -INFINITY;
+    for (uint32_t i = 0; i < VOCAB; ++i) {
+      float value = bf16(logits[i]);
+      if (!isfinite(value))
+        return VOCAB;
+      if (value > peak) {
+        peak = value;
+        best = i;
       }
     }
-    if (n <= CANDIDATES)
-      break;
+    return best;
   }
-  if (n > CANDIDATES)
-    n = CANDIDATES;
-  struct candidate *c = d->candidates;
-  if (presence > 0)
-    for (uint32_t i = 0; i < n; ++i)
-      if (d->seen[c[i].id >> 3] & (1u << (c[i].id & 7)))
-        c[i].logit -= presence;
-  qsort(c, n, sizeof *c, by_logit);
-  if (s->top_k && n > s->top_k)
-    n = s->top_k;
-  double total = 0, weights[CANDIDATES];
-  for (uint32_t i = 0; i < n; ++i)
-    total += weights[i] = exp((double)(c[i].logit - c[0].logit) / t);
-  if (s->top_p > 0 && s->top_p < 1) {
-    double run = 0;
-    for (uint32_t i = 0; i < n; ++i)
-      if ((run += weights[i]) >= s->top_p * total) {
-        n = i + 1, total = run;
-        break;
-      }
-  }
-  if (s->min_p > 0) {
-    uint32_t k = 1;
-    while (k < n && weights[k] >= s->min_p * weights[0])
-      ++k;
-    for (uint32_t i = k; i < n; ++i)
-      total -= weights[i];
-    n = k;
-  }
-  double u = (double)(mix64(s->seed ^ mix64(index)) >> 11) * 0x1.0p-53 * total;
-  for (uint32_t i = 0; i < n; ++i)
-    if ((u -= weights[i]) < 0)
-      return c[i].id;
-  return c[n - 1].id;
+  qd_target_row row = {.sample = &d->sample, .vocab = VOCAB, .logits = logits,
+                       .seen = d->seen, .c = d->candidates, .probs = d->probs};
+  double u = (double)(mix64(d->sample.seed ^ mix64(index)) >> 11) * 0x1.0p-53;
+  return qd_target_pick(row, NULL, u, 0);
 }
 
 static inline double sample_uniform(uint64_t seed, uint32_t index, uint32_t tag) {
@@ -1807,130 +1754,50 @@ static inline double sample_uniform(uint64_t seed, uint32_t index, uint32_t tag)
          0x1.0p-53;
 }
 
-// Build exact normalized target distribution `probs[0..*out_n-1]` over
-// `cand[0..*out_n-1]` for verify row `row` of `total_rows`. Uses the GPU's
-// sorted top-64 candidates (applying `intra[0..intra_n-1]` presence penalties),
-// falling back to a full logit scan only for flat distributions with top_k==0
-// or top_k > 56.
-static int build_target_dist(qd_decoder *d, uint32_t row, uint32_t total_rows,
-                             const uint32_t *intra, uint32_t intra_n,
-                             struct candidate *cand, double *probs,
-                             uint32_t *out_n) {
-  const qd_sampling *s = &d->sample;
-  float t = s->temperature, presence = s->presence > 0 ? s->presence : 0.f;
-  const float *gvals = (const float *)stage_data(d->topk_vals) + (size_t)row * 64;
-  const uint32_t *gids = (const uint32_t *)stage_data(d->topk_ids) + (size_t)row * 64;
-  if (!gvals || !gids)
-    return fail(d, "unmapped top-k results");
-  uint32_t m = 0;
-  for (uint32_t i = 0; i < 64; ++i) {
-    if (gids[i] >= VOCAB || !isfinite(gvals[i]))
+static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
+                        int copied, const uint32_t *guesses, uint32_t *verified) {
+  // The two-row graph overwrites its first row and never emits top-k.
+  if (count == 1 || count >= QD_VERIFY_ROWS)
+    return fail(d, "invalid sampled verification width");
+  const float *values = stage_data(d->topk_vals);
+  const uint32_t *ids = stage_data(d->topk_ids);
+  const uint16_t *logits =
+      stage_data(count ? d->batch_scores[count + 1] : d->scores);
+  if (!values || !ids || !logits)
+    return fail(d, "unmapped sampling results");
+  uint32_t intra[MAX_COPY], intra_n = 0;
+  for (uint32_t r = 0; r <= count; ++r) {
+    qd_target_row row = {&d->sample, VOCAB, logits + (size_t)r * VOCAB,
+                         d->seen, intra, intra_n, values + r * 64, ids + r * 64,
+                         d->candidates, d->probs};
+    qd_proposal q = {0};
+    int propose = r < count && !copied;
+    if (propose) {
+      q.id = guesses[r];
+      if (d->dflash) {
+        q.n = QD_DFLASH_TOPK;
+        q.ids = d->dflash_cand_ids + (size_t)r * q.n;
+        q.probs = d->dflash_q_probs + (size_t)r * q.n;
+      } else {
+        const uint32_t *n = stage_data(d->draft_dist_n[r]);
+        if (!n)
+          return fail(d, "unmapped draft distribution");
+        q.n = *n;
+        q.ids = stage_data(d->draft_dist_ids[r]);
+        q.probs = stage_data(d->draft_dist_probs[r]);
+      }
+    }
+    uint32_t x = qd_target_pick(row, propose ? &q : NULL,
+                                sample_uniform(d->sample.seed, cursor + r, propose ? 2 : 0),
+                                sample_uniform(d->sample.seed, cursor + r, 1));
+    if (x >= VOCAB)
+      return fail(d, "invalid sampling distribution");
+    verified[r] = x;
+    if (r == count || x != guesses[r] || is_stop(d, x))
       break;
-    cand[m++] = (struct candidate){gvals[i], gids[i]};
+    if (d->sample.presence && !(d->seen[x >> 3] & (1u << (x & 7))))
+      intra[intra_n++] = x;
   }
-  if (!m)
-    return fail(d, "empty top-k candidates");
-  if (presence > 0.f && intra_n > 0) {
-    int dirty = 0;
-    for (uint32_t i = 0; i < m; ++i)
-      for (uint32_t k = 0; k < intra_n; ++k)
-        if (cand[i].id == intra[k]) {
-          cand[i].logit -= presence;
-          dirty = 1;
-          break;
-        }
-    if (dirty) {
-      for (uint32_t i = 1; i < m; ++i) {
-        struct candidate key = cand[i];
-        uint32_t j = i;
-        while (j > 0 && (cand[j - 1].logit < key.logit ||
-                         (cand[j - 1].logit == key.logit &&
-                          cand[j - 1].id > key.id))) {
-          cand[j] = cand[j - 1];
-          --j;
-        }
-        cand[j] = key;
-      }
-    }
-  }
-  int need_full = 0;
-  if ((s->top_k == 0 || s->top_k > 56) && m == 64) {
-    double tail = exp((double)(cand[63].logit - cand[0].logit) / t);
-    if (!(s->min_p > 0.f && tail < (double)s->min_p) &&
-        (cand[0].logit - cand[63].logit) / t < 12.0f)
-      need_full = 1;
-  }
-  uint32_t n = m;
-  if (need_full) {
-    const uint16_t *logits =
-        total_rows >= 3 ? (const uint16_t *)stage_data(d->batch_scores[total_rows]) +
-                              (size_t)row * VOCAB
-                        : stage_data(d->scores);
-    if (!logits)
-      return fail(d, "unmapped vocabulary scores");
-    float top = -INFINITY;
-    for (uint32_t i = 0; i < VOCAB; ++i) {
-      float v = bf16(logits[i]);
-      if (v > top)
-        top = v;
-    }
-    n = 0;
-    for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
-      float floor = top - presence - margin * t;
-      n = 0;
-      for (uint32_t i = 0; i < VOCAB && n <= CANDIDATES; ++i) {
-        float v = bf16(logits[i]);
-        if (v >= floor) {
-          if (n == CANDIDATES) {
-            ++n;
-            break;
-          }
-          cand[n++] = (struct candidate){v, i};
-        }
-      }
-      if (n <= CANDIDATES)
-        break;
-    }
-    if (n > CANDIDATES)
-      n = CANDIDATES;
-    if (presence > 0.f)
-      for (uint32_t i = 0; i < n; ++i) {
-        uint32_t id = cand[i].id;
-        int seen = (d->seen[id >> 3] & (1u << (id & 7))) != 0;
-        for (uint32_t k = 0; !seen && k < intra_n; ++k)
-          if (intra[k] == id)
-            seen = 1;
-        if (seen)
-          cand[i].logit -= presence;
-      }
-    qsort(cand, n, sizeof *cand, by_logit);
-  }
-  if (s->top_k && n > s->top_k)
-    n = s->top_k;
-  double total = 0.0;
-  for (uint32_t i = 0; i < n; ++i)
-    total += probs[i] = exp((double)(cand[i].logit - cand[0].logit) / t);
-  if (s->top_p > 0.f && s->top_p < 1.f) {
-    double run = 0.0;
-    for (uint32_t i = 0; i < n; ++i)
-      if ((run += probs[i]) >= (double)s->top_p * total) {
-        n = i + 1;
-        total = run;
-        break;
-      }
-  }
-  if (s->min_p > 0.f) {
-    uint32_t k = 1;
-    while (k < n && probs[k] >= (double)s->min_p * probs[0])
-      ++k;
-    for (uint32_t i = k; i < n; ++i)
-      total -= probs[i];
-    n = k;
-  }
-  double inv = 1.0 / total;
-  for (uint32_t i = 0; i < n; ++i)
-    probs[i] *= inv;
-  *out_n = n;
   return 0;
 }
 
@@ -1941,7 +1808,8 @@ int qd_decoder_stream(qd_decoder *d,
     return fail(d, "too many stop IDs");
   d->emit = emit;
   d->emit_context = context;
-  memcpy(d->stop_ids, stops, count * sizeof *stops);
+  if (count)
+    memcpy(d->stop_ids, stops, count * sizeof *stops);
   d->stop_count = count;
   return 0;
 }
@@ -2104,7 +1972,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       } else {
         uint32_t room = remaining - 1 < c->limit ? remaining - 1 : c->limit;
         copied = copy_propose(c, guesses, room);
-        if (copied < 2 && copied < room)
+        // A single copy would reintroduce the two-row case above.
+        if (copied < 2 && (d->sampling || copied < room))
           copied = 0;
       }
     }
@@ -2210,123 +2079,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
       ++calls;
       if (d->sampling && d->gpu_topk) {
-        // Exact Leviathan/Chen rejection sampling against draft q for head /
-        // DFlash2 drafts, and direct GPU top-64 draws for bonus / copied rows.
-        uint32_t intra[MAX_COPY], intra_n = 0;
-        for (uint32_t r = 0; r <= count; ++r) {
-          uint32_t np = 0;
-          struct candidate *pc = d->candidates;
-          double *pp = d->probs;
-          if (build_target_dist(d, r, count + 1, intra, intra_n, pc, pp, &np))
-            return -1;
-          if (r < count && !copied) {
-            uint32_t nq =
-                d->dflash
-                    ? QD_DFLASH_TOPK
-                    : *(const uint32_t *)stage_data(d->draft_dist_n[r]);
-            const uint32_t *qids =
-                d->dflash ? d->dflash_cand_ids + (size_t)r * QD_DFLASH_TOPK
-                          : stage_data(d->draft_dist_ids[r]);
-            const float *qprobs_f =
-                d->dflash ? d->dflash_q_probs + (size_t)r * QD_DFLASH_TOPK
-                          : stage_data(d->draft_dist_probs[r]);
-            if (nq > 64)
-              nq = 64;
-            double qprobs[64], qsum = 0.0;
-            for (uint32_t j = 0; j < nq; ++j)
-              qsum += qprobs[j] = (double)qprobs_f[j];
-            if (qsum > 0.0) {
-              double inv_q = 1.0 / qsum;
-              for (uint32_t j = 0; j < nq; ++j)
-                qprobs[j] *= inv_q;
-            }
-            uint32_t x = guesses[r];
-            double qx = 0.0, px = 0.0;
-            for (uint32_t j = 0; j < nq; ++j)
-              if (qids[j] == x) {
-                qx = qprobs[j];
-                break;
-              }
-            for (uint32_t i = 0; i < np; ++i)
-              if (pc[i].id == x) {
-                px = pp[i];
-                break;
-              }
-            double u_acc = sample_uniform(d->sample.seed, n + r, 1);
-            if (qx > 0.0 && (px >= qx || u_acc * qx < px)) {
-              verified[r] = x;
-              if (is_stop(d, x))
-                break;
-              if (!(d->seen[x >> 3] & (1u << (x & 7)))) {
-                int dup = 0;
-                for (uint32_t k = 0; k < intra_n; ++k)
-                  if (intra[k] == x)
-                    dup = 1;
-                if (!dup && intra_n < MAX_COPY)
-                  intra[intra_n++] = x;
-              }
-              continue;
-            }
-            // Rejected: draw from residual norm(max(0, p - q)).
-            double rtotal = 0.0;
-            for (uint32_t i = 0; i < np; ++i) {
-              double qi = 0.0;
-              for (uint32_t j = 0; j < nq; ++j)
-                if (qids[j] == pc[i].id) {
-                  qi = qprobs[j];
-                  break;
-                }
-              double diff = pp[i] - qi;
-              pp[i] = diff > 0.0 ? diff : 0.0;
-              rtotal += pp[i];
-            }
-            double u_res = sample_uniform(d->sample.seed, n + r, 2);
-            if (rtotal > 0.0) {
-              double u = u_res * rtotal;
-              uint32_t pick = pc[np - 1].id;
-              for (uint32_t i = 0; i < np; ++i)
-                if (pp[i] > 0.0) {
-                  pick = pc[i].id;
-                  if ((u -= pp[i]) < 0.0)
-                    break;
-                }
-              verified[r] = pick;
-              break;
-            }
-            // Numerically p == q: accept x and continue to the next row.
-            verified[r] = x;
-            if (is_stop(d, x))
-              break;
-            if (!(d->seen[x >> 3] & (1u << (x & 7)))) {
-              int dup = 0;
-              for (uint32_t k = 0; k < intra_n; ++k)
-                if (intra[k] == x)
-                  dup = 1;
-              if (!dup && intra_n < MAX_COPY)
-                intra[intra_n++] = x;
-            }
-            continue;
-          } else {
-            double u = sample_uniform(d->sample.seed, n + r, 0);
-            uint32_t pick = pc[np - 1].id;
-            for (uint32_t i = 0; i < np; ++i)
-              if ((u -= pp[i]) < 0.0) {
-                pick = pc[i].id;
-                break;
-              }
-            verified[r] = pick;
-            if (r == count || verified[r] != guesses[r] || is_stop(d, guesses[r]))
-              break;
-            if (!(d->seen[pick >> 3] & (1u << (pick & 7)))) {
-              int dup = 0;
-              for (uint32_t k = 0; k < intra_n; ++k)
-                if (intra[k] == pick)
-                  dup = 1;
-              if (!dup && intra_n < MAX_COPY)
-                intra[intra_n++] = pick;
-            }
-          }
-        }
+        if (sampled_rows(d, count, n, copied != 0, guesses, verified))
+          return -1;
       } else if (d->sampling) {
         // Fallback when GPU top-k buffers are unavailable.
         for (uint32_t r = 0; r <= count; ++r) {
@@ -2337,6 +2091,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           if (!logits)
             return fail(d, "unmapped vocabulary scores");
           verified[r] = qd_decoder_draw(d, logits, n + r);
+          if (verified[r] >= VOCAB)
+            return fail(d, "invalid sampled token");
           if (r == count || verified[r] != guesses[r] || is_stop(d, guesses[r]))
             break;
           qd_decoder_seen(d, guesses[r]);

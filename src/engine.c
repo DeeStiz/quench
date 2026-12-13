@@ -1263,10 +1263,7 @@ select:
   r->reused = start;
   const qd_engine_sampling *qs = q->sampling;
   int sampling = qs && qs->temperature > 0;
-  if (qd_decoder_sampling(d, sampling ? &(qd_sampling){qs->temperature, qs->top_p,
-                                                       qs->min_p, qs->presence,
-                                                       qs->top_k, qs->seed}
-                                      : NULL)) {
+  if (qd_decoder_sampling(d, qs)) {
     qd_decoder_sampling(d, NULL);
     return decoder_error(e, "sampling");
   }
@@ -1349,6 +1346,12 @@ select:
     }
     if (sampling && logits)
       first = qd_decoder_draw(d, logits, 0);
+  }
+  if (first >= VOCAB_IDS) {
+    qd_decoder_sampling(d, NULL);
+    free(out);
+    forget(e);
+    return fail(e->error, sizeof e->error, "invalid first token");
   }
   double first_at = now();
   r->first_id_s = first_at - begin;

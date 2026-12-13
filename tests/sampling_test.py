@@ -57,6 +57,15 @@ def main() -> int:
               0 <= greedy["accepted"] - top1["accepted"] <= 1,
               f"drafts {top1['accepted']}/{top1['proposed']} vs {greedy['accepted']}/{greedy['proposed']}; "
               f"{greedy['generated'] / greedy['decode_s']:.0f} vs {top1['generated'] / top1['decode_s']:.0f} tok/s")
+    # Only two output slots remain after the first ID. A one-ID copy
+    # would require both logits rows, but the two-row graph keeps only one.
+    records = text("".join(f"record {i:04d} value {7*i:05d}\n" for i in range(60)))
+    repeated = records + records[:7]
+    expected = e.run(repeated, 3, False)
+    sampled = e.run(repeated, 3, False, sampling={"temperature": 1, "top_k": 1, "seed": 17})
+    check("a sampled copy tail uses fresh target scores",
+          expected["proposed"] == 1 and sampled["proposed"] == 0 and
+          sampled["out"] == expected["out"], f"greedy {expected['out']} sampled {sampled['out']}")
     s = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "seed": 11}
     a = e.run(short, 120, False, sampling=s)
     b = e.run(short, 120, False, sampling=s)

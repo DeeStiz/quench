@@ -8,6 +8,7 @@
 #include "decode_graph.h"
 #include "dspark.h"
 #include "verify_width.h"
+#include "target_sampling.h"
 
 #include <dispatch/dispatch.h>
 #include <jansson.h>
@@ -59,7 +60,6 @@ enum {
   INK_SNAPSHOTS = 4,
   INK_MAX_PARKED = 16,
   INK_PARK_MIN = 1024,
-  INK_CANDIDATES = 8192,
 };
 
 typedef struct {
@@ -144,11 +144,6 @@ typedef struct {
 } ink_parked;
 
 typedef struct {
-  float logit;
-  uint32_t id;
-} ink_cand;
-
-typedef struct {
   qd_engine_options options;
   qd_weights *backbone;
   int opened, used, failed;
@@ -206,7 +201,7 @@ typedef struct {
   int sampling;
   qd_engine_sampling sample;
   uint8_t *seen;
-  ink_cand *cands;
+  qd_candidate *cands;
   double *probs;
 
   // Prefix reuse & parking:
@@ -241,11 +236,6 @@ static inline uint32_t f32_bits(float v) {
   uint32_t u;
   memcpy(&u, &v, sizeof u);
   return u;
-}
-
-static inline float bf16_to_f32(uint16_t v) {
-  union { uint32_t u; float f; } x = {(uint32_t)v << 16};
-  return x.f;
 }
 
 static uint64_t mix64(uint64_t z) {
@@ -939,8 +929,8 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
         EMIT(&b, "vocab_argmax",
              B(e->logits_buf, e->vocab_winners, e->vocab_token), P(blk, 1, 1),
              1, 1, 1, 256);
-      } else if (e->sampling) {
-        uint32_t apply_seen = e->sample.presence > 0.f ? 1u : 0u;
+      } else if (e->sampling && qd_use_shortlist(&e->sample)) {
+        uint32_t apply_seen = e->sample.presence != 0.f ? 1u : 0u;
         uint32_t pres_bits = apply_seen ? f32_bits(e->sample.presence) : 0u;
         EMIT(&b, "vocab_topk_pass1",
              B(e->logits_buf, e->vocab_seen, e->topk_p1_vals, e->topk_p1_ids,
@@ -1300,13 +1290,6 @@ static int copy_init(ink_engine *e, uint32_t gram, uint32_t limit,
 
 // ---- Exact Sampling --------------------------------------------------------
 
-static int cmp_cand(const void *a, const void *b) {
-  const ink_cand *x = a, *y = b;
-  if (x->logit != y->logit)
-    return x->logit < y->logit ? 1 : -1;
-  return x->id < y->id ? -1 : x->id > y->id;
-}
-
 static void mark_seen(ink_engine *e, uint32_t id) {
   if (id >= e->unpadded_vocab)
     return;
@@ -1326,183 +1309,11 @@ static void reset_seen(ink_engine *e) {
 }
 
 static uint32_t draw_from_logits(ink_engine *e, const uint16_t *logits,
-                                 const uint32_t *intra, uint32_t intra_n,
                                  uint32_t index) {
-  uint32_t V = e->unpadded_vocab;
-  uint32_t best = 0;
-  float top = -INFINITY;
-  for (uint32_t i = 0; i < V; ++i) {
-    float v = bf16_to_f32(logits[i]);
-    if (v > top)
-      top = v, best = i;
-  }
-  if (!e->sampling || !isfinite(top))
-    return best;
-  const qd_engine_sampling *s = &e->sample;
-  float t = s->temperature, pres = s->presence > 0.f ? s->presence : 0.f;
-  uint32_t n = 0;
-  for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
-    float floor = top - pres - margin * t;
-    n = 0;
-    for (uint32_t i = 0; i < V && n <= INK_CANDIDATES; ++i) {
-      float v = bf16_to_f32(logits[i]);
-      if (v >= floor) {
-        if (n == INK_CANDIDATES) {
-          ++n;
-          break;
-        }
-        e->cands[n++] = (ink_cand){v, i};
-      }
-    }
-    if (n <= INK_CANDIDATES)
-      break;
-  }
-  if (n > INK_CANDIDATES)
-    n = INK_CANDIDATES;
-  if (pres > 0.f) {
-    for (uint32_t i = 0; i < n; ++i) {
-      uint32_t id = e->cands[i].id;
-      int seen = (e->seen[id >> 3] & (1u << (id & 7))) != 0;
-      for (uint32_t k = 0; !seen && k < intra_n; ++k)
-        if (intra[k] == id)
-          seen = 1;
-      if (seen)
-        e->cands[i].logit -= pres;
-    }
-  }
-  qsort(e->cands, n, sizeof *e->cands, cmp_cand);
-  if (s->top_k && n > s->top_k)
-    n = s->top_k;
-  double total = 0.0;
-  for (uint32_t i = 0; i < n; ++i)
-    total += e->probs[i] = exp((double)(e->cands[i].logit - e->cands[0].logit) / t);
-  if (s->top_p > 0.f && s->top_p < 1.f) {
-    double run = 0.0;
-    for (uint32_t i = 0; i < n; ++i)
-      if ((run += e->probs[i]) >= (double)s->top_p * total) {
-        n = i + 1;
-        total = run;
-        break;
-      }
-  }
-  if (s->min_p > 0.f) {
-    uint32_t k = 1;
-    while (k < n && e->probs[k] >= (double)s->min_p * e->probs[0])
-      ++k;
-    for (uint32_t i = k; i < n; ++i)
-      total -= e->probs[i];
-    n = k;
-  }
-  double u = sample_u(s->seed, index, 0) * total;
-  for (uint32_t i = 0; i < n; ++i)
-    if ((u -= e->probs[i]) < 0.0)
-      return e->cands[i].id;
-  return e->cands[n - 1].id;
-}
-
-// Build exact normalized target distribution probs[0..*out_n-1] over
-// cands[0..*out_n-1] for verify row `row` (uses GPU top-64 fast path with
-// exact full-logit fallback for flat distributions).
-static int build_target_dist(ink_engine *e, uint32_t row, const uint32_t *intra,
-                             uint32_t intra_n, uint32_t *out_n) {
-  const qd_engine_sampling *s = &e->sample;
-  float t = s->temperature, pres = s->presence > 0.f ? s->presence : 0.f;
-  const float *gvals = (const float *)stage_data(e->topk_vals) + (size_t)row * 64;
-  const uint32_t *gids = (const uint32_t *)stage_data(e->topk_ids) + (size_t)row * 64;
-  uint32_t m = 0;
-  for (uint32_t i = 0; i < 64; ++i) {
-    if (gids[i] >= e->unpadded_vocab || !isfinite(gvals[i]))
-      break;
-    e->cands[m++] = (ink_cand){gvals[i], gids[i]};
-  }
-  if (!m)
-    return fail(e->error, sizeof e->error, "empty top-k candidates");
-  if (pres > 0.f && intra_n > 0) {
-    int dirty = 0;
-    for (uint32_t i = 0; i < m; ++i)
-      for (uint32_t k = 0; k < intra_n; ++k)
-        if (e->cands[i].id == intra[k]) {
-          e->cands[i].logit -= pres;
-          dirty = 1;
-          break;
-        }
-    if (dirty)
-      qsort(e->cands, m, sizeof *e->cands, cmp_cand);
-  }
-  uint32_t n = m;
-  if ((s->top_k == 0 || s->top_k > 56) && m == 64) {
-    double tail = exp((double)(e->cands[63].logit - e->cands[0].logit) / t);
-    if (!(s->min_p > 0.f && tail < (double)s->min_p) &&
-        (e->cands[0].logit - e->cands[63].logit) / t < 12.0f) {
-      uint32_t V = e->unpadded_vocab;
-      const uint16_t *logits = (const uint16_t *)stage_data(e->logits_buf) +
-                               (size_t)row * V;
-      float top = -INFINITY;
-      for (uint32_t i = 0; i < V; ++i) {
-        float v = bf16_to_f32(logits[i]);
-        if (v > top)
-          top = v;
-      }
-      n = 0;
-      for (float margin = 24.0f; margin >= 3.0f; margin *= 0.5f) {
-        float floor = top - pres - margin * t;
-        n = 0;
-        for (uint32_t i = 0; i < V && n <= INK_CANDIDATES; ++i) {
-          float v = bf16_to_f32(logits[i]);
-          if (v >= floor) {
-            if (n == INK_CANDIDATES) {
-              ++n;
-              break;
-            }
-            e->cands[n++] = (ink_cand){v, i};
-          }
-        }
-        if (n <= INK_CANDIDATES)
-          break;
-      }
-      if (n > INK_CANDIDATES)
-        n = INK_CANDIDATES;
-      if (pres > 0.f) {
-        for (uint32_t i = 0; i < n; ++i) {
-          uint32_t id = e->cands[i].id;
-          int seen = (e->seen[id >> 3] & (1u << (id & 7))) != 0;
-          for (uint32_t k = 0; !seen && k < intra_n; ++k)
-            if (intra[k] == id)
-              seen = 1;
-          if (seen)
-            e->cands[i].logit -= pres;
-        }
-      }
-      qsort(e->cands, n, sizeof *e->cands, cmp_cand);
-    }
-  }
-  if (s->top_k && n > s->top_k)
-    n = s->top_k;
-  double total = 0.0;
-  for (uint32_t i = 0; i < n; ++i)
-    total += e->probs[i] = exp((double)(e->cands[i].logit - e->cands[0].logit) / t);
-  if (s->top_p > 0.f && s->top_p < 1.f) {
-    double run = 0.0;
-    for (uint32_t i = 0; i < n; ++i)
-      if ((run += e->probs[i]) >= (double)s->top_p * total) {
-        n = i + 1;
-        total = run;
-        break;
-      }
-  }
-  if (s->min_p > 0.f) {
-    uint32_t k = 1;
-    while (k < n && e->probs[k] >= (double)s->min_p * e->probs[0])
-      ++k;
-    for (uint32_t i = k; i < n; ++i)
-      total -= e->probs[i];
-    n = k;
-  }
-  double inv = 1.0 / total;
-  for (uint32_t i = 0; i < n; ++i)
-    e->probs[i] *= inv;
-  *out_n = n;
-  return 0;
+  qd_target_row row = {.sample = &e->sample, .vocab = e->unpadded_vocab,
+                       .logits = logits, .seen = e->seen,
+                       .c = e->cands, .probs = e->probs};
+  return qd_target_pick(row, NULL, sample_u(e->sample.seed, index, 0), 0);
 }
 
 // ---- State reset, snapshots & parking --------------------------------------
@@ -1807,113 +1618,34 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
   const float *qprobs_all =
       use_q ? (const float *)stage_data(qd_dspark_q_probs_buf(e->dspark)) : NULL;
 
+  const float *values = stage_data(e->topk_vals);
+  const uint32_t *ids = stage_data(e->topk_ids);
+  const uint16_t *logits = stage_data(e->logits_buf);
+  if (!values || !ids || !logits || (use_q && (!qids_all || !qprobs_all)))
+    return fail(e->error, sizeof e->error, "unmapped sampling results");
+  uint32_t v = e->unpadded_vocab;
   for (uint32_t r = 0; r <= count; ++r) {
-    uint32_t np = 0;
-    if (build_target_dist(e, r, intra, intra_n, &np))
-      return -1;
-    if (use_q && r < count && qids_all && qprobs_all) {
-      const uint32_t *qids = qids_all + (size_t)r * QD_DSPARK_TOPK;
-      const float *qprobs_f = qprobs_all + (size_t)r * QD_DSPARK_TOPK;
-      double qprobs[QD_DSPARK_TOPK], qsum = 0.0;
-      uint32_t nq = 0;
-      for (uint32_t j = 0; j < QD_DSPARK_TOPK; ++j) {
-        if (qids[j] >= e->unpadded_vocab)
-          break;
-        qprobs[nq] = (double)qprobs_f[j];
-        qsum += qprobs[nq];
-        ++nq;
-      }
-      if (qsum > 0.0) {
-        double inv_q = 1.0 / qsum;
-        for (uint32_t j = 0; j < nq; ++j)
-          qprobs[j] *= inv_q;
-      }
-      uint32_t x = guesses[r];
-      double qx = 0.0, px = 0.0;
-      for (uint32_t j = 0; j < nq; ++j)
-        if (qids[j] == x) {
-          qx = qprobs[j];
-          break;
-        }
-      for (uint32_t i = 0; i < np; ++i)
-        if (e->cands[i].id == x) {
-          px = e->probs[i];
-          break;
-        }
-      double u_acc = sample_u(e->sample.seed, n_cursor + r, 1);
-      if (qx > 0.0 && (px >= qx || u_acc * qx < px)) {
-        verified[r] = x;
-        if (is_stop(stops, stop_count, x))
-          break;
-        if (!(e->seen[x >> 3] & (1u << (x & 7)))) {
-          int dup = 0;
-          for (uint32_t k = 0; k < intra_n; ++k)
-            if (intra[k] == x)
-              dup = 1;
-          if (!dup && intra_n < INK_COPY_LIMIT)
-            intra[intra_n++] = x;
-        }
-        continue;
-      }
-      // Rejected: draw from residual norm(max(0, p - q)).
-      double rtotal = 0.0;
-      for (uint32_t i = 0; i < np; ++i) {
-        double qi = 0.0;
-        for (uint32_t j = 0; j < nq; ++j)
-          if (qids[j] == e->cands[i].id) {
-            qi = qprobs[j];
-            break;
-          }
-        double diff = e->probs[i] - qi;
-        e->probs[i] = diff > 0.0 ? diff : 0.0;
-        rtotal += e->probs[i];
-      }
-      if (rtotal > 0.0) {
-        double u = sample_u(e->sample.seed, n_cursor + r, 2) * rtotal;
-        uint32_t pick = e->cands[np - 1].id;
-        for (uint32_t i = 0; i < np; ++i)
-          if (e->probs[i] > 0.0) {
-            pick = e->cands[i].id;
-            if ((u -= e->probs[i]) < 0.0)
-              break;
-          }
-        verified[r] = pick;
-        break;
-      }
-      // Numerically p == q: accept x and continue.
-      verified[r] = x;
-      if (is_stop(stops, stop_count, x))
-        break;
-      if (!(e->seen[x >> 3] & (1u << (x & 7)))) {
-        int dup = 0;
-        for (uint32_t k = 0; k < intra_n; ++k)
-          if (intra[k] == x)
-            dup = 1;
-        if (!dup && intra_n < INK_COPY_LIMIT)
-          intra[intra_n++] = x;
-      }
-      continue;
-    } else {
-      double u = sample_u(e->sample.seed, n_cursor + r, 0);
-      uint32_t pick = e->cands[np - 1].id;
-      for (uint32_t i = 0; i < np; ++i)
-        if ((u -= e->probs[i]) < 0.0) {
-          pick = e->cands[i].id;
-          break;
-        }
-      verified[r] = pick;
-      if (r == count || verified[r] != guesses[r] ||
-          is_stop(stops, stop_count, guesses[r]))
-        break;
-      if (!(e->seen[pick >> 3] & (1u << (pick & 7)))) {
-        int dup = 0;
-        for (uint32_t k = 0; k < intra_n; ++k)
-          if (intra[k] == pick)
-            dup = 1;
-        if (!dup && intra_n < INK_COPY_LIMIT)
-          intra[intra_n++] = pick;
-      }
+    qd_target_row row = {&e->sample, v, logits + (size_t)r * v, e->seen, intra,
+                         intra_n, values + r * 64, ids + r * 64, e->cands, e->probs};
+    int propose = r < count && use_q;
+    qd_proposal q = {0};
+    if (propose) {
+      q.id = guesses[r];
+      q.ids = qids_all + (size_t)r * QD_DSPARK_TOPK;
+      q.probs = qprobs_all + (size_t)r * QD_DSPARK_TOPK;
+      while (q.n < QD_DSPARK_TOPK && q.ids[q.n] < v)
+        ++q.n;
     }
+    uint32_t x = qd_target_pick(row, propose ? &q : NULL,
+                                sample_u(e->sample.seed, n_cursor + r, propose ? 2 : 0),
+                                sample_u(e->sample.seed, n_cursor + r, 1));
+    if (x >= v)
+      return fail(e->error, sizeof e->error, "invalid sampling distribution");
+    verified[r] = x;
+    if (r == count || x != guesses[r] || is_stop(stops, stop_count, x))
+      break;
+    if (e->sample.presence && !(e->seen[x >> 3] & (1u << (x & 7))))
+      intra[intra_n++] = x;
   }
   return 0;
 }
@@ -2456,8 +2188,8 @@ static int alloc_state(ink_engine *e) {
     return -1;
 
   e->seen = calloc(e->unpadded_vocab / 8u + 1u, 1);
-  e->cands = malloc(INK_CANDIDATES * sizeof *e->cands);
-  e->probs = malloc(INK_CANDIDATES * sizeof *e->probs);
+  e->cands = malloc(2ull * e->unpadded_vocab * sizeof *e->cands);
+  e->probs = malloc((size_t)e->unpadded_vocab * sizeof *e->probs);
   e->live = malloc((size_t)e->options.capacity * sizeof(uint32_t));
   e->ops = calloc(INK_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof(uint32_t));
@@ -2827,7 +2559,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
         e->pos = s->len;
         from = s->len;
         first = e->sampling && s->has_logits
-                    ? draw_from_logits(e, s->logits, NULL, 0, 0)
+                    ? draw_from_logits(e, s->logits, 0)
                     : s->first;
         have_first = 1;
         r->reused = from;
@@ -2918,9 +2650,11 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     if (q->reuse)
       take_snapshot(e, q->ids, count, first, logits);
     if (e->sampling && logits)
-      first = draw_from_logits(e, logits, NULL, 0, 0);
+      first = draw_from_logits(e, logits, 0);
   }
 
+  if (first >= e->unpadded_vocab)
+    return fail(e->error, sizeof e->error, "invalid first token");
   double first_at = now();
   r->first_id_s = first_at - begin;
   double gpu0 = e->gpu_seconds;
