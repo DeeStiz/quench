@@ -97,6 +97,22 @@ Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` 
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
 
+### Experimental Qwen4 reasoning budgets
+
+The default server does not add a budget. Opt in per request with `"reasoning_budget": "auto"` or start `quench-server` with `--adaptive-reasoning`. A request can override the flag. Other adapters ignore the flag and reject the request field.
+
+| Request value | Behavior |
+| --- | --- |
+| `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests keep the original policy. |
+| `"unlimited"` | Bypass the extra budget. Existing loop detection, context and output limits still apply. |
+| integer 1–131200 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
+
+Automatic selection uses the entire plain-text user request after any system or developer messages. It recognizes a few greetings and literal replies (16), addition of two numbers up to three digits each (32), and a single relative path in `Read file src/chat.c` form when a read tool with a path parameter is available (96). A tool result or previous assistant message excludes the request. Kernel reviews and general coding work keep their normal effort. This policy does not estimate task difficulty from prompt length.
+
+When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
+
+For budget-enabled requests, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. The existing reasoning token count reports actual usage. For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with the flag enabled. The harness grades generated tool calls without executing them.
+
 ### Inkling-2-Loop
 
 Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is specific to Qwen4.

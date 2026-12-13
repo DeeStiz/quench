@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 static int fail(char *error, size_t size, const char *format, ...) {
   va_list args;
@@ -226,6 +227,86 @@ static int dump_json(const json_t *v, qc_buf *out, int compact, int sort_keys) {
 int qc_dumps(const json_t *v, qc_buf *out) { return dump_json(v, out, 0, 0); }
 
 // ---- Rendering ----------------------------------------------------------
+
+// Unknown work has no additional limit. Match entire requests, never a
+// keyword in a discussion, code snippet or tool result.
+static inline int qc_simple_sum(const char *s) {
+  if (!strncasecmp(s, "what is ", 8))
+    s += 8;
+  for (int i = 0; i < 2; ++i) {
+    size_t digits = strspn(s, "0123456789");
+    if (!digits || digits > 3)
+      return 0;
+    s += digits;
+    if (!i) {
+      if (!strncasecmp(s, " plus ", 6))
+        s += 6;
+      else if (!strncmp(s, " + ", 3))
+        s += 3;
+      else if (*s == '+')
+        ++s;
+      else
+        return 0;
+    }
+  }
+  if (*s == '?')
+    ++s;
+  return !*s || !strcasecmp(s, " Return just the number.");
+}
+
+uint32_t qc_auto_budget(const json_t *messages, const json_t *tools) {
+  size_t n = json_array_size(messages);
+  if (!n)
+    return 0;
+  for (size_t i = 0; i + 1 < n; ++i) {
+    const json_t *m = json_array_get(messages, i);
+    const char *r = json_string_value(json_object_get(m, "role"));
+    if (!r || (strcmp(r, "system") && strcmp(r, "developer")))
+      return 0;
+  }
+  json_t *user = json_array_get(messages, n - 1);
+  json_t *v = json_object_get(user, "content");
+  const char *s = json_string_value(v);
+  const char *role = json_string_value(json_object_get(user, "role"));
+  if (!role || strcmp(role, "user") || !s || json_string_length(v) > 160 ||
+      json_string_length(v) != strlen(s))
+    return 0;
+  // A single explicit file lookup can have a large tool catalog. Never
+  // budget the analysis that follows the read, or any other tool history.
+  if (json_array_size(tools) && !strncasecmp(s, "Read file ", 10)) {
+    const char *path = s + 10;
+    size_t len = strspn(
+        path,
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./");
+    if (!len || path[len] || !strchr(path, '.') || strstr(path, "..") ||
+        path[0] == '/')
+      return 0;
+    size_t i;
+    json_t *tool;
+    json_array_foreach(tools, i, tool) {
+      json_t *fn = json_object_get(tool, "function");
+      const char *name = json_string_value(json_object_get(fn, "name"));
+      if (name && !strcmp(name, "read") &&
+          json_object_get(
+              json_object_get(json_object_get(fn, "parameters"), "properties"),
+              "path"))
+        return 96;
+    }
+  }
+  if (!strcasecmp(s, "hi") || !strcasecmp(s, "hello") ||
+      !strcasecmp(s, "hello!"))
+    return 16;
+  if (qc_simple_sum(s))
+    return 32;
+  const char prefix[] = "Reply only with ";
+  if (!strncasecmp(s, prefix, sizeof prefix - 1)) {
+    const char *word = s + sizeof prefix - 1;
+    size_t len = strspn(word, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-");
+    if (len && len <= 24 && !word[len])
+      return 16;
+  }
+  return 0;
+}
 
 int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
               size_t size) {

@@ -58,6 +58,7 @@ typedef struct {
   const char *metallib, *key;
   model_slot models[MAX_MODELS];
   unsigned parallel;
+  int adaptive_reasoning;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
@@ -377,7 +378,8 @@ typedef struct {
   // last ID becomes </think> so the model moves on to its answer.
   qc_loop *loop;
   uint32_t think_close;
-  int closed_loop;
+  int closed_loop, closed_budget, report_budget;
+  uint32_t budget;
 } reply;
 
 static void sse(reply *x, json_t *chunk) {
@@ -490,10 +492,17 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
   for (uint32_t i = 0; i < count && !x->ended; ++i) {
     ++x->generated;
-    if (i + 1 == count && x->loop && x->loop->looping && !x->closed_loop &&
-        qc_parser_in_reasoning(x->parser)) {
-      ids[i] = x->think_close;
-      x->closed_loop = 1;
+    // Only the last ID in a verification block is replaceable. Leave
+    // natural closes, final answers and tool JSON alone.
+    if (i + 1 == count && qc_parser_in_reasoning(x->parser) &&
+        ids[i] != x->think_close && !x->closed_loop && !x->closed_budget) {
+      if (x->loop && x->loop->looping) {
+        ids[i] = x->think_close;
+        x->closed_loop = 1;
+      } else if (x->budget && qc_parser_reasoning_tokens(x->parser) >= x->budget) {
+        ids[i] = x->think_close;
+        x->closed_budget = 1;
+      }
     }
     int r = qc_parser_push(x->parser, ids[i]);
     if (r)
@@ -527,12 +536,17 @@ static const char *effort_name(const qt_tokenizer *t, const char *requested) {
 }
 
 static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
-                     const qc_parser *parser) {
-  return json_pack("{s:i,s:i,s:i,s:{s:i},s:{s:i}}", "prompt_tokens", (int)prompt,
+                     const reply *x) {
+  json_t *result = json_pack("{s:i,s:i,s:i,s:{s:i},s:{s:i}}", "prompt_tokens", (int)prompt,
                    "completion_tokens", (int)completion, "total_tokens",
                    (int)(prompt + completion), "prompt_tokens_details",
                    "cached_tokens", (int)cached, "completion_tokens_details",
-                   "reasoning_tokens", (int)qc_parser_reasoning_tokens(parser));
+                   "reasoning_tokens", (int)qc_parser_reasoning_tokens(x->parser));
+  if (x->report_budget)
+    json_object_set_new(result, "quench_reasoning",
+                        json_pack("{s:i,s:b}", "budget", (int)x->budget,
+                                  "closed", x->closed_budget));
+  return result;
 }
 
 typedef struct {
@@ -714,6 +728,26 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
+  json_t *budget = json_object_get(body, "reasoning_budget");
+  int adaptive = s->cfg->adaptive_reasoning && format == QT_FORMAT_QWEN4;
+  uint32_t limit_reasoning = 0;
+  if (budget) {
+    const char *mode = json_string_value(budget);
+    adaptive = mode && json_string_length(budget) == 4 && !strcmp(mode, "auto");
+    int full = mode && json_string_length(budget) == 9 && !strcmp(mode, "unlimited");
+    if (format != QT_FORMAT_QWEN4 ||
+        (!adaptive && !full && (!json_is_integer(budget) ||
+          json_integer_value(budget) < 1 || json_integer_value(budget) > QD_ENGINE_MAX_CAPACITY))) {
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "reasoning_budget requires Qwen4 and auto, unlimited or 1-131200");
+      json_decref(body);
+      return;
+    }
+    if (json_is_integer(budget) && o.effort != QC_EFFORT_OFF)
+      limit_reasoning = (uint32_t)json_integer_value(budget);
+  }
+  if (adaptive && !effort_v && !thinking)
+    limit_reasoning = qc_auto_budget(messages, tools);
   // The pinned oMLX API fills absent top-level parameter descriptions
   // before invoking the Qwen4 template. Preserve the checkpoint default
   // unless the operator explicitly requests matching that serialization.
@@ -817,7 +851,8 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   qc_loop *loop = thinks ? calloc(1, sizeof *loop) : NULL;
-  reply x = {.c = c, .stream = json_is_true(json_object_get(body, "stream")),
+  reply x = {.c = c, .budget = limit_reasoning, .report_budget = adaptive || budget,
+             .stream = json_is_true(json_object_get(body, "stream")),
              .created = (long)time(NULL), .calls = json_array(), .loop = loop,
              .think_close = qc_reasoning_close_id(s->tokenizer)};
   char id[48];
@@ -886,7 +921,7 @@ static void chat(server *s, connection *c, request *r) {
       sse(&x, json_pack("{s:s,s:s,s:I,s:s,s:[],s:o}", "id", x.id, "object",
                         "chat.completion.chunk", "created", (json_int_t)x.created,
                         "model", x.model, "choices", "usage",
-                        usage(count, completion, result.reused, x.parser)));
+                        usage(count, completion, result.reused, &x)));
     send_all(c, "data: [DONE]\n\n", 14);
   } else {
     json_t *message = json_pack("{s:s}", "role", "assistant");
@@ -903,7 +938,7 @@ static void chat(server *s, connection *c, request *r) {
                            "object", "chat.completion", "created",
                            (json_int_t)x.created, "model", x.model, "choices",
                            "index", 0, "message", message, "finish_reason", finish,
-                           "usage", usage(count, completion, result.reused, x.parser)));
+                           "usage", usage(count, completion, result.reused, &x)));
   }
   if (!status) {
     if (s->report_setup) {
@@ -924,7 +959,7 @@ static void chat(server *s, connection *c, request *r) {
         "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s",
         count, result.reused, sources[result.reuse_source % 5],
         result.first_id_s, completion, tps, finish,
-        x.closed_loop ? " (reasoning loop closed)" : "",
+        x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
         c->broken ? " (client left)" : "", wall, sampling.temperature,
         sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
@@ -1125,7 +1160,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
+          "[--adaptive-reasoning] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--kv-cache bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -1178,6 +1213,7 @@ int main(int argc, char **argv) {
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--adaptive-reasoning")) { cfg.adaptive_reasoning = 1; continue; }
     if (!strcmp(a, "--no-autotune")) { cfg.tune.disabled = 1; continue; }
     if (!strcmp(a, "--explain")) { cfg.tune.explain = 1; continue; }
     if (!strcmp(a, "--park-gib")) cfg.tune.park_set = 1;

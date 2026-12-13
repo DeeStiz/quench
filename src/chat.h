@@ -30,6 +30,8 @@ enum {
   QC_EFFORT_HIGH,
   QC_EFFORT_XHIGH
 };
+// Qwen4 only. Zero preserves the existing reasoning policy.
+uint32_t qc_auto_budget(const json_t *messages, const json_t *tools);
 // Qwen4ChatEncoder.normalize_thinking_controls: enable_thinking is -1 (unset),
 // 0 or 1; effort is NULL or "xhigh", "high", "low" or "off".
 int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
