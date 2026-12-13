@@ -31,6 +31,8 @@ enum {
   QC_EFFORT_XHIGH
 };
 // Qwen4 only. Zero preserves the existing reasoning policy.
+uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
+                        const char **step);
 uint32_t qc_auto_budget(const json_t *messages, const json_t *tools);
 // Qwen4ChatEncoder.normalize_thinking_controls: enable_thinking is -1 (unset),
 // 0 or 1; effort is NULL or "xhigh", "high", "low" or "off".
@@ -101,6 +103,10 @@ typedef struct {
   uint8_t ring[QC_LOOP_WINDOW];
   uint32_t sentences, repeats;
   int looping;
+  // Opt-in detection of short, verbatim cycles of prose.
+  int detect_cycles, cycle, nonprose;
+  uint64_t recent[12];
+  unsigned recent_count;
 } qc_loop;
 // Feed reasoning text; returns 1 once a loop is found.
 int qc_loop_feed(qc_loop *l, const char *text, size_t len);

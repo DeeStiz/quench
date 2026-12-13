@@ -19,6 +19,61 @@ static long loops_at(const char *text, size_t len) {
 }
 
 /* Reasoning budgets share the stream loop guard. */
+static void step_tests(void) {
+  const char *step;
+  json_t *messages = json_loads(
+      "[{\"role\":\"user\",\"content\":\"Fix the scheduler\"},"
+      "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"glob\"}}]},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"boot/sched.S\\nkernel/main.c\\n\"}]", 0, NULL);
+  json_t *tools = json_loads("[{\"function\":{\"name\":\"read\"}}]", 0, NULL);
+  assert(messages && tools);
+  json_t *last = json_array_get(messages, 2);
+  json_t *calls = json_object_get(json_array_get(messages, 1), "tool_calls");
+  json_t *fn = json_object_get(json_array_get(calls, 0), "function");
+  assert(qc_step_budget(messages, tools, &step) == 96 && !strcmp(step, "navigation"));
+  json_array_append_new(tools, json_pack("{s:{s:s}}", "function", "name", "edit"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_array_remove(tools, 1);
+  json_object_set_new(last, "content", json_string("src/foo.c:42: check bounds"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_object_set_new(fn, "name", json_string("shell"));
+  json_object_set_new(fn, "arguments", json_string("{\"command\":\"pytest -q\"}"));
+  json_object_set_new(last, "content", json_string("42 passed in 1.30s\n"));
+  assert(qc_step_budget(messages, NULL, &step) == 256 && !strcmp(step, "tests_passed"));
+  json_object_set_new(last, "exit_code", json_integer(1));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_object_del(last, "exit_code");
+  json_object_set_new(last, "tool_call_id", json_string("b"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_object_set_new(last, "tool_call_id", json_string("a"));
+  const char *failed[] = {"0 passed", "1 failed, 42 passed", "42 passed\nERROR",
+                          "PASS\nwarning", "42 passed in 1.2s (skipped 1)", "timed out"};
+  for (unsigned i = 0; i < sizeof failed / sizeof *failed; i++) {
+    json_object_set_new(last, "content", json_string(failed[i]));
+    assert(!qc_step_budget(messages, NULL, &step) && !strcmp(step, "full"));
+  }
+  json_object_set_new(last, "content", json_string("PASS"));
+  json_object_set_new(fn, "arguments", json_pack("{s:s}", "command", "make test || echo PASS"));
+  assert(!qc_step_budget(messages, NULL, &step));
+  json_object_set_new(fn, "name", json_string("run_tests"));
+  assert(qc_step_budget(messages, NULL, &step) == 256);
+  json_array_append(calls, json_array_get(calls, 0));
+  assert(!qc_step_budget(messages, NULL, &step));
+  json_decref(messages);
+  json_decref(tools);
+
+  qc_loop loop = {.detect_cycles = 1};
+  const char *cycle = "Let me check this point again. I should check this point again. ";
+  for (int i = 0; i < 6; ++i) {
+    assert(!loop.cycle);
+    for (size_t j = 0; cycle[j]; ++j) qc_loop_feed(&loop, cycle+j, 1);
+  }
+  assert(loop.cycle && !loop.looping);
+  qc_loop code = {.detect_cycles = 1};
+  const char *line = "if (x == y) return x + z;\n";
+  for (int i = 0; i < 20; ++i) qc_loop_feed(&code, line, strlen(line));
+  assert(!code.cycle && !code.looping);
+}
 static void budget_tests(void) {
   json_t *messages = json_pack("[{s:s,s:s}]", "role", "user", "content", "What is 19 plus 23?");
   json_t *user = json_array_get(messages, 0);
@@ -43,6 +98,7 @@ static void budget_tests(void) {
 
 int main(int argc, char **argv) {
   budget_tests();
+  step_tests();
   if (argc > 1) {
     for (int a = 1; a < argc; ++a) {
       FILE *f = fopen(argv[a], "rb");
