@@ -689,8 +689,7 @@ static int trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
     d->pending_delta = 0;
   // The argmax reports the vocabulary size for nonfinite logits; the state
   // has advanced, so the session cannot continue.
-  if (verify && (rows == 1 || rows >= 3) && qd_model_has_fast_decode(d->model) &&
-      d->has_topk_meta) {
+  if (verify && qd_model_has_fast_decode(d->model) && d->has_topk_meta) {
     const uint32_t *meta = stage_data(d->topk_meta);
     if (!meta) {
       d->broken = 1;
@@ -1756,7 +1755,7 @@ static inline double sample_uniform(uint64_t seed, uint32_t index, uint32_t tag)
 
 static int sampled_rows(qd_decoder *d, uint32_t count, uint32_t cursor,
                         int copied, const uint32_t *guesses, uint32_t *verified) {
-  // The two-row graph overwrites its first row and never emits top-k.
+  // Sampled verification uses one row or three through eight rows.
   if (count == 1 || count >= QD_VERIFY_ROWS)
     return fail(d, "invalid sampled verification width");
   const float *values = stage_data(d->topk_vals);
@@ -1959,8 +1958,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     uint32_t head_start = d->head_offset;
     uint32_t guesses[MAX_COPY], count;
     count = remaining - 1 < d->depth ? remaining - 1 : d->depth;
-    // Sampling reads every row's logits; a two-row verification keeps only
-    // the second's, so verify one row instead.
+    // Keep one sampling schedule across fast and masked plans. The masked
+    // two-row plan overwrites its first logits, so skip a lone proposal.
     if (d->sampling && count == 1)
       count = 0;
     // Drafts copied from the context replace the head's when the last IDs

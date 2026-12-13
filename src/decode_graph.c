@@ -215,6 +215,7 @@ static const qd_signature signatures[] = {
     {"attention_selected_fast", 6, BIT(5), 0},
     {"vocab_group_sums", 2, BIT(1), 0},
     {"vocab_project_q6_fast_r1", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"vocab_project_q6_fast_r2", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"vocab_project_q6_fast_r3", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"vocab_project_q6_fast_r4", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"vocab_project_q6_fast_r5", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},

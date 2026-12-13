@@ -1019,6 +1019,7 @@ kernel void vocab_project_q6_fast(device const bfloat *hidden,
                            device bfloat *, device const float *,              \
                            constant uint *, uint, uint, uint);
 VOCAB_FAST(1)
+VOCAB_FAST(2)
 VOCAB_FAST(3)
 VOCAB_FAST(4)
 VOCAB_FAST(5)

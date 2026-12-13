@@ -2028,18 +2028,18 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
 static void fast_head(qd_model *m, uint32_t x, uint32_t out, uint32_t limit,
                       uint32_t start, uint32_t rows) {
   static const char *const heads[QD_VERIFY_ROWS + 1] = {
-      [1] = "vocab_project_q6_fast_r1", [3] = "vocab_project_q6_fast_r3",
-      [4] = "vocab_project_q6_fast_r4", [5] = "vocab_project_q6_fast_r5",
-      [6] = "vocab_project_q6_fast_r6", [7] = "vocab_project_q6_fast_r7",
-      [8] = "vocab_project_q6_fast_r8"};
+      [1] = "vocab_project_q6_fast_r1", [2] = "vocab_project_q6_fast_r2",
+      [3] = "vocab_project_q6_fast_r3", [4] = "vocab_project_q6_fast_r4",
+      [5] = "vocab_project_q6_fast_r5", [6] = "vocab_project_q6_fast_r6",
+      [7] = "vocab_project_q6_fast_r7", [8] = "vocab_project_q6_fast_r8"};
   uint32_t sums = alloc(m, QD_VERIFY_ROWS * 32 * sizeof(float));
   OP(m, "vocab_group_sums", B(x, sums), P(start), rows, 1, 1, 32);
   OP(m, heads[rows], B(x, m->head[0], m->head[1], m->head[2], out, sums),
      P(limit, start), (limit + 7) / 8, 1, 1, 64);
 }
 
-// Prefill projects only the final row. Verification with one or two
-// rows projects each separately in single-token order.
+// Prefill projects only the final row. Single-row verification and the
+// masked two-row plan use this same one-row interface.
 static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
   if (m->fast_decode && rows < 6)
     fast_head(m, m->mixed, m->scores, VOCAB, row, 1);
@@ -2168,6 +2168,10 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
   } else if (verify) {
     // NativeVocabulary.encode_greedy_rows (or GPU top-64 when sampling).
     uint32_t batch = rows >= 3 ? m->batch_scores[rows - 3] : 0;
+    // Only one width runs at a time. Reuse the three-row output for two
+    // greedy rows so we read the Q6 weights once without another allocation.
+    if (rows == 2 && m->fast_decode)
+      batch = m->batch_scores[0];
     static const char *const heads[QD_VERIFY_ROWS + 1] = {
         [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
         [5] = "vocab_project_q6_n_5", [6] = "vocab_project_q6_n_6",
@@ -2178,7 +2182,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
     if (m->sampling_mode && qd_use_shortlist(&m->sample) &&
-        m->fast_decode && m->has_topk && (batch || rows == 1)) {
+        m->fast_decode && m->has_topk) {
       if (!batch)
         head_project(m, 1, 0);
       uint32_t logits_buf = batch ? batch : m->scores;
@@ -2192,7 +2196,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
          B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->topk_vals,
            m->topk_ids, m->topk_meta),
          P(64, apply_seen), 1, rows, 1, 256);
-    } else if (m->fast_decode && m->has_topk && (batch || rows == 1)) {
+    } else if (m->fast_decode && m->has_topk) {
       if (!batch)
         head_project(m, 1, 0);
       uint32_t logits_buf = batch ? batch : m->scores;
