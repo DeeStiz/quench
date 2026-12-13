@@ -421,3 +421,41 @@ The [cooled 65,536-ID server test](#narrow-nvfp4-attention-accumulators) used `d
 | After | 11.9182, 11.8416, 11.9131, 11.8745 | 11.8938 | 0.1449 |
 
 The candidate won three pairs and met 12 s on all four calls. The control met 12 s three times. A 36 ms median difference on this workload is too small for a general speed claim. All 16 calls returned the expected 28-token Cedar lookup with 0 cached IDs cold and 65,536 on retry. Peak process footprint was 2.769 GiB on each side. All thermal samples were nominal and the swapout counter held steady.
+
+## Image encoder timing
+
+On December 13 the 48 GiB M5 Max ran four alternating pairs against
+`0291fbf`. Each fresh server used Qwen4 oQ4, NVFP4 KV, 131,072 positions,
+2,048-row prefill, DFlash2 up to eight rows, no autotuning or idle tick,
+and a short text warm-up. Two PNG screenshots swapped order across pairs.
+The client timed the POST through the first streamed content for a greedy
+transcription with thinking off and a 210-ID limit. This includes image
+processing, which the server’s language-model timing excludes.
+
+| Merged grid | Feature miss before / after | Feature hit before / after |
+| --- | ---: | ---: |
+| 18 × 28 | 2,765 / 872 ms | 140 / 140 ms |
+| 33 × 15 | 2,746 / 885 ms | 159 / 158 ms |
+
+All eight misses improved. The 32 responses matched by image across text,
+reasoning, tool calls, finish and output count. Each returned the expected
+phrase. The 18 × 28 case reached the output limit. This check does not measure full OCR accuracy. The cache hit only skips
+the encoder. Prompt token reuse was zero throughout. Peak process footprint
+reached 2.59 GiB before and 2.60 GiB after. Thermal samples were nominal
+with no host swapouts.
+
+The encoder widens BF16 in groups, splits GELU across independent ranges
+and processes attention in 128-query tiles. Each query still uses its
+entire head’s keys and values. In separate fresh processes without the
+feature cache, all 32 pairs had matching feature bytes within the same
+model and projection backend. The following medians cover image preparation
+through feature extraction, including file reads and allocations.
+
+| Model | Metal projections, 18 × 28 / 33 × 15 | CPU projections, 18 × 28 / 33 × 15 |
+| --- | --- | --- |
+| Qwen4 oQ4 | 2,356 → 765 ms / 2,334 → 810 ms | 2,563 → 1,182 ms / 2,552 → 1,651 ms |
+| Qwen3.5 0.8B | 774 → 302 ms / 758 → 372 ms | 773 → 567 ms / 781 → 669 ms |
+
+`make vision-input-test` checks widening tails, both GELU modes and tiled
+attention against full matrices. See [image input](server.md#image-input)
+and the [server tests](server.md#tests) for the two-image HTTP check.

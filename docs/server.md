@@ -101,7 +101,7 @@ Only the primary loads at startup. On a switch the server opens the new tokenize
 
 ### Messages and replies
 
-Qwen4 request fields include `messages` (system, developer, user, assistant, tool; text, inline images and video/audio placeholder parts), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](#image-input) supported in user messages), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
 
 Use a positive integer for either output limit. When both are present, `max_completion_tokens` wins. Omit the limits to use the remaining context. A request with `n` must ask for exactly one choice. Use a boolean for `stream` and integers for `seed` and `top_k`. Both `0` and `-1` disable top-k filtering. The server checks these options, sampling ranges and stop strings before switching to a requested model. Invalid values return HTTP 400.
 
@@ -230,7 +230,7 @@ For media input, use `image_url` or `image` on an image-capable checkpoint.
 The server returns HTTP 400 for unsupported content parts, including audio
 and video on Qwen4 and `input_image` on Inkling.
 
-The vision encoder uses Metal Performance Shaders for linear projections
+The [vision encoder](adapter-qualification.md#image-encoder-timing) uses Metal Performance Shaders for linear projections
 and Accelerate for attention. Set `QUENCH_VISION_BACKEND=cpu` before startup
 to use Accelerate for projections too. This is also the fallback when Metal
 vision setup is unavailable. The language decoder still requires Metal.

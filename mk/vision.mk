@@ -8,6 +8,10 @@ $(OBJ)/src/vision_input.o $(OBJ)/src/vision_metal.o: $(OBJ)/src/%.o: src/%.m Mak
 build/vision_input_test: $(OBJ)/tests/vision_input_test.o $(VISION) $(CHECKPOINT) $(OBJ)/src/tokenizer.o
 	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -framework MetalPerformanceShaders -framework Accelerate -framework CoreGraphics -framework ImageIO -o $@
 
+build/vision_math_test: $(OBJ)/tests/vision_math_test.o
+	$(CC) $(LDFLAGS) -Wl,-dead_strip $< -framework Accelerate -o $@
+
 .PHONY: vision-input-test
-vision-input-test: build/vision_input_test
+vision-input-test: build/vision_input_test build/vision_math_test
+	build/vision_math_test
 	build/vision_input_test $(if $(IMAGE_REQUEST),"$(MODEL)" "$(IMAGE_REQUEST)")
