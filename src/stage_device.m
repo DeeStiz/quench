@@ -119,7 +119,7 @@ static int take_constant(uint32_t *slot, uint32_t **contents,
     slotsMade += SLAB_SLOTS;
   }
   *slot = freeSlots[--freeCount];
-  id<MTLBuffer> slab = slabs[*slot / SLAB_SLOTS];
+  NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> slab = slabs[*slot / SLAB_SLOTS];
   size_t offset = (size_t)(*slot % SLAB_SLOTS) * 32;
   *contents = (uint32_t *)((char *)slab.contents + offset);
   *address = slab.gpuAddress + offset;
@@ -176,10 +176,18 @@ int stage_buffer(size_t bytes) {
     return (int)buffers.count - 1;
   }
 }
+// MTLBuffer.contents returns an inner pointer. Give ARC a precise receiver
+// lifetime so C hosts without a per-request autorelease pool do not retain
+// the buffer past stage_close. The buffers array owns it for the session.
+static void *buffer_contents(unsigned index) {
+  NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> buffer = buffers[index];
+  return buffer.contents;
+}
+
 void *stage_data(unsigned index) {
   if (mappedRanges && mappedRanges[@(index)])
     return NULL;
-  return index < buffers.count ? buffers[index].contents : NULL;
+  return index < buffers.count ? buffer_contents(index) : NULL;
 }
 // Bytes a handle covers: its range for a mapping view, else the buffer.
 size_t stage_length(unsigned index) {
@@ -190,7 +198,7 @@ size_t stage_length(unsigned index) {
 const void *stage_mapped_data(unsigned index) {
   NSValue *value = mappedRanges[@(index)];
   if (!value) return NULL;
-  return (const char *)buffers[index].contents + value.rangeValue.location;
+  return (const char *)buffer_contents(index) + value.rangeValue.location;
 }
 
 int stage_map_file(int fd, uint64_t offset, size_t bytes) {
@@ -263,7 +271,7 @@ int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
     errno = EINVAL;
     return -1;
   }
-  char *dst = buffers[index].contents;
+  char *dst = buffer_contents(index);
   while (size) {
     size_t request = MIN(size, 8u * 1024u * 1024u);
     ssize_t n = pread(fd, dst, request, (off_t)offset);
@@ -958,7 +966,7 @@ int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end) {
 int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot, uint32_t value) {
   if (index >= savedOps.count || op >= savedOps[index].count || slot >= 8) return -1;
   uint32_t constant = savedOps[index][op].constant - 1;
-  id<MTLBuffer> slab = slabs[constant / SLAB_SLOTS];
+  NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> slab = slabs[constant / SLAB_SLOTS];
   ((uint32_t *)((char *)slab.contents + (size_t)(constant % SLAB_SLOTS) * 32))[slot] = value;
   return 0;
 }
@@ -995,6 +1003,11 @@ void stage_close(void) {
     }
     savedOps = nil;
     mappedRanges = nil;
+    // Decoder shard pointers and synchronous PLE gathers are session-local.
+    while (mapped_count) {
+      --mapped_count;
+      munmap((void *)mapped[mapped_count].base, (size_t)mapped[mapped_count].size);
+    }
     ops = nil;
     slabs = nil;
     free(freeSlots);
