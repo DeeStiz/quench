@@ -229,7 +229,7 @@ class ForwardDevice(Device):
         "affine_vector_n_7", "affine_vector_n_8", "affine_short_batch", "affine_short_nax",
         "affine_short_nax_fast_q4", "affine_short_nax_fast_q8",
         *(f"affine_vector_fast_q{q}_r{r}" for q in (4, 8) for r in range(5, 9)),
-        *(f"vocab_project_q6_fast_r{r}" for r in (1, 3, 4, 5, 6, 7, 8)),
+        *(f"vocab_project_q6_fast_r{r}" for r in range(1, 9)),
         *(f"vocab_project_q6_nax_batch_r{r}" for r in range(5, 9)),
         "affine_vector_rows_q4_r1", "affine_vector_rows_q4_r2", "affine_vector_rows_q4_r4", "affine_vector_rows_q4_r8",
         "affine_vector_rows_q8_r1", "affine_vector_rows_q8_r2", "affine_vector_rows_q8_r4",

@@ -133,9 +133,8 @@ def main():
             for bits, k, group in ((4, 2048, 64), (4, 4096, 128), (8, 2048, 64), (8, 4096, 64)):
                 affine(d, rows, bits, k, group)
                 cases += 1 + (rows >= 5)
-            if rows >= 3:
-                fast_vocabulary(d, rows)
-                cases += 1
+            fast_vocabulary(d, rows)
+            cases += 1
             if rows >= 5:
                 vocabulary(d, rows)
                 cases += 1

@@ -86,3 +86,36 @@ The model identifiers below are SHA-256 over the compact JSON from
 | Qwen4-35B-A3B-abliterated-oQ4-mtp | `fecd98bbdfd87606726de56c0542da7dfb7c683d2a814fc720afd73967ade4df` |
 | Swift-Qwen4-35B-A3B-oQ4e-mtp | `6f804ccac4667f2c50e9426afdb89adadec81b0652a4aee768e525f68cfd694d` |
 | Qwen4-35B-A3B-Dflash2 | `6ccfe24178124fc653555f405b007ed924566205c7d52b79cef3219bb52a18dc` |
+
+## Two-row vocabulary projection
+
+The fast two-row plan now reads each set of Q6 weights once and projects
+both rows in the single-row arithmetic order. It uses the existing
+three-row logits buffer and the batched argmax. Masked verification keeps
+two single-row projections. Sampling still skips a lone proposal so that
+the seed and number of draws are independent of that difference.
+
+We compared against `066ac12` with the original oQ4 model and the three
+frozen prompts above. Follow the [two-row procedure](m5-small-rows.md#two-row-verification)
+with `--no-autotune`, NVFP4 KV, a 2,048-row chunk, batched MTP depth one,
+a 32,768-ID draft vocabulary and no copies. Each row reports the median
+of four alternating fresh-process pairs for 128 output IDs.
+
+| Task | Prior IDs/s | Batched head IDs/s | Process start to exit (s) |
+| --- | ---: | ---: | ---: |
+| Code | 188.79 | 203.64 | 1.208 → 1.169 |
+| Reasoning | 190.69 | 205.51 | 1.206 → 1.169 |
+| Repeated text | 187.32 | 200.99 | 1.876 → 1.818 |
+
+All 12 pairs improved on decode after the first ID. IDs, draft counts
+and scratch bytes matched. Peak process footprint was below 1.33 GiB
+excluding most mapped weights. Thermal state stayed nominal with no
+swapouts. The first code control was slower at 166.73 IDs/s. This
+comparison measures depth one. It does not predict DFlash2 throughput.
+
+On Swift oQ4e both depth-one builds matched plain output for all 192 IDs
+on the same tasks. With BF16 KV the original model matched plain output
+for 96 IDs on code and reasoning at depth one, depth two and DFlash2
+capped at four. [The kernel test](../tests/verify_rows_test.py) checks
+every batched width against individual rows, including a nonzero start
+and a partial final group.
