@@ -58,7 +58,7 @@ typedef struct {
   const char *metallib, *key;
   model_slot models[MAX_MODELS];
   unsigned parallel;
-  int adaptive_reasoning, step_reasoning;
+  int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
@@ -762,6 +762,18 @@ static void chat(server *s, connection *c, request *r) {
       else limit_reasoning = qc_step_budget(messages, tools, &step);
     }
   }
+  json_t *compact = json_object_get(body, "quench_compact_tools");
+  if (compact && !json_is_boolean(compact)) {
+    respond_error(c, 400, "invalid_request_error", NULL, "quench_compact_tools must be boolean");
+    json_decref(body);
+    return;
+  }
+  if (format == QT_FORMAT_QWEN4 && (compact ? json_is_true(compact) : s->cfg->compact_tools)
+      && qc_compact_tools(tools)) {
+    respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
+    json_decref(body);
+    return;
+  }
   // The pinned oMLX API fills absent top-level parameter descriptions
   // before invoking the Qwen4 template. Preserve the checkpoint default
   // unless the operator explicitly requests matching that serialization.
@@ -900,6 +912,7 @@ static void chat(server *s, connection *c, request *r) {
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
                          .context = &x, .reuse = !vision.count && s->cfg->reuse && format != QT_FORMAT_QWEN35,
+                         .early_mark = s->cfg->early_mark && format == QT_FORMAT_QWEN4,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
   qd_engine_result result;
@@ -1176,7 +1189,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--step-reasoning] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
+          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--kv-cache bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -1229,6 +1242,8 @@ int main(int argc, char **argv) {
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--early-prefix-mark")) { cfg.early_mark = 1; continue; }
+    if (!strcmp(a, "--compact-opencode-tools")) { cfg.compact_tools = 1; continue; }
     if (!strcmp(a, "--step-reasoning")) { cfg.step_reasoning = 1; continue; }
     if (!strcmp(a, "--adaptive-reasoning")) { cfg.adaptive_reasoning = 1; continue; }
     if (!strcmp(a, "--no-autotune")) { cfg.tune.disabled = 1; continue; }

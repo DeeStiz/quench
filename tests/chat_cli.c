@@ -49,6 +49,8 @@ int main(int argc, char **argv) {
     }
     json_t *out;
     json_t *tools = json_object_get(r, "tools");
+    if (json_is_true(json_object_get(r, "quench_compact_tools")) && qc_compact_tools(tools))
+      return 1;
     if (json_object_get(r, "parse")) {
       parsed p = {.calls = json_array()};
       qc_parser *q = qc_parser_new(t, tools, json_is_true(json_object_get(r, "reasoning")),

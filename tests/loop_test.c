@@ -91,6 +91,28 @@ static void step_tests(void) {
     for (size_t j = 0; cycle[j]; ++j) qc_loop_feed(&loop, cycle+j, 1);
   }
   assert(loop.cycle && !loop.looping);
+  qc_loop longer = {.detect_cycles = 1};
+  const char *paragraph =
+      "Let us examine the first argument. This seems like a plausible solution. "
+      "There may be another interesting alternative. I should check the other case. "
+      "The original solution could still work. ";
+  for (int i = 0; i < 3; i++) {
+    assert(!longer.cycle);
+    qc_loop_feed(&longer, paragraph, strlen(paragraph));
+  }
+  assert(longer.cycle && !longer.looping);
+  qc_loop changing = {.detect_cycles = 1};
+  for (int i = 0; i < 3; i++) {
+    qc_loop_feed(&changing, paragraph, strlen(paragraph));
+    qc_loop_feed(&changing, "Step 42. ", 9);
+  }
+  assert(!changing.cycle);
+  json_t *catalog = json_pack("[{s:{s:s,s:s}}]", "function", "name", "edit",
+                               "description", "Preserve custom instructions.");
+  json_t *before = json_deep_copy(catalog);
+  assert(!qc_compact_tools(catalog) && json_equal(before, catalog));
+  json_decref(before);
+  json_decref(catalog);
   qc_loop code = {.detect_cycles = 1};
   const char *line = "if (x == y) return x + z;\n";
   for (int i = 0; i < 20; ++i) qc_loop_feed(&code, line, strlen(line));

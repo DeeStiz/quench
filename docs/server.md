@@ -97,6 +97,38 @@ Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` 
 
 For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
 
+### Experimental OpenCode tool descriptions
+
+Qwen4 accepts `"quench_compact_tools": true` per chat request. Set `--compact-opencode-tools` for the server default and send `false` to opt out. Keep this setting consistent within a session. Tool definitions occur early in the prefix, so changing them can invalidate most cached work.
+
+Quench checks tool names, description lengths and fingerprints against three English descriptions from OpenCode 2.5.1 on macOS. It shortens the descriptions of question, subagent and execute when they match. Tool order, parameter schemas, other descriptions, system instructions, messages and tool outputs stay intact. The model sees different instructions and can choose different actions. This option is independent of reasoning budgets.
+
+For a local first-turn capture with one system message and one text user message, build `make build/chat_cli` and run `python3.15 tests/opencode_cost.py MODEL_DIR REQUEST.json [PEER.json]`. Use private fixture requests and keep them out of Git. Counts use the default Qwen4 renderer, removing sections in order. The shared token prefix is an upper bound on possible reuse. Check actual hits in `usage.prompt_tokens_details.cached_tokens`.
+
+On December 12, 2026 an isolated OpenCode 2.5.1 request with 12 tools and 88 skills took 19,554 tokens with the stock catalog. A copy of the local quench-context plugin reduced it to 7,709. The plugin shortens skills and adds other guidance. Compact descriptions reduced that to 7,269.
+
+| Component | Plugin | Plugin plus compact tools |
+| --- | ---: | ---: |
+| Function descriptions | 1,302 | 862 |
+| Tool schemas and template | 2,013 | 2,013 |
+| Skill catalog | 1,518 | 1,518 |
+| Environment | 123 | 123 |
+| Code Mode | 748 | 748 |
+| Remaining system instructions | 1,920 | 1,920 |
+| User and framing | 85 | 85 |
+
+An earlier variant also shortened edit, read and shell. It saved 679 tokens but failed the required initial build step in the repair exercise. The narrower version saves 440 tokens and retains all three original coding tool descriptions.
+
+### Experimental early prefix checkpoint
+
+With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
+
+For a fresh isolated Qwen4 server on port 18296 with 2,048-token chunks and the option enabled, run `python3.15 tests/early_mark_test.py MODEL_ID` in an exclusive GPU window. For the two-file repair, use `python3.15 tests/opencode_repair_test.py MODEL_ID REQUEST.json original` or `compact` with a trusted local OpenCode fixture. Only its system message and tool catalog are reused. The harness checks the sequence of calls, restricts generated edits to a macro and arithmetic, and runs a fixed Clang build and test instead of executing generated commands.
+
+On December 12, 2026 the 48 GiB M5 Max ran Qwen4 oQ4 at 131,072 context, NVFP4 KV, 2,048-token chunks and four-row DFlash2. The plugin-enabled requests shared 7,641 tokens when the user changed and 7,198 when the fixture directory changed. With original descriptions and one generated token, the new-question request went from zero reuse and 1.693 s to 6,144 reused and 0.491 s. Changing directories went from zero and 1.571 s to 6,144 and 0.471 s. Each is one local HTTP observation. The first cold request still pays for prefill. Three separate synthetic branches returned the expected distinct answers.
+
+With the early checkpoint enabled throughout, four fresh greedy server runs replayed the captured system and 12 tools in original, compact, compact, original order. The two-file repair took 10.000, 6.358, 5.975 and 9.545 s respectively from first request through final report, including compilation. All four exposed the required compiler error, fixed the header, reproduced the logic failure and passed 65,537 inputs after the source edit. Each original run generated 590 reasoning tokens and each compact run 214. No reasoning target or loop closure triggered. The difference reflects changed model behavior on one scripted fixture. Cold first-token times overlapped. The run does not establish general quality or speed. Memory pressure stayed normal and no thermal warning was recorded.
+
 ### Experimental Qwen4 reasoning budgets
 
 The default server does not add a budget. Opt in per request with `"reasoning_budget": "auto"` or start `quench-server` with `--adaptive-reasoning`. A request can override the flag. Other adapters ignore the flag and reject the request field.
@@ -114,7 +146,7 @@ With `"steps"`, the server matches the last tool result to one assistant call by
 
 The rules above require a read-only catalog (`read`, `glob`, `grep`, `list`) or no tools for reporting. With mixed tools such as OpenCode's shell and editor, only a narrow first lookup gets a 96-token target (`step=lookup`). The user must name the file, the first assistant call must be a literal glob (`pages.c` or `**/pages.c`) or an exact shell command (`rg --files -g pages.c`), and the result must be one matching path. A `read` tool with a `path` parameter must be available. The next action is predicted, never forced. Multiple paths, source reads, later edits and test reports in mixed catalogs retain full reasoning.
 
-Step mode also watches for 12 consecutive matching prose sentences with a cycle of one to four sentences. Each must have at least five words. Numbers, code punctuation and truncated lines reset the detector. A cycle ends reasoning at the next replaceable token even on an otherwise unrestricted step. The existing 40-sentence guard still applies. Explicit thinking and effort controls bypass both new features. The ordinary loop guard remains available. Inspect `usage.quench_reasoning.step` and `loop_closed` on steps requests without explicit effort controls.
+Step mode also watches for 12 consecutive matching prose sentences with a cycle of one to four sentences, or three complete repetitions of a five to eight sentence passage. Each must have at least five words. Numbers, code punctuation and truncated lines reset the detector. A cycle ends reasoning at the next replaceable token even on an otherwise unrestricted step. The existing 40-sentence guard still applies. Explicit thinking and effort controls bypass both new features. The ordinary loop guard remains available. Inspect `usage.quench_reasoning.step` and `loop_closed` on steps requests without explicit effort controls.
 
 When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
 
