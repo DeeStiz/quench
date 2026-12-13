@@ -915,22 +915,39 @@ kernel void vocab_argmax_rows_p2(device const float *in_vals,
   }
 }
 
-// ---- Fast multi-row Q6 vocabulary head (Step 8) -----------------------------
-// Wide 8-lane-per-token Q6 matvec for N = 1..8 rows:
-// - 32-bit coalesced code loads (3 uints = 16 6-bit weights), unpacked once
-//   into integer floats before the N-row loop (zero float divs/muls, 33% fewer
-//   FMAs than vocab_project_q6_*).
-// - Scale and bias applied once per 64-weight group via s*dot + b*sum.
-// - Loads bfloat4 activations from L1 inside the row loop (~30 live regs even
-//   at N = 8, eliminating the >120-reg spill in vocab_project_q6_n_8).
-// p[0] = vocab_limit, p[1] = starting row index in hidden (0 for multi-row).
-// Grid: ((vocab + 7) / 8, 1, 1), width 64.
+// Sum each activation group once across the vocabulary. Keep the same
+// order of FP32 additions as the single-row Q6 head.
+kernel void vocab_group_sums(device const bfloat *hidden, device float *out,
+                              constant uint *p [[buffer(15)]],
+                              uint r [[threadgroup_position_in_grid]],
+                              uint g [[thread_index_in_simdgroup]]) {
+  device const bfloat *hbase = hidden + p[0] * 2048u;
+  float sum = 0;
+  for (uint ch = 0; ch < 4u; ++ch) {
+    uint k = g * 64u + ch * 16u;
+    device const bfloat *xr = hbase + r * 2048u + k;
+    float4 x0 = float4(*(device const bfloat4 *)(xr));
+    float4 x1 = float4(*(device const bfloat4 *)(xr + 4));
+    float4 x2 = float4(*(device const bfloat4 *)(xr + 8));
+    float4 x3 = float4(*(device const bfloat4 *)(xr + 12));
+    sum += ((x0.x + x0.y) + (x0.z + x0.w)) +
+           ((x1.x + x1.y) + (x1.z + x1.w)) +
+           ((x2.x + x2.y) + (x2.z + x2.w)) +
+           ((x3.x + x3.y) + (x3.z + x3.w));
+  }
+  out[r * 32 + g] = sum;
+}
+
+// Eight lanes per token. Unpack 16 Q6 weights from three words and
+// reuse them across rows. The reduction order is independent of N.
+// p: vocabulary size, starting row in hidden. Grid: ceil(vocab/8), width 64.
 template <uint N>
 kernel void vocab_project_q6_fast(device const bfloat *hidden,
                                   device const uchar *weight,
                                   device const FileBF16 *scale,
                                   device const FileBF16 *bias,
                                   device bfloat *out,
+                                  device const float *sums,
                                   constant uint *p [[buffer(15)]],
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_simdgroup]],
@@ -952,12 +969,7 @@ kernel void vocab_project_q6_fast(device const bfloat *hidden,
   for (uint g = owner; g < 32u; g += 8u) {
     float s = float(sbase[g]), b = float(bbase[g]);
     device const FileWord *w32 = wbase + g * 12u;
-    float dot[N], sum[N];
-#pragma clang loop unroll(full)
-    for (uint r = 0; r < N; ++r) {
-      dot[r] = 0.f;
-      sum[r] = 0.f;
-    }
+    float dot[N] = {};
     for (uint ch = 0; ch < 4u; ++ch) {
       uint u0 = uint(w32[ch * 3u]), u1 = uint(w32[ch * 3u + 1u]),
            u2 = uint(w32[ch * 3u + 2u]);
@@ -979,10 +991,6 @@ kernel void vocab_project_q6_fast(device const bfloat *hidden,
         float4 x1 = float4(*(device const bfloat4 *)(xr + 4));
         float4 x2 = float4(*(device const bfloat4 *)(xr + 8));
         float4 x3 = float4(*(device const bfloat4 *)(xr + 12));
-        sum[r] += ((x0.x + x0.y) + (x0.z + x0.w)) +
-                  ((x1.x + x1.y) + (x1.z + x1.w)) +
-                  ((x2.x + x2.y) + (x2.z + x2.w)) +
-                  ((x3.x + x3.y) + (x3.z + x3.w));
         dot[r] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, fma(q0.w, x0.w, dot[r]))));
         dot[r] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[r]))));
         dot[r] = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot[r]))));
@@ -991,7 +999,7 @@ kernel void vocab_project_q6_fast(device const bfloat *hidden,
     }
 #pragma clang loop unroll(full)
     for (uint r = 0; r < N; ++r)
-      acc[r] += fma(s, dot[r], b * sum[r]);
+      acc[r] += fma(s, dot[r], b * sums[r * 32u + g]);
   }
 #pragma clang loop unroll(full)
   for (uint r = 0; r < N; ++r) {
@@ -1007,12 +1015,18 @@ kernel void vocab_project_q6_fast(device const bfloat *hidden,
   template [[host_name("vocab_project_q6_fast_r" #N)]] kernel void             \
   vocab_project_q6_fast<N>(device const bfloat *, device const uchar *,        \
                            device const FileBF16 *, device const FileBF16 *,   \
-                           device bfloat *, constant uint *, uint, uint, uint);
+                           device bfloat *, device const float *,              \
+                           constant uint *, uint, uint, uint);
 VOCAB_FAST(1)
 VOCAB_FAST(3)
 VOCAB_FAST(4)
+VOCAB_FAST(5)
+VOCAB_FAST(6)
+VOCAB_FAST(7)
+VOCAB_FAST(8)
 #undef VOCAB_FAST
 
+// The seven-row DFlash proposal head may use a different reduction order.
 // Multi-row Q6 vocabulary head using NAX 16x32x16 matmul2d (for N = 5..8).
 // Feeds exact integer Q6 codes (0..63 are bit-exact in BF16!) into NAX per
 // 64-element affine group, then applies s * acc_g + b * xsum in FP32 once per

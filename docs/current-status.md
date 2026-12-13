@@ -8,6 +8,10 @@ Four-range prefill changed IDs, cooperative decode did not improve throughput,
 and caching rendered segments saved only 1.47 ms on the largest repeated input.
 Those three trials left the defaults unchanged.
 
+[Qwen4 verification](qwen4-verification.md) now matches single-token output
+on the original and Swift fixtures through 256 generated IDs at DFlash2
+ceilings of four, six and eight. See the report for the copy-speed cost.
+
 See [M5 small-row measurements](m5-small-rows.md) for the December 12 Qwen4 projection trials and concurrent client check.
 
 [Local Qwen4 tuning](tuning.md) covers automatic GPU calibration, model profiles, overrides and the limits of the M5 Max results.

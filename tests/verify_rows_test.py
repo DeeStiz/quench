@@ -1,13 +1,15 @@
-"""The five- to eight-row verification kernels against the four-row kernels.
+"""Check Qwen4 batched verification against single rows and fallback kernels.
 
 Usage: python tests/verify_rows_test.py [--host build/stage_device.dylib] [--metallib build/stages.metallib]
 
-Batched verification of more than four rows uses affine_vector_n_5 to _8 and
+Reference verification of more than four rows uses affine_vector_n_5 to _8 and
 vocab_project_q6_n_5 to _8. Each row must get the bytes affine_vector_four and
 vocab_project_q6_four give it, so a row's verified ID does not depend on how
 many rows the block verifies. This test runs both on the same random inputs:
 the N-row kernel over all rows, the four-row kernel over the first four rows
-and over the last four.
+and over the last four. Separately check the fast Q4 and Q8 projections
+and the shared-sum Q6 target against every single row. Drafts may use a
+different arithmetic order.
 """
 import argparse
 from pathlib import Path
@@ -38,21 +40,35 @@ def compare(d, name, rows, whole, parts, n):
             raise AssertionError(f"{name}, rows {first}-{first + 3}: {bad} values differ")
 
 
-def affine(d, rows, bits):
-    k, n, group = 2048, 1024, 64
+def affine(d, rows, bits, k, group):
+    n = 1024
     x = bf16((rows, k))
     codes = d.upload(rng.integers(0, 2**32, size=(n, k * bits // 32), dtype=np.uint32))
     scales, biases = d.upload(bf16((n, k // group), 0.01)), d.upload(bf16((n, k // group), 0.01))
-    whole = d.alloc(rows * n * 2)
-    d.op(f"affine_vector_n_{rows}", [d.upload(x), codes, scales, biases, whole], [k, n, bits, group], (n, 1, 1))
-    parts = []
-    for first in (0, rows - 4):
-        out = d.alloc(4 * n * 2)
-        d.op("affine_vector_four", [d.upload(np.ascontiguousarray(x[first:first + 4])), codes, scales, biases, out],
-             [k, n, bits, group], (n, 1, 1))
-        parts.append((first, out))
+    buffers = [d.upload(x), codes, scales, biases]
+    fast, one = d.alloc(rows * n * 2), d.alloc(rows * n * 2)
+    dummy = d.alloc(4)
+    name = {3: "three", 4: "four"}.get(rows, f"n_{rows}")
+    if rows >= 5:
+        kernel, width = f"affine_vector_fast_q{bits}_r{rows}", 128
+    else:
+        kernel, width = f"affine_vector_{name}_q{bits}_r2", 64
+    d.op(kernel, [*buffers, fast], [k, n, bits, group], (n // 4, 1, 1), width)
+    d.op("affine_vector", [*buffers, one, dummy, dummy], [k, n, bits, group, 0], (n, rows, 1))
+    if rows >= 5:
+        whole = d.alloc(rows * n * 2)
+        d.op(f"affine_vector_n_{rows}", [*buffers, whole], [k, n, bits, group], (n, 1, 1))
+        parts = []
+        for first in (0, rows - 4):
+            out = d.alloc(4 * n * 2)
+            part = d.upload(np.ascontiguousarray(x[first:first + 4]))
+            d.op("affine_vector_four", [part, codes, scales, biases, out], [k, n, bits, group], (n, 1, 1))
+            parts.append((first, out))
     d.run()
-    compare(d, f"affine_vector_n_{rows} q{bits}", rows, whole, parts, n)
+    np.testing.assert_array_equal(d.read(fast, (rows, n), np.uint16), d.read(one, (rows, n), np.uint16),
+                                  err_msg=f"{kernel} K={k} group={group}")
+    if rows >= 5:
+        compare(d, f"affine_vector_n_{rows} q{bits}", rows, whole, parts, n)
 
 
 def vocabulary(d, rows):
@@ -73,22 +89,59 @@ def vocabulary(d, rows):
     compare(d, f"vocab_project_q6_n_{rows}", rows, whole, parts, size)
 
 
+def fast_vocabulary(d, rows):
+    size = 4100  # final partial SIMD group
+    hidden = bf16((rows + 1, 2048))
+    x = d.upload(hidden)
+    weight = d.upload(rng.integers(0, 256, size=(size, 1536), dtype=np.uint8))
+    scales, biases = d.upload(bf16((size, 32), 0.01)), d.upload(bf16((size, 32), 0.01))
+
+    def head(start, count):
+        out, sums = d.alloc(count * size * 2), d.alloc(count * 32 * 4)
+        d.op("vocab_group_sums", [x, sums], [start], (count, 1, 1))
+        d.op(f"vocab_project_q6_fast_r{count}", [x, weight, scales, biases, out, sums],
+             [size, start], ((size + 7) // 8, 1, 1), 64)
+        return out, sums
+
+    whole, sums = head(1, rows)
+    refs = [head(i + 1, 1)[0] for i in range(rows)]
+    d.run()
+    # Sum the four 16-element chunks in exactly the one-row projection's order.
+    x32 = (hidden[1:].astype(np.uint32) << 16).view(np.float32).reshape(rows, 32, 4, 4, 4)
+    partial = (x32[..., 0] + x32[..., 1]) + (x32[..., 2] + x32[..., 3])
+    expected = np.zeros((rows, 32), dtype=np.float32)
+    for chunk in range(4):
+        a = partial[:, :, chunk]
+        expected += ((a[..., 0] + a[..., 1]) + a[..., 2]) + a[..., 3]
+    np.testing.assert_array_equal(d.read(sums, (rows, 32), np.float32), expected)
+    got = d.read(whole, (rows, size), np.uint16)
+    assert np.count_nonzero(got[-1])
+    for i, ref in enumerate(refs):
+        np.testing.assert_array_equal(got[i], d.read(ref, (size,), np.uint16),
+                                      err_msg=f"fast Q6 row {i} of {rows}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--host", type=Path, default=ROOT / "build/stage_device.dylib")
     p.add_argument("--metallib", type=Path, default=ROOT / "build/stages.metallib")
     a = p.parse_args()
     cases = 0
-    for rows in range(5, 9):
+    for rows in range(2, 9):
         d = Device(a.host, a.metallib)
         try:
-            for bits in (4, 8):
-                affine(d, rows, bits)
-            vocabulary(d, rows)
-            cases += 3
+            for bits, k, group in ((4, 2048, 64), (4, 4096, 128), (8, 2048, 64), (8, 4096, 64)):
+                affine(d, rows, bits, k, group)
+                cases += 1 + (rows >= 5)
+            if rows >= 3:
+                fast_vocabulary(d, rows)
+                cases += 1
+            if rows >= 5:
+                vocabulary(d, rows)
+                cases += 1
         finally:
             d.close()
-    print(f"five- to eight-row verification kernels matched the four-row kernels: {cases} cases")
+    print(f"Qwen4 verification kernels matched single-row and fallback references: {cases} cases")
 
 
 if __name__ == "__main__":

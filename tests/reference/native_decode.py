@@ -156,7 +156,7 @@ class NativeModel:
     """A prepared C decode graph bound to the Python runner's buffers."""
 
     def __init__(self, device, weights, engine, vocab, ple, packed=None, head=None, batch=False,
-                 prefill=False, rows=8):
+                 prefill=False, rows=8, fast_decode=False):
         d = self.d = device
         self.lib = lib = d.api
         declare(lib)
@@ -184,7 +184,11 @@ class NativeModel:
                 self.check(lib.qd_model_max_rows(self.handle, rows), "max rows")
             # QUENCH_REFERENCE_PICKED=PARTS: the engine's attention over the
             # selected keys (qd_model_long_attention), for accuracy checks.
-            picked = int(os.environ.get("QUENCH_REFERENCE_PICKED", "0"))
+            picked = 32 if fast_decode else int(os.environ.get("QUENCH_REFERENCE_PICKED", "0"))
+            if fast_decode:
+                lib.qd_model_fast_decode.argtypes = [ct.c_void_p, ct.c_int]
+                lib.qd_model_fast_decode.restype = None
+                lib.qd_model_fast_decode(self.handle, 1)
             if picked:
                 lib.qd_model_long_attention.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_int]
                 lib.qd_model_long_attention(self.handle, picked, 1)
