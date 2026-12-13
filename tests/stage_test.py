@@ -805,6 +805,37 @@ class StageTest(unittest.TestCase):
             self.assertTrue(np.any(reference))
             np.testing.assert_array_equal(d.read(new, (capacity, n), "uint16"), reference)
 
+    def test_narrow_mpp_tiles_match_full_reduction(self):
+        d = self.d
+        rng = np.random.default_rng(217)
+
+        def matrix(rows, k):
+            values = rng.standard_normal((rows, k), dtype=np.float32)
+            return d.upload((values.view(np.uint32) >> 16).astype(np.uint16))
+
+        for k, n in ((2048, 32), (2048, 256), (8192, 256)):
+            x, w = matrix(2048, k), matrix(n, k)
+            cases = ([(96, 16, 16), (2048, 16, 16)] if n == 32 else
+                     [(320, 16, 16), (448, 16, 32), (2048, 32, 64)])
+            for rows, m, width in cases:
+                with self.subTest(k=k, n=n, rows=rows):
+                    size = rows * n
+                    before = d.alloc(size * 2)
+                    after = d.upload(np.full(size + 32, 0xdddd, dtype=np.uint16))
+                    start = d.count()
+                    if n == 32:
+                        d.op("projection", [x, w, before, x, w], [k, n, rows, 0],
+                             (1, rows // 32, 1), 128)
+                    else:
+                        d.op("projection_wide", [x, w, before], [k, n, rows],
+                             (n // 64, rows // 64, 1), 128)
+                    d.op(f"projection_{m}x{width}", [x, w, after], [k, n, rows],
+                         (n // width, rows // m, 1), 32 if m == 16 else 64)
+                    d.run_range(start, d.count())
+                    result = d.read(after, (size + 32,), np.uint16)
+                    np.testing.assert_array_equal(result[:size], d.read(before, (size,), np.uint16))
+                    np.testing.assert_array_equal(result[size:], 0xdddd)
+
     def test_staged_projection_matches_tile_kernel(self):
         d = self.d
         # Three 32-row tiles exercise a full 64-row tile and a half tile.

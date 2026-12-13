@@ -1064,6 +1064,21 @@ static void sum_parts(qd_model *m, uint32_t partials, uint32_t y,
   FLAT(m, "sum_partitions", B(partials, y), count, P(count, parts));
 }
 
+// The fast DeltaNet gates have 32 columns and the mixer and router have
+// 256. Increase tile size as the grid fills. All three keep the full K.
+static void narrow_projection(qd_model *m, uint32_t x, uint32_t w, uint32_t y,
+                              uint32_t k, uint32_t n, uint32_t padded) {
+  if (n == 32 || padded <= 384)
+    OP(m, "projection_16x16", B(x, w, y), P(k, n, padded), n / 16, padded / 16,
+       1, 32);
+  else if (padded <= 1280)
+    OP(m, "projection_16x32", B(x, w, y), P(k, n, padded), n / 32, padded / 16,
+       1, 32);
+  else
+    OP(m, "projection_32x64", B(x, w, y), P(k, n, padded), n / 64, padded / 32,
+       1, 64);
+}
+
 // Stage.linear for an ungrouped projection of more than eight rows outside
 // verification, padded to 32-row tiles.
 static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
@@ -1077,8 +1092,7 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
       uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
       FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
            P(words, a->group));
-      OP(m, "projection", B(x, unpacked, y, m->dummy, m->dummy),
-         P(k, n, padded, 0), 1, padded / 32, 1, 128);
+      narrow_projection(m, x, unpacked, y, k, n, padded);
       return y;
     }
     // MLX's split for the original 32-column gate projection.
@@ -1096,16 +1110,17 @@ static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   // For large dense Q8 projections (rows >= 256), dequantizing once via
-  // affine_q8_vec and running Apple MPP matmul2d (projection_128x64 /
-  // projection_wide) runs 15-26% faster than staged.metal and eliminates
-  // IN_MIX_DOWN K-partition sum_partitions.
+  // affine_q8_vec and running Apple MPP matmul2d avoids staging weights
+  // repeatedly and eliminates the IN_MIX_DOWN K-partition sum.
   if (m->fast_decode && a->bits == 8 && rows >= 256 && n % 64 == 0 &&
       padded % 64 == 0) {
     uint32_t words = n * k / 4;
     uint32_t unpacked = alloc(m, (uint64_t)n * k * 2);
     FLAT(m, "affine_q8_vec", B(a->w, a->s, a->b, unpacked), words,
          P(words, a->group));
-    if (padded % 128 == 0 && n >= 2048)
+    if (where == IN_MIX_DOWN && n == 256)
+      narrow_projection(m, x, unpacked, y, k, n, padded);
+    else if (padded % 128 == 0 && n >= 2048)
       OP(m, "projection_128x64", B(x, unpacked, y), P(k, n, padded), n / 64,
          padded / 128, 1, 128);
     else
@@ -1825,8 +1840,7 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   uint32_t padded = tile_rows(rows);
   uint32_t logits = alloc(m, (uint64_t)padded * 256 * 2);
   if (m->fast_decode && padded % 64 == 0)
-    OP(m, "projection_wide", B(x, e->gate, logits), P(HIDDEN, 256, padded),
-       256 / 64, padded / 64, 1, 128);
+    narrow_projection(m, x, e->gate, logits, HIDDEN, 256, padded);
   else
     OP(m, "projection", B(x, e->gate, logits, m->dummy, m->dummy),
        P(HIDDEN, 256, padded, 0), 256 / 32, padded / 32, 1, 128);

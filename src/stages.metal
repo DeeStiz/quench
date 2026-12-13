@@ -100,6 +100,40 @@ kernel void projection_128x64(device const B *x, device const B *w, device B *y,
   op.run(lhs, rhs, dst);
 }
 
+// A small output grid can leave most of the GPU idle. Use one SIMD group
+// per 16-row tile or two per 32-row tile without splitting the reduction.
+template <int Rows, int Columns, typename Scope>
+inline void narrow_product(device const B *x, device const B *w, device B *y,
+                           constant uint *p, uint3 g) {
+  using shape = dextents<int, 2>;
+  tensor<device B, shape, tensor_inline> a(const_cast<device B *>(x),
+                                           shape(p[0], p[2])),
+      b(const_cast<device B *>(w), shape(p[0], p[1]));
+  tensor<device B, shape, tensor_inline> c(y, shape(p[1], p[2]));
+  constexpr auto spec =
+      matmul2d_descriptor(Rows, Columns, int(dynamic_extent), false, true);
+  matmul2d<spec, Scope> op;
+  auto lhs = a.slice(0, g.y * Rows);
+  auto rhs = b.slice(0, g.x * Columns);
+  auto dst = c.slice(g.x * Columns, g.y * Rows);
+  op.run(lhs, rhs, dst);
+}
+
+kernel void projection_16x16(device const B *x, device const B *w, device B *y,
+                             PARAM, GROUP) {
+  narrow_product<16, 16, execution_simdgroup>(x, w, y, p, g);
+}
+
+kernel void projection_16x32(device const B *x, device const B *w, device B *y,
+                             PARAM, GROUP) {
+  narrow_product<16, 32, execution_simdgroup>(x, w, y, p, g);
+}
+
+kernel void projection_32x64(device const B *x, device const B *w, device B *y,
+                             PARAM, GROUP) {
+  narrow_product<32, 64, execution_simdgroups<2>>(x, w, y, p, g);
+}
+
 // Skinny injection and shared-expert gates have fewer than 32 output channels.
 kernel void skinny(device const B *x, device const B *w, device B *y, PARAM,
                    GROUP, LANE) {

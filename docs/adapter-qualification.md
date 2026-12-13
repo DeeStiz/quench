@@ -394,3 +394,30 @@ On the [cooled server workload](#narrow-nvfp4-attention-accumulators), each fres
 | After | 11.8864, 11.8935, 11.8500, 11.8452 | 11.8682 | 0.1446 |
 
 Neither build had a swapout during the series. Both builds met the 12-second goal on all four cold calls. Each won two pairs. The median difference of 26 ms is too small for a client speed claim. All 16 calls returned the expected 28-token Cedar lookup, with 0 cached IDs cold and 65,536 on retry. Thermal state stayed nominal at request boundaries. The first control incurred 7,956 page-ins. Peak process footprints through the cold request were 2.773 GiB before and 2.769 GiB after. Clean mapped weights are excluded from this charge. Neither footprint measures wired GPU memory.
+
+### Narrow MPP projections
+
+On December 13, 2026 we tested full-reduction Metal Performance Primitives (MPP) tiles on the M5 Max. The fast Qwen4 graph changes only three projections. The DeltaNet gates use 16×16 tiles in place of 32×32. The 256-column Q8 mixer and BF16 router previously used 64×64. They now use 16×16 through 384 padded rows, 16×32 through 1,280 and 32×64 above that. The smallest two tiles use one SIMD group and the largest uses two. The existing requirements on precision, minimum rows and padding still apply. Keeping the reduction intact allows a bitwise comparison.
+
+[Stage tests](../tests/stage_test.py) checked the original and new kernels and the unused output tail under Metal API and shader validation. Both MSL 4.0 and 4.1 passed. In a separate differential run we replayed the fast graph with its prior dispatches and compared both banks at positions 5 and 6, with and without logits. Residual rows, persistent state and selected IDs agreed in 36 cases across 64, 96, 256, 384, 448, 1,024, 1,280, 1,408 and 2,048 rows.
+
+A synthetic sweep of the shipping kernels used 95 shapes, 27 shuffled pairs per shape, explicit barriers and 6–20 repeated dispatches per GPU timestamp interval. All BF16 results matched, thermals stayed nominal and the candidate won 2,403 of 2,565 GPU intervals. The 32-column gates won all 918 pairs. Six 256-column shapes between 1,472 and 1,728 rows had 0.2–1.2% slower medians.
+
+| Projection | Input → output width | 256 rows (µs) | 1,024 rows (µs) | 2,048 rows (µs) |
+| --- | --- | ---: | ---: | ---: |
+| DeltaNet gate | 2,048 → 32 | 22.67 → 13.02 | 22.83 → 14.60 | 28.09 → 17.48 |
+| Mixer | 8,192 → 256 | 101.72 → 64.40 | 112.83 → 99.47 | 165.89 → 155.35 |
+| Router | 2,048 → 256 | 23.80 → 14.18 | 27.09 → 22.91 | 42.98 → 38.63 |
+
+Entries are median GPU time per dispatch, before → after. For the full generator, 99 fresh pairs compared with `1e64232` using prefixes of the 65,536-ID fixture, 2,048-row chunks, greedy decoding and no autotuning. All 5,376 output IDs per build and all draft statistics matched. The set included a 17-pair pilot, 60 alternating oQ4 pairs at 48 outputs with NVFP4 KV and DFlash2 capped at eight rows, 12 Swift pairs at 64 outputs and four draft rows, and ten plain oQ4 BF16 pairs at 64 outputs. The largest scratch allocation was 826 MiB. Peak process footprint reached 1.55 GiB. There were no swapouts in any series.
+
+On 64–1,024 IDs, the new build reached the first ID sooner in 29 of 32 alternating oQ4 pairs at nominal thermals. Median first-ID time over four pairs fell from 55.55 to 54.50 ms at 64 IDs, from 99.99 to 95.28 ms at 256 and from 204.90 to 204.51 ms at 1,024. It won 16 of 28 pairs on 1,280–11,355 IDs. All four 8,192-ID pairs favored the original. The longer series crossed thermal states. These results support a short-prompt gain only.
+
+The [cooled 65,536-ID server test](#narrow-nvfp4-attention-accumulators) used `dc5abbe` as the control after merging the media request checks. Both sides used the original oQ4 checkpoint, NVFP4 KV, DFlash2 capped at four rows, copies, 2,048-row chunks and no autotuning. Cold latency is the interval from the HTTP request to the first correct tool fragment. Each process started after at least 45 s of cooling. Startup took 0.48–0.71 s separately.
+
+| Build | Cold first fragment (s) | Median (s) | Exact retry median (s) |
+| --- | --- | ---: | ---: |
+| Before | 12.1263, 11.9211, 11.8623, 11.9377 | 11.9294 | 0.1444 |
+| After | 11.9182, 11.8416, 11.9131, 11.8745 | 11.8938 | 0.1449 |
+
+The candidate won three pairs and met 12 s on all four calls. The control met 12 s three times. A 36 ms median difference on this workload is too small for a general speed claim. All 16 calls returned the expected 28-token Cedar lookup with 0 cached IDs cold and 65,536 on retry. Peak process footprint was 2.769 GiB on each side. All thermal samples were nominal and the swapout counter held steady.
