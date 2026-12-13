@@ -348,6 +348,47 @@ Four alternating fresh-process pairs per prompt (depth 2, batched verification, 
 
 Process wall time runs from spawn to exit; Python's includes the interpreter, imports and decoding the text. Setup covers binding and prewarming, which was 0.37–0.41 s on both. The binary saves about 0.15 s per process and 30 MB of footprint, and leaves first-ID latency and decode speed unchanged, as expected for the same C loops. One C run, the first measured of the series, decoded at 169.0 tok/s; the other seven C runs measured 181.3–190.6. The first run of a newly built binary prewarmed in 1.7 s, against 0.39 s later, while its pipelines compiled.
 
+### Empty-prefix resets
+
+A Qwen4 request starting at position zero clears the same rolling state
+used for a snapshot. This covers bank zero of the DeltaNet convolutions
+and recurrences, the PLE window and any DFlash2 ring. Writes to the other
+bank precede reads. Trunk and MTP attention append positions before
+they enter the visible prefix. Invalidating the prefix lets the engine
+skip a full-capacity clear. `--no-reuse` discards conversation history
+logically. It does not erase every allocated byte. The lower-level
+`qd_model_reset_state` still explicitly zeros all model-owned buffers.
+
+On December 13 the 48 GiB M5 Max ran four alternating fresh-process pairs
+against `48f8ef9` with identical shaders and the [original oQ4 checkpoint](qwen4-verification.md#throughput).
+Each process ran a 3,620-ID copy request followed by nine unrelated
+requests with reuse off. Prompts had 38–3,098 IDs with 1–16 requested
+outputs. Timings below exclude process startup and the first request.
+The last column gives the median of the differences in wall time for
+each matched prompt and round, including reset, prefill, generation and
+the local stream test's I/O.
+
+| Draft and KV | Capacity / chunk | Reset median, ms | Median wall saving, ms |
+| --- | --- | ---: | ---: |
+| DFlash2, NVFP4 | 131,072 / 2,048 | 7.683 → 0.208 | 7.316 |
+| MTP depth 2, BF16 | 8,192 / 256 | 1.745 → 0.191 | 1.450 |
+
+All 72 pairs matched IDs and draft counts. Reset improved in all pairs,
+wall time in 29/36 and 25/36 respectively. Peak graph scratch stayed at
+955,203,584 and 400,932,864 bytes respectively. DFlash2 ran at thermal
+state 0. MTP went from 0 to 1 during the first process, then stayed at 1.
+No host swapouts occurred. The generator's `first_id_s` excludes reset.
+
+Run `make engine-abi-test` on CPU to check C and Python layout before
+profiling. A missing `short_chunk` field previously made the profiler
+reserve the last ID, even on an exact multiple of the chunk length.
+In an [exclusive GPU window](../AGENTS.md), `make reuse-test` includes
+the empty-prefix regression. To check DFlash2 separately, run
+`python3.15 tests/qwen4_reset_test.py MODEL build/stream_cli build/stages.metallib DFLASH`.
+The test interrupts a seeded request across the sparse attention and ring
+boundaries, then checks fresh-engine IDs and draft counts on unrelated
+greedy and sampled requests with and without reuse.
+
 ### Several requests per engine
 
 `tests/native_engine_reset_test.py` opens one engine per configuration and serves the coding, reasoning and 32-ID test prompts, an over-capacity request (refused, leaving the engine usable), and the coding prompt again. It then runs `build/quench-generate` in a fresh process for each request. On December 8, 2026, all 12 requests over three configurations (depth 2 with batched verification and the 32,768-ID draft vocabulary, plain decoding, depth 3 single-row) gave the same IDs and MTP stats as their fresh processes. Resets took 0.6–16.4 ms; the largest was for the first reset with batched verification, which also zeroes the 258 MB of verification snapshots. With the engine warm, the repeated coding request reached its first ID in 0.153 s at depth 2 and 0.201 s without MTP, against 0.179 s and 0.233 s for the engine's first request. Prompts with new chunk shapes still encode their graph variants on first use.

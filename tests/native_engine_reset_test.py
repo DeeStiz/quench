@@ -4,7 +4,7 @@ Usage: python tests/native_engine_reset_test.py MODEL IDS_FILE [IDS_FILE...] [--
 
 For each configuration (plain, MTP, and chunks above 8 rows), one engine (src/engine.c, through the
 library) serves every prompt in order and then the first again, and in
-between refuses a request past position 65,536 without losing its state. Each
+between refuses a request past the configured capacity without losing its state. Each
 request must give the IDs and MTP stats that build/quench-generate gives in
 a fresh process with the same flags. --variant-limit keeps at most N saved
 graph variants in the engine (the fresh processes keep 256), so a low limit
@@ -35,7 +35,7 @@ u32 = ct.c_uint32
 
 
 class Options(ct.Structure):
-    _fields_ = [("capacity", u32), ("depth", u32), ("vocab_limit", u32), ("chunk", u32),
+    _fields_ = [("capacity", u32), ("depth", u32), ("vocab_limit", u32), ("chunk", u32), ("short_chunk", u32),
                 ("batch_verify", ct.c_int), ("reserve_last", ct.c_int), ("prewarm", ct.c_int),
                 ("overlap", ct.c_int), ("variant_limit", u32), ("scratch_limit", ct.c_uint64),
                 ("copy_gram", u32), ("copy_limit", u32),
@@ -69,7 +69,7 @@ def options(flags, capacity, variant_limit=0):
 
 
 def fresh(a, flags, ids):
-    done = subprocess.run([str(a.build / "quench-generate"), str(a.model), *flags.split(),
+    done = subprocess.run([str(a.build / "quench-generate"), str(a.model), "--no-autotune", *flags.split(),
                            "--ids", *map(str, ids)], capture_output=True, text=True)
     if done.returncode:
         raise AssertionError(done.stderr)
@@ -100,8 +100,9 @@ def main():
         tokens = int(words[words.index("--tokens") + 1])
         capacity = max(len(ids) for ids in prompts) + tokens - 1
         error = ct.create_string_buffer(512)
+        config = options(flags, capacity, a.variant_limit)
         engine = lib.qd_engine_open(str(a.model).encode(), str(a.build / "stages.metallib").encode(),
-                                    ct.byref(options(flags, capacity, a.variant_limit)), error,
+                                    ct.byref(config), error,
                                     len(error))
         if not engine:
             raise AssertionError(error.value.decode())
@@ -111,18 +112,25 @@ def main():
             for n, which in enumerate(sequence):
                 result = Result()
                 if which == "too long":
-                    ids = prompts[0] * (65536 // len(prompts[0]) + 1)
+                    ids = [prompts[0][0]] * (capacity - tokens + 2)
                     status = lib.qd_engine_generate(engine, (u32 * len(ids))(*ids), len(ids), tokens,
                                                     (u32 * tokens)(), ct.byref(result))
                     if status == 0 or b"below position" not in lib.qd_engine_error(engine):
-                        raise AssertionError("a request past position 65,536 was not refused")
+                        raise AssertionError("a request one position past capacity was not refused")
                     continue
                 ids = prompts[which]
                 out = (u32 * tokens)()
                 if lib.qd_engine_generate(engine, (u32 * len(ids))(*ids), len(ids), tokens, out,
                                           ct.byref(result)):
                     raise AssertionError(lib.qd_engine_error(engine).decode())
-                stats = tuple(result.mtp) if options(flags, 0).depth else None
+                # Check the schedule too. A missing field in Options once
+                # shifted reserve_last and silently changed prefill.
+                tail = config.reserve_last
+                chunks = (len(ids) - tail + config.chunk - 1) // config.chunk + tail
+                assert result.chunks == chunks, (flags, result.chunks, chunks)
+                if a.variant_limit:
+                    assert result.variants <= a.variant_limit, (flags, result.variants)
+                stats = tuple(result.mtp) if config.depth else None
                 served.append((n, which, ids, list(out), stats, result.reset_s, result.first_id_s,
                                (tokens - 1) / result.decode_wall_s, result.evictions))
         finally:

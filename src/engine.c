@@ -27,6 +27,7 @@ static uint32_t copy_limit(const qd_engine_options *o) {
 
 int stage_open(const char *path);
 void stage_close(void);
+void *stage_data(uint32_t handle);
 
 enum { VOCAB_IDS = 248320, LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
        SNAPSHOTS = 4, MAX_PARKED = 16, PARK_SLOTS = MAX_PARKED + 1,
@@ -588,6 +589,25 @@ static double qwen4_warm(qd_adapter *a) {
   return e && e->decoder ? stage_warm_residency() : -1;
 }
 
+// At position zero the only live inputs are the same rolling state
+// restored from a snapshot. Start in bank zero. Attention appends new
+// positions before reading them, including the MTP prefix and index.
+// Keep qd_model_reset_state available for a full clear of owned buffers.
+static int reset_request(qd_engine *e) {
+  void *buffers[STATE_PARTS];
+  for (uint32_t i = 0; i < e->state_count; ++i) {
+    void *data = stage_data(e->state_handles[0][i]);
+    if (!data)
+      return fail(e->error, sizeof e->error, "cannot reset the rolling state");
+    buffers[i] = data;
+  }
+  void *const *ptrs = buffers;
+  dispatch_apply(e->state_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    memset(ptrs[i], 0, e->state_sizes[i]);
+  });
+  return 0;
+}
+
 static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
                           uint32_t tokens, uint32_t *out,
                           qd_engine_result *r) {
@@ -617,14 +637,12 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
     chunks[n++] = 1;
   r->chunks = n;
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
-  // Later requests start from zeroed state, as the first did, and an empty
-  // draft-head cache.
   e->failed = 1; // until the request completes
   forget(e); // streamed requests cannot reuse this one's state
   if (e->used) {
     double reset = now();
-    if (qd_model_reset_state(e->model))
-      return model_error(e, "reset");
+    if (reset_request(e))
+      return -1;
     if (o->depth &&
         qd_decoder_mtp(e->decoder, o->depth, limit, 0, o->batch_verify))
       return decoder_error(e, "MTP");
@@ -680,8 +698,6 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
 static uint32_t qwen4_capacity(const qd_adapter *a) {
   return ((const qd_engine *)a)->options.capacity;
 }
-
-void *stage_data(uint32_t handle);
 
 // Copy the rolling state of bank out (save) or in, in parallel across layers.
 static int state_copy(qd_engine *e, uint32_t bank, uint8_t *data, int save) {
@@ -1224,8 +1240,6 @@ select:
   e->failed = 1; // until the request completes
   double reset = now();
   if (!q->reuse || !e->used) {
-    if (e->used && qd_model_reset_state(e->model))
-      return model_error(e, "reset");
     forget(e);
   } else {
     // State past the start will be rewritten.
@@ -1238,9 +1252,8 @@ select:
   }
   e->live_ok = 0;
   if (source == QD_REUSE_NONE) {
-    // Nothing reusable: zero everything, as a fresh engine starts.
-    if (q->reuse && e->used && qd_model_reset_state(e->model))
-      return model_error(e, "reset");
+    if (e->used && reset_request(e))
+      return -1;
     if (qd_decoder_start(d, 0, 0, (uint32_t)e->ple.eos, (uint32_t)e->ple.eos) ||
         (o->depth && qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify)))
       return decoder_error(e, "start");
