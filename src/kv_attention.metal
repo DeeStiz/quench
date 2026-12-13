@@ -19,6 +19,7 @@
 
 #include "nvfp4.h"
 
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 
@@ -56,8 +57,7 @@ inline void kv_score_step(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<B, B, float>();
   auto right = op.get_right_input_cooperative_tensor<B, B, float>();
-  auto acc = op.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
+  auto acc = mpp_accumulator(op, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 8u; ++i) {
     left[i] = a[i];
@@ -82,8 +82,7 @@ inline void kv_value_step(thread F8 &c0, thread F8 &c1, F8 w, B8 v0, B8 v1) {
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<float, B, float>();
   auto right = op.get_right_input_cooperative_tensor<float, B, float>();
-  auto acc = op.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
+  auto acc = mpp_accumulator(op, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 8u; ++i) {
     left[i] = w[i];

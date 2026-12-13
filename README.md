@@ -28,6 +28,13 @@ build/quench inspect "$MODEL"
 make portable-test
 ```
 
+The default shader library uses Metal Shading Language 4.0 for macOS 26.2
+and newer. With a Metal 4.1 compiler, `make build/metal41/stages.metallib`
+builds a separate library for macOS 27 and newer. Pass
+`--metallib build/metal41/stages.metallib` to the generator or server to
+compare it. Run `make metal41-test` in an exclusive GPU window for the same
+kernel checks as `make stage-test`. Both builds use the same math flags.
+
 Use a local checkpoint directory. The server and generator also resolve names in `~/.quench/models` (overridable with `QUENCH_MODELS`). On the configured Mac this directory links to `~/models`.
 
 If the login service is running, check it with `curl -fsS http://127.0.0.1:8090/v1/models`. For standalone use choose **one** command below on a free GPU. On the shared Mac follow the [working guide](AGENTS.md) for approval and isolation first.

@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 #include "bf16_gate.h"
@@ -27,7 +28,7 @@ kernel void affine_short_nax(device const bfloat *x, device const FileWord *code
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto acc = mma.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  auto acc = mpp_accumulator(mma, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i) acc[i] = 0;
   for (uint block = sg * 128; block < k; block += 1024) {
@@ -192,10 +193,8 @@ kernel void affine_short_nax_fast(device const bfloat *x,
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto acc = mma.get_destination_cooperative_tensor<decltype(left),
-                                                    decltype(right), float>();
-  auto grp = mma.get_destination_cooperative_tensor<decltype(left),
-                                                    decltype(right), float>();
+  auto acc = mpp_accumulator(mma, left, right);
+  auto grp = mpp_accumulator(mma, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i)
     acc[i] = 0.f;

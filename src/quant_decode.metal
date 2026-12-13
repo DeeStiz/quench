@@ -15,6 +15,7 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 
@@ -305,8 +306,7 @@ kernel void quant_affine_q4_nax(device const B *x,
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
-  auto grp = mma.get_destination_cooperative_tensor<decltype(left),
-                                                    decltype(right), float>();
+  auto grp = mpp_accumulator(mma, left, right);
 
   float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
   float acc8 = 0.f, acc9 = 0.f, acc10 = 0.f, acc11 = 0.f;
@@ -1155,8 +1155,7 @@ kernel void quant_bf16_linear_nax(device const B *x, device const B *w,
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
-  auto acc = mma.get_destination_cooperative_tensor<decltype(left),
-                                                    decltype(right), float>();
+  auto acc = mpp_accumulator(mma, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 16u; ++i)
     acc[i] = 0.f;
@@ -1257,10 +1256,8 @@ kernel void quant_bf16_glu_nax(device const B *x, device const B *wg,
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
-  auto ga = mma.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
-  auto ua = mma.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
+  auto ga = mpp_accumulator(mma, left, right);
+  auto ua = mpp_accumulator(mma, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 16u; ++i) {
     ga[i] = 0.f;
