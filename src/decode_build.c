@@ -534,14 +534,12 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
   // ForwardDevice.aligned_weight copies of the shared down projection, bound
   // as "<name>@aligned" when the file-backed tensor is byte aligned.
   static const char *const suffixes[] = {"weight", "scales", "biases"};
-  int failed = m->error[0] != 0;
   for (uint32_t j = 0; j < 3; ++j) {
-    const binding *copy = find(m, "%s.mlp.shared_expert.down_proj.%s@aligned",
-                               base, suffixes[j]);
-    e->shared_down_aligned[j] = copy ? copy->handle : e->down[3 + j];
+    snprintf(name, sizeof name, "%s.mlp.shared_expert.down_proj.%s@aligned",
+             base, suffixes[j]);
+    const binding *copy = slot(m, name);
+    e->shared_down_aligned[j] = copy->name ? copy->handle : e->down[3 + j];
   }
-  if (!failed)
-    m->error[0] = 0;
   snprintf(name, sizeof name, "%s.mlp.shared_expert_gate", base);
   resolve_affine(m, &e->shared_gate, name, "", 1, HIDDEN, 1, 0, 0);
 }
@@ -612,10 +610,10 @@ int qd_prepare(qd_model *m) {
   m->scores = role(m, (uint64_t)VOCAB * 2, "vocab.scores");
   m->winners = role(m, (VOCAB + 255) / 256 * 4, "vocab.winners");
   m->token = role(m, 4, "vocab.token");
-  // The draft head is resolved when its weights are bound.
-  uint32_t probe;
-  m->has_head = !qd_binding(m, "mtp.fc_hidden.weight", &probe);
-  m->error[0] = 0;
+  if (m->error[0])
+    return -1;
+  // Optional lookups must never clear a required binding error.
+  m->has_head = slot(m, "mtp.fc_hidden.weight")->name != NULL;
   if (m->has_head) {
     resolve_layer(m, &m->draft, QD_ATTENTION, "mtp.layers.0", "state.mtp");
     resolve_hyper(m, &m->head_mixer, "mtp.hyper_connection_mixer", 0);
@@ -642,9 +640,12 @@ int qd_prepare(qd_model *m) {
         char name[48];
         snprintf(name, sizeof name, "mtp.draft.%s.%u", kinds[kind], i);
         uint32_t handle;
-        if (qd_binding(m, name, &handle)) {
+        if (slot(m, name)->name) {
+          handle = need(m, size, "%s", name);
+          if (m->error[0])
+            return -1;
+        } else {
           int created = stage_buffer(size);
-          m->error[0] = 0;
           if (created < 0 || qd_bind(m, name, (uint32_t)created, size) ||
               (m->own_state && remember(m, (uint32_t)created, size))) {
             fail(m, "cannot create %s", name);
@@ -657,9 +658,10 @@ int qd_prepare(qd_model *m) {
         slot[i] = handle;
       }
   }
+  if (m->error[0])
+    return -1;
   m->has_batch = (m->has_head || m->has_dflash) &&
-                 (m->own_batch || !qd_binding(m, "ple.verify_normed", &probe));
-  m->error[0] = 0;
+                 (m->own_batch || slot(m, "ple.verify_normed")->name);
   if (m->has_batch) {
     for (uint32_t i = 0; i < m->layers; ++i)
       if (m->kinds[i] == QD_LINEAR) {

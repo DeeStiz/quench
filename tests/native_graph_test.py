@@ -73,7 +73,17 @@ def main():
                              ct.POINTER(ct.c_uint32)]
     kinds = (ct.c_uint8 * 2)(0, 1)
     assert not lib.qd_model_new(0, 2, kinds, 1) and not lib.qd_model_new(16, 2, kinds, 2)
+    lib.qd_prepare.argtypes = [ct.c_void_p]
+    lib.qd_error.argtypes = [ct.c_void_p]
+    lib.qd_error.restype = ct.c_char_p
+    lib.qd_bind.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_uint32, ct.c_uint64]
     model = lib.qd_model_new(16, 2, kinds, 1)
+    # The missing optional head and verification buffers used to erase
+    # both errors and mark an empty graph as prepared.
+    norm = b"language_model.model.layers.0.attn_hyper_connection.hc_norm.weight"
+    assert lib.qd_prepare(model) and lib.qd_error(model) == b"missing binding " + norm
+    assert not lib.qd_bind(model, norm, 1, 2)
+    assert lib.qd_prepare(model) and lib.qd_error(model) == norm + b" holds 2 bytes, needs 16384"
     count = ct.c_uint32(7)
     assert lib.qd_build(model, 0, 0, None, 0, ct.byref(count)) and count.value == 0
     lib.qd_model_free(model)

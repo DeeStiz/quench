@@ -17,6 +17,8 @@ The builder covers one row and fused experts while the position plus one is at m
 
 Weights are bound by checkpoint tensor name (a column slice as `<name>[512:640]`) and state by role, such as `state.layers.0.conv.1`. Weights come from the C checkpoint binder (below). The Python runner still binds its own state buffers, so it can continue a session the C loop started; a model told to own its state creates them instead (below).
 
+`qd_prepare` must succeed before graph construction. Missing optional views, an MTP head or verification state must not suppress errors from required bindings. [The graph test](../tests/native_graph_test.py) checks an empty table and an undersized norm buffer. [The Python binding](../tests/reference/native_decode.py) shares the largest padded I/O buffers across chunk sizes for both attention plans. A large MTP fold consumes the trunk residual and needs an ID and position for every padded row. [The entry test](../tests/native_entry_test.py) compares both plans with and without MTP at 2,048-row chunks when given a long fixture.
+
 ## Decode loop
 
 `src/decode_loop.c` runs greedy one-row decode steps over a prepared model. Each step:

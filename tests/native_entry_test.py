@@ -4,8 +4,8 @@ Usage: python tests/native_entry_test.py MODEL IDS_FILE [LONG_IDS_FILE] [--expec
 
 Run the C binary and Python-driven runner as fresh processes for each of
 two plans. Compare IDs and MTP stats within each plan. --expected pins the
-first configuration's reference IDs. A long prompt adds a depth-3 batched
-case and a plain one. Requests past the native position limit must fail.
+first configuration's reference IDs. A long prompt adds plain and batched
+cases with 8- and 2,048-row chunks. Requests past the native position limit must fail.
 """
 import argparse
 import json
@@ -21,11 +21,17 @@ CONFIGS = (
     ("--omlx-prefill-schedule --chunk 8 --tokens 64 --mtp 2 --experimental-batch-verify "
      "--experimental-draft-vocab 32768"),
     "--chunk 8 --tokens 32 --mtp 0",
+    "--chunk 65 --tokens 16 --mtp 2 --experimental-batch-verify",
     "--chunk 4 --tokens 32 --mtp 3",
     "--omlx-prefill-schedule --chunk 5 --tokens 24 --mtp 1 --experimental-batch-verify",
     "--chunk 3 --tokens 24 --mtp 2 --experimental-batch-verify --no-prewarm --no-overlap",
 )
-LONG = ("--chunk 8 --tokens 8 --mtp 3 --experimental-batch-verify", "--chunk 8 --tokens 8 --mtp 0")
+LONG = (
+    "--chunk 8 --tokens 8 --mtp 3 --experimental-batch-verify",
+    "--chunk 8 --tokens 8 --mtp 0",
+    "--chunk 2048 --tokens 8 --mtp 0",
+    "--chunk 2048 --tokens 8 --mtp 2 --experimental-batch-verify",
+)
 
 
 def run(command):

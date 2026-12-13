@@ -145,10 +145,10 @@ def share_storage(d, engine, vocab, rows):
     padded = (rows + 31) // 32 * 32
     if padded <= 32:
         return
-    storage, original = engine._storage(padded), engine._storage
-    engine._storage = lambda tiles: storage if tiles <= padded else original(tiles)
+    storage = engine._storage(padded)
     buffers = d.persistent_alloc(padded * 4), d.persistent_alloc(padded * 4 * 2048 * 2)
     for tiles in range(32, padded + 1, 32):
+        engine.boundaries[tiles] = storage
         vocab.embedding_buffers[tiles, 4] = buffers
 
 
@@ -172,9 +172,13 @@ class NativeModel:
                 # (for 8-row chunks) aligned shared down projections.
                 if prefill:
                     d.native_align(".mlp.shared_expert.down_proj.")
-                for bound, _ in d.native_weights.values():
+                # A device can host both a plain and an MTP test session.
+                for component, (bound, _) in d.native_weights.items():
+                    if component == 1 and head is None:
+                        continue
                     self.check(lib.qd_model_bind_weights(self.handle, bound), "bind weights")
-                self.bound.update(d.native_names())
+                self.bound.update((name, handle) for name, handle in d.native_names()
+                                  if head is not None or not name.startswith("mtp."))
             else:
                 self._bind_python_weights(weights, engine, head, prefill)
             for name, handle in ple.params.items():
@@ -192,7 +196,7 @@ class NativeModel:
             if picked:
                 lib.qd_model_long_attention.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_int]
                 lib.qd_model_long_attention(self.handle, picked, 1)
-                share_storage(d, engine, vocab, rows)
+            share_storage(d, engine, vocab, rows)
             boundary, output, gate, _, mixed, positions = engine._storage(32)
             key = 32, 4
             if key not in vocab.embedding_buffers:
@@ -205,11 +209,19 @@ class NativeModel:
                      "vocab.scores": vocab.scores, "vocab.winners": vocab.winners, "vocab.token": vocab.token,
                      "ple.packed": self.packed, **persistent_state(engine, ple)}
             if head is not None:
-                # The draft head's inputs are uploaded per call in Python.
-                self.head_ids, self.head_embedded = vocab.embedding_buffers.setdefault(
-                    (32, 1), (d.persistent_alloc(32 * 4), d.persistent_alloc(32 * 2048 * 2)))
+                # Large chunks prime the head in one fold from the trunk
+                # residual, with a padded ID and position buffer.
+                prime = (rows + 31) // 32 * 32 if rows > 8 else 8
+                key = 32, 1
+                if key not in vocab.embedding_buffers:
+                    vocab.embedding_buffers[key] = (d.persistent_alloc(max(32, prime) * 4),
+                                                    d.persistent_alloc(32 * 2048 * 2))
+                self.head_ids, self.head_embedded = vocab.embedding_buffers[key]
+                if d.sizes[self.head_ids] < prime * 4:
+                    self.head_ids = d.persistent_alloc(prime * 4)
+                    vocab.embedding_buffers[key] = self.head_ids, self.head_embedded
                 self.head_hidden = d.persistent_alloc(8 * 8192 * 2)
-                self.head_positions = d.persistent_alloc(8 * 4)
+                self.head_positions = d.persistent_alloc(prime * 4)
                 if not vocab.row_tokens:
                     vocab.row_tokens.append(d.persistent_alloc(4))
                 roles.update({"mtp.ids": self.head_ids, "mtp.embedded": self.head_embedded,
@@ -228,7 +240,8 @@ class NativeModel:
         """QUENCH_PYTHON_BIND=1: bind the Python runner's weight buffers."""
         d = self.d
         for name, handle in d.resident.items():
-            self.bind(name, handle)
+            if head is not None or not name.startswith("mtp."):
+                self.bind(name, handle)
         for prefix in [*engine.attention, *(["mtp.layers.0"] if head else [])]:
             base = prefix + ".self_attn.indexer.index_qk_proj."
             for suffix in ("weight", "scales", "biases"):
