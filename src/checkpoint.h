@@ -6,6 +6,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct json_t;
+
+// Validate dtype, the product of the declared dimensions and both offsets
+// against the payload before adding the header or binding a Metal buffer.
+int qd_draft_range(const char *name, const struct json_t *tensor, uint64_t payload,
+                   uint64_t *begin, uint64_t *end, char *error, size_t size);
+
+typedef struct {
+  const char *name;
+  uint32_t rows, columns, depth;
+} qd_draft_layout;
+
+int qd_matches_draft_layout(const qd_draft_layout *layouts, const char *name,
+                            const struct json_t *tensor);
+
 enum { QD_BACKBONE, QD_MTP, QD_PLE, QD_VISION, QD_COMPONENTS };
 
 typedef struct {
