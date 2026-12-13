@@ -1403,7 +1403,9 @@ kernel void attention_selected_fast_q4(device const B *query,
   auto v = weighted.get_right_input_cooperative_tensor<half, half, float>();
   auto score = mpp_accumulator(dots, q, k);
   using Acc = decltype(mpp_accumulator(weighted, w, v));
-  Acc c0, c1, c2, c3;
+  // Only eight of the sixteen MPP rows contain query heads. Keep the
+  // four live lanes in each half of the accumulator between KV tiles.
+  vec<float, 8> acc[4] = {};
   uint head = fragment_row(lane), col = fragment_column(lane), row = g.x,
        kv = g.y;
   uint end = p[0] + row + 1u, complete = end >> 2, kept = min(complete, 512u),
@@ -1425,22 +1427,18 @@ kernel void attention_selected_fast_q4(device const B *query,
 
   threadgroup float exchange[2][2][32][8];
   float largest = -INFINITY, denom = 0.f;
-#pragma clang loop unroll(full)
-  for (uint i = 0; i < 16u; ++i) {
-    c0[i] = 0.f;
-    c1[i] = 0.f;
-    c2[i] = 0.f;
-    c3[i] = 0.f;
-  }
 
   uint step = 0u;
   for (uint first = 0u; first < visible; first += 32u, ++step) {
-    uint token[4];
+    bool full_tile = first + 32u <= visible;
+    // 131,200 cache rows at 160 bytes each fit in a 32-bit offset.
+    uint offset[4];
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 4u; ++i) {
       uint ordinal = first + i * 8u + head, b = ordinal >> 2;
-      token[i] = b < kept ? 4u * selected[row * 512u + b] + (ordinal & 3u)
-                          : min(end - 1u, 4u * complete + (ordinal & 3u));
+      uint token = b < kept ? 4u * selected[row * 512u + b] + (ordinal & 3u)
+                            : min(end - 1u, 4u * complete + (ordinal & 3u));
+      offset[i] = token * NVFP4_ROW_BYTES;
     }
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 16u; ++i)
@@ -1455,7 +1453,7 @@ kernel void attention_selected_fast_q4(device const B *query,
       uint woff = (ch >> 3) * 4u, soff = 128u + (ch >> 4) * 2u;
 #pragma clang loop unroll(full)
       for (uint r = 0; r < 4u; ++r) {
-        device const uchar *kr = kbase + ulong(token[r]) * NVFP4_ROW_BYTES;
+        device const uchar *kr = kbase + offset[r];
         uint kw = *(device const uint *)(kr + woff);
         half ks = *(device const half *)(kr + soff);
         vec<half, 8> b = nvfp4_decode8_h(kw, ks);
@@ -1477,7 +1475,8 @@ kernel void attention_selected_fast_q4(device const B *query,
           (score[(j >> 2) * 8u + (j & 3u)] + exchange[buf][1u - half_dim][lane][j]) *
           (1.44269504089f / 16.f);
       prob[j] =
-          first + (j >> 2) * 16u + col + (j & 3u) < visible ? logit : -INFINITY;
+          (full_tile || first + (j >> 2) * 16u + col + (j & 3u) < visible)
+              ? logit : -INFINITY;
       tile_peak = max(tile_peak, prob[j]);
     }
     tile_peak = max(tile_peak, simd_shuffle_xor(tile_peak, 1));
@@ -1495,12 +1494,8 @@ kernel void attention_selected_fast_q4(device const B *query,
     largest = next;
     if (simd_any(adjust != 1.f)) {
 #pragma clang loop unroll(full)
-      for (uint j = 0; j < 16u; ++j) {
-        c0[j] *= adjust;
-        c1[j] *= adjust;
-        c2[j] *= adjust;
-        c3[j] *= adjust;
-      }
+      for (uint t = 0; t < 4u; ++t)
+        acc[t] *= adjust;
     }
 #pragma clang loop unroll(full)
     for (uint j = 0; j < 4u; ++j) {
@@ -1514,8 +1509,8 @@ kernel void attention_selected_fast_q4(device const B *query,
       uint woff = (ch >> 3) * 4u, soff = 128u + (ch >> 4) * 2u;
 #pragma clang loop unroll(full)
       for (uint r = 0; r < 2u; ++r) {
-        device const uchar *vr0 = vbase + ulong(token[r]) * NVFP4_ROW_BYTES;
-        device const uchar *vr1 = vbase + ulong(token[2u + r]) * NVFP4_ROW_BYTES;
+        device const uchar *vr0 = vbase + offset[r];
+        device const uchar *vr1 = vbase + offset[2u + r];
         vec<half, 8> d0 = nvfp4_decode8_h(*(device const uint *)(vr0 + woff),
                                           *(device const half *)(vr0 + soff));
         vec<half, 8> d1 = nvfp4_decode8_h(*(device const uint *)(vr1 + woff),
@@ -1527,14 +1522,17 @@ kernel void attention_selected_fast_q4(device const B *query,
           v[16u + pos] = d1[j];
         }
       }
-      if (t == 0u)
-        weighted.run(w, v, c0);
-      else if (t == 1u)
-        weighted.run(w, v, c1);
-      else if (t == 2u)
-        weighted.run(w, v, c2);
-      else
-        weighted.run(w, v, c3);
+      Acc tile;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8u; ++j) {
+        uint at = (j >> 2) * 8u + (j & 3u);
+        tile[at] = acc[t][j];
+        tile[at + 4u] = 0.f;
+      }
+      weighted.run(w, v, tile);
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 8u; ++j)
+        acc[t][j] = tile[(j >> 2) * 8u + (j & 3u)];
     }
   }
   float inv_denom = 1.f / denom;
@@ -1542,15 +1540,11 @@ kernel void attention_selected_fast_q4(device const B *query,
   uint gbase = head_idx * 512u + 256u + ch_base;
   uint obase = head_idx * 256u + ch_base;
 #pragma clang loop unroll(full)
-  for (uint j = 0; j < 8u; ++j) {
-    uint slot = (j >> 2) * 8u + (j & 3u);
-    out[obase + j] =
-        B(c0[slot] * inv_denom) * gate_probability(qgate[gbase + j]);
-    out[obase + 32u + j] =
-        B(c1[slot] * inv_denom) * gate_probability(qgate[gbase + 32u + j]);
-    out[obase + 64u + j] =
-        B(c2[slot] * inv_denom) * gate_probability(qgate[gbase + 64u + j]);
-    out[obase + 96u + j] =
-        B(c3[slot] * inv_denom) * gate_probability(qgate[gbase + 96u + j]);
-  }
+  for (uint t = 0; t < 4u; ++t)
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 8u; ++j) {
+      uint ch = 32u * t + j;
+      out[obase + ch] =
+          B(acc[t][j] * inv_denom) * gate_probability(qgate[gbase + ch]);
+    }
 }
