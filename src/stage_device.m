@@ -38,6 +38,8 @@ static id<MTL4CommandBuffer> command;
 static id<MTL4CommandAllocator> second_allocator;
 static id<MTL4CommandBuffer> second_command;
 static BOOL slotEncoded[2], slotPending[2];
+static id<MTLBuffer> warmScratch;
+static id<MTL4ArgumentTable> warmTable;
 // Each op's eight parameter words live in a 32-byte slot of a shared slab,
 // so the residency set holds a few slabs rather than one buffer per op (it
 // aborts near 870,000 allocations). A slot is freed when its last op is
@@ -499,43 +501,57 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
 
 static double uptime(void);
 
-// Commit an empty submission that uses the residency set and wait for it.
-// The first submission after buffers are mapped waits while they become
-// resident (hundreds of milliseconds for the mapped checkpoint); doing it at
-// setup keeps that wait out of the first request. Returns the seconds taken,
-// or -1.
+int stage_compile_pipelines(const char *const *kernels, uint32_t count);
+int stage_slots_busy(void);
+
+// Some model graphs never use clear_counts. An empty submission can make
+// weights resident without actually waking compute. Prepare one real, reusable
+// dispatch per stage session, independent of the active adapter's kernel list.
+static int prepare_warm_dispatch(void) {
+  if (warmTable)
+    return 0;
+  const char *kernel = "clear_counts";
+  if (!pipelines[@"clear_counts"] && stage_compile_pipelines(&kernel, 1))
+    return -1;
+  id<MTLBuffer> scratch =
+      [gpu newBufferWithLength:256 * sizeof(uint32_t)
+                       options:MTLResourceStorageModeShared];
+  MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
+  td.maxBufferBindCount = 1;
+  id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:td error:nil];
+  if (!scratch || !table)
+    return -1;
+  [table setAddress:scratch.gpuAddress atIndex:0];
+  warmScratch = scratch;
+  warmTable = table;
+  [residency addAllocation:warmScratch];
+  residencyDirty = YES;
+  return 0;
+}
+
+// The first commit waits for newly mapped weights. Later commits keep the
+// GPU warm during the server's idle window. Return elapsed seconds or -1.
 double stage_warm_residency(void) {
-  if (slotPending[0])
+  if (!queue || stage_slots_busy())
     return -1;
   @autoreleasepool {
+    if (prepare_warm_dispatch())
+      return -1;
     ensure_residency();
     double start = uptime();
     [allocator reset];
     [command beginCommandBufferWithAllocator:allocator];
     id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
-    // One small real dispatch: clear_counts over a scratch buffer.
-    id<MTLComputePipelineState> p = pipelines[@"clear_counts"];
-    id<MTLBuffer> scratch = [gpu newBufferWithLength:4096
-                                             options:MTLResourceStorageModeShared];
-    MTL4ArgumentTableDescriptor *td = [MTL4ArgumentTableDescriptor new];
-    td.maxBufferBindCount = 16;
-    id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:td error:nil];
-    if (enc && p && scratch && table) {
-      [residency addAllocation:scratch];
-      residencyDirty = YES;
-      ensure_residency();
-      [table setAddress:scratch.gpuAddress atIndex:0];
-      [table setAddress:scratch.gpuAddress atIndex:15];
-      [enc setComputePipelineState:p];
-      [enc setArgumentTable:table];
-      [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    }
-    if (enc)
-      [enc endEncoding];
-    [command endCommandBuffer];
-    if (!enc)
+    if (!enc) {
+      [command endCommandBuffer];
       return -1;
+    }
+    [enc setComputePipelineState:pipelines[@"clear_counts"]];
+    [enc setArgumentTable:warmTable];
+    [enc dispatchThreadgroups:MTLSizeMake(2, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc endEncoding];
+    [command endCommandBuffer];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
     __block NSError *failure = nil;
@@ -545,11 +561,6 @@ double stage_warm_residency(void) {
     }];
     [queue commit:&command count:1 options:opts];
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    if (scratch) {
-      [residency removeAllocation:scratch];
-      residencyDirty = YES;
-      ensure_residency();
-    }
     if (failure) {
       fprintf(stderr, "%s\n", failure.description.UTF8String);
       return -1;
@@ -995,6 +1006,8 @@ void stage_close(void) {
     stamps = nil;
     stampCount = 0;
     buffers = nil;
+    warmTable = nil;
+    warmScratch = nil;
     pipelines = nil;
     residencyDirty = NO;
     residencyAttached = NO;
