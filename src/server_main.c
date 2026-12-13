@@ -1,8 +1,8 @@
 // build/quench-server: an OpenAI-compatible chat server over the C engine.
 //
 // quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
-//   [--api-key KEY | --api-key-file PATH] [--capacity N (65,536)]
-//   [--no-reuse] [--park N (8)] [--park-gib GIB (8)] [--keep-warm S (300)]
+//   [--api-key KEY | --api-key-file PATH] [--capacity [NAME=]N]
+//   [--no-reuse] [--park N (8)] [--park-gib [NAME=]GIB] [--keep-warm S (300)]
 //   [--metallib PATH]
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
@@ -48,14 +48,20 @@
 enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_MODELS = 8 };
 
 typedef struct {
-  qd_arch arch;
   uint32_t capacity;
+  int kv_cache_q4;
+  double park_gib;
+  int park_set;
+} cache_settings;
+
+typedef struct {
+  qd_arch arch;
+  cache_settings cache;
   qv_connector vision;
   char dir[PATH_MAX];
   char name[256];
   char dflash[PATH_MAX];
   uint32_t dflash_max_rows;
-  int kv_cache_q4;
 } model_slot;
 
 typedef struct {
@@ -66,10 +72,8 @@ typedef struct {
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
-  uint32_t capacity;
   int reuse, omlx_tool_descriptions, strict_model, cache_tokenizers, no_dspark;
   uint32_t park;   // conversations kept in host memory
-  double park_gib; // and the memory they may use
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
   // A negative temperature, top_p or top_k means unset. Presence may
   // be signed, so its unset sentinel is NaN.
@@ -574,22 +578,24 @@ static int reopen(server *s) {
   int format = qt_format(s->tokenizer);
   int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
   int mtp = format == QT_FORMAT_QWEN4 && !m->dflash[0];
-  qd_engine_options o = {.capacity = m->capacity,
+  qd_engine_options o = {.capacity = m->cache.capacity,
                          .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
                          .depth = mtp ? 2 : 0,
                          .batch_verify = !plain,
                          .vocab_limit = mtp ? 32768 : 0,
                          .copy_gram = plain ? 0 : 8, .prewarm = 1, .overlap = !plain,
                          .park_count = s->cfg->park,
-                         .park_bytes = (uint64_t)(s->cfg->park_gib * (1ull << 30)),
-                         .kv_cache_q4 = m->kv_cache_q4,
+                         .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
+                         .kv_cache_q4 = m->cache.kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL};
   qd_plan = (tune_plan){0};
   if (format == QT_FORMAT_QWEN4) {
     if (s->cfg->chunk) o.chunk = s->cfg->chunk;
-    tune_apply(s->cfg->tune, m->dir, s->cfg->metallib, &o);
+    tune_options tune = s->cfg->tune;
+    tune.park_set = m->cache.park_set;
+    tune_apply(tune, m->dir, s->cfg->metallib, &o);
   }
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   s->report_setup = s->engine != NULL;
@@ -635,7 +641,7 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   say("tokenizer %s %.3f s, engine replacement %.3f s", hit ? "cached" : "loaded",
       tokenizer_s, now() - t0 - tokenizer_s);
   say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
-      qd_engine_arch(s->engine), m->kv_cache_q4 ? "nvfp4" : "bf16",
+      qd_engine_arch(s->engine), m->cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s->engine), now() - t0);
   return 0;
 }
@@ -1017,7 +1023,7 @@ static json_t *model_json(const server *s, uint32_t i) {
   int active = s->engine && s->active == i;
   json_t *meta = json_pack("{s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
                            "capabilities", caps, "active", active, "kv_cache",
-                           m->kv_cache_q4 ? "nvfp4" : "bf16");
+                           m->cache.kv_cache_q4 ? "nvfp4" : "bf16");
   if (m->dflash[0])
     json_object_set_new(meta, "dflash_max_rows",
                         json_integer(m->dflash_max_rows ? m->dflash_max_rows :
@@ -1026,8 +1032,8 @@ static json_t *model_json(const server *s, uint32_t i) {
     json_object_set_new(meta, "draft_mode", json_string(qd_engine_draft_mode(s->engine)));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
-                   "context_length", (int)m->capacity, "max_model_len",
-                   (int)m->capacity, "quench", meta);
+                   "context_length", (int)m->cache.capacity, "max_model_len",
+                   (int)m->cache.capacity, "quench", meta);
 }
 
 // A model picker can start loading while the user composes a message.
@@ -1154,8 +1160,8 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
-          "[--kv-cache bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
+          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
+          "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
           "[--metallib PATH]\n",
@@ -1201,6 +1207,38 @@ static model_slot *named_slot(config *cfg, const char *name, size_t len) {
   return NULL;
 }
 
+// Resolve per-model cache choices after all models are registered, just
+// like named DFlash limits. Unqualified values remain server-wide defaults.
+enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_KEYS };
+
+static enum cache_key cache_key_for(const char *option) {
+  if (!strcmp(option, "--kv-cache"))
+    return CACHE_KV;
+  if (!strcmp(option, "--capacity"))
+    return CACHE_CAPACITY;
+  if (!strcmp(option, "--park-gib"))
+    return CACHE_PARK;
+  return CACHE_KEYS;
+}
+
+static int cache_value(cache_settings *cache, enum cache_key key, const char *value) {
+  if (key == CACHE_KV) {
+    if (strcmp(value, "bf16") && strcmp(value, "nvfp4"))
+      return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
+    cache->kv_cache_q4 = !strcmp(value, "nvfp4");
+  } else if (key == CACHE_CAPACITY) {
+    long capacity;
+    if (parse_int(value, 64, QD_ENGINE_MAX_CAPACITY, &capacity))
+      return usage_exit("capacity outside 64-131,200");
+    cache->capacity = (uint32_t)capacity;
+  } else {
+    if (parse_real(value, 0, 0x1p34, &cache->park_gib) || cache->park_gib >= 0x1p34)
+      return usage_exit("invalid --park-gib");
+    cache->park_set = 1;
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2)
     return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
@@ -1208,11 +1246,14 @@ int main(int argc, char **argv) {
   const char *row_limits[MAX_MODELS];
   uint32_t draft_count = 0, limit_count = 0;
   config cfg = {.model_count = 1,
-                .capacity = 0, .reuse = 1, .park = 8,
-                .park_gib = 8, .warm = 300, .temperature = -1, .top_p = -1,
+                .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = NAN, .top_k = -1};
   cfg.tune.server = 1;
-  int kv_cache_q4 = 0;
+  cache_settings defaults = {.park_gib = 8};
+  const char *overrides[CACHE_KEYS][MAX_MODELS];
+  uint32_t counts[CACHE_KEYS] = {0};
+  int specified[CACHE_KEYS][MAX_MODELS] = {{0}};
+  int global_kv = 0;
   qd_model_dir(argv[1], cfg.models[0].dir, sizeof cfg.models[0].dir);
   default_model_name(cfg.models[0].dir, cfg.models[0].name,
                      sizeof cfg.models[0].name);
@@ -1234,7 +1275,6 @@ int main(int argc, char **argv) {
     if (!strcmp(a, "--adaptive-reasoning")) { cfg.adaptive_reasoning = 1; continue; }
     if (!strcmp(a, "--no-autotune")) { cfg.tune.disabled = 1; continue; }
     if (!strcmp(a, "--explain")) { cfg.tune.explain = 1; continue; }
-    if (!strcmp(a, "--park-gib")) cfg.tune.park_set = 1;
     if (!strcmp(a, "--optimize")) {
       if (!value || tune_mode(&cfg.tune, value)) return usage_exit("invalid --optimize");
       ++i;
@@ -1279,7 +1319,19 @@ int main(int argc, char **argv) {
     if (!value)
       return usage_exit("missing value");
     ++i;
-    if (!strcmp(a, "--host"))
+    enum cache_key key = cache_key_for(a);
+    if (key != CACHE_KEYS) {
+      if (strchr(value, '=')) {
+        if (counts[key] == MAX_MODELS)
+          return usage_exit("too many named cache options");
+        overrides[key][counts[key]++] = value;
+      } else {
+        if (cache_value(&defaults, key, value))
+          return 2;
+        if (key == CACHE_KV)
+          global_kv = 1;
+      }
+    } else if (!strcmp(a, "--host"))
       host = value;
     else if (!strcmp(a, "--port")) {
       long n;
@@ -1309,21 +1361,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--api-key-file")) {
       if (!(cfg.key = read_key(value)))
         return usage_exit("cannot read the API key file");
-    } else if (!strcmp(a, "--capacity")) {
-      char *end;
-      unsigned long capacity = strtoul(value, &end, 10);
-      if (*end || capacity < 64 || capacity > QD_ENGINE_MAX_CAPACITY)
-        return usage_exit("capacity outside 64-131,200");
-      cfg.capacity = (uint32_t)capacity;
     } else if (!strcmp(a, "--park")) {
       long n;
       if (parse_int(value, 0, UINT32_MAX, &n))
         return usage_exit("invalid --park");
       cfg.park = (uint32_t)n;
-    } else if (!strcmp(a, "--park-gib")) {
-      // The engine stores bytes in a uint64_t.
-      if (parse_real(value, 0, 0x1p34, &cfg.park_gib) || cfg.park_gib >= 0x1p34)
-        return usage_exit("invalid --park-gib");
     } else if (!strcmp(a, "--keep-warm")) {
       if (parse_real(value, 0, FLT_MAX, &cfg.warm))
         return usage_exit("invalid --keep-warm");
@@ -1353,18 +1395,22 @@ int main(int argc, char **argv) {
       if (draft_count >= MAX_MODELS - 1)
         return usage_exit("too many --alt-dflash entries");
       alt_drafts[draft_count++] = value;
-    } else if (!strcmp(a, "--kv-cache")) {
-      if (!strcmp(value, "nvfp4"))
-        kv_cache_q4 = 1;
-      else if (!strcmp(value, "bf16"))
-        kv_cache_q4 = 0;
-      else
-        return usage_exit("invalid --kv-cache (use bf16 or nvfp4)");
     } else
       return usage_exit("unknown option");
   }
   for (uint32_t i = 0; i < cfg.model_count; ++i)
-    cfg.models[i].kv_cache_q4 = kv_cache_q4;
+    cfg.models[i].cache = defaults;
+  for (enum cache_key key = 0; key < CACHE_KEYS; ++key) {
+    for (uint32_t i = 0; i < counts[key]; ++i) {
+      const char *arg = overrides[key][i], *eq = strchr(arg, '=');
+      model_slot *m = named_slot(&cfg, arg, (size_t)(eq - arg));
+      if (!m || specified[key][m - cfg.models])
+        return usage_exit("each named cache option requires a unique registered model");
+      specified[key][m - cfg.models] = 1;
+      if (cache_value(&m->cache, key, eq + 1))
+        return 2;
+    }
+  }
   // Resolve after parsing so option order cannot change the target model.
   for (uint32_t i = 0; i < draft_count; ++i) {
     const char *arg = alt_drafts[i], *eq = strchr(arg, '=');
@@ -1398,14 +1444,17 @@ int main(int argc, char **argv) {
       snprintf(loop, sizeof loop, "%s/loop/config.json", cfg.models[i].dir);
       if (access(loop, F_OK) == 0)
         return usage_exit("ACE loop models require quench-music or quench-generate");
-      if (!i && kv_cache_q4)
+      if ((!i || specified[CACHE_KV][i]) && cfg.models[i].cache.kv_cache_q4)
         return usage_exit("Qwen3.5 requires --kv-cache bf16");
-      cfg.models[i].kv_cache_q4 = 0;
+      cfg.models[i].cache.kv_cache_q4 = 0;
     }
     model_slot *slot = &cfg.models[i];
-    slot->capacity = cfg.capacity ? cfg.capacity : 65536;
-    if (!cfg.capacity && slot->arch == QD_ARCH_QWEN4 && slot->kv_cache_q4)
-      slot->capacity = tune_qwen4_capacity(slot->dir, slot->dflash, cfg.tune);
+    if (slot->arch == QD_ARCH_QWEN4 && !global_kv && !specified[CACHE_KV][i])
+      slot->cache.kv_cache_q4 = tune_default_nvfp4();
+    if (!slot->cache.capacity)
+      slot->cache.capacity = slot->arch == QD_ARCH_QWEN4 && slot->cache.kv_cache_q4
+                                 ? tune_qwen4_capacity(slot->dir, slot->dflash, cfg.tune)
+                                 : 65536;
     cfg.models[i].vision = qv_probe(cfg.models[i].arch, cfg.models[i].dir);
     const char *backend = getenv("QUENCH_VISION_BACKEND");
     cfg.models[i].vision.metal = !backend || strcmp(backend, "cpu");
@@ -1434,8 +1483,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
-      cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].capacity,
-      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].kv_cache_q4 ? "nvfp4" : "bf16",
+      cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].cache.capacity,
+      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
   worker_args work = {&s, listener};

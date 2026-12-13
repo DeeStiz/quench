@@ -49,6 +49,17 @@ def main():
         assert generate("--optimize", "memory", "--chunk", "2", "--mtp", "0")["chunk"] == 2
         run("build/quench-generate", model, "--ids", "1", "--optimize", "unknown", fail=True)
         run("build/quench-generate", model, "--ids", "1", "--mtp", "1", "--dflash", draft, fail=True)
+        # An explicit format must win over the legacy environment variable
+        # in both model-profile lookup and graph selection.
+        env["QUENCH_KV_CACHE"] = "nvfp4"
+        run("build/quench", "tune", "--show", "--kv-cache", "bf16")
+        for options, precision in (([], "nvfp4"), (["--kv-cache", "bf16"], "bf16"),
+                                   (["--masked-attention"], "bf16")):
+            p = subprocess.run(["build/quench-generate", model, "--ids", "279", "6511",
+                                "--tokens", "4", "--mtp", "0", "--explain", *options],
+                               env=env, capture_output=True, text=True, check=True)
+            plan, = [json.loads(line) for line in p.stderr.splitlines() if line.startswith("{")]
+            assert plan["kv_cache"] == precision, plan
         print("Profile recovery, opt-out, manual flags and generated IDs passed")
 
 

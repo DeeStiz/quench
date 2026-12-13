@@ -22,19 +22,35 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
-| `--capacity N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
+| `--capacity [NAME=]N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
 | `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
 | `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 alternate, by its exact model ID. Order is independent of `--alt-model`. |
 | `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
-| `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
+| `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
-| `--kv-cache bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
+| `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 
 For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, plus parked conversations. Only one engine fits on the GPU at a time.
+
+### Per-model cache settings
+
+Use the registered model ID to override a server-wide value. For example,
+`--model-name main --kv-cache nvfp4 --kv-cache main=bf16 --capacity main=131072 --park-gib main=2`
+keeps the active context of `main` at 131,072 positions and limits its inactive
+conversations to 2 GiB. Larger conversations can still reuse the active
+prefix but will need recomputation after eviction. Other models keep their
+usual context and parking budgets.
+
+Names match exactly, regardless of option order. An unknown name or two
+overrides of the same option for one model are errors. Qwen3.5 always uses
+BF16 and rejects an explicit named NVFP4 override. For Qwen4, named choices
+take precedence over global flags, then `QUENCH_KV_CACHE=nvfp4`, then BF16.
+Check `context_length` and `quench.kv_cache` in `/v1/models`. With tuning
+enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
 
 ### Local service
 

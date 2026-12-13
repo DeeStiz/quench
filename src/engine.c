@@ -472,8 +472,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     const char *parts = getenv("QUENCH_PICKED_PARTS");
     qd_model_long_attention(e->model, parts ? (uint32_t)atoi(parts) : 32, 1);
     qd_model_fast_decode(e->model, 1);
-    const char *kv_env = getenv("QUENCH_KV_CACHE");
-    if (o->kv_cache_q4 || (kv_env && !strcmp(kv_env, "nvfp4")))
+    if (o->kv_cache_q4)
       qd_model_quant_kv(e->model, 1);
     if (batch)
       qd_model_deferred_delta(e->model, 1);
