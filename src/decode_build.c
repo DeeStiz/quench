@@ -469,10 +469,10 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       resolve_affine(m, projections[j].a, name, "", 1, projections[j].k,
                      projections[j].n, 0, 0);
     }
-    d->conv1d = need(m, 0, "%s.%s.conv1d.weight", base, p);
-    d->a_log = need(m, 0, "%s.%s.A_log", base, p);
-    d->dt_bias = need(m, 0, "%s.%s.dt_bias", base, p);
-    d->norm = need(m, 0, "%s.%s.norm.weight", base, p);
+    d->conv1d = need(m, 8192 * 4 * 2, "%s.%s.conv1d.weight", base, p);
+    d->a_log = need(m, 32 * 2, "%s.%s.A_log", base, p);
+    d->dt_bias = need(m, 32 * 2, "%s.%s.dt_bias", base, p);
+    d->norm = need(m, 128 * 2, "%s.%s.norm.weight", base, p);
     for (uint32_t bank = 0; bank < 2; ++bank) {
       d->conv[bank] = role(m, 3 * 8192 * 2, "%s.conv.%u", state, bank);
       d->state[bank] = role(m, 32 * 128 * 128 * 4, "%s.recurrent.%u", state, bank);
@@ -493,8 +493,8 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       resolve_affine(m, projections[j].a, name, projections[j].suffix, 1,
                      projections[j].k, projections[j].n, 0, 0);
     }
-    a->q_norm = need(m, 0, "%s.%s.q_norm.weight", base, p);
-    a->k_norm = need(m, 0, "%s.%s.k_norm.weight", base, p);
+    a->q_norm = need(m, 256 * 2, "%s.%s.q_norm.weight", base, p);
+    a->k_norm = need(m, 256 * 2, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
     uint64_t kv_unit = m->quant_kv ? 160u : 256u * 2u;
     a->keys = role(m, 2 * c * kv_unit, "%s.keys", state);
@@ -504,11 +504,11 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     a->has_bank = c / 4 > 512;
     if (a->has_bank) {
       uint64_t width = (c / 4 + 31) / 32 * 32;
-      a->index_norm = need(m, 0, "%s.%s.indexer.k_layernorm.weight", base, p);
+      a->index_norm = need(m, 128 * 2, "%s.%s.indexer.k_layernorm.weight", base, p);
       // From 2,052 keys attention selects index blocks with the full
       // projection's index queries.
       a->index_q_norm =
-          need(m, 0, "%s.%s.indexer.q_layernorm.weight", base, p);
+          need(m, 128 * 2, "%s.%s.indexer.q_layernorm.weight", base, p);
       snprintf(name, sizeof name, "%s.%s.indexer.index_qk_proj", base, p);
       resolve_affine(m, &a->index_full, name, "", 1, HIDDEN, 640, 0, 0);
       a->bank = role(m, width * 128 * 2, "%s.bank", state);
@@ -538,8 +538,13 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
   for (uint32_t j = 0; j < 3; ++j) {
     snprintf(name, sizeof name, "%s.mlp.shared_expert.down_proj.%s@aligned",
              base, suffixes[j]);
-    const binding *copy = slot(m, name);
-    e->shared_down_aligned[j] = copy->name ? copy->handle : e->down[3 + j];
+    e->shared_down_aligned[j] = e->down[3 + j];
+    if (slot(m, name)->name) {
+      const binding *source = find(m, "%s.mlp.shared_expert.down_proj.%s",
+                                   base, suffixes[j]);
+      if (source)
+        e->shared_down_aligned[j] = need(m, source->size, "%s", name);
+    }
   }
   snprintf(name, sizeof name, "%s.mlp.shared_expert_gate", base);
   resolve_affine(m, &e->shared_gate, name, "", 1, HIDDEN, 1, 0, 0);
@@ -576,16 +581,16 @@ int qd_prepare(qd_model *m) {
     m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
   }
   p->conv_state = role(m, 9 * 8192 * 2, "ple.conv_state");
-  p->scale = need(m, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
-  p->conv1d = need(m, 0, "%s.conv1d.weight", base);
+  p->scale = need(m, 2, "%s.ple_embedding.ngram_embedding.weight_scale", base);
+  p->conv1d = need(m, 8192 * 4 * 2, "%s.conv1d.weight", base);
   char name[160];
   snprintf(name, sizeof name, "%s.key_proj", base);
   resolve_affine(m, &p->key, name, "", 1, HIDDEN, 8192, 8, 64);
   snprintf(name, sizeof name, "%s.value_proj", base);
   resolve_affine(m, &p->value, name, "", 1, HIDDEN, HIDDEN, 8, 64);
-  p->norm_key = need(m, 0, "%s.norm_key.weight", base);
-  p->norm_query = need(m, 0, "%s.norm_query.weight", base);
-  p->norm_conv = need(m, 0, "%s.norm_conv.weight", base);
+  p->norm_key = need(m, STREAMS * 2, "%s.norm_key.weight", base);
+  p->norm_query = need(m, STREAMS * 2, "%s.norm_query.weight", base);
+  p->norm_conv = need(m, STREAMS * 2, "%s.norm_conv.weight", base);
   static const char *const suffixes[] = {"weight", "scales", "biases"};
   // Q8 embedding and Q6 head rows, BF16 scales and biases per 64 columns.
   for (uint32_t j = 0; j < 3; ++j) {
