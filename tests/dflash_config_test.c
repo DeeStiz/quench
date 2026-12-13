@@ -13,7 +13,32 @@ static void check(json_t *root, int valid) {
   }
 }
 
+static void check_layout(void) {
+  char error[128] = {0};
+  uint64_t a, b, bytes = 2ull * 256 * 2048;
+  json_t *t = json_pack("{s:s,s:[ii],s:[ii]}", "dtype", "BF16", "shape",
+                        256, 2048, "data_offsets", 0, (int)bytes);
+  const char *name = "layers.4.self_attn.k_proj.weight";
+  assert(t && !qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
+  assert(!a && b == bytes && dflash_layout(name, t));
+  json_object_set_new(t, "shape", json_pack("[ii]", 2048, 256));
+  assert(!qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
+  assert(!dflash_layout(name, t)); // same byte count, transposed
+  json_object_set_new(t, "shape", json_pack("[iii]", 2, 2, 2048));
+  assert(dflash_layout("layers.0.attention_conv.base_kernel", t));
+  assert(qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
+  json_object_set_new(t, "shape", json_pack("[ii]", 256, 2048));
+  assert(qd_draft_range(name, t, bytes - 1, &a, &b, error, sizeof error));
+  json_object_set_new(t, "dtype", json_string("F16"));
+  assert(qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
+  json_object_set_new(t, "dtype", json_string("BF16"));
+  json_object_set_new(t, "data_offsets", json_pack("[ni]", (int)bytes));
+  assert(qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
+  json_decref(t);
+}
+
 int main(void) {
+  check_layout();
   json_t *root = json_loads(
       "{\"hidden_size\":2048,\"intermediate_size\":6144,\"num_hidden_layers\":5,"
       "\"num_attention_heads\":16,\"num_key_value_heads\":2,\"head_dim\":128,"

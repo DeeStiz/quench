@@ -138,7 +138,7 @@ typedef struct {
   uint64_t begin, end, rows;
 } span;
 
-static int tensor_span(context *x, const char *name, json_t *tensor,
+static int tensor_span(context *x, const char *name, const json_t *tensor,
                        uint64_t payload, span *out) {
   const char *dtype = string_value(x, json_object_get(tensor, "dtype"), name);
   if (!dtype)
@@ -177,6 +177,49 @@ static int tensor_span(context *x, const char *name, json_t *tensor,
       out->end - out->begin != bytes)
     return bad(x, "%s: payload range disagrees with file bounds or shape", name);
   return 0;
+}
+
+int qd_draft_range(const char *name, const json_t *tensor, uint64_t payload,
+                   uint64_t *begin, uint64_t *end, char *error, size_t size) {
+  context x = {.error = error, .size = size};
+  if (size)
+    error[0] = 0;
+  span s;
+  if (tensor_span(&x, name, tensor, payload, &s))
+    return -1;
+  if (strcmp(json_string_value(json_object_get(tensor, "dtype")), "BF16") ||
+      s.begin == s.end)
+    return bad(&x, "%s: expected a nonempty BF16 tensor", name);
+  *begin = s.begin;
+  *end = s.end;
+  return 0;
+}
+
+// An omitted trailing dimension means a lower rank. The byte count alone
+// cannot distinguish a projection from its transpose.
+static int draft_shape(const json_t *tensor, uint32_t rows,
+                       uint32_t columns, uint32_t depth) {
+  json_t *dims = json_object_get(tensor, "shape");
+  size_t n = depth ? 3 : columns ? 2 : 1;
+  return json_array_size(dims) == n &&
+         json_integer_value(json_array_get(dims, 0)) == rows &&
+         (!columns || json_integer_value(json_array_get(dims, 1)) == columns) &&
+         (!depth || json_integer_value(json_array_get(dims, 2)) == depth);
+}
+
+// Layer names carry the same layout at every layer number. Unknown extra
+// tensors still go through the common payload and dtype checks.
+int qd_matches_draft_layout(const qd_draft_layout *layouts, const char *name,
+                            const json_t *tensor) {
+  if (!strncmp(name, "layers.", 7)) {
+    const char *suffix = strchr(name + 7, '.');
+    if (suffix)
+      name = suffix + 1;
+  }
+  for (const qd_draft_layout *l = layouts; l->name; ++l)
+    if (!strcmp(name, l->name))
+      return draft_shape(tensor, l->rows, l->columns, l->depth);
+  return 1;
 }
 
 static int order_spans(const void *a, const void *b) {

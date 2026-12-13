@@ -6,6 +6,7 @@
 // touches only ~60 KB of codebook rows on CPU (~10 us). All 79 active GPU
 // tensors (536 MB) are mapped as two contiguous stage_map_file spans.
 #include "dflash.h"
+#include "checkpoint.h"
 #include "verify_width.h"
 #include "decode_graph.h"
 
@@ -148,6 +149,34 @@ static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
   return h;
 }
 
+static int dflash_layout(const char *name, json_t *tensor) {
+  static const qd_draft_layout layouts[] = {
+      {"candidate_selector.predecessor_codebook", 248320, QD_DFLASH_RANK, 0},
+      {"candidate_selector.successor_codebook", 248320, QD_DFLASH_RANK, 0},
+      {"candidate_selector.hidden_projection.weight", QD_DFLASH_RANK, 2048, 0},
+      {"fc.weight", 2048, QD_DFLASH_TAPS * 2048, 0},
+      {"norm.weight", 2048, 0, 0},
+      {"hidden_norm.weight", 2048, 0, 0},
+      {"input_layernorm.weight", 2048, 0, 0},
+      {"post_attention_layernorm.weight", 2048, 0, 0},
+      {"attention_conv.base_kernel", 2, 2, 2048},
+      {"mlp_conv.base_kernel", 2, 2, 2048},
+      {"attention_conv.kernel_projection.weight", 512, 2048, 0},
+      {"mlp_conv.kernel_projection.weight", 512, 2048, 0},
+      {"self_attn.q_proj.weight", 2048, 2048, 0},
+      {"self_attn.k_proj.weight", 256, 2048, 0},
+      {"self_attn.v_proj.weight", 256, 2048, 0},
+      {"self_attn.o_proj.weight", 2048, 2048, 0},
+      {"self_attn.q_norm.weight", 128, 0, 0},
+      {"self_attn.k_norm.weight", 128, 0, 0},
+      {"mlp.gate_proj.weight", 6144, 2048, 0},
+      {"mlp.up_proj.weight", 6144, 2048, 0},
+      {"mlp.down_proj.weight", 2048, 6144, 0},
+      {0},
+  };
+  return qd_matches_draft_layout(layouts, name, tensor);
+}
+
 qd_dflash *qd_dflash_open(const char *directory, char *error, size_t error_size) {
   qd_dflash *df = calloc(1, sizeof *df);
   if (!df) {
@@ -219,25 +248,18 @@ qd_dflash *qd_dflash_open(const char *directory, char *error, size_t error_size)
   json_object_foreach(hdr, key, val) {
     if (!strcmp(key, "__metadata__"))
       continue;
-    const char *dtype = json_string_value(json_object_get(val, "dtype"));
-    json_t *offs = json_object_get(val, "data_offsets");
-    if (!dtype || strcmp(dtype, "BF16") || json_array_size(offs) != 2) {
-      fail(error, error_size, "%s: expected BF16 tensor %s", path, key);
-      json_decref(hdr);
-      close(fd);
-      qd_dflash_free(df);
-      return NULL;
-    }
-    uint64_t o0 = (uint64_t)json_integer_value(json_array_get(offs, 0));
-    uint64_t o1 = (uint64_t)json_integer_value(json_array_get(offs, 1));
-    if (o1 <= o0 || base + o1 > file_size) {
-      fail(error, error_size, "%s: invalid offsets for %s", path, key);
-      json_decref(hdr);
-      close(fd);
-      qd_dflash_free(df);
-      return NULL;
-    }
     const char *raw = !strncmp(key, "model.", 6) ? key + 6 : key;
+    uint64_t o0, o1;
+    int invalid = qd_draft_range(key, val, file_size - base, &o0, &o1,
+                                 error, error_size);
+    if (!invalid && !dflash_layout(raw, val))
+      invalid = fail(error, error_size, "%s: unexpected DFlash2 shape for %s", path, key);
+    if (invalid) {
+      json_decref(hdr);
+      close(fd);
+      qd_dflash_free(df);
+      return NULL;
+    }
     int is_pred = !strcmp(raw, "candidate_selector.predecessor_codebook");
     int is_succ = !strcmp(raw, "candidate_selector.successor_codebook");
     if (is_pred) {

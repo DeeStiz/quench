@@ -1,6 +1,7 @@
 // Reusable DSpark block-diffusion + Markov RNN speculative drafter.
 // See dspark.h for interface and dspark.metal for GPU kernels.
 #include "dspark.h"
+#include "checkpoint.h"
 #include "verify_width.h"
 
 #include <errno.h>
@@ -310,6 +311,45 @@ static int run_fold(qd_dspark *ds, const qd_dspark_lm *lm, char *error,
   return 0;
 }
 
+static int dspark_layout(const qd_dspark *ds, const char *name, json_t *tensor) {
+  uint32_t h = ds->hidden, r = ds->rank;
+  uint32_t q = ds->n_heads * ds->head_dim, kv = ds->n_kv * ds->head_dim;
+  if (!strcmp(name, "markov_head.markov_w1.weight")) {
+    // The checkpoint may pad the embedding beyond the target vocabulary.
+    json_t *dims = json_object_get(tensor, "shape");
+    return json_array_size(dims) == 2 &&
+           json_integer_value(json_array_get(dims, 0)) >= ds->unpadded_vocab &&
+           json_integer_value(json_array_get(dims, 1)) == r;
+  }
+  const qd_draft_layout layouts[] = {
+      {"fuse_weight", ds->num_layers + 1, ds->num_taps, 0},
+      {"mask_embed", h, 0, 0},
+      {"norm.weight", h, 0, 0},
+      {"markov_head.dflare_norm.weight", h, 0, 0},
+      {"markov_head.rnn_proj.weight", 3 * r, 2 * (r + h), 0},
+      {"markov_head.rnn_proj.bias", 3 * r, 0, 0},
+      {"markov_head.hidden_out.weight", h, r, 0},
+      {"markov_head.hidden_out.bias", h, 0, 0},
+      {"dflare_norm.weight", h, 0, 0},
+      {"input_layernorm.weight", h, 0, 0},
+      {"post_attention_layernorm.weight", h, 0, 0},
+      {"self_attn.q_proj.weight", q, h, 0},
+      {"self_attn.k_proj.weight", kv, h, 0},
+      {"self_attn.v_proj.weight", kv, h, 0},
+      {"self_attn.k_proj_ctx.weight", kv, h, 0},
+      {"self_attn.v_proj_ctx.weight", kv, h, 0},
+      {"self_attn.o_proj.weight", h, q, 0},
+      {"self_attn.q_norm.weight", ds->head_dim, 0, 0},
+      {"self_attn.k_norm.weight", ds->head_dim, 0, 0},
+      {"self_attn.k_norm_ctx.weight", ds->head_dim, 0, 0},
+      {"mlp.gate_proj.weight", ds->inter, h, 0},
+      {"mlp.up_proj.weight", ds->inter, h, 0},
+      {"mlp.down_proj.weight", h, ds->inter, 0},
+      {0},
+  };
+  return qd_matches_draft_layout(layouts, name, tensor);
+}
+
 qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
                           const qd_dspark_init *init, char *error,
                           size_t error_size) {
@@ -399,17 +439,12 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
   json_object_foreach(hdr, key, val) {
     if (!strcmp(key, "__metadata__"))
       continue;
-    const char *dtype = json_string_value(json_object_get(val, "dtype"));
-    json_t *offs = json_object_get(val, "data_offsets");
-    if (!dtype || strcmp(dtype, "BF16") || json_array_size(offs) != 2) {
-      fail(error, error_size, "%s: expected BF16 tensor %s", path, key);
-      parse_err = 1;
-      break;
-    }
-    uint64_t o0 = (uint64_t)json_integer_value(json_array_get(offs, 0));
-    uint64_t o1 = (uint64_t)json_integer_value(json_array_get(offs, 1));
-    if (o1 <= o0 || base + o1 > file_size) {
-      fail(error, error_size, "%s: invalid offsets for %s", path, key);
+    uint64_t o0, o1;
+    int invalid = qd_draft_range(key, val, file_size - base, &o0, &o1,
+                                 error, error_size);
+    if (!invalid && !dspark_layout(ds, key, val))
+      invalid = fail(error, error_size, "%s: unexpected DSpark shape for %s", path, key);
+    if (invalid) {
       parse_err = 1;
       break;
     }

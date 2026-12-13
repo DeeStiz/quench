@@ -4,5 +4,5 @@ draft-config-test: build/dflash_config_test build/dspark_config_test
 	build/dflash_config_test
 	build/dspark_config_test
 
-build/dflash_config_test build/dspark_config_test: build/%: $(OBJ)/tests/%.o
-	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
+build/dflash_config_test build/dspark_config_test: build/%: $(OBJ)/tests/%.o $(CHECKPOINT)
+	$(CC) $(LDFLAGS) -Wl,-dead_strip $^ $(JSON_LIBS) -o $@
