@@ -1,0 +1,115 @@
+// Model-independent validation and stop matching across arbitrary chunks.
+#include "../src/chat_request.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+  char data[128];
+  size_t len;
+} buffer;
+
+static void append(void *context, const char *text, size_t len) {
+  buffer *b = context;
+  assert(len && b->len + len <= sizeof b->data);
+  memcpy(b->data + b->len, text, len);
+  b->len += len;
+}
+
+static void requests(void) {
+  const char *bad[] = {
+      "\"messages\":[]", "\"messages\":null", "\"messages\":{}",
+      "\"model\":\"other\\u0000tail\"", "\"n\":2", "\"n\":0", "\"n\":1.5",
+      "\"stream\":1", "\"max_tokens\":0", "\"max_tokens\":-1",
+      "\"max_completion_tokens\":0.5", "\"max_tokens\":\"10\"",
+      "\"temperature\":-0.5", "\"temperature\":1e50", "\"temperature\":1e-50",
+      "\"top_p\":1.1", "\"min_p\":-1", "\"presence_penalty\":-1e50",
+      "\"top_k\":-2", "\"top_k\":4294967296", "\"top_k\":1.5",
+      "\"seed\":false", "\"stop\":true", "\"stop\":\"\"", "\"stop\":[0]",
+      "\"stop\":\"a\\u0000b\"", "\"stop\":[\"a\",\"\"]",
+      "\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]"};
+  const char *good[] = {
+      "\"max_tokens\":9223372036854775807", "\"max_completion_tokens\":1",
+      "\"n\":1,\"temperature\":0,\"top_p\":0,\"top_k\":-1,\"presence_penalty\":-2",
+      "\"seed\":-1,\"min_p\":1,\"stream\":false,\"top_k\":4294967295",
+      "\"stop\":null,\"max_tokens\":null,\"top_p\":null,\"temperature\":null",
+      "\"stop\":[]", "\"stop\":\"abc\"", "\"stop\":[\"a\",\"b\",\"c\",\"d\"]"};
+  for (int pass = 0; pass < 2; ++pass) {
+    size_t count = pass ? sizeof good / sizeof *good : sizeof bad / sizeof *bad;
+    for (size_t i = 0; i < count; ++i) {
+      char json[1024];
+      snprintf(json, sizeof json, "{%s%s}", (!pass && i < 3) ? "" : "\"messages\":[{}],",
+               pass ? good[i] : bad[i]);
+      json_t *body = json_loads(json, JSON_ALLOW_NUL, NULL);
+      assert(body && (qc_request_error(body) == NULL) == pass);
+      json_decref(body);
+    }
+  }
+}
+
+// Independent reference scans for the first completed match. If several
+// end at that byte, the longest one hides the most output.
+static void splits(const char *patterns, const char *text, size_t n) {
+  json_t *stop = json_loads(patterns, JSON_DECODE_ANY, NULL);
+  assert(stop && n > 0 && n <= 15);
+  size_t keep = n, end = n;
+  size_t count = json_is_string(stop) ? 1 : json_array_size(stop);
+  for (size_t i = 0; i < count; ++i) {
+    json_t *p = json_is_string(stop) ? stop : json_array_get(stop, i);
+    size_t len = json_string_length(p);
+    for (size_t j = 0; j + len <= n; ++j)
+      if (!memcmp(text + j, json_string_value(p), len) &&
+          (j + len < end || (j + len == end && j < keep))) {
+        keep = j;
+        end = j + len;
+      }
+  }
+  for (unsigned mask = 0; mask < (1u << (n - 1)); ++mask) {
+    qc_stops s;
+    buffer b = {0};
+    assert(!qc_stops_init(&s, stop));
+    size_t start = 0;
+    for (size_t i = 0; i < n; ++i)
+      if (i + 1 == n || (mask & (1u << i))) {
+        qc_stops_push(&s, text + start, i + 1 - start, append, &b);
+        start = i + 1;
+      }
+    qc_stops_flush(&s, append, &b);
+    assert(s.stopped == (keep != n));
+    assert(b.len == keep && !memcmp(b.data, text, keep));
+    qc_stops_free(&s);
+  }
+  json_decref(stop);
+}
+
+int main(void) {
+  requests();
+#define SPLITS(p, t) splits((p), (t), sizeof(t) - 1)
+  SPLITS("[\"o\",\"e\"]", "hello");
+  SPLITS("[\"e\",\"o\"]", "hello");
+  SPLITS("[\"ca\",\"abca\"]", "xxabcaZZ");
+  SPLITS("[\"abca\",\"ca\"]", "xxabcaZZ");
+  SPLITS("[\"ababa\",\"bab\",\"abaac\"]", "xabaababax");
+  SPLITS("[\"abcdef\",\"bc\"]", "abcdef");
+  SPLITS("[\"aab\",\"bbba\",\"abb\"]", "bbbdabaaac");
+  SPLITS("\"aaaaab\"", "xaaaaaaabca");
+  SPLITS("\"ababc\"", "ababababa");
+  SPLITS("\"ok\"", "a\0bokx");
+  SPLITS("[\"水草\",\"海\"]", "水面水草!");
+  SPLITS("\"Øll\"", "pØlØll!");
+  SPLITS("[]", "hello");
+  SPLITS("null", "hello");
+#undef SPLITS
+  qc_stops s;
+  buffer b = {0};
+  json_t *stop = json_string("abcd");
+  assert(!qc_stops_init(&s, stop));
+  qc_stops_push(&s, "abc", 3, append, &b);
+  assert(!b.len);
+  qc_stops_flush(&s, append, &b);
+  qc_stops_push(&s, "d", 1, append, &b);
+  assert(!s.stopped && b.len == 4 && !memcmp(b.data, "abcd", 4));
+  qc_stops_free(&s);
+  json_decref(stop);
+  puts("chat request validation and stop matching passed");
+}

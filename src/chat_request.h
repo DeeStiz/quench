@@ -1,0 +1,33 @@
+// Model-independent validation and content stop matching for chat completions.
+#pragma once
+#include <jansson.h>
+#include <stdint.h>
+
+enum { QC_MAX_STOPS = 4 };
+
+typedef struct {
+  const char *text;
+  uint32_t len, matched;
+  uint32_t *prefix;
+} qc_pattern;
+
+typedef struct {
+  qc_pattern patterns[QC_MAX_STOPS];
+  uint32_t count;
+  const char *held;
+  size_t held_len;
+  int stopped;
+} qc_stops;
+
+typedef void (*qc_output)(void *context, const char *text, size_t len);
+
+// Returns a request error before switching models or rendering the prompt.
+const char *qc_request_error(const json_t *body);
+
+// stop must have passed qc_request_error. Strings belong to the request.
+// Only content goes through the matcher. Flush before a change of channel.
+int qc_stops_init(qc_stops *s, const json_t *stop);
+void qc_stops_free(qc_stops *s);
+void qc_stops_push(qc_stops *s, const char *text, size_t len,
+                   qc_output emit, void *context);
+void qc_stops_flush(qc_stops *s, qc_output emit, void *context);
