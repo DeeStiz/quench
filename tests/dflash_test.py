@@ -43,8 +43,10 @@ def main():
             # Force the first differing ID at the reference split even
             # when both code fragments happen to start with whitespace.
             branch = ids[:9371] + [(ids[9371] + 1) % 10000] + other[:63]
+            second = ids[:9371] + [(ids[9371] + 2) % 10000] + other[:63]
             fresh = run(prompt, False, [8192])
             fork = run(branch, False, [8192, 9371])
+            fresh_second = run(second, False, [8192, 9371])
             # Clear the non-reused reference branch before creating marks.
             run(other, False)
             check("wrap", run(prompt), fresh)
@@ -59,8 +61,12 @@ def main():
             check("parked mark", parked, fork)
             run(other)
             again = run(branch)
-            assert again["reused"] == 9371, again
-            check("restored fork", again, fork)
+            assert again["source"] == 4 and again["reused"] == len(branch), again
+            check("restored exact fork", again, fork)
+            run(other)
+            partial = run(second)
+            assert partial["source"] == 4 and partial["reused"] == 9371, partial
+            check("restored fork", partial, fresh_second)
             # Use a new sequence, then retry it. Changing the budget
             # must still preserve the longer suffix for continuation.
             unique = ids[4800:6400]
@@ -72,6 +78,15 @@ def main():
             resumed = e.run(unique + first["out"] + [1], 8, True)
             assert shorter["source"] == 3 and resumed["source"] == 4, resumed
             assert resumed["reused"] == len(unique) + 23, resumed
+
+            alternate = ids[2500:4201]
+            original = e.run(alternate, 24, True)
+            run(other)
+            short = e.run(alternate, 16, True)
+            assert short["source"] == 4 and short["reused"] == len(alternate), short
+            assert short["out"] == original["out"][:16]
+            resumed = e.run(alternate + original["out"] + [1], 8, True)
+            assert resumed["source"] == 4 and resumed["reused"] == len(alternate) + 23, resumed
         finally:
             e.close()
 

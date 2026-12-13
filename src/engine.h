@@ -128,6 +128,8 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 // and the attention and draft-head caches up to its length) to host memory;
 // a later request that continues a parked conversation copies it back
 // instead of prefilling it again (QD_REUSE_PARKED).
+// Qwen4 can also restore a parked prompt exactly when the byte budget
+// admits its state and scores. The engine still generates the reply.
 //
 // sampling (NULL or temperature 0 for greedy) draws each output ID; see
 // qd_sampling in decode_graph.h. emit may replace the last ID of the IDs it

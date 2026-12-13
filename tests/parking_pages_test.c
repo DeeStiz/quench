@@ -16,11 +16,81 @@ static parked *save(qwen4_engine *e, uint32_t branch) {
   ids[N - 1] = branch;
   heads[1][N - 1] = (uint8_t)branch;
   point p = {.ids = ids, .len = N, .carry = carry};
-  assert(!park(e, &p, NULL, 0));
+  assert(!park(e, &p, NULL, 0, 0));
   for (uint32_t i = 0; i < PARK_SLOTS; ++i)
     if (e->parks[i].valid && e->parks[i].ids[N - 1] == branch)
       return &e->parks[i];
   abort();
+}
+
+static void test_prompts(qwen4_engine *e) {
+  // One owned prompt, plus enough KV to keep a continuation. Use a
+  // non-aligned length so the exact retry also needs its index tail.
+  uint32_t n = N - 2;
+  ids[N - 1] = 1;
+  uint8_t rolling = 73;
+  e->tail_parts[0] = (cache_part){.unit = 1};
+  e->tail_part_count = 1;
+  e->tail_bytes = 4;
+  snapshot *s = &e->snapshots[0];
+  take_into(e, s, 1, ids, n, 0, 29, carry, &rolling);
+  assert(s->valid);
+  s->logits = calloc(VOCAB_IDS, sizeof *s->logits);
+  assert(s->logits);
+  s->logits[0] = 17;
+  s->has_logits = 1;
+  uint64_t continuation = cache_bytes(e, N) + e->state_bytes + e->tail_bytes;
+  uint64_t retry = prompt_bytes(e, s);
+  uint64_t full = continuation + retry;
+  uint32_t count;
+
+  e->options.park_bytes = full - 1;
+  parked *q = save(e, 1);
+  assert(!q->prompt.valid && q->bytes == continuation && s->valid);
+  drop_parked(q);
+
+  e->options.park_bytes = full;
+  point p = {.ids = ids, .len = N, .carry = carry};
+  assert(!park(e, &p, NULL, 0, n)); // s is still needed on the device
+  assert(s->valid && parked_total(e, NULL, NULL, &count) == continuation);
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i)
+    drop_parked(&e->parks[i]);
+  heads[0][n - 1] = 11;
+  q = save(e, 1);
+  assert(q->bytes == full && q->prompt.valid && q->prompt.first == 29);
+  assert(!s->valid && !s->data && !s->ids && !s->logits);
+  assert(*q->prompt.data == rolling && *q->prompt.tail == 11);
+  assert(q->prompt.logits[0] == 17);
+  assert(parked_total(e, NULL, NULL, &count) == full && count == 1);
+
+  // A branched retry must not lose its pinned prompt in order to fit
+  // the outgoing conversation. The original suffix stays after restore.
+  ids[N - 1] = 2;
+  assert(!park(e, &p, q, 0, 0));
+  assert(q->prompt.valid && parked_total(e, NULL, NULL, &count) == full);
+  assert(count == 1);
+  heads[0][n - 1] = 55;
+  assert(!unpark_prompt(e, q, 0));
+  assert(q->valid && !q->prompt.valid && q->bytes == continuation);
+  assert(s->valid && s->len == n && s->first == 29 && s->has_logits);
+  assert(s->logits[0] == 17 && heads[0][n - 1] == 11 && !s->tail);
+  drop_parked(q);
+  q = save(e, 1);
+  assert(q->prompt.valid && !s->valid);
+
+  // Adding a second conversation can evict just the prompt. It must
+  // not evict the first continuation to keep that prompt.
+  parked *b = save(e, 2);
+  assert(!q->prompt.valid && q->valid && b->valid && q->bytes == continuation);
+  assert(parked_total(e, NULL, NULL, &count) == 2 * continuation -
+                                              2 * cache_bytes(e, PAGE_IDS));
+  assert(count == 2);
+  drop_parked(q);
+  drop_parked(b);
+  e->tail_part_count = 0;
+  e->tail_bytes = 0;
+  e->options.park_bytes = 1 << 20;
+  memset(heads[0], 3, sizeof heads[0]);
 }
 
 int main(void) {
@@ -36,6 +106,7 @@ int main(void) {
   memset(heads[0], 3, N);
   memset(heads[1], 5, N);
   memset(pooled, 7, sizeof pooled);
+  test_prompts(e);
   parked *a = save(e, 1);
   // Identical tokens, divergent pooled index in the second page.
   pooled[PAGE_IDS / 4] = 9;
@@ -90,7 +161,7 @@ int main(void) {
   parked *keep = save(e, 1);
   ids[N - 1] = 2;
   point p = {.ids = ids, .len = N, .carry = carry};
-  assert(!park(e, &p, keep, 0));
+  assert(!park(e, &p, keep, 0, 0));
   assert(parked_total(e, NULL, NULL, &count) == keep->bytes && count == 1);
   assert(keep->valid && keep->pages[0]->refs == 1);
   e->options.park_count = MAX_PARKED;
@@ -98,7 +169,7 @@ int main(void) {
   for (uint32_t i = 2; i <= MAX_PARKED; ++i)
     save(e, i);
   ids[N - 1] = MAX_PARKED + 1;
-  assert(!park(e, &p, keep, 1));
+  assert(!park(e, &p, keep, 1, 0));
   assert(keep->pages[0]->refs == MAX_PARKED + 1);
   drop_parked(keep);
   parked_total(e, NULL, NULL, &count);
