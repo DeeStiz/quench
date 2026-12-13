@@ -28,3 +28,4 @@ chat-request-test
 engine-abi-test
 http-body-test
 draft-config-test
+forward-trace-test
