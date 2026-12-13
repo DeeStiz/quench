@@ -23,17 +23,54 @@ static parked *save(qwen4_engine *e, uint32_t branch) {
   abort();
 }
 
+static void test_mark_transfer(qwen4_engine *e) {
+  snapshot *m = &e->marks[0];
+  uint8_t initial = 87, *state = &initial;
+  take_into(e, e->marks, MARKS, ids, PAGE_IDS + 1, 0, 0, carry, &state, 0);
+  assert(m->valid);
+  uint8_t *data = m->data;
+  uint32_t n = m->len;
+  ids[N - 1] = 1;
+  point p = {.ids = ids, .len = N, .carry = carry};
+  // A mark at the incoming branch point must remain resident.
+  assert(!park(e, &p, NULL, 0, n));
+  uint32_t count;
+  assert(parked_total(e, NULL, NULL, &count) && count == 1);
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i)
+    if (e->parks[i].valid) {
+      snapshot *saved = &e->parks[i].marks[0];
+      assert(saved->valid && saved->data != data && *saved->data == initial);
+      drop_parked(&e->parks[i]);
+    }
+  assert(m->valid && m->data == data);
+
+  // A switch can transfer the same allocation in both directions. The
+  // partial restore between them has to make an independent copy.
+  parked *q = save(e, 1);
+  snapshot *k = &q->marks[0];
+  assert(k->data == data && k->valid && !m->valid && !m->data);
+  assert(!unpark_to(e, q, n, 0));
+  assert(m->valid && k->valid && m->data != data && k->data == data);
+  *m->data = 21;
+  assert(*k->data == initial);
+  assert(!unpark_to(e, q, n, 1));
+  assert(!k->data && m->valid && m->data == data);
+  drop_parked(q);
+  assert(*m->data == initial && m->len == n);
+  release_snapshot(m);
+}
+
 static void test_prompts(qwen4_engine *e) {
   // One owned prompt, plus enough KV to keep a continuation. Use a
   // non-aligned length so the exact retry also needs its index tail.
   uint32_t n = N - 2;
   ids[N - 1] = 1;
-  uint8_t rolling = 73;
+  uint8_t rolling = 73, *state = &rolling;
   e->tail_parts[0] = (cache_part){.unit = 1};
   e->tail_part_count = 1;
   e->tail_bytes = 4;
   snapshot *s = &e->snapshots[0];
-  take_into(e, s, 1, ids, n, 0, 29, carry, &rolling);
+  take_into(e, s, 1, ids, n, 0, 29, carry, &state, 0);
   assert(s->valid);
   s->logits = calloc(VOCAB_IDS, sizeof *s->logits);
   assert(s->logits);
@@ -107,6 +144,7 @@ int main(void) {
   memset(heads[1], 5, N);
   memset(pooled, 7, sizeof pooled);
   test_prompts(e);
+  test_mark_transfer(e);
   parked *a = save(e, 1);
   // Identical tokens, divergent pooled index in the second page.
   pooled[PAGE_IDS / 4] = 9;

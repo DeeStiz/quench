@@ -808,18 +808,19 @@ static int state_copy(qd_engine *e, uint32_t bank, uint8_t *data, int save) {
 static void take_into(qd_engine *e, snapshot *pool, uint32_t n,
                       const uint32_t *ids, uint32_t len, uint32_t bank,
                       uint32_t first, const uint16_t *hidden,
-                      const uint8_t *rolling);
+                      uint8_t **rolling, int move);
 
 static void take_snapshot(qd_engine *e, const uint32_t *ids, uint32_t len,
                           uint32_t bank, uint32_t first, const uint16_t *hidden) {
-  take_into(e, e->snapshots, SNAPSHOTS, ids, len, bank, first, hidden, NULL);
+  take_into(e, e->snapshots, SNAPSHOTS, ids, len, bank, first, hidden, NULL, 0);
 }
 
-// rolling: a host copy of the state, or NULL to read the device's bank.
+// A consuming restore gives us the rolling state. A branch keeps its
+// copy. A new snapshot (no host state) reads the device bank.
 static void take_into(qd_engine *e, snapshot *pool, uint32_t n,
                       const uint32_t *ids, uint32_t len, uint32_t bank,
                       uint32_t first, const uint16_t *hidden,
-                      const uint8_t *rolling) {
+                      uint8_t **rolling, int move) {
   // Replace a snapshot of the same length (the same IDs: every valid
   // snapshot agrees with the trunk), else a free one, else the oldest.
   snapshot *s = NULL;
@@ -835,16 +836,20 @@ static void take_into(qd_engine *e, snapshot *pool, uint32_t n,
       if (pool[i].tick < s->tick)
         s = &pool[i];
   }
-  if (!s->data && !(s->data = malloc(e->state_bytes)))
+  if (!move && !s->data && !(s->data = malloc(e->state_bytes)))
     return;
   uint32_t *grown = realloc(s->ids, (size_t)len * sizeof *grown);
   if (!grown)
     return;
   s->ids = grown;
   s->valid = 0;
-  if (rolling)
-    memcpy(s->data, rolling, e->state_bytes);
-  else if (state_copy(e, bank, s->data, 1))
+  if (move) {
+    free(s->data);
+    s->data = *rolling;
+    *rolling = NULL;
+  } else if (rolling) {
+    memcpy(s->data, *rolling, e->state_bytes);
+  } else if (state_copy(e, bank, s->data, 1))
     return;
   memcpy(s->ids, ids, (size_t)len * sizeof *ids);
   s->len = len;
@@ -980,14 +985,14 @@ static int mark_in(const snapshot *s, const uint32_t *ids, uint32_t len) {
 }
 
 // Give the device's sequence parked q's save points up to len.
-static void adopt_marks(qd_engine *e, const parked *q, uint32_t len) {
+static void adopt_marks(qd_engine *e, parked *q, uint32_t len, int consuming) {
   for (uint32_t i = 0; i < MARKS; ++i)
     e->marks[i].valid = 0;
   for (uint32_t i = 0; i < MARKS; ++i) {
-    const snapshot *m = &q->marks[i];
+    snapshot *m = &q->marks[i];
     if (m->valid && m->len <= len)
       take_into(e, e->marks, MARKS, q->ids, m->len, m->bank, 0, m->hidden,
-                m->data);
+                &m->data, consuming);
   }
 }
 
@@ -1189,18 +1194,26 @@ static int park(qd_engine *e, const point *p, const parked *keep,
     drop_parked(q);
     return -1;
   }
+  // A prefix shared with the next request still needs its own copy.
+  // Defer moves until all allocations and reads have succeeded.
+  snapshot *transfer[MARKS] = {0};
   for (uint32_t i = 0, j = 0; i < MARKS; ++i) {
-    const snapshot *m = &e->marks[i];
+    snapshot *m = &e->marks[i];
     if (!mark_in(m, p->ids, p->len))
       continue;
-    snapshot *k = &q->marks[j++];
-    k->data = malloc(e->state_bytes);
+    snapshot *k = &q->marks[j];
+    if (m->len > retained)
+      transfer[j] = m;
+    else
+      k->data = malloc(e->state_bytes);
     k->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
-    if (!k->data || (e->tail_bytes && !k->tail)) {
+    if ((!transfer[j] && !k->data) || (e->tail_bytes && !k->tail)) {
       drop_parked(q);
       return 0;
     }
-    memcpy(k->data, m->data, e->state_bytes);
+    if (k->data)
+      memcpy(k->data, m->data, e->state_bytes);
+    ++j;
     if (tail_copy(e, m->len, k->tail, 1)) {
       drop_parked(q);
       return -1;
@@ -1218,6 +1231,12 @@ static int park(qd_engine *e, const point *p, const parked *keep,
     drop_parked(q);
     return -1;
   }
+  for (uint32_t i = 0; i < marks; ++i)
+    if (transfer[i]) {
+      q->marks[i].data = transfer[i]->data;
+      transfer[i]->data = NULL;
+      transfer[i]->valid = 0;
+    }
   q->tick = ++e->tick;
   q->valid = 1;
   return 0;
@@ -1244,14 +1263,15 @@ static int unpark(qd_engine *e, parked *q) {
   e->live_bank = q->bank;
   memcpy(e->live_carry, q->carry, sizeof e->live_carry);
   e->live_ok = 1;
-  adopt_marks(e, q, q->len);
+  adopt_marks(e, q, q->len, 1);
   drop_parked(q);
   return 0;
 }
 
 // Restore parked q's caches up to its save point at len; the device then
-// holds that prefix with its save points, and q stays parked.
-static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
+// holds that prefix with its save points. Move them only when the caller
+// will consume the parked slot immediately.
+static int unpark_to(qd_engine *e, parked *q, uint32_t len, int consuming) {
   if (cache_transfer(e, q, len, RESTORE, NULL))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   for (uint32_t i = 0; i < MARKS; ++i)
@@ -1262,7 +1282,7 @@ static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
   e->live_len = 0;
   for (uint32_t i = 0; i < SNAPSHOTS; ++i)
     e->snapshots[i].valid = 0;
-  adopt_marks(e, q, len);
+  adopt_marks(e, q, len, consuming);
   q->tick = ++e->tick;
   return 0;
 }
@@ -1271,7 +1291,7 @@ static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
 // request may branch, so leave the original continuation parked in that case.
 static int unpark_prompt(qd_engine *e, parked *q, int consuming) {
   snapshot *s = &q->prompt;
-  if (unpark_to(e, q, s->len))
+  if (unpark_to(e, q, s->len, consuming))
     return -1;
   if (tail_copy(e, s->len, s->tail, 0))
     return fail(e->error, sizeof e->error, "cannot restore the parked prompt");
@@ -1401,7 +1421,7 @@ select:
       return fail(e->error, sizeof e->error, "cannot park the conversation");
     if (best) {
       int rc = exact ? unpark_prompt(e, best, consuming)
-                     : consuming ? unpark(e, best) : unpark_to(e, best, best_len);
+                     : consuming ? unpark(e, best) : unpark_to(e, best, best_len, 0);
       if (rc)
         return -1;
       unparked = 1;
@@ -1511,7 +1531,7 @@ select:
       qd_decoder_state(d, &position, &bank, &older, &last);
       if (stop < count) {
         // The head learns this last row with the next segment's first ID.
-        take_into(e, e->marks, MARKS, ids, stop, bank, 0, hidden, NULL);
+        take_into(e, e->marks, MARKS, ids, stop, bank, 0, hidden, NULL, 0);
         qd_decoder_carry(d, hidden);
       }
       from_at = stop;
