@@ -1553,6 +1553,16 @@ static void select_attention_blocks(qd_model *m, uint32_t combined,
        1024);
 }
 
+static void partition_gate(qd_model *m, uint32_t partial, uint32_t query,
+                           uint32_t gated, uint32_t parts, uint32_t rows) {
+  if (m->fast_decode)
+    OP(m, "attention_masked_gate4", B(partial, query, gated), P(parts), 8,
+       rows * 16, 1, 256);
+  else
+    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
+       rows * 16, 1, 32);
+}
+
 // Stage.attention once more than 512 index blocks exist: score the blocks
 // with the rows' index queries, select up to 512 and attend over them.
 static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
@@ -1574,8 +1584,7 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     uint32_t gated = alloc(m, PADDED * 4096 * 2);
     OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
        P(start, rows, m->capacity, parts), 2, rows, parts, 128);
-    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
-       rows * 16, 1, 32);
+    partition_gate(m, partial, query, gated, parts, rows);
     return gated;
   }
   if (m->picked_parts && rows <= QD_VERIFY_ROWS) {
@@ -1588,8 +1597,7 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     else
       OP(m, "attention_picked_partition", B(q, a->keys, a->values, picks, partial),
          P(start, rows, m->capacity, parts), 16, rows, parts, 32);
-    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
-       rows * 16, 1, 32);
+    partition_gate(m, partial, query, gated, parts, rows);
     return gated;
   }
   uint32_t masked = masked_partitions(m, rows, total);
@@ -1605,8 +1613,7 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
     OP(m, "attention_masked_partition",
        B(q, a->keys, a->values, mask, partial),
        P(start, rows, m->capacity, splits), 16, rows, splits, 32);
-    OP(m, "attention_masked_gate", B(partial, query, gated), P(splits), 256,
-       rows * 16, 1, 32);
+    partition_gate(m, partial, query, gated, splits, rows);
   } else {
     OP(m, "attention_partial", B(q, a->keys, a->values, picks, partial),
        P(start, rows, m->capacity), 16, rows, 8, 32);
@@ -1662,8 +1669,7 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
       uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
       OP(m, "attention_picked_gqa_q4", B(q, a->keys, a->values, picks, partial),
          P(start, rows, m->capacity, parts), 2, rows, parts, 128);
-      OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
-         rows * 16, 1, 32);
+      partition_gate(m, partial, query, gated, parts, rows);
     }
     return linear_large(m, gated, &a->o, rows, IN_ATTENTION);
   }
@@ -1714,8 +1720,7 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
       OP(m, "attention_picked_gqa_q4",
          B(q, a->keys, a->values, m->dummy, partial),
          P(start, rows, m->capacity, parts), 2, rows, parts, 128);
-      OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
-         rows * 16, 1, 32);
+      partition_gate(m, partial, query, gated, parts, rows);
     } else {
       OP(m, "attention_dense_vector_q4",
          B(q, a->keys, a->values, query, gated), P(start, m->capacity), 16,
@@ -1749,8 +1754,7 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
     OP(m, "attention_masked_partition",
        B(q, a->keys, a->values, m->dummy, partial),
        P(start, rows, m->capacity, parts, 1), 16, rows, parts, 32);
-    OP(m, "attention_masked_gate", B(partial, query, gated), P(parts), 256,
-       rows * 16, 1, 32);
+    partition_gate(m, partial, query, gated, parts, rows);
   } else {
     OP(m, "attention_dense_vector", B(q, a->keys, a->values, query, gated),
        P(start, m->capacity), 16, rows, 1, 1024);

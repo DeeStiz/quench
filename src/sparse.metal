@@ -1015,6 +1015,34 @@ kernel void attention_masked_gate(device const float *partial, device const B *q
     out[head * 256 + column] = B(value / sum) * gate_probability(query[head * 512 + 256 + column]);
 }
 
+// Eight SIMD groups cover 32 adjacent channels of one head. Reuse the
+// partition maximum, weights and denominator for four channels. The 258-float
+// stride does not keep float4 loads aligned on odd partitions.
+kernel void attention_masked_gate4(device const float *partial, device const B *query,
+    device B *out, PARAM, GROUP, LANE, uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint column = (g.x * 8 + sg) * 4, head = g.y, parts = p[0];
+  uint base = head * parts * 258;
+  float peak = -FLT_MAX;
+  for (uint s = lane; s < parts; s += 32)
+    peak = max(peak, partial[base + s * 258 + 256]);
+  peak = simd_max(peak);
+  float sum = 0, value[4] = {};
+  for (uint s = lane; s < parts; s += 32) {
+    uint at = base + s * 258;
+    float w = fast::exp(partial[at + 256] - peak);
+    sum = fma(w, partial[at + 257], sum);
+    for (uint j = 0; j < 4; ++j)
+      value[j] = fma(w, partial[at + column + j], value[j]);
+  }
+  sum = simd_sum(sum);
+  for (uint j = 0; j < 4; ++j) {
+    float v = simd_sum(value[j]);
+    if (lane == j)
+      out[head * 256 + column + j] = B(v / sum) *
+          gate_probability(query[head * 512 + 256 + column + j]);
+  }
+}
+
 // Short dense attention uses MLX's one-pass vector layout. A SIMD group
 // visits every 32nd key and each lane holds eight consecutive head channels.
 kernel void attention_dense_vector(device const B *q, device const B *k,
