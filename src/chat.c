@@ -288,6 +288,55 @@ static int test_command(const json_t *fn) {
   return ok;
 }
 
+// Mixed catalogs permit writes. Only shorten the first lookup of one
+// user-named source file, before any code, decisions or edits in history.
+static int first_lookup(const json_t *messages, const json_t *fn, const char *path) {
+  size_t user = json_array_size(messages) - 3;
+  for (size_t i = 0; i < user; i++) {
+    json_t *role = json_object_get(json_array_get(messages, i), "role");
+    if (!exact(role, "system") && !exact(role, "developer")) return 0;
+  }
+  json_t *m = json_array_get(messages, user);
+  json_t *content = json_object_get(m, "content");
+  if (!exact(json_object_get(m, "role"), "user") || !json_is_string(content) ||
+      !file_list(path) || strstr(path, "..")) return 0;
+  size_t n = strcspn(path, "\n");
+  if (path[n] && path[n + 1]) return 0;
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  size_t len = n - (size_t)(base - path);
+  if (!len || !isalpha((unsigned char)*base) || !memchr(base, '.', len)) return 0;
+  char file[257];
+  memcpy(file, base, len);
+  file[len] = 0;
+  const char *s = json_string_value(content);
+  const char *hit = strstr(s, file);
+  const char *chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+  if (!hit || (hit != s && strchr(chars, hit[-1]))) return 0;
+  const char *end = hit + len;
+  if (*end == '.' && (!end[1] || isspace((unsigned char)end[1]))) end++;
+  if (*end && strchr(chars, *end)) return 0;
+
+  json_t *args = json_object_get(fn, "arguments");
+  json_t *parsed = json_is_string(args)
+      ? json_loadb(json_string_value(args), json_string_length(args), JSON_REJECT_DUPLICATES, NULL)
+      : NULL;
+  if (parsed) args = parsed;
+  json_t *name = json_object_get(fn, "name");
+  char expected[288];
+  int match = 0;
+  if (exact(name, "glob")) {
+    snprintf(expected, sizeof expected, "**/%s", file);
+    json_t *pattern = json_object_get(args, "pattern");
+    match = exact(pattern, expected) || exact(pattern, file);
+  } else if (exact(name, "shell") || exact(name, "bash")) {
+    snprintf(expected, sizeof expected, "rg --files -g %s", file);
+    match = exact(json_object_get(args, "command"), expected);
+  }
+  json_decref(parsed);
+  return match;
+}
+
 uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
                         const char **step) {
   *step = "full";
@@ -311,18 +360,26 @@ uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
       !json_is_string(text) || json_string_length(text) > 4096 ||
       json_string_length(text) != strlen(json_string_value(text))) return 0;
 
-  // Never force a short decision when the next action can modify code.
+  // Treat unknown tools as write-capable.
   size_t i;
   json_t *tool;
-  int can_read = 0;
+  int can_read = 0, mixed = 0, path_read = 0;
   json_array_foreach(tools, i, tool) {
     json_t *name = json_object_get(json_object_get(tool, "function"), "name");
-    if (exact(name, "read")) can_read = 1;
-    else if (!exact(name, "glob") && !exact(name, "grep") && !exact(name, "list"))
-      return 0;
+    if (exact(name, "read")) {
+      can_read = 1;
+      json_t *params = json_object_get(json_object_get(tool, "function"), "parameters");
+      path_read = json_object_get(json_object_get(params, "properties"), "path") != NULL;
+    } else if (!exact(name, "glob") && !exact(name, "grep") && !exact(name, "list"))
+      mixed = 1;
   }
   json_t *fn = json_object_get(call, "function");
   json_t *name = json_object_get(fn, "name");
+  if (mixed) {
+    if (!path_read || !first_lookup(messages, fn, json_string_value(text))) return 0;
+    *step = "lookup";
+    return 96;
+  }
   if (can_read && (exact(name, "glob") || exact(name, "list")) &&
       file_list(json_string_value(text))) {
     *step = "navigation";

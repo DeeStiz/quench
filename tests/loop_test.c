@@ -33,6 +33,28 @@ static void step_tests(void) {
   assert(qc_step_budget(messages, tools, &step) == 96 && !strcmp(step, "navigation"));
   json_array_append_new(tools, json_pack("{s:{s:s}}", "function", "name", "edit"));
   assert(!qc_step_budget(messages, tools, &step));
+  json_object_set_new(json_array_get(messages, 0), "content", json_string("Fix sched.S. Run tests."));
+  json_object_set_new(json_object_get(json_array_get(tools, 0), "function"), "parameters",
+                      json_pack("{s:{s:{}}}", "properties", "path"));
+  json_object_set_new(fn, "arguments", json_string("{\"pattern\":\"**/sched.S\"}"));
+  assert(!qc_step_budget(messages, tools, &step)); // two paths
+  json_object_set_new(last, "content", json_string("/work/boot/sched.S\n"));
+  assert(qc_step_budget(messages, tools, &step) == 96 && !strcmp(step, "lookup"));
+  json_object_set_new(fn, "name", json_string("shell"));
+  json_object_set_new(fn, "arguments", json_pack("{s:s}", "command", "rg --files -g sched.S"));
+  assert(qc_step_budget(messages, tools, &step) == 96);
+  json_object_set_new(fn, "arguments", json_pack("{s:s}", "command", "rg --files -g sched.S && make"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_object_set_new(fn, "arguments", json_pack("{s:s}", "command", "rg --files -g sched.S"));
+  json_array_insert_new(messages, 0, json_pack("{s:s}", "role", "assistant"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_array_remove(messages, 0);
+  json_object_set_new(json_array_get(messages, 0), "content", json_string("Fix other_sched.S"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_object_set_new(last, "content", json_string("PASS"));
+  json_object_set_new(fn, "name", json_string("run_tests"));
+  assert(!qc_step_budget(messages, tools, &step));
+  json_object_set_new(fn, "name", json_string("glob"));
   json_array_remove(tools, 1);
   json_object_set_new(last, "content", json_string("src/foo.c:42: check bounds"));
   assert(!qc_step_budget(messages, tools, &step));
