@@ -4,7 +4,49 @@ December 13, 2026 on a 48 GiB M5 Max, starting at `f9367c6`. These are local
 adaptations of ideas in [mlx-serve #1692](https://github.com/ddalcu/mlx-serve/pull/1692),
 [#1688](https://github.com/ddalcu/mlx-serve/pull/1688) and
 [#1687](https://github.com/ddalcu/mlx-serve/pull/1687). The tests use Quench's
-single active sequence. No prototype is enabled in the shipped engine.
+single active sequence. Only the shared parking work advanced to production.
+The fixed-prefix prototype and production implementation are measured separately.
+
+## Production Qwen4 parking
+
+With parking enabled, [the engine](native-engine.md#parked-qwen4-pages)
+automatically shares whole 2,048-position pages after checking both the
+token history and the bytes in every cache part. It can retain multiple
+unrelated histories, release the first page owner, and restore a full history
+or a save point. Rolling state and incomplete pages remain independent.
+One device sequence is active at a time. Continuous batching remains future
+work. The MTP scratch change was not tested on the DFlash2 service.
+
+The following fresh-process runs compare unmodified `f9367c6` with the
+production code using the same Metal library, model and 16,384-ID prefix as
+the [prototype](#shared-storage-for-parked-conversations). Each row used
+stock, candidate, candidate, stock. Timings sum ten requests per process.
+Footprint is the highest process peak in each pair from macOS `time -l`.
+
+| Workload | Peak parked MiB, stock → shared | Saved | Peak process MiB, stock → shared | Parking and restore ms, stock → shared |
+| --- | ---: | ---: | ---: | ---: |
+| Four parked, one active, continuations | 1,308.1 → 978.1 | 330 MiB (25.2%) | 4,418.3 → 3,541.6 | 309, 231 → 173, 165 |
+| Eight parked, forks | 2,614.8 → 1,844.8 | 770 MiB (29.4%) | 4,845.6 → 3,966.2 | 193, 210 → 172, 156 |
+
+Each replay matched its saved reference for all 160 generated IDs, proposed
+and accepted counts, reuse sources and restored lengths. All five returning
+continuations restored 16,696 positions. There were no swapouts during these
+processes. `pmset -g therm` reported no thermal warnings at either boundary.
+Two pairs establish the storage difference for these inputs. They give limited
+timing evidence. The new implementation also releases the old spare allocation,
+so the process peak reduction includes more than the shared pages.
+
+For a repeatable correctness check, run `make parking-pages-test` and the
+[GPU comparisons](benchmarks.md#qwen4-parking-comparisons). The host test
+covers mismatched bytes with equal IDs, partial-page reads, eviction and an
+exchange at the 16-slot cap. The GPU branch test passed with both NVFP4 MTP
+and NVFP4 DFlash2. It checks a tight budget against a wider one, including
+a switch to an unrelated prompt. The BF16 MTP parking tests also passed at
+256 and 2,048 rows, including a larger 2,048-row case. The four-conversation
+replay completed 100 turns, with the main sequence reaching 40,051 IDs and a
+rewritten history resuming at 16,384. The production build passed the portable
+suite, 1,152,344 tokenizer cases, 32 chat renders and six parses. The later
+tokenization section reports separate counts from the experimental build.
 
 ## Four KV address ranges
 
@@ -71,6 +113,8 @@ text and IDs by default.
 
 ## Shared storage for parked conversations
 
+**Initial fixed-prefix prototype.** See [production results](#production-qwen4-parking) above for the dynamic implementation.
+
 This measures one immutable copy of the first 16,384 positions in host memory.
 Each subsequent save compares the actual K, V and pooled index bytes before
 storing only the suffix. Restores copy both pieces into the contiguous device
@@ -105,6 +149,8 @@ a general latency improvement. All stream samples reported thermal state 0.
 There were no host swapouts within any measured process in these trials.
 
 ## Measurement details
+
+The settings below describe the initial experiments. Production replays used the same stream configuration and five-second intervals.
 
 * Qwen4-35B-A3B-abliterated-oQ4-mtp with Qwen4-35B-A3B-Dflash2, NVFP4 KV,
   2,048-row chunks, greedy decoding and eight-token copy lookup. The generator

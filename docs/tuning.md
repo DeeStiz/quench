@@ -31,6 +31,11 @@ Both executables accept `--explain` to print the applied configuration on stderr
 
 The first three apply calibrated chunks only through 4,096 prompt IDs. Memory mode uses the smaller allocation across lengths. The server caps the default parked conversation budget at one sixth of physical memory, or one thirty-second in memory mode. This does not increase the normal budget or guarantee the checkpoint fits.
 
+The Qwen4 parking budget counts identical full prefix pages once across
+parked conversations. The actual process peak can include a temporary exchange,
+allocator overhead and the live device cache. Sharing does not raise the model
+context limit. See [parking measurements](qwen4-sparse-trials.md).
+
 ## Context capacity
 
 At startup the server sizes each registered model independently. Qwen4 with NVFP4 KV gets 131,072 positions when Metal reports Apple10 support, unified memory, at least 48 GiB physical RAM and a recommended working set of at least 36 GiB. The combined on-disk safetensors sizes of the target and any configured drafter must leave at least 12 GiB of physical RAM and 3 GiB of the recommended working set. This is a conservative eligibility rule, not a measurement of free memory. It uses the same checks for base, Pro, Max and Ultra.

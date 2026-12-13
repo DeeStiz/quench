@@ -29,7 +29,7 @@ int stage_open(const char *path);
 void stage_close(void);
 
 enum { VOCAB_IDS = 248320, LAYERS = 40, LIMIT = QD_POSITION_LIMIT, MAX_CHUNKS = LIMIT + 1,
-       SNAPSHOTS = 4, MAX_PARKED = 16,
+       SNAPSHOTS = 4, MAX_PARKED = 16, PARK_SLOTS = MAX_PARKED + 1,
        STATE_PARTS = 2 * LAYERS + 1 + 2 * QD_DFLASH_LAYERS,
        // Save points: the rolling state every MARK_EVERY positions of a
        // prefill, so a prompt that shares only part of a conversation
@@ -63,13 +63,22 @@ typedef struct {
   int valid;
 } snapshot;
 
-// A conversation's state in host memory: the rolling state of bank, then the
-// position-indexed caches for its len IDs; carry is the last row's residual.
+// Only complete pages can be shared. The page boundary must align with
+// pooled index rows (four positions). References change on the engine thread.
+enum { PAGE_IDS = 2048, PARK_PAGES = QD_POSITION_LIMIT / PAGE_IDS };
+typedef struct {
+  uint32_t refs;
+  uint8_t data[];
+} cache_page;
+
+// Rolling state and the last incomplete page stay private. A saved page
+// contains all heads of every position-indexed part, including the MTP head.
 typedef struct {
   uint32_t *ids, len, bank;
   uint8_t *data;
   uint8_t *tail;
-  uint64_t bytes, cap, tick;
+  cache_page *pages[PARK_PAGES];
+  uint64_t bytes, tick; // logical size before sharing
   uint16_t carry[8192];
   int valid;
   snapshot marks[MARKS]; // save points inside it (no IDs: a prefix of ids)
@@ -110,9 +119,8 @@ struct qwen4_engine {
   cache_part tail_parts[2 * (LAYERS + 1)];
   uint32_t tail_part_count;
   uint64_t tail_bytes;
-  uint8_t *park_spare;
-  uint64_t park_spare_cap;
-  parked parks[MAX_PARKED];
+  // One temporary slot while exchanging a parked and live conversation.
+  parked parks[PARK_SLOTS];
   char error[512];
 };
 
@@ -766,38 +774,62 @@ static uint64_t cache_bytes(const qd_engine *e, uint32_t len) {
   return bytes;
 }
 
-// Copy the caches for len positions out of the device (save) or in, in parallel
-// across cache parts. data is laid out for stored positions (stored >= len).
-static int cache_copy(qd_engine *e, uint32_t len, uint32_t stored,
-                      uint8_t *data, int save) {
-  uint64_t offsets[CACHE_PARTS];
-  uint8_t *bufs[CACHE_PARTS];
-  uint64_t off = 0;
+// Compare the actual bytes as well as the IDs. Different prefill chunk
+// boundaries can change a cache even when the token prefix is identical.
+enum cache_action { COMPARE, SAVE, RESTORE };
+static int cache_transfer(qd_engine *e, parked *q, uint32_t len,
+                          enum cache_action action, uint32_t *matched) {
+  uint32_t full = q->len / PAGE_IDS, tail = q->len % PAGE_IDS;
+  uint32_t pages = (len + PAGE_IDS - 1) / PAGE_IDS;
+  uint64_t offsets[2][CACHE_PARTS], sizes[2] = {0};
+  uint8_t *buffers[CACHE_PARTS];
+  uint32_t equal[CACHE_PARTS];
   for (uint32_t i = 0; i < e->part_count; ++i) {
     const cache_part *c = &e->parts[i];
-    bufs[i] = stage_data(c->handle);
-    if (!bufs[i])
+    buffers[i] = stage_data(c->handle);
+    if (!buffers[i])
       return -1;
-    offsets[i] = off;
-    uint64_t step = (stored + c->per - 1) / c->per * c->unit;
-    off += c->heads * step;
+    equal[i] = pages;
+    for (int last = 0; last < 2; ++last) {
+      uint32_t n = last ? tail : PAGE_IDS;
+      offsets[last][i] = sizes[last];
+      sizes[last] += c->heads * ((n + c->per - 1) / c->per) * c->unit;
+    }
   }
-  const cache_part *parts = e->parts;
-  const uint64_t *offs = offsets;
-  uint8_t *const *ptrs = bufs;
+  const uint64_t (*off)[CACHE_PARTS] = offsets;
+  uint8_t *const *ptrs = buffers;
+  uint32_t *same = equal;
   dispatch_apply(e->part_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
-    const cache_part *c = &parts[i];
-    uint8_t *buffer = ptrs[i];
-    uint8_t *dst = data + offs[i];
-    uint64_t bytes = (len + c->per - 1) / c->per * c->unit;
-    uint64_t step = (stored + c->per - 1) / c->per * c->unit;
-    for (uint32_t h = 0; h < c->heads; ++h, dst += step) {
-      if (save)
-        memcpy(dst, buffer + h * c->stride, bytes);
-      else
-        memcpy(buffer + h * c->stride, dst, bytes);
+    const cache_part *c = &e->parts[i];
+    uint64_t span = PAGE_IDS / c->per * c->unit;
+    for (uint32_t j = 0; j < pages; ++j) {
+      int last = j == full;
+      if (!last && action == SAVE && q->pages[j]->refs > 1)
+        continue;
+      uint8_t *host = last ? q->data + e->state_bytes : q->pages[j]->data;
+      uint64_t step = last ? (tail + c->per - 1) / c->per * c->unit : span;
+      uint32_t count = len - j * PAGE_IDS;
+      uint64_t bytes = count < PAGE_IDS ? (count + c->per - 1) / c->per * c->unit : span;
+      for (uint32_t h = 0; h < c->heads; ++h) {
+        uint8_t *a = host + off[last][i] + h * step;
+        uint8_t *b = ptrs[i] + h * c->stride + j * span;
+        if (action == SAVE)
+          memcpy(a, b, bytes);
+        else if (action == RESTORE)
+          memcpy(b, a, bytes);
+        else if (memcmp(a, b, bytes)) {
+          same[i] = j;
+          return;
+        }
+      }
     }
   });
+  if (matched) {
+    *matched = pages;
+    for (uint32_t i = 0; i < e->part_count; ++i)
+      if (equal[i] < *matched)
+        *matched = equal[i];
+  }
   return 0;
 }
 
@@ -822,17 +854,12 @@ static int tail_copy(qd_engine *e, uint32_t len, uint8_t *tail, int save) {
   return 0;
 }
 
-static void drop_parked(qd_engine *e, parked *p) {
+static void drop_parked(parked *p) {
   free(p->ids);
-  if (p->data) {
-    if (e && p->cap > e->park_spare_cap && p->cap <= e->options.park_bytes) {
-      free(e->park_spare);
-      e->park_spare = p->data;
-      e->park_spare_cap = p->cap;
-    } else {
-      free(p->data);
-    }
-  }
+  free(p->data);
+  for (uint32_t i = 0; i < p->len / PAGE_IDS; ++i)
+    if (p->pages[i] && !--p->pages[i]->refs)
+      free(p->pages[i]);
   free(p->tail);
   for (uint32_t i = 0; i < MARKS; ++i) {
     free(p->marks[i].data);
@@ -858,14 +885,36 @@ static void adopt_marks(qd_engine *e, const parked *q, uint32_t len) {
   }
 }
 
-// Bytes and count of the parked conversations other than skip.
+// Count each page once at its position. The incoming conversation already
+// pays for its pages. A full restore releases skip, a save-point restore
+// retains it. Recompute after each eviction as the last owner may change.
 static uint64_t parked_total(const qd_engine *e, const parked *skip,
-                             uint32_t *count) {
-  uint64_t bytes = 0;
+                             const parked *incoming, uint32_t *count) {
+  uint64_t bytes = 0, page = cache_bytes(e, PAGE_IDS);
   *count = 0;
-  for (uint32_t i = 0; i < MAX_PARKED; ++i)
-    if (e->parks[i].valid && &e->parks[i] != skip)
-      bytes += e->parks[i].bytes, ++*count;
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
+    const parked *p = &e->parks[i];
+    if (!p->valid || p == skip)
+      continue;
+    bytes += p->bytes;
+    ++*count;
+    for (uint32_t j = 0; j < p->len / PAGE_IDS; ++j) {
+      cache_page *v = p->pages[j];
+      if (v->refs == 1)
+        continue;
+      if (incoming && incoming->pages[j] == v) {
+        bytes -= page;
+        continue;
+      }
+      for (uint32_t k = 0; k < i; ++k) {
+        const parked *prior = &e->parks[k];
+        if (prior != skip && prior->valid && prior->pages[j] == v) {
+          bytes -= page;
+          break;
+        }
+      }
+    }
+  }
   return bytes;
 }
 
@@ -897,7 +946,8 @@ static point resident(const qd_engine *e) {
 // Copy the resident conversation to host memory before a request overwrites
 // it. Skipped (0) when it is short or does not fit; -1 on a device error.
 // keep (the copy the request will restore) is never dropped.
-static int park(qd_engine *e, const point *p, const parked *keep) {
+static int park(qd_engine *e, const point *p, const parked *keep,
+                int consuming) {
   const qd_engine_options *o = &e->options;
   if (p->len < PARK_MIN)
     return 0;
@@ -909,55 +959,78 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
   if (bytes > o->park_bytes)
     return 0;
   // An earlier copy of the same conversation is superseded.
-  for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
     parked *q = &e->parks[i];
     if (q != keep && q->valid && q->len <= p->len &&
         prefix_of(q->ids, q->len, p->ids, p->len))
-      drop_parked(e, q);
+      drop_parked(q);
   }
   uint32_t limit = o->park_count < MAX_PARKED ? o->park_count : MAX_PARKED, count;
-  // keep is restored and freed right after, so it does not count.
-  while (parked_total(e, keep, &count) + bytes > o->park_bytes || count >= limit) {
+  parked *q = NULL, *peer = NULL;
+  uint32_t shared = 0;
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
+    parked *other = &e->parks[i];
+    if (!other->valid) {
+      q = other;
+      continue;
+    }
+    uint32_t n = 0;
+    while (n + PAGE_IDS <= p->len && n + PAGE_IDS <= other->len &&
+           !memcmp(p->ids + n, other->ids + n, PAGE_IDS * sizeof *p->ids))
+      n += PAGE_IDS;
+    if (n > shared)
+      peer = other, shared = n;
+  }
+  if (!q)
+    return 0;
+  q->len = p->len;
+  uint32_t matched = 0;
+  if (peer && cache_transfer(e, peer, shared, COMPARE, &matched)) {
+    drop_parked(q);
+    return -1;
+  }
+  // Pin before eviction, even if the peer itself is the oldest entry.
+  for (uint32_t j = 0; j < matched; ++j) {
+    q->pages[j] = peer->pages[j];
+    ++q->pages[j]->refs;
+  }
+  while (parked_total(e, consuming ? keep : NULL, q, &count) + bytes > o->park_bytes ||
+         count >= limit) {
     parked *oldest = NULL;
-    for (uint32_t i = 0; i < MAX_PARKED; ++i)
+    for (uint32_t i = 0; i < PARK_SLOTS; ++i)
       if (&e->parks[i] != keep && e->parks[i].valid &&
           (!oldest || e->parks[i].tick < oldest->tick))
         oldest = &e->parks[i];
-    if (!oldest)
+    if (!oldest) {
+      drop_parked(q);
       return 0;
-    drop_parked(e, oldest);
+    }
+    drop_parked(oldest);
   }
-  parked *q = NULL;
-  for (uint32_t i = 0; i < MAX_PARKED && !q; ++i)
-    if (!e->parks[i].valid)
-      q = &e->parks[i];
-  if (!q)
-    return 0;
-  uint64_t main_bytes = e->state_bytes + cache_bytes(e, p->len);
+  for (uint32_t j = matched; j < p->len / PAGE_IDS; ++j) {
+    q->pages[j] = malloc(sizeof(cache_page) + cache_bytes(e, PAGE_IDS));
+    if (!q->pages[j]) {
+      drop_parked(q);
+      return 0;
+    }
+    q->pages[j]->refs = 1;
+  }
   q->ids = malloc((size_t)p->len * sizeof *q->ids);
-  if (e->park_spare && e->park_spare_cap >= main_bytes) {
-    q->data = e->park_spare;
-    q->cap = e->park_spare_cap;
-    e->park_spare = NULL;
-    e->park_spare_cap = 0;
-  } else {
-    q->data = malloc(main_bytes);
-    q->cap = q->data ? main_bytes : 0;
-  }
+  q->data = malloc(e->state_bytes + cache_bytes(e, p->len % PAGE_IDS));
   q->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
   if (!q->ids || !q->data || (e->tail_bytes && !q->tail)) {
-    drop_parked(e, q);
+    drop_parked(q);
     return 0;
   }
   if (p->rolling)
     memcpy(q->data, p->rolling, e->state_bytes);
   else if (state_copy(e, p->bank, q->data, 1)) {
-    drop_parked(e, q);
+    drop_parked(q);
     return -1;
   }
-  if (cache_copy(e, p->len, p->len, q->data + e->state_bytes, 1) ||
+  if (cache_transfer(e, q, p->len, SAVE, NULL) ||
       tail_copy(e, p->len, q->tail, 1)) {
-    drop_parked(e, q);
+    drop_parked(q);
     return -1;
   }
   for (uint32_t i = 0, j = 0; i < MARKS; ++i) {
@@ -968,12 +1041,12 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
     k->data = malloc(e->state_bytes);
     k->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
     if (!k->data || (e->tail_bytes && !k->tail)) {
-      drop_parked(e, q);
+      drop_parked(q);
       return 0;
     }
     memcpy(k->data, m->data, e->state_bytes);
     if (tail_copy(e, m->len, k->tail, 1)) {
-      drop_parked(e, q);
+      drop_parked(q);
       return -1;
     }
     memcpy(k->hidden, m->hidden, sizeof k->hidden);
@@ -983,7 +1056,6 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
   }
   memcpy(q->ids, p->ids, (size_t)p->len * sizeof *q->ids);
   memcpy(q->carry, p->carry, sizeof q->carry);
-  q->len = p->len;
   q->bank = p->bank;
   q->bytes = bytes;
   q->tick = ++e->tick;
@@ -995,7 +1067,7 @@ static int park(qd_engine *e, const point *p, const parked *keep) {
 // device and the decoder continues from its end.
 static int unpark(qd_engine *e, parked *q) {
   if (state_copy(e, q->bank, q->data, 0) ||
-      cache_copy(e, q->len, q->len, q->data + e->state_bytes, 0) ||
+      cache_transfer(e, q, q->len, RESTORE, NULL) ||
       tail_copy(e, q->len, q->tail, 0))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   for (uint32_t i = 0; i < MARKS; ++i)
@@ -1013,14 +1085,14 @@ static int unpark(qd_engine *e, parked *q) {
   memcpy(e->live_carry, q->carry, sizeof e->live_carry);
   e->live_ok = 1;
   adopt_marks(e, q, q->len);
-  drop_parked(e, q);
+  drop_parked(q);
   return 0;
 }
 
 // Restore parked q's caches up to its save point at len; the device then
 // holds that prefix with its save points, and q stays parked.
 static int unpark_to(qd_engine *e, parked *q, uint32_t len) {
-  if (cache_copy(e, len, q->len, q->data + e->state_bytes, 0))
+  if (cache_transfer(e, q, len, RESTORE, NULL))
     return fail(e->error, sizeof e->error, "cannot restore a parked conversation");
   for (uint32_t i = 0; i < MARKS; ++i)
     if (q->marks[i].valid && q->marks[i].len <= len &&
@@ -1100,7 +1172,7 @@ select:
     // The whole of a parked conversation, or one of its save points.
     parked *best = NULL;
     uint32_t best_len = start;
-    for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+    for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
       parked *p = &e->parks[i];
       if (!p->valid)
         continue;
@@ -1121,7 +1193,7 @@ select:
     uint32_t share = 0;
     while (share < here.len && share < count && here.ids[share] == ids[share])
       ++share;
-    for (uint32_t i = 0; i < MAX_PARKED; ++i) {
+    for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
       parked *p = &e->parks[i];
       uint32_t k = 0;
       while (p->valid && k < p->len && k < count && p->ids[k] == ids[k])
@@ -1137,7 +1209,7 @@ select:
     int retry = source == QD_REUSE_EXACT && here.ids == e->live &&
                 count == e->greedy_prompt && tokens == e->greedy_budget &&
                 (!q->sampling || q->sampling->temperature == 0);
-    if (here.len > start && !retry && park(e, &here, best))
+    if (here.len > start && !retry && park(e, &here, best, best && best_len == best->len))
       return fail(e->error, sizeof e->error, "cannot park the conversation");
     if (best) {
       if (best_len == best->len ? unpark(e, best) : unpark_to(e, best, best_len))
@@ -1328,7 +1400,7 @@ select:
     qd_decoder_vision(d, NULL);
   }
   free(out);
-  r->parked_bytes = parked_total(e, NULL, &r->parked);
+  r->parked_bytes = parked_total(e, NULL, NULL, &r->parked);
   e->failed = 0;
   return 0;
 }
@@ -1370,9 +1442,8 @@ static void qwen4_close(qd_adapter *a) {
     free(e->marks[i].ids);
     free(e->marks[i].data);
   }
-  for (uint32_t i = 0; i < MAX_PARKED; ++i)
-    drop_parked(NULL, &e->parks[i]);
-  free(e->park_spare);
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i)
+    drop_parked(&e->parks[i]);
   free(e);
 }
 

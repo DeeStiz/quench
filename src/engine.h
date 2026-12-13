@@ -76,7 +76,8 @@ typedef struct {
   // came from (QD_REUSE_*) and IDs generated.
   uint32_t reused, reuse_source, generated;
   // Conversations parked in host memory after the request, their bytes, and
-  // the seconds spent parking and restoring for it.
+  // the seconds spent parking and restoring for it. Qwen4 counts shared
+  // prefix pages once. This is payload size, not process footprint.
   uint32_t parked;
   uint64_t parked_bytes;
   double park_s;

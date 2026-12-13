@@ -1,6 +1,13 @@
 # Current implementation and performance
 
-As of December 12, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+As of December 13, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+[Shared Qwen4 parking](qwen4-sparse-trials.md#production-qwen4-parking) saved
+330 MiB across four parked continuations and 770 MiB across eight parked
+branches with 16,384 common positions. Output IDs and draft counts matched.
+Four-range prefill changed IDs, cooperative decode did not improve throughput,
+and caching rendered segments saved only 1.47 ms on the largest repeated input.
+Those three trials left the defaults unchanged.
+
 See [M5 small-row measurements](m5-small-rows.md) for the December 12 Qwen4 projection trials and concurrent client check.
 
 [Local Qwen4 tuning](tuning.md) covers automatic GPU calibration, model profiles, overrides and the limits of the M5 Max results.
@@ -15,7 +22,7 @@ See [M5 small-row measurements](m5-small-rows.md) for the December 12 Qwen4 proj
 | Qwen3.5 | [Chat](server.md#qwen35-text-chat) accepts plain checkpoints, including [image input](server.md#image-input) on compatible 0.8B and 4B exports. The 0.8B and 4B packed Q4 models each matched the BF16 control on 32 IDs and all logits. On a 28-ID coding prompt, [median decode rates](adapter-qualification.md#qwen35-packed-decode) rose from 78 to 414 IDs/s for 0.8B and 12 to 123 IDs/s for 4B. |
 | ACE-Music | On a 12-second piano prompt, [median generation](adapter-qualification.md#full-music-pipeline) took 15.19 s with `--fast-decoder` and 10.37 s with `--fast-dit` added. Both options change samples and remain off by default. See [integrated validation](ace-music.md#validation-levels). |
 
-[Explicit model selection](server.md#selecting-a-model) lets a client load a model before sending chat. Across three [measured switches](adapter-qualification.md#explicit-model-selection), loading took 4.65–5.47 s and the following chat took 58–99 ms to the first text delta. The [server](server.md) can switch between registered chat models by unloading one engine before opening the next. On December 11 the local health check returned `ok` and the catalog listed all three chat models at 65,536 positions. Listing a model does not exercise its weights. ACE has no server endpoint.
+[Explicit model selection](server.md#selecting-a-model) lets a client load a model before sending chat. Across three [measured switches](adapter-qualification.md#explicit-model-selection), loading took 4.65–5.47 s and the following chat took 58–99 ms to the first text delta. The [server](server.md) can switch between registered chat models by unloading one engine before opening the next. The [December 13 local catalog](server.md#local-service) lists two Qwen4 checkpoints at 131,072 positions and two other chat models at 65,536. Listing a model does not exercise its weights. ACE has no server endpoint.
 
 ## Qwen4 on the M5 Max
 
@@ -41,7 +48,7 @@ Token IDs in, token IDs out, one greedy request at a time. For 32 or more reques
 - A guard that closes reasoning stuck restating itself.
 - A C tokenizer and chat renderer that match the checkpoint's own.
 - Prefix reuse across turns.
-- Conversation parking: when another conversation takes the GPU caches, the current one is copied to RAM and restored when it returns.
+- [Qwen4 parking](native-engine.md#parked-qwen4-pages) shares verified 2,048-position host pages. Device generation remains serialized. The other adapters retain their own cache policies.
 - Save points every 8,192 positions, plus one where a prompt leaves a held conversation, so a rewritten or forked history restarts partway through.
 - Runs as the LaunchAgent `<label>` and serves the user's coding tools.
 

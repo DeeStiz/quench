@@ -1,5 +1,9 @@
 # Adapter qualification on December 11, 2026
 
+For Qwen4 host cache ownership and measured savings see the
+[December 13 parking comparison](qwen4-sparse-trials.md#production-qwen4-parking).
+The results apply to the NVFP4 DFlash2 workload shown there.
+
 Apple M5 Max, 48 GiB, isolated GPU windows. These are local measurements. The chat server, CLI and synthetic tests exercise different configurations.
 
 ## Greedy output and speed

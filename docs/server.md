@@ -38,7 +38,12 @@ For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process 
 
 ### Local service
 
-On December 11 the LaunchAgent specified Qwen4 oQ4 as primary with `--dflash` pointing at `Qwen4-35B-A3B-Dflash2` and `--kv-cache nvfp4`. The running service advertised `Qwen4-35B-A3B-abliterated-oQ4-mtp`, `Inkling-2-Mini-MLX-4bit` and `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit`. These read-only checks neither switch models nor run inference.
+The December 13 local service uses Qwen4-35B-A3B-abliterated-oQ4-mtp with
+NVFP4 KV and DFlash2. It also registers Swift-Qwen4-35B-A3B-oQ4e-mtp with
+four-row DFlash2. Both advertise 131,072 positions. Inkling-2-Mini-MLX-4bit
+and NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit advertise 65,536. The LaunchAgent
+enables `--early-prefix-mark` and `--compact-opencode-tools`. The catalog
+lists configured models. Only the selected model occupies the engine.
 
 ```sh
 curl -fsS http://127.0.0.1:8090/health
@@ -253,7 +258,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 - **No match.** A prompt that shares no reusable state zeroes the state first (about 0.08 s at full capacity).
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
 - **Prefix reuse.** The resident state covers the prompt and all but the last output ID. The engine also keeps snapshots for the four most recent prompts. It resumes at the deepest matching prefix. Only one conversation holds the device attention caches.
-- **Parking.** Before overwriting a conversation of at least 1,024 tokens, the engine can copy its rolling state and relevant cache rows to RAM. The oldest conversation is evicted when the configured count or byte budget would be exceeded. The Qwen4 count is capped at 16. Earlier BF16 measurements used about 26 KB per token. Copying 12,000–39,000 tokens took 0.05–0.22 s each way in `park_replay_test.py`.
+- **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM. Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. Other rows and rolling state stay private. No new flag is needed. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](qwen4-sparse-trials.md).
 - **Save points.** The engine saves rolling state every 8,192 prefill positions and at eligible forks. A 40,000-token history rewritten after 20,000 tokens can resume at 16,384. The log identifies `parked` restores and `save point N`. Each DFlash2 snapshot includes a 10 MiB draft ring in addition to the DeltaNet and PLE state.
 - **Log.** Each request logs:
   - the prompt, the reused positions and where they came from;
@@ -304,7 +309,8 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make nemotron-h-chat-test NEMOTRON_H_MODEL=... PYTHON=...` | CPU-only tokenizer and chat prompt parity against the checkpoint’s Hugging Face tokenizer and Jinja template, plus streamed response parsing |
 | `make chat-test MODEL=... PYTHON=...` | `src/chat.c` rendering against `encoding_qwen4.py` (tools, tool-result reordering, efforts, preserved and dropped reasoning, JSON number and escape formatting, errors) and tool-call reading against `qwen4_detector.py` |
 | `make reuse-test MODEL=... PYTHON=...` | `qd_engine_stream` with reuse against a fresh engine with the same prefill chunk boundaries: snapshot reuse, an exact repeat, a cancelled request, an unrelated prompt in between, and continuing from the output (against one-row prefill of it) |
-| `make park-test MODEL=... PYTHON=...` | Save points: a prompt sharing 9,000 IDs of a 12,000-ID conversation restarts at 8,192 from the device or from parking, with the IDs and draft statistics of a fresh prompt; a rewritten 40,000-ID history restarts at 16,384. Two conversations alternating through one engine with parking give exactly the IDs and draft statistics each gives continued alone; a too-small budget parks nothing; one slot alternates two conversations and keeps only the newest; at about 2,000 and 10,000 IDs per conversation; then four interleaved conversations, the main one growing to 40,000 IDs, each turn continuing from its own state |
+| `make parking-pages-test` | CPU check for page ownership, cache byte mismatches, partial restores and eviction. No model or server interruption required. |
+| `make park-test MODEL=... PYTHON=...` | Exclusive GPU window. Includes shared NVFP4 branches, exact byte and slot limits, eviction and restoration. Save points: a prompt sharing 9,000 IDs of a 12,000-ID conversation restarts at 8,192 from the device or from parking, with the IDs and draft statistics of a fresh prompt; a rewritten 40,000-ID history restarts at 16,384. Two conversations alternating through one engine with parking give exactly the IDs and draft statistics each gives continued alone; a too-small budget parks nothing; one slot alternates two conversations and keeps only the newest; at about 2,000 and 10,000 IDs per conversation; then four interleaved conversations, the main one growing to 40,000 IDs, each turn continuing from its own state |
 | `make sampling-test MODEL=... PYTHON=...` | Sampling with `top_k` 1 gives the greedy IDs; a seed fixes the output and another changes it; an exact repeat samples the same IDs; a large presence penalty avoids repeats; a prompt leaving a held conversation keeps a save point there, and the next one restarts from it with a fresh engine's IDs |
 | `make loop-test` | The reasoning loop guard finds restated lines and passes varied reasoning, lists and repeated code lines |
 | `make scratch-test MODEL=... PYTHON=...` | Graph scratch over a 93-turn conversation growing to 60,000 positions with turns of 20–1,800 new IDs: at most 1.30 GiB (before rounding scratch sizes it reached 14 GiB by 36,000 positions and the GPU ran out of memory) |
