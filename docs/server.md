@@ -66,6 +66,8 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 
+Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server accepts one request per connection. The header limit is 64 KiB and the body limit is 256 MiB including chunk framing. It reads through the final blank line, ignores chunk extensions and trailers, and honors `Expect: 100-continue` after checking the headers. Conflicting lengths or unsupported transfer encodings return HTTP 400. Test the reader without a model using `make http-body-test`.
+
 ### Qwen3.5 text chat
 
 Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](#image-input) in user messages. Tool calls, audio, video and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.

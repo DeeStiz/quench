@@ -96,6 +96,18 @@ def main() -> int:
         _, content, calls, finish, usage, _ = stream(base, body)
         check(f"streamed first stop {stops}", content == "h" and not calls and finish == "stop"
               and usage["completion_tokens"] == 1)
+    # Send the same JSON across multiple receive-buffer growths.
+    url = urlparse(base)
+    conn = http.client.HTTPConnection(url.hostname, url.port, timeout=600)
+    wire = json.dumps(body).encode() + b" " * 131072
+    chunks = (wire[i:i + 4091] for i in range(0, len(wire), 4091))
+    conn.request("POST", url.path + "/chat/completions", chunks,
+                 {"Content-Type": "application/json"}, encode_chunked=True)
+    response = conn.getresponse()
+    chunked = json.load(response)
+    conn.close()
+    check("chunked upload", response.status == 200 and chunked["choices"] == result["choices"]
+          and chunked["usage"]["prompt_tokens"] == result["usage"]["prompt_tokens"])
     for key, value in (("stop", ""), ("stop", ["a", ""]), ("stop", "a\0b"),
                        ("stop", ["a"] * 5), ("stop", 3), ("max_tokens", 0),
                        ("max_completion_tokens", .5), ("temperature", 1e50),
@@ -146,7 +158,6 @@ def main() -> int:
     check("bad role", status == 400, text[:120])
 
     # Leave mid-stream; the server must stop and serve the next request.
-    url = urlparse(base)
     conn = http.client.HTTPConnection(url.hostname, url.port, timeout=600)
     conn.request("POST", url.path + "/chat/completions", json.dumps({"stream": True,
                  "messages": [{"role": "user", "content": "Write a very long essay about compilers."}]}),

@@ -18,6 +18,7 @@
 #include "adapter.h"
 #include "chat.h"
 #include "chat_request.h"
+#include "http_body.h"
 #include "vision_input.h"
 #include "engine.h"
 #include "tuning.h"
@@ -187,8 +188,11 @@ static void respond(connection *c, int status, const char *type,
 }
 
 static void respond_json(connection *c, int status, json_t *body) {
-  char *text = json_dumps(body, JSON_COMPACT);
-  respond(c, status, "application/json", text, strlen(text));
+  char *text = body ? json_dumps(body, JSON_COMPACT) : NULL;
+  if (text)
+    respond(c, status, "application/json", text, strlen(text));
+  else
+    respond(c, 500, "application/json", "{}", 2);
   free(text);
   json_decref(body);
 }
@@ -207,33 +211,14 @@ typedef struct {
   size_t body_len;
 } request;
 
-static char *header(char *headers, const char *name) {
-  size_t n = strlen(name);
-  for (char *line = headers; line && *line;) {
-    char *end = strstr(line, "\r\n");
-    if (!end)
-      break;
-    if ((size_t)(end - line) > n && !strncasecmp(line, name, n) && line[n] == ':') {
-      char *v = line + n + 1;
-      while (*v == ' ' || *v == '\t')
-        ++v;
-      size_t len = (size_t)(end - v);
-      char *copy = malloc(len + 1);
-      memcpy(copy, v, len);
-      copy[len] = 0;
-      return copy;
-    }
-    line = end + 2;
-  }
-  return NULL;
-}
-
-// Reads one request. Returns 0, or an HTTP status for a bad request, or -1
-// when the connection ends first.
+// Reads one request. Returns 0, an HTTP error status, or -1 for a disconnect.
+// request_free owns any allocated fields, including on failure.
 static int read_request(connection *c, request *r) {
   memset(r, 0, sizeof *r);
   size_t cap = MAX_HEADER, len = 0;
   char *buf = malloc(cap + 1);
+  if (!buf)
+    return 500;
   char *end = NULL;
   while (!end) {
     if (len == cap) {
@@ -247,109 +232,72 @@ static int read_request(connection *c, request *r) {
       free(buf);
       return -1;
     }
+    // Only the last three header bytes can start a split delimiter.
+    char *scan = buf + (len > 3 ? len - 3 : 0);
     len += (size_t)n;
     buf[len] = 0;
-    end = strstr(buf, "\r\n\r\n");
+    end = strstr(scan, "\r\n\r\n");
   }
   size_t head = (size_t)(end - buf) + 4;
+  if (memchr(buf, 0, head)) {
+    free(buf);
+    return 400;
+  }
+  char *line = strstr(buf, "\r\n");
+  *line = 0;
   if (sscanf(buf, "%15s %255s", r->method, r->path) != 2) {
     free(buf);
     return 400;
   }
-  char *line_end = strstr(buf, "\r\n");
-  char *headers = line_end + 2;
   end[2] = 0;
-  r->authorization = header(headers, "Authorization");
-  char *length = header(headers, "Content-Length");
-  char *encoding = header(headers, "Transfer-Encoding");
-  char *expect = header(headers, "Expect");
-  if (expect && !strncasecmp(expect, "100-continue", 12))
-    send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
-  free(expect);
-  int chunked = encoding && strcasestr(encoding, "chunked");
-  free(encoding);
-  size_t want = length ? strtoull(length, NULL, 10) : 0;
-  free(length);
-  if (want > MAX_BODY) {
+  qh_headers h;
+  int status = qh_parse(&h, line + 2, MAX_BODY);
+  if (!status && h.authorization && !(r->authorization = strdup(h.authorization)))
+    status = 500;
+  if (!status && h.expect_continue && send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25))
+    status = -1;
+  if (status) {
     free(buf);
-    return 413;
+    return status;
   }
-  // Body bytes already read.
-  size_t have = len - head;
-  size_t body_cap = chunked ? (have > 65536 ? have : 65536) : want;
-  char *raw = malloc(body_cap + 1);
-  memcpy(raw, buf + head, have < body_cap ? have : body_cap);
-  free(buf);
-  size_t got = have < body_cap ? have : body_cap;
-  if (!chunked) {
-    while (got < want) {
-      ssize_t n = read(c->fd, raw + got, want - got);
-      if (n < 0 && errno == EINTR)
-        continue;
-      if (n <= 0) {
-        free(raw);
-        return -1;
-      }
-      got += (size_t)n;
-    }
-    raw[want] = 0;
-    r->body = raw;
-    r->body_len = want;
-    return 0;
-  }
-  // Chunked: read until the terminating zero-size chunk, then decode.
+
+  // Keep one allocation. A chunk decoder tracks wire offsets separately
+  // from decoded bytes, so a short read never replays completed chunks.
+  size_t got = len - head, want = h.length;
+  memmove(buf, buf + head, got);
+  r->body = buf;
+  qh_chunks chunks = {0};
   for (;;) {
-    raw[got] = 0;
-    // Decode what we have; stop when a 0 chunk is complete.
-    size_t pos = 0, out = 0;
-    int done = 0, ok = 1;
-    char *decoded = malloc(got + 1);
-    while (pos < got) {
-      char *crlf = strstr(raw + pos, "\r\n");
-      if (!crlf) {
-        ok = 0;
+    if (h.chunked) {
+      status = qh_decode(&chunks, r->body, got, MAX_BODY);
+      if (status != QH_MORE) {
+        if (status)
+          return status;
+        want = chunks.decoded;
         break;
       }
-      size_t size = strtoull(raw + pos, NULL, 16);
-      size_t data = (size_t)(crlf - raw) + 2;
-      if (!size) {
-        done = 1;
-        break;
-      }
-      if (data + size + 2 > got) {
-        ok = 0;
-        break;
-      }
-      memcpy(decoded + out, raw + data, size);
-      out += size;
-      pos = data + size + 2;
+    } else if (got >= want) {
+      break;
     }
-    if (done) {
-      free(raw);
-      decoded[out] = 0;
-      r->body = decoded;
-      r->body_len = out;
-      return 0;
-    }
-    free(decoded);
-    (void)ok;
-    if (got == body_cap) {
-      if (body_cap >= MAX_BODY) {
-        free(raw);
+    if ((!h.chunked && want > cap) || got == cap) {
+      if (cap >= MAX_BODY)
         return 413;
-      }
-      body_cap *= 2;
-      raw = realloc(raw, body_cap + 1);
+      cap = h.chunked ? cap * 2 : want;
+      char *grown = realloc(r->body, cap + 1);
+      if (!grown)
+        return 500;
+      r->body = grown;
     }
-    ssize_t n = read(c->fd, raw + got, body_cap - got);
+    ssize_t n = read(c->fd, r->body + got, (h.chunked ? cap : want) - got);
     if (n < 0 && errno == EINTR)
       continue;
-    if (n <= 0) {
-      free(raw);
+    if (n <= 0)
       return -1;
-    }
     got += (size_t)n;
   }
+  r->body[want] = 0;
+  r->body_len = want;
+  return 0;
 }
 
 static void request_free(request *r) {
