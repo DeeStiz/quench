@@ -24,6 +24,11 @@ typedef void (*qc_output)(void *context, const char *text, size_t len);
 // Returns a request error before switching models or rendering the prompt.
 const char *qc_request_error(const json_t *body);
 
+// After qc_request_error succeeds, clamp the requested completion budget
+// to the advertised context length. Zero means the prompt fills the context.
+uint32_t qc_completion_limit(const json_t *body, uint32_t capacity,
+                             uint32_t prompt);
+
 // stop must have passed qc_request_error. Strings belong to the request.
 // Only content goes through the matcher. Flush before a change of channel.
 int qc_stops_init(qc_stops *s, const json_t *stop);

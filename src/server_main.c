@@ -796,7 +796,8 @@ static void chat(server *s, connection *c, request *r) {
   if (vision.count)
     say("images %u (cached features %u)", vision.count, vision.cache_hits);
   uint32_t count = (uint32_t)ids.count;
-  if (count >= capacity) {
+  uint32_t max_tokens = qc_completion_limit(body, capacity, count);
+  if (!max_tokens) {
     qv_free(&vision);
     snprintf(error, sizeof error,
              "the prompt has %u tokens; this server holds %u tokens of context",
@@ -806,14 +807,6 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
-  uint32_t room = capacity - count + 1;
-  json_t *limit = json_object_get(body, "max_completion_tokens");
-  if (!json_is_integer(limit))
-    limit = json_object_get(body, "max_tokens");
-  uint32_t max_tokens = room;
-  if (json_is_integer(limit) && json_integer_value(limit) > 0 &&
-      (uint64_t)json_integer_value(limit) < room)
-    max_tokens = (uint32_t)json_integer_value(limit);
   // Sampling: the request's settings, else the server's (--temperature
   // and so on), else for thinking replies temperature 0.6, top_p 0.95,
   // top_k 20 (the checkpoint suggests 1.0, which costs a third of the
