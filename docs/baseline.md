@@ -2,6 +2,8 @@
 
 This report covers Qwen4 fixed-ID experiments. For later server and tool-call data see [current status](current-status.md) and [DFlash2](dflash-performance.md).
 
+**Reproduction note (December 13).** The [original harness](https://github.com/DeeStiz/quench/blob/edc162f/tools/bench_engine.py) used the same chunk limit with different final calls. Quench could consume all remaining rows together while oMLX reserved the last ID. The recorded medians could include flagged runs. Keep these numbers as historical observations. The [current harness](fixed-token-generation.md#checking-a-completion) aligns the split and excludes an entire pair from the medians if either arm is ineligible.
+
 Measured December 8, 2026 on the 48 GiB M5 Max with main at `78995d4`, the oQ4 MTP checkpoint, and the oMLX 0.8.6rc1 release (`9f86abb`) run from its app's own Python so its compiled kernels load. `tools/bench_engine.py` alternated fresh `build/quench-generate` and `tools/mtp_reference.py` processes on the same prompt IDs, three pairs per row unless noted, with 2,048-row prefill chunks for both. Unless marked, every arm ran at nominal thermal state with no new swap, and each engine repeated its output in every run. Quench's MTP arm uses depth 2, batched verification and the 32,768-ID draft vocabulary; oMLX's uses depth 2. Medians in tokens per second; first ID in seconds.
 
 The prompts: `p120` (120 IDs of short repeated text), `code3000` (3,000 IDs of source code), `doc4100` (4,100 IDs of a document), `doc2100` (its first 2,100 IDs), `doc8300` (the document repeated to 8,300 IDs), and `mix65000` (document and code repeated to 65,000 IDs).
