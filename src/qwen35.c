@@ -859,7 +859,7 @@ static int check_request(q35_engine *e, const uint32_t *ids, uint32_t count,
                          uint32_t tokens) {
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!count || !tokens || count + tokens - 1 > e->options.capacity)
+  if (!qd_request_fits(e->options.capacity, count, tokens))
     return fail(e->error, sizeof e->error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)

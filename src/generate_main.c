@@ -240,7 +240,7 @@ int main(int argc, char **argv) {
   // engine's I/O buffers for the prompt instead.
   if (o.chunk > count)
     o.chunk = count;
-  if ((uint64_t)count + tokens - 1 > QD_ENGINE_MAX_CAPACITY) {
+  if (!qd_request_fits(QD_ENGINE_MAX_CAPACITY, count, tokens)) {
     fprintf(stderr, "the request must stay below position %u\n", QD_ENGINE_MAX_CAPACITY);
     free(ids);
     return 1;

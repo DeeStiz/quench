@@ -116,6 +116,7 @@ void qd_model_pending_delta(qd_model *m, uint32_t count);
 // Select active PLE packed buffer slot (0 or 1) for chunk c+1 prefill overlap.
 void qd_model_ple_slot(qd_model *m, uint32_t slot);
 uint32_t qd_model_rows(const qd_model *m);
+uint32_t qd_model_capacity(const qd_model *m);
 
 // The memory guard: building a graph fails, before anything is submitted,
 // when its new scratch buffers would take the model's scratch past bytes
@@ -138,7 +139,7 @@ int qd_build(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
 // MTP verifier does.
 int qd_build_verify(qd_model *m, uint32_t position, uint32_t bank, qd_op *ops,
                     uint32_t max, uint32_t *count);
-// NativeTarget.verify of 1 to 4 rows: tokens in io.ids at positions from
+// NativeTarget.verify of 1 to 8 rows: tokens in io.ids at positions from
 // io.positions; row r's greedy ID goes to "vocab.row_token.<r>". More than one
 // row needs the batched-verification bindings and keeps each row's recurrent
 // and PLE state for qd_build_restore.
@@ -146,7 +147,7 @@ int qd_build_verify_rows(qd_model *m, uint32_t position, uint32_t bank,
                          uint32_t rows, qd_op *ops, uint32_t max,
                          uint32_t *count);
 // NativeForward.restore_prefix: after a verify from `position` that left the
-// trunk on `bank`, keep the first `count` (1-3) rows' PLE convolution,
+// trunk on `bank`, keep the first `count` (1-7) rows' PLE convolution,
 // recurrent state and residual ("io.accepted_residual").
 int qd_build_restore(qd_model *m, uint32_t position, uint32_t bank,
                      uint32_t count, qd_op *ops, uint32_t max,
@@ -234,11 +235,12 @@ int qd_decoder_run(qd_decoder *d, uint32_t token, uint32_t count,
                    uint32_t *out, double *seconds);
 
 // Prefill count prompt IDs from the decoder's position in chunks of chunks[i]
-// rows (1-8 each, covering the prompt) and write the greedy ID after the
-// prompt to next. With MTP configured, each chunk's residual rows and the
+// rows (up to qd_model_rows, covering the prompt). The full range is checked
+// before submission. Write the greedy ID after the prompt to next. With MTP
+// configured, each chunk's residual rows and the
 // prompt IDs after them are folded into the draft head (NativeMTP.prime).
 // hidden, if not NULL, receives the last row's residual (8192 BF16 values);
-// seconds, if not NULL, each chunk's wall time. Positions stay below 1,024.
+// seconds, if not NULL, each chunk's wall time.
 int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
                        const uint32_t *chunks, uint32_t chunk_count,
                        uint32_t *next, uint16_t *hidden, double *seconds);

@@ -2442,7 +2442,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!count || !tokens || count + tokens - 1 > e->options.capacity)
+  if (!qd_request_fits(e->options.capacity, count, tokens))
     return fail(e->error, sizeof e->error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)
@@ -2513,7 +2513,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
   uint32_t count = q->count, tokens = q->max_tokens;
-  if (!count || !tokens || count + tokens - 1 > e->options.capacity)
+  if (!qd_request_fits(e->options.capacity, count, tokens))
     return fail(e->error, sizeof e->error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)

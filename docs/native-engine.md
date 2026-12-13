@@ -9,6 +9,12 @@ The inference path has moved from the Python runner into C, Objective-C (only to
 3. **MTP loop (done).** Draft and verify in C, with single-row or batched verification.
 4. **Prefill and request entry point (done).** Load the checkpoint, prefill and serve a request in C. `build/quench-generate` runs a request from token IDs to token IDs without Python (below).
 
+## Request bounds
+
+All four text adapters reserve `prompt IDs + requested output IDs - 1` cache positions. Both counts must be positive. Prefill produces the first output and the final output never needs a cache slot. The native limit is 131,200 positions. The [HTTP server](server.md#qwen4-behaviour-and-limits) rejects a prompt at or above capacity and clamps the output budget to the remaining room.
+
+In an exclusive GPU window, run `make engine-capacity-test MODEL=/path/to/checkpoint` for each adapter. This exercises both C entry points, including a request that exactly fills the cache after rejected budgets. The Qwen4 [state test](../tests/native_state_test.py) checks that a rejected multi-chunk prefill leaves position, bank and two-token PLE history intact.
+
 ## Decode graph builder
 
 `src/decode_build.c` records the dispatches for one decode token as a plain `qd_op` array: embedding, the 40 layers including PLE, the final mixer, vocabulary projection and argmax. `qd_submit` plans the barriers with `src/decode_graph.c`, encodes the ops and runs them as one submission. Kernel choice and parameters follow the layer types and the bound tensor sizes. Bits and group size are read from each affine family and checked against the layouts the decode kernels require.

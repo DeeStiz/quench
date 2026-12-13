@@ -68,6 +68,7 @@ class OwnedModel:
             self.check(lib.qd_model_bind_weights(self.handle, bound))
         lib.qd_model_own_state(self.handle, 1)
         self.check(lib.qd_prepare(self.handle))
+        self.capacity = engine.capacity
         self.rows, self.limit, self.eos = rows, limit, rows.eos
 
     def check(self, status):
@@ -92,6 +93,17 @@ class OwnedModel:
             check(lib.qd_decoder_ple(h, *ple_tables(self.rows)))
             if depth:
                 check(lib.qd_decoder_mtp(h, depth, self.limit, 0, int(batch)))
+            assert lib.qd_decoder_start(h, 2**32 - 1, 0, self.eos, self.eos)
+            # With just one free position, a two-chunk prefill must reject
+            # the entire range before the first chunk advances either bank.
+            check(lib.qd_decoder_start(h, self.capacity - 1, 0, self.eos, self.eos))
+            two = (ct.c_uint32 * 2)(1, 1)
+            first = ct.c_uint32()
+            assert lib.qd_decoder_prefill(h, two, 2, two, 2, ct.byref(first), None, None)
+            assert b"capacity" in lib.qd_decoder_error(h)
+            values = [ct.c_uint32() for _ in range(4)]
+            lib.qd_decoder_state(h, *(ct.byref(v) for v in values))
+            assert [v.value for v in values] == [self.capacity - 1, 0, self.eos, self.eos]
             check(lib.qd_decoder_start(h, 0, 0, self.eos, self.eos))
             hidden = np.zeros(8192, np.uint16)
             first = ct.c_uint32()
@@ -143,6 +155,22 @@ def run(a, ids, d):
 
 
 def check(a, ids, d, weights, vocab, ple, engine, head, model, owned):
+    # Reject an invalid position before writing even the first op. A null
+    # output and zero op slots distinguish this from a later capacity error
+    # in the op buffer. None of these graphs should reach submission.
+    lib, m = owned.lib, owned.handle
+    for position in (a.capacity, 2**32 - 1):
+        count = ct.c_uint32(1)
+        out = (None, 0, ct.byref(count))
+        for fn, args, why in (
+            (lib.qd_build, (position, 0, *out), b"outside the decode graph"),
+            (lib.qd_build_prefill, (position, 0, 2, 1, *out), b"outside the decode graph"),
+            (lib.qd_build_verify_rows, (position, 0, 2, *out), b"outside the decode graph"),
+            (lib.qd_build_restore, (position, 0, 2, *out), b"invalid verifier prefix"),
+            (lib.qd_build_head, (position, 2, 0, 32768, *out, None), b"outside the decode graph"),
+        ):
+            assert fn(m, *args) and not count.value and why in lib.qd_error(m), fn.__name__
+
     weight_names = {name for name, _ in d.native_names()}
     roles = sorted(n for n in model.bound if n not in weight_names)
     # The graph's state: what the next step reads beyond its inputs.
