@@ -39,6 +39,10 @@ def wait_for_idle_memory(timeout=90):
     raise RuntimeError("host memory did not settle before the timing window")
 
 
+class _MemoryLimit(RuntimeError):
+    """A valid sample outside the permitted measurement window."""
+
+
 class MemoryProbe:
     def __init__(self, footprint):
         self.footprint = footprint
@@ -56,8 +60,10 @@ class MemoryProbe:
         current = self.footprint()
         self.peak = max(self.peak, current)
         self.count += 1
-        if level != 1 or swaps != self.initial or not 0 < current <= 28 * 2**30:
-            raise RuntimeError(
+        if not current > 0:
+            raise RuntimeError(f"invalid footprint={current}")
+        if level != 1 or swaps != self.initial or current > 28 * 2**30:
+            raise _MemoryLimit(
                 f"pressure={level}, swapout delta={swaps - self.initial}, footprint={current}"
             )
 
@@ -65,14 +71,9 @@ class MemoryProbe:
         try:
             while not self.stop.wait(0.5):
                 self.sample()
-        except (
-            OSError,
-            IndexError,
-            RuntimeError,
-            StopIteration,
-            ValueError,
-            subprocess.SubprocessError,
-        ) as exc:
+        except Exception as exc:
+            # A callback failure on this thread must invalidate the caller's
+            # result even when both endpoint samples happen to succeed.
             self.failed = exc
 
     def __enter__(self):
@@ -87,7 +88,7 @@ class MemoryProbe:
         # stderr instead of failing, for runs judged by their values (accuracy
         # checks) rather than their timing.
         if self.failed is not None:
-            if os.environ.get("QUENCH_ALLOW_PRESSURE") == "1":
+            if isinstance(self.failed, _MemoryLimit) and os.environ.get("QUENCH_ALLOW_PRESSURE") == "1":
                 print(f"memory probe: {self.failed} (allowed)", file=sys.stderr)
                 return
             raise RuntimeError(f"invalid measurement window: {self.failed}") from self.failed

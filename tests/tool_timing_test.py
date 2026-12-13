@@ -25,6 +25,42 @@ def fragment(**function):
     }
 
 
+class MemoryProbeTest(unittest.TestCase):
+    def test_background_error_invalidates_successful_endpoints(self):
+        import os
+        import threading
+        from memory_probe import MemoryProbe
+
+        for allow in ("0", "1"):
+            with (self.subTest(allow=allow), patch.dict(os.environ, QUENCH_ALLOW_PRESSURE=allow),
+                  patch("memory_probe.host_state", return_value=(1, 10))):
+                attempted = threading.Event()
+
+                def footprint():
+                    if threading.current_thread() is not threading.main_thread():
+                        attempted.set()
+                        raise AssertionError("bad sample")
+                    return 1024
+
+                with self.assertRaisesRegex(RuntimeError, "invalid measurement window: bad sample"):
+                    with MemoryProbe(footprint):
+                        self.assertTrue(attempted.wait(5))
+
+    def test_pressure_override_only_allows_valid_samples(self):
+        import os
+        from memory_probe import MemoryProbe
+
+        with (patch.dict(os.environ, QUENCH_ALLOW_PRESSURE="1"),
+              patch("memory_probe.host_state", return_value=(1, 10)),
+              patch("sys.stderr", new_callable=io.StringIO) as log):
+            with MemoryProbe(lambda: 1024) as probe:
+                probe.initial = 9
+            self.assertIn("swapout delta=1", log.getvalue())
+            with self.assertRaisesRegex(RuntimeError, "invalid footprint"):
+                with MemoryProbe(lambda: 1024) as probe:
+                    probe.footprint = lambda: 0
+
+
 class TimingTest(unittest.TestCase):
     def test_fixed_tokens_keep_trial_accuracy_and_engine_identity(self):
         from benchmark_history import fixed_token_series
