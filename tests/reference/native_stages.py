@@ -480,7 +480,7 @@ class Stage:
         self.tune = self.rows >= 64 if tune is None else tune
         if expert_tile is None:
             expert_tile = 32
-            if name == "mlp" and self.tune and self.rows >= 2043:
+            if name == "mlp" and self.tune and self.rows >= 64:
                 # The fused gate/up path validates its Q4 layout. The down
                 # projection can also be BF16 and needs the older 32-row layout.
                 down = self.weight_tensor("switch_mlp.down_proj.weight")
@@ -931,8 +931,8 @@ class Stage:
         d.flat("clear_counts", [counts], 256)
         d.op("route", [logits, ids, probs, ordinal, counts], [r], (r, 1, 1))
         self.runs = d.alloc((self.expert_run_bound + 1) * 4)
-        d.op("expert_offsets16" if tile == 16 else "expert_offsets",
-             [counts, base, owner, total, self.runs], [], (1, 1, 1), 1)
+        d.op("expert_offsets16_parallel" if tile == 16 else "expert_offsets32_parallel",
+             [counts, base, owner, total, self.runs], [], (1, 1, 1), 256)
         packed = d.alloc(capacity * 2048 * 2)
         d.op(
             "pack_tokens",

@@ -44,15 +44,20 @@ class StageLayoutTest(unittest.TestCase):
         stage.d.upload.assert_not_called()
 
     def test_expert_tile_selection_preserves_other_projection_paths(self):
-        fields = {"input": SimpleNamespace(shape=(1, 2048, 2048))}
-        for tune, dtype, packed_width, explicit, expected, inspections in (
-            (False, np.uint16, 512, None, 32, 0),
-            (True, np.uint16, 512, None, 32, 1),
-            (True, np.uint32, 64, None, 16, 1),
-            (True, np.uint32, 128, None, 16, 1),
-            (False, np.uint32, 64, 16, 16, 0),
+        for rows, tune, dtype, packed_width, explicit, expected, inspections in (
+            (63, None, np.uint32, 64, None, 32, 0),
+            (64, None, np.uint32, 64, None, 16, 1),
+            (65, None, np.uint32, 128, None, 16, 1),
+            (513, None, np.uint32, 96, None, 32, 1),
+            (2042, None, np.uint32, 64, None, 16, 1),
+            (2048, False, np.uint16, 512, None, 32, 0),
+            (2048, True, np.uint16, 512, None, 32, 1),
+            (2048, True, np.uint32, 64, None, 16, 1),
+            (2048, True, np.uint32, 128, None, 16, 1),
+            (2048, False, np.uint32, 64, 16, 16, 0),
         ):
-            with self.subTest(tune=tune, dtype=dtype, width=packed_width, explicit=explicit):
+            fields = {"input": SimpleNamespace(shape=(1, rows, 2048))}
+            with self.subTest(rows=rows, tune=tune, dtype=dtype, width=packed_width, explicit=explicit):
                 weights = Mock()
                 weights.tensor.return_value = SimpleNamespace(dtype=dtype, shape=(256, 2048, packed_width))
                 with patch("native_stages.validate_boundary"), patch.object(Stage, "moe"):
@@ -579,7 +584,7 @@ class StageTest(unittest.TestCase):
         d.flat("clear_counts", [counts], 256)
         d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
         runs = d.alloc(1024)
-        d.op("expert_offsets", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+        d.op("expert_offsets32_parallel", [counts, base, owner, used, runs], [], (1, 1, 1), 256)
         d.op(
             "pack_tokens",
             [src, ids, ordinal, base, packed, inverse],
@@ -624,6 +629,36 @@ class StageTest(unittest.TestCase):
             split, np.tile(np.arange(255, 247, -1), (rows, 1))
         )
 
+    def test_expert_offsets_parallel(self):
+        d = self.d
+        rng = np.random.default_rng(418)
+        # Include the last lane of one SIMD group and the first of the next.
+        edge = np.zeros(256, np.uint32)
+        edge[[0, 30, 31, 32, 33, 127, 128, 254, 255]] = [1, 16, 17, 32, 33, 63, 64, 65, 127]
+        skew = np.zeros_like(edge)
+        skew[248:] = 2048
+        flat = rng.multinomial(2048 * 8, [1 / 256] * 256).astype(np.uint32)
+        for size in (16, 32):
+            for counts in (np.zeros_like(edge), edge, skew, flat):
+                tiles = (counts + size - 1) // size
+                bases = np.cumsum(np.r_[0, tiles[:-1]], dtype=np.uint32)
+                owner = np.repeat(np.arange(256), tiles)
+                runs = []
+                for start, length in zip(bases.tolist(), tiles.tolist()):
+                    for j in range(0, length, 64 // size):
+                        runs.append((start + j) | (min(64 // size, length - j) << 24))
+                expected = [bases * size, owner, [len(owner) * size], [len(runs), *runs]]
+                # A trailing sentinel also catches past-the-end writes for
+                # the empty final expert and the all-empty dispatch.
+                refs = [np.array([*a, 0xDEADBEEF], np.uint32) for a in expected]
+                buffers = [d.upload(np.full_like(a, 0xDEADBEEF)) for a in refs]
+                begin = d.count()
+                d.op(f"expert_offsets{size}_parallel", [d.upload(counts), *buffers],
+                     [], (1, 1, 1), 256)
+                d.run_range(begin, d.count())
+                for handle, ref in zip(buffers, refs):
+                    np.testing.assert_array_equal(d.read(handle, ref.shape, "uint32"), ref)
+
     def test_expert_runs_split_three_tiles(self):
         d = self.d
         # Sixty-five tied rows give each selected expert three tiles: one run
@@ -636,7 +671,7 @@ class StageTest(unittest.TestCase):
         owner, used, runs = d.alloc(1024), d.alloc(4), d.alloc(1024)
         d.flat("clear_counts", [counts], 256)
         d.op("route", [logits, ids, prob, ordinal, counts], [rows], (rows, 1, 1))
-        d.op("expert_offsets", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+        d.op("expert_offsets32_parallel", [counts, base, owner, used, runs], [], (1, 1, 1), 256)
         d.run()
         self.assertEqual(d.read(used, (1,), "uint32")[0], 8 * 96)
         first = 3 * np.arange(8)
@@ -650,7 +685,7 @@ class StageTest(unittest.TestCase):
         # A 16-row tail after 64 rows keeps four full tiles and one trailing
         # tile in distinct runs; all following experts move to new bases.
         begin = d.count()
-        d.op("expert_offsets16", [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+        d.op("expert_offsets16_parallel", [counts, base, owner, used, runs], [], (1, 1, 1), 256)
         d.run_range(begin, d.count())
         self.assertEqual(d.read(used, (1,), "uint32")[0], 8 * 80)
         first = 5 * np.arange(8)
@@ -753,8 +788,8 @@ class StageTest(unittest.TestCase):
             base, owner, used, runs = [d.alloc(1024) for _ in range(4)]
             source = d.upload(np.full(capacity, rows - 1, np.uint32))
             inverse = d.alloc(len(ids) * 4)
-            d.op("expert_offsets16" if tile == 16 else "expert_offsets",
-                 [counts, base, owner, used, runs], [], (1, 1, 1), 1)
+            d.op("expert_offsets16_parallel" if tile == 16 else "expert_offsets32_parallel",
+                 [counts, base, owner, used, runs], [], (1, 1, 1), 256)
             d.flat("expert_row_map", [d.upload(ids), d.upload(ranks), base, counts, source, inverse],
                    len(ids), len(ids), tile)
             old, new = [d.alloc(capacity * n * 2) for _ in range(2)]

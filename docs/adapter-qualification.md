@@ -334,3 +334,34 @@ The [pinned 65,536-token HTTP test](#cold-tool-retrieval) used the expert test's
 | Median | 12.2524 | 12.0009 | 0.1448 | 0.1454 |
 
 All four cold pairs improved, for a 2.1% lower median. Two of four runs beat 12 s. The median missed by less than a millisecond, well inside run-to-run variation. Repeated calls measured a similar 145 ms with both builds.
+
+### Parallel expert offsets
+
+On December 13, 2026 we compared against `f605532` on the 48 GiB M5 Max. One thread per expert computes the counts of padded tiles and runs of up to 64 rows. An exclusive sum in each SIMD group followed by a scan of eight subtotals gives each expert its own output range. This keeps the order, bit packing and buffer sizes of the serial loop. The new kernel names require the matching Metal library.
+
+[Stage tests](../tests/stage_test.py) compare bases, tile owners, total rows, run count, packed entries and trailing sentinels against a CPU reference, including zero rows, 31/32 and 127/128 expert boundaries and concentrated assignments. API and shader validation passed with Metal 4.0 and 4.1. The C and Python graphs matched on both banks for 9, 33, 65 and 2,048 rows, with and without final logits. Plain decode and MTP depths one through three matched all 243 state buffers.
+
+Across 20 input shapes (16- and 32-row tiles, 0–2,048 rows), the parallel kernel took less GPU time in 619 of 620 shuffled pairs. We timed 48 dispatches with barriers per sample, 31 pairs per shape. For 2,048 rows and 16-row tiles, median time per dispatch fell from 43.37 to 10.60 µs with skewed random assignments and from 42.16 to 5.14 µs with uniform random assignments.
+
+With parallel offsets alone, 32 generator runs on 2,048, 4,096, 8,192 and 11,355 prompt IDs matched all 16 generated IDs, draft counts and scratch sizes. Median changes varied from 0.25% slower to 1.24% faster. Separate pairs matched 48 IDs per case with MTP depth two on 2,052 and 6,221 IDs using 1,023-row chunks, and with DFlash2 on Swift oQ4e at 8,192. Two full 65,536-ID pairs matched all 96 IDs, 47 of 124 accepted drafts and 938 MiB of scratch. Those longer generator checks reached thermal state 1 without swapouts.
+
+The [cold tool protocol](#narrow-nvfp4-attention-accumulators) with cooling and a four-row ceiling gave 12.0191 s before and 12.0617 s after across four alternating pairs, with retries at 0.1458 and 0.1460 s. The individual cold pairs in seconds were 12.0457 → 12.2780, 12.0484 → 12.0773, 11.9907 → 12.0460 and 11.9925 → 11.8772. All 16 calls returned the correct 28-token call with zero cached IDs cold and 65,536 on retry. Peak process footprint was below 2,840 MiB, thermal state stayed nominal at request boundaries and no swapouts occurred. We saw no consistent long-prompt benefit.
+
+For partial chunks we also reduced per-expert padding from 32 to 16 rows on the same Q4 and Q8 down-projection layouts that already used 16 at 2,043–2,048 rows. The fused gate/up path starts at 64 rows. Shorter chunks, BF16 and other layouts keep their previous grouping. Each active expert has at most one partial 64-row run.
+
+We compared the original, 16-row padding alone and both changes, rotating and reversing the order over six fresh-process rounds per prompt. We used the [Q4 tile generator settings](#narrow-q4-expert-tiles) and 16 output IDs. The table gives median milliseconds from generation start to the first ID, excluding model setup.
+
+| Prompt IDs | Original | Less padding | Both | Scratch MiB before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 60.71 | 57.09 | 56.22 | 149.5 → 109.5 |
+| 129 | 83.19 | 79.32 | 78.14 | 193.7 → 153.7 |
+| 256 | 106.90 | 101.99 | 101.20 | 261.7 → 221.7 |
+| 513 | 156.31 | 149.95 | 148.45 | 350.0 → 310.0 |
+| 768 | 178.12 | 173.66 | 172.21 | 428.0 → 428.0 |
+| 1,024 | 215.54 | 211.77 | 208.45 | 428.0 → 428.0 |
+| 1,496 | 345.02 | 336.40 | 334.58 | 638.0 → 558.0 |
+| 2,042 | 383.16 | 377.25 | 375.83 | 732.0 → 732.0 |
+
+Less padding alone won 46 of 48 comparisons against the original. Parallel offsets won 42 of 48 against less padding alone. Together they won all 48 against the original, with identical output IDs and draft statistics across all 144 runs. Scratch falls when a buffer crosses an allocation size class. Peak process footprint stayed below 1.36 GiB. Thermal state went from nominal to fair, with no swapouts. This short-prompt result is the reason for adopting both changes.
+
+The experimental generator linked the same compiled graph object in a different order. With the regular Makefile build, another three alternating pairs at each length except 768 won 20 of 21, with median improvements of 3.1–7.3%. Peak footprint was 1.36 GiB. Thermal state changed from nominal to fair on the final pair without swapouts. All 42 runs matched both IDs and draft counts. The regular build also matched 48 output IDs each on Swift at 65, 513, 1,582 and 8,291 prompt IDs, and original oQ4 with BF16 KV, MTP depth two and 1,023-row chunks at 2,101 and 4,117. C and reference graphs agreed on 36 cases at 63, 64, 65, 129, 513, 1,024, 1,496, 2,042 and 2,043 rows.

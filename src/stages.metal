@@ -317,36 +317,60 @@ kernel void route_one(device const B *logits, device uint *ids, device B *weight
 kernel void route_rows(device const B *logits, device uint *ids, device B *weights, PARAM, GROUP, LANE) {
   route_selected<false>(logits, ids, weights, nullptr, nullptr, p, g.x, lane);
 }
+// One 256-thread group computes the tile and run bases in expert order.
 // Each entry packs a first tile and the number of tiles in a <=64-row run.
 template <uint TILE_ROWS>
 inline void build_expert_runs(device const uint *counts, device uint *base,
                               device uint *owner, device uint *total,
-                              device uint *runs) {
-  uint at = 0, used = 0;
-  for (uint e = 0; e < 256; e++) {
-    base[e] = at;
-    uint tiles = (counts[e] + TILE_ROWS - 1) / TILE_ROWS;
-    for (uint j = 0; j < tiles; j++)
-      owner[at / TILE_ROWS + j] = e;
-    for (uint j = 0; j < tiles; j += 64 / TILE_ROWS)
-      runs[++used] = (at / TILE_ROWS + j) | min(64u / TILE_ROWS, tiles - j) << 24;
-    at += tiles * TILE_ROWS;
+                              device uint *runs, uint e, uint lane,
+                              threadgroup uint2 *offsets) {
+  constexpr uint per_run = 64 / TILE_ROWS;
+  uint rows = counts[e];
+  uint tiles = (rows + TILE_ROWS - 1) / TILE_ROWS;
+  uint groups = (rows + 63) / 64;
+  uint first = simd_prefix_exclusive_sum(tiles);
+  uint used = simd_prefix_exclusive_sum(groups);
+  if (lane == 31)
+    offsets[e / 32] = uint2(first + tiles, used + groups);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // The first SIMD group scans the eight subtotals. Lane eight receives
+  // the exclusive sum of all of them, including the last nonempty expert.
+  if (e < 32) {
+    uint2 pair = lane < 8 ? offsets[lane] : uint2(0);
+    uint t = simd_prefix_exclusive_sum(pair.x);
+    uint g = simd_prefix_exclusive_sum(pair.y);
+    if (lane < 8)
+      offsets[lane] = uint2(t, g);
+    if (lane == 8) {
+      total[0] = t * TILE_ROWS;
+      runs[0] = g;
+    }
   }
-  total[0] = at;
-  runs[0] = used;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  first += offsets[e / 32].x;
+  used += offsets[e / 32].y;
+  base[e] = first * TILE_ROWS;
+  for (uint j = 0; j < tiles; ++j)
+    owner[first + j] = e;
+  for (uint j = 0; j < tiles; j += per_run)
+    runs[++used] = (first + j) | min(per_run, tiles - j) << 24;
 }
-kernel void expert_offsets(device const uint *counts, device uint *base,
-                           device uint *owner, device uint *total,
-                           device uint *runs, GLOBAL) {
-  if (!i)
-    build_expert_runs<32>(counts, base, owner, total, runs);
+
+kernel void expert_offsets32_parallel(
+    device const uint *counts, device uint *base, device uint *owner,
+    device uint *total, device uint *runs, GLOBAL, LANE) {
+  threadgroup uint2 offsets[8];
+  build_expert_runs<32>(counts, base, owner, total, runs, i, lane, offsets);
 }
-kernel void expert_offsets16(device const uint *counts, device uint *base,
-                             device uint *owner, device uint *total,
-                             device uint *runs, GLOBAL) {
-  if (!i)
-    build_expert_runs<16>(counts, base, owner, total, runs);
+kernel void expert_offsets16_parallel(
+    device const uint *counts, device uint *base, device uint *owner,
+    device uint *total, device uint *runs, GLOBAL, LANE) {
+  threadgroup uint2 offsets[8];
+  build_expert_runs<16>(counts, base, owner, total, runs, i, lane, offsets);
 }
+
 // The dual GLU can gather the original activation rows directly. Record
 // both directions of the permutation without materializing eight copies.
 // p: number of routes, rows per tile (16 or 32).
