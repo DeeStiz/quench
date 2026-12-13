@@ -304,3 +304,33 @@ The [HTTP test](#cold-tool-retrieval) used fresh servers, capacity 65,664, zero 
 | Median | 12.6004 | 12.2303 | 0.1474 | 0.1449 |
 
 The cold median fell 2.9%. Even the fastest run was above the 12 s target. The retry difference is too small for a speed claim.
+
+### Narrow NVFP4 attention accumulators
+
+On December 13, 2026 we compared against `62c3244` on the same M5 Max. The sparse prefill kernel handles eight heads per KV group. It now carries just those eight rows of the 16-row Metal tensor accumulator between tiles. It restores the unused rows as zero for the next multiply. Row addresses are 32-bit byte offsets within one cache head (at most 131,200 × 160 bytes). Only the last partial tile needs a causal mask. The cache layout, block choices, softmax order and decode kernels are unchanged.
+
+[The stage test](../tests/stage_test.py) checks representable values against the BF16 kernel across the 512-block boundary, including a padded stride, nonuniform attention and all four block tails. API and shader validation passed for the sparse cases with both Metal 4.0 and 4.1. A separate same-buffer comparison to the prior NVFP4 kernel matched all 25,939,968 output words. The synthetic fixture used two KV heads, a stride of start + rows + 21 and up to 512 randomly selected complete blocks sorted in causal order per query.
+
+| Start | Rows | Paired timings | Prior median (ms) | New median (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 89 | 9 | 0.281 | 0.274 |
+| 2,015 | 100 | 9 | 0.632 | 0.617 |
+| 2,048 | 2,048 | 31 | 6.044 | 5.186 |
+| 32,768 | 2,048 | 31 | 6.435 | 5.545 |
+| 63,488 | 2,048 | 31 | 6.549 | 5.636 |
+
+The new kernel won all 93 shuffled full-chunk pairs. For whole-generator checks we used the [same settings and inputs as the expert comparison](#narrow-q4-expert-tiles) above. Three alternating pairs per length produced identical 32-ID continuations, draft statistics and scratch sizes at nominal thermal state without swapouts. Median time to first ID fell from 0.729 to 0.719 s at 4,096 prompt IDs, 1.466 to 1.419 s at 8,192 and 2.322 to 2.278 s at 11,355. The first control at 4,096 took 1.204 s. Scratch stayed at 746 MiB and peak process footprint was below 1.47 GiB. Separate one-pair checks matched all 64 generated IDs with Swift oQ4e at 8,192 and original oQ4 at 6,221 with MTP depth two and 1,023-row chunks.
+
+Two further alternating pairs with all 65,536 IDs matched every one of 96 generated IDs and accepted 47 of 124 drafts each. Scratch stayed at 938 MiB. Peak footprint was below 2.21 GiB, excluding much file-backed memory. Without cooldown the first pair took 12.551 vs 12.880 s to the first ID and the second took 14.732 vs 13.509 s. Thermal state rose from 0 to 1 with no swapouts. Use these pairs for correctness only.
+
+The [pinned 65,536-token HTTP test](#cold-tool-retrieval) used the expert test's server flags, one cold request and one exact retry per fresh process, reversing launch order every pair. We waited at least 45 s and for nominal thermal state before each launch. All 16 calls returned `lookup_inventory` for Cedar in 28 tokens, with zero reused IDs cold and 65,536 on retry. Footprint at request end was 2,834–2,839 MiB. Thermal state stayed nominal at the boundaries and swap stayed at 14,301 MiB without swapouts. The last candidate had about 328 MiB of compressed process memory at the end of the cold call.
+
+| Pair | Prior cold (s) | New cold (s) | Prior retry (s) | New retry (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 12.2265 | 11.9826 | 0.1442 | 0.1454 |
+| 2 | 12.2466 | 12.0145 | 0.1452 | 0.1455 |
+| 3 | 12.2582 | 11.9874 | 0.1444 | 0.1449 |
+| 4 | 12.3131 | 12.1687 | 0.1460 | 0.1456 |
+| Median | 12.2524 | 12.0009 | 0.1448 | 0.1454 |
+
+All four cold pairs improved, for a 2.1% lower median. Two of four runs beat 12 s. The median missed by less than a millisecond, well inside run-to-run variation. Repeated calls measured a similar 145 ms with both builds.

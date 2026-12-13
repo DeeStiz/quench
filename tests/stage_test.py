@@ -661,6 +661,42 @@ class StageTest(unittest.TestCase):
         expected = lut[codes] * np.repeat(scales, 16, axis=1) * .5
         np.testing.assert_array_equal(actual, np.broadcast_to(expected[None, :, None], actual.shape))
 
+    def test_sparse_prefill_nvfp4_matches_representable_bf16(self):
+        # Cross the 512-block boundary with nonuniform logits, a padded KV
+        # stride and every causal tail. These inputs fit both formats exactly.
+        d, rng = self.d, np.random.default_rng(813)
+        start, rows, stride = 2015, 73, 2112
+
+        def bf16(x):
+            return d.upload((x.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16))
+
+        def cache():
+            lut = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6])
+            codes = rng.integers(0, 16, (2, stride, 256), dtype=np.uint8)
+            scales = rng.choice([.125, .25, .5], (2, stride, 16)).astype(np.float16)
+            packed = np.empty((2, stride, 160), np.uint8)
+            packed[:, :, :128] = codes[:, :, ::2] | (codes[:, :, 1::2] << 4)
+            packed[:, :, 128:] = scales.view(np.uint8)
+            return bf16(lut[codes] * np.repeat(scales, 16, axis=2)), d.upload(packed)
+
+        picks = np.zeros((rows, 512), np.uint32)
+        for row in range(rows):
+            count = (start + row + 1) // 4
+            n = min(count, 512)
+            picks[row, :n] = np.sort(rng.choice(count, n, replace=False))
+        selected = d.upload(picks)
+        query = bf16(rng.integers(-8, 9, (rows, 16, 256)) / 8)
+        gate = bf16(rng.integers(-8, 9, (rows, 16, 512)) / 4)
+        keys, values = cache(), cache()
+        out = [d.alloc(rows * 4096 * 2) for _ in range(2)]
+        for i, kernel in enumerate(("attention_selected_fast", "attention_selected_fast_q4")):
+            d.op(kernel, [query, keys[i], values[i], selected, gate, out[i]],
+                 [start, rows, stride], (rows, 2, 1), 64)
+        d.run()
+        ref, got = (d.read(h, (rows, 16, 256), "uint16") for h in out)
+        self.assertTrue(np.any(ref))
+        np.testing.assert_array_equal(got, ref)
+
     def test_expert_row_gather_matches_packed_glu(self):
         d, rng = self.d, np.random.default_rng(97)
         rows, k, n, group = 65, 2048, 512, 64
