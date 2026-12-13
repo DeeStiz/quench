@@ -314,6 +314,27 @@ For Qwen4, `src/engine.c` reads layer kinds and PLE configuration from `config.j
 
 `qd_engine_generate` resets state between requests while retaining graph variants. `qd_engine_stream` supports callbacks, sampling and optional [prefix reuse and parking](server.md#qwen4-behaviour-and-limits). The scratch limit bounds graph scratch only. Monitor total memory pressure and swap separately.
 
+### Parked Qwen4 pages
+
+In [engine.c](../src/engine.c), `park` finds the parked peer with the longest
+matching ID prefix in 2,048-position units. `cache_transfer` compares bytes in
+parallel across all cache parts. Only the leading pages equal in every head,
+including the pooled index and any MTP head, can share storage. Equal tokens
+can yield different bytes when chunk boundaries change. At the first differing
+page Quench starts a private suffix. An incomplete page is always private.
+
+Page references are pinned before eviction. A full restore releases its slot
+after copying. A save-point restore leaves the original owner parked, so its
+bytes and slot still count during admission. The extra exchange slot is
+temporary. Reference counts change on the engine thread. DeltaNet, PLE,
+DFlash2 rolling state, save points, residuals and trailing index rows stay
+private. Restoring a partial page copies only the requested rows, rounding
+the pooled bank up to groups of four. The GPU still has one contiguous cache.
+
+See [host and GPU tests](server.md) and [measured workloads](qwen4-sparse-trials.md).
+
+### Entry-point checks
+
 The PLE description matched Python's field by field: the same constants, 128 partitions in four shard files, and file pieces matched by file identity and offset. `tests/native_entry_test.py` runs the binary and `reference_generate.py` as fresh processes with the same flags. Its seven configurations cover plain decoding, depth 1 to 3, both verifiers, chunks of 3, 4, 5 and 8 with and without the oMLX schedule, `--no-prewarm --no-overlap`, and the 1,015-ID prompt. On December 8, 2026 all gave identical IDs and MTP stats, and the first reproduced the coding prompt's expected IDs. On the 1,015-ID prompt at most 84 of the 256 graph variants were used (depth 3, batched, 8-row chunks), and the peak footprint was 0.99 GiB, against 0.69 GiB without MTP.
 
 Four alternating fresh-process pairs per prompt (depth 2, batched verification, the 32,768-ID draft vocabulary, `--omlx-prefill-schedule --chunk 8`, 64 tokens; one discarded warm-up each; pressure level 1, no swap-outs, nominal thermal state) measured medians of:

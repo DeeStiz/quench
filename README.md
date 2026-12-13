@@ -10,6 +10,11 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
+Qwen4 now [shares cache pages between parked conversations](docs/qwen4-sparse-trials.md#production-qwen4-parking).
+On a 48 GiB M5 Max with NVFP4 KV and DFlash2, a 16,384-token common prefix
+saved 330 MiB across four parked continuations and 770 MiB across eight parked
+branches. All generated IDs matched. The server still generates one answer at a time.
+
 On the 48 GiB M5 Max, [Qwen4 prefill](docs/adapter-qualification.md#qwen4-expert-row-gather) now uses 128 MiB less scratch at 8,192 and 65,536 prompt IDs. With DFlash2 and NVFP4 KV, all 24 tool requests returned the correct call. The fastest cold request took 12.672 seconds. The 12-second target remains open. See [current status](docs/current-status.md) for the paired results and memory conditions.
 
 ## Build and run

@@ -14,6 +14,17 @@ The [latency experiments](adapter-qualification.md#latency-experiments) compare 
 
 The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
 
+## Qwen4 parking comparisons
+
+[December 13 trials](qwen4-sparse-trials.md) separate memory held by parked
+states from process footprint. Compare identical prompt IDs, chunk boundaries,
+draft settings and slot budgets. Include each previous answer when measuring
+continuations. Omitting it exercises a fork. Check restored positions, output
+IDs and draft counts before interpreting timing. Run `make parking-pages-test`
+on the CPU. In an exclusive GPU window run `make park-test` with the reference
+model or pass a DFlash2 directory as the final argument to
+`tests/shared_parking_test.py MODEL build/stream_cli build/stages.metallib DFLASH`.
+
 ## Adapter comparisons
 
 Build `make build/quench-generate build/chat_cli build/stages.metallib`. Run [adapter_bench.py](../tools/adapter_bench.py) inside an approved exclusive benchmark window. Choose a new output file each time.

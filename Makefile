@@ -93,6 +93,7 @@ loop-test: build/loop_test
 	build/loop_test
 
 park-test: build/stream_cli build/stages.metallib
+	$(PYTHON) tests/shared_parking_test.py $(MODEL) build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 256
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 5
