@@ -29,6 +29,68 @@ class BindingTest(unittest.TestCase):
             engine.restore_prefix(checkpoint, [1, 2], 1)
         self.assertTrue(engine.failed)
 
+    def test_prepare_rejects_equal_size_layout_changes(self):
+        """A partial checkpoint should reach the up projection only with valid inputs."""
+        import ctypes as ct
+        import json
+        import math
+        from native_decode import declare
+
+        base = "language_model.model.layers.0.attn_hyper_connection."
+        norm = "hc_norm.weight"
+        down = "input_mix_weight_down."
+        layouts = {norm: ("BF16", [8192]),
+                   down + "weight": ("U32", [256, 2048]),
+                   down + "scales": ("BF16", [256, 128]),
+                   down + "biases": ("BF16", [256, 128])}
+
+        def prepare(folder, changes):
+            shard = folder / "model.safetensors"
+            header, cursor = {}, 0
+            for name, (dtype, shape) in (layouts | changes).items():
+                end = cursor + math.prod(shape) * (4 if dtype in ("U32", "F32") else 2)
+                header[base + name] = dict(dtype=dtype, shape=shape, data_offsets=[cursor, end])
+                cursor = end
+            data = json.dumps(header).encode()
+            with shard.open("wb") as f:
+                f.write(len(data).to_bytes(8, "little") + data)
+                f.truncate(f.tell() + cursor)
+            (folder / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": dict.fromkeys(header, shard.name)}))
+            d = ForwardDevice(ROOT / "build/stage_device.dylib", ROOT / "build/stages.metallib")
+            try:
+                d._bind_native(folder, 0)
+                weights, _ = d.native_weights[0]
+                lib = d.api
+                declare(lib)
+                for i in range(lib.qd_weights_count(weights)):
+                    t = lib.qd_weights_tensor(weights, i).contents
+                    shape = header[t.name.decode()]["shape"]
+                    self.assertEqual((t.rank, t.rows, t.columns),
+                                     (len(shape), shape[0], shape[1] if len(shape) > 1 else 0))
+                model = lib.qd_model_new(256, 1, (ct.c_uint8 * 1)(0), 0)
+                self.assertTrue(model)
+                try:
+                    self.assertEqual(lib.qd_model_bind_weights(model, weights), 0)
+                    self.assertNotEqual(lib.qd_prepare(model), 0)
+                    return lib.qd_error(model).decode()
+                finally:
+                    lib.qd_model_free(model)
+            finally:
+                d.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(prepare(Path(tmp), {}), "missing binding " + base + "input_mix_weight_up.weight")
+        for name, (dtype, shape) in layouts.items():
+            wrong = [("F32" if dtype == "U32" else "F16", shape)]
+            if len(shape) == 1:
+                wrong.append((dtype, shape + [1]))
+            else:
+                wrong.extend([(dtype, shape[::-1]), (dtype, [math.prod(shape)])])
+            for layout in wrong:
+                with self.subTest(name=name, layout=layout), tempfile.TemporaryDirectory() as tmp:
+                    self.assertEqual(prepare(Path(tmp), {name: layout}), "unexpected tensor layout " + base + name)
+
     def test_checkpoint_view_cache_rechecks_extent_metadata(self):
         from unittest.mock import patch
         import native_forward

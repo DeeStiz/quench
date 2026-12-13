@@ -33,6 +33,7 @@ typedef struct {
   uint64_t offset; // absolute file offset of the payload
   uint64_t bytes;
   uint64_t rows; // leading dimension; 1 for a scalar
+  uint64_t columns; // second dimension, or 0 for scalars and vectors
   uint32_t rank;
   uint8_t component, dtype;
 } qd_tensor;

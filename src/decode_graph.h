@@ -345,7 +345,9 @@ typedef struct {
   uint32_t handle;
   uint32_t remainder; // address modulo 16 of a file-backed view, else 0
   uint32_t source;    // 1 + index of the tensor a derived binding views
-  uint8_t mapped, quantized;
+  uint8_t mapped, quantized, dtype; // QD_TYPE_* in checkpoint.h
+  uint32_t rank;
+  uint64_t columns; // second dimension, or 0 for scalars and vectors
 } qd_bound_tensor;
 typedef struct {
   uint32_t handle;
