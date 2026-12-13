@@ -9,6 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import check_forward  # noqa: E402
+from native_trace import trace_inputs  # noqa: E402
 
 
 def save_step(path, rows, *, winner=7, residual=0):
@@ -18,6 +19,31 @@ def save_step(path, rows, *, winner=7, residual=0):
     fields["logits"][0, winner] = 0x3F80
     fields["layer_39"][0, 0, -1] = residual
     np.savez(path, **fields)
+
+
+class TraceInputTest(unittest.TestCase):
+    report = dict(input_ids=[1, 2], generated_ids=[3, 4, 5], chunk=2)
+
+    def test_replay_follows_the_feed(self):
+        self.assertEqual(trace_inputs(self.report, 1), ([1, 2], [3, 4, 5]))
+        for forced in ([7, 8], [7, 8, 9]):
+            self.assertEqual(trace_inputs(self.report | dict(forced_ids=forced), 8),
+                             ([1, 2], [7, 8, 5]))
+
+    def test_last_output_does_not_take_a_position(self):
+        ref = dict(input_ids=[1] * 131200, generated_ids=[2], forced_ids=[], chunk=1)
+        self.assertEqual(trace_inputs(ref, 2048)[1], [2])
+        with self.assertRaises(ValueError):
+            trace_inputs(ref | dict(generated_ids=[2, 3], forced_ids=[4]), 2048)
+
+    def test_invalid_trace_inputs(self):
+        for field, values in (("forced_ids", [4]), ("input_ids", [248320]),
+                              ("generated_ids", [7, -1]), ("forced_ids", [1, 248320])):
+            with self.subTest(field=field, values=values), self.assertRaises(ValueError):
+                trace_inputs(self.report | {field: values}, 1)
+        for chunk in (0, 2049):
+            with self.assertRaises(ValueError):
+                trace_inputs(self.report, chunk)
 
 
 class CheckForwardTest(unittest.TestCase):

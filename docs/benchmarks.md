@@ -22,6 +22,17 @@ The [latency experiments](adapter-qualification.md#latency-experiments) compare 
 
 The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
 
+## Fast Qwen4 accuracy traces
+
+Build `make all build/stages.metallib build/qwen4_trace.dylib`. Use the Python environment with NumPy and the [exclusive GPU procedure](../AGENTS.md). First save a pinned [oMLX reference](../tools/forward_reference.py) with `--boundaries`. Capture at least three more oMLX runs of the same prompt at other chunk sizes, feeding the reference's generated IDs with `--force-ids`. Give each run a fresh directory.
+
+```sh
+python3.15 tools/native_trace.py "$MODEL" "$REF" "$OUT" --chunk 2048 --kv-cache bf16
+python3.15 tools/check_accuracy.py "$REF" "$OUT" --floor "$ALT1" "$ALT2" "$ALT3"
+```
+
+[The test driver](../tools/native_trace.py) first checks that its one-step replay of the normal generator's history picks every original ID. It then feeds the reference history and saves the native greedy choices, BF16 logits and each decode step's 40 layer boundaries and mixer output. The prefill contributes its final logits. Use another output directory with `--kv-cache nvfp4` to check compressed KV separately. The [extra graph stores](../tests/trace_graph.c) and [synchronous observations](../tests/trace_qwen4.c) are confined to the test library. Measure speed with the ordinary binaries.
+
 ## Qwen4 parking comparisons
 
 [December 13 trials](qwen4-sparse-trials.md) separate memory held by parked
