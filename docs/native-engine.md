@@ -353,6 +353,11 @@ DFlash2 rolling state, save points, residuals and trailing index rows stay
 private. Restoring a partial page copies only the requested rows, rounding
 the pooled bank up to groups of four. The GPU still has one contiguous cache.
 
+Save points above the retained prefix move into the parked conversation
+after all allocations and device reads succeed. A complete restore moves
+their rolling buffers back. A branch that keeps using the save points on
+both sides makes private copies. Both paths charge the same parking budget.
+
 When switching conversations, Quench can move one prompt snapshot into
 the parked slot. It chooses the longest matching prompt of at least 1,024
 IDs that is about to be overwritten and has prefill logits. The state,
