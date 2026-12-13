@@ -2018,12 +2018,14 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     uint32_t pre_rows = count + 1;
     if (df_draft && count >= 2 && last_df_rows < pre_rows)
       pre_rows = last_df_rows;
+    // Timestamp collection requires synchronous dispatches. Check before
+    // submitting the head, since slot encoding would fail before verify_encode.
+    int overlap = !d->no_overlap && !stage_profiling();
     if (d->dflash) {
-      if (dflash_begin(d, &dfb, pending, df_draft, !d->no_overlap,
-                       &head_pending))
+      if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending))
         return -1;
     } else if (head_begin(d, &o, copied ? 0 : count, pending, hidden,
-                          d->batch && !d->no_overlap, &head_pending)) {
+                          d->batch && overlap, &head_pending)) {
       return -1;
     }
     if (head_pending) {

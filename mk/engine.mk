@@ -27,3 +27,8 @@ qwen4-config-test: build/quench-generate build/stages.metallib
 	$(PYTHON) tests/qwen4_config_test.py
 
 forward-test: qwen4-config-test
+
+.PHONY: profile-decode-test
+profile-decode-test: engine-abi-test build/stage_device.dylib build/stages.metallib
+	$(PYTHON) tests/profile_decode_test.py "$(MODEL)"
+	$(if $(DFLASH),$(PYTHON) tests/profile_decode_test.py "$(MODEL)" --dflash "$(DFLASH)")
