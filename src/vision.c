@@ -3,6 +3,7 @@
 #include "vision_input.h"
 #include "vision_metal.h"
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -20,6 +21,27 @@ typedef struct {
   const qv_connector *cfg;
   void *gpu;
 } tower;
+
+// Raw BF16 values start halfway through the destination. Read each group
+// before the widening writes catch up with the source at the end.
+static void widen(float *dst, int count) {
+  const unsigned char *raw = (const unsigned char *)dst + 2 * count;
+  int j = 0;
+  for (; j + 8 <= count; j += 8) {
+    uint16_t src[8];
+    uint32_t wide[8];
+    memcpy(src, raw + 2 * j, sizeof src);
+    for (int i = 0; i < 8; ++i)
+      wide[i] = (uint32_t)src[i] << 16;
+    memcpy(dst + j, wide, sizeof wide);
+  }
+  for (; j < count; ++j) {
+    uint16_t bits;
+    memcpy(&bits, raw + 2 * j, 2);
+    uint32_t wide = (uint32_t)bits << 16;
+    memcpy(dst + j, &wide, 4);
+  }
+}
 
 static int load(tower *t, int layer, const char *name, const char *suffix,
                 int rows, int cols, float *dst) {
@@ -49,12 +71,7 @@ static int load(tower *t, int layer, const char *name, const char *suffix,
     close(fd);
     if (n != (ssize_t)q->bytes)
       break;
-    for (int j = 0; j < rows * cols; ++j) {
-      uint16_t bits;
-      memcpy(&bits, raw + 2 * j, 2);
-      uint32_t wide = (uint32_t)bits << 16;
-      memcpy(dst + j, &wide, 4);
-    }
+    widen(dst, rows * cols);
     return 0;
   }
   snprintf(t->error, t->size, "missing or incompatible BF16 tensor %s", key);
@@ -121,7 +138,7 @@ static int norm(tower *t, int layer, const char *name, int n, const float *x,
   return 0;
 }
 
-static void gelu(float *x, int n, float *tmp, int exact) {
+static void gelu_part(float *x, int n, float *tmp, int exact) {
   for (int i = 0; i < n; ++i)
     tmp[i] = exact ? x[i] * 0.70710678f
                    : 0.79788456f * x[i] * (1 + 0.044715f * x[i] * x[i]);
@@ -133,6 +150,39 @@ static void gelu(float *x, int n, float *tmp, int exact) {
   for (int i = 0; i < n; ++i)
     x[i] *= 0.5f * (1 + tmp[i]);
 }
+
+static void gelu(float *x, int n, float *tmp, int exact) {
+  const int tile = 16384;
+  dispatch_apply((n + tile - 1) / tile, DISPATCH_APPLY_AUTO, ^(size_t index) {
+    int start = (int)index * tile;
+    int count = n - start < tile ? n - start : tile;
+    gelu_part(x + start, count, tmp + start, exact);
+  });
+}
+
+// Split only the query rows. Every row still sees the full keys and values
+// for its head, in the same order as a single call over the whole grid.
+static void attention_rows(const qv_connector *cfg, const float *qkv, int n,
+                           int h, int start, int rows, float *scores, float *y) {
+  const int D = cfg->width, HEAD = cfg->head;
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, rows, n, HEAD,
+              1 / sqrtf(HEAD), qkv + start * 3 * D + h, 3 * D, qkv + D + h,
+              3 * D, 0, scores, n);
+  for (int i = 0; i < rows; ++i) {
+    float *s = scores + i * n, max, sum;
+    vDSP_maxv(s, 1, &max, n);
+    for (int j = 0; j < n; ++j)
+      s[j] -= max;
+    vvexpf(s, s, &n);
+    vDSP_sve(s, 1, &sum, n);
+    float inv = 1 / sum;
+    vDSP_vsmul(s, 1, &inv, s, 1, n);
+  }
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, rows, HEAD, n, 1,
+              scores, n, qkv + 2 * D + h, 3 * D, 0, y + start * D + h, D);
+}
+
+enum { ATTN_TILE = 128, ATTN_WORKERS = 16 };
 
 static void attention(const qv_connector *cfg, float *qkv, int n,
                       const float *angles, float *scores, float *y) {
@@ -148,23 +198,18 @@ static void attention(const qv_connector *cfg, float *qkv, int n,
       }
     }
   }
-  for (int h = 0; h < D; h += HEAD) {
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, n, HEAD,
-                1 / sqrtf(HEAD), qkv + h, 3 * D, qkv + D + h, 3 * D, 0, scores,
-                n);
-    for (int i = 0; i < n; ++i) {
-      float *s = scores + i * n, max, sum;
-      vDSP_maxv(s, 1, &max, n);
-      for (int j = 0; j < n; ++j)
-        s[j] -= max;
-      vvexpf(s, s, &n);
-      vDSP_sve(s, 1, &sum, n);
-      float inv = 1 / sum;
-      vDSP_vsmul(s, 1, &inv, s, 1, n);
+  // Give each worker a disjoint slice of the temporary GELU workspace.
+  int tiles = (n + ATTN_TILE - 1) / ATTN_TILE;
+  int jobs = tiles * (D / HEAD);
+  int workers = jobs < ATTN_WORKERS ? jobs : ATTN_WORKERS;
+  dispatch_apply(workers, DISPATCH_APPLY_AUTO, ^(size_t worker) {
+    float *local = scores + worker * ATTN_TILE * n;
+    for (int job = (int)worker; job < jobs; job += workers) {
+      int h = job / tiles * HEAD, start = (job % tiles) * ATTN_TILE;
+      int rows = n - start < ATTN_TILE ? n - start : ATTN_TILE;
+      attention_rows(cfg, qkv, n, h, start, rows, local, y);
     }
-    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n, HEAD, n, 1,
-                scores, n, qkv + 2 * D + h, 3 * D, 0, y + h, D);
-  }
+  });
 }
 
 // Patches in each 2x2 merger group are adjacent. The learned square
@@ -227,7 +272,9 @@ int qv_qwen_encode(const qv_connector *cfg, const qd_checkpoint *ck,
       gpu};
   float *x = qv_alloc(gpu, n * D * 4), *y = qv_alloc(gpu, n * D * 4),
         *a = malloc(n * HEAD * 4);
-  float *p = qv_alloc(gpu, n * FF * 4), *tmp = malloc(n * FF * 4);
+  int scratch = ATTN_TILE * ATTN_WORKERS;
+  float *p = qv_alloc(gpu, n * FF * 4);
+  float *tmp = malloc((size_t)n * (FF > scratch ? FF : scratch) * sizeof *tmp);
   im->features = malloc(n / 4 * cfg->out * 2);
   if (!t.weight || !t.bias || !x || !y || !a || !p || !tmp || !im->features) {
     snprintf(error, size, "cannot allocate vision buffers");
