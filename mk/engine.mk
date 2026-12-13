@@ -21,3 +21,9 @@ ple-tables-test: build/ple_tables_test
 	$(PYTHON) tests/ple_tables_test.py
 
 forward-test: ple-tables-test
+
+.PHONY: qwen4-config-test
+qwen4-config-test: build/quench-generate build/stages.metallib
+	$(PYTHON) tests/qwen4_config_test.py
+
+forward-test: qwen4-config-test
