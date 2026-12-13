@@ -1,6 +1,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
@@ -577,10 +578,8 @@ kernel void attention_selected(device const B *query, device const B *keys,
   auto k = dots.get_right_input_cooperative_tensor<B, B, float>();
   auto w = weighted.get_left_input_cooperative_tensor<half, B, float>();
   auto v = weighted.get_right_input_cooperative_tensor<half, B, float>();
-  auto score = dots.get_destination_cooperative_tensor<decltype(q), decltype(k),
-                                                       float>();
-  using Acc = decltype(weighted.get_destination_cooperative_tensor<
-                       decltype(w), decltype(v), float>());
+  auto score = mpp_accumulator(dots, q, k);
+  using Acc = decltype(mpp_accumulator(weighted, w, v));
   Acc c0, c1, c2, c3;
   uint head = fragment_row(lane), col = fragment_column(lane), row = g.y,
        kv = g.x;
@@ -766,10 +765,8 @@ kernel void attention_selected_fast(device const B *query,
   auto k = dots.get_right_input_cooperative_tensor<B, B, float>();
   auto w = weighted.get_left_input_cooperative_tensor<half, B, float>();
   auto v = weighted.get_right_input_cooperative_tensor<half, B, float>();
-  auto score =
-      dots.get_destination_cooperative_tensor<decltype(q), decltype(k), float>();
-  using Acc = decltype(weighted.get_destination_cooperative_tensor<
-                       decltype(w), decltype(v), float>());
+  auto score = mpp_accumulator(dots, q, k);
+  using Acc = decltype(mpp_accumulator(weighted, w, v));
   Acc c0, c1, c2, c3;
   uint head = fragment_row(lane), col = fragment_column(lane), row = g.x,
        kv = g.y;
@@ -1404,10 +1401,8 @@ kernel void attention_selected_fast_q4(device const B *query,
   auto k = dots.get_right_input_cooperative_tensor<half, half, float>();
   auto w = weighted.get_left_input_cooperative_tensor<half, half, float>();
   auto v = weighted.get_right_input_cooperative_tensor<half, half, float>();
-  auto score =
-      dots.get_destination_cooperative_tensor<decltype(q), decltype(k), float>();
-  using Acc = decltype(weighted.get_destination_cooperative_tensor<
-                       decltype(w), decltype(v), float>());
+  auto score = mpp_accumulator(dots, q, k);
+  using Acc = decltype(mpp_accumulator(weighted, w, v));
   Acc c0, c1, c2, c3;
   uint head = fragment_row(lane), col = fragment_column(lane), row = g.x,
        kv = g.y;

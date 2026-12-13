@@ -6,6 +6,7 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "mpp_accumulator.h"
 using namespace metal;
 
 #define QA_P constant uint *p [[buffer(15)]]
@@ -86,8 +87,8 @@ kernel void qa_conv2d_fast(device const float *x [[buffer(0)]],
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<half, half, float>();
   auto right = op.get_right_input_cooperative_tensor<half, half, float>();
-  auto acc0 = op.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
-  auto acc1 = op.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  auto acc0 = mpp_accumulator(op, left, right);
+  auto acc1 = mpp_accumulator(op, left, right);
   for (uint i = 0; i < 16; ++i) {
     acc0[i] = 0;
     acc1[i] = 0;

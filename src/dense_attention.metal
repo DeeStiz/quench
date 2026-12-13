@@ -11,6 +11,7 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
@@ -39,8 +40,7 @@ inline void score_step(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<B, B, float>();
   auto right = op.get_right_input_cooperative_tensor<B, B, float>();
-  auto acc = op.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
+  auto acc = mpp_accumulator(op, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 8; i++) {
     left[i] = a[i];
@@ -65,8 +65,7 @@ inline void value_step(thread F8 &c0, thread F8 &c1, F8 w, B8 v0, B8 v1) {
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<float, B, float>();
   auto right = op.get_right_input_cooperative_tensor<float, B, float>();
-  auto acc = op.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
+  auto acc = mpp_accumulator(op, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 8; i++) {
     left[i] = w[i];
@@ -273,7 +272,7 @@ kernel void attention_bf16_value(device const B *probs, device const B *values,
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<B, B, float>();
   auto right = mma.get_right_input_cooperative_tensor<B, B, float>();
-  auto acc = mma.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  auto acc = mpp_accumulator(mma, left, right);
   for (uint i = 0; i < 16; ++i) acc[i] = 0;
   for (uint block = 0; block < total; block += 16) {
     for (uint i = 0; i < 8; ++i) {

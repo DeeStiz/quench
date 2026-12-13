@@ -1,5 +1,6 @@
 """Small GPU regression tests for Qwen4's routing, scatter and causal selection."""
 
+import argparse
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +12,9 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import reference_path  # noqa: E402,F401  (tests/reference on sys.path)
 from native_stages import AttentionCache, Device, Stage, barrier_plan, kernel_signatures
+
+
+METALLIB = Path("build/stages.metallib")
 
 
 class StageLayoutTest(unittest.TestCase):
@@ -59,7 +63,7 @@ class StageLayoutTest(unittest.TestCase):
 
 class StageTest(unittest.TestCase):
     def setUp(self):
-        self.d = Device("build/stage_device.dylib", "build/stages.metallib")
+        self.d = Device("build/stage_device.dylib", METALLIB)
         self.addCleanup(self.d.close)
 
     def test_dflash_ring_wraps_values_after_two_windows(self):
@@ -1121,4 +1125,8 @@ class StageTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--metallib", type=Path, default=METALLIB)
+    options, tests = parser.parse_known_args()
+    METALLIB = options.metallib
+    unittest.main(argv=[sys.argv[0], *tests])

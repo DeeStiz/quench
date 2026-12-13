@@ -158,10 +158,11 @@ build/stream_cli build/quench-server build/quench-generate:
 
 # Match the safe floating-point ordering and fast elementary functions used by
 # the pinned short hyper-connection kernels.
-build/hc_short.air: STAGE_MATH = -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast
+build/hc_short.air build/metal41/hc_short.air: STAGE_MATH = -fmetal-math-mode=safe -fmetal-math-fp32-functions=fast
 STAGE_MATH = -fno-fast-math -ffp-contract=off
+compile_stage = $(METALC) -isysroot "$(MACOS_SDK)" -std=$(1) $(STAGE_MATH) -mmacosx-version-min=$(2) -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 $(STAGE_AIR): build/%.air: src/%.metal Makefile | build
-	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 $(STAGE_MATH) -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
+	$(call compile_stage,metal4.0,26.2)
 
 # Include only files produced by a previous successful compilation.
 -include $(wildcard $(OBJ)/src/*.o.d $(OBJ)/tests/*.o.d build/*.air.d)
@@ -180,9 +181,11 @@ build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^
 
 stage-test: stage-probe
-	$(PYTHON) tests/stage_test.py
-	$(PYTHON) tests/hc_fusion_test.py
-	$(PYTHON) tests/verify_rows_test.py
+stage-test: TEST_METALLIB = build/stages.metallib
+stage-test metal41-test:
+	$(PYTHON) tests/stage_test.py --metallib $(TEST_METALLIB)
+	$(PYTHON) tests/hc_fusion_test.py --metallib $(TEST_METALLIB)
+	$(PYTHON) tests/verify_rows_test.py --metallib $(TEST_METALLIB)
 
 .PHONY: forward-test
 forward-test: stage-test

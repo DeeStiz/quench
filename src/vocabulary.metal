@@ -1,6 +1,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 #include "file_affine.h"
@@ -273,7 +274,7 @@ kernel void vocab_project_q6_nax(device const bfloat *hidden, device const uchar
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto acc = mma.get_destination_cooperative_tensor<decltype(left), decltype(right), float>();
+  auto acc = mpp_accumulator(mma, left, right);
   for (uint i = 0; i < 16; ++i) acc[i] = 0;
   for (uint k = sg * 128; k < 2048; k += 1024) {
     uint span = k + k_lane, g = span / 64;
@@ -1054,10 +1055,8 @@ kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
   matmul2d<spec, execution_simdgroup> mma;
   auto left = mma.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto right = mma.get_right_input_cooperative_tensor<bfloat, bfloat, float>();
-  auto acc = mma.get_destination_cooperative_tensor<decltype(left),
-                                                    decltype(right), float>();
-  auto grp = mma.get_destination_cooperative_tensor<decltype(left),
-                                                    decltype(right), float>();
+  auto acc = mpp_accumulator(mma, left, right);
+  auto grp = mpp_accumulator(mma, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i)
     acc[i] = 0.f;

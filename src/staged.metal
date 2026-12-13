@@ -10,6 +10,7 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include <metal_tensor>
+#include "mpp_accumulator.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
@@ -35,8 +36,7 @@ inline void multiply_accumulate(thread F8 &c0, thread F8 &c1, B8 a, B8 b0,
   matmul2d<spec, execution_simdgroup> op;
   auto left = op.get_left_input_cooperative_tensor<B, B, float>();
   auto right = op.get_right_input_cooperative_tensor<B, B, float>();
-  auto acc = op.get_destination_cooperative_tensor<decltype(left),
-                                                   decltype(right), float>();
+  auto acc = mpp_accumulator(op, left, right);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 8; i++) {
     left[i] = a[i];
