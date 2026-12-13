@@ -12,3 +12,12 @@ build/engine_capacity_test: $$(ENGINE_OBJECTS) $(OBJ)/tests/engine_capacity_test
 .PHONY: engine-capacity-test
 engine-capacity-test: build/engine_capacity_test build/stages.metallib
 	build/engine_capacity_test "$(MODEL)" build/stages.metallib
+
+build/ple_tables_test: $$(ENGINE_OBJECTS) $(OBJ)/tests/ple_tables_test.o
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
+.PHONY: ple-tables-test
+ple-tables-test: build/ple_tables_test
+	$(PYTHON) tests/ple_tables_test.py
+
+forward-test: ple-tables-test

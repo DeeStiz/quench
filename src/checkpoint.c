@@ -231,7 +231,7 @@ static int order_spans(const void *a, const void *b) {
 
 static int add_tensor(context *x, qd_checkpoint *c, const char *name,
                       uint32_t shard, uint64_t offset, uint64_t bytes,
-                      uint64_t rows, int component) {
+                      uint64_t rows, int component, const json_t *tensor) {
   if (c->count == c->capacity) {
     uint32_t capacity = c->capacity ? 2 * c->capacity : 1024;
     qd_tensor *grown = realloc(c->tensors, capacity * sizeof *grown);
@@ -243,8 +243,14 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   char *copy = strdup(name);
   if (!copy)
     return bad(x, "out of memory indexing tensors");
+  const char *dtype = json_string_value(json_object_get(tensor, "dtype"));
+  uint8_t type = !strcmp(dtype, "BF16") ? QD_TYPE_BF16
+                 : !strcmp(dtype, "I64") ? QD_TYPE_I64
+                 : !strcmp(dtype, "U32") ? QD_TYPE_U32
+                                         : QD_TYPE_OTHER;
+  uint32_t rank = (uint32_t)json_array_size(json_object_get(tensor, "shape"));
   c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes,
-                                       rows, (uint8_t)component, 0};
+                                       rows, rank, (uint8_t)component, type};
   return 0;
 }
 
@@ -309,10 +315,7 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
       break;
     }
     status = add_tensor(x, c, key, shard, 8 + header_size + s.begin,
-                        s.end - s.begin, s.rows, part);
-    if (!status)
-      c->tensors[c->count - 1].bf16 =
-          !strcmp(json_string_value(json_object_get(value, "dtype")), "BF16");
+                        s.end - s.begin, s.rows, part, value);
   }
   if (!status) {
     qsort(spans, count, sizeof *spans, order_spans);

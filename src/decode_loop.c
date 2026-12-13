@@ -7,6 +7,7 @@
 // cheap qd_op list, find the saved variant with the same structure, patch the
 // parameters that differ, and replay it.
 #include "decode_graph.h"
+#include "ple_layout.h"
 #include "dflash.h"
 #include "tuning.h"
 #include "verify_width.h"
@@ -62,10 +63,10 @@ enum {
   SEGMENTS = 6, // rollback, delta flush, fold and up to three drafts
   MAX_DEPTH = 3, // chained head drafts
   MAX_COPY = QD_VERIFY_ROWS - 1, // copied drafts in one verification
-  HEADS = 16,   // n-gram heads; the first PLE_PAIRS hash token pairs
+  HEADS = QD_PLE_HEADS,   // n-gram heads; the first PLE_PAIRS hash token pairs
   PLE_PAIRS = 8,
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
-  MAX_SHARDS = 256,
+  MAX_SHARDS = QD_PLE_MAX_SHARDS,
   VOCAB = 248320,
   COPY_TABLE = 1 << 18, // copy-draft n-gram slots (a power of two)
   COPY_MISSES = 2,      // copy blocks rejected at once before a pause
@@ -245,35 +246,49 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
                    const uint32_t *strides, const uint64_t *rows) {
   if (!shards || shards > MAX_SHARDS)
     return fail(d, "invalid PLE shard count");
+  if (eos >= VOCAB)
+    return fail(d, "invalid PLE end token");
+  if (!qd_ple_multipliers_valid(multipliers, VOCAB))
+    return fail(d, "invalid PLE hash multipliers");
+  uint64_t required = qd_ple_end(sizes, offsets);
+  if (!required)
+    return fail(d, "invalid PLE head ranges");
+  // Validate the complete replacement before changing a working reader.
+  uint64_t stop = 0;
+  for (uint32_t s = 0; s < shards; ++s) {
+    if (!rows[s] || ckd_add(&stop, stop, rows[s]))
+      return fail(d, "invalid PLE row count");
+    for (uint32_t j = 0; j < 3; ++j) {
+      uint32_t i = 3 * s + j;
+      uint64_t extent;
+      if (strides[i] != (j ? 8u : 64u) ||
+          ckd_mul(&extent, rows[s], strides[i]) ||
+          ckd_add(&extent, extent, starts[i]))
+        return fail(d, "invalid PLE piece extent");
+    }
+  }
+  if (stop < required)
+    return fail(d, "PLE tables do not cover the head ranges");
   d->eos = eos;
   memcpy(d->multipliers, multipliers, sizeof d->multipliers);
   memcpy(d->sizes, sizes, sizeof d->sizes);
   memcpy(d->offsets, offsets, sizeof d->offsets);
-  uint64_t stop = 0;
-  for (uint32_t h = 0; h < HEADS; ++h)
-    if (!sizes[h] || offsets[h] != (h ? offsets[h - 1] + sizes[h - 1] : 0))
-      return fail(d, "invalid PLE head ranges");
+  stop = 0;
   d->shards = shards;
   d->ple_mapped = 1;
   for (uint32_t s = 0; s < shards; ++s) {
-    uint32_t width = 0;
     for (uint32_t j = 0; j < 3; ++j) {
       d->fds[s][j] = fds[3 * s + j];
       d->starts[s][j] = starts[3 * s + j];
       d->strides[s][j] = strides[3 * s + j];
-      width += strides[3 * s + j];
       d->shard_base[s][j] = stage_map_ple_fd(d->fds[s][j], &d->shard_limit[s][j]);
       uint64_t end = d->starts[s][j] + rows[s] * d->strides[s][j];
       if (!d->shard_base[s][j] || end > d->shard_limit[s][j])
         d->ple_mapped = 0;
     }
-    if (width != ROW)
-      return fail(d, "invalid PLE row width");
     stop += rows[s];
     d->stops[s] = stop;
   }
-  if (stop < offsets[HEADS - 1] + sizes[HEADS - 1])
-    return fail(d, "PLE tables do not cover the head ranges");
   d->ple_ready = 1;
   return 0;
 }
@@ -284,6 +299,8 @@ int qd_decoder_start(qd_decoder *d, uint32_t position, uint32_t bank,
     return fail(d, "invalid bank");
   if (position > qd_model_capacity(d->model))
     return fail(d, "position beyond cache capacity");
+  if (older >= VOCAB || last >= VOCAB)
+    return fail(d, "invalid PLE token history");
   d->position = position;
   d->bank = bank;
   d->pending_delta = 0;

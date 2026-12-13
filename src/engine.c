@@ -5,6 +5,7 @@
 
 #include "adapter.h"
 #include "checkpoint.h"
+#include "ple_layout.h"
 #include "decode_graph.h"
 #include "vision.h"
 #include "dflash.h"
@@ -182,7 +183,7 @@ static int constants(qd_ple_tables *t, const qd_checkpoint *c, int32_t *by_shard
   char key[160];
   snprintf(key, sizeof key, PLE "%s", name);
   const qd_tensor *x = tensor(c, key);
-  if (!x || x->bytes != 8ull * count || x->rows != count)
+  if (!x || x->dtype != QD_TYPE_I64 || x->rank != 1 || x->rows != count)
     return fail(error, size, "invalid PLE hash table %s", name);
   int fd = shard_fd(t, c, x->shard, by_shard);
   int64_t values[16];
@@ -212,7 +213,7 @@ static json_t *text_config(const char *directory, json_t **root, char *error,
 
 static int integer(json_t *config, const char *key, uint64_t *out) {
   json_t *v = json_object_get(config, key);
-  if (json_is_array(v))
+  if (!strcmp(key, "eos_token_id") && json_is_array(v))
     v = json_array_get(v, 0);
   if (!json_is_integer(v) || json_integer_value(v) < 0)
     return -1;
@@ -235,10 +236,11 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
                integer(config, "heads_per_ngram", &heads) ||
                integer(config, "ple_embed_dim", &dim) ||
                integer(config, "split_ngram_parts", &parts);
-  if (status || ngram != 3 || heads != 8 || dim != 2048 ||
+  if (status || t->vocab != VOCAB_IDS || t->eos >= t->vocab ||
+      ngram != 3 || heads != 8 || dim != 2048 ||
       json_array_size(layers) != 1 ||
       json_integer_value(json_array_get(layers, 0)) != 2 || !parts ||
-      parts > 4096) {
+      parts > QD_PLE_MAX_SHARDS) {
     json_decref(root);
     return fail(error, size, "unsupported Qwen4 PLE configuration");
   }
@@ -267,16 +269,15 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     status = -1;
     goto done;
   }
-  for (uint32_t h = 0, sum = 0; h < 16; sum += (uint32_t)t->sizes[h], ++h)
-    if (!t->sizes[h] || t->offsets[h] != sum) {
-      status = fail(error, size, "invalid PLE head ranges");
-      goto done;
-    }
-  for (uint32_t i = 0; i < 3; ++i)
-    if (t->multipliers[i] && (t->vocab - 1) > (uint64_t)INT64_MAX / t->multipliers[i]) {
-      status = fail(error, size, "invalid PLE hash multipliers");
-      goto done;
-    }
+  uint64_t end = qd_ple_end(t->sizes, t->offsets);
+  if (!end) {
+    status = fail(error, size, "invalid PLE head ranges");
+    goto done;
+  }
+  if (!qd_ple_multipliers_valid(t->multipliers, t->vocab)) {
+    status = fail(error, size, "invalid PLE hash multipliers");
+    goto done;
+  }
   // Each logical row: 64 code bytes, 8 scale bytes and 8 bias bytes.
   static const char *const fields[3] = {"weight", "scales", "biases"};
   static const uint32_t widths[3] = {64, 8, 8};
@@ -286,7 +287,9 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
       char key[192];
       snprintf(key, sizeof key, PLE "ngram_embedding.shards.%u.%s", s, fields[j]);
       const qd_tensor *x = tensor(c, key);
-      if (!x || !x->rows || x->bytes != x->rows * widths[j] ||
+      if (!x || !x->rows || x->rank != 2 ||
+          x->dtype != (j ? QD_TYPE_BF16 : QD_TYPE_U32) ||
+          x->bytes / x->rows != widths[j] ||
           (j && x->rows != t->rows[s])) {
         status = fail(error, size, "invalid packed PLE table %s", key);
         goto done;
@@ -301,9 +304,12 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
       t->strides[3 * s + j] = widths[j];
       t->rows[s] = x->rows;
     }
-    stop += t->rows[s];
+    if (ckd_add(&stop, stop, t->rows[s])) {
+      status = fail(error, size, "overflow in PLE table lengths");
+      goto done;
+    }
   }
-  if (stop < t->offsets[15] + t->sizes[15])
+  if (stop < end)
     status = fail(error, size, "PLE tables do not cover the head ranges");
 done:
   free(by_shard);

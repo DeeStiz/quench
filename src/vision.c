@@ -56,7 +56,7 @@ static int load(tower *t, int layer, const char *name, const char *suffix,
     const qd_tensor *q = qd_checkpoint_tensor(c, i);
     if (q->component != QD_VISION || strcmp(q->name, key))
       continue;
-    if (!q->bf16 || q->rows != (uint64_t)rows ||
+    if (q->dtype != QD_TYPE_BF16 || q->rows != (uint64_t)rows ||
         q->bytes != (size_t)rows * cols * 2)
       break;
     if (!dst)
