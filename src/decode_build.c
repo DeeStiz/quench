@@ -2,6 +2,7 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_graph.h"
+#include "target_sampling.h"
 #include "tuning.h"
 #include "dflash.h"
 
@@ -2170,12 +2171,12 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     } else if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
-    if (m->sampling_mode && m->fast_decode && m->has_topk &&
-        (batch || rows == 1)) {
+    if (m->sampling_mode && qd_use_shortlist(&m->sample) &&
+        m->fast_decode && m->has_topk && (batch || rows == 1)) {
       if (!batch)
         head_project(m, 1, 0);
       uint32_t logits_buf = batch ? batch : m->scores;
-      uint32_t apply_seen = m->sample.presence > 0.f ? 1u : 0u;
+      uint32_t apply_seen = m->sample.presence != 0.f ? 1u : 0u;
       uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
       OP(m, "vocab_topk_pass1",
          B(logits_buf, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids,
@@ -2185,8 +2186,7 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
          B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->topk_vals,
            m->topk_ids, m->topk_meta),
          P(64, apply_seen), 1, rows, 1, 256);
-    } else if (!m->sampling_mode && m->fast_decode && m->has_topk &&
-               (batch || rows == 1)) {
+    } else if (m->fast_decode && m->has_topk && (batch || rows == 1)) {
       if (!batch)
         head_project(m, 1, 0);
       uint32_t logits_buf = batch ? batch : m->scores;

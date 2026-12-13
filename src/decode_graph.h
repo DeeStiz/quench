@@ -295,16 +295,10 @@ int qd_decoder_stream(qd_decoder *d,
                       void *context, const uint32_t *stops, uint32_t count);
 
 // Sampling for qd_decoder_speculate (batched verification). temperature 0
-// (or NULL settings) is greedy. Each output ID is drawn from the target's
-// distribution at its row with a random number fixed by seed and the ID's
-// index in the output, so the drafts only decide how many rows one
-// verification covers, never which IDs come out. top_k 0 and top_p 1 keep
-// everything; presence is subtracted from the logits of IDs already output.
-typedef struct {
-  float temperature, top_p, min_p, presence;
-  uint32_t top_k;
-  uint64_t seed;
-} qd_sampling;
+// (or NULL settings) is greedy. top_k 0 and top_p 1 keep everything.
+// The presence penalty applies once per emitted ID. Changing the draft
+// distribution can change the sequence for a given seed.
+typedef qd_engine_sampling qd_sampling;
 // Enable GPU top-64 extraction and stochastic draft sampling in build_trunk
 // and qd_build_block (requires fast_decode and own_state top-k buffers).
 void qd_model_sampling_mode(qd_model *m, int on, const qd_sampling *s);

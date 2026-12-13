@@ -23,3 +23,4 @@ qwen35-chat-test
 vision-input-test
 tuning-test
 parking-pages-test
+qwen4-sampler-test
