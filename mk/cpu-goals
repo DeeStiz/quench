@@ -26,3 +26,4 @@ parking-pages-test
 qwen4-sampler-test
 chat-request-test
 engine-abi-test
+http-body-test
