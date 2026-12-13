@@ -202,6 +202,8 @@ All three pass. Every greedy disagreement fell where oMLX's top two logits were 
 
 Scratch and output buffers are sized for each 32-row tile count.
 
+The fast path uses [smaller MPP tiles](adapter-qualification.md#narrow-mpp-projections) for the 32-column DeltaNet gates and the 256-column mixer and router. `narrow_projection` chooses the tile from the padded row count. It preserves the full reduction and the fallback paths above.
+
 [`expert_offsets16_parallel` and `expert_offsets32_parallel`](adapter-qualification.md#parallel-expert-offsets) use one 256-thread group. Each thread counts one expert’s tiles and runs. Two prefix sums assign disjoint ranges in expert order.
 
 The fast Qwen4 prefill path uses `expert_row_map` for chunks of at least 64 rows. For each route, it records the source token in expert order and the inverse index for `moe_scatter`. Only the last route of an expert fills that expert's padding, pointing unused rows at token zero. [`affine_staged_q4_glu_dual32`](adapter-qualification.md#narrow-q4-expert-tiles) computes 32 channels per threadgroup, gathers the two halves of each SIMD tile independently and reuses the activations for gate and up. Outputs remain in expert order through the down projection. The short path and reference graphs keep `pack_tokens`. [Measurements](adapter-qualification.md#qwen4-expert-row-gather) cover scratch, output IDs and client time.
