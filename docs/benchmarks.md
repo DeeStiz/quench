@@ -2,6 +2,8 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
+**December 13.** [Narrow Q4 expert tiles](adapter-qualification.md#narrow-q4-expert-tiles) reduced the cooled cold median from 12.600 to 12.230 s over three pairs. Every call was correct. The 12 s target remains open.
+
 **December 11 follow-up.** The [native KV comparison](adapter-qualification.md#cold-tool-retrieval) returned the right call on all eight requests. The best cold result in that comparison was 14.003 s. [Later cooled pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) reached a 13.083 s cold median. Different thermals prevent attributing the change from the earlier runs to code.
 
 **Earlier December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. A matched comparison is still needed.
