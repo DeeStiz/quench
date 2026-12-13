@@ -37,7 +37,7 @@ Fresh processes in plain, MTP, DFlash2 order, reversed in round two. Each model'
 
 All 54 runs matched all 128 IDs for the corresponding model and task. Thermal state 1 at both boundaries. Host swapouts stayed at 123,393,667. Maximum process footprint reported by the generator was 1,423.3 MiB, excluding most file-backed weights. Swift and original ran in separate groups. Small differences across checkpoints need repeated interleaved trials.
 
-**Default-width caveat.** With the existing adaptive ceiling of eight, DFlash2 reached 306.0 and 315.9 IDs/s on Swift coding and reasoning, but differed from plain at zero-based IDs 50 and 49 in both rounds. Original diverged at 71 and 74. MTP matched all three prompts on both. Four rows avoid some wide projection kernels. That matched these fixtures, with no guarantee of equivalence for other prompts, copy blocks, sampling or long runs. Defaults remain unchanged.
+**Before the [verification fix](qwen4-verification.md).** With the earlier adaptive ceiling of eight, DFlash2 reached 306.0 and 315.9 IDs/s on Swift coding and reasoning, but differed from plain at zero-based IDs 50 and 49 in both rounds. Original diverged at 71 and 74. MTP matched all three prompts on both. Four rows avoid some wide projection kernels. That matched these fixtures, with no guarantee of equivalence for other prompts, copy blocks, sampling or long runs. Defaults remain unchanged.
 
 ## Cold prompt and cache reuse
 

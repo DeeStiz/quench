@@ -886,7 +886,8 @@ class Stage:
         rows = self.rows
         logits = self.linear(self.x, "gate", 2048)
         ids, probs = d.alloc(rows * 8 * 4), d.alloc(rows * 8 * 2)
-        d.op("route_rows", [logits, ids, probs], [rows], (rows, 1, 1))
+        # Each verification row must use the single-token softmax order.
+        d.op("route_rows", [logits, ids, probs], [1], (rows, 1, 1))
         self.routing = ids, probs
         # Group rows 0–7 select routed experts; row 8 is the shared expert.
         hidden, projected = d.alloc(rows * 9 * 512 * 2), d.alloc(rows * 9 * 2048 * 2)

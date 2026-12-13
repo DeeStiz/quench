@@ -1,0 +1,88 @@
+# Qwen4 verification on the M5 Max
+
+December 13, 2026 · 48 GiB · macOS 27.2.1 · Xcode 27.2. The [earlier
+Swift comparison](swift-qwen4.md#greedy-verification) found that changing
+the number of DFlash2 proposals could change greedy output. Four rows
+avoided some differences on 128-ID answers. It still diverged on Swift
+code at output index 158 when asked for 256 IDs.
+
+## What changed
+
+* On the original oQ4 checkpoint, the old eight-row path diverged from
+  plain decoding at zero-based output index 71 on code and 74 on reasoning.
+  On Swift those indices were 50 and 49. In addition to the wide Q8
+  reduction, a captured block had the same router input and different
+  expert weights. Verification now uses single-token softmax order in
+  each row. Grouped prefill keeps its multi-row order.
+* The Q4 and Q8 verification projections use the single-token dot-product
+  order. The Q6 target head sums each activation group once per row and
+  shares it across the vocabulary. A synthetic eight-row, 248,320-column
+  test took 1.013 ms instead of 1.347 ms for repeated sums. The prior
+  matrix-unit path took 0.816 ms but differed on 122 rounded scores.
+  DFlash2 can still use that path to *propose* IDs.
+* Rebuild the binaries **and** `build/stages.metallib` together. The Q6
+  fast kernels take an additional input. Live configuration and profiles are unchanged.
+
+## Checks
+
+Use the [exclusive window](../AGENTS.md). Run `make forward-test` for
+the synthetic Q4, Q8 and Q6 comparisons and graph checks. For a real
+checkpoint, build `make all build/chat_cli build/stages.metallib`, then
+run this with each target and with the same prompt IDs. Replace the output
+path on each run.
+
+```sh
+quench-build benchmark --consumers-paused -- python3.15 tools/adapter_bench.py \
+  "$MODEL" build/verify-eight.jsonl --compare qwen4 --dflash "$DF" \
+  --dflash-max-rows 8 --kv-cache nvfp4 --chunk 2048 --tokens 256 --rounds 1
+```
+
+The frozen code, reason and copy inputs had 38, 42 and 3,620 IDs. With
+autotuning disabled, both the original and Swift matched their own
+pre-change plain output over 256 generated IDs for plain, batched MTP
+depths one and two, and DFlash2 ceilings of four, six and eight. Eight more
+original-checkpoint prompts of 50–10,529 IDs matched for 192 outputs at
+four and eight. The older eight-row path differed on five of them. BF16 KV
+matched on the three original tasks for 256 IDs at four and eight. An
+additional original checkpoint run with tuning enabled matched for plain,
+MTP and eight-row DFlash2. These are greedy comparisons at fixed chunk
+boundaries. A different prefill schedule can change near-ties.
+
+`tests/native_entry_test.py` checks IDs **and** MTP statistics for both
+the masked and fast plans. On the code prompt with eight-row chunks
+and the last token reserved, both the old and new fast generators picked
+24904 at index 25. The masked generator and the default Python-driven
+runner picked 307. Use the runner's `--fast-decode` for the fast plan.
+The reference has its own state buffers. Its verification test matched
+70 accepted-prefix cases including both recurrent banks.
+
+## Throughput
+
+Median decoded IDs/s after the first ID. Three fresh processes per cell,
+reversed order on the middle round, 128 output IDs, base `18c19c4`,
+original oQ4, DFlash2, copy gram 8, NVFP4 KV, 2,048-ID chunks and
+`--no-autotune`. A DFlash2 cap of four still allows wider copies.
+
+| Prompt | Previous plain | Previous four | Corrected four | Corrected eight |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 129.52 | 250.25 | 249.64 | 255.88 |
+| Reasoning | 129.99 | 243.83 | 249.04 | 303.27 |
+| Copy | 120.81 | 454.85 | 427.18 | 439.82 |
+
+All 36 outputs matched. Process start through exit at the previous four
+and corrected eight took 1.205/1.178 s for code, 1.187/1.077 s for
+reasoning and 1.649/1.671 s for copy. Thermal state 1 throughout, no
+additional host swapouts. Maximum reported process footprint was 1.391 GiB,
+excluding most file-backed weights. Wider verification helped reasoning
+more than code. Exact copy verification cost throughput. Keep local tuning
+and explicit width settings separate from the binary defaults.
+
+The model identifiers below are SHA-256 over the compact JSON from
+`tools/adapter_bench.py`'s `identity`, with keys sorted and separators
+`(",", ":")`.
+
+| Checkpoint | Digest |
+| --- | --- |
+| Qwen4-35B-A3B-abliterated-oQ4-mtp | `fecd98bbdfd87606726de56c0542da7dfb7c683d2a814fc720afd73967ade4df` |
+| Swift-Qwen4-35B-A3B-oQ4e-mtp | `6f804ccac4667f2c50e9426afdb89adadec81b0652a4aee768e525f68cfd694d` |
+| Qwen4-35B-A3B-Dflash2 | `6ccfe24178124fc653555f405b007ed924566205c7d52b79cef3219bb52a18dc` |

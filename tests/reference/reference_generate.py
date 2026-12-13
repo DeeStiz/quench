@@ -45,19 +45,23 @@ def generate(a, device, resources):
     native = None
     diagnostics = (a.python_decode or a.boundaries or a.profile_dispatches or a.rebuild_layers
                    or a.copy_boundaries or a.unfused_experts)
+    if a.fast_decode and (diagnostics or a.python_prefill):
+        raise ValueError("--fast-decode needs the native prefill and decode loops")
     # The C MTP loop covers depths 1-3, single-row or batched verification,
     # while every position stays in the short-context graph; otherwise
     # Python runs it all.
     native_mtp = None
     if (head and not diagnostics and a.mtp <= 3 and len(a.ids) + a.tokens - 1 <= LIMIT):
         model = NativeModel(device, weights, engine, vocab, ple, head=head,
-                            batch=a.experimental_batch_verify, prefill=not a.python_prefill, rows=a.chunk)
+                            batch=a.experimental_batch_verify, prefill=not a.python_prefill,
+                            rows=a.chunk, fast_decode=a.fast_decode)
         resources.callback(model.close)
         native_mtp = NativeDecoder(model, engine, ple)
         resources.callback(native_mtp.close)
     if not (a.python_decode or head or a.boundaries or a.profile_dispatches or a.rebuild_layers
             or a.copy_boundaries or a.unfused_experts):
-        model = NativeModel(device, weights, engine, vocab, ple, prefill=not a.python_prefill, rows=a.chunk)
+        model = NativeModel(device, weights, engine, vocab, ple, prefill=not a.python_prefill,
+                            rows=a.chunk, fast_decode=a.fast_decode)
         resources.callback(model.close)
         native = NativeDecoder(model, engine, ple)
         resources.callback(native.close)
@@ -251,6 +255,8 @@ def main():
                    help="reserve the last prompt token for a singleton forward as in oMLX BatchGenerator")
     p.add_argument("--mtp", type=int, choices=range(4), default=0, metavar="DEPTH",
                    help="enable the checkpoint draft head with a depth from 1 to 3, as the C engine")
+    p.add_argument("--fast-decode", action="store_true",
+                   help="use the generator's fast kernels and 32-part selected attention")
     p.add_argument("--experimental-batch-verify", action="store_true",
                    help="verify draft blocks with chunked arithmetic that can change greedy IDs")
     p.add_argument("--experimental-draft-vocab", type=int, metavar="SIZE",

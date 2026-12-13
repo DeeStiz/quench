@@ -943,6 +943,20 @@ static const char *three_rows_kernel(uint32_t rows, uint32_t n, uint32_t bits) {
   return names[bits == 8][rows];
 }
 
+// One SIMD group per output for wide verify blocks. Accumulate each row
+// in affine_vector order. NAX's group reduction can change the next ID.
+static const char *wide_verify(const affine *a, uint32_t rows) {
+  static const char *const names[2][QD_VERIFY_ROWS + 1] = {
+      {[5] = "affine_vector_fast_q4_r5", [6] = "affine_vector_fast_q4_r6",
+       [7] = "affine_vector_fast_q4_r7", [8] = "affine_vector_fast_q4_r8"},
+      {[5] = "affine_vector_fast_q8_r5", [6] = "affine_vector_fast_q8_r6",
+       [7] = "affine_vector_fast_q8_r7", [8] = "affine_vector_fast_q8_r8"}};
+  if (rows < 5 || rows > QD_VERIFY_ROWS || a->k % 512 || a->n % 8 ||
+      (a->bits != 4 && !(a->bits == 8 && a->group == 64)))
+    return NULL;
+  return names[a->bits == 8][rows];
+}
+
 static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
                             int window, uint32_t rows) {
   return linear_rows_nax(m, x, a, window, rows, 1);
@@ -971,24 +985,12 @@ static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
   int choice = qd_plan.active && a->bits == 8 && shape >= 0 && rows <= 4
                    ? qd_plan.projection[shape][rows] : 0;
   if (rows > 1 && m->verify_rows) {
-    if (m->fast_decode && nax && n % 32 == 0 && k >= 1024 && k % 128 == 0 &&
-        ((a->bits == 8 && rows >= 5) || (a->bits == 4 && rows >= 4))) {
-      OP(m,
-         a->bits == 8 ? "affine_short_nax_fast_q8" : "affine_short_nax_fast_q4",
-         B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group, rows), n / 32, 1,
-         1, 256);
-      return y;
-    }
-    if (m->fast_decode && rows >= 5 && a->bits == 4 && k % 512 == 0 &&
-        n % 4 == 0) {
-      static const char *const fast_q4[QD_VERIFY_ROWS + 1] = {
-          [5] = "affine_vector_fast_q4_r5", [6] = "affine_vector_fast_q4_r6",
-          [7] = "affine_vector_fast_q4_r7", [8] = "affine_vector_fast_q4_r8"};
-      OP(m, fast_q4[rows], B(x, a->w, a->s, a->b, y), P(k, n, 4, a->group),
+    const char *wide = m->fast_decode ? wide_verify(a, rows) : NULL;
+    if (wide) {
+      OP(m, wide, B(x, a->w, a->s, a->b, y), P(k, n, a->bits, a->group),
          n / 4, 1, 1, 128);
       return y;
     }
-    // Stage.linear under verify_rows: no short batched kernels.
     const char *three = three_rows_kernel(rows, n, a->bits);
     if (k % 512 == 0 && n % 8 == 0 && three) {
       unsigned groups = choice ? choice : 2;
@@ -1886,6 +1888,9 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     moe_grouped(m, e, x, out, rows);
     return;
   }
+  // Here rows are either a single token or independent verification
+  // positions. P(1) selects single-token softmax arithmetic for every
+  // grid row. The grouped prefill above keeps its original reduction.
   if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
     static const char *const routers[9] = {
         [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
@@ -1912,7 +1917,7 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     uint32_t gate = linear_rows(m, x, &e->shared_gate, 0, rows);
     // Interval 2: route_rows + shared expert down (shared down hides route_rows latency!).
     uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
-    OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
+    OP(m, "route_rows", B(logits, ids, probs), P(1), rows, 1, 1, 32);
     OP(m, sh_down[rows], B(sh_hidden, d[3], d[4], d[5], gate, sh_out),
        NONE, HIDDEN / 4, 1, 1, 64);
     // Interval 3: pure Q4 routed GLU (fused gate+up sharing x loads).
@@ -1930,7 +1935,7 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256), 256, rows,
      1, 32);
   uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
-  OP(m, "route_rows", B(logits, ids, probs), P(rows), rows, 1, 1, 32);
+  OP(m, "route_rows", B(logits, ids, probs), P(1), rows, 1, 1, 32);
   // Groups 0-7 are the routed experts; group 8 is the shared expert.
   uint32_t hidden = alloc(m, rows * 9 * 512 * 2);
   uint32_t projected = alloc(m, rows * 9 * 2048 * 2);
@@ -1961,7 +1966,11 @@ static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
     return y;
   }
   uint32_t y = alloc(m, (uint64_t)rows * a->n * 2);
-  if (m->fast_decode && rows >= 5 && a->n % 32 == 0)
+  const char *wide = m->fast_decode && m->verify_rows ? wide_verify(a, rows) : NULL;
+  if (wide)
+    OP(m, wide, B(x, a->w, a->s, a->b, y), P(HIDDEN, a->n, 8, 64),
+       a->n / 4, 1, 1, 128);
+  else if (m->fast_decode && !m->verify_rows && rows >= 5 && a->n % 32 == 0)
     OP(m, "affine_short_nax_fast_q8", B(x, a->w, a->s, a->b, y),
        P(HIDDEN, a->n, 8, 64, rows), a->n / 32, 1, 1, 256);
   else if (rows >= 3 && m->verify_rows && three_rows_kernel(rows, a->n, 8))
@@ -2012,18 +2021,26 @@ static uint32_t ple_block(qd_model *m, uint32_t hidden, uint32_t start,
   return output;
 }
 
-// rows trunk tokens from position. verify: NativeTarget.verify (2-8 rows,
-// per-row argmax). Otherwise NativeForward.forward for 1-8 rows; logits
-// appends the last row's projection and argmax into vocab.token.
-// NativeVocabulary.project: one row of the Q6 head into m->scores, in the
-// order pinned MLX uses for a chunk of `rows` (vector for one row, wide GEMV
-// from 2, matrix unit from 6). Chunks here stay below the 17-row tiled
-// projection.
+// Precompute each row's 32 activation sums once for all vocabulary IDs.
+// The one-token and batched targets then share the same Q6 arithmetic.
+static void fast_head(qd_model *m, uint32_t x, uint32_t out, uint32_t limit,
+                      uint32_t start, uint32_t rows) {
+  static const char *const heads[QD_VERIFY_ROWS + 1] = {
+      [1] = "vocab_project_q6_fast_r1", [3] = "vocab_project_q6_fast_r3",
+      [4] = "vocab_project_q6_fast_r4", [5] = "vocab_project_q6_fast_r5",
+      [6] = "vocab_project_q6_fast_r6", [7] = "vocab_project_q6_fast_r7",
+      [8] = "vocab_project_q6_fast_r8"};
+  uint32_t sums = alloc(m, QD_VERIFY_ROWS * 32 * sizeof(float));
+  OP(m, "vocab_group_sums", B(x, sums), P(start), rows, 1, 1, 32);
+  OP(m, heads[rows], B(x, m->head[0], m->head[1], m->head[2], out, sums),
+     P(limit, start), (limit + 7) / 8, 1, 1, 64);
+}
+
+// Prefill projects only the final row. Verification with one or two
+// rows projects each separately in single-token order.
 static void head_project(qd_model *m, uint32_t rows, uint32_t row) {
   if (m->fast_decode && rows < 6)
-    OP(m, "vocab_project_q6_fast_r1",
-       B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
-       P(VOCAB, row), (VOCAB + 7) / 8, 1, 1, 64);
+    fast_head(m, m->mixed, m->scores, VOCAB, row, 1);
   else if (rows >= 6)
     OP(m, "vocab_project_q6_nax",
        B(m->mixed, m->head[0], m->head[1], m->head[2], m->scores),
@@ -2044,6 +2061,7 @@ static inline uint32_t f32_bits(float v) {
   return u;
 }
 
+// Build a prefill chunk or verify one through eight tokens from position.
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
                        uint32_t rows, int verify, int logits, int capture,
                        int cache_tail, qd_op *ops,
@@ -2152,23 +2170,9 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
         [3] = "vocab_project_q6_three", [4] = "vocab_project_q6_four",
         [5] = "vocab_project_q6_n_5", [6] = "vocab_project_q6_n_6",
         [7] = "vocab_project_q6_n_7", [8] = "vocab_project_q6_n_8"};
-    if (batch && m->fast_decode) {
-      if (rows == 3 || rows == 4) {
-        OP(m,
-           rows == 3 ? "vocab_project_q6_fast_r3" : "vocab_project_q6_fast_r4",
-           B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
-           P(VOCAB, 0), (VOCAB + 7) / 8, 1, 1, 64);
-      } else {
-        static const char *const nax_heads[QD_VERIFY_ROWS + 1] = {
-            [5] = "vocab_project_q6_nax_batch_r5",
-            [6] = "vocab_project_q6_nax_batch_r6",
-            [7] = "vocab_project_q6_nax_batch_r7",
-            [8] = "vocab_project_q6_nax_batch_r8"};
-        OP(m, nax_heads[rows],
-           B(m->mixed, m->head[0], m->head[1], m->head[2], batch), P(VOCAB),
-           (VOCAB + 31) / 32, 1, 1, 256);
-      }
-    } else if (batch)
+    if (batch && m->fast_decode)
+      fast_head(m, m->mixed, batch, VOCAB, 0, rows);
+    else if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
     if (m->sampling_mode && qd_use_shortlist(&m->sample) &&
@@ -2426,9 +2430,7 @@ static uint32_t emit_head(qd_model *m, uint32_t offset, uint32_t rows,
   const uint32_t mix_write[2] = {out, mlp.injection};
   hyper_out mixer = hyper_block(m, &m->head_mixer, mlp.residual, mix_write, 0, 0, 0);
   if (m->fast_decode)
-    OP(m, "vocab_project_q6_fast_r1",
-       B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),
-       P(vocab_limit, 0), (vocab_limit + 7) / 8, 1, 1, 64);
+    fast_head(m, mixer.mixed, m->scores, vocab_limit, 0, 1);
   else
     OP(m, "vocab_project_q6",
        B(mixer.mixed, m->head[0], m->head[1], m->head[2], m->scores),

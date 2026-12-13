@@ -1762,11 +1762,10 @@ kernel void moe_routed_down_combine(
     out[row * 2048 + col] = B(sum + shared_out[row * 2048 + col]);
 }
 
-// Low-register-pressure multi-row quantized projection (Step 8) for N = 3..8.
-// Processes 1 output row per simdgroup (4 simdgroups/TG = 4 output rows/TG)
-// without holding float v[width][N] in registers (cuts live regs from 160 to
-// ~30 at Q4 N=8, eliminating register spilling). Weights are unpacked once per
-// word and reused across all N activation rows loaded via bfloat4 from L1.
+// Verification of 5-8 rows. Unpack each pair of weight words once
+// and stream the corresponding activations across the rows.
+// The Q8 specialization requires group size 64. Each accumulator follows
+// affine_dot, including its order of additions and four-code Q4 partials.
 // p: k, n, bits, group. Grid: (n / 4, 1, 1), width 128.
 template <uint BITS, uint N>
 kernel void affine_vector_fast(device const B *x, device const FileWord *code,
@@ -1776,7 +1775,7 @@ kernel void affine_vector_fast(device const B *x, device const FileWord *code,
                                uint sg [[simdgroup_index_in_threadgroup]],
                                uint sgs [[simdgroups_per_threadgroup]], LANE) {
   constexpr uint per = 32u / BITS, width = 2u * per;
-  uint k = p[0], n = p[1], group = p[3];
+  uint k = p[0], n = p[1], group = BITS == 8 ? 64u : p[3];
   uint row = g * sgs + sg;
   if (row >= n)
     return;
@@ -1791,56 +1790,38 @@ kernel void affine_vector_fast(device const B *x, device const FileWord *code,
     uint w0 = code[widx], w1 = code[widx + 1u];
     uint gr = (base + start) / group;
     float s = float(scale[gr]), b = float(bias[gr]);
-    float dot[N], total[N];
+    float4 q[width / 4];
+    if (BITS == 8) {
+      q[0] = float4(as_type<uchar4>(w0));
+      q[1] = float4(as_type<uchar4>(w1));
+    } else {
+      for (uint i = 0; i < 4; ++i) {
+        uint word = (i < 2 ? w0 : w1) >> ((i & 1u) * 16u);
+        q[i] = float4(float(word & 15u), float((word >> 4) & 15u),
+                      float((word >> 8) & 15u), float((word >> 12) & 15u));
+      }
+    }
 #pragma clang loop unroll(full)
     for (uint t = 0; t < N; ++t) {
-      dot[t] = 0.f;
-      total[t] = 0.f;
-    }
-    if (BITS == 8) {
-      float4 q0 = float4(float(w0 & 255u), float((w0 >> 8) & 255u),
-                         float((w0 >> 16) & 255u), float(w0 >> 24));
-      float4 q1 = float4(float(w1 & 255u), float((w1 >> 8) & 255u),
-                         float((w1 >> 16) & 255u), float(w1 >> 24));
-#pragma clang loop unroll(full)
-      for (uint t = 0; t < N; ++t) {
-        device const B *xt = x + t * k + start;
-        float4 x0 = float4(*(device const bfloat4 *)(xt));
-        float4 x1 = float4(*(device const bfloat4 *)(xt + 4));
-        total[t] = ((x0.x + x0.y) + (x0.z + x0.w)) +
-                   ((x1.x + x1.y) + (x1.z + x1.w));
-        dot[t] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
-        dot[t] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[t]))));
+      device const bfloat4 *xt = (device const bfloat4 *)(x + t * k + start);
+      float total = 0, dot = 0;
+      for (uint i = 0; i < width / 4; ++i) {
+        float4 v = float4(xt[i]);
+        if (BITS == 8) {
+          for (uint j = 0; j < 4; ++j) {
+            total += v[j];
+            dot = fma(v[j], q[i][j], dot);
+          }
+        } else {
+          total += ((v.x + v.y) + v.z) + v.w;
+          float partial = v.x * q[i].x;
+          for (uint j = 1; j < 4; ++j)
+            partial = fma(v[j], q[i][j], partial);
+          dot += partial;
+        }
       }
-    } else {
-      float4 q0 = float4(float(w0 & 15u), float((w0 >> 4) & 15u),
-                         float((w0 >> 8) & 15u), float((w0 >> 12) & 15u));
-      float4 q1 = float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u),
-                         float((w0 >> 24) & 15u), float((w0 >> 28) & 15u));
-      float4 q2 = float4(float(w1 & 15u), float((w1 >> 4) & 15u),
-                         float((w1 >> 8) & 15u), float((w1 >> 12) & 15u));
-      float4 q3 = float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u),
-                         float((w1 >> 24) & 15u), float((w1 >> 28) & 15u));
-#pragma clang loop unroll(full)
-      for (uint t = 0; t < N; ++t) {
-        device const B *xt = x + t * k + start;
-        float4 x0 = float4(*(device const bfloat4 *)(xt));
-        float4 x1 = float4(*(device const bfloat4 *)(xt + 4));
-        float4 x2 = float4(*(device const bfloat4 *)(xt + 8));
-        float4 x3 = float4(*(device const bfloat4 *)(xt + 12));
-        total[t] = ((x0.x + x0.y) + (x0.z + x0.w)) +
-                   ((x1.x + x1.y) + (x1.z + x1.w)) +
-                   ((x2.x + x2.y) + (x2.z + x2.w)) +
-                   ((x3.x + x3.y) + (x3.z + x3.w));
-        dot[t] = fma(q0.x, x0.x, fma(q0.y, x0.y, fma(q0.z, x0.z, q0.w * x0.w)));
-        dot[t] = fma(q1.x, x1.x, fma(q1.y, x1.y, fma(q1.z, x1.z, fma(q1.w, x1.w, dot[t]))));
-        dot[t] = fma(q2.x, x2.x, fma(q2.y, x2.y, fma(q2.z, x2.z, fma(q2.w, x2.w, dot[t]))));
-        dot[t] = fma(q3.x, x3.x, fma(q3.y, x3.y, fma(q3.z, x3.z, fma(q3.w, x3.w, dot[t]))));
-      }
+      sum[t] += fma(s, dot, b * total);
     }
-#pragma clang loop unroll(full)
-    for (uint t = 0; t < N; ++t)
-      sum[t] += fma(s, dot[t], b * total[t]);
   }
 #pragma clang loop unroll(full)
   for (uint t = 0; t < N; ++t) {
@@ -1856,4 +1837,5 @@ kernel void affine_vector_fast(device const B *x, device const FileWord *code,
                               device B *, constant uint *, uint, uint, uint,   \
                               uint);
 AFFINE_FAST(4, 5) AFFINE_FAST(4, 6) AFFINE_FAST(4, 7) AFFINE_FAST(4, 8)
+AFFINE_FAST(8, 5) AFFINE_FAST(8, 6) AFFINE_FAST(8, 7) AFFINE_FAST(8, 8)
 #undef AFFINE_FAST

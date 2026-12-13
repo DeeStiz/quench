@@ -3,7 +3,7 @@
 Usage: python tests/native_verify_test.py MODEL IDS_FILE [--capacity C]
 
 From two starting states (after prefill, and one decode step later, so both
-recurrent banks are covered), each case verifies 2, 3 or 4 rows and keeps a
+recurrent banks are covered), each case verifies 2 through 8 rows and keeps a
 prefix of 1 to all of them, restoring the rest as speculative_greedy does on a
 rejected draft. The C verify and restore graphs must match the Python
 submissions op for op (kernel, parameters, threadgroups, width, bound buffers,
