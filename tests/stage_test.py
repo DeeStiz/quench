@@ -1,6 +1,7 @@
 """Small GPU regression tests for Qwen4's routing, scatter and causal selection."""
 
 import argparse
+import ctypes as ct
 import sys
 import unittest
 from pathlib import Path
@@ -65,6 +66,31 @@ class StageTest(unittest.TestCase):
     def setUp(self):
         self.d = Device("build/stage_device.dylib", METALLIB)
         self.addCleanup(self.d.close)
+
+    def test_idle_dispatch_preserves_both_slots(self):
+        # Warm-up must also work when the model has not compiled clear_counts.
+        d, a = self.d, self.d.api
+        u = ct.c_uint32
+        a.stage_warm_residency.argtypes = []
+        a.stage_warm_residency.restype = ct.c_double
+        a.stage_encode_slot.argtypes = [u, u, u, ct.POINTER(ct.c_uint8)]
+        a.stage_commit_slot.argtypes = a.stage_wait_slot.argtypes = [u]
+        a.stage_wait_slot.restype = ct.c_double
+        self.assertGreaterEqual(a.stage_warm_residency(), 0)
+        out = d.alloc(256 * 4)
+        d.op("clear_counts", [out], [], (2, 1, 1), 128)
+        for slot in (0, 1):
+            d.view(out, (256,), np.uint32)[:] = 41
+            self.assertEqual(a.stage_encode_slot(slot, 0, 1, None), 0)
+            encoded = a.stage_warm_residency()
+            self.assertEqual(a.stage_commit_slot(slot), 0)
+            pending = a.stage_warm_residency()
+            self.assertGreaterEqual(a.stage_wait_slot(slot), 0)
+            self.assertEqual((encoded, pending), (-1, -1))
+            self.assertFalse(d.read(out, (256,), np.uint32).any())
+            d.view(out, (256,), np.uint32)[:] = 17
+            self.assertGreaterEqual(a.stage_warm_residency(), 0)
+            self.assertTrue((d.read(out, (256,), np.uint32) == 17).all())
 
     def test_dflash_ring_wraps_values_after_two_windows(self):
         d = self.d

@@ -29,7 +29,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--park N`, `--park-gib GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
-| `--keep-warm S` | 300 | For S seconds after a request, submit one small GPU dispatch a second so the next request does not pay the idle wake-up; 0 turns it off |
+| `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
 | `--kv-cache bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
@@ -262,10 +262,10 @@ connectors share preprocessing, the encoder and merged patch positions.
 - **Reasoning loop guard.** A reasoning that keeps restating the same lines is closed with `</think>`, and the model goes on to its answer; the log notes "reasoning loop closed".
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
-- **One request at a time.** Other connections wait to be accepted. A client that disconnects, or stops reading for 30 s, ends its request after the current verification block.
+- **One generation at a time.** With multiple workers, ready requests wait for the engine in ticket order. A client that disconnects, or stops reading for 30 s, ends its request after the current verification block.
 - **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above the configured capacity gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
-- **No match.** A prompt that shares no reusable state zeroes the state first (about 0.08 s at full capacity).
+- **No match.** Qwen4 starts from an [empty prefix](native-engine.md#empty-prefix-resets) without clearing the full cache.
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
 - **Prefix reuse.** The resident state covers the prompt and all but the last output ID. The engine also keeps snapshots for the four most recent prompts. It resumes at the deepest matching prefix. Only one conversation holds the device attention caches.
 - **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM. Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. Other rows and rolling state stay private. No new flag is needed. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](qwen4-sparse-trials.md).
@@ -278,7 +278,23 @@ connectors share preprocessing, the encoder and merged patch positions.
   - the parked conversations and how many prompt IDs the request shares with a held one.
 
   At 36,000 tokens decode GPU time is about 8.8 ms a token, against 5.5 on short prompts, so long-context decoding is limited by GPU work rather than host time. Attention over the selected keys (see [current status](current-status.md#experiments-and-findings)) has since reduced it.
-- **Idle wake-up.** Without `--keep-warm`, after about 1 s or more idle the first request's prefill takes 0.2–0.5 s longer (a 30-token prompt: 0.10 s back to back, 0.29–0.52 s after 1–20 s idle). With the default `--keep-warm 300` it stays at 0.07 s for five minutes after a request.
+
+### Idle wake-up
+
+After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The dispatch clears a private 1 KiB scratch buffer on all four text adapters. Keeping the GPU awake can use extra power.
+
+Set `QUENCH_PROFILE_WARM=1` to log the idle time and dispatch duration. In an exclusive window, run `python3.15 tests/server_warm_test.py MODEL` to check partial HTTP requests with one and four workers, expiry, reactivation and opt-out.
+
+On the 48 GiB M5 Max (December 13, 2026), we alternated fresh processes in both orders against `07097f3`. Qwen4 oQ4 used NVFP4 KV, DFlash2 with four rows, capacity 131,072, 2,048-row chunks, four workers, `--keep-warm 6 --no-autotune --no-reuse`. After an initial request, we waited 0.16, 0.95, 1.15, 1.6, 2.2, 2.9 and 3.5 s between requests (reverse the last six in round two). [Client time](../tests/server_test.py) runs from loopback HTTP send through the first nonempty streamed delta. Each greedy request for `Reply with exactly the word: hello` used `reasoning_effort=none`, 30 input IDs, zero cached and two output IDs. All replies matched, thermal samples were nominal and the host recorded no swapouts.
+
+| Timer | Follow-ups | Median (ms) | Maximum (ms) | Over 100 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Listener poll, 1 s | 14 | 132.8 | 576.9 | 7 |
+| Separate timer, 750 ms | 14 | 59.7 | 61.6 | 0 |
+
+In a separate interval sweep with the same delays, the 1 s timer sometimes fired after compute went idle. A single dispatch took up to 521 ms at 1 s and under 1 ms at 750 ms. The 500 ms setting made 39 submissions against 25 at 750 ms with similar 58 ms client medians. Disabling the timer gave a 420 ms median. With one worker, MTP and BF16 at capacity 2,048, the worst follow-up took 298 ms at 1 s and 60.4 ms at 750 ms. These short tests do not measure power or sustained performance.
+
+With the default 300 s window, a separate run on a warm file cache reached health and model discovery at 0.717 s from launch and first text at 0.780 s. A request after 20.1 s idle took 59.9 ms. The next idle period had 352 dispatches, the last after 299.576 s (the scheduler can extend a wait). After 308 s the client waited 430.8 ms, then 60.3 ms after a further 1.25 s. No swapouts occurred. The configured duration stayed unchanged.
 
 ## Pointing a client at it
 

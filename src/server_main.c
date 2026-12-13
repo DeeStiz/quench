@@ -8,7 +8,7 @@
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models,
 // GET /v1/models/:id, GET /health.
-// One request runs at a time; others wait for the connection to be accepted.
+// Concurrent HTTP workers share one engine in ticket order.
 // IDs are sampled with the request's temperature, top_p, top_k, min_p,
 // presence_penalty and seed (temperature 0 is greedy); a reasoning that
 // loops is closed with </think>. Messages are rendered with the checkpoint's chat protocol
@@ -86,7 +86,9 @@ static double now(void) {
 static void say(const char *format, ...) {
   char stamp[32];
   time_t t = time(NULL);
-  strftime(stamp, sizeof stamp, "%H:%M:%S", localtime(&t));
+  struct tm local;
+  localtime_r(&t, &local);
+  strftime(stamp, sizeof stamp, "%H:%M:%S", &local);
   fprintf(stderr, "[%s] ", stamp);
   va_list args;
   va_start(args, format);
@@ -518,6 +520,45 @@ static void release_engine(void) {
   serving++;
   pthread_cond_broadcast(&turn);
   pthread_mutex_unlock(&queue_lock);
+}
+
+// Socket reads and competing accept calls can block for much longer than a
+// second. Keep the timer independent of every connection. A ticket is held
+// from generation through the last response write and across model changes.
+static int timer_stop;
+
+static int idle_window(const server *s) {
+  return next_ticket == serving && now() - last_request < s->cfg->warm;
+}
+
+static void *keep_warm(void *ctx) {
+  server *s = ctx;
+  const int profile = getenv("QUENCH_PROFILE_WARM") != NULL;
+  // A 1 s timeout can already pay the full device wake-up on M5 Max.
+  const struct timespec interval = {.tv_nsec = 750000000};
+  pthread_mutex_lock(&queue_lock);
+  while (!timer_stop) {
+    // Sleep indefinitely after expiry or while a request owns the engine.
+    // Each release broadcasts and starts a fresh interval.
+    int status = idle_window(s)
+                     ? pthread_cond_timedwait_relative_np(&turn, &queue_lock, &interval)
+                     : pthread_cond_wait(&turn, &queue_lock);
+    if (status == ETIMEDOUT) {
+      if (!timer_stop && idle_window(s) && s->engine) {
+        if (profile)
+          say("keep-warm start %.3f s idle", now() - last_request);
+        double elapsed = qd_engine_warm(s->engine);
+        if (profile || elapsed < 0)
+          say("keep-warm %s %.3f ms", elapsed < 0 ? "failed" : "dispatch",
+              elapsed * 1000);
+      }
+    } else if (status) {
+      say("keep-warm wait failed: %s", strerror(status));
+      break;
+    }
+  }
+  pthread_mutex_unlock(&queue_lock);
+  return NULL;
 }
 
 static int reopen(server *s) {
@@ -1397,11 +1438,13 @@ int main(int argc, char **argv) {
       cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
-  // Within cfg.warm seconds of a request, a small submission each second keeps
-  // the GPU from idling, whose wake-up otherwise adds 0.2-0.5 s to the next
-  // request.
   worker_args work = {&s, listener};
   last_request = now();
+  pthread_t timer;
+  if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
+    say("cannot start keep-warm timer");
+    return 1;
+  }
   if (cfg.parallel > 1) {
     for (unsigned i = 1; i < cfg.parallel; ++i) {
       pthread_t thread;
@@ -1409,35 +1452,15 @@ int main(int argc, char **argv) {
       pthread_detach(thread);
     }
   }
-  for (;;) {
-    if (cfg.warm > 0) {
-      struct pollfd p = {.fd = listener, .events = POLLIN};
-      int ready = poll(&p, 1, 1000);
-      if (ready == 0) {
-        pthread_mutex_lock(&queue_lock);
-        if (next_ticket == serving && now() - last_request < cfg.warm)
-          qd_engine_warm(s.engine);
-        pthread_mutex_unlock(&queue_lock);
-        continue;
-      }
-      if (ready < 0 && errno == EINTR)
-        continue;
-    }
-    int fd = accept(listener, NULL, NULL);
-    if (fd < 0) {
-      if (errno == EINTR)
-        continue;
-      break;
-    }
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    // A client that stops reading for this long counts as gone.
-    struct timeval wait = {.tv_sec = 30};
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
-    handle(&s, fd);
-    close(fd);
-  }
+  serve_worker(&work);
   if (cfg.parallel > 1) exit(1);
+  if (cfg.warm > 0) {
+    pthread_mutex_lock(&queue_lock);
+    timer_stop = 1;
+    pthread_cond_broadcast(&turn);
+    pthread_mutex_unlock(&queue_lock);
+    pthread_join(timer, NULL);
+  }
   qv_cache_close(s.images);
   qd_engine_close(s.engine);
   if (cfg.cache_tokenizers) {
