@@ -134,6 +134,8 @@ With `--experimental-batch-verify`, step 2 of each block becomes one submission.
 
 While the draft submission runs, the loop builds the block's verify graph (its row count is known before the guesses are), patches its saved variant and encodes it into a second command buffer. Once the guesses are read it copies the PLE convolution window, writes the row IDs, reads the PLE rows and commits. A verify variant that has not been encoded yet, or one the draft submission uses, waits for the drafts as before, as do runs with dispatch profiling on; `--no-overlap` turns the overlap off as a control. `reference_generate.py` reports `native_overlapped_verifications`.
 
+Dispatch timestamps require synchronous submission for both MTP and DFlash2. Turning timestamps off restores the engine's configured overlap behavior. In an [exclusive GPU window](../AGENTS.md), run `make profile-decode-test MODEL=... DFLASH=...` to compare IDs and draft counts across the transition. Omit `DFLASH` for MTP alone.
+
 The overlap can save only the part of the encoding that outlasts the PLE read, which now runs after the guesses return. Probes on December 8, 2026 measured about 230–390 µs of verify encoding per block. Rows already in the page cache took 110–260 µs to read, which left about 130–150 µs per block to save; cold reads (200–2,200 µs) left almost nothing. Six alternating fresh-process pairs per prompt (same configuration as the table below, same build) measured:
 
 | Prompt | Overlap | `--no-overlap` | Pairs won |
