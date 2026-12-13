@@ -48,6 +48,25 @@ rewritten history resuming at 16,384. The production build passed the portable
 suite, 1,152,344 tokenizer cases, 32 chat renders and six parses. The later
 tokenization section reports separate counts from the experimental build.
 
+## Local service verification
+
+On December 13 the Mac LaunchAgent restarted with the server built from
+`ba60beb` on the shared-parking branch. The installed binary matched the
+worktree build and both checkouts had the same Metal library. At verification
+time [PR #135](https://github.com/DeeStiz/quench/pull/135) was open and
+`main` remained at `f9367c6`. Rebuilding the primary checkout before merging
+can revert the local change. The service reported healthy, with NVFP4,
+DFlash2, prefix reuse and a 131,072-position primary model.
+
+Three 14,348-token prompts with a common system message returned the requested
+digits 7, 8 and 9. A 14,369-token follow-up returned 7 and logged 14,349
+positions restored from parking, with 0.05 s to the first token. This single
+greedy request used a 32-token cap and zero presence penalty. A separate
+12-token label probe restored 14,341 positions and returned ALPHA on the
+continuation, but two intermediate answers included prose and hit the cap.
+These probes check live service behavior. The fixed-ID comparisons above
+establish parity for the measured workloads.
+
 ## Four KV address ranges
 
 Keep the NVFP4 sparse prefill kernel's single query per threadgroup. At 32,768

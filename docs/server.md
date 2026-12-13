@@ -44,6 +44,9 @@ four-row DFlash2. Both advertise 131,072 positions. Inkling-2-Mini-MLX-4bit
 and NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit advertise 65,536. The LaunchAgent
 enables `--early-prefix-mark` and `--compact-opencode-tools`. The catalog
 lists configured models. Only the selected model occupies the engine.
+[Local build and restore verification](qwen4-sparse-trials.md#local-service-verification)
+records the tested revision and the difference between the running service
+and the primary checkout at deployment.
 
 ```sh
 curl -fsS http://127.0.0.1:8090/health
