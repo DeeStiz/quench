@@ -141,227 +141,149 @@ kernel void reduce_scores(device const float *scores, device float *out, PARAM,
     s += max(scores[(row * 4 + h) * n + b], 0.f);
   out[i] = s;
 }
-// Four radix passes find the exact 512th positive floating-point score.
-// Prefix ranks in each 256-block slab preserve increasing key order on ties.
+
+// Scores are nonnegative FP32. Four byte-wise radix passes locate the
+// greatest 512 values, breaking cutoff ties by increasing block index.
+struct BlockSelection {
+  atomic_uint hist[256];
+  uint prefix, mask, rank, done, sums[32];
+};
+
+template <uint WIDTH>
+inline void select_row(device const float *scores, device uint *selected,
+                       uint count, uint tid, uint lane, uint simd,
+                       threadgroup BlockSelection &s) {
+  if (count <= 512) {
+    for (uint b = tid; b < count; b += WIDTH)
+      selected[b] = b;
+    return;
+  }
+  if (!tid) {
+    s.prefix = s.mask = s.done = 0;
+    s.rank = 512;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    if (s.done)
+      break;
+    if (tid < 256)
+      atomic_store_explicit(s.hist + tid, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = tid; b < count; b += WIDTH) {
+      uint v = as_type<uint>(scores[b]);
+      if ((v & s.mask) == s.prefix)
+        atomic_fetch_add_explicit(s.hist + ((v >> shift) & 255), 1,
+                                  memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Count the keys in all higher bins, first within the SIMD group
+    // and then across the eight groups holding the histogram.
+    uint k = tid < 256 ? atomic_load_explicit(s.hist + tid, memory_order_relaxed) : 0;
+    uint inclusive = simd_prefix_inclusive_sum(k), total = simd_sum(k);
+    if (!lane && simd < 8)
+      s.sums[simd] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint higher = total - inclusive;
+    if (tid < 256) {
+      uint preceding = simd_prefix_exclusive_sum(lane < 8 ? s.sums[7 - lane] : 0u);
+      higher += simd_shuffle(preceding, 7 - simd);
+    }
+    uint want = s.rank;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256 && higher < want && want <= higher + k) {
+      s.prefix |= tid << shift;
+      s.mask |= 255u << shift;
+      s.rank = want - higher;
+      // When the whole bin fits, all keys sharing this prefix win.
+      if (k == want - higher)
+        s.done = 1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Contiguous slices keep the result in block order. Wider groups can
+  // cache both membership masks for slices up to 64 keys.
+  uint per = (count + WIDTH - 1) / WIDTH, lo = min(tid * per, count);
+  uint hi = min(lo + per, count), prefix = s.prefix;
+  bool cache = WIDTH > 256 && per <= 64;
+  uint greater = 0, equal = 0;
+  ulong gt = 0, eq = 0;
+  for (uint b = lo; b < hi; ++b) {
+    uint v = as_type<uint>(scores[b]);
+    if (cache) {
+      gt |= ulong(v > prefix) << (b - lo);
+      eq |= ulong(v == prefix) << (b - lo);
+    } else {
+      greater += uint(v > prefix);
+      equal += uint(v == prefix);
+    }
+  }
+  if (cache) {
+    greater = popcount(gt);
+    equal = popcount(eq);
+  }
+
+  // There are at most 32,800 blocks. The tie count cannot carry into the
+  // high half, so a single scan counts both categories before each slice.
+  uint counts = (greater << 16) + equal;
+  uint local = simd_prefix_exclusive_sum(counts), total = simd_sum(counts);
+  if (!lane)
+    s.sums[simd] = total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint groups = simd_prefix_exclusive_sum(lane < WIDTH / 32 ? s.sums[lane] : 0u);
+  uint before = local + simd_shuffle(groups, simd);
+  uint used = min(before & 65535u, s.rank);
+  uint at = (before >> 16) + used, ties = min(equal, s.rank - used);
+  if (cache) {
+    // Reserve the earliest remaining ties, then emit set bits from low to high.
+    for (uint j = 0; j < ties; ++j) {
+      gt |= eq & (0ul - eq);
+      eq &= eq - 1;
+    }
+    while (gt) {
+      selected[at++] = lo + ctz(gt);
+      gt &= gt - 1;
+    }
+  } else {
+    for (uint b = lo; b < hi; ++b) {
+      uint v = as_type<uint>(scores[b]);
+      if (v > prefix || (v == prefix && ties)) {
+        selected[at++] = b;
+        ties -= uint(v == prefix);
+      }
+    }
+  }
+}
+
 kernel void select_blocks(device const float *scores, device uint *selected,
                           PARAM, GROUP,
                           uint tid [[thread_index_in_threadgroup]], LANE,
                           uint simd [[simdgroup_index_in_threadgroup]]) {
-  uint row = g.x, end = p[0] + row + 1, count = end / 4, n = p[1];
-  if (count <= 512) {
-    for (uint b = tid; b < count; b += 256)
-      selected[row * 512 + b] = b;
-    return;
-  }
-  threadgroup atomic_uint hist[256];
-  threadgroup uint prefix, mask, rank, above;
-  threadgroup uint sums[8], ties[8];
-  if (!tid) {
-    prefix = 0;
-    mask = 0;
-    rank = 512;
-    above = 0;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    atomic_store_explicit(hist + tid, 0, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Scores share few top bytes (sign and exponent), so in the first pass
-    // lanes holding the same bin add their count once: one atomic per
-    // distinct bin in each SIMD group.
-    for (uint base = 0; base < count; base += 256) {
-      uint b = base + tid;
-      uint v = b < count ? as_type<uint>(scores[row * n + b]) : 0;
-      bool pending = b < count && (v & mask) == prefix;
-      uint bin = (v >> shift) & 255;
-      if (shift < 24) {
-        // Later passes spread over more bins: add directly.
-        if (pending)
-          atomic_fetch_add_explicit(hist + bin, 1, memory_order_relaxed);
-        continue;
-      }
-      while (simd_any(pending)) {
-        uint lead = simd_min(pending ? bin : 256u);
-        bool mine = pending && bin == lead;
-        uint same = simd_sum(uint(mine));
-        if (mine && simd_prefix_exclusive_sum(uint(mine)) == 0)
-          atomic_fetch_add_explicit(hist + lead, same, memory_order_relaxed);
-        pending = pending && !mine;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // The bin holding the rank-th largest value: the one whose higher bins
-    // count fewer than rank values and which reaches rank with its own.
-    uint k = atomic_load_explicit(hist + tid, memory_order_relaxed);
-    uint inclusive = simd_prefix_inclusive_sum(k), total = simd_sum(k);
-    if (!lane)
-      sums[simd] = total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint higher = total - inclusive, want = rank;
-    for (uint j = simd + 1; j < 8; j++)
-      higher += sums[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (higher < want && want <= higher + k) {
-      prefix |= tid << shift;
-      mask |= 255u << shift;
-      rank = want - higher;
-      above += higher;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  // Take every score above the threshold and the first 512 - above scores
-  // equal to it, in index order. Each thread scans a contiguous slice, so two
-  // block-wide prefix sums give the ties before it and its write position.
-  uint per = (count + 255) / 256, lo = min(tid * per, count),
-       hi = min(lo + per, count), greater = 0, equal = 0;
-  for (uint b = lo; b < hi; ++b) {
-    uint v = as_type<uint>(scores[row * n + b]);
-    greater += uint(v > prefix);
-    equal += uint(v == prefix);
-  }
-  uint local = simd_prefix_exclusive_sum(equal), total = simd_sum(equal);
-  if (!lane)
-    ties[simd] = total;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint ties_before = local;
-  for (uint j = 0; j < simd; j++)
-    ties_before += ties[j];
-  uint quota = 512 - above;
-  uint tie_takes = ties_before >= quota ? 0 : min(equal, quota - ties_before);
-  uint takes = greater + tie_takes;
-  local = simd_prefix_exclusive_sum(takes);
-  total = simd_sum(takes);
-  if (!lane)
-    sums[simd] = total;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint at = local;
-  for (uint j = 0; j < simd; j++)
-    at += sums[j];
-  for (uint b = lo; b < hi; ++b) {
-    uint v = as_type<uint>(scores[row * n + b]);
-    bool take = v > prefix;
-    if (v == prefix && tie_takes) {
-      take = true;
-      --tie_takes;
-    }
-    if (take)
-      selected[row * 512 + at++] = b;
-  }
+  threadgroup BlockSelection scratch;
+  select_row<256>(scores + g.x * p[1], selected + g.x * 512,
+                  (p[0] + g.x + 1) / 4, tid, lane, simd, scratch);
 }
-// select_blocks with 1,024 threads a row: the same four radix passes and
-// the same picks, with four times the threads scanning long rows. The
-// histogram stays 256 bins, kept by the first eight SIMD groups.
+
+kernel void select_blocks_512(device const float *scores, device uint *selected,
+                          PARAM, GROUP,
+                          uint tid [[thread_index_in_threadgroup]], LANE,
+                          uint simd [[simdgroup_index_in_threadgroup]]) {
+  threadgroup BlockSelection scratch;
+  select_row<512>(scores + g.x * p[1], selected + g.x * 512,
+                  (p[0] + g.x + 1) / 4, tid, lane, simd, scratch);
+}
+
 kernel void select_blocks_wide(device const float *scores, device uint *selected,
                           PARAM, GROUP,
                           uint tid [[thread_index_in_threadgroup]], LANE,
                           uint simd [[simdgroup_index_in_threadgroup]]) {
-  uint row = g.x, end = p[0] + row + 1, count = end / 4, n = p[1];
-  if (count <= 512) {
-    for (uint b = tid; b < count; b += 1024)
-      selected[row * 512 + b] = b;
-    return;
-  }
-  threadgroup atomic_uint hist[256];
-  threadgroup uint prefix, mask, rank, above, done;
-  threadgroup uint sums[32], ties[32];
-  if (!tid) {
-    prefix = 0;
-    mask = 0;
-    rank = 512;
-    above = 0;
-    done = 0;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    if (done)
-      break;
-    if (tid < 256)
-      atomic_store_explicit(hist + tid, 0, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Scores share few top bytes (sign and exponent), so in the first pass
-    // lanes holding the same bin add their count once: one atomic per
-    // distinct bin in each SIMD group.
-    for (uint base = 0; base < count; base += 1024) {
-      uint b = base + tid;
-      uint v = b < count ? as_type<uint>(scores[row * n + b]) : 0;
-      bool pending = b < count && (v & mask) == prefix;
-      uint bin = (v >> shift) & 255;
-      if (shift < 24) {
-        // Later passes spread over more bins: add directly.
-        if (pending)
-          atomic_fetch_add_explicit(hist + bin, 1, memory_order_relaxed);
-        continue;
-      }
-      while (simd_any(pending)) {
-        uint lead = simd_min(pending ? bin : 256u);
-        bool mine = pending && bin == lead;
-        uint same = simd_sum(uint(mine));
-        if (mine && simd_prefix_exclusive_sum(uint(mine)) == 0)
-          atomic_fetch_add_explicit(hist + lead, same, memory_order_relaxed);
-        pending = pending && !mine;
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // The bin holding the rank-th largest value: the one whose higher bins
-    // count fewer than rank values and which reaches rank with its own.
-    uint k = tid < 256 ? atomic_load_explicit(hist + tid, memory_order_relaxed) : 0;
-    uint inclusive = simd_prefix_inclusive_sum(k), total = simd_sum(k);
-    if (!lane && simd < 8)
-      sums[simd] = total;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint higher = total - inclusive, want = rank;
-    for (uint j = simd + 1; j < 8; j++)
-      higher += sums[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < 256 && higher < want && want <= higher + k) {
-      prefix |= tid << shift;
-      mask |= 255u << shift;
-      rank = want - higher;
-      above += higher;
-      if (k == want - higher)
-        done = 1;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  // Take every score above the threshold and the first 512 - above scores
-  // equal to it, in index order. Each thread scans a contiguous slice, so two
-  // block-wide prefix sums give the ties before it and its write position.
-  uint per = (count + 1023) / 1024, lo = min(tid * per, count),
-       hi = min(lo + per, count), greater = 0, equal = 0;
-  for (uint b = lo; b < hi; ++b) {
-    uint v = as_type<uint>(scores[row * n + b]);
-    greater += uint(v > prefix);
-    equal += uint(v == prefix);
-  }
-  uint local = simd_prefix_exclusive_sum(equal), total = simd_sum(equal);
-  if (!lane)
-    ties[simd] = total;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint ties_before = local;
-  for (uint j = 0; j < simd; j++)
-    ties_before += ties[j];
-  uint quota = 512 - above;
-  uint tie_takes = ties_before >= quota ? 0 : min(equal, quota - ties_before);
-  uint takes = greater + tie_takes;
-  local = simd_prefix_exclusive_sum(takes);
-  total = simd_sum(takes);
-  if (!lane)
-    sums[simd] = total;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint at = local;
-  for (uint j = 0; j < simd; j++)
-    at += sums[j];
-  for (uint b = lo; b < hi; ++b) {
-    uint v = as_type<uint>(scores[row * n + b]);
-    bool take = v > prefix;
-    if (v == prefix && tie_takes) {
-      take = true;
-      --tie_takes;
-    }
-    if (take)
-      selected[row * 512 + at++] = b;
-  }
+  threadgroup BlockSelection scratch;
+  select_row<1024>(scores + g.x * p[1], selected + g.x * 512,
+                  (p[0] + g.x + 1) / 4, tid, lane, simd, scratch);
 }
+
+
 kernel void attention_partial(device const B *q, device const B *k,
                               device const B *v, device const uint *selected,
                               device float *partial, PARAM, GROUP, LANE) {

@@ -149,6 +149,7 @@ static const qd_signature signatures[] = {
     {"select_blocks", 2, BIT(1), 0},
     {"attention_mask_blocks", 2, BIT(1), 0},
     {"attention_partial", 5, BIT(4), 0},
+    {"select_blocks_512", 2, BIT(1), 0},
     {"select_blocks_wide", 2, BIT(1), 0},
     {"attention_picked_partition", 5, BIT(4), 0},
     {"attention_gate", 3, BIT(2), 0},

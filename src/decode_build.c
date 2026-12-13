@@ -144,7 +144,7 @@ struct qd_model {
   uint32_t ple_rows; // rows of packed PLE n-grams the bound buffer holds
   uint32_t max_rows; // largest prefill chunk (qd_model_max_rows), 8 by default
   // qd_model_long_attention: partitions over the selected keys for up to
-  // QD_VERIFY_ROWS sparse rows (0: the masked plan), and select_blocks_wide.
+  // QD_VERIFY_ROWS sparse rows (0: the masked plan), and wider block selection.
   uint32_t picked_parts;
   int wide_select;
   // qd_model_deferred_delta: replay accepted DeltaNet rows on the next verify
@@ -1466,6 +1466,26 @@ static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
   return total <= 8192 ? 128 : total <= 32768 ? 256 : total <= 65536 ? 512 : 1024;
 }
 
+// The selector scans packed pairs of 16-bit counts, one per complete block.
+_Static_assert(QD_POSITION_LIMIT / 4 <= UINT16_MAX, "selector count overflow");
+
+static void select_attention_blocks(qd_model *m, uint32_t combined,
+                                    uint32_t picks, uint32_t start,
+                                    uint32_t width, uint32_t rows, int fast) {
+  uint32_t total = start + rows;
+  // Large batches fill the GPU with smaller groups at short lengths.
+  // Above 64 blocks per thread, widen to keep the two membership masks.
+  if (!fast || !m->wide_select || (rows >= 128 && total <= 32768) ||
+      (rows == 1 && qd_plan.active && qd_plan.selector[tune_bucket(total)] == 2))
+    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  else if (total / 4 <= 512 * 64)
+    OP(m, "select_blocks_512", B(combined, picks), P(start, width), rows, 1, 1,
+       512);
+  else
+    OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1,
+       1024);
+}
+
 // Stage.attention once more than 512 index blocks exist: score the blocks
 // with the rows' index queries, select up to 512 and attend over them.
 static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
@@ -1480,11 +1500,7 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
   uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
   OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
      P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-  if (m->wide_select && !(qd_plan.active && rows == 1 &&
-                         qd_plan.selector[tune_bucket(total)] == 2))
-    OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1, 1024);
-  else
-    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
+  select_attention_blocks(m, combined, picks, start, width, rows, 1);
   if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
     uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
@@ -1562,12 +1578,7 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
     uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
     OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
        P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-    if (m->fast_decode && m->wide_select)
-      OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1,
-         1, 1024);
-    else
-      OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1,
-         256);
+    select_attention_blocks(m, combined, picks, start, width, rows, m->fast_decode);
   }
   uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (m->quant_kv) {

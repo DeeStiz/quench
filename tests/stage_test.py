@@ -985,43 +985,55 @@ class StageTest(unittest.TestCase):
             d.read(cache.bank, shape, "uint16"), d.read(full.bank, shape, "uint16"),
         )
 
-    def test_sparse_cutoff_ties_and_future_blocks(self):
+    def check_selections(self, past, scores):
         d = self.d
-        past, rows, width = 4 * 520 - 2, 8, 544
-        scores = np.zeros((rows, width), np.float32)
-        scores[:, ::3] = 2
-        scores[:, 520:] = 20
+        rows, width = scores.shape
         data = d.upload(scores)
-        for kernel, threads in (("select_blocks", 256), ("select_blocks_wide", 1024)):
-            picks = d.alloc(rows * 512 * 4)
+        # Unused output for rows with <512 complete blocks must stay intact.
+        expected = np.full(rows * 512 + 8, 0xEEEEEEEE, dtype=np.uint32)
+        for row in range(rows):
+            valid = (past + row + 1) // 4
+            ids = np.argsort(-scores[row, :valid], kind="stable")[:512]
+            expected[row * 512:row * 512 + len(ids)] = np.sort(ids)
+        for kernel, threads in (("select_blocks", 256), ("select_blocks_512", 512),
+                                ("select_blocks_wide", 1024)):
+            picks = d.upload(np.full_like(expected, 0xEEEEEEEE))
             d.op(kernel, [data, picks], [past, width], (rows, 1, 1), threads)
             d.run()
-            for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
-                valid = (past + row + 1) // 4
-                expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
-                np.testing.assert_array_equal(actual, expected, kernel)
+            np.testing.assert_array_equal(
+                d.read(picks, expected.shape, "uint32"), expected, f"{kernel}, past={past}",
+            )
+
+    def test_sparse_cutoff_ties_and_future_blocks(self):
+        for past in (4 * 512 - 2, 4 * 520 - 2):
+            scores = np.zeros((8, 544), np.float32)
+            scores[:, ::3] = 2
+            scores[:, 520:] = 20
+            self.check_selections(past, scores)
 
     def test_sparse_selection_long_rows(self):
-        # Rows far past 512 blocks, with distinct scores and with heavy ties:
-        # the 512 highest, earliest first among equal scores, in index order.
-        d = self.d
         rng = np.random.default_rng(81)
-        for total in (8300, 45000, 65000):
+        # The 512-thread kernel switches from 64-bit masks to a rescan
+        # above 131,072 tokens. Exercise both sides and the full capacity.
+        for total in (8300, 45000, 65000, 65536, 131072, 131200):
             rows = 3
-            past, width = total - rows, (total // 4 + 31) // 32 * 32
-            for tied in (False, True):
-                scores = np.abs(rng.standard_normal((rows, width))).astype(np.float32)
-                if tied:
-                    scores = np.round(scores * 4) / 4
-                for kernel, threads in (("select_blocks", 256), ("select_blocks_wide", 1024)):
-                    picks = d.alloc(rows * 512 * 4)
-                    d.op(kernel, [d.upload(scores), picks], [past, width], (rows, 1, 1), threads)
-                    d.run()
-                    for row, actual in enumerate(d.read(picks, (rows, 512), "uint32")):
-                        valid = (past + row + 1) // 4
-                        expected = np.sort(np.argsort(-scores[row, :valid], kind="stable")[:512])
-                        np.testing.assert_array_equal(actual, expected,
-                                                      f"{kernel}, {total} keys, tied={tied}")
+            width = (total // 4 + 31) // 32 * 32
+            scores = np.abs(rng.standard_normal((rows, width))).astype(np.float32)
+            self.check_selections(total - rows, scores)
+            self.check_selections(total - rows, np.round(scores * 4) / 4)
+
+    def test_sparse_selection_radix_bins(self):
+        # A full cutoff bin, an exact fit with several low bytes, and
+        # scattered equal scores across SIMD groups and the 64th mask bit.
+        n = 32768
+        scores = np.zeros((4, n), np.float32)
+        scores[0] = 1
+        scores[1, 63::64] = np.linspace(2, 3, 512, dtype=np.float32)
+        scores[2, 63::64] = 1
+        scores[2, 31::64] = 1
+        scores[2, -127:] = 2
+        scores[3] = np.arange(n)
+        self.check_selections(n * 4 - 1, scores)
 
     def test_single_token_convolution_carries_history(self):
         d = self.d

@@ -148,7 +148,7 @@ static int sweep(tune_plan *plan, int reps) {
   for (int i = 0; i < 3; ++i) {
     unsigned n = (unsigned[]){2048, 8192, 16384}[i];
     uint32_t p[8] = {4 * n - 1, n};
-    candidate c[] = {{"select_blocks_wide", 2, 1, 1, 1024, 1},
+    candidate c[] = {{"select_blocks_512", 2, 1, 1, 512, 1},
                      {"select_blocks", 2, 1, 1, 256, 2}};
     plan->selector[i] = race(c, 2, sel, p, 512 * 4, reps, NULL);
     if (!plan->selector[i])

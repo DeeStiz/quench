@@ -91,8 +91,8 @@ int qd_model_max_rows(qd_model *m, uint32_t rows);
 // short prefill chunks): with parts, split the selected keys into that many
 // partitions instead of MLX's masked plan, which visits every position and
 // grows to 512 partitions past 32,768 keys; with wide_select, select blocks
-// with 1,024 threads a row (the same picks). Both off by default, which the
-// reference parity tests expect; the engine turns them on.
+// with up to 1,024 threads per row (the same picks). Both off by default
+// for reference parity. The engine turns them on.
 void qd_model_long_attention(qd_model *m, uint32_t parts, int wide_select);
 // Defer DeltaNet recurrent-state rollback instead of writing per-row
 // state_snapshots (516 MiB) and copying them with checkpoint_select_f32.
