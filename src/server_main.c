@@ -58,7 +58,7 @@ typedef struct {
   const char *metallib, *key;
   model_slot models[MAX_MODELS];
   unsigned parallel;
-  int adaptive_reasoning;
+  int adaptive_reasoning, step_reasoning;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
@@ -379,6 +379,7 @@ typedef struct {
   qc_loop *loop;
   uint32_t think_close;
   int closed_loop, closed_budget, report_budget;
+  const char *step;
   uint32_t budget;
 } reply;
 
@@ -496,7 +497,7 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
     // natural closes, final answers and tool JSON alone.
     if (i + 1 == count && qc_parser_in_reasoning(x->parser) &&
         ids[i] != x->think_close && !x->closed_loop && !x->closed_budget) {
-      if (x->loop && x->loop->looping) {
+      if (x->loop && (x->loop->looping || x->loop->cycle)) {
         ids[i] = x->think_close;
         x->closed_loop = 1;
       } else if (x->budget && qc_parser_reasoning_tokens(x->parser) >= x->budget) {
@@ -546,6 +547,11 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
     json_object_set_new(result, "quench_reasoning",
                         json_pack("{s:i,s:b}", "budget", (int)x->budget,
                                   "closed", x->closed_budget));
+  if (x->step) {
+    json_t *info = json_object_get(result, "quench_reasoning");
+    json_object_set_new(info, "step", json_string(x->step));
+    json_object_set_new(info, "loop_closed", json_boolean(x->closed_loop));
+  }
   return result;
 }
 
@@ -730,24 +736,32 @@ static void chat(server *s, connection *c, request *r) {
   }
   json_t *budget = json_object_get(body, "reasoning_budget");
   int adaptive = s->cfg->adaptive_reasoning && format == QT_FORMAT_QWEN4;
+  int steps = s->cfg->step_reasoning && format == QT_FORMAT_QWEN4;
+  const char *step = NULL;
   uint32_t limit_reasoning = 0;
   if (budget) {
     const char *mode = json_string_value(budget);
+    steps = mode && json_string_length(budget) == 5 && !strcmp(mode, "steps");
     adaptive = mode && json_string_length(budget) == 4 && !strcmp(mode, "auto");
     int full = mode && json_string_length(budget) == 9 && !strcmp(mode, "unlimited");
     if (format != QT_FORMAT_QWEN4 ||
-        (!adaptive && !full && (!json_is_integer(budget) ||
+        (!steps && !adaptive && !full && (!json_is_integer(budget) ||
           json_integer_value(budget) < 1 || json_integer_value(budget) > QD_ENGINE_MAX_CAPACITY))) {
       respond_error(c, 400, "invalid_request_error", NULL,
-                    "reasoning_budget requires Qwen4 and auto, unlimited or 1-131200");
+                    "reasoning_budget requires Qwen4 and steps, auto, unlimited or 1-131200");
       json_decref(body);
       return;
     }
     if (json_is_integer(budget) && o.effort != QC_EFFORT_OFF)
       limit_reasoning = (uint32_t)json_integer_value(budget);
   }
-  if (adaptive && !effort_v && !thinking)
+  if ((adaptive || steps) && !effort_v && !thinking) {
     limit_reasoning = qc_auto_budget(messages, tools);
+    if (steps) {
+      if (limit_reasoning) step = "routine";
+      else limit_reasoning = qc_step_budget(messages, tools, &step);
+    }
+  }
   // The pinned oMLX API fills absent top-level parameter descriptions
   // before invoking the Qwen4 template. Preserve the checkpoint default
   // unless the operator explicitly requests matching that serialization.
@@ -851,7 +865,9 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   qc_loop *loop = thinks ? calloc(1, sizeof *loop) : NULL;
-  reply x = {.c = c, .budget = limit_reasoning, .report_budget = adaptive || budget,
+  if (loop && step) loop->detect_cycles = 1;
+  reply x = {.c = c, .budget = limit_reasoning, .step = step,
+             .report_budget = adaptive || steps || budget,
              .stream = json_is_true(json_object_get(body, "stream")),
              .created = (long)time(NULL), .calls = json_array(), .loop = loop,
              .think_close = qc_reasoning_close_id(s->tokenizer)};
@@ -1160,7 +1176,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
+          "[--adaptive-reasoning] [--step-reasoning] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity N] [--no-reuse] [--park N] [--park-gib GIB] [--keep-warm S] "
           "[--kv-cache bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -1213,6 +1229,7 @@ int main(int argc, char **argv) {
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--step-reasoning")) { cfg.step_reasoning = 1; continue; }
     if (!strcmp(a, "--adaptive-reasoning")) { cfg.adaptive_reasoning = 1; continue; }
     if (!strcmp(a, "--no-autotune")) { cfg.tune.disabled = 1; continue; }
     if (!strcmp(a, "--explain")) { cfg.tune.explain = 1; continue; }

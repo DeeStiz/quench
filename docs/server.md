@@ -104,17 +104,31 @@ The default server does not add a budget. Opt in per request with `"reasoning_bu
 | Request value | Behavior |
 | --- | --- |
 | `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests keep the original policy. |
+| `"steps"` | Add tool-step selection and earlier cycle detection to `"auto"`. Use `--step-reasoning` for this server default. |
 | `"unlimited"` | Bypass the extra budget. Existing loop detection, context and output limits still apply. |
 | integer 1–131200 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
 
-Automatic selection uses the entire plain-text user request after any system or developer messages. It recognizes a few greetings and literal replies (16), addition of two numbers up to three digits each (32), and a single relative path in `Read file src/chat.c` form when a read tool with a path parameter is available (96). A tool result or previous assistant message excludes the request. Kernel reviews and general coding work keep their normal effort. This policy does not estimate task difficulty from prompt length.
+The original `"auto"` policy uses the entire plain-text user request after any system or developer messages. It recognizes a few greetings and literal replies (16), addition of two numbers up to three digits each (32), and a single relative path in `Read file src/chat.c` form when a read tool with a path parameter is available (96). A tool result or previous assistant message excludes the request. Kernel reviews and general coding work keep their normal effort. This policy does not estimate task difficulty from prompt length.
+
+With `"steps"`, the server matches the last tool result to one assistant call by ID. A simple file list from `glob` or `list` with a read tool available gets a 96-token target. A clean test summary such as `42 passed in 1.30s` gets 256 tokens after `run_tests`, or after a recognized test command like `pytest -q`. Only the whole result counts. A failed command, mixed log, missing ID, parallel calls or a source file leaves the target unset.
+
+For these tool follow-ups, the client must offer only `read`, `glob`, `grep` or `list` tools, or no tools for reporting. A client that always offers the shell or editing tools, including the standard local OpenCode setup, keeps the full budget on those follow-ups. The server cannot know whether the next action will be an edit. Each request is evaluated independently.
+
+Step mode also watches for 12 consecutive matching prose sentences with a cycle of one to four sentences. Each must have at least five words. Numbers, code punctuation and truncated lines reset the detector. A cycle ends reasoning at the next replaceable token even on an otherwise unrestricted step. The existing 40-sentence guard still applies. Explicit thinking and effort controls bypass both new features. The ordinary loop guard remains available. Inspect `usage.quench_reasoning.step` and `loop_closed` on steps requests without explicit effort controls.
 
 When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
 
 For budget-enabled requests, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. The existing reasoning token count reports actual usage. For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with the flag enabled. The harness grades generated tool calls without executing them.
-On December 12, 2026 the 48 GiB M5 Max ran the suite with Qwen4 oQ4, NVFP4 KV and DFlash2 at four rows. Both adaptive and unrestricted modes passed 61/61 comparisons per mode, including repetitions. The five protected greedy cases matched reasoning and answer text across both orderings. The separate fixed 128-token control passed three of four exact checks. It returned 397 characters on the page-count task that asked for just `5`.
+
+For step selection, run `python3.15 tests/step_reasoning_test.py MODEL_ID` in the same isolated setup. The harness supplies tool history, checks read calls and evaluates generated integer expressions with a restricted interpreter. It never executes model-generated commands.
+
+On December 12, 2026 the 48 GiB M5 Max ran the original suite with Qwen4 oQ4, NVFP4 KV and DFlash2 at four rows. Both adaptive and unrestricted modes passed 61/61 comparisons per mode, including repetitions. The five protected greedy cases matched reasoning and answer text across both orderings. The separate fixed 128-token control passed three of four exact checks. It returned 397 characters on the page-count task that asked for just `5`.
 
 On the 36 additional sums, adaptive used 863 reasoning tokens versus 1,192 and took 5.321 versus 6.464 seconds summed over local HTTP calls, with balanced request order and a warm server. Only 15 of those 36 reached their target. This small synthetic comparison does not establish faster kernel development or general quality parity.
+
+The same configuration with `--step-reasoning` passed the original auto and unrestricted checks again. In two synthetic workflows, both modes selected the right file and reported the correct passing count. The initial edits and retries after a simulated failure matched across modes and passed 65,537 page-count and 8,256 ring-buffer inputs per pass. Simple navigation and reporting used zero reasoning tokens in both modes.
+
+**The stricter file selection gate remains open.** Across four modules and three seeds each at temperature 0.6, steps selected the exact C file in 10/12 probes and unrestricted in 8/12. Both missed the single-read requirement for pte at seed 53 and ring at seed 65. Steps used 557 reasoning tokens over 6.285 seconds versus 967 over 9.145 seconds unrestricted, summed over warm local HTTP requests with alternating order. Only four step requests reached the target. The harness requires 12/12 for steps and exits unsuccessfully on this run. Keep this experimental until it passes and real coding sessions confirm quality.
 
 
 ### Inkling-2-Loop

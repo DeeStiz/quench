@@ -230,6 +230,111 @@ int qc_dumps(const json_t *v, qc_buf *out) { return dump_json(v, out, 0, 0); }
 
 // Unknown work has no additional limit. Match entire requests, never a
 // keyword in a discussion, code snippet or tool result.
+// The previous call must be an unambiguous, completed transaction. Tool
+// output is data: never search a long log for a substring like "passed".
+static int exact(const json_t *v, const char *s) {
+  return json_is_string(v) && json_string_length(v) == strlen(s) &&
+         !memcmp(json_string_value(v), s, strlen(s));
+}
+
+static int file_list(const char *s) {
+  unsigned paths = 0;
+  while (*s) {
+    size_t n = strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-");
+    if (!n || n > 256 || !memchr(s, '.', n) || ++paths > 32) return 0;
+    s += n;
+    if (*s && *s++ != '\n') return 0;
+  }
+  return paths > 0;
+}
+
+static int passed_summary(const char *s) {
+  // Accept only the complete result line, without warnings or mixed outcomes.
+  if (!strcmp(s, "PASS") || !strcmp(s, "PASS\n")) return 1;
+  size_t n = strspn(s, "0123456789");
+  if (!n || *s == '0') return 0;
+  s += n;
+  if (!strncmp(s, " tests passed", 13)) s += 13;
+  else if (!strncmp(s, " passed", 7)) s += 7;
+  else return 0;
+  if (!strncmp(s, " in ", 4)) {
+    s += 4;
+    n = strspn(s, "0123456789");
+    if (!n) return 0;
+    s += n;
+    if (*s == '.') {
+      s++;
+      n = strspn(s, "0123456789");
+      if (!n) return 0;
+      s += n;
+    }
+    if (*s++ != 's') return 0;
+  }
+  return !*s || !strcmp(s, "\n");
+}
+
+static int test_command(const json_t *fn) {
+  if (exact(json_object_get(fn, "name"), "run_tests")) return 1;
+  if (!exact(json_object_get(fn, "name"), "shell") &&
+      !exact(json_object_get(fn, "name"), "bash")) return 0;
+  json_t *args = json_object_get(fn, "arguments");
+  json_t *parsed = json_is_string(args)
+      ? json_loadb(json_string_value(args), json_string_length(args), JSON_REJECT_DUPLICATES, NULL)
+      : NULL;
+  json_t *cmd = json_object_get(parsed ? parsed : args, "command");
+  int ok = exact(cmd, "pytest -q") || exact(cmd, "python -m pytest -q") ||
+           exact(cmd, "python3.15 -m pytest -q") || exact(cmd, "make test");
+  json_decref(parsed);
+  return ok;
+}
+
+uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
+                        const char **step) {
+  *step = "full";
+  size_t n = json_array_size(messages);
+  if (n < 3) return 0;
+  json_t *result = json_array_get(messages, n - 1);
+  json_t *prev = json_array_get(messages, n - 2);
+  json_t *calls = json_object_get(prev, "tool_calls");
+  json_t *call = json_array_get(calls, 0);
+  json_t *id = json_object_get(call, "id");
+  json_t *text = json_object_get(result, "content");
+  json_t *status = json_object_get(result, "status");
+  json_t *exit_code = json_object_get(result, "exit_code");
+  if (!exact(json_object_get(result, "role"), "tool") ||
+      !exact(json_object_get(prev, "role"), "assistant") ||
+      json_array_size(calls) != 1 || !json_string_length(id) ||
+      !json_equal(id, json_object_get(result, "tool_call_id")) ||
+      json_object_get(result, "error") || json_is_true(json_object_get(result, "is_error")) ||
+      (status && !exact(status, "completed")) ||
+      (exit_code && (!json_is_integer(exit_code) || json_integer_value(exit_code))) ||
+      !json_is_string(text) || json_string_length(text) > 4096 ||
+      json_string_length(text) != strlen(json_string_value(text))) return 0;
+
+  // Never force a short decision when the next action can modify code.
+  size_t i;
+  json_t *tool;
+  int can_read = 0;
+  json_array_foreach(tools, i, tool) {
+    json_t *name = json_object_get(json_object_get(tool, "function"), "name");
+    if (exact(name, "read")) can_read = 1;
+    else if (!exact(name, "glob") && !exact(name, "grep") && !exact(name, "list"))
+      return 0;
+  }
+  json_t *fn = json_object_get(call, "function");
+  json_t *name = json_object_get(fn, "name");
+  if (can_read && (exact(name, "glob") || exact(name, "list")) &&
+      file_list(json_string_value(text))) {
+    *step = "navigation";
+    return 96;
+  }
+  if (test_command(fn) && passed_summary(json_string_value(text))) {
+    *step = "tests_passed";
+    return 256;
+  }
+  return 0;
+}
+
 static inline int qc_simple_sum(const char *s) {
   if (!strncasecmp(s, "what is ", 8))
     s += 8;
@@ -1829,6 +1934,27 @@ static void loop_sentence(qc_loop *l) {
       words[n++] = ' ';
     }
   }
+  // Detect three or more whole repetitions before the 40-sentence guard.
+  // Ignore code, numbers, truncated lines and short phrases.
+  if (l->detect_cycles && l->len) {
+    if (l->nonprose || count < 5 || l->len >= sizeof l->sentence) {
+      l->recent_count = 0;
+    } else {
+      uint64_t hash = 1469598103934665603ull;
+      for (size_t i = 0; i < l->len; ++i)
+        hash = (hash ^ (unsigned char)l->sentence[i]) * 1099511628211ull;
+      l->recent[l->recent_count++ % 12] = hash;
+      if (l->recent_count >= 12) {
+        for (unsigned period = 1; period <= 4; period++) {
+          unsigned j = period;
+          for (; j < 12; ++j)
+            if (l->recent[j] != l->recent[j - period]) break;
+          if (j == 12) l->cycle = 1;
+        }
+      }
+    }
+    l->nonprose = 0;
+  }
   l->len = 0;
   if (count < 2)
     return;
@@ -1860,6 +1986,8 @@ int qc_loop_feed(qc_loop *l, const char *text, size_t len) {
                       (l->last == '.' || l->last == '!' || l->last == '?'))) {
       loop_sentence(l);
     } else if (l->len < sizeof l->sentence) {
+      if (l->detect_cycles && !isalpha((unsigned char)c) &&
+          !strchr(" .,!?'-", c)) l->nonprose = 1;
       l->sentence[l->len++] = c;
     }
     l->last = c;
