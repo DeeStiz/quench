@@ -3,6 +3,7 @@ import argparse
 import ctypes
 import json
 from pathlib import Path
+import sys
 from time import perf_counter
 
 import mlx.core as mx
@@ -62,14 +63,22 @@ def generate(owner, ids, count, chunk, depth):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
-    parser.add_argument("--ids", type=int, nargs="+", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--ids", type=int, nargs="+")
+    source.add_argument("--ids-stdin", action="store_true", help="read a JSON array of token IDs from stdin")
     parser.add_argument("--tokens", type=int, default=16)
     parser.add_argument("--chunk", type=int, default=4)
     parser.add_argument("--mtp", type=int, choices=range(8), default=0, metavar="DEPTH")
     parser.add_argument("--no-context-copy", action="store_true",
                         help="draft only with the MTP head: disable oMLX's drafts copied from repeated context")
     args = parser.parse_args()
-    if args.tokens < 1 or args.chunk < 1 or any(not 0 <= t < 248320 for t in args.ids):
+    if args.ids_stdin:
+        try:
+            args.ids = json.load(sys.stdin)
+        except ValueError as exc:
+            parser.error(f"invalid JSON input: {exc}")
+    if (args.tokens < 1 or args.chunk < 1 or not isinstance(args.ids, list) or not args.ids
+            or any(type(t) is not int or not 0 <= t < 248320 for t in args.ids)):
         parser.error("expected positive request length and valid input IDs")
     verify_release(args.model)
     if args.no_context_copy:
@@ -92,7 +101,7 @@ def main():
                           prefill_rows=[len(t) for t in prompt_chunks(args.ids, args.chunk, reserve_last=True)],
                           mtp_depth=args.mtp, context_copy=not args.no_context_copy, chunk=args.chunk, load_and_setup_s=load,
                           thermal=thermal, peak_process_bytes=mem.peak,
-                          swapout_delta=mem.swapout_delta, **result)))
+                          swapout_delta=mem.swapout_delta, **mem.report(), **result)))
 
 
 if __name__ == "__main__":

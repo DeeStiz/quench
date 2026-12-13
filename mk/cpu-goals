@@ -30,3 +30,4 @@ http-body-test
 draft-config-test
 forward-trace-test
 ple-tables-test
+bench-engine-test
