@@ -42,6 +42,27 @@ int main(int argc, char **argv) {
       qv_prepare(&c, NULL, "", messages, &ids, 4096, &v, error, sizeof error));
   assert(!v.count && strstr(error, "does not support"));
   json_decref(messages);
+  const char *unsupported[] = {"audio", "audio_url", "input_audio", "video",
+                               "video_url", "input_video", "input_image"};
+  for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i) {
+    messages = json_pack("[{s:[{s:s,s:s},{s:s}]}]", "content", "type", "text",
+                         "text", "Describe this.", "type", unsupported[i]);
+    assert(messages);
+    assert(qv_prepare(&c, NULL, "", messages, &ids, 4096, &v, error,
+                      sizeof error));
+    assert(!v.count && !ids.count && strstr(error, "unsupported"));
+    json_decref(messages);
+  }
+  messages = json_pack("[{s:[{s:s},{s:s}]}]", "content", "type", "text", "type",
+                       "input_text");
+  assert(messages);
+  assert(!qv_prepare(&c, NULL, "", messages, &ids, 4096, &v, error, sizeof error));
+  json_t *part = json_array_get(json_object_get(json_array_get(messages, 0),
+                                                "content"), 0);
+  assert(!json_object_set_new(part, "type", json_stringn("text\0video", 10)));
+  assert(qv_prepare(&c, NULL, "", messages, &ids, 4096, &v, error, sizeof error));
+  assert(!v.count && !ids.count && strstr(error, "invalid"));
+  json_decref(messages);
   if (argc == 3) {
     c = qv_probe(QD_ARCH_QWEN4, argv[1]);
     if (!c.ops)
