@@ -40,7 +40,7 @@ context limit. See [parking measurements](qwen4-sparse-trials.md).
 
 At startup the server sizes each registered model independently. Qwen4 with NVFP4 KV gets 131,072 positions when Metal reports Apple10 support, unified memory, at least 48 GiB physical RAM and a recommended working set of at least 36 GiB. The combined on-disk safetensors sizes of the target and any configured drafter must leave at least 12 GiB of physical RAM and 3 GiB of the recommended working set. This is a conservative eligibility rule, not a measurement of free memory. It uses the same checks for base, Pro, Max and Ultra.
 
-Other configurations, unknown sizes, `--optimize memory` and `--no-autotune` keep 65,536 positions. An explicit `--capacity N` always wins for all models, up to 131,200. Read `context_length` from `/v1/models` for each entry. Check the [OpenCode sync instructions](server.md#image-input) after changing capacity.
+Other configurations, unknown sizes, `--optimize memory` and `--no-autotune` keep 65,536 positions. An explicit `--capacity N` applies to all models, up to 131,200. A [named override](server.md#per-model-cache-settings) takes precedence over the global value for that model. Read `context_length` from `/v1/models` for each entry. Check the [OpenCode sync instructions](server.md#image-input) after changing capacity.
 
 For a dedicated test use an exclusive GPU window with a server on port 18296, the target as its first model, NVFP4 KV, DFlash2, reuse enabled and no capacity override. Build `build/chat_cli` too. Run `python3.15 tests/context_http_test.py "$MODEL"` with an absolute checkpoint path. The test requires the exact token counts, three retrieved words, full cached retries, rejection of an oversized request and continued health.
 

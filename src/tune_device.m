@@ -259,8 +259,7 @@ void tune_apply(tune_options options, const char *model, const char *library,
     }
     engine->park_bytes = tune_park(
         engine->park_bytes, NSProcessInfo.processInfo.physicalMemory, options);
-    const char *env = getenv("QUENCH_KV_CACHE");
-    BOOL nvfp4 = engine->kv_cache_q4 || (env && !strcmp(env, "nvfp4"));
+    BOOL nvfp4 = engine->kv_cache_q4;
     NSString *key = modelKey(obj[@"key"], nvfp4);
     NSDictionary *modelPlan = readProfile(modelPath(@(model), key));
     // Only the server pays for first-use prefill probes. A generator is also
@@ -316,6 +315,7 @@ void tune_apply(tune_options options, const char *model, const char *library,
             @"slope" : @(qd_plan.slope ?: .082),
             @"mtp_depth" : @(engine->depth),
             @"dflash_cap" : @(engine->dflash_max_rows),
+            @"kv_cache" : nvfp4 ? @"nvfp4" : @"bf16",
             @"park_bytes" : @(engine->park_bytes),
             @"model_profile" : modelPlan ?: @{}
           },
@@ -514,8 +514,7 @@ int tune_command(int argc, char **argv) {
       printJSON(hardware(), stdout);
       return 0;
     }
-    const char *env = getenv("QUENCH_KV_CACHE");
-    BOOL nvfp4 = env && !strcmp(env, "nvfp4");
+    BOOL nvfp4 = tune_default_nvfp4();
     BOOL show = NO, refresh = NO, deep = NO, explain = NO;
     NSString *model = nil, *draft = nil;
     for (int i = 2; i < argc; ++i) {
@@ -527,10 +526,9 @@ int tune_command(int argc, char **argv) {
         draft = @(qd_model_dir(argv[++i], path, sizeof path));
       } else if (!strcmp(argv[i], "--kv-cache") && i + 1 < argc) {
         const char *kv = argv[++i];
-        if (!strcmp(kv, "nvfp4"))
-          nvfp4 = YES;
-        else if (strcmp(kv, "bf16") || nvfp4)
+        if (strcmp(kv, "nvfp4") && strcmp(kv, "bf16"))
           return 2;
+        nvfp4 = !strcmp(kv, "nvfp4");
       } else if (!strcmp(argv[i], "--deep"))
         deep = YES;
       else if (!strcmp(argv[i], "--refresh"))

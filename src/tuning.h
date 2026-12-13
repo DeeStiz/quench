@@ -1,7 +1,15 @@
 #pragma once
 #include "engine.h"
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+
+// Legacy Qwen4 CLI default. Resolve once before selecting a tuning profile
+// or opening a graph, and only when the caller omitted --kv-cache.
+static inline int tune_default_nvfp4(void) {
+  const char *value = getenv("QUENCH_KV_CACHE");
+  return value && !strcmp(value, "nvfp4");
+}
 
 typedef enum { AUTO, LATENCY, THROUGHPUT, MEMORY } tune_policy;
 typedef struct {

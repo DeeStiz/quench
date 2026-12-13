@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
   const char *model = qd_model_dir(argv[1], model_dir, sizeof model_dir);
   qd_engine_options o = {.chunk = 2048, .prewarm = 1, .overlap = 1};
   uint32_t tokens = 8, count = 0;
-  int depth_set = 0;
+  int depth_set = 0, kv_set = 0;
   tune_options tune = {0};
   uint32_t *ids = calloc(QD_ENGINE_MAX_CAPACITY, sizeof *ids);
   int from_stdin = 0;
@@ -148,6 +148,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--metallib") && i + 1 < argc) {
       snprintf(metallib, sizeof metallib, "%s", argv[++i]);
     } else if (!strcmp(a, "--kv-cache") && i + 1 < argc) {
+      kv_set = 1;
       const char *v = argv[++i];
       if (!strcmp(v, "nvfp4"))
         o.kv_cache_q4 = 1;
@@ -232,8 +233,13 @@ int main(int argc, char **argv) {
   if (o.copy_gram && !o.batch_verify)
     return usage("--copy-drafts requires --mtp/--dflash with batched verification");
   tune.depth_set = depth_set;
-  if (arch == QD_ARCH_QWEN4)
+  if (arch == QD_ARCH_QWEN4) {
+    if (!kv_set)
+      o.kv_cache_q4 = tune_default_nvfp4();
+    if (o.masked_attention)
+      o.kv_cache_q4 = 0;
     tune_apply(tune, model, metallib, &o);
+  }
   if (count <= 4096 && o.short_chunk && o.short_chunk < o.chunk)
     o.chunk = o.short_chunk;
   // A chunk longer than the prompt prefills the same single chunk; size the
