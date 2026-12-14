@@ -281,26 +281,31 @@ inline void route_selected(device const B *logits, device uint *ids, device B *w
                            device uint *ordinal, device atomic_uint *counts, constant uint *p,
                            uint row, uint lane) {
   float v[8], mx = -INFINITY, sum = 0;
-  uint selected[8];
+  uint selected[8], keys[8];
   float prob[8];
+  bool grouped = p[0] > 1;
   for (uint j = 0; j < 8; j++) {
-    v[j] = float(logits[row * 256 + j * 32 + lane]);
+    uint offset = grouped ? (j / 4) * 128 + 4 * lane + j % 4 : j * 32 + lane;
+    v[j] = float(logits[row * 256 + offset]);
+    keys[j] = offset;
     mx = max(mx, v[j]);
   }
   mx = simd_max(mx);
-  if (p[0] > 1) {
-    // Several rows take MLX's softmax_single_row: 64 threads sum the
-    // exponentials of four contiguous logits each, each SIMD group reduces
-    // its threads, the two groups add, and every value is scaled by 1/sum.
+  if (grouped) {
+    // Match MLX's two SIMD groups of four contiguous logits per thread.
+    // Keep the exponentials in registers for the final scaling.
     for (uint part = 0; part < 2; part++) {
       float local = 0;
-      for (uint i = 0; i < 4; i++)
-        local += fast::exp(float(logits[row * 256 + part * 128 + lane * 4 + i]) - mx);
+      for (uint i = 0; i < 4; i++) {
+        uint j = part * 4 + i;
+        v[j] = fast::exp(v[j] - mx);
+        local += v[j];
+      }
       sum += simd_sum(local);
     }
     float inv = 1 / sum;
     for (uint j = 0; j < 8; j++)
-      v[j] = float(B(fast::exp(v[j] - mx) * inv));
+      v[j] = float(B(v[j] * inv));
   } else {
     for (uint j = 0; j < 8; j++) {
       v[j] = exp(v[j] - mx);
@@ -310,20 +315,25 @@ inline void route_selected(device const B *logits, device uint *ids, device B *w
     for (uint j = 0; j < 8; j++)
       v[j] = float(B(v[j] / sum));
   }
+  // Nonnegative BF16 scores sort as unsigned bits. The low 16 bits
+  // of their float representation are clear. Use eight for the expert
+  // ID so one SIMD maximum also selects the higher ID on ties.
+  for (uint j = 0; j < 8; j++) {
+    keys[j] = v[j] >= 0 ? (as_type<uint>(v[j]) | keys[j]) : 0u;
+  }
   float total = 0;
   for (uint r = 0; r < 8; r++) {
-    float best = -1;
-    uint id = 0;
+    uint best = 0;
     for (uint j = 0; j < 8; j++)
-      if (v[j] >= best) {
-        best = v[j];
-        id = j * 32 + lane;
-      }
-    float winning = simd_max(best);
-    uint winner = simd_max(best == winning ? id : 0u);
-    if (lane == winner % 32)
-      v[winner / 32] = -1;
-    selected[7 - r] = winner;
+      best = max(best, keys[j]);
+    uint pick = simd_max(best);
+    // A zero probability at ID zero ranks last even if every score
+    // ties. Reuse zero for a removed or unordered entry.
+    float winning = pick ? as_type<float>(pick & 0xffff0000u) : -1.f;
+    for (uint j = 0; j < 8; j++)
+      if (keys[j] == pick)
+        keys[j] = 0;
+    selected[7 - r] = pick & 255u;
     prob[7 - r] = winning;
     total += winning;
   }

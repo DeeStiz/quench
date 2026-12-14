@@ -226,6 +226,32 @@ class StageTest(unittest.TestCase):
                     expected = np.asarray((x @ w.T).view(mx.uint16))
                     np.testing.assert_array_equal(d.read(logits, (rows, 256), np.uint16), expected)
 
+    def test_route_rows_preserves_ties_and_zero_probabilities(self):
+        # BF16 scores for the chosen experts. A sole high logit at ID 0
+        # leaves 255 experts tied at zero after the exponential underflows.
+        d = self.d
+        logits = np.zeros((3, 256), dtype=np.uint16)
+        logits[1, 0] = 0x447A  # 1000
+        tied = [0, 1, 2, 17, 31, 32, 63, 64, 127, 130, 211, 255]
+        logits[2, tied] = 0x447A
+        order = np.asarray([list(range(255, 247, -1)), [0, *range(255, 248, -1)],
+                            tied[::-1][:8]], dtype=np.uint32)
+        scores = np.full((3, 8), 0x3E00, dtype=np.uint16)  # 1/8
+        scores[1] = [0x3F80, 0, 0, 0, 0, 0, 0, 0]
+        for plan in (1, 2, 8, 2048):
+            with self.subTest(plan=plan):
+                ids, weights = d.alloc(order.nbytes), d.alloc(scores.nbytes)
+                d.op("route_rows", [d.upload(logits), ids, weights], [plan], (3, 1, 1))
+                d.run()
+                expected = scores.copy()
+                if plan > 8:
+                    # Eight rounded BF16 additions of BF16(1/12) produce
+                    # 0.6640625, so the normalized score rounds one step up.
+                    expected[2] = 0x3E01
+                indices = slice(None, None, -1 if plan > 8 else 1)
+                np.testing.assert_array_equal(d.read(ids, order.shape, np.uint32), order[:, indices])
+                np.testing.assert_array_equal(d.read(weights, scores.shape, np.uint16), expected[:, indices])
+
     def test_routing_weights_follow_mlx_softmax_for_several_rows(self):
         import mlx.core as mx
 
@@ -250,7 +276,7 @@ class StageTest(unittest.TestCase):
                 total = (total + chosen[:, j]).astype(np.float32)
             expected = mx.array(chosen * (np.float32(1) / total)[:, None]).astype(mx.bfloat16)
             actual_ids = d.read(ids, (rows, 8), np.uint32)
-            np.testing.assert_array_equal(np.sort(actual_ids, -1), np.sort(order, -1))
+            np.testing.assert_array_equal(actual_ids, order)
             np.testing.assert_array_equal(d.read(weights, (rows, 8), np.uint16),
                                           np.asarray(expected.view(mx.uint16)))
 
