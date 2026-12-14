@@ -32,6 +32,14 @@ class FishTests(unittest.TestCase):
         expected = (np.maximum(np.log10(np.maximum(power @ filters.T, 1e-10)), -6.55840248)+4)/4
         np.testing.assert_allclose(actual, expected, atol=5e-4)
 
+        centered = np.pad(samples, (200, 200), mode="reflect")
+        windows = np.lib.stride_tricks.sliding_window_view(centered, 400)[::160]
+        power = np.abs(np.fft.rfft(windows*np.hanning(401)[:-1]))**2
+        logs = np.log10(np.maximum(power @ filters.T, 1e-10))
+        expected = (np.maximum(logs[:-1], logs.max()-8).T+4)/4
+        actual = np.frombuffer(subprocess.check_output(["build/fish_test", "--asr"]), "<f4")
+        np.testing.assert_allclose(actual.reshape(128, 100), expected, atol=5e-4)
+
     def test_q4(self):
         x = np.array([1, 2, 4, 8]*16 + [-3]*64, dtype="<f4")
         packed = fish_pack.q4((x.view("<u4") >> 16).astype("<u2").tobytes())
@@ -89,7 +97,10 @@ class FishTests(unittest.TestCase):
     def test_modes(self):
         for options in ("--gemma --metal --listen", "--gemma --listen --text-only",
                         "--fish bad --system --s2 bad --listen",
-                        "--gemma --headphones a b", "--gemma --s2", "--mic-check invalid"):
+                        "--gemma --headphones a b", "--gemma --s2", "--mic-check invalid",
+                        "--gemma --smart --direct a b", "--qwen --direct a b",
+                        "--model --listen", "--qwen --think --no-think a b",
+                        "--transcribe dir", "--fish dir --think a b"):
             result = subprocess.run(["build/quench-speech", *options.split()], capture_output=True)
             self.assertEqual(result.returncode, 2, options)
 

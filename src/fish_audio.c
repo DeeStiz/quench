@@ -1,5 +1,6 @@
 // Reference FP32 execution of the Fish causal audio stack on Apple Accelerate.
 #include "fish.h"
+#include "qwen_asr.h"
 #include <Accelerate/Accelerate.h>
 #include <math.h>
 #include <stdlib.h>
@@ -13,9 +14,9 @@ static double hz(int index) {
   return m < 15 ? m * (200. / 3) : 1000 * exp((m - 15) * step);
 }
 
-int fish_features(const float *pcm, int count, float *mel, int frames) {
-  if (!pcm || !mel || count <= 0 || count > 16000 * FISH_MAX_SECONDS ||
-      frames <= 0 || frames > 100 * FISH_MAX_SECONDS)
+static int mel_power(const float *pcm, int count, float *mel, int frames) {
+  if (!pcm || !mel || count <= 0 || count > 16000 * FISH_MAX_SECONDS + FFT ||
+      frames <= 0 || frames > 100 * FISH_MAX_SECONDS + 1)
     return -1;
   // Real DFT via a matrix multiply. The periodic Hann is folded into the
   // kernel. A frame starts at t*160, with zero extension only on the right.
@@ -54,14 +55,54 @@ int fish_features(const float *pcm, int count, float *mel, int frames) {
   }
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, frames, BINS, FREQ, 1,
               spec, 2 * FREQ, bank, FREQ, 0, mel, BINS);
-  for (int i = 0; i < frames * BINS; i++)
-    mel[i] = (fmaxf(-6.55840248f, log10f(fmaxf(mel[i], 1.e-10f))) + 4) * .25f;
   rc = 0;
 done:
   free(basis);
   free(frame);
   free(spec);
   free(bank);
+  return rc;
+}
+
+int fish_features(const float *pcm, int count, float *mel, int frames) {
+  if (count > 16000 * FISH_MAX_SECONDS || frames > 100 * FISH_MAX_SECONDS ||
+      mel_power(pcm, count, mel, frames))
+    return -1;
+  for (int i = 0; i < frames * BINS; i++)
+    mel[i] = (fmaxf(-6.55840248f, log10f(fmaxf(mel[i], 1.e-10f))) + 4) * .25f;
+  return 0;
+}
+
+// Qwen3-ASR uses a centered Whisper frontend. Include the last frame in
+// the dynamic floor calculation, then drop it and return [128, time].
+int qwen_asr_features(const float *pcm, int count, float *out) {
+  if (!pcm || !out || count <= FFT / 2 || count > 16000 * FISH_MAX_SECONDS)
+    return -1;
+  int frames = count / HOP;
+  float *padded = malloc((count + FFT) * sizeof(float));
+  float *mel = malloc((frames + 1) * BINS * sizeof(float));
+  int rc = -1;
+  if (!padded || !mel)
+    goto done;
+  memcpy(padded + FFT / 2, pcm, count * sizeof(float));
+  for (int j = 0; j < FFT / 2; j++) {
+    padded[FFT / 2 - 1 - j] = pcm[j + 1];
+    padded[count + FFT / 2 + j] = pcm[count - 2 - j];
+  }
+  if (mel_power(padded, count + FFT, mel, frames + 1))
+    goto done;
+  float peak = -10;
+  for (int i = 0; i < (frames + 1) * BINS; i++) {
+    mel[i] = log10f(fmaxf(mel[i], 1.e-10f));
+    peak = fmaxf(peak, mel[i]);
+  }
+  for (int i = 0; i < BINS; i++)
+    for (int t = 0; t < frames; t++)
+      out[i * frames + t] = .25f * (4 + fmaxf(peak - 8, mel[t * BINS + i]));
+  rc = frames;
+done:
+  free(padded);
+  free(mel);
   return rc;
 }
 

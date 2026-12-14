@@ -23,7 +23,7 @@ static void check_s2_mask(void) {
   assert(s2_candidates(ties, 100, 0, ids) == -1);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   check_s2_mask();
   // One affine Q4 group, low nibble first. The two groups have different
   // scales and offsets so a mistaken stride cannot accidentally pass.
@@ -83,5 +83,10 @@ int main(void) {
     pcm[i] = sinf(2 * M_PI * 440 * i / 16000) * .25f;
   assert(!fish_features(pcm, 16000, mel, 100));
   // Binary float output consumed by the independent NumPy FFT comparison.
+  if (argc == 2 && !strcmp(argv[1], "--asr")) {
+    assert(qwen_asr_features(pcm, 200, mel) < 0);
+    assert(qwen_asr_features(pcm, 480001, mel) < 0);
+    assert(qwen_asr_features(pcm, 16000, mel) == 100);
+  }
   return fwrite(mel, sizeof mel, 1, stdout) != 1;
 }
