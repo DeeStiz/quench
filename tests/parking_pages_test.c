@@ -12,15 +12,62 @@ void *stage_data(uint32_t handle) {
   return handle ? (void *)pooled : (void *)heads;
 }
 
-static parked *save(qwen4_engine *e, uint32_t branch) {
+static parked *save_before(qwen4_engine *e, uint32_t branch, uint32_t end) {
   ids[N - 1] = branch;
   heads[1][N - 1] = (uint8_t)branch;
   point p = {.ids = ids, .len = N, .carry = carry};
   assert(!park(e, &p, NULL, 0, 0));
+  assert(!preserve_pages(e, end, NULL));
   for (uint32_t i = 0; i < PARK_SLOTS; ++i)
     if (e->parks[i].valid && e->parks[i].ids[N - 1] == branch)
       return &e->parks[i];
   abort();
+}
+
+static parked *save(qwen4_engine *e, uint32_t branch) {
+  return save_before(e, branch, N);
+}
+
+static void test_deferred_pages(qwen4_engine *e) {
+  // Reserve two complete pages, but a short request only needs to
+  // displace the first. The last, incomplete page is always saved.
+  parked *a = save_before(e, 6, PAGE_IDS);
+  uint32_t count;
+  uint64_t bytes = parked_total(e, NULL, NULL, &count);
+  assert(count == 1 && a->host_pages == 1);
+  assert(bytes == cache_bytes(e, N) + e->state_bytes);
+  uint64_t page = cache_bytes(e, PAGE_IDS);
+  memset(a->pages[1]->data, 0, page);
+  heads[0][0] = 31;
+  heads[1][N - 1] = 42;
+  pooled[0] = 19;
+  // A restore consuming this slot must ignore the unsaved page.
+  assert(!preserve_pages(e, N, a) && a->host_pages == 1);
+  assert(!cache_transfer(e, a, N, RESTORE, NULL));
+  assert(heads[0][0] == 3 && heads[0][PAGE_IDS] == 3);
+  assert(heads[1][N - 1] == 6 && pooled[0] == 7 && pooled[PAGE_IDS / 4] == 7);
+
+  // A second parked entry can share the first page but cannot refer to
+  // an unfilled allocation, even if its bytes happen to match.
+  memcpy(a->pages[1]->data, a->pages[0]->data, page);
+  parked *b = save_before(e, 7, 1);
+  assert(a->pages[0] == b->pages[0] && a->pages[1] != b->pages[1]);
+  assert(a->host_pages == 1 && b->host_pages == 1);
+  assert(parked_total(e, NULL, NULL, &count) == 2 * bytes - page && count == 2);
+
+  // Crossing the boundary by one position must preserve the whole page
+  // for both branches, without saving the overwritten first page again.
+  heads[0][0] = 33;
+  assert(!preserve_pages(e, PAGE_IDS + 1, NULL));
+  assert(a->host_pages == 2 && b->host_pages == 2);
+  heads[1][PAGE_IDS] = 44;
+  pooled[PAGE_IDS / 4] = 37;
+  drop_parked(a);
+  assert(!cache_transfer(e, b, N, RESTORE, NULL));
+  assert(heads[0][0] == 3 && heads[1][PAGE_IDS] == 5);
+  assert(heads[1][N - 1] == 7 && pooled[PAGE_IDS / 4] == 7);
+  drop_parked(b);
+  heads[1][N - 1] = 5;
 }
 
 static void test_mark_transfer(qwen4_engine *e) {
@@ -145,6 +192,7 @@ int main(void) {
   memset(pooled, 7, sizeof pooled);
   test_prompts(e);
   test_mark_transfer(e);
+  test_deferred_pages(e);
   parked *a = save(e, 1);
   // Identical tokens, divergent pooled index in the second page.
   pooled[PAGE_IDS / 4] = 9;

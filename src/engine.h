@@ -91,7 +91,8 @@ typedef struct {
   uint32_t reused, reuse_source, generated;
   // Conversations parked in host memory after the request, their bytes, and
   // the seconds spent parking and restoring for it. Qwen4 counts shared
-  // prefix pages once. This is payload size, not process footprint.
+  // prefix pages once and includes reserved space for pages still on
+  // the device. Process footprint can differ from this payload size.
   uint32_t parked;
   uint64_t parked_bytes;
   double park_s;
@@ -123,11 +124,10 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 // empty prefix as qd_engine_generate does. splits (tests) force prefill chunk
 // boundaries at those positions.
 //
-// With park_count, a request that would overwrite the state of another
-// conversation first copies that conversation's deepest state (rolling state,
-// and the attention and draft-head caches up to its length) to host memory;
-// a later request that continues a parked conversation copies it back
-// instead of prefilling it again (QD_REUSE_PARKED).
+// With park_count, a request that would overwrite another conversation
+// saves its deepest state. Resuming it restores that state (QD_REUSE_PARKED).
+// Qwen4 reserves host space for the full cache and copies complete pages
+// only when an incoming request could overwrite them.
 // Qwen4 can also restore a parked prompt exactly when the byte budget
 // admits its state and scores. The engine still generates the reply.
 //

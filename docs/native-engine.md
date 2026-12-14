@@ -339,11 +339,20 @@ For Qwen4, `src/engine.c` reads layer kinds and PLE configuration from `config.j
 ### Parked Qwen4 pages
 
 In [engine.c](../src/engine.c), `park` finds the parked peer with the longest
-matching ID prefix in 2,048-position units. `cache_transfer` compares bytes in
-parallel across all cache parts. Only the leading pages equal in every head,
-including the pooled index and any MTP head, can share storage. Equal tokens
-can yield different bytes when chunk boundaries change. At the first differing
-page Quench starts a private suffix. An incomplete page is always private.
+matching ID prefix among 2,048-position pages saved on the host.
+`cache_transfer` compares bytes in parallel across all cache parts. The
+leading pages can share storage only when every head, the pooled index and
+any MTP head agree. Equal tokens can yield different bytes when chunk
+boundaries change. At the first differing page Quench starts a private
+suffix. An incomplete page is always private.
+
+Parking reserves the full host allocation and charges it to the byte limit.
+Quench immediately saves the incomplete page. Before a request can overwrite
+complete pages, `preserve_pages` copies them up to the prompt and output
+limit. This includes requests with reuse disabled and fixed-ID generation.
+If a short chat leaves most of a long conversation untouched, a consuming
+restore reads only the saved prefix and private tail. The rest of the cache
+is still in place on the device.
 
 Page references are pinned before eviction. A full restore releases its slot
 after copying. A save-point restore leaves the original owner parked, so its
@@ -354,9 +363,9 @@ private. Restoring a partial page copies only the requested rows, rounding
 the pooled bank up to groups of four. The GPU still has one contiguous cache.
 
 Save points above the retained prefix move into the parked conversation
-after all allocations and device reads succeed. A complete restore moves
-their rolling buffers back. A branch that keeps using the save points on
-both sides makes private copies. Both paths charge the same parking budget.
+after the private state is saved. A complete restore moves their rolling
+buffers back. A branch that keeps using the save points on both sides makes
+private copies. Both paths charge the same parking budget.
 
 When switching conversations, Quench can move one prompt snapshot into
 the parked slot. It chooses the longest matching prompt of at least 1,024

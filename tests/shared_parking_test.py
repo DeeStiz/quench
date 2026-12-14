@@ -39,6 +39,11 @@ def exact_retries(cli, model, lib, draft, prompt, other):
         first = request(prompt, 17)
         equal(first, greedy)
         request(other, 8)
+        # The short switch left three pages of the parked prompt on the
+        # device. Both APIs can overwrite more of them without reusing IDs.
+        for fixed, repeats in ((False, 2), (True, 3)):
+            probe = engine.send(dict(ids=other * repeats, reuse=False, fixed=fixed, max_tokens=9))
+            assert len(probe["out"]) == 9 and probe["reused"] == 0, probe
         retry = request(prompt, 17)
         assert retry["source"] == 4 and retry["reused"] == len(prompt), retry
         equal(retry, greedy)

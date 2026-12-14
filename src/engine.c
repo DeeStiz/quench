@@ -80,6 +80,7 @@ typedef struct {
   uint8_t *data;
   uint8_t *tail;
   cache_page *pages[PARK_PAGES];
+  uint32_t host_pages; // complete pages copied or shared, starting at zero
   uint64_t bytes, tick; // logical size before sharing
   uint16_t carry[8192];
   int valid;
@@ -690,6 +691,8 @@ static int reset_request(qd_engine *e) {
   return 0;
 }
 
+static int preserve_pages(qd_engine *e, uint32_t end, const parked *consuming);
+
 static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
                           uint32_t tokens, uint32_t *out,
                           qd_engine_result *r) {
@@ -719,6 +722,8 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->chunks = n;
   uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
   e->failed = 1; // until the request completes
+  if (o->park_count && preserve_pages(e, count + tokens - 1, NULL))
+    return -1;
   forget(e); // streamed requests cannot reuse this one's state
   if (e->used) {
     double reset = now();
@@ -878,11 +883,15 @@ static uint64_t cache_bytes(const qd_engine *e, uint32_t len) {
 
 // Compare the actual bytes as well as the IDs. Different prefill chunk
 // boundaries can change a cache even when the token prefix is identical.
-enum cache_action { COMPARE, SAVE, RESTORE };
+enum cache_action { COMPARE, SAVE_TAIL, SAVE_PAGES, RESTORE };
 static int cache_transfer(qd_engine *e, parked *q, uint32_t len,
                           enum cache_action action, uint32_t *matched) {
   uint32_t full = q->len / PAGE_IDS, tail = q->len % PAGE_IDS;
   uint32_t pages = (len + PAGE_IDS - 1) / PAGE_IDS;
+  uint32_t first = action == SAVE_TAIL ? full :
+                   action == SAVE_PAGES ? q->host_pages : 0;
+  if (action == SAVE_TAIL && !tail)
+    return 0;
   uint64_t offsets[2][CACHE_PARTS], sizes[2] = {0};
   uint8_t *buffers[CACHE_PARTS];
   uint32_t equal[CACHE_PARTS];
@@ -904,9 +913,10 @@ static int cache_transfer(qd_engine *e, parked *q, uint32_t len,
   dispatch_apply(e->part_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
     const cache_part *c = &e->parts[i];
     uint64_t span = PAGE_IDS / c->per * c->unit;
-    for (uint32_t j = 0; j < pages; ++j) {
+    for (uint32_t j = first; j < pages; ++j) {
       int last = j == full;
-      if (!last && action == SAVE && q->pages[j]->refs > 1)
+      // A consuming restore already has this suffix in place.
+      if (!last && action == RESTORE && j >= q->host_pages)
         continue;
       uint8_t *host = last ? q->data + e->state_bytes : q->pages[j]->data;
       uint64_t step = last ? (tail + c->per - 1) / c->per * c->unit : span;
@@ -915,7 +925,7 @@ static int cache_transfer(qd_engine *e, parked *q, uint32_t len,
       for (uint32_t h = 0; h < c->heads; ++h) {
         uint8_t *a = host + off[last][i] + h * step;
         uint8_t *b = ptrs[i] + h * c->stride + j * span;
-        if (action == SAVE)
+        if (action == SAVE_TAIL || action == SAVE_PAGES)
           memcpy(a, b, bytes);
         else if (action == RESTORE)
           memcpy(b, a, bytes);
@@ -931,6 +941,27 @@ static int cache_transfer(qd_engine *e, parked *q, uint32_t len,
     for (uint32_t i = 0; i < e->part_count; ++i)
       if (equal[i] < *matched)
         *matched = equal[i];
+  }
+  return 0;
+}
+
+// A parked suffix still lives in the device buffer until a request can
+// overwrite it. Reserve and charge its full size up front. Copy only the
+// complete pages intersecting [0, end) that we have not saved yet.
+static int preserve_pages(qd_engine *e, uint32_t end, const parked *consuming) {
+  uint32_t needed = (end + PAGE_IDS - 1) / PAGE_IDS;
+  for (uint32_t i = 0; i < PARK_SLOTS; ++i) {
+    parked *q = &e->parks[i];
+    if (!q->valid || q == consuming)
+      continue;
+    uint32_t pages = q->len / PAGE_IDS;
+    if (pages > needed)
+      pages = needed;
+    if (pages <= q->host_pages)
+      continue;
+    if (cache_transfer(e, q, pages * PAGE_IDS, SAVE_PAGES, NULL))
+      return fail(e->error, sizeof e->error, "cannot save a parked page");
+    q->host_pages = pages;
   }
   return 0;
 }
@@ -1089,8 +1120,8 @@ static int park_prompt(qd_engine *e, parked *q, uint32_t retained,
   return 0;
 }
 
-// Copy the resident conversation to host memory before a request overwrites
-// it. Skipped (0) when it is short or does not fit; -1 on a device error.
+// Reserve host pages and save the resident conversation's private state.
+// Skip short or oversized sequences. Return -1 on a device error.
 // keep (the copy the request will restore) is never dropped.
 static int park(qd_engine *e, const point *p, const parked *keep,
                 int consuming, uint32_t retained) {
@@ -1121,7 +1152,8 @@ static int park(qd_engine *e, const point *p, const parked *keep,
       continue;
     }
     uint32_t n = 0;
-    while (n + PAGE_IDS <= p->len && n + PAGE_IDS <= other->len &&
+    // Only pages with a host copy are eligible for sharing.
+    while (n + PAGE_IDS <= p->len && n < other->host_pages * PAGE_IDS &&
            !memcmp(p->ids + n, other->ids + n, PAGE_IDS * sizeof *p->ids))
       n += PAGE_IDS;
     if (n > shared)
@@ -1189,7 +1221,10 @@ static int park(qd_engine *e, const point *p, const parked *keep,
     drop_parked(q);
     return -1;
   }
-  if (cache_transfer(e, q, p->len, SAVE, NULL) ||
+  // The new request will call preserve_pages before writing to the
+  // device. Only the last incomplete page needs a private copy now.
+  q->host_pages = matched;
+  if (cache_transfer(e, q, p->len, SAVE_TAIL, NULL) ||
       tail_copy(e, p->len, q->tail, 1)) {
     drop_parked(q);
     return -1;
@@ -1338,6 +1373,8 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
   snapshot *from = NULL;
   int unparked = 0;
   uint32_t shared = 0;
+  // The final ID is returned without being written to the cache.
+  uint32_t write_end = count + tokens - 1;
   double park_begin = now();
 select:
   start = 0, source = QD_REUSE_NONE, from = NULL;
@@ -1420,6 +1457,9 @@ select:
     if (here.len > start && !retry && park(e, &here, best, consuming, start))
       return fail(e->error, sizeof e->error, "cannot park the conversation");
     if (best) {
+      // Restoring a prefix can itself overwrite another parked suffix.
+      if (preserve_pages(e, write_end, consuming ? best : NULL))
+        return -1;
       int rc = exact ? unpark_prompt(e, best, consuming)
                      : consuming ? unpark(e, best) : unpark_to(e, best, best_len, 0);
       if (rc)
@@ -1430,8 +1470,12 @@ select:
     }
     e->failed = 0;
   }
-  r->park_s = now() - park_begin;
   e->failed = 1; // until the request completes
+  // Even a request with reuse disabled can overwrite parked state.
+  // Prefill and speculative verification stay within the request budget.
+  if (!unparked && o->park_count && preserve_pages(e, write_end, NULL))
+    return -1;
+  r->park_s = now() - park_begin;
   double reset = now();
   if (!q->reuse || !e->used) {
     forget(e);

@@ -5,6 +5,7 @@
 //    "sampling": {"temperature": T, "top_p": P, "top_k": K, "min_p": M,
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
+//   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
 //   {"close": true}
 // and prints one JSON result line per request.
 #include "../src/adapter.h"
@@ -110,7 +111,20 @@ int main(void) {
       if (sj)
         q.sampling = &sampling;
       qd_engine_result r;
-      int status = e ? qd_engine_stream(e, &q, &r) : -1;
+      int status = -1;
+      if (e && json_is_true(json_object_get(c, "fixed"))) {
+        uint32_t *out = q.max_tokens <= QD_ENGINE_MAX_CAPACITY
+                            ? calloc(q.max_tokens, sizeof *out) : NULL;
+        if (out)
+          status = qd_engine_generate(e, ids, count, q.max_tokens, out, &r);
+        if (!status) {
+          emit(&s, out, q.max_tokens);
+          r.generated = q.max_tokens;
+        }
+        free(out);
+      } else if (e) {
+        status = qd_engine_stream(e, &q, &r);
+      }
       json_t *result = status
           ? json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine")
           : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i,s:i}", "out", s.out,
