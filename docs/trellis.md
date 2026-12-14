@@ -41,20 +41,25 @@ The router groups the eight selections per token by expert. The gate/up and down
 
 ### Matched first-ID results
 
-On the 48 GiB M5 Max, both models produced the same 32 IDs as their respective controls on every launch. The timed comparison uses two eligible pairs per model, one pair in each order, on AC power. Values are medians for the 6,184-ID prompt with DFlash2, excluding model load. The table reports the maximum process high-water mark separately from the Metal allocation, which includes file-backed buffers.
+On the 48 GiB M5 Max, all three models produced the same 32 IDs as their respective controls on every launch. The timed comparison uses two eligible pairs per model, one pair in each order, on AC power. Values are medians for the 6,184-ID prompt with DFlash2, excluding model load. The table reports the maximum process high-water mark separately from the Metal allocation, which includes file-backed buffers.
 
-| Model | #185 | Tiled | Time saved | Metal GiB, both | Process GiB, before / after |
+| Model | #185 | #186 | Time saved | Metal GiB, both | Process GiB, before / after |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| abliterated oQ4 | 1.202 s | 1.224 s | −1.8% | 21.516 | 1.633 / 1.633 |
 | oQ3h | 11.534 s | 7.932 s | 31.2% | 17.966 | 2.066 / 2.067 |
 | oQ4h | 17.627 s | 8.206 s | 53.4% | 21.880 | 2.032 / 2.036 |
 
-Scratch stayed at 1.153 GiB for both models. The draft counts also stayed fixed within each model. The original oQ3h process ended the second pair at fair thermal state. Both rows are marked ineligible. The `retry` series repeats the same candidate-first order after a longer cooldown. Page-ins and setup times varied with file residency. The candidate won in both eligible launch orders. These observations measure prefill on this prompt. They do not establish a change in decode throughput or 65K latency.
+The primary still reached the first ID about 6.5 times faster than oQ3h and 6.7 times faster than oQ4h on this prompt. oQ3h saved 3.55 GiB of Metal allocation relative to the primary. The primary runs used the same inputs and settings in a separate window. The primary uses no trellis kernels. The faster build on that checkpoint changed with launch order, so the small median difference is inconclusive. A reverse-order pair had 64,908 host swapouts and was excluded. The cooled repeat is labeled `primary-retry`.
+
+Scratch stayed at 1.153 GiB for both trellis models and 0.863 GiB for the primary. The draft counts also stayed fixed within each model. The original oQ3h process ended the second pair at fair thermal state. Both rows are marked ineligible. The `retry` series repeats the same candidate-first order after a longer cooldown. Page-ins and setup times varied with file residency. The candidate won in both eligible launch orders on each trellis checkpoint. These observations measure prefill on this prompt. They do not establish a change in decode throughput or 65K latency.
 
 The `mtp` series checks depth-two MTP on a 512-ID prefix with batched verification, a 32,768-ID draft vocabulary and eight-ID copy matching. Each model matched its original 32 IDs. One pair per model is a correctness check only.
 
 The candidate generator and Metal library have SHA-256 digests `96a48aee7ef2920a4189e4790bb2499e8972d07cab6dfaf4e9be4d55781b328e` and `27292a0417c20548bdb90b48fcc4cc5551d37661416ce138ff3b0caaed9af20f`. See [the original digests](#measured-generation) below.
 
 The chat replay covered the primary and both trellis models. All 72 replies across 60 scored tasks and six lookup requests matched #185 on the returned choice and token usage, ignoring generated tool-call identifiers. This includes the six tool follow-ups. With low effort, the primary scored 7/10 and both trellis exports scored 9/10. With thinking disabled, the primary and oQ3h scored 1/10 and oQ4h scored 2/10. All three returned 7684 twice and reused all 6,184 prompt IDs on retry. The replay included fair thermal readings and serves only as a correctness check.
+
+After deployment, each trellis model answered the live lookup correctly and reused all 6,184 IDs. The first deep calibration chose eight DFlash2 rows on the primary. After cooling, a second calibration chose six. The live server returned to abliterated oQ4 with BF16 KV and 131,072 positions and passed the health and chat checks.
 
 ### Reproduce the comparison
 
@@ -68,6 +73,10 @@ quench-build benchmark --consumers-paused -- python3.15 tools/trellis_prefill.py
   build/retry.jsonl --after-first --pairs 1 --models oQ3h --cooldown 25 --tokens 32
 quench-build benchmark --consumers-paused -- python3.15 tools/trellis_prefill.py \
   build/mtp.jsonl --pairs 1 --lengths 512 --tokens 32 --cooldown 3 --mtp
+quench-build benchmark --consumers-paused -- python3.15 tools/trellis_prefill.py \
+  build/primary.jsonl --pairs 2 --models abliterated-oQ4 --cooldown 6 --tokens 32
+quench-build benchmark --consumers-paused -- python3.15 tools/trellis_prefill.py \
+  build/primary-retry.jsonl --pairs 1 --after-first --models abliterated-oQ4 --cooldown 18 --tokens 32
 ```
 
 [Trial data](../benchmarks/trellis-prefill-2026-12-14.csv) record process order, memory, thermal and swap counters, draft counts and SHA-256 of the complete little-endian ID arrays. Each before/after pair alternates launch order. Each launch uses a fresh process, greedy decoding, 2,048 maximum chunk, BF16 KV, six-row DFlash2, eight-ID copy matching and disabled autotuning. The first-ID timer starts after model setup and prewarming. A pair qualifies only if both runs have matching outputs, nominal thermal endpoints, normal pressure endpoints, no new host swapouts and peak footprint within 28 GiB. These generator runs use prompt length plus output budget minus one for capacity. The original chat observations below used a loaded 131,072-position server under different thermal conditions.
