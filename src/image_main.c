@@ -68,6 +68,17 @@ static double now(void) {
   return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+static bool router_configured(const char *home) {
+  char path[4096];
+  struct stat st;
+  if (!home)
+    return false;
+  if (snprintf(path, sizeof path, "%s/.config/build-router/quench", home) >=
+      (int)sizeof path)
+    fail("HOME path too long");
+  return !stat(path, &st);
+}
+
 int main(int argc, char **argv) {
   const char *prompt = NULL, *out = NULL, *image = NULL, *model = "flux2-klein";
   uint64_t seed = 42;
@@ -104,14 +115,18 @@ int main(int argc, char **argv) {
   if (out && (!lstat(out, &st) || errno != ENOENT))
     fail("supply a fresh output path");
   const char *home = getenv("HOME");
-  char path[4096];
+  char directory[4096];
   if (!strcmp(model, "flux2-klein")) {
-    if (!home || snprintf(path, sizeof path, "%s/models/FLUX.2-klein-4B",
-                          home) >= (int)sizeof path)
+    if (!home ||
+        snprintf(directory, sizeof directory, "%s/models/FLUX.2-klein-4B",
+                 home) >= (int)sizeof directory)
       fail("pass --model DIR");
-    model = path;
+    model = directory;
   }
   model_root = model;
+  const char *slot = getenv("QUENCH_SLOT");
+  if (router_configured(home) && !dry && (!slot || strcmp(slot, "exclusive")))
+    fail("use quench-build gpu in an exclusive window");
   uint32_t ids[TEXT];
   int length = tokenize(prompt, ids);
   float *rgb = NULL;
@@ -129,12 +144,6 @@ int main(int argc, char **argv) {
     free(rgb);
     return 0;
   }
-  const char *slot = getenv("QUENCH_SLOT");
-  if (home &&
-      snprintf(path, sizeof path, "%s/.config/build-router/quench", home) <
-          (int)sizeof path &&
-      !stat(path, &st) && (!slot || strcmp(slot, "exclusive")))
-    fail("use quench-build gpu in an exclusive window");
   double start = now();
   mlx_set_error_handler(mlx_error_message, NULL, NULL);
   stream = mlx_default_gpu_stream_new();

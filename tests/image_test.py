@@ -29,6 +29,17 @@ class ImageTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"old")
 
     @unittest.skipUnless(MODEL, "set KLEIN_MODEL to test the actual tokenizer")
+    def test_default_model_with_router(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            (root / ".config/build-router/quench").mkdir(parents=True)
+            (root / "models").mkdir()
+            (root / "models/FLUX.2-klein-4B").symlink_to(Path(MODEL).resolve())
+            output = subprocess.check_output([CLI, "--dry-run", "--prompt", "a blue teapot"],
+                                             env={**os.environ, "HOME": home}, text=True)
+            self.assertIn("prompt tokens 16:", output)
+
+    @unittest.skipUnless(MODEL, "set KLEIN_MODEL to test the actual tokenizer")
     def test_tokenizer(self):
         # tokenizers 0.23.3, published Qwen3 chat template with thinking off.
         for prompt, tokens in [("a blue teapot", [64, 6303, 1013, 89901]),
