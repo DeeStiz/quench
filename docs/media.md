@@ -4,10 +4,10 @@ Use `build/quench-media` to make a PNG or a short MP4 with generated audio on Ap
 
 ## Install
 
-The optional [backend build](../tools/build_media_backend.sh) needs the Apple developer tools, Git and CMake. It installs a pinned [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/tree/bb5af6a8ae0eb55b76586a1b0874e11dfdd701b3) header and dynamic library under `~/.local/share/quench/sd-bb5af6a8`. Quench calls its C API. The external library contains C++, ggml and embedded Metal kernels. The video writer needs FFmpeg with libx264 and AAC. Tests also use ffprobe. The downloader uses Python 3.15, NumPy and curl.
+The optional [backend build](../tools/build_media_backend.sh) needs the Apple developer tools, Git and CMake. It installs a pinned [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp/tree/bb5af6a8ae0eb55b76586a1b0874e11dfdd701b3) header and dynamic library under `~/.local/share/quench/sd-bb5af6a8`. Quench calls its C API. The external library contains C++, ggml and embedded Metal kernels. The video writer needs FFmpeg with libx264 and AAC. The media executable links MLX C and Jansson. Tests also use ffprobe. The downloader uses Python 3.15, NumPy and curl.
 
 ```sh
-brew install cmake ffmpeg
+brew install cmake ffmpeg jansson mlx-c
 tools/build_media_backend.sh
 make build/quench-media
 make media-test
@@ -55,7 +55,50 @@ quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
 
 Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and check timing against the requested second count, frame variation and nonzero finite audio. Inspect motion and sound separately for prompt adherence.
 
+## LTX video decoder
+
+The default LTX path uses [the provider graph](../src/ltx_generate.c) for text, optional first-frame encoding, eight joint sampling steps and audio. It hands the normalized video latent to [the MLX C decoder](../src/ltx_decode.c). The weights, frame count, step schedule, seed and output size stay the same. Use `--reference-decoder` with LTX to reproduce the previous provider pipeline for comparison.
+
+The new decoder uses the existing BF16 convolutional VAE file. It packs three neighboring frames into channels, rearranges the corresponding 3D filter taps, then runs MLX 2D convolutions. Batches share neighboring frames across their boundaries. Only the ends of the clip repeat an edge frame. Convolution operands are FP16. Residual additions, normalization and pixel conversion use FP32. Expect small rounding differences.
+
+The sampling context releases components after their last use and closes before MLX opens the VAE. The MLX cache limit is 256 MiB. The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
+
+### Reproduce a comparison
+
+Build with `make media-test`. In separate approved windows, run the same command twice with fresh filenames, adding `--reference-decoder` to the baseline. Use a fresh process each time. Include `/usr/bin/time -l` **inside** the GPU wrapper to measure the command through MP4 publication. Compare the files on CPU.
+
+```sh
+python3.15 tests/media_verify.py candidate.mp4 1
+python3.15 tests/ltx_compare.py reference.mp4 candidate.mp4
+```
+
+The second check uses NumPy and requires identical decoded audio, matching dimensions and frame counts, and RGB PSNR of at least 35 dB overall and 30 dB on the worst frame. These are regression thresholds for the paired exports. Compression differences contribute to the score.
+
+### Decoder checks on December 14, 2026
+
+48 GiB M5 Max, one fresh process per row, one second, 24 fps, seed 42, eight distilled steps. The same local model files and FFmpeg settings were used throughout. The small pair ran reference first. The larger pair reversed that order. Timings include load and MP4 writing, excluding service isolation and restoration. The reference decode interval is the provider's `vae_decode` operation. MLX timing includes opening the decoder weights, latent normalization, reconstruction and RGB packing. Peak RSS and peak physical footprint come from macOS `time -l` and cover the entire process.
+
+| Input and pipeline | Video decode | Total | Peak RSS | Peak footprint |
+| --- | ---: | ---: | ---: | ---: |
+| 384 × 256 text, reference | 27.53 s | 98.50 s | 28.34 GiB | 32.34 GiB |
+| 384 × 256 text, MLX | 1.28 s | 63.97 s | 17.87 GiB | 18.17 GiB |
+| 512 × 512 first frame, MLX | 1.53 s | 81.22 s | 17.76 GiB | 18.24 GiB |
+| 512 × 512 first frame, reference | 75.61 s | 141.17 s | 31.26 GiB | 32.66 GiB |
+
+The larger export measured 40.95 dB RGB PSNR overall and 38.84 dB on its worst frame, with identical decoded audio. System swap increased by about 3.0 GiB and 1.4 GiB on the small and large reference runs respectively. It did not grow across either buffered run. No thermal or performance warnings were recorded.
+
+The small reference matched the earlier corrected MP4 byte for byte. The new export had 40.73 dB RGB PSNR against that reference, with a worst frame of 39.73 dB and identical decoded audio. Memory mapping with the same 16 GiB weight budget produced the same MLX file in 53.15 s. Its physical footprint was similar (18.16 GiB) but peak RSS reached 31.30 GiB, so buffered reads stayed enabled. Both measures matter on this Mac because RSS includes resident file pages.
+
+The baseline reached 27.53 GiB RSS during text loading alone. The largest remaining cost for the small clip is now sampling and audio including weight loading (62.45 s). These are individual runs with uncontrolled filesystem cache state. They do not establish sustained throughput or memory bounds for longer videos.
+
+The two prompts were
+
+- “Close-up of a clear stream of water pouring from a cobalt blue teapot into a white cup. Ripples spread in the cup. Soft daylight, steady camera. We hear a distinct splash and continuous trickle of water.”
+- “A locked-off close-up shot of a blue ceramic teapot with an orange goldfish painted on it. The camera slowly pushes in. A thin plume of white steam rises from the spout and curls in the sunlight. We hear a gentle hiss of steam and the quiet bubbling sound of boiling water.” The initial image was the archived Quench `goldfish.png` with SHA-256 `01dd51602a0c14f04e42cc5032f3b5d674e3834c34fb9ae9ff5873f5deb23143`.
+
 ## Local checks on December 14, 2026
+
+The following initial runs used the original provider decoder before the MLX change.
 
 48 GiB M5 Max, seed 42, fresh process per request. Times cover process startup through file publication, including model loads and compilation. They exclude service drain and restart. These are individual functional checks.
 
@@ -68,4 +111,4 @@ Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and che
 
 **What changed after the first exports.** The LTX runs above supplied 25 frames and 50,400 samples per channel. Ending the mux at the shortest stream left 0.9813 s of quiet audio (−62.0 and −57.4 dBFS RMS, respectively) for one second of video. The final writer fits the PCM to the requested duration and adjusts the level before encoding. Repeating the 384 × 256 prompt on the final writer took 81.94 s (33.67 GiB maximum resident set). Both tracks started at zero and lasted 1.000 s. The decoded stereo track measured −26.1 dBFS RMS. The larger reference run predates the audio adjustment.
 
-**Limits.** Machine-wide swap rose from about 6.7 GiB before the video checks to about 12.2 GiB during the larger run. A process sample during the long pause after sampling showed the convolutional VAE decoding on Metal. Allow for substantial time after step 8. Longer runs and the upper size bounds have no real-weight coverage. Two image references passed request construction only. Track checks do not establish sound quality or alignment of individual events.
+**Limits.** Machine-wide swap rose from about 6.7 GiB before the video checks to about 12.2 GiB during the larger run. The previous pipeline spent substantial time in the convolutional VAE after step 8. See the [new decoder results](#decoder-checks-on-december-14-2026) above. Longer runs and the upper size bounds have no real-weight coverage. Two image references passed request construction only. Track checks do not establish sound quality or alignment of individual events.

@@ -15,8 +15,9 @@ int main(int argc, char **argv) {
                                     rgb, sizeof rgb);
   sd_tensor_t *a = sd_tensor_create(SD_TENSOR_F32, 2, (int64_t[]){1, 24000},
                                     samples, sizeof samples);
-  sd_tensor_t *im =
-      sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, 16, 16}, rgb, 768);
+  static uint8_t still[256 * 256 * 3];
+  sd_tensor_t *im = sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, 256, 256},
+                                     still, sizeof still);
   assert(v && a && im);
   sd_video_t clip = {v, 24, {24000, NULL}};
   assert(media_mp4(argv[1], 16, 16, 25, &clip));
@@ -35,8 +36,8 @@ int main(int argc, char **argv) {
   assert(!media_mp4(argv[1], 16, 16, 25, &clip));
   assert(media_mp4(argv[1], 16, 16, 25, &clip));
   assert(media_png(argv[2], 16, 16, v));
-  assert(!media_png(argv[2], 16, 16, im));
-  assert(media_png(argv[2], 16, 16, im));
+  assert(!media_png(argv[2], 256, 256, im));
+  assert(media_png(argv[2], 256, 256, im));
   sd_tensor_free(bad);
   sd_tensor_free(v);
   sd_tensor_free(im);

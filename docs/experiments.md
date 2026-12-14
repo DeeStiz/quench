@@ -6,6 +6,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 | Question | Result | Decision |
 | --- | --- | --- |
+| How should [LTX-2.5](media.md#ltx-video-decoder) decode video? | Packing temporal taps into MLX 2D filters cut the 384 × 256 decode from 27.53 to 1.28 s. Memory mapping saved another 10.82 s end to end but raised peak RSS to 31.30 GiB. | Use the MLX decoder with buffered reads and a 16 GiB provider budget. Keep the provider decoder available for comparison. |
 | Should a [trellis export](trellis.md) replace the local primary? | oQ3h saved 4.03 GiB of Metal allocation in short DFlash2 runs. Both exports decoded more slowly than the original on code and arithmetic. | Keep abliterated oQ4 as the default. Use oQ3h to trade speed for memory. |
 | Can trellis prefill reuse packed weights? | [Eight-row products](trellis.md#tiled-prefill) saved 31% on oQ3h and 53% on oQ4h at 6,184 input IDs. All 32 output IDs matched in both orders. | Use tiled dense projections above eight rows and group routed experts from 128 tokens. Keep the original short verification kernels. |
 | Did Qwen4 meet the cold tool target? | The [December 11 runs](dflash-performance.md#65536-token-tool-request) missed at 20–22 s. By December 13 [cooled runs](benchmarks.md) were below 12 s on both sides of some comparisons. [#179](engine-audit.md#final-build) reached 11.4574 s versus 12.7591 s on oMLX rc2 at matched BF16 KV. | Use the final four pairs for a matched claim. The older builds, thermal conditions and cache formats changed together. |

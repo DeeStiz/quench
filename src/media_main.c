@@ -1,5 +1,6 @@
 // Local FLUX.3 and LTX provider. Dry runs never open Metal.
 #include "image_io.h"
+#include "ltx.h"
 #include "media_output.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -46,8 +47,7 @@ static void join(char path[PATH_MAX], const char *base, const char *leaf) {
     die("invalid directory");
 }
 static void component(sd_opt_t *ctx, const char *key, const char *dir,
-                      const char *file, bool dry) {
-  char path[PATH_MAX];
+                      const char *file, bool dry, char path[PATH_MAX]) {
   join(path, dir, file);
   struct stat st;
   if (!dry && (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
@@ -87,7 +87,8 @@ static int usage(void) {
   fprintf(stderr,
           "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
           "  [--weights DIR] [--image FILE] [--width W --height H] [--seed N]\n"
-          "  [--seconds 1..4] (--output NEW.png|NEW.mp4 | --dry-run)\n");
+          "  [--seconds 1..4] [--reference-decoder] (--output NEW.png|NEW.mp4 "
+          "| --dry-run)\n");
   return 2;
 }
 
@@ -101,9 +102,13 @@ int main(int argc, char **argv) {
   size_t count = 0;
   int w = 0, h = 0;
   int64_t seed = 42, seconds = 0;
-  bool dry = false;
+  bool dry = false, reference_path = false;
   for (int i = 1; i < argc; i++) {
     const char *key = argv[i];
+    if (!strcmp(key, "--reference-decoder")) {
+      reference_path = true;
+      continue;
+    }
     if (!strcmp(key, "--dry-run")) {
       dry = true;
       continue;
@@ -137,7 +142,7 @@ int main(int argc, char **argv) {
   if (!model || !prompt || strlen(prompt) > 8192 || dry == (out != NULL))
     return usage();
   bool video = !strcmp(model, "ltx-2.5");
-  if (!video && (strcmp(model, "flux3-klein") || seconds))
+  if (!video && (strcmp(model, "flux3-klein") || seconds || reference_path))
     return usage();
   if (!w)
     w = video ? 384 : 512;
@@ -164,21 +169,39 @@ int main(int argc, char **argv) {
   sd_opt_t *req = video ? sd_vid_gen_opt_create() : sd_img_gen_opt_create();
   if (!opts || !req)
     die("cannot allocate options");
+  char paths[4][PATH_MAX];
   component(opts, "diffusion_model_path", dir,
             video ? "ltx-2.5-22b-distilled-transformer-Q4_K_M.gguf"
                   : "flux3-image-klein-Q8_0.gguf",
-            dry);
+            dry, paths[0]);
   component(opts, "llm_path", dir,
             video ? "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"
                   : "Qwen3VL-4B-Instruct-Q8_0.gguf",
-            dry);
-  component(opts, "vae_path", dir,
-            video ? "ltx-2.5-video-vae-conv-bf16.safetensors"
-                  : "flux2-vae.safetensors",
-            dry);
+            dry, paths[1]);
+  component(opts, "vae_path", dir, video ? LTX_VAE : "flux2-vae.safetensors",
+            dry, paths[2]);
   if (video)
     component(opts, "audio_vae_path", dir, "ltx-2.5-audio-vae-bf16.safetensors",
-              dry);
+              dry, paths[3]);
+  printf("%s %dx%d seed %" PRId64 " steps %d frames %d inputs %zu\n", model, w,
+         h, seed, video ? 8 : 16, frames, count);
+  fflush(stdout);
+  if (!dry) {
+    require_slot(home);
+    sd_set_log_callback(log_message, NULL, false);
+  }
+  if (video && !reference_path) {
+    const char *files[] = {paths[0], paths[1], paths[2], paths[3]};
+    sd_tensor_t *first = count ? reference(images[0], w, h) : NULL;
+    sd_opt_free(req);
+    sd_opt_free(opts);
+    int rc = ltx_generate(dir, files, prompt, w, h, frames, seed, first, out);
+    if (first)
+      sd_tensor_free(first);
+    if (rc)
+      die("LTX generation failed");
+    return 0;
+  }
   check(sd_opt_set_int(opts, "n_threads", 8));
   check(sd_opt_set_bool(opts, "enable_mmap", true));
   check(sd_opt_set_string(opts, "params_backend", video ? "disk" : "cpu"));
@@ -214,12 +237,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < count; i++)
       sd_tensor_free(owned[i]);
   }
-  printf("%s %dx%d seed %" PRId64 " steps %d frames %d inputs %zu\n", model, w,
-         h, seed, video ? 8 : 16, frames, count);
-  fflush(stdout);
   if (!dry) {
-    require_slot(home);
-    sd_set_log_callback(log_message, NULL, false);
     sd_ctx_t *ctx = NULL;
     check(sd_ctx_create(opts, &ctx));
     sd_result_t *result = NULL;
