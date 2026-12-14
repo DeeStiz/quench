@@ -358,6 +358,10 @@ typedef struct qd_weights qd_weights;
 // component is QD_BACKBONE (0) or QD_MTP (1) from src/checkpoint.h.
 qd_weights *qd_weights_bind(const char *directory, uint32_t component,
                             char *error, size_t error_size);
+// For kernels requiring aligned typed loads, copy even misaligned packed
+// families directly from the shard instead of keeping a second mapped view.
+qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
+                                  char *error, size_t error_size);
 // Aligned copies of the byte-aligned tensors whose names contain pattern.
 int qd_weights_align(qd_weights *w, const char *pattern, char *error,
                      size_t error_size);

@@ -21,7 +21,7 @@ typedef struct {
 int qd_matches_draft_layout(const qd_draft_layout *layouts, const char *name,
                             const struct json_t *tensor);
 
-enum { QD_BACKBONE, QD_MTP, QD_PLE, QD_VISION, QD_COMPONENTS };
+enum { QD_BACKBONE, QD_MTP, QD_PLE, QD_VISION, QD_AUDIO, QD_COMPONENTS };
 
 // Typed layouts consumed directly by the native readers. Other supported
 // formats still pass through the generic checkpoint index.

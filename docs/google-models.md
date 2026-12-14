@@ -1,41 +1,56 @@
-# Planning Gemini support
+# Gemma 4 12B Unified
 
-December 14, 2026. This is a proposed next pass. Quench currently opens [four local architectures](runtime.md#running-a-model). There is no Gemini provider, Google checkpoint adapter or Gemini-compatible inbound API. No Google model has been qualified here.
+Quench runs the text tower of the instruction-tuned [Gemma 4 Unified release](https://gemma.ai/models/releases/) on Apple Silicon. Inference is local. Use the [MLX community 4-bit export](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit/tree/73bcf09092aa277861d5a191b989b666f7f32e8f) at revision `73bcf09092aa277861d5a191b989b666f7f32e8f`. Keep the config, index, both weight shards, tokenizer and chat template together. The tested directory is `~/models/gemma-4-12B-it-4bit`.
 
-## Decide which interface needs to work
+## Selecting the model
 
-| Desired result | First test | Boundary |
-| --- | --- | --- |
-| An existing Quench client selects a hosted Gemini model | Replay one text completion through a mock of Google's [OpenAI-compatible endpoint](https://ai.google.dev/gemini-api/docs/openai). | An outbound provider sends data off the Mac and needs credentials. Keep it opt-in and separate from the local engine. |
-| A client written for Google's API calls Quench locally | Capture a minimal [generateContent](https://ai.google.dev/api/generate-content) request and map it to a known local chat fixture. | This adds a request and response format. The selected model is still the local checkpoint. |
-| A Google checkpoint runs on this Mac using Metal | Identify a downloadable, licensed artifact and a trusted reference that runs the exact revision. [Gemma](https://ai.google.dev/gemma/docs) is a separate open model family with [downloadable weights](https://blog.google/innovation-and-ai/technology/developers-tools/introducing-gemma-4-12B/). | Name the actual family and export. Google's [ML Kit Gemini Nano path](https://developers.google.com/ml-kit/genai) uses Android AICore. It supplies no checkpoint contract for this engine. |
+Check `GET /v1/models` for the exact ID. On a shared server, switching unloads the active engine and loses its cached conversation state. An unknown ID can fall back to the active engine unless the server uses `--strict-model`. [Explicit loading](server.md#selecting-a-model) rejects unknown IDs.
 
-For a Gemini model ID, start with the hosted text case unless a specific local artifact is identified. For a local-only requirement, resolve the artifact first. Keep the current loopback service local throughout exploration. Neither the existing OpenAI-shaped HTTP surface nor a successful safetensors inspection establishes model support.
+```sh
+curl -fsS http://127.0.0.1:8090/v1/models/load -H 'Content-Type: application/json' \
+  -d '{"model":"gemma-4-12B-it-4bit"}'
+curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"gemma-4-12B-it-4bit","messages":[{"role":"user","content":"What is 2+2? Reply with only the number."}],"temperature":0,"max_tokens":16}'
+```
 
-**Avoid a false positive.** Today [chat model lookup](../src/server_main.c) falls back to the active model for an unknown name unless `--strict-model` is enabled. Typing a Gemini ID can therefore produce a local answer. Use strict lookup on an isolated test server and verify the [selected model](server.md#selecting-a-model) and actual request destination.
+Use `"stream":true` for server-sent events or `"enable_thinking":true` for a reasoning channel. The [sampling defaults](server.md#gemma-4-text-chat) follow the checkpoint. The default server capacity is 65,536 positions including the reply. The checkpoint advertises 262,144 positions, above Quench’s 131,200 native limit. The checks below cover shorter prompts.
 
-## Hosted Gemini proposal
+The supported inputs are text strings or lists of text parts, with an optional initial system or developer turn. The adapter has no tools, image, audio or video input, drafts, NVFP4 KV, prefix reuse or conversation parking. Other Gemma sizes and packing formats need separate validation.
 
-1. **Pin one conversation.** Record the exact model ID, endpoint, date, roles, output limit and expected finish semantics. Use synthetic messages. Compare an ordinary response with assembled streaming deltas. Keep provider token counts separate from Quench tokenizer counts.
-2. **Choose the route before touching local state.** In [server_main.c](../src/server_main.c), inspect model lookup, `switch_model`, `reopen`, catalog generation and the serialized request queue. An explicitly configured remote ID should bypass local tokenization, graph creation, parking and model eviction. Unknown IDs and local load failures must never trigger remote fallback. Surface the provider and data destination to the caller.
-3. **Test without credentials.** Use a loopback stub for fragmented SSE, empty or blocked content, finish reasons, usage, cancellation, unavailable credentials, timeouts, 429 and 5xx responses. Verify that local requests never reach the stub, that the active local model and its reusable prefix survive and that logs omit keys and private bodies. Do not forward a client's loopback authorization header.
-4. **Qualify features independently.** With authorized test access, compare the same public fixture directly and through Quench. Then test multi-turn tool IDs, argument types, tool results and provider-specific continuation metadata before advertising tools. Verify image transport and reasoning controls separately. Record network time and provider errors apart from [local GPU timing](benchmarks.md).
+## Adapter integration
 
-If the goal is only to point an OpenAI-compatible client at Gemini, Google's endpoint also provides a direct control for the experiment. No hosted request or credential is needed to write the fixture tests.
+- [Dispatch](../src/adapter.c) matches `gemma4_unified` with `gemma4_unified_text`. The [adapter](../src/gemma4.c) checks the 48-layer layout, RoPE settings, tied output table, packed U32 matrices and BF16 scales and biases in groups of 64 before opening Metal. The [loader](../src/checkpoint_bind.c) copies misaligned tensors for typed shader access. The [inspector](../src/inspect.c) counts the modality projections separately. Only the backbone is bound.
+- The [Metal kernels](../src/gemma4.metal) share [packed matrix operations](../src/qwen35_ops.metal) with Qwen3.5. Each block of six layers has five sliding layers with eight KV heads and one global layer with one KV head. The latter shares the key projection with values before normalization and rotates only a quarter of each head. Sliding KV holds up to 1,024 + chunk − 1 rows so the last incoming key cannot overwrite a key needed by the first query. Every request starts at position zero.
+- The [tokenizer](../src/tokenizer.c) normalizes spaces to `▁`, applies ranked Unicode BPE merges and decodes fallback bytes. [Chat](../src/chat.c) supplies BOS, turn boundaries and the empty thought channel for direct answers. It removes prior thought channels and separates new reasoning from content. Generation suppresses IDs 258882 and 258883. Chat stops on 1, 106 or 50. [Fixed-ID generation](fixed-token-generation.md) takes rendered IDs and continues to the requested count.
 
-## Native checkpoint proposal
+## Reproducing the checks
 
-| Step | Source to inspect | Evidence before advancing |
-| --- | --- | --- |
-| Identify the export | [Inspector](../README.md#build-and-run), [architecture dispatch](../src/adapter.c) | Pin repository, revision, license, artifact hashes, config, tokenizer, template, stop IDs, tensor names, shapes, dtypes, packing and quantization exceptions. Estimate weights, KV and scratch at a short context. Reject mismatched fixtures. |
-| Implement one plain path | [Adapter contract](../src/adapter.h), [engine API](../src/engine.h), [generator](../src/generate_main.c), [Qwen3.5 example](../src/qwen35.c) | Start with fixed IDs, greedy decode and one precision. Compare per-layer outputs, final logits and complete output IDs against the pinned reference. Include short and chunk-boundary prompts. Verify reset and reopen before reusing state. |
-| Add text chat | [Tokenizer](../src/tokenizer.c), [format IDs](../src/tokenizer.h), [renderer](../src/chat.c), [request parsing](../src/chat_request.c), [server](../src/server_main.c) | Match rendered bytes, special IDs, tokenization and stop behavior. Test ordinary and streamed text, cancellation, capacity, switching away and back, and rejection of unsupported modes. |
-| Expand only measured capabilities | [Capability bits](../src/adapter.h), [image connector](../src/vision_adapter.c), [adapter comparisons](benchmarks.md#adapter-comparisons) | Compare sampled retries, forks, parking, tools, images and drafts separately when implemented. Report setup, prefill, first ID, decode, footprint, Metal allocations, pressure and swap alongside correctness. |
+Use the repository Python 3.15 environment with tokenizers 0.23.3 and Jinja2 3.1.6. The GPU comparison also needs NumPy 2.5.5, MLX 0.32.5 and MLX-LM 0.32.3.dev8+g0d4d3d04f with Unified support. These are test dependencies only. The [shared Mac procedure](../AGENTS.md) requires approval, paused consumers and a drained service before the exclusive command. Verify health before resuming consumers.
 
-Three details matter before connecting a fifth architecture.
+```sh
+make all build/stages.metallib build/stream_cli
+make portable-test
+make gemma4-chat-test
+build/quench inspect "$HOME/models/gemma-4-12B-it-4bit"
+# Only inside the approved maintenance procedure
+quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit"
+```
 
-- `qd_detect_arch` inspects both root and nested text config. Its Qwen4 fallback recognizes `text_config.ple_layer_ids`. Test positive and lookalike configs. A comment in [shared attention](../src/kv_attention.metal) and the [DFlash parser](../src/dflash.c) field `use_gemma_norm` do not register a Gemma adapter.
-- The generator's automatic preset falls through to MTP at 32 output IDs for architectures outside the existing plain and Inkling cases. Test **31 and 32** requested IDs without overrides. The server's `reopen` separately chooses batched verification and copies from `QT_FORMAT_*`. Audit both paths, along with sampled defaults and reuse, before enabling chat.
-- [Native request bounds](native-engine.md#request-bounds) count the last position differently from HTTP. Add a one-position-left and a full-prompt case like [the HTTP matrix](../tests/context_http_test.py). For reuse, compare returned IDs and state after a fork alongside the cache-hit counter.
+The [CPU test](../tests/gemma4_chat_test.py) matched 136 tokenizer round trips and 21 rendered prompts against the checkpoint, including Unicode, byte fallback, whitespace, prior reasoning and thinking on/off. It also checks channel parsing and rejection of unsupported messages. The two shards total 6,741,039,511 bytes, including headers. Their SHA-256 values in shard order are `0d58feed0c98a69c07317b4481aeae5ab2785f12a496ea96ab24c4842808de78` and `5b00a1bcb596ce6e827b4cdea6ecf2a0f35bb01306eb87c1ea4b3bcde36c7755`.
 
-Follow [the working guide](../AGENTS.md) for build routing and isolation. Use `make portable-test` for existing model-free coverage. Add small host fixtures alongside [Inkling CPU tests](../tests/inkling2_cpu_test.py) or [Qwen3.5 chat tests](../tests/qwen35_chat_test.py) as appropriate. Run Metal and model comparisons only in an approved exclusive window. Keep reference code in tests and tooling. A new adapter needs its own numerical tolerances and checkpoints, independent of [Qwen4's acceptance evidence](engine-audit.md#integrated-verification).
+## What worked and what failed
+
+December 14, 2026 on the 48 GiB M5 Max. The first Metal graph loaded all weights, then returned an invalid token. Replaying individual operations isolated ten non-finite values in the first layer’s gated GELU output. Both inputs were finite. Bounding the tanh argument at ±10 and using precise tanh fixed the failure. The output softcap uses the same guard.
+
+The [isolated GPU test](../tests/gemma4_test.py) ran Quench and MLX-LM sequentially on the same export. All 13 greedy IDs across four prompts matched through the end-of-turn token. The first prediction's 262,144 logits differed slightly. The table compares each complete row to MLX-LM.
+
+| Prompt | Input IDs | Reply | Cosine similarity | Max absolute difference |
+| --- | ---: | --- | ---: | ---: |
+| Arithmetic | 26 | 4 | 0.999917 | 0.5625 |
+| Capital of France | 25 | Paris | 0.999988 | 0.625 |
+| Copy six words | 24 | red green blue orange pink yellow | 0.999973 | 0.75 |
+| Arithmetic after repeated filler | 1,187 | 4 | 0.999686 | 0.703125 |
+
+At a 128-row chunk size the local ring wraps at 1,151 rows. Additional splits at 1,023, 1,025 and 1,129 gave the same answer. The fixed CLI matched the engine for all 32 IDs with drafting off. Cancellation, retry, same-seed sampling, top-k one, invalid IDs, capacity overflow, mismatched window size and NVFP4 rejection passed. A separate 2,048-position server returned the same direct and streamed answer, emitted reasoning when requested and rejected tools and image input.
+
+These are correctness fixtures. Larger contexts, open-ended answer quality, sustained speed and memory pressure during long conversations remain unmeasured. The Qwen4 tool timings elsewhere in this repository apply only to Qwen4.

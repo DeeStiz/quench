@@ -12,14 +12,15 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 | Inkling-2-Loop | Greedy | Sampled or greedy | Copies, optional DSpark sidecar, prefix reuse and parking |
 | Nemotron-H MLX 4-bit | Greedy | Sampled or greedy | Live prefixes, prompt snapshots and bounded parking, no drafts |
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | Text and [inline images](server.md#image-input), no loop or tools | BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |
+| [Gemma 4 12B Unified](google-models.md) | Greedy | Text, optional thinking, seeded sampling | MLX affine Q4 group 64. BF16 KV with local rings and global attention. No reuse, parking or drafts. |
 
-The first three adapters have BF16 and NVFP4 KV paths. The Qwen3.5 adapter rejects NVFP4 and draft options. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
+The first three adapters have BF16 and NVFP4 KV paths. Qwen3.5 and Gemma 4 reject NVFP4 and draft options. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 
 For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.
 
 ## Adding a model
 
-For a new export of a supported architecture, check the tokenizer, tensor axes and optional heads before registering it. [Swift Qwen4](swift-qwen4.md) reused an existing adapter. A new architecture requires [dispatch and capability declarations](../src/adapter.h), generator defaults, a tokenizer format and separate server policy. See the [Google model handoff](google-models.md) for code locations, negative tests and the distinction between serving a local checkpoint and forwarding to a provider.
+For a new export of a supported architecture, check the tokenizer, tensor axes and optional heads before registering it. [Swift Qwen4](swift-qwen4.md) reused an existing adapter. A new architecture requires [dispatch and capability declarations](../src/adapter.h), generator defaults, a tokenizer format and separate server policy. See the [Gemma 4 integration](google-models.md#adapter-integration) for a worked example.
 
 The [service catalog](server.md#local-service) is a set of registrations. Two entries can use the same adapter. A missing registration says nothing about support in the build. The proposed importer, storage and scheduling strategies below go beyond the [implemented engine](native-engine.md).
 

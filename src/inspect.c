@@ -13,7 +13,7 @@
 
 #include "checkpoint.h"
 
-static const char *const labels[] = {"backbone", "mtp", "ple", "vision"};
+static const char *const labels[] = {"backbone", "mtp", "ple", "vision", "audio"};
 
 int main(int argc, char **argv)
 {
@@ -59,7 +59,8 @@ int main(int argc, char **argv)
         printf("{\"shards\":%" PRIu32 ",\"tensors\":%" PRIu32 ",\"shard_file_bytes\":%" PRIu64
                ",\"payload_bytes\":{", qd_checkpoint_shards(c), count, qd_checkpoint_disk_bytes(c));
         for (uint32_t i = 0; i < QD_COMPONENTS; ++i)
-            printf("%s\"%s\":%" PRIu64, i ? "," : "", labels[i], qd_checkpoint_payload(c, i));
+            if (i != QD_AUDIO || qd_checkpoint_payload(c, i))
+                printf("%s\"%s\":%" PRIu64, i ? "," : "", labels[i], qd_checkpoint_payload(c, i));
         puts("}}");
     }
     qd_checkpoint_close(c);

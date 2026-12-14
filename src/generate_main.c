@@ -190,7 +190,10 @@ int main(int argc, char **argv) {
   char arch_err[256] = {0};
   qd_arch arch = qd_detect_arch(model, arch_err, sizeof arch_err);
   int is_inkling = arch == QD_ARCH_INKLING2;
-  if (arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35) {
+  if (arch == QD_ARCH_GEMMA4 && getenv("QUENCH_LOOP_DEPTH"))
+    return usage("Gemma 4 does not support loop depth");
+  if (arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35 ||
+      arch == QD_ARCH_GEMMA4) {
     // Plain greedy decoding only (no MTP tensors in the pinned packs, no drafts
     // yet); the adapters reject draft options with a clear error.
   } else if (is_inkling) {

@@ -1,6 +1,6 @@
 // Chat protocols in C (src/chat.c): Qwen4 (encoding_qwen4.py +
 // qwen4_detector.py), Inkling2 (chat_template.jinja + response_template),
-// and Nemotron-H (chat_template.jinja), dispatched by qt_format(t).
+// Nemotron-H, Qwen3.5 and Gemma 4 Unified, dispatched by qt_format(t).
 #ifndef QUENCH_CHAT_H
 #define QUENCH_CHAT_H
 
@@ -44,9 +44,9 @@ int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
 int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
                   const char *effort, int *out, char *error, size_t error_size);
 
-// End-of-generation token IDs for t (writes up to 2 IDs, returns count).
-uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[2]);
-// Token ID that closes an active reasoning block (</think> or <|end_message|>).
+// End-of-generation token IDs for t (writes up to 3 IDs, returns count).
+uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]);
+// Token ID that closes an active reasoning block (</think>, <|end_message|> or <channel|>).
 uint32_t qc_reasoning_close_id(const qt_tokenizer *t);
 
 typedef struct {

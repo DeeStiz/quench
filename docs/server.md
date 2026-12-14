@@ -30,7 +30,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
-| `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
+| `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 and Gemma 4 use BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 
@@ -46,16 +46,15 @@ prefix but will need recomputation after eviction. Other models keep their
 usual context and parking budgets.
 
 Names match exactly, regardless of option order. An unknown name or two
-overrides of the same option for one model are errors. Qwen3.5 always uses
-BF16 and rejects an explicit named NVFP4 override. For Qwen4, named choices
+overrides of the same option for one model are errors. Qwen3.5 and Gemma 4 always use
+BF16 and reject an explicit named NVFP4 override. For Qwen4, named choices
 take precedence over global flags, then `QUENCH_KV_CACHE=nvfp4`, then BF16.
 Check `context_length` and `quench.kv_cache` in `/v1/models`. With tuning
 enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
 
 ### Local service
 
-The [December 14 deployment](engine-audit.md#launchagent-verification) uses one active
-engine. Each model retains its own capacity and KV precision.
+The local configuration adds Gemma 4 to the [December 14 Qwen4 setup](engine-audit.md#launchagent-verification). It uses one active engine. Each model retains its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
@@ -63,6 +62,7 @@ engine. Each model retains its own capacity and KV precision.
 | Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
 | Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
+| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Plain |
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
@@ -95,6 +95,16 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 
 Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server accepts one request per connection. The header limit is 64 KiB and the body limit is 256 MiB including chunk framing. It reads through the final blank line, ignores chunk extensions and trailers, and honors `Expect: 100-continue` after checking the headers. Conflicting lengths or unsupported transfer encodings return HTTP 400. Test the reader without a model using `make http-body-test`.
+
+### Gemma 4 text chat
+
+Register the [12B Unified instruction checkpoint](google-models.md) with
+`--alt-model gemma-4-12B-it-4bit` or serve it as the primary with BF16 KV.
+Use the exact catalog ID. Each request rebuilds the prompt. The server exposes
+chat and sampling. Tool definitions, tool history and image inputs are unsupported.
+Thinking defaults off. Set `enable_thinking` to true for a separate reasoning
+channel. Use temperature zero for greedy output. Sampling defaults to temperature
+1, top-k 64, top-p 0.95 and zero presence penalty.
 
 ### Qwen3.5 text chat
 

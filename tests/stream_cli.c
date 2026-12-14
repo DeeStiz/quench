@@ -6,6 +6,7 @@
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
+//   Add "logits": true to return the last BF16 row as hex words.
 //   {"close": true}
 // and prints one JSON result line per request.
 #include "../src/adapter.h"
@@ -54,7 +55,7 @@ int main(void) {
                                : QD_ARCH_UNKNOWN;
       int is_ink = arch == QD_ARCH_INKLING2;
       int plain = arch == QD_ARCH_NEMOTRON_H ||
-                  arch == QD_ARCH_QWEN35; // no drafts yet
+                  arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4; // no drafts yet
       json_t *ld = json_object_get(open, "loop_depth");
       if (json_is_integer(ld)) {
         char depth[16];
@@ -139,6 +140,19 @@ int main(void) {
                       "fork", (int)r.fork);
       if (status)
         json_decref(s.out);
+      if (!status && json_is_true(json_object_get(c, "logits"))) {
+        uint32_t nlogits = 0;
+        const uint16_t *row = qd_engine_logits(e, &nlogits);
+        if (row) {
+          char *hex = malloc((size_t)nlogits * 4 + 1);
+          if (!hex)
+            return 1;
+          for (uint32_t i = 0; i < nlogits; i++)
+            snprintf(hex + i * 4, 5, "%04x", (unsigned)row[i]);
+          json_object_set_new(result, "logits", json_stringn(hex, (size_t)nlogits * 4));
+          free(hex);
+        }
+      }
       char *text = json_dumps(result, JSON_COMPACT);
       puts(text);
       fflush(stdout);

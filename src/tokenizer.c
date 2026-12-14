@@ -1,4 +1,4 @@
-// BPE tokenizer (tiktoken + HuggingFace ByteLevel BPE). See tokenizer.h.
+// BPE tokenizer (tiktoken, Hugging Face ByteLevel and Unicode). See tokenizer.h.
 #include "tokenizer.h"
 #include "unicode_case.h"
 #include "unicode_tables.h"
@@ -34,6 +34,8 @@ struct qt_tokenizer {
   hf_merge *merges;
   uint32_t merge_mask;
   uint32_t byte_id[256];
+  uint8_t *decoded;
+  size_t *decoded_offsets;
   uint32_t *special_ids;
   uint32_t special_count;
   enum { HF_NFC_NONE, HF_NFC_LETTERS, HF_NFC_MARKS } hf_nfc;
@@ -163,6 +165,22 @@ static int hf_nfc_mode(json_t *root) {
   return !strcmp(regex, letters) ? HF_NFC_LETTERS : !strcmp(regex, marks) ? HF_NFC_MARKS : -1;
 }
 
+static int gemma_layout(json_t *root) {
+  json_t *norm = json_object_get(root, "normalizer");
+  json_t *split = json_object_get(root, "pre_tokenizer");
+  json_t *model = json_object_get(root, "model");
+  const char *kind, *space, *replacement, *stage, *pattern, *behavior, *type;
+  return !json_unpack(norm, "{s:s,s:{s:s},s:s}", "type", &kind, "pattern",
+                      "String", &space, "content", &replacement) &&
+         !json_unpack(split, "{s:s,s:{s:s},s:s}", "type", &stage, "pattern",
+                      "String", &pattern, "behavior", &behavior) &&
+         !json_unpack(model, "{s:s}", "type", &type) && !strcmp(type, "BPE") &&
+         !strcmp(kind, "Replace") && !strcmp(space, " ") &&
+         !strcmp(replacement, "▁") && !strcmp(stage, "Split") &&
+         !strcmp(pattern, " ") && !strcmp(behavior, "MergedWithPrevious") &&
+         json_is_false(json_object_get(split, "invert"));
+}
+
 static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
                        size_t size) {
   // Build GPT-2 ByteLevel unicode-to-byte inverse table (codepoints 0..323).
@@ -219,7 +237,15 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
       pool_need += strlen(c);
   }
 
-  int nfc = hf_nfc_mode(root);
+  int gemma = t->format == QT_FORMAT_GEMMA4;
+  if (gemma && (!gemma_layout(root) || max_id != 262144 ||
+                json_object_size(vocab) != max_id ||
+                !json_is_true(json_object_get(model, "byte_fallback")) ||
+                json_array_size(merges) != 514906)) {
+    json_decref(root);
+    return fail(error, size, "%s: unsupported Gemma 4 BPE layout", path);
+  }
+  int nfc = gemma ? HF_NFC_NONE : hf_nfc_mode(root);
   if (nfc < 0 || n_added >= (1u << TABLE_BITS)) {
     json_decref(root);
     return fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens", path);
@@ -286,7 +312,7 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
       t->offsets[id + 1] = used;
       continue;
     }
-    if (is_raw[id]) {
+    if (is_raw[id] || gemma) {
       size_t n = strlen(s);
       memcpy(t->pool + used, s, n);
       used += n;
@@ -378,19 +404,38 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
     if (!ls || !rs)
       continue;
     size_t nl = 0, nr = 0;
-    for (const uint8_t *p = (const uint8_t *)ls; *p && nl < sizeof dec_l;) {
-      uint32_t cp;
-      if (*p < 0x80) cp = *p++;
-      else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
-      else cp = *p++;
-      dec_l[nl++] = (cp < 324 && u2b[cp] >= 0) ? (uint8_t)u2b[cp] : (uint8_t)cp;
-    }
-    for (const uint8_t *p = (const uint8_t *)rs; *p && nr < sizeof dec_r;) {
-      uint32_t cp;
-      if (*p < 0x80) cp = *p++;
-      else if ((*p & 0xE0) == 0xC0 && p[1]) { cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
-      else cp = *p++;
-      dec_r[nr++] = (cp < 324 && u2b[cp] >= 0) ? (uint8_t)u2b[cp] : (uint8_t)cp;
+    if (gemma) {
+      nl = strlen(ls);
+      nr = strlen(rs);
+      if (nl > sizeof dec_l || nr > sizeof dec_r)
+        continue;
+      memcpy(dec_l, ls, nl);
+      memcpy(dec_r, rs, nr);
+    } else {
+      for (const uint8_t *p = (const uint8_t *)ls; *p && nl < sizeof dec_l;) {
+        uint32_t cp;
+        if (*p < 0x80)
+          cp = *p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) {
+          cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+          p += 2;
+        } else
+          cp = *p++;
+        dec_l[nl++] =
+            (cp < 324 && u2b[cp] >= 0) ? (uint8_t)u2b[cp] : (uint8_t)cp;
+      }
+      for (const uint8_t *p = (const uint8_t *)rs; *p && nr < sizeof dec_r;) {
+        uint32_t cp;
+        if (*p < 0x80)
+          cp = *p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) {
+          cp = ((uint32_t)(p[0] & 0x1F) << 6) | (p[1] & 0x3F);
+          p += 2;
+        } else
+          cp = *p++;
+        dec_r[nr++] =
+            (cp < 324 && u2b[cp] >= 0) ? (uint8_t)u2b[cp] : (uint8_t)cp;
+      }
     }
     if (nl + nr > sizeof dec_both)
       continue;
@@ -409,6 +454,58 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
       idx = (idx + 1) & t->merge_mask;
     if (t->merges[idx].pair == UINT64_MAX)
       t->merges[idx] = (hf_merge){pair, (uint32_t)m, mid};
+  }
+  if (gemma) {
+    // Keep the original Unicode entries for BPE and a separate byte view for
+    // streaming. Fallback IDs and ordinary single-byte entries may decode
+    // alike.
+    for (unsigned i = 0; i < 256; ++i) {
+      char name[9];
+      snprintf(name, sizeof name, "<0x%02X>", i);
+      uint32_t id = rank(t, (const uint8_t *)name, 6);
+      if (id == NO_RANK) {
+        json_decref(root);
+        return fail(error, size, "missing Gemma 4 byte fallback %s", name);
+      }
+      t->byte_id[i] = id;
+    }
+    if (qt_special(t, "<bos>") != 2 || qt_special(t, "<eos>") != 1 ||
+        qt_special(t, "<|turn>") != 105 || qt_special(t, "<turn|>") != 106 ||
+        qt_special(t, "<|channel>") != 100 ||
+        qt_special(t, "<channel|>") != 101 ||
+        qt_special(t, "<|think|>") != 98 ||
+        qt_special(t, "<|tool_response>") != 50) {
+      json_decref(root);
+      return fail(error, size, "unexpected Gemma 4 control IDs");
+    }
+    t->decoded = malloc(used);
+    t->decoded_offsets = calloc(t->vocab + 1, sizeof *t->decoded_offsets);
+    if (!t->decoded || !t->decoded_offsets) {
+      json_decref(root);
+      return fail(error, size, "out of memory");
+    }
+    size_t pos = 0;
+    for (uint32_t i = 0; i < t->vocab; ++i) {
+      t->decoded_offsets[i] = pos;
+      size_t j = t->offsets[i], end = t->offsets[i + 1];
+      if (end - j == 6 && !memcmp(t->pool + j, "<0x", 3)) {
+        for (unsigned b = 0; b < 256; ++b)
+          if (t->byte_id[b] == i) {
+            t->decoded[pos++] = (uint8_t)b;
+            j = end;
+            break;
+          }
+      }
+      while (j < end) {
+        if (end - j >= 3 && !memcmp(t->pool + j, "▁", 3)) {
+          t->decoded[pos++] = ' ';
+          j += 3;
+        } else {
+          t->decoded[pos++] = t->pool[j++];
+        }
+      }
+    }
+    t->decoded_offsets[t->vocab] = pos;
   }
   json_decref(root);
   return 0;
@@ -432,6 +529,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       int q35 = (type && (!strcmp(type, "qwen3_5") || !strcmp(type, "qwen3_5_text"))) ||
                 (text_type && !strcmp(text_type, "qwen3_5_text"));
       t->format = type && !strcmp(type, "nemotron_h") ? QT_FORMAT_NEMOTRON_H
+                  : type && !strcmp(type, "gemma4_unified") ? QT_FORMAT_GEMMA4
                   : q35 ? QT_FORMAT_QWEN35 : QT_FORMAT_INKLING2;
       json_decref(cfg);
       return load_hf_bpe(t, path, error, size);
@@ -532,6 +630,8 @@ qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size) {
 void qt_free(qt_tokenizer *t) {
   if (!t)
     return;
+  free(t->decoded);
+  free(t->decoded_offsets);
   free(t->pool);
   free(t->offsets);
   free(t->table);
@@ -547,6 +647,10 @@ int qt_format(const qt_tokenizer *t) { return t->format; }
 const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len) {
   if (id >= t->vocab)
     return NULL;
+  if (t->decoded) {
+    *len = t->decoded_offsets[id + 1] - t->decoded_offsets[id];
+    return t->decoded + t->decoded_offsets[id];
+  }
   *len = (size_t)(t->offsets[id + 1] - t->offsets[id]);
   return t->pool + t->offsets[id];
 }
@@ -1012,8 +1116,104 @@ static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
   return 0;
 }
 
+// Gemma BPE starts with Unicode scalars, normalizes spaces to U+2581
+// and falls back to bytes only for missing scalars. No word boundaries.
+// Keep a min-heap of candidate pairs, breaking ties by the left position.
+typedef struct {
+  uint32_t id, prev, next;
+} gemma_symbol;
+typedef struct {
+  uint32_t pos;
+  const hf_merge *m;
+} gemma_pair;
+
+static int earlier(gemma_pair a, gemma_pair b) {
+  return a.m->rank == b.m->rank ? a.pos < b.pos : a.m->rank < b.m->rank;
+}
+
+static void offer_pair(const qt_tokenizer *t, gemma_symbol *s, uint32_t i,
+                       gemma_pair *heap, size_t *count) {
+  if (i == NO_RANK || s[i].next == NO_RANK)
+    return;
+  const hf_merge *m = lookup_merge(t, s[i].id, s[s[i].next].id);
+  if (!m)
+    return;
+  gemma_pair pair = {i, m};
+  size_t j = ++*count;
+  while (j > 1 && earlier(pair, heap[j / 2])) {
+    heap[j] = heap[j / 2];
+    j /= 2;
+  }
+  heap[j] = pair;
+}
+
+static int gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
+                     qt_ids *out) {
+  if (!len)
+    return 0;
+  if (len >= UINT32_MAX)
+    return -1;
+  gemma_symbol *s = malloc(len * sizeof *s);
+  // One initial pair per symbol and at most two new pairs per merge.
+  gemma_pair *heap = malloc((3 * len + 1) * sizeof *heap);
+  int status = -1;
+  if (!s || !heap)
+    goto done;
+  uint32_t n = 0;
+  for (size_t i = 0, w; i < len; i += w) {
+    uint32_t c = next(p, len, i, &w);
+    uint32_t id =
+        c == ' ' ? rank(t, (const uint8_t *)"▁", 3) : rank(t, p + i, w);
+    if (id != NO_RANK)
+      s[n++].id = id;
+    else
+      for (size_t k = 0; k < w; ++k)
+        s[n++].id = t->byte_id[p[i + k]];
+  }
+  size_t count = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    s[i].prev = i ? i - 1 : NO_RANK;
+    s[i].next = i + 1 < n ? i + 1 : NO_RANK;
+    offer_pair(t, s, i, heap, &count);
+  }
+  while (count) {
+    gemma_pair a = heap[1], last = heap[count--];
+    size_t j = 1;
+    while (2 * j <= count) {
+      size_t child = 2 * j;
+      if (child < count && earlier(heap[child + 1], heap[child]))
+        ++child;
+      if (!earlier(heap[child], last))
+        break;
+      heap[j] = heap[child];
+      j = child;
+    }
+    heap[j] = last;
+    uint32_t i = a.pos, r = s[i].next;
+    if (r == NO_RANK || a.m != lookup_merge(t, s[i].id, s[r].id))
+      continue;
+    s[i].id = a.m->merged;
+    s[i].next = s[r].next;
+    if (s[i].next != NO_RANK)
+      s[s[i].next].prev = i;
+    s[r].next = NO_RANK;
+    offer_pair(t, s, s[i].prev, heap, &count);
+    offer_pair(t, s, i, heap, &count);
+  }
+  for (uint32_t i = 0; i != NO_RANK; i = s[i].next)
+    if (qt_ids_push(out, s[i].id))
+      goto done;
+  status = 0;
+done:
+  free(heap);
+  free(s);
+  return status;
+}
+
 static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
                            qt_ids *out) {
+  if (t->format == QT_FORMAT_GEMMA4)
+    return gemma_bpe(t, s, len, out);
   if (!t->hf_nfc)
     return encode_pieces(t, s, len, out);
   size_t i = 0;
