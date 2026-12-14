@@ -106,6 +106,112 @@ def native():
     return rows, predictions
 
 
+def media_tools(request):
+    import base64
+    import hashlib
+
+    def data(filename, digest):
+        raw = Path("build", filename).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == digest
+        return base64.b64encode(raw).decode()
+
+    dog = data("dog.jpg", "f3f87bb8ab3c26c7ecfd3ac60421d7f32b0503d1d6c5baf8bac42ed93d86351a")
+    speech = data("jfk.wav", "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e")
+    movie = data("flower.mp4", "0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451")
+    cases = [
+        (dict(type="image_url", image_url=dict(url="data:image/jpeg;base64,"+dog)),
+         "What animal is in this photo? Use one word.", ("dog", "samoyed", "canine")),
+        (dict(type="input_audio", input_audio=dict(data=speech, format="wav")),
+         "Transcribe the following English speech verbatim. Output only the transcript on one line, with no commentary.",
+         ("ask not what your country can do for you",)),
+        (dict(type="video_url", video_url=dict(url="data:video/mp4;base64,"+movie)),
+         "What is the main subject of this video? Answer in one short sentence.", ("flower", "bloom", "bee")),
+    ]
+    failed = []
+    for part, text, keys in cases:
+        try:
+            parts = [part, dict(type="text", text=text)]
+            if part["type"] == "input_audio":
+                parts.reverse()
+            with request(messages=[dict(role="user", content=parts)],
+                         max_tokens=96) as response:
+                r = json.load(response)
+        except HTTPError as err:
+            print(part["type"],err.code,err.read()[:200],flush=True)
+            failed.append(part["type"])
+            continue
+        answer = r["choices"][0]["message"]["content"] or ""
+        print(part["type"], r["usage"]["prompt_tokens"], answer, flush=True)
+        words = " ".join(answer.lower().replace(",", " ").replace("\n"," ").split())
+        if not any(key in words for key in keys):
+            failed.append(part["type"])
+        assert r["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    tools = [dict(type="function", function=dict(name="get_weather",
+             description="Get the current weather in a city",
+             parameters=dict(type="object",properties=dict(city=dict(type="string")),required=["city"])))]
+    messages = [dict(role="user", content="Use get_weather to check the weather in Paris.")]
+    with request(messages=messages, tools=tools, max_tokens=64) as response:
+        r = json.load(response)
+    print("call",r,flush=True)
+    message = r["choices"][0]["message"]
+    assert r["choices"][0]["finish_reason"] == "tool_calls"
+    call, = message["tool_calls"]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city":"Paris"}
+    with request(messages=messages,tools=tools,max_tokens=64,stream=True) as response:
+        chunks = [json.loads(line[6:])["choices"][0] for line in response
+                  if line.startswith(b"data: {")]
+    assert chunks[-1]["finish_reason"] == "tool_calls"
+    parts = [tc for ch in chunks for tc in ch["delta"].get("tool_calls",[])]
+    assert parts[0]["function"] == call["function"],parts
+    messages.extend([message, dict(role="tool",tool_call_id=call["id"],content="Sunny, 23 degrees Celsius.")])
+    with request(messages=messages,tools=tools,max_tokens=56) as response:
+        r = json.load(response)
+    print("tool result",r,flush=True)
+    assert "23" in r["choices"][0]["message"]["content"]
+    assert r["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+    assert not failed, failed
+
+
+def speculation():
+    opts = dict(model=str(model),metallib="build/stages.metallib",capacity=1536,chunk=128)
+    req = dict(ids=cases[2],max_tokens=16,stops=stops,reuse=True)
+    sample = dict(req, sampling=dict(temperature=.5,top_p=.95,top_k=40,seed=43))
+    follow = dict(req,ids=cases[2][:-3]+cases[1])
+    rows = [req,req,follow,dict(req,stop_after=5),req,sample,dict(follow,reuse=False)]
+    outputs = []
+    for gram in (0,2):
+        commands = [dict(open=dict(opts,copy_gram=gram)),*rows,dict(close=True)]
+        proc = sp.run(["build/stream_cli"], input="".join(json.dumps(c)+"\n" for c in commands),
+                      text=True,stdout=sp.PIPE,timeout=60,check=True)
+        results = [json.loads(line) for line in proc.stdout.splitlines()][1:-1]
+        print("speculation",gram,[(r["reused"],r["proposed"],r["accepted"],r["out"]) for r in results],flush=True)
+        assert results[1]["reused"] == len(cases[2])
+        assert results[2]["reused"] == len(cases[2])-3
+        assert results[2]["out"] == results[6]["out"] and results[6]["reused"] == 0
+        assert results[3]["out"] == results[0]["out"][:5]
+        assert results[4]["out"] == results[0]["out"] == results[1]["out"]
+        if gram:
+            assert 0 < results[0]["accepted"] < results[0]["proposed"]
+        outputs.append([r["out"] for r in results])
+    assert outputs[0] == outputs[1]
+    # Exceed the sliding ring, then branch behind the oldest remaining KV.
+    long = dict(req,ids=cases[-1],max_tokens=4)
+    fork = dict(req,ids=cases[-1][:19]+cases[0])
+    rows = [dict(open=dict(opts,copy_gram=2)), long, long, fork, dict(fork,reuse=False)]
+    proc = sp.run(["build/stream_cli"],input="".join(json.dumps(c)+"\n" for c in rows),
+                  text=True,stdout=sp.PIPE,timeout=60,check=True)
+    _,cold,warm,rolled,plain = map(json.loads,proc.stdout.splitlines())
+    assert not cold["reused"] and warm["reused"] == len(cases[-1])
+    assert warm["out"] == cold["out"]
+    assert rolled["shared"] >= 19 and not rolled["reused"]
+    assert rolled["out"] == plain["out"]
+    cli = json.loads(sp.check_output(["build/quench-generate",str(model),"--copy-drafts","2",
+                     "--tokens","7","--ids",*map(str,cases[2])],timeout=40))
+    print("fixed copy",cli["mtp"],flush=True)
+    assert cli["generated_ids"] == outputs[0][0] and cli["mtp"]["copy_accepted"] > 0
+
+
 def http():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -126,7 +232,9 @@ def http():
             raise RuntimeError("server did not start")
         print(info, flush=True)
         assert info["id"] == model.name and info["quench"]["kv_cache"] == "bf16"
-        assert info["quench"]["capabilities"] == ["chat", "sampling"]
+        assert set(info["quench"]["capabilities"]) == {"chat","sampling","prefix_reuse","copies",
+                                                        "tools","image_input","video_input","audio_input"}
+        assert info["quench"]["draft_mode"] == "copy"
 
         def request(**extras):
             body = dict(model=model.name, messages=[dict(role="user", content=question)],
@@ -145,11 +253,15 @@ def http():
         with request(enable_thinking=True, max_tokens=24) as response:
             message = json.load(response)["choices"][0]["message"]
             assert message.get("reasoning_content") and "<|channel>" not in message["reasoning_content"], message
-        for params in [dict(tools=[{"type": "function", "function": {"name": "test"}}]),
+        if "--features" in sys.argv:
+            media_tools(request)
+        for params in [dict(tools=[{}]),
+                       dict(messages=[dict(role="user",content=[dict(type="video_url",video_url="https://example.org/v.mp4")])]),
+                       dict(messages=[dict(role="user",content=[dict(type="input_audio",input_audio=dict(data="QUJD",format="wav"))])]),
                        dict(messages=[dict(role="user", content=[dict(type="image_url")])])]:
             try:
                 with request(**params):
-                    raise AssertionError("unsupported feature accepted")
+                    raise AssertionError("invalid request accepted")
             except HTTPError as e:
                 assert e.code == 400, e.code
     finally:
@@ -161,7 +273,11 @@ def http():
             server.wait()
 
 
-if len(sys.argv) == 3:
+if "--features" in sys.argv:
+    http()
+    speculation()
+    print("Gemma media, tools, reuse and copy checks passed")
+elif len(sys.argv) == 3:
     reference(sys.argv[2])
 else:
     rows, generated = native()

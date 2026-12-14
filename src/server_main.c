@@ -591,6 +591,10 @@ static int reopen(server *s) {
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL};
+  if (format == QT_FORMAT_GEMMA4) {
+    o.batch_verify = 1;
+    o.copy_gram = 4;
+  }
   qd_plan = (tune_plan){0};
   if (format == QT_FORMAT_QWEN4) {
     if (s->cfg->chunk) o.chunk = s->cfg->chunk;
@@ -794,15 +798,22 @@ static void chat(server *s, connection *c, request *r) {
   uint32_t capacity = qd_engine_capacity(s->engine);
   qv_prompt vision = {0};
   const model_slot *active = &s->cfg->models[s->active];
-  if (qv_prepare(&active->vision, s->images, active->dir, messages, &ids, capacity,
-                 &vision, error, sizeof error)) {
+  int media_error =
+      format == QT_FORMAT_GEMMA4
+          ? qv_gemma_prepare(&active->vision, active->dir, s->tokenizer,
+                             messages, &ids, capacity, &vision, error,
+                             sizeof error)
+          : qv_prepare(&active->vision, s->images, active->dir, messages, &ids,
+                       capacity, &vision, error, sizeof error);
+  if (media_error) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&ids);
     json_decref(body);
     return;
   }
   if (vision.count)
-    say("images %u (cached features %u)", vision.count, vision.cache_hits);
+    say("%s %u (cached features %u)", format == QT_FORMAT_GEMMA4 ? "media blocks" : "images",
+        vision.count, vision.cache_hits);
   uint32_t count = (uint32_t)ids.count;
   uint32_t max_tokens = qc_completion_limit(body, capacity, count);
   if (!max_tokens) {
@@ -889,7 +900,7 @@ static void chat(server *s, connection *c, request *r) {
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
                          .context = &x, .reuse = !vision.count && s->cfg->reuse &&
-                                  format != QT_FORMAT_QWEN35 && format != QT_FORMAT_GEMMA4,
+                                  format != QT_FORMAT_QWEN35,
                          .early_mark = s->cfg->early_mark && format == QT_FORMAT_QWEN4,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
@@ -1017,12 +1028,21 @@ static json_t *model_json(const server *s, uint32_t i) {
   const config *cfg = s->cfg;
   const model_slot *m = &cfg->models[i];
   uint32_t flags = qd_capabilities(m->arch);
-  if (!m->vision.ops) flags &= ~QD_CAP_IMAGE;
-  static const struct { uint32_t flag; const char *key; } features[] = {
-      {QD_CAP_CHAT, "chat"}, {QD_CAP_SAMPLING, "sampling"}, {QD_CAP_REUSE, "prefix_reuse"},
-      {QD_CAP_PARK, "parking"}, {QD_CAP_NVFP4, "nvfp4"}, {QD_CAP_COPIES, "copies"},
-      {QD_CAP_MTP, "mtp"}, {QD_CAP_DFLASH, "dflash2"}, {QD_CAP_DSPARK, "dspark"},
-      {QD_CAP_IMAGE, "image_input"}};
+  if (!m->vision.ops) flags &= ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
+  static const struct { uint32_t flag; const char *key;
+  } features[] = {{QD_CAP_CHAT, "chat"},
+                  {QD_CAP_SAMPLING, "sampling"},
+                  {QD_CAP_REUSE, "prefix_reuse"},
+                  {QD_CAP_PARK, "parking"},
+                  {QD_CAP_NVFP4, "nvfp4"},
+                  {QD_CAP_COPIES, "copies"},
+                  {QD_CAP_MTP, "mtp"},
+                  {QD_CAP_DFLASH, "dflash2"},
+                  {QD_CAP_DSPARK, "dspark"},
+                  {QD_CAP_IMAGE, "image_input"},
+                  {QD_CAP_AUDIO, "audio_input"},
+                  {QD_CAP_VIDEO, "video_input"},
+                  {QD_CAP_TOOLS, "tools"}};
   json_t *caps = json_array();
   for (size_t j = 0; j < sizeof features / sizeof *features; ++j)
     if (flags & features[j].flag)
@@ -1496,8 +1516,7 @@ int main(int argc, char **argv) {
   }
   say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
       cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].cache.capacity,
-      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 &&
-              cfg.models[0].arch != QD_ARCH_GEMMA4 ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
   worker_args work = {&s, listener};

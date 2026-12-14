@@ -6,8 +6,8 @@ using namespace metal;
 #define INDEX uint i [[thread_position_in_grid]]
 
 // The tied table is scaled only on entry. sqrt(3840) rounds to 62 in BF16.
-kernel void gemma_embed_scale(device bfloat *x, PARAMS, INDEX) {
-  if (i < p[0]) x[i] = bfloat(float(x[i]) * 62.f);
+kernel void gemma_embed_scale(device bfloat *x, device const uint *ids, PARAMS, INDEX) {
+  if (i < p[0] && ids[i/3840]!=0xffffffffu) x[i] = bfloat(float(x[i]) * 62.f);
 }
 
 kernel void gemma_residual(device bfloat *x, device const bfloat *update,
@@ -82,12 +82,14 @@ kernel void gemma_append(device const bfloat *k, device const bfloat *v,
 // Eight disjoint key streams per query head. Combine their online softmax
 // numerators using the same max correction as the denominators. Scale is 1.
 kernel void gemma_attention(device const bfloat *query, device const bfloat *kc,
-                            device const bfloat *vc, device bfloat *out,
+                            device const bfloat *vc, device bfloat *out, device const uint *ends,
                             PARAMS, uint2 g [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   uint d = p[0], heads = p[1], end = p[2] + g.y + 1;
   uint start = d == 256 && end > 1024 ? end-1024 : 0;
+  // Only local layers can see the rest of their image/frame.
+  if(d==256)end=max(end,ends[g.y]);
   uint kv = g.x / (16 / heads), base = (g.y*16 + g.x)*d;
   float q[16], acc[16] = {};
   for (uint j = 0; j < d/32; ++j)
@@ -126,4 +128,31 @@ kernel void gemma_attention(device const bfloat *query, device const bfloat *kc,
   }
   for (uint j = 0; j < d/32; ++j)
     out[base + 32*j + lane] = bfloat(acc[j]/denom);
+}
+
+// One threadgroup per verification row. Resolve ties by smallest token ID.
+kernel void gemma_pick(device const bfloat *x, device uint *tokens,
+                       PARAMS, uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+  float best=-INFINITY;
+  uint idx=0xffffffffu;
+  for(uint i=tid;i<p[0];i+=256){
+    if(i==258882 || i==258883)continue;
+    float v=float(x[row*p[0]+i]);
+    if(v>best){best=v;idx=i;}
+  }
+  threadgroup float peaks[8];
+  threadgroup uint ids[8];
+  float peak=simd_max(best);
+  uint id=simd_min(best==peak?idx:0xffffffffu);
+  if(!lane){peaks[sg]=peak;ids[sg]=id;}
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if(!sg){
+    best=lane<8?peaks[lane]:-INFINITY;
+    peak=simd_max(best);
+    id=simd_min(lane<8 && best==peak?ids[lane]:0xffffffffu);
+    if(!lane)tokens[row]=id;
+  }
 }

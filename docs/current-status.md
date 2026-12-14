@@ -1,6 +1,6 @@
 # Current implementation and performance
 
-December 14, 2026 · [Gemma 4 text support](google-models.md) · Qwen4 performance baseline [#179](engine-audit.md#launchagent-verification) · 48 GiB M5 Max
+December 14, 2026 · [Gemma 4 Unified](google-models.md) · Qwen4 performance baseline [#179](engine-audit.md#launchagent-verification) · 48 GiB M5 Max
 
 **The loaded Qwen4 service met the 12 s cold tool target.** The [matched test](#current-performance) took 11.457 s at the median. The [strict task score](engine-audit.md#task-results) was unchanged overall. BF16 KV costs more memory and passed a long-input accuracy check that NVFP4 missed.
 
@@ -14,7 +14,7 @@ December 14, 2026 · [Gemma 4 text support](google-models.md) · Qwen4 performan
 | Inkling-2-Loop | Fixed IDs and chat, copy-only or DSpark drafting, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
 | Nemotron-H | Greedy generation, seeded chat sampling, prompt snapshots and bounded conversation parking. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
 | Qwen3.5 | [Chat](server.md#qwen35-text-chat) accepts plain checkpoints, including [image input](server.md#image-input) on compatible 0.8B and 4B exports. The 0.8B and 4B packed Q4 models each matched the BF16 control on 32 IDs and all logits. On a 28-ID coding prompt, [median decode rates](adapter-qualification.md#qwen35-packed-decode) rose from 78 to 414 IDs/s for 0.8B and 12 to 123 IDs/s for 4B. |
-| [Gemma 4 12B Unified](google-models.md) | MLX affine Q4, group 64. Greedy IDs, streaming text, optional thinking and seeded sampling. BF16 KV, fresh prefill on every request. [All 13 greedy IDs matched MLX-LM](google-models.md#what-worked-and-what-failed) across four fixtures up to 1,187 input IDs. |
+| [Gemma 4 12B Unified](google-models.md) | MLX affine Q4, group 64. Greedy IDs, streaming chat, optional thinking, seeded sampling and tools. [Inline JPEG/PNG, WAV and sampled MP4](google-models.md#media-inputs). BF16 KV, live text prefix reuse and verified copy drafts. [All 13 greedy IDs matched MLX-LM](google-models.md#what-worked-and-what-failed) across four fixtures up to 1,187 input IDs. |
 | ACE-Music | On a 12-second piano prompt, [median generation](adapter-qualification.md#full-music-pipeline) took 15.19 s with `--fast-decoder` and 10.37 s with `--fast-dit` added. Both options change samples and remain off by default. See [integrated validation](ace-music.md#validation-levels). |
 
 [Explicit model selection](server.md#selecting-a-model) lets a client load a model before sending chat. Across three [measured switches](adapter-qualification.md#explicit-model-selection), loading took 4.65–5.47 s and the following chat took 58–99 ms to the first text delta. The [server](server.md) unloads one engine before opening the next.
@@ -79,7 +79,7 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 
 ## Next
 
-1. Extend the [Gemma 4 checks](google-models.md) with real multi-turn and long-context tasks. Check output IDs and first-token latency before changing the attention or Q4 kernels.
+1. Extend the [Gemma 4 checks](google-models.md) to longer tool conversations, more media and matched copy-on/off timings. Check output IDs and first-token latency before changing the attention or Q4 kernels.
 2. For Qwen4, use the [per-dispatch trace](engine-audit.md#prefill-profile) to test the 128 × 64 projection and Q4 expert products. Retest full output IDs, attention boundaries, tool latency and copy throughput.
 3. Compare longer real-weight ACE tracks with upstream and listen for changes from each optional precision mode.
 4. Keep FP8 indexing, SSD spill and [oQ6 sizing](qwen4.md#what-oq6-could-fit-on-48-gib) separate from qualified configurations.

@@ -151,7 +151,7 @@ typedef struct {
   const uint32_t *splits;
   uint32_t split_count;
   const qd_engine_sampling *sampling;
-  const struct qv_prompt *vision; // Qwen4 only, incompatible with ID-only reuse
+  const struct qv_prompt *vision; // Projected media. Incompatible with ID-only reuse.
 } qd_engine_request;
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
                      qd_engine_result *r);

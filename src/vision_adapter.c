@@ -53,9 +53,27 @@ static int qwen35(json_t *j, qv_connector *c) {
           (c->width == 1024 && c->depth == 24 && c->out == 2560));
 }
 
-// Both families use the same patch ordering and trained merger layout.
+static int gemma(json_t *j, qv_connector *c) {
+  json_t *v = json_object_get(j, "vision_config"),
+         *a = json_object_get(j, "audio_config");
+  c->out = 3840;
+  return field(j, "image_token_id") == GEM_IMAGE &&
+         field(j, "audio_token_id") == GEM_AUDIO &&
+         field(j, "video_token_id") == GEM_VIDEO &&
+         field(v, "model_patch_size") == 48 &&
+         field(j, "boi_token_id") == 255999 &&
+         field(j, "eoi_token_id") == 258882 &&
+         field(j, "boa_token_id") == 256000 &&
+         field(j, "eoa_token_index") == 258883 &&
+         field(v, "mm_embed_dim") == 3840 &&
+         field(v, "mm_posemb_size") == 1120 &&
+         field(a, "audio_samples_per_token") == 640 &&
+         field(a, "output_proj_dims") == 640;
+}
+
 // Each connector owns compatibility, weight verification and encoding.
 static const qd_vision_adapter_ops adapters[] = {
+    {QD_ARCH_GEMMA4, gemma, qv_gemma_weights, NULL},
     {QD_ARCH_QWEN4, qwen4, qv_qwen_weights, qv_qwen_encode},
     {QD_ARCH_QWEN35, qwen35, qv_qwen_weights, qv_qwen_encode},
 };

@@ -10,9 +10,10 @@ typedef struct {
   uint16_t *features; // BF16 rows, valid until stream completion
 } qv_image;
 
+enum { QV_MEDIA=32, GEM_IMAGE=258880, GEM_AUDIO=258881, GEM_VIDEO=258884 };
 typedef struct qv_prompt {
   uint32_t count, dim, cache_hits;
-  qv_image images[QV_IMAGES];
+  qv_image images[QV_MEDIA];
 } qv_prompt;
 
 // In the trunk, text after an image advances by the longer side of
