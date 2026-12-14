@@ -1,8 +1,8 @@
 # Staged projection kernel
 
-> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+> [Historical stage gate](experiments.md#early-stage-gates). The [later prefill profile](engine-audit.md#prefill-profile) separates packed weight expansion from matrix multiplication.
 
-**Step 3 stays on hold.** A projection kernel modeled on MLX's own quantized matmul roughly halves warm GPU time in the MoE, DeltaNet and hyper-connection stages, with bit-identical outputs. Three full gates passed all 20 cases. In the one run at nominal thermal state, native GPU time is close to the pinned oMLX stage time, but the native wall-clock median is still higher in 18 of 20 cases. The two exceptions are unchanged sparse-attention cases. Neither qualifying route has evidence yet. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Earlier row-reuse kernels](projection-row-reuse.md)
+**Decision at the time.** Hold Step 3. A projection kernel modeled on MLX's own quantized matmul roughly halves warm GPU time in the MoE, DeltaNet and hyper-connection stages, with bit-identical outputs. Three full gates passed all 20 cases. In the one run at nominal thermal state, native GPU time is close to the pinned oMLX stage time, but the native wall-clock median is still higher in 18 of 20 cases. The two exceptions are unchanged sparse-attention cases. Neither qualifying route has evidence yet. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Earlier row-reuse kernels](projection-row-reuse.md)
 
 ## Why MLX was faster
 

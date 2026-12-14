@@ -6,6 +6,8 @@ the number of DFlash2 proposals could change greedy output. Four rows
 avoided some differences on 128-ID answers. It still diverged on Swift
 code at output index 158 when asked for 256 IDs.
 
+The [later BF16 trials](engine-audit.md#draft-methods) used a six-row ceiling and matched all 256 plain IDs per fixture. [Sampled retries](engine-audit.md#qwen4-sampled-retries) and [KV accuracy against oMLX](engine-audit.md#precision-choice) have separate checks.
+
 ## What changed
 
 * On the original oQ4 checkpoint, the old eight-row path diverged from
@@ -21,7 +23,7 @@ code at output index 158 when asked for 256 IDs.
   matrix-unit path took 0.816 ms but differed on 122 rounded scores.
   DFlash2 can still use that path to *propose* IDs.
 * Rebuild the binaries **and** `build/stages.metallib` together. The Q6
-  fast kernels take an additional input. Live configuration and profiles are unchanged.
+  fast kernels take an additional input. That verification change alone left the live configuration and profiles unchanged.
 
 ## Checks
 

@@ -2,6 +2,8 @@
 
 The [Qwen4 automatic MTP preset](fixed-token-generation.md#choosing-a-decoding-path) enables context copies. With explicit MTP depth, pass `--experimental-batch-verify --copy-drafts [GRAM]`. With `--dflash DIR`, add `--copy-drafts` explicitly to the generator. The Qwen4 server enables copies in both modes.
 
+The [later BF16 trial](engine-audit.md#how-many-ids-to-copy) compared copies off, five and seven on both MTP and DFlash2. Seven won all twelve rounds on repeated text. The match length and the number of copied IDs are separate controls.
+
 The following experiments used the built-in MTP head. When the last GRAM IDs (default 8, at most 64) occurred earlier in the prompt or output, the IDs that followed their latest earlier occurrence become the block's drafts, up to seven (`--copy-limit N`, 1–7), in place of the head's. They are verified in the same batched verification as head drafts, so greedy output is unchanged: `tests/copy_drafts_test.py` checks the IDs against batched MTP without copying at depths 1–3.
 
 `qd_decoder_copy` keeps the prompt and output IDs and a 262,144-slot table (`COPY_TABLE = 1 << 18`) from each hashed GRAM-gram to the end of its latest occurrence that has a continuation; a match is checked ID by ID, so a hash collision only skips the copy. A copy block skips the head's drafts and afterwards folds the pending row and the accepted rows into the head's cache. A copy shorter than two IDs is not used unless only one ID remains. After two copy blocks in a row whose first draft is rejected, copying pauses for eight blocks. With copying set at engine open, prewarm also encodes the verification (up to eight rows), rollback (up to seven) and fold (up to eight) shapes it uses.

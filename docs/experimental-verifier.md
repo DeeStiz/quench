@@ -2,6 +2,8 @@
 
 The [Qwen4 automatic preset](fixed-token-generation.md#choosing-a-decoding-path) uses batched verification. With explicit `--mtp N`, add `--experimental-batch-verify` to select it. See the [native engine](native-engine.md#batched-verification) for the original measurements. The original verifier saved each row’s recurrent state. The [optimized Qwen4 path](native-engine.md#batched-verification) now defers DeltaNet replay. Both paths restore the accepted prefix, including convolution, PLE history and attention length.
 
+For current comparisons use the [single-row reduction and boundary tests](qwen4-verification.md). The short runs below predate the failures found at longer output lengths and at attention plan changes.
+
 On the 48 GiB M5 Max with the installed Qwen4-35B-A3B oQ4 MTP checkpoint and pinned oMLX `9f86abb`, five alternating 64-token pairs at depth 2 gave these median decode rates (tokens/s):
 
 | Prompt | Quench ordinary | Quench experimental MTP | oMLX ordinary | oMLX MTP |

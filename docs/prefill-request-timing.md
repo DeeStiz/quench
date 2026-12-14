@@ -1,5 +1,7 @@
 # Timing a cold 64K tool call
 
+For the same prompt serialization at matched precision, see the [December 14 trial](engine-audit.md#matched-65536-token-comparison) and [final timings](engine-audit.md#final-build). The deployed schema renders four fewer IDs.
+
 This is the historical oMLX timeline. The [native DFlash2 tool report](dflash-performance.md#65536-token-tool-request) records the later cold and warm runs and their different cache precision.
 
 The 48 GiB M5 Max served the frozen 65,536-token Qwen4 oQ4 request from an already loaded oMLX v0.8.6rc1 server at `9f86abb`. Each arm used a fresh process and SSD prefix cache, a short warmup, the same 28 GB server guard, GPU prefill and the installed MTP head. The client checked zero cached prompt tokens and the complete `lookup_inventory({"station":"Cedar"})` response. The interval ends at the first streamed tool-call fragment from the verified response. Run ID `20261208T0050Z-prefill-critical-path`. [Reference settings and acceptance](benchmarks.md#kernel-gate)

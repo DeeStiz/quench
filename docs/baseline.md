@@ -1,6 +1,6 @@
 # Speed baseline against oMLX 0.8.6rc1
 
-This report covers Qwen4 fixed-ID experiments. For later server and tool-call data see [current status](current-status.md) and [DFlash2](dflash-performance.md).
+The [later matched serving comparison](engine-audit.md#final-build) uses oMLX 0.8.6rc2 and measures the first correct tool fragment after load. These rc1 results measure fixed IDs. Keep the two clocks separate.
 
 **Reproduction note (December 13).** The [original harness](https://github.com/DeeStiz/quench/blob/edc162f/tools/bench_engine.py) used the same chunk limit with different final calls. Quench could consume all remaining rows together while oMLX reserved the last ID. The recorded medians could include flagged runs. Keep these numbers as historical observations. The [current harness](fixed-token-generation.md#checking-a-completion) aligns the split and excludes an entire pair from the medians if either arm is ineligible.
 

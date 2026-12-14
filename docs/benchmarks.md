@@ -1,6 +1,6 @@
 # Reference performance and acceptance
 
-The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
+The Qwen4 target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
 **December 14, matched precision.** [Quench and oMLX 0.8.6rc2](engine-audit.md#final-build) used the same checkpoint, BF16 KV, DFlash2 and all 65,536 input IDs. The cold medians were 11.4574 and 12.7591 s. A separate diagnostic matched the 28 output IDs. The [service request](engine-audit.md#service-workload) uses 65,532 IDs because its tool schema omits an empty description.
 
@@ -23,6 +23,20 @@ Native output is judged for accuracy against pinned oMLX with `tools/check_accur
 The [latency experiments](adapter-qualification.md#latency-experiments) compare against `aefedf2`. Report model load separately from chat latency. For music, time the whole pipeline as well as the individual stages and compare the latent and waveform on identical codes.
 
 The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
+
+## Reading the trial data
+
+Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
+
+| Data | Compare within | Common mistake |
+| --- | --- | --- |
+| [Service](../benchmarks/service-2026-12-13.csv) | `final-local-long` compares #135 and #179 at 65,532 IDs. `final-comparison` compares #179 and oMLX at 65,536. Filter `eligible=1` and separate cold and warm phases. | `ttft_ms` begins at request submission. `process_first_ms` starts at launch and may refer to the greeting. |
+| [Replay](../benchmarks/replay-2026-12-13.csv) | Match the step in each sequence and check cached IDs, image hits and reply hashes. | An immediate retry and a return after other conversations exercise different state. |
+| [Decode](../benchmarks/decoding-2026-12-13.csv) | Match task, precision, head and copy policy. The 256-ID runs time 255 transitions after the first ID. | Comparing rates without matching the generated ID hashes can reward a different answer. |
+| [Startup](../benchmarks/startup-2026-12-14.csv) | Compare open time within each adapter and KV format. Exclude priming and excessive reads. | Warm-file engine opening omits HTTP startup and tokenizer costs. |
+| [Task quality](../benchmarks/quality-2026-12-14.csv) | Group the eligible ten tasks by build and effort. Count strict passes and sum all turn times. | Three effort settings reuse the same ten tasks. Timing and correctness can move independently. |
+
+For the earlier [fixed-ID baseline](baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
 
 ## Fast Qwen4 accuracy traces
 
@@ -101,6 +115,8 @@ On the same M5 Max, measure base-only decoding, the prior head, and the refreshe
 
 ## Where to optimize
 
+Start with the [Quench prefill profile](engine-audit.md#prefill-profile) and [tested alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace. Recheck their cost on the current precision and request before using them to predict gains.
+
 - **Long prompt.** In the earlier 64K trace, the GPU was active for about 92% of the 13.84-second first-token window, with routed experts, Gated DeltaNet, and sparse attention ahead of the embedding lookup. Target clean-room Metal 4 / MPP optimizations across all hot prefill stages: token-grouped 4-bit and **6-bit** affine `gather_qmm` with fused SwiGLU (using the router arithmetic captured in Step 0), column-first multi-row-tile walks on a fixed-width grid, tensor-unit QSA block scoring, inverse-norm hyper-connection prefill (eliminating full-stream DRAM round-trips), **last-layer prefill row pruning** (computing only KV for non-final prompt rows on layer 39), and **evenly split larger prefill chunks `C`** where tighter native scratch arenas increase tokens per expert (`C × 8 / 256`). Measure routing and scatter costs, GPU time, wired memory, and end-to-end latency at matched 16-bit/BF16 activation precision. Benchmark any register-decoded **QxA8** INT8-activation prefill mode strictly as a separate precision tier across both 4K and 64K prompts alongside quality checks.
 - **Generation.** Compare non-speculative decoding first, then measure built-in MTP (including `num_speculative_tokens = 3` and `index_share_for_mtp_iteration` parity/speedup) and optional **DFlash2** block drafting (verifying `next_layer_mix` capture acceptance rate) with matched sampling and verification settings. Report accepted output tokens per second, draft acceptance, and verify time. Test 1–2-row register column-tile GEMV, low-dispatch/fused decode launches (`M = 1..4`), skinny tensor-op verify GEMMs (`M = 9..48`), bit-identical hyper-connection dispatch reductions (folding combines into the next norm and `low` into down-projections), overlapping PLE staging beside Layer 0, 1-launch M5+ GDN verify with separate narrow 8-row vs. 16-row tree-verify kernels, single-GEMM multi-row QSA verify scoring, fused Metal top-k/top-p verify sampling, streaming token 0 before draft init, host-only rollback metadata, shared + routed MoE fusion, and multi-turn reply-state folding (GDN + PLE + QSA pending keys).
 - **Memory and I/O.** Track wired Metal allocations separately from total `phys_footprint`, alongside page reads and swap writes. Compare Metal 4 command-buffer residency sets against queue-wide attachment on the same reachable allocations as the measured working set grows. Record submission latency, GPU stalls, and allocation or command failures. Verify KV extent compaction returns empty extents cleanly. Compare raw-shard SSD access (host `int64` hashing + 64 KiB coalesced parallel `pread` + `mincore()` eviction recovery + `MADV_WILLNEED` decode batching) against an optional interleaved `F_NOCACHE` row file + Zipfian LRU under both cold and evicted states. Evaluate Qwen4’s QAT **NVFP4 KV + FP8 QSA indexer cache** and **two-form QSA SSD KV spill** (Full vs. Index-only extents + token-major V hot block cache) as dedicated capacity/speed tiers (reported separately from 16-bit and affine 8-bit KV baselines), alongside sparse SSD checkpoint write rates, idle residency refresh vs. idle release, and interactive QoS stability. A proposed CPU/GPU split is worthwhile when the combined workload improves measured latency or throughput within budget.
@@ -108,6 +124,8 @@ On the same M5 Max, measure base-only decoding, the prior head, and the refreshe
 Earlier trials at oMLX revision `882afa12` and later `v0.8.6rc1` and Splash `1.7.6+` experiments put precision vs. speed tradeoffs in perspective: small isolated 16-bit kernel wins can overlap end-to-end, and dynamically quantized 8-bit prefill activations (`QxA8`) cut cold 64K TTFT substantially on oMLX (on both oQ4 and oQ6) while showing no gain at 4K on Qwen4 in Splash and shifting greedy wording / KL. Keep 16-bit/BF16 activations as the default and primary speed comparison, and report `QxA8` separately.
 
 ## Kernel gate
+
+These are the historical Step 2 rules. [Numerical parity](step2-parity.md) and [typed weight loading](speed-experiments.md#full-backbone-read-only-mapping) qualified the original route. Later [integrated replays](engine-audit.md#integrated-verification) checked accuracy without repeating that loader decision.
 
 The December 7 reference (`v0.8.6rc1`) runs on MLX’s Metal backend—using M5’s GPU Neural Accelerators across 4-bit and 6-bit MoE prefill, QSA block scoring, and hyper-connection prefill—plus custom Metal kernels for Gated DeltaNet, sparse attention, and fused decode/verify. The native runner must therefore target **Metal 4 / Metal Performance Primitives (`mpp::tensor_ops`)** directly on the M5 Max for the gate (compiled into a capability-gated metallib); an early-Apple-Silicon `simdgroup_matrix` kernel would not be competitive against MLX’s M5 path.
 

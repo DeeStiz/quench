@@ -2,6 +2,8 @@
 
 [PR #118](https://github.com/DeeStiz/quench/pull/118) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. There is no audio server route.
 
+For the latest real-weight evidence see [piano, drums and strings](adapter-qualification.md#full-music-pipeline). Both speed options change samples and default to off. The drum render exceeded full scale even in FP32. Independent upstream comparison and listening on longer tracks are still open.
+
 ## CPU quick check
 
 With the local Apple-silicon checkpoint layout below, these commands validate component headers and serialize the LM prompt without generating audio.

@@ -1,5 +1,7 @@
 # Quench engine audit
 
+For the outcomes by subsystem see [experiment decisions](experiments.md). For the CSV series and timing fields see [reading the trial data](benchmarks.md#reading-the-trial-data).
+
 December 13–14, 2026 · M5 Max · 48 GiB
 
 The [local service](#local-service) runs the original Qwen4 oQ4 checkpoint with BF16 KV and DFlash2. Its 131,072 positions include the reply. On the [live server](#launchagent-verification), a 131,071-ID prompt took exactly one output ID. A prompt filling the entire context returned HTTP 400.

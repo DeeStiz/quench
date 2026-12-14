@@ -50,12 +50,13 @@ tokenization section reports separate counts from the experimental build.
 
 ## Local service verification
 
+This is the pre-merge check of #135. Shared parking subsequently merged. The [current service settings](server.md#local-service) use BF16 on the primary. [Later replay trials](engine-audit.md#returning-to-a-long-prompt) separately tested prompt scores, moving save points and keeping untouched pages in place.
+
 On December 13 the Mac LaunchAgent restarted with the server built from
 `ba60beb` on the shared-parking branch. The installed binary matched the
 worktree build and both checkouts had the same Metal library. At verification
 time [PR #135](https://github.com/DeeStiz/quench/pull/135) was open and
-`main` remained at `f9367c6`. Rebuilding the primary checkout before merging
-can revert the local change. The service reported healthy, with NVFP4,
+`main` remained at `f9367c6`. The service reported healthy, with NVFP4,
 DFlash2, prefix reuse and a 131,072-position primary model.
 
 Three 14,348-token prompts with a common system message returned the requested

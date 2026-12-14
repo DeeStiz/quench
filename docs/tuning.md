@@ -53,6 +53,10 @@ For a dedicated test use an exclusive GPU window with a server on port 18296, th
 
 Run `make tuning-test` for policy and cache validation. In an exclusive window run `python3.15 tests/tuning_gpu_test.py "$MODEL" "$DRAFT"` for cache recovery, opt-out and manual settings.
 
+## Interpreting profiles across builds
+
+The [December 12 sweep](#m5-max-validation-december-12-2026) predates the [verification fixes](qwen4-verification.md). After those changes the [BF16 retune](engine-audit.md#draft-methods) reproduced plain IDs at four, six and eight rows. Eight missed the 3% step over six. The [service](server.md#local-service) pins 2,048-row chunks and 131,072 positions for the primary. Its six-row ceiling is a calibration result. Check the active model again after retuning.
+
 ## M5 Max validation, December 12, 2026
 
 On the 48 GiB M5 Max the kernel command took 176 ms fresh and 24 ms for cached explanation, including process startup. Deep calibration with the installed Qwen4-35B-A3B-abliterated-oQ4-mtp and Qwen4-35B-A3B-Dflash2 under NVFP4 KV took 42.28 s. These times exclude normal server startup. The final profile kept 2,048 rows for auto, 512 for memory, MTP depth 2 and a DFlash2 cap of 4 with cost 0.082.

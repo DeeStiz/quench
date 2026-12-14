@@ -1,6 +1,6 @@
 # Append-only attention and packed-weight experiments
 
-> Historical report: the measurements, paths and open items below describe this work when it was done, not the current implementation. The Python runner it refers to (`tools/native_*.py`) is now the test oracle in `tests/reference/`; `tools/native_generate.py` is `tests/reference/reference_generate.py`. See [current status](current-status.md).
+> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
 
 The Qwen4 replay keeps K and V in fixed-stride BF16 buffers. Each chunk appends its new K, V, index keys, and positions. It pools and normalizes the index blocks completed by that append. A replay imported from a fixture seeds its prefix once before timing. The dense path projects only the 128 index-key channels while all visible blocks fit in the dense window.
 

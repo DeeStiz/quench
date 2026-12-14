@@ -1,4 +1,6 @@
-# Adapter qualification on December 11, 2026
+# Adapter qualification, December 11–13, 2026
+
+The later [engine audit](engine-audit.md#final-build) covers the matched 12 s result, [model opening](engine-audit.md#starting-a-model) and [branch and retry fixes](engine-audit.md#pipeline-checks). Opening an engine and switching through HTTP have different timing boundaries.
 
 For Qwen4 host cache ownership and measured savings see the
 [December 13 parking comparison](qwen4-sparse-trials.md#production-qwen4-parking).
@@ -40,7 +42,7 @@ Four fresh servers, each with one cold request followed by an identical retry. T
 | BF16 | 15.492 | 0.176 | 15.29 | 3,847 |
 | NVFP4 | 15.533 | 0.164 | 15.34 | 2,966 |
 
-The host swapout counter stayed constant throughout and all request samples reported thermal code 0. The 12 s target remains open. The two NVFP4 runs span both BF16 results. The earlier thermal-code-1 timings and historical oMLX results are separate observations.
+The host swapout counter stayed constant throughout and all request samples reported thermal code 0. These runs missed 12 s. The two NVFP4 runs span both BF16 results. The earlier thermal-code-1 timings and historical oMLX results are separate observations.
 
 A separate NVFP4 trace over 32 chunks recorded 14.715 s in timestamp intervals. The largest first-kernel totals were `projection_128x64` (3.349 s), `affine_staged_q4_glu_dual` (2.670 s) and `attention_selected_fast_q4` (2.354 s). Profiling changes scheduling. A 128×128 projection trial preserved all 32 output IDs at 8K and 64K in three alternating pairs per size. Median 64K first-ID time moved from 18.162 to 17.850 s, with a slower final pair and little change at 8K. The trial was dropped.
 
@@ -104,7 +106,7 @@ On a 4,096-position NVFP4 server with strict names and tokenizer caching, [the s
 | Qwen4 MTP | 5.36 | 0.064 | 5.297 | 0.201 | 5.083 |
 | Nemotron-H | 4.49 | 0.100 | 4.385 | 0.031 | 4.344 |
 
-The two-second goal remains open. Touching mapped pages in parallel took 37.91 and 40.20 seconds for the first two switches and was stopped. Caching the Metal compiler and pipelines across engines produced no consistent win. Neither experiment is enabled.
+These switches missed the two-second goal. Touching mapped pages in parallel took 37.91 and 40.20 seconds for the first two switches and was stopped. Caching the Metal compiler and pipelines across engines produced no consistent win. Neither experiment is enabled.
 
 ## Engine follow-up
 
@@ -125,7 +127,7 @@ An additional baseline/candidate pair with 1,023-row chunks on the short prompt 
 
 ### Switch read-ahead trial
 
-Two more six-switch runs used the [same test](#switching-costs). Each recovered from both missing-model requests. Advising the first 128 MiB of each large mapped span increased the second Qwen4 switch from 5.73 to 6.85 s. Inkling was 5.06 vs 5.05 s and Nemotron-H 5.13 vs 4.90 s. Read-ahead was dropped. The two-second target remains open.
+Two more six-switch runs used the [same test](#switching-costs). Each recovered from both missing-model requests. Advising the first 128 MiB of each large mapped span increased the second Qwen4 switch from 5.73 to 6.85 s. Inkling was 5.06 vs 5.05 s and Nemotron-H 5.13 vs 4.90 s. Read-ahead was dropped. This trial missed the two-second target.
 
 [The client test](../tests/adapter_switch_test.py) now compares a non-streamed reply on the first visit with the full streamed reply on the second visit, including reasoning and finish reason. All three matched. From request to first nonempty delta on the return visit, Inkling took 4.737 s, Qwen4 MTP 5.478 s and Nemotron-H 4.608 s. These times include prompt processing and the HTTP path.
 
@@ -172,7 +174,7 @@ We repeated the [same HTTP test](#cold-tool-retrieval) with NVFP4, `QUENCH_PROFI
 | `aefedf2` | 13.425, 13.205, 13.127 | 13.205 | 0.155 |
 | Shift and pack | 13.083, 13.157, 13.036 | 13.083 | 0.156 |
 
-All sampled thermal states were 0. End footprint was about 2,966 MiB, swap stayed at 12,823 MiB and host swapouts did not increase. We kept the change because it preserved the IDs and reduced cold latency in each cooled pair. The median difference was 0.12 s (0.9%). The 12 s target remains open. The earlier runs show why this small difference cannot predict sustained throughput.
+All sampled thermal states were 0. End footprint was about 2,966 MiB, swap stayed at 12,823 MiB and host swapouts did not increase. We kept the change because it preserved the IDs and reduced cold latency in each cooled pair. The median difference was 0.12 s (0.9%). These runs missed 12 s. The earlier runs show why this small difference cannot predict sustained throughput.
 
 ### Explicit model selection
 

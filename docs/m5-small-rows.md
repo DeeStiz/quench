@@ -2,6 +2,8 @@
 
 On the 48 GiB M5 Max we tested two ideas from [TensorFold #7617](https://github.com/ashhart/TensorFold/pull/7617) against Quench at `1782b91`. All kernels here use Quench's affine layouts. TensorFold's TFP6 speed ratios do not predict oQ4 performance.
 
+These pairs compare dispatch choices within each mode. For agreement with plain decoding use the later [verification sweep](qwen4-verification.md). The [subsequent Q4 and Q8 trials](engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the existing verification kernels.
+
 ## Two-row verification
 
 The two-row verifier used to launch one grid with the two rows along Y. It read the weights independently for each row. Now two adjacent outputs per SIMD group share activation loads and both input rows share the same packed weights. We reuse the existing specialization for four through eight rows, with N = 2. This matters for batched depth-one MTP and sometimes for the tail of a longer generation. A full DFlash2 verification normally has more rows.

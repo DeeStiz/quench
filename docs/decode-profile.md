@@ -1,6 +1,6 @@
 # Where a decode token's time goes
 
-> Historical report: the measurements, paths and open items below describe this work when it was done, not the current implementation. The Python runner it refers to (`tools/native_*.py`) is now the test oracle in `tests/reference/`; `tools/native_generate.py` is `tests/reference/reference_generate.py`. See [current status](current-status.md).
+> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
 
 Measured December 8, 2026 on the M5 Max with the local model service stopped. Kernel and runner code matched `02d284b`; the profiling options below were added afterward. The prompt was “ the capital of Japan” (`--ids 279 6511 314 6124 --chunk 4 --omlx-prefill-schedule`) with 32 greedy outputs. Every profiled, skipped-free and MTP run emitted the same 32 IDs.
 
@@ -167,7 +167,7 @@ Medians of three runs, 31 post-first-ID tokens:
 
 The first run of each batched configuration was slower, at 73–93 tokens/s.
 
-### On current main
+### On the December 8 build
 
 After the PLE and kernel changes (`ba7c117`), three rounds of 64 outputs per prompt, cached rows, median tokens/s:
 

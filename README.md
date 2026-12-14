@@ -2,6 +2,8 @@
 
 Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
 
+[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Adapter matrix](docs/runtime.md#running-a-model) · [Gemini planning](docs/google-models.md)
+
 | Task | Entry point | Scope |
 | --- | --- | --- |
 | Stream chat, reasoning and tool calls, [read images on Qwen4 and Qwen3.5](docs/server.md#image-input) | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports chat with [packed Q4 and Q8 weights](docs/adapter-qualification.md#packed-qwen35-matrices), without tools. One active model at a time. [Select it before chatting](docs/server.md#selecting-a-model) or in the chat request. |
@@ -10,12 +12,9 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
-Qwen4 [shares cache pages between parked conversations](docs/qwen4-sparse-trials.md#production-qwen4-parking).
-On a 48 GiB M5 Max with NVFP4 KV and DFlash2, a 16,384-token common prefix
-saved 330 MiB across four parked continuations and 770 MiB across eight parked
-branches. All generated IDs matched. In a [separate BF16 test](docs/engine-audit.md#keeping-untouched-pages-in-place), delaying copies of untouched pages reduced the median wait for a short reply after a long prompt from 406 to 77 ms. The server generates one answer at a time.
+On December 14 the [local service](docs/server.md#local-service) listed original and Swift Qwen4, Inkling and Nemotron-H. Qwen3.5 is also supported in source. The primary uses BF16 KV, DFlash2 with up to six target rows and 131,072 positions including the reply. One engine generates at a time.
 
-On the 48 GiB M5 Max, the [matched 65,536-token test](docs/engine-audit.md#final-build) measured median time to the first correct tool fragment at 11.457 s on Quench and 12.759 s on oMLX 0.8.6rc2. Both used BF16 KV on Qwen4 with DFlash2. The [local service](docs/server.md#local-service) caps DFlash2 verification at six target rows. It preserves omitted tool parameter descriptions. Its 131,072 positions include the reply.
+On the 48 GiB M5 Max the [matched 65,536-ID comparison](docs/engine-audit.md#final-build) took **11.457 s on Quench and 12.759 s on oMLX 0.8.6rc2** at the median from request to first correct tool fragment. Both used a loaded Qwen4 model, a cold prompt cache, BF16 KV and DFlash2. The local service leaves an absent parameter description out of the tool schema, giving 65,532 IDs on its version of the request. [Strict task scores](docs/engine-audit.md#task-results) stayed at 22/30 across the previous and deployed Quench configurations.
 
 ## Build and run
 
@@ -86,10 +85,11 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, synthetic comparisons and real checkpoint validation |
 | [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Hardware scope, memory planning, the Qwen4 architecture |
 
-The other reports in `docs/` record individual experiments and stage gates as they were decided.
+The [experiment log](docs/experiments.md) links the individual trials and [early stage gates](docs/experiments.md#early-stage-gates) to later decisions. See the [original Qwen4 measurements](docs/qwen4-history.md) for the December 9–11 results and [benchmark data](docs/benchmarks.md#reading-the-trial-data) for the recorded runs.
 
 ## Remaining work
 
+- Decide the [Gemini integration path](docs/google-models.md) before implementation. Hosted inference, accepting a Google API request locally and running an open checkpoint such as Gemma require different work. None is enabled.
 - Use the [per-dispatch profile](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts. Recheck the full tool request and copy throughput after any change.
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
 - Longer-term [runtime plans](docs/runtime.md) include Hub inspection, an importer and quantizer, and validation across Mac sizes. The [oQ6 estimates](docs/qwen4.md#what-oq6-could-fit-on-48-gib) are still sizing work.

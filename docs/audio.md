@@ -2,6 +2,8 @@
 
 The decoder is part of [quench-music](ace-music.md). [PR #118](https://github.com/DeeStiz/quench/pull/118) records passing CPU checks and eight passing synthetic GPU decoder cases at ≥108 dB SNR. The shared-session test also matched isolated PCM. The [integrated GPU tests](ace-music.md#validation-levels) now cover a synthetic comparison and a 12-second real checkpoint run.
 
+On [three real latents](adapter-qualification.md#full-music-pipeline), fast versus FP32 decoding measured 61.86–64.12 dB SNR. The drum peak reached 1.021 in FP32 and 1.022 with the fast decoder. Check peak amplitude as well as finiteness before playback.
+
 ## Files
 
 | File | Role | ACE-specific |

@@ -257,7 +257,7 @@ Between chunk sizes, the IDs agree on the 2,052-ID prompt. On the other two prom
 
 ## Past 1,024 keys
 
-This section records the original masked attention path and scratch allocation experiments. Current Qwen4 uses selected keys past 2,051 and power-of-two scratch pools. `--masked-attention` restores the reference attention path for comparisons. See [later measurements](current-status.md#experiments-and-findings).
+This section records the original masked attention path and scratch allocation experiments. Current Qwen4 uses selected keys past 2,051 and power-of-two scratch pools. `--masked-attention` restores the reference attention path for comparisons. See [later measurements](qwen4-history.md#experiments-and-findings).
 
 From 1,024 keys, attention for up to 4 rows takes the plan `Stage.attention` uses there before sparse selection: `attention_masked_partition` over 64 partitions at exactly 1,024 keys and 128 after, then `attention_masked_gate`. Prefill chunks of 5 to 8 rows keep `attention_short_split`. From 2,052 keys (more than 512 index blocks) attention is sparse, as in `Stage.attention`:
 
@@ -499,7 +499,11 @@ After each block's work was merged into two submissions, both matrices, single-r
 
 The execution check reads back the IDs, logits and final persistent state, not each layer's residual. Those intermediate values follow from identical ops on identical buffers. The test disables the Python runner's per-op cache. Captured with the cache enabled, the 64 decode submissions of a 64-token coding run had the same kernels, buffers and barrier plans.
 
-## Open items
+## Follow-up on the original port
+
+The [current verifier](qwen4-verification.md) respects single-row reduction order and attention boundaries. [Profiling both draft heads](engine-audit.md#measuring-speculative-decoding) uses synchronous submission. [Fresh model state](engine-audit.md#starting-a-model) relies on zero-initialized allocations, while reset and rollback handle existing buffers explicitly.
+
+The observations below came from the original MTP port. Reproduce timings on the selected build before treating them as current bottlenecks.
 
 - `qd_submit` encodes ops from index 0 and assumes the device has no pending ops.
 - In the Python reference, after a batched block that rolled back, `last_residual` would be `accepted_residual`; `NativeDecoder.finish` points it at the bank's residual rows. Nothing reads it after generation.
