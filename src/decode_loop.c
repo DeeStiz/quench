@@ -58,7 +58,7 @@ int stage_ple_gather_mapped(const char *const *srcs, const uint32_t *sizes,
                             const uint64_t *targets, uint32_t count, void *dst);
 
 enum {
-  MAX_OPS = 2048,
+  MAX_OPS = 4096, // trellis rotations and routed expert stages
   VARIANTS = 256, // decode, MTP and prefill chunk shapes
   SEGMENTS = 6, // rollback, delta flush, fold and up to three drafts
   MAX_DEPTH = 3, // chained head drafts
@@ -1119,8 +1119,13 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
   // compiles a pipeline.
   const char *kernels[512];
   uint32_t kinds = 0;
-  for (const qd_signature *s; kinds < 512 && (s = qd_signature_at(kinds));)
-    kernels[kinds++] = s->name;
+  for (uint32_t i = 0; kinds < 512; ++i) {
+    const qd_signature *s = qd_signature_at(i);
+    if (!s)
+      break;
+    if (strncmp(s->name, "tq_", 3) || qd_model_has_trellis(m))
+      kernels[kinds++] = s->name;
+  }
   if (stage_compile_pipelines(kernels, kinds))
     return fail(d, "cannot compile the graph pipelines");
   // The first submission waits while the mapped model becomes resident.

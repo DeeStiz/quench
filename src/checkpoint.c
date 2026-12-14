@@ -251,6 +251,7 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   uint8_t type = !strcmp(dtype, "BF16") ? QD_TYPE_BF16
                  : !strcmp(dtype, "I64") ? QD_TYPE_I64
                  : !strcmp(dtype, "U32") ? QD_TYPE_U32
+                 : !strcmp(dtype, "F32") ? QD_TYPE_F32
                                          : QD_TYPE_OTHER;
   const json_t *shape = json_object_get(tensor, "shape");
   uint32_t rank = (uint32_t)json_array_size(shape);

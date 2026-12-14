@@ -11,6 +11,17 @@
 // kernel in src/*.metal. tests/native_graph_test.py checks this table against
 // the Python MSL parser.
 static const qd_signature signatures[] = {
+    {"tq_rotate", 4, BIT(3), 0},
+    {"tq_finish", 4, BIT(3), 0},
+    {"tq_glu", 2, BIT(1), 0},
+    {"tq_combine", 5, BIT(4), 0},
+    {"tq_product_16", 5, BIT(4), BIT(1)},
+    {"tq_product_20", 5, BIT(4), BIT(1)},
+    {"tq_product_24", 5, BIT(4), BIT(1)},
+    {"tq_product_28", 5, BIT(4), BIT(1)},
+    {"tq_product_32", 5, BIT(4), BIT(1)},
+    {"tq_product_40", 5, BIT(4), BIT(1)},
+    {"tq_product_48", 5, BIT(4), BIT(1)},
     {"affine_vector", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_vector_rows_q4_r1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"affine_vector_rows_q4_r2", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},

@@ -14,6 +14,8 @@
 
 int stage_buffer(size_t bytes);
 void *stage_data(unsigned index);
+const void *stage_mapped_data(unsigned index);
+int stage_seal_buffer(unsigned index);
 const char *stage_architecture(void);
 int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
                             uint32_t count, const uint32_t *params, uint32_t gx,
@@ -44,6 +46,7 @@ typedef struct {
 typedef struct {
   uint32_t w, s, b;
   uint32_t k, n, bits, group;
+  uint32_t code, isign, osign, skip; // trellis words per tile, signs and output offset
 } affine;
 
 typedef struct {
@@ -113,7 +116,7 @@ struct qd_model {
   uint32_t layer_start[MAX_LAYERS + 1];
   binding table[TABLE];
   uint32_t bound;
-  int prepared;
+  int prepared, trellis;
   layer layer[MAX_LAYERS];
   hyper mixer;
   ple ple;
@@ -285,11 +288,36 @@ int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
 int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
   for (uint32_t i = 0, n = qd_weights_count(w); i < n; ++i) {
     const qd_bound_tensor *t = qd_weights_tensor(w, i);
-    if (qd_bind_weight(m, t->name, t->handle, t->bytes, t->remainder))
+    uint32_t handle = t->handle, columns = t->columns, remainder = t->remainder;
+    uint64_t bytes = t->bytes;
+    // oQ3h uses affine Q6 for a few narrow delta gates. Zero-extend
+    // their codes once at bind, keeping the exact BF16 scales and biases.
+    if (t->rank == 2 && t->rows == 32 && columns == 384 &&
+        t->dtype == QD_TYPE_U32 && bytes == 32 * 384 * 4 &&
+        (strstr(t->name, ".linear_attn.in_proj_a.weight") ||
+         strstr(t->name, ".linear_attn.in_proj_b.weight"))) {
+      const uint8_t *src = stage_mapped_data(handle);
+      int h = stage_buffer(32 * HIDDEN);
+      uint8_t *dst = h < 0 ? NULL : stage_data((unsigned)h);
+      if (!src || !dst)
+        return fail(m, "cannot widen %s", t->name);
+      for (uint32_t i = 0; i < 32 * HIDDEN; i += 4, src += 3) {
+        uint32_t pack = src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
+        for (uint32_t j = 0; j < 4; ++j)
+          dst[i + j] = (pack >> (6 * j)) & 63;
+      }
+      handle = (uint32_t)h;
+      if (stage_seal_buffer(handle))
+        return fail(m, "cannot seal %s", t->name);
+      columns = HIDDEN / 4;
+      bytes = 32 * HIDDEN;
+      remainder = 0;
+    }
+    if (qd_bind_weight(m, t->name, handle, bytes, remainder))
       return -1;
     binding *b = slot(m, t->name);
     b->rows = t->rows;
-    b->columns = t->columns;
+    b->columns = columns;
     b->rank = t->rank;
     b->dtype = t->dtype;
   }
@@ -367,7 +395,7 @@ static void check_weight(qd_model *m, const binding *b, uint8_t dtype,
   if (!b || m->error[0])
     return;
   uint64_t bytes = (uint64_t)rows * (columns ? columns : 1) *
-                   (depth ? depth : 1) * (dtype == QD_TYPE_U32 ? 4 : 2);
+                   (depth ? depth : 1) * ((dtype == QD_TYPE_U32 || dtype == QD_TYPE_F32) ? 4 : 2);
   uint32_t rank = depth ? 3 : columns ? 2 : 1;
   if (b->size < bytes)
     fail(m, "%s holds %llu bytes, needs %llu", b->name,
@@ -445,12 +473,57 @@ void qd_model_own_state(qd_model *m, int batch) {
   m->prepared = 0;
 }
 
+// oQh v2 stores the scale (including the code unit) in FP32. Only
+// routed down projections have separate input rotations per expert.
+static int trellis_present(qd_model *m, const char *base) {
+  char name[256];
+  snprintf(name, sizeof name, "%s.tq_words", base);
+  return slot(m, name)->name != NULL;
+}
+
+static void resolve_trellis(qd_model *m, affine *a, const char *base,
+                            uint32_t experts, uint32_t k, uint32_t n,
+                            uint32_t skip) {
+  const binding *w = find(m, "%s.tq_words", base);
+  if (!w || m->error[0])
+    return;
+  int routed = experts > 1;
+  uint32_t full = n + skip;
+  uint64_t tiles = (uint64_t)experts * full * k / 256;
+  uint64_t code = w->size / (4 * tiles);
+  if ((k != 512 && k != 2048 && k != 4096) || (n % 128) ||
+      (code != 16 && code != 20 && code != 24 && code != 28 &&
+       code != 32 && code != 40 && code != 48) || code * tiles * 4 != w->size) {
+    fail(m, "unsupported trellis layout %s", base);
+    return;
+  }
+  uint32_t stride = k * code / 256;
+  check_weight(m, w, QD_TYPE_U32, routed ? experts : full,
+               routed ? full : stride, routed ? stride : 0);
+  uint32_t s = weight(m, QD_TYPE_F32, routed ? experts : full,
+                      routed ? full : 0, 0, "%s.tq_rscale", base);
+  uint32_t is = routed && k == 512
+      ? weight(m, QD_TYPE_U32, experts, 1, k / 32, "%s.tq_isign", base)
+      : weight(m, QD_TYPE_U32, 1, k / 32, 0, "%s.tq_isign", base);
+  uint32_t os = routed
+      ? weight(m, QD_TYPE_U32, experts, full / 128, 4, "%s.tq_osign", base)
+      : weight(m, QD_TYPE_U32, full / 128, 4, 0, "%s.tq_osign", base);
+  m->trellis = 1;
+  *a = (affine){.w = w->handle, .s = s, .k = k, .n = n, .code = code,
+                .isign = is, .osign = os, .skip = skip};
+}
+
 // An affine family `base`.{weight,scales,biases} of `experts` stacked [n, k]
 // matrices. Bits and group size come from the tensor sizes; when `bits` or
 // `group` is nonzero the checkpoint must match it.
 static void resolve_affine(qd_model *m, affine *a, const char *base,
                            const char *suffix, uint32_t experts, uint32_t k,
                            uint32_t n, uint32_t bits, uint32_t group) {
+  if (experts == 1 && (strstr(base, ".ple.") || strstr(base, ".linear_attn.") ||
+                       strstr(base, ".self_attn.")) && trellis_present(m, base)) {
+    resolve_trellis(m, a, base, 1, k, n, *suffix ? 512 : 0);
+    return;
+  }
   const binding *w = find(m, "%s.weight%s", base, suffix);
   const binding *s = find(m, "%s.scales%s", base, suffix);
   const binding *b = find(m, "%s.biases%s", base, suffix);
@@ -478,7 +551,7 @@ static void resolve_affine(qd_model *m, affine *a, const char *base,
   check_weight(m, b, QD_TYPE_BF16, rows, experts == 1 ? groups : n,
                experts == 1 ? 0 : groups);
   *a = (affine){w->handle, s->handle, b->handle, k, n, (uint32_t)found_bits,
-                (uint32_t)found_group};
+                (uint32_t)found_group, 0, 0, 0, 0};
 }
 
 static void resolve_hyper(qd_model *m, hyper *h, const char *base, int inject) {
@@ -566,6 +639,20 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
   }
   moe *e = &l->moe;
   e->gate = weight(m, QD_TYPE_BF16, 256, HIDDEN, 0, "%s.mlp.gate.weight", base);
+  snprintf(name, sizeof name, "%s.mlp.switch_mlp.gate_up_proj", base);
+  if (trellis_present(m, name)) {
+    for (unsigned shared = 0; shared < 2; ++shared) {
+      const char *family = shared ? "shared_expert" : "switch_mlp";
+      affine *a = shared ? e->shared : e->expert;
+      snprintf(name, sizeof name, "%s.mlp.%s.gate_up_proj", base, family);
+      resolve_trellis(m, &a[0], name, shared ? 1 : 256, HIDDEN, 1024, 0);
+      snprintf(name, sizeof name, "%s.mlp.%s.down_proj", base, family);
+      resolve_trellis(m, &a[2], name, shared ? 1 : 256, 512, HIDDEN, 0);
+    }
+    snprintf(name, sizeof name, "%s.mlp.shared_expert_gate", base);
+    resolve_affine(m, &e->shared_gate, name, "", 1, HIDDEN, 1, 0, 0);
+    return;
+  }
   static const char *const parts[] = {"gate_proj", "up_proj", "down_proj"};
   for (uint32_t family = 0; family < 2; ++family) {
     for (uint32_t j = 0; j < 3; ++j) {
@@ -676,7 +763,7 @@ int qd_prepare(qd_model *m) {
       char name[64];
       m->head_norm[j] = weight(m, QD_TYPE_BF16, j ? STREAMS : HIDDEN, 0, 0, "mtp.pre_fc_norm_%s.weight", inputs[j]);
       snprintf(name, sizeof name, "mtp.fc_%s", inputs[j]);
-      resolve_affine(m, &m->head_fc[j], name, "", 1, HIDDEN, HIDDEN, 8, 64);
+      resolve_affine(m, &m->head_fc[j], name, "", 1, HIDDEN, HIDDEN, 0, 64);
     }
     // A prefill chunk above eight rows primes the head in one fold
     // (qd_build_prime), with an ID and position for each row.
@@ -964,6 +1051,28 @@ static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
 #define FLAT(m, kernel, buffers, count, params)                                 \
   emit(m, kernel, buffers, params, ((count) + 127) / 128, 1, 1, 128)
 
+// mode 0: dense, 1: routed gate/up (one rotation per token),
+// 2: routed down (one rotation per token/expert pair).
+static uint32_t trellis_linear(qd_model *m, uint32_t x, const affine *a,
+                               uint32_t rows, uint32_t mode, uint32_t ids) {
+  static const char *const kernel[] = {
+      [16] = "tq_product_16", [20] = "tq_product_20", [24] = "tq_product_24",
+      [28] = "tq_product_28", [32] = "tq_product_32", [40] = "tq_product_40",
+      [48] = "tq_product_48"};
+  uint32_t input = mode == 2 ? rows * 8 : rows;
+  uint32_t output = mode ? rows * 8 : rows;
+  uint32_t rotated = alloc(m, (uint64_t)input * a->k * 4);
+  uint32_t dots = alloc(m, (uint64_t)output * a->n * 4);
+  uint32_t y = alloc(m, (uint64_t)tile_rows(output) * a->n * 2);
+  OP(m, "tq_rotate", B(x, a->isign, ids, rotated), P(a->k, mode == 2),
+     input, 1, 1, 256);
+  OP(m, kernel[a->code], B(rotated, a->w, a->s, ids, dots),
+     P(a->k, a->n, mode, a->skip), a->n / 16, output, 1, 128);
+  OP(m, "tq_finish", B(dots, a->osign, ids, y), P(a->n, mode, a->skip),
+     a->n / 128, output, 1, 32);
+  return y;
+}
+
 // Stage.linear for up to eight rows outside verification: window
 // projections in hyper blocks; for one row, row kernels or affine_vector;
 // for more, the short batched kernels (attention projections only here).
@@ -1023,6 +1132,8 @@ static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
 // attention; callers pass 0 for the delta a and b projections.
 static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
                                 int window, uint32_t rows, int nax) {
+  if (a->code)
+    return trellis_linear(m, x, a, rows, 0, m->dummy);
   uint32_t y = alloc(m, (uint64_t)PADDED * a->n * (window ? 4 : 2));
   uint32_t k = a->k, n = a->n;
   if (window) {
@@ -1136,6 +1247,8 @@ static void narrow_projection(qd_model *m, uint32_t x, uint32_t w, uint32_t y,
 // verification, padded to 32-row tiles.
 static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
                              uint32_t rows, int where) {
+  if (a->code)
+    return trellis_linear(m, x, a, rows, 0, m->dummy);
   uint32_t padded = tile_rows(rows), k = a->k, n = a->n;
   uint64_t count = (uint64_t)padded * n;
   uint32_t y = alloc(m, count * 2);
@@ -1764,16 +1877,17 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
 }
 
 
+static const char *const routers[9] = {
+    [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
+    [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
+    [7] = "moe_router_r7", [8] = "moe_router_r8"};
+
 // Stage.moe for 2-8 prefill rows: route, group the rows by expert in 32-row
 // tiles, run the routed GLU per group, the shared expert over all rows, and
 // scatter the weighted sum.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
   if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
-    static const char *const routers[9] = {
-        [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
-        [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
-        [7] = "moe_router_r7", [8] = "moe_router_r8"};
     static const char *const sh_glu[9] = {
         [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
         [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
@@ -1964,8 +2078,38 @@ static void moe_large(qd_model *m, const moe *e, uint32_t x, uint32_t out,
        rows * HIDDEN, P(rows));
 }
 
+static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
+                        uint32_t rows) {
+  uint32_t logits = alloc(m, (uint64_t)rows * 256 * 2);
+  uint32_t ids = alloc(m, rows * 8 * 4), probs = alloc(m, rows * 8 * 2);
+  // Match the single-row reduction order even during speculative verification.
+  if (rows <= 8)
+    OP(m, routers[rows], B(x, e->gate, logits), P(HIDDEN, 256), 128, 1, 1, 64);
+  else
+    OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256),
+       256, rows, 1, 32);
+  OP(m, "route_rows", B(logits, ids, probs), P(rows <= 8 ? 1 : rows), rows, 1, 1, 32);
+  uint32_t gate = rows <= 8 ? linear_rows(m, x, &e->shared_gate, 0, rows)
+                            : linear_large(m, x, &e->shared_gate, rows, IN_MLP);
+  uint32_t result[2];
+  for (unsigned shared = 0; shared < 2; ++shared) {
+    const affine *a = shared ? e->shared : e->expert;
+    uint32_t both = trellis_linear(m, x, &a[0], rows, shared ? 0 : 1, ids);
+    uint32_t count = rows * (shared ? 1 : 8) * 512;
+    uint32_t hidden = alloc(m, count * 2);
+    FLAT(m, "tq_glu", B(both, hidden), count, P(count));
+    result[shared] = trellis_linear(m, hidden, &a[2], rows, shared ? 0 : 2, ids);
+  }
+  FLAT(m, "tq_combine", B(result[0], probs, result[1], gate, out),
+       rows * HIDDEN, P(rows));
+}
+
 static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                       uint32_t rows) {
+  if (e->expert[0].code) {
+    trellis_moe(m, e, x, out, rows);
+    return;
+  }
   if (rows > 8) {
     moe_large(m, e, x, out, rows);
     return;
@@ -1978,10 +2122,6 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   // positions. P(1) selects single-token softmax arithmetic for every
   // grid row. The grouped prefill above keeps its original reduction.
   if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
-    static const char *const routers[9] = {
-        [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
-        [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
-        [7] = "moe_router_r7", [8] = "moe_router_r8"};
     static const char *const sh_glu[9] = {
         [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
         [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
@@ -2041,6 +2181,8 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 // NativePLE._project.
 static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows) {
+  if (a->code)
+    return trellis_linear(m, x, a, rows, 0, m->dummy);
   if (rows > 8) {
     if (m->fast_decode && rows >= 256)
       return linear_large(m, x, a, rows, IN_MLP);
@@ -2339,6 +2481,8 @@ void qd_model_fast_decode(qd_model *m, int on) {
   m->fast_decode = on;
 }
 
+int qd_model_has_trellis(const qd_model *m) { return m->trellis; }
+
 int qd_model_has_fast_decode(const qd_model *m) {
   return m->fast_decode;
 }
@@ -2453,14 +2597,15 @@ static uint32_t head_inputs(qd_model *m, uint32_t rows, uint32_t embedded,
     uint32_t out = alloc(m, (uint64_t)(fc_rows + 31) / 32 * 32 * HIDDEN * 2);
     if (fc_rows == 1)
       OP(m, "affine_vector", B(normalized, a->w, a->s, a->b, out, m->dummy, m->dummy),
-         P(HIDDEN, HIDDEN, 8, 64, 0), HIDDEN, 1, 1, 32);
+         P(HIDDEN, HIDDEN, a->bits, 64, 0), HIDDEN, 1, 1, 32);
     else if (fc_rows <= 5)
       OP(m, "affine_short_batch", B(normalized, a->w, a->s, a->b, out),
-         P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 4, (fc_rows + 3) / 4, 1, 32);
+         P(HIDDEN, HIDDEN, a->bits, 64, fc_rows), HIDDEN / 4, (fc_rows + 3) / 4, 1, 32);
     else
-      OP(m, m->fast_decode ? "affine_short_nax_fast_q8" : "affine_short_nax",
+      OP(m, !m->fast_decode ? "affine_short_nax" :
+            a->bits == 8 ? "affine_short_nax_fast_q8" : "affine_short_nax_fast_q4",
          B(normalized, a->w, a->s, a->b, out),
-         P(HIDDEN, HIDDEN, 8, 64, fc_rows), HIDDEN / 32, (fc_rows + 15) / 16, 1,
+         P(HIDDEN, HIDDEN, a->bits, 64, fc_rows), HIDDEN / 32, (fc_rows + 15) / 16, 1,
          256);
     fused[j] = out;
   }

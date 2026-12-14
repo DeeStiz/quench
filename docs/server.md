@@ -52,13 +52,17 @@ take precedence over global flags, then `QUENCH_KV_CACHE=nvfp4`, then BF16.
 Check `context_length` and `quench.kv_cache` in `/v1/models`. With tuning
 enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
 
+For the [oQ3h and oQ4h comparison](trellis.md), run either Qwen4 checkpoint as a standalone primary with BF16 KV. A registered alternate needs its own `--alt-dflash` setting and a named BF16 override when the global KV setting is NVFP4.
+
 ### Local service
 
-The local configuration adds Gemma 4 to the [December 14 Qwen4 setup](engine-audit.md#launchagent-verification). It uses one active engine. Each model retains its own capacity and KV precision.
+The local configuration adds Gemma 4 and the two [trellis exports](trellis.md) to the [December 14 Qwen4 setup](engine-audit.md#launchagent-verification). It uses one active engine. Each model retains its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
 | Qwen4-35B-A3B-abliterated-oQ4-mtp | 131,072 | BF16 | DFlash2, calibrated ceiling of six target rows |
+| Qwen4-35B-A3B-oQ3h-mtp | 131,072 | BF16 | DFlash2, ceiling of six |
+| Qwen4-35B-A3B-oQ4h-mtp | 131,072 | BF16 | DFlash2, ceiling of six |
 | Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
 | Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
@@ -66,7 +70,7 @@ The local configuration adds Gemma 4 to the [December 14 Qwen4 setup](engine-aud
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
-global NVFP4 setting and parking budget for the primary model. The primary's
+global NVFP4 setting and parking budget for the primary and both trellis exports. Their
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
 

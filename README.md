@@ -2,7 +2,7 @@
 
 Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
 
-[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Adapter matrix](docs/runtime.md#running-a-model) · [Gemma 4 Unified](docs/google-models.md)
+[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Adapter matrix](docs/runtime.md#running-a-model) · [Gemma 4 Unified](docs/google-models.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
-The [local service guide](docs/server.md#local-service) covers original and Swift Qwen4, Inkling, Nemotron-H and Gemma 4. Qwen3.5 is also supported in source. The primary uses BF16 KV, DFlash2 with up to six target rows and 131,072 positions including the reply. One engine generates at a time.
+The [local service guide](docs/server.md#local-service) covers original, Swift and [trellis Qwen4](docs/trellis.md), Inkling, Nemotron-H and Gemma 4. Qwen3.5 is also supported in source. The primary uses BF16 KV, DFlash2 with up to six target rows and 131,072 positions including the reply. One engine generates at a time.
 
 On the 48 GiB M5 Max the [matched 65,536-ID comparison](docs/engine-audit.md#final-build) took **11.457 s on Quench and 12.759 s on oMLX 0.8.6rc2** at the median from request to first correct tool fragment. Both used a loaded Qwen4 model, a cold prompt cache, BF16 KV and DFlash2. The local service leaves an absent parameter description out of the tool schema, giving 65,532 IDs on its version of the request. [Strict task scores](docs/engine-audit.md#task-results) stayed at 22/30 across the previous and deployed Quench configurations.
 

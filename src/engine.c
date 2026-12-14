@@ -405,6 +405,11 @@ static int layer_kinds(const char *directory, uint8_t *kinds, uint32_t *ple_laye
   json_t *config = text_config(directory, &root, error, size);
   if (!config)
     return -1;
+  json_t *oqh = json_object_get(root, "omlx_oqh");
+  if (oqh && json_integer_value(json_object_get(oqh, "version")) != 2) {
+    json_decref(root);
+    return fail(error, size, "Qwen4 requires oQh trellis version 2");
+  }
   const char *bad = unsupported_layout(config);
   if (bad) {
     json_decref(root);

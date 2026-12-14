@@ -4,6 +4,8 @@ The first target is the installed seven-shard **`TokenAI-zer/Qwen4-35B-A3B-ablit
 
 The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](dflash-performance.md) used DFlash2 and NVFP4. The [deployed primary](server.md#local-service) now uses DFlash2 and BF16 KV after the [12,000-ID precision comparison](engine-audit.md#precision-choice). oQ6 fit and throughput are unmeasured.
 
+For Jundot’s mixed-precision trellis exports, see the [oQh v2 layout, validation and comparison](trellis.md). The shard counts, sizes and precision assumptions below describe the TokenAI-zer checkpoints.
+
 ## Checkpoint contract
 
 - **Chat.** The C tokenizer and renderer implement the publisher’s `tiktoken.model` and encoder, reasoning controls and XML tool calls. The checkpoint has no Jinja template. The [server](server.md#qwen4-behaviour-and-limits) uses thinking temperature 0.6 (publisher recommendation 1.0), top-p 0.95 and top-k 20. Thinking off uses 0.7, 0.8, 20 and presence penalty 1.5. The repetition guard can close looping reasoning. Strict EOS masking inside a thought remains a proposal.

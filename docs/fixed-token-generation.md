@@ -2,6 +2,8 @@
 
 `build/quench-generate` accepts a local checkpoint and a nonempty list of token IDs. It prints one JSON result for a greedy request. It does no chat rendering or tokenization. For text and sampling use the [server](server.md).
 
+[Jundot oQh v2 checkpoints](trellis.md) use the same Qwen4 options. Select the original model directory directly. `metal_allocated_bytes` reports the device’s current allocation after generation, separately from the process footprint high-water mark.
+
 ## Choosing a decoding path
 
 The default output budget is eight IDs. The built-in chunk size is 2,048, capped at the prompt length. [Qwen4 tuning](tuning.md) can change the chunk size, MTP depth and DFlash2 verification policy. Use `--no-autotune` to reproduce the built-in settings. The CLI checks `prompt IDs + requested output IDs − 1 ≤ 131,200`. An adapter can impose a smaller limit. The [HTTP budget](server.md#qwen4-behaviour-and-limits) also counts the final output ID, so a prompt filling the context is rejected there.
