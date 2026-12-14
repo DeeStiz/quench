@@ -17,6 +17,10 @@ kernel void delta_gate_partials(device const B *x, device const uchar *codes,
                                 device const FileBF16 *biases,
                                 device float *out, PARAM, GROUP, LANE) {
   uint k = p[0], n = p[1], rows = p[2], width = k / p[4];
+  // Affine groups contain 32, 64 or 128 elements. Each aligned step
+  // of eight K values uses one scale and bias per output column.
+  uint shift = ctz(p[3]);
+  uint groups = k >> shift;
   uint row = g.y * 16, col = g.x * 16;
   uint frag_row = ((lane / 4) & 4) + ((lane / 2) & 3);
   uint frag_col = ((lane / 4) & 2) * 2 + (lane & 1) * 2;
@@ -29,11 +33,16 @@ kernel void delta_gate_partials(device const B *x, device const uchar *codes,
     for (uint tile = 0; tile < 2; ++tile) {
       for (uint j = 0; j < 2; ++j) {
         left[tile].thread_elements()[j] = x[(row + 8 * tile + frag_row) * k + start + frag_col + j];
-        uint index = (col + 8 * tile + frag_col + j) * k + start + frag_row;
-        right[tile].thread_elements()[j] = float(B(fma(float(codes[index]), float(scales[index / p[3]]),
-                                                       float(biases[index / p[3]]))));
+        uint column = col + 8 * tile + frag_col + j;
+        uint index = column * k + start + frag_row;
+        uint group = column * groups + (start >> shift);
+        right[tile].thread_elements()[j] = float(B(fma(float(codes[index]), float(scales[group]),
+                                                       float(biases[group]))));
       }
     }
+    // Finish filling both fragments before the collective. A SIMD-only
+    // barrier still gave intermittent differences under shader validation.
+    threadgroup_barrier(mem_flags::mem_none);
     for (uint y = 0; y < 2; ++y)
       for (uint x = 0; x < 2; ++x)
         simdgroup_multiply_accumulate(acc[y][x], left[y], right[x], acc[y][x]);

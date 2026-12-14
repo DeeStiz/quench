@@ -520,9 +520,24 @@ class StageTest(unittest.TestCase):
                     part.view(mx.uint16) if part.dtype == mx.bfloat16 else part
                 )
         stage = GateProjections(self.d, packed, 0, "linear_attn", {"input": x[None]}, 0)
-        self.d.run()
-        np.testing.assert_array_equal(self.d.read(stage.result, (rows, 2 * n), "uint16"),
-                                      np.asarray(expected.view(mx.uint16)))
+        reference = np.asarray(expected.view(mx.uint16))
+        partial, = [buffers[-1] for kernel, buffers in self.d.graph
+                    if kernel == "delta_gate_partials"]
+        shape = (self.d.sizes[partial] // 4,)
+        # Rare changes in a single tile can vanish in the final BF16 rounding.
+        # Check the partial sums across dispatches as well as the MLX result.
+        for run in range(32):
+            self.d.view(partial, shape, "uint32").fill(0x7fc00000)
+            self.d.view(stage.result, reference.shape, "uint16").fill(0xffff)
+            self.d.run()
+            actual = self.d.view(stage.result, reference.shape, "uint16")
+            np.testing.assert_array_equal(actual, reference, err_msg=f"gates, run {run}")
+            sums = self.d.view(partial, shape, "uint32")
+            if run == 0:
+                self.assertTrue(np.isfinite(sums.view(np.float32)).all())
+                first = sums.copy()
+            else:
+                np.testing.assert_array_equal(sums, first, err_msg=f"partials, run {run}")
 
     def test_barrier_plan_follows_buffer_hazards(self):
         sig = kernel_signatures()
