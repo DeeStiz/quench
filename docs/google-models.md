@@ -54,3 +54,9 @@ The [isolated GPU test](../tests/gemma4_test.py) ran Quench and MLX-LM sequentia
 At a 128-row chunk size the local ring wraps at 1,151 rows. Additional splits at 1,023, 1,025 and 1,129 gave the same answer. The fixed CLI matched the engine for all 32 IDs with drafting off. Cancellation, retry, same-seed sampling, top-k one, invalid IDs, capacity overflow, mismatched window size and NVFP4 rejection passed. A separate 2,048-position server returned the same direct and streamed answer, emitted reasoning when requested and rejected tools and image input.
 
 These are correctness fixtures. Larger contexts, open-ended answer quality, sustained speed and memory pressure during long conversations remain unmeasured. The Qwen4 tool timings elsewhere in this repository apply only to Qwen4.
+
+## Live service check
+
+On December 14 the [#182 build](https://github.com/DeeStiz/quench/pull/182) added `gemma-4-12B-it-4bit` as the fifth entry on port 8090. Explicit loading selected Gemma at 65,536 positions with BF16 KV and no drafter. The greedy capital-of-France request returned `Paris` and stopped after two generated IDs. Explicit loading then switched back to the original Qwen4.
+
+The new shader library changed the [tuning cache key](tuning.md#how-choices-are-made). The original Qwen4 initially reported the fallback cap of eight DFlash2 rows. A fresh deep BF16 calibration with the installed DFlash2 drafter reproduced the reference IDs at four, six and eight rows. The trials took 1.0274, 0.9505 and 0.9452 seconds respectively. Eight missed the required 3% gain over six. After restart, health returned OK and the active Qwen4 catalog entry reported 131,072 positions, BF16 KV and a six-row cap. This was a configuration and switching check. The 65,536-ID Qwen4 tool benchmark was not repeated.
