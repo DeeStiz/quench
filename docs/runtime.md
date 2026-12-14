@@ -17,6 +17,12 @@ The first three adapters have BF16 and NVFP4 KV paths. The Qwen3.5 adapter rejec
 
 For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.
 
+## Adding a model
+
+For a new export of a supported architecture, check the tokenizer, tensor axes and optional heads before registering it. [Swift Qwen4](swift-qwen4.md) reused an existing adapter. A new architecture requires [dispatch and capability declarations](../src/adapter.h), generator defaults, a tokenizer format and separate server policy. See the [Google model handoff](google-models.md) for code locations, negative tests and the distinction between serving a local checkpoint and forwarding to a provider.
+
+The [service catalog](server.md#local-service) is a set of registrations. Two entries can use the same adapter. A missing registration says nothing about support in the build. The proposed importer, storage and scheduling strategies below go beyond the [implemented engine](native-engine.md).
+
 ## Import and planning goals
 
 Remote inspection, cost estimates, general weight conversion and a unified `quench run` command are proposals. Today the Qwen4 engine maps existing packed shards and reads PLE rows as needed. The planned import sequence follows.

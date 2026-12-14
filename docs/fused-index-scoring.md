@@ -1,8 +1,8 @@
 # Fused index scoring
 
-> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+> [Historical stage gate](experiments.md#early-stage-gates). For the subsequent selection changes see [sparse index selection](adapter-qualification.md#sparse-index-selection).
 
-**Step 3 stays on hold.** Summing the indexer's four heads inside 32x128 scoring tiles cuts native sparse attention by about 1.4 ms at 32,768 incoming tokens and 3 ms at 63,488. Back to back, native now leads pinned oMLX by 1.2 to 1.4 ms at both offsets; it is still 0.6 ms behind on the first chunk. Preloading keys and values in `attention_selected` was measured and not kept. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Dense attention](dense-attention.md)
+**Decision at the time.** Hold Step 3. Summing the indexer's four heads inside 32x128 scoring tiles cuts native sparse attention by about 1.4 ms at 32,768 incoming tokens and 3 ms at 63,488. Back to back, native now leads pinned oMLX by 1.2 to 1.4 ms at both offsets; it is still 0.6 ms behind on the first chunk. Preloading keys and values in `attention_selected` was measured and not kept. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Dense attention](dense-attention.md)
 
 ## What changed
 

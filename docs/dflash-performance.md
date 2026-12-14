@@ -2,6 +2,8 @@
 
 This report covers [PR #117](https://github.com/DeeStiz/quench/pull/117). For binary defaults and the local service configuration see [the server guide](server.md#local-service).
 
+The [verification report](qwen4-verification.md) covers the later reduction-order and boundary fixes. For profiling both heads use [the updated submission path](engine-audit.md#measuring-speculative-decoding).
+
 ## What changed
 
 - The draft attention cache holds the 2,048 most recent positions. RoPE still uses absolute positions. At capacity 65,536, five layers × K and V × two heads × 128 BF16 values now reserve **10 MiB** instead of **320 MiB**. Below 2,048 positions the fixed ring can cost more. This is allocation arithmetic. Each rolling-state snapshot, including parked save points, now includes a 10 MiB ring image.
@@ -41,7 +43,7 @@ Two fresh loaded native servers received a cold request followed by the same req
 | 1 | 20.330 | 0.206 | 20.07 | 2,965 | 493 | 12,095 |
 | 2 | 22.004 | 0.214 | 21.74 | 2,969 | 422 | 0 |
 
-The 12 s cold target remains unmet. Thermal state was 1 throughout the samples. Footprint was measured at engine return, so peaks may be higher. The earlier instrumented build with duplicate parking took 1.047 s warm, including 0.83 s parking about 1 GiB. The final runs parked zero bytes. Prefill dominates cold latency. Next, time the routed expert kernels and sparse attention per chunk at long context.
+This build missed 12 s cold. The [later matched BF16 runs](engine-audit.md#final-build) met the target in all four pairs. Thermal state was 1 throughout the samples. Footprint was measured at engine return, so peaks may be higher. The earlier instrumented build with duplicate parking took 1.047 s warm, including 0.83 s parking about 1 GiB. The final runs parked zero bytes. Prefill dominates cold latency. Next, time the routed expert kernels and sparse attention per chunk at long context.
 
 ## Fixed-token comparisons
 

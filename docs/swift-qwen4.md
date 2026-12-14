@@ -2,6 +2,8 @@
 
 December 12, 2026. Swift runs in the existing Qwen4 adapter. The checkpoint changes model behavior. Changing the drafter or reasoning setting is a separate experiment.
 
+The [later verifier](qwen4-verification.md) resolved the width differences on the tested fixtures. The [local catalog](server.md#local-service) keeps Swift as an NVFP4 alternate with a four-row cap. The primary uses BF16 with six. See [strict task results](engine-audit.md#task-results) before comparing scores across builds.
+
 ## Reproduce
 
 Use the [exclusive GPU procedure](../AGENTS.md) and `make build/quench-server build/quench-generate build/chat_cli build/stages.metallib`. Keep the original checkpoint. The two models are too large to run together on this 48 GiB machine.
@@ -50,7 +52,7 @@ One fresh server per configuration, in table order. Use the [pinned tool procedu
 | Original DFlash2 default | 14.885 | 0.161 | 2837 | 0 → 1 |
 | Swift DFlash2 default | 15.470 | 0.168 | 2836 | 1 → 1 |
 
-No host swapouts during these cold requests. Thermal differences and one pair per arm preclude ranking them. The 12-second target remains open.
+No host swapouts during these cold requests. Thermal differences and one pair per arm preclude ranking them. Neither checkpoint met 12 seconds in this trial. The [later matched comparison](engine-audit.md#final-build) met it on the original checkpoint.
 
 ## Task completion
 

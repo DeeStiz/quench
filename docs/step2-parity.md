@@ -1,8 +1,8 @@
 # Step 2 results on the M5 Max
 
-> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+> [Historical stage gate](experiments.md#early-stage-gates). Numerical parity passed here. The [typed loader](speed-experiments.md#full-backbone-read-only-mapping) subsequently qualified the route to generation.
 
-**Hold before Step 3.** All 20 oQ4 cases passed the original tolerance across 100 timed pairs. Pinned oMLX reproduced the frozen outputs on all 120 calls including warmups. Eighteen cases matched every output bit. The four-token tail had 3,169 differing attention output values and two differing MLP hyper-connection values, all within tolerance. Every outgoing cache field matched exactly. The native median exceeded the reference in 19 cases. [Decision criteria](benchmarks.md#kernel-gate)
+**Decision at the time.** Hold Step 3. All 20 oQ4 cases passed the original tolerance across 100 timed pairs. Pinned oMLX reproduced the frozen outputs on all 120 calls including warmups. Eighteen cases matched every output bit. The four-token tail had 3,169 differing attention output values and two differing MLP hyper-connection values, all within tolerance. Every outgoing cache field matched exactly. The native median exceeded the reference in 19 cases. [Decision criteria](benchmarks.md#kernel-gate)
 
 ## Correctness fixes
 
@@ -55,7 +55,7 @@ The separate 32K diagnostic repeatedly submitted a complete warm graph for four 
 
 At 32K, the isolated DeltaNet QKV projection took 4.68 ms. Its recurrent scan took 1.14 ms. The three routed-expert projections took 2.31, 2.22 and 2.20 ms, while scatter took 0.18 ms. The shared packed-weight projection kernel is the first optimization target across both stages. Its current 32-by-32 output tiles each unpack weights again for every 64 input channels. A larger tile or fused gate/up projection can be tested against the same saved inputs. Distinguishing memory stalls from tensor-unit occupancy requires GPU counters.
 
-## What still blocks the forward pass
+## What blocked the forward pass at this stage
 
 The gate times resident inputs in one representative linear-attention layer and one sparse-attention layer. This model has 30 linear-attention layers and 10 full-attention layers, with MoE and hyper-connections throughout. PLE reads, persistent weight and cache management, graph submission across layers, and token generation are outside these timings. The native command encoder also fences every dispatch and waits after each stage. Isolated stage timings cannot establish native tokens/s or how much work can overlap in a serving request.
 

@@ -1,8 +1,8 @@
 # Barriers only on buffer hazards
 
-> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+> [Historical stage gate](experiments.md#early-stage-gates). This trial reduced dispatch dependencies. The later [DeltaNet correction](engine-audit.md#deltanet-gate-reproducibility) concerns execution order within a threadgroup.
 
-**Step 3 stays on hold.** The native graph now keeps a dispatch barrier only where a dispatch depends on an earlier one. That removes a quarter to a half of each stage's barriers with bit-identical outputs, but saves little GPU time: about 0.1 ms per full-chunk DeltaNet stage and 0.04 to 0.07 ms per stage on the four-row tail, roughly 3 to 4 ms per 2,048-token chunk. The [chained probe](chained-layers.md) that dropped every barrier in the hyper-connection and DeltaNet stages saved 0.6 to 0.7 ms per DeltaNet layer by racing work that is in fact serial. [Step 2 decision rules](benchmarks.md#kernel-gate)
+**Decision at the time.** Hold Step 3. The native graph now keeps a dispatch barrier only where a dispatch depends on an earlier one. That removes a quarter to a half of each stage's barriers with bit-identical outputs, but saves little GPU time: about 0.1 ms per full-chunk DeltaNet stage and 0.04 to 0.07 ms per stage on the four-row tail, roughly 3 to 4 ms per 2,048-token chunk. The [chained probe](chained-layers.md) that dropped every barrier in the hyper-connection and DeltaNet stages saved 0.6 to 0.7 ms per DeltaNet layer by racing work that is in fact serial. [Step 2 decision rules](benchmarks.md#kernel-gate)
 
 ## What changed
 

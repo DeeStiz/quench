@@ -1,9 +1,12 @@
 # Step 2 handoff
 
+[Early stage gates](experiments.md#early-stage-gates) trace how loading qualified despite the compute timings. [Integrated verification](engine-audit.md#integrated-verification) repeated stage accuracy on later builds without reopening the loader decision.
+
 Since this handoff, the native engine (`build/quench-generate`) runs the qualified backbone and optional MTP head in C and Metal; see [current status](current-status.md). The generation loader passed five warm-file-cache pairs with byte-safe packed-weight reads and aligned storage for typed operands. The earlier Step 2 reports below preserve the measurements that led to implementation. [Current fixed-token results and commands](fixed-token-generation.md) · [Original loading gate](speed-experiments.md#full-backbone-read-only-mapping)
 
 ## Earlier Step 2 run
- On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
+
+On December 7, 2026 the M5 Max reproduced the passing oQ4 kernel gate from a fresh build of `8876fad`. All 20 stage/offset cases passed in both full runs. The native median was slower than pinned oMLX in 19 of 20 cases in each run. At that point neither performance route had qualified. [Step 2 decision rules](benchmarks.md#kernel-gate)
 
 ## What passed
 

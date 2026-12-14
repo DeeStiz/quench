@@ -70,6 +70,8 @@ global NVFP4 setting and parking budget for the primary model. The primary's
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
 
+The December 14 catalog check showed the original Qwen4 active. Qwen3.5 requires a separate registration. In [the catalog implementation](../src/server_main.c), `quench.capabilities` describes adapter features with image input filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
+
 For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
 [sampling defaults](#qwen4-behaviour-and-limits) to the active model when
 a request omits the sampling fields.
@@ -209,6 +211,8 @@ On December 12, 2026 both modes repaired page rounding and ring indexing over 65
 
 ### Inkling-2-Loop
 
+When testing reuse, fork a conversation, overwrite its suffix, then request the first branch again. [The branch regression](engine-audit.md#inkling-branches) showed that a full cache hit could replay the wrong list. Inkling now drops snapshots beyond the fork before writing new global attention rows.
+
 Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is specific to Qwen4.
 
 For Inkling, `enable_thinking: false` sets the template’s effort level to zero. The model can still emit reasoning before the answer. A short `max_tokens` budget can run out during reasoning and leave `content` empty. Check `finish_reason` and allow more tokens if it is `length`.
@@ -299,6 +303,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** Qwen4 starts from an [empty prefix](native-engine.md#empty-prefix-resets) without clearing the full cache.
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
+- **Sampled retries.** An exact prompt snapshot needs scores to sample its first output. [If score allocation failed](engine-audit.md#qwen4-sampled-retries), Quench skips that exact snapshot for sampling. Greedy retries and longer prompts can still use its rolling state.
 - **Prefix reuse.** The resident state covers the prompt and all but the last output ID. The engine also keeps snapshots for the four most recent prompts. It resumes at the deepest matching prefix. Only one conversation holds the device attention caches.
 - **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM. Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. If a short request will leave complete pages untouched, Quench [delays the copies](engine-audit.md#keeping-untouched-pages-in-place) until another request needs to write there. The byte limit still covers the reserved space. Other rows and rolling state stay private. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](qwen4-sparse-trials.md).
 - **Returning to a prompt.** When there is room under the byte limit, the server also keeps the longest eligible prompt snapshot with its saved scores. An exact match can [reuse the whole prompt after another conversation](engine-audit.md#returning-to-a-long-prompt). Quench regenerates the answer. Greedy retries with the same budget can replace the old suffix. Sampling and changed budgets keep that continuation available. If the server needs space for another conversation, it can release this optional snapshot first.
@@ -310,7 +315,7 @@ connectors share preprocessing, the encoder and merged patch positions.
   - accepted of proposed drafts, then the copied drafts alone (accepted of proposed, and their blocks), and decode GPU time per token;
   - the parked conversations and how many prompt IDs the request shares with a held one.
 
-  At 36,000 tokens decode GPU time is about 8.8 ms a token, against 5.5 on short prompts, so long-context decoding is limited by GPU work rather than host time. Attention over the selected keys (see [current status](current-status.md#experiments-and-findings)) has since reduced it.
+  At 36,000 tokens decode GPU time is about 8.8 ms a token, against 5.5 on short prompts, so long-context decoding is limited by GPU work rather than host time. Attention over the selected keys (see [current status](qwen4-history.md#experiments-and-findings)) has since reduced it.
 
 ### Idle wake-up
 

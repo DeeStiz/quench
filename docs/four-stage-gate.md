@@ -1,5 +1,7 @@
 # Qwen4 oQ4 native stage results
 
+For the sequence from one passing case through 20/20 and loader qualification see [early stage gates](experiments.md#early-stage-gates).
+
 This was the first full comparison. The [parity fixes](step2-parity.md) and [clean-checkout repeat](step2-handoff.md) record the subsequent results.
 
 **Initial decision.** The native implementation exceeded the frozen numerical tolerance in 19 of 20 stage/offset cases. Pinned oMLX returned the captured bytes for every field on all 120 invocations, including warmups. Native median dispatch and completion took longer in every case. Neither Step 2 route qualifies. [Gate criteria](benchmarks.md#kernel-gate)

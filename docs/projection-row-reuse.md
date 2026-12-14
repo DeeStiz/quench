@@ -1,10 +1,10 @@
 # Projection row reuse
 
-> Historical stage-gate report: the hold and open-work statements below describe this measurement, not the current implementation. See [current status](current-status.md).
+> [Historical stage gate](experiments.md#early-stage-gates). See the [later short-row sweep](m5-small-rows.md) for decode and verification shapes.
 
 The [staged projection kernel](staged-projection.md) has replaced the kernels described here.
 
-**Step 3 stays on hold.** Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and cut its warm GPU time from 7.9 ms to 6.9 ms. At every offset, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
+**Decision at the time.** Hold Step 3. Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and cut its warm GPU time from 7.9 ms to 6.9 ms. At every offset, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
 
 ## What changed
 

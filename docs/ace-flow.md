@@ -2,6 +2,8 @@
 
 [quench-music](ace-music.md) uses the CPU contract, condition and timeline modules. Both the standalone DiT and the integrated pipeline link the flow solver. The checks below require no GPU inference.
 
+The [integrated checks](ace-music.md#validation-levels) distinguish CPU timeline agreement from synthetic GPU replay and real audio. Reuse the same codes and noise when isolating [projection changes](adapter-qualification.md#full-music-pipeline).
+
 ```sh
 export ACE_REF="$HOME/Worktrees/ace-music-ref"  # upstream commit 7a470387
 make ace-test
