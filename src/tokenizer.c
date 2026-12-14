@@ -534,7 +534,8 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       const char *text_type = json_string_value(
           json_object_get(json_object_get(cfg, "text_config"), "model_type"));
       int q35 = (type && (!strcmp(type, "qwen3_5") || !strcmp(type, "qwen3_5_text"))) ||
-                (text_type && !strcmp(text_type, "qwen3_5_text"));
+                (text_type && !strcmp(text_type, "qwen3_5_text")) ||
+                (type && !strcmp(type, "fish_omni"));
       t->format = type && !strcmp(type, "nemotron_h") ? QT_FORMAT_NEMOTRON_H
                   : type && !strcmp(type, "gemma4_unified") ? QT_FORMAT_GEMMA4
                   : q35 ? QT_FORMAT_QWEN35 : QT_FORMAT_INKLING2;

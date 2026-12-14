@@ -2,6 +2,8 @@
 
 `build/quench-server` serves OpenAI-compatible chat completions from local checkpoints. By default it handles one request at a time. With `--parallel N` (1–8), workers can receive HTTP requests concurrently and answer health checks while a worker is free. Ready requests queue in ticket order for one engine. Generation, streaming and model changes remain serialized. See [Qwen4 tuning and overrides](tuning.md) for first startup and manual settings. Tokenization, rendering, generation and streamed response parsing run natively. The [adapter matrix](runtime.md#running-a-model) lists the formats supported for chat.
 
+For [spoken replies](speech.md), use `build/quench-speech --gemma input.wav output.wav` with the registered Gemma checkpoint. The local client synthesizes the response. The standalone Fish path does not use this server.
+
 ## Run
 
 For a standalone instance on a free GPU, use the following commands. On the shared Mac, check the [local service](#local-service) first and follow the [GPU procedure](../AGENTS.md) before launching a second process.

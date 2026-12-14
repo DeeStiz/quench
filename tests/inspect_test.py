@@ -59,6 +59,16 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["payload_bytes"],
                          {"backbone": 2, "mtp": 0, "ple": 0, "vision": 4, "audio": 2})
 
+    def test_fish_towers(self):
+        names = ["model.language_model.norm.weight", "audio_encoder.conv_out.weight", "lm_head.weight"]
+        self.index(dict.fromkeys(names, SHARD))
+        self.shard({name: {"dtype": "BF16", "shape": [1], "data_offsets": [2*i, 2*i+2]}
+                    for i, name in enumerate(names)}, bytes(6))
+        result = self.run_inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["payload_bytes"],
+                         {"backbone": 4, "mtp": 0, "ple": 0, "vision": 0, "audio": 2})
+
     def test_backbone_manifest_exports_file_offsets(self):
         self.index({WEIGHT: SHARD, HEAD: SHARD})
         payload = b"abcd"

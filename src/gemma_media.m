@@ -1,5 +1,6 @@
 // Local-only Gemma Unified inputs. No paths or external media references.
 #include "vision_input.h"
+#include "pcm_input.h"
 #import <AVFoundation/AVFoundation.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -18,12 +19,6 @@ static NSData *payload(json_t *v, const char *prefix) {
                           options:0];
   return d.length && d.length <= MAX_BYTES ? d : nil;
 }
-static uint32_t le16(const uint8_t *b) { return b[0] | (b[1] << 8); }
-static uint32_t le32(const uint8_t *b) { return le16(b) | (le16(b + 2) << 16); }
-static float sample(const uint8_t *p, unsigned channels) {
-  float y = (int16_t)le16(p) / 32768.f;
-  return channels == 1 ? y : (y + (int16_t)le16(p + 2) / 32768.f) * .5f;
-}
 // Interleaved mono or stereo PCM16. Downmix and resample to 16 kHz.
 static int wav(json_t *v, qv_image *im, void **out) {
   NSData *data;
@@ -34,50 +29,14 @@ static int wav(json_t *v, qv_image *im, void **out) {
     data = payload(json_object_get(v, "data"), "");
   } else
     data = payload(v, "data:audio/wav;base64,");
-  const uint8_t *p = data.bytes;
-  size_t len = data.length;
-  if (len < 44 || memcmp(p, "RIFF", 4) || memcmp(p + 8, "WAVE", 4) ||
-      le32(p + 4) != len - 8)
+  float *x = NULL;
+  int samples = qa_pcm16_input(data.bytes, data.length, &x);
+  if (samples < 0)
     return -1;
-  unsigned channels = 0, rate = 0;
-  for (size_t i = 12; i + 8 <= len;) {
-    size_t n = le32(p + i + 4);
-    if (n > len - i - 8)
-      return -1;
-    const uint8_t *q = p + i + 8;
-    if (!memcmp(p + i, "fmt ", 4)) {
-      if (n < 16 || le16(q) != 1 || le16(q + 14) != 16)
-        return -1;
-      channels = le16(q + 2);
-      rate = le32(q + 4);
-      if (!channels || channels > 2 || rate < 8000 || rate > 96000 ||
-          le16(q + 12) != 2 * channels)
-        return -1;
-    } else if (!memcmp(p + i, "data", 4)) {
-      if (!channels || !n || n % (2 * channels))
-        return -1;
-      size_t frames = n / (2 * channels);
-      if (frames > 30 * rate)
-        return -1;
-      size_t samples = (frames * 16000 + rate - 1) / rate;
-      im->height = 1;
-      im->width = (samples + 639) / 640;
-      float *x = calloc(im->width * 640, sizeof *x);
-      if (!x)
-        return -1;
-      for (size_t j = 0; j < samples; j++) {
-        size_t a = j * rate / 16000;
-        float t = (j * rate % 16000) / 16000.f;
-        size_t b = a + 1 < frames ? a + 1 : a;
-        x[j] = (1 - t) * sample(q + 2 * channels * a, channels) +
-               t * sample(q + 2 * channels * b, channels);
-      }
-      *out = x;
-      return 0;
-    }
-    i += 8 + n + (n & 1);
-  }
-  return -1;
+  *out = x;
+  im->height = 1;
+  im->width = (samples + 639) / 640;
+  return 0;
 }
 
 typedef struct {
