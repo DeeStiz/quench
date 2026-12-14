@@ -108,6 +108,12 @@ Use the exact catalog ID. Gemma accepts [inline images, speech and video](google
 and [function calls and results](google-models.md#tool-calling). The server verifies
 copy drafts and reuses [live text prefixes](google-models.md#reuse-and-speculative-decoding).
 Media prompts always start fresh.
+On [long prompts](google-models.md#long-prompts-in-opencode), streaming replies include
+`: prefill completed/total` SSE comments between chunks. Ignore comment lines when
+parsing JSON. They carry no generated tokens and OpenCode can hide them while
+waiting for content. Check the Quench log for progress. A disconnected reader
+can stop Gemma at a chunk boundary once a write fails.
+
 Thinking defaults off. Set `enable_thinking` to true for a separate reasoning
 channel. Use temperature zero for greedy output. Sampling defaults to temperature
 1, top-k 64, top-p 0.95 and zero presence penalty.

@@ -33,12 +33,16 @@ enum {
   L = 48,
   HEADS = 16,
   WINDOW = 1024,
-  MAX_OPS = 1280
+  MAX_OPS = 1280,
+  PARTS = 256,
+  GLOBAL_RECORD = 512 + 2
 };
 static const qd_signature signatures[] = {
     {"gemma_embed_scale", 2, 1, 0}, {"gemma_residual", 3, 1, 0},
     {"gemma_geglu", 2, 1, 0},       {"gemma_softcap", 1, 1, 0},
     {"gemma_norm", 3, 4, 0},        {"gemma_append", 4, 12, 0},
+    {"gemma_global_prefill", 5, 8, 0}, {"gemma_local_prefill", 5, 8, 0},
+    {"gemma_global_parts", 4, 8, 0}, {"gemma_global_merge", 2, 2, 0},
     {"gemma_attention", 5, 8, 0},   {"gemma_pick", 2, 2, 0}};
 
 typedef struct {
@@ -56,7 +60,7 @@ typedef struct {
   uint32_t *history;
   uint16_t *saved;
   uint32_t ids, x, hidden, q, k, v, qr, kr, vr, context, update, gate, up, last,
-      logits, pairs, token;
+      logits, pairs, token, partial;
   uint64_t scratch;
   int opened, failed;
   double bind_s, prewarm_s, gpu_s, *times;
@@ -218,7 +222,9 @@ static int state(gemma *e, uint64_t limit) {
     l->kc = k;
     l->vc = v;
   }
-  uint32_t m = e->chunk;
+  // The packed projection writes complete 16-row fragments, including
+  // the tail. Only real rows reach normalization, attention and the cache.
+  uint32_t m = (e->chunk + 15u) & ~15u;
   struct {
     uint32_t *handle;
     size_t bytes;
@@ -237,6 +243,7 @@ static int state(gemma *e, uint64_t limit) {
                  {&e->gate, m * FF * 2},
                  {&e->up, m * FF * 2},
                  {&e->last, H * 2},
+                 {&e->partial, e->cap > 2048 ? PARTS * HEADS * GLOBAL_RECORD * 4 : 4},
                  {&e->logits, V * 2 * (e->limit + 1)},
                  {&e->pairs, V / Q35_ARGMAX_SPAN * 8},
                  {&e->token, 4 * (e->limit + 1)}};
@@ -259,6 +266,20 @@ static int state(gemma *e, uint64_t limit) {
   q35_emit(&g, kernel, b, sizeof(b) / 4, p, sizeof(p) / 4, x, y, 1, 256)
 #define NORM(in, w, out, d, h, rot, bare)                                      \
   EMIT("gemma_norm", B(in, w, out), B(d, h, rot, bare, pos), h, m)
+
+// Every Gemma block projection is group-64 Q4 with K and N divisible by
+// 64. Keep the original reduction for decoding and short verification.
+static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                    uint32_t k, uint32_t n, uint32_t m) {
+  if (m < 16) {
+    q35_matrix_linear(g, x, w, y, k, n, m);
+    return;
+  }
+  uint32_t rows = (m + 15u) & ~15u;
+  q35_emit(g, "affine_staged_q4",
+           B(x, w.weight, w.scales, w.biases, y, x, x), 7,
+           B(k, n, rows, 64, 0, 1), 6, n / 64, (rows + 63) / 64, 1, 128);
+}
 
 static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
                    uint32_t head, const qv_prompt *vision) {
@@ -289,27 +310,42 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
     layer *l = e->layers + i;
     uint32_t d = full(i) ? 512 : 256, heads = full(i) ? 1 : 8, kv = d * heads;
     NORM(e->x, l->input, e->hidden, H, 1, 0, 0);
-    q35_matrix_linear(&g, e->hidden, l->q, e->q, H, HEADS * d, m);
-    q35_matrix_linear(&g, e->hidden, l->k, e->k, H, kv, m);
+    project(&g, e->hidden, l->q, e->q, H, HEADS * d, m);
+    project(&g, e->hidden, l->k, e->k, H, kv, m);
     if (!full(i))
-      q35_matrix_linear(&g, e->hidden, l->v, e->v, H, kv, m);
+      project(&g, e->hidden, l->v, e->v, H, kv, m);
     NORM(e->q, l->qn, e->qr, d, HEADS, 1, 0);
     NORM(e->k, l->kn, e->kr, d, heads, 1, 0);
     // Global K and V share the projection, before K normalization and RoPE.
     NORM(full(i) ? e->k : e->v, l->kn, e->vr, d, heads, 0, 1);
     EMIT("gemma_append", B(e->kr, e->vr, l->kc, l->vc), B(kv, m, pos, l->slots),
          m * kv / 256, 1);
-    EMIT("gemma_attention", B(e->qr, l->kc, l->vc, e->context, e->ends),
-         B(d, heads, pos, l->slots), HEADS, m);
-    q35_matrix_linear(&g, e->context, l->o, e->update, HEADS * d, H, m);
+    if (full(i) && m < 16 && pos >= 2048) {
+      // Divide the fixed scratch budget among the incoming verification
+      // rows. Each partition sees at least one key, even for the first row.
+      uint32_t parts = PARTS / m;
+      if (parts > (pos + 127) / 128)
+        parts = (pos + 127) / 128;
+      q35_emit(&g, "gemma_global_parts", B(e->qr, l->kc, l->vc, e->partial),
+               4, B(pos, parts), 2, HEADS, parts, m, 32);
+      EMIT("gemma_global_merge", B(e->partial, e->context), B(parts), HEADS, m);
+    } else if (m < 16) {
+      EMIT("gemma_attention", B(e->qr, l->kc, l->vc, e->context, e->ends),
+           B(d, heads, pos, l->slots), HEADS, m);
+    } else {
+      q35_emit(&g, full(i) ? "gemma_global_prefill" : "gemma_local_prefill",
+               B(e->qr, l->kc, l->vc, e->context, e->ends), 5,
+               B(pos, m, l->slots), 3, HEADS, (m + 15) / 16, 1, d / 4);
+    }
+    project(&g, e->context, l->o, e->update, HEADS * d, H, m);
     NORM(e->update, l->post, e->hidden, H, 1, 0, 0);
     EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 0),
          m * H / 256, 1);
     NORM(e->x, l->pre_ff, e->hidden, H, 1, 0, 0);
-    q35_matrix_linear(&g, e->hidden, l->gate, e->gate, H, FF, m);
-    q35_matrix_linear(&g, e->hidden, l->up, e->up, H, FF, m);
+    project(&g, e->hidden, l->gate, e->gate, H, FF, m);
+    project(&g, e->hidden, l->up, e->up, H, FF, m);
     EMIT("gemma_geglu", B(e->gate, e->up), B(m * FF), m * FF / 256, 1);
-    q35_matrix_linear(&g, e->gate, l->down, e->update, FF, H, m);
+    project(&g, e->gate, l->down, e->update, FF, H, m);
     NORM(e->update, l->post_ff, e->hidden, H, 1, 0, 0);
     EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 1),
          m * H / 256, 1);
@@ -475,6 +511,11 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       return -1;
     e->times[r->chunks++] = now() - t;
     pos = end;
+    if (pos < q->count && q->prefill_progress &&
+        q->prefill_progress(q->context, pos, q->count)) {
+      e->failed = 0;
+      return 0; // A cancelled request leaves no valid prefix or logits.
+    }
   }
   if (q->reuse && !q->vision) {
     memcpy(e->saved, stage_data(e->logits), V * 2);
@@ -621,6 +662,8 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   if (o->prewarm) {
     t = now();
     const char *kernels[] = {
+        "gemma_global_parts", "gemma_global_merge",
+        "gemma_global_prefill", "gemma_local_prefill", "affine_staged_q4",
         "q35_affine_embed", "q35_affine_linear", "q35_copy",
         "q35_argmax",       "gemma_norm",        "gemma_append",
         "gemma_attention",  "gemma_residual",    "gemma_embed_scale",

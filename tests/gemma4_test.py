@@ -212,13 +212,112 @@ def speculation():
     assert cli["generated_ids"] == outputs[0][0] and cli["mtp"]["copy_accepted"] > 0
 
 
+def attention_tiles():
+    """Check full and wrapped KV, padded queries and bidirectional image spans."""
+    from qwen35_ops_test import Device, U32, bf16_float
+    rng = np.random.default_rng(7361)
+    dev = Device("build/stage_device.dylib", "build/stages.metallib")
+    try:
+        for d, past, count in [(256, 0, 17), (256, 2143, 45), (512, 0, 31), (512, 3011, 33)]:
+            local = d == 256
+            heads = 8 if local else 1
+            slots = min(past + count, 1023 + count) if local else past + count
+            def random(shape, scale=1.):
+                a = rng.standard_normal(shape, dtype=np.float32) * np.float32(scale)
+                return (a.view(np.uint32) >> 16).astype(np.uint16)
+            q = random((count, 16, d), d**-.5)
+            k, v = [random((slots, heads, d)) for _ in range(2)]
+            ends = np.zeros(count, dtype=np.uint32)
+            ends[2:17] = past + 17
+            out = dev.buffer(nbytes=q.nbytes)
+            buffers = (U32 * 5)(dev.buffer(q), dev.buffer(k), dev.buffer(v), out, dev.buffer(ends))
+            params = (U32 * 8)(past, count, slots)
+            name = b"gemma_local_prefill" if local else b"gemma_global_prefill"
+            assert dev.lib.stage_op_with_read_mask(name, buffers, 5, params, 16,
+                                                   (count+15)//16, 1, d//4, 23) == 0
+            assert dev.lib.stage_run_range(0, 1) >= 0
+            dev.lib.stage_truncate_ops(0)
+            got = bf16_float(dev.read(out, np.uint16)).reshape(q.shape)
+            assert np.isfinite(got).all()
+            q, k, v = map(bf16_float, (q, k, v))
+            # Include the last row of each tile and the unaligned tail.
+            for row in sorted({0, 2, 15, 16, count-1}):
+                last = past + row + 1
+                lower = max(0, last-1024) if local else 0
+                upper = max(last, int(ends[row])) if local else last
+                indices = np.arange(lower, upper) % slots
+                for h in (0, 1, 7, 15):
+                    kv = h * heads // 16
+                    score = k[indices, kv] @ q[row, h]
+                    prob = np.exp(score - score.max())
+                    expected = (prob / prob.sum()) @ v[indices, kv]
+                    np.testing.assert_allclose(got[row, h], expected, rtol=.01, atol=.003)
+            if not local and past:
+                for rows, parts in [(1, 256), (8, 24), (15, 17)]:
+                    partial = dev.buffer(nbytes=rows * 16 * parts * 514 * 4)
+                    args = (U32 * 4)(*buffers[:3], partial)
+                    assert dev.lib.stage_op_with_read_mask(
+                        b"gemma_global_parts", args, 4, (U32 * 8)(past, parts),
+                        16, parts, rows, 32, 7) == 0
+                    assert dev.lib.stage_op_with_read_mask(
+                        b"gemma_global_merge", (U32 * 2)(partial, out), 2,
+                        (U32 * 8)(parts), 16, rows, 1, 256, 1) == 0
+                    assert dev.lib.stage_run_range(0, 2) >= 0
+                    dev.lib.stage_truncate_ops(0)
+                    merged = bf16_float(dev.read(out, np.uint16)).reshape(q.shape)
+                    np.testing.assert_allclose(merged[:rows], got[:rows], rtol=.015, atol=.003)
+            print("attention passed", d, past, count, flush=True)
+    finally:
+        dev.lib.stage_close()
+
+
+def long_prompt(request):
+    # Simulate a large OpenCode transcript without using private chat data.
+    text = "".join(f"Depot {i:04d} has {(i*73+19)%10000:04d} units.\n" for i in range(2400))
+    args = dict(stream=True, stream_options={"include_usage": True}, max_tokens=16)
+    question = text + "How many units does depot 0105 have? Return only the integer."
+    args["messages"] = [dict(role="user", content=question)]
+    # Cancel after one chunk, then resubmit the identical request. If
+    # prefill ran to completion, the cold retry below would be a cache hit.
+    with request(**args) as r:
+        assert next(line for line in r if line.startswith(b": prefill ")).startswith(b": prefill 2048/")
+    for repeat in (False, True):
+        began = time.monotonic()
+        progress, answer, usage, first = [], "", None, None
+        with request(**args) as r:
+            for line in r:
+                if line.startswith(b": prefill "):
+                    progress.append(tuple(map(int, line.split()[-1].split(b"/"))))
+                    continue
+                if not line.startswith(b"data: "):
+                    continue
+                if line.strip() == b"data: [DONE]":
+                    break
+                event = json.loads(line[6:])
+                if event.get("usage"):
+                    usage = event["usage"]
+                for choice in event["choices"]:
+                    answer += choice["delta"].get("content") or ""
+                    if first is None and answer:
+                        first = time.monotonic() - began
+            else:
+                raise AssertionError("stream ended before [DONE]")
+        n = usage["prompt_tokens"]
+        cached = usage["prompt_tokens_details"]["cached_tokens"]
+        print("long", n, cached, repr(answer), "first content", first, flush=True)
+        assert 35000 <= n <= 55000 and answer.strip() == "7684"
+        assert cached == (n if repeat else 0)
+        assert progress == ([] if repeat else [(pos, n) for pos in range(2048, n, 2048)])
+
+
 def http():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     server = sp.Popen(["build/quench-server", str(model), "--host", "127.0.0.1", "--port",
-                       str(port), "--capacity", "2048", "--strict-model"])
+                       str(port), "--capacity", "65536" if "--long" in sys.argv else "2048",
+                       "--strict-model"])
     try:
         for _ in range(300):
             assert server.poll() is None, server.returncode
@@ -241,6 +340,10 @@ def http():
                         temperature=0, max_tokens=8)
             body.update(extras)
             return urlopen(base + "/v1/chat/completions", json.dumps(body).encode(), timeout=30)
+
+        if "--long" in sys.argv:
+            long_prompt(request)
+            return
 
         with request() as response:
             choice = json.load(response)["choices"][0]
@@ -273,7 +376,10 @@ def http():
             server.wait()
 
 
-if "--features" in sys.argv:
+if "--long" in sys.argv:
+    attention_tiles()
+    http()
+elif "--features" in sys.argv:
     http()
     speculation()
     print("Gemma media, tools, reuse and copy checks passed")
