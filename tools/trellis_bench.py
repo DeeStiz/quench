@@ -107,6 +107,11 @@ def fixed(directory, rounds):
     return ok
 
 
+def lookup_prompt():
+    lines = [f"Depot {j:04d} has {(j*73+19)%10000:04d} units." for j in range(384)]
+    return "\n".join(lines) + "\nHow many units does depot 0105 have? Return only the integer."
+
+
 def tasks(directory):
     # Separate fresh servers, identical DFlash settings. Never execute model output.
     with (directory/"server.json").open("x") as info:
@@ -143,8 +148,7 @@ def tasks(directory):
                         print(name, effort, task, row["passed"], row["tokens"], flush=True)
                         print(json.dumps(row), file=out, flush=True)
                 # Trigger the full index, a second chunk and a nontrivial exact retry.
-                lines = [f"Depot {j:04d} has {(j*73+19)%10000:04d} units." for j in range(384)]
-                question = "\n".join(lines)+"\nHow many units does depot 0105 have? Return only the integer."
+                question = lookup_prompt()
                 req = dict(model=path.name, messages=[dict(role="user", content=question)],
                            temperature=0, enable_thinking=False, max_tokens=24)
                 for attempt in range(2):
