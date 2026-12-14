@@ -15,6 +15,8 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | Text and [inline images](server.md#image-input), no loop or tools | BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |
 | [Gemma 4 12B Unified](google-models.md) | Greedy, optional copy drafts | Text, thinking, sampling, tools and [media](google-models.md#media-inputs) | MLX affine Q4 group 64. BF16 KV with local rings and global attention. Live text prefix reuse, no parking. Server verifies copy drafts by default. |
 
+[Speech](speech.md) runs separately through `quench-speech`. The Fish CPU reader takes a prepared model directory directly. The Gemma option uses the existing server.
+
 The first three adapters have BF16 and NVFP4 KV paths. Qwen3.5 and Gemma 4 reject NVFP4. Qwen3.5 rejects all drafting. Gemma 4 supports copies only. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 
 For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.

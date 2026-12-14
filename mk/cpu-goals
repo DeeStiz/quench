@@ -32,3 +32,4 @@ forward-trace-test
 ple-tables-test
 bench-engine-test
 gemma4-chat-test
+speech-test

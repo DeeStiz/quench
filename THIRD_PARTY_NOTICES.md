@@ -27,3 +27,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Fish Audio Realtime1-Mini
+
+Quench downloads no speech weights during the build. The optional converter
+prepares [Fish Audio Realtime1-Mini-Thinker](https://huggingface.co/fishaudio/realtime1-mini-thinker)
+under the [Fish Audio Community License 1.1](https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/ef956067ef3ec89fc59d9391719b5472854d8a59/LICENSE)
+and retains the model card and license. The native implementation uses
+the published model configuration and tensor layout. The audio frontend
+parameters also reference Fish Audio's Apache-2.0 [ATD preprocessing](https://huggingface.co/fishaudio/realtime1-mini-atd/blob/86d58f08907d3c9f304eff936109f586516fb2d2/audio_mel.py).

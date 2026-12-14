@@ -130,10 +130,11 @@ static int classify(context *x, const char *name) {
   if (!strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
       !strncmp(name, "embed_vision.", 13))
     return QD_VISION;
-  if (!strncmp(name, "embed_audio.", 12))
+  if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14))
     return QD_AUDIO;
   // Nemotron-H (mlx-lm nemotron_h layout): trunk under backbone., head apart.
-  if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8))
+  if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8) ||
+      !strncmp(name, "model.language_model.", 21))
     return QD_BACKBONE;
   return bad(x, "%s: unknown tensor namespace", name);
 }
