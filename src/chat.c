@@ -1,4 +1,4 @@
-// Chat protocols (Qwen4, Inkling2 and Nemotron-H). See chat.h.
+// Native chat protocols. See chat.h.
 #include "chat.h"
 
 #include <math.h>
@@ -547,7 +547,7 @@ int qc_effort(int enable_thinking, const char *effort, int *out, char *error,
 
 int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
                   const char *effort, int *out, char *error, size_t size) {
-  if (t && qt_format(t) == QT_FORMAT_QWEN35 && enable_thinking < 0 && !effort)
+  if (t && (qt_format(t) == QT_FORMAT_QWEN35 || qt_format(t) == QT_FORMAT_GEMMA4) && enable_thinking < 0 && !effort)
     enable_thinking = 0;
   if (!t || qt_format(t) != QT_FORMAT_INKLING2)
     return qc_effort(enable_thinking, effort, out, error, size);
@@ -580,7 +580,13 @@ int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
   return 0;
 }
 
-uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[2]) {
+uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
+  if (qt_format(t) == QT_FORMAT_GEMMA4) {
+    stops[0] = 1;
+    stops[1] = 106;
+    stops[2] = 50;
+    return 3;
+  }
   uint32_t n = 0;
   int32_t a = qt_format(t) == QT_FORMAT_INKLING2
                   ? qt_special(t, "<|content_model_end_sampling|>")
@@ -595,6 +601,8 @@ uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[2]) {
 }
 
 uint32_t qc_reasoning_close_id(const qt_tokenizer *t) {
+  if (qt_format(t) == QT_FORMAT_GEMMA4)
+    return 101;
   int32_t id = qt_format(t) == QT_FORMAT_INKLING2
                    ? qt_special(t, "<|end_message|>")
                    : qt_special(t, "</think>");
@@ -1854,6 +1862,99 @@ static int encode_nemotron(segments *s, const json_t *messages,
 
 // Qwen3.5 text template. Historical reasoning is dropped up to the last
 // user query. A continuation after that query keeps the assistant's thoughts.
+// Text subset of the Gemma 4 Unified instruction template. A disabled
+// thought channel is closed in the prompt, not in generated content.
+static int gemma_text(segments *s, qc_buf *out, json_t *value, int model,
+                      int system) {
+  int parts = json_is_array(value);
+  for (size_t i = 0; i < (parts ? json_array_size(value) : 1); ++i) {
+    json_t *v = parts ? json_array_get(value, i) : value;
+    if (parts) {
+      const char *type = json_string_value(json_object_get(v, "type"));
+      if (!type || strcmp(type, "text"))
+        return bad(s, "Gemma 4 supports text input only");
+      v = json_object_get(v, "text");
+    }
+    const char *p = json_string_value(v);
+    if (!p || strlen(p) != json_string_length(v))
+      return bad(s, "expected Gemma 4 message text without embedded NUL");
+    qc_buf clean = {0};
+    if (model) {
+      // Drop prior thought channels, including an unfinished final one.
+      for (;;) {
+        const char *end = strstr(p, "<channel|>");
+        const char *open = strstr(p, "<|channel>");
+        const char *until = end ? end : p + strlen(p);
+        if (open && open < until)
+          until = open;
+        if (qc_buf_put(&clean, p, (size_t)(until - p))) {
+          qc_buf_free(&clean);
+          return -1;
+        }
+        if (!end)
+          break;
+        p = end + strlen("<channel|>");
+      }
+      p = clean.data ? clean.data : "";
+    }
+    strip_copy(p, strlen(p), out, s);
+    qc_buf_free(&clean);
+    if (s->failed || (parts && system && qc_buf_puts(out, " ")))
+      return -1;
+  }
+  return 0;
+}
+
+static int encode_gemma(segments *s, const json_t *messages,
+                        const json_t *tools, const qc_options *o, qc_buf *b) {
+  if (tools && !json_is_null(tools) &&
+      (!json_is_array(tools) || json_array_size(tools)))
+    return bad(s, "Gemma 4 chat does not support tools");
+  int thinking = o->effort != QC_EFFORT_OFF;
+  if (qc_buf_puts(b, "<bos>"))
+    return -1;
+  int user = 0, previous_model = 0;
+  size_t i;
+  json_t *m;
+  json_array_foreach((json_t *)messages, i, m) {
+    const char *role = role_of(m);
+    if (!role)
+      return bad(s, "missing Gemma 4 role");
+    int system = !i && (!strcmp(role, "system") || !strcmp(role, "developer"));
+    int model = !strcmp(role, "assistant");
+    if (!system && !model && strcmp(role, "user"))
+      return bad(s, "expected optional leading system or developer, user and "
+                    "assistant text");
+    json_t *calls = json_object_get(m, "tool_calls");
+    if ((calls && !json_is_null(calls) &&
+         (!json_is_array(calls) || json_array_size(calls))) ||
+        json_object_get(m, "tool_responses"))
+      return bad(s, "Gemma 4 chat does not support tool history");
+    if (!i && (system || thinking)) {
+      if (qc_buf_puts(b, "<|turn>system\n") ||
+          (thinking && qc_buf_puts(b, "<|think|>\n")) ||
+          (system && gemma_text(s, b, json_object_get(m, "content"), 0, 1)) ||
+          qc_buf_puts(b, "<turn|>\n"))
+        return -1;
+      if (system)
+        continue;
+    }
+    if (!model)
+      user = 1;
+    if ((!(model && previous_model) &&
+         qc_buf_puts(b, model ? "<|turn>model\n" : "<|turn>user\n")) ||
+        gemma_text(s, b, json_object_get(m, "content"), model, 0) ||
+        qc_buf_puts(b, "<turn|>\n"))
+      return -1;
+    previous_model = model;
+  }
+  if (!user)
+    return bad(s, "Gemma 4 requires a user query");
+  return o->generation_prompt &&
+         (qc_buf_puts(b, "<|turn>model\n") ||
+          (!thinking && qc_buf_puts(b, "<|channel>thought\n<channel|>")));
+}
+
 static int encode_qwen35(segments *s, const json_t *messages,
                          const json_t *tools, const qc_options *o, qc_buf *b) {
   if (tools && !json_is_null(tools) && (!json_is_array(tools) || json_array_size(tools)))
@@ -1923,10 +2024,11 @@ int qc_render(const qt_tokenizer *t, const json_t *messages,
   if (o->effort < QC_EFFORT_OFF || o->effort > QC_EFFORT_XHIGH)
     return fail(error, error_size, "invalid reasoning effort");
   int q35 = qt_format(t) == QT_FORMAT_QWEN35;
-  if (q35 || qt_format(t) == QT_FORMAT_NEMOTRON_H) {
+  int gemma = qt_format(t) == QT_FORMAT_GEMMA4;
+  if (q35 || gemma || qt_format(t) == QT_FORMAT_NEMOTRON_H) {
     // HF tokenizes the completed template in one pass, including added tokens.
     qc_buf prompt = {0};
-    int st = (q35 ? encode_qwen35 : encode_nemotron)(&s, messages, tools, o, &prompt) ||
+    int st = (gemma ? encode_gemma : q35 ? encode_qwen35 : encode_nemotron)(&s, messages, tools, o, &prompt) ||
              qt_encode(t, prompt.data, prompt.len, 1, ids) ||
              (text && qc_buf_put(text, prompt.data, prompt.len));
     qc_buf_free(&prompt);
@@ -1959,7 +2061,7 @@ struct qc_parser {
   const qt_tokenizer *t;
   json_t *tools;
   qc_sink sink;
-  int state, inkling;
+  int state, inkling, gemma_header;
   uint32_t think_open, think_close, call_open, call_close, im_end, eos;
   uint32_t msg_model, text_open, tool_err_open, tool_text_open, end_msg;
   qc_buf held; // undelivered bytes of the current channel
@@ -1981,7 +2083,14 @@ qc_parser *qc_parser_new(const qt_tokenizer *t, const json_t *tools,
   p->tools = tools ? json_incref((json_t *)tools) : NULL;
   p->sink = sink;
   p->inkling = qt_format(t) == QT_FORMAT_INKLING2;
-  if (p->inkling) {
+  if (qt_format(t) == QT_FORMAT_GEMMA4) {
+    p->state = CONTENT;
+    p->think_open = 100;
+    p->think_close = 101;
+    p->im_end = 106;
+    p->eos = 1;
+    p->call_open = p->call_close = UINT32_MAX;
+  } else if (p->inkling) {
     p->state = INK_IDLE;
     p->im_end = special_id(t, "<|content_model_end_sampling|>");
     p->eos = special_id(t, "<|endoftext|>");
@@ -2574,6 +2683,33 @@ int qc_parser_push(qc_parser *p, uint32_t id) {
     return push_inkling(p, id);
   if (id == p->im_end || id == p->eos)
     return 1;
+  if (qt_format(p->t) == QT_FORMAT_GEMMA4) {
+    if (id == 50)
+      return 1;
+    if (id == p->think_open || id == p->think_close) {
+      if (p->held.len)
+        flush(p, 1);
+      p->gemma_header = id == p->think_open;
+      p->state = p->gemma_header ? REASONING : CONTENT;
+      return 0;
+    }
+    if (p->gemma_header) {
+      size_t len;
+      const uint8_t *b = qt_bytes(p->t, id, &len);
+      if (!b || qc_buf_put(&p->held, b, len))
+        return -1;
+      ++p->reasoning_tokens;
+      if (p->held.len < 8 && !memcmp(p->held.data, "thought\n", p->held.len))
+        return 0;
+      if (p->held.len >= 8 && !memcmp(p->held.data, "thought\n", 8)) {
+        p->held.len -= 8;
+        memmove(p->held.data, p->held.data + 8, p->held.len);
+      }
+      p->gemma_header = 0;
+      flush(p, 0);
+      return 0;
+    }
+  }
   if (p->state == REASONING && id == p->think_close) {
     flush(p, 1);
     p->state = CONTENT;

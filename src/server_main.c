@@ -576,7 +576,8 @@ static int reopen(server *s) {
   double closed = now();
   s->engine = NULL;
   int format = qt_format(s->tokenizer);
-  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
+  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35 ||
+              format == QT_FORMAT_GEMMA4;
   int mtp = format == QT_FORMAT_QWEN4 && !m->dflash[0];
   qd_engine_options o = {.capacity = m->cache.capacity,
                          .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
@@ -616,6 +617,12 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   double tokenizer_s = now() - t0;
   if (!candidate) {
     say("cannot open tokenizer for %s: %s", m->name, error);
+    return -1;
+  }
+  if (m->arch == QD_ARCH_GEMMA4 && qt_format(candidate) != QT_FORMAT_GEMMA4) {
+    snprintf(error, err_size, "Gemma 4 requires its tokenizer.json");
+    if (!hit)
+      qt_free(candidate);
     return -1;
   }
   // Only one engine may hold the GPU. Keep the old tokenizer and model index
@@ -699,7 +706,8 @@ static void chat(server *s, connection *c, request *r) {
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
   int format = qt_format(s->tokenizer);
-  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35;
+  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35 ||
+              format == QT_FORMAT_GEMMA4;
   json_t *truncate = plain ? json_object_get(kwargs, "truncate_history_thinking") : NULL;
   qc_options o = {.generation_prompt = 1,
                   .preserve_thinking = plain
@@ -827,6 +835,11 @@ static void chat(server *s, connection *c, request *r) {
                       ? (float)cfg->presence
                       : (plain || is_inkling || thinks ? 0.0f : 1.5f),
       .seed = ((uint64_t)arc4random() << 32) | arc4random()};
+  if (format == QT_FORMAT_GEMMA4) {
+    if (cfg->temperature < 0) sampling.temperature = 1.0f;
+    if (cfg->top_k < 0) sampling.top_k = 64;
+    if (cfg->top_p < 0) sampling.top_p = 0.95f;
+  }
   json_t *setting;
   if (json_is_number(setting = json_object_get(body, "temperature")))
     sampling.temperature = (float)json_number_value(setting);
@@ -871,11 +884,12 @@ static void chat(server *s, connection *c, request *r) {
     send_all(c, head, strlen(head));
     sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
   }
-  uint32_t stops[2];
+  uint32_t stops[3];
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
-                         .context = &x, .reuse = !vision.count && s->cfg->reuse && format != QT_FORMAT_QWEN35,
+                         .context = &x, .reuse = !vision.count && s->cfg->reuse &&
+                                  format != QT_FORMAT_QWEN35 && format != QT_FORMAT_GEMMA4,
                          .early_mark = s->cfg->early_mark && format == QT_FORMAT_QWEN4,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
@@ -1441,6 +1455,11 @@ int main(int argc, char **argv) {
         return usage_exit("Qwen3.5 requires --kv-cache bf16");
       cfg.models[i].cache.kv_cache_q4 = 0;
     }
+    if (cfg.models[i].arch == QD_ARCH_GEMMA4) {
+      if ((!i || specified[CACHE_KV][i]) && cfg.models[i].cache.kv_cache_q4)
+        return usage_exit("Gemma 4 requires --kv-cache bf16");
+      cfg.models[i].cache.kv_cache_q4 = 0;
+    }
     model_slot *slot = &cfg.models[i];
     if (slot->arch == QD_ARCH_QWEN4 && !global_kv && !specified[CACHE_KV][i])
       slot->cache.kv_cache_q4 = tune_default_nvfp4();
@@ -1477,7 +1496,8 @@ int main(int argc, char **argv) {
   }
   say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
       cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].cache.capacity,
-      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 &&
+              cfg.models[0].arch != QD_ARCH_GEMMA4 ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
   worker_args work = {&s, listener};

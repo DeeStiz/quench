@@ -126,8 +126,12 @@ static int classify(context *x, const char *name) {
                                                                   : QD_BACKBONE;
   if (!strncmp(name, "mtp.", 4))
     return QD_MTP;
-  if (!strncmp(name, "vision_tower.", 13))
+  // Unified Gemma stores modality projections outside the text backbone.
+  if (!strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
+      !strncmp(name, "embed_vision.", 13))
     return QD_VISION;
+  if (!strncmp(name, "embed_audio.", 12))
+    return QD_AUDIO;
   // Nemotron-H (mlx-lm nemotron_h layout): trunk under backbone., head apart.
   if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8))
     return QD_BACKBONE;

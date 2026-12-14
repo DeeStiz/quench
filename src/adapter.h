@@ -17,6 +17,7 @@ typedef enum {
   QD_ARCH_INKLING2 = 2,
   QD_ARCH_NEMOTRON_H = 3,
   QD_ARCH_QWEN35 = 4,
+  QD_ARCH_GEMMA4 = 5,
 } qd_arch;
 
 // Inspect <directory>/config.json and return the detected architecture, or
@@ -82,6 +83,7 @@ extern const qd_adapter_ops qd_qwen4_adapter_ops;
 extern const qd_adapter_ops qd_inkling2_adapter_ops;
 extern const qd_adapter_ops qd_nemotron_h_adapter_ops;
 extern const qd_adapter_ops qd_qwen35_adapter_ops;
+extern const qd_adapter_ops qd_gemma4_adapter_ops;
 
 // An engine on a borrowed stage session (stage_session.h), for processes that
 // host several GPU components on one stage device: the engine neither opens

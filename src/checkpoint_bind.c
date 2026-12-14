@@ -118,12 +118,12 @@ static int copy_tensor(int fd, qd_bound_tensor *t) {
   return 0;
 }
 
-static int bind_span(qd_weights *w, int fd, qd_bound_tensor *t, uint32_t n,
+static int bind_span(qd_weights *w, int typed, int fd, qd_bound_tensor *t, uint32_t n,
                      char *error, size_t size) {
   uint64_t start = t[0].offset, end = t[n - 1].offset + t[n - 1].bytes;
   int backing = -1;
   for (uint32_t i = 0; i < n; ++i) {
-    if (t[i].offset % 16 == 0 || t[i].quantized) {
+    if (t[i].offset % 16 == 0 || (!typed && t[i].quantized)) {
       if (backing < 0) {
         backing = stage_map_file(fd, start, end - start);
         if (backing < 0)
@@ -220,7 +220,7 @@ static int index_slices(qd_weights *w, char *error, size_t size) {
   return 0;
 }
 
-qd_weights *qd_weights_bind(const char *directory, uint32_t component,
+static qd_weights *bind_weights(int typed, const char *directory, uint32_t component,
                             char *error, size_t error_size) {
   if (component != QD_BACKBONE && component != QD_MTP) {
     fail(error, error_size, "cannot bind this component%s%s", "", "");
@@ -294,7 +294,7 @@ qd_weights *qd_weights_bind(const char *directory, uint32_t component,
           break;
         end = t->offset + t->bytes;
       }
-      status = bind_span(w, fd, w->tensors + first, i - first, error,
+      status = bind_span(w, typed, fd, w->tensors + first, i - first, error,
                          error_size);
     }
     close(fd);
@@ -308,6 +308,16 @@ qd_weights *qd_weights_bind(const char *directory, uint32_t component,
     return NULL;
   }
   return w;
+}
+
+qd_weights *qd_weights_bind(const char *directory, uint32_t component,
+                            char *error, size_t error_size) {
+  return bind_weights(0, directory, component, error, error_size);
+}
+
+qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
+                                  char *error, size_t error_size) {
+  return bind_weights(1, directory, component, error, error_size);
 }
 
 int qd_weights_align(qd_weights *w, const char *pattern, char *error,
