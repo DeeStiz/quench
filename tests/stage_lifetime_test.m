@@ -38,6 +38,10 @@ int main(void) {
       assert(!stage_patch_saved_u32(0, 0, 3, word) && params[3] == word);
       uint32_t *ptr = stage_data(data);
       assert(ptr && !stage_data(view));
+      // Model adapters expect fresh state to start at zero.
+      for (size_t i = 0; i < 4096 / sizeof *ptr; ++i)
+        assert(ptr[i] == 0);
+      memset(ptr, 0xff, 4096);
       *ptr = word;
       assert(!stage_read_file(read, fd, 0, sizeof word));
       const uint32_t *mappedPtr = stage_mapped_data(view);

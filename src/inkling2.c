@@ -376,9 +376,6 @@ static uint32_t alloc_zero_buf(ink_engine *e, size_t bytes) {
     fail(e->error, sizeof e->error, "cannot allocate Metal state buffer (%zu B)", bytes);
     return 0;
   }
-  void *p = stage_data((unsigned)h);
-  if (p)
-    memset(p, 0, bytes);
   return (uint32_t)h;
 }
 

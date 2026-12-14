@@ -357,9 +357,6 @@ static uint32_t zero_buf(q35_engine *e, size_t bytes) {
     fail(e->error, sizeof e->error, "cannot allocate %zu-byte buffer", bytes);
     return 0;
   }
-  void *p = stage_data((unsigned)h);
-  if (p)
-    memset(p, 0, bytes ? bytes : 16);
   return (uint32_t)h;
 }
 

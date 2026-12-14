@@ -414,6 +414,8 @@ static uint32_t role(qd_model *m, uint64_t size, const char *format, ...) {
   vsnprintf(name, sizeof name, format, args);
   va_end(args);
   if (m->own_state && !slot(m, name)->name && !m->error[0]) {
+    // Metal zero-fills newBufferWithLength:options: in stage_buffer.
+    // Reused buffers still need the explicit clear in qd_model_reset_state.
     int created = stage_buffer(size);
     void *data = created < 0 ? NULL : stage_data((unsigned)created);
     if (!data || qd_bind(m, name, (uint32_t)created, size) ||
@@ -421,7 +423,6 @@ static uint32_t role(qd_model *m, uint64_t size, const char *format, ...) {
       fail(m, "cannot create %s", name);
       return 0;
     }
-    memset(data, 0, size);
   }
   return need(m, size, "%s", name);
 }
