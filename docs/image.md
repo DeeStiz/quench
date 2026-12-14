@@ -1,5 +1,7 @@
 # Generate or edit a still image
 
+For FLUX.3 Image Klein and video generation with audio, use [quench-media](media.md).
+
 `build/quench-image` runs [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) on Apple Silicon. Use it as a standalone CLI. The chat server continues to handle image understanding. It does not expose an image generation route.
 
 ## Prepare once

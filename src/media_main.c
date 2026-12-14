@@ -1,0 +1,252 @@
+// Local FLUX.3 and LTX provider. Dry runs never open Metal.
+#include "image_io.h"
+#include "media_output.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void die(const char *msg) {
+  fprintf(stderr, "quench-media: %s\n", msg);
+  exit(1);
+}
+static void log_message(enum sd_log_level_t level, const char *message,
+                        void *user) {
+  (void)user;
+  if (level >= SD_LOG_WARN)
+    fprintf(stderr, "%s\n", message);
+}
+static void check(sd_status_t status) {
+  if (status != SD_STATUS_OK)
+    die(sd_get_last_error());
+}
+static int64_t number(const char *s) {
+  if (!*s || strspn(s, "0123456789") != strlen(s))
+    die("expected unsigned decimal");
+  errno = 0;
+  int64_t n = strtoll(s, NULL, 10);
+  if (errno)
+    die("value out of range");
+  return n;
+}
+static int dimension(const char *s) {
+  int64_t n = number(s);
+  if (n < 256 || n > 1024 || n % 16)
+    die("use multiples of 16 between 256 and 1024");
+  return (int)n;
+}
+static void join(char path[PATH_MAX], const char *base, const char *leaf) {
+  if (!base || !*base ||
+      snprintf(path, PATH_MAX, "%s/%s", base, leaf) >= PATH_MAX)
+    die("invalid directory");
+}
+static void component(sd_opt_t *ctx, const char *key, const char *dir,
+                      const char *file, bool dry) {
+  char path[PATH_MAX];
+  join(path, dir, file);
+  struct stat st;
+  if (!dry && (stat(path, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+               access(path, R_OK))) {
+    fprintf(stderr, "Missing or unreadable %s\n", path);
+    die("check --weights or run tools/media_pack.py");
+  }
+  check(sd_opt_set_string(ctx, key, path));
+}
+static sd_tensor_t *reference(const char *file, int w, int h) {
+  size_t n = 3u * w * h;
+  float *rgb = malloc(n * sizeof(float));
+  uint8_t *data = malloc(n);
+  if (!rgb || !data)
+    die("out of memory");
+  if (image_read(file, w, h, rgb))
+    die("expected upright PNG or JPEG matching output dimensions");
+  for (size_t i = 0; i < n; i++)
+    data[i] = (uint8_t)lrintf((rgb[i] + 1) * 127.5f);
+  sd_tensor_t *t =
+      sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, w, h}, data, n);
+  free(rgb);
+  free(data);
+  if (!t)
+    die(sd_get_last_error());
+  return t;
+}
+static void require_slot(const char *home) {
+  char path[PATH_MAX];
+  join(path, home, ".config/build-router/quench");
+  const char *slot = getenv("QUENCH_SLOT");
+  if ((!access(path, F_OK) || errno != ENOENT) &&
+      (!slot || strcmp(slot, "exclusive")))
+    die("use quench-build gpu in an exclusive window");
+}
+static int usage(void) {
+  fprintf(stderr,
+          "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
+          "  [--weights DIR] [--image FILE] [--width W --height H] [--seed N]\n"
+          "  [--seconds 1..4] (--output NEW.png|NEW.mp4 | --dry-run)\n");
+  return 2;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--help")) {
+    usage();
+    return 0;
+  }
+  const char *model = NULL, *prompt = NULL, *dir = NULL, *out = NULL,
+             *images[10];
+  size_t count = 0;
+  int w = 0, h = 0;
+  int64_t seed = 42, seconds = 0;
+  bool dry = false;
+  for (int i = 1; i < argc; i++) {
+    const char *key = argv[i];
+    if (!strcmp(key, "--dry-run")) {
+      dry = true;
+      continue;
+    }
+    if (++i == argc || !argv[i][0])
+      return usage();
+    const char *value = argv[i];
+    if (!strcmp(key, "--model"))
+      model = value;
+    else if (!strcmp(key, "--prompt"))
+      prompt = value;
+    else if (!strcmp(key, "--weights"))
+      dir = value;
+    else if (!strcmp(key, "--output"))
+      out = value;
+    else if (!strcmp(key, "--seed"))
+      seed = number(value);
+    else if (!strcmp(key, "--width"))
+      w = dimension(value);
+    else if (!strcmp(key, "--height"))
+      h = dimension(value);
+    else if (!strcmp(key, "--image") && count < 10)
+      images[count++] = value;
+    else if (!strcmp(key, "--seconds")) {
+      seconds = number(value);
+      if (seconds < 1 || seconds > 4)
+        return usage();
+    } else
+      return usage();
+  }
+  if (!model || !prompt || strlen(prompt) > 8192 || dry == (out != NULL))
+    return usage();
+  bool video = !strcmp(model, "ltx-2.5");
+  if (!video && (strcmp(model, "flux3-klein") || seconds))
+    return usage();
+  if (!w)
+    w = video ? 384 : 512;
+  if (!h)
+    h = video ? 256 : 512;
+  if (video && (count > 1 || w % 32 || h % 32 || w > 768 || h > 768))
+    die("video requires at most one input and multiples of 32 up to 768");
+  int frames = video ? (int)(seconds ? seconds : 1) * 24 + 1 : 1;
+  if (out) {
+    const char *ext = strrchr(out, '.');
+    struct stat st;
+    if (!ext || strcmp(ext, video ? ".mp4" : ".png"))
+      return usage();
+    if (!lstat(out, &st) || errno != ENOENT)
+      die("supply a fresh output path");
+  }
+  char root[PATH_MAX];
+  const char *home = getenv("HOME");
+  if (!dir) {
+    join(root, home, video ? "models/LTX-2.5" : "models/flux-3-image-klein");
+    dir = root;
+  }
+  sd_opt_t *opts = sd_ctx_opt_create();
+  sd_opt_t *req = video ? sd_vid_gen_opt_create() : sd_img_gen_opt_create();
+  if (!opts || !req)
+    die("cannot allocate options");
+  component(opts, "diffusion_model_path", dir,
+            video ? "ltx-2.5-22b-distilled-transformer-Q4_K_M.gguf"
+                  : "flux3-image-klein-Q8_0.gguf",
+            dry);
+  component(opts, "llm_path", dir,
+            video ? "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"
+                  : "Qwen3VL-4B-Instruct-Q8_0.gguf",
+            dry);
+  component(opts, "vae_path", dir,
+            video ? "ltx-2.5-video-vae-conv-bf16.safetensors"
+                  : "flux2-vae.safetensors",
+            dry);
+  if (video)
+    component(opts, "audio_vae_path", dir, "ltx-2.5-audio-vae-bf16.safetensors",
+              dry);
+  check(sd_opt_set_int(opts, "n_threads", 8));
+  check(sd_opt_set_bool(opts, "enable_mmap", true));
+  check(sd_opt_set_string(opts, "params_backend", video ? "disk" : "cpu"));
+  check(sd_opt_set_bool(opts, "flash_attn", true));
+  check(sd_opt_set_string(req, "prompt", prompt));
+  check(sd_opt_set_int(req, "width", w));
+  check(sd_opt_set_int(req, "height", h));
+  check(sd_opt_set_int(req, "seed", seed));
+  check(sd_opt_set_int(req, "sample.steps", video ? 8 : 16));
+  check(sd_opt_set_float(req, "sample.guidance.txt_cfg", 1));
+  check(sd_opt_set_string(req, "sample.method", video ? "euler_a" : "euler"));
+  if (video) {
+    // LTX-2.5 distilled stage one, with the endpoint frame for temporal
+    // compression.
+    const float sigmas[] = {1,         0.99375f, 0.9875f,   0.98125f, 0.975f,
+                            0.909375f, 0.725f,   0.421875f, 0};
+    check(sd_opt_set_floats(req, "sample.sigmas", sigmas, 9));
+    check(sd_opt_set_float(req, "sample.eta", 1));
+    check(sd_opt_set_int(req, "video_frames", frames));
+    check(sd_opt_set_int(req, "fps", 24));
+  }
+  if (count) {
+    sd_tensor_t *owned[10];
+    const sd_tensor_t *refs[10];
+    for (size_t i = 0; i < count; i++)
+      refs[i] = owned[i] = reference(images[i], w, h);
+    if (video) {
+      // The LTX mask is 1 - strength on the first latent frame.
+      check(sd_opt_set_float(req, "strength", 1));
+      check(sd_opt_set_tensor(req, "init_image", refs[0]));
+    } else
+      check(sd_opt_set_tensors(req, "ref_images", refs, count));
+    for (size_t i = 0; i < count; i++)
+      sd_tensor_free(owned[i]);
+  }
+  printf("%s %dx%d seed %" PRId64 " steps %d frames %d inputs %zu\n", model, w,
+         h, seed, video ? 8 : 16, frames, count);
+  fflush(stdout);
+  if (!dry) {
+    require_slot(home);
+    sd_set_log_callback(log_message, NULL, false);
+    sd_ctx_t *ctx = NULL;
+    check(sd_ctx_create(opts, &ctx));
+    sd_result_t *result = NULL;
+    check(video ? sd_generate_video(ctx, req, &result)
+                : sd_generate_image(ctx, req, &result));
+    sd_ctx_free(ctx);
+    int rc;
+    if (video) {
+      const sd_video_t *v = sd_result_get_video(result);
+      if (!v)
+        die(sd_get_last_error());
+      if (!v->audio.data)
+        die("LTX returned no audio");
+      fprintf(stderr,
+              "Decoded %" PRId64 " frames at %d fps, %" PRId64
+              " audio samples at %u Hz\n",
+              sd_tensor_dim(v->data, 3), v->fps,
+              sd_tensor_dim(v->audio.data, 1), v->audio.sample_rate);
+      rc = media_mp4(out, w, h, frames, v);
+    } else {
+      rc = media_png(out, w, h, sd_result_get_image(result, 0));
+    }
+    sd_result_free(result);
+    if (rc)
+      die("invalid result or output failure");
+  }
+  sd_opt_free(req);
+  sd_opt_free(opts);
+  return 0;
+}

@@ -34,3 +34,4 @@ bench-engine-test
 gemma4-chat-test
 speech-test
 image-test
+media-test

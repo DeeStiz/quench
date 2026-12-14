@@ -17,6 +17,8 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 
 [Image generation](image.md) runs in `quench-image`. FLUX.2 Klein 4B uses a separate MLX C pipeline and an exclusive GPU window. It needs no chat catalog registration.
 
+[FLUX.3 Image Klein and LTX-2.5](media.md) run through `quench-media` with a separate native library. They use the same exclusive GPU workflow. The server model catalog is for chat adapters.
+
 [Speech](speech.md) runs separately through `quench-speech`. Fish accepts a prepared model directory directly. Its optional Metal backend requires a separate GPU window. Qwen3-ASR runs locally on CPU and passes English transcripts to Qwen4, Gemma or another registered model on the existing server. Gemma also accepts audio directly.
 
 The first three adapters have BF16 and NVFP4 KV paths. Qwen3.5 and Gemma 4 reject NVFP4. Qwen3.5 rejects all drafting. Gemma 4 supports copies only. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
