@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.deestiz.quench-speech</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Quench listens for spoken questions and interruptions during local voice sessions.</string>
+</dict>
+</plist>

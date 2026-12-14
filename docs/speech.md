@@ -1,22 +1,64 @@
-# A spoken reply to a WAV file
+# Talk to Quench
 
-On an Apple Silicon Mac, `quench-speech` reads one utterance, prints the complete reply and writes it in an installed macOS voice. The input can be mono or stereo PCM16 WAV, 8–96 kHz, up to 30 seconds and 16 MiB. Choose a new output filename for each run. The command never opens the microphone or plays audio automatically.
+On Apple Silicon, `quench-speech` can listen for questions or read a WAV file. Fish Realtime1-Mini-Thinker and Gemma 4 both take audio directly. They reply in text. A separate voice speaks the reply. No hosted speech service or transcription step is required.
 
-## Run
+## Start a conversation
+
+If Gemma is registered on the [local server](server.md#gemma-4-chat), this is the simplest way to talk without stopping Quench.
 
 ```sh
 make build/quench-speech
-# Use the existing local chat server with Gemma registered on port 8090.
-build/quench-speech --gemma question.wav gemma-answer.wav
-# Or run the prepared Fish checkpoint directly on the CPU.
+build/quench-speech --mic-check --headphones
+build/quench-speech --gemma --listen --headphones
+```
+
+Allow microphone access when macOS asks. Use `--headphones` with earbuds or a headset. For speakers, omit it on both commands to enable Apple voice processing for echo cancellation. If that fails to start, switch to headphones. The level check prints duration and RMS only. It never opens a model or saves audio.
+
+Wait for “Listening”, speak, then pause for about two thirds of a second. Speak again to cut off a reply. Ctrl-C ends the session. Quench prints the text on the terminal and keeps the previous exchange in memory for follow-ups when it fits. Live mode writes no recordings. Gemma sends utterances and recent context to the loopback server on port 8090, which can switch its active model and retain its normal inference cache. Standalone Fish stays in this process.
+
+[Live input](../src/speech_live.m) runs at 16 kHz after conversion. The [turn detector](../src/speech_turn.h) uses energy and a running background estimate. It starts after four loud 20 ms blocks, retains up to 240 ms of onset and ends after 640 ms of quiet or 30 seconds total. It can mistake noise for speech or split a long pause. This is acoustic detection. The separate Fish ATD model is not loaded.
+
+A new onset stops playback and cancels an outstanding turn. A running kernel, encoder or voice graph can finish before cancellation takes effect. Only the latest pending turn is kept. Playback begins once the whole response is rendered. This is interruptible turn-taking, with no simultaneous streaming generation or strict realtime latency guarantee.
+
+## Choose a voice
+
+The macOS synthesizer works without extra packages. For the neural voices install ONNX Runtime before building and use Python 3.15 with NumPy and curl for the download tool. Check the applicable model licenses first. The downloader verifies each pinned file, can resume at file boundaries and refuses to overwrite a mismatched file. Keep each model in its own directory.
+
+```sh
+brew install onnxruntime
+python3.15 tools/fish_voice_pack.py --fast "$HOME/models/supertonic-2-quench"
+S2="$HOME/models/fish-s2-pro-onnx"
+python3.15 tools/fish_voice_pack.py "$S2"
+make build/quench-speech
+build/quench-speech --gemma --s2 "$S2" question.wav spoken.wav
+```
+
+| Voice | Selection and limits |
+| --- | --- |
+| [Supertonic 2](https://huggingface.co/Supertone/supertonic-2/tree/75e6727618a02f323c720cba9478152d4bc16ca4) | Automatic when installed as above. Use `--fast-voice DIR` for another location. About 263 MB, English F1 style, eight refinement steps. Intended for short English sentences. Falls back to macOS for unsupported characters, long lines or render errors. |
+| [Fish Speech S2 Pro](https://huggingface.co/fishaudio/s2-pro) | `--s2 DIR` uses the [community ONNX export](https://huggingface.co/moonbox-dev/s2-pro-ONNX/tree/a7f9414bb417351a11a04b390b44b4dc6295fc27), about 4.2 GB. INT4 decoder, FP16 waveform codec and ten codebooks. Samples without a speaker reference, so the voice can change between replies. Allows 512 prompt tokens including formatting and up to 511 audio frames. Slower than conversational pace on the tested CPU. |
+| macOS | `--system` selects an installed voice, preferring higher quality in the default locale. Also used when no neural voice is installed. |
+
+The [C sampler](../src/fish_voice.c) uses the ONNX Runtime C API on CPU for local graph execution. Both neural voices produce 44.1 kHz mono samples. The [Supertonic path](../src/supertonic.c) uses the model's bundled style. No mic audio conditions a voice. [Fish Realtime](https://github.com/fishaudio/fish-realtime) also describes a hosted voice service. These local voices do not access it.
+
+## Answer a file or use Fish directly
+
+```sh
 FISH="$HOME/models/realtime1-mini-thinker-quench-q4"
 build/quench-speech --fish "$FISH" question.wav fish-answer.wav
+build/quench-speech --gemma --text-only question.wav
 afplay fish-answer.wav
 ```
 
-An optional final argument gives the model a task, for example `'Summarize what the speaker asks in one short English sentence.'` Without it the model is asked to respond in one short sentence. Both paths accept audio directly. There is no transcription model in between. A failed or incomplete reply should produce a diagnostic instead of spoken markup. Output is mono PCM16 at the voice's sample rate.
+File input accepts mono or stereo PCM16 WAV at 8–96 kHz, up to 30 seconds and 16 MiB. Supply a fresh path for mono PCM16 output. File mode never opens the microphone or plays audio. Append a quoted prompt after the filenames or live options to change the task. Only complete replies are accepted.
 
-`--gemma` uses the [local server](server.md#gemma-4-chat) and can switch its active model. `--fish` runs independently of the server. It uses Accelerate and ARM SIMD on the CPU and shares the Mac's memory with other applications. Fish is a standalone speech CLI path. It has no server registration, OpenCode entry, microphone streaming, turn detector, interruption handling or tool execution.
+Fish uses CPU by default. `--metal` moves the Thinker's text tower, expert routing, recurrent states, attention, and vocabulary projection to the GPU. The encoder continues to use Accelerate. Keep `fish.metallib` beside the executable. In an approved exclusive window on the configured Mac, pause consumers and drain requests first, then run one of the commands below. Check server health before resuming clients.
+
+```sh
+quench-build gpu --consumers-paused -- build/quench-speech --fish "$FISH" --metal --listen --headphones
+quench-build gpu --consumers-paused -- build/quench-speech --fish "$FISH" --metal --text-only question.wav
+```
+
 
 ## Prepare Fish Realtime1-Mini-Thinker
 
@@ -34,8 +76,8 @@ Use an empty directory. Rerun the same command after an interruption to verify c
 
 - The [pinned checkpoint](https://huggingface.co/fishaudio/realtime1-mini-thinker/tree/ef956067ef3ec89fc59d9391719b5472854d8a59) uses `fish_omni` schema 1. The [reader](../src/fish_model.c) maps the weight files, checks the configuration and tensor layout and uses the checkpoint's ByteLevel tokenizer. It keeps the audio encoder, dense matrices, router, shared experts and output head in BF16. Each 64-value routed expert group contains FP16 scale and minimum followed by 32 bytes of paired 4-bit codes, low nibble first. The one-layer MTP head is omitted.
 - The [audio path](../src/fish_audio.c) takes raw samples at 16 kHz, computes non-centered 400-sample periodic Hann frames at a 160-sample hop, and uses 128 Slaney mel bins. It uses the fixed log floor from Fish's [companion frontend](https://huggingface.co/fishaudio/realtime1-mini-atd/blob/86d58f08907d3c9f304eff936109f586516fb2d2/audio_mel.py) as an assumption. Three strided convolutions yield 13 vectors per second, rounding the last block up with silence. A 32-layer causal encoder attends to the current token and up to 255 earlier tokens. Its projection yields 2,048 channels.
-- The [text path](../src/fish_text.c) inserts those vectors at audio pad positions between the Fish delimiters. It runs 30 Gated DeltaNet layers and 10 gated grouped-query attention layers with eight of 256 experts and one shared expert per layer. Recurrent state and KV use FP32. This first reference path uses greedy decoding and a closed thinking block, with 1,024 total positions including a 256-token reply budget. It rebuilds state on every invocation.
-- The upstream card describes 262,144 positions, optional three-token MTP, thinking, structured calls and different sampling defaults for offline and live use. Those features are outside this path. Fish's [full voice agent](https://github.com/fishaudio/fish-realtime) adds turn detection and speech synthesis. The [macOS bridge](../src/speech_main.m) uses a system voice for the latter. No realtime latency or upstream numerical parity is claimed.
+- The [text path](../src/fish_text.c) inserts those vectors at audio pad positions between the Fish delimiters. It runs 30 Gated DeltaNet layers and 10 gated grouped-query attention layers with eight of 256 experts and one shared expert per layer. Recurrent state and KV use FP32. Both backends use greedy decoding and a closed thinking block, with 1,024 total positions including a 256-token reply budget. Each turn rebuilds state. A previous exchange that would crowd out the current request is omitted.
+- The upstream card describes 262,144 positions, optional three-token MTP, thinking, structured calls and different sampling defaults for offline and live use. Those features are outside this path. The [GPU driver](../src/fish_gpu.m) binds the converted shards without duplicating their storage. The [kernels](../src/fish.metal) use FP32 activations. Floating point reduction order can change token selection.
 
 ## Verification
 
@@ -50,6 +92,15 @@ build/quench-speech --fish "$FISH" build/jfk.wav build/fish-reply.wav \
 
 Check the actual answer against the recording. Nonzero audio vectors, a well-formed WAV and a successful process exit alone cannot establish speech understanding.
 
-### December 14 local check
+### Initial CPU check, December 14
 
 On the 48 GiB M5 Max the 11-second WAV (SHA-256 `59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e`) produced 143 × 2,048 encoder features with RMS 0.3760756. Given the summary prompt above, the Fish reply correctly contrasted serving the country with expecting the country to serve the individual. The system voice produced 133,898 frames at 22,050 Hz (6.07 seconds, overall RMS 0.167). The Gemma client also produced an on-topic reply and a 5.41-second WAV. These are single-clip checks. The first cold Fish CPU run took roughly two minutes for the complete turn. Layer-ordered prefill now prints progress every ten layers to stderr.
+
+
+### Live speech and Metal checks, December 14
+
+- `make speech-test` exercises onset and end thresholds, brief noise, mid-turn pauses, duration caps, cancelled generation and interrupted playback. `build/speech_live_test question.wav` repeats the silent test with a short recorded question. The test substitutes the audio devices and backend. The two-second AirPods input check passed using `--headphones`. Apple echo processing failed to start on that route with error -10875. A physical speaker echo test and a human multi-turn conversation remain unverified.
+- With the same 48 GiB M5 Max and converted checkpoint, Metal returned “Seven plus five is twelve.” and the same JFK summary as CPU. In separate fresh processes the short text-only check took 10.58 s, the short WAV-to-WAV run with Supertonic took 9.71 s, and the JFK text-only run took 11.40 s. These single observations include startup, with varying cache state. Swap usage stayed at 5,818 MiB with no thermal warning. They do not establish warm response latency or a speed ratio.
+- Build `make build/fish_metal_test` and run `quench-build gpu --consumers-paused -- env MTL_DEBUG_LAYER=1 build/fish_metal_test "$FISH"` under the same exclusive conditions. Four input positions, one continuation and the repeated prefill matched CPU argmax IDs 236, 100, 236. Maximum relative L2 error in logits was 1.37e-6. Metal API validation reported no error.
+- Standalone S2 Pro rendered “Seven plus five is twelve.” in 44.13 s including graph load, producing 2.37 s of clear speech. The Supertonic rendition lasted 2.29 s. Both were intelligible. These tests used ONNX Runtime 1.32.0, with no upstream voice parity claim.
+- Gemma misheard a 1.53 s question and emitted emphasis markers with the earlier audio-first prompt. Placing a plain spoken-answer instruction first and padding each boundary by up to 200 ms recovered the expected answer. Padding never extends input beyond 30 seconds. Short utterances can still be misunderstood.

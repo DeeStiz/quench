@@ -13,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import fish_pack
+import fish_voice_pack as voice
 
 
 class FishTests(unittest.TestCase):
@@ -59,6 +60,38 @@ class FishTests(unittest.TestCase):
         for bad in (raw, raw[:-1], b""):
             with self.assertRaises(ValueError):
                 fish_pack.convert(io.BytesIO(bad), io.BytesIO(), len(raw), "bad")
+
+    def test_voice_files(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            raw = b"test graph"
+            entry = {"size": len(raw), "lfs": {"sha256": hashlib.sha256(raw).hexdigest()}}
+            def fetch():
+                voice.fetch(out, "int4/model.onnx", entry, "local", "pin")
+
+            with patch.object(voice, "ranges", return_value=nullcontext(io.BytesIO(b"bad"))):
+                with self.assertRaises(ValueError):
+                    fetch()
+                self.assertEqual(list(out.iterdir()), [])
+            with patch.object(voice, "ranges", return_value=nullcontext(io.BytesIO(raw))) as ranges:
+                fetch()
+                fetch()
+                self.assertEqual(ranges.call_count, 1)
+                path = out / "model.onnx"
+                path.write_bytes(b"preserve")
+                with self.assertRaises(ValueError):
+                    fetch()
+                self.assertEqual(path.read_bytes(), b"preserve")
+
+    def test_modes(self):
+        for options in ("--gemma --metal --listen", "--gemma --listen --text-only",
+                        "--fish bad --system --s2 bad --listen",
+                        "--gemma --headphones a b", "--gemma --s2", "--mic-check invalid"):
+            result = subprocess.run(["build/quench-speech", *options.split()], capture_output=True)
+            self.assertEqual(result.returncode, 2, options)
 
     def test_invalid_inputs(self):
         with tempfile.TemporaryDirectory() as temp:

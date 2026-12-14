@@ -10,7 +10,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All five chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
-| [Get a spoken reply](docs/speech.md) | `build/quench-speech` | One local WAV turn using Fish Realtime1-Mini-Thinker on CPU or Gemma 4 through Quench. A macOS voice renders the answer. |
+| [Get a spoken reply](docs/speech.md) | `build/quench-speech` | Talk over the microphone or answer a WAV file. Fish Realtime1-Mini-Thinker runs on CPU or Metal. Gemma 4 uses the local server. Choose Supertonic, Fish Speech S2 Pro or macOS speech. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
 The [local service guide](docs/server.md#local-service) covers original, Swift and [trellis Qwen4](docs/trellis.md), Inkling, Nemotron-H and Gemma 4. Qwen3.5 is also supported in source. The primary uses BF16 KV, DFlash2 with up to six target rows and 131,072 positions including the reply. One engine generates at a time.

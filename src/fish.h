@@ -1,5 +1,6 @@
-// Offline Realtime1-Mini-Thinker. One utterance per invocation.
+// Realtime1-Mini-Thinker. The audio encoder is shared by both text backends.
 #pragma once
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -46,6 +47,18 @@ int fish_features(const float *pcm, int count, float *mel, int frames);
 // Output capacity must be ceil(count / 16000) * 13 * FISH_D floats.
 int fish_encode(const fish_model *m, const float *pcm, int count,
                 float *output);
-int fish_reply(const fish_model *m, const float *audio, int rows,
-               const char *prompt, char *reply, size_t size, char *error,
-               size_t error_size);
+void *fish_gpu_open(const fish_model *m);
+void fish_gpu_close(void *handle);
+int fish_gpu_forward(void *handle, const fish_model *m, int start,
+                     const float *input, int n, float *logits);
+
+typedef struct {
+  void *gpu;
+  _Atomic bool *cancel;
+  const float *previous;
+  int rows;
+  const char *answer, *prompt;
+} fish_options;
+int fish_reply(const fish_options *opt, const fish_model *m, const float *audio,
+               int rows, const char *prompt, char *reply, size_t size,
+               char *error, size_t error_size);

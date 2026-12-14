@@ -236,12 +236,16 @@ static void delta(const fish_layer *l, linear_state *st, int pos,
 // Prefill one layer across the entire utterance before moving to the next.
 // Each layer still sees increasing positions. This keeps the active weight
 // set small when the mapped experts exceed available physical memory.
-static void forward(session *s, const fish_model *m, int start, float *rows,
-                    int n) {
+static int forward(const fish_options *opt, session *s, const fish_model *m,
+                   int start, float *rows, int n) {
+  if (opt->gpu)
+    return fish_gpu_forward(opt->gpu, m, start, rows, n, s->logits);
   float h[H], y[V];
   for (int i = 0; i < 40; i++) {
     const fish_layer *l = m->layers + i;
     for (int r = 0; r < n; r++) {
+      if (opt->cancel && *opt->cancel)
+        return -1;
       int pos = start + r;
       float *x = rows + (size_t)r * H;
       memcpy(h, x, sizeof h);
@@ -260,15 +264,19 @@ static void forward(session *s, const fish_model *m, int start, float *rows,
     if (n > 1 && (i + 1) % 10 == 0)
       fprintf(stderr, "Fish prefill %d/40 layers (%d positions)\n", i + 1, n);
   }
+  float *last = rows + (n - 1) * H;
+  rms(last, m->norm, H, 1);
+  mv(s->logits, m->head, last, FISH_VOCAB, H);
+  return 0;
 }
 
 static int add(const fish_model *m, qt_ids *ids, const char *s, int special) {
   return qt_encode(m->tokenizer, s, strlen(s), special, ids);
 }
 
-int fish_reply(const fish_model *m, const float *audio, int rows,
-               const char *prompt, char *reply, size_t size, char *error,
-               size_t error_size) {
+int fish_reply(const fish_options *opt, const fish_model *m, const float *audio,
+               int rows, const char *prompt, char *reply, size_t size,
+               char *error, size_t error_size) {
   qt_ids ids = {0};
   session *s = NULL;
   float *inputs = NULL;
@@ -278,6 +286,18 @@ int fish_reply(const fish_model *m, const float *audio, int rows,
       !m->embedding || !prompt || strlen(prompt) > 4096 ||
       add(m, &ids, "<|im_start|>user\n<|audio_start|>", 1))
     goto done;
+  // Keep the previous exchange only when both utterances fit.
+  size_t prior = ids.count;
+  if (opt->previous && opt->rows > 0 && opt->rows <= 13 * FISH_MAX_SECONDS) {
+    for (int i = 0; i < opt->rows; i++)
+      if (qt_ids_push(&ids, 248076))
+        goto done;
+    if (add(m, &ids, "<|audio_end|>", 1) || add(m, &ids, opt->prompt, 0) ||
+        add(m, &ids, "<|im_end|>\n<|im_start|>assistant\n", 1) ||
+        add(m, &ids, opt->answer, 0) ||
+        add(m, &ids, "<|im_end|>\n<|im_start|>user\n<|audio_start|>", 1))
+      goto done;
+  }
   size_t first = ids.count;
   for (int i = 0; i < rows; i++)
     if (qt_ids_push(&ids, 248076))
@@ -287,6 +307,12 @@ int fish_reply(const fish_model *m, const float *audio, int rows,
           1))
     goto done;
   reason = "speech prompt too long";
+  if (ids.count > FISH_CONTEXT - FISH_MAX_REPLY && first > prior) {
+    memmove(ids.ids + prior, ids.ids + first,
+            (ids.count - first) * sizeof(*ids.ids));
+    ids.count -= first - prior;
+    first = prior;
+  }
   if (ids.count > FISH_CONTEXT - FISH_MAX_REPLY)
     goto done;
   reason = "cannot allocate Fish state";
@@ -300,24 +326,30 @@ int fish_reply(const fish_model *m, const float *audio, int rows,
     if (token >= FISH_VOCAB)
       goto done;
     float *row = inputs + pos * H;
-    if (pos >= first && pos < first + rows)
+    if (first > prior && pos >= prior && pos < prior + opt->rows)
+      memcpy(row, opt->previous + (pos - prior) * H, H * sizeof *row);
+    else if (pos >= first && pos < first + rows)
       memcpy(row, audio + (pos - first) * H, H * sizeof *row);
     else
       for (int j = 0; j < H; j++)
         row[j] = fish_float(m->embedding[token * H + j]);
   }
-  forward(s, m, 0, inputs, (int)ids.count);
+  reason = "Fish prefill failed";
+  if (forward(opt, s, m, 0, inputs, (int)ids.count))
+    goto done;
   float *x = inputs + (ids.count - 1) * H;
   size_t used = 0;
   uint32_t id = 0;
   for (int generated = 0; generated < FISH_MAX_REPLY; generated++) {
+    reason = "Fish decoding cancelled or failed";
+    if (opt->cancel && *opt->cancel)
+      goto done;
     if (generated) {
       for (int j = 0; j < H; j++)
         x[j] = fish_float(m->embedding[id * H + j]);
-      forward(s, m, (int)ids.count + generated - 1, x, 1);
+      if (forward(opt, s, m, (int)ids.count + generated - 1, x, 1))
+        goto done;
     }
-    rms(x, m->norm, H, 1);
-    mv(s->logits, m->head, x, FISH_VOCAB, H);
     id = 0;
     for (int j = 1; j < FISH_VOCAB; j++)
       if (s->logits[j] > s->logits[id])
