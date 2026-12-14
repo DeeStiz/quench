@@ -1,6 +1,7 @@
 # Current implementation and performance
 
-As of December 13, 2026, including [latency experiments](adapter-qualification.md#latency-experiments). The results below come from several builds. The local LaunchAgent and the latest source can differ.
+As of December 14, 2026. Start with the [engine audit](engine-audit.md) for latency, correctness and the [deployed settings](server.md#local-service). Earlier observations below refer to their own builds.
+
 [Shared Qwen4 parking](qwen4-sparse-trials.md#production-qwen4-parking) saved
 330 MiB across four parked continuations and 770 MiB across eight parked
 branches with 16,384 common positions. Output IDs and draft counts matched.
@@ -39,7 +40,7 @@ These details apply to `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`. For othe
 - **Loading.** C parses the checkpoint index and shard headers, maps the weights, binds them to the graphs, prewarms the graphs and makes the weights resident. The same parser serves the `build/quench` inspector.
 - **Prefill.** Chunks of up to 2,048 rows. File-backed PLE rows are read concurrently. Graph scratch sizes are rounded to powers of two so graphs share buffers, and a 6 GiB cap stops a graph before submission.
 - **Decode.** A C loop replays saved graphs, with optional MTP drafting at depths 1–3. The target verifier always uses the full vocabulary.
-- **Context.** The server defaults to [131,072 for eligible Qwen4 NVFP4 models](tuning.md#context-capacity) and 65,536 otherwise. The native limit is 131,200. [Qwen4 replay](adapter-qualification.md#qwen4-context-and-prefill) matched all 129 outputs on a duplicated 131,072-ID prompt. From 2,052 keys, attention is sparse over selected index blocks.
+- **Context.** The server defaults to [131,072 for eligible Qwen4 NVFP4 models](tuning.md#context-capacity) and 65,536 otherwise. The [local service](server.md#local-service) explicitly reserves 131,072 positions for the BF16 primary, including the generated reply. The native limit is 131,200. [Qwen4 replay](adapter-qualification.md#qwen4-context-and-prefill) matched all 129 outputs on a duplicated 131,072-ID prompt. From 2,052 keys, attention is sparse over selected index blocks.
 
 ### `build/quench-generate` ([commands](fixed-token-generation.md), [engine](native-engine.md))
 
@@ -56,13 +57,13 @@ Token IDs in, token IDs out, one greedy request at a time. For 32 or more reques
 - Save points every 8,192 positions, plus one where a prompt leaves a held conversation, so a rewritten or forked history restarts partway through.
 - Runs as the LaunchAgent `<label>` and serves the user's coding tools.
 
-The Qwen4 binary defaults to MTP. The [local service configuration](server.md#local-service) selects DFlash2 with NVFP4 KV. DFlash2 and Inkling DSpark adapt verification width. See [verification changes and test scope](dflash-performance.md#checks-and-experiments).
+The Qwen4 binary defaults to MTP. The [local service configuration](server.md#local-service) selects DFlash2 with BF16 KV for the primary, and NVFP4 KV for Swift. DFlash2 and Inkling DSpark adapt verification width. See [verification changes and test scope](dflash-performance.md#checks-and-experiments).
 
 The Neural Engine is not used; an earlier exploration found no advantage.
 
 ## How correctness is checked
 
-These checks concern Qwen4. The reference comparisons below predate the DFlash2 and NVFP4 results.
+These checks concern Qwen4. The reference comparisons in this section predate the DFlash2 and NVFP4 results. See the [audit](engine-audit.md#integrated-verification) for the latest checks.
 
 - **Python reference, bit for bit.** `tests/reference/` holds the runner the engine was ported from, as a test oracle. It takes MLX's masked attention plan, which the engine now replaces past 2,051 keys (`--masked-attention` restores it), so parity holds with that plan. Parity tests compare each C graph with it op for op, then compare output tokens and every state buffer. This covers decode, MTP with both verifiers, and prefill chunks of 1–2,048 rows, dense and sparse, verified to 32,771 keys.
 - **Pinned oMLX (`9f86abb`), for accuracy.** `tools/check_accuracy.py` judges logits and per-layer error against oMLX's own differences across chunk sizes. With 2,048-row chunks, prompts of 2,052, 3,000 and 4,100 IDs passed; every greedy disagreement was a near-tie, as oMLX's own are.
@@ -70,13 +71,15 @@ These checks concern Qwen4. The reference comparisons below predate the DFlash2 
 
 ## Current performance
 
-**December 11, Qwen4 prefill.** [Expert row gather and register NVFP4 expansion](adapter-qualification.md#qwen4-expert-row-gather) saved 128 MiB of scratch at 8K and 65,536 IDs. The new build returned the correct tool call sooner in all six cold pairs. With nominal starts the medians were 14.556 and 14.297 s. Host swap grew during that series. The 12 s target remains open.
+**December 14, Qwen4.** Across four alternating pairs, median time to the first correct tool fragment on 65,536 IDs was 11.457 s on the [final build](engine-audit.md#final-build) and 12.759 s on oMLX 0.8.6rc2. The [local service](engine-audit.md#local-service) rendered 65,532 IDs. The cold median fell from 12.466 to 11.461 s against the pre-audit setup. Exact retries took 123 ms. The [earlier service test](engine-audit.md#service-workload) also retrieved the expected words at 114,688 and 130,944 IDs. See the [precision checks](engine-audit.md#precision-choice) before changing KV or prefill settings.
 
-**December 11, earlier cooled tool requests.** [Three matched pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) at nominal thermals reduced the cold 65,536-ID median from 13.205 to 13.083 s. The 12 s goal remains open.
+**December 11, Qwen4 prefill.** [Expert row gather and register NVFP4 expansion](adapter-qualification.md#qwen4-expert-row-gather) saved 128 MiB of scratch at 8K and 65,536 IDs. The new build returned the correct tool call sooner in all six cold pairs. With nominal starts the medians were 14.556 and 14.297 s. Host swap grew during that series. That build missed the 12 s target.
+
+**December 11, earlier cooled tool requests.** [Three matched pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) at nominal thermals reduced the cold 65,536-ID median from 13.205 to 13.083 s. That build missed the 12 s target.
 
 **December 11, engine tests.** [DFlash2 intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks) now skip unused final-layer computation. Both prompt lengths matched all output IDs. Thermal changes limit the timing comparison. [Switching](adapter-qualification.md#switch-read-ahead-trial) still took 4.6–5.5 s to the first text delta.
 
-**December 11, follow-up.** [Adapter qualification](adapter-qualification.md) covers 63 fixed-ID trials, model switching, conversation recovery and four cold/warm server pairs. Cold tool retrieval took 14.003–15.533 s at nominal thermal state. The 12 s goal remains open.
+**December 11, follow-up.** [Adapter qualification](adapter-qualification.md) covers 63 fixed-ID trials, model switching, conversation recovery and four cold/warm server pairs. Cold tool retrieval took 14.003–15.533 s at nominal thermal state. That build missed the 12 s target.
 
 **Earlier December 11 server runs.** With DFlash2, NVFP4 KV, 65,664 positions and the pinned 65,536-ID tool prompt, all four requests returned `lookup_inventory` for Cedar in 28 tokens. Cold times to the first correct tool fragment were **20.330 and 22.004 s**, missing the 12 s target. Exact retries reused the entire prompt and took 0.206 and 0.214 s. Host swapouts rose during one cold run. The historical oMLX run used different cache precision.
 
@@ -143,7 +146,7 @@ These Qwen4 trials predate the later sampling and verification changes. Depth 2 
 
 ## Next
 
-1. Use the [32-chunk trace](adapter-qualification.md#qwen4-expert-row-gather) to separate dense Q8 weight expansion from matrix multiplication. Compare any new kernel on the same cooled tool requests and check every output ID.
+1. The [per-dispatch trace](engine-audit.md#prefill-profile) separates Q8 expansion from matrix multiplication. Prioritize the 128 × 64 projection and Q4 expert products. Keep full output checks, including verification at attention boundaries and throughput on copied text.
 2. Compare longer real-weight ACE tracks with upstream and listen for changes from each optional precision mode.
 3. Keep longer-context proposals (FP8 indexer, SSD spill, oQ6 sizing) separate from measured [Qwen4 results](qwen4.md).
 

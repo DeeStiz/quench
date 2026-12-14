@@ -54,15 +54,25 @@ enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
 
 ### Local service
 
-The December 13 local service uses Qwen4-35B-A3B-abliterated-oQ4-mtp with
-NVFP4 KV and DFlash2. It also registers Swift-Qwen4-35B-A3B-oQ4e-mtp with
-four-row DFlash2. Both advertise 131,072 positions. Inkling-2-Mini-MLX-4bit
-and NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit advertise 65,536. The LaunchAgent
-enables `--early-prefix-mark` and `--compact-opencode-tools`. The catalog
-lists configured models. Only the selected model occupies the engine.
-[Local build and restore verification](qwen4-sparse-trials.md#local-service-verification)
-records the tested revision and the difference between the running service
-and the primary checkout at deployment.
+The [December 14 deployment](engine-audit.md#launchagent-verification) uses one active
+engine. Each model retains its own capacity and KV precision.
+
+| Model ID | Positions | KV | Draft policy |
+| --- | ---: | --- | --- |
+| Qwen4-35B-A3B-abliterated-oQ4-mtp | 131,072 | BF16 | DFlash2, calibrated ceiling of six target rows |
+| Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
+| Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
+| NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
+
+The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
+`--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
+global NVFP4 setting and parking budget for the primary model. The primary's
+2 GiB limit can evict older inactive conversations sooner. Use the catalog
+to check the effective settings after updating the binaries or recalibrating.
+
+For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
+[sampling defaults](#qwen4-behaviour-and-limits) to the active model when
+a request omits the sampling fields.
 
 ```sh
 curl -fsS http://127.0.0.1:8090/health
@@ -201,6 +211,8 @@ On December 12, 2026 both modes repaired page rounding and ring indexing over 65
 
 Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is specific to Qwen4.
 
+For Inkling, `enable_thinking: false` sets the template’s effort level to zero. The model can still emit reasoning before the answer. A short `max_tokens` budget can run out during reasoning and leave `content` empty. Check `finish_reason` and allow more tokens if it is `length`.
+
 ### Nemotron-H
 
 The Nemotron 3.5 Lightning 30B-A3B MLX 4-bit checkpoint uses Hugging Face
@@ -283,12 +295,13 @@ connectors share preprocessing, the encoder and merged patch positions.
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
 - **One generation at a time.** With multiple workers, ready requests wait for the engine in ticket order. Quench checks for connection errors between verification blocks and stops on a failed write. A client can [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) after a complete request and still read the reply. A graceful disconnect can look the same until the server writes, so an abandoned nonstreaming request can run to completion. The write timeout is 30 seconds.
-- **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above the configured capacity gets HTTP 400 with code `context_length_exceeded`; `max_tokens` is clamped to the room left.
+- **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above capacity gets HTTP 400 with code `context_length_exceeded`. Otherwise the [HTTP budget](engine-audit.md#request-handling-and-model-lifetime) caps the reply at the remaining positions and counts the final generated ID. For example, a 131,071-ID prompt on the 131,072-position server allows one output ID. If both limits are present, `max_completion_tokens` takes precedence.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** Qwen4 starts from an [empty prefix](native-engine.md#empty-prefix-resets) without clearing the full cache.
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
 - **Prefix reuse.** The resident state covers the prompt and all but the last output ID. The engine also keeps snapshots for the four most recent prompts. It resumes at the deepest matching prefix. Only one conversation holds the device attention caches.
-- **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM. Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. Other rows and rolling state stay private. No new flag is needed. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](qwen4-sparse-trials.md).
+- **Parking.** Before a switch, Quench can save a conversation of at least 1,024 tokens in RAM. Qwen4 shares [complete 2,048-position pages](native-engine.md#parked-qwen4-pages) across parked histories when the prefix IDs and saved bytes match. If a short request will leave complete pages untouched, Quench [delays the copies](engine-audit.md#keeping-untouched-pages-in-place) until another request needs to write there. The byte limit still covers the reserved space. Other rows and rolling state stay private. The log counts shared pages once. The oldest eligible entry is evicted to fit `--park` (up to 16) and `--park-gib`. A conversation too large to fit on its own is skipped. Use `--park 0` to disable parking. This changes host storage only. [Measurements and rejected experiments](qwen4-sparse-trials.md).
+- **Returning to a prompt.** When there is room under the byte limit, the server also keeps the longest eligible prompt snapshot with its saved scores. An exact match can [reuse the whole prompt after another conversation](engine-audit.md#returning-to-a-long-prompt). Quench regenerates the answer. Greedy retries with the same budget can replace the old suffix. Sampling and changed budgets keep that continuation available. If the server needs space for another conversation, it can release this optional snapshot first.
 - **Save points.** The engine saves rolling state every 8,192 prefill positions and at eligible forks. A 40,000-token history rewritten after 20,000 tokens can resume at 16,384. The log identifies `parked` restores and `save point N`. Each DFlash2 snapshot includes a 10 MiB draft ring in addition to the DeltaNet and PLE state.
 - **Log.** Each request logs:
   - the prompt, the reused positions and where they came from;
