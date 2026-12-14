@@ -29,8 +29,15 @@ kernel void tq_rotate(device const bfloat *x, device const uint *signs,
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint j = t; j < k; j += 256)
-    rot[row*k+j] = tmp[j];
+  // The batched product consumes one float4 per lane at a time. Store
+  // those vectors contiguously within each 512-column block, without
+  // changing which 16 columns each lane accumulates.
+  for (uint j = t; j < k; j += 256) {
+    uint src = j;
+    if (p[2])
+      src = (j & ~511u) | ((j & 124u) << 2) | ((j & 384u) >> 5) | (j & 3u);
+    rot[row*k+j] = tmp[src];
+  }
 }
 
 constant uint sy[4] = {0x229c08b7u,0x1721c301u,0x1cbe79b1u,0xef93fdedu};
@@ -68,26 +75,35 @@ inline uint extra_word(device const FileWord *tile, uint i) {
   return tile[(4+i/4)*128 + i%4];
 }
 template<uint W>
-inline float4 tq_dot(device const float *x, device const FileWord *w,
-                     uint k, uint group, uint lane) {
+inline void tq_load(device const FileWord *tile, uint group, thread uint *v) {
   constexpr uint extra = W/4-4;
   constexpr uint fine = W <= 24 ? 0 : W == 40 ? 6 : W == 48 ? 8 : 4;
+  v[fine] = extra ? extra_word(tile, ((group+3)%4+1)*extra-1)
+                  : uint(tile[((group+3)%4)*128+3]);
+  #pragma unroll
+  for (uint i = 0; i < W/4; ++i)
+    v[i + (i >= fine)] = i < 4 ? uint(tile[group*128+i]) :
+                             extra_word(tile, group*extra+i-4);
+}
+
+template<uint W>
+inline float4 tq_values(thread const uint *v, uint q) {
   constexpr float centre = W <= 24 ? 32347.f/256.f : W == 28 ? 21.f :
                            W == 32 ? 28.5f : W == 40 ? 114.5f : 112.5f;
+  return float4(as_type<uchar4>(tq_quad<W>(v,q))) - centre;
+}
+
+template<uint W>
+inline float4 tq_dot(device const float *x, device const FileWord *w,
+                     uint k, uint group, uint lane) {
   float4 sum = 0;
   for (uint col = 0; col < k; col += 512) {
-    device const FileWord *tile = w + (col/16)*W + lane*4;
     uint v[13];
-    v[fine] = extra ? extra_word(tile, ((group+3)%4+1)*extra-1)
-                    : uint(tile[((group+3)%4)*128+3]);
-    #pragma unroll
-    for (uint i = 0; i < W/4; ++i)
-      v[i + (i >= fine)] = i < 4 ? uint(tile[group*128+i]) :
-                              extra_word(tile, group*extra+i-4);
+    tq_load<W>(w + (col/16)*W + lane*4, group, v);
     device const float4 *in = (device const float4 *)(x + col + lane*16);
     #pragma unroll
     for (uint q = 0; q < 16; ++q) {
-      float4 values = float4(as_type<uchar4>(tq_quad<W>(v,q))) - centre;
+      float4 values = tq_values<W>(v,q);
       sum[q/4] += dot(in[q%4], values);
     }
   }
@@ -119,6 +135,75 @@ TQ_INSTANCE(28)
 TQ_INSTANCE(32)
 TQ_INSTANCE(40)
 TQ_INSTANCE(48)
+
+// Group the original (token, top-k rank) slots for each expert. Only
+// metadata moves. The last slot fills its tile tail with invalid indices.
+kernel void tq_slots(device const uint *ids, device const uint *ordinal,
+                     device const uint *base, device const uint *counts,
+                     device uint *slots, PARAM, uint i [[thread_position_in_grid]]) {
+  if (i >= p[0]) return;
+  uint e = ids[i], pos = base[e] + ordinal[i];
+  slots[pos] = i;
+  if (ordinal[i] + 1 == counts[e])
+    for (++pos; pos % 8; ++pos)
+      slots[pos] = ~0u;
+}
+
+// Each SIMD group reuses a decoded quartet across eight input rows.
+// Keep the same lane partition, dot order and reduction as tq_product.
+// Gather the token for gate/up or the individual slot for down, then
+// scatter directly into tq_finish's original layout.
+template<uint W>
+kernel void tq_batch(device const float *x, device const FileWord *words,
+                     device const float *scale, device const uint *slots,
+                     device const uint *owner, device const uint *total,
+                     device float *output, PARAM, GRID, LANE,
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  uint k = p[0], n = p[1], mode = p[2], first = g.y * 8;
+  if (mode && first >= total[0]) return;
+  uint expert = mode ? owner[g.y] : 0;
+  uint dst = g.x * 16 + sg * 4, src = dst + p[3] + expert * n;
+  uint base = (src / 16) * (k / 16) * W;
+  uint row[8], offset[8];
+  float4 sum[8];
+  #pragma unroll
+  for (uint r = 0; r < 8; ++r) {
+    row[r] = mode ? slots[first + r] : first + r;
+    uint valid = row[r] < p[4] ? row[r] : 0;
+    offset[r] = (mode == 1 ? valid / 8 : valid) * k + lane * 4;
+    sum[r] = 0;
+  }
+  for (uint col = 0; col < k; col += 512) {
+    uint v[13];
+    tq_load<W>(words + base + (col / 16) * W + lane * 4, sg, v);
+    #pragma unroll
+    for (uint q = 0; q < 4; ++q) {
+      float4 a = tq_values<W>(v, q), b = tq_values<W>(v, q + 4);
+      float4 c = tq_values<W>(v, q + 8), d = tq_values<W>(v, q + 12);
+      #pragma unroll
+      for (uint r = 0; r < 8; ++r) {
+        float4 h = *(device const float4 *)(x + offset[r] + col + q * 128);
+        sum[r] += float4(dot(h, a), dot(h, b), dot(h, c), dot(h, d));
+      }
+    }
+  }
+  float norm = rsqrt(float(k * 128));
+  #pragma unroll
+  for (uint r = 0; r < 8; ++r) {
+    float4 z = simd_sum(sum[r]);
+    if (lane == 0 && row[r] < p[4])
+      for (uint j = 0; j < 4; ++j)
+        output[row[r] * n + dst + j] = z[j] * (scale[src + j] * norm);
+  }
+}
+#define TQ_BATCH(W) template [[host_name("tq_batch_" #W)]] kernel void tq_batch<W>(device const float *, device const FileWord *, device const float *, device const uint *, device const uint *, device const uint *, device float *, constant uint *, uint3, uint, uint);
+TQ_BATCH(16)
+TQ_BATCH(20)
+TQ_BATCH(24)
+TQ_BATCH(28)
+TQ_BATCH(32)
+TQ_BATCH(40)
+TQ_BATCH(48)
 
 kernel void tq_finish(device const float *v, device const uint *signs,
                       device const uint *ids, device bfloat *out, PARAM, GRID, LANE) {

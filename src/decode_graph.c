@@ -11,6 +11,14 @@
 // kernel in src/*.metal. tests/native_graph_test.py checks this table against
 // the Python MSL parser.
 static const qd_signature signatures[] = {
+    {"tq_slots", 5, BIT(4), 0},
+    {"tq_batch_16", 7, BIT(6), BIT(1)},
+    {"tq_batch_20", 7, BIT(6), BIT(1)},
+    {"tq_batch_24", 7, BIT(6), BIT(1)},
+    {"tq_batch_28", 7, BIT(6), BIT(1)},
+    {"tq_batch_32", 7, BIT(6), BIT(1)},
+    {"tq_batch_40", 7, BIT(6), BIT(1)},
+    {"tq_batch_48", 7, BIT(6), BIT(1)},
     {"tq_rotate", 4, BIT(3), 0},
     {"tq_finish", 4, BIT(3), 0},
     {"tq_glu", 2, BIT(1), 0},
@@ -133,6 +141,7 @@ static const qd_signature signatures[] = {
     {"delta_qkv_z", 9, BIT(7) | BIT(8), BIT(1) | BIT(2) | BIT(3) | BIT(4) | BIT(5) | BIT(6)},
     {"delta_scan_prefill", 5, BIT(3) | BIT(4), 0},
     {"affine_staged_q4_glu", 10, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
+    {"tq_expert_offsets", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"expert_offsets16_parallel", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
     {"attention_selected", 5, BIT(4), 0},
     {"attention_dense_staged", 4, BIT(3), 0},

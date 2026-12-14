@@ -254,7 +254,8 @@ class ForwardDevice(Device):
         "affine_q8_vec": (0, 1, 2),
         "affine_staged_q4_glu": (1, 2, 3, 7, 8, 9),
         "affine_staged_q4_glu_dual32": (1, 2, 3, 7, 8, 9),
-        **{f"tq_product_{w}": (1,) for w in (16, 20, 24, 28, 32, 40, 48)},
+        **{f"tq_{op}_{w}": (1,) for op in ("product", "batch")
+           for w in (16, 20, 24, 28, 32, 40, 48)},
         "delta_qkv_z": range(1, 7),
         "delta_gate_partials": (1, 2, 3),
         **dict.fromkeys((f"quant_affine_q4_r{r}" for r in range(1, 9)), (1, 2, 3)),

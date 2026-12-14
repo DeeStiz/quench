@@ -408,6 +408,12 @@ kernel void expert_offsets32_parallel(
   threadgroup uint2 offsets[8];
   build_expert_runs<32>(counts, base, owner, total, runs, i, lane, offsets);
 }
+kernel void tq_expert_offsets(
+    device const uint *counts, device uint *base, device uint *owner,
+    device uint *total, device uint *runs, GLOBAL, LANE) {
+  threadgroup uint2 offsets[8];
+  build_expert_runs<8>(counts, base, owner, total, runs, i, lane, offsets);
+}
 kernel void expert_offsets16_parallel(
     device const uint *counts, device uint *base, device uint *owner,
     device uint *total, device uint *runs, GLOBAL, LANE) {

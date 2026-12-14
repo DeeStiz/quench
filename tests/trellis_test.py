@@ -73,10 +73,10 @@ def signs(bits):
 def check(device, w, k, skip=0, mode=0):
     rng = np.random.default_rng(w+k+mode)
     n = 128
-    # Two tokens sharing a non-monotonic set of eight experts. Gate/up
+    # Eleven tokens sharing a non-monotonic set of eight experts. Gate/up
     # shares a token rotation, down has independent per-expert signs.
     experts = 8 if mode else 1
-    rows = 2 if mode else 1
+    rows = 11
     slots = rows * experts
     inputs = slots if mode == 2 else rows
     ids = np.concatenate([rng.permutation(experts) for _ in range(rows)]).astype(np.uint32)
@@ -98,6 +98,15 @@ def check(device, w, k, skip=0, mode=0):
     rotated = buf(nbytes=inputs*k*4)
     dots, out = buf(nbytes=slots*n*4), buf(nbytes=slots*n*2)
     indices = buf(ids)
+    tiled = buf(nbytes=inputs*k*4)
+    batched = buf(nbytes=slots*n*4)
+    packed = buf(words)
+    scale = buf(scales)
+    counts = np.bincount(ids.astype(np.int32), minlength=256).astype(np.uint32)
+    total = buf(nbytes=4)
+    tiles = (slots+7)//8 if not mode else (slots+256*7)//8
+    tags = buf(nbytes=tiles*8*4)
+    owner = buf(nbytes=tiles*4)
 
     def emit(_):
         def op(name, handles, params, nx, ny, width):
@@ -109,14 +118,30 @@ def check(device, w, k, skip=0, mode=0):
             cmd.groups[:] = (nx, ny, 1)
             cmd.width = width
             device.graph.count += 1
-        op("tq_rotate", [buf(x), buf(si), indices, rotated],
-           [k, int(mode == 2)], inputs, 1, 256)
-        op(f"tq_product_{w}", [rotated, buf(words), buf(scales), indices, dots],
+        data, signs_in = buf(x), buf(si)
+        for target, order in ((rotated, 0), (tiled, 1)):
+            op("tq_rotate", [data, signs_in, indices, target],
+               [k, int(mode == 2), order], inputs, 1, 256)
+        op(f"tq_product_{w}", [rotated, packed, scale, indices, dots],
            [k, n, mode, skip], n//16, slots, 128)
+        if mode:
+            # Use independent, shuffled ordinals to exercise scatter and padding.
+            ordinal = np.empty_like(ids)
+            for e in range(experts):
+                ordinal[ids == e] = rng.permutation(rows)
+            num, base, runs = buf(counts), buf(nbytes=256*4), buf(nbytes=(tiles+1)*4)
+            op("tq_expert_offsets", [num, base, owner, total, runs],
+               [], 1, 1, 256)
+            op("tq_slots", [indices, buf(ordinal), base, num, tags],
+               [slots], (slots+127)//128, 1, 128)
+        op(f"tq_batch_{w}", [tiled, packed, scale, tags, owner, total, batched],
+           [k, n, mode, skip, slots], n//16, tiles, 128)
         op("tq_finish", [dots, buf(so), indices, out],
            [n, mode, skip], n//128, slots, 32)
 
     device.run(emit)
+    # Compare exact FP32 bits before output rotation or BF16 rounding.
+    np.testing.assert_array_equal(device.read(batched, np.uint32), device.read(dots, np.uint32))
     got = bf16_float(device.read(out, np.uint16))
     np.testing.assert_allclose(got, np.concatenate(expected), rtol=.0041, atol=.0001)
     print("matched", w, k, skip, mode, flush=True)

@@ -1051,10 +1051,20 @@ static void emit(qd_model *m, const char *kernel, const uint32_t *buffers,
 #define FLAT(m, kernel, buffers, count, params)                                 \
   emit(m, kernel, buffers, params, ((count) + 127) / 128, 1, 1, 128)
 
+typedef struct {
+  uint32_t ids, slots, owner, total, tiles;
+} trellis_routes;
+
 // mode 0: dense, 1: routed gate/up (one rotation per token),
 // 2: routed down (one rotation per token/expert pair).
 static uint32_t trellis_linear(qd_model *m, uint32_t x, const affine *a,
-                               uint32_t rows, uint32_t mode, uint32_t ids) {
+                               uint32_t rows, uint32_t mode,
+                               const trellis_routes *routes) {
+  uint32_t ids = mode ? routes->ids : m->dummy;
+  static const char *const batch[] = {
+      [16] = "tq_batch_16", [20] = "tq_batch_20", [24] = "tq_batch_24",
+      [28] = "tq_batch_28", [32] = "tq_batch_32", [40] = "tq_batch_40",
+      [48] = "tq_batch_48"};
   static const char *const kernel[] = {
       [16] = "tq_product_16", [20] = "tq_product_20", [24] = "tq_product_24",
       [28] = "tq_product_28", [32] = "tq_product_32", [40] = "tq_product_40",
@@ -1064,10 +1074,20 @@ static uint32_t trellis_linear(qd_model *m, uint32_t x, const affine *a,
   uint32_t rotated = alloc(m, (uint64_t)input * a->k * 4);
   uint32_t dots = alloc(m, (uint64_t)output * a->n * 4);
   uint32_t y = alloc(m, (uint64_t)tile_rows(output) * a->n * 2);
-  OP(m, "tq_rotate", B(x, a->isign, ids, rotated), P(a->k, mode == 2),
+  uint32_t batched = mode ? routes->tiles != 0 : rows > 8;
+  OP(m, "tq_rotate", B(x, a->isign, ids, rotated), P(a->k, mode == 2, batched),
      input, 1, 1, 256);
-  OP(m, kernel[a->code], B(rotated, a->w, a->s, ids, dots),
-     P(a->k, a->n, mode, a->skip), a->n / 16, output, 1, 128);
+  if (batched) {
+    uint32_t slots = mode ? routes->slots : m->dummy;
+    uint32_t owner = mode ? routes->owner : m->dummy;
+    uint32_t total = mode ? routes->total : m->dummy;
+    uint32_t tiles = mode ? routes->tiles : (rows + 7) / 8;
+    OP(m, batch[a->code], B(rotated, a->w, a->s, slots, owner, total, dots),
+       P(a->k, a->n, mode, a->skip, output), a->n / 16, tiles, 1, 128);
+  } else {
+    OP(m, kernel[a->code], B(rotated, a->w, a->s, ids, dots),
+       P(a->k, a->n, mode, a->skip), a->n / 16, output, 1, 128);
+  }
   OP(m, "tq_finish", B(dots, a->osign, ids, y), P(a->n, mode, a->skip),
      a->n / 128, output, 1, 32);
   return y;
@@ -1133,7 +1153,7 @@ static uint32_t linear_rows(qd_model *m, uint32_t x, const affine *a,
 static uint32_t linear_rows_nax(qd_model *m, uint32_t x, const affine *a,
                                 int window, uint32_t rows, int nax) {
   if (a->code)
-    return trellis_linear(m, x, a, rows, 0, m->dummy);
+    return trellis_linear(m, x, a, rows, 0, NULL);
   uint32_t y = alloc(m, (uint64_t)PADDED * a->n * (window ? 4 : 2));
   uint32_t k = a->k, n = a->n;
   if (window) {
@@ -1248,7 +1268,7 @@ static void narrow_projection(qd_model *m, uint32_t x, uint32_t w, uint32_t y,
 static uint32_t linear_large(qd_model *m, uint32_t x, const affine *a,
                              uint32_t rows, int where) {
   if (a->code)
-    return trellis_linear(m, x, a, rows, 0, m->dummy);
+    return trellis_linear(m, x, a, rows, 0, NULL);
   uint32_t padded = tile_rows(rows), k = a->k, n = a->n;
   uint64_t count = (uint64_t)padded * n;
   uint32_t y = alloc(m, count * 2);
@@ -2088,17 +2108,37 @@ static void trellis_moe(qd_model *m, const moe *e, uint32_t x, uint32_t out,
   else
     OP(m, "moe_router_vector", B(x, e->gate, logits), P(HIDDEN, 256),
        256, rows, 1, 32);
-  OP(m, "route_rows", B(logits, ids, probs), P(rows <= 8 ? 1 : rows), rows, 1, 1, 32);
+  trellis_routes routes = {.ids = ids};
+  // Amortize the sort and partial expert tiles on longer prompts. Reuse
+  // the same slot permutation for both projections, with no activation copy.
+  if (rows >= 128) {
+    uint32_t ordinal = alloc(m, rows * 8 * 4), counts = alloc(m, 256 * 4);
+    uint32_t base = alloc(m, 256 * 4);
+    // Each of 256 experts needs at most seven padding slots.
+    routes.tiles = (rows * 8 + 256 * 7) / 8;
+    routes.slots = alloc(m, routes.tiles * 8 * 4);
+    routes.owner = alloc(m, routes.tiles * 4);
+    routes.total = alloc(m, 4);
+    uint32_t runs = alloc(m, (routes.tiles + 1) * 4);
+    FLAT(m, "clear_counts", B(counts), 256, NONE);
+    OP(m, "route", B(logits, ids, probs, ordinal, counts), P(rows), rows, 1, 1, 32);
+    OP(m, "tq_expert_offsets", B(counts, base, routes.owner, routes.total, runs),
+       NONE, 1, 1, 1, 256);
+    FLAT(m, "tq_slots", B(ids, ordinal, base, counts, routes.slots),
+         rows * 8, P(rows * 8));
+  } else {
+    OP(m, "route_rows", B(logits, ids, probs), P(rows <= 8 ? 1 : rows), rows, 1, 1, 32);
+  }
   uint32_t gate = rows <= 8 ? linear_rows(m, x, &e->shared_gate, 0, rows)
                             : linear_large(m, x, &e->shared_gate, rows, IN_MLP);
   uint32_t result[2];
   for (unsigned shared = 0; shared < 2; ++shared) {
     const affine *a = shared ? e->shared : e->expert;
-    uint32_t both = trellis_linear(m, x, &a[0], rows, shared ? 0 : 1, ids);
+    uint32_t both = trellis_linear(m, x, &a[0], rows, shared ? 0 : 1, &routes);
     uint32_t count = rows * (shared ? 1 : 8) * 512;
     uint32_t hidden = alloc(m, count * 2);
     FLAT(m, "tq_glu", B(both, hidden), count, P(count));
-    result[shared] = trellis_linear(m, hidden, &a[2], rows, shared ? 0 : 2, ids);
+    result[shared] = trellis_linear(m, hidden, &a[2], rows, shared ? 0 : 2, &routes);
   }
   FLAT(m, "tq_combine", B(result[0], probs, result[1], gate, out),
        rows * HIDDEN, P(rows));
@@ -2182,7 +2222,7 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
 static uint32_t ple_project(qd_model *m, uint32_t x, const affine *a,
                             uint32_t rows) {
   if (a->code)
-    return trellis_linear(m, x, a, rows, 0, m->dummy);
+    return trellis_linear(m, x, a, rows, 0, NULL);
   if (rows > 8) {
     if (m->fast_decode && rows >= 256)
       return linear_large(m, x, a, rows, IN_MLP);
