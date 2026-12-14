@@ -8,6 +8,7 @@
 #include <string.h>
 
 #ifdef FISH_ORT
+#include "fish_sampling.h"
 #include "speech_ort.h"
 void fish_voice_close(fish_voice *v) {
   if (!v)
@@ -153,35 +154,16 @@ done:
   return ok;
 }
 
-// Top-k and nucleus filtering use unscaled logits. Raise temperature on a
-// recent repeat.
 static int sample(const float *x, int n, int retry) {
-  int top[30], k = 0;
-  double total = 0;
-  for (int i = 0; i < n; i++) {
-    if (!isfinite(x[i]))
-      return -1;
-    int j = k;
-    while (j && x[i] > x[top[j - 1]]) {
-      if (j < 30)
-        top[j] = top[j - 1];
-      --j;
-    }
-    if (j < 30)
-      top[j] = i;
-    if (k < 30)
-      k++;
-  }
-  float best = x[top[0]];
-  for (int i = 0; i < n; i++)
-    total += exp(x[i] - best);
-  double cumulative = 0, weight = 0;
+  int top[S2_TOP_K];
+  int k = s2_candidates(x, n, retry, top);
+  if (k < 1)
+    return -1;
+  // Draw by weighted reservoir sampling over the retained logits.
   int id = top[0];
-  for (int i = 0; i < k; i++) {
-    double delta = x[top[i]] - best;
-    cumulative += exp(delta);
-    if (i && cumulative > total * (retry ? .9 : .7))
-      break;
+  double weight = 1;
+  for (int i = 1; i < k; i++) {
+    double delta = x[top[i]] - x[top[0]];
     double p = exp(delta / (retry ? 1 : .7));
     weight += p;
     if (arc4random() / 4294967296.0 * weight < p)
@@ -189,6 +171,7 @@ static int sample(const float *x, int n, int retry) {
   }
   return id;
 }
+
 static int frame(fish_voice *v, float *h, int64_t *codes, int64_t *history,
                  int pos, fish_cancel cancel, void *user) {
   const OrtApi *a = v->api;
