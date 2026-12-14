@@ -176,9 +176,6 @@ static uint32_t alloc_zero(size_t bytes, char *error, size_t esz) {
     fail(error, esz, "cannot allocate DSpark buffer (%zu B)", bytes);
     return 0;
   }
-  void *p = stage_data((unsigned)h);
-  if (p)
-    memset(p, 0, bytes);
   return (uint32_t)h;
 }
 

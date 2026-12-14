@@ -239,9 +239,6 @@ static uint32_t zero_buf(nh_engine *e, size_t bytes) {
          bytes);
     return 0;
   }
-  void *p = stage_data((unsigned)h);
-  if (p)
-    memset(p, 0, bytes);
   return (uint32_t)h;
 }
 

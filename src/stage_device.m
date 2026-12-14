@@ -162,6 +162,8 @@ int stage_open(const char *path) {
     return 0;
   }
 }
+// Fresh storage only. Model state relies on newBufferWithLength:options:
+// returning zeroed bytes. A future pool must clear reused storage here.
 int stage_buffer(size_t bytes) {
   @autoreleasepool {
     if (!bytes || bytes > gpu.maxBufferLength)
