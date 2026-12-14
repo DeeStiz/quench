@@ -62,7 +62,7 @@ The local configuration adds Gemma 4 to the [December 14 Qwen4 setup](engine-aud
 | Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
 | Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
-| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Plain |
+| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, four-token match |
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
@@ -70,7 +70,7 @@ global NVFP4 setting and parking budget for the primary model. The primary's
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
 
-The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. Qwen3.5 requires a separate registration. In [the catalog implementation](../src/server_main.c), `quench.capabilities` describes adapter features with image input filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
+The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. Qwen3.5 requires a separate registration. In [the catalog implementation](../src/server_main.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
 
 For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
 [sampling defaults](#qwen4-behaviour-and-limits) to the active model when
@@ -96,12 +96,14 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 
 Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server accepts one request per connection. The header limit is 64 KiB and the body limit is 256 MiB including chunk framing. It reads through the final blank line, ignores chunk extensions and trailers, and honors `Expect: 100-continue` after checking the headers. Conflicting lengths or unsupported transfer encodings return HTTP 400. Test the reader without a model using `make http-body-test`.
 
-### Gemma 4 text chat
+### Gemma 4 chat
 
 Register the [12B Unified instruction checkpoint](google-models.md) with
 `--alt-model gemma-4-12B-it-4bit` or serve it as the primary with BF16 KV.
-Use the exact catalog ID. Each request rebuilds the prompt. The server exposes
-chat and sampling. Tool definitions, tool history and image inputs are unsupported.
+Use the exact catalog ID. Gemma accepts [inline images, speech and video](google-models.md#media-inputs)
+and [function calls and results](google-models.md#tool-calling). The server verifies
+copy drafts and reuses [live text prefixes](google-models.md#reuse-and-speculative-decoding).
+Media prompts always start fresh.
 Thinking defaults off. Set `enable_thinking` to true for a separate reasoning
 channel. Use temperature zero for greedy output. Sampling defaults to temperature
 1, top-k 64, top-p 0.95 and zero presence penalty.
@@ -249,8 +251,10 @@ limit. Earlier forks without a matching prompt snapshot recompute from zero.
 ## Image input
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
+[Gemma 4 Unified](google-models.md#media-inputs) uses its own image and audio
+projections and samples video frames. The rest of this section covers Qwen.
 Quench checks the configuration and BF16 vision tensor headers before advertising
-support. Connectors cover Qwen4 35B-A3B oQ4 and the plain Qwen3.5 0.8B and 4B
+Qwen image support. Connectors cover Qwen4 35B-A3B oQ4 and the plain Qwen3.5 0.8B and 4B
 layouts. Text-only exports, Inkling and Nemotron cannot read images. Send
 image bytes in a user message.
 

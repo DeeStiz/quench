@@ -6,7 +6,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
-| Stream chat, reasoning and tool calls, [read images on Qwen4 and Qwen3.5](docs/server.md#image-input) | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports chat with [packed Q4 and Q8 weights](docs/adapter-qualification.md#packed-qwen35-matrices), without tools. [Gemma 4 12B Unified](docs/google-models.md) supports text chat and reasoning. One active model at a time. [Select it before chatting](docs/server.md#selecting-a-model) or in the chat request. |
+| Stream chat, reasoning and tool calls, [read images](docs/server.md#image-input) or [send audio and video](docs/google-models.md#media-inputs) | [`build/quench-server`](docs/server.md) | Qwen4, Inkling-2-Loop and Nemotron-H. Qwen3.5 supports chat with [packed Q4 and Q8 weights](docs/adapter-qualification.md#packed-qwen35-matrices), without tools. [Gemma 4 12B Unified](docs/google-models.md) supports chat, reasoning, tools, images, audio, video, text prefix reuse and speculative copies. One active model at a time. [Select it before chatting](docs/server.md#selecting-a-model) or in the chat request. |
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All five chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |

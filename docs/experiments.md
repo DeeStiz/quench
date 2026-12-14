@@ -40,6 +40,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 ## Other adapters and music
 
 - [Gemma 4 Unified](google-models.md#what-worked-and-what-failed) initially produced an invalid token. A layer trace found non-finite GELU values. Bounding tanh and switching to precise math restored all 13 greedy IDs on four MLX-LM fixtures. Keep the saturation guard when changing these kernels.
+- [Gemma features](google-models.md#feature-checks) passed with real image, speech and video inputs. A generic question after speech elicited commentary. Putting an explicit transcription instruction first recovered the tested phrase. Tool follow-ups reused a prefix. Copy drafts preserved greedy and seeded outputs on the fixtures. Measure latency separately before claiming a speedup.
 
 - [Inkling](adapter-qualification.md#inkling-automatic-drafting) can pause low-acceptance DSpark proposals while keeping copies. Compare against explicit copy-only mode. [Nemotron-H](current-status.md#what-runs) trades more scratch for faster grouped prefill and has no draft head.
 - [Packed Qwen3.5](adapter-qualification.md#packed-qwen35-matrices) reduced Metal allocation at open by 70.8% on the 0.8B fixture. [Decode](adapter-qualification.md#qwen35-packed-decode) improved on both measured sizes. Its loop sidecar belongs to fixed-ID and music workflows. Q8 has synthetic coverage only. Plain chat omits tools and conversation reuse.

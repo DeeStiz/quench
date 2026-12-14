@@ -7,7 +7,7 @@
 
 enum { MAX_IMAGE_BYTES = 16 << 20 };
 
-static int decode(json_t *value, qv_image *im, uint8_t **pixels) {
+int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budget) {
   if (json_is_object(value))
     value = json_object_get(value, "url");
   const char *url = json_string_value(value);
@@ -50,21 +50,45 @@ static int decode(json_t *value, qv_image *im, uint8_t **pixels) {
   CFRelease(source);
   if (!image)
     return -1;
-  w = CGImageGetWidth(image);
-  h = CGImageGetHeight(image);
-  double scale = fmax(sqrt(64.0 / (w * h)),
-                      fmin(1.0 / 32, sqrt((double)QV_GROUPS / (w * h))));
-  im->width = MAX(1, lround(w * scale));
-  im->height = MAX(1, lround(h * scale));
-  while (im->width * im->height > QV_GROUPS || im->width > 128 ||
-         im->height > 128) {
-    if (im->width > im->height)
-      --im->width;
-    else
-      --im->height;
+  int rc = qv_raster(image, im, pixels, budget);
+  CGImageRelease(image);
+  return rc;
+}
+
+int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
+              unsigned budget) {
+  size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+  if (!w || !h || w > 64 * h || h > 64 * w)
+    return -1;
+  if (budget) {
+    double factor = sqrt((double)budget / (w * h));
+    im->width = floor(w * factor);
+    im->height = floor(h * factor);
+    if (!im->width) {
+      im->width = 1;
+      im->height = MIN(budget, h / w);
+    }
+    if (!im->height) {
+      im->height = 1;
+      im->width = MIN(budget, w / h);
+    }
+    w = im->width * 48;
+    h = im->height * 48;
+  } else {
+    double scale = fmax(sqrt(64.0 / (w * h)),
+                        fmin(1.0 / 32, sqrt((double)QV_GROUPS / (w * h))));
+    im->width = MAX(1, lround(w * scale));
+    im->height = MAX(1, lround(h * scale));
+    while (im->width * im->height > QV_GROUPS || im->width > 128 ||
+           im->height > 128) {
+      if (im->width > im->height)
+        --im->width;
+      else
+        --im->height;
+    }
+    w = im->width * 32;
+    h = im->height * 32;
   }
-  w = im->width * 32;
-  h = im->height * 32;
   *pixels = malloc(w * h * 4);
   CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   CGContextRef ctx =
@@ -83,7 +107,6 @@ static int decode(json_t *value, qv_image *im, uint8_t **pixels) {
     CGContextDrawImage(ctx, rect, image);
     CGContextRelease(ctx);
   }
-  CGImageRelease(image);
   return ctx ? 0 : -1;
 }
 
@@ -200,7 +223,7 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
         snprintf(error, size, "unsupported content part type");
         goto done;
       }
-      if (!c->ops) {
+      if (!c->ops || !c->ops->encode) {
         snprintf(error, size, "active checkpoint does not support image input");
         goto done;
       }
@@ -210,7 +233,8 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
       }
       uint32_t k = v->count++;
       @autoreleasepool {
-        if (decode(json_object_get(part, type), &v->images[k], &pixels[k])) {
+        if (qv_decode_image(json_object_get(part, type), &v->images[k],
+                            &pixels[k], 0)) {
           snprintf(error, size,
                    "image %u requires a valid inline PNG or JPEG data URL "
                    "within size limits",

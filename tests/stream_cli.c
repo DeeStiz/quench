@@ -77,6 +77,11 @@ int main(void) {
           .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_dir = df};
+      if (arch == QD_ARCH_GEMMA4) {
+        o.copy_gram =
+            (uint32_t)json_integer_value(json_object_get(open, "copy_gram"));
+        o.batch_verify = o.copy_gram != 0;
+      }
       char error[512];
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,

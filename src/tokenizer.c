@@ -474,7 +474,14 @@ static int load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
         qt_special(t, "<|channel>") != 100 ||
         qt_special(t, "<channel|>") != 101 ||
         qt_special(t, "<|think|>") != 98 ||
-        qt_special(t, "<|tool_response>") != 50) {
+        qt_special(t, "<|tool>") != 46 || qt_special(t, "<tool|>") != 47 ||
+        qt_special(t, "<|tool_call>") != 48 || qt_special(t, "<tool_call|>") != 49 ||
+        qt_special(t, "<|tool_response>") != 50 || qt_special(t, "<tool_response|>") != 51 ||
+        qt_special(t, "<|\"|>") != 52 ||
+        qt_special(t, "<|image>") != 255999 || qt_special(t, "<|audio>") != 256000 ||
+        qt_special(t, "<|image|>") != 258880 || qt_special(t, "<|audio|>") != 258881 ||
+        qt_special(t, "<image|>") != 258882 || qt_special(t, "<audio|>") != 258883 ||
+        qt_special(t, "<|video|>") != 258884) {
       json_decref(root);
       return fail(error, size, "unexpected Gemma 4 control IDs");
     }
