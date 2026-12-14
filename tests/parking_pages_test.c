@@ -118,11 +118,18 @@ static void test_prompts(qwen4_engine *e) {
   e->tail_bytes = 4;
   snapshot *s = &e->snapshots[0];
   take_into(e, s, 1, ids, n, 0, 29, carry, &state, 0);
-  assert(s->valid);
+  assert(s->valid && !s->has_logits);
+  // Missing scores prevent only an exact sampled retry. A longer
+  // request gets new scores when it prefills the rest of the prompt.
+  assert(reusable_prompt(s, ids, n, 0));
+  assert(!reusable_prompt(s, ids, n, 1));
+  assert(reusable_prompt(s, ids, n + 1, 1));
+  assert(!reusable_prompt(s, ids, n - 1, 1));
   s->logits = calloc(VOCAB_IDS, sizeof *s->logits);
   assert(s->logits);
   s->logits[0] = 17;
   s->has_logits = 1;
+  assert(reusable_prompt(s, ids, n, 1));
   uint64_t continuation = cache_bytes(e, N) + e->state_bytes + e->tail_bytes;
   uint64_t retry = prompt_bytes(e, s);
   uint64_t full = continuation + retry;
@@ -143,6 +150,7 @@ static void test_prompts(qwen4_engine *e) {
   q = save(e, 1);
   assert(q->bytes == full && q->prompt.valid && q->prompt.first == 29);
   assert(!s->valid && !s->data && !s->ids && !s->logits);
+  assert(!reusable_prompt(s, ids, n, 0));
   assert(*q->prompt.data == rolling && *q->prompt.tail == 11);
   assert(q->prompt.logits[0] == 17);
   assert(parked_total(e, NULL, NULL, &count) == full && count == 1);

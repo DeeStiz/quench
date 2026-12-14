@@ -871,6 +871,13 @@ static int prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
   return len <= count && !memcmp(a, ids, (size_t)len * sizeof *a);
 }
 
+// A shorter snapshot only supplies state for prefill. An exact sampled
+// retry also needs the scores, whose optional allocation can fail.
+static int reusable_prompt(const snapshot *s, const uint32_t *ids, uint32_t count,
+                           int sampling) {
+  return s->valid && (!sampling || s->len < count || s->has_logits) &&
+         prefix_of(s->ids, s->len, ids, count);
+}
 
 static uint64_t cache_bytes(const qd_engine *e, uint32_t len) {
   uint64_t bytes = 0;
@@ -1368,6 +1375,8 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
   if (q->vision && (q->reuse || !qv_valid(q->vision, ids, count, QV_DIM)))
     return fail(e->error, sizeof e->error, "invalid image request");
   qd_decoder_vision(d, q->vision);
+  const qd_engine_sampling *qs = q->sampling;
+  int sampling = qs && qs->temperature > 0;
   // The deepest reusable state.
   uint32_t start = 0, source = QD_REUSE_NONE;
   snapshot *from = NULL;
@@ -1383,7 +1392,7 @@ select:
       start = e->live_len, source = QD_REUSE_LIVE;
     for (uint32_t i = 0; i < SNAPSHOTS; ++i) {
       snapshot *s = &e->snapshots[i];
-      if (!s->valid || !prefix_of(s->ids, s->len, ids, count))
+      if (!reusable_prompt(s, ids, count, sampling))
         continue;
       if (s->len == count) {
         from = s, start = count, source = QD_REUSE_EXACT;
@@ -1512,8 +1521,6 @@ select:
   }
   r->reset_s = now() - reset;
   r->reused = start;
-  const qd_engine_sampling *qs = q->sampling;
-  int sampling = qs && qs->temperature > 0;
   if (qd_decoder_sampling(d, qs)) {
     qd_decoder_sampling(d, NULL);
     return decoder_error(e, "sampling");
@@ -1527,8 +1534,7 @@ select:
   double begin = now();
   uint32_t first;
   if (source == QD_REUSE_EXACT) {
-    first = sampling && from->has_logits ? qd_decoder_draw(d, from->logits, 0)
-                                         : from->first;
+    first = sampling ? qd_decoder_draw(d, from->logits, 0) : from->first;
     memcpy(hidden, from->hidden, sizeof hidden);
     qd_decoder_carry(d, NULL);
   } else {
