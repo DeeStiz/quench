@@ -17,6 +17,26 @@ Use `"stream":true` for server-sent events or `"enable_thinking":true` for a rea
 
 Start with an optional system or developer message, followed by user and assistant messages. Use strings for plain text or an array of parts for mixed inputs. This adapter uses BF16 KV. Other Gemma sizes and packing formats need separate validation.
 
+## Long prompts in OpenCode
+
+Switching a long conversation to Gemma sends the history to a newly loaded model. On December 14, OpenCode switched after a 39,648-token Nemotron prompt. Gemma opened in 3.27 s. More than nine minutes later there was still no reply. A stack sample showed Quench waiting on Metal in Gemma prefill. The serial worker could not answer a health check. The turn was interrupted, so the exact Gemma token count and time to completion are unknown.
+
+The [adapter](../src/gemma4.c) now uses staged 4-bit projections and [tiled attention](../src/gemma4.metal) from 16 rows. Each SIMD group processes 128 channels and shares partial scores with its peers. From 2,048 prior tokens, global attention for fewer than 16 rows divides the prefix into independent key ranges and merges their softmax statistics. The partial results use about 8 MiB of scratch at the server capacity. Sliding layers preserve their 1,024-token window and bidirectional image spans. Global layers remain causal, so later chunks can take longer. The server sends SSE comments between chunks. It checks for disconnection there and discards an unfinished prefix if the stream fails. Clients need not display comments.
+
+To check progress on this Mac, watch `~/.local/state/quench/server.log` for `Gemma prefill`. Prompt and response text are not logged by this check. An identical text retry can reuse all prompt tokens. A model switch, a media request or a branch older than the ring can require another cold pass.
+
+The optimized build retained all 13 greedy IDs from the four MLX-LM fixtures below. First-row logit cosine similarity was at least 0.99969, with maximum absolute error 0.75. Media, tool, prompt reuse and speculative checks passed again.
+
+The [long test](../tests/gemma4_test.py) on the 48 GiB M5 Max uses 2,400 inventory rows, 38,430 prompt tokens, greedy sampling and a five-token reply. It closes the stream after the first progress comment. Quench detected the disconnect at 6,144 tokens after 2.91 seconds. The identical retry started cold and returned 7684. The next retry reused all 38,430 tokens.
+
+| Development build | Server first token | Five-token decode | Cached first content |
+| --- | ---: | ---: | ---: |
+| Tiled projections and attention, repeated global scores | 84.39 s | 3.4 tokens/s | 4 ms |
+| Shared partial scores | 38.70 s | 3.3 tokens/s | 4 ms |
+| Shared scores and partitioned global decode | 28.05 s | 16.4 tokens/s | 4 ms |
+
+These are individual functional runs with the model already loaded. The final cold request took 30.03 s to first content including the tail of the cancelled request. The last change applies to short batches and does not explain the variation in cold prefill. These times cannot establish sustained rates or a speedup against the interrupted OpenCode request. The test also compares attention with a NumPy reference including wrap, partial tiles and image spans, and compares partitioned decode to tiled attention for 1, 8 and 15 rows.
+
 ## Media inputs
 
 Check for `image_input`, `audio_input` and `video_input` under `quench.capabilities`. The server checks the projection tensors at registration. Send up to four attachments across the request, each at most 16 MiB decoded. Use inline data in user messages. Remote URLs and filesystem paths are rejected. Replace the ellipses below with base64 data without line breaks.
@@ -73,7 +93,7 @@ The server uses a four-token match against earlier prompt and generated IDs to p
 Use the repository Python 3.15 environment with tokenizers 0.23.3 and Jinja2 3.1.6. The GPU comparison also needs NumPy 2.5.5, MLX 0.32.5 and MLX-LM 0.32.3.dev8+g0d4d3d04f with Unified support. These are test dependencies only. The [shared Mac procedure](../AGENTS.md) requires approval, paused consumers and a drained service before the exclusive command. Verify health before resuming consumers.
 
 ```sh
-make all build/stages.metallib build/stream_cli
+make all build/stages.metallib build/stream_cli build/stage_device.dylib
 make portable-test
 make gemma4-chat-test
 build/quench inspect "$HOME/models/gemma-4-12B-it-4bit"
@@ -84,6 +104,7 @@ curl -fLsS https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.
 # Only inside the approved maintenance procedure
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit"
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit" --features
+quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit" --long
 ```
 
 The [CPU test](../tests/gemma4_chat_test.py) matched 136 tokenizer round trips and 25 rendered prompts against the checkpoint, including Unicode, byte fallback, whitespace, prior reasoning thinking on/off, mixed media markers, function declarations and call history. It also checks channel parsing and rejection of unsupported messages. The two shards total 6,741,039,511 bytes, including headers. Their SHA-256 values in shard order are `0d58feed0c98a69c07317b4481aeae5ab2785f12a496ea96ab24c4842808de78` and `5b00a1bcb596ce6e827b4cdea6ecf2a0f35bb01306eb87c1ea4b3bcde36c7755`.
@@ -115,7 +136,7 @@ The December 14 rerun preserved all 13 greedy IDs. The feature suite also exerci
 | Cache safety | A short exact replay reused 24/24 IDs. A branch reused 21. Replaying a 1,187-ID prompt after ring wrap worked. Forking behind the oldest resident key forced a cold prefill and matched the uncached result. |
 | Speculation | With a two-token match the streaming engine accepted four of seven proposals on the six-word task. The seven-output CLI accepted three of three. Complete greedy and seeded test outputs matched the copy-disabled path. Cancellation after five tokens and retry passed. |
 
-These are correctness fixtures. Media results are behavioral checks. No end-to-end speedup or media logit parity has been established. Larger contexts, open-ended answer quality, sustained speed and memory pressure during long conversations remain unmeasured. The Qwen4 tool timings elsewhere in this repository apply only to Qwen4.
+These are correctness fixtures. Media results are behavioral checks. No end-to-end speedup or media logit parity has been established. See [long prompts](#long-prompts-in-opencode) for later text checks. Open-ended answer quality, sustained speed and memory pressure during long conversations remain unmeasured. The Qwen4 tool timings elsewhere in this repository apply only to Qwen4.
 
 ## Live service check
 

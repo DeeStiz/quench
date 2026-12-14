@@ -426,6 +426,21 @@ static void out_call(void *context, const char *name, const char *arguments) {
   }
 }
 
+// SSE comments keep long Gemma prompts alive and surface a closed
+// reader without treating a TCP write-half close as cancellation.
+static int on_prefill(void *context, uint32_t done, uint32_t total) {
+  reply *x = context;
+  char buf[64];
+  int n = snprintf(buf, sizeof buf, ": prefill %u/%u\n\n", done, total);
+  if (gone(x->c) || (x->stream && send_all(x->c, buf, (size_t)n))) {
+    say("Gemma prefill cancelled at %u/%u", done, total);
+    return 1;
+  }
+  if (done == 2048 || done % 8192 == 0)
+    say("Gemma prefill %u/%u", done, total);
+  return 0;
+}
+
 static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
   for (uint32_t i = 0; i < count && !x->ended && !x->stops.stopped; ++i) {
@@ -902,6 +917,7 @@ static void chat(server *s, connection *c, request *r) {
                          .context = &x, .reuse = !vision.count && s->cfg->reuse &&
                                   format != QT_FORMAT_QWEN35,
                          .early_mark = s->cfg->early_mark && format == QT_FORMAT_QWEN4,
+                         .prefill_progress = format == QT_FORMAT_GEMMA4 ? on_prefill : NULL,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
   qd_engine_result result = {0};
