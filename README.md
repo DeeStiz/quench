@@ -10,12 +10,12 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 
-Qwen4 now [shares cache pages between parked conversations](docs/qwen4-sparse-trials.md#production-qwen4-parking).
+Qwen4 [shares cache pages between parked conversations](docs/qwen4-sparse-trials.md#production-qwen4-parking).
 On a 48 GiB M5 Max with NVFP4 KV and DFlash2, a 16,384-token common prefix
 saved 330 MiB across four parked continuations and 770 MiB across eight parked
-branches. All generated IDs matched. The server still generates one answer at a time.
+branches. All generated IDs matched. In a [separate BF16 test](docs/engine-audit.md#keeping-untouched-pages-in-place), delaying copies of untouched pages reduced the median wait for a short reply after a long prompt from 406 to 77 ms. The server generates one answer at a time.
 
-On the 48 GiB M5 Max, [Qwen4 prefill](docs/adapter-qualification.md#qwen4-expert-row-gather) now uses 128 MiB less scratch at 8,192 and 65,536 prompt IDs. With DFlash2 and NVFP4 KV, all 24 tool requests returned the correct call. The fastest cold request took 12.672 seconds. The 12-second target remains open. See [current status](docs/current-status.md) for the paired results and memory conditions.
+On the 48 GiB M5 Max, the [matched 65,536-token test](docs/engine-audit.md#final-build) measured median time to the first correct tool fragment at 11.457 s on Quench and 12.759 s on oMLX 0.8.6rc2. Both used BF16 KV on Qwen4 with DFlash2. The [local service](docs/server.md#local-service) caps DFlash2 verification at six target rows. It preserves omitted tool parameter descriptions. Its 131,072 positions include the reply.
 
 ## Build and run
 
@@ -76,6 +76,7 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | Document | Covers |
 | --- | --- |
 | [Current status](docs/current-status.md) | What runs, how correctness is checked, measured performance, next steps |
+| [Engine audit](docs/engine-audit.md) | Matched tool latency, model switching, precision and verifier checks, tested builds |
 | [DFlash2 performance](docs/dflash-performance.md) | Draft cache, sampled verification, profiling and the 64K tool test |
 | [Chat server](docs/server.md) | Running the server, the API, prefix reuse and parking, client setup, tests |
 | [Fixed-token generation](docs/fixed-token-generation.md) | `quench-generate` commands, correctness and accuracy checks |
@@ -89,7 +90,7 @@ The other reports in `docs/` record individual experiments and stage gates as th
 
 ## Remaining work
 
-- Profile the remaining cold 64K cost by chunk and repeat under controlled thermals. Keep first-ID timing separate from the first correct tool fragment.
+- Use the [per-dispatch profile](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts. Recheck the full tool request and copy throughput after any change.
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
 - Longer-term [runtime plans](docs/runtime.md) include Hub inspection, an importer and quantizer, and validation across Mac sizes. The [oQ6 estimates](docs/qwen4.md#what-oq6-could-fit-on-48-gib) are still sizing work.
 

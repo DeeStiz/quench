@@ -2,7 +2,9 @@
 
 The first target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
-**December 13.** [Narrow MPP projections](adapter-qualification.md#narrow-mpp-projections) improved first-ID time in 29 of 32 short-prompt pairs. On the cooled 65,536-ID server test, the medians were 11.9294 s before and 11.8938 s after. All four candidate runs met the target. The small median difference leaves the long-prompt effect uncertain.
+**December 14, matched precision.** [Quench and oMLX 0.8.6rc2](engine-audit.md#final-build) used the same checkpoint, BF16 KV, DFlash2 and all 65,536 input IDs. The cold medians were 11.4574 and 12.7591 s. A separate diagnostic matched the 28 output IDs. The [service request](engine-audit.md#service-workload) uses 65,532 IDs because its tool schema omits an empty description.
+
+**Earlier December 13 result.** [Narrow MPP projections](adapter-qualification.md#narrow-mpp-projections) improved first-ID time in 29 of 32 short-prompt pairs. On the cooled 65,536-ID server test, the medians were 11.9294 s before and 11.8938 s after. All four candidate runs met the target. The small median difference leaves the long-prompt effect uncertain.
 
 **Earlier December 13 result.** [Sparse index selection](adapter-qualification.md#sparse-index-selection) met the cold target in four of four cooled trials. The prior build also passed all four. Medians were 11.8682 s and 11.8937 s respectively. Both won two pairs, so this result establishes the target latency on these runs without establishing a reliable end-to-end gain.
 
@@ -12,7 +14,7 @@ The first target is 12.0 seconds to the first correct tool delta on oQ4 with a l
 
 **December 11 follow-up.** The [native KV comparison](adapter-qualification.md#cold-tool-retrieval) returned the right call on all eight requests. The best cold result in that comparison was 14.003 s. [Later cooled pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) reached a 13.083 s cold median. Different thermals prevent attributing the change from the earlier runs to code.
 
-**Earlier December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. A matched comparison is still needed.
+**Earlier December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. Use the [December 14 comparison](engine-audit.md#final-build) for matched precision.
 
 The December 7 [stage gate](kernel-gate-run.md) and [loading tests](speed-experiments.md#full-backbone-read-only-mapping) are historical. See [current status](current-status.md) for whole-request evidence. For GPU measurements follow the [working guide](../AGENTS.md).
 
@@ -84,12 +86,12 @@ HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.quench/models/Qwen4-
 
 The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the oMLX revision used for the timing run. Tokenization is offline and needs no model server. The December 7 run used this manifest for four short activation fixtures and captured stage boundaries on a separate 64K serving request. Speculative draft replay remains pending. [Capture and replay](kernel-gate-run.md#reproduce-the-run)
 
-### Remaining measurements
+### Repeating the comparisons
 
-- **Matched 64K tool latency.** Use the [fixture and serialization flag](dflash-performance.md#65536-token-tool-request). Compare the same KV precision, prefix state and output budget. Measure from the client through the first correct tool fragment. Report setup, first ID, peak memory and warm reuse separately. Profile routed experts and sparse attention by chunk in separate diagnostic runs.
-- **Drafting and reuse.** The [fixed-token baseline](baseline.md), [live session](current-status.md#earlier-qwen4-measurements) and [DFlash2 results](dflash-performance.md) cover different workloads. A direct comparison needs the same prompts, chunk boundaries, cache precision and sampling settings for plain, MTP and DFlash2. Record complete greedy outputs, accepted drafts, verification time and the prompt IDs reused on follow-ups.
-- **Load and idle time.** Separate process start to ready, process start to first token, and first-token latency after more than five idle minutes. Record warm or evicted file caches, residency policy, keep-warm interval and counter scope.
-- **Host variation.** Alternate fresh processes on AC power under consistent warmup and cooldown. Record thermals, compression and swap deltas. Rebaseline the fastest comparison configuration before a new speed claim.
+- **Matched 64K tool latency.** Repeat the [paired test](engine-audit.md#reproducing-the-service-trials) with the [fixture and serialization flag](dflash-performance.md#65536-token-tool-request). Compare the same KV precision, prefix state and output budget. Measure from the client through the first correct tool fragment. Report setup, first ID, peak memory and warm reuse separately. Profile routed experts and sparse attention by chunk in separate diagnostic runs.
+- **Drafting and reuse.** See [matched draft settings](engine-audit.md#draft-methods) and the [conversation replay](engine-audit.md#returning-to-a-long-prompt). A direct comparison needs the same prompts, chunk boundaries, cache precision and sampling settings for plain, MTP and DFlash2. Record complete greedy outputs, accepted drafts, verification time and the prompt IDs reused on follow-ups.
+- **Load and idle time.** Repeat the [idle timer test](server.md#idle-wake-up). Separate process start to ready, process start to first token, and first-token latency after more than five idle minutes. Record warm or evicted file caches, residency policy, keep-warm interval and counter scope.
+- **Host variation.** Apply the [timing and memory checks](engine-audit.md#configuration-and-timing). Alternate fresh processes on AC power under consistent warmup and cooldown. Record thermals, compression and swap deltas. Rebaseline the fastest comparison configuration before a new speed claim.
 
 ### Comparing the December 7 MTP heads
 
