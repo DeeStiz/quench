@@ -70,7 +70,7 @@ global NVFP4 setting and parking budget for the primary model. The primary's
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
 
-The December 14 catalog check showed the original Qwen4 active. Qwen3.5 requires a separate registration. In [the catalog implementation](../src/server_main.c), `quench.capabilities` describes adapter features with image input filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
+The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. Qwen3.5 requires a separate registration. In [the catalog implementation](../src/server_main.c), `quench.capabilities` describes adapter features with image input filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
 
 For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
 [sampling defaults](#qwen4-behaviour-and-limits) to the active model when

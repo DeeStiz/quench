@@ -19,7 +19,7 @@ December 14, 2026 · [Gemma 4 text support](google-models.md) · Qwen4 performan
 
 [Explicit model selection](server.md#selecting-a-model) lets a client load a model before sending chat. Across three [measured switches](adapter-qualification.md#explicit-model-selection), loading took 4.65–5.47 s and the following chat took 58–99 ms to the first text delta. The [server](server.md) unloads one engine before opening the next.
 
-Before Gemma registration on December 14, a read-only check of `/health` and [the catalog](server.md#local-service) returned OK and four entries. Original Qwen4 was active, with Swift, Inkling and Nemotron-H registered as alternates. Qwen3.5 was absent from this service. Discovery alone does not exercise the weights. ACE has no server endpoint.
+After [#182](https://github.com/DeeStiz/quench/pull/182), the [local service](server.md#local-service) lists five models. Original Qwen4 is active by default, with Swift Qwen4, Inkling, Nemotron-H and Gemma 4 registered as alternates. The [live Gemma check](google-models.md#live-service-check) exercised an actual chat request and a switch back to Qwen4. Qwen3.5 requires separate registration. ACE has no server endpoint.
 
 ## Qwen4 on the M5 Max
 
@@ -67,7 +67,7 @@ For Qwen4, keep three comparisons separate.
 
 **December 14, Qwen4.** Across four alternating pairs, median time to the first correct tool fragment on 65,536 IDs was 11.457 s on the [final build](engine-audit.md#final-build) and 12.759 s on oMLX 0.8.6rc2. The [local service](engine-audit.md#service-workload) omitted an empty tool parameter description and rendered 65,532 IDs. The cold median fell from 12.466 to 11.461 s against the pre-audit setup. Exact retries took 123 ms. The [earlier service test](engine-audit.md#service-workload) also retrieved the expected words at 114,688 and 130,944 IDs. See the [precision checks](engine-audit.md#precision-choice) before changing KV or prefill settings.
 
-Quench met the 12 s target in **four of four** matched cold pairs. From *process launch* to the first local tool fragment the median was 12.139 s. The [last recorded live check](engine-audit.md#launchagent-verification) on #179 took 11.686 s cold, 124 ms on exact retry and 127 ms after another conversation. Those three observations came from one service check.
+Quench met the 12 s target in **four of four** matched cold pairs. From *process launch* to the first local tool fragment the median was 12.139 s. The [live Qwen4 tool check](engine-audit.md#launchagent-verification) on #179 took 11.686 s cold, 124 ms on exact retry and 127 ms after another conversation. Those three observations came from one service check.
 
 - [Short and extended requests](engine-audit.md#short-and-extended-workloads) took different paths. The median combined time for three short tasks was 1.964 s on Quench and 2.715 s on oMLX. Some replies differed. oMLX finished the shorter review note sooner. Both servers queued a second client behind the guide.
 - [Strict task scoring](engine-audit.md#task-results) stayed at 22/30 across three effort settings. The deployed setup scored 7/10 low, 7/10 high and 8/10 extra high. The extra-high run took 42.14 s against the prior 21.44 s. Ten tasks at three settings give limited evidence for model quality.
