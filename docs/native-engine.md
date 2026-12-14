@@ -375,11 +375,13 @@ another continuation, Quench may reclaim these optional snapshots before
 evicting a conversation. A request in the middle of a restore pins its slot.
 
 A full prompt match restores the prefix and runs generation again, including
-sampling and streaming callbacks. It never returns an old answer. For a greedy
-retry with the original output budget, the restored prompt can replace its
-parked copy. A different budget or a sampled request keeps the original
-suffix available for a subsequent continuation. With no snapshot, normal
-continuation and save-point matching still apply.
+sampling and streaming callbacks. If the optional copy of prefill scores could
+not be saved, a sampled retry recomputes from a shorter prefix or starts
+fresh. That snapshot can still serve a greedy retry or a longer prompt.
+For a greedy retry with the original output budget, the restored prompt can
+replace its parked copy. A different budget or a sampled request keeps the
+original suffix available for a subsequent continuation. With no snapshot,
+normal continuation and save-point matching still apply.
 
 See [host and GPU tests](server.md) and [measured workloads](qwen4-sparse-trials.md).
 
