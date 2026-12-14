@@ -66,6 +66,8 @@ model or pass a DFlash2 directory as the final argument to
 
 ## Adapter comparisons
 
+For [LTX-2.5 comparisons](media.md#reproduce-a-comparison), use the same seed, prompt, reference image and MP4 settings. Compare decoded audio and all frames. Report video decode and total generation separately.
+
 Build `make build/quench-generate build/chat_cli build/stages.metallib`. Run [adapter_bench.py](../tools/adapter_bench.py) inside an approved exclusive benchmark window. Choose a new output file each time.
 
 ```sh

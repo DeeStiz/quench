@@ -21,6 +21,16 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(expected, result.stdout)
 
+    def test_decoder_selection(self):
+        for flags in ([], ["--reference-decoder"]):
+            result = run("ltx-2.5", *flags, "--dry-run", "--seconds", "4",
+                         "--width", "768", "--height", "768", "--seed", "0",
+                         "--weights", 'weights "with" special characters',
+                         "--prompt", 'a "quote" and a newline\n }')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("frames 97", result.stdout)
+        self.assertGreater(run("flux3-klein", "--dry-run", "--reference-decoder").returncode, 0)
+
     def test_inputs(self):
         for model, args in (("other", []), ("flux3-klein", ["--seconds", "2"]),
                             ("flux3-klein", ["--seed", "-1"]),
@@ -66,6 +76,10 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(set(Path(temp).iterdir()), {video, png})
             self.assertTrue(png.read_bytes().startswith(b"\x89PNG"))
             self.assertGreater(verify(video, 1), -32)
+            for flags in ([], ["--reference-decoder"]):
+                result = run("ltx-2.5", *flags, "--dry-run", "--width", "256", "--image", png)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("inputs 1", result.stdout)
 
 
 if __name__ == "__main__":
