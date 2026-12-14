@@ -2,10 +2,11 @@
 #include "fish.h"
 #include "fish_voice.h"
 #include "pcm_input.h"
+#include "qwen_asr.h"
+#import "speech_chat.h"
 #import "speech_live.h"
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
-#include <curl/curl.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -15,12 +16,20 @@
 #include <unistd.h>
 
 static int usage(void) {
-  fprintf(stderr, "usage: quench-speech (--fish DIR | --gemma) INPUT.wav "
-                  "OUTPUT.wav [PROMPT]\n"
-                  "       quench-speech --encoder DIR INPUT.wav\n"
-                  "       quench-speech --check DIR\n");
-  fprintf(stderr, "       quench-speech (--fish DIR | --gemma) [--metal] [--s2 "
+  fprintf(
+      stderr,
+      "usage: quench-speech --listen [--headphones] [--think | --no-think]\n"
+      "       quench-speech (--qwen | --model ID | --gemma | --fish DIR) "
+      "INPUT.wav "
+      "OUTPUT.wav [PROMPT]\n"
+      "       quench-speech --encoder DIR INPUT.wav\n"
+      "       quench-speech --check DIR\n"
+      "       quench-speech --transcribe ASR_DIR INPUT.wav\n");
+  fprintf(stderr, "       quench-speech (--qwen | --model ID | --gemma | "
+                  "--fish DIR) [--metal] [--s2 "
                   "DIR | --fast-voice DIR | --system] --listen [--headphones]\n"
+                  "       Chat options: --asr DIR, --think, --no-think. Gemma: "
+                  "--smart or --direct.\n"
                   "       File mode accepts --metal, --s2 DIR, --fast-voice "
                   "DIR or --system "
                   "before INPUT.wav. Use --text-only to omit OUTPUT.wav.\n"
@@ -28,25 +37,8 @@ static int usage(void) {
   return 2;
 }
 
-static size_t receive(char *ptr, size_t size, size_t n, void *ctx) {
-  NSMutableData *d = (__bridge NSMutableData *)ctx;
-  if (size * n > 1024 * 1024 - d.length)
-    return 0;
-  [d appendBytes:ptr length:size * n];
-  return size * n;
-}
-
-// Gemma is an explicit alternative served by the existing local Quench
-// instance.
 static int cancelled(void *ctx) { return ctx && *(_Atomic bool *)ctx; }
-static int progress(void *ctx, curl_off_t a, curl_off_t b, curl_off_t c,
-                    curl_off_t d) {
-  (void)a;
-  (void)b;
-  (void)c;
-  (void)d;
-  return cancelled(ctx);
-}
+
 static NSDictionary *question(NSData *wav, NSString *prompt) {
   NSDictionary *audio = @{
     @"type" : @"input_audio",
@@ -58,61 +50,6 @@ static NSDictionary *question(NSData *wav, NSString *prompt) {
     @"content" : @[ @{@"type" : @"text", @"text" : prompt}, audio ]
   };
 }
-static NSString *gemma(NSArray *messages, _Atomic bool *cancel) {
-  NSDictionary *body = @{
-    @"model" : @"gemma-4-12B-it-4bit",
-    @"max_tokens" : @256,
-    @"temperature" : @0,
-    @"enable_thinking" : @NO,
-    @"messages" : messages
-  };
-  NSData *request = [NSJSONSerialization dataWithJSONObject:body
-                                                    options:0
-                                                      error:nil];
-  if (!request)
-    return nil;
-  NSMutableData *data = [NSMutableData data];
-  CURL *c = curl_easy_init();
-  if (!c)
-    return nil;
-  struct curl_slist *headers =
-      curl_slist_append(NULL, "Content-Type: application/json");
-  curl_easy_setopt(c, CURLOPT_URL, "http://127.0.0.1:8090/v1/chat/completions");
-  curl_easy_setopt(c, CURLOPT_PROXY, "");
-  curl_easy_setopt(c, CURLOPT_TIMEOUT, 180L);
-  curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-  curl_easy_setopt(c, CURLOPT_POSTFIELDS, request.bytes);
-  curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)request.length);
-  curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
-  curl_easy_setopt(c, CURLOPT_WRITEDATA, (__bridge void *)data);
-  curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-  curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress);
-  curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
-  CURLcode status = curl_easy_perform(c);
-  long code = 0;
-  curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-  curl_easy_cleanup(c);
-  curl_slist_free_all(headers);
-  if (cancelled(cancel))
-    return nil;
-  if (status != CURLE_OK || code != 200) {
-    fprintf(stderr, "local Gemma request failed (HTTP %ld, %s)\n", code,
-            curl_easy_strerror(status));
-    return nil;
-  }
-  id result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-  if (![result isKindOfClass:[NSDictionary class]] ||
-      ![result[@"choices"] isKindOfClass:[NSArray class]])
-    return nil;
-  id first = [result[@"choices"] firstObject];
-  if (![first isKindOfClass:[NSDictionary class]] ||
-      ![first[@"finish_reason"] isEqual:@"stop"] ||
-      ![first[@"message"] isKindOfClass:[NSDictionary class]])
-    return nil;
-  id content = first[@"message"][@"content"];
-  return [content isKindOfClass:[NSString class]] ? content : nil;
-}
-
 // Buffer a bounded utterance before creating the destination. System voices
 // can deliver many buffers. A zero-frame buffer marks the end.
 static NSData *system_voice(NSString *text, unsigned *hz,
@@ -295,9 +232,36 @@ static NSData *read_input(const char *path) {
                               length:count * sizeof(float)
                         freeWhenDone:YES];
 }
+static NSString *transcribe(qwen_asr *asr, NSData *pcm, _Atomic bool *cancel) {
+  char text[8192];
+  if (qwen_asr_transcribe(asr, pcm.bytes, (int)(pcm.length / sizeof(float)),
+                          text, sizeof text, cancel))
+    return nil;
+  return [[NSString stringWithUTF8String:text]
+      stringByTrimmingCharactersInSet:NSCharacterSet
+                                          .whitespaceAndNewlineCharacterSet];
+}
+
 static int run(int argc, char **argv) {
   if (argc < 2)
     return usage();
+  if (!strcmp(argv[1], "--transcribe")) {
+    if (argc != 4)
+      return usage();
+    NSData *input = read_input(argv[3]);
+    if (!input)
+      return 1;
+    qwen_asr *asr = qwen_asr_open(argv[2]);
+    NSString *heard = transcribe(asr, input, NULL);
+    qwen_asr_close(asr);
+    if (!heard.length) {
+      fprintf(stderr, "Qwen3-ASR could not transcribe this recording. Check "
+                      "the model and ONNX Runtime support.\n");
+      return 1;
+    }
+    puts(heard.UTF8String);
+    return 0;
+  }
   if (!strcmp(argv[1], "--mic-check")) {
     if (argc == 2)
       return speech_live(nil, NO);
@@ -305,14 +269,26 @@ static int run(int argc, char **argv) {
       return speech_live(nil, YES);
     return usage();
   }
-  BOOL local = !strcmp(argv[1], "--gemma"),
+  BOOL named = !strcmp(argv[1], "--model");
+  if (named && (argc < 3 || !argv[2][0] || !strncmp(argv[2], "--", 2)))
+    return usage();
+  BOOL simple = !strcmp(argv[1], "--listen");
+  BOOL gemma = !strcmp(argv[1], "--gemma");
+  BOOL local = gemma || simple || named || !strcmp(argv[1], "--qwen"),
        encoder = !strcmp(argv[1], "--encoder"),
        check = !strcmp(argv[1], "--check");
   if (!local && (!encoder && !check && strcmp(argv[1], "--fish")))
     return usage();
   if (!local && argc < 3)
     return usage();
-  int i = local ? 2 : 3;
+  NSString *model = named   ? [NSString stringWithUTF8String:argv[2]]
+                    : gemma ? SPEECH_GEMMA
+                            : SPEECH_QWEN;
+  if (local && (!model.length || model.length > 256))
+    return usage();
+  int i = simple ? 1 : (local && !named ? 2 : 3);
+  BOOL direct = NO, smart = NO, enable = NO, disable = NO;
+  const char *asrDir = NULL;
   BOOL live = NO, metal = NO, headphones = NO, textOnly = encoder || check,
        system = NO;
   const char *s2 = NULL, *quick = NULL;
@@ -320,6 +296,16 @@ static int run(int argc, char **argv) {
     const char *flag = argv[i++];
     if (!strcmp(flag, "--listen"))
       live = YES;
+    else if (!strcmp(flag, "--direct"))
+      direct = YES;
+    else if (!strcmp(flag, "--smart"))
+      smart = YES;
+    else if (!strcmp(flag, "--think"))
+      enable = YES;
+    else if (!strcmp(flag, "--no-think"))
+      disable = YES;
+    else if (!strcmp(flag, "--asr") && i < argc)
+      asrDir = argv[i++];
     else if (!strcmp(flag, "--headphones"))
       headphones = YES;
     else if (!strcmp(flag, "--text-only"))
@@ -335,6 +321,13 @@ static int run(int argc, char **argv) {
     else
       return usage();
   }
+  if ((!local && (direct || smart || enable || disable || asrDir)) ||
+      (direct && (!gemma || smart || asrDir || enable || disable)) ||
+      (enable && disable))
+    return usage();
+  BOOL conversation = local && !direct &&
+                      (!gemma || live || smart || asrDir || enable || disable);
+  BOOL thinking = enable || (!disable && [model isEqual:SPEECH_QWEN]);
   if (quick && (s2 || system || textOnly))
     return usage();
   if ((metal && local) || (headphones && !live) || (live && textOnly) ||
@@ -369,9 +362,14 @@ static int run(int argc, char **argv) {
   NSData *input = files ? read_input(argv[i]) : nil;
   if (files && !input)
     return 1;
+  if (local && !speech_registered(model)) {
+    fprintf(stderr, "Check the local server and /v1/models for %s\n",
+            model.UTF8String);
+    return 1;
+  }
   char err[512] = {0};
-  fish_model model = {0};
-  fish_model *m = &model;
+  fish_model fish = {0};
+  fish_model *m = &fish;
   if (!local && fish_open(m, argv[2], encoder, err, sizeof err)) {
     fprintf(stderr, "%s\n", err);
     return 1;
@@ -403,13 +401,51 @@ static int run(int argc, char **argv) {
     fish_close(m);
     return 1;
   }
+  qwen_asr *asr = NULL;
+  if (conversation) {
+    NSString *dir = [NSHomeDirectory()
+        stringByAppendingPathComponent:@"models/qwen3-asr-0.6b-onnx-int4"];
+    asr = qwen_asr_open(asrDir ? asrDir : dir.fileSystemRepresentation);
+    if (!asr) {
+      if (gemma && !smart && !asrDir && !enable && !disable) {
+        fprintf(stderr, "Qwen3-ASR unavailable. Using direct Gemma audio.\n");
+        conversation = NO;
+      } else {
+        fprintf(stderr,
+                "Install ONNX Runtime and prepare Qwen3-ASR with "
+                "tools/fish_voice_pack.py --asr (see docs/speech.md).\n");
+        fish_voice_close(voice);
+        return 1;
+      }
+    }
+  }
+  SpeechConversation *dialog =
+      conversation ? [[SpeechConversation alloc]
+                         initWithInstruction:argc > i + files ? prompt : nil]
+                   : nil;
+  if (conversation)
+    fprintf(stderr, "Qwen3-ASR -> %s (thinking %s)\n", model.UTF8String,
+            thinking ? "on" : "off");
   __block NSData *prior = nil;
   __block NSString *last = nil;
   speech_handler respond = ^NSData *(NSData *pcm, unsigned *rate,
                                      _Atomic bool *cancel) {
     NSString *answer = nil;
     NSData *current = nil;
-    if (local) {
+    NSString *heard = nil;
+    if (conversation) {
+      heard = transcribe(asr, pcm, cancel);
+      if (cancelled(cancel))
+        return nil;
+      if (!heard.length || [heard containsString:@"<|"] ||
+          [heard rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet]
+                  .location != NSNotFound) {
+        fprintf(stderr, "No clear transcript. Please repeat that.\n");
+        return nil;
+      }
+      fprintf(stderr, "Heard: %s\n", heard.UTF8String);
+      answer = speech_chat(model, [dialog messagesFor:heard], thinking, cancel);
+    } else if (local) {
       current = wav_data(pcm);
       NSMutableArray *messages = [NSMutableArray array];
       if (prior) {
@@ -417,7 +453,7 @@ static int run(int argc, char **argv) {
         [messages addObject:@{@"role" : @"assistant", @"content" : last}];
       }
       [messages addObject:question(current, prompt)];
-      answer = gemma(messages, cancel);
+      answer = speech_chat(model, messages, NO, cancel);
     } else
       answer =
           think(m, gpu, pcm, prompt, encoder, prior, last, &current, cancel);
@@ -473,8 +509,12 @@ static int run(int argc, char **argv) {
     } else
       spoken = system_voice(answer, rate, cancel);
     if (spoken && !cancelled(cancel)) {
-      prior = current;
-      last = answer;
+      if (dialog)
+        [dialog remember:heard answer:answer];
+      else {
+        prior = current;
+        last = answer;
+      }
     }
     return spoken;
   };
@@ -490,6 +530,7 @@ static int run(int argc, char **argv) {
       rc = 1;
     }
   }
+  qwen_asr_close(asr);
   fish_voice_close(voice);
   fish_gpu_close(gpu);
   fish_close(m);

@@ -1,20 +1,36 @@
 # Talk to Quench
 
-On Apple Silicon, `quench-speech` can listen for questions or read a WAV file. Fish Realtime1-Mini-Thinker and Gemma 4 both take audio directly. They reply in text. A separate voice speaks the reply. No hosted speech service or transcription step is required.
+On Apple Silicon, `quench-speech` can listen for questions or read a WAV file. For English conversation it uses [Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) to transcribe each turn on CPU, then asks Qwen4 on the [local server](server.md) for an answer. A separate voice speaks the reply.
 
 ## Start a conversation
 
-If Gemma is registered on the [local server](server.md#gemma-4-chat), this is the simplest way to talk without stopping Quench.
+Check that `Qwen4-35B-A3B-abliterated-oQ4-mtp` appears in `http://127.0.0.1:8090/v1/models`. Install the transcription model once with Python 3.15, NumPy and curl. Supertonic is optional.
 
 ```sh
+brew install onnxruntime
+ASR="$HOME/models/qwen3-asr-0.6b-onnx-int4"
+python3.15 tools/fish_voice_pack.py --asr "$ASR"
+python3.15 tools/fish_voice_pack.py --fast "$HOME/models/supertonic-2-quench"
 make build/quench-speech
 build/quench-speech --mic-check --headphones
-build/quench-speech --gemma --listen --headphones
+build/quench-speech --listen --headphones
 ```
 
 Allow microphone access when macOS asks. Use `--headphones` with earbuds or a headset. For speakers, omit it on both commands to enable Apple voice processing for echo cancellation. If that fails to start, switch to headphones. The level check prints duration and RMS only. It never opens a model or saves audio.
 
-Wait for “Listening”, speak, then pause for about two thirds of a second. Speak again to cut off a reply. Ctrl-C ends the session. Quench prints the text on the terminal and keeps the previous exchange in memory for follow-ups when it fits. Live mode writes no recordings. Gemma sends utterances and recent context to the loopback server on port 8090, which can switch its active model and retain its normal inference cache. Standalone Fish stays in this process.
+Wait for “Listening”, speak, then pause for about two thirds of a second. Speak again to cut off a reply. Ctrl-C ends the session. Check the `Heard:` line if an answer seems wrong. You can correct it on your next turn. The client keeps the last 12 rendered exchanges in memory, dropping whole pairs above 16 KiB of UTF-8 text. A reply interrupted during playback can still be in that history. Live mode writes no recordings. Transcribed turns send text and recent context to the loopback server on port 8090, which can switch its active model and retain its normal inference cache. Direct Gemma sends audio and at most one prior exchange. Standalone Fish stays in this process.
+
+| Command after `build/quench-speech` | What it does |
+| --- | --- |
+| `--listen` or `--qwen --listen` | Qwen3-ASR and Qwen4 with thinking enabled. Use `--no-think` to skip reasoning. |
+| `--model ID --listen` | Use the exact ID of another registered chat model. Add `--think` if supported. |
+| `--gemma --listen` | Qwen3-ASR and Gemma 4 with thinking off. Falls back to direct audio with a warning if ASR cannot load. Add `--smart` to require transcription or `--direct` to bypass it. |
+| `--transcribe "$ASR" question.wav` | Print the English transcript without starting a chat or loading a voice. |
+| `--qwen --text-only question.wav` | Print the transcript to stderr and the answer to stdout. Omit `--text-only` and add an output WAV path for speech. |
+
+Use `--asr DIR` to select a different install location. Gemma file mode uses direct audio unless you request `--smart`, `--asr DIR` or a thinking option. A trailing prompt adds instructions for transcribed chats. [The chat client](../src/speech_chat.m) requests up to 1,024 tokens with thinking enabled. If the server hits that limit it retries once with thinking disabled and 256 tokens. It skips incomplete responses and only reads final answer content.
+
+[The recognizer](../src/qwen_asr.c) targets the pinned [merged INT4 export](https://huggingface.co/rhasspy/qwen3-asr-0.6b-onnx-int4-merged/tree/ec5f412eea0d323cd598382c9396a7aaf67149a3) (about 785 MB). It uses centered log-mel features at 16 kHz and the English prefix, with up to 256 generated tokens per utterance. The encoder, decoder and embedding table stay loaded. The decoder cache resets on every utterance. See also the [reference handler](https://github.com/OHF-Voice/wyoming-faster-whisper/blob/main/wyoming_faster_whisper/qwen3_asr_handler.py).
 
 [Live input](../src/speech_live.m) runs at 16 kHz after conversion. The [turn detector](../src/speech_turn.h) uses energy and a running background estimate. It starts after four loud 20 ms blocks, retains up to 240 ms of onset and ends after 640 ms of quiet or 30 seconds total. It can mistake noise for speech or split a long pause. This is acoustic detection. The separate Fish ATD model is not loaded.
 
@@ -83,7 +99,7 @@ Use an empty directory. Rerun the same command after an interruption to verify c
 
 ## Verification
 
-`make speech-test` runs CPU checks for audio features, attention, projections, Q4 packing, corrupt downloads and CLI error handling. `make portable-test` covers inventory and shared model-free checks. To try the same [public sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav) used in the Gemma tests, run the following after preparing Fish.
+`make speech-test` runs CPU checks for Fish and Qwen audio features against NumPy, history eviction, response filtering, simulated interruptions, attention, projections, Q4 packing, corrupt downloads and CLI error handling. `make portable-test` covers inventory and shared model-free checks. To try the same [public sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav) used in the Gemma tests, run the following after preparing Fish.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav -o build/jfk.wav
@@ -108,3 +124,9 @@ On the 48 GiB M5 Max the 11-second WAV (SHA-256 `59dfb9a4acb36fe2a2affc14bacbee2
 - Gemma misheard a 1.53 s question and emitted emphasis markers with the earlier audio-first prompt. Placing a plain spoken-answer instruction first and padding each boundary by up to 200 ms recovered the expected answer. Padding never extends input beyond 30 seconds. Short utterances can still be misunderstood.
 
 - In a silent two-turn replay, the detector extracted 23,360 samples from the same arithmetic question each time. From handing off each utterance to having complete Supertonic audio in memory, Gemma took 0.385 s then 0.398 s with the existing service. Fish Metal took 10.310 s then 1.019 s. These observations exclude setup, the 640 ms end-of-turn pause and playback. Repeating the same input can favor reuse. This checks the conversation handler and gives a timing example, without establishing general conversation speed.
+
+### English conversation checks, December 14
+
+- In a transcription comparison with seven synthesized questions and the public JFK clip, Qwen3-ASR preserved the intended meaning of all eight by manual inspection. Gemma sometimes answered instead of transcribing, returned no text once and heard “I meant thirty” as “I'm in thirty.” These clips do not measure accuracy on live microphone input.
+- We used ten text prompts to check the answer model separately. The local servers ran one at a time, with 8,192 positions, greedy decoding, thinking off and 256 output tokens. Qwen3.5-4B-4bit missed the unequal weights question. Gemma 4 12B 4-bit missed the bat-and-ball and reverse discount questions. Qwen4 oQ4 answered both correctly (five cents and eighty dollars). With thinking enabled and 768 tokens for those two questions, Gemma corrected both, Qwen4 kept both correct and Qwen3.5 hit the limit twice. This small comparison informed the default.
+- In a silent four-turn replay through the turn detector, Qwen3-ASR, Qwen4 with thinking and Supertonic, a quarter of twenty gallons became five gallons. Correcting the tank to forty changed the answer to ten. After a train timetable question, the assistant recalled the original and corrected sizes. All four replies produced non-silent 44.1 kHz audio in memory. This exercise excluded physical capture and playback.

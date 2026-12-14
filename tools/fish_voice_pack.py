@@ -1,4 +1,4 @@
-"""Fetch local speech synthesis graphs. No model code is imported."""
+"""Fetch local speech graphs. No model code is imported."""
 import argparse
 import hashlib
 import json
@@ -22,6 +22,12 @@ FAST_FILES = ("onnx/duration_predictor.onnx", "onnx/text_encoder.onnx",
               "onnx/vector_estimator.onnx", "onnx/vocoder.onnx",
               "onnx/unicode_indexer.json", "onnx/tts.json",
               "voice_styles/F1.json", "LICENSE")
+
+
+ASR_REPO = "rhasspy/qwen3-asr-0.6b-onnx-int4-merged"
+ASR_REV = "ec5f412eea0d323cd598382c9396a7aaf67149a3"
+ASR_FILES = ("config.json", "tokenizer.json", "encoder.int4.onnx", "encoder.int4.onnx.data",
+             "decoder_merged.int4.onnx", "decoder_merged.int4.onnx.data", "embed_tokens.bin")
 
 
 def checksum(meta):
@@ -56,11 +62,15 @@ def fetch(out, key, meta, repo, rev):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--fast", action="store_true", help="Download Supertonic 2 for live English speech")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--asr", action="store_true", help="Download Qwen3-ASR 0.6B for local transcription")
+    mode.add_argument("--fast", action="store_true", help="Download Supertonic 2 for live English speech")
     args = parser.parse_args()
     out = args.out
     repo, rev, names = ((FAST_REPO, FAST_REV, FAST_FILES) if args.fast else
                         (REPO, REV, FILES))
+    if args.asr:
+        repo, rev, names = ASR_REPO, ASR_REV, ASR_FILES
     out.mkdir(exist_ok=True, parents=True)
     info = json.loads(subprocess.check_output(CURL + [
         f"https://huggingface.co/api/models/{repo}/revision/{rev}?blobs=true"]))
