@@ -1,9 +1,30 @@
 // Test the CPU reference operations directly, without a model or GPU.
 #include "../src/fish_audio.c"
+#include "../src/fish_sampling.h"
 #include "../src/fish_text.c"
 #include <assert.h>
 
+static void check_s2_mask(void) {
+  int ids[S2_TOP_K];
+  // Fish masks cumulative mass above 0.7, even if the first rank
+  // has only 0.6 of the probability. Rank zero always survives.
+  float example[] = {logf(.6f), logf(.3f), logf(.1f)};
+  assert(s2_candidates(example, 3, 0, ids) == 1 && ids[0] == 0);
+  float peaked[] = {0, 10, -1};
+  assert(s2_candidates(peaked, 3, 1, ids) == 1 && ids[0] == 1);
+  float repeat[] = {logf(.3f), logf(.15f), logf(.55f)};
+  assert(s2_candidates(repeat, 3, 0, ids) == 1 && ids[0] == 2);
+  assert(s2_candidates(repeat, 3, 1, ids) == 2 && ids[0] == 2 && ids[1] == 0);
+  float ties[100] = {0};
+  assert(s2_candidates(ties, 100, 0, ids) == S2_TOP_K);
+  for (int i = 0; i < S2_TOP_K; i++)
+    assert(ids[i] == i);
+  ties[99] = NAN;
+  assert(s2_candidates(ties, 100, 0, ids) == -1);
+}
+
 int main(void) {
+  check_s2_mask();
   // One affine Q4 group, low nibble first. The two groups have different
   // scales and offsets so a mistaken stride cannot accidentally pass.
   uint32_t data[18] = {0};
