@@ -2623,6 +2623,13 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     double tr = now();
     reset_conv_state(e);
     r->reset_s = now() - tr;
+  } else {
+    // Snapshots save local state but share global KV with the live sequence.
+    // A branch can overwrite both target and DSpark rows beyond the
+    // reused prefix, even if the caller cancels during decode.
+    for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i)
+      if (e->snaps[i].len > from)
+        e->snaps[i].valid = 0;
   }
   e->used = 1;
 
