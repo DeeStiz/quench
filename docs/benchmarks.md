@@ -24,6 +24,8 @@ The [latency experiments](adapter-qualification.md#latency-experiments) compare 
 
 The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
 
+The [trellis comparison](trellis.md) holds the native engine, prompt IDs and drafting policy fixed across three Qwen4 checkpoints. It measures the cost of changing models. Quantizer quality against BF16 needs a common source model.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
@@ -33,6 +35,7 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 | [Service](../benchmarks/service-2026-12-13.csv) | `final-local-long` compares #135 and #179 at 65,532 IDs. `final-comparison` compares #179 and oMLX at 65,536. Filter `eligible=1` and separate cold and warm phases. | `ttft_ms` begins at request submission. `process_first_ms` starts at launch and may refer to the greeting. |
 | [Replay](../benchmarks/replay-2026-12-13.csv) | Match the step in each sequence and check cached IDs, image hits and reply hashes. | An immediate retry and a return after other conversations exercise different state. |
 | [Decode](../benchmarks/decoding-2026-12-13.csv) | Match task, precision, head and copy policy. The 256-ID runs time 255 transitions after the first ID. | Comparing rates without matching the generated ID hashes can reward a different answer. |
+| [Trellis](../benchmarks/trellis-2026-12-14.csv) | Group the 128-ID runs by prompt and model. Compare DFlash2 and batched MTP output hashes with that model’s plain control. | The three models can generate different text. Metal bytes include file mappings. |
 | [Startup](../benchmarks/startup-2026-12-14.csv) | Compare open time within each adapter and KV format. Exclude priming and excessive reads. | Warm-file engine opening omits HTTP startup and tokenizer costs. |
 | [Task quality](../benchmarks/quality-2026-12-14.csv) | Group the eligible ten tasks by build and effort. Count strict passes and sum all turn times. | Three effort settings reuse the same ten tasks. Timing and correctness can move independently. |
 

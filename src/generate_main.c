@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 int stage_thermal(void);
+uint64_t stage_bytes(void);
 
 static double now(void) {
   struct timespec t;
@@ -320,6 +321,7 @@ int main(int argc, char **argv) {
     printf("\"decode_tokens_s\": %.4f, ", (tokens - 1) / r.decode_wall_s);
   else
     printf("\"decode_tokens_s\": null, ");
+  printf("\"metal_allocated_bytes\": %llu, ", (unsigned long long)stage_bytes());
   printf("\"native_prefill\": true, \"native_variants\": %u, "
          "\"native_evictions\": %u, "
          "\"native_overlapped_verifications\": %u, \"thermal\": [%d, %d], "

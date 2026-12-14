@@ -4,8 +4,8 @@
 // Tensors are taken shard by shard in file order and grouped into spans of
 // adjacent payloads (at most 1 GiB from the span's first page). A tensor
 // whose file offset is 16-byte aligned, or that belongs to a packed affine
-// family (weight, scales and biases), is a slice of the span's file mapping;
-// the short-token kernels read the families through byte-aligned loads. Any
+// family (weight, scales and biases), or holds packed trellis words, is a
+// slice of the span's file mapping. These kernels use byte-aligned loads. Any
 // other tensor is copied into a sealed, aligned buffer.
 #include "checkpoint.h"
 #include "decode_graph.h"
@@ -66,6 +66,12 @@ static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
     names[i] = t[i].name;
   qsort(names, count, sizeof *names, by_name);
   for (uint32_t i = 0; i < count; ++i) {
+    // Only the packed trellis bitstream has a byte-aligned Metal reader.
+    // Its sign and scale arrays retain the typed alignment requirement.
+    if (ends_with(t[i].name, ".tq_words")) {
+      t[i].quantized = 1;
+      continue;
+    }
     const char *dot = strrchr(t[i].name, '.');
     if (!dot || strcmp(dot + 1, "scales"))
       continue;

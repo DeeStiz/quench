@@ -103,6 +103,7 @@ int qd_model_has_deferred_delta(const qd_model *m);
 // shared-expert overlapped with router, fused routed gate+up and down+combine).
 void qd_model_fast_decode(qd_model *m, int on);
 int qd_model_has_fast_decode(const qd_model *m);
+int qd_model_has_trellis(const qd_model *m);
 // QAT-native NVFP4 (group-16, 160 B/row) KV cache (must be enabled before qd_prepare).
 void qd_model_quant_kv(qd_model *m, int on);
 int qd_model_has_quant_kv(const qd_model *m);

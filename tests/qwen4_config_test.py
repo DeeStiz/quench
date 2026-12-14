@@ -34,7 +34,14 @@ def main():
                                       capture_output=True, text=True, timeout=15)
                 assert proc.returncode and f"unsupported Qwen4 configuration: {key}" in proc.stderr, (
                     key, value, proc.returncode, proc.stderr)
-    print(f"{len(cases) * 2} unsupported Qwen4 configurations rejected")
+        for version in (1, 3, None):
+            config = dict(base, omlx_oqh=dict(version=version))
+            (path / "config.json").write_text(json.dumps(config))
+            proc = subprocess.run(["build/quench-generate", tmp, "--ids", "279",
+                                   "--tokens", "1", "--mtp", "0", "--no-autotune"],
+                                  capture_output=True, text=True, timeout=15)
+            assert proc.returncode and "trellis version 2" in proc.stderr, proc
+    print(f"{len(cases) * 2 + 3} unsupported Qwen4 configurations rejected")
 
 
 if __name__ == "__main__":

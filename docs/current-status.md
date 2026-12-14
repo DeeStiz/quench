@@ -11,6 +11,7 @@ December 14, 2026 · [Gemma 4 Unified](google-models.md) · Qwen4 performance ba
 | Path | Implementation and evidence |
 | --- | --- |
 | Qwen4 oQ4 | Fixed-token generation and chat with [inline image support](server.md#image-input) on the 48 GiB M5 Max. The original and [Swift](swift-qwen4.md) use the same adapter. [Greedy verification](qwen4-verification.md) matched the corresponding plain runs through 256 IDs at DFlash2 ceilings of four, six and eight on the tested fixtures. |
+| [Qwen4 oQh v2](trellis.md) | Native packed trellis inference on the Jundot 35B-A3B oQ3h and oQ4h exports. The comparison uses the original abliterated oQ4 as the control. |
 | Inkling-2-Loop | Fixed IDs and chat, copy-only or DSpark drafting, prefix reuse and parking. [CPU tests](../tests/inkling2_cpu_test.py) cover detection, tokenizer, chat and response parsing. |
 | Nemotron-H | Greedy generation, seeded chat sampling, prompt snapshots and bounded conversation parking. On Lightning 30B-A3B 4-bit (`55ac8c8`), grouping experts above eight rows cut 4,096-ID prefill from 8.2 to 1.4 s and 16,384-ID prefill from 33–35 to 5.9–6.2 s. Scratch at 2,048 rows rose from 0.30 to 0.78 GiB. Comparisons with mlx-lm matched or differed at near-ties also seen before grouping ([measurements](https://github.com/DeeStiz/quench/commit/ba27d3396e2bd815bed67a09305adf92b829b132)). |
 | Qwen3.5 | [Chat](server.md#qwen35-text-chat) accepts plain checkpoints, including [image input](server.md#image-input) on compatible 0.8B and 4B exports. The 0.8B and 4B packed Q4 models each matched the BF16 control on 32 IDs and all logits. On a 28-ID coding prompt, [median decode rates](adapter-qualification.md#qwen35-packed-decode) rose from 78 to 414 IDs/s for 0.8B and 12 to 123 IDs/s for 4B. |
@@ -19,7 +20,7 @@ December 14, 2026 · [Gemma 4 Unified](google-models.md) · Qwen4 performance ba
 
 [Explicit model selection](server.md#selecting-a-model) lets a client load a model before sending chat. Across three [measured switches](adapter-qualification.md#explicit-model-selection), loading took 4.65–5.47 s and the following chat took 58–99 ms to the first text delta. The [server](server.md) unloads one engine before opening the next.
 
-After [#182](https://github.com/DeeStiz/quench/pull/182), the [local service](server.md#local-service) lists five models. Original Qwen4 is active by default, with Swift Qwen4, Inkling, Nemotron-H and Gemma 4 registered as alternates. The [live Gemma check](google-models.md#live-service-check) exercised an actual chat request and a switch back to Qwen4. Qwen3.5 requires separate registration. ACE has no server endpoint.
+The [local service](server.md#local-service) lists seven models. Original Qwen4 is active by default, with [oQ3h and oQ4h](trellis.md), Swift Qwen4, Inkling, Nemotron-H and Gemma 4 registered as alternates. The [live Gemma check](google-models.md#live-service-check) exercised an actual chat request and a switch back to Qwen4. Qwen3.5 requires separate registration. ACE has no server endpoint.
 
 ## Qwen4 on the M5 Max
 
