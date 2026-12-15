@@ -82,6 +82,21 @@ quench-build gpu --consumers-paused -- build/quench-media-m5 \
 - With two or more jobs the provider can reuse the diffusion model, audio VAE and optional image encoder across graphs. The sampler stays open during intermediate MLX video decodes. It closes before the final decode. Each MP4 is published independently. Separate invocations start fresh. Use single exports when memory is tight.
 - `LTX job` measures each job from graph construction through MP4 publication, excluding the up-front prompt phase. It reports process footprint at that point, which undercounts mapped weights. Use `/usr/bin/time -l` around the executable inside the wrapper for the entire batch.
 
+### Resident batch checks on December 14–15, 2026
+
+On a 48 GiB M5 Max with the [M5 backend](#m5-sampler), mapped packed BF16, eight steps, one second and 24 fps, both [fixtures](#decoder-checks-on-december-14-2026) ran once to prime the prompt cache. Each batch used seeds 42, 43, 42. Separate processes used 43 and 42 with prompt hits. For text the separate runs bracketed the batch. For the initial image both came after the batch. These are short trials with uncontrolled filesystem caches.
+
+| Input | Separate processes | Three-clip batch | Mean per clip including startup, separate → batch | Peak footprint, separate → batch |
+| --- | ---: | ---: | ---: | ---: |
+| Text, 384 × 256 | 7.94, 8.24 s | 21.00 s | 8.09 → 7.00 s | 2.38 → 3.54 GiB |
+| Initial image, 512 × 512 | 25.87, 25.27 s | 76.42 s | 25.57 → 25.47 s | 3.41 → 4.07 GiB |
+
+Total times include process start through MP4 publication, excluding service isolation. The three in-process job times were 7.885, 6.458 and 6.618 s for text and 26.822, 26.004 and 23.546 s for the initial image. Step 1 fell from 1.92 to 0.66–0.67 s on text and from 3.23 to 1.80–1.98 s on the image. Other steps varied enough to erase most of the image gain. Prefer batches for text variations. On this initial image, separate processes had a smaller peak footprint at similar speed.
+
+With the same prompt, process footprint after jobs one and two was 782 and 724 MiB for text and 771 and 1906 MiB for the image. Peak RSS rose from 1.60 to 1.74 GiB and 3.81 to 4.36 GiB respectively. Separate-process peaks use the larger of the two runs. These macOS counters exclude some mapped Metal weights. System swap declined from 7132 to 6996 MiB with no thermal or performance warnings.
+
+A third batch at 384 × 256 used the steam, water and steam prompts without an initial image, all at seed 42. The two distinct prompt misses took 10.42 and 1.36 s. The third job reused the first pair in memory. Total time was 36.23 s. Each of the nine batch outputs matched its corresponding standalone MP4 byte for byte, including after seed and prompt changes. All 16 files had 24 distinct frames and stereo 48 kHz audio. Longer clips, larger batches and other backends remain unmeasured.
+
 ## LTX prompt encoding
 
 Start with the [pinned pack](#install). The four original files still work. For faster loading on a 48 GiB or larger Mac, prepare an aligned BF16 GGUF and a smaller file containing just the 258 audio and video connector tensors. This costs an additional 27.59 GB on disk. These offline steps keep the original files and refuse to replace an existing encoder. The connector tool checks both the input and output SHA-256 and reuses a verified result.
