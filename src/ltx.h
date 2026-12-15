@@ -18,4 +18,5 @@ typedef struct {
 
 int ltx_generate(const char *dir, const char *const paths[5],
                  const ltx_job *jobs, size_t count, int w, int h, int frames,
-                 const sd_tensor_t *first, bool cache, bool buffered);
+                 const sd_tensor_t *first, bool cache, bool buffered,
+                 bool cache_image);

@@ -25,11 +25,61 @@ static void touch(const char *path) {
   assert(f && fputc(1, f) == 1 && !fclose(f));
 }
 
+static void first_frame(const char *home) {
+  const int w = 256, h = 512;
+  size_t n = 3u * w * h;
+  unsigned char *pixels = calloc(n, 1);
+  assert(pixels);
+  sd_tensor_t *a = sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, w, h},
+                                    pixels, n);
+  sd_tensor_t *b = sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, h, w},
+                                    pixels, n);
+  pixels[n - 1] = 1;
+  sd_tensor_t *c = sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, w, h},
+                                    pixels, n);
+  free(pixels);
+  assert(a && b && c);
+  ltx_image_cache slot, other;
+  assert(ltx_image_init(&slot, home, "image", "model", a, w, h));
+  assert(!ltx_image_read(&slot));
+  assert(!ltx_image_init(&other, home, "image", "model", a, h, w));
+  assert(!ltx_image_write(&slot, a));
+  float latent[8 * 16 * 128] = {1};
+  sd_tensor_t *key = sd_tensor_create(SD_TENSOR_F32, 5, slot.dims, latent,
+                                      sizeof latent);
+  assert(key && ltx_image_write(&slot, key));
+  struct stat st;
+  assert(!stat(slot.slot.path, &st) && (st.st_mode & 0777) == 0600);
+  sd_tensor_t *out = ltx_image_read(&slot);
+  assert(out && sd_tensor_rank(out) == 5 && sd_tensor_dim(out, 0) == 8 &&
+         sd_tensor_dim(out, 1) == 16 &&
+         !memcmp(sd_tensor_data(out), latent, sizeof latent));
+  sd_tensor_free(out);
+  assert(ltx_image_init(&other, home, "image", "model", b, h, w));
+  assert(!ltx_image_read(&other) && !ltx_image_write(&other, key));
+  assert(ltx_image_init(&other, home, "image", "model", c, w, h));
+  assert(!ltx_image_read(&other));
+  assert(ltx_image_init(&other, home, "new graph", "model", a, w, h));
+  assert(!ltx_image_read(&other));
+  touch("model");
+  assert(ltx_image_init(&other, home, "image", "model", a, w, h));
+  assert(!ltx_image_read(&other));
+  FILE *f = fopen(slot.slot.path, "r+b");
+  assert(f && !fseek(f, 64, SEEK_SET) && fputc(7, f) == 7 && !fclose(f));
+  assert(!ltx_image_read(&slot));
+  assert(!truncate(slot.slot.path, 64) && !ltx_image_read(&slot));
+  sd_tensor_free(key);
+  sd_tensor_free(a);
+  sd_tensor_free(b);
+  sd_tensor_free(c);
+}
+
 int main(int argc, char **argv) {
   assert(argc == 2 && !chdir(argv[1]));
   assert(!mkdir("Library", 0700) && !mkdir("Library/Caches", 0700));
   touch("model");
   touch("text");
+  first_frame(argv[1]);
   ltx_cache slot, other;
   assert(ltx_cache_init(&slot, argv[1], "program", "a", "model", "text"));
   sd_tensor_t *out[2] = {0};
