@@ -332,15 +332,15 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 [`build/quench-generate`](fixed-token-generation.md) opens one engine for a greedy request. The native capacity is prompt length plus requested output length minus one, up to 131,200 positions. The server normally reserves 65,536 positions. It can use 131,200 for a 131,072-ID prompt and 128 output positions.
 
-For Qwen4, `src/engine.c` reads layer kinds and PLE configuration from `config.json`, binds the backbone and any enabled MTP head, makes aligned shared-down copies, and owns the model state. The PLE description includes the hash constants and three file pieces per table partition. The shard files stay open for row reads. After prewarming, the engine chunks the prompt and runs plain or speculative decoding. [DFlash2](dflash-performance.md) uses an external checkpoint and a rolling draft cache.
+For Qwen4, `src/qwen4_ple.c` reads PLE table layouts and keeps shard file descriptors open for row reads, `src/qwen4_park.c` owns host-RAM snapshots, save points and shared-page parking, and `src/engine.c` reads layer kinds from `config.json`, binds the backbone and any enabled MTP head, makes aligned shared-down copies, and owns the model state. The PLE description includes the hash constants and three file pieces per table partition. After prewarming, the engine chunks the prompt and runs plain or speculative decoding. [DFlash2](dflash-performance.md) uses an external checkpoint and a rolling draft cache.
 
 `qd_engine_generate` resets state between requests while retaining graph variants. `qd_engine_stream` supports callbacks, sampling and optional [prefix reuse and parking](server.md#qwen4-behaviour-and-limits). The scratch limit bounds graph scratch only. Monitor total memory pressure and swap separately.
 
 ### Parked Qwen4 pages
 
-In [engine.c](../src/engine.c), `park` finds the parked peer with the longest
+In [qwen4_park.c](../src/qwen4_park.c), `q4_park` finds the parked peer with the longest
 matching ID prefix among 2,048-position pages saved on the host.
-`cache_transfer` compares bytes in parallel across all cache parts. The
+`q4_cache_transfer` compares bytes in parallel across all cache parts. The
 leading pages can share storage only when every head, the pooled index and
 any MTP head agree. Equal tokens can yield different bytes when chunk
 boundaries change. At the first differing page Quench starts a private
@@ -348,7 +348,7 @@ suffix. An incomplete page is always private.
 
 Parking reserves the full host allocation and charges it to the byte limit.
 Quench immediately saves the incomplete page. Before a request can overwrite
-complete pages, `preserve_pages` copies them up to the prompt and output
+complete pages, `q4_preserve_pages` copies them up to the prompt and output
 limit. This includes requests with reuse disabled and fixed-ID generation.
 If a short chat leaves most of a long conversation untouched, a consuming
 restore reads only the saved prefix and private tail. The rest of the cache
