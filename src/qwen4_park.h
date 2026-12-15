@@ -1,0 +1,152 @@
+// Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
+// Pure C23 + Grand Central Dispatch; zero Metal or checkpoint dependencies.
+// Device buffers are accessed through stage_data(handle).
+#ifndef QUENCH_QWEN4_PARK_H
+#define QUENCH_QWEN4_PARK_H
+
+#include "dflash.h"
+#include "engine.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+  Q4_VOCAB_IDS = 248320,
+  Q4_LAYERS = 40,
+  Q4_SNAPSHOTS = 4,
+  Q4_MAX_PARKED = 16,
+  Q4_PARK_SLOTS = Q4_MAX_PARKED + 1,
+  Q4_STATE_PARTS = 2 * Q4_LAYERS + 1 + 2 * QD_DFLASH_LAYERS,
+  Q4_MARK_EVERY = 8192,
+  Q4_FORK_MARKS = 4,
+  Q4_FORK_MIN = 1024,
+  Q4_MARKS = QD_ENGINE_MAX_CAPACITY / Q4_MARK_EVERY + Q4_FORK_MARKS,
+  Q4_CACHE_PARTS = 7 * (Q4_LAYERS + 1),
+  Q4_PARK_MIN = 1024,
+  Q4_PAGE_IDS = 2048,
+  Q4_PARK_PAGES = QD_ENGINE_MAX_CAPACITY / Q4_PAGE_IDS,
+};
+
+// A buffer indexed by position: heads blocks of stride bytes, each holding
+// unit bytes for every per positions.
+typedef struct {
+  uint32_t handle, heads, per;
+  uint64_t stride, unit;
+} q4_cache_part;
+
+// The rolling state after a prompt's prefill, with what continues from it:
+// the greedy first ID and the last row's residual.
+typedef struct {
+  uint32_t *ids, len, bank, first;
+  uint8_t *data;
+  uint8_t *tail;    // trailing <= 4 rows of index & positions for unpark_to
+  uint16_t *logits; // the last row's, for sampling an exact repeat
+  int has_logits;
+  uint16_t hidden[8192];
+  uint64_t tick;
+  int valid;
+} q4_snapshot;
+
+// Only complete pages can be shared. The page boundary must align with
+// pooled index rows (four positions). References change on the engine thread.
+typedef struct {
+  uint32_t refs;
+  uint8_t data[];
+} q4_cache_page;
+
+// Rolling state and the last incomplete page stay private. A saved page
+// contains all heads of every position-indexed part, including the MTP head.
+typedef struct {
+  uint32_t *ids, len, bank;
+  uint8_t *data;
+  uint8_t *tail;
+  q4_cache_page *pages[Q4_PARK_PAGES];
+  uint32_t host_pages;  // complete pages copied or shared, starting at zero
+  uint64_t bytes, tick; // logical size before sharing
+  uint16_t carry[8192];
+  int valid;
+  q4_snapshot prompt;     // optional exact retry, charged to bytes and discarded first
+  uint32_t greedy_budget; // zero unless this prompt generated the parked suffix
+  q4_snapshot marks[Q4_MARKS]; // save points inside it (no IDs: a prefix of ids)
+} q4_parked;
+
+// The deepest state the device holds: the live sequence or a snapshot.
+typedef struct {
+  const uint32_t *ids;
+  uint32_t len, bank;
+  const uint8_t *rolling; // NULL: the device's bank
+  const uint16_t *carry;
+} q4_point;
+
+typedef struct {
+  uint32_t park_count;
+  uint64_t park_bytes;
+  // Rolling state buffers per bank.
+  uint32_t state_count;
+  uint32_t state_handles[2][Q4_STATE_PARTS];
+  uint64_t state_sizes[Q4_STATE_PARTS], state_bytes;
+  // Live resident sequence & snapshots / save points.
+  uint32_t *live;
+  uint32_t live_len;
+  uint32_t greedy_prompt, greedy_budget;
+  int live_ok;
+  uint16_t live_carry[8192];
+  q4_snapshot snapshots[Q4_SNAPSHOTS];
+  q4_snapshot marks[Q4_MARKS];
+  uint64_t tick;
+  uint32_t live_bank;
+  // Position-indexed cache parts & trailing <= 3 rows.
+  q4_cache_part parts[Q4_CACHE_PARTS];
+  uint32_t part_count;
+  q4_cache_part tail_parts[2 * (Q4_LAYERS + 1)];
+  uint32_t tail_part_count;
+  uint64_t tail_bytes;
+  // One temporary slot while exchanging a parked and live conversation.
+  q4_parked parks[Q4_PARK_SLOTS];
+  char error[512];
+} qwen4_park_state;
+
+enum q4_cache_action { Q4_COMPARE, Q4_SAVE_TAIL, Q4_SAVE_PAGES, Q4_RESTORE };
+
+// External device buffer lookup (stage_device.m or host test double).
+void *stage_data(uint32_t handle);
+
+void q4_park_forget(qwen4_park_state *e);
+void q4_park_free(qwen4_park_state *e);
+int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save);
+void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
+                  const uint32_t *ids, uint32_t len, uint32_t bank,
+                  uint32_t first, const uint16_t *hidden, uint8_t **rolling,
+                  int move);
+void q4_take_snapshot(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
+                      uint32_t bank, uint32_t first, const uint16_t *hidden);
+int q4_prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
+                 uint32_t count);
+int q4_reusable_prompt(const q4_snapshot *s, const uint32_t *ids,
+                       uint32_t count, int sampling);
+uint64_t q4_cache_bytes(const qwen4_park_state *e, uint32_t len);
+int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
+                      enum q4_cache_action action, uint32_t *matched);
+int q4_preserve_pages(qwen4_park_state *e, uint32_t end,
+                      const q4_parked *consuming);
+int q4_tail_copy(qwen4_park_state *e, uint32_t len, uint8_t *tail, int save);
+void q4_release_snapshot(q4_snapshot *s);
+void q4_drop_parked(q4_parked *p);
+int q4_mark_in(const q4_snapshot *s, const uint32_t *ids, uint32_t len);
+void q4_adopt_marks(qwen4_park_state *e, q4_parked *q, uint32_t len,
+                    int consuming);
+uint64_t q4_parked_total(const qwen4_park_state *e, const q4_parked *skip,
+                         const q4_parked *incoming, uint32_t *count);
+q4_point q4_resident(const qwen4_park_state *e);
+uint64_t q4_prompt_bytes(const qwen4_park_state *e, const q4_snapshot *s);
+int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
+            int consuming, uint32_t retained);
+// Restore rolling state, caches, tails and marks of a parked entry into live
+// buffers; caller must still call qd_decoder_start and then q4_drop_parked(q)
+// (or use q4_unpark_finish below).
+int q4_unpark_copy(qwen4_park_state *e, q4_parked *q);
+void q4_unpark_commit(qwen4_park_state *e, q4_parked *q);
+int q4_unpark_to(qwen4_park_state *e, q4_parked *q, uint32_t len, int consuming);
+int q4_unpark_prompt(qwen4_park_state *e, q4_parked *q, int consuming);
+
+#endif

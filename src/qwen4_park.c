@@ -1,0 +1,593 @@
+// Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
+#include "qwen4_park.h"
+
+#include <dispatch/dispatch.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fail(char *error, size_t size, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  if (size)
+    vsnprintf(error, size, format, args);
+  va_end(args);
+  return -1;
+}
+
+void q4_park_forget(qwen4_park_state *e) {
+  e->live_len = 0;
+  e->live_ok = 0;
+  for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i)
+    e->snapshots[i].valid = 0;
+  for (uint32_t i = 0; i < Q4_MARKS; ++i)
+    e->marks[i].valid = 0;
+}
+
+void q4_park_free(qwen4_park_state *e) {
+  free(e->live);
+  for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i)
+    q4_release_snapshot(&e->snapshots[i]);
+  for (uint32_t i = 0; i < Q4_MARKS; ++i) {
+    free(e->marks[i].ids);
+    free(e->marks[i].data);
+  }
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    q4_drop_parked(&e->parks[i]);
+  memset(e, 0, sizeof *e);
+}
+
+// Copy the rolling state of bank out (save) or in, in parallel across layers.
+int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
+  uint64_t offsets[Q4_STATE_PARTS];
+  void *bufs[Q4_STATE_PARTS];
+  uint64_t off = 0;
+  for (uint32_t i = 0; i < e->state_count; ++i) {
+    bufs[i] = stage_data(e->state_handles[bank][i]);
+    if (!bufs[i])
+      return -1;
+    offsets[i] = off;
+    off += e->state_sizes[i];
+  }
+  const uint64_t *offs = offsets;
+  void *const *ptrs = bufs;
+  const uint64_t *sizes = e->state_sizes;
+  dispatch_apply(e->state_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    if (save)
+      memcpy(data + offs[i], ptrs[i], sizes[i]);
+    else
+      memcpy(ptrs[i], data + offs[i], sizes[i]);
+  });
+  return 0;
+}
+
+// Record the state after a prompt's prefill (the device is idle).
+void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
+                      const uint32_t *ids, uint32_t len, uint32_t bank,
+                      uint32_t first, const uint16_t *hidden,
+                      uint8_t **rolling, int move);
+
+void q4_take_snapshot(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
+                          uint32_t bank, uint32_t first, const uint16_t *hidden) {
+  q4_take_into(e, e->snapshots, Q4_SNAPSHOTS, ids, len, bank, first, hidden, NULL, 0);
+}
+
+// A consuming restore gives us the rolling state. A branch keeps its
+// copy. A new q4_snapshot (no host state) reads the device bank.
+void q4_take_into(qwen4_park_state *e, q4_snapshot *pool, uint32_t n,
+                      const uint32_t *ids, uint32_t len, uint32_t bank,
+                      uint32_t first, const uint16_t *hidden,
+                      uint8_t **rolling, int move) {
+  // Replace a q4_snapshot of the same length (the same IDs: every valid
+  // q4_snapshot agrees with the trunk), else a free one, else the oldest.
+  q4_snapshot *s = NULL;
+  for (uint32_t i = 0; i < n && !s; ++i)
+    if (pool[i].valid && pool[i].len == len)
+      s = &pool[i];
+  for (uint32_t i = 0; i < n && !s; ++i)
+    if (!pool[i].valid)
+      s = &pool[i];
+  if (!s) {
+    s = &pool[0];
+    for (uint32_t i = 1; i < n; ++i)
+      if (pool[i].tick < s->tick)
+        s = &pool[i];
+  }
+  if (!move && !s->data && !(s->data = malloc(e->state_bytes)))
+    return;
+  uint32_t *grown = realloc(s->ids, (size_t)len * sizeof *grown);
+  if (!grown)
+    return;
+  s->ids = grown;
+  s->valid = 0;
+  if (move) {
+    free(s->data);
+    s->data = *rolling;
+    *rolling = NULL;
+  } else if (rolling) {
+    memcpy(s->data, *rolling, e->state_bytes);
+  } else if (q4_state_copy(e, bank, s->data, 1))
+    return;
+  memcpy(s->ids, ids, (size_t)len * sizeof *ids);
+  s->len = len;
+  s->bank = bank;
+  s->first = first;
+  memcpy(s->hidden, hidden, sizeof s->hidden);
+  s->has_logits = 0;
+  s->tick = ++e->tick;
+  s->valid = 1;
+}
+
+int q4_prefix_of(const uint32_t *a, uint32_t len, const uint32_t *ids,
+                     uint32_t count) {
+  return len <= count && !memcmp(a, ids, (size_t)len * sizeof *a);
+}
+
+// A shorter q4_snapshot only supplies state for prefill. An exact sampled
+// retry also needs the scores, whose optional allocation can fail.
+int q4_reusable_prompt(const q4_snapshot *s, const uint32_t *ids, uint32_t count,
+                           int sampling) {
+  return s->valid && (!sampling || s->len < count || s->has_logits) &&
+         q4_prefix_of(s->ids, s->len, ids, count);
+}
+
+uint64_t q4_cache_bytes(const qwen4_park_state *e, uint32_t len) {
+  uint64_t bytes = 0;
+  for (uint32_t i = 0; i < e->part_count; ++i) {
+    const q4_cache_part *c = &e->parts[i];
+    bytes += c->heads * ((len + c->per - 1) / c->per) * c->unit;
+  }
+  return bytes;
+}
+
+// Compare the actual bytes as well as the IDs. Different prefill chunk
+// boundaries can change a cache even when the token prefix is identical.
+int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
+                          enum q4_cache_action action, uint32_t *matched) {
+  uint32_t full = q->len / Q4_PAGE_IDS, tail = q->len % Q4_PAGE_IDS;
+  uint32_t pages = (len + Q4_PAGE_IDS - 1) / Q4_PAGE_IDS;
+  uint32_t first = action == Q4_SAVE_TAIL ? full :
+                   action == Q4_SAVE_PAGES ? q->host_pages : 0;
+  if (action == Q4_SAVE_TAIL && !tail)
+    return 0;
+  uint64_t offsets[2][Q4_CACHE_PARTS], sizes[2] = {0};
+  uint8_t *buffers[Q4_CACHE_PARTS];
+  uint32_t equal[Q4_CACHE_PARTS];
+  for (uint32_t i = 0; i < e->part_count; ++i) {
+    const q4_cache_part *c = &e->parts[i];
+    buffers[i] = stage_data(c->handle);
+    if (!buffers[i])
+      return -1;
+    equal[i] = pages;
+    for (int last = 0; last < 2; ++last) {
+      uint32_t n = last ? tail : Q4_PAGE_IDS;
+      offsets[last][i] = sizes[last];
+      sizes[last] += c->heads * ((n + c->per - 1) / c->per) * c->unit;
+    }
+  }
+  const uint64_t (*off)[Q4_CACHE_PARTS] = offsets;
+  uint8_t *const *ptrs = buffers;
+  uint32_t *same = equal;
+  dispatch_apply(e->part_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    const q4_cache_part *c = &e->parts[i];
+    uint64_t span = Q4_PAGE_IDS / c->per * c->unit;
+    for (uint32_t j = first; j < pages; ++j) {
+      int last = j == full;
+      // A consuming restore already has this suffix in place.
+      if (!last && action == Q4_RESTORE && j >= q->host_pages)
+        continue;
+      uint8_t *host = last ? q->data + e->state_bytes : q->pages[j]->data;
+      uint64_t step = last ? (tail + c->per - 1) / c->per * c->unit : span;
+      uint32_t count = len - j * Q4_PAGE_IDS;
+      uint64_t bytes = count < Q4_PAGE_IDS ? (count + c->per - 1) / c->per * c->unit : span;
+      for (uint32_t h = 0; h < c->heads; ++h) {
+        uint8_t *a = host + off[last][i] + h * step;
+        uint8_t *b = ptrs[i] + h * c->stride + j * span;
+        if (action == Q4_SAVE_TAIL || action == Q4_SAVE_PAGES)
+          memcpy(a, b, bytes);
+        else if (action == Q4_RESTORE)
+          memcpy(b, a, bytes);
+        else if (memcmp(a, b, bytes)) {
+          same[i] = j;
+          return;
+        }
+      }
+    }
+  });
+  if (matched) {
+    *matched = pages;
+    for (uint32_t i = 0; i < e->part_count; ++i)
+      if (equal[i] < *matched)
+        *matched = equal[i];
+  }
+  return 0;
+}
+
+// A q4_parked suffix still lives in the device buffer until a request can
+// overwrite it. Reserve and charge its full size up front. Copy only the
+// complete pages intersecting [0, end) that we have not saved yet.
+int q4_preserve_pages(qwen4_park_state *e, uint32_t end, const q4_parked *consuming) {
+  uint32_t needed = (end + Q4_PAGE_IDS - 1) / Q4_PAGE_IDS;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
+    q4_parked *q = &e->parks[i];
+    if (!q->valid || q == consuming)
+      continue;
+    uint32_t pages = q->len / Q4_PAGE_IDS;
+    if (pages > needed)
+      pages = needed;
+    if (pages <= q->host_pages)
+      continue;
+    if (q4_cache_transfer(e, q, pages * Q4_PAGE_IDS, Q4_SAVE_PAGES, NULL))
+      return fail(e->error, sizeof e->error, "cannot save a q4_parked page");
+    q->host_pages = pages;
+  }
+  return 0;
+}
+
+// Save or restore the <= 3 trailing rows [len & ~3u .. len - 1] of index and
+// positions needed when pool_index next completes block len / 4.
+int q4_tail_copy(qwen4_park_state *e, uint32_t len, uint8_t *tail, int save) {
+  uint32_t base = len & ~3u, rem = len - base;
+  if (!rem || !e->tail_part_count)
+    return 0;
+  for (uint32_t i = 0; i < e->tail_part_count; ++i) {
+    const q4_cache_part *c = &e->tail_parts[i];
+    uint8_t *buffer = stage_data(c->handle);
+    if (!buffer)
+      return -1;
+    uint64_t bytes = (uint64_t)rem * c->unit;
+    if (save)
+      memcpy(tail, buffer + (uint64_t)base * c->unit, bytes);
+    else
+      memcpy(buffer + (uint64_t)base * c->unit, tail, bytes);
+    tail += 4 * c->unit;
+  }
+  return 0;
+}
+
+void q4_release_snapshot(q4_snapshot *s) {
+  free(s->ids);
+  free(s->data);
+  free(s->logits);
+  free(s->tail);
+  memset(s, 0, sizeof *s);
+}
+
+void q4_drop_parked(q4_parked *p) {
+  q4_release_snapshot(&p->prompt);
+  free(p->ids);
+  free(p->data);
+  for (uint32_t i = 0; i < p->len / Q4_PAGE_IDS; ++i)
+    if (p->pages[i] && !--p->pages[i]->refs)
+      free(p->pages[i]);
+  free(p->tail);
+  for (uint32_t i = 0; i < Q4_MARKS; ++i) {
+    free(p->marks[i].data);
+    free(p->marks[i].tail);
+  }
+  memset(p, 0, sizeof *p);
+}
+
+// The save points of the device's sequence up to len whose IDs agree with ids.
+int q4_mark_in(const q4_snapshot *s, const uint32_t *ids, uint32_t len) {
+  return s->valid && s->len < len && q4_prefix_of(s->ids, s->len, ids, len);
+}
+
+// Give the device's sequence q4_parked q's save points up to len.
+void q4_adopt_marks(qwen4_park_state *e, q4_parked *q, uint32_t len, int consuming) {
+  for (uint32_t i = 0; i < Q4_MARKS; ++i)
+    e->marks[i].valid = 0;
+  for (uint32_t i = 0; i < Q4_MARKS; ++i) {
+    q4_snapshot *m = &q->marks[i];
+    if (m->valid && m->len <= len)
+      q4_take_into(e, e->marks, Q4_MARKS, q->ids, m->len, m->bank, 0, m->hidden,
+                &m->data, consuming);
+  }
+}
+
+// Count each page once at its position. The incoming conversation already
+// pays for its pages. A full restore releases skip, a save-q4_point restore
+// retains it. Recompute after each eviction as the last owner may change.
+uint64_t q4_parked_total(const qwen4_park_state *e, const q4_parked *skip,
+                             const q4_parked *incoming, uint32_t *count) {
+  uint64_t bytes = 0, page = q4_cache_bytes(e, Q4_PAGE_IDS);
+  *count = 0;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
+    const q4_parked *p = &e->parks[i];
+    if (!p->valid || p == skip)
+      continue;
+    bytes += p->bytes;
+    ++*count;
+    for (uint32_t j = 0; j < p->len / Q4_PAGE_IDS; ++j) {
+      q4_cache_page *v = p->pages[j];
+      if (v->refs == 1)
+        continue;
+      if (incoming && incoming->pages[j] == v) {
+        bytes -= page;
+        continue;
+      }
+      for (uint32_t k = 0; k < i; ++k) {
+        const q4_parked *prior = &e->parks[k];
+        if (prior != skip && prior->valid && prior->pages[j] == v) {
+          bytes -= page;
+          break;
+        }
+      }
+    }
+  }
+  return bytes;
+}
+
+
+q4_point q4_resident(const qwen4_park_state *e) {
+  q4_point p = {0};
+  if (e->live_ok)
+    p = (q4_point){e->live, e->live_len, e->live_bank, NULL, e->live_carry};
+  for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i) {
+    const q4_snapshot *s = &e->snapshots[i];
+    if (s->valid && s->len > p.len)
+      p = (q4_point){s->ids, s->len, s->bank, s->data, s->hidden};
+  }
+  for (uint32_t i = 0; i < Q4_MARKS; ++i) {
+    const q4_snapshot *s = &e->marks[i];
+    if (s->valid && s->len > p.len)
+      p = (q4_point){s->ids, s->len, s->bank, s->data, s->hidden};
+  }
+  return p;
+}
+
+uint64_t q4_prompt_bytes(const qwen4_park_state *e, const q4_snapshot *s) {
+  return e->state_bytes + e->tail_bytes + (uint64_t)s->len * sizeof *s->ids +
+         Q4_VOCAB_IDS * sizeof *s->logits;
+}
+
+// Move the deepest prompt that this switch would invalidate. Leave any
+// q4_snapshot needed to start the incoming request on the device. Replaying a
+// prompt requires the prefill scores so the new request can sample afresh.
+static int park_prompt(qwen4_park_state *e, q4_parked *q, uint32_t retained,
+                       uint64_t room) {
+  q4_snapshot *s = NULL;
+  for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i) {
+    q4_snapshot *v = &e->snapshots[i];
+    if (v->valid && v->has_logits && v->len >= Q4_PARK_MIN && v->len > retained &&
+        (!s || v->len > s->len) && q4_prefix_of(v->ids, v->len, q->ids, q->len))
+      s = v;
+  }
+  if (!s || q4_prompt_bytes(e, s) > room)
+    return 0;
+  uint8_t *tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
+  if (e->tail_bytes && !tail)
+    return 0;
+  if (q4_tail_copy(e, s->len, tail, 1)) {
+    free(tail);
+    return -1;
+  }
+  q->bytes += q4_prompt_bytes(e, s);
+  q->prompt = *s;
+  q->prompt.tail = tail;
+  if (e->live_ok && e->live_len == q->len && e->greedy_prompt == s->len)
+    q->greedy_budget = e->greedy_budget;
+  memset(s, 0, sizeof *s);
+  return 0;
+}
+
+// Reserve host pages and save the resident conversation's private state.
+// Skip short or oversized sequences. Return -1 on a device error.
+// keep (the copy the request will restore) is never dropped.
+int q4_park(qwen4_park_state *e, const q4_point *p, const q4_parked *keep,
+                int consuming, uint32_t retained) {
+  if (p->len < Q4_PARK_MIN)
+    return 0;
+  uint32_t marks = 0;
+  for (uint32_t i = 0; i < Q4_MARKS; ++i)
+    marks += q4_mark_in(&e->marks[i], p->ids, p->len);
+  uint64_t bytes = e->state_bytes * (1 + marks) + q4_cache_bytes(e, p->len) +
+                   e->tail_bytes * (1 + marks);
+  if (bytes > e->park_bytes)
+    return 0;
+  // An earlier copy of the same conversation is superseded.
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
+    q4_parked *q = &e->parks[i];
+    if (q != keep && q->valid && q->len <= p->len &&
+        q4_prefix_of(q->ids, q->len, p->ids, p->len))
+      q4_drop_parked(q);
+  }
+  uint32_t limit = e->park_count < Q4_MAX_PARKED ? e->park_count : Q4_MAX_PARKED, count;
+  q4_parked *q = NULL, *peer = NULL;
+  uint32_t shared = 0;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
+    q4_parked *other = &e->parks[i];
+    if (!other->valid) {
+      q = other;
+      continue;
+    }
+    uint32_t n = 0;
+    // Only pages with a host copy are eligible for sharing.
+    while (n + Q4_PAGE_IDS <= p->len && n < other->host_pages * Q4_PAGE_IDS &&
+           !memcmp(p->ids + n, other->ids + n, Q4_PAGE_IDS * sizeof *p->ids))
+      n += Q4_PAGE_IDS;
+    if (n > shared)
+      peer = other, shared = n;
+  }
+  if (!q)
+    return 0;
+  q->len = p->len;
+  uint32_t matched = 0;
+  if (peer && q4_cache_transfer(e, peer, shared, Q4_COMPARE, &matched)) {
+    q4_drop_parked(q);
+    return -1;
+  }
+  // Pin before eviction, even if the peer itself is the oldest entry.
+  for (uint32_t j = 0; j < matched; ++j) {
+    q->pages[j] = peer->pages[j];
+    ++q->pages[j]->refs;
+  }
+  uint64_t existing;
+  for (;;) {
+    existing = q4_parked_total(e, consuming ? keep : NULL, q, &count);
+    if (existing + bytes <= e->park_bytes && count < limit)
+      break;
+    q4_parked *oldest = NULL, *extra = NULL;
+    for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i) {
+      q4_parked *v = &e->parks[i];
+      if (!v->valid || v == keep)
+        continue;
+      if (!oldest || v->tick < oldest->tick)
+        oldest = v;
+      if (v->prompt.valid && (!extra || v->tick < extra->tick))
+        extra = v;
+    }
+    // A continuation takes priority over any optional prompt. Freeing
+    // just the prompt cannot help if we need a conversation slot.
+    if (extra && count < limit) {
+      extra->bytes -= q4_prompt_bytes(e, &extra->prompt);
+      q4_release_snapshot(&extra->prompt);
+      continue;
+    }
+    if (!oldest) {
+      q4_drop_parked(q);
+      return 0;
+    }
+    q4_drop_parked(oldest);
+  }
+  for (uint32_t j = matched; j < p->len / Q4_PAGE_IDS; ++j) {
+    q->pages[j] = malloc(sizeof(q4_cache_page) + q4_cache_bytes(e, Q4_PAGE_IDS));
+    if (!q->pages[j]) {
+      q4_drop_parked(q);
+      return 0;
+    }
+    q->pages[j]->refs = 1;
+  }
+  q->ids = malloc((size_t)p->len * sizeof *q->ids);
+  q->data = malloc(e->state_bytes + q4_cache_bytes(e, p->len % Q4_PAGE_IDS));
+  q->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
+  if (!q->ids || !q->data || (e->tail_bytes && !q->tail)) {
+    q4_drop_parked(q);
+    return 0;
+  }
+  if (p->rolling)
+    memcpy(q->data, p->rolling, e->state_bytes);
+  else if (q4_state_copy(e, p->bank, q->data, 1)) {
+    q4_drop_parked(q);
+    return -1;
+  }
+  // The new request will call preserve_pages before writing to the
+  // device. Only the last incomplete page needs a private copy now.
+  q->host_pages = matched;
+  if (q4_cache_transfer(e, q, p->len, Q4_SAVE_TAIL, NULL) ||
+      q4_tail_copy(e, p->len, q->tail, 1)) {
+    q4_drop_parked(q);
+    return -1;
+  }
+  // A prefix shared with the next request still needs its own copy.
+  // Defer moves until all allocations and reads have succeeded.
+  q4_snapshot *transfer[Q4_MARKS] = {0};
+  for (uint32_t i = 0, j = 0; i < Q4_MARKS; ++i) {
+    q4_snapshot *m = &e->marks[i];
+    if (!q4_mark_in(m, p->ids, p->len))
+      continue;
+    q4_snapshot *k = &q->marks[j];
+    if (m->len > retained)
+      transfer[j] = m;
+    else
+      k->data = malloc(e->state_bytes);
+    k->tail = e->tail_bytes ? malloc(e->tail_bytes) : NULL;
+    if ((!transfer[j] && !k->data) || (e->tail_bytes && !k->tail)) {
+      q4_drop_parked(q);
+      return 0;
+    }
+    if (k->data)
+      memcpy(k->data, m->data, e->state_bytes);
+    ++j;
+    if (q4_tail_copy(e, m->len, k->tail, 1)) {
+      q4_drop_parked(q);
+      return -1;
+    }
+    memcpy(k->hidden, m->hidden, sizeof k->hidden);
+    k->len = m->len;
+    k->bank = m->bank;
+    k->valid = 1;
+  }
+  memcpy(q->ids, p->ids, (size_t)p->len * sizeof *q->ids);
+  memcpy(q->carry, p->carry, sizeof q->carry);
+  q->bank = p->bank;
+  q->bytes = bytes;
+  if (park_prompt(e, q, retained, e->park_bytes - existing - bytes)) {
+    q4_drop_parked(q);
+    return -1;
+  }
+  for (uint32_t i = 0; i < marks; ++i)
+    if (transfer[i]) {
+      q->marks[i].data = transfer[i]->data;
+      transfer[i]->data = NULL;
+      transfer[i]->valid = 0;
+    }
+  q->tick = ++e->tick;
+  q->valid = 1;
+  return 0;
+}
+
+// Make a q4_parked conversation the live sequence: its state goes back to the
+// device and the decoder continues from its end.
+int q4_unpark_copy(qwen4_park_state *e, q4_parked *q) {
+  if (q4_state_copy(e, q->bank, q->data, 0) ||
+      q4_cache_transfer(e, q, q->len, Q4_RESTORE, NULL) ||
+      q4_tail_copy(e, q->len, q->tail, 0))
+    return fail(e->error, sizeof e->error, "cannot restore a q4_parked conversation");
+  for (uint32_t i = 0; i < Q4_MARKS; ++i)
+    if (q->marks[i].valid && q4_tail_copy(e, q->marks[i].len, q->marks[i].tail, 0))
+      return fail(e->error, sizeof e->error, "cannot restore a q4_parked conversation");
+  return 0;
+}
+
+void q4_unpark_commit(qwen4_park_state *e, q4_parked *q) {
+  for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i)
+    e->snapshots[i].valid = 0;
+  memcpy(e->live, q->ids, (size_t)q->len * sizeof *q->ids);
+  e->live_len = q->len;
+  e->greedy_prompt = 0;
+  e->live_bank = q->bank;
+  memcpy(e->live_carry, q->carry, sizeof e->live_carry);
+  e->live_ok = 1;
+  q4_adopt_marks(e, q, q->len, 1);
+  q4_drop_parked(q);
+}
+
+// Restore q4_parked q's caches up to its save q4_point at len; the device then
+// holds that prefix with its save points. Move them only when the caller
+// will consume the q4_parked slot immediately.
+int q4_unpark_to(qwen4_park_state *e, q4_parked *q, uint32_t len, int consuming) {
+  if (q4_cache_transfer(e, q, len, Q4_RESTORE, NULL))
+    return fail(e->error, sizeof e->error, "cannot restore a q4_parked conversation");
+  for (uint32_t i = 0; i < Q4_MARKS; ++i)
+    if (q->marks[i].valid && q->marks[i].len <= len &&
+        q4_tail_copy(e, q->marks[i].len, q->marks[i].tail, 0))
+      return fail(e->error, sizeof e->error, "cannot restore a q4_parked conversation");
+  e->live_ok = 0;
+  e->live_len = 0;
+  for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i)
+    e->snapshots[i].valid = 0;
+  q4_adopt_marks(e, q, len, consuming);
+  q->tick = ++e->tick;
+  return 0;
+}
+
+// Move just the prompt back to the device. A different budget or a sampled
+// request may branch, so leave the original continuation q4_parked in that case.
+int q4_unpark_prompt(qwen4_park_state *e, q4_parked *q, int consuming) {
+  q4_snapshot *s = &q->prompt;
+  if (q4_unpark_to(e, q, s->len, consuming))
+    return -1;
+  if (q4_tail_copy(e, s->len, s->tail, 0))
+    return fail(e->error, sizeof e->error, "cannot restore the q4_parked prompt");
+  q->bytes -= q4_prompt_bytes(e, s);
+  free(s->tail);
+  s->tail = NULL;
+  q4_release_snapshot(&e->snapshots[0]);
+  e->snapshots[0] = *s;
+  memset(s, 0, sizeof *s);
+  if (consuming)
+    q4_drop_parked(q);
+  return 0;
+}

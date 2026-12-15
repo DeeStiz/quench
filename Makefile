@@ -134,11 +134,11 @@ build/router.air: src/router.metal Makefile | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air build/kv_attention.air build/quant_decode.air
+STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/weight_touch.air build/vocabulary.air build/kv_attention.air build/quant_decode.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A
