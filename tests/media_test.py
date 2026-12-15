@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 
+from ltx_compare import read_steps
 from media_verify import verify
 
 DECODER_FLAGS = ([], ["--reference-decoder"], ["--encoder", "q8", "--no-prompt-cache"],
@@ -18,6 +19,17 @@ def run(model, *args):
 
 
 class MediaTests(unittest.TestCase):
+    def test_step_log(self):
+        lines = [f"LTX step {i}/8 {i}.0000 s\n" for i in range(1, 9)]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.log"
+            log.write_text("loading\n" + "".join(lines))
+            self.assertEqual(read_steps(log), list(range(1, 9)))
+            for bad in (lines[:-1], lines * 2, lines[::-1], ["LTX step 1/8 0.0000 s\n", *lines[1:]]):
+                log.write_text("".join(bad))
+                with self.assertRaises(ValueError):
+                    read_steps(log)
+
     def test_options(self):
         for model, expected in (("flux3-klein", "512x512 seed 42 steps 16 frames 1"),
                                 ("ltx-2.5", "384x256 seed 42 steps 8 frames 25")):

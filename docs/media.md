@@ -100,6 +100,47 @@ On the 48 GiB M5 Max, each measurement started a fresh process with the [same tw
 
 **Memory.** RSS and physical footprint are the process counters from macOS `/usr/bin/time -l`. Direct Metal mappings are not fully represented in those counters. The weights alone exceed the reported peaks. Do not treat these figures as total unified memory use or a minimum Mac configuration. Machine-wide swap declined from 8047 to 7807 MiB across the six final runs. No thermal or performance warnings were recorded.
 
+## M5 sampler
+
+To try the experimental Metal kernel, install the standard backend first, then build a second executable.
+
+```sh
+tools/build_media_backend.sh --m5
+make build/quench-media-m5
+```
+
+Use `build/quench-media-m5` with the same LTX arguments and GPU isolation as above. Return to `build/quench-media` for the standard kernel. The installer patches an export of [ggml 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3) and installs under `~/.local/share/quench/sd-bb5af6a8-m5`. For custom paths, set `SD_M5_PREFIX` for both commands and keep it separate from `SD_PREFIX`. The patch affects the library's tensor matrix multiplies, including those outside diffusion. Only LTX on M5 Max was measured. Keep using the standard build for FLUX.3 and other hardware.
+
+The [Metal change](../tools/ggml-m5.patch) keeps the 64 × 128 output tile. Each group stages 64 K values per row instead of 32, writes four values together and synchronizes half as often for full tiles. Half-precision scratch space rises from 4 to 8 KiB per threadgroup. The last tile skips reads past K and retains the original scalar path for partial dense inputs. All eight joint video and audio evaluations run.
+
+Capture stderr from each executable in a separate log. The default decoder path prints one provider timing per step. Step 1 can include bringing mapped weights into memory. Steps 2–8 help isolate repeated computation. Use the full command time to judge user-visible speed. Check each pair on CPU with
+
+```sh
+python3.15 tests/ltx_compare.py base.mp4 m5.mp4 --step-logs base.log m5.log
+```
+
+This mode requires byte-identical MP4s and eight ordered, positive step times in each log. Use a fresh process for each run. Check the uncached path too, since both binaries share the prompt cache.
+
+### Sampling checks on December 14, 2026
+
+On the 48 GiB M5 Max, each [fixture](#decoder-checks-on-december-14-2026) ran for one second at 24 fps, seed 42, with mapped weights and packed BF16. After one M5 run with fresh prompt encoding per fixture, the order was standard, M5, M5, standard with prompt hits. Filesystem caches were uncontrolled. Total time includes process launch through MP4 publication.
+
+Means of two prompt hits per build, in seconds. The two individual totals are in run order within each row.
+
+| Input and build | Step 1 | Steps 2–8 | All eight | Video decode | Total | Both totals |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 512 × 512 initial image, standard | 4.072 | 12.613 | 16.685 | 1.465 | 24.490 | 24.09, 24.89 |
+| 512 × 512 initial image, M5 | 3.655 | 11.572 | 15.227 | 1.461 | 22.950 | 23.10, 22.80 |
+| 384 × 256 text, standard | 2.122 | 4.833 | 6.955 | 0.661 | 8.560 | 8.39, 8.73 |
+| 384 × 256 text, M5 | 2.099 | 4.495 | 6.594 | 0.679 | 8.185 | 8.15, 8.22 |
+
+All ten MP4s matched their archived packed BF16 originals byte for byte, including 24 distinct frames and 48 kHz stereo. Prompt hits took 11–17 ms. With fresh encoding, the M5 image run took 37.92 s (13.338 s prompt, cache off) and text took 21.63 s (10.677 s prompt, cache miss). These single runs are excluded from the averages. The two fixtures do not establish parity or speed for larger or longer videos.
+
+The M5 kernel reduced mean eight-step time by 8.7% on the initial image and 5.2% on text. Full exports took 6.3% and 4.4% less time. Memory use was similar. Across the eight prompt hits, peak RSS and physical footprint ranged from 3.75–3.83 and 3.30–3.40 GiB on the image, and 1.59–1.60 and 2.37–2.38 GiB on text. These counters undercount mapped weights. Swap stayed at 5873 MiB with no thermal or performance warnings.
+
+**Rejected variants.** A smaller output tile was competitive on text but inconsistent on the larger input. Double buffering used more shared memory with little benefit. Weight read-ahead and changing segmentation gave no clear win. Disabling Metal tensor operations roughly doubled the time for steps 2–8 on text and changed the output.
+
+**Skipping steps changed the clip.** Conservative DBCache settings skipped nothing. Forcing three skips yielded 24.42 dB RGB PSNR and a decoded stereo sample correlation of 0.65 against the text reference. TaylorSeer prediction at step 4 yielded 25.34 dB and 0.70. Neither met the video threshold or preserved the soundtrack.
 
 ## LTX video decoder
 

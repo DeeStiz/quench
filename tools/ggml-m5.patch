@@ -1,0 +1,20 @@
+--- a/src/ggml-metal/ggml-metal-impl.h
++++ b/src/ggml-metal/ggml-metal-impl.h
+@@ -9 +9,2 @@
+-#define N_MM_NK 2
++// Quench M5. Dequantize 64 lanes per row before each tensor multiply.
++#define N_MM_NK 4
+--- a/src/ggml-metal/kernels/mul_mm.metal
++++ b/src/ggml-metal/kernels/mul_mm.metal
+@@ -88 +88 @@
+-            if (ra + row < M) {
++            if (ra + row < M && k_pos < K) {
+@@ -108,3 +108,5 @@
+-                    FOR_UNROLL (short i = 0; i < 16; i++) {
+-                        // Zero-pad A for K positions beyond valid range (handles partial K iterations)
+-                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
++                    // Dense tails were already zero-filled above. Quantized
++                    // input is a whole number of blocks (at least 16 lanes).
++                    threadgroup SA * tile = sa + row * N_MM_NK_TOTAL + k_base;
++                    FOR_UNROLL (short i = 0; i < 4; ++i) {
++                        *reinterpret_cast<threadgroup vec<SA, 4> *>(tile + 4*i) = temp_a[i];

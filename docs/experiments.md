@@ -6,6 +6,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 | Question | Result | Decision |
 | --- | --- | --- |
+| Can [LTX sampling](media.md#m5-sampler) run faster? | Skipping evaluations changed motion and sound. Larger Metal K tiles preserved both test MP4s. | Keep all eight evaluations and offer the M5 kernel separately. |
 | How should LTX load [Gemma and its connectors](media.md#ltx-prompt-encoding)? | Mapping GGUF directly and extracting the connector tensors cut a 55.94 s one-second export to 23.27 s. Reusing both embeddings took 9.19 s. Both matched the original. | Prefer the installed packed BF16 pair. Q8 changes both tracks. Keep buffered reads for smaller Macs. |
 | How should [LTX-2.5](media.md#ltx-video-decoder) decode video? | Packing temporal taps into MLX 2D filters cut the 384 × 256 decode from 27.53 to 1.28 s. Memory mapping saved another 10.82 s end to end but raised peak RSS to 31.30 GiB. | Use the MLX decoder. The later prompt experiment supersedes the original buffered loading default. Keep the provider decoder available for comparison. |
 | Should a [trellis export](trellis.md) replace the local primary? | oQ3h saved 4.03 GiB of Metal allocation in short DFlash2 runs. Both exports decoded more slowly than the original on code and arithmetic. | Keep abliterated oQ4 as the default. Use oQ3h to trade speed for memory. |

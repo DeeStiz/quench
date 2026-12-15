@@ -76,11 +76,28 @@ static double seconds(void) {
   return now.tv_sec + 1e-9 * now.tv_nsec;
 }
 
+// Start-up costs such as bringing mapped transformer weights into memory
+// can dominate the first evaluation. Report each step independently of
+// first-frame encoding, audio reconstruction and MP4 publication.
+static void step_progress(const sd_generation_progress_t *event, void *user) {
+  (void)user;
+  if (event->completed > 0 && event->stage_data &&
+      !strcmp(event->stage, "sampling")) {
+    const sd_sampling_progress_t *step = event->stage_data;
+    fprintf(stderr, "LTX step %" PRId64 "/%" PRId64 " %.4f s\n",
+            event->completed, event->total, step->step_seconds);
+  }
+}
+
 static sd_dgl_result_t *run(const char *program, const sd_dgl_input_t *args,
-                            size_t count, bool mapped, const char *budget) {
+                            size_t count, bool mapped, const char *budget,
+                            sd_generation_progress_cb_t progress) {
   sd_dgl_ctx_t *ctx = sd_dgl_ctx_create_once();
   sd_dgl_result_t *result = NULL;
-  if (!ctx || !sd_dgl_ctx_set(ctx, "n_threads", "8") ||
+  if (!ctx ||
+      (progress && sd_dgl_ctx_set_progress_callback(ctx, progress, NULL,
+                                                    NULL) != SD_STATUS_OK) ||
+      !sd_dgl_ctx_set(ctx, "n_threads", "8") ||
       !sd_dgl_ctx_set(ctx, "max_vram", mapped ? budget : "16") ||
       !sd_dgl_ctx_set(ctx, "enable_mmap", mapped ? "true" : "false") ||
       sd_dgl_run(ctx, program, args, count, &result) != SD_STATUS_OK) {
@@ -148,7 +165,7 @@ int ltx_generate(const char *dir, const char *const paths[5],
                                            prompt, paths[4], paths[1]);
     bool hit = enabled && ltx_cache_read(&slot, emb);
     if (!hit) {
-      sd_dgl_result_t *encoded = run(encode, &input, 1, map_text, "32");
+      sd_dgl_result_t *encoded = run(encode, &input, 1, map_text, "32", NULL);
       if (!encoded)
         return -1;
       const sd_tensor_t *v = sd_dgl_result_tensor(encoded, "vision");
@@ -182,7 +199,8 @@ int ltx_generate(const char *dir, const char *const paths[5],
     return -1;
   }
   start = seconds();
-  sd_dgl_result_t *result = run(program, args, count, mapped, "20");
+  sd_dgl_result_t *result =
+      run(program, args, count, mapped, "20", step_progress);
   sd_tensor_free(emb[0]);
   sd_tensor_free(emb[1]);
   if (!result)
