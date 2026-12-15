@@ -167,7 +167,12 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
           : (!strcmp(key, "audio") || !strcmp(key, "input_audio")) ? GEM_AUDIO
           : (!strcmp(key, "video") || !strcmp(key, "video_url"))   ? GEM_VIDEO
                                                                    : 0;
-      if (!types[n])
+      uint32_t need_cap =
+          types[n] == GEM_IMAGE   ? QD_CAP_IMAGE
+          : types[n] == GEM_AUDIO ? QD_CAP_AUDIO
+          : types[n] == GEM_VIDEO ? QD_CAP_VIDEO
+                                  : 0;
+      if (!types[n] || !(c->ops->capabilities & need_cap))
         goto done;
       parts[n++] = json_object_get(part, key);
     }
@@ -179,7 +184,7 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
         goto done;
     return 0;
   }
-  v->dim = 3840;
+  v->dim = (uint32_t)c->out;
   for (i = 0; i < ids->count; i++) {
     uint32_t id = ids->ids[i];
     if (id != GEM_IMAGE && id != GEM_AUDIO && id != GEM_VIDEO) {
@@ -210,8 +215,22 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
       }
     }
   }
-  if (k != n || qv_gemma_project(dir, v, e.tokens.ids, e.raw, error, size))
+  if (k != n)
     goto done;
+  if (c->ops->encode) {
+    qd_checkpoint *ck = qd_checkpoint_open(dir, error, size);
+    if (!ck)
+      goto done;
+    int bad = 0;
+    for (uint32_t m_idx = 0; !bad && m_idx < v->count; ++m_idx)
+      bad = c->ops->encode(c, ck, &v->images[m_idx], e.raw[m_idx], c->metal,
+                           error, size);
+    qd_checkpoint_close(ck);
+    if (bad)
+      goto done;
+  } else if (qv_gemma_project(dir, v, e.tokens.ids, e.raw, error, size)) {
+    goto done;
+  }
   qt_ids_free(ids);
   *ids = e.tokens;
   e.tokens = (qt_ids){0};

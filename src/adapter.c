@@ -33,7 +33,7 @@ const char *qd_arch_name(qd_arch arch) {
   case QD_ARCH_NEMOTRON_H:
     return "nemotron_h";
   case QD_ARCH_GEMMA4:
-    return "gemma4_unified";
+    return "gemma4";
   case QD_ARCH_QWEN35:
     return "qwen3_5";
   default:
@@ -66,8 +66,11 @@ qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
   } else if ((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
              (tmt && !strcmp(tmt, "qwen3_5_text"))) {
     arch = QD_ARCH_QWEN35;
-  } else if (mt && !strcmp(mt, "gemma4_unified") && tmt &&
-             !strcmp(tmt, "gemma4_unified_text")) {
+  } else if ((mt && !strcmp(mt, "gemma4_unified") && tmt &&
+              !strcmp(tmt, "gemma4_unified_text")) ||
+             (mt && !strcmp(mt, "gemma4") && tmt &&
+              !strcmp(tmt, "gemma4_text")) ||
+             (mt && !strcmp(mt, "gemma4_text") && !tmt)) {
     arch = QD_ARCH_GEMMA4;
   } else if ((mt && !strncmp(mt, "qwen4", 5)) ||
              (tmt && !strncmp(tmt, "qwen4", 5)) ||

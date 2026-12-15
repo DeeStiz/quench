@@ -13,7 +13,7 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 | Inkling-2-Loop | Greedy | Sampled or greedy | Copies, optional DSpark sidecar, prefix reuse and parking |
 | Nemotron-H MLX 4-bit | Greedy | Sampled or greedy | Live prefixes, prompt snapshots and bounded parking, no drafts |
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | Text and [inline images](server.md#image-input), no loop or tools | BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |
-| [Gemma 4 12B Unified](google-models.md) | Greedy, optional copy drafts | Text, thinking, sampling, tools and [media](google-models.md#media-inputs) | MLX affine Q4 group 64. BF16 KV with local rings and global attention. Live text prefix reuse, no parking. Server verifies copy drafts by default. |
+| [Gemma 4](google-models.md) | Greedy, optional copy drafts | Text, thinking, sampling, tools, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | Modular `gemma4_config` + `gemma4_moe` + `gemma4_park` + `gemma4` + `gemma4_vit`. MLX affine Q4 group 64 (plus 8-bit `router.proj` on 26B-A4B MoE). BF16 KV with local rings and GQA-grouped global/sliding decode. Live text prefix reuse, bounded host-RAM conversation parking and repetition-loop guard. Server verifies 8-token copy drafts by default. |
 
 [Image generation](image.md) runs in `quench-image`. FLUX.2 Klein 4B uses a separate MLX C pipeline and an exclusive GPU window. It needs no chat catalog registration.
 

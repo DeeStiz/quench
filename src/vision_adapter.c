@@ -71,11 +71,48 @@ static int gemma(json_t *j, qv_connector *c) {
          field(a, "output_proj_dims") == 640;
 }
 
+static int gemma4_vit(json_t *j, qv_connector *c) {
+  const char *mt = json_string_value(json_object_get(j, "model_type"));
+  json_t *v = json_object_get(j, "vision_config");
+  json_t *text = json_object_get(j, "text_config");
+  json_t *rope = json_object_get(v, "rope_parameters");
+  const char *vmt = json_string_value(json_object_get(v, "model_type"));
+  const char *act = json_string_value(json_object_get(v, "hidden_activation"));
+  const char *rtype = json_string_value(json_object_get(rope, "rope_type"));
+  int d = field(v, "hidden_size"), heads = field(v, "num_attention_heads"),
+      out = field(text, "hidden_size");
+  if (!mt || strcmp(mt, "gemma4") || !vmt || strcmp(vmt, "gemma4_vision") ||
+      !act || strcmp(act, "gelu_pytorch_tanh") || !rtype ||
+      strcmp(rtype, "default") || d != 1152 || heads != 16 ||
+      field(v, "num_key_value_heads") != 16 || field(v, "head_dim") != 72 ||
+      field(v, "intermediate_size") != 4304 ||
+      field(v, "num_hidden_layers") != 27 || field(v, "patch_size") != 16 ||
+      field(v, "pooling_kernel_size") != 3 ||
+      field(v, "position_embedding_size") != 10240 ||
+      field(v, "default_output_length") != 280 ||
+      !json_is_true(json_object_get(v, "standardize")) ||
+      json_is_true(json_object_get(v, "use_clipped_linears")) ||
+      json_number_value(json_object_get(rope, "rope_theta")) != 100.0 ||
+      field(j, "image_token_id") != GEM_IMAGE ||
+      field(j, "boi_token_id") != 255999 ||
+      field(j, "eoi_token_id") != 258882 || out <= 0)
+    return 0;
+  c->width = d;
+  c->head = 72;
+  c->ff = 4304;
+  c->depth = 27;
+  c->out = out;
+  return 1;
+}
+
 // Each connector owns compatibility, weight verification and encoding.
 static const qd_vision_adapter_ops adapters[] = {
-    {QD_ARCH_GEMMA4, gemma, qv_gemma_weights, NULL},
-    {QD_ARCH_QWEN4, qwen4, qv_qwen_weights, qv_qwen_encode},
-    {QD_ARCH_QWEN35, qwen35, qv_qwen_weights, qv_qwen_encode},
+    {QD_ARCH_GEMMA4, QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO, gemma,
+     qv_gemma_weights, NULL},
+    {QD_ARCH_GEMMA4, QD_CAP_IMAGE, gemma4_vit, qv_gemma4_vit_weights,
+     qv_gemma4_vit_encode},
+    {QD_ARCH_QWEN4, QD_CAP_IMAGE, qwen4, qv_qwen_weights, qv_qwen_encode},
+    {QD_ARCH_QWEN35, QD_CAP_IMAGE, qwen35, qv_qwen_weights, qv_qwen_encode},
 };
 
 qv_connector qv_probe(qd_arch arch, const char *directory) {
@@ -92,7 +129,7 @@ qv_connector qv_probe(qd_arch arch, const char *directory) {
     int match = j && ops->config(j, &c);
     json_decref(j);
     if (!match)
-      break;
+      continue;
     qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
     int valid = ck && ops->weights(&c, ck);
     qd_checkpoint_close(ck);

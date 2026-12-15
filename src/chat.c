@@ -2474,6 +2474,40 @@ int qc_loop_feed(qc_loop *l, const char *text, size_t len) {
   return l->looping;
 }
 
+int qc_loop_feed_id(qc_loop *l, uint32_t id, int in_reasoning) {
+  if (!l)
+    return 0;
+  l->tok_ring[l->tok_count & 511u] = id;
+  uint32_t n = ++l->tok_count;
+  uint32_t min_win = in_reasoning ? 128u : 384u;
+  uint32_t min_reps = in_reasoning ? 6u : 8u;
+  if (n < min_win)
+    return 0;
+  uint32_t last = n - 1u;
+  for (uint32_t p = 1u; p <= 64u; ++p) {
+    uint32_t w = p * min_reps;
+    if (w < min_win)
+      w = min_win;
+    if (w > 512u || n < w)
+      continue;
+    if (l->tok_ring[last & 511u] != l->tok_ring[(last - p) & 511u])
+      continue;
+    uint32_t ok = 1u;
+    for (uint32_t k = 1u; k < w - p; ++k) {
+      if (l->tok_ring[(last - k) & 511u] !=
+          l->tok_ring[(last - k - p) & 511u]) {
+        ok = 0u;
+        break;
+      }
+    }
+    if (ok) {
+      l->tok_loop = 1;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // The length of the longest prefix of s that ends on a whole UTF-8 character.
 static size_t complete(const char *s, size_t n) {
   size_t i = n;
