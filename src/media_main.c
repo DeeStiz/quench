@@ -4,11 +4,13 @@
 #include "media_output.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <jansson.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -89,6 +91,65 @@ static void require_slot(const char *home) {
       (!slot || strcmp(slot, "exclusive")))
     die("use quench-build gpu in an exclusive window");
 }
+static void fresh(const char *out, const char *suffix) {
+  const char *ext = strrchr(out, '.');
+  struct stat st;
+  if (!ext || strcmp(ext, suffix))
+    die("invalid output extension");
+  if (!lstat(out, &st) || errno != ENOENT)
+    die("supply a fresh output path");
+}
+
+// The manifest owns the strings until generation finishes. Validate every
+// destination before loading weights, including in a batch dry run.
+static json_t *batch_jobs(const char *file, ltx_job jobs[LTX_MAX_JOBS],
+                          const char *prompt, int64_t seed, bool dry) {
+  json_error_t error;
+  json_t *list = json_load_file(file, JSON_REJECT_DUPLICATES, &error);
+  if (!list) {
+    fprintf(stderr, "%s:%d: %s\n", file, error.line, error.text);
+    die("cannot read LTX batch");
+  }
+  size_t count = json_array_size(list);
+  if (!count || count > LTX_MAX_JOBS)
+    die("expected an array of 1 to 16 LTX jobs");
+  struct stat dirs[LTX_MAX_JOBS];
+  const char *names[LTX_MAX_JOBS];
+  for (size_t i = 0; i < count; i++) {
+    const char *text = prompt, *out = NULL;
+    json_int_t value = seed;
+    if (json_unpack_ex(json_array_get(list, i), &error, JSON_STRICT,
+                       "{s:s,s?:s,s?:I}", "output", &out, "prompt", &text,
+                       "seed", &value) ||
+        !text || !*text || strlen(text) > 8192 || value < 0) {
+      fprintf(stderr, "Invalid LTX job %zu\n", i + 1);
+      die("expected output, a prompt and a nonnegative seed");
+    }
+    fresh(out, ".mp4");
+    const char *slash = strrchr(out, '/');
+    names[i] = slash ? slash + 1 : out;
+    char parent[PATH_MAX] = ".";
+    if (slash) {
+      size_t n = names[i] - out;
+      if (n >= sizeof parent)
+        die("output directory too long");
+      memcpy(parent, out, n);
+      parent[n] = '\0';
+    }
+    if (stat(parent, &dirs[i]) || !S_ISDIR(dirs[i].st_mode))
+      die("missing LTX output directory");
+    for (size_t j = 0; j < i; j++)
+      if (dirs[j].st_dev == dirs[i].st_dev && dirs[j].st_ino == dirs[i].st_ino &&
+          !strcasecmp(names[j], names[i]))
+        die("duplicate LTX output");
+    jobs[i] = (ltx_job){text, out, value};
+  }
+  if (dry)
+    for (size_t i = 0; i < count; i++)
+      jobs[i].output = NULL;
+  return list;
+}
+
 static int usage(void) {
   fprintf(stderr,
           "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
@@ -96,7 +157,9 @@ static int usage(void) {
           "  [--seconds 1..4] [--buffered-weights] [--no-prompt-cache] "
           "[--encoder bf16|packed|q8] "
           "[--reference-decoder] (--output NEW.png|NEW.mp4 "
-          "| --dry-run)\n");
+          "| --dry-run)\n"
+          "  or: quench-media --model ltx-2.5 --batch JOBS.json "
+          "[--prompt DEFAULT] [--seed N] [--dry-run] [LTX options]\n");
   return 2;
 }
 
@@ -110,7 +173,7 @@ int main(int argc, char **argv) {
   size_t count = 0;
   int w = 0, h = 0;
   int64_t seed = 42, seconds = 0;
-  const char *encoder = NULL;
+  const char *encoder = NULL, *batch = NULL;
   bool buffered = false, cache = true, dry = false, reference_path = false;
   for (int i = 1; i < argc; i++) {
     const char *key = argv[i];
@@ -144,7 +207,9 @@ int main(int argc, char **argv) {
         encoder = LTX_Q8;
       else
         return usage();
-    } else if (!strcmp(key, "--prompt"))
+    } else if (!strcmp(key, "--batch"))
+      batch = value;
+    else if (!strcmp(key, "--prompt"))
       prompt = value;
     else if (!strcmp(key, "--weights"))
       dir = value;
@@ -165,9 +230,12 @@ int main(int argc, char **argv) {
     } else
       return usage();
   }
-  if (!model || !prompt || strlen(prompt) > 8192 || dry == (out != NULL))
+  if (!model || (prompt && strlen(prompt) > 8192) ||
+      (!batch && (!prompt || dry == (out != NULL))))
     return usage();
   bool video = !strcmp(model, "ltx-2.5");
+  if (batch && (!video || out || reference_path))
+    return usage();
   if (reference_path && (encoder || buffered || !cache))
     return usage();
   if (!video && (strcmp(model, "flux3-klein") || seconds || buffered ||
@@ -180,14 +248,11 @@ int main(int argc, char **argv) {
   if (video && (count > 1 || w % 32 || h % 32 || w > 768 || h > 768))
     die("video requires at most one input and multiples of 32 up to 768");
   int frames = video ? (int)(seconds ? seconds : 1) * 24 + 1 : 1;
-  if (out) {
-    const char *ext = strrchr(out, '.');
-    struct stat st;
-    if (!ext || strcmp(ext, video ? ".mp4" : ".png"))
-      return usage();
-    if (!lstat(out, &st) || errno != ENOENT)
-      die("supply a fresh output path");
-  }
+  if (out)
+    fresh(out, video ? ".mp4" : ".png");
+  ltx_job jobs[LTX_MAX_JOBS] = {{prompt, out, seed}};
+  json_t *list = batch ? batch_jobs(batch, jobs, prompt, seed, dry) : NULL;
+  size_t njobs = batch ? json_array_size(list) : 1;
   char root[PATH_MAX];
   const char *home = getenv("HOME");
   if (!dir) {
@@ -229,8 +294,9 @@ int main(int argc, char **argv) {
   if (video)
     component(opts, "audio_vae_path", dir, "ltx-2.5-audio-vae-bf16.safetensors",
               dry, paths[3]);
-  printf("%s %dx%d seed %" PRId64 " steps %d frames %d inputs %zu\n", model, w,
-         h, seed, video ? 8 : 16, frames, count);
+  for (size_t i = 0; i < njobs; i++)
+    printf("%s %dx%d seed %" PRId64 " steps %d frames %d inputs %zu\n", model,
+           w, h, jobs[i].seed, video ? 8 : 16, frames, count);
   fflush(stdout);
   if (!dry) {
     require_slot(home);
@@ -241,8 +307,9 @@ int main(int argc, char **argv) {
     sd_tensor_t *first = count ? reference(images[0], w, h) : NULL;
     sd_opt_free(req);
     sd_opt_free(opts);
-    int rc = ltx_generate(dir, files, prompt, w, h, frames, seed, first, out,
-                          cache, buffered);
+    int rc = ltx_generate(dir, files, jobs, njobs, w, h, frames, first, cache,
+                          buffered);
+    json_decref(list);
     if (first)
       sd_tensor_free(first);
     if (rc)

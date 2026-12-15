@@ -1,4 +1,5 @@
 """Model-free native C provider and MP4 publication checks."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -29,6 +30,62 @@ class MediaTests(unittest.TestCase):
                 log.write_text("".join(bad))
                 with self.assertRaises(ValueError):
                     read_steps(log)
+
+    def test_batch_lifetime(self):
+        result = subprocess.run(["build/ltx_batch_test"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_batch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            manifest = root / "clips.json"
+            a, b = str(root / "first.mp4"), str(root / "second.mp4")
+            jobs = [{"output": a}, {"output": b, "seed": 0, "prompt": 'two "cups"'}]
+            manifest.write_text(json.dumps(jobs))
+            opts = ["--batch", manifest, "--dry-run"]
+            for binary in ("quench-media", "quench-media-m5"):
+                if binary.endswith("-m5") and not Path("build", binary).exists():
+                    continue
+                result = subprocess.run([f"build/{binary}", "--model", "ltx-2.5",
+                                         "--prompt", "tea", "--seed", "123", *opts],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = result.stdout.splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertIn("seed 123 ", lines[0])
+                self.assertIn("seed 0 ", lines[1])
+            self.assertFalse(Path(a).exists())
+            self.assertFalse(Path(b).exists())
+            args = ["build/quench-media", "--model", "ltx-2.5", *opts]
+            self.assertGreater(subprocess.run(args, capture_output=True).returncode, 0)
+            manifest.write_text(json.dumps([dict(jobs[0], prompt="tea"), jobs[1]]))
+            self.assertEqual(subprocess.run(args, capture_output=True).returncode, 0)
+            for model, flags in (("flux3-klein", []), ("ltx-2.5", ["--reference-decoder"]),
+                                 ("ltx-2.5", ["--output", a])):
+                self.assertGreater(run(model, *opts, *flags).returncode, 0)
+            Path(b).write_bytes(b"existing")
+            result = run("ltx-2.5", "--batch", manifest, "--weights", root)
+            self.assertIn("fresh output", result.stderr)
+            self.assertFalse(Path(a).exists())
+            self.assertEqual(Path(b).read_bytes(), b"existing")
+
+    def test_batch_invalid(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = Path(temp) / "clips.json"
+            a = {"output": str(Path(temp) / "out.mp4")}
+            for bad in ([], {}, [None], [a, a], [{}], [{"output": "a.png"}],
+                        [a, {"output": f"{temp}/./out.mp4"}],
+                        [{"output": f"{temp}/missing/out.mp4"}],
+                        [dict(a, seed=-1)], [dict(a, seed=1.5)], [dict(a, typo=1)],
+                        [dict(a, prompt="")], [dict(a, prompt="x" * 8193)],
+                        [dict(a, prompt=None)], [dict(a, output=None)],
+                        [dict(a, output=f"{temp}/{i}.mp4") for i in range(17)]):
+                manifest.write_text(json.dumps(bad))
+                with self.subTest(data=str(bad)[:80]):
+                    result = run("ltx-2.5", "--batch", manifest, "--dry-run")
+                    self.assertGreater(result.returncode, 0)
+            manifest.write_text('[{"output":"a.mp4","output":"b.mp4"}]')
+            self.assertGreater(run("ltx-2.5", "--batch", manifest, "--dry-run").returncode, 0)
 
     def test_options(self):
         for model, expected in (("flux3-klein", "512x512 seed 42 steps 16 frames 1"),
