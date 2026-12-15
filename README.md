@@ -2,7 +2,7 @@
 
 Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
 
-[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Adapter matrix](docs/runtime.md#running-a-model) · [Gemma 4 Unified](docs/google-models.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
+[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Modular layout](docs/runtime.md#modular-architecture) · [Adapter matrix](docs/runtime.md#running-a-model) · [Gemma 4 Unified](docs/google-models.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [Baseline against oMLX](docs/baseline.md) | Matched comparisons with oMLX 0.8.6rc1 |
 | [Benchmarks and acceptance](docs/benchmarks.md) | Benchmark protocol and acceptance criteria |
 | [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, synthetic comparisons and real checkpoint validation |
-| [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Hardware scope, memory planning, the Qwen4 architecture |
+| [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Modular architecture, hardware scope, memory planning, the Qwen4 architecture |
 
 The [experiment log](docs/experiments.md) links the individual trials and [early stage gates](docs/experiments.md#early-stage-gates) to later decisions. See the [original Qwen4 measurements](docs/qwen4-history.md) for the December 9–11 results and [benchmark data](docs/benchmarks.md#reading-the-trial-data) for the recorded runs.
 

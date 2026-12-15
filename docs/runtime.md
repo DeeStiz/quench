@@ -25,6 +25,77 @@ The first three adapters have BF16 and NVFP4 KV paths. Qwen3.5 and Gemma 4 rejec
 
 For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.
 
+## Modular architecture
+
+All five LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
+
+```text
+                ┌───────────────────────────────────────────────┐
+                │                CLI / HTTP Layer               │
+                │         server_main.c · generate_main.c       │
+                │          chat_request.c · http_body.c         │
+                └──┬─────────────────────────────────────────┬──┘
+                   │                                         │
+┌──────────────────▼──────────────────┐   ┌──────────────────▼──────────────────┐
+│          provider_policy.c          │   │               chat.c                │
+│  Table-driven defaults, capabilities│   │  qc_chat_ops vtable, JSON helpers,  │
+│  & validation (0 arch ifs in server)│   │  reasoning & token loop guards      │
+└─────────────────────────────────────┘   └──────────────────┬──────────────────┘
+                                                             │
+       ┌───────────────┬───────────────┬───────────────┬─────┴─────────┐
+       ▼               ▼               ▼               ▼               ▼
+┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+│ chat_qwen4  │ │chat_inkling2│ │chat_nemotron│ │ chat_qwen35 │ │ chat_gemma4 │
+└──────┬──────┘ └──────┬──────┘ └──────┬──────┘ └──────┬──────┘ └──────┬──────┘
+       └───────────────┴───────────────┼───────────────┴───────────────┘
+                                       │
+┌──────────────────────────────────┐   │   ┌────────────────────────────────────┐
+│        vision_adapter.c          │   │   │            tokenizer.c             │
+│  Qwen4 / 3.5: vision.c           │   │   │  Core tables, Unicode/NFC, tiktoken│
+│  Gemma 12B:   gemma_project.c    │   │   │          tokenizer_hf.c            │
+│  Gemma 26B+:  gemma4_vit.c       │   │   │  HF ByteLevel + Gemma 4 BPE        │
+└────────────────┬─────────────────┘   │   └────────────────────────────────────┘
+                 │                     │
+┌────────────────▼─────────────────────▼────────────────────────────────────────┐
+│                      Shared Core Runtime  (Makefile)                          │
+│  adapter.c · stage_device.m · decode_graph.c · checkpoint.c · checkpoint_bind │
+│  stage_session.c · logit_sampler.c · target_sampling.c · tuning.c             │
+│  Shared Metal: packed · staged · dense_attention · kv_attention ·             │
+│                weight_touch · vocabulary · quant_decode                       │
+└──────────────────────────────────────┬────────────────────────────────────────┘
+                                       │  mk/<provider>.mk
+       ┌───────────────┬───────────────┼───────────────┬───────────────┐
+       ▼               ▼               ▼               ▼               ▼
+┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+│    Qwen4    │ │  Inkling-2  │ │ Nemotron-H  │ │   Qwen3.5   │ │   Gemma 4   │
+│  qwen4.mk   │ │ inkling2.mk │ │nemotron_h.mk│ │  qwen35.mk  │ │  gemma4.mk  │
+├─────────────┤ ├─────────────┤ ├─────────────┤ ├─────────────┤ ├─────────────┤
+│ qwen4_ple.c │ │inkling2_    │ │nemotron_h_  │ │qwen35_      │ │gemma4_      │
+│ qwen4_park.c│ │ config.c    │ │ config.c    │ │ config.c    │ │ config.c    │
+│ engine.c    │ │inkling2_    │ │nemotron_h_  │ │qwen35_ops.c │ │gemma4_moe.c │
+│ decode_*    │ │ park.c      │ │ park.c      │ │qwen35.c     │ │gemma4_park.c│
+│ dflash.c    │ │inkling2.c   │ │nemotron_h.c │ │             │ │gemma4.c     │
+│             │ │dspark.c     │ │             │ │             │ │             │
+├─────────────┤ ├─────────────┤ ├─────────────┤ ├─────────────┤ ├─────────────┤
+│ 8 .metal    │ │ 2 .metal    │ │ 1 .metal    │ │ 1 .metal    │ │ 2 .metal    │
+│ CPU tests:  │ │ CPU tests:  │ │ CPU tests:  │ │ CPU tests:  │ │ CPU tests:  │
+│ parking,    │ │ config,     │ │ manifest,   │ │ manifest,   │ │ config,     │
+│ ple, sampler│ │ park, cpu   │ │ park, chat  │ │ sigs, chat  │ │ park, chat  │
+└─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘
+
+Standalone modality CLIs (reuse tokenizer + checkpoint + stage_session):
+  quench-music (mk/ace*.mk) · quench-image (mk/image.mk) ·
+  quench-media (mk/media.mk) · quench-speech (mk/speech.mk)
+```
+
+| Provider | Build fragment | Pure-C23 Config / Data | Pure-C23 Parking | Metal 4 Runtime & Extras | Chat module |
+| --- | --- | --- | --- | --- | --- |
+| Qwen4 | [`mk/qwen4.mk`](../mk/qwen4.mk) | [`src/qwen4_ple.c`](../src/qwen4_ple.c) | [`src/qwen4_park.c`](../src/qwen4_park.c) | [`src/engine.c`](../src/engine.c), `decode_{build,loop}.c`, `dflash.c` | [`src/chat_qwen4.c`](../src/chat_qwen4.c) |
+| Inkling-2 | [`mk/inkling2.mk`](../mk/inkling2.mk) | [`src/inkling2_config.c`](../src/inkling2_config.c) | [`src/inkling2_park.c`](../src/inkling2_park.c) | [`src/inkling2.c`](../src/inkling2.c), `dspark.c` | [`src/chat_inkling2.c`](../src/chat_inkling2.c) |
+| Nemotron-H | [`mk/nemotron_h.mk`](../mk/nemotron_h.mk) | [`src/nemotron_h_config.c`](../src/nemotron_h_config.c) | [`src/nemotron_h_park.c`](../src/nemotron_h_park.c) | [`src/nemotron_h.c`](../src/nemotron_h.c) | [`src/chat_nemotron_h.c`](../src/chat_nemotron_h.c) |
+| Qwen3.5 | [`mk/qwen35.mk`](../mk/qwen35.mk) | [`src/qwen35_config.c`](../src/qwen35_config.c) | Live prefix reuse only | [`src/qwen35.c`](../src/qwen35.c), `qwen35_ops.c` | [`src/chat_qwen35.c`](../src/chat_qwen35.c) |
+| Gemma 4 | [`mk/gemma4.mk`](../mk/gemma4.mk) | [`src/gemma4_config.c`](../src/gemma4_config.c) | [`src/gemma4_park.c`](../src/gemma4_park.c) | [`src/gemma4.c`](../src/gemma4.c), `gemma4_moe.c`, `gemma4_vit.c` | [`src/chat_gemma4.c`](../src/chat_gemma4.c) |
+
 ## Adding a model
 
 For a new export of a supported architecture, check the tokenizer, tensor axes and optional heads before registering it. [Swift Qwen4](swift-qwen4.md) reused an existing adapter. A new architecture requires [dispatch and capability declarations](../src/adapter.h), generator defaults, a tokenizer format and separate server policy. See the [Gemma 4 integration](google-models.md#adapter-integration) for a worked example.
