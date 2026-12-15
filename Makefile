@@ -28,7 +28,10 @@ all: build/quench build/quench-generate build/quench-server
 # units. Keep the inspector and the CLI tools usable without Apple frameworks.
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
-CHAT := $(OBJ)/src/chat.o $(OBJ)/src/tokenizer.o
+TOKENIZER_SOURCES := src/tokenizer.c src/tokenizer_hf.c
+TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
+CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c
+CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 APPLE_LIBS := -framework Foundation -framework Metal
 STRICT = $(filter-out -Wconversion,$(CFLAGS)) -Werror
@@ -48,7 +51,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
 
 build/quench: $(OBJ)/src/inspect.o $(CHECKPOINT)
-build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(OBJ)/src/tokenizer.o
+build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
 build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
 build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(CHECKPOINT)

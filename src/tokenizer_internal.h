@@ -1,0 +1,77 @@
+// Internal shared definitions between tokenizer.c (core + tiktoken + Unicode)
+// and tokenizer_hf.c (HuggingFace tokenizer.json ByteLevel & Gemma 4 BPE).
+#ifndef QUENCH_TOKENIZER_INTERNAL_H
+#define QUENCH_TOKENIZER_INTERNAL_H
+
+#include "tokenizer.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum { QT_TABLE_BITS = 19, QT_MERGE_BITS = 20, QT_NO_RANK = UINT32_MAX };
+
+enum {
+  QT_HF_NFC_NONE = 0,
+  QT_HF_NFC_LETTERS = 1,
+  QT_HF_NFC_MARKS = 2,
+};
+
+enum {
+  QT_LETTER = 1,
+  QT_MARK = 2,
+  QT_NUMBER = 4,
+  QT_SPACE = 8,
+  QT_NEWLINE = 16,
+  QT_UPPER = 32,
+  QT_LOWER = 64,
+  QT_OTHER_L = 128,
+};
+
+typedef struct {
+  uint64_t pair; // ((uint64_t)left << 32) | right; UINT64_MAX = empty
+  uint32_t rank;
+  uint32_t merged;
+} qt_hf_merge;
+
+struct qt_tokenizer {
+  int format;        // QT_FORMAT_*
+  int ignore_merges; // use an existing whole-piece token before BPE
+  uint32_t base, vocab;
+  uint8_t *pool;     // every token's bytes
+  uint64_t *offsets; // vocab + 1 offsets into pool
+  uint32_t *table;   // open addressing: id + 1, or 0 for empty
+  uint32_t mask;
+  // HuggingFace BPE merge table (used when merges != NULL):
+  qt_hf_merge *merges;
+  uint32_t merge_mask;
+  uint32_t byte_id[256];
+  uint8_t *decoded;
+  size_t *decoded_offsets;
+  uint32_t *special_ids;
+  uint32_t special_count;
+  int hf_nfc; // QT_HF_NFC_*
+  uint32_t *added_table, added_mask;
+  size_t added_max_len;
+};
+
+typedef struct {
+  const uint8_t *s;
+  size_t len;
+} qt_text;
+
+// Defined in tokenizer.c
+int qt_fail(char *error, size_t size, const char *format, ...);
+uint64_t qt_hash(const uint8_t *s, size_t n);
+uint32_t qt_rank(const qt_tokenizer *t, const uint8_t *s, size_t n);
+uint32_t qt_next_utf8(const uint8_t *s, size_t len, size_t i, size_t *width);
+unsigned qt_class_at(qt_text t, size_t i, size_t *width);
+size_t qt_run(qt_text t, size_t i, unsigned want);
+
+// Defined in tokenizer_hf.c
+int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error, size_t size);
+size_t qt_piece_end_hf(qt_text t, size_t i, int nemotron);
+int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n, qt_ids *out);
+int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
+                 qt_ids *out);
+
+#endif
