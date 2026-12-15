@@ -3,6 +3,7 @@
 // retains temporary C handles until its outputs have been materialized.
 #include <math.h>
 #include <mlx/c/mlx.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -13,6 +14,9 @@ extern const A none;
 extern const char *model_root;
 extern int used;
 _Noreturn void fail(const char *message);
+void klein_set_error_trap(jmp_buf *env, char *error, size_t error_size);
+void klein_set_keep_loaded(int keep);
+void klein_unload_all(void);
 void check(int code);
 A hold(A x);
 void release_to(int mark);

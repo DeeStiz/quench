@@ -37,6 +37,7 @@ inkling2-config-test
 inkling2-park-test
 nemotron-h-park-test
 provider-policy-test
+server-lanes-test
 gemma4-chat-test
 speech-test
 image-test

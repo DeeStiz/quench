@@ -1,0 +1,192 @@
+// Pure-CPU concurrency & GPU memory budget tests for src/server_lanes.c.
+#include "../src/server_lanes.h"
+
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static atomic_int g_llm_evicts;
+static atomic_int g_img_evicts;
+
+static void on_llm_evict(void *ctx) {
+  (void)ctx;
+  atomic_fetch_add(&g_llm_evicts, 1);
+}
+
+static void on_img_evict(void *ctx) {
+  (void)ctx;
+  atomic_fetch_add(&g_img_evicts, 1);
+}
+
+// --- Test 1: Two small lanes execute simultaneously within budget ---
+
+typedef struct {
+  ql_coordinator *c;
+  ql_lane lane;
+  uint64_t bytes;
+  atomic_int *in_flight;
+  atomic_int *max_in_flight;
+  int overlapped;
+} overlap_arg;
+
+static void *overlap_worker(void *p) {
+  overlap_arg *a = p;
+  a->overlapped = ql_acquire(a->c, a->lane, a->bytes);
+  int cur = atomic_fetch_add(a->in_flight, 1) + 1;
+  int prev = atomic_load(a->max_in_flight);
+  while (cur > prev &&
+         !atomic_compare_exchange_weak(a->max_in_flight, &prev, cur))
+    ;
+  // Hold the lane briefly so both threads are guaranteed to overlap.
+  usleep(60000);
+  atomic_fetch_sub(a->in_flight, 1);
+  ql_release(a->c, a->lane, a->bytes, 1);
+  return NULL;
+}
+
+static void test_concurrent_small_lanes(void) {
+  const uint64_t GiB = 1ull << 30;
+  ql_coordinator c;
+  assert(ql_init(&c, 32 * GiB) == 0);
+  atomic_store(&g_llm_evicts, 0);
+  atomic_store(&g_img_evicts, 0);
+  ql_set_evict(&c, QL_LANE_LLM, on_llm_evict, NULL);
+  ql_set_evict(&c, QL_LANE_IMAGE, on_img_evict, NULL);
+
+  atomic_int in_flight = 0, max_in_flight = 0;
+  overlap_arg llm = {&c, QL_LANE_LLM, 4 * GiB, &in_flight, &max_in_flight, 0};
+  overlap_arg img = {&c, QL_LANE_IMAGE, 16 * GiB, &in_flight, &max_in_flight, 0};
+
+  pthread_t t1, t2;
+  assert(pthread_create(&t1, NULL, overlap_worker, &llm) == 0);
+  assert(pthread_create(&t2, NULL, overlap_worker, &img) == 0);
+  pthread_join(t1, NULL);
+  pthread_join(t2, NULL);
+
+  assert(atomic_load(&max_in_flight) == 2);
+  assert(llm.overlapped || img.overlapped);
+  assert(atomic_load(&g_llm_evicts) == 0);
+  assert(atomic_load(&g_img_evicts) == 0);
+
+  ql_snapshot snap;
+  ql_get_snapshot(&c, &snap);
+  assert(snap.concurrent_overlaps >= 1);
+  assert(snap.evictions == 0);
+  assert(snap.lanes[QL_LANE_LLM].loaded == 1);
+  assert(snap.lanes[QL_LANE_LLM].resident_bytes == 4 * GiB);
+  assert(snap.lanes[QL_LANE_IMAGE].loaded == 1);
+  assert(snap.lanes[QL_LANE_IMAGE].resident_bytes == 16 * GiB);
+
+  // Now switch LLM to a 28 GiB model -> must evict idle 16 GiB image lane.
+  int ov = ql_acquire(&c, QL_LANE_LLM, 28 * GiB);
+  assert(ov == 0);
+  assert(atomic_load(&g_img_evicts) == 1);
+  assert(atomic_load(&g_llm_evicts) == 0);
+  ql_release(&c, QL_LANE_LLM, 28 * GiB, 1);
+
+  ql_get_snapshot(&c, &snap);
+  assert(snap.evictions == 1);
+  assert(snap.lanes[QL_LANE_LLM].loaded == 1);
+  assert(snap.lanes[QL_LANE_LLM].resident_bytes == 28 * GiB);
+  assert(snap.lanes[QL_LANE_IMAGE].loaded == 0);
+  assert(snap.lanes[QL_LANE_IMAGE].resident_bytes == 0);
+
+  ql_destroy(&c);
+}
+
+// --- Test 2: Over-budget lane waits for active conflicting lane, then evicts ---
+
+typedef struct {
+  ql_coordinator *c;
+  ql_lane lane;
+  uint64_t bytes;
+  atomic_int *in_flight;
+  atomic_int *max_in_flight;
+  int sleep_us;
+} excl_arg;
+
+static void *excl_worker(void *p) {
+  excl_arg *a = p;
+  ql_acquire(a->c, a->lane, a->bytes);
+  int cur = atomic_fetch_add(a->in_flight, 1) + 1;
+  int prev = atomic_load(a->max_in_flight);
+  while (cur > prev &&
+         !atomic_compare_exchange_weak(a->max_in_flight, &prev, cur))
+    ;
+  usleep((useconds_t)a->sleep_us);
+  atomic_fetch_sub(a->in_flight, 1);
+  ql_release(a->c, a->lane, a->bytes, 1);
+  return NULL;
+}
+
+static void test_over_budget_drains_and_evicts(void) {
+  const uint64_t GiB = 1ull << 30;
+  ql_coordinator c;
+  assert(ql_init(&c, 32 * GiB) == 0);
+  atomic_store(&g_llm_evicts, 0);
+  atomic_store(&g_img_evicts, 0);
+  ql_set_evict(&c, QL_LANE_LLM, on_llm_evict, NULL);
+  ql_set_evict(&c, QL_LANE_IMAGE, on_img_evict, NULL);
+
+  atomic_int in_flight = 0, max_in_flight = 0;
+  // 28 GiB + 16 GiB = 44 GiB > 32 GiB -> must serialize and evict, never overlap.
+  excl_arg llm = {&c, QL_LANE_LLM, 28 * GiB, &in_flight, &max_in_flight, 40000};
+  excl_arg img = {&c, QL_LANE_IMAGE, 16 * GiB, &in_flight, &max_in_flight, 40000};
+
+  pthread_t t1, t2;
+  assert(pthread_create(&t1, NULL, excl_worker, &llm) == 0);
+  assert(pthread_create(&t2, NULL, excl_worker, &img) == 0);
+  pthread_join(t1, NULL);
+  pthread_join(t2, NULL);
+
+  assert(atomic_load(&max_in_flight) == 1);
+  assert(atomic_load(&g_llm_evicts) + atomic_load(&g_img_evicts) == 1);
+  ql_destroy(&c);
+}
+
+// --- Test 3: Single model larger than budget still runs when alone ---
+
+static void test_single_large_model_alone(void) {
+  const uint64_t GiB = 1ull << 30;
+  ql_coordinator c;
+  assert(ql_init(&c, 16 * GiB) == 0);
+  assert(ql_acquire(&c, QL_LANE_LLM, 28 * GiB) == 0);
+  ql_release(&c, QL_LANE_LLM, 28 * GiB, 1);
+  ql_destroy(&c);
+}
+
+// --- Test 4: Strict exclusive mode (budget = 0) and keep-warm idle try ---
+
+static void test_strict_exclusive_and_idle_try(void) {
+  const uint64_t GiB = 1ull << 30;
+  ql_coordinator c;
+  assert(ql_init(&c, 0) == 0);
+  atomic_store(&g_llm_evicts, 0);
+  atomic_store(&g_img_evicts, 0);
+  ql_set_evict(&c, QL_LANE_LLM, on_llm_evict, NULL);
+  ql_set_evict(&c, QL_LANE_IMAGE, on_img_evict, NULL);
+
+  // Idle try fails before loaded.
+  assert(ql_try_acquire_idle(&c, QL_LANE_LLM) == 0);
+  ql_mark_loaded(&c, QL_LANE_LLM, 4 * GiB);
+  assert(ql_try_acquire_idle(&c, QL_LANE_LLM) == 1);
+  // Second try fails while busy.
+  assert(ql_try_acquire_idle(&c, QL_LANE_LLM) == 0);
+  ql_release_idle(&c, QL_LANE_LLM);
+
+  // Even small image lane evicts LLM when budget == 0.
+  assert(ql_acquire(&c, QL_LANE_IMAGE, 2 * GiB) == 0);
+  assert(atomic_load(&g_llm_evicts) == 1);
+  ql_release(&c, QL_LANE_IMAGE, 0, 0);
+  ql_destroy(&c);
+}
+
+int main(void) {
+  test_concurrent_small_lanes();
+  test_over_budget_drains_and_evicts();
+  test_single_large_model_alone();
+  test_strict_exclusive_and_idle_try();
+  puts("server_lanes_test: concurrent overlap, budget eviction, solo oversize, and keep-warm passed");
+  return 0;
+}

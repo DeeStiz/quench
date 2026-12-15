@@ -96,40 +96,38 @@ static int publish(const char *path, CFDataRef data) {
   return rc;
 }
 
-int image_write(const char *path, int w, int h, const float *rgb) {
-  int rc = -1;
-  unsigned char *bytes = malloc(w * h * 3);
+static CFMutableDataRef encode_png_cf(int w, int h, const float *rgb) {
+  unsigned char *bytes = malloc((size_t)w * (size_t)h * 3);
   if (!bytes)
-    return -1;
+    return NULL;
   for (int i = 0; i < w * h * 3; i++) {
     if (!isfinite(rgb[i])) {
       free(bytes);
-      return -1;
+      return NULL;
     }
     bytes[i] =
         (unsigned char)lrintf(fminf(255, fmaxf(0, (rgb[i] + 1) * 127.5f)));
   }
   CGDataProviderRef provider =
-      CGDataProviderCreateWithData(NULL, bytes, w * h * 3, NULL);
+      CGDataProviderCreateWithData(NULL, bytes, (size_t)w * (size_t)h * 3, NULL);
   CGColorSpaceRef color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   CGImageRef image =
       (provider && color)
-          ? CGImageCreate(w, h, 8, 24, w * 3, color, kCGImageAlphaNone,
-                          provider, NULL, false, kCGRenderingIntentDefault)
+          ? CGImageCreate((size_t)w, (size_t)h, 8, 24, (size_t)w * 3, color,
+                          kCGImageAlphaNone, provider, NULL, false,
+                          kCGRenderingIntentDefault)
           : NULL;
   CFMutableDataRef png = CFDataCreateMutable(NULL, 0);
   CGImageDestinationRef dst =
       png ? CGImageDestinationCreateWithData(png, CFSTR("public.png"), 1, NULL)
           : NULL;
+  int ok = 0;
   if (image && dst) {
     CGImageDestinationAddImage(dst, image, NULL);
-    if (CGImageDestinationFinalize(dst))
-      rc = publish(path, png);
+    ok = CGImageDestinationFinalize(dst);
   }
   if (dst)
     CFRelease(dst);
-  if (png)
-    CFRelease(png);
   if (image)
     CGImageRelease(image);
   if (provider)
@@ -137,5 +135,40 @@ int image_write(const char *path, int w, int h, const float *rgb) {
   if (color)
     CGColorSpaceRelease(color);
   free(bytes);
+  if (!ok && png) {
+    CFRelease(png);
+    return NULL;
+  }
+  return png;
+}
+
+int image_encode_png(int w, int h, const float *rgb, uint8_t **out_data,
+                     size_t *out_len) {
+  if (!out_data || !out_len || w <= 0 || h <= 0 || !rgb)
+    return -1;
+  *out_data = NULL;
+  *out_len = 0;
+  CFMutableDataRef png = encode_png_cf(w, h, rgb);
+  if (!png)
+    return -1;
+  size_t len = (size_t)CFDataGetLength(png);
+  uint8_t *buf = len ? malloc(len) : NULL;
+  if (!buf) {
+    CFRelease(png);
+    return -1;
+  }
+  memcpy(buf, CFDataGetBytePtr(png), len);
+  CFRelease(png);
+  *out_data = buf;
+  *out_len = len;
+  return 0;
+}
+
+int image_write(const char *path, int w, int h, const float *rgb) {
+  CFMutableDataRef png = encode_png_cf(w, h, rgb);
+  if (!png)
+    return -1;
+  int rc = publish(path, png);
+  CFRelease(png);
   return rc;
 }
