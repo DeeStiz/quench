@@ -19,6 +19,7 @@
 #include "chat.h"
 #include "chat_request.h"
 #include "http_body.h"
+#include "provider_policy.h"
 #include "vision_input.h"
 #include "engine.h"
 #include "tuning.h"
@@ -477,10 +478,10 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   return x->ended || x->stops.stopped || gone(x->c);
 }
 
-static const char *effort_name(const qt_tokenizer *t, const char *requested) {
+static const char *effort_name(const qd_provider_policy *pol, const char *requested) {
   if (!requested)
     return NULL;
-  if (qt_format(t) == QT_FORMAT_INKLING2) {
+  if (pol->native_effort_names) {
     static const struct { const char *from, *to; } map[] = {
         {"none", "none"},     {"off", "off"},         {"minimal", "minimal"},
         {"low", "low"},       {"medium", "medium"},   {"high", "high"},
@@ -599,28 +600,25 @@ static int reopen(server *s) {
   qd_engine_close(s->engine);
   double closed = now();
   s->engine = NULL;
-  int format = qt_format(s->tokenizer);
-  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35 ||
-              format == QT_FORMAT_GEMMA4;
-  int mtp = format == QT_FORMAT_QWEN4 && !m->dflash[0];
+  const qd_provider_policy *pol =
+      qd_provider_policy_for_format(qt_format(s->tokenizer));
+  int mtp = pol->default_mtp_depth && !m->dflash[0];
   qd_engine_options o = {.capacity = m->cache.capacity,
-                         .chunk = format == QT_FORMAT_INKLING2 ? 1024 : 2048,
-                         .depth = mtp ? 2 : 0,
-                         .batch_verify = !plain,
-                         .vocab_limit = mtp ? 32768 : 0,
-                         .copy_gram = plain ? 0 : 8, .prewarm = 1, .overlap = !plain,
+                         .chunk = pol->default_chunk,
+                         .depth = mtp ? pol->default_mtp_depth : 0,
+                         .batch_verify = pol->batch_verify,
+                         .vocab_limit = mtp ? pol->default_mtp_vocab_limit : 0,
+                         .copy_gram = pol->default_copy_gram,
+                         .prewarm = 1,
+                         .overlap = pol->overlap,
                          .park_count = s->cfg->park,
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL};
-  if (format == QT_FORMAT_GEMMA4) {
-    o.batch_verify = 1;
-    o.copy_gram = 8;
-  }
   qd_plan = (tune_plan){0};
-  if (format == QT_FORMAT_QWEN4) {
+  if (pol->supports_tuning) {
     if (s->cfg->chunk) o.chunk = s->cfg->chunk;
     tune_options tune = s->cfg->tune;
     tune.park_set = m->cache.park_set;
@@ -647,8 +645,10 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     say("cannot open tokenizer for %s: %s", m->name, error);
     return -1;
   }
-  if (m->arch == QD_ARCH_GEMMA4 && qt_format(candidate) != QT_FORMAT_GEMMA4) {
-    snprintf(error, err_size, "Gemma 4 requires its tokenizer.json");
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
+  if (pol->require_matching_tokenizer &&
+      qt_format(candidate) != pol->tokenizer_format) {
+    snprintf(error, err_size, "%s requires its tokenizer.json", pol->display_name);
     if (!hit)
       qt_free(candidate);
     return -1;
@@ -733,26 +733,27 @@ static void chat(server *s, connection *c, request *r) {
   if (!effort_v)
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
-  int format = qt_format(s->tokenizer);
-  int plain = format == QT_FORMAT_NEMOTRON_H || format == QT_FORMAT_QWEN35 ||
-              format == QT_FORMAT_GEMMA4;
-  json_t *truncate = plain ? json_object_get(kwargs, "truncate_history_thinking") : NULL;
+  const qd_provider_policy *pol =
+      qd_provider_policy_for_format(qt_format(s->tokenizer));
+  json_t *truncate = pol->accepts_truncate_thinking
+                         ? json_object_get(kwargs, "truncate_history_thinking")
+                         : NULL;
   qc_options o = {.generation_prompt = 1,
-                  .preserve_thinking = plain
-                      ? (json_is_boolean(truncate) ? json_is_false(truncate)
-                                                   : json_is_true(preserve))
-                      : !json_is_false(preserve)};
+                  .preserve_thinking = pol->preserves_thinking_by_default
+                      ? !json_is_false(preserve)
+                      : (json_is_boolean(truncate) ? json_is_false(truncate)
+                                                   : json_is_true(preserve))};
   if (qc_effort_for(s->tokenizer,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
-                    effort_name(s->tokenizer, json_string_value(effort_v)),
+                    effort_name(pol, json_string_value(effort_v)),
                     &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     json_decref(body);
     return;
   }
   json_t *budget = json_object_get(body, "reasoning_budget");
-  int adaptive = s->cfg->adaptive_reasoning && format == QT_FORMAT_QWEN4;
-  int steps = s->cfg->step_reasoning && format == QT_FORMAT_QWEN4;
+  int adaptive = s->cfg->adaptive_reasoning && pol->supports_reasoning_budget;
+  int steps = s->cfg->step_reasoning && pol->supports_reasoning_budget;
   const char *step = NULL;
   uint32_t limit_reasoning = 0;
   if (budget) {
@@ -760,7 +761,7 @@ static void chat(server *s, connection *c, request *r) {
     steps = mode && json_string_length(budget) == 5 && !strcmp(mode, "steps");
     adaptive = mode && json_string_length(budget) == 4 && !strcmp(mode, "auto");
     int full = mode && json_string_length(budget) == 9 && !strcmp(mode, "unlimited");
-    if (format != QT_FORMAT_QWEN4 ||
+    if (!pol->supports_reasoning_budget ||
         (!steps && !adaptive && !full && (!json_is_integer(budget) ||
           json_integer_value(budget) < 1 || json_integer_value(budget) > QD_ENGINE_MAX_CAPACITY))) {
       respond_error(c, 400, "invalid_request_error", NULL,
@@ -784,7 +785,7 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
-  if (format == QT_FORMAT_QWEN4 && (compact ? json_is_true(compact) : s->cfg->compact_tools)
+  if (pol->supports_compact_tools && (compact ? json_is_true(compact) : s->cfg->compact_tools)
       && qc_compact_tools(tools)) {
     respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
     json_decref(body);
@@ -793,7 +794,7 @@ static void chat(server *s, connection *c, request *r) {
   // The pinned oMLX API fills absent top-level parameter descriptions
   // before invoking the Qwen4 template. Preserve the checkpoint default
   // unless the operator explicitly requests matching that serialization.
-  if (s->cfg->omlx_tool_descriptions && format == QT_FORMAT_QWEN4) {
+  if (s->cfg->omlx_tool_descriptions && pol->supports_omlx_tool_desc) {
     size_t i;
     json_t *tool;
     json_array_foreach(tools, i, tool) {
@@ -823,7 +824,7 @@ static void chat(server *s, connection *c, request *r) {
   qv_prompt vision = {0};
   const model_slot *active = &s->cfg->models[s->active];
   int media_error =
-      format == QT_FORMAT_GEMMA4
+      pol->uses_gemma_media
           ? qv_gemma_prepare(&active->vision, active->dir, s->tokenizer,
                              messages, &ids, capacity, &vision, error,
                              sizeof error)
@@ -836,7 +837,7 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   if (vision.count)
-    say("%s %u (cached features %u)", format == QT_FORMAT_GEMMA4 ? "media blocks" : "images",
+    say("%s %u (cached features %u)", pol->media_label,
         vision.count, vision.cache_hits);
   uint32_t count = (uint32_t)ids.count;
   uint32_t max_tokens = qc_completion_limit(body, capacity, count);
@@ -851,30 +852,23 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   // Sampling: the request's settings, else the server's (--temperature
-  // and so on), else for thinking replies temperature 0.6, top_p 0.95,
-  // top_k 20 (the checkpoint suggests 1.0, which costs a third of the
-  // decode speed at long context: a sampled ID matches a draft less often)
-  // and for non-thinking ones the checkpoint's 0.7, 0.8, 20 and presence
-  // penalty 1.5. temperature 0 is greedy.
+  // and so on), else the provider policy defaults. temperature 0 is greedy.
   const config *cfg = s->cfg;
-  int is_inkling = format == QT_FORMAT_INKLING2;
   int thinks = o.effort != QC_EFFORT_OFF;
   qd_engine_sampling sampling = {
       .temperature = cfg->temperature >= 0
                          ? (float)cfg->temperature
-                         : plain ? 0.0f : (is_inkling ? 1.0f : (thinks ? 0.6f : 0.7f)),
-      .top_p = cfg->top_p >= 0 ? (float)cfg->top_p
-                               : (is_inkling ? 1.0f : (thinks ? 0.95f : 0.8f)),
-      .top_k = cfg->top_k >= 0 ? (uint32_t)cfg->top_k : (is_inkling ? 0u : 20u),
+                         : (thinks ? pol->think_temp : pol->plain_temp),
+      .top_p = cfg->top_p >= 0
+                   ? (float)cfg->top_p
+                   : (thinks ? pol->think_top_p : pol->plain_top_p),
+      .top_k = cfg->top_k >= 0
+                   ? (uint32_t)cfg->top_k
+                   : (thinks ? pol->think_top_k : pol->plain_top_k),
       .presence = isfinite(cfg->presence)
                       ? (float)cfg->presence
-                      : (plain || is_inkling || thinks ? 0.0f : 1.5f),
+                      : (thinks ? pol->think_presence : pol->plain_presence),
       .seed = ((uint64_t)arc4random() << 32) | arc4random()};
-  if (format == QT_FORMAT_GEMMA4) {
-    if (cfg->temperature < 0) sampling.temperature = 1.0f;
-    if (cfg->top_k < 0) sampling.top_k = 64;
-    if (cfg->top_p < 0) sampling.top_p = 0.95f;
-  }
   json_t *setting;
   if (json_is_number(setting = json_object_get(body, "temperature")))
     sampling.temperature = (float)json_number_value(setting);
@@ -888,9 +882,9 @@ static void chat(server *s, connection *c, request *r) {
     sampling.presence = (float)json_number_value(setting);
   if (json_is_integer(setting = json_object_get(body, "seed")))
     sampling.seed = (uint64_t)json_integer_value(setting);
-  qc_loop *loop =
-      (thinks || format == QT_FORMAT_GEMMA4) ? calloc(1, sizeof *loop) : NULL;
-  if (loop && (step || format == QT_FORMAT_GEMMA4))
+  int need_loop = thinks || pol->loop_guard_always;
+  qc_loop *loop = need_loop ? calloc(1, sizeof *loop) : NULL;
+  if (loop && (step || pol->loop_detect_cycles))
     loop->detect_cycles = 1;
   reply x = {.c = c, .budget = limit_reasoning, .step = step,
              .report_budget = adaptive || steps || budget,
@@ -903,7 +897,7 @@ static void chat(server *s, connection *c, request *r) {
   x.model = requested ? requested : s->cfg->models[s->active].name;
   x.parser = qc_parser_new(s->tokenizer, tools, o.effort != QC_EFFORT_OFF,
                            (qc_sink){out_reasoning, out_content, out_call, &x});
-  if (!x.parser || !x.calls || (thinks && !loop) ||
+  if (!x.parser || !x.calls || (need_loop && !loop) ||
       qc_stops_init(&x.stops, json_object_get(body, "stop"))) {
     respond_error(c, 500, "server_error", NULL, "out of memory preparing reply");
     qc_parser_free(x.parser);
@@ -925,10 +919,10 @@ static void chat(server *s, connection *c, request *r) {
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
-                         .context = &x, .reuse = !vision.count && s->cfg->reuse &&
-                                  format != QT_FORMAT_QWEN35,
-                         .early_mark = s->cfg->early_mark && format == QT_FORMAT_QWEN4,
-                         .prefill_progress = format == QT_FORMAT_GEMMA4 ? on_prefill : NULL,
+                         .context = &x,
+                         .reuse = !vision.count && s->cfg->reuse && pol->supports_reuse,
+                         .early_mark = s->cfg->early_mark && pol->supports_early_mark,
+                         .prefill_progress = pol->prefill_progress_sse ? on_prefill : NULL,
                          .vision = vision.count ? &vision : NULL,
                          .sampling = &sampling};
   qd_engine_result result = {0};
@@ -1492,35 +1486,38 @@ int main(int argc, char **argv) {
   // Config detection reads no weight payloads. A missing alternate is
   // still allowed to fail lazily, without taking down the primary.
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
-    cfg.models[i].arch = qd_detect_arch(cfg.models[i].dir, error, sizeof error);
-    if (i && cfg.models[i].dflash[0] && cfg.models[i].arch != QD_ARCH_QWEN4)
-      return usage_exit("--alt-dflash requires a Qwen4 alternate");
-    if (cfg.models[i].arch == QD_ARCH_QWEN35) {
-      char loop[4096];
-      snprintf(loop, sizeof loop, "%s/loop/config.json", cfg.models[i].dir);
-      if (access(loop, F_OK) == 0)
-        return usage_exit("ACE loop models require quench-music or quench-generate");
-      if ((!i || specified[CACHE_KV][i]) && cfg.models[i].cache.kv_cache_q4)
-        return usage_exit("Qwen3.5 requires --kv-cache bf16");
-      cfg.models[i].cache.kv_cache_q4 = 0;
-    }
-    if (cfg.models[i].arch == QD_ARCH_GEMMA4) {
-      if ((!i || specified[CACHE_KV][i]) && cfg.models[i].cache.kv_cache_q4)
-        return usage_exit("Gemma 4 requires --kv-cache bf16");
-      cfg.models[i].cache.kv_cache_q4 = 0;
-    }
     model_slot *slot = &cfg.models[i];
-    if (slot->arch == QD_ARCH_QWEN4 && !global_kv && !specified[CACHE_KV][i])
+    slot->arch = qd_detect_arch(slot->dir, error, sizeof error);
+    const qd_provider_policy *pol = qd_provider_policy_for_arch(slot->arch);
+    if (i && slot->dflash[0] && !pol->supports_dflash)
+      return usage_exit("--alt-dflash requires a Qwen4 alternate");
+    if (slot->arch != QD_ARCH_UNKNOWN) {
+      if (pol->reject_loop_sidecar) {
+        char loop[4096];
+        snprintf(loop, sizeof loop, "%s/loop/config.json", slot->dir);
+        if (access(loop, F_OK) == 0)
+          return usage_exit("ACE loop models require quench-music or quench-generate");
+      }
+      if (!pol->supports_nvfp4) {
+        if ((!i || specified[CACHE_KV][i]) && slot->cache.kv_cache_q4) {
+          char msg[128];
+          snprintf(msg, sizeof msg, "%s requires --kv-cache bf16", pol->display_name);
+          return usage_exit(msg);
+        }
+        slot->cache.kv_cache_q4 = 0;
+      }
+    }
+    if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])
       slot->cache.kv_cache_q4 = tune_default_nvfp4();
     if (!slot->cache.capacity)
-      slot->cache.capacity = slot->arch == QD_ARCH_QWEN4 && slot->cache.kv_cache_q4
+      slot->cache.capacity = pol->supports_tuning && slot->cache.kv_cache_q4
                                  ? tune_qwen4_capacity(slot->dir, slot->dflash, cfg.tune)
-                                 : 65536;
-    cfg.models[i].vision = qv_probe(cfg.models[i].arch, cfg.models[i].dir);
+                                 : pol->default_capacity;
+    slot->vision = qv_probe(slot->arch, slot->dir);
     const char *backend = getenv("QUENCH_VISION_BACKEND");
-    cfg.models[i].vision.metal = !backend || strcmp(backend, "cpu");
+    slot->vision.metal = !backend || strcmp(backend, "cpu");
     for (uint32_t j = 0; j < i; ++j)
-      if (!strcmp(cfg.models[i].name, cfg.models[j].name))
+      if (!strcmp(slot->name, cfg.models[j].name))
         return usage_exit("duplicate model name");
   }
   server s = {.cfg = &cfg, .active = 0};
@@ -1543,9 +1540,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
+  const qd_provider_policy *primary_pol =
+      qd_provider_policy_for_arch(cfg.models[0].arch);
   say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
       cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].cache.capacity,
-      cfg.reuse && cfg.models[0].arch != QD_ARCH_QWEN35 ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+      cfg.reuse && primary_pol->supports_reuse ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count,
       cfg.model_count == 1 ? "" : "s", now() - t0);
   worker_args work = {&s, listener};
