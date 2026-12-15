@@ -1,0 +1,128 @@
+// Pure-CPU unit tests for src/inkling2_park.c (snapshots + bounded LRU parking).
+#include "../src/inkling2_park.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *g_bufs[128];
+static void *mock_data(unsigned idx) { return g_bufs[idx]; }
+
+typedef struct {
+  uint8_t local[32];
+  uint8_t global[128];
+  int resets;
+} mock_ds;
+
+static uint64_t ds_gb(void *ctx, uint32_t len) { (void)ctx; return (uint64_t)len * 4u; }
+static void ds_cl(void *ctx, uint8_t *buf, int save) {
+  mock_ds *d = ctx;
+  if (save) memcpy(buf, d->local, sizeof d->local);
+  else memcpy(d->local, buf, sizeof d->local);
+}
+static void ds_cg(void *ctx, uint8_t *buf, uint32_t len, int save) {
+  mock_ds *d = ctx;
+  if (save) memcpy(buf, d->global, (size_t)len * 4u);
+  else memcpy(d->global, buf, (size_t)len * 4u);
+}
+static void ds_rs(void *ctx) { ((mock_ds *)ctx)->resets++; }
+
+int main(void) {
+  // Tiny 2-visit synthetic layout: visit 0 sliding, visit 1 global.
+  ink_config cfg = {
+      .hidden = 4, .layers = 2, .vocab_size = 16, .unpadded_vocab = 16,
+      .n_heads = 2, .n_kv = 2, .head_dim = 4, .window = 8, .ring_cap = 16,
+      .num_visits = 2, .visit_phys = {0, 1}, .visit_pass = {0, 0},
+      .layer_is_sliding = {1, 0},
+  };
+  uint32_t cap = 32, rb = 8;
+  size_t kv_conv_sz = 3u * cfg.n_kv * cfg.head_dim * 4u;
+  size_t h_conv_sz = 3u * cfg.hidden * 4u;
+  size_t slide_sz = (size_t)cfg.n_kv * cfg.ring_cap * rb;
+  size_t glob_sz = (size_t)cfg.n_kv * cap * rb;
+
+  ink_visit_state vs[2];
+  unsigned next_id = 1;
+  for (int v = 0; v < 2; ++v) {
+    size_t kv_sz = v == 0 ? slide_sz : glob_sz;
+    vs[v].k_cache = next_id; g_bufs[next_id++] = calloc(1, kv_sz);
+    vs[v].v_cache = next_id; g_bufs[next_id++] = calloc(1, kv_sz);
+    vs[v].conv_k = next_id; g_bufs[next_id++] = calloc(1, kv_conv_sz);
+    vs[v].conv_v = next_id; g_bufs[next_id++] = calloc(1, kv_conv_sz);
+    vs[v].conv_attn = next_id; g_bufs[next_id++] = calloc(1, h_conv_sz);
+    vs[v].conv_mlp = next_id; g_bufs[next_id++] = calloc(1, h_conv_sz);
+  }
+
+  mock_ds ds = {0};
+  ink_dspark_hooks dsh = {&ds, sizeof ds.local, ds_gb, ds_cl, ds_cg, ds_rs};
+
+  ink_park_store st;
+  // 1-slot park budget to test atomic swap without self-eviction!
+  assert(ink_park_init(&st, &cfg, cap, rb, 1, 1ull << 20, 4) == 0);
+
+  // Conv A: [10, 11, 12, 13, 14] + gen [15, 16] -> live_len = 6 ([10..15])
+  uint32_t a1[5] = {10, 11, 12, 13, 14};
+  uint32_t a_gen[2] = {15, 16};
+  uint16_t a_logits[16];
+  for (int i = 0; i < 16; ++i) a_logits[i] = (uint16_t)(100 + i);
+  memset(g_bufs[vs[0].conv_k], 0xAA, kv_conv_sz);
+  memset(g_bufs[vs[0].k_cache], 0xAB, slide_sz);
+  memset(g_bufs[vs[1].k_cache], 0xAC, glob_sz);
+  memset(ds.local, 0xAD, sizeof ds.local);
+  memset(ds.global, 0xAE, sizeof ds.global);
+
+  ink_park_take_snapshot(&st, vs, mock_data, &dsh, a1, 5, 15, a_logits);
+  ink_park_record_live(&st, a1, 5, a_gen, 2, 6);
+  assert(st.live_len == 6);
+
+  // Exact replay of a1 hits snapshot with logits.
+  ink_resume_info ri;
+  memset(g_bufs[vs[0].conv_k], 0, kv_conv_sz);
+  ink_park_resume(&st, vs, mock_data, &dsh, a1, 5, &ri);
+  assert(ri.reuse_source == QD_REUSE_EXACT && ri.from == 5 && ri.have_first &&
+         ri.first == 15 && ri.exact_logits && ri.exact_logits[7] == 107);
+  assert(((uint8_t *)g_bufs[vs[0].conv_k])[0] == 0xAA);
+
+  // Switch to Conv B: [20, 21, 22, 23, 24] -> parks Conv A!
+  uint32_t b1[5] = {20, 21, 22, 23, 24};
+  uint32_t b_gen[2] = {25, 26};
+  ink_park_resume(&st, vs, mock_data, &dsh, b1, 5, &ri);
+  assert(ri.reuse_source == QD_REUSE_NONE && ri.from == 0);
+  uint32_t pcnt = 0;
+  assert(ink_park_total(&st, &pcnt) > 0 && pcnt == 1);
+
+  // Write Conv B state and record live.
+  ink_park_reset_conv(&st, vs, mock_data, &dsh);
+  assert(ds.resets == 1);
+  memset(g_bufs[vs[0].conv_k], 0xBB, kv_conv_sz);
+  memset(g_bufs[vs[0].k_cache], 0xBC, slide_sz);
+  memset(g_bufs[vs[1].k_cache], 0xBD, glob_sz);
+  memset(ds.local, 0xBE, sizeof ds.local);
+  memset(ds.global, 0xBF, sizeof ds.global);
+  ink_park_record_live(&st, b1, 5, b_gen, 2, 6);
+
+  // Return to Conv A extension [10..15, 99] -> atomic 1-slot swap restores A and parks B!
+  uint32_t a2[7] = {10, 11, 12, 13, 14, 15, 99};
+  ink_park_resume(&st, vs, mock_data, &dsh, a2, 7, &ri);
+  assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 6);
+  assert(((uint8_t *)g_bufs[vs[0].conv_k])[0] == 0xAA);
+  assert(((uint8_t *)g_bufs[vs[0].k_cache])[0] == 0xAB);
+  assert(((uint8_t *)g_bufs[vs[1].k_cache])[0] == 0xAC);
+  assert(ds.local[0] == 0xAD && ds.global[0] == 0xAE);
+  assert(ink_park_total(&st, &pcnt) > 0 && pcnt == 1);
+
+  // Return to Conv B extension [20..25, 88] -> restores B from the single slot!
+  uint32_t b2[7] = {20, 21, 22, 23, 24, 25, 88};
+  ink_park_resume(&st, vs, mock_data, &dsh, b2, 7, &ri);
+  assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 6);
+  assert(((uint8_t *)g_bufs[vs[0].conv_k])[0] == 0xBB);
+  assert(((uint8_t *)g_bufs[vs[0].k_cache])[0] == 0xBC);
+  assert(((uint8_t *)g_bufs[vs[1].k_cache])[0] == 0xBD);
+  assert(ds.local[0] == 0xBE && ds.global[0] == 0xBF);
+
+  ink_park_free(&st);
+  for (unsigned i = 1; i < next_id; ++i) free(g_bufs[i]);
+  puts("inkling2_park_test: all checks passed");
+  return 0;
+}

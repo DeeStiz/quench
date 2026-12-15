@@ -1,7 +1,7 @@
 # ACE-Music stage output heads as engine head restrictions (src/ace_head.*):
 # the restriction each LM stage applies through qd_engine_set_head. CPU only;
 # build/quench-music links it with the pipeline.
-ACE_HEAD_SOURCES := src/ace_head.c src/ace_contract.c src/tokenizer.c
+ACE_HEAD_SOURCES := src/ace_head.c src/ace_contract.c $(TOKENIZER_SOURCES)
 ACE_HEAD_OBJECTS = $(call qd_objects,$(ACE_HEAD_SOURCES))
 
 # Every ID of a 280,845-logit head (the ACE LM's) against ace_head_allows,

@@ -28,7 +28,10 @@ all: build/quench build/quench-generate build/quench-server
 # units. Keep the inspector and the CLI tools usable without Apple frameworks.
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
-CHAT := $(OBJ)/src/chat.o $(OBJ)/src/tokenizer.o
+TOKENIZER_SOURCES := src/tokenizer.c src/tokenizer_hf.c
+TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
+CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c
+CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 APPLE_LIBS := -framework Foundation -framework Metal
 STRICT = $(filter-out -Wconversion,$(CFLAGS)) -Werror
@@ -48,7 +51,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
 
 build/quench: $(OBJ)/src/inspect.o $(CHECKPOINT)
-build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(OBJ)/src/tokenizer.o
+build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
 build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
 build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(CHECKPOINT)
@@ -131,11 +134,11 @@ build/router.air: src/router.metal Makefile | build
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
 
-STAGE_AIR = build/hc_short.air build/stages.air build/packed.air build/delta.air build/sparse.air build/staged.air build/dense_attention.air build/weight_touch.air build/ple.air build/vocabulary.air build/forward_state.air build/mtp.air build/dflash.air build/kv_attention.air build/quant_decode.air build/dspark.air build/inkling2.air build/nemotron_h.air
+STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/weight_touch.air build/vocabulary.air build/kv_attention.air build/quant_decode.air
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/decode_build.c src/decode_loop.c src/dflash.c src/dspark.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c src/engine.c src/inkling2.c src/nemotron_h.c src/nemotron_h_config.c
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A
@@ -166,16 +169,6 @@ $(STAGE_AIR): build/%.air: src/%.metal Makefile | build
 
 # Include only files produced by a previous successful compilation.
 -include $(wildcard $(OBJ)/src/*.o.d $(OBJ)/tests/*.o.d build/*.air.d)
-
-# CPU-only manifest validation uses the pinned pack on the model host.
-NEMOTRON_H_MODEL ?= $(HOME)/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit
-.PHONY: nemotron-h-manifest
-nemotron-h-manifest: build/nemotron_h_manifest_cli
-	build/nemotron_h_manifest_cli "$(NEMOTRON_H_MODEL)"
-
-.PHONY: nemotron-h-chat-test
-nemotron-h-chat-test: build/tokenizer_cli build/chat_cli
-	$(PYTHON) tests/nemotron_h_chat_test.py "$(NEMOTRON_H_MODEL)"
 
 build/stages.metallib: $(STAGE_AIR)
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $^

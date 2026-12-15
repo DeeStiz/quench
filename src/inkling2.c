@@ -3,6 +3,8 @@
 // (stage_device.m), hazard barrier planner (decode_graph.c), and safetensors
 // loader (checkpoint.c / checkpoint_bind.c).
 #include "inkling2.h"
+#include "inkling2_config.h"
+#include "inkling2_park.h"
 
 #include "checkpoint.h"
 #include "decode_graph.h"
@@ -11,7 +13,6 @@
 #include "target_sampling.h"
 
 #include <dispatch/dispatch.h>
-#include <jansson.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -48,18 +49,12 @@ double stage_warm_residency(void);
 int stage_profiling(void);
 
 enum {
-  INK_MAX_LAYERS = 32,
-  INK_MAX_VISITS = 64,
   INK_MAX_OPS = 4096,
   INK_VARIANTS = 256,
-  INK_RING_PAD = 8, // extra slots in sliding ring buffer so R<=8 rollback never overwrites live window
   INK_COPY_TABLE = 1 << 18,
   INK_COPY_LIMIT = 7,
   INK_COPY_MISSES = 2,
   INK_COPY_PAUSE = 8,
-  INK_SNAPSHOTS = 4,
-  INK_MAX_PARKED = 16,
-  INK_PARK_MIN = 1024,
 };
 
 typedef struct {
@@ -94,11 +89,7 @@ typedef struct {
   uint32_t dw, ds, ds2; // down_proj
 } ink_layer;
 
-typedef struct {
-  uint32_t k_cache, v_cache; // sliding: [8, ring_cap, 128] BF16; global: [8, capacity, 128] BF16
-  uint32_t conv_k, conv_v, conv_attn, conv_mlp; // FP32 [3, C]
-  uint32_t snap_k, snap_v, snap_attn, snap_mlp; // FP32 [8, 3, C] (when batch)
-} visit_state;
+typedef ink_visit_state visit_state;
 
 typedef struct {
   uint64_t size;
@@ -123,34 +114,14 @@ typedef struct {
 } ink_copier;
 
 typedef struct {
-  uint32_t *ids, len, first;
-  uint8_t *conv_data;    // all 48 visits' 4 conv states (3.66 MiB)
-  uint8_t *sliding_data; // all sliding visits' KV ring buffers (up to ~161 MiB)
-  uint8_t *dspark_local; // optional DSpark local ring KV + last_taps (~8.4 MiB)
-  uint16_t *logits;      // last row logits (unpadded_vocab * 2 B)
-  int has_logits, valid;
-  uint64_t tick;
-} ink_snapshot;
-
-typedef struct {
-  uint32_t *ids, len;
-  uint8_t *conv_data;
-  uint8_t *sliding_data;
-  uint8_t *global_data;   // 8 global visits' K+V for [0..len)
-  uint8_t *dspark_local;  // optional DSpark local ring KV + last_taps
-  uint8_t *dspark_global; // optional DSpark global KV for [0..len)
-  uint64_t bytes, tick;
-  int valid;
-} ink_parked;
-
-typedef struct {
   qd_engine_options options;
   qd_weights *backbone;
   int opened, used, failed;
   double bind_s, prewarm_s;
   uint32_t prewarm_variants;
 
-  // Architecture config from config.json:
+  // Architecture config from config.json (loaded by inkling2_config.c):
+  ink_config cfg;
   uint32_t hidden, layers, vocab_size, unpadded_vocab;
   uint32_t n_heads, n_kv, head_dim, d_rel, rel_extent, window, ring_cap;
   uint32_t n_experts, top_k, inter_size, attn_res_block;
@@ -204,12 +175,8 @@ typedef struct {
   qd_candidate *cands;
   double *probs;
 
-  // Prefix reuse & parking:
-  uint32_t *live, live_len;
-  uint64_t conv_bytes, sliding_bytes;
-  ink_snapshot snaps[INK_SNAPSHOTS];
-  ink_parked parks[INK_MAX_PARKED];
-  uint64_t reuse_tick;
+  // Prefix reuse & parking (inkling2_park.c):
+  ink_park_store park;
   uint32_t *chunks;
   double *chunk_s;
 
@@ -1313,225 +1280,34 @@ static uint32_t draw_from_logits(ink_engine *e, const uint16_t *logits,
   return qd_target_pick(row, NULL, sample_u(e->sample.seed, index, 0), 0);
 }
 
-// ---- State reset, snapshots & parking --------------------------------------
+// ---- State reset, snapshots & parking (delegated to inkling2_park.c) -------
+
+static uint64_t ds_hook_global_bytes(void *ctx, uint32_t len) {
+  return qd_dspark_global_bytes((qd_dspark *)ctx, len);
+}
+static void ds_hook_copy_local(void *ctx, uint8_t *buf, int save) {
+  qd_dspark_copy_local((qd_dspark *)ctx, buf, save);
+}
+static void ds_hook_copy_global(void *ctx, uint8_t *buf, uint32_t len, int save) {
+  qd_dspark_copy_global((qd_dspark *)ctx, buf, len, save);
+}
+static void ds_hook_reset(void *ctx) { qd_dspark_reset((qd_dspark *)ctx); }
+
+static ink_dspark_hooks dspark_hooks(const ink_engine *e) {
+  return (ink_dspark_hooks){
+      .ctx = e->dspark,
+      .local_bytes = e->ds_local_bytes,
+      .global_bytes = ds_hook_global_bytes,
+      .copy_local = ds_hook_copy_local,
+      .copy_global = ds_hook_copy_global,
+      .reset = ds_hook_reset,
+  };
+}
 
 static void reset_conv_state(ink_engine *e) {
-  size_t kv_sz = (size_t)3u * e->n_kv * e->head_dim * 4u;
-  size_t h_sz = (size_t)3u * e->hidden * 4u;
-  for (uint32_t v = 0; v < e->num_visits; ++v) {
-    memset(stage_data(e->state[v].conv_k), 0, kv_sz);
-    memset(stage_data(e->state[v].conv_v), 0, kv_sz);
-    memset(stage_data(e->state[v].conv_attn), 0, h_sz);
-    memset(stage_data(e->state[v].conv_mlp), 0, h_sz);
-  }
+  ink_dspark_hooks ds = dspark_hooks(e);
+  ink_park_reset_conv(&e->park, e->state, stage_data, e->dspark ? &ds : NULL);
   e->pos = 0;
-  qd_dspark_reset(e->dspark);
-}
-
-static void copy_conv_all(ink_engine *e, uint8_t *buf, int save) {
-  size_t kv_sz = (size_t)3u * e->n_kv * e->head_dim * 4u;
-  size_t h_sz = (size_t)3u * e->hidden * 4u;
-  uint8_t *p = buf;
-  for (uint32_t v = 0; v < e->num_visits; ++v) {
-    void *a = stage_data(e->state[v].conv_k);
-    void *b = stage_data(e->state[v].conv_v);
-    void *c = stage_data(e->state[v].conv_attn);
-    void *d = stage_data(e->state[v].conv_mlp);
-    if (save) {
-      memcpy(p, a, kv_sz); p += kv_sz;
-      memcpy(p, b, kv_sz); p += kv_sz;
-      memcpy(p, c, h_sz);  p += h_sz;
-      memcpy(p, d, h_sz);  p += h_sz;
-    } else {
-      memcpy(a, p, kv_sz); p += kv_sz;
-      memcpy(b, p, kv_sz); p += kv_sz;
-      memcpy(c, p, h_sz);  p += h_sz;
-      memcpy(d, p, h_sz);  p += h_sz;
-    }
-  }
-}
-
-static void copy_sliding_all(ink_engine *e, uint8_t *buf, int save) {
-  size_t one = (size_t)e->n_kv * e->ring_cap * kv_row_bytes(e);
-  uint8_t *p = buf;
-  for (uint32_t v = 0; v < e->num_visits; ++v) {
-    if (!e->layer[e->visit_phys[v]].is_sliding)
-      continue;
-    void *k = stage_data(e->state[v].k_cache);
-    void *val = stage_data(e->state[v].v_cache);
-    if (save) {
-      memcpy(p, k, one);   p += one;
-      memcpy(p, val, one); p += one;
-    } else {
-      memcpy(k, p, one);   p += one;
-      memcpy(val, p, one); p += one;
-    }
-  }
-}
-
-static uint64_t global_kv_bytes(const ink_engine *e, uint32_t len) {
-  uint32_t gcount = 0;
-  for (uint32_t v = 0; v < e->num_visits; ++v)
-    if (!e->layer[e->visit_phys[v]].is_sliding)
-      ++gcount;
-  return (uint64_t)gcount * 2u * e->n_kv * len * kv_row_bytes(e);
-}
-
-static void copy_global_kv(ink_engine *e, uint8_t *buf, uint32_t len, int save) {
-  uint32_t rb = kv_row_bytes(e);
-  size_t head_stride = (size_t)e->options.capacity * rb;
-  size_t copy_bytes = (size_t)len * rb;
-  uint8_t *p = buf;
-  for (uint32_t v = 0; v < e->num_visits; ++v) {
-    if (e->layer[e->visit_phys[v]].is_sliding)
-      continue;
-    uint8_t *kb = stage_data(e->state[v].k_cache);
-    uint8_t *vb = stage_data(e->state[v].v_cache);
-    for (uint32_t h = 0; h < e->n_kv; ++h) {
-      if (save) {
-        memcpy(p, kb + h * head_stride, copy_bytes); p += copy_bytes;
-        memcpy(p, vb + h * head_stride, copy_bytes); p += copy_bytes;
-      } else {
-        memcpy(kb + h * head_stride, p, copy_bytes); p += copy_bytes;
-        memcpy(vb + h * head_stride, p, copy_bytes); p += copy_bytes;
-      }
-    }
-  }
-}
-
-static void forget_reuse(ink_engine *e) {
-  e->live_len = 0;
-  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i)
-    e->snaps[i].valid = 0;
-}
-
-static void drop_park(ink_parked *p) {
-  free(p->ids);
-  free(p->conv_data);
-  free(p->sliding_data);
-  free(p->global_data);
-  free(p->dspark_local);
-  free(p->dspark_global);
-  memset(p, 0, sizeof *p);
-}
-
-static uint64_t parked_total(const ink_engine *e, uint32_t *count) {
-  uint64_t bytes = 0;
-  uint32_t n = 0;
-  for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
-    if (e->parks[i].valid)
-      bytes += e->parks[i].bytes, ++n;
-  if (count)
-    *count = n;
-  return bytes;
-}
-
-static void take_snapshot(ink_engine *e, const uint32_t *ids, uint32_t len,
-                          uint32_t first, const uint16_t *logits) {
-  ink_snapshot *slot = &e->snaps[0];
-  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
-    if (!e->snaps[i].valid) {
-      slot = &e->snaps[i];
-      break;
-    }
-    if (e->snaps[i].tick < slot->tick)
-      slot = &e->snaps[i];
-  }
-  free(slot->ids);
-  slot->ids = malloc((size_t)len * sizeof(uint32_t));
-  if (!slot->conv_data)
-    slot->conv_data = malloc(e->conv_bytes);
-  if (!slot->sliding_data)
-    slot->sliding_data = malloc(e->sliding_bytes);
-  if (!slot->logits)
-    slot->logits = malloc((size_t)e->unpadded_vocab * 2u);
-  if (e->dspark && !slot->dspark_local)
-    slot->dspark_local = malloc(e->ds_local_bytes);
-  if (!slot->ids || !slot->conv_data || !slot->sliding_data || !slot->logits ||
-      (e->dspark && !slot->dspark_local)) {
-    slot->valid = 0;
-    return;
-  }
-  memcpy(slot->ids, ids, (size_t)len * sizeof(uint32_t));
-  copy_conv_all(e, slot->conv_data, 1);
-  copy_sliding_all(e, slot->sliding_data, 1);
-  if (e->dspark)
-    qd_dspark_copy_local(e->dspark, slot->dspark_local, 1);
-  if (logits) {
-    memcpy(slot->logits, logits, (size_t)e->unpadded_vocab * 2u);
-    slot->has_logits = 1;
-  } else {
-    slot->has_logits = 0;
-  }
-  slot->len = len;
-  slot->first = first;
-  slot->tick = ++e->reuse_tick;
-  slot->valid = 1;
-}
-
-static void park_live(ink_engine *e) {
-  if (!e->options.park_count || !e->options.park_bytes ||
-      e->live_len < INK_PARK_MIN)
-    return;
-  uint64_t gbytes = global_kv_bytes(e, e->live_len);
-  uint64_t ds_gbytes = qd_dspark_global_bytes(e->dspark, e->live_len);
-  uint64_t need =
-      e->conv_bytes + e->sliding_bytes + gbytes + e->ds_local_bytes + ds_gbytes +
-      (uint64_t)e->live_len * sizeof(uint32_t);
-  if (need > e->options.park_bytes)
-    return;
-  uint32_t limit = e->options.park_count < INK_MAX_PARKED
-                       ? e->options.park_count
-                       : INK_MAX_PARKED;
-  for (;;) {
-    uint32_t cnt = 0;
-    uint64_t used = parked_total(e, &cnt);
-    if (cnt < limit && used + need <= e->options.park_bytes)
-      break;
-    int oldest = -1;
-    for (uint32_t i = 0; i < limit; ++i)
-      if (e->parks[i].valid &&
-          (oldest < 0 || e->parks[i].tick < e->parks[oldest].tick))
-        oldest = (int)i;
-    if (oldest < 0)
-      return;
-    drop_park(&e->parks[oldest]);
-  }
-  int slot = -1;
-  for (uint32_t i = 0; i < limit; ++i)
-    if (!e->parks[i].valid) {
-      slot = (int)i;
-      break;
-    }
-  if (slot < 0)
-    return;
-  ink_parked *p = &e->parks[slot];
-  p->ids = malloc((size_t)e->live_len * sizeof(uint32_t));
-  p->conv_data = malloc(e->conv_bytes);
-  p->sliding_data = malloc(e->sliding_bytes);
-  p->global_data = malloc(gbytes);
-  if (e->dspark) {
-    p->dspark_local = malloc(e->ds_local_bytes);
-    p->dspark_global = ds_gbytes ? malloc(ds_gbytes) : NULL;
-  }
-  if (!p->ids || !p->conv_data || !p->sliding_data || !p->global_data ||
-      (e->dspark && (!p->dspark_local || (ds_gbytes && !p->dspark_global)))) {
-    drop_park(p);
-    return;
-  }
-  memcpy(p->ids, e->live, (size_t)e->live_len * sizeof(uint32_t));
-  copy_conv_all(e, p->conv_data, 1);
-  copy_sliding_all(e, p->sliding_data, 1);
-  copy_global_kv(e, p->global_data, e->live_len, 1);
-  if (e->dspark) {
-    qd_dspark_copy_local(e->dspark, p->dspark_local, 1);
-    if (ds_gbytes)
-      qd_dspark_copy_global(e->dspark, p->dspark_global, e->live_len, 1);
-  }
-  p->len = e->live_len;
-  p->bytes = need;
-  p->tick = ++e->reuse_tick;
-  p->valid = 1;
 }
 
 // ---- Forward runners (prefill + decode/verify loop) ------------------------
@@ -1901,95 +1677,43 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
 // ---- Adapter lifecycle: open / close / generate / stream -------------------
 
 static int load_config(ink_engine *e, const char *directory) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", directory);
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  json_t *tc = root ? json_object_get(root, "text_config") : NULL;
-  if (!json_is_object(tc)) {
-    json_decref(root);
-    return fail(e->error, sizeof e->error, "missing text_config in %s", path);
-  }
-  e->hidden = (uint32_t)json_integer_value(json_object_get(tc, "hidden_size"));
-  e->layers = (uint32_t)json_integer_value(json_object_get(tc, "num_hidden_layers"));
-  e->vocab_size = (uint32_t)json_integer_value(json_object_get(tc, "vocab_size"));
-  json_t *uv = json_object_get(tc, "unpadded_vocab_size");
-  e->unpadded_vocab = uv ? (uint32_t)json_integer_value(uv) : e->vocab_size;
-  e->n_heads = (uint32_t)json_integer_value(json_object_get(tc, "num_attention_heads"));
-  e->n_kv = (uint32_t)json_integer_value(json_object_get(tc, "num_key_value_heads"));
-  e->head_dim = (uint32_t)json_integer_value(json_object_get(tc, "head_dim"));
-  e->d_rel = (uint32_t)json_integer_value(json_object_get(tc, "d_rel"));
-  e->rel_extent = (uint32_t)json_integer_value(json_object_get(tc, "rel_extent"));
-  e->window = (uint32_t)json_integer_value(json_object_get(tc, "sliding_window_size"));
-  // Ring buffer must hold the entire live sliding window PLUS every new row
-  // written in a single prefill chunk (or R<=8 speculative verify block) so
-  // ink_prepare_heads_append never overwrites live keys before attention reads
-  // them or collides modulo ring_cap within a chunk.
-  uint32_t ring_pad =
-      e->options.chunk > INK_RING_PAD ? e->options.chunk : INK_RING_PAD;
-  e->ring_cap = e->window + ring_pad;
-  e->n_experts = (uint32_t)json_integer_value(json_object_get(tc, "n_routed_experts"));
-  e->top_k = (uint32_t)json_integer_value(json_object_get(tc, "num_experts_per_tok"));
-  e->inter_size = (uint32_t)json_integer_value(json_object_get(tc, "intermediate_size"));
-  e->attn_res_block =
-      (uint32_t)json_integer_value(json_object_get(tc, "n_layers_per_attn_res_block"));
-  e->log_floor = (uint32_t)json_integer_value(json_object_get(tc, "log_scaling_n_floor"));
-  e->eps = (float)json_number_value(json_object_get(tc, "rms_norm_eps"));
-  e->qk_clip = (float)json_number_value(json_object_get(tc, "qk_l2_clip_threshold"));
-  e->rel_clip = (float)json_number_value(json_object_get(tc, "rel_l2_clip_threshold"));
-  e->route_scale = (float)json_number_value(json_object_get(tc, "route_scale"));
-  e->logit_cap = (float)json_number_value(json_object_get(tc, "final_logit_softcapping"));
-
-  json_t *lc = json_object_get(tc, "loop_config");
-  if (json_is_object(lc)) {
-    e->core_start = (uint32_t)json_integer_value(json_object_get(lc, "core_start"));
-    e->core_end = (uint32_t)json_integer_value(json_object_get(lc, "core_end"));
-    e->num_passes = (uint32_t)json_integer_value(json_object_get(lc, "num_passes"));
-    e->gate_rank = (uint32_t)json_integer_value(json_object_get(lc, "gate_rank"));
-  } else {
-    e->core_start = e->core_end = e->layers;
-    e->num_passes = 1;
-    e->gate_rank = 64;
-  }
-
-  if (e->layers == 0 || e->layers > INK_MAX_LAYERS || e->hidden != 2304 ||
-      e->n_heads != 24 || e->n_kv != 8 || e->head_dim != 128 || e->d_rel != 16 ||
-      e->n_experts != 128 || e->top_k != 8) {
-    json_decref(root);
-    return fail(e->error, sizeof e->error, "unsupported Inkling2 dimensions");
-  }
-
-  // Mark sliding layers from local_layer_ids (default: (i+1)%6 != 0).
-  json_t *local_ids = json_object_get(tc, "local_layer_ids");
-  if (json_is_array(local_ids)) {
-    for (size_t i = 0; i < json_array_size(local_ids); ++i) {
-      uint32_t lid = (uint32_t)json_integer_value(json_array_get(local_ids, i));
-      if (lid < e->layers)
-        e->layer[lid].is_sliding = 1;
-    }
-  } else {
-    for (uint32_t i = 0; i < e->layers; ++i)
-      e->layer[i].is_sliding = ((i + 1) % 6 != 0);
-  }
-  json_decref(root);
-
+  if (ink_config_load(&e->cfg, directory, e->options.chunk, e->error,
+                      sizeof e->error))
+    return -1;
+  const ink_config *c = &e->cfg;
+  e->hidden = c->hidden;
+  e->layers = c->layers;
+  e->vocab_size = c->vocab_size;
+  e->unpadded_vocab = c->unpadded_vocab;
+  e->n_heads = c->n_heads;
+  e->n_kv = c->n_kv;
+  e->head_dim = c->head_dim;
+  e->d_rel = c->d_rel;
+  e->rel_extent = c->rel_extent;
+  e->window = c->window;
+  e->ring_cap = c->ring_cap;
+  e->n_experts = c->n_experts;
+  e->top_k = c->top_k;
+  e->inter_size = c->inter_size;
+  e->attn_res_block = c->attn_res_block;
+  e->core_start = c->core_start;
+  e->core_end = c->core_end;
+  e->num_passes = c->num_passes;
+  e->gate_rank = c->gate_rank;
+  e->log_floor = c->log_floor;
+  e->eps = c->eps;
+  e->qk_clip = c->qk_clip;
+  e->rel_clip = c->rel_clip;
+  e->route_scale = c->route_scale;
+  e->logit_cap = c->logit_cap;
+  e->num_visits = c->num_visits;
+  memcpy(e->visit_phys, c->visit_phys, sizeof e->visit_phys);
+  memcpy(e->visit_pass, c->visit_pass, sizeof e->visit_pass);
   for (uint32_t i = 0; i < e->layers; ++i) {
-    e->layer[i].is_loop = (i >= e->core_start && i < e->core_end);
-    e->layer[i].is_boundary = (i % e->attn_res_block == 0);
+    e->layer[i].is_sliding = c->layer_is_sliding[i];
+    e->layer[i].is_loop = c->layer_is_loop[i];
+    e->layer[i].is_boundary = c->layer_is_boundary[i];
   }
-
-  // Build 48-visit schedule: [0..core_start-1], [core_start..core_end-1] x num_passes, [core_end..layers-1].
-  uint32_t v = 0;
-  for (uint32_t l = 0; l < e->core_start; ++l)
-    e->visit_phys[v] = l, e->visit_pass[v++] = 0;
-  for (uint32_t p = 0; p < e->num_passes; ++p)
-    for (uint32_t l = e->core_start; l < e->core_end; ++l)
-      e->visit_phys[v] = l, e->visit_pass[v++] = p;
-  for (uint32_t l = e->core_end; l < e->layers; ++l)
-    e->visit_phys[v] = l, e->visit_pass[v++] = 0;
-  if (v > INK_MAX_VISITS)
-    return fail(e->error, sizeof e->error, "too many Inkling2 visits (%u)", v);
-  e->num_visits = v;
   return 0;
 }
 
@@ -2137,8 +1861,6 @@ static int alloc_state(ink_engine *e) {
   size_t slide_sz = (size_t)e->n_kv * e->ring_cap * rb;
   size_t glob_sz = (size_t)e->n_kv * e->options.capacity * rb;
 
-  e->conv_bytes = 0;
-  e->sliding_bytes = 0;
   for (uint32_t v = 0; v < e->num_visits; ++v) {
     visit_state *st = &e->state[v];
     int sliding = e->layer[e->visit_phys[v]].is_sliding;
@@ -2152,9 +1874,6 @@ static int alloc_state(ink_engine *e) {
     if (!st->k_cache || !st->v_cache || !st->conv_k || !st->conv_v ||
         !st->conv_attn || !st->conv_mlp)
       return -1;
-    e->conv_bytes += 2u * kv_conv_sz + 2u * h_conv_sz;
-    if (sliding)
-      e->sliding_bytes += 2u * slide_sz;
     if (e->options.batch_verify) {
       st->snap_k = alloc_zero_buf(e, 8u * kv_conv_sz);
       st->snap_v = alloc_zero_buf(e, 8u * kv_conv_sz);
@@ -2187,12 +1906,13 @@ static int alloc_state(ink_engine *e) {
   e->seen = calloc(e->unpadded_vocab / 8u + 1u, 1);
   e->cands = malloc(2ull * e->unpadded_vocab * sizeof *e->cands);
   e->probs = malloc((size_t)e->unpadded_vocab * sizeof *e->probs);
-  e->live = malloc((size_t)e->options.capacity * sizeof(uint32_t));
   e->ops = calloc(INK_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof(uint32_t));
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof(double));
-  if (!e->seen || !e->cands || !e->probs || !e->live || !e->ops || !e->chunks ||
-      !e->chunk_s)
+  if (!e->seen || !e->cands || !e->probs || !e->ops || !e->chunks ||
+      !e->chunk_s ||
+      ink_park_init(&e->park, &e->cfg, e->options.capacity, rb,
+                    e->options.park_count, e->options.park_bytes, 0))
     return fail(e->error, sizeof e->error, "out of memory");
   return 0;
 }
@@ -2301,19 +2021,10 @@ static void inkling2_close(qd_adapter *a) {
   free(e->seen);
   free(e->cands);
   free(e->probs);
-  free(e->live);
   free(e->ops);
   free(e->chunks);
   free(e->chunk_s);
-  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
-    free(e->snaps[i].ids);
-    free(e->snaps[i].conv_data);
-    free(e->snaps[i].sliding_data);
-    free(e->snaps[i].dspark_local);
-    free(e->snaps[i].logits);
-  }
-  for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
-    drop_park(&e->parks[i]);
+  ink_park_free(&e->park);
   free(e);
 }
 
@@ -2448,7 +2159,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
       return fail(e->error, sizeof e->error, "token ID outside vocabulary");
 
   e->failed = 1;
-  forget_reuse(e);
+  ink_park_forget(&e->park);
   e->sampling = 0;
   if (e->used) {
     double tr = now();
@@ -2529,97 +2240,29 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   int have_first = 0;
   r->reuse_source = QD_REUSE_NONE;
 
+  ink_dspark_hooks ds = dspark_hooks(e);
+  const ink_dspark_hooks *dsp = e->dspark ? &ds : NULL;
+
   if (q->reuse && e->used) {
-    // 1. Check live resident state first (strict prefix or exact repeat).
-    if (e->live_len > 0 && e->live_len < count &&
-        !memcmp(e->live, q->ids, (size_t)e->live_len * sizeof(uint32_t))) {
-      from = e->live_len;
-      r->reused = from;
-      r->reuse_source = QD_REUSE_LIVE;
-    } else {
-      // 2. Check exact or prefix snapshots in memory.
-      int best_s = -1;
-      for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
-        if (!e->snaps[i].valid || e->snaps[i].len > count)
-          continue;
-        if (!memcmp(e->snaps[i].ids, q->ids,
-                    (size_t)e->snaps[i].len * sizeof(uint32_t))) {
-          if (best_s < 0 || e->snaps[i].len > e->snaps[best_s].len)
-            best_s = (int)i;
-        }
-      }
-      if (best_s >= 0 && e->snaps[best_s].len == count) {
-        ink_snapshot *s = &e->snaps[best_s];
-        copy_conv_all(e, s->conv_data, 0);
-        copy_sliding_all(e, s->sliding_data, 0);
-        if (e->dspark && s->dspark_local)
-          qd_dspark_copy_local(e->dspark, s->dspark_local, 0);
-        e->pos = s->len;
-        from = s->len;
-        first = e->sampling && s->has_logits
-                    ? draw_from_logits(e, s->logits, 0)
-                    : s->first;
-        have_first = 1;
-        r->reused = from;
-        r->reuse_source = QD_REUSE_EXACT;
-      } else if (best_s >= 0) {
-        ink_snapshot *s = &e->snaps[best_s];
-        copy_conv_all(e, s->conv_data, 0);
-        copy_sliding_all(e, s->sliding_data, 0);
-        if (e->dspark && s->dspark_local)
-          qd_dspark_copy_local(e->dspark, s->dspark_local, 0);
-        e->pos = s->len;
-        from = s->len;
-        r->reused = from;
-        r->reuse_source = QD_REUSE_SNAPSHOT;
-      } else if (e->options.park_count) {
-        // 3. Check parked conversations.
-        int best_p = -1;
-        for (uint32_t i = 0; i < INK_MAX_PARKED; ++i) {
-          if (!e->parks[i].valid || e->parks[i].len >= count)
-            continue;
-          if (!memcmp(e->parks[i].ids, q->ids,
-                      (size_t)e->parks[i].len * sizeof(uint32_t))) {
-            if (best_p < 0 || e->parks[i].len > e->parks[best_p].len)
-              best_p = (int)i;
-          }
-        }
-        double tp0 = now();
-        // The selected entry can also be the eviction victim. Detach it
-        // before parking the outgoing conversation, even with one slot.
-        ink_parked selected = {0};
-        if (best_p >= 0) {
-          selected = e->parks[best_p];
-          e->parks[best_p] = (ink_parked){0};
-        }
-        if (e->live_len >= INK_PARK_MIN)
-          park_live(e);
-        forget_reuse(e);
-        if (best_p >= 0) {
-          ink_parked *p = &selected;
-          copy_conv_all(e, p->conv_data, 0);
-          copy_sliding_all(e, p->sliding_data, 0);
-          copy_global_kv(e, p->global_data, p->len, 0);
-          if (e->dspark) {
-            if (p->dspark_local)
-              qd_dspark_copy_local(e->dspark, p->dspark_local, 0);
-            if (p->dspark_global)
-              qd_dspark_copy_global(e->dspark, p->dspark_global, p->len, 0);
-          }
-          e->pos = p->len;
-          from = p->len;
-          r->reused = from;
-          r->reuse_source = QD_REUSE_PARKED;
-          drop_park(p);
-        }
-        r->park_s = now() - tp0;
-      }
+    ink_resume_info ri = {0};
+    ink_park_resume(&e->park, e->state, stage_data, dsp, q->ids, count, &ri);
+    from = ri.from;
+    r->reused = ri.from;
+    r->reuse_source = ri.reuse_source;
+    r->park_s = ri.park_s;
+    if (ri.from)
+      e->pos = ri.from;
+    if (ri.have_first) {
+      first = e->sampling && ri.exact_logits
+                  ? draw_from_logits(e, ri.exact_logits, 0)
+                  : ri.first;
+      have_first = 1;
     }
   }
 
   e->failed = 1;
   if (from == 0) {
-    forget_reuse(e);
+    ink_park_forget(&e->park);
     double tr = now();
     reset_conv_state(e);
     r->reset_s = now() - tr;
@@ -2627,9 +2270,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     // Snapshots save local state but share global KV with the live sequence.
     // A branch can overwrite both target and DSpark rows beyond the
     // reused prefix, even if the caller cancels during decode.
-    for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i)
-      if (e->snaps[i].len > from)
-        e->snaps[i].valid = 0;
+    ink_park_prune_snapshots(&e->park, from);
   }
   e->used = 1;
 
@@ -2653,7 +2294,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     r->chunk_seconds = e->chunk_s;
     const uint16_t *logits = stage_data(e->logits_buf);
     if (q->reuse)
-      take_snapshot(e, q->ids, count, first, logits);
+      ink_park_take_snapshot(&e->park, e->state, stage_data, dsp, q->ids, count,
+                             first, logits);
     if (e->sampling && logits)
       first = draw_from_logits(e, logits, 0);
   }
@@ -2679,7 +2321,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
                        q->stop_count, &gen, r->mtp);
   if (st) {
     free(out);
-    forget_reuse(e);
+    ink_park_forget(&e->park);
     return -1;
   }
 
@@ -2693,15 +2335,9 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->variants = variants_count(e);
   r->evictions = e->evictions;
   r->scratch_bytes = e->scratch_bytes;
-  if (gen > 0 && e->pos == count + gen - 1) {
-    memcpy(e->live, q->ids, (size_t)count * sizeof(uint32_t));
-    memcpy(e->live + count, out, (size_t)(gen - 1) * sizeof(uint32_t));
-    e->live_len = e->pos;
-  } else {
-    e->live_len = 0;
-  }
+  ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
   free(out);
-  r->parked_bytes = parked_total(e, &r->parked);
+  r->parked_bytes = ink_park_total(&e->park, &r->parked);
   e->failed = 0;
   return 0;
 }

@@ -75,8 +75,8 @@ mkdir -p build && clang -std=c23 -Wall -Wextra -Wconversion -Iinclude tests/stdb
 
 #### Host dependencies and conventions
 
-- **Tokenization.** `src/tokenizer.c` uses Unicode tables and model-specific splitting. Hugging Face NFC normalization uses CoreFoundation on Apple platforms. The non-Apple path rejects non-ASCII spans requiring NFC. Qwen4 does not use this normalization.
-- **Chat and tool templates.** For Qwen4, implement the pinned checkpoint encoder's formatting and test it against rendered token fixtures. Its tokenizer configuration carries no Jinja template. Adapters for models that supply a template can use a focused Jinja subset verified against that template.
+- **Tokenization.** `src/tokenizer.c` owns core tables, Unicode/NFC helpers and tiktoken loading; `src/tokenizer_hf.c` owns Hugging Face ByteLevel and Gemma 4 BPE tokenizers. Hugging Face NFC normalization uses CoreFoundation on Apple platforms. The non-Apple path rejects non-ASCII spans requiring NFC. Qwen4 does not use this normalization.
+- **Chat and provider policy.** `src/chat.c` provides shared JSON, loop-guard and stream primitives and dispatches per-architecture rendering/parsing via `qc_chat_ops` to `src/chat_qwen4.c`, `src/chat_inkling2.c`, `src/chat_nemotron_h.c`, `src/chat_qwen35.c` and `src/chat_gemma4.c`. Server-side per-architecture defaults, capabilities and validation live in the table-driven `src/provider_policy.c` rather than inline branches in `src/server_main.c`. Each LLM provider registers its sources, shaders and CPU tests in its own `mk/<provider>.mk` fragment (`mk/qwen4.mk`, `mk/inkling2.mk`, `mk/nemotron_h.mk`, `mk/qwen35.mk`, `mk/gemma4.mk`).
 - **JSON and HTTP/TLS:** Use a small C JSON parser for configs, safetensors headers, and tool schemas; in Phase 2, use Apple’s `Foundation`/`NSURLSession` (already reachable via the Objective-C bridge) or system `libcurl` for Hub range requests and downloads.
 
 ### Metal portability goals

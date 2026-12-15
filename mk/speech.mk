@@ -15,11 +15,11 @@ $(OBJ)/src/fish_audio.o: CPPFLAGS += -DACCELERATE_NEW_LAPACK
 $(OBJ)/src/fish_gpu.o $(OBJ)/src/speech_main.o $(OBJ)/src/speech_chat.o $(OBJ)/src/speech_live.o: $(OBJ)/src/%.o: src/%.m mk/speech.mk | $(OBJ)/src
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $(DEPFLAGS) -c $< -o $@
 
-build/quench-speech: build/fish.metallib $(OBJ)/src/fish_gpu.o src/speech.plist $(OBJ)/src/speech_chat.o $(OBJ)/src/speech_live.o $(OBJ)/src/speech_main.o $(FISH_OBJECTS) $(OBJ)/src/tokenizer.o $(CHECKPOINT) $(OBJ)/src/audio_io.o
+build/quench-speech: build/fish.metallib $(OBJ)/src/fish_gpu.o src/speech.plist $(OBJ)/src/speech_chat.o $(OBJ)/src/speech_live.o $(OBJ)/src/speech_main.o $(FISH_OBJECTS) $(TOKENIZER) $(CHECKPOINT) $(OBJ)/src/audio_io.o
 	$(CC) $(LDFLAGS) -Wl,-sectcreate,__TEXT,__info_plist,src/speech.plist $(filter %.o,$^) $(JSON_LIBS) $(ORT_LIBS) -lcurl -framework Foundation -framework AVFoundation -framework Accelerate -framework Metal -o $@
 
 $(OBJ)/tests/fish_test.o: CPPFLAGS += -DACCELERATE_NEW_LAPACK
-build/fish_test: $(OBJ)/src/fish_gpu.o $(OBJ)/tests/fish_test.o $(OBJ)/src/fish_model.o $(OBJ)/src/tokenizer.o $(CHECKPOINT)
+build/fish_test: $(OBJ)/src/fish_gpu.o $(OBJ)/tests/fish_test.o $(OBJ)/src/fish_model.o $(TOKENIZER) $(CHECKPOINT)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -framework Foundation -framework Accelerate -framework Metal -o $@
 
 .PHONY: speech-test
@@ -41,5 +41,5 @@ build/speech_live_test: tests/speech_live_test.m src/speech_live.m src/speech_li
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $< -framework Foundation -framework AVFoundation -o $@
 
 # Run only in an exclusive GPU window with a real converted checkpoint.
-build/fish_metal_test: $(OBJ)/tests/fish_metal_test.o $(OBJ)/src/fish_gpu.o $(OBJ)/src/fish_model.o $(OBJ)/src/tokenizer.o $(CHECKPOINT) build/fish.metallib
+build/fish_metal_test: $(OBJ)/tests/fish_metal_test.o $(OBJ)/src/fish_gpu.o $(OBJ)/src/fish_model.o $(TOKENIZER) $(CHECKPOINT) build/fish.metallib
 	$(CC) $(LDFLAGS) $(filter %.o,$^) $(JSON_LIBS) -framework Foundation -framework Metal -o $@

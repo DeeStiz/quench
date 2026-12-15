@@ -3,7 +3,7 @@ KLEIN_OBJ := $(addprefix $(OBJ)/src/,klein_tensor.o klein_text.o klein_dit.o kle
 MLX_PREFIX ?= /opt/homebrew
 $(KLEIN_OBJ): CPPFLAGS += -I$(MLX_PREFIX)/include
 
-build/quench-image: $(KLEIN_OBJ) $(OBJ)/src/flow.o $(OBJ)/src/tokenizer.o $(CHECKPOINT)
+build/quench-image: $(KLEIN_OBJ) $(OBJ)/src/flow.o $(TOKENIZER) $(CHECKPOINT)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -L$(MLX_PREFIX)/lib -lmlxc -framework Foundation -framework CoreGraphics -framework ImageIO -o $@
 
 $(OBJ)/tests/klein_cpu_test.o: CPPFLAGS += -I$(MLX_PREFIX)/include

@@ -26,8 +26,8 @@ ace-flow-test: build/flow_test.dylib build/flow_unit
 ace-timeline-test: build/ace_timeline_test.dylib
 	$(ACE_PYTHON) tests/ace_timeline_test.py $<
 
-build/ace_contract_test.dylib: src/ace_contract.c src/ace_contract.h src/ace_timeline.h src/tokenizer.c src/tokenizer.h src/unicode_tables.h src/unicode_case.h | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Werror $(JSON_CFLAGS) -dynamiclib src/ace_contract.c src/tokenizer.c $(LDFLAGS) $(JSON_LIBS) -o $@
+build/ace_contract_test.dylib: src/ace_contract.c src/ace_contract.h src/ace_timeline.h $(TOKENIZER_SOURCES) src/tokenizer.h src/tokenizer_internal.h src/unicode_tables.h src/unicode_case.h | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Werror $(JSON_CFLAGS) -dynamiclib src/ace_contract.c $(TOKENIZER_SOURCES) $(LDFLAGS) $(JSON_LIBS) -o $@
 
 ace-contract-test: build/ace_contract_test.dylib
 	$(ACE_PYTHON) tests/ace_contract_test.py $< "$(ACE_MODEL)"

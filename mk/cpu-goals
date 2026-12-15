@@ -33,6 +33,10 @@ ple-tables-test
 bench-engine-test
 gemma4-config-test
 gemma4-park-test
+inkling2-config-test
+inkling2-park-test
+nemotron-h-park-test
+provider-policy-test
 gemma4-chat-test
 speech-test
 image-test
