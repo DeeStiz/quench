@@ -32,6 +32,12 @@ PACKS = {
          "vae/ltx-2.5-video-vae-conv-bf16.safetensors", 1452269922,
          "685b06ee3d9b2039647698fc4ea33175112462fc374e2777312c907897dfce8d"),
     ),
+    "ltx-2.5-upscaler": (
+        ("unsloth/LTX-2.5-GGUF", "ac3c540c6025903784336e99b2dc179385c4c3b7",
+         "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+         995778752,
+         "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8"),
+    ),
 }
 
 

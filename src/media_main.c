@@ -48,9 +48,9 @@ static void join(char path[PATH_MAX], const char *base, const char *leaf) {
       snprintf(path, PATH_MAX, "%s/%s", base, leaf) >= PATH_MAX)
     die("invalid directory");
 }
-static bool ready(const char *path, off_t size) {
+static bool readable_file(const char *path) {
   struct stat st;
-  return !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size == size &&
+  return !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size > 0 &&
          !access(path, R_OK);
 }
 
@@ -155,8 +155,8 @@ static int usage(void) {
           "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
           "  [--weights DIR] [--image FILE] [--width W --height H] [--seed N]\n"
           "  [--seconds 1..4] [--cache-image] [--buffered-weights] [--no-prompt-cache] "
-          "[--encoder bf16|packed|q8] "
-          "[--reference-decoder] (--output NEW.png|NEW.mp4 "
+          "[--encoder bf16|packed|q8] [--sampler auto|mlx-q6|mlx-q4|mlx-mixed|sd] "
+          "[--two-stage] [--reference-decoder] (--output NEW.png|NEW.mp4 "
           "| --dry-run)\n"
           "  or: quench-media --model ltx-2.5 --batch JOBS.json "
           "[--prompt DEFAULT] [--seed N] [--dry-run] [LTX options]\n");
@@ -173,9 +173,9 @@ int main(int argc, char **argv) {
   size_t count = 0;
   int w = 0, h = 0;
   int64_t seed = 42, seconds = 0;
-  const char *encoder = NULL, *batch = NULL;
+  const char *encoder = NULL, *batch = NULL, *sampler = NULL;
   bool buffered = false, cache = true, dry = false, reference_path = false;
-  bool cache_image = false;
+  bool cache_image = false, two_stage = false;
   for (int i = 1; i < argc; i++) {
     const char *key = argv[i];
     if (!strcmp(key, "--buffered-weights")) {
@@ -184,6 +184,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(key, "--cache-image")) {
       cache_image = true;
+      continue;
+    }
+    if (!strcmp(key, "--two-stage")) {
+      two_stage = true;
       continue;
     }
     if (!strcmp(key, "--no-prompt-cache")) {
@@ -210,6 +214,13 @@ int main(int argc, char **argv) {
         encoder = LTX_PACKED;
       else if (!strcmp(value, "q8"))
         encoder = LTX_Q8;
+      else
+        return usage();
+    } else if (!strcmp(key, "--sampler")) {
+      if (!strcmp(value, "auto") || !strcmp(value, "mlx-q6") ||
+          !strcmp(value, "mlx-q4") || !strcmp(value, "mlx-mixed") ||
+          !strcmp(value, "sd"))
+        sampler = value;
       else
         return usage();
     } else if (!strcmp(key, "--batch"))
@@ -243,10 +254,12 @@ int main(int argc, char **argv) {
     return usage();
   if (batch && (!video || out || reference_path))
     return usage();
-  if (reference_path && (encoder || buffered || !cache))
+  if (reference_path && (encoder || buffered || !cache || sampler || two_stage))
     return usage();
   if (!video && (strcmp(model, "flux3-klein") || seconds || buffered ||
-                 !cache || encoder || reference_path))
+                 !cache || encoder || reference_path || sampler || two_stage))
+    return usage();
+  if (two_stage && (buffered || (sampler && !strcmp(sampler, "sd"))))
     return usage();
   if (!w)
     w = video ? 384 : 512;
@@ -254,6 +267,8 @@ int main(int argc, char **argv) {
     h = video ? 256 : 512;
   if (video && (count > 1 || w % 32 || h % 32 || w > 768 || h > 768))
     die("video requires at most one input and multiples of 32 up to 768");
+  if (two_stage && (w % 64 || h % 64))
+    die("two-stage requires width and height to be multiples of 64");
   int frames = video ? (int)(seconds ? seconds : 1) * 24 + 1 : 1;
   if (out)
     fresh(out, video ? ".mp4" : ".png");
@@ -281,8 +296,12 @@ int main(int argc, char **argv) {
     join(connector, dir, LTX_CONNECTORS);
     join(packed, dir, LTX_PACKED);
     // Only a complete, explicitly installed pair supersedes safetensors.
+    struct stat pst, cst;
     bool installed =
-        !dry && ready(packed, 26231635456LL) && ready(connector, 1353417312LL);
+        !dry && !stat(packed, &pst) && S_ISREG(pst.st_mode) &&
+        pst.st_size == 26231635456LL && !access(packed, R_OK) &&
+        !stat(connector, &cst) && S_ISREG(cst.st_mode) &&
+        cst.st_size == 1353417312LL && !access(connector, R_OK);
     if (!encoder && installed && !buffered)
       encoder = LTX_PACKED;
     if (encoder && !strcmp(encoder, LTX_PACKED)) {
@@ -302,20 +321,56 @@ int main(int argc, char **argv) {
     component(opts, "audio_vae_path", dir, "ltx-2.5-audio-vae-bf16.safetensors",
               dry, paths[3]);
   for (size_t i = 0; i < njobs; i++)
-    printf("%s %dx%d seed %" PRId64 " steps %d frames %d inputs %zu\n", model,
-           w, h, jobs[i].seed, video ? 8 : 16, frames, count);
+    printf("%s %dx%d seed %" PRId64 " steps %s frames %d inputs %zu\n", model,
+           w, h, jobs[i].seed, two_stage ? "8+3" : (video ? "8" : "16"), frames,
+           count);
   fflush(stdout);
   if (!dry) {
     require_slot(home);
     sd_set_log_callback(log_message, NULL, false);
   }
   if (video && !reference_path) {
+    const char *mlx_weights = NULL;
+    char mlx_path[PATH_MAX];
+    if (sampler && !strcmp(sampler, "mlx-q6")) {
+      join(mlx_path, dir, LTX_MLX_Q6);
+      if (!dry && !readable_file(mlx_path))
+        die("missing " LTX_MLX_Q6 " (run build/quench-ltx-mlx-pack q6 DIR)");
+      mlx_weights = LTX_MLX_Q6;
+    } else if (sampler && !strcmp(sampler, "mlx-q4")) {
+      join(mlx_path, dir, LTX_MLX_Q4);
+      if (!dry && !readable_file(mlx_path))
+        die("missing " LTX_MLX_Q4 " (run build/quench-ltx-mlx-pack q4 DIR)");
+      mlx_weights = LTX_MLX_Q4;
+    } else if (sampler && !strcmp(sampler, "mlx-mixed")) {
+      join(mlx_path, dir, LTX_MLX_MIXED);
+      if (!dry && !readable_file(mlx_path))
+        die("missing " LTX_MLX_MIXED " (run build/quench-ltx-mlx-pack mixed DIR)");
+      mlx_weights = LTX_MLX_MIXED;
+    } else if ((!sampler || !strcmp(sampler, "auto")) && !dry && !buffered) {
+      join(mlx_path, dir, LTX_MLX_Q6);
+      if (readable_file(mlx_path)) {
+        mlx_weights = LTX_MLX_Q6;
+      } else {
+        join(mlx_path, dir, LTX_MLX_Q4);
+        if (readable_file(mlx_path))
+          mlx_weights = LTX_MLX_Q4;
+      }
+    }
+    if (two_stage && !dry) {
+      if (!mlx_weights)
+        die("two-stage requires packed MLX weights (run build/quench-ltx-mlx-pack)");
+      join(mlx_path, dir, LTX_UPSCALER);
+      if (!readable_file(mlx_path))
+        die("missing " LTX_UPSCALER
+            " (run tools/media_pack.py ltx-2.5-upscaler DIR)");
+    }
     const char *files[] = {paths[0], paths[1], paths[2], paths[3], projection};
     sd_tensor_t *first = count ? reference(images[0], w, h) : NULL;
     sd_opt_free(req);
     sd_opt_free(opts);
     int rc = ltx_generate(dir, files, jobs, njobs, w, h, frames, first, cache,
-                          buffered, cache_image);
+                          buffered, cache_image, mlx_weights, two_stage);
     json_decref(list);
     if (first)
       sd_tensor_free(first);
