@@ -1,11 +1,28 @@
 """Compare every decoded frame and the complete audio track of two LTX exports."""
 import argparse
+import filecmp
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 
-import numpy as np
+
+def read_steps(path):
+    steps = []
+    for line in path.read_text().splitlines():
+        if not line.startswith("LTX step "):
+            continue
+        match = re.fullmatch(r"LTX step (\d+)/8 ([0-9]+\.[0-9]+) s", line)
+        if not match or int(match[1]) != len(steps) + 1:
+            raise ValueError(f"{path} has invalid step data")
+        elapsed = float(match[2])
+        if not math.isfinite(elapsed) or elapsed <= 0:
+            raise ValueError(f"{path} has invalid step duration")
+        steps.append(elapsed)
+    if len(steps) != 8:
+        raise ValueError(f"{path} must contain one eight-step run")
+    return steps
 
 
 def probe(path):
@@ -23,6 +40,8 @@ def decode(path, *options):
 
 
 def compare(reference, candidate):
+    import numpy as np
+
     shape = probe(reference)
     if shape != probe(candidate):
         raise ValueError("frame counts or dimensions differ")
@@ -52,5 +71,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--step-logs", nargs=2, type=Path, metavar=("BASE", "TEST"),
+                        help="require byte-identical MP4s and compare eight-step timings")
     args = parser.parse_args()
+    if args.step_logs:
+        if not filecmp.cmp(args.reference, args.candidate, shallow=False):
+            parser.error("sampler comparison requires byte-identical MP4s")
+        for path in args.step_logs:
+            steps = read_steps(path)
+            print(f"{path} step 1 {steps[0]:.4f} s, steps 2-8 {sum(steps[1:]):.4f} s, "
+                  f"all eight {sum(steps):.4f} s")
     compare(args.reference.resolve(), args.candidate.resolve())

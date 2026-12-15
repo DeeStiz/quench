@@ -46,6 +46,12 @@ static void join(char path[PATH_MAX], const char *base, const char *leaf) {
       snprintf(path, PATH_MAX, "%s/%s", base, leaf) >= PATH_MAX)
     die("invalid directory");
 }
+static bool ready(const char *path, off_t size) {
+  struct stat st;
+  return !stat(path, &st) && S_ISREG(st.st_mode) && st.st_size == size &&
+         !access(path, R_OK);
+}
+
 static void component(sd_opt_t *ctx, const char *key, const char *dir,
                       const char *file, bool dry, char path[PATH_MAX]) {
   join(path, dir, file);
@@ -87,7 +93,9 @@ static int usage(void) {
   fprintf(stderr,
           "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
           "  [--weights DIR] [--image FILE] [--width W --height H] [--seed N]\n"
-          "  [--seconds 1..4] [--reference-decoder] (--output NEW.png|NEW.mp4 "
+          "  [--seconds 1..4] [--buffered-weights] [--no-prompt-cache] "
+          "[--encoder bf16|packed|q8] "
+          "[--reference-decoder] (--output NEW.png|NEW.mp4 "
           "| --dry-run)\n");
   return 2;
 }
@@ -102,9 +110,18 @@ int main(int argc, char **argv) {
   size_t count = 0;
   int w = 0, h = 0;
   int64_t seed = 42, seconds = 0;
-  bool dry = false, reference_path = false;
+  const char *encoder = NULL;
+  bool buffered = false, cache = true, dry = false, reference_path = false;
   for (int i = 1; i < argc; i++) {
     const char *key = argv[i];
+    if (!strcmp(key, "--buffered-weights")) {
+      buffered = true;
+      continue;
+    }
+    if (!strcmp(key, "--no-prompt-cache")) {
+      cache = false;
+      continue;
+    }
     if (!strcmp(key, "--reference-decoder")) {
       reference_path = true;
       continue;
@@ -118,7 +135,16 @@ int main(int argc, char **argv) {
     const char *value = argv[i];
     if (!strcmp(key, "--model"))
       model = value;
-    else if (!strcmp(key, "--prompt"))
+    else if (!strcmp(key, "--encoder")) {
+      if (!strcmp(value, "bf16"))
+        encoder = LTX_BF16;
+      else if (!strcmp(value, "packed"))
+        encoder = LTX_PACKED;
+      else if (!strcmp(value, "q8"))
+        encoder = LTX_Q8;
+      else
+        return usage();
+    } else if (!strcmp(key, "--prompt"))
       prompt = value;
     else if (!strcmp(key, "--weights"))
       dir = value;
@@ -142,7 +168,10 @@ int main(int argc, char **argv) {
   if (!model || !prompt || strlen(prompt) > 8192 || dry == (out != NULL))
     return usage();
   bool video = !strcmp(model, "ltx-2.5");
-  if (!video && (strcmp(model, "flux3-klein") || seconds || reference_path))
+  if (reference_path && (encoder || buffered || !cache))
+    return usage();
+  if (!video && (strcmp(model, "flux3-klein") || seconds || buffered ||
+                 !cache || encoder || reference_path))
     return usage();
   if (!w)
     w = video ? 384 : 512;
@@ -174,8 +203,25 @@ int main(int argc, char **argv) {
             video ? "ltx-2.5-22b-distilled-transformer-Q4_K_M.gguf"
                   : "flux3-image-klein-Q8_0.gguf",
             dry, paths[0]);
+  char connector[PATH_MAX], packed[PATH_MAX];
+  const char *projection = paths[0];
+  if (video && !reference_path) {
+    join(connector, dir, LTX_CONNECTORS);
+    join(packed, dir, LTX_PACKED);
+    // Only a complete, explicitly installed pair supersedes safetensors.
+    bool installed =
+        !dry && ready(packed, 26231635456LL) && ready(connector, 1353417312LL);
+    if (!encoder && installed && !buffered)
+      encoder = LTX_PACKED;
+    if (encoder && !strcmp(encoder, LTX_PACKED)) {
+      if (!dry && !installed)
+        die("Expected " LTX_PACKED " and " LTX_CONNECTORS
+            " (see docs/media.md)");
+      projection = connector;
+    }
+  }
   component(opts, "llm_path", dir,
-            video ? "gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"
+            video ? (encoder ? encoder : LTX_BF16)
                   : "Qwen3VL-4B-Instruct-Q8_0.gguf",
             dry, paths[1]);
   component(opts, "vae_path", dir, video ? LTX_VAE : "flux2-vae.safetensors",
@@ -191,11 +237,12 @@ int main(int argc, char **argv) {
     sd_set_log_callback(log_message, NULL, false);
   }
   if (video && !reference_path) {
-    const char *files[] = {paths[0], paths[1], paths[2], paths[3]};
+    const char *files[] = {paths[0], paths[1], paths[2], paths[3], projection};
     sd_tensor_t *first = count ? reference(images[0], w, h) : NULL;
     sd_opt_free(req);
     sd_opt_free(opts);
-    int rc = ltx_generate(dir, files, prompt, w, h, frames, seed, first, out);
+    int rc = ltx_generate(dir, files, prompt, w, h, frames, seed, first, out,
+                          cache, buffered);
     if (first)
       sd_tensor_free(first);
     if (rc)

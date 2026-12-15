@@ -11,7 +11,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | [Generate or edit an image](docs/image.md) | `build/quench-image` | FLUX.2 Klein 4B on Apple Silicon with MLX C. Text or one reference image to PNG in an exclusive GPU window. |
-| [Generate a still or a video with audio](docs/media.md) | `build/quench-media` | FLUX.3 Image Klein or LTX-2.5 distilled with local Metal sampling and MLX C video decoding. |
+| [Generate a still or a video with audio](docs/media.md) | `build/quench-media` | FLUX.3 Image Klein or LTX-2.5 distilled with local Metal sampling and MLX C video decoding. LTX supports [Gemma prompt reuse and faster loading](docs/media.md#ltx-prompt-encoding) and an optional [M5 sampler build](docs/media.md#m5-sampler). |
 | [Get a spoken reply](docs/speech.md) | `build/quench-speech` | `--listen` uses Qwen3-ASR for English speech and local Qwen4 for answers. Gemma 4 and standalone Fish also accept audio directly. Choose Supertonic, Fish Speech S2 Pro or macOS speech. |
 | Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
 

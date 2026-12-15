@@ -36,3 +36,33 @@ under the [Fish Audio Community License 1.1](https://huggingface.co/fishaudio/re
 and retains the model card and license. The native implementation uses
 the published model configuration and tensor layout. The audio frontend
 parameters also reference Fish Audio's Apache-2.0 [ATD preprocessing](https://huggingface.co/fishaudio/realtime1-mini-atd/blob/86d58f08907d3c9f304eff936109f586516fb2d2/audio_mel.py).
+
+## ggml
+
+The optional [M5 build](tools/build_media_backend.sh) applies
+[Quench's Metal changes](tools/ggml-m5.patch) to
+[ggml at 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3).
+
+~~~
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+~~~

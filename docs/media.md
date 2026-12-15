@@ -25,7 +25,7 @@ python3.15 tools/media_pack.py ltx-2.5 "$HOME/models/LTX-2.5"
 | `flux3-klein` | [Klein Q8_0](https://huggingface.co/leejet/flux-3-image-klein-GGUF), [Qwen3-VL 4B Instruct Q8_0](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) and [FLUX.2 VAE](https://huggingface.co/Comfy-Org/Flux-2-Klein-4B) matching FLUX.3's `ae.safetensors` digest | 10.77 GB |
 | `ltx-2.5` | [Distilled 22B transformer Q4_K_M](https://huggingface.co/vantagewithai/LTX-2.5-GGUF), [projected Gemma 4 12B BF16, convolutional video VAE and audio VAE](https://huggingface.co/unsloth/LTX-2.5-GGUF) | 43.77 GB |
 
-Use `--weights DIR` for another location with the same filenames. The MLX FLUX.2 directory uses a different layout. Chat Gemma lacks the LTX text projection. This provider uses the convolutional decoder and the [eight-step distilled first stage](https://github.com/dgrauet/ltx-2-mlx/blob/fb838fbdde30b8f93b6bdf27099528946181c524/packages/ltx-pipelines-mlx/src/ltx_pipelines_mlx/scheduler.py). It skips spatial upscaling and second-stage refinement. Disk-backed parameters let the provider stage the video weights as needed.
+Use `--weights DIR` for another location with the same filenames. The MLX FLUX.2 directory uses a different layout. Chat Gemma lacks the LTX text projection. This provider uses the convolutional decoder and the [eight-step distilled first stage](https://github.com/dgrauet/ltx-2-mlx/blob/fb838fbdde30b8f93b6bdf27099528946181c524/packages/ltx-pipelines-mlx/src/ltx_pipelines_mlx/scheduler.py). It skips spatial upscaling and second-stage refinement. See [LTX prompt encoding](#ltx-prompt-encoding) for optional local weight formats and cache behavior.
 
 ## Run
 
@@ -55,9 +55,96 @@ quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
 
 Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and check timing against the requested second count, frame variation and nonzero finite audio. Inspect motion and sound separately for prompt adherence.
 
+## LTX prompt encoding
+
+Start with the [pinned pack](#install). The four original files still work. For faster loading on a 48 GiB or larger Mac, prepare an aligned BF16 GGUF and a smaller file containing just the 258 audio and video connector tensors. This costs an additional 27.59 GB on disk. These offline steps keep the original files and refuse to replace an existing encoder. The connector tool checks both the input and output SHA-256 and reuses a verified result.
+
+```sh
+make build/quench-media build/quench-ltx-pack
+dir="$HOME/models/LTX-2.5"
+python3.15 tools/ltx_connector.py "$dir"
+build/quench-ltx-pack bf16 "$dir"
+```
+
+- **Default** — use the packed BF16 pair when both files are readable and match the expected sizes. Otherwise use the original projected Gemma safetensors. The CLI reports the selected file, loading mode and prompt time. Keep each revision in a separate directory. Size checks at startup cannot detect same-size substitutions.
+- **`--encoder packed`** requires the pair. **`--encoder bf16`** explicitly selects the original. To try Q8, run `build/quench-ltx-pack q8 "$dir"` once and select **`--encoder q8`**. The 15.04 GB Q8_0 GGUF uses the full transformer for its connectors. Quantization can change the picture and sound.
+- **`--buffered-weights`** uses disk staging with a 16 GiB provider budget and defaults to the original BF16 file. On Macs below 48 GiB, weight loading always uses buffered reads. On larger Macs, Metal can read mapped GGUF parameters directly. The text and sampling graphs run in separate contexts, with respective budgets of 32 and 20 GiB for mapping. Safetensors text always uses buffered reads. The provider budgets exclude some allocations.
+- **`--no-prompt-cache`** skips both reads and writes. Dry runs and the legacy `--reference-decoder` path bypass the cache. The legacy path always uses the original pack and rejects the new tuning flags.
+
+### Prompt privacy and reuse
+
+The [cache](../src/ltx_cache.c) stores the last eligible pair of FP32 connector outputs in `~/Library/Caches/com.deestiz.quench.ltx/prompt.bin`. It contains a digest and prompt-derived data that may reveal content. The file is private to the account (0600) and unencrypted. Delete it to clear the entry. Disabling reuse leaves any previous file intact.
+
+Matching requires the same prompt bytes, dimensions, encoder graph, provider version tag and file identities for the encoder and projection weights. File identity includes device, inode, size and nanosecond modification and change times. A different seed, duration or initial image still runs the sampler and can reuse the prompt. Entries have fixed shapes of 4096 × 1024 and 2048 × 1024 (24 MiB combined). Other shapes bypass storage. A checksum failure or missing entry triggers fresh encoding. Writes publish atomically.
+
+### Prompt and loading checks on December 14, 2026
+
+On the 48 GiB M5 Max, each measurement started a fresh process with the [same two prompts](#decoder-checks-on-december-14-2026), seed 42, eight steps, 24 fps, one second and the same mux settings. A miss means the embedding cache missed. Filesystem caches were uncontrolled. The 384 × 256 baseline was rerun from `d90c1d6`. The 512 × 512 baseline is the earlier measured clip from that build. Timings include process start through MP4 publication and exclude service isolation. Prompt time includes opening Gemma and its connectors or reading their cached output.
+
+| Input and encoder | Prompt | Video decode | Total | Peak RSS | Peak footprint |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Text, previous MLX | included | 0.70 s | 55.94 s | 18.25 GiB | 20.18 GiB |
+| Text, packed BF16 miss | 11.299 s | 0.70 s | 23.27 s | 1.88 GiB | 2.37 GiB |
+| Text, packed BF16 hit | 0.013 s | 0.67 s | 9.19 s | 1.60 GiB | 2.39 GiB |
+| Text, Q8 miss | 12.956 s | 0.70 s | 25.94 s | 1.93 GiB | 2.38 GiB |
+| First frame, previous MLX | included | 1.53 s | 81.22 s | 17.76 GiB | 18.24 GiB |
+| First frame, packed BF16 miss | 12.214 s | 1.48 s | 38.31 s | 3.88 GiB | 4.96 GiB |
+| First frame, packed BF16 hit | 0.014 s | 1.52 s | 24.09 s | 3.75 GiB | 3.23 GiB |
+| First frame, Q8 miss | 12.660 s | 1.47 s | 38.60 s | 3.74 GiB | 4.83 GiB |
+
+**What worked.** The provider can bind the packed GGUF weights directly to Metal. Extracting the connectors keeps the full transformer out of the encoder context. The text graph releases its weights before sampling starts. Both packed BF16 misses and hits reproduced the complete earlier MP4s, including the stereo tracks. Compare with `cmp` and `tests/ltx_compare.py`. A repeat still samples all frames and audio.
+
+**What failed.** Enabling mmap while keeping disk staging sped up a cached text run from 16.90 to 9.78 s but raised peak RSS from 15.82 to 27.98 GiB. Mapping the original safetensors directly left 246 tensors misaligned and weight preparation failed. Packing just the encoder still exceeded the recommended Metal working set when the full transformer was mapped for its connectors. With the separate connector file, the packed pair worked. A 16 GiB budget also failed the mapped Q8 workspace check. Buffered reads remain available for smaller machines.
+
+**Quantization.** Q8 packing took 33.65 s and BF16 packing took 36.48 s, excluding connector extraction. Q8 changes the generated audio and video. Compared with the BF16 exports, RGB PSNR was 31.07 dB on text and 33.70 dB on the initial image (worst frames 30.59 and 26.71 dB). Pearson correlations of decoded stereo samples were 0.94 and 0.63. All six final clips had 24 distinct frames and stereo 48 kHz audio. Keep Q8 opt-in. These comparisons cover the two short fixtures only.
+
+**Memory.** RSS and physical footprint are the process counters from macOS `/usr/bin/time -l`. Direct Metal mappings are not fully represented in those counters. The weights alone exceed the reported peaks. Do not treat these figures as total unified memory use or a minimum Mac configuration. Machine-wide swap declined from 8047 to 7807 MiB across the six final runs. No thermal or performance warnings were recorded.
+
+## M5 sampler
+
+To try the experimental Metal kernel, install the standard backend first, then build a second executable.
+
+```sh
+tools/build_media_backend.sh --m5
+make build/quench-media-m5
+```
+
+Use `build/quench-media-m5` with the same LTX arguments and GPU isolation as above. Return to `build/quench-media` for the standard kernel. The installer patches an export of [ggml 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3) and installs under `~/.local/share/quench/sd-bb5af6a8-m5`. For custom paths, set `SD_M5_PREFIX` for both commands and keep it separate from `SD_PREFIX`. The patch affects the library's tensor matrix multiplies, including those outside diffusion. Only LTX on M5 Max was measured. Keep using the standard build for FLUX.3 and other hardware.
+
+The [Metal change](../tools/ggml-m5.patch) keeps the 64 × 128 output tile. Each group stages 64 K values per row instead of 32, writes four values together and synchronizes half as often for full tiles. Half-precision scratch space rises from 4 to 8 KiB per threadgroup. The last tile skips reads past K and retains the original scalar path for partial dense inputs. All eight joint video and audio evaluations run.
+
+Capture stderr from each executable in a separate log. The default decoder path prints one provider timing per step. Step 1 can include bringing mapped weights into memory. Steps 2–8 help isolate repeated computation. Use the full command time to judge user-visible speed. Check each pair on CPU with
+
+```sh
+python3.15 tests/ltx_compare.py base.mp4 m5.mp4 --step-logs base.log m5.log
+```
+
+This mode requires byte-identical MP4s and eight ordered, positive step times in each log. Use a fresh process for each run. Check the uncached path too, since both binaries share the prompt cache.
+
+### Sampling checks on December 14, 2026
+
+On the 48 GiB M5 Max, each [fixture](#decoder-checks-on-december-14-2026) ran for one second at 24 fps, seed 42, with mapped weights and packed BF16. After one M5 run with fresh prompt encoding per fixture, the order was standard, M5, M5, standard with prompt hits. Filesystem caches were uncontrolled. Total time includes process launch through MP4 publication.
+
+Means of two prompt hits per build, in seconds. The two individual totals are in run order within each row.
+
+| Input and build | Step 1 | Steps 2–8 | All eight | Video decode | Total | Both totals |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 512 × 512 initial image, standard | 4.072 | 12.613 | 16.685 | 1.465 | 24.490 | 24.09, 24.89 |
+| 512 × 512 initial image, M5 | 3.655 | 11.572 | 15.227 | 1.461 | 22.950 | 23.10, 22.80 |
+| 384 × 256 text, standard | 2.122 | 4.833 | 6.955 | 0.661 | 8.560 | 8.39, 8.73 |
+| 384 × 256 text, M5 | 2.099 | 4.495 | 6.594 | 0.679 | 8.185 | 8.15, 8.22 |
+
+All ten MP4s matched their archived packed BF16 originals byte for byte, including 24 distinct frames and 48 kHz stereo. Prompt hits took 11–17 ms. With fresh encoding, the M5 image run took 37.92 s (13.338 s prompt, cache off) and text took 21.63 s (10.677 s prompt, cache miss). These single runs are excluded from the averages. The two fixtures do not establish parity or speed for larger or longer videos.
+
+The M5 kernel reduced mean eight-step time by 8.7% on the initial image and 5.2% on text. Full exports took 6.3% and 4.4% less time. Memory use was similar. Across the eight prompt hits, peak RSS and physical footprint ranged from 3.75–3.83 and 3.30–3.40 GiB on the image, and 1.59–1.60 and 2.37–2.38 GiB on text. These counters undercount mapped weights. Swap stayed at 5873 MiB with no thermal or performance warnings.
+
+**Rejected variants.** A smaller output tile was competitive on text but inconsistent on the larger input. Double buffering used more shared memory with little benefit. Weight read-ahead and changing segmentation gave no clear win. Disabling Metal tensor operations roughly doubled the time for steps 2–8 on text and changed the output.
+
+**Skipping steps changed the clip.** Conservative DBCache settings skipped nothing. Forcing three skips yielded 24.42 dB RGB PSNR and a decoded stereo sample correlation of 0.65 against the text reference. TaylorSeer prediction at step 4 yielded 25.34 dB and 0.70. Neither met the video threshold or preserved the soundtrack.
+
 ## LTX video decoder
 
-The default LTX path uses [the provider graph](../src/ltx_generate.c) for text, optional first-frame encoding, eight joint sampling steps and audio. It hands the normalized video latent to [the MLX C decoder](../src/ltx_decode.c). The weights, frame count, step schedule, seed and output size stay the same. Use `--reference-decoder` with LTX to reproduce the previous provider pipeline for comparison.
+The default LTX path uses [two provider graphs](../src/ltx_generate.c) for text, optional first-frame encoding, eight joint sampling steps and audio. It hands the normalized video latent to [the MLX C decoder](../src/ltx_decode.c). The weights, frame count, step schedule, seed and output size stay the same. Use `--reference-decoder` with LTX to reproduce the previous provider pipeline for comparison.
 
 The new decoder uses the existing BF16 convolutional VAE file. It packs three neighboring frames into channels, rearranges the corresponding 3D filter taps, then runs MLX 2D convolutions. Batches share neighboring frames across their boundaries. Only the ends of the clip repeat an edge frame. Convolution operands are FP16. Residual additions, normalization and pixel conversion use FP32. Expect small rounding differences.
 
@@ -87,9 +174,9 @@ The second check uses NumPy and requires identical decoded audio, matching dimen
 
 The larger export measured 40.95 dB RGB PSNR overall and 38.84 dB on its worst frame, with identical decoded audio. System swap increased by about 3.0 GiB and 1.4 GiB on the small and large reference runs respectively. It did not grow across either buffered run. No thermal or performance warnings were recorded.
 
-The small reference matched the earlier corrected MP4 byte for byte. The new export had 40.73 dB RGB PSNR against that reference, with a worst frame of 39.73 dB and identical decoded audio. Memory mapping with the same 16 GiB weight budget produced the same MLX file in 53.15 s. Its physical footprint was similar (18.16 GiB) but peak RSS reached 31.30 GiB, so buffered reads stayed enabled. Both measures matter on this Mac because RSS includes resident file pages.
+The small reference matched the earlier corrected MP4 byte for byte. The new export had 40.73 dB RGB PSNR against that reference, with a worst frame of 39.73 dB and identical decoded audio. Memory mapping with the same 16 GiB weight budget produced the same MLX file in 53.15 s. Its physical footprint was similar (18.16 GiB) but peak RSS reached 31.30 GiB, so that build kept buffered reads. See [LTX prompt encoding](#ltx-prompt-encoding) for the subsequent direct mapping change. Both measures matter on this Mac because RSS includes resident file pages.
 
-The baseline reached 27.53 GiB RSS during text loading alone. The largest remaining cost for the small clip is now sampling and audio including weight loading (62.45 s). These are individual runs with uncontrolled filesystem cache state. They do not establish sustained throughput or memory bounds for longer videos.
+The baseline reached 27.53 GiB RSS during text loading alone. Before the prompt changes, the largest cost for the small clip was sampling and audio including weight loading (62.45 s). These are individual runs with uncontrolled filesystem cache state. They do not establish sustained throughput or memory bounds for longer videos.
 
 The two prompts were
 

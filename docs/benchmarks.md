@@ -66,7 +66,7 @@ model or pass a DFlash2 directory as the final argument to
 
 ## Adapter comparisons
 
-For [LTX-2.5 comparisons](media.md#reproduce-a-comparison), use the same seed, prompt, reference image and MP4 settings. Compare decoded audio and all frames. Report video decode and total generation separately.
+For [LTX-2.5 comparisons](media.md#reproduce-a-comparison), use the same seed, prompt, reference image and MP4 settings. Compare decoded audio and all frames. Report prompt encoding, video decode and total generation separately. Identify the encoder file, weight loading mode and prompt cache state. When measuring a hit, use a fresh process for the second run and compare the entire MP4 to the miss. For [sampler changes](media.md#m5-sampler), compare all eight steps, report step 1 separately from steps 2–8 and alternate which build goes first in each pair. Use `tests/ltx_compare.py` with `--step-logs` to check exact output and complete timings. Track swap alongside RSS and physical footprint because direct Metal mappings can be underrepresented in process accounting.
 
 Build `make build/quench-generate build/chat_cli build/stages.metallib`. Run [adapter_bench.py](../tools/adapter_bench.py) inside an approved exclusive benchmark window. Choose a new output file each time.
 
