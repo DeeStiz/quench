@@ -1,11 +1,14 @@
-// Gemma 4 Unified 12B adapter for MLX affine Q4. The fixed layout
-// is checked before opening Metal. This model has no PLE, MoE or draft head.
+// Gemma 4 text adapter for MLX affine Q4 (12B Unified, 26B-A4B MoE, 31B Dense).
+// Config/role validation lives in gemma4_config.c; MoE routing and SwitchGLU
+// live in gemma4_moe.c + gemma4_moe.metal.
 #include "adapter.h"
 #include "checkpoint.h"
+#include "gemma4_config.h"
+#include "gemma4_moe.h"
+#include "gemma4_park.h"
 #include "logit_sampler.h"
 #include "qwen35_ops.h"
 #include "vision.h"
-#include <jansson.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,35 +30,29 @@ int stage_compile_pipelines(const char *const *, uint32_t);
 double stage_warm_residency(void);
 
 enum {
-  H = 3840,
-  FF = 15360,
-  V = 262144,
-  L = 48,
-  HEADS = 16,
-  WINDOW = 1024,
-  MAX_OPS = 1280,
+  MAX_OPS = 2048,
   PARTS = 256,
   GLOBAL_RECORD = 512 + 2
 };
-static const qd_signature signatures[] = {
-    {"gemma_embed_scale", 2, 1, 0}, {"gemma_residual", 3, 1, 0},
-    {"gemma_geglu", 2, 1, 0},       {"gemma_softcap", 1, 1, 0},
-    {"gemma_norm", 3, 4, 0},        {"gemma_append", 4, 12, 0},
-    {"gemma_global_prefill", 5, 8, 0}, {"gemma_local_prefill", 5, 8, 0},
-    {"gemma_global_parts", 4, 8, 0}, {"gemma_global_merge", 2, 2, 0},
-    {"gemma_attention", 5, 8, 0},   {"gemma_pick", 2, 2, 0}};
 
-typedef struct {
-  q35_matrix q, k, v, o, gate, up, down;
-  uint32_t input, post, pre_ff, post_ff, qn, kn, scalar, kc, vc, slots;
-} layer;
+static const qd_signature signatures[] = {
+    {"gemma_embed_scale", 2, 1, 0},    {"gemma_residual", 3, 1, 0},
+    {"gemma_geglu", 2, 1, 0},          {"gemma_softcap", 1, 1, 0},
+    {"gemma_norm", 3, 4, 0},           {"gemma_append", 4, 12, 0},
+    {"gemma_global_prefill", 5, 8, 0}, {"gemma_local_prefill", 5, 8, 0},
+    {"gemma_global_parts", 4, 8, 0},   {"gemma_global_gqa_parts", 4, 8, 0},
+    {"gemma_global_merge", 2, 2, 0},   {"gemma_local_gqa_parts", 4, 8, 0},
+    {"gemma_local_merge", 2, 2, 0},    {"gemma_attention", 5, 8, 0},
+    {"gemma_pick", 2, 2, 0}};
 
 typedef struct {
   qd_weights *weights;
   qs_sampler *sampler;
-  q35_matrix table;
-  layer layers[L];
-  uint32_t norm, cap, chunk, ends;
+  gemma4_park *park;
+  gemma4_config cfg;
+  gemma4_roles roles;
+  gemma4_moe_scratch moe;
+  uint32_t cap, chunk, ends;
   uint32_t gram, limit, row, valid, written, saved_count, saved_token;
   uint32_t *history;
   uint16_t *saved;
@@ -74,6 +71,7 @@ static double now(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return t.tv_sec + t.tv_nsec * 1e-9;
 }
+
 static int fail(gemma *e, const char *fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -82,171 +80,64 @@ static int fail(gemma *e, const char *fmt, ...) {
   return -1;
 }
 
-static int full(uint32_t i) { return i % 6 == 5; }
-static int text_is(json_t *v, const char *s) {
-  return json_is_string(v) && !strcmp(json_string_value(v), s);
-}
-static int config(gemma *e, const char *directory) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", directory);
-  json_t *root = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
-  json_t *q = json_object_get(root, "quantization"),
-         *c = json_object_get(root, "text_config");
-  json_t *rope = json_object_get(c, "rope_parameters");
-  json_t *local = json_object_get(rope, "sliding_attention"),
-         *global = json_object_get(rope, "full_attention");
-  json_t *types = json_object_get(c, "layer_types");
-#define EQ(obj, key, v)                                                        \
-  (json_is_number(json_object_get(obj, key)) &&                                \
-   json_number_value(json_object_get(obj, key)) == (v))
-  int valid =
-      text_is(json_object_get(root, "model_type"), "gemma4_unified") &&
-      text_is(json_object_get(c, "model_type"), "gemma4_unified_text") &&
-      json_object_size(q) == 3 && EQ(q, "bits", 4) && EQ(q, "group_size", 64) &&
-      text_is(json_object_get(q, "mode"), "affine") &&
-      EQ(c, "hidden_size", H) && EQ(c, "intermediate_size", FF) &&
-      EQ(c, "vocab_size", V) && EQ(c, "num_attention_heads", HEADS) &&
-      EQ(c, "num_hidden_layers", L) && EQ(c, "num_key_value_heads", 8) &&
-      EQ(c, "num_global_key_value_heads", 1) && EQ(c, "head_dim", 256) &&
-      EQ(c, "global_head_dim", 512) && EQ(c, "sliding_window", WINDOW) &&
-      EQ(c, "num_kv_shared_layers", 0) &&
-      EQ(c, "hidden_size_per_layer_input", 0) && EQ(c, "rms_norm_eps", 1e-6) &&
-      EQ(c, "final_logit_softcapping", 30) &&
-      EQ(c, "max_position_embeddings", 262144) &&
-      json_is_true(json_object_get(c, "tie_word_embeddings")) &&
-      json_is_true(json_object_get(c, "attention_k_eq_v")) &&
-      json_is_false(json_object_get(c, "enable_moe_block")) &&
-      json_is_false(json_object_get(c, "attention_bias")) &&
-      json_is_false(json_object_get(c, "use_double_wide_mlp")) &&
-      text_is(json_object_get(c, "hidden_activation"), "gelu_pytorch_tanh") &&
-      text_is(json_object_get(local, "rope_type"), "default") &&
-      EQ(local, "rope_theta", 10000) &&
-      text_is(json_object_get(global, "rope_type"), "proportional") &&
-      EQ(global, "rope_theta", 1000000) &&
-      EQ(global, "partial_rotary_factor", 0.25) && json_array_size(types) == L;
-#undef EQ
-  for (uint32_t i = 0; valid && i < L; i++)
-    valid = text_is(json_array_get(types, i),
-                    full(i) ? "full_attention" : "sliding_attention");
-  json_decref(root);
-  return valid ? 0
-               : fail(e, "expected Gemma 4 Unified 12B with MLX affine 4-bit, "
-                         "group 64");
-}
-
-// Walk the same contract over unbound headers and the final device bindings.
-// Never use a byte-aligned mapped slice with a typed affine reader.
-static int tensor(gemma *e, const qd_checkpoint *ck, const char *prefix,
-                  const char *role, const char *suffix, uint32_t rows,
-                  uint32_t cols, uint8_t type, uint32_t *out) {
-  char name[192];
-  snprintf(name, sizeof name, "%s%s%s", prefix, role, suffix);
-  uint32_t n = ck ? qd_checkpoint_count(ck) : qd_weights_count(e->weights);
-  for (uint32_t i = 0; i < n; ++i) {
-    const qd_tensor *raw = ck ? qd_checkpoint_tensor(ck, i) : NULL;
-    const qd_bound_tensor *b = ck ? NULL : qd_weights_tensor(e->weights, i);
-    if (strcmp(raw ? raw->name : b->name, name))
-      continue;
-    if ((raw ? raw->rank : b->rank) != (cols ? 2u : 1u) ||
-        (raw ? raw->rows : b->rows) != rows ||
-        (raw ? raw->columns : b->columns) != cols ||
-        (raw ? raw->dtype : b->dtype) != type || (b && b->remainder))
-      return fail(e, "incorrect Gemma tensor layout: %s", name);
-    if (b)
-      *out = b->handle;
-    return 0;
-  }
-  return fail(e, "missing Gemma tensor: %s", name);
-}
-static int matrix(gemma *e, const qd_checkpoint *ck, const char *prefix,
-                  const char *role, uint32_t k, uint32_t n, q35_matrix *m) {
-  m->bits = 4;
-  m->group = 64;
-  return tensor(e, ck, prefix, role, ".weight", n, k / 8, QD_TYPE_U32,
-                &m->weight) ||
-         tensor(e, ck, prefix, role, ".scales", n, k / 64, QD_TYPE_BF16,
-                &m->scales) ||
-         tensor(e, ck, prefix, role, ".biases", n, k / 64, QD_TYPE_BF16,
-                &m->biases);
-}
-static int roles(gemma *e, const qd_checkpoint *ck) {
-  // 40 sliding layers with 28 tensors each, eight global layers without
-  // v_proj, plus three embedding tensors and the output norm.
-  if (!ck && qd_weights_count(e->weights) != 40 * 28 + 8 * 25 + 4)
-    return fail(e, "unexpected Gemma text tensor count");
-  const char *base = "language_model.model.";
-  if (matrix(e, ck, base, "embed_tokens", H, V, &e->table) ||
-      tensor(e, ck, base, "norm.weight", "", H, 0, QD_TYPE_BF16, &e->norm))
-    return -1;
-  for (uint32_t i = 0; i < L; ++i) {
-    layer *l = e->layers + i;
-    char p[96];
-    snprintf(p, sizeof p, "%slayers.%u.", base, i);
-    uint32_t d = full(i) ? 512 : 256, kv = full(i) ? 512 : 2048;
-#define MAT(field, name, k, n) matrix(e, ck, p, name, k, n, &l->field)
-#define VEC(field, name, n)                                                    \
-  tensor(e, ck, p, name, "", n, 0, QD_TYPE_BF16, &l->field)
-    if (MAT(q, "self_attn.q_proj", H, HEADS * d) ||
-        MAT(k, "self_attn.k_proj", H, kv) ||
-        (!full(i) && MAT(v, "self_attn.v_proj", H, kv)) ||
-        MAT(o, "self_attn.o_proj", HEADS * d, H) ||
-        MAT(gate, "mlp.gate_proj", H, FF) || MAT(up, "mlp.up_proj", H, FF) ||
-        MAT(down, "mlp.down_proj", FF, H) ||
-        VEC(input, "input_layernorm.weight", H) ||
-        VEC(post, "post_attention_layernorm.weight", H) ||
-        VEC(pre_ff, "pre_feedforward_layernorm.weight", H) ||
-        VEC(post_ff, "post_feedforward_layernorm.weight", H) ||
-        VEC(qn, "self_attn.q_norm.weight", d) ||
-        VEC(kn, "self_attn.k_norm.weight", d) || VEC(scalar, "layer_scalar", 1))
-      return -1;
-#undef VEC
-#undef MAT
-  }
-  return 0;
-}
+static uint32_t up_div(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
 static int state(gemma *e, uint64_t limit) {
+  const gemma4_config *c = &e->cfg;
+  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
+           HEADS = c->heads, WINDOW = c->window;
   e->times = calloc(e->cap, sizeof(double));
   e->history = calloc(e->cap, sizeof(uint32_t));
   e->saved = calloc(V, sizeof(uint16_t));
   if (!e->times || !e->history || !e->saved)
     return fail(e, "cannot allocate chunk timings");
   for (uint32_t i = 0; i < L; i++) {
-    layer *l = e->layers + i;
-    uint32_t ring = WINDOW + e->chunk - 1;
-    l->slots = full(i) || e->cap < ring ? e->cap : ring;
-    size_t bytes = (size_t)l->slots * (full(i) ? 512 : 2048) * 2;
+    gemma4_layer *l = e->roles.layers + i;
+    int is_full = c->layer_is_full[i];
+    uint32_t d = is_full ? c->global_head_dim : c->head_dim;
+    uint32_t kvh = is_full ? c->global_kv_heads : c->kv_heads;
+    uint32_t ring = WINDOW + e->chunk - 1u;
+    l->slots = is_full || e->cap < ring ? e->cap : ring;
+    size_t bytes = (size_t)l->slots * d * kvh * 2u;
     int k = stage_buffer(bytes), v = stage_buffer(bytes);
     if (k < 0 || v < 0)
       return fail(e, "Gemma KV allocation failed at layer %u", i);
-    l->kc = k;
-    l->vc = v;
+    l->kc = (uint32_t)k;
+    l->vc = (uint32_t)v;
   }
   // The packed projection writes complete 16-row fragments, including
   // the tail. Only real rows reach normalization, attention and the cache.
   uint32_t m = (e->chunk + 15u) & ~15u;
+  uint32_t max_d =
+      c->global_head_dim > c->head_dim ? c->global_head_dim : c->head_dim;
+  uint32_t max_q = HEADS * max_d;
+  uint32_t loc_kv = c->kv_heads * c->head_dim;
+  uint32_t glb_kv = c->global_kv_heads * c->global_head_dim;
+  uint32_t max_kv = loc_kv > glb_kv ? loc_kv : glb_kv;
   struct {
     uint32_t *handle;
     size_t bytes;
-  } scratch[] = {{&e->ids, m * 4},
-                 {&e->ends, m * 4},
-                 {&e->x, m * H * 2},
-                 {&e->hidden, m * H * 2},
-                 {&e->update, m * H * 2},
-                 {&e->q, m * 8192 * 2},
-                 {&e->qr, m * 8192 * 2},
-                 {&e->context, m * 8192 * 2},
-                 {&e->k, m * 2048 * 2},
-                 {&e->v, m * 2048 * 2},
-                 {&e->kr, m * 2048 * 2},
-                 {&e->vr, m * 2048 * 2},
-                 {&e->gate, m * FF * 2},
-                 {&e->up, m * FF * 2},
-                 {&e->last, H * 2},
-                 {&e->partial, e->cap > 2048 ? PARTS * HEADS * GLOBAL_RECORD * 4 : 4},
-                 {&e->logits, V * 2 * (e->limit + 1)},
-                 {&e->pairs, V / Q35_ARGMAX_SPAN * 8},
-                 {&e->token, 4 * (e->limit + 1)}};
+  } scratch[] = {
+      {&e->ids, (size_t)m * 4u},
+      {&e->ends, (size_t)m * 4u},
+      {&e->x, (size_t)m * H * 2u},
+      {&e->hidden, (size_t)m * H * 2u},
+      {&e->update, (size_t)m * H * 2u},
+      {&e->q, (size_t)m * max_q * 2u},
+      {&e->qr, (size_t)m * max_q * 2u},
+      {&e->context, (size_t)m * max_q * 2u},
+      {&e->k, (size_t)m * max_kv * 2u},
+      {&e->v, (size_t)m * max_kv * 2u},
+      {&e->kr, (size_t)m * max_kv * 2u},
+      {&e->vr, (size_t)m * max_kv * 2u},
+      {&e->gate, (size_t)m * FF * 2u},
+      {&e->up, (size_t)m * FF * 2u},
+      {&e->last, (size_t)H * 2u},
+      {&e->partial,
+       e->cap > 128 ? (size_t)PARTS * HEADS * GLOBAL_RECORD * 4u : 4u},
+      {&e->logits, (size_t)V * 2u * (e->limit + 1u)},
+      {&e->pairs, (size_t)(V / Q35_ARGMAX_SPAN) * 8u},
+      {&e->token, 4u * (e->limit + 1u)}};
   for (size_t i = 0; i < sizeof scratch / sizeof *scratch; i++) {
     e->scratch += scratch[i].bytes;
     if (e->scratch > limit)
@@ -254,8 +145,11 @@ static int state(gemma *e, uint64_t limit) {
     int h = stage_buffer(scratch[i].bytes);
     if (h < 0)
       return fail(e, "Gemma scratch allocation failed");
-    *scratch[i].handle = h;
+    *scratch[i].handle = (uint32_t)h;
   }
+  if (c->enable_moe && gemma4_moe_alloc(c, e->chunk, &e->moe, &e->scratch,
+                                        limit, e->error, sizeof e->error))
+    return -1;
   return 0;
 }
 
@@ -267,7 +161,7 @@ static int state(gemma *e, uint64_t limit) {
 #define NORM(in, w, out, d, h, rot, bare)                                      \
   EMIT("gemma_norm", B(in, w, out), B(d, h, rot, bare, pos), h, m)
 
-// Every Gemma block projection is group-64 Q4 with K and N divisible by
+// Every Gemma dense projection is group-64 Q4 with K and N divisible by
 // 64. Keep the original reduction for decoding and short verification.
 static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                     uint32_t k, uint32_t n, uint32_t m) {
@@ -283,6 +177,9 @@ static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
 
 static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
                    uint32_t head, const qv_prompt *vision) {
+  const gemma4_config *c = &e->cfg;
+  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
+           HEADS = c->heads;
   if (pos + m > e->written)
     e->written = pos + m;
   uint32_t *local = stage_data(e->ids), *ends = stage_data(e->ends);
@@ -304,63 +201,92 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
                  .max = MAX_OPS,
                  .error = e->error,
                  .error_size = sizeof e->error};
-  q35_matrix_embed(&g, e->ids, e->table, e->x, H, m);
-  EMIT("gemma_embed_scale", B(e->x, e->ids), B(m * H), m * H / 256, 1);
+  q35_matrix_embed(&g, e->ids, e->roles.table, e->x, H, m);
+  EMIT("gemma_embed_scale", B(e->x, e->ids),
+       B(m * H, H, q35_f32_bits(c->embed_scale)), up_div(m * H, 256u), 1);
   for (uint32_t i = 0; i < L; ++i) {
-    layer *l = e->layers + i;
-    uint32_t d = full(i) ? 512 : 256, heads = full(i) ? 1 : 8, kv = d * heads;
+    gemma4_layer *l = e->roles.layers + i;
+    int is_full = c->layer_is_full[i];
+    uint32_t d = is_full ? c->global_head_dim : c->head_dim;
+    uint32_t heads = is_full ? c->global_kv_heads : c->kv_heads;
+    uint32_t kv = d * heads;
     NORM(e->x, l->input, e->hidden, H, 1, 0, 0);
     project(&g, e->hidden, l->q, e->q, H, HEADS * d, m);
     project(&g, e->hidden, l->k, e->k, H, kv, m);
-    if (!full(i))
+    if (!is_full)
       project(&g, e->hidden, l->v, e->v, H, kv, m);
     NORM(e->q, l->qn, e->qr, d, HEADS, 1, 0);
     NORM(e->k, l->kn, e->kr, d, heads, 1, 0);
     // Global K and V share the projection, before K normalization and RoPE.
-    NORM(full(i) ? e->k : e->v, l->kn, e->vr, d, heads, 0, 1);
+    NORM(is_full ? e->k : e->v, l->kn, e->vr, d, heads, 0, 1);
     EMIT("gemma_append", B(e->kr, e->vr, l->kc, l->vc), B(kv, m, pos, l->slots),
-         m * kv / 256, 1);
-    if (full(i) && m < 16 && pos >= 2048) {
-      // Divide the fixed scratch budget among the incoming verification
-      // rows. Each partition sees at least one key, even for the first row.
+         up_div(m * kv, 256u), 1);
+    if (is_full && m < 16 && pos >= 512) {
+      // Group all query heads sharing each global KV head in one threadgroup
+      // so each K/V row is read once per partition with vectorized loads.
       uint32_t parts = PARTS / m;
-      if (parts > (pos + 127) / 128)
-        parts = (pos + 127) / 128;
-      q35_emit(&g, "gemma_global_parts", B(e->qr, l->kc, l->vc, e->partial),
-               4, B(pos, parts), 2, HEADS, parts, m, 32);
-      EMIT("gemma_global_merge", B(e->partial, e->context), B(parts), HEADS, m);
+      if (parts > (pos + 63u) / 64u)
+        parts = (pos + 63u) / 64u;
+      if (!parts)
+        parts = 1u;
+      uint32_t group = HEADS / heads;
+      q35_emit(&g, "gemma_global_gqa_parts", B(e->qr, l->kc, l->vc, e->partial),
+               4, B(pos, parts, HEADS, heads), 4, heads, parts, m, group * 32u);
+      EMIT("gemma_global_merge", B(e->partial, e->context), B(parts, HEADS),
+           HEADS, m);
+    } else if (!is_full && !vision && m < 16 && pos >= 128) {
+      uint32_t win = pos + 1u < c->window ? pos + 1u : c->window;
+      uint32_t parts = 32u / m;
+      if (parts > 16u)
+        parts = 16u;
+      if (parts > (win + 63u) / 64u)
+        parts = (win + 63u) / 64u;
+      if (!parts)
+        parts = 1u;
+      uint32_t group = HEADS / heads;
+      q35_emit(&g, "gemma_local_gqa_parts", B(e->qr, l->kc, l->vc, e->partial),
+               4, B(pos, parts, l->slots, HEADS, heads), 5, heads, parts, m,
+               group * 32u);
+      q35_emit(&g, "gemma_local_merge", B(e->partial, e->context), 2,
+               B(parts, HEADS), 2, HEADS, m, 1, 128);
     } else if (m < 16) {
       EMIT("gemma_attention", B(e->qr, l->kc, l->vc, e->context, e->ends),
-           B(d, heads, pos, l->slots), HEADS, m);
+           B(d, heads, pos, l->slots, HEADS), HEADS, m);
     } else {
-      q35_emit(&g, full(i) ? "gemma_global_prefill" : "gemma_local_prefill",
+      q35_emit(&g, is_full ? "gemma_global_prefill" : "gemma_local_prefill",
                B(e->qr, l->kc, l->vc, e->context, e->ends), 5,
-               B(pos, m, l->slots), 3, HEADS, (m + 15) / 16, 1, d / 4);
+               B(pos, m, l->slots, HEADS, heads), 5, HEADS, (m + 15) / 16, 1,
+               d / 4);
     }
     project(&g, e->context, l->o, e->update, HEADS * d, H, m);
     NORM(e->update, l->post, e->hidden, H, 1, 0, 0);
     EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 0),
-         m * H / 256, 1);
+         up_div(m * H, 256u), 1);
     NORM(e->x, l->pre_ff, e->hidden, H, 1, 0, 0);
     project(&g, e->hidden, l->gate, e->gate, H, FF, m);
     project(&g, e->hidden, l->up, e->up, H, FF, m);
-    EMIT("gemma_geglu", B(e->gate, e->up), B(m * FF), m * FF / 256, 1);
+    EMIT("gemma_geglu", B(e->gate, e->up), B(m * FF), up_div(m * FF, 256u), 1);
     project(&g, e->gate, l->down, e->update, FF, H, m);
+    if (c->enable_moe) {
+      NORM(e->update, l->moe.post_ff1, e->hidden, H, 1, 0, 0);
+      gemma4_moe_emit(&g, c, &l->moe, &e->moe, e->x, e->hidden, e->update, m,
+                      pos);
+    }
     NORM(e->update, l->post_ff, e->hidden, H, 1, 0, 0);
     EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 1),
-         m * H / 256, 1);
+         up_div(m * H, 256u), 1);
   }
   if (head > 1) {
-    NORM(e->x, e->norm, e->hidden, H, 1, 0, 0);
-    q35_matrix_linear(&g, e->hidden, e->table, e->logits, H, V, m);
-    EMIT("gemma_softcap", B(e->logits), B(m * V), m * V / 256, 1);
+    NORM(e->x, e->roles.norm, e->hidden, H, 1, 0, 0);
+    q35_matrix_linear(&g, e->hidden, e->roles.table, e->logits, H, V, m);
+    EMIT("gemma_softcap", B(e->logits), B(m * V), up_div(m * V, 256u), 1);
     EMIT("gemma_pick", B(e->logits, e->token), B(V), m, 1);
   } else if (head) {
     q35_op_copy(&g, e->x, e->last, H, (m - 1) * H, 0);
-    EMIT("gemma_norm", B(e->last, e->norm, e->hidden), B(H, 1, 0, 0, pos), 1,
-         1);
-    q35_matrix_linear(&g, e->hidden, e->table, e->logits, H, V, 1);
-    EMIT("gemma_softcap", B(e->logits), B(V), V / 256, 1);
+    EMIT("gemma_norm", B(e->last, e->roles.norm, e->hidden),
+         B(H, 1, 0, 0, pos), 1, 1);
+    q35_matrix_linear(&g, e->hidden, e->roles.table, e->logits, H, V, 1);
+    EMIT("gemma_softcap", B(e->logits), B(V), up_div(V, 256u), 1);
     q35_op_argmax(&g, e->logits, 0, e->pairs, e->token, e->ids, V, 1, 258882,
                   258883);
   }
@@ -394,25 +320,88 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
 // rejection still advances the oldest resident key in each sliding ring.
 static uint32_t prefix(gemma *e, const qd_engine_request *q,
                        qd_engine_result *r) {
-  if (!q->reuse || q->vision || !e->valid)
+  if (!q->reuse || q->vision) {
+    if (e->park && e->valid) {
+      double t0 = now();
+      gemma4_park_save(e->park, &e->cfg, &e->roles, stage_data, e->history,
+                       e->valid, e->written, e->saved_count, e->saved_token,
+                       e->saved, 256u);
+      r->park_s += now() - t0;
+      r->parked = gemma4_park_count(e->park);
+      r->parked_bytes = gemma4_park_bytes(e->park);
+    }
     return 0;
-  uint32_t shared = 0;
-  while (shared < q->count && shared < e->valid &&
-         e->history[shared] == q->ids[shared])
-    ++shared;
-  r->shared = shared;
-  int exact = shared == q->count && e->saved_count == q->count;
-  uint32_t n = shared - (shared == q->count && !exact);
-  uint32_t earliest = n >= WINDOW ? n - WINDOW + 1 : 0;
-  if (!n || earliest + e->layers[0].slots < e->written)
+  }
+  uint32_t ring_slots = e->cap;
+  for (uint32_t i = 0; i < e->cfg.layers; i++)
+    if (!e->cfg.layer_is_full[i] && e->roles.layers[i].slots < ring_slots)
+      ring_slots = e->roles.layers[i].slots;
+
+  uint32_t live_shared = 0, live_n = 0;
+  int live_exact = 0;
+  if (e->valid) {
+    while (live_shared < q->count && live_shared < e->valid &&
+           e->history[live_shared] == q->ids[live_shared])
+      ++live_shared;
+    live_exact = live_shared == q->count && e->saved_count == q->count;
+    uint32_t n = live_shared - (uint32_t)(live_shared == q->count && !live_exact);
+    uint32_t earliest = n >= e->cfg.window ? n - e->cfg.window + 1u : 0u;
+    if (n && earliest + ring_slots >= e->written)
+      live_n = n;
+  }
+  r->shared = live_shared;
+
+  if (e->park) {
+    uint32_t park_idx = 0;
+    int park_exact = 0;
+    uint32_t park_n = gemma4_park_match(e->park, &e->cfg, q->ids, q->count,
+                                        &park_idx, &park_exact);
+    if ((park_exact && !live_exact && park_n >= live_n && park_n > 0) ||
+        (park_n >= 64u && park_n > live_n + 16u)) {
+      double t0 = now();
+      uint32_t slide_start = 0;
+      uint32_t restored = gemma4_park_swap(
+          e->park, &e->cfg, &e->roles, stage_data, park_idx, e->history,
+          e->valid, e->written, &e->saved_count, &e->saved_token, e->saved,
+          256u, &slide_start);
+      r->park_s += now() - t0;
+      r->parked = gemma4_park_count(e->park);
+      r->parked_bytes = gemma4_park_bytes(e->park);
+      if (restored) {
+        e->valid = restored;
+        uint32_t floor_written = slide_start ? slide_start + ring_slots : restored;
+        e->written = restored > floor_written ? restored : floor_written;
+        r->shared = park_exact ? q->count : park_n;
+        if (park_exact) {
+          memcpy(stage_data(e->logits), e->saved, (size_t)e->cfg.vocab * 2u);
+          *(uint32_t *)stage_data(e->token) = e->saved_token;
+        }
+        r->reuse_source = park_exact ? QD_REUSE_EXACT : QD_REUSE_PARKED;
+        r->reused = park_n;
+        return park_n;
+      }
+    }
+    uint32_t anchor = e->saved_count ? e->saved_count : e->valid;
+    if (!live_exact && e->valid >= 256u && anchor > live_n + 16u) {
+      double t0 = now();
+      gemma4_park_save(e->park, &e->cfg, &e->roles, stage_data, e->history,
+                       e->valid, e->written, e->saved_count, e->saved_token,
+                       e->saved, 256u);
+      r->park_s += now() - t0;
+    }
+    r->parked = gemma4_park_count(e->park);
+    r->parked_bytes = gemma4_park_bytes(e->park);
+  }
+
+  if (!live_n)
     return 0;
-  if (exact) {
-    memcpy(stage_data(e->logits), e->saved, V * 2);
+  if (live_exact) {
+    memcpy(stage_data(e->logits), e->saved, (size_t)e->cfg.vocab * 2u);
     *(uint32_t *)stage_data(e->token) = e->saved_token;
   }
-  r->reuse_source = exact ? QD_REUSE_EXACT : QD_REUSE_LIVE;
-  r->reused = n;
-  return n;
+  r->reuse_source = live_exact ? QD_REUSE_EXACT : QD_REUSE_LIVE;
+  r->reused = live_n;
+  return live_n;
 }
 
 // Copy the continuation of the latest matching n-gram. The model scores
@@ -438,11 +427,12 @@ static uint32_t propose(gemma *e, uint32_t n, uint32_t *block, uint32_t room) {
   return 0;
 }
 
-static int media_valid(const qd_engine_request *q, uint32_t chunk) {
+static int media_valid(const qd_engine_request *q, uint32_t hidden,
+                       uint32_t chunk) {
   const qv_prompt *v = q->vision;
   if (!v)
     return 1;
-  if (!v->count || v->count > QV_MEDIA || v->dim != H)
+  if (!v->count || v->count > QV_MEDIA || v->dim != hidden)
     return 0;
   uint32_t end = 0;
   for (uint32_t i = 0; i < v->count; i++) {
@@ -465,13 +455,14 @@ static int media_valid(const qd_engine_request *q, uint32_t chunk) {
 
 static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
                qd_engine_result *r) {
+  uint32_t V = e->cfg.vocab;
   memset(r, 0, sizeof *r);
   if (e->failed)
     return fail(e, "reopen Gemma after a failed dispatch");
   if (!q->ids || !qd_request_fits(e->cap, q->count, q->max_tokens) ||
       (q->split_count && !q->splits) || (q->stop_count && !q->stops))
     return fail(e, "invalid Gemma request or context exceeded");
-  if (!media_valid(q, e->chunk))
+  if (!media_valid(q, e->cfg.hidden, e->chunk))
     return fail(e, "invalid Gemma media layout");
   for (uint32_t i = 0; i < q->count; i++)
     if (q->ids[i] >= V)
@@ -518,7 +509,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     }
   }
   if (q->reuse && !q->vision) {
-    memcpy(e->saved, stage_data(e->logits), V * 2);
+    memcpy(e->saved, stage_data(e->logits), (size_t)V * 2u);
     e->saved_token = *(uint32_t *)stage_data(e->token);
     e->saved_count = q->count;
   }
@@ -527,7 +518,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   for (uint32_t i = 0; i < q->max_tokens; i++) {
     uint32_t id = ((uint32_t *)stage_data(e->token))[e->row];
     if (sample) {
-      uint16_t *logits = (uint16_t *)stage_data(e->logits) + e->row * V;
+      uint16_t *logits = (uint16_t *)stage_data(e->logits) + (size_t)e->row * V;
       logits[258882] = logits[258883] = 0xff80;
       int64_t pick = qs_draw(e->sampler, logits, NULL);
       if (pick < 0)
@@ -591,15 +582,18 @@ static int generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   qd_engine_request req = {.ids = ids, .count = count, .max_tokens = tokens};
   return run((gemma *)a, &req, out, r);
 }
+
 static int stream(qd_adapter *a, const qd_engine_request *q,
                   qd_engine_result *r) {
   return run((gemma *)a, q, NULL, r);
 }
+
 static void close_model(qd_adapter *a) {
   gemma *e = (gemma *)a;
   if (!e)
     return;
   qs_close(e->sampler);
+  gemma4_park_close(e->park);
   free(e->times);
   free(e->history);
   free(e->saved);
@@ -608,6 +602,23 @@ static void close_model(qd_adapter *a) {
     stage_close();
   free(e);
 }
+
+static int bind_weights(gemma *e) {
+  uint32_t n = qd_weights_count(e->weights);
+  gemma4_tensor_ref *refs = malloc((size_t)(n ? n : 1u) * sizeof *refs);
+  if (!refs)
+    return fail(e, "out of memory");
+  for (uint32_t i = 0; i < n; i++) {
+    const qd_bound_tensor *b = qd_weights_tensor(e->weights, i);
+    refs[i] = (gemma4_tensor_ref){b->name, b->rows,   b->columns,   b->bytes,
+                                  b->rank, b->handle, b->remainder, b->dtype};
+  }
+  int rc = gemma4_bind_refs(&e->cfg, refs, n, 1, &e->roles, e->error,
+                            sizeof e->error);
+  free(refs);
+  return rc;
+}
+
 static qd_adapter *open_model(const char *dir, const char *lib,
                               const qd_engine_options *o, char *error,
                               size_t size) {
@@ -626,8 +637,7 @@ static qd_adapter *open_model(const char *dir, const char *lib,
       o->kv_cache_q4 || o->masked_attention || o->reserve_last ||
       o->no_dspark) {
     fail(e, "Gemma 4 requires plain or copy decoding, BF16 KV and a supported "
-            "capacity "
-            "and chunk");
+            "capacity and chunk");
     goto bad;
   }
   if (e->chunk > e->cap)
@@ -635,19 +645,20 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   e->gram = o->copy_gram;
   e->limit =
       e->gram ? (o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT) : 0;
-  if (config(e, dir))
+  if (gemma4_parse_config(dir, &e->cfg, e->error, sizeof e->error))
     goto bad;
   qd_checkpoint *ck = qd_checkpoint_open(dir, e->error, sizeof e->error);
   if (!ck)
     goto bad;
-  int invalid = roles(e, ck);
+  int invalid =
+      gemma4_validate_checkpoint(&e->cfg, ck, e->error, sizeof e->error);
   qd_checkpoint_close(ck);
   if (invalid)
     goto bad;
   if (q35_ops_register() ||
       qd_register_signatures(signatures,
                              sizeof signatures / sizeof *signatures) ||
-      stage_open(lib)) {
+      (e->cfg.enable_moe && gemma4_moe_register()) || stage_open(lib)) {
     fail(e, "cannot initialize Gemma Metal kernels");
     goto bad;
   }
@@ -655,20 +666,26 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   double t = now();
   e->weights =
       qd_weights_bind_typed(dir, QD_BACKBONE, e->error, sizeof e->error);
-  if (!e->weights || roles(e, NULL) ||
+  if (!e->weights || bind_weights(e) ||
       state(e, o->scratch_limit ? o->scratch_limit : QD_ENGINE_SCRATCH_LIMIT))
     goto bad;
+  if (o->park_count && o->park_bytes)
+    e->park = gemma4_park_open(o->park_count, o->park_bytes);
   e->bind_s = now() - t;
   if (o->prewarm) {
     t = now();
     const char *kernels[] = {
-        "gemma_global_parts", "gemma_global_merge",
-        "gemma_global_prefill", "gemma_local_prefill", "affine_staged_q4",
-        "q35_affine_embed", "q35_affine_linear", "q35_copy",
-        "q35_argmax",       "gemma_norm",        "gemma_append",
-        "gemma_attention",  "gemma_residual",    "gemma_embed_scale",
-        "gemma_softcap",    "gemma_geglu",       "gemma_pick"};
+        "gemma_global_parts",   "gemma_global_gqa_parts", "gemma_global_merge",
+        "gemma_local_gqa_parts", "gemma_local_merge",
+        "gemma_global_prefill", "gemma_local_prefill",    "affine_staged_q4",
+        "q35_affine_embed",     "q35_affine_linear",      "q35_copy",
+        "q35_argmax",           "gemma_norm",             "gemma_append",
+        "gemma_attention",      "gemma_residual",         "gemma_embed_scale",
+        "gemma_softcap",        "gemma_geglu",            "gemma_pick"};
+    uint32_t moe_n = 0;
+    const char *const *moe_k = gemma4_moe_kernels(&moe_n);
     if (stage_compile_pipelines(kernels, sizeof kernels / sizeof *kernels) ||
+        (e->cfg.enable_moe && stage_compile_pipelines(moe_k, moe_n)) ||
         stage_warm_residency() < 0) {
       fail(e, "cannot prewarm Gemma pipelines");
       goto bad;
@@ -682,6 +699,7 @@ bad:
   close_model((qd_adapter *)e);
   return NULL;
 }
+
 static double warm(qd_adapter *a) { return a ? stage_warm_residency() : -1; }
 static uint32_t capacity(const qd_adapter *a) {
   return ((const gemma *)a)->cap;
@@ -690,20 +708,21 @@ static const char *message(const qd_adapter *a) {
   return ((const gemma *)a)->error;
 }
 static const uint16_t *logits(const qd_adapter *a, uint32_t *count) {
-  *count = V;
   const gemma *e = (const gemma *)a;
-  return (const uint16_t *)stage_data(e->logits) + e->row * V;
+  *count = e->cfg.vocab;
+  return (const uint16_t *)stage_data(e->logits) + (size_t)e->row * e->cfg.vocab;
 }
 static const char *draft_mode(const qd_adapter *a) {
   return ((const gemma *)a)->gram ? "copy" : "none";
 }
+
 const qd_adapter_ops qd_gemma4_adapter_ops = {
     .draft_mode = draft_mode,
     .arch = QD_ARCH_GEMMA4,
-    .name = "gemma4_unified",
+    .name = "gemma4",
     .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_COPIES |
-                    QD_CAP_REUSE | QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO |
-                    QD_CAP_TOOLS,
+                    QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_AUDIO |
+                    QD_CAP_VIDEO | QD_CAP_TOOLS,
     .open = open_model,
     .close = close_model,
     .generate = generate,

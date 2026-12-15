@@ -1,0 +1,61 @@
+// Modular host-RAM conversation parking for Gemma 4 (12B Unified, 26B-A4B MoE,
+// 31B Dense). Pure C23 (no Metal dependency): snapshots live global KV rows
+// plus the active sliding-window range (including thought-stripped prompt
+// anchor) into bounded LRU host slots so parallel conversations switch in
+// milliseconds instead of cold-prefilling.
+#ifndef QUENCH_GEMMA4_PARK_H
+#define QUENCH_GEMMA4_PARK_H
+
+#include "gemma4_config.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct gemma4_park gemma4_park;
+
+// Create a parking store bounded by max_slots (0 disables) and max_bytes.
+// Returns NULL when parking is disabled or allocation fails.
+gemma4_park *gemma4_park_open(uint32_t max_slots, uint64_t max_bytes);
+void gemma4_park_close(gemma4_park *p);
+
+uint32_t gemma4_park_count(const gemma4_park *p);
+uint64_t gemma4_park_bytes(const gemma4_park *p);
+
+// Save live KV state (accessed via data_fn(handle)) into a parked LRU slot.
+// Skips silently when valid < min_tokens or entry exceeds max_bytes.
+// Returns 1 if parked, 0 if skipped, -1 on OOM.
+int gemma4_park_save(gemma4_park *p, const gemma4_config *cfg,
+                     const gemma4_roles *roles, void *(*data_fn)(unsigned),
+                     const uint32_t *history, uint32_t valid, uint32_t written,
+                     uint32_t saved_count, uint32_t saved_token,
+                     const uint16_t *saved_logits, uint32_t min_tokens);
+
+// Find the parked entry yielding the longest reusable prefix for ids[0..count-1].
+// Returns the reusable length (0 if none), writing slot index and exact flag.
+uint32_t gemma4_park_match(const gemma4_park *p, const gemma4_config *cfg,
+                           const uint32_t *ids, uint32_t count,
+                           uint32_t *best_idx, int *best_exact);
+
+// Restore parked slot `idx` into live GPU KV buffers (unwrapping sliding rows
+// to their exact `% slots` positions), history, and optional saved logits.
+// Removes the entry from the park store (it is now live). Returns restored
+// valid length (0 on invalid idx).
+uint32_t gemma4_park_restore(gemma4_park *p, const gemma4_config *cfg,
+                             const gemma4_roles *roles,
+                             void *(*data_fn)(unsigned), uint32_t idx,
+                             uint32_t *history, uint32_t *saved_count,
+                             uint32_t *saved_token, uint16_t *saved_logits);
+
+// Atomically swap parked slot `idx` into live GPU KV buffers while parking the
+// outgoing live conversation (when live_valid >= min_tokens) so a full store
+// (even max_slots == 1) can never evict the target slot being restored.
+// Returns restored valid length (0 on invalid idx).
+uint32_t gemma4_park_swap(gemma4_park *p, const gemma4_config *cfg,
+                          const gemma4_roles *roles,
+                          void *(*data_fn)(unsigned), uint32_t idx,
+                          uint32_t *history, uint32_t live_valid,
+                          uint32_t live_written, uint32_t *saved_count,
+                          uint32_t *saved_token, uint16_t *saved_logits,
+                          uint32_t min_tokens, uint32_t *out_slide_start);
+
+#endif

@@ -108,8 +108,15 @@ typedef struct {
   int detect_cycles, cycle, nonprose;
   uint64_t recent[24];
   unsigned recent_count;
+  // Exact periodic token-ID repetition guard (catches runaway code/JSON/prose loops).
+  uint32_t tok_ring[512];
+  uint32_t tok_count;
+  int tok_loop;
 } qc_loop;
 // Feed reasoning text; returns 1 once a loop is found.
 int qc_loop_feed(qc_loop *l, const char *text, size_t len);
+// Feed a generated token ID; returns 1 when a verbatim periodic token loop is
+// detected (>= 128 tokens / 6 cycles in reasoning; >= 384 tokens / 8 cycles outside).
+int qc_loop_feed_id(qc_loop *l, uint32_t id, int in_reasoning);
 
 #endif

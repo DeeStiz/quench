@@ -1,6 +1,14 @@
-# Gemma 4 12B Unified
+# Gemma 4 (12B Unified, 26B-A4B MoE, 31B Dense)
 
-Quench runs the instruction-tuned [Gemma 4 Unified release](https://gemma.ai/models/releases/) on Apple Silicon. Inference is local. Use the [MLX community 4-bit export](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit/tree/73bcf09092aa277861d5a191b989b666f7f32e8f) at revision `73bcf09092aa277861d5a191b989b666f7f32e8f`. Keep the config, index, both weight shards, tokenizer and chat template together. The tested directory is `~/models/gemma-4-12B-it-4bit`.
+Quench runs instruction-tuned [Gemma 4 releases](https://gemma.ai/models/releases/) locally on Apple Silicon through a modular adapter (`gemma4_config`, `gemma4_moe`, `gemma4_park`, `gemma4` text backbone, and standalone `gemma4_vit` / `gemma_project` media connectors).
+
+| Variant | Pinned export / revision | Verified status | Modalities |
+| --- | --- | --- | --- |
+| **Gemma 4 12B Unified** | [`mlx-community/gemma-4-12B-it-4bit`](https://huggingface.co/mlx-community/gemma-4-12B-it-4bit/tree/73bcf09092aa277861d5a191b989b666f7f32e8f) (`73bcf09092aa277861d5a191b989b666f7f32e8f`) | Text, tools, thinking, reuse, copy drafts, image/audio/video verified vs MLX-LM | `image_input`, `audio_input`, `video_input` |
+| **Gemma 4 26B-A4B MoE** | [`mlx-community/gemma-4-26b-a4b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit/tree/0d77464eeb233a2da68ebf9d7dc4edaac7db956d) (`0d77464eeb233a2da68ebf9d7dc4edaac7db956d`, 15.34 GB) | Text, tools, thinking, reuse, copy drafts, and inline images (`gemma4_vit`) verified vs MLX-LM / MLX-VLM | `image_input` only (`audio_config: null`) |
+| **Gemma 4 31B Dense** | [`mlx-community/gemma-4-31b-it-4bit`](https://huggingface.co/mlx-community/gemma-4-31b-it-4bit/tree/696d436c404745a59f30e4939a658162b0a9e57f) (`696d436c404745a59f30e4939a658162b0a9e57f`) | Config parser (`1,654` expected text tensors) and `32/16` + `32/4` attention kernels unit-tested; full checkpoint run not yet measured | `image_input` (when checkpoint is installed) |
+
+Keep each checkpoint's config, index, weight shards, tokenizer and chat template together. The tested local directories are `~/models/gemma-4-12B-it-4bit` and `~/models/gemma-4-26b-a4b-it-4bit`.
 
 ## Selecting the model
 
@@ -21,7 +29,7 @@ Start with an optional system or developer message, followed by user and assista
 
 Switching a long conversation to Gemma sends the history to a newly loaded model. On December 14, OpenCode switched after a 39,648-token Nemotron prompt. Gemma opened in 3.27 s. More than nine minutes later there was still no reply. A stack sample showed Quench waiting on Metal in Gemma prefill. The serial worker could not answer a health check. The turn was interrupted, so the exact Gemma token count and time to completion are unknown.
 
-The [adapter](../src/gemma4.c) now uses staged 4-bit projections and [tiled attention](../src/gemma4.metal) from 16 rows. Each SIMD group processes 128 channels and shares partial scores with its peers. From 2,048 prior tokens, global attention for fewer than 16 rows divides the prefix into independent key ranges and merges their softmax statistics. The partial results use about 8 MiB of scratch at the server capacity. Sliding layers preserve their 1,024-token window and bidirectional image spans. Global layers remain causal, so later chunks can take longer. The server sends SSE comments between chunks. It checks for disconnection there and discards an unfinished prefix if the stream fails. Clients need not display comments.
+The [adapter](../src/gemma4.c) now uses staged 4-bit projections and [tiled attention](../src/gemma4.metal) from 16 rows. Each SIMD group processes 128 channels and shares partial scores with its peers. For short decode and verification batches (`m < 16`), global attention from 512 prior tokens uses GQA-grouped partitioned decode (`gemma_global_gqa_parts`, one threadgroup per KV head reading `bfloat4` vectors once across all grouped query heads — 8× less KV traffic on 26B-A4B/31B and 16× less on 12B) and sliding attention from 128 prior tokens uses partitioned branchless decode (`gemma_local_gqa_parts` + `gemma_local_merge`). The partial results use about 8 MiB of scratch at the server capacity. Sliding layers preserve their 1,024-token window and bidirectional image spans. Global layers remain causal, so later chunks can take longer. The server sends SSE comments between chunks. It checks for disconnection there and discards an unfinished prefix if the stream fails. Clients need not display comments.
 
 To check progress on this Mac, watch `~/.local/state/quench/server.log` for `Gemma prefill`. Prompt and response text are not logged by this check. An identical text retry can reuse all prompt tokens. A model switch, a media request or a branch older than the ring can require another cold pass.
 
@@ -76,17 +84,28 @@ Add a `tools` array to the chat body. This example requests a call without execu
 
 For `finish_reason: "tool_calls"`, read `message.tool_calls` or collect the streamed deltas. The [renderer and parser](../src/chat.c) translate between [Gemma control tokens](https://gemma.ai/get-started/prompt-formatting/) and OpenAI function calls. Names must match declared functions and arguments must parse as JSON objects. Use simple object schemas with typed properties, arrays, string enums and required fields. The caller validates arguments, decides whether to run the function and supplies the result. Append the returned assistant message and then `{"role":"tool","tool_call_id":"<returned id>","content":"Sunny, 23 degrees Celsius."}` to the history. Resend the tools. A mismatched call ID fails validation. Use `tool_choice: "none"` to omit declarations. Forced choices and arbitrary JSON Schema constraints are not enforced.
 
-## Reuse and speculative decoding
+## Reuse, conversation parking, loop guard and speculative decoding
 
-Text and tool turns reuse the resident token prefix. An exact prompt can restore the final logits. A changed suffix resumes only while the sliding layers still contain the needed rows, including after speculative writes. An older branch falls back to a fresh prefill. Read `usage.prompt_tokens_details.cached_tokens` or disable reuse with `--no-reuse`. Media requests always prefill from scratch and invalidate the previous text prefix. There is no conversation parking.
+Text and tool turns reuse the resident token prefix. An exact prompt can restore the final logits. A changed suffix resumes only while the sliding layers still contain the needed rows, including after speculative writes. An older branch falls back to a fresh prefill. Read `usage.prompt_tokens_details.cached_tokens` or disable reuse with `--no-reuse`. Media requests always prefill from scratch and invalidate the previous text prefix.
 
-The server uses a four-token match against earlier prompt and generated IDs to propose up to seven following IDs. Gemma verifies them together in one causal pass. Decoding commits only matching predictions, stops at the first disagreement and continues from the target prediction. Sampling draws once per emitted token. The active catalog entry reports `draft_mode: "copy"`. The [fixed-token CLI](fixed-token-generation.md) opts in with `--copy-drafts 4 --copy-limit 7`. This method needs no assistant weights. MTP and DFlash2 are unsupported.
+When `--park` is enabled (server default 8 slots / 8 GiB, or bounded per model with `--park-gib`), switching to a different conversation or major branch parks the active conversation's global KV, active sliding ring rows (preserving keys back to `min(saved_count, valid) - window` for thought-stripped follow-ups), token history and saved prompt logits in host RAM via [`src/gemma4_park.c`](../src/gemma4_park.c). Returning to a parked conversation atomically swaps the live and parked contexts (`QD_CAP_PARK`), avoiding cold prefills when parallel coding agents alternate.
+
+The server uses an eight-token match against earlier prompt and generated IDs (`copy_gram = 8`, matching Qwen4 MoE) to propose up to seven following IDs. Gemma verifies them together in one causal pass. Decoding commits only matching predictions, stops at the first disagreement and continues from the target prediction. Sampling draws once per emitted token. The active catalog entry reports `draft_mode: "copy"`. The [fixed-token CLI](fixed-token-generation.md) opts in with `--copy-drafts 8 --copy-limit 7` (or `--copy-drafts 2` in feature tests). This method needs no assistant weights. MTP and DFlash2 are unsupported.
+
+To prevent runaway repetition loops on long prompts, the server enables the sentence-cycle detector and a token-level periodic repetition guard (`qc_loop_feed_id` in [`src/chat.c`](../src/chat.c)): inside reasoning, repeating periods of 1–64 tokens over at least 128 tokens (≥6 cycles) close the thought channel (`101`); outside reasoning, repeating periods over at least 384 tokens (≥8 cycles) stop generation cleanly.
 
 ## Adapter integration
 
-- [Dispatch](../src/adapter.c) matches `gemma4_unified` with `gemma4_unified_text`. The [adapter](../src/gemma4.c) checks the 48-layer layout, RoPE settings, tied output table, packed U32 matrices and BF16 scales and biases in groups of 64 before opening Metal. The [loader](../src/checkpoint_bind.c) copies misaligned tensors for typed shader access. The [inspector](../src/inspect.c) counts the modality projections separately. [Media decoding](../src/gemma_media.m) and [projection](../src/gemma_project.c) supply BF16 rows directly to the backbone. Only sliding layers attend bidirectionally within an image or a single video frame. Audio stays causal.
-- The [Metal kernels](../src/gemma4.metal) share [packed matrix operations](../src/qwen35_ops.metal) with Qwen3.5. Each block of six layers has five sliding layers with eight KV heads and one global layer with one KV head. The latter shares the key projection with values before normalization and rotates only a quarter of each head. Sliding KV holds up to 1,024 + chunk − 1 rows so the last incoming key cannot overwrite a key needed by the first query. The default 2,048-row server chunk keeps each visual block together.
-- The [tokenizer](../src/tokenizer.c) normalizes spaces to `▁`, applies ranked Unicode BPE merges and decodes fallback bytes. [Chat](../src/chat.c) supplies BOS, turn boundaries and the empty thought channel for direct answers. It removes prior thought channels and separates new reasoning from content. Generation suppresses IDs 258882 and 258883. Chat stops on 1, 106 or 50. [Fixed-ID generation](fixed-token-generation.md) takes rendered IDs and continues to the requested count.
+The Gemma 4 stack is split into five independent modules:
+
+- **Config & role validation ([`src/gemma4_config.h`](../src/gemma4_config.h), [`src/gemma4_config.c`](../src/gemma4_config.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-config-test`). Parses `config.json` for `gemma4_unified` (`gemma4_unified_text`) and `gemma4` (`gemma4_text`), including per-layer 8-bit `router.proj` quantization overrides on 26B-A4B, and validates exact 1D/2D/3D tensor shapes, dtypes, byte lengths and alignment (`1,324` text tensors for 12B, `1,339` for 26B-A4B, `1,654` for 31B).
+- **Mixture-of-Experts subsystem ([`src/gemma4_moe.h`](../src/gemma4_moe.h), [`src/gemma4_moe.c`](../src/gemma4_moe.c), [`src/gemma4_moe.metal`](../src/gemma4_moe.metal)):** Allocated and emitted only when `enable_moe_block` is true. Implements `gemma4_moe_router_norm` (`rms_norm(x, scale * H^-0.5)`), 8-bit/4-bit `router.proj` (`q35_matrix_linear` for `m < 16`, `affine_staged_q8`/`q4` for `m >= 16`), `gemma4_moe_route` (top-`K` selection with softmax over the selected `K` logits × `per_expert_scale`), fused decode/short-batch kernels (`gemma4_moe_geglu_q4` + `gemma4_moe_down_q4` for `m <= 8`), and expert-grouped prefill (`gemma4_moe_plan`, `gemma4_moe_pack`, `affine_staged_q4` in mode `p[4]=1`, `gemma_geglu`, `gemma4_moe_combine` for `m > 8`), then `post_feedforward_layernorm_2` + `gemma4_moe_add` (`h1 + h2`) before the shared `post_feedforward_layernorm`.
+- **Host-RAM conversation parking ([`src/gemma4_park.h`](../src/gemma4_park.h), [`src/gemma4_park.c`](../src/gemma4_park.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-park-test`). Provides bounded-byte LRU storage of global KV prefixes, wrapped sliding ring slices, token histories and exact-prompt logits, with atomic `gemma4_park_swap` (safe even with a 1-slot budget).
+- **Shared text backbone ([`src/gemma4.c`](../src/gemma4.c), [`src/gemma4.metal`](../src/gemma4.metal)):** Dispatched from [`src/adapter.c`](../src/adapter.c) as architecture `"gemma4"`. Shares packed matrix helpers ([`src/qwen35_ops.metal`](../src/qwen35_ops.metal), [`src/staged.metal`](../src/staged.metal)). Parameterizes `H`, `FF`, `embed_scale`, `n_heads`, `kv_heads`, `global_kv_heads` and `layer_types` per model (`16/8/1` on 12B, `16/8/2` on 26B-A4B, `32/16/4` on 31B). Global layers share `k_proj` with values before normalization and apply proportional RoPE (`partial_rotary_factor = 0.25`, `theta = 1e6`). Sliding KV rings hold `1,024 + chunk - 1` rows; only sliding layers attend bidirectionally within an image or video frame.
+- **Modular media connectors:** Per-connector capability masks in [`src/vision_input.h`](../src/vision_input.h) and [`src/vision_adapter.c`](../src/vision_adapter.c) ensure `/v1/models` and [`src/gemma_media.m`](../src/gemma_media.m) advertise and accept only supported modalities per checkpoint:
+  - **12B Unified ([`src/gemma_project.c`](../src/gemma_project.c)):** Direct 48 × 48 RGB patch and 640-sample audio projection (`image_input`, `audio_input`, `video_input`).
+  - **26B-A4B / 31B ViT ([`src/gemma4_vit.c`](../src/gemma4_vit.c)):** Standalone 27-layer `gemma4_vision` ViT (`H=1152`, 16 heads × `d=72`, 16 × 16 patches, 2D learned position embeddings, 2D RoPE `theta=100`, QKV RMSNorm, `scale=1` bidirectional attention, GeGLU MLP, 3 × 3 pooling × `sqrt(1152)`, `std_bias`/`std_scale`, and `embed_vision` `RMSNormNoScale` + 4-bit/BF16 linear projection) over MPS (`vision_metal.h`) and Accelerate (`image_input` only when `audio_config` is null).
+- **Tokenizer & chat ([`src/tokenizer.c`](../src/tokenizer.c), [`src/chat.c`](../src/chat.c)):** Matches `gemma4_unified`, `gemma4` and `gemma4_text` as `QT_FORMAT_GEMMA4` (the 26B-A4B `chat_template.jinja` is byte-for-byte identical to 12B Unified). Normalizes spaces to `▁`, applies ranked Unicode BPE merges, formats BOS/turn/thought/tool tokens, suppresses IDs 258882 and 258883 during generation, and stops on 1, 106 or 50.
 
 ## Reproducing the checks
 
@@ -94,9 +113,12 @@ Use the repository Python 3.15 environment with tokenizers 0.23.3 and Jinja2 3.1
 
 ```sh
 make all build/stages.metallib build/stream_cli build/stage_device.dylib
-make portable-test
+make portable-test gemma4-config-test gemma4-park-test vision-input-test
 make gemma4-chat-test
+make gemma4-chat-test GEMMA4_MODEL="$HOME/models/gemma-4-26b-a4b-it-4bit"
+build/gemma4_config_test "$HOME/models/gemma-4-12B-it-4bit" "$HOME/models/gemma-4-26b-a4b-it-4bit"
 build/quench inspect "$HOME/models/gemma-4-12B-it-4bit"
+build/quench inspect "$HOME/models/gemma-4-26b-a4b-it-4bit"
 # Optional feature fixtures. The harness verifies their SHA-256 hashes.
 curl -fLsS https://raw.githubusercontent.com/pytorch/hub/master/images/dog.jpg -o build/dog.jpg
 curl -fLsS https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav -o build/jfk.wav
@@ -105,6 +127,8 @@ curl -fLsS https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit"
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit" --features
 quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-12B-it-4bit" --long
+quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-26b-a4b-it-4bit"
+quench-build gpu --consumers-paused -- python3.15 tests/gemma4_test.py "$HOME/models/gemma-4-26b-a4b-it-4bit" --features
 ```
 
 The [CPU test](../tests/gemma4_chat_test.py) matched 136 tokenizer round trips and 25 rendered prompts against the checkpoint, including Unicode, byte fallback, whitespace, prior reasoning thinking on/off, mixed media markers, function declarations and call history. It also checks channel parsing and rejection of unsupported messages. The two shards total 6,741,039,511 bytes, including headers. Their SHA-256 values in shard order are `0d58feed0c98a69c07317b4481aeae5ab2785f12a496ea96ab24c4842808de78` and `5b00a1bcb596ce6e827b4cdea6ecf2a0f35bb01306eb87c1ea4b3bcde36c7755`.
@@ -137,6 +161,32 @@ The December 14 rerun preserved all 13 greedy IDs. The feature suite also exerci
 | Speculation | With a two-token match the streaming engine accepted four of seven proposals on the six-word task. The seven-output CLI accepted three of three. Complete greedy and seeded test outputs matched the copy-disabled path. Cancellation after five tokens and retry passed. |
 
 These are correctness fixtures. Media results are behavioral checks. No end-to-end speedup or media logit parity has been established. See [long prompts](#long-prompts-in-opencode) for later text checks. Open-ended answer quality, sustained speed and memory pressure during long conversations remain unmeasured. The Qwen4 tool timings elsewhere in this repository apply only to Qwen4.
+
+### Gemma 4 26B-A4B MoE verification (December 15, 2026)
+
+On the 48 GiB M5 Max (thermal warnings none, swap steady at 5,094 MiB used / 6,144 MiB total), `mlx-community/gemma-4-26b-a4b-it-4bit` (`0d77464eeb233a2da68ebf9d7dc4edaac7db956d`, 3 shards totaling 15,341,205,776 bytes: 1,339 backbone tensors / 14.20 GB + 358 vision tensors / 1.14 GB) passed all CPU and GPU checks while 12B Unified retained all 13/13 MLX-LM greedy IDs (`cosine >= 0.99970`).
+
+| Prompt (26B-A4B MoE) | Input IDs | Reply | Cosine vs MLX-LM `0.32.3.dev8` | Max abs diff |
+| --- | ---: | --- | ---: | ---: |
+| Arithmetic | 26 | 4 | 0.999744 | 1.4375 |
+| Capital of France | 25 | Paris | 0.999993 | 0.625 |
+| Copy six words | 24 | red green blue orange pink yellow | 0.999990 | 0.500 |
+| Arithmetic after repeated filler (ring wrap) | 1,187 | 4 | 0.999106 | 3.004 |
+
+All 13/13 greedy IDs matched MLX-LM (`mlx 0.32.5`) across all four prompts, including 1,187-token sliding ring wrap, extra split boundaries (`1023, 1025, 1129`), seeded sampling, cancellation, tool calls (`get_weather({"city":"Paris"})`, regular and streamed, `69/104` reused on tool result), thinking (`reasoning_content`), and copy-draft speculation (4/7 accepted in stream, 3/3 in CLI, identical IDs to plain decode).
+
+- **Attention kernel unit tests:** Passed all seven layouts covering 12B (`16/8`, `16/1`), 26B-A4B (`16/2` global), and 31B (`32/16` local, `32/4` global), including `gemma_global_parts`, `gemma_global_gqa_parts`, and `gemma_local_gqa_parts` / `gemma_local_merge`.
+- **Long-context parity, conversation parking & 32K decode optimization (December 15, 2026; thermal warnings none, swap 6,104 MiB used / 7,168 MiB total):**
+  - **4,454-token MLX-LM parity (`chunk = 2048`):** Matched all 12/12 greedy output IDs bit-for-bit against MLX-LM `0.32.3.dev8` while exercising `gemma_global_gqa_parts` and `gemma_local_gqa_parts`.
+  - **Real `dog.jpg` feature suite (`26B-A4B --features`):** Passed end-to-end (`image_url 278 dog`, `80 ms` first token), tools, reuse, copy-drafts, and `parking` capability advertisement.
+  - **GPU alternating-conversation parking (`stream_cli`, `capacity = 8192`, `chunk = 1024`, `park = 4`):** Both 626-token and 3,932-token ring-wrapped conversations (sharing a 1,500-token system prompt) restored bit-exact greedy replies (`MANGO`, `CEDAR`, `QUARTZ`, `TOPAZ`) from host RAM (`source = 4`). On the 3,932-token pair, parked switches reached first token in **86.8–94.1 ms** (including 49.7–54.7 ms swap) versus **941.6–968.0 ms** cold (~10–11× faster).
+  - **Isolated `quench-generate` 32K & short decode measurements (26B-A4B, fresh processes):**
+    - 32,726-token prompt (`chunk = 2048`, 64 output tokens, `scratch = 517.1 MB`, 2 fresh runs): `first_id = 9.91–10.10 s` (**3,241–3,303 tok/s**), **73.70–74.79 tok/s wall** (**90.60–91.38 tok/s GPU**, **`10.94–11.04 ms/tok`**) — compared with 27–33 tok/s (`31–33 ms/tok`) observed in live 36K–43K sessions prior to `gemma_global_gqa_parts` and `gemma_local_gqa_parts`.
+    - Short prompt (`prompt = 26`, 128 output tokens): `first_id = 46.2 ms`, **86.10 tok/s wall** (**104.14 tok/s GPU**, **`9.60 ms/tok`**).
+    - 2,047-token single-chunk prefill (`chunk = 2047`, `scratch = 493.1 MiB`): `first_id = 0.397 s` (**5,158.6 tok/s**).
+- **Modular 27-layer `gemma4_vit` image connector:**
+  - CPU embedding parity on a 768 × 768 PNG (`16 × 16 = 256` soft tokens × 2,816 dims): `0.9999988` overall cosine similarity (`0.9999975` worst single token, `max_err = 0.0627`) against FP32 `mlx_vlm` (`0.998146` vs BF16 `mlx_vlm`), completing in 2.05 s on CPU vs 22.21 s for CPU MLX.
+  - End-to-end `quench-server` (MPS ViT + Metal 4 MoE, capabilities `chat, copies, image_input, parking, prefix_reuse, sampling, tools`, audio cleanly rejected with HTTP 400): correctly identified `"The image features a blue square inside a red circle."` (284 prompt tokens, 1.86 s end-to-end), read `"QUENCH 42"` verbatim (281 prompt tokens, 1.52 s end-to-end), and returned `"dog"` on the pinned `dog.jpg` fixture (278 prompt tokens).
 
 ## Live service check
 

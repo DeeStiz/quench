@@ -445,17 +445,26 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
   for (uint32_t i = 0; i < count && !x->ended && !x->stops.stopped; ++i) {
     ++x->generated;
+    int in_reason = qc_parser_in_reasoning(x->parser);
+    int tok_hit =
+        x->loop ? qc_loop_feed_id(x->loop, ids[i], in_reason) : 0;
     // Only the last ID in a verification block is replaceable. Leave
     // natural closes, final answers and tool JSON alone.
-    if (i + 1 == count && qc_parser_in_reasoning(x->parser) &&
+    if (i + 1 == count && in_reason &&
         ids[i] != x->think_close && !x->closed_loop && !x->closed_budget) {
-      if (x->loop && (x->loop->looping || x->loop->cycle)) {
+      if (x->loop && (x->loop->looping || x->loop->cycle || tok_hit)) {
         ids[i] = x->think_close;
         x->closed_loop = 1;
+        x->loop->tok_count = 0;
+        x->loop->tok_loop = 0;
       } else if (x->budget && qc_parser_reasoning_tokens(x->parser) >= x->budget) {
         ids[i] = x->think_close;
         x->closed_budget = 1;
       }
+    } else if (!in_reason && tok_hit) {
+      x->ended = 1;
+      x->closed_loop = 1;
+      break;
     }
     int r = qc_parser_push(x->parser, ids[i]);
     if (r) {
@@ -608,7 +617,7 @@ static int reopen(server *s) {
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL};
   if (format == QT_FORMAT_GEMMA4) {
     o.batch_verify = 1;
-    o.copy_gram = 4;
+    o.copy_gram = 8;
   }
   qd_plan = (tune_plan){0};
   if (format == QT_FORMAT_QWEN4) {
@@ -879,8 +888,10 @@ static void chat(server *s, connection *c, request *r) {
     sampling.presence = (float)json_number_value(setting);
   if (json_is_integer(setting = json_object_get(body, "seed")))
     sampling.seed = (uint64_t)json_integer_value(setting);
-  qc_loop *loop = thinks ? calloc(1, sizeof *loop) : NULL;
-  if (loop && step) loop->detect_cycles = 1;
+  qc_loop *loop =
+      (thinks || format == QT_FORMAT_GEMMA4) ? calloc(1, sizeof *loop) : NULL;
+  if (loop && (step || format == QT_FORMAT_GEMMA4))
+    loop->detect_cycles = 1;
   reply x = {.c = c, .budget = limit_reasoning, .step = step,
              .report_budget = adaptive || steps || budget,
              .stream = json_is_true(json_object_get(body, "stream")),
@@ -1044,7 +1055,9 @@ static json_t *model_json(const server *s, uint32_t i) {
   const config *cfg = s->cfg;
   const model_slot *m = &cfg->models[i];
   uint32_t flags = qd_capabilities(m->arch);
-  if (!m->vision.ops) flags &= ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO);
+  uint32_t media_caps = m->vision.ops ? m->vision.ops->capabilities : 0;
+  flags = (flags & ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO)) |
+          (flags & media_caps);
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},

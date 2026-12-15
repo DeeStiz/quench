@@ -68,7 +68,8 @@ The local configuration adds Gemma 4 and the two [trellis exports](trellis.md) t
 | Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
 | Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
-| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, four-token match |
+| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
+| [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
@@ -104,11 +105,12 @@ Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server
 
 ### Gemma 4 chat
 
-Register the [12B Unified instruction checkpoint](google-models.md) with
-`--alt-model gemma-4-12B-it-4bit` or serve it as the primary with BF16 KV.
-Use the exact catalog ID. Gemma accepts [inline images, speech and video](google-models.md#media-inputs)
+Register the [12B Unified or 26B-A4B MoE instruction checkpoint](google-models.md) with
+`--alt-model gemma-4-12B-it-4bit` or `--alt-model gemma-4-26b-a4b-it-4bit`, or serve either as the primary with BF16 KV.
+Use the exact catalog ID. Gemma accepts [inline images (plus speech and video on 12B Unified)](google-models.md#media-inputs)
 and [function calls and results](google-models.md#tool-calling). The server verifies
-copy drafts and reuses [live text prefixes](google-models.md#reuse-and-speculative-decoding).
+eight-token copy drafts, enables the repetition-loop guard, reuses [live text prefixes](google-models.md#reuse-conversation-parking-loop-guard-and-speculative-decoding),
+and parks inactive conversations in bounded host RAM (`--park-gib`).
 Media prompts always start fresh.
 On [long prompts](google-models.md#long-prompts-in-opencode), streaming replies include
 `: prefill completed/total` SSE comments between chunks. Ignore comment lines when

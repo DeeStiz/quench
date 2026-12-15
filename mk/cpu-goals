@@ -31,6 +31,8 @@ draft-config-test
 forward-trace-test
 ple-tables-test
 bench-engine-test
+gemma4-config-test
+gemma4-park-test
 gemma4-chat-test
 speech-test
 image-test

@@ -17,6 +17,8 @@ from tokenizers import Tokenizer
 if os.environ.get("QUENCH_SLOT") != "exclusive":
     sys.exit("requires quench-build gpu --consumers-paused in a drained window")
 model = Path(sys.argv[1]).resolve()
+model_cfg = json.loads((model / "config.json").read_text())
+is_unified = model_cfg.get("model_type") == "gemma4_unified"
 stops = [1, 106, 50]
 question = "What is 2+2? Reply with only the number."
 tok = Tokenizer.from_file(str(model / "tokenizer.json"))
@@ -102,11 +104,12 @@ def native():
         (Path(tmp) / "config.json").write_text(json.dumps(config))
         bad = sp.run(["build/quench-generate", tmp, "--ids", "2"], capture_output=True,
                      text=True, timeout=10)
-        assert bad.returncode and "expected Gemma 4 Unified" in bad.stderr, bad
+        want_err = "expected Gemma 4 Unified" if is_unified else "expected Gemma 4 with MLX affine"
+        assert bad.returncode and want_err in bad.stderr, bad
     return rows, predictions
 
 
-def media_tools(request):
+def media_tools(request, caps):
     import base64
     import hashlib
 
@@ -115,18 +118,20 @@ def media_tools(request):
         assert hashlib.sha256(raw).hexdigest() == digest
         return base64.b64encode(raw).decode()
 
-    dog = data("dog.jpg", "f3f87bb8ab3c26c7ecfd3ac60421d7f32b0503d1d6c5baf8bac42ed93d86351a")
-    speech = data("jfk.wav", "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e")
-    movie = data("flower.mp4", "0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451")
-    cases = [
-        (dict(type="image_url", image_url=dict(url="data:image/jpeg;base64,"+dog)),
-         "What animal is in this photo? Use one word.", ("dog", "samoyed", "canine")),
-        (dict(type="input_audio", input_audio=dict(data=speech, format="wav")),
-         "Transcribe the following English speech verbatim. Output only the transcript on one line, with no commentary.",
-         ("ask not what your country can do for you",)),
-        (dict(type="video_url", video_url=dict(url="data:video/mp4;base64,"+movie)),
-         "What is the main subject of this video? Answer in one short sentence.", ("flower", "bloom", "bee")),
-    ]
+    cases = []
+    if "image_input" in caps:
+        dog = data("dog.jpg", "f3f87bb8ab3c26c7ecfd3ac60421d7f32b0503d1d6c5baf8bac42ed93d86351a")
+        cases.append((dict(type="image_url", image_url=dict(url="data:image/jpeg;base64,"+dog)),
+                      "What animal is in this photo? Use one word.", ("dog", "samoyed", "canine")))
+    if "audio_input" in caps:
+        speech = data("jfk.wav", "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e")
+        cases.append((dict(type="input_audio", input_audio=dict(data=speech, format="wav")),
+                      "Transcribe the following English speech verbatim. Output only the transcript on one line, with no commentary.",
+                      ("ask not what your country can do for you",)))
+    if "video_input" in caps:
+        movie = data("flower.mp4", "0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451")
+        cases.append((dict(type="video_url", video_url=dict(url="data:video/mp4;base64,"+movie)),
+                      "What is the main subject of this video? Answer in one short sentence.", ("flower", "bloom", "bee")))
     failed = []
     for part, text, keys in cases:
         try:
@@ -213,27 +218,38 @@ def speculation():
 
 
 def attention_tiles():
-    """Check full and wrapped KV, padded queries and bidirectional image spans."""
+    """Check full and wrapped KV, padded queries, multi-KV-head layouts and bidirectional image spans."""
     from qwen35_ops_test import Device, U32, bf16_float
     rng = np.random.default_rng(7361)
     dev = Device("build/stage_device.dylib", "build/stages.metallib")
     try:
-        for d, past, count in [(256, 0, 17), (256, 2143, 45), (512, 0, 31), (512, 3011, 33)]:
+        # (d, past, count, n_heads, kv_heads, legacy_zero_params)
+        shapes = [
+            (256, 0, 17, 16, 8, True),
+            (256, 2143, 45, 16, 8, True),
+            (512, 0, 31, 16, 1, True),
+            (512, 3011, 33, 16, 1, True),
+            # 26B-A4B global (16 Q heads, 2 KV heads)
+            (512, 3011, 33, 16, 2, False),
+            # 31B Dense local (32 Q, 16 KV) and global (32 Q, 4 KV)
+            (256, 2143, 45, 32, 16, False),
+            (512, 3011, 33, 32, 4, False),
+        ]
+        for d, past, count, n_heads, heads, legacy in shapes:
             local = d == 256
-            heads = 8 if local else 1
             slots = min(past + count, 1023 + count) if local else past + count
             def random(shape, scale=1.):
                 a = rng.standard_normal(shape, dtype=np.float32) * np.float32(scale)
                 return (a.view(np.uint32) >> 16).astype(np.uint16)
-            q = random((count, 16, d), d**-.5)
+            q = random((count, n_heads, d), d**-.5)
             k, v = [random((slots, heads, d)) for _ in range(2)]
             ends = np.zeros(count, dtype=np.uint32)
             ends[2:17] = past + 17
             out = dev.buffer(nbytes=q.nbytes)
             buffers = (U32 * 5)(dev.buffer(q), dev.buffer(k), dev.buffer(v), out, dev.buffer(ends))
-            params = (U32 * 8)(past, count, slots)
+            params = (U32 * 8)(past, count, slots) if legacy else (U32 * 8)(past, count, slots, n_heads, heads)
             name = b"gemma_local_prefill" if local else b"gemma_global_prefill"
-            assert dev.lib.stage_op_with_read_mask(name, buffers, 5, params, 16,
+            assert dev.lib.stage_op_with_read_mask(name, buffers, 5, params, n_heads,
                                                    (count+15)//16, 1, d//4, 23) == 0
             assert dev.lib.stage_run_range(0, 1) >= 0
             dev.lib.stage_truncate_ops(0)
@@ -246,27 +262,67 @@ def attention_tiles():
                 lower = max(0, last-1024) if local else 0
                 upper = max(last, int(ends[row])) if local else last
                 indices = np.arange(lower, upper) % slots
-                for h in (0, 1, 7, 15):
-                    kv = h * heads // 16
+                for h in sorted({0, 1, 7, 8, n_heads - 1}):
+                    kv = h * heads // n_heads
                     score = k[indices, kv] @ q[row, h]
                     prob = np.exp(score - score.max())
                     expected = (prob / prob.sum()) @ v[indices, kv]
                     np.testing.assert_allclose(got[row, h], expected, rtol=.01, atol=.003)
             if not local and past:
                 for rows, parts in [(1, 256), (8, 24), (15, 17)]:
-                    partial = dev.buffer(nbytes=rows * 16 * parts * 514 * 4)
+                    partial = dev.buffer(nbytes=rows * n_heads * parts * 514 * 4)
                     args = (U32 * 4)(*buffers[:3], partial)
+                    p_parts = (U32 * 8)(past, parts) if legacy else (U32 * 8)(past, parts, n_heads, heads)
+                    p_merge = (U32 * 8)(parts) if legacy else (U32 * 8)(parts, n_heads)
                     assert dev.lib.stage_op_with_read_mask(
-                        b"gemma_global_parts", args, 4, (U32 * 8)(past, parts),
-                        16, parts, rows, 32, 7) == 0
+                        b"gemma_global_parts", args, 4, p_parts,
+                        n_heads, parts, rows, 32, 7) == 0
                     assert dev.lib.stage_op_with_read_mask(
                         b"gemma_global_merge", (U32 * 2)(partial, out), 2,
-                        (U32 * 8)(parts), 16, rows, 1, 256, 1) == 0
+                        p_merge, n_heads, rows, 1, 256, 1) == 0
                     assert dev.lib.stage_run_range(0, 2) >= 0
                     dev.lib.stage_truncate_ops(0)
                     merged = bf16_float(dev.read(out, np.uint16)).reshape(q.shape)
                     np.testing.assert_allclose(merged[:rows], got[:rows], rtol=.015, atol=.003)
-            print("attention passed", d, past, count, flush=True)
+                    # Also verify GQA-grouped global decode kernel
+                    group = n_heads // heads
+                    assert dev.lib.stage_op_with_read_mask(
+                        b"gemma_global_gqa_parts", args, 4,
+                        (U32 * 8)(past, parts, n_heads, heads),
+                        heads, parts, rows, group * 32, 7) == 0
+                    assert dev.lib.stage_op_with_read_mask(
+                        b"gemma_global_merge", (U32 * 2)(partial, out), 2,
+                        (U32 * 8)(parts, n_heads), n_heads, rows, 1, 256, 1) == 0
+                    assert dev.lib.stage_run_range(0, 2) >= 0
+                    dev.lib.stage_truncate_ops(0)
+                    gqa_merged = bf16_float(dev.read(out, np.uint16)).reshape(q.shape)
+                    np.testing.assert_allclose(gqa_merged[:rows], got[:rows], rtol=.015, atol=.003)
+            if local and past:
+                # Verify partitioned GQA-grouped sliding decode (causal, no image spans)
+                for rows, parts in [(1, 16), (8, 4), (15, 2)]:
+                    partial = dev.buffer(nbytes=rows * n_heads * parts * 258 * 4)
+                    args = (U32 * 4)(*buffers[:3], partial)
+                    group = n_heads // heads
+                    assert dev.lib.stage_op_with_read_mask(
+                        b"gemma_local_gqa_parts", args, 4,
+                        (U32 * 8)(past, parts, slots, n_heads, heads),
+                        heads, parts, rows, group * 32, 7) == 0
+                    assert dev.lib.stage_op_with_read_mask(
+                        b"gemma_local_merge", (U32 * 2)(partial, out), 2,
+                        (U32 * 8)(parts, n_heads), n_heads, rows, 1, 128, 1) == 0
+                    assert dev.lib.stage_run_range(0, 2) >= 0
+                    dev.lib.stage_truncate_ops(0)
+                    loc_got = bf16_float(dev.read(out, np.uint16)).reshape(q.shape)
+                    for row in range(rows):
+                        last = past + row + 1
+                        indices = np.arange(max(0, last - 1024), last) % slots
+                        for h in sorted({0, 1, 7, 8, n_heads - 1}):
+                            kv = h * heads // n_heads
+                            score = k[indices, kv] @ q[row, h]
+                            prob = np.exp(score - score.max())
+                            expected = (prob / prob.sum()) @ v[indices, kv]
+                            np.testing.assert_allclose(loc_got[row, h], expected, rtol=.015, atol=.003)
+            print("attention passed", d, past, count, f"{n_heads}/{heads}", flush=True)
     finally:
         dev.lib.stage_close()
 
@@ -331,8 +387,13 @@ def http():
             raise RuntimeError("server did not start")
         print(info, flush=True)
         assert info["id"] == model.name and info["quench"]["kv_cache"] == "bf16"
-        assert set(info["quench"]["capabilities"]) == {"chat","sampling","prefix_reuse","copies",
-                                                        "tools","image_input","video_input","audio_input"}
+        caps = set(info["quench"]["capabilities"])
+        if is_unified:
+            assert caps == {"chat","sampling","prefix_reuse","parking","copies",
+                            "tools","image_input","video_input","audio_input"}, caps
+        else:
+            assert {"chat","sampling","prefix_reuse","parking","copies","tools"} <= caps, caps
+            assert "audio_input" not in caps and "video_input" not in caps, caps
         assert info["quench"]["draft_mode"] == "copy"
 
         def request(**extras):
@@ -357,7 +418,7 @@ def http():
             message = json.load(response)["choices"][0]["message"]
             assert message.get("reasoning_content") and "<|channel>" not in message["reasoning_content"], message
         if "--features" in sys.argv:
-            media_tools(request)
+            media_tools(request, caps)
         for params in [dict(tools=[{}]),
                        dict(messages=[dict(role="user",content=[dict(type="video_url",video_url="https://example.org/v.mp4")])]),
                        dict(messages=[dict(role="user",content=[dict(type="input_audio",input_audio=dict(data="QUJD",format="wav"))])]),

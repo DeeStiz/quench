@@ -13,6 +13,7 @@ typedef struct qv_connector {
 
 typedef struct qd_vision_adapter_ops {
   qd_arch arch;
+  uint32_t capabilities;
   int (*config)(json_t *, qv_connector *);
   int (*weights)(const qv_connector *, const qd_checkpoint *);
   int (*encode)(const qv_connector *, const qd_checkpoint *, qv_image *,
@@ -23,6 +24,9 @@ qv_connector qv_probe(qd_arch arch, const char *directory);
 int qv_qwen_weights(const qv_connector *, const qd_checkpoint *);
 int qv_qwen_encode(const qv_connector *, const qd_checkpoint *, qv_image *,
                    const uint8_t *, int metal, char *, size_t);
+int qv_gemma4_vit_weights(const qv_connector *, const qd_checkpoint *);
+int qv_gemma4_vit_encode(const qv_connector *, const qd_checkpoint *, qv_image *,
+                         const uint8_t *, int metal, char *, size_t);
 
 typedef struct qv_cache qv_cache;
 void qv_cache_close(qv_cache *cache);

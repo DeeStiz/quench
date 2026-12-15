@@ -1,0 +1,150 @@
+// Pure CPU unit test for modular Gemma 4 host-RAM conversation parking.
+#include "../src/gemma4_park.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint8_t *mock_bufs[16];
+static void *mock_data(unsigned h) { return mock_bufs[h]; }
+
+int main(void) {
+  // Small synthetic Gemma 4 config: 2 layers (1 sliding window=16, 1 global)
+  gemma4_config cfg = {
+      .layers = 2,
+      .vocab = 32,
+      .window = 16,
+      .kv_heads = 2,
+      .head_dim = 4,
+      .global_kv_heads = 1,
+      .global_head_dim = 8,
+      .layer_is_full = {0, 1},
+  };
+  // Sliding ring slots = 16 + 16 - 1 = 31, global cap = 128
+  gemma4_roles roles = {0};
+  roles.layers[0].slots = 31;
+  roles.layers[0].kc = 0;
+  roles.layers[0].vc = 1;
+  roles.layers[1].slots = 128;
+  roles.layers[1].kc = 2;
+  roles.layers[1].vc = 3;
+
+  size_t loc_row = 2 * 4 * 2; // 16 bytes
+  size_t glb_row = 1 * 8 * 2; // 16 bytes
+  mock_bufs[0] = calloc(31, loc_row);
+  mock_bufs[1] = calloc(31, loc_row);
+  mock_bufs[2] = calloc(128, glb_row);
+  mock_bufs[3] = calloc(128, glb_row);
+
+  // Fill conversation A (length 45, prompt_end=38, 7 generated thought+reply,
+  // ring wraps past 31!)
+  uint32_t hist_a[128], hist_b[128], hist_cur[128];
+  uint16_t logits_a[32], logits_cur[32];
+  for (uint32_t t = 0; t < 45; ++t) {
+    hist_a[t] = 100 + t;
+    memset(mock_bufs[0] + (t % 31) * loc_row, (int)(t + 1), loc_row);
+    memset(mock_bufs[1] + (t % 31) * loc_row, (int)(t + 61), loc_row);
+    memset(mock_bufs[2] + t * glb_row, (int)(t + 101), glb_row);
+    memset(mock_bufs[3] + t * glb_row, (int)(t + 161), glb_row);
+  }
+  for (uint32_t j = 0; j < 32; ++j)
+    logits_a[j] = (uint16_t)(0x3f80 + j);
+
+  gemma4_park *park = gemma4_park_open(2, 1 << 20);
+  assert(park);
+  // Save conversation A (prompt anchor at 38, valid=45, written=47)
+  assert(gemma4_park_save(park, &cfg, &roles, mock_data, hist_a, 45, 47, 38, 77,
+                          logits_a, 10) == 1);
+  assert(gemma4_park_count(park) == 1 && gemma4_park_bytes(park) > 0);
+
+  // Overwrite GPU buffers with conversation B (length 40)
+  for (uint32_t t = 0; t < 40; ++t) {
+    hist_b[t] = 500 + t;
+    memset(mock_bufs[0] + (t % 31) * loc_row, 0xaa, loc_row);
+    memset(mock_bufs[1] + (t % 31) * loc_row, 0xbb, loc_row);
+    memset(mock_bufs[2] + t * glb_row, 0xcc, glb_row);
+    memset(mock_bufs[3] + t * glb_row, 0xdd, glb_row);
+  }
+
+  // Test 1: Match A after thought stripping (prompt diverges at 38, new tokens after)
+  uint32_t req_a[50];
+  memcpy(req_a, hist_a, 38 * 4);
+  for (uint32_t t = 38; t < 50; ++t)
+    req_a[t] = 900 + t;
+  uint32_t idx = 99;
+  int exact = 1;
+  uint32_t reuse = gemma4_park_match(park, &cfg, req_a, 50, &idx, &exact);
+  assert(reuse == 38 && idx == 0 && exact == 0);
+
+  // Test 2: Exact retry of A's prompt (length 38)
+  reuse = gemma4_park_match(park, &cfg, hist_a, 38, &idx, &exact);
+  assert(reuse == 38 && idx == 0 && exact == 1);
+
+  // Test 3: Fork too far behind sliding anchor (only 10 tokens shared < slide_start=22)
+  uint32_t req_old[30];
+  memcpy(req_old, hist_a, 10 * 4);
+  for (uint32_t t = 10; t < 30; ++t)
+    req_old[t] = 800 + t;
+  // Earliest for n=10 is 0 < slide_start (22), so match must return 0!
+  assert(gemma4_park_match(park, &cfg, req_old, 30, &idx, &exact) == 0);
+
+  // Test 4: Park B, restore A, verify every sliding ring slot & global row!
+  assert(gemma4_park_save(park, &cfg, &roles, mock_data, hist_b, 40, 40, 0, 0,
+                          NULL, 10) == 1);
+  assert(gemma4_park_count(park) == 2);
+  uint32_t sc = 0, st = 0;
+  uint32_t restored = gemma4_park_restore(park, &cfg, &roles, mock_data, 0,
+                                          hist_cur, &sc, &st, logits_cur);
+  assert(restored == 45 && sc == 38 && st == 77);
+  assert(memcmp(hist_cur, hist_a, 45 * 4) == 0);
+  assert(memcmp(logits_cur, logits_a, sizeof logits_a) == 0);
+  // Check sliding rows 22..44 mapped to their exact `% 31` ring slots
+  for (uint32_t t = 22; t < 45; ++t) {
+    assert(mock_bufs[0][(t % 31) * loc_row] == (uint8_t)(t + 1));
+    assert(mock_bufs[1][(t % 31) * loc_row] == (uint8_t)(t + 61));
+  }
+  // Check all global rows 0..44
+  for (uint32_t t = 0; t < 45; ++t) {
+    assert(mock_bufs[2][t * glb_row] == (uint8_t)(t + 101));
+    assert(mock_bufs[3][t * glb_row] == (uint8_t)(t + 161));
+  }
+  assert(gemma4_park_count(park) == 1);
+
+  // Test 5: LRU eviction when max_slots=2 exceeded
+  assert(gemma4_park_save(park, &cfg, &roles, mock_data, hist_a, 45, 45, 38, 77,
+                          logits_a, 10) == 1);
+  uint32_t hist_c[40];
+  for (uint32_t t = 0; t < 40; ++t)
+    hist_c[t] = 700 + t;
+  assert(gemma4_park_save(park, &cfg, &roles, mock_data, hist_c, 40, 40, 0, 0,
+                          NULL, 10) == 1);
+  assert(gemma4_park_count(park) == 2);
+  // B was oldest -> evicted, A and C remain
+  assert(gemma4_park_match(park, &cfg, hist_b, 40, &idx, &exact) == 0);
+  assert(gemma4_park_match(park, &cfg, hist_a, 45, &idx, &exact) == 44);
+  assert(gemma4_park_match(park, &cfg, hist_c, 40, &idx, &exact) == 39);
+
+  // Test 6: Atomic swap with max_slots == 1 (never self-evicts)
+  gemma4_park *one = gemma4_park_open(1, 1 << 20);
+  assert(one);
+  assert(gemma4_park_save(one, &cfg, &roles, mock_data, hist_a, 45, 45, 38, 77,
+                          logits_a, 10) == 1);
+  memcpy(hist_cur, hist_b, 40 * 4);
+  sc = 0;
+  st = 0;
+  uint32_t slide0 = 0;
+  assert(gemma4_park_swap(one, &cfg, &roles, mock_data, 0, hist_cur, 40, 40,
+                          &sc, &st, logits_cur, 10, &slide0) == 45);
+  assert(slide0 == 22 && sc == 38 && st == 77 &&
+         memcmp(hist_cur, hist_a, 45 * 4) == 0);
+  assert(gemma4_park_count(one) == 1);
+  assert(gemma4_park_match(one, &cfg, hist_b, 40, &idx, &exact) == 39);
+  gemma4_park_close(one);
+
+  gemma4_park_close(park);
+  for (int i = 0; i < 4; ++i)
+    free(mock_bufs[i]);
+  printf("gemma4_park_test: all checks passed\n");
+  return 0;
+}

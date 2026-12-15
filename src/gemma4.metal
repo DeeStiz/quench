@@ -1,13 +1,16 @@
-// Gemma 4 Unified 12B text tower. BF16 activations and FP32 reductions.
+// Gemma 4 text tower (12B Unified, 26B-A4B MoE, 31B Dense). BF16 activations and FP32 reductions.
 #include "kv_tiles.h"
 using namespace metal;
 
 #define PARAMS constant uint *p [[buffer(15)]]
 #define INDEX uint i [[thread_position_in_grid]]
 
-// The tied table is scaled only on entry. sqrt(3840) rounds to 62 in BF16.
+// The tied table is scaled only on entry (BF16-rounded sqrt(H)).
+// p: count (m*H), H (0 -> 3840), scale_bits (0 -> 62.f).
 kernel void gemma_embed_scale(device bfloat *x, device const uint *ids, PARAMS, INDEX) {
-  if (i < p[0] && ids[i/3840]!=0xffffffffu) x[i] = bfloat(float(x[i]) * 62.f);
+  uint h = p[1] ? p[1] : 3840u;
+  float scale = p[2] ? as_type<float>(p[2]) : 62.f;
+  if (i < p[0] && ids[i / h] != 0xffffffffu) x[i] = bfloat(float(x[i]) * scale);
 }
 
 kernel void gemma_residual(device bfloat *x, device const bfloat *update,
@@ -87,16 +90,17 @@ kernel void gemma_attention(device const bfloat *query, device const bfloat *kc,
                             uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
   uint d = p[0], heads = p[1], end = p[2] + g.y + 1;
+  uint n_heads = p[4] ? p[4] : 16u;
   uint start = d == 256 && end > 1024 ? end-1024 : 0;
   // Only local layers can see the rest of their image/frame.
   if(d==256)end=max(end,ends[g.y]);
-  uint kv = g.x / (16 / heads), base = (g.y*16 + g.x)*d;
+  uint kv = g.x / (n_heads / heads), base = (g.y * n_heads + g.x) * d;
   float q[16], acc[16] = {};
   for (uint j = 0; j < d/32; ++j)
     q[j] = float(query[base + 32*j + lane]);
   float peak = -INFINITY, total = 0;
   for (uint t = start + sg; t < end; t += 8) {
-    uint off = ((t % p[3])*heads + kv)*d + lane;
+    ulong off = (ulong(t % p[3]) * heads + kv) * d + lane;
     float dot = 0;
     for (uint j = 0; j < d/32; ++j)
       dot = fma(q[j], float(kc[off + 32*j]), dot);
@@ -138,15 +142,18 @@ kernel void gemma_global_parts(device const B *q, device const B *k,
                                uint3 g [[threadgroup_position_in_grid]],
                                uint lane [[thread_index_in_simdgroup]]) {
   uint n = p[0] + g.z + 1, count = p[1];
+  uint n_heads = p[2] ? p[2] : 16u;
+  uint kv_heads = p[3] ? p[3] : 1u;
   uint first = n * g.y / count, end = n * (g.y + 1) / count;
-  uint head = g.z * 16 + g.x;
+  uint head = g.z * n_heads + g.x;
+  uint kv = g.x / (n_heads / kv_heads);
   float query[16], acc[16] = {};
 #pragma clang loop unroll(full)
   for (uint i = 0; i < 16; ++i)
     query[i] = float(q[head * 512 + i * 32 + lane]);
   float peak = -INFINITY, total = 0;
   for (uint t = first; t < end; ++t) {
-    uint off = t * 512 + lane;
+    ulong off = (ulong(t) * kv_heads + kv) * 512u + lane;
     float dot = 0;
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 16; ++i)
@@ -174,8 +181,9 @@ kernel void gemma_global_merge(device const float *parts, device B *out, PARAMS,
                                uint2 g [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
-  uint head = g.y * 16 + g.x, count = p[0];
-  device const float *src = parts + head * count * 514;
+  uint count = p[0], n_heads = p[1] ? p[1] : 16u;
+  uint head = g.y * n_heads + g.x;
+  device const float *src = parts + ulong(head) * count * 514u;
   float peak = -INFINITY;
   for (uint i = lane; i < count; i += 32)
     peak = max(peak, src[i * 514 + 512]);
@@ -188,8 +196,131 @@ kernel void gemma_global_merge(device const float *parts, device B *out, PARAMS,
     total += a * r[513];
     acc += a * float2(r[tid], r[tid + 256]);
   }
-  out[head * 512 + tid] = B(acc.x / total);
-  out[head * 512 + tid + 256] = B(acc.y / total);
+  out[ulong(head) * 512u + tid] = B(acc.x / total);
+  out[ulong(head) * 512u + tid + 256u] = B(acc.y / total);
+}
+
+// GQA-grouped global decode partition: one threadgroup owns all query heads
+// sharing a single KV head (group = n_heads / kv_heads simdgroups) so each
+// K/V row is fetched once in L1 with coalesced bfloat4 loads.
+// p: pos, parts, n_heads, kv_heads. Grid (kv_heads, parts, m), width group*32.
+kernel void gemma_global_gqa_parts(device const B *q, device const B *k,
+                                   device const B *v, device float *parts,
+                                   PARAMS, uint3 g [[threadgroup_position_in_grid]],
+                                   uint sg [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+  uint n = p[0] + g.z + 1u, count = p[1];
+  uint n_heads = p[2], kv_heads = p[3];
+  uint group = n_heads / kv_heads;
+  uint first = n * g.y / count, end = n * (g.y + 1u) / count;
+  uint head = g.z * n_heads + g.x * group + sg;
+  uint col = lane * 4u;
+  device const B *qp = q + ulong(head) * 512u + col;
+  float4 q0 = float4(*(device const bfloat4 *)(qp));
+  float4 q1 = float4(*(device const bfloat4 *)(qp + 128u));
+  float4 q2 = float4(*(device const bfloat4 *)(qp + 256u));
+  float4 q3 = float4(*(device const bfloat4 *)(qp + 384u));
+  float4 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float peak = -INFINITY, total = 0.0f;
+  for (uint t = first; t < end; ++t) {
+    ulong off = (ulong(t) * kv_heads + g.x) * 512u + col;
+    device const B *kp = k + off;
+    float4 k0 = float4(*(device const bfloat4 *)(kp));
+    float4 k1 = float4(*(device const bfloat4 *)(kp + 128u));
+    float4 k2 = float4(*(device const bfloat4 *)(kp + 256u));
+    float4 k3 = float4(*(device const bfloat4 *)(kp + 384u));
+    float4 d4 = fma(q0, k0, fma(q1, k1, fma(q2, k2, q3 * k3)));
+    float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+    float next = max(peak, score);
+    float a = fast::exp(peak - next), b = fast::exp(score - next);
+    total = total * a + b;
+    device const B *vp = v + off;
+    a0 = fma(b, float4(*(device const bfloat4 *)(vp)), a0 * a);
+    a1 = fma(b, float4(*(device const bfloat4 *)(vp + 128u)), a1 * a);
+    a2 = fma(b, float4(*(device const bfloat4 *)(vp + 256u)), a2 * a);
+    a3 = fma(b, float4(*(device const bfloat4 *)(vp + 384u)), a3 * a);
+    peak = next;
+  }
+  device float *dst = parts + (ulong(head) * count + g.y) * 514u;
+  dst[col + 0u] = a0.x; dst[col + 1u] = a0.y; dst[col + 2u] = a0.z; dst[col + 3u] = a0.w;
+  dst[col + 128u] = a1.x; dst[col + 129u] = a1.y; dst[col + 130u] = a1.z; dst[col + 131u] = a1.w;
+  dst[col + 256u] = a2.x; dst[col + 257u] = a2.y; dst[col + 258u] = a2.z; dst[col + 259u] = a2.w;
+  dst[col + 384u] = a3.x; dst[col + 385u] = a3.y; dst[col + 386u] = a3.z; dst[col + 387u] = a3.w;
+  if (!lane) {
+    dst[512] = peak;
+    dst[513] = total;
+  }
+}
+
+// Partitioned, GQA-grouped sliding-window decode (d = 256, causal, branchless
+// ring wrap). Saturates wide Apple GPUs across the 1,024-key window.
+// p: pos, parts, slots, n_heads, kv_heads. Grid (kv_heads, parts, m), width group*32.
+kernel void gemma_local_gqa_parts(device const B *q, device const B *k,
+                                  device const B *v, device float *parts,
+                                  PARAMS, uint3 g [[threadgroup_position_in_grid]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+  uint end = p[0] + g.z + 1u, count = p[1], slots = p[2];
+  uint n_heads = p[3], kv_heads = p[4];
+  uint group = n_heads / kv_heads;
+  uint start = end > 1024u ? end - 1024u : 0u;
+  uint len = end - start;
+  uint first = start + len * g.y / count;
+  uint stop = start + len * (g.y + 1u) / count;
+  uint head = g.z * n_heads + g.x * group + sg;
+  uint col = lane * 4u;
+  device const B *qp = q + ulong(head) * 256u + col;
+  float4 q0 = float4(*(device const bfloat4 *)(qp));
+  float4 q1 = float4(*(device const bfloat4 *)(qp + 128u));
+  float4 a0 = 0.0f, a1 = 0.0f;
+  float peak = -INFINITY, total = 0.0f;
+  uint slot = first % slots;
+  for (uint t = first; t < stop; ++t) {
+    ulong off = (ulong(slot) * kv_heads + g.x) * 256u + col;
+    device const B *kp = k + off;
+    float4 k0 = float4(*(device const bfloat4 *)(kp));
+    float4 k1 = float4(*(device const bfloat4 *)(kp + 128u));
+    float4 d4 = fma(q0, k0, q1 * k1);
+    float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+    float next = max(peak, score);
+    float a = fast::exp(peak - next), b = fast::exp(score - next);
+    total = total * a + b;
+    device const B *vp = v + off;
+    a0 = fma(b, float4(*(device const bfloat4 *)(vp)), a0 * a);
+    a1 = fma(b, float4(*(device const bfloat4 *)(vp + 128u)), a1 * a);
+    peak = next;
+    if (++slot == slots) slot = 0u;
+  }
+  device float *dst = parts + (ulong(head) * count + g.y) * 258u;
+  dst[col + 0u] = a0.x; dst[col + 1u] = a0.y; dst[col + 2u] = a0.z; dst[col + 3u] = a0.w;
+  dst[col + 128u] = a1.x; dst[col + 129u] = a1.y; dst[col + 130u] = a1.z; dst[col + 131u] = a1.w;
+  if (!lane) {
+    dst[256] = peak;
+    dst[257] = total;
+  }
+}
+
+kernel void gemma_local_merge(device const float *parts, device B *out, PARAMS,
+                              uint2 g [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+  uint count = p[0], n_heads = p[1];
+  uint head = g.y * n_heads + g.x;
+  device const float *src = parts + ulong(head) * count * 258u;
+  float peak = -INFINITY;
+  for (uint i = lane; i < count; i += 32u)
+    peak = max(peak, src[i * 258u + 256u]);
+  peak = simd_max(peak);
+  float2 acc = 0.0f;
+  float total = 0.0f;
+  for (uint i = 0; i < count; ++i) {
+    device const float *r = src + i * 258u;
+    float a = fast::exp(r[256] - peak);
+    total += a * r[257];
+    acc += a * float2(r[tid], r[tid + 128u]);
+  }
+  out[ulong(head) * 256u + tid] = B(acc.x / total);
+  out[ulong(head) * 256u + tid + 128u] = B(acc.y / total);
 }
 
 // One group computes 16 queries against 32 keys per step. Each SIMD
@@ -202,9 +333,10 @@ inline void gemma_prefill(device const B *q, device const B *k,
                           device const uint *ends, constant uint *p,
                           uint3 g, uint lane, uint sg,
                           threadgroup F8 *exchange) {
-  constexpr uint heads = D == 256 ? 8 : 1;
-  constexpr uint stride = D * heads;
   uint past = p[0], count = p[1], slots = p[2];
+  uint n_heads = p[3] ? p[3] : 16u;
+  uint heads = p[4] ? p[4] : (D == 256 ? 8u : 1u);
+  uint stride = D * heads;
   uint2 at = kv_patch(lane);
   uint first = g.y * 16;
   uint2 row = first + at.y + uint2(0, 8);
@@ -216,8 +348,8 @@ inline void gemma_prefill(device const B *q, device const B *k,
   uint limit = simd_max(max(end.x, end.y));
   uint start = D == 256 ? max(past + first + 1, 1024u) - 1024 : 0;
   uint channel = sg * 128 + at.x;
-  uint2 base = (safe * 16 + g.x) * D + channel;
-  uint kv = g.x / (16 / heads) * D + channel;
+  uint2 base = (safe * n_heads + g.x) * D + channel;
+  uint kv = (g.x / (n_heads / heads)) * D + channel;
   B8 query[8];
   F8 acc[8];
 #pragma clang loop unroll(full)

@@ -117,6 +117,24 @@ static void step_tests(void) {
   const char *line = "if (x == y) return x + z;\n";
   for (int i = 0; i < 20; ++i) qc_loop_feed(&code, line, strlen(line));
   assert(!code.cycle && !code.looping);
+
+  // Token-level verbatim periodic repetition detector
+  qc_loop tok_r = {0};
+  int hit_r = 0;
+  for (uint32_t i = 0; i < 200 && !hit_r; ++i)
+    hit_r = qc_loop_feed_id(&tok_r, 1000u + (i % 7u), 1);
+  assert(hit_r && tok_r.tok_count == 128u);
+
+  qc_loop tok_c = {0};
+  int hit_c = 0;
+  for (uint32_t i = 0; i < 450 && !hit_c; ++i)
+    hit_c = qc_loop_feed_id(&tok_c, 2000u + (i % 13u), 0);
+  assert(hit_c && tok_c.tok_count == 384u);
+
+  // Varied token stream (incrementing numbers/IDs) must never trip
+  qc_loop tok_ok = {0};
+  for (uint32_t i = 0; i < 600; ++i)
+    assert(!qc_loop_feed_id(&tok_ok, (i % 5u == 4u) ? (5000u + i) : (3000u + (i % 5u)), 0));
 }
 static void budget_tests(void) {
   json_t *messages = json_pack("[{s:s,s:s}]", "role", "user", "content", "What is 19 plus 23?");
