@@ -24,8 +24,9 @@ python3.15 tools/media_pack.py ltx-2.5 "$HOME/models/LTX-2.5"
 | --- | --- | --- |
 | `flux3-klein` | [Klein Q8_0](https://huggingface.co/leejet/flux-3-image-klein-GGUF), [Qwen3-VL 4B Instruct Q8_0](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) and [FLUX.2 VAE](https://huggingface.co/Comfy-Org/Flux-2-Klein-4B) matching FLUX.3's `ae.safetensors` digest | 10.77 GB |
 | `ltx-2.5` | [Distilled 22B transformer Q4_K_M](https://huggingface.co/vantagewithai/LTX-2.5-GGUF), [projected Gemma 4 12B BF16, convolutional video VAE and audio VAE](https://huggingface.co/unsloth/LTX-2.5-GGUF) | 43.77 GB |
+| `ltx-2.5-upscaler` | Optional [2× spatial latent upscaler BF16](https://huggingface.co/unsloth/LTX-2.5-GGUF) for `--two-stage` | 0.93 GB |
 
-Use `--weights DIR` for another location with the same filenames. The MLX FLUX.2 directory uses a different layout. Chat Gemma lacks the LTX text projection. This provider uses the convolutional decoder and the [eight-step distilled first stage](https://github.com/dgrauet/ltx-2-mlx/blob/fb838fbdde30b8f93b6bdf27099528946181c524/packages/ltx-pipelines-mlx/src/ltx_pipelines_mlx/scheduler.py). It skips spatial upscaling and second-stage refinement. See [LTX prompt encoding](#ltx-prompt-encoding) for optional local weight formats and cache behavior.
+Use `--weights DIR` for another location with the same filenames. The MLX FLUX.2 directory uses a different layout. Chat Gemma lacks the LTX text projection. By default, when packed MLX transformer weights exist in the model directory (see [Native MLX LTX-2.5 backend](#native-mlx-ltx-25-backend)), `quench-media` runs the native MLX C image encoder, 22B transformer, audio VAE and video VAE; pass `--sampler sd` or `--reference-decoder` for the `stable-diffusion.cpp` provider path. Add `--two-stage` with the optional upscaler for half-resolution Stage 1 (8 steps) plus 2× latent upscaling and 3-step full-resolution refinement. See [LTX prompt encoding](#ltx-prompt-encoding) for optional local weight formats and cache behavior.
 
 ## Run
 
@@ -54,6 +55,54 @@ quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
 - [Request construction](../src/media_main.c), [output validation and encoding](../src/media_output.c) and [model-free tests](../tests/media_test.py) are separate from the chat and MLX C binaries.
 
 Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and check timing against the requested second count, frame variation and nonzero finite audio. Inspect motion and sound separately for prompt adherence.
+
+## Native MLX LTX-2.5 backend
+
+The `stable-diffusion.cpp` sampler dispatched over 120k Metal kernels per 1 s clip (mostly FP32 copies, casts and AdaLN broadcasts). Quench replaces the entire LTX-2.5 inference path after prompt conditioning with native MLX C modules:
+
+- **Offline repacker ([ltx_mlx_pack.c](../tools/ltx_mlx_pack.c)).** Converts the pinned `Q4_K_M` GGUF transformer on CPU into MLX affine group-64 `U32` weights with `F16` scales and biases (`ltx-2.5-22b-distilled-mlx-q6.safetensors`, 16.01 GB, or `ltx-2.5-22b-distilled-mlx-q4.safetensors`, 11.38 GB).
+- **1-frame video VAE encoder ([ltx_decode.c](../src/ltx_decode.c)).** Runs in FP32 MLX C (`5.46 → 0.21–0.74 s`, latent cosine `0.9999952`, frame-0 PSNR `41.60 dB`).
+- **22B audio-video DiT ([ltx_dit.c](../src/ltx_dit.c)).** Hybrid FP32 residual/AdaLN/norm/RoPE with FP16 NAX `quantized_matmul`, SDPA and clamped GELU, using 1-block double-buffered pipelining and a 6 GiB MLX buffer cache limit.
+- **Audio VAE + Vocoder + BWE ([ltx_audio.c](../src/ltx_audio.c)).** FP32 MLX C implementation verified against `sd.cpp` `audio_vae_decode` at Pearson correlation `0.999378` (1 s, `na=27`) and `0.999179` (4 s, `na=102`), cutting audio decode wall time 2.75–3.2× (`1.10 → 0.36 s` for 1 s, `2.83 → 1.00 s` for 4 s).
+- **Optional 2× spatial latent upscaler ([ltx_upscale.c](../src/ltx_upscale.c)).** Enabled with `--two-stage` (requires width and height divisible by 64 and `ltx-2.5-upscaler`). Keeps the 22B transformer mapped across Stage 1 (8 distilled steps at half resolution), 2× latent upscaling (`0.19–0.38 s`, un-normalized with VAE `per_channel_statistics` and re-normalized for Stage 2), and Stage 2 (3 distilled refinement steps at full resolution with sigmas `[0.909375, 0.725, 0.421875, 0.0]`).
+
+```sh
+make build/quench-media build/quench-ltx-mlx-pack
+dir="$HOME/models/LTX-2.5"
+build/quench-ltx-mlx-pack q4 "$dir"
+build/quench-ltx-mlx-pack q6 "$dir"
+python3.15 tools/media_pack.py ltx-2.5-upscaler "$dir"
+
+# After pausing clients and draining the service:
+quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
+  --sampler mlx-q4 --image teapot.png --width 512 --height 512 --seconds 4 \
+  --cache-image --prompt 'Steam rises from the spout...' --output steam-4s.mp4
+
+quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
+  --sampler mlx-q4 --two-stage --image teapot.png --width 512 --height 512 \
+  --seconds 4 --cache-image --prompt 'Steam rises from the spout...' \
+  --output steam-4s-2stage.mp4
+```
+
+Use `--sampler auto` (default: prefers `mlx-q6`, then `mlx-q4`, else `sd`), `--sampler mlx-q6`, `--sampler mlx-q4`, `--sampler mlx-mixed`, or `--sampler sd` (exact `stable-diffusion.cpp` sampler and audio VAE). `--reference-decoder` remains unchanged for the original end-to-end provider baseline.
+
+### Native MLX parity and benchmarks on December 15, 2026
+
+All runs used a 48 GiB M5 Max (40-core GPU, 614 GB/s), fresh process per run, seed 42, 24 fps, 48 kHz stereo, prompt cache hits (`0.013–0.015 s`), and the `goldfish.png` teapot fixture (`--cache-image` unless text-only). Times are `/usr/bin/time -l` wall seconds from process launch through MP4 publication (excluding service isolation).
+
+- **Weight packing parity (CPU vs direct GGUF dequantization):** `mlx-q6` cosine `0.99946–0.99974` (`rmse 0.00041–0.00089`), `mlx-q4` cosine `0.99058–0.99627` (`rmse 0.00154–0.00339`), zero NaNs across 6,779 packed entries.
+- **1-step DiT velocity parity (`mlx-q6` vs `sd.cpp`):** text-only video cosine `0.997759`, audio cosine `0.999548`; image-key video cosine `0.980528` (frames 1–3 `0.9565` vs full FP32 `0.9613`), audio cosine `0.997106`.
+
+| Case (`512 × 512`, `--image` unless noted) | Baseline `quench-media-m5` | Native MLX Q4 (1-stage) | Native MLX Q6 (1-stage) | Native MLX Q4 (`--two-stage`) | Native MLX Q6 (`--two-stage`) | Peak footprint (Q4 / Q6, GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 s (24 f) | 19.90 s (19.90 s/s) | **11.52 s** (11.52 s/s) | **13.34 s** (13.34 s/s) | **11.73 s** (11.73 s/s) | **13.13 s** (13.13 s/s) | 14.23 / 18.54 |
+| 2 s (48 f) | 29.91 s (14.96 s/s) | **19.66 s (9.83 s/s)** | — | **18.60 s (9.30 s/s)** | — | 15.44 / — |
+| 4 s (96 f) | 66.04 s (16.51 s/s) | **35.25 s (8.81 s/s)** | **45.62 s** (11.41 s/s) | **32.88 s (8.22 s/s)** | **34.56 s (8.64 s/s)** | 17.86 / 22.18 |
+| 1 s text-only | 16.23 s (16.23 s/s) | **14.33 s** (14.33 s/s) | — | **12.00 s** (12.00 s/s) | — | 14.10 / — |
+
+**Breakdown and health.** On 4 s `512 × 512` `mlx-q4`, single-stage spent 29.01 s in DiT (`3.39–3.69 s/step`), 1.00 s in native MLX audio decode and 4.99 s in native MLX video decode (1 GiB VAE cache); `--two-stage` spent 10.56 s in Stage 1 (`1.32 s/step`), 0.37 s in the 2× upscaler, 15.34 s in Stage 2 (`5.04–5.12 s/step`) and 5.97 s in combined audio+video decode. The 1 s single-stage `mlx-q4` run included a 0.23 s fresh image encode. All 13 MP4s in the final series (including a `--sampler sd` smoke check at 26.42 s) passed `tests/media_verify.py` with full distinct frame counts and 48 kHz stereo audio. System swap declined from 5,578.69 to 5,490.69 MiB across the full benchmark series with no thermal or performance warnings.
+
+**Rejected `W4A8` Metal 4 NAX kernel and cache-cap tuning.** A Metal 4.0 MPP microbenchmark on the five dominant LTX video GEMM shapes (`[1024..3328] × [4096..16384]`) showed raw `int8 × int8 → int32` NAX reaches 90–107 TFLOPS (`1.74–1.90×` stock MLX `affine_q4` at `M=1024`), but stock MLX `affine_q4` already sustains 51–59 TFLOPS (matching raw FP16 NAX), while per-group-64 `W4A8` rescaling outside NAX drops throughput to 9–16 TFLOPS (`0.16–0.28×` MLX, cosine `0.99996`) due to register pressure and per-64 pipeline stalls. We kept MLX `affine_q4`/`q6`. Lowering the DiT cache cap from 6 to 2 GiB caused a 7–12.5 s regression from Metal allocator churn (`sys` time jumped from 7–15 s to 21–50 s); we kept 6 GiB with 1-block double-buffering.
 
 ## Initial images and audio
 

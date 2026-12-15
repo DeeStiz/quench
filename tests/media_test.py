@@ -104,6 +104,27 @@ class MediaTests(unittest.TestCase):
             self.assertIn("frames 97", result.stdout)
         self.assertGreater(run("flux3-klein", "--dry-run", "--reference-decoder").returncode, 0)
 
+    def test_mlx_sampler_and_two_stage(self):
+        for s in ("auto", "mlx-q6", "mlx-q4", "mlx-mixed", "sd"):
+            r = run("ltx-2.5", "--dry-run", "--sampler", s)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        r = run("ltx-2.5", "--dry-run", "--sampler", "mlx-q4", "--two-stage",
+                "--width", "512", "--height", "512")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("steps 8+3", r.stdout)
+        for model, flags in (
+            ("ltx-2.5", ["--sampler", "bad"]),
+            ("ltx-2.5", ["--reference-decoder", "--sampler", "mlx-q4"]),
+            ("flux3-klein", ["--sampler", "mlx-q4"]),
+            ("flux3-klein", ["--two-stage"]),
+            ("ltx-2.5", ["--reference-decoder", "--two-stage"]),
+            ("ltx-2.5", ["--buffered-weights", "--two-stage"]),
+            ("ltx-2.5", ["--sampler", "sd", "--two-stage"]),
+            ("ltx-2.5", ["--two-stage", "--width", "288", "--height", "256"]),
+        ):
+            with self.subTest(model=model, flags=flags):
+                self.assertGreater(run(model, "--dry-run", *flags).returncode, 0)
+
     def test_cache(self):
         with tempfile.TemporaryDirectory() as temp:
             subprocess.run(["build/ltx_cache_test", temp], check=True)

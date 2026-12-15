@@ -117,10 +117,57 @@ sd_status_t sd_dgl_value_get_int(const sd_dgl_value_t *v, int64_t *out) {
   return SD_STATUS_OK;
 }
 
+sd_tensor_t *ltx_encode(const char *dir, const sd_tensor_t *first, int w, int h) {
+  assert(dir && first && with_image && !images && !sampled && w == 384 && h == 256);
+  images++;
+  const uint8_t value = 'I';
+  return sd_tensor_create(SD_TENSOR_U8, 0, NULL, &value, 1);
+}
 sd_tensor_t *ltx_decode(const char *dir, const sd_tensor_t *z, int w, int h, int frames) {
   assert(slots[0].live == (sampled < total));
   assert(dir && w == 384 && h == 256 && frames == 25);
   return sd_tensor_retain(z);
+}
+sd_tensor_t *ltx_audio_decode(const char *dir, const sd_tensor_t *latent,
+                              uint32_t *out_rate) {
+  (void)dir; (void)latent; (void)out_rate;
+  assert(0 && "unexpected MLX audio decode call in DGL batch test");
+  return NULL;
+}
+sd_tensor_t *ltx_upscale_latent(const char *dir, const sd_tensor_t *latent) {
+  (void)dir; (void)latent;
+  assert(0 && "unexpected MLX upscale call in DGL batch test");
+  return NULL;
+}
+int ltx_sample_mlx(const char *dir, const char *weights_file,
+                   const sd_tensor_t *vision, const sd_tensor_t *sound,
+                   const sd_tensor_t *key, int w, int h, int frames,
+                   int64_t seed, const float *sigmas, int n_steps,
+                   const sd_tensor_t *init_video,
+                   const sd_tensor_t *init_audio,
+                   sd_tensor_t **out_video, sd_tensor_t **out_audio) {
+  (void)dir; (void)weights_file; (void)vision; (void)sound; (void)key;
+  (void)w; (void)h; (void)frames; (void)seed; (void)sigmas; (void)n_steps;
+  (void)init_video; (void)init_audio; (void)out_video; (void)out_audio;
+  assert(0 && "unexpected MLX sampler call in DGL batch test");
+  return -1;
+}
+int ltx_sample_two_stage_mlx(const char *dir, const char *weights_file,
+                             const sd_tensor_t *vision,
+                             const sd_tensor_t *sound,
+                             const sd_tensor_t *key_half,
+                             const sd_tensor_t *key_full, int w, int h,
+                             int frames, int64_t seed,
+                             const float *sigmas_s1, int n_steps_s1,
+                             const float *sigmas_s2, int n_steps_s2,
+                             sd_tensor_t **out_video,
+                             sd_tensor_t **out_audio) {
+  (void)dir; (void)weights_file; (void)vision; (void)sound; (void)key_half;
+  (void)key_full; (void)w; (void)h; (void)frames; (void)seed; (void)sigmas_s1;
+  (void)n_steps_s1; (void)sigmas_s2; (void)n_steps_s2; (void)out_video;
+  (void)out_audio;
+  assert(0 && "unexpected MLX two-stage sampler call in DGL batch test");
+  return -1;
 }
 int media_mp4(const char *out, int w, int h, int frames, const sd_video_t *clip) {
   assert(w == 384 && h == 256 && frames == 25 && clip->audio.sample_rate == 48000);
@@ -139,7 +186,7 @@ static void exercise(int count, int fail, bool image) {
   const uint8_t zero = 0;
   sd_tensor_t *first = sd_tensor_create(SD_TENSOR_U8, 0, NULL, &zero, 1);
   int rc = ltx_generate(".", paths, jobs, count, 384, 256, 25,
-                        image ? first : NULL, false, true, false);
+                        image ? first : NULL, false, true, false, NULL, false);
   sd_tensor_free(first);
   assert((rc != 0) == (fail != 0 || fail_audio));
   assert(encoded == (count == 1 ? 1 : 2));
@@ -147,7 +194,7 @@ static void exercise(int count, int fail, bool image) {
     assert(sampled == 2 && written == 1);
   else
     assert(sampled == (fail ? fail : count) && written == sampled);
-  assert(images == image && audio == sampled && opened == 2 + images + audio);
+  assert(images == image && audio == sampled && opened == 2 + audio);
   assert(!slots[0].live && !slots[1].live && !result.data && !wave.data);
 }
 

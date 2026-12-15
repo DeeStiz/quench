@@ -2,8 +2,8 @@
 SD_PREFIX ?= $(HOME)/.local/share/quench/sd-bb5af6a8
 SD_M5_PREFIX ?= $(HOME)/.local/share/quench/sd-bb5af6a8-m5
 SD_LIB := $(SD_PREFIX)/lib/libstable-diffusion.dylib
-MEDIA_OBJ := $(OBJ)/src/media_main.o $(OBJ)/src/media_output.o $(OBJ)/src/ltx_generate.o $(OBJ)/src/ltx_cache.o $(OBJ)/src/ltx_decode.o
-$(OBJ)/src/ltx_decode.o: CPPFLAGS += -I$(MLX_PREFIX)/include
+MEDIA_OBJ := $(OBJ)/src/media_main.o $(OBJ)/src/media_output.o $(OBJ)/src/ltx_generate.o $(OBJ)/src/ltx_cache.o $(OBJ)/src/ltx_decode.o $(OBJ)/src/ltx_dit.o $(OBJ)/src/ltx_audio.o $(OBJ)/src/ltx_upscale.o
+$(OBJ)/src/ltx_decode.o $(OBJ)/src/ltx_dit.o $(OBJ)/src/ltx_audio.o $(OBJ)/src/ltx_upscale.o: CPPFLAGS += -I$(MLX_PREFIX)/include
 $(MEDIA_OBJ) $(OBJ)/tests/media_output_test.o $(OBJ)/tests/ltx_cache_test.o $(OBJ)/tests/ltx_batch_test.o: CPPFLAGS += -I$(SD_PREFIX)/include
 MEDIA_LIBS = -Wl,-rpath,$(SD_PREFIX)/lib -framework Foundation -framework CoreGraphics -framework ImageIO
 
@@ -30,6 +30,9 @@ media-test: build/quench-media build/media_output_test build/ltx_cache_test buil
 
 build/quench-ltx-pack: tools/ltx_pack.c src/ltx.h $(SD_LIB) | build
 	$(CC) $(CPPFLAGS) $(STRICT) -Isrc -I$(SD_PREFIX)/include $< $(LDFLAGS) $(SD_LIB) $(MEDIA_LIBS) -o $@
+
+build/quench-ltx-mlx-pack: tools/ltx_mlx_pack.c | build
+	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $< $(LDFLAGS) $(JSON_LIBS) -lm -lpthread -o $@
 
 # Optional synthetic comparison using the same ggml headers as the provider.
 build/ltx_matmul_test: tests/ltx_matmul_test.c $(SD_LIB) | build

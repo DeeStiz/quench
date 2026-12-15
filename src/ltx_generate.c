@@ -15,19 +15,8 @@
 #include <sys/sysctl.h>
 #include <time.h>
 
-// This VAE returns normalized means. It consumes no randomness, so the
-// same first-frame tensor applies to every prompt and seed in the batch.
-static const char image_graph[] =
-    "# version: 0.0.0\n"
-    "var {\n vae_path=%s\n}\n"
-    "fn main(first) {\n"
-    " rng=make_rng(\"cuda\",seed=0)\n"
-    " encoder = load_vae(vae_path, family=\"ltxav\", params_backend=\"disk\", "
-    "attn_type=\"flash\")\n"
-    " image = tensor::unsqueeze(image::to_f32(first, channels=3), axis=2)\n"
-    " key = vae_to_dit_latents(encoder, vae_encode(encoder, image, rng=rng))\n"
-    " return {initial=key}\n"
-    "}\n";
+// Native MLX C image VAE encoder version tag for the image cache key.
+static const char image_tag[] = "quench-mlx-ltx-vae-encode-f32-v1";
 
 static const char first_frame[] =
     " initial = tensor::replace_slice(empty, key, axis=2, start=0)\n"
@@ -189,8 +178,10 @@ typedef struct {
   int w, h, frames;
   const sd_tensor_t *video, *audio;
   sd_tensor_t *rgb;
+  sd_tensor_t *mlx_pcm;
+  uint32_t mlx_rate;
   sd_dgl_result_t *wave;
-  bool mapped;
+  bool mapped, mlx_audio;
   double audio_time, video_time;
 } decode_pair;
 
@@ -200,6 +191,9 @@ static void decode_track(void *data, size_t index) {
   if (index == 0) {
     d->rgb = ltx_decode(d->dir, d->video, d->w, d->h, d->frames);
     d->video_time = seconds() - start;
+  } else if (d->mlx_audio) {
+    d->mlx_pcm = ltx_audio_decode(d->dir, d->audio, &d->mlx_rate);
+    d->audio_time = seconds() - start;
   } else {
     sd_dgl_ctx_t *ctx = NULL;
     sd_dgl_input_t input = {"samples", SD_DGL_INPUT_TENSOR, {.tensor = d->audio}};
@@ -210,32 +204,41 @@ static void decode_track(void *data, size_t index) {
   }
 }
 
-static int publish(const char *dir, const char *out, int w, int h, int frames,
-                   sd_dgl_result_t *result, double start, const char *program,
-                   bool mapped) {
+static int publish_tensors(const char *dir, const char *out, int w, int h,
+                           int frames, const sd_tensor_t *video,
+                           const sd_tensor_t *audio, double start,
+                           const char *program, bool mapped, bool mlx_audio) {
   double decode = seconds();
   decode_pair pair = {.dir = dir, .program = program, .mapped = mapped,
-                      .w = w, .h = h, .frames = frames,
-                      .video = sd_dgl_result_tensor(result, "latent"),
-                      .audio = sd_dgl_result_tensor(result, "audio")};
+                      .mlx_audio = mlx_audio, .w = w, .h = h, .frames = frames,
+                      .video = video, .audio = audio};
   int rc = -1;
-  // The two tasks own separate outputs. dispatch_apply_f joins them
-  // before either borrowed latent can be released or the MP4 published.
+  // Run native MLX audio + video sequentially so neither contends for GPU or
+  // MLX's process-global buffer cache; keep concurrent ggml+MLX for sd path.
   if (pair.video && pair.audio) {
-    if (mapped)
+    if (mlx_audio) {
+      decode_track(&pair, 1);
+      if (pair.mlx_pcm)
+        decode_track(&pair, 0);
+    } else if (mapped) {
       dispatch_apply_f(2, DISPATCH_APPLY_AUTO, &pair, decode_track);
-    else {
+    } else {
       decode_track(&pair, 1);
       if (pair.wave)
         decode_track(&pair, 0);
     }
   }
-  if (pair.rgb && pair.wave) {
-    const sd_tensor_t *pcm = sd_dgl_result_tensor(pair.wave, "pcm");
-    int64_t rate;
-    if (pcm && sd_dgl_value_get_int(
+  if (pair.rgb && (pair.mlx_pcm || pair.wave)) {
+    const sd_tensor_t *pcm = pair.mlx_pcm
+                                 ? pair.mlx_pcm
+                                 : sd_dgl_result_tensor(pair.wave, "pcm");
+    int64_t rate = pair.mlx_pcm ? (int64_t)pair.mlx_rate : 0;
+    bool rate_ok =
+        pair.mlx_pcm ||
+        sd_dgl_value_get_int(
             sd_dgl_value_field(sd_dgl_result_root(pair.wave), "rate"), &rate) ==
-            SD_STATUS_OK && rate > 0 && rate <= 96000) {
+            SD_STATUS_OK;
+    if (pcm && rate_ok && rate > 0 && rate <= 96000) {
       fprintf(stderr, "LTX sampling %.3f s, audio %.3f s, video %.3f s, "
                       "decode wall %.3f s\n", decode - start, pair.audio_time,
               pair.video_time, seconds() - decode);
@@ -245,8 +248,20 @@ static int publish(const char *dir, const char *out, int w, int h, int frames,
   }
   if (pair.rgb)
     sd_tensor_free(pair.rgb);
+  if (pair.mlx_pcm)
+    sd_tensor_free(pair.mlx_pcm);
   if (pair.wave)
     sd_dgl_result_free(pair.wave);
+  return rc;
+}
+
+static int publish(const char *dir, const char *out, int w, int h, int frames,
+                   sd_dgl_result_t *result, double start, const char *program,
+                   bool mapped) {
+  int rc = publish_tensors(dir, out, w, h, frames,
+                           sd_dgl_result_tensor(result, "latent"),
+                           sd_dgl_result_tensor(result, "audio"),
+                           start, program, mapped, false);
   sd_dgl_result_free(result);
   return rc;
 }
@@ -262,10 +277,10 @@ static void report_job(size_t i, size_t count, double start) {
 }
 
 typedef struct {
-  const char *image, *warm;
-  const sd_dgl_input_t *input;
+  const char *dir, *warm;
+  const sd_tensor_t *first;
+  int w, h;
   sd_dgl_ctx_t *sampler;
-  bool mapped;
   sd_tensor_t *key;
 } prepare_pair;
 
@@ -284,45 +299,33 @@ static void prepare(void *data, size_t index) {
       p->sampler = NULL;
     }
   } else {
-    sd_dgl_ctx_t *ctx = NULL;
-    sd_dgl_result_t *r =
-        run(&ctx, false, p->image, p->input, 1, p->mapped, IMAGE);
-    if (r) {
-      const sd_tensor_t *t = sd_dgl_result_tensor(r, "initial");
-      if (t)
-        p->key = sd_tensor_retain(t);
-      sd_dgl_result_free(r);
-    }
-    if (ctx)
-      sd_dgl_ctx_free(ctx);
+    p->key = ltx_encode(p->dir, p->first, p->w, p->h);
+    fprintf(stderr, "LTX image encode %.3f s\n", seconds() - start);
   }
 }
 
-static bool prepare_image(sd_dgl_ctx_t **sampler, sd_tensor_t **key,
-                          const sd_tensor_t *first, int w, int h, bool mapped,
-                          bool dry, bool cache, const char *model,
-                          const char *vae, const char *vae_path) {
+static bool prepare_image(const char *dir, sd_dgl_ctx_t **sampler,
+                          sd_tensor_t **key, const sd_tensor_t *first, int w,
+                          int h, bool mapped, bool dry, bool cache,
+                          const char *model, const char *vae_path,
+                          bool use_mlx) {
   double start = seconds();
-  char image[1024 + 6 * PATH_MAX], warm[1024 + 6 * PATH_MAX];
-  int n = snprintf(image, sizeof image, image_graph, vae);
+  char warm[1024 + 6 * PATH_MAX];
   int m = snprintf(warm, sizeof warm, preload_graph, model);
-  if (n < 0 || n >= (int)sizeof image || m < 0 || m >= (int)sizeof warm)
+  if (m < 0 || m >= (int)sizeof warm)
     return false;
-  sd_dgl_input_t input = {"first", SD_DGL_INPUT_TENSOR, {.tensor = first}};
   if (dry)
-    return sd_dgl_check_inputs(image, &input, 1) == SD_STATUS_OK &&
-           sd_dgl_check_inputs(warm, NULL, 0) == SD_STATUS_OK;
+    return sd_dgl_check_inputs(warm, NULL, 0) == SD_STATUS_OK;
 
   ltx_image_cache slot;
-  bool enabled = cache && ltx_image_init(&slot, getenv("HOME"), image, vae_path,
-                                         first, w, h);
+  bool enabled = cache && ltx_image_init(&slot, getenv("HOME"), image_tag,
+                                         vae_path, first, w, h);
   if (enabled)
     *key = ltx_image_read(&slot);
   bool hit = *key != NULL;
   if (!hit) {
-    prepare_pair p = {.image = image, .warm = warm, .input = &input,
-                      .mapped = mapped};
-    if (mapped)
+    prepare_pair p = {.dir = dir, .warm = warm, .first = first, .w = w, .h = h};
+    if (mapped && !use_mlx)
       dispatch_apply_f(2, DISPATCH_APPLY_AUTO, &p, prepare);
     else
       prepare(&p, 0);
@@ -338,23 +341,57 @@ static bool prepare_image(sd_dgl_ctx_t **sampler, sd_tensor_t **key,
   return true;
 }
 
+static const float ltx_distilled_sigmas[9] = {
+    1.0f,     0.99375f, 0.9875f, 0.98125f, 0.975f,
+    0.909375f, 0.725f,  0.421875f, 0.0f};
+static const float ltx_stage2_sigmas[4] = {0.909375f, 0.725f, 0.421875f, 0.0f};
+
+static sd_tensor_t *downsample_2x_rgb(const sd_tensor_t *src, int w, int h) {
+  int w2 = w / 2, h2 = h / 2;
+  const uint8_t *in = sd_tensor_data(src);
+  if (!in || w2 <= 0 || h2 <= 0)
+    return NULL;
+  size_t n = (size_t)3 * (size_t)w2 * (size_t)h2;
+  uint8_t *out = malloc(n);
+  if (!out)
+    return NULL;
+  for (int y = 0; y < h2; y++) {
+    const uint8_t *r0 = in + (size_t)(2 * y) * (size_t)w * 3;
+    const uint8_t *r1 = in + (size_t)(2 * y + 1) * (size_t)w * 3;
+    uint8_t *dst = out + (size_t)y * (size_t)w2 * 3;
+    for (int x = 0; x < w2; x++) {
+      for (int c = 0; c < 3; c++) {
+        int s = r0[6 * x + c] + r0[6 * x + 3 + c] + r1[6 * x + c] +
+                r1[6 * x + 3 + c] + 2;
+        dst[3 * x + c] = (uint8_t)(s >> 2);
+      }
+    }
+  }
+  sd_tensor_t *t =
+      sd_tensor_create(SD_TENSOR_U8, 3, (int64_t[]){3, w2, h2}, out, n);
+  free(out);
+  return t;
+}
+
 static int generate(const char *dir, const char *const paths[5],
                     const ltx_job *jobs, size_t count, int w, int h, int frames,
                     const sd_tensor_t *first, bool cache, bool mapped,
                     bool map_text, const char *encode, char *const quoted[5],
-                    bool cache_image) {
+                    bool cache_image, const char *mlx_weights, bool two_stage) {
   sd_tensor_t *pairs[LTX_MAX_JOBS][2] = {0};
   sd_dgl_ctx_t *ctx = NULL;
   bool reuse = count > 1, dry = !jobs[0].output;
-  sd_tensor_t *key = NULL;
+  sd_tensor_t *key = NULL, *key_half = NULL;
   char audio[1024 + 6 * PATH_MAX];
   int len = snprintf(audio, sizeof audio, audio_graph, quoted[3]);
   if (len < 0 || len >= (int)sizeof audio)
     return -1;
   int rc = -1;
   if (!dry)
-    fprintf(stderr, "LTX encoder %s (%s), sampler %s\n", paths[1],
-            map_text ? "mapped" : "buffered", mapped ? "mapped" : "buffered");
+    fprintf(stderr, "LTX encoder %s (%s), sampler %s%s\n", paths[1],
+            map_text ? "mapped" : "buffered",
+            mlx_weights ? mlx_weights : (mapped ? "mapped" : "buffered"),
+            two_stage ? " (two-stage)" : "");
   // At most 16 pairs of 24 MiB. The text model never overlaps the sampler.
   for (size_t i = 0; i < count; i++) {
     const char *prompt = jobs[i].prompt;
@@ -384,48 +421,104 @@ static int generate(const char *dir, const char *const paths[5],
     sd_dgl_ctx_free(ctx);
     ctx = NULL;
   }
-  if (first && !prepare_image(&ctx, &key, first, w, h, mapped, dry, cache_image,
-                              quoted[0], quoted[2], paths[2]))
+  if (first && !prepare_image(dir, &ctx, &key, first, w, h, mapped, dry,
+                              cache_image, quoted[0], paths[2],
+                              mlx_weights != NULL))
     goto done;
+  if (first && two_stage && !dry) {
+    // Encode the half-resolution key directly (~0.09 s) without overwriting
+    // the full-resolution image cache entry.
+    sd_tensor_t *half = downsample_2x_rgb(first, w, h);
+    bool ok = half && prepare_image(dir, &ctx, &key_half, half, w / 2, h / 2,
+                                    mapped, false, false, quoted[0], paths[2],
+                                    true);
+    if (half)
+      sd_tensor_free(half);
+    if (!ok)
+      goto done;
+  }
   for (size_t i = 0; i < count; i++) {
     double start = seconds();
     int64_t seed = jobs[i].seed;
-    char program[8192 + 24 * PATH_MAX];
-    const char disk[] = "params_backend=\"disk\", ";
-    int n = snprintf(program, sizeof program, graph, quoted[0],
-                     w, h, frames, seed, first ? ", key" : "",
-                     mapped ? "" : disk, w / 32, h / 32, (frames - 1) / 8 + 1,
-                     (frames * 25 + 23) / 24,
-                     first ? first_frame : " initial=empty\n",
-                     first ? ",base=base,denoise_mask=mask,mask_input=true" : "");
-    if (n < 0 || n >= (int)sizeof program)
-      goto done;
-    sd_dgl_input_t args[] = {
-        {"vision", SD_DGL_INPUT_TENSOR, {.tensor = pairs[i][0]}},
-        {"sound", SD_DGL_INPUT_TENSOR, {.tensor = pairs[i][1]}},
-        {"key", SD_DGL_INPUT_TENSOR, {.tensor = dry ? first : key}}};
-    if (dry) {
-      sd_dgl_input_t a = {
-          "samples", SD_DGL_INPUT_TENSOR, {.tensor = pairs[i][0]}};
-      if (sd_dgl_check_inputs(audio, &a, 1) != SD_STATUS_OK ||
-          sd_dgl_check_inputs(program, args, first ? 3 : 2) != SD_STATUS_OK)
-        goto invalid;
-      continue;
+    if (dry || !mlx_weights) {
+      char program[8192 + 24 * PATH_MAX];
+      const char disk[] = "params_backend=\"disk\", ";
+      int n = snprintf(program, sizeof program, graph, quoted[0],
+                       w, h, frames, seed, first ? ", key" : "",
+                       mapped ? "" : disk, w / 32, h / 32, (frames - 1) / 8 + 1,
+                       (frames * 25 + 23) / 24,
+                       first ? first_frame : " initial=empty\n",
+                       first ? ",base=base,denoise_mask=mask,mask_input=true" : "");
+      if (n < 0 || n >= (int)sizeof program)
+        goto done;
+      sd_dgl_input_t args[] = {
+          {"vision", SD_DGL_INPUT_TENSOR, {.tensor = pairs[i][0]}},
+          {"sound", SD_DGL_INPUT_TENSOR, {.tensor = pairs[i][1]}},
+          {"key", SD_DGL_INPUT_TENSOR, {.tensor = dry ? first : key}}};
+      if (dry) {
+        sd_dgl_input_t a = {
+            "samples", SD_DGL_INPUT_TENSOR, {.tensor = pairs[i][0]}};
+        if (sd_dgl_check_inputs(audio, &a, 1) != SD_STATUS_OK ||
+            sd_dgl_check_inputs(program, args, first ? 3 : 2) != SD_STATUS_OK)
+          goto invalid;
+        continue;
+      }
+      sd_dgl_result_t *result = run(&ctx, reuse, program, args, first ? 3 : 2,
+                                    mapped, SAMPLE);
+      for (int k = 0; k < 2; k++) {
+        sd_tensor_free(pairs[i][k]);
+        pairs[i][k] = NULL;
+      }
+      if (!result)
+        goto done;
+      if (i + 1 == count) {
+        sd_dgl_ctx_free(ctx);
+        ctx = NULL;
+      }
+      if (publish(dir, jobs[i].output, w, h, frames, result, start, audio, mapped))
+        goto done;
+    } else if (two_stage) {
+      sd_tensor_t *v_lat = NULL, *a_lat = NULL;
+      int s_rc = ltx_sample_two_stage_mlx(
+          dir, mlx_weights, pairs[i][0], pairs[i][1], key_half, key, w, h,
+          frames, seed, ltx_distilled_sigmas, 8, ltx_stage2_sigmas, 3, &v_lat,
+          &a_lat);
+      for (int k = 0; k < 2; k++) {
+        sd_tensor_free(pairs[i][k]);
+        pairs[i][k] = NULL;
+      }
+      if (s_rc || !v_lat || !a_lat) {
+        if (v_lat) sd_tensor_free(v_lat);
+        if (a_lat) sd_tensor_free(a_lat);
+        goto done;
+      }
+      int p_rc = publish_tensors(dir, jobs[i].output, w, h, frames, v_lat,
+                                 a_lat, start, audio, mapped, true);
+      sd_tensor_free(v_lat);
+      sd_tensor_free(a_lat);
+      if (p_rc)
+        goto done;
+    } else {
+      sd_tensor_t *v_lat = NULL, *a_lat = NULL;
+      int s_rc = ltx_sample_mlx(dir, mlx_weights, pairs[i][0], pairs[i][1], key,
+                                w, h, frames, seed, ltx_distilled_sigmas, 8,
+                                NULL, NULL, &v_lat, &a_lat);
+      for (int k = 0; k < 2; k++) {
+        sd_tensor_free(pairs[i][k]);
+        pairs[i][k] = NULL;
+      }
+      if (s_rc || !v_lat || !a_lat) {
+        if (v_lat) sd_tensor_free(v_lat);
+        if (a_lat) sd_tensor_free(a_lat);
+        goto done;
+      }
+      int p_rc = publish_tensors(dir, jobs[i].output, w, h, frames, v_lat,
+                                 a_lat, start, audio, mapped, true);
+      sd_tensor_free(v_lat);
+      sd_tensor_free(a_lat);
+      if (p_rc)
+        goto done;
     }
-    sd_dgl_result_t *result = run(&ctx, reuse, program, args, first ? 3 : 2,
-                                  mapped, SAMPLE);
-    for (int k = 0; k < 2; k++) {
-      sd_tensor_free(pairs[i][k]);
-      pairs[i][k] = NULL;
-    }
-    if (!result)
-      goto done;
-    if (i + 1 == count) {
-      sd_dgl_ctx_free(ctx);
-      ctx = NULL;
-    }
-    if (publish(dir, jobs[i].output, w, h, frames, result, start, audio, mapped))
-      goto done;
     if (reuse)
       report_job(i, count, start);
   }
@@ -434,6 +527,8 @@ static int generate(const char *dir, const char *const paths[5],
 invalid:
   fprintf(stderr, "LTX graph: %s\n", sd_get_last_error());
 done:
+  if (key_half)
+    sd_tensor_free(key_half);
   if (key)
     sd_tensor_free(key);
   if (ctx)
@@ -448,7 +543,7 @@ done:
 int ltx_generate(const char *dir, const char *const paths[5],
                  const ltx_job *jobs, size_t count, int w, int h, int frames,
                  const sd_tensor_t *first, bool cache, bool buffered,
-                 bool cache_image) {
+                 bool cache_image, const char *mlx_weights, bool two_stage) {
   if (!count || count > LTX_MAX_JOBS)
     return -1;
   char *quoted[5];
@@ -479,7 +574,8 @@ int ltx_generate(const char *dir, const char *const paths[5],
   int rc = -1;
   if (m >= 0 && m < (int)sizeof encode)
     rc = generate(dir, paths, jobs, count, w, h, frames, first, cache, mapped,
-                  map_text, encode, quoted, cache_image);
+                  map_text, encode, quoted, cache_image, mlx_weights,
+                  two_stage);
   for (int i = 0; i < 5; i++)
     free(quoted[i]);
   return rc;
