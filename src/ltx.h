@@ -8,7 +8,14 @@
 
 sd_tensor_t *ltx_decode(const char *dir, const sd_tensor_t *z, int width,
                         int height, int frames);
+
+#define LTX_MAX_JOBS 16
+typedef struct {
+  const char *prompt;
+  const char *output; // NULL only for dry runs
+  int64_t seed;
+} ltx_job;
+
 int ltx_generate(const char *dir, const char *const paths[5],
-                 const char *prompt, int w, int h, int frames, int64_t seed,
-                 const sd_tensor_t *first, const char *out, bool cache,
-                 bool buffered);
+                 const ltx_job *jobs, size_t count, int w, int h, int frames,
+                 const sd_tensor_t *first, bool cache, bool buffered);

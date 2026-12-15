@@ -55,6 +55,33 @@ quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
 
 Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and check timing against the requested second count, frame variation and nonzero finite audio. Inspect motion and sound separately for prompt adherence.
 
+## Resident LTX batches
+
+Use `--batch` to render several clips in one exclusive GPU window. Both `quench-media` and `quench-media-m5` support it. Save this example as `clips.json` and use fresh output names on each run.
+
+```json
+[
+  {"output": "pour-42.mp4", "seed": 42},
+  {"output": "pour-43.mp4", "seed": 43},
+  {"output": "steam.mp4", "prompt": "Steam curls above a cup of tea. A kettle whistles softly."}
+]
+```
+
+```sh
+build/quench-media-m5 --model ltx-2.5 --batch clips.json \
+  --prompt 'Water pours into a white cup. We hear splashing.' --dry-run
+# After pausing clients and draining the service
+quench-build gpu --consumers-paused -- build/quench-media-m5 \
+  --model ltx-2.5 --batch clips.json \
+  --prompt 'Water pours into a white cup. We hear splashing.'
+```
+
+- Supply 1–16 objects in order. Each requires a new `.mp4` path. Paths are relative to the working directory and their parent directories must exist. The CLI checks all entries before inference. If a later render fails, the process stops and leaves completed files in place.
+- Each job may override the command's prompt and seed. Every job needs a prompt from one of those sources. Seed defaults to 42. The dimensions, duration, optional initial image, weights, encoder and loading mode are shared. Omit `--output` and `--reference-decoder`. A dry run validates the manifest and graph inputs without loading weights.
+- The [batch runner](../src/ltx_generate.c) encodes each distinct prompt once, closes the text context, then runs a fresh sampling graph and random sequence per clip. Duplicate prompts share immutable embeddings. With the current model each distinct pair costs 24 MiB, up to 384 MiB per batch. `--no-prompt-cache` disables disk reads and writes for embeddings. In-memory reuse still applies.
+- With two or more jobs the provider can reuse the diffusion model, audio VAE and optional image encoder across graphs. The sampler stays open during intermediate MLX video decodes. It closes before the final decode. Each MP4 is published independently. Separate invocations start fresh. Use single exports when memory is tight.
+- `LTX job` measures each job from graph construction through MP4 publication, excluding the up-front prompt phase. It reports process footprint at that point, which undercounts mapped weights. Use `/usr/bin/time -l` around the executable inside the wrapper for the entire batch.
+
 ## LTX prompt encoding
 
 Start with the [pinned pack](#install). The four original files still work. For faster loading on a 48 GiB or larger Mac, prepare an aligned BF16 GGUF and a smaller file containing just the 258 audio and video connector tensors. This costs an additional 27.59 GB on disk. These offline steps keep the original files and refuse to replace an existing encoder. The connector tool checks both the input and output SHA-256 and reuses a verified result.
@@ -148,7 +175,7 @@ The default LTX path uses [two provider graphs](../src/ltx_generate.c) for text,
 
 The new decoder uses the existing BF16 convolutional VAE file. It packs three neighboring frames into channels, rearranges the corresponding 3D filter taps, then runs MLX 2D convolutions. Batches share neighboring frames across their boundaries. Only the ends of the clip repeat an edge frame. Convolution operands are FP16. Residual additions, normalization and pixel conversion use FP32. Expect small rounding differences.
 
-The sampling context releases components after their last use and closes before MLX opens the VAE. The MLX cache limit is 256 MiB. The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
+For a single clip the sampling context releases components after their last use and closes before MLX opens the VAE. [Batches](#resident-ltx-batches) retain the sampler between clips. The MLX cache limit is 256 MiB. The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
 
 ### Reproduce a comparison
 
