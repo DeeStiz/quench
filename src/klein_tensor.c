@@ -4,10 +4,47 @@ mlx_stream stream;
 const A none = {0};
 const char *model_root;
 static mlx_map_string_to_array weights[2];
+static int weights_owned[2];
 static A handles[4096];
 int used;
 
+enum { KLEIN_MAX_CACHED_FILES = 6 };
+typedef struct {
+  char path[4096];
+  mlx_map_string_to_array arrays;
+} cached_stage_file;
+static cached_stage_file stage_cache[KLEIN_MAX_CACHED_FILES];
+static int stage_cache_count;
+static int keep_loaded;
+
+static jmp_buf *error_trap;
+static char *error_buf;
+static size_t error_buf_size;
+
+void klein_set_error_trap(jmp_buf *env, char *error, size_t error_size) {
+  error_trap = env;
+  error_buf = error;
+  error_buf_size = error_size;
+}
+
+void klein_set_keep_loaded(int keep) { keep_loaded = keep ? 1 : 0; }
+
 _Noreturn void fail(const char *message) {
+  if (error_trap) {
+    jmp_buf *trap = error_trap;
+    if (error_buf && error_buf_size)
+      snprintf(error_buf, error_buf_size, "%s", message ? message : "image error");
+    error_trap = NULL;
+    release_to(0);
+    for (int i = 0; i < 2; i++) {
+      if (weights[i].ctx && weights_owned[i])
+        mlx_map_string_to_array_free(weights[i]);
+      weights[i].ctx = NULL;
+      weights_owned[i] = 0;
+    }
+    mlx_clear_cache();
+    longjmp(*trap, 1);
+  }
   fprintf(stderr, "quench-image: %s\n", message);
   exit(1);
 }
@@ -34,11 +71,7 @@ A finish(int mark, A x) {
   return hold(copy);
 }
 
-static mlx_map_string_to_array load(const char *file) {
-  char path[4096];
-  if (snprintf(path, sizeof path, "%s/%s", model_root, file) >=
-      (int)sizeof path)
-    fail("model path too long");
+static mlx_map_string_to_array load_path(const char *path) {
   mlx_map_string_to_array arrays = mlx_map_string_to_array_new();
   mlx_map_string_to_string metadata = mlx_map_string_to_string_new();
   mlx_stream cpu = mlx_default_cpu_stream_new();
@@ -47,18 +80,62 @@ static mlx_map_string_to_array load(const char *file) {
   mlx_map_string_to_string_free(metadata);
   return arrays;
 }
+
+static mlx_map_string_to_array load_file(const char *file, int *owned) {
+  char path[4096];
+  if (snprintf(path, sizeof path, "%s/%s", model_root, file) >=
+      (int)sizeof path)
+    fail("model path too long");
+  if (keep_loaded) {
+    for (int i = 0; i < stage_cache_count; ++i) {
+      if (!strcmp(stage_cache[i].path, path)) {
+        *owned = 0;
+        return stage_cache[i].arrays;
+      }
+    }
+    if (stage_cache_count < KLEIN_MAX_CACHED_FILES) {
+      mlx_map_string_to_array arrays = load_path(path);
+      cached_stage_file *slot = &stage_cache[stage_cache_count++];
+      snprintf(slot->path, sizeof slot->path, "%s", path);
+      slot->arrays = arrays;
+      *owned = 0;
+      return arrays;
+    }
+  }
+  *owned = 1;
+  return load_path(path);
+}
+
 void open_stage(const char *file, const char *other) {
-  weights[0] = load(file);
+  weights[0] = load_file(file, &weights_owned[0]);
   if (other)
-    weights[1] = load(other);
+    weights[1] = load_file(other, &weights_owned[1]);
 }
 void close_stage(void) {
   for (int i = 0; i < 2; i++) {
-    if (weights[i].ctx)
+    if (weights[i].ctx && weights_owned[i])
       mlx_map_string_to_array_free(weights[i]);
     weights[i].ctx = NULL;
+    weights_owned[i] = 0;
   }
   check(mlx_clear_cache());
+}
+void klein_unload_all(void) {
+  release_to(0);
+  for (int i = 0; i < 2; i++) {
+    if (weights[i].ctx && weights_owned[i])
+      mlx_map_string_to_array_free(weights[i]);
+    weights[i].ctx = NULL;
+    weights_owned[i] = 0;
+  }
+  for (int i = 0; i < stage_cache_count; ++i) {
+    if (stage_cache[i].arrays.ctx)
+      mlx_map_string_to_array_free(stage_cache[i].arrays);
+    stage_cache[i].arrays.ctx = NULL;
+    stage_cache[i].path[0] = 0;
+  }
+  stage_cache_count = 0;
+  mlx_clear_cache();
 }
 A weight(const char *prefix, const char *suffix) {
   char name[256];

@@ -19,12 +19,15 @@
 #include "chat.h"
 #include "chat_request.h"
 #include "http_body.h"
+#include "image_engine.h"
 #include "provider_policy.h"
+#include "server_lanes.h"
 #include "vision_input.h"
 #include "engine.h"
 #include "tuning.h"
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -45,7 +48,12 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_HEADER = 65536, MAX_BODY = 256 << 20, MAX_MODELS = 8 };
+enum {
+  MAX_HEADER = 65536,
+  MAX_BODY = 256 << 20,
+  MAX_MODELS = 8,
+  MAX_IMAGE_MODELS = 4,
+};
 
 typedef struct {
   uint32_t capacity;
@@ -58,6 +66,7 @@ typedef struct {
   qd_arch arch;
   cache_settings cache;
   qv_connector vision;
+  uint64_t est_bytes;
   char dir[PATH_MAX];
   char name[256];
   char dflash[PATH_MAX];
@@ -65,13 +74,23 @@ typedef struct {
 } model_slot;
 
 typedef struct {
-  const char *metallib, *key;
+  char dir[PATH_MAX];
+  char name[256];
+} image_slot;
+
+typedef struct {
+  const char *metallib, *key, *image_lane_lib;
   model_slot models[MAX_MODELS];
+  image_slot image_models[MAX_IMAGE_MODELS];
   unsigned parallel;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
+  uint32_t image_model_count;
+  int image_resident;
+  double gpu_budget_gib; // 0 = strict exclusive, >0 = co-resident budget
+  int gpu_budget_set;
   int reuse, omlx_tool_descriptions, strict_model, cache_tokenizers, no_dspark;
   uint32_t park;   // conversations kept in host memory
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
@@ -521,72 +540,81 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
 
 typedef struct {
   const config *cfg;
+  ql_coordinator lanes;
+  pthread_mutex_t meta_lock;
   uint32_t active;
+  char active_draft[64];
+  int active_dflash_cap;
   qd_engine *engine;
   qt_tokenizer *tokenizer, *cached[MAX_MODELS];
   int report_setup;
   qv_cache *images;
+  qi_lane_api image_api;
+  qi_engine *image_engines[MAX_IMAGE_MODELS];
 } server;
 
-// Active connections may read concurrently. The Metal stage and model
-// switches have a single FIFO owner for the entire generation.
-static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t turn = PTHREAD_COND_INITIALIZER;
-static uint64_t next_ticket, serving;
-static double last_request;
-
-static void acquire_engine(void) {
-  pthread_mutex_lock(&queue_lock);
-  uint64_t ticket = next_ticket++;
-  while (ticket != serving)
-    pthread_cond_wait(&turn, &queue_lock);
-  pthread_mutex_unlock(&queue_lock);
-}
-
-static void release_engine(void) {
-  pthread_mutex_lock(&queue_lock);
-  last_request = now();
-  serving++;
-  pthread_cond_broadcast(&turn);
-  pthread_mutex_unlock(&queue_lock);
-}
-
-// Socket reads and competing accept calls can block for much longer than a
-// second. Keep the timer independent of every connection. A ticket is held
-// from generation through the last response write and across model changes.
 static int timer_stop;
 
-static int idle_window(const server *s) {
-  return next_ticket == serving && now() - last_request < s->cfg->warm;
+static void update_llm_meta(server *s) {
+  pthread_mutex_lock(&s->meta_lock);
+  if (s->engine) {
+    snprintf(s->active_draft, sizeof s->active_draft, "%s",
+             qd_engine_draft_mode(s->engine));
+    s->active_dflash_cap = qd_plan.cap ? (int)qd_plan.cap : 8;
+  } else {
+    s->active_draft[0] = 0;
+    s->active_dflash_cap = 0;
+  }
+  pthread_mutex_unlock(&s->meta_lock);
+}
+
+static void evict_llm_lane(void *ctx) {
+  server *s = ctx;
+  if (!s->engine)
+    return;
+  const char *name = s->cfg->models[s->active].name;
+  qv_cache_close(s->images);
+  s->images = NULL;
+  qd_engine_close(s->engine);
+  s->engine = NULL;
+  update_llm_meta(s);
+  say("evicted LLM lane (%s) for GPU budget", name);
+}
+
+static void evict_image_lane(void *ctx) {
+  server *s = ctx;
+  if (!s->image_api.unload)
+    return;
+  int unloaded = 0;
+  for (uint32_t i = 0; i < s->cfg->image_model_count; ++i) {
+    if (s->image_engines[i] && s->image_api.is_loaded(s->image_engines[i])) {
+      s->image_api.unload(s->image_engines[i]);
+      unloaded = 1;
+    }
+  }
+  if (unloaded)
+    say("evicted image lane for GPU budget");
 }
 
 static void *keep_warm(void *ctx) {
   server *s = ctx;
   const int profile = getenv("QUENCH_PROFILE_WARM") != NULL;
   // A 1 s timeout can already pay the full device wake-up on M5 Max.
-  const struct timespec interval = {.tv_nsec = 750000000};
-  pthread_mutex_lock(&queue_lock);
   while (!timer_stop) {
-    // Sleep indefinitely after expiry or while a request owns the engine.
-    // Each release broadcasts and starts a fresh interval.
-    int status = idle_window(s)
-                     ? pthread_cond_timedwait_relative_np(&turn, &queue_lock, &interval)
-                     : pthread_cond_wait(&turn, &queue_lock);
-    if (status == ETIMEDOUT) {
-      if (!timer_stop && idle_window(s) && s->engine) {
+    int timed_out =
+        ql_wait_warm(&s->lanes, QL_LANE_LLM, s->cfg->warm, 750000000L, &timer_stop);
+    if (timed_out && !timer_stop && ql_try_acquire_idle(&s->lanes, QL_LANE_LLM)) {
+      if (s->engine) {
         if (profile)
-          say("keep-warm start %.3f s idle", now() - last_request);
+          say("keep-warm start");
         double elapsed = qd_engine_warm(s->engine);
         if (profile || elapsed < 0)
           say("keep-warm %s %.3f ms", elapsed < 0 ? "failed" : "dispatch",
               elapsed * 1000);
       }
-    } else if (status) {
-      say("keep-warm wait failed: %s", strerror(status));
-      break;
+      ql_release_idle(&s->lanes, QL_LANE_LLM);
     }
   }
-  pthread_mutex_unlock(&queue_lock);
   return NULL;
 }
 
@@ -626,6 +654,7 @@ static int reopen(server *s) {
   }
   s->engine = qd_engine_open(m->dir, s->cfg->metallib, &o, error, sizeof error);
   s->report_setup = s->engine != NULL;
+  update_llm_meta(s);
   if (switching)
     say("engine close %.3f s, open %.3f s", closed - start, now() - closed);
   if (!s->engine)
@@ -636,6 +665,17 @@ static int reopen(server *s) {
 static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   if (idx == s->active && s->engine && s->tokenizer)
     return 0;
+  // Fast reload of the same model after GPU-budget eviction (tokenizer still held).
+  if (idx == s->active && !s->engine && s->tokenizer) {
+    double t0 = now();
+    if (reopen(s)) {
+      snprintf(error, err_size, "cannot reload model %s", s->cfg->models[idx].name);
+      return -1;
+    }
+    say("reloaded %s (%s) in %.2f s", s->cfg->models[idx].name,
+        qd_engine_arch(s->engine), now() - t0);
+    return 0;
+  }
   double t0 = now();
   const model_slot *m = &s->cfg->models[idx];
   int hit = s->cached[idx] != NULL;
@@ -692,33 +732,46 @@ static int find_model(const config *cfg, const char *requested) {
   return -1;
 }
 
-static void chat(server *s, connection *c, request *r) {
-  json_error_t je;
-  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
-  if (!json_is_object(body)) {
-    json_decref(body);
-    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
-    return;
+static int find_image_model(const config *cfg, const char *requested) {
+  if (!requested || !*requested)
+    return -1;
+  if (!strncmp(requested, "quench/", 7))
+    requested += 7;
+  for (uint32_t i = 0; i < cfg->image_model_count; ++i)
+    if (!strcmp(cfg->image_models[i].name, requested))
+      return (int)i;
+  return -1;
+}
+
+static char *base64_encode(const uint8_t *src, size_t len) {
+  static const char tbl[] =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t out_len = ((len + 2) / 3) * 4;
+  char *out = malloc(out_len + 1);
+  if (!out)
+    return NULL;
+  size_t j = 0;
+  for (size_t i = 0; i < len; i += 3) {
+    uint32_t v = (uint32_t)src[i] << 16;
+    if (i + 1 < len)
+      v |= (uint32_t)src[i + 1] << 8;
+    if (i + 2 < len)
+      v |= (uint32_t)src[i + 2];
+    out[j++] = tbl[(v >> 18) & 63];
+    out[j++] = tbl[(v >> 12) & 63];
+    out[j++] = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+    out[j++] = (i + 2 < len) ? tbl[v & 63] : '=';
   }
+  out[j] = 0;
+  return out;
+}
+
+static void chat_locked(server *s, connection *c, json_t *body,
+                        const char *requested, uint32_t target, int overlapped) {
   json_t *messages = json_object_get(body, "messages");
-  const char *requested = json_string_value(json_object_get(body, "model"));
-  int want_idx = find_model(s->cfg, requested);
-  if (s->cfg->strict_model && want_idx < 0 && json_object_get(body, "model")) {
-    respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
-    json_decref(body);
-    return;
-  }
-  const char *invalid = qc_request_error(body);
-  if (invalid) {
-    respond_error(c, 400, "invalid_request_error", NULL, invalid);
-    json_decref(body);
-    return;
-  }
-  uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : s->active;
   char error[512];
   if (switch_model(s, target, error, sizeof error)) {
     respond_error(c, 500, "server_error", NULL, error);
-    json_decref(body);
     return;
   }
   json_t *tools = json_object_get(body, "tools");
@@ -748,7 +801,6 @@ static void chat(server *s, connection *c, request *r) {
                     effort_name(pol, json_string_value(effort_v)),
                     &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
-    json_decref(body);
     return;
   }
   json_t *budget = json_object_get(body, "reasoning_budget");
@@ -766,7 +818,6 @@ static void chat(server *s, connection *c, request *r) {
           json_integer_value(budget) < 1 || json_integer_value(budget) > QD_ENGINE_MAX_CAPACITY))) {
       respond_error(c, 400, "invalid_request_error", NULL,
                     "reasoning_budget requires Qwen4 and steps, auto, unlimited or 1-131200");
-      json_decref(body);
       return;
     }
     if (json_is_integer(budget) && o.effort != QC_EFFORT_OFF)
@@ -782,13 +833,11 @@ static void chat(server *s, connection *c, request *r) {
   json_t *compact = json_object_get(body, "quench_compact_tools");
   if (compact && !json_is_boolean(compact)) {
     respond_error(c, 400, "invalid_request_error", NULL, "quench_compact_tools must be boolean");
-    json_decref(body);
     return;
   }
   if (pol->supports_compact_tools && (compact ? json_is_true(compact) : s->cfg->compact_tools)
       && qc_compact_tools(tools)) {
     respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
-    json_decref(body);
     return;
   }
   // The pinned oMLX API fills absent top-level parameter descriptions
@@ -807,7 +856,6 @@ static void chat(server *s, connection *c, request *r) {
         if (json_is_object(prop) && !json_object_get(prop, "description") &&
             json_object_set_new(prop, "description", json_string(""))) {
           respond_error(c, 500, "server_error", NULL, "cannot normalize tool parameters");
-          json_decref(body);
           return;
         }
       }
@@ -817,7 +865,6 @@ static void chat(server *s, connection *c, request *r) {
   if (qc_render(s->tokenizer, messages, tools, &o, &ids, NULL, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&ids);
-    json_decref(body);
     return;
   }
   uint32_t capacity = qd_engine_capacity(s->engine);
@@ -833,7 +880,6 @@ static void chat(server *s, connection *c, request *r) {
   if (media_error) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     qt_ids_free(&ids);
-    json_decref(body);
     return;
   }
   if (vision.count)
@@ -848,7 +894,6 @@ static void chat(server *s, connection *c, request *r) {
              count, capacity);
     respond_error(c, 400, "invalid_request_error", "context_length_exceeded", error);
     qt_ids_free(&ids);
-    json_decref(body);
     return;
   }
   // Sampling: the request's settings, else the server's (--temperature
@@ -905,7 +950,6 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(x.calls);
     qv_free(&vision);
     qt_ids_free(&ids);
-    json_decref(body);
     return;
   }
   if (x.stream) {
@@ -997,7 +1041,7 @@ static void chat(server *s, connection *c, request *r) {
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
         "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u (copied %u/%u "
         "in %u blocks), gpu %.2f "
-        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s",
+        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s",
         count, result.reused, sources[result.reuse_source % 5],
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
@@ -1005,7 +1049,7 @@ static void chat(server *s, connection *c, request *r) {
         sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
-        result.shared, fork);
+        result.shared, fork, overlapped ? " (concurrent with image lane)" : "");
   }
   qc_parser_free(x.parser);
   free(loop);
@@ -1016,7 +1060,189 @@ static void chat(server *s, connection *c, request *r) {
   qc_stops_free(&x.stops);
   json_decref(x.calls);
   qt_ids_free(&ids);
+}
+
+static void chat(server *s, connection *c, request *r) {
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(body)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  int want_idx = find_model(s->cfg, requested);
+  if (s->cfg->strict_model && want_idx < 0 && json_object_get(body, "model")) {
+    respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
+    json_decref(body);
+    return;
+  }
+  const char *invalid = qc_request_error(body);
+  if (invalid) {
+    respond_error(c, 400, "invalid_request_error", NULL, invalid);
+    json_decref(body);
+    return;
+  }
+  pthread_mutex_lock(&s->meta_lock);
+  uint32_t cur_active = s->active;
+  pthread_mutex_unlock(&s->meta_lock);
+  uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : cur_active;
+  int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, s->cfg->models[target].est_bytes);
+  chat_locked(s, c, body, requested, target, overlapped);
+  ql_release(&s->lanes, QL_LANE_LLM,
+             s->engine ? s->cfg->models[s->active].est_bytes : 0,
+             s->engine != NULL);
   json_decref(body);
+}
+
+static int parse_size_str(const char *s, int *w, int *h) {
+  if (!s || !*s)
+    return -1;
+  char *x = strchr(s, 'x');
+  if (!x)
+    x = strchr(s, 'X');
+  if (!x || x == s || !x[1])
+    return -1;
+  char *end1 = NULL, *end2 = NULL;
+  long vw = strtol(s, &end1, 10);
+  long vh = strtol(x + 1, &end2, 10);
+  if (end1 != x || *end2 || vw < 256 || vw > 1024 || (vw % 16) != 0 ||
+      vh < 256 || vh > 1024 || (vh % 16) != 0)
+    return -1;
+  *w = (int)vw;
+  *h = (int)vh;
+  return 0;
+}
+
+static void images_generations(server *s, connection *c, const request *r) {
+  if (!s->cfg->image_model_count || !s->image_api.generate_png) {
+    respond_error(c, 404, "invalid_request_error", "no_image_model",
+                  "no image model configured; start quench-server with --image-model");
+    return;
+  }
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(body)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  const char *prompt = json_string_value(json_object_get(body, "prompt"));
+  if (!prompt || !*prompt || strlen(prompt) > 8192) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "prompt must be a non-empty string up to 8192 bytes");
+    return;
+  }
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  uint32_t slot = 0;
+  if (requested && *requested) {
+    int idx = find_image_model(s->cfg, requested);
+    if (idx < 0) {
+      json_decref(body);
+      respond_error(c, 404, "invalid_request_error", "model_not_found",
+                    "image model not found");
+      return;
+    }
+    slot = (uint32_t)idx;
+  }
+  json_t *nv = json_object_get(body, "n");
+  if (nv && (!json_is_integer(nv) || json_integer_value(nv) != 1)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "only n=1 is supported");
+    return;
+  }
+  json_t *rf = json_object_get(body, "response_format");
+  if (rf && (!json_is_string(rf) || strcmp(json_string_value(rf), "b64_json"))) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "only response_format=\"b64_json\" is supported");
+    return;
+  }
+  int w = 512, h = 512;
+  json_t *sz = json_object_get(body, "size");
+  if (sz) {
+    if (!json_is_string(sz) || parse_size_str(json_string_value(sz), &w, &h)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "size must be WxH with multiples of 16 in 256..1024");
+      return;
+    }
+  }
+  json_t *wv = json_object_get(body, "width");
+  json_t *hv = json_object_get(body, "height");
+  if (wv || hv) {
+    if (!json_is_integer(wv) || !json_is_integer(hv)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "width and height must both be integers");
+      return;
+    }
+    long wl = json_integer_value(wv), hl = json_integer_value(hv);
+    if (wl < 256 || wl > 1024 || (wl % 16) != 0 || hl < 256 || hl > 1024 ||
+        (hl % 16) != 0) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "width and height must be multiples of 16 in 256..1024");
+      return;
+    }
+    w = (int)wl;
+    h = (int)hl;
+  }
+  qi_request qreq = {.prompt = prompt, .width = w, .height = h};
+  json_t *sv = json_object_get(body, "seed");
+  if (sv) {
+    if (!json_is_integer(sv) || json_integer_value(sv) < 0) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "seed must be a non-negative integer");
+      return;
+    }
+    qreq.seed = (uint64_t)json_integer_value(sv);
+    qreq.has_seed = 1;
+  }
+
+  qi_engine *eng = s->image_engines[slot];
+  uint64_t est = s->image_api.estimated_bytes(eng);
+  int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, est);
+  qi_result qres = {0};
+  char error[512] = {0};
+  int rc = s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
+  int still_loaded = s->image_api.is_loaded(eng);
+  ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? est : 0, still_loaded);
+  json_decref(body);
+
+  if (rc) {
+    say("image request failed: %s", error);
+    respond_error(c, 500, "server_error", NULL,
+                  error[0] ? error : "image generation failed");
+    return;
+  }
+  char *b64 = base64_encode(qres.png_data, qres.png_len);
+  if (!b64) {
+    s->image_api.result_free(&qres);
+    respond_error(c, 500, "server_error", NULL, "out of memory encoding PNG");
+    return;
+  }
+  json_t *meta = json_pack(
+      "{s:I,s:i,s:i,s:f,s:f,s:f,s:f,s:f,s:b}", "seed", (json_int_t)qres.seed,
+      "width", qres.width, "height", qres.height, "encode_s", qres.encode_s,
+      "sample_s", qres.sample_s, "decode_s", qres.decode_s, "total_s",
+      qres.total_s, "peak_mlx_gib", qres.peak_gib, "concurrent_with_llm",
+      overlapped);
+  json_t *resp =
+      json_pack("{s:I,s:s,s:[{s:s}],s:o}", "created", (json_int_t)time(NULL),
+                "model", s->cfg->image_models[slot].name, "data", "b64_json",
+                b64, "quench", meta);
+  respond_json(c, 200, resp);
+  say("image %s %dx%d seed %llu encode %.2fs sample %.2fs decode %.2fs total %.2fs "
+      "peak %.2f GiB (%zu bytes PNG)%s",
+      s->cfg->image_models[slot].name, qres.width, qres.height,
+      (unsigned long long)qres.seed, qres.encode_s, qres.sample_s,
+      qres.decode_s, qres.total_s, qres.peak_gib, qres.png_len,
+      overlapped ? " (concurrent with LLM lane)" : "");
+  free(b64);
+  s->image_api.result_free(&qres);
 }
 
 static int hex_val(char c) {
@@ -1045,7 +1271,7 @@ static void url_decode(const char *src, char *dst, size_t size) {
   dst[out] = 0;
 }
 
-static json_t *model_json(const server *s, uint32_t i) {
+static json_t *model_json(server *s, uint32_t i) {
   const config *cfg = s->cfg;
   const model_slot *m = &cfg->models[i];
   uint32_t flags = qd_capabilities(m->arch);
@@ -1070,20 +1296,44 @@ static json_t *model_json(const server *s, uint32_t i) {
   for (size_t j = 0; j < sizeof features / sizeof *features; ++j)
     if (flags & features[j].flag)
       json_array_append_new(caps, json_string(features[j].key));
-  int active = s->engine && s->active == i;
-  json_t *meta = json_pack("{s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
-                           "capabilities", caps, "active", active, "kv_cache",
-                           m->cache.kv_cache_q4 ? "nvfp4" : "bf16");
+  ql_snapshot snap;
+  ql_get_snapshot(&s->lanes, &snap);
+  char draft[64] = "";
+  int active = 0, dflash_cap = 8;
+  pthread_mutex_lock(&s->meta_lock);
+  if (snap.lanes[QL_LANE_LLM].loaded && s->active == i) {
+    active = 1;
+    snprintf(draft, sizeof draft, "%s", s->active_draft);
+    if (s->active_dflash_cap)
+      dflash_cap = s->active_dflash_cap;
+  }
+  pthread_mutex_unlock(&s->meta_lock);
+  json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
+                           "lane", "llm", "capabilities", caps, "active", active,
+                           "kv_cache", m->cache.kv_cache_q4 ? "nvfp4" : "bf16");
   if (m->dflash[0])
     json_object_set_new(meta, "dflash_max_rows",
                         json_integer(m->dflash_max_rows ? m->dflash_max_rows :
-                                     active && qd_plan.cap ? qd_plan.cap : 8));
-  if (active)
-    json_object_set_new(meta, "draft_mode", json_string(qd_engine_draft_mode(s->engine)));
+                                     active ? dflash_cap : 8));
+  if (active && draft[0])
+    json_object_set_new(meta, "draft_mode", json_string(draft));
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)m->cache.capacity, "max_model_len",
                    (int)m->cache.capacity, "quench", meta);
+}
+
+static json_t *image_model_json(server *s, uint32_t i) {
+  const image_slot *im = &s->cfg->image_models[i];
+  ql_snapshot snap;
+  ql_get_snapshot(&s->lanes, &snap);
+  int loaded = snap.lanes[QL_LANE_IMAGE].loaded;
+  json_t *caps = json_pack("[s]", "image_generation");
+  json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:b}", "architecture", "flux2_klein",
+                           "lane", "image", "capabilities", caps, "active", loaded,
+                           "resident", s->cfg->image_resident);
+  return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", im->name, "object", "model",
+                   "created", 0, "owned_by", "quench", "quench", meta);
 }
 
 // A model picker can start loading while the user composes a message.
@@ -1100,20 +1350,33 @@ static void load_model(server *s, connection *c, const request *r) {
     return;
   }
   int idx = find_model(s->cfg, name);
+  int img_idx = idx < 0 ? find_image_model(s->cfg, name) : -1;
   json_decref(body);
-  if (idx < 0) {
+  if (idx < 0 && img_idx < 0) {
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
     return;
   }
+  if (img_idx >= 0) {
+    respond_json(c, 200,
+                 json_pack("{s:o,s:b,s:f}", "model",
+                           image_model_json(s, (uint32_t)img_idx), "changed", 0,
+                           "load_s", 0.0));
+    return;
+  }
   uint32_t target = (uint32_t)idx;
+  ql_acquire(&s->lanes, QL_LANE_LLM, s->cfg->models[target].est_bytes);
   int changed = !s->engine || target != s->active;
   double begin = now();
   char error[512];
-  if (switch_model(s, target, error, sizeof error)) {
+  int rc = switch_model(s, target, error, sizeof error);
+  double elapsed = now() - begin;
+  ql_release(&s->lanes, QL_LANE_LLM,
+             s->engine ? s->cfg->models[s->active].est_bytes : 0,
+             s->engine != NULL);
+  if (rc) {
     respond_error(c, 500, "server_error", NULL, error);
     return;
   }
-  double elapsed = now() - begin;
   respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", model_json(s, target),
                                  "changed", changed, "load_s", elapsed));
 }
@@ -1145,31 +1408,34 @@ static void handle(server *s, int fd) {
                              strcmp(r.authorization + 7, s->cfg->key))) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");
+  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
+    json_t *list = json_array();
+    for (uint32_t i = 0; i < s->cfg->model_count; ++i)
+      json_array_append_new(list, model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->image_model_count; ++i)
+      json_array_append_new(list, image_model_json(s, i));
+    respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
+  } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
+             path[8]) {
+    char id[256];
+    url_decode(path + 8, id, sizeof id);
+    int idx = find_model(s->cfg, id);
+    int img_idx = idx < 0 ? find_image_model(s->cfg, id) : -1;
+    if (idx >= 0)
+      respond_json(&c, 200, model_json(s, (uint32_t)idx));
+    else if (img_idx >= 0)
+      respond_json(&c, 200, image_model_json(s, (uint32_t)img_idx));
+    else
+      respond_error(&c, 404, "invalid_request_error", "model_not_found",
+                    "model not found");
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/models/load")) {
+    load_model(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
+    chat(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/generations")) {
+    images_generations(s, &c, &r);
   } else {
-    acquire_engine();
-    if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
-      json_t *list = json_array();
-      for (uint32_t i = 0; i < s->cfg->model_count; ++i)
-        json_array_append_new(list, model_json(s, i));
-      respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
-    } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
-               path[8]) {
-      char id[256];
-      url_decode(path + 8, id, sizeof id);
-      int idx = find_model(s->cfg, id);
-      if (idx >= 0)
-        respond_json(&c, 200, model_json(s, (uint32_t)idx));
-      else
-        respond_error(&c, 404, "invalid_request_error", "model_not_found",
-                      "model not found");
-    } else if (!strcmp(r.method, "POST") && !strcmp(path, "/models/load")) {
-      load_model(s, &c, &r);
-    } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
-      chat(s, &c, &r);
-    } else {
-      respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
-    }
-    release_engine();
+    respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
   }
   request_free(&r);
 }
@@ -1208,7 +1474,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--image-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -1217,6 +1483,57 @@ static int usage_exit(const char *message) {
           "[--metallib PATH]\n",
           message);
   return 2;
+}
+
+static int load_image_lane_api(const char *override_path, const char *argv0,
+                               qi_lane_api *api, char *error, size_t err_size) {
+  memset(api, 0, sizeof *api);
+  char candidate[PATH_MAX];
+  const char *paths[3] = {NULL, NULL, NULL};
+  int n = 0;
+  if (override_path && *override_path) {
+    paths[n++] = override_path;
+  } else {
+    snprintf(candidate, sizeof candidate, "%s", argv0);
+    char *slash = strrchr(candidate, '/');
+    snprintf(slash ? slash + 1 : candidate,
+             sizeof candidate - (size_t)(slash ? slash + 1 - candidate : 0),
+             "quench_image_lane.dylib");
+    paths[n++] = candidate;
+    paths[n++] = "build/quench_image_lane.dylib";
+  }
+  void *h = NULL;
+  const char *last_err = "dlopen failed";
+  for (int i = 0; i < n && !h; ++i) {
+    h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+      const char *e = dlerror();
+      if (e)
+        last_err = e;
+    }
+  }
+  if (!h) {
+    snprintf(error, err_size,
+             "cannot load quench_image_lane.dylib (%s); build it with `make build/quench_image_lane.dylib`",
+             last_err);
+    return -1;
+  }
+  api->dl_handle = h;
+  *(void **)&api->open = dlsym(h, "qi_open");
+  *(void **)&api->unload = dlsym(h, "qi_unload");
+  *(void **)&api->close = dlsym(h, "qi_close");
+  *(void **)&api->is_loaded = dlsym(h, "qi_is_loaded");
+  *(void **)&api->estimated_bytes = dlsym(h, "qi_estimated_bytes");
+  *(void **)&api->generate_png = dlsym(h, "qi_generate_png");
+  *(void **)&api->result_free = dlsym(h, "qi_result_free");
+  if (!api->open || !api->unload || !api->close || !api->is_loaded ||
+      !api->estimated_bytes || !api->generate_png || !api->result_free) {
+    dlclose(h);
+    memset(api, 0, sizeof *api);
+    snprintf(error, err_size, "quench_image_lane.dylib missing qi_* symbols");
+    return -1;
+  }
+  return 0;
 }
 
 static int parse_real(const char *s, double min, double max, double *result) {
@@ -1296,6 +1613,7 @@ int main(int argc, char **argv) {
   const char *row_limits[MAX_MODELS];
   uint32_t draft_count = 0, limit_count = 0;
   config cfg = {.model_count = 1,
+                .image_resident = 1, .gpu_budget_gib = 32.0,
                 .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = NAN, .top_k = -1};
   cfg.tune.server = 1;
@@ -1366,6 +1684,10 @@ int main(int argc, char **argv) {
       cfg.reuse = 0;
       continue;
     }
+    if (!strcmp(a, "--image-staged")) {
+      cfg.image_resident = 0;
+      continue;
+    }
     if (!value)
       return usage_exit("missing value");
     ++i;
@@ -1406,6 +1728,28 @@ int main(int argc, char **argv) {
         qd_model_dir(value, slot->dir, sizeof slot->dir);
         default_model_name(slot->dir, slot->name, sizeof slot->name);
       }
+    } else if (!strcmp(a, "--image-model")) {
+      if (cfg.image_model_count >= MAX_IMAGE_MODELS)
+        return usage_exit("too many --image-model entries");
+      image_slot *slot = &cfg.image_models[cfg.image_model_count++];
+      const char *eq = strchr(value, '=');
+      if (eq && eq > value) {
+        size_t nlen = (size_t)(eq - value);
+        if (nlen >= sizeof slot->name)
+          nlen = sizeof slot->name - 1;
+        memcpy(slot->name, value, nlen);
+        slot->name[nlen] = 0;
+        qd_model_dir(eq + 1, slot->dir, sizeof slot->dir);
+      } else {
+        qd_model_dir(value, slot->dir, sizeof slot->dir);
+        default_model_name(slot->dir, slot->name, sizeof slot->name);
+      }
+    } else if (!strcmp(a, "--gpu-budget-gib")) {
+      if (parse_real(value, 0, 1024, &cfg.gpu_budget_gib))
+        return usage_exit("invalid --gpu-budget-gib");
+      cfg.gpu_budget_set = 1;
+    } else if (!strcmp(a, "--image-lane-lib")) {
+      cfg.image_lane_lib = value;
     } else if (!strcmp(a, "--api-key"))
       cfg.key = value;
     else if (!strcmp(a, "--api-key-file")) {
@@ -1516,12 +1860,49 @@ int main(int argc, char **argv) {
     slot->vision = qv_probe(slot->arch, slot->dir);
     const char *backend = getenv("QUENCH_VISION_BACKEND");
     slot->vision.metal = !backend || strcmp(backend, "cpu");
+    uint64_t wbytes = ql_estimate_safetensors_bytes(slot->dir);
+    slot->est_bytes = wbytes + wbytes / 4 + (512ull << 20);
     for (uint32_t j = 0; j < i; ++j)
       if (!strcmp(slot->name, cfg.models[j].name))
         return usage_exit("duplicate model name");
   }
+  for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
+    for (uint32_t j = 0; j < cfg.model_count; ++j)
+      if (!strcmp(cfg.image_models[i].name, cfg.models[j].name))
+        return usage_exit("image model name collides with chat model name");
+    for (uint32_t j = 0; j < i; ++j)
+      if (!strcmp(cfg.image_models[i].name, cfg.image_models[j].name))
+        return usage_exit("duplicate image model name");
+  }
+  if (cfg.image_model_count && !cfg.parallel)
+    cfg.parallel = 4;
   server s = {.cfg = &cfg, .active = 0};
+  pthread_mutex_init(&s.meta_lock, NULL);
+  uint64_t budget_bytes =
+      cfg.gpu_budget_gib > 0 ? (uint64_t)(cfg.gpu_budget_gib * (double)(1ull << 30)) : 0;
+  if (ql_init(&s.lanes, budget_bytes)) {
+    fprintf(stderr, "cannot initialize lane coordinator\n");
+    return 1;
+  }
+  ql_set_evict(&s.lanes, QL_LANE_LLM, evict_llm_lane, &s);
+  ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
   double t0 = now();
+  if (cfg.image_model_count) {
+    if (load_image_lane_api(cfg.image_lane_lib, argv[0], &s.image_api, error,
+                            sizeof error)) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
+      s.image_engines[i] =
+          s.image_api.open(cfg.image_models[i].dir, cfg.image_resident, error,
+                           sizeof error);
+      if (!s.image_engines[i]) {
+        fprintf(stderr, "image model %s: %s\n", cfg.image_models[i].name, error);
+        return 1;
+      }
+    }
+  }
   if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error))) {
     fprintf(stderr, "%s\n", error);
     return 1;
@@ -1530,6 +1911,7 @@ int main(int argc, char **argv) {
     s.cached[0] = s.tokenizer;
   if (reopen(&s))
     return 1;
+  ql_mark_loaded(&s.lanes, QL_LANE_LLM, cfg.models[0].est_bytes);
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   int one = 1;
   setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -1542,13 +1924,21 @@ int main(int argc, char **argv) {
   }
   const qd_provider_policy *primary_pol =
       qd_provider_policy_for_arch(cfg.models[0].arch);
-  say("serving %s (%s) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u model%s) after %.1f s",
-      cfg.models[0].name, qd_engine_arch(s.engine), host, port, cfg.models[0].cache.capacity,
-      cfg.reuse && primary_pol->supports_reuse ? "on" : "off", cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
-      qd_engine_draft_mode(s.engine), cfg.model_count,
-      cfg.model_count == 1 ? "" : "s", now() - t0);
+  say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image model%s, gpu budget %.1f GiB) after %.1f s",
+      cfg.models[0].name, qd_engine_arch(s.engine),
+      (double)cfg.models[0].est_bytes / (double)(1ull << 30), host, port,
+      cfg.models[0].cache.capacity,
+      cfg.reuse && primary_pol->supports_reuse ? "on" : "off",
+      cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+      qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
+      cfg.image_model_count == 1 ? "" : "s", cfg.gpu_budget_gib, now() - t0);
+  for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
+    say("image lane ready: %s (%s, est %.1f GiB)", cfg.image_models[i].name,
+        cfg.image_resident ? "resident" : "staged",
+        (double)s.image_api.estimated_bytes(s.image_engines[i]) /
+            (double)(1ull << 30));
+  }
   worker_args work = {&s, listener};
-  last_request = now();
   pthread_t timer;
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
     say("cannot start keep-warm timer");
@@ -1564,14 +1954,19 @@ int main(int argc, char **argv) {
   serve_worker(&work);
   if (cfg.parallel > 1) exit(1);
   if (cfg.warm > 0) {
-    pthread_mutex_lock(&queue_lock);
     timer_stop = 1;
-    pthread_cond_broadcast(&turn);
-    pthread_mutex_unlock(&queue_lock);
+    ql_wake_all(&s.lanes);
     pthread_join(timer, NULL);
   }
+  for (uint32_t i = 0; i < cfg.image_model_count; ++i)
+    if (s.image_engines[i])
+      s.image_api.close(s.image_engines[i]);
+  if (s.image_api.dl_handle)
+    dlclose(s.image_api.dl_handle);
   qv_cache_close(s.images);
   qd_engine_close(s.engine);
+  ql_destroy(&s.lanes);
+  pthread_mutex_destroy(&s.meta_lock);
   if (cfg.cache_tokenizers) {
     for (uint32_t i = 0; i < cfg.model_count; ++i)
       if (s.cached[i])
