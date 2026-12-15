@@ -9,6 +9,7 @@
 // Forward equations follow mlx_lm/models/nemotron_h.py: every block is
 // x + mixer(rmsnorm(x)), and attention has no RoPE.
 #include "nemotron_h.h"
+#include "nemotron_h_park.h"
 
 #include "adapter.h"
 #include "logit_sampler.h"
@@ -77,20 +78,9 @@ typedef struct {
   uint8_t *plan;
 } nh_variant;
 
-// Snapshot state is position-independent in size. K/V stays on the device
-// for a resident conversation. Parking packs just the occupied rows per head.
-enum { NH_PARK_MAX = 16 };
-typedef struct {
-  uint32_t *ids, length, prompt;
-  unsigned char *mark, *packed;
-  size_t bytes;
-} nh_history;
-
 typedef struct {
   qd_engine_options options;
-  nh_history live, parked[NH_PARK_MAX];
-  size_t rolling_bytes, kv_bytes_per_row, parked_bytes;
-  uint32_t parked_count;
+  nh_park_store park;
   qs_sampler *sampler;
   nh_config c;
   qd_weights *weights;
@@ -251,20 +241,22 @@ static int alloc_state(nh_engine *e) {
   e->conv_bytes = (uint64_t)(c->conv_kernel - 1) * nh_conv_dim(c) * 2u;
   e->ssm_bytes = (uint64_t)c->m_heads * c->m_head_dim * c->m_state * 4u;
   size_t kv = (size_t)c->n_kv * e->options.capacity * kv_row_bytes(e);
+  nh_park_handles ph = {0};
   for (uint32_t l = 0; l < c->layers; ++l) {
     nh_layer *L = &e->layer[l];
     if (c->kind[l] == 'M') {
-      e->rolling_bytes += e->conv_bytes + e->ssm_bytes;
       if (!(L->conv_state = zero_buf(e, e->conv_bytes)) ||
           !(L->ssm_state = zero_buf(e, e->ssm_bytes)))
         return -1;
+      ph.layers[l].conv_state = L->conv_state;
+      ph.layers[l].ssm_state = L->ssm_state;
     } else if (c->kind[l] == '*') {
-      e->kv_bytes_per_row += 2ull * c->n_kv * kv_row_bytes(e);
       if (!(L->k_cache = zero_buf(e, kv)) || !(L->v_cache = zero_buf(e, kv)))
         return -1;
+      ph.layers[l].k_cache = L->k_cache;
+      ph.layers[l].v_cache = L->v_cache;
     }
   }
-  e->rolling_bytes += (size_t)c->vocab * 2 + sizeof(uint32_t);
   uint32_t blocks = (c->vocab + 255u) / 256u;
   if (!(e->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
       !(e->dummy = zero_buf(e, 256)) ||
@@ -272,6 +264,10 @@ static int alloc_state(nh_engine *e) {
       !(e->winners = zero_buf(e, (size_t)blocks * 4u)) ||
       !(e->token = zero_buf(e, 64)))
     return -1;
+  ph.logits = e->logits;
+  ph.token = e->token;
+  nh_park_init(&e->park, c, &ph, e->options.capacity, kv_row_bytes(e),
+               e->options.park_count, e->options.park_bytes);
   e->ops = calloc(NH_MAX_OPS, sizeof *e->ops);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunk_s)
@@ -279,137 +275,9 @@ static int alloc_state(nh_engine *e) {
   return 0;
 }
 
-// Zero the rolling Mamba state; the attention caches are written before they
-// are read, so they need no reset.
 static void reset_state(nh_engine *e) {
-  for (uint32_t l = 0; l < e->c.layers; ++l)
-    if (e->c.kind[l] == 'M') {
-      memset(stage_data(e->layer[l].conv_state), 0, e->conv_bytes);
-      memset(stage_data(e->layer[l].ssm_state), 0, e->ssm_bytes);
-    }
+  nh_park_reset_state(&e->park, stage_data);
   e->pos = 0;
-}
-
-// All transfers run after stage_run_mask has completed. Preserve logits
-// and the greedy ID so exact retries can use a different sampler or seed.
-static unsigned char *transfer(unsigned char *p, void *buf, size_t n, int restore) {
-  if (restore)
-    memcpy(buf, p, n);
-  else
-    memcpy(p, buf, n);
-  return p + n;
-}
-
-static void transfer_state(nh_engine *e, unsigned char *p, uint32_t rows, int restore) {
-  p = transfer(p, stage_data(e->logits), (size_t)e->c.vocab * 2, restore);
-  p = transfer(p, stage_data(e->token), sizeof(uint32_t), restore);
-  for (uint32_t l = 0; l < e->c.layers; ++l) {
-    nh_layer *a = &e->layer[l];
-    if (e->c.kind[l] == 'M') {
-      p = transfer(p, stage_data(a->conv_state), e->conv_bytes, restore);
-      p = transfer(p, stage_data(a->ssm_state), e->ssm_bytes, restore);
-    } else if (rows && e->c.kind[l] == '*') {
-      size_t stride = kv_row_bytes(e);
-      for (uint32_t h = 0; h < e->c.n_kv; ++h) {
-        size_t offset = h * stride * e->options.capacity;
-        p = transfer(p, (unsigned char *)stage_data(a->k_cache) + offset, rows * stride, restore);
-        p = transfer(p, (unsigned char *)stage_data(a->v_cache) + offset, rows * stride, restore);
-      }
-    }
-  }
-}
-
-static void discard(nh_history *h) {
-  free(h->packed);
-  free(h->mark);
-  free(h->ids);
-  *h = (nh_history){0};
-}
-
-static nh_history take_parked(nh_engine *e, uint32_t i) {
-  nh_history h = e->parked[i];
-  e->parked_bytes -= h.bytes;
-  --e->parked_count;
-  memmove(&e->parked[i], &e->parked[i + 1], (e->parked_count - i) * sizeof h);
-  e->parked[e->parked_count] = (nh_history){0};
-  return h;
-}
-
-static void park_live(nh_engine *e) {
-  nh_history *h = &e->live;
-  size_t packed = e->rolling_bytes + e->kv_bytes_per_row * h->length;
-  size_t bytes = packed + e->rolling_bytes + e->options.capacity * sizeof(uint32_t);
-  if (!h->length || !e->options.park_count || bytes > e->options.park_bytes) {
-    h->length = h->prompt = 0;
-    return;
-  }
-  while (e->parked_count >= NH_PARK_MAX || e->parked_count >= e->options.park_count ||
-         e->parked_bytes > e->options.park_bytes - bytes) {
-    nh_history old = take_parked(e, 0);
-    discard(&old);
-  }
-  h->packed = malloc(packed);
-  if (!h->packed) {
-    h->length = h->prompt = 0; // optional cache, recompute on the next miss
-    return;
-  }
-  transfer_state(e, h->packed, h->length, 0);
-  h->bytes = bytes;
-  e->parked_bytes += bytes;
-  e->parked[e->parked_count++] = *h;
-  *h = (nh_history){0};
-}
-
-static uint32_t matched(const nh_history *h, const qd_engine_request *q,
-                        qd_engine_result *r) {
-  uint32_t i = 0;
-  while (i < h->length && i < q->count && h->ids[i] == q->ids[i])
-    ++i;
-  if (i > r->shared)
-    r->shared = i;
-  return i == h->length ? i : i >= h->prompt ? h->prompt : 0;
-}
-
-static int resume(nh_engine *e, const qd_engine_request *q, qd_engine_result *r) {
-  nh_history *h = &e->live;
-  uint32_t best = matched(h, q, r), pick = NH_PARK_MAX;
-  for (uint32_t i = 0; i < e->parked_count; ++i) {
-    uint32_t n = matched(&e->parked[i], q, r);
-    if (n > best)
-      best = n, pick = i;
-  }
-  if (pick < NH_PARK_MAX || !best) {
-    double t = now();
-    // Remove the selected entry before eviction, even with a one-slot budget.
-    nh_history saved = {0};
-    if (pick < NH_PARK_MAX)
-      saved = take_parked(e, pick);
-    park_live(e);
-    if (saved.length) {
-      discard(h);
-      *h = saved;
-      transfer_state(e, h->packed, h->length, 1);
-      free(h->packed);
-      h->packed = NULL;
-      r->reuse_source = QD_REUSE_PARKED;
-    }
-    r->park_s = now() - t;
-  } else {
-    r->reuse_source = best == q->count ? QD_REUSE_EXACT :
-                      best == h->length ? QD_REUSE_LIVE : QD_REUSE_SNAPSHOT;
-  }
-  if (best && best < h->length)
-    transfer_state(e, h->mark, 0, 1);
-  if (!h->ids)
-    h->ids = malloc(e->options.capacity * sizeof(uint32_t));
-  if (!h->mark)
-    h->mark = malloc(e->rolling_bytes);
-  if (!h->ids || !h->mark)
-    return fail(e->error, sizeof e->error, "cannot allocate Nemotron prompt snapshot");
-  r->reused = e->pos = best;
-  r->parked = e->parked_count;
-  r->parked_bytes = e->parked_bytes;
-  return 0;
 }
 
 // ---- Scratch pool (same scheme as the Inkling2 adapter) ---------------------
@@ -877,10 +745,13 @@ static int check_request(nh_engine *e, const uint32_t *ids, uint32_t count,
 static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
                    const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
   int reuse = q && q->reuse;
-  if (reuse && resume(e, q, r))
-    return -1;
-  if (!reuse)
-    e->live.prompt = e->live.length = 0;
+  if (reuse) {
+    if (nh_park_resume(&e->park, stage_data, q->ids, q->count, r))
+      return fail(e->error, sizeof e->error, "cannot allocate Nemotron prompt snapshot");
+    e->pos = r->reused;
+  } else {
+    nh_park_clear_live(&e->park);
+  }
   if (!r->reused) {
     double t = now();
     reset_state(e);
@@ -901,12 +772,8 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
     e->chunk_s[r->chunks++] = now() - tc;
   }
   r->chunk_seconds = e->chunk_s;
-  if (reuse) {
-    memcpy(e->live.ids, ids, count * sizeof *ids);
-    if (e->live.prompt != count || r->reused != count)
-      transfer_state(e, e->live.mark, 0, 0);
-    e->live.prompt = e->live.length = count;
-  }
+  if (reuse)
+    nh_park_save_prompt(&e->park, stage_data, ids, count, r->reused);
   return 0;
 }
 
@@ -994,7 +861,7 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
     if (sample)
       qs_record(e->sampler, id);
     if (q->reuse)
-      e->live.ids[e->live.length++] = id;
+      nh_park_push_live(&e->park, id);
     if (run_rows(e, &id, 1, 1, &id))
       return -1;
   }
@@ -1024,9 +891,7 @@ static void nh_close(qd_adapter *a) {
   if (!e)
     return;
   qs_close(e->sampler);
-  discard(&e->live);
-  for (uint32_t i = 0; i < e->parked_count; ++i)
-    discard(&e->parked[i]);
+  nh_park_free(&e->park);
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();

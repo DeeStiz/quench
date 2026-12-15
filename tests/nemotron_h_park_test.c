@@ -1,0 +1,90 @@
+// Pure-CPU unit tests for src/nemotron_h_park.c (snapshots + bounded parking).
+#include "../src/nemotron_h_park.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *g_bufs[64];
+static void *mock_data(unsigned idx) { return g_bufs[idx]; }
+
+int main(void) {
+  // Tiny 2-layer synthetic layout: layer 0 Mamba ('M'), layer 1 Attention ('*').
+  nh_config cfg = {
+      .layers = 2, .vocab = 16, .n_kv = 2, .head_dim = 4,
+      .conv_kernel = 4, .m_heads = 2, .m_head_dim = 4, .m_state = 2, .m_groups = 1,
+      .kind = {'M', '*'},
+  };
+  uint32_t cap = 16, rb = 8;
+  size_t conv_sz = (size_t)(cfg.conv_kernel - 1) * nh_conv_dim(&cfg) * 2u;
+  size_t ssm_sz = (size_t)cfg.m_heads * cfg.m_head_dim * cfg.m_state * 4u;
+  size_t kv_sz = (size_t)cfg.n_kv * cap * rb;
+
+  nh_park_handles ph = {0};
+  unsigned id = 1;
+  ph.logits = id; g_bufs[id++] = calloc(1, (size_t)cfg.vocab * 2u);
+  ph.token = id; g_bufs[id++] = calloc(1, 64);
+  ph.layers[0].conv_state = id; g_bufs[id++] = calloc(1, conv_sz);
+  ph.layers[0].ssm_state = id; g_bufs[id++] = calloc(1, ssm_sz);
+  ph.layers[1].k_cache = id; g_bufs[id++] = calloc(1, kv_sz);
+  ph.layers[1].v_cache = id; g_bufs[id++] = calloc(1, kv_sz);
+
+  nh_park_store st;
+  // 1-slot park budget to test atomic swap!
+  nh_park_init(&st, &cfg, &ph, cap, rb, 1, 1ull << 20);
+
+  uint32_t a1[4] = {1, 2, 3, 4};
+  qd_engine_result r = {0};
+  assert(nh_park_resume(&st, mock_data, a1, 4, &r) == 0);
+  assert(r.reused == 0);
+  memset(g_bufs[ph.layers[0].conv_state], 0x11, conv_sz);
+  memset(g_bufs[ph.layers[0].ssm_state], 0x12, ssm_sz);
+  memset(g_bufs[ph.layers[1].k_cache], 0x13, kv_sz);
+  *(uint32_t *)g_bufs[ph.token] = 5;
+  nh_park_save_prompt(&st, mock_data, a1, 4, 0);
+  nh_park_push_live(&st, 5);
+  // Modify rolling state to simulate decode step after prompt.
+  memset(g_bufs[ph.layers[0].conv_state], 0x21, conv_sz);
+
+  // Exact replay of prompt a1 rolls back to prompt snapshot (0x11).
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, a1, 4, &r) == 0);
+  assert(r.reuse_source == QD_REUSE_EXACT && r.reused == 4);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x11);
+  // Restore live decode state before switching to B.
+  memset(g_bufs[ph.layers[0].conv_state], 0x21, conv_sz);
+
+  // Switch to Conv B [7, 8, 9, 10] -> parks Conv A!
+  uint32_t b1[4] = {7, 8, 9, 10};
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, b1, 4, &r) == 0);
+  assert(r.reused == 0 && r.parked == 1);
+  nh_park_reset_state(&st, mock_data);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0);
+  memset(g_bufs[ph.layers[0].conv_state], 0x31, conv_sz);
+  memset(g_bufs[ph.layers[1].k_cache], 0x33, kv_sz);
+  nh_park_save_prompt(&st, mock_data, b1, 4, 0);
+  nh_park_push_live(&st, 11);
+
+  // Return to Conv A extension [1, 2, 3, 4, 5, 6] -> swaps B into park and restores A!
+  uint32_t a2[6] = {1, 2, 3, 4, 5, 6};
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, a2, 6, &r) == 0);
+  assert(r.reuse_source == QD_REUSE_PARKED && r.reused == 5 && r.parked == 1);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x21);
+  assert(((uint8_t *)g_bufs[ph.layers[1].k_cache])[0] == 0x13);
+
+  // Return to Conv B extension [7, 8, 9, 10, 11, 12] -> restores B from single slot!
+  uint32_t b2[6] = {7, 8, 9, 10, 11, 12};
+  memset(&r, 0, sizeof r);
+  assert(nh_park_resume(&st, mock_data, b2, 6, &r) == 0);
+  assert(r.reuse_source == QD_REUSE_PARKED && r.reused == 5 && r.parked == 1);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x31);
+  assert(((uint8_t *)g_bufs[ph.layers[1].k_cache])[0] == 0x33);
+
+  nh_park_free(&st);
+  for (unsigned i = 1; i < id; ++i) free(g_bufs[i]);
+  puts("nemotron_h_park_test: all checks passed");
+  return 0;
+}
