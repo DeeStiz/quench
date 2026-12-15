@@ -7,7 +7,7 @@
 #include <string.h>
 
 struct sd_dgl_ctx_t {
-  bool sampling;
+  bool sampling, live;
 };
 struct sd_dgl_result_t {
   sd_tensor_t *data;
@@ -16,53 +16,68 @@ struct sd_dgl_value_t {
   int64_t rate;
 };
 
-static struct sd_dgl_ctx_t slot;
-static struct sd_dgl_result_t result;
+static struct sd_dgl_ctx_t slots[2];
+static struct sd_dgl_result_t result, wave;
 static const ltx_job jobs[] = {
     {"A", "one.mp4", 42}, {"B", "two.mp4", 43}, {"A", "three.mp4", 42}};
 static int opened, encoded, sampled, written, total, fail_at;
-static bool live;
+static int images, audio;
+static bool with_image, fail_audio;
 
 sd_dgl_ctx_t *sd_dgl_ctx_create(void) {
   opened++;
-  assert(!live && opened <= 2);
-  live = true;
-  slot.sampling = false;
-  return &slot;
+  sd_dgl_ctx_t *ctx = slots[0].live ? &slots[1] : &slots[0];
+  assert(!ctx->live);
+  *ctx = (sd_dgl_ctx_t){.live = true};
+  return ctx;
 }
 
 sd_dgl_ctx_t *sd_dgl_ctx_create_once(void) {
-  assert(total == 1);
   return sd_dgl_ctx_create();
 }
 
 bool sd_dgl_ctx_set(sd_dgl_ctx_t *ctx, const char *key, const char *value) {
-  assert(live && ctx == &slot && key && value);
+  assert(ctx->live && key && value);
   return true;
 }
 
 sd_status_t sd_dgl_ctx_set_progress_callback(sd_dgl_ctx_t *ctx,
     sd_generation_progress_cb_t cb, void *user, const sd_progress_options_t *opts) {
-  assert(live && ctx == &slot && cb && !user && !opts);
+  assert(ctx->live && cb && !user && !opts);
   ctx->sampling = true;
   return SD_STATUS_OK;
 }
 
 void sd_dgl_ctx_free(sd_dgl_ctx_t *ctx) {
-  assert(live && ctx == &slot);
-  live = false;
+  assert(ctx->live);
+  ctx->live = false;
 }
 
 sd_status_t sd_dgl_run(sd_dgl_ctx_t *ctx, const char *source,
                        const sd_dgl_input_t *args, size_t n,
                        sd_dgl_result_t **out) {
-  assert(live && !result.data && ctx == &slot);
+  assert(ctx->live);
   assert(sd_dgl_check_inputs(source, args, n) == SD_STATUS_OK);
   uint8_t value;
-  if (ctx->sampling) {
-    assert(opened == 2 && n == 2 && sampled < total);
+  sd_dgl_result_t *r = &result;
+  if (strstr(source, "audio_vae_decode")) {
+    assert(n == 1 && args[0].value.tensor == result.data);
+    r = &wave;
+    value = *(const uint8_t *)sd_tensor_data(result.data);
+    audio++;
+    if (fail_audio && audio == 2)
+      return SD_STATUS_GENERATION_FAILED;
+  } else if (strstr(source, "vae_encode")) {
+    assert(n == 1 && with_image && !images && !sampled);
+    images++;
+    value = 'I';
+  } else if (ctx->sampling) {
+    assert(n == (with_image ? 3 : 2) && sampled < total);
+    if (with_image)
+      assert(*(const uint8_t *)sd_tensor_data(args[2].value.tensor) == 'I');
+    assert(strstr(source, "sound_shape=[16,27,8,1]"));
     value = jobs[sampled].prompt[0];
-    for (size_t i = 0; i < n; i++)
+    for (size_t i = 0; i < 2; i++)
       assert(*(const uint8_t *)sd_tensor_data(args[i].value.tensor) == value);
     assert(strstr(source, sampled == 1 ? "seed=43\n" : "seed=42\n"));
     sampled++;
@@ -72,24 +87,25 @@ sd_status_t sd_dgl_run(sd_dgl_ctx_t *ctx, const char *source,
     assert(value == jobs[encoded].prompt[0]);
     encoded++;
   }
-  result.data = sd_tensor_create(SD_TENSOR_U8, 0, NULL, &value, 1);
-  assert(result.data);
-  *out = &result;
+  assert(!r->data);
+  r->data = sd_tensor_create(SD_TENSOR_U8, 0, NULL, &value, 1);
+  assert(r->data);
+  *out = r;
   return SD_STATUS_OK;
 }
 
 const sd_tensor_t *sd_dgl_result_tensor(const sd_dgl_result_t *r, const char *name) {
-  assert(r == &result && name);
+  assert((r == &result || r == &wave) && name);
   return r->data;
 }
 void sd_dgl_result_free(sd_dgl_result_t *r) {
-  assert(r == &result && r->data);
+  assert((r == &result || r == &wave) && r->data);
   sd_tensor_free(r->data);
   r->data = NULL;
 }
 const sd_dgl_value_t *sd_dgl_result_root(const sd_dgl_result_t *r) {
   static const sd_dgl_value_t root = {48000};
-  assert(r == &result);
+  assert(r == &wave);
   return &root;
 }
 const sd_dgl_value_t *sd_dgl_value_field(const sd_dgl_value_t *v, const char *name) {
@@ -102,31 +118,44 @@ sd_status_t sd_dgl_value_get_int(const sd_dgl_value_t *v, int64_t *out) {
 }
 
 sd_tensor_t *ltx_decode(const char *dir, const sd_tensor_t *z, int w, int h, int frames) {
-  assert(live == (sampled < total));
+  assert(slots[0].live == (sampled < total));
   assert(dir && w == 384 && h == 256 && frames == 25);
   return sd_tensor_retain(z);
 }
 int media_mp4(const char *out, int w, int h, int frames, const sd_video_t *clip) {
   assert(w == 384 && h == 256 && frames == 25 && clip->audio.sample_rate == 48000);
+  assert(*(const uint8_t *)sd_tensor_data(clip->audio.data) == jobs[written].prompt[0]);
   assert(!strcmp(out, jobs[written].output));
   written++;
   return written == fail_at ? -1 : 0;
 }
 
-static void exercise(int count, int fail) {
+static void exercise(int count, int fail, bool image) {
   const char *paths[] = {"model", "text", "video", "audio", "connectors"};
-  opened = encoded = sampled = written = 0;
+  with_image = image;
+  opened = encoded = sampled = written = images = audio = 0;
   total = count;
   fail_at = fail;
-  int rc = ltx_generate(".", paths, jobs, count, 384, 256, 25, NULL, false, true);
-  assert((rc != 0) == (fail != 0));
+  const uint8_t zero = 0;
+  sd_tensor_t *first = sd_tensor_create(SD_TENSOR_U8, 0, NULL, &zero, 1);
+  int rc = ltx_generate(".", paths, jobs, count, 384, 256, 25,
+                        image ? first : NULL, false, true, false);
+  sd_tensor_free(first);
+  assert((rc != 0) == (fail != 0 || fail_audio));
   assert(encoded == (count == 1 ? 1 : 2));
-  assert(sampled == (fail ? fail : count) && written == sampled);
-  assert(opened == 2 && !live && !result.data);
+  if (fail_audio)
+    assert(sampled == 2 && written == 1);
+  else
+    assert(sampled == (fail ? fail : count) && written == sampled);
+  assert(images == image && audio == sampled && opened == 2 + images + audio);
+  assert(!slots[0].live && !slots[1].live && !result.data && !wave.data);
 }
 
 int main(void) {
-  exercise(3, 2);
-  exercise(3, 0);
-  exercise(1, 0);
+  exercise(3, 2, true);
+  exercise(3, 0, true);
+  exercise(3, 0, false);
+  exercise(1, 0, false);
+  fail_audio = true;
+  exercise(3, 0, true);
 }

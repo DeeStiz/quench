@@ -154,7 +154,7 @@ static int usage(void) {
   fprintf(stderr,
           "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
           "  [--weights DIR] [--image FILE] [--width W --height H] [--seed N]\n"
-          "  [--seconds 1..4] [--buffered-weights] [--no-prompt-cache] "
+          "  [--seconds 1..4] [--cache-image] [--buffered-weights] [--no-prompt-cache] "
           "[--encoder bf16|packed|q8] "
           "[--reference-decoder] (--output NEW.png|NEW.mp4 "
           "| --dry-run)\n"
@@ -175,10 +175,15 @@ int main(int argc, char **argv) {
   int64_t seed = 42, seconds = 0;
   const char *encoder = NULL, *batch = NULL;
   bool buffered = false, cache = true, dry = false, reference_path = false;
+  bool cache_image = false;
   for (int i = 1; i < argc; i++) {
     const char *key = argv[i];
     if (!strcmp(key, "--buffered-weights")) {
       buffered = true;
+      continue;
+    }
+    if (!strcmp(key, "--cache-image")) {
+      cache_image = true;
       continue;
     }
     if (!strcmp(key, "--no-prompt-cache")) {
@@ -234,6 +239,8 @@ int main(int argc, char **argv) {
       (!batch && (!prompt || dry == (out != NULL))))
     return usage();
   bool video = !strcmp(model, "ltx-2.5");
+  if (cache_image && (!video || reference_path || !count))
+    return usage();
   if (batch && (!video || out || reference_path))
     return usage();
   if (reference_path && (encoder || buffered || !cache))
@@ -308,7 +315,7 @@ int main(int argc, char **argv) {
     sd_opt_free(req);
     sd_opt_free(opts);
     int rc = ltx_generate(dir, files, jobs, njobs, w, h, frames, first, cache,
-                          buffered);
+                          buffered, cache_image);
     json_decref(list);
     if (first)
       sd_tensor_free(first);

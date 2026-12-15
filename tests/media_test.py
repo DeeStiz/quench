@@ -148,6 +148,8 @@ class MediaTests(unittest.TestCase):
         for model, args in (("other", []), ("flux3-klein", ["--seconds", "2"]),
                             ("flux3-klein", ["--seed", "-1"]),
                             ("ltx-2.5", ["--height", "272"]),
+                            ("ltx-2.5", ["--cache-image"]),
+                            ("flux3-klein", ["--cache-image"]),
                             ("ltx-2.5", ["--width", "1024"]),
                             ("ltx-2.5", ["--seconds", "5"]),
                             ("ltx-2.5", ["--image", "x", "--image", "y"]),
@@ -189,7 +191,9 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(set(Path(temp).iterdir()), {video, png})
             self.assertTrue(png.read_bytes().startswith(b"\x89PNG"))
             self.assertGreater(verify(video, 1), -32)
-            for flags in DECODER_FLAGS:
+            self.assertGreater(run("ltx-2.5", "--dry-run", "--width", "256", "--image", png,
+                                   "--reference-decoder", "--cache-image").returncode, 0)
+            for flags in (*DECODER_FLAGS, ["--cache-image"]):
                 result = run("ltx-2.5", *flags, "--dry-run", "--width", "256", "--image", png)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("inputs 1", result.stdout)

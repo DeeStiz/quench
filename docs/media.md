@@ -55,6 +55,49 @@ quench-build gpu --consumers-paused -- build/quench-media --model ltx-2.5 \
 
 Use `python3.15 tests/media_verify.py steam.mp4 1` to decode both tracks and check timing against the requested second count, frame variation and nonzero finite audio. Inspect motion and sound separately for prompt adherence.
 
+## Initial images and audio
+
+With the default decoder, both media executables encode the starting image at most once per invocation, including [batches](#resident-ltx-batches). The [pinned LTX encoder](https://github.com/leejet/stable-diffusion.cpp/blob/bb5af6a8ae0eb55b76586a1b0874e11dfdd701b3/src/model/vae/ltx_vae.hpp) extracts means and ignores the RNG. Each clip still gets its own diffusion noise. Recheck this assumption before changing the model or provider.
+
+To reuse the same image in later invocations, pass `--cache-image` on the first and subsequent runs. For example, after pausing clients and draining the service, run
+
+```sh
+quench-build gpu --consumers-paused -- build/quench-media-m5 --model ltx-2.5 \
+  --image teapot.png --width 512 --height 512 --cache-image \
+  --prompt 'Steam curls above the spout. We hear a gentle hiss.' \
+  --seed 43 --output steam-43.mp4
+```
+
+**Privacy.** The optional [image cache](../src/ltx_cache.c) holds one normalized FP32 latent in `~/Library/Caches/com.deestiz.quench.ltx/image.bin`. It is private to the account (0600), unencrypted and can reveal the image. Delete the file to clear it. Omitting the flag leaves it untouched. The key includes decoded RGB bytes, dimensions, VAE file identity, graph and provider version. A miss or failed checksum triggers encoding. The prompt cache is independent. Dry runs bypass both caches.
+
+**Timing.** With mapped weights on a Mac with at least 48 GiB, the [runner](../src/ltx_generate.c) overlaps transformer loading with image encoding. It retries normal loading if preloading fails. After eight sampling steps, the audio VAE reconstructs stereo samples while MLX decodes video. Both must finish successfully before publication. Smaller Macs and `--buffered-weights` use sequential stages.
+
+- `LTX image preparation` includes the wait for both the normalized frame and any concurrent preload. On a cache hit the transformer loads during sampling.
+- `LTX sampling` ends when the video and audio latents are ready. Audio and video timings may overlap. Use `decode wall` for the elapsed time of the pair.
+- Compare complete process times to include prompt work, frame preparation and MP4 writing. Overlap can increase peak memory.
+
+### Image and audio measurements on December 15, 2026
+
+The [M5 build](#m5-sampler) on a 48 GiB M5 Max ran the [two fixtures](#decoder-checks-on-december-14-2026) with mapped packed BF16, eight steps and 24 fps. We compared the installed binary from `8bbe76da` against the updated runner. All timed exports used prompt hits and seed 42 unless noted. Each process ran from launch through MP4 publication, excluding Quench isolation and restoration. Peak RSS and physical footprint are the highest readings per row from macOS `time -l`. Both can miss mapped Metal allocations.
+
+| Input | Previous | Updated | Peak RSS, GiB | Peak footprint, GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Text 384 × 256, 1 s | 11.29, 8.07 s | 9.31, 7.72 s | 1.59 → 2.32 | 2.37 → 4.25 |
+| Text 384 × 256, 2 s, seed 43 | 11.70 s | 10.89 s | 1.62 → 2.30 | 3.04 → 4.50 |
+| Image 512 × 512, 1 s, disk reuse off | 25.44, 27.77 s | 23.52, 24.75 s | 3.81 → 3.81 | 3.40 → 4.38 |
+| Same image, disk hits | Same baseline | 20.77, 20.10 s | 3.81 → 2.28 | 3.40 → 4.76 |
+| Same image, three-clip batch, disk reuse off | [76.42 s earlier](#resident-ltx-batches) | 61.94 s | 4.36 → 3.58 | 4.07 → 4.60 |
+
+**Text.** The one-second runs used previous, updated, updated, previous order. The first pair spent 5.15 and 3.71 s in step 1. In the closer second pair, step 1 took 2.07 s on the previous build and 2.11 s on the update. The export saved 0.35 s overall. Steps 2–8 took 4.41–4.43 s throughout. The two-second pair ran previous first. Combined decode on the new build took 0.95 s for one second and 1.60 s for two.
+
+**Audio.** An instrumented run of the earlier one-second text graph spent 0.65 s decoding audio and 0.69 s decoding video. Splitting the graphs and running them serially took 1.56 s. Overlap reduced that to 0.96 s despite each decoder taking longer individually. Audio weight placement made little difference to elapsed time (0.94–0.95 s). Disk staging had the lowest observed footprint at 2.91 GiB versus 2.93–2.96 GiB with provider defaults and 3.75 GiB with CPU weights. We kept disk staging.
+
+**Image.** After a prompt miss to prime the cache, the order was previous, updated, two disk hits, updated, previous. In two earlier instrumented runs the image encoder alone took 5.20 and 5.11 s. The updated preparation stage took 6.11 and 6.40 s including concurrent transformer loads of 2.06 and 2.46 s. Step 1 fell from 3.31–4.54 s to 1.86–1.90 s. The two disk hits needed 0.001 s each for preparation, then 5.01 and 3.51 s for step 1. Total time averaged 26.61 s previously, 24.14 s with overlap and 20.44 s with disk hits. Filesystem caching was uncontrolled. These short trials measure the combined changes.
+
+**Batch.** Seeds 42, 43 and 42 shared one 6.45 s preparation with disk reuse off. The jobs took 18.50, 18.43 and 18.51 s after preparation. Footprint after each was 1383, 1091 and 1371 MiB. Including startup, the mean was 20.65 s per clip. The previous batch row comes from the earlier session below. It was not rerun in this comparison.
+
+**Checks.** All 16 files including the priming run passed [stream checks](../tests/media_verify.py) with 24 distinct frames per second and 48 kHz stereo. Updated outputs matched the previous MP4s byte for byte, including the archived standalone seed 43 image run. [Frame and audio comparisons](../tests/ltx_compare.py) found identical RGB and audio in the single-export pairs. Swap declined from 9246 to 9222 MiB during the text series and from 9030 to 8717 MiB during the image series. Neither recorded thermal or performance warnings. Larger dimensions, longer clips and buffered performance remain unmeasured here.
+
 ## Resident LTX batches
 
 Use `--batch` to render several clips in one exclusive GPU window. Both `quench-media` and `quench-media-m5` support it. Save this example as `clips.json` and use fresh output names on each run.
@@ -79,10 +122,12 @@ quench-build gpu --consumers-paused -- build/quench-media-m5 \
 - Supply 1–16 objects in order. Each requires a new `.mp4` path. Paths are relative to the working directory and their parent directories must exist. The CLI checks all entries before inference. If a later render fails, the process stops and leaves completed files in place.
 - Each job may override the command's prompt and seed. Every job needs a prompt from one of those sources. Seed defaults to 42. The dimensions, duration, optional initial image, weights, encoder and loading mode are shared. Omit `--output` and `--reference-decoder`. A dry run validates the manifest and graph inputs without loading weights.
 - The [batch runner](../src/ltx_generate.c) encodes each distinct prompt once, closes the text context, then runs a fresh sampling graph and random sequence per clip. Duplicate prompts share immutable embeddings. With the current model each distinct pair costs 24 MiB, up to 384 MiB per batch. `--no-prompt-cache` disables disk reads and writes for embeddings. In-memory reuse still applies.
-- With two or more jobs the provider can reuse the diffusion model, audio VAE and optional image encoder across graphs. The sampler stays open during intermediate MLX video decodes. It closes before the final decode. Each MP4 is published independently. Separate invocations start fresh. Use single exports when memory is tight.
-- `LTX job` measures each job from graph construction through MP4 publication, excluding the up-front prompt phase. It reports process footprint at that point, which undercounts mapped weights. Use `/usr/bin/time -l` around the executable inside the wrapper for the entire batch.
+- With two or more jobs the provider reuses the diffusion model and the normalized starting frame. Each clip has its own audio decoder. The sampler stays open during intermediate MLX video decodes. It closes before the final decode. Each MP4 is published independently. Separate invocations start fresh. Use single exports when memory is tight.
+- `LTX job` measures each job from graph construction through MP4 publication, excluding the up-front prompt and image preparation phases. It reports process footprint at that point, which undercounts mapped weights. Use `/usr/bin/time -l` around the executable inside the wrapper for the entire batch.
 
 ### Resident batch checks on December 14–15, 2026
+
+These earlier measurements predate the [image and audio changes](#initial-images-and-audio).
 
 On a 48 GiB M5 Max with the [M5 backend](#m5-sampler), mapped packed BF16, eight steps, one second and 24 fps, both [fixtures](#decoder-checks-on-december-14-2026) ran once to prime the prompt cache. Each batch used seeds 42, 43, 42. Separate processes used 43 and 42 with prompt hits. For text the separate runs bracketed the batch. For the initial image both came after the batch. These are short trials with uncontrolled filesystem caches.
 
@@ -91,7 +136,7 @@ On a 48 GiB M5 Max with the [M5 backend](#m5-sampler), mapped packed BF16, eight
 | Text, 384 × 256 | 7.94, 8.24 s | 21.00 s | 8.09 → 7.00 s | 2.38 → 3.54 GiB |
 | Initial image, 512 × 512 | 25.87, 25.27 s | 76.42 s | 25.57 → 25.47 s | 3.41 → 4.07 GiB |
 
-Total times include process start through MP4 publication, excluding service isolation. The three in-process job times were 7.885, 6.458 and 6.618 s for text and 26.822, 26.004 and 23.546 s for the initial image. Step 1 fell from 1.92 to 0.66–0.67 s on text and from 3.23 to 1.80–1.98 s on the image. Other steps varied enough to erase most of the image gain. Prefer batches for text variations. On this initial image, separate processes had a smaller peak footprint at similar speed.
+Total times include process start through MP4 publication, excluding service isolation. The three in-process job times were 7.885, 6.458 and 6.618 s for text and 26.822, 26.004 and 23.546 s for the initial image. Step 1 fell from 1.92 to 0.66–0.67 s on text and from 3.23 to 1.80–1.98 s on the image. Other steps varied enough to erase most of the image gain. On that build, batching helped text variations. For this initial image, separate processes had a smaller peak footprint at similar speed.
 
 With the same prompt, process footprint after jobs one and two was 782 and 724 MiB for text and 771 and 1906 MiB for the image. Peak RSS rose from 1.60 to 1.74 GiB and 3.81 to 4.36 GiB respectively. Separate-process peaks use the larger of the two runs. These macOS counters exclude some mapped Metal weights. System swap declined from 7132 to 6996 MiB with no thermal or performance warnings.
 
@@ -186,11 +231,11 @@ The M5 kernel reduced mean eight-step time by 8.7% on the initial image and 5.2%
 
 ## LTX video decoder
 
-The default LTX path uses [two provider graphs](../src/ltx_generate.c) for text, optional first-frame encoding, eight joint sampling steps and audio. It hands the normalized video latent to [the MLX C decoder](../src/ltx_decode.c). The weights, frame count, step schedule, seed and output size stay the same. Use `--reference-decoder` with LTX to reproduce the previous provider pipeline for comparison.
+The default LTX path uses [separate provider graphs](../src/ltx_generate.c) for text, optional first-frame encoding, eight joint sampling steps and audio. It hands the normalized video latent to [the MLX C decoder](../src/ltx_decode.c). The weights, frame count, step schedule, seed and output size stay the same. Use `--reference-decoder` with LTX to reproduce the previous provider pipeline for comparison.
 
 The new decoder uses the existing BF16 convolutional VAE file. It packs three neighboring frames into channels, rearranges the corresponding 3D filter taps, then runs MLX 2D convolutions. Batches share neighboring frames across their boundaries. Only the ends of the clip repeat an edge frame. Convolution operands are FP16. Residual additions, normalization and pixel conversion use FP32. Expect small rounding differences.
 
-For a single clip the sampling context releases components after their last use and closes before MLX opens the VAE. [Batches](#resident-ltx-batches) retain the sampler between clips. The MLX cache limit is 256 MiB. The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
+For a single clip the sampling context closes before MLX opens the VAE. [Batches](#resident-ltx-batches) retain the sampler between clips. The MLX cache limit is 256 MiB. The provider memory budget controls placement and segmentation. It does not cap total process memory on a unified-memory Mac.
 
 ### Reproduce a comparison
 
