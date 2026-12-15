@@ -1,15 +1,108 @@
 --- a/src/ggml-metal/ggml-metal-impl.h
 +++ b/src/ggml-metal/ggml-metal-impl.h
-@@ -9 +9,2 @@
+@@ -9 +9,5 @@
 -#define N_MM_NK 2
 +// Quench M5. Dequantize 64 lanes per row before each tensor multiply.
 +#define N_MM_NK 4
++#define N_MM_SHORT_M 16
++#define N_MM_SHORT_N 32
++#define N_MM_SHORT_GROUPS 2
+--- a/src/ggml-metal/ggml-metal-device.cpp
++++ b/src/ggml-metal/ggml-metal-device.cpp
+@@ -974,3 +973,0 @@
+-    constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
+-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
+-
+@@ -977,0 +975,6 @@
++    // Audio projections have far fewer columns than the video projections.
++    // Include the selected tile in the pipeline key via the entry point.
++    const bool narrow = has_tensor && op->ne[1] <= 96 && tsrc1 == GGML_TYPE_F32 &&
++                        (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K);
++    const int NRA = narrow ? N_MM_SHORT_M : SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
++    const int NRB = narrow ? N_MM_SHORT_N : SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
+@@ -989 +992 @@
+-    snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
++    snprintf(base, 256, "kernel_mul_mm_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), narrow ? "_short" : "");
+@@ -1013 +1016 @@
+-        const size_t smem_a = NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
++        const size_t smem_a = (size_t) NRA * N_MM_NK_TOTAL * sizeof(ggml_fp16_t);
+@@ -1022 +1025 @@
+-    res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
++    res.nsg = narrow ? N_MM_SHORT_GROUPS : N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
 --- a/src/ggml-metal/kernels/mul_mm.metal
 +++ b/src/ggml-metal/kernels/mul_mm.metal
-@@ -88 +88 @@
+@@ -18 +18 @@
+-    typename T0, typename T0_4x4, typename T1, typename T1_2x4>
++    typename T0, typename T0_4x4, typename T1, typename T1_2x4, bool narrow = false>
+@@ -44,2 +44,2 @@
+-    constexpr int NRB = SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
+-    constexpr int NRA = SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
++    constexpr int NRB = narrow ? N_MM_SHORT_N : SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
++    constexpr int NRA = narrow ? N_MM_SHORT_M : SZ_SIMDGROUP * N_MM_BLOCK_Y * N_MM_SIMD_GROUP_Y;
+@@ -56 +56,2 @@
+-    constexpr int NUM_THREADS = N_SIMDWIDTH * N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
++    constexpr int groups = narrow ? N_MM_SHORT_GROUPS : N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
++    constexpr int NUM_THREADS = N_SIMDWIDTH * groups;
+@@ -66,4 +67,5 @@
+-    // Configure matmul operation
+-    // note: K is dynamic_extent (clamped to the valid range in PHASE 2), since a static
+-    //       N_MM_NK_TOTAL K tile would read src1 out of bounds when K % N_MM_NK_TOTAL != 0
+-    // ref: https://github.com/ggml-org/llama.cpp/pull/27064
++    // The LTX K-quants contain 256 weights per block, so every 64-wide
++    // K tile is complete. Dense and smaller blocks still need the tail.
++    constexpr bool whole = is_same<block_q, block_q4_K>::value ||
++                           is_same<block_q, block_q5_K>::value ||
++                           is_same<block_q, block_q6_K>::value;
+@@ -72 +74 @@
+-            NRB, NRA, static_cast<int>(dynamic_extent), false, true, true,
++            NRB, NRA, whole ? N_MM_NK_TOTAL : static_cast<int>(dynamic_extent), false, true, true,
+@@ -74,3 +76,3 @@
+-        execution_simdgroups<N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y>> mm;
+-
+-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
++        execution_simdgroups<groups>> mm;
++
++    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+@@ -81 +83,34 @@
+-        for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
++        // Each Q5_K byte supplies two weights, 32 lanes apart. Assign
++        // one half-row to each thread and share both bit planes between
++        // the two outputs. The 256-element blocks contain four full tiles.
++        if (!narrow && is_same<block_q, block_q5_K>::value) {
++            static_assert(narrow || (N_MM_NK_TOTAL == 64 && NUM_THREADS == 2 * NRA));
++            const int row = tiitg / 2;
++            const int lane = (tiitg & 1) * 16;
++            threadgroup SA * tile = sa + row * 64 + lane;
++            if (ra + row < M) {
++                device const block_q5_K * x = (device const block_q5_K *)
++                    (srcA + args.nb01 * (ra + row) + offset0) + loop_k / 256;
++                const int group = (loop_k / 64) & 3;
++                const int shift = 2 * group;
++                const uchar2 a = get_scale_min_k4_just2(shift, 0, x->scales);
++                const uchar2 b = get_scale_min_k4_just2(shift, 1, x->scales);
++                const float da = float(x->d) * a.x, ma = float(x->dmin) * a.y;
++                const float db = float(x->d) * b.x, mb = float(x->dmin) * b.y;
++                FOR_UNROLL (int i = 0; i < 16; i += 4) {
++                    const int j = lane + i;
++                    const uchar4 q = *reinterpret_cast<device const packed_uchar4 *>(x->qs + 32 * group + j);
++                    const uchar4 h = uchar4(*reinterpret_cast<device const packed_uchar4 *>(x->qh + j)) >> shift;
++                    const uchar4 lo = (q & 15) | ((h & 1) << 4);
++                    const uchar4 hi = (q >> 4) | ((h & 2) << 3);
++                    *reinterpret_cast<threadgroup vec<SA, 4> *>(tile + i) =
++                        vec<SA, 4>(da * float4(lo) - ma);
++                    *reinterpret_cast<threadgroup vec<SA, 4> *>(tile + 32 + i) =
++                        vec<SA, 4>(db * float4(hi) - mb);
++                }
++            } else {
++                FOR_UNROLL (int i = 0; i < 16; ++i) {
++                    tile[i] = tile[32 + i] = (SA)0;
++                }
++            }
++        } else for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
+@@ -88 +123 @@
 -            if (ra + row < M) {
-+            if (ra + row < M && k_pos < K) {
-@@ -108,3 +108,5 @@
++            if ((whole && !FC_mul_mm_bc_out) || (ra + row < M && k_pos < K)) {
+@@ -108,3 +143,5 @@
 -                    FOR_UNROLL (short i = 0; i < 16; i++) {
 -                        // Zero-pad A for K positions beyond valid range (handles partial K iterations)
 -                        sa[row * N_MM_NK_TOTAL + (k_base + i)] = (k_pos + i < K) ? temp_a[i/4][i%4] : (SA)0;
@@ -18,3 +111,12 @@
 +                    threadgroup SA * tile = sa + row * N_MM_NK_TOTAL + k_base;
 +                    FOR_UNROLL (short i = 0; i < 4; ++i) {
 +                        *reinterpret_cast<threadgroup vec<SA, 4> *>(tile + 4*i) = temp_a[i];
+@@ -126 +163 @@
+-        const int kExt = min(N_MM_NK_TOTAL, K - loop_k);
++        const int kExt = whole ? N_MM_NK_TOTAL : min(N_MM_NK_TOTAL, K - loop_k);
+@@ -913,0 +951,5 @@
++#ifdef GGML_METAL_HAS_TENSOR
++template [[host_name("kernel_mul_mm_q4_K_f32_short")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q4_K,    QK_NL, dequantize_q4_K,    float,  float4x4,  float, float2x4, true>;
++template [[host_name("kernel_mul_mm_q5_K_f32_short")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q5_K,    QK_NL, dequantize_q5_K,    float,  float4x4,  float, float2x4, true>;
++template [[host_name("kernel_mul_mm_q6_K_f32_short")]]    kernel mul_mm_t kernel_mul_mm<half,   half4x4,   simdgroup_half8x8,   half,   half2x4,   simdgroup_half8x8,   block_q6_K,    QK_NL, dequantize_q6_K,    float,  float4x4,  float, float2x4, true>;
++#endif

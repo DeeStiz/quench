@@ -30,3 +30,7 @@ media-test: build/quench-media build/media_output_test build/ltx_cache_test buil
 
 build/quench-ltx-pack: tools/ltx_pack.c src/ltx.h $(SD_LIB) | build
 	$(CC) $(CPPFLAGS) $(STRICT) -Isrc -I$(SD_PREFIX)/include $< $(LDFLAGS) $(SD_LIB) $(MEDIA_LIBS) -o $@
+
+# Optional synthetic comparison using the same ggml headers as the provider.
+build/ltx_matmul_test: tests/ltx_matmul_test.c $(SD_LIB) | build
+	$(CC) $(CPPFLAGS) $(STRICT) -Ibuild/ref/sd/ggml/include $^ $(LDFLAGS) -Wl,-rpath,$(SD_PREFIX)/lib -o $@

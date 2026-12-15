@@ -198,7 +198,7 @@ make build/quench-media-m5
 
 Use `build/quench-media-m5` with the same LTX arguments and GPU isolation as above. Return to `build/quench-media` for the standard kernel. The installer patches an export of [ggml 5db9ef67](https://github.com/leejet/ggml/tree/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3) and installs under `~/.local/share/quench/sd-bb5af6a8-m5`. For custom paths, set `SD_M5_PREFIX` for both commands and keep it separate from `SD_PREFIX`. The patch affects the library's tensor matrix multiplies, including those outside diffusion. Only LTX on M5 Max was measured. Keep using the standard build for FLUX.3 and other hardware.
 
-The [Metal change](../tools/ggml-m5.patch) keeps the 64 × 128 output tile. Each group stages 64 K values per row instead of 32, writes four values together and synchronizes half as often for full tiles. Half-precision scratch space rises from 4 to 8 KiB per threadgroup. The last tile skips reads past K and retains the original scalar path for partial dense inputs. All eight joint video and audio evaluations run.
+The [Metal change](../tools/ggml-m5.patch) uses a 64 × 128 output tile for large matrices. Each group stages 64 K values per row instead of 32, writes four values together and synchronizes half as often for full tiles. Half-precision scratch space rises from 4 to 8 KiB per threadgroup on large tiles. Short projections use 2 KiB. The last tile skips reads past K and retains the original scalar path for partial dense inputs. All eight joint video and audio evaluations run.
 
 Capture stderr from each executable in a separate log. The default decoder path prints one provider timing per step. Step 1 can include bringing mapped weights into memory. Steps 2–8 help isolate repeated computation. Use the full command time to judge user-visible speed. Check each pair on CPU with
 
@@ -207,6 +207,42 @@ python3.15 tests/ltx_compare.py base.mp4 m5.mp4 --step-logs base.log m5.log
 ```
 
 This mode requires byte-identical MP4s and eight ordered, positive step times in each log. Use a fresh process for each run. Check the uncached path too, since both binaries share the prompt cache.
+
+### Short audio projections
+
+The M5 build uses a 16 × 32 tile and two SIMD groups for Q4_K, Q5_K and Q6_K matrices with FP32 activations and up to 96 columns on the tensor path. At 24 fps the LTX audio stream has 27, 52, 77 or 102 latent ticks for one through four seconds. The first three fit the short path. The fourth uses the larger tile. The selection applies anywhere the provider sees those matrix types and shapes.
+
+Both paths still stage 64 K values per row. One 256-value block always supplies four complete tiles for these three quantizations, so Metal can use a fixed reduction dimension. The general kernel still handles partial K tiles for other types. Large Q5_K projections now unpack two weights 32 lanes apart from the same low and high bit planes. The local Q4_K_M transformer stores 14.69 billion parameters as Q5_K.
+
+**Isolated checks.** After building both providers, run the [matrix comparison](../tests/ltx_matmul_test.sh) in an approved GPU window with clients paused. The test uses the ggml headers from the pinned checkout created by the installer.
+
+```sh
+make build/ltx_matmul_test
+quench-build gpu --consumers-paused -- sh tests/ltx_matmul_test.sh
+```
+
+The [test](../tests/ltx_matmul_test.c) compares all FP32 output bytes from the standard and M5 libraries for 66 synthetic products. It covers three quantizations, FP16 and FP32 activations, complete and partial tiles, both sides of the 96-column cutoff and repeated blocks. The previous M5 library also matched on this machine. The Metal pipeline log showed the short entry points for all three quantizations.
+
+A separate timing probe multiplied a 2048 × 2048 Q5_K matrix by FP32 inputs on the M5 Max. We warmed each shape, timed four groups of six submissions with a synchronization after each group, then took the fastest group per process divided by six. In previous, updated, updated, previous order, mean times were 299 → 181 µs at 27 columns, 329 → 193 µs at 52 and 296 → 208 µs at 77. The 102-column result was mixed in early trials, so we kept the original tile there. These measurements include dispatch and synchronization.
+
+**Rejected trials.** On the small text fixture, doubling the output tile width or height increased steps 2–8 to 9.58 or 7.41 s. Eight SIMD groups hurt large matrix throughput. Changing the order of tiles and doubling the reduction length gave no consistent improvement. Converting activations to FP16 cut steps 2–8 to 3.94 s but changed decoded audio, so the M5 patch retains the original activation types.
+
+### Transformer checks on December 15, 2026
+
+The comparison used the installed M5 build at `65adb575` and the updated M5 patch with the same provider pins, mapped packed BF16, [fixtures](#decoder-checks-on-december-14-2026), seed 42, one second, 24 fps and eight steps. Each fixture ran once with the updated build and fresh conditioning, then four matched pairs in fresh processes with prompt hits and, for the teapot, image hits. A is the previous build and B is the update. Text ran ABBAABBA and image ran BAABBAAB. Filesystem caches were uncontrolled. Process times include loading and MP4 publication, excluding service isolation.
+
+Means in seconds for the four cache hits per build. Step 1 includes bringing in mapped weights. Decode wall covers both audio and video.
+
+| Input and M5 build | Prompt | Step 1 | Steps 2–8 | All eight | Video decode | Decode wall | Total | Individual totals |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 384 × 256 text, previous | 0.013 | 2.355 | 4.477 | 6.831 | 0.897 | 0.953 | 8.08 | 7.50, 8.11, 7.80, 8.90 |
+| 384 × 256 text, updated | 0.013 | 2.204 | 4.164 | 6.368 | 0.889 | 0.948 | 7.59 | 7.05, 7.17, 7.75, 8.39 |
+| 512 × 512 image, previous | 0.012 | 3.314 | 13.783 | 17.097 | 1.659 | 1.659 | 19.08 | 18.25, 18.93, 19.60, 19.53 |
+| 512 × 512 image, updated | 0.012 | 3.307 | 13.077 | 16.384 | 1.651 | 1.651 | 18.36 | 16.59, 18.68, 19.39, 18.78 |
+
+All eight pairs finished sooner with the update. Steps 2–8 took 7.0% less time on text and 5.1% less with an image. Total times fell 6.0% and 3.8% respectively. All 18 MP4s matched the archived originals byte for byte. Each had 24 distinct frames and 48 kHz stereo. Decoded RGB and audio matched across all eight pairs. With fresh conditioning, the updated text and image exports took 20.72 and 30.13 s, including 10.59 and 10.52 s for the prompts. The image took 5.46 s to prepare.
+
+Among the cache hits, maximum process footprint went from 3.46 to 3.70 GiB for text and 4.66 to 4.41 GiB for the image. Peak RSS went from 2.28 to 2.30 GiB and 2.25 to 2.29 GiB respectively. These macOS measurements undercount mapped GPU weights. Swap went from 7677.50 to 7678.69 MiB with no thermal or performance warnings. The single-seed comparisons cover one-second clips on the 48 GiB M5 Max. The short matrix tests cover longer audio lengths separately.
 
 ### Sampling checks on December 14, 2026
 
