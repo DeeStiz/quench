@@ -132,6 +132,8 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
       json_t *cfg = json_load_file(config_path, 0, NULL);
       set_format(t, qd_chat_family_of_config(cfg));
+      if (t->format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
+        t->quirks |= QD_TOK_DUST;
       json_decref(cfg);
       return qt_load_hf_bpe(t, path, error, size);
     }

@@ -42,7 +42,12 @@ enum {
 enum {
   QD_TOK_GEMMA_BPE = 1u,     // Gemma 4 Unicode BPE with byte fallback
   QD_TOK_NEMOTRON_H = 2u,    // ignore_merges, [INST]-style specials
+  QD_TOK_DUST = 4u,          // Sandflow single-turn Sand3D template
 };
+
+// Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint
+// identity, never by the dimensions shared with ordinary 9B models.
+int qd_is_dust(const json_t *config, const char *directory);
 
 // One config.json match: model_type and text_config.model_type. NULL matches
 // anything; QD_ABSENT requires the key to be missing.

@@ -9,6 +9,29 @@
 
 const char QD_ABSENT[] = "";
 
+int qd_is_dust(const json_t *config, const char *directory) {
+  const char *id = json_string_value(json_object_get(config, "_name_or_path"));
+  if (id && !strcmp(id, "Sandflow/dust-research-v1-9b"))
+    return 1;
+  const char *end = directory + strlen(directory);
+  while (end > directory && end[-1] == '/')
+    --end;
+  const char *base = end;
+  while (base > directory && base[-1] != '/')
+    --base;
+  static const char name[] = "dust-research-v1-9b";
+  if ((size_t)(end - base) == sizeof name - 1 &&
+      !memcmp(base, name, sizeof name - 1))
+    return 1;
+  // A Hub cache snapshot uses the revision hash as its final component.
+  static const char cache[] = "models--Sandflow--dust-research-v1-9b/snapshots/";
+  size_t n = sizeof cache - 1;
+  if (base == end || (size_t)(base - directory) < n)
+    return 0;
+  const char *repo = base - n;
+  return (repo == directory || repo[-1] == '/') && !memcmp(repo, cache, n);
+}
+
 #define MATCHES(...)                                                           \
   .matches = (const qd_family_match[]){__VA_ARGS__},                            \
   .match_count = sizeof((const qd_family_match[]){__VA_ARGS__}) /               \
