@@ -33,6 +33,18 @@ TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))
 CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
+# build/quench check: the memory planner (pure C) and a hardware probe that
+# uses Metal on macOS and the OS elsewhere (docs/memory-planning.md).
+PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.c \
+  src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
+  src/provider_policy.c src/model_family.c
+PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
+ifeq ($(shell uname -s),Darwin)
+PLAN += $(OBJ)/src/hardware_apple.o
+build/quench: LDFLAGS += -framework Foundation -framework Metal
+else
+PLAN += $(OBJ)/src/hardware_portable.o
+endif
 APPLE_LIBS := -framework Foundation -framework Metal
 STRICT = $(filter-out -Wconversion,$(CFLAGS)) -Werror
 
@@ -50,7 +62,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
 
-build/quench: $(OBJ)/src/inspect.o $(CHECKPOINT)
+build/quench: $(OBJ)/src/inspect.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
 build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
@@ -116,6 +128,7 @@ chat-test: build/chat_cli
 test: build/quench build/stdbit_test
 	build/stdbit_test
 	$(PYTHON) tests/inspect_test.py build/quench
+	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/tool_timing_test.py
 
 # Override METALC when the optional Metal component is mounted outside xcrun's path.

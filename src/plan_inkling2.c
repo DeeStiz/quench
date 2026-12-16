@@ -1,0 +1,120 @@
+// Inkling-2 memory plan (src/inkling2.c, src/inkling2_config.c, src/dspark.c).
+#include "model_plan_internal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int dspark_rule(const char *name, uint64_t offset, int quantized, void *context) {
+  (void)quantized, (void)context;
+  size_t n = strlen(name);
+  int ctx = (n >= 18 && !strcmp(name + n - 18, ".k_proj_ctx.weight")) ||
+            (n >= 18 && !strcmp(name + n - 18, ".v_proj_ctx.weight"));
+  return offset % (ctx ? 16 : 8) == 0;
+}
+
+static int has_dspark(const qd_plan_source *s, char *path, size_t size) {
+  snprintf(path, size, "%s/mtp.safetensors", s->directory);
+  FILE *f = fopen(path, "rb");
+  if (f)
+    fclose(f);
+  return f != NULL && json_is_object(json_object_get(s->config, "mtp_config"));
+}
+
+static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  qd_bind_bytes b;
+  qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b);
+  p->weights = b.total;
+  p->weight_copies = b.copies;
+  p->largest_buffer = b.largest;
+  char path[4096];
+  if (!o->dspark || !has_dspark(s, path, sizeof path))
+    return 0;
+  qd_plan_tensor *t;
+  uint32_t n, kept = 0;
+  if (qd_plan_read_safetensors(path, &t, &n, error, size))
+    return -1;
+  for (uint32_t i = 0; i < n; ++i) // fuse_weight is read on the CPU
+    if (strcmp(t[i].name, "fuse_weight")) {
+      qd_plan_tensor keep = t[kept];
+      t[kept++] = t[i];
+      t[i] = keep;
+    }
+  qd_plan_bind_file(t, kept, dspark_rule, NULL, &b);
+  qd_plan_free_tensors(t, n);
+  p->draft_weights = b.total;
+  p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
+  return 0;
+}
+
+static int is_local(const json_t *ids, uint64_t layer) {
+  size_t i;
+  const json_t *v;
+  json_array_foreach(ids, i, v) if (json_is_integer(v) && (uint64_t)json_integer_value(v) == layer) return 1;
+  return 0;
+}
+
+static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  const json_t *t = s->text, *loop = json_object_get(t, "loop_config");
+  const json_t *local = json_object_get(t, "local_layer_ids");
+  uint64_t layers = qd_plan_uint(t, "num_hidden_layers", 0),
+           hidden = qd_plan_uint(t, "hidden_size", 0),
+           nkv = qd_plan_uint(t, "num_key_value_heads", 0),
+           hd = qd_plan_uint(t, "head_dim", 0),
+           swa_kv = qd_plan_uint(t, "swa_num_key_value_heads", nkv),
+           swa_hd = qd_plan_uint(t, "swa_head_dim", hd),
+           window = qd_plan_uint(t, "sliding_window_size", 0),
+           vocab = qd_plan_uint(t, "unpadded_vocab_size", qd_plan_uint(t, "vocab_size", 0)),
+           start = qd_plan_uint(loop, "core_start", 0),
+           end = qd_plan_uint(loop, "core_end", 0),
+           passes = qd_plan_uint(loop, "num_passes", 1);
+  if (!layers || !hidden || !nkv || !hd || !vocab || end < start || end > layers) {
+    snprintf(error, size, "%s: incomplete Inkling-2 text_config", s->directory);
+    return -1;
+  }
+  uint64_t sliding = 0, global = 0, visits = 0;
+  for (uint64_t l = 0; l < layers; ++l) {
+    uint64_t repeats = l >= start && l < end ? passes : 1;
+    visits += repeats;
+    *(is_local(local, l) ? &sliding : &global) += repeats;
+  }
+  uint64_t c = o->capacity, rows = qd_max64(o->chunk, 8);
+  uint64_t row = o->nvfp4 ? hd / 2 + hd / 8 : 2 * hd;
+  uint64_t swa_row = o->nvfp4 ? swa_hd / 2 + swa_hd / 8 : 2 * swa_hd;
+  uint64_t layer_kv = qd_pg(nkv * c * row);
+  p->kv = 2 * global * layer_kv;
+  p->per_position = 2 * global * nkv * row;
+  p->largest_buffer = qd_max64(p->largest_buffer, layer_kv);
+  uint64_t state = 2 * sliding * qd_pg(swa_kv * (window + rows) * swa_row);
+  state += 2 * visits * (qd_pg(12 * nkv * hd) + qd_pg(12 * hidden)); // short convs
+  if (o->batch_verify)
+    state += 2 * visits * (qd_pg(8 * 12 * nkv * hd) + qd_pg(8 * 12 * hidden));
+  state += qd_pg(4 * rows) + qd_pg(8 * vocab * 2);
+  char path[4096];
+  if (o->dspark && has_dspark(s, path, sizeof path)) {
+    const json_t *m = json_object_get(s->config, "mtp_config");
+    const json_t *m_local = json_object_get(m, "local_layer_ids");
+    uint64_t m_layers = qd_plan_uint(m, "num_hidden_layers", 0),
+             m_kv = qd_plan_uint(m, "num_key_value_heads", 0),
+             m_window = qd_plan_uint(m, "sliding_window_size", 0),
+             m_heads = qd_plan_uint(m, "num_attention_heads", 0),
+             m_hidden = qd_plan_uint(m, "hidden_size", hidden),
+             block = qd_plan_uint(m, "block_size", 8),
+             taps = json_array_size(json_object_get(m, "target_layer_ids"));
+    uint64_t m_sliding = json_array_size(m_local), m_global = m_layers - m_sliding;
+    uint64_t m_row = o->nvfp4 ? 80 : 256;
+    state += 2 * m_sliding * qd_pg(m_kv * m_window * 256);
+    p->kv += 2 * m_global * qd_pg(m_kv * c * m_row);
+    p->per_position += 2 * m_global * m_kv * m_row;
+    state += qd_pg(vocab * 272) + qd_pg(vocab * 2); // folded Q8 head
+    state += qd_pg(rows * taps * m_hidden * 2) + qd_pg((block - 1) * vocab * 2) +
+             qd_pg(block * m_heads * 64 * 130 * 4) + qd_pg(vocab * 2);
+  }
+  p->state = state + (1u << 20); // small buffers (measured residual)
+  // Graph scratch fitted at chunks 1,024 and 2,048 (docs/memory-planning.md).
+  p->scratch = (uint64_t)(12243584.0 + 282688.0 * (double)o->chunk);
+  return 0;
+}
+
+const qd_family_planner qd_plan_inkling2 = {weights, runtime};

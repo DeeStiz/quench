@@ -88,5 +88,7 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 2. For Qwen4, use the [per-dispatch trace](engine-audit.md#prefill-profile) to test the 128 × 64 projection and Q4 expert products. Retest full output IDs, attention boundaries, tool latency and copy throughput.
 3. Compare longer real-weight ACE tracks with upstream and listen for changes from each optional precision mode.
 4. Keep FP8 indexing, SSD spill and [oQ6 sizing](qwen4.md#what-oq6-could-fit-on-48-gib) separate from qualified configurations.
+5. Bind unaligned tensors without counting them twice. The [planner](memory-planning.md#what-the-verdict-compares) found that the typed Gemma binder copies every tensor at an unaligned offset while its mapped span still covers it. On Gemma 4 26B A4B that is 12.2 of 15.0 GiB of weights, and on 12B 5.5 of 9.4 GiB. Excluding copied tensors from spans, or realigning the export, should cut Metal's count by up to that much. Measure the resident difference first: untouched mapped pages may not cost physical memory.
+6. Measure Qwen4 scratch with a prompt that fills 64K and 128K contexts. The planner adds the code's bound of up to 496 MiB for long-context prefill pools, which no run has reached ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)).
 
 Model files and bulk traces are not committed.

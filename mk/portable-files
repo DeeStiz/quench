@@ -1,0 +1,21 @@
+# Sources the portable build (Linux) needs beyond the router's base list,
+# one path per line. The build router syncs each listed file that exists.
+src/adapter.h
+src/engine.h
+src/stage_session.h
+src/provider_policy.c
+src/provider_policy.h
+src/check.c
+src/check.h
+src/hardware.h
+src/hardware_common.c
+src/hardware_portable.c
+src/model_plan.c
+src/model_plan.h
+src/model_plan_internal.h
+src/plan_qwen4.c
+src/plan_inkling2.c
+src/plan_nemotron_h.c
+src/plan_qwen35.c
+src/plan_gemma4.c
+tests/model_plan_test.py

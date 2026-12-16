@@ -1,0 +1,166 @@
+"""quench check on synthetic checkpoints and simulated Macs (no GPU, no models).
+
+The binder cases pin which tensors Metal counts twice (mapped and copied);
+the capacity cases pin the verdicts and the context search on 4-64 GiB Macs.
+"""
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+RUNNER = Path(sys.argv.pop(1)).resolve()
+PAGE = 16384
+SIZES = {"BF16": 2, "F32": 4, "U32": 4, "U8": 1}
+
+
+def pg(n):
+    return (n + PAGE - 1) // PAGE * PAGE
+
+
+def write_model(root, config, tensors, start_mod=0):
+    """tensors: [(name, dtype, shape)] laid out back to back; the payload
+    starts at a file offset congruent to start_mod modulo 16."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(config))
+    header, offset = {}, 0
+    for name, dtype, shape in tensors:
+        size = SIZES[dtype]
+        for d in shape:
+            size *= d
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    raw = json.dumps(header).encode()
+    raw += b" " * ((start_mod - 8 - len(raw)) % 16)
+    with open(root / "model.safetensors", "wb") as f:
+        f.write(struct.pack("<Q", len(raw)) + raw)
+        f.truncate(8 + len(raw) + offset)
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {name: "model.safetensors" for name, _, _ in tensors}}))
+    return 8 + len(raw)
+
+
+NEMOTRON = {
+    "model_type": "nemotron_h", "layers_block_type": ["mamba", "attention", "moe"],
+    "mamba_num_heads": 4, "mamba_head_dim": 8, "n_groups": 1, "ssm_state_size": 8,
+    "conv_kernel": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024,
+}
+QWEN35 = {
+    "model_type": "qwen3_5", "text_config": {
+        "model_type": "qwen3_5_text",
+        "layer_types": ["linear_attention"] * 8 + ["full_attention"] * 8,
+        "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 16,
+        "linear_num_value_heads": 2, "linear_value_head_dim": 16, "num_key_value_heads": 8,
+        "head_dim": 256, "vocab_size": 4096}}
+GEMMA = {
+    "model_type": "gemma4_text", "layer_types": ["sliding_attention", "full_attention"],
+    "hidden_size": 64, "intermediate_size": 128, "vocab_size": 4096,
+    "num_attention_heads": 2, "head_dim": 32, "global_head_dim": 64,
+    "num_key_value_heads": 1, "num_global_key_value_heads": 1, "sliding_window": 1024,
+    "max_position_embeddings": 32768}
+TENSORS = [("language_model.a.weight", "BF16", [8, 8]),      # 128 B
+           ("language_model.b.weight", "BF16", [3]),         # 6 B, ends unaligned
+           ("language_model.c.weight", "BF16", [8, 8]),      # unaligned: copied
+           ("language_model.q.weight", "U32", [4, 1]),       # quantized group
+           ("language_model.q.scales", "BF16", [4]),
+           ("language_model.q.biases", "BF16", [4]),
+           ("language_model.d.weight", "BF16", [2])]
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def check(self, model, *args, code=None):
+        r = subprocess.run([RUNNER, "check", model, *args, "--json"], capture_output=True, text=True)
+        if code is not None:
+            self.assertEqual(r.returncode, code, r.stderr + r.stdout)
+        return json.loads(r.stdout) if r.stdout.strip() else None, r
+
+    def test_binder_counts_unaligned_copies(self):
+        # Untyped (Nemotron): a, b and the quantized group map in one span;
+        # c and d sit at unaligned offsets and are copied as well.
+        start = write_model(self.root / "nem", NEMOTRON, TENSORS, start_mod=0)
+        plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "64", code=0)
+        payload = 128 + 6 + 128 + 16 + 8 + 8 + 4
+        self.assertEqual(plan["weight_copies"], 2 * PAGE)
+        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 2 * PAGE)
+        # Typed (Gemma) copies unaligned quantized tensors too.
+        start = write_model(self.root / "gem", GEMMA, TENSORS, start_mod=0)
+        plan, _ = self.check(str(self.root / "gem"), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["weight_copies"], 5 * PAGE)  # c, q.weight, q.scales, q.biases, d
+        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 5 * PAGE)
+
+    def test_kv_slope_and_capacity_search(self):
+        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])])
+        model = str(self.root / "q35")
+        plan, _ = self.check(model, "--capacity", "4096", "--memory-gib", "64", code=0)
+        self.assertEqual(plan["per_position"], 2 * 8 * 8 * 256 * 2)
+        self.assertEqual(plan["kv_bytes"], 16 * pg(8 * 4096 * 256 * 2))
+        last = 0
+        for gib in (4, 8, 12, 16, 24, 32):
+            plan, _ = self.check(model, "--capacity", "1024", "--memory-gib", str(gib))
+            tight, fits = plan["max_capacity_tight"], plan["max_capacity_fits"]
+            self.assertGreaterEqual(tight, fits)
+            self.assertGreaterEqual(tight, last, gib)
+            self.assertEqual(tight % 1024, 0)
+            last = tight
+            if tight:  # the plan at the reported capacity fits; the next does not
+                at, _ = self.check(model, "--capacity", str(tight), "--memory-gib", str(gib))
+                self.assertNotEqual(at["fit"], "does not fit")
+                if tight < 131072:
+                    past, r = self.check(model, "--capacity", str(tight + 1024),
+                                         "--memory-gib", str(gib))
+                    self.assertEqual(past["fit"], "does not fit")
+                    self.assertEqual(r.returncode, 1)
+        self.assertEqual(last, 131072)
+        plan, _ = self.check(model, "--memory-gib", "4", code=1)
+        self.assertEqual(plan["fit"], "does not fit")
+        self.assertEqual(plan["max_capacity_fits"], 0)  # never leaves 8 GiB spare
+
+    def test_options_the_family_rejects(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        model = str(self.root / "nem")
+        for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "131201"],
+                     ["--chunk", "4096"], ["--kv-cache", "fp8"]):
+            _, r = self.check(model, *args)
+            self.assertNotEqual(r.returncode, 0, args)
+        write_model(self.root / "gem", GEMMA, TENSORS)
+        _, r = self.check(str(self.root / "gem"), "--capacity", "40960")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("32768", r.stderr)
+        # NVFP4 KV is BF16 for a family without it.
+        plan, _ = self.check(str(self.root / "gem"), "--kv-cache", "nvfp4", "--memory-gib", "64",
+                             code=0)
+        self.assertEqual(plan["kv"], "bf16")
+
+    def test_unsupported_models_name_a_relative(self):
+        for model_type, nearest in (("qwen5_moe", "qwen4"), ("gemma5", "gemma4"),
+                                    ("nemotron_h2", "nemotron_h"), ("llama", None)):
+            config = {"model_type": model_type}
+            write_model(self.root / model_type, config, [("language_model.w", "BF16", [64])])
+            plan, r = self.check(str(self.root / model_type), "--memory-gib", "16", code=1)
+            self.assertFalse(plan["supported"])
+            self.assertEqual(plan["nearest_family"], nearest, model_type)
+            self.assertEqual(plan["weights_bytes"], 128)
+        text = subprocess.run([RUNNER, "check", str(self.root / "qwen5_moe"), "--memory-gib", "16"],
+                              capture_output=True, text=True)
+        self.assertEqual(text.returncode, 1)
+        self.assertIn("new version of Qwen4", text.stdout)
+
+    def test_this_machine(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        plan, _ = self.check(str(self.root / "nem"))
+        self.assertTrue(plan["hardware"]["measured"])
+        self.assertGreater(plan["hardware"]["memory"], 0)
+        if sys.platform == "darwin":
+            self.assertGreaterEqual(plan["hardware"]["apple_family"], 7)
+
+
+if __name__ == "__main__":
+    unittest.main()
