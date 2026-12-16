@@ -135,7 +135,9 @@ static int classify(context *x, const char *name) {
     return QD_AUDIO;
   // Nemotron-H (mlx-lm nemotron_h layout): trunk under backbone., head apart.
   if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8) ||
-      !strncmp(name, "model.language_model.", 21))
+      !strncmp(name, "model.language_model.", 21) ||
+      !strncmp(name, "model.layers.", 13) ||
+      !strcmp(name, "model.embed_tokens.weight") || !strcmp(name, "model.norm.weight"))
     return QD_BACKBONE;
   return bad(x, "%s: unknown tensor namespace", name);
 }
@@ -150,7 +152,7 @@ static int tensor_span(context *x, const char *name, const json_t *tensor,
   if (!dtype)
     return -1;
   uint64_t bytes;
-  if (!strcmp(dtype, "U8") || !strcmp(dtype, "I8"))
+  if (!strcmp(dtype, "U8") || !strcmp(dtype, "I8") || !strcmp(dtype, "F8_E4M3"))
     bytes = 1;
   else if (!strcmp(dtype, "BF16") || !strcmp(dtype, "F16"))
     bytes = 2;
@@ -254,6 +256,8 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
                  : !strcmp(dtype, "I64") ? QD_TYPE_I64
                  : !strcmp(dtype, "U32") ? QD_TYPE_U32
                  : !strcmp(dtype, "F32") ? QD_TYPE_F32
+                 : !strcmp(dtype, "U8") ? QD_TYPE_U8
+                 : !strcmp(dtype, "F8_E4M3") ? QD_TYPE_E4M3
                                          : QD_TYPE_OTHER;
   const json_t *shape = json_object_get(tensor, "shape");
   uint32_t rank = (uint32_t)json_array_size(shape);

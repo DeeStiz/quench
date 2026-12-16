@@ -37,6 +37,21 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertTrue(result.stderr)
 
+    def test_single_modelopt(self):
+        index = self.root / "model.safetensors.index.json"
+        index.unlink()
+        self.shard({
+            "model.layers.0.mlp.up_proj.weight": {
+                "dtype": "U8", "shape": [1, 8], "data_offsets": [0, 8]},
+            "model.layers.0.mlp.up_proj.weight_scale": {
+                "dtype": "F8_E4M3", "shape": [1, 1], "data_offsets": [8, 9]},
+        }, bytes(9), "model.safetensors")
+        result = self.run_inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["payload_bytes"]["backbone"], 9)
+        index.write_text("{}")
+        self.rejects()  # No fallback past an invalid index.
+
     def test_inventory(self):
         tensor = {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}
         self.index({WEIGHT: SHARD, HEAD: "head.safetensors"})
