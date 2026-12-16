@@ -74,7 +74,7 @@ Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen
 **Weights** replay the family's binder over the checkpoint index:
 
 - the generic binder in `checkpoint_bind.c`: contiguous spans up to 1 GiB, quantized groups mapped when untyped, typed for Gemma, and Qwen4's `qd_weights_align` copies;
-- Qwen3.5's own binder: 8-byte alignment, spans not required to be contiguous, and single-file checkpoints such as ACE-Music's LM;
+- Qwen3.5's own binder: 8-byte alignment, spans not required to be contiguous, and single-file checkpoints such as ACE-Music's LM, plus the two `loop/` files of a looped model;
 - DSpark's binder: 8- or 16-byte alignment, with `fuse_weight` kept on the CPU;
 - DFlash2's binder.
 
@@ -147,6 +147,7 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 - **Scratch at untested chunks.** Inkling-2 has been measured only at 1,024 and 2,048 rows; Nemotron-H, Qwen3.5 and Qwen4 at 512 and 2,048 rows (plus 32–43 rows from the first window). The trellis factor and the NVFP4 and DFlash2 offsets rest on one point each.
 - **Qwen4 long-context pools.** They are a bound from the code.
 - **Decode with many tokens.** The calibration probe generated 4 tokens (`plan-gpu-test` now generates 64).
+- **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured.
 - **Other Macs.** Only an M5 Max has been measured. The working-set, buffer and family figures for other Macs are assumptions.
 
 `make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.

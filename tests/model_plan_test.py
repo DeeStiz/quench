@@ -222,6 +222,36 @@ class Check(unittest.TestCase):
             plan, _ = self.check(str(self.root / name), "--memory-gib", "64", code=0)
             plans.append((plan["kv_bytes"], plan["state"]))
         self.assertEqual(plans[0], plans[1])
+        # head_dim falls back to hidden_size / num_attention_heads.
+        derived = {k: v for k, v in listed.items() if k != "head_dim"}
+        derived.update(hidden_size=2048, num_attention_heads=8)
+        write_model(self.root / "q35_hd", {**QWEN35, "text_config": derived}, TENSORS)
+        plan, _ = self.check(str(self.root / "q35_hd"), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["kv_bytes"], plans[1][0])
+        # A loop sidecar repeats layers 4-11 (two full, six linear) at depth 2,
+        # adds its files and caps positions at the initial state's rows.
+        looped = self.root / "q35_loop"
+        write_model(looped, {**QWEN35, "text_config": {**derived, "num_hidden_layers": 16}}, TENSORS)
+        (looped / "loop").mkdir()
+        (looped / "loop" / "config.json").write_text(json.dumps({"layout": [4, 8, 4], "depth": 2}))
+        for name, shape in (("weights", [64, 64]), ("initial_state", [1000, 64])):
+            raw = json.dumps({"initial_state" if name == "initial_state" else "projection.weight":
+                              {"dtype": "BF16", "shape": shape,
+                               "data_offsets": [0, 2 * shape[0] * shape[1]]}}).encode()
+            (looped / "loop" / f"{name}.safetensors").write_bytes(
+                struct.pack("<Q", len(raw)) + raw + bytes(2 * shape[0] * shape[1]))
+        base, _ = self.check(str(self.root / "q35_hd"), "--capacity", "1000", "--memory-gib", "64",
+                             code=0)
+        loop, _ = self.check(str(looped), "--memory-gib", "64", code=0)
+        self.assertEqual(loop["capacity"], 1000)
+        self.assertEqual(loop["kv_bytes"] * 4, base["kv_bytes"] * 6)
+        self.assertGreater(loop["state"], base["state"])
+        self.assertGreater(loop["weights"], base["weights"])
+        self.assertGreater(loop["scratch"], base["scratch"])
+        _, r = self.check(str(looped), "--capacity", "2000", "--memory-gib", "64", code=2)
+        (looped / "loop" / "initial_state.safetensors").unlink()
+        _, r = self.check(str(looped), "--memory-gib", "64", code=2)
+        self.assertIn("missing", r.stderr)
         # --mtp 0 turns drafting off; it is not a usage error.
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         self.check(str(self.root / "nem"), "--mtp", "0", "--memory-gib", "64", code=0)

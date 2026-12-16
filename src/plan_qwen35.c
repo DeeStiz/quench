@@ -5,6 +5,79 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+// A loop sidecar (ACE-Music's LM; src/qwen35_config.c q35_loop_load): layers
+// layout[0] .. layout[0] + layout[1] - 1 run depth times, each visit with its
+// own state, and loop/ adds weights and an initial state that caps positions.
+typedef struct {
+  int present;
+  uint32_t layout[3], depth;
+  uint64_t rows, bytes, largest;
+} loop_info;
+
+static int read_loop(const char *dir, loop_info *l, char *error, size_t size) {
+  memset(l, 0, sizeof *l);
+  char path[4096];
+  struct stat st;
+  snprintf(path, sizeof path, "%s/loop/config.json", dir);
+  if (stat(path, &st))
+    return 0;
+  json_t *root = json_load_file(path, 0, NULL), *layout = json_object_get(root, "layout");
+  int ok = json_is_array(layout) && json_array_size(layout) == 3;
+  for (size_t i = 0; ok && i < 3; ++i) {
+    json_t *v = json_array_get(layout, i);
+    ok = json_is_integer(v) && json_integer_value(v) > 0 && json_integer_value(v) <= 4096;
+    if (ok)
+      l->layout[i] = (uint32_t)json_integer_value(v);
+  }
+  json_t *depth = json_object_get(root, "depth");
+  l->depth = json_is_integer(depth) ? (uint32_t)json_integer_value(depth) : 1;
+  json_decref(root);
+  // The engine's override (src/qwen35.c).
+  const char *env = getenv("QUENCH_LOOP_DEPTH");
+  if (env && *env) {
+    char *end;
+    unsigned long d = strtoul(env, &end, 10);
+    l->depth = *end ? 0 : (uint32_t)d;
+  }
+  if (!ok || l->depth < 1 || l->depth > 3) {
+    snprintf(error, size, "%s: unsupported loop layout or depth", path);
+    return -1;
+  }
+  static const char *const files[] = {"weights", "initial_state"};
+  for (size_t i = 0; i < 2; ++i) {
+    snprintf(path, sizeof path, "%s/loop/%s.safetensors", dir, files[i]);
+    if (stat(path, &st)) {
+      snprintf(error, size, "%s is missing", path);
+      return -1;
+    }
+    l->bytes += qd_pg((uint64_t)st.st_size);
+    l->largest = qd_max64(l->largest, qd_pg((uint64_t)st.st_size));
+  }
+  // Positions: rows of the initial_state tensor.
+  FILE *f = fopen(path, "rb");
+  uint64_t n = 0;
+  char *header = NULL;
+  if (f && fread(&n, 8, 1, f) == 1 && n && n < (64u << 20) && (header = malloc(n + 1)) &&
+      fread(header, 1, n, f) == n) {
+    header[n] = 0;
+    json_t *h = json_loads(header, 0, NULL);
+    json_t *shape = json_object_get(json_object_get(h, "initial_state"), "shape");
+    if (json_array_size(shape) == 2 && json_is_integer(json_array_get(shape, 0)))
+      l->rows = (uint64_t)json_integer_value(json_array_get(shape, 0));
+    json_decref(h);
+  }
+  free(header);
+  if (f)
+    fclose(f);
+  if (!l->rows) {
+    snprintf(error, size, "%s: cannot read initial_state rows", path);
+    return -1;
+  }
+  l->present = 1;
+  return 0;
+}
 
 typedef struct {
   const char *shard;
@@ -20,6 +93,11 @@ static int by_place(const void *a, const void *b) {
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   (void)o;
+  loop_info loop;
+  if (read_loop(s->directory, &loop, error, size))
+    return -1;
+  p->weights += loop.bytes;
+  p->largest_buffer = qd_max64(p->largest_buffer, loop.largest);
   uint32_t total = qd_checkpoint_count(s->checkpoint), n = 0;
   item *t = malloc((total ? total : 1) * sizeof *t);
   if (!t) {
@@ -64,23 +142,38 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   const json_t *t = s->text, *types = json_object_get(t, "layer_types");
-  uint64_t linear = qd_plan_count(types, "linear_attention"),
-           full = qd_plan_count(types, "full_attention");
-  if (!json_is_array(types)) {
-    // As the engine decides kinds without layer_types (src/qwen35_config.c):
-    // layer i is full attention when (i + 1) % full_attention_interval == 0.
-    uint64_t layers = qd_plan_uint(t, "num_hidden_layers", 0),
-             interval = qd_plan_uint(t, "full_attention_interval", 4);
-    full = interval ? layers / interval : 0;
-    linear = layers - full;
+  loop_info loop;
+  if (read_loop(s->directory, &loop, error, size))
+    return -1;
+  // Layer kinds as the engine decides them (src/qwen35_config.c): layer i is
+  // full attention when (i + 1) % full_attention_interval == 0, or as
+  // layer_types lists. Each loop visit has its own state.
+  uint64_t layers = json_is_array(types) ? json_array_size(types)
+                                         : qd_plan_uint(t, "num_hidden_layers", 0),
+           interval = qd_plan_uint(t, "full_attention_interval", 4), linear = 0, full = 0;
+  for (uint64_t i = 0; interval && i < layers; ++i) {
+    const char *kind = json_is_array(types) ? json_string_value(json_array_get(types, i)) : NULL;
+    int attention = kind ? !strcmp(kind, "full_attention") : (i + 1) % interval == 0;
+    uint64_t visits = loop.present && i >= loop.layout[0] &&
+                              i < (uint64_t)loop.layout[0] + loop.layout[1]
+                          ? loop.depth
+                          : 1;
+    if (attention)
+      full += visits;
+    else if (!kind || !strcmp(kind, "linear_attention"))
+      linear += visits;
   }
+  if (loop.present)
+    p->max_capacity = (uint32_t)qd_min64(p->max_capacity, loop.rows);
   uint64_t kernel = qd_plan_uint(t, "linear_conv_kernel_dim", 0),
            kh = qd_plan_uint(t, "linear_num_key_heads", 0),
            kd = qd_plan_uint(t, "linear_key_head_dim", 0),
            vh = qd_plan_uint(t, "linear_num_value_heads", 0),
            vd = qd_plan_uint(t, "linear_value_head_dim", 0),
            nkv = qd_plan_uint(t, "num_key_value_heads", 0),
-           hd = qd_plan_uint(t, "head_dim", 0),
+           heads = qd_plan_uint(t, "num_attention_heads", 0),
+           hidden = qd_plan_uint(t, "hidden_size", 0),
+           hd = qd_plan_uint(t, "head_dim", heads ? hidden / heads : 0),
            vocab = qd_plan_uint(t, "vocab_size", 0);
   if (!full || !kernel || !kh || !kd || !vh || !vd || !nkv || !hd || !vocab) {
     snprintf(error, size, "%s: incomplete Qwen3.5 text_config", s->directory);
@@ -98,6 +191,9 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              (1u << 20);
   // Graph scratch fitted at chunks 512 and 2,048 (docs/memory-planning.md).
   p->scratch = (uint64_t)(636203.0 + 149674.7 * (double)k);
+  // A looped model keeps one more hidden-state buffer per row (src/qwen35.c).
+  if (loop.present)
+    p->scratch += qd_pg(k * hidden * 2);
   return 0;
 }
 
