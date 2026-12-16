@@ -1,0 +1,81 @@
+// Memory planning: what a model needs on this Mac before it is opened.
+// Pure C23 over config.json and safetensors headers (no Metal, no weights
+// read). Each family's planner (src/plan_<family>.c) mirrors how its adapter
+// allocates; tests/plan_gpu_test.py holds the plans to measured allocations.
+#ifndef QUENCH_MODEL_PLAN_H
+#define QUENCH_MODEL_PLAN_H
+
+#include "hardware.h"
+#include "model_family.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+// Engine settings to plan for. Zero (or -1 where noted) means the default
+// quench-server uses for the family (src/provider_policy.c).
+typedef struct {
+  uint32_t capacity;      // positions held: prompt plus output
+  uint32_t chunk;         // prefill rows per step
+  int kv_nvfp4;           // -1 default (BF16), 0 BF16, 1 NVFP4 where supported
+  int mtp_depth;          // -1 family default, 0 off
+  const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4)
+  int no_dspark;          // ignore Inkling's DSpark sidecar
+  // The Mac whose server defaults apply (Qwen4 with NVFP4 KV defaults to
+  // 131,072 positions where tune_context allows); NULL for 65,536.
+  const qd_hardware *hardware;
+} qd_plan_options;
+
+// Bytes as Metal counts them (MTLDevice.currentAllocatedSize): file-mapped
+// weights count in full, and a copied tensor counts again.
+typedef struct {
+  qd_arch arch;
+  uint32_t capacity, chunk, mtp_depth;
+  uint8_t kv_nvfp4;
+  char drafts[24];          // "mtp", "dflash2", "dspark", "copy" or "none"
+  uint64_t weights;         // backbone weights, mapped and copied
+  uint64_t weight_copies;   // part of weights the binder copies
+  uint64_t weight_duplicates; // copies whose bytes a mapped span also covers
+  uint64_t draft_weights;   // MTP head, DSpark or DFlash2 checkpoint
+  uint64_t state;           // fixed caches, recurrent state, I/O buffers
+  uint64_t kv;              // caches that grow with capacity
+  uint64_t scratch;         // graph scratch at full chunk and capacity
+  uint64_t total;           // sum of the above
+  uint64_t per_position;    // marginal bytes per position at this capacity
+  uint64_t largest_buffer;  // largest single Metal allocation
+  uint64_t disk_bytes;      // checkpoint shards on disk
+  uint64_t host_bytes;      // memory-mapped outside Metal (Qwen4 PLE tables)
+  uint32_t max_capacity;    // positions the engine allows
+} qd_memory_plan;
+
+typedef struct qd_plan_context qd_plan_context;
+
+// Reads config.json and every safetensors header in directory. NULL with a
+// message for an unreadable checkpoint or a family without a planner;
+// qd_detect_arch's message explains an unsupported family.
+qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size);
+void qd_plan_close(qd_plan_context *c);
+qd_arch qd_plan_arch(const qd_plan_context *c);
+
+// Plans the engine with options (NULL for defaults). Returns 0, or -1 with
+// a message for options the family rejects.
+int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options,
+                 qd_memory_plan *plan, char *error, size_t size);
+
+typedef enum { QD_FIT_YES = 0, QD_FIT_TIGHT = 1, QD_FIT_NO = 2 } qd_fit;
+
+// How a plan fits Metal's working set, which already leaves a quarter to a
+// third of memory to macOS: YES within seven eighths of it, TIGHT in the
+// last eighth (little room for other GPU work such as the image lane), NO
+// past it or past the largest buffer Metal allows. The memory verdict does
+// not cover the GPU family (qd_hardware_runs_engine).
+// QD_FIT_NO also when graph scratch passes the engines' limit (6 GiB).
+qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
+uint64_t qd_plan_scratch_limit(void);
+const char *qd_fit_name(qd_fit fit);
+
+// The largest capacity (a multiple of 1,024, at most the engine's limit)
+// whose plan fits at least as well as want, or 0 when none does.
+uint32_t qd_plan_max_capacity(qd_plan_context *c, const qd_plan_options *options,
+                              const qd_hardware *hw, qd_fit want);
+
+#endif

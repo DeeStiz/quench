@@ -1,0 +1,417 @@
+"""quench check on synthetic checkpoints and simulated Macs (no GPU). One test
+reads a local Qwen4 checkpoint's headers when present, and skips otherwise.
+
+The binder cases pin which tensors Metal counts twice (mapped and copied);
+the capacity cases pin the verdicts and the context search on 4-64 GiB Macs.
+"""
+
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+RUNNER = Path(sys.argv.pop(1)).resolve()
+# No engine would load these tiny checkpoints; the arithmetic tests skip the
+# adapters' config checks, and test_engine_checks_run_first covers them.
+os.environ["QUENCH_PLAN_SKIP_ADAPTER_CHECK"] = "1"
+PAGE = 16384
+SIZES = {"BF16": 2, "F32": 4, "U32": 4, "U8": 1}
+
+
+def pg(n):
+    return (n + PAGE - 1) // PAGE * PAGE
+
+
+def write_model(root, config, tensors, start_mod=0, index=True):
+    """tensors: [(name, dtype, shape)] laid out back to back; the payload
+    starts at a file offset congruent to start_mod modulo 16."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.json").write_text(json.dumps(config))
+    header, offset = {}, 0
+    for name, dtype, shape in tensors:
+        size = SIZES[dtype]
+        for d in shape:
+            size *= d
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + size]}
+        offset += size
+    raw = json.dumps(header).encode()
+    raw += b" " * ((start_mod - 8 - len(raw)) % 16)
+    with open(root / "model.safetensors", "wb") as f:
+        f.write(struct.pack("<Q", len(raw)) + raw)
+        f.truncate(8 + len(raw) + offset)
+    if index:
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {name: "model.safetensors" for name, _, _ in tensors}}))
+    return 8 + len(raw)
+
+
+NEMOTRON = {
+    "model_type": "nemotron_h", "layers_block_type": ["mamba", "attention", "moe"],
+    "mamba_num_heads": 4, "mamba_head_dim": 8, "n_groups": 1, "ssm_state_size": 8,
+    "conv_kernel": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024,
+}
+QWEN35 = {
+    "model_type": "qwen3_5", "text_config": {
+        "model_type": "qwen3_5_text",
+        "layer_types": ["linear_attention"] * 8 + ["full_attention"] * 8,
+        "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 16,
+        "linear_num_value_heads": 2, "linear_value_head_dim": 16, "num_key_value_heads": 8,
+        "head_dim": 256, "vocab_size": 4096, "hidden_size": 2048, "intermediate_size": 4096,
+        "num_attention_heads": 8}}
+GEMMA = {
+    "model_type": "gemma4_text", "layer_types": ["sliding_attention", "full_attention"],
+    "hidden_size": 64, "intermediate_size": 128, "vocab_size": 4096,
+    "num_attention_heads": 2, "head_dim": 32, "global_head_dim": 64,
+    "num_key_value_heads": 1, "num_global_key_value_heads": 1, "sliding_window": 1024,
+    "max_position_embeddings": 32768}
+TENSORS = [("language_model.a.weight", "BF16", [8, 8]),      # 128 B
+           ("language_model.b.weight", "BF16", [3]),         # 6 B, ends unaligned
+           ("language_model.c.weight", "BF16", [8, 8]),      # unaligned: copied
+           ("language_model.q.weight", "U32", [4, 1]),       # quantized group
+           ("language_model.q.scales", "BF16", [4]),
+           ("language_model.q.biases", "BF16", [4]),
+           ("language_model.d.weight", "BF16", [2])]
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def check(self, model, *args, code=None):
+        r = subprocess.run([RUNNER, "check", model, *args, "--json"], capture_output=True, text=True)
+        if code is not None:
+            self.assertEqual(r.returncode, code, r.stderr + r.stdout)
+        return json.loads(r.stdout) if r.stdout.strip() else None, r
+
+    def test_binder_counts_unaligned_copies(self):
+        # Untyped (Nemotron): a, b and the quantized group map in one span;
+        # c and d sit at unaligned offsets and are copied as well.
+        start = write_model(self.root / "nem", NEMOTRON, TENSORS, start_mod=0)
+        plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "64", code=0)
+        payload = 128 + 6 + 128 + 16 + 8 + 8 + 4
+        self.assertEqual(plan["weight_copies"], 2 * PAGE)
+        self.assertEqual(plan["weight_duplicates"], 2 * PAGE)  # inside the mapped span
+        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 2 * PAGE)
+        # Typed (Gemma) copies unaligned quantized tensors too.
+        start = write_model(self.root / "gem", GEMMA, TENSORS, start_mod=0)
+        plan, _ = self.check(str(self.root / "gem"), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["weight_copies"], 5 * PAGE)  # c, q.weight, q.scales, q.biases, d
+        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 5 * PAGE)
+
+    def test_kv_slope_and_capacity_search(self):
+        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])])
+        model = str(self.root / "q35")
+        plan, _ = self.check(model, "--capacity", "4096", "--memory-gib", "64", code=0)
+        self.assertEqual(plan["per_position"], 2 * 8 * 8 * 256 * 2)
+        self.assertEqual(plan["kv_bytes"], 16 * pg(8 * 4096 * 256 * 2))
+        last = 0
+        for gib in (4, 8, 12, 16, 24, 32):
+            plan, _ = self.check(model, "--capacity", "1024", "--memory-gib", str(gib))
+            tight, fits = plan["max_capacity_tight"], plan["max_capacity_fits"]
+            self.assertGreaterEqual(tight, fits)
+            self.assertGreaterEqual(tight, last, gib)
+            self.assertEqual(tight % 1024, 0)
+            last = tight
+            if tight:  # the plan at the reported capacity fits; the next does not
+                at, _ = self.check(model, "--capacity", str(tight), "--memory-gib", str(gib))
+                self.assertNotEqual(at["fit"], "does not fit")
+                if tight < 131072:
+                    past, r = self.check(model, "--capacity", str(tight + 1024),
+                                         "--memory-gib", str(gib))
+                    self.assertEqual(past["fit"], "does not fit")
+                    self.assertEqual(r.returncode, 1)
+        self.assertEqual(last, 131072)
+        plan, _ = self.check(model, "--memory-gib", "4", code=1)
+        self.assertEqual(plan["fit"], "does not fit")
+        # "fits" keeps an eighth of the 2.67 GiB working set free; "tight" uses it.
+        self.assertGreater(plan["max_capacity_fits"], 0)
+        self.assertLess(plan["max_capacity_fits"], plan["max_capacity_tight"])
+        ws = plan["hardware"]["working_set"]
+        at, _ = self.check(model, "--capacity", str(plan["max_capacity_fits"]), "--memory-gib", "4")
+        self.assertLessEqual(at["total"], ws - ws // 8)
+
+    def test_options_the_family_rejects(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        model = str(self.root / "nem")
+        for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "131201"],
+                     ["--chunk", "4096"], ["--kv-cache", "fp8"], ["--capacity", "0"],
+                     ["--chunk", "0"], ["--memory-gib", "inf"], ["--memory-gib", "16x"],
+                     ["--memory-gib", "1e300"]):
+            _, r = self.check(model, *args)
+            self.assertEqual(r.returncode, 2, args)
+        write_model(self.root / "gem", GEMMA, TENSORS)
+        gem = str(self.root / "gem")
+        _, r = self.check(gem, "--capacity", "40960", code=2)
+        self.assertIn("32768", r.stderr)
+        # The family default stops at the model's positions instead.
+        plan, _ = self.check(gem, "--memory-gib", "64", code=0)
+        self.assertEqual(plan["capacity"], 32768)
+        # Gemma has no NVFP4 KV; the server refuses it, and so does the plan.
+        _, r = self.check(gem, "--kv-cache", "nvfp4", code=2)
+        self.assertIn("bf16", r.stderr)
+        # The chunk never exceeds the capacity (gemma4.c clamps it).
+        small, _ = self.check(gem, "--capacity", "1000", "--memory-gib", "64", code=0)
+        self.assertEqual(small["chunk"], 2048)  # requested; scratch uses 1,000 rows
+        same, _ = self.check(gem, "--capacity", "1000", "--chunk", "1000", "--memory-gib", "64")
+        self.assertEqual(small["scratch"], same["scratch"])
+        r = subprocess.run([RUNNER, "check", "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("usage", r.stdout)
+
+    def test_unsupported_models_name_a_relative(self):
+        cases = (("qwen5_moe", "qwen4", "a newer version of"),
+                 ("gemma5", "gemma4", "a newer version of"),
+                 ("gemma3", "gemma4", "an older relative of"),
+                 ("qwen3", "qwen3_5", "an older relative of"),
+                 ("qwen3_asr", None, None), ("llama", None, None))
+        for model_type, nearest, relation in cases:
+            config = {"model_type": model_type}
+            write_model(self.root / model_type, config, [("language_model.w", "BF16", [64])])
+            plan, r = self.check(str(self.root / model_type), "--memory-gib", "16", code=3)
+            self.assertFalse(plan["supported"])
+            self.assertEqual(plan["nearest_family"], nearest, model_type)
+            self.assertEqual(plan.get("relation"), relation, model_type)
+            self.assertEqual(plan["weights_bytes"], 128)
+        # Without a readable index, the size comes from the files.
+        write_model(self.root / "odd", {"model_type": "odd"}, [("weird.w", "BF16", [64])],
+                    index=False)
+        plan, _ = self.check(str(self.root / "odd"), code=3)
+        self.assertGreater(plan["weights_bytes"], 128)
+        text = subprocess.run([RUNNER, "check", str(self.root / "qwen5_moe"), "--memory-gib", "16"],
+                              capture_output=True, text=True)
+        self.assertEqual(text.returncode, 3)
+        self.assertIn("a newer version of Qwen4", text.stdout)
+
+    def test_json_escapes_paths(self):
+        root = self.root / 'odd "name" \\ dir'
+        write_model(root, NEMOTRON, TENSORS)
+        plan, _ = self.check(str(root), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["model"], str(root))
+
+    def test_single_file_qwen35(self):
+        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])], index=False)
+        plan, _ = self.check(str(self.root / "q35"), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["family"], "qwen3_5")
+
+    def test_layer_lists_follow_the_engine(self):
+        # Nemotron-H: the engine reads hybrid_override_pattern, layers_block_type
+        # or layer_types, as letters or names (src/nemotron_h_config.c).
+        base = {k: v for k, v in NEMOTRON.items() if k != "layers_block_type"}
+        plans = set()
+        for key, value in (("layers_block_type", ["mamba", "attention", "moe"]),
+                           ("hybrid_override_pattern", "M*E"),
+                           ("layer_types", ["M", "*", "E"])):
+            write_model(self.root / key, {**base, key: value}, TENSORS)
+            plan, _ = self.check(str(self.root / key), "--memory-gib", "64", code=0)
+            plans.add((plan["kv_bytes"], plan["state"]))
+        self.assertEqual(len(plans), 1, plans)
+        write_model(self.root / "dense", {**base, "hybrid_override_pattern": "M-*"}, TENSORS)
+        _, r = self.check(str(self.root / "dense"), "--memory-gib", "64", code=2)
+        self.assertIn("block list", r.stderr)
+        # Qwen3.5 without layer_types: kinds from full_attention_interval.
+        text = {k: v for k, v in QWEN35["text_config"].items() if k != "layer_types"}
+        listed = {**QWEN35["text_config"],
+                  "layer_types": ["linear_attention", "linear_attention", "linear_attention",
+                                  "full_attention"] * 4}
+        plans = []
+        for name, config in (("q35_interval", {**text, "num_hidden_layers": 16}),
+                             ("q35_listed", listed)):
+            write_model(self.root / name, {**QWEN35, "text_config": config}, TENSORS)
+            plan, _ = self.check(str(self.root / name), "--memory-gib", "64", code=0)
+            plans.append((plan["kv_bytes"], plan["state"]))
+        self.assertEqual(plans[0], plans[1])
+        # head_dim falls back to hidden_size / num_attention_heads.
+        derived = {k: v for k, v in listed.items() if k != "head_dim"}
+        derived.update(hidden_size=2048, num_attention_heads=8)
+        write_model(self.root / "q35_hd", {**QWEN35, "text_config": derived}, TENSORS)
+        plan, _ = self.check(str(self.root / "q35_hd"), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["kv_bytes"], plans[1][0])
+        # A loop sidecar repeats layers 4-11 (two full, six linear) at depth 2,
+        # adds its files and caps positions at the initial state's rows.
+        looped = self.root / "q35_loop"
+        write_model(looped, {**QWEN35, "text_config": {**derived, "num_hidden_layers": 16}}, TENSORS)
+        (looped / "loop").mkdir()
+        (looped / "loop" / "config.json").write_text(json.dumps({"layout": [4, 8, 4], "depth": 2}))
+        for name, shape in (("weights", [64, 64]), ("initial_state", [1000, 64])):
+            raw = json.dumps({"initial_state" if name == "initial_state" else "projection.weight":
+                              {"dtype": "BF16", "shape": shape,
+                               "data_offsets": [0, 2 * shape[0] * shape[1]]}}).encode()
+            (looped / "loop" / f"{name}.safetensors").write_bytes(
+                struct.pack("<Q", len(raw)) + raw + bytes(2 * shape[0] * shape[1]))
+        base, _ = self.check(str(self.root / "q35_hd"), "--capacity", "1000", "--memory-gib", "64",
+                             code=0)
+        loop, _ = self.check(str(looped), "--memory-gib", "64", code=0)
+        self.assertEqual(loop["capacity"], 1000)
+        self.assertEqual(loop["max_capacity_fits"], 1000)
+        self.assertEqual(loop["kv_bytes"] * 4, base["kv_bytes"] * 6)
+        self.assertGreater(loop["state"], base["state"])
+        self.assertGreater(loop["weights"], base["weights"])
+        self.assertGreater(loop["scratch"], base["scratch"])
+        _, r = self.check(str(looped), "--capacity", "2000", "--memory-gib", "64", code=2)
+        (looped / "loop" / "initial_state.safetensors").unlink()
+        _, r = self.check(str(looped), "--memory-gib", "64", code=2)
+        self.assertIn("missing", r.stderr)
+        # --mtp 0 turns drafting off; it is not a usage error.
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        self.check(str(self.root / "nem"), "--mtp", "0", "--memory-gib", "64", code=0)
+
+    def test_engine_checks_run_first(self):
+        # A Nemotron-H config the adapter refuses (no 4-bit weights) is not
+        # reported as runnable, however much memory there is.
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        r = subprocess.run([RUNNER, "check", str(self.root / "nem"), "--memory-gib", "512"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("would refuse", r.stderr)
+
+    def test_scratch_follows_the_widths(self):
+        # Nemotron-H expert buffers grow with moe_intermediate_size (src/nemotron_h.c).
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        write_model(self.root / "wide", dict(NEMOTRON, moe_intermediate_size=8192), TENSORS)
+        args = ("--memory-gib", "512", "--chunk", "2048")
+        base, _ = self.check(str(self.root / "nem"), *args, code=0)
+        wide, _ = self.check(str(self.root / "wide"), *args, code=0)
+        self.assertGreater(wide["scratch"], base["scratch"] + 2 * 2048 * 6 * (8192 - 1856) * 2)
+
+    def test_scratch_limit(self):
+        # The engines refuse graph scratch past 6 GiB, however much memory there is.
+        text = dict(QWEN35["text_config"], intermediate_size=524288)
+        write_model(self.root / "wide", dict(QWEN35, text_config=text), TENSORS)
+        plan, r = self.check(str(self.root / "wide"), "--memory-gib", "512", "--gpu-family", "10",
+                             code=1)
+        self.assertGreater(plan["scratch"], 6 << 30)
+        self.assertEqual(plan["fit"], "does not fit")
+        r = subprocess.run([RUNNER, "check", str(self.root / "wide"), "--memory-gib", "512",
+                            "--gpu-family", "10"], capture_output=True, text=True)
+        self.assertIn("past the engine's 6 GiB limit", r.stdout)
+        small, _ = self.check(str(self.root / "wide"), "--memory-gib", "512", "--gpu-family", "10",
+                              "--chunk", "256", code=0)
+        self.assertLess(small["scratch"], 6 << 30)
+
+    def linked_copy(self, model, name, change):
+        # The checkpoint's files linked into a new folder with config.json edited.
+        out = self.root / name
+        out.mkdir()
+        for f in Path(model).iterdir():
+            if f.name != "config.json":
+                (out / f.name).symlink_to(f.resolve())
+        config = json.loads(Path(model, "config.json").read_text())
+        change(config)
+        (out / "config.json").write_text(json.dumps(config))
+        return out
+
+    def test_sidecar_and_config_checks_match_the_loaders(self):
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        def run(model, *args):
+            return subprocess.run([RUNNER, "check", str(model), *args], capture_output=True,
+                                  text=True, env=env)
+        inkling = os.environ.get("QUENCH_TEST_INKLING2", str(
+            Path.home() / "models/lmstudio-community/Inkling-2-Mini-MLX-4bit"))
+        qwen4 = os.environ.get("QUENCH_TEST_QWEN4", str(
+            Path.home() / ".quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"))
+        ran = False
+        if Path(inkling, "mtp.safetensors").exists():
+            ran = True
+            def markov(config):
+                text = config.get("text_config", config)
+                mtp = text.get("mtp_config") or config["mtp_config"]
+                mtp["markov_head_type"] = "lstm"
+            bad = self.linked_copy(inkling, "inkling", markov)
+            r = run(bad)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("unsupported DSpark mtp_config", r.stderr)
+            self.assertEqual(run(bad, "--no-dspark").returncode, 0)
+            # A sidecar without the CPU-read fuse_weight (sparse payload, same offsets).
+            fused = self.linked_copy(inkling, "inkling-fuse", lambda config: None)
+            source = Path(inkling, "mtp.safetensors")
+            with open(source, "rb") as f:
+                n = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(n))
+            payload = source.stat().st_size - 8 - n
+            header.pop("fuse_weight")
+            text = json.dumps(header).encode()
+            (fused / "mtp.safetensors").unlink()
+            with open(fused / "mtp.safetensors", "wb") as f:
+                f.write(struct.pack("<Q", len(text)) + text)
+                f.truncate(8 + len(text) + payload)
+            r = run(fused)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("fuse_weight", r.stderr)
+        if Path(qwen4, "config.json").exists():
+            ran = True
+            def wider(config):
+                config.get("text_config", config)["hidden_size"] = 4096
+            r = run(self.linked_copy(qwen4, "qwen4", wider))
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("unsupported Qwen4 configuration: hidden_size", r.stderr)
+        if not ran:
+            self.skipTest("no Inkling-2 or Qwen4 checkpoint")
+
+    def test_gpu_family_gate(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        model = str(self.root / "nem")
+        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "9", code=1)
+        self.assertEqual(plan["fit"], "fits")
+        self.assertEqual(plan["gpu"], "unsupported")
+        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "10", code=0)
+        self.assertEqual(plan["gpu"], "supported")
+        plan, _ = self.check(model, "--memory-gib", "64", code=0)
+        self.assertEqual(plan["gpu"], "unchecked")
+
+    def test_small_macs_keep_room(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "8")
+        self.assertEqual(plan["hardware"]["working_set"], 8 * 2**30 // 3 * 2)
+        self.assertEqual(plan["fit"], "fits")
+
+    def test_qwen4_capacity_follows_the_server(self):
+        model = os.environ.get("QUENCH_TEST_QWEN4",
+                               str(Path.home() / ".quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"))
+        if not Path(model, "config.json").exists():
+            self.skipTest("no Qwen4 checkpoint (set QUENCH_TEST_QWEN4)")
+        def cap(*args, env=None):
+            r = subprocess.run([RUNNER, "check", model, "--json", *args], capture_output=True,
+                               text=True, env=env)
+            return json.loads(r.stdout)
+        big = ("--memory-gib", "64", "--gpu-family", "10")
+        self.assertEqual(cap(*big, "--kv-cache", "nvfp4")["capacity"], 131072)
+        self.assertEqual(cap(*big, "--kv-cache", "bf16")["capacity"], 65536)
+        self.assertEqual(cap("--memory-gib", "32", "--gpu-family", "10", "--kv-cache", "nvfp4")
+                         ["capacity"], 65536)  # weights > working set - 3 GiB
+        self.assertEqual(cap("--memory-gib", "64", "--kv-cache", "nvfp4")["capacity"], 65536)
+        env = dict(os.environ, QUENCH_KV_CACHE="nvfp4")
+        plan = cap(*big, env=env)
+        self.assertEqual((plan["kv"], plan["capacity"]), ("nvfp4", 131072))
+        env.pop("QUENCH_KV_CACHE")
+        self.assertEqual(cap(*big, env=env)["kv"], "bf16")
+        # A DFlash2 draft the loader would refuse is a draft error (exit 2).
+        draft = self.root / "draft"
+        write_model(draft, {"model_type": "dflash"}, [("fc.weight", "BF16", [2048, 10240])],
+                    index=False)
+        r = subprocess.run([RUNNER, "check", model, "--dflash", str(draft)], capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("dflash_config", r.stderr)
+
+    def test_this_machine(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        plan, _ = self.check(str(self.root / "nem"))
+        self.assertTrue(plan["hardware"]["measured"])
+        self.assertGreater(plan["hardware"]["memory"], 0)
+        if sys.platform == "darwin":
+            self.assertGreaterEqual(plan["hardware"]["apple_family"], 7)
+            self.assertNotEqual(plan["gpu"], "unchecked")
+        else:
+            # A host without Metal cannot run the engine (src/hardware_portable.c).
+            self.assertEqual(plan["gpu"], "unsupported")
+
+
+if __name__ == "__main__":
+    unittest.main()

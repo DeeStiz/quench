@@ -46,6 +46,9 @@ typedef struct qd_checkpoint qd_checkpoint;
 // failure, with a message in error.
 qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
                                   size_t error_size);
+// The same for a checkpoint without an index: one model.safetensors.
+qd_checkpoint *qd_checkpoint_open_single(const char *directory, char *error,
+                                         size_t error_size);
 void qd_checkpoint_close(qd_checkpoint *c);
 
 uint32_t qd_checkpoint_count(const qd_checkpoint *c);

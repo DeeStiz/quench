@@ -11,6 +11,7 @@
 
 #include <jansson.h>
 
+#include "check.h"
 #include "checkpoint.h"
 
 static const char *const labels[] = {"backbone", "mtp", "ple", "vision", "audio"};
@@ -30,8 +31,11 @@ int main(int argc, char **argv)
         err(1, "build quench-tune with make all");
     }
 #endif
+    if (argc >= 2 && !strcmp(argv[1], "check"))
+        return quench_check_main(argc, argv);
     if (argc != 3 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "backbone-manifest")))
         errx(2, "usage: quench {inspect|backbone-manifest} CHECKPOINT"
+                "\n       quench check MODEL [--help]"
 #ifdef __APPLE__
                 "\n       quench hardware | tune [--help]"
 #endif

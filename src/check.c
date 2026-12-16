@@ -1,0 +1,347 @@
+// quench check MODEL: which family a model is, what it can do, and whether
+// (and with how much context) it runs on this Mac. Reads config.json and
+// safetensors headers only.
+#include "check.h"
+
+#include "checkpoint.h"
+#include "hardware.h"
+#include "model_family.h"
+#include "model_plan.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <dirent.h>
+#include <jansson.h>
+#include <sys/stat.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GiB (1024.0 * 1024.0 * 1024.0)
+
+static int usage(FILE *out, int status) {
+  fputs("usage: quench check MODEL [--capacity N] [--chunk N] [--kv-cache bf16|nvfp4]\n"
+        "                    [--mtp N] [--dflash DIR] [--no-dspark]\n"
+        "                    [--memory-gib G [--gpu-family N]] [--json]\n"
+        "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory.\n"
+        "  Exit status: 0 fits, 1 does not fit or this GPU cannot run Quench,\n"
+        "  2 usage or an option the family rejects, 3 unsupported or unreadable model.\n",
+        out);
+  return status;
+}
+
+// A finite memory size from 1/16 GiB to 16 TiB.
+static int parse_gib(const char *s, double *out) {
+  char *end;
+  double v = strtod(s, &end);
+  if (!*s || *end || !isfinite(v) || v < 0.0625 || v > 16384)
+    return 0;
+  *out = v;
+  return 1;
+}
+
+static int parse_uint(const char *s, uint32_t max, uint32_t *out) {
+  char *end;
+  unsigned long v = strtoul(s, &end, 10);
+  if (!*s || *end || *s == '-' || !v || v > max)
+    return -1;
+  *out = (uint32_t)v;
+  return 0;
+}
+
+// Letters only, so "qwen5_moe" and "qwen4_moe" compare equal.
+static void letters(const char *s, char *out, size_t size) {
+  size_t n = 0;
+  for (; s && *s && n + 1 < size; ++s)
+    if (isalpha((unsigned char)*s))
+      out[n++] = (char)tolower((unsigned char)*s);
+  out[n] = 0;
+}
+
+// A model_type's version: its first number, with a following "_5" or ".5"
+// as the fraction (qwen3_5 is 3.5); -1 without one.
+static double version(const char *s) {
+  while (s && *s && !isdigit((unsigned char)*s))
+    ++s;
+  if (!s || !*s)
+    return -1;
+  char *end;
+  double v = strtod(s, &end);
+  if ((*end == '_' || *end == '.') && isdigit((unsigned char)end[1]) && !isdigit((unsigned char)end[2]))
+    v += (end[1] - '0') / 10.0;
+  return v;
+}
+
+// The supported family whose model_type has the same name apart from its
+// version ("qwen5_moe" and "qwen4_moe"). *relation is "a newer version of",
+// "an older relative of" or "a variant of".
+static const qd_model_family *nearest(const char *model_type, const char **relation) {
+  char want[64], have[64];
+  letters(model_type, want, sizeof want);
+  if (!*want)
+    return NULL;
+  for (uint32_t i = 0; i < qd_family_count(); ++i) {
+    const qd_model_family *f = qd_family_at(i);
+    for (uint32_t j = 0; j < f->match_count; ++j) {
+      const char *type = f->matches[j].model_type && f->matches[j].model_type != QD_ABSENT
+                             ? f->matches[j].model_type
+                             : f->matches[j].text_model_type;
+      if (!type || type == QD_ABSENT)
+        continue;
+      letters(type, have, sizeof have);
+      if (strcmp(want, have))
+        continue;
+      double a = version(model_type), b = version(type);
+      *relation = a > b ? "a newer version of" : a < b ? "an older relative of" : "a variant of";
+      return f;
+    }
+  }
+  return NULL;
+}
+
+static void capability_list(uint32_t caps, char *out, size_t size) {
+  static const struct {
+    uint32_t bit;
+    const char *name;
+  } names[] = {{QD_CAP_CHAT, "chat"},       {QD_CAP_TOOLS, "tools"},
+               {QD_CAP_IMAGE, "images"},    {QD_CAP_AUDIO, "audio"},
+               {QD_CAP_VIDEO, "video"},     {QD_CAP_MTP, "MTP drafts"},
+               {QD_CAP_DFLASH, "DFlash2"},  {QD_CAP_DSPARK, "DSpark"},
+               {QD_CAP_COPIES, "copy drafts"}, {QD_CAP_NVFP4, "NVFP4 KV cache"},
+               {QD_CAP_REUSE, "prefix reuse"}, {QD_CAP_PARK, "parking"}};
+  size_t n = 0;
+  out[0] = 0;
+  for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
+    if (caps & names[i].bit)
+      n += (size_t)snprintf(out + n, n < size ? size - n : 0, "%s%s", n ? ", " : "",
+                            names[i].name);
+}
+
+static void describe_hardware(const qd_hardware *hw) {
+  printf("  Mac: %s%s%.0f GiB %s memory", hw->gpu[0] ? hw->gpu : "", hw->gpu[0] ? ", " : "",
+         (double)hw->memory / GiB, hw->unified ? "unified" : "");
+  if (hw->apple_family)
+    printf(", Apple GPU family %u", hw->apple_family);
+  printf(", GPU working set %.1f GiB%s\n", (double)qd_hardware_gpu_limit(hw) / GiB,
+         hw->measured && hw->working_set ? "" : " (estimated)");
+}
+
+// Safetensors bytes in a directory, for checkpoints the index cannot read.
+static uint64_t safetensors_bytes(const char *dir) {
+  char path[4096];
+  uint64_t total = 0;
+  DIR *d = opendir(dir);
+  for (struct dirent *e; d && (e = readdir(d));) {
+    size_t n = strlen(e->d_name);
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    if (n > 12 && !strcmp(e->d_name + n - 12, ".safetensors") && !stat(path, &st) &&
+        S_ISREG(st.st_mode))
+      total += (uint64_t)st.st_size;
+  }
+  if (d)
+    closedir(d);
+  return total;
+}
+
+// An unsupported model: what it resembles and whether its weights would fit.
+static int unsupported(const char *dir, const char *reason, const qd_hardware *hw, int json) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  json_t *config = json_load_file(path, 0, NULL);
+  const char *type = json_string_value(json_object_get(config, "model_type"));
+  const char *text_type = json_string_value(
+      json_object_get(json_object_get(config, "text_config"), "model_type"));
+  const char *relation = NULL;
+  const qd_model_family *f = type ? nearest(type, &relation) : NULL;
+  if (!f && text_type)
+    f = nearest(text_type, &relation);
+  qd_arch chat = config ? qd_chat_family_of_config(config) : QD_ARCH_UNKNOWN;
+  const qd_model_family *speaks = chat != QD_ARCH_UNKNOWN ? qd_family(chat) : NULL;
+  char error[512];
+  qd_checkpoint *c = qd_checkpoint_open(dir, error, sizeof error);
+  if (!c)
+    c = qd_checkpoint_open_single(dir, error, sizeof error);
+  uint64_t weights = c ? qd_checkpoint_payload(c, QD_BACKBONE) + qd_checkpoint_payload(c, QD_MTP)
+                       : safetensors_bytes(dir);
+  qd_checkpoint_close(c);
+  if (json) {
+    json_t *out = json_pack("{s:b,s:s,s:s?,s:s?,s:s?,s:s?,s:I}", "supported", 0, "model", dir,
+                            "model_type", type, "nearest_family", f ? f->name : NULL,
+                            "relation", relation, "chat_format", speaks ? speaks->name : NULL,
+                            "weights_bytes", (json_int_t)weights);
+    if (out)
+      json_dumpf(out, stdout, JSON_COMPACT), puts("");
+    json_decref(out);
+    json_decref(config);
+    return 3;
+  }
+  printf("%s: not supported\n  %s\n", dir, reason);
+  if (f)
+    printf("  It is %s %s; running it needs an adapter (docs/adding-a-model.md).\n", relation,
+           f->display_name);
+  else if (speaks)
+    printf("  It shares %s's chat format but needs its own engine.\n", speaks->display_name);
+  if (weights) {
+    uint64_t limit = qd_hardware_gpu_limit(hw);
+    printf("  Its weights are %.1f GiB, which %s this Mac's %.1f GiB GPU working set.\n",
+           (double)weights / GiB, weights < limit ? "would fit within" : "exceeds",
+           (double)limit / GiB);
+  }
+  json_decref(config);
+  return 3;
+}
+
+static void print_plan(const qd_memory_plan *p) {
+  printf("  Engine: capacity %u, chunk %u, KV %s, drafts %s\n", p->capacity, p->chunk,
+         p->kv_nvfp4 ? "NVFP4" : "BF16", p->drafts);
+  printf("  Metal memory: %.2f GiB (weights %.2f, of which copies %.2f; drafts %.2f; "
+         "state %.2f; KV %.2f; scratch %.2f)\n",
+         (double)p->total / GiB, (double)p->weights / GiB, (double)p->weight_copies / GiB,
+         (double)p->draft_weights / GiB, (double)p->state / GiB, (double)p->kv / GiB,
+         (double)p->scratch / GiB);
+  if (p->host_bytes)
+    printf("  Read from disk as needed: %.2f GiB of memory-mapped tables\n",
+           (double)p->host_bytes / GiB);
+  if (p->weight_duplicates * 20 > p->weights)
+    printf("  Note: %.2f GiB of tensors sit at unaligned file offsets and are both mapped and\n"
+           "  copied, so they count twice. A checkpoint saved with 16-byte-aligned tensors\n"
+           "  would need that much less.\n",
+           (double)p->weight_duplicates / GiB);
+}
+
+static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit, int gpu,
+                       uint32_t fits, uint32_t tight, const qd_hardware *hw) {
+  const qd_model_family *f = qd_family(p->arch);
+  json_t *out = json_pack(
+      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
+      "s:s,s:s,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:s}}",
+      "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
+      (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", p->kv_nvfp4 ? "nvfp4" : "bf16",
+      "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
+      (json_int_t)p->weight_copies, "weight_duplicates", (json_int_t)p->weight_duplicates,
+      "draft_weights", (json_int_t)p->draft_weights, "state", (json_int_t)p->state, "kv_bytes",
+      (json_int_t)p->kv, "scratch", (json_int_t)p->scratch, "total", (json_int_t)p->total,
+      "per_position", (json_int_t)p->per_position, "largest_buffer",
+      (json_int_t)p->largest_buffer, "host_bytes", (json_int_t)p->host_bytes, "disk_bytes",
+      (json_int_t)p->disk_bytes, "fit", qd_fit_name(fit), "gpu",
+      gpu > 0 ? "supported" : gpu == 0 ? "unsupported" : "unchecked", "max_capacity_fits",
+      (json_int_t)fits, "max_capacity_tight", (json_int_t)tight, "hardware", "memory",
+      (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
+      (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
+      hw->measured, "gpu", hw->gpu);
+  if (out)
+    json_dumpf(out, stdout, JSON_COMPACT), puts("");
+  json_decref(out);
+}
+
+int quench_check_main(int argc, char **argv) {
+  if (argc < 3 || !strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))
+    return usage(argc < 3 ? stderr : stdout, argc < 3 ? 2 : 0);
+  if (argv[2][0] == '-')
+    return usage(stderr, 2);
+  const char *dir = argv[2];
+  qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1};
+  int json = 0;
+  double memory_gib = 0;
+  uint32_t family = 0, depth;
+  for (int i = 3; i < argc; ++i) {
+    const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+    if (!strcmp(a, "--json"))
+      json = 1;
+    else if (!strcmp(a, "--no-dspark"))
+      o.no_dspark = 1;
+    else if (!v)
+      return usage(stderr, 2);
+    else if (!strcmp(a, "--capacity") && !parse_uint(v, UINT32_MAX, &o.capacity))
+      ++i;
+    else if (!strcmp(a, "--chunk") && !parse_uint(v, 2048, &o.chunk))
+      ++i;
+    else if (!strcmp(a, "--mtp") && (!strcmp(v, "0") ? (depth = 0, 1) : !parse_uint(v, 3, &depth)))
+      o.mtp_depth = (int)depth, ++i;
+    else if (!strcmp(a, "--kv-cache") && (!strcmp(v, "bf16") || !strcmp(v, "nvfp4")))
+      o.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
+    else if (!strcmp(a, "--dflash"))
+      o.dflash_dir = v, ++i;
+    else if (!strcmp(a, "--memory-gib") && parse_gib(v, &memory_gib))
+      ++i;
+    else if (!strcmp(a, "--gpu-family") && !parse_uint(v, 64, &family))
+      ++i;
+    else
+      return usage(stderr, 2);
+  }
+  qd_hardware hw;
+  if (memory_gib > 0)
+    qd_hardware_assume(&hw, (uint64_t)(memory_gib * GiB));
+  else if (qd_hardware_probe(&hw)) {
+    fputs("cannot read this machine's memory; pass --memory-gib\n", stderr);
+    return 3;
+  }
+  if (family)
+    hw.apple_family = family;
+  o.hardware = &hw;
+
+  char error[1024];
+  qd_plan_context *c = qd_plan_open(dir, error, sizeof error);
+  if (!c) {
+    char probe[64];
+    if (qd_detect_arch(dir, probe, sizeof probe) == QD_ARCH_UNKNOWN)
+      return unsupported(dir, error, &hw, json);
+    fprintf(stderr, "%s\n", error);
+    return 3;
+  }
+  qd_memory_plan p;
+  if (qd_plan_eval(c, &o, &p, error, sizeof error)) {
+    fprintf(stderr, "%s\n", error);
+    qd_plan_close(c);
+    return 2;
+  }
+  qd_fit fit = qd_plan_fit(&p, &hw);
+  int gpu = qd_hardware_runs_engine(&hw);
+  uint32_t fits = qd_plan_max_capacity(c, &o, &hw, QD_FIT_YES);
+  uint32_t tight = qd_plan_max_capacity(c, &o, &hw, QD_FIT_TIGHT);
+  if (json) {
+    print_json(dir, &p, fit, gpu, fits, tight, &hw);
+  } else {
+    const qd_model_family *f = qd_family(p.arch);
+    char caps[256];
+    capability_list(qd_capabilities(p.arch), caps, sizeof caps);
+    printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
+    describe_hardware(&hw);
+    print_plan(&p);
+    uint64_t limit = qd_hardware_gpu_limit(&hw);
+    if (gpu == 0 && !hw.apple_family)
+      printf("  This Mac's GPU (%s) is not an Apple GPU: the engine needs Apple family %u\n"
+             "  (M5-class) or newer. The memory figures below are for reference.\n",
+             hw.gpu[0] ? hw.gpu : "no Metal device", QD_MIN_APPLE_FAMILY);
+    else if (gpu == 0)
+      printf("  This GPU (Apple family %u) cannot run Quench yet: the engine needs family %u\n"
+             "  (M5-class) or newer. The memory figures below are for reference.\n",
+             hw.apple_family, QD_MIN_APPLE_FAMILY);
+    else if (gpu < 0)
+      printf("  GPU family not checked (pass --gpu-family N; the engine needs %u or newer).\n",
+             QD_MIN_APPLE_FAMILY);
+    if (fit == QD_FIT_NO && p.scratch > qd_plan_scratch_limit())
+      printf("  Does not fit: graph scratch needs %.1f GiB, past the engine's %.0f GiB limit;\n"
+             "  a smaller --chunk needs less.\n",
+             (double)p.scratch / GiB, (double)qd_plan_scratch_limit() / GiB);
+    else if (fit == QD_FIT_NO)
+      printf("  Does not fit: needs %.1f GiB of a %.1f GiB GPU working set.\n",
+             (double)p.total / GiB, (double)limit / GiB);
+    else
+      printf("  %s: %.1f GiB of the GPU working set left%s.\n",
+             fit == QD_FIT_YES ? "Fits" : "Fits tightly", (double)(limit - p.total) / GiB,
+             fit == QD_FIT_TIGHT ? ", less than an eighth: little room for other GPU work" : "");
+    if (fits)
+      printf("  Longest context with room to spare: %u positions\n", fits);
+    if (tight > fits)
+      printf("  Longest context that fits at all: %u positions\n", tight);
+    if (!tight)
+      printf("  No context length fits with these settings%s.\n",
+             p.kv_nvfp4 || !(qd_capabilities(p.arch) & QD_CAP_NVFP4)
+                 ? ""
+                 : "; try --kv-cache nvfp4");
+  }
+  qd_plan_close(c);
+  return fit == QD_FIT_NO || gpu == 0;
+}

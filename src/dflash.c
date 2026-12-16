@@ -75,70 +75,14 @@ static int read_exact(int fd, void *buf, size_t n, uint64_t off) {
   return 0;
 }
 
-static int decode_config(const json_t *root, const char *path, qd_dflash *df,
-                         char *error, size_t size) {
-  int status = 0;
-  json_int_t hidden = json_integer_value(json_object_get(root, "hidden_size"));
-  json_int_t inter = json_integer_value(json_object_get(root, "intermediate_size"));
-  json_int_t layers = json_integer_value(json_object_get(root, "num_hidden_layers"));
-  json_int_t q_heads = json_integer_value(json_object_get(root, "num_attention_heads"));
-  json_int_t kv_heads = json_integer_value(json_object_get(root, "num_key_value_heads"));
-  json_int_t head_dim = json_integer_value(json_object_get(root, "head_dim"));
-  json_int_t vocab = json_integer_value(json_object_get(root, "vocab_size"));
-  json_int_t win = json_integer_value(json_object_get(root, "sliding_window"));
-  json_t *gemma = json_object_get(root, "use_gemma_norm");
-  json_t *causal = json_object_get(root, "is_causal");
-  json_t *dcfg = json_object_get(root, "dflash_config");
-  if (!json_is_object(dcfg))
-    return fail(error, size, "%s: missing dflash_config", path);
-  json_int_t block = json_integer_value(json_object_get(dcfg, "block_size"));
-  json_t *mask = json_object_get(dcfg, "mask_token_id");
-  json_int_t mask_id = json_integer_value(mask);
-  json_int_t conv_k = json_integer_value(json_object_get(dcfg, "conv_kernel_size"));
-  json_int_t conv_g = json_integer_value(json_object_get(dcfg, "conv_group_size"));
-  json_int_t rank = json_integer_value(json_object_get(dcfg, "selector_rank"));
-  json_int_t topk = json_integer_value(json_object_get(dcfg, "selector_top_k"));
-  json_t *taps = json_object_get(dcfg, "target_layer_ids");
-
-  if (hidden != 2048 || inter != 6144 || layers != QD_DFLASH_LAYERS ||
-      q_heads != 16 || kv_heads != 2 || head_dim != 128 || vocab != 248320 ||
-      win != QD_DFLASH_WINDOW || block != QD_DFLASH_BLOCK || conv_k != 2 ||
-      conv_g != 16 || rank != QD_DFLASH_RANK || topk != QD_DFLASH_TOPK ||
-      (gemma && !json_is_false(gemma)) || (causal && !json_is_true(causal)) ||
-      !json_is_integer(mask) || mask_id < 0 || mask_id >= vocab ||
-      json_array_size(taps) != QD_DFLASH_TAPS) {
-    status = fail(error, size, "%s: unsupported DFlash2 configuration", path);
-  } else {
-    df->vocab_size = (uint32_t)vocab;
-    df->mask_token_id = (uint32_t)mask_id;
-    uint64_t seen = 0;
-    for (uint32_t i = 0; i < QD_DFLASH_TAPS; ++i) {
-      json_t *id = json_array_get(taps, i);
-      json_int_t lid = json_integer_value(id);
-      // SGLang Qwen3VLForConditionalGeneration.set_dflash_layers_to_capture
-      // maps each 0-based layer output ID `lid` to entry of layer `lid + 1`.
-      // The graph writes one tap per layer. A duplicate leaves a slot unwritten.
-      if (!json_is_integer(id) || lid < 0 || lid >= 39 || (seen & (1ull << lid))) {
-        status = fail(error, size, "%s: invalid target_layer_ids[%u]", path, i);
-        break;
-      }
-      seen |= 1ull << lid;
-      df->tap_layers[i] = (uint32_t)(lid + 1);
-    }
-  }
-  return status;
-}
-
 static int parse_config(const char *dir, qd_dflash *df, char *error, size_t size) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", dir);
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  if (!root)
-    return fail(error, size, "%s: %s", path, je.text);
-  int status = decode_config(root, path, df, error, size);
-  json_decref(root);
-  return status;
+  qd_dflash_info info = {0};
+  if (qd_dflash_read_config(dir, &info, error, size))
+    return -1;
+  df->vocab_size = info.vocab_size;
+  df->mask_token_id = info.mask_token_id;
+  memcpy(df->tap_layers, info.tap_layers, sizeof df->tap_layers);
+  return 0;
 }
 
 static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
@@ -147,34 +91,6 @@ static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
   if (!dst || read_exact(fd, dst, bytes, offset) || stage_seal_buffer((unsigned)h))
     return -1;
   return h;
-}
-
-static int dflash_layout(const char *name, json_t *tensor) {
-  static const qd_draft_layout layouts[] = {
-      {"candidate_selector.predecessor_codebook", 248320, QD_DFLASH_RANK, 0},
-      {"candidate_selector.successor_codebook", 248320, QD_DFLASH_RANK, 0},
-      {"candidate_selector.hidden_projection.weight", QD_DFLASH_RANK, 2048, 0},
-      {"fc.weight", 2048, QD_DFLASH_TAPS * 2048, 0},
-      {"norm.weight", 2048, 0, 0},
-      {"hidden_norm.weight", 2048, 0, 0},
-      {"input_layernorm.weight", 2048, 0, 0},
-      {"post_attention_layernorm.weight", 2048, 0, 0},
-      {"attention_conv.base_kernel", 2, 2, 2048},
-      {"mlp_conv.base_kernel", 2, 2, 2048},
-      {"attention_conv.kernel_projection.weight", 512, 2048, 0},
-      {"mlp_conv.kernel_projection.weight", 512, 2048, 0},
-      {"self_attn.q_proj.weight", 2048, 2048, 0},
-      {"self_attn.k_proj.weight", 256, 2048, 0},
-      {"self_attn.v_proj.weight", 256, 2048, 0},
-      {"self_attn.o_proj.weight", 2048, 2048, 0},
-      {"self_attn.q_norm.weight", 128, 0, 0},
-      {"self_attn.k_norm.weight", 128, 0, 0},
-      {"mlp.gate_proj.weight", 6144, 2048, 0},
-      {"mlp.up_proj.weight", 6144, 2048, 0},
-      {"mlp.down_proj.weight", 2048, 6144, 0},
-      {0},
-  };
-  return qd_matches_draft_layout(layouts, name, tensor);
 }
 
 qd_dflash *qd_dflash_open(const char *directory, char *error, size_t error_size) {
@@ -252,7 +168,7 @@ qd_dflash *qd_dflash_open(const char *directory, char *error, size_t error_size)
     uint64_t o0, o1;
     int invalid = qd_draft_range(key, val, file_size - base, &o0, &o1,
                                  error, error_size);
-    if (!invalid && !dflash_layout(raw, val))
+    if (!invalid && !qd_dflash_layout(raw, val))
       invalid = fail(error, error_size, "%s: unexpected DFlash2 shape for %s", path, key);
     if (invalid) {
       json_decref(hdr);

@@ -457,6 +457,57 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
   return c;
 }
 
+qd_checkpoint *qd_checkpoint_open_single(const char *directory, char *error,
+                                         size_t error_size) {
+  context x = {error, error_size};
+  if (error_size)
+    error[0] = 0;
+  const char *name = "model.safetensors";
+  qd_checkpoint *c = calloc(1, sizeof *c);
+  if (!c) {
+    bad(&x, "out of memory");
+    return NULL;
+  }
+  c->directory = open(directory, O_RDONLY | O_DIRECTORY);
+  if (c->directory < 0) {
+    bad(&x, "%s: %s", directory, strerror(errno));
+    qd_checkpoint_close(c);
+    return NULL;
+  }
+  uint64_t size, header_size = 0;
+  unsigned char prefix[8];
+  int fd = open_file(&x, c->directory, name, &size);
+  json_t *header = NULL;
+  if (fd >= 0 && size >= sizeof prefix && !read_exact(&x, fd, prefix, sizeof prefix, name)) {
+    for (unsigned i = 0; i < 8; ++i)
+      header_size |= (uint64_t)prefix[i] << (i * 8);
+    header = header_size <= size - sizeof prefix ? read_object(&x, fd, header_size, name)
+                                                 : NULL;
+  }
+  if (fd >= 0)
+    close(fd);
+  json_t *map = header ? json_object() : NULL;
+  const char *key;
+  json_t *value;
+  json_object_foreach(header, key, value) {
+    if (map && strcmp(key, "__metadata__") &&
+        json_object_set_new(map, key, json_string(name)) < 0) {
+      json_decref(map);
+      map = NULL;
+    }
+  }
+  json_decref(header);
+  int status = map && json_object_size(map)
+                   ? index_shards(&x, c, map)
+                   : bad(&x, "%s: no readable tensors", name);
+  json_decref(map);
+  if (status) {
+    qd_checkpoint_close(c);
+    return NULL;
+  }
+  return c;
+}
+
 void qd_checkpoint_close(qd_checkpoint *c) {
   if (!c)
     return;

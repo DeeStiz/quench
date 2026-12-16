@@ -187,76 +187,7 @@ static int copy_aligned(int fd, uint64_t offset, uint64_t bytes) {
   return h;
 }
 
-static uint32_t positive_dimension(const json_t *config, const char *key) {
-  json_int_t n = json_integer_value(json_object_get(config, key));
-  return n > 0 && n <= UINT32_MAX ? (uint32_t)n : 0;
-}
-
-static int decode_config(const json_t *root, qd_dspark *ds,
-                         const qd_dspark_lm *lm, char *error, size_t esz) {
-  json_t *tc = json_object_get(root, "text_config");
-  json_t *mtp = json_is_object(tc) ? json_object_get(tc, "mtp_config") : NULL;
-  if (!json_is_object(mtp))
-    mtp = json_object_get(root, "mtp_config");
-  if (!json_is_object(mtp))
-    return 1; // no mtp_config -> optional absent
-
-  const char *mh_type = json_string_value(json_object_get(mtp, "markov_head_type"));
-  ds->hidden = positive_dimension(mtp, "hidden_size");
-  ds->inter = positive_dimension(mtp, "intermediate_size");
-  ds->num_layers = positive_dimension(mtp, "num_hidden_layers");
-  ds->n_heads = positive_dimension(mtp, "num_attention_heads");
-  ds->n_kv = positive_dimension(mtp, "num_key_value_heads");
-  ds->head_dim = positive_dimension(mtp, "head_dim");
-  ds->block_size = positive_dimension(mtp, "block_size");
-  ds->rank = positive_dimension(mtp, "markov_rank");
-  ds->window = positive_dimension(mtp, "sliding_window_size");
-  ds->eps = (float)json_number_value(json_object_get(mtp, "rms_norm_eps"));
-  ds->rope_theta = (float)json_number_value(json_object_get(mtp, "rope_theta"));
-  ds->unpadded_vocab = lm->vocab;
-  ds->vocab_size = json_is_object(tc)
-                       ? (uint32_t)json_integer_value(json_object_get(tc, "vocab_size"))
-                       : lm->vocab;
-
-  json_t *taps = json_object_get(mtp, "target_layer_ids");
-  json_t *locals = json_object_get(mtp, "local_layer_ids");
-  ds->num_taps = json_is_array(taps) ? (uint32_t)json_array_size(taps) : 0;
-
-  int bad = !mh_type || strcmp(mh_type, "rnn_hidden") ||
-            ds->hidden != lm->k || (ds->hidden % 64u) != 0 ||
-            ds->hidden > 4096u || !ds->inter || (ds->inter % 64u) != 0 ||
-            ds->num_layers == 0 || ds->num_layers > QD_DSPARK_MAX_LAYERS ||
-            ds->head_dim != 128u || ds->n_kv == 0 ||
-            // Dispatch parameters pack the head count in the low 16 bits.
-            !ds->n_heads || ds->n_heads > UINT16_MAX || ds->n_heads % ds->n_kv ||
-            !isfinite(ds->eps) || ds->eps <= 0 ||
-            !isfinite(ds->rope_theta) || ds->rope_theta <= 0 ||
-            ds->block_size < 2 || ds->block_size > QD_DSPARK_MAX_BLOCK ||
-            ds->rank != 256u || ds->window == 0 ||
-            ds->num_taps != QD_DSPARK_MAX_TAPS ||
-            (locals && !json_is_array(locals));
-  if (bad)
-    return fail(error, esz, "unsupported DSpark mtp_config");
-
-  for (uint32_t i = 0; i < ds->num_taps; ++i) {
-    json_t *id = json_array_get(taps, i);
-    json_int_t v = json_integer_value(id);
-    // The final target state is available after the last visit.
-    if (!json_is_integer(id) || v < 0 || v > lm->last_tap)
-      return fail(error, esz, "invalid DSpark target_layer_ids[%u]", i);
-    ds->tap_ids[i] = (uint32_t)v;
-  }
-  for (size_t i = 0; i < json_array_size(locals); ++i) {
-    json_t *id = json_array_get(locals, i);
-    json_int_t v = json_integer_value(id);
-    if (!json_is_integer(id) || v < 0 || v >= ds->num_layers)
-      return fail(error, esz, "invalid DSpark local_layer_ids[%zu]", i);
-    ds->layer[v].is_local = 1;
-  }
-  return 0;
-}
-
-static int parse_config(const char *directory, qd_dspark *ds,
+static int parse_config(const char *directory, qd_dspark *ds, qd_dspark_config *cfg,
                         const qd_dspark_lm *lm, char *error, size_t esz) {
   char path[4096];
   snprintf(path, sizeof path, "%s/config.json", directory);
@@ -264,9 +195,19 @@ static int parse_config(const char *directory, qd_dspark *ds,
   json_t *root = json_load_file(path, 0, &je);
   if (!root)
     return 1; // absent or unreadable -> let caller handle
-  int status = decode_config(root, ds, lm, error, esz);
+  int status = qd_dspark_decode_config(root, cfg, lm, error, esz);
   json_decref(root);
-  return status;
+  if (status)
+    return status;
+  ds->hidden = cfg->hidden, ds->inter = cfg->inter, ds->num_layers = cfg->num_layers;
+  ds->n_heads = cfg->n_heads, ds->n_kv = cfg->n_kv, ds->head_dim = cfg->head_dim;
+  ds->vocab_size = cfg->vocab_size, ds->unpadded_vocab = cfg->unpadded_vocab;
+  ds->block_size = cfg->block_size, ds->rank = cfg->rank, ds->window = cfg->window;
+  ds->num_taps = cfg->num_taps, ds->eps = cfg->eps, ds->rope_theta = cfg->rope_theta;
+  memcpy(ds->tap_ids, cfg->tap_ids, sizeof ds->tap_ids);
+  for (uint32_t i = 0; i < QD_DSPARK_MAX_LAYERS; ++i)
+    ds->layer[i].is_local = cfg->is_local[i];
+  return 0;
 }
 
 static int run_fold(qd_dspark *ds, const qd_dspark_lm *lm, char *error,
@@ -308,45 +249,6 @@ static int run_fold(qd_dspark *ds, const qd_dspark_lm *lm, char *error,
   return 0;
 }
 
-static int dspark_layout(const qd_dspark *ds, const char *name, json_t *tensor) {
-  uint32_t h = ds->hidden, r = ds->rank;
-  uint32_t q = ds->n_heads * ds->head_dim, kv = ds->n_kv * ds->head_dim;
-  if (!strcmp(name, "markov_head.markov_w1.weight")) {
-    // The checkpoint may pad the embedding beyond the target vocabulary.
-    json_t *dims = json_object_get(tensor, "shape");
-    return json_array_size(dims) == 2 &&
-           json_integer_value(json_array_get(dims, 0)) >= ds->unpadded_vocab &&
-           json_integer_value(json_array_get(dims, 1)) == r;
-  }
-  const qd_draft_layout layouts[] = {
-      {"fuse_weight", ds->num_layers + 1, ds->num_taps, 0},
-      {"mask_embed", h, 0, 0},
-      {"norm.weight", h, 0, 0},
-      {"markov_head.dflare_norm.weight", h, 0, 0},
-      {"markov_head.rnn_proj.weight", 3 * r, 2 * (r + h), 0},
-      {"markov_head.rnn_proj.bias", 3 * r, 0, 0},
-      {"markov_head.hidden_out.weight", h, r, 0},
-      {"markov_head.hidden_out.bias", h, 0, 0},
-      {"dflare_norm.weight", h, 0, 0},
-      {"input_layernorm.weight", h, 0, 0},
-      {"post_attention_layernorm.weight", h, 0, 0},
-      {"self_attn.q_proj.weight", q, h, 0},
-      {"self_attn.k_proj.weight", kv, h, 0},
-      {"self_attn.v_proj.weight", kv, h, 0},
-      {"self_attn.k_proj_ctx.weight", kv, h, 0},
-      {"self_attn.v_proj_ctx.weight", kv, h, 0},
-      {"self_attn.o_proj.weight", h, q, 0},
-      {"self_attn.q_norm.weight", ds->head_dim, 0, 0},
-      {"self_attn.k_norm.weight", ds->head_dim, 0, 0},
-      {"self_attn.k_norm_ctx.weight", ds->head_dim, 0, 0},
-      {"mlp.gate_proj.weight", ds->inter, h, 0},
-      {"mlp.up_proj.weight", ds->inter, h, 0},
-      {"mlp.down_proj.weight", h, ds->inter, 0},
-      {0},
-  };
-  return qd_matches_draft_layout(layouts, name, tensor);
-}
-
 qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
                           const qd_dspark_init *init, char *error,
                           size_t error_size) {
@@ -362,7 +264,8 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
     fail(error, error_size, "out of memory");
     return NULL;
   }
-  int pc = parse_config(directory, ds, lm, error, error_size);
+  qd_dspark_config cfg = {0};
+  int pc = parse_config(directory, ds, &cfg, lm, error, error_size);
   if (pc != 0) {
     free(ds);
     return NULL;
@@ -439,7 +342,7 @@ qd_dspark *qd_dspark_open(const char *directory, const qd_dspark_lm *lm,
     uint64_t o0, o1;
     int invalid = qd_draft_range(key, val, file_size - base, &o0, &o1,
                                  error, error_size);
-    if (!invalid && !dspark_layout(ds, key, val))
+    if (!invalid && !qd_dspark_layout(&cfg, key, val))
       invalid = fail(error, error_size, "%s: unexpected DSpark shape for %s", path, key);
     if (invalid) {
       parse_err = 1;

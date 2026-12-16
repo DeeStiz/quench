@@ -1,35 +1,36 @@
 // Exercise DSpark's local layer and capture numbering without GPU buffers.
 #include "../src/dspark.c"
+#include "../src/dspark_check.c"
 #include <assert.h>
 
 static void check(json_t *root, int valid) {
   char error[256] = {0};
-  qd_dspark ds = {0};
+  qd_dspark_config ds = {0};
   qd_dspark_lm lm = {.k = 2304, .vocab = 201024, .last_tap = 48};
-  int rc = decode_config(root, &ds, &lm, error, sizeof error);
+  int rc = qd_dspark_decode_config(root, &ds, &lm, error, sizeof error);
   assert((rc == 0) == valid && (error[0] == 0) == valid);
   if (valid) {
     assert(ds.tap_ids[0] == 0 && ds.tap_ids[3] == 48);
-    assert(ds.layer[0].is_local && !ds.layer[1].is_local && ds.layer[2].is_local);
+    assert(ds.is_local[0] && !ds.is_local[1] && ds.is_local[2]);
   }
 }
 
 static void check_layout(void) {
-  qd_dspark ds = {.hidden = 2304, .rank = 256, .head_dim = 128, .n_heads = 24,
+  qd_dspark_config ds = {.hidden = 2304, .rank = 256, .head_dim = 128, .n_heads = 24,
                   .n_kv = 8, .unpadded_vocab = 200058, .inter = 9216};
   json_t *t = json_pack("{s:[ii]}", "shape", 201024, 256);
   const char *tokens = "markov_head.markov_w1.weight";
-  assert(t && dspark_layout(&ds, tokens, t)); // padded vocabulary
+  assert(t && qd_dspark_layout(&ds, tokens, t)); // padded vocabulary
   json_object_set_new(t, "shape", json_pack("[ii]", 200058, 256));
-  assert(dspark_layout(&ds, tokens, t));
+  assert(qd_dspark_layout(&ds, tokens, t));
   json_object_set_new(t, "shape", json_pack("[ii]", 200057, 256));
-  assert(!dspark_layout(&ds, tokens, t));
+  assert(!qd_dspark_layout(&ds, tokens, t));
   json_object_set_new(t, "shape", json_pack("[ii]", 1024, 2304));
-  assert(dspark_layout(&ds, "layers.0.self_attn.v_proj_ctx.weight", t));
-  assert(!dspark_layout(&ds, "layers.0.self_attn.q_proj.weight", t));
+  assert(qd_dspark_layout(&ds, "layers.0.self_attn.v_proj_ctx.weight", t));
+  assert(!qd_dspark_layout(&ds, "layers.0.self_attn.q_proj.weight", t));
   json_object_set_new(t, "shape", json_pack("[ii]", 9216, 2304));
-  assert(dspark_layout(&ds, "layers.2.mlp.up_proj.weight", t));
-  assert(!dspark_layout(&ds, "layers.2.mlp.down_proj.weight", t));
+  assert(qd_dspark_layout(&ds, "layers.2.mlp.up_proj.weight", t));
+  assert(!qd_dspark_layout(&ds, "layers.2.mlp.down_proj.weight", t));
   json_decref(t);
 }
 

@@ -1,11 +1,12 @@
 // Exercise config decoding without opening weights or a Metal device.
 #include "../src/dflash.c"
+#include "../src/dflash_check.c"
 #include <assert.h>
 
 static void check(json_t *root, int valid) {
   char error[256] = {0};
-  qd_dflash df = {0};
-  int rc = decode_config(root, "fixture", &df, error, sizeof error);
+  qd_dflash_info df = {0};
+  int rc = qd_dflash_decode_config(root, "fixture", &df, error, sizeof error);
   assert((rc == 0) == valid && (error[0] == 0) == valid);
   if (valid) {
     assert(df.tap_layers[0] == 1 && df.tap_layers[4] == 39);
@@ -20,12 +21,12 @@ static void check_layout(void) {
                         256, 2048, "data_offsets", 0, (int)bytes);
   const char *name = "layers.4.self_attn.k_proj.weight";
   assert(t && !qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
-  assert(!a && b == bytes && dflash_layout(name, t));
+  assert(!a && b == bytes && qd_dflash_layout(name, t));
   json_object_set_new(t, "shape", json_pack("[ii]", 2048, 256));
   assert(!qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
-  assert(!dflash_layout(name, t)); // same byte count, transposed
+  assert(!qd_dflash_layout(name, t)); // same byte count, transposed
   json_object_set_new(t, "shape", json_pack("[iii]", 2, 2, 2048));
-  assert(dflash_layout("layers.0.attention_conv.base_kernel", t));
+  assert(qd_dflash_layout("layers.0.attention_conv.base_kernel", t));
   assert(qd_draft_range(name, t, bytes, &a, &b, error, sizeof error));
   json_object_set_new(t, "shape", json_pack("[ii]", 256, 2048));
   assert(qd_draft_range(name, t, bytes - 1, &a, &b, error, sizeof error));

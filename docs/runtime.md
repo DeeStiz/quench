@@ -4,7 +4,7 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 
 ## Running a model
 
-`build/quench inspect CHECKPOINT` and `build/quench backbone-manifest CHECKPOINT` take a local path. For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Family detection ([`src/model_family.c`](../src/model_family.c)) reads `config.json` and matches `model_type` names exactly. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
+`build/quench inspect CHECKPOINT`, `build/quench backbone-manifest CHECKPOINT` and [`build/quench check MODEL`](memory-planning.md) take a local path. For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Family detection ([`src/model_family.c`](../src/model_family.c)) reads `config.json` and matches `model_type` names exactly. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
 
 | Adapter | Fixed IDs | Chat | State and drafting |
 | --- | --- | --- | --- |

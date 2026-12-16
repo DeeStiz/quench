@@ -19,6 +19,21 @@ enum {
   QD_DFLASH_WINDOW = 2048,
 };
 
+// What config.json fixes for the loader.
+typedef struct {
+  uint32_t vocab_size, mask_token_id;
+  uint32_t tap_layers[QD_DFLASH_TAPS];
+} qd_dflash_info;
+
+// CPU-only checks (src/dflash_check.c), shared with quench check.
+struct json_t;
+int qd_dflash_decode_config(const struct json_t *root, const char *path, qd_dflash_info *df,
+                            char *error, size_t size);
+int qd_dflash_read_config(const char *dir, qd_dflash_info *df, char *error, size_t size);
+int qd_dflash_layout(const char *name, const struct json_t *tensor);
+// config.json, every tensor's range and shape, and both codebook sizes.
+int qd_dflash_check(const char *dir, char *error, size_t size);
+
 // Open a DFlash2 draft checkpoint directory (config.json + model.safetensors).
 // Maps active transformer/fc/projection weights into Metal via stage_map_file
 // and keeps the two 127 MB selector codebooks host-only via read-only mmap.

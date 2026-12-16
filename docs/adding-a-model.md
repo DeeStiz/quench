@@ -19,12 +19,13 @@ A new architecture needs its own engine. Registration is one row per layer, and 
 5. **Tokenizer.** Hugging Face ByteLevel BPE (`tokenizer.json`) works without changes. A different pretokenizer or merge rule gets a `QD_TOK_*` flag handled in `src/tokenizer.c`/`src/tokenizer_hf.c`.
 6. **Server and generator defaults.** Add a row to [`src/provider_policy.c`](../src/provider_policy.c): prefill chunk, default context, draft defaults (`auto_drafts`, MTP depth, copy gram), sampling defaults per thinking mode, reasoning and tool protocol flags, and `media_kind`.
 7. **Media (optional).** Image, audio or video input needs a connector row in [`src/vision_adapter.c`](../src/vision_adapter.c) that matches the vision config and verifies the weights.
+8. **Memory plan.** Add `src/plan_<family>.c` mirroring the adapter's allocations and its row in `k_planners` ([`src/model_plan.c`](../src/model_plan.c)), so `build/quench check` can say whether and with how much context the model runs. Calibrate it with `build/plan_probe` as [memory planning](memory-planning.md#adding-a-familys-planner) describes.
 
 A checkpoint that reuses a family's tokenizer and chat format but runs on its own engine (Fish Audio's `fish_omni` uses Qwen3.5's) goes in `k_chat_aliases` instead of the family table.
 
 ## What fails, and how
 
-- An unrecognised `config.json` fails at open with the `model_type`, the declared `architectures` and the supported families.
+- An unrecognised `config.json` fails at open with the `model_type`, the declared `architectures` and the supported families. `build/quench check` also names the closest supported family and whether the weights would fit.
 - A recognised family with no engine in this build fails with "this build has no ... engine".
 - A tokenizer whose `config.json` names no family (text encoders, ASR) still encodes and decodes, but chat refuses it, and the server refuses a model whose tokenizer speaks a different family's protocol.
 

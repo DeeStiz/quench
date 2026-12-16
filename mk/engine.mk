@@ -6,6 +6,9 @@ engine-abi-test: | build
 
 forward-test: engine-abi-test
 
+build/plan_probe: $$(ENGINE_OBJECTS) $(OBJ)/tests/plan_probe.o $(OBJ)/src/provider_policy.o
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
+
 build/engine_capacity_test: $$(ENGINE_OBJECTS) $(OBJ)/tests/engine_capacity_test.o
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 

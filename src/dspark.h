@@ -43,6 +43,24 @@ typedef struct {
   float uniforms[QD_DSPARK_MAX_SLOTS];
 } qd_dspark_sample;
 
+// What mtp_config fixes (src/dspark_check.c, no GPU).
+typedef struct {
+  uint32_t hidden, inter, num_layers, n_heads, n_kv, head_dim;
+  uint32_t vocab_size, unpadded_vocab, block_size, rank, window;
+  uint32_t num_taps, tap_ids[QD_DSPARK_MAX_TAPS];
+  uint8_t is_local[QD_DSPARK_MAX_LAYERS];
+  float eps, rope_theta;
+} qd_dspark_config;
+
+struct json_t;
+// 1 when root has no mtp_config, 0 when supported, -1 with error otherwise.
+int qd_dspark_decode_config(const struct json_t *root, qd_dspark_config *ds,
+                            const qd_dspark_lm *lm, char *error, size_t size);
+int qd_dspark_layout(const qd_dspark_config *ds, const char *name, const struct json_t *tensor);
+// The loader's checks without the GPU: 1 when the sidecar or mtp_config is
+// absent, 0 when qd_dspark_open would accept it, -1 with error otherwise.
+int qd_dspark_check(const char *directory, const qd_dspark_lm *lm, char *error, size_t size);
+
 // Open DSpark sidecar (`mtp.safetensors` + `mtp_config` in `config.json`).
 // Returns NULL with error[0] == 0 if `mtp.safetensors` or `mtp_config` is absent.
 // Returns NULL with error[0] != 0 if present but invalid or GPU fold fails.
