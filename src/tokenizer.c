@@ -113,6 +113,12 @@ static char *read_file(const char *path, size_t *size) {
   return data;
 }
 
+static void set_format(qt_tokenizer *t, qd_arch family) {
+  const qd_model_family *f = qd_family(family);
+  t->format = (int)family;
+  t->quirks = f ? f->tokenizer_quirks : 0;
+}
+
 static int load(qt_tokenizer *t, const char *directory, char *error,
                 size_t size) {
   char path[4096];
@@ -125,20 +131,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       char config_path[4096];
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
       json_t *cfg = json_load_file(config_path, 0, NULL);
-      const char *type = json_string_value(json_object_get(cfg, "model_type"));
-      const char *text_type = json_string_value(
-          json_object_get(json_object_get(cfg, "text_config"), "model_type"));
-      int q35 = (type && (!strcmp(type, "qwen3_5") || !strcmp(type, "qwen3_5_text"))) ||
-                (text_type && !strcmp(text_type, "qwen3_5_text")) ||
-                (type && !strcmp(type, "fish_omni"));
-      int gemma4 =
-          (type && (!strcmp(type, "gemma4_unified") || !strcmp(type, "gemma4") ||
-                    !strcmp(type, "gemma4_text"))) ||
-          (text_type && (!strcmp(text_type, "gemma4_unified_text") ||
-                         !strcmp(text_type, "gemma4_text")));
-      t->format = type && !strcmp(type, "nemotron_h") ? QT_FORMAT_NEMOTRON_H
-                  : gemma4 ? QT_FORMAT_GEMMA4
-                  : q35 ? QT_FORMAT_QWEN35 : QT_FORMAT_INKLING2;
+      set_format(t, qd_chat_family_of_config(cfg));
       json_decref(cfg);
       return qt_load_hf_bpe(t, path, error, size);
     }
@@ -147,6 +140,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   char *text = read_file(path, &bytes);
   if (!text)
     return qt_fail(error, size, "cannot read %s", path);
+  set_format(t, QD_ARCH_QWEN4); // tiktoken.model is Qwen4's encoding
   uint32_t lines = 0;
   for (size_t i = 0; i < bytes; ++i)
     lines += text[i] == '\n';
@@ -251,6 +245,7 @@ void qt_free(qt_tokenizer *t) {
 
 uint32_t qt_vocab(const qt_tokenizer *t) { return t->vocab; }
 int qt_format(const qt_tokenizer *t) { return t->format; }
+uint32_t qt_quirks(const qt_tokenizer *t) { return t->quirks; }
 
 const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len) {
   if (id >= t->vocab)
@@ -514,7 +509,7 @@ static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
   qt_text x = {s, len};
   for (size_t i = 0; i < len;) {
     size_t end = t->merges && !t->hf_nfc
-                   ? qt_piece_end_hf(x, i, t->format == QT_FORMAT_NEMOTRON_H)
+                   ? qt_piece_end_hf(x, i, (qt_quirks(t) & QD_TOK_NEMOTRON_H) != 0)
                    : piece_end(x, i, t->hf_nfc == QT_HF_NFC_LETTERS ? QT_LETTER : QT_LETTER | QT_MARK);
     if (end <= i)
       end = i + 1;
@@ -529,7 +524,7 @@ static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
 
 static int encode_ordinary(const qt_tokenizer *t, const uint8_t *s, size_t len,
                            qt_ids *out) {
-  if (t->format == QT_FORMAT_GEMMA4)
+  if (qt_quirks(t) & QD_TOK_GEMMA_BPE)
     return qt_gemma_bpe(t, s, len, out);
   if (!t->hf_nfc)
     return encode_pieces(t, s, len, out);
@@ -621,7 +616,7 @@ int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
     return encode_ordinary(t, s, len, out);
   size_t start = 0;
   for (size_t i = 0; i < len; ++i) {
-    if (s[i] != '<' && !(t->format == QT_FORMAT_NEMOTRON_H && s[i] == '['))
+    if (s[i] != '<' && !((qt_quirks(t) & QD_TOK_NEMOTRON_H) && s[i] == '['))
       continue;
     int32_t id = special_at(t, s, len, i);
     if (id < 0)

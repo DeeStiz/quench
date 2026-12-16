@@ -1,7 +1,6 @@
 // Architecture detection and qd_engine adapter dispatch. See adapter.h.
 #include "adapter.h"
 
-#include <jansson.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,65 +23,6 @@ static int fail(char *error, size_t size, const char *format, ...) {
   return -1;
 }
 
-const char *qd_arch_name(qd_arch arch) {
-  switch (arch) {
-  case QD_ARCH_QWEN4:
-    return "qwen4";
-  case QD_ARCH_INKLING2:
-    return "inkling2_loop";
-  case QD_ARCH_NEMOTRON_H:
-    return "nemotron_h";
-  case QD_ARCH_GEMMA4:
-    return "gemma4";
-  case QD_ARCH_QWEN35:
-    return "qwen3_5";
-  default:
-    return "unknown";
-  }
-}
-
-qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", directory);
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  if (!root || !json_is_object(root)) {
-    json_decref(root);
-    fail(error, error_size, "cannot read %s: %s", path,
-         root ? "not an object" : je.text);
-    return QD_ARCH_UNKNOWN;
-  }
-  const char *mt = json_string_value(json_object_get(root, "model_type"));
-  json_t *tc = json_object_get(root, "text_config");
-  const char *tmt =
-      json_is_object(tc) ? json_string_value(json_object_get(tc, "model_type"))
-                         : NULL;
-  qd_arch arch = QD_ARCH_UNKNOWN;
-  if ((mt && !strcmp(mt, "inkling2_loop")) ||
-      (tmt && !strcmp(tmt, "inkling2_loop_text"))) {
-    arch = QD_ARCH_INKLING2;
-  } else if (mt && !strcmp(mt, "nemotron_h")) {
-    arch = QD_ARCH_NEMOTRON_H;
-  } else if ((mt && (!strcmp(mt, "qwen3_5") || !strcmp(mt, "qwen3_5_text"))) ||
-             (tmt && !strcmp(tmt, "qwen3_5_text"))) {
-    arch = QD_ARCH_QWEN35;
-  } else if ((mt && !strcmp(mt, "gemma4_unified") && tmt &&
-              !strcmp(tmt, "gemma4_unified_text")) ||
-             (mt && !strcmp(mt, "gemma4") && tmt &&
-              !strcmp(tmt, "gemma4_text")) ||
-             (mt && !strcmp(mt, "gemma4_text") && !tmt)) {
-    arch = QD_ARCH_GEMMA4;
-  } else if ((mt && !strncmp(mt, "qwen4", 5)) ||
-             (tmt && !strncmp(tmt, "qwen4", 5)) ||
-             (json_is_object(tc) && json_object_get(tc, "ple_layer_ids"))) {
-    arch = QD_ARCH_QWEN4;
-  } else {
-    fail(error, error_size, "%s: unsupported model_type '%s'", path,
-         mt ? mt : (tmt ? tmt : ""));
-  }
-  json_decref(root);
-  return arch;
-}
 
 const char *qd_model_dir(const char *arg, char *out, size_t size) {
   struct stat st;
@@ -99,28 +39,35 @@ const char *qd_model_dir(const char *arg, char *out, size_t size) {
   return out;
 }
 
-static const qd_adapter_ops *ops_for(qd_arch arch) {
-  if (arch == QD_ARCH_QWEN4)
-    return &qd_qwen4_adapter_ops;
-  if (arch == QD_ARCH_INKLING2)
-    return &qd_inkling2_adapter_ops;
-  if (arch == QD_ARCH_NEMOTRON_H)
-    return &qd_nemotron_h_adapter_ops;
-  if (arch == QD_ARCH_QWEN35)
-    return &qd_qwen35_adapter_ops;
-  if (arch == QD_ARCH_GEMMA4)
-    return &qd_gemma4_adapter_ops;
-  return NULL;
-}
+// One engine per family, indexed by arch. A family without a row here is
+// recognised but reports that this build has no engine for it.
+static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
+    [QD_ARCH_QWEN4] = &qd_qwen4_adapter_ops,
+    [QD_ARCH_INKLING2] = &qd_inkling2_adapter_ops,
+    [QD_ARCH_NEMOTRON_H] = &qd_nemotron_h_adapter_ops,
+    [QD_ARCH_QWEN35] = &qd_qwen35_adapter_ops,
+    [QD_ARCH_GEMMA4] = &qd_gemma4_adapter_ops,
+};
 
-uint32_t qd_capabilities(qd_arch arch) {
-  const qd_adapter_ops *ops = ops_for(arch);
-  return ops ? ops->capabilities : 0;
+static_assert(QD_ARCH_COUNT == 6,
+              "a new family needs its engine row in k_adapters (or a comment "
+              "saying this build has none)");
+
+const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch) {
+  return arch > QD_ARCH_UNKNOWN && arch < QD_ARCH_COUNT ? k_adapters[arch]
+                                                       : NULL;
 }
 
 static const qd_adapter_ops *adapter_for(const char *directory, char *error,
                                         size_t error_size) {
-  return ops_for(qd_detect_arch(directory, error, error_size));
+  qd_arch arch = qd_detect_arch(directory, error, error_size);
+  if (arch == QD_ARCH_UNKNOWN)
+    return NULL;
+  const qd_adapter_ops *ops = qd_adapter_for_arch(arch);
+  if (!ops)
+    fail(error, error_size, "%s: this build has no %s engine", directory,
+         qd_family(arch)->display_name);
+  return ops;
 }
 
 qd_engine *qd_engine_open_in_session(qd_stage_session *s, const char *directory,

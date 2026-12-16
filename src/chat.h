@@ -75,8 +75,11 @@ typedef struct {
 } qc_sink;
 typedef struct qc_parser qc_parser;
 // in_reasoning: the prompt ended inside <think> (thinking not off).
+// NULL when out of memory or when the tokenizer has no chat format.
 qc_parser *qc_parser_new(const qt_tokenizer *t, const json_t *tools,
                          int in_reasoning, qc_sink sink);
+// 1 when the tokenizer's format has a chat protocol (qc_render, parsers).
+int qc_has_chat(const qt_tokenizer *t);
 void qc_parser_free(qc_parser *p);
 // Returns 1 for an end ID (<|im_end|> or <|endoftext|>), else 0; -1 on error.
 int qc_parser_push(qc_parser *p, uint32_t id);

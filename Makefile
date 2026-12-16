@@ -28,7 +28,7 @@ all: build/quench build/quench-generate build/quench-server
 # units. Keep the inspector and the CLI tools usable without Apple frameworks.
 DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
-TOKENIZER_SOURCES := src/tokenizer.c src/tokenizer_hf.c
+TOKENIZER_SOURCES := src/model_family.c src/tokenizer.c src/tokenizer_hf.c
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
 CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
@@ -138,7 +138,7 @@ STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/we
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/adapter.c
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/model_family.c src/adapter.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A

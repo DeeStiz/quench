@@ -984,7 +984,6 @@ static const char *nh_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .arch = QD_ARCH_NEMOTRON_H,
-    .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4,
     .name = "nemotron_h",
     .open = nh_open,
     .close = nh_close,

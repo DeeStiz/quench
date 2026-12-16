@@ -4,7 +4,7 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 
 ## Running a model
 
-`build/quench inspect CHECKPOINT` and `build/quench backbone-manifest CHECKPOINT` take a local path. For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Architecture detection reads `config.json`. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
+`build/quench inspect CHECKPOINT` and `build/quench backbone-manifest CHECKPOINT` take a local path. For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Family detection ([`src/model_family.c`](../src/model_family.c)) reads `config.json` and matches `model_type` names exactly. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
 
 | Adapter | Fixed IDs | Chat | State and drafting |
 | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ All five LLM providers share the same layered layout: table-driven server policy
 ┌──────────────────▼──────────────────┐   ┌──────────────────▼──────────────────┐
 │          provider_policy.c          │   │               chat.c                │
 │  Table-driven defaults, capabilities│   │  qc_chat_ops vtable, JSON helpers,  │
-│  & validation (0 arch ifs in server)│   │  reasoning & token loop guards      │
+│  & validation, keyed by family      │   │  reasoning & token loop guards      │
 └─────────────────────────────────────┘   └──────────────────┬──────────────────┘
                                                              │
        ┌───────────────┬───────────────┬───────────────┬─────┴─────────┐
@@ -105,7 +105,7 @@ Standalone modality CLIs (reuse tokenizer + checkpoint + stage_session):
 
 ## Adding a model
 
-For a new export of a supported architecture, check the tokenizer, tensor axes and optional heads before registering it. [Swift Qwen4](swift-qwen4.md) reused an existing adapter. A new architecture requires [dispatch and capability declarations](../src/adapter.h), generator defaults, a tokenizer format and separate server policy. See the [Gemma 4 integration](google-models.md#adapter-integration) for a worked example.
+Model families are registered in [`src/model_family.c`](../src/model_family.c), which every layer (engine dispatch, tokenizer, chat, server policy, generator defaults) keys by. A new export of a supported family needs no code; [Swift Qwen4](swift-qwen4.md) reused an existing adapter. A new architecture needs an adapter plus one row per layer, checked by `make model-family-test`. [Adding a model](adding-a-model.md) lists the steps; the [Gemma 4 integration](google-models.md#adapter-integration) is a worked example.
 
 The [service catalog](server.md#local-service) is a set of registrations. Two entries can use the same adapter. A missing registration says nothing about support in the build. The proposed importer, storage and scheduling strategies below go beyond the [implemented engine](native-engine.md).
 
@@ -154,7 +154,7 @@ mkdir -p build && clang -std=c23 -Wall -Wextra -Wconversion -Iinclude tests/stdb
 #### Host dependencies and conventions
 
 - **Tokenization.** `src/tokenizer.c` owns core tables, Unicode/NFC helpers and tiktoken loading; `src/tokenizer_hf.c` owns Hugging Face ByteLevel and Gemma 4 BPE tokenizers. Hugging Face NFC normalization uses CoreFoundation on Apple platforms. The non-Apple path rejects non-ASCII spans requiring NFC. Qwen4 does not use this normalization.
-- **Chat and provider policy.** `src/chat.c` provides shared JSON, loop-guard and stream primitives and dispatches per-architecture rendering/parsing via `qc_chat_ops` to `src/chat_qwen4.c`, `src/chat_inkling2.c`, `src/chat_nemotron_h.c`, `src/chat_qwen35.c` and `src/chat_gemma4.c`. Server-side per-architecture defaults, capabilities and validation live in the table-driven `src/provider_policy.c` rather than inline branches in `src/server_main.c`. Each LLM provider registers its sources, shaders and CPU tests in its own `mk/<provider>.mk` fragment (`mk/qwen4.mk`, `mk/inkling2.mk`, `mk/nemotron_h.mk`, `mk/qwen35.mk`, `mk/gemma4.mk`).
+- **Chat and provider policy.** `src/chat.c` provides shared JSON, loop-guard and stream primitives and dispatches per-architecture rendering/parsing via `qc_chat_ops` to `src/chat_qwen4.c`, `src/chat_inkling2.c`, `src/chat_nemotron_h.c`, `src/chat_qwen35.c` and `src/chat_gemma4.c`. Family detection, capabilities and tokenizer quirks live in `src/model_family.c`; server-side per-family defaults and protocol flags live in the table-driven `src/provider_policy.c`, and `quench-generate`'s draft defaults in `src/generate_options.c`, rather than inline branches in `src/server_main.c` or `src/generate_main.c`. Each LLM provider registers its sources, shaders and CPU tests in its own `mk/<provider>.mk` fragment (`mk/qwen4.mk`, `mk/inkling2.mk`, `mk/nemotron_h.mk`, `mk/qwen35.mk`, `mk/gemma4.mk`).
 - **Multi-lane media serving.** `mk/server_lanes.mk` adds `src/server_lanes.c` (GPU budget coordinator across `QL_LANE_LLM`, `QL_LANE_IMAGE`, `QL_LANE_VIDEO`) and `src/server_media.c` (`dlopen` loaders for `quench_image_lane.dylib` and `quench_voice_lane.dylib`, CoreGraphics/ImageIO I2V normalization, multipart/base64 helpers and `quench-media` subprocess execution). This keeps `libmlxc`, `libonnxruntime` and `libstable-diffusion` decoupled from `quench-server`.
 - **JSON and HTTP/TLS:** Use a small C JSON parser for configs, safetensors headers, and tool schemas; in Phase 2, use Apple’s `Foundation`/`NSURLSession` (already reachable via the Objective-C bridge) or system `libcurl` for Hub range requests and downloads.
 

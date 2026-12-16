@@ -1233,7 +1233,6 @@ static const char *q35_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_qwen35_adapter_ops = {
     .arch = QD_ARCH_QWEN35,
-    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_IMAGE,
     .name = "qwen3_5",
     .open = q35_open,
     .close = q35_close,

@@ -65,7 +65,7 @@ typedef struct {
 } cache_settings;
 
 typedef struct {
-  qd_arch arch;
+  _Atomic(qd_arch) arch; // set at startup, or on first use for a late alternate
   cache_settings cache;
   qv_connector vision;
   uint64_t est_bytes;
@@ -642,11 +642,11 @@ static int on_prefill(void *context, uint32_t done, uint32_t total) {
   char buf[64];
   int n = snprintf(buf, sizeof buf, ": prefill %u/%u\n\n", done, total);
   if (gone(x->c) || (x->stream && send_all(x->c, buf, (size_t)n))) {
-    say("Gemma prefill cancelled at %u/%u", done, total);
+    say("prefill cancelled at %u/%u", done, total);
     return 1;
   }
   if (done == 2048 || done % 8192 == 0)
-    say("Gemma prefill %u/%u", done, total);
+    say("prefill %u/%u", done, total);
   return 0;
 }
 
@@ -824,8 +824,7 @@ static int reopen(server *s) {
   qd_engine_close(s->engine);
   double closed = now();
   s->engine = NULL;
-  const qd_provider_policy *pol =
-      qd_provider_policy_for_format(qt_format(s->tokenizer));
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
   int mtp = pol->default_mtp_depth && !m->dflash[0];
   qd_engine_options o = {.capacity = m->cache.capacity,
                          .chunk = pol->default_chunk,
@@ -858,6 +857,21 @@ static int reopen(server *s) {
   return s->engine ? 0 : -1;
 }
 
+// A model's tokenizer must speak its own family's chat protocol: a
+// tokenizer.json whose config names no supported family (or another one) is
+// refused rather than rendered with a borrowed template.
+static int tokenizer_mismatch(const model_slot *m, const qt_tokenizer *t,
+                              char *error, size_t size) {
+  if (qt_format(t) == (int)m->arch && qc_has_chat(t))
+    return 0;
+  const qd_model_family *want = qd_family(m->arch);
+  const qd_model_family *have = qd_family((qd_arch)qt_format(t));
+  snprintf(error, size, "%s: the tokenizer speaks %s, but the model is %s",
+           m->name, have ? have->display_name : "no known chat format",
+           want ? want->display_name : "an unsupported family");
+  return -1;
+}
+
 static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   if (idx == s->active && s->engine && s->tokenizer)
     return 0;
@@ -874,6 +888,16 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   }
   double t0 = now();
   const model_slot *m = &s->cfg->models[idx];
+  if (m->arch == QD_ARCH_UNKNOWN) {
+    // An alternate whose config.json was unreadable at startup: detect it now
+    // (the slot's arch is atomic; /v1/models may read it concurrently).
+    qd_arch arch = qd_detect_arch(m->dir, error, err_size);
+    if (arch == QD_ARCH_UNKNOWN) {
+      say("cannot open %s: %s", m->name, error);
+      return -1;
+    }
+    ((model_slot *)m)->arch = arch;
+  }
   int hit = s->cached[idx] != NULL;
   qt_tokenizer *candidate = hit ? s->cached[idx] : qt_open(m->dir, error, err_size);
   double tokenizer_s = now() - t0;
@@ -881,10 +905,7 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     say("cannot open tokenizer for %s: %s", m->name, error);
     return -1;
   }
-  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
-  if (pol->require_matching_tokenizer &&
-      qt_format(candidate) != pol->tokenizer_format) {
-    snprintf(error, err_size, "%s requires its tokenizer.json", pol->display_name);
+  if (tokenizer_mismatch(m, candidate, error, err_size)) {
     if (!hit)
       qt_free(candidate);
     return -1;
@@ -961,7 +982,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
     effort_v = json_object_get(body, "reasoning_effort");
   json_t *preserve = json_object_get(kwargs, "preserve_thinking");
   const qd_provider_policy *pol =
-      qd_provider_policy_for_format(qt_format(s->tokenizer));
+      qd_provider_policy_for_arch(s->cfg->models[s->active].arch);
   json_t *truncate = pol->accepts_truncate_thinking
                          ? json_object_get(kwargs, "truncate_history_thinking")
                          : NULL;
@@ -991,7 +1012,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         (!steps && !adaptive && !full && (!json_is_integer(budget) ||
           json_integer_value(budget) < 1 || json_integer_value(budget) > QD_ENGINE_MAX_CAPACITY))) {
       respond_error(c, 400, "invalid_request_error", NULL,
-                    "reasoning_budget requires Qwen4 and steps, auto, unlimited or 1-131200");
+                    "reasoning_budget requires a model family that supports it (Qwen4) and steps, auto, unlimited or 1-131200");
       return;
     }
     if (json_is_integer(budget) && o.effort != QC_EFFORT_OFF)
@@ -1045,7 +1066,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   qv_prompt vision = {0};
   const model_slot *active = &s->cfg->models[s->active];
   int media_error =
-      pol->uses_gemma_media
+      pol->media_kind == QD_MEDIA_GEMMA_BLOCKS
           ? qv_gemma_prepare(&active->vision, active->dir, s->tokenizer,
                              messages, &ids, capacity, &vision, error,
                              sizeof error)
@@ -1138,7 +1159,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
                          .context = &x,
-                         .reuse = !vision.count && s->cfg->reuse && pol->supports_reuse,
+                         .reuse = !vision.count && s->cfg->reuse && qd_policy_has(pol, QD_CAP_REUSE),
                          .early_mark = s->cfg->early_mark && pol->supports_early_mark,
                          .prefill_progress = pol->prefill_progress_sse ? on_prefill : NULL,
                          .vision = vision.count ? &vision : NULL,
@@ -2763,9 +2784,12 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
     model_slot *slot = &cfg.models[i];
     slot->arch = qd_detect_arch(slot->dir, error, sizeof error);
+    if (i && slot->arch == QD_ARCH_UNKNOWN)
+      fprintf(stderr, "warning: alternate %s is unavailable until it can be "
+                      "detected: %s\n", slot->name, error);
     const qd_provider_policy *pol = qd_provider_policy_for_arch(slot->arch);
-    if (i && slot->dflash[0] && !pol->supports_dflash)
-      return usage_exit("--alt-dflash requires a Qwen4 alternate");
+    if (i && slot->dflash[0] && !qd_policy_has(pol, QD_CAP_DFLASH))
+      return usage_exit("--alt-dflash requires an alternate whose family supports DFlash2 (Qwen4)");
     if (slot->arch != QD_ARCH_UNKNOWN) {
       if (pol->reject_loop_sidecar) {
         char loop[4096];
@@ -2773,7 +2797,7 @@ int main(int argc, char **argv) {
         if (access(loop, F_OK) == 0)
           return usage_exit("ACE loop models require quench-music or quench-generate");
       }
-      if (!pol->supports_nvfp4) {
+      if (!qd_policy_has(pol, QD_CAP_NVFP4)) {
         if ((!i || specified[CACHE_KV][i]) && slot->cache.kv_cache_q4) {
           char msg[128];
           snprintf(msg, sizeof msg, "%s requires --kv-cache bf16", pol->display_name);
@@ -2881,7 +2905,14 @@ int main(int argc, char **argv) {
       }
     }
   }
-  if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error))) {
+  if (cfg.models[0].arch == QD_ARCH_UNKNOWN) {
+    char why[1024];
+    qd_detect_arch(cfg.models[0].dir, why, sizeof why);
+    fprintf(stderr, "%s\n", why);
+    return 1;
+  }
+  if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error)) ||
+      tokenizer_mismatch(&cfg.models[0], s.tokenizer, error, sizeof error)) {
     fprintf(stderr, "%s\n", error);
     return 1;
   }
@@ -2906,7 +2937,7 @@ int main(int argc, char **argv) {
       cfg.models[0].name, qd_engine_arch(s.engine),
       (double)cfg.models[0].est_bytes / (double)(1ull << 30), host, port,
       cfg.models[0].cache.capacity,
-      cfg.reuse && primary_pol->supports_reuse ? "on" : "off",
+      cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
       cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
       cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,

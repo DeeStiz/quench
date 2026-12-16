@@ -883,7 +883,6 @@ static void qwen4_close(qd_adapter *a) {
 
 const qd_adapter_ops qd_qwen4_adapter_ops = {
     .arch = QD_ARCH_QWEN4,
-    .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH | QD_CAP_IMAGE,
     .name = "qwen4",
     .open = qwen4_open,
     .close = qwen4_close,

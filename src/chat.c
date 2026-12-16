@@ -802,30 +802,49 @@ int qc_xml_read_call(qc_parser *p,
 
 // ---- Per-provider chat protocol dispatch ---------------------------------
 
+// One chat protocol per family, indexed by the tokenizer's format (qd_arch).
+// A tokenizer with no chat family (QT_FORMAT_PLAIN) has no entry: chat
+// refuses it instead of borrowing another family's template.
+static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
+    [QD_ARCH_QWEN4] = &qc_qwen4_chat_ops,
+    [QD_ARCH_INKLING2] = &qc_inkling2_chat_ops,
+    [QD_ARCH_NEMOTRON_H] = &qc_nemotron_h_chat_ops,
+    [QD_ARCH_QWEN35] = &qc_qwen35_chat_ops,
+    [QD_ARCH_GEMMA4] = &qc_gemma4_chat_ops,
+};
+
+const qc_chat_ops *qc_chat_ops_for_format(int format) {
+  return format > QD_ARCH_UNKNOWN && format < QD_ARCH_COUNT ? k_chat_ops[format]
+                                                           : NULL;
+}
+
 static const qc_chat_ops *chat_ops_for(const qt_tokenizer *t) {
-  int fmt = t ? qt_format(t) : QT_FORMAT_QWEN4;
-  static const qc_chat_ops *const table[] = {
-      &qc_qwen4_chat_ops,      &qc_inkling2_chat_ops,
-      &qc_nemotron_h_chat_ops, &qc_qwen35_chat_ops,
-      &qc_gemma4_chat_ops,
-  };
-  for (size_t i = 0; i < sizeof table / sizeof *table; ++i)
-    if (table[i]->format == fmt)
-      return table[i];
-  return &qc_qwen4_chat_ops;
+  return t ? qc_chat_ops_for_format(qt_format(t)) : NULL;
+}
+
+int qc_has_chat(const qt_tokenizer *t) { return chat_ops_for(t) != NULL; }
+
+static int no_chat(char *error, size_t size) {
+  return qc_fail(error, size,
+                 "this tokenizer has no known chat format (its config.json "
+                 "names no supported model family)");
 }
 
 int qc_effort_for(const qt_tokenizer *t, int enable_thinking,
                   const char *effort, int *out, char *error, size_t size) {
-  return chat_ops_for(t)->effort(enable_thinking, effort, out, error, size);
+  const qc_chat_ops *ops = chat_ops_for(t);
+  return ops ? ops->effort(enable_thinking, effort, out, error, size)
+             : no_chat(error, size);
 }
 
 uint32_t qc_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
-  return chat_ops_for(t)->stop_ids(t, stops);
+  const qc_chat_ops *ops = chat_ops_for(t);
+  return ops ? ops->stop_ids(t, stops) : 0;
 }
 
 uint32_t qc_reasoning_close_id(const qt_tokenizer *t) {
-  return chat_ops_for(t)->reasoning_close_id(t);
+  const qc_chat_ops *ops = chat_ops_for(t);
+  return ops ? ops->reasoning_close_id(t) : UINT32_MAX;
 }
 
 int qc_render_segments(const qt_tokenizer *t, qc_segments *s, qt_ids *ids,
@@ -860,7 +879,10 @@ int qc_render(const qt_tokenizer *t, const json_t *messages,
   qc_segments s = {.error = error, .error_size = error_size};
   if (o->effort < QC_EFFORT_OFF || o->effort > QC_EFFORT_XHIGH)
     return qc_fail(error, error_size, "invalid reasoning effort");
-  int st = chat_ops_for(t)->render(t, &s, messages, tools, o, ids, text);
+  const qc_chat_ops *ops = chat_ops_for(t);
+  if (!ops)
+    return no_chat(error, error_size);
+  int st = ops->render(t, &s, messages, tools, o, ids, text);
   if (st && !s.failed)
     return qc_fail(error, error_size, "cannot render chat prompt");
   return st ? -1 : 0;
@@ -884,6 +906,8 @@ void qc_parser_init_xml(qc_parser *p, const qt_tokenizer *t, int in_reasoning,
 
 qc_parser *qc_parser_new(const qt_tokenizer *t, const json_t *tools,
                          int in_reasoning, qc_sink sink) {
+  if (!chat_ops_for(t))
+    return NULL;
   qc_parser *p = calloc(1, sizeof *p);
   if (!p)
     return NULL;

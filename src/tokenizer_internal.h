@@ -34,7 +34,8 @@ typedef struct {
 } qt_hf_merge;
 
 struct qt_tokenizer {
-  int format;        // QT_FORMAT_*
+  int format;        // QT_FORMAT_* (qd_arch of the chat family)
+  uint32_t quirks;   // QD_TOK_* of that family, set with format
   int ignore_merges; // use an existing whole-piece token before BPE
   uint32_t base, vocab;
   uint8_t *pool;     // every token's bytes

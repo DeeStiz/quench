@@ -6,24 +6,14 @@
 #define QUENCH_ADAPTER_H
 
 #include "engine.h"
+#include "model_family.h"
 #include "stage_session.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
-typedef enum {
-  QD_ARCH_UNKNOWN = 0,
-  QD_ARCH_QWEN4 = 1,
-  QD_ARCH_INKLING2 = 2,
-  QD_ARCH_NEMOTRON_H = 3,
-  QD_ARCH_QWEN35 = 4,
-  QD_ARCH_GEMMA4 = 5,
-} qd_arch;
-
-// Inspect <directory>/config.json and return the detected architecture, or
-// QD_ARCH_UNKNOWN with a diagnostic in error.
-qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size);
-const char *qd_arch_name(qd_arch arch);
+// Family detection (qd_detect_arch, qd_arch_name, qd_capabilities) lives in
+// model_family.h.
 
 typedef struct qd_adapter qd_adapter;
 
@@ -41,18 +31,9 @@ typedef struct {
   uint32_t block_count;
 } qd_head_restriction;
 
-// Static adapter support. Configured modes and loaded weights are separate.
-enum {
-  QD_CAP_CHAT = 1u, QD_CAP_SAMPLING = 2u, QD_CAP_REUSE = 4u, QD_CAP_PARK = 8u,
-  QD_CAP_NVFP4 = 16u, QD_CAP_COPIES = 32u, QD_CAP_MTP = 64u, QD_CAP_DFLASH = 128u,
-  QD_CAP_DSPARK = 256u, QD_CAP_IMAGE = 512u, QD_CAP_AUDIO = 1024u,
-  QD_CAP_VIDEO = 2048u, QD_CAP_TOOLS = 4096u
-};
-uint32_t qd_capabilities(qd_arch arch);
 
 typedef struct {
   qd_arch arch;
-  uint32_t capabilities;
   const char *name;
   qd_adapter *(*open)(const char *directory, const char *metallib,
                       const qd_engine_options *options, char *error,
@@ -85,6 +66,9 @@ extern const qd_adapter_ops qd_inkling2_adapter_ops;
 extern const qd_adapter_ops qd_nemotron_h_adapter_ops;
 extern const qd_adapter_ops qd_qwen35_adapter_ops;
 extern const qd_adapter_ops qd_gemma4_adapter_ops;
+
+// The engine for a family, or NULL when this build has none.
+const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch);
 
 // An engine on a borrowed stage session (stage_session.h), for processes that
 // host several GPU components on one stage device: the engine neither opens

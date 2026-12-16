@@ -10,9 +10,17 @@
 
 #include <stdint.h>
 
+// How the server prepares media for a family's prompts.
+typedef enum {
+  QD_MEDIA_IMAGES = 0,      // image connectors (vision_input.h)
+  QD_MEDIA_GEMMA_BLOCKS = 1 // Gemma image/audio/video blocks (gemma_media.m)
+} qd_media_kind;
+
+// Server and generator behaviour per family. What a family can do is its
+// capability set in model_family.c; this table holds defaults and protocol
+// details only.
 typedef struct {
   qd_arch arch;
-  int tokenizer_format;             // QT_FORMAT_*
   const char *display_name;         // Human-readable name for diagnostics
   const char *media_label;          // Log label ("images" or "media blocks")
   uint32_t default_chunk;           // Server prefill chunk default
@@ -22,9 +30,9 @@ typedef struct {
   uint32_t default_mtp_vocab_limit; // Draft head shortlist when MTP active
   uint8_t batch_verify;
   uint8_t overlap;
-  uint8_t supports_reuse;
-  uint8_t supports_nvfp4;
-  uint8_t supports_dflash;
+  // quench-generate turns on the family's drafts (default MTP depth and
+  // vocabulary, copy drafts) for long requests unless --mtp is given.
+  uint8_t auto_drafts;
   uint8_t supports_tuning;
   uint8_t supports_reasoning_budget;
   uint8_t supports_compact_tools;
@@ -36,9 +44,8 @@ typedef struct {
   uint8_t loop_guard_always;
   uint8_t loop_detect_cycles;
   uint8_t prefill_progress_sse;
-  uint8_t uses_gemma_media;
+  qd_media_kind media_kind;
   uint8_t reject_loop_sidecar;
-  uint8_t require_matching_tokenizer;
   // Default sampling when neither request nor server CLI overrides:
   float think_temp, think_top_p, think_presence;
   uint32_t think_top_k;
@@ -46,10 +53,13 @@ typedef struct {
   uint32_t plain_top_k;
 } qd_provider_policy;
 
-// Look up policy by detected architecture or loaded tokenizer format.
-// Always returns a non-NULL policy (falls back to a safe BF16 default for
-// QD_ARCH_UNKNOWN so callers never dereference NULL).
+// Policy by family. Always non-NULL: QD_ARCH_UNKNOWN (an alternate whose
+// config could not be read yet) gets a conservative row with no features.
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch);
-const qd_provider_policy *qd_provider_policy_for_format(int tokenizer_format);
+// 1 when the policy's family has every capability bit in caps.
+int qd_policy_has(const qd_provider_policy *p, uint32_t caps);
+// 1 when a known family has no policy row (tests use this to keep the
+// registry and this table in step).
+int qd_provider_policy_missing(qd_arch arch);
 
 #endif

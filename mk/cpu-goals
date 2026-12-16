@@ -43,3 +43,5 @@ speech-test
 voice-lane-test
 image-test
 media-test
+model-family-test
+generate-options-test
