@@ -60,7 +60,8 @@ QWEN35 = {
         "layer_types": ["linear_attention"] * 8 + ["full_attention"] * 8,
         "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 16,
         "linear_num_value_heads": 2, "linear_value_head_dim": 16, "num_key_value_heads": 8,
-        "head_dim": 256, "vocab_size": 4096}}
+        "head_dim": 256, "vocab_size": 4096, "hidden_size": 2048, "intermediate_size": 4096,
+        "num_attention_heads": 8}}
 GEMMA = {
     "model_type": "gemma4_text", "layer_types": ["sliding_attention", "full_attention"],
     "hidden_size": 64, "intermediate_size": 128, "vocab_size": 4096,
@@ -247,6 +248,7 @@ class Check(unittest.TestCase):
                              code=0)
         loop, _ = self.check(str(looped), "--memory-gib", "64", code=0)
         self.assertEqual(loop["capacity"], 1000)
+        self.assertEqual(loop["max_capacity_fits"], 1000)
         self.assertEqual(loop["kv_bytes"] * 4, base["kv_bytes"] * 6)
         self.assertGreater(loop["state"], base["state"])
         self.assertGreater(loop["weights"], base["weights"])

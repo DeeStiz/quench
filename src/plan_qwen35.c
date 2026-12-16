@@ -140,6 +140,47 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
+// Elements per prefill row in the scratch pool (src/qwen35.c forward): the
+// pool shares buffers of equal size, so each size needs its base count plus
+// the larger of what a linear or an attention visit takes.
+typedef struct {
+  uint64_t hidden, inter, conv, value, v_heads, q, kv;
+  int loop;
+} q35_widths;
+
+static uint64_t row_elements(const q35_widths *w) {
+  enum { N = 12 };
+  uint64_t size[N] = {0}, base[N] = {0}, kind[2][N] = {{0}};
+  int n = 0;
+#define TAKE(where, s, c)                                                      \
+  do {                                                                         \
+    int i_ = 0;                                                                \
+    while (i_ < n && size[i_] != (s))                                          \
+      ++i_;                                                                    \
+    if (i_ == n && n < N)                                                      \
+      size[n++] = (s);                                                         \
+    if (i_ < N)                                                                \
+      (where)[i_] += (c);                                                      \
+  } while (0)
+  TAKE(base, w->hidden, 3 + (w->loop ? 1 : 0)); // xa, xb, hn (+ loop write)
+  for (int k = 0; k < 2; ++k) {
+    // mixer output, hn2 and down (+ the loop projection), and the MLP.
+    TAKE(kind[k], w->hidden, 3 + (w->loop ? 1 : 0));
+    TAKE(kind[k], w->inter, 3);
+  }
+  TAKE(kind[0], w->conv, 2);
+  TAKE(kind[0], w->value, 3);
+  TAKE(kind[0], w->v_heads, 2);
+  TAKE(kind[1], 2 * w->q, 1);
+  TAKE(kind[1], w->kv, 3);
+  TAKE(kind[1], w->q, 3);
+#undef TAKE
+  uint64_t total = 0;
+  for (int i = 0; i < n; ++i)
+    total += size[i] * (base[i] + qd_max64(kind[0][i], kind[1][i]));
+  return total;
+}
+
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   const json_t *t = s->text, *types = json_object_get(t, "layer_types");
@@ -174,9 +215,11 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
            nkv = qd_plan_uint(t, "num_key_value_heads", 0),
            heads = qd_plan_uint(t, "num_attention_heads", 0),
            hidden = qd_plan_uint(t, "hidden_size", 0),
+           inter = qd_plan_uint(t, "intermediate_size", 0),
            hd = qd_plan_uint(t, "head_dim", heads ? hidden / heads : 0),
            vocab = qd_plan_uint(t, "vocab_size", 0);
-  if (!full || !kernel || !kh || !kd || !vh || !vd || !nkv || !hd || !vocab) {
+  if (!full || !kernel || !kh || !kd || !vh || !vd || !nkv || !hd || !vocab || !hidden ||
+      !inter || !heads) {
     snprintf(error, size, "%s: incomplete Qwen3.5 text_config", s->directory);
     return -1;
   }
@@ -190,11 +233,14 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              2 * qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) +
              qd_pg((vocab + 4095) / 4096 * 8) + qd_pg(64) + qd_pg((vocab + 31) / 32 * 4) +
              (1u << 20);
-  // Graph scratch fitted at chunks 512 and 2,048 (docs/memory-planning.md).
-  p->scratch = (uint64_t)(636203.0 + 149674.7 * (double)k);
-  // A looped model keeps one more hidden-state buffer per row (src/qwen35.c).
-  if (loop.present)
-    p->scratch += qd_pg(k * hidden * 2);
+  // Graph scratch fitted at chunks 512 and 2,048 on Qwen3.5 4B
+  // (docs/memory-planning.md); the per-row part scales with the pool's widths.
+  static const q35_widths calibrated = {2560, 9216, 2 * 16 * 128 + 32 * 128, 32 * 128, 32,
+                                        16 * 256, 4 * 256, 0};
+  q35_widths w = {hidden, inter, 2 * kh * kd + vh * vd, vh * vd, vh, heads * hd, nkv * hd,
+                  loop.present};
+  p->scratch = (uint64_t)(636203.0 + 149674.7 * (double)k * (double)row_elements(&w) /
+                                         (double)row_elements(&calibrated));
   return 0;
 }
 

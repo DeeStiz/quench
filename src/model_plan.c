@@ -467,10 +467,18 @@ uint32_t qd_plan_max_capacity(qd_plan_context *c, const qd_plan_options *options
   qd_memory_plan p;
   char error[256];
   uint32_t lo = 0, hi = QD_ENGINE_MAX_CAPACITY / 1024; // capacities in KiB
-  o.capacity = 1024;
+  // The default capacity stops at the model's own limit, which can be under
+  // 1,024 positions (a Qwen3.5 loop's initial state); plan that one directly.
+  o.capacity = 0;
   if (qd_plan_eval(c, &o, &p, error, sizeof error))
     return 0;
-  hi = qd_min64(hi, p.max_capacity / 1024);
+  uint32_t most = p.max_capacity;
+  if (most < 1024) {
+    o.capacity = most;
+    return !qd_plan_eval(c, &o, &p, error, sizeof error) && qd_plan_fit(&p, hw) <= want ? most
+                                                                                       : 0;
+  }
+  hi = qd_min64(hi, most / 1024);
   while (lo < hi) {
     uint32_t mid = (lo + hi + 1) / 2;
     o.capacity = mid * 1024;

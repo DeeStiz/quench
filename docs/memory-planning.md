@@ -94,7 +94,7 @@ A residual of 1–4 MiB per family covers constant slabs and small buffers.
 | Qwen4 | Piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by K/2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. |
 | Inkling-2 | 12,243,584 + 282,688·K |
 | Nemotron-H | 72,725,116 + 206,511.8·K, plus 2.5 MiB with BF16 KV |
-| Qwen3.5 | 636,203 + 149,674.7·K |
+| Qwen3.5 | 636,203 + 149,674.7·K on 4B; the per-row term scales with the scratch pool's widths (hidden, MLP, linear and attention) |
 
 Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
 
