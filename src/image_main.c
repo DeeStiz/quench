@@ -29,8 +29,8 @@ static uint64_t number(const char *str) {
 }
 static int dimension(const char *str) {
   uint64_t n = number(str);
-  if (n < 256 || n > 1024 || n % 16)
-    fail("dimensions must be multiples of 16 from 256 to 1024");
+  if (n < 256 || n > 2048 || n % 16)
+    fail("dimensions must be multiples of 16 from 256 to 2048");
   return (int)n;
 }
 static int tokenize(const char *prompt, uint32_t ids[TEXT]) {

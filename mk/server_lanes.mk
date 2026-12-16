@@ -1,8 +1,8 @@
-# Multi-lane GPU memory budget and concurrency coordinator for quench-server.
-build/quench-server: $(OBJ)/src/server_lanes.o
+# Multi-lane GPU memory budget coordinator and media/voice/video lane helpers.
+build/quench-server: $(OBJ)/src/server_lanes.o $(OBJ)/src/server_media.o
 
-build/server_lanes_test: $(OBJ)/tests/server_lanes_test.o $(OBJ)/src/server_lanes.o Makefile | build
-	$(CC) $(LDFLAGS) $(OBJ)/tests/server_lanes_test.o $(OBJ)/src/server_lanes.o -o $@
+build/server_lanes_test: $(OBJ)/tests/server_lanes_test.o $(OBJ)/src/server_lanes.o $(OBJ)/src/server_media.o Makefile | build
+	$(CC) $(LDFLAGS) $(OBJ)/tests/server_lanes_test.o $(OBJ)/src/server_lanes.o $(OBJ)/src/server_media.o -o $@
 
 .PHONY: server-lanes-test
 server-lanes-test: build/server_lanes_test

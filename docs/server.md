@@ -20,10 +20,13 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
 | `--alt-model [NAME=]MODEL` | none | Register up to seven additional checkpoints, one flag per checkpoint |
-| `--image-model [NAME=]DIR` | none | Register up to four FLUX.2 Klein 4B checkpoints on the MLX C image lane (`POST /v1/images/generations`, dynamically loaded from `quench_image_lane.dylib`; auto-enables `--parallel 4` when `--parallel` is unset) |
+| `--image-model [NAME=]DIR` | none | Register up to four FLUX.2 Klein 4B checkpoints on the MLX C image lane (`POST /v1/images/generations`, `256`–`2048` multiples of 16 with tiled VAE decode above `1024`, dynamically loaded from `quench_image_lane.dylib`) |
+| `--tts-model [NAME=]DIR` | none | Register up to two Supertonic 2 CPU/ONNX TTS checkpoints (`POST /v1/audio/speech`, returning `audio/wav` or `b64_json`, dynamically loaded from `quench_voice_lane.dylib`, zero GPU cost) |
+| `--asr-model [NAME=]DIR` | none | Register up to two Qwen3-ASR 0.6B CPU/ONNX checkpoints (`POST /v1/audio/transcriptions`, accepting `multipart/form-data`, raw `audio/wav`, or JSON `audio_b64`, zero GPU cost) |
+| `--video-model [NAME=]DIR` | none | Register up to two LTX-2.5 checkpoints on `QL_LANE_VIDEO` (`POST /v1/videos/generations`, `256`–`768`, `1`–`4 s`, two-stage `mlx-q4` + 48 kHz stereo audio via `quench-media` subprocess) |
 | `--image-staged` | resident on | Release FLUX.2 Klein safetensors stages after each image instead of keeping them resident in RAM (~9 GiB peak vs ~16.4 GiB resident) |
-| `--gpu-budget-gib GIB` | 32 | Shared GPU working-set budget across the LLM and image lanes; lanes run simultaneously when their combined estimate fits and auto-evict idle conflicting lanes when exceeded (`0` forces strict mutual exclusion) |
-| `--image-lane-lib PATH` | beside the executable | Override path to `quench_image_lane.dylib` |
+| `--gpu-budget-gib GIB` | 32 | Shared GPU working-set budget across the LLM, image, and video lanes; lanes run simultaneously when their combined estimate fits and auto-evict idle conflicting lanes when exceeded (`0` forces strict mutual exclusion) |
+| `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
@@ -74,7 +77,10 @@ The local configuration adds Gemma 4 and the two [trellis exports](trellis.md) t
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
 | [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
 | [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
-| `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `256`–`1024` multiples of 16, `b64_json` PNG); runs concurrently alongside smaller LLMs within `--gpu-budget-gib 32` and auto-evicts larger LLMs cleanly |
+| `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
+| `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention) |
+| `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
+| `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane | Native MLX C (`POST /v1/videos/generations`, `256`–`768`, `1`–`4 s`, two-stage `mlx-q4` + 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
@@ -406,8 +412,9 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make nemotron-h-chat-test NEMOTRON_H_MODEL=... PYTHON=...` | CPU-only tokenizer and chat prompt parity against the checkpoint’s Hugging Face tokenizer and Jinja template, plus streamed response parsing |
 | `make chat-test MODEL=... PYTHON=...` | `src/chat.c` + `src/chat_qwen4.c` rendering against `encoding_qwen4.py` (tools, tool-result reordering, efforts, preserved and dropped reasoning, JSON number and escape formatting, errors) and tool-call reading against `qwen4_detector.py` |
 | `make provider-policy-test` | CPU checks for the table-driven per-provider policy defaults, capabilities, thinking/effort rules and model-specific validations in `src/provider_policy.c` |
-| `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c`: simultaneous within-budget overlap, over-budget drain + eviction, solo oversize admission, and keep-warm idle locking |
-| `quench-build gpu --consumers-paused -- python3.15 tests/concurrent_lanes_test.py` | Exclusive GPU test verifying simultaneous `Qwen3.5-4B` streaming chat + `FLUX.2-klein-4B` `512×512` generation (wall-clock overlap, bit-exact text and PNG parity) and tight-budget auto-eviction + reload |
+| `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c` & `src/server_media.c`: simultaneous within-budget overlap, 3-lane video eviction, solo oversize admission, keep-warm locking, base64 codec, and multipart WAV parsing |
+| `make voice-lane-test` | CPU check for `build/quench_voice_lane.dylib` ABI (pass `TTS_DIR ASR_DIR` for live Supertonic → Qwen3-ASR CPU round-trip) |
+| `quench-build gpu --consumers-paused -- python3.15 tests/multimodal_server_test.py` | Exclusive GPU test verifying 3-way simultaneous chat + image + voice (TTS→ASR), tiled 2K (`2048×2048`) FLUX.2 Klein, and LTX-2.5 two-stage video with auto-eviction and LLM reload |
 | `make reuse-test MODEL=... PYTHON=...` | `qd_engine_stream` with reuse against a fresh engine with the same prefill chunk boundaries: snapshot reuse, an exact repeat, a cancelled request, an unrelated prompt in between, and continuing from the output (against one-row prefill of it) |
 | `make parking-pages-test` | CPU check for page ownership, cache byte mismatches, partial restores and eviction. No model or server interruption required. |
 | `make park-test MODEL=... PYTHON=...` | Exclusive GPU window. Includes shared NVFP4 branches, exact byte and slot limits, eviction and restoration. Save points: a prompt sharing 9,000 IDs of a 12,000-ID conversation restarts at 8,192 from the device or from parking, with the IDs and draft statistics of a fresh prompt; a rewritten 40,000-ID history restarts at 16,384. Two conversations alternating through one engine with parking give exactly the IDs and draft statistics each gives continued alone; a too-small budget parks nothing; one slot alternates two conversations and keeps only the newest; at about 2,000 and 10,000 IDs per conversation; then four interleaved conversations, the main one growing to 40,000 IDs, each turn continuing from its own state |

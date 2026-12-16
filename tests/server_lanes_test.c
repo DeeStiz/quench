@@ -1,9 +1,12 @@
 // Pure-CPU concurrency & GPU memory budget tests for src/server_lanes.c.
 #include "../src/server_lanes.h"
+#include "../src/server_media.h"
 
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 static atomic_int g_llm_evicts;
@@ -182,11 +185,74 @@ static void test_strict_exclusive_and_idle_try(void) {
   ql_destroy(&c);
 }
 
+// --- Test 5: Three-lane video eviction clears both co-resident LLM & Image ---
+
+static void test_three_lane_video_eviction(void) {
+  const uint64_t GiB = 1ull << 30;
+  ql_coordinator c;
+  assert(ql_init(&c, 32 * GiB) == 0);
+  atomic_store(&g_llm_evicts, 0);
+  atomic_store(&g_img_evicts, 0);
+  ql_set_evict(&c, QL_LANE_LLM, on_llm_evict, NULL);
+  ql_set_evict(&c, QL_LANE_IMAGE, on_img_evict, NULL);
+
+  ql_mark_loaded(&c, QL_LANE_LLM, 8 * GiB);
+  ql_mark_loaded(&c, QL_LANE_IMAGE, 16 * GiB);
+
+  // Requesting a 28 GiB LTX-2.5 video lane must evict BOTH LLM (8) and Image (16).
+  assert(ql_acquire(&c, QL_LANE_VIDEO, 28 * GiB) == 0);
+  assert(atomic_load(&g_llm_evicts) == 1);
+  assert(atomic_load(&g_img_evicts) == 1);
+  ql_release(&c, QL_LANE_VIDEO, 0, 0);
+
+  ql_snapshot snap;
+  ql_get_snapshot(&c, &snap);
+  assert(snap.evictions == 2);
+  assert(snap.lanes[QL_LANE_LLM].loaded == 0);
+  assert(snap.lanes[QL_LANE_IMAGE].loaded == 0);
+  assert(snap.lanes[QL_LANE_VIDEO].loaded == 0);
+  ql_destroy(&c);
+}
+
+// --- Test 6: Base64 round-trip and multipart/form-data WAV extraction ---
+
+static void test_media_helpers(void) {
+  const uint8_t sample[] = {0x52, 0x49, 0x46, 0x46, 0x00, 0xff, 0x7f, 0x80, 0x01};
+  char *b64 = qm_base64_encode(sample, sizeof sample);
+  assert(b64 != NULL);
+  uint8_t *dec = NULL;
+  size_t dec_len = 0;
+  assert(qm_base64_decode(b64, strlen(b64), &dec, &dec_len) == 0);
+  assert(dec_len == sizeof sample && memcmp(dec, sample, sizeof sample) == 0);
+  free(b64);
+  free(dec);
+
+  const char *ct = "multipart/form-data; boundary=----QuenchBound123";
+  const char mp[] =
+      "------QuenchBound123\r\n"
+      "Content-Disposition: form-data; name=\"model\"\r\n\r\n"
+      "qwen3-asr\r\n"
+      "------QuenchBound123\r\n"
+      "Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+      "Content-Type: audio/wav\r\n\r\n"
+      "RIFF\x24\x00\x00\x00WAVEfmt \r\n"
+      "------QuenchBound123--\r\n";
+  const uint8_t *file_ptr = NULL;
+  size_t file_len = 0;
+  char model[64] = {0};
+  assert(qm_multipart_extract(ct, (const uint8_t *)mp, sizeof mp - 1, &file_ptr,
+                              &file_len, model, sizeof model) == 0);
+  assert(strcmp(model, "qwen3-asr") == 0);
+  assert(file_len == 16 && memcmp(file_ptr, "RIFF", 4) == 0);
+}
+
 int main(void) {
   test_concurrent_small_lanes();
   test_over_budget_drains_and_evicts();
   test_single_large_model_alone();
   test_strict_exclusive_and_idle_try();
-  puts("server_lanes_test: concurrent overlap, budget eviction, solo oversize, and keep-warm passed");
+  test_three_lane_video_eviction();
+  test_media_helpers();
+  puts("server_lanes_test: concurrent overlap, 3-lane eviction, base64, and multipart passed");
   return 0;
 }
