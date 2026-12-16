@@ -132,6 +132,8 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
       json_t *cfg = json_load_file(config_path, 0, NULL);
       set_format(t, qd_chat_family_of_config(cfg));
+      if (t->format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
+        t->quirks |= QD_TOK_DUST;
       // Decision uses the same BPE rules as Lightning, but has no chat protocol.
       const char *arch = json_string_value(json_array_get(json_object_get(cfg, "architectures"), 0));
       if (arch && !strcmp(arch, "NemotronForDecision") && t->format == QT_FORMAT_PLAIN)

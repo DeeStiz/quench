@@ -65,6 +65,14 @@ int main(void) {
   assert(detect("{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":\"gemma4_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
 
+  assert(qd_is_dust(NULL, "/models/dust-research-v1-9b/"));
+  assert(qd_is_dust(NULL, "models--Sandflow--dust-research-v1-9b/snapshots/abc"));
+  assert(!qd_is_dust(NULL, "/models/dust-research-v1-9b-copy"));
+  assert(!qd_is_dust(NULL, "/models/Qwen3.5-9B"));
+  json_t *dust = json_pack("{s:s}", "_name_or_path", "Sandflow/dust-research-v1-9b");
+  assert(qd_is_dust(dust, "/models/renamed"));
+  json_decref(dust);
+
   // 3. Successors and look-alikes are not claimed by an existing engine.
   const char *unclaimed[] = {
       "{\"model_type\":\"qwen4_5_moe\"}",

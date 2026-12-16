@@ -126,8 +126,9 @@ static int classify(context *x, const char *name) {
                                                                   : QD_BACKBONE;
   if (!strncmp(name, "mtp.", 4))
     return QD_MTP;
-  // Unified Gemma stores modality projections outside the text backbone.
-  if (!strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
+  // Qwen towers and Unified Gemma projections live outside the text backbone.
+  if (!strncmp(name, "model.visual.", 13) ||
+      !strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
       !strncmp(name, "embed_vision.", 13))
     return QD_VISION;
   if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14))
@@ -261,6 +262,14 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
   const json_t *shape = json_object_get(tensor, "shape");
   uint32_t rank = (uint32_t)json_array_size(shape);
   uint64_t columns = (uint64_t)json_integer_value(json_array_get(shape, 1));
+  if (!strcmp(name, "model.visual.patch_embed.proj.weight") &&
+      (rank != 5 || columns != 3 ||
+       json_integer_value(json_array_get(shape, 2)) != 2 ||
+       json_integer_value(json_array_get(shape, 3)) != 16 ||
+       json_integer_value(json_array_get(shape, 4)) != 16)) {
+    free(copy);
+    return bad(x, "%s: expected [out,3,2,16,16]", name);
+  }
   c->tensors[c->count++] = (qd_tensor){copy, shard, offset, bytes, rows, columns,
                                        rank, (uint8_t)component, type};
   return 0;
@@ -410,22 +419,26 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
     return NULL;
   }
   const char *index_name = "model.safetensors.index.json";
-  // Only a missing index permits a single-file export. A broken index must fail.
+  uint64_t index_size;
+  // Hugging Face omits the index for a single shard. Never ignore an
+  // existing index, even if it is unreadable or malformed.
   struct stat st;
-  if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) {
+  if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
+      errno == ENOENT) {
     c->shards = calloc(1, sizeof *c->shards);
     if (!c->shards || !(c->shards[0] = strdup("model.safetensors"))) {
-      bad(&x, "out of memory indexing single checkpoint");
+      bad(&x, "out of memory indexing single shard");
     } else {
       c->shard_count = 1;
-      if (!read_shard(&x, c, 0, NULL) && c->count)
-        return c;
-      bad(&x, "empty checkpoint");
+      if (!read_shard(&x, c, 0, NULL)) {
+        if (c->count)
+          return c;
+        bad(&x, "model.safetensors: no tensors");
+      }
     }
     qd_checkpoint_close(c);
     return NULL;
   }
-  uint64_t index_size;
   int fd = open_file(&x, c->directory, index_name, &index_size);
   json_t *index = fd < 0 ? NULL : read_object(&x, fd, index_size, index_name);
   if (fd >= 0)
