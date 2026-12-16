@@ -1,6 +1,7 @@
 // Qwen4 memory plan (src/engine.c, src/decode_build.c, src/dflash.c).
 // Shapes the engine compiles in: hidden 2048, vocabulary 248,320, DeltaNet
 // conv 3x8192 BF16 and recurrent 32x128x128 FP32 state per linear layer.
+#include "dflash.h"
 #include "model_plan_internal.h"
 
 #include <stdio.h>
@@ -77,6 +78,10 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
   }
   if (o->dflash_dir) {
+    // The loader's own checks first (src/dflash_check.c): an unusable draft is
+    // an error, not a plan.
+    if (qd_dflash_check(o->dflash_dir, error, size))
+      return -1;
     char path[4096];
     snprintf(path, sizeof path, "%s/model.safetensors", o->dflash_dir);
     qd_plan_tensor *t, *bound;

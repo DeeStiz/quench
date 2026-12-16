@@ -308,6 +308,14 @@ class Check(unittest.TestCase):
         self.assertEqual((plan["kv"], plan["capacity"]), ("nvfp4", 131072))
         env.pop("QUENCH_KV_CACHE")
         self.assertEqual(cap(*big, env=env)["kv"], "bf16")
+        # A DFlash2 draft the loader would refuse is a draft error (exit 2).
+        draft = self.root / "draft"
+        write_model(draft, {"model_type": "dflash"}, [("fc.weight", "BF16", [2048, 10240])],
+                    index=False)
+        r = subprocess.run([RUNNER, "check", model, "--dflash", str(draft)], capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("dflash_config", r.stderr)
 
     def test_this_machine(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)

@@ -31,5 +31,7 @@ src/gemma4_config.c
 src/gemma4_config.h
 src/decode_graph.h
 src/qwen35_ops.h
+src/dflash_check.c
+src/dflash.h
 # Qwen3.5 chat shares the four-image limit with vision input.
 src/vision.h
