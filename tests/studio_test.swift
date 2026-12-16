@@ -1,5 +1,55 @@
 import Foundation
+import Synchronization
 import simd
+
+// Simulate a request queued on Quench's serialized LLM lane. Its switch runs
+// even if a client has already disconnected.
+private final class DelayedSwitch: URLProtocol, @unchecked Sendable {
+    static let active = Mutex("prior")
+    static let restored = Mutex(false)
+    static let queued = AsyncStream<Void>.makeStream()
+    static let resume = AsyncStream<Void>.makeStream()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        switch request.url!.path {
+        case "/v1/models":
+            let current = Self.active.withLock { $0 }
+            let entries: [[String: Any]] = ["prior", Dust.id].map { name in
+                [
+                    "id": name,
+                    "quench": ["active": name == current, "lane": "llm", "capabilities": ["image_input"]],
+                ]
+            }
+            respond(try! JSONSerialization.data(withJSONObject: ["data": entries]))
+        case "/v1/chat/completions":
+            Self.queued.continuation.yield(())
+            Task.detached { @Sendable [self] in
+                for await _ in Self.resume.stream { break }
+                Self.active.withLock { $0 = Dust.id }
+                respond(Data("data: [DONE]\n\n".utf8))
+            }
+        case "/v1/models/load":
+            let switched = Self.active.withLock { state in
+                let wasDust = state == Dust.id
+                state = "prior"
+                return wasDust
+            }
+            Self.restored.withLock { $0 = switched }
+            respond(Data())
+        default: fatalError("Unexpected request")
+        }
+    }
+
+    private func respond(_ data: Data) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
 
 @main
 struct StudioTests {
@@ -30,7 +80,28 @@ struct StudioTests {
         }
     }
 
+    static func checkCancellation() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedSwitch.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let job = Task {
+            try await Dust.generate(prompt: "cup", images: [], using: session) { _ in }
+        }
+        for await _ in DelayedSwitch.queued.stream { break }
+        job.cancel()
+        try await Task.sleep(for: .milliseconds(100))
+        DelayedSwitch.resume.continuation.yield(())
+        do {
+            _ = try await job.value
+            fatalError("Expected cancellation")
+        } catch is CancellationError {}
+        precondition(DelayedSwitch.restored.withLock { $0 })
+        precondition(DelayedSwitch.active.withLock { $0 == "prior" })
+    }
+
     static func main() async throws {
+        try await checkCancellation()
         try checkInput()
         defer { try? FileManager.default.removeItem(at: Revision.library) }
         let resources = URL(fileURLWithPath: "build/Quench 3D.app/Contents/Resources", isDirectory: true)

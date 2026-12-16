@@ -82,7 +82,7 @@ enum Dust {
         var current: String? { data.first { $0.quench.lane == "llm" && $0.quench.active }?.id }
     }
 
-    static func catalog() async throws -> Catalog {
+    static func catalog(using session: URLSession = Dust.session) async throws -> Catalog {
         let request = URLRequest(url: base.appendingPathComponent("models"), timeoutInterval: 10)
         let (data, _) = try await session.data(for: request)
         let catalog = try JSONDecoder().decode(Catalog.self, from: data)
@@ -118,14 +118,14 @@ enum Dust {
     }
 
     static func generate(
-        prompt: String, images: [Data],
+        prompt: String, images: [Data], using session: URLSession = Dust.session,
         update: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> String {
         let query = try chat(prompt: prompt, images: images)
-        let previous = try await catalog().current
+        let previous = try await catalog(using: session).current
         let result: Result<String, Error>
         do {
-            result = .success(try await readStream(query, update: update))
+            result = .success(try await readStream(query, using: session, update: update))
         } catch {
             result = .failure(error)
         }
@@ -133,7 +133,7 @@ enum Dust {
         if let previous, previous != id {
             let restored = await Task.detached {
                 do {
-                    guard try await catalog().current == id else { return true }
+                    if let current = try await catalog(using: session).current, current != id { return true }
                     let (_, response) = try await session.data(for: request("models/load", ["model": previous]))
                     return (response as? HTTPURLResponse)?.statusCode == 200
                 } catch { return false }
@@ -146,10 +146,18 @@ enum Dust {
     }
 
     private static func readStream(
-        _ request: URLRequest,
+        _ request: URLRequest, using session: URLSession,
         update: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> String {
-        let (bytes, response) = try await session.bytes(for: request)
+        try Task.checkCancellation()
+        // Quench acquires the LLM lane and switches models before sending headers.
+        // A disconnected queued request can still trigger that switch. Wait for
+        // headers independently of Stop, then cancel the stream before restoring.
+        let (bytes, response) = try await Task.detached {
+            try await session.bytes(for: request)
+        }.value
+        defer { bytes.task.cancel() }
+        try Task.checkCancellation()
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             var data = Data()
             for try await byte in bytes.prefix(4096) { data.append(byte) }

@@ -19,7 +19,7 @@ The build verifies the archive SHA-256, bundles the pinned Sand3D source and Apa
 ## Make a model
 
 1. Choose **Description** and specify the object, dimensions and features. For example, try “A 60 mm tall aquarium intake guard with vertical slots and a 20 mm mounting collar.” Or choose **Photos** and add one to four still views of the same object. The app converts them to PNG at up to 2048 pixels on the long side. Dust takes photos without a caption.
-2. Choose **Generate model** (⌘Return). Source streams into the editor. A complete generation starts a Blender job automatically. If the model stops early, review the draft before building.
+2. Choose **Generate model** (⌘Return). Source streams into the editor. A complete generation starts a Blender job automatically. If the model stops early, review the draft before building. When you press **Stop** during a queued request, the app waits for the server to finish switching models so it can restore the previous one.
 3. Drag to orbit, Shift-drag to pan and scroll or pinch to zoom. Use the controls for top view, wireframe and reset. Double-click also resets the camera. The viewer shows the STL geometry with neutral shading and overall X, Y and Z bounds in millimetres.
 4. Open **Source** to change dimensions or features. **Build revision** (⌘B) saves the program and builds a new version. **Import source** (⌘O) opens a local Sand3D file for editing. Building a revision works without running Dust again.
 5. Choose **Export** to save binary STL, 3MF, GLB or the saved Python program. STL coordinates and 3MF units are millimetres. GLB uses metres and retains Blender materials. Check wall thickness, fit and mesh quality in a slicer before printing. Dimensions inferred from photos are estimates.

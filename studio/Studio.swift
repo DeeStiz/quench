@@ -330,7 +330,10 @@ private struct Sidebar: View {
                     ProgressView().controlSize(.small)
                     Text(studio.phase)
                     Spacer()
-                    Button("Stop") { studio.task?.cancel() }
+                    Button("Stop") {
+                        studio.phase = "Stopping…"
+                        studio.task?.cancel()
+                    }.disabled(studio.task?.isCancelled == true)
                 }.frame(height: 36)
             } else {
                 Button {
