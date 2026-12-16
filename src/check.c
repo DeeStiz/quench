@@ -257,7 +257,7 @@ int quench_check_main(int argc, char **argv) {
       ++i;
     else if (!strcmp(a, "--chunk") && !parse_uint(v, 2048, &o.chunk))
       ++i;
-    else if (!strcmp(a, "--mtp") && !parse_uint(v, 3, &depth))
+    else if (!strcmp(a, "--mtp") && (!strcmp(v, "0") ? (depth = 0, 1) : !parse_uint(v, 3, &depth)))
       o.mtp_depth = (int)depth, ++i;
     else if (!strcmp(a, "--kv-cache") && (!strcmp(v, "bf16") || !strcmp(v, "nvfp4")))
       o.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;

@@ -195,6 +195,37 @@ class Check(unittest.TestCase):
         plan, _ = self.check(str(self.root / "q35"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["family"], "qwen3_5")
 
+    def test_layer_lists_follow_the_engine(self):
+        # Nemotron-H: the engine reads hybrid_override_pattern, layers_block_type
+        # or layer_types, as letters or names (src/nemotron_h_config.c).
+        base = {k: v for k, v in NEMOTRON.items() if k != "layers_block_type"}
+        plans = set()
+        for key, value in (("layers_block_type", ["mamba", "attention", "moe"]),
+                           ("hybrid_override_pattern", "M*E"),
+                           ("layer_types", ["M", "*", "E"])):
+            write_model(self.root / key, {**base, key: value}, TENSORS)
+            plan, _ = self.check(str(self.root / key), "--memory-gib", "64", code=0)
+            plans.add((plan["kv_bytes"], plan["state"]))
+        self.assertEqual(len(plans), 1, plans)
+        write_model(self.root / "dense", {**base, "hybrid_override_pattern": "M-*"}, TENSORS)
+        _, r = self.check(str(self.root / "dense"), "--memory-gib", "64", code=2)
+        self.assertIn("block list", r.stderr)
+        # Qwen3.5 without layer_types: kinds from full_attention_interval.
+        text = {k: v for k, v in QWEN35["text_config"].items() if k != "layer_types"}
+        listed = {**QWEN35["text_config"],
+                  "layer_types": ["linear_attention", "linear_attention", "linear_attention",
+                                  "full_attention"] * 4}
+        plans = []
+        for name, config in (("q35_interval", {**text, "num_hidden_layers": 16}),
+                             ("q35_listed", listed)):
+            write_model(self.root / name, {**QWEN35, "text_config": config}, TENSORS)
+            plan, _ = self.check(str(self.root / name), "--memory-gib", "64", code=0)
+            plans.append((plan["kv_bytes"], plan["state"]))
+        self.assertEqual(plans[0], plans[1])
+        # --mtp 0 turns drafting off; it is not a usage error.
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        self.check(str(self.root / "nem"), "--mtp", "0", "--memory-gib", "64", code=0)
+
     def test_gpu_family_gate(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")

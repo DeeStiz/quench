@@ -66,6 +66,14 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   const json_t *t = s->text, *types = json_object_get(t, "layer_types");
   uint64_t linear = qd_plan_count(types, "linear_attention"),
            full = qd_plan_count(types, "full_attention");
+  if (!json_is_array(types)) {
+    // As the engine decides kinds without layer_types (src/qwen35_config.c):
+    // layer i is full attention when (i + 1) % full_attention_interval == 0.
+    uint64_t layers = qd_plan_uint(t, "num_hidden_layers", 0),
+             interval = qd_plan_uint(t, "full_attention_interval", 4);
+    full = interval ? layers / interval : 0;
+    linear = layers - full;
+  }
   uint64_t kernel = qd_plan_uint(t, "linear_conv_kernel_dim", 0),
            kh = qd_plan_uint(t, "linear_num_key_heads", 0),
            kd = qd_plan_uint(t, "linear_key_head_dim", 0),

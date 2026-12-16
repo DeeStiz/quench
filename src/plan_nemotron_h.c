@@ -2,6 +2,51 @@
 #include "model_plan_internal.h"
 
 #include <stdio.h>
+#include <string.h>
+
+// Block kinds as the engine reads them (src/nemotron_h_config.c): 'M' Mamba,
+// '*' attention, 'E' MoE; 0 for anything it does not run.
+static char block_kind(const char *s) {
+  if (!strcmp(s, "M") || !strcmp(s, "mamba") || !strcmp(s, "linear_attention") ||
+      !strcmp(s, "conv"))
+    return 'M';
+  if (!strcmp(s, "*") || !strcmp(s, "attention") || !strcmp(s, "full_attention"))
+    return '*';
+  if (!strcmp(s, "E") || !strcmp(s, "moe"))
+    return 'E';
+  return 0;
+}
+
+// Counts Mamba and attention blocks from hybrid_override_pattern,
+// layers_block_type or layer_types, as a string of letters or an array of
+// names. Returns -1 when the list is missing or names an unsupported block.
+static int count_blocks(const json_t *t, uint64_t *mamba, uint64_t *attention) {
+  const json_t *pat = json_object_get(t, "hybrid_override_pattern");
+  if (!pat || json_is_null(pat))
+    pat = json_object_get(t, "layers_block_type");
+  if (!pat || json_is_null(pat))
+    pat = json_object_get(t, "layer_types");
+  *mamba = *attention = 0;
+  size_t n = json_is_string(pat) ? strlen(json_string_value(pat))
+             : json_is_array(pat) ? json_array_size(pat)
+                                  : 0;
+  if (!n)
+    return -1;
+  for (size_t i = 0; i < n; ++i) {
+    char one[2] = {0, 0};
+    const char *name = one;
+    if (json_is_string(pat))
+      one[0] = json_string_value(pat)[i];
+    else
+      name = json_string_value(json_array_get(pat, i));
+    char kind = name ? block_kind(name) : 0;
+    if (!kind)
+      return -1;
+    *mamba += kind == 'M';
+    *attention += kind == '*';
+  }
+  return 0;
+}
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
@@ -20,8 +65,12 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
-  const json_t *t = s->text, *types = json_object_get(t, "layers_block_type");
-  uint64_t mamba = qd_plan_count(types, "mamba"), attention = qd_plan_count(types, "attention");
+  const json_t *t = s->text;
+  uint64_t mamba, attention;
+  if (count_blocks(t, &mamba, &attention)) {
+    snprintf(error, size, "%s: config.json has no supported Nemotron-H block list", s->directory);
+    return -1;
+  }
   uint64_t heads = qd_plan_uint(t, "mamba_num_heads", 0),
            head_dim = qd_plan_uint(t, "mamba_head_dim", 0),
            groups = qd_plan_uint(t, "n_groups", 0),
