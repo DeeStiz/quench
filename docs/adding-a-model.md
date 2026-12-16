@@ -1,0 +1,31 @@
+# Adding a model
+
+Quench recognises a checkpoint by the `model_type` (and `text_config.model_type`) in its `config.json`. Each recognised value belongs to one **model family**, listed in [`src/model_family.c`](../src/model_family.c). A family has one engine, one chat protocol, one tokenizer behaviour and one row of server defaults. Names match exactly, so a successor such as `qwen4_5_moe` or `gemma5` is reported as unsupported rather than run on an engine that was never validated on it.
+
+## A new export of a supported family
+
+A new size, quantization or fine-tune that keeps the same `model_type`, tensor names and tokenizer needs no code. Point `quench-generate` or `quench-server` at the directory. The family's config parser validates tensor shapes, dtypes and quantization overrides when the engine opens, and reports the first mismatch.
+
+If the export renames its `model_type` but is otherwise identical, add the name to that family's `MATCHES(...)` list in `src/model_family.c` and to the detection cases in `tests/model_family_test.c`.
+
+## A new family
+
+A new architecture needs its own engine. Registration is one row per layer, and `make model-family-test` fails until every layer has its row.
+
+1. **Registry.** Add a `QD_ARCH_*` value before `QD_ARCH_COUNT` in [`src/model_family.h`](../src/model_family.h) and a row in `k_families` (`src/model_family.c`): name, display name, `model_type` matches, capabilities (`QD_CAP_*`) and tokenizer quirks (`QD_TOK_*`). Capabilities are declared only here; the server's `/v1/models` list, policy checks and generator defaults all read them.
+2. **Engine.** Write the adapter (`src/<family>.c`, config parser, Metal kernels) exposing a `qd_adapter_ops` ([`src/adapter.h`](../src/adapter.h)), and add it to `k_adapters` in [`src/adapter.c`](../src/adapter.c). Keep pure-C parts (config, parking) free of Metal so they get CPU tests.
+3. **Build.** Add `mk/<family>.mk` appending to `ENGINE_SOURCES` and `STAGE_AIR`, plus CPU test goals, and list GPU-free goals in [`mk/cpu-goals`](../mk/cpu-goals).
+4. **Chat.** Add `src/chat_<family>.c` with a `qc_chat_ops` (render, stop IDs, reasoning close ID, streaming parser) and its row in `k_chat_ops` ([`src/chat.c`](../src/chat.c)); add the source to `CHAT_SOURCES` in the Makefile. Check it against the model's `chat_template.jinja` with a reference test like `tests/gemma4_chat_test.py`.
+5. **Tokenizer.** Hugging Face ByteLevel BPE (`tokenizer.json`) works without changes. A different pretokenizer or merge rule gets a `QD_TOK_*` flag handled in `src/tokenizer.c`/`src/tokenizer_hf.c`.
+6. **Server and generator defaults.** Add a row to [`src/provider_policy.c`](../src/provider_policy.c): prefill chunk, default context, draft defaults (`auto_drafts`, MTP depth, copy gram), sampling defaults per thinking mode, reasoning and tool protocol flags, and `media_kind`.
+7. **Media (optional).** Image, audio or video input needs a connector row in [`src/vision_adapter.c`](../src/vision_adapter.c) that matches the vision config and verifies the weights.
+
+A checkpoint that reuses a family's tokenizer and chat format but runs on its own engine (Fish Audio's `fish_omni` uses Qwen3.5's) goes in `k_chat_aliases` instead of the family table.
+
+## What fails, and how
+
+- An unrecognised `config.json` fails at open with the `model_type`, the declared `architectures` and the supported families.
+- A recognised family with no engine in this build fails with "this build has no ... engine".
+- A tokenizer whose `config.json` names no family (text encoders, ASR) still encodes and decodes, but chat refuses it, and the server refuses a model whose tokenizer speaks a different family's protocol.
+
+Before claiming support, follow [benchmark acceptance](benchmarks.md) and record the checks in the family's guide, as [Gemma 4](google-models.md#adapter-integration) does.

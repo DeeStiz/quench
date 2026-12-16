@@ -1,0 +1,101 @@
+// Registry checks (CPU only): every family is detected from its own
+// config.json shapes and nothing else, and every family-keyed table (policy,
+// chat) has its row. The engine table in src/adapter.c links Metal, so a
+// missing engine row is caught there at open ("this build has no ... engine")
+// and its static_assert flags a changed family count.
+#include "../src/chat_internal.h"
+#include "../src/model_family.h"
+#include "../src/provider_policy.h"
+
+#include <assert.h>
+#include <jansson.h>
+#include <stdio.h>
+#include <string.h>
+
+static qd_arch detect(const char *config) {
+  json_error_t e;
+  json_t *j = json_loads(config, 0, &e);
+  assert(j);
+  const qd_model_family *f = qd_family_match_config(j);
+  json_decref(j);
+  return f ? f->arch : QD_ARCH_UNKNOWN;
+}
+
+static qd_arch chat_family(const char *config) {
+  json_t *j = json_loads(config, 0, NULL);
+  assert(j);
+  qd_arch a = qd_chat_family_of_config(j);
+  json_decref(j);
+  return a;
+}
+
+int main(void) {
+  // 1. Every family is complete across layers.
+  assert(qd_family_count() == QD_ARCH_COUNT - 1);
+  for (uint32_t i = 0; i < qd_family_count(); ++i) {
+    const qd_model_family *f = qd_family_at(i);
+    assert(f->arch > QD_ARCH_UNKNOWN && f->arch < QD_ARCH_COUNT);
+    assert(qd_family(f->arch) == f);
+    assert(f->name && f->name[0] && f->display_name && f->display_name[0]);
+    assert(f->match_count > 0);
+    assert(f->capabilities & QD_CAP_CHAT);
+    assert(!strcmp(qd_arch_name(f->arch), f->name));
+    assert(qd_capabilities(f->arch) == f->capabilities);
+    const qd_provider_policy *p = qd_provider_policy_for_arch(f->arch);
+    assert(!qd_provider_policy_missing(f->arch) && p->arch == f->arch);
+    assert(!strcmp(p->display_name, f->display_name));
+    const qc_chat_ops *c = qc_chat_ops_for_format((int)f->arch);
+    assert(c && c->format == (int)f->arch && c->render && c->parser_init);
+    for (uint32_t j = i + 1; j < qd_family_count(); ++j)
+      assert(strcmp(f->name, qd_family_at(j)->name));
+  }
+  assert(!qd_family(QD_ARCH_UNKNOWN) && !qd_family(QD_ARCH_COUNT));
+  assert(!qc_chat_ops_for_format(QD_ARCH_UNKNOWN));
+  assert(qd_capabilities(QD_ARCH_UNKNOWN) == 0);
+  assert(!strcmp(qd_arch_name(QD_ARCH_UNKNOWN), "unknown"));
+
+  // 2. Shipped config shapes map to their family.
+  assert(detect("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe_text\"}}") == QD_ARCH_QWEN4);
+  assert(detect("{\"model_type\":\"qwen4_moe_text\"}") == QD_ARCH_QWEN4);
+  assert(detect("{\"model_type\":\"inkling2_loop\",\"text_config\":{\"model_type\":\"inkling2_loop_text\"}}") == QD_ARCH_INKLING2);
+  assert(detect("{\"model_type\":\"nemotron_h\"}") == QD_ARCH_NEMOTRON_H);
+  assert(detect("{\"model_type\":\"qwen3_5\",\"text_config\":{\"model_type\":\"qwen3_5_text\"}}") == QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"qwen3_5_text\"}") == QD_ARCH_QWEN35);
+  assert(detect("{\"model_type\":\"gemma4_unified\",\"text_config\":{\"model_type\":\"gemma4_unified_text\"}}") == QD_ARCH_GEMMA4);
+  assert(detect("{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":\"gemma4_text\"}}") == QD_ARCH_GEMMA4);
+  assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
+
+  // 3. Successors and look-alikes are not claimed by an existing engine.
+  const char *unclaimed[] = {
+      "{\"model_type\":\"qwen4_5_moe\"}",
+      "{\"model_type\":\"qwen4\"}",
+      "{\"model_type\":\"qwen5_moe\",\"text_config\":{\"model_type\":\"qwen5_moe_text\"}}",
+      "{\"model_type\":\"gemma5\",\"text_config\":{\"model_type\":\"gemma5_text\"}}",
+      "{\"model_type\":\"gemma4_unified\"}",
+      "{\"model_type\":\"gemma4_text\",\"text_config\":{\"model_type\":\"other\"}}",
+      "{\"model_type\":\"qwen3\"}",
+      "{\"model_type\":\"qwen3_asr\"}",
+      "{\"model_type\":\"fish_omni\"}",
+      "{\"text_config\":{\"ple_layer_ids\":[1,2]}}",
+      "{}",
+  };
+  for (size_t i = 0; i < sizeof unclaimed / sizeof *unclaimed; ++i)
+    assert(detect(unclaimed[i]) == QD_ARCH_UNKNOWN);
+
+  // 4. Chat formats: families speak their own; fish_omni borrows Qwen3.5's;
+  // plain text encoders get none.
+  assert(chat_family("{\"model_type\":\"nemotron_h\"}") == QD_ARCH_NEMOTRON_H);
+  assert(chat_family("{\"model_type\":\"fish_omni\"}") == QD_ARCH_QWEN35);
+  assert(chat_family("{\"model_type\":\"qwen3\"}") == QD_ARCH_UNKNOWN);
+  assert(chat_family("{\"model_type\":\"qwen3_asr\"}") == QD_ARCH_UNKNOWN);
+
+  // 5. Tokenizer quirks belong to exactly the families that need them.
+  assert(qd_family(QD_ARCH_GEMMA4)->tokenizer_quirks == QD_TOK_GEMMA_BPE);
+  assert(qd_family(QD_ARCH_NEMOTRON_H)->tokenizer_quirks == QD_TOK_NEMOTRON_H);
+  assert(!qd_family(QD_ARCH_QWEN4)->tokenizer_quirks &&
+         !qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
+         !qd_family(QD_ARCH_INKLING2)->tokenizer_quirks);
+
+  puts("model family registry: ok");
+  return 0;
+}

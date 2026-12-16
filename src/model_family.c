@@ -1,0 +1,208 @@
+// Model family registry. See model_family.h.
+#include "model_family.h"
+
+#include <jansson.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+const char QD_ABSENT[] = "";
+
+#define MATCHES(...)                                                           \
+  .matches = (const qd_family_match[]){__VA_ARGS__},                            \
+  .match_count = sizeof((const qd_family_match[]){__VA_ARGS__}) /               \
+                 sizeof(qd_family_match)
+
+// Exact names only: a successor (qwen4_5, gemma5, ...) must not be claimed by
+// an engine that was never validated on it.
+static const qd_model_family k_families[] = {
+    {
+        .arch = QD_ARCH_QWEN4,
+        .name = "qwen4",
+        .display_name = "Qwen4",
+        MATCHES({"qwen4_moe", NULL}, {NULL, "qwen4_moe_text"},
+                {"qwen4_moe_text", NULL}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
+                        QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
+                        QD_CAP_IMAGE,
+    },
+    {
+        .arch = QD_ARCH_INKLING2,
+        .name = "inkling2_loop",
+        .display_name = "Inkling-2",
+        MATCHES({"inkling2_loop", NULL}, {NULL, "inkling2_loop_text"}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
+                        QD_CAP_COPIES | QD_CAP_DSPARK,
+    },
+    {
+        .arch = QD_ARCH_NEMOTRON_H,
+        .name = "nemotron_h",
+        .display_name = "Nemotron-H",
+        MATCHES({"nemotron_h", NULL}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4,
+        .tokenizer_quirks = QD_TOK_NEMOTRON_H,
+    },
+    {
+        .arch = QD_ARCH_QWEN35,
+        .name = "qwen3_5",
+        .display_name = "Qwen3.5",
+        MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
+                {NULL, "qwen3_5_text"}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_IMAGE |
+                        QD_CAP_LOOP_DEPTH,
+    },
+    {
+        .arch = QD_ARCH_GEMMA4,
+        .name = "gemma4",
+        .display_name = "Gemma 4",
+        MATCHES({"gemma4_unified", "gemma4_unified_text"},
+                {"gemma4", "gemma4_text"}, {"gemma4_text", QD_ABSENT}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_COPIES |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_IMAGE |
+                        QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS,
+        .tokenizer_quirks = QD_TOK_GEMMA_BPE,
+    },
+};
+
+// Checkpoints that reuse a family's tokenizer and chat format but run on
+// their own engine (they are not engine families).
+static const struct {
+  const char *model_type;
+  qd_arch chat_family;
+} k_chat_aliases[] = {
+    {"fish_omni", QD_ARCH_QWEN35},
+};
+
+uint32_t qd_family_count(void) {
+  return (uint32_t)(sizeof k_families / sizeof *k_families);
+}
+
+const qd_model_family *qd_family_at(uint32_t i) {
+  return i < qd_family_count() ? &k_families[i] : NULL;
+}
+
+const qd_model_family *qd_family(qd_arch arch) {
+  for (uint32_t i = 0; i < qd_family_count(); ++i)
+    if (k_families[i].arch == arch)
+      return &k_families[i];
+  return NULL;
+}
+
+const char *qd_arch_name(qd_arch arch) {
+  const qd_model_family *f = qd_family(arch);
+  return f ? f->name : "unknown";
+}
+
+uint32_t qd_capabilities(qd_arch arch) {
+  const qd_model_family *f = qd_family(arch);
+  return f ? f->capabilities : 0;
+}
+
+static int field_matches(const char *want, const char *have) {
+  if (!want)
+    return 1;
+  if (want == QD_ABSENT)
+    return !have;
+  return have && !strcmp(want, have);
+}
+
+static void types_of(const json_t *config, const char **mt, const char **tmt) {
+  json_t *tc = json_object_get(config, "text_config");
+  *mt = json_string_value(json_object_get(config, "model_type"));
+  *tmt = json_is_object(tc)
+             ? json_string_value(json_object_get(tc, "model_type"))
+             : NULL;
+}
+
+const qd_model_family *qd_family_match_config(const json_t *config) {
+  if (!json_is_object(config))
+    return NULL;
+  const char *mt, *tmt;
+  types_of(config, &mt, &tmt);
+  if (!mt && !tmt)
+    return NULL;
+  for (uint32_t i = 0; i < qd_family_count(); ++i) {
+    const qd_model_family *f = &k_families[i];
+    for (uint32_t j = 0; j < f->match_count; ++j) {
+      const qd_family_match *m = &f->matches[j];
+      if (field_matches(m->model_type, mt) &&
+          field_matches(m->text_model_type, tmt))
+        return f;
+    }
+  }
+  return NULL;
+}
+
+qd_arch qd_chat_family_of_config(const json_t *config) {
+  const qd_model_family *f = qd_family_match_config(config);
+  if (f)
+    return f->arch;
+  const char *mt, *tmt;
+  types_of(config, &mt, &tmt);
+  for (size_t i = 0; mt && i < sizeof k_chat_aliases / sizeof *k_chat_aliases;
+       ++i)
+    if (!strcmp(mt, k_chat_aliases[i].model_type))
+      return k_chat_aliases[i].chat_family;
+  return QD_ARCH_UNKNOWN;
+}
+
+static void put(char *error, size_t size, size_t *n, const char *format, ...) {
+  if (!size || *n >= size)
+    return;
+  va_list args;
+  va_start(args, format);
+  int k = vsnprintf(error + *n, size - *n, format, args);
+  va_end(args);
+  if (k > 0)
+    *n += (size_t)k < size - *n ? (size_t)k : size - *n - 1;
+}
+
+qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!root || !json_is_object(root)) {
+    json_decref(root);
+    if (error_size)
+      snprintf(error, error_size, "cannot read %s: %s", path,
+               root ? "not an object" : je.text);
+    return QD_ARCH_UNKNOWN;
+  }
+  const qd_model_family *f = qd_family_match_config(root);
+  if (!f && error_size) {
+    const char *mt, *tmt;
+    types_of(root, &mt, &tmt);
+    size_t n = 0;
+    put(error, error_size, &n, "%s: unsupported model_type '%s'", path,
+        mt ? mt : "");
+    if (tmt)
+      put(error, error_size, &n, " (text_config '%s')", tmt);
+    json_t *arches = json_object_get(root, "architectures");
+    if (json_array_size(arches)) {
+      put(error, error_size, &n, ", architectures");
+      size_t i;
+      json_t *v;
+      json_array_foreach(arches, i, v) put(error, error_size, &n, "%s%s",
+                                           i ? ", " : " ",
+                                           json_string_value(v)
+                                               ? json_string_value(v)
+                                               : "?");
+    }
+    put(error, error_size, &n, "; supported:");
+    for (uint32_t i = 0; i < qd_family_count(); ++i) {
+      const qd_model_family *g = &k_families[i];
+      const qd_family_match *m = &g->matches[0];
+      put(error, error_size, &n, "%s %s (%s)", i ? "," : "", g->display_name,
+          m->model_type ? m->model_type : m->text_model_type);
+    }
+    put(error, error_size, &n,
+        ". A new family needs an adapter (docs/adding-a-model.md)");
+  }
+  json_decref(root);
+  return f ? f->arch : QD_ARCH_UNKNOWN;
+}

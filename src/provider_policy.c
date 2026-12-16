@@ -2,7 +2,6 @@
 
 static const qd_provider_policy k_fallback = {
     .arch = QD_ARCH_UNKNOWN,
-    .tokenizer_format = -1,
     .display_name = "Unknown",
     .media_label = "images",
     .default_chunk = 2048,
@@ -18,7 +17,6 @@ static const qd_provider_policy k_fallback = {
 static const qd_provider_policy k_policies[] = {
     {
         .arch = QD_ARCH_QWEN4,
-        .tokenizer_format = QT_FORMAT_QWEN4,
         .display_name = "Qwen4",
         .media_label = "images",
         .default_chunk = 2048,
@@ -27,10 +25,8 @@ static const qd_provider_policy k_policies[] = {
         .default_mtp_depth = 2,
         .default_mtp_vocab_limit = 32768,
         .batch_verify = 1,
+        .auto_drafts = 1,
         .overlap = 1,
-        .supports_reuse = 1,
-        .supports_nvfp4 = 1,
-        .supports_dflash = 1,
         .supports_tuning = 1,
         .supports_reasoning_budget = 1,
         .supports_compact_tools = 1,
@@ -48,16 +44,14 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_INKLING2,
-        .tokenizer_format = QT_FORMAT_INKLING2,
         .display_name = "Inkling-2",
         .media_label = "images",
         .default_chunk = 1024,
         .default_capacity = 65536,
         .default_copy_gram = 8,
         .batch_verify = 1,
+        .auto_drafts = 1,
         .overlap = 1,
-        .supports_reuse = 1,
-        .supports_nvfp4 = 1,
         .preserves_thinking_by_default = 1,
         .native_effort_names = 1,
         .think_temp = 1.0f,
@@ -71,13 +65,10 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_NEMOTRON_H,
-        .tokenizer_format = QT_FORMAT_NEMOTRON_H,
         .display_name = "Nemotron-H",
         .media_label = "images",
         .default_chunk = 2048,
         .default_capacity = 65536,
-        .supports_reuse = 1,
-        .supports_nvfp4 = 1,
         .accepts_truncate_thinking = 1,
         .think_temp = 0.0f,
         .think_top_p = 0.95f,
@@ -90,7 +81,6 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_QWEN35,
-        .tokenizer_format = QT_FORMAT_QWEN35,
         .display_name = "Qwen3.5",
         .media_label = "images",
         .default_chunk = 2048,
@@ -108,20 +98,17 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         .arch = QD_ARCH_GEMMA4,
-        .tokenizer_format = QT_FORMAT_GEMMA4,
         .display_name = "Gemma 4",
         .media_label = "media blocks",
         .default_chunk = 2048,
         .default_capacity = 65536,
         .default_copy_gram = 8,
         .batch_verify = 1,
-        .supports_reuse = 1,
         .accepts_truncate_thinking = 1,
         .loop_guard_always = 1,
         .loop_detect_cycles = 1,
         .prefill_progress_sse = 1,
-        .uses_gemma_media = 1,
-        .require_matching_tokenizer = 1,
+        .media_kind = QD_MEDIA_GEMMA_BLOCKS,
         .think_temp = 1.0f,
         .think_top_p = 0.95f,
         .think_top_k = 64u,
@@ -140,9 +127,10 @@ const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {
   return &k_fallback;
 }
 
-const qd_provider_policy *qd_provider_policy_for_format(int tokenizer_format) {
-  for (size_t i = 0; i < sizeof k_policies / sizeof *k_policies; ++i)
-    if (k_policies[i].tokenizer_format == tokenizer_format)
-      return &k_policies[i];
-  return &k_fallback;
+int qd_policy_has(const qd_provider_policy *p, uint32_t caps) {
+  return caps && (qd_capabilities(p->arch) & caps) == caps;
+}
+
+int qd_provider_policy_missing(qd_arch arch) {
+  return qd_family(arch) && qd_provider_policy_for_arch(arch) == &k_fallback;
 }

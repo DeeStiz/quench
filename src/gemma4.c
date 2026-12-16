@@ -720,9 +720,6 @@ const qd_adapter_ops qd_gemma4_adapter_ops = {
     .draft_mode = draft_mode,
     .arch = QD_ARCH_GEMMA4,
     .name = "gemma4",
-    .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_COPIES |
-                    QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_AUDIO |
-                    QD_CAP_VIDEO | QD_CAP_TOOLS,
     .open = open_model,
     .close = close_model,
     .generate = generate,

@@ -102,7 +102,7 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
       pool_need += strlen(c);
   }
 
-  int gemma = t->format == QT_FORMAT_GEMMA4;
+  int gemma = (qt_quirks(t) & QD_TOK_GEMMA_BPE) != 0;
   if (gemma && (!gemma_layout(root) || max_id != 262144 ||
                 json_object_size(vocab) != max_id ||
                 !json_is_true(json_object_get(model, "byte_fallback")) ||
@@ -116,7 +116,7 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
     return qt_fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens", path);
   }
   t->hf_nfc = nfc == QT_HF_NFC_LETTERS ? QT_HF_NFC_LETTERS : nfc == QT_HF_NFC_MARKS ? QT_HF_NFC_MARKS : QT_HF_NFC_NONE;
-  t->ignore_merges = t->format == QT_FORMAT_NEMOTRON_H &&
+  t->ignore_merges = (qt_quirks(t) & QD_TOK_NEMOTRON_H) &&
                       json_is_true(json_object_get(model, "ignore_merges"));
   t->base = base_max;
   t->vocab = max_id;

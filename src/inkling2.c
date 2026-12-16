@@ -2363,7 +2363,6 @@ static const char *inkling2_draft_mode(const qd_adapter *a) {
 
 const qd_adapter_ops qd_inkling2_adapter_ops = {
     .arch = QD_ARCH_INKLING2,
-    .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES | QD_CAP_DSPARK,
     .name = "inkling2_loop",
     .open = inkling2_open,
     .close = inkling2_close,

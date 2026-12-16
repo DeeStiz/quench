@@ -55,6 +55,10 @@ int main(int argc, char **argv) {
       parsed p = {.calls = json_array()};
       qc_parser *q = qc_parser_new(t, tools, json_is_true(json_object_get(r, "reasoning")),
                                    (qc_sink){on_reasoning, on_content, on_call, &p});
+      if (!q) {
+        fprintf(stderr, "no chat format for this tokenizer\n");
+        return 1;
+      }
       size_t i;
       json_t *v;
       json_array_foreach(json_object_get(r, "parse"), i, v) {

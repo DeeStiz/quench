@@ -4,12 +4,19 @@
 #ifndef QUENCH_TOKENIZER_H
 #define QUENCH_TOKENIZER_H
 
+#include "model_family.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
 enum { QT_SPECIALS = 276 };
-enum { QT_FORMAT_QWEN4 = 0, QT_FORMAT_INKLING2 = 1, QT_FORMAT_NEMOTRON_H = 2,
-       QT_FORMAT_QWEN35 = 3, QT_FORMAT_GEMMA4 = 4 };
+// A tokenizer's format is the model family whose chat protocol it speaks
+// (model_family.h), or QT_FORMAT_PLAIN for a tokenizer.json with no known
+// chat format (text encoders, ASR): it encodes and decodes, but chat refuses.
+enum { QT_FORMAT_PLAIN = QD_ARCH_UNKNOWN, QT_FORMAT_QWEN4 = QD_ARCH_QWEN4,
+       QT_FORMAT_INKLING2 = QD_ARCH_INKLING2,
+       QT_FORMAT_NEMOTRON_H = QD_ARCH_NEMOTRON_H,
+       QT_FORMAT_QWEN35 = QD_ARCH_QWEN35, QT_FORMAT_GEMMA4 = QD_ARCH_GEMMA4 };
 
 typedef struct {
   uint32_t *ids;
@@ -23,7 +30,10 @@ typedef struct qt_tokenizer qt_tokenizer;
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);
+// QT_FORMAT_* (a qd_arch value).
 int qt_format(const qt_tokenizer *t);
+// QD_TOK_* behaviours of the format's family.
+uint32_t qt_quirks(const qt_tokenizer *t);
 // Appends the IDs of len bytes of UTF-8 text. allow_special recognizes the
 // special-token strings (tiktoken's allowed_special="all"); otherwise they are
 // ordinary text (disallowed_special=()). Returns 0, or -1 out of memory.

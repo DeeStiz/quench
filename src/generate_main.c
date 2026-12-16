@@ -6,7 +6,7 @@
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
 //   [--scratch-limit-gib GIB] [--metallib PATH] [--loop-depth N]
 //
-// Without --mtp, a request for FAST_MIN_TOKENS or more IDs, or one that sets
+// Without --mtp, a request for QD_FAST_MIN_TOKENS or more IDs, or one that sets
 // batch verification, the draft vocabulary or copied drafts, decodes with the
 // fastest measured configuration: --mtp 2 --experimental-batch-verify
 // --experimental-draft-vocab 32768 --copy-drafts. Shorter requests decode
@@ -18,6 +18,8 @@
 // Prints one JSON object whose fields follow tools/native_generate.py.
 #include "adapter.h"
 #include "engine.h"
+#include "generate_options.h"
+#include "provider_policy.h"
 #include "tuning.h"
 
 #include <jansson.h>
@@ -45,8 +47,6 @@ static uint64_t peak_footprint(void) {
     return 0;
   return usage.ri_lifetime_max_phys_footprint;
 }
-
-enum { FAST_MIN_TOKENS = 32 };
 
 static int usage(const char *message) {
   fprintf(stderr,
@@ -188,59 +188,21 @@ int main(int argc, char **argv) {
   }
   if (!count)
     return usage("--ids or --ids-stdin is required");
-  char arch_err[256] = {0};
+  char arch_err[1024] = {0};
   qd_arch arch = qd_detect_arch(model, arch_err, sizeof arch_err);
-  int is_inkling = arch == QD_ARCH_INKLING2;
-  if (arch == QD_ARCH_GEMMA4 && getenv("QUENCH_LOOP_DEPTH"))
-    return usage("Gemma 4 does not support loop depth");
-  if (arch == QD_ARCH_GEMMA4) {
-    if (o.copy_gram)
-      o.batch_verify = 1;
-  } else if (arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35) {
-    // Plain greedy decoding only (no MTP tensors in the pinned packs, no drafts
-    // yet); the adapters reject draft options with a clear error.
-  } else if (is_inkling) {
-    if (!depth_set && !o.dflash_dir &&
-        (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.copy_gram ||
-         o.copy_limit)) {
-      o.batch_verify = 1;
-      if (!o.copy_gram)
-        o.copy_gram = 8;
-    }
-    if (o.copy_gram)
-      o.batch_verify = 1;
-  } else if (!depth_set && !o.dflash_dir &&
-             (tokens >= FAST_MIN_TOKENS || o.batch_verify || o.vocab_limit ||
-              o.copy_gram || o.copy_limit)) {
-    o.depth = 2;
-    o.batch_verify = 1;
-    if (!o.vocab_limit)
-      o.vocab_limit = 32768;
-    if (!o.copy_gram)
-      o.copy_gram = 8;
+  if (arch == QD_ARCH_UNKNOWN) {
+    fprintf(stderr, "quench-generate: %s\n", arch_err);
+    free(ids);
+    return 1;
   }
-  if (o.no_dspark && (!is_inkling || !o.copy_gram || o.depth))
-    return usage("--no-dspark requires Inkling copy drafts without positive --mtp");
-  if (o.dflash_max_rows && !o.dflash_dir)
-    return usage("--dflash-max-rows requires --dflash");
-  if (o.dflash_dir) {
-    if (o.depth)
-      return usage("--dflash cannot be combined with --mtp");
-    if (o.vocab_limit)
-      return usage("--dflash cannot be combined with --experimental-draft-vocab");
-    o.batch_verify = 1;
-  }
-  if (o.batch_verify && !o.depth && !o.dflash_dir &&
-      !((is_inkling || arch == QD_ARCH_GEMMA4) && o.copy_gram))
-    return usage("experimental batch verification requires --mtp or --dflash");
-  if (o.vocab_limit && !o.depth)
-    return usage("draft vocabulary requires --mtp");
-  if (o.copy_limit && !o.copy_gram)
-    return usage("--copy-limit requires --copy-drafts");
-  if (o.copy_gram && !o.batch_verify)
-    return usage("--copy-drafts requires --mtp/--dflash with batched verification");
+  int copy_only = qd_generate_copy_only(arch);
+  char option_err[256];
+  if (qd_generate_resolve(arch, tokens, depth_set,
+                          getenv("QUENCH_LOOP_DEPTH") != NULL, &o, option_err,
+                          sizeof option_err))
+    return usage(option_err);
   tune.depth_set = depth_set;
-  if (arch == QD_ARCH_QWEN4) {
+  if (qd_provider_policy_for_arch(arch)->supports_tuning) {
     if (!kv_set)
       o.kv_cache_q4 = tune_default_nvfp4();
     if (o.masked_attention)
@@ -282,14 +244,13 @@ int main(int argc, char **argv) {
          "\"mtp_depth\": %u, ",
          count, o.chunk, r.chunks,
          o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows - 1 : 7u) : o.depth);
-  int has_draft = o.depth || o.dflash_dir ||
-                  ((is_inkling || arch == QD_ARCH_GEMMA4) && o.copy_gram);
+  int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);
   if (has_draft)
     printf(
         "\"mtp\": {\"verifier\": \"%s\", \"proposed\": %u, \"accepted\": %u, "
         "\"target_calls\": %u, \"verification_blocks\": %u, "
         "\"replayed_prefixes\": 0",
-        (is_inkling || arch == QD_ARCH_GEMMA4)
+        copy_only
             ? qd_engine_draft_mode(e)
             : (o.dflash_dir
                    ? "dflash2"
@@ -299,7 +260,7 @@ int main(int argc, char **argv) {
     printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
            "\"copy_accepted\": %u",
            o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
-  if (has_draft && !is_inkling && arch != QD_ARCH_GEMMA4)
+  if (has_draft && !copy_only)
     printf("}, \"draft_vocab_limit\": %u, ",
            o.vocab_limit ? o.vocab_limit : 248320);
   else if (has_draft)
