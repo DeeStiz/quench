@@ -1,0 +1,84 @@
+// Modular media lane helpers for quench-server: base64 codec, multipart WAV
+// extraction, dynamic dylib loaders for image/voice lanes, and LTX-2.5 video
+// subprocess runner. Keeps libmlxc, libonnxruntime, and libstable-diffusion
+// completely out of quench-server's link dependencies.
+#ifndef QUENCH_SERVER_MEDIA_H
+#define QUENCH_SERVER_MEDIA_H
+
+#include "image_engine.h"
+#include "voice_engine.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+char *qm_base64_encode(const uint8_t *src, size_t len);
+int qm_base64_decode(const char *src, size_t len, uint8_t **out,
+                     size_t *out_len);
+
+// Extract the "file" binary part (and optional "model" text field) from an
+// HTTP multipart/form-data body. Returns 0 on success (file_out points into
+// body without copying), -1 if boundary or file part is missing.
+int qm_multipart_extract(const char *content_type, const uint8_t *body,
+                         size_t body_len, const uint8_t **file_out,
+                         size_t *file_len, char *model_out, size_t model_cap);
+
+typedef struct {
+  const uint8_t *image_data;
+  size_t image_len;
+  char prompt[8193];
+  char model[256];
+  char size[64];
+  char response_format[32];
+} qm_image_edit_parts;
+
+int qm_multipart_extract_image_edit(const char *content_type,
+                                    const uint8_t *body, size_t body_len,
+                                    qm_image_edit_parts *out);
+
+int qm_load_image_lane_api(const char *override_path, const char *argv0,
+                           qi_lane_api *api, char *error, size_t err_size);
+int qm_load_voice_lane_api(const char *override_path, const char *argv0,
+                           qv_voice_lane_api *api, char *error,
+                           size_t err_size);
+
+// Resolve the quench-media binary path (override, beside argv0, or build/).
+int qm_find_media_bin(const char *override_path, const char *argv0, char *out,
+                      size_t out_size, char *error, size_t err_size);
+
+// Validate an LTX-2.5 checkpoint directory (non-blocking metadata check).
+int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_upscaler,
+                        char *error, size_t err_size);
+
+typedef void (*qm_progress_fn)(const char *stage, int step, int total_steps,
+                               float fraction, void *user);
+
+typedef struct {
+  const char *media_bin;
+  const char *model_dir;
+  const char *prompt;
+  const char *sampler; // "auto", "mlx-q4", "mlx-q6", "mlx-mixed", "sd"
+  int width;
+  int height;
+  int seconds; // 1..4
+  int two_stage;
+  uint64_t seed;
+  qm_progress_fn progress_cb;
+  void *progress_user;
+} qm_video_request;
+
+typedef struct {
+  uint8_t *mp4_data;
+  size_t mp4_len;
+  uint64_t seed;
+  int width;
+  int height;
+  int seconds;
+  int two_stage;
+  double total_s;
+} qm_video_result;
+
+int qm_video_generate(const qm_video_request *req, qm_video_result *out,
+                      char *error, size_t err_size);
+void qm_video_result_free(qm_video_result *out);
+
+#endif

@@ -127,17 +127,35 @@ static int generate_on_worker(qi_engine *e, const qi_request *req,
   memset(out, 0, sizeof *out);
   if (!req->prompt || !*req->prompt || strlen(req->prompt) > 8192)
     return set_error(error, error_size, "prompt must be 1..8192 bytes");
-  int w = req->width ? req->width : 512;
-  int h = req->height ? req->height : 512;
-  if (w < 256 || w > 1024 || (w % 16) != 0 || h < 256 || h > 1024 ||
-      (h % 16) != 0)
+  int w = req->width;
+  int h = req->height;
+  float *volatile ref_rgb = NULL;
+  if (req->ref_image_data && req->ref_image_len > 0) {
+    float *decoded = NULL;
+    if (image_decode_memory(req->ref_image_data, req->ref_image_len, &w, &h,
+                            &decoded) != 0)
+      return set_error(error, error_size,
+                       "could not decode reference PNG or JPEG image");
+    ref_rgb = decoded;
+  } else {
+    if (!w)
+      w = 512;
+    if (!h)
+      h = 512;
+  }
+  if (w < 256 || w > 2048 || (w % 16) != 0 || h < 256 || h > 2048 ||
+      (h % 16) != 0) {
+    free(ref_rgb);
     return set_error(error, error_size,
-                     "width and height must be multiples of 16 in 256..1024");
+                     "width and height must be multiples of 16 in 256..2048");
+  }
 
   uint32_t ids[TEXT];
   int length = tokenize_prompt(e->tok, req->prompt, ids, error, error_size);
-  if (length < 0)
+  if (length < 0) {
+    free(ref_rgb);
     return -1;
+  }
 
   uint64_t seed = req->seed;
   if (!req->has_seed)
@@ -145,8 +163,10 @@ static int generate_on_worker(qi_engine *e, const qi_request *req,
 
   int n = (h / 16) * (w / 16);
   float *volatile noise_buf = malloc((size_t)n * 128 * sizeof(float));
-  if (!noise_buf)
+  if (!noise_buf) {
+    free(ref_rgb);
     return set_error(error, error_size, "out of memory for latent noise");
+  }
   qf_noise_normal(noise_buf, n * 128, seed);
 
   g_mlx_last_error[0] = 0;
@@ -165,6 +185,9 @@ static int generate_on_worker(qi_engine *e, const qi_request *req,
   if (setjmp(trap) != 0) {
     free(noise_buf);
     noise_buf = NULL;
+    free(ref_rgb);
+    ref_rgb = NULL;
+    klein_set_progress_cb(NULL, NULL);
     klein_set_error_trap(NULL, NULL, 0);
     if (g_mlx_last_error[0])
       return set_error(error, error_size, "%s (%s)", trap_err, g_mlx_last_error);
@@ -174,17 +197,34 @@ static int generate_on_worker(qi_engine *e, const qi_request *req,
   klein_set_error_trap(&trap, trap_err, sizeof trap_err);
 
   double start = now_s();
+  A ref = none;
+  if (ref_rgb) {
+    if (req->progress_cb)
+      req->progress_cb("Encoding image", 0, STEPS, 0.05f, req->progress_user);
+    ref = encode_rgb(
+        hold(mlx_array_new_data(ref_rgb, DIMS(1, h, w, 3), MLX_FLOAT32)));
+    free(ref_rgb);
+    ref_rgb = NULL;
+  }
+  if (req->progress_cb)
+    req->progress_cb("Encoding prompt", 0, STEPS, 0.14f, req->progress_user);
   A context = encode_prompt(ids, length);
   double encoded = now_s();
   A input = hold(mlx_array_new_data(noise_buf, DIMS(n, 128), MLX_FLOAT32));
   free(noise_buf);
   noise_buf = NULL;
-  A latent = denoise(input, context, none, h / 16, w / 16);
+  klein_set_progress_cb(req->progress_cb, req->progress_user);
+  A latent = denoise(input, context, ref, h / 16, w / 16);
+  klein_set_progress_cb(NULL, NULL);
   double sampled = now_s();
+  if (req->progress_cb)
+    req->progress_cb("Decoding image", STEPS, STEPS, 0.90f, req->progress_user);
   A result = decode_rgb(latent, h / 16, w / 16);
   if (mlx_array_size(result) != (size_t)h * (size_t)w * 3)
     fail("decoded RGB dimensions mismatch");
 
+  if (req->progress_cb)
+    req->progress_cb("Encoding PNG", STEPS, STEPS, 0.97f, req->progress_user);
   uint8_t *png_data = NULL;
   size_t png_len = 0;
   if (image_encode_png(w, h, mlx_array_data_float32(result), &png_data,

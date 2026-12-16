@@ -9,12 +9,19 @@
 
 typedef struct qi_engine qi_engine;
 
+typedef void (*qi_progress_fn)(const char *stage, int step, int total_steps,
+                               float fraction, void *user);
+
 typedef struct {
   const char *prompt;
-  int width;    // 256..1024, multiple of 16 (0 -> 512)
-  int height;   // 256..1024, multiple of 16 (0 -> 512)
+  int width;    // 256..2048, multiple of 16 (0 -> 512, or ref image width)
+  int height;   // 256..2048, multiple of 16 (0 -> 512, or ref image height)
   uint64_t seed;
   int has_seed;
+  const uint8_t *ref_image_data; // optional PNG/JPEG bytes for image editing
+  size_t ref_image_len;
+  qi_progress_fn progress_cb;
+  void *progress_user;
 } qi_request;
 
 typedef struct {

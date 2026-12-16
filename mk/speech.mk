@@ -1,4 +1,8 @@
 ORT_LIBS := $(shell pkg-config --libs libonnxruntime 2>/dev/null)
+ORT_LIBDIR := $(shell pkg-config --variable=libdir libonnxruntime 2>/dev/null)
+ifneq ($(ORT_LIBDIR),)
+ORT_RPATH := -Wl,-rpath,$(ORT_LIBDIR)
+endif
 ifneq ($(ORT_LIBS),)
 $(OBJ)/src/qwen_asr.o $(OBJ)/src/fish_voice.o $(OBJ)/src/supertonic.o: CPPFLAGS += -DFISH_ORT $(shell pkg-config --cflags libonnxruntime)
 endif
@@ -39,6 +43,16 @@ build/speech_chat_test: tests/speech_chat_test.m src/speech_chat.m src/speech_ch
 
 build/speech_live_test: tests/speech_live_test.m src/speech_live.m src/speech_live.h src/speech_turn.h src/pcm_input.h | build
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $< -framework Foundation -framework AVFoundation -o $@
+
+build/quench_voice_lane.dylib: $(OBJ)/src/voice_engine.o $(OBJ)/src/fish_voice.o $(OBJ)/src/supertonic.o $(OBJ)/src/qwen_asr.o $(OBJ)/src/fish_audio.o $(OBJ)/src/fish_model.o $(TOKENIZER) $(CHECKPOINT)
+	$(CC) $(LDFLAGS) -dynamiclib $^ $(JSON_LIBS) $(ORT_LIBS) $(ORT_RPATH) -framework Foundation -framework Accelerate -o $@
+
+build/voice_lane_test: $(OBJ)/tests/voice_lane_test.o | build/quench_voice_lane.dylib
+	$(CC) $(LDFLAGS) $(OBJ)/tests/voice_lane_test.o -o $@
+
+.PHONY: voice-lane-test
+voice-lane-test: build/voice_lane_test build/quench_voice_lane.dylib
+	./build/voice_lane_test
 
 # Run only in an exclusive GPU window with a real converted checkpoint.
 build/fish_metal_test: $(OBJ)/tests/fish_metal_test.o $(OBJ)/src/fish_gpu.o $(OBJ)/src/fish_model.o $(TOKENIZER) $(CHECKPOINT) build/fish.metallib

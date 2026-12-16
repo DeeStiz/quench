@@ -19,9 +19,9 @@
 #include "chat.h"
 #include "chat_request.h"
 #include "http_body.h"
-#include "image_engine.h"
 #include "provider_policy.h"
 #include "server_lanes.h"
+#include "server_media.h"
 #include "vision_input.h"
 #include "engine.h"
 #include "tuning.h"
@@ -53,6 +53,8 @@ enum {
   MAX_BODY = 256 << 20,
   MAX_MODELS = 8,
   MAX_IMAGE_MODELS = 4,
+  MAX_VOICE_MODELS = 2,
+  MAX_VIDEO_MODELS = 2,
 };
 
 typedef struct {
@@ -76,18 +78,24 @@ typedef struct {
 typedef struct {
   char dir[PATH_MAX];
   char name[256];
-} image_slot;
+} media_slot;
 
 typedef struct {
-  const char *metallib, *key, *image_lane_lib;
+  const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
   model_slot models[MAX_MODELS];
-  image_slot image_models[MAX_IMAGE_MODELS];
+  media_slot image_models[MAX_IMAGE_MODELS];
+  media_slot tts_models[MAX_VOICE_MODELS];
+  media_slot asr_models[MAX_VOICE_MODELS];
+  media_slot video_models[MAX_VIDEO_MODELS];
   unsigned parallel;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
   uint32_t image_model_count;
+  uint32_t tts_model_count;
+  uint32_t asr_model_count;
+  uint32_t video_model_count;
   int image_resident;
   double gpu_budget_gib; // 0 = strict exclusive, >0 = co-resident budget
   int gpu_budget_set;
@@ -233,9 +241,39 @@ static void respond_error(connection *c, int status, const char *type,
 typedef struct {
   char method[16], path[256];
   char *authorization;
+  char *content_type;
+  char *request_id;
   char *body;
   size_t body_len;
 } request;
+
+static char *extract_header_value(const char *headers, const char *name) {
+  size_t nlen = strlen(name);
+  const char *p = headers;
+  while (*p) {
+    const char *eol = strstr(p, "\r\n");
+    size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+    if (line_len > nlen + 1 && strncasecmp(p, name, nlen) == 0 && p[nlen] == ':') {
+      const char *v = p + nlen + 1;
+      const char *end = p + line_len;
+      while (v < end && (*v == ' ' || *v == '\t'))
+        ++v;
+      while (end > v && (end[-1] == ' ' || end[-1] == '\t'))
+        --end;
+      size_t vlen = (size_t)(end - v);
+      char *out = malloc(vlen + 1);
+      if (out) {
+        memcpy(out, v, vlen);
+        out[vlen] = 0;
+      }
+      return out;
+    }
+    if (!eol)
+      break;
+    p = eol + 2;
+  }
+  return NULL;
+}
 
 // Reads one request. Returns 0, an HTTP error status, or -1 for a disconnect.
 // request_free owns any allocated fields, including on failure.
@@ -276,6 +314,9 @@ static int read_request(connection *c, request *r) {
     return 400;
   }
   end[2] = 0;
+  // Extract Content-Type and X-Request-ID before qh_parse() mutates the header buffer in place.
+  r->content_type = extract_header_value(line + 2, "Content-Type");
+  r->request_id = extract_header_value(line + 2, "X-Request-ID");
   qh_headers h;
   int status = qh_parse(&h, line + 2, MAX_BODY);
   if (!status && h.authorization && !(r->authorization = strdup(h.authorization)))
@@ -328,7 +369,155 @@ static int read_request(connection *c, request *r) {
 
 static void request_free(request *r) {
   free(r->authorization);
+  free(r->content_type);
+  free(r->request_id);
   free(r->body);
+}
+
+// ---- Live media progress registry -----------------------------------------
+
+#define PROGRESS_SLOTS 32
+
+typedef struct {
+  char id[65];
+  char stage[64];
+  int active;
+  int step;
+  int total_steps;
+  float fraction;
+  double start_s;
+  double updated_s;
+} progress_entry;
+
+static pthread_mutex_t g_progress_mu = PTHREAD_MUTEX_INITIALIZER;
+static progress_entry g_progress[PROGRESS_SLOTS];
+
+static double progress_now_s(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int valid_progress_id(const char *id) {
+  if (!id || !*id)
+    return 0;
+  size_t n = strlen(id);
+  if (n > 64)
+    return 0;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char ch = (unsigned char)id[i];
+    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+          (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'))
+      return 0;
+  }
+  return 1;
+}
+
+static void progress_start(const char *id, const char *stage) {
+  if (!valid_progress_id(id))
+    return;
+  double now = progress_now_s();
+  pthread_mutex_lock(&g_progress_mu);
+  int slot = -1;
+  double oldest = 1e30;
+  for (int i = 0; i < PROGRESS_SLOTS; ++i) {
+    if (!strcmp(g_progress[i].id, id)) {
+      slot = i;
+      break;
+    }
+    if (!g_progress[i].id[0]) {
+      slot = i;
+      break;
+    }
+    if (!g_progress[i].active && g_progress[i].updated_s < oldest) {
+      oldest = g_progress[i].updated_s;
+      slot = i;
+    }
+  }
+  if (slot < 0)
+    slot = 0;
+  progress_entry *e = &g_progress[slot];
+  snprintf(e->id, sizeof e->id, "%s", id);
+  snprintf(e->stage, sizeof e->stage, "%s", stage ? stage : "Starting");
+  e->active = 1;
+  e->step = 0;
+  e->total_steps = 0;
+  e->fraction = 0.02f;
+  e->start_s = now;
+  e->updated_s = now;
+  pthread_mutex_unlock(&g_progress_mu);
+}
+
+static void progress_cb(const char *stage, int step, int total_steps,
+                        float fraction, void *user) {
+  const char *id = (const char *)user;
+  if (!valid_progress_id(id))
+    return;
+  double now = progress_now_s();
+  pthread_mutex_lock(&g_progress_mu);
+  for (int i = 0; i < PROGRESS_SLOTS; ++i) {
+    if (!strcmp(g_progress[i].id, id)) {
+      if (stage && *stage)
+        snprintf(g_progress[i].stage, sizeof g_progress[i].stage, "%s", stage);
+      g_progress[i].step = step;
+      g_progress[i].total_steps = total_steps;
+      if (fraction < 0.0f) fraction = 0.0f;
+      if (fraction > 1.0f) fraction = 1.0f;
+      g_progress[i].fraction = fraction;
+      g_progress[i].updated_s = now;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_progress_mu);
+}
+
+static void progress_finish(const char *id) {
+  if (!valid_progress_id(id))
+    return;
+  double now = progress_now_s();
+  pthread_mutex_lock(&g_progress_mu);
+  for (int i = 0; i < PROGRESS_SLOTS; ++i) {
+    if (!strcmp(g_progress[i].id, id)) {
+      g_progress[i].active = 0;
+      g_progress[i].fraction = 1.0f;
+      snprintf(g_progress[i].stage, sizeof g_progress[i].stage, "Complete");
+      g_progress[i].updated_s = now;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_progress_mu);
+}
+
+static void quench_progress_get(connection *c, const char *id) {
+  if (!valid_progress_id(id)) {
+    respond_error(c, 400, "invalid_request_error", NULL, "invalid request id");
+    return;
+  }
+  progress_entry copy;
+  int found = 0;
+  double now = progress_now_s();
+  pthread_mutex_lock(&g_progress_mu);
+  for (int i = 0; i < PROGRESS_SLOTS; ++i) {
+    if (!strcmp(g_progress[i].id, id)) {
+      copy = g_progress[i];
+      found = 1;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&g_progress_mu);
+  if (!found) {
+    respond_error(c, 404, "invalid_request_error", NULL, "progress not found");
+    return;
+  }
+  double elapsed = (copy.active ? now : copy.updated_s) - copy.start_s;
+  if (elapsed < 0.0)
+    elapsed = 0.0;
+  json_t *resp = json_pack(
+      "{s:s,s:b,s:s,s:i,s:i,s:f,s:f}", "request_id", copy.id, "active",
+      copy.active, "stage", copy.stage, "step", copy.step, "total_steps",
+      copy.total_steps, "progress", (double)copy.fraction, "elapsed_s",
+      elapsed);
+  respond_json(c, 200, resp);
 }
 
 // ---- Chat completions -----------------------------------------------------
@@ -551,6 +740,12 @@ typedef struct {
   qv_cache *images;
   qi_lane_api image_api;
   qi_engine *image_engines[MAX_IMAGE_MODELS];
+  qv_voice_lane_api voice_api;
+  qv_tts *tts_engines[MAX_VOICE_MODELS];
+  qv_asr *asr_engines[MAX_VOICE_MODELS];
+  char media_bin[PATH_MAX];
+  int video_has_mlx_q4[MAX_VIDEO_MODELS];
+  int video_has_upscaler[MAX_VIDEO_MODELS];
 } server;
 
 static int timer_stop;
@@ -732,38 +927,16 @@ static int find_model(const config *cfg, const char *requested) {
   return -1;
 }
 
-static int find_image_model(const config *cfg, const char *requested) {
+static int find_media_slot(const media_slot *slots, uint32_t count,
+                           const char *requested) {
   if (!requested || !*requested)
     return -1;
   if (!strncmp(requested, "quench/", 7))
     requested += 7;
-  for (uint32_t i = 0; i < cfg->image_model_count; ++i)
-    if (!strcmp(cfg->image_models[i].name, requested))
+  for (uint32_t i = 0; i < count; ++i)
+    if (!strcmp(slots[i].name, requested))
       return (int)i;
   return -1;
-}
-
-static char *base64_encode(const uint8_t *src, size_t len) {
-  static const char tbl[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  size_t out_len = ((len + 2) / 3) * 4;
-  char *out = malloc(out_len + 1);
-  if (!out)
-    return NULL;
-  size_t j = 0;
-  for (size_t i = 0; i < len; i += 3) {
-    uint32_t v = (uint32_t)src[i] << 16;
-    if (i + 1 < len)
-      v |= (uint32_t)src[i + 1] << 8;
-    if (i + 2 < len)
-      v |= (uint32_t)src[i + 2];
-    out[j++] = tbl[(v >> 18) & 63];
-    out[j++] = tbl[(v >> 12) & 63];
-    out[j++] = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
-    out[j++] = (i + 2 < len) ? tbl[v & 63] : '=';
-  }
-  out[j] = 0;
-  return out;
 }
 
 static void chat_locked(server *s, connection *c, json_t *body,
@@ -1095,7 +1268,8 @@ static void chat(server *s, connection *c, request *r) {
   json_decref(body);
 }
 
-static int parse_size_str(const char *s, int *w, int *h) {
+static int parse_size_str(const char *s, int min_v, int max_v, int mult, int *w,
+                          int *h) {
   if (!s || !*s)
     return -1;
   char *x = strchr(s, 'x');
@@ -1106,8 +1280,8 @@ static int parse_size_str(const char *s, int *w, int *h) {
   char *end1 = NULL, *end2 = NULL;
   long vw = strtol(s, &end1, 10);
   long vh = strtol(x + 1, &end2, 10);
-  if (end1 != x || *end2 || vw < 256 || vw > 1024 || (vw % 16) != 0 ||
-      vh < 256 || vh > 1024 || (vh % 16) != 0)
+  if (end1 != x || *end2 || vw < min_v || vw > max_v || (vw % mult) != 0 ||
+      vh < min_v || vh > max_v || (vh % mult) != 0)
     return -1;
   *w = (int)vw;
   *h = (int)vh;
@@ -1137,7 +1311,8 @@ static void images_generations(server *s, connection *c, const request *r) {
   const char *requested = json_string_value(json_object_get(body, "model"));
   uint32_t slot = 0;
   if (requested && *requested) {
-    int idx = find_image_model(s->cfg, requested);
+    int idx = find_media_slot(s->cfg->image_models, s->cfg->image_model_count,
+                              requested);
     if (idx < 0) {
       json_decref(body);
       respond_error(c, 404, "invalid_request_error", "model_not_found",
@@ -1162,10 +1337,11 @@ static void images_generations(server *s, connection *c, const request *r) {
   int w = 512, h = 512;
   json_t *sz = json_object_get(body, "size");
   if (sz) {
-    if (!json_is_string(sz) || parse_size_str(json_string_value(sz), &w, &h)) {
+    if (!json_is_string(sz) ||
+        parse_size_str(json_string_value(sz), 256, 2048, 16, &w, &h)) {
       json_decref(body);
       respond_error(c, 400, "invalid_request_error", NULL,
-                    "size must be WxH with multiples of 16 in 256..1024");
+                    "size must be WxH with multiples of 16 in 256..2048");
       return;
     }
   }
@@ -1179,17 +1355,21 @@ static void images_generations(server *s, connection *c, const request *r) {
       return;
     }
     long wl = json_integer_value(wv), hl = json_integer_value(hv);
-    if (wl < 256 || wl > 1024 || (wl % 16) != 0 || hl < 256 || hl > 1024 ||
+    if (wl < 256 || wl > 2048 || (wl % 16) != 0 || hl < 256 || hl > 2048 ||
         (hl % 16) != 0) {
       json_decref(body);
       respond_error(c, 400, "invalid_request_error", NULL,
-                    "width and height must be multiples of 16 in 256..1024");
+                    "width and height must be multiples of 16 in 256..2048");
       return;
     }
     w = (int)wl;
     h = (int)hl;
   }
-  qi_request qreq = {.prompt = prompt, .width = w, .height = h};
+  qi_request qreq = {.prompt = prompt,
+                     .width = w,
+                     .height = h,
+                     .progress_cb = valid_progress_id(r->request_id) ? progress_cb : NULL,
+                     .progress_user = (void *)r->request_id};
   json_t *sv = json_object_get(body, "seed");
   if (sv) {
     if (!json_is_integer(sv) || json_integer_value(sv) < 0) {
@@ -1202,14 +1382,20 @@ static void images_generations(server *s, connection *c, const request *r) {
     qreq.has_seed = 1;
   }
 
+  progress_start(r->request_id, "Preparing image model");
   qi_engine *eng = s->image_engines[slot];
-  uint64_t est = s->image_api.estimated_bytes(eng);
-  int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, est);
+  uint64_t base_est = s->image_api.estimated_bytes(eng);
+  // 2K (>1MP) VAE decode needs ~6-8 GiB extra temporary activations.
+  uint64_t req_est = base_est + (((uint64_t)w * (uint64_t)h > (1024ull * 1024ull))
+                                     ? (8ull << 30)
+                                     : 0);
+  int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
   int rc = s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
+  progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
-  ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? est : 0, still_loaded);
+  ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
   json_decref(body);
 
   if (rc) {
@@ -1218,7 +1404,7 @@ static void images_generations(server *s, connection *c, const request *r) {
                   error[0] ? error : "image generation failed");
     return;
   }
-  char *b64 = base64_encode(qres.png_data, qres.png_len);
+  char *b64 = qm_base64_encode(qres.png_data, qres.png_len);
   if (!b64) {
     s->image_api.result_free(&qres);
     respond_error(c, 500, "server_error", NULL, "out of memory encoding PNG");
@@ -1243,6 +1429,471 @@ static void images_generations(server *s, connection *c, const request *r) {
       overlapped ? " (concurrent with LLM lane)" : "");
   free(b64);
   s->image_api.result_free(&qres);
+}
+
+static void images_edits(server *s, connection *c, const request *r) {
+  if (!s->cfg->image_model_count || !s->image_api.generate_png) {
+    respond_error(c, 404, "invalid_request_error", "no_image_model",
+                  "no image model configured; start quench-server with --image-model");
+    return;
+  }
+  if (!r->content_type ||
+      strncasecmp(r->content_type, "multipart/form-data", 19) != 0) {
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "image edits require multipart/form-data");
+    return;
+  }
+  qm_image_edit_parts *parts = calloc(1, sizeof *parts);
+  if (!parts) {
+    respond_error(c, 500, "server_error", NULL, "out of memory");
+    return;
+  }
+  if (qm_multipart_extract_image_edit(r->content_type,
+                                      (const uint8_t *)r->body, r->body_len,
+                                      parts) != 0) {
+    free(parts);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "multipart body must include image and prompt fields");
+    return;
+  }
+  uint32_t slot = 0;
+  if (parts->model[0]) {
+    int idx = find_media_slot(s->cfg->image_models, s->cfg->image_model_count,
+                              parts->model);
+    if (idx < 0) {
+      free(parts);
+      respond_error(c, 404, "invalid_request_error", "model_not_found",
+                    "image model not found");
+      return;
+    }
+    slot = (uint32_t)idx;
+  }
+  if (parts->response_format[0] &&
+      strcmp(parts->response_format, "b64_json") != 0) {
+    free(parts);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "only response_format=\"b64_json\" is supported");
+    return;
+  }
+  int w = 0, h = 0;
+  if (parts->size[0]) {
+    if (parse_size_str(parts->size, 256, 2048, 16, &w, &h)) {
+      free(parts);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "size must be WxH with multiples of 16 in 256..2048");
+      return;
+    }
+  }
+  qi_request qreq = {
+      .prompt = parts->prompt,
+      .width = w,
+      .height = h,
+      .ref_image_data = parts->image_data,
+      .ref_image_len = parts->image_len,
+      .progress_cb = valid_progress_id(r->request_id) ? progress_cb : NULL,
+      .progress_user = (void *)r->request_id,
+  };
+  progress_start(r->request_id, "Preparing image edit");
+  qi_engine *eng = s->image_engines[slot];
+  uint64_t base_est = s->image_api.estimated_bytes(eng);
+  uint64_t req_est = base_est + (4ull << 30);
+  int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
+  qi_result qres = {0};
+  char error[512] = {0};
+  int rc = s->image_api.generate_png(eng, &qreq, &qres, error, sizeof error);
+  progress_finish(r->request_id);
+  int still_loaded = s->image_api.is_loaded(eng);
+  ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
+  free(parts);
+
+  if (rc) {
+    say("image edit failed: %s", error);
+    respond_error(c, 500, "server_error", NULL,
+                  error[0] ? error : "image editing failed");
+    return;
+  }
+  char *b64 = qm_base64_encode(qres.png_data, qres.png_len);
+  if (!b64) {
+    s->image_api.result_free(&qres);
+    respond_error(c, 500, "server_error", NULL, "out of memory encoding PNG");
+    return;
+  }
+  json_t *meta = json_pack(
+      "{s:I,s:i,s:i,s:f,s:f,s:f,s:f,s:f,s:b,s:b}", "seed",
+      (json_int_t)qres.seed, "width", qres.width, "height", qres.height,
+      "encode_s", qres.encode_s, "sample_s", qres.sample_s, "decode_s",
+      qres.decode_s, "total_s", qres.total_s, "peak_mlx_gib", qres.peak_gib,
+      "concurrent_with_llm", overlapped, "edited", 1);
+  json_t *resp =
+      json_pack("{s:I,s:s,s:[{s:s}],s:o}", "created", (json_int_t)time(NULL),
+                "model", s->cfg->image_models[slot].name, "data", "b64_json",
+                b64, "quench", meta);
+  respond_json(c, 200, resp);
+  say("image edit %s %dx%d seed %llu encode %.2fs sample %.2fs decode %.2fs total %.2fs "
+      "peak %.2f GiB (%zu bytes PNG)%s",
+      s->cfg->image_models[slot].name, qres.width, qres.height,
+      (unsigned long long)qres.seed, qres.encode_s, qres.sample_s,
+      qres.decode_s, qres.total_s, qres.peak_gib, qres.png_len,
+      overlapped ? " (concurrent with LLM lane)" : "");
+  free(b64);
+  s->image_api.result_free(&qres);
+}
+
+static void audio_speech(server *s, connection *c, const request *r) {
+  if (!s->cfg->tts_model_count || !s->voice_api.tts_synthesize_wav) {
+    respond_error(c, 404, "invalid_request_error", "no_tts_model",
+                  "no TTS model configured; start quench-server with --tts-model");
+    return;
+  }
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(body)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  const char *input = json_string_value(json_object_get(body, "input"));
+  if (!input || !*input || strlen(input) > 8192) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "input must be a non-empty string up to 8192 bytes");
+    return;
+  }
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  uint32_t slot = 0;
+  if (requested && *requested) {
+    int idx = find_media_slot(s->cfg->tts_models, s->cfg->tts_model_count, requested);
+    if (idx < 0) {
+      json_decref(body);
+      respond_error(c, 404, "invalid_request_error", "model_not_found",
+                    "TTS model not found");
+      return;
+    }
+    slot = (uint32_t)idx;
+  }
+  int as_json = 0;
+  json_t *rf = json_object_get(body, "response_format");
+  if (rf) {
+    const char *fmt = json_string_value(rf);
+    if (!fmt || (strcmp(fmt, "wav") && strcmp(fmt, "b64_json"))) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "response_format must be \"wav\" or \"b64_json\"");
+      return;
+    }
+    as_json = !strcmp(fmt, "b64_json");
+  }
+
+  // Runs 100% on CPU (ONNX Runtime) — zero GPU lane contention.
+  progress_start(r->request_id, "Synthesizing speech");
+  progress_cb("Synthesizing speech", 0, 0, 0.25f, (void *)r->request_id);
+  qv_tts_result tres = {0};
+  char error[512] = {0};
+  int rc = s->voice_api.tts_synthesize_wav(s->tts_engines[slot], input, &tres,
+                                           error, sizeof error);
+  progress_finish(r->request_id);
+  json_decref(body);
+  if (rc) {
+    say("tts request failed: %s", error);
+    respond_error(c, 500, "server_error", NULL,
+                  error[0] ? error : "speech synthesis failed");
+    return;
+  }
+  if (as_json) {
+    char *b64 = qm_base64_encode(tres.wav_data, tres.wav_len);
+    if (!b64) {
+      s->voice_api.tts_result_free(&tres);
+      respond_error(c, 500, "server_error", NULL, "out of memory encoding WAV");
+      return;
+    }
+    json_t *resp = json_pack(
+        "{s:s,s:s,s:{s:i,s:f,s:f}}", "model", s->cfg->tts_models[slot].name,
+        "audio_b64", b64, "quench", "sample_rate", (int)tres.sample_rate,
+        "duration_s", tres.duration_s, "total_s", tres.total_s);
+    respond_json(c, 200, resp);
+    free(b64);
+  } else {
+    respond(c, 200, "audio/wav", (const char *)tres.wav_data, tres.wav_len);
+  }
+  say("tts %s %.2fs audio in %.2fs (%zu bytes WAV, cpu)",
+      s->cfg->tts_models[slot].name, tres.duration_s, tres.total_s,
+      tres.wav_len);
+  s->voice_api.tts_result_free(&tres);
+}
+
+static void audio_transcriptions(server *s, connection *c, const request *r) {
+  if (!s->cfg->asr_model_count || !s->voice_api.asr_transcribe_wav) {
+    respond_error(c, 404, "invalid_request_error", "no_asr_model",
+                  "no ASR model configured; start quench-server with --asr-model");
+    return;
+  }
+  const uint8_t *wav = NULL;
+  size_t wav_len = 0;
+  uint8_t *owned_wav = NULL;
+  char req_model[256] = {0};
+
+  const char *ct = r->content_type ? r->content_type : "";
+  if (strncasecmp(ct, "multipart/form-data", 19) == 0) {
+    if (qm_multipart_extract(ct, (const uint8_t *)r->body, r->body_len, &wav,
+                             &wav_len, req_model, sizeof req_model)) {
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "multipart/form-data request requires a non-empty \"file\" WAV part");
+      return;
+    }
+  } else if (r->body_len >= 12 && memcmp(r->body, "RIFF", 4) == 0 &&
+             memcmp(r->body + 8, "WAVE", 4) == 0) {
+    wav = (const uint8_t *)r->body;
+    wav_len = r->body_len;
+  } else {
+    json_error_t je;
+    json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+    if (!json_is_object(body)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "expected audio/wav, multipart/form-data (file), or JSON {\"audio_b64\":...}");
+      return;
+    }
+    const char *m = json_string_value(json_object_get(body, "model"));
+    if (m)
+      snprintf(req_model, sizeof req_model, "%s", m);
+    const char *b64 = json_string_value(json_object_get(body, "audio_b64"));
+    if (!b64 || !*b64 ||
+        qm_base64_decode(b64, strlen(b64), &owned_wav, &wav_len) || !wav_len) {
+      json_decref(body);
+      free(owned_wav);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "invalid or missing audio_b64 field");
+      return;
+    }
+    json_decref(body);
+    wav = owned_wav;
+  }
+
+  uint32_t slot = 0;
+  if (req_model[0]) {
+    int idx = find_media_slot(s->cfg->asr_models, s->cfg->asr_model_count, req_model);
+    if (idx < 0) {
+      free(owned_wav);
+      respond_error(c, 404, "invalid_request_error", "model_not_found",
+                    "ASR model not found");
+      return;
+    }
+    slot = (uint32_t)idx;
+  }
+
+  progress_start(r->request_id, "Transcribing audio");
+  progress_cb("Transcribing audio", 0, 0, 0.25f, (void *)r->request_id);
+  qv_asr_result ares = {0};
+  char error[512] = {0};
+  int rc = s->voice_api.asr_transcribe_wav(s->asr_engines[slot], wav, wav_len,
+                                           &ares, error, sizeof error);
+  progress_finish(r->request_id);
+  free(owned_wav);
+  if (rc) {
+    say("asr request failed: %s", error);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  error[0] ? error : "transcription failed");
+    return;
+  }
+  json_t *resp = json_pack(
+      "{s:s,s:s,s:{s:f,s:f}}", "text", ares.text, "model",
+      s->cfg->asr_models[slot].name, "quench", "audio_s", ares.audio_s,
+      "total_s", ares.total_s);
+  respond_json(c, 200, resp);
+  say("asr %s %.2fs audio in %.2fs (cpu): \"%s\"",
+      s->cfg->asr_models[slot].name, ares.audio_s, ares.total_s, ares.text);
+  s->voice_api.asr_result_free(&ares);
+}
+
+static void videos_generations(server *s, connection *c, const request *r) {
+  if (!s->cfg->video_model_count || !s->media_bin[0]) {
+    respond_error(c, 404, "invalid_request_error", "no_video_model",
+                  "no video model configured; start quench-server with --video-model");
+    return;
+  }
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(body)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  const char *prompt = json_string_value(json_object_get(body, "prompt"));
+  if (!prompt || !*prompt || strlen(prompt) > 8192) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "prompt must be a non-empty string up to 8192 bytes");
+    return;
+  }
+  const char *requested = json_string_value(json_object_get(body, "model"));
+  uint32_t slot = 0;
+  if (requested && *requested) {
+    int idx = find_media_slot(s->cfg->video_models, s->cfg->video_model_count,
+                              requested);
+    if (idx < 0) {
+      json_decref(body);
+      respond_error(c, 404, "invalid_request_error", "model_not_found",
+                    "video model not found");
+      return;
+    }
+    slot = (uint32_t)idx;
+  }
+  int w = 512, h = 512;
+  json_t *sz = json_object_get(body, "size");
+  if (sz) {
+    if (!json_is_string(sz) ||
+        parse_size_str(json_string_value(sz), 256, 768, 32, &w, &h)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "size must be WxH with multiples of 32 in 256..768");
+      return;
+    }
+  }
+  json_t *wv = json_object_get(body, "width");
+  json_t *hv = json_object_get(body, "height");
+  if (wv || hv) {
+    if (!json_is_integer(wv) || !json_is_integer(hv)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "width and height must both be integers");
+      return;
+    }
+    long wl = json_integer_value(wv), hl = json_integer_value(hv);
+    if (wl < 256 || wl > 768 || (wl % 32) != 0 || hl < 256 || hl > 768 ||
+        (hl % 32) != 0) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "width and height must be multiples of 32 in 256..768");
+      return;
+    }
+    w = (int)wl;
+    h = (int)hl;
+  }
+  int seconds = 2;
+  json_t *sec_v = json_object_get(body, "seconds");
+  if (sec_v) {
+    if (!json_is_integer(sec_v) || json_integer_value(sec_v) < 1 ||
+        json_integer_value(sec_v) > 4) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "seconds must be an integer from 1 to 4");
+      return;
+    }
+    seconds = (int)json_integer_value(sec_v);
+  }
+  char sampler[32];
+  snprintf(sampler, sizeof sampler, "%s",
+           s->video_has_mlx_q4[slot] ? "mlx-q4" : "auto");
+  json_t *smp = json_object_get(body, "sampler");
+  if (smp) {
+    const char *sv = json_string_value(smp);
+    if (!sv || (strcmp(sv, "auto") && strcmp(sv, "mlx-q4") &&
+                strcmp(sv, "mlx-q6") && strcmp(sv, "mlx-mixed") &&
+                strcmp(sv, "sd"))) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "sampler must be auto, mlx-q4, mlx-q6, mlx-mixed, or sd");
+      return;
+    }
+    snprintf(sampler, sizeof sampler, "%s", sv);
+  }
+  int two_stage = s->video_has_upscaler[slot] && strcmp(sampler, "sd") != 0 &&
+                  (w % 64) == 0 && (h % 64) == 0;
+  json_t *ts_v = json_object_get(body, "two_stage");
+  if (ts_v) {
+    if (!json_is_boolean(ts_v)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "two_stage must be boolean");
+      return;
+    }
+    two_stage = json_is_true(ts_v);
+  }
+  if (two_stage && ((w % 64) != 0 || (h % 64) != 0)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "two_stage requires width and height to be multiples of 64");
+    return;
+  }
+  uint64_t seed = ((uint64_t)arc4random() << 32) | arc4random();
+  json_t *seed_v = json_object_get(body, "seed");
+  if (seed_v) {
+    if (!json_is_integer(seed_v) || json_integer_value(seed_v) < 0) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "seed must be a non-negative integer");
+      return;
+    }
+    seed = (uint64_t)json_integer_value(seed_v);
+  }
+  int raw_mp4 = 0;
+  json_t *rf = json_object_get(body, "response_format");
+  if (rf) {
+    const char *fmt = json_string_value(rf);
+    if (!fmt || (strcmp(fmt, "b64_json") && strcmp(fmt, "mp4"))) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "response_format must be \"b64_json\" or \"mp4\"");
+      return;
+    }
+    raw_mp4 = !strcmp(fmt, "mp4");
+  }
+
+  qm_video_request vreq = {
+      .media_bin = s->media_bin,
+      .model_dir = s->cfg->video_models[slot].dir,
+      .prompt = prompt,
+      .sampler = sampler,
+      .width = w,
+      .height = h,
+      .seconds = seconds,
+      .two_stage = two_stage,
+      .seed = seed,
+      .progress_cb = valid_progress_id(r->request_id) ? progress_cb : NULL,
+      .progress_user = (void *)r->request_id};
+
+  // LTX-2.5 22B DiT + Gemma prompt encoder needs exclusive GPU headroom (~28 GiB).
+  // Subprocess exit releases 100% of GPU memory back to macOS on completion.
+  progress_start(r->request_id, "Preparing video model");
+  ql_acquire(&s->lanes, QL_LANE_VIDEO, 28ull << 30);
+  qm_video_result vres = {0};
+  char error[512] = {0};
+  int rc = qm_video_generate(&vreq, &vres, error, sizeof error);
+  progress_finish(r->request_id);
+  ql_release(&s->lanes, QL_LANE_VIDEO, 0, 0);
+  json_decref(body);
+
+  if (rc) {
+    say("video request failed: %s", error);
+    respond_error(c, 500, "server_error", NULL,
+                  error[0] ? error : "video generation failed");
+    return;
+  }
+  if (raw_mp4) {
+    respond(c, 200, "video/mp4", (const char *)vres.mp4_data, vres.mp4_len);
+  } else {
+    char *b64 = qm_base64_encode(vres.mp4_data, vres.mp4_len);
+    if (!b64) {
+      qm_video_result_free(&vres);
+      respond_error(c, 500, "server_error", NULL, "out of memory encoding MP4");
+      return;
+    }
+    json_t *meta = json_pack(
+        "{s:I,s:i,s:i,s:i,s:s,s:b,s:f}", "seed", (json_int_t)vres.seed, "width",
+        vres.width, "height", vres.height, "seconds", vres.seconds, "sampler",
+        sampler, "two_stage", vres.two_stage, "total_s", vres.total_s);
+    json_t *resp =
+        json_pack("{s:I,s:s,s:[{s:s}],s:o}", "created", (json_int_t)time(NULL),
+                  "model", s->cfg->video_models[slot].name, "data", "b64_json",
+                  b64, "quench", meta);
+    respond_json(c, 200, resp);
+    free(b64);
+  }
+  say("video %s %dx%d %ds (%s%s) seed %llu total %.2fs (%zu bytes MP4)",
+      s->cfg->video_models[slot].name, vres.width, vres.height, vres.seconds,
+      sampler, vres.two_stage ? ", two-stage" : "",
+      (unsigned long long)vres.seed, vres.total_s, vres.mp4_len);
+  qm_video_result_free(&vres);
 }
 
 static int hex_val(char c) {
@@ -1324,16 +1975,70 @@ static json_t *model_json(server *s, uint32_t i) {
 }
 
 static json_t *image_model_json(server *s, uint32_t i) {
-  const image_slot *im = &s->cfg->image_models[i];
+  const media_slot *im = &s->cfg->image_models[i];
   ql_snapshot snap;
   ql_get_snapshot(&s->lanes, &snap);
   int loaded = snap.lanes[QL_LANE_IMAGE].loaded;
-  json_t *caps = json_pack("[s]", "image_generation");
-  json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:b}", "architecture", "flux2_klein",
-                           "lane", "image", "capabilities", caps, "active", loaded,
-                           "resident", s->cfg->image_resident);
+  json_t *caps = json_pack("[s,s]", "image_generation", "image_edit");
+  json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:b,s:i}", "architecture",
+                           "flux2_klein", "lane", "image", "capabilities", caps,
+                           "active", loaded, "resident", s->cfg->image_resident,
+                           "max_size", 2048);
   return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", im->name, "object", "model",
                    "created", 0, "owned_by", "quench", "quench", meta);
+}
+
+static json_t *tts_model_json(server *s, uint32_t i) {
+  const media_slot *m = &s->cfg->tts_models[i];
+  json_t *caps = json_pack("[s]", "audio_speech");
+  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", "supertonic2",
+                           "lane", "tts", "device", "cpu", "capabilities", caps,
+                           "active", s->tts_engines[i] != NULL);
+  return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", m->name, "object", "model",
+                   "created", 0, "owned_by", "quench", "quench", meta);
+}
+
+static json_t *asr_model_json(server *s, uint32_t i) {
+  const media_slot *m = &s->cfg->asr_models[i];
+  json_t *caps = json_pack("[s]", "audio_transcription");
+  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", "qwen3_asr",
+                           "lane", "asr", "device", "cpu", "capabilities", caps,
+                           "active", s->asr_engines[i] != NULL);
+  return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", m->name, "object", "model",
+                   "created", 0, "owned_by", "quench", "quench", meta);
+}
+
+static json_t *video_model_json(server *s, uint32_t i) {
+  const media_slot *m = &s->cfg->video_models[i];
+  ql_snapshot snap;
+  ql_get_snapshot(&s->lanes, &snap);
+  json_t *caps = json_pack("[s,s]", "video_generation", "audio_video");
+  json_t *meta = json_pack(
+      "{s:s,s:s,s:o,s:b,s:b,s:s}", "architecture", "ltx_2_5", "lane", "video",
+      "capabilities", caps, "active", snap.lanes[QL_LANE_VIDEO].active,
+      "two_stage", s->video_has_upscaler[i], "default_sampler",
+      s->video_has_mlx_q4[i] ? "mlx-q4" : "auto");
+  return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", m->name, "object", "model",
+                   "created", 0, "owned_by", "quench", "quench", meta);
+}
+
+static json_t *lookup_any_model_json(server *s, const char *id) {
+  int idx = find_model(s->cfg, id);
+  if (idx >= 0)
+    return model_json(s, (uint32_t)idx);
+  idx = find_media_slot(s->cfg->image_models, s->cfg->image_model_count, id);
+  if (idx >= 0)
+    return image_model_json(s, (uint32_t)idx);
+  idx = find_media_slot(s->cfg->tts_models, s->cfg->tts_model_count, id);
+  if (idx >= 0)
+    return tts_model_json(s, (uint32_t)idx);
+  idx = find_media_slot(s->cfg->asr_models, s->cfg->asr_model_count, id);
+  if (idx >= 0)
+    return asr_model_json(s, (uint32_t)idx);
+  idx = find_media_slot(s->cfg->video_models, s->cfg->video_model_count, id);
+  if (idx >= 0)
+    return video_model_json(s, (uint32_t)idx);
+  return NULL;
 }
 
 // A model picker can start loading while the user composes a message.
@@ -1350,16 +2055,15 @@ static void load_model(server *s, connection *c, const request *r) {
     return;
   }
   int idx = find_model(s->cfg, name);
-  int img_idx = idx < 0 ? find_image_model(s->cfg, name) : -1;
+  json_t *non_llm = idx < 0 ? lookup_any_model_json(s, name) : NULL;
   json_decref(body);
-  if (idx < 0 && img_idx < 0) {
+  if (idx < 0 && !non_llm) {
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
     return;
   }
-  if (img_idx >= 0) {
+  if (non_llm) {
     respond_json(c, 200,
-                 json_pack("{s:o,s:b,s:f}", "model",
-                           image_model_json(s, (uint32_t)img_idx), "changed", 0,
+                 json_pack("{s:o,s:b,s:f}", "model", non_llm, "changed", 0,
                            "load_s", 0.0));
     return;
   }
@@ -1414,17 +2118,20 @@ static void handle(server *s, int fd) {
       json_array_append_new(list, model_json(s, i));
     for (uint32_t i = 0; i < s->cfg->image_model_count; ++i)
       json_array_append_new(list, image_model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
+      json_array_append_new(list, tts_model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->asr_model_count; ++i)
+      json_array_append_new(list, asr_model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->video_model_count; ++i)
+      json_array_append_new(list, video_model_json(s, i));
     respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
              path[8]) {
     char id[256];
     url_decode(path + 8, id, sizeof id);
-    int idx = find_model(s->cfg, id);
-    int img_idx = idx < 0 ? find_image_model(s->cfg, id) : -1;
-    if (idx >= 0)
-      respond_json(&c, 200, model_json(s, (uint32_t)idx));
-    else if (img_idx >= 0)
-      respond_json(&c, 200, image_model_json(s, (uint32_t)img_idx));
+    json_t *found = lookup_any_model_json(s, id);
+    if (found)
+      respond_json(&c, 200, found);
     else
       respond_error(&c, 404, "invalid_request_error", "model_not_found",
                     "model not found");
@@ -1432,8 +2139,19 @@ static void handle(server *s, int fd) {
     load_model(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
+  } else if (!strcmp(r.method, "GET") && !strncmp(path, "/quench/progress/", 17) &&
+             path[17]) {
+    quench_progress_get(&c, path + 17);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/generations")) {
     images_generations(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/edits")) {
+    images_edits(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/audio/speech")) {
+    audio_speech(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/audio/transcriptions")) {
+    audio_transcriptions(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/videos/generations")) {
+    videos_generations(s, &c, &r);
   } else {
     respond_error(&c, 404, "invalid_request_error", NULL, "unknown endpoint");
   }
@@ -1450,7 +2168,7 @@ static void *serve_worker(void *ctx) {
       return NULL;
     }
     int one = 1;
-    struct timeval wait = {.tv_sec = 30};
+    struct timeval wait = {.tv_sec = 60};
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
@@ -1474,7 +2192,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--image-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -1483,57 +2201,6 @@ static int usage_exit(const char *message) {
           "[--metallib PATH]\n",
           message);
   return 2;
-}
-
-static int load_image_lane_api(const char *override_path, const char *argv0,
-                               qi_lane_api *api, char *error, size_t err_size) {
-  memset(api, 0, sizeof *api);
-  char candidate[PATH_MAX];
-  const char *paths[3] = {NULL, NULL, NULL};
-  int n = 0;
-  if (override_path && *override_path) {
-    paths[n++] = override_path;
-  } else {
-    snprintf(candidate, sizeof candidate, "%s", argv0);
-    char *slash = strrchr(candidate, '/');
-    snprintf(slash ? slash + 1 : candidate,
-             sizeof candidate - (size_t)(slash ? slash + 1 - candidate : 0),
-             "quench_image_lane.dylib");
-    paths[n++] = candidate;
-    paths[n++] = "build/quench_image_lane.dylib";
-  }
-  void *h = NULL;
-  const char *last_err = "dlopen failed";
-  for (int i = 0; i < n && !h; ++i) {
-    h = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
-    if (!h) {
-      const char *e = dlerror();
-      if (e)
-        last_err = e;
-    }
-  }
-  if (!h) {
-    snprintf(error, err_size,
-             "cannot load quench_image_lane.dylib (%s); build it with `make build/quench_image_lane.dylib`",
-             last_err);
-    return -1;
-  }
-  api->dl_handle = h;
-  *(void **)&api->open = dlsym(h, "qi_open");
-  *(void **)&api->unload = dlsym(h, "qi_unload");
-  *(void **)&api->close = dlsym(h, "qi_close");
-  *(void **)&api->is_loaded = dlsym(h, "qi_is_loaded");
-  *(void **)&api->estimated_bytes = dlsym(h, "qi_estimated_bytes");
-  *(void **)&api->generate_png = dlsym(h, "qi_generate_png");
-  *(void **)&api->result_free = dlsym(h, "qi_result_free");
-  if (!api->open || !api->unload || !api->close || !api->is_loaded ||
-      !api->estimated_bytes || !api->generate_png || !api->result_free) {
-    dlclose(h);
-    memset(api, 0, sizeof *api);
-    snprintf(error, err_size, "quench_image_lane.dylib missing qi_* symbols");
-    return -1;
-  }
-  return 0;
 }
 
 static int parse_real(const char *s, double min, double max, double *result) {
@@ -1728,10 +2395,26 @@ int main(int argc, char **argv) {
         qd_model_dir(value, slot->dir, sizeof slot->dir);
         default_model_name(slot->dir, slot->name, sizeof slot->name);
       }
-    } else if (!strcmp(a, "--image-model")) {
-      if (cfg.image_model_count >= MAX_IMAGE_MODELS)
-        return usage_exit("too many --image-model entries");
-      image_slot *slot = &cfg.image_models[cfg.image_model_count++];
+    } else if (!strcmp(a, "--image-model") || !strcmp(a, "--tts-model") ||
+               !strcmp(a, "--asr-model") || !strcmp(a, "--video-model")) {
+      media_slot *slot = NULL;
+      if (!strcmp(a, "--image-model")) {
+        if (cfg.image_model_count >= MAX_IMAGE_MODELS)
+          return usage_exit("too many --image-model entries");
+        slot = &cfg.image_models[cfg.image_model_count++];
+      } else if (!strcmp(a, "--tts-model")) {
+        if (cfg.tts_model_count >= MAX_VOICE_MODELS)
+          return usage_exit("too many --tts-model entries");
+        slot = &cfg.tts_models[cfg.tts_model_count++];
+      } else if (!strcmp(a, "--asr-model")) {
+        if (cfg.asr_model_count >= MAX_VOICE_MODELS)
+          return usage_exit("too many --asr-model entries");
+        slot = &cfg.asr_models[cfg.asr_model_count++];
+      } else {
+        if (cfg.video_model_count >= MAX_VIDEO_MODELS)
+          return usage_exit("too many --video-model entries");
+        slot = &cfg.video_models[cfg.video_model_count++];
+      }
       const char *eq = strchr(value, '=');
       if (eq && eq > value) {
         size_t nlen = (size_t)(eq - value);
@@ -1750,6 +2433,10 @@ int main(int argc, char **argv) {
       cfg.gpu_budget_set = 1;
     } else if (!strcmp(a, "--image-lane-lib")) {
       cfg.image_lane_lib = value;
+    } else if (!strcmp(a, "--voice-lane-lib")) {
+      cfg.voice_lane_lib = value;
+    } else if (!strcmp(a, "--media-bin")) {
+      cfg.media_bin = value;
     } else if (!strcmp(a, "--api-key"))
       cfg.key = value;
     else if (!strcmp(a, "--api-key-file")) {
@@ -1866,15 +2553,26 @@ int main(int argc, char **argv) {
       if (!strcmp(slot->name, cfg.models[j].name))
         return usage_exit("duplicate model name");
   }
-  for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
-    for (uint32_t j = 0; j < cfg.model_count; ++j)
-      if (!strcmp(cfg.image_models[i].name, cfg.models[j].name))
-        return usage_exit("image model name collides with chat model name");
-    for (uint32_t j = 0; j < i; ++j)
-      if (!strcmp(cfg.image_models[i].name, cfg.image_models[j].name))
-        return usage_exit("duplicate image model name");
-  }
-  if (cfg.image_model_count && !cfg.parallel)
+  const char *all_names[MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS];
+  size_t name_count = 0;
+  for (uint32_t i = 0; i < cfg.model_count; ++i)
+    all_names[name_count++] = cfg.models[i].name;
+  for (uint32_t i = 0; i < cfg.image_model_count; ++i)
+    all_names[name_count++] = cfg.image_models[i].name;
+  for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
+    all_names[name_count++] = cfg.tts_models[i].name;
+  for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
+    all_names[name_count++] = cfg.asr_models[i].name;
+  for (uint32_t i = 0; i < cfg.video_model_count; ++i)
+    all_names[name_count++] = cfg.video_models[i].name;
+  for (size_t i = 0; i < name_count; ++i)
+    for (size_t j = 0; j < i; ++j)
+      if (!strcmp(all_names[i], all_names[j]))
+        return usage_exit("duplicate model name across lanes");
+
+  if ((cfg.image_model_count || cfg.tts_model_count || cfg.asr_model_count ||
+       cfg.video_model_count) &&
+      !cfg.parallel)
     cfg.parallel = 4;
   server s = {.cfg = &cfg, .active = 0};
   pthread_mutex_init(&s.meta_lock, NULL);
@@ -1888,8 +2586,8 @@ int main(int argc, char **argv) {
   ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
   double t0 = now();
   if (cfg.image_model_count) {
-    if (load_image_lane_api(cfg.image_lane_lib, argv[0], &s.image_api, error,
-                            sizeof error)) {
+    if (qm_load_image_lane_api(cfg.image_lane_lib, argv[0], &s.image_api, error,
+                               sizeof error)) {
       fprintf(stderr, "%s\n", error);
       return 1;
     }
@@ -1899,6 +2597,41 @@ int main(int argc, char **argv) {
                            sizeof error);
       if (!s.image_engines[i]) {
         fprintf(stderr, "image model %s: %s\n", cfg.image_models[i].name, error);
+        return 1;
+      }
+    }
+  }
+  if (cfg.tts_model_count || cfg.asr_model_count) {
+    if (qm_load_voice_lane_api(cfg.voice_lane_lib, argv[0], &s.voice_api, error,
+                               sizeof error)) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    for (uint32_t i = 0; i < cfg.tts_model_count; ++i) {
+      s.tts_engines[i] = s.voice_api.tts_open(cfg.tts_models[i].dir, error, sizeof error);
+      if (!s.tts_engines[i]) {
+        fprintf(stderr, "tts model %s: %s\n", cfg.tts_models[i].name, error);
+        return 1;
+      }
+    }
+    for (uint32_t i = 0; i < cfg.asr_model_count; ++i) {
+      s.asr_engines[i] = s.voice_api.asr_open(cfg.asr_models[i].dir, error, sizeof error);
+      if (!s.asr_engines[i]) {
+        fprintf(stderr, "asr model %s: %s\n", cfg.asr_models[i].name, error);
+        return 1;
+      }
+    }
+  }
+  if (cfg.video_model_count) {
+    if (qm_find_media_bin(cfg.media_bin, argv[0], s.media_bin,
+                          sizeof s.media_bin, error, sizeof error)) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    for (uint32_t i = 0; i < cfg.video_model_count; ++i) {
+      if (qm_validate_ltx_dir(cfg.video_models[i].dir, &s.video_has_mlx_q4[i],
+                              &s.video_has_upscaler[i], error, sizeof error)) {
+        fprintf(stderr, "video model %s: %s\n", cfg.video_models[i].name, error);
         return 1;
       }
     }
@@ -1924,20 +2657,29 @@ int main(int argc, char **argv) {
   }
   const qd_provider_policy *primary_pol =
       qd_provider_policy_for_arch(cfg.models[0].arch);
-  say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image model%s, gpu budget %.1f GiB) after %.1f s",
+  say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
       cfg.models[0].name, qd_engine_arch(s.engine),
       (double)cfg.models[0].est_bytes / (double)(1ull << 30), host, port,
       cfg.models[0].cache.capacity,
       cfg.reuse && primary_pol->supports_reuse ? "on" : "off",
       cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
-      cfg.image_model_count == 1 ? "" : "s", cfg.gpu_budget_gib, now() - t0);
+      cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,
+      cfg.gpu_budget_gib, now() - t0);
   for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
-    say("image lane ready: %s (%s, est %.1f GiB)", cfg.image_models[i].name,
-        cfg.image_resident ? "resident" : "staged",
+    say("image lane ready: %s (%s, up to 2048x2048, est %.1f GiB)",
+        cfg.image_models[i].name, cfg.image_resident ? "resident" : "staged",
         (double)s.image_api.estimated_bytes(s.image_engines[i]) /
             (double)(1ull << 30));
   }
+  for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
+    say("tts lane ready: %s (cpu/onnx)", cfg.tts_models[i].name);
+  for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
+    say("asr lane ready: %s (cpu/onnx)", cfg.asr_models[i].name);
+  for (uint32_t i = 0; i < cfg.video_model_count; ++i)
+    say("video lane ready: %s (%s, two-stage=%s)", cfg.video_models[i].name,
+        s.video_has_mlx_q4[i] ? "mlx-q4" : "auto",
+        s.video_has_upscaler[i] ? "on" : "off");
   worker_args work = {&s, listener};
   pthread_t timer;
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
@@ -1963,6 +2705,14 @@ int main(int argc, char **argv) {
       s.image_api.close(s.image_engines[i]);
   if (s.image_api.dl_handle)
     dlclose(s.image_api.dl_handle);
+  for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
+    if (s.tts_engines[i])
+      s.voice_api.tts_close(s.tts_engines[i]);
+  for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
+    if (s.asr_engines[i])
+      s.voice_api.asr_close(s.asr_engines[i]);
+  if (s.voice_api.dl_handle)
+    dlclose(s.voice_api.dl_handle);
   qv_cache_close(s.images);
   qd_engine_close(s.engine);
   ql_destroy(&s.lanes);

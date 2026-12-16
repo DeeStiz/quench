@@ -40,5 +40,6 @@ provider-policy-test
 server-lanes-test
 gemma4-chat-test
 speech-test
+voice-lane-test
 image-test
 media-test
