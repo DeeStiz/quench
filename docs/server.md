@@ -20,7 +20,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
 | `--alt-model [NAME=]MODEL` | none | Register up to 15 additional checkpoints, one flag per checkpoint |
-| `--decision-model [NAME=]DIR` | none | [Nemotron Decision 8B](decision.md) on CPU. A positional Decision checkpoint can serve alone. |
+| `--decision-model [NAME=]DIR` | none | [Nemotron Decision 8B](decision.md) for System One. A positional Decision checkpoint can serve alone. |
+| `--decision-device metal\|cpu` | `metal` | Metal reads evict the chat engine and its prefix caches. Select CPU to keep chat resident. |
 | `--image-model [NAME=]DIR` | none | Register up to four FLUX.2 Klein 4B checkpoints on the MLX C image lane (`POST /v1/images/generations` and `POST /v1/images/edits`, `256`–`2048` multiples of 16 with tiled VAE decode above `1024`, dynamically loaded from `quench_image_lane.dylib`) |
 | `--tts-model [NAME=]DIR` | none | Register up to two Supertonic 2 CPU/ONNX TTS checkpoints (`POST /v1/audio/speech`, returning `audio/wav` or `b64_json`, dynamically loaded from `quench_voice_lane.dylib`, zero GPU cost) |
 | `--asr-model [NAME=]DIR` | none | Register up to two Qwen3-ASR 0.6B CPU/ONNX checkpoints (`POST /v1/audio/transcriptions`, accepting `multipart/form-data`, raw `audio/wav`, or JSON `audio_b64`, zero GPU cost) |

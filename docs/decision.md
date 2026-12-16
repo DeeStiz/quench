@@ -13,7 +13,7 @@ The CLI reads one System One request from stdin. Its positional directory
 selects the weights and the request's model field names the result.
 
 ```sh
-make build/quench-decision build/quench-server
+make build/quench-decision build/quench-server build/stages.metallib
 MODEL="$HOME/models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 cat > build/ticket.json <<'JSON'
 {
@@ -28,11 +28,24 @@ cat > build/ticket.json <<'JSON'
   }
 }
 JSON
-build/quench-decision "$MODEL" < build/ticket.json
+build/quench-decision "$MODEL" --device cpu < build/ticket.json
 ```
 
+Metal is the default for both the CLI and server. The example above explicitly
+uses the CPU so it can run alongside the live server. To run on the GPU, use
+the existing server or, in an approved exclusive window with consumers paused
+and requests drained, run
+
+```sh
+quench-build gpu --consumers-paused -- build/quench-decision "$MODEL" < build/ticket.json
+```
+
+The CLI looks for `stages.metallib` beside the executable. Override that path
+with `--metallib PATH`. A Metal error fails the read. To keep chat resident,
+use `--decision-device cpu` on the server.
+
 Serve Decision alone on a separate CPU port with
-`build/quench-server "$MODEL" --model-name decision --port 8091`.
+`build/quench-server "$MODEL" --model-name decision --decision-device cpu --port 8091`.
 For a server with a chat primary, append `--decision-model "decision=$MODEL"`
 to its startup command instead. The registered name appears in `GET /v1/models`.
 Use that exact name in requests to the server.
@@ -60,13 +73,24 @@ For custom Boolean descriptions, supply `criteria` keyed by `false` and `true`.
   state keys, pass `"read_kwargs":{"decision_attention_layout":"state_sees_no_questions"}`.
   Quench runs separate reads in both cases, without packing or reusing state.
   `usage.input_tokens` includes each read. The server serializes Decision
-  requests independently of chat. Only the System One schema is implemented.
+  requests. Only the System One schema is implemented.
+- Metal reads acquire the shared stage device only after all questions pass
+  validation. This waits for chat to finish and evicts its engine, including
+  cached prefixes. Decision stays resident for subsequent reads until chat
+  needs the device or another lane needs the memory. Chat reloads on demand.
+  Check `quench.device` and `quench.active` in the model listing.
 - [The loader](../src/decision_config.c) validates 34 layers and the ModelOpt
-  projection mix. [The CPU engine](../src/decision.c) expands E2M1 pairs with
+  projection mix. Both backends expand E2M1 pairs with
   per-16 E4M3 scales and a tensor scale for 139 projections, and E4M3 with a
-  tensor scale for 99. It rounds inputs to the corresponding activation
-  formats and uses Apple Accelerate with float32 accumulation and residuals.
-  This is a CPU implementation, without Blackwell kernel or logit parity claims.
+  tensor scale for 99. Both round inputs to the corresponding activation
+  formats. [The CPU engine](../src/decision.c) uses Apple Accelerate.
+- [The C runner](../src/decision_metal.c) maps the packed checkpoint and
+  reuses space for one expanded matrix. [Metal kernels](../src/decision.metal)
+  perform embedding, normalization, quantization, projections, rotary encoding,
+  bidirectional attention, SwiGLU and selected-code scoring. Matrix products
+  use FP16 operands with FP32 accumulation, followed by tensor scaling.
+  Reduction order and activation rounding can change probabilities. No
+  bitwise agreement with the CPU or NVIDIA hardware is assumed.
 - [Prompt construction and scoring](../src/decision_prompt.c) follow
   [SGLang's Decision encoder](https://github.com/sgl-project/sglang/blob/2e64d25d/python/sglang/srt/entrypoints/systemone/nemotron_decision.py)
   and the checkpoint's decision template. The native renderer escapes literal
@@ -80,3 +104,11 @@ tokenizers in `DECISION_PYTHON`. `make decision-read-test` exercises HTTP routin
 input rejection, both attention layouts and all three answer types using real
 weights. Both use the CPU and default to the model folder above. Set
 `DECISION_MODEL` in the environment to override the directory.
+
+In an approved window after pausing consumers and draining the live server,
+run `quench-build gpu --consumers-paused -- make decision-gpu-test`. This uses
+the same HTTP cases on Metal, checks four values against CPU controls within
+0.02 absolute error and logs GPU command time per read. It also exercises a
+longer CLI read and checks that a missing library fails the request. Set
+`QUENCH_PROFILE_DECISION=1` for those timings in the CLI or server. They
+exclude model setup, tokenization and host-side scoring.

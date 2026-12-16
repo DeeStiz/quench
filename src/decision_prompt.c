@@ -177,7 +177,9 @@ json_t *decision_answer(const decision_prompt *p, const float *logits) {
                    "legend", legend);
 }
 
-json_t *decision_read(decision *d, json_t *request, int *status, char *error, size_t size) {
+json_t *decision_read(decision *d, json_t *request, const decision_backend *backend,
+                      int *status, char *error, size_t size) {
+  int acquired = 0;
   *status = 400;
   json_t *state = json_object_get(request, "state"), *questions = json_object_get(request, "questions");
   json_t *model = json_object_get(request, "model"), *kwargs = json_object_get(request, "read_kwargs");
@@ -216,13 +218,20 @@ json_t *decision_read(decision *d, json_t *request, int *status, char *error, si
     }
     total += (int)prompts[i++].tokens.count;
   }
+  if (backend->metallib && backend->acquire) {
+    backend->acquire(backend->ctx, decision_metal_bytes(d));
+    acquired = 1;
+  }
   i = 0;
   json_object_foreach(questions, key, q) {
     float logits[OPTIONS];
-    if (decision_forward(d, prompts + i, isolate, logits) ||
-        json_object_set_new(answers, key, decision_answer(prompts + i, logits))) {
+    int rc = backend->metallib
+                 ? decision_metal_forward(d, backend->metallib, prompts + i, isolate, logits, error, size)
+                 : decision_forward(d, prompts + i, isolate, logits);
+    if (rc || json_object_set_new(answers, key, decision_answer(prompts + i, logits))) {
       *status = 500;
-      snprintf(error, size, "Decision read failed");
+      if (!rc || !backend->metallib)
+        snprintf(error, size, "Decision read failed");
       goto done;
     }
     ++i;
@@ -236,6 +245,8 @@ json_t *decision_read(decision *d, json_t *request, int *status, char *error, si
     snprintf(error, size, "cannot allocate Decision response");
   }
 done:
+  if (acquired)
+    backend->release(backend->ctx, d->gpu ? decision_metal_bytes(d) : 0);
   if (prompts)
     for (size_t j = 0; j < count; ++j)
       decision_prompt_free(prompts + j);

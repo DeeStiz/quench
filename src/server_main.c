@@ -89,6 +89,7 @@ typedef struct {
   media_slot asr_models[MAX_VOICE_MODELS];
   media_slot video_models[MAX_VIDEO_MODELS];
   media_slot decision_model;
+  int decision_cpu;
   unsigned parallel;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
   tune_options tune;
@@ -777,7 +778,23 @@ static void evict_llm_lane(void *ctx) {
   qd_engine_close(s->engine);
   s->engine = NULL;
   update_llm_meta(s);
-  say("evicted LLM lane (%s) for GPU budget", name);
+  say("evicted LLM lane (%s) for GPU handoff", name);
+}
+
+static void acquire_decision(void *ctx, size_t bytes) {
+  server *s = ctx;
+  ql_acquire(&s->lanes, QL_LANE_DECISION, bytes);
+}
+
+static void release_decision(void *ctx, size_t bytes) {
+  server *s = ctx;
+  ql_release(&s->lanes, QL_LANE_DECISION, bytes, bytes > 0);
+}
+
+static void evict_decision(void *ctx) {
+  server *s = ctx;
+  decision_metal_unload(s->classifier);
+  say("evicted Decision lane for GPU handoff");
 }
 
 static void evict_image_lane(void *ctx) {
@@ -2317,8 +2334,10 @@ static void systemone(server *s, connection *c, const request *r) {
   } else {
     int status;
     char error[512] = "Decision read failed";
+    decision_backend backend = {.metallib = s->cfg->decision_cpu ? NULL : s->cfg->metallib,
+                                .ctx = s, .acquire = acquire_decision, .release = release_decision};
     pthread_mutex_lock(&s->decision_lock);
-    json_t *result = decision_read(s->classifier, body, &status, error, sizeof error);
+    json_t *result = decision_read(s->classifier, body, &backend, &status, error, sizeof error);
     pthread_mutex_unlock(&s->decision_lock);
     if (result)
       respond_json(c, 200, result);
@@ -2329,9 +2348,14 @@ static void systemone(server *s, connection *c, const request *r) {
 }
 
 static json_t *decision_model_json(server *s) {
+  ql_snapshot snap;
+  ql_get_snapshot(&s->lanes, &snap);
+  int cpu = s->cfg->decision_cpu;
   json_t *meta = json_pack("{s:s,s:s,s:s,s:[s],s:b,s:i}", "architecture", "NemotronForDecision",
-                           "lane", "decision", "device", "cpu", "capabilities", "systemone",
-                           "active", 1, "context_length", DECISION_CONTEXT);
+                           "lane", "decision", "device", cpu ? "cpu" : "metal",
+                           "capabilities", "systemone",
+                           "active", cpu || snap.lanes[QL_LANE_DECISION].loaded,
+                           "context_length", DECISION_CONTEXT);
   return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", s->cfg->decision_model.name, "object", "model",
                    "created", 0, "owned_by", "quench", "quench", meta);
 }
@@ -2512,7 +2536,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -2789,6 +2813,10 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--presence-penalty")) {
       if (parse_real(value, -FLT_MAX, FLT_MAX, &cfg.presence))
         return usage_exit("invalid --presence-penalty");
+    } else if (!strcmp(a, "--decision-device")) {
+      if (strcmp(value, "metal") && strcmp(value, "cpu"))
+        return usage_exit("expected --decision-device metal|cpu");
+      cfg.decision_cpu = !strcmp(value, "cpu");
     } else if (!strcmp(a, "--metallib"))
       cfg.metallib = value;
     else if (!strcmp(a, "--dflash"))
@@ -2932,6 +2960,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   ql_set_evict(&s.lanes, QL_LANE_LLM, evict_llm_lane, &s);
+  ql_set_evict(&s.lanes, QL_LANE_DECISION, evict_decision, &s);
   ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
   double t0 = now();
   if (cfg.image_model_count) {
@@ -3045,8 +3074,8 @@ int main(int argc, char **argv) {
             : (s.video_has_mlx_q4[i] ? "mlx-q4" : "auto"),
         s.video_has_upscaler[i] ? "on" : "off");
   if (s.classifier)
-    say("serving Decision %s (CPU, %d tokens) on http://%s:%d/v1/systemone",
-        cfg.decision_model.name, DECISION_CONTEXT, host, port);
+    say("serving Decision %s (%s, %d tokens) on http://%s:%d/v1/systemone",
+        cfg.decision_model.name, cfg.decision_cpu ? "CPU" : "Metal", DECISION_CONTEXT, host, port);
   worker_args work = {&s, listener};
   pthread_t timer;
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {

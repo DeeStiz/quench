@@ -14,7 +14,8 @@ typedef enum {
   QL_LANE_LLM = 0,
   QL_LANE_IMAGE = 1,
   QL_LANE_VIDEO = 2,
-  QL_LANE_COUNT = 3,
+  QL_LANE_DECISION = 3,
+  QL_LANE_COUNT = 4,
 } ql_lane;
 
 typedef void (*ql_evict_fn)(void *ctx);
