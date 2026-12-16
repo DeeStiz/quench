@@ -92,8 +92,8 @@ int main(void) {
   // 5. Tokenizer quirks belong to exactly the families that need them.
   assert(qd_family(QD_ARCH_GEMMA4)->tokenizer_quirks == QD_TOK_GEMMA_BPE);
   assert(qd_family(QD_ARCH_NEMOTRON_H)->tokenizer_quirks == QD_TOK_NEMOTRON_H);
-  assert(!qd_family(QD_ARCH_QWEN4)->tokenizer_quirks &&
-         !qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
+  assert(qd_family(QD_ARCH_QWEN4)->tokenizer_quirks == QD_TOK_TIKTOKEN);
+  assert(!qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
          !qd_family(QD_ARCH_INKLING2)->tokenizer_quirks);
 
   puts("model family registry: ok");

@@ -120,10 +120,19 @@ static int unsigned_value(context *x, json_t *obj, const char *where,
   return 0;
 }
 
+// Qwen4 n-gram tables: the oQ export's equal row shards (shards.N) or the
+// mlx-lm export's one table per head (ngram_embedding.N).
+static int ngram_table(const char *name) {
+  const char *at = strstr(name, ".ple_embedding.ngram_embedding.");
+  if (!at)
+    return 0;
+  at += sizeof ".ple_embedding.ngram_embedding." - 1;
+  return !strncmp(at, "shards.", 7) || (*at >= '0' && *at <= '9');
+}
+
 static int classify(context *x, const char *name) {
   if (!strncmp(name, "language_model.", sizeof "language_model." - 1))
-    return strstr(name, ".ple_embedding.ngram_embedding.shards.") ? QD_PLE
-                                                                  : QD_BACKBONE;
+    return ngram_table(name) ? QD_PLE : QD_BACKBONE;
   if (!strncmp(name, "mtp.", 4))
     return QD_MTP;
   // Unified Gemma stores modality projections outside the text backbone.
@@ -136,6 +145,9 @@ static int classify(context *x, const char *name) {
   if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8) ||
       !strncmp(name, "model.language_model.", 21))
     return QD_BACKBONE;
+  // mlx-lm text exports (Qwen4 MoE): the trunk under model., the head apart.
+  if (!strncmp(name, "model.", 6))
+    return ngram_table(name) ? QD_PLE : QD_BACKBONE;
   return bad(x, "%s: unknown tensor namespace", name);
 }
 

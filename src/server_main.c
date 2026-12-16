@@ -839,7 +839,8 @@ static int reopen(server *s) {
                          .kv_cache_q4 = m->cache.kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
                          .dflash_max_rows = m->dflash_max_rows,
-                         .dflash_dir = m->dflash[0] ? m->dflash : NULL};
+                         .dflash_dir = m->dflash[0] ? m->dflash : NULL,
+                         .mtp_optional = 1};
   qd_plan = (tune_plan){0};
   if (pol->supports_tuning) {
     if (s->cfg->chunk) o.chunk = s->cfg->chunk;

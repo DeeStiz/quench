@@ -27,6 +27,8 @@ static const qd_model_family k_families[] = {
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
                         QD_CAP_IMAGE,
+        // For tokenizer.json exports (mlx-lm); tiktoken.model needs none.
+        .tokenizer_quirks = QD_TOK_TIKTOKEN,
     },
     {
         .arch = QD_ARCH_INKLING2,

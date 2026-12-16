@@ -26,7 +26,13 @@ static int fail(char *error, size_t size, const char *format, ...) {
 
 // ---- PLE tables -----------------------------------------------------------
 
-#define PLE "language_model.model.layers.1.ple.ple_embedding."
+// The oQ export (language_model. prefix, equal row shards and stored hash
+// constants) or the mlx-lm text export (model. prefix, one table per head,
+// constants rebuilt from the config).
+static const char *const ple_prefixes[] = {
+    "language_model.model.layers.1.ple.ple_embedding.",
+    "model.layers.1.ple.ple_embedding.",
+};
 
 static const qd_tensor *tensor(const qd_checkpoint *c, const char *name) {
   for (uint32_t i = 0, n = qd_checkpoint_count(c); i < n; ++i)
@@ -60,13 +66,16 @@ static int shard_fd(qd_ple_tables *t, const qd_checkpoint *c, uint32_t shard,
   return by_shard[shard] = fd;
 }
 
+// A stored constant; 1 when the checkpoint does not have it.
 static int constants(qd_ple_tables *t, const qd_checkpoint *c, int32_t *by_shard,
-                     const char *name, uint64_t *out, uint32_t count,
-                     char *error, size_t size) {
+                     const char *prefix, const char *name, uint64_t *out,
+                     uint32_t count, char *error, size_t size) {
   char key[160];
-  snprintf(key, sizeof key, PLE "%s", name);
+  snprintf(key, sizeof key, "%s%s", prefix, name);
   const qd_tensor *x = tensor(c, key);
-  if (!x || x->dtype != QD_TYPE_I64 || x->rank != 1 || x->rows != count)
+  if (!x)
+    return 1;
+  if (x->dtype != QD_TYPE_I64 || x->rank != 1 || x->rows != count)
     return fail(error, size, "invalid PLE hash table %s", name);
   int fd = shard_fd(t, c, x->shard, by_shard);
   int64_t values[16];
@@ -111,8 +120,10 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   json_t *config = text_config(directory, &root, error, size);
   if (!config)
     return -1;
-  uint64_t ngram, heads, dim, parts;
+  uint64_t ngram, heads, dim, parts, base = 0, seed = 1234;
   json_t *layers = json_object_get(config, "ple_layer_ids");
+  integer(config, "ngram_vocab_size_base", &base);
+  integer(config, "seed", &seed); // absent from config.json: the reference's 1234
   int status = integer(config, "eos_token_id", &t->eos) ||
                integer(config, "vocab_size", &t->vocab) ||
                integer(config, "ngram_size", &ngram) ||
@@ -133,11 +144,13 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     return -1;
   uint32_t shards = qd_checkpoint_shards(c);
   int32_t *by_shard = malloc(shards * sizeof *by_shard);
+  // Room for the shards or, in an mlx-lm export, the 16 head tables.
+  uint64_t slots = parts > QD_PLE_HEADS ? parts : QD_PLE_HEADS;
   t->shards = (uint32_t)parts;
-  t->fds = malloc(3 * parts * sizeof *t->fds);
-  t->starts = malloc(3 * parts * sizeof *t->starts);
-  t->strides = malloc(3 * parts * sizeof *t->strides);
-  t->rows = malloc(parts * sizeof *t->rows);
+  t->fds = malloc(3 * slots * sizeof *t->fds);
+  t->starts = malloc(3 * slots * sizeof *t->starts);
+  t->strides = malloc(3 * slots * sizeof *t->strides);
+  t->rows = malloc(slots * sizeof *t->rows);
   t->open_fds = malloc(shards * sizeof *t->open_fds);
   if (!by_shard || !t->fds || !t->starts || !t->strides || !t->rows ||
       !t->open_fds) {
@@ -146,11 +159,42 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
   }
   for (uint32_t i = 0; i < shards; ++i)
     by_shard[i] = -1;
-  if (constants(t, c, by_shard, "layer_multipliers", t->multipliers, 3, error, size) ||
-      constants(t, c, by_shard, "ngram_heads_vocab_sizes", t->sizes, 16, error, size) ||
-      constants(t, c, by_shard, "ngram_heads_offsets", t->offsets, 16, error, size)) {
+  const char *prefix = NULL;
+  int per_head = 0;
+  for (size_t i = 0; i < sizeof ple_prefixes / sizeof *ple_prefixes && !prefix; ++i) {
+    char key[192];
+    snprintf(key, sizeof key, "%sngram_embedding.shards.0.weight", ple_prefixes[i]);
+    if (tensor(c, key))
+      prefix = ple_prefixes[i];
+    snprintf(key, sizeof key, "%sngram_embedding.0.weight", ple_prefixes[i]);
+    if (!prefix && tensor(c, key))
+      prefix = ple_prefixes[i], per_head = 1;
+  }
+  if (!prefix) {
+    status = fail(error, size, "no Qwen4 PLE tables in %s", directory);
+    goto done;
+  }
+  uint64_t derived[3][16];
+  int have[3];
+  have[0] = constants(t, c, by_shard, prefix, "layer_multipliers", t->multipliers, 3, error, size);
+  have[1] = constants(t, c, by_shard, prefix, "ngram_heads_vocab_sizes", t->sizes, 16, error, size);
+  have[2] = constants(t, c, by_shard, prefix, "ngram_heads_offsets", t->offsets, 16, error, size);
+  if (have[0] < 0 || have[1] < 0 || have[2] < 0) {
     status = -1;
     goto done;
+  }
+  if (have[0] || have[1] || have[2]) {
+    if (qd_ple_derive(base, t->vocab, seed, 0, derived[1], derived[2], derived[0])) {
+      status = fail(error, size, "PLE hash constants are missing and the config "
+                                 "has no ngram_vocab_size_base");
+      goto done;
+    }
+    if (have[0])
+      memcpy(t->multipliers, derived[0], 3 * sizeof *t->multipliers);
+    if (have[1])
+      memcpy(t->sizes, derived[1], sizeof t->sizes);
+    if (have[2])
+      memcpy(t->offsets, derived[2], sizeof t->offsets);
   }
   uint64_t end = qd_ple_end(t->sizes, t->offsets);
   if (!end) {
@@ -161,19 +205,27 @@ int qd_ple_tables_read(const char *directory, qd_ple_tables *t, char *error,
     status = fail(error, size, "invalid PLE hash multipliers");
     goto done;
   }
-  // Each logical row: 64 code bytes, 8 scale bytes and 8 bias bytes.
+  // Each logical row: 64 code bytes (128 4-bit values), then 8 scale and 8
+  // bias bytes per 32 values (oQ) or 4 and 4 per 64 values (mlx-lm), which
+  // the decoder spreads to the 32-value layout.
   static const char *const fields[3] = {"weight", "scales", "biases"};
-  static const uint32_t widths[3] = {64, 8, 8};
+  const uint32_t widths[3] = {64, per_head ? 4 : 8, per_head ? 4 : 8};
+  if (per_head)
+    parts = QD_PLE_HEADS;
+  t->shards = (uint32_t)parts;
   uint64_t stop = 0;
   for (uint32_t s = 0; s < parts; ++s) {
     for (uint32_t j = 0; j < 3; ++j) {
       char key[192];
-      snprintf(key, sizeof key, PLE "ngram_embedding.shards.%u.%s", s, fields[j]);
+      snprintf(key, sizeof key, per_head ? "%sngram_embedding.%u.%s"
+                                         : "%sngram_embedding.shards.%u.%s",
+               prefix, s, fields[j]);
       const qd_tensor *x = tensor(c, key);
       if (!x || !x->rows || x->rank != 2 ||
           x->dtype != (j ? QD_TYPE_BF16 : QD_TYPE_U32) ||
           x->bytes / x->rows != widths[j] ||
-          (j && x->rows != t->rows[s])) {
+          (j && x->rows != t->rows[s]) ||
+          (per_head && x->rows != t->sizes[s])) {
         status = fail(error, size, "invalid packed PLE table %s", key);
         goto done;
       }

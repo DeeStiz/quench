@@ -110,6 +110,7 @@ struct qd_decoder {
   const char *shard_base[MAX_SHARDS][3];
   uint64_t shard_limit[MAX_SHARDS][3];
   int ple_ready, ple_mapped;
+  int ple_spread; // tables hold one scale and bias per 64 values (mlx-lm)
   const qv_prompt *vision;
   // This step's row reads, for up to the model's largest chunk.
   uint32_t max_rows;
@@ -255,13 +256,18 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
     return fail(d, "invalid PLE head ranges");
   // Validate the complete replacement before changing a working reader.
   uint64_t stop = 0;
+  // Scale and bias widths: 8 bytes (per 32 values) or 4 (per 64), the same
+  // in every table.
+  uint32_t side = strides[1];
+  if (side != 8 && side != 4)
+    return fail(d, "invalid PLE piece extent");
   for (uint32_t s = 0; s < shards; ++s) {
     if (!rows[s] || ckd_add(&stop, stop, rows[s]))
       return fail(d, "invalid PLE row count");
     for (uint32_t j = 0; j < 3; ++j) {
       uint32_t i = 3 * s + j;
       uint64_t extent;
-      if (strides[i] != (j ? 8u : 64u) ||
+      if (strides[i] != (j ? side : 64u) ||
           ckd_mul(&extent, rows[s], strides[i]) ||
           ckd_add(&extent, extent, starts[i]))
         return fail(d, "invalid PLE piece extent");
@@ -275,6 +281,7 @@ int qd_decoder_ple(qd_decoder *d, uint64_t eos, const uint64_t *multipliers,
   memcpy(d->offsets, offsets, sizeof d->offsets);
   stop = 0;
   d->shards = shards;
+  d->ple_spread = side == 4;
   d->ple_mapped = 1;
   for (uint32_t s = 0; s < shards; ++s) {
     for (uint32_t j = 0; j < 3; ++j) {
@@ -376,6 +383,7 @@ static int ple_plan_from(qd_decoder *d, const uint32_t history[2],
         return fail(d, "invalid global PLE row");
       uint64_t row = index - (shard ? d->stops[shard - 1] : 0);
       uint64_t at = (uint64_t)(r * HEADS + h) * ROW;
+      static const uint32_t field[3] = {0, 64, 72}; // codes, scales, biases
       for (uint32_t j = 0; j < 3; ++j) {
         uint32_t k = d->pieces++;
         uint64_t off = d->starts[shard][j] + row * d->strides[shard][j];
@@ -384,8 +392,7 @@ static int ple_plan_from(qd_decoder *d, const uint32_t history[2],
         if (d->ple_mapped)
           d->piece_srcs[k] = d->shard_base[shard][j] + off;
         d->piece_sizes[k] = d->strides[shard][j];
-        d->piece_targets[k] = at;
-        at += d->strides[shard][j];
+        d->piece_targets[k] = at + field[j];
       }
     }
     older = last;
@@ -416,6 +423,8 @@ static int ple_start_into(qd_decoder *d, uint32_t packed_handle) {
                                        d->piece_fds, d->piece_offsets,
                                        d->piece_sizes, d->piece_targets,
                                        d->pieces, packed);
+                         if (!d->read_status && d->ple_spread)
+                           qd_ple_spread(packed, d->pieces / 3);
                        });
   return 0;
 }

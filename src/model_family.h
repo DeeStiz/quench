@@ -42,6 +42,9 @@ enum {
 enum {
   QD_TOK_GEMMA_BPE = 1u,     // Gemma 4 Unicode BPE with byte fallback
   QD_TOK_NEMOTRON_H = 2u,    // ignore_merges, [INST]-style specials
+  QD_TOK_TIKTOKEN = 4u,      // tokenizer.json of a tiktoken encoding (Qwen4
+                             // mlx-lm exports): tiktoken.model's piece pattern,
+                             // and a piece in the vocabulary is one ID
 };
 
 // One config.json match: model_type and text_config.model_type. NULL matches

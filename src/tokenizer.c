@@ -508,7 +508,7 @@ static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
                          qt_ids *out) {
   qt_text x = {s, len};
   for (size_t i = 0; i < len;) {
-    size_t end = t->merges && !t->hf_nfc
+    size_t end = t->merges && !t->hf_nfc && !(qt_quirks(t) & QD_TOK_TIKTOKEN)
                    ? qt_piece_end_hf(x, i, (qt_quirks(t) & QD_TOK_NEMOTRON_H) != 0)
                    : piece_end(x, i, t->hf_nfc == QT_HF_NFC_LETTERS ? QT_LETTER : QT_LETTER | QT_MARK);
     if (end <= i)

@@ -16,6 +16,13 @@ engine-capacity-test: build/engine_capacity_test build/stages.metallib
 build/ple_tables_test: $$(ENGINE_OBJECTS) $(OBJ)/tests/ple_tables_test.o
 	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
+build/qwen4_layout_test: $(OBJ)/tests/qwen4_layout_test.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: qwen4-layout-test
+qwen4-layout-test: build/qwen4_layout_test
+	build/qwen4_layout_test
+
 .PHONY: ple-tables-test
 ple-tables-test: build/ple_tables_test
 	$(PYTHON) tests/ple_tables_test.py
