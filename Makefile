@@ -66,11 +66,12 @@ portable-test: test loop-test accuracy-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
 
-# The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
+# A Qwen4 tokenizer.json splits and merges as tiktoken.model (synthetic files).
 .PHONY: qwen4-tokenizer-json-test
 qwen4-tokenizer-json-test: build/tokenizer_cli
 	$(PYTHON) tests/qwen4_tokenizer_json_test.py build/tokenizer_cli
 
+# The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test
 tokenizer-test: build/tokenizer_cli
 	$(PYTHON) tests/tokenizer_test.py $(MODEL) build/tokenizer_cli

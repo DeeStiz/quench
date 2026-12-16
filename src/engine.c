@@ -387,12 +387,20 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
 
 static void qwen4_close(qd_adapter *a);
 
-static int has_mtp(const char *directory) {
+void qd_engine_resolve_mtp(const char *directory, qd_engine_options *o) {
+  if (!o->depth || !o->mtp_optional)
+    return;
   char error[256];
   qd_checkpoint *c = qd_checkpoint_open(directory, error, sizeof error);
   int found = c && qd_checkpoint_payload(c, QD_MTP) > 0;
   qd_checkpoint_close(c);
-  return found;
+  if (found)
+    return;
+  // Text-only exports (mlx-lm) leave the MTP head out.
+  o->depth = 0;
+  o->vocab_limit = 0;
+  o->batch_verify = 0;
+  o->copy_gram = 0;
 }
 
 static qd_adapter *qwen4_open(const char *directory, const char *metallib,
@@ -410,13 +418,7 @@ static qd_adapter *qwen4_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->options = *options;
-  if (e->options.depth && e->options.mtp_optional && !has_mtp(directory)) {
-    // Text-only exports (mlx-lm) leave the MTP head out.
-    e->options.depth = 0;
-    e->options.vocab_limit = 0;
-    e->options.batch_verify = 0;
-    e->options.copy_gram = 0;
-  }
+  qd_engine_resolve_mtp(directory, &e->options);
   if (setup(e, directory, metallib)) {
     fail(error, error_size, "%s", e->error);
     qwen4_close((qd_adapter *)e);

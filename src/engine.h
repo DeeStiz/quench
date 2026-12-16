@@ -108,6 +108,10 @@ enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
        QD_REUSE_PARKED };
 
 typedef struct qd_engine qd_engine;
+// Clears the default MTP settings (mtp_optional) when the Qwen4 checkpoint
+// has no MTP head, as qd_engine_open does; callers that report the options
+// resolve them first.
+void qd_engine_resolve_mtp(const char *directory, qd_engine_options *o);
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);

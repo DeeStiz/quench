@@ -14,6 +14,7 @@ Quench also opens mlx-lm's text-only export (for example `Qwen4-35B-A3B-4bit-tex
 - **Precision.** Every matrix is 4-bit g64. Hyper-connection, PLE key/value and embedding matrices are widened exactly to 8-bit, and `lm_head` to 6-bit, as host copies. Rows 256–259 of each layer's merged hyper-connection `down` matrix become `block_inject`.
 - **Norms.** mlx-lm stores `1 + w` for the q, k, hyper-connection, DeltaNet key/query/conv and indexer norms. Quench recovers `w` and refuses a value that does not round-trip.
 - **PLE.** The 16 per-head n-gram tables (4-bit g64) are gathered and spread into the g32 row layout. The hash constants missing from the export are derived from `ngram_vocab_size_base` and the seed; `weight_scale` is 1 because mlx-lm folded it into the tables.
+- **Shared expert.** It stays Q4 g64. The fused small-batch MoE kernels read only Q8 g128, so decode and verification take the generic grouped path for this layout.
 - **Tokenizer.** `tokenizer.json` repeats `tiktoken.model`'s pattern and sets `ignore_merges`, so Qwen4's tokenizer quirk splits text as tiktoken does and takes any piece in the vocabulary whole. On 50,391 texts the two files gave identical IDs.
 
 `quench-generate` and the server decode it without drafts when no MTP head is present. Greedy output has not yet been compared with mlx-lm on the GPU.

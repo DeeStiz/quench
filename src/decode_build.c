@@ -845,8 +845,10 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       int down = j == 2;
       snprintf(name, sizeof name, "%s.mlp.%s.%s", base,
                family ? "shared_expert" : "switch_mlp", parts[j]);
+      // The shared expert is Q8 g128 in oQ exports and Q4 g64 in mlx-lm's;
+      // moe_block sends any other format through the generic grouped path.
       resolve_affine(m, &a, name, "", family ? 1 : 256, down ? 512 : HIDDEN,
-                     down ? HIDDEN : 512, family ? 8 : 4, family ? 128 : 64);
+                     down ? HIDDEN : 512, family ? 0 : 4, family ? 0 : 64);
       uint32_t *out = down ? e->down + 3 * family : e->glu + 6 * family + 3 * j;
       out[0] = a.w, out[1] = a.s, out[2] = a.b;
       (family ? e->shared : e->expert)[j] = a;
@@ -2082,6 +2084,14 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
 }
 
 
+// The fused small-batch MoE kernels decode the shared expert as Q8 g128.
+static int shared_q8(const moe *e) {
+  for (int j = 0; j < 3; ++j)
+    if (e->shared[j].bits != 8 || e->shared[j].group != 128)
+      return 0;
+  return 1;
+}
+
 static const char *const routers[9] = {
     [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
     [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
@@ -2092,7 +2102,7 @@ static const char *const routers[9] = {
 // scatter the weighted sum.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
-  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS && shared_q8(e)) {
     static const char *const sh_glu[9] = {
         [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
         [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
@@ -2339,7 +2349,8 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     moe_large(m, e, x, out, rows);
     return;
   }
-  if (rows > 1 && !m->verify_rows) {
+  // The fused shared-expert kernels read Q8 g128 only.
+  if ((rows > 1 && !m->verify_rows) || !shared_q8(e)) {
     moe_grouped(m, e, x, out, rows);
     return;
   }
