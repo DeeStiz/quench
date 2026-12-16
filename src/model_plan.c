@@ -449,7 +449,12 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
   return 0;
 }
 
+uint64_t qd_plan_scratch_limit(void) { return QD_ENGINE_SCRATCH_LIMIT; }
+
 qd_fit qd_plan_fit(const qd_memory_plan *p, const qd_hardware *hw) {
+  // Each adapter refuses graph scratch past this, however much memory there is.
+  if (p->scratch > QD_ENGINE_SCRATCH_LIMIT)
+    return QD_FIT_NO;
   uint64_t limit = qd_hardware_gpu_limit(hw);
   if (p->total > limit || (hw->max_buffer && p->largest_buffer > hw->max_buffer))
     return QD_FIT_NO;

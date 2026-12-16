@@ -68,7 +68,9 @@ typedef enum { QD_FIT_YES = 0, QD_FIT_TIGHT = 1, QD_FIT_NO = 2 } qd_fit;
 // last eighth (little room for other GPU work such as the image lane), NO
 // past it or past the largest buffer Metal allows. The memory verdict does
 // not cover the GPU family (qd_hardware_runs_engine).
+// QD_FIT_NO also when graph scratch passes the engines' limit (6 GiB).
 qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
+uint64_t qd_plan_scratch_limit(void);
 const char *qd_fit_name(qd_fit fit);
 
 // The largest capacity (a multiple of 1,024, at most the engine's limit)

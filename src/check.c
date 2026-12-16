@@ -317,7 +317,11 @@ int quench_check_main(int argc, char **argv) {
     else if (gpu < 0)
       printf("  GPU family not checked (pass --gpu-family N; the engine needs %u or newer).\n",
              QD_MIN_APPLE_FAMILY);
-    if (fit == QD_FIT_NO)
+    if (fit == QD_FIT_NO && p.scratch > qd_plan_scratch_limit())
+      printf("  Does not fit: graph scratch needs %.1f GiB, past the engine's %.0f GiB limit;\n"
+             "  a smaller --chunk needs less.\n",
+             (double)p.scratch / GiB, (double)qd_plan_scratch_limit() / GiB);
+    else if (fit == QD_FIT_NO)
       printf("  Does not fit: needs %.1f GiB of a %.1f GiB GPU working set.\n",
              (double)p.total / GiB, (double)limit / GiB);
     else

@@ -280,6 +280,21 @@ class Check(unittest.TestCase):
         wide, _ = self.check(str(self.root / "wide"), *args, code=0)
         self.assertGreater(wide["scratch"], base["scratch"] + 2 * 2048 * 6 * (8192 - 1856) * 2)
 
+    def test_scratch_limit(self):
+        # The engines refuse graph scratch past 6 GiB, however much memory there is.
+        text = dict(QWEN35["text_config"], intermediate_size=524288)
+        write_model(self.root / "wide", dict(QWEN35, text_config=text), TENSORS)
+        plan, r = self.check(str(self.root / "wide"), "--memory-gib", "512", "--gpu-family", "10",
+                             code=1)
+        self.assertGreater(plan["scratch"], 6 << 30)
+        self.assertEqual(plan["fit"], "does not fit")
+        r = subprocess.run([RUNNER, "check", str(self.root / "wide"), "--memory-gib", "512",
+                            "--gpu-family", "10"], capture_output=True, text=True)
+        self.assertIn("past the engine's 6 GiB limit", r.stdout)
+        small, _ = self.check(str(self.root / "wide"), "--memory-gib", "512", "--gpu-family", "10",
+                              "--chunk", "256", code=0)
+        self.assertLess(small["scratch"], 6 << 30)
+
     def linked_copy(self, model, name, change):
         # The checkpoint's files linked into a new folder with config.json edited.
         out = self.root / name
