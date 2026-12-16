@@ -35,6 +35,7 @@ src/dflash_check.c
 src/dflash.h
 src/qwen4_config.c
 src/qwen4_config.h
+src/qwen4_park.h
 src/dspark_check.c
 src/dspark.h
 # Qwen3.5 chat shares the four-image limit with vision input.
