@@ -141,6 +141,14 @@ static void schedule(double *times, double n) {
     fail("invalid flow schedule");
 }
 
+static klein_progress_fn g_klein_progress_cb = NULL;
+static void *g_klein_progress_user = NULL;
+
+void klein_set_progress_cb(klein_progress_fn cb, void *user) {
+  g_klein_progress_cb = cb;
+  g_klein_progress_user = user;
+}
+
 A denoise(A latent, A condition, A reference, int h, int w) {
   int stage = used;
   open_stage("transformer/diffusion_pytorch_model.safetensors", NULL);
@@ -150,11 +158,19 @@ A denoise(A latent, A condition, A reference, int h, int w) {
   schedule(times, h * w);
   int mark = used;
   for (int i = 0; i < STEPS; i++) {
+    if (g_klein_progress_cb) {
+      float frac = 0.20f + 0.65f * ((float)i / (float)STEPS);
+      g_klein_progress_cb("Denoising", i + 1, STEPS, frac, g_klein_progress_user);
+    }
     A v = velocity(latent, context, reference, pos, (float)times[i]);
     latent =
         finish(mark, sub(latent, mul(scalar((float)(times[i] - times[i + 1])),
                                      cast(v, MLX_FLOAT32))));
     fprintf(stderr, "Klein step %d/%d\n", i + 1, STEPS);
+    if (g_klein_progress_cb) {
+      float frac = 0.20f + 0.65f * ((float)(i + 1) / (float)STEPS);
+      g_klein_progress_cb("Denoising", i + 1, STEPS, frac, g_klein_progress_user);
+    }
   }
   latent = finish(stage, latent);
   close_stage();

@@ -73,6 +73,85 @@ done:
   CFRelease(src);
   return rc;
 }
+
+static int clamp_round16(int v) {
+  if (v < 256)
+    v = 256;
+  if (v > 2048)
+    v = 2048;
+  v = ((v + 8) / 16) * 16;
+  if (v < 256)
+    v = 256;
+  if (v > 2048)
+    v = 2048;
+  return v;
+}
+
+int image_decode_memory(const uint8_t *data, size_t len, int *w_io, int *h_io,
+                        float **rgb_out) {
+  if (!data || !len || !w_io || !h_io || !rgb_out)
+    return -1;
+  *rgb_out = NULL;
+  CFDataRef cf = CFDataCreateWithBytesNoCopy(NULL, data, (CFIndex)len,
+                                             kCFAllocatorNull);
+  CGImageSourceRef src = cf ? CGImageSourceCreateWithData(cf, NULL) : NULL;
+  if (cf)
+    CFRelease(cf);
+  if (!src)
+    return -1;
+  if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
+      CGImageSourceGetCount(src) < 1) {
+    CFRelease(src);
+    return -1;
+  }
+  int rc = -1;
+  CGImageRef image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+  CGColorSpaceRef color = NULL;
+  CGContextRef ctx = NULL;
+  unsigned char *bytes = NULL;
+  float *rgb = NULL;
+  if (!image)
+    goto done;
+  int w = *w_io;
+  int h = *h_io;
+  if (w <= 0 || h <= 0) {
+    w = clamp_round16((int)CGImageGetWidth(image));
+    h = clamp_round16((int)CGImageGetHeight(image));
+  }
+  color = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  bytes = malloc((size_t)w * (size_t)h * 4);
+  rgb = malloc((size_t)w * (size_t)h * 3 * sizeof(float));
+  if (!color || !bytes || !rgb)
+    goto done;
+  ctx = CGBitmapContextCreate(bytes, (size_t)w, (size_t)h, 8, (size_t)w * 4,
+                              color,
+                              kCGImageAlphaNoneSkipLast |
+                                  kCGBitmapByteOrder32Big);
+  if (!ctx)
+    goto done;
+  memset(bytes, 255, (size_t)w * (size_t)h * 4);
+  CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+  CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+  for (size_t i = 0; i < (size_t)w * (size_t)h; i++)
+    for (int c = 0; c < 3; c++)
+      rgb[3 * i + c] = bytes[4 * i + c] / 127.5f - 1.f;
+  *w_io = w;
+  *h_io = h;
+  *rgb_out = rgb;
+  rgb = NULL;
+  rc = 0;
+done:
+  free(rgb);
+  if (ctx)
+    CGContextRelease(ctx);
+  free(bytes);
+  if (image)
+    CGImageRelease(image);
+  if (color)
+    CGColorSpaceRelease(color);
+  CFRelease(src);
+  return rc;
+}
 // A partially written PNG must never occupy the requested output name.
 static int publish(const char *path, CFDataRef data) {
   char *temp = NULL;

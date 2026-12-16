@@ -15,6 +15,9 @@ extern const char *model_root;
 extern int used;
 _Noreturn void fail(const char *message);
 void klein_set_error_trap(jmp_buf *env, char *error, size_t error_size);
+typedef void (*klein_progress_fn)(const char *stage, int step, int total_steps,
+                                  float fraction, void *user);
+void klein_set_progress_cb(klein_progress_fn cb, void *user);
 void klein_set_keep_loaded(int keep);
 void klein_unload_all(void);
 void check(int code);
