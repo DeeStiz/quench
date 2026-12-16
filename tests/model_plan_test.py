@@ -1,10 +1,12 @@
-"""quench check on synthetic checkpoints and simulated Macs (no GPU, no models).
+"""quench check on synthetic checkpoints and simulated Macs (no GPU). One test
+reads a local Qwen4 checkpoint's headers when present, and skips otherwise.
 
 The binder cases pin which tensors Metal counts twice (mapped and copied);
 the capacity cases pin the verdicts and the context search on 4-64 GiB Macs.
 """
 
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -209,6 +211,27 @@ class Check(unittest.TestCase):
         plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "8")
         self.assertEqual(plan["hardware"]["working_set"], 8 * 2**30 // 3 * 2)
         self.assertEqual(plan["fit"], "fits")
+
+    def test_qwen4_capacity_follows_the_server(self):
+        model = os.environ.get("QUENCH_TEST_QWEN4",
+                               str(Path.home() / ".quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"))
+        if not Path(model, "config.json").exists():
+            self.skipTest("no Qwen4 checkpoint (set QUENCH_TEST_QWEN4)")
+        def cap(*args, env=None):
+            r = subprocess.run([RUNNER, "check", model, "--json", *args], capture_output=True,
+                               text=True, env=env)
+            return json.loads(r.stdout)
+        big = ("--memory-gib", "64", "--gpu-family", "10")
+        self.assertEqual(cap(*big, "--kv-cache", "nvfp4")["capacity"], 131072)
+        self.assertEqual(cap(*big, "--kv-cache", "bf16")["capacity"], 65536)
+        self.assertEqual(cap("--memory-gib", "32", "--gpu-family", "10", "--kv-cache", "nvfp4")
+                         ["capacity"], 65536)  # weights > working set - 3 GiB
+        self.assertEqual(cap("--memory-gib", "64", "--kv-cache", "nvfp4")["capacity"], 65536)
+        env = dict(os.environ, QUENCH_KV_CACHE="nvfp4")
+        plan = cap(*big, env=env)
+        self.assertEqual((plan["kv"], plan["capacity"]), ("nvfp4", 131072))
+        env.pop("QUENCH_KV_CACHE")
+        self.assertEqual(cap(*big, env=env)["kv"], "bf16")
 
     def test_this_machine(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)

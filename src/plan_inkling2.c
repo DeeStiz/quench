@@ -38,8 +38,15 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   char path[4096];
-  if (!o->dspark || !has_dspark(s, path, sizeof path))
+  if (!o->dspark)
     return 0;
+  if (!has_dspark(s, path, sizeof path)) {
+    if (!o->depth)
+      return 0; // batch verification without a sidecar decodes plainly
+    snprintf(error, size, "Inkling2 --mtp requires mtp.safetensors and mtp_config in %s",
+             s->directory);
+    return -1;
+  }
   qd_plan_tensor *t;
   uint32_t n, kept = 0;
   if (qd_plan_read_safetensors(path, &t, &n, error, size))

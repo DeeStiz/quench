@@ -91,4 +91,6 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 5. Bind unaligned tensors without counting them twice. The [planner](memory-planning.md#what-the-verdict-compares) found that the typed Gemma binder copies every tensor at an unaligned offset while a mapped span still covers 3.12 GiB of them on Gemma 4 12B and 1.74 GiB on 26B A4B (12.2 GiB of 26B's weights are copies in all). Excluding copied tensors from mapped spans, or realigning the export, would remove that double count from Metal's working-set accounting. First measure whether the duplicate mapped pages are resident at all; process footprint cannot show it.
 6. Measure Qwen4 scratch with a prompt that fills 64K and 128K contexts. The planner adds the code's bound of up to 496 MiB for long-context prefill pools, which no run has reached ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)).
 
+7. Dropped from the planner (December 16, 2026): a "tight" verdict whenever less than a quarter of memory (at most 8 GiB) stayed free. Metal's working set already leaves 22–33% of memory to macOS, so that rule never bound below the working set on any simulated Mac and only demoted 4 GiB Macs. "Tight" now means the last eighth of the working set.
+
 Model files and bulk traces are not committed.

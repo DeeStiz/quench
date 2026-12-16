@@ -35,7 +35,13 @@ int main(int argc, char **argv) {
   }
   const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
   const char *dflash = argc == 9 ? argv[8] : NULL;
-  uint32_t tokens = (uint32_t)strtoul(argv[7], NULL, 10);
+  char *end;
+  unsigned long tokens_arg = strtoul(argv[7], &end, 10);
+  if (*end || !tokens_arg || tokens_arg > 4096) {
+    fprintf(stderr, "TOKENS must be 1-4096 (argument order changed: PROMPT TOKENS [DFLASH_DIR])\n");
+    return 2;
+  }
+  uint32_t tokens = (uint32_t)tokens_arg;
   int mtp = pol->default_mtp_depth && !dflash;
   uint32_t prompt = (uint32_t)strtoul(argv[6], NULL, 10);
   qd_engine_options o = {.capacity = (uint32_t)strtoul(argv[3], NULL, 10),

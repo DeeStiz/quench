@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -309,6 +310,31 @@ void qd_plan_close(qd_plan_context *c) {
 
 qd_arch qd_plan_arch(const qd_plan_context *c) { return c->arch; }
 
+// tune_device.m checkpointBytes: every *.safetensors in DIR, symlinks
+// followed; 0 when one is empty or unreadable (the server then keeps 65,536).
+static uint64_t safetensors_bytes(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d)
+    return 0;
+  uint64_t total = 0;
+  struct dirent *e;
+  char path[4096];
+  while ((e = readdir(d))) {
+    size_t n = strlen(e->d_name);
+    if (n < 12 || strcmp(e->d_name + n - 12, ".safetensors"))
+      continue;
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    if (stat(path, &st) || !st.st_size || (uint64_t)st.st_size > UINT64_MAX - total) {
+      total = 0;
+      break;
+    }
+    total += (uint64_t)st.st_size;
+  }
+  closedir(d);
+  return total;
+}
+
 static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_settings *s,
                    char *error, size_t size) {
   static const qd_plan_options none = {.kv_nvfp4 = -1, .mtp_depth = -1};
@@ -335,7 +361,9 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .depth = (uint32_t)depth,
       .vocab_limit = depth && (caps & QD_CAP_MTP) ? pol->default_mtp_vocab_limit : 0,
       .copy_gram = pol->default_copy_gram,
-      .nvfp4 = o->kv_nvfp4 == 1,
+      // Omitted --kv-cache: the server's default (QUENCH_KV_CACHE=nvfp4 for
+      // tuned families, else BF16).
+      .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
       .batch_verify = pol->batch_verify,
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL};
@@ -343,14 +371,12 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
   const qd_hardware *hw = o->hardware;
   if (!o->capacity && pol->supports_tuning && s->nvfp4 && hw && hw->unified &&
       qd_hardware_runs_engine(hw) == 1) {
-    uint64_t weights = qd_checkpoint_disk_bytes(c->checkpoint);
-    if (dflash) {
-      char path[4096];
-      struct stat st;
-      snprintf(path, sizeof path, "%s/model.safetensors", o->dflash_dir);
-      weights += stat(path, &st) ? 0 : (uint64_t)st.st_size;
-    }
-    s->capacity = tune_context(hw->memory, hw->working_set, weights, (tune_options){0});
+    uint64_t weights = safetensors_bytes(c->directory), draft = 0;
+    if (dflash)
+      draft = safetensors_bytes(o->dflash_dir);
+    if (weights && (!dflash || (draft && draft <= UINT64_MAX - weights)))
+      s->capacity = tune_context(hw->memory, hw->working_set, weights + draft,
+                                 (tune_options){0});
   }
   if (!s->capacity || s->capacity > QD_ENGINE_MAX_CAPACITY)
     return fail(error, size, "capacity must be 1 to %u", QD_ENGINE_MAX_CAPACITY);

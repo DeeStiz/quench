@@ -22,12 +22,13 @@ For a model that no family claims, `check` names a supported family with the sam
 | --- | --- |
 | 0 | It fits |
 | 1 | It does not fit, or this GPU cannot run Quench |
-| 2 | Usage error, or an option the family rejects |
-| 3 | The model is unsupported or its checkpoint is unreadable |
+| 2 | Usage error, an option the family rejects, or a draft (DFlash2 or DSpark) that cannot be read |
+| 3 | The model is unsupported or its own checkpoint is unreadable |
 
 Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do.
 
-- Qwen4 with NVFP4 KV defaults to the server's `tune_context` rule: 131,072 positions on this Mac.
+- Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
+- Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs a known Apple 10 GPU, so `--memory-gib` without `--gpu-family 10` plans 65,536. The server's `--tune-policy memory` is not modelled.
 - A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error.
 - NVFP4 on a family without it is refused, as the server refuses it.
 
@@ -139,7 +140,7 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 | Qwen3.5 4B, 32 rows | 2.265 | 2.261 | +0.17% |
 | Gemma 4 12B, 34 rows | 9.404 | 9.397 | +0.07% |
 
-**Accuracy.** Inkling-2, Nemotron-H, Qwen3.5 and Gemma 4 are within −0.09% to +0.17% on every row. Qwen4 is within ±0.32% where the context stayed under 4,096 positions. At 64K and 128K capacities Qwen4 plans 1.0–2.4% high, which is the long-context pool bound, since these prompts stopped at 4,100 IDs. Every model and capacity in the [local service](server.md#local-service) plans as "fits".
+**Accuracy.** Inkling-2, Nemotron-H, Qwen3.5 and Gemma 4 are within −0.09% to +0.17% on every row. Qwen4 is within ±0.32% where the context stayed under 4,096 positions. With 2,048-row chunks at 64K and 128K capacities Qwen4 plans 1.0–2.4% high: the long-context pool bound, which grows with the chunk, while these prompts stopped at 4,100 IDs. With 512-row chunks the bound is smaller (+0.26%). Every model and capacity in the [local service](server.md#local-service) plans as "fits".
 
 **Not established:**
 
