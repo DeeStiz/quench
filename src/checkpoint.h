@@ -40,7 +40,7 @@ typedef struct {
 
 typedef struct qd_checkpoint qd_checkpoint;
 
-// Parse model.safetensors.index.json and every shard header in directory,
+// Parse the index and shard headers, or a lone model.safetensors,
 // checking that each shard's tensors tile its payload exactly. NULL on
 // failure, with a message in error.
 qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,

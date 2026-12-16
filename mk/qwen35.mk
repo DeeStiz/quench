@@ -55,6 +55,12 @@ qwen35-checkpoint-test: build/qwen35_cli build/quench-server build/stages.metall
 qwen35-chat-test: build/chat_cli
 	$(QWEN35_PYTHON) tests/qwen35_chat_test.py "$(ACE_MODEL)/lm"
 
+# Pinned Dust checkpoint, host-only manifest and tokenizer checks.
+DUST_MODEL ?= $(HOME)/models/dust-research-v1-9b
+.PHONY: dust-chat-test
+dust-chat-test: build/chat_cli build/qwen35_manifest_cli build/quench
+	$(QWEN35_PYTHON) tests/dust_chat_test.py "$(DUST_MODEL)"
+
 # Two Qwen3.5 engines and the audio decoder borrowing one stage session
 # (GPU, short; tiny synthetic checkpoints from the parity fixture).
 build/qwen35_session_cli: $$(ENGINE_OBJECTS) $$(AUDIO_OBJECTS) $(OBJ)/tests/qwen35_session_cli.o

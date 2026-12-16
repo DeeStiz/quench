@@ -99,7 +99,7 @@ static int frames(expansion *e, NSURL *url) {
         return -1;
       uint32_t k = e->v->count;
       uint8_t *pixels = NULL;
-      int rc = qv_raster(frame, &e->v->images[k], &pixels, 70);
+      int rc = qv_raster(frame, &e->v->images[k], &pixels, 70, 0);
       CGImageRelease(frame);
       e->raw[k] = pixels;
       if (rc)
@@ -204,7 +204,7 @@ int qv_gemma_prepare(const qv_connector *c, const char *dir,
         qv_image *im = v->images + idx;
         if (id == GEM_IMAGE) {
           uint8_t *pixels = NULL;
-          int st = qv_decode_image(value, im, &pixels, 280);
+          int st = qv_decode_image(value, im, &pixels, 280, 0);
           e.raw[idx] = pixels;
           if (st)
             goto done;
