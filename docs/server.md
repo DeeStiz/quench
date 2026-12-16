@@ -149,7 +149,7 @@ For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always u
 
 ### Sandflow Dust 9B
 
-[Sandflow/dust-research-v1-9b](https://huggingface.co/Sandflow/dust-research-v1-9b) produces Sand3D Python. Quench returns the program as text and never executes it. The publisher lists the weights under CC BY-NC 4.0.
+[Sandflow/dust-research-v1-9b](https://huggingface.co/Sandflow/dust-research-v1-9b) produces Sand3D Python. The server returns the program as text and never executes it. The [Quench 3D Mac app](studio.md) can build it in a separate Blender process, preview it and save editable revisions. The publisher lists the weights under CC BY-NC 4.0.
 
 Keep the checkpoint directory name `dust-research-v1-9b` so Quench selects the Sandflow prompt. The stock Qwen3.5 configuration alone cannot distinguish Dust. A Hugging Face Hub snapshot path or an exact `_name_or_path` of `Sandflow/dust-research-v1-9b` also works. Use the released BF16 `model.safetensors`, `config.json` and `tokenizer.json` directly. No conversion or index is needed. To register it alongside a primary, append `--alt-model dust-research-v1-9b --capacity dust-research-v1-9b=16384`.
 
