@@ -313,6 +313,22 @@ class Check(unittest.TestCase):
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("unsupported DSpark mtp_config", r.stderr)
             self.assertEqual(run(bad, "--no-dspark").returncode, 0)
+            # A sidecar without the CPU-read fuse_weight (sparse payload, same offsets).
+            fused = self.linked_copy(inkling, "inkling-fuse", lambda config: None)
+            source = Path(inkling, "mtp.safetensors")
+            with open(source, "rb") as f:
+                n = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(n))
+            payload = source.stat().st_size - 8 - n
+            header.pop("fuse_weight")
+            text = json.dumps(header).encode()
+            (fused / "mtp.safetensors").unlink()
+            with open(fused / "mtp.safetensors", "wb") as f:
+                f.write(struct.pack("<Q", len(text)) + text)
+                f.truncate(8 + len(text) + payload)
+            r = run(fused)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("fuse_weight", r.stderr)
         if Path(qwen4, "config.json").exists():
             ran = True
             def wider(config):

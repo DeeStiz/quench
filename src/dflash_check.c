@@ -169,6 +169,28 @@ int qd_dflash_check(const char *dir, char *error, size_t size) {
     else if (!strcmp(raw, "candidate_selector.successor_codebook"))
       succ = o1 - o0;
   }
+  // Every tensor the decode graph needs (src/decode_build.c).
+  static const char *const top[] = {"fc.weight", "hidden_norm.weight", "norm.weight",
+                                    "candidate_selector.hidden_projection.weight"};
+  static const char *const per_layer[] = {
+      "input_layernorm.weight", "post_attention_layernorm.weight",
+      "attention_conv.base_kernel", "attention_conv.kernel_projection.weight",
+      "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+      "self_attn.o_proj.weight", "self_attn.q_norm.weight", "self_attn.k_norm.weight",
+      "mlp_conv.base_kernel", "mlp_conv.kernel_projection.weight", "mlp.gate_proj.weight",
+      "mlp.up_proj.weight", "mlp.down_proj.weight"};
+  char name[160], prefixed[168];
+  for (size_t i = 0; !status && i < sizeof top / sizeof *top + QD_DFLASH_LAYERS * (sizeof per_layer / sizeof *per_layer); ++i) {
+    size_t n = sizeof top / sizeof *top;
+    if (i < n)
+      snprintf(name, sizeof name, "%s", top[i]);
+    else
+      snprintf(name, sizeof name, "layers.%zu.%s", (i - n) / (sizeof per_layer / sizeof *per_layer),
+               per_layer[(i - n) % (sizeof per_layer / sizeof *per_layer)]);
+    snprintf(prefixed, sizeof prefixed, "model.%s", name);
+    if (!json_object_get(hdr, name) && !json_object_get(hdr, prefixed))
+      status = check_fail(error, size, "%s: missing DFlash2 tensor %s", path, name);
+  }
   json_decref(hdr);
   uint64_t expected = (uint64_t)info.vocab_size * QD_DFLASH_RANK * 2;
   if (!status && (pred != expected || succ != expected))

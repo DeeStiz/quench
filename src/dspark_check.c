@@ -189,6 +189,32 @@ int qd_dspark_check(const char *directory, const qd_dspark_lm *lm, char *error, 
       break;
     }
   }
+  // Every tensor qd_dspark_open looks up, and the CPU-read fuse_weight.
+  static const char *const top[] = {
+      "mask_embed", "norm.weight", "markov_head.dflare_norm.weight",
+      "markov_head.markov_w1.weight", "markov_head.rnn_proj.weight", "markov_head.rnn_proj.bias",
+      "markov_head.hidden_out.weight", "markov_head.hidden_out.bias"};
+  static const char *const per_layer[] = {
+      "dflare_norm.weight", "input_layernorm.weight", "post_attention_layernorm.weight",
+      "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight",
+      "self_attn.k_proj_ctx.weight", "self_attn.v_proj_ctx.weight", "self_attn.o_proj.weight",
+      "self_attn.q_norm.weight", "self_attn.k_norm.weight", "self_attn.k_norm_ctx.weight",
+      "mlp.gate_proj.weight", "mlp.up_proj.weight", "mlp.down_proj.weight"};
+  const json_t *fuse = json_object_get(hdr, "fuse_weight");
+  uint64_t f0, f1;
+  if (!status && (!fuse || qd_draft_range("fuse_weight", fuse, payload, &f0, &f1, NULL, 0) ||
+                  f1 - f0 != (uint64_t)(ds.num_layers + 1) * ds.num_taps * 2))
+    status = check_fail(error, size, "%s: invalid fuse_weight size", path);
+  for (size_t i = 0; !status && i < sizeof top / sizeof *top; ++i)
+    if (!json_object_get(hdr, top[i]))
+      status = check_fail(error, size, "missing DSpark tensor %s", top[i]);
+  for (uint32_t l = 0; !status && l < ds.num_layers; ++l)
+    for (size_t i = 0; !status && i < sizeof per_layer / sizeof *per_layer; ++i) {
+      char name[128];
+      snprintf(name, sizeof name, "layers.%u.%s", l, per_layer[i]);
+      if (!json_object_get(hdr, name))
+        status = check_fail(error, size, "missing DSpark tensor %s", name);
+    }
   json_decref(hdr);
   return status;
 }
