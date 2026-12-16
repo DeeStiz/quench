@@ -41,6 +41,8 @@ int qt_encode(const qt_tokenizer *t, const char *text, size_t len,
               int allow_special, qt_ids *out);
 // The bytes of one ID (a special token's name), or NULL outside the vocabulary.
 const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len);
+// Whether this text starts with an added token (for escaping user data).
+int qt_starts_special(const qt_tokenizer *t, const char *text, size_t len);
 // The ID of a special token's name, or -1.
 int32_t qt_special(const qt_tokenizer *t, const char *name);
 

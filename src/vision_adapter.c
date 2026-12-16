@@ -48,7 +48,12 @@ static int qwen4(json_t *j, qv_connector *c) {
 }
 
 static int qwen35(json_t *j, qv_connector *c) {
-  return qwen_config(j, c) && c->head == 64 && c->ff == 4 * c->width &&
+  if (!qwen_config(j, c))
+    return 0;
+  if (c->width == 1152 && c->depth == 27 && c->head == 72 &&
+      c->out == 4096 && c->ff == 4304)
+    return 1;
+  return c->head == 64 && c->ff == 4 * c->width &&
          ((c->width == 768 && c->depth == 12 && c->out == 1024) ||
           (c->width == 1024 && c->depth == 24 && c->out == 2560));
 }
@@ -127,10 +132,18 @@ qv_connector qv_probe(qd_arch arch, const char *directory) {
       break;
     json_t *j = json_load_file(path, 0, NULL);
     int match = j && ops->config(j, &c);
+    c.dust = arch == QD_ARCH_QWEN35 && qd_is_dust(j, directory);
     json_decref(j);
     if (!match)
       continue;
     qd_checkpoint *ck = qd_checkpoint_open(directory, error, sizeof error);
+    if (ck && arch == QD_ARCH_QWEN35)
+      for (uint32_t k = 0; k < qd_checkpoint_count(ck); ++k)
+        if (!strcmp(qd_checkpoint_tensor(ck, k)->name,
+                    "model.visual.patch_embed.proj.weight")) {
+          c.hf_visual = 1;
+          break;
+        }
     int valid = ck && ops->weights(&c, ck);
     qd_checkpoint_close(ck);
     if (valid)

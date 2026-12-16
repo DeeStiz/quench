@@ -21,6 +21,7 @@
 #include "http_body.h"
 #include "provider_policy.h"
 #include "server_lanes.h"
+#include "decision.h"
 #include "server_media.h"
 #include "vision_input.h"
 #include "engine.h"
@@ -51,7 +52,7 @@
 enum {
   MAX_HEADER = 65536,
   MAX_BODY = 256 << 20,
-  MAX_MODELS = 8,
+  MAX_MODELS = 16,
   MAX_IMAGE_MODELS = 4,
   MAX_VOICE_MODELS = 2,
   MAX_VIDEO_MODELS = 2,
@@ -87,6 +88,7 @@ typedef struct {
   media_slot tts_models[MAX_VOICE_MODELS];
   media_slot asr_models[MAX_VOICE_MODELS];
   media_slot video_models[MAX_VIDEO_MODELS];
+  media_slot decision_model;
   unsigned parallel;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
   tune_options tune;
@@ -730,7 +732,8 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
 typedef struct {
   const config *cfg;
   ql_coordinator lanes;
-  pthread_mutex_t meta_lock;
+  pthread_mutex_t meta_lock, decision_lock;
+  decision *classifier;
   uint32_t active;
   char active_draft[64];
   int active_dflash_cap;
@@ -1266,6 +1269,12 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   const char *requested = json_string_value(json_object_get(body, "model"));
+  if (!s->cfg->model_count || (s->classifier && requested &&
+      !strcmp(requested, s->cfg->decision_model.name))) {
+    respond_error(c, 400, "invalid_request_error", "not_chat", "use /v1/systemone for Decision");
+    json_decref(body);
+    return;
+  }
   int want_idx = find_model(s->cfg, requested);
   if (s->cfg->strict_model && want_idx < 0 && json_object_get(body, "model")) {
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
@@ -2287,7 +2296,49 @@ static json_t *video_model_json(server *s, uint32_t i) {
                    "created", 0, "owned_by", "quench", "quench", meta);
 }
 
+static void systemone(server *s, connection *c, const request *r) {
+  if (!s->classifier) {
+    respond_error(c, 404, "invalid_request_error", "no_decision_model",
+                  "start quench-server with --decision-model");
+    return;
+  }
+  // The global HTTP limit allows video uploads. Bound text before building
+  // a JSON tree and rendering potentially many copies of the shared state.
+  if (r->body_len > 1024 * 1024) {
+    respond_error(c, 413, "invalid_request_error", NULL, "Decision request exceeds 1 MiB");
+    return;
+  }
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_REJECT_DUPLICATES, NULL);
+  const char *model = json_string_value(json_object_get(body, "model"));
+  if (!model || !*model) {
+    respond_error(c, 400, "invalid_request_error", NULL, "expected a JSON body with a model ID");
+  } else if (strcmp(model, s->cfg->decision_model.name)) {
+    respond_error(c, 404, "invalid_request_error", "model_not_found", "decision model not found");
+  } else {
+    int status;
+    char error[512] = "Decision read failed";
+    pthread_mutex_lock(&s->decision_lock);
+    json_t *result = decision_read(s->classifier, body, &status, error, sizeof error);
+    pthread_mutex_unlock(&s->decision_lock);
+    if (result)
+      respond_json(c, 200, result);
+    else
+      respond_error(c, status, status == 400 ? "invalid_request_error" : "server_error", NULL, error);
+  }
+  json_decref(body);
+}
+
+static json_t *decision_model_json(server *s) {
+  json_t *meta = json_pack("{s:s,s:s,s:s,s:[s],s:b,s:i}", "architecture", "NemotronForDecision",
+                           "lane", "decision", "device", "cpu", "capabilities", "systemone",
+                           "active", 1, "context_length", DECISION_CONTEXT);
+  return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", s->cfg->decision_model.name, "object", "model",
+                   "created", 0, "owned_by", "quench", "quench", meta);
+}
+
 static json_t *lookup_any_model_json(server *s, const char *id) {
+  if (s->classifier && !strcmp(id, s->cfg->decision_model.name))
+    return decision_model_json(s);
   int idx = find_model(s->cfg, id);
   if (idx >= 0)
     return model_json(s, (uint32_t)idx);
@@ -2389,6 +2440,8 @@ static void handle(server *s, int fd) {
       json_array_append_new(list, asr_model_json(s, i));
     for (uint32_t i = 0; i < s->cfg->video_model_count; ++i)
       json_array_append_new(list, video_model_json(s, i));
+    if (s->classifier)
+      json_array_append_new(list, decision_model_json(s));
     respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
              path[8]) {
@@ -2404,6 +2457,8 @@ static void handle(server *s, int fd) {
     load_model(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/systemone")) {
+    systemone(s, &c, &r);
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/quench/progress/", 17) &&
              path[17]) {
     quench_progress_get(&c, path + 17);
@@ -2457,7 +2512,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -2661,9 +2716,14 @@ int main(int argc, char **argv) {
         default_model_name(slot->dir, slot->name, sizeof slot->name);
       }
     } else if (!strcmp(a, "--image-model") || !strcmp(a, "--tts-model") ||
-               !strcmp(a, "--asr-model") || !strcmp(a, "--video-model")) {
+               !strcmp(a, "--asr-model") || !strcmp(a, "--video-model") ||
+               !strcmp(a, "--decision-model")) {
       media_slot *slot = NULL;
-      if (!strcmp(a, "--image-model")) {
+      if (!strcmp(a, "--decision-model")) {
+        if (cfg.decision_model.dir[0])
+          return usage_exit("only one --decision-model is supported");
+        slot = &cfg.decision_model;
+      } else if (!strcmp(a, "--image-model")) {
         if (cfg.image_model_count >= MAX_IMAGE_MODELS)
           return usage_exit("too many --image-model entries");
         slot = &cfg.image_models[cfg.image_model_count++];
@@ -2744,6 +2804,15 @@ int main(int argc, char **argv) {
     } else
       return usage_exit("unknown option");
   }
+  // A positional Decision checkpoint can also serve alone without opening Metal.
+  if (decision_is_checkpoint(cfg.models[0].dir)) {
+    if (cfg.model_count != 1 || cfg.decision_model.dir[0] || cfg.models[0].dflash[0])
+      return usage_exit("for mixed serving use a chat primary and --decision-model");
+    snprintf(cfg.decision_model.dir, sizeof cfg.decision_model.dir, "%s", cfg.models[0].dir);
+    snprintf(cfg.decision_model.name, sizeof cfg.decision_model.name, "%s", cfg.models[0].name);
+    cfg.model_count = 0;
+    cfg.warm = 0;
+  }
   for (uint32_t i = 0; i < cfg.model_count; ++i)
     cfg.models[i].cache = defaults;
   for (enum cache_key key = 0; key < CACHE_KEYS; ++key) {
@@ -2784,6 +2853,8 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
     model_slot *slot = &cfg.models[i];
     slot->arch = qd_detect_arch(slot->dir, error, sizeof error);
+    if (i && slot->arch == QD_ARCH_UNKNOWN && decision_is_checkpoint(slot->dir))
+      return usage_exit("register Nemotron Decision with --decision-model");
     if (i && slot->arch == QD_ARCH_UNKNOWN)
       fprintf(stderr, "warning: alternate %s is unavailable until it can be "
                       "detected: %s\n", slot->name, error);
@@ -2821,8 +2892,10 @@ int main(int argc, char **argv) {
       if (!strcmp(slot->name, cfg.models[j].name))
         return usage_exit("duplicate model name");
   }
-  const char *all_names[MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS];
+  const char *all_names[MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS + 1];
   size_t name_count = 0;
+  if (cfg.decision_model.dir[0])
+    all_names[name_count++] = cfg.decision_model.name;
   for (uint32_t i = 0; i < cfg.model_count; ++i)
     all_names[name_count++] = cfg.models[i].name;
   for (uint32_t i = 0; i < cfg.image_model_count; ++i)
@@ -2839,11 +2912,19 @@ int main(int argc, char **argv) {
         return usage_exit("duplicate model name across lanes");
 
   if ((cfg.image_model_count || cfg.tts_model_count || cfg.asr_model_count ||
-       cfg.video_model_count) &&
+       cfg.video_model_count || cfg.decision_model.dir[0]) &&
       !cfg.parallel)
     cfg.parallel = 4;
   server s = {.cfg = &cfg, .active = 0};
   pthread_mutex_init(&s.meta_lock, NULL);
+  pthread_mutex_init(&s.decision_lock, NULL);
+  if (cfg.decision_model.dir[0]) {
+    s.classifier = decision_open(cfg.decision_model.dir, error, sizeof error);
+    if (!s.classifier) {
+      fprintf(stderr, "decision model %s: %s\n", cfg.decision_model.name, error);
+      return 1;
+    }
+  }
   uint64_t budget_bytes =
       cfg.gpu_budget_gib > 0 ? (uint64_t)(cfg.gpu_budget_gib * (double)(1ull << 30)) : 0;
   if (ql_init(&s.lanes, budget_bytes)) {
@@ -2905,22 +2986,24 @@ int main(int argc, char **argv) {
       }
     }
   }
-  if (cfg.models[0].arch == QD_ARCH_UNKNOWN) {
-    char why[1024];
-    qd_detect_arch(cfg.models[0].dir, why, sizeof why);
-    fprintf(stderr, "%s\n", why);
-    return 1;
+  if (cfg.model_count) {
+    if (cfg.models[0].arch == QD_ARCH_UNKNOWN) {
+      char why[1024];
+      qd_detect_arch(cfg.models[0].dir, why, sizeof why);
+      fprintf(stderr, "%s\n", why);
+      return 1;
+    }
+    if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error)) ||
+        tokenizer_mismatch(&cfg.models[0], s.tokenizer, error, sizeof error)) {
+      fprintf(stderr, "%s\n", error);
+      return 1;
+    }
+    if (cfg.cache_tokenizers)
+      s.cached[0] = s.tokenizer;
+    if (reopen(&s))
+      return 1;
+    ql_mark_loaded(&s.lanes, QL_LANE_LLM, cfg.models[0].est_bytes);
   }
-  if (!(s.tokenizer = qt_open(cfg.models[0].dir, error, sizeof error)) ||
-      tokenizer_mismatch(&cfg.models[0], s.tokenizer, error, sizeof error)) {
-    fprintf(stderr, "%s\n", error);
-    return 1;
-  }
-  if (cfg.cache_tokenizers)
-    s.cached[0] = s.tokenizer;
-  if (reopen(&s))
-    return 1;
-  ql_mark_loaded(&s.lanes, QL_LANE_LLM, cfg.models[0].est_bytes);
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   int one = 1;
   setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -2931,17 +3014,19 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
     return 1;
   }
-  const qd_provider_policy *primary_pol =
-      qd_provider_policy_for_arch(cfg.models[0].arch);
-  say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
-      cfg.models[0].name, qd_engine_arch(s.engine),
-      (double)cfg.models[0].est_bytes / (double)(1ull << 30), host, port,
-      cfg.models[0].cache.capacity,
-      cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
-      cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
-      qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
-      cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,
-      cfg.gpu_budget_gib, now() - t0);
+  if (cfg.model_count) {
+    const qd_provider_policy *primary_pol =
+        qd_provider_policy_for_arch(cfg.models[0].arch);
+    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
+        cfg.models[0].name, qd_engine_arch(s.engine),
+        (double)cfg.models[0].est_bytes / (double)(1ull << 30), host, port,
+        cfg.models[0].cache.capacity,
+        cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
+        cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
+        qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,
+        cfg.tts_model_count, cfg.asr_model_count, cfg.video_model_count,
+        cfg.gpu_budget_gib, now() - t0);
+  }
   for (uint32_t i = 0; i < cfg.image_model_count; ++i) {
     say("image lane ready: %s (%s, up to 2048x2048, est %.1f GiB)",
         cfg.image_models[i].name, cfg.image_resident ? "resident" : "staged",
@@ -2959,6 +3044,9 @@ int main(int argc, char **argv) {
             ? "mlx-q6"
             : (s.video_has_mlx_q4[i] ? "mlx-q4" : "auto"),
         s.video_has_upscaler[i] ? "on" : "off");
+  if (s.classifier)
+    say("serving Decision %s (CPU, %d tokens) on http://%s:%d/v1/systemone",
+        cfg.decision_model.name, DECISION_CONTEXT, host, port);
   worker_args work = {&s, listener};
   pthread_t timer;
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
@@ -2996,6 +3084,8 @@ int main(int argc, char **argv) {
   qd_engine_close(s.engine);
   ql_destroy(&s.lanes);
   pthread_mutex_destroy(&s.meta_lock);
+  pthread_mutex_destroy(&s.decision_lock);
+  decision_close(s.classifier);
   if (cfg.cache_tokenizers) {
     for (uint32_t i = 0; i < cfg.model_count; ++i)
       if (s.cached[i])

@@ -45,12 +45,13 @@ static void widen(float *dst, int count) {
 
 static int load(tower *t, int layer, const char *name, const char *suffix,
                 int rows, int cols, float *dst) {
+  const char *prefix = t->cfg->hf_visual ? "model.visual" : "vision_tower";
   char key[192];
   if (layer >= 0)
-    snprintf(key, sizeof key, "vision_tower.blocks.%d.%s.%s", layer, name,
+    snprintf(key, sizeof key, "%s.blocks.%d.%s.%s", prefix, layer, name,
              suffix);
   else
-    snprintf(key, sizeof key, "vision_tower.%s.%s", name, suffix);
+    snprintf(key, sizeof key, "%s.%s.%s", prefix, name, suffix);
   const qd_checkpoint *c = t->ck;
   for (uint32_t i = 0; i < qd_checkpoint_count(c); ++i) {
     const qd_tensor *q = qd_checkpoint_tensor(c, i);
@@ -80,7 +81,7 @@ static int load(tower *t, int layer, const char *name, const char *suffix,
 
 int qv_qwen_weights(const qv_connector *c, const qd_checkpoint *ck) {
   char error[192];
-  tower t = {.ck = ck, .error = error, .size = sizeof error};
+  tower t = {.ck = ck, .cfg = c, .error = error, .size = sizeof error};
   int d = c->width, f = c->ff;
 #define PAIR(l, name, out, in)                                                 \
   (load(&t, l, name, "weight", out, in, NULL) ||                               \
@@ -212,6 +213,19 @@ static void attention(const qv_connector *cfg, float *qkv, int n,
   });
 }
 
+// Duplicate the still frame across both temporal slices. Transformers
+// Conv3d weights use C,T,H,W, while MLX uses T,H,W,C.
+static void patch_row(float *row, const uint8_t *rgba, int stride, int hf) {
+  for (int a = 0; a < 16; ++a)
+    for (int b = 0; b < 16; ++b)
+      for (int k = 0; k < 3; ++k) {
+        int i = 16 * a + b;
+        int at = hf ? k * 512 + i : 3 * i + k;
+        float value = rgba[(a * stride + b) * 4 + k] / 127.5f - 1;
+        row[at] = row[at + (hf ? 256 : PATCH / 2)] = value;
+      }
+}
+
 // Patches in each 2x2 merger group are adjacent. The learned square
 // position table uses align-corners interpolation on the unmerged grid.
 static int patches(tower *t, const uint8_t *rgba, int h, int w, float *p,
@@ -221,13 +235,8 @@ static int patches(tower *t, const uint8_t *rgba, int h, int w, float *p,
   int n = h * w;
   for (int i = 0; i < n; ++i) {
     int y = i / 4 / (w / 2) * 2 + i / 2 % 2, z = i / 4 % (w / 2) * 2 + i % 2;
-    float *row = p + i * PATCH;
-    for (int a = 0; a < 16; ++a)
-      for (int b = 0; b < 16; ++b)
-        for (int k = 0; k < 3; ++k)
-          row[(16 * a + b) * 3 + k] =
-              rgba[((16 * y + a) * 16 * w + 16 * z + b) * 4 + k] / 127.5f - 1;
-    memcpy(row + PATCH / 2, row, PATCH / 2 * sizeof(float));
+    patch_row(p + i * PATCH, rgba + (16 * y * 16 * w + 16 * z) * 4,
+              16 * w, t->cfg->hf_visual);
     for (int j = 0; j < half; ++j) {
       float angle =
           (j < quarter ? y : z) * powf(10000, -(j % quarter) / (float)quarter);

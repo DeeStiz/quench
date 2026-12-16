@@ -67,6 +67,19 @@ static void check_attention(int width, int head, int n) {
 }
 
 int main(void) {
+  uint8_t rgba[16 * 19 * 4];
+  for (size_t i = 0; i < sizeof rgba; ++i)
+    rgba[i] = (uint8_t)(i * 13 + i / 11);
+  float hf[PATCH], mlx[PATCH];
+  patch_row(hf, rgba, 19, 1);
+  patch_row(mlx, rgba, 19, 0);
+  for (int i = 0; i < 256; ++i)
+    for (int c = 0; c < 3; ++c)
+      for (int t = 0; t < 2; ++t) {
+        float v = rgba[(i / 16 * 19 + i % 16) * 4 + c] / 127.5f - 1;
+        assert(hf[(c * 2 + t) * 256 + i] == v);
+        assert(mlx[(t * 256 + i) * 3 + c] == v);
+      }
   check_widen();
   check_gelu(12);
   check_gelu(32768);

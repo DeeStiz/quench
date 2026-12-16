@@ -37,6 +37,21 @@ class InspectTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertTrue(result.stderr)
 
+    def test_single_modelopt(self):
+        index = self.root / "model.safetensors.index.json"
+        index.unlink()
+        self.shard({
+            "model.layers.0.mlp.up_proj.weight": {
+                "dtype": "U8", "shape": [1, 8], "data_offsets": [0, 8]},
+            "model.layers.0.mlp.up_proj.weight_scale": {
+                "dtype": "F8_E4M3", "shape": [1, 1], "data_offsets": [8, 9]},
+        }, bytes(9), "model.safetensors")
+        result = self.run_inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["payload_bytes"]["backbone"], 9)
+        index.write_text("{}")
+        self.rejects()  # No fallback past an invalid index.
+
     def test_inventory(self):
         tensor = {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}
         self.index({WEIGHT: SHARD, HEAD: "head.safetensors"})
@@ -48,6 +63,22 @@ class InspectTests(unittest.TestCase):
         self.assertEqual((totals["shards"], totals["tensors"]), (2, 2))
         self.assertEqual(totals["payload_bytes"], {"backbone": 4, "mtp": 4, "ple": 0, "vision": 0})
         self.assertEqual(totals["shard_file_bytes"], sum(p.stat().st_size for p in self.root.glob("*.safetensors")))
+
+    def test_single_hf_shard(self):
+        index = self.root / "model.safetensors.index.json"
+        key = "model.visual.patch_embed.proj.weight"
+        entry = dict(dtype="BF16", shape=[1, 3, 2, 16, 16], data_offsets=[0, 3072])
+        self.shard({key: entry}, bytes(3072), "model.safetensors")
+        self.rejects()  # an existing broken index still wins
+        index.unlink()
+        result = self.run_inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["payload_bytes"]["vision"], 3072)
+        for shape in ([1, 2, 16, 16, 3], [1, 3, 2, 16, 15]):
+            self.shard({key: dict(entry, shape=shape)}, bytes(3072), "model.safetensors")
+            self.rejects()
+        self.shard({}, b"", "model.safetensors")
+        self.rejects()
 
     def test_unified_modalities(self):
         names = [WEIGHT, "embed_audio.weight", "vision_embedder.weight", "embed_vision.weight"]

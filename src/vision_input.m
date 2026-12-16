@@ -7,7 +7,8 @@
 
 enum { MAX_IMAGE_BYTES = 16 << 20 };
 
-int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budget) {
+int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budget,
+                    int dust) {
   if (json_is_object(value))
     value = json_object_get(value, "url");
   const char *url = json_string_value(value);
@@ -50,13 +51,13 @@ int qv_decode_image(json_t *value, qv_image *im, uint8_t **pixels, unsigned budg
   CFRelease(source);
   if (!image)
     return -1;
-  int rc = qv_raster(image, im, pixels, budget);
+  int rc = qv_raster(image, im, pixels, budget, dust);
   CGImageRelease(image);
   return rc;
 }
 
 int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
-              unsigned budget) {
+              unsigned budget, int dust) {
   size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
   if (!w || !h || w > 64 * h || h > 64 * w)
     return -1;
@@ -74,6 +75,18 @@ int qv_raster(CGImageRef image, qv_image *im, uint8_t **pixels,
     }
     w = im->width * 48;
     h = im->height * 48;
+  } else if (dust) {
+    // Sandflow fit(): nearest 32 pixels, then floor both scaled sides
+    // when the rounded area would exceed 512 squared.
+    im->width = MAX(1, lrint(w / 32.0));
+    im->height = MAX(1, lrint(h / 32.0));
+    if (im->width * im->height > 256) {
+      double scale = sqrt(256.0 / (w * h));
+      im->width = MAX(1, floor(w * scale));
+      im->height = MAX(1, floor(h * scale));
+    }
+    w = im->width * 32;
+    h = im->height * 32;
   } else {
     double scale = fmax(sqrt(64.0 / (w * h)),
                         fmin(1.0 / 32, sqrt((double)QV_GROUPS / (w * h))));
@@ -234,7 +247,7 @@ int qv_prepare(const qv_connector *c, qv_cache *cache, const char *dir,
       uint32_t k = v->count++;
       @autoreleasepool {
         if (qv_decode_image(json_object_get(part, type), &v->images[k],
-                            &pixels[k], 0)) {
+                            &pixels[k], 0, c->dust)) {
           snprintf(error, size,
                    "image %u requires a valid inline PNG or JPEG data URL "
                    "within size limits",

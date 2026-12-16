@@ -19,7 +19,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | --- | --- | --- |
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
-| `--alt-model [NAME=]MODEL` | none | Register up to seven additional checkpoints, one flag per checkpoint |
+| `--alt-model [NAME=]MODEL` | none | Register up to 15 additional checkpoints, one flag per checkpoint |
+| `--decision-model [NAME=]DIR` | none | [Nemotron Decision 8B](decision.md) on CPU. A positional Decision checkpoint can serve alone. |
 | `--image-model [NAME=]DIR` | none | Register up to four FLUX.2 Klein 4B checkpoints on the MLX C image lane (`POST /v1/images/generations` and `POST /v1/images/edits`, `256`–`2048` multiples of 16 with tiled VAE decode above `1024`, dynamically loaded from `quench_image_lane.dylib`) |
 | `--tts-model [NAME=]DIR` | none | Register up to two Supertonic 2 CPU/ONNX TTS checkpoints (`POST /v1/audio/speech`, returning `audio/wav` or `b64_json`, dynamically loaded from `quench_voice_lane.dylib`, zero GPU cost) |
 | `--asr-model [NAME=]DIR` | none | Register up to two Qwen3-ASR 0.6B CPU/ONNX checkpoints (`POST /v1/audio/transcriptions`, accepting `multipart/form-data`, raw `audio/wav`, or JSON `audio_b64`, zero GPU cost) |
@@ -65,7 +66,7 @@ For the [oQ3h and oQ4h comparison](trellis.md), run either Qwen4 checkpoint as a
 
 ### Local service
 
-The local configuration registers 12 models across five lanes: eight LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media lanes (`flux2-klein`, `supertonic`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
+The local configuration registers 13 models across five lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media lanes (`flux2-klein`, `supertonic`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
@@ -75,6 +76,7 @@ The local configuration registers 12 models across five lanes: eight LLMs (origi
 | Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
 | Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
+| [dust-research-v1-9b](#sandflow-dust-9b) | 16,384 | BF16 | Plain |
 | [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
 | [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
 | `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `POST /v1/images/edits`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
@@ -88,7 +90,7 @@ global NVFP4 setting and parking budget for the primary and both trellis exports
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
 
-The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. Qwen3.5 requires a separate registration. In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
+The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
 
 For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
 [sampling defaults](#qwen4-behaviour-and-limits) to the active model when
@@ -107,6 +109,7 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 
 ## API
 
+- [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
 - `GET /health` reports service health.
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
@@ -142,6 +145,23 @@ channel. Use temperature zero for greedy output. Sampling defaults to temperatur
 Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](#image-input) in user messages. Tool calls, audio, video and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.
 
 For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
+
+### Sandflow Dust 9B
+
+[Sandflow/dust-research-v1-9b](https://huggingface.co/Sandflow/dust-research-v1-9b) produces Sand3D Python. Quench returns the program as text and never executes it. The publisher lists the weights under CC BY-NC 4.0.
+
+Keep the checkpoint directory name `dust-research-v1-9b` so Quench selects the Sandflow prompt. The stock Qwen3.5 configuration alone cannot distinguish Dust. A Hugging Face Hub snapshot path or an exact `_name_or_path` of `Sandflow/dust-research-v1-9b` also works. Use the released BF16 `model.safetensors`, `config.json` and `tokenizer.json` directly. No conversion or index is needed. To register it alongside a primary, append `--alt-model dust-research-v1-9b --capacity dust-research-v1-9b=16384`.
+
+```sh
+curl -fsS http://127.0.0.1:8090/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dust-research-v1-9b","temperature":0,"max_tokens":15000,
+       "messages":[{"role":"user","content":"A simple cylindrical drinking glass."}]}'
+```
+
+Send one description or one to four [inline image parts](#image-input) with no caption. Quench inserts the fixed system message, the compact `parts` header with joints off and one placeholder per view. It composites transparency on white, fits images to a 32-pixel grid within 512² pixels and uses Core Graphics interpolation. For `flat` CAD, joints or dimensions, supply the exact compact [model-card header](https://huggingface.co/Sandflow/dust-research-v1-9b#prompt) followed by a blank line before the description, or as a text part before the views. The matching system message is optional. Thinking, tools and history are unsupported.
+
+The BF16 checkpoint at `a27c8b9172695616e3bfe398a56b00e039ae946d` has SHA-256 `b00c7eb94d175913ac5e5286403304132746205acff8d0481c0edb1c3d66f682` for the weights. Run `make dust-chat-test` for the manifest and prompt IDs. In an approved GPU window run `sh tests/qwen35_gpu_guard.sh python3.15 tests/dust_server_test.py "$HOME/models/dust-research-v1-9b" photo-guitar.png` using the published sample. The M5 Max smoke test produced Sand3D prefixes for a cup and a guitar in 64 greedy tokens each. It did not validate complete programs or geometry.
 
 ### Selecting a model
 
@@ -283,7 +303,7 @@ Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
 [Gemma 4 Unified](google-models.md#media-inputs) uses its own image and audio
 projections and samples video frames. The rest of this section covers Qwen.
 Quench checks the configuration and BF16 vision tensor headers before advertising
-Qwen image support. Connectors cover Qwen4 35B-A3B oQ4 and the plain Qwen3.5 0.8B and 4B
+Qwen image support. Connectors cover Qwen4 35B-A3B oQ4 and Qwen3.5 0.8B, 4B and 9B
 layouts. Text-only exports, Inkling and Nemotron cannot read images. Send
 image bytes in a user message.
 
@@ -298,7 +318,7 @@ Replace `BASE64_BYTES` with the file's base64 data. Inline static JPEG and
 PNG are accepted. File paths and remote URLs are rejected. Send at most four
 images, each up to 16 MiB decoded file size, 40 megapixels, 16,384 pixels per
 side and 64:1 aspect ratio. ImageIO applies orientation and converts to sRGB.
-The server resizes to a 32-pixel grid with up to 512 merged patches per image.
+The server resizes to a 32-pixel grid with up to 512 merged patches per image (256 for Dust).
 Crop small text when necessary. Prompt usage includes those patches.
 
 For media input, use `image_url` or `image` on an image-capable checkpoint.

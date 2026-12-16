@@ -20,3 +20,5 @@ src/plan_nemotron_h.c
 src/plan_qwen35.c
 src/plan_gemma4.c
 tests/model_plan_test.py
+# Qwen3.5 chat shares the four-image limit with vision input.
+src/vision.h
