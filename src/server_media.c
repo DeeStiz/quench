@@ -511,8 +511,16 @@ int qm_video_generate(const qm_video_request *req, qm_video_result *out,
     return -1;
   }
   if (pid == 0) {
-    // Child: grant exclusive slot (parent already evicted conflicting GPU lanes).
+    // Child: grant exclusive slot (parent already evicted conflicting GPU lanes)
+    // and ensure Homebrew tools (ffmpeg for MP4 muxing) are reachable under launchd.
     setenv("QUENCH_SLOT", "exclusive", 1);
+    const char *cur_path = getenv("PATH");
+    if (!cur_path || !strstr(cur_path, "/opt/homebrew/bin")) {
+      char new_path[2048];
+      snprintf(new_path, sizeof new_path, "/opt/homebrew/bin:/usr/local/bin:%s",
+               cur_path ? cur_path : "/usr/bin:/bin:/usr/sbin:/sbin");
+      setenv("PATH", new_path, 1);
+    }
     close(err_pipe[0]);
     dup2(err_pipe[1], STDERR_FILENO);
     int devnull = open("/dev/null", O_WRONLY);
@@ -597,7 +605,7 @@ int qm_video_generate(const qm_video_request *req, qm_video_result *out,
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     unlink(tmp_mp4);
     // Sanitize stderr to printable ASCII so error JSON is always valid UTF-8.
-    char clean[512];
+    char clean[sizeof child_err];
     size_t clen = 0;
     for (size_t i = 0; i < err_got && clen + 1 < sizeof clean; ++i) {
       unsigned char ch = (unsigned char)child_err[i];
