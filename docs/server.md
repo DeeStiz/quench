@@ -1,6 +1,6 @@
 # Chat server
 
-`build/quench-server` serves OpenAI-compatible chat completions from local checkpoints. By default it handles one request at a time. With `--parallel N` (1–8), workers can receive HTTP requests concurrently and answer health checks while a worker is free. Ready requests queue in ticket order for one engine. Generation, streaming and model changes remain serialized. See [Qwen4 tuning and overrides](tuning.md) for first startup and manual settings. Tokenization, rendering, generation and streamed response parsing run natively. The [adapter matrix](runtime.md#running-a-model) lists the formats supported for chat.
+`build/quench-server` serves OpenAI-compatible chat completions alongside optional image, voice (TTS/ASR) and video lanes from local checkpoints. By default it handles one request at a time. With `--parallel N` (1–8), workers receive HTTP requests concurrently and answer health and progress checks while a worker is free. Chat generation, streaming and LLM switches stay serialized on `QL_LANE_LLM`, while image (`QL_LANE_IMAGE`) and video (`QL_LANE_VIDEO`) lanes coordinate through `--gpu-budget-gib` (overlapping when combined footprint fits and auto-evicting idle conflicting lanes otherwise) and CPU/ONNX voice lanes always run concurrently. See [Qwen4 tuning and overrides](tuning.md) for first startup and manual settings. Tokenization, rendering, generation and streamed response parsing run natively. The [adapter matrix](runtime.md#running-a-model) lists the formats supported for chat.
 
 For [spoken replies](speech.md), use `build/quench-speech --gemma input.wav output.wav` with the registered Gemma checkpoint. For English conversation, [install Qwen3-ASR](speech.md#start-a-conversation) and use `build/quench-speech --listen`, adding `--headphones` with a headset. The client detects turns, transcribes locally and sends text to Qwen4 by default. Use `--model ID --listen` for another registered chat model or `--gemma --direct --listen` to send audio. The client synthesizes the response locally. The standalone Fish path does not use this server.
 
@@ -20,7 +20,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
 | `--alt-model [NAME=]MODEL` | none | Register up to seven additional checkpoints, one flag per checkpoint |
-| `--image-model [NAME=]DIR` | none | Register up to four FLUX.2 Klein 4B checkpoints on the MLX C image lane (`POST /v1/images/generations`, `256`–`2048` multiples of 16 with tiled VAE decode above `1024`, dynamically loaded from `quench_image_lane.dylib`) |
+| `--image-model [NAME=]DIR` | none | Register up to four FLUX.2 Klein 4B checkpoints on the MLX C image lane (`POST /v1/images/generations` and `POST /v1/images/edits`, `256`–`2048` multiples of 16 with tiled VAE decode above `1024`, dynamically loaded from `quench_image_lane.dylib`) |
 | `--tts-model [NAME=]DIR` | none | Register up to two Supertonic 2 CPU/ONNX TTS checkpoints (`POST /v1/audio/speech`, returning `audio/wav` or `b64_json`, dynamically loaded from `quench_voice_lane.dylib`, zero GPU cost) |
 | `--asr-model [NAME=]DIR` | none | Register up to two Qwen3-ASR 0.6B CPU/ONNX checkpoints (`POST /v1/audio/transcriptions`, accepting `multipart/form-data`, raw `audio/wav`, or JSON `audio_b64`, zero GPU cost) |
 | `--video-model [NAME=]DIR` | none | Register up to two LTX-2.5 checkpoints on `QL_LANE_VIDEO` (`POST /v1/videos/generations`, `256`–`768`, default `768×512`, `1`–`4 s`, `mlx-q6` default, `quality` presets, `image_b64` I2V, one-shot `init_image` via FLUX.2 Klein, and 48 kHz stereo audio via `quench-media` subprocess) |
@@ -65,7 +65,7 @@ For the [oQ3h and oQ4h comparison](trellis.md), run either Qwen4 checkpoint as a
 
 ### Local service
 
-The local configuration adds Gemma 4 and the two [trellis exports](trellis.md) to the [December 14 Qwen4 setup](engine-audit.md#launchagent-verification). It uses one active engine. Each model retains its own capacity and KV precision.
+The local configuration registers 12 models across five lanes: eight LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media lanes (`flux2-klein`, `supertonic`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
@@ -77,7 +77,7 @@ The local configuration adds Gemma 4 and the two [trellis exports](trellis.md) t
 | NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
 | [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
 | [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
-| `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
+| `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `POST /v1/images/edits`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
 | `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention) |
 | `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
 | `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
@@ -111,9 +111,10 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - `GET /health` reports service health.
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
-- `POST /v1/images/generations` and `POST /v1/images/edits` run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
+- `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
 - `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention.
 - `POST /v1/videos/generations` runs LTX-2.5 audio-video generation on `QL_LANE_VIDEO`. Default size is `768x512`, default `seconds` is `2` (`1`–`4`), and default `quality` is `"balanced"` (`mlx-q6` when present, single-stage full-resolution at `<= 512×512`, two-stage above `512`). Use `"quality": "fast"` (`mlx-q4` two-stage) or `"quality": "high"` (`mlx-q6` full-resolution single-stage), or override `"sampler"` / `"two_stage"` directly. For image-to-video, send `"image_b64"` (PNG/JPEG/HEIC or `data:image/...;base64,...`, auto-oriented, aspect center-cropped, and resized to exact `W×H`), or send `"init_image": "flux2-klein"` (or `true`) with optional `"image_prompt"`, `"image_seed"`, and `"return_first_frame": true` to generate the composition-locked first frame on `QL_LANE_IMAGE` and animate it with LTX-2.5 in one call. Set `"response_format": "mp4"` for raw `video/mp4` bytes or omit (`"b64_json"`) for JSON with timing metadata.
+- `GET /v1/quench/progress/:id` reports live stage, step, fraction and elapsed seconds for an in-flight media request tagged with the `X-Request-ID` header (alphanumeric, `-` or `_`, up to 64 chars).
 
 Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server accepts one request per connection. The header limit is 64 KiB and the body limit is 256 MiB including chunk framing. It reads through the final blank line, ignores chunk extensions and trailers, and honors `Expect: 100-continue` after checking the headers. Conflicting lengths or unsupported transfer encodings return HTTP 400. Test the reader without a model using `make http-body-test`.
 

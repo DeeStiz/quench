@@ -1,6 +1,6 @@
 # Talk to Quench
 
-On Apple Silicon, `quench-speech` can listen for questions or read a WAV file. For English conversation it uses [Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) to transcribe each turn on CPU, then asks Qwen4 on the [local server](server.md) for an answer. A separate voice speaks the reply.
+On Apple Silicon, `quench-speech` can listen for questions or read a WAV file. For English conversation it uses [Qwen3-ASR 0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) to transcribe each turn on CPU, then asks Qwen4 on the [local server](server.md) for an answer. A separate voice speaks the reply. Both Supertonic 2 TTS and Qwen3-ASR 0.6B can also be served directly by [`quench-server`](server.md) via dynamically loaded `build/quench_voice_lane.dylib` (`--tts-model`, `--asr-model`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`) on CPU/ONNX with zero GPU contention.
 
 ## Start a conversation
 
@@ -99,7 +99,7 @@ Use an empty directory. Rerun the same command after an interruption to verify c
 
 ## Verification
 
-`make speech-test` runs CPU checks for Fish and Qwen audio features against NumPy, history eviction, response filtering, simulated interruptions, attention, projections, Q4 packing, corrupt downloads and CLI error handling. `make portable-test` covers inventory and shared model-free checks. To try the same [public sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav) used in the Gemma tests, run the following after preparing Fish.
+`make speech-test` runs CPU checks for Fish and Qwen audio features against NumPy, history eviction, response filtering, simulated interruptions, attention, projections, Q4 packing, corrupt downloads and CLI error handling. `make voice-lane-test` checks `build/quench_voice_lane.dylib` ABI (and live Supertonic → Qwen3-ASR round-trip when passed `TTS_DIR ASR_DIR`). `make portable-test` covers inventory and shared model-free checks. To try the same [public sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav) used in the Gemma tests, run the following after preparing Fish.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav -o build/jfk.wav

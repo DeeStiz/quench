@@ -15,11 +15,11 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, optional loop sidecar | Text and [inline images](server.md#image-input), no loop or tools | BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |
 | [Gemma 4](google-models.md) | Greedy, optional copy drafts | Text, thinking, sampling, tools, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | Modular `gemma4_config` + `gemma4_moe` + `gemma4_park` + `gemma4` + `gemma4_vit`. MLX affine Q4 group 64 (plus 8-bit `router.proj` on 26B-A4B MoE). BF16 KV with local rings and GQA-grouped global/sliding decode. Live text prefix reuse, bounded host-RAM conversation parking and repetition-loop guard. Server verifies 8-token copy drafts by default. |
 
-[Image generation](image.md) runs in `quench-image`. FLUX.2 Klein 4B uses a separate MLX C pipeline and an exclusive GPU window. It needs no chat catalog registration.
+[Image generation and editing](image.md) run in standalone `quench-image` or inside `quench-server` via dynamically loaded `build/quench_image_lane.dylib` (`--image-model`, `POST /v1/images/generations` and `POST /v1/images/edits`, up to `2048×2048` with tiled VAE decode).
 
-[FLUX.3 Image Klein and LTX-2.5](media.md) run through `quench-media` with a separate native library. LTX runs [Gemma prompt encoding](media.md#ltx-prompt-encoding) separately from sampling and hands the sampled video latent to its [MLX C decoder](media.md#ltx-video-decoder) after releasing the sampler on single exports. [Resident batches](media.md#resident-ltx-batches) share the sampler through the last sampling pass. [Image preparation and audio reconstruction](media.md#initial-images-and-audio) overlap other stages on the mapped path. The optional [M5 sampler](media.md#m5-sampler) has its own executable and library. All media runs use the same exclusive GPU workflow. The server model catalog is for chat adapters.
+[FLUX.3 Image Klein and LTX-2.5](media.md) run through `quench-media`. For LTX-2.5, packed MLX weights enable the [native MLX C backend](media.md#native-mlx-ltx-25-backend) (`mlx-q6`/`mlx-q4` DiT, FP32 Audio VAE, optional `--two-stage` 2× upscaler) while `--sampler sd` and `--reference-decoder` retain the `stable-diffusion.cpp` provider path. `quench-server --video-model` registers LTX-2.5 in `/v1/models` and serves `POST /v1/videos/generations` (including `image_b64` I2V and one-shot `init_image: "flux2-klein"` chaining) by isolating `quench-media` on `QL_LANE_VIDEO`.
 
-[Speech](speech.md) runs separately through `quench-speech`. Fish accepts a prepared model directory directly. Its optional Metal backend requires a separate GPU window. Qwen3-ASR runs locally on CPU and passes English transcripts to Qwen4, Gemma or another registered model on the existing server. Gemma also accepts audio directly.
+[Speech](speech.md) runs in `quench-speech` and—for Supertonic 2 TTS and Qwen3-ASR 0.6B—also inside `quench-server` via dynamically loaded `build/quench_voice_lane.dylib` (`--tts-model`, `--asr-model`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`) on CPU/ONNX with zero GPU contention. Fish Realtime1-Mini-Thinker remains standalone in `quench-speech` (optional `--metal` requires an exclusive GPU window). Gemma 4 12B Unified also accepts audio directly on `/v1/chat/completions`.
 
 The first three adapters have BF16 and NVFP4 KV paths. Qwen3.5 and Gemma 4 reject NVFP4. Qwen3.5 rejects all drafting. Gemma 4 supports copies only. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 
@@ -27,7 +27,7 @@ For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary
 
 ## Modular architecture
 
-All five LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
+All five LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
 
 ```text
                 ┌───────────────────────────────────────────────┐
@@ -82,6 +82,13 @@ All five LLM providers share the same layered layout: table-driven server policy
 │ parking,    │ │ config,     │ │ manifest,   │ │ manifest,   │ │ config,     │
 │ ple, sampler│ │ park, cpu   │ │ park, chat  │ │ sigs, chat  │ │ park, chat  │
 └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘
+
+Multi-lane server extensions (mk/server_lanes.mk — zero MLX/ONNX/SD link deps):
+  server_lanes.c (GPU budget + FIFO coordinator across LLM, Image & Video lanes)
+  server_media.c (dlopen + subprocess + CoreGraphics I2V normalize):
+    ├── quench_image_lane.dylib (mk/image.mk)  → FLUX.2 Klein 4B (up to 2K + edits)
+    ├── quench_voice_lane.dylib (mk/speech.mk) → Supertonic 2 TTS + Qwen3-ASR (CPU)
+    └── quench-media subprocess (mk/media.mk)  → LTX-2.5 MLX C video/audio + I2V
 
 Standalone modality CLIs (reuse tokenizer + checkpoint + stage_session):
   quench-music (mk/ace*.mk) · quench-image (mk/image.mk) ·
@@ -148,6 +155,7 @@ mkdir -p build && clang -std=c23 -Wall -Wextra -Wconversion -Iinclude tests/stdb
 
 - **Tokenization.** `src/tokenizer.c` owns core tables, Unicode/NFC helpers and tiktoken loading; `src/tokenizer_hf.c` owns Hugging Face ByteLevel and Gemma 4 BPE tokenizers. Hugging Face NFC normalization uses CoreFoundation on Apple platforms. The non-Apple path rejects non-ASCII spans requiring NFC. Qwen4 does not use this normalization.
 - **Chat and provider policy.** `src/chat.c` provides shared JSON, loop-guard and stream primitives and dispatches per-architecture rendering/parsing via `qc_chat_ops` to `src/chat_qwen4.c`, `src/chat_inkling2.c`, `src/chat_nemotron_h.c`, `src/chat_qwen35.c` and `src/chat_gemma4.c`. Server-side per-architecture defaults, capabilities and validation live in the table-driven `src/provider_policy.c` rather than inline branches in `src/server_main.c`. Each LLM provider registers its sources, shaders and CPU tests in its own `mk/<provider>.mk` fragment (`mk/qwen4.mk`, `mk/inkling2.mk`, `mk/nemotron_h.mk`, `mk/qwen35.mk`, `mk/gemma4.mk`).
+- **Multi-lane media serving.** `mk/server_lanes.mk` adds `src/server_lanes.c` (GPU budget coordinator across `QL_LANE_LLM`, `QL_LANE_IMAGE`, `QL_LANE_VIDEO`) and `src/server_media.c` (`dlopen` loaders for `quench_image_lane.dylib` and `quench_voice_lane.dylib`, CoreGraphics/ImageIO I2V normalization, multipart/base64 helpers and `quench-media` subprocess execution). This keeps `libmlxc`, `libonnxruntime` and `libstable-diffusion` decoupled from `quench-server`.
 - **JSON and HTTP/TLS:** Use a small C JSON parser for configs, safetensors headers, and tool schemas; in Phase 2, use Apple’s `Foundation`/`NSURLSession` (already reachable via the Objective-C bridge) or system `libcurl` for Hub range requests and downloads.
 
 ### Metal portability goals

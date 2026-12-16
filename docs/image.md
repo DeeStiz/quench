@@ -2,7 +2,7 @@
 
 For FLUX.3 Image Klein and video generation with audio, use [quench-media](media.md).
 
-`build/quench-image` runs [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) on Apple Silicon. Use it as a standalone CLI. The chat server continues to handle image understanding. It does not expose an image generation route.
+`build/quench-image` and `build/quench_image_lane.dylib` run [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294) on Apple Silicon. Run `quench-image` as a standalone CLI, or register the checkpoint on [`quench-server`](server.md) with `--image-model flux2-klein="$HOME/models/FLUX.2-klein-4B"` to serve `POST /v1/images/generations`, `POST /v1/images/edits`, and one-shot video first frames (`init_image: "flux2-klein"` on `/v1/videos/generations`). The server loads `quench_image_lane.dylib` dynamically so `libmlxc` stays out of `quench-server`'s link dependencies, keeps stages resident by default (or releases them per request with `--image-staged`), and runs all MLX calls on a dedicated worker thread to preserve MLX stream affinity across concurrent HTTP workers.
 
 ## Prepare once
 
@@ -12,7 +12,7 @@ Install Jansson and MLX C from Homebrew. The downloader uses Python 3.15, NumPy 
 brew install jansson mlx-c
 KLEIN="$HOME/models/FLUX.2-klein-4B"
 python3.15 tools/klein_pack.py "$KLEIN"
-make build/quench-image
+make build/quench-image build/quench_image_lane.dylib
 build/quench-image --dry-run --prompt 'a blue teapot'
 ```
 
@@ -32,7 +32,7 @@ quench-build gpu --consumers-paused -- build/quench-image \
 curl -fsS http://127.0.0.1:8090/health
 ```
 
-- Width and height default to 512. Each must be a multiple of 16 between 256 and 1024. The seed defaults to 42. Quench uses its own normal noise generator. Matching a seed across engines does not guarantee the same noise.
+- Width and height default to 512. Each must be a multiple of 16 between 256 and 2048 (up to 2K). Above `1024×1024`, [`src/klein_vae.c`](../src/klein_vae.c) switches automatically to a `2×2` overlapping tiled VAE decode (`144×144` latent tiles with 256-pixel feathered blending), cutting `2048×2048` peak MLX memory from `67.71 GiB` to `31.67 GiB` (`46.0 s` total / `13.95 s` decode on M5 Max). The seed defaults to 42. Quench uses its own normal noise generator. Matching a seed across engines does not guarantee the same noise.
 - Editing takes one upright, same-size JPEG or PNG. Flattened transparency uses a white background. Pass the same width and height again when editing a non-default size. The model can alter details outside the requested change.
 - Output is an opaque sRGB PNG. Choose a fresh path in an existing directory on a filesystem supporting hard links. The CLI publishes only a fully written file.
 - The prompt including the Qwen3 chat template must fit 512 tokens. The distilled model runs four evaluations without classifier-free guidance. This path has no negative prompt, LoRA, mask, multi-reference input or video support.
