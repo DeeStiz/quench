@@ -46,8 +46,15 @@ int qm_find_media_bin(const char *override_path, const char *argv0, char *out,
                       size_t out_size, char *error, size_t err_size);
 
 // Validate an LTX-2.5 checkpoint directory (non-blocking metadata check).
-int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_upscaler,
-                        char *error, size_t err_size);
+int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_mlx_q6,
+                        int *has_upscaler, char *error, size_t err_size);
+
+// Decode arbitrary PNG/JPEG/HEIC bytes, apply EXIF orientation, center-crop
+// to match target_w:target_h without stretching, scale to exact target_w x
+// target_h, and write an upright sRGB PNG to out_path.
+int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
+                             int target_w, int target_h, const char *out_path,
+                             char *error, size_t err_size);
 
 typedef void (*qm_progress_fn)(const char *stage, int step, int total_steps,
                                float fraction, void *user);
@@ -56,7 +63,8 @@ typedef struct {
   const char *media_bin;
   const char *model_dir;
   const char *prompt;
-  const char *sampler; // "auto", "mlx-q4", "mlx-q6", "mlx-mixed", "sd"
+  const char *image_path; // optional upright WxH PNG for I2V
+  const char *sampler;    // "auto", "mlx-q4", "mlx-q6", "mlx-mixed", "sd"
   int width;
   int height;
   int seconds; // 1..4

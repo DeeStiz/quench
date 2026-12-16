@@ -1,6 +1,9 @@
 // Modular media lane helpers for quench-server.
 #include "server_media.h"
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -429,8 +432,8 @@ static int file_exists(const char *dir, const char *name) {
   return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
-int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_upscaler,
-                        char *error, size_t err_size) {
+int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_mlx_q6,
+                        int *has_upscaler, char *error, size_t err_size) {
   if (!dir || !*dir) {
     snprintf(error, err_size, "missing LTX-2.5 directory");
     return -1;
@@ -443,10 +446,139 @@ int qm_validate_ltx_dir(const char *dir, int *has_mlx_q4, int *has_upscaler,
   }
   if (has_mlx_q4)
     *has_mlx_q4 = file_exists(dir, "ltx-2.5-22b-distilled-mlx-q4.safetensors");
+  if (has_mlx_q6)
+    *has_mlx_q6 = file_exists(dir, "ltx-2.5-22b-distilled-mlx-q6.safetensors");
   if (has_upscaler)
     *has_upscaler =
         file_exists(dir, "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors");
   return 0;
+}
+
+int qm_normalize_png_to_file(const uint8_t *img_bytes, size_t img_len,
+                             int target_w, int target_h, const char *out_path,
+                             char *error, size_t err_size) {
+  if (!img_bytes || !img_len || target_w <= 0 || target_h <= 0 || !out_path) {
+    snprintf(error, err_size, "invalid image input");
+    return -1;
+  }
+  CFDataRef src_data =
+      CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, img_bytes,
+                                  (CFIndex)img_len, kCFAllocatorNull);
+  CGImageSourceRef src =
+      src_data ? CGImageSourceCreateWithData(src_data, NULL) : NULL;
+  if (src_data)
+    CFRelease(src_data);
+  if (!src || CGImageSourceGetCount(src) < 1) {
+    if (src)
+      CFRelease(src);
+    snprintf(error, err_size, "could not decode image_b64 (expected PNG or JPEG)");
+    return -1;
+  }
+
+  // Decode with EXIF orientation applied so the resulting CGImage is upright.
+  int max_dim = target_w > target_h ? target_w : target_h;
+  CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+  int src_w = 0, src_h = 0;
+  if (props) {
+    CFNumberRef pw = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+    CFNumberRef ph = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+    if (pw)
+      CFNumberGetValue(pw, kCFNumberIntType, &src_w);
+    if (ph)
+      CFNumberGetValue(ph, kCFNumberIntType, &src_h);
+    CFRelease(props);
+  }
+  int thumb_max = src_w > src_h ? src_w : src_h;
+  if (thumb_max < max_dim)
+    thumb_max = max_dim;
+  CFNumberRef max_px =
+      CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &thumb_max);
+  const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways,
+                        kCGImageSourceCreateThumbnailWithTransform,
+                        kCGImageSourceThumbnailMaxPixelSize};
+  const void *vals[] = {kCFBooleanTrue, kCFBooleanTrue, max_px};
+  CFDictionaryRef opts =
+      max_px ? CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 3,
+                                  &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks)
+             : NULL;
+  CGImageRef img = opts ? CGImageSourceCreateThumbnailAtIndex(src, 0, opts) : NULL;
+  if (!img)
+    img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+  if (opts)
+    CFRelease(opts);
+  if (max_px)
+    CFRelease(max_px);
+  CFRelease(src);
+  if (!img) {
+    snprintf(error, err_size, "failed to create CGImage from image_b64");
+    return -1;
+  }
+
+  // Center-crop to match target_w : target_h aspect ratio without stretching.
+  size_t iw = CGImageGetWidth(img);
+  size_t ih = CGImageGetHeight(img);
+  CGImageRef cropped = NULL;
+  if (iw > 0 && ih > 0) {
+    double src_ar = (double)iw / (double)ih;
+    double dst_ar = (double)target_w / (double)target_h;
+    if (src_ar > dst_ar + 1e-4) {
+      double cw = (double)ih * dst_ar;
+      CGRect crop = CGRectMake(((double)iw - cw) * 0.5, 0, cw, (double)ih);
+      cropped = CGImageCreateWithImageInRect(img, crop);
+    } else if (src_ar < dst_ar - 1e-4) {
+      double ch = (double)iw / dst_ar;
+      CGRect crop = CGRectMake(0, ((double)ih - ch) * 0.5, (double)iw, ch);
+      cropped = CGImageCreateWithImageInRect(img, crop);
+    }
+  }
+  CGImageRef draw_img = cropped ? cropped : img;
+
+  int rc = -1;
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef ctx =
+      cs ? CGBitmapContextCreate(NULL, (size_t)target_w, (size_t)target_h, 8,
+                                 (size_t)target_w * 4, cs,
+                                 kCGImageAlphaNoneSkipLast |
+                                     kCGBitmapByteOrder32Big)
+         : NULL;
+  CGImageRef resized = NULL;
+  CFURLRef url = NULL;
+  CGImageDestinationRef dst = NULL;
+  if (ctx) {
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, target_w, target_h), draw_img);
+    resized = CGBitmapContextCreateImage(ctx);
+  }
+  if (resized) {
+    url = CFURLCreateFromFileSystemRepresentation(
+        kCFAllocatorDefault, (const UInt8 *)out_path, (CFIndex)strlen(out_path),
+        false);
+    dst = url ? CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL)
+              : NULL;
+    if (dst) {
+      CGImageDestinationAddImage(dst, resized, NULL);
+      if (CGImageDestinationFinalize(dst))
+        rc = 0;
+    }
+  }
+  if (rc)
+    snprintf(error, err_size, "failed writing normalized %dx%d PNG", target_w,
+             target_h);
+  if (dst)
+    CFRelease(dst);
+  if (url)
+    CFRelease(url);
+  if (resized)
+    CFRelease(resized);
+  if (ctx)
+    CGContextRelease(ctx);
+  if (cs)
+    CGColorSpaceRelease(cs);
+  if (cropped)
+    CGImageRelease(cropped);
+  CGImageRelease(img);
+  return rc;
 }
 
 int qm_video_generate(const qm_video_request *req, qm_video_result *out,
@@ -469,7 +601,7 @@ int qm_video_generate(const qm_video_request *req, qm_video_result *out,
   snprintf(sec_s, sizeof sec_s, "%d", req->seconds);
   snprintf(seed_s, sizeof seed_s, "%llu", (unsigned long long)req->seed);
 
-  const char *argv[24];
+  const char *argv[28];
   int argc = 0;
   argv[argc++] = req->media_bin;
   argv[argc++] = "--model";
@@ -486,6 +618,10 @@ int qm_video_generate(const qm_video_request *req, qm_video_result *out,
   argv[argc++] = sec_s;
   argv[argc++] = "--seed";
   argv[argc++] = seed_s;
+  if (req->image_path && *req->image_path) {
+    argv[argc++] = "--image";
+    argv[argc++] = req->image_path;
+  }
   if (req->sampler && *req->sampler) {
     argv[argc++] = "--sampler";
     argv[argc++] = req->sampler;

@@ -2,6 +2,9 @@
 #include "../src/server_lanes.h"
 #include "../src/server_media.h"
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -246,6 +249,68 @@ static void test_media_helpers(void) {
   assert(file_len == 16 && memcmp(file_ptr, "RIFF", 4) == 0);
 }
 
+// --- Test 7: I2V image normalization (aspect-ratio center-crop + resize) ---
+
+static uint32_t read_be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void test_normalize_png(void) {
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  assert(cs != NULL);
+  CGContextRef ctx = CGBitmapContextCreate(
+      NULL, 100, 50, 8, 100 * 4, cs,
+      kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+  assert(ctx != NULL);
+  CGContextSetRGBFillColor(ctx, 0.8, 0.2, 0.1, 1.0);
+  CGContextFillRect(ctx, CGRectMake(0, 0, 100, 50));
+  CGImageRef img = CGBitmapContextCreateImage(ctx);
+  assert(img != NULL);
+
+  CFMutableDataRef png_buf = CFDataCreateMutable(kCFAllocatorDefault, 0);
+  assert(png_buf != NULL);
+  CGImageDestinationRef dst =
+      CGImageDestinationCreateWithData(png_buf, CFSTR("public.png"), 1, NULL);
+  assert(dst != NULL);
+  CGImageDestinationAddImage(dst, img, NULL);
+  assert(CGImageDestinationFinalize(dst));
+  CFRelease(dst);
+  CGImageRelease(img);
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(cs);
+
+  char tmp_path[128];
+  snprintf(tmp_path, sizeof tmp_path, "/tmp/quench-norm-test-%d.png",
+           (int)getpid());
+  unlink(tmp_path);
+  char err[256] = {0};
+  assert(qm_normalize_png_to_file(CFDataGetBytePtr(png_buf),
+                                  (size_t)CFDataGetLength(png_buf), 96, 64,
+                                  tmp_path, err, sizeof err) == 0);
+  CFRelease(png_buf);
+
+  FILE *f = fopen(tmp_path, "rb");
+  assert(f != NULL);
+  uint8_t hdr[24];
+  assert(fread(hdr, 1, sizeof hdr, f) == sizeof hdr);
+  fclose(f);
+  unlink(tmp_path);
+
+  const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  assert(memcmp(hdr, png_sig, 8) == 0);
+  assert(memcmp(hdr + 12, "IHDR", 4) == 0);
+  assert(read_be32(hdr + 16) == 96);
+  assert(read_be32(hdr + 20) == 64);
+
+  // Garbage bytes must fail cleanly with an error message.
+  const uint8_t bad[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  err[0] = 0;
+  assert(qm_normalize_png_to_file(bad, sizeof bad, 64, 64, tmp_path, err,
+                                  sizeof err) != 0);
+  assert(err[0] != 0);
+}
+
 int main(void) {
   test_concurrent_small_lanes();
   test_over_budget_drains_and_evicts();
@@ -253,6 +318,7 @@ int main(void) {
   test_strict_exclusive_and_idle_try();
   test_three_lane_video_eviction();
   test_media_helpers();
-  puts("server_lanes_test: concurrent overlap, 3-lane eviction, base64, and multipart passed");
+  test_normalize_png();
+  puts("server_lanes_test: concurrent overlap, 3-lane eviction, base64, multipart, and I2V normalize passed");
   return 0;
 }
