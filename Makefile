@@ -85,6 +85,10 @@ accuracy-test:
 tokenizer-test: build/tokenizer_cli
 	$(PYTHON) tests/tokenizer_test.py $(MODEL) build/tokenizer_cli
 
+# quench check's GPU verdicts (mk/model_plan.mk runs it).
+build/hardware_test: $(OBJ)/tests/hardware_test.o $(OBJ)/src/hardware_common.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
 # The selector test links the native drafter with Darwin dead stripping.
 build/verify_width_test: $(OBJ)/tests/verify_width_test.o
 	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
@@ -127,8 +131,9 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test
+test: build/quench build/stdbit_test build/hardware_test
 	build/stdbit_test
+	build/hardware_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/tool_timing_test.py

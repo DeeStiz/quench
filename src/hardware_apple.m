@@ -10,8 +10,10 @@ int qd_hardware_probe(qd_hardware *h) {
     memset(h, 0, sizeof *h);
     h->memory = NSProcessInfo.processInfo.physicalMemory;
     id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
-    if (!gpu)
+    if (!gpu) {
+      h->measured = h->memory != 0; // measured: no Metal device
       return h->memory ? 0 : -1;
+    }
     strlcpy(h->gpu, gpu.name.UTF8String ?: "", sizeof h->gpu);
     h->working_set = gpu.recommendedMaxWorkingSetSize;
     h->max_buffer = gpu.maxBufferLength;

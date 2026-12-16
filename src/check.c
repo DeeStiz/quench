@@ -310,7 +310,11 @@ int quench_check_main(int argc, char **argv) {
     describe_hardware(&hw);
     print_plan(&p);
     uint64_t limit = qd_hardware_gpu_limit(&hw);
-    if (gpu == 0)
+    if (gpu == 0 && !hw.apple_family)
+      printf("  This Mac's GPU (%s) is not an Apple GPU: the engine needs Apple family %u\n"
+             "  (M5-class) or newer. The memory figures below are for reference.\n",
+             hw.gpu[0] ? hw.gpu : "no Metal device", QD_MIN_APPLE_FAMILY);
+    else if (gpu == 0)
       printf("  This GPU (Apple family %u) cannot run Quench yet: the engine needs family %u\n"
              "  (M5-class) or newer. The memory figures below are for reference.\n",
              hw.apple_family, QD_MIN_APPLE_FAMILY);

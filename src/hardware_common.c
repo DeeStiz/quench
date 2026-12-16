@@ -19,5 +19,9 @@ uint64_t qd_hardware_gpu_limit(const qd_hardware *h) {
 }
 
 int qd_hardware_runs_engine(const qd_hardware *h) {
-  return h->apple_family ? h->apple_family >= QD_MIN_APPLE_FAMILY : -1;
+  if (h->apple_family)
+    return h->apple_family >= QD_MIN_APPLE_FAMILY;
+  // A GPU read from this machine with no Apple family (an Intel or AMD GPU)
+  // or no Metal device at all: the stage device refuses it.
+  return h->measured ? 0 : -1;
 }

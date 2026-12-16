@@ -3,7 +3,12 @@
 $(OBJ)/src/hardware_apple.o: src/hardware_apple.m Makefile | $(OBJ)/src
 	$(CC) $(CPPFLAGS) $(STRICT) -fobjc-arc $(DEPFLAGS) -c $< -o $@
 
-.PHONY: model-plan-test plan-gpu-test
+.PHONY: model-plan-test plan-gpu-test hardware-test
+# The GPU verdict for measured, simulated and future Macs (build rule in the
+# Makefile, which the portable build has).
+hardware-test: build/hardware_test
+	build/hardware_test
+
 # Planner arithmetic and verdicts on synthetic checkpoints and simulated Macs.
 model-plan-test: build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench

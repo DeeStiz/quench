@@ -409,7 +409,8 @@ class Check(unittest.TestCase):
             self.assertGreaterEqual(plan["hardware"]["apple_family"], 7)
             self.assertNotEqual(plan["gpu"], "unchecked")
         else:
-            self.assertEqual(plan["gpu"], "unchecked")
+            # A host without Metal cannot run the engine (src/hardware_portable.c).
+            self.assertEqual(plan["gpu"], "unsupported")
 
 
 if __name__ == "__main__":

@@ -24,8 +24,9 @@ typedef struct {
 // stage device refuses older GPUs; quench check reports them.
 #define QD_MIN_APPLE_FAMILY 10
 
-// 1 when the engine runs on this GPU, 0 when it does not, -1 when the family
-// is unknown (not measured and not given).
+// 1 when the engine runs on this GPU, 0 when it does not (including a
+// measured GPU of no Apple family, or no Metal device), -1 when the family is
+// unknown (not measured and not given).
 int qd_hardware_runs_engine(const qd_hardware *h);
 
 // This machine. Returns 0 with measured set, or -1 when nothing could be

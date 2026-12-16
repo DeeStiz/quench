@@ -1,4 +1,5 @@
-// Hosts without Metal (portable checks): physical memory only.
+// Hosts without Metal (portable checks): physical memory only, measured, so
+// quench check reports the GPU as unsupported.
 #include "hardware.h"
 
 #include <string.h>
