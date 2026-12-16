@@ -201,4 +201,5 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-const qd_family_planner qd_plan_qwen4 = {weights, runtime};
+// Qwen4's open-time checks run on Metal (engine.c setup); none are CPU-only.
+const qd_family_planner qd_plan_qwen4 = {weights, runtime, NULL};

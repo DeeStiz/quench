@@ -15,6 +15,9 @@ import tempfile
 import unittest
 
 RUNNER = Path(sys.argv.pop(1)).resolve()
+# No engine would load these tiny checkpoints; the arithmetic tests skip the
+# adapters' config checks, and test_engine_checks_run_first covers them.
+os.environ["QUENCH_PLAN_SKIP_ADAPTER_CHECK"] = "1"
 PAGE = 16384
 SIZES = {"BF16": 2, "F32": 4, "U32": 4, "U8": 1}
 
@@ -255,6 +258,16 @@ class Check(unittest.TestCase):
         # --mtp 0 turns drafting off; it is not a usage error.
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         self.check(str(self.root / "nem"), "--mtp", "0", "--memory-gib", "64", code=0)
+
+    def test_engine_checks_run_first(self):
+        # A Nemotron-H config the adapter refuses (no 4-bit weights) is not
+        # reported as runnable, however much memory there is.
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        r = subprocess.run([RUNNER, "check", str(self.root / "nem"), "--memory-gib", "512"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("would refuse", r.stderr)
 
     def test_gpu_family_gate(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)

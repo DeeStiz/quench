@@ -89,6 +89,9 @@ typedef struct {
   // per_position (fills those fields; largest_buffer may grow).
   int (*runtime)(const qd_plan_source *s, const qd_plan_settings *o,
                  qd_memory_plan *p, char *error, size_t size);
+  // The adapter's own CPU-only configuration check (optional): a checkpoint
+  // the engine would refuse is unsupported however much memory there is.
+  int (*validate)(const char *directory, char *error, size_t size);
 } qd_family_planner;
 
 extern const qd_family_planner qd_plan_qwen4, qd_plan_inkling2,

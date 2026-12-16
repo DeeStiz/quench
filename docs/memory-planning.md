@@ -150,6 +150,8 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 - **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured.
 - **Other Macs.** Only an M5 Max has been measured. The working-set, buffer and family figures for other Macs are assumptions.
 
+Before planning, `quench check` runs the adapter's own CPU-only configuration check (Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. Qwen4's open-time checks need Metal, so only its tensor layout is checked. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
+
 `make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
 
 ## Adding a family's planner

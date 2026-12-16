@@ -1,6 +1,7 @@
 // Qwen3.5 memory plan (src/qwen35.c): its own binder maps 8-byte aligned
 // tensors in spans of at most 1 GiB that need not be contiguous.
 #include "model_plan_internal.h"
+#include "qwen35.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -197,4 +198,25 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-const qd_family_planner qd_plan_qwen35 = {weights, runtime};
+// q35_open's checks before Metal: config, loop sidecar and tensor manifest.
+static int validate(const char *directory, char *error, size_t size) {
+  q35_config *c = calloc(1, sizeof *c);
+  q35_loop *l = calloc(1, sizeof *l);
+  q35_manifest *m = calloc(1, sizeof *m);
+  const char *env = getenv("QUENCH_LOOP_DEPTH");
+  uint32_t depth = env && *env ? (uint32_t)strtoul(env, NULL, 10) : 0;
+  int st = !c || !l || !m ? (snprintf(error, size, "out of memory"), -1)
+           : q35_config_load(directory, c, error, size) ||
+                   q35_loop_load(directory, depth, l, error, size) ||
+                   q35_manifest_check(directory, c, l, m, error, size)
+               ? -1
+               : 0;
+  if (m)
+    q35_manifest_free(m);
+  free(c);
+  free(l);
+  free(m);
+  return st;
+}
+
+const qd_family_planner qd_plan_qwen35 = {weights, runtime, validate};

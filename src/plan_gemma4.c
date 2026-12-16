@@ -1,6 +1,9 @@
 // Gemma 4 memory plan (src/gemma4.c state(), src/gemma4_moe.c): typed
 // binding copies every unaligned tensor; scratch has a closed form.
+#include "gemma4_config.h"
 #include "model_plan_internal.h"
+
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -88,4 +91,12 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-const qd_family_planner qd_plan_gemma4 = {weights, runtime};
+static int validate(const char *directory, char *error, size_t size) {
+  gemma4_config *c = calloc(1, sizeof *c);
+  int st = !c ? (snprintf(error, size, "out of memory"), -1)
+              : gemma4_parse_config(directory, c, error, size);
+  free(c);
+  return st;
+}
+
+const qd_family_planner qd_plan_gemma4 = {weights, runtime, validate};

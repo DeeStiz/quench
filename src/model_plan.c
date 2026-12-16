@@ -296,6 +296,18 @@ qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
     qd_plan_close(c);
     return NULL;
   }
+  // The adapter's own checks. Only the planner's synthetic tests, whose tiny
+  // checkpoints no engine would load, turn them off.
+  const char *skip = getenv("QUENCH_PLAN_SKIP_ADAPTER_CHECK");
+  char refused[768];
+  if (c->planner->validate && !(skip && !strcmp(skip, "1")) &&
+      c->planner->validate(directory, refused, sizeof refused)) {
+    const qd_model_family *f = qd_family(arch);
+    fail(error, size, "%s: the %s engine would refuse this checkpoint: %s", directory,
+         f ? f->display_name : "", refused);
+    qd_plan_close(c);
+    return NULL;
+  }
   return c;
 }
 

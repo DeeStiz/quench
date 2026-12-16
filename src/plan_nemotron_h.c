@@ -1,5 +1,8 @@
 // Nemotron-H memory plan (src/nemotron_h.c).
 #include "model_plan_internal.h"
+#include "nemotron_h.h"
+
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -101,4 +104,12 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-const qd_family_planner qd_plan_nemotron_h = {weights, runtime};
+static int validate(const char *directory, char *error, size_t size) {
+  nh_config *c = calloc(1, sizeof *c);
+  int st = !c ? (snprintf(error, size, "out of memory"), -1)
+              : nh_config_load(directory, c, error, size);
+  free(c);
+  return st;
+}
+
+const qd_family_planner qd_plan_nemotron_h = {weights, runtime, validate};

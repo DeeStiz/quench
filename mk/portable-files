@@ -20,5 +20,16 @@ src/plan_nemotron_h.c
 src/plan_qwen35.c
 src/plan_gemma4.c
 tests/model_plan_test.py
+# The adapters' CPU-only config checks the planner runs (and their headers).
+src/nemotron_h_config.c
+src/nemotron_h.h
+src/qwen35_config.c
+src/qwen35.h
+src/inkling2_config.c
+src/inkling2_config.h
+src/gemma4_config.c
+src/gemma4_config.h
+src/decode_graph.h
+src/qwen35_ops.h
 # Qwen3.5 chat shares the four-image limit with vision input.
 src/vision.h

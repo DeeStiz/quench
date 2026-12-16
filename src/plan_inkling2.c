@@ -1,5 +1,9 @@
 // Inkling-2 memory plan (src/inkling2.c, src/inkling2_config.c, src/dspark.c).
+#include "inkling2_config.h"
 #include "model_plan_internal.h"
+#include "provider_policy.h"
+
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -140,4 +144,13 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-const qd_family_planner qd_plan_inkling2 = {weights, runtime};
+static int validate(const char *directory, char *error, size_t size) {
+  ink_config *c = calloc(1, sizeof *c);
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(QD_ARCH_INKLING2);
+  int st = !c ? (snprintf(error, size, "out of memory"), -1)
+              : ink_config_load(c, directory, pol ? pol->default_chunk : 2048, error, size);
+  free(c);
+  return st;
+}
+
+const qd_family_planner qd_plan_inkling2 = {weights, runtime, validate};
