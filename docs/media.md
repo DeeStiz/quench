@@ -1,6 +1,6 @@
 # FLUX.3 Image Klein and LTX-2.5
 
-Use `build/quench-media` to make a PNG or a short MP4 with generated audio on Apple Silicon. This standalone CLI has no chat server route. For the four-step FLUX.2 model, see [quench-image](image.md).
+Use `build/quench-media` to make a PNG or a short MP4 with generated audio on Apple Silicon, or register LTX-2.5 on [`quench-server`](server.md) with `--video-model ltx-2.5="$HOME/models/LTX-2.5"` to serve `POST /v1/videos/generations` (including quality presets, `image_b64` I2V, and one-shot `init_image: "flux2-klein"` chaining). For the four-step FLUX.2 image model, see [quench-image](image.md).
 
 ## Install
 
@@ -103,6 +103,14 @@ All runs used a 48 GiB M5 Max (40-core GPU, 614 GB/s), fresh process per run, se
 **Breakdown and health.** On 4 s `512 × 512` `mlx-q4`, single-stage spent 29.01 s in DiT (`3.39–3.69 s/step`), 1.00 s in native MLX audio decode and 4.99 s in native MLX video decode (1 GiB VAE cache); `--two-stage` spent 10.56 s in Stage 1 (`1.32 s/step`), 0.37 s in the 2× upscaler, 15.34 s in Stage 2 (`5.04–5.12 s/step`) and 5.97 s in combined audio+video decode. The 1 s single-stage `mlx-q4` run included a 0.23 s fresh image encode. All 13 MP4s in the final series (including a `--sampler sd` smoke check at 26.42 s) passed `tests/media_verify.py` with full distinct frame counts and 48 kHz stereo audio. System swap declined from 5,578.69 to 5,490.69 MiB across the full benchmark series with no thermal or performance warnings.
 
 **Rejected `W4A8` Metal 4 NAX kernel and cache-cap tuning.** A Metal 4.0 MPP microbenchmark on the five dominant LTX video GEMM shapes (`[1024..3328] × [4096..16384]`) showed raw `int8 × int8 → int32` NAX reaches 90–107 TFLOPS (`1.74–1.90×` stock MLX `affine_q4` at `M=1024`), but stock MLX `affine_q4` already sustains 51–59 TFLOPS (matching raw FP16 NAX), while per-group-64 `W4A8` rescaling outside NAX drops throughput to 9–16 TFLOPS (`0.16–0.28×` MLX, cosine `0.99996`) due to register pressure and per-64 pipeline stalls. We kept MLX `affine_q4`/`q6`. Lowering the DiT cache cap from 6 to 2 GiB caused a 7–12.5 s regression from Metal allocator churn (`sys` time jumped from 7–15 s to 21–50 s); we kept 6 GiB with 1-block double-buffering.
+
+### Server integration (`POST /v1/videos/generations`)
+
+When started with `--video-model ltx-2.5="$HOME/models/LTX-2.5"`, [`quench-server`](server.md) validates the checkpoint at startup and runs `build/quench-media` as an isolated child process on `QL_LANE_VIDEO` (guaranteeing 100% GPU memory release on exit and prepending `/opt/homebrew/bin:/usr/local/bin` to `PATH` so `ffmpeg` muxing succeeds under macOS `launchd`).
+
+- **Defaults & quality presets:** Defaults to `768×512`, `seconds: 2`, and `quality: "balanced"` (`mlx-q6` when packed; full-res single-stage at `<= 512×512`, two-stage above `512`). Use `"quality": "fast"` (`mlx-q4` two-stage) or `"quality": "high"` (`mlx-q6` single-stage full-res), or override `"sampler"` and `"two_stage"` directly.
+- **Image-to-Video (`image_b64` & `init_image`):** `"image_b64"` accepts PNG/JPEG/HEIC (or `data:image/...;base64,...`) and normalizes EXIF orientation, aspect-ratio center-crop, and resize to exact `W×H` via CoreGraphics/ImageIO before invoking `--image`. `"init_image": "flux2-klein"` (or `true`, with optional `"image_prompt"`, `"image_seed"`, `"return_first_frame": true`) renders frame 0 on `QL_LANE_IMAGE` and animates it on `QL_LANE_VIDEO` in a single request.
+- **Verified on December 16, 2026 (`tests/video_i2v_test.py`, 48 GiB M5 Max):** One-shot `init_image: "flux2-klein"` → `ltx-2.5` (`768×512`, `2 s`, `quality: "high"`, `mlx-q6` single-stage) took `5.77 s` first frame + `41.03 s` video (`47.49 s` wall, verified `768×512` PNG + H.264 24 fps / 48 kHz stereo AAC MP4); explicit `512×512` data-URI `image_b64` → `768×512` crop (`balanced` preset, raw MP4) completed in `40.21 s`.
 
 ## Initial images and audio
 
