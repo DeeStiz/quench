@@ -1,4 +1,5 @@
-// Decode a single same-size, upright reference and write an opaque sRGB PNG.
+// Decode references (a same-size upright file, or any encoded image in memory
+// with its EXIF orientation applied) and write an opaque sRGB PNG.
 #include "image_io.h"
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -105,7 +106,38 @@ int image_decode_memory(const uint8_t *data, size_t len, int *w_io, int *h_io,
     return -1;
   }
   int rc = -1;
-  CGImageRef image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+  // Upright pixels: ImageIO applies the EXIF orientation (phone photos are
+  // often stored sideways) at full size.
+  int width = 0, height = 0;
+  CFDictionaryRef info = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+  if (info) {
+    CFNumberRef x = CFDictionaryGetValue(info, kCGImagePropertyPixelWidth);
+    CFNumberRef y = CFDictionaryGetValue(info, kCGImagePropertyPixelHeight);
+    if (x)
+      CFNumberGetValue(x, kCFNumberIntType, &width);
+    if (y)
+      CFNumberGetValue(y, kCFNumberIntType, &height);
+    CFRelease(info);
+  }
+  int longest = width > height ? width : height;
+  CGImageRef image = NULL;
+  if (longest > 0) {
+    CFNumberRef size = CFNumberCreate(NULL, kCFNumberIntType, &longest);
+    const void *keys[] = {kCGImageSourceCreateThumbnailFromImageAlways,
+                          kCGImageSourceCreateThumbnailWithTransform,
+                          kCGImageSourceThumbnailMaxPixelSize};
+    const void *values[] = {kCFBooleanTrue, kCFBooleanTrue, size};
+    CFDictionaryRef options =
+        size ? CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks)
+             : NULL;
+    if (options)
+      image = CGImageSourceCreateThumbnailAtIndex(src, 0, options);
+    if (options)
+      CFRelease(options);
+    if (size)
+      CFRelease(size);
+  }
   CGColorSpaceRef color = NULL;
   CGContextRef ctx = NULL;
   unsigned char *bytes = NULL;
