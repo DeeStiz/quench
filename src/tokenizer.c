@@ -132,6 +132,10 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       snprintf(config_path, sizeof config_path, "%s/config.json", directory);
       json_t *cfg = json_load_file(config_path, 0, NULL);
       set_format(t, qd_chat_family_of_config(cfg));
+      // Decision uses the same BPE rules as Lightning, but has no chat protocol.
+      const char *arch = json_string_value(json_array_get(json_object_get(cfg, "architectures"), 0));
+      if (arch && !strcmp(arch, "NemotronForDecision") && t->format == QT_FORMAT_PLAIN)
+        t->quirks = QD_TOK_NEMOTRON_H;
       json_decref(cfg);
       return qt_load_hf_bpe(t, path, error, size);
     }
@@ -607,6 +611,10 @@ static int32_t special_at(const qt_tokenizer *t, const uint8_t *s, size_t len,
     }
   }
   return found;
+}
+
+int qt_starts_special(const qt_tokenizer *t, const char *text, size_t len) {
+  return len && special_at(t, (const uint8_t *)text, len, 0) >= 0;
 }
 
 int qt_encode(const qt_tokenizer *t, const char *data, size_t len,

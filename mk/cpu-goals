@@ -6,6 +6,8 @@
 # A request is CPU-only only if every goal in it is listed here. Goals that
 # open the stage device (qwen35-ops/parity/session-test, *-gpu-test) must not
 # be listed.
+decision-test
+decision-read-test
 qwen35-signature-test
 ace-head-test
 ace-flow-test

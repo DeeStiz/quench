@@ -1,0 +1,82 @@
+# Nemotron 3.5 Decision 8B NVFP4
+
+Use [NVIDIA's Decision checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4/tree/ef1a265d1bb1cf78685ef48cf249a9e3e0b28535)
+to classify supplied evidence against named options. Each question gets a
+bidirectional Ministral 3 read with a single masked position. Only the
+candidate codes are scored. There is no generated text, streaming or KV cache.
+
+## Run
+
+Keep `config.json`, `decision.json`, `tokenizer.json`, `decision_template.jinja`
+and `model.safetensors` together in the checkpoint folder. No conversion is needed.
+The CLI reads one System One request from stdin. Its positional directory
+selects the weights and the request's model field names the result.
+
+```sh
+make build/quench-decision build/quench-server
+MODEL="$HOME/models/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
+cat > build/ticket.json <<'JSON'
+{
+  "model": "decision",
+  "state": "The service is down and all users are affected.",
+  "questions": {
+    "urgent": {"type": "noul", "instructions": "Does the ticket need urgent attention?"},
+    "team": {"type": "choice", "instructions": "Who should respond?",
+             "criteria": {"billing": "Invoice questions", "ops": "Service outages"}},
+    "impact": {"type": "score", "instructions": "Rate user impact.",
+               "criteria": ["None", "Partial outage", "Full outage"]}
+  }
+}
+JSON
+build/quench-decision "$MODEL" < build/ticket.json
+```
+
+Serve Decision alone on a separate CPU port with
+`build/quench-server "$MODEL" --model-name decision --port 8091`.
+For a server with a chat primary, append `--decision-model "decision=$MODEL"`
+to its startup command instead. The registered name appears in `GET /v1/models`.
+Use that exact name in requests to the server.
+
+```sh
+curl -fsS http://127.0.0.1:8091/v1/systemone \
+  -H 'Content-Type: application/json' --data-binary @build/ticket.json
+```
+
+Read `answers.urgent.noul` for the probability of true, `answers.team.choice`
+for the winning key and `answers.impact.score` for the expected zero-based
+level. Choice and score include probabilities and confidence. Confidence
+measures how concentrated the scores are. It is not calibrated accuracy.
+For custom Boolean descriptions, supply `criteria` keyed by `false` and `true`.
+
+## Limits and implementation
+
+- Quench accepts text or JSON state and 1–512 named questions. Every question
+  needs `instructions`. Choice and score need 2–256 candidates. Choice follows
+  object insertion order. Score follows array order.
+- The CPU limit is 4,096 tokens per rendered question (also at most 1 MiB
+  rendered and 1 MiB per HTTP request), including the full state, options and template. Overlong inputs
+  fail before inference. NVIDIA specifies up to 131,072 tokens for this model.
+- The default layout is `state_sees_own_question`. To restrict state rows to
+  state keys, pass `"read_kwargs":{"decision_attention_layout":"state_sees_no_questions"}`.
+  Quench runs separate reads in both cases, without packing or reusing state.
+  `usage.input_tokens` includes each read. The server serializes Decision
+  requests independently of chat. Only the System One schema is implemented.
+- [The loader](../src/decision_config.c) validates 34 layers and the ModelOpt
+  projection mix. [The CPU engine](../src/decision.c) expands E2M1 pairs with
+  per-16 E4M3 scales and a tensor scale for 139 projections, and E4M3 with a
+  tensor scale for 99. It rounds inputs to the corresponding activation
+  formats and uses Apple Accelerate with float32 accumulation and residuals.
+  This is a CPU implementation, without Blackwell kernel or logit parity claims.
+- [Prompt construction and scoring](../src/decision_prompt.c) follow
+  [SGLang's Decision encoder](https://github.com/sgl-project/sglang/blob/2e64d25d/python/sglang/srt/entrypoints/systemone/nemotron_decision.py)
+  and the checkpoint's decision template. The native renderer escapes literal
+  control tokens in user data. It does not execute arbitrary Jinja.
+
+## Checks
+
+`make decision-test` compares native prompt IDs with the checkpoint template
+and Hugging Face tokenizer and checks label scoring. It needs Jinja2 and
+tokenizers in `DECISION_PYTHON`. `make decision-read-test` exercises HTTP routing,
+input rejection, both attention layouts and all three answer types using real
+weights. Both use the CPU and default to the model folder above. Set
+`DECISION_MODEL` in the environment to override the directory.
