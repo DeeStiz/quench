@@ -92,8 +92,8 @@ A residual of 1–4 MiB per family covers constant slabs and small buffers.
 | Family | Scratch model (chunk K rows) |
 | --- | --- |
 | Qwen4 | Piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by K/2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. |
-| Inkling-2 | 12,243,584 + 282,688·K |
-| Nemotron-H | 72,725,116 + 206,511.8·K, plus 2.5 MiB with BF16 KV |
+| Inkling-2 | 12,243,584 + 282,688·K on Mini. The loader pins the hidden, head and expert counts; a wider expert MLP or loop gate adds its per-row buffers |
+| Nemotron-H | 72,725,116 + 206,511.8·K on Lightning 30B, plus 2.5 MiB with BF16 KV, scaled by the forward pass's pooled buffers. That pool count gives 177.9 and 495.1 MB at 512 and 2,048 rows against the fitted 178.5 and 495.7 MB; most of the constant is the expert tiles' padding |
 | Qwen3.5 | 636,203 + 149,674.7·K on 4B; the per-row term scales with the scratch pool's widths (hidden, MLP, linear and attention) |
 
 Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
@@ -150,7 +150,7 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 - **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured.
 - **Other Macs.** Only an M5 Max has been measured. The working-set, buffer and family figures for other Macs are assumptions.
 
-Before planning, `quench check` runs the adapter's own CPU-only configuration check (Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. Qwen4's open-time checks need Metal, so only its tensor layout is checked. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
+Before planning, `quench check` runs the adapter's own CPU-only configuration check (Qwen4's `src/qwen4_config.c`, Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. Drafts go through their loaders' checks too (`src/dflash_check.c`, `src/dspark_check.c`: config, tensor ranges and shapes, DFlash2's codebook sizes), and a draft the loader would refuse exits 2. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
 
 `make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
 

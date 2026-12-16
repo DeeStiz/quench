@@ -39,7 +39,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
-  src/dflash_check.c
+  src/dflash_check.c src/qwen4_config.c src/dspark_check.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o

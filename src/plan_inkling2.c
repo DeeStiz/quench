@@ -1,4 +1,5 @@
 // Inkling-2 memory plan (src/inkling2.c, src/inkling2_config.c, src/dspark.c).
+#include "dspark.h"
 #include "inkling2_config.h"
 #include "model_plan_internal.h"
 #include "provider_policy.h"
@@ -51,6 +52,20 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              s->directory);
     return -1;
   }
+  // The loader's own checks first (src/dspark_check.c): an unusable sidecar
+  // stops the engine from opening, so it is an error rather than a plan.
+  ink_config *cfg = calloc(1, sizeof *cfg);
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(QD_ARCH_INKLING2);
+  if (!cfg || ink_config_load(cfg, s->directory, pol ? pol->default_chunk : 2048, error, size)) {
+    if (!cfg)
+      snprintf(error, size, "out of memory");
+    free(cfg);
+    return -1;
+  }
+  qd_dspark_lm lm = {.k = cfg->hidden, .vocab = cfg->unpadded_vocab, .last_tap = cfg->num_visits};
+  free(cfg);
+  if (qd_dspark_check(s->directory, &lm, error, size) < 0)
+    return -1;
   qd_plan_tensor *t;
   uint32_t n, kept = 0;
   if (qd_plan_read_safetensors(path, &t, &n, error, size))
@@ -95,7 +110,9 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
            vocab = qd_plan_uint(t, "unpadded_vocab_size", qd_plan_uint(t, "vocab_size", 0)),
            start = qd_plan_uint(loop, "core_start", 0),
            end = qd_plan_uint(loop, "core_end", 0),
-           passes = qd_plan_uint(loop, "num_passes", 1);
+           passes = qd_plan_uint(loop, "num_passes", 1),
+           inter = qd_plan_uint(t, "intermediate_size", 0),
+           gate_rank = qd_plan_uint(loop, "gate_rank", 64);
   if (!layers || !hidden || !nkv || !hd || !vocab || end < start || end > layers) {
     snprintf(error, size, "%s: incomplete Inkling-2 text_config", s->directory);
     return -1;
@@ -139,8 +156,16 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              qd_pg(block * m_heads * 64 * 130 * 4) + qd_pg(vocab * 2);
   }
   p->state = state + (1u << 20); // small buffers (measured residual)
-  // Graph scratch fitted at chunks 1,024 and 2,048 (docs/memory-planning.md).
-  p->scratch = (uint64_t)(12243584.0 + 282688.0 * (double)o->chunk);
+  // Graph scratch fitted at chunks 1,024 and 2,048 on Inkling-2-Mini
+  // (docs/memory-planning.md). ink_config_load pins the hidden, head and
+  // expert counts; per row, wider experts add one top-8 MLP buffer and a
+  // wider loop gate three message buffers (src/inkling2.c).
+  double scratch = 12243584.0 + 282688.0 * (double)o->chunk;
+  if (inter > 1152)
+    scratch += (double)o->chunk * 8 * 2 * (double)(inter - 1152);
+  if (gate_rank > 64)
+    scratch += (double)o->chunk * 3 * 4 * (double)(gate_rank - 64);
+  p->scratch = (uint64_t)scratch;
   return 0;
 }
 

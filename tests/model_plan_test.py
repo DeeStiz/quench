@@ -271,6 +271,58 @@ class Check(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("would refuse", r.stderr)
 
+    def test_scratch_follows_the_widths(self):
+        # Nemotron-H expert buffers grow with moe_intermediate_size (src/nemotron_h.c).
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        write_model(self.root / "wide", dict(NEMOTRON, moe_intermediate_size=8192), TENSORS)
+        args = ("--memory-gib", "512", "--chunk", "2048")
+        base, _ = self.check(str(self.root / "nem"), *args, code=0)
+        wide, _ = self.check(str(self.root / "wide"), *args, code=0)
+        self.assertGreater(wide["scratch"], base["scratch"] + 2 * 2048 * 6 * (8192 - 1856) * 2)
+
+    def linked_copy(self, model, name, change):
+        # The checkpoint's files linked into a new folder with config.json edited.
+        out = self.root / name
+        out.mkdir()
+        for f in Path(model).iterdir():
+            if f.name != "config.json":
+                (out / f.name).symlink_to(f.resolve())
+        config = json.loads(Path(model, "config.json").read_text())
+        change(config)
+        (out / "config.json").write_text(json.dumps(config))
+        return out
+
+    def test_sidecar_and_config_checks_match_the_loaders(self):
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        def run(model, *args):
+            return subprocess.run([RUNNER, "check", str(model), *args], capture_output=True,
+                                  text=True, env=env)
+        inkling = os.environ.get("QUENCH_TEST_INKLING2", str(
+            Path.home() / "models/lmstudio-community/Inkling-2-Mini-MLX-4bit"))
+        qwen4 = os.environ.get("QUENCH_TEST_QWEN4", str(
+            Path.home() / ".quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"))
+        ran = False
+        if Path(inkling, "mtp.safetensors").exists():
+            ran = True
+            def markov(config):
+                text = config.get("text_config", config)
+                mtp = text.get("mtp_config") or config["mtp_config"]
+                mtp["markov_head_type"] = "lstm"
+            bad = self.linked_copy(inkling, "inkling", markov)
+            r = run(bad)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("unsupported DSpark mtp_config", r.stderr)
+            self.assertEqual(run(bad, "--no-dspark").returncode, 0)
+        if Path(qwen4, "config.json").exists():
+            ran = True
+            def wider(config):
+                config.get("text_config", config)["hidden_size"] = 4096
+            r = run(self.linked_copy(qwen4, "qwen4", wider))
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("unsupported Qwen4 configuration: hidden_size", r.stderr)
+        if not ran:
+            self.skipTest("no Inkling-2 or Qwen4 checkpoint")
+
     def test_gpu_family_gate(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")

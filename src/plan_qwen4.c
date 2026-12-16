@@ -2,6 +2,8 @@
 // Shapes the engine compiles in: hidden 2048, vocabulary 248,320, DeltaNet
 // conv 3x8192 BF16 and recurrent 32x128x128 FP32 state per linear layer.
 #include "dflash.h"
+#include "qwen4_config.h"
+#include "qwen4_park.h"
 #include "model_plan_internal.h"
 
 #include <stdio.h>
@@ -206,5 +208,12 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-// Qwen4's open-time checks run on Metal (engine.c setup); none are CPU-only.
-const qd_family_planner qd_plan_qwen4 = {weights, runtime, NULL};
+// The engine's config.json checks (src/qwen4_config.c); the scratch fit above
+// holds because they pin every dimension it depends on.
+static int validate(const char *directory, char *error, size_t size) {
+  uint8_t kinds[Q4_LAYERS];
+  uint32_t ple;
+  return qwen4_layer_kinds(directory, kinds, &ple, error, size);
+}
+
+const qd_family_planner qd_plan_qwen4 = {weights, runtime, validate};
