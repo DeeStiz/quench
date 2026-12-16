@@ -35,8 +35,9 @@ typedef struct {
 } qd_plan_settings;
 
 // Weights as one binder maps and copies them.
+// Copies inside a mapped span are duplicates: Metal counts them twice.
 typedef struct {
-  uint64_t total, copies, largest;
+  uint64_t total, copies, duplicates, largest;
 } qd_bind_bytes;
 
 // One tensor of a safetensors file, for binders that read files the
@@ -54,8 +55,8 @@ typedef int (*qd_map_rule)(const char *name, uint64_t offset, int quantized,
 // of at most 1 GiB, mapped when any tensor in them maps; a tensor maps when
 // its offset is 16-byte aligned or, untyped, when it is part of a quantized
 // group. Copies count in addition to the span that covers them.
-void qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component,
-                             int typed, qd_bind_bytes *out);
+int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component,
+                            int typed, qd_bind_bytes *out);
 
 // The same span rule over one safetensors file's tensors (sorted by offset
 // here), with rule deciding which tensors map.

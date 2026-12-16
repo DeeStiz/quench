@@ -5,11 +5,15 @@
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
-  (void)o, (void)error, (void)size;
+  (void)o;
   qd_bind_bytes b;
-  qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b);
+  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
   p->weights = b.total;
   p->weight_copies = b.copies;
+  p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   return 0;
 }

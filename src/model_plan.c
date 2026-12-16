@@ -4,6 +4,7 @@
 
 #include "engine.h"
 #include "provider_policy.h"
+#include "tuning.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -71,10 +72,10 @@ static int ends_with(const char *s, const char *suffix) {
 
 // checkpoint_bind.c mark_quantized: trellis words, and the weight, scales
 // and biases of every X.weight that has X.scales.
-static void mark_quantized(bind_item *t, uint32_t n) {
+static int mark_quantized(bind_item *t, uint32_t n) {
   const char **names = malloc((n ? n : 1) * sizeof *names);
   if (!names)
-    return;
+    return -1;
   for (uint32_t i = 0; i < n; ++i)
     names[i] = t[i].name;
   qsort(names, n, sizeof *names, by_name);
@@ -101,6 +102,7 @@ static void mark_quantized(bind_item *t, uint32_t n) {
         t[j].quantized = 1;
   }
   free(names);
+  return 0;
 }
 
 // Spans of contiguous tensors within one file, at most 1 GiB from the page
@@ -117,19 +119,22 @@ static void bind_spans(const bind_item *t, uint32_t n, qd_map_rule rule,
       end = t[i].offset + t[i].bytes;
     }
     int mapped = 0;
+    uint64_t copied = 0;
     for (uint32_t j = first; j < i; ++j) {
       if (rule(t[j].name, t[j].offset, t[j].quantized, context)) {
         mapped = 1;
       } else {
         uint64_t copy = qd_pg(t[j].bytes);
-        out->copies += copy;
-        out->total += copy;
+        copied += copy;
         out->largest = qd_max64(out->largest, copy);
       }
     }
+    out->copies += copied;
+    out->total += copied;
     if (mapped) {
       uint64_t span = qd_pg(start % QD_PLAN_PAGE + end - start);
       out->total += span;
+      out->duplicates += copied;
       out->largest = qd_max64(out->largest, span);
     }
   }
@@ -141,22 +146,24 @@ static int generic_rule(const char *name, uint64_t offset, int quantized, void *
   return offset % 16 == 0 || (!typed && quantized);
 }
 
-void qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
-                             qd_bind_bytes *out) {
+int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
+                            qd_bind_bytes *out) {
   *out = (qd_bind_bytes){0};
   uint32_t total = qd_checkpoint_count(c), n = 0;
   bind_item *t = malloc((total ? total : 1) * sizeof *t);
   if (!t)
-    return;
+    return -1;
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *x = qd_checkpoint_tensor(c, i);
     if (x->component == component && x->bytes)
       t[n++] = (bind_item){x->name, qd_checkpoint_shard(c, x->shard), x->offset, x->bytes, 0};
   }
   qsort(t, n, sizeof *t, by_file);
-  mark_quantized(t, n);
-  bind_spans(t, n, generic_rule, &typed, out);
+  int status = mark_quantized(t, n);
+  if (!status)
+    bind_spans(t, n, generic_rule, &typed, out);
   free(t);
+  return status;
 }
 
 int qd_plan_bind_file(qd_plan_tensor *tensors, uint32_t count, qd_map_rule rule,
@@ -199,23 +206,36 @@ int qd_plan_read_safetensors(const char *path, qd_plan_tensor **tensors,
     json_decref(root);
     return fail(error, size, "%s: unreadable safetensors header", path);
   }
+  uint64_t payload = (uint64_t)st.st_size - 8 - header;
   qd_plan_tensor *t = calloc(json_object_size(root) + 1, sizeof *t);
   const char *key;
   json_t *value;
   uint32_t n = 0;
+  status = t ? 0 : fail(error, size, "out of memory");
   json_object_foreach(root, key, value) {
+    if (status || !strcmp(key, "__metadata__"))
+      continue;
     json_t *range = json_object_get(value, "data_offsets");
-    if (!t || !strcmp(key, "__metadata__") || json_array_size(range) != 2)
+    json_t *b = json_array_get(range, 0), *e = json_array_get(range, 1);
+    if (json_array_size(range) != 2 || !json_is_integer(b) || !json_is_integer(e) ||
+        json_integer_value(b) < 0 || json_integer_value(e) < json_integer_value(b) ||
+        (uint64_t)json_integer_value(e) > payload) {
+      status = fail(error, size, "%s: %s: invalid data_offsets", path, key);
       continue;
-    uint64_t begin = (uint64_t)json_integer_value(json_array_get(range, 0));
-    uint64_t end = (uint64_t)json_integer_value(json_array_get(range, 1));
-    if (end < begin)
+    }
+    uint64_t begin = (uint64_t)json_integer_value(b);
+    char *name = strdup(key);
+    if (!name) {
+      status = fail(error, size, "out of memory");
       continue;
-    t[n++] = (qd_plan_tensor){strdup(key), 8 + header + begin, end - begin};
+    }
+    t[n++] = (qd_plan_tensor){name, 8 + header + begin, (uint64_t)json_integer_value(e) - begin};
   }
   json_decref(root);
-  if (!t)
-    return fail(error, size, "out of memory");
+  if (status) {
+    qd_plan_free_tensors(t, n);
+    return -1;
+  }
   *tensors = t;
   *count = n;
   return 0;
@@ -264,7 +284,14 @@ qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
     qd_plan_close(c);
     return NULL;
   }
-  if (!(c->checkpoint = qd_checkpoint_open(directory, error, size))) {
+  // Qwen3.5 also reads a lone model.safetensors without an index.
+  char first[512];
+  if (!(c->checkpoint = qd_checkpoint_open(directory, first, sizeof first)) &&
+      !(arch == QD_ARCH_QWEN35 &&
+        (c->checkpoint = qd_checkpoint_open_single(directory, error, size)))) {
+    const qd_model_family *f = qd_family(arch);
+    fail(error, size, "%s: the %s engine cannot read this checkpoint: %s", directory,
+         f ? f->display_name : "", first);
     qd_plan_close(c);
     return NULL;
   }
@@ -295,20 +322,36 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "%s has no DFlash2 drafts", name);
   int dflash = o->dflash_dir && *o->dflash_dir;
   int depth = dflash ? 0 : o->mtp_depth >= 0 ? o->mtp_depth : (int)pol->default_mtp_depth;
-  if (depth && !(caps & QD_CAP_MTP))
+  // Inkling's --mtp N drafts with its DSpark sidecar.
+  if (depth && !(caps & (QD_CAP_MTP | QD_CAP_DSPARK)))
     return fail(error, size, "%s has no MTP head", name);
   if (o->mtp_depth > 0 && dflash)
     return fail(error, size, "MTP and DFlash2 are exclusive");
+  if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
+    return fail(error, size, "%s requires --kv-cache bf16", name);
   *s = (qd_plan_settings){
       .capacity = o->capacity ? o->capacity : pol->default_capacity,
       .chunk = o->chunk ? o->chunk : pol->default_chunk,
       .depth = (uint32_t)depth,
-      .vocab_limit = depth ? pol->default_mtp_vocab_limit : 0,
+      .vocab_limit = depth && (caps & QD_CAP_MTP) ? pol->default_mtp_vocab_limit : 0,
       .copy_gram = pol->default_copy_gram,
-      .nvfp4 = o->kv_nvfp4 == 1 && (caps & QD_CAP_NVFP4),
+      .nvfp4 = o->kv_nvfp4 == 1,
       .batch_verify = pol->batch_verify,
-      .dspark = (caps & QD_CAP_DSPARK) && !o->no_dspark,
+      .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL};
+  // quench-server's default for tuned families with NVFP4 KV (tune_context).
+  const qd_hardware *hw = o->hardware;
+  if (!o->capacity && pol->supports_tuning && s->nvfp4 && hw && hw->unified &&
+      qd_hardware_runs_engine(hw) == 1) {
+    uint64_t weights = qd_checkpoint_disk_bytes(c->checkpoint);
+    if (dflash) {
+      char path[4096];
+      struct stat st;
+      snprintf(path, sizeof path, "%s/model.safetensors", o->dflash_dir);
+      weights += stat(path, &st) ? 0 : (uint64_t)st.st_size;
+    }
+    s->capacity = tune_context(hw->memory, hw->working_set, weights, (tune_options){0});
+  }
   if (!s->capacity || s->capacity > QD_ENGINE_MAX_CAPACITY)
     return fail(error, size, "capacity must be 1 to %u", QD_ENGINE_MAX_CAPACITY);
   if (!s->chunk || s->chunk > 2048)
@@ -346,7 +389,11 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
   p->mtp_depth = s.depth;
   p->kv_nvfp4 = (uint8_t)s.nvfp4;
   snprintf(p->drafts, sizeof p->drafts, "%s",
-           s.dflash_dir ? "dflash2" : s.depth ? "mtp" : s.copy_gram ? "copy" : "none");
+           s.dflash_dir                    ? "dflash2"
+           : s.dspark && p->draft_weights  ? (s.copy_gram ? "dspark+copy" : "dspark")
+           : s.depth                       ? "mtp"
+           : s.copy_gram                   ? "copy"
+                                           : "none");
   qd_memory_plan base = *p;
   if (c->planner->runtime(&src, &s, p, error, size))
     return -1;
@@ -365,12 +412,10 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
 }
 
 qd_fit qd_plan_fit(const qd_memory_plan *p, const qd_hardware *hw) {
-  if (p->total > qd_hardware_gpu_limit(hw) ||
-      (hw->max_buffer && p->largest_buffer > hw->max_buffer))
+  uint64_t limit = qd_hardware_gpu_limit(hw);
+  if (p->total > limit || (hw->max_buffer && p->largest_buffer > hw->max_buffer))
     return QD_FIT_NO;
-  if (hw->memory && p->total + QD_PLAN_SPARE > hw->memory)
-    return QD_FIT_TIGHT;
-  return QD_FIT_YES;
+  return p->total > limit - limit / 8 ? QD_FIT_TIGHT : QD_FIT_YES;
 }
 
 const char *qd_fit_name(qd_fit fit) {

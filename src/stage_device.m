@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "hardware.h"
 #include <errno.h>
 #include <libproc.h>
 #include <stdint.h>
@@ -130,7 +131,7 @@ int stage_open(const char *path) {
   @autoreleasepool {
     NSError *error = nil;
     gpu = MTLCreateSystemDefaultDevice();
-    if (![gpu supportsFamily:MTLGPUFamilyApple10])
+    if (![gpu supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + QD_MIN_APPLE_FAMILY - 1)])
       return -1;
     library = [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(path)]
                                error:&error];

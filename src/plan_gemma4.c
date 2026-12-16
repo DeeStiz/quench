@@ -9,11 +9,15 @@ enum { PARTS = 256, GLOBAL_RECORD = 512 + 2, ARGMAX_SPAN = 4096, COPY_LIMIT = 7 
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
-  (void)o, (void)error, (void)size;
+  (void)o;
   qd_bind_bytes b;
-  qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 1, &b);
+  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 1, &b)) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
   p->weights = b.total;
   p->weight_copies = b.copies;
+  p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   return 0;
 }
@@ -46,7 +50,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   if (positions && positions < p->max_capacity)
     p->max_capacity = (uint32_t)positions;
-  uint64_t c = o->capacity, k = o->chunk;
+  uint64_t c = o->capacity, k = qd_min64(o->chunk, o->capacity); // gemma4.c clamps
   uint64_t ring = window + k - 1, sliding_slots = qd_min64(c, ring);
   uint64_t full_kv = qd_pg(c * ghd * gkvh * 2), sliding_kv = qd_pg(sliding_slots * hd * kvh * 2);
   p->kv = 2 * full * full_kv;

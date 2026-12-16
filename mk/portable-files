@@ -3,6 +3,7 @@
 src/adapter.h
 src/engine.h
 src/stage_session.h
+src/tuning.h
 src/provider_policy.c
 src/provider_policy.h
 src/check.c

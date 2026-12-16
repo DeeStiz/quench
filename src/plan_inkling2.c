@@ -12,20 +12,30 @@ static int dspark_rule(const char *name, uint64_t offset, int quantized, void *c
   return offset % (ctx ? 16 : 8) == 0;
 }
 
+// dspark.c decode_config: text_config.mtp_config, else the root's.
+static const json_t *mtp_config(const qd_plan_source *s) {
+  const json_t *m = json_object_get(s->text, "mtp_config");
+  return json_is_object(m) ? m : json_object_get(s->config, "mtp_config");
+}
+
 static int has_dspark(const qd_plan_source *s, char *path, size_t size) {
   snprintf(path, size, "%s/mtp.safetensors", s->directory);
   FILE *f = fopen(path, "rb");
   if (f)
     fclose(f);
-  return f != NULL && json_is_object(json_object_get(s->config, "mtp_config"));
+  return f != NULL && json_is_object(mtp_config(s));
 }
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_bind_bytes b;
-  qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b);
+  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
   p->weights = b.total;
   p->weight_copies = b.copies;
+  p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   char path[4096];
   if (!o->dspark || !has_dspark(s, path, sizeof path))
@@ -34,20 +44,28 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   uint32_t n, kept = 0;
   if (qd_plan_read_safetensors(path, &t, &n, error, size))
     return -1;
+  int status;
   for (uint32_t i = 0; i < n; ++i) // fuse_weight is read on the CPU
     if (strcmp(t[i].name, "fuse_weight")) {
       qd_plan_tensor keep = t[kept];
       t[kept++] = t[i];
       t[i] = keep;
     }
-  qd_plan_bind_file(t, kept, dspark_rule, NULL, &b);
+  status = qd_plan_bind_file(t, kept, dspark_rule, NULL, &b);
   qd_plan_free_tensors(t, n);
+  if (status) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
   p->draft_weights = b.total;
   p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
   return 0;
 }
 
+// inkling2_config.c: local_layer_ids, else every layer but each sixth slides.
 static int is_local(const json_t *ids, uint64_t layer) {
+  if (!json_is_array(ids))
+    return (layer + 1) % 6 != 0;
   size_t i;
   const json_t *v;
   json_array_foreach(ids, i, v) if (json_is_integer(v) && (uint64_t)json_integer_value(v) == layer) return 1;
@@ -62,8 +80,6 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
            hidden = qd_plan_uint(t, "hidden_size", 0),
            nkv = qd_plan_uint(t, "num_key_value_heads", 0),
            hd = qd_plan_uint(t, "head_dim", 0),
-           swa_kv = qd_plan_uint(t, "swa_num_key_value_heads", nkv),
-           swa_hd = qd_plan_uint(t, "swa_head_dim", hd),
            window = qd_plan_uint(t, "sliding_window_size", 0),
            vocab = qd_plan_uint(t, "unpadded_vocab_size", qd_plan_uint(t, "vocab_size", 0)),
            start = qd_plan_uint(loop, "core_start", 0),
@@ -81,19 +97,19 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   uint64_t c = o->capacity, rows = qd_max64(o->chunk, 8);
   uint64_t row = o->nvfp4 ? hd / 2 + hd / 8 : 2 * hd;
-  uint64_t swa_row = o->nvfp4 ? swa_hd / 2 + swa_hd / 8 : 2 * swa_hd;
   uint64_t layer_kv = qd_pg(nkv * c * row);
   p->kv = 2 * global * layer_kv;
   p->per_position = 2 * global * nkv * row;
   p->largest_buffer = qd_max64(p->largest_buffer, layer_kv);
-  uint64_t state = 2 * sliding * qd_pg(swa_kv * (window + rows) * swa_row);
+  // Sliding rings use the same heads and row as global layers (kv_row_bytes).
+  uint64_t state = 2 * sliding * qd_pg(nkv * (window + rows) * row);
   state += 2 * visits * (qd_pg(12 * nkv * hd) + qd_pg(12 * hidden)); // short convs
   if (o->batch_verify)
     state += 2 * visits * (qd_pg(8 * 12 * nkv * hd) + qd_pg(8 * 12 * hidden));
   state += qd_pg(4 * rows) + qd_pg(8 * vocab * 2);
   char path[4096];
   if (o->dspark && has_dspark(s, path, sizeof path)) {
-    const json_t *m = json_object_get(s->config, "mtp_config");
+    const json_t *m = mtp_config(s);
     const json_t *m_local = json_object_get(m, "local_layer_ids");
     uint64_t m_layers = qd_plan_uint(m, "num_hidden_layers", 0),
              m_kv = qd_plan_uint(m, "num_key_value_heads", 0),

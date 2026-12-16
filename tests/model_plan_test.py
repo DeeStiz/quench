@@ -21,7 +21,7 @@ def pg(n):
     return (n + PAGE - 1) // PAGE * PAGE
 
 
-def write_model(root, config, tensors, start_mod=0):
+def write_model(root, config, tensors, start_mod=0, index=True):
     """tensors: [(name, dtype, shape)] laid out back to back; the payload
     starts at a file offset congruent to start_mod modulo 16."""
     root.mkdir(parents=True, exist_ok=True)
@@ -38,8 +38,9 @@ def write_model(root, config, tensors, start_mod=0):
     with open(root / "model.safetensors", "wb") as f:
         f.write(struct.pack("<Q", len(raw)) + raw)
         f.truncate(8 + len(raw) + offset)
-    (root / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {name: "model.safetensors" for name, _, _ in tensors}}))
+    if index:
+        (root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {name: "model.safetensors" for name, _, _ in tensors}}))
     return 8 + len(raw)
 
 
@@ -89,6 +90,7 @@ class Check(unittest.TestCase):
         plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "64", code=0)
         payload = 128 + 6 + 128 + 16 + 8 + 8 + 4
         self.assertEqual(plan["weight_copies"], 2 * PAGE)
+        self.assertEqual(plan["weight_duplicates"], 2 * PAGE)  # inside the mapped span
         self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 2 * PAGE)
         # Typed (Gemma) copies unaligned quantized tensors too.
         start = write_model(self.root / "gem", GEMMA, TENSORS, start_mod=0)
@@ -121,37 +123,92 @@ class Check(unittest.TestCase):
         self.assertEqual(last, 131072)
         plan, _ = self.check(model, "--memory-gib", "4", code=1)
         self.assertEqual(plan["fit"], "does not fit")
-        self.assertEqual(plan["max_capacity_fits"], 0)  # never leaves 8 GiB spare
+        # "fits" keeps an eighth of the 2.67 GiB working set free; "tight" uses it.
+        self.assertGreater(plan["max_capacity_fits"], 0)
+        self.assertLess(plan["max_capacity_fits"], plan["max_capacity_tight"])
+        ws = plan["hardware"]["working_set"]
+        at, _ = self.check(model, "--capacity", str(plan["max_capacity_fits"]), "--memory-gib", "4")
+        self.assertLessEqual(at["total"], ws - ws // 8)
 
     def test_options_the_family_rejects(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")
         for args in (["--dflash", str(self.root)], ["--mtp", "2"], ["--capacity", "131201"],
-                     ["--chunk", "4096"], ["--kv-cache", "fp8"]):
+                     ["--chunk", "4096"], ["--kv-cache", "fp8"], ["--capacity", "0"],
+                     ["--chunk", "0"], ["--memory-gib", "inf"], ["--memory-gib", "16x"],
+                     ["--memory-gib", "1e300"]):
             _, r = self.check(model, *args)
-            self.assertNotEqual(r.returncode, 0, args)
+            self.assertEqual(r.returncode, 2, args)
         write_model(self.root / "gem", GEMMA, TENSORS)
-        _, r = self.check(str(self.root / "gem"), "--capacity", "40960")
-        self.assertEqual(r.returncode, 1)
+        gem = str(self.root / "gem")
+        _, r = self.check(gem, "--capacity", "40960", code=2)
         self.assertIn("32768", r.stderr)
-        # NVFP4 KV is BF16 for a family without it.
-        plan, _ = self.check(str(self.root / "gem"), "--kv-cache", "nvfp4", "--memory-gib", "64",
-                             code=0)
-        self.assertEqual(plan["kv"], "bf16")
+        # The family default stops at the model's positions instead.
+        plan, _ = self.check(gem, "--memory-gib", "64", code=0)
+        self.assertEqual(plan["capacity"], 32768)
+        # Gemma has no NVFP4 KV; the server refuses it, and so does the plan.
+        _, r = self.check(gem, "--kv-cache", "nvfp4", code=2)
+        self.assertIn("bf16", r.stderr)
+        # The chunk never exceeds the capacity (gemma4.c clamps it).
+        small, _ = self.check(gem, "--capacity", "1000", "--memory-gib", "64", code=0)
+        self.assertEqual(small["chunk"], 2048)  # requested; scratch uses 1,000 rows
+        same, _ = self.check(gem, "--capacity", "1000", "--chunk", "1000", "--memory-gib", "64")
+        self.assertEqual(small["scratch"], same["scratch"])
+        r = subprocess.run([RUNNER, "check", "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("usage", r.stdout)
 
     def test_unsupported_models_name_a_relative(self):
-        for model_type, nearest in (("qwen5_moe", "qwen4"), ("gemma5", "gemma4"),
-                                    ("nemotron_h2", "nemotron_h"), ("llama", None)):
+        cases = (("qwen5_moe", "qwen4", "a newer version of"),
+                 ("gemma5", "gemma4", "a newer version of"),
+                 ("gemma3", "gemma4", "an older relative of"),
+                 ("qwen3", "qwen3_5", "an older relative of"),
+                 ("qwen3_asr", None, None), ("llama", None, None))
+        for model_type, nearest, relation in cases:
             config = {"model_type": model_type}
             write_model(self.root / model_type, config, [("language_model.w", "BF16", [64])])
-            plan, r = self.check(str(self.root / model_type), "--memory-gib", "16", code=1)
+            plan, r = self.check(str(self.root / model_type), "--memory-gib", "16", code=3)
             self.assertFalse(plan["supported"])
             self.assertEqual(plan["nearest_family"], nearest, model_type)
+            self.assertEqual(plan.get("relation"), relation, model_type)
             self.assertEqual(plan["weights_bytes"], 128)
+        # Without a readable index, the size comes from the files.
+        write_model(self.root / "odd", {"model_type": "odd"}, [("weird.w", "BF16", [64])],
+                    index=False)
+        plan, _ = self.check(str(self.root / "odd"), code=3)
+        self.assertGreater(plan["weights_bytes"], 128)
         text = subprocess.run([RUNNER, "check", str(self.root / "qwen5_moe"), "--memory-gib", "16"],
                               capture_output=True, text=True)
-        self.assertEqual(text.returncode, 1)
-        self.assertIn("new version of Qwen4", text.stdout)
+        self.assertEqual(text.returncode, 3)
+        self.assertIn("a newer version of Qwen4", text.stdout)
+
+    def test_json_escapes_paths(self):
+        root = self.root / 'odd "name" \\ dir'
+        write_model(root, NEMOTRON, TENSORS)
+        plan, _ = self.check(str(root), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["model"], str(root))
+
+    def test_single_file_qwen35(self):
+        write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])], index=False)
+        plan, _ = self.check(str(self.root / "q35"), "--memory-gib", "64", code=0)
+        self.assertEqual(plan["family"], "qwen3_5")
+
+    def test_gpu_family_gate(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        model = str(self.root / "nem")
+        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "9", code=1)
+        self.assertEqual(plan["fit"], "fits")
+        self.assertEqual(plan["gpu"], "unsupported")
+        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "10", code=0)
+        self.assertEqual(plan["gpu"], "supported")
+        plan, _ = self.check(model, "--memory-gib", "64", code=0)
+        self.assertEqual(plan["gpu"], "unchecked")
+
+    def test_small_macs_keep_room(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "8")
+        self.assertEqual(plan["hardware"]["working_set"], 8 * 2**30 // 3 * 2)
+        self.assertEqual(plan["fit"], "fits")
 
     def test_this_machine(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
@@ -160,6 +217,9 @@ class Check(unittest.TestCase):
         self.assertGreater(plan["hardware"]["memory"], 0)
         if sys.platform == "darwin":
             self.assertGreaterEqual(plan["hardware"]["apple_family"], 7)
+            self.assertNotEqual(plan["gpu"], "unchecked")
+        else:
+            self.assertEqual(plan["gpu"], "unchecked")
 
 
 if __name__ == "__main__":

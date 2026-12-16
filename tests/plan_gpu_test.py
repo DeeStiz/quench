@@ -48,8 +48,10 @@ def main():
             args += ["--dflash", dflash]
         plan = json.loads(subprocess.run([QUENCH, "check", str(model), *args, "--json"],
                                          capture_output=True, text=True).stdout)
-        prompt = min(2 * chunk + 4, capacity - 8)
-        probe = [PROBE, str(model), METALLIB, str(capacity), str(chunk), kv, str(prompt)]
+        tokens = 64
+        prompt = min(2 * chunk + 4, capacity - tokens)
+        probe = [PROBE, str(model), METALLIB, str(capacity), str(chunk), kv, str(prompt),
+                 str(tokens)]
         run = subprocess.run(probe + ([dflash] if dflash else []), capture_output=True, text=True)
         if run.returncode:
             print(f"FAIL {spec}: probe: {run.stderr.strip()}")

@@ -11,6 +11,26 @@ enum { VOCAB = 248320 };
 
 static int contains(const char *s, const char *part) { return strstr(s, part) != NULL; }
 
+// checkpoint_bind.c mark_quantized for one tensor: trellis words, or the
+// weight, scales or biases of a group whose X.scales and X.weight exist.
+static int quantized_group(const qd_checkpoint *c, const char *name) {
+  if (strstr(name, ".tq_words"))
+    return 1;
+  const char *dot = strrchr(name, '.');
+  if (!dot || (strcmp(dot, ".weight") && strcmp(dot, ".scales") && strcmp(dot, ".biases")))
+    return 0;
+  size_t stem = (size_t)(dot + 1 - name);
+  int scales = 0, weight = 0;
+  for (uint32_t i = 0, n = qd_checkpoint_count(c); i < n && !(scales && weight); ++i) {
+    const char *other = qd_checkpoint_tensor(c, i)->name;
+    if (!strncmp(other, name, stem)) {
+      scales |= !strcmp(other + stem, "scales");
+      weight |= !strcmp(other + stem, "weight");
+    }
+  }
+  return scales && weight;
+}
+
 static int dflash_rule(const char *name, uint64_t offset, int quantized, void *context) {
   (void)name, (void)quantized, (void)context;
   return offset % 16 == 0;
@@ -19,16 +39,23 @@ static int dflash_rule(const char *name, uint64_t offset, int quantized, void *c
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_bind_bytes b;
-  qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b);
+  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
   p->weights = b.total;
   p->weight_copies = b.copies;
+  p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
     if (t->component != QD_BACKBONE)
       continue;
-    // qd_weights_align copies unaligned shared-expert down projections.
-    if (contains(t->name, ".mlp.shared_expert.down_proj.") && t->offset % 16)
+    // qd_weights_align copies shared-expert down projections that were mapped
+    // at an unaligned offset (quantized groups; other unaligned tensors were
+    // already copied by the binder).
+    if (contains(t->name, ".mlp.shared_expert.down_proj.") && t->offset % 16 &&
+        quantized_group(s->checkpoint, t->name))
       p->weights += qd_pg(t->bytes), p->weight_copies += qd_pg(t->bytes);
     // Trellis (oQ3h) gate projections are widened to 64 KiB.
     if ((contains(t->name, "in_proj_a.weight") || contains(t->name, "in_proj_b.weight")) &&
@@ -37,7 +64,15 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   p->host_bytes = qd_checkpoint_payload(s->checkpoint, QD_PLE);
   if (o->depth) {
-    qd_plan_bind_checkpoint(s->checkpoint, QD_MTP, 0, &b);
+    if (!qd_checkpoint_payload(s->checkpoint, QD_MTP)) {
+      snprintf(error, size, "%s has no MTP head; plan with --mtp 0 or a DFlash2 draft",
+               s->directory);
+      return -1;
+    }
+    if (qd_plan_bind_checkpoint(s->checkpoint, QD_MTP, 0, &b)) {
+      snprintf(error, size, "out of memory");
+      return -1;
+    }
     p->draft_weights += b.total;
     p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
   }
@@ -60,9 +95,13 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
         bound[kept++] = t[i];
       else
         p->host_bytes += t[i].bytes;
-    qd_plan_bind_file(bound, kept, dflash_rule, NULL, &b);
+    int status = qd_plan_bind_file(bound, kept, dflash_rule, NULL, &b);
     free(bound);
     qd_plan_free_tensors(t, n);
+    if (status) {
+      snprintf(error, size, "out of memory");
+      return -1;
+    }
     p->draft_weights += b.total;
     p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
   }
@@ -132,12 +171,25 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   int trellis = 0;
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n && !trellis; ++i)
     trellis = strstr(qd_checkpoint_tensor(s->checkpoint, i)->name, ".tq_words") != NULL;
-  double scratch = 108700971.0 + 362325.3 * (double)k;
+  // Pools round to powers of two, so small chunks keep a floor: measured
+  // 241,975,296 bytes at 43 rows, 294,207,488 at 512 and 850,739,200 at
+  // 2,048 (BF16 KV, MTP), interpolated between and held below 43 rows.
+  static const double rows_at[] = {43, 512, 2048},
+                      bytes_at[] = {241975296.0, 294207488.0, 850739200.0};
+  double scratch = bytes_at[0];
+  for (int i = 1; i < 3; ++i)
+    if ((double)k > rows_at[i - 1])
+      scratch = bytes_at[i - 1] + (bytes_at[i] - bytes_at[i - 1]) *
+                                      ((double)k - rows_at[i - 1]) / (rows_at[i] - rows_at[i - 1]);
+  if ((double)k > rows_at[2])
+    scratch = bytes_at[2];
+  // NVFP4 KV and DFlash2 save this much at 2,048 rows (one point each);
+  // scale the saving down with the chunk rather than claim it unmeasured.
   if (o->nvfp4)
-    scratch -= 67108864.0;
+    scratch -= 67108864.0 * (double)k / 2048.0;
   if (o->dflash_dir)
-    scratch -= 1441792.0;
-  if (trellis)
+    scratch -= 1441792.0 * (double)k / 2048.0;
+  if (trellis) // oQ3h and oQ4h at 2,048 rows
     scratch *= 1.4398;
   // Sparse prefill's combined buffer takes a new power-of-two pool each time
   // the filled positions pass a size class (measured up to 4,096 positions).

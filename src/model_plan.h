@@ -20,6 +20,9 @@ typedef struct {
   int mtp_depth;          // -1 family default, 0 off
   const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4)
   int no_dspark;          // ignore Inkling's DSpark sidecar
+  // The Mac whose server defaults apply (Qwen4 with NVFP4 KV defaults to
+  // 131,072 positions where tune_context allows); NULL for 65,536.
+  const qd_hardware *hardware;
 } qd_plan_options;
 
 // Bytes as Metal counts them (MTLDevice.currentAllocatedSize): file-mapped
@@ -31,6 +34,7 @@ typedef struct {
   char drafts[24];          // "mtp", "dflash2", "dspark", "copy" or "none"
   uint64_t weights;         // backbone weights, mapped and copied
   uint64_t weight_copies;   // part of weights the binder copies
+  uint64_t weight_duplicates; // copies whose bytes a mapped span also covers
   uint64_t draft_weights;   // MTP head, DSpark or DFlash2 checkpoint
   uint64_t state;           // fixed caches, recurrent state, I/O buffers
   uint64_t kv;              // caches that grow with capacity
@@ -59,10 +63,11 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options,
 
 typedef enum { QD_FIT_YES = 0, QD_FIT_TIGHT = 1, QD_FIT_NO = 2 } qd_fit;
 
-// How a plan fits: YES with room for the OS and other apps, TIGHT within
-// Metal's working set but leaving under QD_PLAN_SPARE of memory, NO past
-// the working set or the largest buffer Metal allows.
-#define QD_PLAN_SPARE (8ull << 30)
+// How a plan fits Metal's working set, which already leaves a quarter to a
+// third of memory to macOS: YES within seven eighths of it, TIGHT in the
+// last eighth (little room for other GPU work such as the image lane), NO
+// past it or past the largest buffer Metal allows. The memory verdict does
+// not cover the GPU family (qd_hardware_runs_engine).
 qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
 const char *qd_fit_name(qd_fit fit);
 

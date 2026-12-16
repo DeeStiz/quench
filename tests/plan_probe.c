@@ -2,7 +2,7 @@
 // the options quench-server uses for its family, prefills a prompt long
 // enough to reach the chunk's scratch, and prints Metal's allocation and the
 // process footprint as one JSON line.
-//   plan_probe MODEL METALLIB CAPACITY CHUNK bf16|nvfp4 PROMPT [DFLASH_DIR]
+//   plan_probe MODEL METALLIB CAPACITY CHUNK bf16|nvfp4 PROMPT TOKENS [DFLASH_DIR]
 #include "../src/adapter.h"
 #include "../src/provider_policy.h"
 
@@ -22,9 +22,9 @@ static uint64_t footprint(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 7 && argc != 8) {
+  if (argc != 8 && argc != 9) {
     fprintf(stderr, "usage: %s MODEL METALLIB CAPACITY CHUNK bf16|nvfp4 "
-                    "PROMPT [DFLASH_DIR]\n", argv[0]);
+                    "PROMPT TOKENS [DFLASH_DIR]\n", argv[0]);
     return 2;
   }
   char error[512] = {0};
@@ -34,7 +34,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
-  const char *dflash = argc == 8 ? argv[7] : NULL;
+  const char *dflash = argc == 9 ? argv[8] : NULL;
+  uint32_t tokens = (uint32_t)strtoul(argv[7], NULL, 10);
   int mtp = pol->default_mtp_depth && !dflash;
   uint32_t prompt = (uint32_t)strtoul(argv[6], NULL, 10);
   qd_engine_options o = {.capacity = (uint32_t)strtoul(argv[3], NULL, 10),
@@ -54,18 +55,19 @@ int main(int argc, char **argv) {
     return 1;
   }
   uint64_t opened = stage_bytes(), opened_fp = footprint();
-  uint32_t *ids = calloc(prompt ? prompt : 1, sizeof *ids), out[4];
+  uint32_t *ids = calloc(prompt ? prompt : 1, sizeof *ids);
+  uint32_t *out = calloc(tokens ? tokens : 1, sizeof *out);
   for (uint32_t i = 0; i < prompt; ++i)
     ids[i] = 1000u + (i * 7919u) % 20000u;
   qd_engine_result r = {0};
-  int rc = prompt ? qd_engine_generate(e, ids, prompt, 4, out, &r) : 0;
+  int rc = prompt && tokens ? qd_engine_generate(e, ids, prompt, tokens, out, &r) : 0;
   printf("{\"arch\":\"%s\",\"capacity\":%u,\"chunk\":%u,\"kv\":\"%s\","
-         "\"depth\":%u,\"dflash\":%s,\"prompt\":%u,\"ok\":%s,"
+         "\"depth\":%u,\"dflash\":%s,\"prompt\":%u,\"tokens\":%u,\"ok\":%s,"
          "\"open_bytes\":%llu,\"run_bytes\":%llu,\"scratch_bytes\":%llu,"
          "\"footprint_before\":%llu,\"footprint_open\":%llu,"
          "\"footprint_run\":%llu,\"engine_capacity\":%u}\n",
          qd_engine_arch(e), o.capacity, o.chunk, argv[5], o.depth,
-         dflash ? "true" : "false", prompt, rc ? "false" : "true",
+         dflash ? "true" : "false", prompt, tokens, rc ? "false" : "true",
          (unsigned long long)opened, (unsigned long long)stage_bytes(),
          (unsigned long long)r.scratch_bytes, (unsigned long long)before,
          (unsigned long long)opened_fp, (unsigned long long)footprint(),
@@ -73,6 +75,7 @@ int main(int argc, char **argv) {
   if (rc)
     fprintf(stderr, "generate: %s\n", qd_engine_error(e));
   free(ids);
+  free(out);
   qd_engine_close(e);
   return rc != 0;
 }

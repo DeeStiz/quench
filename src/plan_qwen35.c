@@ -40,17 +40,20 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
          ++i)
       end = t[i].offset + t[i].bytes;
     int mapped = 0;
+    uint64_t copied = 0;
     for (uint32_t j = first; j < i; ++j)
       if (t[j].offset % 8 == 0) {
         mapped = 1;
       } else {
-        p->weights += qd_pg(t[j].bytes);
-        p->weight_copies += qd_pg(t[j].bytes);
+        copied += qd_pg(t[j].bytes);
         p->largest_buffer = qd_max64(p->largest_buffer, qd_pg(t[j].bytes));
       }
+    p->weights += copied;
+    p->weight_copies += copied;
     if (mapped) {
       uint64_t span = qd_pg(start % QD_PLAN_PAGE + end - start);
       p->weights += span;
+      p->weight_duplicates += copied;
       p->largest_buffer = qd_max64(p->largest_buffer, span);
     }
   }

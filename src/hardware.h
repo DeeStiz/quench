@@ -20,13 +20,23 @@ typedef struct {
   uint8_t measured;      // 1: read from this machine; 0: assumed
 } qd_hardware;
 
+// The oldest Apple GPU family the engine's kernels run on (M5-class). The
+// stage device refuses older GPUs; quench check reports them.
+#define QD_MIN_APPLE_FAMILY 10
+
+// 1 when the engine runs on this GPU, 0 when it does not, -1 when the family
+// is unknown (not measured and not given).
+int qd_hardware_runs_engine(const qd_hardware *h);
+
 // This machine. Returns 0 with measured set, or -1 when nothing could be
 // read (memory is then 0).
 int qd_hardware_probe(qd_hardware *h);
 
 // A hypothetical Apple silicon Mac with memory bytes of unified memory, with
-// Metal's limits estimated from the memory size (measured = 0). The family
-// is 0 (unknown) unless the caller sets it.
+// Metal's limits assumed from the memory size (measured = 0): two thirds of
+// memory for the working set below 36 GiB and three quarters from there (an
+// M5 Max with 48 GiB reports 0.78), and half of memory for one buffer (0.585
+// measured). The family is 0 (unknown) unless the caller sets it.
 void qd_hardware_assume(qd_hardware *h, uint64_t memory);
 
 // The bytes a model's GPU allocations may use: the working set when known,
