@@ -67,7 +67,7 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes) {
     // 2. Inspect all other lanes.
     uint64_t other_bytes = 0;
     int other_active = 0;
-    int other_evicting = 0;
+    int other_evicting = 0, stage_conflict = 0;
     int evict_target = -1;
     for (int i = 0; i < QL_LANE_COUNT; ++i) {
       if (i == (int)lane)
@@ -85,6 +85,21 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes) {
       }
     }
 
+    // Chat and Decision both own the singleton stage device. Always drain
+    // the other owner first, even if both models fit within the GPU budget.
+    if (lane == QL_LANE_LLM || lane == QL_LANE_DECISION) {
+      int peer = lane == QL_LANE_LLM ? QL_LANE_DECISION : QL_LANE_LLM;
+      ql_lane_state *owner = &c->lanes[peer];
+      if (owner->active || owner->evicting) {
+        pthread_cond_wait(&c->cv, &c->mu);
+        continue;
+      }
+      if (owner->loaded || owner->resident_bytes) {
+        evict_target = peer;
+        stage_conflict = 1;
+      }
+    }
+
     // 3. Check whether this lane can run now:
     //    - Alone (all other lanes unloaded & idle): always allowed even if
     //      needed_bytes exceeds budget_bytes.
@@ -99,7 +114,7 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes) {
       fits = 1;
     }
 
-    if (fits) {
+    if (fits && !stage_conflict) {
       self->active = 1;
       if (needed_bytes > self->resident_bytes)
         self->resident_bytes = needed_bytes;

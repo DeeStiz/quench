@@ -311,7 +311,25 @@ static void test_normalize_png(void) {
   assert(err[0] != 0);
 }
 
+static void test_stage_owner(void) {
+  ql_coordinator c;
+  assert(ql_init(&c, 100) == 0);
+  ql_mark_loaded(&c, QL_LANE_IMAGE, 20);
+  ql_mark_loaded(&c, QL_LANE_LLM, 10);
+  ql_acquire(&c, QL_LANE_DECISION, 5);
+  ql_release(&c, QL_LANE_DECISION, 5, 1);
+  assert(!ql_try_acquire_idle(&c, QL_LANE_LLM));
+  ql_acquire(&c, QL_LANE_LLM, 10);
+  ql_release(&c, QL_LANE_LLM, 10, 1);
+  ql_snapshot snap;
+  ql_get_snapshot(&c, &snap);
+  assert(snap.evictions == 2 && !snap.lanes[QL_LANE_DECISION].loaded);
+  assert(snap.lanes[QL_LANE_IMAGE].loaded && snap.lanes[QL_LANE_LLM].loaded);
+  ql_destroy(&c);
+}
+
 int main(void) {
+  test_stage_owner();
   test_concurrent_small_lanes();
   test_over_budget_drains_and_evicts();
   test_single_large_model_alone();

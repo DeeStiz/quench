@@ -115,7 +115,7 @@ static void norm(const float *x, const uint16_t *weight, float *out, int n) {
   }
 }
 
-static void yarn(float *angles, int n) {
+void decision_yarn(float *angles, int n) {
   // Both mscale terms are 1, so their ratio is 1. All supported reads
   // stay below the 16384 position threshold for additional query scaling.
   double base = log(5000000.);
@@ -187,7 +187,7 @@ int decision_forward(const decision *d, const decision_prompt *p, int isolate_st
   float *k = q + n * HIDDEN, *v = k + n * KV;
   float *gate = v + n * KV, *up = gate + n * FF;
   workspace w = {d, n, mem, rounded, angles, scores};
-  yarn(angles, n);
+  decision_yarn(angles, n);
   for (int i = 0; i < n; ++i) {
     const uint16_t *row = d->embedding + p->tokens.ids[i] * HIDDEN;
     for (int j = 0; j < HIDDEN; ++j)

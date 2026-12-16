@@ -191,6 +191,8 @@ decision *decision_open(const char *dir, char *error, size_t size) {
   snprintf(path, sizeof path, "%s/decision.json", dir);
   json_t *meta = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
   decision *d = calloc(1, sizeof *d);
+  if (d)
+    d->fd = -1;
   qd_checkpoint *index = NULL;
   if (!d || !supported(cfg, meta)) {
     snprintf(error, size, "expected Nemotron Decision 8B NVFP4 config.json and decision.json");
@@ -209,8 +211,7 @@ decision *decision_open(const char *dir, char *error, size_t size) {
   struct stat st;
   if (fd >= 0 && !fstat(fd, &st) && (size_t)st.st_size == d->bytes)
     d->map = mmap(NULL, d->bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-  if (fd >= 0)
-    close(fd);
+  d->fd = fd;
   if (!d->map || d->map == MAP_FAILED) {
     snprintf(error, size, "cannot map Decision weights");
     goto fail;
@@ -247,6 +248,9 @@ done:
 void decision_close(decision *d) {
   if (!d)
     return;
+  decision_metal_unload(d);
+  if (d->fd >= 0)
+    close(d->fd);
   if (d->map && d->map != MAP_FAILED)
     munmap(d->map, d->bytes);
   qt_free(d->tok);
