@@ -91,7 +91,7 @@ Measured on the 48 GiB M5 Max. Every change below that touches inference was che
 - **Scratch pool bounded ([#230](memory-planning.md)).** The shared pool kept one buffer list per exact size, so each distinct prefill length added buffers (a CPU replay of 50 random prompts took Nemotron Lightning to 14.0 GB, past the 6 GiB limit). A request now takes the smallest larger free buffer an earlier graph created, and each engine builds its chunk graph at open. On the GPU, 34-request sessions on Nemotron, Qwen3.5, Dust, Sabi and Inkling-2 held scratch exactly at the plan (Nemotron 495,117,056 B), output IDs matched, Metal allocation fell 65–203 MiB at a 2,500-ID prompt, and alternating runs showed no prefill or decode slowdown.
 - **Qwen4 dimensions ([#226](qwen4-dimensions.md)).** Only the layer count (2–48) and layer-kind order are free; every other size is written into the kernels and is refused by field, value and reason.
 - **Task suite ([#221](evaluation.md)).** 71 deterministic tasks with `tools/reasoning_compare.py` (exact McNemar; six one-way flips are needed for p < 0.05).
-- **Also:** Apache-2.0 `LICENSE` (#215); a GitHub Actions workflow (#217) is written but not merged, because GitHub refuses hosted jobs until the account's billing is fixed.
+- **Also:** Apache-2.0 `LICENSE` (#215). The project does not use GitHub Actions: Codex reviews each pull request, `make portable-test` runs on Linux and GPU checks run on this Mac. The proposed workflow (#217) was closed.
 
 ## Experiments and findings
 
@@ -105,7 +105,6 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 4. Keep FP8 indexing, SSD spill and [oQ6 sizing](qwen4.md#what-oq6-could-fit-on-48-gib) separate from qualified configurations.
 5. Measure Qwen4 scratch from its own graph builder as the other adapters now do; `src/decode_build.c` needs injectable `stage_*` calls, a headers-only weight binding and a shared step schedule first ([memory planning](memory-planning.md)).
 8. Run on M1–M4 and M6 hardware, then decide on calibration and a fallback from measured speed ([hardware](hardware.md)).
-9. Merge CI (#217) once GitHub runs hosted jobs again; promote the macOS job after one manual run passes.
 6. Measure Qwen4 scratch with a prompt that fills 64K and 128K contexts. The planner adds the code's bound of up to 496 MiB for long-context prefill pools, which no run has reached ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)).
 
 7. Dropped from the planner (December 16, 2026): a "tight" verdict whenever less than a quarter of memory (at most 8 GiB) stayed free. Metal's working set already leaves 22–33% of memory to macOS, so that rule never bound below the working set on any simulated Mac and only demoted 4 GiB Macs. "Tight" now means the last eighth of the working set.

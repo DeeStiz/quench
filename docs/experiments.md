@@ -68,7 +68,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 - **Qwen4 dimensions.** Kernel sizes as specializations (no shader uses function constants). Run-time reads of the fixed sizes (a value the kernels cannot honour only looks configurable). Raising the binding table for 64 layers (48 fits). A golden op-hash test (`build/qwen4_graph_test --dump` compares on demand). Single-kind layer lists (now refused).
 - **Request queue.** Interrupting a running generation: resumed generations matched 24 of 24 IDs only with identical one-row steps, against 5, 6 and 5 of 24 with batched replay. Dropping a queued request on end of input alone (a half-closed client is valid; the server probes once with `100 Continue`). Peer address alone as the client (every local tool is 127.0.0.1). Keep-alive comments or a wait limit on by default.
 - **Task suite.** Python `random` for generated prompts (its stream is not stable across versions; a SHA-256 counter is used). Unicode normalisation in grading. Treating 4 characters per token as exact.
-- **CI.** `ubuntu-24.04` (Clang 18 against the worker's 23). Running the unprobed macOS job on every pull request (cost).
+- **CI.** GitHub Actions (#217, closed): the project does not use or pay for hosted CI. Pull requests are gated by Codex review, `make portable-test` on Linux and GPU checks on this Mac.
 
 ## Early stage gates
 
