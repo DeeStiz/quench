@@ -1,6 +1,6 @@
 # Current implementation and performance
 
-December 16, 2026 · [Gemma 4](google-models.md) · [Multi-lane server](server.md#local-service) · Qwen4 performance baseline [#179](engine-audit.md#launchagent-verification) · 48 GiB M5 Max
+December 17, 2026 · [Gemma 4](google-models.md) · [Multi-lane server](server.md#local-service) · Qwen4 performance baseline [#179](engine-audit.md#launchagent-verification) · 48 GiB M5 Max
 
 **The loaded Qwen4 service met the 12 s cold tool target.** The [matched test](#current-performance) took 11.457 s at the median. The [strict task score](engine-audit.md#task-results) was unchanged overall. BF16 KV costs more memory and passed a long-input accuracy check that NVFP4 missed.
 
@@ -79,6 +79,19 @@ Quench met the 12 s target in **four of four** matched cold pairs. From *process
 - [Strict task scoring](engine-audit.md#task-results) stayed at 22/30 across three effort settings. The deployed setup scored 7/10 low, 7/10 high and 8/10 extra high. The extra-high run took 42.14 s against the prior 21.44 s. Ten tasks at three settings give limited evidence for model quality.
 - [Memory pressure](engine-audit.md#memory-pressure) excluded whole pairs even with correct answers. The local long-request peak process footprint grew from 3.40 to 5.12 GiB. The matched diagnostic recorded 22.92 GiB of Metal allocations on Quench. These counters overlap and neither measures per-process wired GPU memory.
 
+## December 17 changes
+
+Measured on the 48 GiB M5 Max. Every change below that touches inference was checked against the build before it: greedy output IDs, prompt IDs, prefill chunks and scratch bytes were identical for Qwen4 oQ4 (default MTP, DFlash2 at 8 and 2,500 prompt IDs, `--mtp 0`), oQ3h, oQ4h, Swift oQ4e, Nemotron Lightning, Inkling-2 (with and without drafts), Qwen3.5 4B, Dust 9B, Sabi and Gemma 4 12B and 26B. The deployed build (`01e8258`) gave byte-identical replies to the earlier one on all 71 tasks of the [task suite](evaluation.md) at low, high and extra-high effort (61, 64 and 63 of 71).
+
+- **Hardware ([#222](hardware.md)).** One capability verdict drives `stage_open` and `quench check`. Family 10 (M5) is supported; families 7–9 (M1–M4) and 11+ are accepted as "expected to work, unverified", because Apple documents everything the engine uses from family 7 and nothing has run off the M5. Below family 7, or without Metal 4, unified memory or 1,024-thread groups, the engine refuses with the reason (one line since [#228](hardware.md)). Simulated family 9 and 7 runs accepted every pipeline with the same IDs. The M5 shader library and tuning profile are unchanged.
+- **Gemma memory ([#220](memory-planning.md)).** Copied tensors are no longer also covered by a mapped span. Metal's allocation fell by 3,196 MiB on Gemma 12B and 1,782 MiB on 26B (40.5 MiB on live Qwen4, 159 MiB oQ3h, 136 MiB oQ4h, 68 MiB Inkling-2, 16 MiB Nemotron). Process footprint did not move, so the duplicate pages were never resident twice: the gain is working-set headroom.
+- **Planner in the server ([#219](server.md#memory-planning)).** Startup logs one plan line; `/v1/models` reports `quench.memory`; a switch that cannot fit beside resident lanes returns 503 `insufficient_memory` and the active model keeps serving (run live with the image lane resident: "needs 25.06 GiB … 3.98 GiB more than the 21.07 GiB free"). Capacities are unchanged.
+- **Engine-reported scratch ([#224](memory-planning.md)).** Nemotron-H, Qwen3.5 and Inkling-2 plan scratch by running their own graph builders on a counting pool ([#218](memory-planning.md) shared that pool); Gemma shares its buffer list. Planned scratch equals the engine's `scratch_bytes` for Nemotron (666,924,224 at 2,500 IDs), Qwen3.5 4B (374,229,632), Dust (466,426,496), Inkling-2 `--mtp 0` (709,890,048) and Sabi (4,228,032 / 1,174,879,936). Inkling-2 with drafts plans 727,840,768 against 723,647,488 measured, an upper bound from verify widths a run may not take. Qwen4 keeps its fit (no clean seam in `decode_build.c`; see memory-planning).
+- **Fair request queue ([#227](server.md)).** Chat and model loads queue first-come within a client and take turns across clients; health and catalog answer during generation; 64 may wait, then 429. Live on the primary: a short request sent 1.3 s into another client's six 512-token requests finished in 2.2–2.8 s instead of 19.4–24.5 s, `/health` stayed under 1 ms (up to 10 s before), and six greedy replies were identical. Total time for the long requests was within run-to-run drift (21.4 vs 20.7 s and 24.4 vs 25.8 s, alternating builds).
+- **Qwen4 dimensions ([#226](qwen4-dimensions.md)).** Only the layer count (2–48) and layer-kind order are free; every other size is written into the kernels and is refused by field, value and reason.
+- **Task suite ([#221](evaluation.md)).** 71 deterministic tasks with `tools/reasoning_compare.py` (exact McNemar; six one-way flips are needed for p < 0.05).
+- **Also:** Apache-2.0 `LICENSE` (#215); a GitHub Actions workflow (#217) is written but not merged, because GitHub refuses hosted jobs until the account's billing is fixed.
+
 ## Experiments and findings
 
 See [what worked, what failed and what remains open](experiments.md) for the decisions by subsystem, including the [original stage gates](experiments.md#early-stage-gates). The [earlier measurements](qwen4-history.md) preserve the December 9–11 baselines, timing conditions and rejected variants.
@@ -89,7 +102,9 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 2. For Qwen4, use the [per-dispatch trace](engine-audit.md#prefill-profile) to test the 128 × 64 projection and Q4 expert products. Retest full output IDs, attention boundaries, tool latency and copy throughput.
 3. Compare longer real-weight ACE tracks with upstream and listen for changes from each optional precision mode.
 4. Keep FP8 indexing, SSD spill and [oQ6 sizing](qwen4.md#what-oq6-could-fit-on-48-gib) separate from qualified configurations.
-5. Bind unaligned tensors without counting them twice. The [planner](memory-planning.md#what-the-verdict-compares) found that the typed Gemma binder copies every tensor at an unaligned offset while a mapped span still covers 3.12 GiB of them on Gemma 4 12B and 1.74 GiB on 26B A4B (12.2 GiB of 26B's weights are copies in all). Excluding copied tensors from mapped spans, or realigning the export, would remove that double count from Metal's working-set accounting. First measure whether the duplicate mapped pages are resident at all; process footprint cannot show it.
+5. Bound the graph scratch pool of Nemotron-H, Qwen3.5 and Inkling-2: it keeps one buffer list per exact size, so each distinct prefill length adds buffers (a 452-row remainder adds 171,559,616 B on Nemotron Lightning) and a long-lived server can grow toward the 6 GiB scratch limit. In progress.
+8. Run on M1–M4 and M6 hardware, then decide on calibration and a fallback from measured speed ([hardware](hardware.md)).
+9. Merge CI (#217) once GitHub runs hosted jobs again; promote the macOS job after one manual run passes.
 6. Measure Qwen4 scratch with a prompt that fills 64K and 128K contexts. The planner adds the code's bound of up to 496 MiB for long-context prefill pools, which no run has reached ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)).
 
 7. Dropped from the planner (December 16, 2026): a "tight" verdict whenever less than a quarter of memory (at most 8 GiB) stayed free. Metal's working set already leaves 22–33% of memory to macOS, so that rule never bound below the working set on any simulated Mac and only demoted 4 GiB Macs. "Tight" now means the last eighth of the working set.
