@@ -265,20 +265,24 @@ static int check_speech(const char *dir, const qd_hardware *hw, int json, uint32
                       .total = t.total, .largest_buffer = t.largest_buffer,
                       .disk_bytes = t.model_file + t.codec_file, .capacity = t.positions};
   qd_fit fit = qd_plan_fit(&p, hw);
+  // The talker runs on the stage device's GPUs: the same go/no-go as chat.
+  qd_gpu_support gpu;
+  qd_hardware_support(hw, &gpu);
   double seconds = (double)t.frames * c.samples_per_frame / c.sample_rate;
   if (json) {
     json_t *out = json_pack(
-        "{s:b,s:s,s:s,s:s,s:s,s:I,s:f,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s}", "supported", 1,
+        "{s:b,s:s,s:s,s:s,s:s,s:I,s:f,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s,s:s,s:s}", "supported", 1,
         "model", dir, "family", "qwen3_tts", "variant", qt_variant_name(c.variant), "size",
         c.size, "frames", (json_int_t)t.frames, "seconds", seconds, "weights",
         (json_int_t)t.weights, "codec_weights", (json_int_t)t.codec_weights, "kv_bytes",
         (json_int_t)t.kv, "scratch", (json_int_t)t.scratch, "total", (json_int_t)t.total,
         "largest_buffer", (json_int_t)t.largest_buffer, "disk_bytes", (json_int_t)p.disk_bytes,
-        "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "fit", qd_fit_name(fit));
+        "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "fit", qd_fit_name(fit), "gpu",
+        qd_gpu_status_name(gpu.status), "gpu_summary", gpu.summary);
     if (out)
       json_dumpf(out, stdout, JSON_COMPACT), puts("");
     json_decref(out);
-    return fit == QD_FIT_NO;
+    return fit == QD_FIT_NO || gpu.status == QD_GPU_UNSUPPORTED;
   }
   printf("%s: Qwen3-TTS %s (%s)\n", dir, qt_variant_name(c.variant), c.size[0] ? c.size : "?");
   printf("  Can: speech synthesis on the voice lane (quench-server --tts-model), %s\n",
@@ -290,6 +294,10 @@ static int check_speech(const char *dir, const qd_hardware *hw, int json, uint32
          c.talker.layers, c.talker.hidden, c.predictor.layers, c.predictor.hidden, c.groups,
          c.codebook_size, c.sample_rate);
   describe_hardware(hw);
+  printf("  %s.%s\n", gpu.summary,
+         gpu.status == QD_GPU_UNSUPPORTED  ? "\n  The memory figures below are for reference."
+         : gpu.status == QD_GPU_UNCHECKED ? " Pass --gpu-family N."
+                                          : "");
   printf("  Metal memory: %.2f GiB (talker file %.2f, codec decoder %.2f, KV %.2f for %u frames "
          "= %.0f s, scratch %.2f)\n",
          (double)t.total / GiB, (double)t.weights / GiB, (double)t.codec_weights / GiB,
@@ -301,7 +309,7 @@ static int check_speech(const char *dir, const qd_hardware *hw, int json, uint32
   else
     printf("  %s: %.1f GiB of the GPU working set left beside it.\n",
            fit == QD_FIT_YES ? "Fits" : "Fits tightly", (double)(limit - t.total) / GiB);
-  return fit == QD_FIT_NO;
+  return fit == QD_FIT_NO || gpu.status == QD_GPU_UNSUPPORTED;
 }
 
 int quench_check_main(int argc, char **argv) {
