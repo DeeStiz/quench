@@ -1017,14 +1017,105 @@ static int tokenizer_mismatch(const model_slot *m, const qt_tokenizer *t,
   return -1;
 }
 
+static const char *tts_device(server *s, const qv_tts *t) {
+  return s->voice_api.tts_device && t ? s->voice_api.tts_device(t) : "cpu";
+}
+
+// Before an image or video lane loads: hold new GPU speech back, wait for
+// running speech, then unload Qwen3-TTS engines (they reload on the next
+// speech request once every heavy request has called heavy_end).
+static void heavy_begin(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  ++s->heavy_active;
+  while (s->speech_active)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  pthread_mutex_unlock(&s->speech_mu);
+  if (!s->voice_api.tts_unload)
+    return;
+  for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
+    if (s->tts_engines[i] && s->voice_api.tts_unload(s->tts_engines[i]))
+      say("unloaded %s for a GPU lane", s->cfg->tts_models[i].name);
+}
+
+static void heavy_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->heavy_active;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void speech_begin(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  while (s->heavy_active)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  ++s->speech_active;
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void speech_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->speech_active;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+// Metal bytes the Qwen3-TTS engines hold now (outside the lane coordinator).
+static uint64_t speech_resident(server *s) {
+  uint64_t bytes = 0;
+  for (uint32_t i = 0; s->voice_api.tts_resident_bytes && i < s->cfg->tts_model_count; ++i)
+    if (s->tts_engines[i])
+      bytes += s->voice_api.tts_resident_bytes(s->tts_engines[i]);
+  return bytes;
+}
+
+// The plan decision for chat slot idx beside the other lanes. When it would
+// not load cleanly beside resident GPU speech, drain and unload speech first
+// (*drained: the caller must heavy_end once the new engine is open).
+static void chat_fit(server *s, uint32_t idx, qs_model_plan *plan, qs_decision *fit,
+                     int *drained) {
+  ql_snapshot snap;
+  slot_plan(s, idx, plan);
+  ql_get_snapshot(&s->lanes, &snap);
+  uint64_t resident = 0;
+  for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
+    if (lane != QL_LANE_LLM)
+      resident += snap.lanes[lane].resident_bytes;
+  uint64_t speech = speech_resident(s);
+  qs_decide(plan, &s->hardware, resident + speech, 0, s->cfg->allow_overcommit, fit);
+  if (speech && fit->action != QS_LOAD && !*drained) {
+    heavy_begin(s);
+    *drained = 1;
+    qs_decide(plan, &s->hardware, resident + speech_resident(s), 0, s->cfg->allow_overcommit,
+              fit);
+  }
+}
+
+static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
+                             size_t err_size);
+
 // Makes slot idx the active model. 0, -1 when it cannot be loaded, or -2
 // when its memory plan does not fit and nothing was closed.
 static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
+  int drained = 0;
+  int rc = switch_model_held(s, idx, &drained, error, err_size);
+  if (drained)
+    heavy_end(s);
+  return rc;
+}
+
+static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
+                             size_t err_size) {
   if (idx == s->active && s->engine && s->tokenizer)
     return 0;
   // Fast reload of the same model after GPU-budget eviction (tokenizer still held).
   if (idx == s->active && !s->engine && s->tokenizer) {
     double t0 = now();
+    // It fit when it first loaded; GPU speech loaded since may not leave room.
+    if (speech_resident(s)) {
+      qs_model_plan plan;
+      qs_decision fit;
+      chat_fit(s, idx, &plan, &fit, drained);
+    }
     if (reopen(s)) {
       snprintf(error, err_size, "cannot reload model %s", s->cfg->models[idx].name);
       return -1;
@@ -1050,16 +1141,10 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     // other lanes hold is refused while the current one keeps serving. The
     // caller holds the LLM lane, so the coordinator has already evicted what
     // its budget does not allow beside this model.
+    // GPU speech counts too; chat_fit unloads it when it is in the way.
     qs_model_plan plan;
     qs_decision fit;
-    ql_snapshot snap;
-    slot_plan(s, idx, &plan);
-    ql_get_snapshot(&s->lanes, &snap);
-    uint64_t resident = 0;
-    for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
-      if (lane != QL_LANE_LLM)
-        resident += snap.lanes[lane].resident_bytes;
-    qs_decide(&plan, &s->hardware, resident, 0, s->cfg->allow_overcommit, &fit);
+    chat_fit(s, idx, &plan, &fit, drained);
     if (fit.action == QS_REFUSE) {
       snprintf(error, err_size, "%s", fit.message);
       say("refused: %s", fit.message);
@@ -1583,47 +1668,6 @@ static int parse_size_str(const char *s, int min_v, int max_v, int mult, int *w,
   return 0;
 }
 
-static const char *tts_device(server *s, const qv_tts *t) {
-  return s->voice_api.tts_device && t ? s->voice_api.tts_device(t) : "cpu";
-}
-
-// Before an image or video lane loads: hold new GPU speech back, wait for
-// running speech, then unload Qwen3-TTS engines (they reload on the next
-// speech request once every heavy request has called heavy_end).
-static void heavy_begin(server *s) {
-  pthread_mutex_lock(&s->speech_mu);
-  ++s->heavy_active;
-  while (s->speech_active)
-    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
-  pthread_mutex_unlock(&s->speech_mu);
-  if (!s->voice_api.tts_unload)
-    return;
-  for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
-    if (s->tts_engines[i] && s->voice_api.tts_unload(s->tts_engines[i]))
-      say("unloaded %s for a GPU lane", s->cfg->tts_models[i].name);
-}
-
-static void heavy_end(server *s) {
-  pthread_mutex_lock(&s->speech_mu);
-  --s->heavy_active;
-  pthread_cond_broadcast(&s->speech_cv);
-  pthread_mutex_unlock(&s->speech_mu);
-}
-
-static void speech_begin(server *s) {
-  pthread_mutex_lock(&s->speech_mu);
-  while (s->heavy_active)
-    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
-  ++s->speech_active;
-  pthread_mutex_unlock(&s->speech_mu);
-}
-
-static void speech_end(server *s) {
-  pthread_mutex_lock(&s->speech_mu);
-  --s->speech_active;
-  pthread_cond_broadcast(&s->speech_cv);
-  pthread_mutex_unlock(&s->speech_mu);
-}
 
 static void images_generations(server *s, connection *c, const request *r) {
   if (!s->cfg->image_model_count || !s->image_api.generate_png) {
