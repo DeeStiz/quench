@@ -96,6 +96,7 @@ typedef struct {
 
 typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
+  const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
   model_slot models[MAX_MODELS];
   media_slot image_models[MAX_IMAGE_MODELS];
   media_slot tts_models[MAX_VOICE_MODELS];
@@ -1577,6 +1578,20 @@ static int parse_size_str(const char *s, int min_v, int max_v, int mult, int *w,
   return 0;
 }
 
+static const char *tts_device(server *s, const qv_tts *t) {
+  return s->voice_api.tts_device && t ? s->voice_api.tts_device(t) : "cpu";
+}
+
+// Give Metal memory back before a large GPU lane loads: idle Qwen3-TTS
+// engines reload on their next request.
+static void unload_idle_speech(server *s) {
+  if (!s->voice_api.tts_unload)
+    return;
+  for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
+    if (s->tts_engines[i] && s->voice_api.tts_unload(s->tts_engines[i]))
+      say("unloaded %s for a GPU lane", s->cfg->tts_models[i].name);
+}
+
 static void images_generations(server *s, connection *c, const request *r) {
   if (!s->cfg->image_model_count || !s->image_api.generate_png) {
     respond_error(c, 404, "invalid_request_error", "no_image_model",
@@ -1678,6 +1693,7 @@ static void images_generations(server *s, connection *c, const request *r) {
   uint64_t req_est = base_est + (((uint64_t)w * (uint64_t)h > (1024ull * 1024ull))
                                      ? (8ull << 30)
                                      : 0);
+  unload_idle_speech(s);
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
@@ -1786,6 +1802,7 @@ static void images_edits(server *s, connection *c, const request *r) {
   qi_engine *eng = s->image_engines[slot];
   uint64_t base_est = s->image_api.estimated_bytes(eng);
   uint64_t req_est = base_est + (4ull << 30);
+  unload_idle_speech(s);
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
@@ -1849,6 +1866,7 @@ static void audio_speech(server *s, connection *c, const request *r) {
     return;
   }
   const char *requested = json_string_value(json_object_get(body, "model"));
+  const char *voice = json_string_value(json_object_get(body, "voice"));
   uint32_t slot = 0;
   if (requested && *requested) {
     int idx = find_media_slot(s->cfg->tts_models, s->cfg->tts_model_count, requested);
@@ -1873,18 +1891,27 @@ static void audio_speech(server *s, connection *c, const request *r) {
     as_json = !strcmp(fmt, "b64_json");
   }
 
-  // Runs 100% on CPU (ONNX Runtime) — zero GPU lane contention.
+  // Supertonic runs on the CPU. Qwen3-TTS runs its talker on Metal beside
+  // the other lanes: it loads only when the process's Metal allocations
+  // leave room (otherwise 503) and image and video requests unload it first.
+  qv_tts *engine = s->tts_engines[slot];
+  const char *device = tts_device(s, engine);
   progress_start(r->request_id, "Synthesizing speech");
   progress_cb("Synthesizing speech", 0, 0, 0.25f, (void *)r->request_id);
   qv_tts_result tres = {0};
   char error[512] = {0};
-  int rc = s->voice_api.tts_synthesize_wav(s->tts_engines[slot], input, &tres,
-                                           error, sizeof error);
+  // Supertonic has one voice: OpenAI clients send names such as "alloy".
+  int native = !strcmp(device, "metal");
+  int rc = s->voice_api.tts_synthesize_voice_wav
+               ? s->voice_api.tts_synthesize_voice_wav(engine, input, native ? voice : NULL,
+                                                       &tres, error, sizeof error)
+               : s->voice_api.tts_synthesize_wav(engine, input, &tres, error, sizeof error);
   progress_finish(r->request_id);
   json_decref(body);
   if (rc) {
     say("tts request failed: %s", error);
-    respond_error(c, 500, "server_error", NULL,
+    int status = rc == QV_TTS_NO_MEMORY ? 503 : rc == QV_TTS_BAD_REQUEST ? 400 : 500;
+    respond_error(c, status, status == 500 ? "server_error" : "invalid_request_error", NULL,
                   error[0] ? error : "speech synthesis failed");
     return;
   }
@@ -1904,9 +1931,9 @@ static void audio_speech(server *s, connection *c, const request *r) {
   } else {
     respond(c, 200, "audio/wav", (const char *)tres.wav_data, tres.wav_len);
   }
-  say("tts %s %.2fs audio in %.2fs (%zu bytes WAV, cpu)",
+  say("tts %s %.2fs audio in %.2fs (%zu bytes WAV, %s)",
       s->cfg->tts_models[slot].name, tres.duration_s, tres.total_s,
-      tres.wav_len);
+      tres.wav_len, device);
   s->voice_api.tts_result_free(&tres);
 }
 
@@ -2298,6 +2325,7 @@ static void videos_generations(server *s, connection *c, const request *r) {
     };
     qi_engine *ieng = s->image_engines[img_slot];
     uint64_t base_est = s->image_api.estimated_bytes(ieng);
+    unload_idle_speech(s);
     ql_acquire(&s->lanes, QL_LANE_IMAGE, base_est);
     qi_result qres = {0};
     int irc = s->image_api.generate_png(ieng, &qreq, &qres, error, sizeof error);
@@ -2359,6 +2387,7 @@ static void videos_generations(server *s, connection *c, const request *r) {
   uint64_t vid_est = (!strcmp(sampler, "mlx-q6") || !strcmp(sampler, "mlx-mixed"))
                          ? (34ull << 30)
                          : (28ull << 30);
+  unload_idle_speech(s);
   ql_acquire(&s->lanes, QL_LANE_VIDEO, vid_est);
   qm_video_result vres = {0};
   int rc = qm_video_generate(&vreq, &vres, error, sizeof error);
@@ -2529,9 +2558,18 @@ static json_t *image_model_json(server *s, uint32_t i) {
 static json_t *tts_model_json(server *s, uint32_t i) {
   const media_slot *m = &s->cfg->tts_models[i];
   json_t *caps = json_pack("[s]", "audio_speech");
-  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", "supertonic2",
-                           "lane", "tts", "device", "cpu", "capabilities", caps,
-                           "active", s->tts_engines[i] != NULL);
+  const qv_tts *t = s->tts_engines[i];
+  const char *arch = s->voice_api.tts_architecture && t ? s->voice_api.tts_architecture(t)
+                                                        : "supertonic2";
+  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", arch, "lane", "tts",
+                           "device", tts_device(s, t), "capabilities", caps, "active", t != NULL);
+  if (s->voice_api.tts_resident_bytes && t && !strcmp(tts_device(s, t), "metal")) {
+    json_object_set_new(meta, "resident_gib",
+                        json_real((double)s->voice_api.tts_resident_bytes(s->tts_engines[i]) /
+                                  (double)(1ull << 30)));
+    json_object_set_new(meta, "planned_gib",
+                        json_real((double)s->voice_api.tts_planned_bytes(t) / (double)(1ull << 30)));
+  }
   return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", m->name, "object", "model",
                    "created", 0, "owned_by", "quench", "quench", meta);
 }
@@ -2864,7 +2902,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -3201,6 +3239,8 @@ int main(int argc, char **argv) {
       cfg.image_lane_lib = value;
     } else if (!strcmp(a, "--voice-lane-lib")) {
       cfg.voice_lane_lib = value;
+    } else if (!strcmp(a, "--tts-voice")) {
+      cfg.tts_voice = value;
     } else if (!strcmp(a, "--media-bin")) {
       cfg.media_bin = value;
     } else if (!strcmp(a, "--api-key"))
@@ -3461,7 +3501,10 @@ int main(int argc, char **argv) {
       return 1;
     }
     for (uint32_t i = 0; i < cfg.tts_model_count; ++i) {
-      s.tts_engines[i] = s.voice_api.tts_open(cfg.tts_models[i].dir, error, sizeof error);
+      s.tts_engines[i] =
+          s.voice_api.tts_open_voice
+              ? s.voice_api.tts_open_voice(cfg.tts_models[i].dir, cfg.tts_voice, error, sizeof error)
+              : s.voice_api.tts_open(cfg.tts_models[i].dir, error, sizeof error);
       if (!s.tts_engines[i]) {
         fprintf(stderr, "tts model %s: %s\n", cfg.tts_models[i].name, error);
         return 1;
@@ -3538,7 +3581,8 @@ int main(int argc, char **argv) {
             (double)(1ull << 30));
   }
   for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
-    say("tts lane ready: %s (cpu/onnx)", cfg.tts_models[i].name);
+    say("tts lane ready: %s (%s)", cfg.tts_models[i].name,
+        strcmp(tts_device(&s, s.tts_engines[i]), "metal") ? "cpu/onnx" : "metal, loads on first request");
   for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
     say("asr lane ready: %s (cpu/onnx)", cfg.asr_models[i].name);
   for (uint32_t i = 0; i < cfg.video_model_count; ++i)

@@ -62,4 +62,8 @@ typedef struct {
 } qt_gpu_stats;
 void qt_gpu_get_stats(const qt_gpu *g, qt_gpu_stats *out);
 
+// This process's Metal allocations on the default device and the device's
+// recommended working set, for admission before qt_gpu_open.
+void qt_gpu_device_memory(uint64_t *allocated, uint64_t *working_set);
+
 #endif

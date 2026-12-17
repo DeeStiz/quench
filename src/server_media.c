@@ -384,6 +384,13 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
   *(void **)&api->asr_close = dlsym(h, "qv_asr_close");
   *(void **)&api->asr_transcribe_wav = dlsym(h, "qv_asr_transcribe_wav");
   *(void **)&api->asr_result_free = dlsym(h, "qv_asr_result_free");
+  *(void **)&api->tts_open_voice = dlsym(h, "qv_tts_open_voice");
+  *(void **)&api->tts_synthesize_voice_wav = dlsym(h, "qv_tts_synthesize_voice_wav");
+  *(void **)&api->tts_device = dlsym(h, "qv_tts_device");
+  *(void **)&api->tts_architecture = dlsym(h, "qv_tts_architecture");
+  *(void **)&api->tts_resident_bytes = dlsym(h, "qv_tts_resident_bytes");
+  *(void **)&api->tts_planned_bytes = dlsym(h, "qv_tts_planned_bytes");
+  *(void **)&api->tts_unload = dlsym(h, "qv_tts_unload");
   if (!api->tts_open || !api->tts_close || !api->tts_synthesize_wav ||
       !api->tts_result_free || !api->asr_open || !api->asr_close ||
       !api->asr_transcribe_wav || !api->asr_result_free) {

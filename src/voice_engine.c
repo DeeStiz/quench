@@ -1,9 +1,12 @@
-// Reusable CPU/ONNX voice lane: Supertonic 2 TTS (44.1 kHz) + Qwen3-ASR 0.6B (16 kHz).
-// Runs 100% on CPU (0 GPU memory), so it executes concurrently with any LLM or
-// image/video GPU workload without budget eviction.
+// Voice lane: Supertonic 2 TTS (44.1 kHz, CPU/ONNX), Qwen3-TTS (24 kHz,
+// Metal talker + CPU codec, src/qwen3_tts_lane.c) and Qwen3-ASR 0.6B
+// (16 kHz, CPU/ONNX). Supertonic and ASR use no GPU memory; Qwen3-TTS
+// checks GPU headroom when it loads and can be unloaded (qv_tts_unload).
 #include "voice_engine.h"
 
 #include "fish_voice.h"
+#include "qwen3_tts.h"
+#include "qwen3_tts_lane.h"
 #include "qwen_asr.h"
 
 #include <ctype.h>
@@ -17,6 +20,7 @@
 
 struct qv_tts {
   fish_voice *voice;
+  qt_lane *native; // Qwen3-TTS instead of Supertonic
   pthread_mutex_t mu;
 };
 
@@ -157,9 +161,27 @@ static int encode_wav_pcm16(const float *pcm, size_t samples,
 }
 
 qv_tts *qv_tts_open(const char *model_dir, char *error, size_t err_size) {
+  return qv_tts_open_voice(model_dir, NULL, error, err_size);
+}
+
+qv_tts *qv_tts_open_voice(const char *model_dir, const char *voice_wav, char *error,
+                          size_t err_size) {
   if (!model_dir || !*model_dir) {
     set_error(error, err_size, "missing TTS model directory");
     return NULL;
+  }
+  if (qt_is_checkpoint(model_dir)) {
+    qv_tts *t = calloc(1, sizeof *t);
+    if (!t) {
+      set_error(error, err_size, "out of memory");
+      return NULL;
+    }
+    if (!(t->native = qt_lane_open(model_dir, voice_wav, error, err_size))) {
+      free(t);
+      return NULL;
+    }
+    pthread_mutex_init(&t->mu, NULL);
+    return t;
   }
   fish_voice *v = fish_voice_open(model_dir, 1);
   if (!v) {
@@ -183,18 +205,63 @@ void qv_tts_close(qv_tts *t) {
   if (!t)
     return;
   pthread_mutex_destroy(&t->mu);
-  fish_voice_close(t->voice);
+  qt_lane_close(t->native);
+  if (t->voice)
+    fish_voice_close(t->voice);
   free(t);
+}
+
+const char *qv_tts_device(const qv_tts *t) { return t && t->native ? "metal" : "cpu"; }
+const char *qv_tts_architecture(const qv_tts *t) {
+  return t && t->native ? "qwen3_tts" : "supertonic2";
+}
+uint64_t qv_tts_resident_bytes(qv_tts *t) {
+  return t && t->native ? qt_lane_resident_bytes(t->native) : 0;
+}
+uint64_t qv_tts_planned_bytes(const qv_tts *t) {
+  return t && t->native ? qt_lane_planned_bytes(t->native) : 0;
+}
+int qv_tts_unload(qv_tts *t) { return t && t->native ? qt_lane_unload(t->native) : 0; }
+
+static int native_synthesize(qv_tts *t, const char *text, const char *voice,
+                             qv_tts_result *out, char *error, size_t err_size) {
+  double start = now_s();
+  float *pcm = NULL;
+  size_t samples = 0;
+  uint32_t rate = 0;
+  int rc = qt_lane_synthesize(t->native, text, voice, &pcm, &samples, &rate, error, err_size);
+  if (rc == QT_LANE_NO_MEMORY)
+    return QV_TTS_NO_MEMORY;
+  if (rc == QT_LANE_BAD_REQUEST)
+    return QV_TTS_BAD_REQUEST;
+  if (rc)
+    return -1;
+  if (!samples || encode_wav_pcm16(pcm, samples, rate, &out->wav_data, &out->wav_len)) {
+    free(pcm);
+    return set_error(error, err_size, samples ? "WAV encoding failed" : "empty TTS output");
+  }
+  free(pcm);
+  out->sample_rate = rate;
+  out->duration_s = (double)samples / rate;
+  out->total_s = now_s() - start;
+  return 0;
 }
 
 int qv_tts_synthesize_wav(qv_tts *t, const char *text, qv_tts_result *out,
                           char *error, size_t err_size) {
+  return qv_tts_synthesize_voice_wav(t, text, NULL, out, error, err_size);
+}
+
+int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
+                                qv_tts_result *out, char *error, size_t err_size) {
   if (!t || !text || !out)
     return set_error(error, err_size, "invalid TTS request");
   memset(out, 0, sizeof *out);
   size_t raw_len = strlen(text);
   if (!raw_len || raw_len > 8192)
     return set_error(error, err_size, "input text must be 1..8192 bytes");
+  if (t->native)
+    return native_synthesize(t, text, voice, out, error, err_size);
 
   char *clean = malloc(raw_len + 1);
   if (!clean)

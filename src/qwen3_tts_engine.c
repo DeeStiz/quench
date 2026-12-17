@@ -20,6 +20,8 @@ struct qt_engine {
   uint32_t max_frames;
 };
 
+enum { QT_FRAMES_BASE = 40, QT_FRAMES_PER_ID = 8 };
+
 static int fail(char *error, size_t size, const char *fmt, ...) {
   if (error && size) {
     va_list ap;
@@ -171,6 +173,10 @@ int qt_engine_synthesize(qt_engine *e, const char *text, const qt_request *r, qt
   }
   free(ids);
   out->text_ids = (uint32_t)n;
+  // Without an explicit limit, stop a sample that never emits EOS at about
+  // twice the longest speech measured per text ID (4.6 frames each).
+  if (!r->max_frames && QT_FRAMES_BASE + QT_FRAMES_PER_ID * (uint32_t)n < limit)
+    limit = QT_FRAMES_BASE + QT_FRAMES_PER_ID * (uint32_t)n;
   out->prompt_rows = prompt.prefill_rows;
   double t1 = now();
   out->prompt_s = t1 - t0;

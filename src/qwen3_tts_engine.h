@@ -32,7 +32,7 @@ typedef struct {
   const float *xvector;  // Base: the voice (qt_engine_xvector)
   const char *speaker;   // CustomVoice: a spk_id name
   qt_sampling sampling;
-  uint32_t max_frames;   // 0: the engine's limit
+  uint32_t max_frames;   // 0: 40 + 8 per text ID, within the engine's limit
   // Optional: called on the decoding thread with each block of new 24 kHz
   // samples, in order, as soon as it is decoded. Non-zero stops the request.
   int (*on_audio)(const float *pcm, size_t samples, void *ctx);
