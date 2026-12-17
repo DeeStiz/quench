@@ -331,8 +331,9 @@ void qd_plan_close(qd_plan_context *c) {
 
 qd_arch qd_plan_arch(const qd_plan_context *c) { return c->arch; }
 
-// tune_device.m checkpointBytes: every *.safetensors in DIR, symlinks
-// followed; 0 when one is empty or unreadable (the server then keeps 65,536).
+// The checkpoint size the server's capacity rule uses: every *.safetensors
+// in DIR, symlinks followed; 0 when one is empty or unreadable (the server
+// then keeps 65,536).
 static uint64_t safetensors_bytes(const char *dir) {
   DIR *d = opendir(dir);
   if (!d)
@@ -354,6 +355,26 @@ static uint64_t safetensors_bytes(const char *dir) {
   }
   closedir(d);
   return total;
+}
+
+uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
+                                  const char *dflash_dir, int nvfp4,
+                                  const qd_hardware *hw) {
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
+  if (!pol->supports_tuning || !nvfp4 || !hw || !hw->unified)
+    return pol->default_capacity;
+  // It applies where the verified family's measured defaults do.
+  qd_gpu_support gpu;
+  qd_hardware_support(hw, &gpu);
+  if (!gpu.tuned)
+    return pol->default_capacity;
+  int dflash = dflash_dir && *dflash_dir;
+  uint64_t weights = safetensors_bytes(directory), draft = 0;
+  if (dflash)
+    draft = safetensors_bytes(dflash_dir);
+  if (!weights || (dflash && (!draft || draft > UINT64_MAX - weights)))
+    return pol->default_capacity;
+  return tune_context(hw->memory, hw->working_set, weights + draft, (tune_options){0});
 }
 
 static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_settings *s,
@@ -389,19 +410,9 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL};
   // quench-server's default for tuned families with NVFP4 KV (tune_context).
-  // It applies where the verified family's defaults do (tune_qwen4_capacity).
-  const qd_hardware *hw = o->hardware;
-  qd_gpu_support gpu = {0};
-  if (hw)
-    qd_hardware_support(hw, &gpu);
-  if (!o->capacity && pol->supports_tuning && s->nvfp4 && hw && hw->unified && gpu.tuned) {
-    uint64_t weights = safetensors_bytes(c->directory), draft = 0;
-    if (dflash)
-      draft = safetensors_bytes(o->dflash_dir);
-    if (weights && (!dflash || (draft && draft <= UINT64_MAX - weights)))
-      s->capacity = tune_context(hw->memory, hw->working_set, weights + draft,
-                                 (tune_options){0});
-  }
+  if (!o->capacity)
+    s->capacity = qd_plan_default_capacity(c->arch, c->directory, s->dflash_dir, s->nvfp4,
+                                           o->hardware);
   if (!s->capacity || s->capacity > QD_ENGINE_MAX_CAPACITY)
     return fail(error, size, "capacity must be 1 to %u", QD_ENGINE_MAX_CAPACITY);
   if (!s->chunk || s->chunk > 2048)

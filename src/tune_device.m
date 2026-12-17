@@ -52,37 +52,6 @@ static NSDictionary *hardware(void) {
   };
 }
 
-static uint64_t checkpointBytes(NSString *dir) {
-  NSFileManager *fm = NSFileManager.defaultManager;
-  uint64_t total = 0;
-  for (NSString *file in [fm contentsOfDirectoryAtPath:dir error:nil]) {
-    if (![file hasSuffix:@".safetensors"]) continue;
-    NSString *path = [dir stringByAppendingPathComponent:file];
-    uint64_t bytes = [fm attributesOfItemAtPath:path.stringByResolvingSymlinksInPath
-                                          error:nil].fileSize;
-    if (!bytes || bytes > UINT64_MAX - total) return 0;
-    total += bytes;
-  }
-  return total;
-}
-
-uint32_t tune_qwen4_capacity(const char *model, const char *draft, tune_options o) {
-  @autoreleasepool {
-    if (o.disabled || o.policy == MEMORY) return 65536;
-    NSDictionary *hw = hardware();
-    if (![hw[@"apple10"] boolValue] || ![hw[@"unified"] boolValue]) return 65536;
-    uint64_t weights = checkpointBytes(@(model));
-    if (!weights) return 65536;
-    if (draft && *draft) {
-      uint64_t extra = checkpointBytes(@(draft));
-      if (!extra || extra > UINT64_MAX - weights) return 65536;
-      weights += extra;
-    }
-    return tune_context([hw[@"memory"] unsignedLongLongValue],
-                        [hw[@"working_set"] unsignedLongLongValue], weights, o);
-  }
-}
-
 static NSString *directory(void) {
   const char *home = getenv("HOME");
   return home && *home

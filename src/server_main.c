@@ -3,7 +3,7 @@
 // quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
 //   [--api-key KEY | --api-key-file PATH] [--capacity [NAME=]N]
 //   [--no-reuse] [--park N (8)] [--park-gib [NAME=]GIB] [--keep-warm S (300)]
-//   [--metallib PATH]
+//   [--metallib PATH] [--allow-overcommit] [--plan]
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models,
@@ -25,6 +25,9 @@
 #include "server_media.h"
 #include "vision_input.h"
 #include "engine.h"
+#include "hardware.h"
+#include "model_plan.h"
+#include "server_plan.h"
 #include "tuning.h"
 
 #include <arpa/inet.h>
@@ -68,6 +71,7 @@ typedef struct {
 typedef struct {
   _Atomic(qd_arch) arch; // set at startup, or on first use for a late alternate
   cache_settings cache;
+  int capacity_set; // --capacity named it; otherwise cache.capacity is the default
   qv_connector vision;
   uint64_t est_bytes;
   char dir[PATH_MAX];
@@ -103,6 +107,11 @@ typedef struct {
   double gpu_budget_gib; // 0 = strict exclusive, >0 = co-resident budget
   int gpu_budget_set;
   int reuse, omlx_tool_descriptions, strict_model, cache_tokenizers, no_dspark;
+  // Memory planning (server_plan.h): load a model the plan says cannot fit,
+  // and --plan with the Mac it may simulate.
+  int allow_overcommit, plan_only;
+  double plan_memory_gib;
+  long plan_gpu_family;
   uint32_t park;   // conversations kept in host memory
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
   // A negative temperature, top_p or top_k means unset. Presence may
@@ -209,6 +218,7 @@ static const char *status_text(int status) {
   case 404: return "Not Found";
   case 413: return "Payload Too Large";
   case 500: return "Internal Server Error";
+  case 503: return "Service Unavailable";
   default: return "Error";
   }
 }
@@ -751,9 +761,70 @@ typedef struct {
   int video_has_mlx_q4[MAX_VIDEO_MODELS];
   int video_has_mlx_q6[MAX_VIDEO_MODELS];
   int video_has_upscaler[MAX_VIDEO_MODELS];
+  // Memory plans per LLM (server_plan.h), made off the request path or on a
+  // switch. plan_lock guards plans and plan_ready; hardware is set once.
+  pthread_mutex_t plan_lock;
+  qd_hardware hardware;
+  int hardware_known;
+  qs_model_plan plans[MAX_MODELS];
+  uint8_t plan_ready[MAX_MODELS];
 } server;
 
 static int timer_stop;
+
+// Slot i as reopen() opens it, for the memory planner.
+static qs_model plan_request(const config *cfg, uint32_t i) {
+  const model_slot *m = &cfg->models[i];
+  return (qs_model){.name = m->name,
+                    .directory = m->dir,
+                    .dflash_dir = m->dflash,
+                    .arch = m->arch,
+                    .capacity = m->cache.capacity,
+                    .capacity_default = !m->capacity_set,
+                    .chunk = cfg->chunk,
+                    .kv_nvfp4 = m->cache.kv_cache_q4,
+                    .no_dspark = cfg->no_dspark,
+                    .no_tune = cfg->tune.disabled || cfg->tune.policy == MEMORY};
+}
+
+// Slot i's plan: the cached one, or made now from config.json and the
+// safetensors headers, outside the lock. An alternate whose family is not
+// known yet is planned again once it is.
+static void slot_plan(server *s, uint32_t i, qs_model_plan *out) {
+  pthread_mutex_lock(&s->plan_lock);
+  int ready = s->plan_ready[i];
+  if (ready)
+    *out = s->plans[i];
+  pthread_mutex_unlock(&s->plan_lock);
+  if (ready)
+    return;
+  qs_model m = plan_request(s->cfg, i);
+  qs_plan_model(&m, s->hardware_known ? &s->hardware : NULL, out);
+  if (m.arch == QD_ARCH_UNKNOWN)
+    return;
+  pthread_mutex_lock(&s->plan_lock);
+  s->plans[i] = *out;
+  s->plan_ready[i] = 1;
+  pthread_mutex_unlock(&s->plan_lock);
+}
+
+// Plans the alternates off the request path, so /v1/models can report their
+// memory without reading a checkpoint, and warns about any a switch would
+// refuse.
+static void *plan_alternates(void *ctx) {
+  server *s = ctx;
+  for (uint32_t i = 1; i < s->cfg->model_count; ++i) {
+    if (s->cfg->models[i].arch == QD_ARCH_UNKNOWN)
+      continue;
+    qs_model_plan plan;
+    qs_decision fit;
+    slot_plan(s, i, &plan);
+    qs_decide(&plan, &s->hardware, 0, 0, s->cfg->allow_overcommit, &fit);
+    if (fit.action != QS_LOAD)
+      say("warning: %s", fit.message);
+  }
+  return NULL;
+}
 
 static void update_llm_meta(server *s) {
   pthread_mutex_lock(&s->meta_lock);
@@ -892,6 +963,8 @@ static int tokenizer_mismatch(const model_slot *m, const qt_tokenizer *t,
   return -1;
 }
 
+// Makes slot idx the active model. 0, -1 when it cannot be loaded, or -2
+// when its memory plan does not fit and nothing was closed.
 static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   if (idx == s->active && s->engine && s->tokenizer)
     return 0;
@@ -917,6 +990,32 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
       return -1;
     }
     ((model_slot *)m)->arch = arch;
+  }
+  if (idx != s->active) {
+    // Plan before anything is closed: a model that cannot fit beside what the
+    // other lanes hold is refused while the current one keeps serving. The
+    // caller holds the LLM lane, so the coordinator has already evicted what
+    // its budget does not allow beside this model.
+    qs_model_plan plan;
+    qs_decision fit;
+    ql_snapshot snap;
+    slot_plan(s, idx, &plan);
+    ql_get_snapshot(&s->lanes, &snap);
+    uint64_t resident = 0;
+    for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
+      if (lane != QL_LANE_LLM)
+        resident += snap.lanes[lane].resident_bytes;
+    qs_decide(&plan, &s->hardware, resident, 0, s->cfg->allow_overcommit, &fit);
+    if (fit.action == QS_REFUSE) {
+      snprintf(error, err_size, "%s", fit.message);
+      say("refused: %s", fit.message);
+      return -2;
+    }
+    if (fit.action == QS_WARN)
+      say("warning: %s", fit.message);
+    char line[1024];
+    qs_plan_line(&plan, &s->hardware, line, sizeof line);
+    say("%s", line);
   }
   int hit = s->cached[idx] != NULL;
   qt_tokenizer *candidate = hit ? s->cached[idx] : qt_open(m->dir, error, err_size);
@@ -985,8 +1084,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
                         const char *requested, uint32_t target, int overlapped) {
   json_t *messages = json_object_get(body, "messages");
   char error[512];
-  if (switch_model(s, target, error, sizeof error)) {
-    respond_error(c, 500, "server_error", NULL, error);
+  int switched = switch_model(s, target, error, sizeof error);
+  if (switched) {
+    respond_error(c, switched == -2 ? 503 : 500, "server_error",
+                  switched == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
   json_t *tools = json_object_get(body, "tools");
@@ -2254,6 +2355,17 @@ static json_t *model_json(server *s, uint32_t i) {
                                      active ? dflash_cap : 8));
   if (active && draft[0])
     json_object_set_new(meta, "draft_mode", json_string(draft));
+  // The cached plan only: a model not planned yet has no "memory" until
+  // plan_alternates or a switch reaches it.
+  qs_model_plan plan;
+  pthread_mutex_lock(&s->plan_lock);
+  int planned = s->plan_ready[i];
+  if (planned)
+    plan = s->plans[i];
+  pthread_mutex_unlock(&s->plan_lock);
+  json_t *memory = planned ? qs_memory_json(&plan, &s->hardware) : NULL;
+  if (memory)
+    json_object_set_new(meta, "memory", memory);
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)m->cache.capacity, "max_model_len",
@@ -2418,7 +2530,8 @@ static void load_model(server *s, connection *c, const request *r) {
              s->engine ? s->cfg->models[s->active].est_bytes : 0,
              s->engine != NULL);
   if (rc) {
-    respond_error(c, 500, "server_error", NULL, error);
+    respond_error(c, rc == -2 ? 503 : 500, "server_error",
+                  rc == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
   respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", model_json(s, target),
@@ -2536,7 +2649,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -2617,6 +2730,65 @@ static int cache_value(cache_settings *cache, enum cache_key key, const char *va
   return 0;
 }
 
+// --plan: every LLM's memory plan and the decision the server would take at
+// startup, as JSON on stdout with the log lines on stderr. Opens no model,
+// lane or stage device. Status 1 when the server would refuse to start.
+static int print_plan(server *s) {
+  const config *cfg = s->cfg;
+  const qd_hardware *hw = &s->hardware;
+  json_t *models = json_array();
+  int starts = 1;
+  for (uint32_t i = 0; i < cfg->model_count; ++i) {
+    qs_model_plan plan;
+    qs_decision fit;
+    char line[1024];
+    slot_plan(s, i, &plan);
+    qs_decide(&plan, hw, 0, i == 0, cfg->allow_overcommit, &fit);
+    qs_plan_line(&plan, hw, line, sizeof line);
+    fprintf(stderr, "%s\n", line);
+    if (fit.action != QS_LOAD)
+      fprintf(stderr, "%s%s\n", fit.action == QS_WARN || i ? "warning: " : "", fit.message);
+    if (!i && fit.action == QS_REFUSE)
+      starts = 0;
+    if (!i && cfg->models[0].arch == QD_ARCH_UNKNOWN) {
+      // A real start stops here too: the primary must be a supported family.
+      char why[1024];
+      qd_detect_arch(cfg->models[0].dir, why, sizeof why);
+      fprintf(stderr, "%s\n", why);
+      starts = 0;
+    }
+    json_t *entry = qs_plan_json(&plan, hw, &fit);
+    if (entry) {
+      json_object_set_new(entry, "role", json_string(i ? "alternate" : "primary"));
+      json_object_set_new(entry, "architecture", json_string(qd_arch_name(cfg->models[i].arch)));
+    }
+    json_array_append_new(models, entry ? entry : json_null());
+  }
+  // The stage device's own verdict on the GPU (qd_hardware_support): a real
+  // start stops in stage_open on a GPU it refuses.
+  qd_gpu_support gpu = {.status = QD_GPU_UNCHECKED};
+  if (s->hardware_known && cfg->model_count) {
+    qd_hardware_support(hw, &gpu);
+    fprintf(stderr, "%s\n", gpu.summary);
+    if (gpu.status == QD_GPU_UNSUPPORTED)
+      starts = 0;
+  }
+  json_t *out = json_pack(
+      "{s:b,s:b,s:b,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s,s:s,s:s},s:o}", "starts", starts,
+      "allow_overcommit", cfg->allow_overcommit, "hardware_known", s->hardware_known, "hardware",
+      "memory", (json_int_t)hw->memory, "working_set",
+      (json_int_t)(s->hardware_known ? qd_hardware_gpu_limit(hw) : 0), "max_buffer",
+      (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
+      hw->measured, "simulated", hw->simulated, "gpu", hw->gpu, "gpu_support",
+      qd_gpu_status_name(gpu.status), "gpu_summary", gpu.summary, "models", models);
+  if (out) {
+    json_dumpf(out, stdout, JSON_INDENT(1));
+    puts("");
+  }
+  json_decref(out);
+  return starts ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2)
     return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
@@ -2693,6 +2865,14 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(a, "--no-reuse")) {
       cfg.reuse = 0;
+      continue;
+    }
+    if (!strcmp(a, "--allow-overcommit")) {
+      cfg.allow_overcommit = 1;
+      continue;
+    }
+    if (!strcmp(a, "--plan")) {
+      cfg.plan_only = 1;
       continue;
     }
     if (!strcmp(a, "--image-staged")) {
@@ -2776,6 +2956,12 @@ int main(int argc, char **argv) {
         qd_model_dir(value, slot->dir, sizeof slot->dir);
         default_model_name(slot->dir, slot->name, sizeof slot->name);
       }
+    } else if (!strcmp(a, "--plan-memory-gib")) {
+      if (parse_real(value, 0.0625, 16384, &cfg.plan_memory_gib))
+        return usage_exit("invalid --plan-memory-gib");
+    } else if (!strcmp(a, "--plan-gpu-family")) {
+      if (parse_int(value, 1, 64, &cfg.plan_gpu_family))
+        return usage_exit("invalid --plan-gpu-family");
     } else if (!strcmp(a, "--gpu-budget-gib")) {
       if (parse_real(value, 0, 1024, &cfg.gpu_budget_gib))
         return usage_exit("invalid --gpu-budget-gib");
@@ -2874,6 +3060,29 @@ int main(int argc, char **argv) {
       return usage_exit("--dflash-max-rows requires a unique DFlash2 model");
     m->dflash_max_rows = (uint32_t)(n[0] - '0');
   }
+  if (!cfg.plan_only && (cfg.plan_memory_gib > 0 || cfg.plan_gpu_family))
+    return usage_exit("--plan-memory-gib and --plan-gpu-family require --plan");
+  // This Mac's memory and Metal limits (no stage device, nothing allocated),
+  // or the Mac --plan was asked to assume. A Decision-only server has no LLM
+  // to plan and still starts without touching Metal.
+  qd_hardware hardware = {0};
+  int hardware_known = 0;
+  if (cfg.plan_memory_gib > 0) {
+    qd_hardware_assume(&hardware, (uint64_t)(cfg.plan_memory_gib * (double)(1ull << 30)));
+    hardware_known = 1;
+  } else if (cfg.model_count) {
+    hardware_known = !qd_hardware_probe(&hardware);
+  }
+  if (cfg.plan_gpu_family && (uint32_t)cfg.plan_gpu_family != hardware.apple_family) {
+    // Another Mac's GPU, as quench check --gpu-family: on this machine's
+    // measurements it is a simulation, and this machine's own Metal and
+    // macOS capabilities go back to unknown.
+    hardware.apple_family = (uint32_t)cfg.plan_gpu_family;
+    hardware.simulated = hardware.measured;
+    hardware.unified = 1;
+    hardware.metal4 = QD_HW_UNKNOWN;
+    hardware.os_major = hardware.os_minor = 0;
+  }
   signal(SIGPIPE, SIG_IGN);
   char error[512];
   // Config detection reads no weight payloads. A missing alternate is
@@ -2907,10 +3116,13 @@ int main(int argc, char **argv) {
     }
     if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])
       slot->cache.kv_cache_q4 = tune_default_nvfp4();
-    if (!slot->cache.capacity)
-      slot->cache.capacity = pol->supports_tuning && slot->cache.kv_cache_q4
-                                 ? tune_qwen4_capacity(slot->dir, slot->dflash, cfg.tune)
-                                 : pol->default_capacity;
+    // The default is the planner's one copy of the rule (65,536, or 131,072
+    // for an eligible Qwen4 with NVFP4 KV). A plan never lowers it.
+    slot->capacity_set = slot->cache.capacity != 0;
+    if (!slot->capacity_set) {
+      qs_model request = plan_request(&cfg, i);
+      slot->cache.capacity = qs_default_capacity(&request, hardware_known ? &hardware : NULL);
+    }
     slot->vision = qv_probe(slot->arch, slot->dir);
     const char *backend = getenv("QUENCH_VISION_BACKEND");
     slot->vision.metal = !backend || strcmp(backend, "cpu");
@@ -2943,9 +3155,30 @@ int main(int argc, char **argv) {
        cfg.video_model_count || cfg.decision_model.dir[0]) &&
       !cfg.parallel)
     cfg.parallel = 4;
-  server s = {.cfg = &cfg, .active = 0};
+  server s = {.cfg = &cfg, .active = 0, .hardware = hardware, .hardware_known = hardware_known};
   pthread_mutex_init(&s.meta_lock, NULL);
   pthread_mutex_init(&s.decision_lock, NULL);
+  pthread_mutex_init(&s.plan_lock, NULL);
+  if (cfg.plan_only)
+    return print_plan(&s);
+  // Plan the primary before anything is opened. Only an explicit --capacity
+  // the plan says cannot fit stops the start; a default that does not fit is
+  // kept with a warning, and a model without a plan opens as before.
+  if (cfg.model_count && cfg.models[0].arch != QD_ARCH_UNKNOWN) {
+    qs_model_plan plan;
+    qs_decision fit;
+    char line[1024];
+    slot_plan(&s, 0, &plan);
+    qs_decide(&plan, &s.hardware, 0, 1, cfg.allow_overcommit, &fit);
+    qs_plan_line(&plan, &s.hardware, line, sizeof line);
+    say("%s", line);
+    if (fit.action == QS_REFUSE) {
+      fprintf(stderr, "%s\n", fit.message);
+      return 1;
+    }
+    if (fit.action == QS_WARN)
+      say("warning: %s", fit.message);
+  }
   if (cfg.decision_model.dir[0]) {
     s.classifier = decision_open(cfg.decision_model.dir, error, sizeof error);
     if (!s.classifier) {
@@ -3077,7 +3310,8 @@ int main(int argc, char **argv) {
     say("serving Decision %s (%s, %d tokens) on http://%s:%d/v1/systemone",
         cfg.decision_model.name, cfg.decision_cpu ? "CPU" : "Metal", DECISION_CONTEXT, host, port);
   worker_args work = {&s, listener};
-  pthread_t timer;
+  pthread_t timer, planner;
+  int planning = cfg.model_count > 1 && !pthread_create(&planner, NULL, plan_alternates, &s);
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
     say("cannot start keep-warm timer");
     return 1;
@@ -3096,6 +3330,8 @@ int main(int argc, char **argv) {
     ql_wake_all(&s.lanes);
     pthread_join(timer, NULL);
   }
+  if (planning)
+    pthread_join(planner, NULL);
   for (uint32_t i = 0; i < cfg.image_model_count; ++i)
     if (s.image_engines[i])
       s.image_api.close(s.image_engines[i]);
@@ -3114,6 +3350,7 @@ int main(int argc, char **argv) {
   ql_destroy(&s.lanes);
   pthread_mutex_destroy(&s.meta_lock);
   pthread_mutex_destroy(&s.decision_lock);
+  pthread_mutex_destroy(&s.plan_lock);
   decision_close(s.classifier);
   if (cfg.cache_tokenizers) {
     for (uint32_t i = 0; i < cfg.model_count; ++i)
