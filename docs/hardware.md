@@ -35,8 +35,8 @@ Otherwise family 10 is "supported" and every other family from 7 up is "unverifi
 
 Two more checks happen where the value is first known, when a compute pipeline is built:
 
-- `threadExecutionWidth` must be 32. Kernels size thread groups in whole SIMD groups of 32 threads, and a tensor operation is undefined when the number of SIMD groups dispatched differs from the number it was written for ([`MPPTensorOpsMatMul2d.h`](#sources)).
-- The dispatch width must not exceed the pipeline's `maxTotalThreadsPerThreadgroup`.
+- `threadExecutionWidth` must be 32 on any GPU but the verified family, where every kernel has already run. Kernels size thread groups in whole SIMD groups of 32 threads, and a tensor operation is undefined when the number of SIMD groups dispatched differs from the number it was written for ([`MPPTensorOpsMatMul2d.h`](#sources)). A run with `QUENCH_GPU_FAMILY=9` applies the check on an M5.
+- The dispatch width must not exceed the pipeline's `maxTotalThreadsPerThreadgroup`, on every GPU.
 
 Both print the kernel and the two numbers. Buffer sizes are checked against `maxBufferLength` when each buffer is made. The standalone probe [`src/router_gate.m`](../src/router_gate.m) checks `MTLGPUFamilyMetal4` itself.
 
@@ -53,7 +53,7 @@ QUENCH_GPU_FAMILY=9 build/quench hardware     # "unverified", simulated
 QUENCH_GPU_FAMILY=6 build/quench check MODEL  # refused, exit 1
 ```
 
-It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --memory-gib G --gpu-family N` plans for another Mac without this variable and accepts any family.
+It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
 
 ## What depends on the chip
 

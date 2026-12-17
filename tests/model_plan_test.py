@@ -389,6 +389,15 @@ class Check(unittest.TestCase):
                            text=True)
         self.assertIn("GPU not checked", r.stdout)
         self.assertIn("--gpu-family", r.stdout)
+        # Without --memory-gib the family is still another Mac's: this
+        # machine's own GPU, Metal and macOS are not held against it (a Linux
+        # host has none).
+        for family, status, code in (("6", "unsupported", 1), ("9", "unverified", 0),
+                                     ("10", "supported", 0), ("12", "unverified", 0)):
+            plan, _ = self.check(model, "--gpu-family", family, code=code)
+            self.assertEqual((plan["gpu"], plan["hardware"]["apple_family"]),
+                             (status, int(family)), family)
+            self.assertTrue(plan["hardware"]["measured"])
 
     def test_small_macs_keep_room(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)

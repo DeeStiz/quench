@@ -281,9 +281,15 @@ int quench_check_main(int argc, char **argv) {
     return 3;
   }
   if (family && family != hw.apple_family) {
-    // Another Mac's GPU: on this machine's measurements it is a simulation.
+    // Another Mac's GPU. On this machine's measurements it is a simulation:
+    // the memory figures stay, and this machine's own Metal and macOS
+    // capabilities, which are not that Mac's, go back to unknown.
     hw.apple_family = family;
     hw.simulated = hw.measured;
+    hw.unified = 1;
+    hw.metal4 = QD_HW_UNKNOWN;
+    hw.os_major = hw.os_minor = 0;
+    hw.max_threads = hw.threadgroup_memory = 0;
   }
   o.hardware = &hw;
 

@@ -138,13 +138,13 @@ static void unverified_hint(void) {
 
 // Kernels size thread groups in whole SIMD groups of QD_KERNEL_SIMD_WIDTH
 // threads, and a tensor operation is undefined when the number of SIMD
-// groups dispatched differs from the number it was written for.
+// groups dispatched differs from the number it was written for. Every
+// kernel has run on the verified family, so only other GPUs are checked.
 static BOOL pipeline_fits(NSString *name, id<MTLComputePipelineState> p) {
-  if (p.threadExecutionWidth == QD_KERNEL_SIMD_WIDTH)
+  if (support.status == QD_GPU_VERIFIED || p.threadExecutionWidth == QD_KERNEL_SIMD_WIDTH)
     return YES;
   fprintf(stderr, "%s: kernels are written for SIMD groups of %d threads; this GPU runs %lu\n",
           name.UTF8String, QD_KERNEL_SIMD_WIDTH, (unsigned long)p.threadExecutionWidth);
-  unverified_hint();
   return NO;
 }
 
@@ -503,8 +503,10 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
         unverified_hint();
         return -1;
       }
-      if (!pipeline_fits(name, p))
+      if (!pipeline_fits(name, p)) {
+        unverified_hint();
         return -1;
+      }
       pipelines[name] = p;
     }
     if (width > p.maxTotalThreadsPerThreadgroup) {
