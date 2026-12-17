@@ -97,7 +97,7 @@ reasoning-bench-test:
 tokenizer-test: build/tokenizer_cli
 	$(PYTHON) tests/tokenizer_test.py $(MODEL) build/tokenizer_cli
 
-# quench check's GPU verdicts (mk/model_plan.mk runs it).
+# The GPU capability verdicts (mk/model_plan.mk runs it).
 build/hardware_test: $(OBJ)/tests/hardware_test.o $(OBJ)/src/hardware_common.o
 	$(CC) $(LDFLAGS) $^ -o $@
 
@@ -180,7 +180,10 @@ STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/we
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/bind_layout.c src/model_family.c src/adapter.c src/scratch_pool.c
+# The stage device takes its go/no-go from the hardware capability layer
+# (src/hardware_common.c), so every link with stage_device.o needs both.
+STAGE_HARDWARE := $(OBJ)/src/hardware_common.o $(OBJ)/src/hardware_apple.o
+ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/bind_layout.c src/model_family.c src/adapter.c src/scratch_pool.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A

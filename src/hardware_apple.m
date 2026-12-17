@@ -5,11 +5,15 @@
 
 #include <string.h>
 
-int qd_hardware_probe(qd_hardware *h) {
+int qd_hardware_probe_device(qd_hardware *h, void *metal_device) {
   @autoreleasepool {
+    id<MTLDevice> gpu = (__bridge id<MTLDevice>)metal_device;
+    NSProcessInfo *host = NSProcessInfo.processInfo;
     memset(h, 0, sizeof *h);
-    h->memory = NSProcessInfo.processInfo.physicalMemory;
-    id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+    h->memory = host.physicalMemory;
+    NSOperatingSystemVersion os = host.operatingSystemVersion;
+    h->os_major = (uint16_t)MIN(os.majorVersion, UINT16_MAX);
+    h->os_minor = (uint16_t)MIN(os.minorVersion, UINT16_MAX);
     if (!gpu) {
       h->measured = h->memory != 0; // measured: no Metal device
       return h->memory ? 0 : -1;
@@ -23,7 +27,18 @@ int qd_hardware_probe(qd_hardware *h) {
     for (uint32_t n = 1; n <= 32; ++n)
       if ([gpu supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + (NSInteger)n - 1)])
         h->apple_family = n;
+    h->metal4 = [gpu supportsFamily:MTLGPUFamilyMetal4] ? QD_HW_YES : QD_HW_NO;
+    h->max_threads = (uint32_t)MIN(gpu.maxThreadsPerThreadgroup.width, UINT32_MAX);
+    h->threadgroup_memory = (uint32_t)MIN(gpu.maxThreadgroupMemoryLength, UINT32_MAX);
     h->measured = 1;
+    qd_hardware_apply_override(h);
     return 0;
+  }
+}
+
+int qd_hardware_probe(qd_hardware *h) {
+  @autoreleasepool {
+    id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+    return qd_hardware_probe_device(h, (__bridge void *)gpu);
   }
 }

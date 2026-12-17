@@ -389,9 +389,12 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL};
   // quench-server's default for tuned families with NVFP4 KV (tune_context).
+  // It applies where the verified family's defaults do (tune_qwen4_capacity).
   const qd_hardware *hw = o->hardware;
-  if (!o->capacity && pol->supports_tuning && s->nvfp4 && hw && hw->unified &&
-      qd_hardware_runs_engine(hw) == 1) {
+  qd_gpu_support gpu = {0};
+  if (hw)
+    qd_hardware_support(hw, &gpu);
+  if (!o->capacity && pol->supports_tuning && s->nvfp4 && hw && hw->unified && gpu.tuned) {
     uint64_t weights = safetensors_bytes(c->directory), draft = 0;
     if (dflash)
       draft = safetensors_bytes(o->dflash_dir);

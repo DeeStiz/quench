@@ -1,5 +1,6 @@
 // Native first-run calibration. Profiles contain numeric choices, never code.
 #include "adapter.h"
+#include "hardware.h"
 #include "tuning.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -14,6 +15,25 @@ static NSString *digest(NSData *data) {
   return s;
 }
 
+static void gpuSupport(id<MTLDevice> gpu, qd_hardware *hw, qd_gpu_support *support) {
+  qd_hardware_probe_device(hw, (__bridge void *)gpu);
+  qd_hardware_support(hw, support);
+}
+
+// Whether the defaults measured on the verified GPU family apply here: the
+// kernel calibration profiles and the 131,072-position default. Taken from
+// the capability layer (src/hardware_common.c), which QUENCH_GPU_FAMILY can
+// lower to simulate an older GPU.
+static BOOL tunedDefaults(id<MTLDevice> gpu) {
+  qd_hardware hw;
+  qd_gpu_support support;
+  gpuSupport(gpu, &hw, &support);
+  return support.tuned != 0;
+}
+
+// This record is hashed into the profile key (keyFor) and saved in each
+// profile. Adding, renaming or retyping a key orphans every saved profile,
+// so "apple10" keeps its name: it is true where tunedDefaults is.
 static NSDictionary *hardware(void) {
   id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
   NSProcessInfo *host = NSProcessInfo.processInfo;
@@ -27,7 +47,7 @@ static NSDictionary *hardware(void) {
     @"max_buffer" : @(gpu.maxBufferLength),
     @"threadgroup_memory" : @(gpu.maxThreadgroupMemoryLength),
     @"threads" : @(gpu.maxThreadsPerThreadgroup.width),
-    @"apple10" : @([gpu supportsFamily:MTLGPUFamilyApple10]),
+    @"apple10" : @(tunedDefaults(gpu)),
     @"os" : host.operatingSystemVersionString
   };
 }
@@ -511,7 +531,20 @@ static NSDictionary *modelTune(NSString *model, NSString *key, BOOL deep,
 int tune_command(int argc, char **argv) {
   @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "hardware")) {
-      printJSON(hardware(), stdout);
+      // The profile record, plus the engine's verdict on this GPU.
+      NSMutableDictionary *report = [hardware() mutableCopy];
+      qd_hardware hw;
+      qd_gpu_support support;
+      gpuSupport(MTLCreateSystemDefaultDevice(), &hw, &support);
+      report[@"support"] = @{
+        @"apple_family" : @(hw.apple_family),
+        @"generation" : @(support.generation),
+        @"metal4" : hw.metal4 == QD_HW_YES ? @YES : @NO,
+        @"simulated" : hw.simulated ? @YES : @NO,
+        @"status" : @(qd_gpu_status_name(support.status)),
+        @"summary" : @(support.summary)
+      };
+      printJSON(report, stdout);
       return 0;
     }
     BOOL nvfp4 = tune_default_nvfp4();
