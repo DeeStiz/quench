@@ -80,3 +80,4 @@ tests/graph_scratch_test.c
 src/qwen3_tts.h
 src/qwen3_tts_config.c
 tests/qwen3_tts_config_test.c
+mk/qwen3_tts_config.mk

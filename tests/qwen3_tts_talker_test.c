@@ -43,9 +43,14 @@ static void *load(const char *dir, const char *name, size_t *bytes) {
   return p;
 }
 
+// Relative L2 error; infinite when either side has a NaN or infinity, so a
+// bad native row or reference dump fails the tolerance instead of vanishing
+// from a max (NaN compares false).
 static double rel_l2(const float *a, const float *b, size_t n) {
   double num = 0, den = 0;
   for (size_t i = 0; i < n; ++i) {
+    if (!isfinite(a[i]) || !isfinite(b[i]))
+      return INFINITY;
     double d = (double)a[i] - b[i];
     num += d * d, den += (double)b[i] * b[i];
   }
