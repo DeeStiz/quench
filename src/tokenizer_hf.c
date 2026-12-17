@@ -46,8 +46,93 @@ static int gemma_layout(json_t *root) {
          json_is_false(json_object_get(split, "invert"));
 }
 
+static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *error,
+                     size_t size);
+
 int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
                        size_t size) {
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!root || !json_is_object(root)) {
+    json_decref(root);
+    return qt_fail(error, size, "cannot parse %s: %s", path,
+                root ? "not an object" : je.text);
+  }
+  return load_root(t, root, path, error, size);
+}
+
+// A Qwen2 tokenizer shipped as vocab.json + merges.txt (+ the added tokens of
+// tokenizer_config.json) with no tokenizer.json: the same NFC normalizer,
+// pretokenizer regex and ByteLevel BPE that Qwen2TokenizerFast builds from
+// those files, assembled as a tokenizer.json object for load_root.
+int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
+                         size_t size) {
+  char path[4096];
+  json_error_t je;
+  snprintf(path, sizeof path, "%s/vocab.json", directory);
+  json_t *vocab = json_load_file(path, 0, &je);
+  if (!json_is_object(vocab)) {
+    json_decref(vocab);
+    return qt_fail(error, size, "cannot parse %s", path);
+  }
+  snprintf(path, sizeof path, "%s/merges.txt", directory);
+  FILE *f = fopen(path, "rb");
+  json_t *merges = json_array();
+  if (!f || !merges) {
+    if (f)
+      fclose(f);
+    json_decref(vocab);
+    json_decref(merges);
+    return qt_fail(error, size, "cannot read %s", path);
+  }
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t n;
+  int bad = 0;
+  while (!bad && (n = getline(&line, &cap, f)) > 0) {
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+      line[--n] = 0;
+    if (!n || !strncmp(line, "#version", 8))
+      continue;
+    bad = json_array_append_new(merges, json_string(line)) != 0;
+  }
+  free(line);
+  fclose(f);
+  json_t *added = json_array();
+  snprintf(path, sizeof path, "%s/tokenizer_config.json", directory);
+  json_t *config = json_load_file(path, 0, &je);
+  const char *key;
+  json_t *val;
+  json_object_foreach(json_object_get(config, "added_tokens_decoder"), key, val) {
+    json_t *a = json_deep_copy(val);
+    bad |= !a || json_object_set_new(a, "id", json_integer(strtoll(key, NULL, 10))) ||
+           json_array_append_new(added, a);
+  }
+  json_decref(config);
+  static const char regex[] =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}|"
+    " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+  json_t *root = bad ? NULL : json_pack(
+      "{s:{s:s},s:{s:s,s:[{s:s,s:{s:s},s:s,s:b},{s:s,s:b,s:b,s:b}]},s:{s:s,s:o,s:o},s:o}",
+      "normalizer", "type", "NFC",
+      "pre_tokenizer", "type", "Sequence", "pretokenizers",
+      "type", "Split", "pattern", "Regex", regex, "behavior", "Isolated", "invert", 0,
+      "type", "ByteLevel", "add_prefix_space", 0, "trim_offsets", 1, "use_regex", 0,
+      "model", "type", "BPE", "vocab", vocab, "merges", merges,
+      "added_tokens", added);
+  if (!root) {
+    if (bad) {
+      json_decref(vocab);
+      json_decref(merges);
+      json_decref(added);
+    }
+    return qt_fail(error, size, "%s: cannot assemble the tokenizer", directory);
+  }
+  return load_root(t, root, directory, error, size);
+}
+
+static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *error,
+                     size_t size) {
   // Build GPT-2 ByteLevel unicode-to-byte inverse table (codepoints 0..323).
   int16_t u2b[324];
   for (int i = 0; i < 324; ++i)
@@ -64,13 +149,6 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
     if (!present[b])
       u2b[extra++] = (int16_t)b;
 
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  if (!root || !json_is_object(root)) {
-    json_decref(root);
-    return qt_fail(error, size, "cannot parse %s: %s", path,
-                root ? "not an object" : je.text);
-  }
   json_t *model = json_object_get(root, "model");
   json_t *vocab = json_is_object(model) ? json_object_get(model, "vocab") : NULL;
   json_t *merges = json_is_object(model) ? json_object_get(model, "merges") : NULL;
