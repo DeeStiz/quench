@@ -72,6 +72,10 @@ def main():
     strings = list(CORPUS)
     for _ in range(500):
         strings.append("".join(rng.choice(CORPUS) for _ in range(rng.randint(2, 6))))
+    # Long numbers (grouped by three from the right; encoding must stay linear)
+    # and runs mixing ASCII with multibyte digits.
+    strings += ["7" * 100000, "1" * 100001 + "x", "x" + "2" * 99999 + " y",
+                "12" + chr(0x663) * 4 + "5" + chr(0x2462) * 2 + "678"]
     for s, got in zip(strings, encode_c(cli, model, strings)):
         want = ref(s)
         if got != want:

@@ -48,7 +48,7 @@ The hybrid pattern `M-M-M*EMEMEM*EMEM...EMEM-M-` has 72 sublayers: a mixer (`M` 
 
 Special-token names in text stay text, as in mistral-common: `[INST]` typed by a user encodes as ordinary pieces.
 
-`make mistral5-tokenizer-test` compares token IDs with mistral-common's `Tekkenizer`. All 570 corpus strings matched (Unicode scripts, emoji sequences, combining marks, code, special-token text, digit runs of 1–31). So did every one of the 1,112,064 Unicode scalar values in four contexts (69,504 blocks of 64), and all 262,144 IDs decoded to the same bytes.
+`make mistral5-tokenizer-test` compares token IDs with mistral-common's `Tekkenizer`. All 574 corpus strings matched (including numbers of 100,000 digits; a million digits encode in 0.69 s with the vocabulary load) (Unicode scripts, emoji sequences, combining marks, code, special-token text, digit runs of 1–31). So did every one of the 1,112,064 Unicode scalar values in four contexts (69,504 blocks of 64), and all 262,144 IDs decoded to the same bytes.
 
 ### Chat format (`src/chat_mistral5.c`)
 

@@ -235,6 +235,23 @@ size_t qt_piece_end_tekken(qt_text t, size_t i) {
   if ((end = upper_run(t, i)))
     return end;
   if (c0 & QT_NUMBER) {
+    // \p{N}{1,3} groups from the right, so only a run's first piece is short.
+    // A digit before i means the previous piece ended inside this run and the
+    // rest is whole groups of three: no need to rescan it (that would make a
+    // long number quadratic).
+    if (i > 0) {
+      size_t p = i - 1;
+      while (p > 0 && (s[p] & 0xC0) == 0x80)
+        --p;
+      if (qt_class_at(t, p, &w) & QT_NUMBER) {
+        size_t k = i;
+        for (int n = 0; n < 3; ++n) {
+          qt_class_at(t, k, &w);
+          k += w;
+        }
+        return k;
+      }
+    }
     size_t run = 0, k = i;
     while (k < t.len && (qt_class_at(t, k, &w) & QT_NUMBER))
       ++run, k += w;
