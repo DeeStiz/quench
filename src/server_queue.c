@@ -1,0 +1,351 @@
+// Fair admission to quench-server's generation lane. See server_queue.h.
+#include "server_queue.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+// The turn of a client whose request holds the lane: its other requests stay
+// out of the round until that one ends.
+#define SQ_HELD UINT64_MAX
+
+void sq_init(sq_queue *q, uint32_t max_waiting) {
+  memset(q, 0, sizeof *q);
+  q->max_waiting = max_waiting < SQ_MAX_WAITING ? max_waiting : SQ_MAX_WAITING;
+}
+
+static void set_label(sq_request *r, const char *label) {
+  snprintf(r->label, sizeof r->label, "%s", label ? label : "");
+}
+
+sq_result sq_submit(sq_queue *q, uint64_t client, const char *label,
+                    double now, uint64_t *ticket) {
+  *ticket = 0;
+  if (!q->running.ticket && !q->waiting_count) {
+    q->running = (sq_request){.ticket = ++q->next_ticket, .client = client, .since = now};
+    set_label(&q->running, label);
+    *ticket = q->running.ticket;
+    q->last_wait_s = 0;
+    ++q->served;
+    return SQ_RUN;
+  }
+  if (q->waiting_count >= q->max_waiting) {
+    ++q->rejected;
+    return SQ_FULL;
+  }
+  // A client already in the round keeps its place; the running client's
+  // requests are held out of it; anyone else joins at the back.
+  uint64_t turn = 0;
+  for (uint32_t i = 0; i < q->waiting_count && !turn; ++i)
+    if (q->waiting[i].client == client)
+      turn = q->waiting[i].turn;
+  if (!turn)
+    turn = q->running.ticket && q->running.client == client ? SQ_HELD : ++q->next_turn;
+  sq_request *r = &q->waiting[q->waiting_count++];
+  *r = (sq_request){.ticket = ++q->next_ticket, .client = client, .turn = turn, .since = now};
+  set_label(r, label);
+  *ticket = r->ticket;
+  return SQ_WAIT;
+}
+
+int sq_running(const sq_queue *q, uint64_t ticket) {
+  return ticket && q->running.ticket == ticket;
+}
+
+static int find(const sq_queue *q, uint64_t ticket) {
+  for (uint32_t i = 0; ticket && i < q->waiting_count; ++i)
+    if (q->waiting[i].ticket == ticket)
+      return (int)i;
+  return -1;
+}
+
+static void remove_at(sq_queue *q, uint32_t i) {
+  memmove(&q->waiting[i], &q->waiting[i + 1],
+          (size_t)(q->waiting_count - i - 1) * sizeof *q->waiting);
+  --q->waiting_count;
+}
+
+// The waiting request that runs next: the earliest arrival of the client
+// whose turn is lowest. -1 when none waits.
+static int next_index(const sq_queue *q) {
+  int best = -1;
+  for (uint32_t i = 0; i < q->waiting_count; ++i)
+    if (best < 0 || q->waiting[i].turn < q->waiting[best].turn)
+      best = (int)i;
+  return best;
+}
+
+uint32_t sq_ahead(const sq_queue *q, uint64_t ticket) {
+  int at = find(q, ticket);
+  if (at < 0)
+    return 0;
+  // Replay the round on a copy: each pick sends the picked client's other
+  // requests behind every client then waiting, as sq_finish will.
+  sq_queue copy = *q;
+  uint32_t ahead = 0;
+  for (;;) {
+    for (uint32_t i = 0, rejoined = 0; i < copy.waiting_count; ++i)
+      if (copy.waiting[i].turn == SQ_HELD) {
+        if (!rejoined++)
+          ++copy.next_turn;
+        copy.waiting[i].turn = copy.next_turn;
+      }
+    int pick = next_index(&copy);
+    if (pick < 0 || copy.waiting[pick].ticket == ticket)
+      return ahead;
+    uint64_t client = copy.waiting[pick].client;
+    remove_at(&copy, (uint32_t)pick);
+    for (uint32_t i = 0; i < copy.waiting_count; ++i)
+      if (copy.waiting[i].client == client)
+        copy.waiting[i].turn = SQ_HELD;
+    ++ahead;
+  }
+}
+
+int sq_abandon(sq_queue *q, uint64_t ticket, sq_result why) {
+  int at = find(q, ticket);
+  if (at < 0)
+    return 0;
+  remove_at(q, (uint32_t)at);
+  if (why == SQ_TIMEOUT)
+    ++q->timed_out;
+  else
+    ++q->cancelled;
+  return 1;
+}
+
+uint64_t sq_finish(sq_queue *q, double now) {
+  if (!q->running.ticket)
+    return 0;
+  double held = now - q->running.since;
+  if (held >= 0)
+    q->service_s = q->service_s > 0 ? 0.75 * q->service_s + 0.25 * held : held;
+  q->running = (sq_request){0};
+  // The client that ran rejoins the round behind everyone already waiting.
+  for (uint32_t i = 0, rejoined = 0; i < q->waiting_count; ++i)
+    if (q->waiting[i].turn == SQ_HELD) {
+      if (!rejoined++)
+        ++q->next_turn;
+      q->waiting[i].turn = q->next_turn;
+    }
+  int pick = next_index(q);
+  if (pick < 0)
+    return 0;
+  q->running = q->waiting[pick];
+  remove_at(q, (uint32_t)pick);
+  double waited = now - q->running.since;
+  q->last_wait_s = waited > 0 ? waited : 0;
+  if (q->last_wait_s > q->longest_wait_s)
+    q->longest_wait_s = q->last_wait_s;
+  q->running.since = now;
+  q->running.turn = 0;
+  ++q->served;
+  for (uint32_t i = 0; i < q->waiting_count; ++i)
+    if (q->waiting[i].client == q->running.client)
+      q->waiting[i].turn = SQ_HELD;
+  return q->running.ticket;
+}
+
+uint64_t sq_skip(sq_queue *q, double now) {
+  if (!q->running.ticket)
+    return 0;
+  double service = q->service_s;
+  --q->served;
+  ++q->cancelled;
+  uint64_t next = sq_finish(q, now);
+  q->service_s = service;
+  return next;
+}
+
+uint32_t sq_retry_after(const sq_queue *q) {
+  double s = ceil(q->service_s);
+  return s < 1 ? 1 : s > 60 ? 60 : (uint32_t)s;
+}
+
+uint32_t sq_clients(const sq_queue *q) {
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < q->waiting_count; ++i) {
+    uint32_t j = 0;
+    while (j < i && q->waiting[j].client != q->waiting[i].client)
+      ++j;
+    count += j == i;
+  }
+  return count;
+}
+
+// FNV-1a over each part and a separator, so ("ab", "c") and ("a", "bc") differ.
+static uint64_t mix(uint64_t h, const char *text) {
+  for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; ++p)
+    h = (h ^ *p) * 0x100000001b3ull;
+  return (h ^ 0xff) * 0x100000001b3ull;
+}
+
+// Printable ASCII only: the label goes to the log and the status endpoint.
+static void put_label(char *label, size_t size, const char *prefix, const char *text) {
+  if (!size)
+    return;
+  size_t n = (size_t)snprintf(label, size, "%s", prefix);
+  if (n >= size)
+    n = size - 1;
+  for (const unsigned char *p = (const unsigned char *)text; *p && n + 1 < size; ++p)
+    label[n++] = *p >= 0x20 && *p < 0x7f && *p != '"' && *p != '\\' ? (char)*p : '_';
+  label[n] = 0;
+}
+
+uint64_t sq_client_id(const char *user, const char *authorization,
+                      const char *user_agent, const char *peer, char *label,
+                      size_t label_size) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  if (user && *user) {
+    put_label(label, label_size, "user:", user);
+    return mix(mix(h, "user"), user);
+  }
+  h = mix(mix(mix(mix(h, "peer"), peer), authorization), user_agent);
+  char text[SQ_LABEL];
+  // Tools that differ only by token still log differently, without the token.
+  uint64_t token = mix(0xcbf29ce484222325ull, authorization);
+  if (authorization && *authorization)
+    snprintf(text, sizeof text, "%s#%04x %s", peer && *peer ? peer : "-",
+             (unsigned)(token & 0xffff), user_agent && *user_agent ? user_agent : "-");
+  else
+    snprintf(text, sizeof text, "%s %s", peer && *peer ? peer : "-",
+             user_agent && *user_agent ? user_agent : "-");
+  put_label(label, label_size, "", text);
+  return h;
+}
+
+// ---- Blocking gate -------------------------------------------------------
+
+static double mono_now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+int sq_gate_init(sq_gate *g, uint32_t max_waiting) {
+  sq_init(&g->q, max_waiting);
+  if (pthread_mutex_init(&g->mu, NULL))
+    return -1;
+  if (pthread_cond_init(&g->cv, NULL)) {
+    pthread_mutex_destroy(&g->mu);
+    return -1;
+  }
+  return 0;
+}
+
+void sq_gate_destroy(sq_gate *g) {
+  pthread_cond_destroy(&g->cv);
+  pthread_mutex_destroy(&g->mu);
+}
+
+// Waits for a broadcast or about seconds, whichever comes first. The deadline
+// is on the wall clock (the portable condition clock); a clock step only
+// makes one wait shorter or longer, and every duration reported is monotonic.
+static void wait_for(sq_gate *g, double seconds) {
+  struct timespec t;
+  clock_gettime(CLOCK_REALTIME, &t);
+  if (seconds < 0.001)
+    seconds = 0.001;
+  time_t whole = (time_t)seconds;
+  t.tv_sec += whole;
+  t.tv_nsec += (long)((seconds - (double)whole) * 1e9);
+  if (t.tv_nsec >= 1000000000L) {
+    t.tv_nsec -= 1000000000L;
+    ++t.tv_sec;
+  }
+  pthread_cond_timedwait(&g->cv, &g->mu, &t);
+}
+
+static void describe(const sq_queue *q, double start, double now, sq_pass *pass) {
+  pass->wait_s = now - start;
+  pass->waiting = q->waiting_count;
+  pass->running_s = q->running.ticket ? now - q->running.since : 0;
+  snprintf(pass->running, sizeof pass->running, "%s", q->running.label);
+}
+
+sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
+  sq_pass local;
+  if (!pass)
+    pass = &local;
+  memset(pass, 0, sizeof *pass);
+  double poll_s = w->poll_s > 0 ? w->poll_s : 0.1;
+  pthread_mutex_lock(&g->mu);
+  double start = mono_now(), now = start, counted = -1;
+  uint64_t ticket;
+  sq_result r = sq_submit(&g->q, w->client, w->label, now, &ticket);
+  if (r == SQ_FULL) {
+    pass->waiting = g->q.waiting_count;
+    pass->retry_after_s = sq_retry_after(&g->q);
+  }
+  while (r == SQ_WAIT) {
+    // The tick runs without the lock: once queued, about every poll_s, and
+    // once more with the lane in hand, so a client that left while waiting
+    // is noticed before its request runs.
+    int turn = sq_running(&g->q, ticket);
+    describe(&g->q, start, now, pass);
+    // Replaying the round is quadratic in the depth: refresh it once a second.
+    if (!turn && (counted < 0 || now - counted >= 1)) {
+      pass->ahead = sq_ahead(&g->q, ticket);
+      counted = now;
+    }
+    pass->turn = turn;
+    if (turn)
+      pass->ahead = 0;
+    pthread_mutex_unlock(&g->mu);
+    int gone = w->tick ? w->tick(w->context, pass) : 0;
+    pthread_mutex_lock(&g->mu);
+    now = mono_now();
+    if (sq_running(&g->q, ticket)) {
+      if (gone) {
+        if (sq_skip(&g->q, now))
+          pthread_cond_broadcast(&g->cv);
+        r = SQ_GONE;
+      } else if (turn) {
+        r = SQ_RUN;
+      }
+      continue; // a turn that came during the tick gets its own tick
+    }
+    double left = w->max_wait_s > 0 ? w->max_wait_s - (now - start) : poll_s;
+    if (gone || left <= 0) {
+      r = gone ? SQ_GONE : SQ_TIMEOUT;
+      sq_abandon(&g->q, ticket, r);
+      pass->waiting = g->q.waiting_count;
+      pass->retry_after_s = sq_retry_after(&g->q);
+      break;
+    }
+    wait_for(g, left < poll_s ? left : poll_s);
+    now = mono_now();
+  }
+  pass->wait_s = now - start;
+  pthread_mutex_unlock(&g->mu);
+  return r;
+}
+
+void sq_gate_leave(sq_gate *g) {
+  pthread_mutex_lock(&g->mu);
+  if (sq_finish(&g->q, mono_now()))
+    pthread_cond_broadcast(&g->cv);
+  pthread_mutex_unlock(&g->mu);
+}
+
+void sq_gate_stats(sq_gate *g, sq_stats *out) {
+  pthread_mutex_lock(&g->mu);
+  const sq_queue *q = &g->q;
+  double now = mono_now();
+  *out = (sq_stats){.running = q->running.ticket != 0,
+                    .running_s = q->running.ticket ? now - q->running.since : 0,
+                    .waiting = q->waiting_count,
+                    .clients = sq_clients(q),
+                    .max_waiting = q->max_waiting,
+                    .served = q->served,
+                    .rejected = q->rejected,
+                    .timed_out = q->timed_out,
+                    .cancelled = q->cancelled,
+                    .last_wait_s = q->last_wait_s,
+                    .longest_wait_s = q->longest_wait_s,
+                    .service_s = q->service_s};
+  snprintf(out->running_client, sizeof out->running_client, "%s", q->running.label);
+  pthread_mutex_unlock(&g->mu);
+}

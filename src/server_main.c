@@ -3,12 +3,15 @@
 // quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
 //   [--api-key KEY | --api-key-file PATH] [--capacity [NAME=]N]
 //   [--no-reuse] [--park N (8)] [--park-gib [NAME=]GIB] [--keep-warm S (300)]
+//   [--queue-depth N (64)] [--queue-wait S (0: no limit)] [--queue-keepalive S (0: off)]
 //   [--metallib PATH] [--allow-overcommit] [--plan]
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models,
-// GET /v1/models/:id, GET /health.
-// Concurrent HTTP workers share one engine in ticket order.
+// GET /v1/models/:id, GET /health, GET /v1/quench/queue.
+// Every connection has its own thread; requests for the one engine wait in a
+// fair queue (server_queue.h): first come, first served for each client,
+// round-robin across clients.
 // IDs are sampled with the request's temperature, top_p, top_k, min_p,
 // presence_penalty and seed (temperature 0 is greedy); a reasoning that
 // loops is closed with </think>. Messages are rendered with the checkpoint's chat protocol
@@ -28,6 +31,7 @@
 #include "hardware.h"
 #include "model_plan.h"
 #include "server_plan.h"
+#include "server_queue.h"
 #include "tuning.h"
 
 #include <arpa/inet.h>
@@ -43,10 +47,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -59,6 +65,9 @@ enum {
   MAX_IMAGE_MODELS = 4,
   MAX_VOICE_MODELS = 2,
   MAX_VIDEO_MODELS = 2,
+  // Connection threads beyond the queue depth: the running request, the
+  // media lanes and the requests that never wait (health, catalog, status).
+  SPARE_CONNECTIONS = 64,
 };
 
 typedef struct {
@@ -95,6 +104,11 @@ typedef struct {
   media_slot decision_model;
   int decision_cpu;
   unsigned parallel;
+  // The generation queue (server_queue.h): requests that may wait, the
+  // longest wait in seconds (0: no limit) and the seconds between keep-alive
+  // comments to a queued streaming client (0: none).
+  uint32_t queue_depth;
+  double queue_wait, queue_beat;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
   tune_options tune;
   uint32_t chunk;
@@ -172,6 +186,9 @@ static void profile_memory(const char *event, double writes) {
 typedef struct {
   int fd;
   int broken; // socket error or failed write
+  int sse;    // the event-stream head is out: an error follows as an event
+  int probed; // a queued request already asked whether its client left
+  unsigned retry_after; // seconds, for the Retry-After of a refusal
   int profile;
   double send_s;
 } connection;
@@ -217,6 +234,7 @@ static const char *status_text(int status) {
   case 401: return "Unauthorized";
   case 404: return "Not Found";
   case 413: return "Payload Too Large";
+  case 429: return "Too Many Requests";
   case 500: return "Internal Server Error";
   case 503: return "Service Unavailable";
   default: return "Error";
@@ -225,11 +243,22 @@ static const char *status_text(int status) {
 
 static void respond(connection *c, int status, const char *type,
                     const char *body, size_t len) {
-  char head[512];
+  // A queued streaming request may already have its event-stream head (the
+  // keep-alive). The status line is spent, so the body goes out as an event,
+  // as a failure during generation does.
+  if (c->sse) {
+    send_all(c, "data: ", 6);
+    send_all(c, body, len);
+    send_all(c, "\n\n", 2);
+    return;
+  }
+  char head[512], retry[48] = "";
+  if (c->retry_after)
+    snprintf(retry, sizeof retry, "Retry-After: %u\r\n", c->retry_after);
   int n = snprintf(head, sizeof head,
-                   "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                   "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%s"
                    "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-                   status, status_text(status), type, len);
+                   status, status_text(status), type, len, retry);
   send_all(c, head, (size_t)n);
   send_all(c, body, len);
 }
@@ -256,6 +285,8 @@ typedef struct {
   char *authorization;
   char *content_type;
   char *request_id;
+  char *user_agent;
+  int http11; // the request line says HTTP/1.1: interim responses are allowed
   char *body;
   size_t body_len;
 } request;
@@ -322,14 +353,17 @@ static int read_request(connection *c, request *r) {
   }
   char *line = strstr(buf, "\r\n");
   *line = 0;
-  if (sscanf(buf, "%15s %255s", r->method, r->path) != 2) {
+  char version[16] = "";
+  if (sscanf(buf, "%15s %255s %15s", r->method, r->path, version) < 2) {
     free(buf);
     return 400;
   }
+  r->http11 = !strcmp(version, "HTTP/1.1");
   end[2] = 0;
   // Extract Content-Type and X-Request-ID before qh_parse() mutates the header buffer in place.
   r->content_type = extract_header_value(line + 2, "Content-Type");
   r->request_id = extract_header_value(line + 2, "X-Request-ID");
+  r->user_agent = extract_header_value(line + 2, "User-Agent");
   qh_headers h;
   int status = qh_parse(&h, line + 2, MAX_BODY);
   if (!status && h.authorization && !(r->authorization = strdup(h.authorization)))
@@ -384,6 +418,7 @@ static void request_free(request *r) {
   free(r->authorization);
   free(r->content_type);
   free(r->request_id);
+  free(r->user_agent);
   free(r->body);
 }
 
@@ -558,6 +593,18 @@ typedef struct {
   const char *step;
   uint32_t budget;
 } reply;
+
+// The event-stream head, once: a queued request's keep-alive may have sent it
+// before the reply starts.
+static void open_stream(connection *c) {
+  static const char head[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                             "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
+                             "Connection: close\r\n\r\n";
+  if (c->sse)
+    return;
+  send_all(c, head, sizeof head - 1);
+  c->sse = 1;
+}
 
 static void sse(reply *x, json_t *chunk) {
   char *text = json_dumps(chunk, JSON_COMPACT);
@@ -743,6 +790,7 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
 typedef struct {
   const config *cfg;
   ql_coordinator lanes;
+  sq_gate queue; // chat and model-load requests wait here, then take the LLM lane
   pthread_mutex_t meta_lock, decision_lock;
   decision *classifier;
   uint32_t active;
@@ -1081,7 +1129,8 @@ static int find_media_slot(const media_slot *slots, uint32_t count,
 }
 
 static void chat_locked(server *s, connection *c, json_t *body,
-                        const char *requested, uint32_t target, int overlapped) {
+                        const char *requested, uint32_t target, int overlapped,
+                        double queued_s) {
   json_t *messages = json_object_get(body, "messages");
   char error[512];
   int switched = switch_model(s, target, error, sizeof error);
@@ -1269,10 +1318,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
     return;
   }
   if (x.stream) {
-    const char *head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                       "Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n"
-                       "Connection: close\r\n\r\n";
-    send_all(c, head, strlen(head));
+    open_stream(c);
     sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
   }
   uint32_t stops[3];
@@ -1349,15 +1395,17 @@ static void chat_locked(server *s, connection *c, json_t *body,
     static const char *const sources[] = {"none", "snapshot", "live", "exact",
                                           "parked"};
     double tps = result.decode_wall_s > 0 ? completion / result.decode_wall_s : 0;
-    char fork[32] = "";
+    char fork[32] = "", queued[40] = "";
     if (result.fork)
       snprintf(fork, sizeof fork, ", save point %u", result.fork);
+    if (queued_s > 0)
+      snprintf(queued, sizeof queued, ", queued %.2f s", queued_s);
     // drafts: accepted of proposed (head and copied), then the copied drafts
     // alone and their blocks; gpu: decode GPU time per output token.
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
         "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u (copied %u/%u "
         "in %u blocks), gpu %.2f "
-        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s",
+        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s%s",
         count, result.reused, sources[result.reuse_source % 5],
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
@@ -1365,7 +1413,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
-        result.shared, fork, overlapped ? " (concurrent with image lane)" : "");
+        result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued);
   }
   qc_parser_free(x.parser);
   free(loop);
@@ -1376,6 +1424,89 @@ static void chat_locked(server *s, connection *c, json_t *body,
   qc_stops_free(&x.stops);
   json_decref(x.calls);
   qt_ids_free(&ids);
+}
+
+// ---- Generation queue (server_queue.h) ------------------------------------
+
+typedef struct {
+  server *s;
+  connection *c;
+  const char *client;
+  int stream, http11, announced;
+  double beat; // the queue time at which the next keep-alive is due
+} queue_wait;
+
+// Runs on the request's own thread while it waits for the generation lane,
+// and once more when its turn comes. Nonzero drops the request unrun.
+static int queue_tick(void *context, const sq_pass *p) {
+  queue_wait *w = context;
+  connection *c = w->c;
+  if (!w->announced) {
+    w->announced = 1;
+    say("queued %s: %u ahead, the running request (%s) is %.1f s old", w->client,
+        p->ahead, p->running, p->running_s);
+  }
+  if (gone(c))
+    return 1;
+  // An end of input is either a client that closed only its write side and
+  // still reads (RFC 9112 section 9.6) or one that left; they look the same
+  // until the server writes. Ask once: the first ignores an interim response
+  // (or a comment on an open event stream), the second answers with a reset.
+  char byte;
+  if (!c->probed && recv(c->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
+    c->probed = 1;
+    if (c->sse)
+      send_all(c, ": queued\n\n", 10);
+    else if (w->http11)
+      send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+    nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL); // the reset's round trip
+    if (gone(c))
+      return 1;
+  }
+  double every = w->s->cfg->queue_beat;
+  if (w->stream && every > 0 && !p->turn && p->wait_s >= w->beat) {
+    char line[48];
+    int n = snprintf(line, sizeof line, ": queued %u\n\n", p->ahead);
+    open_stream(c);
+    if (send_all(c, line, (size_t)n))
+      return 1;
+    w->beat = p->wait_s + every;
+  }
+  return 0;
+}
+
+// Waits for the request's turn on the generation lane. 0: it holds the lane
+// (sq_gate_leave when done) after pass->wait_s seconds. -1: it was refused
+// (and answered) or its client left.
+static int queue_enter(server *s, connection *c, const request *r, const char *user,
+                       int stream, sq_pass *pass) {
+  char label[SQ_LABEL], peer[INET_ADDRSTRLEN] = "";
+  struct sockaddr_in from;
+  socklen_t size = sizeof from;
+  if (!getpeername(c->fd, (struct sockaddr *)&from, &size) && from.sin_family == AF_INET)
+    inet_ntop(AF_INET, &from.sin_addr, peer, sizeof peer);
+  queue_wait wait = {.s = s, .c = c, .client = label, .stream = stream,
+                     .http11 = r->http11, .beat = s->cfg->queue_beat};
+  sq_wait w = {.client = sq_client_id(user, r->authorization, r->user_agent, peer,
+                                      label, sizeof label),
+               .label = label, .max_wait_s = s->cfg->queue_wait, .poll_s = 0.1,
+               .tick = queue_tick, .context = &wait};
+  sq_result result = sq_gate_enter(&s->queue, &w, pass);
+  if (result == SQ_RUN)
+    return 0;
+  c->retry_after = pass->retry_after_s;
+  if (result == SQ_FULL) {
+    say("refused %s: %u requests already wait (--queue-depth)", label, pass->waiting);
+    respond_error(c, 429, "rate_limit_error", "queue_full",
+                  "the generation queue is full; retry after the Retry-After interval");
+  } else if (result == SQ_TIMEOUT) {
+    say("dropped %s after %.1f s in the queue (--queue-wait)", label, pass->wait_s);
+    respond_error(c, 503, "server_error", "queue_timeout",
+                  "the request waited too long for the generation lane; retry later");
+  } else {
+    say("dropped %s from the queue after %.1f s: the client left", label, pass->wait_s);
+  }
+  return -1;
 }
 
 static void chat(server *s, connection *c, request *r) {
@@ -1405,15 +1536,24 @@ static void chat(server *s, connection *c, request *r) {
     json_decref(body);
     return;
   }
+  sq_pass pass;
+  if (queue_enter(s, c, r, json_string_value(json_object_get(body, "user")),
+                  json_is_true(json_object_get(body, "stream")), &pass)) {
+    json_decref(body);
+    return;
+  }
+  // Read after the wait: an omitted or unknown model means the one active
+  // when the request runs, not when it arrived.
   pthread_mutex_lock(&s->meta_lock);
   uint32_t cur_active = s->active;
   pthread_mutex_unlock(&s->meta_lock);
   uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : cur_active;
   int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, s->cfg->models[target].est_bytes);
-  chat_locked(s, c, body, requested, target, overlapped);
+  chat_locked(s, c, body, requested, target, overlapped, pass.wait_s);
   ql_release(&s->lanes, QL_LANE_LLM,
              s->engine ? s->cfg->models[s->active].est_bytes : 0,
              s->engine != NULL);
+  sq_gate_leave(&s->queue);
   json_decref(body);
 }
 
@@ -2520,6 +2660,9 @@ static void load_model(server *s, connection *c, const request *r) {
     return;
   }
   uint32_t target = (uint32_t)idx;
+  // A switch takes its turn with the chat requests instead of passing them.
+  if (queue_enter(s, c, r, NULL, 0, &(sq_pass){0}))
+    return;
   ql_acquire(&s->lanes, QL_LANE_LLM, s->cfg->models[target].est_bytes);
   int changed = !s->engine || target != s->active;
   double begin = now();
@@ -2529,6 +2672,7 @@ static void load_model(server *s, connection *c, const request *r) {
   ql_release(&s->lanes, QL_LANE_LLM,
              s->engine ? s->cfg->models[s->active].est_bytes : 0,
              s->engine != NULL);
+  sq_gate_leave(&s->queue);
   if (rc) {
     respond_error(c, rc == -2 ? 503 : 500, "server_error",
                   rc == -2 ? "insufficient_memory" : NULL, error);
@@ -2536,6 +2680,24 @@ static void load_model(server *s, connection *c, const request *r) {
   }
   respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", model_json(s, target),
                                  "changed", changed, "load_s", elapsed));
+}
+
+// GET /v1/quench/queue: the generation queue now and since startup. It takes
+// only the queue's own lock, so it answers while a request generates.
+static void queue_status(server *s, connection *c) {
+  sq_stats q;
+  sq_gate_stats(&s->queue, &q);
+  respond_json(c, 200,
+               json_pack("{s:s,s:b,s:f,s:s,s:i,s:i,s:i,s:f,s:I,s:I,s:I,s:I,s:f,s:f,s:f}",
+                         "object", "quench.queue", "running", q.running, "running_s",
+                         q.running_s, "running_client", q.running_client, "waiting",
+                         (int)q.waiting, "waiting_clients", (int)q.clients, "max_waiting",
+                         (int)q.max_waiting, "max_wait_s", s->cfg->queue_wait, "served",
+                         (json_int_t)q.served, "rejected", (json_int_t)q.rejected,
+                         "timed_out", (json_int_t)q.timed_out, "cancelled",
+                         (json_int_t)q.cancelled, "last_wait_s", q.last_wait_s,
+                         "longest_wait_s", q.longest_wait_s, "recent_request_s",
+                         q.service_s));
 }
 
 static void handle(server *s, int fd) {
@@ -2599,6 +2761,8 @@ static void handle(server *s, int fd) {
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/quench/progress/", 17) &&
              path[17]) {
     quench_progress_get(&c, path + 17);
+  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/quench/queue")) {
+    queue_status(s, &c);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/generations")) {
     images_generations(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/images/edits")) {
@@ -2615,13 +2779,62 @@ static void handle(server *s, int fd) {
   request_free(&r);
 }
 
+// Each connection is served on its own thread, so a request that waits for
+// the generation lane, or holds it, never keeps another connection (a health
+// check, the catalog, the queue status, a media lane) from being read. The
+// threads are bounded by the queue depth plus SPARE_CONNECTIONS; past that,
+// or when no thread can start, the accepting thread serves the connection
+// itself, as every worker did before.
+typedef struct { server *s; int fd; } connection_args;
+static atomic_uint connection_threads;
+
+static void *serve_connection(void *ctx) {
+  connection_args a = *(connection_args *)ctx;
+  free(ctx);
+  handle(a.s, a.fd);
+  close(a.fd);
+  atomic_fetch_sub(&connection_threads, 1);
+  return NULL;
+}
+
+static int spawn_connection(server *s, int fd) {
+  if (atomic_fetch_add(&connection_threads, 1) >= s->cfg->queue_depth + SPARE_CONNECTIONS) {
+    atomic_fetch_sub(&connection_threads, 1);
+    return -1;
+  }
+  connection_args *a = malloc(sizeof *a);
+  pthread_attr_t attr;
+  pthread_t thread;
+  int failed = !a || pthread_attr_init(&attr);
+  if (!failed) {
+    *a = (connection_args){s, fd};
+    // The main thread's stack size: it served every request of a one-worker
+    // server, and the engine runs on whichever thread holds the lane.
+    failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
+             pthread_attr_setstacksize(&attr, 8u << 20) ||
+             pthread_create(&thread, &attr, serve_connection, a);
+    pthread_attr_destroy(&attr);
+  }
+  if (failed) {
+    free(a);
+    atomic_fetch_sub(&connection_threads, 1);
+    return -1;
+  }
+  return 0;
+}
+
 typedef struct { server *s; int listener; } worker_args;
 static void *serve_worker(void *ctx) {
   worker_args *args = ctx;
   for (;;) {
     int fd = accept(args->listener, NULL, NULL);
     if (fd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == ECONNABORTED) continue;
+      if (errno == EMFILE || errno == ENFILE) {
+        // Every descriptor is in use: wait for a connection to finish.
+        nanosleep(&(struct timespec){.tv_nsec = 50000000}, NULL);
+        continue;
+      }
       return NULL;
     }
     int one = 1;
@@ -2629,8 +2842,10 @@ static void *serve_worker(void *ctx) {
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
-    handle(args->s, fd);
-    close(fd);
+    if (spawn_connection(args->s, fd)) {
+      handle(args->s, fd);
+      close(fd);
+    }
   }
 }
 
@@ -2651,7 +2866,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
+          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -2797,6 +3012,7 @@ int main(int argc, char **argv) {
   uint32_t draft_count = 0, limit_count = 0;
   config cfg = {.model_count = 1,
                 .image_resident = 1, .gpu_budget_gib = 32.0,
+                .queue_depth = 64,
                 .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = NAN, .top_k = -1};
   cfg.tune.server = 1;
@@ -2835,6 +3051,21 @@ int main(int argc, char **argv) {
       if (!value || value[0] < '1' || value[0] > '8' || value[1])
         return usage_exit("--parallel requires 1-8");
       cfg.parallel = value[0] - '0';
+      ++i;
+      continue;
+    }
+    if (!strcmp(a, "--queue-depth")) {
+      long depth;
+      if (!value || parse_int(value, 0, SQ_MAX_WAITING, &depth))
+        return usage_exit("--queue-depth requires 0-256");
+      cfg.queue_depth = (uint32_t)depth;
+      ++i;
+      continue;
+    }
+    if (!strcmp(a, "--queue-wait") || !strcmp(a, "--queue-keepalive")) {
+      double *seconds = !strcmp(a, "--queue-wait") ? &cfg.queue_wait : &cfg.queue_beat;
+      if (!value || parse_real(value, 0, 86400, seconds) || (*seconds > 0 && *seconds < 0.1))
+        return usage_exit("--queue-wait and --queue-keepalive take 0 (off) or 0.1-86400 seconds");
       ++i;
       continue;
     }
@@ -3084,6 +3315,13 @@ int main(int argc, char **argv) {
     hardware.os_major = hardware.os_minor = 0;
   }
   signal(SIGPIPE, SIG_IGN);
+  // Each connection holds a descriptor while it waits or runs, beside the
+  // checkpoint's own files; launchd's soft limit is 256.
+  struct rlimit files;
+  if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 4096) {
+    files.rlim_cur = files.rlim_max < 4096 ? files.rlim_max : 4096;
+    setrlimit(RLIMIT_NOFILE, &files);
+  }
   char error[512];
   // Config detection reads no weight payloads. A missing alternate is
   // still allowed to fail lazily, without taking down the primary.
@@ -3161,6 +3399,10 @@ int main(int argc, char **argv) {
   pthread_mutex_init(&s.plan_lock, NULL);
   if (cfg.plan_only)
     return print_plan(&s);
+  if (sq_gate_init(&s.queue, cfg.queue_depth)) {
+    fprintf(stderr, "cannot initialize the generation queue\n");
+    return 1;
+  }
   // Plan the primary before anything is opened. Only an explicit --capacity
   // the plan says cannot fit stops the start; a default that does not fit is
   // kept with a warning, and a model without a plan opens as before.
@@ -3324,7 +3566,8 @@ int main(int argc, char **argv) {
     }
   }
   serve_worker(&work);
-  if (cfg.parallel > 1) exit(1);
+  // Other threads may still be serving: leave without tearing the engine down.
+  if (cfg.parallel > 1 || atomic_load(&connection_threads)) exit(1);
   if (cfg.warm > 0) {
     timer_stop = 1;
     ql_wake_all(&s.lanes);
@@ -3348,6 +3591,7 @@ int main(int argc, char **argv) {
   qv_cache_close(s.images);
   qd_engine_close(s.engine);
   ql_destroy(&s.lanes);
+  sq_gate_destroy(&s.queue);
   pthread_mutex_destroy(&s.meta_lock);
   pthread_mutex_destroy(&s.decision_lock);
   pthread_mutex_destroy(&s.plan_lock);

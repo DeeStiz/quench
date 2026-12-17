@@ -1,0 +1,507 @@
+// quench-server's generation queue (src/server_queue.c): the scheduler on an
+// injected clock, the client identity, and the blocking gate under threads.
+// No engine, no sockets.
+#include "../src/server_queue.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#define CHECK(condition)                                                      \
+  do {                                                                        \
+    if (!(condition)) {                                                       \
+      fprintf(stderr, "%s:%d: failed: %s\n", __FILE__, __LINE__, #condition); \
+      exit(1);                                                                \
+    }                                                                         \
+  } while (0)
+
+enum { A = 1, B, C, D, FIRST_NEWCOMER = 1000 };
+
+static uint64_t submit(sq_queue *q, uint64_t client, double now, sq_result want) {
+  uint64_t ticket;
+  char label[16];
+  snprintf(label, sizeof label, "c%llu", (unsigned long long)client);
+  CHECK(sq_submit(q, client, label, now, &ticket) == want);
+  CHECK((want == SQ_FULL) == (ticket == 0));
+  return ticket;
+}
+
+// One client is served in arrival order, as before the queue existed.
+static void test_fifo(void) {
+  sq_queue q;
+  sq_init(&q, 8);
+  uint64_t t[5];
+  t[0] = submit(&q, A, 0, SQ_RUN);
+  for (int i = 1; i < 5; ++i)
+    t[i] = submit(&q, A, i, SQ_WAIT);
+  CHECK(sq_running(&q, t[0]) && !sq_running(&q, t[1]) && !sq_running(&q, 0));
+  for (int i = 1; i < 5; ++i) {
+    CHECK(sq_ahead(&q, t[i]) == (uint32_t)(i - 1));
+    CHECK(sq_clients(&q) == 1);
+  }
+  for (int i = 1; i < 5; ++i) {
+    CHECK(sq_finish(&q, 10 + i) == t[i]);
+    CHECK(sq_running(&q, t[i]));
+  }
+  CHECK(sq_finish(&q, 20) == 0 && sq_finish(&q, 21) == 0);
+  CHECK(q.served == 5 && !q.waiting_count && !q.running.ticket);
+  // The lane is free again: the next request runs at once.
+  submit(&q, B, 30, SQ_RUN);
+}
+
+// A burst from one client does not hold the others back: each waiting client
+// gets one request per round, and the client that just ran goes last.
+static void test_round_robin(void) {
+  sq_queue q;
+  sq_init(&q, 16);
+  uint64_t a1 = submit(&q, A, 0, SQ_RUN);
+  uint64_t a2 = submit(&q, A, 1, SQ_WAIT), a3 = submit(&q, A, 1, SQ_WAIT);
+  uint64_t a4 = submit(&q, A, 1, SQ_WAIT), a5 = submit(&q, A, 1, SQ_WAIT);
+  uint64_t b1 = submit(&q, B, 2, SQ_WAIT);
+  uint64_t c1 = submit(&q, C, 3, SQ_WAIT), c2 = submit(&q, C, 3, SQ_WAIT);
+  CHECK(sq_running(&q, a1) && sq_clients(&q) == 3);
+  const uint64_t order[] = {b1, c1, a2, c2, a3, a4, a5};
+  for (uint32_t i = 0; i < 7; ++i)
+    CHECK(sq_ahead(&q, order[i]) == i);
+  for (uint32_t i = 0; i < 7; ++i)
+    CHECK(sq_finish(&q, 10 + i) == order[i]);
+  CHECK(sq_finish(&q, 20) == 0);
+
+  // A client that sends its next request as soon as one ends (never more
+  // than one outstanding) alternates with a client that has a backlog.
+  sq_init(&q, 16);
+  submit(&q, A, 0, SQ_RUN);
+  uint64_t b[4];
+  for (int i = 0; i < 4; ++i)
+    b[i] = submit(&q, B, 1, SQ_WAIT);
+  CHECK(sq_finish(&q, 2) == b[0]);
+  uint64_t a = submit(&q, A, 3, SQ_WAIT);
+  CHECK(sq_finish(&q, 4) == a);
+  CHECK(sq_finish(&q, 5) == b[1]);
+  a = submit(&q, A, 6, SQ_WAIT);
+  CHECK(sq_finish(&q, 7) == a);
+  CHECK(sq_finish(&q, 8) == b[2] && sq_finish(&q, 9) == b[3]);
+
+  // The running client's later request yields to a client that arrives
+  // after it but before the running request ends.
+  sq_init(&q, 16);
+  submit(&q, A, 0, SQ_RUN);
+  a = submit(&q, A, 1, SQ_WAIT);
+  uint64_t late = submit(&q, B, 2, SQ_WAIT);
+  CHECK(sq_ahead(&q, late) == 0 && sq_ahead(&q, a) == 1);
+  CHECK(sq_finish(&q, 3) == late && sq_finish(&q, 4) == a);
+}
+
+// sq_ahead predicts the service order from any state: drive a random
+// workload, and at each step replay the queue to its end on a copy.
+static void test_ahead_matches_service(void) {
+  sq_queue q;
+  sq_init(&q, 24);
+  uint64_t seed = 0x9e3779b97f4a7c15ull, live[64];
+  uint32_t live_count = 0;
+  double now = 0;
+  for (int step = 0; step < 4000; ++step) {
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    uint32_t roll = (uint32_t)(seed >> 33);
+    now += 0.25;
+    if (roll % 8 < 5) {
+      uint64_t ticket;
+      sq_result r = sq_submit(&q, 1 + (roll >> 3) % 5, "c", now, &ticket);
+      CHECK(r != SQ_FULL || q.waiting_count == 24);
+      if (r == SQ_WAIT)
+        live[live_count++] = ticket;
+    } else if (roll % 8 < 7) {
+      sq_finish(&q, now);
+    } else if (live_count) {
+      uint32_t at = (roll >> 3) % live_count;
+      // 0 when it already ran or runs now.
+      sq_abandon(&q, live[at], roll & 4096 ? SQ_GONE : SQ_TIMEOUT);
+      live[at] = live[--live_count];
+    }
+    // Keep only the tickets still waiting (the rest ran or run now).
+    for (uint32_t i = 0; i < live_count;) {
+      uint32_t at = 0;
+      while (at < q.waiting_count && q.waiting[at].ticket != live[i])
+        ++at;
+      if (at == q.waiting_count)
+        live[i] = live[--live_count];
+      else
+        ++i;
+    }
+    CHECK(q.waiting_count <= 24 && live_count == q.waiting_count);
+    sq_queue replay = q;
+    for (uint32_t position = 0; replay.waiting_count; ++position) {
+      uint64_t expected = 0;
+      for (uint32_t i = 0; i < q.waiting_count; ++i)
+        if (sq_ahead(&q, q.waiting[i].ticket) == position) {
+          CHECK(!expected); // one request per position
+          expected = q.waiting[i].ticket;
+        }
+      CHECK(expected && sq_finish(&replay, now) == expected);
+    }
+  }
+  CHECK(q.served > 500 && q.cancelled > 50 && q.timed_out > 50);
+}
+
+// A waiting client is served after at most the clients ahead of it when it
+// joined, however many newcomers and bursts arrive afterwards.
+static void test_no_starvation(void) {
+  for (uint32_t ahead = 0; ahead <= 6; ++ahead) {
+    sq_queue q;
+    sq_init(&q, SQ_MAX_WAITING);
+    double now = 0;
+    submit(&q, A, now, SQ_RUN);
+    for (uint32_t i = 0; i < 5; ++i)
+      submit(&q, A, now, SQ_WAIT); // the running client's burst
+    for (uint32_t i = 0; i < ahead; ++i)
+      for (int k = 0; k < 3; ++k)
+        submit(&q, 10 + i, now, SQ_WAIT); // clients already waiting, with backlogs
+    uint64_t victim = submit(&q, D, now, SQ_WAIT);
+    CHECK(sq_ahead(&q, victim) == ahead);
+    uint64_t newcomer = FIRST_NEWCOMER;
+    uint32_t grants = 0;
+    for (;;) {
+      // Every step: three new clients and more of the hog's requests.
+      for (int k = 0; k < 3 && q.waiting_count < q.max_waiting; ++k)
+        submit(&q, newcomer++, now, SQ_WAIT);
+      if (q.waiting_count < q.max_waiting)
+        submit(&q, A, now, SQ_WAIT);
+      now += 1;
+      if (sq_finish(&q, now) == victim)
+        break;
+      CHECK(++grants <= ahead);
+    }
+    CHECK(grants == ahead);
+  }
+}
+
+static void test_limits(void) {
+  sq_queue q;
+  sq_init(&q, 2);
+  uint64_t a = submit(&q, A, 0, SQ_RUN);
+  uint64_t b = submit(&q, B, 1, SQ_WAIT), c = submit(&q, C, 2, SQ_WAIT);
+  submit(&q, D, 3, SQ_FULL);
+  submit(&q, A, 3, SQ_FULL);
+  CHECK(q.rejected == 2 && q.waiting_count == 2);
+  CHECK(sq_finish(&q, 4) == b); // room for one more
+  uint64_t d = submit(&q, D, 5, SQ_WAIT);
+  submit(&q, D, 5, SQ_FULL);
+  CHECK(sq_finish(&q, 6) == c && sq_finish(&q, 7) == d && sq_finish(&q, 8) == 0);
+  CHECK(q.served == 4 && q.rejected == 3 && sq_running(&q, a) == 0);
+
+  // Depth 0: a request runs at once or is refused.
+  sq_init(&q, 0);
+  submit(&q, A, 0, SQ_RUN);
+  submit(&q, B, 1, SQ_FULL);
+  CHECK(sq_finish(&q, 2) == 0);
+  submit(&q, B, 3, SQ_RUN);
+
+  // The depth is clamped to what the fixed table holds.
+  sq_init(&q, 1u << 30);
+  CHECK(q.max_waiting == SQ_MAX_WAITING);
+  submit(&q, A, 0, SQ_RUN);
+  for (uint32_t i = 0; i < SQ_MAX_WAITING; ++i)
+    submit(&q, 100 + i % 7, 1, SQ_WAIT);
+  submit(&q, B, 2, SQ_FULL);
+  for (uint32_t i = 0; i < SQ_MAX_WAITING; ++i)
+    CHECK(sq_finish(&q, 3) != 0);
+  CHECK(sq_finish(&q, 4) == 0);
+}
+
+// A queued request that is cancelled or times out never runs, and the rest
+// keep their order.
+static void test_abandon(void) {
+  sq_queue q;
+  sq_init(&q, 8);
+  uint64_t a1 = submit(&q, A, 0, SQ_RUN);
+  uint64_t b1 = submit(&q, B, 1, SQ_WAIT), c1 = submit(&q, C, 2, SQ_WAIT);
+  uint64_t b2 = submit(&q, B, 3, SQ_WAIT), d1 = submit(&q, D, 4, SQ_WAIT);
+  CHECK(sq_abandon(&q, c1, SQ_GONE) == 1 && sq_abandon(&q, c1, SQ_GONE) == 0);
+  CHECK(sq_abandon(&q, b1, SQ_TIMEOUT) == 1);
+  CHECK(sq_abandon(&q, a1, SQ_GONE) == 0 && sq_running(&q, a1)); // it holds the lane
+  CHECK(sq_abandon(&q, 0, SQ_GONE) == 0 && sq_abandon(&q, 999, SQ_GONE) == 0);
+  CHECK(q.cancelled == 1 && q.timed_out == 1 && q.waiting_count == 2);
+  CHECK(sq_ahead(&q, b2) == 0 && sq_ahead(&q, d1) == 1 && sq_ahead(&q, c1) == 0);
+  CHECK(sq_finish(&q, 5) == b2 && sq_finish(&q, 6) == d1 && sq_finish(&q, 7) == 0);
+  CHECK(q.served == 3);
+  // The last waiter leaving frees nothing early: the lane is still held.
+  sq_init(&q, 8);
+  submit(&q, A, 0, SQ_RUN);
+  b1 = submit(&q, B, 1, SQ_WAIT);
+  CHECK(sq_abandon(&q, b1, SQ_GONE) == 1 && q.running.ticket && !q.waiting_count);
+  submit(&q, C, 2, SQ_WAIT);
+}
+
+static void test_times(void) {
+  sq_queue q;
+  sq_init(&q, 8);
+  CHECK(sq_retry_after(&q) == 1);
+  submit(&q, A, 100, SQ_RUN);
+  CHECK(q.last_wait_s == 0);
+  uint64_t b = submit(&q, B, 101, SQ_WAIT), c = submit(&q, C, 103, SQ_WAIT);
+  CHECK(sq_finish(&q, 108) == b);
+  CHECK(q.last_wait_s == 7 && q.longest_wait_s == 7 && q.service_s == 8);
+  CHECK(q.running.since == 108 && sq_retry_after(&q) == 8);
+  CHECK(sq_finish(&q, 112) == c);
+  CHECK(q.last_wait_s == 9 && q.longest_wait_s == 9 && q.service_s == 7); // 0.75 * 8 + 0.25 * 4
+  CHECK(sq_finish(&q, 512) == 0 && sq_retry_after(&q) == 60);
+  submit(&q, A, 600, SQ_RUN);
+  CHECK(q.last_wait_s == 0 && q.longest_wait_s == 9);
+  CHECK(sq_finish(&q, 600.25) == 0 && sq_retry_after(&q) > 1);
+  // A request that gives its turn up unrun is cancelled, not served, and
+  // its instant on the lane does not shorten the retry advice.
+  sq_init(&q, 8);
+  submit(&q, A, 0, SQ_RUN);
+  b = submit(&q, B, 1, SQ_WAIT);
+  c = submit(&q, C, 2, SQ_WAIT);
+  CHECK(sq_finish(&q, 10) == b && q.service_s == 10 && q.served == 2);
+  CHECK(sq_skip(&q, 10.5) == c && sq_running(&q, c));
+  CHECK(q.service_s == 10 && q.served == 2 && q.cancelled == 1 && q.last_wait_s == 8.5);
+  CHECK(sq_skip(&q, 11) == 0 && q.served == 1 && q.cancelled == 2 && !q.running.ticket);
+  CHECK(sq_skip(&q, 12) == 0 && q.served == 1 && q.cancelled == 2);
+}
+
+static void test_client_id(void) {
+  char label[SQ_LABEL], other[SQ_LABEL];
+  const char *peer = "127.0.0.1";
+  uint64_t opencode = sq_client_id(NULL, "Bearer unused", "opencode/2.5.1", peer, label, sizeof label);
+  CHECK(!strcmp(label + strcspn(label, " "), " opencode/2.5.1") && !strstr(label, "unused"));
+  CHECK(opencode == sq_client_id("", "Bearer unused", "opencode/2.5.1", peer, other, sizeof other));
+  CHECK(!strcmp(label, other));
+  // Another tool, another token or another machine is another client.
+  CHECK(opencode != sq_client_id(NULL, "Bearer unused", "codex_cli_rs/0.80", peer, label, sizeof label));
+  CHECK(opencode != sq_client_id(NULL, "Bearer other", "opencode/2.5.1", peer, label, sizeof label));
+  CHECK(strcmp(label, other) && !strstr(label, "other"));
+  CHECK(opencode != sq_client_id(NULL, "Bearer unused", "opencode/2.5.1", "10.0.0.2", label, sizeof label));
+  CHECK(opencode != sq_client_id(NULL, NULL, "opencode/2.5.1", peer, label, sizeof label));
+  CHECK(!strcmp(label, "127.0.0.1 opencode/2.5.1"));
+  // The parts do not run together.
+  CHECK(sq_client_id(NULL, "ab", "c", peer, label, sizeof label) !=
+        sq_client_id(NULL, "a", "bc", peer, label, sizeof label));
+  // "user" names the client whatever sent the request.
+  uint64_t user = sq_client_id("batch-7", "Bearer unused", "opencode/2.5.1", peer, label, sizeof label);
+  CHECK(!strcmp(label, "user:batch-7") && user != opencode);
+  CHECK(user == sq_client_id("batch-7", NULL, "curl/8.7.1", "10.0.0.2", label, sizeof label));
+  CHECK(user != sq_client_id("batch-8", NULL, "curl/8.7.1", "10.0.0.2", label, sizeof label));
+  // Nothing known: one shared client, and a printable label.
+  CHECK(sq_client_id(NULL, NULL, NULL, NULL, label, sizeof label) ==
+        sq_client_id("", "", "", "", other, sizeof other));
+  CHECK(!strcmp(label, "- -"));
+  sq_client_id("tab\there \"quoted\" \xc3\xa9", NULL, NULL, NULL, label, sizeof label);
+  CHECK(!strcmp(label, "user:tab_here _quoted_ __"));
+  char tiny[8];
+  sq_client_id("a-long-user-name", NULL, NULL, NULL, tiny, sizeof tiny);
+  CHECK(!strcmp(tiny, "user:a-"));
+
+  // The burst that motivated the queue, on real identities: one tool sends
+  // eight requests (separate conversations, one identity), then another
+  // tool sends one, which runs as soon as the request in progress ends.
+  sq_queue q;
+  sq_init(&q, 64);
+  uint64_t codex = sq_client_id(NULL, "Bearer unused", "codex_cli_rs/0.80", peer, label, sizeof label);
+  uint64_t ticket, first = 0, short_one;
+  CHECK(sq_submit(&q, opencode, "opencode", 0, &ticket) == SQ_RUN);
+  for (int i = 0; i < 7; ++i) {
+    CHECK(sq_submit(&q, opencode, "opencode", 0, &ticket) == SQ_WAIT);
+    if (!first)
+      first = ticket;
+  }
+  CHECK(sq_submit(&q, codex, "codex", 1, &short_one) == SQ_WAIT);
+  CHECK(sq_ahead(&q, short_one) == 0 && sq_ahead(&q, first) == 1);
+  CHECK(sq_finish(&q, 2) == short_one && sq_finish(&q, 3) == first);
+}
+
+// ---- The gate under threads ----------------------------------------------
+
+static void nap(void) {
+  struct timespec t = {.tv_nsec = 1000000};
+  nanosleep(&t, NULL);
+}
+
+static double clock_s(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void until_waiting(sq_gate *g, uint32_t count) {
+  double deadline = clock_s() + 30;
+  for (;;) {
+    sq_stats s;
+    sq_gate_stats(g, &s);
+    if (s.waiting == count)
+      return;
+    CHECK(clock_s() < deadline);
+    nap();
+  }
+}
+
+typedef struct {
+  sq_gate *gate;
+  uint64_t client;
+  int name;
+  double max_wait_s;
+  int leave_after;   // tick: the client leaves on this call (0: never)
+  int leave_at_turn; // tick: the client leaves when its turn comes
+  // Results.
+  sq_result result;
+  sq_pass pass;
+  int ticks, first_ahead, last_ahead;
+  double first_running_s;
+} fake_client;
+
+static pthread_mutex_t order_mu = PTHREAD_MUTEX_INITIALIZER;
+static int order[64], order_count;
+
+static int fake_tick(void *context, const sq_pass *state) {
+  fake_client *c = context;
+  if (!c->ticks++) {
+    c->first_ahead = (int)state->ahead;
+    c->first_running_s = state->running_s;
+  }
+  c->last_ahead = (int)state->ahead;
+  if (c->leave_after && c->ticks >= c->leave_after)
+    return 1;
+  return c->leave_at_turn && state->turn;
+}
+
+static void *fake_request(void *context) {
+  fake_client *c = context;
+  char label[16];
+  snprintf(label, sizeof label, "client-%d", c->name);
+  sq_wait w = {.client = c->client, .label = label, .max_wait_s = c->max_wait_s,
+               .poll_s = 0.005, .tick = fake_tick, .context = c};
+  c->result = sq_gate_enter(c->gate, &w, &c->pass);
+  if (c->result != SQ_RUN)
+    return NULL;
+  pthread_mutex_lock(&order_mu);
+  order[order_count++] = c->name;
+  pthread_mutex_unlock(&order_mu);
+  // "Generate": hold the lane long enough that a wrong grant would interleave.
+  sq_stats s;
+  sq_gate_stats(c->gate, &s);
+  CHECK(s.running && !strcmp(s.running_client, label));
+  nap();
+  sq_gate_leave(c->gate);
+  return NULL;
+}
+
+// Several clients at once: the lane serves them in round-robin order, one at
+// a time, and each learns how long it waited.
+static void test_gate_order(void) {
+  sq_gate g;
+  CHECK(sq_gate_init(&g, 16) == 0);
+  sq_wait holder = {.client = A, .label = "holder"};
+  sq_pass pass;
+  CHECK(sq_gate_enter(&g, &holder, &pass) == SQ_RUN && pass.wait_s == 0);
+  // Arrivals: A A A (the holder's client), B, C C, B, D.
+  const uint64_t who[] = {A, A, A, B, C, C, B, D};
+  const int expected[] = {3, 4, 7, 0, 6, 5, 1, 2}; // B C D A B C A A by index
+  enum { N = 8 };
+  fake_client clients[N] = {0};
+  pthread_t threads[N];
+  for (int i = 0; i < N; ++i) {
+    clients[i] = (fake_client){.gate = &g, .client = who[i], .name = i};
+    CHECK(!pthread_create(&threads[i], NULL, fake_request, &clients[i]));
+    until_waiting(&g, (uint32_t)i + 1);
+  }
+  sq_stats s;
+  sq_gate_stats(&g, &s);
+  CHECK(s.running && s.waiting == N && s.clients == 4 && s.max_waiting == 16);
+  CHECK(!strcmp(s.running_client, "holder") && s.served == 1);
+  order_count = 0;
+  nap();
+  sq_gate_leave(&g);
+  for (int i = 0; i < N; ++i)
+    CHECK(!pthread_join(threads[i], NULL));
+  CHECK(order_count == N);
+  for (int i = 0; i < N; ++i) {
+    CHECK(order[i] == expected[i]);
+    const fake_client *c = &clients[expected[i]];
+    CHECK(c->result == SQ_RUN && c->pass.wait_s > 0 && c->ticks >= 2);
+    CHECK(c->last_ahead == 0 && c->first_running_s >= 0);
+  }
+  // What each was told on arrival was its place among those then waiting.
+  const int on_arrival[] = {0, 1, 2, 0, 1, 3, 3, 2};
+  for (int i = 0; i < N; ++i)
+    CHECK(clients[i].first_ahead == on_arrival[i]);
+  sq_gate_stats(&g, &s);
+  CHECK(!s.running && !s.waiting && s.served == N + 1 && !s.cancelled && !s.timed_out);
+  CHECK(s.longest_wait_s > 0 && s.service_s > 0 && s.running_client[0] == 0);
+  sq_gate_destroy(&g);
+}
+
+// Depth and wait limits, and a client that leaves while queued or just as
+// its turn comes: none of them runs, and the lane goes to the next request.
+static void test_gate_limits(void) {
+  sq_gate g;
+  CHECK(sq_gate_init(&g, 3) == 0);
+  sq_wait holder = {.client = A, .label = "holder"};
+  CHECK(sq_gate_enter(&g, &holder, NULL) == SQ_RUN);
+  fake_client timeout = {.gate = &g, .client = B, .name = 0, .max_wait_s = 0.05};
+  fake_client leaver = {.gate = &g, .client = C, .name = 1, .leave_after = 3};
+  fake_client at_turn = {.gate = &g, .client = D, .name = 2, .leave_at_turn = 1};
+  fake_client second = {.gate = &g, .client = B, .name = 3};
+  fake_client third = {.gate = &g, .client = C, .name = 4};
+  pthread_t threads[5];
+  order_count = 0;
+  double began = clock_s();
+  CHECK(!pthread_create(&threads[0], NULL, fake_request, &timeout));
+  CHECK(!pthread_create(&threads[1], NULL, fake_request, &leaver));
+  CHECK(!pthread_join(threads[0], NULL) && !pthread_join(threads[1], NULL));
+  CHECK(timeout.result == SQ_TIMEOUT && timeout.pass.wait_s >= 0.05);
+  CHECK(timeout.pass.retry_after_s >= 1 && clock_s() - began < 20);
+  CHECK(leaver.result == SQ_GONE && leaver.ticks == 3 && !order_count);
+  sq_stats s;
+  sq_gate_stats(&g, &s);
+  CHECK(s.running && !s.waiting && s.timed_out == 1 && s.cancelled == 1 && s.served == 1);
+  double age = s.running_s;
+  nap();
+  sq_gate_stats(&g, &s);
+  CHECK(s.running_s > age);
+
+  CHECK(!pthread_create(&threads[2], NULL, fake_request, &at_turn));
+  until_waiting(&g, 1);
+  CHECK(!pthread_create(&threads[3], NULL, fake_request, &second));
+  until_waiting(&g, 2);
+  CHECK(!pthread_create(&threads[4], NULL, fake_request, &third));
+  until_waiting(&g, 3);
+  // Full: one more is refused at once, without a tick, and told when to retry.
+  fake_client refused = {.gate = &g, .client = D, .name = 5};
+  began = clock_s();
+  fake_request(&refused);
+  CHECK(refused.result == SQ_FULL && !refused.ticks && clock_s() - began < 5);
+  CHECK(refused.pass.retry_after_s >= 1 && refused.pass.waiting == 3);
+  sq_gate_leave(&g);
+  for (int i = 2; i < 5; ++i)
+    CHECK(!pthread_join(threads[i], NULL));
+  // The request whose client had left got its turn, gave it up unrun, and
+  // the two behind it ran in order.
+  CHECK(at_turn.result == SQ_GONE && at_turn.ticks >= 2);
+  CHECK(order_count == 2 && order[0] == 3 && order[1] == 4);
+  CHECK(second.result == SQ_RUN && third.result == SQ_RUN);
+  sq_gate_stats(&g, &s);
+  CHECK(!s.running && !s.waiting && s.served == 3 && s.cancelled == 2);
+  CHECK(s.timed_out == 1 && s.rejected == 1);
+  // The lane is free: a new request runs without waiting or ticking.
+  fake_client after = {.gate = &g, .client = D, .name = 6};
+  fake_request(&after);
+  CHECK(after.result == SQ_RUN && !after.ticks && after.pass.wait_s == 0);
+  sq_gate_destroy(&g);
+}
+
+int main(void) {
+  test_fifo();
+  test_round_robin();
+  test_ahead_matches_service();
+  test_no_starvation();
+  test_limits();
+  test_abandon();
+  test_times();
+  test_client_id();
+  test_gate_order();
+  test_gate_limits();
+  puts("server queue: FIFO per client, round-robin across clients, limits, cancellation and the gate passed");
+  return 0;
+}

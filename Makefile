@@ -117,6 +117,19 @@ build/server_plan_cli: $(OBJ)/tests/server_plan_cli.o $(SERVER_PLAN)
 build/server_plan_test build/server_plan_cli:
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
+# quench-server's fair queue for the generation lane (src/server_queue.c):
+# the scheduler on an injected clock and its blocking gate under threads. No
+# engine. mk/server_queue.mk links it into the server.
+ifneq ($(shell uname -s),Darwin)
+build/server_queue_test: LDFLAGS += -pthread
+endif
+build/server_queue_test: $(OBJ)/tests/server_queue_test.o $(OBJ)/src/server_queue.o
+	$(CC) $(LDFLAGS) $^ -lm -o $@
+
+.PHONY: server-queue-test
+server-queue-test: build/server_queue_test
+	build/server_queue_test
+
 # The graph scratch pool the adapters share, on a counting backend.
 build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_pool.o
 	$(CC) $(LDFLAGS) $^ -o $@
@@ -188,13 +201,14 @@ chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
 test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
-    build/graph_scratch_test build/qwen4_dims_test
+    build/graph_scratch_test build/qwen4_dims_test build/server_queue_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
 	build/scratch_pool_test
 	build/graph_scratch_test
 	build/server_plan_test
+	build/server_queue_test
 	build/qwen4_dims_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
