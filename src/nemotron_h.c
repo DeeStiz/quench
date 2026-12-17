@@ -26,6 +26,7 @@
 
 // Shared Metal 4 runtime bridge (src/stage_device.m).
 int stage_open(const char *path);
+const char *stage_open_error(void);
 void stage_close(void);
 int stage_buffer(size_t bytes);
 void *stage_data(unsigned index);
@@ -621,8 +622,7 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
   if (nh_config_load(directory, &e->g.c, e->g.error, sizeof e->g.error) ||
       nh_manifest_check(directory, &e->g.c, &m, e->g.error, sizeof e->g.error) ||
       (stage_open(metallib)
-           ? fail(e->g.error, sizeof e->g.error, "cannot open Metal library %s",
-                  metallib)
+           ? fail(e->g.error, sizeof e->g.error, "%s", stage_open_error())
            : (e->opened = 1, 0))) {
     fail(error, error_size, "%s", e->g.error);
     nh_close((qd_adapter *)e);

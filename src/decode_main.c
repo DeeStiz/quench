@@ -21,6 +21,7 @@
 #include <time.h>
 
 int stage_open(const char *path);
+const char *stage_open_error(void);
 void stage_close(void);
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -179,7 +180,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (stage_open(metallib)) {
-    fprintf(stderr, "cannot open Metal library %s\n", metallib);
+    fprintf(stderr, "%s\n", stage_open_error());
     free(latent);
     return 1;
   }

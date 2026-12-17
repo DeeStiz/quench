@@ -25,6 +25,7 @@ static uint32_t copy_limit(const qd_engine_options *o) {
 }
 
 int stage_open(const char *path);
+const char *stage_open_error(void);
 void stage_close(void);
 
 enum {
@@ -162,7 +163,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     return -1;
   const uint8_t *kinds = c->kinds;
   if (stage_open(metallib))
-    return fail(error, size, "cannot open the Metal library %s", metallib);
+    return fail(error, size, "%s", stage_open_error());
   e->opened = 1;
   double start = now();
   if (!(e->backbone = qd_weights_bind(directory, 0, error, size)) ||

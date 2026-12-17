@@ -17,6 +17,7 @@
 #include <time.h>
 
 int stage_open(const char *);
+const char *stage_open_error(void);
 void stage_close(void);
 int stage_buffer(size_t);
 void *stage_data(unsigned);
@@ -633,8 +634,12 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   if (q35_ops_register() ||
       qd_register_signatures(signatures,
                              sizeof signatures / sizeof *signatures) ||
-      (e->cfg.enable_moe && gemma4_moe_register()) || stage_open(lib)) {
+      (e->cfg.enable_moe && gemma4_moe_register())) {
     fail(e, "cannot initialize Gemma Metal kernels");
+    goto bad;
+  }
+  if (stage_open(lib)) {
+    fail(e, "%s", stage_open_error());
     goto bad;
   }
   e->opened = 1;

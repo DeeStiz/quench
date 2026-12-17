@@ -7,6 +7,7 @@
 
 // Shared Metal 4 runtime bridge (src/stage_device.m).
 int stage_open(const char *path);
+const char *stage_open_error(void);
 void stage_close(void);
 
 struct qd_stage_session {
@@ -42,7 +43,7 @@ qd_stage_session *qd_stage_session_open(const char *metallib, char *error,
     stage_close();
     free(s);
     if (error_size)
-      snprintf(error, error_size, "cannot open Metal library %s", metallib);
+      snprintf(error, error_size, "%s", stage_open_error());
     return NULL;
   }
   current = s;

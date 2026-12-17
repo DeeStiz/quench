@@ -37,6 +37,7 @@
 
 // Shared Metal 4 runtime bridge (src/stage_device.m).
 int stage_open(const char *path);
+const char *stage_open_error(void);
 void stage_close(void);
 int stage_buffer(size_t bytes);
 void *stage_data(unsigned index);
@@ -909,8 +910,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     else
       e->session = session;
   } else if (!st && stage_open(metallib)) {
-    st = fail(e->f.error, sizeof e->f.error, "cannot open Metal library %s",
-              metallib);
+    st = fail(e->f.error, sizeof e->f.error, "%s", stage_open_error());
   } else if (!st) {
     e->opened = 1;
   }

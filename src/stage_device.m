@@ -148,16 +148,22 @@ static BOOL pipeline_fits(NSString *name, id<MTLComputePipelineState> p) {
   return NO;
 }
 
+// Why the last stage_open failed, for the caller to report: the GPU verdict
+// when the engine refuses this GPU, otherwise what Metal refused.
+static char open_error[1024];
+const char *stage_open_error(void) { return open_error; }
+
 int stage_open(const char *path) {
   @autoreleasepool {
     NSError *error = nil;
+    open_error[0] = 0;
     gpu = MTLCreateSystemDefaultDevice();
     // The same go/no-go quench check reports, from the device's capabilities.
     qd_hardware hardware;
     qd_hardware_probe_device(&hardware, (__bridge void *)gpu);
     qd_hardware_support(&hardware, &support);
     if (!gpu || support.status == QD_GPU_UNSUPPORTED) {
-      fprintf(stderr, "quench: %s\n", support.summary);
+      snprintf(open_error, sizeof open_error, "%s", support.summary);
       return -1;
     }
     static BOOL warned;
@@ -167,6 +173,12 @@ int stage_open(const char *path) {
     }
     library = [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(path)]
                                error:&error];
+    if (!library) {
+      snprintf(open_error, sizeof open_error, "cannot open Metal library %s: %s", path,
+               error.localizedDescription.UTF8String ?: "unknown error");
+      unverified_hint();
+      return -1;
+    }
     compiler = [gpu newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
                                         error:&error];
     queue = [gpu newMTL4CommandQueue];
@@ -179,8 +191,8 @@ int stage_open(const char *path) {
                                      error:&error];
     if (!library || !compiler || !queue || !residency || !allocator ||
         !command || !second_allocator || !second_command) {
-      fprintf(stderr, "Metal initialization: %s\n",
-              error.description.UTF8String);
+      snprintf(open_error, sizeof open_error, "Metal initialization failed: %s",
+               error.localizedDescription.UTF8String ?: "a command queue, allocator or residency set could not be created");
       unverified_hint();
       return -1;
     }
