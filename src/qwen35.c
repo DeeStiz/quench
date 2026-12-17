@@ -24,6 +24,7 @@
 #include "logit_sampler.h"
 #include "decode_graph.h"
 #include "qwen35_ops.h"
+#include "scratch_pool.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -85,12 +86,6 @@ typedef struct {
 } q35_state;
 
 typedef struct {
-  uint64_t size;
-  uint32_t *handles;
-  uint32_t count, cap, cursor, saved;
-} q35_pool;
-
-typedef struct {
   uint64_t key, used;
   int saved, reuse;
   uint32_t count;
@@ -130,9 +125,7 @@ typedef struct {
   // Hidden taps: rows of the last forward after these logical layers.
   uint32_t taps[Q35_MAX_TAPS], tap_buf[Q35_MAX_TAPS], tap_count, tap_rows;
 
-  q35_pool *pools;
-  uint32_t pool_count, pool_cap;
-  uint64_t scratch_bytes, scratch_limit;
+  qd_scratch_pool scratch;
 
   qd_op *ops;
   q35_variant variants[Q35_VARIANTS];
@@ -437,66 +430,15 @@ static void reset_state(q35_engine *e) {
   e->pos = 0;
 }
 
-// ---- Scratch pool (same scheme as the Nemotron-H adapter) -------------------
+// ---- Scratch pool (src/scratch_pool.c) --------------------------------------
 
-static void scratch_reset(q35_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].cursor = e->pools[i].saved = 0;
-}
-static void scratch_save(q35_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].saved = e->pools[i].cursor;
-}
-static void scratch_restore(q35_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].cursor = e->pools[i].saved;
+static int scratch_buffer(void *context, uint64_t bytes) {
+  (void)context;
+  return stage_buffer(bytes);
 }
 
 static uint32_t scratch_alloc(q35_engine *e, uint64_t bytes) {
-  bytes = bytes < 64 ? 64 : (bytes + 63u) & ~63ull;
-  q35_pool *p = NULL;
-  for (uint32_t i = 0; i < e->pool_count && !p; ++i)
-    if (e->pools[i].size == bytes)
-      p = &e->pools[i];
-  if (p && p->cursor < p->count)
-    return p->handles[p->cursor++];
-  if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-    fail(e->error, sizeof e->error, "scratch limit exceeded");
-    return 0;
-  }
-  if (!p) {
-    if (e->pool_count == e->pool_cap) {
-      uint32_t nc = e->pool_cap ? 2 * e->pool_cap : 32;
-      q35_pool *np = realloc(e->pools, nc * sizeof *np);
-      if (!np) {
-        fail(e->error, sizeof e->error, "out of memory");
-        return 0;
-      }
-      e->pools = np;
-      e->pool_cap = nc;
-    }
-    p = &e->pools[e->pool_count++];
-    *p = (q35_pool){.size = bytes};
-  }
-  if (p->count == p->cap) {
-    uint32_t nc = p->cap ? 2 * p->cap : 4;
-    uint32_t *nh = realloc(p->handles, nc * sizeof *nh);
-    if (!nh) {
-      fail(e->error, sizeof e->error, "out of memory");
-      return 0;
-    }
-    p->handles = nh;
-    p->cap = nc;
-  }
-  int h = stage_buffer(bytes);
-  if (h <= 0) {
-    fail(e->error, sizeof e->error, "cannot allocate scratch buffer");
-    return 0;
-  }
-  p->handles[p->count++] = (uint32_t)h;
-  p->cursor = p->count;
-  e->scratch_bytes += bytes;
-  return (uint32_t)h;
+  return qd_scratch_alloc(&e->scratch, bytes, e->error, sizeof e->error);
 }
 
 // ---- Graph -----------------------------------------------------------------
@@ -590,13 +532,13 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
   uint32_t H = c->hidden, I = c->inter, nf = e->norm_flags;
   float eps = c->eps;
 
-  scratch_reset(e);
+  qd_scratch_reset(&e->scratch);
   uint32_t xa = scratch_alloc(e, (uint64_t)rows * H * 2);
   uint32_t xb = scratch_alloc(e, (uint64_t)rows * H * 2);
   uint32_t hn = scratch_alloc(e, (uint64_t)rows * H * 2);
   uint32_t write = e->loop.present ? scratch_alloc(e, (uint64_t)rows * H * 2)
                                    : 0;
-  scratch_save(e);
+  qd_scratch_save(&e->scratch);
   if (e->vision) {
     uint32_t *positions = stage_data(e->image_positions);
     uint16_t *embeddings = xa ? stage_data(xa) : NULL;
@@ -610,7 +552,7 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
   uint32_t x = xa;
   int normed = 0;
   for (uint32_t v = 0; v < e->visit_count && !g.failed && !e->error[0]; ++v) {
-    scratch_restore(e);
+    qd_scratch_restore(&e->scratch);
     uint32_t l = e->visits[v];
     const q35_layer *L = &e->layer[l];
     const q35_state *S = &e->state[v];
@@ -658,7 +600,7 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
       q35_op_copy(&g, x, e->tap_buf[t], rows * H, 0, 0);
   }
   if (logits && !g.failed && !e->error[0]) {
-    scratch_restore(e);
+    qd_scratch_restore(&e->scratch);
     uint32_t last = scratch_alloc(e, (uint64_t)H * 2);
     uint32_t normed_last = scratch_alloc(e, (uint64_t)H * 2);
     q35_op_copy(&g, x, last, H, (rows - 1) * H, 0);
@@ -895,7 +837,7 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
 static void finish_result(const q35_engine *e, qd_engine_result *r) {
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch_bytes;
+  r->scratch_bytes = e->scratch.bytes;
 }
 
 static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
@@ -1090,9 +1032,7 @@ static void q35_close(qd_adapter *a) {
     stage_close();
   q35_manifest_free(&e->m);
   free(e->handles);
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    free(e->pools[i].handles);
-  free(e->pools);
+  qd_scratch_free(&e->scratch);
   for (uint32_t i = 0; i < Q35_VARIANTS; ++i) {
     free(e->variants[i].ops);
     free(e->variants[i].plan);
@@ -1123,7 +1063,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->options = *options;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
-  e->scratch_limit = e->options.scratch_limit ? e->options.scratch_limit
+  e->scratch.create = scratch_buffer;
+  e->scratch.lowest_handle = 1;
+  e->scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;
   for (uint32_t i = 0; i < Q35_VARIANTS; ++i)
     e->variants[i].saved = e->variants[i].reuse = -1;

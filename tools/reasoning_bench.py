@@ -1,13 +1,24 @@
 """Score bounded Qwen4 tasks on an isolated, already loaded Quench server.
 
 Record the full requests, replies and token usage locally. Never run generated
-code or tools. The inventory response is a fixed fixture, not a tool executor.
+code or tools. Tool responses are fixed fixtures, not a tool executor.
+
+Suites: mixed, code and all are the original ten tasks (all = mixed + code,
+also called legacy), unchanged so earlier scores stay comparable. extended is
+the generated suite in tools/eval_tasks.py and full runs all ten plus extended.
+Compare two runs with tools/reasoning_compare.py. See docs/evaluation.md.
 """
 import argparse
+from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
+import sys
 import time
 from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import eval_tasks  # noqa: E402
 
 CASES = {
     "patch": (
@@ -90,7 +101,19 @@ def matches(name, content, expected):
     return json.dumps(actual) == json.dumps(expected)
 
 
-def trial(base, model, name, seed, effort, temperature, limit, strict_format):
+def http_send(base, timeout=240):
+    """POST one encoded chat request and return the raw reply bytes."""
+    def send(data):
+        req = Request(base + "/chat/completions", data=data,
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=timeout) as response:
+            return response.read()
+    return send
+
+
+def trial(base, model, name, seed, effort, temperature, limit, strict_format, send=None):
+    """One original task. The request bytes are pinned by tests/reasoning_bench_test.py."""
+    send = send or http_send(base)
     if name == "tool":
         prompt = ("Call inventory once for depot Willow. Then report available units "
                   "(on hand minus reserved minus damaged) as a bare integer.")
@@ -108,30 +131,37 @@ def trial(base, model, name, seed, effort, temperature, limit, strict_format):
         body["tools"] = [TOOL]
     turns = []
     passed = False
+    reason = "no reply"
     for turn in range(2 if name == "tool" else 1):
-        req = Request(base + "/chat/completions", data=json.dumps(body).encode(),
-                      headers={"Content-Type": "application/json"})
+        data = json.dumps(body).encode()
         start = time.monotonic()
-        with urlopen(req, timeout=240) as response:
-            raw = response.read()
+        raw = send(data)
         elapsed = time.monotonic() - start
         reply = json.loads(raw)
         choice = reply["choices"][0]
         message = choice["message"]
-        turns.append(dict(request=json.loads(req.data), response=reply, seconds=elapsed))
+        turns.append(dict(request=json.loads(data), response=reply, seconds=elapsed))
         if name != "tool" or turn:
+            content = message.get("content") or ""
             passed = (choice["finish_reason"] == "stop" and not message.get("tool_calls")
-                      and matches(name, message.get("content") or "", expected))
+                      and matches(name, content, expected))
+            reason = ("ok" if passed else f"finish_reason {choice['finish_reason']}"
+                      if choice["finish_reason"] != "stop" else "unexpected tool call"
+                      if message.get("tool_calls") else
+                      f"wrong value or format: {eval_tasks.short(content.strip())}")
             break
         calls = message.get("tool_calls") or []
         if choice["finish_reason"] != "tool_calls" or len(calls) != 1:
+            reason = f"expected one inventory call, got {len(calls)} ({choice['finish_reason']})"
             break
         call = calls[0]
         try:
             args = json.loads(call["function"]["arguments"])
         except (ValueError, TypeError):
+            reason = "tool arguments are not JSON"
             break
         if call["function"]["name"] != "inventory" or args != {"depot": "Willow"}:
+            reason = f"wrong call {call['function']['name']}({call['function']['arguments']})"
             break
         body["messages"].extend([message, dict(role="tool", tool_call_id=call["id"],
                                              content='{"on_hand":238,"reserved":52,"damaged":13}')])
@@ -139,40 +169,256 @@ def trial(base, model, name, seed, effort, temperature, limit, strict_format):
     return dict(case=name, seed=seed, passed=passed, seconds=sum(t["seconds"] for t in turns),
                 tokens=sum(u["completion_tokens"] for u in usage),
                 reasoning=sum(u["completion_tokens_details"]["reasoning_tokens"] for u in usage),
-                turns=turns)
+                turns=turns, reason=reason)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
+STRICT = ("A program parses your final answer. Follow the requested output format exactly. "
+          "No Markdown, labels or explanations. Use the requested tool if needed.")
+LEGACY = [*CASES, "tool", *CODE]
+SUITES = {"mixed": [*CASES, "tool"], "code": list(CODE), "all": LEGACY, "legacy": LEGACY}
+
+
+def legacy_fingerprint(name):
+    spec = ("tool", 173, TOOL) if name == "tool" else (CODE if name in CODE else CASES)[name]
+    return hashlib.sha256(json.dumps([name, spec], sort_keys=True).encode()).hexdigest()
+
+
+class Fail(Exception):
+    pass
+
+
+def usage_sums(turns):
+    usage = [t["response"].get("usage") or {} for t in turns]
+    return dict(tokens=sum(u.get("completion_tokens", 0) for u in usage),
+                reasoning=sum((u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+                              for u in usage),
+                prompt_tokens=sum(u.get("prompt_tokens", 0) for u in usage),
+                cached_tokens=sum((u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                                  for u in usage))
+
+
+def run_task(task, send, model, seed, effort, temperature, limit, strict_format):
+    """Run one eval_tasks.Task through send(bytes) -> bytes and grade every turn."""
+    limit = max(limit, task.min_limit)
+    messages = [dict(role="system", content=STRICT)] if strict_format else []
+    turns, reason, error = [], "ok", None
+    try:
+        for index, turn in enumerate(task.turns):
+            where = f"turn {index + 1}: " if len(task.turns) > 1 else ""
+            messages.extend(dict(m) for m in turn.history)
+            messages.append(dict(role="user", content=turn.user))
+            remaining = list(turn.calls)
+            for _ in range(len(turn.calls) + 1):
+                body = dict(model=model, messages=messages, temperature=temperature, top_p=0.95,
+                            top_k=20, presence_penalty=0, seed=seed, reasoning_effort=effort,
+                            max_tokens=limit)
+                if task.tools:
+                    body["tools"] = task.tools
+                for key, value in turn.request.items():
+                    if value is None:
+                        body.pop(key, None)
+                    else:
+                        body[key] = value
+                data = json.dumps(body).encode()
+                start = time.monotonic()
+                raw = send(data)
+                elapsed = time.monotonic() - start
+                reply = json.loads(raw)
+                turns.append(dict(turn=index, request=json.loads(data), response=reply,
+                                  seconds=elapsed))
+                choice = reply["choices"][0]
+                message = dict(choice["message"], role="assistant")
+                finish = choice.get("finish_reason")
+                calls = message.get("tool_calls") or []
+                if calls:
+                    names = ", ".join(str((c.get("function") or {}).get("name")) for c in calls)
+                    if task.no_tool_calls or not remaining:
+                        raise Fail(f"{where}unexpected tool call {names}")
+                    if finish != "tool_calls":
+                        raise Fail(f"{where}tool call with finish_reason {finish}")
+                    replies = []
+                    for call in calls:
+                        fn = call.get("function") or {}
+                        try:
+                            args = eval_tasks.parse_json(fn.get("arguments") or "{}")
+                        except (ValueError, TypeError):
+                            raise Fail(f"{where}{fn.get('name')} arguments are not JSON: "
+                                       f"{eval_tasks.short(fn.get('arguments'))}") from None
+                        same = [e for e in remaining if e.name == fn.get("name")]
+                        hit = next((e for e in same if eval_tasks.same(e.args, args) is None), None)
+                        if hit is None:
+                            why = eval_tasks.same(same[0].args, args) if same else "not expected now"
+                            raise Fail(f"{where}wrong call {fn.get('name')}: {why}")
+                        remaining.remove(hit)
+                        replies.append(dict(role="tool", tool_call_id=call.get("id"),
+                                            content=hit.result))
+                    messages.extend([message, *replies])
+                    continue
+                if remaining:
+                    raise Fail(f"{where}answered before calling {remaining[0].name}")
+                if finish != turn.finish:
+                    raise Fail(f"{where}finish_reason {finish}, expected {turn.finish}")
+                if turn.usage:
+                    ok, why = turn.usage(reply.get("usage") or {})
+                    if not ok:
+                        raise Fail(where + why)
+                ok, why = turn.grader.check(message.get("content") or "")
+                if not ok:
+                    raise Fail(where + why)
+                messages.append(message)
+                break
+            else:
+                raise Fail(f"{where}more tool rounds than expected")
+    except Fail as e:
+        reason = str(e)
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        error = f"{type(e).__name__}: {e}"
+        reason = "error: " + error
+    row = dict(case=task.name, category=task.category, seed=seed, effort=effort,
+               passed=reason == "ok", reason=reason, seconds=sum(t["seconds"] for t in turns),
+               **usage_sums(turns), fingerprint=task.fingerprint(), turns=turns)
+    if error:
+        row["error"] = error
+    return row
+
+
+def run_legacy(base, model, name, args, send):
+    try:
+        row = trial(base, model, name, args.seed, args.effort, args.temperature, args.limit,
+                    args.strict_format, send=send)
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        row = dict(case=name, seed=args.seed, passed=False, seconds=0, turns=[],
+                   reason=f"error: {type(e).__name__}: {e}", error=f"{type(e).__name__}: {e}")
+    sums = usage_sums(row["turns"]) if row["turns"] else {}
+    return dict(row, category="legacy", effort=args.effort, fingerprint=legacy_fingerprint(name),
+                **{k: v for k, v in sums.items() if k not in row})
+
+
+def summarize(rows):
+    cats = defaultdict(lambda: dict(passed=0, total=0, errors=0, seconds=0.0, tokens=0))
+    for row in rows:
+        for key in (row.get("category", "legacy"), "all"):
+            c = cats[key]
+            c["total"] += 1
+            c["passed"] += bool(row["passed"])
+            c["errors"] += "error" in row
+            c["seconds"] += row.get("seconds", 0)
+            c["tokens"] += row.get("tokens", 0)
+    return dict(cats)
+
+
+def plan(args):
+    names = SUITES.get(args.suite, LEGACY if args.suite == "full" else [])
+    tasks = []
+    if args.suite in ("extended", "full"):
+        tasks = eval_tasks.build_tasks(args.gen_seed, args.haystack_tokens)
+    if args.only:
+        keep = args.only.split(",")
+        names = [n for n in names if n in keep]
+        tasks = [t for t in tasks if t.name in keep]
+    return names, tasks
+
+
+def list_plan(names, tasks, args):
+    total_chars = total_limit = 0
+    for name in names:
+        prompt = name if name == "tool" else (CODE if name in CODE else CASES)[name][0]
+        requests = 2 if name == "tool" else 1
+        total_chars += len(prompt)
+        total_limit += requests * args.limit
+        print(f"{name:20} legacy          {len(prompt):7} chars {requests} requests")
+    for t in tasks:
+        chars = sum(len(x.user) + sum(len(m["content"]) for m in x.history) for x in t.turns)
+        chars += len(json.dumps(t.tools)) if t.tools else 0
+        requests = sum(len(x.calls) + 1 for x in t.turns)
+        limit = sum((len(x.calls) + 1) * x.request.get("max_tokens", max(args.limit, t.min_limit))
+                    for x in t.turns)
+        total_chars += chars
+        total_limit += limit
+        print(f"{t.name:20} {t.category:15} {chars:7} chars {requests} requests")
+    print(f"{len(names) + len(tasks)} tasks, {total_chars} new prompt characters "
+          f"(about {total_chars // 4} tokens before templates), at most {total_limit} output IDs")
+
+
+def main(argv=None, send=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("model")
-    p.add_argument("output", type=Path)
-    p.add_argument("--port", type=int, required=True)
-    p.add_argument("--suite", choices=["mixed", "code", "all"], default="mixed")
-    p.add_argument("--seed", type=int, default=117)
-    p.add_argument("--effort", choices=["low", "high", "xhigh"], default="xhigh")
+    p.add_argument("output", type=Path, nargs="?", help="JSONL rows, written as each task ends")
+    p.add_argument("--port", type=int)
+    p.add_argument("--suite", choices=["mixed", "code", "all", "legacy", "extended", "full"],
+                   default="mixed")
+    p.add_argument("--seed", type=int, default=117, help="sampling seed sent to the server")
+    p.add_argument("--effort", choices=["none", "low", "medium", "high", "xhigh"], default="xhigh")
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--limit", type=int, default=4096)
     p.add_argument("--strict-format", action="store_true",
                    help="add a system instruction specifying machine-readable output")
-    args = p.parse_args()
+    p.add_argument("--gen-seed", type=int, default=eval_tasks.GEN_SEED,
+                   help="prompt generation seed for the extended tasks")
+    p.add_argument("--haystack-tokens", type=int, default=eval_tasks.DEFAULT_HAYSTACK,
+                   help="approximate size of each long-context haystack (4 characters a token)")
+    p.add_argument("--only", help="comma-separated task names")
+    p.add_argument("--results", type=Path,
+                   help="summary and full rows as one JSON file (default OUTPUT.results.json)")
+    p.add_argument("--timeout", type=float, default=240, help="seconds per HTTP request")
+    p.add_argument("--list", action="store_true", help="print the task plan without a server")
+    args = p.parse_args(argv)
+    names, tasks = plan(args)
+    if args.list:
+        list_plan(names, tasks, args)
+        return 0
+    if args.output is None or args.port is None:
+        p.error("OUTPUT and --port are required unless --list is given")
     base = f"http://127.0.0.1:{args.port}/v1"
-    with urlopen(base + "/models", timeout=15) as f:
-        active, = [m for m in json.load(f)["data"] if m["quench"]["active"]]
-    if active["id"] != args.model or active["quench"]["architecture"] != "qwen4":
-        p.error("select the requested Qwen4 checkpoint before timing")
-    names = [] if args.suite == "code" else [*CASES, "tool"]
-    if args.suite != "mixed":
-        names.extend(CODE)
-    ok = True
+    if send is None:
+        with urlopen(base + "/models", timeout=15) as f:
+            active, = [m for m in json.load(f)["data"] if m["quench"]["active"]]
+        if active["id"] != args.model or active["quench"]["architecture"] != "qwen4":
+            p.error("select the requested Qwen4 checkpoint before timing")
+        send = http_send(base, args.timeout)
+    else:
+        active = dict(id=args.model, quench=dict(active=True, architecture="test"))
+    legacy_only = args.suite in SUITES
+    rows = []
+    started = time.time()
     with args.output.open("x") as out:
         for name in names:
-            row = trial(base, args.model, name, args.seed, args.effort, args.temperature,
-                        args.limit, args.strict_format)
+            if legacy_only:  # the original behaviour: errors propagate
+                row = dict(trial(base, args.model, name, args.seed, args.effort,
+                                 args.temperature, args.limit, args.strict_format, send=send),
+                           category="legacy", effort=args.effort,
+                           fingerprint=legacy_fingerprint(name))
+            else:
+                row = run_legacy(base, args.model, name, args, send)
+            rows.append(row)
             print(json.dumps(dict(active=active, **row)), file=out, flush=True)
-            print(name, row["passed"], round(row["seconds"], 3), row["tokens"], row["reasoning"],
-                  flush=True)
-            ok &= row["passed"]
-    return int(not ok)
+            print(name, row["passed"], round(row["seconds"], 3), row.get("tokens"),
+                  row.get("reasoning"), row["reason"], flush=True)
+        for task in tasks:
+            row = run_task(task, send, args.model, args.seed, args.effort, args.temperature,
+                           args.limit, args.strict_format)
+            rows.append(row)
+            print(json.dumps(dict(active=active, **row)), file=out, flush=True)
+            print(task.name, row["passed"], round(row["seconds"], 3), row["tokens"],
+                  row["reasoning"], row["reason"], flush=True)
+    summary = summarize(rows)
+    for cat, c in sorted(summary.items()):
+        print(f"{cat:16} {c['passed']:3}/{c['total']:<3} errors {c['errors']} "
+              f"{c['seconds']:9.2f} s {c['tokens']:8} output IDs", flush=True)
+    results = args.results or args.output.with_suffix(".results.json")
+    with results.open("x") as f:
+        json.dump(dict(suite_version=eval_tasks.SUITE_VERSION, suite=args.suite,
+                       gen_seed=args.gen_seed, haystack_tokens=args.haystack_tokens,
+                       model=args.model, active=active, effort=args.effort, seed=args.seed,
+                       temperature=args.temperature, limit=args.limit,
+                       strict_format=args.strict_format, started=started, finished=time.time(),
+                       categories=summary, rows=rows), f, indent=1, default=str)
+    if legacy_only:
+        return int(not all(r["passed"] for r in rows))
+    if any("error" in r for r in rows):
+        return 3
+    return int(not all(r["passed"] for r in rows))
 
 
 if __name__ == "__main__":

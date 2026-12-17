@@ -75,10 +75,14 @@ build/quench build/tokenizer_cli build/chat_cli build/loop_test build/nemotron_h
 build/stdbit_test: $(OBJ)/tests/stdbit_test.o
 	$(CC) $(LDFLAGS) $^ -o $@
 
-.PHONY: portable-test accuracy-test
-portable-test: test loop-test accuracy-test
+.PHONY: portable-test accuracy-test reasoning-bench-test
+portable-test: test loop-test accuracy-test reasoning-bench-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
+
+# Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
+reasoning-bench-test:
+	$(PYTHON) tests/reasoning_bench_test.py
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test
@@ -102,6 +106,14 @@ build/server_plan_test: $(OBJ)/tests/server_plan_test.o $(SERVER_PLAN)
 build/server_plan_cli: $(OBJ)/tests/server_plan_cli.o $(SERVER_PLAN)
 build/server_plan_test build/server_plan_cli:
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
+# The graph scratch pool the adapters share, on a counting backend.
+build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_pool.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: scratch-pool-test
+scratch-pool-test: build/scratch_pool_test
+	build/scratch_pool_test
 
 # The selector test links the native drafter with Darwin dead stripping.
 build/verify_width_test: $(OBJ)/tests/verify_width_test.o
@@ -145,9 +157,10 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/server_plan_test build/server_plan_cli
+test: build/quench build/stdbit_test build/hardware_test build/scratch_pool_test build/server_plan_test build/server_plan_cli
 	build/stdbit_test
 	build/hardware_test
+	build/scratch_pool_test
 	build/server_plan_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
@@ -174,7 +187,7 @@ STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/we
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/model_family.c src/adapter.c
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/model_family.c src/adapter.c src/scratch_pool.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A

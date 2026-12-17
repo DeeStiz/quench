@@ -52,3 +52,5 @@ model-plan-test
 hardware-test
 server-plan-test
 studio-test
+reasoning-bench-test
+scratch-pool-test
