@@ -1,0 +1,27 @@
+# Fair admission to the generation lane (src/server_queue.c). Its portable
+# unit test is in the Makefile.
+build/quench-server: $(OBJ)/src/server_queue.o
+
+# quench-server over a scripted engine (tests/server_stub_engine.c), for HTTP
+# tests that need neither a model nor the GPU: src/server_main.c compiled with
+# its engine calls renamed, linked with everything build/quench-server links
+# except server_main.o. A module that adds an object to build/quench-server
+# adds it to SERVER_STUB_PARTS too (this link fails until it does).
+SERVER_STUB_PARTS = $$(ENGINE_OBJECTS) $(CHAT) $$(DECISION) $$(VISION) \
+  $(filter-out $(OBJ)/src/check.o,$(PLAN)) \
+  $(addprefix $(OBJ)/src/,chat_request.o http_body.o provider_policy.o \
+    server_lanes.o server_media.o server_plan.o server_queue.o)
+
+$(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile | $(OBJ)/tests
+	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -include tests/server_stub_engine.h -c $< -o $@
+
+build/quench-server-stub: $(OBJ)/tests/server_main_stub.o $(OBJ)/tests/server_stub_engine.o $(SERVER_STUB_PARTS)
+	$(CC) $(LDFLAGS) -fobjc-arc $^ $(APPLE_LIBS) $(JSON_LIBS) -framework CoreFoundation \
+	  -framework CoreGraphics -framework ImageIO -framework MetalPerformanceShaders \
+	  -framework Accelerate -framework AVFoundation -framework CoreMedia -o $@
+
+# The queue through the real HTTP path: service order across clients, health
+# and status while a request runs, limits, a client that leaves, keep-alives.
+.PHONY: server-queue-http-test
+server-queue-http-test: build/quench-server-stub
+	$(PYTHON) tests/server_queue_http_test.py build/quench-server-stub

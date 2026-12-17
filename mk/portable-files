@@ -58,3 +58,7 @@ tests/reasoning_bench_test.py
 src/scratch_pool.c
 src/scratch_pool.h
 tests/scratch_pool_test.c
+# quench-server's generation queue and its test (make server-queue-test).
+src/server_queue.c
+src/server_queue.h
+tests/server_queue_test.c
