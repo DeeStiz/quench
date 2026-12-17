@@ -370,7 +370,9 @@ static int validate(qc_segments *s, const m5_msg *m, size_t n) {
     return qc_seg_bad(s, "Conversation must have at least one message");
   if ((n == 1 && m[0].role != M5_USER && m[0].role != M5_SYSTEM) || m[0].role == M5_TOOL)
     return qc_seg_bad(s, "Conversation must start with a user message or system message");
-  if (n > 1 && m[n - 1].role != M5_USER && m[n - 1].role != M5_TOOL)
+  // mistral-common 2.0.0rc1 refuses only a final assistant (without prefix,
+  // which Quench does not offer): a final system message renders, as served.
+  if (m[n - 1].role == M5_ASSISTANT)
     return qc_seg_bad(s, "Expected last role User or Tool (or Assistant with prefix) for serving "
                          "but got %s",
                       k_role[m[n - 1].role]);

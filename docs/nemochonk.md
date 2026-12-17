@@ -65,15 +65,17 @@ The renderer follows mistral-common's `InstructTokenizerV15` with the V15 normal
 - Tool arguments are re-serialized as Python's `json.dumps` writes them. Arguments that are not JSON become a JSON string, and empty ones become `{}`.
 - Tool definitions keep their schema's key order, with `strict` dropped and a missing description written as `""`.
 - There is no generation header: the model opens `[THINK]` itself after `[/INST]` or `[/TOOL_RESULTS]`.
-- Validation runs on the normalized messages, as mistral-common does. It covers the first and last roles, role order, assistant content or calls, call IDs present, function names, and results paired with the latest calls by ID.
+- Validation runs on the normalized messages, as mistral-common does. It covers the first and last roles (only a final assistant is refused; a final system message renders, as mistral-common 2.0.0rc1 allows), role order, assistant content or calls, call IDs present, function names, and results paired with the latest calls by ID.
 
 Reasoning effort comes from `tekken.json`'s `model_settings_builder`: `low`, `high` (the default) or `max`. `xhigh` is taken as max. Any other value (`medium`, `none` and so on) and `enable_thinking=false` are refused with the reason: this model always reasons. The stop ID is `</s>` and the reasoning close is `[/THINK]`.
 
 The response parser reads `[THINK]...[/THINK]` as reasoning, then content, and each `[TOOL_CALLS]name[ARGS]{json}` as one call, ending at the next `[TOOL_CALLS]` or `</s>`.
 
-`make mistral5-chat-test` checks 39 requests against mistral-common 2.0.0rc1, the version the vLLM fork requires. All 39 agree: 30 render to the same IDs, and the other 9 (image input, a conversation ending on the assistant, an empty conversation, tool messages after a user turn, unmatched result IDs and so on) are refused by both. All four parsed responses also agree.
+`make mistral5-chat-test` checks 839 requests against mistral-common 2.0.0rc1, the version the vLLM fork requires. 39 are written by hand; 800 are seeded random message sequences and tool conversations with missing, extra and reordered results. All 839 agree: 324 render to the same IDs and 515 are refused by both (image input, a conversation ending on the assistant, an empty conversation, tool messages after a user turn, unmatched result IDs and so on). All four parsed responses also agree. The random cases found one difference, now fixed: Quench refused a conversation ending on a system message, which mistral-common renders.
 
 Tried and dropped: the oracle was first mistral-common 1.13.1. It renders an empty `reasoning` field as `[THINK][/THINK]` and validates the request before merging messages, so two of 39 cases differed. 2.0.0rc1 treats empty reasoning as absent, as the generated chat templates do, and validates after merging. Quench follows 2.0.0rc1.
+
+The family's capabilities are chat and tools. The registry has no reasoning-effort capability (`QD_CAP_*`): effort is handled by the chat format and the provider policy row (thinking preserved across turns).
 
 ### Memory plan (`src/plan_mistral5.c`)
 

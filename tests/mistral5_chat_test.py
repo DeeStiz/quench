@@ -11,6 +11,7 @@ content and tool calls. Exit 1 on any difference.
 """
 
 import json
+import random
 import subprocess
 import sys
 
@@ -90,6 +91,69 @@ CASES = [
 ]
 
 
+def random_cases(count, seed=5):
+    """Random role and tool-ID sequences: render or refuse as mistral-common does
+    (merging, tool-result order, validation after normalization)."""
+    rng = random.Random(seed)
+
+    def message():
+        kind = rng.choice("SUUUAAARCCTTTD")
+        i = rng.randrange(4)
+        if kind == "S":
+            return S(rng.choice(["Be brief.", "System two."]))
+        if kind == "D":
+            return {"role": "developer", "content": "Dev note."}
+        if kind == "U":
+            return U(rng.choice(["Hi", "Add 1 and 2", "and more"]))
+        if kind == "A":
+            return A(rng.choice(["Hello", "Done.", ""]))
+        if kind == "R":
+            return A("Answer", reasoning=rng.choice(["think", ""]))
+        if kind == "C":
+            ids = rng.sample(range(4), rng.randint(1, 2))
+            return A(rng.choice([None, "Calling."]),
+                     tool_calls=[call(j, "add", '{"a": %d, "b": 2}' % j) for j in ids])
+        return T(i, str(i))
+
+    def conversation():
+        # Mostly well-formed turns, with occasional missing, extra or
+        # reordered tool results and repeated roles.
+        out = [S("Be brief.")] if rng.random() < 0.4 else []
+        for _ in range(rng.randint(1, 3)):
+            out += [U("Hi")] * rng.choice([1, 1, 2])
+            if rng.random() < 0.6:
+                ids = rng.sample(range(4), rng.randint(1, 3))
+                out.append(A(rng.choice([None, "Calling."]),
+                             tool_calls=[call(j, "add", '{"a": %d}' % j) for j in ids],
+                             **({"reasoning": "plan"} if rng.random() < 0.3 else {})))
+                results = list(ids)
+                rng.shuffle(results)
+                r = rng.random()
+                if r < 0.08:
+                    results.pop()
+                elif r < 0.16:
+                    results.append(rng.randrange(4))
+                out += [T(j, str(j)) for j in results]
+                if rng.random() < 0.5:
+                    out.append(A("Done.", **({"reasoning": "ok"} if rng.random() < 0.3 else {})))
+            elif rng.random() < 0.7:
+                out.append(A("Hello"))
+            if rng.random() < 0.15:
+                out.append(S("Note."))
+        if out[-1]["role"] == "assistant" and rng.random() < 0.85:
+            out.append(U("Next"))
+        return out
+
+    cases = []
+    for n in range(count):
+        messages = [message() for _ in range(rng.randint(1, 7))]
+        effort = rng.choice([None, "low", "high", "max"])
+        cases.append((f"random {n}", messages, [ADD], effort))
+        effort = rng.choice([None, "low", "high", "max"])
+        cases.append((f"conversation {n}", conversation(), [ADD], effort))
+    return cases
+
+
 def oracle(tok, messages, tools, effort):
     try:
         kwargs = {"reasoning_effort": effort} if effort is not None else {}
@@ -104,6 +168,7 @@ def main():
     tok = MistralTokenizer.from_file(f"{model}/tekken.json")
     raw = tok.instruct_tokenizer.tokenizer
     requests, wants = [], []
+    CASES.extend(random_cases(400))
     for name, messages, tools, effort in CASES:
         request = {"messages": messages}
         if tools is not None:
