@@ -19,6 +19,9 @@ src/plan_inkling2.c
 src/plan_nemotron_h.c
 src/plan_qwen35.c
 src/plan_gemma4.c
+src/bind_layout.c
+src/bind_layout.h
+tests/bind_layout_test.c
 tests/model_plan_test.py
 tests/hardware_test.c
 # The adapters' CPU-only config checks the planner runs (and their headers).

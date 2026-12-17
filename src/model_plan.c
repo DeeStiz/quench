@@ -2,6 +2,7 @@
 // headers, defaults, fit and the capacity search. See model_plan.h.
 #include "model_plan_internal.h"
 
+#include "bind_layout.h"
 #include "engine.h"
 #include "provider_policy.h"
 #include "tuning.h"
@@ -106,39 +107,47 @@ static int mark_quantized(bind_item *t, uint32_t n) {
   return 0;
 }
 
-// Spans of contiguous tensors within one file, at most 1 GiB from the page
-// that holds the first; a span is mapped once any of its tensors maps.
-static void bind_spans(const bind_item *t, uint32_t n, qd_map_rule rule,
-                       void *context, qd_bind_bytes *out) {
-  for (uint32_t i = 0; i < n;) {
-    uint32_t first = i;
-    uint64_t start = t[i].offset, end = start + t[i].bytes;
-    for (++i; i < n && !strcmp(t[i].shard, t[first].shard); ++i) {
-      if (t[i].offset != end ||
-          t[i].offset + t[i].bytes - start / QD_PLAN_PAGE * QD_PLAN_PAGE > (1ull << 30))
-        break;
-      end = t[i].offset + t[i].bytes;
-    }
-    int mapped = 0;
-    uint64_t copied = 0;
-    for (uint32_t j = first; j < i; ++j) {
-      if (rule(t[j].name, t[j].offset, t[j].quantized, context)) {
-        mapped = 1;
-      } else {
-        uint64_t copy = qd_pg(t[j].bytes);
-        copied += copy;
-        out->largest = qd_max64(out->largest, copy);
-      }
-    }
-    out->copies += copied;
-    out->total += copied;
-    if (mapped) {
-      uint64_t span = qd_pg(start % QD_PLAN_PAGE + end - start);
-      out->total += span;
-      out->duplicates += copied;
-      out->largest = qd_max64(out->largest, span);
+// The binder's layout (bind_layout.c) over tensors sorted by file: each
+// copy is its own buffer, and each span one file mapping rounded to whole
+// pages. Duplicates are the copied bytes that a span's pages also cover.
+static int bind_spans(const bind_item *t, uint32_t n, qd_map_rule rule, void *context, int mode,
+                      qd_bind_bytes *out) {
+  qd_bind_record *r = malloc((n ? n : 1) * sizeof *r);
+  qd_bind_span *s = malloc((n ? n : 1) * sizeof *s);
+  if (!r || !s) {
+    free(r), free(s);
+    return -1;
+  }
+  for (uint32_t i = 0, file = 0; i < n; ++i) {
+    file += i && strcmp(t[i].shard, t[i - 1].shard);
+    r[i] = (qd_bind_record){t[i].offset, t[i].bytes, file,
+                            (uint8_t)!!rule(t[i].name, t[i].offset, t[i].quantized, context)};
+    if (!r[i].zero_copy) {
+      uint64_t copy = qd_pg(t[i].bytes);
+      out->copies += copy;
+      out->total += copy;
+      out->largest = qd_max64(out->largest, copy);
+      ++out->buffers;
     }
   }
+  uint32_t spans = qd_bind_layout(r, n, QD_PLAN_PAGE, mode, s);
+  for (uint32_t k = 0; k < spans; ++k) {
+    uint64_t span = qd_pg(s[k].start % QD_PLAN_PAGE + s[k].end - s[k].start);
+    out->total += span;
+    out->largest = qd_max64(out->largest, span);
+    ++out->buffers;
+    // Copies inside the span, and copies before or after it that share its
+    // first or last page.
+    // Tensors never overlap, so in file order their ends ascend too.
+    uint32_t first = s[k].first, file = r[first].file;
+    uint64_t low = s[k].start / QD_PLAN_PAGE * QD_PLAN_PAGE, high = qd_pg(s[k].end);
+    for (uint32_t i = first; i-- > 0 && r[i].file == file && r[i].offset + r[i].bytes > low;)
+      out->duplicates += r[i].zero_copy ? 0 : qd_bind_overlap(&r[i], &s[k], r, QD_PLAN_PAGE);
+    for (uint32_t i = first; i < n && r[i].file == file && r[i].offset < high; ++i)
+      out->duplicates += r[i].zero_copy ? 0 : qd_bind_overlap(&r[i], &s[k], r, QD_PLAN_PAGE);
+  }
+  free(r), free(s);
+  return 0;
 }
 
 static int generic_rule(const char *name, uint64_t offset, int quantized, void *context) {
@@ -162,7 +171,7 @@ int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int type
   qsort(t, n, sizeof *t, by_file);
   int status = mark_quantized(t, n);
   if (!status)
-    bind_spans(t, n, generic_rule, &typed, out);
+    status = bind_spans(t, n, generic_rule, &typed, QD_BIND_SPLIT_COPIES, out);
   free(t);
   return status;
 }
@@ -176,9 +185,9 @@ int qd_plan_bind_file(qd_plan_tensor *tensors, uint32_t count, qd_map_rule rule,
   for (uint32_t i = 0; i < count; ++i)
     t[i] = (bind_item){tensors[i].name, "", tensors[i].offset, tensors[i].bytes, 0};
   qsort(t, count, sizeof *t, by_file);
-  bind_spans(t, count, rule, context, out);
+  int status = bind_spans(t, count, rule, context, QD_BIND_WHOLE_GROUP, out);
   free(t);
-  return 0;
+  return status;
 }
 
 int qd_plan_read_safetensors(const char *path, qd_plan_tensor **tensors,

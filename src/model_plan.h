@@ -34,7 +34,8 @@ typedef struct {
   char drafts[24];          // "mtp", "dflash2", "dspark", "copy" or "none"
   uint64_t weights;         // backbone weights, mapped and copied
   uint64_t weight_copies;   // part of weights the binder copies
-  uint64_t weight_duplicates; // copies whose bytes a mapped span also covers
+  uint64_t weight_duplicates; // copied bytes that a mapped span's pages also cover
+  uint64_t weight_buffers;  // Metal buffers the weights take (mappings and copies)
   uint64_t draft_weights;   // MTP head, DSpark or DFlash2 checkpoint
   uint64_t state;           // fixed caches, recurrent state, I/O buffers
   uint64_t kv;              // caches that grow with capacity

@@ -39,7 +39,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
-  src/dflash_check.c src/qwen4_config.c src/dspark_check.c
+  src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -74,6 +74,14 @@ build/quench build/tokenizer_cli build/chat_cli build/loop_test build/nemotron_h
 
 build/stdbit_test: $(OBJ)/tests/stdbit_test.o
 	$(CC) $(LDFLAGS) $^ -o $@
+
+# The weight binder's span layout, which the planner shares (no GPU).
+build/bind_layout_test: $(OBJ)/tests/bind_layout_test.o $(OBJ)/src/bind_layout.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: bind-layout-test
+bind-layout-test: build/bind_layout_test
+	build/bind_layout_test
 
 .PHONY: portable-test accuracy-test reasoning-bench-test
 portable-test: test loop-test accuracy-test reasoning-bench-test
@@ -143,8 +151,9 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/scratch_pool_test
+test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test
 	build/stdbit_test
+	build/bind_layout_test
 	build/hardware_test
 	build/scratch_pool_test
 	$(PYTHON) tests/inspect_test.py build/quench
@@ -171,7 +180,7 @@ STAGE_AIR = build/packed.air build/staged.air build/dense_attention.air build/we
 .PHONY: stage-probe stage-test
 stage-probe: build/stage_device.dylib build/stages.metallib
 
-ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/model_family.c src/adapter.c src/scratch_pool.c
+ENGINE_SOURCES := src/stage_device.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/bind_layout.c src/model_family.c src/adapter.c src/scratch_pool.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A
