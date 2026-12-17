@@ -254,6 +254,32 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   g->capacity = 65536;
   g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
   const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts};
+  // One row takes 19 buffers in this order (2 x hidden and 2 x intermediate
+  // bytes among fixed attention and DeltaNet widths), whatever the request
+  // adds to the graph: hidden-state taps with offset norms, allowed ID
+  // ranges, or a bitmap of blocked IDs.
+  const uint64_t h = 2u * hidden, mlp = 2u * inter;
+  const uint64_t row[] = {h, h, h,    16384, 8192, 64,  64,  16384, 8192, 8192,
+                          h, h, mlp, mlp,   mlp,  h,   2048, 2048, 2048};
+  for (int request = 0; request < 4; ++request) {
+    g->tap_count = request == 1 ? 3 : 0;
+    g->taps[0] = 0, g->taps[1] = 16, g->taps[2] = 31;
+    g->tap_buf[0] = g->tap_buf[1] = g->tap_buf[2] = STATE;
+    g->norm_flags = request == 1;
+    g->allow_count = request == 2 ? 2 : 0;
+    g->allow_ranges[0] = (qd_id_range){5, 900};
+    g->allow_ranges[1] = (qd_id_range){2000, 2000};
+    g->restricted = request >= 2;
+    backend b;
+    g->scratch = pool(&f, &b);
+    assert(!qwen35_step(0, 1, 1));
+    assert(b.calls == 19 && !memcmp(b.size, row, sizeof row));
+    qd_scratch_free(&g->scratch);
+  }
+  g->tap_count = g->allow_count = 0;
+  g->norm_flags = 0;
+  g->restricted = 0;
+
   assert(generation(&f, 8, 64, 8) == short_bytes);
   assert(generation(&f, 2500, 64, 2048) == long_bytes);
   // The decode step's sizes are the same after any prompt.
@@ -317,6 +343,43 @@ static void inkling2(void) {
   remove_config("inkling");
   const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2,
                     .step = inkling_step, .parts = ink_graph_parts};
+
+  // A one-row verify step takes 41 buffers in this order up to position 256,
+  // and past it one more, the eight parts of a sliding layer's split
+  // attention (24 heads x 8 parts x 130 values x 4 bytes), after the 16th.
+  // Sampling, with or without the head's shortlist pass, and the rollback
+  // snapshots change the ops and none of the requests.
+  static const uint64_t row[] = {
+      4608, 4608, 18432, 4608, 4608,  4608,  4608, 6144, 2048, 2048, 768,
+      6144, 64,   2048,  2048, 6144,  4608,  9216, 4608, 512,  64,   64,
+      18432, 4608, 36864, 27648, 4608, 64,   64,   4608, 256,  9216, 256,
+      9216, 256,  9216,  9216, 9216,  256,   9216, 36864};
+  enum { ROW = sizeof row / sizeof *row, SPLIT_AT = 16 };
+  static_assert(ROW == 41);
+  for (int request = 0; request < 8; ++request) {
+    int snapshot = request & 1, sampling = request >> 1;
+    g->sampling = sampling != 0;
+    g->sample = (qd_engine_sampling){.temperature = 0.7f};
+    if (sampling == 1 || sampling == 2)
+      g->sample.top_k = 40; // the shortlist pass
+    if (sampling == 2)
+      g->sample.presence = 1.5f;
+    backend b;
+    uint32_t count;
+    g->scratch = pool(&f, &b);
+    assert(!ink_graph_forward(g, 0, 1, 2, snapshot, 0, ops, INK_MAX_OPS, &count));
+    assert(b.calls == ROW && !memcmp(b.size, row, sizeof row));
+    qd_scratch_free(&g->scratch);
+    g->scratch = pool(&f, &b);
+    assert(!ink_graph_forward(g, 300, 1, 2, snapshot, 0, ops, INK_MAX_OPS, &count));
+    assert(b.calls == ROW + 1 && !memcmp(b.size, row, SPLIT_AT * sizeof *row) &&
+           b.size[SPLIT_AT] == 24 * 8 * 130 * 4 &&
+           !memcmp(b.size + SPLIT_AT + 1, row + SPLIT_AT, (ROW - SPLIT_AT) * sizeof *row));
+    qd_scratch_free(&g->scratch);
+  }
+  g->sampling = 0;
+  g->sample = (qd_engine_sampling){0};
+
   position(&f, 65536, 5);
   g->kv_cache_q4 = 1;
   position(&f, 65536, 5);
