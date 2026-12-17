@@ -34,6 +34,7 @@ typedef struct {
   int nvfp4, batch_verify, dspark;
   const char *dflash_dir;
   uint32_t prompt, tokens; // one request (tokens at least 1), or prompt 0
+  qd_plan_requant requant; // Mistral 5 only
 } qd_plan_settings;
 
 // Weights as one binder maps and copies them. duplicates are copied bytes
@@ -149,6 +150,6 @@ typedef struct {
 } qd_family_planner;
 
 extern const qd_family_planner qd_plan_qwen4, qd_plan_inkling2,
-    qd_plan_nemotron_h, qd_plan_qwen35, qd_plan_gemma4;
+    qd_plan_nemotron_h, qd_plan_qwen35, qd_plan_gemma4, qd_plan_mistral5;
 
 #endif

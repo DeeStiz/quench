@@ -8,7 +8,7 @@
 int main(void) {
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
-                            QD_ARCH_QWEN35, QD_ARCH_GEMMA4};
+                            QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5};
   for (size_t i = 0; i < sizeof arches / sizeof *arches; ++i) {
     const qd_provider_policy *by_arch = qd_provider_policy_for_arch(arches[i]);
     assert(!qd_provider_policy_missing(arches[i]));
@@ -60,6 +60,13 @@ int main(void) {
          !strcmp(g4->media_label, "media blocks"));
   assert(g4->think_temp == 1.0f && g4->think_top_p == 0.95f &&
          g4->think_top_k == 64u);
+
+  // Mistral 5 has no engine yet: no drafts, tuning or NVFP4; effort names go
+  // through the server's mapping (medium -> high, max -> xhigh).
+  const qd_provider_policy *m5 = qd_provider_policy_for_arch(QD_ARCH_MISTRAL5);
+  assert(!qd_policy_has(m5, QD_CAP_NVFP4) && !qd_policy_has(m5, QD_CAP_MTP) &&
+         !m5->auto_drafts && !m5->supports_tuning && !m5->default_mtp_depth &&
+         !m5->native_effort_names && m5->default_chunk == 2048);
 
   puts("provider_policy_test: all checks passed");
   return 0;

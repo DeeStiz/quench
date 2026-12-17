@@ -124,6 +124,23 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
   char path[4096];
   size_t bytes;
   struct stat st;
+  // A Mistral consolidated checkpoint: tekken.json, with the family from
+  // params.json (plain tekken when params.json names none).
+  snprintf(path, sizeof path, "%s/tekken.json", directory);
+  if (stat(path, &st) == 0) {
+    char other[4096];
+    snprintf(other, sizeof other, "%s/tokenizer.json", directory);
+    struct stat o;
+    if (stat(other, &o) != 0) {
+      int consolidated = 0;
+      char ignored[256];
+      json_t *cfg = qd_load_model_config(directory, &consolidated, ignored, sizeof ignored);
+      const qd_model_family *f = consolidated ? qd_family_match_params(cfg) : NULL;
+      set_format(t, f ? f->arch : QD_ARCH_UNKNOWN);
+      json_decref(cfg);
+      return qt_load_tekken(t, path, error, size);
+    }
+  }
   snprintf(path, sizeof path, "%s/tiktoken.model", directory);
   if (stat(path, &st) != 0) {
     snprintf(path, sizeof path, "%s/tokenizer.json", directory);
@@ -523,7 +540,8 @@ static int encode_pieces(const qt_tokenizer *t, const uint8_t *s, size_t len,
                          qt_ids *out) {
   qt_text x = {s, len};
   for (size_t i = 0; i < len;) {
-    size_t end = t->merges && !t->hf_nfc
+    size_t end = t->tekken ? qt_piece_end_tekken(x, i)
+                 : t->merges && !t->hf_nfc
                    ? qt_piece_end_hf(x, i, (qt_quirks(t) & QD_TOK_NEMOTRON_H) != 0)
                    : piece_end(x, i, t->hf_nfc == QT_HF_NFC_LETTERS ? QT_LETTER : QT_LETTER | QT_MARK);
     if (end <= i)
@@ -635,7 +653,7 @@ int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
     return encode_ordinary(t, s, len, out);
   size_t start = 0;
   for (size_t i = 0; i < len; ++i) {
-    if (s[i] != '<' && !((qt_quirks(t) & QD_TOK_NEMOTRON_H) && s[i] == '['))
+    if (s[i] != '<' && !((t->tekken || (qt_quirks(t) & QD_TOK_NEMOTRON_H)) && s[i] == '['))
       continue;
     int32_t id = special_at(t, s, len, i);
     if (id < 0)

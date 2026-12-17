@@ -25,6 +25,7 @@ typedef enum {
   QD_ARCH_NEMOTRON_H = 3,
   QD_ARCH_QWEN35 = 4,
   QD_ARCH_GEMMA4 = 5,
+  QD_ARCH_MISTRAL5 = 6,
   QD_ARCH_COUNT
 } qd_arch;
 
@@ -43,6 +44,7 @@ enum {
   QD_TOK_GEMMA_BPE = 1u,     // Gemma 4 Unicode BPE with byte fallback
   QD_TOK_NEMOTRON_H = 2u,    // ignore_merges, [INST]-style specials
   QD_TOK_DUST = 4u,          // Sandflow single-turn Sand3D template
+  QD_TOK_TEKKEN = 8u,        // Mistral tekken.json: specials at IDs 0-999
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint
@@ -64,6 +66,9 @@ typedef struct {
   uint32_t match_count;
   uint32_t capabilities;     // QD_CAP_*
   uint32_t tokenizer_quirks; // QD_TOK_*
+  // Matches the model_type derived from a Mistral consolidated params.json
+  // (qd_consolidated_model_type), never a config.json's model_type.
+  uint8_t consolidated;
 } qd_model_family;
 
 // The family with this arch, or NULL (QD_ARCH_UNKNOWN or out of range).
@@ -73,8 +78,20 @@ uint32_t qd_family_count(void);
 const qd_model_family *qd_family_at(uint32_t i);
 // The family whose rows match a parsed config.json, or NULL.
 const qd_model_family *qd_family_match_config(const json_t *config);
-// Inspect <directory>/config.json. On no match the error names the model_type,
-// the declared architectures and the supported model types.
+// A Mistral consolidated checkpoint has params.json and no config.json. Its
+// model_type is the one vLLM derives (transformers_utils/configs/mistral.py):
+// "mistral_large5" for a hybrid_layer_pattern with a gdp block, else NULL.
+const char *qd_consolidated_model_type(const json_t *params);
+// The family whose consolidated rows match a parsed params.json, or NULL.
+const qd_model_family *qd_family_match_params(const json_t *params);
+// The checkpoint's configuration: config.json, or params.json when the
+// directory is a Mistral consolidated checkpoint (*consolidated set to 1).
+// NULL with the reason when neither is readable.
+json_t *qd_load_model_config(const char *directory, int *consolidated, char *error,
+                             size_t error_size);
+// Inspect <directory>/config.json (or params.json, as above). On no match the
+// error names the model_type, the declared architectures and the supported
+// model types.
 qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size);
 const char *qd_arch_name(qd_arch arch);
 uint32_t qd_capabilities(qd_arch arch);

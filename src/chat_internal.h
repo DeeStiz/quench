@@ -79,6 +79,7 @@ struct qc_parser {
   qc_buf held; // undelivered bytes of the current channel
   qc_buf call; // the current tool call's text
   uint32_t calls, reasoning_tokens;
+  size_t call_split; // Mistral 5: offset of [ARGS] in call, or SIZE_MAX
 };
 
 uint32_t qc_special_id(const qt_tokenizer *t, const char *name);
@@ -114,6 +115,7 @@ extern const qc_chat_ops qc_inkling2_chat_ops;
 extern const qc_chat_ops qc_nemotron_h_chat_ops;
 extern const qc_chat_ops qc_qwen35_chat_ops;
 extern const qc_chat_ops qc_gemma4_chat_ops;
+extern const qc_chat_ops qc_mistral5_chat_ops;
 // The protocol registered for a tokenizer format (qd_arch), or NULL.
 const qc_chat_ops *qc_chat_ops_for_format(int format);
 

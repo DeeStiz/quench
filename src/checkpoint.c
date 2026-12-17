@@ -25,6 +25,7 @@ struct qd_checkpoint {
 typedef struct {
   char *error;
   size_t size;
+  int consolidated; // Mistral consolidated names (consolidated.safetensors.index.json)
 } context;
 
 static int bad(context *x, const char *format, ...) {
@@ -120,7 +121,26 @@ static int unsigned_value(context *x, json_t *obj, const char *where,
   return 0;
 }
 
+// Mistral consolidated names (docs/nemochonk.md): the trunk is unprefixed,
+// the MTP head is mtp_*, and the Pixtral-style encoder, merger and adapter
+// sit beside it.
+static int classify_consolidated(context *x, const char *name) {
+  if (!strncmp(name, "mtp_", 4))
+    return QD_MTP;
+  if (!strncmp(name, "vision_encoder.", 15) || !strncmp(name, "patch_merger.", 13) ||
+      !strncmp(name, "pre_mm_projector_norm.", 22) ||
+      !strncmp(name, "vision_language_adapter.", 24))
+    return QD_VISION;
+  if (!strncmp(name, "layers.", 7) || !strcmp(name, "tok_embeddings.weight") ||
+      !strcmp(name, "norm.weight") || !strcmp(name, "output.weight") ||
+      !strncmp(name, "wide_residual_readout.", 22))
+    return QD_BACKBONE;
+  return bad(x, "%s: unknown tensor namespace", name);
+}
+
 static int classify(context *x, const char *name) {
+  if (x->consolidated)
+    return classify_consolidated(x, name);
   if (!strncmp(name, "language_model.", sizeof "language_model." - 1))
     return strstr(name, ".ple_embedding.ngram_embedding.shards.") ? QD_PLE
                                                                   : QD_BACKBONE;
@@ -411,7 +431,7 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
 
 qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
                                   size_t error_size) {
-  context x = {error, error_size};
+  context x = {error, error_size, 0};
   if (error_size)
     error[0] = 0;
   qd_checkpoint *c = calloc(1, sizeof *c);
@@ -428,10 +448,16 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
   const char *index_name = "model.safetensors.index.json";
   uint64_t index_size;
   // Hugging Face omits the index for a single shard. Never ignore an
-  // existing index, even if it is unreadable or malformed.
+  // existing index, even if it is unreadable or malformed. A Mistral
+  // consolidated checkpoint has consolidated.safetensors.index.json instead.
   struct stat st;
-  if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
-      errno == ENOENT) {
+  if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT &&
+      (fstatat(c->directory, "consolidated.safetensors.index.json", &st, 0) == 0 ||
+       errno != ENOENT)) {
+    index_name = "consolidated.safetensors.index.json";
+    x.consolidated = 1;
+  } else if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
+             errno == ENOENT) {
     c->shards = calloc(1, sizeof *c->shards);
     if (!c->shards || !(c->shards[0] = strdup("model.safetensors"))) {
       bad(&x, "out of memory indexing single shard");
@@ -466,7 +492,7 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
 
 qd_checkpoint *qd_checkpoint_open_single(const char *directory, char *error,
                                          size_t error_size) {
-  context x = {error, error_size};
+  context x = {error, error_size, 0};
   if (error_size)
     error[0] = 0;
   const char *name = "model.safetensors";
