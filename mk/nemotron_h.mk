@@ -1,5 +1,5 @@
 # Nemotron-H adapter (config, host-RAM parking, Mamba2 + GQA + MoE backbone).
-ENGINE_SOURCES += src/nemotron_h_config.c src/nemotron_h_park.c src/nemotron_h.c
+ENGINE_SOURCES += src/nemotron_h_config.c src/nemotron_h_park.c src/nemotron_h_graph.c src/nemotron_h.c
 STAGE_AIR += build/nemotron_h.air
 
 NEMOTRON_H_MODEL ?= $(HOME)/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit

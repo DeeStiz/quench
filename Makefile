@@ -39,7 +39,8 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
-  src/dflash_check.c src/qwen4_config.c src/dspark_check.c
+  src/dflash_check.c src/qwen4_config.c src/dspark_check.c \
+  src/scratch_pool.c src/nemotron_h_graph.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -70,7 +71,7 @@ build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
 build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(CHECKPOINT)
 build/quench build/tokenizer_cli build/chat_cli build/loop_test build/nemotron_h_manifest_cli:
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 build/stdbit_test: $(OBJ)/tests/stdbit_test.o
 	$(CC) $(LDFLAGS) $^ -o $@

@@ -45,3 +45,6 @@ src/vision.h
 src/scratch_pool.c
 src/scratch_pool.h
 tests/scratch_pool_test.c
+# The adapters' graph builders, which the planner runs for scratch.
+src/nemotron_h_graph.c
+src/nemotron_h_graph.h
