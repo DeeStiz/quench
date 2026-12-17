@@ -1,6 +1,6 @@
 // Qwen3.5 architecture adapter (QD_ARCH_QWEN35): GatedDeltaNet + gated GQA
 // attention hybrid with a dense SiLU-GLU MLP and BF16 or affine weights, plus the
-// optional ACE-Music loop sidecar (src/qwen35.h). Implements
+// optional ACE-Music or Sabi LoopRes sidecar (src/qwen35.h). Implements
 // qd_qwen35_adapter_ops over the shared Metal 4 runtime (stage_device.m),
 // the barrier planner (decode_graph.c) and the op helpers in qwen35_ops.c.
 //
@@ -98,6 +98,7 @@ typedef struct {
   qs_sampler *sampler;
   q35_config c;
   q35_loop loop;
+  q35_router router;
   q35_manifest m;
   uint32_t *handles; // per manifest tensor
   int opened, failed;          // opened: owns the stage device
@@ -336,7 +337,17 @@ static int bind_roles(q35_engine *e) {
 #undef W
 #undef M
   }
-  if (!err && e->loop.present)
+  if (!err && e->loop.loopres) {
+    q35_router *r = &e->router;
+    err = need(e, &r->query_norm, "loopres.norm_query.weight") ||
+          need(e, &r->key_norm, "loopres.norm_key.weight") ||
+          need(e, &r->keys, "loopres.k_loop") ||
+          need(e, &r->bias, "loopres.rel_bias") ||
+          need(e, &r->pseudo, "loopres.w_pseudo");
+    for (uint32_t i = 0; !err && i < 9; ++i)
+      err = need(e, &r->a[i], "loopres.A_q.%u", i) ||
+            need(e, &r->b[i], "loopres.B_q.%u", i);
+  } else if (!err && e->loop.present)
     err = need_matrix(e, &e->loop_proj, "projection.weight") ||
           need(e, &e->loop_initial, "initial_state");
   return err ? -1 : 0;
@@ -445,6 +456,8 @@ static uint32_t scratch_alloc(q35_engine *e, uint64_t bytes) {
 
 // The loop visit (0-based) whose first layer is logical layer v, or -1.
 static int core_entry(const q35_engine *e, uint32_t v) {
+  if (e->loop.loopres)
+    return -1;
   for (uint32_t d = 0; e->loop.present && d < e->loop.depth; ++d)
     if (q35_core_entry(&e->loop, d) == v)
       return (int)d;
@@ -536,8 +549,16 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
   uint32_t xa = scratch_alloc(e, (uint64_t)rows * H * 2);
   uint32_t xb = scratch_alloc(e, (uint64_t)rows * H * 2);
   uint32_t hn = scratch_alloc(e, (uint64_t)rows * H * 2);
-  uint32_t write = e->loop.present ? scratch_alloc(e, (uint64_t)rows * H * 2)
-                                   : 0;
+  uint32_t write = 0;
+  q35_route_work route = {0};
+  if (e->loop.loopres) {
+    route.bank = scratch_alloc(e, (uint64_t)rows * 17 * H * 2);
+    route.inv = scratch_alloc(e, (uint64_t)rows * 17 * 4);
+    route.low = scratch_alloc(e, (uint64_t)rows * 128 * 4);
+    route.query = scratch_alloc(e, (uint64_t)rows * H * 4);
+  } else if (e->loop.present) {
+    write = scratch_alloc(e, (uint64_t)rows * H * 2);
+  }
   qd_scratch_save(&e->scratch);
   if (e->vision) {
     uint32_t *positions = stage_data(e->image_positions);
@@ -556,6 +577,11 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
     uint32_t l = e->visits[v];
     const q35_layer *L = &e->layer[l];
     const q35_state *S = &e->state[v];
+    if (e->loop.loopres && v >= 16 && v <= 80 && v % 4 == 0) {
+      q35_op_loopres(&g, &e->router, route, x, (v - 16) / 4, rows, eps);
+      if (v >= 48)
+        normed = 0; // routing replaced the residual before this layer
+    }
     int d = core_entry(e, v);
     if (d >= 0) {
       uint32_t proj = e->dummy, nx = x == xa ? xb : xa;
@@ -588,7 +614,8 @@ static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
     q35_matrix_linear(&g, act, L->down, down, I, H, rows);
     // Residual add fused with the next layer's input norm, unless the loop
     // boundary or the head comes next.
-    int fuse = v + 1 < e->visit_count && core_entry(e, v + 1) < 0;
+    int routed = e->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0;
+    int fuse = v + 1 < e->visit_count && core_entry(e, v + 1) < 0 && !routed;
     uint32_t nx = h == xa ? xb : xa;
     q35_op_add_rmsnorm(&g, h, down, 0,
                        fuse ? e->layer[e->visits[v + 1]].in_norm : 0, nx,
@@ -1088,12 +1115,13 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
                          sizeof e->error) ||
            q35_manifest_check(directory, &e->c, &e->loop, &e->m, e->error,
                               sizeof e->error);
-  if (!st && e->loop.present && !e->loop.initial_rows)
+  int ace = e->loop.present && !e->loop.loopres;
+  if (!st && ace && !e->loop.initial_rows)
     st = fail(e->error, sizeof e->error,
               "%s/loop/initial_state.safetensors is missing (write it with "
               "tools/ace_loop_initial_state.py)",
               directory);
-  uint32_t limit = e->loop.present ? e->loop.initial_rows : QD_POSITION_LIMIT;
+  uint32_t limit = ace ? e->loop.initial_rows : QD_POSITION_LIMIT;
   if (limit > QD_POSITION_LIMIT)
     limit = QD_POSITION_LIMIT;
   if (!e->options.capacity)
@@ -1123,7 +1151,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   double t0 = now();
   if (!st)
     st = bind_weights(e, directory) || bind_roles(e) ||
-         (e->loop.present && loop_constants(e)) || alloc_state(e);
+         (ace && loop_constants(e)) || alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->error);
     q35_close((qd_adapter *)e);

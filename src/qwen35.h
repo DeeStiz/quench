@@ -53,10 +53,10 @@ static inline uint32_t q35_conv_dim(const q35_config *c) {
 int q35_config_load(const char *directory, q35_config *c, char *error,
                     size_t error_size);
 
-// The ACE loop sidecar: physical layers [0, a) run once, [a, a + b) (the
+// Shared loop schedule: physical layers [0, a) run once, [a, a + b) (the
 // core) run `depth` times, [a + b, layers) once. Each visit keeps its own
 // cache and recurrent state and shares the physical layer's weights. Before
-// the core's first layer on every visit (see docs/ace-music.md):
+// the core's first layer on every ACE visit (see docs/ace-music.md):
 //   step = softplus(dt_bias); scale = bf16(step);
 //   decay = bf16(exp(-step * exp(log_a)))
 //   first visit: write = bf16(bf16(h @ P^T) * scale); state = initial[pos]
@@ -69,14 +69,14 @@ typedef struct {
   int present;
   uint32_t layout[3];
   uint32_t depth, default_depth;
+  int loopres; // Sabi 1.5: two passes with learned depth attention
   int ortho;  // injection "orthoinj"; else additive
   float eps;  // ortho_eps
   uint32_t initial_rows; // rows of loop/initial_state.safetensors (0: absent)
 } q35_loop;
 
-// Read <directory>/loop/config.json when present (present 0 otherwise).
-// depth 0 takes the config's default; 1-3 overrides it. initial_rows comes
-// from the initial_state header.
+// Detect ACE loop/ or Sabi loopres_adapter/. Depth 0 uses the checkpoint
+// default. ACE accepts overrides 1..3, Sabi requires depth 2.
 int q35_loop_load(const char *directory, uint32_t depth, q35_loop *l,
                   char *error, size_t error_size);
 

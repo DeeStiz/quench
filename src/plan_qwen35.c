@@ -8,47 +8,36 @@
 #include <string.h>
 #include <sys/stat.h>
 
-// A loop sidecar (ACE-Music's LM; src/qwen35_config.c q35_loop_load): layers
-// layout[0] .. layout[0] + layout[1] - 1 run depth times, each visit with its
-// own state, and loop/ adds weights and an initial state that caps positions.
+// Use the engine's visit schedule for both loop formats. Only the ACE
+// initial-state table caps the number of token positions.
 typedef struct {
-  int present;
-  uint32_t layout[3], depth;
-  uint64_t rows, bytes, largest;
+  q35_loop schedule;
+  uint64_t bytes, largest;
 } loop_info;
 
 static int read_loop(const char *dir, loop_info *l, char *error, size_t size) {
   memset(l, 0, sizeof *l);
-  char path[4096];
-  struct stat st;
-  snprintf(path, sizeof path, "%s/loop/config.json", dir);
-  if (stat(path, &st))
-    return 0;
-  json_t *root = json_load_file(path, 0, NULL), *layout = json_object_get(root, "layout");
-  int ok = json_is_array(layout) && json_array_size(layout) == 3;
-  for (size_t i = 0; ok && i < 3; ++i) {
-    json_t *v = json_array_get(layout, i);
-    ok = json_is_integer(v) && json_integer_value(v) > 0 && json_integer_value(v) <= 4096;
-    if (ok)
-      l->layout[i] = (uint32_t)json_integer_value(v);
-  }
-  json_t *depth = json_object_get(root, "depth");
-  l->depth = json_is_integer(depth) ? (uint32_t)json_integer_value(depth) : 1;
-  json_decref(root);
-  // The engine's override (src/qwen35.c).
+  uint32_t depth = 0;
   const char *env = getenv("QUENCH_LOOP_DEPTH");
   if (env && *env) {
     char *end;
     unsigned long d = strtoul(env, &end, 10);
-    l->depth = *end ? 0 : (uint32_t)d;
+    if (*end || d < 1 || d > 3) {
+      snprintf(error, size, "QUENCH_LOOP_DEPTH must be 1, 2 or 3");
+      return -1;
+    }
+    depth = (uint32_t)d;
   }
-  if (!ok || l->depth < 1 || l->depth > 3) {
-    snprintf(error, size, "%s: unsupported loop layout or depth", path);
+  if (q35_loop_load(dir, depth, &l->schedule, error, size))
     return -1;
-  }
-  static const char *const files[] = {"weights", "initial_state"};
-  for (size_t i = 0; i < 2; ++i) {
-    snprintf(path, sizeof path, "%s/loop/%s.safetensors", dir, files[i]);
+  if (!l->schedule.present)
+    return 0;
+  const char *files[] = {l->schedule.loopres ? "loopres_adapter/adapter" : "loop/weights",
+                         "loop/initial_state"};
+  for (size_t i = 0; i < (l->schedule.loopres ? 1u : 2u); ++i) {
+    char path[4096];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/%s.safetensors", dir, files[i]);
     if (stat(path, &st)) {
       snprintf(error, size, "%s is missing", path);
       return -1;
@@ -56,27 +45,10 @@ static int read_loop(const char *dir, loop_info *l, char *error, size_t size) {
     l->bytes += qd_pg((uint64_t)st.st_size);
     l->largest = qd_max64(l->largest, qd_pg((uint64_t)st.st_size));
   }
-  // Positions: rows of the initial_state tensor.
-  FILE *f = fopen(path, "rb");
-  uint64_t n = 0;
-  char *header = NULL;
-  if (f && fread(&n, 8, 1, f) == 1 && n && n < (64u << 20) && (header = malloc(n + 1)) &&
-      fread(header, 1, n, f) == n) {
-    header[n] = 0;
-    json_t *h = json_loads(header, 0, NULL);
-    json_t *shape = json_object_get(json_object_get(h, "initial_state"), "shape");
-    if (json_array_size(shape) == 2 && json_is_integer(json_array_get(shape, 0)))
-      l->rows = (uint64_t)json_integer_value(json_array_get(shape, 0));
-    json_decref(h);
-  }
-  free(header);
-  if (f)
-    fclose(f);
-  if (!l->rows) {
-    snprintf(error, size, "%s: cannot read initial_state rows", path);
+  if (!l->schedule.loopres && !l->schedule.initial_rows) {
+    snprintf(error, size, "%s: cannot read initial_state rows", dir);
     return -1;
   }
-  l->present = 1;
   return 0;
 }
 
@@ -189,6 +161,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   loop_info loop;
   if (read_loop(s->directory, &loop, error, size))
     return -1;
+  const q35_loop *schedule = &loop.schedule;
   // Layer kinds as the engine decides them (src/qwen35_config.c): layer i is
   // full attention when (i + 1) % full_attention_interval == 0, or as
   // layer_types lists. Each loop visit has its own state.
@@ -198,17 +171,17 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   for (uint64_t i = 0; interval && i < layers; ++i) {
     const char *kind = json_is_array(types) ? json_string_value(json_array_get(types, i)) : NULL;
     int attention = kind ? !strcmp(kind, "full_attention") : (i + 1) % interval == 0;
-    uint64_t visits = loop.present && i >= loop.layout[0] &&
-                              i < (uint64_t)loop.layout[0] + loop.layout[1]
-                          ? loop.depth
+    uint64_t visits = schedule->present && i >= schedule->layout[0] &&
+                              i < (uint64_t)schedule->layout[0] + schedule->layout[1]
+                          ? schedule->depth
                           : 1;
     if (attention)
       full += visits;
     else if (!kind || !strcmp(kind, "linear_attention"))
       linear += visits;
   }
-  if (loop.present)
-    p->max_capacity = (uint32_t)qd_min64(p->max_capacity, loop.rows);
+  if (schedule->present && !schedule->loopres)
+    p->max_capacity = (uint32_t)qd_min64(p->max_capacity, schedule->initial_rows);
   uint64_t kernel = qd_plan_uint(t, "linear_conv_kernel_dim", 0),
            kh = qd_plan_uint(t, "linear_num_key_heads", 0),
            kd = qd_plan_uint(t, "linear_key_head_dim", 0),
@@ -240,9 +213,15 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   static const q35_widths calibrated = {2560, 9216, 2 * 16 * 128 + 32 * 128, 32 * 128, 32,
                                         16 * 256, 4 * 256, 0};
   q35_widths w = {hidden, inter, 2 * kh * kd + vh * vd, vh * vd, vh, heads * hd, nkv * hd,
-                  loop.present};
+                  schedule->present && !schedule->loopres};
   p->scratch = (uint64_t)(636203.0 + 149674.7 * (double)k * (double)row_elements(&w) /
                                          (double)row_elements(&calibrated));
+  if (schedule->loopres) {
+    // 17 BF16 sources, FP32 inverse RMS, rank-128 projection and query.
+    uint64_t bank = qd_pg(17 * hidden * k * 2);
+    p->scratch += bank + qd_pg(17 * k * 4) + qd_pg(128 * k * 4) + qd_pg(hidden * k * 4);
+    p->largest_buffer = qd_max64(p->largest_buffer, bank);
+  }
   return 0;
 }
 

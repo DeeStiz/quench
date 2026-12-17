@@ -113,6 +113,19 @@ void q35_op_gdn_recur(q35_graph *g, uint32_t conv, uint32_t a, uint32_t b,
 void q35_op_gated_rmsnorm(q35_graph *g, uint32_t y, uint32_t z, uint32_t w,
                           uint32_t out, uint32_t Dv, float eps, uint32_t heads,
                           uint32_t z_row, uint32_t rows);
+// Sabi-Noema 1.5 router. Saved rows and their inverse RMS are local to
+// one forward chunk. The two passes never share KV or GatedDeltaNet state.
+typedef struct {
+  uint32_t a[9], b[9], query_norm, key_norm, keys, pseudo, bias;
+} q35_router;
+
+typedef struct {
+  uint32_t bank, inv, low, query;
+} q35_route_work;
+
+void q35_op_loopres(q35_graph *g, const q35_router *r, q35_route_work w,
+                    uint32_t x, uint32_t slot, uint32_t rows, float eps);
+
 void q35_op_loop_boundary(q35_graph *g, uint32_t h, uint32_t proj,
                           uint32_t write, uint32_t initial, uint32_t scale,
                           uint32_t decay, uint32_t out, uint32_t H, int first,
