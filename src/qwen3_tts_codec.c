@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (error && size) {
@@ -79,6 +81,12 @@ struct qt_codec {
   qt_config c;
   uint32_t groups, half, attn, cap, cached, pos;
   uint64_t weight_bytes, scratch_bytes;
+  struct {
+    void *p;
+    size_t n;
+  } *allocs;  // every allocation made by qt_codec_open, for qt_codec_pin
+  size_t nallocs, capallocs;
+  int pinned;
   float *codebooks; // [groups][codebook_size][half], embedding_sum / usage
   float *proj_first, *proj_rest; // [codebook_dim][half]
   cconv pre;
@@ -98,6 +106,51 @@ struct qt_codec {
 
 // ---- Weights ---------------------------------------------------------------
 
+static void *track(qt_codec *c, void *p, size_t n) {
+  if (!p)
+    return NULL;
+  if (c->nallocs == c->capallocs) {
+    size_t cap = c->capallocs ? 2 * c->capallocs : 256;
+    void *grown = realloc(c->allocs, cap * sizeof *c->allocs);
+    if (!grown) {
+      free(p);
+      return NULL;
+    }
+    c->allocs = grown, c->capallocs = cap;
+  }
+  c->allocs[c->nallocs].p = p, c->allocs[c->nallocs].n = n;
+  ++c->nallocs;
+  return p;
+}
+
+static void *cmalloc(qt_codec *c, size_t n) { return track(c, malloc(n), n); }
+static void *ccalloc(qt_codec *c, size_t n, size_t s) { return track(c, calloc(n, s), n * s); }
+
+// Page-aligned span of one allocation.
+static void span(const void *p, size_t n, void **start, size_t *len) {
+  uintptr_t page = (uintptr_t)getpagesize(), a = (uintptr_t)p & ~(page - 1);
+  uintptr_t b = ((uintptr_t)p + n + page - 1) & ~(page - 1);
+  *start = (void *)a, *len = b - a;
+}
+
+int qt_codec_pin(qt_codec *c) {
+  int rc = 0;
+  for (size_t i = 0; i < c->nallocs; ++i) {
+    void *start;
+    size_t len;
+    span(c->allocs[i].p, c->allocs[i].n, &start, &len);
+    if (mlock(start, len)) {
+      for (size_t j = 0; j < i; ++j) {
+        span(c->allocs[j].p, c->allocs[j].n, &start, &len);
+        munlock(start, len);
+      }
+      return -1;
+    }
+  }
+  c->pinned = 1;
+  return rc;
+}
+
 static const float *tensor(const qt_weights *w, int *bad, const char *fmt, ...) {
   char name[160];
   va_list ap;
@@ -111,7 +164,7 @@ static const float *tensor(const qt_weights *w, int *bad, const char *fmt, ...) 
 }
 
 static float *copy(qt_codec *c, int *bad, const float *src, size_t n) {
-  float *p = src ? malloc(n * sizeof *p) : NULL;
+  float *p = src ? cmalloc(c, n * sizeof *p) : NULL;
   if (!p) {
     *bad = 1;
     return NULL;
@@ -125,9 +178,9 @@ static void load_cconv(qt_codec *c, int *bad, cconv *v, const qt_weights *w, uin
                        uint32_t out, uint32_t kernel, uint32_t dilation, const char *name) {
   const float *wt = tensor(w, bad, "%s.weight", name), *bt = tensor(w, bad, "%s.bias", name);
   *v = (cconv){in, out, kernel, dilation, dilation * (kernel - 1), NULL, NULL, NULL};
-  v->w = malloc((size_t)in * out * kernel * sizeof(float));
+  v->w = cmalloc(c, (size_t)in * out * kernel * sizeof(float));
   v->b = copy(c, bad, bt, out);
-  v->state = calloc((size_t)(v->hist ? v->hist : 1) * in, sizeof(float));
+  v->state = ccalloc(c, (size_t)(v->hist ? v->hist : 1) * in, sizeof(float));
   if (!v->w || !v->state || !wt) {
     *bad = 1;
     return;
@@ -145,10 +198,10 @@ static void load_tconv(qt_codec *c, int *bad, tconv *v, const qt_weights *w, uin
   const float *wt = tensor(w, bad, "%s.weight", name), *bt = tensor(w, bad, "%s.bias", name);
   *v = (tconv){in, out, stride, NULL, NULL, NULL, NULL};
   size_t n = (size_t)stride * out * in;
-  v->lo = malloc(n * sizeof(float));
-  v->hi = kernel > stride ? malloc(n * sizeof(float)) : NULL;
-  v->b = malloc((size_t)stride * out * sizeof(float));
-  v->state = kernel > stride ? calloc(in, sizeof(float)) : NULL;
+  v->lo = cmalloc(c, n * sizeof(float));
+  v->hi = kernel > stride ? cmalloc(c, n * sizeof(float)) : NULL;
+  v->b = cmalloc(c, (size_t)stride * out * sizeof(float));
+  v->state = kernel > stride ? ccalloc(c, in, sizeof(float)) : NULL;
   if (!wt || !bt || !v->lo || !v->b || (kernel > stride && (!v->hi || !v->state))) {
     *bad = 1;
     return;
@@ -170,8 +223,8 @@ static void load_snake(qt_codec *c, int *bad, snake *s, const qt_weights *w, uin
                        const char *name) {
   const float *a = tensor(w, bad, "%s.alpha", name), *b = tensor(w, bad, "%s.beta", name);
   s->channels = channels;
-  s->a = malloc(channels * sizeof(float));
-  s->ib = malloc(channels * sizeof(float));
+  s->a = cmalloc(c, channels * sizeof(float));
+  s->ib = cmalloc(c, channels * sizeof(float));
   if (!a || !b || !s->a || !s->ib) {
     *bad = 1;
     return;
@@ -190,6 +243,13 @@ static void free_snake(snake *s) { free(s->a), free(s->ib); }
 void qt_codec_close(qt_codec *c) {
   if (!c)
     return;
+  for (size_t i = 0; c->pinned && i < c->nallocs; ++i) {
+    void *start;
+    size_t len;
+    span(c->allocs[i].p, c->allocs[i].n, &start, &len);
+    munlock(start, len);
+  }
+  free(c->allocs);
   free(c->codebooks), free(c->proj_first), free(c->proj_rest);
   free_cconv(&c->pre);
   free(c->in_proj), free(c->in_b), free(c->out_proj), free(c->out_b), free(c->final_norm);
@@ -240,7 +300,7 @@ qt_codec *qt_codec_open(const qt_weights *w, char *error, size_t size) {
   const uint32_t half = cfg->codebook_dim / 2, cb = cfg->codebook_size, lat = cfg->latent;
   const uint32_t hid = T->hidden, attn = T->heads * T->head_dim, inter = T->intermediate;
   c->groups = cfg->groups, c->half = half, c->attn = attn;
-  c->codebooks = malloc((size_t)c->groups * cb * half * sizeof(float));
+  c->codebooks = cmalloc(c, (size_t)c->groups * cb * half * sizeof(float));
   if (!c->codebooks)
     bad = 1;
   else
@@ -284,12 +344,12 @@ qt_codec *qt_codec_open(const qt_weights *w, char *error, size_t size) {
     l->up = copy(c, &bad, tensor(w, &bad, "%s.%u.mlp.up_proj.weight", p, i), (size_t)inter * hid);
     l->down = copy(c, &bad, tensor(w, &bad, "%s.%u.mlp.down_proj.weight", p, i), (size_t)hid * inter);
     l->mlp_scale = copy(c, &bad, tensor(w, &bad, "%s.%u.mlp_layer_scale.scale", p, i), hid);
-    l->kc = malloc((size_t)c->cap * attn * sizeof(float));
-    l->vc = malloc((size_t)c->cap * attn * sizeof(float));
+    l->kc = cmalloc(c, (size_t)c->cap * attn * sizeof(float));
+    l->vc = cmalloc(c, (size_t)c->cap * attn * sizeof(float));
     if (!l->kc || !l->vc)
       bad = 1;
   }
-  c->inv_freq = malloc(T->head_dim / 2 * sizeof(double));
+  c->inv_freq = cmalloc(c, T->head_dim / 2 * sizeof(double));
   if (c->inv_freq)
     for (uint32_t i = 0; i < T->head_dim / 2; ++i)
       c->inv_freq[i] = pow((double)T->theta, -2.0 * i / T->head_dim);
@@ -300,8 +360,8 @@ qt_codec *qt_codec_open(const qt_weights *w, char *error, size_t size) {
     snprintf(name, sizeof name, "decoder.upsample.%u.0.conv", u);
     load_tconv(c, &bad, &x->up, w, lat, lat, cfg->ratios[u], cfg->ratios[u], name);
     const float *dw = tensor(w, &bad, "decoder.upsample.%u.1.dwconv.conv.weight", u);
-    x->dw = malloc((size_t)7 * lat * sizeof(float));
-    x->dw_state = calloc((size_t)6 * lat, sizeof(float));
+    x->dw = cmalloc(c, (size_t)7 * lat * sizeof(float));
+    x->dw_state = ccalloc(c, (size_t)6 * lat, sizeof(float));
     if (!dw || !x->dw || !x->dw_state)
       bad = 1;
     else {
@@ -350,14 +410,14 @@ qt_codec *qt_codec_open(const qt_weights *w, char *error, size_t size) {
   size_t widest = (size_t)qt_codec_block_floats(cfg);
   c->s_len = widest;
   for (int i = 0; i < 4; ++i)
-    if (!(c->s[i] = malloc(widest * sizeof(float))))
+    if (!(c->s[i] = cmalloc(c, widest * sizeof(float))))
       bad = 1;
   size_t B = QT_CODEC_BLOCK;
-  c->t_x = malloc(B * hid * sizeof(float)), c->t_h = malloc(B * hid * sizeof(float));
-  c->t_q = malloc(B * attn * sizeof(float)), c->t_k = malloc(B * attn * sizeof(float));
-  c->t_v = malloc(B * attn * sizeof(float)), c->t_a = malloc(B * attn * sizeof(float));
-  c->t_g = malloc(B * inter * sizeof(float)), c->t_u = malloc(B * inter * sizeof(float));
-  c->t_scores = malloc(c->cap * sizeof(float));
+  c->t_x = cmalloc(c, B * hid * sizeof(float)), c->t_h = cmalloc(c, B * hid * sizeof(float));
+  c->t_q = cmalloc(c, B * attn * sizeof(float)), c->t_k = cmalloc(c, B * attn * sizeof(float));
+  c->t_v = cmalloc(c, B * attn * sizeof(float)), c->t_a = cmalloc(c, B * attn * sizeof(float));
+  c->t_g = cmalloc(c, B * inter * sizeof(float)), c->t_u = cmalloc(c, B * inter * sizeof(float));
+  c->t_scores = cmalloc(c, c->cap * sizeof(float));
   if (!c->t_x || !c->t_h || !c->t_q || !c->t_k || !c->t_v || !c->t_a || !c->t_g || !c->t_u ||
       !c->t_scores)
     bad = 1;

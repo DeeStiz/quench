@@ -134,6 +134,10 @@ static int ensure_engine(qt_lane *l, char *error, size_t size) {
   l->engine = qt_engine_open(l->dir, 0, error, size);
   if (!l->engine)
     atomic_store(&l->resident, 0);
+  // Keep the weights in memory between requests (QUENCH_TTS_PIN=0 opts out).
+  const char *pin = getenv("QUENCH_TTS_PIN");
+  if (l->engine && !(pin && !strcmp(pin, "0")) && qt_engine_pin(l->engine))
+    fprintf(stderr, "qwen3-tts: cannot wire the weights in memory; idle requests may page them back in\n");
   pthread_mutex_unlock(&admit_mu);
   return l->engine ? 0 : -1;
 }
@@ -277,6 +281,14 @@ int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **
       rc = -1;
       break;
     }
+    if (getenv("QUENCH_PROFILE_TTS"))
+      fprintf(stderr,
+            "qwen3-tts: piece %u/%u %u frames: prompt %.0f ms, prefill %.0f ms, talker %.0f ms "
+            "(per frame %.2f wall, %.2f gpu, %.2f encode, max %.1f), codec %.0f ms, first audio %.0f ms, "
+            "total %.0f ms, %ld page-ins\n",
+            i + 1, pieces, res.frames, res.prompt_s * 1e3, res.prefill_s * 1e3, res.talker_s * 1e3,
+            res.frame_ms, res.busy_ms, res.encode_ms, res.max_frame_ms, res.codec_s * 1e3,
+            res.first_audio_s * 1e3, res.total_s * 1e3, res.page_faults);
     if (!res.stopped)
       fprintf(stderr, "qwen3-tts: piece %u of %u reached its %u-frame cap without EOS; audio is cut\n",
               i + 1, pieces, res.frames);
