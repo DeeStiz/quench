@@ -855,6 +855,13 @@ class CompareTest(unittest.TestCase):
         a.append(dict(case="moved", effort="low", passed=True, fingerprint="p", turns=[]))
         b.append(dict(case="moved", effort="low", passed=True, fingerprint="q", turns=[]))
         a.append(dict(case="err", effort="low", passed=False, error="URLError", turns=[]))
+        req = dict(model="A", messages=[dict(role="user", content="q")], seed=117, max_tokens=4096)
+        for side, seed, model in ((a, 117, "A"), (b, 118, "B")):
+            side.append(dict(case="seeded", effort="low", passed=side is a, fingerprint="s", turns=[
+                dict(request=dict(req, seed=seed, model=model), response=dict(choices=[dict(message={})]))]))
+        for side, model in ((a, "A"), (b, "B")):  # another model name alone still pairs
+            side.append(dict(case="renamed", effort="low", passed=True, fingerprint="r", turns=[
+                dict(request=dict(req, model=model), response=dict(choices=[dict(message={})]))]))
         b.append(dict(case="err", effort="low", passed=True, fingerprint="e", turns=[]))
         with scratch() as d:
             pa, pb = Path(d) / "a.jsonl", Path(d) / "b.results.json"
@@ -866,7 +873,8 @@ class CompareTest(unittest.TestCase):
                 self.assertEqual(RC.main([str(pa), str(pb)]), 0)
         self.assertEqual(len(r["regressed"]), 6)
         self.assertEqual(len(r["improved"]), 1)
-        self.assertEqual(r["pairs"], 12)
+        self.assertEqual(r["pairs"], 13)
+        self.assertEqual(r["settings_changed"], [(("seeded", "low"), ["seed"])])
         self.assertAlmostEqual(r["p"], RC.mcnemar_exact(6, 1))
         self.assertEqual(r["same_verdict_changed"], [("t7", "low")])
         self.assertEqual(r["only_b"], [("new", "low")])
@@ -875,6 +883,7 @@ class CompareTest(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("pass -> fail: 6", text)
         self.assertIn("p = 0.125", text)
+        self.assertIn("request changed (excluded) seeded (low): seed", text)
 
     def test_reply_hash_ignores_transient_fields(self):
         x = dict(turns=[dict(response=dict(choices=[dict(message=dict(
@@ -971,6 +980,11 @@ class EndToEndTest(unittest.TestCase):
                 self.assertEqual(res["categories"]["all"]["passed"], len(tasks) + 10)
                 self.assertEqual(len((d / "a.jsonl").read_text().splitlines()), len(tasks) + 10)
                 self.assertEqual(json.loads((d / "c.results.json").read_text())["categories"]["all"]["total"], 10)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    RB.main(["M", str(d / "loose.jsonl"), "--port", str(good.port), "--suite", "all"])
+                loose = RC.compare(RC.load(d / "c.results.json"), RC.load(d / "loose.jsonl"))
+                self.assertEqual(loose["pairs"], 0)
+                self.assertEqual(len(loose["settings_changed"]), 10)
                 r = RC.compare(RC.load(d / "a.results.json"), RC.load(d / "b.jsonl"))
                 self.assertEqual(len(r["regressed"]), 7)
                 self.assertEqual(r["improved"], [])

@@ -55,7 +55,7 @@ Each run writes the JSONL rows as tasks finish and `OUTPUT.results.json` at the 
 python3.15 tools/reasoning_compare.py build/eval-low-before.results.json build/eval-low-after.results.json
 ```
 
-The compare tool also reads JSONL rows, including runs made before this change. Tasks pair by name and effort. It prints per-category pass counts, the tasks that flipped in each direction with the failing reason, the exact two-sided McNemar p-value (a binomial test on the discordant pairs), tasks whose verdict held while the reply changed, and tasks it excluded: missing on one side, an infrastructure error, or a changed prompt fingerprint (different `--gen-seed`, `--haystack-tokens` or suite version).
+The compare tool also reads JSONL rows, including runs made before this change. Tasks pair by name and effort. It prints per-category pass counts, the tasks that flipped in each direction with the failing reason, the exact two-sided McNemar p-value (a binomial test on the discordant pairs), tasks whose verdict held while the reply changed, and tasks it excluded: missing on one side, an infrastructure error, a changed prompt fingerprint (different `--gen-seed`, `--haystack-tokens` or suite version), or a first request that differs in anything but the model name (for example `--strict-format`, `--seed`, `--temperature` or `--limit`).
 
 How much a difference means:
 

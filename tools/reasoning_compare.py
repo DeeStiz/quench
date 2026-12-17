@@ -6,7 +6,8 @@ Each file is a results JSON (OUTPUT.results.json) or the JSONL rows. Tasks pair
 by (case, effort). The report lists tasks whose verdict flipped, an exact
 two-sided McNemar (binomial) p-value on the discordant pairs, tasks whose
 verdict held while the final reply changed, and tasks that cannot be paired
-(missing, errored or generated from a different prompt). Exit status is 0 for
+(missing, errored, generated from a different prompt, or sent with different
+settings such as --strict-format, seed, temperature or output limit). Exit status is 0 for
 a completed report, 2 for unreadable input.
 """
 import argparse
@@ -60,6 +61,19 @@ def strip(v):
     return v
 
 
+def request_diff(x, y):
+    """Top-level fields that differ between the first requests of two rows, ignoring
+    the model name. The first request holds the prompt and every run setting
+    (system message, seed, temperature, top-p, top-k, effort, max_tokens, stop)."""
+    def first(row):
+        turns = row.get("turns") or []
+        return strip(turns[0].get("request")) if turns and turns[0].get("request") else None
+    a, b = first(x), first(y)
+    if a is None or b is None:
+        return []
+    return sorted(k for k in set(a) | set(b) if k != "model" and a.get(k) != b.get(k))
+
+
 def reply_hash(row):
     msgs = [strip(t["response"]["choices"][0]["message"]) for t in row.get("turns", [])]
     return hashlib.sha256(json.dumps(msgs, sort_keys=True).encode()).hexdigest()
@@ -68,12 +82,16 @@ def reply_hash(row):
 def compare(a, b):
     both = [k for k in a if k in b]
     report = dict(only_a=sorted(k for k in a if k not in b), only_b=sorted(k for k in b if k not in a),
-                  prompt_changed=[], errors=[], regressed=[], improved=[], same_verdict_changed=[],
+                  prompt_changed=[], settings_changed=[], errors=[], regressed=[], improved=[],
+                  same_verdict_changed=[],
                   pairs=0, passed_a=0, passed_b=0, categories={})
     for key in both:
         x, y = a[key], b[key]
         if x.get("fingerprint") and y.get("fingerprint") and x["fingerprint"] != y["fingerprint"]:
             report["prompt_changed"].append(key)
+            continue
+        if diff := request_diff(x, y):
+            report["settings_changed"].append((key, diff))
             continue
         if "error" in x or "error" in y:
             report["errors"].append((key, x.get("error"), y.get("error")))
@@ -133,6 +151,8 @@ def main(argv=None):
                         ("prompt changed (excluded)", r["prompt_changed"])):
         if keys:
             print(f"{label}: " + ", ".join(name(k) for k in keys))
+    for k, diff in r["settings_changed"]:
+        print(f"request changed (excluded) {name(k)}: {', '.join(diff)}")
     for k, ea, eb in r["errors"]:
         print(f"error (excluded) {name(k)}: before {ea or 'ok'}; after {eb or 'ok'}")
     return 0
