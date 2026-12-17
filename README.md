@@ -23,7 +23,18 @@ On the 48 GiB M5 Max the [matched 65,536-ID comparison](docs/engine-audit.md#fin
 
 ## Build and run
 
-Use Apple Clang with C23, the Metal 4 compiler, Make, pkg-config and Jansson (Homebrew `pkgconf` and `jansson`). From the repository root, build the executables **and** the shader library. The `all` target alone builds the executables including the tuning helper.
+The Metal engine behind the chat adapters runs on Apple silicon with macOS 26.2 or newer. It has been run and measured on one machine, an M5 Max with 48 GiB:
+
+| Mac | Status | Reason |
+| --- | --- | --- |
+| M5 | Supported | Verified on an M5 Max. |
+| M1, M2, M3, M4 | Expected to work, unverified | Apple documents every Metal feature the engine uses from M1. Never run there; slower by an unmeasured amount. |
+| M6 and later | Expected to work, unverified | Accepted on their capabilities. Never run there. |
+| Intel | Not supported | No Apple silicon GPU with Metal 4. |
+
+`build/quench check MODEL` gives the verdict for this Mac and says whether the model fits in its memory. [Hardware support](docs/hardware.md) lists each requirement and its source. The MLX and ONNX media lanes have their own requirements.
+
+To build, use Apple Clang with C23, the Metal 4 compiler, Make, pkg-config and Jansson (Homebrew `pkgconf` and `jansson`). From the repository root, build the executables **and** the shader library. The `all` target alone builds the executables including the tuning helper.
 
 ```sh
 make all build/stages.metallib
@@ -90,6 +101,7 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [Baseline against oMLX](docs/baseline.md) | Matched comparisons with oMLX 0.8.6rc1 |
 | [Benchmarks and acceptance](docs/benchmarks.md) | Benchmark protocol and acceptance criteria |
 | [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, synthetic comparisons and real checkpoint validation |
+| [Hardware support](docs/hardware.md), [memory planning](docs/memory-planning.md) | Which Macs run the engine and why, the capability checks and their sources, planned memory and context per model |
 | [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Modular architecture, hardware scope, memory planning, the Qwen4 architecture |
 
 The [experiment log](docs/experiments.md) links the individual trials and [early stage gates](docs/experiments.md#early-stage-gates) to later decisions. See the [original Qwen4 measurements](docs/qwen4-history.md) for the December 9–11 results and [benchmark data](docs/benchmarks.md#reading-the-trial-data) for the recorded runs.

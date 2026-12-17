@@ -4,7 +4,7 @@
 
 ```sh
 build/quench check ~/models/Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash ~/models/Qwen4-35B-A3B-Dflash2
-build/quench check ~/models/gemma-4-26b-a4b-it-4bit --memory-gib 16 --gpu-family 9   # another Mac
+build/quench check ~/models/gemma-4-26b-a4b-it-4bit --memory-gib 16 --gpu-family 9   # another Mac (an M3 or M4)
 build/quench check ~/models/some-new-model --json
 ```
 
@@ -12,7 +12,7 @@ build/quench check ~/models/some-new-model --json
 
 - **Family and capabilities**, read from the [registry](adding-a-model.md).
 - **This Mac**: memory, Metal's recommended GPU working set and the Apple GPU family. The family is probed past the SDK's newest named value, so a newer chip reports its own number.
-- **GPU support.** The engine needs family 10 (M5-class) or newer (`QD_MIN_APPLE_FAMILY` in [`src/hardware.h`](../src/hardware.h), the constant `stage_device.m` checks). An older GPU is reported as unable to run Quench, with the memory plan shown for reference.
+- **GPU support**, from the same function the stage device uses to accept or refuse a GPU (`qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c)). Family 10 (M5) is "supported". Families 7 to 9 (M1 to M4) and 11 and up (M6 and later) are "expected to work, unverified": every capability is documented and the engine has not run there. Below family 7, on an older macOS than 26.2 or without an Apple silicon GPU, the GPU is "not supported", the line names the missing capability, and the memory plan is shown for reference. [Hardware support](hardware.md) has the table and the reasons.
 - **The planned Metal allocation**: weights (and the part copied), drafts, fixed state, KV cache and graph scratch.
 - **The verdict** and the longest context that fits.
 
@@ -21,14 +21,14 @@ For a model that no family claims, `check` names a supported family with the sam
 | Exit status | Meaning |
 | --- | --- |
 | 0 | It fits |
-| 1 | It does not fit, or this GPU cannot run Quench |
+| 1 | It does not fit, or this GPU cannot run Quench ("not supported"; an unverified GPU exits 0) |
 | 2 | Usage error, an option the family rejects, or a draft (DFlash2 or DSpark) that cannot be read |
 | 3 | The model is unsupported or its own checkpoint is unreadable |
 
 Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do.
 
 - Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
-- Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs a known Apple 10 GPU, so `--memory-gib` without `--gpu-family 10` plans 65,536. The server's `--tune-policy memory` is not modelled.
+- Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs GPU family 10 or newer, where that default was measured, so `--memory-gib` without `--gpu-family 10` plans 65,536, as does family 9 or older. The server's `--tune-policy memory` is not modelled.
 - A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error.
 - NVFP4 on a family without it is refused, as the server refuses it.
 
@@ -148,11 +148,11 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 - **Qwen4 long-context pools.** They are a bound from the code.
 - **Decode with many tokens.** The calibration probe generated 4 tokens (`plan-gpu-test` now generates 64).
 - **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured.
-- **Other Macs.** Only an M5 Max has been measured. The working-set, buffer and family figures for other Macs are assumptions.
+- **Other Macs.** Only an M5 Max has been measured. The working-set and buffer figures for other Macs are assumptions, and the GPU verdict for other families comes from [Apple's documentation](hardware.md#sources).
 
 Before planning, `quench check` runs the adapter's own CPU-only configuration check (Qwen4's `src/qwen4_config.c`, Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. A plan whose graph scratch passes the engines' 6 GiB limit (`QD_ENGINE_SCRATCH_LIMIT`) does not fit, however much memory there is; a smaller chunk needs less. Drafts go through their loaders' checks too (`src/dflash_check.c`, `src/dspark_check.c`: config, tensor ranges and shapes, DFlash2's codebook sizes), and a draft the loader would refuse exits 2. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
 
-`make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
+`make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU verdict for each family, JSON escaping and rejected options.
 
 ## Adding a family's planner
 

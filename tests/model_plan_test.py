@@ -357,13 +357,38 @@ class Check(unittest.TestCase):
     def test_gpu_family_gate(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")
-        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "9", code=1)
+        mac = ("--memory-gib", "64", "--gpu-family")
+        # Before the Metal 4 programming model (family 7, M1): refused.
+        plan, _ = self.check(model, *mac, "6", code=1)
         self.assertEqual(plan["fit"], "fits")
         self.assertEqual(plan["gpu"], "unsupported")
-        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "10", code=0)
-        self.assertEqual(plan["gpu"], "supported")
+        self.assertIn("start at family 7", plan["gpu_summary"])
+        # M1 to M4 have every capability the engine uses and have never run it.
+        for family, generation in (("7", "M1"), ("8", "M2"), ("9", "M3 or M4")):
+            plan, _ = self.check(model, *mac, family, code=0)
+            self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("unverified", generation))
+            self.assertIn("expected to work, unverified", plan["gpu_summary"])
+        plan, _ = self.check(model, *mac, "10", code=0)
+        self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("supported", "M5"))
+        self.assertFalse(plan["hardware"]["simulated"])
+        # Newer families, named or not, are accepted and not called verified.
+        for family, generation in (("11", "M6"), ("12", "future"), ("31", "future")):
+            plan, _ = self.check(model, *mac, family, code=0)
+            self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("unverified", generation))
         plan, _ = self.check(model, "--memory-gib", "64", code=0)
         self.assertEqual(plan["gpu"], "unchecked")
+        # The text says the same as the stage device would.
+        r = subprocess.run([RUNNER, "check", model, *mac, "9"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Apple GPU family 9 (M3 or M4): expected to work, unverified", r.stdout)
+        r = subprocess.run([RUNNER, "check", model, *mac, "6"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Apple GPU family 6: not supported", r.stdout)
+        self.assertIn("for reference", r.stdout)
+        r = subprocess.run([RUNNER, "check", model, "--memory-gib", "64"], capture_output=True,
+                           text=True)
+        self.assertIn("GPU not checked", r.stdout)
+        self.assertIn("--gpu-family", r.stdout)
 
     def test_small_macs_keep_room(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
@@ -386,6 +411,11 @@ class Check(unittest.TestCase):
         self.assertEqual(cap("--memory-gib", "32", "--gpu-family", "10", "--kv-cache", "nvfp4")
                          ["capacity"], 65536)  # weights > working set - 3 GiB
         self.assertEqual(cap("--memory-gib", "64", "--kv-cache", "nvfp4")["capacity"], 65536)
+        # The 131,072 default was measured on family 10: it applies from there
+        # up, and an older family that runs the engine keeps 65,536.
+        for family, capacity in (("9", 65536), ("11", 131072), ("31", 131072)):
+            self.assertEqual(cap("--memory-gib", "64", "--gpu-family", family, "--kv-cache",
+                                 "nvfp4")["capacity"], capacity, family)
         env = dict(os.environ, QUENCH_KV_CACHE="nvfp4")
         plan = cap(*big, env=env)
         self.assertEqual((plan["kv"], plan["capacity"]), ("nvfp4", 131072))
@@ -405,12 +435,39 @@ class Check(unittest.TestCase):
         plan, _ = self.check(str(self.root / "nem"))
         self.assertTrue(plan["hardware"]["measured"])
         self.assertGreater(plan["hardware"]["memory"], 0)
+        model = str(self.root / "nem")
+
+        def simulated(family):
+            env = dict(os.environ, QUENCH_GPU_FAMILY=family)
+            r = subprocess.run([RUNNER, "check", model, "--json"], capture_output=True, text=True,
+                               env=env)
+            return json.loads(r.stdout), r.returncode
+
         if sys.platform == "darwin":
-            self.assertGreaterEqual(plan["hardware"]["apple_family"], 7)
+            family = plan["hardware"]["apple_family"]
+            self.assertGreaterEqual(family, 7)
             self.assertNotEqual(plan["gpu"], "unchecked")
+            self.assertFalse(plan["hardware"]["simulated"])
+            # QUENCH_GPU_FAMILY lowers the measured family (an older GPU
+            # simulated on this one) and never raises it.
+            old, code = simulated("6")
+            self.assertEqual((old["gpu"], old["hardware"]["apple_family"], code),
+                             ("unsupported", 6, 1))
+            self.assertTrue(old["hardware"]["simulated"])
+            self.assertIn("simulated", old["gpu_summary"])
+            for value in (str(family), str(family + 1), "64", "0", "x"):
+                same, code = simulated(value)
+                self.assertEqual((same["gpu"], same["hardware"]["apple_family"], code),
+                                 (plan["gpu"], family, 0), value)
+                self.assertFalse(same["hardware"]["simulated"])
         else:
-            # A host without Metal cannot run the engine (src/hardware_portable.c).
+            # A host without Metal cannot run the engine (src/hardware_portable.c),
+            # and has no Apple family to lower.
             self.assertEqual(plan["gpu"], "unsupported")
+            self.assertIn("No Metal device", plan["gpu_summary"])
+            same, code = simulated("9")
+            self.assertEqual((same["gpu"], same["hardware"]["apple_family"], code),
+                             ("unsupported", 0, 1))
 
 
 if __name__ == "__main__":
