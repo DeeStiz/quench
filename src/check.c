@@ -21,10 +21,14 @@
 
 static int usage(FILE *out, int status) {
   fputs("usage: quench check MODEL [--capacity N] [--chunk N] [--kv-cache bf16|nvfp4]\n"
-        "                    [--mtp N] [--dflash DIR] [--no-dspark]\n"
+        "                    [--mtp N] [--dflash DIR] [--no-dspark] [--plain]\n"
+        "                    [--prompt N [--tokens N]]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
         "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory\n"
         "  and Apple GPU family N (7 = M1, 8 = M2, 9 = M3 and M4, 10 = M5, 11 = M6).\n"
+        "  --prompt plans the graph scratch of one request of N prompt IDs (and --tokens\n"
+        "  output IDs, 1 by default) on a fresh engine, as quench-generate reports it.\n"
+        "  --plain plans decoding without drafts, as quench-generate --mtp 0 runs it.\n"
         "  Exit status: 0 fits, 1 does not fit or this GPU cannot run Quench,\n"
         "  2 usage or an option the family rejects, 3 unsupported or unreadable model.\n",
         out);
@@ -213,11 +217,11 @@ static void print_plan(const qd_memory_plan *p) {
 
 static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
                        const qd_gpu_support *gpu, uint32_t fits, uint32_t tight,
-                       const qd_hardware *hw) {
+                       const qd_hardware *hw, const qd_plan_options *o) {
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
       "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
-      "s:s,s:s,s:s,s:s,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
+      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", p->kv_nvfp4 ? "nvfp4" : "bf16",
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
@@ -230,10 +234,11 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       (json_int_t)p->disk_bytes, "fit", qd_fit_name(fit), "gpu",
       qd_gpu_status_name(gpu->status), "gpu_generation", gpu->generation, "gpu_summary",
       gpu->summary, "max_capacity_fits", (json_int_t)fits, "max_capacity_tight",
-      (json_int_t)tight, "hardware", "memory", (json_int_t)hw->memory, "working_set",
-      (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer", (json_int_t)hw->max_buffer,
-      "apple_family", (json_int_t)hw->apple_family, "measured", hw->measured, "simulated",
-      hw->simulated, "gpu", hw->gpu);
+      (json_int_t)tight, "prompt", (json_int_t)o->prompt, "tokens",
+      (json_int_t)(o->prompt ? o->tokens ? o->tokens : 1 : 0), "hardware", "memory",
+      (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
+      (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
+      hw->measured, "simulated", hw->simulated, "gpu", hw->gpu);
   if (out)
     json_dumpf(out, stdout, JSON_COMPACT), puts("");
   json_decref(out);
@@ -255,11 +260,17 @@ int quench_check_main(int argc, char **argv) {
       json = 1;
     else if (!strcmp(a, "--no-dspark"))
       o.no_dspark = 1;
+    else if (!strcmp(a, "--plain"))
+      o.plain = 1;
     else if (!v)
       return usage(stderr, 2);
     else if (!strcmp(a, "--capacity") && !parse_uint(v, UINT32_MAX, &o.capacity))
       ++i;
     else if (!strcmp(a, "--chunk") && !parse_uint(v, 2048, &o.chunk))
+      ++i;
+    else if (!strcmp(a, "--prompt") && !parse_uint(v, UINT32_MAX, &o.prompt))
+      ++i;
+    else if (!strcmp(a, "--tokens") && !parse_uint(v, UINT32_MAX, &o.tokens))
       ++i;
     else if (!strcmp(a, "--mtp") && (!strcmp(v, "0") ? (depth = 0, 1) : !parse_uint(v, 3, &depth)))
       o.mtp_depth = (int)depth, ++i;
@@ -293,6 +304,8 @@ int quench_check_main(int argc, char **argv) {
     hw.max_threads = hw.threadgroup_memory = 0;
   }
   o.hardware = &hw;
+  if (o.tokens && !o.prompt)
+    return usage(stderr, 2);
 
   char error[1024];
   qd_plan_context *c = qd_plan_open(dir, error, sizeof error);
@@ -312,10 +325,13 @@ int quench_check_main(int argc, char **argv) {
   qd_fit fit = qd_plan_fit(&p, &hw);
   qd_gpu_support gpu;
   qd_hardware_support(&hw, &gpu);
-  uint32_t fits = qd_plan_max_capacity(c, &o, &hw, QD_FIT_YES);
-  uint32_t tight = qd_plan_max_capacity(c, &o, &hw, QD_FIT_TIGHT);
+  // The longest contexts are for any request, not the one --prompt names.
+  qd_plan_options any = o;
+  any.prompt = any.tokens = 0;
+  uint32_t fits = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
+  uint32_t tight = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
   if (json) {
-    print_json(dir, &p, fit, &gpu, fits, tight, &hw);
+    print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o);
   } else {
     const qd_model_family *f = qd_family(p.arch);
     char caps[256];
@@ -323,6 +339,9 @@ int quench_check_main(int argc, char **argv) {
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
     describe_hardware(&hw);
     print_plan(&p);
+    if (o.prompt)
+      printf("  Scratch is for one request on a fresh engine: %u prompt IDs, %u output IDs\n",
+             o.prompt, o.tokens ? o.tokens : 1);
     uint64_t limit = qd_hardware_gpu_limit(&hw);
     // The stage device's own verdict (qd_hardware_support), in its words.
     printf("  %s.%s\n", gpu.summary,

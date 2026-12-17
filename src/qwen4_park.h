@@ -6,22 +6,23 @@
 
 #include "dflash.h"
 #include "engine.h"
+#include "qwen4_config.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
+// The per-layer tables hold the largest model the config check accepts
+// (Q4_MAX_LAYERS); the engine fills them for the checkpoint's own layers.
 enum {
-  Q4_VOCAB_IDS = 248320,
-  Q4_LAYERS = 40,
   Q4_SNAPSHOTS = 4,
   Q4_MAX_PARKED = 16,
   Q4_PARK_SLOTS = Q4_MAX_PARKED + 1,
-  Q4_STATE_PARTS = 2 * Q4_LAYERS + 1 + 2 * QD_DFLASH_LAYERS,
+  Q4_STATE_PARTS = 2 * Q4_MAX_LAYERS + 1 + 2 * QD_DFLASH_LAYERS,
   Q4_MARK_EVERY = 8192,
   Q4_FORK_MARKS = 4,
   Q4_FORK_MIN = 1024,
   Q4_MARKS = QD_ENGINE_MAX_CAPACITY / Q4_MARK_EVERY + Q4_FORK_MARKS,
-  Q4_CACHE_PARTS = 7 * (Q4_LAYERS + 1),
+  Q4_CACHE_PARTS = 7 * (Q4_MAX_LAYERS + 1),
   Q4_PARK_MIN = 1024,
   Q4_PAGE_IDS = 2048,
   Q4_PARK_PAGES = QD_ENGINE_MAX_CAPACITY / Q4_PAGE_IDS,
@@ -42,7 +43,7 @@ typedef struct {
   uint8_t *tail;    // trailing <= 4 rows of index & positions for unpark_to
   uint16_t *logits; // the last row's, for sampling an exact repeat
   int has_logits;
-  uint16_t hidden[8192];
+  uint16_t hidden[Q4_STREAMS];
   uint64_t tick;
   int valid;
 } q4_snapshot;
@@ -63,7 +64,7 @@ typedef struct {
   q4_cache_page *pages[Q4_PARK_PAGES];
   uint32_t host_pages;  // complete pages copied or shared, starting at zero
   uint64_t bytes, tick; // logical size before sharing
-  uint16_t carry[8192];
+  uint16_t carry[Q4_STREAMS];
   int valid;
   q4_snapshot prompt;     // optional exact retry, charged to bytes and discarded first
   uint32_t greedy_budget; // zero unless this prompt generated the parked suffix
@@ -90,7 +91,7 @@ typedef struct {
   uint32_t live_len;
   uint32_t greedy_prompt, greedy_budget;
   int live_ok;
-  uint16_t live_carry[8192];
+  uint16_t live_carry[Q4_STREAMS];
   q4_snapshot snapshots[Q4_SNAPSHOTS];
   q4_snapshot marks[Q4_MARKS];
   uint64_t tick;
@@ -98,7 +99,7 @@ typedef struct {
   // Position-indexed cache parts & trailing <= 3 rows.
   q4_cache_part parts[Q4_CACHE_PARTS];
   uint32_t part_count;
-  q4_cache_part tail_parts[2 * (Q4_LAYERS + 1)];
+  q4_cache_part tail_parts[2 * (Q4_MAX_LAYERS + 1)];
   uint32_t tail_part_count;
   uint64_t tail_bytes;
   // One temporary slot while exchanging a parked and live conversation.

@@ -8,6 +8,7 @@
 // parameters that differ, and replay it.
 #include "decode_graph.h"
 #include "ple_layout.h"
+#include "qwen4_config.h"
 #include "dflash.h"
 #include "tuning.h"
 #include "verify_width.h"
@@ -58,7 +59,7 @@ int stage_ple_gather_mapped(const char *const *srcs, const uint32_t *sizes,
                             const uint64_t *targets, uint32_t count, void *dst);
 
 enum {
-  MAX_OPS = 4096, // trellis rotations and routed expert stages
+  MAX_OPS = QD_MAX_OPS, // trellis rotations and routed expert stages
   VARIANTS = 256, // decode, MTP and prefill chunk shapes
   SEGMENTS = 6, // rollback, delta flush, fold and up to three drafts
   MAX_DEPTH = 3, // chained head drafts
@@ -67,7 +68,8 @@ enum {
   PLE_PAIRS = 8,
   ROW = 80,     // packed PLE row: 64 code bytes, 8 scale bytes, 8 bias bytes
   MAX_SHARDS = QD_PLE_MAX_SHARDS,
-  VOCAB = 248320,
+  VOCAB = Q4_VOCAB_IDS,
+  STREAMS = Q4_STREAMS, // one residual row
   COPY_TABLE = 1 << 18, // copy-draft n-gram slots (a power of two)
   COPY_MISSES = 2,      // copy blocks rejected at once before a pause
   COPY_PAUSE = 8,       // blocks without copying after COPY_MISSES
@@ -148,10 +150,10 @@ struct qd_decoder {
   // Chained draft inputs and outputs (qd_build_block).
   uint32_t draft_ids, draft_hidden, draft_positions[MAX_DEPTH],
       draft_token[MAX_DEPTH];
-  uint16_t ple_checkpoint[9 * 8192];
-  uint16_t verified_hidden[MAX_COPY + 1][8192], draft_hidden_host[8192];
+  uint16_t ple_checkpoint[Q4_PLE_CONV_STATE];
+  uint16_t verified_hidden[MAX_COPY + 1][STREAMS], draft_hidden_host[STREAMS];
   copier copy;
-  uint16_t copy_fold[MAX_COPY + 1][8192]; // a copy block's head fold rows
+  uint16_t copy_fold[MAX_COPY + 1][STREAMS]; // a copy block's head fold rows
   // Streaming: emit receives each block's new IDs; a stop ID ends the run
   // and is never fed to the trunk.
   int (*emit)(void *, uint32_t *, uint32_t);
@@ -171,7 +173,7 @@ struct qd_decoder {
   uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;
   // A residual row to fold into the head with the next prefill's first ID.
   int carry;
-  uint16_t carry_hidden[8192];
+  uint16_t carry_hidden[STREAMS];
   double gpu_seconds;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
@@ -864,7 +866,7 @@ static int prime_head(qd_decoder *d, const uint16_t *hidden,
     ids[i] = tokens[i];
     positions[i] = (int32_t)(d->head_offset + i);
   }
-  memcpy(x, hidden, (size_t)rows * 8192 * 2);
+  memcpy(x, hidden, (size_t)rows * STREAMS * 2);
   double t1 = now();
   d->phases[0] += t1 - t0;
   if (submit(d, count, NULL, t1))
@@ -1043,7 +1045,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     for (uint32_t at = 0; d->mtp && at < following; at += 8) {
       uint32_t part = following - at < 8 ? following - at : 8;
-      if (prime_head(d, residual + (size_t)at * 8192, tokens + 1 + at, part)) {
+      if (prime_head(d, residual + (size_t)at * STREAMS, tokens + 1 + at, part)) {
         ple_finish(d);
         qd_model_ple_slot(d->model, 0);
         return -1;
@@ -1065,7 +1067,7 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
         return fail(d, "nonfinite vocabulary logits");
       }
       if (hidden)
-        memcpy(hidden, residual + (size_t)(rows - 1) * 8192, 8192 * 2);
+        memcpy(hidden, residual + (size_t)(rows - 1) * STREAMS, STREAMS * 2);
     }
     if (seconds)
       seconds[c] = now() - t0;
@@ -1315,7 +1317,7 @@ static int head_begin(qd_decoder *d, owed *o, uint32_t predicts,
     if (!ids || !x)
       return fail(d, "unmapped draft input buffer");
     ids[0] = pending;
-    memcpy(x, hidden, 8192 * 2);
+    memcpy(x, hidden, STREAMS * 2);
     for (uint32_t i = 0; i < predicts; ++i) {
       int32_t *position = stage_data(d->draft_positions[i]);
       if (!position)
@@ -1549,7 +1551,7 @@ static int owe_fold(qd_decoder *d, owed *o, uint32_t rows,
     ids[i] = tokens[i];
     positions[i] = (int32_t)(d->head_offset + i);
   }
-  memcpy(x, hidden, (size_t)rows * 8192 * 2);
+  memcpy(x, hidden, (size_t)rows * STREAMS * 2);
   o->block.fold_rows = rows;
   o->block.fold_offset = d->head_offset;
   d->head_offset += rows;
@@ -1956,10 +1958,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   if (max_tokens && !qd_positions_fit(qd_model_capacity(d->model), d->position,
                                       max_tokens - 1))
     return fail(d, "speculation beyond cache capacity");
-  uint16_t (*verified_hidden)[8192] = d->verified_hidden;
+  uint16_t (*verified_hidden)[STREAMS] = d->verified_hidden;
   uint16_t *hidden = d->draft_hidden_host;
   if (first_hidden)
-    memcpy(hidden, first_hidden, 8192 * 2);
+    memcpy(hidden, first_hidden, STREAMS * 2);
   owed o = {0};
   qd_dflash_block dfb = {0};
   uint32_t n = 0, drafted = 0, last_df_rows = QD_VERIFY_ROWS;
@@ -2110,7 +2112,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                   : trunk_rows(d, inputs, count + 1, 1, verified))
         return -1;
       const uint16_t *rows_out = stage_data(d->residual[d->bank]);
-      memcpy(verified_hidden, rows_out, (size_t)(count + 1) * 8192 * 2);
+      memcpy(verified_hidden, rows_out, (size_t)(count + 1) * STREAMS * 2);
       ++calls;
       if (d->sampling && d->gpu_topk) {
         if (sampled_rows(d, count, n, copied != 0, guesses, verified))
@@ -2150,7 +2152,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       uint32_t input = i ? guesses[i - 1] : pending;
       if (trunk_step(d, input, 1, &verified[rows]))
         return -1;
-      memcpy(verified_hidden[rows], stage_data(d->residual[d->bank]), 8192 * 2);
+      memcpy(verified_hidden[rows], stage_data(d->residual[d->bank]), STREAMS * 2);
       ++rows;
       ++calls;
       if (i == count || verified[i] != guesses[i] || is_stop(d, guesses[i]))
@@ -2191,8 +2193,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         c->misses = 0, c->pause = COPY_PAUSE;
       uint32_t fold_ids[MAX_COPY + 1] = {pending};
       memcpy(fold_ids + 1, guesses, keep * sizeof *guesses);
-      memcpy(d->copy_fold[0], hidden, 8192 * 2);
-      memcpy(d->copy_fold[1], verified_hidden[0], (size_t)keep * 8192 * 2);
+      memcpy(d->copy_fold[0], hidden, STREAMS * 2);
+      memcpy(d->copy_fold[1], verified_hidden[0], (size_t)keep * STREAMS * 2);
       if (owe_fold(d, &o, keep + 1, d->copy_fold[0], fold_ids))
         return -1;
     } else if (count) {
@@ -2207,7 +2209,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     for (uint32_t i = 0; i < keep; ++i)
       tokens[n++] = guesses[i];
     tokens[n++] = verified[rows - 1];
-    memcpy(hidden, verified_hidden[rows - 1], 8192 * 2);
+    memcpy(hidden, verified_hidden[rows - 1], STREAMS * 2);
     stopped = emit_new(d, tokens + n - rows, rows);
     if (c->gram)
       for (uint32_t i = n - rows; i < n; ++i)

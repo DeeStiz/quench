@@ -1,6 +1,8 @@
 // Gemma 4 memory plan (src/gemma4.c state(), src/gemma4_moe.c): typed
-// binding copies every unaligned tensor; scratch has a closed form.
+// binding copies every unaligned tensor; scratch is the adapter's own list of
+// buffers (src/gemma4_scratch.h).
 #include "gemma4_config.h"
+#include "gemma4_scratch.h"
 #include "model_plan_internal.h"
 
 #include <stdlib.h>
@@ -8,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { PARTS = 256, GLOBAL_RECORD = 512 + 2, ARGMAX_SPAN = 4096, COPY_LIMIT = 7 };
+enum { COPY_LIMIT = 7 };
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
@@ -24,11 +26,6 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->largest_buffer = b.largest;
   p->weight_buffers = b.buffers;
   return 0;
-}
-
-static uint64_t grouped_cap(uint64_t slots, uint64_t experts) {
-  uint64_t active = qd_min64(slots, experts);
-  return qd_round_up(slots + active * 31, 32);
 }
 
 static void scratch(qd_memory_plan *p, uint64_t bytes) {
@@ -61,32 +58,41 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->state = 2 * (layers - full) * sliding_kv; // sliding rings stop growing at the window
   p->per_position = 2 * full * ghd * gkvh * 2 + (c < ring ? 2 * (layers - full) * hd * kvh * 2 : 0);
   p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(full_kv, sliding_kv));
-  uint64_t m = qd_round_up(k, 16), max_d = qd_max64(hd, ghd), max_q = heads * max_d;
-  uint64_t max_kv = qd_max64(kvh * hd, gkvh * ghd), limit = o->copy_gram ? COPY_LIMIT : 0;
-  p->scratch = 0;
-  scratch(p, m * 4), scratch(p, m * 4);
-  for (int i = 0; i < 3; ++i)
-    scratch(p, m * H * 2);
-  for (int i = 0; i < 3; ++i)
-    scratch(p, m * max_q * 2);
-  for (int i = 0; i < 4; ++i)
-    scratch(p, m * max_kv * 2);
-  scratch(p, m * FF * 2), scratch(p, m * FF * 2), scratch(p, H * 2);
-  scratch(p, c > 128 ? PARTS * heads * GLOBAL_RECORD * 4 : 4);
-  scratch(p, V * 2 * (limit + 1)), scratch(p, V / ARGMAX_SPAN * 8), scratch(p, 4 * (limit + 1));
+  // The buffers state() and gemma4_moe_alloc create, from the adapter's lists.
   const json_t *moe = json_object_get(t, "enable_moe_block");
-  if (json_is_true(moe)) {
-    uint64_t E = qd_plan_uint(t, "num_experts", 0), top = qd_plan_uint(t, "top_k_experts", 0),
-             MF = qd_plan_uint(t, "moe_intermediate_size", 0);
-    uint64_t slots = k * top, small = qd_min64(k, 8) * top;
-    scratch(p, m * H * 2), scratch(p, m * E * 2), scratch(p, slots * 4), scratch(p, slots * 4);
-    scratch(p, m * H * 2), scratch(p, m * H * 2), scratch(p, small * MF * 2);
-    if (k > 8) {
-      uint64_t cap = grouped_cap(slots, E), bound = cap / 64 + qd_min64(slots, E);
-      scratch(p, slots * 4), scratch(p, cap / 32 * 4), scratch(p, (bound + 1) * 4);
-      scratch(p, cap * H * 2), scratch(p, cap * MF * 2), scratch(p, cap * MF * 2);
-      scratch(p, cap * H * 2);
-    }
+  uint64_t E = qd_plan_uint(t, "num_experts", 0), top = qd_plan_uint(t, "top_k_experts", 0),
+           MF = qd_plan_uint(t, "moe_intermediate_size", 0);
+  // The lists take the adapter's 32-bit widths; its loader holds them far lower.
+  const uint64_t widths[] = {H, FF, V, heads, hd, ghd, kvh, gkvh, E, top, MF};
+  int wide = 0;
+  for (size_t i = 0; i < sizeof widths / sizeof *widths; ++i)
+    wide |= widths[i] > UINT32_MAX;
+  if (wide || heads * qd_max64(hd, ghd) > UINT32_MAX || kvh * hd > UINT32_MAX ||
+      gkvh * ghd > UINT32_MAX || k * top > UINT32_MAX / 64) {
+    snprintf(error, size, "%s: unsupported Gemma 4 text_config", s->directory);
+    return -1;
+  }
+  const gemma4_config g = {.enable_moe = json_is_true(moe),
+                           .hidden = (uint32_t)H,
+                           .ff = (uint32_t)FF,
+                           .vocab = (uint32_t)V,
+                           .heads = (uint32_t)heads,
+                           .kv_heads = (uint32_t)kvh,
+                           .global_kv_heads = (uint32_t)gkvh,
+                           .head_dim = (uint32_t)hd,
+                           .global_head_dim = (uint32_t)ghd,
+                           .num_experts = (uint32_t)E,
+                           .top_k = (uint32_t)top,
+                           .moe_ff = (uint32_t)MF};
+  size_t bytes[GEMMA4_SCRATCH], moe_bytes[GEMMA4_MOE_SCRATCH];
+  gemma4_scratch_sizes(&g, (uint32_t)k, o->capacity, o->copy_gram ? COPY_LIMIT : 0, bytes);
+  p->scratch = 0;
+  for (uint32_t i = 0; i < GEMMA4_SCRATCH; ++i)
+    scratch(p, bytes[i]);
+  if (g.enable_moe) {
+    gemma4_moe_scratch_sizes(&g, (uint32_t)k, moe_bytes);
+    for (uint32_t i = 0; i < GEMMA4_MOE_SCRATCH; ++i)
+      scratch(p, moe_bytes[i]);
   }
   p->state += 1u << 20; // small buffers (measured residual)
   return 0;

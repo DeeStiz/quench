@@ -1,10 +1,11 @@
 # Qwen3.5 hybrid language model (QD_ARCH_QWEN35) with the optional ACE-Music
 # loop sidecar: reusable op kernels (src/qwen35_ops.*), config and manifest
-# (src/qwen35_config.c) and the adapter (src/qwen35.c).
+# (src/qwen35_config.c), the forward graph builder (src/qwen35_forward.c, no
+# Metal: quench check runs it too) and the adapter (src/qwen35.c).
 # src/stage_session.c is the shared stage device several components borrow
 # (qd_engine_open_in_session); adapter.c refers to it, so every engine binary
 # links it.
-ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35.c src/stage_session.c
+ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35_forward.c src/qwen35.c src/stage_session.c
 STAGE_AIR += build/qwen35_ops.air
 
 # Config, loop sidecar and every tensor role against the safetensors headers

@@ -1,6 +1,6 @@
 // The graph scratch pool (src/scratch_pool.c) on a backend that only counts:
 // rounding, reuse by size, save and restore, the limit, backend failures, the
-// two per-adapter parameters, Nemotron-H's build_forward request sequence
+// two per-adapter parameters, Nemotron-H's forward graph request sequence
 // against totals worked out by hand, and random sequences against the three
 // adapter copies the pool replaced.
 #include "../src/scratch_pool.h"
@@ -204,8 +204,9 @@ static int ask(qd_scratch_pool *s, uint64_t bytes) {
   return h ? 0 : -1;
 }
 
-// The scratch requests of build_forward in src/nemotron_h.c, in its order,
-// with a BF16 KV cache. emit_q4 outputs are named by their projection.
+// The scratch requests of nh_graph_forward in src/nemotron_h_graph.c, in its
+// order, with a BF16 KV cache. emit_q4 outputs are named by their projection.
+// tests/graph_scratch_test.c holds the builder itself to the totals below.
 static int nemotron_forward(qd_scratch_pool *s, uint32_t start, uint32_t rows,
                             int logits) {
   uint64_t R = rows, P = rows <= 8 ? rows : (rows + 31u) & ~31u;

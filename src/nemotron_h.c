@@ -9,13 +9,13 @@
 // Forward equations follow mlx_lm/models/nemotron_h.py: every block is
 // x + mixer(rmsnorm(x)), and attention has no RoPE.
 #include "nemotron_h.h"
+#include "nemotron_h_graph.h"
 #include "nemotron_h_park.h"
 
 #include "adapter.h"
 #include "logit_sampler.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
-#include "scratch_pool.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -45,25 +45,8 @@ int stage_replay_saved(uint32_t index);
 int stage_compile_pipelines(const char *const *kernels, uint32_t count);
 double stage_warm_residency(void);
 
-enum { NH_MAX_OPS = 1024, NH_VARIANTS = 64 };
+enum { NH_VARIANTS = 64 };
 
-typedef struct {
-  uint32_t w, s, b, k, n;
-} nh_q4;
-
-typedef struct {
-  uint32_t norm;
-  // Mamba2
-  nh_q4 in_proj, out_proj;
-  uint32_t conv_w, conv_b, a_log, d, dt_bias, gnorm;
-  uint32_t conv_state, ssm_state; // BF16 [3, conv_dim], FP32 [heads, 64, 128]
-  // Attention
-  nh_q4 q, k, v, o;
-  uint32_t k_cache, v_cache;
-  // MoE
-  uint32_t gate_w, gate_bias;
-  nh_q4 fc1, fc2, sh_up, sh_down;
-} nh_layer;
 
 typedef struct {
   uint64_t key, used;
@@ -77,20 +60,13 @@ typedef struct {
   qd_engine_options options;
   nh_park_store park;
   qs_sampler *sampler;
-  nh_config c;
+  nh_graph g; // config, bound handles, scratch pool and error
   qd_weights *weights;
   int opened, failed;
   double bind_s, prewarm_s;
 
-  nh_q4 embed, head;
-  uint32_t norm_f;
-  nh_layer layer[NH_MAX_LAYERS];
   uint64_t conv_bytes, ssm_bytes;
-
-  uint32_t io_ids, dummy, logits, winners, token;
   uint32_t pos;
-
-  qd_scratch_pool scratch;
 
   qd_op *ops;
   nh_variant variants[NH_VARIANTS];
@@ -99,7 +75,6 @@ typedef struct {
   double gpu_seconds;
 
   double *chunk_s;
-  char error[512];
 } nh_engine;
 
 static double now(void) {
@@ -118,11 +93,6 @@ static int fail(char *error, size_t size, const char *format, ...) {
   return -1;
 }
 
-static inline uint32_t f32_bits(float v) {
-  uint32_t u;
-  memcpy(&u, &v, sizeof u);
-  return u;
-}
 
 // ---- Weight lookup ---------------------------------------------------------
 
@@ -145,15 +115,14 @@ static int need_w(nh_engine *e, const w_entry *t, uint32_t n, uint32_t *out,
   w_entry key = {.name = name};
   const w_entry *f = bsearch(&key, t, n, sizeof *t, cmp_w);
   if (!f)
-    return fail(e->error, sizeof e->error, "missing Nemotron-H tensor %s", name);
+    return fail(e->g.error, sizeof e->g.error, "missing Nemotron-H tensor %s", name);
   *out = f->handle;
   return 0;
 }
 
+// The projection's shape comes from nh_graph_shape.
 static int need_q4(nh_engine *e, const w_entry *t, uint32_t n, nh_q4 *p,
-                   uint32_t k, uint32_t out_n, const char *stem) {
-  p->k = k;
-  p->n = out_n;
+                   const char *stem) {
   return need_w(e, t, n, &p->w, "%s.weight", stem) ||
          need_w(e, t, n, &p->s, "%s.scales", stem) ||
          need_w(e, t, n, &p->b, "%s.biases", stem);
@@ -163,28 +132,27 @@ static int bind_roles(nh_engine *e) {
   uint32_t n = qd_weights_count(e->weights);
   w_entry *t = malloc((size_t)(n ? n : 1) * sizeof *t);
   if (!t)
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->g.error, sizeof e->g.error, "out of memory");
   for (uint32_t i = 0; i < n; ++i) {
     const qd_bound_tensor *b = qd_weights_tensor(e->weights, i);
     t[i] = (w_entry){b->name, b->handle};
   }
   qsort(t, n, sizeof *t, cmp_w);
-  const nh_config *c = &e->c;
-  uint32_t H = c->hidden, V = c->vocab, di = nh_d_inner(c), ip = nh_in_proj(c);
-  uint32_t Q = c->n_heads * c->head_dim, KV = c->n_kv * c->head_dim;
-  int err = need_q4(e, t, n, &e->embed, H, V, "backbone.embeddings") ||
-            need_q4(e, t, n, &e->head, H, V, "lm_head") ||
-            need_w(e, t, n, &e->norm_f, "backbone.norm_f.weight");
+  const nh_config *c = &e->g.c;
+  nh_graph_shape(&e->g);
+  int err = need_q4(e, t, n, &e->g.embed, "backbone.embeddings") ||
+            need_q4(e, t, n, &e->g.head, "lm_head") ||
+            need_w(e, t, n, &e->g.norm_f, "backbone.norm_f.weight");
   char stem[160];
   for (uint32_t l = 0; l < c->layers && !err; ++l) {
-    nh_layer *L = &e->layer[l];
+    nh_layer *L = &e->g.layer[l];
 #define STEM(s) (snprintf(stem, sizeof stem, "backbone.layers.%u.mixer." s, l), stem)
     err = need_w(e, t, n, &L->norm, "backbone.layers.%u.norm.weight", l);
     if (err)
       break;
     if (c->kind[l] == 'M') {
-      err = need_q4(e, t, n, &L->in_proj, H, ip, STEM("in_proj")) ||
-            need_q4(e, t, n, &L->out_proj, di, H, STEM("out_proj")) ||
+      err = need_q4(e, t, n, &L->in_proj, STEM("in_proj")) ||
+            need_q4(e, t, n, &L->out_proj, STEM("out_proj")) ||
             need_w(e, t, n, &L->conv_w, "%s", STEM("conv1d.weight")) ||
             need_w(e, t, n, &L->conv_b, "%s", STEM("conv1d.bias")) ||
             need_w(e, t, n, &L->a_log, "%s", STEM("A_log")) ||
@@ -192,20 +160,18 @@ static int bind_roles(nh_engine *e) {
             need_w(e, t, n, &L->dt_bias, "%s", STEM("dt_bias")) ||
             need_w(e, t, n, &L->gnorm, "%s", STEM("norm.weight"));
     } else if (c->kind[l] == '*') {
-      err = need_q4(e, t, n, &L->q, H, Q, STEM("q_proj")) ||
-            need_q4(e, t, n, &L->k, H, KV, STEM("k_proj")) ||
-            need_q4(e, t, n, &L->v, H, KV, STEM("v_proj")) ||
-            need_q4(e, t, n, &L->o, Q, H, STEM("o_proj"));
+      err = need_q4(e, t, n, &L->q, STEM("q_proj")) ||
+            need_q4(e, t, n, &L->k, STEM("k_proj")) ||
+            need_q4(e, t, n, &L->v, STEM("v_proj")) ||
+            need_q4(e, t, n, &L->o, STEM("o_proj"));
     } else {
       err = need_w(e, t, n, &L->gate_w, "%s", STEM("gate.weight")) ||
             need_w(e, t, n, &L->gate_bias, "%s",
                    STEM("gate.e_score_correction_bias")) ||
-            need_q4(e, t, n, &L->fc1, H, c->moe_inter, STEM("switch_mlp.fc1")) ||
-            need_q4(e, t, n, &L->fc2, c->moe_inter, H, STEM("switch_mlp.fc2")) ||
-            need_q4(e, t, n, &L->sh_up, H, c->shared_inter,
-                    STEM("shared_experts.up_proj")) ||
-            need_q4(e, t, n, &L->sh_down, c->shared_inter, H,
-                    STEM("shared_experts.down_proj"));
+            need_q4(e, t, n, &L->fc1, STEM("switch_mlp.fc1")) ||
+            need_q4(e, t, n, &L->fc2, STEM("switch_mlp.fc2")) ||
+            need_q4(e, t, n, &L->sh_up, STEM("shared_experts.up_proj")) ||
+            need_q4(e, t, n, &L->sh_down, STEM("shared_experts.down_proj"));
     }
 #undef STEM
   }
@@ -218,7 +184,7 @@ static int bind_roles(nh_engine *e) {
 static uint32_t zero_buf(nh_engine *e, size_t bytes) {
   int h = stage_buffer(bytes);
   if (h <= 0) {
-    fail(e->error, sizeof e->error, "cannot allocate %zu-byte state buffer",
+    fail(e->g.error, sizeof e->g.error, "cannot allocate %zu-byte state buffer",
          bytes);
     return 0;
   }
@@ -226,17 +192,17 @@ static uint32_t zero_buf(nh_engine *e, size_t bytes) {
 }
 
 static uint32_t kv_row_bytes(const nh_engine *e) {
-  return e->options.kv_cache_q4 ? 80u : e->c.head_dim * 2u;
+  return e->options.kv_cache_q4 ? 80u : e->g.c.head_dim * 2u;
 }
 
 static int alloc_state(nh_engine *e) {
-  const nh_config *c = &e->c;
+  const nh_config *c = &e->g.c;
   e->conv_bytes = (uint64_t)(c->conv_kernel - 1) * nh_conv_dim(c) * 2u;
   e->ssm_bytes = (uint64_t)c->m_heads * c->m_head_dim * c->m_state * 4u;
   size_t kv = (size_t)c->n_kv * e->options.capacity * kv_row_bytes(e);
   nh_park_handles ph = {0};
   for (uint32_t l = 0; l < c->layers; ++l) {
-    nh_layer *L = &e->layer[l];
+    nh_layer *L = &e->g.layer[l];
     if (c->kind[l] == 'M') {
       if (!(L->conv_state = zero_buf(e, e->conv_bytes)) ||
           !(L->ssm_state = zero_buf(e, e->ssm_bytes)))
@@ -251,20 +217,20 @@ static int alloc_state(nh_engine *e) {
     }
   }
   uint32_t blocks = (c->vocab + 255u) / 256u;
-  if (!(e->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
-      !(e->dummy = zero_buf(e, 256)) ||
-      !(e->logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
-      !(e->winners = zero_buf(e, (size_t)blocks * 4u)) ||
-      !(e->token = zero_buf(e, 64)))
+  if (!(e->g.io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+      !(e->g.dummy = zero_buf(e, 256)) ||
+      !(e->g.logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
+      !(e->g.winners = zero_buf(e, (size_t)blocks * 4u)) ||
+      !(e->g.token = zero_buf(e, 64)))
     return -1;
-  ph.logits = e->logits;
-  ph.token = e->token;
+  ph.logits = e->g.logits;
+  ph.token = e->g.token;
   nh_park_init(&e->park, c, &ph, e->options.capacity, kv_row_bytes(e),
                e->options.park_count, e->options.park_bytes);
   e->ops = calloc(NH_MAX_OPS, sizeof *e->ops);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunk_s)
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->g.error, sizeof e->g.error, "out of memory");
   return 0;
 }
 
@@ -280,237 +246,7 @@ static int scratch_buffer(void *context, uint64_t bytes) {
   return stage_buffer(bytes);
 }
 
-static uint32_t scratch_alloc(nh_engine *e, uint64_t bytes) {
-  return qd_scratch_alloc(&e->scratch, bytes, e->error, sizeof e->error);
-}
 
-// ---- Graph recording -------------------------------------------------------
-
-typedef struct {
-  nh_engine *e;
-  qd_op *ops;
-  uint32_t count, max;
-  int failed;
-} builder;
-
-static void emit_op(builder *b, const char *kernel, const uint32_t *bufs,
-                    uint8_t nbuf, const uint32_t *params, uint32_t nparam,
-                    uint32_t gx, uint32_t gy, uint32_t gz, uint32_t width) {
-  if (b->failed)
-    return;
-  if (b->e->error[0]) { // a scratch allocation failed and set the error
-    b->failed = 1;
-    return;
-  }
-  if (b->count >= b->max) {
-    fail(b->e->error, sizeof b->e->error, "Nemotron-H graph exceeded %u ops",
-         b->max);
-    b->failed = 1;
-    return;
-  }
-  qd_op *o = &b->ops[b->count++];
-  memset(o, 0, sizeof *o);
-  o->kernel = kernel;
-  o->count = nbuf;
-  memcpy(o->buffers, bufs, nbuf * sizeof(uint32_t));
-  memcpy(o->params, params, nparam * sizeof(uint32_t));
-  o->groups[0] = gx;
-  o->groups[1] = gy;
-  o->groups[2] = gz;
-  o->width = width;
-}
-
-#define B(...) ((const uint32_t[]){__VA_ARGS__})
-#define P(...) ((const uint32_t[]){__VA_ARGS__})
-#define EMIT(b, k, bufs, params, gx, gy, gz, w)                                \
-  emit_op((b), (k), bufs, (uint8_t)(sizeof(bufs) / sizeof(uint32_t)), params,  \
-          (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
-
-static uint32_t tile_rows(uint32_t rows) {
-  return rows <= 8 ? rows : ((rows + 31u) & ~31u);
-}
-
-// y[rows, n] = x[rows, k] . W^T for an MLX affine 4-bit group-64 linear. x
-// must hold tile_rows(rows) rows; y is allocated with that many unless dst.
-static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
-                        uint32_t dst) {
-  nh_engine *e = b->e;
-  uint32_t padded = tile_rows(rows);
-  uint32_t y = dst ? dst : scratch_alloc(e, (uint64_t)padded * w->n * 2);
-  if (rows <= 8) {
-    static const char *const small[9] = {
-        [1] = "ink_affine_q4_r1", [2] = "ink_affine_q4_r2",
-        [3] = "ink_affine_q4_r3", [4] = "ink_affine_q4_r4",
-        [5] = "ink_affine_q4_r5", [6] = "ink_affine_q4_r6",
-        [7] = "ink_affine_q4_r7", [8] = "ink_affine_q4_r8"};
-    EMIT(b, small[rows], B(x, w->w, w->s, w->b, y), P(w->k, w->n, 0),
-         (w->n + 3u) / 4u, 1, 1, 128);
-  } else {
-    EMIT(b, "affine_staged_q4", B(x, w->w, w->s, w->b, y, e->dummy, e->dummy),
-         P(w->k, w->n, padded, 64, 0, 1), w->n / 64u, (padded + 63u) / 64u, 1,
-         128);
-  }
-  return y;
-}
-
-static uint32_t elementwise_groups(uint32_t count) { return (count + 255u) / 256u; }
-
-static int build_forward(nh_engine *e, uint32_t start, uint32_t rows, int logits,
-                         qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
-  *out_count = 0;
-  e->error[0] = 0;
-  builder b = {.e = e, .ops = ops, .max = max_ops};
-  const nh_config *c = &e->c;
-  uint32_t H = c->hidden, padded = tile_rows(rows);
-  uint32_t di = nh_d_inner(c), cd = nh_conv_dim(c), ip = nh_in_proj(c);
-  uint32_t Q = c->n_heads * c->head_dim, K = c->top_k, I = c->moe_inter;
-  uint32_t SI = c->shared_inter, eps = f32_bits(c->eps);
-  uint32_t scale = f32_bits(1.0f / sqrtf((float)c->head_dim));
-  int q4kv = e->options.kv_cache_q4;
-
-  qd_scratch_reset(&e->scratch);
-  uint32_t xa = scratch_alloc(e, (uint64_t)padded * H * 2);
-  uint32_t xb = scratch_alloc(e, (uint64_t)padded * H * 2);
-  uint32_t ha = scratch_alloc(e, (uint64_t)padded * H * 2);
-  uint32_t hb = scratch_alloc(e, (uint64_t)padded * H * 2);
-  qd_scratch_save(&e->scratch);
-  EMIT(&b, "nh_embed_q4", B(e->io_ids, e->embed.w, e->embed.s, e->embed.b, xa),
-       P(H), 1, rows, 1, 256);
-  EMIT(&b, "nh_rmsnorm", B(xa, e->layer[0].norm, ha), P(H, eps, 0, 0), 1, rows,
-       1, 256);
-  uint32_t x = xa, h = ha;
-
-  for (uint32_t l = 0; l < c->layers && !b.failed; ++l) {
-    qd_scratch_restore(&e->scratch);
-    const nh_layer *L = &e->layer[l];
-    uint32_t mix = 0, extra = e->dummy, has_extra = 0;
-    if (c->kind[l] == 'M') {
-      uint32_t proj = emit_q4(&b, h, &L->in_proj, rows, 0);
-      uint32_t conv = scratch_alloc(e, (uint64_t)rows * cd * 2);
-      EMIT(&b, "nh_conv", B(proj, L->conv_w, L->conv_b, L->conv_state, conv),
-           P(rows, ip, di, cd), (cd + 255u) / 256u, 1, 1, 256);
-      uint32_t y = scratch_alloc(e, (uint64_t)rows * di * 2);
-      EMIT(&b, "nh_ssm",
-           B(conv, proj, L->a_log, L->d, L->dt_bias, L->ssm_state, y),
-           P(rows, ip, di + cd, cd, di, c->m_heads / c->m_groups,
-             f32_bits(c->dt_lo), f32_bits(c->dt_hi)),
-           c->m_heads, c->m_head_dim / 4u, 1, 128);
-      uint32_t gn = scratch_alloc(e, (uint64_t)padded * di * 2);
-      EMIT(&b, "nh_gated_norm", B(y, proj, L->gnorm, gn),
-           P(di, di / c->m_groups, ip, eps), c->m_groups, rows, 1, 256);
-      mix = emit_q4(&b, gn, &L->out_proj, rows, 0);
-    } else if (c->kind[l] == '*') {
-      uint32_t q = emit_q4(&b, h, &L->q, rows, 0);
-      uint32_t k = emit_q4(&b, h, &L->k, rows, 0);
-      uint32_t v = emit_q4(&b, h, &L->v, rows, 0);
-      uint32_t cap = e->options.capacity;
-      if (q4kv)
-        EMIT(&b, "kv_append_q4_d128", B(k, v, L->k_cache, L->v_cache),
-             P(start, cap, 0, c->n_kv), 2u * c->n_kv, rows, 1, 32);
-      else
-        EMIT(&b, "nh_kv_append", B(k, v, L->k_cache, L->v_cache),
-             P(start, cap, c->n_kv), 2u * c->n_kv, rows, 1, 128);
-      uint32_t att = scratch_alloc(e, (uint64_t)padded * Q * 2);
-      uint32_t gqa = c->n_heads / c->n_kv;
-      if (rows <= 8 && !q4kv && gqa <= 16) {
-        // Split-K decode: the gqa query heads of a KV head share each K/V tile.
-        uint32_t span = start + rows;
-        uint32_t parts = span < 1024u ? 4u : span < 4096u ? 8u
-                         : span < 16384u ? 32u : 64u;
-        uint32_t part = scratch_alloc(e, (uint64_t)rows * c->n_heads * parts * 130u * 4u);
-        EMIT(&b, "nh_attn_decode", B(q, L->k_cache, L->v_cache, part),
-             P(start, cap, parts, c->n_heads, c->n_kv, scale), c->n_kv, rows,
-             parts, 32u * gqa);
-        EMIT(&b, "kv_decode_reduce_d128", B(part, e->dummy, att),
-             P(parts, c->n_heads), c->n_heads, rows, 1, 128);
-      } else {
-        EMIT(&b, q4kv ? "kv_flash_prefill_d128_q4" : "kv_flash_prefill_d128_bf16",
-             B(q, L->k_cache, L->v_cache, e->dummy, e->dummy, e->dummy, e->dummy,
-               att),
-             P(start, rows, cap, c->n_heads, c->n_kv, 0, 0, scale), c->n_heads,
-             (rows + 63u) / 64u, 1, 128);
-      }
-      mix = emit_q4(&b, att, &L->o, rows, 0);
-    } else {
-      uint32_t ids = scratch_alloc(e, (uint64_t)rows * K * 4);
-      uint32_t wts = scratch_alloc(e, (uint64_t)rows * K * 4);
-      EMIT(&b, "nh_moe_route", B(h, L->gate_w, L->gate_bias, ids, wts),
-           P(H, c->n_experts, K, f32_bits(c->route_scale), (uint32_t)c->norm_topk),
-           1, rows, 1, 256);
-      uint32_t routed = scratch_alloc(e, (uint64_t)rows * H * 2);
-      uint32_t S = rows * K, E = c->n_experts;
-      if (rows > 8 && H % 64u == 0 && I % 64u == 0 && E <= 256u) {
-        // Expert-grouped: each expert's slots fill 32-row tiles of packed
-        // rows (cap bounds the padding), runs of up to two tiles each.
-        uint32_t active = S < E ? S : E;
-        uint32_t cap = (S + active * 31u + 31u) & ~31u;
-        uint32_t bound = cap / 64u + active;
-        uint32_t pos = scratch_alloc(e, (uint64_t)S * 4);
-        uint32_t owner = scratch_alloc(e, (uint64_t)(cap / 32u) * 4);
-        uint32_t runs = scratch_alloc(e, (uint64_t)(bound + 1u) * 4);
-        EMIT(&b, "nh_moe_plan", B(ids, pos, owner, runs), P(S, E), 1, 1, 1,
-             256);
-        uint32_t packed = scratch_alloc(e, (uint64_t)cap * H * 2);
-        EMIT(&b, "nh_moe_pack", B(h, pos, packed), P(H, K), S, 1, 1, 256);
-        uint32_t f1 = scratch_alloc(e, (uint64_t)cap * I * 2);
-        EMIT(&b, "affine_staged_q4",
-             B(packed, L->fc1.w, L->fc1.s, L->fc1.b, f1, owner, runs),
-             P(H, I, cap, 64, 1, 1), I / 64u, bound, 1, 128);
-        uint32_t mid = scratch_alloc(e, (uint64_t)cap * I * 2);
-        EMIT(&b, "nh_relu2", B(f1, mid), P(cap * I),
-             elementwise_groups(cap * I), 1, 1, 256);
-        uint32_t y = scratch_alloc(e, (uint64_t)cap * H * 2);
-        EMIT(&b, "affine_staged_q4",
-             B(mid, L->fc2.w, L->fc2.s, L->fc2.b, y, owner, runs),
-             P(I, H, cap, 64, 1, 1), H / 64u, bound, 1, 128);
-        EMIT(&b, "nh_moe_combine", B(y, pos, wts, routed), P(H, K, rows),
-             elementwise_groups(rows * H), 1, 1, 256);
-      } else {
-        uint32_t mid = scratch_alloc(e, (uint64_t)S * I * 2);
-        EMIT(&b, "nh_moe_fc1", B(h, ids, L->fc1.w, L->fc1.s, L->fc1.b, mid),
-             P(H, I, K), I / 4u, S, 1, 128);
-        EMIT(&b, "nh_moe_fc2",
-             B(mid, ids, wts, L->fc2.w, L->fc2.s, L->fc2.b, routed),
-             P(H, I, K), H / 4u, rows, 1, 128);
-      }
-      uint32_t up = emit_q4(&b, h, &L->sh_up, rows, 0);
-      uint32_t act = scratch_alloc(e, (uint64_t)padded * SI * 2);
-      EMIT(&b, "nh_relu2", B(up, act), P(rows * SI),
-           elementwise_groups(rows * SI), 1, 1, 256);
-      mix = routed;
-      extra = emit_q4(&b, act, &L->sh_down, rows, 0);
-      has_extra = 1;
-    }
-    // Residual add fused with the next block's norm (none after the last).
-    uint32_t next = x == xa ? xb : xa, hn = h == ha ? hb : ha;
-    int last = l + 1 == c->layers;
-    EMIT(&b, "nh_add_norm",
-         B(x, mix, extra, last ? e->norm_f : e->layer[l + 1].norm, next, hn),
-         P(H, eps, has_extra, (uint32_t)!last), 1, rows, 1, 256);
-    x = next;
-    h = hn;
-  }
-
-  if (logits && !b.failed) {
-    qd_scratch_restore(&e->scratch);
-    uint32_t normed = scratch_alloc(e, (uint64_t)H * 2);
-    EMIT(&b, "nh_rmsnorm", B(x, e->norm_f, normed), P(H, eps, rows - 1u, 0), 1,
-         1, 1, 256);
-    emit_q4(&b, normed, &e->head, 1, e->logits);
-    uint32_t V = c->vocab, blocks = (V + 255u) / 256u;
-    EMIT(&b, "vocab_argmax", B(e->logits, e->dummy, e->winners), P(V, blocks, 0),
-         blocks, 1, 1, 256);
-    EMIT(&b, "vocab_argmax", B(e->logits, e->winners, e->token), P(blocks, 1, 1),
-         1, 1, 1, 256);
-  }
-  if (b.failed) {
-    if (!e->error[0])
-      fail(e->error, sizeof e->error, "cannot build the Nemotron-H graph");
-    return -1;
-  }
-  *out_count = b.count;
-  return 0;
-}
 
 // ---- Saved graph variants (same scheme as the Inkling2 adapter) -------------
 
@@ -548,7 +284,7 @@ static int prepare_variant(nh_engine *e, nh_variant *v, const qd_op *ops,
       for (uint32_t s = 0; s < 8; ++s)
         if (v->ops[i].params[s] != ops[i].params[s]) {
           if (stage_patch_saved_u32((uint32_t)v->saved, i, s, ops[i].params[s]))
-            return fail(e->error, sizeof e->error, "cannot patch saved op");
+            return fail(e->g.error, sizeof e->g.error, "cannot patch saved op");
           v->ops[i].params[s] = ops[i].params[s];
         }
     return 0;
@@ -559,14 +295,14 @@ static int prepare_variant(nh_engine *e, nh_variant *v, const qd_op *ops,
     const qd_signature *sig = qd_lookup(o->kernel);
     if (!sig || sig->count != o->count) {
       stage_truncate_ops(begin);
-      return fail(e->error, sizeof e->error, "unknown kernel %s", o->kernel);
+      return fail(e->g.error, sizeof e->g.error, "unknown kernel %s", o->kernel);
     }
     uint32_t rmask = ((1u << o->count) - 1u) & ~(uint32_t)sig->writes;
     if (stage_op_with_read_mask(o->kernel, o->buffers, o->count, o->params,
                                 o->groups[0], o->groups[1], o->groups[2],
                                 o->width, rmask) < 0) {
       stage_truncate_ops(begin);
-      return fail(e->error, sizeof e->error, "cannot encode %s", o->kernel);
+      return fail(e->g.error, sizeof e->g.error, "cannot encode %s", o->kernel);
     }
   }
   int saved = v->reuse >= 0
@@ -576,7 +312,7 @@ static int prepare_variant(nh_engine *e, nh_variant *v, const qd_op *ops,
                   : stage_save_range(begin, begin + count);
   stage_truncate_ops(begin);
   if (saved < 0)
-    return fail(e->error, sizeof e->error, "cannot save graph variant");
+    return fail(e->g.error, sizeof e->g.error, "cannot save graph variant");
   v->ops = malloc(count * sizeof *v->ops);
   v->plan = malloc(count);
   if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan)) {
@@ -584,7 +320,7 @@ static int prepare_variant(nh_engine *e, nh_variant *v, const qd_op *ops,
     free(v->plan);
     v->ops = NULL;
     v->plan = NULL;
-    return fail(e->error, sizeof e->error, "cannot plan barriers");
+    return fail(e->g.error, sizeof e->g.error, "cannot plan barriers");
   }
   memcpy(v->ops, ops, count * sizeof *v->ops);
   v->count = count;
@@ -630,11 +366,11 @@ static int submit_ops(nh_engine *e, const qd_op *ops, uint32_t count) {
     return -1;
   stage_truncate_ops(0);
   if (stage_replay_saved((uint32_t)v->saved))
-    return fail(e->error, sizeof e->error, "cannot replay saved ops");
+    return fail(e->g.error, sizeof e->g.error, "cannot replay saved ops");
   double w = stage_run_mask(0, count, v->plan);
   stage_truncate_ops(0);
   if (w < 0)
-    return fail(e->error, sizeof e->error, "Metal dispatch failed");
+    return fail(e->g.error, sizeof e->g.error, "Metal dispatch failed");
   e->gpu_seconds += stage_gpu_seconds();
   return 0;
 }
@@ -651,19 +387,19 @@ static uint32_t variants_count(const nh_engine *e) {
 // Rows starting at e->pos; with want, the next ID (greedy) into *next.
 static int run_rows(nh_engine *e, const uint32_t *ids, uint32_t rows, int want,
                     uint32_t *next) {
-  uint32_t *dev = stage_data(e->io_ids);
+  uint32_t *dev = stage_data(e->g.io_ids);
   if (!dev)
-    return fail(e->error, sizeof e->error, "unmapped io.ids");
+    return fail(e->g.error, sizeof e->g.error, "unmapped io.ids");
   memcpy(dev, ids, (size_t)rows * sizeof *ids);
   uint32_t count = 0;
-  if (build_forward(e, e->pos, rows, want, e->ops, NH_MAX_OPS, &count) ||
+  if (nh_graph_forward(&e->g, e->pos, rows, want, e->ops, NH_MAX_OPS, &count) ||
       submit_ops(e, e->ops, count))
     return -1;
   e->pos += rows;
   if (want) {
-    uint32_t tok = *(const uint32_t *)stage_data(e->token);
-    if (tok >= e->c.vocab)
-      return fail(e->error, sizeof e->error, "nonfinite vocabulary logits");
+    uint32_t tok = *(const uint32_t *)stage_data(e->g.token);
+    if (tok >= e->g.c.vocab)
+      return fail(e->g.error, sizeof e->g.error, "nonfinite vocabulary logits");
     *next = tok;
   }
   return 0;
@@ -672,13 +408,13 @@ static int run_rows(nh_engine *e, const uint32_t *ids, uint32_t rows, int want,
 static int check_request(nh_engine *e, const uint32_t *ids, uint32_t count,
                          uint32_t tokens) {
   if (e->failed)
-    return fail(e->error, sizeof e->error, "an earlier request failed");
+    return fail(e->g.error, sizeof e->g.error, "an earlier request failed");
   if (!qd_request_fits(e->options.capacity, count, tokens))
-    return fail(e->error, sizeof e->error, "request exceeds capacity %u",
+    return fail(e->g.error, sizeof e->g.error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)
-    if (ids[i] >= e->c.vocab)
-      return fail(e->error, sizeof e->error, "token ID outside vocabulary");
+    if (ids[i] >= e->g.c.vocab)
+      return fail(e->g.error, sizeof e->g.error, "token ID outside vocabulary");
   return 0;
 }
 
@@ -689,7 +425,7 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
   int reuse = q && q->reuse;
   if (reuse) {
     if (nh_park_resume(&e->park, stage_data, q->ids, q->count, r))
-      return fail(e->error, sizeof e->error, "cannot allocate Nemotron prompt snapshot");
+      return fail(e->g.error, sizeof e->g.error, "cannot allocate Nemotron prompt snapshot");
     e->pos = r->reused;
   } else {
     nh_park_clear_live(&e->park);
@@ -700,7 +436,7 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
     r->reset_s = now() - t;
   }
   if (e->pos == count)
-    *first = *(const uint32_t *)stage_data(e->token);
+    *first = *(const uint32_t *)stage_data(e->g.token);
   while (e->pos < count) {
     uint32_t end = e->pos + e->options.chunk;
     if (end > count)
@@ -722,7 +458,7 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
 static void finish_result(const nh_engine *e, qd_engine_result *r) {
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch.bytes;
+  r->scratch_bytes = e->g.scratch.bytes;
 }
 
 static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
@@ -767,8 +503,8 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
   r->prewarm_s = e->prewarm_s;
   r->reuse_source = QD_REUSE_NONE;
   int sample = q->sampling && q->sampling->temperature > 0.f;
-  if (sample && qs_begin(&e->sampler, e->c.vocab, q->sampling))
-    return fail(e->error, sizeof e->error, "invalid sampling parameters or allocation failure");
+  if (sample && qs_begin(&e->sampler, e->g.c.vocab, q->sampling))
+    return fail(e->g.error, sizeof e->g.error, "invalid sampling parameters or allocation failure");
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;
   e->failed = 1;
@@ -780,9 +516,9 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
   double gpu0 = e->gpu_seconds;
   for (;;) {
     if (sample) {
-      int64_t choice = qs_draw(e->sampler, stage_data(e->logits), NULL);
+      int64_t choice = qs_draw(e->sampler, stage_data(e->g.logits), NULL);
       if (choice < 0)
-        return fail(e->error, sizeof e->error, "no finite sampling candidates");
+        return fail(e->g.error, sizeof e->g.error, "no finite sampling candidates");
       id = (uint32_t)choice;
     }
     if (!n) {
@@ -798,8 +534,8 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
       id = emitted;
     if (stop || n >= q->max_tokens)
       break;
-    if (id >= e->c.vocab)
-      return fail(e->error, sizeof e->error, "replacement token outside vocabulary");
+    if (id >= e->g.c.vocab)
+      return fail(e->g.error, sizeof e->g.error, "replacement token outside vocabulary");
     if (sample)
       qs_record(e->sampler, id);
     if (q->reuse)
@@ -837,7 +573,7 @@ static void nh_close(qd_adapter *a) {
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
-  qd_scratch_free(&e->scratch);
+  qd_scratch_free(&e->g.scratch);
   for (uint32_t i = 0; i < NH_VARIANTS; ++i) {
     free(e->variants[i].ops);
     free(e->variants[i].plan);
@@ -871,30 +607,32 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
     e->options.chunk = 512;
   if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
     e->options.capacity = 32768;
-  e->scratch.create = scratch_buffer;
-  e->scratch.lowest_handle = 1;
-  e->scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
+  e->g.capacity = e->options.capacity;
+  e->g.kv_cache_q4 = e->options.kv_cache_q4;
+  e->g.scratch.create = scratch_buffer;
+  e->g.scratch.lowest_handle = 1;
+  e->g.scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;
   for (uint32_t i = 0; i < NH_VARIANTS; ++i)
     e->variants[i].saved = e->variants[i].reuse = -1;
 
   // Config and every tensor role, from the headers, before Metal opens.
   nh_manifest m;
-  if (nh_config_load(directory, &e->c, e->error, sizeof e->error) ||
-      nh_manifest_check(directory, &e->c, &m, e->error, sizeof e->error) ||
+  if (nh_config_load(directory, &e->g.c, e->g.error, sizeof e->g.error) ||
+      nh_manifest_check(directory, &e->g.c, &m, e->g.error, sizeof e->g.error) ||
       (stage_open(metallib)
-           ? fail(e->error, sizeof e->error, "cannot open Metal library %s",
+           ? fail(e->g.error, sizeof e->g.error, "cannot open Metal library %s",
                   metallib)
            : (e->opened = 1, 0))) {
-    fail(error, error_size, "%s", e->error);
+    fail(error, error_size, "%s", e->g.error);
     nh_close((qd_adapter *)e);
     return NULL;
   }
   double t0 = now();
-  if (!(e->weights = qd_weights_bind(directory, QD_BACKBONE, e->error,
-                                     sizeof e->error)) ||
+  if (!(e->weights = qd_weights_bind(directory, QD_BACKBONE, e->g.error,
+                                     sizeof e->g.error)) ||
       bind_roles(e) || alloc_state(e)) {
-    fail(error, error_size, "%s", e->error);
+    fail(error, error_size, "%s", e->g.error);
     nh_close((qd_adapter *)e);
     return NULL;
   }
@@ -917,7 +655,7 @@ static uint32_t nh_capacity(const qd_adapter *a) {
 }
 static double nh_warm(qd_adapter *a) { return a ? stage_warm_residency() : -1.0; }
 static const char *nh_error(const qd_adapter *a) {
-  return ((const nh_engine *)a)->error;
+  return ((const nh_engine *)a)->g.error;
 }
 static const char *nh_draft_mode(const qd_adapter *a) {
   (void)a;

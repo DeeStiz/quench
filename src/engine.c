@@ -29,7 +29,6 @@ void stage_close(void);
 
 enum {
   VOCAB_IDS = Q4_VOCAB_IDS,
-  LAYERS = Q4_LAYERS,
   LIMIT = QD_POSITION_LIMIT,
   MAX_CHUNKS = LIMIT + 1,
 };
@@ -38,6 +37,7 @@ typedef struct qwen4_engine qwen4_engine;
 #define qd_engine qwen4_engine
 struct qwen4_engine {
   qd_engine_options options;
+  qwen4_config config; // the checkpoint's layers (src/qwen4_config.c)
   qd_weights *backbone, *mtp;
   qd_dflash *dflash;
   qd_ple_tables ple;
@@ -85,7 +85,9 @@ size_t stage_length(unsigned index);
 // keys and values (two heads of 256 bf16 per position), index keys (128 bf16)
 // and positions, and above 2,048 keys the block bank (one row per four
 // positions). See attention_append and pool_index.
-static int find_parts(qd_engine *e, const uint8_t *kinds) {
+static int find_parts(qd_engine *e) {
+  const uint8_t *kinds = e->config.kinds;
+  const uint32_t layers = e->config.layers;
   // pooled and block_positions are pure per-step scratch (written by pool_index
   // and consumed immediately by normalize_rope). index and positions are only
   // read for the trailing incomplete 4-token block [len & ~3u .. len - 1], so
@@ -104,13 +106,13 @@ static int find_parts(qd_engine *e, const uint8_t *kinds) {
   e->park.part_count = 0;
   e->park.tail_part_count = 0;
   e->park.tail_bytes = 0;
-  for (uint32_t i = 0; i <= LAYERS; ++i) {
+  for (uint32_t i = 0; i <= layers; ++i) {
     char state[32], name[64];
-    if (i < LAYERS && !kinds[i])
+    if (i < layers && !kinds[i])
       continue;
-    if (i == LAYERS && !e->options.depth)
+    if (i == layers && !e->options.depth)
       break;
-    if (i < LAYERS)
+    if (i < layers)
       snprintf(state, sizeof state, "state.layers.%u", i);
     else
       snprintf(state, sizeof state, "state.mtp");
@@ -155,10 +157,10 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
       (o->batch_verify && !o->depth && !use_dflash) ||
       (use_dflash && o->depth))
     return fail(error, size, "invalid engine options");
-  uint8_t kinds[LAYERS];
-  uint32_t ple_layer;
-  if (qwen4_layer_kinds(directory, kinds, &ple_layer, error, size))
+  qwen4_config *c = &e->config;
+  if (qwen4_config_read(directory, c, error, size))
     return -1;
+  const uint8_t *kinds = c->kinds;
   if (stage_open(metallib))
     return fail(error, size, "cannot open the Metal library %s", metallib);
   e->opened = 1;
@@ -171,7 +173,11 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     return -1;
   if (o->vocab_limit > e->ple.vocab)
     return fail(error, size, "draft vocabulary beyond the checkpoint's");
-  if (!(e->model = qd_model_new(o->capacity, LAYERS, kinds, ple_layer)))
+  // A tap past the last layer would never be captured (build_trunk).
+  if (e->dflash && qwen4_config_taps(c->layers, qd_dflash_tap_layers(e->dflash),
+                                     QD_DFLASH_TAPS, error, size))
+    return -1;
+  if (!(e->model = qd_model_new(o->capacity, c->layers, kinds, c->ple_layer)))
     return fail(error, size, "invalid capacity %u", o->capacity);
   if (qd_model_bind_weights(e->model, e->backbone) ||
       (e->mtp && qd_model_bind_weights(e->model, e->mtp)) ||
@@ -199,12 +205,12 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     uint32_t n = 0;
     e->park.park_count = o->park_count;
     e->park.park_bytes = o->park_bytes;
-    for (uint32_t i = 0; i < LAYERS; ++i) {
+    for (uint32_t i = 0; i < c->layers; ++i) {
       if (kinds[i])
         continue;
       static const char *const parts[] = {"conv", "recurrent"};
       for (uint32_t p = 0; p < 2; ++p, ++n) {
-        e->park.state_sizes[n] = p ? 32 * 128 * 128 * 4 : 3 * 8192 * 2;
+        e->park.state_sizes[n] = p ? Q4_DELTA_RECURRENT_STATE * 4 : Q4_DELTA_CONV_STATE * 2;
         for (uint32_t bank = 0; bank < 2; ++bank) {
           snprintf(name, sizeof name, "state.layers.%u.%s.%u", i, parts[p], bank);
           if (qd_binding(e->model, name, &e->park.state_handles[bank][n]))
@@ -215,7 +221,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (qd_binding(e->model, "ple.conv_state", &e->park.state_handles[0][n]))
       return model_error(e, "state");
     e->park.state_handles[1][n] = e->park.state_handles[0][n];
-    e->park.state_sizes[n++] = 9 * 8192 * 2;
+    e->park.state_sizes[n++] = Q4_PLE_CONV_STATE * 2;
     // The drafter wraps independently of the trunk. Each exact repeat,
     // fork, save point and parked conversation needs its own ring image.
     if (e->dflash) {
@@ -237,7 +243,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (!(e->park.live = malloc((size_t)o->capacity * sizeof *e->park.live)))
       return fail(error, size, "out of memory");
   }
-  if (o->park_count && find_parts(e, kinds))
+  if (o->park_count && find_parts(e))
     return fail(error, size, "cannot find the attention caches to park");
   if (!(e->decoder = qd_decoder_new(e->model)))
     return fail(error, size, "cannot create the decoder");
@@ -377,7 +383,7 @@ static int qwen4_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   }
   e->used = 1;
   double *seconds = e->seconds;
-  uint16_t hidden[8192];
+  uint16_t hidden[Q4_STREAMS];
   double start = now();
   qd_decoder *d = e->decoder;
   qd_decoder_vision(d, NULL);
@@ -607,7 +613,7 @@ select:
   uint32_t *out = malloc((size_t)tokens * sizeof *out);
   if (!out)
     return fail(e->error, sizeof e->error, "out of memory");
-  uint16_t hidden[8192];
+  uint16_t hidden[Q4_STREAMS];
   double begin = now();
   uint32_t first;
   if (source == QD_REUSE_EXACT) {

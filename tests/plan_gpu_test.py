@@ -6,6 +6,11 @@ chunk, and compares MTLDevice.currentAllocatedSize with the plan. A plan may
 not be more than 0.5% low (it would admit a model that does not fit) or more
 than 3% high (Qwen4's long-context scratch bound is not reached by the probe).
 
+Inkling-2, Nemotron-H and Qwen3.5 plan scratch by running the adapter's graph
+builder, so the plan of the probe's own request (--prompt, --tokens) must give
+the engine's scratch_bytes. Inkling-2's verify widths follow its drafts; its
+plan counts every width and may be up to 16 MiB over.
+
   plan_gpu_test.py QUENCH PROBE METALLIB [MODEL[:capacity:chunk:kv[:dflash]] ...]
 
 Without models, every family checkpoint found under ~/models in the default
@@ -28,6 +33,14 @@ DEFAULTS = [
     "gemma-4-12B-it-4bit:65536:2048:bf16",
     "gemma-4-26b-a4b-it-4bit:8192:512:bf16",
 ]
+# Families whose scratch the planner computes, and the bytes a plan may be over.
+POOLED = {"nemotron_h": 0, "qwen3_5": 0, "inkling2_loop": 16 << 20}
+
+
+def check(model, *args):
+    run = subprocess.run([QUENCH, "check", str(model), *args, "--json"], capture_output=True,
+                         text=True)
+    return json.loads(run.stdout)
 
 
 def case(spec):
@@ -46,8 +59,7 @@ def main():
         args = ["--capacity", str(capacity), "--chunk", str(chunk), "--kv-cache", kv]
         if dflash:
             args += ["--dflash", dflash]
-        plan = json.loads(subprocess.run([QUENCH, "check", str(model), *args, "--json"],
-                                         capture_output=True, text=True).stdout)
+        plan = check(model, *args)
         tokens = 64
         prompt = min(2 * chunk + 4, capacity - tokens)
         probe = [PROBE, str(model), METALLIB, str(capacity), str(chunk), kv, str(prompt),
@@ -57,12 +69,21 @@ def main():
             print(f"FAIL {spec}: probe: {run.stderr.strip()}")
             failures += 1
             continue
-        measured = json.loads(run.stdout)["run_bytes"]
+        report = json.loads(run.stdout)
+        measured = report["run_bytes"]
         error = (plan["total"] - measured) / measured
         ok = -0.005 <= error <= 0.03
         failures += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {spec}: plan {plan['total'] / 2**30:.3f} GiB, "
               f"measured {measured / 2**30:.3f} GiB ({error:+.2%})", flush=True)
+        if plan["family"] in POOLED:
+            one = check(model, *args, "--prompt", str(prompt), "--tokens", str(tokens))
+            over = one["scratch"] - report["scratch_bytes"]
+            ok = 0 <= over <= POOLED[plan["family"]]
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {spec}: scratch for {prompt} prompt IDs and "
+                  f"{tokens} output IDs: plan {one['scratch']}, engine "
+                  f"{report['scratch_bytes']} ({over:+d})", flush=True)
     sys.exit(1 if failures or not specs else 0)
 
 

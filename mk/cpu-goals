@@ -34,6 +34,8 @@ http-body-test
 draft-config-test
 forward-trace-test
 ple-tables-test
+qwen4-graph-test
+qwen4-dims-test
 bench-engine-test
 gemma4-config-test
 gemma4-park-test
@@ -58,3 +60,4 @@ reasoning-bench-test
 scratch-pool-test
 server-queue-test
 server-queue-http-test
+graph-scratch-test

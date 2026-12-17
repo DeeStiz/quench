@@ -38,6 +38,7 @@ src/inkling2_config.c
 src/inkling2_config.h
 src/gemma4_config.c
 src/gemma4_config.h
+src/gemma4_scratch.h
 src/decode_graph.h
 src/qwen35_ops.h
 src/dflash_check.c
@@ -54,6 +55,8 @@ tools/reasoning_bench.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
+# The Qwen4 config check's matrix test (make qwen4-dims-test).
+tests/qwen4_dims_test.c
 # The graph scratch pool and its counting-backend test.
 src/scratch_pool.c
 src/scratch_pool.h
@@ -62,3 +65,15 @@ tests/scratch_pool_test.c
 src/server_queue.c
 src/server_queue.h
 tests/server_queue_test.c
+# The adapters' graph builders, which the planner runs for scratch.
+src/nemotron_h_graph.c
+src/nemotron_h_graph.h
+src/decode_graph.c
+src/qwen35_ops.c
+src/qwen35_forward.c
+src/qwen35_forward.h
+src/inkling2_graph.c
+src/inkling2_graph.h
+src/inkling2_park.h
+src/target_sampling.h
+tests/graph_scratch_test.c

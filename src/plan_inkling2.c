@@ -1,6 +1,7 @@
 // Inkling-2 memory plan (src/inkling2.c, src/inkling2_config.c, src/dspark.c).
 #include "dspark.h"
 #include "inkling2_config.h"
+#include "inkling2_graph.h"
 #include "model_plan_internal.h"
 #include "provider_policy.h"
 
@@ -99,6 +100,122 @@ static int is_local(const json_t *ids, uint64_t layer) {
   return 0;
 }
 
+// Graph scratch: the adapter's own graph builder (src/inkling2_graph.c) on a
+// pool that only counts, over the steps an engine takes.
+typedef struct {
+  ink_graph g;
+  ink_config cfg;
+  ink_drafter drafter;
+  qd_dspark_config sidecar;
+  qd_plan_counter counter;
+  qd_op ops[INK_MAX_OPS];
+} ink_plan;
+
+// The drafter's ops take no scratch.
+static int no_capture(void *context, uint32_t x, uint32_t rows, uint32_t tap, qd_op *ops,
+                      uint32_t *count, uint32_t max) {
+  (void)context, (void)x, (void)rows, (void)tap, (void)ops, (void)count, (void)max;
+  return 0;
+}
+
+static int no_commit(void *context, uint32_t start, uint32_t rows, int skip_local, qd_op *ops,
+                     uint32_t *count, uint32_t max) {
+  (void)context, (void)start, (void)rows, (void)skip_local, (void)ops, (void)count, (void)max;
+  return 0;
+}
+
+static int step(ink_plan *w, uint64_t start, uint32_t rows, int logits_mode, int flags) {
+  uint32_t count;
+  return ink_graph_forward(&w->g, (uint32_t)start, rows, logits_mode, 0, flags, w->ops,
+                           INK_MAX_OPS, &count);
+}
+
+// Steps of rows each, stride apart, from first while they end by end. The
+// position changes a step's requests only through the attention's split
+// (ink_graph_parts), so one graph is built per split.
+static int walk(ink_plan *w, uint64_t first, uint32_t rows, uint64_t stride, uint64_t end,
+                int logits_mode, int flags) {
+  uint32_t built = UINT32_MAX;
+  for (uint64_t start = first; rows && start + rows <= end; start += stride) {
+    uint32_t parts = ink_graph_parts((uint32_t)start, rows);
+    if (parts != built && step(w, start, rows, logits_mode, flags))
+      return -1;
+    built = parts;
+  }
+  return 0;
+}
+
+static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  ink_plan *w = calloc(1, sizeof *w);
+  if (!w) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  ink_graph *g = &w->g;
+  char path[4096];
+  int st = ink_config_load(&w->cfg, s->directory, o->chunk, error, size);
+  // The most rows a verify step has: the pending ID plus copied or DSpark
+  // drafts (src/inkling2.c decode_loop).
+  uint32_t widths = o->batch_verify && o->copy_gram ? INK_COPY_LIMIT + 1u : 1u;
+  if (!st && o->dspark && has_dspark(s, path, sizeof path)) {
+    qd_dspark_lm lm = {.k = w->cfg.hidden,
+                       .vocab = w->cfg.unpadded_vocab,
+                       .last_tap = w->cfg.num_visits};
+    st = qd_dspark_decode_config(s->config, &w->sidecar, &lm, error, size) ? -1 : 0;
+    if (!st) {
+      w->drafter = (ink_drafter){.taps = w->sidecar.num_taps,
+                                 .tap_visits = w->sidecar.tap_ids,
+                                 .capture = no_capture,
+                                 .commit = no_commit};
+      g->drafter = &w->drafter;
+      uint32_t trained = w->sidecar.block_size - 1u;
+      uint32_t drafts = o->depth && o->depth < trained ? o->depth : trained;
+      if (o->batch_verify && drafts + 1u > widths)
+        widths = drafts + 1u;
+    }
+  }
+  if (!st) {
+    ink_graph_configure(g, &w->cfg);
+    g->capacity = o->capacity;
+    g->kv_cache_q4 = o->nvfp4;
+    g->io_ids = g->dummy = g->logits_buf = g->vocab_token = g->vocab_winners = g->vocab_seen =
+        g->topk_p1_vals = g->topk_p1_ids = g->topk_p1_bad = g->topk_vals = g->topk_ids =
+            g->topk_meta = QD_PLAN_HANDLE;
+    g->scratch = qd_plan_pool(&w->counter, 1);
+    // Prefill steps capture and commit the drafter's taps; verify steps
+    // capture them when drafts are verified in batches.
+    int prefill = g->drafter ? 1 | 2 : 0, verify = g->drafter && o->batch_verify;
+    // Prewarming at open builds every verify width at position 0.
+    for (uint32_t rows = 1; !st && rows <= (o->batch_verify ? INK_COPY_LIMIT + 1u : 1u); ++rows)
+      st = step(w, 0, rows, 2, g->drafter ? 1 : 0);
+    uint64_t first = 0, end = o->capacity;
+    if (!st && o->prompt) {
+      // One request: the prompt in chunks, then verify steps to the last
+      // output ID. Which widths those steps take depends on the drafts, so
+      // every width counts.
+      int last = 0;
+      for (uint32_t at = 0, rows; !st && (rows = qd_plan_chunk_rows(o, at, &last)); at += rows)
+        st = step(w, at, rows, last, prefill);
+      first = o->prompt;
+      end = (uint64_t)o->prompt + o->tokens - 1;
+    } else if (!st) {
+      // Whole chunks from the start, and verify steps at every position.
+      uint32_t rows = (uint32_t)qd_min64(o->chunk, o->capacity);
+      st = walk(w, 0, rows, rows, o->capacity, 1, prefill);
+    }
+    for (uint32_t rows = 1; !st && rows <= widths; ++rows)
+      st = walk(w, first, rows, 1, end, 2, verify);
+    if (st)
+      snprintf(error, size, "%s: %s", s->directory, g->error);
+    else
+      qd_plan_take_scratch(p, &g->scratch, &w->counter);
+    qd_scratch_free(&g->scratch);
+  }
+  free(w);
+  return st ? -1 : 0;
+}
+
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   const json_t *t = s->text, *loop = json_object_get(t, "loop_config");
@@ -111,9 +228,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
            vocab = qd_plan_uint(t, "unpadded_vocab_size", qd_plan_uint(t, "vocab_size", 0)),
            start = qd_plan_uint(loop, "core_start", 0),
            end = qd_plan_uint(loop, "core_end", 0),
-           passes = qd_plan_uint(loop, "num_passes", 1),
-           inter = qd_plan_uint(t, "intermediate_size", 0),
-           gate_rank = qd_plan_uint(loop, "gate_rank", 64);
+           passes = qd_plan_uint(loop, "num_passes", 1);
   if (!layers || !hidden || !nkv || !hd || !vocab || end < start || end > layers) {
     snprintf(error, size, "%s: incomplete Inkling-2 text_config", s->directory);
     return -1;
@@ -157,17 +272,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              qd_pg(block * m_heads * 64 * 130 * 4) + qd_pg(vocab * 2);
   }
   p->state = state + (1u << 20); // small buffers (measured residual)
-  // Graph scratch fitted at chunks 1,024 and 2,048 on Inkling-2-Mini
-  // (docs/memory-planning.md). ink_config_load pins the hidden, head and
-  // expert counts; per row, wider experts add one top-8 MLP buffer and a
-  // wider loop gate three message buffers (src/inkling2.c).
-  double scratch = 12243584.0 + 282688.0 * (double)o->chunk;
-  if (inter > 1152)
-    scratch += (double)o->chunk * 8 * 2 * (double)(inter - 1152);
-  if (gate_rank > 64)
-    scratch += (double)o->chunk * 3 * 4 * (double)(gate_rank - 64);
-  p->scratch = (uint64_t)scratch;
-  return 0;
+  return scratch(s, o, p, error, size);
 }
 
 static int validate(const char *directory, char *error, size_t size) {

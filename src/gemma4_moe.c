@@ -2,6 +2,8 @@
 // See gemma4_moe.h and src/gemma4_moe.metal.
 #include "gemma4_moe.h"
 
+#include "gemma4_scratch.h"
+
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,63 +39,38 @@ const char *const *gemma4_moe_kernels(uint32_t *count) {
   return moe_kernel_names;
 }
 
-static uint32_t grouped_cap(uint32_t slots, uint32_t experts) {
-  uint32_t active = slots < experts ? slots : experts;
-  return (slots + active * 31u + 31u) & ~31u;
-}
-
-static uint32_t grouped_bound(uint32_t cap, uint32_t slots, uint32_t experts) {
-  uint32_t active = slots < experts ? slots : experts;
-  return cap / 64u + active;
-}
-
 int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
                      gemma4_moe_scratch *s, uint64_t *scratch_bytes,
                      uint64_t limit, char *error, size_t error_size) {
   memset(s, 0, sizeof *s);
-  uint32_t m = (chunk + 15u) & ~15u;
-  uint32_t H = c->hidden, E = c->num_experts, K = c->top_k, MF = c->moe_ff;
-  uint32_t max_slots = chunk * K;
-  uint32_t small_slots = (chunk < 8u ? chunk : 8u) * K;
+  uint32_t max_slots = chunk * c->top_k;
+  s->max_cap = chunk > 8u ? gemma4_grouped_cap(max_slots, c->num_experts) : 0u;
+  s->max_bound =
+      chunk > 8u ? gemma4_grouped_bound(s->max_cap, max_slots, c->num_experts) : 0u;
 
-  s->max_cap = chunk > 8u ? grouped_cap(max_slots, E) : 0u;
-  s->max_bound = chunk > 8u ? grouped_bound(s->max_cap, max_slots, E) : 0u;
-
-  struct {
-    uint32_t *handle;
-    size_t bytes;
-  } bufs[] = {
-      {&s->r_in, (size_t)m * H * 2u},
-      {&s->r_logits, (size_t)m * E * 2u},
-      {&s->ids, (size_t)max_slots * 4u},
-      {&s->wts, (size_t)max_slots * 4u},
-      {&s->h2_in, (size_t)m * H * 2u},
-      {&s->h2_out, (size_t)m * H * 2u},
-      {&s->mid_small, (size_t)small_slots * MF * 2u},
-      {&s->pos, chunk > 8u ? (size_t)max_slots * 4u : 0u},
-      {&s->owner, chunk > 8u ? (size_t)(s->max_cap / 32u) * 4u : 0u},
-      {&s->runs, chunk > 8u ? (size_t)(s->max_bound + 1u) * 4u : 0u},
-      {&s->packed_in, chunk > 8u ? (size_t)s->max_cap * H * 2u : 0u},
-      {&s->g_buf, chunk > 8u ? (size_t)s->max_cap * MF * 2u : 0u},
-      {&s->u_buf, chunk > 8u ? (size_t)s->max_cap * MF * 2u : 0u},
-      {&s->packed_out, chunk > 8u ? (size_t)s->max_cap * H * 2u : 0u},
-  };
-  for (size_t i = 0; i < sizeof bufs / sizeof *bufs; i++) {
-    if (!bufs[i].bytes)
+  // One buffer per nonzero size in gemma4_moe_scratch_sizes, in its order.
+  size_t bytes[GEMMA4_MOE_SCRATCH];
+  gemma4_moe_scratch_sizes(c, chunk, bytes);
+  uint32_t *const handle[GEMMA4_MOE_SCRATCH] = {
+      &s->r_in,  &s->r_logits, &s->ids,       &s->wts,   &s->h2_in,
+      &s->h2_out, &s->mid_small, &s->pos,      &s->owner, &s->runs,
+      &s->packed_in, &s->g_buf, &s->u_buf,     &s->packed_out};
+  for (size_t i = 0; i < GEMMA4_MOE_SCRATCH; i++) {
+    if (!bytes[i])
       continue;
-    *scratch_bytes += bufs[i].bytes;
+    *scratch_bytes += bytes[i];
     if (*scratch_bytes > limit) {
       if (error_size)
         snprintf(error, error_size, "Gemma MoE scratch limit exceeded");
       return -1;
     }
-    int h = stage_buffer(bufs[i].bytes);
+    int h = stage_buffer(bytes[i]);
     if (h < 0) {
       if (error_size)
         snprintf(error, error_size, "Gemma MoE scratch allocation failed");
       return -1;
     }
-    *bufs[i].handle = (uint32_t)h;
+    *handle[i] = (uint32_t)h;
   }
   return 0;
 }
@@ -145,8 +122,8 @@ void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
                ml->down.biases, work_buf),
              7, B(H, MF, K), 3, UP(H, 4u), m, 1, 128);
   } else {
-    uint32_t cap = grouped_cap(slots, E);
-    uint32_t bound = grouped_bound(cap, slots, E);
+    uint32_t cap = gemma4_grouped_cap(slots, E);
+    uint32_t bound = gemma4_grouped_bound(cap, slots, E);
     q35_emit(g, "gemma4_moe_plan", B(s->ids, s->pos, s->owner, s->runs), 4,
              B(slots, E), 2, 1, 1, 1, 256);
     q35_emit(g, "gemma4_moe_pack", B(s->h2_in, s->pos, s->packed_in), 3,
