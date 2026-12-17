@@ -6,6 +6,8 @@ Quench recognises a checkpoint by the `model_type` (and `text_config.model_type`
 
 A new size, quantization or fine-tune that keeps the same `model_type`, tensor names and tokenizer needs no code. Point `quench-generate` or `quench-server` at the directory. The family's config parser validates tensor shapes, dtypes and quantization overrides when the engine opens, and reports the first mismatch.
 
+How far a checkpoint may differ in size depends on the family's kernels. For Qwen4, the layer count and the order of layer kinds are read from the config and every other size is fixed; [Qwen4 dimensions](qwen4-dimensions.md) lists each setting, the kernels that fix it and the message a different value gets.
+
 If the export renames its `model_type` but is otherwise identical, add the name to that family's `MATCHES(...)` list in `src/model_family.c` and to the detection cases in `tests/model_family_test.c`.
 
 ## A new family

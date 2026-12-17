@@ -1,0 +1,564 @@
+// GPU-free. Runs the Qwen4 graph builder (src/decode_build.c) on synthetic
+// checkpoints of several layer counts and layer-kind patterns, against a
+// counting stand-in for the stage device: no Metal, no weights, no model.
+// It checks that the builder's per-layer tables follow the configured layer
+// count (docs/qwen4-dimensions.md), and that the largest accepted model stays
+// inside the fixed limits: the binding table, the decode loop's op buffer and
+// the scratch the planner assumes.
+//
+//   qwen4_graph_test          run the checks
+//   qwen4_graph_test --dump   print one line per built graph (op count and a
+//                             hash of every op) for an A/B of two builds
+#include "../src/decode_graph.h"
+#include "../src/dflash.h"
+#include "../src/qwen4_config.h"
+#include "../src/tuning.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The sizes are written out here rather than taken from src/qwen4_config.h:
+// they are the released checkpoints' tensor shapes, which the builder must
+// keep accepting.
+enum {
+  TEST_MAX_LAYERS = Q4_MAX_LAYERS,
+  TEST_MAX_OPS = QD_MAX_OPS,
+  HIDDEN = 2048,
+  STREAMS = 8192,
+  VOCAB = 248320,
+  CAPACITY = 8192,
+  CHUNK = 2048,
+};
+
+// ---- Stage device stand-in --------------------------------------------------
+
+// The untuned defaults (src/tuning.c holds the measured plan in the engine).
+tune_plan qd_plan;
+
+enum { MAX_BUFFERS = 1 << 17 };
+static struct {
+  size_t size;
+  void *data;
+} buffers[MAX_BUFFERS];
+static uint32_t buffer_count = 1; // handle 0 stays unused
+static const char *architecture = "applegpu_g17s";
+
+int stage_buffer(size_t bytes) {
+  if (buffer_count == MAX_BUFFERS)
+    return -1;
+  buffers[buffer_count].size = bytes;
+  return (int)buffer_count++;
+}
+
+// Roles are checked for a mapping when created; nothing here reads or writes
+// one, so every role shares a page.
+void *stage_data(unsigned index) {
+  static uint8_t page[16384];
+  return index && index < buffer_count ? page : NULL;
+}
+
+const void *stage_mapped_data(unsigned index) { return stage_data(index); }
+int stage_seal_buffer(unsigned index) { return index && index < buffer_count ? 0 : -1; }
+const char *stage_architecture(void) { return architecture; }
+int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t count,
+                            const uint32_t *params, uint32_t gx, uint32_t gy,
+                            uint32_t gz, uint32_t width, uint32_t mask) {
+  (void)kernel, (void)ids, (void)count, (void)params, (void)gx, (void)gy, (void)gz;
+  (void)width, (void)mask;
+  return -1;
+}
+double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
+  (void)begin, (void)end, (void)barrier;
+  return -1;
+}
+void stage_truncate_ops(uint32_t count) { (void)count; }
+uint32_t qd_weights_count(const qd_weights *w) {
+  (void)w;
+  return 0;
+}
+const qd_bound_tensor *qd_weights_tensor(const qd_weights *w, uint32_t i) {
+  (void)w, (void)i;
+  return NULL;
+}
+
+static void reset_device(void) {
+  memset(buffers, 0, (size_t)buffer_count * sizeof *buffers);
+  buffer_count = 1;
+}
+
+// ---- Synthetic checkpoint -----------------------------------------------------
+
+typedef struct {
+  uint32_t layers;
+  uint8_t kinds[Q4_MAX_LAYERS];
+  int trellis; // every projection the builder accepts as oQh trellis words
+  int head;    // the MTP draft head
+  int dflash;  // the DFlash2 draft model
+  int aligned; // "@aligned" copies of the shared down projection
+} spec;
+
+static uint32_t bound;
+static qd_model *model;
+
+static void die(const char *what) {
+  fprintf(stderr, "qwen4_graph_test: %s: %s\n", what, model ? qd_error(model) : "");
+  exit(1);
+}
+
+static void bind(uint64_t bytes, const char *format, ...) {
+  char name[256];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(name, sizeof name, format, args);
+  va_end(args);
+  int handle = stage_buffer(bytes);
+  if (handle < 0 || qd_bind_weight(model, name, (uint32_t)handle, bytes, 0))
+    die(name);
+  ++bound;
+}
+
+// base.{weight,scales,biases}<suffix> of experts stacked [n, k] matrices.
+static void affine(const char *base, const char *suffix, uint64_t experts, uint64_t k,
+                   uint64_t n, uint64_t bits, uint64_t group) {
+  bind(experts * n * k * bits / 8, "%s.weight%s", base, suffix);
+  bind(experts * n * (k / group) * 2, "%s.scales%s", base, suffix);
+  bind(experts * n * (k / group) * 2, "%s.biases%s", base, suffix);
+}
+
+// base.tq_{words,rscale,isign,osign}: 24-bit codes per 256-value tile.
+static void trellis(const char *base, uint64_t experts, uint64_t k, uint64_t full) {
+  int routed = experts > 1;
+  bind(24 * (experts * full * k / 256) * 4, "%s.tq_words", base);
+  bind(experts * full * 4, "%s.tq_rscale", base);
+  bind((routed && k == 512 ? experts : 1) * (k / 32) * 4, "%s.tq_isign", base);
+  bind(experts * (full / 128) * 4 * 4, "%s.tq_osign", base);
+}
+
+// A projection the builder takes as trellis words when they exist.
+static void projection(const spec *s, const char *base, uint64_t k, uint64_t n,
+                       uint64_t bits, uint64_t group) {
+  if (s->trellis && n % 128 == 0)
+    trellis(base, 1, k, n);
+  else
+    affine(base, "", 1, k, n, bits, group);
+}
+
+static void hyper(const char *base, int inject) {
+  char name[200];
+  bind(STREAMS * 2, "%s.hc_norm.weight", base);
+  snprintf(name, sizeof name, "%s.input_mix_weight_down", base);
+  affine(name, "", 1, STREAMS, 256, 8, 64);
+  snprintf(name, sizeof name, "%s.input_mix_weight_up", base);
+  affine(name, "", 1, 256, STREAMS, 8, 64);
+  if (inject) {
+    snprintf(name, sizeof name, "%s.block_inject_weight", base);
+    affine(name, "", 1, STREAMS, 4, 8, 64);
+  }
+}
+
+static void layer(const spec *s, const char *base, uint32_t kind) {
+  char name[200];
+  snprintf(name, sizeof name, "%s.attn_hyper_connection", base);
+  hyper(name, 1);
+  snprintf(name, sizeof name, "%s.mlp_hyper_connection", base);
+  hyper(name, 1);
+  if (kind == QD_LINEAR) {
+    static const struct {
+      const char *name;
+      uint64_t k, n;
+    } p[] = {{"in_proj_qkv", HIDDEN, 8192}, {"in_proj_z", HIDDEN, 4096},
+             {"in_proj_a", HIDDEN, 32},     {"in_proj_b", HIDDEN, 32},
+             {"out_proj", 4096, HIDDEN}};
+    for (size_t j = 0; j < sizeof p / sizeof *p; ++j) {
+      snprintf(name, sizeof name, "%s.linear_attn.%s", base, p[j].name);
+      projection(s, name, p[j].k, p[j].n, 4, 64);
+    }
+    bind(STREAMS * 4 * 2, "%s.linear_attn.conv1d.weight", base);
+    bind(32 * 2, "%s.linear_attn.A_log", base);
+    bind(32 * 2, "%s.linear_attn.dt_bias", base);
+    bind(128 * 2, "%s.linear_attn.norm.weight", base);
+  } else {
+    static const struct {
+      const char *name;
+      uint64_t k, n;
+    } p[] = {{"q_proj", HIDDEN, 8192}, {"k_proj", HIDDEN, 512},
+             {"v_proj", HIDDEN, 512},  {"o_proj", 4096, HIDDEN}};
+    for (size_t j = 0; j < sizeof p / sizeof *p; ++j) {
+      snprintf(name, sizeof name, "%s.self_attn.%s", base, p[j].name);
+      projection(s, name, p[j].k, p[j].n, 4, 64);
+    }
+    snprintf(name, sizeof name, "%s.self_attn.indexer.index_qk_proj", base);
+    if (s->trellis) {
+      trellis(name, 1, HIDDEN, 640);
+    } else {
+      affine(name, "", 1, HIDDEN, 640, 4, 64);
+      affine(name, "[512:640]", 1, HIDDEN, 128, 4, 64); // the binder's derived view
+    }
+    bind(256 * 2, "%s.self_attn.q_norm.weight", base);
+    bind(256 * 2, "%s.self_attn.k_norm.weight", base);
+    bind(128 * 2, "%s.self_attn.indexer.k_layernorm.weight", base);
+    bind(128 * 2, "%s.self_attn.indexer.q_layernorm.weight", base);
+  }
+  bind(256 * HIDDEN * 2, "%s.mlp.gate.weight", base);
+  snprintf(name, sizeof name, "%s.mlp.shared_expert_gate", base);
+  affine(name, "", 1, HIDDEN, 1, 8, 64);
+  if (s->trellis) {
+    snprintf(name, sizeof name, "%s.mlp.switch_mlp.gate_up_proj", base);
+    trellis(name, 256, HIDDEN, 1024);
+    snprintf(name, sizeof name, "%s.mlp.switch_mlp.down_proj", base);
+    trellis(name, 256, 512, HIDDEN);
+    snprintf(name, sizeof name, "%s.mlp.shared_expert.gate_up_proj", base);
+    trellis(name, 1, HIDDEN, 1024);
+    snprintf(name, sizeof name, "%s.mlp.shared_expert.down_proj", base);
+    trellis(name, 1, 512, HIDDEN);
+    return;
+  }
+  static const char *const parts[] = {"gate_proj", "up_proj", "down_proj"};
+  for (int shared = 0; shared < 2; ++shared)
+    for (int j = 0; j < 3; ++j) {
+      snprintf(name, sizeof name, "%s.mlp.%s.%s", base,
+               shared ? "shared_expert" : "switch_mlp", parts[j]);
+      affine(name, "", shared ? 1 : 256, j == 2 ? 512 : HIDDEN, j == 2 ? HIDDEN : 512,
+             shared ? 8 : 4, shared ? 128 : 64);
+    }
+  if (s->aligned) {
+    bind(HIDDEN * 512, "%s.mlp.shared_expert.down_proj.weight@aligned", base);
+    bind(HIDDEN * 4 * 2, "%s.mlp.shared_expert.down_proj.scales@aligned", base);
+    bind(HIDDEN * 4 * 2, "%s.mlp.shared_expert.down_proj.biases@aligned", base);
+  }
+}
+
+static void draft_model(void) {
+  bind((uint64_t)HIDDEN * 5 * HIDDEN * 2, "dflash.fc.weight");
+  bind(HIDDEN * 2, "dflash.hidden_norm.weight");
+  bind(HIDDEN * 2, "dflash.norm.weight");
+  bind(256 * HIDDEN * 2, "dflash.candidate_selector.hidden_projection.weight");
+  for (uint32_t l = 0; l < QD_DFLASH_LAYERS; ++l) {
+    static const struct {
+      const char *name;
+      uint64_t values;
+    } t[] = {{"input_layernorm.weight", HIDDEN},
+             {"post_attention_layernorm.weight", HIDDEN},
+             {"attention_conv.base_kernel", 4 * HIDDEN},
+             {"attention_conv.kernel_projection.weight", 512 * HIDDEN},
+             {"self_attn.q_proj.weight", (uint64_t)HIDDEN * HIDDEN},
+             {"self_attn.k_proj.weight", 256 * HIDDEN},
+             {"self_attn.v_proj.weight", 256 * HIDDEN},
+             {"self_attn.o_proj.weight", (uint64_t)HIDDEN * HIDDEN},
+             {"self_attn.q_norm.weight", 128},
+             {"self_attn.k_norm.weight", 128},
+             {"mlp_conv.base_kernel", 4 * HIDDEN},
+             {"mlp_conv.kernel_projection.weight", 512 * HIDDEN},
+             {"mlp.gate_proj.weight", 6144ull * HIDDEN},
+             {"mlp.up_proj.weight", 6144ull * HIDDEN},
+             {"mlp.down_proj.weight", 6144ull * HIDDEN}};
+    for (size_t j = 0; j < sizeof t / sizeof *t; ++j)
+      bind(t[j].values * 2, "dflash.layers.%u.%s", l, t[j].name);
+  }
+}
+
+// The engine's settings (src/engine.c setup) on a synthetic checkpoint.
+static void open_model(const spec *s) {
+  reset_device();
+  bound = 0;
+  model = qd_model_new(CAPACITY, s->layers, s->kinds, 1);
+  if (!model)
+    die("qd_model_new");
+  char name[200];
+  for (uint32_t i = 0; i < s->layers; ++i) {
+    snprintf(name, sizeof name, "language_model.model.layers.%u", i);
+    layer(s, name, s->kinds[i]);
+  }
+  hyper("language_model.model.hyper_connection_mixer", 0);
+  const char *ple = "language_model.model.layers.1.ple";
+  bind(2, "%s.ple_embedding.ngram_embedding.weight_scale", ple);
+  bind(STREAMS * 4 * 2, "%s.conv1d.weight", ple);
+  snprintf(name, sizeof name, "%s.key_proj", ple);
+  projection(s, name, HIDDEN, 8192, 8, 64);
+  snprintf(name, sizeof name, "%s.value_proj", ple);
+  projection(s, name, HIDDEN, HIDDEN, 8, 64);
+  bind(STREAMS * 2, "%s.norm_key.weight", ple);
+  bind(STREAMS * 2, "%s.norm_query.weight", ple);
+  bind(STREAMS * 2, "%s.norm_conv.weight", ple);
+  static const char *const tables[] = {"language_model.model.embed_tokens",
+                                       "language_model.lm_head"};
+  for (int j = 0; j < 2; ++j) {
+    bind((uint64_t)VOCAB * (j ? 384 : 512) * 4, "%s.weight", tables[j]);
+    bind((uint64_t)VOCAB * 32 * 2, "%s.scales", tables[j]);
+    bind((uint64_t)VOCAB * 32 * 2, "%s.biases", tables[j]);
+  }
+  if (s->head) {
+    layer(s, "mtp.layers.0", QD_ATTENTION);
+    hyper("mtp.hyper_connection_mixer", 0);
+    bind(HIDDEN * 2, "mtp.pre_fc_norm_embedding.weight");
+    bind(STREAMS * 2, "mtp.pre_fc_norm_hidden.weight");
+    affine("mtp.fc_embedding", "", 1, HIDDEN, HIDDEN, 8, 64);
+    affine("mtp.fc_hidden", "", 1, HIDDEN, HIDDEN, 8, 64);
+  }
+  if (s->dflash) {
+    // The taps of the released draft on 40 layers; the first layers otherwise.
+    static const uint32_t released[QD_DFLASH_TAPS] = {1, 24, 28, 32, 39};
+    static const uint32_t first[QD_DFLASH_TAPS] = {1, 2, 3, 4, 5};
+    draft_model();
+    qd_model_dflash(model, 248319, s->layers == 40 ? released : first);
+  }
+  if (qd_model_max_rows(model, CHUNK))
+    die("qd_model_max_rows");
+  qd_model_long_attention(model, 32, 1);
+  qd_model_fast_decode(model, 1);
+  qd_model_deferred_delta(model, 1);
+  qd_model_own_state(model, 1);
+  if (qd_prepare(model))
+    die("qd_prepare");
+}
+
+static void close_model(void) {
+  qd_model_free(model);
+  model = NULL;
+}
+
+// ---- Graphs ---------------------------------------------------------------------
+
+static qd_op ops[TEST_MAX_OPS];
+static uint32_t most_ops;
+static int dumping;
+static const char *label_prefix;
+
+static uint64_t fnv(uint64_t h, const void *data, size_t size) {
+  const uint8_t *p = data;
+  for (size_t i = 0; i < size; ++i)
+    h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
+static uint32_t built(int status, uint32_t count, const char *format, ...) {
+  char label[128];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(label, sizeof label, format, args);
+  va_end(args);
+  if (status)
+    die(label);
+  if (count > most_ops)
+    most_ops = count;
+  if (dumping) {
+    uint64_t h = 14695981039346656037ull;
+    for (uint32_t i = 0; i < count; ++i) {
+      h = fnv(h, ops[i].kernel, strlen(ops[i].kernel) + 1);
+      h = fnv(h, ops[i].buffers, ops[i].count * sizeof *ops[i].buffers);
+      h = fnv(h, ops[i].params, sizeof ops[i].params);
+      h = fnv(h, ops[i].groups, sizeof ops[i].groups);
+      h = fnv(h, &ops[i].width, sizeof ops[i].width);
+    }
+    printf("%s %s ops=%u hash=%016llx\n", label_prefix, label, count,
+           (unsigned long long)h);
+  }
+  return count;
+}
+
+// Every graph shape the decode loop builds: prefill chunks, single- and
+// multi-row verification, plain decode, rollback and the draft blocks, at
+// positions that take dense, masked and selected attention.
+static void build_all(const spec *s) {
+  static const uint32_t positions[] = {0, 3, 1028, 1031, 2600, 6000};
+  static const uint32_t chunks[] = {1, 8, 9, 43, 64, 512, CHUNK};
+  uint32_t count, starts[8], segments;
+  for (size_t p = 0; p < sizeof positions / sizeof *positions; ++p) {
+    uint32_t at = positions[p];
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+      for (uint32_t rows = 1; rows <= QD_VERIFY_ROWS; ++rows) {
+        qd_model_pending_delta(model, rows > 1 && bank ? rows - 1 : 0);
+        built(qd_build_verify_rows(model, at, bank, rows, ops, TEST_MAX_OPS, &count),
+              count, "verify position=%u bank=%u rows=%u", at, bank, rows);
+      }
+      qd_model_pending_delta(model, 0);
+      built(qd_build(model, at, bank, ops, TEST_MAX_OPS, &count), count,
+            "decode position=%u bank=%u", at, bank);
+    }
+    for (size_t c = 0; c < sizeof chunks / sizeof *chunks; ++c)
+      for (uint32_t remaining = 0; remaining <= 4096; remaining += 4096) {
+        if (at + chunks[c] > CAPACITY)
+          continue;
+        built(qd_build_prefill_chunk(model, at, (uint32_t)(p & 1), chunks[c], remaining,
+                                     ops, TEST_MAX_OPS, &count),
+              count, "prefill position=%u rows=%u remaining=%u", at, chunks[c],
+              remaining);
+      }
+  }
+  for (uint32_t keep = 1; keep < QD_VERIFY_ROWS; ++keep)
+    built(qd_build_restore(model, 1028, keep & 1, keep, ops, TEST_MAX_OPS, &count),
+          count, "restore rows=%u", keep);
+  if (s->head) {
+    qd_block b = {.vocab_limit = 32768};
+    for (uint32_t keep = 1; keep <= 3; ++keep) {
+      b.restore_count = keep, b.restore_position = 1028, b.flush_delta = keep;
+      b.fold_rows = keep, b.fold_offset = 1028, b.predicts = keep, b.predict_offset = 1031;
+      built(qd_build_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments), count,
+            "block rows=%u", keep);
+    }
+    built(qd_build_head(model, 2600, 1, 1, VOCAB, ops, TEST_MAX_OPS, &count, NULL), count,
+          "head predict");
+    built(qd_build_prime(model, 2600, CHUNK, 1, ops, TEST_MAX_OPS, &count), count,
+          "head prime rows=%u", (unsigned)CHUNK);
+  }
+  if (s->dflash) {
+    static const uint32_t commits[] = {1, 8, 16, 17, 512, CHUNK};
+    for (size_t c = 0; c < sizeof commits / sizeof *commits; ++c)
+      built(qd_build_dflash_commit(model, 1028, commits[c], ops, TEST_MAX_OPS, &count),
+            count, "dflash commit rows=%u", commits[c]);
+    for (uint32_t keep = 0; keep < QD_VERIFY_ROWS; ++keep) {
+      qd_dflash_block b = {.restore_count = keep, .restore_position = 1028,
+                           .flush_delta = keep, .commit_rows = keep + 1,
+                           .commit_position = 1028, .draft_prefix = 1029 + keep,
+                           .do_draft = 1};
+      built(qd_build_dflash_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments),
+            count, "dflash block rows=%u", keep);
+    }
+  }
+}
+
+// kinds from a pattern of 'L' and 'A', repeated to layers.
+static spec make(uint32_t layers, const char *pattern, int trellis, int head, int dflash) {
+  spec s = {.layers = layers, .trellis = trellis, .head = head, .dflash = dflash,
+            .aligned = !trellis};
+  size_t n = strlen(pattern);
+  for (uint32_t i = 0; i < layers; ++i)
+    s.kinds[i] = pattern[i % n] == 'A' ? QD_ATTENTION : QD_LINEAR;
+  return s;
+}
+
+typedef struct {
+  uint32_t bound, most_ops, prefill_ops, verify_ops, buffers;
+  uint64_t scratch;
+} totals;
+
+static totals run(const spec *s, const char *prefix) {
+  char label[96];
+  snprintf(label, sizeof label, "%s layers=%u %s%s%s", prefix, s->layers,
+           s->trellis ? "trellis" : "affine", s->head ? "+mtp" : "",
+           s->dflash ? "+dflash" : "");
+  label_prefix = label;
+  most_ops = 0;
+  open_model(s);
+  build_all(s);
+  totals t = {.bound = bound, .most_ops = most_ops, .buffers = buffer_count,
+              .scratch = qd_model_scratch_bytes(model)};
+  // One full prefill chunk and one eight-row verification, for the per-layer
+  // checks: every op belongs to a layer the configuration names.
+  uint32_t count;
+  if (qd_build_prefill_chunk(model, 0, 0, 43, 0, ops, TEST_MAX_OPS, &count))
+    die("prefill");
+  t.prefill_ops = count;
+  int last = -1;
+  for (uint32_t i = 0; i < count; ++i) {
+    int at = qd_prefill_layer(model, i);
+    if (at < last || at > (int)s->layers) {
+      fprintf(stderr, "%s: op %u belongs to layer %d after %d\n", label, i, at, last);
+      exit(1);
+    }
+    last = at;
+  }
+  if (last != (int)s->layers) {
+    fprintf(stderr, "%s: the last op belongs to layer %d, not the head\n", label, last);
+    exit(1);
+  }
+  if (qd_build_verify_rows(model, 1028, 0, 8, ops, TEST_MAX_OPS, &count))
+    die("verify");
+  t.verify_ops = count;
+  if (dumping)
+    printf("%s bindings=%u buffers=%u scratch=%llu most_ops=%u\n", label, t.bound,
+           t.buffers, (unsigned long long)t.scratch, t.most_ops);
+  close_model();
+  return t;
+}
+
+#define CHECK(condition, ...)                                                    \
+  do {                                                                           \
+    if (!(condition)) {                                                          \
+      fprintf(stderr, "qwen4_graph_test: " __VA_ARGS__);                         \
+      fprintf(stderr, " (%s)\n", #condition);                                    \
+      exit(1);                                                                   \
+    }                                                                            \
+  } while (0)
+
+int main(int argc, char **argv) {
+  dumping = argc > 1 && !strcmp(argv[1], "--dump");
+  static const char *const architectures[] = {"applegpu_g17s", "applegpu_g17g"};
+  // The released shape: 40 layers, three linear then one attention.
+  totals released[4];
+  for (int a = 0; a < 2; ++a) {
+    architecture = architectures[a];
+    for (int variant = 0; variant < 4; ++variant) {
+      spec s = make(40, "LLLA", variant & 1, !(variant & 2), variant & 2);
+      totals t = run(&s, architectures[a] + 9);
+      if (!a)
+        released[variant] = t;
+    }
+  }
+  architecture = architectures[0];
+
+  // Layer counts. Each added LLLA group adds the same ops and bindings and no
+  // scratch: nothing in the builder is sized for 40.
+  totals by[4];
+  static const uint32_t counts[4] = {36, 40, 44, TEST_MAX_LAYERS};
+  for (int i = 0; i < 4; ++i) {
+    spec s = make(counts[i], "LLLA", 0, 1, 0);
+    by[i] = run(&s, "g17s");
+  }
+  CHECK(by[1].prefill_ops - by[0].prefill_ops == by[2].prefill_ops - by[1].prefill_ops &&
+            by[1].prefill_ops > by[0].prefill_ops,
+        "prefill ops do not grow by a fixed amount per layer");
+  CHECK(by[1].verify_ops - by[0].verify_ops == by[2].verify_ops - by[1].verify_ops &&
+            by[1].verify_ops > by[0].verify_ops,
+        "verification ops do not grow by a fixed amount per layer");
+  CHECK(by[1].bound - by[0].bound == by[2].bound - by[1].bound, "bindings per layer");
+  CHECK((by[3].prefill_ops - by[1].prefill_ops) * 4 ==
+            (by[1].prefill_ops - by[0].prefill_ops) * (TEST_MAX_LAYERS - 40),
+        "the largest model's prefill ops are off the per-layer line");
+  for (int i = 0; i < 4; ++i)
+    CHECK(by[i].scratch == by[1].scratch,
+          "scratch changes with the layer count: %u layers take %llu bytes, 40 take %llu",
+          counts[i], (unsigned long long)by[i].scratch, (unsigned long long)by[1].scratch);
+
+  // Other layer-kind patterns, including attention at the PLE layer (1), a
+  // linear last layer and the smallest model with both kinds.
+  static const struct {
+    uint32_t layers;
+    const char *pattern;
+  } patterns[] = {{2, "LA"}, {2, "AL"}, {8, "LLLA"}, {12, "LALLLL"}, {40, "AL"},
+                  {40, "LLLLLLLA"}, {TEST_MAX_LAYERS, "ALLL"}};
+  for (size_t i = 0; i < sizeof patterns / sizeof *patterns; ++i)
+    for (int draft = 0; draft < (patterns[i].layers >= 8 ? 2 : 1); ++draft) {
+      spec s = make(patterns[i].layers, patterns[i].pattern, 0, !draft, draft);
+      totals t = run(&s, patterns[i].pattern);
+      CHECK(t.scratch <= by[1].scratch,
+            "%u layers of %s take %llu bytes of scratch, more than the released shape's %llu",
+            patterns[i].layers, patterns[i].pattern, (unsigned long long)t.scratch,
+            (unsigned long long)by[1].scratch);
+    }
+
+  // The largest accepted model in its most demanding forms stays inside the
+  // fixed limits: trellis words everywhere (the most ops and bindings per
+  // layer) with either draft, and the affine form with its aligned copies.
+  uint32_t most = 0, names = 0;
+  for (int variant = 0; variant < 4; ++variant) {
+    spec s = make(TEST_MAX_LAYERS, "LLLA", variant & 1, !(variant & 2), variant & 2);
+    totals t = run(&s, "limit");
+    // Trellis words and the DFlash2 graphs take other scratch than the affine
+    // MTP form above, and no more of it with more layers.
+    CHECK(t.scratch == released[variant].scratch,
+          "%u layers take %llu bytes of scratch, 40 take %llu (variant %d)",
+          (unsigned)TEST_MAX_LAYERS, (unsigned long long)t.scratch,
+          (unsigned long long)released[variant].scratch, variant);
+    most = t.most_ops > most ? t.most_ops : most;
+    names = t.bound > names ? t.bound : names;
+  }
+  CHECK(most <= TEST_MAX_OPS, "%u ops in one graph", most);
+  printf("qwen4 graph: 40-layer and %u-layer synthetic models built on %zu patterns; "
+         "at %u layers at most %u of %u ops per graph and %u bound weights\n",
+         (unsigned)TEST_MAX_LAYERS, sizeof patterns / sizeof *patterns,
+         (unsigned)TEST_MAX_LAYERS, most, (unsigned)TEST_MAX_OPS, names);
+  return 0;
+}

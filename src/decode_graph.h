@@ -50,12 +50,22 @@ int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 // after a full 131,072-token prompt. Fused experts; dense attention below 1,024 keys, masked partitions
 // from 1,024 and selected index blocks from 2,052.
 // QD_VERIFY_ROWS: the most rows one batched verification takes.
-enum { QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY, QD_MAX_CHUNK = 2048, QD_VERIFY_ROWS = 8 };
+// QD_MAX_OPS: the decode loop's op buffer; one graph of the largest accepted
+// model must fit it (tests/qwen4_graph_test.c).
+enum {
+  QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY,
+  QD_MAX_CHUNK = 2048,
+  QD_VERIFY_ROWS = 8,
+  QD_MAX_OPS = 4096,
+};
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
 
-// capacity: attention cache length in tokens. kinds: one QD_* per layer.
+// capacity: attention cache length in tokens. kinds: one QD_* per layer, for
+// any layer count and order the builder's tables hold (the engine passes
+// what src/qwen4_config.c accepted). ple_layer: the layer the PLE block
+// precedes.
 qd_model *qd_model_new(uint32_t capacity, uint32_t layers, const uint8_t *kinds,
                        uint32_t ple_layer);
 void qd_model_free(qd_model *m);
