@@ -1,8 +1,9 @@
 // The graph scratch pool (src/scratch_pool.c) on a backend that only counts:
-// rounding, reuse by size, save and restore, the limit, backend failures, the
-// two per-adapter parameters, Nemotron-H's forward graph request sequence
-// against totals worked out by hand, and random sequences against the three
-// adapter copies the pool replaced.
+// rounding, reuse by size, taking a larger buffer an earlier graph created,
+// save and restore, the limit, backend failures, the two per-adapter
+// parameters, Nemotron-H's forward graph request sequence against totals
+// worked out by hand, and random sequences against a model of the rule that
+// keeps every buffer's state.
 #include "../src/scratch_pool.h"
 
 #include <assert.h>
@@ -69,34 +70,83 @@ static void rounding_and_reuse(void) {
   assert(take(&s, 100) == 11 && take(&s, 40) == 7 && take(&s, 64) == 8);
   assert(take(&s, 128) == 12 && take(&s, 5) == 9 && take(&s, 4100) == 14);
   assert(b.calls == 8 && s.bytes == b.bytes);
-  // A size that runs out grows by one buffer.
+  // A size that has run out takes the free buffer of the smallest larger size
+  // an earlier graph created: 192 bytes for 127.
+  assert(take(&s, 127) == 13 && b.calls == 8);
+  // With none left (4,160 bytes is taken) it grows by one buffer.
   assert(take(&s, 127) == 15 && b.calls == 9 && b.last == 128);
+  assert(take(&s, 1) == 10 && take(&s, 1) == 16 && b.calls == 10 && b.last == 64);
   assert(s.size_count == 4 && s.bytes == b.bytes);
+  // Sizes stay in ascending order.
+  for (uint32_t i = 1; i < s.size_count; ++i)
+    assert(s.sizes[i - 1].size < s.sizes[i].size);
+  qd_scratch_free(&s);
 
   // Save keeps what is taken so far; restore frees what came after it.
-  qd_scratch_reset(&s);
-  uint32_t keep = take(&s, 64); // 7
+  b = (backend){.next = 1};
+  s = (qd_scratch_pool){.create = count_buffer, .context = &b, .lowest_handle = 1};
+  uint32_t keep = take(&s, 64); // 1
   qd_scratch_save(&s);
   for (int visit = 0; visit < 3; ++visit) {
     qd_scratch_restore(&s);
-    assert(take(&s, 64) == 8 && take(&s, 64) == 9); // never the kept buffer
-    assert(take(&s, 128) == 11);                    // a size untouched at the save
+    assert(take(&s, 64) == 2 && take(&s, 64) == 3); // never the kept buffer
     // A size first seen after the save restores to its first buffer.
-    assert(take(&s, 1000) == 16 && b.calls == 10 && b.last == 1024);
+    assert(take(&s, 1000) == 4 && b.calls == 4 && b.last == 1024);
   }
-  assert(keep == 7);
+  assert(keep == 1);
   // A later save replaces the earlier one.
   qd_scratch_save(&s);
-  assert(take(&s, 64) == 10);
+  assert(take(&s, 64) == 5);
   qd_scratch_restore(&s);
-  assert(take(&s, 64) == 10 && take(&s, 1000) == 17);
+  assert(take(&s, 64) == 5 && take(&s, 1000) == 6);
   qd_scratch_reset(&s);
-  assert(take(&s, 64) == 7 && take(&s, 1000) == 16);
+  assert(take(&s, 64) == 1 && take(&s, 1000) == 4);
   // A reset also forgets the save.
   qd_scratch_restore(&s);
-  assert(take(&s, 64) == 7);
+  assert(take(&s, 64) == 1);
   qd_scratch_free(&s);
   assert(!s.sizes && !s.size_count);
+}
+
+// Which larger buffer a request takes when its own size has none free.
+static void larger_buffers(void) {
+  backend b = {.next = 1};
+  qd_scratch_pool s = {.create = count_buffer, .context = &b, .lowest_handle = 1};
+  // Within one graph a request does not take a larger buffer that graph
+  // created, even when a restore has freed it: a later, larger request of the
+  // same graph would need it.
+  qd_scratch_save(&s);
+  assert(take(&s, 4096) == 1);
+  qd_scratch_restore(&s);
+  assert(take(&s, 1000) == 2 && b.calls == 2);
+  // In the next graph it does, once the request's own size has run out.
+  qd_scratch_reset(&s);
+  assert(take(&s, 1000) == 2 && take(&s, 1000) == 1 && b.calls == 2);
+  assert(take(&s, 1000) == 3 && b.calls == 3); // all taken: a new buffer
+  // The smallest larger size first, oldest buffer first: 1,024 bytes before
+  // 4,096 for 64.
+  qd_scratch_reset(&s);
+  assert(take(&s, 64) == 2 && take(&s, 64) == 3 && take(&s, 64) == 1);
+  assert(take(&s, 64) == 4 && b.calls == 4 && b.last == 64);
+  // Restore frees what a request took from a larger size too.
+  qd_scratch_reset(&s);
+  qd_scratch_save(&s);
+  for (int visit = 0; visit < 2; ++visit) {
+    qd_scratch_restore(&s);
+    assert(take(&s, 64) == 4 && take(&s, 64) == 2 && take(&s, 2000) == 1);
+  }
+  assert(b.calls == 4);
+  // At the limit, a request a free larger buffer holds still succeeds.
+  s.limit = s.bytes;
+  qd_scratch_reset(&s);
+  assert(take(&s, 2000) == 1);
+  refuse(&s, 2000, "scratch limit exceeded");
+  // A buffer larger than the request is no use to a larger one: 4,097 bytes
+  // takes nothing the pool holds.
+  qd_scratch_reset(&s);
+  refuse(&s, 4097, "scratch limit exceeded");
+  assert(s.bytes == 64 + 2 * 1024 + 4096 && s.bytes == b.bytes);
+  qd_scratch_free(&s);
 }
 
 // More sizes than the first table (32) and more buffers than a first list (4).
@@ -271,11 +321,9 @@ static int nemotron_forward(qd_scratch_pool *s, uint32_t start, uint32_t rows,
 //   512 x 2     k, v             66,560      four attention parts
 //   64 x 2      ids, wts         22,272      mid
 //   7,424 x 2   sh_up, act
-// At position 2,048 the attention splits in eight parts: 133,120 for 66,560.
 enum : uint64_t {
   ROW_BYTES = 6 * 5376 + 20608 + 12288 + 2 * 8192 + 2 * 512 + 66560 + 2 * 64 +
               22272 + 2 * 7424,
-  ROW_BYTES_AT_2048 = ROW_BYTES + 66560,
   // 40 rows pad to 64 and group experts (cap 4,224 rows, 194 runs), 24 buffers:
   //   344,064 x 5      residuals 4 + one output projection
   //   1,318,912        in_proj       491,520         conv
@@ -333,21 +381,38 @@ static void nemotron(void) {
   assert(s.bytes == PREFILL_40_BYTES && b.calls == 24);
   qd_scratch_free(&s);
 
-  // A prefill chunk, then decoding from its end: only the head's buffer has a
-  // size both graphs use.
+  // A prefill chunk, then decoding from its end and shorter chunks, with the
+  // limit at the chunk's bytes. Only the head's buffer has a size both the
+  // chunk and a decode step use; every other request of theirs takes the
+  // smallest larger buffer the chunk left free, so nothing is created. Before
+  // the pool took larger buffers, decoding at position 2,048 (eight attention
+  // parts: 133,120 bytes for 66,560) created 17 buffers of 247,552 bytes.
   b = (backend){.next = 100};
   s = (qd_scratch_pool){.create = count_buffer, .context = &b, .lowest_handle = 1,
                         .limit = PREFILL_2048_BYTES};
   assert(!nemotron_forward(&s, 0, 2048, 1));
   assert(s.bytes == PREFILL_2048_BYTES && b.calls == 24);
   assert(traced == 4 + 23 * 5 + 6 * 5 + 23 * 13 + 1);
-  assert(nemotron_forward(&s, 2048, 1, 1) == -1); // at the limit
-  assert(!strcmp(error, "scratch limit exceeded") && s.bytes == PREFILL_2048_BYTES);
-  s.limit = PREFILL_2048_BYTES + ROW_BYTES_AT_2048 - 5376;
-  assert(!nemotron_forward(&s, 2048, 1, 1));
-  assert(s.bytes == s.limit && b.bytes == s.limit && b.calls == 24 + 18 - 1);
+  for (uint32_t rows = 1; rows <= 2048; rows += rows < 9 ? 1 : 37) {
+    assert(!nemotron_forward(&s, 2048, rows, 1));
+    for (uint32_t i = 0; i < traced; ++i)
+      assert(trace[i] >= 100 && trace[i] < 124);
+  }
   assert(!nemotron_forward(&s, 0, 2048, 1) && !nemotron_forward(&s, 2049, 1, 1));
-  assert(s.bytes == s.limit && b.calls == 41);
+  assert(s.bytes == PREFILL_2048_BYTES && b.bytes == s.bytes && b.calls == 24);
+  qd_scratch_free(&s);
+
+  // Decoding first, then the chunk: most of the chunk's requests are larger
+  // than any of the decode step's buffers, so it creates its own and the pool
+  // holds both. Four fit: the head's normed (the decode step's 5,376-byte
+  // size), owner and runs (in two residual buffers) and one of ids, wts and
+  // pos (in the 66,560-byte attention parts). The engines build the chunk's
+  // graph when they open for this reason.
+  b = (backend){.next = 100};
+  s = (qd_scratch_pool){.create = count_buffer, .context = &b, .lowest_handle = 1};
+  assert(!nemotron_forward(&s, 0, 1, 1) && !nemotron_forward(&s, 0, 2048, 1));
+  assert(s.bytes == ROW_BYTES + PREFILL_2048_BYTES - (5376 + 2048 + 1536 + 49152));
+  assert(b.calls == 18 + 24 - 4 && s.bytes == b.bytes);
   qd_scratch_free(&s);
 
   // One byte less than a chunk needs stops the graph.
@@ -359,123 +424,59 @@ static void nemotron(void) {
   qd_scratch_free(&s);
 }
 
-// ---- The adapter copies the pool replaced ---------------------------------------
+// ---- Against a model ------------------------------------------------------------
 
-// scratch_alloc as src/nemotron_h.c and src/qwen35.c had it, and as
-// src/inkling2.c had it, with stage_buffer and the engine's error replaced by
-// this test's. They are the oracle for random sequences below.
+// The pool's rule kept per buffer: its size, whether it is taken, whether it
+// was taken at the save, and the graph that created it. A request takes the
+// oldest free buffer of its own size, else the oldest free buffer of the
+// smallest larger size that an earlier graph created, else a new buffer.
 typedef struct {
-  uint64_t size;
-  uint32_t *handles;
-  uint32_t count, cap, cursor, saved;
-} old_pool;
-
-typedef struct {
-  old_pool *pools;
-  uint32_t pool_count, pool_cap;
-  uint64_t scratch_bytes, scratch_limit;
+  uint64_t size[4096];
+  uint32_t handle[4096], graph[4096];
+  uint8_t taken[4096], saved[4096];
+  uint32_t count, graphs;
+  uint64_t bytes, limit;
+  int lowest_handle;
   backend *b;
   char error[512];
-} old_engine;
+} model;
 
-static void old_fail(old_engine *e, const char *message) {
-  snprintf(e->error, sizeof e->error, "%s", message);
+static void model_reset(model *m) {
+  memset(m->taken, 0, sizeof m->taken);
+  memset(m->saved, 0, sizeof m->saved);
+  ++m->graphs;
 }
 
-static uint32_t old_alloc(old_engine *e, uint64_t bytes) {
+static uint32_t model_alloc(model *m, uint64_t bytes) {
   bytes = bytes < 64 ? 64 : (bytes + 63u) & ~63ull;
-  old_pool *p = NULL;
-  for (uint32_t i = 0; i < e->pool_count && !p; ++i)
-    if (e->pools[i].size == bytes)
-      p = &e->pools[i];
-  if (p && p->cursor < p->count)
-    return p->handles[p->cursor++];
-  if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-    old_fail(e, "scratch limit exceeded");
+  uint32_t best = UINT32_MAX;
+  for (uint32_t i = 0; i < m->count && best == UINT32_MAX; ++i)
+    if (m->size[i] == bytes && !m->taken[i])
+      best = i;
+  if (best == UINT32_MAX)
+    for (uint32_t i = 0; i < m->count; ++i)
+      if (m->size[i] > bytes && !m->taken[i] && m->graph[i] < m->graphs &&
+          (best == UINT32_MAX || m->size[i] < m->size[best]))
+        best = i; // the first found of a size is its oldest
+  if (best != UINT32_MAX) {
+    m->taken[best] = 1;
+    return m->handle[best];
+  }
+  if (m->limit && m->bytes + bytes > m->limit) {
+    snprintf(m->error, sizeof m->error, "scratch limit exceeded");
     return 0;
   }
-  if (!p) {
-    if (e->pool_count == e->pool_cap) {
-      uint32_t nc = e->pool_cap ? 2 * e->pool_cap : 32;
-      old_pool *np = realloc(e->pools, nc * sizeof *np);
-      assert(np);
-      e->pools = np;
-      e->pool_cap = nc;
-    }
-    p = &e->pools[e->pool_count++];
-    *p = (old_pool){.size = bytes};
-  }
-  if (p->count == p->cap) {
-    uint32_t nc = p->cap ? 2 * p->cap : 4;
-    uint32_t *nh = realloc(p->handles, nc * sizeof *nh);
-    assert(nh);
-    p->handles = nh;
-    p->cap = nc;
-  }
-  int h = count_buffer(e->b, bytes);
-  if (h <= 0) {
-    old_fail(e, "cannot allocate scratch buffer");
+  int h = count_buffer(m->b, bytes);
+  if (h < m->lowest_handle) {
+    snprintf(m->error, sizeof m->error, "cannot allocate scratch buffer");
     return 0;
   }
-  p->handles[p->count++] = (uint32_t)h;
-  p->cursor = p->count;
-  e->scratch_bytes += bytes;
-  return (uint32_t)h;
-}
-
-static uint32_t old_alloc_inkling(old_engine *e, uint64_t bytes) {
-  if (bytes < 64)
-    bytes = 64;
-  bytes = (bytes + 63u) & ~63ull;
-  for (uint32_t i = 0; i < e->pool_count; ++i) {
-    if (e->pools[i].size == bytes) {
-      old_pool *p = &e->pools[i];
-      if (p->cursor < p->count)
-        return p->handles[p->cursor++];
-      if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-        old_fail(e, "scratch limit exceeded");
-        return 0;
-      }
-      int h = count_buffer(e->b, bytes);
-      if (h < 0) {
-        old_fail(e, "cannot allocate scratch buffer");
-        return 0;
-      }
-      if (p->count == p->cap) {
-        uint32_t nc = p->cap ? p->cap * 2 : 4;
-        uint32_t *nh = realloc(p->handles, nc * sizeof *nh);
-        assert(nh);
-        p->handles = nh;
-        p->cap = nc;
-      }
-      p->handles[p->count++] = (uint32_t)h;
-      p->cursor = p->count;
-      e->scratch_bytes += bytes;
-      return (uint32_t)h;
-    }
-  }
-  if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-    old_fail(e, "scratch limit exceeded");
-    return 0;
-  }
-  if (e->pool_count == e->pool_cap) {
-    uint32_t nc = e->pool_cap ? e->pool_cap * 2 : 32;
-    old_pool *np = realloc(e->pools, nc * sizeof *np);
-    assert(np);
-    e->pools = np;
-    e->pool_cap = nc;
-  }
-  int h = count_buffer(e->b, bytes);
-  if (h < 0) {
-    old_fail(e, "cannot allocate scratch buffer");
-    return 0;
-  }
-  uint32_t *handles = malloc(4 * sizeof *handles);
-  assert(handles);
-  handles[0] = (uint32_t)h;
-  e->pools[e->pool_count++] =
-      (old_pool){.size = bytes, .handles = handles, .count = 1, .cap = 4, .cursor = 1};
-  e->scratch_bytes += bytes;
+  assert(m->count < 4096);
+  m->size[m->count] = bytes;
+  m->handle[m->count] = (uint32_t)h;
+  m->graph[m->count] = m->graphs;
+  m->taken[m->count++] = 1;
+  m->bytes += bytes;
   return (uint32_t)h;
 }
 
@@ -485,28 +486,28 @@ static uint32_t pick(uint32_t n) {
   return (seed >> 8) % n;
 }
 
-// The same requests, resets, saves and restores through an old copy and the
-// pool, each on its own backend: every result, error and count must agree.
-static void against_copy(int inkling, uint64_t byte_limit, uint32_t fail_every,
-                         int first_handle) {
-  backend ob = {.next = first_handle}, nb = ob;
-  old_engine old = {.scratch_limit = byte_limit, .b = &ob};
-  qd_scratch_pool s = {.create = count_buffer, .context = &nb, .limit = byte_limit,
+// The same requests, resets, saves and restores through the model and the
+// pool, each on its own backend: every result, error and count must agree,
+// and no handle may be handed out twice between a reset and a restore that
+// frees it.
+static void against_model(int inkling, uint64_t byte_limit, uint32_t fail_every,
+                          int first_handle) {
+  backend mb = {.next = first_handle}, pb = mb;
+  static model m;
+  m = (model){.limit = byte_limit, .lowest_handle = inkling ? 0 : 1, .b = &mb};
+  qd_scratch_pool s = {.create = count_buffer, .context = &pb, .limit = byte_limit,
                        .lowest_handle = inkling ? 0 : 1, .create_first = inkling};
-  uint32_t refused = 0;
+  uint32_t refused = 0, larger = 0;
   for (uint32_t step = 0; step < 40000; ++step) {
     uint32_t op = pick(100);
     if (op < 3) {
-      for (uint32_t i = 0; i < old.pool_count; ++i)
-        old.pools[i].cursor = old.pools[i].saved = 0;
+      model_reset(&m);
       qd_scratch_reset(&s);
     } else if (op < 6) {
-      for (uint32_t i = 0; i < old.pool_count; ++i)
-        old.pools[i].saved = old.pools[i].cursor;
+      memcpy(m.saved, m.taken, sizeof m.saved);
       qd_scratch_save(&s);
     } else if (op < 16) {
-      for (uint32_t i = 0; i < old.pool_count; ++i)
-        old.pools[i].cursor = old.pools[i].saved;
+      memcpy(m.taken, m.saved, sizeof m.taken);
       qd_scratch_restore(&s);
     } else {
       // 80 sizes around multiples of 64, from 0 bytes up.
@@ -515,47 +516,61 @@ static void against_copy(int inkling, uint64_t byte_limit, uint32_t fail_every,
       bytes += pick(4);
       bytes -= bytes ? 1 : 0;
       if (fail_every)
-        ob.fail_at = nb.fail_at = pick(fail_every) ? 0 : ob.calls + 1;
-      old.error[0] = error[0] = 0;
-      uint32_t want = inkling ? old_alloc_inkling(&old, bytes) : old_alloc(&old, bytes);
+        mb.fail_at = pb.fail_at = pick(fail_every) ? 0 : mb.calls + 1;
+      m.error[0] = error[0] = 0;
+      uint32_t want = model_alloc(&m, bytes);
       uint32_t got = qd_scratch_alloc(&s, bytes, error, sizeof error);
-      assert(got == want && !strcmp(error, old.error));
+      assert(got == want && !strcmp(error, m.error));
       refused += error[0] != 0;
+      // A buffer at least the request, and no other live use of it.
+      if (!error[0]) {
+        uint32_t holders = 0;
+        for (uint32_t i = 0; i < m.count; ++i)
+          if (m.taken[i] && m.handle[i] == got) {
+            ++holders;
+            assert(m.size[i] >= bytes);
+            larger += m.size[i] >= bytes + 64;
+          }
+        assert(holders == 1);
+      }
     }
-    assert(s.bytes == old.scratch_bytes);
-    assert(nb.calls == ob.calls && nb.bytes == ob.bytes && nb.last == ob.last &&
-           nb.next == ob.next);
+    assert(s.bytes == m.bytes);
+    assert(pb.calls == mb.calls && pb.bytes == mb.bytes && pb.last == mb.last &&
+           pb.next == mb.next);
   }
+  for (uint32_t i = 1; i < s.size_count; ++i)
+    assert(s.sizes[i - 1].size < s.sizes[i].size);
   // Each run must reach what it is for. Without a limit or refusals only
   // Nemotron-H's and Qwen3.5's rule for handle 0 can fail a request.
   if (getenv("SCRATCH_POOL_TEST_STATS"))
-    printf("copy %d limit %llu refuse 1/%u first %d: %u buffers, %u sizes, %u refused\n",
-           inkling, (unsigned long long)byte_limit, fail_every, first_handle,
-           nb.calls, s.size_count, refused);
-  assert(nb.calls > 100 && s.size_count > 32);
+    printf("model %d limit %llu refuse 1/%u first %d: %u buffers, %u sizes, %u refused, "
+           "%u larger\n",
+           inkling, (unsigned long long)byte_limit, fail_every, first_handle, pb.calls,
+           s.size_count, refused, larger);
+  if (getenv("SCRATCH_POOL_TEST_STATS"))
+    return qd_scratch_free(&s);
+  assert(pb.calls > 50 && s.size_count > 32 && larger > 1000);
   if (byte_limit || fail_every)
     assert(refused > 30);
   else
     assert(refused == (!inkling && !first_handle ? 1u : 0u));
-  for (uint32_t i = 0; i < old.pool_count; ++i)
-    free(old.pools[i].handles);
-  free(old.pools);
   qd_scratch_free(&s);
 }
 
 int main(void) {
   rounding_and_reuse();
+  larger_buffers();
   growth();
   limit();
   failures();
   nemotron();
   for (int inkling = 0; inkling < 2; ++inkling) {
     seed = 20261216;
-    against_copy(inkling, 0, 0, 1);
-    against_copy(inkling, 0, 0, 0);       // the backend's first handle is 0
-    against_copy(inkling, 3000000, 0, 1); // the limit stops growth partway
-    against_copy(inkling, 0, 5, 0);       // the backend refuses one call in five
-    against_copy(inkling, 3000000, 7, 1);
+    against_model(inkling, 0, 0, 1);
+    against_model(inkling, 0, 0, 0);       // the backend's first handle is 0
+    against_model(inkling, 1000000, 0, 1); // the limit stops growth partway
+    against_model(inkling, 0, 3, 0);       // the backend refuses one call in three
+    against_model(inkling, 1000000, 7, 1);
   }
   puts("scratch pool: ok");
   return 0;

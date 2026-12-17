@@ -637,6 +637,13 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->bind_s = now() - t0;
+  // The whole chunk's graph, built and not run, takes the scratch every later
+  // graph runs in (src/scratch_pool.h).
+  if (nh_graph_prime(&e->g, e->options.chunk, e->ops, NH_MAX_OPS)) {
+    fail(error, error_size, "%s", e->g.error);
+    nh_close((qd_adapter *)e);
+    return NULL;
+  }
   if (e->options.prewarm) {
     double tp = now();
     if (stage_compile_pipelines(nh_kernels, sizeof nh_kernels / sizeof *nh_kernels) ||

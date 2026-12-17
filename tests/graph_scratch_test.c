@@ -2,8 +2,10 @@
 // quench check counts scratch with, on a scratch pool that only counts:
 // Nemotron-H's requests against sizes worked out by hand, each family's
 // requests over one generation against the scratch_bytes its engine reported,
-// and the one thing a step's position may change, the attention split
-// (nh_graph_parts, ink_graph_parts), which quench check builds one graph for.
+// a long-lived engine that prefills every length and holds no more than the
+// whole chunk's graph took, and the one thing a step's position may change,
+// the attention split (nh_graph_parts, ink_graph_parts), which quench check
+// builds one graph for.
 #include "../src/inkling2_graph.h"
 #include "../src/nemotron_h_graph.h"
 #include "../src/qwen35_forward.h"
@@ -76,7 +78,20 @@ static int qwen35_step(uint32_t start, uint32_t rows, int head) {
 }
 static int inkling_step(uint32_t start, uint32_t rows, int head) {
   uint32_t count;
-  return ink_graph_forward(inkling, start, rows, head, 0, 0, ops, INK_MAX_OPS, &count);
+  // With a drafter, prefill steps capture and commit its taps and verify
+  // steps capture them, as src/inkling2.c runs them.
+  int flags = !inkling->drafter ? 0 : head == 2 ? 1 : 1 | 2;
+  return ink_graph_forward(inkling, start, rows, head, head == 2 && rows > 1, flags, ops,
+                           INK_MAX_OPS, &count);
+}
+static int nemotron_prime(uint32_t chunk) {
+  return nh_graph_prime(nemotron, chunk, ops, NH_MAX_OPS);
+}
+static int qwen35_prime(uint32_t chunk) {
+  return q35_forward_prime(qwen35, chunk, ops, Q35_MAX_OPS);
+}
+static int inkling_prime(uint32_t chunk) {
+  return ink_graph_prime(inkling, chunk, ops, INK_MAX_OPS);
 }
 static uint32_t nemotron_parts(uint32_t start, uint32_t rows) {
   return nh_graph_parts(nemotron, start, rows);
@@ -93,6 +108,7 @@ typedef struct {
   int prewarm;           // builds a decode step when it opens
   int (*step)(uint32_t start, uint32_t rows, int head);
   uint32_t (*parts)(uint32_t start, uint32_t rows);
+  int (*prime)(uint32_t chunk); // the graph the engine builds when it opens
 } family;
 
 static qd_scratch_pool pool(const family *f, backend *b) {
@@ -103,11 +119,13 @@ static qd_scratch_pool pool(const family *f, backend *b) {
                            .create_first = f->create_first};
 }
 
-// The pool after one quench-generate run on a new engine: the prompt in
-// chunks with the head on the last, then one row for each further output ID.
+// The pool after one quench-generate run on a new engine: the whole chunk's
+// graph the engine builds when it opens, the prompt in chunks with the head on
+// the last, then one row for each further output ID.
 static uint64_t generation(const family *f, uint32_t prompt, uint32_t tokens, uint32_t chunk) {
   backend b;
   *f->pool = pool(f, &b);
+  assert(!f->prime(chunk));
   assert(!f->prewarm || !f->step(0, 1, f->decode));
   for (uint32_t at = 0, rows; at < prompt; at += rows) {
     rows = prompt - at < chunk ? prompt - at : chunk;
@@ -155,6 +173,84 @@ static void position(const family *f, uint32_t capacity, uint32_t splits) {
   *f->pool = (qd_scratch_pool){0};
 }
 
+
+// ---- A long-lived engine ------------------------------------------------------
+
+// The server keeps an engine open for hours and prefills prompts of every
+// length. Before the pool reused larger buffers, each distinct chunk length
+// kept buffers of its own sizes: 50 random prompts took Nemotron 3.5
+// Lightning's scratch from 495,117,056 B (one 2,048-row chunk) to 14.0 GB,
+// past the engines' 6 GiB limit, and every length from 9 to 2,048 rows to
+// 120 GB. Now every graph after the whole chunk's runs in its buffers.
+
+static uint32_t replay_seed;
+static uint32_t replay_pick(uint32_t n) {
+  replay_seed = replay_seed * 1664525u + 1013904223u;
+  return (replay_seed >> 8) % n;
+}
+
+// A prompt in chunks with the head on the last, then decode steps of one row,
+// or of 1 to verify rows when verify is more than 1 (Inkling-2's drafts).
+static void request(const family *f, uint32_t prompt, uint32_t chunk, uint32_t decode,
+                    uint32_t verify) {
+  for (uint32_t at = 0, rows; at < prompt; at += rows) {
+    rows = prompt - at < chunk ? prompt - at : chunk;
+    assert(!f->step(at, rows, at + rows == prompt));
+  }
+  for (uint32_t at = prompt, i = 0; i < decode; ++i) {
+    uint32_t rows = verify > 1 ? 1 + replay_pick(verify) : 1;
+    assert(!f->step(at, rows, f->decode));
+    at += rows;
+  }
+}
+
+// An engine opened with chunk: the whole chunk's graph, then the verify
+// widths it prewarms (Inkling-2).
+static uint64_t open_engine(const family *f, backend *b, uint32_t chunk, uint32_t verify) {
+  *f->pool = pool(f, b);
+  assert(!f->prime(chunk));
+  uint64_t bytes = f->pool->bytes;
+  for (uint32_t rows = 1; f->prewarm && rows <= verify; ++rows)
+    assert(!f->step(0, rows, f->decode));
+  return bytes;
+}
+
+// After the engine opens, no request adds scratch: 50 prompts of 100 to
+// 6,000 IDs, each with 1 to 64 decode steps, then every chunk length from 9
+// rows to the chunk in ascending and in descending order (the order that
+// grew a pool without a whole chunk first the most), each with two decode
+// steps, then short prefills and decode steps at late positions. Returns the
+// open engine's bytes.
+static uint64_t long_lived(const char *name, const family *f, uint32_t chunk, uint32_t verify) {
+  backend b;
+  uint64_t whole = open_engine(f, &b, chunk, verify), opened = f->pool->bytes;
+  replay_seed = 20261217;
+  for (uint32_t i = 0; i < 50; ++i)
+    request(f, 100 + replay_pick(5901), chunk, 1 + replay_pick(64), verify);
+  uint64_t random = f->pool->bytes;
+  for (uint32_t i = 9; i <= chunk; ++i)
+    request(f, i, chunk, 2, verify);
+  for (uint32_t i = chunk; i >= 9; --i)
+    request(f, i, chunk, 2, verify);
+  // Short suffixes and decode steps across every attention split up to the
+  // capacity (65,536 positions here): a reused conversation prefills a few
+  // new IDs at a late position.
+  static const uint32_t late[] = {250, 300, 600, 1100, 4200, 17000, 40000, 65400};
+  for (uint32_t i = 0; i < sizeof late / sizeof *late; ++i)
+    for (uint32_t rows = 1; rows <= 12; ++rows) {
+      assert(!f->step(late[i], rows, 1));
+      for (uint32_t at = late[i] + rows, n = 0; n < 4; ++n, ++at)
+        assert(!f->step(at, verify > 1 ? 1 + replay_pick(verify) : 1, f->decode));
+    }
+  if (getenv("GRAPH_SCRATCH_STATS"))
+    printf("%-10s whole chunk %llu, opened %llu, 50 prompts %llu, every length %llu (%u buffers)\n",
+           name, (unsigned long long)whole, (unsigned long long)opened,
+           (unsigned long long)random, (unsigned long long)f->pool->bytes, b.calls);
+  assert(opened == whole && random == whole && f->pool->bytes == whole && b.bytes == whole);
+  qd_scratch_free(f->pool);
+  return whole;
+}
+
 // ---- Nemotron-H -----------------------------------------------------------------
 
 // Nemotron 3.5 Lightning 30B-A3B.
@@ -177,7 +273,7 @@ static void nemotron_h(void) {
   nh_graph_shape(g);
   g->io_ids = g->dummy = g->logits = g->winners = g->token = STATE;
   const family f = {.pool = &g->scratch, .decode = 1, .step = nemotron_step,
-                    .parts = nemotron_parts};
+                    .parts = nemotron_parts, .prime = nemotron_prime};
 
   // One row at position 0 takes 18 buffers, created in this order (the sizes
   // are worked out in tests/scratch_pool_test.c, whose replay of these
@@ -198,27 +294,44 @@ static void nemotron_h(void) {
   assert(b.calls == 24 && g->scratch.bytes == 82917568);
   qd_scratch_free(&g->scratch);
 
-  // A whole chunk, then decoding from its end: eight attention parts, and
-  // only the head's buffer has a size both graphs use.
+  // A whole chunk, then decoding from its end (eight attention parts) and a
+  // 452-row remainder: with no size of their own in the pool, both run in the
+  // chunk's buffers and create none. Before the pool reused larger buffers
+  // they added 247,552 and 171,559,616 bytes of their own sizes. A decode
+  // step takes the same buffers before and after the remainder, so its
+  // recorded graph replays.
   g->scratch = pool(&f, &b);
+  g->scratch.limit = 495117056;
   assert(!nemotron_step(0, 2048, 1));
   assert(b.calls == 24 && g->scratch.bytes == 495117056);
-  assert(!nemotron_step(2048, 1, 1));
-  assert(b.calls == 24 + 18 - 1 && g->scratch.bytes == 495117056 + 186368 + 66560 - 5376);
+  static qd_op decode[NH_MAX_OPS];
+  uint32_t count, again;
+  assert(!nh_graph_forward(g, 2048, 1, 1, decode, NH_MAX_OPS, &count));
+  assert(!nemotron_step(0, 452, 1) && b.calls == 24);
+  assert(!nh_graph_forward(g, 2048, 1, 1, ops, NH_MAX_OPS, &again));
+  assert(again == count && !memcmp(ops, decode, count * sizeof *ops));
+  qd_scratch_free(&g->scratch);
   // The engine's limit stops the graph that passes it.
-  g->scratch.limit = g->scratch.bytes;
-  assert(nemotron_step(0, 452, 1) == -1 && !strcmp(g->error, "scratch limit exceeded"));
+  g->scratch = pool(&f, &b);
+  g->scratch.limit = 495117056 - 1;
+  assert(nemotron_step(0, 2048, 1) == -1 && !strcmp(g->error, "scratch limit exceeded"));
   qd_scratch_free(&g->scratch);
 
   // quench-generate, 64 output IDs: 8 prompt IDs, then 2,500 in chunks of
-  // 2,048 and 452 rows (scratch_bytes as the engine reported them).
-  assert(generation(&f, 8, 64, 8) == 1676672);
-  assert(generation(&f, 2500, 64, 2048) == 666924224);
-  // Each distinct chunk length adds its own sizes: the 452-row remainder is
-  // 171,559,616 bytes on top of the whole chunk's.
+  // 2,048 and 452 rows. Before the pool reused larger buffers its engine
+  // reported 1,676,672 and 666,924,224 bytes (the remainder's own sizes were
+  // 171,559,616 of them).
+  assert(generation(&f, 8, 64, 8) == 1495680);
+  assert(generation(&f, 2500, 64, 2048) == 495117056);
   assert(generation(&f, 2048, 1, 2048) == 495117056);
-  assert(generation(&f, 2500, 1, 2048) == 495117056 + 171559616);
+  assert(generation(&f, 2500, 1, 2048) == 495117056);
 
+  // The server's chunk with either KV format, and the engines' default.
+  assert(long_lived("nemotron", &f, 2048, 1) == 495117056);
+  g->kv_cache_q4 = 1;
+  assert(long_lived("nemotron q4", &f, 2048, 1) == 495117056);
+  g->kv_cache_q4 = 0;
+  long_lived("nemotron", &f, 512, 1);
   assert(nemotron_parts(0, 1) == 4 && nemotron_parts(1023, 1) == 8 &&
          nemotron_parts(4095, 1) == 32 && nemotron_parts(16383, 1) == 64 &&
          nemotron_parts(0, 9) == 0);
@@ -253,7 +366,8 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   assert(g->visit_count == 32);
   g->capacity = 65536;
   g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
-  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts};
+  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts,
+                    .prime = qwen35_prime};
   // One row takes 19 buffers in this order (2 x hidden and 2 x intermediate
   // bytes among fixed attention and DeltaNet widths), whatever the request
   // adds to the graph: hidden-state taps with offset norms, allowed ID
@@ -284,6 +398,8 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   assert(generation(&f, 2500, 64, 2048) == long_bytes);
   // The decode step's sizes are the same after any prompt.
   assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
+  assert(long_lived(name, &f, 2048, 1) == long_bytes);
+  long_lived(name, &f, 512, 1);
   position(&f, 65536, 1);
   free(g);
 }
@@ -333,7 +449,8 @@ static void sabi_loopres(void) {
   assert(g->visit_count == 96);
   g->capacity = 65536;
   g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
-  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts};
+  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts,
+                    .prime = qwen35_prime};
   const q35_loop routed = g->loop;
   for (uint32_t rows = 1; rows <= 512; rows += 511) {
     // 17 saved BF16 rows, their FP32 inverse RMS, the rank-128 projection and
@@ -361,6 +478,8 @@ static void sabi_loopres(void) {
   }
   // A step's requests do not depend on where it starts.
   assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
+  long_lived("sabi", &f, 2048, 1);
+  long_lived("sabi", &f, 512, 1);
   position(&f, 65536, 1);
   free(g);
 }
@@ -385,6 +504,18 @@ static const char mini[] =
     "\"loop_config\":{\"core_start\":6,\"core_end\":18,\"num_passes\":3,\"gate_rank\":64,"
     "\"is_varloop\":false}}}";
 
+// A drafter whose ops are left out: they take no pool scratch.
+static int no_capture(void *context, uint32_t x, uint32_t rows, uint32_t tap, qd_op *list,
+                      uint32_t *count, uint32_t max) {
+  (void)context, (void)x, (void)rows, (void)tap, (void)list, (void)count, (void)max;
+  return 0;
+}
+static int no_commit(void *context, uint32_t start, uint32_t rows, int skip_local,
+                     qd_op *list, uint32_t *count, uint32_t max) {
+  (void)context, (void)start, (void)rows, (void)skip_local, (void)list, (void)count, (void)max;
+  return 0;
+}
+
 static ink_graph *inkling_graph(const char *dir, uint32_t chunk, uint32_t capacity) {
   ink_config c;
   ink_graph *g = calloc(1, sizeof *g);
@@ -400,15 +531,17 @@ static ink_graph *inkling_graph(const char *dir, uint32_t chunk, uint32_t capaci
 static void inkling2(void) {
   const char *dir = config("inkling", mini);
   // quench-generate --mtp 0 (no drafter, one row a step), which prewarms the
-  // one-row verify graph and sizes the sliding caches by its chunk.
+  // one-row verify graph and sizes the sliding caches by its chunk. Before
+  // the pool reused larger buffers: 2,455,040 and 709,890,048 bytes.
   static const struct {
     uint32_t prompt, chunk;
     uint64_t bytes;
-  } runs[] = {{8, 8, 2455040}, {2500, 2048, 709890048}};
+  } runs[] = {{8, 8, 2266560}, {2500, 2048, 578851904}};
   for (uint32_t i = 0; i < 2; ++i) {
     ink_graph *g = inkling = inkling_graph(dir, runs[i].chunk, runs[i].prompt + 63);
     const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2, .prewarm = 1,
-                      .step = inkling_step, .parts = ink_graph_parts};
+                      .step = inkling_step, .parts = ink_graph_parts,
+                      .prime = inkling_prime};
     assert(generation(&f, runs[i].prompt, 64, runs[i].chunk) == runs[i].bytes);
     free(g);
   }
@@ -416,10 +549,34 @@ static void inkling2(void) {
          ink_graph_parts(511, 1) == 16 && ink_graph_parts(4095, 1) == 32 &&
          ink_graph_parts(16383, 1) == 64 && ink_graph_parts(248, 8) == 0 &&
          ink_graph_parts(249, 8) == 8 && ink_graph_parts(4096, 9) == 0);
+  // The server's engine verifies up to eight rows and prewarms them at open,
+  // with copied drafts or with a DSpark drafter (whose ops take no scratch;
+  // its taps are the ones Inkling-2 Mini's sidecar names, the last on the
+  // final norm), at the default chunk of 1,024 rows and at 512 and 2,048,
+  // with either KV format.
+  static const uint32_t taps[] = {12, 24, 36, 48};
+  const ink_drafter stub = {.taps = 4, .tap_visits = taps, .capture = no_capture,
+                            .commit = no_commit};
+  for (uint32_t chunk = 512; chunk <= 2048; chunk *= 2)
+    for (int q4 = 0; q4 < 2; ++q4)
+      for (int drafts = 0; drafts < 2; ++drafts) {
+        ink_graph *served = inkling = inkling_graph(dir, chunk, 65536);
+        served->kv_cache_q4 = q4;
+        served->drafter = drafts ? &stub : NULL;
+        const family f = {.pool = &served->scratch, .create_first = 1, .decode = 2,
+                          .prewarm = 1, .step = inkling_step, .parts = ink_graph_parts,
+                          .prime = inkling_prime};
+        char name[32];
+        snprintf(name, sizeof name, "ink %u%s%s", chunk, q4 ? " q4" : "", drafts ? " ds" : "");
+        uint64_t bytes = long_lived(name, &f, chunk, 8);
+        assert(chunk != 2048 || drafts || bytes == 578851904);
+        free(served);
+      }
   ink_graph *g = inkling = inkling_graph(dir, 2048, 65536);
   remove_config("inkling");
   const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2,
-                    .step = inkling_step, .parts = ink_graph_parts};
+                    .step = inkling_step, .parts = ink_graph_parts,
+                      .prime = inkling_prime};
 
   // A one-row verify step takes 41 buffers in this order up to position 256,
   // and past it one more, the eight parts of a sliding layer's split
@@ -466,8 +623,10 @@ static void inkling2(void) {
 int main(void) {
   assert(mkdtemp(root));
   nemotron_h();
-  qwen35_family("qwen35-4b", 2560, 9216, 1, 1313920, 374229632); // Qwen3.5 4B
-  qwen35_family("dust-9b", 4096, 12288, 0, 1645696, 466426496);  // Dust 9B
+  // Before the pool reused larger buffers: 1,313,920 and 374,229,632 bytes
+  // (Qwen3.5 4B), 1,645,696 and 466,426,496 bytes (Dust 9B).
+  qwen35_family("qwen35-4b", 2560, 9216, 1, 1207296, 306456576); // Qwen3.5 4B
+  qwen35_family("dust-9b", 4096, 12288, 0, 1508352, 381960192);  // Dust 9B
   sabi_loopres();
   inkling2();
   assert(!rmdir(root));

@@ -441,51 +441,60 @@ class Check(unittest.TestCase):
 
     def test_scratch_is_what_the_engine_reports(self):
         # scratch_bytes from quench-generate for an 8-ID and a 2,500-ID prompt
-        # (chunks of 2,048 and 452 rows) and 64 output IDs, measured on the
-        # checkpoints these configs come from (docs/memory-planning.md). The
-        # plan runs the adapters' graph builders, so it gives the same bytes.
-        measured = (("lightning", LIGHTNING, (), 1676672, 666924224),
-                    ("qwen35-4b", qwen35(2560, 9216, True), (), 1313920, 374229632),
-                    ("dust-9b", qwen35(4096, 12288, False), (), 1645696, 466426496),
+        # (chunks of 2,048 and 452 rows) and 64 output IDs on the checkpoints
+        # these configs come from (docs/memory-planning.md). quench-generate
+        # shortens its chunk to the prompt, so the 8-ID plans pass --chunk 8.
+        # The plan runs the adapters' graph builders, so it gives the same
+        # bytes. An engine builds its whole chunk's graph when it opens and
+        # every later graph runs in those buffers (src/scratch_pool.h), so the
+        # 2,500-ID request holds one chunk's scratch. Before that the engines
+        # reported 1,676,672 and 666,924,224 (Lightning), 1,313,920 and
+        # 374,229,632 (Qwen3.5 4B), 1,645,696 and 466,426,496 (Dust 9B) and
+        # 2,455,040 and 709,890,048 (Inkling-2 Mini --mtp 0).
+        measured = (("lightning", LIGHTNING, (), 1495680, 495117056),
+                    ("qwen35-4b", qwen35(2560, 9216, True), (), 1207296, 306456576),
+                    ("dust-9b", qwen35(4096, 12288, False), (), 1508352, 381960192),
                     # quench-generate --mtp 0
-                    ("inkling-mini", INKLING, ("--plain",), 2455040, 709890048))
+                    ("inkling-mini", INKLING, ("--plain",), 2266560, 578851904))
         for name, config, extra, short, long in measured:
             write_model(self.root / name, config, TENSORS)
-            request = ("--chunk", "2048", "--tokens", "64", *extra)
-            self.assertEqual(self.scratch(self.root / name, "--prompt", "8", *request), short, name)
-            self.assertEqual(self.scratch(self.root / name, "--prompt", "2500", *request), long,
-                             name)
-        # The pool keeps every size any graph took, so a request's scratch is
-        # the same whichever capacity holds it, and no less than a shorter one's.
+            request = ("--tokens", "64", *extra)
+            self.assertEqual(self.scratch(self.root / name, "--chunk", "8", "--prompt", "8",
+                                          *request), short, name)
+            self.assertEqual(self.scratch(self.root / name, "--chunk", "2048", "--prompt", "2500",
+                                          *request), long, name)
+            # Opened with a 2,048-row chunk, an engine holds that chunk's
+            # scratch whatever it runs, and no plan of it holds more.
+            self.assertEqual(self.scratch(self.root / name, "--chunk", "2048", "--prompt", "8",
+                                          *request), long, name)
+            self.assertEqual(self.scratch(self.root / name, "--chunk", "2048", *extra), long, name)
+        # Neither the capacity holding a request, the KV format nor the
+        # attention splits decode steps take (part buffers) add to the chunk's.
         model = self.root / "lightning"
         request = ("--chunk", "2048", "--prompt", "2500", "--tokens", "64")
-        self.assertEqual(self.scratch(model, "--capacity", "2563", *request), 666924224)
-        # An NVFP4 cache decodes with one fused attention step: no part buffers.
-        self.assertLess(self.scratch(model, "--kv-cache", "nvfp4", *request), 666924224)
-        self.assertLess(self.scratch(model, "--chunk", "2048", "--prompt", "2048"), 666924224)
-        # Without a prompt: whole chunks from the start and a decode step at
-        # every position, which for Nemotron-H splits attention four ways.
-        whole = self.scratch(model, "--chunk", "2048")
-        self.assertEqual(whole, 497028608)
-        self.assertEqual(self.scratch(model, "--chunk", "2048", "--kv-cache", "nvfp4"), 495231488)
+        self.assertEqual(self.scratch(model, "--capacity", "2563", *request), 495117056)
+        self.assertEqual(self.scratch(model, "--kv-cache", "nvfp4", *request), 495117056)
+        self.assertEqual(self.scratch(model, "--chunk", "2048", "--prompt", "2048"), 495117056)
+        self.assertEqual(self.scratch(model, "--chunk", "2048", "--kv-cache", "nvfp4"), 495117056)
         self.assertEqual(self.scratch(self.root / "qwen35-4b", "--chunk", "2048"),
                          self.scratch(self.root / "qwen35-4b", "--chunk", "2048", "--prompt",
                                       "2048", "--tokens", "2"))
+        # A smaller chunk holds less.
+        self.assertLess(self.scratch(model, "--chunk", "1024"), 495117056)
         # Inkling-2 prewarms every verify width, and its server verifies copied
-        # drafts in steps of up to eight rows: more than plain decoding takes.
+        # drafts in steps of up to eight rows; they run in the chunk's buffers.
         inkling = self.root / "inkling-mini"
-        drafts = self.scratch(inkling, "--chunk", "2048", "--prompt", "2500", "--tokens", "64")
-        self.assertGreater(drafts, 709890048)
+        self.assertEqual(self.scratch(inkling, "--chunk", "2048", "--prompt", "2500", "--tokens",
+                                      "64"), 578851904)
         checkpoint = os.environ.get("QUENCH_TEST_INKLING2", str(
             Path.home() / "models/lmstudio-community/Inkling-2-Mini-MLX-4bit"))
         if Path(checkpoint, "mtp.safetensors").exists():
-            # With the DSpark sidecar a short request stays under position 256,
-            # where no step takes part buffers: the measured bytes exactly.
-            self.assertEqual(self.scratch(checkpoint, "--prompt", "8", "--tokens", "64"), 7749248)
-            # Past it the widths depend on the drafts; the plan counts all
-            # eight (measured: 723,647,488).
+            # With the DSpark sidecar (before: 7,749,248 measured, and
+            # 727,840,768 planned for 723,647,488 measured).
+            self.assertEqual(self.scratch(checkpoint, "--chunk", "8", "--prompt", "8", "--tokens",
+                                          "64"), 2266560)
             self.assertEqual(self.scratch(checkpoint, "--chunk", "2048", "--prompt", "2500",
-                                          "--tokens", "64"), 723647488 + 42 * 99840)
+                                          "--tokens", "64"), 578851904)
 
     def test_one_request(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
@@ -497,7 +506,12 @@ class Check(unittest.TestCase):
         one, _ = self.check(model, "--memory-gib", "64", "--prompt", "100", "--tokens", "9",
                             "--capacity", "108", code=0)
         self.assertEqual((one["prompt"], one["tokens"], one["capacity"]), (100, 9, 108))
-        self.assertGreater(one["scratch"], plan["scratch"])  # decode steps add their sizes
+        # The whole chunk's graph holds at most the capacity's rows, and the
+        # decode steps run in its buffers.
+        short, _ = self.check(model, "--memory-gib", "64", "--prompt", "100", "--capacity", "108",
+                              code=0)
+        self.assertEqual(one["scratch"], short["scratch"])
+        self.assertLess(one["scratch"], plan["scratch"])
         # The longest contexts are for any request, not this one.
         self.assertGreater(one["max_capacity_fits"], 108)
         for args in (["--tokens", "4"], ["--prompt", "0"], ["--prompt", "100", "--tokens", "0"],

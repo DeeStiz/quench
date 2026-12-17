@@ -157,14 +157,16 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     f->capacity = o->capacity;
     f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
     f->scratch = qd_plan_pool(&w->counter, 0);
-    if (o->prompt) {
+    // The whole chunk's graph the engine builds when it opens.
+    st = q35_forward_prime(f, o->chunk, w->ops, Q35_MAX_OPS);
+    if (!st && o->prompt) {
       // One request: the prompt in chunks, then one row per further output ID.
       int last = 0;
       for (uint32_t at = 0, rows; !st && (rows = qd_plan_chunk_rows(o, at, &last)); at += rows)
         st = step(w, at, rows, last);
       if (!st && o->tokens > 1)
         st = step(w, o->prompt, 1, 1);
-    } else {
+    } else if (!st) {
       // A whole chunk and a decode step.
       st = step(w, 0, (uint32_t)qd_min64(o->chunk, o->capacity), 1) || step(w, 0, 1, 1);
     }

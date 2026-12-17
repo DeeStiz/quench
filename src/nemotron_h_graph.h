@@ -63,4 +63,11 @@ uint32_t nh_graph_parts(const nh_graph *g, uint32_t start, uint32_t rows);
 int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count);
 
+// Build, without running it, the largest graph the engine takes: a whole
+// chunk (or the capacity when smaller) at position 0 with the head. The
+// engine does this once when it opens, before any other graph, and the
+// planner does the same, so every later graph takes its scratch from these
+// buffers (src/scratch_pool.h) and the pool stays at one chunk's working set.
+int nh_graph_prime(nh_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops);
+
 #endif

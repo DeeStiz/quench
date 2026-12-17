@@ -648,3 +648,8 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
   *out_count = b.count;
   return 0;
 }
+
+int ink_graph_prime(ink_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops) {
+  uint32_t count, rows = chunk < g->capacity ? chunk : g->capacity;
+  return ink_graph_forward(g, 0, rows, 1, 0, g->drafter ? 1 | 2 : 0, ops, max_ops, &count);
+}

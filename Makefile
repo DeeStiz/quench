@@ -190,6 +190,12 @@ park-test: build/stream_cli build/stages.metallib
 	$(PYTHON) tests/park_test.py $(MODEL) build/stream_cli build/stages.metallib 2048 5
 	$(PYTHON) tests/park_replay_test.py $(MODEL) build/stream_cli build/stages.metallib
 
+# Graph scratch of Nemotron-H, Qwen3.5 and Inkling-2 over requests of many
+# lengths on one engine, against the plan and against new engines (GPU).
+.PHONY: pool-scratch-test
+pool-scratch-test: build/stream_cli build/stages.metallib build/quench
+	$(PYTHON) tests/pool_scratch_test.py $(MODEL) build/stream_cli build/stages.metallib build/quench
+
 # Graph scratch over a long served conversation (GPU).
 .PHONY: scratch-test
 scratch-test: build/stream_cli build/stages.metallib

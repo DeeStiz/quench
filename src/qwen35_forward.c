@@ -214,3 +214,8 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   *out_count = g.count;
   return 0;
 }
+
+int q35_forward_prime(q35_forward *f, uint32_t chunk, qd_op *ops, uint32_t max_ops) {
+  uint32_t count, rows = chunk < f->capacity ? chunk : f->capacity;
+  return q35_forward_build(f, 0, rows, 1, ops, max_ops, &count);
+}
