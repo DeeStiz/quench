@@ -123,6 +123,14 @@ build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_poo
 scratch-pool-test: build/scratch_pool_test
 	build/scratch_pool_test
 
+# The Qwen4 config check over a matrix of configurations (no GPU, no model).
+build/qwen4_dims_test: $(OBJ)/tests/qwen4_dims_test.o $(OBJ)/src/qwen4_config.o
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
+.PHONY: qwen4-dims-test
+qwen4-dims-test: build/qwen4_dims_test
+	build/qwen4_dims_test
+
 # The selector test links the native drafter with Darwin dead stripping.
 build/verify_width_test: $(OBJ)/tests/verify_width_test.o
 	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
@@ -165,12 +173,13 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli
+test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli build/qwen4_dims_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
 	build/scratch_pool_test
 	build/server_plan_test
+	build/qwen4_dims_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/server_plan_test.py build/server_plan_cli

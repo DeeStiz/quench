@@ -1,6 +1,11 @@
 // Qwen4 memory plan (src/engine.c, src/decode_build.c, src/dflash.c).
-// Shapes the engine compiles in: hidden 2048, vocabulary 248,320, DeltaNet
-// conv 3x8192 BF16 and recurrent 32x128x128 FP32 state per linear layer.
+// Shapes the engine compiles in (src/qwen4_config.h): hidden 2048, vocabulary
+// 248,320, DeltaNet conv 3x8192 BF16 and recurrent 32x128x128 FP32 state per
+// linear layer. The layer count and the order of layer kinds come from
+// config.json: weights follow the checkpoint's tensors, state and KV count
+// the layers of each kind, and graph scratch does not depend on either
+// (tests/qwen4_graph_test.c).
+#include "decode_graph.h"
 #include "dflash.h"
 #include "qwen4_config.h"
 #include "qwen4_park.h"
@@ -10,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { VOCAB = 248320 };
+enum { VOCAB = Q4_VOCAB_IDS };
 
 static int contains(const char *s, const char *part) { return strstr(s, part) != NULL; }
 
@@ -85,6 +90,13 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     // an error, not a plan.
     if (qd_dflash_check(o->dflash_dir, error, size))
       return -1;
+    // The engine's tap check (src/engine.c): every tap layer must exist.
+    qd_dflash_info draft;
+    size_t layers = json_array_size(json_object_get(s->text, "layer_types"));
+    if (layers && (qd_dflash_read_config(o->dflash_dir, &draft, error, size) ||
+                   qwen4_config_taps((uint32_t)layers, draft.tap_layers, QD_DFLASH_TAPS,
+                                     error, size)))
+      return -1;
     char path[4096];
     snprintf(path, sizeof path, "%s/model.safetensors", o->dflash_dir);
     qd_plan_tensor *t, *bound;
@@ -152,9 +164,12 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->largest_buffer = qd_max64(p->largest_buffer, largest);
 
   int snapshots = o->depth || o->dflash_dir;
-  uint64_t state = linear * (2 * qd_pg(3 * 8192 * 2) + 2 * qd_pg(32 * 128 * 128 * 4));
+  uint64_t state = linear * (2 * qd_pg(Q4_DELTA_CONV_STATE * 2) +
+                             2 * qd_pg(Q4_DELTA_RECURRENT_STATE * 4));
   if (snapshots)
-    state += linear * (qd_pg(393216) + 2 * qd_pg(131072) + 2 * qd_pg(2048));
+    state += linear * (qd_pg(QD_VERIFY_ROWS * Q4_DELTA_CONV_STATE * 2) +
+                       2 * qd_pg(QD_VERIFY_ROWS * Q4_DELTA_QKV * 2) +
+                       2 * qd_pg(QD_VERIFY_ROWS * Q4_LINEAR_VALUE_HEADS * 8));
   uint64_t rows = qd_max64(k, 8), tile = qd_round_up(rows, 32);
   state += 2 * qd_pg(1280 * rows); // PLE packed rows
   static const uint64_t widths[] = {4, 16384, 4, 16384, 4096, 8, 4096, 16384, 16384};
@@ -209,12 +224,12 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-// The engine's config.json checks (src/qwen4_config.c); the scratch fit above
-// holds because they pin every dimension it depends on.
+// The engine's config.json checks (src/qwen4_config.c). The scratch fit above
+// holds because they pin every dimension it depends on; the layers they
+// leave open change only the per-layer counts in runtime().
 static int validate(const char *directory, char *error, size_t size) {
-  uint8_t kinds[Q4_LAYERS];
-  uint32_t ple;
-  return qwen4_layer_kinds(directory, kinds, &ple, error, size);
+  qwen4_config config;
+  return qwen4_config_read(directory, &config, error, size);
 }
 
 const qd_family_planner qd_plan_qwen4 = {weights, runtime, validate};

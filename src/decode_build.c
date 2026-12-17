@@ -6,6 +6,7 @@
 #include "target_sampling.h"
 #include "tuning.h"
 #include "dflash.h"
+#include "qwen4_config.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -24,15 +25,19 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
 double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
 void stage_truncate_ops(uint32_t count);
 
+// The dimensions come from src/qwen4_config.h, which the config check
+// compares a checkpoint against; docs/qwen4-dimensions.md lists the kernels
+// and thread-group shapes below that are written for the same values.
 enum {
-  HIDDEN = 2048,
-  STREAMS = 4 * HIDDEN,
+  HIDDEN = Q4_HIDDEN,
+  STREAMS = Q4_STREAMS,
   PADDED = 32, // one row padded to a 32-row tile
-  LOW = 256,
-  VOCAB = 248320,
+  LOW = Q4_HC_LOWRANK,
+  VOCAB = Q4_VOCAB_IDS,
   MAX_LAYERS = 64,
   TABLE = 8192, // binding hash slots, a power of two
 };
+_Static_assert(Q4_MAX_LAYERS <= MAX_LAYERS, "the per-layer tables hold every accepted model");
 
 typedef struct {
   char *name;
@@ -564,7 +569,7 @@ static void resolve_hyper(qd_model *m, hyper *h, const char *base, int inject) {
   h->has_inject = (uint8_t)inject;
   if (inject) {
     snprintf(name, sizeof name, "%s.block_inject_weight", base);
-    resolve_affine(m, &h->inject, name, "", 1, STREAMS, 4, 8, 0);
+    resolve_affine(m, &h->inject, name, "", 1, STREAMS, Q4_HC_COUNT, 8, 0);
   }
 }
 
@@ -581,41 +586,49 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     delta *d = &l->delta;
     const char *p = "linear_attn";
     struct { affine *a; const char *name; uint32_t k, n; } projections[] = {
-        {&d->qkv, "in_proj_qkv", HIDDEN, 8192}, {&d->z, "in_proj_z", HIDDEN, 4096},
-        {&d->a, "in_proj_a", HIDDEN, 32},       {&d->b, "in_proj_b", HIDDEN, 32},
-        {&d->out, "out_proj", 4096, HIDDEN},
+        {&d->qkv, "in_proj_qkv", HIDDEN, Q4_DELTA_QKV},
+        {&d->z, "in_proj_z", HIDDEN, Q4_DELTA_VALUES},
+        {&d->a, "in_proj_a", HIDDEN, Q4_LINEAR_VALUE_HEADS},
+        {&d->b, "in_proj_b", HIDDEN, Q4_LINEAR_VALUE_HEADS},
+        {&d->out, "out_proj", Q4_DELTA_VALUES, HIDDEN},
     };
     for (size_t j = 0; j < sizeof projections / sizeof *projections; ++j) {
       snprintf(name, sizeof name, "%s.%s.%s", base, p, projections[j].name);
       resolve_affine(m, projections[j].a, name, "", 1, projections[j].k,
                      projections[j].n, 0, 0);
     }
-    d->conv1d = weight(m, QD_TYPE_BF16, STREAMS, 4, 1, "%s.%s.conv1d.weight", base, p);
-    d->a_log = weight(m, QD_TYPE_BF16, 32, 0, 0, "%s.%s.A_log", base, p);
-    d->dt_bias = weight(m, QD_TYPE_BF16, 32, 0, 0, "%s.%s.dt_bias", base, p);
-    d->norm = weight(m, QD_TYPE_BF16, 128, 0, 0, "%s.%s.norm.weight", base, p);
+    d->conv1d = weight(m, QD_TYPE_BF16, Q4_DELTA_QKV, Q4_LINEAR_CONV_KERNEL, 1,
+                       "%s.%s.conv1d.weight", base, p);
+    d->a_log = weight(m, QD_TYPE_BF16, Q4_LINEAR_VALUE_HEADS, 0, 0, "%s.%s.A_log", base, p);
+    d->dt_bias =
+        weight(m, QD_TYPE_BF16, Q4_LINEAR_VALUE_HEADS, 0, 0, "%s.%s.dt_bias", base, p);
+    d->norm = weight(m, QD_TYPE_BF16, Q4_LINEAR_VALUE_HEAD_DIM, 0, 0, "%s.%s.norm.weight",
+                     base, p);
     for (uint32_t bank = 0; bank < 2; ++bank) {
-      d->conv[bank] = role(m, 3 * 8192 * 2, "%s.conv.%u", state, bank);
-      d->state[bank] = role(m, 32 * 128 * 128 * 4, "%s.recurrent.%u", state, bank);
+      d->conv[bank] = role(m, Q4_DELTA_CONV_STATE * 2, "%s.conv.%u", state, bank);
+      d->state[bank] =
+          role(m, Q4_DELTA_RECURRENT_STATE * 4, "%s.recurrent.%u", state, bank);
     }
   } else {
     attention *a = &l->attention;
     const char *p = "self_attn";
     struct { affine *a; const char *name; const char *suffix; uint32_t k, n; } projections[] = {
-        {&a->q, "q_proj", "", HIDDEN, 8192},
-        {&a->k, "k_proj", "", HIDDEN, 512},
-        {&a->v, "v_proj", "", HIDDEN, 512},
+        // Queries and as many output-gate columns.
+        {&a->q, "q_proj", "", HIDDEN, 2 * Q4_ATTENTION_WIDTH},
+        {&a->k, "k_proj", "", HIDDEN, Q4_KV_WIDTH},
+        {&a->v, "v_proj", "", HIDDEN, Q4_KV_WIDTH},
         // Dense attention reads only the index keys, columns 512..640.
-        {&a->index, "indexer.index_qk_proj", "[512:640]", HIDDEN, 128},
-        {&a->o, "o_proj", "", 4096, HIDDEN},
+        {&a->index, "indexer.index_qk_proj", "[512:640]", HIDDEN,
+         Q4_INDEXER_KV_HEADS * Q4_INDEXER_HEAD_DIM},
+        {&a->o, "o_proj", "", Q4_ATTENTION_WIDTH, HIDDEN},
     };
     for (size_t j = 0; j < sizeof projections / sizeof *projections; ++j) {
       snprintf(name, sizeof name, "%s.%s.%s", base, p, projections[j].name);
       resolve_affine(m, projections[j].a, name, projections[j].suffix, 1,
                      projections[j].k, projections[j].n, 0, 0);
     }
-    a->q_norm = weight(m, QD_TYPE_BF16, 256, 0, 0, "%s.%s.q_norm.weight", base, p);
-    a->k_norm = weight(m, QD_TYPE_BF16, 256, 0, 0, "%s.%s.k_norm.weight", base, p);
+    a->q_norm = weight(m, QD_TYPE_BF16, Q4_HEAD_DIM, 0, 0, "%s.%s.q_norm.weight", base, p);
+    a->k_norm = weight(m, QD_TYPE_BF16, Q4_HEAD_DIM, 0, 0, "%s.%s.k_norm.weight", base, p);
     uint64_t c = m->capacity;
     uint64_t kv_unit = m->quant_kv ? 160u : 256u * 2u;
     a->keys = role(m, 2 * c * kv_unit, "%s.keys", state);
@@ -638,7 +651,7 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
     }
   }
   moe *e = &l->moe;
-  e->gate = weight(m, QD_TYPE_BF16, 256, HIDDEN, 0, "%s.mlp.gate.weight", base);
+  e->gate = weight(m, QD_TYPE_BF16, Q4_EXPERTS, HIDDEN, 0, "%s.mlp.gate.weight", base);
   snprintf(name, sizeof name, "%s.mlp.switch_mlp.gate_up_proj", base);
   if (trellis_present(m, name)) {
     for (unsigned shared = 0; shared < 2; ++shared) {
@@ -715,9 +728,9 @@ int qd_prepare(qd_model *m) {
     const binding *packed = find(m, "ple.packed");
     m->ple_rows = packed ? (uint32_t)(packed->size / (16 * 80)) : 0;
   }
-  p->conv_state = role(m, 9 * 8192 * 2, "ple.conv_state");
+  p->conv_state = role(m, Q4_PLE_CONV_STATE * 2, "ple.conv_state");
   p->scale = weight(m, QD_TYPE_BF16, 1, 0, 0, "%s.ple_embedding.ngram_embedding.weight_scale", base);
-  p->conv1d = weight(m, QD_TYPE_BF16, STREAMS, 4, 1, "%s.conv1d.weight", base);
+  p->conv1d = weight(m, QD_TYPE_BF16, STREAMS, Q4_PLE_CONV_KERNEL, 1, "%s.conv1d.weight", base);
   char name[160];
   snprintf(name, sizeof name, "%s.key_proj", base);
   resolve_affine(m, &p->key, name, "", 1, HIDDEN, 8192, 8, 64);
@@ -807,22 +820,22 @@ int qd_prepare(qd_model *m) {
     for (uint32_t i = 0; i < m->layers; ++i)
       if (m->kinds[i] == QD_LINEAR) {
         delta *d = &m->layer[i].delta;
-        d->conv_snapshots = role(m, QD_VERIFY_ROWS * 3 * 8192 * 2,
+        d->conv_snapshots = role(m, QD_VERIFY_ROWS * Q4_DELTA_CONV_STATE * 2,
                                  "state.layers.%u.conv_snapshots", i);
         if (m->deferred_delta) {
           for (uint32_t bank = 0; bank < 2; ++bank) {
-            d->verify_conv[bank] = role(m, QD_VERIFY_ROWS * 8192 * 2,
+            d->verify_conv[bank] = role(m, QD_VERIFY_ROWS * Q4_DELTA_QKV * 2,
                                         "state.layers.%u.verify_conv.%u", i, bank);
-            d->verify_gb[bank] = role(m, QD_VERIFY_ROWS * 32 * 8,
+            d->verify_gb[bank] = role(m, QD_VERIFY_ROWS * Q4_LINEAR_VALUE_HEADS * 8,
                                       "state.layers.%u.verify_gb.%u", i, bank);
           }
         } else {
-          d->state_snapshots = role(m, QD_VERIFY_ROWS * 32 * 128 * 128 * 4,
+          d->state_snapshots = role(m, QD_VERIFY_ROWS * Q4_DELTA_RECURRENT_STATE * 4,
                                     "state.layers.%u.state_snapshots", i);
         }
       }
-    m->verify_normed = role(m, QD_VERIFY_ROWS * 8192 * 2, "ple.verify_normed");
-    m->accepted = role(m, 8192 * 2, "io.accepted_residual");
+    m->verify_normed = role(m, QD_VERIFY_ROWS * STREAMS * 2, "ple.verify_normed");
+    m->accepted = role(m, STREAMS * 2, "io.accepted_residual");
     for (uint32_t r = 3; r <= QD_VERIFY_ROWS; ++r)
       m->batch_scores[r - 3] = role(m, (uint64_t)r * VOCAB * 2, "vocab.batch_scores.%u", r);
     for (uint32_t j = 0; j < QD_VERIFY_ROWS; ++j)
@@ -2794,19 +2807,19 @@ static void emit_restore(qd_model *m, uint32_t position, uint32_t bank,
   }
   scope(m);
   FLAT(m, "ple_save_conv", B(m->verify_normed, m->ple.conv_state),
-       count * 8192, P(count, position));
+       count * STREAMS, P(count, position));
   for (uint32_t i = 0; i < m->layers; ++i) {
     if (m->kinds[i] != QD_LINEAR)
       continue;
     const delta *d = &m->layer[i].delta;
     FLAT(m, "checkpoint_select_u16", B(d->conv_snapshots, d->conv[bank]),
-         3 * 8192, P(3 * 8192, count - 1));
+         Q4_DELTA_CONV_STATE, P(Q4_DELTA_CONV_STATE, count - 1));
     if (!m->deferred_delta)
       FLAT(m, "checkpoint_select_f32", B(d->state_snapshots, d->state[bank]),
-           32 * 128 * 128, P(32 * 128 * 128, count - 1));
+           Q4_DELTA_RECURRENT_STATE, P(Q4_DELTA_RECURRENT_STATE, count - 1));
   }
-  FLAT(m, "checkpoint_select_u16", B(m->residual[bank], m->accepted), 8192,
-       P(8192, count - 1));
+  FLAT(m, "checkpoint_select_u16", B(m->residual[bank], m->accepted), STREAMS,
+       P(STREAMS, count - 1));
 }
 
 static void emit_flush_delta(qd_model *m, uint32_t bank, uint32_t count) {
