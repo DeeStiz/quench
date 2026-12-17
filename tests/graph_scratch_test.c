@@ -288,6 +288,83 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   free(g);
 }
 
+// Sabi-Noema 1.5: the same graph with the LoopRes router (loopres_adapter/),
+// 96 visits of 64 layers. The router's four buffers come first and stay for
+// the step, and nine routed layers take their input norm as an op of its own.
+static uint32_t kernels(uint32_t count, const char *name) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; ++i)
+    n += !strcmp(ops[i].kernel, name);
+  return n;
+}
+
+static void sabi_loopres(void) {
+  static const char body[] =
+      "{\"model_type\":\"qwen3_5\",\"tie_word_embeddings\":false,\"text_config\":{"
+      "\"model_type\":\"qwen3_5_text\",\"num_hidden_layers\":64,"
+      "\"full_attention_interval\":4,\"linear_conv_kernel_dim\":4,"
+      "\"linear_num_key_heads\":16,\"linear_key_head_dim\":128,"
+      "\"linear_num_value_heads\":48,\"linear_value_head_dim\":128,"
+      "\"num_key_value_heads\":4,\"num_attention_heads\":24,\"head_dim\":256,"
+      "\"vocab_size\":248320,\"hidden_size\":5120,\"intermediate_size\":17408,"
+      "\"eos_token_id\":248044,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":false,"
+      "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}";
+  static const char adapter[] =
+      "{\"mixer_type\":\"loopres\",\"loop_start\":16,\"loop_end\":48,"
+      "\"state_policy\":\"A_FULL\",\"kv_policy\":\"a_full\",\"num_loops\":2,"
+      "\"max_loops\":3,\"loopres_granularity\":\"superblock\",\"loopres_window\":2,"
+      "\"loopres_num_heads\":8,\"loopres_query_rank\":128,\"loopres_exit_attn\":true,"
+      "\"loopres_include_prelude\":true,\"lora_rank\":0,\"gate_lora_rank\":0,"
+      "\"coda_lora_rank\":0,\"per_pass_lora\":false}";
+  q35_forward *g = qwen35 = calloc(1, sizeof *g);
+  const char *dir = config("sabi", body);
+  char side[512], path[600];
+  snprintf(side, sizeof side, "%s/loopres_adapter", dir);
+  snprintf(path, sizeof path, "%s/adapter_config.json", side);
+  assert(!mkdir(side, 0700));
+  FILE *file = fopen(path, "wb");
+  assert(file && fwrite(adapter, 1, strlen(adapter), file) == strlen(adapter) && !fclose(file));
+  assert(g && !q35_config_load(dir, &g->c, error, sizeof error) &&
+         !q35_loop_load(dir, 0, &g->loop, error, sizeof error));
+  assert(!unlink(path) && !rmdir(side));
+  remove_config("sabi");
+  assert(g->loop.loopres && g->loop.depth == 2);
+  g->visit_count = q35_visits(&g->c, &g->loop, g->visits);
+  assert(g->visit_count == 96);
+  g->capacity = 65536;
+  g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
+  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts};
+  const q35_loop routed = g->loop;
+  for (uint32_t rows = 1; rows <= 512; rows += 511) {
+    // 17 saved BF16 rows, their FP32 inverse RMS, the rank-128 projection and
+    // the FP32 query, after the three hidden-state buffers.
+    const uint64_t h = 2ull * 5120 * rows, inverse = (17ull * 4 * rows + 63) / 64 * 64;
+    const uint64_t first[] = {h, h, h, 17 * h, inverse, 128ull * 4 * rows, 2 * h};
+    backend b;
+    uint32_t count, plain;
+    g->scratch = pool(&f, &b);
+    assert(!q35_forward_build(g, 0, rows, 1, ops, Q35_MAX_OPS, &count));
+    assert(b.calls > 7 && !memcmp(b.size, first, sizeof first));
+    assert(kernels(count, "q35_lr_save") == 17 && kernels(count, "q35_lr_down") == 9 &&
+           kernels(count, "q35_lr_up") == 9 && kernels(count, "q35_lr_mix") == 9);
+    uint64_t bytes = g->scratch.bytes;
+    assert(bytes == b.bytes);
+    qd_scratch_free(&g->scratch);
+    // The same 96 visits without the router.
+    g->loop = (q35_loop){0};
+    g->scratch = pool(&f, &b);
+    assert(!q35_forward_build(g, 0, rows, 1, ops, Q35_MAX_OPS, &plain));
+    assert(bytes - b.bytes == 17 * h + inverse + 128ull * 4 * rows + 2 * h);
+    assert(count == plain + 17 + 3 * 9 + 9);
+    qd_scratch_free(&g->scratch);
+    g->loop = routed;
+  }
+  // A step's requests do not depend on where it starts.
+  assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
+  position(&f, 65536, 1);
+  free(g);
+}
+
 // ---- Inkling-2 ------------------------------------------------------------------
 
 // Inkling-2 Mini's text_config.
@@ -391,6 +468,7 @@ int main(void) {
   nemotron_h();
   qwen35_family("qwen35-4b", 2560, 9216, 1, 1313920, 374229632); // Qwen3.5 4B
   qwen35_family("dust-9b", 4096, 12288, 0, 1645696, 466426496);  // Dust 9B
+  sabi_loopres();
   inkling2();
   assert(!rmdir(root));
   puts("graph scratch: ok");
