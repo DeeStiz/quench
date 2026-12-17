@@ -920,8 +920,16 @@ class FakeServer:
                 self.wfile.write(raw)
 
             def do_GET(self):
-                self.send(json.dumps({"data": [{"id": "M", "quench": {
-                    "active": True, "architecture": "qwen4"}}]}).encode())
+                # As the server lists them: one resident LLM, an idle
+                # alternate, and a CPU voice lane that is always active.
+                self.send(json.dumps({"data": [
+                    {"id": "M", "quench": {"active": True, "lane": "llm",
+                                           "architecture": "qwen4"}},
+                    {"id": "other", "quench": {"active": False, "lane": "llm",
+                                               "architecture": "gemma4"}},
+                    {"id": "supertonic", "quench": {"active": True, "lane": "tts",
+                                                    "architecture": "supertonic"}},
+                ]}).encode())
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
