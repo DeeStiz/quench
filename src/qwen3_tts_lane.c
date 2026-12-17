@@ -112,19 +112,29 @@ int qt_lane_unload(qt_lane *l) {
   return freed;
 }
 
+// One engine loads at a time in the process, so two lanes cannot both pass
+// the headroom check before either allocates. The lane's bytes count as
+// resident from the check on, so the server's chat admission sees them.
+static pthread_mutex_t admit_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static int ensure_engine(qt_lane *l, char *error, size_t size) {
   if (l->engine)
     return 0;
+  pthread_mutex_lock(&admit_mu);
   uint64_t allocated = 0, working_set = 0;
   qt_gpu_device_memory(&allocated, &working_set);
-  if (working_set && allocated + l->planned > working_set)
+  if (working_set && allocated + l->planned > working_set) {
+    pthread_mutex_unlock(&admit_mu);
     return fail(QT_LANE_NO_MEMORY, error, size,
                 "Qwen3-TTS needs %.2f GiB of GPU memory; this process already holds %.2f of %.2f GiB",
                 (double)l->planned / (1u << 30), (double)allocated / (1u << 30),
                 (double)working_set / (1u << 30));
+  }
+  atomic_store(&l->resident, l->planned);
   l->engine = qt_engine_open(l->dir, 0, error, size);
-  if (l->engine)
-    atomic_store(&l->resident, l->planned);
+  if (!l->engine)
+    atomic_store(&l->resident, 0);
+  pthread_mutex_unlock(&admit_mu);
   return l->engine ? 0 : -1;
 }
 
