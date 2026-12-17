@@ -108,7 +108,7 @@ build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-g
 
 ### Local service
 
-The local configuration registers 13 models across five lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media lanes (`flux2-klein`, `supertonic`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
+The local configuration registers 14 models across five lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus five media models (`flux2-klein`, `supertonic`, `qwen3-tts`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
@@ -122,7 +122,8 @@ The local configuration registers 13 models across five lanes with nine LLMs (or
 | [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
 | [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
 | `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `POST /v1/images/edits`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
-| `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention) |
+| `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention); the default for requests without a `model` |
+| `qwen3-tts` ([Qwen3-TTS 1.7B-Base](qwen3-tts.md)) | — | TTS lane (Metal) | Loads on first request after a Metal headroom check, about 4.2 GiB beside the primary, outside `--gpu-budget-gib`; weights pinned while open; image, video, Decision and model switches unload it (`POST /v1/audio/speech`, 24 kHz WAV, voice cloned from `--tts-voice` or `voice` = `NAME.wav` in the same folder) |
 | `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
 | `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
 
@@ -161,7 +162,7 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
-- `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention. A Qwen3-TTS model answers `POST /v1/audio/speech` with 24 kHz audio. It returns 503 when its Metal memory does not fit and 400 for an invalid `voice` name.
+- `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention. A Qwen3-TTS model answers `POST /v1/audio/speech` with 24 kHz audio on Metal. It returns 503 when its Metal memory does not fit and 400 for an invalid `voice` name.
 - `POST /v1/videos/generations` runs LTX-2.5 audio-video generation on `QL_LANE_VIDEO`. Default size is `768x512`, default `seconds` is `2` (`1`–`4`), and default `quality` is `"balanced"` (`mlx-q6` when present, single-stage full-resolution at `<= 512×512`, two-stage above `512`). Use `"quality": "fast"` (`mlx-q4` two-stage) or `"quality": "high"` (`mlx-q6` full-resolution single-stage), or override `"sampler"` / `"two_stage"` directly. For image-to-video, send `"image_b64"` (PNG/JPEG/HEIC or `data:image/...;base64,...`, auto-oriented, aspect center-cropped, and resized to exact `W×H`), or send `"init_image": "flux2-klein"` (or `true`) with optional `"image_prompt"`, `"image_seed"`, and `"return_first_frame": true` to generate the composition-locked first frame on `QL_LANE_IMAGE` and animate it with LTX-2.5 in one call. Set `"response_format": "mp4"` for raw `video/mp4` bytes or omit (`"b64_json"`) for JSON with timing metadata.
 - `GET /v1/quench/progress/:id` reports live stage, step, fraction and elapsed seconds for an in-flight media request tagged with the `X-Request-ID` header (alphanumeric, `-` or `_`, up to 64 chars).
 

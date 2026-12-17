@@ -53,6 +53,7 @@ build/quench-speech --gemma --s2 "$S2" question.wav spoken.wav
 | --- | --- |
 | [Supertonic 2](https://huggingface.co/Supertone/supertonic-2/tree/75e6727618a02f323c720cba9478152d4bc16ca4) | Automatic when installed as above. Use `--fast-voice DIR` for another location. About 263 MB, English F1 style, eight refinement steps. Intended for short English sentences. Falls back to macOS for unsupported characters, long lines or render errors. |
 | [Fish Speech S2 Pro](https://huggingface.co/fishaudio/s2-pro) | `--s2 DIR` uses the [community ONNX export](https://huggingface.co/moonbox-dev/s2-pro-ONNX/tree/a7f9414bb417351a11a04b390b44b4dc6295fc27), about 4.2 GB. INT4 decoder, FP16 waveform codec and ten codebooks. Samples without a speaker reference, so the voice can change between replies. Allows 512 prompt tokens including formatting and up to 511 audio frames. Slower than conversational pace on the tested CPU. |
+| [Qwen3-TTS 1.7B-Base](qwen3-tts.md) | Served by `quench-server` as `qwen3-tts` and by `build/quench-tts`, not yet by `quench-speech`. Runs on Metal and clones a voice from a short reference clip (24 kHz output). See [Qwen3-TTS](qwen3-tts.md). |
 | macOS | `--system` selects an installed voice, preferring higher quality in the default locale. Also used when no neural voice is installed. |
 
 S2 Pro follows [Fish’s rank mask](https://github.com/fishaudio/fish-speech/blob/0f8a12e8a651062fdee9c33a894bdccd3a8513f1/fish_speech/models/text2semantic/inference.py#L96-L110) and the [export sampler](https://huggingface.co/moonbox-dev/s2-pro-ONNX/blob/a7f9414bb417351a11a04b390b44b4dc6295fc27/int4/pipeline.py#L53-L64). It keeps at most 30 ranks whose cumulative probability stays at or below 0.7, always retaining the first rank. The repeat retry uses 0.9. Temperature applies after filtering.
@@ -96,6 +97,18 @@ Use an empty directory. Rerun the same command after an interruption to verify c
 - The [audio path](../src/fish_audio.c) takes raw samples at 16 kHz, computes non-centered 400-sample periodic Hann frames at a 160-sample hop, and uses 128 Slaney mel bins. It uses the fixed log floor from Fish's [companion frontend](https://huggingface.co/fishaudio/realtime1-mini-atd/blob/86d58f08907d3c9f304eff936109f586516fb2d2/audio_mel.py) as an assumption. Three strided convolutions yield 13 vectors per second, rounding the last block up with silence. A 32-layer causal encoder attends to the current token and up to 255 earlier tokens. Its projection yields 2,048 channels.
 - The [text path](../src/fish_text.c) inserts those vectors at audio pad positions between the Fish delimiters. It runs 30 Gated DeltaNet layers and 10 gated grouped-query attention layers with eight of 256 experts and one shared expert per layer. Recurrent state and KV use FP32. Both backends use greedy decoding and a closed thinking block, with 1,024 total positions including a 256-token reply budget. Each turn rebuilds state. A previous exchange that would crowd out the current request is omitted.
 - The upstream card describes 262,144 positions, optional three-token MTP, thinking, structured calls and different sampling defaults for offline and live use. Those features are outside this path. The [GPU driver](../src/fish_gpu.m) binds the converted shards without duplicating their storage. The [kernels](../src/fish.metal) use FP32 activations. Floating point reduction order can change token selection.
+
+## Removing ONNX Runtime
+
+Evaluated December 17, 2026 (read-only; nothing changed yet). ONNX Runtime 1.32.0 from Homebrew is used only here: `src/supertonic.c`, `src/fish_voice.c`, `src/qwen_asr.c`, `src/speech_graph.h`, `src/speech_ort.h` and `src/voice_engine.c`, built under `-DFISH_ORT` by `mk/speech.mk` (without it the voices compile to stubs). It links into `build/quench-speech` and `build/quench_voice_lane.dylib` and pulls in about 62 MB of Homebrew libraries (ORT, onnx, protobuf, re2, abseil). It is MIT-licensed, so removing it is about packaging and build simplicity, not licensing.
+
+| Model | Today (CPU, M5 Max) | Recommendation |
+| --- | --- | --- |
+| Qwen3-ASR 0.6B | 0.36–0.53 s for a 4.44 s clip | Port to Metal. The decoder is a dense Qwen3-0.6B (28 layers, 1024 wide, 16/8 heads), the same shape as the Qwen3-TTS code predictor, and the Qwen3.5 kernels cover most of it. The audio encoder needs a strided 2-D convolution, exact-erf GELU, LayerNorm with bias and windowed bidirectional attention that reproduces upstream's 100-frame chunks and 800-frame windows. About four PRs, under 1 GiB of GPU memory (estimate). |
+| Supertonic 2 | 4.44 s of speech in 0.18–0.19 s | Decide after Qwen3-TTS: retire it, or port it to C on the CPU (about three PRs). Its weights are published only as ONNX (OpenRAIL-M). |
+| Fish S2 Pro | 2.37 s of speech in 44.13 s (one run) | Do not port: 4.6B parameters, about 3–3.7 GiB of GPU memory, and the Fish Audio Research License requires a separate agreement for commercial use. Support stays for users who install it, so ONNX Runtime would remain an optional dependency for S2 Pro. |
+
+Moving speech to the GPU means it competes with chat, which CPU ONNX never did; voice has its own admission outside `--gpu-budget-gib` so that a voice turn never evicts the chat model.
 
 ## Verification
 
