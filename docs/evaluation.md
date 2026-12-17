@@ -1,0 +1,88 @@
+# Task evaluation suite
+
+[reasoning_bench.py](../tools/reasoning_bench.py) scores complete, non-streamed chat replies from a running Quench server with deterministic graders. Precision, drafting and KV-format changes are accepted or rejected partly on these scores, so this page states what a score can and cannot show.
+
+## Suites
+
+| Suite | Tasks | Use |
+| --- | ---: | --- |
+| `mixed` | 5 | The original patch, trace, schedule, modular and two-turn inventory tasks. |
+| `code` | 5 | The original LRU, interval, overflow, stable-sort and ring-buffer tasks. |
+| `all` (alias `legacy`) | 10 | `mixed` plus `code`. This is the "strict ten-task suite" of the [service audit](engine-audit.md#task-results) and the [trellis comparison](trellis.md). Its request bytes are pinned by the self-test, so old and new `--suite all` scores stay comparable. |
+| `extended` | 61 | Generated tasks from [eval_tasks.py](../tools/eval_tasks.py), suite version `eval-1`. |
+| `full` | 71 | `all` followed by `extended`. Use this for new baselines. |
+
+The extended tasks cover what an engine change can plausibly break:
+
+| Category | Tasks | Checks |
+| --- | ---: | --- |
+| `arithmetic` | 6 | Six-digit products, a 40-term sum, reduced fractions, gcd/lcm, modular powers, hexadecimal. |
+| `units_dates` | 6 | Date offsets and differences, weekdays, fixed UTC offsets across midnight, duration sums, binary byte units. |
+| `code_trace` | 8 | Python slicing, dict counting, late-binding closures, generator `send`, `finally` ordering, bit operations; C integer promotion and a loop. |
+| `structured_json` | 7 | Exact keys and types, decimal totals, grouping, unicode keys, string escaping, integers above 2^53, small decimals, filtering and sorting, required key order. |
+| `tool_calls` | 8 | Scripted tool results with exact argument checks: unicode names, numeric amounts (a string "12.50" fails), backslashes and quotes, a chained lookup, three conversions (sequential or parallel), nested objects and arrays, a 160-entry result, and a prompt that must not call the offered tool. |
+| `long_context` | 6 | Generated dispatch and register logs of about `--haystack-tokens` each (default 6,000): needles at 5 %, 50 % and 95 %, three needles at once, a filtered count, and last-write-wins state. |
+| `long_output` | 5 | Several hundred to about 1,500 output IDs of exact text: counting, a 100-row CSV, 120 reversed words, a repeated alphabet (repetition) and a Collatz sequence. Each request allows at least 8,192 IDs. |
+| `format` | 5 | One exact word, uppercase rewriting, CSV quoting, lowercase yes/no, exactly three lines. |
+| `stop` | 4 | A stop string, the first of two stop strings, a non-ASCII stop string (the match must be omitted, `finish_reason` must be `stop`), and a `max_tokens` cut with effort `none` that must report `finish_reason: length` and exactly `max_tokens` completion tokens. |
+| `multi_turn` | 4 | Recall across turns, a running total over four turns, list edits that depend on the previous reply, and scripted earlier turns supplied as history. Generated replies are sent back as the client would send them. |
+| `effort` | 2 | `reasoning_effort: none` and `chat_template_kwargs.enable_thinking: false` must answer with zero reasoning tokens. Other tasks use the run's `--effort`. |
+
+No answer depends on contested world knowledge. Every prompt is generated from `--gen-seed` (default 20261216) with a SHA-256 counter generator, so a seed gives the same bytes on every host and Python build. The sampling `--seed` (default 117) is separate and is sent to the server. Each task draws from its own stream, so adding a task does not change the others.
+
+## Grading
+
+Each task passes only when every turn passes. A turn fails on a wrong value, Markdown fences, labels or extra prose around the requested value, the wrong `finish_reason`, an unexpected or missing tool call, a tool argument with the wrong value or JSON type (true is not 1, 5.0 is not 5, "12.50" is not 12.50), an extra argument, or a usage count the task requires. Numbers expected as decimals compare by value, so 130.0 equals 130. Strings compare exactly with no unicode normalisation. Each row records the reason, for example `turn 2: expected 2107, got 2170` or `wrong call transfer: $.amount: expected number, got string`.
+
+The tool never runs generated code or tools. Tool results are fixed fixtures.
+
+## Running against the server
+
+Run against an isolated server or, for a baseline of the deployed build, the live service with its consumers paused. The tool refuses to run unless the active model matches the name given and is a Qwen4 checkpoint. Use a new output name each time, because existing files are never overwritten.
+
+```sh
+python3.15 tools/reasoning_bench.py Qwen4-35B-A3B-abliterated-oQ4-mtp build/eval-low.jsonl   --port 8090 --suite full --strict-format --effort low --temperature 0 --seed 117
+python3.15 tools/reasoning_bench.py Qwen4-35B-A3B-abliterated-oQ4-mtp build/eval-xhigh.jsonl   --port 8090 --suite full --strict-format --effort xhigh --temperature 0 --seed 117
+```
+
+Each run writes the JSONL rows as tasks finish and `OUTPUT.results.json` at the end (override with `--results`). The results file holds the settings, the active model record, per-category totals and every row: case, category, pass, reason, seconds, completion, reasoning, prompt and cached token counts, the prompt fingerprint and all requests and replies. The console prints one line per task and a category table. The original suites exit 1 on any miss as before. `extended` and `full` exit 0 when every task passes, 1 for misses and 3 when a request failed (HTTP error, timeout, malformed reply). Rows with an `error` field are infrastructure failures, not wrong answers.
+
+`--list` prints the plan without a server. At the default size the full suite sends 71 tasks in 89 requests, about 160,000 characters of new prompt text (about 40,000 tokens before templates; multi-turn and tool tasks resend their history, mostly from cache). The upper bound on output is 380,948 IDs if every request ran to its limit. Expect far less: the ten original tasks used 3,444 output IDs at low effort and 9,040 at extra high on the deployed build (13.5 s and 42.1 s). The extended tasks are short apart from the five long-output tasks (a few thousand answer IDs together), so a low-effort full run should need roughly 30,000 output IDs, about three to five minutes at the measured 215 to 255 IDs per second, and extra high about two to three times that. The first baseline run calibrates these numbers. Use `--haystack-tokens 24000` (or larger, up to the server's context) to stress long prompts. Different sizes produce different prompts and are not comparable with each other. `--only a,b` reruns selected tasks.
+
+## Comparing two builds
+
+```sh
+python3.15 tools/reasoning_compare.py build/eval-low-before.results.json build/eval-low-after.results.json
+```
+
+The compare tool also reads JSONL rows, including runs made before this change. Tasks pair by name and effort. It prints per-category pass counts, the tasks that flipped in each direction with the failing reason, the exact two-sided McNemar p-value (a binomial test on the discordant pairs), tasks whose verdict held while the reply changed, and tasks it excluded: missing on one side, an infrastructure error, a changed prompt fingerprint (different `--gen-seed`, `--haystack-tokens` or suite version), or a first request that differs in anything but the model name (for example `--strict-format`, `--seed`, `--temperature` or `--limit`).
+
+How much a difference means:
+
+- At temperature 0 a build replays its own replies (the service audit found identical replies across repeated sessions), so a flip is caused by the build change. The test asks whether the change helps or hurts on tasks like these, and the sample is the set of tasks.
+- With p < 0.05 two-sided, the smallest detectable difference is six flips in one direction and none in the other (p = 0.031; five give 0.0625). With more discordant pairs the required split widens: 8 to 1 of 9, 9 to 1 of 10, 10 to 2 of 12, 15 to 5 of 20, 21 to 9 of 30. On the 71-task suite, six one-way flips are 8.5 % of the tasks, the minimum detectable difference for a clean change.
+- A category holds at most eight tasks and can never reach significance alone. Read category totals descriptively.
+- Compare each effort separately. Never pool efforts or seeds: the same template at another seed or effort is not an independent task.
+- The list of tasks with the same verdict and a different reply is the more sensitive signal for an engine change that should be exact. Any entry there means the generated text changed. Follow it with an output-ID A/B (see [benchmark acceptance](benchmarks.md)).
+- The pass rate of a single run has a wide interval. At 70 % of 71 tasks the 95 % binomial interval spans about ±11 percentage points, so compare paired runs rather than a pass rate against an older number.
+
+## What it cannot show
+
+- General answer quality, coding ability or knowledge. The tasks are small, synthetic and English.
+- Sampled behaviour. Runs at temperature 0 measure one greedy path per task. A sampled comparison needs repeated seeds per task and a different test.
+- Speed. Times are recorded for context only and include thermal and cache state. Use the benchmark tools.
+- Tokenisation or template details below the reply text. Use the parity and chat tests.
+- Discrimination before calibration. Tasks that every build passes or every build fails add no discordant pairs. The first baseline shows which tasks sit near the model's limit. Grow or resize tasks rather than reading meaning into a zero.
+
+## Self-test
+
+`make reasoning-bench-test` (part of `make portable-test`) needs no server or GPU. It checks that:
+
+- The original ten tasks send the same request bytes as before this suite grew, at three efforts with and without `--strict-format`. It also recomputes their expected answers: it runs the trace snippet, simulates the LRU, intervals and ring buffer, searches every two-worker schedule exhaustively and tests the overflow options on 8-bit arithmetic.
+- Every extended answer and every expected tool argument can be recomputed from the prompt text by a second route: Julian day numbers instead of `datetime`, Zeller's congruence, the `csv` module, compiling the C snippets with `cc` when available, and parsing the generated logs.
+- Each task's canned good transcript passes, including parallel tool calls. Each task also fails at least three bad transcripts: a wrong value, the right value fenced or labelled (or a kept stop string), the wrong `finish_reason`, wrong, retyped or extra tool arguments, skipped calls, a wrong earlier turn, and reasoning or overshooting token counts where the task checks usage.
+- Prompts match a pinned digest, also in fresh processes with different `PYTHONHASHSEED`. Another generation seed changes them, and the haystack size changes only the long-context tasks.
+- The McNemar p-values match brute-force enumeration, and the compare report handles flips, changed replies, missing tasks, changed prompts and errors.
+- The full CLI runs against an in-process fake server on an ephemeral loopback port, with one all-correct server and one that answers seven tasks wrongly.
+
+To change a task, edit its builder and verifier, bump `SUITE_VERSION` and update the pinned digest in the test. Results from different suite versions do not pair: the compare tool excludes tasks whose fingerprint changed.

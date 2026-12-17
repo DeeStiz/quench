@@ -83,10 +83,14 @@ build/bind_layout_test: $(OBJ)/tests/bind_layout_test.o $(OBJ)/src/bind_layout.o
 bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
-.PHONY: portable-test accuracy-test
-portable-test: test loop-test accuracy-test
+.PHONY: portable-test accuracy-test reasoning-bench-test
+portable-test: test loop-test accuracy-test reasoning-bench-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
+
+# Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
+reasoning-bench-test:
+	$(PYTHON) tests/reasoning_bench_test.py
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test

@@ -52,4 +52,5 @@ model-plan-test
 bind-layout-test
 hardware-test
 studio-test
+reasoning-bench-test
 scratch-pool-test
