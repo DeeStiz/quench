@@ -6,6 +6,7 @@
 #include "gemma4_config.h"
 #include "gemma4_moe.h"
 #include "gemma4_park.h"
+#include "gemma4_scratch.h"
 #include "logit_sampler.h"
 #include "qwen35_ops.h"
 #include "vision.h"
@@ -31,8 +32,8 @@ double stage_warm_residency(void);
 
 enum {
   MAX_OPS = 2048,
-  PARTS = 256,
-  GLOBAL_RECORD = 512 + 2
+  PARTS = GEMMA4_PARTS,
+  GLOBAL_RECORD = GEMMA4_GLOBAL_RECORD
 };
 
 static const qd_signature signatures[] = {
@@ -84,8 +85,7 @@ static uint32_t up_div(uint32_t n, uint32_t d) { return (n + d - 1u) / d; }
 
 static int state(gemma *e, uint64_t limit) {
   const gemma4_config *c = &e->cfg;
-  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
-           HEADS = c->heads, WINDOW = c->window;
+  uint32_t V = c->vocab, L = c->layers, WINDOW = c->window;
   e->times = calloc(e->cap, sizeof(double));
   e->history = calloc(e->cap, sizeof(uint32_t));
   e->saved = calloc(V, sizeof(uint16_t));
@@ -105,47 +105,22 @@ static int state(gemma *e, uint64_t limit) {
     l->kc = (uint32_t)k;
     l->vc = (uint32_t)v;
   }
-  // The packed projection writes complete 16-row fragments, including
-  // the tail. Only real rows reach normalization, attention and the cache.
-  uint32_t m = (e->chunk + 15u) & ~15u;
-  uint32_t max_d =
-      c->global_head_dim > c->head_dim ? c->global_head_dim : c->head_dim;
-  uint32_t max_q = HEADS * max_d;
-  uint32_t loc_kv = c->kv_heads * c->head_dim;
-  uint32_t glb_kv = c->global_kv_heads * c->global_head_dim;
-  uint32_t max_kv = loc_kv > glb_kv ? loc_kv : glb_kv;
-  struct {
-    uint32_t *handle;
-    size_t bytes;
-  } scratch[] = {
-      {&e->ids, (size_t)m * 4u},
-      {&e->ends, (size_t)m * 4u},
-      {&e->x, (size_t)m * H * 2u},
-      {&e->hidden, (size_t)m * H * 2u},
-      {&e->update, (size_t)m * H * 2u},
-      {&e->q, (size_t)m * max_q * 2u},
-      {&e->qr, (size_t)m * max_q * 2u},
-      {&e->context, (size_t)m * max_q * 2u},
-      {&e->k, (size_t)m * max_kv * 2u},
-      {&e->v, (size_t)m * max_kv * 2u},
-      {&e->kr, (size_t)m * max_kv * 2u},
-      {&e->vr, (size_t)m * max_kv * 2u},
-      {&e->gate, (size_t)m * FF * 2u},
-      {&e->up, (size_t)m * FF * 2u},
-      {&e->last, (size_t)H * 2u},
-      {&e->partial,
-       e->cap > 128 ? (size_t)PARTS * HEADS * GLOBAL_RECORD * 4u : 4u},
-      {&e->logits, (size_t)V * 2u * (e->limit + 1u)},
-      {&e->pairs, (size_t)(V / Q35_ARGMAX_SPAN) * 8u},
-      {&e->token, 4u * (e->limit + 1u)}};
-  for (size_t i = 0; i < sizeof scratch / sizeof *scratch; i++) {
-    e->scratch += scratch[i].bytes;
+  // One buffer per size in gemma4_scratch_sizes, in its order.
+  size_t bytes[GEMMA4_SCRATCH];
+  gemma4_scratch_sizes(c, e->chunk, e->cap, e->limit, bytes);
+  uint32_t *const handle[GEMMA4_SCRATCH] = {
+      &e->ids,    &e->ends, &e->x,      &e->hidden,  &e->update,
+      &e->q,      &e->qr,   &e->context, &e->k,      &e->v,
+      &e->kr,     &e->vr,   &e->gate,   &e->up,      &e->last,
+      &e->partial, &e->logits, &e->pairs, &e->token};
+  for (size_t i = 0; i < GEMMA4_SCRATCH; i++) {
+    e->scratch += bytes[i];
     if (e->scratch > limit)
       return fail(e, "Gemma scratch limit exceeded");
-    int h = stage_buffer(scratch[i].bytes);
+    int h = stage_buffer(bytes[i]);
     if (h < 0)
       return fail(e, "Gemma scratch allocation failed");
-    *scratch[i].handle = (uint32_t)h;
+    *handle[i] = (uint32_t)h;
   }
   if (c->enable_moe && gemma4_moe_alloc(c, e->chunk, &e->moe, &e->scratch,
                                         limit, e->error, sizeof e->error))

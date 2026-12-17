@@ -25,7 +25,7 @@ For a model that no family claims, `check` names a supported family with the sam
 | 2 | Usage error, an option the family rejects, or a draft (DFlash2 or DSpark) that cannot be read |
 | 3 | The model is unsupported or its own checkpoint is unreadable |
 
-Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do.
+Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do. Three more choose the steps whose scratch is counted ([below](#which-steps-the-scratch-covers)): `--prompt N` and `--tokens T` plan one request, and `--plain` plans decoding without drafts, as `quench-generate --mtp 0` runs it.
 
 - Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
 - Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs a known Apple 10 GPU, so `--memory-gib` without `--gpu-family 10` plans 65,536. The server's `--tune-policy memory` is not modelled.
@@ -87,22 +87,51 @@ Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen
 
 A residual of 1–4 MiB per family covers constant slabs and small buffers.
 
-**Scratch** for Gemma is the closed form its `state()` allocates. The other families build graph pools, so their scratch is fitted to the measurements below:
+**Scratch** comes from each adapter's own allocation code wherever that code runs without Metal:
 
-| Family | Scratch model (chunk K rows) |
-| --- | --- |
-| Qwen4 | Piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by K/2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. |
-| Inkling-2 | 12,243,584 + 282,688·K on Mini. The loader pins the hidden, head and expert counts; a wider expert MLP or loop gate adds its per-row buffers |
-| Nemotron-H | 72,725,116 + 206,511.8·K on Lightning 30B, plus 2.5 MiB with BF16 KV, scaled by the forward pass's pooled buffers. That pool count gives 177.9 and 495.1 MB at 512 and 2,048 rows against the fitted 178.5 and 495.7 MB; most of the constant is the expert tiles' padding |
-| Qwen3.5 | 636,203 + 149,674.7·K on 4B; the per-row term scales with the scratch pool's widths (hidden, MLP, linear and attention) |
+- **Inkling-2, Nemotron-H and Qwen3.5** build a graph for every step and take its scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. The pool creates buffers through a function its owner supplies. Each adapter's forward graph builder is in a file with no Metal calls ([`nemotron_h_graph.c`](../src/nemotron_h_graph.c), [`qwen35_forward.c`](../src/qwen35_forward.c), [`inkling2_graph.c`](../src/inkling2_graph.c)) that the engine and `quench check` both compile. The planner runs that builder for the steps an engine would take, on a pool whose backend only counts, and reports the pool's total. That total is the `scratch_bytes` the engine reports. Image rows and the DSpark drafter's ops reach the builders through callbacks and take no pool scratch.
+- **Gemma 4** allocates a fixed list once at open. [`src/gemma4_scratch.h`](../src/gemma4_scratch.h) holds the sizes; the adapter creates one buffer per entry and the planner adds them up.
+- **Qwen4** is fitted to the measurements below: piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by the chunk over 2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
 
-Inkling-2, Nemotron-H and Qwen3.5 take this scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. The pool creates buffers through a function its owner supplies, so it runs without a GPU. `make scratch-pool-test` replays the requests of Nemotron-H's `build_forward` for Lightning 30B on a backend that only counts: 186,368 B for one row and 495,117,056 B for a 2,048-row chunk, the 495.1 MB above. Qwen4 (`src/decode_build.c`, power-of-two size classes freed per scope) and Gemma 4 (a fixed list allocated once) keep their own allocators.
+For the pool families `scratch` is the pool's bytes, the unit of the engines' 6 GiB limit. Metal rounds every buffer up to the 16 KiB page, and that excess is counted under state.
 
-Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
+Qwen4's builder ([`src/decode_build.c`](../src/decode_build.c), power-of-two size classes freed per scope) cannot be run this way yet. It would need three changes:
+
+- Its allocator and seven other `stage_*` calls go straight to Metal. Binding reads and rewrites weight bytes through them (the oQ3h gate widening in `qd_model_bind_weights`), and `qd_prepare` reads the GPU's architecture string. They would have to go through functions the caller supplies, as the scratch pool's `create` does.
+- The builder looks up every weight and state buffer by name and checks its size, so the planner would have to bind the whole checkpoint from its headers.
+- The steps are chosen in `src/engine.c` and the MTP and DFlash2 drivers while they run: draft blocks, verify widths, and sparse prefill that changes with the filled positions. That schedule would have to become a function both call.
+
+### Which steps the scratch covers
+
+The pool keeps every size any graph has taken, so a pool family's scratch depends on the steps its engine has run.
+
+- **Without `--prompt`**: whole chunks of the planned rows (the chunk, or the capacity when smaller), and a decode step at every position up to the capacity. A step's position changes its requests only through the attention's split (`nh_graph_parts`, `ink_graph_parts`; never for Qwen3.5), so the planner builds one graph per split. Inkling-2 adds the verify graphs it prewarms at open and, with drafts, every verify width at every split: up to eight rows, the pending ID and seven copied or DSpark drafts.
+- **`--prompt N [--tokens T]`** plans one request on a newly opened engine: N prompt IDs in chunks, the last one partial, then T output IDs (1 when omitted). The capacity must hold N + T − 1 positions.
+
+`--prompt` reproduces the `scratch_bytes` of a `quench-generate` run with 64 output IDs (measured December 16, 2026; `quench-generate` shortens its chunk to the prompt, so the 8-ID plans pass `--chunk 8`):
+
+| Model | 8-ID prompt | 2,500-ID prompt (2,048 and 452 rows) |
+| --- | --- | --- |
+| Nemotron 3.5 Lightning 30B-A3B | 1,676,672 | 666,924,224 |
+| Qwen3.5 4B | 1,313,920 | 374,229,632 |
+| Dust 9B | 1,645,696 | 466,426,496 |
+| Inkling-2 Mini, `--mtp 0` (`--plain`) | 2,455,040 | 709,890,048 |
+| Inkling-2 Mini, DSpark and copied drafts | 7,749,248 | 723,647,488 measured, 727,840,768 planned |
+
+The plan equals the measurement in every cell but the last. There the width of each verify step followed the drafts, and the run took the split attention's part buffers for some widths only. The plan counts all eight: 4,193,280 B more, 42 part-buffer units of 99,840 B. A request that ends by position 256 takes no part buffers, which is why the 8-ID run is exact.
+
+Two things the default plan leaves out:
+
+- **Partial chunks.** Each distinct prefill length adds its own sizes. On Lightning 30B a 452-row remainder adds 171,559,616 B to the whole chunk's 495,117,056 B. An engine that has prefilled many different lengths holds more scratch than the default plan, up to the 6 GiB limit, where the next graph fails to build. `--prompt` plans a given length. Qwen4's power-of-two classes bound this growth; the pool has no such bound.
+- **Requests the engine has not seen.** The plan is for an engine that runs the planned steps and no others.
+
+Two tests hold this without a GPU. `make graph-scratch-test` runs the three builders on a counting pool: Nemotron-H's requests against sizes worked out by hand (186,368 B for one row, 495,117,056 B for a 2,048-row chunk), every family's requests over the runs in the table against the measured bytes, and every position against the one-graph-per-split rule. `make scratch-pool-test` covers the pool itself.
 
 ## Calibration (M5 Max, 48 GiB, December 16, 2026)
 
 [`tests/plan_probe.c`](../tests/plan_probe.c) opens each engine with the server's options in a fresh process, prefills 4,100 IDs and records Metal's allocation. The first rows are planned against the allocation after the run; "open" rows, whose prompt did not fit, against the allocation after open.
+
+The Inkling-2, Nemotron-H and Qwen3.5 rows were planned with the fitted scratch this page described before the planner ran the builders. Their measurements still hold, since the engines allocate as before, and the plans have moved by less than the table's last digit except on Inkling-2: the first row of each family now plans 17.200 GiB for Nemotron-H (0.2 MB less), 4.543 GiB for Qwen3.5 4B (0.4 MB less) and 17.418 GiB for Inkling-2 Mini (38 MB more, for every verify width at every split), which is +0.16% over its measurement. The table has not been re-measured since.
 
 | Configuration | Planned GiB | Measured GiB | Error |
 | --- | --- | --- | --- |
@@ -146,7 +175,9 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 
 **Not established:**
 
-- **Scratch at untested chunks.** Inkling-2 has been measured only at 1,024 and 2,048 rows; Nemotron-H, Qwen3.5 and Qwen4 at 512 and 2,048 rows (plus 32–43 rows from the first window). The trellis factor and the NVFP4 and DFlash2 offsets rest on one point each.
+- **Qwen4 scratch at untested chunks.** It has been measured at 512 and 2,048 rows (plus 43 rows from the first window). The trellis factor and the NVFP4 and DFlash2 offsets rest on one point each.
+- **Pool scratch beyond the runs above.** The planned bytes equal the engines' at an 8-ID and a 2,500-ID prompt with 2,048-row chunks and BF16 KV. Other capacities, chunks and NVFP4 KV run the same builder but have not been compared with an engine's `scratch_bytes`. `make plan-gpu-test` makes that comparison.
+- **Inkling-2's verify widths.** With drafts the plan is an upper bound past position 256, by at most the part buffers of the widths a run never takes.
 - **Qwen4 long-context pools.** They are a bound from the code.
 - **Decode with many tokens.** The calibration probe generated 4 tokens (`plan-gpu-test` now generates 64).
 - **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured.
@@ -154,10 +185,10 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 
 Before planning, `quench check` runs the adapter's own CPU-only configuration check (Qwen4's `src/qwen4_config.c`, Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. A plan whose graph scratch passes the engines' 6 GiB limit (`QD_ENGINE_SCRATCH_LIMIT`) does not fit, however much memory there is; a smaller chunk needs less. Drafts go through their loaders' checks too (`src/dflash_check.c`, `src/dspark_check.c`: config, tensor ranges and shapes, DFlash2's codebook sizes), and a draft the loader would refuse exits 2. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
 
-`make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
+`make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. For the pool families it also plans the probe's own request with `--prompt` and `--tokens` and fails unless the planned scratch is the engine's `scratch_bytes` (for Inkling-2 with drafts: no less, and at most 16 MiB more). `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
 
 ## Adding a family's planner
 
-1. Write `src/plan_<family>.c` with `weights` and `runtime` from [`src/model_plan_internal.h`](../src/model_plan_internal.h), mirroring the adapter's `stage_buffer` calls.
+1. Write `src/plan_<family>.c` with `weights` and `runtime` from [`src/model_plan_internal.h`](../src/model_plan_internal.h), mirroring the adapter's `stage_buffer` calls for state and KV. For graph scratch, keep the adapter's graph builder in a file without Metal calls and run it on `qd_plan_pool` over the engine's steps, as `plan_nemotron_h.c` does; a fixed list can be shared as `gemma4_scratch.h` is.
 2. Add it to `k_planners` and `PLAN_SOURCES` (Makefile), and to [`mk/portable-files`](../mk/portable-files).
-3. Measure with `build/plan_probe` at two capacities and two chunks, fit any scratch constants, and add the family's checkpoints to `tests/plan_gpu_test.py`.
+3. Measure with `build/plan_probe` at two capacities and two chunks, and add the family's checkpoints to `tests/plan_gpu_test.py`. Add the builder to `tests/graph_scratch_test.c` with the `scratch_bytes` its engine reports.

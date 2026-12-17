@@ -49,19 +49,61 @@ def write_model(root, config, tensors, start_mod=0, index=True):
     return 8 + len(raw)
 
 
+# The planners read each family's config with the adapter's own loader, so the
+# fixtures hold configs those loaders accept.
+# Nemotron-H: three blocks at Nemotron 3.5 Lightning 30B-A3B's widths.
 NEMOTRON = {
     "model_type": "nemotron_h", "layers_block_type": ["mamba", "attention", "moe"],
-    "mamba_num_heads": 4, "mamba_head_dim": 8, "n_groups": 1, "ssm_state_size": 8,
-    "conv_kernel": 4, "num_key_value_heads": 2, "head_dim": 64, "vocab_size": 1024,
-}
+    "hidden_size": 2688, "vocab_size": 131072, "num_attention_heads": 32,
+    "num_key_value_heads": 2, "head_dim": 128, "mamba_num_heads": 64, "mamba_head_dim": 64,
+    "n_groups": 8, "ssm_state_size": 128, "conv_kernel": 4, "n_routed_experts": 128,
+    "num_experts_per_tok": 6, "moe_intermediate_size": 1856,
+    "moe_shared_expert_intermediate_size": 3712, "n_shared_experts": 1,
+    "layer_norm_epsilon": 1e-5, "routed_scaling_factor": 2.5, "use_conv_bias": True,
+    "eos_token_id": [2, 11], "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}}
+BLOCKS = {"M": "mamba", "*": "attention", "E": "moe"}
+LIGHTNING = dict(NEMOTRON, layers_block_type=[
+    BLOCKS[kind] for kind in "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"])
 QWEN35 = {
     "model_type": "qwen3_5", "text_config": {
-        "model_type": "qwen3_5_text",
-        "layer_types": ["linear_attention"] * 8 + ["full_attention"] * 8,
-        "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 16,
-        "linear_num_value_heads": 2, "linear_value_head_dim": 16, "num_key_value_heads": 8,
+        "model_type": "qwen3_5_text", "num_hidden_layers": 16, "full_attention_interval": 2,
+        "layer_types": ["linear_attention", "full_attention"] * 8,
+        "linear_conv_kernel_dim": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 32,
+        "linear_num_value_heads": 2, "linear_value_head_dim": 32, "num_key_value_heads": 8,
         "head_dim": 256, "vocab_size": 4096, "hidden_size": 2048, "intermediate_size": 4096,
-        "num_attention_heads": 8}}
+        "num_attention_heads": 8, "eos_token_id": 1, "rms_norm_eps": 1e-6}}
+
+
+def qwen35(hidden, intermediate, tied):
+    """Qwen3.5 4B (2,560 wide) and Dust 9B (4,096 wide) differ in two widths."""
+    return {"model_type": "qwen3_5", "tie_word_embeddings": tied, "text_config": {
+        "model_type": "qwen3_5_text", "num_hidden_layers": 32, "full_attention_interval": 4,
+        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 8,
+        "linear_conv_kernel_dim": 4, "linear_num_key_heads": 16, "linear_key_head_dim": 128,
+        "linear_num_value_heads": 32, "linear_value_head_dim": 128, "num_key_value_heads": 4,
+        "num_attention_heads": 16, "head_dim": 256, "vocab_size": 248320,
+        "hidden_size": hidden, "intermediate_size": intermediate, "eos_token_id": 248044,
+        "rms_norm_eps": 1e-6, "tie_word_embeddings": tied,
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25}}}
+
+
+# Inkling-2 Mini's text_config.
+INKLING = {"model_type": "inkling2_loop", "eos_token_id": 200006, "text_config": {
+    "model_type": "inkling2_loop_text", "hidden_size": 2304, "num_hidden_layers": 24,
+    "vocab_size": 201024, "unpadded_vocab_size": 200058, "num_attention_heads": 24,
+    "num_key_value_heads": 8, "head_dim": 128, "d_rel": 16, "rel_extent": 1024,
+    "q_bias": False, "o_bias": False, "log_scaling_n_floor": 8192, "log_scaling_alpha": 0.1,
+    "rms_norm_eps": 1e-6, "use_value_norm_no_gamma": True,
+    "qk_l2_clip_threshold": 22.627416997969522, "rel_l2_clip_threshold": 8,
+    "local_layer_ids": [layer for layer in range(24) if layer % 6 != 5],
+    "sconv_kernel_size": 4, "final_logit_softcapping": 30, "swa_head_dim": 128,
+    "swa_num_attention_heads": 24, "swa_num_key_value_heads": 8, "sliding_window_size": 1024,
+    "n_layers_per_attn_res_block": 6, "attn_res_normalize_values": True,
+    "n_routed_experts": 128, "num_experts_per_tok": 8, "n_shared_experts": 0,
+    "intermediate_size": 1152, "mlp_gate_softcap": 4, "mlp_up_softcap": 25, "route_scale": 8,
+    "use_gate_bias": True,
+    "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64,
+                    "is_varloop": False}}}
 GEMMA = {
     "model_type": "gemma4_text", "layer_types": ["sliding_attention", "full_attention"],
     "hidden_size": 64, "intermediate_size": 128, "vocab_size": 4096,
@@ -216,12 +258,9 @@ class Check(unittest.TestCase):
         self.assertIn("block list", r.stderr)
         # Qwen3.5 without layer_types: kinds from full_attention_interval.
         text = {k: v for k, v in QWEN35["text_config"].items() if k != "layer_types"}
-        listed = {**QWEN35["text_config"],
-                  "layer_types": ["linear_attention", "linear_attention", "linear_attention",
-                                  "full_attention"] * 4}
+        listed = QWEN35["text_config"]
         plans = []
-        for name, config in (("q35_interval", {**text, "num_hidden_layers": 16}),
-                             ("q35_listed", listed)):
+        for name, config in (("q35_interval", text), ("q35_listed", listed)):
             write_model(self.root / name, {**QWEN35, "text_config": config}, TENSORS)
             plan, _ = self.check(str(self.root / name), "--memory-gib", "64", code=0)
             plans.append((plan["kv_bytes"], plan["state"]))
@@ -232,7 +271,7 @@ class Check(unittest.TestCase):
         write_model(self.root / "q35_hd", {**QWEN35, "text_config": derived}, TENSORS)
         plan, _ = self.check(str(self.root / "q35_hd"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["kv_bytes"], plans[1][0])
-        # A loop sidecar repeats layers 4-11 (two full, six linear) at depth 2,
+        # A loop sidecar repeats layers 4-11 (four full, four linear) at depth 2,
         # adds its files and caps positions at the initial state's rows.
         looped = self.root / "q35_loop"
         write_model(looped, {**QWEN35, "text_config": {**derived, "num_hidden_layers": 16}}, TENSORS)
@@ -249,7 +288,7 @@ class Check(unittest.TestCase):
         loop, _ = self.check(str(looped), "--memory-gib", "64", code=0)
         self.assertEqual(loop["capacity"], 1000)
         self.assertEqual(loop["max_capacity_fits"], 1000)
-        self.assertEqual(loop["kv_bytes"] * 4, base["kv_bytes"] * 6)
+        self.assertEqual(loop["kv_bytes"] * 8, base["kv_bytes"] * 12)
         self.assertGreater(loop["state"], base["state"])
         self.assertGreater(loop["weights"], base["weights"])
         self.assertGreater(loop["scratch"], base["scratch"])
@@ -264,12 +303,92 @@ class Check(unittest.TestCase):
     def test_engine_checks_run_first(self):
         # A Nemotron-H config the adapter refuses (no 4-bit weights) is not
         # reported as runnable, however much memory there is.
-        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        plain = {k: v for k, v in NEMOTRON.items() if k != "quantization"}
+        write_model(self.root / "nem", plain, TENSORS)
         env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
         r = subprocess.run([RUNNER, "check", str(self.root / "nem"), "--memory-gib", "512"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("would refuse", r.stderr)
+        # The plan reads the config with the same loader, so skipping the
+        # check does not plan it either.
+        _, r = self.check(str(self.root / "nem"), "--memory-gib", "512", code=2)
+        self.assertIn("not an MLX quantized checkpoint", r.stderr)
+
+    def scratch(self, model, *args):
+        plan, _ = self.check(str(model), "--memory-gib", "512", "--gpu-family", "10", *args,
+                             code=0)
+        return plan["scratch"]
+
+    def test_scratch_is_what_the_engine_reports(self):
+        # scratch_bytes from quench-generate for an 8-ID and a 2,500-ID prompt
+        # (chunks of 2,048 and 452 rows) and 64 output IDs, measured on the
+        # checkpoints these configs come from (docs/memory-planning.md). The
+        # plan runs the adapters' graph builders, so it gives the same bytes.
+        measured = (("lightning", LIGHTNING, (), 1676672, 666924224),
+                    ("qwen35-4b", qwen35(2560, 9216, True), (), 1313920, 374229632),
+                    ("dust-9b", qwen35(4096, 12288, False), (), 1645696, 466426496),
+                    # quench-generate --mtp 0
+                    ("inkling-mini", INKLING, ("--plain",), 2455040, 709890048))
+        for name, config, extra, short, long in measured:
+            write_model(self.root / name, config, TENSORS)
+            request = ("--chunk", "2048", "--tokens", "64", *extra)
+            self.assertEqual(self.scratch(self.root / name, "--prompt", "8", *request), short, name)
+            self.assertEqual(self.scratch(self.root / name, "--prompt", "2500", *request), long,
+                             name)
+        # The pool keeps every size any graph took, so a request's scratch is
+        # the same whichever capacity holds it, and no less than a shorter one's.
+        model = self.root / "lightning"
+        request = ("--chunk", "2048", "--prompt", "2500", "--tokens", "64")
+        self.assertEqual(self.scratch(model, "--capacity", "2563", *request), 666924224)
+        # An NVFP4 cache decodes with one fused attention step: no part buffers.
+        self.assertLess(self.scratch(model, "--kv-cache", "nvfp4", *request), 666924224)
+        self.assertLess(self.scratch(model, "--chunk", "2048", "--prompt", "2048"), 666924224)
+        # Without a prompt: whole chunks from the start and a decode step at
+        # every position, which for Nemotron-H splits attention four ways.
+        whole = self.scratch(model, "--chunk", "2048")
+        self.assertEqual(whole, 497028608)
+        self.assertEqual(self.scratch(model, "--chunk", "2048", "--kv-cache", "nvfp4"), 495231488)
+        self.assertEqual(self.scratch(self.root / "qwen35-4b", "--chunk", "2048"),
+                         self.scratch(self.root / "qwen35-4b", "--chunk", "2048", "--prompt",
+                                      "2048", "--tokens", "2"))
+        # Inkling-2 prewarms every verify width, and its server verifies copied
+        # drafts in steps of up to eight rows: more than plain decoding takes.
+        inkling = self.root / "inkling-mini"
+        drafts = self.scratch(inkling, "--chunk", "2048", "--prompt", "2500", "--tokens", "64")
+        self.assertGreater(drafts, 709890048)
+        checkpoint = os.environ.get("QUENCH_TEST_INKLING2", str(
+            Path.home() / "models/lmstudio-community/Inkling-2-Mini-MLX-4bit"))
+        if Path(checkpoint, "mtp.safetensors").exists():
+            # With the DSpark sidecar a short request stays under position 256,
+            # where no step takes part buffers: the measured bytes exactly.
+            self.assertEqual(self.scratch(checkpoint, "--prompt", "8", "--tokens", "64"), 7749248)
+            # Past it the widths depend on the drafts; the plan counts all
+            # eight (measured: 723,647,488).
+            self.assertEqual(self.scratch(checkpoint, "--chunk", "2048", "--prompt", "2500",
+                                          "--tokens", "64"), 723647488 + 42 * 99840)
+
+    def test_one_request(self):
+        write_model(self.root / "nem", NEMOTRON, TENSORS)
+        model = str(self.root / "nem")
+        plan, _ = self.check(model, "--memory-gib", "64", code=0)
+        self.assertEqual((plan["prompt"], plan["tokens"]), (0, 0))
+        plan, _ = self.check(model, "--memory-gib", "64", "--prompt", "100", code=0)
+        self.assertEqual((plan["prompt"], plan["tokens"]), (100, 1))
+        one, _ = self.check(model, "--memory-gib", "64", "--prompt", "100", "--tokens", "9",
+                            "--capacity", "108", code=0)
+        self.assertEqual((one["prompt"], one["tokens"], one["capacity"]), (100, 9, 108))
+        self.assertGreater(one["scratch"], plan["scratch"])  # decode steps add their sizes
+        # The longest contexts are for any request, not this one.
+        self.assertGreater(one["max_capacity_fits"], 108)
+        for args in (["--tokens", "4"], ["--prompt", "0"], ["--prompt", "100", "--tokens", "0"],
+                     ["--prompt", "100", "--tokens", "10", "--capacity", "108"],
+                     ["--prompt", "70000"], ["--plain", "--mtp", "2"]):
+            _, r = self.check(model, "--memory-gib", "64", *args)
+            self.assertEqual(r.returncode, 2, args)
+        text = subprocess.run([RUNNER, "check", model, "--memory-gib", "64", "--prompt", "100",
+                               "--tokens", "9"], capture_output=True, text=True)
+        self.assertIn("100 prompt IDs, 9 output IDs", text.stdout)
 
     def test_scratch_follows_the_widths(self):
         # Nemotron-H expert buffers grow with moe_intermediate_size (src/nemotron_h.c).

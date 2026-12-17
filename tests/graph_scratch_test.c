@@ -1,0 +1,335 @@
+// The adapters' forward graph builders, the functions the engines run and
+// quench check counts scratch with, on a scratch pool that only counts:
+// Nemotron-H's requests against sizes worked out by hand, each family's
+// requests over one generation against the scratch_bytes its engine reported,
+// and the one thing a step's position may change, the attention split
+// (nh_graph_parts, ink_graph_parts), which quench check builds one graph for.
+#include "../src/inkling2_graph.h"
+#include "../src/nemotron_h_graph.h"
+#include "../src/qwen35_forward.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ---- Counting backend -------------------------------------------------------
+
+typedef struct {
+  uint32_t calls;
+  uint64_t bytes, size[256]; // each buffer created, in order
+} backend;
+
+static int count_buffer(void *context, uint64_t bytes) {
+  backend *b = context;
+  assert(b->calls < sizeof b->size / sizeof *b->size);
+  b->size[b->calls] = bytes;
+  b->bytes += bytes;
+  return 100 + (int)b->calls++; // weights and state take the handles below
+}
+
+enum { STATE = 1 }; // every weight, state and output handle of the graphs here
+
+// ---- Configurations ---------------------------------------------------------
+
+static char root[] = "build/graph_scratch_XXXXXX";
+
+// Writes body as name/config.json under root and returns the directory.
+static const char *config(const char *name, const char *body) {
+  static char dir[256], path[512];
+  snprintf(dir, sizeof dir, "%s/%s", root, name);
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  assert(!mkdir(dir, 0700));
+  FILE *f = fopen(path, "wb");
+  assert(f && fwrite(body, 1, strlen(body), f) == strlen(body) && !fclose(f));
+  return dir;
+}
+
+static void remove_config(const char *name) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s/config.json", root, name);
+  assert(!unlink(path));
+  snprintf(path, sizeof path, "%s/%s", root, name);
+  assert(!rmdir(path));
+}
+
+static char error[512];
+static qd_op ops[4096];
+static_assert(NH_MAX_OPS <= 4096 && Q35_MAX_OPS <= 4096 && INK_MAX_OPS <= 4096);
+
+// ---- The three builders behind one interface -----------------------------------
+
+static nh_graph *nemotron;
+static q35_forward *qwen35;
+static ink_graph *inkling;
+
+// head: 0 none, 1 the last row's, 2 every row's (Inkling-2 verify steps).
+static int nemotron_step(uint32_t start, uint32_t rows, int head) {
+  uint32_t count;
+  return nh_graph_forward(nemotron, start, rows, head != 0, ops, NH_MAX_OPS, &count);
+}
+static int qwen35_step(uint32_t start, uint32_t rows, int head) {
+  uint32_t count;
+  return q35_forward_build(qwen35, start, rows, head != 0, ops, Q35_MAX_OPS, &count);
+}
+static int inkling_step(uint32_t start, uint32_t rows, int head) {
+  uint32_t count;
+  return ink_graph_forward(inkling, start, rows, head, 0, 0, ops, INK_MAX_OPS, &count);
+}
+static uint32_t nemotron_parts(uint32_t start, uint32_t rows) {
+  return nh_graph_parts(nemotron, start, rows);
+}
+static uint32_t no_parts(uint32_t start, uint32_t rows) {
+  (void)start, (void)rows;
+  return 0;
+}
+
+typedef struct {
+  qd_scratch_pool *pool; // the graph's
+  int create_first;      // the pool option Inkling-2 sets
+  int decode;            // the head of a decode step
+  int prewarm;           // builds a decode step when it opens
+  int (*step)(uint32_t start, uint32_t rows, int head);
+  uint32_t (*parts)(uint32_t start, uint32_t rows);
+} family;
+
+static qd_scratch_pool pool(const family *f, backend *b) {
+  *b = (backend){0};
+  return (qd_scratch_pool){.create = count_buffer,
+                           .context = b,
+                           .lowest_handle = f->create_first ? 0 : 1,
+                           .create_first = f->create_first};
+}
+
+// The pool after one quench-generate run on a new engine: the prompt in
+// chunks with the head on the last, then one row for each further output ID.
+static uint64_t generation(const family *f, uint32_t prompt, uint32_t tokens, uint32_t chunk) {
+  backend b;
+  *f->pool = pool(f, &b);
+  assert(!f->prewarm || !f->step(0, 1, f->decode));
+  for (uint32_t at = 0, rows; at < prompt; at += rows) {
+    rows = prompt - at < chunk ? prompt - at : chunk;
+    assert(!f->step(at, rows, at + rows == prompt));
+  }
+  for (uint32_t at = prompt; at + 1 < prompt + tokens; ++at)
+    assert(!f->step(at, 1, f->decode));
+  uint64_t bytes = f->pool->bytes;
+  assert(bytes == b.bytes);
+  qd_scratch_free(f->pool);
+  return bytes;
+}
+
+// A step asks for nothing past what the first step with its rows and its
+// split took, wherever it starts. splits: the distinct splits to find.
+static void position(const family *f, uint32_t capacity, uint32_t splits) {
+  enum { SPLITS = 8 };
+  static const uint32_t prefill[] = {9, 32, 33, 452, 2048};
+  for (uint32_t i = 0; i < 8 + sizeof prefill / sizeof *prefill; ++i) {
+    uint32_t rows = i < 8 ? i + 1 : prefill[i - 8];
+    qd_scratch_pool pools[SPLITS];
+    backend b[SPLITS];
+    uint32_t split[SPLITS], seen = 0;
+    // Every start past the last split's threshold, then a few to the end.
+    for (uint32_t start = 0; start + rows <= capacity;
+         start += rows > 8 ? 2039 : start < 16500 ? 1 : 997) {
+      uint32_t parts = f->parts(start, rows), at = 0;
+      while (at < seen && split[at] != parts)
+        ++at;
+      if (at == seen) {
+        assert(seen < SPLITS);
+        split[seen++] = parts;
+        pools[at] = pool(f, &b[at]);
+      }
+      uint32_t calls = b[at].calls;
+      *f->pool = pools[at];
+      assert(!f->step(start, rows, i < 8 ? f->decode : 1));
+      pools[at] = *f->pool;
+      assert(!calls || b[at].calls == calls);
+    }
+    assert(seen == (rows > 8 ? 1 : splits));
+    for (uint32_t at = 0; at < seen; ++at)
+      qd_scratch_free(&pools[at]);
+  }
+  *f->pool = (qd_scratch_pool){0};
+}
+
+// ---- Nemotron-H -----------------------------------------------------------------
+
+// Nemotron 3.5 Lightning 30B-A3B.
+static const char lightning[] =
+    "{\"model_type\":\"nemotron_h\",\"hybrid_override_pattern\":"
+    "\"MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME\",\"hidden_size\":2688,"
+    "\"vocab_size\":131072,\"num_attention_heads\":32,\"num_key_value_heads\":2,"
+    "\"head_dim\":128,\"mamba_num_heads\":64,\"mamba_head_dim\":64,\"n_groups\":8,"
+    "\"ssm_state_size\":128,\"conv_kernel\":4,\"n_routed_experts\":128,"
+    "\"num_experts_per_tok\":6,\"moe_intermediate_size\":1856,"
+    "\"moe_shared_expert_intermediate_size\":3712,\"n_shared_experts\":1,"
+    "\"layer_norm_epsilon\":1e-5,\"routed_scaling_factor\":2.5,\"use_conv_bias\":true,"
+    "\"eos_token_id\":[2,11],\"quantization\":{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}}";
+
+static void nemotron_h(void) {
+  nh_graph *g = nemotron = calloc(1, sizeof *g);
+  assert(g && !nh_config_load(config("nemotron", lightning), &g->c, error, sizeof error));
+  remove_config("nemotron");
+  g->capacity = 65536;
+  nh_graph_shape(g);
+  g->io_ids = g->dummy = g->logits = g->winners = g->token = STATE;
+  const family f = {.pool = &g->scratch, .decode = 1, .step = nemotron_step,
+                    .parts = nemotron_parts};
+
+  // One row at position 0 takes 18 buffers, created in this order (the sizes
+  // are worked out in tests/scratch_pool_test.c, whose replay of these
+  // requests this builder must match): four residuals; Mamba's in_proj, conv,
+  // y, gn and out_proj; MoE's ids, wts, mid, sh_up, act and sh_down (routed
+  // reuses out_proj's); attention's k, v and four parts (q, att and o reuse).
+  static const uint64_t row[] = {5376, 5376, 5376, 5376, 20608, 12288, 8192, 8192, 5376,
+                                 64,   64,   22272, 7424, 7424, 5376,  512,  512,  66560};
+  backend b;
+  g->scratch = pool(&f, &b);
+  assert(!nemotron_step(0, 1, 1));
+  assert(b.calls == 18 && !memcmp(b.size, row, sizeof row) && g->scratch.bytes == 186368);
+  assert(!nemotron_step(1, 1, 1) && b.calls == 18); // the next ID takes the same buffers
+  qd_scratch_free(&g->scratch);
+
+  g->scratch = pool(&f, &b);
+  assert(!nemotron_step(0, 40, 0));
+  assert(b.calls == 24 && g->scratch.bytes == 82917568);
+  qd_scratch_free(&g->scratch);
+
+  // A whole chunk, then decoding from its end: eight attention parts, and
+  // only the head's buffer has a size both graphs use.
+  g->scratch = pool(&f, &b);
+  assert(!nemotron_step(0, 2048, 1));
+  assert(b.calls == 24 && g->scratch.bytes == 495117056);
+  assert(!nemotron_step(2048, 1, 1));
+  assert(b.calls == 24 + 18 - 1 && g->scratch.bytes == 495117056 + 186368 + 66560 - 5376);
+  // The engine's limit stops the graph that passes it.
+  g->scratch.limit = g->scratch.bytes;
+  assert(nemotron_step(0, 452, 1) == -1 && !strcmp(g->error, "scratch limit exceeded"));
+  qd_scratch_free(&g->scratch);
+
+  // quench-generate, 64 output IDs: 8 prompt IDs, then 2,500 in chunks of
+  // 2,048 and 452 rows (scratch_bytes as the engine reported them).
+  assert(generation(&f, 8, 64, 8) == 1676672);
+  assert(generation(&f, 2500, 64, 2048) == 666924224);
+  // Each distinct chunk length adds its own sizes: the 452-row remainder is
+  // 171,559,616 bytes on top of the whole chunk's.
+  assert(generation(&f, 2048, 1, 2048) == 495117056);
+  assert(generation(&f, 2500, 1, 2048) == 495117056 + 171559616);
+
+  assert(nemotron_parts(0, 1) == 4 && nemotron_parts(1023, 1) == 8 &&
+         nemotron_parts(4095, 1) == 32 && nemotron_parts(16383, 1) == 64 &&
+         nemotron_parts(0, 9) == 0);
+  position(&f, 65536, 4);
+  g->kv_cache_q4 = 1; // NVFP4 rows: the fused kernel at every position
+  position(&f, 65536, 1);
+  free(g);
+}
+
+// ---- Qwen3.5 --------------------------------------------------------------------
+
+static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int tied,
+                          uint64_t short_bytes, uint64_t long_bytes) {
+  char body[1024];
+  snprintf(body, sizeof body,
+           "{\"model_type\":\"qwen3_5\",\"tie_word_embeddings\":%s,\"text_config\":{"
+           "\"model_type\":\"qwen3_5_text\",\"num_hidden_layers\":32,"
+           "\"full_attention_interval\":4,\"linear_conv_kernel_dim\":4,"
+           "\"linear_num_key_heads\":16,\"linear_key_head_dim\":128,"
+           "\"linear_num_value_heads\":32,\"linear_value_head_dim\":128,"
+           "\"num_key_value_heads\":4,\"num_attention_heads\":16,\"head_dim\":256,"
+           "\"vocab_size\":248320,\"hidden_size\":%u,\"intermediate_size\":%u,"
+           "\"eos_token_id\":248044,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":%s,"
+           "\"rope_parameters\":{\"rope_theta\":10000000,\"partial_rotary_factor\":0.25}}}",
+           tied ? "true" : "false", hidden, inter, tied ? "true" : "false");
+  q35_forward *g = qwen35 = calloc(1, sizeof *g);
+  const char *dir = config(name, body);
+  assert(g && !q35_config_load(dir, &g->c, error, sizeof error) &&
+         !q35_loop_load(dir, 0, &g->loop, error, sizeof error));
+  remove_config(name);
+  g->visit_count = q35_visits(&g->c, &g->loop, g->visits);
+  assert(g->visit_count == 32);
+  g->capacity = 65536;
+  g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
+  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts};
+  assert(generation(&f, 8, 64, 8) == short_bytes);
+  assert(generation(&f, 2500, 64, 2048) == long_bytes);
+  // The decode step's sizes are the same after any prompt.
+  assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
+  position(&f, 65536, 1);
+  free(g);
+}
+
+// ---- Inkling-2 ------------------------------------------------------------------
+
+// Inkling-2 Mini's text_config.
+static const char mini[] =
+    "{\"model_type\":\"inkling2_loop\",\"text_config\":{\"hidden_size\":2304,"
+    "\"num_hidden_layers\":24,\"vocab_size\":201024,\"unpadded_vocab_size\":200058,"
+    "\"num_attention_heads\":24,\"num_key_value_heads\":8,\"head_dim\":128,\"d_rel\":16,"
+    "\"rel_extent\":1024,\"q_bias\":false,\"o_bias\":false,\"log_scaling_n_floor\":8192,"
+    "\"log_scaling_alpha\":0.1,\"rms_norm_eps\":1e-6,\"use_value_norm_no_gamma\":true,"
+    "\"qk_l2_clip_threshold\":22.627416997969522,\"rel_l2_clip_threshold\":8,"
+    "\"local_layer_ids\":[0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22],"
+    "\"sconv_kernel_size\":4,\"final_logit_softcapping\":30,\"swa_head_dim\":128,"
+    "\"swa_num_attention_heads\":24,\"swa_num_key_value_heads\":8,"
+    "\"sliding_window_size\":1024,\"n_layers_per_attn_res_block\":6,"
+    "\"attn_res_normalize_values\":true,\"n_routed_experts\":128,"
+    "\"num_experts_per_tok\":8,\"n_shared_experts\":0,\"intermediate_size\":1152,"
+    "\"mlp_gate_softcap\":4,\"mlp_up_softcap\":25,\"route_scale\":8,\"use_gate_bias\":true,"
+    "\"loop_config\":{\"core_start\":6,\"core_end\":18,\"num_passes\":3,\"gate_rank\":64,"
+    "\"is_varloop\":false}}}";
+
+static ink_graph *inkling_graph(const char *dir, uint32_t chunk, uint32_t capacity) {
+  ink_config c;
+  ink_graph *g = calloc(1, sizeof *g);
+  assert(g && !ink_config_load(&c, dir, chunk, error, sizeof error));
+  ink_graph_configure(g, &c);
+  g->capacity = capacity;
+  g->io_ids = g->dummy = g->logits_buf = g->vocab_token = g->vocab_winners = g->vocab_seen =
+      g->topk_p1_vals = g->topk_p1_ids = g->topk_p1_bad = g->topk_vals = g->topk_ids =
+          g->topk_meta = STATE;
+  return g;
+}
+
+static void inkling2(void) {
+  const char *dir = config("inkling", mini);
+  // quench-generate --mtp 0 (no drafter, one row a step), which prewarms the
+  // one-row verify graph and sizes the sliding caches by its chunk.
+  static const struct {
+    uint32_t prompt, chunk;
+    uint64_t bytes;
+  } runs[] = {{8, 8, 2455040}, {2500, 2048, 709890048}};
+  for (uint32_t i = 0; i < 2; ++i) {
+    ink_graph *g = inkling = inkling_graph(dir, runs[i].chunk, runs[i].prompt + 63);
+    const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2, .prewarm = 1,
+                      .step = inkling_step, .parts = ink_graph_parts};
+    assert(generation(&f, runs[i].prompt, 64, runs[i].chunk) == runs[i].bytes);
+    free(g);
+  }
+  assert(ink_graph_parts(255, 1) == 0 && ink_graph_parts(256, 1) == 8 &&
+         ink_graph_parts(511, 1) == 16 && ink_graph_parts(4095, 1) == 32 &&
+         ink_graph_parts(16383, 1) == 64 && ink_graph_parts(248, 8) == 0 &&
+         ink_graph_parts(249, 8) == 8 && ink_graph_parts(4096, 9) == 0);
+  ink_graph *g = inkling = inkling_graph(dir, 2048, 65536);
+  remove_config("inkling");
+  const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2,
+                    .step = inkling_step, .parts = ink_graph_parts};
+  position(&f, 65536, 5);
+  g->kv_cache_q4 = 1;
+  position(&f, 65536, 5);
+  free(g);
+}
+
+int main(void) {
+  assert(mkdtemp(root));
+  nemotron_h();
+  qwen35_family("qwen35-4b", 2560, 9216, 1, 1313920, 374229632); // Qwen3.5 4B
+  qwen35_family("dust-9b", 4096, 12288, 0, 1645696, 466426496);  // Dust 9B
+  inkling2();
+  assert(!rmdir(root));
+  puts("graph scratch: ok");
+  return 0;
+}

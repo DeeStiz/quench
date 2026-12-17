@@ -103,6 +103,18 @@ build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_poo
 scratch-pool-test: build/scratch_pool_test
 	build/scratch_pool_test
 
+# The adapters' graph builders, which quench check runs for scratch, against
+# the bytes their engines reported.
+GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o checkpoint.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_config.o \
+  inkling2_graph.o inkling2_config.o)
+build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+
+.PHONY: graph-scratch-test
+graph-scratch-test: build/graph_scratch_test
+	build/graph_scratch_test
+
 # The selector test links the native drafter with Darwin dead stripping.
 build/verify_width_test: $(OBJ)/tests/verify_width_test.o
 	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
@@ -145,10 +157,12 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/scratch_pool_test
+test: build/quench build/stdbit_test build/hardware_test build/scratch_pool_test \
+    build/graph_scratch_test
 	build/stdbit_test
 	build/hardware_test
 	build/scratch_pool_test
+	build/graph_scratch_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/tool_timing_test.py
