@@ -78,7 +78,11 @@ static int qwen35_step(uint32_t start, uint32_t rows, int head) {
 }
 static int inkling_step(uint32_t start, uint32_t rows, int head) {
   uint32_t count;
-  return ink_graph_forward(inkling, start, rows, head, 0, 0, ops, INK_MAX_OPS, &count);
+  // With a drafter, prefill steps capture and commit its taps and verify
+  // steps capture them, as src/inkling2.c runs them.
+  int flags = !inkling->drafter ? 0 : head == 2 ? 1 : 1 | 2;
+  return ink_graph_forward(inkling, start, rows, head, head == 2 && rows > 1, flags, ops,
+                           INK_MAX_OPS, &count);
 }
 static int nemotron_prime(uint32_t chunk) {
   return nh_graph_prime(nemotron, chunk, ops, NH_MAX_OPS);
@@ -215,7 +219,8 @@ static uint64_t open_engine(const family *f, backend *b, uint32_t chunk, uint32_
 // 6,000 IDs, each with 1 to 64 decode steps, then every chunk length from 9
 // rows to the chunk in ascending and in descending order (the order that
 // grew a pool without a whole chunk first the most), each with two decode
-// steps. Returns the open engine's bytes.
+// steps, then short prefills and decode steps at late positions. Returns the
+// open engine's bytes.
 static uint64_t long_lived(const char *name, const family *f, uint32_t chunk, uint32_t verify) {
   backend b;
   uint64_t whole = open_engine(f, &b, chunk, verify), opened = f->pool->bytes;
@@ -227,6 +232,16 @@ static uint64_t long_lived(const char *name, const family *f, uint32_t chunk, ui
     request(f, i, chunk, 2, verify);
   for (uint32_t i = chunk; i >= 9; --i)
     request(f, i, chunk, 2, verify);
+  // Short suffixes and decode steps across every attention split up to the
+  // capacity (65,536 positions here): a reused conversation prefills a few
+  // new IDs at a late position.
+  static const uint32_t late[] = {250, 300, 600, 1100, 4200, 17000, 40000, 65400};
+  for (uint32_t i = 0; i < sizeof late / sizeof *late; ++i)
+    for (uint32_t rows = 1; rows <= 12; ++rows) {
+      assert(!f->step(late[i], rows, 1));
+      for (uint32_t at = late[i] + rows, n = 0; n < 4; ++n, ++at)
+        assert(!f->step(at, verify > 1 ? 1 + replay_pick(verify) : 1, f->decode));
+    }
   if (getenv("GRAPH_SCRATCH_STATS"))
     printf("%-10s whole chunk %llu, opened %llu, 50 prompts %llu, every length %llu (%u buffers)\n",
            name, (unsigned long long)whole, (unsigned long long)opened,
@@ -311,7 +326,12 @@ static void nemotron_h(void) {
   assert(generation(&f, 2048, 1, 2048) == 495117056);
   assert(generation(&f, 2500, 1, 2048) == 495117056);
 
-  long_lived("nemotron", &f, 2048, 1);
+  // The server's chunk with either KV format, and the engines' default.
+  assert(long_lived("nemotron", &f, 2048, 1) == 495117056);
+  g->kv_cache_q4 = 1;
+  assert(long_lived("nemotron q4", &f, 2048, 1) == 495117056);
+  g->kv_cache_q4 = 0;
+  long_lived("nemotron", &f, 512, 1);
   assert(nemotron_parts(0, 1) == 4 && nemotron_parts(1023, 1) == 8 &&
          nemotron_parts(4095, 1) == 32 && nemotron_parts(16383, 1) == 64 &&
          nemotron_parts(0, 9) == 0);
@@ -378,7 +398,8 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   assert(generation(&f, 2500, 64, 2048) == long_bytes);
   // The decode step's sizes are the same after any prompt.
   assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
-  long_lived(name, &f, 2048, 1);
+  assert(long_lived(name, &f, 2048, 1) == long_bytes);
+  long_lived(name, &f, 512, 1);
   position(&f, 65536, 1);
   free(g);
 }
@@ -458,6 +479,7 @@ static void sabi_loopres(void) {
   // A step's requests do not depend on where it starts.
   assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
   long_lived("sabi", &f, 2048, 1);
+  long_lived("sabi", &f, 512, 1);
   position(&f, 65536, 1);
   free(g);
 }
@@ -481,6 +503,18 @@ static const char mini[] =
     "\"mlp_gate_softcap\":4,\"mlp_up_softcap\":25,\"route_scale\":8,\"use_gate_bias\":true,"
     "\"loop_config\":{\"core_start\":6,\"core_end\":18,\"num_passes\":3,\"gate_rank\":64,"
     "\"is_varloop\":false}}}";
+
+// A drafter whose ops are left out: they take no pool scratch.
+static int no_capture(void *context, uint32_t x, uint32_t rows, uint32_t tap, qd_op *list,
+                      uint32_t *count, uint32_t max) {
+  (void)context, (void)x, (void)rows, (void)tap, (void)list, (void)count, (void)max;
+  return 0;
+}
+static int no_commit(void *context, uint32_t start, uint32_t rows, int skip_local,
+                     qd_op *list, uint32_t *count, uint32_t max) {
+  (void)context, (void)start, (void)rows, (void)skip_local, (void)list, (void)count, (void)max;
+  return 0;
+}
 
 static ink_graph *inkling_graph(const char *dir, uint32_t chunk, uint32_t capacity) {
   ink_config c;
@@ -515,6 +549,29 @@ static void inkling2(void) {
          ink_graph_parts(511, 1) == 16 && ink_graph_parts(4095, 1) == 32 &&
          ink_graph_parts(16383, 1) == 64 && ink_graph_parts(248, 8) == 0 &&
          ink_graph_parts(249, 8) == 8 && ink_graph_parts(4096, 9) == 0);
+  // The server's engine verifies up to eight rows and prewarms them at open,
+  // with copied drafts or with a DSpark drafter (whose ops take no scratch;
+  // its taps are the ones Inkling-2 Mini's sidecar names, the last on the
+  // final norm), at the default chunk of 1,024 rows and at 512 and 2,048,
+  // with either KV format.
+  static const uint32_t taps[] = {12, 24, 36, 48};
+  const ink_drafter stub = {.taps = 4, .tap_visits = taps, .capture = no_capture,
+                            .commit = no_commit};
+  for (uint32_t chunk = 512; chunk <= 2048; chunk *= 2)
+    for (int q4 = 0; q4 < 2; ++q4)
+      for (int drafts = 0; drafts < 2; ++drafts) {
+        ink_graph *served = inkling = inkling_graph(dir, chunk, 65536);
+        served->kv_cache_q4 = q4;
+        served->drafter = drafts ? &stub : NULL;
+        const family f = {.pool = &served->scratch, .create_first = 1, .decode = 2,
+                          .prewarm = 1, .step = inkling_step, .parts = ink_graph_parts,
+                          .prime = inkling_prime};
+        char name[32];
+        snprintf(name, sizeof name, "ink %u%s%s", chunk, q4 ? " q4" : "", drafts ? " ds" : "");
+        uint64_t bytes = long_lived(name, &f, chunk, 8);
+        assert(chunk != 2048 || drafts || bytes == 578851904);
+        free(served);
+      }
   ink_graph *g = inkling = inkling_graph(dir, 2048, 65536);
   remove_config("inkling");
   const family f = {.pool = &g->scratch, .create_first = 1, .decode = 2,
@@ -557,10 +614,6 @@ static void inkling2(void) {
   g->sampling = 0;
   g->sample = (qd_engine_sampling){0};
 
-  // The server's engine verifies up to eight rows and prewarms them at open.
-  const family served = {.pool = &g->scratch, .create_first = 1, .decode = 2, .prewarm = 1,
-                         .step = inkling_step, .parts = ink_graph_parts, .prime = inkling_prime};
-  long_lived("inkling", &served, 2048, 8);
   position(&f, 65536, 5);
   g->kv_cache_q4 = 1;
   position(&f, 65536, 5);
