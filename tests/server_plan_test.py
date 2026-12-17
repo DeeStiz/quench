@@ -296,6 +296,17 @@ class ServerPlanFlag(unittest.TestCase):
             flag = (flag,) if isinstance(flag, str) else flag
             out, r = self.server(QWEN4, "--kv-cache", "nvfp4", *flag, *mac)
             self.assertEqual(out["models"][0]["capacity"], 65536, flag)
+        # Without --kv-cache, QUENCH_KV_CACHE=nvfp4 selects NVFP4 for Qwen4 and
+        # with it the 131,072-position default; unset, BF16 and 65,536.
+        env = dict(os.environ, QUENCH_KV_CACHE="nvfp4")
+        out, r = self.server(QWEN4, *mac, env=env)
+        self.assertEqual((out["models"][0]["kv"], out["models"][0]["capacity"]), ("nvfp4", 131072))
+        env.pop("QUENCH_KV_CACHE")
+        out, r = self.server(QWEN4, *mac, env=env)
+        self.assertEqual((out["models"][0]["kv"], out["models"][0]["capacity"]), ("bf16", 65536))
+        # No GPU family given: the earlier rule needs a known Apple 10 GPU.
+        out, r = self.server(QWEN4, "--kv-cache", "nvfp4", "--plan", "--plan-memory-gib", 64)
+        self.assertEqual(out["models"][0]["capacity"], 65536)
 
 
 if __name__ == "__main__":

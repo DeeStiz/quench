@@ -3053,13 +3053,14 @@ int main(int argc, char **argv) {
   if (!cfg.plan_only && (cfg.plan_memory_gib > 0 || cfg.plan_gpu_family))
     return usage_exit("--plan-memory-gib and --plan-gpu-family require --plan");
   // This Mac's memory and Metal limits (no stage device, nothing allocated),
-  // or the Mac --plan was asked to assume.
-  qd_hardware hardware;
-  int hardware_known;
+  // or the Mac --plan was asked to assume. A Decision-only server has no LLM
+  // to plan and still starts without touching Metal.
+  qd_hardware hardware = {0};
+  int hardware_known = 0;
   if (cfg.plan_memory_gib > 0) {
     qd_hardware_assume(&hardware, (uint64_t)(cfg.plan_memory_gib * (double)(1ull << 30)));
     hardware_known = 1;
-  } else {
+  } else if (cfg.model_count) {
     hardware_known = !qd_hardware_probe(&hardware);
   }
   if (cfg.plan_gpu_family)
