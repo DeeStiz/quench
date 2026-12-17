@@ -24,12 +24,16 @@ static int usage(FILE *out, int status) {
   fputs("usage: quench check MODEL [--capacity N] [--chunk N] [--kv-cache bf16|nvfp4]\n"
         "                    [--mtp N] [--dflash DIR] [--no-dspark] [--plain]\n"
         "                    [--prompt N [--tokens N]]\n"
+        "                    [--expert-bits B] [--rest-bits B] [--no-vision] [--no-mtp]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
         "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory\n"
         "  and Apple GPU family N (7 = M1, 8 = M2, 9 = M3 and M4, 10 = M5, 11 = M6).\n"
         "  --prompt plans the graph scratch of one request of N prompt IDs (and --tokens\n"
         "  output IDs, 1 by default) on a fresh engine, as quench-generate reports it.\n"
         "  --plain plans decoding without drafts, as quench-generate --mtp 0 runs it.\n"
+        "  --expert-bits and --rest-bits plan a requantised Mistral 5 NemoChonk: routed\n"
+        "  experts and the other large matrices at B effective bits per weight, scales\n"
+        "  included; --no-vision and --no-mtp drop its vision encoder and MTP head.\n"
         "  Exit status: 0 fits, 1 does not fit or this GPU cannot run Quench,\n"
         "  2 usage or an option the family rejects, 3 unsupported or unreadable model.\n",
         out);
@@ -41,6 +45,16 @@ static int parse_gib(const char *s, double *out) {
   char *end;
   double v = strtod(s, &end);
   if (!*s || *end || !isfinite(v) || v < 0.0625 || v > 16384)
+    return 0;
+  *out = v;
+  return 1;
+}
+
+// Effective bits per weight, scales included: 1 to 16.
+static int parse_bits(const char *s, double *out) {
+  char *end;
+  double v = strtod(s, &end);
+  if (!*s || *end || !isfinite(v) || v < 1 || v > 16)
     return 0;
   *out = v;
   return 1;
@@ -152,10 +166,12 @@ static uint64_t safetensors_bytes(const char *dir) {
 
 // An unsupported model: what it resembles and whether its weights would fit.
 static int unsupported(const char *dir, const char *reason, const qd_hardware *hw, int json) {
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", dir);
-  json_t *config = json_load_file(path, 0, NULL);
-  const char *type = json_string_value(json_object_get(config, "model_type"));
+  int consolidated;
+  char ignored[512];
+  json_t *config = qd_load_model_config(dir, &consolidated, ignored, sizeof ignored);
+  // A Mistral consolidated params.json has no model_type of its own.
+  const char *type = consolidated ? qd_consolidated_model_type(config)
+                                  : json_string_value(json_object_get(config, "model_type"));
   const char *text_type = json_string_value(
       json_object_get(json_object_get(config, "text_config"), "model_type"));
   const char *relation = NULL;
@@ -218,7 +234,7 @@ static void print_plan(const qd_memory_plan *p) {
 
 static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
                        const qd_gpu_support *gpu, uint32_t fits, uint32_t tight,
-                       const qd_hardware *hw, const qd_plan_options *o) {
+                       const qd_hardware *hw, const qd_plan_options *o, json_t *variants) {
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
       "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
@@ -240,9 +256,67 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
       (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
       (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
       hw->measured, "simulated", hw->simulated, "gpu", hw->gpu);
+  if (out && variants)
+    json_object_set(out, "variants", variants);
   if (out)
     json_dumpf(out, stdout, JSON_COMPACT), puts("");
   json_decref(out);
+}
+
+// Mistral 5 NemoChonk: the stored checkpoint and requantised variants side by
+// side, each at the requested settings, with its verdict and longest context.
+// The requantised sizes are estimates from the tensor list (mistral5_config.c).
+typedef struct {
+  const char *label;
+  qd_plan_requant q;
+} m5_variant;
+
+static const m5_variant k_m5_variants[] = {
+    {"as stored: MXFP4 experts, BF16 rest, vision, MTP", {0, 0, 0, 0}},
+    {"experts 4.25, rest 4, no vision, no MTP", {4.25, 4, 1, 1}},
+    {"experts 3, rest 4, MTP", {3, 4, 1, 0}},
+    {"experts 2.5, rest 4, no vision, no MTP", {2.5, 4, 1, 1}},
+    {"experts 2.5, rest 4, MTP", {2.5, 4, 1, 0}},
+    {"experts 2.5, rest 4, vision, MTP", {2.5, 4, 0, 0}},
+    {"experts 2, rest 4, vision, MTP", {2, 4, 0, 0}},
+};
+
+static json_t *mistral5_variants(qd_plan_context *c, const qd_plan_options *o,
+                                 const qd_hardware *hw, int json) {
+  json_t *list = json ? json_array() : NULL;
+  if (!json)
+    printf("  Variants at these settings (requantised sizes are estimates; bits per weight\n"
+           "  include scales):\n"
+           "    %8s %8s  %-12s %9s  %s\n",
+           "weights", "total", "verdict", "context", "variant");
+  for (size_t i = 0; i < sizeof k_m5_variants / sizeof *k_m5_variants; ++i) {
+    qd_plan_options v = *o;
+    v.requant = k_m5_variants[i].q;
+    v.prompt = v.tokens = 0;
+    qd_memory_plan p;
+    char error[256];
+    if (qd_plan_eval(c, &v, &p, error, sizeof error))
+      continue;
+    qd_fit fit = qd_plan_fit(&p, hw);
+    uint32_t longest = qd_plan_max_capacity(c, &v, hw, QD_FIT_YES);
+    if (json) {
+      json_array_append_new(
+          list, json_pack("{s:s,s:f,s:f,s:b,s:b,s:I,s:I,s:I,s:s,s:I}", "variant",
+                          k_m5_variants[i].label, "expert_bits", v.requant.expert_bits,
+                          "rest_bits", v.requant.rest_bits, "vision", !v.requant.no_vision,
+                          "mtp", !v.requant.no_mtp, "weights", (json_int_t)p.weights,
+                          "draft_weights", (json_int_t)p.draft_weights, "total",
+                          (json_int_t)p.total, "fit", qd_fit_name(fit), "max_capacity_fits",
+                          (json_int_t)longest));
+    } else {
+      char context[32];
+      snprintf(context, sizeof context, "%u", longest);
+      printf("    %8.2f %8.2f  %-12s %9s  %s\n",
+             (double)(p.weights + p.draft_weights) / GiB, (double)p.total / GiB,
+             qd_fit_name(fit), longest ? context : "-", k_m5_variants[i].label);
+    }
+  }
+  return list;
 }
 
 // A Qwen3-TTS checkpoint: a speech model for the server's voice lane, not a
@@ -330,6 +404,10 @@ int quench_check_main(int argc, char **argv) {
       o.no_dspark = 1;
     else if (!strcmp(a, "--plain"))
       o.plain = 1;
+    else if (!strcmp(a, "--no-vision"))
+      o.requant.no_vision = 1;
+    else if (!strcmp(a, "--no-mtp"))
+      o.requant.no_mtp = 1;
     else if (!v)
       return usage(stderr, 2);
     else if (!strcmp(a, "--capacity") && !parse_uint(v, UINT32_MAX, &o.capacity))
@@ -346,6 +424,10 @@ int quench_check_main(int argc, char **argv) {
       o.kv_nvfp4 = !strcmp(v, "nvfp4"), ++i;
     else if (!strcmp(a, "--dflash"))
       o.dflash_dir = v, ++i;
+    else if (!strcmp(a, "--expert-bits") && parse_bits(v, &o.requant.expert_bits))
+      ++i;
+    else if (!strcmp(a, "--rest-bits") && parse_bits(v, &o.requant.rest_bits))
+      ++i;
     else if (!strcmp(a, "--memory-gib") && parse_gib(v, &memory_gib))
       ++i;
     else if (!strcmp(a, "--gpu-family") && !parse_uint(v, 64, &family))
@@ -400,13 +482,19 @@ int quench_check_main(int argc, char **argv) {
   any.prompt = any.tokens = 0;
   uint32_t fits = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
   uint32_t tight = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
+  int m5 = p.arch == QD_ARCH_MISTRAL5;
   if (json) {
-    print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o);
+    json_t *variants = m5 ? mistral5_variants(c, &o, &hw, 1) : NULL;
+    print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o, variants);
+    json_decref(variants);
   } else {
     const qd_model_family *f = qd_family(p.arch);
     char caps[256];
     capability_list(qd_capabilities(p.arch), caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
+    if (m5)
+      printf("  No engine in this build yet: the reader, tokenizer, chat format and this\n"
+             "  plan come first (docs/nemochonk.md). The plan is an uncalibrated estimate.\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)
@@ -438,6 +526,8 @@ int quench_check_main(int argc, char **argv) {
              p.kv_nvfp4 || !(qd_capabilities(p.arch) & QD_CAP_NVFP4)
                  ? ""
                  : "; try --kv-cache nvfp4");
+    if (m5)
+      mistral5_variants(c, &o, &hw, 0);
   }
   qd_plan_close(c);
   return fit == QD_FIT_NO || gpu.status == QD_GPU_UNSUPPORTED;

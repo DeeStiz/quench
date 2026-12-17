@@ -21,6 +21,14 @@ static qd_arch detect(const char *config) {
   return f ? f->arch : QD_ARCH_UNKNOWN;
 }
 
+static qd_arch detect_params(const char *params) {
+  json_t *j = json_loads(params, 0, NULL);
+  assert(j);
+  const qd_model_family *f = qd_family_match_params(j);
+  json_decref(j);
+  return f ? f->arch : QD_ARCH_UNKNOWN;
+}
+
 static qd_arch chat_family(const char *config) {
   json_t *j = json_loads(config, 0, NULL);
   assert(j);
@@ -64,6 +72,10 @@ int main(void) {
   assert(detect("{\"model_type\":\"gemma4_unified\",\"text_config\":{\"model_type\":\"gemma4_unified_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":\"gemma4_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
+  // Mistral consolidated checkpoints are matched from params.json, by the
+  // model_type vLLM derives (a hybrid pattern with a gdp block).
+  assert(detect_params("{\"hybrid_layer_pattern\":\"M-*E\",\"gdp\":{\"n_heads\":24},"
+                       "\"dim\":3072}") == QD_ARCH_MISTRAL5);
 
   assert(qd_is_dust(NULL, "/models/dust-research-v1-9b/"));
   assert(qd_is_dust(NULL, "models--Sandflow--dust-research-v1-9b/snapshots/abc"));
@@ -89,6 +101,19 @@ int main(void) {
   };
   for (size_t i = 0; i < sizeof unclaimed / sizeof *unclaimed; ++i)
     assert(detect(unclaimed[i]) == QD_ARCH_UNKNOWN);
+  // A config.json never claims the params.json-only family, and other
+  // Mistral consolidated layouts (Large 3/4: MoE and MLA, no gdp) are not it.
+  assert(detect("{\"model_type\":\"mistral_large5\"}") == QD_ARCH_UNKNOWN);
+  const char *unclaimed_params[] = {
+      "{\"dim\":7168,\"moe\":{\"num_experts\":128},\"q_lora_rank\":1536}",
+      "{\"hybrid_layer_pattern\":\"M-*E\",\"gdp\":{}}",
+      "{\"hybrid_layer_pattern\":\"\",\"gdp\":{\"n_heads\":24}}",
+      "{\"gdp\":{\"n_heads\":24}}",
+      "{\"model_type\":\"mistral_large5\"}",
+      "{}",
+  };
+  for (size_t i = 0; i < sizeof unclaimed_params / sizeof *unclaimed_params; ++i)
+    assert(detect_params(unclaimed_params[i]) == QD_ARCH_UNKNOWN);
 
   // 4. Chat formats: families speak their own; fish_omni borrows Qwen3.5's;
   // plain text encoders get none.
@@ -100,6 +125,8 @@ int main(void) {
   // 5. Tokenizer quirks belong to exactly the families that need them.
   assert(qd_family(QD_ARCH_GEMMA4)->tokenizer_quirks == QD_TOK_GEMMA_BPE);
   assert(qd_family(QD_ARCH_NEMOTRON_H)->tokenizer_quirks == QD_TOK_NEMOTRON_H);
+  assert(qd_family(QD_ARCH_MISTRAL5)->tokenizer_quirks == QD_TOK_TEKKEN &&
+         qd_family(QD_ARCH_MISTRAL5)->consolidated);
   assert(!qd_family(QD_ARCH_QWEN4)->tokenizer_quirks &&
          !qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
          !qd_family(QD_ARCH_INKLING2)->tokenizer_quirks);

@@ -118,6 +118,25 @@ static const qd_provider_policy k_policies[] = {
         .plain_top_k = 64u,
         .plain_presence = 0.0f,
     },
+    {
+        // No engine yet (docs/nemochonk.md). Effort names follow the server's
+        // mapping (medium -> high, max -> xhigh, which the chat format writes
+        // as "max"); sampling is provisional until the model card says more.
+        .arch = QD_ARCH_MISTRAL5,
+        .display_name = "Mistral 5 NemoChonk",
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 65536,
+        .preserves_thinking_by_default = 1,
+        .think_temp = 0.7f,
+        .think_top_p = 0.95f,
+        .think_top_k = 0u,
+        .think_presence = 0.0f,
+        .plain_temp = 0.7f,
+        .plain_top_p = 0.95f,
+        .plain_top_k = 0u,
+        .plain_presence = 0.0f,
+    },
 };
 
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {

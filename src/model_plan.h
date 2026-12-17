@@ -13,6 +13,15 @@
 
 // Engine settings to plan for. Zero (or -1 where noted) means the default
 // quench-server uses for the family (src/provider_policy.c).
+// A requantised variant of a checkpoint (Mistral 5 NemoChonk only): routed
+// experts and the other large matrices at the given effective bits per
+// weight, scales included (0 keeps them as stored), and the vision encoder
+// and MTP head dropped. All zero plans the checkpoint as stored.
+typedef struct {
+  double expert_bits, rest_bits;
+  int no_vision, no_mtp;
+} qd_plan_requant;
+
 typedef struct {
   uint32_t capacity;      // positions held: prompt plus output
   uint32_t chunk;         // prefill rows per step
@@ -28,6 +37,7 @@ typedef struct {
   // then tokens output IDs (0 for 1). With prompt 0, scratch is for whole
   // chunks and every decode step up to capacity (docs/memory-planning.md).
   uint32_t prompt, tokens;
+  qd_plan_requant requant;
 } qd_plan_options;
 
 // Bytes as Metal counts them (MTLDevice.currentAllocatedSize): file-mapped

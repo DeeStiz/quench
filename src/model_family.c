@@ -3,9 +3,11 @@
 
 #include <jansson.h>
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 const char QD_ABSENT[] = "";
 
@@ -89,6 +91,18 @@ static const qd_model_family k_families[] = {
                         QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS,
         .tokenizer_quirks = QD_TOK_GEMMA_BPE,
     },
+    {
+        // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
+        // params.json, tekken tokenizer. Reader, tokenizer, chat format and
+        // memory plan only; no engine yet (docs/nemochonk.md).
+        .arch = QD_ARCH_MISTRAL5,
+        .name = "mistral_large5",
+        .display_name = "Mistral 5 NemoChonk",
+        MATCHES({"mistral_large5", NULL}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS,
+        .tokenizer_quirks = QD_TOK_TEKKEN,
+        .consolidated = 1,
+    },
 };
 
 // Checkpoints that reuse a family's tokenizer and chat format but run on
@@ -150,7 +164,7 @@ const qd_model_family *qd_family_match_config(const json_t *config) {
     return NULL;
   for (uint32_t i = 0; i < qd_family_count(); ++i) {
     const qd_model_family *f = &k_families[i];
-    for (uint32_t j = 0; j < f->match_count; ++j) {
+    for (uint32_t j = 0; !f->consolidated && j < f->match_count; ++j) {
       const qd_family_match *m = &f->matches[j];
       if (field_matches(m->model_type, mt) &&
           field_matches(m->text_model_type, tmt))
@@ -158,6 +172,53 @@ const qd_model_family *qd_family_match_config(const json_t *config) {
     }
   }
   return NULL;
+}
+
+const char *qd_consolidated_model_type(const json_t *params) {
+  // vLLM: bool(hybrid_layer_pattern) and bool(gdp).
+  const json_t *pattern = json_object_get(params, "hybrid_layer_pattern");
+  const json_t *gdp = json_object_get(params, "gdp");
+  if (json_is_string(pattern) && json_string_length(pattern) && json_is_object(gdp) &&
+      json_object_size(gdp))
+    return "mistral_large5";
+  return NULL;
+}
+
+const qd_model_family *qd_family_match_params(const json_t *params) {
+  const char *mt = json_is_object(params) ? qd_consolidated_model_type(params) : NULL;
+  for (uint32_t i = 0; mt && i < qd_family_count(); ++i) {
+    const qd_model_family *f = &k_families[i];
+    for (uint32_t j = 0; f->consolidated && j < f->match_count; ++j)
+      if (field_matches(f->matches[j].model_type, mt))
+        return f;
+  }
+  return NULL;
+}
+
+json_t *qd_load_model_config(const char *directory, int *consolidated, char *error,
+                             size_t error_size) {
+  char path[4096];
+  struct stat st;
+  *consolidated = 0;
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  if (stat(path, &st) < 0 && errno == ENOENT) {
+    char params[4096];
+    snprintf(params, sizeof params, "%s/params.json", directory);
+    if (!stat(params, &st)) {
+      snprintf(path, sizeof path, "%s", params);
+      *consolidated = 1;
+    }
+  }
+  json_error_t je;
+  json_t *root = json_load_file(path, 0, &je);
+  if (!root || !json_is_object(root)) {
+    json_decref(root);
+    if (error_size)
+      snprintf(error, error_size, "cannot read %s: %s", path,
+               root ? "not an object" : je.text);
+    return NULL;
+  }
+  return root;
 }
 
 qd_arch qd_chat_family_of_config(const json_t *config) {
@@ -186,23 +247,24 @@ static void put(char *error, size_t size, size_t *n, const char *format, ...) {
 
 qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
   char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", directory);
-  json_error_t je;
-  json_t *root = json_load_file(path, 0, &je);
-  if (!root || !json_is_object(root)) {
-    json_decref(root);
-    if (error_size)
-      snprintf(error, error_size, "cannot read %s: %s", path,
-               root ? "not an object" : je.text);
+  int consolidated;
+  json_t *root = qd_load_model_config(directory, &consolidated, error, error_size);
+  if (!root)
     return QD_ARCH_UNKNOWN;
-  }
-  const qd_model_family *f = qd_family_match_config(root);
+  snprintf(path, sizeof path, "%s/%s", directory, consolidated ? "params.json" : "config.json");
+  const qd_model_family *f =
+      consolidated ? qd_family_match_params(root) : qd_family_match_config(root);
   if (!f && error_size) {
     const char *mt, *tmt;
     types_of(root, &mt, &tmt);
     size_t n = 0;
-    put(error, error_size, &n, "%s: unsupported model_type '%s'", path,
-        mt ? mt : "");
+    if (consolidated)
+      put(error, error_size, &n,
+          "%s: a Mistral consolidated checkpoint without a hybrid_layer_pattern and gdp block "
+          "(not a Mistral 5 hybrid)",
+          path);
+    else
+      put(error, error_size, &n, "%s: unsupported model_type '%s'", path, mt ? mt : "");
     if (tmt)
       put(error, error_size, &n, " (text_config '%s')", tmt);
     json_t *arches = json_object_get(root, "architectures");

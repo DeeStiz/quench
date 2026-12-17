@@ -53,6 +53,12 @@ struct qt_tokenizer {
   int hf_nfc; // QT_HF_NFC_*
   uint32_t *added_table, added_mask;
   size_t added_max_len;
+  // Mistral tekken.json (tokenizer_tekken.c): specials are IDs 0..base-1.
+  int tekken;
+  char tekken_version[8];
+  int tekken_settings;          // model_settings_builder has reasoning_effort
+  char tekken_efforts[64];      // its values, comma-separated
+  char tekken_effort_default[16];
 };
 
 typedef struct {
@@ -77,5 +83,9 @@ size_t qt_piece_end_hf(qt_text t, size_t i, int nemotron);
 int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n, qt_ids *out);
 int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
                  qt_ids *out);
+
+// Defined in tokenizer_tekken.c
+int qt_load_tekken(qt_tokenizer *t, const char *path, char *error, size_t size);
+size_t qt_piece_end_tekken(qt_text t, size_t i);
 
 #endif

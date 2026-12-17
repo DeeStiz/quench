@@ -81,3 +81,10 @@ src/qwen3_tts.h
 src/qwen3_tts_config.c
 tests/qwen3_tts_config_test.c
 mk/qwen3_tts_config.mk
+# Mistral 5 NemoChonk: params.json reader, tensor check and memory plan, with
+# its synthetic-checkpoint test (make mistral5-config-test, run by make test).
+src/mistral5_config.c
+src/mistral5_config.h
+src/plan_mistral5.c
+tests/mistral5_config_test.c
+mk/mistral5.mk

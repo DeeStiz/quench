@@ -16,7 +16,8 @@ enum { QT_SPECIALS = 276 };
 enum { QT_FORMAT_PLAIN = QD_ARCH_UNKNOWN, QT_FORMAT_QWEN4 = QD_ARCH_QWEN4,
        QT_FORMAT_INKLING2 = QD_ARCH_INKLING2,
        QT_FORMAT_NEMOTRON_H = QD_ARCH_NEMOTRON_H,
-       QT_FORMAT_QWEN35 = QD_ARCH_QWEN35, QT_FORMAT_GEMMA4 = QD_ARCH_GEMMA4 };
+       QT_FORMAT_QWEN35 = QD_ARCH_QWEN35, QT_FORMAT_GEMMA4 = QD_ARCH_GEMMA4,
+       QT_FORMAT_MISTRAL5 = QD_ARCH_MISTRAL5 };
 
 typedef struct {
   uint32_t *ids;
@@ -26,8 +27,10 @@ int qt_ids_push(qt_ids *v, uint32_t id);
 void qt_ids_free(qt_ids *v);
 
 typedef struct qt_tokenizer qt_tokenizer;
-// Auto-detects tiktoken.model (Qwen4), tokenizer.json (HuggingFace BPE) or
-// vocab.json + merges.txt (Qwen2 byte-level BPE, plain format).
+// Auto-detects tiktoken.model (Qwen4), tokenizer.json (HuggingFace BPE),
+// vocab.json + merges.txt (Qwen2 byte-level BPE, plain format) or a Mistral
+// tekken.json (specials at IDs 0-999; special names in text stay text unless
+// allow_special).
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);
@@ -46,5 +49,11 @@ const uint8_t *qt_bytes(const qt_tokenizer *t, uint32_t id, size_t *len);
 int qt_starts_special(const qt_tokenizer *t, const char *text, size_t len);
 // The ID of a special token's name, or -1.
 int32_t qt_special(const qt_tokenizer *t, const char *name);
+// Mistral tekken.json: 1 for a control ID (0 to the special count - 1).
+int qt_is_control(const qt_tokenizer *t, uint32_t id);
+// 1 when tekken.json's model_settings_builder has a reasoning_effort enum.
+int qt_tekken_settings(const qt_tokenizer *t);
+// 1 when that enum accepts value.
+int qt_tekken_accepts_effort(const qt_tokenizer *t, const char *value);
 
 #endif

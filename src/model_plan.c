@@ -23,8 +23,9 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_NEMOTRON_H] = &qd_plan_nemotron_h,
     [QD_ARCH_QWEN35] = &qd_plan_qwen35,
     [QD_ARCH_GEMMA4] = &qd_plan_gemma4,
+    [QD_ARCH_MISTRAL5] = &qd_plan_mistral5,
 };
-static_assert(QD_ARCH_COUNT == 6, "a new family needs a planner row");
+static_assert(QD_ARCH_COUNT == 7, "a new family needs a planner row");
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -270,6 +271,7 @@ struct qd_plan_context {
   uint32_t cached_depth;
   int cached_dspark;
   char cached_dflash[1024];
+  qd_plan_requant cached_requant;
   qd_memory_plan weights;
 };
 
@@ -278,11 +280,14 @@ qd_plan_context *qd_plan_open(const char *directory, char *error, size_t size) {
   if (arch == QD_ARCH_UNKNOWN)
     return NULL;
   qd_plan_context *c = calloc(1, sizeof *c);
-  char path[4096];
-  snprintf(path, sizeof path, "%s/config.json", directory);
-  json_error_t je;
-  if (!c || !(c->directory = strdup(directory)) || !(c->config = json_load_file(path, 0, &je))) {
-    fail(error, size, "%s: %s", path, c ? je.text : "out of memory");
+  int consolidated;
+  if (!c || !(c->directory = strdup(directory))) {
+    fail(error, size, "out of memory");
+    qd_plan_close(c);
+    return NULL;
+  }
+  // config.json, or a Mistral consolidated checkpoint's params.json.
+  if (!(c->config = qd_load_model_config(directory, &consolidated, error, size))) {
     qd_plan_close(c);
     return NULL;
   }
@@ -397,6 +402,13 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "MTP and DFlash2 are exclusive");
   if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
     return fail(error, size, "%s requires --kv-cache bf16", name);
+  const qd_plan_requant *q = &o->requant;
+  if ((q->expert_bits || q->rest_bits || q->no_vision || q->no_mtp) &&
+      c->arch != QD_ARCH_MISTRAL5)
+    return fail(error, size, "requantised variants (--expert-bits, --rest-bits, --no-vision, "
+                             "--no-mtp) are planned for Mistral 5 NemoChonk only");
+  if (q->expert_bits < 0 || q->expert_bits > 16 || q->rest_bits < 0 || q->rest_bits > 16)
+    return fail(error, size, "bits per weight must be 0 (as stored) to 16");
   *s = (qd_plan_settings){
       .capacity = o->capacity ? o->capacity : pol->default_capacity,
       .chunk = o->chunk ? o->chunk : pol->default_chunk,
@@ -410,7 +422,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
       .dflash_dir = dflash ? o->dflash_dir : NULL,
       .prompt = o->prompt,
-      .tokens = o->tokens ? o->tokens : 1};
+      .tokens = o->tokens ? o->tokens : 1,
+      .requant = o->requant};
   if (o->plain) {
     if (o->mtp_depth > 0 || dflash)
       return fail(error, size, "--plain takes no drafts");
@@ -442,7 +455,8 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
     src.text = c->config;
   const char *dflash = s.dflash_dir ? s.dflash_dir : "";
   if (!c->cached || c->cached_depth != (s.depth > 0) || c->cached_dspark != s.dspark ||
-      strcmp(c->cached_dflash, dflash)) {
+      strcmp(c->cached_dflash, dflash) ||
+      memcmp(&c->cached_requant, &s.requant, sizeof s.requant)) {
     c->weights = (qd_memory_plan){.arch = c->arch,
                                   .disk_bytes = qd_checkpoint_disk_bytes(c->checkpoint),
                                   .max_capacity = QD_ENGINE_MAX_CAPACITY};
@@ -454,6 +468,7 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
     c->cached_depth = s.depth > 0;
     c->cached_dspark = s.dspark;
     snprintf(c->cached_dflash, sizeof c->cached_dflash, "%s", dflash);
+    c->cached_requant = s.requant;
   }
   *p = c->weights;
   p->capacity = s.capacity;
@@ -464,6 +479,8 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
            s.dflash_dir                    ? "dflash2"
            : s.dspark && p->draft_weights  ? (s.copy_gram ? "dspark+copy" : "dspark")
            : s.depth                       ? "mtp"
+           // Mistral 5's MTP head is planned, not yet run.
+           : c->arch == QD_ARCH_MISTRAL5 && p->draft_weights ? "mtp head (unused)"
            : s.copy_gram                   ? "copy"
                                            : "none");
   qd_memory_plan base = *p;
