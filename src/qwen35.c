@@ -1,6 +1,6 @@
 // Qwen3.5 architecture adapter (QD_ARCH_QWEN35): GatedDeltaNet + gated GQA
 // attention hybrid with a dense SiLU-GLU MLP and BF16 or affine weights, plus the
-// optional ACE-Music loop sidecar (src/qwen35.h). Implements
+// optional ACE-Music or Sabi LoopRes sidecar (src/qwen35.h). Implements
 // qd_qwen35_adapter_ops over the shared Metal 4 runtime (stage_device.m),
 // the barrier planner (decode_graph.c) and the op helpers in qwen35_ops.c.
 //
@@ -296,7 +296,17 @@ static int bind_roles(q35_engine *e) {
 #undef W
 #undef M
   }
-  if (!err && e->f.loop.present)
+  if (!err && e->f.loop.loopres) {
+    q35_router *r = &e->f.router;
+    err = need(e, &r->query_norm, "loopres.norm_query.weight") ||
+          need(e, &r->key_norm, "loopres.norm_key.weight") ||
+          need(e, &r->keys, "loopres.k_loop") ||
+          need(e, &r->bias, "loopres.rel_bias") ||
+          need(e, &r->pseudo, "loopres.w_pseudo");
+    for (uint32_t i = 0; !err && i < 9; ++i)
+      err = need(e, &r->a[i], "loopres.A_q.%u", i) ||
+            need(e, &r->b[i], "loopres.B_q.%u", i);
+  } else if (!err && e->f.loop.present)
     err = need_matrix(e, &e->f.loop_proj, "projection.weight") ||
           need(e, &e->f.loop_initial, "initial_state");
   return err ? -1 : 0;
@@ -870,12 +880,13 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
                          sizeof e->f.error) ||
            q35_manifest_check(directory, &e->f.c, &e->f.loop, &e->m, e->f.error,
                               sizeof e->f.error);
-  if (!st && e->f.loop.present && !e->f.loop.initial_rows)
+  int ace = e->f.loop.present && !e->f.loop.loopres;
+  if (!st && ace && !e->f.loop.initial_rows)
     st = fail(e->f.error, sizeof e->f.error,
               "%s/loop/initial_state.safetensors is missing (write it with "
               "tools/ace_loop_initial_state.py)",
               directory);
-  uint32_t limit = e->f.loop.present ? e->f.loop.initial_rows : QD_POSITION_LIMIT;
+  uint32_t limit = ace ? e->f.loop.initial_rows : QD_POSITION_LIMIT;
   if (limit > QD_POSITION_LIMIT)
     limit = QD_POSITION_LIMIT;
   if (!e->options.capacity)
@@ -906,7 +917,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   double t0 = now();
   if (!st)
     st = bind_weights(e, directory) || bind_roles(e) ||
-         (e->f.loop.present && loop_constants(e)) || alloc_state(e);
+         (ace && loop_constants(e)) || alloc_state(e);
   if (st) {
     fail(error, error_size, "%s", e->f.error);
     q35_close((qd_adapter *)e);

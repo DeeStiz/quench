@@ -48,6 +48,7 @@ struct q35_forward {
 
   q35_matrix embed, head, loop_proj;
   uint32_t norm_f, loop_scale, loop_decay, loop_initial;
+  q35_router router; // Sabi LoopRes (loop.loopres)
   q35_layer layer[Q35_MAX_LAYERS];
   uint16_t visits[Q35_MAX_VISITS];
   uint32_t visit_count;

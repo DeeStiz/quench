@@ -1,4 +1,4 @@
-// Qwen3.5 config.json reader, ACE loop sidecar reader and checkpoint manifest
+// Qwen3.5 config.json, ACE and Sabi loop sidecars, and checkpoint manifest
 // check. CPU only: no Metal, no tensor payloads (see qwen35.h).
 #include "qwen35.h"
 
@@ -227,12 +227,55 @@ static int count_rows(void *context, const char *name, const char *dtype,
   return 0;
 }
 
+// Sabi-Noema 1.5 stores 64 layers. A second pass through layers 16..47
+// routes before each four-layer block and once before the final 16 layers.
+// Pin the trained schedule: changing its depth or source set changes logits.
+static int load_loopres(const char *directory, uint32_t depth, q35_loop *l,
+                        char *error, size_t size) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/loopres_adapter/adapter_config.json", directory);
+  json_t *root = json_load_file(path, JSON_REJECT_DUPLICATES, NULL);
+  static const char contract[] =
+      "{\"mixer_type\":\"loopres\",\"loop_start\":16,\"loop_end\":48,"
+      "\"state_policy\":\"A_FULL\",\"kv_policy\":\"a_full\",\"num_loops\":2,"
+      "\"max_loops\":3,\"loopres_granularity\":\"superblock\",\"loopres_window\":2,"
+      "\"loopres_num_heads\":8,\"loopres_query_rank\":128,\"loopres_exit_attn\":true,"
+      "\"loopres_include_prelude\":true,\"lora_rank\":0,\"gate_lora_rank\":0,"
+      "\"coda_lora_rank\":0,\"per_pass_lora\":false}";
+  json_t *spec = json_loads(contract, 0, NULL);
+  int ok = json_is_object(root) && spec && (!depth || depth == 2);
+  const char *key;
+  json_t *value;
+  json_object_foreach(spec, key, value) {
+    if (!json_equal(json_object_get(root, key), value))
+      ok = 0;
+  }
+  json_decref(spec);
+  json_decref(root);
+  if (!ok)
+    return fail(error, size, "expected Sabi LoopRes depth 2 configuration in %s", path);
+  *l = (q35_loop){.present = 1, .loopres = 1, .layout = {16, 32, 16},
+                  .depth = 2, .default_depth = 2};
+  return 0;
+}
+
 int q35_loop_load(const char *directory, uint32_t depth, q35_loop *l,
                   char *error, size_t error_size) {
   memset(l, 0, sizeof *l);
   char path[4096];
-  snprintf(path, sizeof path, "%s/loop/config.json", directory);
   struct stat info;
+  snprintf(path, sizeof path, "%s/config.json", directory);
+  json_t *config = json_load_file(path, 0, NULL);
+  int required = json_object_get(config, "quench_loopres") != NULL;
+  json_decref(config);
+  snprintf(path, sizeof path, "%s/loopres_adapter", directory);
+  int routed = !lstat(path, &info) || errno != ENOENT || required;
+  snprintf(path, sizeof path, "%s/loop/config.json", directory);
+  if (routed) {
+    if (!stat(path, &info))
+      return fail(error, error_size, "conflicting ACE and LoopRes sidecars");
+    return load_loopres(directory, depth, l, error, error_size);
+  }
   if (stat(path, &info))
     return depth > 1 ? fail(error, error_size,
                             "loop depth %u needs %s", depth, path)
@@ -584,7 +627,12 @@ int q35_manifest_check(const char *directory, const q35_config *c,
     st = read_file(m, directory, "model.safetensors", error, error_size);
   }
   uint32_t model_tensors = m->count;
-  if (!st && l && l->present) {
+  if (!st && l && l->loopres) {
+    st = read_file(m, directory, "loopres_adapter/adapter.safetensors", error, error_size);
+    if (!st && (m->count - model_tensors != 23 || c->layers != 64 ||
+                c->hidden != 5120 || c->n_attn != 16))
+      st = fail(error, error_size, "Sabi LoopRes requires 23 tensors, 64 layers (16 attention) and width 5120");
+  } else if (!st && l && l->present) {
     st = read_file(m, directory, "loop/weights.safetensors", error, error_size);
     snprintf(path, sizeof path, "%s/loop/initial_state.safetensors", directory);
     if (!st && !stat(path, &info))
@@ -675,7 +723,22 @@ int q35_manifest_check(const char *directory, const q35_config *c,
     }
   }
   m->offset_norms = offset > 0;
-  if (!st && l && l->present) {
+  if (!st && l && l->loopres) {
+    for (uint32_t i = model_tensors; !st && i < m->count; ++i) {
+      const q35_tensor *t = &m->tensors[i];
+      if (!starts(t->name, "loopres.") || strcmp(t->dtype, "BF16"))
+        st = fail(error, error_size, "unexpected LoopRes tensor %s (%s)", t->name, t->dtype);
+    }
+    for (uint32_t i = 0; !st && i < 9; ++i)
+      st = expect(&k, 2, 128, H, 0, "loopres.A_q.%u", i) ||
+           expect(&k, 2, H, 128, 0, "loopres.B_q.%u", i);
+    if (!st)
+      st = expect(&k, 1, H, 0, 0, "loopres.norm_key.weight") ||
+           expect(&k, 1, H, 0, 0, "loopres.norm_query.weight") ||
+           expect(&k, 2, 25, H, 0, "loopres.k_loop") ||
+           expect(&k, 3, 9, 8, 25, "loopres.rel_bias") ||
+           expect(&k, 3, 2, 9, H, "loopres.w_pseudo");
+  } else if (!st && l && l->present) {
     uint32_t sum = l->layout[0] + l->layout[1] + l->layout[2];
     if (sum != c->layers)
       st = fail(error, error_size, "loop layout %u+%u+%u != %u layers",

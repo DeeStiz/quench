@@ -23,6 +23,8 @@ static uint32_t scratch_alloc(q35_forward *f, uint64_t bytes) {
 
 // The loop visit (0-based) whose first layer is logical layer v, or -1.
 static int core_entry(const q35_forward *f, uint32_t v) {
+  if (f->loop.loopres)
+    return -1;
   for (uint32_t d = 0; f->loop.present && d < f->loop.depth; ++d)
     if (q35_core_entry(&f->loop, d) == v)
       return (int)d;
@@ -114,8 +116,16 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
   uint32_t xa = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t xb = scratch_alloc(f, (uint64_t)rows * H * 2);
   uint32_t hn = scratch_alloc(f, (uint64_t)rows * H * 2);
-  uint32_t write = f->loop.present ? scratch_alloc(f, (uint64_t)rows * H * 2)
-                                   : 0;
+  uint32_t write = 0;
+  q35_route_work route = {0};
+  if (f->loop.loopres) {
+    route.bank = scratch_alloc(f, (uint64_t)rows * 17 * H * 2);
+    route.inv = scratch_alloc(f, (uint64_t)rows * 17 * 4);
+    route.low = scratch_alloc(f, (uint64_t)rows * 128 * 4);
+    route.query = scratch_alloc(f, (uint64_t)rows * H * 4);
+  } else if (f->loop.present) {
+    write = scratch_alloc(f, (uint64_t)rows * H * 2);
+  }
   qd_scratch_save(&f->scratch);
   if (f->vision && f->overlay(f, xa, start, rows))
     return -1;
@@ -127,6 +137,11 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     uint32_t l = f->visits[v];
     const q35_layer *L = &f->layer[l];
     const q35_state *S = &f->state[v];
+    if (f->loop.loopres && v >= 16 && v <= 80 && v % 4 == 0) {
+      q35_op_loopres(&g, &f->router, route, x, (v - 16) / 4, rows, eps);
+      if (v >= 48)
+        normed = 0; // routing replaced the residual before this layer
+    }
     int d = core_entry(f, v);
     if (d >= 0) {
       uint32_t proj = f->dummy, nx = x == xa ? xb : xa;
@@ -159,7 +174,8 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     q35_matrix_linear(&g, act, L->down, down, I, H, rows);
     // Residual add fused with the next layer's input norm, unless the loop
     // boundary or the head comes next.
-    int fuse = v + 1 < f->visit_count && core_entry(f, v + 1) < 0;
+    int routed = f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0;
+    int fuse = v + 1 < f->visit_count && core_entry(f, v + 1) < 0 && !routed;
     uint32_t nx = h == xa ? xb : xa;
     q35_op_add_rmsnorm(&g, h, down, 0,
                        fuse ? f->layer[f->visits[v + 1]].in_norm : 0, nx,

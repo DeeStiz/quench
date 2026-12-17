@@ -363,6 +363,35 @@ class Check(unittest.TestCase):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         self.check(str(self.root / "nem"), "--mtp", "0", "--memory-gib", "64", code=0)
 
+    def test_sabi_loopres(self):
+        root = self.root / "sabi"
+        text = dict(QWEN35["text_config"], hidden_size=5120, num_key_value_heads=4,
+                    num_hidden_layers=64, full_attention_interval=4,
+                    layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 16)
+        write_model(root, {**QWEN35, "text_config": text}, TENSORS)
+        args = (str(root), "--capacity", "65536", "--chunk", "512", "--memory-gib", "48")
+        plain, _ = self.check(*args, code=0)
+        side = root / "loopres_adapter"
+        side.mkdir()
+        cfg = dict(mixer_type="loopres", loop_start=16, loop_end=48, num_loops=2,
+                   max_loops=3, state_policy="A_FULL", kv_policy="a_full",
+                   loopres_granularity="superblock", loopres_window=2, loopres_num_heads=8,
+                   loopres_query_rank=128, loopres_exit_attn=True, loopres_include_prelude=True,
+                   lora_rank=0, gate_lora_rank=0, coda_lora_rank=0, per_pass_lora=False)
+        config = side / "adapter_config.json"
+        config.write_text(json.dumps(cfg))
+        (side / "adapter.safetensors").write_bytes(bytes(128))
+        loop, _ = self.check(*args, code=0)
+        self.assertEqual(loop["kv_bytes"], 6 * 1024**3)
+        self.assertEqual(loop["weights"], plain["weights"] + PAGE)
+        self.assertGreater(loop["state"], plain["state"])
+        self.assertGreaterEqual(loop["scratch"] - plain["scratch"], 17 * 5120 * 512 * 2)
+        for invalid in (dict(num_loops=1), dict(loopres_exit_attn=False),
+                        dict(loopres_num_heads=4), dict(kv_policy="shared")):
+            config.write_text(json.dumps({**cfg, **invalid}))
+            _, r = self.check(*args, code=2)
+            self.assertIn("LoopRes", r.stderr)
+
     def test_engine_checks_run_first(self):
         # A Nemotron-H config the adapter refuses (no 4-bit weights) is not
         # reported as runnable, however much memory there is.

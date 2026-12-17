@@ -901,3 +901,81 @@ kernel void q35_linear_bias_range(device const B *x, device const B *w,
     }
   }
 }
+
+// Sabi-Noema 1.5 LoopRes. The manifest fixes width 5120, 8 heads, rank
+// 128 and nine sites. Attention is across depth, independently per token.
+// Keep the router math in float, including both low-rank projections.
+kernel void q35_lr_save(device const B *x, device B *bank, device float *inv,
+                        Q35_P, Q35_GROUP, Q35_LANE) {
+  uint row = p[0] * p[1] + g.x;
+  float sum = 0;
+  for (uint j = lane; j < 5120; j += 32) {
+    B a = x[g.x * 5120 + j];
+    bank[row * 5120 + j] = a;
+    sum += float(a) * float(a);
+  }
+  sum = simd_sum(sum);
+  if (!lane)
+    inv[row] = rsqrt(sum / 5120.0f + as_type<float>(p[2]));
+}
+
+kernel void q35_lr_down(device const B *x, device const float *inv,
+                        device const B *norm, device const B *a,
+                        device float *low, Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint i = g.x * 4 + sg;
+  float scale = inv[p[0] * p[1] + g.y], dot = 0;
+  for (uint j = lane; j < 5120; j += 32) {
+    float v = float(x[g.y * 5120 + j]) * scale * (1.0f + float(norm[j]));
+    dot += v * float(a[i * 5120 + j]);
+  }
+  dot = simd_sum(dot);
+  if (!lane)
+    low[g.y * 128 + i] = dot * q35_sigmoid(dot);
+}
+
+kernel void q35_lr_up(device const float *low, device const B *b,
+                      device const B *pseudo, device float *query,
+                      Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  uint i = g.x * 4 + sg;
+  float dot = 0;
+  for (uint j = lane; j < 128; j += 32)
+    dot += low[g.y * 128 + j] * float(b[i * 128 + j]);
+  dot = simd_sum(dot);
+  if (!lane)
+    query[g.y * 5120 + i] = dot + float(pseudo[p[0] * 5120 + i]);
+}
+
+kernel void q35_lr_mix(device const B *bank, device const float *inv,
+                       device const B *norm, device const B *keys,
+                       device const B *bias, device const float *query,
+                       device B *out, Q35_P, Q35_GROUP, Q35_LANE) {
+  uint site = p[0], rows = p[1], n = 9 + site;
+  float scores[17], peak = -INFINITY;
+  for (uint k = 0; k < n; ++k) {
+    uint row = k * rows + g.y;
+    float dot = 0;
+    for (uint j = lane; j < 640; j += 32) {
+      uint i = g.x * 640 + j;
+      float key = float(bank[row * 5120 + i]) * inv[row] * (1.0f + float(norm[i]));
+      key += float(keys[k * 5120 + i]);
+      dot += query[g.y * 5120 + i] * key;
+    }
+    // Relative bias indexes the pass lag. The prelude has a dedicated slot.
+    uint rel = k == 0 ? 0 : (k <= 8 ? k + 8 : k - 8);
+    scores[k] = simd_sum(dot) * rsqrt(640.0f) +
+                float(bias[(site * 8 + g.x) * 25 + rel]);
+    peak = max(peak, scores[k]);
+  }
+  float total = 0;
+  for (uint k = 0; k < n; ++k) {
+    scores[k] = exp(scores[k] - peak);
+    total += scores[k];
+  }
+  for (uint j = lane; j < 640; j += 32) {
+    uint i = g.y * 5120 + g.x * 640 + j;
+    float value = 0;
+    for (uint k = 0; k < n; ++k)
+      value += (scores[k] / total) * float(bank[k * rows * 5120 + i]);
+    out[i] = B(value);
+  }
+}
