@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@ struct qt_lane {
   qt_engine *engine;
   qt_config config;
   uint64_t planned;
+  _Atomic uint64_t resident; // planned while the engine is open (read without mu)
   voice_entry cache[VOICE_CACHE];
   uint32_t cached, next_slot;
   uint64_t seed;
@@ -97,12 +99,7 @@ void qt_lane_close(qt_lane *l) {
 
 uint64_t qt_lane_planned_bytes(const qt_lane *l) { return l->planned; }
 
-uint64_t qt_lane_resident_bytes(qt_lane *l) {
-  pthread_mutex_lock(&l->mu);
-  uint64_t r = l->engine ? l->planned : 0;
-  pthread_mutex_unlock(&l->mu);
-  return r;
-}
+uint64_t qt_lane_resident_bytes(qt_lane *l) { return atomic_load(&l->resident); }
 
 int qt_lane_unload(qt_lane *l) {
   if (pthread_mutex_trylock(&l->mu))
@@ -110,6 +107,7 @@ int qt_lane_unload(qt_lane *l) {
   int freed = l->engine != NULL;
   qt_engine_close(l->engine);
   l->engine = NULL;
+  atomic_store(&l->resident, 0);
   pthread_mutex_unlock(&l->mu);
   return freed;
 }
@@ -125,6 +123,8 @@ static int ensure_engine(qt_lane *l, char *error, size_t size) {
                 (double)l->planned / (1u << 30), (double)allocated / (1u << 30),
                 (double)working_set / (1u << 30));
   l->engine = qt_engine_open(l->dir, 0, error, size);
+  if (l->engine)
+    atomic_store(&l->resident, l->planned);
   return l->engine ? 0 : -1;
 }
 

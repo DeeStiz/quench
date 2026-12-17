@@ -804,6 +804,11 @@ typedef struct {
   qi_lane_api image_api;
   qi_engine *image_engines[MAX_IMAGE_MODELS];
   qv_voice_lane_api voice_api;
+  // GPU speech (Qwen3-TTS) yields to image and video work: a heavy request
+  // waits for running speech and holds new speech back until it releases.
+  pthread_mutex_t speech_mu;
+  pthread_cond_t speech_cv;
+  uint32_t speech_active, heavy_active;
   qv_tts *tts_engines[MAX_VOICE_MODELS];
   qv_asr *asr_engines[MAX_VOICE_MODELS];
   char media_bin[PATH_MAX];
@@ -1582,14 +1587,42 @@ static const char *tts_device(server *s, const qv_tts *t) {
   return s->voice_api.tts_device && t ? s->voice_api.tts_device(t) : "cpu";
 }
 
-// Give Metal memory back before a large GPU lane loads: idle Qwen3-TTS
-// engines reload on their next request.
-static void unload_idle_speech(server *s) {
+// Before an image or video lane loads: hold new GPU speech back, wait for
+// running speech, then unload Qwen3-TTS engines (they reload on the next
+// speech request once every heavy request has called heavy_end).
+static void heavy_begin(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  ++s->heavy_active;
+  while (s->speech_active)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  pthread_mutex_unlock(&s->speech_mu);
   if (!s->voice_api.tts_unload)
     return;
   for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
     if (s->tts_engines[i] && s->voice_api.tts_unload(s->tts_engines[i]))
       say("unloaded %s for a GPU lane", s->cfg->tts_models[i].name);
+}
+
+static void heavy_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->heavy_active;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void speech_begin(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  while (s->heavy_active)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  ++s->speech_active;
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void speech_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->speech_active;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
 }
 
 static void images_generations(server *s, connection *c, const request *r) {
@@ -1693,7 +1726,7 @@ static void images_generations(server *s, connection *c, const request *r) {
   uint64_t req_est = base_est + (((uint64_t)w * (uint64_t)h > (1024ull * 1024ull))
                                      ? (8ull << 30)
                                      : 0);
-  unload_idle_speech(s);
+  heavy_begin(s);
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
@@ -1701,6 +1734,7 @@ static void images_generations(server *s, connection *c, const request *r) {
   progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
   ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
+  heavy_end(s);
   json_decref(body);
 
   if (rc) {
@@ -1802,7 +1836,7 @@ static void images_edits(server *s, connection *c, const request *r) {
   qi_engine *eng = s->image_engines[slot];
   uint64_t base_est = s->image_api.estimated_bytes(eng);
   uint64_t req_est = base_est + (4ull << 30);
-  unload_idle_speech(s);
+  heavy_begin(s);
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
@@ -1810,6 +1844,7 @@ static void images_edits(server *s, connection *c, const request *r) {
   progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
   ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
+  heavy_end(s);
   free(parts);
 
   if (rc) {
@@ -1892,8 +1927,9 @@ static void audio_speech(server *s, connection *c, const request *r) {
   }
 
   // Supertonic runs on the CPU. Qwen3-TTS runs its talker on Metal beside
-  // the other lanes: it loads only when the process's Metal allocations
-  // leave room (otherwise 503) and image and video requests unload it first.
+  // the chat lane: it loads only when the process's Metal allocations leave
+  // room (otherwise 503) and waits while image or video work holds the GPU
+  // (heavy_begin unloads it).
   qv_tts *engine = s->tts_engines[slot];
   const char *device = tts_device(s, engine);
   progress_start(r->request_id, "Synthesizing speech");
@@ -1902,10 +1938,14 @@ static void audio_speech(server *s, connection *c, const request *r) {
   char error[512] = {0};
   // Supertonic has one voice: OpenAI clients send names such as "alloy".
   int native = !strcmp(device, "metal");
+  if (native)
+    speech_begin(s);
   int rc = s->voice_api.tts_synthesize_voice_wav
                ? s->voice_api.tts_synthesize_voice_wav(engine, input, native ? voice : NULL,
                                                        &tres, error, sizeof error)
                : s->voice_api.tts_synthesize_wav(engine, input, &tres, error, sizeof error);
+  if (native)
+    speech_end(s);
   progress_finish(r->request_id);
   json_decref(body);
   if (rc) {
@@ -2325,13 +2365,14 @@ static void videos_generations(server *s, connection *c, const request *r) {
     };
     qi_engine *ieng = s->image_engines[img_slot];
     uint64_t base_est = s->image_api.estimated_bytes(ieng);
-    unload_idle_speech(s);
+    heavy_begin(s);
     ql_acquire(&s->lanes, QL_LANE_IMAGE, base_est);
     qi_result qres = {0};
     int irc = s->image_api.generate_png(ieng, &qreq, &qres, error, sizeof error);
     int still_loaded = s->image_api.is_loaded(ieng);
     ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0,
                still_loaded);
+    heavy_end(s);
     if (irc) {
       progress_finish(r->request_id);
       json_decref(body);
@@ -2387,7 +2428,7 @@ static void videos_generations(server *s, connection *c, const request *r) {
   uint64_t vid_est = (!strcmp(sampler, "mlx-q6") || !strcmp(sampler, "mlx-mixed"))
                          ? (34ull << 30)
                          : (28ull << 30);
-  unload_idle_speech(s);
+  heavy_begin(s);
   ql_acquire(&s->lanes, QL_LANE_VIDEO, vid_est);
   qm_video_result vres = {0};
   int rc = qm_video_generate(&vreq, &vres, error, sizeof error);
@@ -2395,6 +2436,7 @@ static void videos_generations(server *s, connection *c, const request *r) {
     unlink(tmp_i2v);
   progress_finish(r->request_id);
   ql_release(&s->lanes, QL_LANE_VIDEO, 0, 0);
+  heavy_end(s);
   json_decref(body);
 
   if (rc) {
@@ -3474,6 +3516,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot initialize lane coordinator\n");
     return 1;
   }
+  pthread_mutex_init(&s.speech_mu, NULL);
+  pthread_cond_init(&s.speech_cv, NULL);
   ql_set_evict(&s.lanes, QL_LANE_LLM, evict_llm_lane, &s);
   ql_set_evict(&s.lanes, QL_LANE_DECISION, evict_decision, &s);
   ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);

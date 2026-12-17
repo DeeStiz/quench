@@ -23,7 +23,8 @@ enum { QT_LANE_NO_MEMORY = -2, QT_LANE_BAD_REQUEST = -3 };
 // clip that cannot be read or text with nothing to speak; -1 otherwise.
 int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **pcm,
                        size_t *samples, uint32_t *rate, char *error, size_t size);
-// Metal bytes the open engine needs (planned), and holds now (0 unloaded).
+// Metal bytes the open engine needs (planned), and holds now (0 unloaded;
+// does not wait for a running request).
 uint64_t qt_lane_planned_bytes(const qt_lane *l);
 uint64_t qt_lane_resident_bytes(qt_lane *l);
 // Closes the engine if no request is running. 1 if it freed memory.
