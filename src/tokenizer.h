@@ -26,7 +26,8 @@ int qt_ids_push(qt_ids *v, uint32_t id);
 void qt_ids_free(qt_ids *v);
 
 typedef struct qt_tokenizer qt_tokenizer;
-// Auto-detects tiktoken.model (Qwen4) or tokenizer.json (HuggingFace BPE).
+// Auto-detects tiktoken.model (Qwen4), tokenizer.json (HuggingFace BPE) or
+// vocab.json + merges.txt (Qwen2 byte-level BPE, plain format).
 qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size);
 void qt_free(qt_tokenizer *t);
 uint32_t qt_vocab(const qt_tokenizer *t);

@@ -70,6 +70,9 @@ size_t qt_run(qt_text t, size_t i, unsigned want);
 
 // Defined in tokenizer_hf.c
 int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error, size_t size);
+// vocab.json + merges.txt (Qwen2 tokenizer without tokenizer.json).
+int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
+                         size_t size);
 size_t qt_piece_end_hf(qt_text t, size_t i, int nemotron);
 int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n, qt_ids *out);
 int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,

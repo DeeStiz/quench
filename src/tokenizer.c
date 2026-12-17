@@ -141,6 +141,15 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       json_decref(cfg);
       return qt_load_hf_bpe(t, path, error, size);
     }
+    // Qwen2 byte-level BPE shipped as vocab.json + merges.txt (Qwen3-TTS):
+    // plain text only, no chat format.
+    char merges[4096];
+    snprintf(merges, sizeof merges, "%s/merges.txt", directory);
+    snprintf(path, sizeof path, "%s/vocab.json", directory);
+    if (stat(path, &st) == 0 && stat(merges, &st) == 0) {
+      set_format(t, QD_ARCH_UNKNOWN);
+      return qt_load_vocab_merges(t, directory, error, size);
+    }
     snprintf(path, sizeof path, "%s/tiktoken.model", directory);
   }
   char *text = read_file(path, &bytes);

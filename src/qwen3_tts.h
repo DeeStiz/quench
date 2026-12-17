@@ -122,8 +122,17 @@ typedef struct {
   uint64_t total, largest_buffer;
   uint32_t frames, positions, chunk_frames;
 } qt_memory_plan;
+// QT_CODEC_CHUNK/CONTEXT are upstream's decode chunking; Quench's decoder
+// streams with full causal state in blocks of QT_CODEC_BLOCK frames instead
+// (src/qwen3_tts_cpu.h), which bounds its scratch whatever the length.
 enum { QT_DEFAULT_FRAMES = 2048, QT_MAX_FRAMES = 8192, QT_PROMPT_POSITIONS = 512,
-       QT_CODEC_CHUNK = 300, QT_CODEC_CONTEXT = 25 };
+       QT_CODEC_CHUNK = 300, QT_CODEC_CONTEXT = 25, QT_CODEC_BLOCK = 25 };
+// Floats in each of the codec decoder's four block buffers (the widest
+// stage of QT_CODEC_BLOCK frames plus convolution history), and the
+// decoder's whole scratch in bytes (those buffers, transformer rows and its
+// key/value window).
+uint64_t qt_codec_block_floats(const qt_config *c);
+uint64_t qt_codec_scratch_plan(const qt_config *c);
 int qt_plan(const char *directory, uint32_t frames, qt_memory_plan *p,
             char *error, size_t size);
 

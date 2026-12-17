@@ -4,9 +4,9 @@
 
 | Stage | Status |
 | --- | --- |
-| a. Configuration, tensor layout, loader, `quench check` row, reference tool | this change |
+| a. Configuration, tensor layout, loader, `quench check` row, reference tool | done (#233) |
 | b. Talker and code predictor on Metal, teacher-forced parity | done ([below](#stage-b-talker-and-code-predictor-on-metal)) |
-| c. Speaker encoder, codec decoder, tokenizer, `build/quench-tts` CLI | planned |
+| c. Speaker encoder, codec decoder, tokenizer ([CPU](#stage-c-cpu)), `build/quench-tts` ([end to end](#end-to-end-quench-tts)) | done |
 | d. Voice lane (`--tts-model`), GPU admission beside chat | planned |
 
 ## Checkpoints
@@ -67,10 +67,10 @@ Base offers two modes. **x-vector** needs only the speaker encoder: an ECAPA-TDN
 | Talker file, bound in full | 3.59 |
 | Codec decoder tensors, copied | 0.42 |
 | KV, float32, 2,560 positions (2,048 frames plus 512 prompt rows) | 0.55 |
-| Scratch: three buffers of the widest codec stage for a 325-frame chunk, plus prompt rows | 0.71 |
-| Total | 5.28 |
+| Scratch: the streaming codec decoder's four block buffers, transformer rows and window (77 MiB, [stage c](#stage-c-cpu)), plus prompt rows | 0.12 |
+| Total | 4.69 |
 
-`quench check` reports 32.2 GiB of the 37.4 GiB working set left. These are planned figures, not measurements; stage d measures the engine beside the live chat model.
+`quench check` reports 32.8 GiB of the 37.4 GiB working set left. These are planned figures, not measurements; stage d measures the engine beside the live chat model.
 
 ## Reference oracle
 
@@ -161,3 +161,106 @@ Not covered: prefills over 128 rows (the chunked path), 0.6B, and timing beside 
 - **Half-precision KV or activations.** Not built. Agreement is at 1e-6. Attention adds about 0.1 ms a frame between positions 300 and 600, so weight streaming dominates a frame.
 - **Repetition mask on the GPU.** Not built. The mask changes only between frames, so the CPU sets one bit after each frame and the integer buffer carries it. Nothing waits on it.
 - **Fewer dispatches.** Not measured separately. The fusions above were built in from the start, so there is no unfused baseline. The remaining gap to bandwidth is the predictor's small dependent steps: 34 dispatches per codebook over 1,024-wide matrices.
+
+## Stage c (CPU)
+
+The text, voice and codec stages run on the CPU in C with Accelerate (`src/qwen3_tts_cpu.h`): `src/qwen3_tts_text.c` (tokenizer entry point and prompt rows), `src/qwen3_tts_speaker.c` (WAV reading, resampling, log-mel, ECAPA-TDNN) and `src/qwen3_tts_codec.c` (codec decoder). Measurement showed no need for Metal: the decoder runs at about 15× real time on the CPU, leaving the GPU to the talker.
+
+| API | What it does |
+| --- | --- |
+| `qt_text_open`, `qt_text_encode` | Plain-text IDs from the checkpoint's `vocab.json` + `merges.txt`, as `Qwen2TokenizerFast(text, add_special_tokens=False)` |
+| `qt_prompt_build`, `qt_prompt_free`, `qt_voice_language` | Prefill rows, trailing text rows (then `tts_eos`) and the `tts_pad` row for a language (or auto) and an x-vector (Base) or named speaker (CustomVoice, with the dialect override) |
+| `qt_wav_read`, `qt_resample` | Any PCM or float WAV, downmixed and resampled to 24 kHz |
+| `qt_spk_open`, `qt_spk_mel`, `qt_spk_xvector`, `qt_spk_embed` | Log-mel and x-vector |
+| `qt_codec_open`, `qt_codec_decode`, `qt_codec_reset` | Codes → 24 kHz PCM (and optionally the transformer output), streaming |
+
+**Tokenizer.** `src/tokenizer.c` now also opens a directory with `vocab.json` and `merges.txt` but no `tokenizer.json`: it assembles the object `Qwen2TokenizerFast` builds from those files (NFC, the Qwen2 split regex, ByteLevel BPE, the added tokens of `tokenizer_config.json`) and loads it through the existing HuggingFace BPE path, with the plain format (chat refuses it). No second BPE was written.
+
+**Prompt.** The text projection runs as two sgemms over float32 copies of the BF16 weights, which are converted on each call (unmeasured). The speaker row is the x-vector itself for Base and a codec-embedding row for CustomVoice. A dialect speaker replaces `chinese` or `auto` with its dialect's language row; an explicit other language is kept. `qt_language_id` does not offer dialect rows by name, so the override looks them up directly.
+
+**Decision: the codec decoder streams with full causal state instead of upstream's chunks.** Every layer after the codebooks is causal: the convolutions pad on the left, the transposed convolutions cut their right overhang, and the transformer attends to the 72 frames up to and including the current one. So each causal convolution keeps its last dilation × (kernel − 1) input rows, each kernel-2s transposed convolution its last input row, and the transformer its last 71 rotated keys and values. Decoding frames in any split (one at a time for streaming, or all at once) then gives the same samples as one pass over the whole utterance, with fixed scratch: blocks of `QT_CODEC_BLOCK` = 25 frames, four buffers of the widest stage (48,054 × 96 floats) plus the transformer rows and window, 77 MiB in total whatever the length. Upstream's 300-frame chunks with 25 frames of context instead restart the transformer and the convolutions at each chunk. Emulating that chunking with the reference tool's decoder (an ad-hoc script calling its `codec_decode` on 325-frame windows and dropping the 25 context frames, not the upstream package) on the 600-frame greedy fixture gives output that differs from the single pass after frame 300 at 35.0 dB SNR (max 1.2 × 10⁻³; the first 300 frames are identical), while Quench's decoder matches the single pass at 107.8 dB. The memory plan now counts this scratch (`qt_codec_scratch_plan`): 0.12 GiB of scratch instead of 0.71.
+
+Activations are time-major rows, so a causal convolution is one `cblas_sgemm` per kernel tap over rows shifted by tap × dilation, with no im2col. A transposed convolution with stride *s* and kernel 2*s* is two sgemms (current and previous input row) whose output rows are already the interleaved samples. Snake-beta is `vvsinf` plus vDSP; GELU is erf. The decoder copies its float32 weights into these layouts at open: 0.425 GiB, about 0.4–1.3 s depending on load.
+
+### Accuracy
+
+`build/qwen3_tts_cpu_test MODEL REFDIR --tokens tests/qwen3_tts_tokens.json --wav build/jfk.wav` against the stage-a dumps. It is `QT_REF=… QT_WAV=… make qwen3-tts-cpu-test MODEL=…`, a CPU goal. `QT_REF` and `QT_WAV` go in the environment because the build router accepts only a few `make` variables as arguments. Without `QT_REF` the goal runs only the model-free checks. Tolerances are set at least 10× above the measured error and well below anything audible or decision-changing.
+
+| Stage | sample1 (54 frames) | ref1 (600 frames) | Check |
+| --- | --- | --- | --- |
+| Tokenizer | 20/20 strings, plus the reference prompt IDs | same | exact |
+| Prefill / trailing / pad rows | max error 2.0e-6 / 1.4e-6 / 1.1e-6 (relative to the largest value: 1.3e-7, 1.5e-6, 1.6e-6) | same | < 2e-4 relative |
+| Prefill, `--language auto` (9 rows; dump from `tools/qwen3_tts_reference.py … --language auto --max-frames 2`) | max error 2.0e-6 | | < 2e-4 relative |
+| Log-mel (natural log) | max 2.2e-3, 105.1 dB | same | > 90 dB and < 5e-3 |
+| x-vector from the reference mel | max 1.9e-6 (1.2e-7 relative), cosine 1.00000000 | same | < 1e-3 relative |
+| x-vector from Quench's mel | 126.5 dB, cosine 1.00000000 | same | cosine > 0.99999 |
+| x-vector from `jfk.wav` (16 kHz) resampled by Quench | cosine 0.999965 (librosa's 24 kHz signal vs Quench's: 80.1 dB) | same | cosine > 0.9999 |
+| Codec transformer output | max 1.1e-7 (7.7e-7 relative), 120.9 dB | 119.6 dB | < 1e-3 relative |
+| Waveform | max 8.9e-6, 106.8 dB | max 6.6e-6, 107.8 dB | > 50 dB |
+| Streaming in pieces of 1–9 frames vs one call | max 4.4e-6 | max 4.6e-6 | < 1e-5 |
+
+The log-mel error (vDSP's FFT here, torch's in the reference, both float32) does not reach the x-vector: from Quench's own mel it still has cosine 1.00000000.
+
+The tokenizer cases (`tests/qwen3_tts_tokens.py`, which writes `tests/qwen3_tts_tokens.json` with transformers' `Qwen2TokenizerFast` in the venv) cover contractions, numbers, punctuation runs, decomposed accents (NFC), tabs and CRLF, leading and trailing spaces, Chinese, Japanese, Korean, Cyrillic, Arabic, emoji with ZWJ sequences and skin tones, a URL and an empty string. Strings that spell special tokens are not covered: the reference tokenizer knows only `<|endoftext|>` as special, and plain text never needs them.
+
+The model-free part checks:
+- the language and dialect rules on a synthetic CustomVoice config;
+- resampling of a 1 kHz sine from 16 to 24 kHz (max error 3.3e-6) and removal of a 15 kHz tone going from 48 to 24 kHz (residual 1.3e-5);
+- stereo downmix;
+- the log-mel frame count and the mel band of a 3 kHz tone (band 77).
+
+**Not verified against a real checkpoint:** the CustomVoice speaker row and the dialect override. No CustomVoice checkpoint is on this Mac, so only the synthetic config checks them.
+
+### Speed
+
+M5 Max CPU, measured while other agents' builds kept the load average at 11–16:
+
+| Step | Time |
+| --- | --- |
+| Codec decode, 600 frames (48 s of audio) | 3.23 s: 67 ms per audio second, 0.067 × real time |
+| Codec decode, 54 frames | 60–110 ms per audio second, depending on load |
+| First frame of a streamed decode (one frame, 80 ms of audio) | 13–16 ms |
+| Log-mel of 11 s | 1.2 ms |
+| x-vector of 11 s | 38–42 ms |
+| Weight copy at `qt_codec_open` | 0.4–1.3 s |
+
+In a profile of three 54-frame decodes (816 ms in total), the vocoder convolutions took 536 ms, or two thirds. That is 1.1–1.4 TFLOP/s in each block (48·C² FLOP per output row for the three residual units), and the narrow 96-channel block is only slightly slower than the 768-channel one. The rest: transformer 68 ms, upsamplers and the first convolution 69 ms, transposed convolutions 84 ms, Snake 57 ms.
+
+### Tried and dropped
+
+- **Single-threaded Snake (dropped).** With one `vvsinf` call per whole buffer, Snake took 207 of 977 profiled ms (21%) on three 54-frame decodes. Splitting rows across up to eight GCD workers cut Snake to 57 ms and the total to 816 ms, which is 75 → 63 ms per audio second from the profile totals.
+- **Upstream chunking (300 + 25 frames).** Replaced by the stateful decoder above: exact against the single pass instead of 35 dB after the first chunk, with 77 MiB of scratch instead of about 0.7 GiB.
+- **im2col.** Not built. A materialised im2col for the 96-channel stage of a 325-frame chunk would be about 1.7 GB. Tap-wise sgemms over shifted time-major rows need no copy, and the narrow blocks already reach nearly the throughput of the wide ones.
+- **Precomposing each codebook with its 256 → 512 projection.** Not done: it would double the codebook copies (32 → 64 MiB) to save two small sgemms per block.
+- **Linear or box resampling** (as in `voice_engine.c` for 16 kHz ASR input). Not measured; replaced by a Kaiser-windowed sinc (24 zero crossings, β 9, cutoff 0.95 × Nyquist, polyphase table for rational ratios). That resampler reaches cosine 0.999965 against librosa's soxr resampling.
+- **A float-angle sine in the unit tests.** `sinf` of a float phase near 10⁵ rad added −47 dB of phase noise and masked the resampler's stopband. The tests now use a periodic double phase.
+
+## End to end: quench-tts
+
+`src/qwen3_tts_engine.c` (`qwen3_tts_engine.h`) joins the stages for one request: text IDs and prompt rows on the CPU, the talker prefill and one Metal command buffer per frame, and the codec decoder on its own thread, which decodes whatever frames have arrived while the GPU works on the next ones. An optional callback receives each decoded block, so a caller can stream. `build/quench-tts` is the command:
+
+```sh
+make build/quench-tts       # also builds build/qwen3_tts.metallib next to it
+build/quench-tts ~/models/Qwen3-TTS-12Hz-1.7B-Base --ref VOICE.wav --text "..." --out out.wav \
+    [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N]
+```
+
+The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). The command prints one JSON line of timings and warns when the frame limit cut the utterance short.
+
+### Measured
+
+M5 Max 48 GiB, `quench-build gpu --consumers-paused` (server stopped), reference voice `jfk.wav` (11 s, 16 kHz), language English. Each run is a fresh process. Time to first audio counts from the start of the request (tokenizing) to the first decoded samples. It does not include loading or the x-vector.
+
+| Text (IDs) | Seed | Audio | Frames | Total | Real-time factor | Frame | First audio | Qwen3-ASR transcript |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| "Hello from Quench. This voice runs natively on the Mac." (14) | 1 | 5.76 s | 72 | 2.04 s | 0.355 | 13.51 ms | 1.149 s (first process: 1.0 s prefill) | exact |
+| same | 2 | 4.32 s | 54 | 0.89 s | 0.205 | 13.27 ms | 0.219 s | exact |
+| "The quick brown fox … warm afternoon sun." (21) | 1 | 6.64 s | 83 | 1.29 s | 0.194 | 13.44 ms | 0.209 s | exact |
+| same | 2 | 7.28 s | 91 | 1.40 s | 0.193 | 13.30 ms | 0.203 s | "naps" heard as "gnaps" |
+| "Quench runs every stage … nothing leaves the machine." (37) | 1 | 13.28 s | 166 | 2.42 s | 0.183 | 13.49 ms | 0.240 s | "talker" heard as "tokenizer"; "," as "." |
+| same | 2 | 13.84 s | 173 | 2.51 s | 0.182 | 13.48 ms | 0.219 s | "speaker encoder" heard as "speaker and coder"; "," as "." |
+
+- Every run stopped on EOS by itself. GPU allocation was 4.15 GiB in every run.
+- Frames take 13.3–13.5 ms with the codec decoding beside them, against 13.0–13.2 ms for the talker alone (stage b). The talker sets the pace: the codec needs about 5.4 ms per 80 ms frame on the CPU.
+- Prefill was 0.13–0.14 s in all but the first process after the window opened, where it took 1.0 s. The talker alone measured 18–27 ms of GPU time for it (stage b). The rest is likely the first GPU touch of the mapped 3.6 GiB weights, which are no longer in the page cache. This has not been measured.
+- The real-time factor counts the whole request, including the prefill. For streaming, the time to first audio matters more: 0.20–0.24 s warm.
