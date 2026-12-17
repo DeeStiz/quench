@@ -51,4 +51,5 @@ generate-options-test
 model-plan-test
 hardware-test
 studio-test
+reasoning-bench-test
 scratch-pool-test

@@ -56,7 +56,7 @@ No host swapouts during these cold requests. Thermal differences and one pair pe
 
 ## Task completion
 
-[reasoning_bench.py](../tools/reasoning_bench.py) measures complete non-streamed HTTP responses. It scores raw JSON integers and arrays, the small C assignment after removing whitespace and a two-turn inventory call with a fixed result. An incorrect call fails immediately. The script never runs generated code. A correct value wrapped in Markdown fails the format requirement. The `code` suite uses five additional input/output problems about an LRU cache, half-open intervals, integer overflow, stable sorting and a ring buffer. These small checks do not establish general coding quality.
+[reasoning_bench.py](../tools/reasoning_bench.py) measures complete non-streamed HTTP responses. It scores raw JSON integers and arrays, the small C assignment after removing whitespace and a two-turn inventory call with a fixed result. An incorrect call fails immediately. The script never runs generated code. A correct value wrapped in Markdown fails the format requirement. The `code` suite uses five additional input/output problems about an LRU cache, half-open intervals, integer overflow, stable sorting and a ring buffer. These small checks do not establish general coding quality. The `extended` and `full` suites add 61 generated tasks ([evaluation guide](evaluation.md)); `all` remains the ten described here.
 
 Start each arm as a fresh primary and wait for `/v1/models` to confirm the expected active checkpoint and draft mode. Omit the drafter flags for MTP or omit only the row cap for the normal DFlash2 path. Use the same named request model as the primary. The example uses two shells in the same exclusive window.
 
