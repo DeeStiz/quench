@@ -124,6 +124,15 @@ int ink_graph_forward(ink_graph *g, uint32_t start_pos, uint32_t rows,
                       int logits_mode, int capture_snap, int dspark_flags,
                       qd_op *ops, uint32_t max_ops, uint32_t *out_count);
 
+// Build, without running it, the largest graph the engine takes: a whole
+// chunk (or the capacity when smaller) at position 0 with the head and, with
+// a drafter, the prefill's tap capture and commit. The engine does this once
+// when it opens, before the verify graphs it prewarms and any other graph,
+// and the planner does the same, so every later graph takes its scratch from
+// these buffers (src/scratch_pool.h) and the pool stays at one chunk's
+// working set.
+int ink_graph_prime(ink_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops);
+
 // Op recording, for the adapter's other graphs (rollback, draft blocks).
 typedef struct {
   ink_graph *g;

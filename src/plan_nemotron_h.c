@@ -113,14 +113,16 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     nh_graph_shape(g);
     g->io_ids = g->dummy = g->logits = g->winners = g->token = QD_PLAN_HANDLE;
     g->scratch = qd_plan_pool(&w->counter, 0);
-    if (o->prompt) {
+    // The whole chunk's graph the engine builds when it opens.
+    st = nh_graph_prime(g, o->chunk, w->ops, NH_MAX_OPS);
+    if (!st && o->prompt) {
       // One request: the prompt in chunks, then one row per further output ID.
       int last = 0;
       for (uint32_t at = 0, rows; !st && (rows = qd_plan_chunk_rows(o, at, &last)); at += rows)
         st = step(w, at, rows, last);
       if (!st)
         st = walk(w, o->prompt, 1, (uint64_t)o->prompt + o->tokens - 1);
-    } else {
+    } else if (!st) {
       // Whole chunks from the start, and a decode step at every position.
       uint32_t rows = (uint32_t)qd_min64(o->chunk, o->capacity);
       st = walk(w, 0, rows, o->capacity) || walk(w, 0, 1, o->capacity);

@@ -186,7 +186,9 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     // Prefill steps capture and commit the drafter's taps; verify steps
     // capture them when drafts are verified in batches.
     int prefill = g->drafter ? 1 | 2 : 0, verify = g->drafter && o->batch_verify;
-    // Prewarming at open builds every verify width at position 0.
+    // The whole chunk's graph the engine builds when it opens, then the
+    // verify widths prewarming builds at position 0.
+    st = ink_graph_prime(g, o->chunk, w->ops, INK_MAX_OPS);
     for (uint32_t rows = 1; !st && rows <= (o->batch_verify ? INK_COPY_LIMIT + 1u : 1u); ++rows)
       st = step(w, 0, rows, 2, g->drafter ? 1 : 0);
     uint64_t first = 0, end = o->capacity;

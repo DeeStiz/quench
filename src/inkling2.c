@@ -1428,6 +1428,13 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     }
   }
   e->bind_s = now() - t0;
+  // The whole chunk's graph, built and not run, takes the scratch every later
+  // graph runs in (src/scratch_pool.h), the prewarmed verify graphs included.
+  if (ink_graph_prime(&e->g, e->options.chunk, e->ops, INK_MAX_OPS)) {
+    fail(error, error_size, "%s", e->g.error);
+    inkling2_close((qd_adapter *)e);
+    return NULL;
+  }
 
   if (e->options.prewarm) {
     double tp = now();

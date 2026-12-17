@@ -288,3 +288,8 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
   *out_count = b.count;
   return 0;
 }
+
+int nh_graph_prime(nh_graph *g, uint32_t chunk, qd_op *ops, uint32_t max_ops) {
+  uint32_t count, rows = chunk < g->capacity ? chunk : g->capacity;
+  return nh_graph_forward(g, 0, rows, 1, ops, max_ops, &count);
+}

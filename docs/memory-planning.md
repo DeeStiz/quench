@@ -113,7 +113,7 @@ A residual of 1–4 MiB per family covers constant slabs and small buffers.
 
 **Scratch** comes from each adapter's own allocation code wherever that code runs without Metal:
 
-- **Inkling-2, Nemotron-H and Qwen3.5** build a graph for every step and take its scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. The pool creates buffers through a function its owner supplies. Each adapter's forward graph builder is in a file with no Metal calls ([`nemotron_h_graph.c`](../src/nemotron_h_graph.c), [`qwen35_forward.c`](../src/qwen35_forward.c), [`inkling2_graph.c`](../src/inkling2_graph.c)) that the engine and `quench check` both compile. The planner runs that builder for the steps an engine would take, on a pool whose backend only counts, and reports the pool's total. That total is the `scratch_bytes` the engine reports. Image rows and the DSpark drafter's ops reach the builders through callbacks and take no pool scratch. What a request adds to a graph (sampling and its shortlist pass, rollback snapshots, hidden-state taps, allowed-ID ranges) changes the ops and none of the scratch requests.
+- **Inkling-2, Nemotron-H and Qwen3.5** build a graph for every step and take its scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. A request whose own size has no free buffer takes the free buffer of the smallest larger size that an earlier graph created, and only then creates one. Each engine builds, without running it, its whole chunk's graph (the chunk's rows, or the capacity's when fewer, with the head) when it opens (`nh_graph_prime`, `q35_forward_prime`, `ink_graph_prime`), so every later graph, whatever its rows, runs in those buffers. The pool creates buffers through a function its owner supplies. Each adapter's forward graph builder is in a file with no Metal calls ([`nemotron_h_graph.c`](../src/nemotron_h_graph.c), [`qwen35_forward.c`](../src/qwen35_forward.c), [`inkling2_graph.c`](../src/inkling2_graph.c)) that the engine and `quench check` both compile. The planner runs that builder for the steps an engine would take, on a pool whose backend only counts, and reports the pool's total. That total is the `scratch_bytes` the engine reports. Image rows and the DSpark drafter's ops reach the builders through callbacks and take no pool scratch. What a request adds to a graph (sampling and its shortlist pass, rollback snapshots, hidden-state taps, allowed-ID ranges) changes the ops and none of the scratch requests.
 - **Gemma 4** allocates a fixed list once at open. [`src/gemma4_scratch.h`](../src/gemma4_scratch.h) holds the sizes; the adapter creates one buffer per entry and the planner adds them up.
 - **Qwen4** is fitted to the measurements below: piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by the chunk over 2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
 
@@ -127,29 +127,29 @@ Qwen4's builder ([`src/decode_build.c`](../src/decode_build.c), power-of-two siz
 
 ### Which steps the scratch covers
 
-The pool keeps every size any graph has taken, so a pool family's scratch depends on the steps its engine has run.
+Both kinds of plan start with the whole chunk's graph the engine builds when it opens, and for Inkling-2 the verify graphs it prewarms. Every step after them runs in their buffers, so a pool family's scratch is that graph's working set however many requests of whatever length the engine runs: the planner still builds the steps below, and they add nothing.
 
 - **Without `--prompt`**: whole chunks of the planned rows (the chunk, or the capacity when smaller), and a decode step at every position up to the capacity. A step's position changes its requests only through the attention's split (`nh_graph_parts`, `ink_graph_parts`; never for Qwen3.5), so the planner builds one graph per split. Inkling-2 adds the verify graphs it prewarms at open and, with drafts, every verify width at every split: up to eight rows, the pending ID and seven copied or DSpark drafts.
 - **`--prompt N [--tokens T]`** plans one request on a newly opened engine: N prompt IDs in chunks, the last one partial, then T output IDs (1 when omitted). The capacity must hold N + T − 1 positions.
 
-`--prompt` reproduces the `scratch_bytes` of a `quench-generate` run with 64 output IDs (measured December 16, 2026; `quench-generate` shortens its chunk to the prompt, so the 8-ID plans pass `--chunk 8`):
+`--prompt` gives the `scratch_bytes` of a `quench-generate` run with 64 output IDs (`quench-generate` shortens its chunk to the prompt, so the 8-ID plans pass `--chunk 8`). The planned bytes come from the builders; the earlier columns were measured on December 16, 2026, before the pool took larger buffers and the engines built the whole chunk's graph at open, and the planner gave the same bytes then. The new bytes have not yet been measured on an engine:
 
-| Model | 8-ID prompt | 2,500-ID prompt (2,048 and 452 rows) |
-| --- | --- | --- |
-| Nemotron 3.5 Lightning 30B-A3B | 1,676,672 | 666,924,224 |
-| Qwen3.5 4B | 1,313,920 | 374,229,632 |
-| Dust 9B | 1,645,696 | 466,426,496 |
-| Inkling-2 Mini, `--mtp 0` (`--plain`) | 2,455,040 | 709,890,048 |
-| Inkling-2 Mini, DSpark and copied drafts | 7,749,248 | 723,647,488 measured, 727,840,768 planned |
+| Model | 8-ID prompt | 2,500-ID prompt (2,048 and 452 rows) | Earlier 8-ID | Earlier 2,500-ID |
+| --- | --- | --- | --- | --- |
+| Nemotron 3.5 Lightning 30B-A3B | 1,495,680 | 495,117,056 | 1,676,672 | 666,924,224 |
+| Qwen3.5 4B | 1,207,296 | 306,456,576 | 1,313,920 | 374,229,632 |
+| Dust 9B | 1,508,352 | 381,960,192 | 1,645,696 | 466,426,496 |
+| Inkling-2 Mini, `--mtp 0` (`--plain`) | 2,266,560 | 578,851,904 | 2,455,040 | 709,890,048 |
+| Inkling-2 Mini, DSpark and copied drafts | 2,266,560 | 578,851,904 | 7,749,248 | 723,647,488 measured, 727,840,768 planned |
 
-The plan equals the measurement in every cell but the last. There the width of each verify step followed the drafts, and the run took the split attention's part buffers for some widths only. The plan counts all eight: 4,193,280 B more, 42 part-buffer units of 99,840 B. A request that ends by position 256 takes no part buffers, which is why the 8-ID run is exact.
+Each 2,500-ID cell is now the 2,048-row chunk's graph alone: the 452-row remainder (171,559,616 B of sizes of its own before), the decode steps, Inkling-2's verify widths and their split attention's part buffers all run in its buffers. The plan without `--prompt` at a 2,048-row chunk gives the same bytes. That is also why the DSpark cells no longer depend on which widths the drafts chose.
 
-Two things the default plan leaves out:
+What the plan leaves out:
 
-- **Partial chunks.** Each distinct prefill length adds its own sizes. On Lightning 30B a 452-row remainder adds 171,559,616 B to the whole chunk's 495,117,056 B. An engine that has prefilled many different lengths holds more scratch than the default plan, up to the 6 GiB limit, where the next graph fails to build. `--prompt` plans a given length. Qwen4's power-of-two classes bound this growth; the pool has no such bound.
-- **Requests the engine has not seen.** The plan is for an engine that runs the planned steps and no others.
+- **Requests the engine has not seen.** The plan is for an engine that runs the planned steps. The long-lived test below holds the pool at the whole chunk's bytes over 50 prompts of 100 to 6,000 IDs and over every chunk length from 9 to 2,048 rows. A graph with a request larger than every free buffer of the chunk's would still create its own.
+- **The order the graphs are built in.** The bound rests on the whole chunk's graph coming first. Shorter chunks (a `quench-tune` profile, forced split boundaries) then run in its buffers. Built the other way round, the larger graph cannot use the smaller one's buffers: one decode row and then a 2,048-row chunk hold 495,245,312 B on Lightning 30B, against 495,117,056 B for the chunk first. Before the pool took larger buffers, 50 random prompts held 14.0 GB on Lightning 30B, past the 6 GiB limit where the next graph fails to build, and every length from 9 to 2,048 rows held 120 GB.
 
-Two tests hold this without a GPU. `make graph-scratch-test` runs the three builders on a counting pool: Nemotron-H's requests against sizes worked out by hand (186,368 B for one row, 495,117,056 B for a 2,048-row chunk), every family's requests over the runs in the table against the measured bytes, one step's buffers in creation order with and without sampling, snapshots, taps and ID ranges, and every position against the one-graph-per-split rule. `make scratch-pool-test` covers the pool itself.
+Two tests hold this without a GPU. `make graph-scratch-test` runs the three builders on a counting pool: Nemotron-H's requests against sizes worked out by hand (186,368 B for one row, 495,117,056 B for a 2,048-row chunk), every family's requests over the runs in the table, one step's buffers in creation order with and without sampling, snapshots, taps and ID ranges, every position against the one-graph-per-split rule, and a long-lived engine for each family (Lightning 30B, Qwen3.5 4B, Dust 9B, Sabi LoopRes and Inkling-2 Mini verifying up to eight rows) whose pool stays at the whole chunk's bytes over the prompts above. `make scratch-pool-test` covers the pool itself, including the larger-buffer rule against a model that keeps every buffer's state.
 
 ## Calibration (M5 Max, 48 GiB, December 16, 2026)
 
@@ -200,8 +200,8 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 **Not established:**
 
 - **Qwen4 scratch at untested chunks.** It has been measured at 512 and 2,048 rows (plus 43 rows from the first window). The trellis factor and the NVFP4 and DFlash2 offsets rest on one point each.
-- **Pool scratch beyond the runs above.** The planned bytes equal the engines' at an 8-ID and a 2,500-ID prompt with 2,048-row chunks and BF16 KV. Other capacities, chunks and NVFP4 KV run the same builder but have not been compared with an engine's `scratch_bytes`. `make plan-gpu-test` makes that comparison.
-- **Inkling-2's verify widths.** With drafts the plan is an upper bound past position 256, by at most the part buffers of the widths a run never takes.
+- **Pool scratch beyond the runs above.** Before the larger-buffer rule the planned bytes equaled the engines' at an 8-ID and a 2,500-ID prompt with 2,048-row chunks and BF16 KV. The bytes in the table come from the same builders and have not been compared with an engine's `scratch_bytes` since; nor have other capacities, chunks and NVFP4 KV. `make plan-gpu-test` makes that comparison.
+- **Inkling-2's verify widths.** With drafts every verify width runs in the chunk's buffers, so the plan no longer depends on the widths a run takes. Before, it was an upper bound past position 256, by at most the part buffers of the widths a run never took.
 - **Qwen4 long-context pools.** They are a bound from the code.
 - **Decode with many tokens.** The calibration probe generated 4 tokens (`plan-gpu-test` now generates 64).
 - **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured. A Sabi LoopRes checkpoint's router takes four more buffers for each step in the same builder: 17 saved hidden rows per token, their inverse RMS, the rank-128 projection and the query. `tests/graph_scratch_test.c` holds their sizes and order; no engine's `scratch_bytes` has been compared with that plan.

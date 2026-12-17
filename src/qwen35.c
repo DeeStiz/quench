@@ -924,6 +924,13 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     return NULL;
   }
   e->bind_s = now() - t0;
+  // The whole chunk's graph, built and not run, takes the scratch every later
+  // graph runs in (src/scratch_pool.h).
+  if (q35_forward_prime(&e->f, e->options.chunk, e->ops, Q35_MAX_OPS)) {
+    fail(error, error_size, "%s", e->f.error);
+    q35_close((qd_adapter *)e);
+    return NULL;
+  }
   if (e->options.prewarm) {
     double tp = now();
     uint32_t n;
