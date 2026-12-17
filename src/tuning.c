@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 int stage_open(const char *);
+const char *stage_open_error(void);
 void stage_close(void);
 int stage_buffer(size_t);
 void *stage_data(unsigned);
@@ -161,7 +162,9 @@ int tune_measure(tune_plan *plan, const char *path, int deep) {
   if (stage_thermal() >= 2)
     return -1;
   int rc = stage_open(path);
-  if (!rc)
+  if (rc)
+    fprintf(stderr, "quench: %s\n", stage_open_error());
+  else
     rc = sweep(plan, deep ? 15 : 5);
   stage_close();
   return stage_thermal() >= 2 ? -1 : rc;
