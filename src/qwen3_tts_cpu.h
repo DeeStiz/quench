@@ -78,7 +78,8 @@ void qt_spk_close(qt_spk *s);
 // Slaney filters to 12 kHz, natural log with floor 1e-5. Returns the frame
 // count (writes nothing when mel is NULL) or -1 for count < 1024.
 long qt_spk_mel(const float *pcm, size_t count, float *mel);
-// x-vector (spk_dim floats) of a log-mel [frames x mel_dim]. 0 or -1.
+// x-vector (spk_dim floats) of a log-mel [frames x mel_dim]. 0, or -1 for
+// too few frames to reflect-pad (5 for the 1.7B encoder).
 int qt_spk_xvector(const qt_spk *s, const float *mel, uint32_t frames,
                    float *out);
 // Both steps from 24 kHz mono PCM. 0 or -1.

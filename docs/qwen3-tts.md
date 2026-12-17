@@ -178,19 +178,19 @@ The text, voice and codec stages run on the CPU in C with Accelerate (`src/qwen3
 
 **Prompt.** The text projection runs as two sgemms over float32 copies of the BF16 weights, which are converted on each call (unmeasured). The speaker row is the x-vector itself for Base and a codec-embedding row for CustomVoice. A dialect speaker replaces `chinese` or `auto` with its dialect's language row; an explicit other language is kept. `qt_language_id` does not offer dialect rows by name, so the override looks them up directly.
 
-**Decision: the codec decoder streams with full causal state instead of upstream's chunks.** Every layer after the codebooks is causal: the convolutions pad on the left, the transposed convolutions cut their right overhang, and the transformer attends to the 72 frames up to and including the current one. So each causal convolution keeps its last dilation × (kernel − 1) input rows, each kernel-2s transposed convolution its last input row, and the transformer its last 71 rotated keys and values. Decoding frames in any split (one at a time for streaming, or all at once) then gives the same samples as one pass over the whole utterance, with fixed scratch: blocks of `QT_CODEC_BLOCK` = 25 frames, four buffers of the widest stage (48,054 × 96 floats) plus the transformer rows and window, 77 MiB in total whatever the length. Upstream's 300-frame chunks with 25 frames of context instead restart the transformer and the convolutions at each chunk. On the 600-frame greedy fixture that chunking differs from the single pass after frame 300 at 35.0 dB SNR (max 1.2 × 10⁻³; the first 300 frames are identical), while Quench's decoder matches the single pass at 107.8 dB. The memory plan now counts this scratch (`qt_codec_scratch_plan`): 0.12 GiB of scratch instead of 0.71.
+**Decision: the codec decoder streams with full causal state instead of upstream's chunks.** Every layer after the codebooks is causal: the convolutions pad on the left, the transposed convolutions cut their right overhang, and the transformer attends to the 72 frames up to and including the current one. So each causal convolution keeps its last dilation × (kernel − 1) input rows, each kernel-2s transposed convolution its last input row, and the transformer its last 71 rotated keys and values. Decoding frames in any split (one at a time for streaming, or all at once) then gives the same samples as one pass over the whole utterance, with fixed scratch: blocks of `QT_CODEC_BLOCK` = 25 frames, four buffers of the widest stage (48,054 × 96 floats) plus the transformer rows and window, 77 MiB in total whatever the length. Upstream's 300-frame chunks with 25 frames of context instead restart the transformer and the convolutions at each chunk. Emulating that chunking with the reference tool's decoder (an ad-hoc script calling its `codec_decode` on 325-frame windows and dropping the 25 context frames, not the upstream package) on the 600-frame greedy fixture gives output that differs from the single pass after frame 300 at 35.0 dB SNR (max 1.2 × 10⁻³; the first 300 frames are identical), while Quench's decoder matches the single pass at 107.8 dB. The memory plan now counts this scratch (`qt_codec_scratch_plan`): 0.12 GiB of scratch instead of 0.71.
 
 Activations are time-major rows, so a causal convolution is one `cblas_sgemm` per kernel tap over rows shifted by tap × dilation, with no im2col. A transposed convolution with stride *s* and kernel 2*s* is two sgemms (current and previous input row) whose output rows are already the interleaved samples. Snake-beta is `vvsinf` plus vDSP; GELU is erf. The decoder copies its float32 weights into these layouts at open: 0.425 GiB, about 0.4–1.3 s depending on load.
 
 ### Accuracy
 
-`build/qwen3_tts_cpu_test MODEL REFDIR --tokens tests/qwen3_tts_tokens.json --wav build/jfk.wav` against the stage-a dumps. It is `make qwen3-tts-cpu-test MODEL=… QT_REF=… QT_WAV=…`, a CPU goal; without `QT_REF` the goal runs only the model-free checks. Tolerances are set at least 10× above the measured error and well below anything audible or decision-changing.
+`build/qwen3_tts_cpu_test MODEL REFDIR --tokens tests/qwen3_tts_tokens.json --wav build/jfk.wav` against the stage-a dumps. It is `QT_REF=… QT_WAV=… make qwen3-tts-cpu-test MODEL=…`, a CPU goal. `QT_REF` and `QT_WAV` go in the environment because the build router accepts only a few `make` variables as arguments. Without `QT_REF` the goal runs only the model-free checks. Tolerances are set at least 10× above the measured error and well below anything audible or decision-changing.
 
 | Stage | sample1 (54 frames) | ref1 (600 frames) | Check |
 | --- | --- | --- | --- |
 | Tokenizer | 20/20 strings, plus the reference prompt IDs | same | exact |
 | Prefill / trailing / pad rows | max error 2.0e-6 / 1.4e-6 / 1.1e-6 (relative to the largest value: 1.3e-7, 1.5e-6, 1.6e-6) | same | < 2e-4 relative |
-| Prefill, `--language auto` (9 rows) | max error 2.0e-6 | | < 2e-4 relative |
+| Prefill, `--language auto` (9 rows; dump from `tools/qwen3_tts_reference.py … --language auto --max-frames 2`) | max error 2.0e-6 | | < 2e-4 relative |
 | Log-mel (natural log) | max 2.2e-3, 105.1 dB | same | > 90 dB and < 5e-3 |
 | x-vector from the reference mel | max 1.9e-6 (1.2e-7 relative), cosine 1.00000000 | same | < 1e-3 relative |
 | x-vector from Quench's mel | 126.5 dB, cosine 1.00000000 | same | cosine > 0.99999 |
@@ -199,7 +199,7 @@ Activations are time-major rows, so a causal convolution is one `cblas_sgemm` pe
 | Waveform | max 8.9e-6, 106.8 dB | max 6.6e-6, 107.8 dB | > 50 dB |
 | Streaming in pieces of 1–9 frames vs one call | max 4.4e-6 | max 4.6e-6 | < 1e-5 |
 
-The log-mel's largest errors are in the quietest bins, where float32 FFT rounding (vDSP here, torch in the reference) is a large share of the magnitude. They do not reach the x-vector.
+The log-mel error (vDSP's FFT here, torch's in the reference, both float32) does not reach the x-vector: from Quench's own mel it still has cosine 1.00000000.
 
 The tokenizer cases (`tests/qwen3_tts_tokens.py`, which writes `tests/qwen3_tts_tokens.json` with transformers' `Qwen2TokenizerFast` in the venv) cover contractions, numbers, punctuation runs, decomposed accents (NFC), tabs and CRLF, leading and trailing spaces, Chinese, Japanese, Korean, Cyrillic, Arabic, emoji with ZWJ sequences and skin tones, a URL and an empty string. Strings that spell special tokens are not covered: the reference tokenizer knows only `<|endoftext|>` as special, and plain text never needs them.
 
@@ -224,13 +224,13 @@ M5 Max CPU, measured while other agents' builds kept the load average at 11–16
 | x-vector of 11 s | 38–42 ms |
 | Weight copy at `qt_codec_open` | 0.4–1.3 s |
 
-The vocoder convolutions take about two thirds of the decode time and run at about 2 TFLOP/s in every block. They are bound by sgemm throughput, not by the number of taps.
+In a profile of three 54-frame decodes (816 ms in total), the vocoder convolutions took 536 ms, or two thirds. That is 1.1–1.4 TFLOP/s in each block (48·C² FLOP per output row for the three residual units), and the narrow 96-channel block is only slightly slower than the 768-channel one. The rest: transformer 68 ms, upsamplers and the first convolution 69 ms, transposed convolutions 84 ms, Snake 57 ms.
 
 ### Tried and dropped
 
-- **Single-threaded Snake.** With `vvsinf` over whole buffers, Snake took 206 of 1,080 ms (19%) on three 54-frame decodes. Splitting rows across up to eight GCD workers cut that to 57 ms and the decode from 83 to 60 ms per audio second. Kept.
+- **Single-threaded Snake (dropped).** With one `vvsinf` call per whole buffer, Snake took 207 of 977 profiled ms (21%) on three 54-frame decodes. Splitting rows across up to eight GCD workers cut Snake to 57 ms and the total to 816 ms, which is 75 → 63 ms per audio second from the profile totals.
 - **Upstream chunking (300 + 25 frames).** Replaced by the stateful decoder above: exact against the single pass instead of 35 dB after the first chunk, with 77 MiB of scratch instead of about 0.7 GiB.
-- **im2col.** Not built. A materialised im2col for the 96-channel stage of a 325-frame chunk would be about 1.7 GB. Tap-wise sgemms over shifted time-major rows need no copy, and they already reach the same 2 TFLOP/s as the wide blocks.
+- **im2col.** Not built. A materialised im2col for the 96-channel stage of a 325-frame chunk would be about 1.7 GB. Tap-wise sgemms over shifted time-major rows need no copy, and the narrow blocks already reach nearly the throughput of the wide ones.
 - **Precomposing each codebook with its 256 → 512 projection.** Not done: it would double the codebook copies (32 → 64 MiB) to save two small sgemms per block.
 - **Linear or box resampling** (as in `voice_engine.c` for 16 kHz ASR input). Not measured; replaced by a Kaiser-windowed sinc (24 zero crossings, β 9, cutoff 0.95 × Nyquist, polyphase table for rational ratios). That resampler reaches cosine 0.999965 against librosa's soxr resampling.
 - **A float-angle sine in the unit tests.** `sinf` of a float phase near 10⁵ rad added −47 dB of phase noise and masked the resampler's stopband. The tests now use a periodic double phase.

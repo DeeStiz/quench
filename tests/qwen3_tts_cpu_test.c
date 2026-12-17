@@ -271,6 +271,9 @@ int main(int argc, char **argv) {
     qt_spk_xvector(spk, ref_mel, (uint32_t)frames, x1);
     double t3 = now();
     qt_spk_xvector(spk, mel, (uint32_t)frames, x2);
+    float x0[4096];
+    check(qt_spk_xvector(spk, mel, 4, x0) == -1 && qt_spk_xvector(spk, mel, 5, x0) == 0,
+          "x-vector refuses 4 frames (reflect pad 4), takes 5");
     cmp a = compare(x1, spk_ref, cfg->spk_dim), b = compare(x2, spk_ref, cfg->spk_dim);
     report("x-vector (ref mel)", a), report("x-vector (own mel)", b);
     check(a.max_abs < 1e-3 * a.ref_max && b.cosine > 0.99999, "x-vector matches the reference");

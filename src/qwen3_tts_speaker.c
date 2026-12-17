@@ -412,6 +412,10 @@ int qt_spk_xvector(const qt_spk *s, const float *mel, uint32_t T, float *out) {
     return -1;
   const uint32_t n = c->spk_blocks, last = c->spk_channels[n - 1], att = c->spk_attention;
   uint32_t wide = c->mel_dim, cat = 0, maxk = 1;
+  // Reflect padding needs more frames than the widest half-span.
+  for (uint32_t i = 0; i < n; ++i)
+    if (T <= (c->spk_dilations[i] * (c->spk_kernels[i] - 1) + 1) / 2)
+      return -1;
   for (uint32_t i = 0; i < n; ++i) {
     if (c->spk_channels[i] > wide)
       wide = c->spk_channels[i];
