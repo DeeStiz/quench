@@ -89,6 +89,14 @@ tokenizer-test: build/tokenizer_cli
 build/hardware_test: $(OBJ)/tests/hardware_test.o $(OBJ)/src/hardware_common.o
 	$(CC) $(LDFLAGS) $^ -o $@
 
+# The graph scratch pool the adapters share, on a counting backend.
+build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_pool.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: scratch-pool-test
+scratch-pool-test: build/scratch_pool_test
+	build/scratch_pool_test
+
 # The selector test links the native drafter with Darwin dead stripping.
 build/verify_width_test: $(OBJ)/tests/verify_width_test.o
 	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
@@ -131,9 +139,10 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test
+test: build/quench build/stdbit_test build/hardware_test build/scratch_pool_test
 	build/stdbit_test
 	build/hardware_test
+	build/scratch_pool_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/tool_timing_test.py
@@ -161,7 +170,7 @@ stage-probe: build/stage_device.dylib build/stages.metallib
 # The stage device takes its go/no-go from the hardware capability layer
 # (src/hardware_common.c), so every link with stage_device.o needs both.
 STAGE_HARDWARE := $(OBJ)/src/hardware_common.o $(OBJ)/src/hardware_apple.o
-ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/model_family.c src/adapter.c
+ENGINE_SOURCES := src/stage_device.m src/hardware_common.c src/hardware_apple.m src/decode_graph.c src/checkpoint.c src/checkpoint_bind.c src/model_family.c src/adapter.c src/scratch_pool.c
 # Module fragments (mk/<module>.mk) append to ENGINE_SOURCES and STAGE_AIR
 # and add their own targets, so new models and components do not edit the
 # shared rules. Included before ENGINE_OBJECTS expands ENGINE_SOURCES. A

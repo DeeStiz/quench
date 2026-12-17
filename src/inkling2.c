@@ -9,6 +9,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "dspark.h"
+#include "scratch_pool.h"
 #include "verify_width.h"
 #include "target_sampling.h"
 
@@ -92,12 +93,6 @@ typedef struct {
 typedef ink_visit_state visit_state;
 
 typedef struct {
-  uint64_t size;
-  uint32_t *handles;
-  uint32_t count, cap, cursor, saved_cursor;
-} scratch_pool;
-
-typedef struct {
   uint64_t key;
   int saved, reuse;
   uint64_t used;
@@ -147,9 +142,7 @@ typedef struct {
   uint32_t pos;
 
   // Scratch arena:
-  scratch_pool *pools;
-  uint32_t pool_count, pool_cap;
-  uint64_t scratch_bytes, scratch_limit;
+  qd_scratch_pool scratch;
 
   // Graph ops & variant cache:
   qd_op *ops;
@@ -265,76 +258,15 @@ static int need_q4(ink_engine *e, const w_entry *tbl, uint32_t n, q4_proj *p,
          need_w(e, tbl, n, &p->b, "%s.biases", stem);
 }
 
-// ---- Scratch pool ----------------------------------------------------------
+// ---- Scratch pool (src/scratch_pool.c) --------------------------------------
 
-static void scratch_reset_cursors(ink_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].cursor = e->pools[i].saved_cursor = 0;
+static int scratch_buffer(void *context, uint64_t bytes) {
+  (void)context;
+  return stage_buffer(bytes);
 }
 
 static uint32_t scratch_alloc(ink_engine *e, uint64_t bytes) {
-  if (bytes < 64)
-    bytes = 64;
-  bytes = (bytes + 63u) & ~63ull;
-  for (uint32_t i = 0; i < e->pool_count; ++i) {
-    if (e->pools[i].size == bytes) {
-      scratch_pool *p = &e->pools[i];
-      if (p->cursor < p->count)
-        return p->handles[p->cursor++];
-      if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-        fail(e->error, sizeof e->error, "scratch limit exceeded");
-        return 0;
-      }
-      int h = stage_buffer(bytes);
-      if (h < 0) {
-        fail(e->error, sizeof e->error, "cannot allocate scratch buffer");
-        return 0;
-      }
-      if (p->count == p->cap) {
-        uint32_t nc = p->cap ? p->cap * 2 : 4;
-        uint32_t *nh = realloc(p->handles, nc * sizeof *nh);
-        if (!nh) {
-          fail(e->error, sizeof e->error, "out of memory");
-          return 0;
-        }
-        p->handles = nh;
-        p->cap = nc;
-      }
-      p->handles[p->count++] = (uint32_t)h;
-      p->cursor = p->count;
-      e->scratch_bytes += bytes;
-      return (uint32_t)h;
-    }
-  }
-  if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-    fail(e->error, sizeof e->error, "scratch limit exceeded");
-    return 0;
-  }
-  if (e->pool_count == e->pool_cap) {
-    uint32_t nc = e->pool_cap ? e->pool_cap * 2 : 32;
-    scratch_pool *np = realloc(e->pools, nc * sizeof *np);
-    if (!np) {
-      fail(e->error, sizeof e->error, "out of memory");
-      return 0;
-    }
-    e->pools = np;
-    e->pool_cap = nc;
-  }
-  int h = stage_buffer(bytes);
-  if (h < 0) {
-    fail(e->error, sizeof e->error, "cannot allocate scratch buffer");
-    return 0;
-  }
-  uint32_t *handles = malloc(4 * sizeof *handles);
-  if (!handles) {
-    fail(e->error, sizeof e->error, "out of memory");
-    return 0;
-  }
-  handles[0] = (uint32_t)h;
-  e->pools[e->pool_count++] =
-      (scratch_pool){.size = bytes, .handles = handles, .count = 1, .cap = 4, .cursor = 1};
-  e->scratch_bytes += bytes;
-  return (uint32_t)h;
+  return qd_scratch_alloc(&e->scratch, bytes, e->error, sizeof e->error);
 }
 
 static uint32_t alloc_zero_buf(ink_engine *e, size_t bytes) {
@@ -452,7 +384,7 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
   const uint32_t *ds_taps = cap_ds ? qd_dspark_tap_ids(e->dspark) : NULL;
 
   // Persistent across the 48 visits (allocated first, before per-visit scratch reset).
-  scratch_reset_cursors(e);
+  qd_scratch_reset(&e->scratch);
   uint32_t x_a = scratch_alloc(e, (uint64_t)padded * H * 2);
   uint32_t x_b = scratch_alloc(e, (uint64_t)padded * H * 2);
   uint32_t blocks = scratch_alloc(e, (uint64_t)4u * padded * H * 2);
@@ -460,8 +392,7 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
   uint32_t prev_blk = scratch_alloc(e, (uint64_t)padded * H * 2); // h_12^(prev)
   uint32_t prev_hid = scratch_alloc(e, (uint64_t)padded * H * 2); // h_18^(prev)
   // Remember pool cursors after persistent buffers so per-visit scratch is reused!
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].saved_cursor = e->pools[i].cursor;
+  qd_scratch_save(&e->scratch);
 
   if (!x_a || !x_b || !blocks || !prelude || !prev_blk || !prev_hid)
     return -1;
@@ -477,8 +408,7 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
 
   for (uint32_t v = 0; v < e->num_visits && !b.failed; ++v) {
     // Reclaim per-visit scratch.
-    for (uint32_t i = 0; i < e->pool_count; ++i)
-      e->pools[i].cursor = e->pools[i].saved_cursor;
+    qd_scratch_restore(&e->scratch);
 
     uint32_t lidx = e->visit_phys[v];
     uint32_t pass = e->visit_pass[v];
@@ -837,8 +767,7 @@ static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
 
   // Final BlockAttentionResidual + final RMSNorm (fused!) + optional DSpark tap 48 & commit + LM head
   if ((logits_mode || cap_ds) && !b.failed) {
-    for (uint32_t i = 0; i < e->pool_count; ++i)
-      e->pools[i].cursor = e->pools[i].saved_cursor;
+    qd_scratch_restore(&e->scratch);
 
     uint32_t lm_in = 0;
     uint32_t lrows = logits_mode == 1 ? 1u : rows;
@@ -2009,9 +1938,7 @@ static void inkling2_close(qd_adapter *a) {
   qd_weights_free(e->backbone);
   if (e->opened)
     stage_close();
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    free(e->pools[i].handles);
-  free(e->pools);
+  qd_scratch_free(&e->scratch);
   for (uint32_t i = 0; i < INK_VARIANTS; ++i) {
     free(e->variants[i].ops);
     free(e->variants[i].plan);
@@ -2052,7 +1979,11 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     e->options.chunk = 512;
   if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
     e->options.capacity = 32768;
-  e->scratch_limit =
+  // Inkling-2 takes handle 0 as a buffer and creates the buffer before it
+  // records the handle (src/scratch_pool.h).
+  e->scratch.create = scratch_buffer;
+  e->scratch.create_first = 1;
+  e->scratch.limit =
       e->options.scratch_limit ? e->options.scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
   e->variant_limit =
       (e->options.variant_limit >= 8 && e->options.variant_limit <= INK_VARIANTS)
@@ -2206,7 +2137,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->copy[2] = e->copy.accepted;
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch_bytes;
+  r->scratch_bytes = e->scratch.bytes;
   r->chunk_seconds = e->chunk_s;
   e->failed = 0;
   return 0;
@@ -2334,7 +2265,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->copy[2] = e->copy.accepted;
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch_bytes;
+  r->scratch_bytes = e->scratch.bytes;
   ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
   free(out);
   r->parked_bytes = ink_park_total(&e->park, &r->parked);

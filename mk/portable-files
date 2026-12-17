@@ -41,3 +41,7 @@ src/dspark_check.c
 src/dspark.h
 # Qwen3.5 chat shares the four-image limit with vision input.
 src/vision.h
+# The graph scratch pool and its counting-backend test.
+src/scratch_pool.c
+src/scratch_pool.h
+tests/scratch_pool_test.c

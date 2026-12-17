@@ -66,8 +66,8 @@ Make shares the engine objects across the server, generator, streaming CLI and
 stage library. Clang and Metal record their header dependencies in `build/`.
 Use a fresh build directory after changing the SDK or compiler flags.
 
-`make portable-test` runs the C bit operations and loop checks, inspector tests,
-timing-client tests and accuracy tooling tests. It requires Jansson, Python 3.15
+`make portable-test` runs the C bit operations and loop checks, the graph
+scratch pool check, inspector tests, timing-client tests and accuracy tooling tests. It requires Jansson, Python 3.15
 and NumPy. `make test` alone omits the loop and accuracy checks. The optional `chat-test` and `tokenizer-test` also need tiktoken and
 the Qwen4 tokenizer files in `MODEL`.
 
@@ -116,9 +116,12 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 ## Naming and release
 
 Quench is named for the fast cooling step that hardens metal. The repository, `DeeStiz/quench`, is private. A public release needs:
-- a software license;
 - recorded dependency and model provenance;
 - reproducible benchmark fixtures with redistribution rights;
 - the tested combinations of checkpoint, quantization and hardware.
 
 Changing the repository's visibility is a separate decision.
+
+## License
+
+Quench is licensed under the [Apache License 2.0](LICENSE). Model weights keep their publishers' licenses and do not ship with Quench. Third-party code that Quench adapts or patches keeps its own license: see the [third-party notices](THIRD_PARTY_NOTICES.md) for the MLX kernels and the optional ggml patch, and for the Fish Audio model terms. The [Studio build](docs/studio.md) bundles the pinned Sand3D source with its own Apache license.
