@@ -1,6 +1,7 @@
 // Nemotron-H memory plan (src/nemotron_h.c).
 #include "model_plan_internal.h"
 #include "nemotron_h.h"
+#include "nemotron_h_graph.h"
 
 #include <stdlib.h>
 
@@ -67,57 +68,71 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-// The scratch pool of src/nemotron_h.c build_forward: buffers of one byte
-// size are shared, and each layer visit restores the cursors, so each size
-// needs the four residual buffers plus the most any layer kind takes.
+// Graph scratch: the adapter's own graph builder (src/nemotron_h_graph.c) on
+// a pool that only counts, over the steps an engine takes.
 typedef struct {
-  uint64_t H, I, SI, E, K, di, cd, ip, Q, KV;
-} nh_widths;
+  nh_graph g;
+  qd_plan_counter counter;
+  qd_op ops[NH_MAX_OPS];
+} nh_plan;
 
-enum { NH_SIZES = 32 };
-typedef struct {
-  uint64_t size[NH_SIZES];
-  uint32_t count[4][NH_SIZES]; // base, then Mamba, attention, MoE visits
-  int n;
-} nh_pool;
-
-static void take(nh_pool *p, int kind, uint64_t bytes, uint32_t count) {
-  bytes = bytes < 64 ? 64 : (bytes + 63) & ~63ull;
-  int i = 0;
-  while (i < p->n && p->size[i] != bytes)
-    ++i;
-  if (i == p->n) {
-    if (p->n == NH_SIZES)
-      return;
-    p->size[p->n++] = bytes;
-  }
-  p->count[kind][i] += count;
+static int step(nh_plan *w, uint64_t start, uint32_t rows, int logits) {
+  uint32_t count;
+  return nh_graph_forward(&w->g, (uint32_t)start, rows, logits, w->ops, NH_MAX_OPS, &count);
 }
 
-static uint64_t pool_bytes(const nh_widths *w, uint32_t rows) {
-  nh_pool p = {0};
-  uint64_t P = rows <= 8 ? rows : (rows + 31u) & ~31u;
-  take(&p, 0, P * w->H * 2, 4);
-  take(&p, 1, P * w->ip * 2, 1), take(&p, 1, rows * w->cd * 2, 1);
-  take(&p, 1, rows * w->di * 2, 1), take(&p, 1, P * w->di * 2, 1);
-  take(&p, 1, P * w->H * 2, 1);
-  take(&p, 2, P * w->Q * 2, 2), take(&p, 2, P * w->KV * 2, 2), take(&p, 2, P * w->H * 2, 1);
-  uint64_t S = (uint64_t)rows * w->K, active = S < w->E ? S : w->E;
-  take(&p, 3, S * 4, 2), take(&p, 3, rows * w->H * 2, 1), take(&p, 3, P * w->SI * 2, 2);
-  take(&p, 3, P * w->H * 2, 1);
-  if (rows > 8 && w->H % 64 == 0 && w->I % 64 == 0 && w->E <= 256) {
-    uint64_t cap = (S + active * 31 + 31) & ~31ull, bound = cap / 64 + active;
-    take(&p, 3, S * 4, 1), take(&p, 3, cap / 32 * 4, 1), take(&p, 3, (bound + 1) * 4, 1);
-    take(&p, 3, cap * w->H * 2, 2), take(&p, 3, cap * w->I * 2, 2);
+// Steps of rows each from first while they end by end, with the head. The
+// position changes a step's requests only through the attention's split
+// (nh_graph_parts), so one graph is built per split.
+static int walk(nh_plan *w, uint64_t first, uint32_t rows, uint64_t end) {
+  uint32_t built = UINT32_MAX;
+  for (uint64_t start = first; rows && start + rows <= end; start += rows) {
+    uint32_t parts = nh_graph_parts(&w->g, (uint32_t)start, rows);
+    if (parts != built && step(w, start, rows, 1))
+      return -1;
+    built = parts;
+  }
+  return 0;
+}
+
+static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  nh_plan *w = calloc(1, sizeof *w);
+  if (!w) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  char refused[512];
+  int st = nh_config_load(s->directory, &w->g.c, refused, sizeof refused);
+  if (st) {
+    snprintf(error, size, "%s: %s", s->directory, refused);
   } else {
-    take(&p, 3, S * w->I * 2, 1);
+    nh_graph *g = &w->g;
+    g->capacity = o->capacity;
+    g->kv_cache_q4 = o->nvfp4;
+    nh_graph_shape(g);
+    g->io_ids = g->dummy = g->logits = g->winners = g->token = QD_PLAN_HANDLE;
+    g->scratch = qd_plan_pool(&w->counter, 0);
+    if (o->prompt) {
+      // One request: the prompt in chunks, then one row per further output ID.
+      int last = 0;
+      for (uint32_t at = 0, rows; !st && (rows = qd_plan_chunk_rows(o, at, &last)); at += rows)
+        st = step(w, at, rows, last);
+      if (!st)
+        st = walk(w, o->prompt, 1, (uint64_t)o->prompt + o->tokens - 1);
+    } else {
+      // Whole chunks from the start, and a decode step at every position.
+      uint32_t rows = (uint32_t)qd_min64(o->chunk, o->capacity);
+      st = walk(w, 0, rows, o->capacity) || walk(w, 0, 1, o->capacity);
+    }
+    if (st)
+      snprintf(error, size, "%s: %s", s->directory, g->error);
+    else
+      qd_plan_take_scratch(p, &g->scratch, &w->counter);
+    qd_scratch_free(&g->scratch);
   }
-  uint64_t total = 0;
-  for (int i = 0; i < p.n; ++i) {
-    uint32_t most = qd_max64(p.count[1][i], qd_max64(p.count[2][i], p.count[3][i]));
-    total += p.size[i] * (p.count[0][i] + most);
-  }
-  return total;
+  free(w);
+  return st ? -1 : 0;
 }
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
@@ -150,25 +165,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->state = mamba * (qd_pg((kernel - 1) * conv * 2) + qd_pg(heads * head_dim * ssm * 4)) +
              qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) + qd_pg((vocab + 255) / 256 * 4) +
              qd_pg(64) + (1u << 20);
-  // Graph scratch fitted at chunks 512 and 2,048 on Lightning 30B
-  // (docs/memory-planning.md), scaled by the forward pass's pooled buffers.
-  // nh_config_load (validate) requires these keys; a missing one keeps the
-  // calibrated width.
-  static const nh_widths lightning = {2688, 1856, 3712, 128, 6, 4096, 6144, 10304, 4096, 256};
-  uint64_t di = heads * head_dim, cd = di + 2 * groups * ssm;
-  nh_widths w = {qd_plan_uint(t, "hidden_size", lightning.H),
-                 qd_plan_uint(t, "moe_intermediate_size", lightning.I),
-                 qd_plan_uint(t, "moe_shared_expert_intermediate_size", lightning.SI),
-                 qd_plan_uint(t, "n_routed_experts", lightning.E),
-                 qd_plan_uint(t, "num_experts_per_tok", lightning.K),
-                 di, cd, di + cd + heads,
-                 qd_plan_uint(t, "num_attention_heads", 32) * hd, nkv * hd};
-  double scratch = (72725116.0 + 206511.8 * (double)k) * (double)pool_bytes(&w, (uint32_t)k) /
-                   (double)pool_bytes(&lightning, (uint32_t)k);
-  if (!o->nvfp4)
-    scratch += 2662400.0;
-  p->scratch = (uint64_t)scratch;
-  return 0;
+  return scratch(s, o, p, error, size);
 }
 
 static int validate(const char *directory, char *error, size_t size) {

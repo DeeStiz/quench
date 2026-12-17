@@ -155,10 +155,17 @@ class ServerPlan(unittest.TestCase):
         self.assertTrue(plan["planned"])
         plan = cli(self.nem, "--dflash", self.root, "--memory-gib", 64, code=0)
         self.assertFalse(plan["planned"])
+        # Nemotron-H's loader takes MLX 4-bit weights only (nh_config_load); the
+        # fixture's config passes it, so the refused one drops its quantization.
         env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
-        plan = cli(self.nem, "--memory-gib", 512, code=0, env=env)
+        plain = self.root / "nem-plain"
+        mp.write_model(plain, {k: v for k, v in mp.NEMOTRON.items() if k != "quantization"},
+                       mp.TENSORS)
+        plan = cli(plain, "--memory-gib", 512, code=0, env=env)
         self.assertEqual((plan["planned"], plan["action"]), (False, "load"))
         self.assertIn("would refuse", plan["note"])
+        self.assertIn("not an MLX quantized checkpoint", plan["note"])
+        self.assertTrue(cli(self.nem, "--memory-gib", 512, code=0, env=env)["planned"])
 
     def test_qwen4_default_follows_the_earlier_rule(self):
         if not Path(QWEN4, "config.json").exists():

@@ -1,5 +1,5 @@
 # Inkling-2-Loop adapter (config, host-RAM parking, Metal 4 backbone & DSpark).
-ENGINE_SOURCES += src/inkling2_config.c src/inkling2_park.c src/inkling2.c src/dspark.c src/dspark_check.c
+ENGINE_SOURCES += src/inkling2_config.c src/inkling2_park.c src/inkling2_graph.c src/inkling2.c src/dspark.c src/dspark_check.c
 STAGE_AIR += build/inkling2.air build/dspark.air
 
 build/inkling2_config_test: $(OBJ)/tests/inkling2_config_test.o $(OBJ)/src/inkling2_config.o Makefile | build

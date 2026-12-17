@@ -1,0 +1,104 @@
+// The scratch buffers Gemma 4 allocates once at open, as byte sizes in the
+// order the adapter creates them (src/gemma4.c state(), then
+// gemma4_moe_alloc in src/gemma4_moe.c). quench check adds up the same lists
+// (src/plan_gemma4.c).
+#ifndef QUENCH_GEMMA4_SCRATCH_H
+#define QUENCH_GEMMA4_SCRATCH_H
+
+#include "gemma4_config.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+  GEMMA4_PARTS = 256,              // split-K parts of a global attention step
+  GEMMA4_GLOBAL_RECORD = 512 + 2,  // values each part keeps for a head
+  GEMMA4_SCRATCH = 19,             // buffers state() creates
+  GEMMA4_MOE_SCRATCH = 14,         // buffers gemma4_moe_alloc creates (zero: none)
+};
+
+// chunk: the most rows of a step (at most the capacity). copy_limit: the most
+// copied drafts a verify step checks, 0 without copying.
+static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
+                                        uint32_t capacity, uint32_t copy_limit,
+                                        size_t bytes[GEMMA4_SCRATCH]) {
+  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, HEADS = c->heads;
+  // The packed projection writes complete 16-row fragments, including
+  // the tail. Only real rows reach normalization, attention and the cache.
+  uint32_t m = (chunk + 15u) & ~15u;
+  uint32_t max_d =
+      c->global_head_dim > c->head_dim ? c->global_head_dim : c->head_dim;
+  uint32_t max_q = HEADS * max_d;
+  uint32_t loc_kv = c->kv_heads * c->head_dim;
+  uint32_t glb_kv = c->global_kv_heads * c->global_head_dim;
+  uint32_t max_kv = loc_kv > glb_kv ? loc_kv : glb_kv;
+  const size_t sizes[GEMMA4_SCRATCH] = {
+      (size_t)m * 4u,          // ids
+      (size_t)m * 4u,          // ends
+      (size_t)m * H * 2u,      // x
+      (size_t)m * H * 2u,      // hidden
+      (size_t)m * H * 2u,      // update
+      (size_t)m * max_q * 2u,  // q
+      (size_t)m * max_q * 2u,  // qr
+      (size_t)m * max_q * 2u,  // context
+      (size_t)m * max_kv * 2u, // k
+      (size_t)m * max_kv * 2u, // v
+      (size_t)m * max_kv * 2u, // kr
+      (size_t)m * max_kv * 2u, // vr
+      (size_t)m * FF * 2u,     // gate
+      (size_t)m * FF * 2u,     // up
+      (size_t)H * 2u,          // last
+      capacity > 128 ? (size_t)GEMMA4_PARTS * HEADS * GEMMA4_GLOBAL_RECORD * 4u
+                     : 4u,                       // partial
+      (size_t)V * 2u * (copy_limit + 1u),        // logits
+      (size_t)(V / Q35_ARGMAX_SPAN) * 8u,        // pairs
+      4u * ((size_t)copy_limit + 1u),            // token
+  };
+  for (uint32_t i = 0; i < GEMMA4_SCRATCH; i++)
+    bytes[i] = sizes[i];
+}
+
+// Rows the grouped expert kernels pack slots routed rows into (each active
+// expert's run padded to 32), and the most runs they take.
+static inline uint32_t gemma4_grouped_cap(uint32_t slots, uint32_t experts) {
+  uint32_t active = slots < experts ? slots : experts;
+  return (slots + active * 31u + 31u) & ~31u;
+}
+
+static inline uint32_t gemma4_grouped_bound(uint32_t cap, uint32_t slots,
+                                            uint32_t experts) {
+  uint32_t active = slots < experts ? slots : experts;
+  return cap / 64u + active;
+}
+
+// The MoE block's buffers. Steps of at most eight rows take only the first
+// seven; the grouped buffers are zero then.
+static inline void gemma4_moe_scratch_sizes(const gemma4_config *c, uint32_t chunk,
+                                            size_t bytes[GEMMA4_MOE_SCRATCH]) {
+  uint32_t m = (chunk + 15u) & ~15u;
+  uint32_t H = c->hidden, E = c->num_experts, K = c->top_k, MF = c->moe_ff;
+  uint32_t max_slots = chunk * K;
+  uint32_t small_slots = (chunk < 8u ? chunk : 8u) * K;
+  uint32_t max_cap = chunk > 8u ? gemma4_grouped_cap(max_slots, E) : 0u;
+  uint32_t max_bound = chunk > 8u ? gemma4_grouped_bound(max_cap, max_slots, E) : 0u;
+  const size_t sizes[GEMMA4_MOE_SCRATCH] = {
+      (size_t)m * H * 2u,                                  // r_in
+      (size_t)m * E * 2u,                                  // r_logits
+      (size_t)max_slots * 4u,                              // ids
+      (size_t)max_slots * 4u,                              // wts
+      (size_t)m * H * 2u,                                  // h2_in
+      (size_t)m * H * 2u,                                  // h2_out
+      (size_t)small_slots * MF * 2u,                       // mid_small
+      chunk > 8u ? (size_t)max_slots * 4u : 0u,            // pos
+      chunk > 8u ? (size_t)(max_cap / 32u) * 4u : 0u,      // owner
+      chunk > 8u ? (size_t)(max_bound + 1u) * 4u : 0u,     // runs
+      chunk > 8u ? (size_t)max_cap * H * 2u : 0u,          // packed_in
+      chunk > 8u ? (size_t)max_cap * MF * 2u : 0u,         // g_buf
+      chunk > 8u ? (size_t)max_cap * MF * 2u : 0u,         // u_buf
+      chunk > 8u ? (size_t)max_cap * H * 2u : 0u,          // packed_out
+  };
+  for (uint32_t i = 0; i < GEMMA4_MOE_SCRATCH; i++)
+    bytes[i] = sizes[i];
+}
+
+#endif

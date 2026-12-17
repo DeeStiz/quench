@@ -408,7 +408,15 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .nvfp4 = o->kv_nvfp4 == 1 || (o->kv_nvfp4 < 0 && pol->supports_tuning && tune_default_nvfp4()),
       .batch_verify = pol->batch_verify,
       .dspark = (caps & QD_CAP_DSPARK) && (depth > 0 || (pol->batch_verify && !o->no_dspark)),
-      .dflash_dir = dflash ? o->dflash_dir : NULL};
+      .dflash_dir = dflash ? o->dflash_dir : NULL,
+      .prompt = o->prompt,
+      .tokens = o->tokens ? o->tokens : 1};
+  if (o->plain) {
+    if (o->mtp_depth > 0 || dflash)
+      return fail(error, size, "--plain takes no drafts");
+    s->depth = s->vocab_limit = s->copy_gram = 0;
+    s->batch_verify = s->dspark = 0;
+  }
   // quench-server's default for tuned families with NVFP4 KV (tune_context).
   if (!o->capacity)
     s->capacity = qd_plan_default_capacity(c->arch, c->directory, s->dflash_dir, s->nvfp4,
@@ -417,6 +425,9 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "capacity must be 1 to %u", QD_ENGINE_MAX_CAPACITY);
   if (!s->chunk || s->chunk > 2048)
     return fail(error, size, "chunk must be 1 to 2048");
+  if (s->prompt && !qd_request_fits(s->capacity, s->prompt, s->tokens))
+    return fail(error, size, "a prompt of %u IDs and %u output IDs is past capacity %u",
+                s->prompt, s->tokens, s->capacity);
   return 0;
 }
 
@@ -464,6 +475,9 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options, qd_memory_p
       return fail(error, size, "capacity %u is past the model's %u positions", s.capacity,
                   p->max_capacity);
     s.capacity = base.capacity = p->max_capacity;
+    if (s.prompt && !qd_request_fits(s.capacity, s.prompt, s.tokens))
+      return fail(error, size, "a prompt of %u IDs and %u output IDs is past the model's %u positions",
+                  s.prompt, s.tokens, s.capacity);
     *p = base;
     if (c->planner->runtime(&src, &s, p, error, size))
       return -1;

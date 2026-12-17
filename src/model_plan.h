@@ -20,9 +20,14 @@ typedef struct {
   int mtp_depth;          // -1 family default, 0 off
   const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4)
   int no_dspark;          // ignore Inkling's DSpark sidecar
+  int plain;              // no drafts and one row per decode step (quench-generate --mtp 0)
   // The Mac whose server defaults apply (Qwen4 with NVFP4 KV defaults to
   // 131,072 positions where tune_context allows); NULL for 65,536.
   const qd_hardware *hardware;
+  // Scratch for one request on a fresh engine: prompt IDs prefilled in chunks,
+  // then tokens output IDs (0 for 1). With prompt 0, scratch is for whole
+  // chunks and every decode step up to capacity (docs/memory-planning.md).
+  uint32_t prompt, tokens;
 } qd_plan_options;
 
 // Bytes as Metal counts them (MTLDevice.currentAllocatedSize): file-mapped

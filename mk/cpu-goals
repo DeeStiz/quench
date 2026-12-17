@@ -58,3 +58,4 @@ server-plan-test
 studio-test
 reasoning-bench-test
 scratch-pool-test
+graph-scratch-test

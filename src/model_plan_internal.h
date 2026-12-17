@@ -4,6 +4,7 @@
 
 #include "checkpoint.h"
 #include "model_plan.h"
+#include "scratch_pool.h"
 
 #include <jansson.h>
 
@@ -32,6 +33,7 @@ typedef struct {
   uint32_t capacity, chunk, depth, vocab_limit, copy_gram;
   int nvfp4, batch_verify, dspark;
   const char *dflash_dir;
+  uint32_t prompt, tokens; // one request (tokens at least 1), or prompt 0
 } qd_plan_settings;
 
 // Weights as one binder maps and copies them. duplicates are copied bytes
@@ -81,6 +83,55 @@ static inline void qd_plan_add(qd_memory_plan *p, uint64_t *field, uint64_t byte
   *field += bytes;
   if (bytes > p->largest_buffer)
     p->largest_buffer = bytes;
+}
+
+// Graph scratch. Nemotron-H, Qwen3.5 and Inkling-2 take it from
+// src/scratch_pool.c, which creates buffers through a function its owner
+// supplies. Their planners run the adapter's own graph builder over the steps
+// an engine would take, on a pool whose buffers are only counted here, so the
+// plan holds the requests the engine makes.
+typedef struct {
+  int handles;      // buffers created
+  uint64_t metal;   // their bytes as Metal counts them, each rounded to the page
+  uint64_t largest; // the largest of them
+} qd_plan_counter;
+
+// State handles in a planner's graph are QD_PLAN_HANDLE (a zero head output
+// would be taken from scratch); the counted scratch handles follow it.
+enum { QD_PLAN_HANDLE = 1 };
+
+static inline int qd_plan_count_buffer(void *context, uint64_t bytes) {
+  qd_plan_counter *c = context;
+  c->metal += qd_pg(bytes);
+  c->largest = qd_max64(c->largest, qd_pg(bytes));
+  return QD_PLAN_HANDLE + ++c->handles;
+}
+
+// A pool for a planner: no limit, so a plan can report scratch past the
+// engine's and qd_plan_fit refuses it.
+static inline qd_scratch_pool qd_plan_pool(qd_plan_counter *c, int create_first) {
+  return (qd_scratch_pool){.create = qd_plan_count_buffer,
+                           .context = c,
+                           .lowest_handle = create_first ? 0 : 1,
+                           .create_first = create_first};
+}
+
+// The pool's total is the scratch_bytes the engine reports. Metal rounds each
+// of its buffers up to the page; that excess counts as state.
+static inline void qd_plan_take_scratch(qd_memory_plan *p, const qd_scratch_pool *pool,
+                                        const qd_plan_counter *c) {
+  p->scratch = pool->bytes;
+  p->state += c->metal - pool->bytes;
+  p->largest_buffer = qd_max64(p->largest_buffer, c->largest);
+}
+
+// The chunks an engine prefills a prompt in: rows of the chunk at start, and
+// whether it is the last. Returns 0 when start is the prompt's end.
+static inline uint32_t qd_plan_chunk_rows(const qd_plan_settings *o, uint32_t start,
+                                          int *last) {
+  uint32_t left = o->prompt - start, rows = left < o->chunk ? left : o->chunk;
+  *last = rows == left;
+  return rows;
 }
 
 typedef struct {

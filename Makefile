@@ -39,7 +39,9 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/plan_nemotron_h.c src/plan_qwen35.c src/plan_gemma4.c src/hardware_common.c \
   src/provider_policy.c src/model_family.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
-  src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c
+  src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
+  src/scratch_pool.c src/decode_graph.c src/nemotron_h_graph.c src/qwen35_ops.c \
+  src/qwen35_forward.c src/inkling2_graph.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -70,7 +72,7 @@ build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
 build/nemotron_h_manifest_cli: $(OBJ)/tests/nemotron_h_manifest_cli.o $(OBJ)/src/nemotron_h_config.o $(CHECKPOINT)
 build/quench build/tokenizer_cli build/chat_cli build/loop_test build/nemotron_h_manifest_cli:
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 build/stdbit_test: $(OBJ)/tests/stdbit_test.o
 	$(CC) $(LDFLAGS) $^ -o $@
@@ -113,7 +115,7 @@ endif
 build/server_plan_test: $(OBJ)/tests/server_plan_test.o $(SERVER_PLAN)
 build/server_plan_cli: $(OBJ)/tests/server_plan_cli.o $(SERVER_PLAN)
 build/server_plan_test build/server_plan_cli:
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 # The graph scratch pool the adapters share, on a counting backend.
 build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_pool.o
@@ -122,6 +124,18 @@ build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_poo
 .PHONY: scratch-pool-test
 scratch-pool-test: build/scratch_pool_test
 	build/scratch_pool_test
+
+# The adapters' graph builders, which quench check runs for scratch, against
+# the bytes their engines reported.
+GRAPH_SCRATCH := $(addprefix $(OBJ)/src/,scratch_pool.o decode_graph.o checkpoint.o \
+  nemotron_h_graph.o nemotron_h_config.o qwen35_forward.o qwen35_ops.o qwen35_config.o \
+  inkling2_graph.o inkling2_config.o)
+build/graph_scratch_test: $(OBJ)/tests/graph_scratch_test.o $(GRAPH_SCRATCH)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
+
+.PHONY: graph-scratch-test
+graph-scratch-test: build/graph_scratch_test
+	build/graph_scratch_test
 
 # The Qwen4 config check over a matrix of configurations (no GPU, no model).
 build/qwen4_dims_test: $(OBJ)/tests/qwen4_dims_test.o $(OBJ)/src/qwen4_config.o
@@ -173,11 +187,13 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli build/qwen4_dims_test
+test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
+    build/graph_scratch_test build/qwen4_dims_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
 	build/scratch_pool_test
+	build/graph_scratch_test
 	build/server_plan_test
 	build/qwen4_dims_test
 	$(PYTHON) tests/inspect_test.py build/quench
