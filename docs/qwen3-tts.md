@@ -308,4 +308,12 @@ The test used one test server on port 8091, built from this branch, inside `quen
   - A 512×512 image requested while speech was running waited for it to finish (+4.43 s), unloaded the speech engine, evicted the chat model and generated (+8.73 s).
   - Speech requested during the image waited until the image finished, then reloaded and finished at +10.83 s.
   - The chat model then reloaded beside the resident speech engine in 3.53 s (its plan fits, so nothing was drained), answered correctly, and speech kept working.
-- **Not measured:** a video request, and an alternate LLM large enough to make a chat switch drain speech.
+- **Rerun with the gates in place** (`tests/qwen3_tts_server_test.sh` at `a2316ac`, one window, primary plus Gemma 4 12B, `flux2-klein`, Decision, `qwen3-tts`, `supertonic` and `qwen3-asr`). All 27 requests returned 200:
+  - Speech took 1.02 s for 5.68 s of audio and 4.85 s for 27.08 s.
+  - A line of digits, a time and a date (9.28 s) ended on EOS. Qwen3-ASR heard it as written, apart from "415" as "for one five".
+  - Chat, 400 tokens: 3.34 s alone and 3.34 s with speech overlapping.
+  - Switching to Gemma 4 12B and back with speech resident took 3.08 s and 2.84 s. Speech answered on both models.
+  - Decision answered with speech resident and alongside warm speech.
+  - Footprint: 5.86–6.00 GB. Swap grew from 11.07 to 11.16 GB used.
+- **Also passed** in the same window: `tests/multimodal_server_test.py` (chat, image up to 2048², Supertonic → ASR, and an LTX video, so the video path's gate ran) and `decision_read_test.py --metal`.
+- **Not measured:** an alternate LLM large enough to make a chat switch drain speech, and the 503 path (the engine never failed its headroom check here).
