@@ -812,6 +812,7 @@ typedef struct {
   // A chat engine load and a cold speech engine load never overlap, so each
   // admission sees the other's memory.
   uint32_t chat_loading, speech_loading;
+  int decision_drained; // acquire_decision unloaded speech (heavy_end on release)
   qv_tts *tts_engines[MAX_VOICE_MODELS];
   qv_asr *asr_engines[MAX_VOICE_MODELS];
   char media_bin[PATH_MAX];
@@ -909,14 +910,43 @@ static void evict_llm_lane(void *ctx) {
   say("evicted LLM lane (%s) for GPU handoff", name);
 }
 
+static uint64_t speech_resident(server *s);
+static void chat_load_begin(server *s);
+static void chat_load_end(server *s);
+static void heavy_begin(server *s);
+static void heavy_end(server *s);
+
+// Decision on Metal allocates like a chat engine: no cold speech load may
+// overlap it, and resident GPU speech is unloaded when both would not fit
+// the working set beside the other lanes. Decision requests are serialized
+// by their lane, so one flag records the drain.
 static void acquire_decision(void *ctx, size_t bytes) {
   server *s = ctx;
+  chat_load_begin(s);
   ql_acquire(&s->lanes, QL_LANE_DECISION, bytes);
+  uint64_t speech = speech_resident(s), ws = s->hardware.working_set;
+  if (speech && ws) {
+    ql_snapshot snap;
+    ql_get_snapshot(&s->lanes, &snap);
+    uint64_t other = 0;
+    for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
+      if (lane != QL_LANE_DECISION)
+        other += snap.lanes[lane].resident_bytes;
+    if (bytes + speech + other > ws) {
+      heavy_begin(s);
+      s->decision_drained = 1;
+    }
+  }
 }
 
 static void release_decision(void *ctx, size_t bytes) {
   server *s = ctx;
   ql_release(&s->lanes, QL_LANE_DECISION, bytes, bytes > 0);
+  if (s->decision_drained) {
+    s->decision_drained = 0;
+    heavy_end(s);
+  }
+  chat_load_end(s);
 }
 
 static void evict_decision(void *ctx) {
