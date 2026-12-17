@@ -150,7 +150,7 @@ Not covered: prefills over 128 rows (the chunked path), 0.6B, and timing beside 
 | Encoding one frame's 682 dispatches on the CPU | 0.19 ms | |
 
 - A frame streams about 5.3 GB of weights: 2.8 GB for the talker step and 15 × 0.16 GB for the predictor. At 12.7 ms that is about 420 GB/s, 68% of peak. That is close to what Quench's chat decode reaches with similarly sized dependent steps (360–500 GB/s, [baseline](baseline.md)).
-- **First-prefill wall time is unattributed.** Across four processes it took 1,084, 980, 1,129 and 279 ms, against 18–27 ms of GPU time; the warm prefill in the same process took 19 ms. Mapping the 3.6 GiB file into the GPU on first use is the likely cause, but this was not measured. This is about a second before the first frame. It is open for stage d, which keeps the engine open between requests; making the weights resident once (for example with a residency set) is an idea, not tested.
+- **First-prefill wall time is unattributed.** Across four processes it took 1,084, 980, 1,129 and 279 ms, against 18–27 ms of GPU time; the warm prefill in the same process took 19 ms. Mapping the 3.6 GiB file into the GPU on first use is the likely cause, but this was not measured. This is about a second before the first frame. Stage d found the same cost after idle gaps and now pins the weights; see [Idle requests and pinned weights](#idle-requests-and-pinned-weights).
 - **Depth.** Teacher-forced over `ref1`'s 600 frames, the median was 14.0 ms a frame and 14.1 ms over the last 50 (positions 560–609), in a separate window from the 13.0 ms runs. Attention over the longer cache is a small share at this depth; positions up to 2,560 were not timed.
 - `MTLDevice.currentAllocatedSize` is 4.15 GiB with 2,560 positions, and it includes the no-copy file buffer: 3.59 GiB of weights plus 0.56 GiB of KV and scratch. That matches the plan above.
 
@@ -317,3 +317,41 @@ The test used one test server on port 8091, built from this branch, inside `quen
   - Footprint: 5.86–6.00 GB. Swap grew from 11.07 to 11.16 GB used.
 - **Also passed** in the same window: `tests/multimodal_server_test.py` (chat, image up to 2048², Supertonic → ASR, and an LTX video, so the video path's gate ran) and `decision_read_test.py --metal`.
 - **Not measured:** an alternate LLM large enough to make a chat switch drain speech, and the 503 path (the engine never failed its headroom check here).
+
+### Idle requests and pinned weights
+
+After deployment, five sequential warm requests on the live server (December 17, 2026, right after a restart) took 2.07–3.50 s for 3.9–4.3 s of audio, a real-time factor of 0.5–0.9, against 0.18–0.21 measured above. Two minutes later, back-to-back requests on the same server took 0.68–0.88 s, and the first request after 20–90 s idle took 1.7–2.6 s.
+
+**Cause: macOS drops the weights while the engine is idle.** The talker binds the model file in place (`newBufferWithBytesNoCopy` over `mmap`), so its 3.8 GB are clean file-backed pages. With 14–16 GB of swap in use on the 48 GB Mac, the system reclaims them within seconds of idling. The next prefill then faults the file back in from disk. With `QUENCH_PROFILE_TTS=1` the lane logs prompt, prefill, talker, codec and first-audio times, and the process's page-ins, for every piece. A `mincore` probe (diagnostic only, not committed) showed how much of the file stayed resident:
+
+| Idle before the request | File resident | Page-ins | Prefill | Request |
+| --- | --- | --- | --- | --- |
+| none (back to back) | 100% | 0 | 17–18 ms | 0.71–0.84 s |
+| 5 s | 90% | 998 | 523 ms | 1.33 s |
+| 10 s | 61% | 1,605 | 1,693 ms | 4.82 s |
+| 20 s | 0% | 4,728 | 1,424 ms | 3.80 s |
+| 40 s | 0% | 4,751 | 1,019 ms | 1.84 s |
+
+In the slowest requests the CPU codec also ran at a third of its usual speed (2.1–3.0 s against 0.6–0.8 s), which pushed first audio to 3–3.9 s. That matches the live 3.3–3.5 s requests. The talker itself never slowed: every request ran its frames at 12.4–14.3 ms.
+
+**Fix: wire the weights while the engine is open.** The lane now calls `qt_engine_pin`, which `mlock`s the model file mapping and every codec decoder allocation (weights and state). The pins are released when the engine closes, including when the server unloads it for image or video work. `QUENCH_TTS_PIN=0` turns pinning off. If the OS refuses, the lane logs one line and runs unpinned.
+
+Measured on a test server on port 8091 with the live service's full arguments, inside one `quench-build gpu --consumers-paused` window, in the order pinned, unpinned, pinned. Each run did two requests after each idle gap:
+
+| Idle | Pinned (two runs), first request | Unpinned, first request |
+| --- | --- | --- |
+| 1 s | 0.93–1.03 s | 0.85 s |
+| 2 s | 0.86–0.89 s | 0.91 s |
+| 5 s | 0.87–0.88 s | 1.02 s |
+| 10 s | 0.77 s | 2.07 s (3,963 page-ins) |
+| 20 s | 0.87–1.00 s | 1.68 s (3,655 page-ins) |
+| 40 s | 1.12–1.15 s | 2.13 s (4,918 page-ins) |
+| first request (engine opens) | 2.88–4.14 s | 5.61 s |
+
+The pinned runs had at most 32 page-ins per request. The second request after each gap took 0.70–0.90 s in every run. Process footprint was unchanged (5.88–5.95 GB). Pinning adds no memory; it only stops the system from reclaiming pages the engine already uses. Those 3.8 GB now stay in RAM while the engine is open, so under pressure the system reclaims from other processes instead.
+
+An idle gap of a second or more still adds 110–280 ms to prefill (18 ms back to back) with no page-ins, in both modes. This is probably the GPU waking up, as with the [chat keep-warm](server.md#idle-wake-up) timer, but it was not measured separately. Greedy `quench-tts` output from this branch and from `main` differed by at most one LSB, at 100–111 dB. Two runs of `main` differ by the same amount (99 dB) because of the CPU codec's threading.
+
+Tried and dropped:
+- **A Metal residency set** for the no-copy weights buffer (`addResidencySet` with `requestResidency`). It kept the file resident through 10 s idle, but it was at 39% after 20 s and 0% after 40 s, at 1.7–2.0 s per request.
+- **`madvise(MADV_WILLNEED)`** on the mapping at the start of each request. It was slower than doing nothing (1.7–3.8 s after idle, 0.8–1.8 s back to back), probably because the read-ahead competed with the prefill's own faults.

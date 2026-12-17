@@ -96,6 +96,9 @@ int qt_spk_embed(const qt_spk *s, const float *pcm, size_t count, float *out);
 typedef struct qt_codec qt_codec;
 qt_codec *qt_codec_open(const qt_weights *w, char *error, size_t size);
 void qt_codec_close(qt_codec *c);
+// Wires the decoder's weights and state (mlock) so an idle engine is not
+// compressed or swapped out; qt_codec_close releases them. -1 when the OS refuses.
+int qt_codec_pin(qt_codec *c);
 // Bytes of copied weights and of scratch (for the memory plan).
 uint64_t qt_codec_weight_bytes(const qt_codec *c);
 uint64_t qt_codec_scratch_bytes(const qt_codec *c);

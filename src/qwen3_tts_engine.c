@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 
 struct qt_engine {
@@ -18,6 +20,7 @@ struct qt_engine {
   qt_tokenizer *text;
   qt_sampling sampling;
   uint32_t max_frames;
+  int pinned;
 };
 
 enum { QT_FRAMES_BASE = 40, QT_FRAMES_PER_ID = 8 };
@@ -63,10 +66,28 @@ qt_engine *qt_engine_open(const char *dir, uint32_t max_frames, char *error, siz
   return e;
 }
 
+int qt_engine_pin(qt_engine *e) {
+  size_t length = 0;
+  const void *base = qt_file_base(e->w, QT_FILE_MODEL, &length);
+  if (!base || mlock(base, length))
+    return -1;
+  if (qt_codec_pin(e->codec)) {
+    munlock(base, length);
+    return -1;
+  }
+  e->pinned = 1;
+  return 0;
+}
+
 void qt_engine_close(qt_engine *e) {
   if (!e)
     return;
   qt_gpu_close(e->gpu);
+  if (e->pinned) {
+    size_t length = 0;
+    const void *base = qt_file_base(e->w, QT_FILE_MODEL, &length);
+    munlock(base, length);
+  }
   qt_codec_close(e->codec);
   qt_spk_close(e->spk);
   qt_free(e->text);
@@ -105,7 +126,7 @@ typedef struct {
   int done, failed, stop;
   qt_codec *codec;
   float *pcm;         // capacity frames x samples_per_frame
-  double start, first_audio;
+  double start, first_audio, codec_s;
   int (*on_audio)(const float *, size_t, void *);
   void *ctx;
 } pipe_state;
@@ -121,7 +142,9 @@ static void *codec_thread(void *arg) {
     uint32_t from = p->consumed, to = p->produced;
     pthread_mutex_unlock(&p->mu);
     float *out = p->pcm + (size_t)from * p->samples_per_frame;
+    double c0 = now();
     int rc = qt_codec_decode(p->codec, p->codes + (size_t)from * p->groups, to - from, out, NULL);
+    p->codec_s += now() - c0;
     int stop = 0;
     if (!rc && from == 0)
       p->first_audio = now() - p->start;
@@ -146,6 +169,9 @@ int qt_engine_synthesize(qt_engine *e, const char *text, const qt_request *r, qt
   memset(out, 0, sizeof *out);
   const qt_config *c = qt_weights_config(e->w);
   double t0 = now();
+  struct rusage ru0;
+  getrusage(RUSAGE_SELF, &ru0);
+
   if (!text || !*text)
     return fail(error, size, "empty text");
   if (c->variant == QT_BASE && !r->xvector)
@@ -203,7 +229,7 @@ int qt_engine_synthesize(qt_engine *e, const char *text, const qt_request *r, qt
     return fail(error, size, "cannot start the codec thread");
   }
   int rc = 0, stopped = 0;
-  double gpu_ms = 0;
+  double gpu_ms = 0, busy_ms = 0, encode_ms = 0;
   uint32_t frames = 0;
   for (; frames < limit; ++frames) {
     pthread_mutex_lock(&p.mu);
@@ -223,6 +249,10 @@ int qt_engine_synthesize(qt_engine *e, const char *text, const qt_request *r, qt
     qt_gpu_stats st;
     qt_gpu_get_stats(e->gpu, &st);
     gpu_ms += st.wall_ms;
+    busy_ms += st.gpu_ms;
+    encode_ms += st.encode_ms;
+    if (st.wall_ms > out->max_frame_ms)
+      out->max_frame_ms = st.wall_ms;
     out->gpu_allocated = st.allocated;
     if (f == 1) {
       stopped = 1;
@@ -254,7 +284,14 @@ int qt_engine_synthesize(qt_engine *e, const char *text, const qt_request *r, qt
   out->pcm = p.pcm;
   out->samples = (size_t)p.consumed * c->samples_per_frame;
   out->first_audio_s = p.first_audio;
-  out->frame_ms = frames ? gpu_ms / (frames + (uint32_t)stopped) : 0;
+  uint32_t timed = frames + (uint32_t)stopped;
+  out->frame_ms = timed ? gpu_ms / timed : 0;
+  out->busy_ms = timed ? busy_ms / timed : 0;
+  out->encode_ms = timed ? encode_ms / timed : 0;
+  out->codec_s = p.codec_s;
+  struct rusage ru1;
+  getrusage(RUSAGE_SELF, &ru1);
+  out->page_faults = ru1.ru_majflt - ru0.ru_majflt;
   out->total_s = now() - t0;
   return 0;
 }

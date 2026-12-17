@@ -18,6 +18,11 @@ typedef struct qt_engine qt_engine;
 qt_engine *qt_engine_open(const char *directory, uint32_t max_frames, char *error,
                           size_t size);
 void qt_engine_close(qt_engine *e);
+// Wires the model file and the codec decoder in memory (mlock) until
+// qt_engine_close. Without it, a few idle seconds under memory pressure let
+// macOS drop or compress them and the next request pages them back in.
+// -1 when the OS refuses; the engine still works unpinned.
+int qt_engine_pin(qt_engine *e);
 const qt_config *qt_engine_config(const qt_engine *e);
 // generation_config.json defaults for this checkpoint.
 void qt_engine_sampling(const qt_engine *e, qt_sampling *out);
@@ -46,6 +51,10 @@ typedef struct {
   int stopped;       // 1: the model emitted EOS; 0: max_frames was reached
   double prompt_s, prefill_s, first_audio_s, talker_s, total_s;
   double frame_ms;   // mean GPU wall time per frame
+  double max_frame_ms;  // slowest frame's GPU wall time
+  double busy_ms, encode_ms;  // mean GPU execution and CPU encoding per frame
+  double codec_s;       // CPU codec decoding time (overlaps the talker)
+  long page_faults;     // major faults (page-ins) of the whole process during the request
   uint64_t gpu_allocated;
 } qt_result;
 
