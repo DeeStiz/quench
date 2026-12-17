@@ -110,6 +110,33 @@ GEMMA = {
     "num_attention_heads": 2, "head_dim": 32, "global_head_dim": 64,
     "num_key_value_heads": 1, "num_global_key_value_heads": 1, "sliding_window": 1024,
     "max_position_embeddings": 32768}
+# The text settings of the released Qwen4-35B-A3B exports (src/qwen4_config.h).
+QWEN4_TEXT = {
+    "model_type": "qwen4_moe_text", "hidden_size": 2048, "hc_count": 4, "hc_lowrank": 256,
+    "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+    "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+    "linear_num_key_heads": 16, "linear_num_value_heads": 32, "indexer_budget": 2048,
+    "indexer_compress_ratio": 4, "indexer_head_dim": 128, "indexer_n_heads": 4,
+    "indexer_kv_heads": 1, "num_experts": 256, "num_experts_per_tok": 8,
+    "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+    "ple_conv_kernel_size": 4, "ple_embed_dim": 2048, "ngram_size": 3, "heads_per_ngram": 8,
+    "vocab_size": 248320, "attention_bias": False, "hidden_act": "silu",
+    "output_gate_type": "sigmoid", "rms_norm_eps": 1e-06, "partial_rotary_factor": 0.25,
+    "ple_layer_ids": [2],
+    "rope_parameters": {"mrope_interleaved": True, "mrope_section": [11, 11, 10],
+                        "partial_rotary_factor": 0.25, "rope_theta": 10000000,
+                        "type": "default"}}
+
+
+def qwen4_config(layers=40, pattern="LLLA", **changes):
+    """The released settings with layers layer kinds from pattern (L or A, repeated)."""
+    kinds = ["full_attention" if pattern[i % len(pattern)] == "A" else "linear_attention"
+             for i in range(layers)]
+    text = dict(QWEN4_TEXT, num_hidden_layers=layers, layer_types=kinds)
+    text.update(changes)
+    return {"model_type": "qwen4_moe", "text_config": text}
+
+
 TENSORS = [("language_model.a.weight", "BF16", [8, 8]),      # 128 B
            ("language_model.b.weight", "BF16", [3]),         # 6 B, ends unaligned
            ("language_model.c.weight", "BF16", [8, 8]),      # unaligned: copied
@@ -615,6 +642,94 @@ class Check(unittest.TestCase):
         plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "8")
         self.assertEqual(plan["hardware"]["working_set"], 8 * 2**30 // 3 * 2)
         self.assertEqual(plan["fit"], "fits")
+
+    def qwen4_check(self, name, config, *args):
+        """quench check --mtp 0 of a synthetic Qwen4 checkpoint with the engine's
+        config check on, as the engine would open it."""
+        write_model(self.root / name, config, TENSORS)
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        r = subprocess.run([RUNNER, "check", str(self.root / name), "--mtp", "0",
+                            "--memory-gib", "512", *args, "--json"],
+                           capture_output=True, text=True, env=env)
+        plan = json.loads(r.stdout) if r.stdout.strip() else None
+        return plan, r
+
+    def test_qwen4_layers_follow_the_config(self):
+        # The layer count and the order of layer kinds are the sizes the Qwen4
+        # check leaves open (docs/qwen4-dimensions.md). The plan counts the
+        # layers of each kind; graph scratch does not depend on them
+        # (tests/qwen4_graph_test.c).
+        args = ("--capacity", "8192", "--chunk", "512")
+        plans = {}
+        for name, layers, pattern in (("q40", 40, "LLLA"), ("q48", 48, "LLLA"),
+                                      ("q8", 8, "LLLA"), ("q40al", 40, "AL"),
+                                      ("q2", 2, "AL")):
+            plans[name], r = self.qwen4_check(name, qwen4_config(layers, pattern), *args)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(plans[name]["supported"])
+        linear = 2 * pg(3 * 8192 * 2) + 2 * pg(32 * 128 * 128 * 4)  # conv and recurrent, two banks
+        width = (8192 + 3) // 4  # index blocks, already a multiple of 32
+        attention = (2 * pg(2 * 8192 * 512) + pg(256 * 8192) + pg(4 * 8192)
+                     + 2 * pg(256 * width) + pg(4 * width))
+        base = plans["q40"]
+        self.assertEqual(base["kv_bytes"], 10 * attention)
+        for name, linears, attentions in (("q48", 36, 12), ("q8", 6, 2), ("q40al", 20, 20),
+                                          ("q2", 1, 1)):
+            plan = plans[name]
+            self.assertEqual(plan["kv_bytes"], attentions * attention, name)
+            self.assertEqual(plan["state"] - base["state"], (linears - 30) * linear, name)
+            self.assertEqual(plan["scratch"], base["scratch"], name)
+            self.assertEqual(plan["weights"], base["weights"], name)
+            self.assertEqual(plan["per_position"] * 10, base["per_position"] * attentions, name)
+
+    def test_qwen4_refusals_name_the_field(self):
+        # The planner runs the engine's own check, so each refusal names the
+        # setting, its value and what in this build fixes it.
+        cases = (
+            (qwen4_config(num_experts=512),
+             "unsupported Qwen4 configuration: num_experts 512: the router and "
+             "expert-offset kernels are written for 256 experts"),
+            (qwen4_config(hidden_size=4096),
+             "unsupported Qwen4 configuration: hidden_size 4096:"),
+            (qwen4_config(hc_count=2), "unsupported Qwen4 configuration: hc_count 2:"),
+            (qwen4_config(num_experts_per_tok=4),
+             "unsupported Qwen4 configuration: num_experts_per_tok 4:"),
+            (qwen4_config(rms_norm_eps=1e-5),
+             "unsupported Qwen4 configuration: rms_norm_eps 1e-05: the norm kernels add 1e-6"),
+            (qwen4_config(hidden_act="gelu"),
+             "unsupported Qwen4 configuration: hidden_act \"gelu\":"),
+            (qwen4_config(49), "unsupported Qwen4 configuration: num_hidden_layers 49:"),
+            (qwen4_config(48, num_hidden_layers=40),
+             "unsupported Qwen4 configuration: num_hidden_layers 40: layer_types lists 48"),
+            (qwen4_config(40, "L"),
+             "unsupported Qwen4 configuration: layer_types has no full_attention layer"),
+            (qwen4_config(40, "A"),
+             "unsupported Qwen4 configuration: layer_types has no linear_attention layer"),
+            (qwen4_config(ple_layer_ids=[4]),
+             "unsupported Qwen4 configuration: ple_layer_ids 4:"),
+        )
+        for i, (config, message) in enumerate(cases):
+            plan, r = self.qwen4_check(f"bad{i}", config)
+            self.assertEqual(r.returncode, 3, message + r.stdout + r.stderr)
+            self.assertIn(message, r.stdout + r.stderr)
+
+    def test_qwen4_dflash_taps_need_their_layers(self):
+        # A DFlash2 draft reads the trunk's residual entering the layer after
+        # each of its target_layer_ids (20 to 36 for the released draft): a
+        # trunk that ends before the last one would leave a tap uncaptured.
+        draft = Path(os.environ.get("QUENCH_TEST_DFLASH2",
+                                    str(Path.home() / "models/Qwen4-35B-A3B-Dflash2")))
+        if not (draft / "config.json").exists():
+            self.skipTest("no DFlash2 draft (set QUENCH_TEST_DFLASH2)")
+        last = max(json.loads((draft / "config.json").read_text())
+                   ["dflash_config"]["target_layer_ids"]) + 1
+        for name, layers in (("d40", 40), ("d48", 48), ("dmin", last + 1)):
+            plan, r = self.qwen4_check(name, qwen4_config(layers), "--dflash", str(draft))
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(plan["drafts"], "dflash2")
+        plan, r = self.qwen4_check("dshort", qwen4_config(last), "--dflash", str(draft))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"layer {last}, but the model has {last} layers", r.stdout + r.stderr)
 
     def test_qwen4_capacity_follows_the_server(self):
         model = os.environ.get("QUENCH_TEST_QWEN4",

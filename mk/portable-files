@@ -55,6 +55,8 @@ tools/reasoning_bench.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
+# The Qwen4 config check's matrix test (make qwen4-dims-test).
+tests/qwen4_dims_test.c
 # The graph scratch pool and its counting-backend test.
 src/scratch_pool.c
 src/scratch_pool.h

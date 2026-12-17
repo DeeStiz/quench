@@ -22,6 +22,11 @@ def main():
         ("partial_rotary_factor", 1.0), ("rope_theta", 10000),
         ("rope_parameters", {"rope_theta": 10000}),
         ("rope_parameters", {"rope_type": "linear"}), ("rope_parameters", []),
+        # Sizes the check added with its per-field reasons, and the layer limits
+        # (tests/qwen4_dims_test.c has the full matrix).
+        ("num_experts", 512), ("vocab_size", 151936), ("ple_embed_dim", 1024),
+        ("layer_types", kinds + kinds[:9]), ("layer_types", ["linear_attention"] * 40),
+        ("layer_types", ["full_attention"] * 40), ("ple_layer_ids", [3]),
     ]
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
