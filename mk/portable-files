@@ -77,3 +77,7 @@ src/inkling2_graph.h
 src/inkling2_park.h
 src/target_sampling.h
 tests/graph_scratch_test.c
+src/qwen3_tts.h
+src/qwen3_tts_config.c
+tests/qwen3_tts_config_test.c
+mk/qwen3_tts_config.mk

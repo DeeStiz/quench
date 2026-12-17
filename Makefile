@@ -41,7 +41,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
   src/scratch_pool.c src/decode_graph.c src/nemotron_h_graph.c src/qwen35_ops.c \
-  src/qwen35_forward.c src/inkling2_graph.c
+  src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -154,6 +154,7 @@ graph-scratch-test: build/graph_scratch_test
 build/qwen4_dims_test: $(OBJ)/tests/qwen4_dims_test.o $(OBJ)/src/qwen4_config.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
 
+
 .PHONY: qwen4-dims-test
 qwen4-dims-test: build/qwen4_dims_test
 	build/qwen4_dims_test
@@ -207,7 +208,7 @@ chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
 test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
-    build/graph_scratch_test build/qwen4_dims_test build/server_queue_test
+    build/graph_scratch_test build/qwen4_dims_test build/server_queue_test build/qwen3_tts_config_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
@@ -216,6 +217,8 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 	build/server_plan_test
 	build/server_queue_test
 	build/qwen4_dims_test
+	build/qwen3_tts_config_test build/qwen3_tts_fixture
+	build/quench check build/qwen3_tts_fixture --memory-gib 16 > /dev/null
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/server_plan_test.py build/server_plan_cli

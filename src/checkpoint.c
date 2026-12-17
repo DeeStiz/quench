@@ -139,6 +139,13 @@ static int classify(context *x, const char *name) {
       !strncmp(name, "model.layers.", 13) ||
       !strcmp(name, "model.embed_tokens.weight") || !strcmp(name, "model.norm.weight"))
     return QD_BACKBONE;
+  // Qwen3-TTS: talker and code predictor, speaker encoder, and the 12 Hz
+  // codec in speech_tokenizer/ (docs/qwen3-tts.md).
+  if (!strncmp(name, "talker.", 7))
+    return QD_BACKBONE;
+  if (!strncmp(name, "speaker_encoder.", 16) || !strncmp(name, "decoder.", 8) ||
+      !strncmp(name, "encoder.", 8))
+    return QD_AUDIO;
   return bad(x, "%s: unknown tensor namespace", name);
 }
 
