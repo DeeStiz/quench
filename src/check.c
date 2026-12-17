@@ -214,12 +214,13 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit, int
                        uint32_t fits, uint32_t tight, const qd_hardware *hw) {
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
-      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
+      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
       "s:s,s:s,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", p->kv_nvfp4 ? "nvfp4" : "bf16",
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
       (json_int_t)p->weight_copies, "weight_duplicates", (json_int_t)p->weight_duplicates,
+      "weight_buffers", (json_int_t)p->weight_buffers,
       "draft_weights", (json_int_t)p->draft_weights, "state", (json_int_t)p->state, "kv_bytes",
       (json_int_t)p->kv, "scratch", (json_int_t)p->scratch, "total", (json_int_t)p->total,
       "per_position", (json_int_t)p->per_position, "largest_buffer",

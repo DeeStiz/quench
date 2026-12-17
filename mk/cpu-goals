@@ -49,5 +49,6 @@ media-test
 model-family-test
 generate-options-test
 model-plan-test
+bind-layout-test
 hardware-test
 studio-test

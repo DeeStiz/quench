@@ -41,8 +41,8 @@ Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `
 
 The plan counts bytes as Metal does (`MTLDevice.currentAllocatedSize`), because that is what Metal's working-set recommendation is measured against:
 
-- A file-mapped weight span counts in full, rounded to the 16 KiB page.
-- A tensor at an unaligned offset is copied into its own buffer. If its span is mapped anyway, it counts twice.
+- A file-mapped weight span counts in full, from the 16 KiB page that holds its first byte to the page that holds its last.
+- A tensor at an unaligned offset is copied into its own buffer. Copied bytes that a mapped span's pages also cover count twice (`weight_duplicates`).
 - Every other buffer is rounded to the page.
 
 | Verdict | Condition |
@@ -58,9 +58,33 @@ These are reported separately and kept out of the total:
 - the memory-mapped Qwen4 PLE tables (12 GiB on the oQ4 export), read from disk as needed;
 - the DFlash2 candidate codebooks.
 
-Double counting is largest on Gemma, whose typed binder copies every unaligned tensor: 3.12 GiB of Gemma 4 12B's weights and 1.74 GiB of 26B A4B's are copies inside mapped spans. `check` prints that figure when it passes a twentieth of the weights.
+### Spans hold only tensors read in place
 
-Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB counted by Metal). Clean file pages never appear in footprint, though, so whether Metal keeps the duplicate mapped pages resident has not been measured.
+The binder and the planner lay out spans with one function, `qd_bind_layout` in [`src/bind_layout.c`](../src/bind_layout.c):
+
+1. Tensors of one shard are grouped while they are contiguous, up to 1 GiB from the page that holds the group's first byte.
+2. Within a group, a span starts and ends on tensors read in place. Copies at either end of a group are left out.
+3. A run of copies inside a group splits the span when the run holds at least one whole page that no tensor read in place shares. Otherwise the span bridges it, because a split would map the same pages and only add a buffer.
+
+Buffer count is no constraint here. Each copy is already its own buffer, and the residency set takes about 870,000 allocations (`stage_device.m`), so a split is worth making whenever it frees a page. On the installed checkpoints no run of copies is that short, and thresholds from 0 to 64 pages give the same spans. The DFlash2 and DSpark loaders keep their own whole-group mappings (`QD_BIND_WHOLE_GROUP`); the planner models them that way.
+
+`weight_buffers` in `check --json` counts the Metal buffers the weights take: mappings plus copies. `make bind-layout-test` checks the layout without a GPU.
+
+Gemma's typed binder copies every unaligned tensor, and those copies used to sit inside mapped spans. With whole-group spans, 3.12 GiB of Gemma 4 12B's weights and 1.74 GiB of 26B A4B's were mapped and copied. The binder now maps only what it reads in place:
+
+| Checkpoint | Weights before → after (GiB) | Copied | Duplicates before → after | Buffers before → after | Largest buffer before → after (MiB) |
+| --- | --- | --- | --- | --- | --- |
+| Gemma 4 12B | 9.365 → 6.244 | 5.112 GiB | 3.121 GiB → 78 KiB | 1,110 → 1,113 | 1,021.6 → 480.0 |
+| Gemma 4 26B A4B | 14.971 → 13.231 | 12.205 GiB | 1.740 GiB → 38 KiB | 1,221 → 1,221 | 955.8 → 659.1 |
+| Qwen4 oQ4 (live) | 19.657 → 19.617 | 0.085 GiB | 42.2 MiB → 2.0 MiB | 743 → 794 | 1,016.0 → 1,016.0 |
+| Qwen4 oQ3h | 15.824 → 15.669 | 0.207 GiB | 163.5 MiB → 4.9 MiB | 1,448 → 1,621 | 1,022.1 → 743.7 |
+| Qwen4 oQ4h | 19.737 → 19.604 | 0.174 GiB | 139.0 MiB → 3.4 MiB | 1,277 → 1,413 | 1,020.5 → 812.0 |
+| Nemotron-H 30B-A3B | 16.574 → 16.558 | 0.019 GiB | 17.0 MiB → 1.2 MiB | 258 → 299 | 1,023.4 → 996.6 |
+| Inkling-2 Mini | 15.560 → 15.494 | 0.073 GiB | 70.4 MiB → 2.8 MiB | 550 → 671 | 1,017.5 → 831.5 |
+
+"Duplicates" here are copied bytes inside a mapped span's pages, on both sides. The remainder after the change is the first and last page each copy shares with a neighbouring span. Qwen4's MTP head moves too: 511,180,800 → 511,115,264 B on oQ4. Planned totals at the default 65,536 positions fall from 11.602 to 8.481 GiB on Gemma 4 12B and from 17.293 to 15.553 GiB on 26B A4B. The Gemma rows of the calibration table below were measured with the old binder and need measuring again.
+
+Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB counted by Metal). Clean file pages never appear in footprint, though, so whether Metal kept the duplicate mapped pages resident was never measured. With the old binder, Metal's `currentAllocatedSize` matched a plan that counted them (+0.02–0.03% on Gemma).
 
 ## How each family is planned
 
@@ -73,7 +97,7 @@ Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen
 
 **Weights** replay the family's binder over the checkpoint index:
 
-- the generic binder in `checkpoint_bind.c`: contiguous spans up to 1 GiB, quantized groups mapped when untyped, typed for Gemma, and Qwen4's `qd_weights_align` copies;
+- the generic binder in `checkpoint_bind.c`: spans of tensors read in place (above), quantized groups mapped when untyped, typed for Gemma, and Qwen4's `qd_weights_align` copies;
 - Qwen3.5's own binder: 8-byte alignment, spans not required to be contiguous, and single-file checkpoints such as ACE-Music's LM, plus the two `loop/` files of a looped model;
 - DSpark's binder: 8- or 16-byte alignment, with `fuse_weight` kept on the CPU;
 - DFlash2's binder.

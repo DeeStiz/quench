@@ -91,18 +91,81 @@ class Check(unittest.TestCase):
 
     def test_binder_counts_unaligned_copies(self):
         # Untyped (Nemotron): a, b and the quantized group map in one span;
-        # c and d sit at unaligned offsets and are copied as well.
+        # c and d sit at unaligned offsets and are copied. c is a hole that
+        # holds no page of its own, so the span bridges it; d at the end is
+        # left out.
         start = write_model(self.root / "nem", NEMOTRON, TENSORS, start_mod=0)
         plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "64", code=0)
-        payload = 128 + 6 + 128 + 16 + 8 + 8 + 4
         self.assertEqual(plan["weight_copies"], 2 * PAGE)
-        self.assertEqual(plan["weight_duplicates"], 2 * PAGE)  # inside the mapped span
-        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 2 * PAGE)
-        # Typed (Gemma) copies unaligned quantized tensors too.
+        self.assertEqual(plan["weight_duplicates"], 128 + 4)  # c, and d in the span's last page
+        self.assertEqual(plan["weights"], pg(start % PAGE + 294) + 2 * PAGE)
+        self.assertEqual(plan["weight_buffers"], 3)
+        # Typed (Gemma) copies unaligned quantized tensors too, so the span
+        # ends after b.
         start = write_model(self.root / "gem", GEMMA, TENSORS, start_mod=0)
         plan, _ = self.check(str(self.root / "gem"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["weight_copies"], 5 * PAGE)  # c, q.weight, q.scales, q.biases, d
-        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 5 * PAGE)
+        self.assertEqual(plan["weight_duplicates"], 128 + 16 + 8 + 8 + 4)  # same page as a, b
+        self.assertEqual(plan["weights"], pg(start % PAGE + 134) + 5 * PAGE)
+        self.assertEqual(plan["weight_buffers"], 6)
+
+    def layout(self, name, tensors, spans, copies, start_mod=0):
+        """Plans a typed (Gemma) checkpoint of BF16 tensors [(name, elements)]
+        and checks it against the expected spans and copies, as (begin, end)
+        payload offsets: each span one mapping rounded to whole pages from the
+        page that holds its first byte, each copy its own page-rounded buffer,
+        duplicates the copied bytes inside a span's pages."""
+        layout = [("language_model." + n, "BF16", [e]) for n, e in tensors]
+        start = write_model(self.root / name, GEMMA, layout, start_mod=start_mod)
+        plan, _ = self.check(str(self.root / name), "--memory-gib", "64", code=0)
+        weights = sum(pg((start + b) % PAGE + e - b) for b, e in spans)
+        weights += sum(pg(e - b) for b, e in copies)
+        dup = 0
+        for cb, ce in copies:
+            for sb, se in spans:
+                low = (start + sb) // PAGE * PAGE - start
+                high = pg(start + se) - start
+                dup += max(0, min(ce, high) - max(cb, low))
+        self.assertEqual(plan["weights"], weights)
+        self.assertEqual(plan["weight_copies"], sum(pg(e - b) for b, e in copies))
+        self.assertEqual(plan["weight_duplicates"], dup)
+        self.assertEqual(plan["weight_buffers"], len(spans) + len(copies))
+        return plan, start
+
+    def test_binder_spans_hold_only_mapped_tensors(self):
+        # Aligned only: one span over everything, as before.
+        self.layout("aligned", [("a", 32768), ("b", 8), ("c", 32768)], [(0, 131088)], [])
+        # An unaligned tensor holding whole pages in the middle splits the
+        # span: x's bytes are mapped only where its first and last pages are
+        # shared with s and b.
+        plan, start = self.layout("middle", [("a", 32768), ("s", 3), ("x", 32773), ("b", 32768)],
+                                  [(0, 65542), (131088, 196624)], [(65542, 131088)])
+        self.assertLess(plan["weight_duplicates"], 2 * PAGE)
+        whole = pg(start % PAGE + 196624) + pg(65546)  # one span over x as well
+        self.assertLessEqual(whole - plan["weights"], pg(65546))
+        self.assertGreaterEqual(whole - plan["weights"], 2 * PAGE)
+        # Copies at the start and the end of the group stay out of the span.
+        self.layout("ends", [("x", 32773), ("a", 32768), ("s", 3), ("y", 32768)],
+                    [(65546, 131088)], [(0, 65546), (131088, 196624)], start_mod=6)
+
+    def test_binder_threshold(self):
+        # Alternating mapped and copied tensors. A copy that holds a whole
+        # page splits the span; one that does not is bridged, since a split
+        # would add a buffer and map the same pages.
+        large, small, spans, copies = [], [], [], []
+        offset = 0
+        for i in range(8):
+            large += [(f"a{i}", 32768), (f"s{i}", 3), (f"x{i}", 32773)]
+            spans.append((offset, offset + 65542))
+            copies.append((offset + 65542, offset + 131088))
+            offset += 131088
+        self.layout("large", large, spans, copies)
+        spans, copies, offset = [], [], 0
+        for i in range(8):
+            small += [(f"a{i}", 32768), (f"s{i}", 3), (f"x{i}", 5)]
+            copies.append((offset + 65542, offset + 65552))
+            offset += 65552
+        self.layout("small", small, [(0, offset - 10)], copies)
 
     def test_kv_slope_and_capacity_search(self):
         write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])])
