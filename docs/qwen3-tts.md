@@ -96,7 +96,7 @@ Reference, December 17, 1.7B-Base, `build/jfk.wav` (the public 11 s JFK clip, SH
 
 `src/qwen3_tts_gpu.m` (Objective-C), `src/qwen3_tts.metal` and `mk/qwen3_tts.mk` (`build/qwen3_tts.metallib`) run both decoder stacks. The API is `src/qwen3_tts_gpu.h`: `qt_gpu_open` binds the model file, `qt_gpu_prefill` feeds float32 prompt rows (stage c builds them), and each `qt_gpu_frame` returns the 16 codes of one frame, or 1 at EOS. `qt_sampling_load` reads `generation_config.json`.
 
-**Layout.** The whole `model.safetensors` mapping is one no-copy `MTLBuffer` (BF16, every tensor offset checked to be 8-byte aligned). Activations, both KV caches, rotary tables and logits live in one float32 buffer. Codes, uniforms, forced codes and the repetition mask live in one integer buffer. Kernels take element offsets in a small argument block, so the three buffers are bound once per command buffer and each dispatch only sets its pipeline and arguments. Every dimension comes from `qt_config`; `head_dim` must be 128 and the vocabularies at most 4,096, which holds for both sizes. There is no 0.6B checkpoint here, so its no-projection path (a copy instead of `small_to_mtp_projection`) is untested.
+**Layout.** The whole `model.safetensors` mapping is one no-copy `MTLBuffer` (BF16, every tensor offset checked to be 8-byte aligned). Activations, both KV caches, rotary tables and logits live in one float32 buffer. Codes, uniforms, forced codes and the repetition mask live in one integer buffer. Kernels take element offsets in a small argument block, so the three buffers are bound once per command buffer and each dispatch only sets its pipeline and arguments. Every dimension comes from `qt_config`. `qt_gpu_open` refuses a `head_dim` other than 128 (fixed in the rotary and attention kernels) and vocabularies above 4,096. 1.7B-Base meets both; no 0.6B config or checkpoint was checked here, so 0.6B's head width and its no-projection path (a copy instead of `small_to_mtp_projection`) are unverified.
 
 **Kernels.** There are seven kernels, six dispatches per decoder layer:
 - one matrix-vector kernel, a SIMD group per output row, 1 or 8 input rows per weight read, that also does:
@@ -124,14 +124,17 @@ quench-build gpu --consumers-paused -- make qwen3-tts-talker-test MODEL=$M QT_RE
 | Check | Result |
 | --- | --- |
 | Teacher-forced, 54 frames + EOS row: talker final-norm state, max relative L2 | 2.5e-6 |
+| Teacher-forced on `ref1`, 600 frames (positions 10–609) | state 2.5e-6, talker logits 1.0e-6, predictor 5.0e-6; every argmax equal (600/600 talker, 600/600 per group) |
 | Talker logits (55 rows) | 1.0e-6; argmax 55/55 |
 | Predictor logits (54 × 15 rows) | 3.8e-6 (worst group); argmax 54/54 in every group |
 | Free-running greedy vs `ref1` codes, 40 frames | all 640 codes identical |
 | Sampled (generation_config.json, seed 1) | EOS by itself after 77 frames (6.16 s); all 1,233 choices match a CPU recomputation from the returned raw logits and uniforms |
 | Sampled codes decoded with the reference codec (`tools/qwen3_tts_reference.py`'s `codec_decode`, CPU) and transcribed with `build/quench-speech --transcribe` (Qwen3-ASR 0.6B) | "Hello from Quench. This voice runs natively on the Mac." exactly |
-| `MTL_DEBUG_LAYER=1` (`MTL_DEBUG_LAYER_ERROR_MODE=assert`) | no validation errors; same numbers |
+| `MTL_DEBUG_LAYER=1` (`MTL_DEBUG_LAYER_ERROR_MODE=assert`), teacher-forced `sample1` and the sampled run (not the greedy run) | no validation errors; same error figures and the same 77-frame sampled output |
 
 The sampled run differs from the reference's 54 frames because torch's generator cannot be reproduced; the check is that every draw is the one the algorithm defines.
+
+Not covered: prefills over 128 rows (the chunked path), 0.6B, and timing beside the live chat model (all timings come from `quench-build gpu` windows with the server stopped).
 
 ### Speed and memory
 
@@ -142,18 +145,19 @@ The sampled run differs from the reference's 54 frames because torch's generator
 | Frame, greedy | 13.0 ms | 12.7 ms |
 | Frame, sampled | 13.2 ms | 12.9 ms |
 | Real-time factor (80 ms of audio per frame) | 0.16–0.17 | |
-| Prefill, 10 rows, first in the process | 0.98–1.08 s | 18–27 ms |
+| Prefill, 10 rows, first in the process (four processes) | 0.28–1.13 s | 18–27 ms |
 | Prefill, 10 rows, warm | 19 ms | 18 ms |
 | Encoding one frame's 682 dispatches on the CPU | 0.19 ms | |
 
 - A frame streams about 5.3 GB of weights: 2.8 GB for the talker step and 15 × 0.16 GB for the predictor. At 12.7 ms that is about 420 GB/s, 68% of peak. That is close to what Quench's chat decode reaches with similarly sized dependent steps (360–500 GB/s, [baseline](baseline.md)).
-- The first prefill's extra second is the GPU's first touch of the 3.6 GiB file mapping, not compute. Stage d, which keeps the engine open, should make the weights resident once (for example with a residency set) rather than per request.
+- **First-prefill wall time is unattributed.** Across four processes it took 1,084, 980, 1,129 and 279 ms, against 18–27 ms of GPU time; the warm prefill in the same process took 19 ms. Mapping the 3.6 GiB file into the GPU on first use is the likely cause, but this was not measured. This is about a second before the first frame. It is open for stage d, which keeps the engine open between requests; making the weights resident once (for example with a residency set) is an idea, not tested.
+- **Depth.** Teacher-forced over `ref1`'s 600 frames, the median was 14.0 ms a frame and 14.1 ms over the last 50 (positions 560–609), in a separate window from the 13.0 ms runs. Attention over the longer cache is a small share at this depth; positions up to 2,560 were not timed.
 - `MTLDevice.currentAllocatedSize` is 4.15 GiB with 2,560 positions, and it includes the no-copy file buffer: 3.59 GiB of weights plus 0.56 GiB of KV and scratch. That matches the plan above.
 
 ### Tried, dropped and not built
 
 - **Selection cost.** Sampling (32-step key search, scans, draw) costs about 0.2 ms a frame over greedy for all 16 selections: 12.89 against 12.66 ms GPU. A sort-based top-k was not built.
 - **Pre-encoded frames (indirect command buffers).** Not built. Wall exceeds GPU time by 0.3 ms a frame (2.6%), and encoding takes 0.19 ms of that.
-- **Half-precision KV or activations.** Not built. Agreement is at 1e-6, and attention over at most 2,560 positions is a small share of a frame that is dominated by weight streaming.
+- **Half-precision KV or activations.** Not built. Agreement is at 1e-6. Attention adds about 0.1 ms a frame between positions 300 and 600, so weight streaming dominates a frame.
 - **Repetition mask on the GPU.** Not built. The mask changes only between frames, so the CPU sets one bit after each frame and the integer buffer carries it. Nothing waits on it.
 - **Fewer dispatches.** Not measured separately. The fusions above were built in from the start, so there is no unfused baseline. The remaining gap to bandwidth is the predictor's small dependent steps: 34 dispatches per codebook over 1,024-wide matrices.

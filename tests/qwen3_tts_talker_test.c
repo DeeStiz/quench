@@ -188,6 +188,8 @@ int main(int argc, char **argv) {
   uint32_t T = (uint32_t)(b / (4 * H));
   float *pad = load(sref, "pad_embed", &b);
   float *rlog = load(sref, "talker_logits", &b);
+  // A run that stopped has one more talker row (the EOS step) than frames.
+  uint32_t last = b / (4 * (size_t)V) > F ? F : F - 1;
   float *rhid = load(sref, "talker_hidden", &b);
   float *rpred = load(sref, "predictor_logits", &b);
   float *tl = malloc(V * 4), *pl = malloc((size_t)(G - 1) * PV * 4), *hid = malloc(H * 4);
@@ -203,7 +205,7 @@ int main(int argc, char **argv) {
   uint32_t agree0 = 0, agree[QT_MAX_GROUPS] = {0}, worst_t = 0;
   double tf_ms[4096];
   int tf_n = 0;
-  for (uint32_t t = 0; t <= F; ++t) {
+  for (uint32_t t = 0; t <= last; ++t) {
     qt_gpu_hidden(g, hid);
     double eh = rel_l2(hid, rhid + (size_t)t * H, H);
     if (eh > e_hid)
@@ -239,16 +241,21 @@ int main(int argc, char **argv) {
           printf("  frame 0 group %u: predictor logits %.2e\n", k + 1, e);
       }
   }
-  printf("teacher-forced (%u frames + EOS row): max rel L2 hidden %.2e, talker logits %.2e "
+  printf("teacher-forced (%u frames%s): max rel L2 hidden %.2e, talker logits %.2e "
          "(frame %u), predictor logits %.2e\n",
-         F, e_hid, e_tl, worst_t, e_pl_all);
-  printf("  argmax agreement: talker %u/%u", agree0, F + 1);
+         F, last == F ? " + EOS row" : "", e_hid, e_tl, worst_t, e_pl_all);
+  printf("  argmax agreement: talker %u/%u", agree0, last + 1);
   for (uint32_t k = 0; k + 1 < G; ++k)
     printf("%s g%u %u/%u", k ? "," : ";", k + 1, agree[k], F);
   printf("\n  predictor max rel L2 per group:");
   for (uint32_t k = 0; k + 1 < G; ++k)
     printf(" %.1e", e_pl[k]);
-  printf("\n  ms/frame (median, frames 3..%u): %.2f\n", F - 1, median(tf_ms, tf_n));
+  int tail = tf_n > 100 ? 50 : 0;
+  double late = tail ? median(tf_ms + tf_n - tail, tail) : 0;
+  printf("\n  ms/frame (median, frames 3..%u): %.2f", F - 1, median(tf_ms, tf_n - tail));
+  if (tail)
+    printf("; last %d frames (positions %u..%u): %.2f", tail, n + F - tail, n + F - 1, late);
+  printf("\n");
   if (e_hid > LIMIT || e_tl > LIMIT || e_pl_all > LIMIT) {
     printf("FAIL: relative L2 above %.0e\n", LIMIT);
     failed = 1;
