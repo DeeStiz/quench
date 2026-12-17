@@ -678,6 +678,39 @@ static uint64_t file_size(const char *dir, const char *name) {
   return stat(path, &st) ? 0 : (uint64_t)st.st_size;
 }
 
+uint64_t qt_codec_block_floats(const qt_config *c) {
+  // Codebook sums and the pre-convolution input, the ConvNeXt hidden rows
+  // (4x latent), the first vocoder convolution, then each vocoder block's
+  // transposed-convolution input and widest residual-unit input (kernel 7,
+  // dilation 9: 54 history rows).
+  uint64_t rows = QT_CODEC_BLOCK, lat = c->latent;
+  uint64_t widest = rows * (c->codebook_dim > lat ? c->codebook_dim : lat) * 4;
+  for (uint32_t u = 0; u < c->ratio_count; ++u) {
+    rows *= c->ratios[u];
+    if ((rows + 6) * lat * 4 > widest)
+      widest = (rows + 6) * lat * 4;
+  }
+  if ((rows + 6) * c->decoder_dim > widest)
+    widest = (rows + 6) * c->decoder_dim;
+  for (uint32_t b = 0; b < c->rate_count; ++b) {
+    uint64_t in = c->decoder_dim >> b, out = c->decoder_dim >> (b + 1);
+    if ((rows + 1) * in > widest)
+      widest = (rows + 1) * in;
+    rows *= c->rates[b];
+    if ((rows + 54) * out > widest)
+      widest = (rows + 54) * out;
+  }
+  return widest;
+}
+
+uint64_t qt_codec_scratch_plan(const qt_config *c) {
+  const qt_stack *s = &c->codec;
+  uint64_t B = QT_CODEC_BLOCK, attn = (uint64_t)s->heads * s->head_dim;
+  uint64_t cap = c->codec_window - 1 + B;
+  return (4 * qt_codec_block_floats(c) + B * (2ull * s->hidden + 4 * attn + 2ull * s->intermediate) +
+          cap + 2 * s->layers * cap * attn) * 4;
+}
+
 int qt_plan(const char *dir, uint32_t frames, qt_memory_plan *p, char *error, size_t size) {
   qt_config c;
   memset(p, 0, sizeof *p);
@@ -689,7 +722,7 @@ int qt_plan(const char *dir, uint32_t frames, qt_memory_plan *p, char *error, si
     return fail(error, size, "at most %d frames per request", QT_MAX_FRAMES);
   p->frames = frames;
   p->positions = frames + QT_PROMPT_POSITIONS;
-  p->chunk_frames = QT_CODEC_CHUNK + QT_CODEC_CONTEXT;
+  p->chunk_frames = QT_CODEC_BLOCK;
   p->model_file = file_size(dir, "model.safetensors");
   p->codec_file = file_size(dir, "speech_tokenizer/model.safetensors");
   if (!p->model_file || !p->codec_file)
@@ -703,21 +736,12 @@ int qt_plan(const char *dir, uint32_t frames, qt_memory_plan *p, char *error, si
   uint64_t kv_row = 2ull * t->kv_heads * t->head_dim * 4;
   p->kv = (uint64_t)t->layers * kv_row * p->positions +
           (uint64_t)q->layers * 2ull * q->kv_heads * q->head_dim * 4 * (c.groups + 1);
-  // Codec scratch: the widest stage of one chunk, double-buffered plus a
-  // residual branch. Talker and predictor rows are small beside it.
-  uint64_t widest = (uint64_t)c.latent * p->chunk_frames * 4, samples = p->chunk_frames;
-  for (uint32_t i = 0; i < c.ratio_count; ++i)
-    samples *= c.ratios[i];
-  for (uint32_t b = 0; b < c.rate_count; ++b) {
-    samples *= c.rates[b];
-    uint64_t v = (uint64_t)(c.decoder_dim >> (b + 1)) * samples;
-    if (v > widest)
-      widest = v;
-  }
-  uint64_t stage = widest * 4;
+  // Codec scratch: the streaming decoder's fixed block buffers (measured by
+  // qt_codec_scratch_bytes). Talker and predictor rows are small beside it.
+  uint64_t stage = qt_codec_block_floats(&c) * 4;
   uint64_t rows = (uint64_t)QT_PROMPT_POSITIONS *
                   (t->hidden * 4ull + (uint64_t)t->intermediate * 2 + t->vocab) * 4;
-  p->scratch = 3 * stage + rows;
+  p->scratch = qt_codec_scratch_plan(&c) + rows;
   p->largest_buffer = p->weights > stage ? p->weights : stage;
   p->total = p->weights + p->codec_weights + p->kv + p->scratch;
   return 0;

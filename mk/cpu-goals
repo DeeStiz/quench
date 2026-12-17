@@ -62,3 +62,4 @@ server-queue-test
 server-queue-http-test
 graph-scratch-test
 qwen3-tts-config-test
+qwen3-tts-cpu-test
