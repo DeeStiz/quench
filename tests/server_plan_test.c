@@ -148,8 +148,9 @@ static void sparse(const char *dir, const char *name, uint64_t bytes) {
 }
 
 // The rule quench-server applied before the planner supplied the default
-// (tune_qwen4_capacity): tune_context for a tuned family with NVFP4 KV on a
-// unified Apple 10 GPU, else the family's policy default.
+// (tune_qwen4_capacity in src/tune_device.m): tune_context for a tuned family
+// with NVFP4 KV on a unified GPU of Apple family 10 or newer, where that
+// default was measured, else the family's policy default.
 static uint32_t before(qd_arch arch, int nvfp4, int no_tune, const qd_hardware *hw,
                        uint64_t weights, uint64_t draft, int has_draft) {
   const qd_provider_policy *pol = qd_provider_policy_for_arch(arch);
@@ -227,6 +228,29 @@ static void default_capacity(void) {
   sparse(model, "model-00001-of-00002.safetensors", 19 * GIB);
   assert(qs_default_capacity(&m, &hw) == 131072);
   assert(qs_default_capacity(&m, NULL) == 65536);
+  // The 131,072 default follows qd_hardware_support's "tuned", not the family
+  // number alone: a measured family 10 GPU the engine refuses keeps 65,536,
+  // an unverified newer family gets it, and an M1 to M4 the engine runs on
+  // (family 7 to 9) keeps 65,536.
+  qd_hardware odd = hw;
+  odd.measured = 1;
+  assert(qs_default_capacity(&m, &odd) == 131072);
+  odd.metal4 = QD_HW_NO;
+  assert(qs_default_capacity(&m, &odd) == 65536);
+  odd = hw;
+  odd.measured = 1, odd.os_major = 15;
+  assert(qs_default_capacity(&m, &odd) == 65536);
+  odd = hw;
+  odd.apple_family = 12;
+  assert(qs_default_capacity(&m, &odd) == 131072);
+  for (uint32_t family = 7; family < 10; ++family) {
+    odd = hw;
+    odd.apple_family = family;
+    qd_gpu_support support;
+    qd_hardware_support(&odd, &support);
+    assert(support.status == QD_GPU_UNVERIFIED && !support.tuned);
+    assert(qs_default_capacity(&m, &odd) == 65536);
+  }
   m.dflash_dir = empty;
   assert(qs_default_capacity(&m, &hw) == 65536);
   m.dflash_dir = "";

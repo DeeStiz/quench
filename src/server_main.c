@@ -2764,13 +2764,23 @@ static int print_plan(server *s) {
     }
     json_array_append_new(models, entry ? entry : json_null());
   }
+  // The stage device's own verdict on the GPU (qd_hardware_support): a real
+  // start stops in stage_open on a GPU it refuses.
+  qd_gpu_support gpu = {.status = QD_GPU_UNCHECKED};
+  if (s->hardware_known && cfg->model_count) {
+    qd_hardware_support(hw, &gpu);
+    fprintf(stderr, "%s\n", gpu.summary);
+    if (gpu.status == QD_GPU_UNSUPPORTED)
+      starts = 0;
+  }
   json_t *out = json_pack(
-      "{s:b,s:b,s:b,s:{s:I,s:I,s:I,s:I,s:b,s:s},s:o}", "starts", starts, "allow_overcommit",
-      cfg->allow_overcommit, "hardware_known", s->hardware_known, "hardware", "memory",
-      (json_int_t)hw->memory, "working_set",
+      "{s:b,s:b,s:b,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s,s:s,s:s},s:o}", "starts", starts,
+      "allow_overcommit", cfg->allow_overcommit, "hardware_known", s->hardware_known, "hardware",
+      "memory", (json_int_t)hw->memory, "working_set",
       (json_int_t)(s->hardware_known ? qd_hardware_gpu_limit(hw) : 0), "max_buffer",
       (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
-      hw->measured, "gpu", hw->gpu, "models", models);
+      hw->measured, "simulated", hw->simulated, "gpu", hw->gpu, "gpu_support",
+      qd_gpu_status_name(gpu.status), "gpu_summary", gpu.summary, "models", models);
   if (out) {
     json_dumpf(out, stdout, JSON_INDENT(1));
     puts("");
@@ -3063,8 +3073,16 @@ int main(int argc, char **argv) {
   } else if (cfg.model_count) {
     hardware_known = !qd_hardware_probe(&hardware);
   }
-  if (cfg.plan_gpu_family)
+  if (cfg.plan_gpu_family && (uint32_t)cfg.plan_gpu_family != hardware.apple_family) {
+    // Another Mac's GPU, as quench check --gpu-family: on this machine's
+    // measurements it is a simulation, and this machine's own Metal and
+    // macOS capabilities go back to unknown.
     hardware.apple_family = (uint32_t)cfg.plan_gpu_family;
+    hardware.simulated = hardware.measured;
+    hardware.unified = 1;
+    hardware.metal4 = QD_HW_UNKNOWN;
+    hardware.os_major = hardware.os_minor = 0;
+  }
   signal(SIGPIPE, SIG_IGN);
   char error[512];
   // Config detection reads no weight payloads. A missing alternate is

@@ -91,18 +91,81 @@ class Check(unittest.TestCase):
 
     def test_binder_counts_unaligned_copies(self):
         # Untyped (Nemotron): a, b and the quantized group map in one span;
-        # c and d sit at unaligned offsets and are copied as well.
+        # c and d sit at unaligned offsets and are copied. c is a hole that
+        # holds no page of its own, so the span bridges it; d at the end is
+        # left out.
         start = write_model(self.root / "nem", NEMOTRON, TENSORS, start_mod=0)
         plan, _ = self.check(str(self.root / "nem"), "--memory-gib", "64", code=0)
-        payload = 128 + 6 + 128 + 16 + 8 + 8 + 4
         self.assertEqual(plan["weight_copies"], 2 * PAGE)
-        self.assertEqual(plan["weight_duplicates"], 2 * PAGE)  # inside the mapped span
-        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 2 * PAGE)
-        # Typed (Gemma) copies unaligned quantized tensors too.
+        self.assertEqual(plan["weight_duplicates"], 128 + 4)  # c, and d in the span's last page
+        self.assertEqual(plan["weights"], pg(start % PAGE + 294) + 2 * PAGE)
+        self.assertEqual(plan["weight_buffers"], 3)
+        # Typed (Gemma) copies unaligned quantized tensors too, so the span
+        # ends after b.
         start = write_model(self.root / "gem", GEMMA, TENSORS, start_mod=0)
         plan, _ = self.check(str(self.root / "gem"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["weight_copies"], 5 * PAGE)  # c, q.weight, q.scales, q.biases, d
-        self.assertEqual(plan["weights"], pg(start % PAGE + payload) + 5 * PAGE)
+        self.assertEqual(plan["weight_duplicates"], 128 + 16 + 8 + 8 + 4)  # same page as a, b
+        self.assertEqual(plan["weights"], pg(start % PAGE + 134) + 5 * PAGE)
+        self.assertEqual(plan["weight_buffers"], 6)
+
+    def layout(self, name, tensors, spans, copies, start_mod=0):
+        """Plans a typed (Gemma) checkpoint of BF16 tensors [(name, elements)]
+        and checks it against the expected spans and copies, as (begin, end)
+        payload offsets: each span one mapping rounded to whole pages from the
+        page that holds its first byte, each copy its own page-rounded buffer,
+        duplicates the copied bytes inside a span's pages."""
+        layout = [("language_model." + n, "BF16", [e]) for n, e in tensors]
+        start = write_model(self.root / name, GEMMA, layout, start_mod=start_mod)
+        plan, _ = self.check(str(self.root / name), "--memory-gib", "64", code=0)
+        weights = sum(pg((start + b) % PAGE + e - b) for b, e in spans)
+        weights += sum(pg(e - b) for b, e in copies)
+        dup = 0
+        for cb, ce in copies:
+            for sb, se in spans:
+                low = (start + sb) // PAGE * PAGE - start
+                high = pg(start + se) - start
+                dup += max(0, min(ce, high) - max(cb, low))
+        self.assertEqual(plan["weights"], weights)
+        self.assertEqual(plan["weight_copies"], sum(pg(e - b) for b, e in copies))
+        self.assertEqual(plan["weight_duplicates"], dup)
+        self.assertEqual(plan["weight_buffers"], len(spans) + len(copies))
+        return plan, start
+
+    def test_binder_spans_hold_only_mapped_tensors(self):
+        # Aligned only: one span over everything, as before.
+        self.layout("aligned", [("a", 32768), ("b", 8), ("c", 32768)], [(0, 131088)], [])
+        # An unaligned tensor holding whole pages in the middle splits the
+        # span: x's bytes are mapped only where its first and last pages are
+        # shared with s and b.
+        plan, start = self.layout("middle", [("a", 32768), ("s", 3), ("x", 32773), ("b", 32768)],
+                                  [(0, 65542), (131088, 196624)], [(65542, 131088)])
+        self.assertLess(plan["weight_duplicates"], 2 * PAGE)
+        whole = pg(start % PAGE + 196624) + pg(65546)  # one span over x as well
+        self.assertLessEqual(whole - plan["weights"], pg(65546))
+        self.assertGreaterEqual(whole - plan["weights"], 2 * PAGE)
+        # Copies at the start and the end of the group stay out of the span.
+        self.layout("ends", [("x", 32773), ("a", 32768), ("s", 3), ("y", 32768)],
+                    [(65546, 131088)], [(0, 65546), (131088, 196624)], start_mod=6)
+
+    def test_binder_threshold(self):
+        # Alternating mapped and copied tensors. A copy that holds a whole
+        # page splits the span; one that does not is bridged, since a split
+        # would add a buffer and map the same pages.
+        large, small, spans, copies = [], [], [], []
+        offset = 0
+        for i in range(8):
+            large += [(f"a{i}", 32768), (f"s{i}", 3), (f"x{i}", 32773)]
+            spans.append((offset, offset + 65542))
+            copies.append((offset + 65542, offset + 131088))
+            offset += 131088
+        self.layout("large", large, spans, copies)
+        spans, copies, offset = [], [], 0
+        for i in range(8):
+            small += [(f"a{i}", 32768), (f"s{i}", 3), (f"x{i}", 5)]
+            copies.append((offset + 65542, offset + 65552))
+            offset += 65552
+        self.layout("small", small, [(0, offset - 10)], copies)
 
     def test_kv_slope_and_capacity_search(self):
         write_model(self.root / "q35", QWEN35, [("language_model.w", "BF16", [64])])
@@ -357,13 +420,47 @@ class Check(unittest.TestCase):
     def test_gpu_family_gate(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
         model = str(self.root / "nem")
-        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "9", code=1)
+        mac = ("--memory-gib", "64", "--gpu-family")
+        # Before the Metal 4 programming model (family 7, M1): refused.
+        plan, _ = self.check(model, *mac, "6", code=1)
         self.assertEqual(plan["fit"], "fits")
         self.assertEqual(plan["gpu"], "unsupported")
-        plan, _ = self.check(model, "--memory-gib", "64", "--gpu-family", "10", code=0)
-        self.assertEqual(plan["gpu"], "supported")
+        self.assertIn("start at family 7", plan["gpu_summary"])
+        # M1 to M4 have every capability the engine uses and have never run it.
+        for family, generation in (("7", "M1"), ("8", "M2"), ("9", "M3 or M4")):
+            plan, _ = self.check(model, *mac, family, code=0)
+            self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("unverified", generation))
+            self.assertIn("expected to work, unverified", plan["gpu_summary"])
+        plan, _ = self.check(model, *mac, "10", code=0)
+        self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("supported", "M5"))
+        self.assertFalse(plan["hardware"]["simulated"])
+        # Newer families, named or not, are accepted and not called verified.
+        for family, generation in (("11", "M6"), ("12", "future"), ("31", "future")):
+            plan, _ = self.check(model, *mac, family, code=0)
+            self.assertEqual((plan["gpu"], plan["gpu_generation"]), ("unverified", generation))
         plan, _ = self.check(model, "--memory-gib", "64", code=0)
         self.assertEqual(plan["gpu"], "unchecked")
+        # The text says the same as the stage device would.
+        r = subprocess.run([RUNNER, "check", model, *mac, "9"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Apple GPU family 9 (M3 or M4): expected to work, unverified", r.stdout)
+        r = subprocess.run([RUNNER, "check", model, *mac, "6"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Apple GPU family 6: not supported", r.stdout)
+        self.assertIn("for reference", r.stdout)
+        r = subprocess.run([RUNNER, "check", model, "--memory-gib", "64"], capture_output=True,
+                           text=True)
+        self.assertIn("GPU not checked", r.stdout)
+        self.assertIn("--gpu-family", r.stdout)
+        # Without --memory-gib the family is still another Mac's: this
+        # machine's own GPU, Metal and macOS are not held against it (a Linux
+        # host has none).
+        for family, status, code in (("6", "unsupported", 1), ("9", "unverified", 0),
+                                     ("10", "supported", 0), ("12", "unverified", 0)):
+            plan, _ = self.check(model, "--gpu-family", family, code=code)
+            self.assertEqual((plan["gpu"], plan["hardware"]["apple_family"]),
+                             (status, int(family)), family)
+            self.assertTrue(plan["hardware"]["measured"])
 
     def test_small_macs_keep_room(self):
         write_model(self.root / "nem", NEMOTRON, TENSORS)
@@ -386,6 +483,11 @@ class Check(unittest.TestCase):
         self.assertEqual(cap("--memory-gib", "32", "--gpu-family", "10", "--kv-cache", "nvfp4")
                          ["capacity"], 65536)  # weights > working set - 3 GiB
         self.assertEqual(cap("--memory-gib", "64", "--kv-cache", "nvfp4")["capacity"], 65536)
+        # The 131,072 default was measured on family 10: it applies from there
+        # up, and an older family that runs the engine keeps 65,536.
+        for family, capacity in (("9", 65536), ("11", 131072), ("31", 131072)):
+            self.assertEqual(cap("--memory-gib", "64", "--gpu-family", family, "--kv-cache",
+                                 "nvfp4")["capacity"], capacity, family)
         env = dict(os.environ, QUENCH_KV_CACHE="nvfp4")
         plan = cap(*big, env=env)
         self.assertEqual((plan["kv"], plan["capacity"]), ("nvfp4", 131072))
@@ -405,12 +507,39 @@ class Check(unittest.TestCase):
         plan, _ = self.check(str(self.root / "nem"))
         self.assertTrue(plan["hardware"]["measured"])
         self.assertGreater(plan["hardware"]["memory"], 0)
+        model = str(self.root / "nem")
+
+        def simulated(family):
+            env = dict(os.environ, QUENCH_GPU_FAMILY=family)
+            r = subprocess.run([RUNNER, "check", model, "--json"], capture_output=True, text=True,
+                               env=env)
+            return json.loads(r.stdout), r.returncode
+
         if sys.platform == "darwin":
-            self.assertGreaterEqual(plan["hardware"]["apple_family"], 7)
+            family = plan["hardware"]["apple_family"]
+            self.assertGreaterEqual(family, 7)
             self.assertNotEqual(plan["gpu"], "unchecked")
+            self.assertFalse(plan["hardware"]["simulated"])
+            # QUENCH_GPU_FAMILY lowers the measured family (an older GPU
+            # simulated on this one) and never raises it.
+            old, code = simulated("6")
+            self.assertEqual((old["gpu"], old["hardware"]["apple_family"], code),
+                             ("unsupported", 6, 1))
+            self.assertTrue(old["hardware"]["simulated"])
+            self.assertIn("simulated", old["gpu_summary"])
+            for value in (str(family), str(family + 1), "64", "0", "x"):
+                same, code = simulated(value)
+                self.assertEqual((same["gpu"], same["hardware"]["apple_family"], code),
+                                 (plan["gpu"], family, 0), value)
+                self.assertFalse(same["hardware"]["simulated"])
         else:
-            # A host without Metal cannot run the engine (src/hardware_portable.c).
+            # A host without Metal cannot run the engine (src/hardware_portable.c),
+            # and has no Apple family to lower.
             self.assertEqual(plan["gpu"], "unsupported")
+            self.assertIn("No Metal device", plan["gpu_summary"])
+            same, code = simulated("9")
+            self.assertEqual((same["gpu"], same["hardware"]["apple_family"], code),
+                             ("unsupported", 0, 1))
 
 
 if __name__ == "__main__":

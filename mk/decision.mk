@@ -1,7 +1,8 @@
 # System One inference on Metal 4 or Accelerate.
 STAGE_AIR += build/decision.air
 DECISION := $(OBJ)/src/decision_config.o $(OBJ)/src/decision.o $(OBJ)/src/decision_prompt.o \
-            $(OBJ)/src/decision_metal.o $(OBJ)/src/stage_device.o $(OBJ)/src/stage_session.o
+            $(OBJ)/src/decision_metal.o $(OBJ)/src/stage_device.o $(OBJ)/src/stage_session.o \
+            $(STAGE_HARDWARE)
 build/quench-server: $(DECISION)
 build/quench-decision: $(OBJ)/src/decision_main.o $(DECISION) $(CHECKPOINT) $(TOKENIZER)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) $(APPLE_LIBS) -framework Accelerate -o $@

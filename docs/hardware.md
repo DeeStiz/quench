@@ -1,0 +1,151 @@
+# Hardware support
+
+Quench decides whether it can run on a Mac from the GPU's capabilities. One function, `qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c), gives the verdict that the stage device enforces when it opens (`stage_open` in [`src/stage_device.m`](../src/stage_device.m)) and that [`build/quench check`](memory-planning.md) reports before anything is loaded.
+
+Only one machine has run the engine: a 48 GiB M5 Max. Every other row below comes from Apple's documentation and the SDK headers, with no measurement behind it.
+
+This covers the Metal stage device, which every chat adapter, the decision model and ACE-Music run on. The image, video and voice lanes use MLX C and ONNX Runtime and were not examined here. Fish speech ([`src/fish_gpu.m`](../src/fish_gpu.m)) and the vision tower ([`src/vision_metal.m`](../src/vision_metal.m)) open their own Metal 3 queue and do not consult the verdict.
+
+| Mac | Apple GPU family | Status | Reason |
+| --- | --- | --- | --- |
+| Intel Macs, A-series GPUs up to family 6 | none, or 1–6 | Not supported | No Apple silicon GPU, or a family from before the Metal 4 programming model, which starts at family 7. |
+| M1 | 7 | Expected to work, unverified | Apple documents every Metal feature the engine uses from family 7. The engine has never run there. |
+| M2 | 8 | Expected to work, unverified | As M1. |
+| M3 and M4 | 9 | Expected to work, unverified | As M1. |
+| M5 | 10 | Supported | Verified on an M5 Max with 48 GiB. Base, Pro and other memory sizes are the same family and have not been run. |
+| M6 | 11 | Expected to work, unverified | Newer than the verified family. Family 11 adds FP32 denormal support and compute forward-progress guarantees, which could change a result. |
+| Later chips | 12 and up | Expected to work, unverified | Accepted on their capabilities and reported as "future". This build knows nothing about them. |
+
+A Mac in an "expected to work" row also needs macOS 26.2 or newer and enough memory for the model; `build/quench check MODEL` reports both. "Expected to work" is a statement about documented capabilities. It says nothing about speed, and it is not a claim that the output matches the M5's token for token ([what is unverified](#what-is-unverified-on-other-chips)).
+
+## The verdict
+
+`qd_hardware_probe_device` ([`src/hardware_apple.m`](../src/hardware_apple.m)) fills a `qd_hardware` from the Metal device once, and `qd_hardware_support` turns it into a status, a chip generation and a one-line summary. The engine refuses a GPU when:
+
+| Check | Refused when | Summary says |
+| --- | --- | --- |
+| Apple GPU family | none (an Intel or AMD GPU, or no Metal device) | "not an Apple silicon GPU" or "No Metal device" |
+| Apple GPU family | below 7 | "the Metal 4 programming model and its tensor operations start at family 7 (M1)" |
+| macOS version | below 26.2 | "the Metal 4 shader library needs macOS 26.2 or newer; this Mac runs X.Y" |
+| `supportsFamily:MTLGPUFamilyMetal4` | false | "the GPU does not report the Metal 4 feature set" |
+| `hasUnifiedMemory` | false | "needs unified memory" |
+| `maxThreadsPerThreadgroup` | below 1,024 | "kernels use thread groups of 1024 threads; this GPU allows N" |
+
+Otherwise family 10 is "supported" and every other family from 7 up is "unverified". The family number decides only the refusal below 7, the name, and whether the status says verified. A family this build has never heard of is accepted on the same runtime checks as an M5.
+
+Two more checks happen where the value is first known, when a compute pipeline is built:
+
+- `threadExecutionWidth` must be 32 on any GPU but the verified family, where every kernel has already run. Kernels size thread groups in whole SIMD groups of 32 threads, and a tensor operation is undefined when the number of SIMD groups dispatched differs from the number it was written for ([`MPPTensorOpsMatMul2d.h`](#sources)). A run with `QUENCH_GPU_FAMILY=9` applies the check on an M5.
+- The dispatch width must not exceed the pipeline's `maxTotalThreadsPerThreadgroup`, on every GPU.
+
+Both print the kernel and the two numbers. Buffer sizes are checked against `maxBufferLength` when each buffer is made. The standalone probe [`src/router_gate.m`](../src/router_gate.m) checks `MTLGPUFamilyMetal4` itself.
+
+**What you see.** On a refused GPU `stage_open` prints `quench: <summary>` and fails, so the generator and server stop before loading a model, and `quench check` exits 1 with the same sentence. On an unverified GPU the engine prints the summary once to standard error and runs. On an M5 it prints nothing. `build/quench hardware` adds the verdict as a `support` object, and `quench check --json` reports `gpu` (`supported`, `unverified`, `unsupported` or `unchecked`), `gpu_generation` and `gpu_summary`.
+
+**Chip generation.** On a measured device it comes from the device name ("Apple M4 Pro" gives M4), since family 9 covers both M3 and M4. Otherwise it comes from the family, and a family above 11 is "future".
+
+### Simulating an older GPU
+
+`QUENCH_GPU_FAMILY=N` makes the probe report family N on a measured Apple GPU, for testing the verdict and the untuned defaults on one Mac:
+
+```sh
+QUENCH_GPU_FAMILY=9 build/quench hardware     # "unverified", simulated
+QUENCH_GPU_FAMILY=6 build/quench check MODEL  # refused, exit 1
+```
+
+It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
+
+## What depends on the chip
+
+The engine runs the same kernels and the same shader library on every accepted GPU. Two defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
+
+| Default | Family 10 and up | Families 7–9 |
+| --- | --- | --- |
+| Kernel calibration ([`build/quench tune`](tuning.md)) | Sweep, saved per device and shader library | Not run. Built-in kernel choices, with "no usable calibration" at startup |
+| Qwen4 default context with NVFP4 KV | 131,072 positions where `tune_context` allows | 65,536 positions |
+
+Both can be set explicitly on any chip (`--capacity`, `--chunk` and the other [tuning overrides](tuning.md)). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
+
+Keeping the older families on built-in choices is deliberate. The sweep's candidates and its 3% threshold were chosen from M5 measurements, and a profile is only as good as the runs that validated it. Opening calibration to families 7–9 needs a run on that hardware first.
+
+## What is unverified on other chips
+
+- **Any run at all.** No kernel has been compiled into a pipeline, and no token produced, on families 7–9 or 11.
+- **Tensor operations.** Sixteen of the 26 shaders use Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
+- **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
+- **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
+- **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
+
+## Discovery: what the engine uses
+
+Each requirement is one of: **(a)** needs Metal 4 and macOS 26 on any Apple silicon, **(b)** needs a specific GPU family, **(c)** a performance or tuning assumption, **(d)** no requirement, where the old check was only conservative. The family column is the first one Apple's feature tables list for the feature.
+
+### Device layer
+
+| Used by the engine | Where | First family | Class |
+| --- | --- | --- | --- |
+| `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTL4CommitOptions` and feedback ("Decoupled command queues and command buffers") | `src/stage_device.m` | 7, Metal 4 | (a) |
+| `MTL4CommandAllocator`, two of them ("Command allocators") | `src/stage_device.m` | 7, Metal 4 | (a) |
+| `MTL4ArgumentTable` with 16 buffer bindings ("Argument tables"; the limit is 31) | `src/stage_device.m` | 7, Metal 4 | (a) |
+| `MTL4Compiler` and `MTL4ComputePipelineDescriptor` ("Dedicated compilation contexts") | `src/stage_device.m` | 7, Metal 4 | (a) |
+| `MTL4ComputeCommandEncoder` barriers ("Command barriers") | `src/stage_device.m` | 7, Metal 4 | (a) |
+| `MTL4CounterHeap` timestamps ("Performance counter heaps"; 32 per process) | `src/stage_device.m` | 7, Metal 4 | (a) |
+| `MTLResidencySet` ("Residency sets"; 32 per queue), one | `src/stage_device.m` | 6, macOS 15 | (d) |
+| `gpuAddress` buffer binding | `src/stage_device.m` | macOS 13 | (d) |
+| Shared-storage buffers and no-copy mapped files, each within `maxBufferLength` | `stage_buffer`, `stage_map_file` | all | (d), checked per buffer |
+| Unified memory | every adapter | Apple silicon | (b), checked |
+| Metal 3 queue and encoder | `src/fish_gpu.m`, `src/vision_metal.m` | all | (d) |
+
+### Shaders
+
+All 26 files in `src/*.metal` compile into one library with `-std=metal4.0 -mmacosx-version-min=26.2`.
+
+| Used by the shaders | Where | First family or version | Class |
+| --- | --- | --- | --- |
+| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope (34 declarations) | 16 shaders, through `src/kv_tiles.h` and `src/mpp_accumulator.h` | 7, MSL 4.0, macOS 26 | (a) |
+| `bfloat` scalars and vectors | most shaders | 6, MSL 3.1 | (d) |
+| SIMD-scoped permute: `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down` | most shaders | 6 | (d) |
+| SIMD-scoped reduction: `simd_sum`, `simd_max`, `simd_min`, `simd_any`, prefix sums | most shaders | 7 | (b) family 7 |
+| SIMD-scoped matrix multiply: `simdgroup_float8x8` | `src/delta.metal` | 7 | (b) family 7 |
+| 64-bit integers (`ulong`) | most shaders | 3 | (d) |
+| `atomic_uint` with relaxed ordering | counters and selectors | all | (d) |
+| Thread groups up to 1,024 threads, with thread-group arrays up to 16 KiB (limits 1,024 and 32 KiB) | dispatch widths 32 to 1,024 | the limits are the same for families 7 to 11 | (d), width checked |
+| SIMD groups of 32 threads | every dispatch width is a multiple of 32 | not documented as a guarantee | (c), checked per pipeline |
+
+Not used, although first available on newer families: SIMD shift and fill (family 8), 64-bit atomics (family 9), floating-point atomics, ray tracing, mesh shaders and MetalFX.
+
+So nothing the engine uses is first available above family 7. The earlier threshold of family 10 was class (d): it named the one family that had been run. What does separate the M5 is class (c):
+
+| M5 assumption | Where | Effect elsewhere |
+| --- | --- | --- |
+| Hardware tensor path for `matmul2d` | the 16 tensor shaders | Slower. No second kernel set exists. |
+| Kernel sweep candidates and the 3% threshold | `src/tuning.c` | The sweep is not run below family 10. |
+| 131,072-position default: 48 GiB of memory, a 36 GiB working set, 12 GiB and 3 GiB of headroom | `tune_context` in `src/tuning.h` | Smaller Macs, and families below 10, default to 65,536. |
+| Parking cap of a sixth of memory | `tune_park` in `src/tuning.h` | Scales with memory. |
+| Working set two-thirds or three-quarters of memory, largest buffer half of memory | `qd_hardware_assume`, for `--memory-gib` only | Assumptions for a Mac that is not measured. A measured Mac uses Metal's own figures. |
+| 1 GiB mapped spans for weights | `src/checkpoint_bind.c`, `src/dflash.c`, `src/dspark.c`, `src/qwen35.c`, `src/ace_dit.c` | None. Every documented `maxBufferLength` is larger, and each span is checked. |
+| 6 GiB graph scratch limit | `QD_ENGINE_SCRATCH_LIMIT` in `src/engine.h` | A constant, not scaled to memory. `quench check` reports when a plan passes it. |
+| 32 GiB default GPU budget for co-resident lanes | `--gpu-budget-gib` in the server | A constant. Set it on a smaller Mac. |
+| Block costs, row limits and fusion gates quoted as "M5 Max" in comments | adapters and drafters | Performance only. |
+
+### The macOS floor
+
+Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. All 26 shaders also compile at 26.0 and 26.1, but the resulting library is a different binary that has never been run, so the target stays where it was measured. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
+
+## Not built
+
+- **A SIMD-group fallback for `matmul2d`.** Rewriting 34 tensor call sites as explicit SIMD-group arithmetic is neither small nor equivalent on paper: the accumulation order would differ from the tensor operation's, and so could tokens. Apple's tables list tensors from family 7, so the fallback is not needed to load. It would matter only if the tensor path proved too slow on M1–M4, which needs a measurement first.
+- **A separate library per capability.** Ten of the 26 shaders compile without tensors at MSL 3.2 and macOS 15. Splitting them out would change the library the M5 loads, and with it every saved tuning profile, for no supported configuration.
+- **A lower deployment target**, for the reason [above](#the-macos-floor).
+- **Calibration on families 7–9**, for the reason given under [what depends on the chip](#what-depends-on-the-chip).
+
+## Tests
+
+`make hardware-test` checks the verdict on CPU, on Linux too: each family from 1 to 64, each refusal and its reason, the generation names, the tuned flag and `QUENCH_GPU_FAMILY`. `make model-plan-test` checks what `quench check` reports and exits with for families 6 to 31, the default capacity for families 9, 10 and 11, and the override on this machine.
+
+## Sources
+
+- Apple, *Metal feature set tables*, October 23, 2026 edition: the chip for each GPU family, the first family for each feature, and the limits. It states that the Metal 4 programming model is available as of Apple7, and that all Metal 3 and Metal 4 devices support at least the limits in the Apple7 column.
+- The macOS 27.3 SDK headers: `MTLDevice.h` (`MTLGPUFamilyApple1` to `MTLGPUFamilyApple11`, `MTLGPUFamilyMetal4`), the `MTL4*` headers (available from macOS 26.0), `MTLResidencySet.h` (macOS 15.0) and `MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h` (execution scopes and cooperative tensors).
+- The Metal compiler's feature macros, by preprocessing with each `-std=`: `bfloat` needs MSL 3.1 and tensors need MSL 4.0, whatever the deployment target.
+- This Mac, December 16, 2026: Apple M5 Max, `applegpu_g17s`, family 10, Metal 4, macOS 27.2.1, 1,024 threads per thread group, 32,768 bytes of thread-group memory, a 30,150,672,384-byte largest buffer and a 40,200,896,512-byte working set on 51,539,607,552 bytes of memory.

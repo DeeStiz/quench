@@ -34,7 +34,8 @@ typedef struct {
   char drafts[24];          // "mtp", "dflash2", "dspark", "copy" or "none"
   uint64_t weights;         // backbone weights, mapped and copied
   uint64_t weight_copies;   // part of weights the binder copies
-  uint64_t weight_duplicates; // copies whose bytes a mapped span also covers
+  uint64_t weight_duplicates; // copied bytes that a mapped span's pages also cover
+  uint64_t weight_buffers;  // Metal buffers the weights take (mappings and copies)
   uint64_t draft_weights;   // MTP head, DSpark or DFlash2 checkpoint
   uint64_t state;           // fixed caches, recurrent state, I/O buffers
   uint64_t kv;              // caches that grow with capacity
@@ -65,7 +66,8 @@ typedef enum { QD_FIT_YES = 0, QD_FIT_TIGHT = 1, QD_FIT_NO = 2 } qd_fit;
 
 // The capacity quench-server gives a model when --capacity is omitted (the
 // one copy of that rule): the family's policy default, or for a tuned family
-// (Qwen4) with NVFP4 KV on a unified Apple 10 GPU what tune_context allows
+// (Qwen4) with NVFP4 KV on a unified GPU where the verified family's measured
+// defaults apply (qd_hardware_support's tuned) what tune_context allows
 // for the safetensors sizes in directory plus dflash_dir (NULL or empty for
 // none). A NULL hw, as for --no-autotune and --optimize memory, keeps the
 // policy default. Reads file sizes only, so it also answers for a
@@ -79,7 +81,7 @@ uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
 // third of memory to macOS: YES within seven eighths of it, TIGHT in the
 // last eighth (little room for other GPU work such as the image lane), NO
 // past it or past the largest buffer Metal allows. The memory verdict does
-// not cover the GPU family (qd_hardware_runs_engine).
+// not cover the GPU's capabilities (qd_hardware_support).
 // QD_FIT_NO also when graph scratch passes the engines' limit (6 GiB).
 qd_fit qd_plan_fit(const qd_memory_plan *plan, const qd_hardware *hw);
 uint64_t qd_plan_scratch_limit(void);

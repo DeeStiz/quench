@@ -48,7 +48,7 @@ class ServerPlan(unittest.TestCase):
 
     def test_default_capacity_is_unchanged(self):
         # Before the planner supplied it, a model without --capacity got its
-        # family's 65,536 on every Mac (tune_qwen4_capacity applied to Qwen4
+        # family's 65,536 on every Mac (the earlier rule applied to Qwen4
         # with NVFP4 KV only). The plan never changes that number: where it
         # does not fit, the server warns and names the capacity that would.
         lowered = 0
@@ -211,6 +211,20 @@ class ServerPlanFlag(unittest.TestCase):
         self.assertTrue(out["starts"])
         self.assertEqual(out["hardware"]["working_set"], 16 * GIB // 3 * 2)
         self.assertEqual(out["hardware"]["apple_family"], 10)
+        self.assertEqual(out["hardware"]["gpu_support"], "supported")
+        # The GPU verdict is the stage device's (qd_hardware_support): an M1 to
+        # M4 is unverified and starts, a family below M1 does not start.
+        for family, verdict, code in ((7, "unverified", 0), (9, "unverified", 0),
+                                      (11, "unverified", 0), (6, "unsupported", 1)):
+            got, ran = self.server(self.q35, "--plan", "--plan-memory-gib", 16,
+                                 "--plan-gpu-family", family)
+            self.assertEqual((ran.returncode, got["starts"], got["hardware"]["gpu_support"]),
+                             (code, code == 0, verdict), ran.stderr)
+            self.assertIn(f"Apple GPU family {family}", got["hardware"]["gpu_summary"])
+            self.assertIn(got["hardware"]["gpu_summary"], ran.stderr)
+            self.assertEqual(got["models"][0]["verdict"], "fits")
+        got, ran = self.server(self.q35, "--plan", "--plan-memory-gib", 16)
+        self.assertEqual((ran.returncode, got["hardware"]["gpu_support"]), (0, "unchecked"))
         main, side = out["models"]
         self.assertEqual((main["id"], main["role"], side["id"], side["role"]),
                          ("main", "primary", "side", "alternate"))
@@ -304,9 +318,14 @@ class ServerPlanFlag(unittest.TestCase):
         env.pop("QUENCH_KV_CACHE")
         out, r = self.server(QWEN4, *mac, env=env)
         self.assertEqual((out["models"][0]["kv"], out["models"][0]["capacity"]), ("bf16", 65536))
-        # No GPU family given: the earlier rule needs a known Apple 10 GPU.
+        # No GPU family given, or one older than the family the 131,072
+        # default was measured on: 65,536. A newer family keeps the default.
         out, r = self.server(QWEN4, "--kv-cache", "nvfp4", "--plan", "--plan-memory-gib", 64)
         self.assertEqual(out["models"][0]["capacity"], 65536)
+        for family, capacity in ((7, 65536), (9, 65536), (10, 131072), (11, 131072)):
+            out, r = self.server(QWEN4, "--kv-cache", "nvfp4", "--plan", "--plan-memory-gib", 64,
+                                 "--plan-gpu-family", family)
+            self.assertEqual(out["models"][0]["capacity"], capacity, family)
 
 
 if __name__ == "__main__":

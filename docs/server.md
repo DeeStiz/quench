@@ -74,7 +74,7 @@ The server plans each LLM with the [memory planner](memory-planning.md) behind `
 - **Startup.** Before anything is opened the log gets one line for the primary:
 
   ```
-  memory plan for Qwen4-35B-A3B-abliterated-oQ4-mtp: 24.76 GiB of a 37.44 GiB GPU working set (weights 19.66, drafts 0.50, state 0.35, KV 2.97, scratch 1.28) at 131072 positions, chunk 2048, KV bf16, drafts dflash2: fits; up to 131072 positions fit
+  memory plan for Qwen4-35B-A3B-abliterated-oQ4-mtp: 24.72 GiB of a 37.44 GiB GPU working set (weights 19.62, drafts 0.50, state 0.35, KV 2.97, scratch 1.28) at 131072 positions, chunk 2048, KV bf16, drafts dflash2: fits; up to 131072 positions fit
   ```
 
 - **An explicit `--capacity` that does not fit stops the start.** The message gives the shortfall and the longest context that fits. Exit status is 1.
@@ -86,7 +86,7 @@ The server plans each LLM with the [memory planner](memory-planning.md) behind `
 Each LLM in `/v1/models` has `quench.memory` once it has been planned:
 
 ```json
-"memory": {"planned_bytes": 26586103808, "working_set_bytes": 40200896512, "verdict": "fits",
+"memory": {"planned_bytes": 26543620096, "working_set_bytes": 40200896512, "verdict": "fits",
            "max_capacity_fits": 131072, "max_capacity_tight": 131072}
 ```
 
@@ -94,7 +94,7 @@ Each LLM in `/v1/models` has `quench.memory` once it has been planned:
 
 The lane coordinator still admits and evicts lanes by its own estimate (1.25 times the safetensors bytes plus 0.5 GiB) against `--gpu-budget-gib`. The plan does not replace that estimate.
 
-`quench-server MODEL ... --plan` takes the same arguments as a real start and prints the plans without opening a model, lane or stage device. It reads this Mac's limits from the Metal device, as `quench check` does. Exit status is 1 when the server would refuse to start.
+`quench-server MODEL ... --plan` takes the same arguments as a real start and prints the plans without opening a model, lane or stage device. It reads this Mac's limits from the Metal device, as `quench check` does, and reports the stage device's verdict on the GPU ([hardware support](hardware.md)) as `hardware.gpu_support` (`supported`, `unverified`, `unsupported` or `unchecked`) with its one-line reason. Exit status is 1 when the server would refuse to start: a primary whose explicit capacity does not fit, or a GPU the engine refuses.
 
 ```sh
 build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash Qwen4-35B-A3B-Dflash2 --capacity 131072 --plan

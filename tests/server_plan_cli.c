@@ -74,8 +74,14 @@ int main(int argc, char **argv) {
     qd_hardware_assume(&hw, (uint64_t)(memory_gib * 1073741824.0));
   else
     known = !qd_hardware_probe(&hw);
-  if (family)
+  if (family && family != hw.apple_family) {
+    // As quench check --gpu-family and quench-server --plan-gpu-family.
     hw.apple_family = family;
+    hw.simulated = hw.measured;
+    hw.unified = 1;
+    hw.metal4 = QD_HW_UNKNOWN;
+    hw.os_major = hw.os_minor = 0;
+  }
   qs_model_plan plan;
   qs_decision fit;
   char line[1024];
