@@ -7,6 +7,7 @@
 #include "hardware.h"
 #include "model_family.h"
 #include "model_plan.h"
+#include "qwen3_tts.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -244,6 +245,65 @@ static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
   json_decref(out);
 }
 
+// A Qwen3-TTS checkpoint: a speech model for the server's voice lane, not a
+// chat family. capacity is codec frames per request (12.5 per second).
+static int check_speech(const char *dir, const qd_hardware *hw, int json, uint32_t frames) {
+  char error[1024];
+  qt_weights *w = qt_weights_open(dir, error, sizeof error);
+  if (!w) {
+    fprintf(stderr, "%s: %s\n", dir, error);
+    return 3;
+  }
+  qt_config c = *qt_weights_config(w);
+  qt_weights_close(w);
+  qt_memory_plan t;
+  if (qt_plan(dir, frames, &t, error, sizeof error)) {
+    fprintf(stderr, "%s\n", error);
+    return 2;
+  }
+  qd_memory_plan p = {.weights = t.weights + t.codec_weights, .kv = t.kv, .scratch = t.scratch,
+                      .total = t.total, .largest_buffer = t.largest_buffer,
+                      .disk_bytes = t.model_file + t.codec_file, .capacity = t.positions};
+  qd_fit fit = qd_plan_fit(&p, hw);
+  double seconds = (double)t.frames * c.samples_per_frame / c.sample_rate;
+  if (json) {
+    json_t *out = json_pack(
+        "{s:b,s:s,s:s,s:s,s:s,s:I,s:f,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s}", "supported", 1,
+        "model", dir, "family", "qwen3_tts", "variant", qt_variant_name(c.variant), "size",
+        c.size, "frames", (json_int_t)t.frames, "seconds", seconds, "weights",
+        (json_int_t)t.weights, "codec_weights", (json_int_t)t.codec_weights, "kv_bytes",
+        (json_int_t)t.kv, "scratch", (json_int_t)t.scratch, "total", (json_int_t)t.total,
+        "largest_buffer", (json_int_t)t.largest_buffer, "disk_bytes", (json_int_t)p.disk_bytes,
+        "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "fit", qd_fit_name(fit));
+    if (out)
+      json_dumpf(out, stdout, JSON_COMPACT), puts("");
+    json_decref(out);
+    return fit == QD_FIT_NO;
+  }
+  printf("%s: Qwen3-TTS %s (%s)\n", dir, qt_variant_name(c.variant), c.size[0] ? c.size : "?");
+  printf("  Can: speech synthesis on the voice lane (quench-server --tts-model), %s\n",
+         c.variant == QT_BASE ? "voice cloning from a reference clip"
+         : c.variant == QT_CUSTOM_VOICE ? "named speakers"
+                                        : "voices described in text");
+  printf("  Talker %u layers x %u, code predictor %u layers x %u, %u codebooks of %u; "
+         "codec %u Hz\n",
+         c.talker.layers, c.talker.hidden, c.predictor.layers, c.predictor.hidden, c.groups,
+         c.codebook_size, c.sample_rate);
+  describe_hardware(hw);
+  printf("  Metal memory: %.2f GiB (talker file %.2f, codec decoder %.2f, KV %.2f for %u frames "
+         "= %.0f s, scratch %.2f)\n",
+         (double)t.total / GiB, (double)t.weights / GiB, (double)t.codec_weights / GiB,
+         (double)t.kv / GiB, t.frames, seconds, (double)t.scratch / GiB);
+  uint64_t limit = qd_hardware_gpu_limit(hw);
+  if (fit == QD_FIT_NO)
+    printf("  Does not fit: needs %.1f GiB of a %.1f GiB GPU working set.\n",
+           (double)t.total / GiB, (double)limit / GiB);
+  else
+    printf("  %s: %.1f GiB of the GPU working set left beside it.\n",
+           fit == QD_FIT_YES ? "Fits" : "Fits tightly", (double)(limit - t.total) / GiB);
+  return fit == QD_FIT_NO;
+}
+
 int quench_check_main(int argc, char **argv) {
   if (argc < 3 || !strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))
     return usage(argc < 3 ? stderr : stdout, argc < 3 ? 2 : 0);
@@ -307,6 +367,8 @@ int quench_check_main(int argc, char **argv) {
   if (o.tokens && !o.prompt)
     return usage(stderr, 2);
 
+  if (qt_is_checkpoint(dir))
+    return check_speech(dir, &hw, json, o.capacity);
   char error[1024];
   qd_plan_context *c = qd_plan_open(dir, error, sizeof error);
   if (!c) {

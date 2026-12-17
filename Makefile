@@ -154,6 +154,17 @@ graph-scratch-test: build/graph_scratch_test
 build/qwen4_dims_test: $(OBJ)/tests/qwen4_dims_test.o $(OBJ)/src/qwen4_config.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
 
+# Qwen3-TTS config parsing, tensor layout and loader over a tiny synthetic
+# checkpoint it writes (no GPU, no model); pass a real checkpoint directory
+# as a second argument to check its layout too (docs/qwen3-tts.md).
+build/qwen3_tts_config_test: $(OBJ)/tests/qwen3_tts_config_test.o $(OBJ)/src/qwen3_tts_config.o $(CHECKPOINT)
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
+.PHONY: qwen3-tts-config-test
+qwen3-tts-config-test: build/qwen3_tts_config_test build/quench
+	build/qwen3_tts_config_test build/qwen3_tts_fixture $(MODEL)
+	build/quench check build/qwen3_tts_fixture --memory-gib 16
+
 .PHONY: qwen4-dims-test
 qwen4-dims-test: build/qwen4_dims_test
 	build/qwen4_dims_test
@@ -207,7 +218,7 @@ chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
 test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
-    build/graph_scratch_test build/qwen4_dims_test build/server_queue_test
+    build/graph_scratch_test build/qwen4_dims_test build/server_queue_test build/qwen3_tts_config_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
@@ -216,6 +227,8 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 	build/server_plan_test
 	build/server_queue_test
 	build/qwen4_dims_test
+	build/qwen3_tts_config_test build/qwen3_tts_fixture
+	build/quench check build/qwen3_tts_fixture --memory-gib 16 > /dev/null
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
 	$(PYTHON) tests/server_plan_test.py build/server_plan_cli
