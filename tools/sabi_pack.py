@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -65,12 +66,30 @@ def convert(weights):
     return out
 
 
+def align_header(path):
+    """Pad the JSON header so Quench can map the MLX payload directly."""
+    with path.open("rb") as src:
+        size = int.from_bytes(src.read(8), "little")
+        padding = -size % 8
+        if not padding:
+            return
+        header = src.read(size)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            aligned = Path(tmp) / path.name
+            with aligned.open("wb") as dst:
+                dst.write((size + padding).to_bytes(8, "little"))
+                dst.write(header + b" " * padding)
+                shutil.copyfileobj(src, dst, 4 << 20)
+            aligned.replace(path)
+
+
 def pack_shard(src, dst, names):
     weights = mx.load(str(src))
     if weights.keys() != names:
         raise ValueError(f"source index mismatch in {src.name}")
     out = convert(weights)
     mx.save_safetensors(str(dst), out, metadata={"format": "mlx"})
+    align_header(dst)
     check = mx.load(str(dst))
     if check.keys() != out.keys():
         raise ValueError(f"output index mismatch in {dst.name}")

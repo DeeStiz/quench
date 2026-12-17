@@ -34,6 +34,8 @@ def check_packer():
         src, dst = (Path(tmp) / f"{name}.safetensors" for name in ("src", "out"))
         mx.save_safetensors(str(src), weights)
         entries, size = pack_shard(src, dst, set(weights))
+        with dst.open("rb") as f:
+            assert int.from_bytes(f.read(8), "little") % 8 == 0
         result = mx.load(str(dst))
         assert entries.keys() == result.keys() and size == sum(x.nbytes for x in result.values())
         assert "model.visual.foo" not in result
@@ -85,7 +87,7 @@ def check_model(model):
         manifest(root, error="loopres.A_q.")
     plan = json.loads(subprocess.check_output(
         ["build/quench", "check", model, "--capacity", "65536", "--memory-gib", "48", "--json"]))
-    assert plan["kv_bytes"] == 6 * 1024**3, plan
+    assert plan["kv_bytes"] == 6 * 1024**3 and plan["weight_copies"] == 0, plan
     print("96 visits, 24 attention caches, all tensors bound, invalid sidecars rejected")
 
 
