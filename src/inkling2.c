@@ -9,7 +9,7 @@
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "dspark.h"
-#include "scratch_pool.h"
+#include "inkling2_graph.h"
 #include "verify_width.h"
 #include "target_sampling.h"
 
@@ -50,45 +50,12 @@ double stage_warm_residency(void);
 int stage_profiling(void);
 
 enum {
-  INK_MAX_OPS = 4096,
   INK_VARIANTS = 256,
   INK_COPY_TABLE = 1 << 18,
-  INK_COPY_LIMIT = 7,
   INK_COPY_MISSES = 2,
   INK_COPY_PAUSE = 8,
 };
 
-typedef struct {
-  uint32_t w, s, b;
-  uint32_t k, n;
-} q4_proj;
-
-typedef struct {
-  uint32_t down, forget, gain; // BF16 [64, 2*H], [H, 64], [H, 64]
-} msg_ctrl;
-
-typedef struct {
-  int is_sliding, is_loop, is_boundary, is_mxfp8;
-  uint32_t attn_query;  // F32 [H] or [3, H] (0 for layer 0)
-  uint32_t mlp_query;   // F32 [H]
-  uint32_t input_norm;  // BF16 [H] (sliding)
-  uint32_t q_norm, k_norm, v_norm; // BF16 [H] (full)
-  uint32_t post_norm;   // BF16 [H]
-  q4_proj q_proj, k_proj, v_proj, r_proj, gate_proj, o_proj, sink_proj;
-  uint32_t q_scale, rel_scale, rel_proj; // BF16
-  // Convolutions:
-  uint32_t k_sconv_w, v_sconv_w; // static: [1024,4,1] BF16; dynamic: static_weight [4,1024] BF16
-  q4_proj k_sconv_proj, v_sconv_proj; // dynamic weight_proj [32, H]
-  uint32_t attn_sconv_w, mlp_sconv_w; // [H, 4, 1] BF16
-  // Loop controllers (when is_loop):
-  msg_ctrl ctrl[4]; // 0=attn(q), 1=k, 2=v, 3=mlp
-  // MoE:
-  uint32_t router_w;    // BF16 [E, H]
-  uint32_t router_bias; // F32 [E]
-  uint32_t gw, gs, gs2; // gate_proj (NVFP4: gs2!=0; MXFP8: gs2==0)
-  uint32_t uw, us, us2; // up_proj
-  uint32_t dw, ds, ds2; // down_proj
-} ink_layer;
 
 typedef ink_visit_state visit_state;
 
@@ -117,32 +84,12 @@ typedef struct {
 
   // Architecture config from config.json (loaded by inkling2_config.c):
   ink_config cfg;
-  uint32_t hidden, layers, vocab_size, unpadded_vocab;
-  uint32_t n_heads, n_kv, head_dim, d_rel, rel_extent, window, ring_cap;
-  uint32_t n_experts, top_k, inter_size, attn_res_block;
-  uint32_t core_start, core_end, num_passes, gate_rank;
-  uint32_t log_floor;
-  float eps, qk_clip, rel_clip, route_scale, logit_cap;
-
-  // Visit schedule (48 visits):
-  uint32_t num_visits;
-  uint32_t visit_phys[INK_MAX_VISITS];
-  uint32_t visit_pass[INK_MAX_VISITS]; // 0 for pre/pass0/post, 1..num_passes-1 for looped passes
-
-  // Model weights:
-  q4_proj embed, lm_head;
-  uint32_t embed_norm, final_query, final_norm, message_queries;
-  ink_layer layer[INK_MAX_LAYERS];
-
-  // Runtime state & I/O buffers:
-  visit_state state[INK_MAX_VISITS];
-  uint32_t io_ids, dummy, logits_buf, vocab_token, vocab_winners;
-  uint32_t vocab_seen, topk_p1_vals, topk_p1_ids, topk_p1_bad;
-  uint32_t topk_vals, topk_ids, topk_meta;
+  // Widths, visit schedule, bound handles, I/O buffers, the request's
+  // sampling, the scratch pool and the error: what the forward graph is built
+  // from (src/inkling2_graph.h).
+  ink_graph g;
   uint32_t pos;
 
-  // Scratch arena:
-  qd_scratch_pool scratch;
 
   // Graph ops & variant cache:
   qd_op *ops;
@@ -155,6 +102,7 @@ typedef struct {
 
   // Optional reusable DSpark block-8 speculative drafter:
   qd_dspark *dspark;
+  ink_drafter drafter; // its part of the forward graph (g.drafter)
   qd_dspark_lm dspark_lm;
   uint32_t ds_max_drafts;
   uint32_t ds_anchor_embed; // [H] BF16 anchor token embedding for DSpark
@@ -162,8 +110,6 @@ typedef struct {
 
   // Copy drafts & sampling:
   ink_copier copy;
-  int sampling;
-  qd_engine_sampling sample;
   uint8_t *seen;
   qd_candidate *cands;
   double *probs;
@@ -172,8 +118,6 @@ typedef struct {
   ink_park_store park;
   uint32_t *chunks;
   double *chunk_s;
-
-  char error[512];
 } ink_engine;
 
 static double now(void) {
@@ -240,19 +184,18 @@ static int need_w(ink_engine *e, const w_entry *tbl, uint32_t n,
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
   if (find_w(tbl, n, name, out))
-    return fail(e->error, sizeof e->error, "missing Inkling2 tensor %s", name);
+    return fail(e->g.error, sizeof e->g.error, "missing Inkling2 tensor %s", name);
   return 0;
 }
 
-static int need_q4(ink_engine *e, const w_entry *tbl, uint32_t n, q4_proj *p,
-                   uint32_t k, uint32_t out_n, const char *stem_fmt, ...) {
+// The projection's shape comes from ink_graph_configure.
+static int need_q4(ink_engine *e, const w_entry *tbl, uint32_t n, ink_q4 *p,
+                   const char *stem_fmt, ...) {
   char stem[224];
   va_list ap;
   va_start(ap, stem_fmt);
   vsnprintf(stem, sizeof stem, stem_fmt, ap);
   va_end(ap);
-  p->k = k;
-  p->n = out_n;
   return need_w(e, tbl, n, &p->w, "%s.weight", stem) ||
          need_w(e, tbl, n, &p->s, "%s.scales", stem) ||
          need_w(e, tbl, n, &p->b, "%s.biases", stem);
@@ -265,598 +208,50 @@ static int scratch_buffer(void *context, uint64_t bytes) {
   return stage_buffer(bytes);
 }
 
-static uint32_t scratch_alloc(ink_engine *e, uint64_t bytes) {
-  return qd_scratch_alloc(&e->scratch, bytes, e->error, sizeof e->error);
-}
 
 static uint32_t alloc_zero_buf(ink_engine *e, size_t bytes) {
   int h = stage_buffer(bytes);
   if (h < 0) {
-    fail(e->error, sizeof e->error, "cannot allocate Metal state buffer (%zu B)", bytes);
+    fail(e->g.error, sizeof e->g.error, "cannot allocate Metal state buffer (%zu B)", bytes);
     return 0;
   }
   return (uint32_t)h;
 }
 
-// ---- Graph op recording helpers --------------------------------------------
-
-typedef struct {
-  ink_engine *e;
-  qd_op *ops;
-  uint32_t count, max;
-  int failed;
-} builder;
-
-static void emit_op(builder *b, const char *kernel, const uint32_t *bufs,
-                    uint8_t nbuf, const uint32_t *params, uint32_t nparam,
-                    uint32_t gx, uint32_t gy, uint32_t gz, uint32_t width) {
-  if (b->failed)
-    return;
-  if (b->count >= b->max) {
-    fail(b->e->error, sizeof b->e->error, "Inkling2 graph exceeded %u ops", b->max);
-    b->failed = 1;
-    return;
-  }
-  qd_op *o = &b->ops[b->count++];
-  memset(o, 0, sizeof *o);
-  o->kernel = kernel;
-  o->count = nbuf;
-  memcpy(o->buffers, bufs, nbuf * sizeof(uint32_t));
-  if (params && nparam)
-    memcpy(o->params, params, nparam * sizeof(uint32_t));
-  o->groups[0] = gx;
-  o->groups[1] = gy;
-  o->groups[2] = gz;
-  o->width = width;
-}
+// ---- Graph op recording (src/inkling2_graph.c) ------------------------------
 
 #define B(...) ((const uint32_t[]){__VA_ARGS__})
 #define P(...) ((const uint32_t[]){__VA_ARGS__})
-#define NB(...) ((uint8_t)(sizeof((const uint32_t[]){__VA_ARGS__}) / sizeof(uint32_t)))
-#define NP(...) ((uint32_t)(sizeof((const uint32_t[]){__VA_ARGS__}) / sizeof(uint32_t)))
 #define EMIT(b, k, bufs, params, gx, gy, gz, w)                                \
-  emit_op((b), (k), bufs, (uint8_t)(sizeof(bufs) / sizeof(uint32_t)), params,  \
-          (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
+  ink_emit((b), (k), bufs, (uint8_t)(sizeof(bufs) / sizeof(uint32_t)), params, \
+           (uint32_t)(sizeof(params) / sizeof(uint32_t)), (gx), (gy), (gz), (w))
 
 static inline uint32_t kv_row_bytes(const ink_engine *e) {
-  return e->options.kv_cache_q4 ? ((e->head_dim >> 1) + (e->head_dim >> 3))
-                                : (e->head_dim * 2u);
+  return e->options.kv_cache_q4 ? ((e->g.head_dim >> 1) + (e->g.head_dim >> 3))
+                                : (e->g.head_dim * 2u);
 }
 
-static uint32_t tile_rows(uint32_t rows) {
-  return rows <= 8 ? rows : ((rows + 31u) & ~31u);
+// The drafter's ops in a forward graph (ink_drafter).
+static int drafter_capture(void *context, uint32_t x, uint32_t rows,
+                           uint32_t tap, qd_op *ops, uint32_t *count,
+                           uint32_t max) {
+  return qd_dspark_emit_capture(context, x, rows, tap, ops, count, max);
 }
 
-static uint32_t emit_q4(builder *b, uint32_t x, const q4_proj *pr,
-                        uint32_t rows, float softcap, uint32_t dst) {
-  ink_engine *e = b->e;
-  uint32_t padded = tile_rows(rows);
-  uint32_t y = dst ? dst : scratch_alloc(e, (uint64_t)padded * pr->n * 2);
-  if (!y) {
-    b->failed = 1;
-    return 0;
-  }
-  if (rows <= 8) {
-    if (pr->n > 8192u && pr->k % 64u == 0) {
-      // Coalesced 4-SG exact-code NAX Q4 GEMM for wide vocab projections
-      // (lm_head: 6251 TGs, identical reduction across R=1..8 -> bit-exact + 10x faster!).
-      EMIT(b, "quant_affine_q4_nax", B(x, pr->w, pr->s, pr->b, y),
-           P(pr->k, pr->n, rows, f32_bits(softcap)), (pr->n + 31u) / 32u, 1, 1,
-           128);
-    } else {
-      static const char *const ksmall[9] = {
-          [1] = "quant_affine_q4_r1", [2] = "quant_affine_q4_r2",
-          [3] = "quant_affine_q4_r3", [4] = "quant_affine_q4_r4",
-          [5] = "quant_affine_q4_r5", [6] = "quant_affine_q4_r6",
-          [7] = "quant_affine_q4_r7", [8] = "quant_affine_q4_r8"};
-      EMIT(b, ksmall[rows], B(x, pr->w, pr->s, pr->b, y),
-           P(pr->k, pr->n, f32_bits(softcap)), (pr->n + 3u) / 4u, 1, 1, 64);
-    }
-  } else if (softcap == 0.0f && pr->n % 64 == 0 && pr->k % 64 == 0) {
-    // M5 Max NAX 64x64 tensor-core Q4 GEMM reused from src/staged.metal!
-    EMIT(b, "affine_staged_q4",
-         B(x, pr->w, pr->s, pr->b, y, e->dummy, e->dummy),
-         P(pr->k, pr->n, padded, 64, 0, 1), pr->n / 64u, (padded + 63u) / 64u, 1,
-         128);
-  } else {
-    // Small-N projections (sink_proj N=24, weight_proj N=32) reused from stages.metal!
-    EMIT(b, "affine_short_batch", B(x, pr->w, pr->s, pr->b, y),
-         P(pr->k, pr->n, 4, 64, rows), (pr->n + 3u) / 4u, (rows + 3u) / 4u, 1,
-         32);
-  }
-  return y;
-}
-
-// dspark_flags: bit0=capture taps, bit1=commit immediately (prefill), bit2=skip local layers.
-static int build_forward(ink_engine *e, uint32_t start_pos, uint32_t rows,
-                         int logits_mode, int capture_snap, int dspark_flags,
-                         qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
-  *out_count = 0;
-  e->error[0] = 0;
-  builder b = {.e = e, .ops = ops, .max = max_ops};
-  uint32_t H = e->hidden, padded = tile_rows(rows);
-  uint32_t eps_u = f32_bits(e->eps);
-  uint32_t qk_u = f32_bits(e->qk_clip);
-  uint32_t rel_u = f32_bits(e->rel_clip);
-  uint32_t rscale_u = f32_bits(e->route_scale);
-  int cap_ds = e->dspark && (dspark_flags & 1);
-  uint32_t ds_ntaps = cap_ds ? qd_dspark_num_taps(e->dspark) : 0;
-  const uint32_t *ds_taps = cap_ds ? qd_dspark_tap_ids(e->dspark) : NULL;
-
-  // Persistent across the 48 visits (allocated first, before per-visit scratch reset).
-  qd_scratch_reset(&e->scratch);
-  uint32_t x_a = scratch_alloc(e, (uint64_t)padded * H * 2);
-  uint32_t x_b = scratch_alloc(e, (uint64_t)padded * H * 2);
-  uint32_t blocks = scratch_alloc(e, (uint64_t)4u * padded * H * 2);
-  uint32_t prelude = scratch_alloc(e, (uint64_t)padded * H * 2);
-  uint32_t prev_blk = scratch_alloc(e, (uint64_t)padded * H * 2); // h_12^(prev)
-  uint32_t prev_hid = scratch_alloc(e, (uint64_t)padded * H * 2); // h_18^(prev)
-  // Remember pool cursors after persistent buffers so per-visit scratch is reused!
-  qd_scratch_save(&e->scratch);
-
-  if (!x_a || !x_b || !blocks || !prelude || !prev_blk || !prev_hid)
-    return -1;
-
-  // 1. Embedding + embed_norm -> x_a
-  uint32_t cur_x = x_a;
-  EMIT(&b, "ink_embed_q4_norm",
-       B(e->io_ids, e->embed.w, e->embed.s, e->embed.b, e->embed_norm, cur_x),
-       P(H, 64, eps_u), 1, rows, 1, 256);
-
-  uint32_t n_blocks = 0;
-  int has_prev = 0;
-
-  for (uint32_t v = 0; v < e->num_visits && !b.failed; ++v) {
-    // Reclaim per-visit scratch.
-    qd_scratch_restore(&e->scratch);
-
-    uint32_t lidx = e->visit_phys[v];
-    uint32_t pass = e->visit_pass[v];
-    const ink_layer *l = &e->layer[lidx];
-    const visit_state *st = &e->state[v];
-
-    // Loop boundary bookkeeping at core_start (layer 6):
-    if (lidx == e->core_start) {
-      if (pass == 0) {
-        // Save prelude hidden_states (h_6) for pass 1 & 2 resets.
-        EMIT(&b, "ink_copy_bf16", B(cur_x, prelude), P(H, rows, 0, 0),
-             (rows * H + 255u) / 256u, 1, 1, 256);
-      } else {
-        // Save [h_12^(prev), h_18^(prev)] for message attention, reset to prelude!
-        EMIT(&b, "ink_copy_bf16", B(blocks, prev_blk),
-             P(H, rows, 0, 2u * padded), (rows * H + 255u) / 256u, 1, 1, 256);
-        EMIT(&b, "ink_copy_bf16", B(cur_x, prev_hid), P(H, rows, 0, 0),
-             (rows * H + 255u) / 256u, 1, 1, 256);
-        EMIT(&b, "ink_copy_bf16", B(prelude, cur_x), P(H, rows, 0, 0),
-             (rows * H + 255u) / 256u, 1, 1, 256);
-        n_blocks = 1; // blocks[0] = h_0 is untouched
-        has_prev = 1;
-      }
-    }
-
-    // DSpark taps the partial block entering visit `v` (after loop reset).
-    if (cap_ds) {
-      for (uint32_t t = 0; t < ds_ntaps && !b.failed; ++t) {
-        if (ds_taps[t] == v &&
-            qd_dspark_emit_capture(e->dspark, cur_x, rows, t, b.ops, &b.count,
-                                   b.max)) {
-          fail(e->error, sizeof e->error, "Inkling2 graph exceeded %u ops", b.max);
-          b.failed = 1;
-        }
-      }
-    }
-
-    int use_msg = has_prev && l->is_loop;
-    uint32_t messages = 0;
-    if (use_msg) {
-      messages = scratch_alloc(e, (uint64_t)4u * rows * H * 4);
-      uint32_t q_off = (lidx - e->core_start) * 4u * H;
-      // prev_blk (1 block, stride=padded) + prev_hid (BF16 partial) -> 4 FP32 messages
-      EMIT(&b, "ink_attn_res",
-           B(prev_blk, prev_hid, e->message_queries, messages),
-           P(H, 1, 4, rows, padded, q_off, 0, 0), 1, rows, 1, 256);
-    }
-
-    // --- Attention input (BlockAttentionResidual + optional MessageGate + RMSNorm) ---
-    uint32_t q_in, k_in, v_in;
-    if (lidx == 0) {
-      q_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-      EMIT(&b, "ink_rmsnorm", B(cur_x, l->input_norm, q_in), P(H, eps_u, 0, 0),
-           1, rows, 1, 256);
-      k_in = v_in = q_in;
-    } else if (l->is_sliding && !use_msg) {
-      q_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-      EMIT(&b, "ink_attn_res_norm",
-           B(blocks, cur_x, l->attn_query, l->input_norm, q_in),
-           P(H, n_blocks, rows, padded, 0, eps_u, 0), 1, rows, 1, 256);
-      k_in = v_in = q_in;
-    } else {
-      uint32_t n_q = l->is_sliding ? 1u : 3u;
-      uint32_t mixed = scratch_alloc(e, (uint64_t)n_q * rows * H * 4);
-      EMIT(&b, "ink_attn_res", B(blocks, cur_x, l->attn_query, mixed),
-           P(H, n_blocks, n_q, rows, padded, 0, 0, 0), 1, rows, 1, 256);
-      q_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-      k_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-      v_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-      uint32_t norms[3] = {
-          l->is_sliding ? l->input_norm : l->q_norm,
-          l->is_sliding ? l->input_norm : l->k_norm,
-          l->is_sliding ? l->input_norm : l->v_norm,
-      };
-      uint32_t outs[3] = {q_in, k_in, v_in};
-      if (use_msg) {
-        uint32_t msg_h[3], msg_y[3];
-        for (uint32_t s = 0; s < 3; ++s) {
-          msg_h[s] = scratch_alloc(e, (uint64_t)rows * e->gate_rank * 4);
-          msg_y[s] = scratch_alloc(e, (uint64_t)rows * H * 4);
-        }
-        // Emit all 3 down projections together (parallel across 48 TGs!),
-        // then all 3 apply projections together (54 TGs!), then all 3 norms!
-        for (uint32_t s = 0; s < 3; ++s) {
-          uint32_t x_off = l->is_sliding ? 0u : s * rows;
-          EMIT(&b, "ink_msg_down",
-               B(mixed, messages, l->ctrl[s].down, msg_h[s]),
-               P(H, e->gate_rank, x_off, s * rows, eps_u), e->gate_rank / 4u,
-               rows, 1, 128);
-        }
-        for (uint32_t s = 0; s < 3; ++s) {
-          uint32_t x_off = l->is_sliding ? 0u : s * rows;
-          EMIT(&b, "ink_msg_apply_norm",
-               B(mixed, messages, msg_h[s], l->ctrl[s].forget, l->ctrl[s].gain,
-                 msg_y[s]),
-               P(H, e->gate_rank, x_off, s * rows), (H + 127u) / 128u, rows, 1,
-               128);
-        }
-        for (uint32_t s = 0; s < 3; ++s)
-          EMIT(&b, "ink_rmsnorm", B(msg_y[s], norms[s], outs[s]),
-               P(H, eps_u, 1, 0), 1, rows, 1, 256);
-      } else {
-        for (uint32_t s = 0; s < 3; ++s)
-          EMIT(&b, "ink_rmsnorm", B(mixed, norms[s], outs[s]),
-               P(H, eps_u, 1, s * rows), 1, rows, 1, 256);
-      }
-    }
-
-    // --- Self-Attention projections + k/v sconv + head prep + attention + o_proj ---
-    uint32_t q_buf = emit_q4(&b, q_in, &l->q_proj, rows, 0.0f, 0);
-    uint32_t k_raw = emit_q4(&b, k_in, &l->k_proj, rows, 0.0f, 0);
-    uint32_t v_raw = emit_q4(&b, v_in, &l->v_proj, rows, 0.0f, 0);
-    uint32_t r_buf = emit_q4(&b, q_in, &l->r_proj, rows, 0.0f, 0);
-    uint32_t gate_buf = emit_q4(&b, q_in, &l->gate_proj, rows, 0.0f, 0);
-    uint32_t sink_buf = emit_q4(&b, q_in, &l->sink_proj, rows, 0.0f, 0);
-
-    uint32_t kv_c = e->n_kv * e->head_dim; // 1024
-    uint32_t k_conv = scratch_alloc(e, (uint64_t)padded * kv_c * 2);
-    uint32_t v_conv = scratch_alloc(e, (uint64_t)padded * kv_c * 2);
-    uint32_t snap_k = capture_snap ? st->snap_k : e->dummy;
-    uint32_t snap_v = capture_snap ? st->snap_v : e->dummy;
-
-    if (l->is_sliding) {
-      uint32_t fl = capture_snap ? 8u : 0u;
-      EMIT(&b, "ink_sconv_static",
-           B(k_raw, l->k_sconv_w, st->conv_k, k_conv, e->dummy, snap_k),
-           P(kv_c, rows, fl), (kv_c + 255u) / 256u, 1, 1, 256);
-      EMIT(&b, "ink_sconv_static",
-           B(v_raw, l->v_sconv_w, st->conv_v, v_conv, e->dummy, snap_v),
-           P(kv_c, rows, fl), (kv_c + 255u) / 256u, 1, 1, 256);
-    } else {
-      uint32_t kd_w = emit_q4(&b, k_in, &l->k_sconv_proj, rows, 0.0f, 0);
-      uint32_t vd_w = emit_q4(&b, v_in, &l->v_sconv_proj, rows, 0.0f, 0);
-      EMIT(&b, "ink_sconv_dynamic",
-           B(k_raw, l->k_sconv_w, kd_w, st->conv_k, k_conv, snap_k),
-           P(kv_c, e->n_kv, rows, (uint32_t)capture_snap), (kv_c + 255u) / 256u,
-           1, 1, 256);
-      EMIT(&b, "ink_sconv_dynamic",
-           B(v_raw, l->v_sconv_w, vd_w, st->conv_v, v_conv, snap_v),
-           P(kv_c, e->n_kv, rows, (uint32_t)capture_snap), (kv_c + 255u) / 256u,
-           1, 1, 256);
-    }
-
-    uint32_t kv_cap = l->is_sliding ? e->ring_cap : e->options.capacity;
-    uint32_t log_sc = (!l->is_sliding && e->log_floor > 0) ? 1u : 0u;
-    EMIT(&b,
-         e->options.kv_cache_q4 ? "ink_prepare_heads_append_q4"
-                                : "ink_prepare_heads_append",
-         B(q_buf, k_conv, v_conv, r_buf, l->q_scale, l->rel_scale, st->k_cache,
-           st->v_cache),
-         P(start_pos, kv_cap, (uint32_t)l->is_sliding, log_sc, qk_u, rel_u,
-           eps_u, e->log_floor),
-         64, rows, 1, 32);
-
-    uint32_t attn_out = scratch_alloc(e, (uint64_t)padded * (e->n_heads * e->head_dim) * 2);
-    uint32_t scale_u = f32_bits(1.0f / sqrtf((float)e->head_dim));
-    uint32_t window = l->is_sliding ? e->window : 0u;
-    if (rows > 8) {
-      // Shared M5 Max NAX FlashAttention-2 prefill (global & sliding, BF16 & NVFP4).
-      EMIT(&b,
-           e->options.kv_cache_q4 ? "kv_flash_prefill_d128_rel_sink_gate_q4"
-                                  : "kv_flash_prefill_d128_rel_sink_gate_bf16",
-           B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
-             gate_buf, attn_out),
-           P(start_pos, rows, kv_cap, e->n_heads, e->n_kv, window,
-             e->rel_extent, scale_u),
-           e->n_heads, (rows + 63u) / 64u, 1, 128);
-    } else {
-      // Short context (<= 256 keys) uses fused single-part multirow gate-output
-      // kernel (24 TGs even for R=1, eliminating 48 reduce dispatches & barriers).
-      uint32_t tot = start_pos + rows;
-      uint32_t row_tiles = (rows + 3u) / 4u;
-      if (tot <= 256u) {
-        EMIT(&b,
-             e->options.kv_cache_q4
-                 ? "kv_decode_multirow_d128_rel_sink_gate_q4"
-                 : "kv_decode_multirow_d128_rel_sink_gate_bf16",
-             B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
-               gate_buf, attn_out),
-             P(start_pos, kv_cap, 1u, e->n_heads | (rows << 16), e->n_kv,
-               window, e->rel_extent, scale_u),
-             e->n_heads, row_tiles, 1, 128);
-      } else {
-        // GQA-fused split-K decode (0 stack spills, 3x GQA register reuse, L2
-        // sharing across rows via grid=(n_kv, rows, parts), AND bit-exact
-        // per-row reduction order across R=1..8!).
-        uint32_t parts = l->is_sliding ? 8u
-                         : (tot < 512u    ? 8u
-                            : tot < 4096u ? 16u
-                            : tot < 16384u ? 32u
-                                           : 64u);
-        uint32_t part_buf =
-            scratch_alloc(e, (uint64_t)rows * e->n_heads * parts * 130u * 4u);
-        EMIT(&b,
-             e->options.kv_cache_q4 ? "kv_decode_gqa3_d128_rel_sink_q4"
-                                    : "kv_decode_gqa3_d128_rel_sink_bf16",
-             B(q_buf, st->k_cache, st->v_cache, r_buf, l->rel_proj, sink_buf,
-               part_buf),
-             P(start_pos, kv_cap, parts, e->n_heads, e->n_kv, window,
-               e->rel_extent, scale_u),
-             e->n_kv, rows, parts, 128);
-        EMIT(&b, "kv_decode_reduce_gate_d128",
-             B(part_buf, gate_buf, attn_out), P(parts, e->n_heads), e->n_heads,
-             rows, 1, 128);
-      }
-    }
-
-    uint32_t o_out = emit_q4(&b, attn_out, &l->o_proj, rows, 0.0f, 0);
-
-    // Post-attention sconv -> FP32 residual!
-    // If is_block_boundary: residual = attn_sconv(o_out) (no add of cur_x), and cur_x -> blocks[n_blocks++].
-    // Else: residual = attn_sconv(o_out) + cur_x.
-    uint32_t residual = scratch_alloc(e, (uint64_t)rows * H * 4);
-    uint32_t attn_fl = 2u | (capture_snap ? 8u : 0u) | (l->is_boundary ? 0u : 1u);
-    uint32_t snap_a = capture_snap ? st->snap_attn : e->dummy;
-    EMIT(&b, "ink_sconv_static",
-         B(o_out, l->attn_sconv_w, st->conv_attn, residual, cur_x, snap_a),
-         P(H, rows, attn_fl), (H + 255u) / 256u, 1, 1, 256);
-
-    if (l->is_boundary) {
-      EMIT(&b, "ink_copy_bf16", B(cur_x, blocks),
-           P(H, rows, n_blocks * padded, 0), (rows * H + 255u) / 256u, 1, 1,
-           256);
-      ++n_blocks;
-    }
-
-    // --- MLP input (BlockAttentionResidual + optional MessageGate + RMSNorm) ---
-    uint32_t mlp_in = scratch_alloc(e, (uint64_t)padded * H * 2);
-    if (use_msg) {
-      uint32_t mlp_mix = scratch_alloc(e, (uint64_t)rows * H * 4);
-      EMIT(&b, "ink_attn_res", B(blocks, residual, l->mlp_query, mlp_mix),
-           P(H, n_blocks, 1, rows, padded, 0, 0, 1u), 1, rows, 1, 256);
-      uint32_t msg_h = scratch_alloc(e, (uint64_t)rows * e->gate_rank * 4);
-      uint32_t msg_y = scratch_alloc(e, (uint64_t)rows * H * 4);
-      EMIT(&b, "ink_msg_down",
-           B(mlp_mix, messages, l->ctrl[3].down, msg_h),
-           P(H, e->gate_rank, 0, 3u * rows, eps_u), e->gate_rank / 4u, rows, 1,
-           128);
-      EMIT(&b, "ink_msg_apply_norm",
-           B(mlp_mix, messages, msg_h, l->ctrl[3].forget, l->ctrl[3].gain,
-             msg_y),
-           P(H, e->gate_rank, 0, 3u * rows), (H + 127u) / 128u, rows, 1, 128);
-      EMIT(&b, "ink_rmsnorm", B(msg_y, l->post_norm, mlp_in),
-           P(H, eps_u, 1, 0), 1, rows, 1, 256);
-    } else {
-      EMIT(&b, "ink_attn_res_norm",
-           B(blocks, residual, l->mlp_query, l->post_norm, mlp_in),
-           P(H, n_blocks, rows, padded, 1u, eps_u, 0), 1, rows, 1, 256);
-    }
-
-    // --- Sparse MoE (FP32 sigmoid+bias top-8 router + NVFP4 / MXFP8 experts) ---
-    uint32_t r_logits = scratch_alloc(e, (uint64_t)rows * e->n_experts * 4);
-    uint32_t tk_ids = scratch_alloc(e, (uint64_t)rows * e->top_k * 4);
-    uint32_t tk_wts = scratch_alloc(e, (uint64_t)rows * e->top_k * 4);
-    EMIT(&b, "ink_moe_route_logits", B(mlp_in, l->router_w, r_logits),
-         P(H, e->n_experts), e->n_experts / 4u, rows, 1, 128);
-    EMIT(&b, "ink_moe_route_topk", B(r_logits, l->router_bias, tk_ids, tk_wts),
-         P(e->n_experts, e->top_k, rscale_u), 1, rows, 1, 128);
-
-    uint32_t mid = scratch_alloc(e, (uint64_t)rows * e->top_k * e->inter_size * 2);
-    uint32_t moe_out = scratch_alloc(e, (uint64_t)padded * H * 2);
-    if (rows == 1u) {
-      // Shared parallel 8-expert 0%-idle-lane single-token MoE (16-lane NVFP4
-      // GLU, 8-lane NVFP4 down & MXFP8; 36 KiB slot_out stays L2-resident!).
-      uint32_t slot_out = scratch_alloc(e, (uint64_t)e->top_k * H * 2u);
-      if (!l->is_mxfp8) {
-        EMIT(&b, "quant_moe_nvfp4_glu_r1",
-             B(mlp_in, tk_ids, l->gw, l->gs, l->gs2, l->uw, l->us, l->us2, mid),
-             P(H, e->inter_size, e->top_k, 1u), (e->inter_size + 7u) / 8u,
-             e->top_k, 1, 128);
-        EMIT(&b, "quant_moe_nvfp4_down_r1",
-             B(mid, tk_ids, l->dw, l->ds, l->ds2, slot_out),
-             P(H, e->inter_size, e->top_k), (H + 15u) / 16u, e->top_k, 1, 128);
-      } else {
-        EMIT(&b, "quant_moe_mxfp8_glu_r1",
-             B(mlp_in, tk_ids, l->gw, l->gs, l->uw, l->us, mid),
-             P(H, e->inter_size, e->top_k, 1u), (e->inter_size + 15u) / 16u,
-             e->top_k, 1, 128);
-        EMIT(&b, "quant_moe_mxfp8_down_r1",
-             B(mid, tk_ids, l->dw, l->ds, slot_out),
-             P(H, e->inter_size, e->top_k), (H + 15u) / 16u, e->top_k, 1, 128);
-      }
-      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, 1u, e->top_k), ((H >> 2) + 255u) / 256u, 1, 1, 256);
-    } else if (rows <= 8u) {
-      // Compact active-expert 0%-idle-lane small-batch (R=2..8 verify) MoE:
-      // grid.y = min(E, rows*top_k) eliminates 50-85% empty expert TGs!
-      uint32_t total_slots = rows * e->top_k;
-      uint32_t cap_act = total_slots < e->n_experts ? total_slots : e->n_experts;
-      uint32_t offsets = scratch_alloc(e, (e->n_experts + 1u) * 4u);
-      uint32_t sorted = scratch_alloc(e, (uint64_t)total_slots * 4u);
-      uint32_t active = scratch_alloc(e, (uint64_t)cap_act * 4u);
-      uint32_t slot_out = scratch_alloc(e, (uint64_t)total_slots * H * 2u);
-      EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted, active),
-           P(total_slots, e->n_experts, cap_act), 1, 1, 1, 128);
-      if (!l->is_mxfp8) {
-        EMIT(&b, "quant_moe_nvfp4_glu_grouped_small",
-             B(mlp_in, offsets, sorted, active, l->gw, l->gs, l->gs2, l->uw,
-               l->us, l->us2, mid),
-             P(H, e->inter_size, e->top_k, 1u, e->n_experts),
-             (e->inter_size + 7u) / 8u, cap_act, 1, 128);
-        EMIT(&b, "quant_moe_nvfp4_down_grouped_small",
-             B(mid, offsets, sorted, active, l->dw, l->ds, l->ds2, slot_out),
-             P(H, e->inter_size, e->n_experts), (H + 15u) / 16u, cap_act, 1,
-             128);
-      } else {
-        EMIT(&b, "quant_moe_mxfp8_glu_grouped_small",
-             B(mlp_in, offsets, sorted, active, l->gw, l->gs, l->uw, l->us, mid),
-             P(H, e->inter_size, e->top_k, 1u, e->n_experts),
-             (e->inter_size + 15u) / 16u, cap_act, 1, 128);
-        EMIT(&b, "quant_moe_mxfp8_down_grouped_small",
-             B(mid, offsets, sorted, active, l->dw, l->ds, slot_out),
-             P(H, e->inter_size, e->n_experts), (H + 15u) / 16u, cap_act, 1,
-             128);
-      }
-      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, rows, e->top_k), (rows * (H >> 2) + 255u) / 256u, 1, 1, 256);
-    } else {
-      // Grouped expert prefill (bucket-sort by expert, NAX 16x32x16!).
-      uint32_t offsets = scratch_alloc(e, (e->n_experts + 1u) * 4u);
-      uint32_t sorted = scratch_alloc(e, (uint64_t)rows * e->top_k * 4u);
-      uint32_t slot_out = scratch_alloc(e, (uint64_t)rows * e->top_k * H * 2u);
-      EMIT(&b, "ink_moe_group_sort", B(tk_ids, offsets, sorted, e->dummy),
-           P(rows * e->top_k, e->n_experts, 0), 1, 1, 1, 128);
-      if (!l->is_mxfp8) {
-        EMIT(&b, "ink_moe_nvfp4_glu_grouped",
-             B(mlp_in, offsets, sorted, l->gw, l->gs, l->gs2, l->uw, l->us,
-               l->us2, mid),
-             P(H, e->inter_size, e->top_k), e->inter_size / 32u, e->n_experts, 1,
-             128);
-        EMIT(&b, "ink_moe_nvfp4_down_grouped",
-             B(mid, offsets, sorted, l->dw, l->ds, l->ds2, slot_out),
-             P(H, e->inter_size), H / 32u, e->n_experts, 1, 128);
-      } else {
-        EMIT(&b, "ink_moe_mxfp8_glu_grouped",
-             B(mlp_in, offsets, sorted, l->gw, l->gs, l->uw, l->us, mid),
-             P(H, e->inter_size, e->top_k), e->inter_size / 32u, e->n_experts, 1,
-             128);
-        EMIT(&b, "ink_moe_mxfp8_down_grouped",
-             B(mid, offsets, sorted, l->dw, l->ds, slot_out),
-             P(H, e->inter_size), H / 32u, e->n_experts, 1, 128);
-      }
-      EMIT(&b, "ink_moe_combine_slots", B(slot_out, tk_wts, moe_out),
-           P(H, rows, e->top_k), (rows * (H >> 2) + 255u) / 256u, 1, 1, 256);
-    }
-
-    // Post-MLP sconv + add FP32 residual -> BF16 next_x!
-    uint32_t next_x = (cur_x == x_a) ? x_b : x_a;
-    uint32_t mlp_fl = 1u | 4u | (capture_snap ? 8u : 0u); // add FP32 residual, BF16 out
-    uint32_t snap_m = capture_snap ? st->snap_mlp : e->dummy;
-    EMIT(&b, "ink_sconv_static",
-         B(moe_out, l->mlp_sconv_w, st->conv_mlp, next_x, residual, snap_m),
-         P(H, rows, mlp_fl), (H + 255u) / 256u, 1, 1, 256);
-    cur_x = next_x;
-  }
-
-  // Final BlockAttentionResidual + final RMSNorm (fused!) + optional DSpark tap 48 & commit + LM head
-  if ((logits_mode || cap_ds) && !b.failed) {
-    qd_scratch_restore(&e->scratch);
-
-    uint32_t lm_in = 0;
-    uint32_t lrows = logits_mode == 1 ? 1u : rows;
-    if (cap_ds) {
-      uint32_t normed_all = scratch_alloc(e, (uint64_t)rows * H * 2);
-      EMIT(&b, "ink_attn_res_norm",
-           B(blocks, cur_x, e->final_query, e->final_norm, normed_all),
-           P(H, n_blocks, rows, padded, 0, eps_u, 0), 1, rows, 1, 256);
-      for (uint32_t t = 0; t < ds_ntaps && !b.failed; ++t) {
-        if (ds_taps[t] == e->num_visits &&
-            qd_dspark_emit_capture(e->dspark, normed_all, rows, t, b.ops,
-                                   &b.count, b.max)) {
-          fail(e->error, sizeof e->error, "Inkling2 graph exceeded %u ops", b.max);
-          b.failed = 1;
-        }
-      }
-      if (!b.failed && (dspark_flags & 2)) {
-        if (qd_dspark_emit_commit(e->dspark, start_pos, rows, 0,
-                                  (dspark_flags & 4) != 0, b.ops, &b.count,
-                                  b.max)) {
-          fail(e->error, sizeof e->error, "Inkling2 graph exceeded %u ops", b.max);
-          b.failed = 1;
-        }
-      }
-      if (logits_mode == 1) {
-        if (rows == 1u) {
-          lm_in = normed_all;
-        } else {
-          lm_in = scratch_alloc(e, (uint64_t)H * 2);
-          EMIT(&b, "ink_copy_bf16", B(normed_all, lm_in),
-               P(H, 1, 0, rows - 1u), (H + 255u) / 256u, 1, 1, 256);
-        }
-      } else if (logits_mode == 2) {
-        lm_in = normed_all;
-      }
-    } else if (logits_mode) {
-      uint32_t row_off = logits_mode == 1 ? rows - 1u : 0u;
-      lm_in = scratch_alloc(e, (uint64_t)lrows * H * 2);
-      EMIT(&b, "ink_attn_res_norm",
-           B(blocks, cur_x, e->final_query, e->final_norm, lm_in),
-           P(H, n_blocks, rows, padded, 0, eps_u, row_off), 1, lrows, 1, 256);
-    }
-
-    if (logits_mode && !b.failed) {
-      emit_q4(&b, lm_in, &e->lm_head, lrows, e->logit_cap, e->logits_buf);
-
-      uint32_t V = e->unpadded_vocab;
-      if (logits_mode == 1) {
-        uint32_t blk = (V + 255u) / 256u;
-        EMIT(&b, "vocab_argmax", B(e->logits_buf, e->dummy, e->vocab_winners),
-             P(V, blk, 0), blk, 1, 1, 256);
-        EMIT(&b, "vocab_argmax",
-             B(e->logits_buf, e->vocab_winners, e->vocab_token), P(blk, 1, 1),
-             1, 1, 1, 256);
-      } else if (e->sampling && qd_use_shortlist(&e->sample)) {
-        uint32_t apply_seen = e->sample.presence != 0.f ? 1u : 0u;
-        uint32_t pres_bits = apply_seen ? f32_bits(e->sample.presence) : 0u;
-        EMIT(&b, "vocab_topk_pass1",
-             B(e->logits_buf, e->vocab_seen, e->topk_p1_vals, e->topk_p1_ids,
-               e->topk_p1_bad),
-             P(V, 64, pres_bits, apply_seen), 64, lrows, 1, 256);
-        EMIT(&b, "vocab_topk_pass2",
-             B(e->topk_p1_vals, e->topk_p1_ids, e->topk_p1_bad, e->topk_vals,
-               e->topk_ids, e->topk_meta),
-             P(64, apply_seen), 1, lrows, 1, 256);
-      } else {
-        EMIT(&b, "vocab_argmax_rows_p1",
-             B(e->logits_buf, e->topk_p1_vals, e->topk_p1_ids), P(V, 64), 64,
-             lrows, 1, 256);
-        EMIT(&b, "vocab_argmax_rows_p2",
-             B(e->topk_p1_vals, e->topk_p1_ids, e->topk_meta), P(64), 1, lrows,
-             1, 64);
-      }
-    }
-  }
-
-  if (b.failed)
-    return -1;
-  *out_count = b.count;
-  return 0;
+static int drafter_commit(void *context, uint32_t start, uint32_t rows,
+                          int skip_local, qd_op *ops, uint32_t *count,
+                          uint32_t max) {
+  return qd_dspark_emit_commit(context, start, rows, 0, skip_local, ops, count,
+                               max);
 }
 
 static int build_restore(ink_engine *e, uint32_t keep, qd_op *ops,
                          uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
-  builder b = {.e = e, .ops = ops, .max = max_ops};
-  uint32_t kv_c = e->n_kv * e->head_dim, H = e->hidden;
-  for (uint32_t v = 0; v < e->num_visits && !b.failed; ++v) {
-    const visit_state *st = &e->state[v];
+  ink_builder b = {.g = &e->g, .ops = ops, .max = max_ops};
+  uint32_t kv_c = e->g.n_kv * e->g.head_dim, H = e->g.hidden;
+  for (uint32_t v = 0; v < e->g.num_visits && !b.failed; ++v) {
+    const visit_state *st = &e->g.state[v];
     EMIT(&b, "ink_sconv_restore", B(st->snap_k, st->conv_k), P(kv_c, keep),
          (3u * kv_c + 255u) / 256u, 1, 1, 256);
     EMIT(&b, "ink_sconv_restore", B(st->snap_v, st->conv_v), P(kv_c, keep),
@@ -883,11 +278,11 @@ static int build_dspark_block(ink_engine *e, const ds_owed *owed,
                               const qd_dspark_sample *samp, qd_op *ops,
                               uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
-  builder b = {.e = e, .ops = ops, .max = max_ops};
-  uint32_t kv_c = e->n_kv * e->head_dim, H = e->hidden;
+  ink_builder b = {.g = &e->g, .ops = ops, .max = max_ops};
+  uint32_t kv_c = e->g.n_kv * e->g.head_dim, H = e->g.hidden;
   if (owed->restore_keep) {
-    for (uint32_t v = 0; v < e->num_visits && !b.failed; ++v) {
-      const visit_state *st = &e->state[v];
+    for (uint32_t v = 0; v < e->g.num_visits && !b.failed; ++v) {
+      const visit_state *st = &e->g.state[v];
       EMIT(&b, "ink_sconv_restore", B(st->snap_k, st->conv_k),
            P(kv_c, owed->restore_keep), (3u * kv_c + 255u) / 256u, 1, 1, 256);
       EMIT(&b, "ink_sconv_restore", B(st->snap_v, st->conv_v),
@@ -901,23 +296,23 @@ static int build_dspark_block(ink_engine *e, const ds_owed *owed,
   if (!b.failed && owed->commit_rows) {
     if (qd_dspark_emit_commit(e->dspark, owed->commit_pos, owed->commit_rows, 0,
                               0, b.ops, &b.count, b.max)) {
-      fail(e->error, sizeof e->error, "Inkling2 DSpark commit exceeded %u ops",
+      fail(e->g.error, sizeof e->g.error, "Inkling2 DSpark commit exceeded %u ops",
            b.max);
       b.failed = 1;
     }
   }
   if (!b.failed && draft_count) {
-    uint32_t eps_u = f32_bits(e->eps);
+    uint32_t eps_u = f32_bits(e->g.eps);
     // Embed anchor token draft_ids[0] with target embed_tokens + embed_norm.
     EMIT(&b, "ink_embed_q4_norm",
-         B(qd_dspark_draft_ids_buf(e->dspark), e->embed.w, e->embed.s,
-           e->embed.b, e->embed_norm, e->ds_anchor_embed),
+         B(qd_dspark_draft_ids_buf(e->dspark), e->g.embed.w, e->g.embed.s,
+           e->g.embed.b, e->g.embed_norm, e->ds_anchor_embed),
          P(H, 64, eps_u), 1, 1, 1, 256);
     if (!b.failed &&
         qd_dspark_emit_draft(e->dspark, e->ds_anchor_embed, prefix_len,
                              draft_count, &e->dspark_lm, samp, b.ops, &b.count,
                              b.max)) {
-      fail(e->error, sizeof e->error, "Inkling2 DSpark draft exceeded %u ops",
+      fail(e->g.error, sizeof e->g.error, "Inkling2 DSpark draft exceeded %u ops",
            b.max);
       b.failed = 1;
     }
@@ -964,7 +359,7 @@ static int prepare_variant(ink_engine *e, ink_variant *v, const qd_op *ops,
       for (uint32_t s = 0; s < 8; ++s)
         if (v->ops[i].params[s] != ops[i].params[s]) {
           if (stage_patch_saved_u32((uint32_t)v->saved, i, s, ops[i].params[s]))
-            return fail(e->error, sizeof e->error, "cannot patch saved op");
+            return fail(e->g.error, sizeof e->g.error, "cannot patch saved op");
           v->ops[i].params[s] = ops[i].params[s];
         }
     return 0;
@@ -975,14 +370,14 @@ static int prepare_variant(ink_engine *e, ink_variant *v, const qd_op *ops,
     const qd_signature *sig = qd_lookup(o->kernel);
     if (!sig || sig->count != o->count) {
       stage_truncate_ops(begin);
-      return fail(e->error, sizeof e->error, "unknown kernel %s", o->kernel);
+      return fail(e->g.error, sizeof e->g.error, "unknown kernel %s", o->kernel);
     }
     uint32_t rmask = ((1u << o->count) - 1u) & ~(uint32_t)sig->writes;
     if (stage_op_with_read_mask(o->kernel, o->buffers, o->count, o->params,
                                 o->groups[0], o->groups[1], o->groups[2],
                                 o->width, rmask) < 0) {
       stage_truncate_ops(begin);
-      return fail(e->error, sizeof e->error, "cannot encode %s", o->kernel);
+      return fail(e->g.error, sizeof e->g.error, "cannot encode %s", o->kernel);
     }
   }
   int saved = v->reuse >= 0
@@ -993,7 +388,7 @@ static int prepare_variant(ink_engine *e, ink_variant *v, const qd_op *ops,
                   : stage_save_range(begin, begin + count);
   stage_truncate_ops(begin);
   if (saved < 0)
-    return fail(e->error, sizeof e->error, "cannot save graph variant");
+    return fail(e->g.error, sizeof e->g.error, "cannot save graph variant");
   v->ops = malloc(count * sizeof *v->ops);
   v->plan = malloc(count);
   if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan)) {
@@ -1001,7 +396,7 @@ static int prepare_variant(ink_engine *e, ink_variant *v, const qd_op *ops,
     free(v->plan);
     v->ops = NULL;
     v->plan = NULL;
-    return fail(e->error, sizeof e->error, "cannot plan barriers");
+    return fail(e->g.error, sizeof e->g.error, "cannot plan barriers");
   }
   memcpy(v->ops, ops, count * sizeof *v->ops);
   v->count = count;
@@ -1042,7 +437,7 @@ static ink_variant *find_variant(ink_engine *e, const qd_op *ops,
   }
   if (!slot) {
     if (stage_slots_busy()) {
-      fail(e->error, sizeof e->error, "cannot evict variant while slot busy");
+      fail(e->g.error, sizeof e->g.error, "cannot evict variant while slot busy");
       return NULL;
     }
     slot = victim;
@@ -1065,11 +460,11 @@ static int submit_ops(ink_engine *e, const qd_op *ops, uint32_t count) {
     return -1;
   stage_truncate_ops(0);
   if (stage_replay_saved((uint32_t)v->saved))
-    return fail(e->error, sizeof e->error, "cannot replay saved ops");
+    return fail(e->g.error, sizeof e->g.error, "cannot replay saved ops");
   double w = stage_run_mask(0, count, v->plan);
   stage_truncate_ops(0);
   if (w < 0)
-    return fail(e->error, sizeof e->error, "Metal dispatch failed");
+    return fail(e->g.error, sizeof e->g.error, "Metal dispatch failed");
   e->gpu_seconds += stage_gpu_seconds();
   return 0;
 }
@@ -1090,12 +485,12 @@ static int encode_slot_ops(ink_engine *e, uint32_t slot, const qd_op *ops,
   stage_truncate_ops(0);
   if (stage_replay_saved((uint32_t)v->saved)) {
     stage_truncate_ops(0);
-    return fail(e->error, sizeof e->error, "cannot replay saved ops");
+    return fail(e->g.error, sizeof e->g.error, "cannot replay saved ops");
   }
   int rc = stage_encode_slot(slot, 0, count, v->plan);
   stage_truncate_ops(0);
   if (rc)
-    return fail(e->error, sizeof e->error, "cannot encode Metal slot %u", slot);
+    return fail(e->g.error, sizeof e->g.error, "cannot encode Metal slot %u", slot);
   if (out_var)
     *out_var = v;
   return 0;
@@ -1106,7 +501,7 @@ static int wait_slot_ops(ink_engine *e, uint32_t slot) {
   if (slot == 0)
     e->in_flight = NULL;
   if (w < 0)
-    return fail(e->error, sizeof e->error, "Metal slot %u failed", slot);
+    return fail(e->g.error, sizeof e->g.error, "Metal slot %u failed", slot);
   e->gpu_seconds += stage_gpu_seconds();
   return 0;
 }
@@ -1168,12 +563,12 @@ static int copy_init(ink_engine *e, uint32_t gram, uint32_t limit,
   if (cap > c->cap) {
     uint32_t *g = realloc(c->ids, (size_t)cap * sizeof *g);
     if (!g)
-      return fail(e->error, sizeof e->error, "out of memory");
+      return fail(e->g.error, sizeof e->g.error, "out of memory");
     c->ids = g;
     c->cap = cap;
   }
   if (!c->latest && !(c->latest = malloc(INK_COPY_TABLE * sizeof *c->latest)))
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->g.error, sizeof e->g.error, "out of memory");
   memset(c->latest, 0xff, INK_COPY_TABLE * sizeof *c->latest);
   c->gram = gram;
   for (uint32_t i = 0; i < count; ++i)
@@ -1184,29 +579,29 @@ static int copy_init(ink_engine *e, uint32_t gram, uint32_t limit,
 // ---- Exact Sampling --------------------------------------------------------
 
 static void mark_seen(ink_engine *e, uint32_t id) {
-  if (id >= e->unpadded_vocab)
+  if (id >= e->g.unpadded_vocab)
     return;
   if (e->seen)
     e->seen[id >> 3] |= (uint8_t)(1u << (id & 7));
-  uint32_t *g = stage_data(e->vocab_seen);
+  uint32_t *g = stage_data(e->g.vocab_seen);
   if (g)
     g[id >> 5] |= 1u << (id & 31);
 }
 
 static void reset_seen(ink_engine *e) {
   if (e->seen)
-    memset(e->seen, 0, e->unpadded_vocab / 8 + 1);
-  void *g = stage_data(e->vocab_seen);
+    memset(e->seen, 0, e->g.unpadded_vocab / 8 + 1);
+  void *g = stage_data(e->g.vocab_seen);
   if (g)
-    memset(g, 0, ((size_t)e->unpadded_vocab / 32 + 1) * 4);
+    memset(g, 0, ((size_t)e->g.unpadded_vocab / 32 + 1) * 4);
 }
 
 static uint32_t draw_from_logits(ink_engine *e, const uint16_t *logits,
                                  uint32_t index) {
-  qd_target_row row = {.sample = &e->sample, .vocab = e->unpadded_vocab,
+  qd_target_row row = {.sample = &e->g.sample, .vocab = e->g.unpadded_vocab,
                        .logits = logits, .seen = e->seen,
                        .c = e->cands, .probs = e->probs};
-  return qd_target_pick(row, NULL, sample_u(e->sample.seed, index, 0), 0);
+  return qd_target_pick(row, NULL, sample_u(e->g.sample.seed, index, 0), 0);
 }
 
 // ---- State reset, snapshots & parking (delegated to inkling2_park.c) -------
@@ -1235,7 +630,7 @@ static ink_dspark_hooks dspark_hooks(const ink_engine *e) {
 
 static void reset_conv_state(ink_engine *e) {
   ink_dspark_hooks ds = dspark_hooks(e);
-  ink_park_reset_conv(&e->park, e->state, stage_data, e->dspark ? &ds : NULL);
+  ink_park_reset_conv(&e->park, e->g.state, stage_data, e->dspark ? &ds : NULL);
   e->pos = 0;
 }
 
@@ -1244,9 +639,9 @@ static void reset_conv_state(ink_engine *e) {
 static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
                              int want_logits, uint32_t remaining_after,
                              uint32_t *first_out) {
-  uint32_t *dev_ids = stage_data(e->io_ids);
+  uint32_t *dev_ids = stage_data(e->g.io_ids);
   if (!dev_ids)
-    return fail(e->error, sizeof e->error, "unmapped io.ids");
+    return fail(e->g.error, sizeof e->g.error, "unmapped io.ids");
   memcpy(dev_ids, ids, (size_t)rows * sizeof(uint32_t));
   int ds_flags = 0;
   if (e->dspark) {
@@ -1254,15 +649,15 @@ static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
     ds_flags = 1 | 2 | (skip_local ? 4 : 0);
   }
   uint32_t op_count = 0;
-  if (build_forward(e, e->pos, rows, want_logits ? 1 : 0, 0, ds_flags, e->ops,
+  if (ink_graph_forward(&e->g, e->pos, rows, want_logits ? 1 : 0, 0, ds_flags, e->ops,
                     INK_MAX_OPS, &op_count) ||
       submit_ops(e, e->ops, op_count))
     return -1;
   e->pos += rows;
   if (want_logits && first_out) {
-    uint32_t tok = *(const uint32_t *)stage_data(e->vocab_token);
-    if (tok >= e->unpadded_vocab)
-      return fail(e->error, sizeof e->error, "nonfinite vocabulary logits");
+    uint32_t tok = *(const uint32_t *)stage_data(e->g.vocab_token);
+    if (tok >= e->g.unpadded_vocab)
+      return fail(e->g.error, sizeof e->g.error, "nonfinite vocabulary logits");
     *first_out = tok;
   }
   return 0;
@@ -1270,23 +665,23 @@ static int run_prefill_chunk(ink_engine *e, const uint32_t *ids, uint32_t rows,
 
 static int run_verify_rows(ink_engine *e, const uint32_t *inputs, uint32_t rows,
                            uint32_t *next_out, int capture_snap, int ds_cap) {
-  uint32_t *dev_ids = stage_data(e->io_ids);
+  uint32_t *dev_ids = stage_data(e->g.io_ids);
   if (!dev_ids)
-    return fail(e->error, sizeof e->error, "unmapped io.ids");
+    return fail(e->g.error, sizeof e->g.error, "unmapped io.ids");
   memcpy(dev_ids, inputs, (size_t)rows * sizeof(uint32_t));
   uint32_t op_count = 0;
-  if (build_forward(e, e->pos, rows, 2, capture_snap, ds_cap ? 1 : 0, e->ops,
+  if (ink_graph_forward(&e->g, e->pos, rows, 2, capture_snap, ds_cap ? 1 : 0, e->ops,
                     INK_MAX_OPS, &op_count) ||
       submit_ops(e, e->ops, op_count))
     return -1;
   e->pos += rows;
-  const uint32_t *meta = stage_data(e->topk_meta);
+  const uint32_t *meta = stage_data(e->g.topk_meta);
   if (!meta)
-    return fail(e->error, sizeof e->error, "unmapped topk_meta");
+    return fail(e->g.error, sizeof e->g.error, "unmapped topk_meta");
   for (uint32_t r = 0; r < rows; ++r) {
     next_out[r] = meta[r];
-    if (next_out[r] >= e->unpadded_vocab)
-      return fail(e->error, sizeof e->error, "nonfinite vocabulary logits");
+    if (next_out[r] >= e->g.unpadded_vocab)
+      return fail(e->g.error, sizeof e->g.error, "nonfinite vocabulary logits");
   }
   return 0;
 }
@@ -1320,14 +715,14 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
   const float *qprobs_all =
       use_q ? (const float *)stage_data(qd_dspark_q_probs_buf(e->dspark)) : NULL;
 
-  const float *values = stage_data(e->topk_vals);
-  const uint32_t *ids = stage_data(e->topk_ids);
-  const uint16_t *logits = stage_data(e->logits_buf);
+  const float *values = stage_data(e->g.topk_vals);
+  const uint32_t *ids = stage_data(e->g.topk_ids);
+  const uint16_t *logits = stage_data(e->g.logits_buf);
   if (!values || !ids || !logits || (use_q && (!qids_all || !qprobs_all)))
-    return fail(e->error, sizeof e->error, "unmapped sampling results");
-  uint32_t v = e->unpadded_vocab;
+    return fail(e->g.error, sizeof e->g.error, "unmapped sampling results");
+  uint32_t v = e->g.unpadded_vocab;
   for (uint32_t r = 0; r <= count; ++r) {
-    qd_target_row row = {&e->sample, v, logits + (size_t)r * v, e->seen, intra,
+    qd_target_row row = {&e->g.sample, v, logits + (size_t)r * v, e->seen, intra,
                          intra_n, values + r * 64, ids + r * 64, e->cands, e->probs};
     int propose = r < count && use_q;
     qd_proposal q = {0};
@@ -1339,14 +734,14 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
         ++q.n;
     }
     uint32_t x = qd_target_pick(row, propose ? &q : NULL,
-                                sample_u(e->sample.seed, n_cursor + r, propose ? 2 : 0),
-                                sample_u(e->sample.seed, n_cursor + r, 1));
+                                sample_u(e->g.sample.seed, n_cursor + r, propose ? 2 : 0),
+                                sample_u(e->g.sample.seed, n_cursor + r, 1));
     if (x >= v)
-      return fail(e->error, sizeof e->error, "invalid sampling distribution");
+      return fail(e->g.error, sizeof e->g.error, "invalid sampling distribution");
     verified[r] = x;
     if (r == count || x != guesses[r] || is_stop(stops, stop_count, x))
       break;
-    if (e->sample.presence && !(e->seen[x >> 3] & (1u << (x & 7))))
+    if (e->g.sample.presence && !(e->seen[x >> 3] & (1u << (x & 7))))
       intra[intra_n++] = x;
   }
   return 0;
@@ -1362,7 +757,7 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
   int use_dspark = e->dspark != NULL && e->options.batch_verify;
   // Back off proposals only. Committing target rows keeps resumed drafting
   // and parked state exact. Explicit depths and sampling are unaffected.
-  int adaptive = use_dspark && !e->options.depth && !e->sampling;
+  int adaptive = use_dspark && !e->options.depth && !e->g.sampling;
   qd_dspark_feedback window = {0};
   ds_owed owed = {0};
   uint32_t last_ds_rows = e->ds_max_drafts + 1u;
@@ -1373,7 +768,7 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
       stopped = 1;
     if (is_stop(stops, stop_count, out[0]))
       stopped = 1;
-    if (e->sampling)
+    if (e->g.sampling)
       mark_seen(e, out[0]);
     copy_add(c, out[0]);
   }
@@ -1408,17 +803,17 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
       if (max_drafts) {
         uint32_t *d_ids = stage_data(qd_dspark_draft_ids_buf(e->dspark));
         if (!d_ids)
-          return fail(e->error, sizeof e->error, "unmapped DSpark draft_ids");
+          return fail(e->g.error, sizeof e->g.error, "unmapped DSpark draft_ids");
         d_ids[0] = pending;
-        if (e->sampling) {
-          ds_samp.temperature = e->sample.temperature;
-          ds_samp.top_p = e->sample.top_p;
-          ds_samp.min_p = e->sample.min_p;
-          ds_samp.top_k = e->sample.top_k;
+        if (e->g.sampling) {
+          ds_samp.temperature = e->g.sample.temperature;
+          ds_samp.top_p = e->g.sample.top_p;
+          ds_samp.min_p = e->g.sample.min_p;
+          ds_samp.top_k = e->g.sample.top_k;
           for (uint32_t s = 0; s < max_drafts; ++s) {
             // Width hysteresis carries information about unused proposals.
             // Give each block a disjoint range even after early rejection.
-            float u = (float)sample_u(e->sample.seed, n * QD_DSPARK_MAX_BLOCK + s, 3);
+            float u = (float)sample_u(e->g.sample.seed, n * QD_DSPARK_MAX_BLOCK + s, 3);
             if (u >= 1.0f)
               u = 0x1.fffffep-1f;
             ds_samp.uniforms[s] = u;
@@ -1443,11 +838,11 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
           ink_variant *v0 = NULL;
           if (encode_slot_ops(e, 0, e->ops, ds_ops, &v0) ||
               stage_commit_slot(0))
-            return fail(e->error, sizeof e->error, "cannot submit DSpark slot 0");
+            return fail(e->g.error, sizeof e->g.error, "cannot submit DSpark slot 0");
           e->in_flight = v0;
           // Overlap: pre-encode target verify graph into slot 1 while GPU runs slot 0!
           uint32_t v_ops = 0;
-          if (!build_forward(e, e->pos, pre_rows, 2, pre_rows > 1, 1, e->ops,
+          if (!ink_graph_forward(&e->g, e->pos, pre_rows, 2, pre_rows > 1, 1, e->ops,
                              INK_MAX_OPS, &v_ops)) {
             int enc = encode_slot_ops(e, 1, e->ops, v_ops, NULL);
             if (enc < 0) {
@@ -1473,20 +868,20 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
           if (!d_ids || !sconf) {
             if (slot1_encoded)
               stage_discard_slot(1);
-            return fail(e->error, sizeof e->error, "unmapped DSpark output");
+            return fail(e->g.error, sizeof e->g.error, "unmapped DSpark output");
           }
           for (uint32_t i = 0; i < max_drafts; ++i) {
-            if (d_ids[1u + i] >= e->unpadded_vocab) {
+            if (d_ids[1u + i] >= e->g.unpadded_vocab) {
               if (slot1_encoded)
                 stage_discard_slot(1);
-              return fail(e->error, sizeof e->error,
+              return fail(e->g.error, sizeof e->g.error,
                           "nonfinite DSpark draft logits");
             }
             guesses[i] = d_ids[1u + i];
           }
           if (!e->options.depth && max_drafts >= 2u) {
             uint32_t opt_rows = qd_dspark_choose_rows(sconf, max_drafts + 1u,
-                                                      pre_rows, e->sampling);
+                                                      pre_rows, e->g.sampling);
             last_ds_rows = opt_rows;
             count = opt_rows - 1u;
           } else {
@@ -1508,23 +903,23 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
     uint32_t block_start = e->pos;
 
     if (slot1_encoded) {
-      uint32_t *dev_ids = stage_data(e->io_ids);
+      uint32_t *dev_ids = stage_data(e->g.io_ids);
       if (!dev_ids) {
         stage_discard_slot(1);
-        return fail(e->error, sizeof e->error, "unmapped io.ids");
+        return fail(e->g.error, sizeof e->g.error, "unmapped io.ids");
       }
       memcpy(dev_ids, inputs, (size_t)rows * sizeof(uint32_t));
       if (stage_commit_slot(1) || wait_slot_ops(e, 1))
         return -1;
       ++e->overlapped;
       e->pos += rows;
-      const uint32_t *meta = stage_data(e->topk_meta);
+      const uint32_t *meta = stage_data(e->g.topk_meta);
       if (!meta)
-        return fail(e->error, sizeof e->error, "unmapped topk_meta");
+        return fail(e->g.error, sizeof e->g.error, "unmapped topk_meta");
       for (uint32_t r = 0; r < rows; ++r) {
         verified[r] = meta[r];
-        if (verified[r] >= e->unpadded_vocab)
-          return fail(e->error, sizeof e->error, "nonfinite vocabulary logits");
+        if (verified[r] >= e->g.unpadded_vocab)
+          return fail(e->g.error, sizeof e->g.error, "nonfinite vocabulary logits");
       }
     } else {
       if (run_verify_rows(e, inputs, rows, verified, count > 0, use_dspark))
@@ -1533,7 +928,7 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
     ++calls;
     ++blocks;
 
-    if (e->sampling) {
+    if (e->g.sampling) {
       int use_q = use_dspark && !copied && count > 0;
       if (sample_verify_rows(e, count, use_q, guesses, verified, n, stops,
                              stop_count))
@@ -1579,7 +974,7 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
     for (uint32_t i = 0; i < emitted; ++i) {
       if (is_stop(stops, stop_count, base[i]))
         stopped = 1;
-      if (e->sampling)
+      if (e->g.sampling)
         mark_seen(e, base[i]);
       copy_add(c, base[i]);
     }
@@ -1606,43 +1001,10 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
 // ---- Adapter lifecycle: open / close / generate / stream -------------------
 
 static int load_config(ink_engine *e, const char *directory) {
-  if (ink_config_load(&e->cfg, directory, e->options.chunk, e->error,
-                      sizeof e->error))
+  if (ink_config_load(&e->cfg, directory, e->options.chunk, e->g.error,
+                      sizeof e->g.error))
     return -1;
-  const ink_config *c = &e->cfg;
-  e->hidden = c->hidden;
-  e->layers = c->layers;
-  e->vocab_size = c->vocab_size;
-  e->unpadded_vocab = c->unpadded_vocab;
-  e->n_heads = c->n_heads;
-  e->n_kv = c->n_kv;
-  e->head_dim = c->head_dim;
-  e->d_rel = c->d_rel;
-  e->rel_extent = c->rel_extent;
-  e->window = c->window;
-  e->ring_cap = c->ring_cap;
-  e->n_experts = c->n_experts;
-  e->top_k = c->top_k;
-  e->inter_size = c->inter_size;
-  e->attn_res_block = c->attn_res_block;
-  e->core_start = c->core_start;
-  e->core_end = c->core_end;
-  e->num_passes = c->num_passes;
-  e->gate_rank = c->gate_rank;
-  e->log_floor = c->log_floor;
-  e->eps = c->eps;
-  e->qk_clip = c->qk_clip;
-  e->rel_clip = c->rel_clip;
-  e->route_scale = c->route_scale;
-  e->logit_cap = c->logit_cap;
-  e->num_visits = c->num_visits;
-  memcpy(e->visit_phys, c->visit_phys, sizeof e->visit_phys);
-  memcpy(e->visit_pass, c->visit_pass, sizeof e->visit_pass);
-  for (uint32_t i = 0; i < e->layers; ++i) {
-    e->layer[i].is_sliding = c->layer_is_sliding[i];
-    e->layer[i].is_loop = c->layer_is_loop[i];
-    e->layer[i].is_boundary = c->layer_is_boundary[i];
-  }
+  ink_graph_configure(&e->g, &e->cfg);
   return 0;
 }
 
@@ -1650,7 +1012,7 @@ static int bind_weights(ink_engine *e) {
   uint32_t n = qd_weights_count(e->backbone);
   w_entry *tbl = malloc((size_t)n * sizeof *tbl);
   if (!tbl)
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->g.error, sizeof e->g.error, "out of memory");
   for (uint32_t i = 0; i < n; ++i) {
     const qd_bound_tensor *t = qd_weights_tensor(e->backbone, i);
     tbl[i] = (w_entry){t->name, t->handle, t->bytes};
@@ -1658,20 +1020,17 @@ static int bind_weights(ink_engine *e) {
   qsort(tbl, n, sizeof *tbl, cmp_w);
 
   int err = 0;
-  err |= need_q4(e, tbl, n, &e->embed, e->hidden, e->vocab_size,
-                 "language_model.model.embed_tokens");
-  err |= need_q4(e, tbl, n, &e->lm_head, e->hidden, e->unpadded_vocab,
-                 "language_model.lm_head");
-  err |= need_w(e, tbl, n, &e->embed_norm, "language_model.model.embed_norm.weight");
-  err |= need_w(e, tbl, n, &e->final_query, "language_model.model.final_input.query");
-  err |= need_w(e, tbl, n, &e->final_norm, "language_model.model.norm.weight");
-  if (e->num_passes > 1)
-    err |= need_w(e, tbl, n, &e->message_queries,
+  err |= need_q4(e, tbl, n, &e->g.embed, "language_model.model.embed_tokens");
+  err |= need_q4(e, tbl, n, &e->g.lm_head, "language_model.lm_head");
+  err |= need_w(e, tbl, n, &e->g.embed_norm, "language_model.model.embed_norm.weight");
+  err |= need_w(e, tbl, n, &e->g.final_query, "language_model.model.final_input.query");
+  err |= need_w(e, tbl, n, &e->g.final_norm, "language_model.model.norm.weight");
+  if (e->g.num_passes > 1)
+    err |= need_w(e, tbl, n, &e->g.message_queries,
                   "language_model.model.message_queries");
 
-  uint32_t H = e->hidden, Q = e->n_heads * e->head_dim, KV = e->n_kv * e->head_dim;
-  for (uint32_t i = 0; i < e->layers && !err; ++i) {
-    ink_layer *l = &e->layer[i];
+  for (uint32_t i = 0; i < e->g.layers && !err; ++i) {
+    ink_layer *l = &e->g.layer[i];
     if (i > 0)
       err |= need_w(e, tbl, n, &l->attn_query,
                     "language_model.model.layers.%u.attention_input.query", i);
@@ -1691,19 +1050,19 @@ static int bind_weights(ink_engine *e) {
     err |= need_w(e, tbl, n, &l->post_norm,
                   "language_model.model.layers.%u.post_attention_layernorm.weight", i);
 
-    err |= need_q4(e, tbl, n, &l->q_proj, H, Q,
+    err |= need_q4(e, tbl, n, &l->q_proj,
                    "language_model.model.layers.%u.self_attn.q_proj", i);
-    err |= need_q4(e, tbl, n, &l->k_proj, H, KV,
+    err |= need_q4(e, tbl, n, &l->k_proj,
                    "language_model.model.layers.%u.self_attn.k_proj", i);
-    err |= need_q4(e, tbl, n, &l->v_proj, H, KV,
+    err |= need_q4(e, tbl, n, &l->v_proj,
                    "language_model.model.layers.%u.self_attn.v_proj", i);
-    err |= need_q4(e, tbl, n, &l->r_proj, H, e->n_heads * e->d_rel,
+    err |= need_q4(e, tbl, n, &l->r_proj,
                    "language_model.model.layers.%u.self_attn.r_proj", i);
-    err |= need_q4(e, tbl, n, &l->gate_proj, H, Q,
+    err |= need_q4(e, tbl, n, &l->gate_proj,
                    "language_model.model.layers.%u.self_attn.gate_proj", i);
-    err |= need_q4(e, tbl, n, &l->o_proj, Q, H,
+    err |= need_q4(e, tbl, n, &l->o_proj,
                    "language_model.model.layers.%u.self_attn.o_proj", i);
-    err |= need_q4(e, tbl, n, &l->sink_proj, H, e->n_heads,
+    err |= need_q4(e, tbl, n, &l->sink_proj,
                    "language_model.model.layers.%u.self_attn.sink_proj", i);
 
     err |= need_w(e, tbl, n, &l->q_scale,
@@ -1723,9 +1082,9 @@ static int bind_weights(ink_engine *e) {
                     "language_model.model.layers.%u.self_attn.k_sconv.static_weight", i);
       err |= need_w(e, tbl, n, &l->v_sconv_w,
                     "language_model.model.layers.%u.self_attn.v_sconv.static_weight", i);
-      err |= need_q4(e, tbl, n, &l->k_sconv_proj, H, e->n_kv * 4u,
+      err |= need_q4(e, tbl, n, &l->k_sconv_proj,
                      "language_model.model.layers.%u.self_attn.k_sconv.weight_proj", i);
-      err |= need_q4(e, tbl, n, &l->v_sconv_proj, H, e->n_kv * 4u,
+      err |= need_q4(e, tbl, n, &l->v_sconv_proj,
                      "language_model.model.layers.%u.self_attn.v_sconv.weight_proj", i);
     }
     err |= need_w(e, tbl, n, &l->attn_sconv_w,
@@ -1783,16 +1142,16 @@ static int bind_weights(ink_engine *e) {
 
 static int alloc_state(ink_engine *e) {
   uint32_t max_rows = e->options.chunk > 8 ? e->options.chunk : 8;
-  uint32_t kv_c = e->n_kv * e->head_dim;
+  uint32_t kv_c = e->g.n_kv * e->g.head_dim;
   size_t kv_conv_sz = (size_t)3u * kv_c * 4u;
-  size_t h_conv_sz = (size_t)3u * e->hidden * 4u;
+  size_t h_conv_sz = (size_t)3u * e->g.hidden * 4u;
   uint32_t rb = kv_row_bytes(e);
-  size_t slide_sz = (size_t)e->n_kv * e->ring_cap * rb;
-  size_t glob_sz = (size_t)e->n_kv * e->options.capacity * rb;
+  size_t slide_sz = (size_t)e->g.n_kv * e->g.ring_cap * rb;
+  size_t glob_sz = (size_t)e->g.n_kv * e->options.capacity * rb;
 
-  for (uint32_t v = 0; v < e->num_visits; ++v) {
-    visit_state *st = &e->state[v];
-    int sliding = e->layer[e->visit_phys[v]].is_sliding;
+  for (uint32_t v = 0; v < e->g.num_visits; ++v) {
+    visit_state *st = &e->g.state[v];
+    int sliding = e->g.layer[e->g.visit_phys[v]].is_sliding;
     size_t kv_sz = sliding ? slide_sz : glob_sz;
     st->k_cache = alloc_zero_buf(e, kv_sz);
     st->v_cache = alloc_zero_buf(e, kv_sz);
@@ -1813,28 +1172,28 @@ static int alloc_state(ink_engine *e) {
     }
   }
 
-  e->io_ids = alloc_zero_buf(e, (size_t)max_rows * 4u);
-  e->dummy = alloc_zero_buf(e, 256);
+  e->g.io_ids = alloc_zero_buf(e, (size_t)max_rows * 4u);
+  e->g.dummy = alloc_zero_buf(e, 256);
   uint32_t max_lrows = e->options.batch_verify ? 8u : 1u;
-  e->logits_buf = alloc_zero_buf(e, (size_t)max_lrows * e->unpadded_vocab * 2u);
-  e->vocab_token = alloc_zero_buf(e, 64);
-  e->vocab_winners = alloc_zero_buf(e, ((e->unpadded_vocab + 255u) / 256u) * 4u);
-  e->vocab_seen = alloc_zero_buf(e, ((size_t)e->unpadded_vocab / 32u + 1u) * 4u);
-  e->topk_p1_vals = alloc_zero_buf(e, (size_t)max_lrows * 64u * 64u * 4u);
-  e->topk_p1_ids = alloc_zero_buf(e, (size_t)max_lrows * 64u * 64u * 4u);
-  e->topk_p1_bad = alloc_zero_buf(e, (size_t)max_lrows * 64u * 4u);
-  e->topk_vals = alloc_zero_buf(e, (size_t)max_lrows * 64u * 4u);
-  e->topk_ids = alloc_zero_buf(e, (size_t)max_lrows * 64u * 4u);
-  e->topk_meta = alloc_zero_buf(e, (size_t)max_lrows * 4u);
-  if (!e->io_ids || !e->dummy || !e->logits_buf || !e->vocab_token ||
-      !e->vocab_winners || !e->vocab_seen || !e->topk_p1_vals ||
-      !e->topk_p1_ids || !e->topk_p1_bad || !e->topk_vals || !e->topk_ids ||
-      !e->topk_meta)
+  e->g.logits_buf = alloc_zero_buf(e, (size_t)max_lrows * e->g.unpadded_vocab * 2u);
+  e->g.vocab_token = alloc_zero_buf(e, 64);
+  e->g.vocab_winners = alloc_zero_buf(e, ((e->g.unpadded_vocab + 255u) / 256u) * 4u);
+  e->g.vocab_seen = alloc_zero_buf(e, ((size_t)e->g.unpadded_vocab / 32u + 1u) * 4u);
+  e->g.topk_p1_vals = alloc_zero_buf(e, (size_t)max_lrows * 64u * 64u * 4u);
+  e->g.topk_p1_ids = alloc_zero_buf(e, (size_t)max_lrows * 64u * 64u * 4u);
+  e->g.topk_p1_bad = alloc_zero_buf(e, (size_t)max_lrows * 64u * 4u);
+  e->g.topk_vals = alloc_zero_buf(e, (size_t)max_lrows * 64u * 4u);
+  e->g.topk_ids = alloc_zero_buf(e, (size_t)max_lrows * 64u * 4u);
+  e->g.topk_meta = alloc_zero_buf(e, (size_t)max_lrows * 4u);
+  if (!e->g.io_ids || !e->g.dummy || !e->g.logits_buf || !e->g.vocab_token ||
+      !e->g.vocab_winners || !e->g.vocab_seen || !e->g.topk_p1_vals ||
+      !e->g.topk_p1_ids || !e->g.topk_p1_bad || !e->g.topk_vals || !e->g.topk_ids ||
+      !e->g.topk_meta)
     return -1;
 
-  e->seen = calloc(e->unpadded_vocab / 8u + 1u, 1);
-  e->cands = malloc(2ull * e->unpadded_vocab * sizeof *e->cands);
-  e->probs = malloc((size_t)e->unpadded_vocab * sizeof *e->probs);
+  e->seen = calloc(e->g.unpadded_vocab / 8u + 1u, 1);
+  e->cands = malloc(2ull * e->g.unpadded_vocab * sizeof *e->cands);
+  e->probs = malloc((size_t)e->g.unpadded_vocab * sizeof *e->probs);
   e->ops = calloc(INK_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof(uint32_t));
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof(double));
@@ -1842,7 +1201,7 @@ static int alloc_state(ink_engine *e) {
       !e->chunk_s ||
       ink_park_init(&e->park, &e->cfg, e->options.capacity, rb,
                     e->options.park_count, e->options.park_bytes, 0))
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->g.error, sizeof e->g.error, "out of memory");
   return 0;
 }
 
@@ -1882,22 +1241,22 @@ static int prewarm_inkling(ink_engine *e) {
       "vocab_topk_pass1", "vocab_topk_pass2",
   };
   if (stage_compile_pipelines(kernels, (uint32_t)(sizeof kernels / sizeof *kernels)))
-    return fail(e->error, sizeof e->error, "cannot compile Inkling2 pipelines");
+    return fail(e->g.error, sizeof e->g.error, "cannot compile Inkling2 pipelines");
   if (e->dspark) {
     uint32_t dkn = 0;
     const char *const *dk = qd_dspark_kernels(&dkn);
     if (stage_compile_pipelines(dk, dkn))
-      return fail(e->error, sizeof e->error, "cannot compile DSpark pipelines");
+      return fail(e->g.error, sizeof e->g.error, "cannot compile DSpark pipelines");
   }
   if (stage_warm_residency() < 0)
-    return fail(e->error, sizeof e->error, "cannot warm Inkling2 residency");
+    return fail(e->g.error, sizeof e->g.error, "cannot warm Inkling2 residency");
 
   // Warm greedy R=1..8 verify variants (and restore / DSpark variants).
   uint32_t max_r = e->options.batch_verify ? 8u : 1u;
   int cap_ds = e->dspark ? 1 : 0;
   uint32_t cnt = 0;
   for (uint32_t r = 1; r <= max_r; ++r) {
-    if (build_forward(e, 0, r, 2, r > 1, cap_ds, e->ops, INK_MAX_OPS, &cnt))
+    if (ink_graph_forward(&e->g, 0, r, 2, r > 1, cap_ds, e->ops, INK_MAX_OPS, &cnt))
       return -1;
     ink_variant *v = find_variant(e, e->ops, cnt, NULL);
     if (!v || prepare_variant(e, v, e->ops, cnt))
@@ -1938,7 +1297,7 @@ static void inkling2_close(qd_adapter *a) {
   qd_weights_free(e->backbone);
   if (e->opened)
     stage_close();
-  qd_scratch_free(&e->scratch);
+  qd_scratch_free(&e->g.scratch);
   for (uint32_t i = 0; i < INK_VARIANTS; ++i) {
     free(e->variants[i].ops);
     free(e->variants[i].plan);
@@ -1979,11 +1338,13 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     e->options.chunk = 512;
   if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
     e->options.capacity = 32768;
+  e->g.capacity = e->options.capacity;
+  e->g.kv_cache_q4 = e->options.kv_cache_q4;
   // Inkling-2 takes handle 0 as a buffer and creates the buffer before it
   // records the handle (src/scratch_pool.h).
-  e->scratch.create = scratch_buffer;
-  e->scratch.create_first = 1;
-  e->scratch.limit =
+  e->g.scratch.create = scratch_buffer;
+  e->g.scratch.create_first = 1;
+  e->g.scratch.limit =
       e->options.scratch_limit ? e->options.scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
   e->variant_limit =
       (e->options.variant_limit >= 8 && e->options.variant_limit <= INK_VARIANTS)
@@ -1993,7 +1354,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
     e->variants[i].saved = e->variants[i].reuse = -1;
 
   if (load_config(e, directory)) {
-    fail(error, error_size, "%s", e->error);
+    fail(error, error_size, "%s", e->g.error);
     inkling2_close((qd_adapter *)e);
     return NULL;
   }
@@ -2005,10 +1366,10 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   e->opened = 1;
 
   double t0 = now();
-  if (!(e->backbone = qd_weights_bind(directory, QD_BACKBONE, e->error,
-                                      sizeof e->error)) ||
+  if (!(e->backbone = qd_weights_bind(directory, QD_BACKBONE, e->g.error,
+                                      sizeof e->g.error)) ||
       bind_weights(e) || alloc_state(e)) {
-    fail(error, error_size, "%s", e->error);
+    fail(error, error_size, "%s", e->g.error);
     inkling2_close((qd_adapter *)e);
     return NULL;
   }
@@ -2016,20 +1377,20 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   // Load standalone DSpark sidecar (mtp.safetensors) when batch_verify or --mtp N.
   if (e->options.depth || (e->options.batch_verify && !e->options.no_dspark)) {
     e->dspark_lm = (qd_dspark_lm){
-        .w = e->lm_head.w,
-        .s = e->lm_head.s,
-        .b = e->lm_head.b,
-        .k = e->hidden,
-        .vocab = e->unpadded_vocab,
-        .logit_cap = e->logit_cap,
-        .last_tap = e->num_visits,
+        .w = e->g.lm_head.w,
+        .s = e->g.lm_head.s,
+        .b = e->g.lm_head.b,
+        .k = e->g.hidden,
+        .vocab = e->g.unpadded_vocab,
+        .logit_cap = e->g.logit_cap,
+        .last_tap = e->g.num_visits,
     };
     qd_dspark_init ds_init = {
         .max_rows = e->options.chunk > 8 ? e->options.chunk : 8,
         .capacity = e->options.capacity,
         .kv_cache_q4 = e->options.kv_cache_q4,
-        .dummy = e->dummy,
-        .vocab_seen = e->vocab_seen,
+        .dummy = e->g.dummy,
+        .vocab_seen = e->g.vocab_seen,
     };
     char ds_err[512] = {0};
     e->dspark = qd_dspark_open(directory, &e->dspark_lm, &ds_init, ds_err,
@@ -2042,13 +1403,21 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
       return NULL;
     }
     if (e->dspark) {
+      e->drafter = (ink_drafter){
+          .context = e->dspark,
+          .taps = qd_dspark_num_taps(e->dspark),
+          .tap_visits = qd_dspark_tap_ids(e->dspark),
+          .capture = drafter_capture,
+          .commit = drafter_commit,
+      };
+      e->g.drafter = &e->drafter;
       uint32_t trained = qd_dspark_block_size(e->dspark) - 1u;
       e->ds_max_drafts =
           (e->options.depth > 0 && e->options.depth < trained) ? e->options.depth
                                                                : trained;
-      e->ds_anchor_embed = alloc_zero_buf(e, (size_t)e->hidden * 2u);
+      e->ds_anchor_embed = alloc_zero_buf(e, (size_t)e->g.hidden * 2u);
       if (!e->ds_anchor_embed) {
-        fail(error, error_size, "%s", e->error);
+        fail(error, error_size, "%s", e->g.error);
         inkling2_close((qd_adapter *)e);
         return NULL;
       }
@@ -2062,7 +1431,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
   if (e->options.prewarm) {
     double tp = now();
     if (prewarm_inkling(e)) {
-      fail(error, error_size, "%s", e->error);
+      fail(error, error_size, "%s", e->g.error);
       inkling2_close((qd_adapter *)e);
       return NULL;
     }
@@ -2081,17 +1450,17 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->prewarm_s = e->prewarm_s;
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
-    return fail(e->error, sizeof e->error, "an earlier request failed");
+    return fail(e->g.error, sizeof e->g.error, "an earlier request failed");
   if (!qd_request_fits(e->options.capacity, count, tokens))
-    return fail(e->error, sizeof e->error, "request exceeds capacity %u",
+    return fail(e->g.error, sizeof e->g.error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)
-    if (ids[i] >= e->vocab_size)
-      return fail(e->error, sizeof e->error, "token ID outside vocabulary");
+    if (ids[i] >= e->g.vocab_size)
+      return fail(e->g.error, sizeof e->g.error, "token ID outside vocabulary");
 
   e->failed = 1;
   ink_park_forget(&e->park);
-  e->sampling = 0;
+  e->g.sampling = 0;
   if (e->used) {
     double tr = now();
     reset_conv_state(e);
@@ -2137,7 +1506,7 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->copy[2] = e->copy.accepted;
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch.bytes;
+  r->scratch_bytes = e->g.scratch.bytes;
   r->chunk_seconds = e->chunk_s;
   e->failed = 0;
   return 0;
@@ -2151,18 +1520,18 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->prewarm_s = e->prewarm_s;
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
-    return fail(e->error, sizeof e->error, "an earlier request failed");
+    return fail(e->g.error, sizeof e->g.error, "an earlier request failed");
   uint32_t count = q->count, tokens = q->max_tokens;
   if (!qd_request_fits(e->options.capacity, count, tokens))
-    return fail(e->error, sizeof e->error, "request exceeds capacity %u",
+    return fail(e->g.error, sizeof e->g.error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)
-    if (q->ids[i] >= e->vocab_size)
-      return fail(e->error, sizeof e->error, "token ID outside vocabulary");
+    if (q->ids[i] >= e->g.vocab_size)
+      return fail(e->g.error, sizeof e->g.error, "token ID outside vocabulary");
 
-  e->sampling = q->sampling && q->sampling->temperature > 0.f;
-  if (e->sampling) {
-    e->sample = *q->sampling;
+  e->g.sampling = q->sampling && q->sampling->temperature > 0.f;
+  if (e->g.sampling) {
+    e->g.sample = *q->sampling;
     reset_seen(e);
   }
 
@@ -2176,7 +1545,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
 
   if (q->reuse && e->used) {
     ink_resume_info ri = {0};
-    ink_park_resume(&e->park, e->state, stage_data, dsp, q->ids, count, &ri);
+    ink_park_resume(&e->park, e->g.state, stage_data, dsp, q->ids, count, &ri);
     from = ri.from;
     r->reused = ri.from;
     r->reuse_source = ri.reuse_source;
@@ -2184,7 +1553,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     if (ri.from)
       e->pos = ri.from;
     if (ri.have_first) {
-      first = e->sampling && ri.exact_logits
+      first = e->g.sampling && ri.exact_logits
                   ? draw_from_logits(e, ri.exact_logits, 0)
                   : ri.first;
       have_first = 1;
@@ -2223,16 +1592,16 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
       done += e->chunks[c];
     }
     r->chunk_seconds = e->chunk_s;
-    const uint16_t *logits = stage_data(e->logits_buf);
+    const uint16_t *logits = stage_data(e->g.logits_buf);
     if (q->reuse)
-      ink_park_take_snapshot(&e->park, e->state, stage_data, dsp, q->ids, count,
+      ink_park_take_snapshot(&e->park, e->g.state, stage_data, dsp, q->ids, count,
                              first, logits);
-    if (e->sampling && logits)
+    if (e->g.sampling && logits)
       first = draw_from_logits(e, logits, 0);
   }
 
-  if (first >= e->unpadded_vocab)
-    return fail(e->error, sizeof e->error, "invalid first token");
+  if (first >= e->g.unpadded_vocab)
+    return fail(e->g.error, sizeof e->g.error, "invalid first token");
   double first_at = now();
   r->first_id_s = first_at - begin;
   double gpu0 = e->gpu_seconds;
@@ -2240,7 +1609,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
 
   uint32_t *out = malloc((size_t)tokens * sizeof(uint32_t));
   if (!out)
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->g.error, sizeof e->g.error, "out of memory");
   if (copy_init(e, e->options.copy_gram, e->options.copy_limit, q->ids, count,
                 count + tokens)) {
     free(out);
@@ -2265,7 +1634,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->copy[2] = e->copy.accepted;
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch.bytes;
+  r->scratch_bytes = e->g.scratch.bytes;
   ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
   free(out);
   r->parked_bytes = ink_park_total(&e->park, &r->parked);
@@ -2282,7 +1651,7 @@ static double inkling2_warm(qd_adapter *a) {
 }
 
 static const char *inkling2_error(const qd_adapter *a) {
-  return ((const ink_engine *)a)->error;
+  return ((const ink_engine *)a)->g.error;
 }
 
 static const char *inkling2_draft_mode(const qd_adapter *a) {

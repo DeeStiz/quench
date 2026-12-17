@@ -168,12 +168,10 @@ static int bind_roles(nh_engine *e) {
       err = need_w(e, t, n, &L->gate_w, "%s", STEM("gate.weight")) ||
             need_w(e, t, n, &L->gate_bias, "%s",
                    STEM("gate.e_score_correction_bias")) ||
-            need_q4(e, t, n, &L->fc1, H, c->moe_inter, STEM("switch_mlp.fc1")) ||
-            need_q4(e, t, n, &L->fc2, c->moe_inter, H, STEM("switch_mlp.fc2")) ||
-            need_q4(e, t, n, &L->sh_up,
-                    STEM("shared_experts.up_proj")) ||
-            need_q4(e, t, n, &L->sh_down,
-                    STEM("shared_experts.down_proj"));
+            need_q4(e, t, n, &L->fc1, STEM("switch_mlp.fc1")) ||
+            need_q4(e, t, n, &L->fc2, STEM("switch_mlp.fc2")) ||
+            need_q4(e, t, n, &L->sh_up, STEM("shared_experts.up_proj")) ||
+            need_q4(e, t, n, &L->sh_down, STEM("shared_experts.down_proj"));
     }
 #undef STEM
   }
@@ -657,7 +655,7 @@ static uint32_t nh_capacity(const qd_adapter *a) {
 }
 static double nh_warm(qd_adapter *a) { return a ? stage_warm_residency() : -1.0; }
 static const char *nh_error(const qd_adapter *a) {
-  return ((const nh_engine *)a)->error;
+  return ((const nh_engine *)a)->g.error;
 }
 static const char *nh_draft_mode(const qd_adapter *a) {
   (void)a;

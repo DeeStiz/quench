@@ -20,6 +20,7 @@ typedef struct {
   int mtp_depth;          // -1 family default, 0 off
   const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4)
   int no_dspark;          // ignore Inkling's DSpark sidecar
+  int plain;              // no drafts and one row per decode step (quench-generate --mtp 0)
   // The Mac whose server defaults apply (Qwen4 with NVFP4 KV defaults to
   // 131,072 positions where tune_context allows); NULL for 65,536.
   const qd_hardware *hardware;

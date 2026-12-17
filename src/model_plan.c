@@ -381,6 +381,12 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .dflash_dir = dflash ? o->dflash_dir : NULL,
       .prompt = o->prompt,
       .tokens = o->tokens ? o->tokens : 1};
+  if (o->plain) {
+    if (o->mtp_depth > 0 || dflash)
+      return fail(error, size, "--plain takes no drafts");
+    s->depth = s->vocab_limit = s->copy_gram = 0;
+    s->batch_verify = s->dspark = 0;
+  }
   // quench-server's default for tuned families with NVFP4 KV (tune_context).
   const qd_hardware *hw = o->hardware;
   if (!o->capacity && pol->supports_tuning && s->nvfp4 && hw && hw->unified &&

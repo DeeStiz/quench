@@ -23,8 +23,7 @@
 #include "adapter.h"
 #include "logit_sampler.h"
 #include "decode_graph.h"
-#include "qwen35_ops.h"
-#include "scratch_pool.h"
+#include "qwen35_forward.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -62,28 +61,9 @@ int stage_compile_pipelines(const char *const *kernels, uint32_t count);
 double stage_warm_residency(void);
 
 enum {
-  Q35_MAX_OPS = 4096,
   Q35_VARIANTS = 64,
-  Q35_MAX_TAPS = 8,
-  Q35_MAX_RANGES = 16,
   Q35_SPAN_LIMIT = 1u << 30,
 };
-
-typedef struct {
-  uint32_t in_norm, post_norm;
-  q35_matrix gate, up, down;
-  // GatedDeltaNet
-  q35_matrix qkv, z, a, b, out;
-  uint32_t a_log, dt_bias, conv_w, gnorm;
-  // Attention
-  q35_matrix q, k, v, o;
-  uint32_t q_norm, k_norm;
-} q35_layer;
-
-typedef struct {
-  uint32_t conv, rec;      // GatedDeltaNet: BF16 [K - 1, C], F32 [Hv, Dv, Dk]
-  uint32_t k_cache, v_cache; // attention: BF16 [kv_heads, cap, D]
-} q35_state;
 
 typedef struct {
   uint64_t key, used;
@@ -96,36 +76,17 @@ typedef struct {
 typedef struct {
   qd_engine_options options;
   qs_sampler *sampler;
-  q35_config c;
-  q35_loop loop;
+  // Config, loop, bound handles, head restriction, taps, scratch pool and
+  // error: what the forward graph is built from (src/qwen35_forward.h).
+  q35_forward f;
   q35_manifest m;
   uint32_t *handles; // per manifest tensor
   int opened, failed;          // opened: owns the stage device
   qd_stage_session *session;   // borrowed stage device, or NULL
   double bind_s, prewarm_s;
-  uint32_t norm_flags;
-
-  q35_matrix embed, head, loop_proj;
-  uint32_t norm_f, loop_scale, loop_decay, loop_initial;
-  q35_layer layer[Q35_MAX_LAYERS];
-  uint16_t visits[Q35_MAX_VISITS];
-  uint32_t visit_count;
-  q35_state state[Q35_MAX_VISITS];
   uint64_t conv_bytes, rec_bytes;
-
-  uint32_t io_ids, dummy, logits, pairs, token, allow, image_positions;
-  const qv_prompt *vision;
   uint32_t pos;
-
-  // Output head restriction (adapter.h): allowed ranges (none: all) and the
-  // bitmap the argmax reads when anything is restricted.
-  qd_id_range allow_ranges[Q35_MAX_RANGES];
-  uint32_t allow_count, restricted;
-
-  // Hidden taps: rows of the last forward after these logical layers.
-  uint32_t taps[Q35_MAX_TAPS], tap_buf[Q35_MAX_TAPS], tap_count, tap_rows;
-
-  qd_scratch_pool scratch;
+  uint32_t tap_rows; // rows the taps hold
 
   qd_op *ops;
   q35_variant variants[Q35_VARIANTS];
@@ -135,7 +96,6 @@ typedef struct {
 
   uint32_t *chunks;
   double *chunk_s;
-  char error[512];
 } q35_engine;
 
 static double now(void) {
@@ -193,7 +153,7 @@ static int bind_weights(q35_engine *e, const char *directory) {
   span_entry *list = calloc(m->count ? m->count : 1, sizeof *list);
   if (!e->handles || !list) {
     free(list);
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->f.error, sizeof e->f.error, "out of memory");
   }
   int st = 0;
   for (uint32_t f = 0; f < m->file_count && !st; ++f) {
@@ -208,7 +168,7 @@ static int bind_weights(q35_engine *e, const char *directory) {
     snprintf(path, sizeof path, "%s/%s", directory, m->files[f]);
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-      st = fail(e->error, sizeof e->error, "%s: %s", path, strerror(errno));
+      st = fail(e->f.error, sizeof e->f.error, "%s: %s", path, strerror(errno));
       break;
     }
     for (uint32_t i = 0; i < n && !st;) {
@@ -226,7 +186,7 @@ static int bind_weights(q35_engine *e, const char *directory) {
         } else {
           if (backing < 0 &&
               (backing = stage_map_file(fd, start, end - start)) < 0) {
-            st = fail(e->error, sizeof e->error, "cannot map %s: %s", path,
+            st = fail(e->f.error, sizeof e->f.error, "cannot map %s: %s", path,
                       strerror(errno));
             break;
           }
@@ -234,7 +194,7 @@ static int bind_weights(q35_engine *e, const char *directory) {
                                  t->bytes);
         }
         if (h < 0)
-          st = fail(e->error, sizeof e->error, "cannot bind %s",
+          st = fail(e->f.error, sizeof e->f.error, "cannot bind %s",
                     m->tensors[t->index].name);
         else
           e->handles[t->index] = (uint32_t)h;
@@ -255,16 +215,16 @@ static int bind_tensor(q35_engine *e, uint32_t *out, q35_matrix *matrix,
   va_end(ap);
   const q35_tensor *t = q35_manifest_find(&e->m, name);
   if (!t || !t->role)
-    return fail(e->error, sizeof e->error, "missing Qwen3.5 tensor %s", name);
+    return fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
   uint32_t h = e->handles[t - e->m.tensors];
   if (matrix) {
-    *matrix = (q35_matrix){.weight = h, .bits = t->bits, .group = e->c.quant_group};
+    *matrix = (q35_matrix){.weight = h, .bits = t->bits, .group = e->f.c.quant_group};
     if (t->bits) {
       matrix->scales = e->handles[t->scale_index];
       matrix->biases = e->handles[t->bias_index];
     }
   } else if (t->bits) {
-    return fail(e->error, sizeof e->error, "unexpected packed tensor %s", name);
+    return fail(e->f.error, sizeof e->f.error, "unexpected packed tensor %s", name);
   } else {
     *out = h;
   }
@@ -278,20 +238,20 @@ static int bind_decay(q35_engine *e, uint32_t *out, uint32_t layer) {
   snprintf(name, sizeof name, "%slayers.%u.linear_attn.A_log", e->m.prefix, layer);
   const q35_tensor *t = q35_manifest_find(&e->m, name);
   if (!t || !t->role)
-    return fail(e->error, sizeof e->error, "missing Qwen3.5 tensor %s", name);
+    return fail(e->f.error, sizeof e->f.error, "missing Qwen3.5 tensor %s", name);
   uint32_t h = e->handles[t - e->m.tensors];
   if (!strcmp(t->dtype, "F32")) {
     *out = h;
     return 0;
   }
-  int wide = stage_buffer(e->c.v_heads * sizeof(float));
+  int wide = stage_buffer(e->f.c.v_heads * sizeof(float));
   uint32_t *dst = wide > 0 ? stage_data((unsigned)wide) : NULL;
   const uint16_t *src = stage_mapped_data(h);
   if (!src)
     src = stage_data(h);
   if (!src || !dst)
-    return fail(e->error, sizeof e->error, "cannot widen %s", name);
-  for (uint32_t i = 0; i < e->c.v_heads; ++i)
+    return fail(e->f.error, sizeof e->f.error, "cannot widen %s", name);
+  for (uint32_t i = 0; i < e->f.c.v_heads; ++i)
     dst[i] = (uint32_t)src[i] << 16;
   *out = (uint32_t)wide;
   return 0;
@@ -301,16 +261,16 @@ static int bind_decay(q35_engine *e, uint32_t *out, uint32_t layer) {
 #define need_matrix(e, out, ...) bind_tensor(e, NULL, out, __VA_ARGS__)
 
 static int bind_roles(q35_engine *e) {
-  const q35_config *c = &e->c;
+  const q35_config *c = &e->f.c;
   const char *P = e->m.prefix;
-  int err = need_matrix(e, &e->embed, "%sembed_tokens.weight", P) ||
-            need(e, &e->norm_f, "%snorm.weight", P);
-  e->head = e->embed;
+  int err = need_matrix(e, &e->f.embed, "%sembed_tokens.weight", P) ||
+            need(e, &e->f.norm_f, "%snorm.weight", P);
+  e->f.head = e->f.embed;
   if (!err && !c->tied)
-    err = need_matrix(e, &e->head, "lm_head.weight") &&
-          need_matrix(e, &e->head, "language_model.lm_head.weight");
+    err = need_matrix(e, &e->f.head, "lm_head.weight") &&
+          need_matrix(e, &e->f.head, "language_model.lm_head.weight");
   for (uint32_t l = 0; l < c->layers && !err; ++l) {
-    q35_layer *L = &e->layer[l];
+    q35_layer *L = &e->f.layer[l];
 #define M(field, suffix) need_matrix(e, &L->field, "%slayers.%u." suffix, P, l)
 #define W(field, suffix) need(e, &L->field, "%slayers.%u." suffix, P, l)
     err = W(in_norm, "input_layernorm.weight") ||
@@ -336,9 +296,9 @@ static int bind_roles(q35_engine *e) {
 #undef W
 #undef M
   }
-  if (!err && e->loop.present)
-    err = need_matrix(e, &e->loop_proj, "projection.weight") ||
-          need(e, &e->loop_initial, "initial_state");
+  if (!err && e->f.loop.present)
+    err = need_matrix(e, &e->f.loop_proj, "projection.weight") ||
+          need(e, &e->f.loop_initial, "initial_state");
   return err ? -1 : 0;
 }
 
@@ -347,7 +307,7 @@ static int bind_roles(q35_engine *e) {
 static uint32_t zero_buf(q35_engine *e, size_t bytes) {
   int h = stage_buffer(bytes ? bytes : 16);
   if (h <= 0) {
-    fail(e->error, sizeof e->error, "cannot allocate %zu-byte buffer", bytes);
+    fail(e->f.error, sizeof e->f.error, "cannot allocate %zu-byte buffer", bytes);
     return 0;
   }
   return (uint32_t)h;
@@ -364,16 +324,16 @@ static float bf16_value(const uint8_t *p) {
 // decay = bf16(exp(-step * exp(f32(log_a)))). MLX softplus is
 // logaddexp(x, 0) in F32.
 static int loop_constants(q35_engine *e) {
-  uint32_t H = e->c.hidden, dt, la;
+  uint32_t H = e->f.c.hidden, dt, la;
   if (need(e, &dt, "dt_bias") || need(e, &la, "log_a"))
     return -1;
   const uint8_t *pd = stage_mapped_data(dt), *pl = stage_mapped_data(la);
-  if (!(e->loop_scale = zero_buf(e, H * 2u)) ||
-      !(e->loop_decay = zero_buf(e, H * 2u)))
+  if (!(e->f.loop_scale = zero_buf(e, H * 2u)) ||
+      !(e->f.loop_decay = zero_buf(e, H * 2u)))
     return -1;
-  uint16_t *scale = stage_data(e->loop_scale), *decay = stage_data(e->loop_decay);
+  uint16_t *scale = stage_data(e->f.loop_scale), *decay = stage_data(e->f.loop_decay);
   if (!pd || !pl || !scale || !decay)
-    return fail(e->error, sizeof e->error, "cannot read the loop weights");
+    return fail(e->f.error, sizeof e->f.error, "cannot read the loop weights");
   for (uint32_t i = 0; i < H; ++i) {
     float x = bf16_value(pd + 2 * i);
     float step = fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
@@ -386,14 +346,14 @@ static int loop_constants(q35_engine *e) {
 #undef need
 
 static int alloc_state(q35_engine *e) {
-  const q35_config *c = &e->c;
+  const q35_config *c = &e->f.c;
   uint32_t cap = e->options.capacity, H = c->hidden;
   e->conv_bytes = (uint64_t)(c->conv_kernel - 1) * q35_conv_dim(c) * 2u;
   e->rec_bytes = (uint64_t)c->v_heads * c->v_dim * c->k_dim * 4u;
   size_t kv = (size_t)c->n_kv * cap * c->head_dim * 2u;
-  for (uint32_t v = 0; v < e->visit_count; ++v) {
-    q35_state *S = &e->state[v];
-    if (c->kind[e->visits[v]] == 'L') {
+  for (uint32_t v = 0; v < e->f.visit_count; ++v) {
+    q35_state *S = &e->f.state[v];
+    if (c->kind[e->f.visits[v]] == 'L') {
       if (!(S->conv = zero_buf(e, e->conv_bytes)) ||
           !(S->rec = zero_buf(e, e->rec_bytes)))
         return -1;
@@ -403,29 +363,29 @@ static int alloc_state(q35_engine *e) {
     }
   }
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN;
-  if (!(e->image_positions = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
-      !(e->io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
-      !(e->dummy = zero_buf(e, 256)) ||
-      !(e->logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
-      !(e->pairs = zero_buf(e, (size_t)blocks * 8u)) ||
-      !(e->token = zero_buf(e, 64)) ||
-      !(e->allow = zero_buf(e, (size_t)(c->vocab + 31) / 32 * 4u)))
+  if (!(e->f.image_positions = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+      !(e->f.io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
+      !(e->f.dummy = zero_buf(e, 256)) ||
+      !(e->f.logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
+      !(e->f.pairs = zero_buf(e, (size_t)blocks * 8u)) ||
+      !(e->f.token = zero_buf(e, 64)) ||
+      !(e->f.allow = zero_buf(e, (size_t)(c->vocab + 31) / 32 * 4u)))
     return -1;
   (void)H;
   e->ops = calloc(Q35_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunks);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunks || !e->chunk_s)
-    return fail(e->error, sizeof e->error, "out of memory");
+    return fail(e->f.error, sizeof e->f.error, "out of memory");
   return 0;
 }
 
 // Zero the rolling state; attention caches are written before they are read.
 static void reset_state(q35_engine *e) {
-  for (uint32_t v = 0; v < e->visit_count; ++v)
-    if (e->c.kind[e->visits[v]] == 'L') {
-      memset(stage_data(e->state[v].conv), 0, e->conv_bytes);
-      memset(stage_data(e->state[v].rec), 0, e->rec_bytes);
+  for (uint32_t v = 0; v < e->f.visit_count; ++v)
+    if (e->f.c.kind[e->f.visits[v]] == 'L') {
+      memset(stage_data(e->f.state[v].conv), 0, e->conv_bytes);
+      memset(stage_data(e->f.state[v].rec), 0, e->rec_bytes);
     }
   e->pos = 0;
 }
@@ -437,194 +397,15 @@ static int scratch_buffer(void *context, uint64_t bytes) {
   return stage_buffer(bytes);
 }
 
-static uint32_t scratch_alloc(q35_engine *e, uint64_t bytes) {
-  return qd_scratch_alloc(&e->scratch, bytes, e->error, sizeof e->error);
-}
-
-// ---- Graph -----------------------------------------------------------------
-
-// The loop visit (0-based) whose first layer is logical layer v, or -1.
-static int core_entry(const q35_engine *e, uint32_t v) {
-  for (uint32_t d = 0; e->loop.present && d < e->loop.depth; ++d)
-    if (q35_core_entry(&e->loop, d) == v)
-      return (int)d;
-  return -1;
-}
-
-static uint32_t mixer_linear(q35_engine *e, q35_graph *g, uint32_t hn,
-                             const q35_layer *L, const q35_state *S,
-                             uint32_t rows) {
-  const q35_config *c = &e->c;
-  uint32_t H = c->hidden, cd = q35_conv_dim(c), vd = q35_value_dim(c);
-  uint32_t Hv = c->v_heads;
-  uint32_t qkv = scratch_alloc(e, (uint64_t)rows * cd * 2);
-  uint32_t z = scratch_alloc(e, (uint64_t)rows * vd * 2);
-  uint32_t a = scratch_alloc(e, (uint64_t)rows * Hv * 2);
-  uint32_t b = scratch_alloc(e, (uint64_t)rows * Hv * 2);
-  uint32_t conv = scratch_alloc(e, (uint64_t)rows * cd * 2);
-  uint32_t y = scratch_alloc(e, (uint64_t)rows * vd * 2);
-  uint32_t gn = scratch_alloc(e, (uint64_t)rows * vd * 2);
-  uint32_t r = scratch_alloc(e, (uint64_t)rows * H * 2);
-  q35_matrix_linear(g, hn, L->qkv, qkv, H, cd, rows);
-  q35_matrix_linear(g, hn, L->z, z, H, vd, rows);
-  q35_matrix_linear(g, hn, L->a, a, H, Hv, rows);
-  q35_matrix_linear(g, hn, L->b, b, H, Hv, rows);
-  q35_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel,
-                   cd);
-  // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
-  q35_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
-                   c->k_heads, Hv, c->k_dim, c->v_dim, cd, 1e-6f);
-  q35_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
-  q35_matrix_linear(g, gn, L->out, r, vd, H, rows);
-  return r;
-}
-
-static uint32_t mixer_attention(q35_engine *e, q35_graph *g, uint32_t hn,
-                                const q35_layer *L, const q35_state *S,
-                                uint32_t start, uint32_t rows) {
-  const q35_config *c = &e->c;
-  uint32_t H = c->hidden, D = c->head_dim, nh = c->n_heads, nkv = c->n_kv;
-  uint32_t Q = nh * D, KV = nkv * D, cap = e->options.capacity;
-  uint32_t qp = scratch_alloc(e, (uint64_t)rows * 2 * Q * 2);
-  uint32_t k = scratch_alloc(e, (uint64_t)rows * KV * 2);
-  uint32_t v = scratch_alloc(e, (uint64_t)rows * KV * 2);
-  uint32_t qn = scratch_alloc(e, (uint64_t)rows * Q * 2);
-  uint32_t kn = scratch_alloc(e, (uint64_t)rows * KV * 2);
-  uint32_t att = scratch_alloc(e, (uint64_t)rows * Q * 2);
-  uint32_t ga = scratch_alloc(e, (uint64_t)rows * Q * 2);
-  uint32_t r = scratch_alloc(e, (uint64_t)rows * H * 2);
-  q35_matrix_linear(g, hn, L->q, qp, H, 2 * Q, rows);
-  q35_matrix_linear(g, hn, L->k, k, H, KV, rows);
-  q35_matrix_linear(g, hn, L->v, v, H, KV, rows);
-  q35_op_rmsnorm(g, qp, L->q_norm, qn, D, c->eps, e->norm_flags, rows * nh, nh,
-                 2 * Q, 2 * D, Q, D);
-  q35_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, e->norm_flags, rows * nkv, nkv,
-                 KV, D, KV, D);
-  if (e->vision) {
-    q35_op_mrope(g, qn, nh, D, Q, e->image_positions, c->rope_theta, rows);
-    q35_op_mrope(g, kn, nkv, D, KV, e->image_positions, c->rope_theta, rows);
-  } else {
-    q35_op_rope(g, qn, nh, D, Q, c->rot_dims, start, c->rope_theta, rows);
-    q35_op_rope(g, kn, nkv, D, KV, c->rot_dims, start, c->rope_theta, rows);
-  }
-  q35_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
-  q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
-                   nkv, D, (float)pow((double)D, -0.5), 0);
-  q35_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
-  q35_matrix_linear(g, ga, L->o, r, Q, H, rows);
-  return r;
-}
-
-static int tap_index(const q35_engine *e, uint32_t v) {
-  for (uint32_t i = 0; i < e->tap_count; ++i)
-    if (e->taps[i] == v)
-      return (int)i;
-  return -1;
-}
-
-static int build_forward(q35_engine *e, uint32_t start, uint32_t rows,
-                         int logits, uint32_t *out_count) {
-  *out_count = 0;
-  e->error[0] = 0;
-  q35_graph g = {.ops = e->ops, .max = Q35_MAX_OPS, .error = e->error,
-                 .error_size = sizeof e->error};
-  const q35_config *c = &e->c;
-  uint32_t H = c->hidden, I = c->inter, nf = e->norm_flags;
-  float eps = c->eps;
-
-  qd_scratch_reset(&e->scratch);
-  uint32_t xa = scratch_alloc(e, (uint64_t)rows * H * 2);
-  uint32_t xb = scratch_alloc(e, (uint64_t)rows * H * 2);
-  uint32_t hn = scratch_alloc(e, (uint64_t)rows * H * 2);
-  uint32_t write = e->loop.present ? scratch_alloc(e, (uint64_t)rows * H * 2)
-                                   : 0;
-  qd_scratch_save(&e->scratch);
-  if (e->vision) {
-    uint32_t *positions = stage_data(e->image_positions);
-    uint16_t *embeddings = xa ? stage_data(xa) : NULL;
-    if (!positions || !embeddings)
-      return fail(e->error, sizeof e->error, "missing visual buffers");
-    for (uint32_t i = 0; i < rows; ++i)
-      positions[i] = qv_position(e->vision, start + i);
-    qv_overlay(e->vision, start, rows, stage_data(e->io_ids), embeddings, 1);
-  }
-  q35_matrix_embed(&g, e->io_ids, e->embed, xa, H, rows);
-  uint32_t x = xa;
-  int normed = 0;
-  for (uint32_t v = 0; v < e->visit_count && !g.failed && !e->error[0]; ++v) {
-    qd_scratch_restore(&e->scratch);
-    uint32_t l = e->visits[v];
-    const q35_layer *L = &e->layer[l];
-    const q35_state *S = &e->state[v];
-    int d = core_entry(e, v);
-    if (d >= 0) {
-      uint32_t proj = e->dummy, nx = x == xa ? xb : xa;
-      if (d == 0) {
-        proj = scratch_alloc(e, (uint64_t)rows * H * 2);
-        q35_matrix_linear(&g, x, e->loop_proj, proj, H, H, rows);
-      }
-      q35_op_loop_boundary(&g, x, proj, write, e->loop_initial, e->loop_scale,
-                           e->loop_decay, nx, H, d == 0, e->loop.ortho, start,
-                           e->loop.eps, rows);
-      x = nx;
-      normed = 0;
-    }
-    if (!normed)
-      q35_op_rmsnorm(&g, x, L->in_norm, hn, H, eps, nf, rows, 1, H, 0, H, 0);
-    uint32_t r = c->kind[l] == 'L' ? mixer_linear(e, &g, hn, L, S, rows)
-                                   : mixer_attention(e, &g, hn, L, S, start,
-                                                     rows);
-    uint32_t h = x == xa ? xb : xa;
-    uint32_t hn2 = scratch_alloc(e, (uint64_t)rows * H * 2);
-    q35_op_add_rmsnorm(&g, x, r, 0, L->post_norm, h, hn2, e->dummy, H, eps, nf,
-                       rows);
-    uint32_t gate = scratch_alloc(e, (uint64_t)rows * I * 2);
-    uint32_t upb = scratch_alloc(e, (uint64_t)rows * I * 2);
-    uint32_t act = scratch_alloc(e, (uint64_t)rows * I * 2);
-    uint32_t down = scratch_alloc(e, (uint64_t)rows * H * 2);
-    q35_matrix_linear(&g, hn2, L->gate, gate, H, I, rows);
-    q35_matrix_linear(&g, hn2, L->up, upb, H, I, rows);
-    q35_op_swiglu(&g, gate, upb, act, rows * I);
-    q35_matrix_linear(&g, act, L->down, down, I, H, rows);
-    // Residual add fused with the next layer's input norm, unless the loop
-    // boundary or the head comes next.
-    int fuse = v + 1 < e->visit_count && core_entry(e, v + 1) < 0;
-    uint32_t nx = h == xa ? xb : xa;
-    q35_op_add_rmsnorm(&g, h, down, 0,
-                       fuse ? e->layer[e->visits[v + 1]].in_norm : 0, nx,
-                       fuse ? hn : 0, e->dummy, H, eps, nf, rows);
-    x = nx;
-    normed = fuse;
-    int t = tap_index(e, v);
-    if (t >= 0)
-      q35_op_copy(&g, x, e->tap_buf[t], rows * H, 0, 0);
-  }
-  if (logits && !g.failed && !e->error[0]) {
-    qd_scratch_restore(&e->scratch);
-    uint32_t last = scratch_alloc(e, (uint64_t)H * 2);
-    uint32_t normed_last = scratch_alloc(e, (uint64_t)H * 2);
-    q35_op_copy(&g, x, last, H, (rows - 1) * H, 0);
-    q35_op_rmsnorm(&g, last, e->norm_f, normed_last, H, eps, nf, 1, 1, H, 0, H,
-                   0);
-    uint32_t V = c->vocab;
-    if (e->allow_count) {
-      for (uint32_t i = 0; i < e->allow_count; ++i) {
-        const qd_id_range *a = &e->allow_ranges[i];
-        q35_matrix_range(&g, normed_last, e->head, e->logits, H,
-                            a->last - a->first + 1, 1, a->first, V, a->first);
-      }
-    } else {
-      q35_matrix_linear(&g, normed_last, e->head, e->logits, H, V, 1);
-    }
-    q35_op_argmax(&g, e->logits, e->restricted ? e->allow : 0, e->pairs,
-                  e->token, e->dummy, V, 0, 0, 0);
-  }
-  if (g.failed || e->error[0]) {
-    if (!e->error[0])
-      fail(e->error, sizeof e->error, "cannot build the Qwen3.5 graph");
-    return -1;
-  }
-  *out_count = g.count;
+// Image rows for the forward graph (q35_forward.overlay).
+static int overlay(q35_forward *f, uint32_t xa, uint32_t start, uint32_t rows) {
+  uint32_t *positions = stage_data(f->image_positions);
+  uint16_t *embeddings = xa ? stage_data(xa) : NULL;
+  if (!positions || !embeddings)
+    return fail(f->error, sizeof f->error, "missing visual buffers");
+  for (uint32_t i = 0; i < rows; ++i)
+    positions[i] = qv_position(f->vision, start + i);
+  qv_overlay(f->vision, start, rows, stage_data(f->io_ids), embeddings, 1);
   return 0;
 }
 
@@ -664,7 +445,7 @@ static int prepare_variant(q35_engine *e, q35_variant *v, const qd_op *ops,
       for (uint32_t s = 0; s < 8; ++s)
         if (v->ops[i].params[s] != ops[i].params[s]) {
           if (stage_patch_saved_u32((uint32_t)v->saved, i, s, ops[i].params[s]))
-            return fail(e->error, sizeof e->error, "cannot patch saved op");
+            return fail(e->f.error, sizeof e->f.error, "cannot patch saved op");
           v->ops[i].params[s] = ops[i].params[s];
         }
     return 0;
@@ -675,14 +456,14 @@ static int prepare_variant(q35_engine *e, q35_variant *v, const qd_op *ops,
     const qd_signature *sig = qd_lookup(o->kernel);
     if (!sig || sig->count != o->count) {
       stage_truncate_ops(begin);
-      return fail(e->error, sizeof e->error, "unknown kernel %s", o->kernel);
+      return fail(e->f.error, sizeof e->f.error, "unknown kernel %s", o->kernel);
     }
     uint32_t rmask = ((1u << o->count) - 1u) & ~(uint32_t)sig->writes;
     if (stage_op_with_read_mask(o->kernel, o->buffers, o->count, o->params,
                                 o->groups[0], o->groups[1], o->groups[2],
                                 o->width, rmask) < 0) {
       stage_truncate_ops(begin);
-      return fail(e->error, sizeof e->error, "cannot encode %s", o->kernel);
+      return fail(e->f.error, sizeof e->f.error, "cannot encode %s", o->kernel);
     }
   }
   int saved = v->reuse >= 0
@@ -692,7 +473,7 @@ static int prepare_variant(q35_engine *e, q35_variant *v, const qd_op *ops,
                   : stage_save_range(begin, begin + count);
   stage_truncate_ops(begin);
   if (saved < 0)
-    return fail(e->error, sizeof e->error, "cannot save graph variant");
+    return fail(e->f.error, sizeof e->f.error, "cannot save graph variant");
   v->ops = malloc(count * sizeof *v->ops);
   v->plan = malloc(count);
   if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan)) {
@@ -700,7 +481,7 @@ static int prepare_variant(q35_engine *e, q35_variant *v, const qd_op *ops,
     free(v->plan);
     v->ops = NULL;
     v->plan = NULL;
-    return fail(e->error, sizeof e->error, "cannot plan barriers");
+    return fail(e->f.error, sizeof e->f.error, "cannot plan barriers");
   }
   memcpy(v->ops, ops, count * sizeof *v->ops);
   v->count = count;
@@ -751,14 +532,14 @@ static int submit_ops(q35_engine *e, const qd_op *ops, uint32_t count) {
   uint32_t base = stage_op_count();
   if (stage_replay_saved((uint32_t)v->saved)) {
     stage_truncate_ops(base);
-    return fail(e->error, sizeof e->error, "cannot replay saved ops");
+    return fail(e->f.error, sizeof e->f.error, "cannot replay saved ops");
   }
   double w = stage_op_count() == base + count
                  ? stage_run_mask(base, base + count, v->plan)
                  : -1.0;
   stage_truncate_ops(base);
   if (w < 0)
-    return fail(e->error, sizeof e->error, "Metal dispatch failed");
+    return fail(e->f.error, sizeof e->f.error, "Metal dispatch failed");
   e->gpu_seconds += stage_gpu_seconds();
   return 0;
 }
@@ -774,20 +555,20 @@ static uint32_t variants_count(const q35_engine *e) {
 
 static int run_rows(q35_engine *e, const uint32_t *ids, uint32_t rows, int want,
                     uint32_t *next) {
-  uint32_t *dev = stage_data(e->io_ids);
+  uint32_t *dev = stage_data(e->f.io_ids);
   if (!dev)
-    return fail(e->error, sizeof e->error, "unmapped io.ids");
+    return fail(e->f.error, sizeof e->f.error, "unmapped io.ids");
   memcpy(dev, ids, (size_t)rows * sizeof *ids);
   uint32_t count = 0;
-  if (build_forward(e, e->pos, rows, want, &count) ||
+  if (q35_forward_build(&e->f, e->pos, rows, want, e->ops, Q35_MAX_OPS, &count) ||
       submit_ops(e, e->ops, count))
     return -1;
   e->pos += rows;
   e->tap_rows = rows;
   if (want) {
-    uint32_t tok = *(const uint32_t *)stage_data(e->token);
-    if (tok >= e->c.vocab)
-      return fail(e->error, sizeof e->error,
+    uint32_t tok = *(const uint32_t *)stage_data(e->f.token);
+    if (tok >= e->f.c.vocab)
+      return fail(e->f.error, sizeof e->f.error,
                   "no allowed finite logit (head restriction or nonfinite)");
     *next = tok;
   }
@@ -797,13 +578,13 @@ static int run_rows(q35_engine *e, const uint32_t *ids, uint32_t rows, int want,
 static int check_request(q35_engine *e, const uint32_t *ids, uint32_t count,
                          uint32_t tokens) {
   if (e->failed)
-    return fail(e->error, sizeof e->error, "an earlier request failed");
+    return fail(e->f.error, sizeof e->f.error, "an earlier request failed");
   if (!qd_request_fits(e->options.capacity, count, tokens))
-    return fail(e->error, sizeof e->error, "request exceeds capacity %u",
+    return fail(e->f.error, sizeof e->f.error, "request exceeds capacity %u",
                 e->options.capacity);
   for (uint32_t i = 0; i < count; ++i)
-    if (ids[i] >= e->c.vocab)
-      return fail(e->error, sizeof e->error, "token ID outside vocabulary");
+    if (ids[i] >= e->f.c.vocab)
+      return fail(e->f.error, sizeof e->f.error, "token ID outside vocabulary");
   return 0;
 }
 
@@ -837,7 +618,7 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
 static void finish_result(const q35_engine *e, qd_engine_result *r) {
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch.bytes;
+  r->scratch_bytes = e->f.scratch.bytes;
 }
 
 static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
@@ -846,7 +627,7 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   memset(r, 0, sizeof *r);
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
-  e->vision = NULL;
+  e->f.vision = NULL;
   if (check_request(e, ids, count, tokens))
     return -1;
   e->failed = 1;
@@ -863,7 +644,7 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
   finish_result(e, r);
-  e->vision = NULL;
+  e->f.vision = NULL;
   e->failed = 0;
   return 0;
 }
@@ -885,12 +666,12 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   r->prewarm_s = e->prewarm_s;
   r->reuse_source = QD_REUSE_NONE;
   int sample = q->sampling && q->sampling->temperature > 0.f;
-  if (sample && qs_begin(&e->sampler, e->c.vocab, q->sampling))
-    return fail(e->error, sizeof e->error, "invalid sampling parameters or allocation failure");
-  if (q->vision && (e->loop.present || e->c.rot_dims != 64 ||
-                    !qv_valid(q->vision, q->ids, q->count, e->c.hidden)))
-    return fail(e->error, sizeof e->error, "invalid image request");
-  e->vision = q->vision;
+  if (sample && qs_begin(&e->sampler, e->f.c.vocab, q->sampling))
+    return fail(e->f.error, sizeof e->f.error, "invalid sampling parameters or allocation failure");
+  if (q->vision && (e->f.loop.present || e->f.c.rot_dims != 64 ||
+                    !qv_valid(q->vision, q->ids, q->count, e->f.c.hidden)))
+    return fail(e->f.error, sizeof e->f.error, "invalid image request");
+  e->f.vision = q->vision;
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;
   e->failed = 1;
@@ -902,9 +683,9 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   double gpu0 = e->gpu_seconds;
   for (;;) {
     if (sample) {
-      int64_t choice = qs_draw(e->sampler, stage_data(e->logits), e->restricted ? stage_data(e->allow) : NULL);
+      int64_t choice = qs_draw(e->sampler, stage_data(e->f.logits), e->f.restricted ? stage_data(e->f.allow) : NULL);
       if (choice < 0)
-        return fail(e->error, sizeof e->error, "no finite sampling candidates");
+        return fail(e->f.error, sizeof e->f.error, "no finite sampling candidates");
       id = (uint32_t)choice;
     }
     if (!n) {
@@ -920,8 +701,8 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       id = emitted;
     if (stop || n >= q->max_tokens)
       break;
-    if (id >= e->c.vocab)
-      return fail(e->error, sizeof e->error, "replacement token outside vocabulary");
+    if (id >= e->f.c.vocab)
+      return fail(e->f.error, sizeof e->f.error, "replacement token outside vocabulary");
     if (sample)
       qs_record(e->sampler, id);
     if (run_rows(e, &id, 1, 1, &id))
@@ -931,7 +712,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;
   finish_result(e, r);
-  e->vision = NULL;
+  e->f.vision = NULL;
   e->failed = 0;
   return 0;
 }
@@ -940,24 +721,24 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
 
 static int q35_set_head(qd_adapter *a, const qd_head_restriction *h) {
   q35_engine *e = (q35_engine *)a;
-  uint32_t V = e->c.vocab;
+  uint32_t V = e->f.c.vocab;
   uint32_t allow_count = h ? h->allow_count : 0;
   uint32_t block_count = h ? h->block_count : 0;
   if (allow_count > Q35_MAX_RANGES)
-    return fail(e->error, sizeof e->error, "more than %d allowed ranges",
+    return fail(e->f.error, sizeof e->f.error, "more than %d allowed ranges",
                 Q35_MAX_RANGES);
   for (uint32_t i = 0; i < allow_count; ++i)
     if (h->allow[i].first > h->allow[i].last || h->allow[i].last >= V)
-      return fail(e->error, sizeof e->error, "invalid allowed range %u-%u",
+      return fail(e->f.error, sizeof e->f.error, "invalid allowed range %u-%u",
                   h->allow[i].first, h->allow[i].last);
   for (uint32_t i = 0; i < block_count; ++i)
     if (h->block[i].first > h->block[i].last)
-      return fail(e->error, sizeof e->error, "invalid blocked range %u-%u",
+      return fail(e->f.error, sizeof e->f.error, "invalid blocked range %u-%u",
                   h->block[i].first, h->block[i].last);
-  uint32_t *bits = stage_data(e->allow);
+  uint32_t *bits = stage_data(e->f.allow);
   uint32_t words = (V + 31) / 32;
   if (!bits)
-    return fail(e->error, sizeof e->error, "unmapped allow bitmap");
+    return fail(e->f.error, sizeof e->f.error, "unmapped allow bitmap");
   // Allowed: inside some allow range (or anywhere without allow ranges) and
   // outside every block range.
   for (uint32_t w = 0; w < words; ++w)
@@ -968,30 +749,30 @@ static int q35_set_head(qd_adapter *a, const qd_head_restriction *h) {
   for (uint32_t i = 0; i < block_count; ++i)
     for (uint32_t id = h->block[i].first; id <= h->block[i].last && id < V; ++id)
       bits[id >> 5] &= ~(1u << (id & 31));
-  e->allow_count = allow_count;
+  e->f.allow_count = allow_count;
   for (uint32_t i = 0; i < allow_count; ++i)
-    e->allow_ranges[i] = h->allow[i];
-  e->restricted = allow_count || block_count;
+    e->f.allow_ranges[i] = h->allow[i];
+  e->f.restricted = allow_count || block_count;
   return 0;
 }
 
 static int q35_set_taps(qd_adapter *a, const uint32_t *layers, uint32_t count) {
   q35_engine *e = (q35_engine *)a;
   if (count > Q35_MAX_TAPS)
-    return fail(e->error, sizeof e->error, "more than %d taps", Q35_MAX_TAPS);
+    return fail(e->f.error, sizeof e->f.error, "more than %d taps", Q35_MAX_TAPS);
   for (uint32_t i = 0; i < count; ++i)
-    if (layers[i] >= e->visit_count)
-      return fail(e->error, sizeof e->error,
+    if (layers[i] >= e->f.visit_count)
+      return fail(e->f.error, sizeof e->f.error,
                   "tap layer %u outside %u logical layers", layers[i],
-                  e->visit_count);
+                  e->f.visit_count);
   for (uint32_t i = 0; i < count; ++i) {
-    e->taps[i] = layers[i];
-    if (!e->tap_buf[i] &&
-        !(e->tap_buf[i] = zero_buf(e, (size_t)e->options.chunk * e->c.hidden *
+    e->f.taps[i] = layers[i];
+    if (!e->f.tap_buf[i] &&
+        !(e->f.tap_buf[i] = zero_buf(e, (size_t)e->options.chunk * e->f.c.hidden *
                                           2u)))
       return -1;
   }
-  e->tap_count = count;
+  e->f.tap_count = count;
   e->tap_rows = 0;
   return 0;
 }
@@ -999,24 +780,24 @@ static int q35_set_taps(qd_adapter *a, const uint32_t *layers, uint32_t count) {
 static const uint16_t *q35_tap(const qd_adapter *a, uint32_t i, uint32_t *rows,
                                uint32_t *width) {
   const q35_engine *e = (const q35_engine *)a;
-  if (i >= e->tap_count)
+  if (i >= e->f.tap_count)
     return NULL;
   if (rows)
     *rows = e->tap_rows;
   if (width)
-    *width = e->c.hidden;
-  return stage_data(e->tap_buf[i]);
+    *width = e->f.c.hidden;
+  return stage_data(e->f.tap_buf[i]);
 }
 
 static const uint16_t *q35_logits(const qd_adapter *a, uint32_t *count) {
   const q35_engine *e = (const q35_engine *)a;
   if (count)
-    *count = e->c.vocab;
-  return stage_data(e->logits);
+    *count = e->f.c.vocab;
+  return stage_data(e->f.logits);
 }
 
 static uint32_t q35_logical_layers(const qd_adapter *a) {
-  return ((const q35_engine *)a)->visit_count;
+  return ((const q35_engine *)a)->f.visit_count;
 }
 
 // ---- Lifecycle -------------------------------------------------------------
@@ -1032,7 +813,7 @@ static void q35_close(qd_adapter *a) {
     stage_close();
   q35_manifest_free(&e->m);
   free(e->handles);
-  qd_scratch_free(&e->scratch);
+  qd_scratch_free(&e->f.scratch);
   for (uint32_t i = 0; i < Q35_VARIANTS; ++i) {
     free(e->variants[i].ops);
     free(e->variants[i].plan);
@@ -1063,9 +844,10 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->options = *options;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
-  e->scratch.create = scratch_buffer;
-  e->scratch.lowest_handle = 1;
-  e->scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
+  e->f.overlay = overlay;
+  e->f.scratch.create = scratch_buffer;
+  e->f.scratch.lowest_handle = 1;
+  e->f.scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;
   for (uint32_t i = 0; i < Q35_VARIANTS; ++i)
     e->variants[i].saved = e->variants[i].reuse = -1;
@@ -1083,39 +865,40 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     }
     depth = (uint32_t)d;
   }
-  int st = q35_config_load(directory, &e->c, e->error, sizeof e->error) ||
-           q35_loop_load(directory, depth, &e->loop, e->error,
-                         sizeof e->error) ||
-           q35_manifest_check(directory, &e->c, &e->loop, &e->m, e->error,
-                              sizeof e->error);
-  if (!st && e->loop.present && !e->loop.initial_rows)
-    st = fail(e->error, sizeof e->error,
+  int st = q35_config_load(directory, &e->f.c, e->f.error, sizeof e->f.error) ||
+           q35_loop_load(directory, depth, &e->f.loop, e->f.error,
+                         sizeof e->f.error) ||
+           q35_manifest_check(directory, &e->f.c, &e->f.loop, &e->m, e->f.error,
+                              sizeof e->f.error);
+  if (!st && e->f.loop.present && !e->f.loop.initial_rows)
+    st = fail(e->f.error, sizeof e->f.error,
               "%s/loop/initial_state.safetensors is missing (write it with "
               "tools/ace_loop_initial_state.py)",
               directory);
-  uint32_t limit = e->loop.present ? e->loop.initial_rows : QD_POSITION_LIMIT;
+  uint32_t limit = e->f.loop.present ? e->f.loop.initial_rows : QD_POSITION_LIMIT;
   if (limit > QD_POSITION_LIMIT)
     limit = QD_POSITION_LIMIT;
   if (!e->options.capacity)
     e->options.capacity = limit < 32768 ? limit : 32768;
   if (!st && e->options.capacity > limit)
-    st = fail(e->error, sizeof e->error, "capacity %u exceeds %u positions",
+    st = fail(e->f.error, sizeof e->f.error, "capacity %u exceeds %u positions",
               e->options.capacity, limit);
+  e->f.capacity = e->options.capacity;
   if (!st) {
-    e->norm_flags = e->m.offset_norms ? Q35_NORM_OFFSET : 0;
-    e->visit_count = q35_visits(&e->c, &e->loop, e->visits);
-    if (e->visit_count > Q35_MAX_VISITS)
-      st = fail(e->error, sizeof e->error, "too many logical layers");
+    e->f.norm_flags = e->m.offset_norms ? Q35_NORM_OFFSET : 0;
+    e->f.visit_count = q35_visits(&e->f.c, &e->f.loop, e->f.visits);
+    if (e->f.visit_count > Q35_MAX_VISITS)
+      st = fail(e->f.error, sizeof e->f.error, "too many logical layers");
   }
   if (!st && q35_ops_register())
-    st = fail(e->error, sizeof e->error, "cannot register Qwen3.5 kernels");
+    st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
     if (qd_stage_session_borrow(session))
-      st = fail(e->error, sizeof e->error, "the stage session is not open");
+      st = fail(e->f.error, sizeof e->f.error, "the stage session is not open");
     else
       e->session = session;
   } else if (!st && stage_open(metallib)) {
-    st = fail(e->error, sizeof e->error, "cannot open Metal library %s",
+    st = fail(e->f.error, sizeof e->f.error, "cannot open Metal library %s",
               metallib);
   } else if (!st) {
     e->opened = 1;
@@ -1123,9 +906,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   double t0 = now();
   if (!st)
     st = bind_weights(e, directory) || bind_roles(e) ||
-         (e->loop.present && loop_constants(e)) || alloc_state(e);
+         (e->f.loop.present && loop_constants(e)) || alloc_state(e);
   if (st) {
-    fail(error, error_size, "%s", e->error);
+    fail(error, error_size, "%s", e->f.error);
     q35_close((qd_adapter *)e);
     return NULL;
   }
@@ -1166,7 +949,7 @@ static uint32_t q35_capacity(const qd_adapter *a) {
 }
 static double q35_warm(qd_adapter *a) { return a ? stage_warm_residency() : -1.0; }
 static const char *q35_error(const qd_adapter *a) {
-  return ((const q35_engine *)a)->error;
+  return ((const q35_engine *)a)->f.error;
 }
 static const char *q35_draft_mode(const qd_adapter *a) {
   (void)a;

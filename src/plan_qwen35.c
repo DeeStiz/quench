@@ -2,6 +2,7 @@
 // tensors in spans of at most 1 GiB that need not be contiguous.
 #include "model_plan_internal.h"
 #include "qwen35.h"
+#include "qwen35_forward.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,45 +141,67 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   return 0;
 }
 
-// Elements per prefill row in the scratch pool (src/qwen35.c forward): the
-// pool shares buffers of equal size, so each size needs its base count plus
-// the larger of what a linear or an attention visit takes.
-typedef struct {
-  uint64_t hidden, inter, conv, value, v_heads, q, kv;
-  int loop;
-} q35_widths;
+// QUENCH_LOOP_DEPTH as the engine reads it (src/qwen35.c): 0 for the
+// sidecar's own depth.
+static uint32_t loop_depth(void) {
+  const char *env = getenv("QUENCH_LOOP_DEPTH");
+  return env && *env ? (uint32_t)strtoul(env, NULL, 10) : 0;
+}
 
-static uint64_t row_elements(const q35_widths *w) {
-  enum { N = 12 };
-  uint64_t size[N] = {0}, base[N] = {0}, kind[2][N] = {{0}};
-  int n = 0;
-#define TAKE(where, s, c)                                                      \
-  do {                                                                         \
-    int i_ = 0;                                                                \
-    while (i_ < n && size[i_] != (s))                                          \
-      ++i_;                                                                    \
-    if (i_ == n && n < N)                                                      \
-      size[n++] = (s);                                                         \
-    if (i_ < N)                                                                \
-      (where)[i_] += (c);                                                      \
-  } while (0)
-  TAKE(base, w->hidden, 3 + (w->loop ? 1 : 0)); // xa, xb, hn (+ loop write)
-  for (int k = 0; k < 2; ++k) {
-    // mixer output, hn2 and down (+ the loop projection), and the MLP.
-    TAKE(kind[k], w->hidden, 3 + (w->loop ? 1 : 0));
-    TAKE(kind[k], w->inter, 3);
+// Graph scratch: the adapter's own graph builder (src/qwen35_forward.c) on a
+// pool that only counts, over the steps an engine takes. A step's requests
+// follow from its rows and whether it has the head, not from its position.
+typedef struct {
+  q35_forward f;
+  qd_plan_counter counter;
+  qd_op ops[Q35_MAX_OPS];
+} q35_plan;
+
+static int step(q35_plan *w, uint32_t start, uint32_t rows, int logits) {
+  uint32_t count;
+  return q35_forward_build(&w->f, start, rows, logits, w->ops, Q35_MAX_OPS, &count);
+}
+
+static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
+                   char *error, size_t size) {
+  q35_plan *w = calloc(1, sizeof *w);
+  if (!w) {
+    snprintf(error, size, "out of memory");
+    return -1;
   }
-  TAKE(kind[0], w->conv, 2);
-  TAKE(kind[0], w->value, 3);
-  TAKE(kind[0], w->v_heads, 2);
-  TAKE(kind[1], 2 * w->q, 1);
-  TAKE(kind[1], w->kv, 3);
-  TAKE(kind[1], w->q, 3);
-#undef TAKE
-  uint64_t total = 0;
-  for (int i = 0; i < n; ++i)
-    total += size[i] * (base[i] + qd_max64(kind[0][i], kind[1][i]));
-  return total;
+  q35_forward *f = &w->f;
+  int st = q35_config_load(s->directory, &f->c, error, size) ||
+           q35_loop_load(s->directory, loop_depth(), &f->loop, error, size);
+  if (!st) {
+    f->visit_count = q35_visits(&f->c, &f->loop, f->visits);
+    if (f->visit_count > Q35_MAX_VISITS) {
+      snprintf(error, size, "%s: too many logical layers", s->directory);
+      st = -1;
+    }
+  }
+  if (!st) {
+    f->capacity = o->capacity;
+    f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
+    f->scratch = qd_plan_pool(&w->counter, 0);
+    if (o->prompt) {
+      // One request: the prompt in chunks, then one row per further output ID.
+      int last = 0;
+      for (uint32_t at = 0, rows; !st && (rows = qd_plan_chunk_rows(o, at, &last)); at += rows)
+        st = step(w, at, rows, last);
+      if (!st && o->tokens > 1)
+        st = step(w, o->prompt, 1, 1);
+    } else {
+      // A whole chunk and a decode step.
+      st = step(w, 0, (uint32_t)qd_min64(o->chunk, o->capacity), 1) || step(w, 0, 1, 1);
+    }
+    if (st)
+      snprintf(error, size, "%s: %s", s->directory, f->error);
+    else
+      qd_plan_take_scratch(p, &f->scratch, &w->counter);
+    qd_scratch_free(&f->scratch);
+  }
+  free(w);
+  return st ? -1 : 0;
 }
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
@@ -233,15 +256,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              2 * qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) +
              qd_pg((vocab + 4095) / 4096 * 8) + qd_pg(64) + qd_pg((vocab + 31) / 32 * 4) +
              (1u << 20);
-  // Graph scratch fitted at chunks 512 and 2,048 on Qwen3.5 4B
-  // (docs/memory-planning.md); the per-row part scales with the pool's widths.
-  static const q35_widths calibrated = {2560, 9216, 2 * 16 * 128 + 32 * 128, 32 * 128, 32,
-                                        16 * 256, 4 * 256, 0};
-  q35_widths w = {hidden, inter, 2 * kh * kd + vh * vd, vh * vd, vh, heads * hd, nkv * hd,
-                  loop.present};
-  p->scratch = (uint64_t)(636203.0 + 149674.7 * (double)k * (double)row_elements(&w) /
-                                         (double)row_elements(&calibrated));
-  return 0;
+  return scratch(s, o, p, error, size);
 }
 
 // q35_open's checks before Metal: config, loop sidecar and tensor manifest.
@@ -249,8 +264,7 @@ static int validate(const char *directory, char *error, size_t size) {
   q35_config *c = calloc(1, sizeof *c);
   q35_loop *l = calloc(1, sizeof *l);
   q35_manifest *m = calloc(1, sizeof *m);
-  const char *env = getenv("QUENCH_LOOP_DEPTH");
-  uint32_t depth = env && *env ? (uint32_t)strtoul(env, NULL, 10) : 0;
+  uint32_t depth = loop_depth();
   int st = !c || !l || !m ? (snprintf(error, size, "out of memory"), -1)
            : q35_config_load(directory, c, error, size) ||
                    q35_loop_load(directory, depth, l, error, size) ||

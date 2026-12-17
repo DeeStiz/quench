@@ -21,12 +21,13 @@
 
 static int usage(FILE *out, int status) {
   fputs("usage: quench check MODEL [--capacity N] [--chunk N] [--kv-cache bf16|nvfp4]\n"
-        "                    [--mtp N] [--dflash DIR] [--no-dspark]\n"
+        "                    [--mtp N] [--dflash DIR] [--no-dspark] [--plain]\n"
         "                    [--prompt N [--tokens N]]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
         "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory.\n"
         "  --prompt plans the graph scratch of one request of N prompt IDs (and --tokens\n"
         "  output IDs, 1 by default) on a fresh engine, as quench-generate reports it.\n"
+        "  --plain plans decoding without drafts, as quench-generate --mtp 0 runs it.\n"
         "  Exit status: 0 fits, 1 does not fit or this GPU cannot run Quench,\n"
         "  2 usage or an option the family rejects, 3 unsupported or unreadable model.\n",
         out);
@@ -257,6 +258,8 @@ int quench_check_main(int argc, char **argv) {
       json = 1;
     else if (!strcmp(a, "--no-dspark"))
       o.no_dspark = 1;
+    else if (!strcmp(a, "--plain"))
+      o.plain = 1;
     else if (!v)
       return usage(stderr, 2);
     else if (!strcmp(a, "--capacity") && !parse_uint(v, UINT32_MAX, &o.capacity))

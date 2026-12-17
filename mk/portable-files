@@ -53,3 +53,11 @@ tests/scratch_pool_test.c
 # The adapters' graph builders, which the planner runs for scratch.
 src/nemotron_h_graph.c
 src/nemotron_h_graph.h
+src/decode_graph.c
+src/qwen35_ops.c
+src/qwen35_forward.c
+src/qwen35_forward.h
+src/inkling2_graph.c
+src/inkling2_graph.h
+src/inkling2_park.h
+src/target_sampling.h
