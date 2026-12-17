@@ -31,11 +31,11 @@ for i in {1..240}; do
   kill -0 $SPID 2>/dev/null || { echo "server exited"; tail -20 $OUT/server.log; exit 1; }
   sleep 1
 done
-FAILED=0
 now() { perl -MTime::HiRes=time -e 'printf "%.2f", time'; }
 T0=$(now)
 rel() { echo "$1 - $T0" | bc; }
-check() { [[ $1 == 200 ]] || FAILED=1; }
+# Background requests run in subshells, so failures go to a file.
+check() { [[ $1 == 200 ]] || echo "$1" >> $OUT/failures; }
 speak() { # tag text [model]
   local a=$(now) code
   code=$(curl -s -o $OUT/$1.wav -w '%{http_code}' $B/v1/audio/speech -H 'content-type: application/json' \
@@ -115,5 +115,8 @@ curl -s $B/v1/models | jq -c '.data[] | select(.quench.lane=="tts") | {id, devic
 sysctl vm.swapusage > $OUT/swap_after.txt
 cat $OUT/swap_before.txt $OUT/swap_after.txt
 grep -E "unloaded|evicted|reloaded|switched|refused|warning|cap without EOS|tts request failed" $OUT/server.log
-echo "failed: $FAILED"
-exit $FAILED
+if [[ -s $OUT/failures ]]; then
+  echo "failed requests: $(wc -l < $OUT/failures)"
+  exit 1
+fi
+echo "all requests returned 200"
