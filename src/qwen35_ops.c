@@ -25,6 +25,10 @@ static const qd_signature q35_signatures[] = {
     {"q35_conv_silu", 4, BIT(2) | BIT(3), 0},
     {"q35_gdn_recur", 7, BIT(5) | BIT(6), 0},
     {"q35_gated_rmsnorm", 4, BIT(3), 0},
+    {"q35_lr_save", 3, BIT(1) | BIT(2), 0},
+    {"q35_lr_down", 5, BIT(4), 0},
+    {"q35_lr_up", 4, BIT(3), 0},
+    {"q35_lr_mix", 7, BIT(6), 0},
     {"q35_loop_boundary", 7, BIT(2) | BIT(6), 0},
     {"q35_linear_range", 3, BIT(2), 0},
     {"q35_argmax", 4, BIT(2) | BIT(3), 0},
@@ -44,6 +48,7 @@ static const char *const q35_kernels[] = {
     "q35_embed",         "q35_rmsnorm",       "q35_add_rmsnorm",
     "q35_mrope", "q35_rope",          "q35_kv_append",     "q35_attention",
     "q35_gate_mul",      "q35_swiglu",        "q35_conv_silu",
+    "q35_lr_save", "q35_lr_down", "q35_lr_up", "q35_lr_mix",
     "q35_gdn_recur",     "q35_gated_rmsnorm", "q35_loop_boundary",
     "q35_linear_range",  "q35_argmax",        "q35_copy",
     "q35_bias_add",      "q35_silu",          "q35_conv_silu_dir",
@@ -262,6 +267,23 @@ void q35_op_gated_rmsnorm(q35_graph *g, uint32_t y, uint32_t z, uint32_t w,
                           uint32_t z_row, uint32_t rows) {
   EMIT(g, "q35_gated_rmsnorm", B(y, z, w, out),
        B(Dv, q35_f32_bits(eps), heads, z_row), 1, rows * heads, 1, 256);
+}
+
+void q35_op_loopres(q35_graph *g, const q35_router *r, q35_route_work w,
+                    uint32_t x, uint32_t slot, uint32_t rows, float eps) {
+  // Slot 0 is the prelude. Slots 1..8 and 9..16 are the completed
+  // superblocks of passes one and two. Route at slots 8..16, including exit.
+  EMIT(g, "q35_lr_save", B(x, w.bank, w.inv), B(slot, rows, q35_f32_bits(eps)),
+       rows, 1, 1, 32);
+  if (slot < 8)
+    return;
+  uint32_t s = slot - 8;
+  EMIT(g, "q35_lr_down", B(x, w.inv, r->query_norm, r->a[s], w.low),
+       B(slot, rows), 128 / 4, rows, 1, 128);
+  EMIT(g, "q35_lr_up", B(w.low, r->b[s], r->pseudo, w.query),
+       B(s), 5120 / 4, rows, 1, 128);
+  EMIT(g, "q35_lr_mix", B(w.bank, w.inv, r->key_norm, r->keys, r->bias, w.query, x),
+       B(s, rows), 8, rows, 1, 32);
 }
 
 void q35_op_loop_boundary(q35_graph *g, uint32_t h, uint32_t proj,

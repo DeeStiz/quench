@@ -23,6 +23,7 @@ ace-music-test
 logit-sampler-test
 qwen35-chat-test
 dust-chat-test
+sabi-test
 vision-input-test
 tuning-test
 parking-pages-test
