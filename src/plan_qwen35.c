@@ -125,6 +125,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
         mapped = 1;
       } else {
         copied += qd_pg(t[j].bytes);
+        ++p->weight_buffers;
         p->largest_buffer = qd_max64(p->largest_buffer, qd_pg(t[j].bytes));
       }
     p->weights += copied;
@@ -133,6 +134,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
       uint64_t span = qd_pg(start % QD_PLAN_PAGE + end - start);
       p->weights += span;
       p->weight_duplicates += copied;
+      ++p->weight_buffers;
       p->largest_buffer = qd_max64(p->largest_buffer, span);
     }
   }

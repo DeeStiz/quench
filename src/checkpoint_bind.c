@@ -1,12 +1,16 @@
-// Bind a checkpoint component's tensors as Metal buffers, as
-// ForwardDevice.bind_extents does, and the views the decode graph reads.
+// Bind a checkpoint component's tensors as Metal buffers, and the views the
+// decode graph reads. ForwardDevice.bind_extents (tests/reference) binds the
+// same tensors in place, but maps whole groups.
 //
-// Tensors are taken shard by shard in file order and grouped into spans of
-// adjacent payloads (at most 1 GiB from the span's first page). A tensor
-// whose file offset is 16-byte aligned, or that belongs to a packed affine
-// family (weight, scales and biases), or holds packed trellis words, is a
-// slice of the span's file mapping. These kernels use byte-aligned loads. Any
-// other tensor is copied into a sealed, aligned buffer.
+// A tensor whose file offset is 16-byte aligned, or (untyped) that belongs to
+// a packed affine family (weight, scales and biases) or holds packed trellis
+// words, is read in place as a slice of a file mapping; these kernels use
+// byte-aligned loads. Any other tensor is copied into a sealed, aligned
+// buffer. bind_layout.c groups adjacent payloads of a shard (at most 1 GiB from
+// the first page) and maps only the tensors read in place: copies at a
+// group's ends stay out of the mapping, and copies inside it split the mapping
+// wherever that frees a whole page. The memory planner uses the same layout.
+#include "bind_layout.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
 
@@ -124,30 +128,39 @@ static int copy_tensor(int fd, qd_bound_tensor *t) {
   return 0;
 }
 
-static int bind_span(qd_weights *w, int typed, int fd, qd_bound_tensor *t, uint32_t n,
-                     char *error, size_t size) {
-  uint64_t start = t[0].offset, end = t[n - 1].offset + t[n - 1].bytes;
+// Binds tensors [i, end) of one shard: a tensor read in place is a slice of
+// its span's mapping (made on first use), any other is copied.
+static int bind_shard(qd_weights *w, int fd, const qd_bind_record *records,
+                      const qd_bind_span *layout, uint32_t spans, uint32_t *k, uint32_t i,
+                      uint32_t end, char *error, size_t size) {
   int backing = -1;
-  for (uint32_t i = 0; i < n; ++i) {
-    if (t[i].offset % 16 == 0 || (!typed && t[i].quantized)) {
-      if (backing < 0) {
-        backing = stage_map_file(fd, start, end - start);
-        if (backing < 0)
-          return fail(error, size, "cannot map %s: %s", t[i].shard,
-                      strerror(errno));
-        w->spans[w->span_count++] = (qd_bound_span){
-            (uint32_t)backing, t[i].shard, start, end - start};
-      }
-      int handle = stage_mapped_slice((unsigned)backing, t[i].offset - start,
-                                      t[i].bytes);
-      if (handle < 0)
-        return fail(error, size, "cannot slice %s%s", t[i].name, "");
-      t[i].handle = (uint32_t)handle;
-      t[i].mapped = 1;
-      t[i].remainder = (uint32_t)(t[i].offset % 16);
-    } else if (copy_tensor(fd, &t[i])) {
-      return fail(error, size, "cannot copy %s%s", t[i].name, "");
+  uint32_t mapped = UINT32_MAX;
+  for (; i < end; ++i) {
+    qd_bound_tensor *t = &w->tensors[i];
+    if (!records[i].zero_copy) {
+      if (copy_tensor(fd, t))
+        return fail(error, size, "cannot copy %s%s", t->name, "");
+      continue;
     }
+    while (*k < spans && layout[*k].first + layout[*k].count <= i)
+      ++*k;
+    if (*k == spans || layout[*k].first > i)
+      return fail(error, size, "%s: no span holds %s", t->shard, t->name);
+    const qd_bind_span *s = &layout[*k];
+    if (mapped != *k) {
+      backing = stage_map_file(fd, s->start, s->end - s->start);
+      if (backing < 0)
+        return fail(error, size, "cannot map %s: %s", t->shard, strerror(errno));
+      w->spans[w->span_count++] =
+          (qd_bound_span){(uint32_t)backing, t->shard, s->start, s->end - s->start};
+      mapped = *k;
+    }
+    int handle = stage_mapped_slice((unsigned)backing, t->offset - s->start, t->bytes);
+    if (handle < 0)
+      return fail(error, size, "cannot slice %s%s", t->name, "");
+    t->handle = (uint32_t)handle;
+    t->mapped = 1;
+    t->remainder = (uint32_t)(t->offset % 16);
   }
   return 0;
 }
@@ -279,35 +292,43 @@ static qd_weights *bind_weights(int typed, const char *directory, uint32_t compo
     qd_weights_free(w);
     return NULL;
   }
-  const uint64_t page = (uint64_t)getpagesize(), limit = 1ull << 30;
-  for (uint32_t i = 0; i < w->count;) {
+  // Which tensors are read in place, and the spans that hold them
+  // (bind_layout.c, which the memory planner shares).
+  qd_bind_record *records = malloc(w->count * sizeof *records);
+  qd_bind_span *layout = malloc(w->count * sizeof *layout);
+  if (!records || !layout) {
+    free(records), free(layout);
+    fail(error, error_size, "out of memory%s%s", "", "");
+    qd_weights_free(w);
+    return NULL;
+  }
+  for (uint32_t i = 0, file = 0; i < w->count; ++i) {
+    const qd_bound_tensor *t = &w->tensors[i];
+    file += i && strcmp(t->shard, w->tensors[i - 1].shard);
+    records[i] = (qd_bind_record){t->offset, t->bytes, file,
+                                  (uint8_t)(t->offset % 16 == 0 || (!typed && t->quantized))};
+  }
+  uint32_t spans = qd_bind_layout(records, w->count, (uint64_t)getpagesize(),
+                                  QD_BIND_SPLIT_COPIES, layout);
+  int status = 0;
+  for (uint32_t i = 0, k = 0; !status && i < w->count;) {
     const char *shard = w->tensors[i].shard;
+    uint32_t end = i;
+    while (end < w->count && records[end].file == records[i].file)
+      ++end;
     int fd = openat(qd_checkpoint_directory(c), shard, O_RDONLY);
     if (fd < 0) {
-      fail(error, error_size, "%s: %s", shard, strerror(errno));
-      qd_weights_free(w);
-      return NULL;
+      status = fail(error, error_size, "%s: %s", shard, strerror(errno));
+      break;
     }
-    int status = 0;
-    while (!status && i < w->count && !strcmp(w->tensors[i].shard, shard)) {
-      // tools/bench_loader.py mapped_spans.
-      uint32_t first = i;
-      uint64_t start = w->tensors[i].offset;
-      uint64_t end = start + w->tensors[i].bytes;
-      for (++i; i < w->count && !strcmp(w->tensors[i].shard, shard); ++i) {
-        const qd_bound_tensor *t = &w->tensors[i];
-        if (t->offset != end || t->offset + t->bytes - start / page * page > limit)
-          break;
-        end = t->offset + t->bytes;
-      }
-      status = bind_span(w, typed, fd, w->tensors + first, i - first, error,
-                         error_size);
-    }
+    status = bind_shard(w, fd, records, layout, spans, &k, i, end, error, error_size);
     close(fd);
-    if (status) {
-      qd_weights_free(w);
-      return NULL;
-    }
+    i = end;
+  }
+  free(records), free(layout);
+  if (status) {
+    qd_weights_free(w);
+    return NULL;
   }
   if (index_slices(w, error, error_size)) {
     qd_weights_free(w);

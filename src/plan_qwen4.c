@@ -50,6 +50,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weight_copies = b.copies;
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
+  p->weight_buffers = b.buffers;
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
     if (t->component != QD_BACKBONE)
@@ -59,11 +60,11 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     // already copied by the binder).
     if (contains(t->name, ".mlp.shared_expert.down_proj.") && t->offset % 16 &&
         quantized_group(s->checkpoint, t->name))
-      p->weights += qd_pg(t->bytes), p->weight_copies += qd_pg(t->bytes);
+      p->weights += qd_pg(t->bytes), p->weight_copies += qd_pg(t->bytes), ++p->weight_buffers;
     // Trellis (oQ3h) gate projections are widened to 64 KiB.
     if ((contains(t->name, "in_proj_a.weight") || contains(t->name, "in_proj_b.weight")) &&
         t->dtype == QD_TYPE_U32 && t->rows == 32 && t->columns == 384)
-      p->weights += 65536, p->weight_copies += 65536;
+      p->weights += 65536, p->weight_copies += 65536, ++p->weight_buffers;
   }
   p->host_bytes = qd_checkpoint_payload(s->checkpoint, QD_PLE);
   if (o->depth) {

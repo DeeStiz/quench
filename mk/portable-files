@@ -19,6 +19,9 @@ src/plan_inkling2.c
 src/plan_nemotron_h.c
 src/plan_qwen35.c
 src/plan_gemma4.c
+src/bind_layout.c
+src/bind_layout.h
+tests/bind_layout_test.c
 tests/model_plan_test.py
 tests/hardware_test.c
 # The adapters' CPU-only config checks the planner runs (and their headers).
@@ -41,6 +44,11 @@ src/dspark_check.c
 src/dspark.h
 # Qwen3.5 chat shares the four-image limit with vision input.
 src/vision.h
+# The task suite's self-test (make reasoning-bench-test).
+tools/reasoning_bench.py
+tools/eval_tasks.py
+tools/reasoning_compare.py
+tests/reasoning_bench_test.py
 # The graph scratch pool and its counting-backend test.
 src/scratch_pool.c
 src/scratch_pool.h
