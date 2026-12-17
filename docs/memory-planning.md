@@ -1,6 +1,6 @@
 # Memory planning
 
-`build/quench check MODEL` reports whether a model runs on a Mac, and with how much context, before anything is loaded. It reads `config.json` and the safetensors headers only. The planner ([`src/model_plan.c`](../src/model_plan.c)) does not drive the server yet. Until it does, the server's `est_bytes` admission estimate, its 32 GiB default GPU budget and `tune_qwen4_capacity` stay as they are.
+`build/quench check MODEL` reports whether a model runs on a Mac, and with how much context, before anything is loaded. It reads `config.json` and the safetensors headers only. The same planner ([`src/model_plan.c`](../src/model_plan.c)) [plans each model in the server](#in-the-server).
 
 ```sh
 build/quench check ~/models/Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash ~/models/Qwen4-35B-A3B-Dflash2
@@ -28,7 +28,7 @@ For a model that no family claims, `check` names a supported family with the sam
 Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do.
 
 - Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
-- Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs a known Apple 10 GPU, so `--memory-gib` without `--gpu-family 10` plans 65,536. The server's `--tune-policy memory` is not modelled.
+- Qwen4 with NVFP4 KV defaults to the server's rule (`qd_plan_default_capacity`, which the server calls too): 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs a known Apple 10 GPU, so `--memory-gib` without `--gpu-family 10` plans 65,536. `check` has no `--no-autotune` or `--optimize memory`, which keep 65,536 in the server.
 - A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error.
 - NVFP4 on a family without it is refused, as the server refuses it.
 
@@ -153,6 +153,27 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 Before planning, `quench check` runs the adapter's own CPU-only configuration check (Qwen4's `src/qwen4_config.c`, Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. A plan whose graph scratch passes the engines' 6 GiB limit (`QD_ENGINE_SCRATCH_LIMIT`) does not fit, however much memory there is; a smaller chunk needs less. Drafts go through their loaders' checks too (`src/dflash_check.c`, `src/dspark_check.c`: config, tensor ranges and shapes, DFlash2's codebook sizes), and a draft the loader would refuse exits 2. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
 
 `make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
+
+## In the server
+
+`quench-server` links the planner and uses it in four places ([`src/server_plan.c`](../src/server_plan.c), [server guide](server.md#memory-planning)).
+
+| Where | What the plan decides |
+| --- | --- |
+| Default capacity | The value comes from `qd_plan_default_capacity`, the one copy of the rule. A plan never lowers it. |
+| Startup | One log line for the primary. An explicit `--capacity` that does not fit stops the start. A default that does not fit starts with a warning. |
+| Model switch | A plan past the working set less what the other lanes hold is refused with HTTP 503 before the active model is closed. |
+| `/v1/models` | `quench.memory` per LLM, from plans made at startup and on a background thread. |
+
+`--allow-overcommit` turns the refusals into warnings. `quench-server ... --plan` prints the plans for a set of server arguments and exits.
+
+The server asks for the plan of what it opens: its capacity, the family's chunk (or `--chunk` for Qwen4), the slot's KV format and DFlash2 folder, and `--no-dspark`. A profile from `quench-tune` can lower the chunk or change the MTP depth afterwards, which the plan does not see; a smaller chunk needs less scratch than planned.
+
+Three things stay as they were:
+
+- **Lane admission.** `src/server_lanes.c` still admits and evicts by `est_bytes` (1.25 times the safetensors bytes plus 0.5 GiB) against `--gpu-budget-gib` (32 GiB by default). On the live primary that estimate is 41.5 GiB against a 24.76 GiB plan, because it counts the 12 GiB of PLE tables that stay on disk. Replacing it would change which lanes stay resident together.
+- **A default that does not fit.** On a 32 GiB Mac the Qwen4 default of 65,536 positions plans to 22.09 GiB against a 21.33 GiB assumed working set, and 10,240 positions is the most that fits (8,192 with DFlash2; 4,096 and 1,024 with BF16 KV). The server keeps 65,536 and warns. Lowering the default to what fits was not adopted: it would change a context length the server has always given, on Macs whose limits are assumed.
+- **Models the planner will not plan.** A checkpoint whose adapter check refuses it, or a capacity past the planner's position limit, loads as before. A Gemma checkpoint whose `max_position_embeddings` is under 65,536 is one: the planner stops its default there, while the server opens 65,536.
 
 ## Adding a family's planner
 

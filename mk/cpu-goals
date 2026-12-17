@@ -50,4 +50,5 @@ model-family-test
 generate-options-test
 model-plan-test
 hardware-test
+server-plan-test
 studio-test

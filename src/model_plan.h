@@ -63,6 +63,18 @@ int qd_plan_eval(qd_plan_context *c, const qd_plan_options *options,
 
 typedef enum { QD_FIT_YES = 0, QD_FIT_TIGHT = 1, QD_FIT_NO = 2 } qd_fit;
 
+// The capacity quench-server gives a model when --capacity is omitted (the
+// one copy of that rule): the family's policy default, or for a tuned family
+// (Qwen4) with NVFP4 KV on a unified Apple 10 GPU what tune_context allows
+// for the safetensors sizes in directory plus dflash_dir (NULL or empty for
+// none). A NULL hw, as for --no-autotune and --optimize memory, keeps the
+// policy default. Reads file sizes only, so it also answers for a
+// checkpoint the planner cannot open, and it does not stop at the model's
+// position limit as a plan's own default does.
+uint32_t qd_plan_default_capacity(qd_arch arch, const char *directory,
+                                  const char *dflash_dir, int nvfp4,
+                                  const qd_hardware *hw);
+
 // How a plan fits Metal's working set, which already leaves a quarter to a
 // third of memory to macOS: YES within seven eighths of it, TIGHT in the
 // last eighth (little room for other GPU work such as the image lane), NO

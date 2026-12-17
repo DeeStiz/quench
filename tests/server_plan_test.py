@@ -1,0 +1,302 @@
+"""quench-server's memory planning on synthetic checkpoints and simulated Macs
+(no GPU): the default capacity, the startup and switch decisions, and with a
+second argument quench-server --plan itself.
+
+  server_plan_test.py build/server_plan_cli [build/quench-server]
+
+The checkpoints and Macs are those of tests/model_plan_test.py. A local Qwen4
+checkpoint, when present, pins the 131,072-position rule on real file sizes.
+"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import model_plan_test as mp  # takes argv[1], and skips the adapters' config checks
+
+CLI = mp.RUNNER
+SERVER = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else None
+GIB = 2**30
+QWEN4 = os.environ.get("QUENCH_TEST_QWEN4",
+                       str(Path.home() / ".quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"))
+DFLASH = os.environ.get("QUENCH_TEST_DFLASH",
+                        str(Path.home() / ".quench/models/Qwen4-35B-A3B-Dflash2"))
+
+
+def cli(model, *args, code=None, env=None):
+    r = subprocess.run([CLI, str(model), *map(str, args)], capture_output=True, text=True, env=env)
+    if code is not None:
+        assert r.returncode == code, (r.returncode, r.stdout, r.stderr)
+    return json.loads(r.stdout)
+
+
+class ServerPlan(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.q35 = self.root / "q35"
+        mp.write_model(self.q35, mp.QWEN35, [("language_model.w", "BF16", [64])])
+        self.nem = self.root / "nem"
+        mp.write_model(self.nem, mp.NEMOTRON, mp.TENSORS)
+        self.gem = self.root / "gem"
+        mp.write_model(self.gem, mp.GEMMA, mp.TENSORS)
+
+    def test_default_capacity_is_unchanged(self):
+        # Before the planner supplied it, a model without --capacity got its
+        # family's 65,536 on every Mac (tune_qwen4_capacity applied to Qwen4
+        # with NVFP4 KV only). The plan never changes that number: where it
+        # does not fit, the server warns and names the capacity that would.
+        lowered = 0
+        for model in (self.q35, self.nem, self.gem):
+            for gib in (4, 8, 12, 16, 24, 32, 64):
+                for family in ((), ("--gpu-family", 10), ("--gpu-family", 9)):
+                    for extra in ((), ("--no-tune",), ("--chunk", 512)):
+                        plan = cli(model, "--memory-gib", gib, *family, *extra, code=0)
+                        self.assertEqual(plan["capacity"], 65536, (model, gib))
+                        self.assertEqual(plan["capacity_source"], "default")
+                        if plan["planned"] and plan["verdict"] == "does not fit":
+                            lowered += 1
+                            self.assertEqual(plan["action"], "warn")
+                            self.assertLess(plan["max_capacity_tight"], 65536)
+                            self.assertIn("keeping the default 65536 positions", plan["message"])
+                        else:
+                            self.assertEqual(plan["action"], "load")
+                            self.assertNotIn("message", plan)
+        self.assertGreater(lowered, 0)  # Qwen3.5 at 65,536 positions on a 4 GiB Mac
+        # NVFP4 on a family without tuning is still its policy default.
+        self.assertEqual(cli(self.nem, "--kv-cache", "nvfp4", "--memory-gib", 64,
+                             "--gpu-family", 10)["capacity"], 65536)
+
+    def test_plan_is_the_one_quench_check_makes(self):
+        # Same options, same bytes: the server plans with the planner, not a copy.
+        quench = CLI.parent / "quench"
+        if not quench.exists():
+            self.skipTest("no build/quench beside the CLI")
+        for model, args in ((self.q35, ("--capacity", 4096)), (self.q35, ()),
+                            (self.nem, ("--chunk", 512)), (self.nem, ("--kv-cache", "nvfp4"))):
+            got = cli(model, *args, "--memory-gib", 16)
+            # Only tuned families (Qwen4) take the server's --chunk.
+            check = [a for a in map(str, args)]
+            if "--chunk" in check:
+                check = []
+            r = subprocess.run([quench, "check", str(model), *check, "--memory-gib", "16",
+                                "--json"], capture_output=True, text=True)
+            want = json.loads(r.stdout)
+            for key in ("capacity", "chunk", "kv", "drafts", "total", "weights", "state",
+                        "kv_bytes", "scratch", "max_capacity_fits", "max_capacity_tight"):
+                self.assertEqual(got[key], want[key], (model, args, key))
+            self.assertEqual(got["verdict"], want["fit"])
+            self.assertEqual(got["memory"], {
+                "planned_bytes": want["total"], "working_set_bytes": 16 * GIB // 3 * 2,
+                "verdict": want["fit"], "max_capacity_fits": want["max_capacity_fits"],
+                "max_capacity_tight": want["max_capacity_tight"]})
+
+    def test_explicit_capacity_that_cannot_fit(self):
+        mac = ("--memory-gib", 4)
+        default = cli(self.q35, *mac, code=0)
+        self.assertEqual((default["action"], default["verdict"]), ("warn", "does not fit"))
+        tight = default["max_capacity_tight"]
+        self.assertGreater(tight, 0)
+        plan = cli(self.q35, "--name", "small", "--capacity", 65536, *mac, code=1)
+        self.assertEqual((plan["action"], plan["capacity_source"]), ("refuse", "explicit"))
+        self.assertEqual(plan["shortfall"], plan["total"] - plan["working_set"])
+        self.assertIn("small does not fit", plan["message"])
+        self.assertIn(f"up to {tight} positions fit (--capacity small={tight})", plan["message"])
+        self.assertIn("--allow-overcommit", plan["message"])
+        # The override loads it with a warning; the named capacity fits.
+        plan = cli(self.q35, "--capacity", 65536, "--allow-overcommit", *mac, code=0)
+        self.assertEqual(plan["action"], "warn")
+        self.assertIn("--allow-overcommit lets it load", plan["message"])
+        plan = cli(self.q35, "--capacity", tight, *mac, code=0)
+        self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
+        plan = cli(self.q35, "--capacity", default["max_capacity_fits"], *mac, code=0)
+        self.assertEqual((plan["action"], plan["verdict"]), ("load", "fits"))
+        self.assertIn(": fits; up to", plan["line"])
+        self.assertIn("GiB GPU working set (weights", plan["line"])
+
+    def test_switch_counts_other_lanes(self):
+        mac = ("--memory-gib", 16, "--switch")  # working set 10.67 GiB
+        alone = cli(self.q35, *mac, code=0)
+        self.assertEqual((alone["action"], alone["verdict"]), ("load", "fits"))
+        beside = cli(self.q35, *mac, "--resident-gib", 9, code=1)
+        self.assertEqual((beside["action"], beside["fit"]), ("refuse", "does not fit"))
+        self.assertEqual(beside["verdict"], "fits")  # alone it would
+        self.assertEqual(beside["available"], alone["working_set"] - 9 * GIB)
+        self.assertEqual(beside["shortfall"], alone["total"] - beside["available"])
+        self.assertIn("(other lanes hold 9.00 GiB)", beside["message"])
+        # A default capacity that cannot fit is refused on a switch too.
+        plan = cli(self.q35, "--memory-gib", 4, "--switch", code=1)
+        self.assertEqual((plan["action"], plan["capacity"]), ("refuse", 65536))
+        plan = cli(self.q35, "--memory-gib", 4, "--switch", "--allow-overcommit", code=0)
+        self.assertEqual(plan["action"], "warn")
+
+    def test_unplannable_models_load_as_before(self):
+        # No family, a capacity past the model's positions, an option the
+        # planner rejects and a checkpoint its adapter check refuses: no plan,
+        # no refusal, and the capacity the server always used.
+        odd = self.root / "odd"
+        mp.write_model(odd, {"model_type": "llama"}, mp.TENSORS)
+        plan = cli(odd, "--memory-gib", 4, code=0)
+        self.assertEqual((plan["planned"], plan["action"], plan["capacity"]), (False, "load", 65536))
+        self.assertEqual(plan["architecture"], "unknown")
+        # Gemma's planner stops at max_position_embeddings (32,768 here); the
+        # server has always opened 65,536.
+        plan = cli(self.gem, "--memory-gib", 64, code=0)
+        self.assertEqual((plan["planned"], plan["action"], plan["capacity"]), (False, "load", 65536))
+        self.assertIn("32768 positions", plan["note"])
+        self.assertIn("none (", plan["line"])
+        self.assertNotIn("memory", plan)
+        plan = cli(self.gem, "--capacity", 32768, "--memory-gib", 64, code=0)
+        self.assertTrue(plan["planned"])
+        plan = cli(self.nem, "--dflash", self.root, "--memory-gib", 64, code=0)
+        self.assertFalse(plan["planned"])
+        env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
+        plan = cli(self.nem, "--memory-gib", 512, code=0, env=env)
+        self.assertEqual((plan["planned"], plan["action"]), (False, "load"))
+        self.assertIn("would refuse", plan["note"])
+
+    def test_qwen4_default_follows_the_earlier_rule(self):
+        if not Path(QWEN4, "config.json").exists():
+            self.skipTest("no Qwen4 checkpoint (set QUENCH_TEST_QWEN4)")
+        big = ("--memory-gib", 64, "--gpu-family", 10)
+        self.assertEqual(cli(QWEN4, *big, "--kv-cache", "nvfp4")["capacity"], 131072)
+        self.assertEqual(cli(QWEN4, *big, "--kv-cache", "bf16")["capacity"], 65536)
+        self.assertEqual(cli(QWEN4, *big, "--kv-cache", "nvfp4", "--no-tune")["capacity"], 65536)
+        self.assertEqual(cli(QWEN4, "--memory-gib", 64, "--kv-cache", "nvfp4")["capacity"], 65536)
+        # A 32 GiB Mac keeps 65,536 (weights > working set - 3 GiB) although
+        # the plan says it does not fit there: a warning, never a smaller default.
+        plan = cli(QWEN4, "--memory-gib", 32, "--gpu-family", 10, "--kv-cache", "nvfp4", code=0)
+        self.assertEqual((plan["capacity"], plan["action"], plan["verdict"]),
+                         (65536, "warn", "does not fit"))
+        self.assertLess(plan["max_capacity_tight"], 65536)
+        if Path(DFLASH, "config.json").exists():
+            plan = cli(QWEN4, *big, "--kv-cache", "nvfp4", "--dflash", DFLASH, "--chunk", 2048)
+            self.assertEqual((plan["capacity"], plan["drafts"]), (131072, "dflash2"))
+            # An explicit capacity is planned as given and fits on 48 GiB.
+            plan = cli(QWEN4, "--memory-gib", 48, "--gpu-family", 10, "--capacity", 131072,
+                       "--dflash", DFLASH, "--chunk", 2048, code=0)
+            self.assertEqual((plan["action"], plan["verdict"], plan["kv"]), ("load", "fits", "bf16"))
+
+
+@unittest.skipUnless(SERVER, "no quench-server binary given")
+class ServerPlanFlag(unittest.TestCase):
+    """quench-server --plan resolves its arguments as a real start does and
+    exits before any model, lane or stage device is opened."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.q35 = self.root / "q35"
+        mp.write_model(self.q35, mp.QWEN35, [("language_model.w", "BF16", [64])])
+        self.nem = self.root / "nem"
+        mp.write_model(self.nem, mp.NEMOTRON, mp.TENSORS)
+
+    def server(self, *args, env=None):
+        r = subprocess.run([SERVER, *map(str, args)], capture_output=True, text=True, env=env,
+                           timeout=60)
+        return (json.loads(r.stdout) if r.stdout.strip() else None), r
+
+    def test_plan_lists_every_llm(self):
+        mac = ("--plan", "--plan-memory-gib", 16, "--plan-gpu-family", 10)
+        out, r = self.server(self.q35, "--model-name", "main", "--alt-model", f"side={self.nem}",
+                             "--capacity", "main=8192", "--kv-cache", "side=nvfp4",
+                             "--chunk", 512, *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(out["starts"])
+        self.assertEqual(out["hardware"]["working_set"], 16 * GIB // 3 * 2)
+        self.assertEqual(out["hardware"]["apple_family"], 10)
+        main, side = out["models"]
+        self.assertEqual((main["id"], main["role"], side["id"], side["role"]),
+                         ("main", "primary", "side", "alternate"))
+        # The same plans the portable CLI makes for the same settings.
+        want_main = cli(self.q35, "--name", "main", "--capacity", 8192, "--chunk", 512,
+                        "--memory-gib", 16, "--gpu-family", 10)
+        want_side = cli(self.nem, "--name", "side", "--kv-cache", "nvfp4", "--chunk", 512,
+                        "--memory-gib", 16, "--gpu-family", 10, "--switch")
+        for got, want in ((main, want_main), (side, want_side)):
+            for key in ("capacity", "capacity_source", "planned", "chunk", "kv", "drafts",
+                        "total", "weights", "kv_bytes", "scratch", "verdict", "action",
+                        "max_capacity_fits", "max_capacity_tight", "architecture"):
+                self.assertEqual(got[key], want[key], (got["id"], key))
+        self.assertEqual((main["capacity_source"], side["capacity_source"]),
+                         ("explicit", "default"))
+        self.assertEqual((main["chunk"], side["chunk"]), (2048, 2048))  # --chunk is Qwen4's
+        self.assertEqual(side["kv"], "nvfp4")
+        # One log line per model, as at startup.
+        self.assertIn("memory plan for main: ", r.stderr)
+        self.assertIn("at 8192 positions, chunk 2048, KV bf16, drafts none: fits", r.stderr)
+        self.assertIn("memory plan for side: ", r.stderr)
+
+    def test_refusals_and_the_override(self):
+        mac = ("--plan", "--plan-memory-gib", 4)
+        # The default capacity does not fit on 4 GiB: kept, with a warning.
+        out, r = self.server(self.q35, *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((out["starts"], out["models"][0]["action"],
+                          out["models"][0]["capacity"]), (True, "warn", 65536))
+        self.assertIn("warning: q35 does not fit", r.stderr)
+        # An explicit one stops the start.
+        out, r = self.server(self.q35, "--capacity", 65536, *mac)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual((out["starts"], out["models"][0]["action"]), (False, "refuse"))
+        self.assertIn("q35 does not fit: it needs", r.stderr)
+        self.assertNotIn("warning: q35", r.stderr)
+        out, r = self.server(self.q35, "--capacity", 65536, "--allow-overcommit", *mac)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual((out["starts"], out["allow_overcommit"], out["models"][0]["action"]),
+                         (True, True, "warn"))
+        # An alternate that cannot fit never stops the start; a switch refuses it.
+        out, r = self.server(self.nem, "--alt-model", f"big={self.q35}", "--capacity",
+                             "big=131072", *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([m["action"] for m in out["models"]], ["load", "refuse"])
+        self.assertIn("warning: big does not fit", r.stderr)
+
+    def test_plan_options_need_plan(self):
+        _, r = self.server(self.q35, "--plan-memory-gib", 16)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("require --plan", r.stderr)
+        _, r = self.server(self.q35, "--plan", "--plan-memory-gib", "0")
+        self.assertEqual(r.returncode, 2)
+
+    def test_this_mac_and_unreadable_alternates(self):
+        missing = self.root / "missing"
+        out, r = self.server(self.nem, "--alt-model", f"gone={missing}", "--plan")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(out["hardware_known"])
+        self.assertTrue(out["hardware"]["measured"])
+        self.assertGreater(out["hardware"]["working_set"], 0)
+        gone = out["models"][1]
+        self.assertEqual((gone["planned"], gone["action"], gone["capacity"]), (False, "load", 65536))
+
+    def test_qwen4_live_settings(self):
+        if not (Path(QWEN4, "config.json").exists() and Path(DFLASH, "config.json").exists()):
+            self.skipTest("no Qwen4 and DFlash2 checkpoints")
+        mac = ("--plan", "--plan-memory-gib", 64, "--plan-gpu-family", 10)
+        # A named BF16 primary with an explicit capacity beside the global NVFP4
+        # default, and the same checkpoint as an NVFP4 alternate without one.
+        out, r = self.server(QWEN4, "--model-name", "main", "--kv-cache", "nvfp4", "--dflash",
+                             DFLASH, "--alt-model", f"alt={QWEN4}", "--alt-dflash",
+                             f"alt={DFLASH}", "--kv-cache", "main=bf16", "--capacity",
+                             "main=131072", "--chunk", 2048, *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        main, alt = out["models"]
+        self.assertEqual((main["capacity"], main["capacity_source"], main["kv"], main["drafts"],
+                          main["verdict"]), (131072, "explicit", "bf16", "dflash2", "fits"))
+        self.assertEqual((alt["capacity"], alt["capacity_source"], alt["kv"], alt["drafts"]),
+                         (131072, "default", "nvfp4", "dflash2"))
+        self.assertGreater(main["kv_bytes"], alt["kv_bytes"])
+        for flag in ("--no-autotune", ("--optimize", "memory")):
+            flag = (flag,) if isinstance(flag, str) else flag
+            out, r = self.server(QWEN4, "--kv-cache", "nvfp4", *flag, *mac)
+            self.assertEqual(out["models"][0]["capacity"], 65536, flag)
+
+
+if __name__ == "__main__":
+    unittest.main()

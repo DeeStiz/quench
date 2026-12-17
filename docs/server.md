@@ -28,6 +28,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--video-model [NAME=]DIR` | none | Register up to two LTX-2.5 checkpoints on `QL_LANE_VIDEO` (`POST /v1/videos/generations`, `256`–`768`, default `768×512`, `1`–`4 s`, `mlx-q6` default, `quality` presets, `image_b64` I2V, one-shot `init_image` via FLUX.2 Klein, and 48 kHz stereo audio via `quench-media` subprocess) |
 | `--image-staged` | resident on | Release FLUX.2 Klein safetensors stages after each image instead of keeping them resident in RAM (~9 GiB peak vs ~16.4 GiB resident) |
 | `--gpu-budget-gib GIB` | 32 | Shared GPU working-set budget across the LLM, image, and video lanes; lanes run simultaneously when their combined estimate fits and auto-evict idle conflicting lanes when exceeded (`0` forces strict mutual exclusion) |
+| `--allow-overcommit` | off | Load a model whose [memory plan](#memory-planning) does not fit, with a warning, instead of refusing it |
+| `--plan` | off | Print every LLM's memory plan and the startup decision as JSON, then exit without opening a model. `--plan-memory-gib G` and `--plan-gpu-family N` plan for another Mac |
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
@@ -65,6 +67,40 @@ enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
 
 For the [oQ3h and oQ4h comparison](trellis.md), run either Qwen4 checkpoint as a standalone primary with BF16 KV. A registered alternate needs its own `--alt-dflash` setting and a named BF16 override when the global KV setting is NVFP4.
 
+### Memory planning
+
+The server plans each LLM with the [memory planner](memory-planning.md) behind `quench check`, using the capacity, chunk, KV format and drafts it opens the model with. Plans read `config.json` and the safetensors headers only ([`src/server_plan.c`](../src/server_plan.c)).
+
+- **Startup.** Before anything is opened the log gets one line for the primary:
+
+  ```
+  memory plan for Qwen4-35B-A3B-abliterated-oQ4-mtp: 24.76 GiB of a 37.44 GiB GPU working set (weights 19.66, drafts 0.50, state 0.35, KV 2.97, scratch 1.28) at 131072 positions, chunk 2048, KV bf16, drafts dflash2: fits; up to 131072 positions fit
+  ```
+
+- **An explicit `--capacity` that does not fit stops the start.** The message gives the shortfall and the longest context that fits. Exit status is 1.
+- **The default capacity never changes.** It is 65,536, or 131,072 for [eligible Qwen4 with NVFP4 KV](tuning.md#context-capacity). When the plan says it does not fit, the server warns, names the capacity that would, and starts as before.
+- **A switch is refused before anything is closed.** The plan is compared with the GPU working set less what the image and video lanes hold after the lane coordinator's own evictions. When it does not fit, the request gets HTTP 503 with `"code": "insufficient_memory"` and the shortfall in the message. The active model keeps serving. Reloading the model that was already active is not checked.
+- **`--allow-overcommit`** turns both refusals into warnings. Metal's working set is a recommendation, and the Qwen4 plan runs up to 2.4% high at long contexts, so a refusal near the limit may be loadable.
+- **A model without a plan loads as before**: an unknown family, a checkpoint the adapter's own check refuses, a capacity past the positions the planner allows, or a Mac whose memory cannot be read. The startup line then reads `memory plan for NAME: none (reason)`.
+
+Each LLM in `/v1/models` has `quench.memory` once it has been planned:
+
+```json
+"memory": {"planned_bytes": 26586103808, "working_set_bytes": 40200896512, "verdict": "fits",
+           "max_capacity_fits": 131072, "max_capacity_tight": 131072}
+```
+
+`verdict` is `fits`, `tight` or `does not fit` against the working set alone, as in `quench check`. The primary is planned at startup and the alternates on a background thread right after, so the endpoint only reads cached values. An entry without a plan has no `memory` object.
+
+The lane coordinator still admits and evicts lanes by its own estimate (1.25 times the safetensors bytes plus 0.5 GiB) against `--gpu-budget-gib`. The plan does not replace that estimate.
+
+`quench-server MODEL ... --plan` takes the same arguments as a real start and prints the plans without opening a model, lane or stage device. It reads this Mac's limits from the Metal device, as `quench check` does. Exit status is 1 when the server would refuse to start.
+
+```sh
+build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash Qwen4-35B-A3B-Dflash2 --capacity 131072 --plan
+build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-gpu-family 10
+```
+
 ### Local service
 
 The local configuration registers 13 models across five lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media lanes (`flux2-klein`, `supertonic`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
@@ -90,6 +126,8 @@ The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 global NVFP4 setting and parking budget for the primary and both trellis exports. Their
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
+Every model in this configuration [plans](#memory-planning) as "fits" on the 48 GiB M5 Max;
+the primary's startup line is the example there.
 
 The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
 
@@ -113,7 +151,7 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
 - `GET /health` reports service health.
-- `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`.
+- `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
 - `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention.
@@ -181,13 +219,13 @@ curl -fsS http://127.0.0.1:8090/v1/models/load \
 
 This Quench extension blocks until the switch finishes. The response includes the active catalog entry in `model`, a boolean `changed` and server-side `load_s` in seconds. Selecting the active ID again preserves the conversation cache. A different ID evicts it. Requests remain serial and another client can switch again, so include the intended model ID in the chat request too.
 
-Supply exactly one `model` field with a nonempty string. Malformed bodies return 400. Unknown IDs always return 404, even with chat fallback enabled. A load failure returns 500. [Switch measurements](adapter-qualification.md#explicit-model-selection) include both the load and the following request.
+Supply exactly one `model` field with a nonempty string. Malformed bodies return 400. Unknown IDs always return 404, even with chat fallback enabled. A load failure returns 500. A model whose [memory plan](#memory-planning) does not fit returns 503 (`insufficient_memory`) and leaves the active model loaded; a chat request naming it gets the same error. [Switch measurements](adapter-qualification.md#explicit-model-selection) include both the load and the following request.
 
 The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
 
 Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode`, which reports the loaded configuration. For example, an Inkling adapter can support DSpark without a sidecar installed.
 
-Only the primary loads at startup. On a switch the server opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
+Only the primary loads at startup. On a switch the server checks the new model's memory plan, opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
 
 ### Messages and replies
 
@@ -439,6 +477,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make provider-policy-test` | CPU checks for the table-driven per-family policy defaults, thinking/effort rules and model-specific validations in `src/provider_policy.c` |
 | `make model-family-test` | CPU checks that every family in `src/model_family.c` is detected only from its own `config.json` shapes and has its policy and chat rows |
 | `make generate-options-test` | CPU checks of `quench-generate`'s per-family draft defaults and option validation (`src/generate_options.c`) |
+| `make server-plan-test` | CPU checks of the [memory decisions](#memory-planning): what loads, warns or is refused at startup and on a switch, the default capacity against the earlier rule on simulated Macs, and `quench-server --plan` on synthetic checkpoints (the first two also run in `make portable-test`) |
 | `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c` & `src/server_media.c`: simultaneous within-budget overlap, 3-lane video eviction, solo oversize admission, keep-warm locking, base64 codec, multipart WAV parsing, and CoreGraphics I2V image normalization |
 | `make voice-lane-test` | CPU check for `build/quench_voice_lane.dylib` ABI (pass `TTS_DIR ASR_DIR` for live Supertonic → Qwen3-ASR CPU round-trip) |
 | `quench-build gpu --consumers-paused -- python3.15 tests/multimodal_server_test.py` | Exclusive GPU test verifying 3-way simultaneous chat + image + voice (TTS→ASR), tiled 2K (`2048×2048`) FLUX.2 Klein, and LTX-2.5 two-stage video with auto-eviction and LLM reload |
