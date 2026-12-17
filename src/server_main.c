@@ -96,6 +96,7 @@ typedef struct {
 
 typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
+  const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
   model_slot models[MAX_MODELS];
   media_slot image_models[MAX_IMAGE_MODELS];
   media_slot tts_models[MAX_VOICE_MODELS];
@@ -803,6 +804,15 @@ typedef struct {
   qi_lane_api image_api;
   qi_engine *image_engines[MAX_IMAGE_MODELS];
   qv_voice_lane_api voice_api;
+  // GPU speech (Qwen3-TTS) yields to image and video work: a heavy request
+  // waits for running speech and holds new speech back until it releases.
+  pthread_mutex_t speech_mu;
+  pthread_cond_t speech_cv;
+  uint32_t speech_active, heavy_active;
+  // A chat engine load and a cold speech engine load never overlap, so each
+  // admission sees the other's memory.
+  uint32_t chat_loading, speech_loading;
+  int decision_drained; // acquire_decision unloaded speech (heavy_end on release)
   qv_tts *tts_engines[MAX_VOICE_MODELS];
   qv_asr *asr_engines[MAX_VOICE_MODELS];
   char media_bin[PATH_MAX];
@@ -900,14 +910,43 @@ static void evict_llm_lane(void *ctx) {
   say("evicted LLM lane (%s) for GPU handoff", name);
 }
 
+static uint64_t speech_resident(server *s);
+static void chat_load_begin(server *s);
+static void chat_load_end(server *s);
+static void heavy_begin(server *s);
+static void heavy_end(server *s);
+
+// Decision on Metal allocates like a chat engine: no cold speech load may
+// overlap it, and resident GPU speech is unloaded when both would not fit
+// the working set beside the other lanes. Decision requests are serialized
+// by their lane, so one flag records the drain.
 static void acquire_decision(void *ctx, size_t bytes) {
   server *s = ctx;
+  chat_load_begin(s);
   ql_acquire(&s->lanes, QL_LANE_DECISION, bytes);
+  uint64_t speech = speech_resident(s), ws = s->hardware.working_set;
+  if (speech && ws) {
+    ql_snapshot snap;
+    ql_get_snapshot(&s->lanes, &snap);
+    uint64_t other = 0;
+    for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
+      if (lane != QL_LANE_DECISION)
+        other += snap.lanes[lane].resident_bytes;
+    if (bytes + speech + other > ws) {
+      heavy_begin(s);
+      s->decision_drained = 1;
+    }
+  }
 }
 
 static void release_decision(void *ctx, size_t bytes) {
   server *s = ctx;
   ql_release(&s->lanes, QL_LANE_DECISION, bytes, bytes > 0);
+  if (s->decision_drained) {
+    s->decision_drained = 0;
+    heavy_end(s);
+  }
+  chat_load_end(s);
 }
 
 static void evict_decision(void *ctx) {
@@ -1011,14 +1050,135 @@ static int tokenizer_mismatch(const model_slot *m, const qt_tokenizer *t,
   return -1;
 }
 
+static const char *tts_device(server *s, const qv_tts *t) {
+  return s->voice_api.tts_device && t ? s->voice_api.tts_device(t) : "cpu";
+}
+
+// Before an image or video lane loads: hold new GPU speech back, wait for
+// running speech, then unload Qwen3-TTS engines (they reload on the next
+// speech request once every heavy request has called heavy_end).
+static void heavy_begin(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  ++s->heavy_active;
+  while (s->speech_active)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  pthread_mutex_unlock(&s->speech_mu);
+  if (!s->voice_api.tts_unload)
+    return;
+  for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
+    if (s->tts_engines[i] && s->voice_api.tts_unload(s->tts_engines[i]))
+      say("unloaded %s for a GPU lane", s->cfg->tts_models[i].name);
+}
+
+static void heavy_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->heavy_active;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+// Returns cold: the engine is not loaded, so this request will allocate it.
+// Only heavy_begin unloads engines, and it waits for active speech, so an
+// engine seen loaded here stays loaded for the request.
+static int speech_begin(server *s, qv_tts *engine) {
+  pthread_mutex_lock(&s->speech_mu);
+  int cold;
+  for (;;) {
+    cold = s->voice_api.tts_resident_bytes && !s->voice_api.tts_resident_bytes(engine);
+    if (!s->heavy_active && !(cold && s->chat_loading))
+      break;
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  }
+  ++s->speech_active;
+  s->speech_loading += cold != 0;
+  pthread_mutex_unlock(&s->speech_mu);
+  return cold;
+}
+
+static void speech_end(server *s, int cold) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->speech_active;
+  s->speech_loading -= cold != 0;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void chat_load_begin(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  ++s->chat_loading;
+  while (s->speech_loading)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void chat_load_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->chat_loading;
+  pthread_cond_broadcast(&s->speech_cv);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+// Metal bytes the Qwen3-TTS engines hold now (outside the lane coordinator).
+static uint64_t speech_resident(server *s) {
+  uint64_t bytes = 0;
+  for (uint32_t i = 0; s->voice_api.tts_resident_bytes && i < s->cfg->tts_model_count; ++i)
+    if (s->tts_engines[i])
+      bytes += s->voice_api.tts_resident_bytes(s->tts_engines[i]);
+  return bytes;
+}
+
+// The plan decision for chat slot idx beside the other lanes. When it would
+// not load cleanly beside resident GPU speech, drain and unload speech first
+// (*drained: the caller must heavy_end once the new engine is open).
+static void chat_fit(server *s, uint32_t idx, qs_model_plan *plan, qs_decision *fit,
+                     int *drained) {
+  ql_snapshot snap;
+  slot_plan(s, idx, plan);
+  ql_get_snapshot(&s->lanes, &snap);
+  uint64_t resident = 0;
+  for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
+    if (lane != QL_LANE_LLM)
+      resident += snap.lanes[lane].resident_bytes;
+  uint64_t speech = speech_resident(s);
+  qs_decide(plan, &s->hardware, resident + speech, 0, s->cfg->allow_overcommit, fit);
+  if (speech && fit->action != QS_LOAD && !*drained) {
+    heavy_begin(s);
+    *drained = 1;
+    qs_decide(plan, &s->hardware, resident + speech_resident(s), 0, s->cfg->allow_overcommit,
+              fit);
+  }
+}
+
+static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
+                             size_t err_size);
+
 // Makes slot idx the active model. 0, -1 when it cannot be loaded, or -2
 // when its memory plan does not fit and nothing was closed.
 static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
   if (idx == s->active && s->engine && s->tokenizer)
     return 0;
+  int drained = 0;
+  chat_load_begin(s);
+  int rc = switch_model_held(s, idx, &drained, error, err_size);
+  chat_load_end(s);
+  if (drained)
+    heavy_end(s);
+  return rc;
+}
+
+static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
+                             size_t err_size) {
+  if (idx == s->active && s->engine && s->tokenizer)
+    return 0;
   // Fast reload of the same model after GPU-budget eviction (tokenizer still held).
   if (idx == s->active && !s->engine && s->tokenizer) {
     double t0 = now();
+    // It fit when it first loaded; GPU speech loaded since may not leave room.
+    if (speech_resident(s)) {
+      qs_model_plan plan;
+      qs_decision fit;
+      chat_fit(s, idx, &plan, &fit, drained);
+    }
     if (reopen(s)) {
       snprintf(error, err_size, "cannot reload model %s", s->cfg->models[idx].name);
       return -1;
@@ -1044,16 +1204,10 @@ static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
     // other lanes hold is refused while the current one keeps serving. The
     // caller holds the LLM lane, so the coordinator has already evicted what
     // its budget does not allow beside this model.
+    // GPU speech counts too; chat_fit unloads it when it is in the way.
     qs_model_plan plan;
     qs_decision fit;
-    ql_snapshot snap;
-    slot_plan(s, idx, &plan);
-    ql_get_snapshot(&s->lanes, &snap);
-    uint64_t resident = 0;
-    for (int lane = 0; lane < QL_LANE_COUNT; ++lane)
-      if (lane != QL_LANE_LLM)
-        resident += snap.lanes[lane].resident_bytes;
-    qs_decide(&plan, &s->hardware, resident, 0, s->cfg->allow_overcommit, &fit);
+    chat_fit(s, idx, &plan, &fit, drained);
     if (fit.action == QS_REFUSE) {
       snprintf(error, err_size, "%s", fit.message);
       say("refused: %s", fit.message);
@@ -1577,6 +1731,7 @@ static int parse_size_str(const char *s, int min_v, int max_v, int mult, int *w,
   return 0;
 }
 
+
 static void images_generations(server *s, connection *c, const request *r) {
   if (!s->cfg->image_model_count || !s->image_api.generate_png) {
     respond_error(c, 404, "invalid_request_error", "no_image_model",
@@ -1678,6 +1833,7 @@ static void images_generations(server *s, connection *c, const request *r) {
   uint64_t req_est = base_est + (((uint64_t)w * (uint64_t)h > (1024ull * 1024ull))
                                      ? (8ull << 30)
                                      : 0);
+  heavy_begin(s);
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
@@ -1685,6 +1841,7 @@ static void images_generations(server *s, connection *c, const request *r) {
   progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
   ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
+  heavy_end(s);
   json_decref(body);
 
   if (rc) {
@@ -1786,6 +1943,7 @@ static void images_edits(server *s, connection *c, const request *r) {
   qi_engine *eng = s->image_engines[slot];
   uint64_t base_est = s->image_api.estimated_bytes(eng);
   uint64_t req_est = base_est + (4ull << 30);
+  heavy_begin(s);
   int overlapped = ql_acquire(&s->lanes, QL_LANE_IMAGE, req_est);
   qi_result qres = {0};
   char error[512] = {0};
@@ -1793,6 +1951,7 @@ static void images_edits(server *s, connection *c, const request *r) {
   progress_finish(r->request_id);
   int still_loaded = s->image_api.is_loaded(eng);
   ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0, still_loaded);
+  heavy_end(s);
   free(parts);
 
   if (rc) {
@@ -1849,6 +2008,7 @@ static void audio_speech(server *s, connection *c, const request *r) {
     return;
   }
   const char *requested = json_string_value(json_object_get(body, "model"));
+  const char *voice = json_string_value(json_object_get(body, "voice"));
   uint32_t slot = 0;
   if (requested && *requested) {
     int idx = find_media_slot(s->cfg->tts_models, s->cfg->tts_model_count, requested);
@@ -1873,18 +2033,31 @@ static void audio_speech(server *s, connection *c, const request *r) {
     as_json = !strcmp(fmt, "b64_json");
   }
 
-  // Runs 100% on CPU (ONNX Runtime) — zero GPU lane contention.
+  // Supertonic runs on the CPU. Qwen3-TTS runs its talker on Metal beside
+  // the chat lane: it loads only when the process's Metal allocations leave
+  // room (otherwise 503) and waits while image or video work holds the GPU
+  // (heavy_begin unloads it).
+  qv_tts *engine = s->tts_engines[slot];
+  const char *device = tts_device(s, engine);
   progress_start(r->request_id, "Synthesizing speech");
   progress_cb("Synthesizing speech", 0, 0, 0.25f, (void *)r->request_id);
   qv_tts_result tres = {0};
   char error[512] = {0};
-  int rc = s->voice_api.tts_synthesize_wav(s->tts_engines[slot], input, &tres,
-                                           error, sizeof error);
+  // Supertonic has one voice: OpenAI clients send names such as "alloy".
+  int native = !strcmp(device, "metal");
+  int cold = native ? speech_begin(s, engine) : 0;
+  int rc = s->voice_api.tts_synthesize_voice_wav
+               ? s->voice_api.tts_synthesize_voice_wav(engine, input, native ? voice : NULL,
+                                                       &tres, error, sizeof error)
+               : s->voice_api.tts_synthesize_wav(engine, input, &tres, error, sizeof error);
+  if (native)
+    speech_end(s, cold);
   progress_finish(r->request_id);
   json_decref(body);
   if (rc) {
     say("tts request failed: %s", error);
-    respond_error(c, 500, "server_error", NULL,
+    int status = rc == QV_TTS_NO_MEMORY ? 503 : rc == QV_TTS_BAD_REQUEST ? 400 : 500;
+    respond_error(c, status, status == 500 ? "server_error" : "invalid_request_error", NULL,
                   error[0] ? error : "speech synthesis failed");
     return;
   }
@@ -1904,9 +2077,9 @@ static void audio_speech(server *s, connection *c, const request *r) {
   } else {
     respond(c, 200, "audio/wav", (const char *)tres.wav_data, tres.wav_len);
   }
-  say("tts %s %.2fs audio in %.2fs (%zu bytes WAV, cpu)",
+  say("tts %s %.2fs audio in %.2fs (%zu bytes WAV, %s)",
       s->cfg->tts_models[slot].name, tres.duration_s, tres.total_s,
-      tres.wav_len);
+      tres.wav_len, device);
   s->voice_api.tts_result_free(&tres);
 }
 
@@ -2298,12 +2471,14 @@ static void videos_generations(server *s, connection *c, const request *r) {
     };
     qi_engine *ieng = s->image_engines[img_slot];
     uint64_t base_est = s->image_api.estimated_bytes(ieng);
+    heavy_begin(s);
     ql_acquire(&s->lanes, QL_LANE_IMAGE, base_est);
     qi_result qres = {0};
     int irc = s->image_api.generate_png(ieng, &qreq, &qres, error, sizeof error);
     int still_loaded = s->image_api.is_loaded(ieng);
     ql_release(&s->lanes, QL_LANE_IMAGE, still_loaded ? base_est : 0,
                still_loaded);
+    heavy_end(s);
     if (irc) {
       progress_finish(r->request_id);
       json_decref(body);
@@ -2359,6 +2534,7 @@ static void videos_generations(server *s, connection *c, const request *r) {
   uint64_t vid_est = (!strcmp(sampler, "mlx-q6") || !strcmp(sampler, "mlx-mixed"))
                          ? (34ull << 30)
                          : (28ull << 30);
+  heavy_begin(s);
   ql_acquire(&s->lanes, QL_LANE_VIDEO, vid_est);
   qm_video_result vres = {0};
   int rc = qm_video_generate(&vreq, &vres, error, sizeof error);
@@ -2366,6 +2542,7 @@ static void videos_generations(server *s, connection *c, const request *r) {
     unlink(tmp_i2v);
   progress_finish(r->request_id);
   ql_release(&s->lanes, QL_LANE_VIDEO, 0, 0);
+  heavy_end(s);
   json_decref(body);
 
   if (rc) {
@@ -2529,9 +2706,18 @@ static json_t *image_model_json(server *s, uint32_t i) {
 static json_t *tts_model_json(server *s, uint32_t i) {
   const media_slot *m = &s->cfg->tts_models[i];
   json_t *caps = json_pack("[s]", "audio_speech");
-  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", "supertonic2",
-                           "lane", "tts", "device", "cpu", "capabilities", caps,
-                           "active", s->tts_engines[i] != NULL);
+  const qv_tts *t = s->tts_engines[i];
+  const char *arch = s->voice_api.tts_architecture && t ? s->voice_api.tts_architecture(t)
+                                                        : "supertonic2";
+  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", arch, "lane", "tts",
+                           "device", tts_device(s, t), "capabilities", caps, "active", t != NULL);
+  if (s->voice_api.tts_resident_bytes && t && !strcmp(tts_device(s, t), "metal")) {
+    json_object_set_new(meta, "resident_gib",
+                        json_real((double)s->voice_api.tts_resident_bytes(s->tts_engines[i]) /
+                                  (double)(1ull << 30)));
+    json_object_set_new(meta, "planned_gib",
+                        json_real((double)s->voice_api.tts_planned_bytes(t) / (double)(1ull << 30)));
+  }
   return json_pack("{s:s,s:s,s:i,s:s,s:o}", "id", m->name, "object", "model",
                    "created", 0, "owned_by", "quench", "quench", meta);
 }
@@ -2864,7 +3050,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -3201,6 +3387,8 @@ int main(int argc, char **argv) {
       cfg.image_lane_lib = value;
     } else if (!strcmp(a, "--voice-lane-lib")) {
       cfg.voice_lane_lib = value;
+    } else if (!strcmp(a, "--tts-voice")) {
+      cfg.tts_voice = value;
     } else if (!strcmp(a, "--media-bin")) {
       cfg.media_bin = value;
     } else if (!strcmp(a, "--api-key"))
@@ -3434,6 +3622,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot initialize lane coordinator\n");
     return 1;
   }
+  pthread_mutex_init(&s.speech_mu, NULL);
+  pthread_cond_init(&s.speech_cv, NULL);
   ql_set_evict(&s.lanes, QL_LANE_LLM, evict_llm_lane, &s);
   ql_set_evict(&s.lanes, QL_LANE_DECISION, evict_decision, &s);
   ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
@@ -3461,7 +3651,10 @@ int main(int argc, char **argv) {
       return 1;
     }
     for (uint32_t i = 0; i < cfg.tts_model_count; ++i) {
-      s.tts_engines[i] = s.voice_api.tts_open(cfg.tts_models[i].dir, error, sizeof error);
+      s.tts_engines[i] =
+          s.voice_api.tts_open_voice
+              ? s.voice_api.tts_open_voice(cfg.tts_models[i].dir, cfg.tts_voice, error, sizeof error)
+              : s.voice_api.tts_open(cfg.tts_models[i].dir, error, sizeof error);
       if (!s.tts_engines[i]) {
         fprintf(stderr, "tts model %s: %s\n", cfg.tts_models[i].name, error);
         return 1;
@@ -3538,7 +3731,8 @@ int main(int argc, char **argv) {
             (double)(1ull << 30));
   }
   for (uint32_t i = 0; i < cfg.tts_model_count; ++i)
-    say("tts lane ready: %s (cpu/onnx)", cfg.tts_models[i].name);
+    say("tts lane ready: %s (%s)", cfg.tts_models[i].name,
+        strcmp(tts_device(&s, s.tts_engines[i]), "metal") ? "cpu/onnx" : "metal, loads on first request");
   for (uint32_t i = 0; i < cfg.asr_model_count; ++i)
     say("asr lane ready: %s (cpu/onnx)", cfg.asr_models[i].name);
   for (uint32_t i = 0; i < cfg.video_model_count; ++i)

@@ -7,7 +7,7 @@
 | a. Configuration, tensor layout, loader, `quench check` row, reference tool | done (#233) |
 | b. Talker and code predictor on Metal, teacher-forced parity | done ([below](#stage-b-talker-and-code-predictor-on-metal)) |
 | c. Speaker encoder, codec decoder, tokenizer ([CPU](#stage-c-cpu)), `build/quench-tts` ([end to end](#end-to-end-quench-tts)) | done |
-| d. Voice lane (`--tts-model`), GPU admission beside chat | planned |
+| d. Voice lane (`--tts-model`), GPU admission beside chat | done ([below](#stage-d-server-voice-lane)) |
 
 ## Checkpoints
 
@@ -245,7 +245,7 @@ build/quench-tts ~/models/Qwen3-TTS-12Hz-1.7B-Base --ref VOICE.wav --text "..." 
     [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N]
 ```
 
-The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). The command prints one JSON line of timings and warns when the frame limit cut the utterance short.
+The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). The command prints one JSON line of timings and warns when the frame limit cut the utterance short. Without `--max-frames` the limit is 40 + 8 frames per text ID ([stage d](#stage-d-server-voice-lane)).
 
 ### Measured
 
@@ -264,3 +264,56 @@ M5 Max 48 GiB, `quench-build gpu --consumers-paused` (server stopped), reference
 - Frames take 13.3–13.5 ms with the codec decoding beside them, against 13.0–13.2 ms for the talker alone (stage b). The talker sets the pace: the codec needs about 5.4 ms per 80 ms frame on the CPU.
 - Prefill was 0.13–0.14 s in all but the first process after the window opened, where it took 1.0 s. The talker alone measured 18–27 ms of GPU time for it (stage b). The rest is likely the first GPU touch of the mapped 3.6 GiB weights, which are no longer in the page cache. This has not been measured.
 - The real-time factor counts the whole request, including the prefill. For streaming, the time to first audio matters more: 0.20–0.24 s warm.
+
+## Stage d: server voice lane
+
+`--tts-model qwen3-tts=DIR --tts-voice WAV` serves a Qwen3-TTS Base checkpoint through `POST /v1/audio/speech`, in the same voice lane as Supertonic (`build/quench_voice_lane.dylib`). The lane detects the checkpoint by `model_type`. It is `src/qwen3_tts_lane.c`, behind optional `qv_tts_*` symbols in `src/voice_engine.h`: a server built before them treats every TTS model as CPU.
+
+- **Loading.** Nothing reaches the GPU at startup. The first request checks that this process's Metal allocations plus the plan (model file, KV and scratch: 4.26 GiB for 1.7B-Base) stay within the device's recommended working set. If they do not, the request gets 503. Otherwise the engine opens: 3.6 s for the first request in the measurement below, including the codec weight copy and the cold prefill.
+- **Admission.** The engine stays outside the `--gpu-budget-gib` coordinator. The primary's coordinator estimate (1.25 × its 32.8 GiB of safetensors + 0.5 GiB = 41.5 GiB) already exceeds the 32 GiB default budget. So a speech lane counted there would evict the chat model on every request, and every chat request would evict it. Instead the server keeps a separate gate between GPU speech and image and video work (`heavy_begin`/`heavy_end`, `speech_begin`/`speech_end`). An image or video request stops new speech from starting, waits for speech already running, unloads the Qwen3-TTS engines and only then acquires its lane. Speech that arrives meanwhile waits until every image and video request has released, then reloads the engine. This also covers the LTX subprocess, whose memory the in-process headroom check cannot see. Chat model switches and reloads count the resident speech engine in their memory plan (`chat_fit`). When the model would not load cleanly beside it, they drain and unload speech the same way and hold it back until the new engine is open. A chat engine load and a cold speech engine load never overlap (`chat_load_begin`, `speech_begin`), and only one speech engine loads at a time. Each admission therefore sees the other's memory. Metal Decision requests (`acquire_decision`) count as chat loads for this purpose. They also unload resident speech when Decision, speech and the other lanes together would exceed the working set. The `/v1/models` byte counts are read without waiting for a running request. `/v1/models` reports `device: metal`, `planned_gib` and `resident_gib`.
+- **Voices.** `--tts-voice` is the default reference clip. A request's `voice` selects `NAME.wav` beside it. Names OpenAI clients send by default (`alloy`) have no file and get the default voice. Names outside `[A-Za-z0-9_-]` get 400. x-vectors are cached per voice, up to eight.
+- **Long input.** The endpoint takes up to 8,192 bytes. The lane splits it at sentence ends (then spaces, then character boundaries) into pieces of at most 400 bytes, well inside the talker's 496-ID prompt room. It speaks each piece with the same voice and joins them with 120 ms of silence. With no explicit limit, each piece is capped at 40 + 8 frames per text ID. Measured speech took up to 5.5 frames per ID (77 frames for 14 IDs), so a sample that never emits EOS stops after a few seconds instead of 164 s. A piece that hits the cap is logged ("reached its … cap without EOS") and its audio is kept as cut.
+- **Text** goes to the model as UTF-8. The ASCII sanitizer Supertonic needs is not applied. The language is `auto`.
+
+### Default voice
+
+The Linux asset library has no neutral narrator clip. The matches were Quench's own speech fixtures, all spoken by a macOS system voice, and one-line game dialogue of about one second for a named character in another project. The default is the Quench fixture `examples/speech/fish-reply.wav` (Linux, project `quench`): a 6.1 s, 22.05 kHz mono clip of a macOS system voice. It is synthetic and was made locally. Copy it to `~/.quench/voices/default.wav`:
+
+```sh
+# copy local reference WAV (local asset library), then
+mkdir -p ~/.quench/voices && cp fish-reply.wav ~/.quench/voices/default.wav
+```
+
+No audio is committed (`examples/speech` is not in git either).
+
+### Measured beside the Qwen4 primary
+
+The test used one test server on port 8091, built from this branch, inside `quench-build gpu --consumers-paused` (live service stopped). It ran the primary `Qwen4-35B-A3B-abliterated-oQ4-mtp` with its live flags (bf16 KV, capacity 131,072, DFlash, park 2 GiB), `qwen3-tts`, `supertonic` and `qwen3-asr`. Script: `tests/qwen3_tts_server_test.sh` (committed; the figures in this table come from an earlier version of it at `c216913`, before the admission gates). The primary was loaded and warm before the first speech request.
+
+| Request | Audio | Wall | Qwen3-ASR transcript |
+| --- | --- | --- | --- |
+| First speech (engine opens) | 3.68 s | 3.60 s | exact |
+| "The quick brown fox …" | 5.68 s | 1.01 s | exact |
+| "Quench runs every stage …" | 10.96 s | 1.87 s | "talker" heard as "tokenizer" |
+| 8 sentences, 449 bytes (two pieces) | 27.08 s | 4.64 s | exact except "WAV" heard as "wave" |
+| Supertonic, same server | 3.22 s | 0.25 s | |
+| Speech while the primary generates 400 tokens | 4.32 s | 2.05 s | exact |
+| Next speech, still during that generation | 3.68 s | 0.68 s | exact |
+
+- **Chat, 400 tokens, temperature 0, same cached prompt:** 3.32 s alone before, 2.77 s with the two speech requests overlapping, 3.15 s alone after. Speech did not slow chat measurably in this run.
+- **Speech during chat:** speech took about 2.5× as long while chat ran. That still kept it faster than real time.
+- **Memory:** process footprint went from 4.70 GB to 5.89 GB, and IOAccelerator (dirty) from 3.74 GB to 4.31 GB. Both model files are bound in place, so their pages count as file-backed, not footprint. `/v1/models` showed `resident_gib` 4.26 and no evictions.
+- **Swap:** grew from 9.62 GB to 11.57 GB used over the window. Other agents' builds were running on the Mac at the same time, so this run does not attribute the growth. Check `vm.swapusage` again on a quiet Mac before relying on co-residence for long sessions.
+- **Gate, on the GPU** (test server with the primary, `flux2-klein` and `qwen3-tts`; now part of `tests/qwen3_tts_server_test.sh`):
+  - A 512×512 image requested while speech was running waited for it to finish (+4.43 s), unloaded the speech engine, evicted the chat model and generated (+8.73 s).
+  - Speech requested during the image waited until the image finished, then reloaded and finished at +10.83 s.
+  - The chat model then reloaded beside the resident speech engine in 3.53 s (its plan fits, so nothing was drained), answered correctly, and speech kept working.
+- **Rerun with the gates in place** (`tests/qwen3_tts_server_test.sh` at `a2316ac`, one window, primary plus Gemma 4 12B, `flux2-klein`, Decision, `qwen3-tts`, `supertonic` and `qwen3-asr`). All 27 requests returned 200:
+  - Speech took 1.02 s for 5.68 s of audio and 4.85 s for 27.08 s.
+  - A line of digits, a time and a date (9.28 s) ended on EOS. Qwen3-ASR heard it as written, apart from "415" as "for one five".
+  - Chat, 400 tokens: 3.34 s alone and 3.34 s with speech overlapping.
+  - Switching to Gemma 4 12B and back with speech resident took 3.08 s and 2.84 s. Speech answered on both models.
+  - Decision answered with speech resident and alongside warm speech.
+  - Footprint: 5.86–6.00 GB. Swap grew from 11.07 to 11.16 GB used.
+- **Also passed** in the same window: `tests/multimodal_server_test.py` (chat, image up to 2048², Supertonic → ASR, and an LTX video, so the video path's gate ran) and `decision_read_test.py --metal`.
+- **Not measured:** an alternate LLM large enough to make a chat switch drain speech, and the 503 path (the engine never failed its headroom check here).

@@ -639,3 +639,11 @@ void qt_gpu_get_stats(const qt_gpu *h, qt_gpu_stats *out) {
                         .dispatches = g->dispatches, .position = g->position, .frames = g->frames,
                         .allocated = g->device.currentAllocatedSize};
 }
+
+void qt_gpu_device_memory(uint64_t *allocated, uint64_t *working_set) {
+  @autoreleasepool {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+    *allocated = d ? d.currentAllocatedSize : 0;
+    *working_set = d ? d.recommendedMaxWorkingSetSize : 0;
+  }
+}
