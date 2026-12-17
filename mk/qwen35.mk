@@ -61,6 +61,16 @@ DUST_MODEL ?= $(HOME)/models/dust-research-v1-9b
 dust-chat-test: build/chat_cli build/qwen35_manifest_cli build/quench
 	$(QWEN35_PYTHON) tests/dust_chat_test.py "$(DUST_MODEL)"
 
+# Sabi-Noema 1.5 requires the full text checkpoint and its unmodified router.
+SABI_MODEL ?= $(HOME)/models/Sabi-Noema-1.5-MLX-4bit
+.PHONY: sabi-test sabi-gpu-test
+sabi-test: build/quench build/chat_cli build/qwen35_manifest_cli build/stage_device.dylib
+	$(QWEN35_PYTHON) tests/sabi_loopres_test.py "$(SABI_MODEL)"
+
+sabi-gpu-test: build/quench-server build/stages.metallib build/stage_device.dylib build/qwen35_cli build/chat_cli
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/sabi_loopres_test.py "$(SABI_MODEL)" --metal
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_server_test.py "$(SABI_MODEL)" "$(SABI_MODEL)" --trained
+
 # Two Qwen3.5 engines and the audio decoder borrowing one stage session
 # (GPU, short; tiny synthetic checkpoints from the parity fixture).
 build/qwen35_session_cli: $$(ENGINE_OBJECTS) $$(AUDIO_OBJECTS) $(OBJ)/tests/qwen35_session_cli.o

@@ -38,7 +38,18 @@ def check(base):
 
 def run(root, fixture, tokenizer):
     # Allow a synthetic fixture to borrow a compatible tokenizer.
-    for name in ["config.json", "model.safetensors"]:
+    files = ["config.json"]
+    index = fixture / "model.safetensors.index.json"
+    if index.is_file():
+        files.append(index.name)
+        files.extend(sorted(set(json.loads(index.read_text())["weight_map"].values())))
+    else:
+        files.append("model.safetensors")
+    if (fixture / "loopres_adapter").is_dir():
+        files.append("loopres_adapter")
+    for name in files:
+        if Path(name).name != name or name in ("", ".", ".."):
+            raise ValueError("invalid checkpoint file name")
         (root / name).symlink_to((fixture / name).resolve())
     (root / "tokenizer.json").symlink_to((tokenizer / "tokenizer.json").resolve())
     with socket.socket() as sock:

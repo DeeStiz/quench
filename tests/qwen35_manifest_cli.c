@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
            "\"injection\": \"%s\", \"eps\": %g, \"initial_rows\": %u, "
            "\"logical_layers\": %u, \"core_entries\": [",
            l.layout[0], l.layout[1], l.layout[2], l.depth, l.default_depth,
-           l.ortho ? "orthoinj" : "additive", (double)l.eps, l.initial_rows, n);
+           l.loopres ? "loopres" : l.ortho ? "orthoinj" : "additive", (double)l.eps, l.initial_rows, n);
     for (uint32_t v = 0; v < l.depth; ++v)
       printf("%s%u", v ? ", " : "", q35_core_entry(&l, v));
     printf("]}}\n");

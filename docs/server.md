@@ -143,6 +143,8 @@ channel. Use temperature zero for greedy output. Sampling defaults to temperatur
 
 ### Qwen3.5 text chat
 
+[Sabi-Noema 1.5](sabi.md) uses this text route with a two-pass LoopRes adapter and separate state for each pass. See its guide for conversion and verification.
+
 Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](#image-input) in user messages. Tool calls, audio, video and ACE loop sidecars are rejected. Sampling is supported. There is no prefix reuse, parking or drafting for this adapter.
 
 For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
