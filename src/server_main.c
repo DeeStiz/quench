@@ -809,6 +809,9 @@ typedef struct {
   pthread_mutex_t speech_mu;
   pthread_cond_t speech_cv;
   uint32_t speech_active, heavy_active;
+  // A chat engine load and a cold speech engine load never overlap, so each
+  // admission sees the other's memory.
+  uint32_t chat_loading, speech_loading;
   qv_tts *tts_engines[MAX_VOICE_MODELS];
   qv_asr *asr_engines[MAX_VOICE_MODELS];
   char media_bin[PATH_MAX];
@@ -1044,17 +1047,43 @@ static void heavy_end(server *s) {
   pthread_mutex_unlock(&s->speech_mu);
 }
 
-static void speech_begin(server *s) {
+// Returns cold: the engine is not loaded, so this request will allocate it.
+// Only heavy_begin unloads engines, and it waits for active speech, so an
+// engine seen loaded here stays loaded for the request.
+static int speech_begin(server *s, qv_tts *engine) {
   pthread_mutex_lock(&s->speech_mu);
-  while (s->heavy_active)
+  int cold;
+  for (;;) {
+    cold = s->voice_api.tts_resident_bytes && !s->voice_api.tts_resident_bytes(engine);
+    if (!s->heavy_active && !(cold && s->chat_loading))
+      break;
     pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  }
   ++s->speech_active;
+  s->speech_loading += cold != 0;
+  pthread_mutex_unlock(&s->speech_mu);
+  return cold;
+}
+
+static void speech_end(server *s, int cold) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->speech_active;
+  s->speech_loading -= cold != 0;
+  pthread_cond_broadcast(&s->speech_cv);
   pthread_mutex_unlock(&s->speech_mu);
 }
 
-static void speech_end(server *s) {
+static void chat_load_begin(server *s) {
   pthread_mutex_lock(&s->speech_mu);
-  --s->speech_active;
+  ++s->chat_loading;
+  while (s->speech_loading)
+    pthread_cond_wait(&s->speech_cv, &s->speech_mu);
+  pthread_mutex_unlock(&s->speech_mu);
+}
+
+static void chat_load_end(server *s) {
+  pthread_mutex_lock(&s->speech_mu);
+  --s->chat_loading;
   pthread_cond_broadcast(&s->speech_cv);
   pthread_mutex_unlock(&s->speech_mu);
 }
@@ -1096,8 +1125,12 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
 // Makes slot idx the active model. 0, -1 when it cannot be loaded, or -2
 // when its memory plan does not fit and nothing was closed.
 static int switch_model(server *s, uint32_t idx, char *error, size_t err_size) {
+  if (idx == s->active && s->engine && s->tokenizer)
+    return 0;
   int drained = 0;
+  chat_load_begin(s);
   int rc = switch_model_held(s, idx, &drained, error, err_size);
+  chat_load_end(s);
   if (drained)
     heavy_end(s);
   return rc;
@@ -1982,14 +2015,13 @@ static void audio_speech(server *s, connection *c, const request *r) {
   char error[512] = {0};
   // Supertonic has one voice: OpenAI clients send names such as "alloy".
   int native = !strcmp(device, "metal");
-  if (native)
-    speech_begin(s);
+  int cold = native ? speech_begin(s, engine) : 0;
   int rc = s->voice_api.tts_synthesize_voice_wav
                ? s->voice_api.tts_synthesize_voice_wav(engine, input, native ? voice : NULL,
                                                        &tres, error, sizeof error)
                : s->voice_api.tts_synthesize_wav(engine, input, &tres, error, sizeof error);
   if (native)
-    speech_end(s);
+    speech_end(s, cold);
   progress_finish(r->request_id);
   json_decref(body);
   if (rc) {
