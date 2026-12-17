@@ -56,7 +56,7 @@ stage library. Clang and Metal record their header dependencies in `build/`.
 Use a fresh build directory after changing the SDK or compiler flags.
 
 `make portable-test` runs the C bit operations and loop checks, inspector tests,
-timing-client tests and accuracy tooling tests. It requires Jansson, Python 3.15
+timing-client tests, accuracy tooling tests and the [task suite](docs/evaluation.md) self-test. It requires Jansson, Python 3.15
 and NumPy. `make test` alone omits the loop and accuracy checks. The optional `chat-test` and `tokenizer-test` also need tiktoken and
 the Qwen4 tokenizer files in `MODEL`.
 

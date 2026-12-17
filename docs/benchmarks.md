@@ -40,6 +40,8 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 | [Startup](../benchmarks/startup-2026-12-14.csv) | Compare open time within each adapter and KV format. Exclude priming and excessive reads. | Warm-file engine opening omits HTTP startup and tokenizer costs. |
 | [Task quality](../benchmarks/quality-2026-12-14.csv) | Group the eligible ten tasks by build and effort. Count strict passes and sum all turn times. | Three effort settings reuse the same ten tasks. Timing and correctness can move independently. |
 
+Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference is six one-way flips.
+
 For the earlier [fixed-ID baseline](baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
 
 ## Fast Qwen4 accuracy traces
