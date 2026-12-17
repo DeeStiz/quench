@@ -15,6 +15,7 @@
 #include "logit_sampler.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "scratch_pool.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -65,12 +66,6 @@ typedef struct {
 } nh_layer;
 
 typedef struct {
-  uint64_t size;
-  uint32_t *handles;
-  uint32_t count, cap, cursor, saved;
-} nh_pool;
-
-typedef struct {
   uint64_t key, used;
   int saved, reuse;
   uint32_t count;
@@ -95,9 +90,7 @@ typedef struct {
   uint32_t io_ids, dummy, logits, winners, token;
   uint32_t pos;
 
-  nh_pool *pools;
-  uint32_t pool_count, pool_cap;
-  uint64_t scratch_bytes, scratch_limit;
+  qd_scratch_pool scratch;
 
   qd_op *ops;
   nh_variant variants[NH_VARIANTS];
@@ -280,66 +273,15 @@ static void reset_state(nh_engine *e) {
   e->pos = 0;
 }
 
-// ---- Scratch pool (same scheme as the Inkling2 adapter) ---------------------
+// ---- Scratch pool (src/scratch_pool.c) --------------------------------------
 
-static void scratch_reset(nh_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].cursor = e->pools[i].saved = 0;
-}
-static void scratch_save(nh_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].saved = e->pools[i].cursor;
-}
-static void scratch_restore(nh_engine *e) {
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    e->pools[i].cursor = e->pools[i].saved;
+static int scratch_buffer(void *context, uint64_t bytes) {
+  (void)context;
+  return stage_buffer(bytes);
 }
 
 static uint32_t scratch_alloc(nh_engine *e, uint64_t bytes) {
-  bytes = bytes < 64 ? 64 : (bytes + 63u) & ~63ull;
-  nh_pool *p = NULL;
-  for (uint32_t i = 0; i < e->pool_count && !p; ++i)
-    if (e->pools[i].size == bytes)
-      p = &e->pools[i];
-  if (p && p->cursor < p->count)
-    return p->handles[p->cursor++];
-  if (e->scratch_limit && e->scratch_bytes + bytes > e->scratch_limit) {
-    fail(e->error, sizeof e->error, "scratch limit exceeded");
-    return 0;
-  }
-  if (!p) {
-    if (e->pool_count == e->pool_cap) {
-      uint32_t nc = e->pool_cap ? 2 * e->pool_cap : 32;
-      nh_pool *np = realloc(e->pools, nc * sizeof *np);
-      if (!np) {
-        fail(e->error, sizeof e->error, "out of memory");
-        return 0;
-      }
-      e->pools = np;
-      e->pool_cap = nc;
-    }
-    p = &e->pools[e->pool_count++];
-    *p = (nh_pool){.size = bytes};
-  }
-  if (p->count == p->cap) {
-    uint32_t nc = p->cap ? 2 * p->cap : 4;
-    uint32_t *nh = realloc(p->handles, nc * sizeof *nh);
-    if (!nh) {
-      fail(e->error, sizeof e->error, "out of memory");
-      return 0;
-    }
-    p->handles = nh;
-    p->cap = nc;
-  }
-  int h = stage_buffer(bytes);
-  if (h <= 0) {
-    fail(e->error, sizeof e->error, "cannot allocate scratch buffer");
-    return 0;
-  }
-  p->handles[p->count++] = (uint32_t)h;
-  p->cursor = p->count;
-  e->scratch_bytes += bytes;
-  return (uint32_t)h;
+  return qd_scratch_alloc(&e->scratch, bytes, e->error, sizeof e->error);
 }
 
 // ---- Graph recording -------------------------------------------------------
@@ -426,12 +368,12 @@ static int build_forward(nh_engine *e, uint32_t start, uint32_t rows, int logits
   uint32_t scale = f32_bits(1.0f / sqrtf((float)c->head_dim));
   int q4kv = e->options.kv_cache_q4;
 
-  scratch_reset(e);
+  qd_scratch_reset(&e->scratch);
   uint32_t xa = scratch_alloc(e, (uint64_t)padded * H * 2);
   uint32_t xb = scratch_alloc(e, (uint64_t)padded * H * 2);
   uint32_t ha = scratch_alloc(e, (uint64_t)padded * H * 2);
   uint32_t hb = scratch_alloc(e, (uint64_t)padded * H * 2);
-  scratch_save(e);
+  qd_scratch_save(&e->scratch);
   EMIT(&b, "nh_embed_q4", B(e->io_ids, e->embed.w, e->embed.s, e->embed.b, xa),
        P(H), 1, rows, 1, 256);
   EMIT(&b, "nh_rmsnorm", B(xa, e->layer[0].norm, ha), P(H, eps, 0, 0), 1, rows,
@@ -439,7 +381,7 @@ static int build_forward(nh_engine *e, uint32_t start, uint32_t rows, int logits
   uint32_t x = xa, h = ha;
 
   for (uint32_t l = 0; l < c->layers && !b.failed; ++l) {
-    scratch_restore(e);
+    qd_scratch_restore(&e->scratch);
     const nh_layer *L = &e->layer[l];
     uint32_t mix = 0, extra = e->dummy, has_extra = 0;
     if (c->kind[l] == 'M') {
@@ -550,7 +492,7 @@ static int build_forward(nh_engine *e, uint32_t start, uint32_t rows, int logits
   }
 
   if (logits && !b.failed) {
-    scratch_restore(e);
+    qd_scratch_restore(&e->scratch);
     uint32_t normed = scratch_alloc(e, (uint64_t)H * 2);
     EMIT(&b, "nh_rmsnorm", B(x, e->norm_f, normed), P(H, eps, rows - 1u, 0), 1,
          1, 1, 256);
@@ -780,7 +722,7 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
 static void finish_result(const nh_engine *e, qd_engine_result *r) {
   r->variants = variants_count(e);
   r->evictions = e->evictions;
-  r->scratch_bytes = e->scratch_bytes;
+  r->scratch_bytes = e->scratch.bytes;
 }
 
 static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
@@ -895,9 +837,7 @@ static void nh_close(qd_adapter *a) {
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
-  for (uint32_t i = 0; i < e->pool_count; ++i)
-    free(e->pools[i].handles);
-  free(e->pools);
+  qd_scratch_free(&e->scratch);
   for (uint32_t i = 0; i < NH_VARIANTS; ++i) {
     free(e->variants[i].ops);
     free(e->variants[i].plan);
@@ -931,7 +871,9 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
     e->options.chunk = 512;
   if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
     e->options.capacity = 32768;
-  e->scratch_limit = e->options.scratch_limit ? e->options.scratch_limit
+  e->scratch.create = scratch_buffer;
+  e->scratch.lowest_handle = 1;
+  e->scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;
   for (uint32_t i = 0; i < NH_VARIANTS; ++i)
     e->variants[i].saved = e->variants[i].reuse = -1;

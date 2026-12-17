@@ -120,6 +120,8 @@ A residual of 1–4 MiB per family covers constant slabs and small buffers.
 | Nemotron-H | 72,725,116 + 206,511.8·K on Lightning 30B, plus 2.5 MiB with BF16 KV, scaled by the forward pass's pooled buffers. That pool count gives 177.9 and 495.1 MB at 512 and 2,048 rows against the fitted 178.5 and 495.7 MB; most of the constant is the expert tiles' padding |
 | Qwen3.5 | 636,203 + 149,674.7·K on 4B; the per-row term scales with the scratch pool's widths (hidden, MLP, linear and attention) |
 
+Inkling-2, Nemotron-H and Qwen3.5 take this scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. The pool creates buffers through a function its owner supplies, so it runs without a GPU. `make scratch-pool-test` replays the requests of Nemotron-H's `build_forward` for Lightning 30B on a backend that only counts: 186,368 B for one row and 495,117,056 B for a 2,048-row chunk, the 495.1 MB above. Qwen4 (`src/decode_build.c`, power-of-two size classes freed per scope) and Gemma 4 (a fixed list allocated once) keep their own allocators.
+
 Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
 
 ## Calibration (M5 Max, 48 GiB, December 16, 2026)
