@@ -24,6 +24,11 @@ src/bind_layout.h
 tests/bind_layout_test.c
 tests/model_plan_test.py
 tests/hardware_test.c
+src/server_plan.c
+src/server_plan.h
+tests/server_plan_test.c
+tests/server_plan_cli.c
+tests/server_plan_test.py
 # The adapters' CPU-only config checks the planner runs (and their headers).
 src/nemotron_h_config.c
 src/nemotron_h.h

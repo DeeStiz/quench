@@ -103,6 +103,20 @@ tokenizer-test: build/tokenizer_cli
 build/hardware_test: $(OBJ)/tests/hardware_test.o $(OBJ)/src/hardware_common.o
 	$(CC) $(LDFLAGS) $^ -o $@
 
+# quench-server's memory admission (src/server_plan.c): the decision on its
+# own, and the plan for a model as the server would open it (CLI for
+# tests/server_plan_test.py). mk/server_plan.mk links it into the server.
+SERVER_PLAN := $(OBJ)/src/server_plan.o $(filter-out $(OBJ)/src/check.o,$(PLAN)) $(CHECKPOINT)
+ifeq ($(shell uname -s),Darwin)
+build/server_plan_test build/server_plan_cli: LDFLAGS += -framework Foundation -framework Metal
+else
+build/server_plan_cli: LDFLAGS += -pthread
+endif
+build/server_plan_test: $(OBJ)/tests/server_plan_test.o $(SERVER_PLAN)
+build/server_plan_cli: $(OBJ)/tests/server_plan_cli.o $(SERVER_PLAN)
+build/server_plan_test build/server_plan_cli:
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+
 # The graph scratch pool the adapters share, on a counting backend.
 build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_pool.o
 	$(CC) $(LDFLAGS) $^ -o $@
@@ -165,15 +179,17 @@ scratch-test: build/stream_cli build/stages.metallib
 chat-test: build/chat_cli
 	$(PYTHON) tests/chat_test.py $(MODEL) build/chat_cli
 
-test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test \
-    build/scratch_pool_test build/graph_scratch_test
+test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
+    build/graph_scratch_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
 	build/scratch_pool_test
 	build/graph_scratch_test
+	build/server_plan_test
 	$(PYTHON) tests/inspect_test.py build/quench
 	$(PYTHON) tests/model_plan_test.py build/quench
+	$(PYTHON) tests/server_plan_test.py build/server_plan_cli
 	$(PYTHON) tests/tool_timing_test.py
 
 # Override METALC when the optional Metal component is mounted outside xcrun's path.

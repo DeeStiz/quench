@@ -61,6 +61,7 @@ static inline uint64_t tune_park(uint64_t requested, uint64_t ram,
 }
 // Keep the qualified 64K fallback for unknown devices and large checkpoints.
 // This budget includes mapped weights. The working set is advisory.
+// qd_plan_default_capacity (model_plan.c) applies it for the server.
 static inline uint32_t tune_context(uint64_t ram, uint64_t working,
                                     uint64_t weights, tune_options o) {
   const uint64_t gib = 1ull << 30;
@@ -69,7 +70,6 @@ static inline uint32_t tune_context(uint64_t ram, uint64_t working,
                  weights <= working - 3 * gib
              ? 131072u : 65536u;
 }
-uint32_t tune_qwen4_capacity(const char *model, const char *draft, tune_options o);
 void tune_apply(tune_options options, const char *model, const char *library,
                 qd_engine_options *engine);
 int tune_command(int argc, char **argv);

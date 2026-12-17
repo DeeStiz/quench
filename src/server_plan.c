@@ -1,0 +1,170 @@
+// quench-server's memory admission. See server_plan.h.
+#include "server_plan.h"
+
+#include "provider_policy.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define GiB (1024.0 * 1024.0 * 1024.0)
+
+uint32_t qs_default_capacity(const qs_model *m, const qd_hardware *hw) {
+  return qd_plan_default_capacity(m->arch, m->directory, m->dflash_dir, m->kv_nvfp4,
+                                  m->no_tune ? NULL : hw);
+}
+
+void qs_plan_model(const qs_model *m, const qd_hardware *hw, qs_model_plan *out) {
+  memset(out, 0, sizeof *out);
+  snprintf(out->name, sizeof out->name, "%s", m->name ? m->name : "");
+  out->explicit_capacity = m->capacity && !m->capacity_default;
+  out->capacity = m->capacity ? m->capacity : qs_default_capacity(m, hw);
+  if (!hw || !hw->memory) {
+    snprintf(out->note, sizeof out->note, "this machine's memory could not be read");
+    return;
+  }
+  if (m->arch == QD_ARCH_UNKNOWN) {
+    snprintf(out->note, sizeof out->note, "the model's family is not known yet");
+    return;
+  }
+  qd_plan_context *c = qd_plan_open(m->directory, out->note, sizeof out->note);
+  if (!c)
+    return;
+  // reopen(): the family's chunk unless a tuned family was given --chunk, the
+  // policy's draft depth unless DFlash2 replaces it, the slot's KV format.
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
+  qd_plan_options o = {.capacity = out->capacity,
+                       .chunk = pol->supports_tuning ? m->chunk : 0,
+                       .kv_nvfp4 = m->kv_nvfp4 ? 1 : 0,
+                       .mtp_depth = -1,
+                       .dflash_dir = m->dflash_dir && *m->dflash_dir ? m->dflash_dir : NULL,
+                       .no_dspark = m->no_dspark};
+  if (!qd_plan_eval(c, &o, &out->plan, out->note, sizeof out->note)) {
+    out->max_fits = qd_plan_max_capacity(c, &o, hw, QD_FIT_YES);
+    out->max_tight = qd_plan_max_capacity(c, &o, hw, QD_FIT_TIGHT);
+    out->planned = 1;
+    out->note[0] = 0;
+  }
+  qd_plan_close(c);
+}
+
+void qs_decide(const qs_model_plan *p, const qd_hardware *hw, uint64_t resident,
+               int startup, int allow_overcommit, qs_decision *d) {
+  memset(d, 0, sizeof *d);
+  d->capacity = p->capacity;
+  if (!p->planned)
+    return;
+  const qd_memory_plan *m = &p->plan;
+  uint64_t limit = qd_hardware_gpu_limit(hw);
+  d->available = limit > resident ? limit - resident : 0;
+  int scratch = m->scratch > qd_plan_scratch_limit();
+  int buffer = hw->max_buffer && m->largest_buffer > hw->max_buffer;
+  int memory = m->total > d->available;
+  if (!scratch && !buffer && !memory) {
+    // Tight in the working set's last eighth, counting what else is resident.
+    uint64_t roomy = limit - limit / 8;
+    d->fit = resident >= roomy || m->total > roomy - resident ? QD_FIT_TIGHT : QD_FIT_YES;
+    return;
+  }
+  d->fit = QD_FIT_NO;
+  d->shortfall = memory ? m->total - d->available : 0;
+  size_t n = 0, size = sizeof d->message;
+#define ADD(...) n += (size_t)snprintf(d->message + n, n < size ? size - n : 0, __VA_ARGS__)
+  if (scratch)
+    ADD("%s does not fit: its graph scratch needs %.2f GiB, past the engine's %.0f GiB "
+        "limit; a smaller --chunk needs less",
+        p->name, (double)m->scratch / GiB, (double)qd_plan_scratch_limit() / GiB);
+  else if (memory) {
+    ADD("%s does not fit: it needs %.2f GiB of Metal memory at %u positions, %.2f GiB more "
+        "than the %.2f GiB free of this Mac's %.2f GiB GPU working set",
+        p->name, (double)m->total / GiB, p->capacity, (double)d->shortfall / GiB,
+        (double)d->available / GiB, (double)limit / GiB);
+    if (resident)
+      ADD(" (other lanes hold %.2f GiB)", (double)resident / GiB);
+  } else
+    ADD("%s does not fit: its largest buffer needs %.2f GiB, past Metal's %.2f GiB limit "
+        "for one buffer",
+        p->name, (double)m->largest_buffer / GiB, (double)hw->max_buffer / GiB);
+  // The capacity search is against the whole working set.
+  if (!scratch && !resident) {
+    if (p->max_tight && p->max_tight < p->capacity)
+      ADD("; up to %u positions fit (--capacity %s=%u)", p->max_tight, p->name, p->max_tight);
+    else if (!p->max_tight)
+      ADD("; no context length fits");
+  }
+  if (allow_overcommit) {
+    d->action = QS_WARN;
+    ADD("; --allow-overcommit lets it load");
+  } else if (startup && !p->explicit_capacity) {
+    d->action = QS_WARN;
+    ADD("; keeping the default %u positions", p->capacity);
+  } else {
+    d->action = QS_REFUSE;
+    ADD("; --allow-overcommit loads it anyway");
+  }
+#undef ADD
+}
+
+void qs_plan_line(const qs_model_plan *p, const qd_hardware *hw, char *out, size_t size) {
+  if (!p->planned) {
+    snprintf(out, size, "memory plan for %s: none (%s), %u positions", p->name,
+             p->note[0] ? p->note : "not planned", p->capacity);
+    return;
+  }
+  const qd_memory_plan *m = &p->plan;
+  int n = snprintf(out, size,
+                   "memory plan for %s: %.2f GiB of a %.2f GiB GPU working set (weights "
+                   "%.2f, drafts %.2f, state %.2f, KV %.2f, scratch %.2f) at %u positions, "
+                   "chunk %u, KV %s, drafts %s: %s",
+                   p->name, (double)m->total / GiB, (double)qd_hardware_gpu_limit(hw) / GiB,
+                   (double)m->weights / GiB, (double)m->draft_weights / GiB,
+                   (double)m->state / GiB, (double)m->kv / GiB, (double)m->scratch / GiB,
+                   p->capacity, m->chunk, m->kv_nvfp4 ? "nvfp4" : "bf16", m->drafts,
+                   qd_fit_name(qd_plan_fit(m, hw)));
+  if (n > 0 && (size_t)n < size) {
+    if (p->max_tight)
+      snprintf(out + n, size - (size_t)n, "; up to %u positions fit", p->max_tight);
+    else
+      snprintf(out + n, size - (size_t)n, "; no context length fits");
+  }
+}
+
+json_t *qs_memory_json(const qs_model_plan *p, const qd_hardware *hw) {
+  if (!p->planned)
+    return NULL;
+  return json_pack("{s:I,s:I,s:s,s:I,s:I}", "planned_bytes", (json_int_t)p->plan.total,
+                   "working_set_bytes", (json_int_t)qd_hardware_gpu_limit(hw), "verdict",
+                   qd_fit_name(qd_plan_fit(&p->plan, hw)), "max_capacity_fits",
+                   (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight);
+}
+
+json_t *qs_plan_json(const qs_model_plan *p, const qd_hardware *hw, const qs_decision *d) {
+  static const char *const actions[] = {"load", "warn", "refuse"};
+  json_t *out = json_pack("{s:s,s:b,s:I,s:s,s:s}", "id", p->name, "planned", p->planned,
+                          "capacity", (json_int_t)p->capacity, "capacity_source",
+                          p->explicit_capacity ? "explicit" : "default", "action",
+                          actions[d->action]);
+  if (!out)
+    return NULL;
+  if (d->message[0])
+    json_object_set_new(out, "message", json_string(d->message));
+  if (!p->planned) {
+    json_object_set_new(out, "note", json_string(p->note));
+    return out;
+  }
+  const qd_memory_plan *m = &p->plan;
+  const qd_model_family *f = qd_family(m->arch);
+  json_t *plan = json_pack(
+      "{s:s,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I}", "family",
+      f ? f->name : "", "chunk", (json_int_t)m->chunk, "kv", m->kv_nvfp4 ? "nvfp4" : "bf16",
+      "drafts", m->drafts, "total", (json_int_t)m->total, "weights", (json_int_t)m->weights,
+      "draft_weights", (json_int_t)m->draft_weights, "state", (json_int_t)m->state, "kv_bytes",
+      (json_int_t)m->kv, "scratch", (json_int_t)m->scratch, "largest_buffer",
+      (json_int_t)m->largest_buffer, "working_set", (json_int_t)qd_hardware_gpu_limit(hw),
+      "verdict", qd_fit_name(qd_plan_fit(m, hw)), "fit", qd_fit_name(d->fit), "available",
+      (json_int_t)d->available, "shortfall", (json_int_t)d->shortfall, "max_capacity_fits",
+      (json_int_t)p->max_fits, "max_capacity_tight", (json_int_t)p->max_tight);
+  if (plan)
+    json_object_update(out, plan);
+  json_decref(plan);
+  return out;
+}
