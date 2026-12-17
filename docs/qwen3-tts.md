@@ -65,11 +65,12 @@ Base offers two modes. **x-vector** needs only the speaker encoder: an ECAPA-TDN
 | Part | GiB |
 | --- | --- |
 | Talker file, bound in full | 3.59 |
-| Codec decoder, copied | ~0.43 |
-| KV, float32, 2,560 positions | 0.27 |
-| Scratch (codec chunk of 325 frames, widest stage ×3, plus prompt rows) | ~0.70 |
+| Codec decoder tensors, copied | 0.42 |
+| KV, float32, 2,560 positions (2,048 frames plus 512 prompt rows) | 0.55 |
+| Scratch: three buffers of the widest codec stage for a 325-frame chunk, plus prompt rows | 0.71 |
+| Total | 5.28 |
 
-These are estimates from the plan, not measurements; stage d measures the engine beside the live chat model.
+`quench check` reports 32.2 GiB of the 37.4 GiB working set left. These are planned figures, not measurements; stage d measures the engine beside the live chat model.
 
 ## Reference oracle
 
