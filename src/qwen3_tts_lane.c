@@ -277,6 +277,9 @@ int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **
       rc = -1;
       break;
     }
+    if (!res.stopped)
+      fprintf(stderr, "qwen3-tts: piece %u of %u reached its %u-frame cap without EOS; audio is cut\n",
+              i + 1, pieces, res.frames);
     size_t add = res.samples + (i + 1 < pieces ? gap : 0);
     float *grown = realloc(out, (total + add) * sizeof *out);
     if (!grown) {

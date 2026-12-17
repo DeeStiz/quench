@@ -173,8 +173,9 @@ int qt_engine_synthesize(qt_engine *e, const char *text, const qt_request *r, qt
   }
   free(ids);
   out->text_ids = (uint32_t)n;
-  // Without an explicit limit, stop a sample that never emits EOS at about
-  // twice the longest speech measured per text ID (4.6 frames each).
+  // Without an explicit limit, stop a sample that never emits EOS. Measured
+  // speech took up to 5.5 frames per ID (77 frames for 14 IDs); the cap
+  // allows 8 per ID plus 40.
   if (!r->max_frames && QT_FRAMES_BASE + QT_FRAMES_PER_ID * (uint32_t)n < limit)
     limit = QT_FRAMES_BASE + QT_FRAMES_PER_ID * (uint32_t)n;
   out->prompt_rows = prompt.prefill_rows;
