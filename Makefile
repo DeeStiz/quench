@@ -115,7 +115,7 @@ endif
 build/server_plan_test: $(OBJ)/tests/server_plan_test.o $(SERVER_PLAN)
 build/server_plan_cli: $(OBJ)/tests/server_plan_cli.o $(SERVER_PLAN)
 build/server_plan_test build/server_plan_cli:
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 # The graph scratch pool the adapters share, on a counting backend.
 build/scratch_pool_test: $(OBJ)/tests/scratch_pool_test.o $(OBJ)/src/scratch_pool.o
