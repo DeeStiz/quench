@@ -104,9 +104,12 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 ## Naming and release
 
 Quench is named for the fast cooling step that hardens metal. The repository, `DeeStiz/quench`, is private. A public release needs:
-- a software license;
 - recorded dependency and model provenance;
 - reproducible benchmark fixtures with redistribution rights;
 - the tested combinations of checkpoint, quantization and hardware.
 
 Changing the repository's visibility is a separate decision.
+
+## License
+
+Quench is licensed under the [Apache License 2.0](LICENSE). Model weights keep their publishers' licenses and do not ship with Quench. Third-party code that Quench adapts or patches keeps its own license: see the [third-party notices](THIRD_PARTY_NOTICES.md) for the MLX kernels and the optional ggml patch, and for the Fish Audio model terms. The [Studio build](docs/studio.md) bundles the pinned Sand3D source with its own Apache license.
