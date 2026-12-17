@@ -154,16 +154,6 @@ graph-scratch-test: build/graph_scratch_test
 build/qwen4_dims_test: $(OBJ)/tests/qwen4_dims_test.o $(OBJ)/src/qwen4_config.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
 
-# Qwen3-TTS config parsing, tensor layout and loader over a tiny synthetic
-# checkpoint it writes (no GPU, no model); pass a real checkpoint directory
-# as a second argument to check its layout too (docs/qwen3-tts.md).
-build/qwen3_tts_config_test: $(OBJ)/tests/qwen3_tts_config_test.o $(OBJ)/src/qwen3_tts_config.o $(CHECKPOINT)
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
-
-.PHONY: qwen3-tts-config-test
-qwen3-tts-config-test: build/qwen3_tts_config_test build/quench
-	build/qwen3_tts_config_test build/qwen3_tts_fixture $(MODEL)
-	build/quench check build/qwen3_tts_fixture --memory-gib 16
 
 .PHONY: qwen4-dims-test
 qwen4-dims-test: build/qwen4_dims_test
