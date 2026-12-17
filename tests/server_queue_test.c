@@ -249,6 +249,17 @@ static void test_times(void) {
   submit(&q, A, 600, SQ_RUN);
   CHECK(q.last_wait_s == 0 && q.longest_wait_s == 9);
   CHECK(sq_finish(&q, 600.25) == 0 && sq_retry_after(&q) > 1);
+  // A request that gives its turn up unrun is cancelled, not served, and
+  // its instant on the lane does not shorten the retry advice.
+  sq_init(&q, 8);
+  submit(&q, A, 0, SQ_RUN);
+  b = submit(&q, B, 1, SQ_WAIT);
+  c = submit(&q, C, 2, SQ_WAIT);
+  CHECK(sq_finish(&q, 10) == b && q.service_s == 10 && q.served == 2);
+  CHECK(sq_skip(&q, 10.5) == c && sq_running(&q, c));
+  CHECK(q.service_s == 10 && q.served == 2 && q.cancelled == 1 && q.last_wait_s == 8.5);
+  CHECK(sq_skip(&q, 11) == 0 && q.served == 1 && q.cancelled == 2 && !q.running.ticket);
+  CHECK(sq_skip(&q, 12) == 0 && q.served == 1 && q.cancelled == 2);
 }
 
 static void test_client_id(void) {

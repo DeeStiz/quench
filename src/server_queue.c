@@ -148,6 +148,17 @@ uint64_t sq_finish(sq_queue *q, double now) {
   return q->running.ticket;
 }
 
+uint64_t sq_skip(sq_queue *q, double now) {
+  if (!q->running.ticket)
+    return 0;
+  double service = q->service_s;
+  --q->served;
+  ++q->cancelled;
+  uint64_t next = sq_finish(q, now);
+  q->service_s = service;
+  return next;
+}
+
 uint32_t sq_retry_after(const sq_queue *q) {
   double s = ceil(q->service_s);
   return s < 1 ? 1 : s > 60 ? 60 : (uint32_t)s;
@@ -288,10 +299,7 @@ sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
     now = mono_now();
     if (sq_running(&g->q, ticket)) {
       if (gone) {
-        // It never ran: count it as cancelled, not served.
-        --g->q.served;
-        ++g->q.cancelled;
-        if (sq_finish(&g->q, now))
+        if (sq_skip(&g->q, now))
           pthread_cond_broadcast(&g->cv);
         r = SQ_GONE;
       } else if (turn) {

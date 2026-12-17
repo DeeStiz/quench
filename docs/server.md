@@ -1,6 +1,6 @@
 # Chat server
 
-`build/quench-server` serves OpenAI-compatible chat completions alongside optional image, voice (TTS/ASR) and video lanes from local checkpoints. By default it handles one request at a time. With `--parallel N` (1–8), workers receive HTTP requests concurrently and answer health and progress checks while a worker is free. Chat generation, streaming and LLM switches stay serialized on `QL_LANE_LLM`, while image (`QL_LANE_IMAGE`) and video (`QL_LANE_VIDEO`) lanes coordinate through `--gpu-budget-gib` (overlapping when combined footprint fits and auto-evicting idle conflicting lanes otherwise) and CPU/ONNX voice lanes always run concurrently. See [Qwen4 tuning and overrides](tuning.md) for first startup and manual settings. Tokenization, rendering, generation and streamed response parsing run natively. The [adapter matrix](runtime.md#running-a-model) lists the formats supported for chat.
+`build/quench-server` serves OpenAI-compatible chat completions alongside optional image, voice (TTS/ASR) and video lanes from local checkpoints. Every connection is read on its own thread, so health, catalog, queue and progress checks answer while a model generates. Chat generation, streaming and LLM switches stay serialized on `QL_LANE_LLM`, and requests waiting for it take turns in a [fair queue](#request-queue), while image (`QL_LANE_IMAGE`) and video (`QL_LANE_VIDEO`) lanes coordinate through `--gpu-budget-gib` (overlapping when combined footprint fits and auto-evicting idle conflicting lanes otherwise) and CPU/ONNX voice lanes always run concurrently. See [Qwen4 tuning and overrides](tuning.md) for first startup and manual settings. Tokenization, rendering, generation and streamed response parsing run natively. The [adapter matrix](runtime.md#running-a-model) lists the formats supported for chat.
 
 For [spoken replies](speech.md), use `build/quench-speech --gemma input.wav output.wav` with the registered Gemma checkpoint. For English conversation, [install Qwen3-ASR](speech.md#start-a-conversation) and use `build/quench-speech --listen`, adding `--headphones` with a headset. The client detects turns, transcribes locally and sends text to Qwen4 by default. Use `--model ID --listen` for another registered chat model or `--gemma --direct --listen` to send audio. The client synthesizes the response locally. The standalone Fish path does not use this server.
 
@@ -43,6 +43,10 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
+| `--queue-depth N` | 64 | Chat and model-load requests that may wait for the engine in the [request queue](#request-queue), 0–256. One more is refused with HTTP 429 |
+| `--queue-wait S` | 0 (no limit) | Longest wait in that queue, 0.1–86,400 seconds, before HTTP 503 |
+| `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
+| `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
 | `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 and Gemma 4 use BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
@@ -127,7 +131,8 @@ global NVFP4 setting and parking budget for the primary and both trellis exports
 2 GiB limit can evict older inactive conversations sooner. Use the catalog
 to check the effective settings after updating the binaries or recalibrating.
 Every model in this configuration [plans](#memory-planning) as "fits" on the 48 GiB M5 Max;
-the primary's startup line is the example there.
+the primary's startup line is the example there. It sets none of the [request queue](#request-queue)
+options: up to 64 requests wait, with no wait limit and no keep-alive comments.
 
 The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
 
@@ -151,6 +156,7 @@ On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/Launc
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
 - `GET /health` reports service health.
+- `GET /v1/quench/queue` reports the [request queue](#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
@@ -336,6 +342,56 @@ can park in RAM with their used KV rows, recurrent state and snapshot.
 Nemotron evicts the oldest entry at the configured count (up to 16) or byte
 limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
+## Request queue
+
+Chat completions and `POST /v1/models/load` share one engine, so they run one at a time. A request that arrives while another holds the engine waits in a queue ([`src/server_queue.c`](../src/server_queue.c)). A request that finds the engine free does not wait and is handled exactly as before the queue existed, with the same tokens, sampling, caches and response.
+
+- **Order.** Within a client, requests run in arrival order. Across clients the server takes turns. A client joins the round behind the clients already waiting, each turn runs one request, and a client with more requests waiting goes to the back of the round. The client whose request is running rejoins the round when that request ends, behind every client that arrived meanwhile. So a request waits for at most one request from each client ahead of it, however many requests those clients have queued.
+
+  | Arrivals while a request from A runs | Order served |
+  | --- | --- |
+  | A sends a2, a3, a4 and a5, then B sends b1, then C sends c1 and c2 | b1, c1, a2, c2, a3, a4, a5 |
+
+- **Clients.** A request belongs to the `user` named in its body when that is a nonempty string. Otherwise the client is the combination of the peer address, the `Authorization` value and the `User-Agent`. On a loopback service every tool has the same address, so two tools are told apart by their `User-Agent` or API key. Two sessions of one tool are one client and share its turns unless they send different `user` values. The log names the client by `user:NAME` or by address and `User-Agent`; a key appears only as a four-digit hash.
+- **Limits.** At most `--queue-depth` requests wait (64 by default, the size of the listen backlog that held them before). One more gets HTTP 429 with type `rate_limit_error` and code `queue_full` at once. With `--queue-wait S`, a request that has waited S seconds gets HTTP 503 with type `server_error` and code `queue_timeout`; the default is no limit. Both carry `Retry-After`, the recent duration of a request rounded up, between 1 and 60 seconds. A limit never interrupts the running request. The wait limit covers the wait in this queue, not a later wait for a media lane to release the GPU.
+- **Clients that leave.** The server checks a waiting request's connection every 0.1 s and again when its turn comes. A request whose connection has failed or been reset is dropped before it reaches the engine. An end of input alone does not say that the client left: a client may [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) and still read. The first time a waiting connection reports an end of input, the server writes to it once: an interim `HTTP/1.1 100 Continue` for an HTTP/1.1 request, which clients [must accept](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2) before a final response, or a comment line on an event stream that is already open. A client that only closed its write side ignores it and keeps its place. One that left answers with a reset and is dropped at the next check. An HTTP/1.0 request is not probed and keeps its place.
+- **Keep-alive.** Off by default. With `--queue-keepalive S`, a request with `"stream": true` that has waited S seconds gets the event-stream head and a `: queued N` comment, and another comment every S seconds, where N is the number of requests ahead of it. The 200 status is then already sent, so a later `queue_timeout` arrives as a `data: {"error": ...}` event, as a failure during generation does, and not as HTTP 503. Clients that act on the HTTP status should leave the option off. A full queue is still refused with HTTP 429, and ordinary requests never get early bytes.
+- **Model switches.** A queued request for another registered model switches the engine when its turn comes. Clients that alternate between two models therefore pay a model load on each turn. A request that names no registered model uses the model that is active when it runs.
+- **Other endpoints.** Health, catalog, queue and progress requests never wait here, nor do chat requests refused as malformed. Image, voice, video and `/v1/systemone` requests use the [lane coordinator](../src/server_lanes.c) as before. One that needs the GPU room held by the chat model waits for the running generation and normally takes the device before the next queued chat request, which then reloads its model.
+- **Threads.** Each connection has its own thread, up to the queue depth plus 64. Beyond that, the accepting threads (`--parallel`) serve connections themselves and further connections wait in the listen backlog, as all connections did before. A waiting request keeps its parsed body in memory.
+
+`GET /v1/quench/queue` reports the queue. It takes only the queue's own lock.
+
+```json
+{"object": "quench.queue", "running": true, "running_s": 12.4,
+ "running_client": "127.0.0.1 my-tool/1.0", "waiting": 3, "waiting_clients": 2,
+ "max_waiting": 64, "max_wait_s": 0.0, "served": 412, "rejected": 0,
+ "timed_out": 0, "cancelled": 1, "last_wait_s": 3.1, "longest_wait_s": 41.7,
+ "recent_request_s": 9.6}
+```
+
+`running_s` is the age of the running request, including model loading and any wait for a media lane. `served`, `rejected` (429), `timed_out` (503) and `cancelled` (client left) count since startup. `last_wait_s` and `longest_wait_s` are queue waits of requests that reached their turn. `recent_request_s` is the average behind `Retry-After`, weighted towards the latest requests.
+
+The log has a line when a request queues (`queued CLIENT: N ahead, the running request (CLIENT) is S s old`), when one is refused or dropped, and `, queued S s` at the end of the usual line of a request that waited.
+
+With a scripted engine in place of a model (20 ms a token, [`tests/server_stub_engine.c`](../tests/server_stub_engine.c)), client A sent six 100-token requests and client B one 8-token request 0.8 s later. These numbers show the order of service only; they say nothing about a real model's speed. Reproduce them on a model with [`tools/bench_fairness.py`](../tools/bench_fairness.py).
+
+| Server (three runs each) | B's reply complete | A's requests finished before B | Slowest `/health` |
+| --- | ---: | ---: | ---: |
+| Before, one worker | 14.99–15.30 s | 6 | 10.7–13.3 s |
+| Before, `--parallel 4` | 15.26–15.41 s | 6 | 7.8–7.9 s |
+| Queue, one accepting thread | 1.99–2.03 s | 1 | 0.6–1.2 ms |
+| Queue, `--parallel 4` | 1.98–2.02 s | 1 | 1.1–18.2 ms |
+
+### Not yet: interrupting a running generation
+
+The queue takes turns between requests. A long generation still runs to its end before the next client's request starts, so the worst wait is one whole generation for each client ahead. Pausing a generation to run another client's request and then resuming it is not implemented, because a resumed generation cannot yet be shown to produce the same tokens.
+
+- **What exists.** The resident state covers the prompt and all but the last output ID, and [parking](#qwen4-behaviour-and-limits) moves it to host memory when another conversation takes the device caches. A paused generation could be parked and later re-entered as a continuation of its prompt plus the output so far.
+- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the five adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
+- **Cost of a switch**, from earlier measurements of conversation switches, not repeated here. On Qwen4 with a 65,532-ID prompt held, a short chat from another conversation reached its first text in 77 ms and the return to the long prompt reached its first tool fragment in 122 ms, against 11.469 s for a cold prefill; over 20 switches the medians were 55.1 and 120.9 ms ([measurements](engine-audit.md#keeping-untouched-pages-in-place)). Parking and restoring 16,384-ID conversations took 173 and 165 ms in two runs, each the sum over ten requests ([shared pages](qwen4-sparse-trials.md)). Gemma 4 switched between parked 3,932-token conversations in 86.8–94.1 ms to the first token, against 941.6–968.0 ms cold ([Gemma parking](google-models.md)). Keeping the state to resume that 65,532-ID prompt in full cost 75,791,504 bytes more host memory. A paused conversation has to fit under `--park-gib` (2 GiB for the local primary); one that does not would pay the full prefill when it resumes.
+- **Sketch.** Interrupt only between verification blocks, only after a request has produced a set number of tokens while another client waits, never when the paused state would not fit in parking, and never across a model switch.
+
 ## Image input
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
@@ -400,7 +456,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 - **Reasoning loop guard.** A reasoning that keeps restating the same lines is closed with `</think>`, and the model goes on to its answer; the log notes "reasoning loop closed".
   - **Rule:** of the last 40 sentences of two or more words, 36 repeat an earlier one.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
-- **One generation at a time.** With multiple workers, ready requests wait for the engine in ticket order. Quench checks for connection errors between verification blocks and stops on a failed write. A client can [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) after a complete request and still read the reply. A graceful disconnect can look the same until the server writes, so an abandoned nonstreaming request can run to completion. The write timeout is 30 seconds.
+- **One generation at a time.** Ready requests wait for the engine in the [request queue](#request-queue), which takes turns between clients and drops a waiting request whose client has left. During generation Quench checks for connection errors between verification blocks and stops on a failed write. A client can [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) after a complete request and still read the reply. A graceful disconnect can look the same until the server writes, so an abandoned nonstreaming request can run to completion. The write timeout is 30 seconds.
 - **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above capacity gets HTTP 400 with code `context_length_exceeded`. Otherwise the [HTTP budget](engine-audit.md#request-handling-and-model-lifetime) caps the reply at the remaining positions and counts the final generated ID. For example, a 131,071-ID prompt on the 131,072-position server allows one output ID. If both limits are present, `max_completion_tokens` takes precedence.
 - **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** Qwen4 starts from an [empty prefix](native-engine.md#empty-prefix-resets) without clearing the full cache.
@@ -478,6 +534,9 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make model-family-test` | CPU checks that every family in `src/model_family.c` is detected only from its own `config.json` shapes and has its policy and chat rows |
 | `make generate-options-test` | CPU checks of `quench-generate`'s per-family draft defaults and option validation (`src/generate_options.c`) |
 | `make server-plan-test` | CPU checks of the [memory decisions](#memory-planning): what loads, warns or is refused at startup and on a switch, the default capacity against the earlier rule on simulated Macs, and `quench-server --plan` on synthetic checkpoints (the first two also run in `make portable-test`) |
+| `make server-queue-test` | CPU checks of the [request queue](#request-queue) (`src/server_queue.c`): arrival order within a client, turns across clients, the predicted position against the order served over 4,000 random steps, no starvation under a burst, depth and wait limits, cancellation, client identity, and threads passing through the gate (also in `make portable-test`) |
+| `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, and keep-alive comments |
+| `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |
 | `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c` & `src/server_media.c`: simultaneous within-budget overlap, 3-lane video eviction, solo oversize admission, keep-warm locking, base64 codec, multipart WAV parsing, and CoreGraphics I2V image normalization |
 | `make voice-lane-test` | CPU check for `build/quench_voice_lane.dylib` ABI (pass `TTS_DIR ASR_DIR` for live Supertonic → Qwen3-ASR CPU round-trip) |
 | `quench-build gpu --consumers-paused -- python3.15 tests/multimodal_server_test.py` | Exclusive GPU test verifying 3-way simultaneous chat + image + voice (TTS→ASR), tiled 2K (`2048×2048`) FLUX.2 Klein, and LTX-2.5 two-stage video with auto-eviction and LLM reload |

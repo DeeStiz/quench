@@ -69,6 +69,10 @@ uint32_t sq_ahead(const sq_queue *q, uint64_t ticket);
 int sq_abandon(sq_queue *q, uint64_t ticket, sq_result why);
 // The running request ended. Returns the ticket that takes the lane, or 0.
 uint64_t sq_finish(sq_queue *q, double now);
+// The running request gives its turn up unrun (its client left): it counts
+// as cancelled, not served, and does not enter the average behind
+// sq_retry_after. Returns the ticket that takes the lane, or 0.
+uint64_t sq_skip(sq_queue *q, double now);
 // Seconds a refused client should wait before retrying (1-60): about one
 // recent request.
 uint32_t sq_retry_after(const sq_queue *q);
