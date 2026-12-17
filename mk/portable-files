@@ -46,3 +46,7 @@ tools/reasoning_bench.py
 tools/eval_tasks.py
 tools/reasoning_compare.py
 tests/reasoning_bench_test.py
+# The graph scratch pool and its counting-backend test.
+src/scratch_pool.c
+src/scratch_pool.h
+tests/scratch_pool_test.c
