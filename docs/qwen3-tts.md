@@ -4,9 +4,9 @@
 
 | Stage | Status |
 | --- | --- |
-| a. Configuration, tensor layout, loader, `quench check` row, reference tool | this change |
+| a. Configuration, tensor layout, loader, `quench check` row, reference tool | done (#233) |
 | b. Talker and code predictor on Metal, teacher-forced parity | done ([below](#stage-b-talker-and-code-predictor-on-metal)) |
-| c. Speaker encoder, codec decoder, tokenizer, `build/quench-tts` CLI | planned |
+| c. Speaker encoder, codec decoder, tokenizer ([CPU](#stage-c-cpu)), `build/quench-tts` ([end to end](#end-to-end-quench-tts)) | done |
 | d. Voice lane (`--tts-model`), GPU admission beside chat | planned |
 
 ## Checkpoints
@@ -234,3 +234,33 @@ In a profile of three 54-frame decodes (816 ms in total), the vocoder convolutio
 - **Precomposing each codebook with its 256 → 512 projection.** Not done: it would double the codebook copies (32 → 64 MiB) to save two small sgemms per block.
 - **Linear or box resampling** (as in `voice_engine.c` for 16 kHz ASR input). Not measured; replaced by a Kaiser-windowed sinc (24 zero crossings, β 9, cutoff 0.95 × Nyquist, polyphase table for rational ratios). That resampler reaches cosine 0.999965 against librosa's soxr resampling.
 - **A float-angle sine in the unit tests.** `sinf` of a float phase near 10⁵ rad added −47 dB of phase noise and masked the resampler's stopband. The tests now use a periodic double phase.
+
+## End to end: quench-tts
+
+`src/qwen3_tts_engine.c` (`qwen3_tts_engine.h`) joins the stages for one request: text IDs and prompt rows on the CPU, the talker prefill and one Metal command buffer per frame, and the codec decoder on its own thread, which decodes whatever frames have arrived while the GPU works on the next ones. An optional callback receives each decoded block, so a caller can stream. `build/quench-tts` is the command:
+
+```sh
+make build/quench-tts       # also builds build/qwen3_tts.metallib next to it
+build/quench-tts ~/models/Qwen3-TTS-12Hz-1.7B-Base --ref VOICE.wav --text "..." --out out.wav \
+    [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N]
+```
+
+The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). The command prints one JSON line of timings and warns when the frame limit cut the utterance short.
+
+### Measured
+
+M5 Max 48 GiB, `quench-build gpu --consumers-paused` (server stopped), reference voice `jfk.wav` (11 s, 16 kHz), language English. Each run is a fresh process. Time to first audio counts from the start of the request (tokenizing) to the first decoded samples. It does not include loading or the x-vector.
+
+| Text (IDs) | Seed | Audio | Frames | Total | Real-time factor | Frame | First audio | Qwen3-ASR transcript |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| "Hello from Quench. This voice runs natively on the Mac." (14) | 1 | 5.76 s | 72 | 2.04 s | 0.355 | 13.51 ms | 1.149 s (first process: 1.0 s prefill) | exact |
+| same | 2 | 4.32 s | 54 | 0.89 s | 0.205 | 13.27 ms | 0.219 s | exact |
+| "The quick brown fox … warm afternoon sun." (21) | 1 | 6.64 s | 83 | 1.29 s | 0.194 | 13.44 ms | 0.209 s | exact |
+| same | 2 | 7.28 s | 91 | 1.40 s | 0.193 | 13.30 ms | 0.203 s | "naps" heard as "gnaps" |
+| "Quench runs every stage … nothing leaves the machine." (37) | 1 | 13.28 s | 166 | 2.42 s | 0.183 | 13.49 ms | 0.240 s | "talker" heard as "tokenizer"; "," as "." |
+| same | 2 | 13.84 s | 173 | 2.51 s | 0.182 | 13.48 ms | 0.219 s | "speaker encoder" heard as "speaker and coder"; "," as "." |
+
+- Every run stopped on EOS by itself. GPU allocation was 4.15 GiB in every run.
+- Frames take 13.3–13.5 ms with the codec decoding beside them, against 13.0–13.2 ms for the talker alone (stage b). The talker sets the pace: the codec needs about 5.4 ms per 80 ms frame on the CPU.
+- Prefill was 0.13–0.14 s in all but the first process after the window opened, where it took 1.0 s. The talker alone measured 18–27 ms of GPU time for it (stage b). The rest is likely the first GPU touch of the mapped 3.6 GiB weights, which are no longer in the page cache. This has not been measured.
+- The real-time factor counts the whole request, including the prefill. For streaming, the time to first audio matters more: 0.20–0.24 s warm.
