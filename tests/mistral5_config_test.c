@@ -334,6 +334,13 @@ int main(int argc, char **argv) {
   assert(st.index_per_position == 32 + 4);
   uint64_t channels = 2 * 32 + 2 * 2 * 32 + 2 * 2 * 32;
   assert(st.gdp_state == 3 * (2 * 32 * 32 * 4 + 3 * channels * 2));
+  assert(st.mtp_index_per_position == (c.mtp_index_head_dim + 4ull) * c.mtp_layers);
+  // The MTP indexer keeps its own precision when it differs from the trunk's.
+  m5_config bf16_mtp = c;
+  bf16_mtp.mtp_fp8_indexer = 0;
+  m5_state(&bf16_mtp, 1, &st);
+  assert(st.index_per_position == 32 + 4);
+  assert(st.mtp_index_per_position == 2ull * c.mtp_index_head_dim * c.mtp_layers);
   m5_state(&c, 0, &st);
   assert(st.kv_per_position == 2 * 32 + 4 + 4);
 

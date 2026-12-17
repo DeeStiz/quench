@@ -55,6 +55,7 @@ typedef struct {
   // MTP head (mtp_layers == 0 when params.json has none).
   uint32_t mtp_layers, mtp_depth;
   uint32_t mtp_index_topk, mtp_index_heads, mtp_index_head_dim;
+  int mtp_fp8_indexer; // the MTP layer's own indexer key precision
   // Pixtral-style vision encoder (vision == 0 when absent).
   int vision;
   uint32_t v_hidden, v_layers, v_heads, v_intermediate, v_patch, v_image, v_merge, v_channels;

@@ -541,6 +541,7 @@ int m5_config_parse(const json_t *params, m5_config *c, char *error, size_t size
     c->mtp_index_topk = u32(mdsa, "topk");
     c->mtp_index_heads = u32(mdsa, "n_heads");
     c->mtp_index_head_dim = u32(mdsa, "head_dim");
+    c->mtp_fp8_indexer = json_is_true(json_object_get(mdsa, "fp8_indexer"));
   }
   return 0;
 }
@@ -990,7 +991,8 @@ void m5_state(const m5_config *c, int bf16_kv, m5_state_sizes *s) {
   if (c->mtp_layers) {
     s->mtp_kv_per_position = per_layer * c->mtp_layers;
     s->mtp_index_per_position =
-        (c->fp8_indexer ? c->mtp_index_head_dim + 4 : 2ull * c->mtp_index_head_dim) * c->mtp_layers;
+        (c->mtp_fp8_indexer ? c->mtp_index_head_dim + 4 : 2ull * c->mtp_index_head_dim) *
+        c->mtp_layers;
   }
 }
 
