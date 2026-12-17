@@ -24,7 +24,8 @@ static int usage(FILE *out, int status) {
         "                    [--mtp N] [--dflash DIR] [--no-dspark] [--plain]\n"
         "                    [--prompt N [--tokens N]]\n"
         "                    [--memory-gib G [--gpu-family N]] [--json]\n"
-        "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory.\n"
+        "  Plans MODEL's memory on this Mac, or on a Mac with G GiB of unified memory\n"
+        "  and Apple GPU family N (7 = M1, 8 = M2, 9 = M3 and M4, 10 = M5, 11 = M6).\n"
         "  --prompt plans the graph scratch of one request of N prompt IDs (and --tokens\n"
         "  output IDs, 1 by default) on a fresh engine, as quench-generate reports it.\n"
         "  --plain plans decoding without drafts, as quench-generate --mtp 0 runs it.\n"
@@ -214,29 +215,30 @@ static void print_plan(const qd_memory_plan *p) {
            (double)p->weight_duplicates / GiB);
 }
 
-static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit, int gpu,
-                       uint32_t fits, uint32_t tight, const qd_hardware *hw,
-                       const qd_plan_options *o) {
+static void print_json(const char *dir, const qd_memory_plan *p, qd_fit fit,
+                       const qd_gpu_support *gpu, uint32_t fits, uint32_t tight,
+                       const qd_hardware *hw, const qd_plan_options *o) {
   const qd_model_family *f = qd_family(p->arch);
   json_t *out = json_pack(
-      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
-      "s:s,s:s,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:s}}",
+      "{s:b,s:s,s:s,s:I,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,s:I,"
+      "s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:{s:I,s:I,s:I,s:I,s:b,s:b,s:s}}",
       "supported", 1, "model", dir, "family", f ? f->name : "", "capacity",
       (json_int_t)p->capacity, "chunk", (json_int_t)p->chunk, "kv", p->kv_nvfp4 ? "nvfp4" : "bf16",
       "drafts", p->drafts, "weights", (json_int_t)p->weights, "weight_copies",
       (json_int_t)p->weight_copies, "weight_duplicates", (json_int_t)p->weight_duplicates,
+      "weight_buffers", (json_int_t)p->weight_buffers,
       "draft_weights", (json_int_t)p->draft_weights, "state", (json_int_t)p->state, "kv_bytes",
       (json_int_t)p->kv, "scratch", (json_int_t)p->scratch, "total", (json_int_t)p->total,
       "per_position", (json_int_t)p->per_position, "largest_buffer",
       (json_int_t)p->largest_buffer, "host_bytes", (json_int_t)p->host_bytes, "disk_bytes",
       (json_int_t)p->disk_bytes, "fit", qd_fit_name(fit), "gpu",
-      gpu > 0 ? "supported" : gpu == 0 ? "unsupported" : "unchecked", "max_capacity_fits",
-      (json_int_t)fits, "max_capacity_tight", (json_int_t)tight, "prompt",
-      (json_int_t)o->prompt, "tokens", (json_int_t)(o->prompt ? o->tokens ? o->tokens : 1 : 0),
-      "hardware", "memory",
+      qd_gpu_status_name(gpu->status), "gpu_generation", gpu->generation, "gpu_summary",
+      gpu->summary, "max_capacity_fits", (json_int_t)fits, "max_capacity_tight",
+      (json_int_t)tight, "prompt", (json_int_t)o->prompt, "tokens",
+      (json_int_t)(o->prompt ? o->tokens ? o->tokens : 1 : 0), "hardware", "memory",
       (json_int_t)hw->memory, "working_set", (json_int_t)qd_hardware_gpu_limit(hw), "max_buffer",
       (json_int_t)hw->max_buffer, "apple_family", (json_int_t)hw->apple_family, "measured",
-      hw->measured, "gpu", hw->gpu);
+      hw->measured, "simulated", hw->simulated, "gpu", hw->gpu);
   if (out)
     json_dumpf(out, stdout, JSON_COMPACT), puts("");
   json_decref(out);
@@ -290,8 +292,17 @@ int quench_check_main(int argc, char **argv) {
     fputs("cannot read this machine's memory; pass --memory-gib\n", stderr);
     return 3;
   }
-  if (family)
+  if (family && family != hw.apple_family) {
+    // Another Mac's GPU. On this machine's measurements it is a simulation:
+    // the memory figures stay, and this machine's own Metal and macOS
+    // capabilities, which are not that Mac's, go back to unknown.
     hw.apple_family = family;
+    hw.simulated = hw.measured;
+    hw.unified = 1;
+    hw.metal4 = QD_HW_UNKNOWN;
+    hw.os_major = hw.os_minor = 0;
+    hw.max_threads = hw.threadgroup_memory = 0;
+  }
   o.hardware = &hw;
   if (o.tokens && !o.prompt)
     return usage(stderr, 2);
@@ -312,14 +323,15 @@ int quench_check_main(int argc, char **argv) {
     return 2;
   }
   qd_fit fit = qd_plan_fit(&p, &hw);
-  int gpu = qd_hardware_runs_engine(&hw);
+  qd_gpu_support gpu;
+  qd_hardware_support(&hw, &gpu);
   // The longest contexts are for any request, not the one --prompt names.
   qd_plan_options any = o;
   any.prompt = any.tokens = 0;
   uint32_t fits = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
   uint32_t tight = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
   if (json) {
-    print_json(dir, &p, fit, gpu, fits, tight, &hw, &o);
+    print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o);
   } else {
     const qd_model_family *f = qd_family(p.arch);
     char caps[256];
@@ -331,17 +343,11 @@ int quench_check_main(int argc, char **argv) {
       printf("  Scratch is for one request on a fresh engine: %u prompt IDs, %u output IDs\n",
              o.prompt, o.tokens ? o.tokens : 1);
     uint64_t limit = qd_hardware_gpu_limit(&hw);
-    if (gpu == 0 && !hw.apple_family)
-      printf("  This Mac's GPU (%s) is not an Apple GPU: the engine needs Apple family %u\n"
-             "  (M5-class) or newer. The memory figures below are for reference.\n",
-             hw.gpu[0] ? hw.gpu : "no Metal device", QD_MIN_APPLE_FAMILY);
-    else if (gpu == 0)
-      printf("  This GPU (Apple family %u) cannot run Quench yet: the engine needs family %u\n"
-             "  (M5-class) or newer. The memory figures below are for reference.\n",
-             hw.apple_family, QD_MIN_APPLE_FAMILY);
-    else if (gpu < 0)
-      printf("  GPU family not checked (pass --gpu-family N; the engine needs %u or newer).\n",
-             QD_MIN_APPLE_FAMILY);
+    // The stage device's own verdict (qd_hardware_support), in its words.
+    printf("  %s.%s\n", gpu.summary,
+           gpu.status == QD_GPU_UNSUPPORTED
+               ? "\n  The memory figures below are for reference."
+               : gpu.status == QD_GPU_UNCHECKED ? " Pass --gpu-family N." : "");
     if (fit == QD_FIT_NO && p.scratch > qd_plan_scratch_limit())
       printf("  Does not fit: graph scratch needs %.1f GiB, past the engine's %.0f GiB limit;\n"
              "  a smaller --chunk needs less.\n",
@@ -364,5 +370,5 @@ int quench_check_main(int argc, char **argv) {
                  : "; try --kv-cache nvfp4");
   }
   qd_plan_close(c);
-  return fit == QD_FIT_NO || gpu == 0;
+  return fit == QD_FIT_NO || gpu.status == QD_GPU_UNSUPPORTED;
 }

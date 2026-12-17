@@ -11,8 +11,12 @@ int main(int argc, const char **argv) {
       errx(2, "usage: router_gate LIBRARY INPUT.bf16 WEIGHT.bf16 OUTPUT.bf16");
     NSError *error = nil;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-    if (!device || ![device supportsFamily:MTLGPUFamilyApple10])
-      errx(1, "MPP gate requires an Apple10-class GPU");
+    // The capabilities this probe uses, as the engine checks them
+    // (src/hardware_common.c). Its timings mean something only on the GPU
+    // they were taken on.
+    if (!device || ![device supportsFamily:MTLGPUFamilyMetal4])
+      errx(1, "the router gate needs a GPU with the Metal 4 feature set "
+              "(Apple GPU family 7, M1, or newer on macOS 26.2 or newer)");
     NSURL *libraryURL = [NSURL fileURLWithPath:@(argv[1])];
     id<MTLLibrary> library = [device newLibraryWithURL:libraryURL error:&error];
     if (!library)

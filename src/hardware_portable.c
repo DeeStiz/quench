@@ -1,5 +1,5 @@
 // Hosts without Metal (portable checks): physical memory only, measured, so
-// quench check reports the GPU as unsupported.
+// quench check reports "No Metal device: not supported".
 #include "hardware.h"
 
 #include <string.h>
@@ -12,5 +12,6 @@ int qd_hardware_probe(qd_hardware *h) {
     return -1;
   h->memory = (uint64_t)pages * (uint64_t)size;
   h->measured = 1;
+  qd_hardware_apply_override(h); // no Apple family here, so it changes nothing
   return 0;
 }

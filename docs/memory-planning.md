@@ -4,7 +4,7 @@
 
 ```sh
 build/quench check ~/models/Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash ~/models/Qwen4-35B-A3B-Dflash2
-build/quench check ~/models/gemma-4-26b-a4b-it-4bit --memory-gib 16 --gpu-family 9   # another Mac
+build/quench check ~/models/gemma-4-26b-a4b-it-4bit --memory-gib 16 --gpu-family 9   # another Mac (an M3 or M4)
 build/quench check ~/models/some-new-model --json
 ```
 
@@ -12,7 +12,7 @@ build/quench check ~/models/some-new-model --json
 
 - **Family and capabilities**, read from the [registry](adding-a-model.md).
 - **This Mac**: memory, Metal's recommended GPU working set and the Apple GPU family. The family is probed past the SDK's newest named value, so a newer chip reports its own number.
-- **GPU support.** The engine needs family 10 (M5-class) or newer (`QD_MIN_APPLE_FAMILY` in [`src/hardware.h`](../src/hardware.h), the constant `stage_device.m` checks). An older GPU is reported as unable to run Quench, with the memory plan shown for reference.
+- **GPU support**, from the same function the stage device uses to accept or refuse a GPU (`qd_hardware_support` in [`src/hardware_common.c`](../src/hardware_common.c)). Family 10 (M5) is "supported". Families 7 to 9 (M1 to M4) and 11 and up (M6 and later) are "expected to work, unverified": every capability is documented and the engine has not run there. Below family 7, on an older macOS than 26.2 or without an Apple silicon GPU, the GPU is "not supported", the line names the missing capability, and the memory plan is shown for reference. [Hardware support](hardware.md) has the table and the reasons.
 - **The planned Metal allocation**: weights (and the part copied), drafts, fixed state, KV cache and graph scratch.
 - **The verdict** and the longest context that fits.
 
@@ -21,14 +21,14 @@ For a model that no family claims, `check` names a supported family with the sam
 | Exit status | Meaning |
 | --- | --- |
 | 0 | It fits |
-| 1 | It does not fit, or this GPU cannot run Quench |
+| 1 | It does not fit, or this GPU cannot run Quench ("not supported"; an unverified GPU exits 0) |
 | 2 | Usage error, an option the family rejects, or a draft (DFlash2 or DSpark) that cannot be read |
 | 3 | The model is unsupported or its own checkpoint is unreadable |
 
 Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do. Three more choose the steps whose scratch is counted ([below](#which-steps-the-scratch-covers)): `--prompt N` and `--tokens T` plan one request, and `--plain` plans decoding without drafts, as `quench-generate --mtp 0` runs it.
 
 - Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
-- Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs a known Apple 10 GPU, so `--memory-gib` without `--gpu-family 10` plans 65,536. The server's `--tune-policy memory` is not modelled.
+- Qwen4 with NVFP4 KV defaults to the server's `tune_qwen4_capacity` rule: 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs GPU family 10 or newer, where that default was measured, so `--memory-gib` without `--gpu-family 10` plans 65,536, as does family 9 or older. The server's `--tune-policy memory` is not modelled.
 - A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error.
 - NVFP4 on a family without it is refused, as the server refuses it.
 
@@ -41,8 +41,8 @@ Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `
 
 The plan counts bytes as Metal does (`MTLDevice.currentAllocatedSize`), because that is what Metal's working-set recommendation is measured against:
 
-- A file-mapped weight span counts in full, rounded to the 16 KiB page.
-- A tensor at an unaligned offset is copied into its own buffer. If its span is mapped anyway, it counts twice.
+- A file-mapped weight span counts in full, from the 16 KiB page that holds its first byte to the page that holds its last.
+- A tensor at an unaligned offset is copied into its own buffer. Copied bytes that a mapped span's pages also cover count twice (`weight_duplicates`).
 - Every other buffer is rounded to the page.
 
 | Verdict | Condition |
@@ -58,9 +58,33 @@ These are reported separately and kept out of the total:
 - the memory-mapped Qwen4 PLE tables (12 GiB on the oQ4 export), read from disk as needed;
 - the DFlash2 candidate codebooks.
 
-Double counting is largest on Gemma, whose typed binder copies every unaligned tensor: 3.12 GiB of Gemma 4 12B's weights and 1.74 GiB of 26B A4B's are copies inside mapped spans. `check` prints that figure when it passes a twentieth of the weights.
+### Spans hold only tensors read in place
 
-Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB counted by Metal). Clean file pages never appear in footprint, though, so whether Metal keeps the duplicate mapped pages resident has not been measured.
+The binder and the planner lay out spans with one function, `qd_bind_layout` in [`src/bind_layout.c`](../src/bind_layout.c):
+
+1. Tensors of one shard are grouped while they are contiguous, up to 1 GiB from the page that holds the group's first byte.
+2. Within a group, a span starts and ends on tensors read in place. Copies at either end of a group are left out.
+3. A run of copies inside a group splits the span when the run holds at least one whole page that no tensor read in place shares. Otherwise the span bridges it, because a split would map the same pages and only add a buffer.
+
+Buffer count is no constraint here. Each copy is already its own buffer, and the residency set takes about 870,000 allocations (`stage_device.m`), so a split is worth making whenever it frees a page. On the two Gemma checkpoints any threshold from 0 to 64 freed pages gives the same spans. The untyped checkpoints (Qwen4, Nemotron-H, Inkling-2) have many runs of copies that free one to four pages. Requiring four pages instead of one would save about 20–100 mappings per checkpoint, at a cost of a few MiB mapped twice. The DFlash2 and DSpark loaders keep their own whole-group mappings (`QD_BIND_WHOLE_GROUP`); the planner models them that way.
+
+`weight_buffers` in `check --json` counts the Metal buffers the weights take: mappings plus copies. `make bind-layout-test` checks the layout without a GPU.
+
+Gemma's typed binder copies every unaligned tensor, and those copies used to sit inside mapped spans. With whole-group spans, 3.12 GiB of Gemma 4 12B's weights and 1.74 GiB of 26B A4B's were mapped and copied. The binder now maps only what it reads in place:
+
+| Checkpoint | Weights before → after (GiB) | Copied | Duplicates before → after | Buffers before → after | Largest buffer before → after (MiB) |
+| --- | --- | --- | --- | --- | --- |
+| Gemma 4 12B | 9.365 → 6.244 | 5.112 GiB | 3.121 GiB → 78 KiB | 1,110 → 1,113 | 1,021.6 → 480.0 |
+| Gemma 4 26B A4B | 14.971 → 13.231 | 12.205 GiB | 1.740 GiB → 38 KiB | 1,221 → 1,221 | 955.8 → 659.1 |
+| Qwen4 oQ4 (live) | 19.657 → 19.617 | 0.085 GiB | 42.2 MiB → 2.0 MiB | 743 → 794 | 1,016.0 → 1,016.0 |
+| Qwen4 oQ3h | 15.824 → 15.669 | 0.207 GiB | 163.5 MiB → 4.9 MiB | 1,448 → 1,621 | 1,022.1 → 743.7 |
+| Qwen4 oQ4h | 19.737 → 19.604 | 0.174 GiB | 139.0 MiB → 3.4 MiB | 1,277 → 1,413 | 1,020.5 → 812.0 |
+| Nemotron-H 30B-A3B | 16.574 → 16.558 | 0.019 GiB | 17.0 MiB → 1.2 MiB | 258 → 299 | 1,023.4 → 996.6 |
+| Inkling-2 Mini | 15.560 → 15.494 | 0.073 GiB | 70.4 MiB → 2.8 MiB | 550 → 671 | 1,017.5 → 831.5 |
+
+"Duplicates" here are copied bytes inside a mapped span's pages, on both sides. The remainder after the change is the first and last page each copy shares with a neighbouring span. Qwen4's MTP head moves too: 511,180,800 → 511,115,264 B on oQ4. Planned totals at the default 65,536 positions fall from 11.602 to 8.481 GiB on Gemma 4 12B and from 17.293 to 15.553 GiB on 26B A4B. Every row of the calibration table below for Gemma, Qwen4, Nemotron-H and Inkling-2 was measured with the old binder. Their planned totals have since fallen (for example Qwen4 oQ4 at 65,536 BF16 MTP 2 from 23.101 to 23.062 GiB, Inkling-2 BF16 from 19.145 to 19.079, Nemotron-H BF16 from 17.460 to 17.445), so they need measuring again. Qwen3.5's own binder is unchanged.
+
+Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB counted by Metal). Clean file pages never appear in footprint, though, so whether Metal kept the duplicate mapped pages resident was never measured. With the old binder, Metal's `currentAllocatedSize` matched a plan that counted them (+0.02–0.03% on Gemma).
 
 ## How each family is planned
 
@@ -73,7 +97,7 @@ Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen
 
 **Weights** replay the family's binder over the checkpoint index:
 
-- the generic binder in `checkpoint_bind.c`: contiguous spans up to 1 GiB, quantized groups mapped when untyped, typed for Gemma, and Qwen4's `qd_weights_align` copies;
+- the generic binder in `checkpoint_bind.c`: spans of tensors read in place (above), quantized groups mapped when untyped, typed for Gemma, and Qwen4's `qd_weights_align` copies;
 - Qwen3.5's own binder: 8-byte alignment, spans not required to be contiguous, and single-file checkpoints such as ACE-Music's LM, plus the two `loop/` files of a looped model;
 - DSpark's binder: 8- or 16-byte alignment, with `fuse_weight` kept on the CPU;
 - DFlash2's binder.
@@ -181,11 +205,11 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 - **Qwen4 long-context pools.** They are a bound from the code.
 - **Decode with many tokens.** The calibration probe generated 4 tokens (`plan-gpu-test` now generates 64).
 - **Looped Qwen3.5.** A loop sidecar's extra visits, files, scratch row buffer and position cap come from the code (`q35_loop_load`, `q35_visits`); no looped model has been measured.
-- **Other Macs.** Only an M5 Max has been measured. The working-set, buffer and family figures for other Macs are assumptions.
+- **Other Macs.** Only an M5 Max has been measured. The working-set and buffer figures for other Macs are assumptions, and the GPU verdict for other families comes from [Apple's documentation](hardware.md#sources).
 
 Before planning, `quench check` runs the adapter's own CPU-only configuration check (Qwen4's `src/qwen4_config.c`, Nemotron-H, Qwen3.5 with its loop and tensor manifest, Inkling-2 and Gemma 4). A checkpoint the engine would refuse exits 3, however much memory there is. A plan whose graph scratch passes the engines' 6 GiB limit (`QD_ENGINE_SCRATCH_LIMIT`) does not fit, however much memory there is; a smaller chunk needs less. Drafts go through their loaders' checks too (`src/dflash_check.c`, `src/dspark_check.c`: config, tensor ranges and shapes, DFlash2's codebook sizes), and a draft the loader would refuse exits 2. `QUENCH_PLAN_SKIP_ADAPTER_CHECK=1` turns these checks off for the planner's synthetic tests only.
 
-`make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. For the pool families it also plans the probe's own request with `--prompt` and `--tokens` and fails unless the planned scratch is the engine's `scratch_bytes` (for Inkling-2 with drafts: no less, and at most 16 MiB more). `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU gate, JSON escaping and rejected options.
+`make plan-gpu-test` repeats the comparison for the checkpoints present, with 64 generated tokens (GPU window required). It fails when a plan is more than 0.5% low or 3% high. For the pool families it also plans the probe's own request with `--prompt` and `--tokens` and fails unless the planned scratch is the engine's `scratch_bytes` (for Inkling-2 with drafts: no less, and at most 16 MiB more). `make model-plan-test` checks the arithmetic and verdicts without a GPU, on synthetic checkpoints and on simulated 4–64 GiB Macs. It also covers the GPU verdict for each family, JSON escaping and rejected options.
 
 ## Adding a family's planner
 

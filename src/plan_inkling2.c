@@ -43,6 +43,7 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weight_copies = b.copies;
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
+  p->weight_buffers = b.buffers;
   char path[4096];
   if (!o->dspark)
     return 0;

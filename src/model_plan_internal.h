@@ -36,10 +36,12 @@ typedef struct {
   uint32_t prompt, tokens; // one request (tokens at least 1), or prompt 0
 } qd_plan_settings;
 
-// Weights as one binder maps and copies them.
-// Copies inside a mapped span are duplicates: Metal counts them twice.
+// Weights as one binder maps and copies them. duplicates are copied bytes
+// that a mapped span's pages also cover: Metal counts them twice. buffers
+// counts the Metal buffers (file mappings and copies) the binder creates.
 typedef struct {
   uint64_t total, copies, duplicates, largest;
+  uint32_t buffers;
 } qd_bind_bytes;
 
 // One tensor of a safetensors file, for binders that read files the
@@ -53,15 +55,16 @@ typedef struct {
 typedef int (*qd_map_rule)(const char *name, uint64_t offset, int quantized,
                            void *context);
 
-// checkpoint_bind.c's binder over a checkpoint component: contiguous spans
-// of at most 1 GiB, mapped when any tensor in them maps; a tensor maps when
-// its offset is 16-byte aligned or, untyped, when it is part of a quantized
-// group. Copies count in addition to the span that covers them.
+// checkpoint_bind.c's binder over a checkpoint component: a tensor is read in
+// place when its offset is 16-byte aligned or, untyped, when it is part of a
+// quantized group, and copied otherwise. Spans hold only tensors read in place
+// (QD_BIND_SPLIT_COPIES in bind_layout.h).
 int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component,
                             int typed, qd_bind_bytes *out);
 
-// The same span rule over one safetensors file's tensors (sorted by offset
-// here), with rule deciding which tensors map.
+// The DFlash2 and DSpark loaders' layout over one safetensors file's tensors
+// (sorted by offset here), with rule deciding which tensors map: a span covers
+// its whole contiguous group, copies included (QD_BIND_WHOLE_GROUP).
 int qd_plan_bind_file(qd_plan_tensor *tensors, uint32_t count, qd_map_rule rule,
                       void *context, qd_bind_bytes *out);
 

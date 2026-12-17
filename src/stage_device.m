@@ -30,6 +30,8 @@ static void release_constant(uint32_t slot, uint32_t generation);
 @end
 
 static id<MTLDevice> gpu;
+// The capability verdict for gpu (src/hardware_common.c), kept for messages.
+static qd_gpu_support support;
 static id<MTL4CommandQueue> queue;
 // Reused by every submission. Each one waits for completion before the next
 // resets the allocator.
@@ -127,12 +129,42 @@ static int take_constant(uint32_t *slot, uint32_t **contents,
   return 0;
 }
 
+// After Metal refuses the library, a kernel or a dispatch: say when the GPU
+// is one the engine has never been run on.
+static void unverified_hint(void) {
+  if (support.status == QD_GPU_UNVERIFIED)
+    fprintf(stderr, "quench: this GPU is unverified. %s\n", support.summary);
+}
+
+// Kernels size thread groups in whole SIMD groups of QD_KERNEL_SIMD_WIDTH
+// threads, and a tensor operation is undefined when the number of SIMD
+// groups dispatched differs from the number it was written for. Every
+// kernel has run on the verified family, so only other GPUs are checked.
+static BOOL pipeline_fits(NSString *name, id<MTLComputePipelineState> p) {
+  if (support.status == QD_GPU_VERIFIED || p.threadExecutionWidth == QD_KERNEL_SIMD_WIDTH)
+    return YES;
+  fprintf(stderr, "%s: kernels are written for SIMD groups of %d threads; this GPU runs %lu\n",
+          name.UTF8String, QD_KERNEL_SIMD_WIDTH, (unsigned long)p.threadExecutionWidth);
+  return NO;
+}
+
 int stage_open(const char *path) {
   @autoreleasepool {
     NSError *error = nil;
     gpu = MTLCreateSystemDefaultDevice();
-    if (![gpu supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + QD_MIN_APPLE_FAMILY - 1)])
+    // The same go/no-go quench check reports, from the device's capabilities.
+    qd_hardware hardware;
+    qd_hardware_probe_device(&hardware, (__bridge void *)gpu);
+    qd_hardware_support(&hardware, &support);
+    if (!gpu || support.status == QD_GPU_UNSUPPORTED) {
+      fprintf(stderr, "quench: %s\n", support.summary);
       return -1;
+    }
+    static BOOL warned;
+    if (support.status != QD_GPU_VERIFIED && !warned) {
+      warned = YES;
+      fprintf(stderr, "quench: %s\n", support.summary);
+    }
     library = [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(path)]
                                error:&error];
     compiler = [gpu newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
@@ -149,6 +181,7 @@ int stage_open(const char *path) {
         !command || !second_allocator || !second_command) {
       fprintf(stderr, "Metal initialization: %s\n",
               error.description.UTF8String);
+      unverified_hint();
       return -1;
     }
     buffers = [NSMutableArray new];
@@ -467,12 +500,21 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
                                                     error:&error];
       if (!p) {
         fprintf(stderr, "%s: %s\n", kernel, error.description.UTF8String);
+        unverified_hint();
+        return -1;
+      }
+      if (!pipeline_fits(name, p)) {
+        unverified_hint();
         return -1;
       }
       pipelines[name] = p;
     }
-    if (width > p.maxTotalThreadsPerThreadgroup)
+    if (width > p.maxTotalThreadsPerThreadgroup) {
+      fprintf(stderr, "%s: needs thread groups of %u threads; this GPU allows %lu\n", kernel,
+              width, (unsigned long)p.maxTotalThreadsPerThreadgroup);
+      unverified_hint();
       return -1;
+    }
     MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new];
     d.maxBufferBindCount = 16;
     id<MTL4ArgumentTable> table = [gpu newArgumentTableWithDescriptor:d
@@ -622,8 +664,14 @@ int stage_compile_pipelines(const char *const *kernels, uint32_t count) {
         status = -1;
         continue;
       }
+      if (!pipeline_fits(names[i], compiled[i])) {
+        status = -1;
+        continue;
+      }
       pipelines[names[i]] = compiled[i];
     }
+    if (status)
+      unverified_hint();
     return status;
   }
 }

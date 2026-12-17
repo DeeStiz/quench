@@ -373,7 +373,9 @@ def main(argv=None, send=None):
     base = f"http://127.0.0.1:{args.port}/v1"
     if send is None:
         with urlopen(base + "/models", timeout=15) as f:
-            active, = [m for m in json.load(f)["data"] if m["quench"]["active"]]
+            # The CPU voice lanes report active alongside the one resident LLM.
+            active, = [m for m in json.load(f)["data"]
+                       if m["quench"]["active"] and m["quench"].get("lane", "llm") == "llm"]
         if active["id"] != args.model or active["quench"]["architecture"] != "qwen4":
             p.error("select the requested Qwen4 checkpoint before timing")
         send = http_send(base, args.timeout)
