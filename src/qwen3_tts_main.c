@@ -59,7 +59,8 @@ int main(int argc, char **argv) {
   if (!text || !out || max_frames > QT_MAX_FRAMES)
     return usage();
   char error[512] = {0};
-  qt_engine *e = qt_engine_open(model, 0, error, sizeof error);
+  qt_engine *e = qt_engine_open(model, max_frames > QT_DEFAULT_FRAMES ? (uint32_t)max_frames : 0,
+                                error, sizeof error);
   if (!e) {
     fprintf(stderr, "quench-tts: %s\n", error);
     return 1;
