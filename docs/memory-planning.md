@@ -155,7 +155,7 @@ Two tests hold this without a GPU. `make graph-scratch-test` runs the three buil
 
 [`tests/plan_probe.c`](../tests/plan_probe.c) opens each engine with the server's options in a fresh process, prefills 4,100 IDs and records Metal's allocation. The first rows are planned against the allocation after the run; "open" rows, whose prompt did not fit, against the allocation after open.
 
-The Inkling-2, Nemotron-H and Qwen3.5 rows were planned with the fitted scratch this page described before the planner ran the builders. Their measurements still hold, since the engines allocate as before, and the plans have moved by less than the table's last digit except on Inkling-2: the first row of each family now plans 17.200 GiB for Nemotron-H (0.2 MB less), 4.543 GiB for Qwen3.5 4B (0.4 MB less) and 17.418 GiB for Inkling-2 Mini (38 MB more, for every verify width at every split), which is +0.16% over its measurement. The table has not been re-measured since.
+The Inkling-2, Nemotron-H and Qwen3.5 rows were planned with the fitted scratch this page described before the planner ran the builders. Running the builders moved those plans at 65,536 positions by −0.2 MB (Nemotron-H with NVFP4 KV; −1.0 MB with BF16), −0.4 MB (Qwen3.5 4B) and +37.6 MB (Inkling-2 Mini, for every verify width at every split). The table has not been re-measured since.
 
 | Configuration | Planned GiB | Measured GiB | Error |
 | --- | --- | --- | --- |
