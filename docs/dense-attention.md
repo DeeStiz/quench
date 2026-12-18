@@ -53,7 +53,7 @@ The full alternating gate passed all 20 cases at nominal thermal state on AC pow
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - Per-dispatch probes and the MLX timing script: `20261207T221000Z-dense-attention-probes`
 - Back-to-back runs, sparse attention only: `20261207T220700Z-dense-attention-burst-m_nj1ob6`, `results.json` SHA-256 `c8134de88d3981f11daf22e79a706ed74eb45ce3f27bd410e8604791a86a2c7d`, and `20261207T221202Z-dense-attention-burst-repeat-9gccsko7`, SHA-256 `d507937a43229f5d0abb6c1e504d3c36b0a91a391db46fd37a3f42c4c018e0a1`

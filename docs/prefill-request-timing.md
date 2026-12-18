@@ -38,7 +38,7 @@ An experiment that preserves scheduling would track layer ownership through MLX 
 
 ## Reproduce
 
-Use the pinned environment, model paths and `ISOLATE` helper from the [Step 2 handoff](step2-handoff.md#reproduce-on-dereks-m5-max). Each sweep needs a new output directory. The runner alternates requested chunk limits across five pairs and records the actual chunk sequence, thermal state, sampled footprint and client response for each arm. The scheduler initialization receipt and observed row counts distinguish a requested chunk limit from the smaller chunks the memory guard can select. Thermal retries preserve both arms and their order. A rejected measurement retains its error and any completed client timing.
+Use the pinned environment, model paths and `ISOLATE` helper from the [Step 2 handoff](step2-handoff.md#reproduce-the-archived-step-2-environment). Each sweep needs a new output directory. The runner alternates requested chunk limits across five pairs and records the actual chunk sequence, thermal state, sampled footprint and client response for each arm. The scheduler initialization receipt and observed row counts distinguish a requested chunk limit from the smaller chunks the memory guard can select. Thermal retries preserve both arms and their order. A rejected measurement retains its error and any completed client timing.
 
 ```zsh
 make build/stage_device.dylib build/command_times.dylib

@@ -15,9 +15,12 @@ The default output budget is eight IDs. The built-in chunk size is 2,048, capped
 | Inkling-2-Loop | At 32 output IDs the automatic path enables copies and looks for `mtp.safetensors`. Automatic greedy decoding pauses DSpark proposals for 32 generated IDs when 12 eligible blocks accept fewer than 0.1 drafts per block plus 20% of the proposed drafts. Copy proposals and DSpark state updates continue. Explicit `--mtp 1` through `--mtp 7` requests DSpark and caps drafts at the trained width. `--mtp 0` alone disables the automatic preset. |
 | Nemotron-H | Plain greedy generation. No draft or reuse options. |
 | Qwen3.5 | Plain greedy generation with BF16 KV and [BF16 or affine weights](server.md#qwen35-text-chat). [Sabi LoopRes](sabi.md) runs at depth 2. `--loop-depth 1` through `3` overrides an ACE sidecar’s depth. See [ACE-Music](ace-music.md) for required sidecar files. Other families reject `--loop-depth` and a set `QUENCH_LOOP_DEPTH`. |
-| [Gemma 4 12B Unified](google-models.md) | Greedy by default with BF16 KV. Pass rendered text IDs including BOS. Add `--copy-drafts 4 --copy-limit 7` for [verified copies](google-models.md#reuse-and-speculative-decoding). No MTP, DFlash2 or loop sidecar. Generation continues through turn boundaries to the requested count. |
+| [Gemma 4](google-models.md) | 12B Unified and 26B-A4B MoE. Greedy by default with BF16 KV. Pass rendered text IDs including BOS. Add `--copy-drafts 8 --copy-limit 7` (matching the server default) for [verified copies](google-models.md#reuse-conversation-parking-loop-guard-and-speculative-decoding). No MTP, DFlash2 or loop sidecar. Generation continues through turn boundaries to the requested count. |
+| [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg checkpoint only (`tools/nemochonk_convert.py`). Plain greedy generation with BF16 KV; refuses `--mtp`, DFlash2, copy drafts, batched verification and NVFP4 KV. |
 
 For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs instead of `--ids ID...`. The same position limit applies. For an Inkling copy-only baseline, use `--copy-drafts 8 --no-dspark` even when the sidecar is installed. See [matched comparisons](benchmarks.md#adapter-comparisons).
+
+Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--optimize auto|latency|throughput|memory`, `--explain`, `--metallib PATH`, `--no-overlap`, `--no-prewarm`, `--prime-parts`, `--scratch-limit-gib GIB`, `--experimental-batch-verify` and `--experimental-draft-vocab`.
 
 `--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`. On Qwen4, `QUENCH_KV_CACHE=nvfp4` supplies the command-line default when the option is omitted. An explicit `--kv-cache bf16` wins. C callers set `kv_cache_q4` directly. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
 
@@ -93,7 +96,7 @@ On the final expert-fusion build, the same bindings used for generation reached 
 
 ## Checking a completion
 
-Run hardware comparisons in an [approved isolated benchmark window](../AGENTS.md). For `PY` and fixture paths see the [historical setup](step2-handoff.md#reproduce-on-dereks-m5-max). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
+Run hardware comparisons in an [approved isolated benchmark window](../AGENTS.md). For `PY` and fixture paths see the [historical setup](step2-handoff.md#reproduce-the-archived-step-2-environment). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
 
 ```sh
 gh release download v0.8.6rc1 -R jundot/omlx -p 'oMLX-0.8.6rc1-macos26-27.dmg' -D "$TMPDIR"

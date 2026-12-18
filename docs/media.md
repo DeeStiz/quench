@@ -30,7 +30,7 @@ Use `--weights DIR` for another location with the same filenames. The MLX FLUX.2
 
 ## Run
 
-For a CPU check, replace `--output FILE` with `--dry-run` and omit the GPU wrapper. This builds the provider request and decodes any input images. It skips model loading and tokenization. For generation on the configured Mac, [obtain an exclusive window](../AGENTS.md), pause consumers and drain requests **before** using the commands below. Check service health before resuming consumers. On a standalone Mac without a running inference engine, invoke the executable directly.
+For a CPU check, replace `--output FILE` with `--dry-run` and omit the GPU wrapper. This builds the provider request and decodes any input images. It skips model loading and tokenization. If a background Quench service already holds the GPU, [obtain an exclusive window](../AGENTS.md), pause consumers and drain requests **before** using the commands below. Check service health before resuming consumers. On a standalone Mac without a running inference engine, invoke the executable directly.
 
 ```sh
 quench-build gpu --consumers-paused -- build/quench-media --model flux3-klein \

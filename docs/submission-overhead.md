@@ -42,7 +42,7 @@ A continuous prefill keeps the GPU busy, so the back-to-back figures are the clo
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - Phase probes before and after: `20261207T213400Z-submission-overhead-probes`
 - Full gate, nominal thermal state: `20261207T213801Z-reused-commands-full-third-vpqawv47`, `results.json` SHA-256 `956fcfc7fc85e4dc9d3943168e41aba9b493e615a3d81b135f6d7f0d959ee219`

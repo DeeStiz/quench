@@ -57,7 +57,7 @@ Run `make tuning-test` for policy and cache validation. In an exclusive window r
 
 ## Interpreting profiles across builds
 
-The [December 12 sweep](#m5-max-validation-december-12-2026) predates the [verification fixes](qwen4-verification.md). After those changes the [BF16 retune](engine-audit.md#draft-methods) reproduced plain IDs at four, six and eight rows. Eight missed the 3% step over six. The [service](server.md#local-service) pins 2,048-row chunks and 131,072 positions for the primary. Its six-row ceiling is a calibration result. The [Gemma deployment](google-models.md#live-service-check) changed the shader digest and required fresh deep tuning to recover that ceiling. Check the active model again after retuning.
+The [December 12 sweep](#m5-max-validation-december-12-2026) predates the [verification fixes](qwen4-verification.md). After those changes the [BF16 retune](engine-audit.md#draft-methods) reproduced plain IDs at four, six and eight rows. Eight missed the 3% step over six. The [audited BF16 configuration](engine-audit.md#local-service) pins 2,048-row chunks and 131,072 positions for the primary; its six-row ceiling is a calibration result. The [Gemma server check](google-models.md#live-service-check) changed the shader digest and required fresh deep tuning to recover that ceiling. Check the active model again after retuning.
 
 ## M5 Max validation, December 12, 2026
 

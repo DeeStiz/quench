@@ -36,14 +36,14 @@ The four-second resident graph probes reported 96–98% device-wide GPU activity
 
 **Step 3 qualification.** The typed GPU-ready loader met the 80% threshold on the same resident backbone bytes in all five pairs. The fixed-token runner now measures native generation and process footprint. The separate 12.0 s prefill route requires timing a full native 64K tool request. The engine can now prefill 65,536 positions in C in 2,048-row chunks, but that request has not been timed. [Loader and generation evidence](fixed-token-generation.md) · [Pinned 64K request](prefill-request-timing.md)
 
-## Reproduce on M5 Max
+## Reproduce the archived Step 2 environment
 
-The commands below reproduce the archived environment. For current isolation, build routing and service restoration follow the [working guide](../AGENTS.md). Do not combine the historical isolation helper with the current wrapper.
+The commands below reproduce the archived December 7 M5 Max environment. For current isolation, build routing and service restoration follow the [working guide](../AGENTS.md). Do not combine the historical isolation helper with the current wrapper.
 
-Run from the repo root in zsh. The checkpoint, pinned wheel, frozen activations and service-isolation helper live on the host Mac. The historical Python environment directory is named `0.8.5`. Extracting the archived wheel and setting `PYTHONPATH` selects the pinned reference for this test.
+Run from the repo root in zsh. Set `ARCHIVE` to the external Step 2 archive directory outside this repository (holding the frozen activations, pinned wheel and historical isolation helper). The historical Python environment directory is named `0.8.5`. Extracting the archived wheel and setting `PYTHONPATH` selects the pinned reference for this test.
 
 ```zsh
-ARCHIVE='<archive>'
+ARCHIVE="${ARCHIVE:?set ARCHIVE to the external Step 2 archive directory}"
 RUN="$ARCHIVE/step0/omlx-9f86abb"
 MODEL="$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
 PY="$HOME/.local/share/omlx-python315/0.8.5/bin/python"

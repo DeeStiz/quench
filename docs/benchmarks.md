@@ -39,6 +39,14 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 | [Trellis](../benchmarks/trellis-2026-12-14.csv) | Group the 128-ID runs by prompt and model. Compare DFlash2 and batched MTP output hashes with that model’s plain control. | The three models can generate different text. Metal bytes include file mappings. |
 | [Startup](../benchmarks/startup-2026-12-14.csv) | Compare open time within each adapter and KV format. Exclude priming and excessive reads. | Warm-file engine opening omits HTTP startup and tokenizer costs. |
 | [Task quality](../benchmarks/quality-2026-12-14.csv) | Group the eligible ten tasks by build and effort. Count strict passes and sum all turn times. | Three effort settings reuse the same ten tasks. Timing and correctness can move independently. |
+| [Trellis tasks](../benchmarks/trellis-tasks-2026-12-14.csv) | Compare oQ3h, oQ4h and abliterated oQ4 on the same ten low-effort tasks. | Separate strict pass rate, token count and time. |
+| [EmbeddingGemma 2](../benchmarks/embeddinggemma-2026-12-18.csv) | Compare CPU vs Neural Engine preference within scored pairs (pair 0 is cold cache). | RSS and sampled footprint exclude accelerator memory. |
+| [Gemma 4 experts](../benchmarks/gemma-experts-2026-12-18.csv) | Compare paired first-ID time and scratch per prompt length on 26B-A4B (`48ed78b` vs fused gather/GeGLU). | Exclude pair 0 warmup and thermally unstable pairs. |
+| [NemoChonk attention](../benchmarks/nemochonk-attention-2026-12-18.csv) | Compare synthetic stage wall µs/dispatch per shape and row count (1 vs 64). | Excludes projections, cache updates and full model overhead. |
+| [NemoChonk decode](../benchmarks/nemochonk-decode-2026-12-18.csv) | Compare eligible paired 96-ID runs holding `qwen35_cli` fixed across metallibs. | Pair 0 is warmup; exclude pairs with memory pressure. |
+| [Qwen3.5 attention](../benchmarks/qwen35-attention-2026-12-18.csv) | Compare `q35_attention` stage GPU/wall times per shape and head width. | Narrower heads keep the runtime loop and should sit near 1.0×. |
+| [Qwen3.5 shared decode](../benchmarks/qwen35-shared-2026-12-18.csv) | Compare paired 48-ID runs on 0.8B and 4B across prompt lengths. | Discard pairs with thermal changes or swapouts; check ID hashes. |
+| [Speed history](../benchmarks/speed-history.csv) & [Trials](../benchmarks/trials.csv) | Historical Step 2 run summaries and individual samples across the December 7 baseline. | Do not compare directly across changed thermal states or KV precisions. |
 
 Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference is six one-way flips.
 

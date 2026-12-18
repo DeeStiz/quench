@@ -59,7 +59,7 @@ Neither is faster. The second holds 16 more 16-byte vectors, 64 more registers, 
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - Full gate: `20261207T225026Z-fused-index-full-x1vv_sex`, `results.json` SHA-256 `0893e531e2b7cf8ddfdc6d6d02d90330a1d7dc2b4d6177790437d028f04445ca`
 - Back-to-back runs, sparse attention only: `20261207T225631Z-fused-index-burst-itt65kfl`, SHA-256 `1d7a4997c68db33c942744dd892b57e5db58a4e797f095905371664e78e2fbc3`, and `20261207T225729Z-fused-index-burst-repeat-tt65wbni`, SHA-256 `38cbd89fe00e844b70212f218df89c397276342e6869aaef46576617304d682e`
