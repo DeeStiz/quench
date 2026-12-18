@@ -67,4 +67,5 @@ mistral5-check
 mistral5-tokenizer-test
 mistral5-chat-test
 mistral5-config-test
+nemochonk-gdp-unit-test
 nemochonk-attn-unit-test

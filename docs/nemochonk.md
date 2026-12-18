@@ -370,6 +370,153 @@ Run `eval` with `--only`: the full default set (16 policies with the head ablati
 - Sparse attention selection past 2,048 positions is untested against the official implementation, and the study never engaged it.
 - MTP acceptance and vision quality under requantisation are not measured. Their sizes are.
 
+## Expert layout
+
+The converter tests on `chore/cloud-setup` (`tests/nemochonk_convert_test.py`) pin affine codes as one LSB-first bit stream per row in little-endian `uint32` words, so 3-bit codes cross words. A Metal spike on synthetic experts checked that this layout decodes well before any converter is written. It is not wired into the engine.
+
+- `tools/nemochonk_expert_layout.py` writes one layer of 512 synthetic experts at 2, 3 and 4 bits: random codes, BF16 scales and biases per 128 codes. It also writes a float64 numpy reference and a hash of every dequantised value.
+- `tools/nemochonk_expert_layout.m` and `.metal` run the latent expert path for the selected experts: up 768 → 4,096, `relu(16 tanh(x/16))²`, then down 4,096 → 768.
+- All experts sit in one code buffer with a per-expert record `(bits, up offset, up scale offset, down offset, down scale offset)`, so each expert can have its own width. A simdgroup handles rows of one expert and branches on its width once.
+- 32 codes of B bits fill exactly B words in either layout, and every row starts on a word (768 × B and 4,096 × B are multiples of 32). Each lane decodes 32 codes from B words with constant shifts.
+
+Candidates:
+
+- **a.** The pinned stream. For 3 bits, 2 of every 32 codes straddle a word.
+- **b.** A split like llama.cpp's q3_K. Each run of 32 three-bit codes is two words of 2-bit low fields and one word of high bits. It is the same size, and no field crosses a word. 2- and 4-bit codes are identical in both layouts, which makes them the control.
+
+Build with `make build/nemochonk_expert_layout`. Write the data (about 5 GB, 88 s) with `make build/expert-layout/data/ref_q4.npy PYTHON=build/venv/bin/python`. Then run `quench-build gpu --consumers-paused -- tools/nemochonk_expert_layout.sh build/venv/bin/python build/expert-layout/data 5`. The last argument is the number of timing rounds; 0 runs only the checks. The run was on an M5 Max (Mac17,6), and the live server was healthy afterwards.
+
+### Correctness
+
+Each check runs 52 tokens through two routings:
+
+- **Spread:** token t takes experts 10t to 10t + 9 (mod 512). All 512 experts are used, eight of them twice.
+- **Shared:** token t takes experts 50j + t mod 4. Each of 40 experts gets 13 tokens, so the batched kernel sees runs of eight.
+
+The checks ran for every width and for a KS-33m-proportioned mix (210, 285 and 17 experts at q2, q3 and q4), in both layouts. These are against the spike's own numpy reference, not Mistral's implementation or the Python oracle; no checkpoint weights are involved.
+
+- **Dequantisation:** the GPU's `fma(code, scale, bias)` was hashed per matrix. All 1,024 matrices matched numpy bit for bit in all eight runs.
+- **Expert outputs:** against float64, the maximum absolute error was 4.4–5.4e-8, or 3.5–4.1e-7 of the largest output, on the spread routing. The decode-shaped and prefill-shaped kernels give identical errors, and so do both layouts. On the shared routing (runs of eight) it was 4.6–6.1e-8, or 3.4–3.8e-7, again identical across kernels and layouts.
+
+### Timing
+
+Timing was run before the shared routing was added, with timing code unchanged since. It used five rounds, each run a fresh process, with the layout order alternated per round. Each process takes the median of 15 command buffers after 3 warm-ups. The figures are the median over the rounds (range), and the routing is the same seeded random top-10 in every run.
+
+| Experts | Decode a (µs/token) | Decode b | Read rate a (GB/s) | Prefill a (ms / 512 tokens) | Prefill b |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| all q2 | 45.4 (43.4–45.7) | 45.8 (43.8–46.8) | 390 | 31.1 | 31.1 |
+| all q3 | **54.7** (54.1–55.0) | 59.2 (58.3–61.0) | 467 | 30.9 | 31.7 |
+| all q4 | 64.1 (63.9–64.9) | 64.5 (64.2–64.8) | 521 | 30.2 | 30.2 |
+| KS-33m mix | **49.5** (49.2–50.2) | 54.5 (53.3–55.2) | 456 | 31.2 | 32.1 |
+
+- **Decode** is one token's ten experts: 256 tokens per command buffer, each with its own up and down dispatch. The controls tie within 1%.
+  - The stream is 8% faster at q3 and 10% faster on the mix. The split's extra shift and mask per code cost more than avoiding the two straddling codes saves.
+  - Decode time is linear in bytes. A fit through q2 and q4 (26.7 µs + 9.35 µs per bit) predicts 54.75 µs at q3, and the stream measures 54.7. So 3-bit stream decoding costs nothing beyond its bytes in this kernel.
+  - The read rates, up to 521 GB/s at q4, are close to Max-class memory bandwidth (546 GB/s nominal on the M4 Max; this M5 Max's own figure was not checked). That is consistent with decode being bound by bytes.
+  - That bounds every other layout. A padded layout of 10 codes per word (3.2 bits) cannot save decode work that isn't being paid. It would cost about 1.17 GiB more over KS-33m's 7,984 q3 experts, against 1.9 GiB of spare. It was not built.
+- **Prefill** is 512 tokens. Slots are grouped by expert in runs of up to eight (865 runs), and each weight chunk is decoded once per run. Every width and both layouts take 30–32 ms. This scalar fp32 kernel is bound by its multiply-adds, so it says only that layout does not matter there. The engine's prefill would dequantise tiles into threadgroup memory for the matrix units, as `affine_projection` (`src/packed.metal`) does. That kernel reads `32 / bits` whole codes per word, which does not fit the 3-bit stream. Keeping the stream therefore needs a new 3-bit tile decode (32 codes from 3 words), whose speed is unmeasured.
+
+### Recommendation
+
+Keep the pinned layout: one LSB-first stream per row in little-endian `uint32` words, BF16 scale and bias per group. The acceptance tests' packing spec needs no change.
+
+Two things the tests do not pin, and the converter must decide:
+- **Per-expert widths in one layer buffer.** The spike packs experts in ID order, each expert's up rows then down rows, and indexes them through a 5-word record per expert. Every expert's size is a multiple of 16 bytes, so 16-byte alignment holds without padding.
+- **Scale and bias placement.** The spike keeps them per expert and matrix as `[rows, cols/128]` scales, then biases, in a separate buffer.
+
+The engine's kernels can use either arrangement. The converter just has to write one and record it in the safetensors metadata.
+
+### Tried and dropped
+
+| Idea | Size | Decode, one token's ten experts | Verdict |
+| --- | ---: | ---: | --- |
+| 3-bit split into 2-bit and 1-bit planes (q3_K-style) | same | +8% at q3, +10% on the KS-33m mix | dropped; the stream is faster |
+| 3-bit padded to 10 codes per word | +1.17 GiB | not built | ruled out by argument, not measured: q3 stream decode is already on the bytes line |
+
+## GDP mixer on Metal (`src/nemochonk_gdp.*`)
+
+Step 2 of [Next: Metal](#next-metal). These are the kernels and the Metal-free emit helpers for one GDP block. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+
+### Kernels
+
+| Kernel | Work | Grid |
+| --- | --- | --- |
+| `q35_affine_linear` (reused) | q, k and v (q4g64) into one `[rows, 16,896]` buffer; decay and beta (q8g64) into `[rows, 96]`; output gate z (q4g64); `wo` (q4g64) | Qwen3.5's |
+| `ncg_conv` | causal depthwise conv of width 4 over the 16,896 channels, then SiLU, rounded once to BF16. The window is BF16 `[3, C]`, read and written in place. Optional per-row window checkpoints. | one thread per channel |
+| `ncg_prefill` | the chunked recurrence for any number of rows. Each step stages 8 tokens of normalised q, k₀–k₂ and their gates in threadgroup memory. Simdgroup v normalises vector v once for the threadgroup's 16 value rows, then each row scans the chunk. | (24 heads, Dv / 16), 128 threads |
+| `ncg_decode` | the same recurrence for 1–8 rows (decode, or a draft batch) without threadgroup memory. Optional per-row F32 state checkpoints. | (24, Dv / 4), 32 threads |
+| `ncg_gate_norm` | `rmsnorm(y · silu(z))` per 64-wide head, times `o_norm` (1,536 wide), then BF16 | (24, rows), 32 threads |
+| `ncg_copy` | word copy that restores a checkpoint | |
+
+- **Recurrence layout.** Rows of S are independent, so eight lanes own one value row: 16 of the 128 key channels each, held in registers over every token. A dot product is 16 FMAs and three shuffles. Each token applies the decay, then three Householder steps and the readout.
+- **Precision.** The state, y and everything inside a kernel are F32. Activations between kernels are BF16: q/k/v after the projection and after the conv, the gate logits, z, and the normed output. q is pre-scaled by 128^−½.
+- **Gates.** softplus uses torch's threshold of 20; A_log and dt_bias are F32.
+- **Dimensions.** `ncg_dims_check` accepts Dk = 128 only, Dv a multiple of 16 up to 128, 1–4 Householder steps and conv width 2–8.
+- **Ops per block.** One block is 10 ops (`NCG_OPS_PER_BLOCK`).
+
+### Rollback
+
+Qwen3.5's adapter has no rollback: it refuses drafts. Qwen4 has two paths in `src/decode_build.c`: per-row snapshots (`causal_conv_checkpoints`, `delta_scan_checkpoints`, used under capture) and deferred replay (`delta_scan_deferred`, from PR #115). Deferred replay rescans the accepted rows of the previous block from the anchor state and keeps no snapshots. This mirrors the snapshot path:
+1. A verify batch runs `ncg_decode` and `ncg_conv` with capture. They write the state and conv window after every row.
+2. `ncg_emit_restore(accepted)` copies row `accepted − 1` back.
+
+Per GDP layer, a checkpoint row costs 768 KiB of state plus 99 KiB of conv window. With depth-3 MTP (four verify rows) over 32 GDP layers, that is 108.4 MiB of checkpoints. The live state is 24 MiB plus 3.1 MiB.
+
+### Checks
+
+```
+make nemochonk-gdp-unit-test            # model-free; part of portable-test
+make nemochonk-gdp-fixture              # CPU: oracle through block 4, reads 3.4 GiB, ~10 s
+quench-build gpu --consumers-paused -- make nemochonk-gdp-gpu-test
+```
+
+**Unit test.** Checks the supported dimensions and buffer sizes, compares the signature table with the `.metal` source, and checks the op lists, grids, parameters, refusals, restore offsets and the barrier plan.
+
+**Fixture.** `tools/nemochonk_gdp_fixture.py`:
+- Hooks the oracle's `_gdp` on 160 IDs of text and captures GDP blocks 0, 1 and 4. Block 4 is the first that follows attention and an MoE block.
+- Requantises each block's matrices. Scales and biases follow MLX's affine rule, as the study's `affine()` does.
+- Reruns the oracle's own `_gdp` with the weights dequantised exactly as `q35_unpack8` does (`bf16(fma(code, scale, bias))`), on the BF16-rounded input, for each prefix length.
+
+So both sides use the same weights and inputs. What differs is the BF16 rounding of activations between kernels.
+
+A throwaway CPU emulation of that rounding (numpy over the packed codes; not committed, so not reproducible from the tree) predicted 0.28–0.43% on the output and 0.19–0.24% on the state at 160 rows. The GPU then showed the same levels.
+
+**GPU results** (max |Metal − oracle| / max |oracle|, three blocks):
+
+| Check | Worst | Tolerance |
+| --- | ---: | ---: |
+| Prefill output at 1, 2, 3, 7, 8, 9, 21, 64, 100, 160 rows (30 cases) | 0.47% (block 1, 7 rows) | 1% |
+| Prefill final state (30 cases) | 0.52% (block 0, 1 row) | 1% |
+| Conv window | 0.37% | 1% |
+| Prefill split over three dispatches (64 + 36 + 60 rows): states at 64, 100 and 160, and the output | 0.44% | 1% |
+| Decode rows 13–159, one per dispatch, after a 13-row prefill | 0.43% | 1% |
+| Decode final state at 160 | 0.24% | 1% |
+| Negative control: the oracle with the Householder-major layout | 187–235% | must exceed 10% |
+
+- **Split prefill.** It gives the same bits as one 160-row dispatch.
+- **Rollback.** A captured four-row verify gives the same bits as four single steps. Restoring after two accepted rows gives the step-2 state and conv window bit for bit, and decoding on to 160 matches the uninterrupted run bit for bit. This held in all three blocks.
+- **Decode against the prefill kernel.** They differ by 0.03–0.06%. The likely cause is the different reduction order in the q/k normalisation, but that is a guess and was not isolated.
+- **Gap to the checkpoint's own weights.** Max 3.2%, 3.6% and 7.5%; RMS 9.7–10.3% of the output's RMS. This is q4g64 quantisation plus activation rounding, not a kernel error.
+- **Timing (not tuned).** One block takes 5.7 ms for a 160-row prefill and 0.23–0.27 ms for one decode token, including projections. That is about 8 ms per token over the 32 GDP layers.
+
+### Tried and dropped
+
+- **Reusing `q35_gdn_recur`.** It does one delta step per token, with a per-head v and beta and MLX's mean-based q/k norm with BF16 intermediates. NemoChonk needs three steps and plain L2 with eps inside the sum.
+- **Reusing `q35_gated_rmsnorm`.** It norms and then gates, with a Dv-wide weight. The oracle gates and then norms, with a 1,536-wide `o_norm`.
+- **Reusing `q35_conv_silu`.** It rounds the conv sum to BF16 before SiLU and has no checkpoints. `ncg_conv` rounds once and can capture.
+- **A separate normalisation pass.** It would write F32 q/k to memory: 2 KiB per row and head, 25 MiB for a 512-row chunk. Dropped for normalisation inside the kernel.
+- **State tolerance of 0.5%.** The first GPU run failed at a 1-row prefill (0.515%); every other case passed. There the state is β·v·kᵀ, with v and k each rounded twice to BF16 (2^−9 each), so up to about 0.8% is expected. It was set to 1%, the same as the output; the negative control sits at about 200%.
+- **Not tried: deferred replay** (Qwen4's `delta_scan_deferred`) instead of snapshots. Snapshots for four verify rows cost 108.4 MiB over 32 layers, against 1.0–1.9 GiB of spare memory in the KS-33m plan. Replay costs a second scan of the accepted rows instead.
+- **Not tried.** The WY/UT chunkwise-parallel form: DeltaProduct is a delta rule over 3T pseudo-tokens with the decay on the first of each three. "Chunked" here means staging tokens through threadgroup memory; the scan is still serial over tokens.
+
+### What the adapter will need
+
+- **Converter.** Write `wq|wk|wv` as one q4g64 matrix and `w_decay|w_beta` as one q8g64 matrix. That saves dispatches and the planner's barriers between range writes to one buffer. Also `cat(q_conv1d, k_conv1d, v_conv1d)` as BF16 `[16,896, 4]`, `o_norm` as BF16, and `A_log` and `dt_bias` as F32.
+- **Wiring.** The block input is `rmsnorm(read(streams))` in BF16, and the output goes to the stream writer (step 5).
+- **Memory plan.** `src/plan_mistral5.c` already counts the state and the qkv, conv and y scratch. Add z, gates and normed (about 6 KiB per row) and the verify checkpoints above.
+- **Rollback and prefix reuse.** Capture on verify and restore on rejection. Prefix reuse or parking must save the 27 MiB of state and conv window.
+- **Prefill grid.** The prefill kernel uses 96 threadgroups. Measure it at long chunks before any speed work.
+
 ## Sparse attention on Metal (`src/nemochonk_attn.*`)
 
 Step 3 of [Next: Metal](#next-metal). These are the kernels and Metal-free emit helpers for one attention block: NoPE MQA (16 query heads of 256, one KV head, scale 1/16) and the DSA indexer. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
@@ -462,8 +609,8 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 
 ## Next: Metal
 
-1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer. It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
-2. **GDP mixer:** short causal convolutions on q, k and v, then the gated DeltaProduct recurrence with three Householder steps per token. That means a chunked prefill kernel and a one-token decode kernel over the fp32 state, plus the Mamba2-style output gate and norm. This is new; Qwen3.5's gated delta rule has one step per token.
+1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer in the pinned [expert layout](#expert-layout). It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
+2. **GDP mixer:** done as kernels; see [GDP mixer on Metal](#gdp-mixer-on-metal-srcnemochonk_gdp). Still to do: wiring it into the engine.
 3. **Sparse attention:** done as kernels; see [sparse attention on Metal](#sparse-attention-on-metal-srcnemochonk_attn). Still to do: wiring it into the engine.
 4. **Latent MoE:** a sigmoid router with normalized weights and a load-balancing bias. Hidden states go down to the 768-wide latent, through ten of 512 experts with squared ReLU and a tanh clamp, and back up. A shortcut reader reads the residual streams, and there is one shared expert.
 5. **Wide residual:** three streams with per-branch read logits, retention and write logits, and the readout before the final norm.
