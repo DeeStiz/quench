@@ -565,6 +565,10 @@ class StageTest(unittest.TestCase):
             else:
                 np.testing.assert_array_equal(sums, first, err_msg=f"partials, run {run}")
 
+    def test_stage_router_signature(self):
+        # Qwen4 reads logits and writes the four routing outputs.
+        self.assertEqual(kernel_signatures()["route"], (5, frozenset({1, 2, 3, 4})))
+
     def test_barrier_plan_follows_buffer_hazards(self):
         sig = kernel_signatures()
         self.assertEqual(sig["affine_staged_q4"], (7, frozenset({4})))
