@@ -335,5 +335,40 @@ class ServerPlanFlag(unittest.TestCase):
             self.assertEqual(out["models"][0]["capacity"], capacity, family)
 
 
+NEMOCHONK = Path(os.environ.get("QUENCH_TEST_NEMOCHONK",
+                                str(Path.home() / "models/NemoChonk-95B-A7B-KS33mg-quench")))
+QWEN3_TTS_GIB = 4.26  # Qwen3-TTS 1.7B-Base's admission plan (docs/qwen3-tts.md)
+
+
+@unittest.skipUnless((NEMOCHONK / "quench_nemochonk.json").exists(), "no converted NemoChonk checkpoint")
+class NemoChonkPlan(unittest.TestCase):
+    """The converted NemoChonk checkpoint as an alternate on the 48 GiB M5 Max
+    (simulated: 36 GiB working set; the real one is 37.44 GiB). Reads only
+    safetensors headers."""
+    MAC = ("--memory-gib", 48, "--gpu-family", 10)
+
+    def test_plan_matches_the_engine(self):
+        plan = cli(NEMOCHONK, *self.MAC, code=0)
+        self.assertEqual((plan["family"], plan["capacity"], plan["chunk"], plan["kv"], plan["drafts"]),
+                         ("mistral_large5", 65536, 2048, "bf16", "none"))
+        # The engine opened at capacity 65,536 and chunk 2,048 allocated
+        # 37,785,174,016 bytes of Metal memory (tests/nemochonk_long_test.py).
+        self.assertLess(abs(plan["total"] - 37785174016) / 37785174016, 0.001, plan["total"])
+        self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
+
+    def test_no_room_for_qwen3_tts(self):
+        # Qwen3-TTS's own admission (allocated + plan <= working set) cannot
+        # pass beside NemoChonk, so /v1/audio/speech with qwen3-tts gets 503
+        # while NemoChonk is the active chat model.
+        plan = cli(NEMOCHONK, *self.MAC, code=0)
+        self.assertGreater(plan["total"] + QWEN3_TTS_GIB * GIB, plan["working_set"])
+        self.assertGreater(plan["total"] + QWEN3_TTS_GIB * GIB, 40200896512)  # the real M5 Max
+        # Switching to NemoChonk while Qwen3-TTS is resident does not fit; the
+        # server then unloads speech (chat_fit) and decides again.
+        plan = cli(NEMOCHONK, *self.MAC, "--resident-gib", QWEN3_TTS_GIB, "--switch", code=1)
+        self.assertEqual((plan["action"], plan["fit"]), ("refuse", "does not fit"))
+        self.assertIn("other lanes hold 4.26 GiB", plan["message"])
+
+
 if __name__ == "__main__":
     unittest.main()
