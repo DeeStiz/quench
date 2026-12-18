@@ -309,15 +309,28 @@ def tensor_bytes(dtype: str, shape) -> int:
     return DTYPE_SIZE[dtype] * math.prod(shape)
 
 
+PAD_PREFIX = "__pad__."
+
+
 def _layout(tensors, metadata):
-    """[(name, dtype, shape)] -> (header bytes incl. length prefix, {name: (begin, end)})."""
-    offsets, pos = {}, 0
+    """[(name, dtype, shape)] -> (header bytes incl. length prefix, {name: (begin, end)},
+    payload bytes). Each gap before a 16-byte boundary is indexed as a zero
+    U8 [gap] tensor named __pad__.<n>, so the byte buffer has no holes (the
+    safetensors format forbids them) and every real tensor stays aligned."""
+    offsets, pos, pads = {}, 0, 0
     header = {"__metadata__": {str(k): str(v) for k, v in metadata.items()}}
     for name, dtype, shape in tensors:
         if name in offsets:
             raise ValueError(f"duplicate tensor {name}")
+        if name.startswith(PAD_PREFIX):
+            raise ValueError(f"{name}: the {PAD_PREFIX} prefix is reserved for padding")
         n = tensor_bytes(dtype, shape)
-        pos = -(-pos // ALIGN) * ALIGN
+        aligned = -(-pos // ALIGN) * ALIGN
+        if aligned > pos:
+            header[f"{PAD_PREFIX}{pads}"] = {"dtype": "U8", "shape": [aligned - pos],
+                                             "data_offsets": [pos, aligned]}
+            pads += 1
+        pos = aligned
         offsets[name] = (pos, pos + n)
         header[name] = {"dtype": dtype, "shape": [int(s) for s in shape], "data_offsets": [pos, pos + n]}
         pos += n
@@ -920,7 +933,7 @@ def plan_digest(plan: Plan):
         for it in items:
             rows.append([fname, it[1], plan.outputs(it)])
     blob = json.dumps({"alloc": plan.alloc_sha, "mtp": plan.mtp_expert_bits, "rows": rows,
-                       "format": FORMAT}, sort_keys=True).encode()
+                       "format": FORMAT, "layout": "u8-pad-tensors"}, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
 
@@ -996,7 +1009,11 @@ def cmd_convert(args):
             raise SystemExit(f"another conversion is writing {out}")
     stamp = out / ".convert-plan"
     if (out / "model.safetensors.index.json").exists():
-        raise SystemExit(f"{out} already holds a finished conversion")
+        if not args.replace:
+            raise SystemExit(f"{out} already holds a finished conversion (--replace rewrites it)")
+        # Unfinished from here on; shards from another plan are rewritten below.
+        (out / "model.safetensors.index.json").unlink()
+        stamp.unlink(missing_ok=True)
     if stamp.exists() and stamp.read_text().strip() != digest:
         raise SystemExit(f"{out} holds a different plan; remove it or choose another --out")
     stamp.write_text(digest + "\n")
@@ -1013,7 +1030,8 @@ def cmd_convert(args):
             tensors = [o for it in items for o in plan.outputs(it)]
             head, _, payload = _layout(tensors, meta)
             size = len(head) + payload
-            if final.exists() and final.stat().st_size == size:
+            if final.exists() and final.stat().st_size == size and \
+                    read_header(final)[1].get("plan_sha256") == digest:
                 _log(f"{fname}: done earlier, skipped")
                 continue
             part = out / (fname + ".partial")
@@ -1129,8 +1147,19 @@ def check_structure(out: Output):
         if base % ALIGN:
             problems.append(f"{f}: payload at {base}")
         end_max = 0
+        pos = 0  # the ranges, padding included, must tile the buffer
+        for name, t in sorted(h.items(), key=lambda kv: kv[1]["data_offsets"]):
+            a, b = t["data_offsets"]
+            if a != pos:
+                problems.append(f"{f}: hole or overlap before {name} ({pos} to {a})")
+            pos = b
         for name, t in h.items():
             a, b = t["data_offsets"]
+            if name.startswith(PAD_PREFIX):
+                if t["dtype"] != "U8" or not 0 < b - a < ALIGN:
+                    problems.append(f"{f}: bad padding {name}")
+                end_max = max(end_max, b)
+                continue
             n += 1
             if (base + a) % ALIGN:
                 problems.append(f"{name}: offset {base + a}")
@@ -1268,6 +1297,8 @@ def main(argv=None):
             p.add_argument("--jobs", type=int, default=2, help="expert worker processes")
             p.add_argument("--chunk", type=int, default=4, help="experts per worker job")
             p.add_argument("--expect-alloc-sha", default=None)
+            p.add_argument("--replace", action="store_true",
+                           help="rewrite a finished conversion in place (shards of the same plan are kept)")
         if name == "verify":
             p.add_argument("--out", required=True)
             p.add_argument("--study", action="store_true", help="also compare with the study's torch rules")
