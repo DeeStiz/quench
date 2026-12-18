@@ -88,3 +88,10 @@ src/mistral5_config.h
 src/plan_mistral5.c
 tests/mistral5_config_test.c
 mk/mistral5.mk
+# NemoChonk GDP mixer: emit helpers and their model-free test
+# (make nemochonk-gdp-unit-test, run by make portable-test).
+src/nemochonk_gdp.c
+src/nemochonk_gdp.h
+src/nemochonk_gdp.metal
+tests/nemochonk_gdp_unit_test.c
+mk/nemochonk_gdp.mk
