@@ -127,6 +127,8 @@ The local configuration registers 13 models across four lanes with nine LLMs (or
 | `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
 | `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane (not registered locally since December 18, 2026) | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
 
+[NemoChonk](#mistral-5-nemochonk) is not registered yet. Adding `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench` to the LaunchAgent adds it as another LLM. With the other arguments unchanged, it plans 65,536 positions, BF16 KV, "tight".
+
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
 global NVFP4 setting and parking budget for the primary and both trellis exports. Their
@@ -346,6 +348,17 @@ can park in RAM with their used KV rows, recurrent state and snapshot.
 Nemotron evicts the oldest entry at the configured count (up to 16) or byte
 limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
+### Mistral 5 NemoChonk
+
+The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It plans 35.19 GiB at the default 65,536 positions ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
+
+- **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. `reasoning_effort` maps `minimal`/`low` to low, `medium`/`high` to high and `xhigh`/`max` to max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
+- **Limits.**
+  - No prefix reuse or parking: every request prefills its whole prompt at about 570 IDs/s, and `cached_tokens` is 0.
+  - No MTP or drafts, and no image input.
+  - Sampling (default temperature 0.7, top-p 0.95) runs on the host at 29–30 IDs/s. Greedy (`"temperature": 0`) decodes at 83–88 IDs/s on short prompts.
+- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 ("needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB"). Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first.
+
 ## Request queue
 
 Chat completions and `POST /v1/models/load` share one engine, so they run one at a time. A request that arrives while another holds the engine waits in a queue ([`src/server_queue.c`](../src/server_queue.c)). A request that finds the engine free does not wait and is handled exactly as before the queue existed, with the same tokens, sampling, caches and response.
@@ -539,6 +552,8 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make generate-options-test` | CPU checks of `quench-generate`'s per-family draft defaults and option validation (`src/generate_options.c`) |
 | `make server-plan-test` | CPU checks of the [memory decisions](#memory-planning): what loads, warns or is refused at startup and on a switch, the default capacity against the earlier rule on simulated Macs, and `quench-server --plan` on synthetic checkpoints (the first two also run in `make portable-test`) |
 | `make server-queue-test` | CPU checks of the [request queue](#request-queue) (`src/server_queue.c`): arrival order within a client, turns across clients, the predicted position against the order served over 4,000 random steps, no starvation under a burst, depth and wait limits, cancellation, client identity, and threads passing through the gate (also in `make portable-test`) |
+| `make mistral5-server-test PYTHON=...` | The Mistral 5 chat path through the real HTTP code with no weights and no GPU (`build/quench-server-stub`, NemoChonk's `params.json` and `tekken.json`): rendered prompts against mistral-common 2.0.0rc1 for system, two turns, every effort name and tools; refusals; parsed reasoning, content and tool calls, streamed and not; stops; switching; no reuse. `PYTHON` needs mistral-common |
+| `quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_server_test.py [--tts DIR]` | A private server with the primary and NemoChonk: chat, streaming, two turns, a tool round trip, seeded sampling, Qwen3-TTS's 503 beside it, switching back and `/health` |
 | `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, and keep-alive comments |
 | `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |
 | `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c` & `src/server_media.c`: simultaneous within-budget overlap, 3-lane video eviction, solo oversize admission, keep-warm locking, base64 codec, multipart WAV parsing, and CoreGraphics I2V image normalization |

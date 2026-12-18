@@ -1139,6 +1139,42 @@ So this first divergence is also a near tie, on both the routing and the logits.
 
 The oracle run took 684 s (6 threads, `nice -n 10`) with a peak footprint of 5.0 GiB. The engine phase took one GPU window. The live server's `/health` was `ok` after each window.
 
+### Long-context gates (past 2,048 positions)
+
+Below 2,048 positions the indexer selects every key, so the gates above never run the sparse path. `tests/nemochonk_long_test.py` does. It prefills a 3,584-ID prompt in two chunks (2,048 + 1,536) and decodes 128 IDs greedily from position 3,584. So the last 1,536 prefill rows and every decode step attend only to the indexer's top 2,048 keys.
+
+- **Prompt:** `docs/nemochonk.md` as merged in #249 (`git show 48ed78b:docs/nemochonk.md`), from character 3,200, cut to 3,584 IDs. The test asserts its sha256.
+- **Oracle:** Quench's CPU oracle through the `Converted` policy, as above, with `fp8_index_keys` on to match the engine's FP8 E4M3 indexer-key cache. It is teacher-forced on the prompt plus the engine's continuation. A second, dense variant of the same sequence (top-k past the length, so every key is attended) shows how much the selection moves the logits.
+- **Gates:** committed in 8e57fdf before the engine or the oracle ran. The thresholds are those of the gates below 2,048. The self-checks accept a differing argmax only for an engine tie within 0.25 logits, the case the code step 50 bisection found. The selection gate (engine closer to the sparse oracle than the dense one) applies only when the dense oracle is at least KL 0.01 from the sparse one.
+
+| Gate (fixed beforehand) | Result |
+| --- | --- |
+| Mean KL(oracle ‖ engine) ≤ 0.03, 128 positions | pass, 0.00230 (max 0.0139, p95 0.0063) |
+| Top-1 ≥ 95% | pass, 97.7% (125/128; greedy prefix 1) |
+| Every disagreement a near tie (oracle gap < 1.5 logits, engine margin ≤ 0.25) | pass; steps 1, 50 and 123, worst oracle gap 0.026, worst engine margin 0.125 |
+| Reset: a short prompt after the long request repeats its IDs and logits bit for bit | pass |
+| Prompt split at 1,024 and 3,000 (three chunks) against chunks of 2,048: KL ≤ 0.01, same argmax | pass, identical bits |
+| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax | pass, KL 4.9e-7, largest logit difference 0.28 |
+| Negative control, the oracle one position later: fails mean KL by 10× and top-1 | pass (fails as it should), KL 9.25, top-1 0% |
+| Selection: engine closer to the sparse oracle than the dense one, when dense is ≥ KL 0.01 from sparse | not applied: dense is KL 0.0022 from sparse |
+
+**The logits barely see the selection.** On this prompt the dense oracle is KL 0.0022 from the sparse one, with 94.5% top-1 agreement. That is about the engine's own distance from the sparse oracle (0.0023). The engine is 0.0029 from the dense one, slightly farther, but the difference is inside the noise, so the gate was not applied. A logit-level pass therefore does not show that the engine selects the right keys. It does show that sparse decoding past 2,048 positions keeps the oracle's output.
+
+**Block-level evidence (reported, not gated).** The engine's per-block taps of the last prompt row (position 3,583, prefilled in the second chunk) were compared with both oracles. The number is the RMS of the difference over the RMS of the oracle's row:
+
+| Block | Engine vs sparse | Engine vs dense | Sparse vs dense |
+| ---: | ---: | ---: | ---: |
+| 3 (attention) | 0.0034 | 0.0036 | 0.0012 |
+| 7 (attention) | 0.0036 | 0.0068 | 0.0058 |
+| 12 (attention) | 0.0051 | 0.0081 | 0.0067 |
+| 17 (attention) | 0.0162 | 0.0229 | 0.0178 |
+| 22 (attention) | 0.084 | 0.087 | 0.031 |
+| 39 (last) | 0.061 | 0.055 | 0.055 |
+
+At blocks 7, 12 and 17, where sparse and dense differ by more than the engine's rounding, the engine sits with the sparse oracle. From block 22 on, routing near ties move every path by 6–9%, and the comparison says nothing. This is one row of one prompt.
+
+**Cost.** The engine phase took one GPU window (open 8.9 s, the 3,584-ID prefill 6.3 s, 128 IDs in 2.0 s). The oracle ran both variants over 3,711 positions in 715 s (6 threads, `nice -n 10`), with a peak footprint of 6.4 GiB. The live server's `/health` was `ok` after the window.
+
 ### Speed
 
 Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = prompt + 63, greedy, no MTP, thermal state 0) on the M5 Max. The prompts repeat the long prompt's IDs. Prefill throughput is prompt IDs over the summed chunk times.
@@ -1150,7 +1186,7 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 | 2,048 | 1 | 3.31 | 618 | 34.3 † | 3 |
 | 8,192 | 4 | 17.44 | 470 † | 36.6 † | 6 |
 
-† Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block). No oracle check covers it yet. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
+† Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block); the [long-context gates](#long-context-gates-past-2048-positions) cover it. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
 ### Memory
 
@@ -1168,30 +1204,88 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 ### Not verified
 
-- Positions past 2,048: the sparse path in prefill and decode, against the oracle.
+- The indexer's key selection at the logit level. Past 2,048 positions the logits pass every gate, but on the tested prompt dense attention is only KL 0.0022 from sparse. Only the block-level look at one row ([long-context gates](#long-context-gates-past-2048-positions)) favours the sparse oracle.
+- Past 2,048 positions: more than one prompt, and positions past 3,711.
 - The MTP rollback hooks at the engine level.
-- Host sampling (temperature above 0).
-- The chat server with this model.
+- Host sampling against an oracle. It is seeded and repeatable through the server, but its distribution was not checked.
+- Qwen3-TTS unloading on a live switch to NemoChonk (checked only as a plan decision), and NemoChonk in the live LaunchAgent's full model list.
 - The `force` option of `build/qwen35_cli`, which the gates do not use.
-- Contexts longer than 8,192.
+- Contexts longer than 8,192 (speed and memory only up to 8,192; logits only up to 3,711).
 
 ### Tried and dropped
 
 - **Skipping `__pad__.<n>` tensors in the reader** (as the converter's change did). This left holes in each shard's payload, and the reader refused the folder ("gap or overlap in tensor ranges"). The pads now tile the payload as spans but are not indexed as tensors.
 - **Reading `ffn_layer` as an MoE block's own FFN sublayer.** The converter writes the mixer's sublayer, where an MoE block's weights sit, so blocks 3 onward were refused. The check now expects the mixer's sublayer for MoE blocks.
 - **Letting the first mapped weight take buffer 0.** The binder's "unbound" marker is 0, so `layers.5.experts.table`, the first tensor of the first shard, read as unbound. Buffer 0 is now reserved.
+- **Max-abs relative difference as the block-level stream metric** for the long-context look. It is the bisection's metric, but over one row of 9,216 values it follows single outliers. At block 22 it put the engine closer to the dense oracle (0.0299 against 0.0306) while the RMS ratio puts it closer to the sparse one (0.084 against 0.087). The report uses the RMS ratio. Neither is gated, and the metric was changed after seeing the numbers.
+- **64 decode steps for the long-context gates**, as in the gates below 2,048. With one prompt, 95% top-1 would have allowed three disagreements, and the earlier 854-ID prompt had three in 64. It was raised to 128 before the first run, adding 2% to the oracle's positions.
 - **The first near-tie rule: every disagreement within 1.0 logit of the oracle's top, the oracle's margin alone.** Committed before the first comparison, it failed at code step 50 by 0.008 logits.
   - **What failed:** the [bisection](#bisecting-the-two-divergences) traced the failure to a routing near tie at block 8 (experts 212 and 287, decode margin 8.8e-5, oracle margin 8.1e-4), where decode, prefill and the oracle agree within 0.43% beforehand. The engine's logits then tie exactly.
   - **Why the rule was wrong:** it judged a divergence by the oracle's confidence only. A near-tie flip several blocks upstream can leave the oracle confident while the engine is exactly undecided.
   - **The replacement:** a disagreement passes when the oracle's gap is below 1.5 logits and the engine's own logit for its choice is at most 0.25 above the oracle's top (two BF16 steps at |logit| 16–32), so it rejects a confident wrong answer on the engine's side.
   - **Evidence:** all five disagreements meet it, with engine margins of at most 0.125 and oracle gaps of at most 1.008. The first rule's result is still printed for each prompt (fail on code, pass elsewhere). All other gates are unchanged, and `compare` exits 0.
 
+## Chat server
+
+`quench-server` serves the converted checkpoint as an alternate LLM. The adapter, provider policy row and chat format were already in place, so the server needed no engine changes. The new parts are tests and a corrected policy comment.
+
+```sh
+build/quench-server ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp ... \
+  --alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench
+```
+
+The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is given as `NAME=DIR`. The defaults plan 65,536 positions with a 2,048-row chunk: 35.19 GiB, "tight" on the 48 GiB M5 Max (37.44 GiB working set; up to 131,072 positions would be tight). The plan is within 3.3 MB of what the engine allocated (37,785,174,016 bytes).
+
+- **Chat format.** `src/chat_mistral5.c` handles system messages (`developer` too), multi-turn history, tools, tool calls and results. Reasoning from earlier assistant turns (`reasoning_content` or `reasoning`) is always rendered, as mistral-common does. `chat_template_kwargs.preserve_thinking` is accepted and ignored.
+- **Reasoning effort.** The model always reasons. Requests go through the server's mapping: `minimal` and `low` become low, `medium` and `high` become high, and `xhigh` and `max` become max. With no effort, the default is high. `reasoning_effort: "none"` and `enable_thinking: false` are refused with 400 ("use reasoning_effort=low"). `reasoning_budget` is Qwen4-only and is refused.
+- **Replies.** `[THINK]…[/THINK]` becomes `reasoning_content`, and `[TOOL_CALLS]name[ARGS]{json}` becomes `tool_calls` with finish reason `tool_calls`. Streaming, stop strings, `max_tokens` (finish `length`) and the `</s>` stop ID behave as for other families.
+- **No prefix reuse or parking.** Each request zeroes the GDP state and prefills its whole prompt. A second turn costs a full prefill (about 570 IDs/s, so roughly 1.8 s per 1,000 IDs of history), and `cached_tokens` is always 0. Reuse would need GDP state snapshots at chunk boundaries, as Nemotron-H and Qwen3.5 keep them. The engine has none.
+- **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. It is seeded and repeats exactly with the same seed, but decodes at 29–30 IDs/s against 83–88 greedy.
+- **Refused.** Image input, MTP and drafts.
+- **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 from the voice lane's own headroom check: "Qwen3-TTS needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB". The error's `type` is `invalid_request_error`, as for other lane 503s. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks that decision without a GPU; it was not run live.
+
+### Checks
+
+- **`make mistral5-server-test`** needs no weights and no GPU (in `mk/cpu-goals`; `PYTHON` needs mistral-common 2.0.0rc1, as for `mistral5-chat-test`). It runs `build/quench-server-stub` with NemoChonk's `params.json` and `tekken.json` as an alternate. The stub engine now records each prompt and replays scripted output IDs. Checks:
+  - **Rendering.** For 14 requests, the prompt IDs the server hands the engine equal mistral-common's: plain, system, every effort name, two turns with reasoning, `preserve_thinking` false, tools with a call and its result, `tool_choice: "none"` and effort in `chat_template_kwargs`.
+  - **Refusals.** The three ways of turning reasoning off.
+  - **Replies.** Reasoning and content, plain and streamed. A stop string, the `</s>` stop, `max_tokens`, one and two tool calls (plain and streamed) and a tool round trip.
+  - **Server.** The catalog entry (chat and tools; no prefix reuse, parking or MTP), switching to the primary and back, `/health`, and zero reuse on every request.
+  All 30 checks pass.
+- **`make provider-policy-test`** also asserts the row's lack of reuse and parking, its thinking and tool flags, and that it has no reasoning budget.
+- **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
+- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`. All checks passed on December 18, 2026:
+
+| Check (temperature 0, effort low) | Result |
+| --- | --- |
+| Switch, load and "Reply with exactly: pong" | `pong`, finish stop, 9.7 s including the 7–9 s load |
+| Streamed "What is 17 times 24?" | `408`, 27 IDs, first delta 0.10 s |
+| Two turns (system, a stated favourite colour, then the question) | `teal`; turn 2 re-prefilled all 92 IDs, first delta 0.21 s |
+| Tool call and round trip (`lookup_color`) | `lookup_color({"item_id": 17})`, then `teal` |
+| Seeded sampling, temperature 0.7, twice | the same reply, `pong` |
+| Qwen3-TTS while NemoChonk is active | 503, as above |
+| Switch back to the primary | `pong` in 5.5 s |
+| `/health` before and after | `ok` |
+
+Server log, prompt IDs → first token, decode: 20 → 0.09 s, 84 IDs/s; 92 → 0.19 s, 84; 127 → 0.26 s, 89; sampled 20 → 0.09 s, 29–30. Over the long gates' engine run, 128 IDs decoded from position 3,584 took 2.02 s (63 IDs/s, `qwen35_cli`, capacity 65,536). That is faster than the 34–37 IDs/s `quench-generate` measured past 2,048 in the [speed table](#speed). The difference was not investigated.
+
+### Deploying
+
+The live LaunchAgent is unchanged. `build/quench-server` with the LaunchAgent's current arguments plus the two below and `--plan` exits 0 and plans NemoChonk at 65,536 positions, BF16 KV, "tight" (every other model is unchanged). To register the model, append these two arguments to `ProgramArguments` in `~/Library/LaunchAgents/<label>.plist`:
+
+```
+--alt-model
+~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench
+```
+
+No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 positions plan as tight, the KV is always BF16, and the engine does not park. The global `--kv-cache nvfp4` does not apply, since the family has no NVFP4 capability. After the plist changes, rebuild, pause consumers and run `quench-build restart --consumers-paused`, then check `/v1/models` and `/health`.
+
 ## Next: Metal
 
 1. **Converter, C reader, kernels and text engine:** done; see [converted checkpoint](#converted-checkpoint) and [engine](#engine). Logits agree with the oracle at mean KL 0.00175 and 98.0% top-1 below 2,048 positions; every gate passes after the near-tie rule was revised on bisection evidence (code step 50: a routing near tie at block 8).
-2. **Positions past 2,048:** gate the sparse indexer path against the oracle (a prompt of about 2,300 IDs keeps the oracle run short), with the oracle's `fp8_index_keys` on to match the engine's FP8 indexer cache (`nemochonk_convert_eval.Model` uses the default `R.Options()`, where it is off), then decide whether to tile the attention scores for long contexts.
+2. **Positions past 2,048:** gated ([long-context gates](#long-context-gates-past-2048-positions)): mean KL 0.0023 and 97.7% top-1 over 128 positions from 3,584. To check the selection itself, use a prompt where dense and sparse attention differ by more than the engine's noise (a retrieval prompt longer than 2,048 whose answer sits in keys the indexer should drop), or compare the selected key sets directly. Then decide whether to tile the attention scores for long contexts.
 3. **Prefill speed:** the GDP and attention projections use the GEMV kernel even in prefill (470–618 IDs/s now); a GEMM path for them is the obvious first step. Nothing was tuned.
-4. **Chat server:** run the converted folder through `quench-server` (provider policy and chat format exist; untested).
+4. **Chat server:** done ([chat server](#chat-server)). Still open: prefix reuse, which needs GDP state snapshots at chunk boundaries; and whether to keep temperature 0.7 as the default while host sampling runs at about a third of greedy speed.
 5. **MTP head** (depth 3 in `params.json`): bind it, allocate the verify checkpoints the plan already prices, run the rollback hooks, then the vision encoder.
 
 Check each kernel against the [Python oracle](#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.
