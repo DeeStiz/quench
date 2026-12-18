@@ -14,7 +14,7 @@ enum {
   GEMMA4_PARTS = 256,              // split-K parts of a global attention step
   GEMMA4_GLOBAL_RECORD = 512 + 2,  // values each part keeps for a head
   GEMMA4_SCRATCH = 19,             // buffers state() creates
-  GEMMA4_MOE_SCRATCH = 14,         // buffers gemma4_moe_alloc creates (zero: none)
+  GEMMA4_MOE_SCRATCH = 13,         // buffers gemma4_moe_alloc creates (zero: none)
 };
 
 // chunk: the most rows of a step (at most the capacity). copy_limit: the most
@@ -58,17 +58,17 @@ static inline void gemma4_scratch_sizes(const gemma4_config *c, uint32_t chunk,
     bytes[i] = sizes[i];
 }
 
-// Rows the grouped expert kernels pack slots routed rows into (each active
-// expert's run padded to 32), and the most runs they take.
+// Each active expert consumes a tile (or run) for its first selection,
+// then one more per full tile (or run) of additional selections. These
+// bounds grow monotonically with the number of active experts.
 static inline uint32_t gemma4_grouped_cap(uint32_t slots, uint32_t experts) {
   uint32_t active = slots < experts ? slots : experts;
-  return (slots + active * 31u + 31u) & ~31u;
+  return (active + (slots - active) / 16u) * 16u;
 }
 
-static inline uint32_t gemma4_grouped_bound(uint32_t cap, uint32_t slots,
-                                            uint32_t experts) {
+static inline uint32_t gemma4_grouped_bound(uint32_t slots, uint32_t experts) {
   uint32_t active = slots < experts ? slots : experts;
-  return cap / 64u + active;
+  return active + (slots - active) / 64u;
 }
 
 // The MoE block's buffers. Steps of at most eight rows take only the first
@@ -80,7 +80,7 @@ static inline void gemma4_moe_scratch_sizes(const gemma4_config *c, uint32_t chu
   uint32_t max_slots = chunk * K;
   uint32_t small_slots = (chunk < 8u ? chunk : 8u) * K;
   uint32_t max_cap = chunk > 8u ? gemma4_grouped_cap(max_slots, E) : 0u;
-  uint32_t max_bound = chunk > 8u ? gemma4_grouped_bound(max_cap, max_slots, E) : 0u;
+  uint32_t max_bound = chunk > 8u ? gemma4_grouped_bound(max_slots, E) : 0u;
   const size_t sizes[GEMMA4_MOE_SCRATCH] = {
       (size_t)m * H * 2u,                                  // r_in
       (size_t)m * E * 2u,                                  // r_logits
@@ -90,11 +90,10 @@ static inline void gemma4_moe_scratch_sizes(const gemma4_config *c, uint32_t chu
       (size_t)m * H * 2u,                                  // h2_out
       (size_t)small_slots * MF * 2u,                       // mid_small
       chunk > 8u ? (size_t)max_slots * 4u : 0u,            // pos
-      chunk > 8u ? (size_t)(max_cap / 32u) * 4u : 0u,      // owner
+      chunk > 8u ? (size_t)(max_cap / 16u) * 4u : 0u,      // owner
       chunk > 8u ? (size_t)(max_bound + 1u) * 4u : 0u,     // runs
-      chunk > 8u ? (size_t)max_cap * H * 2u : 0u,          // packed_in
-      chunk > 8u ? (size_t)max_cap * MF * 2u : 0u,         // g_buf
-      chunk > 8u ? (size_t)max_cap * MF * 2u : 0u,         // u_buf
+      chunk > 8u ? (size_t)max_cap * 4u : 0u,              // source
+      chunk > 8u ? (size_t)max_cap * MF * 2u : 0u,         // mid
       chunk > 8u ? (size_t)max_cap * H * 2u : 0u,          // packed_out
   };
   for (uint32_t i = 0; i < GEMMA4_MOE_SCRATCH; i++)

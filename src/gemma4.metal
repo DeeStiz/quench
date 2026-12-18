@@ -1,5 +1,6 @@
 // Gemma 4 text tower (12B Unified, 26B-A4B MoE, 31B Dense). BF16 activations and FP32 reductions.
 #include "kv_tiles.h"
+#include "gemma4_geglu.h"
 using namespace metal;
 
 #define PARAMS constant uint *p [[buffer(15)]]
@@ -23,12 +24,7 @@ kernel void gemma_residual(device bfloat *x, device const bfloat *update,
 kernel void gemma_geglu(device bfloat *gate, device const bfloat *up,
                          PARAMS, INDEX) {
   if (i >= p[0]) return;
-  float a = float(gate[i]);
-  // Saturate the tails before tanh. Metal fast::tanh can overflow on
-  // large negative inputs even though the BF16 result is already zero.
-  float z = 0.7978845608f * a * (1.f + 0.044715f * a * a);
-  float g = 0.5f * a * (1.f + precise::tanh(clamp(z, -10.f, 10.f)));
-  gate[i] = bfloat(float(bfloat(g)) * float(up[i]));
+  gate[i] = gemma_geglu_value(gate[i], up[i]);
 }
 
 kernel void gemma_softcap(device bfloat *logits, PARAMS, INDEX) {
