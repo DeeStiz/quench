@@ -109,3 +109,10 @@ src/nemochonk_moe.h
 src/nemochonk_moe.metal
 tests/nemochonk_moe_unit_test.c
 mk/nemochonk_moe.mk
+# NemoChonk wide residual: emit helpers, block assembly and their model-free
+# test (make nemochonk-residual-unit-test, run by make portable-test).
+src/nemochonk_residual.c
+src/nemochonk_residual.h
+src/nemochonk_residual.metal
+tests/nemochonk_residual_unit_test.c
+mk/nemochonk_residual.mk
