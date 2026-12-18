@@ -70,6 +70,24 @@ int nca_sparse(const nca_dims *d, uint32_t pos0, uint32_t rows) {
   return (uint64_t)pos0 + rows > d->topk;
 }
 
+// Bound the score matrix, never the set of keys a query can see. Leave room
+// for at least one complete row. Round the row count down only when emitting
+// ops so priming at the longest context always covers shorter strides.
+static uint64_t score_values(uint64_t keys, uint32_t rows) {
+  uint64_t limit = keys > NCA_SCORE_VALUES ? keys : NCA_SCORE_VALUES;
+  return keys * rows < limit ? keys * rows : limit;
+}
+
+uint32_t nca_block_ops(const nca_dims *d, uint32_t pos0, uint32_t rows) {
+  if (!rows)
+    return 0;
+  if (!nca_sparse(d, pos0, rows))
+    return NCA_OPS_DENSE;
+  uint64_t keys = (uint64_t)pos0 + rows;
+  uint32_t band = (uint32_t)(score_values(keys, rows) / keys);
+  return NCA_OPS_SPARSE + 2u * ((rows - 1u) / band);
+}
+
 nca_scratch_bytes nca_scratch_size(const nca_dims *d, uint32_t pos0,
                                    uint32_t rows) {
   uint64_t r = rows, keys = (uint64_t)pos0 + rows;
@@ -80,7 +98,7 @@ nca_scratch_bytes nca_scratch_size(const nca_dims *d, uint32_t pos0,
       .xn = r * d->dim * 2u,
       .iq = r * d->index_heads * d->index_dim * 2u,
       .iw = r * d->index_heads * 2u,
-      .scores = r * keys * 4u,
+      .scores = score_values(keys, rows) * 4u,
       .sel = r * d->topk * 4u,
       .attn = r * qw * 2u,
   };
@@ -163,10 +181,14 @@ int nca_emit_block(q35_graph *g, const nca_dims *d, const nca_weights *w,
        B(K, q35_f32_bits(d->eps)), rows, 1, 1, 256);
   q35_matrix_range(g, s->xn, w->iq, s->iq, K, Hi * Di, rows, 0, Hi * Di, 0);
   q35_matrix_range(g, x, w->iw, s->iw, K, Hi, rows, 0, Hi, 0);
-  EMIT(g, "nca_index_score", B(s->iq, s->iw, c->ik, c->iks, s->scores),
-       B(pos0, rows, keys, Hi, q35_f32_bits(iscale), Hi), up(keys, 32), rows,
-       1, 256);
-  EMIT(g, "nca_select", B(s->scores, s->sel), B(pos0, keys, d->topk), rows, 1,
-       1, NCA_SELECT_WIDTH);
+  uint32_t band = (uint32_t)(score_values(keys, rows) / keys);
+  for (uint32_t first = 0; first < rows && !g->failed;) {
+    uint32_t n = rows - first < band ? rows - first : band;
+    EMIT(g, "nca_index_score", B(s->iq, s->iw, c->ik, c->iks, s->scores),
+         B(pos0, n, keys, Hi, q35_f32_bits(iscale), Hi, first), up(keys, 32), n, 1, 256);
+    EMIT(g, "nca_select", B(s->scores, s->sel), B(pos0, keys, d->topk, first),
+         n, 1, 1, NCA_SELECT_WIDTH);
+    first += n;
+  }
   return nca_emit_attend(g, d, w, s, c, out, pos0, rows);
 }

@@ -108,7 +108,7 @@ build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-g
 
 ### Local service
 
-The local configuration registers 13 models across four lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media models (`flux2-klein`, `supertonic`, `qwen3-tts` and `qwen3-asr`). The LTX-2.5 checkpoint was deleted from this Mac on December 18, 2026 to make room for NemoChonk, so the local service no longer passes `--video-model`; the video lane and its docs below still apply to anyone who registers it. One LLM engine is active at a time with its own capacity and KV precision.
+The local configuration registers eleven chat models (the original, Swift and two [trellis Qwen4](trellis.md) checkpoints, Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified, Gemma 4 26B-A4B MoE, Sabi-Noema and [NemoChonk](#mistral-5-nemochonk)), one decision model and four media models (`flux2-klein`, `supertonic`, `qwen3-tts` and `qwen3-asr`). The LTX-2.5 checkpoint was deleted from this Mac on December 18, 2026 to make room for NemoChonk, so the local service no longer passes `--video-model`; the video lane and its docs below still apply to anyone who registers it. One LLM engine is active at a time with its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
@@ -127,7 +127,7 @@ The local configuration registers 13 models across four lanes with nine LLMs (or
 | `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
 | `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane (not registered locally since December 18, 2026) | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
 
-[NemoChonk](#mistral-5-nemochonk) is not registered yet. Adding `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench` to the LaunchAgent adds it as another LLM. With the other arguments unchanged, it plans 65,536 positions, BF16 KV, "tight".
+The LaunchAgent passes `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. Its default 65,536 positions use BF16 KV.
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
@@ -350,14 +350,14 @@ limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
 ### Mistral 5 NemoChonk
 
-The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It plans 35.19 GiB at the default 65,536 positions ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
+The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 34.23 GiB](nemochonk.md#scratch-reuse) at the default 65,536 positions ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
 
 - **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. `reasoning_effort` maps `minimal`/`low` to low, `medium`/`high` to high and `xhigh`/`max` to max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
 - **Limits.**
   - No prefix reuse or parking: every request prefills its whole prompt at about 570 IDs/s, and `cached_tokens` is 0.
   - No MTP or drafts, and no image input.
   - Sampling (default temperature 0.7, top-p 0.95) runs on the host at 29–30 IDs/s. Greedy (`"temperature": 0`) decodes at 84–89 IDs/s on short prompts and 63–66 IDs/s at 2,048–8,192 positions.
-- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 ("needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB"). Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first, and Qwen3-TTS answers again once the primary is back (all seen in `tests/nemochonk_server_test.py --tts`).
+- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 because speech needs 4.26 GiB and the model leaves less than that available. Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first, and Qwen3-TTS answers again once the primary is back (all seen in `tests/nemochonk_server_test.py --tts`).
 
 ## Request queue
 

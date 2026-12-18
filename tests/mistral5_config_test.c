@@ -10,6 +10,7 @@
 #include "../src/checkpoint.h"
 #include "../src/mistral5_config.h"
 #include "../src/model_plan.h"
+#include "../src/nemochonk_graph.h"
 
 #include <assert.h>
 #include <stdarg.h>
@@ -613,6 +614,101 @@ static void converted_checks(const char *base) {
   assert(!k && strstr(error, "gap"));
 }
 
+// A phase can share with its neighbours, but never within the phase. Check
+// capacities as well as identities when a smaller graph reorders the requests.
+typedef struct {
+  uint64_t size[64];
+  uint32_t count;
+} test_buffers;
+
+static int make_buffer(void *ctx, uint64_t bytes) {
+  test_buffers *b = ctx;
+  assert(b->count + 1 < sizeof b->size / sizeof *b->size);
+  b->size[++b->count] = bytes;
+  return (int)b->count;
+}
+
+static void check_graph_scratch(nk_forward *f, uint32_t start, uint32_t rows, uint32_t mode) {
+  test_buffers *b = f->scratch.context;
+  const ncr_model_dims *d = &f->d;
+  nk_work w;
+  qd_scratch_reset(&f->scratch);
+  int rc = nk_take_scratch(f, start, rows, mode, &w);
+  assert(!rc);
+  ncr_scratch_bytes r = ncr_scratch_size(&d->res, rows);
+  ncg_scratch_bytes g = ncg_scratch_size(&d->gdp, ncr_pad_rows(rows));
+  nca_scratch_bytes a = nca_scratch_size(&d->attn, start, rows);
+  ncm_scratch_bytes m =
+      ncm_scratch_size(&d->moe, rows, mode == NCR_DECODE ? NCM_DECODE : NCM_PREFILL);
+  typedef struct {
+    uint32_t id;
+    uint64_t bytes;
+  } use;
+#define CHECK(member) {w.member, member}
+#define STREAMS {w.streams, ncr_stream_bytes(&d->res, rows)}
+#define MIXER STREAMS, CHECK(r.x), CHECK(r.mix)
+#define TAPS CHECK(r.alt), CHECK(m.logits), CHECK(m.ids), CHECK(m.wts)
+  uint64_t dim = d->res.dim;
+  // Independently name all live values at each use, including the prompt
+  // output (streams) and route taps across the last residual write.
+  const use phases[][12] = {
+      {MIXER, CHECK(g.qkv), CHECK(g.ab), CHECK(g.z), CHECK(g.conv_out), CHECK(g.y),
+       CHECK(g.normed)},
+      {MIXER, CHECK(a.q), CHECK(a.ik), CHECK(a.xn), CHECK(a.iq), CHECK(a.iw), CHECK(a.scores),
+       CHECK(a.sel), CHECK(a.attn)},
+      {MIXER, CHECK(r.dense_mid), CHECK(r.dense_out)},
+      {MIXER, CHECK(r.alt)},
+      {TAPS, STREAMS, CHECK(m.sc), CHECK(m.xf), CHECK(m.mid), CHECK(m.lat)},
+      {TAPS, CHECK(m.lat), CHECK(m.xf), CHECK(m.pos), CHECK(m.runs), CHECK(m.packed),
+       CHECK(m.mid)},
+      {TAPS, CHECK(m.mid), CHECK(m.xf), CHECK(m.pos), CHECK(m.runs), CHECK(m.y),
+       CHECK(m.normed)},
+      {TAPS, CHECK(m.normed), CHECK(m.routed), CHECK(m.xf), CHECK(m.sh_mid)},
+      {TAPS, CHECK(m.routed), CHECK(m.sh_mid), CHECK(m.shared)},
+      {TAPS, CHECK(m.routed), CHECK(m.shared), CHECK(r.upd), STREAMS},
+      {STREAMS, {w.pre, rows * dim * 4}, {w.out, ncr_pad_rows(rows) * dim * 2}, {w.last, dim * 2}},
+  };
+#undef TAPS
+#undef MIXER
+#undef STREAMS
+#undef CHECK
+  for (size_t i = 0; i < sizeof phases / sizeof *phases; ++i) {
+    uint64_t seen = 0;
+    for (size_t j = 0; j < sizeof phases[i] / sizeof *phases[i]; ++j) {
+      use u = phases[i][j];
+      if (!u.id && !u.bytes)
+        continue;
+      assert(u.id && u.id <= b->count && b->size[u.id] >= u.bytes);
+      assert(!(seen & (1ull << u.id)));
+      seen |= 1ull << u.id;
+    }
+  }
+}
+
+static void scratch_checks(const m5_config *c, uint32_t capacity, uint32_t chunk) {
+  test_buffers b = {0};
+  nk_forward *f = calloc(1, sizeof *f);
+  assert(f);
+  nk_dims(c, &f->d);
+  f->scratch.create = make_buffer;
+  f->scratch.context = &b;
+  f->scratch.lowest_handle = 1;
+  check_graph_scratch(f, capacity - chunk, chunk, NCR_PREFILL);
+  assert(b.count == 11); // streams and connectors, plus the widest phase
+  f->scratch.limit = f->scratch.bytes;
+  // Changing the stride or the tail size can reorder the same set of
+  // requests. No graph may need to grow the pool after priming.
+  for (uint32_t rows = 1; rows <= chunk; ++rows) {
+    check_graph_scratch(f, 0, rows, NCR_PREFILL);
+    check_graph_scratch(f, capacity - rows, rows, NCR_PREFILL);
+    if (rows <= 8)
+      check_graph_scratch(f, capacity - rows, rows, NCR_DECODE);
+  }
+  assert(b.count == 11);
+  qd_scratch_free(&f->scratch);
+  free(f);
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     fputs("usage: mistral5_config_test DIR [REAL_CHECKPOINT]\n", stderr);
@@ -636,6 +732,10 @@ int main(int argc, char **argv) {
          c.block[1].mixer_sublayer == 2 && c.block[1].ffn_sublayer == 3);
   assert(c.block[3].ffn == M5_FFN_DENSE && c.block[3].ffn_sublayer == 7);
   assert(c.mtp_layers == 1 && c.vision && c.residual_streams == 3 && c.qscale_block == 32);
+
+  scratch_checks(&c, 8, 1);
+  scratch_checks(&c, 4096, 512);
+  scratch_checks(&c, 131200, 2048);
 
   // 2. Unknown keys and unsupported values are refused by field and reason.
   refused("foo", json_integer(1), "foo");

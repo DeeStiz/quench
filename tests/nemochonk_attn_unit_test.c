@@ -254,6 +254,36 @@ static void sparse(void) {
         !strcmp(ops[1].kernel, "q35_affine_linear"));
 }
 
+static void score_bands(void) {
+  // A 2,048-row chunk at the engine limit has eight 255-row bands and
+  // an eight-row tail. Keys and selected positions are global throughout.
+  const uint32_t rows = 2048, keys = 131200, pos = keys - rows;
+  nca_cache c = cache;
+  c.cap = keys;
+  nca_scratch_bytes bytes = nca_scratch_size(&nemochonk, pos, rows);
+  CHECK(bytes.scores == 128u * 1024u * 1024u);
+  CHECK(nca_scratch_size(&nemochonk, 65536 - rows, rows).scores == bytes.scores);
+  CHECK(nca_scratch_size(&nemochonk, 65536 - 512, 512).scores == bytes.scores);
+  q35_graph g = graph();
+  CHECK(!nca_emit_block(&g, &nemochonk, &weights, &scratch, &c, 1, 2, pos, rows));
+  CHECK(g.count == NCA_OPS_SPARSE + 16 &&
+        g.count == nca_block_ops(&nemochonk, pos, rows));
+  uint32_t first = 0;
+  for (uint32_t i = 8; i < g.count - 2; i += 2) {
+    const qd_op *score = &ops[i], *select = &ops[i + 1];
+    uint32_t n = first == 2040 ? 8 : 255;
+    CHECK(!strcmp(score->kernel, "nca_index_score") && score->groups[1] == n &&
+          score->params[0] == pos && score->params[1] == n && score->params[2] == keys &&
+          score->params[6] == first && (uint64_t)n * keys * 4 <= bytes.scores);
+    CHECK(!strcmp(select->kernel, "nca_select") && select->groups[0] == n &&
+          select->params[0] == pos && select->params[1] == keys && select->params[3] == first);
+    CHECK(score->buffers[4] == scratch.scores && select->buffers[0] == scratch.scores &&
+          select->buffers[1] == scratch.sel);
+    first += n;
+  }
+  CHECK(first == rows && ops[g.count - 2].groups[1] == rows);
+}
+
 static void refusals(void) {
   q35_graph g = graph();
   CHECK(nca_emit_block(&g, &nemochonk, &weights, &scratch, &cache, 1, 2, 4090,
@@ -288,6 +318,7 @@ int main(int argc, char **argv) {
   signatures(argv[1]);
   dense();
   sparse();
+  score_bands();
   refusals();
   if (failures) {
     fprintf(stderr, "nemochonk_attn_unit_test: %d failures\n", failures);

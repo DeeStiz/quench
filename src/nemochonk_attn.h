@@ -37,7 +37,8 @@ enum {
   NCA_MAX_HEAD_DIM = 256,
   NCA_SELECT_WIDTH = 1024, // threads of one nca_select row
   NCA_OPS_DENSE = 7,
-  NCA_OPS_SPARSE = 12,
+  NCA_OPS_SPARSE = 12, // one score band, two more ops per additional band
+  NCA_SCORE_VALUES = 32u * 1024u * 1024u, // at most 128 MiB for the engine
 };
 
 typedef struct {
@@ -50,7 +51,7 @@ int nca_dims_check(const nca_dims *d, char *error, size_t size);
 // Cache bytes per position: BF16 K and V, FP8 indexer key and its F32 scale.
 uint64_t nca_cache_bytes_per_position(const nca_dims *d);
 // Scratch for rows query rows at positions pos0 ..: q, ik, xn, iq, iw,
-// scores (F32 [rows, pos0 + rows]), sel (U32 [rows, topk]), attn.
+// scores (one F32 band of complete key rows), sel (U32 [rows, topk]), attn.
 typedef struct {
   uint64_t q, ik, xn, iq, iw, scores, sel, attn;
 } nca_scratch_bytes;
@@ -58,6 +59,7 @@ nca_scratch_bytes nca_scratch_size(const nca_dims *d, uint32_t pos0,
                                    uint32_t rows);
 // 1 when a call of rows at pos0 takes the indexer path.
 int nca_sparse(const nca_dims *d, uint32_t pos0, uint32_t rows);
+uint32_t nca_block_ops(const nca_dims *d, uint32_t pos0, uint32_t rows);
 
 int nca_ops_register(void);
 const qd_signature *nca_ops_signatures(uint32_t *count);

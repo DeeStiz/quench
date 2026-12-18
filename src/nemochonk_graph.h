@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 enum {
-  NK_MAX_OPS = 2048, // one graph: 40 blocks of at most 30 ops, plus the ends
+  NK_MAX_OPS = 2048, // 40 blocks, including up to nine score bands per sparse layer
 };
 
 // The kernels' dimensions from params.json (no checks).

@@ -214,7 +214,7 @@ class Block:
         R = self.N
         self.s = Scratch(dev.buffer(nbytes=R * H * self.hd * 2), dev.buffer(nbytes=R * Di * 2),
                          dev.buffer(nbytes=R * self.D * 2), dev.buffer(nbytes=R * Hi * Di * 2),
-                         dev.buffer(nbytes=R * Hi * 2), dev.buffer(nbytes=R * cap * 4),
+                         dev.buffer(nbytes=R * Hi * 2), dev.buffer(nbytes=min(R * cap * 4, 128 << 20)),
                          dev.buffer(nbytes=R * meta["topk"] * 4),
                          dev.buffer(nbytes=R * H * self.hd * 2))
         self.c = Cache(dev.buffer(nbytes=cap * self.hd * 2), dev.buffer(nbytes=cap * self.hd * 2),
@@ -496,6 +496,28 @@ def main():
         got = dev.read(obuf, np.uint32).astype(np.int64)
         want = np.sort(np.argsort(-s.astype(np.float64), kind="stable")[:2048])
         note(f"nca_select alone: {name}", np.array_equal(got, want))
+
+    # A full-size key stride needs two score bands (512 rows and 16).
+    # Seed the cache from real projected keys, including ties. Compare to
+    # separate calls which each fit one band, with a different split point.
+    cap, rows, split = 65536, 528, 256
+    start = cap - rows
+    big_block = Block(dev, dict(meta, ids=meta["ids"][:rows]), a, cap)
+    indices = np.arange(start) % N
+    for key, buf in (("K", big_block.c.k), ("V", big_block.c.v),
+                     ("IK", big_block.c.ik), ("IKS", big_block.c.iks)):
+        dev.write(buf, ca[key][indices])
+    x = a["x"][:rows]
+    whole = big_block.step(start, rows, TOPK, x)
+    chosen = big_block.selection(rows, TOPK)
+    parts, selections = [], []
+    for begin, end in ((0, split), (split, rows)):
+        dev.fill(big_block.s.sel, 0xff)
+        parts.append(big_block.step(start + begin, end - begin, TOPK, x[begin:end]))
+        selections.append(big_block.selection(end - begin, TOPK))
+    note("two score bands match separate calls at 65,536 keys",
+         np.array_equal(whole, np.vstack(parts)) and np.array_equal(chosen, np.vstack(selections)),
+         rows=rows, selected=int(chosen.size))
 
     # 9. Controls.
     def control(case, got, ref, factor):
