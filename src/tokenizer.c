@@ -258,6 +258,14 @@ qt_tokenizer *qt_open(const char *directory, char *error, size_t error_size) {
     qt_free(t);
     return NULL;
   }
+  // The other loaders already populated the byte IDs from their own
+  // vocabularies. Tiktoken and Tekken use ranks of raw byte strings.
+  if (!t->merges && t->table) {
+    for (unsigned i = 0; i < 256; ++i) {
+      uint8_t byte = (uint8_t)i;
+      t->byte_id[i] = qt_rank(t, &byte, 1);
+    }
+  }
   return t;
 }
 
@@ -486,6 +494,74 @@ static size_t piece_end(qt_text t, size_t i, unsigned word) {
   return last; // leave the last whitespace character for the next word
 }
 
+// A single tiktoken or Tekken piece can span a whole CJK passage or
+// thousands of spaces. Use a tournament tree instead of scanning and
+// shifting the remaining sequence after each merge. Each byte holds a
+// leaf and one internal node, at the old part array's cost on arm64.
+typedef struct {
+  uint32_t length, rank;
+  uint64_t winner;
+} merge_node;
+
+// Leaves [n, 2n) hold pair ranks, internal nodes [1, n) hold the minimum
+// (rank, byte offset) in their subtree. Ties go left even for odd n.
+static uint64_t candidate(const merge_node *nodes, size_t n, size_t i) {
+  if (i < n)
+    return nodes[i].winner;
+  size_t pos = i - n;
+  return ((uint64_t)nodes[pos].rank << 32) | pos;
+}
+
+static uint64_t minimum(const merge_node *nodes, size_t n, size_t i) {
+  uint64_t a = candidate(nodes, n, 2 * i), b = candidate(nodes, n, 2 * i + 1);
+  return a < b ? a : b;
+}
+
+static void update_rank(merge_node *nodes, size_t n, size_t pos, uint32_t rank) {
+  nodes[pos].rank = rank;
+  for (size_t i = (n + pos) / 2; i; i /= 2) {
+    uint64_t best = minimum(nodes, n, i);
+    if (nodes[i].winner == best)
+      break;
+    nodes[i].winner = best;
+  }
+}
+
+static int merge_long(const qt_tokenizer *t, const uint8_t *p, size_t n,
+                      qt_ids *out) {
+  if (n > UINT32_MAX || n > SIZE_MAX / sizeof(merge_node))
+    return -1;
+  merge_node *nodes = malloc(n * sizeof *nodes);
+  if (!nodes)
+    return -1;
+  for (size_t i = 0; i < n; ++i) {
+    nodes[i].length = 1;
+    nodes[i].rank = i + 1 < n ? qt_rank(t, p + i, 2) : QT_NO_RANK;
+  }
+  for (size_t i = n - 1; i; --i)
+    nodes[i].winner = minimum(nodes, n, i);
+  while (nodes[1].winner >> 32 != QT_NO_RANK) {
+    size_t left = (uint32_t)nodes[1].winner;
+    size_t right = left + nodes[left].length;
+    size_t end = right + nodes[right].length;
+    // Store each span's length on both ends so its neighbors can find it.
+    // Only the removed pair and its two adjacent pairs need new ranks.
+    nodes[left].length = nodes[end - 1].length = (uint32_t)(end - left);
+    update_rank(nodes, n, right, QT_NO_RANK);
+    update_rank(nodes, n, left, end < n ? qt_rank(t, p + left, end - left + nodes[end].length)
+                                        : QT_NO_RANK);
+    if (left) {
+      size_t before = left - nodes[left - 1].length;
+      update_rank(nodes, n, before, qt_rank(t, p + before, end - before));
+    }
+  }
+  int status = 0;
+  for (size_t i = 0; i < n && !status; i += nodes[i].length)
+    status = qt_ids_push(out, qt_rank(t, p + i, nodes[i].length));
+  free(nodes);
+  return status;
+}
+
 // tiktoken's byte_pair_merge over one piece.
 typedef struct {
   size_t start;
@@ -494,13 +570,14 @@ typedef struct {
 
 static int merge(const qt_tokenizer *t, const uint8_t *p, size_t n,
                  qt_ids *out) {
+  if (n == 1)
+    return qt_ids_push(out, t->byte_id[*p]);
   uint32_t whole = qt_rank(t, p, n);
   if (whole != QT_NO_RANK)
     return qt_ids_push(out, whole);
-  part stack[64];
-  part *parts = n + 1 <= 64 ? stack : malloc((n + 1) * sizeof *parts);
-  if (!parts)
-    return -1;
+  if (n >= 64)
+    return merge_long(t, p, n, out);
+  part parts[64];
   size_t count = n + 1;
   for (size_t i = 0; i + 1 < n; ++i)
     parts[i] = (part){i, qt_rank(t, p + i, 2)};
@@ -531,8 +608,6 @@ static int merge(const qt_tokenizer *t, const uint8_t *p, size_t n,
   for (size_t i = 0; i + 1 < count && !status; ++i)
     status = qt_ids_push(out, qt_rank(t, p + parts[i].start,
                                    parts[i + 1].start - parts[i].start));
-  if (parts != stack)
-    free(parts);
   return status;
 }
 
@@ -651,9 +726,15 @@ int qt_encode(const qt_tokenizer *t, const char *data, size_t len,
   const uint8_t *s = (const uint8_t *)data;
   if (!allow_special)
     return encode_ordinary(t, s, len, out);
+  int brackets = t->tekken || (qt_quirks(t) & QD_TOK_NEMOTRON_H);
   size_t start = 0;
   for (size_t i = 0; i < len; ++i) {
-    if (s[i] != '<' && !((t->tekken || (qt_quirks(t) & QD_TOK_NEMOTRON_H)) && s[i] == '['))
+    if (!brackets) {
+      const uint8_t *marker = memchr(s + i, '<', len - i);
+      if (!marker)
+        break;
+      i = (size_t)(marker - s);
+    } else if (s[i] != '<' && s[i] != '[')
       continue;
     int32_t id = special_at(t, s, len, i);
     if (id < 0)
