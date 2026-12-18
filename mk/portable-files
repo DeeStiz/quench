@@ -88,3 +88,10 @@ src/mistral5_config.h
 src/plan_mistral5.c
 tests/mistral5_config_test.c
 mk/mistral5.mk
+# NemoChonk latent MoE: emit helpers and their model-free test
+# (make nemochonk-moe-unit-test, run by make portable-test).
+src/nemochonk_moe.c
+src/nemochonk_moe.h
+src/nemochonk_moe.metal
+tests/nemochonk_moe_unit_test.c
+mk/nemochonk_moe.mk
