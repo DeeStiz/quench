@@ -55,7 +55,8 @@ int main(void) {
                                : QD_ARCH_UNKNOWN;
       int is_ink = arch == QD_ARCH_INKLING2;
       int plain = arch == QD_ARCH_NEMOTRON_H ||
-                  arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4; // no drafts yet
+                  arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4 ||
+                  arch == QD_ARCH_MISTRAL5; // no drafts yet
       json_t *ld = json_object_get(open, "loop_depth");
       if (json_is_integer(ld)) {
         char depth[16];

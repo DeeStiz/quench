@@ -21,7 +21,7 @@ Checks, all against mistral-common 2.0.0rc1 (the oracle, tests only):
   - scripted output IDs come back as reasoning_content, content, tool calls,
     finish reasons and usage, streamed and not, with stop strings, the </s>
     stop ID and max_tokens;
-  - /v1/models lists NemoChonk with chat and tools and no prefix reuse;
+  - /v1/models lists NemoChonk with chat, tools and prefix reuse;
   - switching to the primary and back, and /health.
 """
 import json
@@ -135,6 +135,15 @@ def main():
             run(server, s, tok)
             if failures:
                 print(server.log()[-4000:])
+        s = Script(root, tok)
+        s.add(s.ids("[THINK]", "Count them.", "[/THINK]", "There are 25.", "</s>"))
+        with Q.Server(binary, primary, "--alt-model", f"{NAME}={alt}", "--no-reuse",
+                      token_ms=1) as server:
+            status, _, result, _ = server.post("/v1/chat/completions", dict(
+                model=NAME, messages=[dict(role="user", content="Hi")], max_tokens=64, temperature=0))
+            check("--no-reuse disables NemoChonk reuse",
+                  status == 200 and result["model"] == NAME and "stub: request reuse=0" in server.log(),
+                  result)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("mistral5_server_test: " + ("all checks passed" if not failures else f"{failures} FAILED"))
@@ -145,8 +154,8 @@ def run(server, s, tok):
     status, models, _ = server.get("/v1/models")
     entry = next((m for m in models["data"] if m["id"] == NAME), None)
     caps = set(entry["quench"]["capabilities"]) if entry else set()
-    check("/v1/models lists NemoChonk with chat and tools, no prefix reuse or parking",
-          status == 200 and {"chat", "tools"} <= caps and not caps & {"prefix_reuse", "parking", "mtp"},
+    check("/v1/models lists NemoChonk with chat, tools and prefix reuse, no parking",
+          status == 200 and {"chat", "tools", "prefix_reuse"} <= caps and not caps & {"parking", "mtp"},
           entry)
 
     answer = s.ids("[THINK]", "Count them.", "[/THINK]", "There are 25.", "</s>")
@@ -292,8 +301,9 @@ def run(server, s, tok):
     check("/health", status == 200 and health.get("status") == "ok", health)
     log = server.log()
     import re
-    reused = [int(x) for x in re.findall(r"prompt \d+ \(reused (\d+)", log)]
-    check("no prefix reuse: every request is a fresh prefill", reused and not any(reused), reused)
+    # A stub observes the request flag. Only the real engine can report a hit.
+    flags = re.findall(r"stub: request reuse=(\d+)", log)
+    check("server requested resident reuse after switching back", flags and flags[-1] == "1", flags)
 
 
 if __name__ == "__main__":

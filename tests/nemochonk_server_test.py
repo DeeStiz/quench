@@ -8,7 +8,7 @@ and the converted NemoChonk folder as --alt-model (and, with --tts, a
 Qwen3-TTS lane), then checks, at temperature 0 unless noted:
   - a chat completion, a streamed one, a two-turn conversation and a tool
     call round trip on NemoChonk, with reasoning and finish reasons;
-  - seeded sampling (temperature 0.7) twice gives the same reply;
+  - seeded sampling (temperature 0.7) gives the same reply on a cached retry;
   - with --tts: Qwen3-TTS answers beside the primary, the switch to NemoChonk
     unloads it, it answers 503 while NemoChonk is active and 200 again after
     switching back;
@@ -134,7 +134,7 @@ def run(base, a, log_path):
     check("/health before", status == 200 and health.get("status") == "ok", health)
     _, models = get(v1 + "/models")
     entry = next((m for m in models["data"] if m["id"] == NAME), {})
-    check("/v1/models lists NemoChonk (chat, tools)", {"chat", "tools"} <= set(entry.get("quench", {}).get("capabilities", [])),
+    check("/v1/models lists NemoChonk (chat, tools, reuse)", {"chat", "tools", "prefix_reuse"} <= set(entry.get("quench", {}).get("capabilities", [])),
           entry)
 
     body = {"model": NAME, "temperature": 0, "reasoning_effort": "low", "max_tokens": 2048,
@@ -168,9 +168,10 @@ def run(base, a, log_path):
     turn2 = turn1 + [{"role": "assistant", "content": r1.get("content"), "reasoning_content": r1.get("reasoning_content")},
                      {"role": "user", "content": "What is my favorite color? One word."}]
     reasoning, content, calls, finish, usage, ttft2 = stream(v1, dict(body, messages=turn2))
-    check(f"two turns (turn 2 first delta {ttft2:.2f} s, full re-prefill of {usage and usage['prompt_tokens']} IDs)",
+    cached = (usage or {}).get("prompt_tokens_details", {}).get("cached_tokens", 0)
+    check(f"two turns (turn 2 first delta {ttft2:.2f} s, reused {cached} IDs)",
           status == 200 and "teal" in content.lower() and finish == "stop"
-          and usage["prompt_tokens_details"]["cached_tokens"] == 0, (r1, content, usage))
+          and 0 < cached < usage["prompt_tokens"], (r1, content, usage))
 
     msgs = [{"role": "user", "content": "Use lookup_color for item ID 17. After the tool replies, say only the color."}]
     tool_body = dict(body, tools=COLOR, messages=msgs)
@@ -194,9 +195,14 @@ def run(base, a, log_path):
 
     sampled = dict(body, temperature=0.7, top_p=0.95, seed=321)
     replies = []
-    for _ in range(2):
+    for retry in range(2):
         status, text = post(v1, sampled, timeout=900)
-        replies.append(json.loads(text)["choices"][0] if status == 200 else text)
+        data = json.loads(text) if status == 200 else {}
+        u = data.get("usage", {})
+        hit = u.get("prompt_tokens_details", {}).get("cached_tokens")
+        check("seeded request reuses exactly its prompt" if retry else "unrelated prompt starts cold",
+              status == 200 and hit == (u["prompt_tokens"] if retry else 0), u)
+        replies.append(data["choices"][0] if status == 200 else text)
     check("seeded sampling (t 0.7) repeats and answers", replies[0] == replies[1]
           and "pong" in ((replies[0].get("message") or {}).get("content") or "").lower(), replies)
 

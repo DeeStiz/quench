@@ -94,6 +94,10 @@ tests/mistral5_config_test.c
 # The NemoChonk forward graph's scratch requests, which the planner counts.
 src/nemochonk_graph.c
 src/nemochonk_graph.h
+mk/nemochonk.mk
+src/nemochonk_prefix.c
+src/nemochonk_prefix.h
+tests/nemochonk_prefix_test.c
 mk/mistral5.mk
 # NemoChonk GDP mixer: emit helpers and their model-free test
 # (make nemochonk-gdp-unit-test, run by make portable-test).

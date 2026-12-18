@@ -67,9 +67,8 @@ int main(void) {
   assert(!qd_policy_has(m5, QD_CAP_NVFP4) && !qd_policy_has(m5, QD_CAP_MTP) &&
          !m5->auto_drafts && !m5->supports_tuning && !m5->default_mtp_depth &&
          !m5->native_effort_names && m5->default_chunk == 2048);
-  // Its engine has no prefix reuse or parking (every request prefills), keeps
-  // reasoning across turns as mistral-common does, and calls tools.
-  assert(!qd_policy_has(m5, QD_CAP_REUSE) && !qd_policy_has(m5, QD_CAP_PARK) &&
+  // Reuse is resident only. Preserve reasoning across turns and calls to tools.
+  assert(qd_policy_has(m5, QD_CAP_REUSE) && !qd_policy_has(m5, QD_CAP_PARK) &&
          qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS) && m5->preserves_thinking_by_default &&
          !m5->supports_reasoning_budget && !m5->accepts_truncate_thinking &&
          m5->media_kind == QD_MEDIA_IMAGES && !m5->supports_compact_tools);

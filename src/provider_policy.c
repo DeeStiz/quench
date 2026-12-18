@@ -119,9 +119,9 @@ static const qd_provider_policy k_policies[] = {
         .plain_presence = 0.0f,
     },
     {
-        // The converted checkpoint's text engine (src/nemochonk.c): no
-        // drafts, prefix reuse or parking, so every request prefills its
-        // whole prompt. Effort names follow the server's mapping (minimal ->
+        // The converted checkpoint's text engine (src/nemochonk.c) keeps
+        // one live prefix and its prompt snapshot. No drafts or parking.
+        // Effort names follow the server's mapping (minimal ->
         // low, medium -> high, max -> xhigh, which the chat format writes as
         // "max"); "none" and enable_thinking=false are refused (the model
         // always reasons). Sampling is provisional until the model card says
