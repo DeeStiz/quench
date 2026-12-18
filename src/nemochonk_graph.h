@@ -42,6 +42,10 @@ typedef struct {
   q35_matrix embed, head;
   uint32_t readout, norm_f; // F32 [streams] read logits, BF16 [dim]
   uint32_t io_ids, dummy, logits, pairs, token;
+  // Debug taps (0: off, no ops recorded): F32 [blocks, nk_tap_width] of the
+  // last row after each block: its S streams, then for an MoE block the
+  // router logits [experts], the chosen IDs [topk] (u32) and weights [topk].
+  uint32_t tap;
   qd_scratch_pool scratch;
   char error[512];
 } nk_forward;
@@ -73,6 +77,8 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
 // position and past the indexer's top-k the sparse path's buffers exist. The
 // engine builds it once when it opens; the planner takes the same scratch.
 uint32_t nk_prime_rows(uint32_t chunk, uint32_t capacity);
+// F32 values a tap row holds (see nk_forward.tap).
+uint32_t nk_tap_width(const ncr_model_dims *d);
 int nk_forward_prime(nk_forward *f, uint32_t chunk, qd_op *ops, uint32_t max_ops);
 
 #endif

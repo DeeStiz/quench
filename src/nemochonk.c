@@ -81,6 +81,7 @@ typedef struct {
   int opened, failed;
   double bind_s, prewarm_s;
   uint64_t state_bytes, conv_bytes;
+  uint32_t tap_buffer;
   uint32_t pos;
 
   qd_op *ops;
@@ -697,6 +698,33 @@ static const uint16_t *nk_logits(const qd_adapter *a, uint32_t *count) {
   return stage_data(e->f.logits);
 }
 
+// Debug taps: any nonempty layer list taps every block (nk_forward.tap); an
+// empty one turns them off. Off records no ops.
+static int nk_set_taps(qd_adapter *a, const uint32_t *layers, uint32_t count) {
+  nk_engine *e = (nk_engine *)a;
+  (void)layers;
+  if (!count) {
+    e->f.tap = 0;
+    return 0;
+  }
+  if (!e->tap_buffer &&
+      !(e->tap_buffer = zero_buf(e, (size_t)e->f.blocks * nk_tap_width(&e->f.d) * 4u)))
+    return -1;
+  e->f.tap = e->tap_buffer;
+  return 0;
+}
+
+// One tap: F32 rows [blocks, nk_tap_width] seen as uint16 pairs.
+static const uint16_t *nk_tap(const qd_adapter *a, uint32_t i, uint32_t *rows,
+                              uint32_t *width) {
+  const nk_engine *e = (const nk_engine *)a;
+  if (i || !e->f.tap)
+    return NULL;
+  *rows = e->f.blocks;
+  *width = 2u * nk_tap_width(&e->f.d);
+  return stage_data(e->f.tap);
+}
+
 static uint32_t nk_logical_layers(const qd_adapter *a) {
   return ((const nk_engine *)a)->f.blocks;
 }
@@ -858,5 +886,7 @@ const qd_adapter_ops qd_mistral5_adapter_ops = {
     .error = nk_error,
     .draft_mode = nk_draft_mode,
     .logits = nk_logits,
+    .set_taps = nk_set_taps,
+    .tap = nk_tap,
     .logical_layers = nk_logical_layers,
 };

@@ -83,6 +83,10 @@ int nk_take_scratch(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode, 
   return f->error[0] ? -1 : 0;
 }
 
+uint32_t nk_tap_width(const ncr_model_dims *d) {
+  return d->res.streams * d->res.dim + d->moe.experts + 2u * d->moe.topk;
+}
+
 int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
@@ -113,6 +117,17 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
     else if (k->ffn == NCR_FFN_DENSE)
       blk.dense = &k->dense;
     ncr_emit_block(&g, d, &blk, &w.r, w.streams, pos0, rows, mode);
+    if (f->tap && !g.failed) {
+      // Counts and offsets in BF16 elements: two a F32 value.
+      uint32_t S = d->res.streams * d->res.dim, E = d->moe.experts, K = d->moe.topk;
+      uint32_t at = 2u * b * nk_tap_width(d);
+      q35_op_copy(&g, w.streams, f->tap, 2u * S, 2u * (rows - 1) * S, at);
+      if (k->ffn == NCR_FFN_MOE) {
+        q35_op_copy(&g, w.m.logits, f->tap, 2u * E, 2u * (rows - 1) * E, at + 2u * S);
+        q35_op_copy(&g, w.m.ids, f->tap, 2u * K, 2u * (rows - 1) * K, at + 2u * (S + E));
+        q35_op_copy(&g, w.m.wts, f->tap, 2u * K, 2u * (rows - 1) * K, at + 2u * (S + E + K));
+      }
+    }
   }
   if (logits && !g.failed) {
     uint32_t dim = d->res.dim;
