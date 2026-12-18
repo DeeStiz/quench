@@ -369,9 +369,66 @@ Run `eval` with `--only`: the full default set (16 policies with the head ablati
 - Sparse attention selection past 2,048 positions is untested against the official implementation, and the study never engaged it.
 - MTP acceptance and vision quality under requantisation are not measured. Their sizes are.
 
+## Expert layout
+
+The converter tests on `chore/cloud-setup` (`tests/nemochonk_convert_test.py`) pin affine codes as one LSB-first bit stream per row in little-endian `uint32` words, so 3-bit codes cross words. A Metal spike on synthetic experts checked that this layout decodes well before any converter is written. It is not wired into the engine.
+
+- `tools/nemochonk_expert_layout.py` writes one layer of 512 synthetic experts at 2, 3 and 4 bits: random codes, BF16 scales and biases per 128 codes. It also writes a float64 numpy reference and a hash of every dequantised value.
+- `tools/nemochonk_expert_layout.m` and `.metal` run the latent expert path for the selected experts: up 768 → 4,096, `relu(16 tanh(x/16))²`, then down 4,096 → 768.
+- All experts sit in one code buffer with a per-expert record `(bits, up offset, up scale offset, down offset, down scale offset)`, so each expert can have its own width. A simdgroup handles rows of one expert and branches on its width once.
+- 32 codes of B bits fill exactly B words in either layout, and every row starts on a word (768 × B and 4,096 × B are multiples of 32). Each lane decodes 32 codes from B words with constant shifts.
+
+Candidates:
+
+- **a.** The pinned stream. For 3 bits, 2 of every 32 codes straddle a word.
+- **b.** A split like llama.cpp's q3_K. Each run of 32 three-bit codes is two words of 2-bit low fields and one word of high bits. It is the same size, and no field crosses a word. 2- and 4-bit codes are identical in both layouts, which makes them the control.
+
+Run with `quench-build gpu --consumers-paused -- make nemochonk-expert-layout`, or call `tools/nemochonk_expert_layout.sh PYTHON build/expert-layout/data 5` directly. It writes about 5 GB of data first. The run was on an M5 Max (Mac17,6), and the live server was healthy afterwards.
+
+### Correctness
+
+Each check routes all 512 experts once, over 52 tokens. It ran for every width and for a KS-33m-proportioned mix (210, 285 and 17 experts at q2, q3 and q4), in both layouts. These are against the spike's own numpy reference, not Mistral's implementation or the Python oracle; no checkpoint weights are involved.
+
+- **Dequantisation:** the GPU's `fma(code, scale, bias)` was hashed per matrix. All 1,024 matrices matched numpy bit for bit in all eight runs.
+- **Expert outputs:** against float64, the maximum absolute error was 4.4–5.4e-8, or 3.5–4.1e-7 of the largest output. The decode-shaped and prefill-shaped kernels give identical errors, and so do both layouts.
+
+### Timing
+
+Five rounds, each run a fresh process, with the layout order alternated per round. Each process takes the median of 15 command buffers after 3 warm-ups. The figures are the median over the rounds (range), and the routing is the same seeded random top-10 in every run.
+
+| Experts | Decode a (µs/token) | Decode b | Read rate a (GB/s) | Prefill a (ms / 512 tokens) | Prefill b |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| all q2 | 45.4 (43.4–45.7) | 45.8 (43.8–46.8) | 390 | 31.1 | 31.1 |
+| all q3 | **54.7** (54.1–55.0) | 59.2 (58.3–61.0) | 467 | 30.9 | 31.7 |
+| all q4 | 64.1 (63.9–64.9) | 64.5 (64.2–64.8) | 521 | 30.2 | 30.2 |
+| KS-33m mix | **49.5** (49.2–50.2) | 54.5 (53.3–55.2) | 456 | 31.2 | 32.1 |
+
+- **Decode** is one token's ten experts: 256 tokens per command buffer, each with its own up and down dispatch. The controls tie within 1%.
+  - The stream is 8% faster at q3 and 10% faster on the mix. The split's extra shift and mask per code cost more than avoiding the two straddling codes saves.
+  - Decode time is linear in bytes. A fit through q2 and q4 (26.7 µs + 9.35 µs per bit) predicts 54.75 µs at q3, and the stream measures 54.7. So 3-bit stream decoding costs nothing beyond its bytes in this kernel.
+  - That bounds every other layout. A padded layout of 10 codes per word (3.2 bits) cannot save decode work that isn't being paid. It would cost about 1.17 GiB more over KS-33m's 7,984 q3 experts, against 1.9 GiB of spare. It was not built.
+- **Prefill** is 512 tokens. Slots are grouped by expert in runs of up to eight (865 runs), and each weight chunk is decoded once per run. Every width and both layouts take 30–32 ms. This scalar fp32 kernel is bound by its multiply-adds, so it says only that layout does not matter there. The engine's prefill would dequantise tiles into threadgroup memory for the matrix units (as `affine_projection` does), and its speed is unmeasured here.
+
+### Recommendation
+
+Keep the pinned layout: one LSB-first stream per row in little-endian `uint32` words, BF16 scale and bias per group. The acceptance tests' packing spec needs no change.
+
+Two things the tests do not pin, and the converter must decide:
+- **Per-expert widths in one layer buffer.** The spike packs experts in ID order, each expert's up rows then down rows, and indexes them through a 5-word record per expert. Every expert's size is a multiple of 16 bytes, so 16-byte alignment holds without padding.
+- **Scale and bias placement.** The spike keeps them per expert and matrix as `[rows, cols/128]` scales, then biases, in a separate buffer.
+
+The engine's kernels can use either arrangement. The converter just has to write one and record it in the safetensors metadata.
+
+### Tried and dropped
+
+| Idea | Size | Decode, one token's ten experts | Verdict |
+| --- | ---: | ---: | --- |
+| 3-bit split into 2-bit and 1-bit planes (q3_K-style) | same | +8% at q3, +10% on the KS-33m mix | dropped; the stream is faster |
+| 3-bit padded to 10 codes per word | +1.17 GiB | not built | ruled out: q3 stream decode is already on the bytes line |
+
 ## Next: Metal
 
-1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer. It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
+1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer in the pinned [expert layout](#expert-layout). It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
 2. **GDP mixer:** short causal convolutions on q, k and v, then the gated DeltaProduct recurrence with three Householder steps per token. That means a chunked prefill kernel and a one-token decode kernel over the fp32 state, plus the Mamba2-style output gate and norm. This is new; Qwen3.5's gated delta rule has one step per token.
 3. **Sparse attention:** a NoPE MQA with one 256-wide KV head and 16 query heads. The DSA indexer scores every cached key with four 128-wide heads and keeps the top 2,048, and attention runs over those. Qwen4's index-block selection may be reusable.
 4. **Latent MoE:** a sigmoid router with normalized weights and a load-balancing bias. Hidden states go down to the 768-wide latent, through ten of 512 experts with squared ReLU and a tanh clamp, and back up. A shortcut reader reads the residual streams, and there is one shared expert.
