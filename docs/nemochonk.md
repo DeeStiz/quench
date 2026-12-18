@@ -778,7 +778,7 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 | Prefill in one command buffer, split 200 + 312, decode with each step in one command buffer | same bits as one command buffer a block | exact |
 | MTP-shaped rollback at 200: a captured four-row verify with two foreign drafts, two accepted, the four GDP layers restored, then 38 single steps | same bits as the uninterrupted run, verify rows included | exact |
 | The same rows against the oracle, rows routed alike | 0.22% | 1% |
-| Readout of the chain's last streams: before the norm; normed | {{READOUT}} | 1% rows routed alike, 2% all |
+| Readout of the chain's last streams: before the norm; normed | 0.39%; 0.37% (rows routed alike); 0.99%; 0.58% (all rows) | 1% rows routed alike, 2% all |
 | Negative control: retention logits negated | block 0's increment 5.7%, streams after block 4 12.6% | must fail 4% and 2% |
 | Negative control: the MoE shortcut reading the streams after the mixer's write | block 3 moves 329 rows (36 outside the near-tie band); increment on the rest 1.23% | must fail the routing gate and 1% |
 
@@ -786,7 +786,7 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 - **Error sources.** Each block's increment error on rows routed alike (0.12–0.73%) is the level each kernel family reached alone (GDP 0.47%, attention 0.31%, MoE 0.44%). The residual ops add nothing measurable: `ncr_write` and `ncr_readout` agree with the oracle to F32 rounding.
 - **Decode against prefill** (not gated): 0.51% on the final streams.
 - **Gap to the checkpoint's own weights** (not gated): 4.7–8.5% of the streams' largest value after blocks 0 to 4. This is the requantisation (a third of the experts at 2 bits), not a kernel error.
-- **Timing (not tuned).** Prefill of 512 rows: 18–25 ms a block. Decode: 1.57 ms a token for the embedding and five blocks in one command buffer (1.52–1.73 ms).
+- **Timing (not tuned).** Prefill of 512 rows: 18–25 ms a block. Decode: a median of 1.57 ms a token for the embedding and five blocks in one command buffer (1.51–1.73 ms over two runs).
 
 ### Tried and dropped
 
