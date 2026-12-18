@@ -25,6 +25,10 @@ Checks (max |Metal - oracle| / max |oracle| unless stated):
   on; the rows and caches must equal the uninterrupted run bit for bit. The
   caches past the live length hold NaN throughout, so any read past
   pos0 + row shows;
+- nca_select against a stable top-k of the very scores it read (every
+  sparse row of both cases, selection slots pre-filled with a sentinel), and
+  alone on synthetic rows: ties across the cutoff, all equal, a negative
+  cutoff, signed zeros, and 131,072 keys;
 - top-k 64 on the first 320 rows (most rows drop most keys): scores and
   selection; the output of prefill and decode on the rows whose selection
   agrees with the oracle's, and with the oracle's selection fed in (one
@@ -279,6 +283,20 @@ def selection_check(gpu_sel, ref_sel, ref_scores, topk):
             "ascending": bool(sorted_ok)}
 
 
+def select_exact(scores, sel, first, topk):
+    """nca_select against its own input: for each row t >= first (t + 1 keys),
+    the topk greatest scores, ties to the lower position, ascending. Returns
+    (rows that differ, rows with a tie at the cutoff)."""
+    bad = ties = 0
+    for r in range(sel.shape[0]):
+        s = scores[r, :first + r + 1].astype(np.float64)
+        order = np.argsort(-s, kind="stable")
+        want = np.sort(order[:topk])
+        bad += int(not np.array_equal(np.asarray(sel[r], np.int64), want))
+        ties += int(s[order[topk - 1]] == s[order[topk]])
+    return bad, ties
+
+
 def same_rows(gpu_sel, ref_sel):
     """Rows (from the first sparse row) whose selections agree."""
     return np.array([np.array_equal(np.asarray(a, np.int64), np.asarray(b, np.int64))
@@ -306,8 +324,12 @@ def main():
     def check(case, stats, tol):
         note(case, stats["max_rel"] <= tol, **{k: round(v, 7) for k, v in stats.items()}, tol=tol)
 
+    # Unwritten selection slots read as cap - 1, a NaN-poisoned cache row.
+    sentinel = np.full(blk.dev.sizes[blk.s.sel] // 4, blk.cap - 1, np.uint32)
+
     def prefill(T, topk=TOPK):
         blk.poison()
+        dev.write(blk.s.sel, sentinel)
         return blk.step(0, T, topk)
 
     # 1. Prefill at each length, then the caches after the longest.
@@ -360,6 +382,9 @@ def main():
     note("selection top-2,048, rows past 2,048",
          s["worst_margin"] <= SEL_MARGIN and s["ascending"] and s["agree"] >= SEL_AGREE,
          **s, margin=SEL_MARGIN, min_agree=SEL_AGREE)
+    bad, ties = select_exact(sc, gsel, TOPK, TOPK)
+    note("nca_select equals a stable top-2,048 of its own scores", bad == 0, rows=len(gsel),
+         rows_differing=bad, rows_tied_at_cutoff=ties)
 
     # 3. Attention fed the oracle's own selection.
     sel_ref = np.zeros((N, TOPK), np.uint32)
@@ -419,6 +444,9 @@ def main():
     s = selection_check(gsel_s, a["sel.small"], ref_s, SK)
     note("top-64 selection", s["worst_margin"] <= SEL_MARGIN and s["ascending"] and
          s["agree"] >= SEL_AGREE, **s, margin=SEL_MARGIN, min_agree=SEL_AGREE)
+    bad, ties = select_exact(sc_s, gsel_s, SK, SK)
+    note("nca_select equals a stable top-64 of its own scores", bad == 0, rows=len(gsel_s),
+         rows_differing=bad, rows_tied_at_cutoff=ties)
     agree = np.concatenate([np.ones(SK, bool), same_rows(gsel_s, a["sel.small"])])
     check(f"top-64 prefill {S}, {int(agree.sum())} rows with the oracle's selection",
           rel(bf16_float(out_s[agree]), Us[agree]), TOL_OUT)
@@ -439,7 +467,37 @@ def main():
           rel(bf16_float(dec_s[sub]), Us[sub]), TOL_OUT)
     note("top-64 decode equals the prefill", np.array_equal(dec_s, out_s))
 
-    # 8. Controls.
+    # 8. nca_select alone on synthetic rows: ties across the cutoff, all
+    # equal, a negative cutoff, signed zeros among negatives, and 131,072 keys.
+    rng = np.random.default_rng(1)
+    big = 131072
+    sbuf = dev.buffer(nbytes=big * 4)
+    obuf = dev.buffer(nbytes=2048 * 4)
+    sig = dev.lib.qd_lookup(b"nca_select")
+    rows_syn = {
+        "ties across the cutoff (integers 0-9), 2,049 keys": rng.integers(0, 10, 2049).astype(np.float32),
+        "all equal, 5,000 keys": np.full(5000, 0.25, np.float32),
+        "negative cutoff with ties, 3,000 keys": -rng.integers(1, 50, 3000).astype(np.float32),
+        "signed zeros among negatives, 2,500 keys":
+            rng.choice(np.array([-0.0, 0.0, -1.0, -2.5, 3.0], np.float32), 2500, p=[.3, .3, .2, .1, .1]),
+        "131,072 keys, 4,096 distinct values": rng.integers(-2048, 2048, big).astype(np.float32) / 64,
+        "131,072 keys, continuous": rng.standard_normal(big).astype(np.float32),
+    }
+    for name, s in rows_syn.items():
+        n = len(s)
+        dev.write(sbuf, s)
+        dev.write(obuf, np.full(2048, 0xFFFFFFFF, np.uint32))
+        bufs = (U32 * 15)(sbuf, obuf)
+        params = (U32 * 8)(n - 1, n, 2048)
+        assert dev.lib.stage_op_with_read_mask(b"nca_select", bufs, 2, params, 1, 1, 1, 1024,
+                                               1 & ~sig.contents.writes) == 0
+        assert dev.lib.stage_run_range(0, 1) >= 0
+        dev.lib.stage_truncate_ops(0)
+        got = dev.read(obuf, np.uint32).astype(np.int64)
+        want = np.sort(np.argsort(-s.astype(np.float64), kind="stable")[:2048])
+        note(f"nca_select alone: {name}", np.array_equal(got, want))
+
+    # 9. Controls.
     def control(case, got, ref, factor):
         r = rel(got, ref)["max_rel"]
         note(case, r > factor * TOL_OUT, max_rel=round(r, 5), must_exceed=factor * TOL_OUT)
@@ -457,7 +515,7 @@ def main():
         report.append({"case": f"gap to the oracle with {name} (not gated)",
                        **{k: round(v, 5) for k, v in g.items()}})
 
-    # 9. Timing (not gated).
+    # 10. Timing (not gated).
     t = {}
     blk.poison()
     t["prefill_4100_ms"] = min((blk.step(0, N, TOPK), blk.seconds)[1] for _ in range(3)) * 1e3

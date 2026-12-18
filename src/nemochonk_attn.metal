@@ -192,12 +192,12 @@ kernel void nca_index_score(device const B *q, device const B *wt,
 // the positions of the topk greatest scores in ascending order, cutoff ties
 // to the lower position; rows with count <= topk are left alone (nca_attend
 // reads all their keys). Four byte-wise radix passes over order-preserving
-// keys find the cutoff, then each thread emits a contiguous slice. Adapted
-// from sparse.metal's select_row, which is fixed at 512 nonnegative block
-// scores and packs its counts in 16 bits.
+// keys (-0 read as +0) find the cutoff, then each thread emits a contiguous
+// slice. Adapted from sparse.metal's select_row, which is fixed at 512
+// nonnegative block scores and packs its counts in 16 bits.
 // p: pos0, keys (score row stride), topk. Grid (rows, 1, 1), width 1024.
 static inline uint nca_order(float f) {
-  uint u = as_type<uint>(f);
+  uint u = as_type<uint>(f + 0.0f); // -0 and +0 are one value
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 

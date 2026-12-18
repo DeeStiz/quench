@@ -424,6 +424,8 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 | FP8 indexer keys | 97.84% of values equal; the rest one E4M3 step away, or within 2⁻¹⁰ of the position's largest value | every value in that bound, ≥ 97% equal |
 | Indexer scores, rows past 2,048 | 2.63% (RMS 1.2%) | 4% |
 | Selection, top-2,048, 2,052 rows | 99.81% of keys agree; every disagreement within 1.53% of the row's cutoff | ≥ 97%, within 4% |
+| `nca_select` against a stable top-k of the scores it read (all 2,052 and 256 sparse rows, slots pre-filled with a sentinel) | identical | exact |
+| `nca_select` alone: ties across the cutoff, all equal, a negative cutoff, signed zeros, 131,072 keys (two cases) | identical | exact |
 | Attention fed the oracle's selection | 0.29% | 1% |
 | Top-64 over 320 rows: scores; selection | 1.91%; 99.30% agree, within 1.09% | 4%; ≥ 97%, within 4% |
 | Top-64: prefill and decode on the 215 rows whose selection agrees; fed the oracle's selection | 0.30%; 0.30% | 1% |
@@ -431,6 +433,7 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 | Negative: indexer query heads read dim-major (top-64) | 59% | must exceed 10% |
 | Selection visible: dense oracle, rows past 2,048; top-64 | 2.87%; 5.75% | must exceed 2% |
 
+- **Ties.** No real row has a tie at the cutoff, so the tie rule (lower position first) is tested only on the synthetic rows. `nca_select` reads −0 as +0.
 - **Bits.** Rows of the dense kernel and of `nca_attend`'s dense path are bit-identical. Decoding from 2,040 to 4,100 gives the prefill's bits and caches. So does top-64 decoding.
 - **Rollback.** This was tested at 1,000 and at 2,046, where the verify batch straddles 2,048. A four-row verify batch has its last two drafts replaced by other rows. Two rows are accepted, then ten more are decoded. Rows and all four caches equal the uninterrupted prefill bit for bit. The caches past the live length hold NaN throughout, so a read past `pos0 + row` would show.
 - **The indexer gap is FP8 rounding.** The CPU emulation of the Metal rounding is 2.63% from the oracle's scores, the GPU's number to three digits. With the oracle's own keys it is 0.60%. The GPU is within 0.54% (RMS 0.03%) of the emulation and has 99.997% of its key values. Near the cutoff the gap swaps keys: 1,981 of the 2,052 long rows differ from the oracle by a few keys. With 2,048 keys a row that stays inside 1%. With 64 keys one swap does not: all 320 rows together are 3.9% off, which is why that case is gated on agreeing rows.
