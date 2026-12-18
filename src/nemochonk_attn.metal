@@ -142,16 +142,16 @@ kernel void nca_index_key(device const B *k, device const B *w,
 
 // ---- Indexer scores -----------------------------------------------------------
 // q: BF16 [rows, Hi, 128]; wt: BF16 [rows, w_row] (head h at h); keys, scales
-// as nca_index_key; scores: F32 [rows, keys]. score[r, l] = sum_h (w_h *
+// as nca_index_key; scores: F32 [band rows, keys]. score[r, l] = sum_h (w_h *
 // scale) * relu(q_h . k_l) for l <= pos0 + r, -inf past it; -0 becomes +0
 // so that nca_select sees one zero.
-// p: pos0, rows, keys, Hi, scale_bits, w_row.
+// p: pos0, band rows, keys, Hi, scale_bits, w_row, first query row.
 // Grid ((keys + 31) / 32, rows, 1), width 256: simdgroup sg takes four keys.
 kernel void nca_index_score(device const B *q, device const B *wt,
                             device const uchar *keys,
                             device const float *scales, device float *scores,
                             NCA_P, NCA_GROUP, NCA_SG, NCA_LANE) {
-  uint pos0 = p[0], L = p[2], Hi = p[3], row = g.y, last = pos0 + row;
+  uint pos0 = p[0], L = p[2], Hi = p[3], row = p[6] + g.y, last = pos0 + row;
   float sc = as_type<float>(p[4]);
   float qv[NCA_MAX_HI][4], wh[NCA_MAX_HI];
   for (uint h = 0; h < NCA_MAX_HI; ++h) {
@@ -160,7 +160,7 @@ kernel void nca_index_score(device const B *q, device const B *wt,
       qv[h][i] = h < Hi ? float(q[(ulong(row) * Hi + h) * NCA_DI + lane * 4u + i])
                         : 0.0f;
   }
-  device float *out = scores + ulong(row) * L;
+  device float *out = scores + ulong(g.y) * L;
   for (uint n = 0; n < 4u; ++n) {
     uint l = g.x * 32u + sg * 4u + n;
     if (l >= L)
@@ -195,7 +195,7 @@ kernel void nca_index_score(device const B *q, device const B *wt,
 // keys (-0 read as +0) find the cutoff, then each thread emits a contiguous
 // slice. Adapted from sparse.metal's select_row, which is fixed at 512
 // nonnegative block scores and packs its counts in 16 bits.
-// p: pos0, keys (score row stride), topk. Grid (rows, 1, 1), width 1024.
+// p: pos0, keys (score row stride), topk, first query row. Grid (band rows, 1, 1), width 1024.
 static inline uint nca_order(float f) {
   uint u = as_type<uint>(f + 0.0f); // -0 and +0 are one value
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -206,10 +206,10 @@ kernel void nca_select(device const float *scores, device uint *sel, NCA_P,
   threadgroup atomic_uint hist[256];
   threadgroup uint sums[32], gsum[32], esum[32];
   threadgroup uint found[2];
-  uint row = g.x, count = p[0] + row + 1u, K = p[2];
+  uint row = p[3] + g.x, count = p[0] + row + 1u, K = p[2];
   if (count <= K)
     return;
-  device const float *sr = scores + ulong(row) * p[1];
+  device const float *sr = scores + ulong(g.x) * p[1];
   uint prefix = 0, mask = 0, rank = K;
   for (int shift = 24; shift >= 0; shift -= 8) {
     if (tid < 256u)

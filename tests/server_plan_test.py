@@ -351,10 +351,18 @@ class NemoChonkPlan(unittest.TestCase):
         plan = cli(NEMOCHONK, *self.MAC, code=0)
         self.assertEqual((plan["family"], plan["capacity"], plan["chunk"], plan["kv"], plan["drafts"]),
                          ("mistral_large5", 65536, 2048, "bf16", "none"))
-        # The engine opened at capacity 65,536 and chunk 2,048 allocated
-        # 37,785,174,016 bytes of Metal memory (tests/nemochonk_long_test.py).
-        self.assertLess(abs(plan["total"] - 37785174016) / 37785174016, 0.001, plan["total"])
+        # Measured with qwen35_cli on the converted checkpoint. The planner
+        # also counts small page-alignment overheads.
+        self.assertEqual(plan["scratch"], 480788480)
+        self.assertLess(abs(plan["total"] - 36752736256) / 36752736256, 0.001, plan["total"])
         self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
+
+    def test_score_storage_is_bounded(self):
+        short = cli(NEMOCHONK, *self.MAC, code=0)
+        full = cli(NEMOCHONK, *self.MAC, "--capacity", 131072, code=0)
+        self.assertEqual(full["capacity"], 131072)
+        self.assertEqual(full["scratch"], short["scratch"])
+        self.assertEqual(full["total"] - short["total"], full["kv_bytes"] - short["kv_bytes"])
 
     def test_no_room_for_qwen3_tts(self):
         # Qwen3-TTS's own admission (allocated + plan <= working set) cannot

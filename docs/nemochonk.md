@@ -85,23 +85,23 @@ The family's capabilities are chat and tools. The registry has no reasoning-effo
 - **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (the converter requantises the BF16 source). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
 - **State:** GDP recurrent state `[24 heads, 64, 128]` fp32 plus three-position BF16 convolution tails, 32 layers, each buffer rounded to whole pages, plus the engine's ID, logit and argmax buffers: 29.4 MiB at a 2,048-row chunk. With the MTP head planned, the GDP verify checkpoints of `1 + depth` rows are added (108.4 MiB at depth 3).
 - **KV, per position:** BF16 K and V for the one KV head of each attention layer (1,024 bytes × 8), fp8 indexer keys with an fp32 scale (132 bytes × 8), and the MTP layer's own pair when the head is kept. That is 10,404 bytes a position with MTP: 0.64 GiB at 65,536. `m5_state` also gives vLLM's fp8 KV row (528 bytes), which the CLI does not offer yet; NVFP4 KV is refused.
-- **Scratch, from the engine's own requests:** `nk_take_scratch` (`src/nemochonk_graph.c`) takes, on a pool that only counts, what the engine's largest graph takes when it opens: one chunk ending at the capacity, so the attention scores cover every position. Streams, readout, residual, GDP, attention and MoE scratch come from the emitters' `*_scratch_size` functions. That is 1.41 GiB (1,513,239,104 bytes) at 65,536 positions and a 2,048-row chunk, the same bytes the engine reports.
+- **Scratch** comes from the same graph builder as the engine. The planner calls `nk_take_scratch` on a counting pool for a full chunk ending at capacity. [Reusing buffers and banding scores](#scratch-reuse) holds scratch at 480,788,480 bytes for a 2,048-row chunk at both 65,536 and 131,072 positions.
 
-The converted checkpoint is the calibrated case: at 65,536 positions and a 2,048-row chunk `quench check` plans 35.19 GiB (weights 33.19, state 0.03, KV 0.56, scratch 1.41), tight with 2.2 GiB of the working set left, and the engine allocated 37,785,174,016 bytes against the plan's 37,788,516,352 (3.3 MB under; [memory](#memory)).
+At 65,536 positions and a 2,048-row chunk, `quench check` plans 34.23 GiB for the converted checkpoint (33.19 weights, 0.03 state, 0.56 KV, 0.45 scratch). This leaves 3.2 GiB of the M5 Max's 37.44 GiB working set. The engine allocated 36,752,736,256 bytes, about 3.3 MB under the plan.
 
 The original's variants stay estimates. On the 48 GiB M5 Max (37.44 GiB working set), at capacity 65,536 and BF16 KV, with the scratch and state above (the head priced at q8g64 when requantised, as the converter writes it):
 
 | Weights with MTP head (GiB) | Total (GiB) | Verdict | Longest context with room | Variant |
 | ---: | ---: | --- | ---: | --- |
-| 58.95 | 61.12 | does not fit | – | as stored: MXFP4 experts, BF16 rest, vision, MTP |
-| 47.46 | 49.46 | does not fit | – | experts 4.25, rest 4, no vision, no MTP |
-| 35.50 | 37.67 | does not fit | – | experts 3, rest 4, MTP |
-| 29.08 | 31.08 | fits | 131,072 | experts 2.5, rest 4, no vision, no MTP |
-| 30.06 | 32.24 | fits | 95,232 | experts 2.5, rest 4, MTP |
-| 30.84 | 33.02 | tight | 50,176 | experts 2.5, rest 4, vision, MTP |
-| 25.40 | 27.58 | fits | 131,072 | experts 2, rest 4, vision, MTP |
+| 58.95 | 60.16 | does not fit | – | as stored, MXFP4 experts, BF16 rest, vision, MTP |
+| 47.46 | 48.50 | does not fit | – | experts 4.25, rest 4, no vision, no MTP |
+| 35.50 | 36.71 | tight | – | experts 3, rest 4, MTP |
+| 29.08 | 30.12 | fits | 131,072 | experts 2.5, rest 4, no vision, no MTP |
+| 30.06 | 31.28 | fits | 131,072 | experts 2.5, rest 4, MTP |
+| 30.84 | 32.05 | fits | 131,072 | experts 2.5, rest 4, vision, MTP |
+| 25.40 | 26.62 | fits | 131,072 | experts 2, rest 4, vision, MTP |
 
-The stored checkpoint needs 61.1 GiB and cannot run on this Mac. Even with the MXFP4 experts kept and everything else at 4 bits, it needs 49.5 GiB. At 2.5-bit experts and 4-bit rest it fits with the MTP head at 32.2 GiB and 95,232 positions. Adding the vision encoder makes it tight. Uniform 3-bit experts no longer fit: the engine's scratch (1.41 GiB against the earlier 0.94 GiB estimate), the verify checkpoints and the q8 head moved them from tight (36.68 GiB) to 37.67 GiB.
+The stored checkpoint still exceeds the working set by more than 22 GiB. Under the smaller scratch plan, uniform 3-bit experts and 4-bit remaining weights with MTP move from 37.67 GiB to 36.71 GiB at 65,536 positions. That leaves only 0.73 GiB of headroom. The 2.5-bit variants fit through 131,072 positions in the planner. These projections do not establish MTP, vision or quality support.
 
 ### What is refused or left out
 
@@ -208,7 +208,7 @@ The resident set peaked at 4.5 GB for one prompt and 11.5 GB (12.1 GB footprint)
 
 ## Requantisation study (`tools/nemochonk_quant_study.py`)
 
-The stored checkpoint plans at 60.55 GiB. The study fake-quantises weights inside the oracle and measures each candidate against the unmodified model (base: MXFP4 experts, FP8-rounded qscale weights, BF16 rest).
+The stored checkpoint [plans at 60.16 GiB](#scratch-reuse). The study fake-quantises weights inside the oracle and measures each candidate against the unmodified model (base: MXFP4 experts, FP8-rounded qscale weights, BF16 rest).
 
 ### Method
 
@@ -569,7 +569,7 @@ Step 3 of [Next: Metal](#next-metal). These are the kernels and Metal-free emit 
 | `nca_select` | per row with more than `topk` keys: four byte-wise radix passes over order-preserving keys find the cutoff, then each thread writes a contiguous slice, so the positions come out ascending; cutoff ties go to the lower position | 1,024 threads a row |
 | `nca_attend` | `q35_attention`'s loop over the selected keys; rows with at most `topk` keys read them all in order | (16, rows), 256 threads |
 
-- **Ops per block.** 7 while `pos0 + rows <= topk` (2,048), 12 after (`NCA_OPS_DENSE`, `NCA_OPS_SPARSE`).
+- **Ops per block.** The dense path uses 7 while `pos0 + rows <= topk` (2,048). Sparse attention uses 12 for the first [score band](#scratch-reuse) and two per additional band. `nca_block_ops` gives the count including all bands.
 - **Cache.** BF16 K and V `[cap, 256]`, FP8 indexer keys `[cap, 128]` and an F32 scale a position: 1,156 bytes a position and layer, as `src/plan_mistral5.c` counts. `params.json` sets `dsa.fp8_indexer`. The oracle never rounded the indexer keys, so the fixture runs it with `fp8_index_keys`. The scale rule (power of two, rounded up) is the oracle's `fp8_block`; whether vLLM's indexer uses a power-of-two or an `amax / 448` scale is not checked.
 - **Precision.** Activations between kernels are BF16 (q, the K and V caches, the projections, the normed x, the attention output); scores and everything inside a kernel are F32.
 - **Dimensions.** `nca_dims_check` accepts one KV head (the projections write the caches in place), head dimension a multiple of 32 up to 256, 1–8 indexer heads of 128 and any `topk`.
@@ -1004,7 +1004,7 @@ Memory was measured on a rerun of three representative shards (one MoE layer's e
 - **Structure.** 1,990 tensors in 31 shards; every tensor on a 16-byte file offset, every size equal to its shape, each shard's ranges, its 245 `__pad__` tensors included, tiling the byte buffer from 0 to the end of the file with no hole, the index agreeing with the headers. No problems. `safetensors` 0.x `safe_open` opens all 31 shards.
 - **Allocation.** The recorded SHA-256 equals `tools/nemochonk_alloc_ks33mg.json`'s (`fef35342…5e9da8`); the plan refuses a file whose counts disagree with its widths or whose layers are not the checkpoint's MoE layers.
 - **Round trip.** Dequantised from the written bytes and compared with quantising the re-read source two ways: the converter's numpy rules, and the study's own torch `fake()` (`affine` and `affine_free` in `tools/nemochonk_quant_study.py`). 22 matrices on 128–256 random rows each (head, embedding, `mtp_linear`, three router gates, 16 others), and 30 experts found through the stored table: three of each width in layers 5, 36 and 66 (the first, middle and last MoE layers), three MTP experts, up and down. **All 82 matrices (22 + 60) are equal to both bit for bit**, so no group's clip choice broke a near-tie differently from the study's summation order. Eight copied tensors (`A_log` widened, `conv_w`, `o_norm`, read logits) are exact.
-- **`quench check`** reads the folder through the converted path keyed on `quench_nemochonk.json` (`m5_converted_load`, `m5_check_converted`): all 1,990 tensors and every expert table check, and it plans 35.19 GiB at 65,536 positions (`make nemochonk-converted-check`). Before that path it refused the folder (`layers.5.experts.table: unknown tensor namespace`).
+- **`quench check`** reads the folder through the converted path keyed on `quench_nemochonk.json` (`m5_converted_load`, `m5_check_converted`): all 1,990 tensors and every expert table check, and it plans 34.23 GiB at 65,536 positions (`make nemochonk-converted-check`). Before that path it refused the folder (`layers.5.experts.table: unknown tensor namespace`).
 
 ### KL on the converted bytes
 
@@ -1216,7 +1216,25 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (801d3ad) and the merge, the engine sources changed only in c963034, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
+### Scratch reuse
+
+The graph reuses eleven Metal buffers across the GDP, attention, dense, MoE and readout phases. Within a phase, tensors that can be live together have separate storage. Sorting each phase's requests by size lets the largest request in each phase share a handle, then the second largest, and so on. The stream and mixer buffers have explicit last consumers. For example, a routed block can write its packed expert input over the original streams once the shortcut has read them. The alternate streams and the router logits, IDs and weights stay live through their respective consumers. The graph records the shared handles so the barrier planner sees the dependencies.
+
+An attention band has at most 33,554,432 F32 scores (128 MiB). Each query still evaluates every eligible key in order. Once the selector has written that band's indices it can reuse the scores for the next band. The indices keep their absolute row offsets. No cache entries are evicted and the query, key and output projections run once per chunk.
+
+| 65,536 positions, chunk 2,048 | Before | With reuse and banding |
+| --- | ---: | ---: |
+| Scratch bytes | 1,513,239,104 | 480,788,480 |
+| Metal bytes at open | 37,785,174,016 | 36,752,736,256 |
+| Planned bytes | 37,788,516,352 | 36,756,045,824 |
+
+The converted KS33mg checkpoint on the M5 Max used 984.6 MiB less Metal memory. The header-only 131,072-position plan uses the same amount of scratch. The increase is entirely KV. On a 48 GiB host this model can still cause memory pressure.
+
+The M5 Max comparison used fresh `qwen35_cli` processes, BF16 KV and 24 greedy IDs per prompt. The two short prompts, the 854-ID fixture and prompts of 2,043, 2,072 and 2,305 IDs matched on complete ID lists, BF16 logits and debug taps. Host pressure and swap activity exclude this comparison from timing claims. `make nemochonk-attn-gpu-test` compares 528 queries at 65,536 keys with the same prefill split into 256 and 272 queries. Selected indices and outputs matched exactly. `make mistral5-config-test` checks buffer sizes and overlapping lifetimes without Metal.
+
 ### Memory
+
+These measurements predate [scratch reuse](#scratch-reuse). They document the original allocation and the full-chunk planning correction in #249.
 
 | Prompt IDs | Metal allocated | Engine scratch | Plan's scratch (`--prompt N --tokens 64`, capacity 65,536) | Process footprint |
 | ---: | ---: | ---: | ---: | ---: |
@@ -1262,7 +1280,7 @@ build/quench-server ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp ... \
   --alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench
 ```
 
-The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is given as `NAME=DIR`. The defaults plan 65,536 positions with a 2,048-row chunk: 35.19 GiB, "tight" on the 48 GiB M5 Max (37.44 GiB working set; up to 131,072 positions would be tight). The plan is within 3.3 MB of what the engine allocated (37,785,174,016 bytes).
+The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is given as `NAME=DIR`. With a 2,048-row chunk the defaults plan 34.23 GiB at 65,536 positions. The 131,072-position plan is 34.80 GiB. Both are tight on the 48 GiB M5 Max. See [scratch reuse](#scratch-reuse) for measured allocations.
 
 - **Chat format.** `src/chat_mistral5.c` handles system messages (`developer` too), multi-turn history, tools, tool calls and results. Reasoning from earlier assistant turns (`reasoning_content` or `reasoning`) is always rendered, as mistral-common does. `chat_template_kwargs.preserve_thinking` is accepted and ignored.
 - **Reasoning effort.** The model always reasons. Requests go through the server's mapping: `minimal` and `low` become low, `medium` and `high` become high, and `xhigh` and `max` become max. With no effort, the default is high. `reasoning_effort: "none"` and `enable_thinking: false` are refused with 400 ("use reasoning_effort=low"). `reasoning_budget` is Qwen4-only and is refused.
@@ -1270,7 +1288,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 - **No prefix reuse or parking.** Each request zeroes the GDP state and prefills its whole prompt. A second turn costs a full prefill (about 570 IDs/s, so roughly 1.8 s per 1,000 IDs of history), and `cached_tokens` is always 0. Reuse would need GDP state snapshots at chunk boundaries, as Nemotron-H and Qwen3.5 keep them. The engine has none.
 - **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. It is seeded and repeats exactly with the same seed, but decodes at 29–30 IDs/s against 83–88 greedy.
 - **Refused.** Image input, MTP and drafts.
-- **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 from the voice lane's own headroom check: "Qwen3-TTS needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB". The error's `type` is `invalid_request_error`. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks the first decision without a GPU, and the GPU test saw the unload. Qwen3-TTS answers again after a switch back to the primary.
+- **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 because the voice lane needs 4.26 GiB and the remaining GPU working set is smaller. The error's `type` is `invalid_request_error`. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks the first decision without a GPU, and the GPU test saw the unload. Qwen3-TTS answers again after a switch back to the primary.
 
 ### Checks
 
@@ -1300,11 +1318,19 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 | Qwen3-TTS under the primary again | 200 |
 | `/health` before and after | `ok` |
 
-Server log, prompt IDs → first token, decode: 20 → 0.08–0.09 s, 84–85 IDs/s; 92 → 0.19 s, 85; 127 → 0.26 s, 87–89; sampled 20 → 0.09 s, 29–30. For long prompts see the [speed rerun](#speed): 66 IDs/s decode at 2,048–3,711 positions and 63 past 8,192; first ID 6.3 s at 3,584 IDs.
+Server log before [grouped BF16 sampling](#host-sampling), prompt IDs → first token, decode: 20 → 0.08–0.09 s, 84–85 IDs/s; 92 → 0.19 s, 85; 127 → 0.26 s, 87–89; sampled 20 → 0.09 s, 29–30. For long prompts see the [speed rerun](#speed): 66 IDs/s decode at 2,048–3,711 positions and 63 past 8,192; first ID 6.3 s at 3,584 IDs.
+
+### Host sampling
+
+[PR #251](https://github.com/DeeStiz/quench/pull/251) groups identical BF16 scores for unmasked top-p sampling with top-k disabled. The comparison used this converted checkpoint on an M5 Max. All 4,480 seeded draws on a replay of 128 rows of 262,144 logits matched the earlier sampler. At temperature 0.7 and top-p 0.95, the sampler alone took 0.448 ms per draw, down from 21.724 ms.
+
+On the private server, all 45 responses matched across two series at capacity 512 with a 2,048-row chunk setting. Median decode rates rose from 30.65 to 82.45 IDs/s for echo (four pairs), 30.70 to 83.05 for arithmetic (four pairs) and 29.40 to 79.50 for a code response that reached the 256-ID limit (three pairs). Both sides of each timed pair had normal pressure, no swapouts during the request and the same steady nominal or fair thermal level. The second series stopped early on memory pressure.
+
+The live service at 65,536 positions decoded a 26-ID sampled reply to the 20-ID echo prompt at 81.7 IDs/s after the update. That is a single service check. Memory pressure prevented a controlled timing comparison at that capacity.
 
 ### Deploying
 
-The live LaunchAgent is unchanged. `build/quench-server` with the LaunchAgent's current arguments plus the two below and `--plan` exits 0 and plans NemoChonk at 65,536 positions, BF16 KV, "tight" (every other model is unchanged). To register the model, append these two arguments to `ProgramArguments` in `~/Library/LaunchAgents/<label>.plist`:
+The local LaunchAgent registers this alternate in `ProgramArguments` in `~/Library/LaunchAgents/<label>.plist`.
 
 ```
 --alt-model

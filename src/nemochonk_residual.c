@@ -229,7 +229,7 @@ uint32_t ncr_block_ops(const ncr_model_dims *d, const ncr_block *b,
   if (b->mixer == NCR_MIX_GDP)
     n += NCG_OPS_PER_BLOCK;
   else if (b->mixer == NCR_MIX_ATTN)
-    n += nca_sparse(&d->attn, pos0, rows) ? NCA_OPS_SPARSE : NCA_OPS_DENSE;
+    n += nca_block_ops(&d->attn, pos0, rows);
   else
     return 0;
   if (b->ffn == NCR_FFN_MOE)
