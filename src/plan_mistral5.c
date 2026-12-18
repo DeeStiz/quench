@@ -119,8 +119,11 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (mtp)
     p->state += c.gdp_blocks * (qd_pg((1 + c.mtp_depth) * gdp_state) +
                                 qd_pg((1 + c.mtp_depth) * gdp_conv));
-  // Input IDs, BF16 logits, the argmax's pairs and token, a dummy.
-  uint64_t rows = o->prompt ? qd_min64(o->prompt, o->chunk) : o->chunk;
+  // Input IDs, BF16 logits, the argmax's pairs and token, a dummy. The
+  // engine sizes the IDs and primes its scratch with the whole chunk it was
+  // opened with (nk_open, nk_forward_prime), whatever the prompt; a shorter
+  // request's graphs then run in those buffers.
+  uint64_t rows = o->chunk;
   p->state += qd_pg(rows * 4) + qd_pg((uint64_t)c.vocab * 2) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
   // Scratch: the requests of the engine's largest graph, a chunk ending at

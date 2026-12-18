@@ -1156,15 +1156,15 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 | Prompt IDs | Metal allocated | Engine scratch | Plan's scratch (`--prompt N --tokens 64`, capacity 65,536) | Process footprint |
 | ---: | ---: | ---: | ---: | ---: |
-| 128 | 33.37 GiB | 152.0 MiB | 184.0 MiB | 0.34 GiB |
-| 512 | 33.52 GiB | 308.9 MiB | 435.8 MiB | 0.50 GiB |
+| 128 | 33.37 GiB | 152.0 MiB | 1,443.1 MiB | 0.34 GiB |
+| 512 | 33.52 GiB | 308.9 MiB | 1,443.1 MiB | 0.50 GiB |
 | 2,048 | 34.16 GiB | 947.6 MiB | 1,443.1 MiB | 1.13 GiB |
 | 8,192 | 34.26 GiB | 995.6 MiB | 1,443.1 MiB | 1.23 GiB |
 | 65,536 capacity (the gate run) | 35.19 GiB | 1,443.1 MiB | 1,443.1 MiB | – |
 
 - **Metal allocated** is `metal_allocated_bytes`: the mapped weights plus every buffer.
 - **Process footprint** is `peak_process_bytes`, which `/usr/bin/time -l` confirms as the peak footprint. It counts the engine's own allocations, not the file-mapped weights.
-- **Plan's scratch** uses the plan's capacity of 65,536 rather than the engine's prompt + 63, so it bounds the engine from above. At the engine's own capacity of 65,536, plan and engine agree to the byte.
+- **Plan's scratch** is for an engine opened at capacity 65,536 with a 2,048-row chunk, as the server opens it. Such an engine primes and keeps the whole chunk's scratch whatever the prompt length (`nk_open`, `nk_forward_prime`), so `--prompt` no longer shrinks it; an earlier version planned 184.0 MiB for 128 IDs against the 1,443.1 MiB that engine allocates (Codex review, PR #249). `quench-generate` opens with capacity prompt + 63 and a chunk of at most the prompt, so its scratch is smaller. At capacity 65,536, plan and engine agree to the byte.
 
 ### Not verified
 

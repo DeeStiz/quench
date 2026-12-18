@@ -569,6 +569,32 @@ static void converted_checks(const char *base) {
     exit(1);
   }
   assert(p.scratch && p.kv && p.state);
+  // A request shorter than the chunk: the engine still primes and keeps the
+  // whole chunk's scratch and ID buffer (nk_open, nk_forward_prime), so the
+  // plan must not shrink to the prompt. A smaller chunk does plan less.
+  {
+    qd_plan_options s = o;
+    s.prompt = 16;
+    s.tokens = 4;
+    qd_memory_plan q;
+    if (qd_plan_eval(pc, &s, &q, error, sizeof error)) {
+      fprintf(stderr, "converted plan, short prompt: %s\n", error);
+      exit(1);
+    }
+    if (q.scratch != p.scratch || q.state != p.state) {
+      fprintf(stderr, "converted plan: a 16-ID prompt plans scratch %llu and state %llu, the "
+                      "primed 512-row chunk %llu and %llu\n",
+              (unsigned long long)q.scratch, (unsigned long long)q.state,
+              (unsigned long long)p.scratch, (unsigned long long)p.state);
+      exit(1);
+    }
+    s = o;
+    s.chunk = 16;
+    if (qd_plan_eval(pc, &s, &q, error, sizeof error) || !(q.scratch < p.scratch)) {
+      fprintf(stderr, "converted plan: a 16-row chunk should plan less scratch\n");
+      exit(1);
+    }
+  }
   o.requant = (qd_plan_requant){2.5, 4, 0, 0};
   assert(qd_plan_eval(pc, &o, &p, error, sizeof error) && strstr(error, "as stored"));
   qd_plan_close(pc);
