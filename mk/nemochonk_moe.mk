@@ -1,6 +1,6 @@
 # NemoChonk latent MoE on Metal (docs/nemochonk.md#latent-moe-on-metal-srcnemochonk_moe):
 # the ncm_* kernels (src/nemochonk_moe.metal) and their Metal-free emit
-# helpers (src/nemochonk_moe.c). Not wired into an engine yet.
+# helpers (src/nemochonk_moe.c). The engine is src/nemochonk.c (mk/nemochonk.mk).
 ENGINE_SOURCES += src/nemochonk_moe.c
 STAGE_AIR += build/nemochonk_moe.air
 

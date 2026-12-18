@@ -1,6 +1,6 @@
 # Mistral 5 NemoChonk
 
-NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C but has no engine for it yet. A Python CPU oracle and a requantisation study (below) pick the converted format.
+NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C, and a C/Metal [engine](#engine) runs the [converted checkpoint](#converted-checkpoint) (text only, no MTP yet). A Python CPU oracle and a requantisation study (below) picked the converted format and gate the engine.
 
 ## C reader, tokenizer and memory plan
 
@@ -15,7 +15,7 @@ A directory with `params.json` and no `config.json` is a Mistral consolidated ch
 - `qd_load_model_config` (`src/model_family.c`) returns `config.json`, or `params.json` for a consolidated checkpoint. `qd_detect_arch`, `qd_plan_open`, `quench check` and the tokenizer use it.
 - The family row (`QD_ARCH_MISTRAL5`, capabilities chat and tools, tokenizer quirk `QD_TOK_TEKKEN`) is marked `consolidated`: it matches only the derived type, so a `config.json` that says `mistral_large5` is not claimed. A consolidated checkpoint without the hybrid pattern (Mistral Large 3 or 4, for example) is reported unsupported.
 - `src/checkpoint.c` reads `consolidated.safetensors.index.json` when there is no `model.safetensors.index.json`, and sorts tensors into backbone, MTP (`mtp_*`) and vision (`vision_encoder.`, `patch_merger.`, `pre_mm_projector_norm.`, `vision_language_adapter.`). An unknown namespace is refused.
-- The adapter table has no row (`src/adapter.c`), so opening the model for generation fails with "this build has no ... engine".
+- A folder with `quench_nemochonk.json` is the [converted checkpoint](#converted-checkpoint): `src/checkpoint.c` reads its `model.safetensors.index.json` with the consolidated names (`tok_embeddings.` and `output.` prefixes for the packed embedding and head), and its `__pad__.<n>` alignment tensors fill the payload without becoming tensors. The [engine](#engine) (`src/adapter.c` row) opens only this format and refuses the original with a "convert it first" message.
 
 ### Reader (`src/mistral5_config.c`)
 
@@ -79,46 +79,49 @@ The family's capabilities are chat and tools. The registry has no reasoning-effo
 
 ### Memory plan (`src/plan_mistral5.c`)
 
-`build/quench check MODEL` plans the checkpoint as stored, and the variants beside it. `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
+`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place (every tensor is aligned, so no copies), no requantisation options, and no MTP head, KV or verify checkpoints because the engine does not load the head yet ("drafts none"). `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
 
 - **Weights as stored:** the shared binder over the backbone and vision components; the MTP head counts as draft weights. In the preview's shards 60,616 of the 60,861 tensors (58.26 GiB) start at offsets that are not 16-byte aligned, so the binder plans copies of 56.52 of the 57.20 GiB of trunk and vision weights instead of mapping them in place. A converted checkpoint should align them.
 - **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (the converter requantises the BF16 source). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
-- **State:** GDP recurrent state `[24 heads, 64, 128]` fp32 plus three-position BF16 convolution tails, 32 layers: 28,409,856 bytes (27.1 MiB).
+- **State:** GDP recurrent state `[24 heads, 64, 128]` fp32 plus three-position BF16 convolution tails, 32 layers, each buffer rounded to whole pages, plus the engine's ID, logit and argmax buffers: 29.4 MiB at a 2,048-row chunk. With the MTP head planned, the GDP verify checkpoints of `1 + depth` rows are added (108.4 MiB at depth 3).
 - **KV, per position:** BF16 K and V for the one KV head of each attention layer (1,024 bytes × 8), fp8 indexer keys with an fp32 scale (132 bytes × 8), and the MTP layer's own pair when the head is kept. That is 10,404 bytes a position with MTP: 0.64 GiB at 65,536. `m5_state` also gives vLLM's fp8 KV row (528 bytes), which the CLI does not offer yet; NVFP4 KV is refused.
-- **Scratch, an estimate:** for one 2,048-row chunk, the three fp32 residual streams in and out, plus the largest of three working sets. These are the GDP projections, the attention with the indexer's fp32 scores over every cached position and its top 2,048, or each token's ten routed experts in the latent space. The 1 MiB of logits for one row is added on top. That is 0.94 GiB at 65,536 positions.
+- **Scratch, from the engine's own requests:** `nk_take_scratch` (`src/nemochonk_graph.c`) takes, on a pool that only counts, what the engine's largest graph takes when it opens: one chunk ending at the capacity, so the attention scores cover every position. Streams, readout, residual, GDP, attention and MoE scratch come from the emitters' `*_scratch_size` functions. That is 1.41 GiB (1,513,239,104 bytes) at 65,536 positions and a 2,048-row chunk, the same bytes the engine reports.
 
-None of it is calibrated: there is no engine to measure. On the 48 GiB M5 Max (37.44 GiB working set), at capacity 65,536 and BF16 KV:
+The converted checkpoint is the calibrated case: at 65,536 positions and a 2,048-row chunk `quench check` plans 35.19 GiB (weights 33.19, state 0.03, KV 0.56, scratch 1.41), tight with 2.2 GiB of the working set left, and the engine allocated 37,785,174,016 bytes against the plan's 37,788,516,352 (3.3 MB under; [memory](#memory)).
+
+The original's variants stay estimates. On the 48 GiB M5 Max (37.44 GiB working set), at capacity 65,536 and BF16 KV, with the scratch and state above (the head priced at q8g64 when requantised, as the converter writes it):
 
 | Weights with MTP head (GiB) | Total (GiB) | Verdict | Longest context with room | Variant |
 | ---: | ---: | --- | ---: | --- |
-| 58.95 | 60.55 | does not fit | – | as stored: MXFP4 experts, BF16 rest, vision, MTP |
-| 47.04 | 48.57 | does not fit | – | experts 4.25, rest 4, no vision, no MTP |
-| 35.07 | 36.68 | tight | – | experts 3, rest 4, MTP |
-| 28.66 | 30.19 | fits | 131,072 | experts 2.5, rest 4, no vision, no MTP |
-| 29.64 | 31.24 | fits | 131,072 | experts 2.5, rest 4, MTP |
-| 30.42 | 32.02 | fits | 107,520 | experts 2.5, rest 4, vision, MTP |
-| 24.98 | 26.58 | fits | 131,072 | experts 2, rest 4, vision, MTP |
+| 58.95 | 61.12 | does not fit | – | as stored: MXFP4 experts, BF16 rest, vision, MTP |
+| 47.46 | 49.46 | does not fit | – | experts 4.25, rest 4, no vision, no MTP |
+| 35.50 | 37.67 | does not fit | – | experts 3, rest 4, MTP |
+| 29.08 | 31.08 | fits | 131,072 | experts 2.5, rest 4, no vision, no MTP |
+| 30.06 | 32.24 | fits | 95,232 | experts 2.5, rest 4, MTP |
+| 30.84 | 33.02 | tight | 50,176 | experts 2.5, rest 4, vision, MTP |
+| 25.40 | 27.58 | fits | 131,072 | experts 2, rest 4, vision, MTP |
 
-The stored checkpoint needs 60.5 GiB and cannot run on this Mac. Even with the MXFP4 experts kept and everything else at 4 bits, it needs 48.6 GiB. At 2.5-bit experts and 4-bit rest it fits with the MTP head at 31.2 GiB and 131,072 positions (the engine limit). Adding the vision encoder brings it to 32.0 GiB and 107,520 positions. Three-bit experts leave only the last eighth of the working set.
+The stored checkpoint needs 61.1 GiB and cannot run on this Mac. Even with the MXFP4 experts kept and everything else at 4 bits, it needs 49.5 GiB. At 2.5-bit experts and 4-bit rest it fits with the MTP head at 32.2 GiB and 95,232 positions. Adding the vision encoder makes it tight. Uniform 3-bit experts no longer fit: the engine's scratch (1.41 GiB against the earlier 0.94 GiB estimate), the verify checkpoints and the q8 head moved them from tight (36.68 GiB) to 37.67 GiB.
 
 ### What is refused or left out
 
-- Generation: no adapter yet (the Metal kernels and the [converted checkpoint](#converted-checkpoint) exist, but the reader does not know the converted names). `quench-server` and `quench-generate` refuse the model.
+- Generation from the original checkpoint: the engine runs the [converted checkpoint](#converted-checkpoint) only. `quench-server` with the converted folder is untested.
 - Image input: the vision encoder is checked and planned, but chat refuses image parts.
 - Structured output: `tekken.json` also has a `json_schema` setting (`response_format`). The renderer writes only `reasoning_effort`.
 - Continuing a final assistant message (mistral-common's `prefix`) is refused, as a conversation must end on a user or tool turn.
 - Tool schemas are not validated as Draft 7 JSON Schema. A tool without `parameters`, which mistral-common refuses, is written with `{}`.
 - Tool arguments with `NaN`, `Infinity` or integers past 64 bits are not JSON to jansson, so they are written as a string where Python would keep the number.
 - Sampling defaults (temperature 0.7, top-p 0.95) are provisional.
-- MTP drafting: the head is planned but the family has no MTP capability, so `--mtp N` is refused.
+- MTP drafting: the family has no MTP capability, so `--mtp N` is refused; the converted plan leaves the head out.
 
 ### Checks
 
 | Command | Where | What |
 | --- | --- | --- |
-| `make portable-test` | Linux | `build/mistral5_config_test` writes a tiny consolidated checkpoint and checks parsing, refusals by field, detection, the tensor check (and four broken checkpoints), requantised bytes, state and the plan; `quench check` on it |
+| `make portable-test` | Linux | `build/mistral5_config_test` writes a tiny consolidated checkpoint and checks parsing, refusals by field, detection, the tensor check (and four broken checkpoints), requantised bytes, state and the plan; `quench check` on it. It also writes a tiny converted checkpoint (padded shard, expert tables) and checks detection, the tensor and table checks, the plan as stored, and seven refusals (format, a 6-bit entry, a bad table record, a missing quant entry, short expert codes, vision, an unindexed gap) |
 | `make model-family-test provider-policy-test` | Mac | registry rows, params.json detection and look-alikes |
 | `make mistral5-check` | Mac | the real `params.json` and all tensors, then `quench check` |
+| `make nemochonk-converted-check` | Mac | the converted folder: `quench_nemochonk.json`, all 1,990 tensors and every expert table, then `quench check` |
 | `make mistral5-tokenizer-test` | Mac | tekken against mistral-common |
 | `make mistral5-chat-test` | Mac | chat rendering and parsing against mistral-common 2.0.0rc1 |
 
@@ -833,7 +836,7 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 
 ## Engine assembly
 
-A plan for the adapter, from the merged emitters. Nothing below runs as an engine yet; buffer sizes come from `ncr_/ncg_/nca_/ncm_scratch_size` (computed through `build/stage_device.dylib`, no GPU), not from prose.
+The plan the [engine](#engine) was built from, kept as written; the engine follows it except where that section says otherwise (no MTP, scratch from the shared pool). Buffer sizes come from `ncr_/ncg_/nca_/ncm_scratch_size` (computed through `build/stage_device.dylib`, no GPU), not from prose.
 
 ### Per-token op list
 
@@ -897,7 +900,7 @@ At capacity 65,536 and a 2,048-row chunk, `build/quench check ~/models/NemoChonk
 | GDP verify checkpoints, depth-3 MTP | not counted | 108.4 MiB | +108.4 MiB |
 | **Scratch and state** | **990 MiB** | **963 MiB** | **−27 MiB** |
 
-So the plan's total holds to within 0.03 GiB, but for the wrong reasons: it overcounts the MoE (each token's ten experts at their full hidden width in F32, where the kernels group rows in BF16) and the indexer, and leaves out the residual scratch and the verify checkpoints. `src/plan_mistral5.c` should take these figures from the scratch-size functions when the adapter lands; this change does not edit it. At 131,072 positions the attention scores alone are 1 GiB a 2,048-row chunk, so the chunk must shrink deep in the context or the scores be tiled (as [sparse attention](#sparse-attention-on-metal-srcnemochonk_attn) notes).
+(Done since: the planner now takes the engine's own scratch requests and the verify checkpoints, and the totals agree with the engine to 3.3 MB; see [memory](#memory). The comparison below is kept as it was.) So the plan's total held to within 0.03 GiB, but for the wrong reasons: it overcounts the MoE (each token's ten experts at their full hidden width in F32, where the kernels group rows in BF16) and the indexer, and leaves out the residual scratch and the verify checkpoints. `src/plan_mistral5.c` should take these figures from the scratch-size functions when the adapter lands; this change does not edit it. At 131,072 positions the attention scores alone are 1 GiB a 2,048-row chunk, so the chunk must shrink deep in the context or the scores be tiled (as [sparse attention](#sparse-attention-on-metal-srcnemochonk_attn) notes).
 
 ## Converter core (`tools/nemochonk_convert.py`)
 
@@ -1001,7 +1004,7 @@ Memory was measured on a rerun of three representative shards (one MoE layer's e
 - **Structure.** 1,990 tensors in 31 shards; every tensor on a 16-byte file offset, every size equal to its shape, each shard's ranges, its 245 `__pad__` tensors included, tiling the byte buffer from 0 to the end of the file with no hole, the index agreeing with the headers. No problems. `safetensors` 0.x `safe_open` opens all 31 shards.
 - **Allocation.** The recorded SHA-256 equals `tools/nemochonk_alloc_ks33mg.json`'s (`fef35342…5e9da8`); the plan refuses a file whose counts disagree with its widths or whose layers are not the checkpoint's MoE layers.
 - **Round trip.** Dequantised from the written bytes and compared with quantising the re-read source two ways: the converter's numpy rules, and the study's own torch `fake()` (`affine` and `affine_free` in `tools/nemochonk_quant_study.py`). 22 matrices on 128–256 random rows each (head, embedding, `mtp_linear`, three router gates, 16 others), and 30 experts found through the stored table: three of each width in layers 5, 36 and 66 (the first, middle and last MoE layers), three MTP experts, up and down. **All 82 matrices (22 + 60) are equal to both bit for bit**, so no group's clip choice broke a near-tie differently from the study's summation order. Eight copied tensors (`A_log` widened, `conv_w`, `o_norm`, read logits) are exact.
-- **`quench check`** refuses the folder: `layers.5.experts.table: unknown tensor namespace`. The C reader (`src/checkpoint.c`, `m5_check_tensors`) knows only the consolidated names. It needs a converted-checkpoint path keyed on `quench_nemochonk.json`'s `format`; see [Next: Metal](#next-metal).
+- **`quench check`** reads the folder through the converted path keyed on `quench_nemochonk.json` (`m5_converted_load`, `m5_check_converted`): all 1,990 tensors and every expert table check, and it plans 35.19 GiB at 65,536 positions (`make nemochonk-converted-check`). Before that path it refused the folder (`layers.5.experts.table: unknown tensor namespace`).
 
 ### KL on the converted bytes
 
@@ -1033,13 +1036,121 @@ The converted checkpoint reproduces the study's row to the head's difference (0.
 | A torch converter | | | numpy only, so the core's tests run on Linux without torch |
 | Zero gaps between tensors without index entries | | the first conversion did this; `safetensors` 0.x refused the two rest shards ("invalid offset"), and the format forbids holes in the byte buffer | gaps are now `__pad__.<n>` U8 tensors; every shard opens with `safe_open` |
 
+## Engine
+
+`src/nemochonk.c` (`mk/nemochonk.mk`) is the `QD_ARCH_MISTRAL5` adapter. It runs the converted checkpoint through the merged kernels, wired by the Metal-free graph builder `src/nemochonk_graph.c`, whose scratch requests the planner also counts.
+
+- **Open.** Opening reads `params.json` and `quench_nemochonk.json` and checks every tensor and expert table (`m5_check_converted`). It maps the trunk's shards in place (the MTP head stays on disk) and binds each block's mixer and FFN by the names in [files and tensor names](#files-and-tensor-names). Buffer 0 is reserved, so a handle of 0 always means "unbound".
+- **Refused.** The original checkpoint ("convert it with tools/nemochonk_convert.py"), `--mtp N`, DFlash, copy drafts, batched verification, quantized KV and image input.
+- **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the q8g64 head.
+- **Decode.** One token per graph in `NCR_DECODE` mode. Greedy argmax runs on the GPU, and host sampling uses the shared sampler. The stream callback may replace an ID, which is how the tests teacher-force.
+- **Graph variants.** Graphs are saved and replayed with patched parameters (the Qwen3.5 adapter's scheme, up to 64 variants).
+- **Between requests.** Each request zeroes the GDP state and conv windows. The attention caches are written before any row reads them. There is no prefix reuse, parking, MTP or vision.
+- **Scratch.** When the engine opens, it builds the largest graph (one chunk ending at the capacity) without running it. Every later graph runs in those buffers.
+- **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` stay in the emitters. The adapter allocates no checkpoints (they point at a dummy buffer) and never runs the hooks. They are untested at the engine level.
+
+### Logit gates against the oracle
+
+`tests/nemochonk_engine_test.py` compares the engine's final logits with Quench's own CPU oracle (`tools/nemochonk_reference.py` with `tools/nemochonk_convert_eval.py`'s `Converted` policy, which dequantises every weight from the converted files) on the same converted weights. These numbers are agreement with that oracle, not with vLLM or Mistral's release.
+
+The run has four phases:
+
+1. **Prompts:** write the prompt IDs.
+2. **Engine:** greedy decoding of 64 IDs per prompt through `build/qwen35_cli`, saving every step's BF16 logits, under `quench-build gpu --consumers-paused`.
+3. **Oracle:** one teacher-forced forward over each prompt plus the engine's own continuation, on the CPU at `nice -n 10`.
+4. **Compare.**
+
+Both sides see the same prefix at every position. "Greedy prefix" is the number of steps before the first position where the oracle's argmax differs from the engine's choice. Up to that point it is exactly the oracle's own greedy continuation. The gates were committed (86fb76c) before the first comparison.
+
+The four prompts were:
+
+- **prose:** "The history of the printing press begins in", 9 IDs.
+- **code:** a `fibonacci` stub, 15 IDs.
+- **chat:** "How many primes are there below 100?" at effort low, 24 IDs.
+- **long:** the first 3,200 characters of this file, 854 IDs, prefilled in three chunks of 256, 256 and 342.
+
+All positions stay under 2,048, so the indexer selects every key.
+
+| Prompt | Mean KL | Max KL | Top-1 | Greedy prefix | Disagreements (largest oracle gap, logits) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| prose | 0.00078 | 0.0048 | 63/64 | 32 | 1 (0.011) |
+| code | 0.00357 | 0.117 | 63/64 | 50 | 1 (1.008) |
+| chat | 0.00027 | 0.0041 | 64/64 | 64 | 0 |
+| long | 0.00236 | 0.011 | 61/64 | 7 | 3 (0.099) |
+| all 256 positions | 0.00175 | | 98.0% | | |
+
+| Gate (fixed beforehand) | Result |
+| --- | --- |
+| Mean KL(oracle ‖ engine) ≤ 0.03, all positions | pass, 0.00175 |
+| Mean KL ≤ 0.06 per prompt | pass, at most 0.00357 |
+| Top-1 ≥ 95% | pass, 98.0% |
+| Every disagreement within 1 logit of the oracle's top (a near tie) | **fail on code**, 1.008 logits; pass on the other three |
+| Reset: the prose prompt after the long request, in the same process, repeats its IDs and logits bit for bit | pass |
+| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax | pass, KL 0.0022, largest logit difference 0.47 |
+| Long prompt in one chunk against three: KL ≤ 0.01, same argmax | pass, identical bits |
+| Negative control, another prompt's oracle: mean KL above 0.3 and top-1 below 95% | pass (fails as it should), KL 19.6, top-1 0.4% |
+| Negative control, the oracle one position later: same | pass (fails as it should), KL 13.3, top-1 0% |
+
+The one failure, code step 50 (`… print(fibonacci(10))\n\nWe are given a Python function that computes the Fibonacci numbers recursively. The function`), is an exact tie in the engine's BF16 logits:
+
+- **Engine (decode path):** " are" and " need" both 16.875. The argmax took the lower ID, " are".
+- **Oracle:** " need" 17.54, " are" 16.53.
+- **Engine, prefill path:** a diagnostic run prefilled the prompt plus the first 50 IDs. It picks " need" (17.0 against 16.5), at KL 0.035 from the oracle against the decode path's 0.117. Prefill and decode differ by KL 0.030 there, against 0.0004 three steps earlier.
+
+Both engine paths move away from the oracle at this one position, and the KL in steps 47 to 49 rises from 0.0018 to 0.0099. That pattern fits a near-tie routing decision upstream, decided differently by the two paths' rounding. It is not proven: the engine has no hidden taps to bisect by block. The gate was not loosened. A rerun of the code prompt gave the same 64 IDs.
+
+The oracle run took 684 s (6 threads, `nice -n 10`) with a peak footprint of 5.0 GiB. The engine phase took one GPU window. The live server's `/health` was `ok` after each window.
+
+### Speed
+
+Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = prompt + 63, greedy, no MTP, thermal state 0) on the M5 Max. The prompts repeat the long prompt's IDs. Prefill throughput is prompt IDs over the summed chunk times.
+
+| Prompt IDs | Chunks | First ID (s) | Prefill (IDs/s) | Decode (IDs/s) | Graph variants |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 1 | 0.27 | 475 | 81.0 | 2 |
+| 512 | 1 | 0.84 | 611 | 78.5 (77.9 on a rerun) | 2 |
+| 2,048 | 1 | 3.31 | 618 | 34.3 † | 3 |
+| 8,192 | 4 | 17.44 | 470 † | 36.6 † | 6 |
+
+† Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block). No oracle check covers it yet. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
+
+### Memory
+
+| Prompt IDs | Metal allocated | Engine scratch | Plan's scratch (`--prompt N --tokens 64`, capacity 65,536) | Process footprint |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 33.37 GiB | 159.4 MB | 192.9 MB | 0.34 GiB |
+| 512 | 33.52 GiB | 323.9 MB | 457.0 MB | 0.50 GiB |
+| 2,048 | 34.16 GiB | 993.7 MB | 1,513.2 MB | 1.13 GiB |
+| 8,192 | 34.26 GiB | 1,044.0 MB | 1,513.2 MB | 1.23 GiB |
+| 65,536 capacity (the gate run) | 35.19 GiB | 1,513.2 MB | 1,513.2 MB | – |
+
+- **Metal allocated** is `metal_allocated_bytes`: the mapped weights plus every buffer.
+- **Process footprint** is `peak_process_bytes`, which `/usr/bin/time -l` confirms as the peak footprint. It counts the engine's own allocations, not the file-mapped weights.
+- **Plan's scratch** uses the plan's capacity of 65,536 rather than the engine's prompt + 63, so it bounds the engine from above. At the engine's own capacity of 65,536, plan and engine agree to the byte.
+
+### Not verified
+
+- Positions past 2,048: the sparse path in prefill and decode, against the oracle.
+- The MTP rollback hooks at the engine level.
+- Host sampling (temperature above 0).
+- The chat server with this model.
+- The `force` option of `build/qwen35_cli`, which the gates do not use.
+- Contexts longer than 8,192.
+
+### Tried and dropped
+
+- **Skipping `__pad__.<n>` tensors in the reader** (as the converter's change did). This left holes in each shard's payload, and the reader refused the folder ("gap or overlap in tensor ranges"). The pads now tile the payload as spans but are not indexed as tensors.
+- **Reading `ffn_layer` as an MoE block's own FFN sublayer.** The converter writes the mixer's sublayer, where an MoE block's weights sit, so blocks 3 onward were refused. The check now expects the mixer's sublayer for MoE blocks.
+- **Letting the first mapped weight take buffer 0.** The binder's "unbound" marker is 0, so `layers.5.experts.table`, the first tensor of the first shard, read as unbound. Buffer 0 is now reserved.
+- **Loosening the near-tie gate after its failure.** Not done; see above.
+
 ## Next: Metal
 
-1. **Converter:** done; see [converter core](#converter-core-toolsnemochonk_convertpy) and [converted checkpoint](#converted-checkpoint) (`~/models/NemoChonk-95B-A7B-KS33mg-quench`, 34.07 GiB with MTP). Still to do: teach the C reader (`src/checkpoint.c`, `src/mistral5_config.c`, `src/plan_mistral5.c`) the converted names, keyed on `quench_nemochonk.json`'s `format`, so `quench check` plans it as stored; then the adapter binds the tables above.
-2. **GDP mixer:** done as kernels; see [GDP mixer on Metal](#gdp-mixer-on-metal-srcnemochonk_gdp). Still to do: wiring it into the engine.
-3. **Sparse attention:** done as kernels; see [sparse attention on Metal](#sparse-attention-on-metal-srcnemochonk_attn). Still to do: wiring it into the engine.
-4. **Latent MoE:** done as kernels; see [Latent MoE on Metal](#latent-moe-on-metal-srcnemochonk_moe). Still to do: wiring it into the engine.
-5. **Wide residual:** done as kernels and a block assembly, checked over blocks 0 to 4 chained; see [wide residual on Metal](#wide-residual-on-metal-srcnemochonk_residual) and the [engine assembly](#engine-assembly) plan. Still to do: the adapter.
-6. **MTP head** (depth 3 in `params.json`), then the vision encoder.
+1. **Converter, C reader, kernels and text engine:** done; see [converted checkpoint](#converted-checkpoint) and [engine](#engine). Logits agree with the oracle at mean KL 0.00175 and 98.0% top-1 below 2,048 positions; one near-tie gate failed (code step 50).
+2. **Positions past 2,048:** gate the sparse indexer path against the oracle (a prompt of about 2,300 IDs keeps the oracle run short), then decide whether to tile the attention scores for long contexts.
+3. **Per-block taps** in the adapter, to bisect divergences such as code step 50 against the oracle's per-block streams.
+4. **Prefill speed:** the GDP and attention projections use the GEMV kernel even in prefill (470–618 IDs/s now); a GEMM path for them is the obvious first step. Nothing was tuned.
+5. **Chat server:** run the converted folder through `quench-server` (provider policy and chat format exist; untested).
+6. **MTP head** (depth 3 in `params.json`): bind it, allocate the verify checkpoints the plan already prices, run the rollback hooks, then the vision encoder.
 
 Check each kernel against the [Python oracle](#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.

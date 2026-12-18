@@ -13,6 +13,7 @@ The [current status](current-status.md) distinguishes implemented paths from ben
 | Inkling-2-Loop | Greedy | Sampled or greedy | Copies, optional DSpark sidecar, prefix reuse and parking |
 | Nemotron-H MLX 4-bit | Greedy | Sampled or greedy | Live prefixes, prompt snapshots and bounded parking, no drafts |
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Greedy, ACE or [Sabi LoopRes](sabi.md) | Text including Sabi, [inline images](server.md#image-input) on plain checkpoints, no ACE or tools | BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps. Seeded stream sampling and separate ACE sampling on the host. |
+| [Mistral 5 NemoChonk](nemochonk.md#engine) | Greedy (converted checkpoint only) | Untested | Text only. GDP state reset per request, no prefix reuse, parking or drafts. Logits gated against Quench's CPU oracle below 2,048 positions. |
 | [Gemma 4](google-models.md) | Greedy, optional copy drafts | Text, thinking, sampling, tools, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | Modular `gemma4_config` + `gemma4_moe` + `gemma4_park` + `gemma4` + `gemma4_vit`. MLX affine Q4 group 64 (plus 8-bit `router.proj` on 26B-A4B MoE). BF16 KV with local rings and GQA-grouped global/sliding decode. Live text prefix reuse, bounded host-RAM conversation parking and repetition-loop guard. Server verifies 8-token copy drafts by default. |
 
 [Image generation and editing](image.md) run in standalone `quench-image` or inside `quench-server` via dynamically loaded `build/quench_image_lane.dylib` (`--image-model`, `POST /v1/images/generations` and `POST /v1/images/edits`, up to `2048×2048` with tiled VAE decode).
@@ -101,6 +102,7 @@ Standalone modality CLIs (reuse tokenizer + checkpoint + stage_session):
 | Inkling-2 | [`mk/inkling2.mk`](../mk/inkling2.mk) | [`src/inkling2_config.c`](../src/inkling2_config.c) | [`src/inkling2_park.c`](../src/inkling2_park.c) | [`src/inkling2.c`](../src/inkling2.c), `dspark.c` | [`src/chat_inkling2.c`](../src/chat_inkling2.c) |
 | Nemotron-H | [`mk/nemotron_h.mk`](../mk/nemotron_h.mk) | [`src/nemotron_h_config.c`](../src/nemotron_h_config.c) | [`src/nemotron_h_park.c`](../src/nemotron_h_park.c) | [`src/nemotron_h.c`](../src/nemotron_h.c) | [`src/chat_nemotron_h.c`](../src/chat_nemotron_h.c) |
 | Qwen3.5 | [`mk/qwen35.mk`](../mk/qwen35.mk) | [`src/qwen35_config.c`](../src/qwen35_config.c) | Live prefix reuse only | [`src/qwen35.c`](../src/qwen35.c), `qwen35_ops.c` | [`src/chat_qwen35.c`](../src/chat_qwen35.c) |
+| Mistral 5 NemoChonk | [`mk/nemochonk.mk`](../mk/nemochonk.mk) | [`src/mistral5_config.c`](../src/mistral5_config.c) | None | [`src/nemochonk.c`](../src/nemochonk.c), `nemochonk_graph.c`, `nemochonk_{gdp,attn,moe,residual}.c` | [`src/chat_mistral5.c`](../src/chat_mistral5.c) |
 | Gemma 4 | [`mk/gemma4.mk`](../mk/gemma4.mk) | [`src/gemma4_config.c`](../src/gemma4_config.c) | [`src/gemma4_park.c`](../src/gemma4_park.c) | [`src/gemma4.c`](../src/gemma4.c), `gemma4_moe.c`, `gemma4_vit.c` | [`src/chat_gemma4.c`](../src/chat_gemma4.c) |
 
 ## Adding a model
