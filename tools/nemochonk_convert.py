@@ -988,6 +988,12 @@ def cmd_convert(args):
         raise SystemExit("refusing to write inside the source checkpoint")
     digest = plan_digest(plan)
     out.mkdir(parents=True, exist_ok=True)
+    lock = os.open(out / ".convert-lock", os.O_RDWR | os.O_CREAT, 0o644)
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"another conversion is writing {out}")
     stamp = out / ".convert-plan"
     if (out / "model.safetensors.index.json").exists():
         raise SystemExit(f"{out} already holds a finished conversion")
@@ -1040,6 +1046,8 @@ def cmd_convert(args):
                  {"metadata": {"format": FORMAT, "total_size": total, "allocation_sha256": plan.alloc_sha,
                                "config": "quench_nemochonk.json"}, "weight_map": weight_map})
     stamp.unlink()
+    (out / ".convert-lock").unlink()
+    os.close(lock)
     _log(f"finished in {time.time() - t0:.0f} s: {total} bytes ({total / 2**30:.3f} GiB) in {out}")
 
 
