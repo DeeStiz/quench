@@ -137,7 +137,7 @@ build/venv/bin/python -I tools/nemochonk_reference.py --model ~/models/NemoChonk
 ### Design
 
 - **Streaming.** Weights are read tensor by tensor with `pread` and `F_NOCACHE`, so the 59 GB checkpoint does not push the live server's pages out of the cache (an `mmap` would). One block's weights are resident at a time and the whole sequence passes through a block before the next is read. Neighbouring tensors within 1 MB are read in one call. MXFP4 experts are dequantised in chunks of 32, and only the experts some token routes to are read.
-- **Arithmetic.** All in float32. Tensors the checkpoint pairs with a `qscale_weight` (the eight attention layers' `wq`, `wk`, `wv`, `wo`, indexer `wq_b`, shared experts, dense FFNs) are rounded to FP8 E4M3 with those 1 × 32 power-of-two scales, as the official loader does; `--no-fp8-weights` turns that off. GDP projections stay BF16. `--served` adds what vLLM's serving path does on top: dynamic MXFP8 activations, BF16 residual streams and FP8 KV.
+- **Arithmetic.** All in float32. Tensors the checkpoint pairs with a `qscale_weight` (the eight attention layers' `wq`, `wk`, `wv`, `wo`, indexer `wq_b`, shared experts, dense FFNs) are rounded to FP8 E4M3 with those 1 × 32 power-of-two scales, as the official loader does; `--no-fp8-weights` turns that off. GDP projections stay BF16. `--served` adds what vLLM's serving path does on top: dynamic MXFP8 activations, BF16 residual streams and FP8 KV. `--fp8-index-keys` (`Options.fp8_index_keys`) rounds the indexer keys to FP8 E4M3 with a power-of-two scale per position, the Metal cache format; `--served` does not include it.
 - **Variants.** Several weight variants run through the model block by block in one pass, sharing the reads; the quant study uses this.
 - **Left out.** The Pixtral vision encoder and the MTP head are not loaded.
 
@@ -199,6 +199,7 @@ The resident set peaked at 4.5 GB for one prompt and 11.5 GB (12.1 GB footprint)
 
 - No ground truth: there is no CUDA machine to run the official implementation, so agreement with vLLM's logits is not measured. The evidence is consistency, the readings' A/B results and coherent text.
 - Sparse attention beyond 2,048 positions runs but has not been compared with an official run. Every study row is 512 IDs, so DSA selection never engaged there.
+- The indexer's top-k breaks ties by the lower position (a stable descending sort). `torch.topk` left their order unspecified, and exact ties are common: a key whose four head products are all negative scores 0. This changes nothing below 2,048 positions, so no study number moves.
 - The serving path's rounding (MXFP8 activations, BF16 streams, FP8 KV) is emulated, not bit-exact.
 - MTP and vision are absent.
 
@@ -369,11 +370,98 @@ Run `eval` with `--only`: the full default set (16 policies with the head ablati
 - Sparse attention selection past 2,048 positions is untested against the official implementation, and the study never engaged it.
 - MTP acceptance and vision quality under requantisation are not measured. Their sizes are.
 
+## Sparse attention on Metal (`src/nemochonk_attn.*`)
+
+Step 3 of [Next: Metal](#next-metal). These are the kernels and Metal-free emit helpers for one attention block: NoPE MQA (16 query heads of 256, one KV head, scale 1/16) and the DSA indexer. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+
+### Kernels
+
+| Op | Work | Grid |
+| --- | --- | --- |
+| `q35_affine_linear` (reused) | `wq` into `[rows, 4,096]`; `wk` and `wv` straight into the K and V caches at row `pos0`; indexer `wk` into `[rows, 128]`; on the indexer path, `wq_b` and `weights_proj` (q8g64); `wo` | Qwen3.5's |
+| `nca_index_key` | LayerNorm with bias of the 128-wide key, then FP8 E4M3 with a power-of-two scale (`2^ceil(log2(amax / 448))`) into the indexer cache | one simdgroup a row |
+| `q35_attention` (reused) | dense causal attention when no row sees more than `topk` keys | Qwen3.5's |
+| `nca_layernorm` | LayerNorm with bias of x (3,072) for the indexer query | 256 threads a row |
+| `nca_index_score` | `Σ_h w_h · 128^−½ · 4^−½ · relu(q_h · k_l)` in F32 for every key up to the row's position, `-inf` past it, `-0` written as `+0` | (keys / 32, rows), 256 threads |
+| `nca_select` | per row with more than `topk` keys: four byte-wise radix passes over order-preserving keys find the cutoff, then each thread writes a contiguous slice, so the positions come out ascending; cutoff ties go to the lower position | 1,024 threads a row |
+| `nca_attend` | `q35_attention`'s loop over the selected keys; rows with at most `topk` keys read them all in order | (16, rows), 256 threads |
+
+- **Ops per block.** 7 while `pos0 + rows <= topk` (2,048), 12 after (`NCA_OPS_DENSE`, `NCA_OPS_SPARSE`).
+- **Cache.** BF16 K and V `[cap, 256]`, FP8 indexer keys `[cap, 128]` and an F32 scale a position: 1,156 bytes a position and layer, as `src/plan_mistral5.c` counts. `params.json` sets `dsa.fp8_indexer`. The oracle never rounded the indexer keys, so the fixture runs it with `fp8_index_keys`. The scale rule (power of two, rounded up) is the oracle's `fp8_block`; whether vLLM's indexer uses a power-of-two or an `amax / 448` scale is not checked.
+- **Precision.** Activations between kernels are BF16 (q, the K and V caches, the projections, the normed x, the attention output); scores and everything inside a kernel are F32.
+- **Dimensions.** `nca_dims_check` accepts one KV head (the projections write the caches in place), head dimension a multiple of 32 up to 256, 1–8 indexer heads of 128 and any `topk`.
+
+### Rollback
+
+The caches are indexed by position, so rejecting MTP drafts is a length change: the next call passes `pos0` = the accepted length and overwrites the rejected rows. Nothing is copied or snapshotted; every kernel reads keys only up to `pos0 + row`.
+
+### Checks
+
+```
+make nemochonk-attn-unit-test            # model-free; part of portable-test
+make nemochonk-attn-fixture              # CPU: oracle up to block 3's attention on 4,100 IDs, ~12 s, reads 0.77 GiB
+quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
+```
+
+**Unit test.** Checks the supported dimensions, cache and scratch sizes, the signature table against the `.metal` source, both op lists with their buffers, parameters and grids, the switch at 2,048 keys and the refusals.
+
+**Fixture.** `tools/nemochonk_attn_fixture.py`:
+- Reads 4,100 IDs of `docs/memory-planning.md`, `docs/nemochonk.md`, `docs/server.md` and `docs/experiments.md` at `6a251f8`. Text that does not repeat keeps NoPE keys from duplicating.
+- Hooks the oracle's `_attn` in block 3, the first attention block. Blocks 0–2 are GDP with dense FFNs, so no routed experts are read, and it stops before block 3's MoE.
+- Requantises the block's matrices from the checkpoint's BF16 tensors (the FP8 qscales not applied), as the study's requantising policies do. `wq`, `wk`, `wv`, `wo`, indexer `wq_b` and `wk` become q4g64 and `weights_proj` q8g64.
+- Reruns the oracle's own `_attn` with those weights dequantised as the kernels do, on the BF16-rounded input. Saved: the output, caches, scores and selection with top-k 2,048 over all 4,100 rows, and the same with top-k 64 over the first 320 rows. Controls: dense (no top-k), float32 indexer keys, the checkpoint's own weights, and two layout negatives.
+- It also redoes the Metal path's BF16 and FP8 rounding of the indexer on the CPU (not an oracle) to show where the indexer's gap comes from.
+
+**GPU results** (max |Metal − oracle| / max |oracle|):
+
+| Check | Result | Tolerance |
+| --- | ---: | ---: |
+| Prefill output at 1, 2, 7, 64, 513, 2,048, 2,049, 2,100, 4,100 rows | 0.22–0.31% | 1% |
+| The same, rows past 2,048 only (2,049, 2,100, 4,100) | 0.25–0.27% | 1% |
+| Decode 2,040 → 4,100, one row a step (crosses 2,048) | 0.27% | 1% |
+| Prefill split 2,000 + 100 + 2,000 | 0.29%, same bits as one dispatch | 1% |
+| K and V caches | 0.30%, 0.21% | 1% |
+| FP8 indexer keys | 97.84% of values equal; the rest one E4M3 step away, or within 2⁻¹⁰ of the position's largest value | every value in that bound, ≥ 97% equal |
+| Indexer scores, rows past 2,048 | 2.63% (RMS 1.2%) | 4% |
+| Selection, top-2,048, 2,052 rows | 99.81% of keys agree; every disagreement within 1.53% of the row's cutoff | ≥ 97%, within 4% |
+| Attention fed the oracle's selection | 0.29% | 1% |
+| Top-64 over 320 rows: scores; selection | 1.91%; 99.30% agree, within 1.09% | 4%; ≥ 97%, within 4% |
+| Top-64: prefill and decode on the 215 rows whose selection agrees; fed the oracle's selection | 0.30%; 0.30% | 1% |
+| Negative: query heads read dim-major | 112% | must exceed 10% |
+| Negative: indexer query heads read dim-major (top-64) | 59% | must exceed 10% |
+| Selection visible: dense oracle, rows past 2,048; top-64 | 2.87%; 5.75% | must exceed 2% |
+
+- **Bits.** Rows of the dense kernel and of `nca_attend`'s dense path are bit-identical. Decoding from 2,040 to 4,100 gives the prefill's bits and caches. So does top-64 decoding.
+- **Rollback.** This was tested at 1,000 and at 2,046, where the verify batch straddles 2,048. A four-row verify batch has its last two drafts replaced by other rows. Two rows are accepted, then ten more are decoded. Rows and all four caches equal the uninterrupted prefill bit for bit. The caches past the live length hold NaN throughout, so a read past `pos0 + row` would show.
+- **The indexer gap is FP8 rounding.** The CPU emulation of the Metal rounding is 2.63% from the oracle's scores, the GPU's number to three digits. With the oracle's own keys it is 0.60%. The GPU is within 0.54% (RMS 0.03%) of the emulation and has 99.997% of its key values. Near the cutoff the gap swaps keys: 1,981 of the 2,052 long rows differ from the oracle by a few keys. With 2,048 keys a row that stays inside 1%. With 64 keys one swap does not: all 320 rows together are 3.9% off, which is why that case is gated on agreeing rows.
+- **Float32 indexer keys** move the oracle's output 0.37% and keep 99.47% of the selection (rows past 2,048). The Metal output is 0.34% from that oracle too.
+- **Gap to the checkpoint's own weights.** Max 5.4%, RMS 15% of the output's RMS: q4g64 quantisation plus activation rounding, not a kernel error.
+- **Timing (not tuned).** One block takes 213 ms for a 4,100-row prefill, 0.32 ms for one decode token at position 1,000 (dense) and 0.52 ms at 4,099 (indexer). That is about 4 ms per token over the 8 attention layers at 4K.
+
+### Tried and dropped
+
+- **Reusing Qwen4's selection (`select_row` in `src/sparse.metal`).** It is fixed at 512 picks with a 512-wide output stride, assumes nonnegative scores (NemoChonk's head weights are signed, so scores go negative) and packs its counts in 16 bits (up to 32,800 blocks). `nca_select` keeps its radix-and-slice plan with order-preserving keys, 32-bit counts and `topk` as a parameter.
+- **Reusing `index_scores_reduced`.** It sums unweighted ReLUs. A negative head weight cannot be folded into the query.
+- **`q35_kv_append`.** Not needed: with one KV head the K and V projections write their cache rows directly, one op fewer.
+- **2,600 IDs for the long case.** Dense and sparse attention differed by only 0.52% on the rows past 2,048, under the 1% tolerance, so the test could not see the selection. 4,100 IDs give 2.9%. The top-64 case adds 5.8%.
+- **Score tolerance of 2%.** The first GPU run failed at 2.63%. The emulation above showed this is FP8 key rounding, so the tolerance is 4% with the emulation reported beside it.
+- **Indexer keys gated by E4M3 steps.** Up to 30 steps apart, but only below 0.23% of a position's largest value, where steps are fine and a BF16 change in the LayerNorm input moves the value by several. Gated by a bound instead (above).
+- **Top-64 output gated over all rows.** 3.9% against 1%, all from near-tie swaps (above).
+- **Not tried: BF16 indexer keys.** 256 bytes a position instead of 132, which costs 124 MiB more over 8 layers at 131,072 positions. They would remove the FP8 swaps but depart from `dsa.fp8_indexer`.
+
+### What the adapter will need
+
+- **Converter.** `wq`, `wk`, `wv`, `wo`, indexer `wq_b` and `wk` at q4g64, `weights_proj` at q8g64, the two LayerNorms' weights and biases at BF16. `wk` and `wv` could become one `[512, 3,072]` matrix if the caches become one `[cap, 512]` buffer, but `q35_attention` reads separate K and V today.
+- **Wiring.** The input is `rmsnorm(read(streams))` in BF16, and the output goes to the stream writer (step 5). MTP's own attention layer needs its own caches.
+- **Memory plan.** Prefill chunks must bound `rows × keys × 4` bytes of scores: 1 GiB for a 2,048-row chunk at 131,072 positions. Either shrink the chunk deep in the context or score in tiles. Selection takes `rows × 8` KiB. The KV figure (1,156 bytes a position and layer) is already in `src/plan_mistral5.c`.
+- **Rollback and prefix reuse.** Pass the accepted length as `pos0`. Parking or prefix reuse saves the four caches up to the length.
+- **Speed.** Each `nca_attend` threadgroup reads K and V for one of 16 query heads, so they are read 16 times. Scores are a scalar loop. Measure both at long context before tuning.
+
 ## Next: Metal
 
 1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer. It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
 2. **GDP mixer:** short causal convolutions on q, k and v, then the gated DeltaProduct recurrence with three Householder steps per token. That means a chunked prefill kernel and a one-token decode kernel over the fp32 state, plus the Mamba2-style output gate and norm. This is new; Qwen3.5's gated delta rule has one step per token.
-3. **Sparse attention:** a NoPE MQA with one 256-wide KV head and 16 query heads. The DSA indexer scores every cached key with four 128-wide heads and keeps the top 2,048, and attention runs over those. Qwen4's index-block selection may be reusable.
+3. **Sparse attention:** done as kernels; see [sparse attention on Metal](#sparse-attention-on-metal-srcnemochonk_attn). Still to do: wiring it into the engine.
 4. **Latent MoE:** a sigmoid router with normalized weights and a load-balancing bias. Hidden states go down to the 768-wide latent, through ten of 512 experts with squared ReLU and a tanh clamp, and back up. A shortcut reader reads the residual streams, and there is one shared expert.
 5. **Wide residual:** three streams with per-branch read logits, retention and write logits, and the readout before the final norm.
 6. **MTP head** (depth 3 in `params.json`), then the vision encoder.

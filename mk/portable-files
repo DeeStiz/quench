@@ -88,3 +88,10 @@ src/mistral5_config.h
 src/plan_mistral5.c
 tests/mistral5_config_test.c
 mk/mistral5.mk
+# NemoChonk sparse attention: emit helpers and their model-free test
+# (make nemochonk-attn-unit-test, run by make portable-test).
+src/nemochonk_attn.c
+src/nemochonk_attn.h
+src/nemochonk_attn.metal
+tests/nemochonk_attn_unit_test.c
+mk/nemochonk_attn.mk
