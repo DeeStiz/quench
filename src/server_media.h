@@ -11,6 +11,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+void *qm_dlopen_sibling(const char *override_path, const char *argv0,
+                        const char *lib_name, const char *fallback,
+                        char *error, size_t err_size);
+
 char *qm_base64_encode(const uint8_t *src, size_t len);
 int qm_base64_decode(const char *src, size_t len, uint8_t **out,
                      size_t *out_len);

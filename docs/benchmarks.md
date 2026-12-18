@@ -44,6 +44,27 @@ Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md
 
 For the earlier [fixed-ID baseline](baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
 
+## Core AI text embedding measurements
+
+Use the [optional EmbeddingGemma 2 setup](server.md#local-text-embeddings) and its pinned Core AI checkpoint. After pausing consumers and draining the service, run the [benchmark](../tools/embed_bench.py) in an exclusive window. It takes a fresh output file.
+
+```sh
+make stage-probe build/quench_embed_lane.dylib
+quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
+  python3.15 tools/embed_bench.py "$weights" build/embed.jsonl --pairs 4
+```
+
+On December 18, 2026 the 48 GiB M5 Max ran this test on AC power with macOS 27.2.1, LiteRT-LM v0.21.0 and LiteRT 2.5.0's Apple Core AI dispatch library. [Results](../benchmarks/embeddinggemma-2026-12-18.csv) include the first pair with empty compilation caches and four scored pairs. Each run used a fresh process. The order alternated. Both processes in every scored pair had normal memory pressure, zero swapouts and nominal thermal readings.
+
+| Requested compute unit | Cached open | First call | Warm short | Warm long | Peak RSS | Sampled footprint peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU | 224 ms | 44 ms | 21.25 ms | 231.83 ms | 2,305 MiB | 258 MiB |
+| Neural Engine | 462 ms | 54 ms | 5.11 ms | 14.69 ms | 1,161 MiB | 504 MiB |
+
+The table shows medians. An empty cache took 6.34 s and 9.77 s to open respectively. Each call measured the lane's C API including tokenization and normalization to 768 dimensions. HTTP, model opening and JSON encoding are outside those call times. Each process embedded all inputs twice. The warm short value uses the median for the second pass through eight query and document pairs. The long value measures the second pass through one repeated sentence sample. Peak resident size and sampled process footprint count memory differently. Neither measures total accelerator memory.
+
+Every pass ranked each paired document first. The lowest cosine to the first Neural Engine preference run exceeded 0.9999. Repeating the same text with the same settings gave cosine above 0.9999. Core AI controls placement per operation. These measurements cover the two preferences on this encoder only.
+
 ## Fast Qwen4 accuracy traces
 
 Build `make all build/stages.metallib build/qwen4_trace.dylib`. Use the Python environment with NumPy and the [exclusive GPU procedure](../AGENTS.md). First save a pinned [oMLX reference](../tools/forward_reference.py) with `--boundaries`. Capture at least three more oMLX runs of the same prompt at other chunk sizes, feeding the reference's generated IDs with `--force-ids`. Give each run a fresh directory.

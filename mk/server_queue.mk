@@ -10,7 +10,7 @@ build/quench-server: $(OBJ)/src/server_queue.o
 SERVER_STUB_PARTS = $$(ENGINE_OBJECTS) $(CHAT) $$(DECISION) $$(VISION) \
   $(filter-out $(OBJ)/src/check.o,$(PLAN)) \
   $(addprefix $(OBJ)/src/,chat_request.o http_body.o provider_policy.o \
-    server_lanes.o server_media.o server_plan.o server_queue.o)
+    server_lanes.o server_media.o server_embed.o server_plan.o server_queue.o)
 
 $(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile | $(OBJ)/tests
 	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -include tests/server_stub_engine.h -c $< -o $@
