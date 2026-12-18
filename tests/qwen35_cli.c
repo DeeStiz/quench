@@ -14,8 +14,9 @@
 // rows x width, listed in "tap_shapes") to PATH.taps as raw little-endian
 // uint16 instead of JSON. With "force" step i continues from force[i]
 // instead of the engine's choice (teacher forcing; "out" still lists the
-// engine's own choices). Head restriction and taps are set only when given,
-// so engines without them (NemoChonk) run the rest.
+// engine's own choices). Every command sets the head restriction and taps
+// (none when absent); an engine without them (NemoChonk) fails only when a
+// command asks for them.
 #include "../src/adapter.h"
 #include "../src/engine.h"
 
@@ -151,9 +152,14 @@ int main(void) {
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .splits = split, .split_count = splits};
       qd_engine_result r;
-      int status = !e || s.failed || (head && qd_engine_set_head(e, &h)) ||
-                   (json_object_get(c, "taps") && qd_engine_set_taps(e, tap, taps)) ||
-                   qd_engine_stream(e, &q, &r);
+      // Every command sets the head and taps (absent keys restore the full
+      // head and no taps); an engine without them fails only when asked.
+      int status = !e || s.failed;
+      if (!status && qd_engine_set_head(e, &h) && head)
+        status = 1;
+      if (!status && qd_engine_set_taps(e, tap, taps) && json_object_get(c, "taps"))
+        status = 1;
+      status = status || qd_engine_stream(e, &q, &r);
       if (s.dump && fclose(s.dump))
         s.failed = 1;
       status = status || s.failed;

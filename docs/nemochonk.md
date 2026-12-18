@@ -1086,7 +1086,7 @@ All positions stay under 2,048, so the indexer selects every key.
 | Top-1 ≥ 95% | pass, 98.0% |
 | Every disagreement within 1 logit of the oracle's top (a near tie) | **fail on code**, 1.008 logits; pass on the other three |
 | Reset: the prose prompt after the long request, in the same process, repeats its IDs and logits bit for bit | pass |
-| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax | pass, KL 0.0022, largest logit difference 0.47 |
+| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax | pass, KL 0.0022, largest logit difference 0.47 (at code step 50, not gated, the two paths differ by KL 0.030 with different argmaxes; below) |
 | Long prompt in one chunk against three: KL ≤ 0.01, same argmax | pass, identical bits |
 | Negative control, another prompt's oracle: mean KL above 0.3 and top-1 below 95% | pass (fails as it should), KL 19.6, top-1 0.4% |
 | Negative control, the oracle one position later: same | pass (fails as it should), KL 13.3, top-1 0% |
@@ -1118,11 +1118,11 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 | Prompt IDs | Metal allocated | Engine scratch | Plan's scratch (`--prompt N --tokens 64`, capacity 65,536) | Process footprint |
 | ---: | ---: | ---: | ---: | ---: |
-| 128 | 33.37 GiB | 159.4 MB | 192.9 MB | 0.34 GiB |
-| 512 | 33.52 GiB | 323.9 MB | 457.0 MB | 0.50 GiB |
-| 2,048 | 34.16 GiB | 993.7 MB | 1,513.2 MB | 1.13 GiB |
-| 8,192 | 34.26 GiB | 1,044.0 MB | 1,513.2 MB | 1.23 GiB |
-| 65,536 capacity (the gate run) | 35.19 GiB | 1,513.2 MB | 1,513.2 MB | – |
+| 128 | 33.37 GiB | 152.0 MiB | 184.0 MiB | 0.34 GiB |
+| 512 | 33.52 GiB | 308.9 MiB | 435.8 MiB | 0.50 GiB |
+| 2,048 | 34.16 GiB | 947.6 MiB | 1,443.1 MiB | 1.13 GiB |
+| 8,192 | 34.26 GiB | 995.6 MiB | 1,443.1 MiB | 1.23 GiB |
+| 65,536 capacity (the gate run) | 35.19 GiB | 1,443.1 MiB | 1,443.1 MiB | – |
 
 - **Metal allocated** is `metal_allocated_bytes`: the mapped weights plus every buffer.
 - **Process footprint** is `peak_process_bytes`, which `/usr/bin/time -l` confirms as the peak footprint. It counts the engine's own allocations, not the file-mapped weights.
@@ -1147,7 +1147,7 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 ## Next: Metal
 
 1. **Converter, C reader, kernels and text engine:** done; see [converted checkpoint](#converted-checkpoint) and [engine](#engine). Logits agree with the oracle at mean KL 0.00175 and 98.0% top-1 below 2,048 positions; one near-tie gate failed (code step 50).
-2. **Positions past 2,048:** gate the sparse indexer path against the oracle (a prompt of about 2,300 IDs keeps the oracle run short), then decide whether to tile the attention scores for long contexts.
+2. **Positions past 2,048:** gate the sparse indexer path against the oracle (a prompt of about 2,300 IDs keeps the oracle run short), with the oracle's `fp8_index_keys` on to match the engine's FP8 indexer cache (`nemochonk_convert_eval.Model` uses the default `R.Options()`, where it is off), then decide whether to tile the attention scores for long contexts.
 3. **Per-block taps** in the adapter, to bisect divergences such as code step 50 against the oracle's per-block streams.
 4. **Prefill speed:** the GDP and attention projections use the GEMV kernel even in prefill (470–618 IDs/s now); a GEMM path for them is the obvious first step. Nothing was tuned.
 5. **Chat server:** run the converted folder through `quench-server` (provider policy and chat format exist; untested).

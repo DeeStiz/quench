@@ -28,7 +28,7 @@ For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary
 
 ## Modular architecture
 
-All five LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
+All six LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
 
 ```text
                 ┌───────────────────────────────────────────────┐
