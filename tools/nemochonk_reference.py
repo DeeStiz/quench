@@ -396,6 +396,9 @@ class Options:
     fp8_weights: bool = True  # round qscale tensors to FP8 E4M3
     fp8_acts: bool = False  # MXFP8 activation rounding before FP8/MXFP4 GEMMs
     fp8_kv: bool = False  # FP8 (per-128 UE8M0) attention K/V cache
+    # FP8 E4M3 indexer keys with a power-of-two scale per position (params.json
+    # dsa.fp8_indexer; the Metal cache format). Not part of --served.
+    fp8_index_keys: bool = False
     bf16_streams: bool = False  # keep the residual streams in BF16
     k_layout: str = "head"  # GDP k/v/beta layout: "head" (h, j) or "householder" (j, h)
     norm_offset: bool = False  # RMSNorm weight is w (False) or 1 + w (True)
@@ -577,7 +580,9 @@ class Model:
         pos = torch.arange(L)
         causal = pos[None, :] <= (p0 + torch.arange(T))[:, None]
         score = score.masked_fill(~causal, float("-inf"))
-        top = score.topk(min(c.dsa_topk, L), dim=-1).indices
+        # Ties go to the lower position (a stable descending sort), so the
+        # selection is reproducible; topk leaves their order unspecified.
+        top = torch.sort(score, dim=-1, descending=True, stable=True).indices[..., :min(c.dsa_topk, L)]
         sel = torch.zeros(B, T, L, dtype=torch.bool)
         sel.scatter_(-1, top, True)
         return sel & causal
@@ -599,6 +604,8 @@ class Model:
         sel = None
         if b.has_indexer:
             ki = layer_norm(x @ W["attention.indexer.wk"].T, W["k_norm.w"], W["k_norm.b"], c.dsa_eps)
+            if self.opts.fp8_index_keys:
+                ki = fp8_block(ki, 128)
             st["KI"] = torch.cat([st["KI"], ki], 1) if "KI" in st else ki
             if L > c.dsa_topk:
                 sel = self._indexer_select(W, x, st, p0, T, L)
@@ -857,10 +864,12 @@ def main(argv=None) -> int:
     ap.add_argument("--k-layout", choices=("head", "householder"), default="head")
     ap.add_argument("--norm-offset", action="store_true", help="read RMSNorm weights as 1 + w")
     ap.add_argument("--topk", type=int, default=0, help="override the DSA top-k (indexer checks)")
+    ap.add_argument("--fp8-index-keys", action="store_true",
+                    help="round indexer keys to FP8 E4M3 with a power-of-two scale per position")
     args = ap.parse_args(argv)
 
     opts = Options(fp8_weights=not args.no_fp8_weights, k_layout=args.k_layout,
-                   norm_offset=args.norm_offset)
+                   norm_offset=args.norm_offset, fp8_index_keys=args.fp8_index_keys)
     model = Model(args.model, opts, threads=args.threads)
     if args.topk:
         model.cfg.dsa_topk = args.topk
