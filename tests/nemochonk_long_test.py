@@ -259,7 +259,34 @@ def cmd_compare(a):
             print(f"NOTE selection: dense is {dense['kl_sparse_dense']:.4f} < {DENSE_FLOOR} from sparse; "
                   "the logits cannot see the selection (not verified at logit level)")
 
-    res = {"long": row, "dense": dense, "failures": failures,
+
+    # Block-level look at the last prompt row (position 3,583): the engine's
+    # taps against the sparse and dense oracles. Reported, not gated.
+    taps_path = os.path.join(a.dir, "long-taps.taps")
+    otaps = os.path.join(a.dir, "oracle-taps.npz")
+    blocks_report = []
+    if os.path.exists(taps_path) and os.path.exists(otaps):
+        meta = json.load(open(os.path.join(a.converted, "quench_nemochonk.json")))
+        dims = meta["dims"]
+        S = dims["residual"]["streams"] * dims["dim"]
+        ot = np.load(otaps)
+        taps = np.fromfile(taps_path, np.uint16).view(np.float32).reshape(len(meta["blocks"]), -1)
+
+        def rel(x, y):  # RMS of the difference over the RMS of the oracle's row
+            return float(np.linalg.norm(x - y) / np.linalg.norm(y))
+
+        for b, blk in enumerate(meta["blocks"]):
+            e_s, sp = taps[b][:S], ot["streams-long"][b]
+            line = dict(block=b, kind=blk["mixer"] + ("+" + blk["ffn"] if blk["ffn"] else ""),
+                        engine_sparse=round(rel(e_s, sp), 5))
+            if "streams-long-dense" in ot.files:
+                dn = ot["streams-long-dense"][b]
+                line.update(engine_dense=round(rel(e_s, dn), 5), sparse_dense=round(rel(sp, dn), 5))
+            blocks_report.append(line)
+            if blk["mixer"] != "gdp" or b == len(meta["blocks"]) - 1:
+                print("REPORT streams " + json.dumps(line))
+
+    res = {"long": row, "dense": dense, "blocks": blocks_report, "failures": failures,
            "gates": dict(mean_kl=GATE_MEAN_KL, top1=GATE_TOP1, tie_oracle=GATE_TIE_ORACLE,
                          tie_engine=GATE_TIE_ENGINE, self_kl=GATE_SELF_KL, control_factor=CONTROL_FACTOR,
                          dense_floor=DENSE_FLOOR)}
