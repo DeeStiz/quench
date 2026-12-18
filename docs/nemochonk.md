@@ -213,9 +213,11 @@ The stored checkpoint plans at 60.55 GiB. The study fake-quantises weights insid
   - Eval: 9 rows of 512 IDs, 4,608 positions in all. Prose: three rows (pydoc topics and `docs/memory-planning.md`). Code: `Lib/fractions.py` and `src/tokenizer.c`. Data: synthetic JSON, CSV and arithmetic. Held out by kind (`ood`): CPython's Japanese `cjkencodings` samples, `src/delta.metal` and three `mk/*.mk` files. No Japanese, Metal or Make text is in calibration.
   - Calibration: 16 other rows, 8,192 IDs. More pydoc and stdlib, Quench C and docs, Chinese and Korean samples, synthetic data and LaTeX-style maths.
   - Chat: 5 prompts at effort low with the base model's 48-token greedy continuations, scored teacher-forced. Rounds 1 and 2 used the first 6 eval rows and 4 calibration rows (2,048 IDs).
+  - Chat calibration (rounds 6 and 7): `CHAT_CALIB`, 96 prompts unlike the five above (24 each of coding, maths, general and tool calls with one or two of six tool schemas), alternating effort low and high. The base model's greedy continuations, at most 64 IDs: 6,092 generated IDs after 5,170 prompt IDs, 11,262 in all. The generated IDs are committed in `tools/nemochonk_chat_calibration.json`. 80 of the 96 rows stop inside `[THINK]`; 16 reach the reply, and 5 end it (one code answer and four tool calls). So this is mostly reasoning openings.
+  - Held-out chat (rounds 6 and 7): `CHAT_HELDOUT`, 12 more prompts (3 per kind, effort alternating), 48-token continuations, 576 IDs. The prompts are in neither calibration set, but the three tool prompts reuse the calibration's tool schemas.
 - **Metrics.**
   - Mean KL(base ‖ candidate) per position, top-1 agreement and the change in NLL (dNLL).
-  - Chat agreement: the share of the 240 continuation IDs whose argmax matches, and each prompt's first miss.
+  - Chat agreement: the share of the 240 continuation IDs whose argmax matches, and each prompt's first miss. From round 6 also the mean KL on those positions, and both numbers on the 576 held-out chat IDs.
   - The noise floor is the served-path emulation: KL 0.0074, top-1 97.2%. Gaps under about 0.01 KL do not rank.
 - **Formats.** Quench's affine encoding (b-bit codes, a BF16 scale and bias per group, b + 32/g bits per weight) or OCP MXFP4 at 4.25. Name suffixes:
   - none: MLX's `mx.quantize` rule, which keeps zero exact.
@@ -226,7 +228,7 @@ The stored checkpoint plans at 60.55 GiB. The study fake-quantises weights insid
 
   A free bias is the same storage, so the kernels do not change. All suffixes are converter choices.
 - **Rest of the model (R).** `q4` and `q4c`: GDP, attention, shared, dense, latent and indexer matrices and the embedding at q4g64; router, decay, beta and indexer weights at q8g64. `mx`: MXFP4 instead of q4. The head is q6g64. Sizes are text-only; the MTP head adds about 0.89 GiB and vision about 0.87 GiB, each at q4g64.
-- **Router usage.** For every (layer, expert), the summed routing weight over the calibration rows. The KS candidates allocate expert bits by a greedy knapsack: upgrade the expert with the largest usage × weight-MSE drop per added bit, over the ladder q2g128a (2.25 bpw, relative MSE 0.122), q3g128c (3.25, 0.036), q4g128c (4.25, 0.0097). The MSEs come from 64 real experts of layer 17. `prune20` stops the router choosing the 20% least-used experts.
+- **Router usage.** For every (layer, expert), the summed routing weight over the calibration rows. Rounds 6 and 7 add the chat rows' usage to the text's (`usage.json`), weighted and with or without the prompts; routing is causal, so the continuations' usage is the full rows' minus the prompts'. The KS candidates allocate expert bits by a greedy knapsack: upgrade the expert with the largest usage × weight-MSE drop per added bit, over the ladder q2g128a (2.25 bpw, relative MSE 0.122), q3g128c (3.25, 0.036), q4g128c (4.25, 0.0097). The MSEs come from 64 real experts of layer 17. `prune20` stops the router choosing the 20% least-used experts.
 - **Subsampling.** Every candidate runs over all 40 blocks and all 512 experts. Only the text set is small: 4,608 eval IDs and 240 chat IDs.
 
 ### Results
@@ -276,6 +278,19 @@ Rounds 3 to 5 (9 eval rows including `ood`, 8,192-ID calibration):
 
 `R-q4` is the rest at MLX-rule q4g64 and q8g64 (round 1's rest) instead of the clip-searched `q4c`. `m` adds each layer's mean usage to every expert's before allocating, and `s` uses the square root. Base NLL is 1.205 on the six original rows and 1.315 with the three `ood` rows. Unchanged candidates reproduce their round-2 numbers on the shared rows exactly. Per-category numbers are in `build/nemochonk-study/results_round*.json`, which is not committed.
 
+Rounds 6 and 7 (chat-format calibration; same 9 eval rows and 5 chat prompts, plus 12 held-out chat prompts). All KS rows use the R-q4 rest. `E-q3g128c` carries the q4c rest, which made no measurable difference under KS-33m; `E-q3g128c/R-q4` was not run.
+
+| Candidate | Usage | GiB | KL | Top-1 | dNLL | KL ood | Chat | Chat KL | Held-out chat | Held-out KL |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| E-q3g128c | | 36.96 | 0.1574 | 86.9% | +0.120 | 0.104 | 90.4% | 0.089 | 88.0% | 0.100 |
+| KS-33m/R-q4 | text | 33.00 | 0.1550 | 86.8% | +0.116 | 0.141 | 83.3% | 0.184 | 81.4% | 0.324 |
+| KS-33mc/R-q4 | text + chat rows | 33.00 | 0.1888 | 85.6% | +0.147 | 0.161 | 90.8% | 0.133 | 84.7% | 0.207 |
+| **KS-33mg/R-q4** | text + chat continuations | 33.00 | 0.1812 | 85.3% | +0.138 | 0.155 | 87.9% | 0.138 | 83.5% | 0.206 |
+| KS-33mh/R-q4 | text + ½ chat rows | 33.00 | 0.1756 | 85.7% | +0.138 | 0.154 | 89.6% | 0.135 | 84.5% | 0.233 |
+| KS-33mq/R-q4 | text + ¼ chat rows | 33.00 | 0.1693 | 86.1% | +0.131 | 0.148 | 87.5% | 0.140 | 83.5% | 0.246 |
+
+The two unchanged rows reproduce round 5 and round 3 exactly. Held-out chat by effort and kind (round 7 only): every chat-calibrated candidate agrees on 88–89% at effort high (KL about 0.10) and 78–80% at effort low (KL 0.32–0.39); general prompts are the weakest kind (73–75%, KL 0.50–0.64) and maths the strongest (86–88%, KL 0.07). One held-out ID is 0.17 points.
+
 Head precision, measured on E-q2g64 and KS-31: q4g64 adds 0.008–0.017 KL for 0.19 GiB, and q8g64 changes nothing measurable over q6g64. The head stays q6g64.
 
 ### Findings
@@ -285,17 +300,18 @@ Head precision, measured on E-q2g64 and KS-31: q4g64 adds 0.008–0.017 KL for 0
 - **The rest costs about 0.05 KL.** Every candidate carries the 4-bit rest: about 0.05 KL and 8 points of top-1 even with MXFP4 experts. MXFP4 for the rest is worse than q4g64 (0.086 against 0.057). GDP projections at q8 cut it to 0.039 for 0.91 GiB more. The clip search on the rest does not help: 0.0522 against 0.0513 with MXFP4 experts and 0.1559 against 0.1550 under KS-33m, within noise. It does move single chat tokens: with plain q4 the misses at token 3 of prompts 1 and 5 move to tokens 21 and 23.
 - **Usage-based bits help, but the hot set depends on the text.** At 33 GiB the knapsack reaches the KL of uniform q3g128c, which needs 37 GiB. The earlier hand rule (top 29% at q3) was much worse at 32 GiB (0.59). But the two calibration halves (even and odd rows) agree only loosely on each layer's top-29% set: median Jaccard 0.37 (0.28–0.43), so about 54% of one half's hot experts are hot in the other, against 29% by chance. Widening calibration from 2,048 to 8,192 IDs moved KS-31 from 0.263 to 0.234 on the same six rows. Smoothing the usage changes the allocation a lot (KS-33m puts 7,984 experts at q3 against KS-33's 5,546) but not the result (within 0.005 KL).
 - **Chat agreement lags KL for calibrated formats.** At equal KL, uniform q3g128c agrees on 90.4% of the chat IDs and KS-33 on 84–85%. Calibration has no chat-format or reasoning text. Several first misses are near-ties in the base model (top-1/top-2 margins of 0.05–0.2 nats). Others are not: 0.85–1.03 nats at token 3 of prompts 1, 3 and 5, which even MXFP4 experts with a 4-bit rest miss, and 1.6 nats at token 21 of prompt 2.
+- **Chat-format calibration trades text for chat.** The chat rows' hot set barely overlaps the text's: per-layer Jaccard of the top 29% is 0.29 median (0.18–0.40), against 0.17 by chance, while the chat rows' own halves agree at 0.71 (they are alike: reasoning openings over repeated templates). Adding them moves experts by one rung at nearly the same counts: 18% with the continuations alone (KS-33mg: 5,814 / 8,114 / 408) and 23% with the prompts too. On held-out chat, KL falls by about a third (0.324 to 0.206 for KS-33mg), half of the gap to uniform q3 (0.100). Agreement rises 2–3 points (81.4% to 83.5–84.7%), a third to a half of the gap to uniform q3 (88.0%). KL fell on all 12 held-out prompts under KS-33mg, and agreement rose on 7 and fell on 4. Without the prompt that carries the most KL ("Why is the ocean salty?" at effort low), KS-33m gives 84.5% and KL 0.219 and KS-33mg 86.6% and 0.126, so the gain is not one prompt (per-prompt KS-33m numbers from round 7b). Text KL rises by 0.014–0.034 at every weighting, ood included (0.141 to 0.148–0.161), so no weighting keeps text within 0.01 of KS-33m. The text eval rows come from the same kinds of source as the text calibration, which favours text-only calibration on that metric; the ood rise shows the loss is real but smaller. On the original 240 chat IDs the spread (87.5–90.8%) is within a few IDs and does not rank the weightings.
 - **Pruning matched uniform q3 on text but lost chat agreement.** Pruning the 20% least-used experts and keeping the rest at q3g128c matched uniform q3g128c on text at 30.1 GiB, ood included (KL 0.161, ood 0.110). It had the lowest chat agreement (79.6%), so it changes behaviour the text set does not see.
 
 ### Recommendation
 
-Requantise to **KS-33m/R-q4**: 33.00 GiB text-only.
+Requantise to **KS-33mg/R-q4**: 33.00 GiB text-only, with the experts' widths read from [`tools/nemochonk_alloc_ks33mg.json`](../tools/nemochonk_alloc_ks33mg.json) (SHA-256 `fef353421b5b993d14086fab9da11c34027cafe8cbfe7c5163e29c44e5ba9da8`).
 
 | Part | Format | Count or bits per weight |
 | --- | --- | --- |
-| Routed experts, chosen per (layer, expert) by the mean-smoothed knapsack on 8,192 calibration IDs | q2g128a | 5,879 |
-| | q3g128c | 7,984 |
-| | q4g128c | 473 |
+| Routed experts, chosen per (layer, expert) by the mean-smoothed knapsack on 8,192 text IDs plus the 6,092 generated chat IDs | q2g128a | 5,814 |
+| | q3g128c | 8,114 |
+| | q4g128c | 408 |
 | | average | 2.87 bpw |
 | GDP, attention, shared, dense, latent and indexer matrices, and the embedding | q4g64, MLX's rule | |
 | Router, decay, beta and indexer weights | q8g64 | |
@@ -303,9 +319,18 @@ Requantise to **KS-33m/R-q4**: 33.00 GiB text-only.
 
 The MTP head (q4g64) adds 0.89 GiB and the vision encoder 0.87 GiB.
 
-Against the official weights it loses KL 0.155, top-1 86.8% and 12% in perplexity (dNLL +0.116), with 83.3% chat agreement. That is the same as uniform 3-bit experts, which do not fit (39.7 GiB planned).
+The allocation file holds, for each of the 28 MoE layers, the oracle's block index, the checkpoint's `layers.N` index and 512 widths (2, 3 or 4) in expert order; that is the `U8 [512]` the [expert layout](#what-the-adapter-and-converter-need) takes. It also records the rungs, the budget and the calibration (row hashes, ID counts and the SHA-256 of the usage it was allocated from). `export-allocation` rebuilds the usage from its parts and writes it.
 
-What is being recommended is the recipe: calibrate, then run the mean-smoothed knapsack at the budget. Calibration has no chat-format text, so the expert counts above are provisional.
+Against the unmodified model in Quench's own oracle (not Mistral's implementation, which has not been run), it loses KL 0.181 and 15% in perplexity (dNLL +0.138) on text, with top-1 85.3%. On the 576 held-out chat IDs it agrees on 83.5% with KL 0.206.
+
+**Owner's choice: chat or text calibration.** Chat-format calibration did not reach uniform q3's chat agreement (88.0% held out, 90.4% on the original five). It closed half of the held-out KL gap and a third of the agreement gap. No weighting kept text KL within 0.01 of text-only calibration, so this is a trade:
+
+| Allocation | File | Text KL | KL ood | Held-out chat | Held-out KL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| KS-33mg (recommended) | `tools/nemochonk_alloc_ks33mg.json` | 0.181 | 0.155 | 83.5% | 0.206 |
+| KS-33m (text only, as before) | `tools/nemochonk_alloc_ks33m.json` (SHA-256 `9100af308dcb8da2dd14249cb8cdd1a623b04f857f4e81cbc3b8dbe3767280ba`) | 0.155 | 0.141 | 81.4% | 0.324 |
+
+KS-33mg is recommended because the server is a chat server: held-out chat KL falls by a third while text KL rises by a sixth. Among the chat-calibrated weightings the choice is one of composition, not measurement: KS-33mg and KS-33mc are tied on held-out KL (0.206 against 0.207), their text KL differs by 0.008 (under the 0.01 floor), and KS-33mc agrees on 7 more held-out IDs. KS-33mg is kept because it leaves out the prompts, much of which is the same six tool schemas repeated. If text and code matter more than chat, convert KS-33m instead; the converter reads either file.
 
 `quench check --expert-bits 2.87 --rest-bits 4.5` plans at 65,536 positions:
 
@@ -320,14 +345,14 @@ The hinge is what must share the GPU. The Metal Qwen3-TTS lane loads beside the 
 - KS-33m leaves no room for it: TTS requests would get 503 while NemoChonk is loaded.
 - KS-30.2m (30.20 GiB, KL 0.256, dNLL +0.205) leaves room for it without vision.
 
-If NemoChonk must coexist with Qwen3-TTS, take KS-30.2m. Otherwise take KS-33m; chat agreement does not separate the two (84.2% against 83.3%, about 2 of 240 IDs), and text KL does.
+If NemoChonk must coexist with Qwen3-TTS, take KS-30.2m. Otherwise take KS-33mg; chat agreement did not separate KS-30.2m from KS-33m (84.2% against 83.3%, about 2 of 240 IDs), and text KL does. KS-30.2m was allocated from text only and has no file; `export-allocation --budget 30.2 --chat-weight 1 --no-prompts --recipe KS-30.2mg/R-q4 --export …` writes its chat-calibrated version, which has not been evaluated.
 
 Confidence is moderate:
 - The ranking by KL held across five rounds and the held-out `ood` rows.
 - The absolute numbers rest on 4,608 eval and 240 chat IDs.
-- The allocation depends on the calibration text, and the 6–7-point chat gap to uniform q3 at equal KL is not explained.
-
-Before converting, add chat-format calibration from different prompts (the model's own reasoning text) and recheck chat agreement.
+- The allocation depends on the calibration text. Chat calibration closed half of the held-out chat KL gap to uniform q3 and cost text KL. The rest of the gap is not explained.
+- The chat calibration and held-out rows are mostly reasoning openings (the first 48–64 generated IDs). Final answers, code blocks and tool-call output in chat format are barely sampled and not scored.
+- The held-out chat set is 576 IDs from 12 prompts; one ID is 0.17 points. Under KS-33mg one prompt ("Why is the ocean salty?" at effort low: 24 of 48, KL 1.09) carries over 40% of the held-out KL; the gain holds without it.
 
 ### Reproducing
 
@@ -338,6 +363,10 @@ With `S="build/venv/bin/python -I tools/nemochonk_quant_study.py"` and `--model 
 - **Round 3.** `$S eval --results results_round3.json --only "E-mxfp4/R-q4c,E-q3g128c,E-q2g128a,KS-30.2,KS-31,KS-33,prune20/q3g128c"`
 - **Round 4.** `--only "KS-30.2s,KS-30.2m,KS-33s,KS-33m"`
 - **Round 5.** `--only "E-mxfp4/R-q4,KS-33m/R-q4,KS-33m"`
+- **Chat rows.** `$S chat-generate` (all 108 prompts decoded together, one `Variant` each so block and expert reads are shared; 64 IDs per calibration prompt, `--max-new 48` for the held-out ones; 103 minutes, peak footprint 12.7 GB; resumable). `$S save-chat-rows` writes the committed `tools/nemochonk_chat_calibration.json`, which the later commands read when `chat_rows.json` is absent. Then `$S chat-calibrate` (12 minutes; `usage_chat.json`, its halves and `usage_combined.json`) and `$S chat-calibrate --prompts-only` (7.5 minutes; `usage_chat_prompts.json`). `$S mix-usage --chat-weight 1 --no-prompts --save usage_text_gen.json`, `--chat-weight 0.5 --save usage_text_chat50.json` and `--chat-weight 0.25 --save usage_text_chat25.json` write the mixes.
+- **Round 6.** `$S eval --usage-new usage_combined.json --heldout --results results_round6.json --only "KS-33m/R-q4,KS-33mc/R-q4,E-q3g128c"` (22 minutes, peak footprint 14.1 GB).
+- **Round 7.** `$S eval --usage-new "g=usage_text_gen.json,h=usage_text_chat50.json,q=usage_text_chat25.json" --heldout --results results_round7.json --only "KS-33mg/R-q4,KS-33mh/R-q4,KS-33mq/R-q4"` (19 minutes, 14.1 GB). Round 7b: `$S eval --heldout --rows 1 --results results_round7b.json --only "KS-33m/R-q4"` for KS-33m's per-prompt held-out numbers (its aggregate reproduces round 6; its text KL covers one row only).
+- **Allocation files.** `$S export-allocation --chat-weight 1 --no-prompts --recipe KS-33mg/R-q4 --export tools/nemochonk_alloc_ks33mg.json`; `--chat-weight 0 --recipe KS-33m/R-q4 --export tools/nemochonk_alloc_ks33m.json`. Both are byte-identical on rerun, and the KS-33m file has round 5's counts. `--recipe` and `--chat-weight` are required, so a file cannot carry the wrong name for its mix.
 
 Results go to `build/nemochonk-study/`, which is not committed.
 
@@ -362,6 +391,10 @@ Run `eval` with `--only`: the full default set (16 policies with the head ablati
 | Clip search on the rest (`q4c`) | | 0.1559 against 0.1550 under KS-33m | plain MLX-rule q4 kept |
 | Pruning the 20% least-used experts | 30.1 GiB | KL 0.161 | chat agreement 79.6%; not recommended without chat-format calibration |
 | Head at q4g64 | −0.19 GiB | up to +0.017 KL | kept q6g64 |
+| Chat calibration, prompts and continuations (KS-33mc) | 33.0 GiB | text KL 0.189, held-out chat 84.7% / KL 0.207 | KS-33mg matches its held-out KL with less text loss |
+| Chat calibration at half weight (KS-33mh) | 33.0 GiB | text KL 0.176, held-out KL 0.233 | in between; no weighting kept text within 0.01 of KS-33m |
+| Chat calibration at quarter weight (KS-33mq) | 33.0 GiB | text KL 0.169, held-out KL 0.246 | as above |
+| Usage collected during greedy decoding | | | not used: a separate unpadded pass gives halves and the prompts' share; padding would have added pad-token routing |
 
 ### Still uncertain without CUDA
 
@@ -716,7 +749,7 @@ The replays repeat the same rows, so in decode the same ten experts stay warm. E
 
 ## Next: Metal
 
-1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer in the pinned [expert layout](#expert-layout). It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
+1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, widths read from `tools/nemochonk_alloc_ks33mg.json` or the owner's alternative, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer in the pinned [expert layout](#expert-layout). It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
 2. **GDP mixer:** done as kernels; see [GDP mixer on Metal](#gdp-mixer-on-metal-srcnemochonk_gdp). Still to do: wiring it into the engine.
 3. **Sparse attention:** done as kernels; see [sparse attention on Metal](#sparse-attention-on-metal-srcnemochonk_attn). Still to do: wiring it into the engine.
 4. **Latent MoE:** done as kernels; see [Latent MoE on Metal](#latent-moe-on-metal-srcnemochonk_moe). Still to do: wiring it into the engine.
