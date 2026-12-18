@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 E, HID, LAT, TOPK, GROUP = 512, 4096, 768, 10, 128
-T = 52                     # verify tokens: token t routes to 10t .. 10t+9 mod 512
+T = 52                     # verify tokens (spread and shared routings; see the harness)
 KS33 = (5879, 7984, 473)   # q2g128a, q3g128c, q4g128c experts in KS-33m
 
 
@@ -132,25 +132,42 @@ def gen(data):
         np.save(data / f"hash_q{b}.npy", hashes[b])
 
 
+def shared_reference(data, bits):
+    """float64 outputs for the shared routing: token t -> experts 50j + t%4."""
+    x = np.fromfile(data / "x.f32", np.float32).reshape(T, LAT).astype(np.float64)
+    out = np.zeros((T * TOPK, LAT))
+    for j in range(TOPK):
+        for r in range(4):
+            e = 50 * j + r
+            up, down, up_sb, down_sb = expert(int(bits[e]), e)
+            wu = dequant32(up, up_sb).astype(np.float64)
+            wd = dequant32(down, down_sb).astype(np.float64)
+            for t in range(r, T, 4):
+                out[t * TOPK + j] = wd @ act(wu @ x[t])
+    return out
+
+
 def check(data, out, mix):
     raw = np.fromfile(out, np.uint8)
     hash_gpu = raw[:E * 8].view(np.uint32).reshape(E, 2)
-    y = raw[E * 8:].view(np.float32).reshape(2, T * TOPK, LAT).astype(np.float64)
+    y = raw[E * 8:].view(np.float32).reshape(4, T * TOPK, LAT).astype(np.float64)
     bits = (np.frombuffer((data / "mix_ks33.u8").read_bytes(), np.uint8) if mix == "ks33"
             else np.full(E, int(mix), np.uint8))
     ref = {b: np.load(data / f"ref_q{b}.npy") for b in (2, 3, 4)}
     hashes = {b: np.load(data / f"hash_q{b}.npy") for b in (2, 3, 4)}
     want_hash = np.stack([hashes[b][e] for e, b in enumerate(bits)])
-    want = np.stack([ref[bits[s % E]][s] for s in range(T * TOPK)])
+    spread = np.stack([ref[bits[s % E]][s] for s in range(T * TOPK)])
+    shared = shared_reference(data, bits)
     bad = int((hash_gpu != want_hash).any(axis=1).sum())
-    scale = np.abs(want).max()
-    res = {"mix": mix, "experts": E, "hash_mismatch": bad, "max_abs_y": float(scale)}
-    for k, name in enumerate(("decode", "prefill")):
-        err = np.abs(y[k] - want)
-        res[f"{name}_max_abs"] = float(err.max())
-        res[f"{name}_max_rel"] = float(err.max() / scale)
+    res = {"mix": mix, "experts": E, "hash_mismatch": bad}
+    ok = bad == 0
+    for k, (name, want) in enumerate((("spread_decode", spread), ("spread_prefill", spread),
+                                      ("shared_decode", shared), ("shared_prefill", shared))):
+        err = np.abs(y[k] - want).max()
+        res[f"{name}_max_abs"] = float(err)
+        res[f"{name}_max_rel"] = float(err / np.abs(want).max())
+        ok &= res[f"{name}_max_rel"] < 1e-5
     print(res)
-    ok = bad == 0 and res["decode_max_rel"] < 1e-5 and res["prefill_max_rel"] < 1e-5
     return 0 if ok else 1
 
 

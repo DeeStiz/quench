@@ -194,58 +194,69 @@ int main(int argc, char **argv) {
         };
 
     if (verify) {
-      // 52 tokens; token t routes to experts 10t .. 10t+9 (mod 512), so all
-      // 512 experts are used. x comes from DATA/x.f32.
+      // 52 tokens from DATA/x.f32 under two routings. Spread: token t routes
+      // to experts 10t .. 10t+9 (mod 512), so every expert is used (eight
+      // twice). Shared: token t routes to 50j + t%4, so each of 40 experts
+      // takes 13 tokens and the batched kernels see runs of eight.
       enum { T = 52, S = T * TOPK };
       char path[1024];
       size_t n;
       snprintf(path, sizeof path, "%s/x.f32", data);
       const float *xs = map_file(path, &n);
       if (n != (size_t)T * LAT * 4) die("x.f32 has the wrong size");
-      uint32_t ids[S];
-      for (int s = 0; s < S; s++) ids[s] = (uint32_t)(s % E);
       id<MTLBuffer> x = [dev newBufferWithBytes:xs length:n options:MTLResourceStorageModeShared];
-      id<MTLBuffer> mid = [dev newBufferWithLength:(size_t)S * HID * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> y1 = [dev newBufferWithLength:(size_t)S * LAT * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> y8 = [dev newBufferWithLength:(size_t)S * LAT * 4 options:MTLResourceStorageModeShared];
       id<MTLBuffer> hash = [dev newBufferWithLength:E * 2 * 4 options:MTLResourceStorageModeShared];
       memset(hash.contents, 0, E * 2 * 4);
-      // Decode shape: one slot per work, in token-major order.
-      id<MTLBuffer> st1 = [dev newBufferWithLength:S * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> wk1 = [dev newBufferWithLength:S * sizeof(Work) options:MTLResourceStorageModeShared];
-      for (int s = 0; s < S; s++) {
-        ((uint32_t *)st1.contents)[s] = (uint32_t)(s / TOPK);
-        ((Work *)wk1.contents)[s] = (Work){ids[s], (uint32_t)s, 1};
-      }
-      // Prefill shape: grouped by expert in runs of up to eight.
-      id<MTLBuffer> st8 = [dev newBufferWithLength:S * 4 options:MTLResourceStorageModeShared];
-      id<MTLBuffer> wk8 = [dev newBufferWithLength:S * sizeof(Work) options:MTLResourceStorageModeShared];
-      uint32_t order[S];
-      uint32_t nwork = plan(ids, S, st8.contents, order, wk8.contents, 8);
-      id<MTLCommandBuffer> cb = [queue commandBuffer];
-      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      encode(enc, x, st1, wk1, 0, S, 0, mid, y1);
-      encode(enc, x, st8, wk8, 0, nwork, 1, mid, y8);
-      [enc setComputePipelineState:pipe(@"expert_hash")];
-      [enc setBuffer:table offset:0 atIndex:2];
-      [enc setBuffer:codes offset:0 atIndex:3];
-      [enc setBuffer:sb offset:0 atIndex:4];
-      [enc setBuffer:hash offset:0 atIndex:6];
-      [enc dispatchThreads:MTLSizeMake((NSUInteger)E * 2 * HID * (LAT / 32), 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-      [enc endEncoding];
-      [cb commit];
-      [cb waitUntilCompleted];
-      if (cb.status != MTLCommandBufferStatusCompleted) die("command buffer failed");
       FILE *f = fopen(argv[5], "wb");
       if (!f) die("cannot write OUT");
-      fwrite(hash.contents, 4, E * 2, f);
-      fwrite(y1.contents, 4, (size_t)S * LAT, f);
-      float *y = malloc((size_t)S * LAT * 4);
-      for (int s = 0; s < S; s++) memcpy(y + (size_t)order[s] * LAT, (float *)y8.contents + (size_t)s * LAT, LAT * 4);
-      fwrite(y, 4, (size_t)S * LAT, f);
+      uint32_t maxrun = 0;
+      for (int routing = 0; routing < 2; routing++) {
+        uint32_t ids[S];
+        for (int s = 0; s < S; s++)
+          ids[s] = routing ? (uint32_t)(50 * (s % TOPK) + (s / TOPK) % 4) : (uint32_t)(s % E);
+        id<MTLBuffer> mid = [dev newBufferWithLength:(size_t)S * HID * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> y1 = [dev newBufferWithLength:(size_t)S * LAT * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> y8 = [dev newBufferWithLength:(size_t)S * LAT * 4 options:MTLResourceStorageModeShared];
+        // Decode shape: one slot per work, in token-major order.
+        id<MTLBuffer> st1 = [dev newBufferWithLength:S * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wk1 = [dev newBufferWithLength:S * sizeof(Work) options:MTLResourceStorageModeShared];
+        for (int s = 0; s < S; s++) {
+          ((uint32_t *)st1.contents)[s] = (uint32_t)(s / TOPK);
+          ((Work *)wk1.contents)[s] = (Work){ids[s], (uint32_t)s, 1};
+        }
+        // Prefill shape: grouped by expert in runs of up to eight.
+        id<MTLBuffer> st8 = [dev newBufferWithLength:S * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wk8 = [dev newBufferWithLength:S * sizeof(Work) options:MTLResourceStorageModeShared];
+        uint32_t order[S];
+        uint32_t nwork = plan(ids, S, st8.contents, order, wk8.contents, 8);
+        for (uint32_t w = 0; w < nwork; w++)
+          if (((Work *)wk8.contents)[w].count > maxrun) maxrun = ((Work *)wk8.contents)[w].count;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        encode(enc, x, st1, wk1, 0, S, 0, mid, y1);
+        encode(enc, x, st8, wk8, 0, nwork, 1, mid, y8);
+        if (!routing) {
+          [enc setComputePipelineState:pipe(@"expert_hash")];
+          [enc setBuffer:table offset:0 atIndex:2];
+          [enc setBuffer:codes offset:0 atIndex:3];
+          [enc setBuffer:sb offset:0 atIndex:4];
+          [enc setBuffer:hash offset:0 atIndex:6];
+          [enc dispatchThreads:MTLSizeMake((NSUInteger)E * 2 * HID * (LAT / 32), 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) die("command buffer failed");
+        if (!routing) fwrite(hash.contents, 4, E * 2, f);
+        fwrite(y1.contents, 4, (size_t)S * LAT, f);
+        float *y = malloc((size_t)S * LAT * 4);
+        for (int s = 0; s < S; s++) memcpy(y + (size_t)order[s] * LAT, (float *)y8.contents + (size_t)s * LAT, LAT * 4);
+        fwrite(y, 4, (size_t)S * LAT, f);
+        free(y);
+      }
       fclose(f);
-      printf("verify layout=%s mix=%s works=%u\n", layout, mixname, nwork);
+      printf("verify layout=%s mix=%s longest run=%u\n", layout, mixname, maxrun);
       return 0;
     }
 

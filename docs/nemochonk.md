@@ -383,18 +383,23 @@ Candidates:
 - **a.** The pinned stream. For 3 bits, 2 of every 32 codes straddle a word.
 - **b.** A split like llama.cpp's q3_K. Each run of 32 three-bit codes is two words of 2-bit low fields and one word of high bits. It is the same size, and no field crosses a word. 2- and 4-bit codes are identical in both layouts, which makes them the control.
 
-Run with `quench-build gpu --consumers-paused -- make nemochonk-expert-layout`, or call `tools/nemochonk_expert_layout.sh PYTHON build/expert-layout/data 5` directly. It writes about 5 GB of data first. The run was on an M5 Max (Mac17,6), and the live server was healthy afterwards.
+Build with `make build/nemochonk_expert_layout`. Write the data (about 5 GB, 88 s) with `make build/expert-layout/data/ref_q4.npy PYTHON=build/venv/bin/python`. Then run `quench-build gpu --consumers-paused -- tools/nemochonk_expert_layout.sh build/venv/bin/python build/expert-layout/data 5`. The last argument is the number of timing rounds; 0 runs only the checks. The run was on an M5 Max (Mac17,6), and the live server was healthy afterwards.
 
 ### Correctness
 
-Each check routes all 512 experts once, over 52 tokens. It ran for every width and for a KS-33m-proportioned mix (210, 285 and 17 experts at q2, q3 and q4), in both layouts. These are against the spike's own numpy reference, not Mistral's implementation or the Python oracle; no checkpoint weights are involved.
+Each check runs 52 tokens through two routings:
+
+- **Spread:** token t takes experts 10t to 10t + 9 (mod 512). All 512 experts are used, eight of them twice.
+- **Shared:** token t takes experts 50j + t mod 4. Each of 40 experts gets 13 tokens, so the batched kernel sees runs of eight.
+
+The checks ran for every width and for a KS-33m-proportioned mix (210, 285 and 17 experts at q2, q3 and q4), in both layouts. These are against the spike's own numpy reference, not Mistral's implementation or the Python oracle; no checkpoint weights are involved.
 
 - **Dequantisation:** the GPU's `fma(code, scale, bias)` was hashed per matrix. All 1,024 matrices matched numpy bit for bit in all eight runs.
-- **Expert outputs:** against float64, the maximum absolute error was 4.4–5.4e-8, or 3.5–4.1e-7 of the largest output. The decode-shaped and prefill-shaped kernels give identical errors, and so do both layouts.
+- **Expert outputs:** against float64, the maximum absolute error was 4.4–5.4e-8, or 3.5–4.1e-7 of the largest output, on the spread routing. The decode-shaped and prefill-shaped kernels give identical errors, and so do both layouts. On the shared routing (runs of eight) it was 4.6–6.1e-8, or 3.4–3.8e-7, again identical across kernels and layouts.
 
 ### Timing
 
-Five rounds, each run a fresh process, with the layout order alternated per round. Each process takes the median of 15 command buffers after 3 warm-ups. The figures are the median over the rounds (range), and the routing is the same seeded random top-10 in every run.
+Timing was run before the shared routing was added, with timing code unchanged since. It used five rounds, each run a fresh process, with the layout order alternated per round. Each process takes the median of 15 command buffers after 3 warm-ups. The figures are the median over the rounds (range), and the routing is the same seeded random top-10 in every run.
 
 | Experts | Decode a (µs/token) | Decode b | Read rate a (GB/s) | Prefill a (ms / 512 tokens) | Prefill b |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -406,8 +411,9 @@ Five rounds, each run a fresh process, with the layout order alternated per roun
 - **Decode** is one token's ten experts: 256 tokens per command buffer, each with its own up and down dispatch. The controls tie within 1%.
   - The stream is 8% faster at q3 and 10% faster on the mix. The split's extra shift and mask per code cost more than avoiding the two straddling codes saves.
   - Decode time is linear in bytes. A fit through q2 and q4 (26.7 µs + 9.35 µs per bit) predicts 54.75 µs at q3, and the stream measures 54.7. So 3-bit stream decoding costs nothing beyond its bytes in this kernel.
+  - The read rates, up to 521 GB/s at q4, are close to Max-class memory bandwidth (546 GB/s nominal on the M4 Max; this M5 Max's own figure was not checked). That is consistent with decode being bound by bytes.
   - That bounds every other layout. A padded layout of 10 codes per word (3.2 bits) cannot save decode work that isn't being paid. It would cost about 1.17 GiB more over KS-33m's 7,984 q3 experts, against 1.9 GiB of spare. It was not built.
-- **Prefill** is 512 tokens. Slots are grouped by expert in runs of up to eight (865 runs), and each weight chunk is decoded once per run. Every width and both layouts take 30–32 ms. This scalar fp32 kernel is bound by its multiply-adds, so it says only that layout does not matter there. The engine's prefill would dequantise tiles into threadgroup memory for the matrix units (as `affine_projection` does), and its speed is unmeasured here.
+- **Prefill** is 512 tokens. Slots are grouped by expert in runs of up to eight (865 runs), and each weight chunk is decoded once per run. Every width and both layouts take 30–32 ms. This scalar fp32 kernel is bound by its multiply-adds, so it says only that layout does not matter there. The engine's prefill would dequantise tiles into threadgroup memory for the matrix units, as `affine_projection` (`src/packed.metal`) does. That kernel reads `32 / bits` whole codes per word, which does not fit the 3-bit stream. Keeping the stream therefore needs a new 3-bit tile decode (32 codes from 3 words), whose speed is unmeasured.
 
 ### Recommendation
 
@@ -424,7 +430,7 @@ The engine's kernels can use either arrangement. The converter just has to write
 | Idea | Size | Decode, one token's ten experts | Verdict |
 | --- | ---: | ---: | --- |
 | 3-bit split into 2-bit and 1-bit planes (q3_K-style) | same | +8% at q3, +10% on the KS-33m mix | dropped; the stream is faster |
-| 3-bit padded to 10 codes per word | +1.17 GiB | not built | ruled out: q3 stream decode is already on the bytes line |
+| 3-bit padded to 10 codes per word | +1.17 GiB | not built | ruled out by argument, not measured: q3 stream decode is already on the bytes line |
 
 ## Next: Metal
 
