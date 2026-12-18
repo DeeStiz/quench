@@ -1,6 +1,6 @@
 # NemoChonk GDP mixer on Metal (docs/nemochonk.md#gdp-mixer-on-metal-srcnemochonk_gdp): the
 # ncg_* kernels (src/nemochonk_gdp.metal) and their Metal-free emit helpers
-# (src/nemochonk_gdp.c). Not wired into an engine yet.
+# (src/nemochonk_gdp.c). The engine is src/nemochonk.c (mk/nemochonk.mk).
 ENGINE_SOURCES += src/nemochonk_gdp.c
 STAGE_AIR += build/nemochonk_gdp.air
 

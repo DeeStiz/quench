@@ -15,7 +15,8 @@ endif
 build/mistral5_config_test: $(MISTRAL5_TEST)
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
-.PHONY: mistral5-config-test mistral5-check mistral5-tokenizer-test mistral5-chat-test
+.PHONY: mistral5-config-test mistral5-check mistral5-tokenizer-test mistral5-chat-test \
+    nemochonk-converted-check
 mistral5-config-test: build/mistral5_config_test build/quench
 	build/mistral5_config_test build/mistral5_fixture
 	build/quench check build/mistral5_fixture --memory-gib 48 > /dev/null
@@ -24,6 +25,13 @@ mistral5-config-test: build/mistral5_config_test build/quench
 mistral5-check: build/mistral5_config_test build/quench
 	build/mistral5_config_test build/mistral5_fixture "$(MISTRAL5_MODEL)"
 	build/quench check "$(MISTRAL5_MODEL)" || test $$? -eq 1
+
+# The converted checkpoint (tools/nemochonk_convert.py): quench_nemochonk.json,
+# every tensor and expert table, then the plan as the engine binds it.
+NEMOCHONK_MODEL ?= $(HOME)/models/NemoChonk-95B-A7B-KS33mg-quench
+nemochonk-converted-check: build/mistral5_config_test build/quench
+	build/mistral5_config_test build/nemochonk_converted_fixture "$(NEMOCHONK_MODEL)"
+	build/quench check "$(NEMOCHONK_MODEL)" || test $$? -eq 1
 
 mistral5-tokenizer-test: build/tokenizer_cli
 	$(PYTHON) -I tests/mistral5_tokenizer_test.py "$(MISTRAL5_MODEL)" build/tokenizer_cli

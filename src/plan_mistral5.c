@@ -1,14 +1,18 @@
-// Memory plan for Mistral 5 NemoChonk (src/mistral5_config.c). There is no
-// engine yet, so unlike the other planners this one cannot run the adapter's
-// graph builder: weights come from the shared binder over the checkpoint as
-// stored, or from the requantised variant's tensor-by-tensor estimate; state
-// and KV from the configuration; graph scratch from a per-row estimate of the
-// largest step (docs/nemochonk.md, "C reader, tokenizer and memory plan").
-// None of it is calibrated against measured allocations.
+// Memory plan for Mistral 5 NemoChonk (src/mistral5_config.c). Weights come
+// from the shared binder over the checkpoint as stored (the converted
+// checkpoint the engine runs, or the consolidated preview), or from the
+// requantised variant's tensor-by-tensor estimate; state and KV from the
+// buffers the engine allocates (src/nemochonk.c); graph scratch from the
+// engine's own requests for its largest graph (nk_take_scratch in
+// src/nemochonk_graph.c) on a pool that only counts (docs/nemochonk.md,
+// "Memory plan").
 #include "model_plan_internal.h"
 
 #include "engine.h"
 #include "mistral5_config.h"
+#include "nemochonk_graph.h"
+
+#include <stdlib.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -44,6 +48,16 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (config(s, &c, error, size))
     return -1;
   const qd_plan_requant *q = &o->requant;
+  if (m5_is_converted(s->directory)) {
+    // The converted checkpoint as the engine binds it: the text trunk only.
+    // The engine does not bind the MTP head yet, so it is not counted.
+    if (!stored(o)) {
+      snprintf(error, size, "a converted checkpoint is planned as stored; --expert-bits and "
+                            "--rest-bits plan the consolidated preview");
+      return -1;
+    }
+    return bind(s, QD_BACKBONE, p, &p->weights, error, size);
+  }
   if (stored(o)) {
     // As the shared binder maps the stored tensors (MXFP4 experts, BF16 rest
     // with its fp8 qscales); the MTP head counts as a draft.
@@ -63,7 +77,8 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   // checkpoint has one tensor per expert matrix), so the largest buffer is
   // one layer's routed experts or the unembedding.
   uint64_t layer_experts = c.moe_blocks ? b.experts / (c.moe_blocks + (q->no_mtp ? 0 : c.mtp_layers)) : 0;
-  uint64_t head = (uint64_t)c.vocab * c.dim * (q->rest_bits ? q->rest_bits : 16) / 8;
+  // The converter writes the head at q8g64 (8.5 bits with scales and biases).
+  uint64_t head = (uint64_t)((double)c.vocab * c.dim * (q->rest_bits ? 8.5 : 16) / 8);
   p->largest_buffer = qd_pg(qd_max64(layer_experts, head));
   return 0;
 }
@@ -84,29 +99,54 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
                           (mtp ? st.mtp_kv_per_position + st.mtp_index_per_position : 0);
   p->max_capacity = (uint32_t)qd_min64(c.max_positions, QD_ENGINE_MAX_CAPACITY);
   uint64_t capacity = o->capacity;
-  p->state += qd_pg(st.gdp_state);
-  p->kv = qd_pg(per_position * capacity);
+  // The engine's buffers, each rounded to the page: per attention layer BF16
+  // K and V, FP8 indexer keys and their F32 scales; per GDP layer the F32
+  // state and the BF16 conv window (src/nemochonk.c alloc_state).
+  uint32_t attention = c.attention_blocks + (mtp ? c.mtp_layers : 0);
+  uint64_t kv_row = (uint64_t)c.kv_heads * c.head_dim * 2;
+  uint64_t k_bytes = qd_pg(capacity * kv_row), ik_bytes = qd_pg(capacity * c.index_head_dim),
+           iks_bytes = qd_pg(capacity * 4);
+  p->kv = attention * (2 * k_bytes + ik_bytes + iks_bytes);
   p->per_position = per_position;
-  p->largest_buffer = qd_max64(p->largest_buffer, qd_pg(per_position / qd_max64(1, c.attention_blocks) * capacity));
-  // Scratch at a full chunk: the wide residual streams in fp32 in and out,
-  // the widest mixer's activations, the indexer's fp32 scores over every
-  // cached position with its top-k, and the routed experts' activations for
-  // each token's experts; the logits of one row.
-  uint64_t rows = o->prompt ? qd_min64(o->prompt, o->chunk) : o->chunk;
-  uint64_t residual = rows * c.residual_streams * c.dim * 4 * 2;
-  uint64_t gdp_channels = (uint64_t)c.gdp_heads * c.gdp_qk_dim * (1 + c.gdp_householder) +
-                          (uint64_t)c.gdp_householder * c.gdp_heads * c.gdp_v_dim;
-  uint64_t gdp = rows * (gdp_channels * 2 * 2 + (uint64_t)c.gdp_heads * c.gdp_v_dim * 4);
-  uint64_t attention = rows * ((uint64_t)c.heads * c.head_dim * 2 * 2 +
-                               (uint64_t)c.heads * c.index_topk * 4);
-  uint64_t index = rows * (capacity * 4 + (uint64_t)c.index_topk * 4 +
-                           (uint64_t)c.index_heads * c.index_head_dim * 2);
-  uint64_t moe = rows * (uint64_t)c.experts_per_token *
-                 ((uint64_t)c.expert_hidden * 2 + c.expert_latent) * 4 +
-                 rows * c.experts * 4;
-  uint64_t logits = (uint64_t)c.vocab * 4;
-  p->scratch = qd_pg(residual + qd_max64(qd_max64(gdp, attention + index), moe) + logits);
-  return 0;
+  p->largest_buffer = qd_max64(p->largest_buffer, k_bytes);
+  uint64_t h = c.gdp_heads, hh = c.gdp_householder;
+  uint64_t channels = h * c.gdp_qk_dim * (1 + hh) + hh * h * c.gdp_v_dim;
+  uint64_t gdp_state = h * c.gdp_v_dim * c.gdp_qk_dim * 4, gdp_conv = (c.gdp_conv - 1) * channels * 2;
+  p->state += c.gdp_blocks * (qd_pg(gdp_state) + qd_pg(gdp_conv));
+  // MTP verify: per GDP layer the state and conv window after each of the
+  // 1 + depth verify rows (ncg_decode and ncg_conv with capture), when the
+  // head is planned. The engine does not run MTP yet.
+  if (mtp)
+    p->state += c.gdp_blocks * (qd_pg((1 + c.mtp_depth) * gdp_state) +
+                                qd_pg((1 + c.mtp_depth) * gdp_conv));
+  // Input IDs, BF16 logits, the argmax's pairs and token, a dummy. The
+  // engine sizes the IDs and primes its scratch with the whole chunk it was
+  // opened with (nk_open, nk_forward_prime), whatever the prompt; a shorter
+  // request's graphs then run in those buffers.
+  uint64_t rows = o->chunk;
+  p->state += qd_pg(rows * 4) + qd_pg((uint64_t)c.vocab * 2) +
+              qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
+  // Scratch: the requests of the engine's largest graph, a chunk ending at
+  // the capacity (nk_forward_prime), on a counting pool.
+  nk_forward *f = calloc(1, sizeof *f);
+  if (!f) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  nk_dims(&c, &f->d);
+  f->capacity = (uint32_t)capacity;
+  qd_plan_counter counter = {0};
+  f->scratch = qd_plan_pool(&counter, 0);
+  uint32_t prime = nk_prime_rows((uint32_t)rows, (uint32_t)capacity);
+  nk_work w;
+  int st_take = nk_take_scratch(f, (uint32_t)capacity - prime, prime, NCR_PREFILL, &w);
+  if (st_take)
+    snprintf(error, size, "%s", f->error);
+  else
+    qd_plan_take_scratch(p, &f->scratch, &counter);
+  qd_scratch_free(&f->scratch);
+  free(f);
+  return st_take;
 }
 
 // The checks an engine would make before opening the checkpoint: every
@@ -119,7 +159,17 @@ static int m5_validate(const char *directory, char *error, size_t size) {
   if (!checkpoint)
     return -1;
   m5_manifest m;
-  int st = m5_check_tensors(&c, checkpoint, &m, error, size);
+  int st;
+  if (m5_is_converted(directory)) {
+    m5_converted v;
+    st = m5_converted_load(directory, &c, &v, error, size);
+    if (!st) {
+      st = m5_check_converted(&c, &v, checkpoint, &m, error, size);
+      m5_converted_free(&v);
+    }
+  } else {
+    st = m5_check_tensors(&c, checkpoint, &m, error, size);
+  }
   qd_checkpoint_close(checkpoint);
   return st;
 }

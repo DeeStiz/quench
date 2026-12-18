@@ -2,6 +2,7 @@
 // (and with how much context) it runs on this Mac. Reads config.json and
 // safetensors headers only.
 #include "check.h"
+#include "mistral5_config.h"
 
 #include "checkpoint.h"
 #include "hardware.h"
@@ -483,8 +484,11 @@ int quench_check_main(int argc, char **argv) {
   uint32_t fits = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
   uint32_t tight = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
   int m5 = p.arch == QD_ARCH_MISTRAL5;
+  // A converted checkpoint runs as stored; the variants table plans the
+  // consolidated preview's requantisations.
+  int m5_variants = m5 && !m5_is_converted(dir);
   if (json) {
-    json_t *variants = m5 ? mistral5_variants(c, &o, &hw, 1) : NULL;
+    json_t *variants = m5_variants ? mistral5_variants(c, &o, &hw, 1) : NULL;
     print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o, variants);
     json_decref(variants);
   } else {
@@ -492,9 +496,12 @@ int quench_check_main(int argc, char **argv) {
     char caps[256];
     capability_list(qd_capabilities(p.arch), caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
-    if (m5)
-      printf("  No engine in this build yet: the reader, tokenizer, chat format and this\n"
-             "  plan come first (docs/nemochonk.md). The plan is an uncalibrated estimate.\n");
+    if (m5_variants)
+      printf("  The engine runs converted checkpoints only (tools/nemochonk_convert.py,\n"
+             "  docs/nemochonk.md). This plan of the original is an uncalibrated estimate.\n");
+    else if (m5)
+      printf("  Converted checkpoint, planned as the engine binds it: text only, the MTP\n"
+             "  head not counted (docs/nemochonk.md#engine).\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)
@@ -526,7 +533,7 @@ int quench_check_main(int argc, char **argv) {
              p.kv_nvfp4 || !(qd_capabilities(p.arch) & QD_CAP_NVFP4)
                  ? ""
                  : "; try --kv-cache nvfp4");
-    if (m5)
+    if (m5_variants)
       mistral5_variants(c, &o, &hw, 0);
   }
   qd_plan_close(c);

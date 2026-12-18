@@ -1,7 +1,7 @@
 # NemoChonk wide residual on Metal (docs/nemochonk.md#wide-residual-on-metal-srcnemochonk_residual):
 # the ncr_* kernels (src/nemochonk_residual.metal), their Metal-free emit
 # helpers and the block assembly over the GDP, attention and MoE helpers
-# (src/nemochonk_residual.c). Not wired into an engine yet.
+# (src/nemochonk_residual.c). The engine is src/nemochonk.c (mk/nemochonk.mk).
 ENGINE_SOURCES += src/nemochonk_residual.c
 STAGE_AIR += build/nemochonk_residual.air
 

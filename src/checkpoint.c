@@ -131,8 +131,10 @@ static int classify_consolidated(context *x, const char *name) {
       !strncmp(name, "pre_mm_projector_norm.", 22) ||
       !strncmp(name, "vision_language_adapter.", 24))
     return QD_VISION;
-  if (!strncmp(name, "layers.", 7) || !strcmp(name, "tok_embeddings.weight") ||
-      !strcmp(name, "norm.weight") || !strcmp(name, "output.weight") ||
+  // A converted checkpoint (quench_nemochonk.json) keeps these prefixes; its
+  // packed embedding and head add .scales and .biases beside .weight.
+  if (!strncmp(name, "layers.", 7) || !strncmp(name, "tok_embeddings.", 15) ||
+      !strcmp(name, "norm.weight") || !strncmp(name, "output.", 7) ||
       !strncmp(name, "wide_residual_readout.", 22))
     return QD_BACKBONE;
   return bad(x, "%s: unknown tensor namespace", name);
@@ -339,10 +341,21 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
   json_object_foreach(header, key, value) {
     if (status)
       break;
-    // Converters may index alignment gaps as __pad__.<n> tensors
-    // (docs/nemochonk.md#converted-checkpoint); they hold no weights.
-    if (!strcmp(key, "__metadata__") || !strncmp(key, "__pad__.", 8))
+    if (!strcmp(key, "__metadata__"))
       continue;
+    // Converters may index alignment gaps as __pad__.<n> tensors
+    // (docs/nemochonk.md#converted-checkpoint). They hold no weights and are
+    // not in the index's weight map, but they tile the payload like any
+    // tensor, so the gap check below still sees every byte accounted for.
+    if (!strncmp(key, "__pad__.", 8)) {
+      span s;
+      if (tensor_span(x, key, value, payload, &s)) {
+        status = -1;
+        break;
+      }
+      spans[count++] = s;
+      continue;
+    }
     const char *assigned = map ? string_value(x, json_object_get(map, key), key) : name;
     if (!assigned) {
       status = -1;
@@ -457,6 +470,11 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
       (fstatat(c->directory, "consolidated.safetensors.index.json", &st, 0) == 0 ||
        errno != ENOENT)) {
     index_name = "consolidated.safetensors.index.json";
+    x.consolidated = 1;
+  } else if (fstatat(c->directory, "quench_nemochonk.json", &st, 0) == 0) {
+    // A converted NemoChonk checkpoint (tools/nemochonk_convert.py): a
+    // Hugging Face style index over Mistral's consolidated names. The reader
+    // (src/mistral5_config.c) checks its format.
     x.consolidated = 1;
   } else if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
              errno == ENOENT) {

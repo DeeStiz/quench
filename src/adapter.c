@@ -47,9 +47,8 @@ static const qd_adapter_ops *const k_adapters[QD_ARCH_COUNT] = {
     [QD_ARCH_NEMOTRON_H] = &qd_nemotron_h_adapter_ops,
     [QD_ARCH_QWEN35] = &qd_qwen35_adapter_ops,
     [QD_ARCH_GEMMA4] = &qd_gemma4_adapter_ops,
-    // QD_ARCH_MISTRAL5: this build has no Mistral 5 NemoChonk engine yet; its
-    // reader, tokenizer, chat format and memory plan come first
-    // (docs/nemochonk.md).
+    // Converted checkpoints only (tools/nemochonk_convert.py); text, no MTP.
+    [QD_ARCH_MISTRAL5] = &qd_mistral5_adapter_ops,
 };
 
 static_assert(QD_ARCH_COUNT == 7,

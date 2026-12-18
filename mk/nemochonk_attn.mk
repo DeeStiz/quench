@@ -1,6 +1,6 @@
 # NemoChonk sparse attention on Metal (docs/nemochonk.md#sparse-attention-on-metal-srcnemochonk_attn):
 # the nca_* kernels (src/nemochonk_attn.metal) and their Metal-free emit
-# helpers (src/nemochonk_attn.c). Not wired into an engine yet.
+# helpers (src/nemochonk_attn.c). The engine is src/nemochonk.c (mk/nemochonk.mk).
 ENGINE_SOURCES += src/nemochonk_attn.c
 STAGE_AIR += build/nemochonk_attn.air
 
