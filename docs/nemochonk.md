@@ -1,6 +1,6 @@
 # Mistral 5 NemoChonk
 
-NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C but has no engine for it yet.
+NemoChonk Nano 95B-A7B Preview is a Mistral 5 hybrid: 40 blocks of Gated DeltaProduct (GDP) linear attention or sparse one-KV-head attention, each with a dense or latent-MoE feed-forward, three residual streams, a one-layer MTP head and a Pixtral-style vision encoder. vLLM calls the layout `mistral_large5`. Quench reads it in C but has no engine for it yet. A Python CPU oracle and a requantisation study (below) pick the converted format.
 
 ## C reader, tokenizer and memory plan
 
@@ -124,13 +124,222 @@ The stored checkpoint needs 60.5 GiB and cannot run on this Mac. Even with the M
 
 The last two need `PYTHON` to have mistral-common 2.0.0rc1, numpy and tiktoken (test oracles only).
 
-### Next: Metal
+## Python oracle (`tools/nemochonk_reference.py`)
 
-1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises the experts to about 2.5 bits and the rest to 4, folds the fp8 qscales and packs each layer's experts into one buffer. It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`. The quality study running in parallel picks the formats.
+An independent PyTorch implementation on the CPU, written from `params.json`, the checkpoint and a reading of the vLLM fork's `vllm/models/mistral/mistral_large5/nvidia/` (`MistralLarge5ForCausalLM`). Nothing was copied. It is a test oracle only: text prefill and greedy decoding, per-block residual streams and final logits written with `--dump`.
+
+```
+build/venv/bin/python -I tools/nemochonk_reference.py --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+    --chat "How many primes are there below 100?" --reasoning-effort low --max-new 32 \
+    --dump build/scratch/dump.safetensors --check-decode 3
+```
+
+### Design
+
+- **Streaming.** Weights are read tensor by tensor with `pread` and `F_NOCACHE`, so the 59 GB checkpoint does not push the live server's pages out of the cache (an `mmap` would). One block's weights are resident at a time and the whole sequence passes through a block before the next is read. Neighbouring tensors within 1 MB are read in one call. MXFP4 experts are dequantised in chunks of 32, and only the experts some token routes to are read.
+- **Arithmetic.** All in float32. Tensors the checkpoint pairs with a `qscale_weight` (the eight attention layers' `wq`, `wk`, `wv`, `wo`, indexer `wq_b`, shared experts, dense FFNs) are rounded to FP8 E4M3 with those 1 × 32 power-of-two scales, as the official loader does; `--no-fp8-weights` turns that off. GDP projections stay BF16. `--served` adds what vLLM's serving path does on top: dynamic MXFP8 activations, BF16 residual streams and FP8 KV.
+- **Variants.** Several weight variants run through the model block by block in one pass, sharing the reads; the quant study uses this.
+- **Left out.** The Pixtral vision encoder and the MTP head are not loaded.
+
+### Architecture as read
+
+- **Blocks.** The 72-sublayer pattern gives 40 blocks of a mixer and at most one FFN. An MoE block's weights, including its `ffn_connection` and `ffn_norm`, sit under the mixer's sublayer index; a dense FFN's under its own.
+- **Three residual streams.** The embedding is copied into three streams. A branch reads `Σ sigmoid(read_s) · stream_s`, then RMSNorm. It writes `stream_s ← (1 − 0.1 · sigmoid(−retention_s)) · stream_s + 2 · sigmoid(write_s) · update`. The model ends with a readout over the streams, `norm`, then `output` with fp32 logits.
+- **Block order.** The mixer reads through `attention_connection` and `attention_norm` and writes. An MoE block's shortcut input is read through `shortcut_moe_reader` and `shortcut_moe_pre_norm` from the block input, before the mixer's write. The shared expert or dense FFN reads through `ffn_connection` and `ffn_norm` after it. The MoE update is routed plus shared.
+- **GDP mixer.**
+  - Projections: q 3,072; k 9,216 (24 heads × 3 Householder steps × 128); v 4,608 (24 × 3 × 64); output gate 1,536; decay 24; beta 72.
+  - A causal depthwise convolution of width 4 over `cat(q, k, v)` (last tap on the current token), then SiLU. Then L2 normalisation of q and of each k (eps 1e-6).
+  - Gates: `g = −exp(A_log) · softplus(a + dt_bias)` and beta = sigmoid.
+  - Per token: `S ← exp(g) S`, then for j = 0, 1, 2: `S ← S + β_j (v_j − S k_j) k_jᵀ`. The output is `S q / √128`.
+  - Then a grouped RMSNorm (groups of 64) of `o · silu(gate)`, times `o_norm`, then `wo`.
+- **Attention.**
+  - MQA: 16 query heads of 256 and one KV head, scale 1/16, no RoPE, no q or k norm.
+  - The DSA indexer, one per attention layer, keeps the top 2,048 keys. Its query is `wq_b(LayerNorm(x))` (4 heads × 128) and its keys `LayerNorm(wk(x))` with bias. Head weights are `weights_proj(x) · 128^−½ · 4^−½`, and the score is `Σ_h w_h · relu(q_h · k)`.
+  - At up to 2,048 positions this is dense causal attention.
+- **MoE.**
+  - Router: sigmoid of fp32 gate logits. It picks the top 10 by score plus `router_biases`, and the weights are the chosen scores, normalised and times 3.16.
+  - Routed path: `down_proj` 3,072 → 768, then each expert 768 → 4,096 → 768 with `relu(16 tanh(x/16))²`, then RMSNorm `routed_expert_norm` and `up_proj`.
+  - The shared expert is 4,096 wide with the same activation.
+- **MXFP4.** E2M1 codes, low nibble first, with a UE8M0 scale `2^(e−127)` per 32 values.
+
+### Ambiguous readings
+
+| Point | Reading chosen | Evidence |
+| --- | --- | --- |
+| Layout of the 9,216-wide k (and v, beta) | head-major: `[heads, householder, dim]` | NLL on 260 IDs of pydoc text: 0.870; Householder-major 13.60 |
+| RMSNorm weight | plain `w` | 0.870; the `1 + w` (Gemma-style) reading gives 9.44 |
+| Where an MoE block's weights live | under the mixer's sublayer index; the `E` indices are empty | the checkpoint has nothing at the `E` indices; the C checker agrees |
+| DSA sharing `full` | each attention layer computes its own top-k | `params.json` and the fork; every attention layer has its own indexer weights |
+| Indexer scoring | ReLU of the dot product, weighted per head, scales 128^−½ · 4^−½ | the fork's indexer; a top-16 run on 41 IDs still decodes coherently (NLL 0.837 against 0.842 dense) |
+| FP8 `qscale` weights | rounded to FP8 E4M3 with the stored scales | the official loader quantises these tensors; the BF16 copies are not what vLLM multiplies |
+| Router bias | used only to choose the experts, not in the weights | the fork's router; the weights are normalised scores |
+| Serving rounding | not in the base oracle (`--served` adds it) | `--served` moves NLL from 0.870 to 0.881 on the 260 IDs |
+
+The two A/B readings fail by orders of magnitude, so those choices are not close. The others follow the fork's code with no plausible alternative to test.
+
+### Validation
+
+- **Causal consistency.** Streams from a full prefill, a prefix prefill and decode steps agree to 1e-5–4e-4 absolute at stream magnitudes of 10–1,200 (about 1e-7 relative). `--check-decode 3` on a 41-ID prompt: the largest logit difference was 6.8e-5 at logit scale 12–19, with the same argmax. This check caught an expert row-indexing bug that diverged from block 3 on.
+- **Tokenizer.** `mistral-common` 2.0.0rc1 drives the oracle. 29 of 29 encode-decode round trips matched: the 25 study texts below (144,273 IDs) and four strings with accents, CJK, emoji, tabs and literal `[THINK]`. The chat template renders `<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]…[/INST]`.
+- **Coherent greedy text.** "How many primes are there below 100?" at effort low gives `[THINK]` with probability 1.0, then "I need to respond with the count of primes below 100. Should be accurate: 25 primes. … There are **25 primes** below 100." The five study prompts reason correctly (25 primes, 17 × 23 = 391, a sensible French translation, Rayleigh scattering).
+- **Per-position NLL.** 0.870 on the 260-ID pydoc text and 1.205 on the study's 3,072 eval IDs.
+
+### Speed on this Mac (CPU, `nice -n 10`, 8 threads)
+
+| Work | Time | Read |
+| --- | --- | --- |
+| Prefill of 24 IDs (chat prompt) | 29.6 s (0.81 IDs/s); experts 23.1 s | 17.0 GiB |
+| Prefill of 41 IDs | 29.9 s (1.37 IDs/s) | 18.6 GiB |
+| Prefill of 260 IDs | 58 s (4.49 IDs/s) | 30.6 GiB |
+| Decode | 2.15–2.48 s per token (median) | the routed experts of each token |
+
+The resident set peaked at 4.5 GB for one prompt and about 10 GB for the study's multi-variant passes. The live server stayed healthy throughout.
+
+### Limits
+
+- No ground truth: there is no CUDA machine to run the official implementation, so agreement with vLLM's logits is not measured. The evidence is consistency, the readings' A/B results and coherent text.
+- Sparse attention beyond 2,048 positions runs but has not been compared with an official run. Every study row is 512 IDs, so DSA selection never engaged there.
+- The serving path's rounding (MXFP8 activations, BF16 streams, FP8 KV) is emulated, not bit-exact.
+- MTP and vision are absent.
+
+## Requantisation study (`tools/nemochonk_quant_study.py`)
+
+The stored checkpoint plans at 60.55 GiB. The study fake-quantises weights inside the oracle and measures each candidate against the unmodified model (base: MXFP4 experts, FP8-rounded qscale weights, BF16 rest).
+
+### Method
+
+- **Data.** Local, deterministic and licence-clear; each row's SHA-256 is recorded in the results.
+  - Eval: 9 rows of 512 IDs, 4,608 positions in all. Prose: three rows (pydoc topics and `docs/memory-planning.md`). Code: `Lib/fractions.py` and `src/tokenizer.c`. Data: synthetic JSON, CSV and arithmetic. Held out by kind (`ood`): CPython's Japanese `cjkencodings` samples, `src/delta.metal` and three `mk/*.mk` files. No Japanese, Metal or Make text is in calibration.
+  - Calibration: 16 other rows, 8,192 IDs. More pydoc and stdlib, Quench C and docs, Chinese and Korean samples, synthetic data and LaTeX-style maths.
+  - Chat: 5 prompts at effort low with the base model's 48-token greedy continuations, scored teacher-forced. Rounds 1 and 2 used the first 6 eval rows and 4 calibration rows (2,048 IDs).
+- **Metrics.**
+  - Mean KL(base ‖ candidate) per position, top-1 agreement and the change in NLL (dNLL).
+  - Chat agreement: the share of the 240 continuation IDs whose argmax matches, and each prompt's first miss.
+  - The noise floor is the served-path emulation: KL 0.0074, top-1 97.2%. Gaps under about 0.01 KL do not rank.
+- **Formats.** Quench's affine encoding (b-bit codes, a BF16 scale and bias per group, b + 32/g bits per weight) or OCP MXFP4 at 4.25. Name suffixes:
+  - none: MLX's `mx.quantize` rule, which keeps zero exact.
+  - `x`: that rule with a clip search.
+  - `f`: a free min-max bias.
+  - `c`: free, with a symmetric clip search (1.0 to 0.6).
+  - `a`: free, with the low and high ends shrunk independently.
+
+  A free bias is the same storage, so the kernels do not change. All suffixes are converter choices.
+- **Rest of the model (R).** `q4` and `q4c`: GDP, attention, shared, dense, latent and indexer matrices and the embedding at q4g64; router, decay, beta and indexer weights at q8g64. `mx`: MXFP4 instead of q4. The head is q6g64. Sizes are text-only; the MTP head adds about 0.89 GiB and vision about 0.87 GiB, each at q4g64.
+- **Router usage.** For every (layer, expert), the summed routing weight over the calibration rows. The KS candidates allocate expert bits by a greedy knapsack: upgrade the expert with the largest usage × weight-MSE drop per added bit, over the ladder q2g128a (2.25 bpw, relative MSE 0.122), q3g128c (3.25, 0.036), q4g128c (4.25, 0.0097). The MSEs come from 64 real experts of layer 17. `prune20` stops the router choosing the 20% least-used experts.
+- **Subsampling.** Every candidate runs over all 40 blocks and all 512 experts. Only the text set is small: 4,608 eval IDs and 240 chat IDs.
+
+### Results
+
+Round 1 (MLX rounding; 6 eval rows):
+
+| Candidate | Expert bpw | GiB | KL | Top-1 | dNLL | Chat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| served (noise floor) | 4.25 | 53.93 | 0.0074 | 97.2% | +0.005 | 98.3% |
+| E-mxfp4/R-q4 | 4.25 | 47.46 | 0.0565 | 91.8% | +0.020 | 92.1% |
+| E-mxfp4/R-mx | 4.25 | 47.34 | 0.0863 | 89.7% | +0.075 | 91.2% |
+| E-q3g64 | 3.50 | 39.58 | 0.2347 | 84.3% | +0.198 | 88.8% |
+| E-q2g32 | 3.00 | 34.33 | 1.3303 | 58.7% | +1.212 | 62.9% |
+| mix-use29-q3 (top 29% by usage at q3g64, rest q2g64) | 2.79 | 32.13 | 0.5917 | 73.5% | +0.505 | 74.6% |
+| mix-use29-q3x | 2.79 | 32.13 | 0.5376 | 74.5% | +0.465 | 72.5% |
+| mix-use14-q4 | 2.79 | 32.13 | 0.7549 | 69.0% | +0.648 | 73.3% |
+| mix-layer8-q3 (first and last four MoE layers at q3) | 2.79 | 32.08 | 1.0286 | 63.7% | +0.922 | 70.0% |
+| E-q2g64x | 2.50 | 29.08 | 1.2025 | 61.5% | +1.088 | 67.1% |
+| E-q2g64 | 2.50 | 29.08 | 1.2094 | 60.7% | +1.086 | 65.0% |
+
+Round 2 (free affine; same rows):
+
+| Candidate | Expert bpw | GiB | KL | Top-1 | dNLL | Chat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| E-mxfp4/R-q4c-gdp8 | 4.25 | 48.37 | 0.0390 | 92.4% | +0.023 | 94.6% |
+| E-mxfp4/R-q4c | 4.25 | 47.46 | 0.0590 | 91.7% | +0.037 | 93.8% |
+| E-q3g64c | 3.50 | 39.58 | 0.1876 | 86.0% | +0.155 | 90.8% |
+| E-q3g128c | 3.25 | 36.96 | 0.1842 | 85.5% | +0.146 | 90.4% |
+| E-q2g128a | 2.25 | 26.46 | 0.6693 | 71.3% | +0.568 | 79.2% |
+
+Rounds 3 and 4 (9 eval rows including `ood`, 8,192-ID calibration):
+
+| Candidate | Expert bpw | GiB | KL | Top-1 | dNLL | KL ood | Chat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| E-mxfp4/R-q4c | 4.25 | 47.46 | 0.0522 | 92.2% | +0.032 | 0.039 | 93.8% |
+| E-q3g128c | 3.25 | 36.96 | 0.1574 | 86.9% | +0.120 | 0.104 | 90.4% |
+| **KS-33m** | 2.87 | 33.00 | 0.1559 | 86.7% | +0.119 | 0.129 | 84.2% |
+| KS-33 | 2.87 | 33.00 | 0.1577 | 86.5% | +0.122 | 0.137 | 84.6% |
+| KS-33s | 2.87 | 33.00 | 0.1592 | 86.6% | +0.120 | 0.131 | 83.8% |
+| KS-31 | 2.68 | 31.00 | 0.2258 | 84.0% | +0.179 | 0.209 | 83.8% |
+| KS-30.2m | 2.61 | 30.20 | 0.2556 | 83.1% | +0.205 | 0.233 | 83.3% |
+| KS-30.2 | 2.61 | 30.20 | 0.2599 | 82.7% | +0.205 | 0.236 | 83.8% |
+| prune20/q3g128c | 2.60 | 30.13 | 0.1612 | 87.0% | +0.123 | 0.110 | 79.6% |
+| E-q2g128a | 2.25 | 26.46 | 0.6128 | 73.0% | +0.511 | 0.500 | 79.2% |
+
+`m` adds each layer's mean usage to every expert's before allocating, and `s` uses the square root. Base NLL is 1.205 on the six original rows and 1.315 with the three `ood` rows. Unchanged candidates reproduce their round-2 numbers on the shared rows exactly. Per-category numbers are in `build/nemochonk-study/results_round*.json`, which is not committed.
+
+Head precision, measured on E-q2g64 and KS-31: q4g64 adds 0.008–0.017 KL for 0.19 GiB, and q8g64 changes nothing measurable over q6g64. The head stays q6g64.
+
+### Findings
+
+- **Rounding matters most.** At 2 bits the converter's choice matters more than group size. A free bias with an asymmetric clip at g128 (2.25 bpw, KL 0.67) beats MLX's zero-exact rule at g64 (2.5 bpw, KL 1.21) and g32 (3.0 bpw, KL 1.33). At 3 bits the free clip drops KL from 0.235 to 0.188 at the same size.
+- **Weight MSE mispredicts KL.** MLX q2g32 has lower weight MSE than q2g64 (0.148 against 0.174) yet higher KL. Treat the knapsack's cost model as a heuristic.
+- **The rest costs about 0.05 KL.** Every candidate carries the 4-bit rest: about 0.05 KL and 8 points of top-1 even with MXFP4 experts. MXFP4 for the rest is worse than q4g64 (0.086 against 0.057). GDP projections at q8 cut it to 0.039 for 0.91 GiB more. The clip search on the rest does not help (0.059 against 0.057, within noise).
+- **Usage-based bits help, but the hot set depends on the text.** At 33 GiB the knapsack reaches the KL of uniform q3g128c, which needs 37 GiB. The earlier hand rule (top 29% at q3) was much worse at 32 GiB (0.59). But the two calibration halves (even and odd rows) share only 37% of each layer's top-29% set (median Jaccard 0.37, range 0.28–0.43; 0.17 would be chance). Widening calibration from 2,048 to 8,192 IDs moved KS-31 from 0.263 to 0.234 on the same six rows. Smoothing the usage changes the allocation a lot (KS-33m puts 7,984 experts at q3 against KS-33's 5,546) but not the result (within 0.005 KL).
+- **Chat agreement lags KL for calibrated formats.** At equal KL, uniform q3g128c agrees on 90.4% of the chat IDs and KS-33 on 84–85%. Calibration has no chat-format or reasoning text. Several first misses are near-ties in the base model (top-1/top-2 margins of 0.05–0.2 nats). Others are not: 0.85–1.03 nats at token 3 of prompts 1, 3 and 5, which even MXFP4 experts with a 4-bit rest miss, and 1.6 nats at token 21 of prompt 2.
+- **Pruning matched uniform q3 on text but lost chat agreement.** Pruning the 20% least-used experts and keeping the rest at q3g128c matched uniform q3g128c on text at 30.1 GiB, ood included (KL 0.161, ood 0.110). It had the lowest chat agreement (79.6%), so it changes behaviour the text set does not see.
+
+### Recommendation
+
+Requantise to **KS-33m**: 33.00 GiB text-only.
+
+| Part | Format | Count or bits per weight |
+| --- | --- | --- |
+| Routed experts, chosen per (layer, expert) by the mean-smoothed knapsack on 8,192 calibration IDs | q2g128a | 5,879 |
+| | q3g128c | 7,984 |
+| | q4g128c | 473 |
+| | average | 2.87 bpw |
+| GDP, attention, shared, dense, latent and indexer matrices, and the embedding | q4g64c | |
+| Router, decay, beta and indexer weights | q8g64c | |
+| Head | q6g64 | |
+
+The MTP head (q4g64) adds 0.89 GiB.
+
+`quench check --expert-bits 2.87 --rest-bits 4.5 --no-vision` plans 35.56 GiB with the MTP head at 65,536 positions. That fits tightly, with 1.9 GiB spare, and 131,072 positions fit at all. It loses KL 0.156 and 13% in perplexity (dNLL +0.119) against the official weights. That equals uniform 3-bit, which does not fit (39.7 GiB).
+
+If the GPU must keep an eighth spare for other work, use **KS-30.2m** (30.20 GiB, KL 0.256, dNLL +0.205). It plans 32.73 GiB with MTP at 65,536 positions: 4.7 GiB spare, with room up to 66,560 positions.
+
+Confidence is moderate:
+- The ranking by KL held across four rounds and the held-out `ood` rows.
+- The absolute numbers rest on 4,608 eval and 240 chat IDs.
+- The allocation depends on the calibration text, and the 6-point chat gap to uniform q3 at equal KL is not explained.
+
+Before converting, add chat-format calibration from different prompts (the model's own reasoning text) and recheck chat agreement.
+
+### Tried and dropped
+
+| Idea | Size | Result | Verdict |
+| --- | ---: | --- | --- |
+| MLX zero-exact rounding at 2 bits (q2g64) | 29.08 GiB | KL 1.21 | far worse than a free bias |
+| q2g32 | 34.33 GiB | KL 1.33 | worse than q2g64 despite lower weight MSE |
+| Hand allocation: top 29% of experts at q3, the rest q2g64 | 32.1 GiB | KL 0.59 | |
+| Hand allocation: top 14.5% at q4 | 32.1 GiB | KL 0.75 | |
+| First and last four MoE layers at q3 | 32.1 GiB | KL 1.03 | |
+| MXFP4 for the rest | | KL 0.086 against 0.057 | |
+| Clip search on the rest | | no gain | |
+| Square-root or mean smoothing of usage | | within 0.005 KL of raw | mean kept as a hedge |
+| Pruning the 20% least-used experts | 30.1 GiB | KL 0.161 | chat agreement 79.6%; not recommended without chat-format calibration |
+| Head at q4g64 | −0.19 GiB | up to +0.017 KL | kept q6g64 |
+
+### Still uncertain without CUDA
+
+- There are no reference logits from vLLM. The oracle's absolute accuracy, and so the study's baseline, rests on consistency and A/B evidence, not on a comparison.
+- The served path's own rounding (MXFP8 activations, FP8 KV) is emulated. Its KL of 0.0074 is small beside every candidate.
+- Sparse attention selection past 2,048 positions is untested against the official implementation, and the study never engaged it.
+- MTP acceptance and vision quality under requantisation are not measured. Their sizes are.
+
+## Next: Metal
+
+1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer. It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
 2. **GDP mixer:** short causal convolutions on q, k and v, then the gated DeltaProduct recurrence with three Householder steps per token. That means a chunked prefill kernel and a one-token decode kernel over the fp32 state, plus the Mamba2-style output gate and norm. This is new; Qwen3.5's gated delta rule has one step per token.
 3. **Sparse attention:** a NoPE MQA with one 256-wide KV head and 16 query heads. The DSA indexer scores every cached key with four 128-wide heads and keeps the top 2,048, and attention runs over those. Qwen4's index-block selection may be reusable.
 4. **Latent MoE:** a sigmoid router with normalized weights and a load-balancing bias. Hidden states go down to the 768-wide latent, through ten of 512 experts with squared ReLU and a tanh clamp, and back up. A shortcut reader reads the residual streams, and there is one shared expert.
 5. **Wide residual:** three streams with per-branch read logits, retention and write logits, and the readout before the final norm.
 6. **MTP head** (depth 3 in `params.json`), then the vision encoder.
 
-Check each kernel against the Python oracle being written alongside before any speed work.
+Check each kernel against the [Python oracle](#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.
