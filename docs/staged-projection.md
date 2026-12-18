@@ -63,7 +63,7 @@ Gate medians in milliseconds. "Before" is the two expert-run gates. "After" is o
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - MLX comparison and reference timings: `20261207T211200Z-omlx-projection-study`
 - Warm A/B probes: `20261207T212400Z-staged-kernel-probes`

@@ -105,7 +105,7 @@ The stored checkpoint still exceeds the working set by more than 22 GiB. Under t
 
 ### What is refused or left out
 
-- Generation from the original checkpoint: the engine runs the [converted checkpoint](#converted-checkpoint) only. `quench-server` with the converted folder is untested.
+- Generation from the original checkpoint: the engine runs the [converted checkpoint](#converted-checkpoint) only (served via [`quench-server --alt-model`](#chat-server)).
 - Image input: the vision encoder is checked and planned, but chat refuses image parts.
 - Structured output: `tekken.json` also has a `json_schema` setting (`response_format`). The renderer writes only `reasoning_effort`.
 - Continuing a final assistant message (mistral-common's `prefix`) is refused, as a conversation must end on a user or tool turn.
@@ -471,7 +471,7 @@ The engine's kernels can use either arrangement. The converter just has to write
 
 ## GDP mixer on Metal (`src/nemochonk_gdp.*`)
 
-Step 2 of [Next: Metal](#next-metal). These are the kernels and the Metal-free emit helpers for one GDP block. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+Step 2 of [Next: Metal](#next-metal). These are the kernels and the Metal-free emit helpers for one GDP block (subsequently wired into [`src/nemochonk.c`](#engine)). "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
 
 ### Kernels
 
@@ -555,7 +555,7 @@ A throwaway CPU emulation of that rounding (numpy over the packed codes; not com
 
 ## Sparse attention on Metal (`src/nemochonk_attn.*`)
 
-Step 3 of [Next: Metal](#next-metal). These are the kernels and Metal-free emit helpers for one attention block: NoPE MQA (16 query heads of 256, one KV head, scale 1/16) and the DSA indexer. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+Step 3 of [Next: Metal](#next-metal). These are the kernels and Metal-free emit helpers for one attention block: NoPE MQA (16 query heads of 256, one KV head, scale 1/16) and the DSA indexer (subsequently wired into [`src/nemochonk.c`](#engine)). "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
 
 ### Kernels
 
@@ -645,7 +645,7 @@ quench-build gpu --consumers-paused -- make nemochonk-attn-gpu-test
 
 ## Latent MoE on Metal (`src/nemochonk_moe.*`)
 
-Step 4 of [Next: Metal](#next-metal). These are the kernels and the Metal-free emit helpers for one MoE block. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+Step 4 of [Next: Metal](#next-metal). These are the kernels and the Metal-free emit helpers for one MoE block (subsequently wired into [`src/nemochonk.c`](#engine)). "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
 
 ### Kernels
 
@@ -752,7 +752,7 @@ The replays repeat the same rows, so in decode the same ten experts stay warm. E
 
 ## Wide residual on Metal (`src/nemochonk_residual.*`)
 
-Step 5 of [Next: Metal](#next-metal). These are the residual-stream kernels, their Metal-free emit helpers and `ncr_emit_block`, which wires one block of the merged GDP, attention and MoE emitters (and a dense FFN) to the three streams. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+Step 5 of [Next: Metal](#next-metal). These are the residual-stream kernels, their Metal-free emit helpers and `ncr_emit_block`, which wires one block of the merged GDP, attention and MoE emitters (and a dense FFN) to the three streams (subsequently wired into [`src/nemochonk.c`](#engine)). "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
 
 ### Kernels
 
@@ -1289,7 +1289,7 @@ These measurements predate [scratch reuse](#scratch-reuse). They document the or
 - Past 2,048 positions: more than one prompt, and positions past 3,711.
 - The MTP rollback hooks at the engine level.
 - Host sampling against an oracle. It is seeded and repeatable through the server, but its distribution was not checked.
-- NemoChonk in the live LaunchAgent's full model list. The private server ran only the primary, NemoChonk and Qwen3-TTS, so the image and Decision lanes were not exercised while NemoChonk is active.
+- NemoChonk coexisting with every optional server lane at once. The private server test ran the primary, NemoChonk and Qwen3-TTS, so the image and Decision lanes were not exercised while NemoChonk is active.
 - The `force` option of `build/qwen35_cli` beyond the decode taps. Those taps depend on it. In that run, the forced step's next ID (1096) equals the gate run's first ID, and at block 3 decode and prefill differ by 1.3e-4.
 - Contexts longer than 8,192 (speed and memory only up to 8,192; logits only up to 3,711).
 
@@ -1336,7 +1336,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   The stub checks HTTP behavior. It cannot demonstrate a cache hit.
 - **`make provider-policy-test`** also asserts that the row supports reuse without parking, its thinking and tool flags, and that it has no reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
-- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, under the LaunchAgent's global flags. The table records the two December 18, 2026 runs before prefix reuse. The second run added the TTS and flag rows.
+- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, with `--kv-cache nvfp4 --chunk 2048 --cache-tokenizers --early-prefix-mark --compact-opencode-tools`. The table records the two December 18, 2026 runs before prefix reuse. The second run added the TTS and flag rows.
 
 | Check (temperature 0, effort low) | Result |
 | --- | --- |
@@ -1347,7 +1347,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 | Seeded sampling, temperature 0.7, twice | the same reply, `pong` |
 | Qwen3-TTS under the primary, before NemoChonk | 200 |
 | The switch to NemoChonk | logged "unloaded qwen3-tts for a GPU lane" |
-| The catalog entry under the LaunchAgent's global flags (`--kv-cache nvfp4`, `--chunk 2048` and the rest) | `kv_cache` `bf16` |
+| The catalog entry under `--kv-cache nvfp4 --chunk 2048` and related flags | `kv_cache` `bf16` |
 | Qwen3-TTS while NemoChonk is active | 503, as above |
 | Switch back to the primary | `pong` in 5.4–5.5 s (switch 5.38 s) |
 | Qwen3-TTS under the primary again | 200 |
@@ -1378,18 +1378,18 @@ Attention KV and FP8 indexer rows are append-only up to either boundary, so neit
 
 On the private server, all 45 responses matched across two series at capacity 512 with a 2,048-row chunk setting. Median decode rates rose from 30.65 to 82.45 IDs/s for echo (four pairs), 30.70 to 83.05 for arithmetic (four pairs) and 29.40 to 79.50 for a code response that reached the 256-ID limit (three pairs). Both sides of each timed pair had normal pressure, no swapouts during the request and the same steady nominal or fair thermal level. The second series stopped early on memory pressure.
 
-The live service at 65,536 positions decoded a 26-ID sampled reply to the 20-ID echo prompt at 81.7 IDs/s after the update. That is a single service check. Memory pressure prevented a controlled timing comparison at that capacity.
+A 65,536-position server smoke test decoded a 26-ID sampled reply to the 20-ID echo prompt at 81.7 IDs/s after the update. That is a single observation. Memory pressure prevented a controlled timing comparison at that capacity.
 
 ### Deploying
 
-The local LaunchAgent registers this alternate in `ProgramArguments` in `~/Library/LaunchAgents/<label>.plist`.
+Pass the converted folder to `quench-server` with `--alt-model` (and include the same entry in `ProgramArguments` if you run a [macOS LaunchAgent](server.md#running-as-a-macos-launchagent)):
 
 ```
 --alt-model
-~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench
+$MODEL_DIR/NemoChonk-95B-A7B-KS33mg-quench
 ```
 
-No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 positions plan as tight, the KV is always BF16, and the engine does not park. The global `--kv-cache nvfp4` does not apply, since the family has no NVFP4 capability. After the plist changes, rebuild, pause consumers and run `quench-build restart --consumers-paused`, then check `/v1/models` and `/health`.
+No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 positions plan as tight, the KV is always BF16, and the engine does not park. A global `--kv-cache nvfp4` does not apply, since the family has no NVFP4 capability. After changing server flags, rebuild, pause consumers, restart, and check `/v1/models` and `/health`.
 
 ## Next: Metal
 

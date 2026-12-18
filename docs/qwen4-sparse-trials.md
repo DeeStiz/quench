@@ -50,9 +50,9 @@ tokenization section reports separate counts from the experimental build.
 
 ## Local service verification
 
-This is the pre-merge check of #135. Shared parking subsequently merged. The [current service settings](server.md#local-service) use BF16 on the primary. [Later replay trials](engine-audit.md#returning-to-a-long-prompt) separately tested prompt scores, moving save points and keeping untouched pages in place.
+This is the pre-merge check of #135. Shared parking subsequently merged. The [December 14 service audit](engine-audit.md#local-service) switched the primary to BF16 KV. [Later replay trials](engine-audit.md#returning-to-a-long-prompt) separately tested prompt scores, moving save points and keeping untouched pages in place.
 
-On December 13 the Mac LaunchAgent restarted with the server built from
+On December 13 the Mac service restarted with the server built from
 `ba60beb` on the shared-parking branch. The installed binary matched the
 worktree build and both checkouts had the same Metal library. At verification
 time [PR #135](https://github.com/DeeStiz/quench/pull/135) was open and

@@ -4,7 +4,7 @@ Use the [published Sabi checkpoint](https://huggingface.co/sabicap/sabi-noema-1.
 
 ## Prepare the text checkpoint
 
-Use a Python 3.15 environment with MLX. On the configured Mac the same environment as `make qwen35-ops-test` works. The CPU packer downloads one BF16 shard at a time, checks source sizes and LFS hashes, quantizes the text matrices and reads back every output tensor. It aligns the safetensors headers to eight bytes for direct mapping and skips the vision encoder. Allow about 23 GiB for the output, one BF16 shard and temporary alignment space.
+Use a Python 3.15 environment with MLX (the same environment as `make qwen35-ops-test`). The CPU packer downloads one BF16 shard at a time, checks source sizes and LFS hashes, quantizes the text matrices and reads back every output tensor. It aligns the safetensors headers to eight bytes for direct mapping and skips the vision encoder. Allow about 23 GiB for the output, one BF16 shard and temporary alignment space.
 
 ```sh
 model="$HOME/models/Sabi-Noema-1.5-MLX-4bit"

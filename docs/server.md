@@ -6,7 +6,7 @@ For [spoken replies](speech.md), use `build/quench-speech --gemma input.wav outp
 
 ## Run
 
-For a standalone instance on a free GPU, use the following commands. On the shared Mac, check the [local service](#local-service) first and follow the [GPU procedure](../AGENTS.md) before launching a second process.
+For a standalone instance on a free GPU, use the following commands. If a background service already holds the GPU, follow the [GPU procedure](../AGENTS.md) before launching a second process.
 
 ```sh
 make build/quench-server build/stages.metallib
@@ -44,6 +44,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
+| `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
 | `--queue-depth N` | 64 | Chat and model-load requests that may wait for the engine in the [request queue](#request-queue), 0–256. One more is refused with HTTP 429 |
@@ -108,54 +109,42 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash Qwen4-35B-A3B-Dfl
 build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-gpu-family 10
 ```
 
-### Local service
+### Running as a macOS LaunchAgent
 
-The local configuration registers eleven chat models (the original, Swift and two [trellis Qwen4](trellis.md) checkpoints, Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified, Gemma 4 26B-A4B MoE, Sabi-Noema and [NemoChonk](#mistral-5-nemochonk)), one decision model and four media models (`flux2-klein`, `supertonic`, `qwen3-tts` and `qwen3-asr`). The LTX-2.5 checkpoint was deleted from this Mac on December 18, 2026 to make room for NemoChonk, so the local service no longer passes `--video-model`; the video lane and its docs below still apply to anyone who registers it. One LLM engine is active at a time with its own capacity and KV precision.
+Quench has no built-in model list or fixed local catalog: a running `quench-server` exposes exactly the checkpoints you pass on the command line (see [supported models](runtime.md#running-a-model) for what Quench supports and `build/quench check MODEL` to see what fits on a given Mac). For example, a multi-lane server combining a primary LLM with alternates, Decision, embeddings and media lanes looks like:
 
-| Model ID | Positions | KV | Draft policy |
-| --- | ---: | --- | --- |
-| Qwen4-35B-A3B-abliterated-oQ4-mtp | 131,072 | BF16 | DFlash2, calibrated ceiling of six target rows |
-| Qwen4-35B-A3B-oQ3h-mtp | 131,072 | BF16 | DFlash2, ceiling of six |
-| Qwen4-35B-A3B-oQ4h-mtp | 131,072 | BF16 | DFlash2, ceiling of six |
-| Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
-| Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
-| NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
-| [dust-research-v1-9b](#sandflow-dust-9b) | 16,384 | BF16 | Plain |
-| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
-| [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
-| `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `POST /v1/images/edits`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
-| `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention); the default for requests without a `model` |
-| `qwen3-tts` ([Qwen3-TTS 1.7B-Base](qwen3-tts.md)) | — | TTS lane (Metal) | Loads on first request after a Metal headroom check, about 4.2 GiB beside the primary, outside `--gpu-budget-gib`; weights pinned while open; image, video, Decision and model switches unload it (`POST /v1/audio/speech`, 24 kHz WAV, voice cloned from `--tts-voice`, or a request's `voice` set to `NAME` picks `NAME.wav` in the same folder) |
-| `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
-| `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane (not registered locally since December 18, 2026) | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
+```sh
+build/quench-server "$MODEL_DIR/Qwen4-35B-A3B-abliterated-oQ4-mtp" \
+  --port 8090 --capacity 131072 --kv-cache bf16 --chunk 2048 \
+  --dflash "$MODEL_DIR/Qwen4-35B-A3B-Dflash2" --park-gib 2 \
+  --cache-tokenizers --early-prefix-mark --compact-opencode-tools \
+  --alt-model "$MODEL_DIR/gemma-4-26b-a4b-it-4bit" \
+  --alt-model "$MODEL_DIR/NemoChonk-95B-A7B-KS33mg-quench" \
+  --decision-model "decision=$MODEL_DIR/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4" \
+  --image-model "flux2-klein=$MODEL_DIR/FLUX.2-klein-4B" \
+  --tts-model "supertonic=$MODEL_DIR/supertonic-2" \
+  --tts-model "qwen3-tts=$MODEL_DIR/Qwen3-TTS-12Hz-1.7B-Base" --tts-voice "$VOICE_WAV" \
+  --asr-model "qwen3-asr=$MODEL_DIR/Qwen3-ASR-0.6B" \
+  --video-model "ltx-2.5=$MODEL_DIR/LTX-2.5" \
+  --embedding-model "vectors=$EMBED_LITERTLM"
+```
 
-The LaunchAgent passes `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. Its default 65,536 positions use BF16 KV.
+Pass only the lanes you need and have on disk. One LLM engine is active at a time with its own capacity and KV precision; `--gpu-budget-gib` (default 32) coordinates overlapping LLM, image and video lanes, CPU/ONNX voice runs concurrently, and Qwen3-TTS loads on first request outside `--gpu-budget-gib` after a Metal headroom check.
 
-The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
-`--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
-global NVFP4 setting and parking budget for the primary and both trellis exports. Their
-2 GiB limit can evict older inactive conversations sooner. Use the catalog
-to check the effective settings after updating the binaries or recalibrating.
-Every model in this configuration [plans](#memory-planning) as "fits" on the 48 GiB M5 Max;
-the primary's startup line is the example there. It sets none of the [request queue](#request-queue)
-options: up to 64 requests wait, with no wait limit and no keep-alive comments.
+If you run the server as a persistent macOS LaunchAgent (`~/Library/LaunchAgents/<label>.plist`), killing the PID only restarts it. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
 
-The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
+- Stop: `launchctl bootout gui/$(id -u)/<label>`
+- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
+- Reload a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
 
-For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
-[sampling defaults](#qwen4-behaviour-and-limits) to the active model when
-a request omits the sampling fields.
+With build routing configured, `quench-build restart --consumers-paused` wraps draining and restarting. Check health and the effective catalog (including per-model `context_length`, `quench.kv_cache`, `quench.capabilities` and `quench.memory`) after startup or recalibration:
 
 ```sh
 curl -fsS http://127.0.0.1:8090/health
 curl -fsS http://127.0.0.1:8090/v1/models
 ```
 
-On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/LaunchAgents/<label>.plist`, log `~/.local/state/quench/server.log`). Killing the process only restarts it. For an authorized restart pause consumers, drain requests and use `quench-build restart --consumers-paused`. Check health before resuming. Restarting discards cached conversations. Manual recovery commands follow.
-
-- Stop: `launchctl bootout gui/$(id -u)/<label>`
-- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
-- Load a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
+In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads. For greedy helper calls, send `"temperature": 0`; requests that omit sampling fields use the active model's [sampling defaults](#qwen4-behaviour-and-limits).
 
 ## API
 
@@ -407,7 +396,7 @@ With a scripted engine in place of a model (20 ms a token, [`tests/server_stub_e
 The queue takes turns between requests. A long generation still runs to its end before the next client's request starts, so the worst wait is one whole generation for each client ahead. Pausing a generation to run another client's request and then resuming it is not implemented, because a resumed generation cannot yet be shown to produce the same tokens.
 
 - **What exists.** The resident state covers the prompt and all but the last output ID, and [parking](#qwen4-behaviour-and-limits) moves it to host memory when another conversation takes the device caches. A paused generation could be parked and later re-entered as a continuation of its prompt plus the output so far.
-- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the five adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
+- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the six adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
 - **Cost of a switch**, from earlier measurements of conversation switches, not repeated here. On Qwen4 with a 65,532-ID prompt held, a short chat from another conversation reached its first text in 77 ms and the return to the long prompt reached its first tool fragment in 122 ms, against 11.469 s for a cold prefill; over 20 switches the medians were 55.1 and 120.9 ms ([measurements](engine-audit.md#keeping-untouched-pages-in-place)). Parking and restoring 16,384-ID conversations took 173 and 165 ms in two runs, each the sum over ten requests ([shared pages](qwen4-sparse-trials.md)). Gemma 4 switched between parked 3,932-token conversations in 86.8–94.1 ms to the first token, against 941.6–968.0 ms cold ([Gemma parking](google-models.md)). Keeping the state to resume that 65,532-ID prompt in full cost 75,791,504 bytes more host memory. A paused conversation has to fit under `--park-gib` (2 GiB for the local primary); one that does not would pay the full prefill when it resumes.
 - **Sketch.** Interrupt only between verification blocks, only after a request has produced a set number of tokens while another client waits, never when the paused state would not fit in parking, and never across a model switch.
 
@@ -602,4 +591,4 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | [`tests/adapter_switch_test.py URL`](../tests/adapter_switch_test.py) | Start an isolated server with the [switch test catalog](adapter-qualification.md#conversation-state-and-switching). Check failed requests, streamed replies, explicit selection and same-model cache reuse. |
 | `tests/server_test.py URL` | A running server: plain and streamed replies, a tool call and its follow-up turn, a stop string, errors, a client leaving mid-stream, and a 36,000-token tool-style prompt with its follow-up |
 
-The Python is the oMLX environment, which has tiktoken (`$PY` in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max)).
+The Python is the oMLX environment, which has tiktoken (`$PY` in the [Step 2 handoff](step2-handoff.md#reproduce-the-archived-step-2-environment)).

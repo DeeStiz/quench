@@ -37,7 +37,7 @@ The full alternating gate passed all 20 cases at nominal thermal state on AC pow
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - Full gate: `20261207T234518Z-hazard-barriers-full-fylk5o06`, `results.json` SHA-256 `d041fd06939cbdc9d8f7789b970967e3a47ded8cb01478c50c9b43f0458ac8c7`
 - Per-stage comparison script and three runs: `20261207T234000Z-hazard-barrier-ab`

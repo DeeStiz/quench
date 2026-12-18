@@ -22,7 +22,7 @@ TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 import qwen35_reference as fixture  # noqa: E402
 
-ACE_REF = "~/Worktrees/ace-music-ref"
+ACE_REF = os.environ.get("ACE_REF", str(Path.home() / "Worktrees/ace-music-ref"))
 
 
 def flash_loop(ace_ref=ACE_REF):

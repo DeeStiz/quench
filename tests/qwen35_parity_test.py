@@ -52,6 +52,7 @@ Informational: IDs equal to the BF16 reference run, float32-argmax agreement cou
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -426,7 +427,7 @@ def main():
     c = sub.add_parser("check")
     c.add_argument("model")
     c.add_argument("out")
-    c.add_argument("--ace-ref", default="~/Worktrees/ace-music-ref")
+    c.add_argument("--ace-ref", default=os.environ.get("ACE_REF", str(Path.home() / "Worktrees/ace-music-ref")))
     args = parser.parse_args()
     return run(args) if args.command == "run" else check(args)
 

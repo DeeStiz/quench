@@ -71,7 +71,7 @@ afplay fish-answer.wav
 
 File input accepts mono or stereo PCM16 WAV at 8–96 kHz, up to 30 seconds and 16 MiB. Supply a fresh path for mono PCM16 output. File mode never opens the microphone or plays audio. Append a quoted prompt after the filenames or live options to change the task. Only complete replies are accepted.
 
-Fish uses CPU by default. `--metal` moves the Thinker's text tower, expert routing, recurrent states, attention, and vocabulary projection to the GPU. The encoder continues to use Accelerate. Keep `fish.metallib` beside the executable. In an approved exclusive window on the configured Mac, pause consumers and drain requests first, then run one of the commands below. Check server health before resuming clients.
+Fish uses CPU by default. `--metal` moves the Thinker's text tower, expert routing, recurrent states, attention, and vocabulary projection to the GPU. The encoder continues to use Accelerate. Keep `fish.metallib` beside the executable. If a background Quench service already holds the GPU, pause consumers and drain requests first, then run one of the commands below in an exclusive window. Check server health before resuming clients.
 
 ```sh
 quench-build gpu --consumers-paused -- build/quench-speech --fish "$FISH" --metal --listen --headphones

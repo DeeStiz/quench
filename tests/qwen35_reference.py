@@ -147,7 +147,7 @@ def load(path, flash_loop=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out")
-    parser.add_argument("--ace-ref", default="~/Worktrees/ace-music-ref")
+    parser.add_argument("--ace-ref", default=os.environ.get("ACE_REF", str(Path.home() / "Worktrees/ace-music-ref")))
     parser.add_argument("--initial-rows", type=int, default=INITIAL_ROWS)
     parser.add_argument("--ace-vocab", type=int, default=ACE_VOCAB)
     args = parser.parse_args()

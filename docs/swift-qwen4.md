@@ -2,7 +2,7 @@
 
 December 12, 2026. Swift runs in the existing Qwen4 adapter. The checkpoint changes model behavior. Changing the drafter or reasoning setting is a separate experiment.
 
-The [later verifier](qwen4-verification.md) resolved the width differences on the tested fixtures. The [local catalog](server.md#local-service) keeps Swift as an NVFP4 alternate with a four-row cap. The primary uses BF16 with six. See [strict task results](engine-audit.md#task-results) before comparing scores across builds.
+The [later verifier](qwen4-verification.md) resolved the width differences on the tested fixtures. In the [December 14 service setup](engine-audit.md#local-service), Swift ran as an NVFP4 alternate with `--dflash-max-rows swift=4`, while abliterated oQ4 ran with BF16 KV and six rows. See [strict task results](engine-audit.md#task-results) before comparing scores across builds.
 
 ## Reproduce
 

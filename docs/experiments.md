@@ -1,6 +1,6 @@
 # Experiment decisions
 
-Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. The measurements are from the 48 GiB M5 Max. The [running service](server.md#local-service), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
+Use this page before repeating a trial. Each link gives the setup and the comparison that informed the decision. The measurements are from the 48 GiB M5 Max. Server options ([server guide](server.md)), [binary presets](fixed-token-generation.md#choosing-a-decoding-path) and [tuning results](tuning.md) can differ.
 
 ## Service and model quality
 
@@ -61,7 +61,7 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 
 ## December 17, 2026: tried and dropped
 
-- **Hardware.** A tensor-free shader library (10 of 26 shaders compile at MSL 3.2 for macOS 15; 16 fail, and it would change the M5 library and orphan saved profiles). A lower deployment target (all shaders compile at 26.0 and 26.1, but that binary has never run). A SIMD-group fallback for the 34 `matmul2d` sites (not provably equivalent: accumulation order differs). Calibration on families 7–9 (candidates and the 3% threshold come from M5 measurements).
+- **Hardware.** A tensor-free shader library (on December 16, 2026, 10 of the 26 shaders compiled at MSL 3.2 for macOS 15 and 16 failed; splitting them would change the M5 library and orphan saved profiles). A lower deployment target (all 26 compiled at 26.0 and 26.1, never run). A SIMD-group fallback for the `matmul2d` sites (34 when audited; not provably equivalent: accumulation order differs). Calibration on families 7–9 (candidates and the 3% threshold come from M5 measurements).
 - **Binder spans.** A larger split threshold for copied tensors: identical spans on Gemma at 0–64 pages; on untyped checkpoints a 4-page threshold saves about 20–100 mappings for a few MiB mapped twice. Buffer count is no constraint (residency sets allow about 870,000).
 - **Server planning.** Taking the default capacity from the largest that fits: it agrees from 36 GiB up, but on a 32 GiB Mac Qwen4's 65,536 default plans to about 22.1 GiB against a 21.33 GiB working set (10,240 positions fit), so the old default stays with a warning. Lowering a default silently (the Qwen4 plan runs up to 2.4% high). Replacing lane admission's estimate with planned bytes (it would change which lanes are evicted). Planning Gemma checkpoints whose `max_position_embeddings` is below 65,536.
 - **Scratch from the builders.** A second hand-written request walker in the planner: sharing the real builder proves equality for free.
@@ -69,6 +69,19 @@ Use this page before repeating a trial. Each link gives the setup and the compar
 - **Request queue.** Interrupting a running generation: resumed generations matched 24 of 24 IDs only with identical one-row steps, against 5, 6 and 5 of 24 with batched replay. Dropping a queued request on end of input alone (a half-closed client is valid; the server probes once with `100 Continue`). Peer address alone as the client (every local tool is 127.0.0.1). Keep-alive comments or a wait limit on by default.
 - **Task suite.** Python `random` for generated prompts (its stream is not stable across versions; a SHA-256 counter is used). Unicode normalisation in grading. Treating 4 characters per token as exact.
 - **CI.** GitHub Actions (#217, closed): the project does not use or pay for hosted CI. Pull requests are gated by Codex review, `make portable-test` on Linux and GPU checks on this Mac.
+
+## December 18, 2026: tokenization, NemoChonk, embeddings and shared attention
+
+| PR / area | Result | Decision |
+| --- | --- | --- |
+| Long prompt tokenization (#250) | Quadratic byte-merge scans slowed long Qwen4 and Tekken prompts in `src/tokenizer.c`. | Replace with linear-time merge tracking. |
+| Grouped BF16 top-p sampling (#251) | Repeated BF16 logits cost 21.724 ms/draw on NemoChonk; grouping identical scores dropped it to 0.448 ms (all 4,480 seeded draws matched) and raised private-server sampled decode from 29.4–30.7 to 79.5–83.1 IDs/s. | Ship grouped BF16 top-p in `src/logit_sampler.c`. |
+| NemoChonk scratch reuse & banded scores (#253) | Reusing 11 buffers across phases and capping attention scores at 128 MiB bands cut scratch from 1,513 to 480.8 MB (984.6 MiB less Metal memory at 65,536 positions). | Adopt phase buffer reuse and banded scoring (`src/nemochonk_graph.c`, `src/nemochonk_attn.c`). |
+| NemoChonk prefix reuse (#254) | One ~28 MiB host GDP snapshot reuses the live sequence and last prompt; 2,043-ID exact repeat skipped all IDs (`3,450 ms → 0.45 ms`). | Enable via `src/nemochonk_prefix.c` (`--no-reuse` disables). |
+| Gemma 4 fused expert prefill (#255) | Gathering activations inside the tiled gate/up projections and fusing GeGLU cut 26B-A4B 2,048-ID first-ID median from 389 to 313 ms and scratch by 150.3 MiB across 50 matching runs. | Ship shared `src/expert_runs.h` gather/GeGLU prefill. |
+| EmbeddingGemma 2 Core AI lane (#256) | Optional `quench_embed_lane.dylib` (LiteRT-LM v0.21.0, macOS 27) opened in 462 ms cached on Neural Engine preference and ran 5.11 ms warm short / 14.69 ms warm long at 768 dims (`cos > 0.9999`), separate from chat queue and GPU budget. | Ship as an opt-in server lane (`--embedding-model`). |
+| NemoChonk sparse attention (#257) | Specializing 4 index heads and 256 channels matched bit for bit on 36 shapes (`0.334–0.338×` attention, `0.485–0.620×` index scoring) and lifted eligible 2,048-ID decode from 67.23 to 76.96 IDs/s. | Specialize those shapes while keeping general fallback loops. |
+| Shared 256-channel `q35_attention` (#259) | Unrolling the 8-value/lane loop matched bit for bit on 36 shapes (`0.268–0.286×` median GPU time at ≥512 rows) and raised 4,096-ID decode medians on Qwen3.5 0.8B (`162.50 → 291.66 IDs/s`) and 4B (`77.81 → 108.30 IDs/s`). | Specialize 256-channel heads in `src/qwen35_ops.metal`. |
 
 ## Early stage gates
 

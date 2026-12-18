@@ -69,7 +69,7 @@ In both follow-up gates sparse attention had the lower native median at offsets 
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - Focused 32K gate: `20261207T205101Z-row-reuse-32k-l_rtahvt`
 - Full gate: `20261207T205202Z-row-reuse-full-f8gxj8_w`, `results.json` SHA-256 `b64a9faeac4c49a4208a4e8074d74bf1190c6752e7be2f53007576947c31af34`

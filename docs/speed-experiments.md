@@ -27,7 +27,7 @@ The uninstrumented pinned reference returned the correct first tool delta in 13.
 
 ## Reproduce
 
-Use the [pinned checkpoint and Python environment](step2-handoff.md#reproduce-on-dereks-m5-max). The commands below use that guide's `$PY`, `$MODEL`, and `$RUN`. Run with nominal thermal state and zero new swapouts.
+Use the [pinned checkpoint and Python environment](step2-handoff.md#reproduce-the-archived-step-2-environment). The commands below use that guide's `$PY`, `$MODEL`, and `$RUN`. Run with nominal thermal state and zero new swapouts.
 
 ```sh
 make test stage-test PYTHON="$PY"

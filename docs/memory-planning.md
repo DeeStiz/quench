@@ -88,7 +88,7 @@ Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB coun
 
 ## How each family is planned
 
-Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c) and [`plan_gemma4.c`](../src/plan_gemma4.c). Each planner has two functions:
+Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c) and [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)). Each planner has two functions:
 
 - `weights`, called once per draft setting;
 - `runtime`, called per capacity and chunk.
@@ -155,7 +155,7 @@ Two tests hold this without a GPU. `make graph-scratch-test` runs the three buil
 
 [`tests/plan_probe.c`](../tests/plan_probe.c) opens each engine with the server's options in a fresh process, prefills 4,100 IDs and records Metal's allocation. The first rows are planned against the allocation after the run; "open" rows, whose prompt did not fit, against the allocation after open.
 
-The Inkling-2, Nemotron-H and Qwen3.5 rows were planned with the fitted scratch this page described before the planner ran the builders. Running the builders moved those plans at 65,536 positions by −0.2 MB (Nemotron-H with NVFP4 KV; −1.0 MB with BF16), −0.4 MB (Qwen3.5 4B) and +37.6 MB (Inkling-2 Mini, for every verify width at every split). The table has not been re-measured since.
+The Inkling-2, Nemotron-H and Qwen3.5 rows were planned with the fitted scratch this page described before the planner ran the builders. Running the builders moved those plans at 65,536 positions by −0.2 MB (Nemotron-H with NVFP4 KV; −1.0 MB with BF16), −0.4 MB (Qwen3.5 4B) and +37.6 MB (Inkling-2 Mini, for every verify width at every split). This table predates the binder double-map fix (#220), builder-reported scratch (#224) and bounded scratch pool (#230), and does not yet include NemoChonk, Qwen3-TTS or Nemotron Decision; it has not been re-measured since.
 
 | Configuration | Planned GiB | Measured GiB | Error |
 | --- | --- | --- | --- |
@@ -195,7 +195,7 @@ The earlier parity window gives an out-of-sample check. Those runs used `quench-
 | Qwen3.5 4B, 32 rows | 2.265 | 2.261 | +0.17% |
 | Gemma 4 12B, 34 rows | 9.404 | 9.397 | +0.07% |
 
-**Accuracy.** Inkling-2, Nemotron-H, Qwen3.5 and Gemma 4 are within −0.09% to +0.17% on every row. Qwen4 is within ±0.32% where the context stayed under 4,096 positions. With 2,048-row chunks at 64K and 128K capacities Qwen4 plans 1.0–2.4% high: the long-context pool bound, which grows with the chunk, while these prompts stopped at 4,100 IDs. With 512-row chunks the bound is smaller (+0.26%). Every model and capacity in the [local service](server.md#local-service) plans as "fits".
+**Accuracy.** Inkling-2, Nemotron-H, Qwen3.5 and Gemma 4 are within −0.09% to +0.17% on every row. Qwen4 is within ±0.32% where the context stayed under 4,096 positions. With 2,048-row chunks at 64K and 128K capacities Qwen4 plans 1.0–2.4% high: the long-context pool bound, which grows with the chunk, while these prompts stopped at 4,100 IDs. With 512-row chunks the bound is smaller (+0.26%). Every tested Qwen4, Inkling-2, Nemotron-H, Qwen3.5 and Gemma 4 model above plans as "fits" on the 48 GiB M5 Max (NemoChonk KS-33mg plans as "tight" at 34.23 GiB).
 
 **Not established:**
 
