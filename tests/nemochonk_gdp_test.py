@@ -11,7 +11,8 @@ the model, not Mistral's implementation.
 Checks, per block:
 - prefill (chunked ncg_prefill) at several lengths, including 1, 2 (shorter than
   the conv window) and non-multiples of the 8-token chunk: block output and
-  final F32 state against the oracle;
+  final F32 state against the oracle; and a prefill split over three dispatches
+  (64 + 36 + 60 rows), which must also give the single dispatch's bits;
 - decode (ncg_decode, one token per dispatch) continuing from a 13-token
   prefill to the end of the prompt: every output row and the final state;
 - rollback: a captured four-row verify batch is bit-identical to four single
@@ -246,6 +247,24 @@ def main():
             check(f"{tag} prefill {T} conv window", rel(conv, a[f"conv.{T}"]), TOL_OUT)
             if T == N:
                 full = out
+        # Prefill carried across dispatches (64 + 36 + 60 rows, the last two
+        # off the chunk boundary): states at each cut, the joined output, and
+        # the same bits as the single 160-row dispatch.
+        if N == 160 and all(f"S.{T}" in a for T in (64, 100)):
+            blk.reset()
+            parts, cuts = [], [(0, 64), (64, 36), (100, 60)]
+            for start, count in cuts:
+                parts.append(blk.step(start, count, PREFILL))
+                end = start + count
+                S = blk.state().reshape(a[f"S.{end}"].shape)
+                check(f"{tag} prefill 64+36+60 state at {end}", rel(S, a[f"S.{end}"]), TOL_STATE)
+            joined = np.concatenate(parts)
+            check(f"{tag} prefill 64+36+60 out", rel(bf16_float(joined), a[f"u.{N}"]), TOL_OUT)
+            same = np.array_equal(bf16_float(joined), full)
+            report.append({"case": f"{tag} prefill 64+36+60 equals one dispatch", "bit_equal": same,
+                           "pass": same})
+            if not same:
+                failures.append(f"{tag} split prefill bits")
         neg = rel(full, a["u_neg"])
         ok = neg["max_rel"] > NEG_MARGIN * TOL_OUT
         report.append({"case": f"{tag} negative control (Householder-major)",

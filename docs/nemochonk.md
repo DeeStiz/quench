@@ -392,7 +392,7 @@ Step 2 of [Next: Metal](#next-metal). These are the kernels and the Metal-free e
 
 ### Rollback
 
-Qwen3.5's adapter has no rollback: it refuses drafts. This follows Qwen4's checkpoint scheme (`delta_scan_checkpoints`, `causal_conv_checkpoints`) instead:
+Qwen3.5's adapter has no rollback: it refuses drafts. Qwen4 has two paths in `src/decode_build.c`: per-row snapshots (`causal_conv_checkpoints`, `delta_scan_checkpoints`, used under capture) and deferred replay (`delta_scan_deferred`, from PR #115). Deferred replay rescans the accepted rows of the previous block from the anchor state and keeps no snapshots. This mirrors the snapshot path:
 1. A verify batch runs `ncg_decode` and `ncg_conv` with capture. They write the state and conv window after every row.
 2. `ncg_emit_restore(accepted)` copies row `accepted − 1` back.
 
@@ -415,7 +415,7 @@ quench-build gpu --consumers-paused -- make nemochonk-gdp-gpu-test
 
 So both sides use the same weights and inputs. What differs is the BF16 rounding of activations between kernels.
 
-A CPU emulation of that rounding (numpy over the packed codes, not committed) predicted output errors of 0.28–0.43% and state errors of 0.19–0.24% of the largest value, which is what the GPU then showed.
+A throwaway CPU emulation of that rounding (numpy over the packed codes; not committed, so not reproducible from the tree) predicted 0.28–0.43% on the output and 0.19–0.24% on the state at 160 rows. The GPU then showed the same levels.
 
 **GPU results** (max |Metal − oracle| / max |oracle|, three blocks):
 
@@ -424,14 +424,16 @@ A CPU emulation of that rounding (numpy over the packed codes, not committed) pr
 | Prefill output at 1, 2, 3, 7, 8, 9, 21, 64, 100, 160 rows (30 cases) | 0.47% (block 1, 7 rows) | 1% |
 | Prefill final state (30 cases) | 0.52% (block 0, 1 row) | 1% |
 | Conv window | 0.37% | 1% |
+| Prefill split over three dispatches (64 + 36 + 60 rows): states at 64, 100 and 160, and the output | 0.44% | 1% |
 | Decode rows 13–159, one per dispatch, after a 13-row prefill | 0.43% | 1% |
 | Decode final state at 160 | 0.24% | 1% |
 | Negative control: the oracle with the Householder-major layout | 187–235% | must exceed 10% |
 
+- **Split prefill.** It gives the same bits as one 160-row dispatch.
 - **Rollback.** A captured four-row verify gives the same bits as four single steps. Restoring after two accepted rows gives the step-2 state and conv window bit for bit, and decoding on to 160 matches the uninterrupted run bit for bit. This held in all three blocks.
-- **Decode against the prefill kernel.** They differ by 0.03–0.06% (the normalisation's reduction order).
+- **Decode against the prefill kernel.** They differ by 0.03–0.06%. The likely cause is the different reduction order in the q/k normalisation, but that is a guess and was not isolated.
 - **Gap to the checkpoint's own weights.** Max 3.2%, 3.6% and 7.5%; RMS 9.7–10.3% of the output's RMS. This is q4g64 quantisation plus activation rounding, not a kernel error.
-- **Timing (not tuned).** One block takes 5.7 ms for a 160-row prefill and 0.26 ms for one decode token, including projections.
+- **Timing (not tuned).** One block takes 5.7 ms for a 160-row prefill and 0.23–0.27 ms for one decode token, including projections. That is about 8 ms per token over the 32 GDP layers.
 
 ### Tried and dropped
 
@@ -439,7 +441,8 @@ A CPU emulation of that rounding (numpy over the packed codes, not committed) pr
 - **Reusing `q35_gated_rmsnorm`.** It norms and then gates, with a Dv-wide weight. The oracle gates and then norms, with a 1,536-wide `o_norm`.
 - **Reusing `q35_conv_silu`.** It rounds the conv sum to BF16 before SiLU and has no checkpoints. `ncg_conv` rounds once and can capture.
 - **A separate normalisation pass.** It would write F32 q/k to memory: 2 KiB per row and head, 25 MiB for a 512-row chunk. Dropped for normalisation inside the kernel.
-- **State tolerance of 0.5%.** It failed at a 1-row prefill (0.515%). There the state is β·v·kᵀ, with v and k each rounded twice to BF16 (2^−9 each), so up to about 0.8% is expected. It was set to 1%, the same as the output; the negative control sits at about 200%.
+- **State tolerance of 0.5%.** The first GPU run failed at a 1-row prefill (0.515%); every other case passed. There the state is β·v·kᵀ, with v and k each rounded twice to BF16 (2^−9 each), so up to about 0.8% is expected. It was set to 1%, the same as the output; the negative control sits at about 200%.
+- **Not tried: deferred replay** (Qwen4's `delta_scan_deferred`) instead of snapshots. Snapshots for four verify rows cost 108.4 MiB over 32 layers, against 1.0–1.9 GiB of spare memory in the KS-33m plan. Replay costs a second scan of the accepted rows instead.
 - **Not tried.** The WY/UT chunkwise-parallel form: DeltaProduct is a delta rule over 3T pseudo-tokens with the decay on the first of each three. "Chunked" here means staging tokens through threadgroup memory; the scan is still serial over tokens.
 
 ### What the adapter will need
