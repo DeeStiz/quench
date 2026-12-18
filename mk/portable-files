@@ -95,3 +95,10 @@ src/nemochonk_gdp.h
 src/nemochonk_gdp.metal
 tests/nemochonk_gdp_unit_test.c
 mk/nemochonk_gdp.mk
+# NemoChonk sparse attention: emit helpers and their model-free test
+# (make nemochonk-attn-unit-test, run by make portable-test).
+src/nemochonk_attn.c
+src/nemochonk_attn.h
+src/nemochonk_attn.metal
+tests/nemochonk_attn_unit_test.c
+mk/nemochonk_attn.mk
