@@ -6,6 +6,7 @@ Run in a Quench benchmark window with both libraries built by make stage-probe.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -56,11 +57,18 @@ def sample(dev, trials, seed, heads, groups, width, past, rows, bidirectional):
     values = dev.read(target, shape, "uint16")
     assert np.all((values & 0x7f80) != 0x7f80)
     before = [*host_state(), dev.api.stage_thermal()]
-    times = [dev.run_range(first, last) * 1e6 / repeat for _ in range(trials)]
+    wall_us, gpu_us = [], []
+    for _ in range(trials):
+        wall = dev.run_range(first, last)
+        gpu = dev.api.stage_gpu_seconds()
+        if not math.isfinite(gpu) or gpu <= 0:
+            raise RuntimeError("missing Metal GPU timestamps")
+        wall_us.append(wall * 1e6 / repeat)
+        gpu_us.append(gpu * 1e6 / repeat)
     after = [*host_state(), dev.api.stage_thermal()]
-    assert min(times) > 0
-    return dict(repeat=repeat, before=before, after=after, us=times,
-                median_us=statistics.median(times), sha=hashlib.sha256(values.tobytes()).hexdigest())
+    return dict(repeat=repeat, before=before, after=after, wall_us=wall_us, gpu_us=gpu_us,
+                median_wall_us=statistics.median(wall_us), median_gpu_us=statistics.median(gpu_us),
+                sha=hashlib.sha256(values.tobytes()).hexdigest())
 
 
 def main():

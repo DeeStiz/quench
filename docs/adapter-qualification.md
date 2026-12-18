@@ -209,15 +209,15 @@ All 24 runs recorded thermal state 1 at both boundaries. Swap fell from 12,839 t
 
 The installed Qwen3.5 0.8B and 4B models, ACE and NemoChonk all have attention heads with 256 channels. Telling the Metal compiler that each lane has eight values lets it unroll the dot product and value update in `q35_attention`. Other widths keep the runtime loop bounds. Both variants use the same BF16 loads, key order, FP32 online softmax, eight SIMD groups and final merge. The [sparse stage](nemochonk.md#sparse-attention-on-the-m5-max) handles later NemoChonk rows separately.
 
-On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/8ca3e476e3f8adbe87f0a375b3e3d27533e338c6) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each measurement used one warmup submission and the median of 17 GPU samples, repeated with 31 samples to check variability on small dispatches. Each submission repeated the stage six times at 64 rows or fewer, once otherwise. Order alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
+On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/8ca3e476e3f8adbe87f0a375b3e3d27533e338c6) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each shape used one warmup submission and the median of 17 timed submissions. A second series used 31. A submission contains six copies of the stage at 64 rows or fewer and one otherwise. Both times are per dispatch. GPU time comes from Metal command buffer start and end timestamps. Wall time runs from the start of encoding through the completion notification. The order of the two libraries alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
 
-| Causal prefill, 2,048 rows | Control (ms) | Specialized (ms) |
-| --- | ---: | ---: |
-| 8 queries per token, 2 KV heads | 22.09 | 6.05 |
-| 16 queries per token, 4 KV heads | 43.72 | 11.90 |
-| 16 queries per token, 1 KV head | 43.72 | 11.88 |
+| Causal prefill, 2,048 rows | Control GPU (ms) | Specialized GPU (ms) | Control wall (ms) | Specialized wall (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 8 queries per token, 2 KV heads | 21.85 | 5.86 | 22.06 | 6.00 |
+| 16 queries per token, 4 KV heads | 43.48 | 11.69 | 43.71 | 11.88 |
+| 16 queries per token, 1 KV head | 43.50 | 11.69 | 43.74 | 11.90 |
 
-These are stage times from the first series. Across all eleven 256-channel cases with at least 512 query rows the median ratio of candidate to control was 0.274, then 0.272. Small dispatches were less consistent. The 32-channel bidirectional case took 117 vs 43 µs in the first run and 43 vs 42 µs on repeat. The 64-row 8/2 case went from 0.80 to 1.22 times control.
+These medians are from the first series. Across all eleven 256-channel cases with at least 512 query rows, the median ratio of candidate to control GPU time was 0.268, then 0.286. The corresponding wall time ratios were 0.272 and 0.304. The 14 narrower cases retained the runtime loop. Their median GPU time ratios were 1.009 and 1.010. Individual small dispatches varied. For example, the 64-row 8/2 case took 187.46 → 59.20 µs on the GPU in the first run and 50.23 → 58.71 µs on repeat.
 
 Build both checkouts with `make stage-probe build/chat_cli build/quench-generate`. From the candidate, after pausing consumers and draining the service, run the [stage comparison](../tools/qwen35_attention_bench.py) with `baseline` set to the control build directory. For the repeat use `--trials 31` and another output file. For Metal validation use `--small --trials 1` with the API and shader validators enabled.
 
