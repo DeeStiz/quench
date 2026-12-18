@@ -241,7 +241,13 @@ class Safetensors(unittest.TestCase):
         n = struct.unpack("<Q", raw[:8])[0]
         header = json.loads(raw[8:8 + n])
         self.assertEqual(header.pop("__metadata__"), {"format": "quench-nemochonk"})
-        self.assertEqual(set(header), set(tensors))
+        self.assertEqual({k for k in header if not k.startswith("__pad__.")}, set(tensors))
+        # The ranges, padding tensors included, tile the byte buffer with no holes.
+        pos = 0
+        for begin, end in sorted(h["data_offsets"] for h in header.values()):
+            self.assertEqual(begin, pos)
+            pos = end
+        self.assertEqual(8 + n + pos, len(raw))
         for name, (dtype, shape, data) in tensors.items():
             h = header[name]
             self.assertEqual((h["dtype"], h["shape"]), (dtype, shape))
