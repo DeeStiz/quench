@@ -1,8 +1,8 @@
-#!/bin/sh
+#!/bin/bash
 # NemoChonk routed-expert layout spike (docs/nemochonk.md#expert-layout).
 # GPU work: run only inside quench-build gpu --consumers-paused -- ...
 # Usage: tools/nemochonk_expert_layout.sh PYTHON DATA ROUNDS (0: verify only)
-set -eu
+set -euo pipefail
 PY=$1 DATA=$2 ROUNDS=$3
 BIN=build/nemochonk_expert_layout
 OUT=$DATA/../results.jsonl
