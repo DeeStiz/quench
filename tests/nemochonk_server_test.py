@@ -9,7 +9,11 @@ Qwen3-TTS lane), then checks, at temperature 0 unless noted:
   - a chat completion, a streamed one, a two-turn conversation and a tool
     call round trip on NemoChonk, with reasoning and finish reasons;
   - seeded sampling (temperature 0.7) twice gives the same reply;
-  - with --tts: Qwen3-TTS answers 503 while NemoChonk is active;
+  - with --tts: Qwen3-TTS answers beside the primary, the switch to NemoChonk
+    unloads it, it answers 503 while NemoChonk is active and 200 again after
+    switching back;
+  - the LaunchAgent's global flags (--kv-cache nvfp4 among them) leave
+    NemoChonk on BF16 KV;
   - switching back to the primary, and /health.
 Prints time to first token and decode rates from the server's own log lines.
 The live service must be stopped (quench-build gpu does that); logs go to
@@ -70,6 +74,9 @@ def main():
     base = f"http://127.0.0.1:{port}"
     args = [str(REPO / "build/quench-server"), a.primary, "--host", "127.0.0.1", "--port", str(port),
             "--model-name", "primary", "--alt-model", f"{NAME}={a.nemochonk}"]
+    # The LaunchAgent's global flags, so the deploy arguments are what is tested.
+    args += ["--kv-cache", "nvfp4", "--chunk", "2048", "--cache-tokenizers", "--early-prefix-mark",
+             "--compact-opencode-tools"]
     if a.tts:
         args += ["--tts-model", f"qwen3-tts={a.tts}", "--tts-voice", a.tts_voice]
     log_path = out / f"server-{port}.log"
@@ -107,8 +114,22 @@ def main():
     return 1 if failures else 0
 
 
+def speech(v1):
+    req = urllib.request.Request(v1 + "/audio/speech", data=json.dumps(
+        {"model": "qwen3-tts", "input": "Hello there.", "response_format": "b64_json"}).encode(),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return r.status, r.read()[:200]
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()[:600]
+
+
 def run(base, a, log_path):
     v1 = base + "/v1"
+    if a.tts:
+        code, text = speech(v1)
+        check("Qwen3-TTS beside the primary: 200", code == 200, (code, text))
     status, health = get(base + "/health")
     check("/health before", status == 200 and health.get("status") == "ok", health)
     _, models = get(v1 + "/models")
@@ -127,6 +148,12 @@ def run(base, a, log_path):
     check(f"chat completion (switch + load + reply {first_s:.1f} s)",
           status == 200 and "pong" in (m.get("content") or "").lower() and c.get("finish_reason") == "stop"
           and reply.get("model") == NAME, text)
+    if a.tts:
+        check("the switch to NemoChonk unloaded Qwen3-TTS", "unloaded qwen3-tts for a GPU lane" in log_path.read_text())
+    _, models = get(v1 + "/models")
+    entry = next((m for m in models["data"] if m["id"] == NAME), {})
+    check("NemoChonk loaded with BF16 KV despite the global --kv-cache nvfp4",
+          entry.get("quench", {}).get("kv_cache") == "bf16", entry)
     print("  reasoning:", repr((m.get("reasoning_content") or "")[:200]), "content:", repr(m.get("content")), flush=True)
 
     reasoning, content, calls, finish, usage, ttft = stream(v1, dict(body, messages=[
@@ -174,14 +201,7 @@ def run(base, a, log_path):
           and "pong" in ((replies[0].get("message") or {}).get("content") or "").lower(), replies)
 
     if a.tts:
-        req = urllib.request.Request(v1 + "/audio/speech", data=json.dumps(
-            {"model": "qwen3-tts", "input": "Hello there.", "response_format": "b64_json"}).encode(),
-            headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=300) as r:
-                code, text = r.status, r.read()[:300]
-        except urllib.error.HTTPError as e:
-            code, text = e.code, e.read()[:600]
+        code, text = speech(v1)
         check("Qwen3-TTS beside NemoChonk: 503", code == 503, (code, text))
         print("  tts:", code, text[:300], flush=True)
 
@@ -192,6 +212,9 @@ def run(base, a, log_path):
     c = json.loads(text)["choices"][0] if status == 200 else {}
     check(f"switch back to the primary ({time.time() - t:.1f} s)",
           status == 200 and "pong" in ((c.get("message") or {}).get("content") or "").lower(), text)
+    if a.tts:
+        code, text = speech(v1)
+        check("Qwen3-TTS beside the primary again: 200", code == 200, (code, text))
     status, health = get(base + "/health")
     check("/health after", status == 200 and health.get("status") == "ok", health)
 

@@ -33,6 +33,7 @@ Test tooling only; not on the engine path.
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -123,6 +124,33 @@ def cmd_engine(a):
     print(json.dumps({k: v for k, v in out.items() if k != "runs"}))
     for tag, r in out["runs"].items():
         print(tag, r["generated"], r["chunks"], round(r["first_id_s"], 3), round(r["decode_s"], 3), r["scratch"])
+    return 0
+
+
+def cmd_engine_taps(a):
+    """GPU, after the gates: the decode path's taps at the last prompt row, and
+    quench-generate's speed on the same prompt (docs/nemochonk.md)."""
+    with open(os.path.join(a.dir, "prompts.json")) as f:
+        p = json.load(f)
+    assert p["sha256"] == PROMPT_SHA, "rerun the prompts phase"
+    cli = G.Cli(a.cli)
+    cli({"open": {"model": a.converted, "metallib": a.metallib, "capacity": 65536, "chunk": 2048}})
+    # Prefill all but the last prompt ID, then force it: the decode graph runs
+    # position 3,583, the row the oracle saved.
+    r = cli({"ids": p["long"][:-1], "max_tokens": 2, "force": [p["long"][-1]], "taps": [0],
+             "dump": os.path.join(a.dir, "long-dectaps")})
+    print("decode taps: out", r["out"])
+    cli.close()
+    gen = os.path.join(os.path.dirname(a.cli), "quench-generate")
+    for run in range(2):
+        t = time.time()
+        g = subprocess.run([gen, a.converted, "--ids-stdin", "--tokens", str(STEPS), "--chunk", "2048",
+                            "--metallib", a.metallib], input=json.dumps(p["long"]),
+                           capture_output=True, text=True)
+        with open(os.path.join(a.dir, f"generate-{run}.log"), "w") as f:
+            f.write(g.stdout + g.stderr)
+        print(f"quench-generate run {run}: exit {g.returncode} in {time.time() - t:.1f} s")
+        print("\n".join(x for x in (g.stdout + g.stderr).splitlines() if x.strip())[-1500:])
     return 0
 
 
@@ -261,7 +289,8 @@ def cmd_compare(a):
 
 
     # Block-level look at the last prompt row (position 3,583): the engine's
-    # taps against the sparse and dense oracles. Reported, not gated.
+    # taps (prefill, and with the engine-taps phase decode) against the sparse
+    # and dense oracles. Reported, not gated.
     taps_path = os.path.join(a.dir, "long-taps.taps")
     otaps = os.path.join(a.dir, "oracle-taps.npz")
     blocks_report = []
@@ -275,6 +304,9 @@ def cmd_compare(a):
         def rel(x, y):  # RMS of the difference over the RMS of the oracle's row
             return float(np.linalg.norm(x - y) / np.linalg.norm(y))
 
+        dec_path = os.path.join(a.dir, "long-dectaps.taps")
+        dec = (np.fromfile(dec_path, np.uint16).view(np.float32).reshape(len(meta["blocks"]), -1)
+               if os.path.exists(dec_path) else None)
         for b, blk in enumerate(meta["blocks"]):
             e_s, sp = taps[b][:S], ot["streams-long"][b]
             line = dict(block=b, kind=blk["mixer"] + ("+" + blk["ffn"] if blk["ffn"] else ""),
@@ -282,6 +314,10 @@ def cmd_compare(a):
             if "streams-long-dense" in ot.files:
                 dn = ot["streams-long-dense"][b]
                 line.update(engine_dense=round(rel(e_s, dn), 5), sparse_dense=round(rel(sp, dn), 5))
+                if dec is not None:
+                    line.update(decode_sparse=round(rel(dec[b][:S], sp), 5),
+                                decode_dense=round(rel(dec[b][:S], dn), 5),
+                                decode_prefill=round(rel(dec[b][:S], e_s), 5))
             blocks_report.append(line)
             if blk["mixer"] != "gdp" or b == len(meta["blocks"]) - 1:
                 print("REPORT streams " + json.dumps(line))
@@ -298,7 +334,7 @@ def cmd_compare(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("phase", choices=("prompts", "engine", "oracle", "compare"))
+    ap.add_argument("phase", choices=("prompts", "engine", "engine-taps", "oracle", "compare"))
     ap.add_argument("--dir", default=os.path.join(REPO, "build", "nemochonk-long-gates"))
     ap.add_argument("--converted", default=G.CONVERTED)
     ap.add_argument("--model", default=G.ORIGINAL, help="the original checkpoint (the oracle's configuration)")
@@ -307,7 +343,8 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--no-dense", action="store_true", help="skip the dense diagnostic variant")
     a = ap.parse_args(argv)
-    return {"prompts": cmd_prompts, "engine": cmd_engine, "oracle": cmd_oracle, "compare": cmd_compare}[a.phase](a)
+    return {"prompts": cmd_prompts, "engine": cmd_engine, "engine-taps": cmd_engine_taps, "oracle": cmd_oracle,
+            "compare": cmd_compare}[a.phase](a)
 
 
 if __name__ == "__main__":

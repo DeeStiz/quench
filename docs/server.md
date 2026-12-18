@@ -356,8 +356,8 @@ The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk
 - **Limits.**
   - No prefix reuse or parking: every request prefills its whole prompt at about 570 IDs/s, and `cached_tokens` is 0.
   - No MTP or drafts, and no image input.
-  - Sampling (default temperature 0.7, top-p 0.95) runs on the host at 29–30 IDs/s. Greedy (`"temperature": 0`) decodes at 83–88 IDs/s on short prompts.
-- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 ("needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB"). Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first.
+  - Sampling (default temperature 0.7, top-p 0.95) runs on the host at 29–30 IDs/s. Greedy (`"temperature": 0`) decodes at 84–89 IDs/s on short prompts and 63–66 IDs/s at 2,048–8,192 positions.
+- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 ("needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB"). Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first, and Qwen3-TTS answers again once the primary is back (all seen in `tests/nemochonk_server_test.py --tts`).
 
 ## Request queue
 

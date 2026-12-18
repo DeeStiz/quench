@@ -1153,27 +1153,45 @@ Below 2,048 positions the indexer selects every key, so the gates above never ru
 | Top-1 ≥ 95% | pass, 97.7% (125/128; greedy prefix 1) |
 | Every disagreement a near tie (oracle gap < 1.5 logits, engine margin ≤ 0.25) | pass; steps 1, 50 and 123, worst oracle gap 0.026, worst engine margin 0.125 |
 | Reset: a short prompt after the long request repeats its IDs and logits bit for bit | pass |
-| Prompt split at 1,024 and 3,000 (three chunks) against chunks of 2,048: KL ≤ 0.01, same argmax | pass, identical bits |
-| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax | pass, KL 4.9e-7, largest logit difference 0.28 |
+| Prompt split at 1,024 and 3,000 (three chunks) against chunks of 2,048: KL ≤ 0.01, same argmax or an engine tie within 0.25 | pass, identical bits |
+| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax or an engine tie within 0.25 | pass, KL 4.9e-7, same argmax, largest logit difference 0.28 |
 | Negative control, the oracle one position later: fails mean KL by 10× and top-1 | pass (fails as it should), KL 9.25, top-1 0% |
 | Selection: engine closer to the sparse oracle than the dense one, when dense is ≥ KL 0.01 from sparse | not applied: dense is KL 0.0022 from sparse |
 
 **The logits barely see the selection.** On this prompt the dense oracle is KL 0.0022 from the sparse one, with 94.5% top-1 agreement. That is about the engine's own distance from the sparse oracle (0.0023). The engine is 0.0029 from the dense one, slightly farther, but the difference is inside the noise, so the gate was not applied. A logit-level pass therefore does not show that the engine selects the right keys. It does show that sparse decoding past 2,048 positions keeps the oracle's output.
 
-**Block-level evidence (reported, not gated).** The engine's per-block taps of the last prompt row (position 3,583, prefilled in the second chunk) were compared with both oracles. The number is the RMS of the difference over the RMS of the oracle's row:
+Position by position, the logits do not settle it either:
 
-| Block | Engine vs sparse | Engine vs dense | Sparse vs dense |
-| ---: | ---: | ---: | ---: |
-| 3 (attention) | 0.0034 | 0.0036 | 0.0012 |
-| 7 (attention) | 0.0036 | 0.0068 | 0.0058 |
-| 12 (attention) | 0.0051 | 0.0081 | 0.0067 |
-| 17 (attention) | 0.0162 | 0.0229 | 0.0178 |
-| 22 (attention) | 0.084 | 0.087 | 0.031 |
-| 39 (last) | 0.061 | 0.055 | 0.055 |
+- **Closer per position.** The engine is closer to the sparse oracle at 71 of 128 positions.
+- **Where the oracles differ most.** Over the 16 positions where sparse and dense differ most, its mean KL is 0.0047 to sparse and 0.0077 to dense.
+- **Where the argmaxes differ** (steps 1, 50, 58, 68, 82, 87 and 123), the engine chose the sparse oracle's token four times and the dense oracle's three times.
+- **The three disagreements.** The engine's three disagreements with the sparse oracle (steps 1, 50 and 123) are all among the positions where dense attention flips the sparse oracle's near tie.
 
-At blocks 7, 12 and 17, where sparse and dense differ by more than the engine's rounding, the engine sits with the sparse oracle. From block 22 on, routing near ties move every path by 6–9%, and the comparison says nothing. This is one row of one prompt.
+**Block-level evidence (reported, not gated).** The engine's per-block taps at position 3,583, the last prompt row, were compared with both oracles. Two engine paths were tapped:
 
-**Cost.** The engine phase took one GPU window (open 8.9 s, the 3,584-ID prefill 6.3 s, 128 IDs in 2.0 s). The oracle ran both variants over 3,711 positions in 715 s (6 threads, `nice -n 10`), with a peak footprint of 6.4 GiB. The live server's `/health` was `ok` after the window.
+- **Prefill:** the row prefilled in the second chunk.
+- **Decode:** the prompt less its last ID prefilled, then that ID forced through one decode graph (the `engine-taps` phase).
+
+The number is the RMS of the difference over the RMS of the oracle's row:
+
+| Block (attention unless noted) | Prefill vs sparse | Prefill vs dense | Decode vs sparse | Decode vs dense | Sparse vs dense |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 0.0034 | 0.0036 | 0.0034 | 0.0036 | 0.0012 |
+| 7 | 0.0036 | 0.0068 | 0.0034 | 0.0067 | 0.0058 |
+| 12 | 0.0051 | 0.0081 | 0.0048 | 0.0078 | 0.0067 |
+| 17 | 0.016 | 0.023 | 0.016 | 0.023 | 0.018 |
+| 22 | 0.084 | 0.087 | 0.025 | 0.035 | 0.031 |
+| 27 | 0.079 | 0.080 | 0.065 | 0.034 | 0.070 |
+| 32 | 0.067 | 0.064 | 0.055 | 0.038 | 0.062 |
+| 36 | 0.070 | 0.059 | 0.061 | 0.043 | 0.065 |
+| 39 (last, GDP + dense) | 0.061 | 0.055 | 0.095 | 0.089 | 0.055 |
+
+- **Blocks 7, 12 and 17.** Here sparse and dense differ by more than the engine's rounding (block 3's 0.0034 against 0.0012). Both engine paths sit with the sparse oracle, at about half the distance.
+- **Blocks 22–39.** Routing near ties move every path by 3–9%: decode and prefill differ from each other by 5–8% there. These blocks say nothing about the selection: decode is closer to dense at 27–36, and prefill at 32–39.
+
+This is one row of one prompt.
+
+**Cost.** The engine phase took one GPU window (open 8.9 s, the 3,584-ID prefill 6.3 s, 128 IDs in 2.0 s), and the decode taps a second. The oracle ran both variants over 3,711 positions in 715 s (6 threads, `nice -n 10`), with a peak footprint of 6.4 GiB. The live server's `/health` was `ok` after the window.
 
 ### Speed
 
@@ -1186,7 +1204,17 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 | 2,048 | 1 | 3.31 | 618 | 34.3 † | 3 |
 | 8,192 | 4 | 17.44 | 470 † | 36.6 † | 6 |
 
-† Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block); the [long-context gates](#long-context-gates-past-2048-positions) cover it. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
+† Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block); the [long-context gates](#long-context-gates-past-2048-positions) cover it.
+
+**Rerun, December 18 (thermal state 1).** The same build, with prompts cut from or repeating the long-context gates' 3,584 IDs, two fresh processes each:
+
+| Prompt IDs | Decode IDs | Chunks | First ID (s) | Decode (IDs/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 64 | 1 | 3.29 | 66.1–66.4 |
+| 3,584 | 128 | 2 | 6.28–6.57 | 65.7–66.2 |
+| 8,192 | 64 | 4 | 16.0–19.2 | 63.3–63.8 |
+
+The 34.3 and 36.6 IDs/s in the table above were not reproduced, and the cause was not found. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
 ### Memory
 
@@ -1204,11 +1232,11 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 ### Not verified
 
-- The indexer's key selection at the logit level. Past 2,048 positions the logits pass every gate, but on the tested prompt dense attention is only KL 0.0022 from sparse. Only the block-level look at one row ([long-context gates](#long-context-gates-past-2048-positions)) favours the sparse oracle.
+- The indexer's key selection at the logit level. Past 2,048 positions the logits pass every gate, but on the tested prompt dense attention is only KL 0.0022 from sparse. Only the block-level look at one row ([long-context gates](#long-context-gates-past-2048-positions)) favours the sparse oracle, for both prefill and decode, at blocks 7–17.
 - Past 2,048 positions: more than one prompt, and positions past 3,711.
 - The MTP rollback hooks at the engine level.
 - Host sampling against an oracle. It is seeded and repeatable through the server, but its distribution was not checked.
-- Qwen3-TTS unloading on a live switch to NemoChonk (checked only as a plan decision), and NemoChonk in the live LaunchAgent's full model list.
+- NemoChonk in the live LaunchAgent's full model list. The private server ran only the primary, NemoChonk and Qwen3-TTS, so the image and Decision lanes were not exercised while NemoChonk is active.
 - The `force` option of `build/qwen35_cli`, which the gates do not use.
 - Contexts longer than 8,192 (speed and memory only up to 8,192; logits only up to 3,711).
 
@@ -1242,7 +1270,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 - **No prefix reuse or parking.** Each request zeroes the GDP state and prefills its whole prompt. A second turn costs a full prefill (about 570 IDs/s, so roughly 1.8 s per 1,000 IDs of history), and `cached_tokens` is always 0. Reuse would need GDP state snapshots at chunk boundaries, as Nemotron-H and Qwen3.5 keep them. The engine has none.
 - **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. It is seeded and repeats exactly with the same seed, but decodes at 29–30 IDs/s against 83–88 greedy.
 - **Refused.** Image input, MTP and drafts.
-- **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 from the voice lane's own headroom check: "Qwen3-TTS needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB". The error's `type` is `invalid_request_error`, as for other lane 503s. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks that decision without a GPU; it was not run live.
+- **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 from the voice lane's own headroom check: "Qwen3-TTS needs 4.26 GiB of GPU memory; this process already holds 35.20 of 37.44 GiB". The error's `type` is `invalid_request_error`. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks the first decision without a GPU, and the GPU test saw the unload. Qwen3-TTS answers again after a switch back to the primary.
 
 ### Checks
 
@@ -1254,20 +1282,24 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   All 30 checks pass.
 - **`make provider-policy-test`** also asserts the row's lack of reuse and parking, its thinking and tool flags, and that it has no reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
-- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`. All checks passed on December 18, 2026:
+- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, under the LaunchAgent's global flags. All checks passed in two runs on December 18, 2026; the second run added the TTS and flag rows:
 
 | Check (temperature 0, effort low) | Result |
 | --- | --- |
-| Switch, load and "Reply with exactly: pong" | `pong`, finish stop, 9.7 s including the 7–9 s load |
+| Switch, load and "Reply with exactly: pong" | `pong`, finish stop, 9.2–9.7 s; the server logged the switch at 9.29 s (engine open 8.60 s, close 0.11 s) |
 | Streamed "What is 17 times 24?" | `408`, 27 IDs, first delta 0.10 s |
 | Two turns (system, a stated favourite colour, then the question) | `teal`; turn 2 re-prefilled all 92 IDs, first delta 0.21 s |
 | Tool call and round trip (`lookup_color`) | `lookup_color({"item_id": 17})`, then `teal` |
 | Seeded sampling, temperature 0.7, twice | the same reply, `pong` |
+| Qwen3-TTS under the primary, before NemoChonk | 200 |
+| The switch to NemoChonk | logged "unloaded qwen3-tts for a GPU lane" |
+| The catalog entry under the LaunchAgent's global flags (`--kv-cache nvfp4`, `--chunk 2048` and the rest) | `kv_cache` `bf16` |
 | Qwen3-TTS while NemoChonk is active | 503, as above |
-| Switch back to the primary | `pong` in 5.5 s |
+| Switch back to the primary | `pong` in 5.4–5.5 s (switch 5.38 s) |
+| Qwen3-TTS under the primary again | 200 |
 | `/health` before and after | `ok` |
 
-Server log, prompt IDs → first token, decode: 20 → 0.09 s, 84 IDs/s; 92 → 0.19 s, 84; 127 → 0.26 s, 89; sampled 20 → 0.09 s, 29–30. Over the long gates' engine run, 128 IDs decoded from position 3,584 took 2.02 s (63 IDs/s, `qwen35_cli`, capacity 65,536). That is faster than the 34–37 IDs/s `quench-generate` measured past 2,048 in the [speed table](#speed). The difference was not investigated.
+Server log, prompt IDs → first token, decode: 20 → 0.08–0.09 s, 84–85 IDs/s; 92 → 0.19 s, 85; 127 → 0.26 s, 87–89; sampled 20 → 0.09 s, 29–30. For long prompts see the [speed rerun](#speed): 66 IDs/s decode at 2,048–3,711 positions and 63 past 8,192; first ID 6.3 s at 3,584 IDs.
 
 ### Deploying
 
