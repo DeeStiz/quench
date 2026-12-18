@@ -747,13 +747,165 @@ The replays repeat the same rows, so in decode the same ten experts stay warm. E
   - Decode and MTP verify (up to 8 rows) use `NCM_DECODE`, longer chunks `NCM_PREFILL`. The block has no state, so rollback needs nothing.
 - **Memory plan.** `ncm_scratch_size` gives the scratch. At a 2,048-row chunk the grouped buffers dominate: 28,672 packed rows, with a hidden layer of 224 MiB, outputs of 84 MiB and gathered latents of 42 MiB; 424 MiB in all (181 MiB at 512 rows). `src/plan_mistral5.c` should take these numbers when the adapter lands. Decode scratch at 8 rows is 2.0 MiB.
 
+## Wide residual on Metal (`src/nemochonk_residual.*`)
+
+Step 5 of [Next: Metal](#next-metal). These are the residual-stream kernels, their Metal-free emit helpers and `ncr_emit_block`, which wires one block of the merged GDP, attention and MoE emitters (and a dense FFN) to the three streams. They are not yet wired into a NemoChonk engine. "Matches" below means agreement with Quench's own Python oracle (`tools/nemochonk_reference.py`), not with Mistral's implementation.
+
+### Kernels
+
+| Op | Work | Grid |
+| --- | --- | --- |
+| `ncr_embed` | the affine embedding row (4 or 8 bits, group 64) as `fma(code, scale, bias)` in F32, copied into each of the three streams | (dim / 256, rows), 256 |
+| `ncm_read_norm` (reused from the MoE) | a branch's reader: `Σ sigmoid(read_s) · stream_s`, RMSNorm times the norm weight, BF16 | (1, rows), 256 |
+| `ncr_write` | `dst_s = (1 − 0.1 · sigmoid(−retention_s)) · src_s + 2 · sigmoid(write_s) · u`, `u` BF16 or F32; `dst` may be `src` | (dim / 256, rows), 256 |
+| `ncr_readout` | the readout's read in F32 (before the final norm) and its RMSNorm in BF16, the head's input | (1, rows), 256 |
+| dense FFN (`ncr_emit_dense`) | `w1`, `ncm_act`, `w2` (q4g64): `q35_affine_linear` up to 8 rows, `affine_staged_q4` above | as the MoE's shared expert |
+
+The read, write and retention logits are F32 `[3]` (the converter widens the stored BF16), the norms BF16. The streams stay F32 throughout.
+
+### Block contracts
+
+| Part | Input | Output |
+| --- | --- | --- |
+| GDP or attention mixer | `x` BF16 `[rows, dim]` = reader on the block input (`attention_connection`, `attention_norm`) | BF16 `[rows, dim]`, then `ncr_write` |
+| Dense FFN | `x` BF16 `[rows16, dim]` = reader on the streams after the mixer's write (`ffn_connection`, `ffn_norm`) | BF16 `[rows16, dim]`, then `ncr_write` |
+| MoE | the F32 streams at the block input (shortcut reader) and after the mixer's write (`ffn_connection` reader), two buffers | F32 `[rows, dim]`, routed + shared, then `ncr_write` |
+
+- **Two stream buffers.** The block's input and output are in buffer A. In a MoE block the mixer writes A into the second buffer B, because the shortcut reader still needs A, and the MoE writes B back into A. Other blocks write A in place.
+- **One reader for the MoE's FFN connection.** `ncr_emit_block` passes the block's `ffn_connection` logits and `ffn_norm` to `ncm_emit_block` in place of `ncm_weights.ffn_read` and `ffn_norm`, so each connection is given once.
+- **Modes.** `NCR_PREFILL` (any rows), `NCR_DECODE` (1 to 8 rows), and `NCR_DECODE | NCR_CAPTURE` for an MTP verify batch (the GDP mixer writes per-row checkpoints). Attention takes `pos0` in every mode.
+- **Ops per block** (`ncr_block_ops`): 12 for GDP alone, 17 with a dense FFN, 26 (prefill 28) for GDP + MoE, 23 (prefill 25) for attention + MoE up to 2,048 positions and 28 (30) past them.
+
+### Checks
+
+```
+make nemochonk-residual-unit-test       # model-free; part of portable-test
+make nemochonk-residual-fixture         # CPU: the oracle over 40 blocks on 512 IDs, then blocks 0-4 requantised; about 3.5 minutes, writes 3.3 GB
+quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
+```
+
+**Unit test.** Checks the dimensions and refusals, the buffer sizes, the signature table against the `.metal` source, each residual op's buffers and parameters, the dense FFN in both modes, and the op list of every block shape in prefill, decode and capture. It also checks the stream wiring (which buffer each reader reads and each writer writes) and that every writer is ordered after its update and before the next op on the streams it wrote. It passes on Linux under `make portable-test`.
+
+**Fixture.** `tools/nemochonk_residual_fixture.py`, on the MoE fixture's 512 IDs:
+1. Runs the oracle unchanged over all 40 blocks with the checkpoint's weights (101 s, 40.5 GiB read). It saves the final streams, the readout before and after the final norm, and two of the oracle's own stream writes (block 0's mixer write, block 3's MoE write).
+2. Requantises blocks 0 to 4 (GDP + dense, GDP + dense, GDP, attention + MoE, GDP + MoE) and the embedding rows of the prompt's IDs as the earlier fixtures do:
+   - q4g64 and q8g64 matrices dequantised as the projection kernels do, `bf16(fma(code, scale, bias))`;
+   - the router gate and the routed experts (ID mod 3 at 2, 3 or 4 bits) and the embedding dequantised exactly.
+3. Reruns the five blocks as one chain from the embedding with the oracle's own pieces in `run_blocks`' order. It rounds to BF16 what the kernels store in BF16 between kernels at block level: every reader's output, the mixer's output, the dense FFN's output, and the MoE's routed and shared parts before their F32 sum.
+4. Self-check: the same composition without the rounding, on the checkpoint's weights, reproduces `run_blocks`' streams after each of the five blocks bit for bit (difference 0).
+
+**GPU results** (M5 Max; max |Metal − oracle| / max |oracle|; every block fed the previous block's Metal output):
+
+| Check | Worst | Gate |
+| --- | ---: | ---: |
+| `ncr_write` on the oracle's two writes, F32 update; BF16 update, in place | 1e-8 to 7e-8 | 1e-6 |
+| `ncr_readout` on the oracle's final streams (values up to 1,661): before the norm; normed | same bits (`np.array_equal`); 0.19% | 1e-6; 0.5% |
+| `ncr_embed` | same bits as the exact dequantisation | exact |
+| MoE routing, prefill: rows whose top 10 differs | block 3: 19 of 512, oracle margins up to 7.7e-4; block 4: 30, up to 1.6e-3; each differs by one expert | at most 10% of rows, margins under 2e-3 |
+| Prefill streams after each block, rows routed alike (493 and 465 rows in blocks 3 and 4) | 0.38–0.41% | 1% |
+| Prefill increments (streams after − before), rows routed alike | 0.12–0.73% | 1% |
+| Prefill, all rows: streams; increments | 1.02%; 2.6% (block 4) | 2%; 4% |
+| Decode, 16 rows of prefill then one row a step, every block's streams read: routing | 14 and 30 rows differ, margins up to 1.6e-3 | as prefill |
+| Decode, rows routed alike: streams; increments | 0.36–0.41%; 0.12–0.51% | 1%; 1% |
+| Decode, all rows: streams; increments | 1.00%; 2.6% | 2%; 4% |
+| Prefill in one command buffer, split 200 + 312, decode with each step in one command buffer | same bits as one command buffer a block | exact |
+| MTP-shaped rollback at 200: a captured four-row verify with two foreign drafts, two accepted, the four GDP layers restored, then 38 single steps | same bits as the uninterrupted run, verify rows included | exact |
+| The same rows against the oracle, rows routed alike | 0.22% | 1% |
+| Readout of the chain's last streams: before the norm; normed | 0.39%; 0.37% (rows routed alike); 0.99%; 0.58% (all rows) | 1% rows routed alike, 2% all |
+| Negative control: retention logits negated | block 0's increment 5.7%, streams after block 4 12.6% | must fail 4% and 2% |
+| Negative control: the MoE shortcut reading the streams after the mixer's write | block 3 moves 329 of 512 rows (127 with margins over 2e-3); increment on the rest 1.23% | must fail the routing gate (51 rows) and 1% |
+
+- **Routing near-ties.** The chain's router sees inputs that already carry three blocks' BF16 noise (0.4% of the streams), so its near-ties are wider than the MoE test's teacher-forced 1e-4. Every differing row swaps exactly one expert. The margin bound is weak on its own: 53% (block 3) and 66% (block 4) of the rows have oracle margins under 2e-3 (19% and 28% under 5e-4), so the binding routing gate is the share of rows (3.7–5.9% measured, 10% allowed). Across 28 MoE layers a full-stack comparison will not be row-exact; the engine's acceptance needs routing-aware or logit-level gates. A row whose top 10 differs changes its update by up to 2.6% of the block's largest increment. Excluding those rows, the MoE blocks 3 and 4 stay within 0.43% and 0.52% (increment) and 0.41% (streams). Through block 4's GDP state they also reach later rows, which stay inside the 1% gate.
+- **Error sources.** Each block's increment error on rows routed alike (0.12–0.73%) is near the level each kernel family reached alone (GDP 0.47%, attention 0.31%, MoE 0.44%); block 1's 0.73% is above all three, which is the dense FFN on BF16 input carrying block 0's error (the dense FFN has no separate check). `ncr_write` and `ncr_readout` agree with the oracle to F32 rounding.
+- **Decode against prefill** (not gated): 0.51% on the final streams.
+- **Gap to the checkpoint's own weights** (not gated): 4.7–8.5% of the streams' largest value after blocks 0 to 4. This is the requantisation (a third of the experts at 2 bits), not a kernel error.
+- **Timing (not tuned).** Prefill of 512 rows: 18–25 ms a block. Decode: a median of 1.57 ms a token for the embedding and five blocks in one command buffer (1.51–1.73 ms over two runs).
+
+### Tried and dropped
+
+- **In-place writes for every block.** A MoE block's shortcut reader reads the block input after the mixer has written, so the mixer's write needs a second buffer there; other blocks keep writing in place. The alternative, running the shortcut reader before the mixer, would split `ncm_emit_block`.
+- **A separate F32 reader kernel.** `ncm_read_norm` already computes the read and the norm the mixers need. Only the readout needs the F32 read as well, so `ncr_readout` writes both.
+- **Streams and increments over all rows at 1% and 2%.** The first GPU run failed block 4 at 1.02% (streams) and 2.6% (increment). In block 4 every row with an increment error over 0.52% has a top 10 that differs from the oracle's at a near-tie (oracle margins up to 1.6e-3, where the MoE test's teacher-forced rows only reached 1e-4). The gates are now 1% on the rows routed alike, plus 2% and 4% on all rows, with the differing rows gated as near-ties.
+- **Negative control gate of 10 times the tolerance on the retention sign.** Negating the retention logits moves block 0's increment by 5.7% and the streams after block 4 by 12.6%: the sign error moves a stream by at most a tenth of its value a write (`max_forget`), and the real retention already keeps 0.93–1.0. The gate is now that the control fails the loosest gates the real path passes (4% and 2%).
+- **A near-tie band of 5e-3.** It covered 81% (block 3) and 85% (block 4) of the rows, so it did not separate ties from real routing changes; it is now 2e-3, just above the largest margin that differed (1.6e-3).
+- **The shortcut control gated on all rows' increment at 2%.** The wrong wiring moved block 3's increment by 1.5%, under that gate. Routing catches it (329 rows moved against a limit of 51); the increment on the rows still routed alike (1.23% against 1%) is a thin second margin.
+- **Not tried.** Fusing the writer into the preceding kernel (`wo`, `ncm_add`), or the readers into the following projection. Each writer and reader reads and writes the 36 KiB of streams a row.
+
+## Engine assembly
+
+A plan for the adapter, from the merged emitters. Nothing below runs as an engine yet; buffer sizes come from `ncr_/ncg_/nca_/ncm_scratch_size` (computed through `build/stage_device.dylib`, no GPU), not from prose.
+
+### Per-token op list
+
+One decode token at position p, one command buffer:
+
+1. `ncr_embed`: the token's q4g64 embedding row into all three streams of A.
+2. For each of the 40 blocks, `ncr_emit_block` (one reader, the mixer, one writer, then the FFN's reader, body and writer):
+
+| Blocks | Count | Ops (decode) | Ops (prefill) |
+| --- | ---: | ---: | ---: |
+| GDP only (2, 6, 11, 16, 21, 26, 31, 35: the GDP just before each attention block) | 8 | 12 | 12 |
+| GDP + dense (0, 1, 38, 39) | 4 | 17 | 17 |
+| GDP + MoE | 20 | 26 | 28 |
+| attention + MoE (3, 7, 12, 17, 22, 27, 32, 36) | 8 | 23 (≤ 2,048 positions), 28 past | 25, 30 past |
+
+3. `ncr_readout`: the readout in F32 (kept for the MTP head) and its RMSNorm in BF16.
+4. The head (q6g64, 262,144 × 3,072). `q35_affine_linear` takes only 4 and 8 bits, so the head needs a 6-bit decode path (`affine_projection` and `staged` read 6-bit codes); unbuilt.
+5. Sampling (existing argmax and top-p kernels).
+
+That is 868 ops a token up to 2,048 positions and 908 past it, plus the embedding, readout, head and sampler. Prefill runs the same list per chunk with the prefill kernels; only the last row needs the readout and head (every row's readout if the MTP head needs the prompt's hidden states for its own cache; not settled).
+
+### Buffers
+
+| Buffer | Shape | At a 2,048-row chunk | Decode (8 rows) |
+| --- | --- | ---: | ---: |
+| Streams A (block input and output) | F32 [rows, 3, 3,072] | 72 MiB | 0.28 MiB |
+| Streams B (`alt`: the mixer's write in MoE blocks) | same | 72 MiB | 0.28 MiB |
+| Residual scratch: `x`, `mix` (BF16), `upd` (F32), dense hidden and output (BF16) | | 108 MiB | 0.75 MiB |
+| GDP scratch (qkv, gates, z, conv out, y, normed) | | 156 MiB | 0.61 MiB |
+| Attention scratch (q, indexer, scores F32 [rows, pos0 + rows], selection, output) | | 78.5 MiB at 0, 574.5 MiB at 65,536, 1,086.5 MiB at 131,072 | 4.2 MiB at 131,072 |
+| MoE scratch (`ncm_scratch_size`) | | 424 MiB | 2.0 MiB |
+| Logits, one row | F32 [262,144] | 1 MiB | 8 MiB |
+
+The three families' scratch can share one arena: within a block the mixer's last op (`wo`) and the MoE's first (`ncm_read_norm`) are separated by the writer, and every writer is preceded by a barrier (the unit test checks it). Suballocated buffers with different handles hide their aliasing from `qd_plan_ops`, so the arena must keep that barrier or tell the planner. The dense FFN uses the residual scratch only.
+
+Live state: GDP state and conv window 27.1 MiB (32 layers), attention caches 1,156 bytes a position and layer (8 layers, plus the MTP layer's own).
+
+### MTP verify and rollback, per block type
+
+| Block part | On a verify batch (1 + depth rows, `NCR_DECODE \| NCR_CAPTURE`) | On rejection (a accepted) |
+| --- | --- | --- |
+| GDP mixer (32) | `ncg_conv` and `ncg_decode` write the conv window and state after every row: 867 KiB a row and layer, 108.4 MiB for four rows over 32 layers | `ncg_emit_restore(a)` per GDP layer (two copies each, 64 in one command buffer); nothing when every row is accepted |
+| Attention (8) | the caches are written at `pos0 ..` | none: the next call passes `pos0` = the accepted length and overwrites the rejected rows |
+| MoE, dense FFN | stateless | none |
+| Residual streams, readout | per-call scratch | none |
+| MTP head | its own attention cache, as above; it reads the main model's last hidden state (`target_activation_layers` −1): `ncr_readout`'s F32 output or its normed BF16, not settled | its cache's length |
+
+The GPU test below checks this on blocks 0 to 4: a captured four-row verify with two rejected drafts, then the GDP layers restored, gives the uninterrupted run's streams.
+
+### Memory against `src/plan_mistral5.c`
+
+At capacity 65,536 and a 2,048-row chunk, `build/quench check ~/models/NemoChonk… --expert-bits 2.87 --rest-bits 4.5` plans 0.94 GiB (963 MiB) of scratch and 0.03 GiB of state (36.43 GiB in all with MTP and vision, 1.0 GiB left). The planner takes the streams in and out (144 MiB) plus the largest working set of its own estimates (attention with the indexer, 818 MiB) and one row of logits.
+
+| Item | Planner | From the emitters | Difference |
+| --- | ---: | ---: | ---: |
+| Streams in and out | 144 MiB | 144 MiB | 0 |
+| Residual scratch (`x`, `mix`, `upd`, dense hidden and output) | not counted | 108 MiB | +108 MiB |
+| Largest family working set | attention 818 MiB (GDP 144, MoE 704) | attention 574.5 MiB (GDP 156, MoE 424) | −243.5 MiB |
+| Logits | 1 MiB | 1 MiB | 0 |
+| **Scratch** | **963 MiB** | **827.5 MiB** | **−135.5 MiB** |
+| GDP verify checkpoints, depth-3 MTP | not counted | 108.4 MiB | +108.4 MiB |
+| **Scratch and state** | **990 MiB** | **963 MiB** | **−27 MiB** |
+
+So the plan's total holds to within 0.03 GiB, but for the wrong reasons: it overcounts the MoE (each token's ten experts at their full hidden width in F32, where the kernels group rows in BF16) and the indexer, and leaves out the residual scratch and the verify checkpoints. `src/plan_mistral5.c` should take these figures from the scratch-size functions when the adapter lands; this change does not edit it. At 131,072 positions the attention scores alone are 1 GiB a 2,048-row chunk, so the chunk must shrink deep in the context or the scores be tiled (as [sparse attention](#sparse-attention-on-metal-srcnemochonk_attn) notes).
+
 ## Next: Metal
 
 1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, widths read from `tools/nemochonk_alloc_ks33mg.json` or the owner's alternative, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer in the pinned [expert layout](#expert-layout). It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
 2. **GDP mixer:** done as kernels; see [GDP mixer on Metal](#gdp-mixer-on-metal-srcnemochonk_gdp). Still to do: wiring it into the engine.
 3. **Sparse attention:** done as kernels; see [sparse attention on Metal](#sparse-attention-on-metal-srcnemochonk_attn). Still to do: wiring it into the engine.
 4. **Latent MoE:** done as kernels; see [Latent MoE on Metal](#latent-moe-on-metal-srcnemochonk_moe). Still to do: wiring it into the engine.
-5. **Wide residual:** three streams with per-branch read logits, retention and write logits, and the readout before the final norm.
+5. **Wide residual:** done as kernels and a block assembly, checked over blocks 0 to 4 chained; see [wide residual on Metal](#wide-residual-on-metal-srcnemochonk_residual) and the [engine assembly](#engine-assembly) plan. Still to do: the adapter.
 6. **MTP head** (depth 3 in `params.json`), then the vision encoder.
 
 Check each kernel against the [Python oracle](#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.
