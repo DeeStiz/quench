@@ -38,3 +38,10 @@ mistral5-tokenizer-test: build/tokenizer_cli
 
 mistral5-chat-test: build/chat_cli
 	$(PYTHON) -I tests/mistral5_chat_test.py "$(MISTRAL5_MODEL)" build/chat_cli
+
+# quench-server's Mistral 5 chat path over HTTP with no weights or GPU: the
+# stub engine (tests/server_stub_engine.c) records each prompt and replays
+# scripted output IDs; mistral-common 2.0.0rc1 is the oracle (tests only).
+.PHONY: mistral5-server-test
+mistral5-server-test: build/quench-server-stub
+	$(PYTHON) -I tests/mistral5_server_test.py build/quench-server-stub "$(MISTRAL5_MODEL)"
