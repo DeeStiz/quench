@@ -108,7 +108,7 @@ build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-g
 
 ### Local service
 
-The local configuration registers 14 models across five lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus five media models (`flux2-klein`, `supertonic`, `qwen3-tts`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
+The local configuration registers 13 models across four lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus four media models (`flux2-klein`, `supertonic`, `qwen3-tts` and `qwen3-asr`). The LTX-2.5 checkpoint was deleted from this Mac on December 18, 2026 to make room for NemoChonk, so the local service no longer passes `--video-model`; the video lane and its docs below still apply to anyone who registers it. One LLM engine is active at a time with its own capacity and KV precision.
 
 | Model ID | Positions | KV | Draft policy |
 | --- | ---: | --- | --- |
@@ -125,7 +125,7 @@ The local configuration registers 14 models across five lanes with nine LLMs (or
 | `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention); the default for requests without a `model` |
 | `qwen3-tts` ([Qwen3-TTS 1.7B-Base](qwen3-tts.md)) | — | TTS lane (Metal) | Loads on first request after a Metal headroom check, about 4.2 GiB beside the primary, outside `--gpu-budget-gib`; weights pinned while open; image, video, Decision and model switches unload it (`POST /v1/audio/speech`, 24 kHz WAV, voice cloned from `--tts-voice`, or a request's `voice` set to `NAME` picks `NAME.wav` in the same folder) |
 | `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
-| `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
+| `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane (not registered locally since December 18, 2026) | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
 
 The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
 `--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
