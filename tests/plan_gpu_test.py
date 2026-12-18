@@ -6,10 +6,10 @@ chunk, and compares MTLDevice.currentAllocatedSize with the plan. A plan may
 not be more than 0.5% low (it would admit a model that does not fit) or more
 than 3% high (Qwen4's long-context scratch bound is not reached by the probe).
 
-Inkling-2, Nemotron-H and Qwen3.5 plan scratch by running the adapter's graph
-builder, so the plan of the probe's own request (--prompt, --tokens) must give
-the engine's scratch_bytes. Inkling-2's verify widths follow its drafts; its
-plan counts every width and may be up to 16 MiB over.
+Inkling-2, Nemotron-H, NemoChonk and Qwen3.5 use the engine's scratch requests.
+The plan for the probe's own request (--prompt, --tokens) must give the engine's
+scratch_bytes. For Inkling-2 the plan counts every verify width and may be up
+to 16 MiB over.
 
   plan_gpu_test.py QUENCH PROBE METALLIB [MODEL[:capacity:chunk:kv[:dflash]] ...]
 
@@ -32,9 +32,10 @@ DEFAULTS = [
     "mlx-community/Qwen3.5-4B-4bit:65536:2048:bf16",
     "gemma-4-12B-it-4bit:65536:2048:bf16",
     "gemma-4-26b-a4b-it-4bit:8192:512:bf16",
+    "NemoChonk-95B-A7B-KS33mg-quench:65536:2048:bf16",
 ]
 # Families whose scratch the planner computes, and the bytes a plan may be over.
-POOLED = {"nemotron_h": 0, "qwen3_5": 0, "inkling2_loop": 16 << 20}
+POOLED = {"nemotron_h": 0, "qwen3_5": 0, "inkling2_loop": 16 << 20, "mistral_large5": 0}
 
 
 def check(model, *args):

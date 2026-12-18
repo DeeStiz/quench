@@ -90,30 +90,27 @@ Process footprint shows the copies (Gemma 26B: 14.65 GiB, against 17.29 GiB coun
 
 Each family has a planner next to its adapter: [`plan_qwen4.c`](../src/plan_qwen4.c), [`plan_inkling2.c`](../src/plan_inkling2.c), [`plan_nemotron_h.c`](../src/plan_nemotron_h.c), [`plan_qwen35.c`](../src/plan_qwen35.c), [`plan_gemma4.c`](../src/plan_gemma4.c) and [`plan_mistral5.c`](../src/plan_mistral5.c) (NemoChonk's converted and consolidated formats; [details](nemochonk.md#memory-plan-srcplan_mistral5c)). Each planner has two functions:
 
-- `weights`, called once per draft setting;
-- `runtime`, called per capacity and chunk.
+- `weights` runs once per draft setting.
+- `runtime` runs for each capacity and chunk size.
 
-`k_planners` in `model_plan.c` fails to compile when a family has no row.
+`k_planners` in `model_plan.c` checks the family count at compile time. Each family needs a planner row.
 
-**Weights** replay the family's binder over the checkpoint index:
+**Weights** replay the family's binding decisions over the checkpoint index.
 
-- the generic binder in `checkpoint_bind.c`: spans of tensors read in place (above), quantized groups mapped when untyped, typed for Gemma, and Qwen4's `qd_weights_align` copies;
-- Qwen3.5's own binder: 8-byte alignment, spans not required to be contiguous, and single-file checkpoints such as ACE-Music's LM, plus the two `loop/` files of a looped model;
-- DSpark's binder: 8- or 16-byte alignment, with `fuse_weight` kept on the CPU;
-- DFlash2's binder.
+- The generic binder in `checkpoint_bind.c` plans spans for tensors read in place. It supports byte-aligned quantized groups for untyped loads, typed loads for Gemma and Qwen4's `qd_weights_align` copies.
+- Qwen3.5 uses 8-byte alignment. Its spans can include gaps. It also supports single-file checkpoints such as ACE-Music's LM and two `loop/` files in a looped model.
+- Converted NemoChonk uses the generic typed binder. The cached weight plan and the engine both skip the three [input tables](nemochonk.md#token-embedding-memory). The original Mistral checkpoint has a separate sizing calculation.
+- DSpark uses 8- or 16-byte alignment and keeps `fuse_weight` on the CPU.
+- DFlash2 has its own binder.
 
-**State and KV** follow each adapter's allocation code from `config.json`:
-
-- attention caches per layer and KV format;
-- sliding rings capped at the window plus the chunk;
-- DeltaNet, Mamba and short-conv state;
-- verification snapshots and draft-head buffers.
+**State and KV** follow the adapter's configuration and allocation rules. The plan counts each layer's attention cache in the selected format, sliding rings capped at the window plus the chunk, recurrent state, verification snapshots and draft-head buffers. On converted NemoChonk, state also covers three shared buffers for packed inputs, each sized for `min(chunk, capacity)` rows.
 
 A residual of 1–4 MiB per family covers constant slabs and small buffers.
 
 **Scratch** comes from each adapter's own allocation code wherever that code runs without Metal:
 
 - **Inkling-2, Nemotron-H and Qwen3.5** build a graph for every step and take its scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. A request whose own size has no free buffer takes the free buffer of the smallest larger size that an earlier graph created, and only then creates one. Each engine builds, without running it, its whole chunk's graph (the chunk's rows, or the capacity's when fewer, with the head) when it opens (`nh_graph_prime`, `q35_forward_prime`, `ink_graph_prime`), so every later graph, whatever its rows, runs in those buffers. The pool creates buffers through a function its owner supplies. Each adapter's forward graph builder is in a file with no Metal calls ([`nemotron_h_graph.c`](../src/nemotron_h_graph.c), [`qwen35_forward.c`](../src/qwen35_forward.c), [`inkling2_graph.c`](../src/inkling2_graph.c)) that the engine and `quench check` both compile. The planner runs that builder for the steps an engine would take, on a pool whose backend only counts, and reports the pool's total. That total is the `scratch_bytes` the engine reports. Image rows and the DSpark drafter's ops reach the builders through callbacks and take no pool scratch. What a request adds to a graph (sampling and its shortlist pass, rollback snapshots, hidden-state taps, allowed-ID ranges) changes the ops and none of the scratch requests.
+- **NemoChonk** reserves scratch for a full chunk ending at capacity, even for a short request. Its [planner](../src/plan_mistral5.c) and engine both call `nk_take_scratch`.
 - **Gemma 4** allocates a fixed list once at open. [`src/gemma4_scratch.h`](../src/gemma4_scratch.h) holds the sizes; the adapter creates one buffer per entry and the planner adds them up.
 - **Qwen4** is fitted to the measurements below: piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by the chunk over 2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
 

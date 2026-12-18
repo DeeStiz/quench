@@ -10,6 +10,7 @@
 
 #include "engine.h"
 #include "mistral5_config.h"
+#include "nemochonk_embedding.h"
 #include "nemochonk_graph.h"
 
 #include <stdlib.h>
@@ -26,9 +27,9 @@ static int stored(const qd_plan_settings *o) {
 }
 
 static int bind(const qd_plan_source *s, uint32_t component, qd_memory_plan *p, uint64_t *field,
-                char *error, size_t size) {
+                int (*keep)(const char *), char *error, size_t size) {
   qd_bind_bytes b;
-  if (qd_plan_bind_checkpoint(s->checkpoint, component, 1, &b)) {
+  if (qd_plan_bind_selected(s->checkpoint, component, keep, &b)) {
     snprintf(error, size, "out of memory");
     return -1;
   }
@@ -56,14 +57,14 @@ static int m5_weights(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
                             "--rest-bits plan the consolidated preview");
       return -1;
     }
-    return bind(s, QD_BACKBONE, p, &p->weights, error, size);
+    return bind(s, QD_BACKBONE, p, &p->weights, nk_resident, error, size);
   }
   if (stored(o)) {
     // As the shared binder maps the stored tensors (MXFP4 experts, BF16 rest
     // with its fp8 qscales); the MTP head counts as a draft.
-    if (bind(s, QD_BACKBONE, p, &p->weights, error, size) ||
-        (!q->no_vision && bind(s, QD_VISION, p, &p->weights, error, size)) ||
-        (!q->no_mtp && bind(s, QD_MTP, p, &p->draft_weights, error, size)))
+    if (bind(s, QD_BACKBONE, p, &p->weights, NULL, error, size) ||
+        (!q->no_vision && bind(s, QD_VISION, p, &p->weights, NULL, error, size)) ||
+        (!q->no_mtp && bind(s, QD_MTP, p, &p->draft_weights, NULL, error, size)))
       return -1;
     return 0;
   }
@@ -124,8 +125,26 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   // opened with (nk_open, nk_forward_prime), whatever the prompt; a shorter
   // request's graphs then run in those buffers.
   uint64_t rows = o->chunk;
+  uint32_t prime = nk_prime_rows(o->chunk, (uint32_t)capacity);
   p->state += qd_pg(rows * 4) + qd_pg((uint64_t)c.vocab * 2) +
               qd_pg((c.vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN * 8) + 2 * qd_pg(256);
+  // Keep the weight plan independent of capacity and chunk length.
+  // Charge the three input buffers to state for the selected settings.
+  if (m5_is_converted(s->directory)) {
+    for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
+      const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+      if (nk_input_table(t->name) < 0)
+        continue;
+      size_t stride = nk_row_bytes(t, c.vocab);
+      if (!stride) {
+        snprintf(error, size, "invalid token embedding table %s", t->name);
+        return -1;
+      }
+      uint64_t bytes = qd_pg(stride * prime);
+      p->state += bytes;
+      p->largest_buffer = qd_max64(p->largest_buffer, bytes);
+    }
+  }
   // Scratch: the requests of the engine's largest graph, a chunk ending at
   // the capacity (nk_forward_prime), on a counting pool.
   nk_forward *f = calloc(1, sizeof *f);
@@ -137,7 +156,6 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   f->capacity = (uint32_t)capacity;
   qd_plan_counter counter = {0};
   f->scratch = qd_plan_pool(&counter, 0);
-  uint32_t prime = nk_prime_rows((uint32_t)rows, (uint32_t)capacity);
   nk_work w;
   int st_take = nk_take_scratch(f, (uint32_t)capacity - prime, prime, NCR_PREFILL, &w);
   if (st_take)
