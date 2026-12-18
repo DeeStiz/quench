@@ -7,6 +7,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Task | Entry point | Scope |
 | --- | --- | --- |
 | Stream chat, reasoning, tools, images, voice and video | [`build/quench-server`](docs/server.md) | Unified multi-lane OpenAI-compatible server across five LLM adapters (Qwen4, Inkling-2-Loop, Nemotron-H, Qwen3.5, [Gemma 4 12B Unified & 26B-A4B MoE](docs/google-models.md)) plus optional image (`flux2-klein` up to 2K + edits via `quench_image_lane.dylib`), voice (`supertonic` TTS and `qwen3-asr` ASR on CPU/ONNX, [`qwen3-tts`](docs/qwen3-tts.md) voice-cloning TTS on Metal, via `quench_voice_lane.dylib`) and video (`ltx-2.5` with quality presets, `image_b64` I2V and one-shot `init_image` via `quench-media`). Coordinates GPU lanes under `--gpu-budget-gib` and exposes `GET /v1/quench/progress/:id`. |
+| [Embed text for local search](docs/server.md#local-text-embeddings) | `POST /v1/embeddings` | Optional EmbeddingGemma 2 through LiteRT-LM and Apple Core AI |
 | [Classify evidence and score options](docs/decision.md) | `build/quench-decision` or `POST /v1/systemone` | Nemotron 3.5 Decision 8B NVFP4 on Metal or CPU |
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All five chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |

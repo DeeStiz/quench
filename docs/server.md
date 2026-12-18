@@ -31,6 +31,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--gpu-budget-gib GIB` | 32 | Shared GPU working-set budget across the LLM, image, and video lanes; lanes run simultaneously when their combined estimate fits and auto-evict idle conflicting lanes when exceeded (`0` forces strict mutual exclusion) |
 | `--allow-overcommit` | off | Load a model whose [memory plan](#memory-planning) does not fit, with a warning, instead of refusing it |
 | `--plan` | off | Print every LLM's memory plan and the startup decision as JSON, then exit without opening a model. `--plan-memory-gib G` and `--plan-gpu-family N` plan for another Mac |
+| `--embedding-model [NAME=]FILE` | none | Register one [EmbeddingGemma 2 text encoder](#local-text-embeddings). The ID defaults to the filename. |
+| `--embedding-lane-lib PATH` | beside the executable | Override the path to `quench_embed_lane.dylib` |
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
@@ -408,6 +410,35 @@ The queue takes turns between requests. A long generation still runs to its end 
 - **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the five adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
 - **Cost of a switch**, from earlier measurements of conversation switches, not repeated here. On Qwen4 with a 65,532-ID prompt held, a short chat from another conversation reached its first text in 77 ms and the return to the long prompt reached its first tool fragment in 122 ms, against 11.469 s for a cold prefill; over 20 switches the medians were 55.1 and 120.9 ms ([measurements](engine-audit.md#keeping-untouched-pages-in-place)). Parking and restoring 16,384-ID conversations took 173 and 165 ms in two runs, each the sum over ten requests ([shared pages](qwen4-sparse-trials.md)). Gemma 4 switched between parked 3,932-token conversations in 86.8–94.1 ms to the first token, against 941.6–968.0 ms cold ([Gemma parking](google-models.md)). Keeping the state to resume that 65,532-ID prompt in full cost 75,791,504 bytes more host memory. A paused conversation has to fit under `--park-gib` (2 GiB for the local primary); one that does not would pay the full prefill when it resumes.
 - **Sketch.** Interrupt only between verification blocks, only after a request has produced a set number of tokens while another client waits, never when the paused state would not fit in parking, and never across a model switch.
+
+## Local text embeddings
+
+On Apple silicon with macOS 27, a separate [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.21.0) library can serve [EmbeddingGemma 2](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/tree/8e39b14c46793eb93dbcda2aa21c6c7bf9779689) through [Core AI](https://developers.google.com/edge/litert/next/litert_lm_npu). Chat continues through the native Metal adapters. The default build and service need no LiteRT files.
+
+Use the Core AI `.litertlm` checkpoint from that revision. The tested file has SHA-256 `8de99434743050c930be7ed9539f4bfc10720dd5da5aba7cf144f3ecc3a7bf4a`. Keep it in the model store. Install the C SDK and dispatch library once per build directory. The fetcher checks both archives against pinned hashes. Pass `--archives DIR` to use local copies of `CLiteRTLM_mac.xcframework.zip` and `litert_prebuilts.zip`. Keep `build/litert/` beside the lane library.
+
+```sh
+python3.15 tools/fetch_litert.py
+make build/quench-server build/stages.metallib build/quench_embed_lane.dylib
+weights="$HOME/models/embeddinggemma-2-740m-litert-lm/embeddinggemma-2-740m_coreai.litertlm"
+# In an exclusive window, add these flags to your usual server command.
+build/quench-server "$MODEL" --embedding-model "vectors=$weights"
+```
+
+The optional lane opens at startup and stays resident. It requests the Neural Engine. Core AI decides where individual operations execute. Allow extra unified memory for the model, its bundled encoders and runtime caches. A fresh process reached [2.07 GiB resident with an empty cache](benchmarks.md#core-ai-text-embedding-measurements) on the 48 GiB M5 Max. The LLM plan and GPU budget exclude this cost. `--plan` reports `embedding.planned=false` and `embedding.validated=false` without opening the library or weights. Startup fails if an explicitly requested lane cannot open. Set `QUENCH_COREAI_CACHE` to a writable directory to control where LiteRT caches compiled artifacts. Initial load and first use can each take several seconds.
+
+`POST /v1/embeddings` requires the exact embedding ID. Use the [task prefixes](https://huggingface.co/google/embeddinggemma-2) appropriate to your index. The server passes text through unchanged. For example, compare the two returned vectors by dot product.
+
+```sh
+curl -sS http://127.0.0.1:8090/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"vectors","dimensions":256,"input":["task: search result | query: How often should I water basil?","title: Basil | text: Water when the soil surface feels dry."]}'
+```
+
+- Send one nonempty string or an ordered batch of up to 32 strings. Each string can use up to 32,768 UTF-8 bytes. The whole JSON body is limited to 256 KiB. The pinned Core AI file accepts up to 1,024 tokens per string including the model’s own special tokens. The lane rejects longer inputs with HTTP 400 and returns no partial batch. Split longer documents before indexing.
+- Choose 128, 256, 512 or 768 dimensions (default). Each vector has unit length. `encoding_format` accepts `float` (default) or `base64` (little-endian float32). Results have zero-based indices. The C API supplies no token counts, so the response omits `usage`.
+- A batch uses one handle and runs independently of the chat queue. A second simultaneous embedding request gets HTTP 429. Embeddings do not switch the active chat model or use its prefix cache.
+- Use `make server-embedding-test` for the model-free HTTP checks. With the dependency installed, run `make server-embedding-gpu-test EMBEDDING_MODEL="$weights"` inside an exclusive GPU window to check retrieval, dimension prefixes and recovery after a failed batch.
 
 ## Image input
 

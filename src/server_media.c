@@ -311,7 +311,7 @@ int qm_multipart_extract_image_edit(const char *content_type,
   return (out->image_data && out->image_len > 0 && out->prompt[0]) ? 0 : -1;
 }
 
-static void *dlopen_sibling(const char *override_path, const char *argv0,
+void *qm_dlopen_sibling(const char *override_path, const char *argv0,
                             const char *lib_name, const char *fallback,
                             char *error, size_t err_size) {
   char candidate[PATH_MAX];
@@ -345,7 +345,7 @@ static void *dlopen_sibling(const char *override_path, const char *argv0,
 int qm_load_image_lane_api(const char *override_path, const char *argv0,
                            qi_lane_api *api, char *error, size_t err_size) {
   memset(api, 0, sizeof *api);
-  void *h = dlopen_sibling(override_path, argv0, "quench_image_lane.dylib",
+  void *h = qm_dlopen_sibling(override_path, argv0, "quench_image_lane.dylib",
                            "build/quench_image_lane.dylib", error, err_size);
   if (!h)
     return -1;
@@ -371,7 +371,7 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
                            qv_voice_lane_api *api, char *error,
                            size_t err_size) {
   memset(api, 0, sizeof *api);
-  void *h = dlopen_sibling(override_path, argv0, "quench_voice_lane.dylib",
+  void *h = qm_dlopen_sibling(override_path, argv0, "quench_voice_lane.dylib",
                            "build/quench_voice_lane.dylib", error, err_size);
   if (!h)
     return -1;

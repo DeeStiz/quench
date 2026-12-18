@@ -25,6 +25,7 @@
 #include "provider_policy.h"
 #include "server_lanes.h"
 #include "decision.h"
+#include "server_embed.h"
 #include "server_media.h"
 #include "vision_input.h"
 #include "engine.h"
@@ -103,6 +104,8 @@ typedef struct {
   media_slot asr_models[MAX_VOICE_MODELS];
   media_slot video_models[MAX_VIDEO_MODELS];
   media_slot decision_model;
+  media_slot embedding_model;
+  const char *embedding_lane_lib;
   int decision_cpu;
   unsigned parallel;
   // The generation queue (server_queue.h): requests that may wait, the
@@ -794,6 +797,7 @@ typedef struct {
   sq_gate queue; // chat and model-load requests wait here, then take the LLM lane
   pthread_mutex_t meta_lock, decision_lock;
   decision *classifier;
+  qe_lane embeddings;
   uint32_t active;
   char active_draft[64];
   int active_dflash_cap;
@@ -1672,6 +1676,11 @@ static void chat(server *s, connection *c, request *r) {
     return;
   }
   const char *requested = json_string_value(json_object_get(body, "model"));
+  if (s->embeddings.engine && requested && !strcmp(requested, s->cfg->embedding_model.name)) {
+    respond_error(c, 400, "invalid_request_error", "not_chat", "use /v1/embeddings for embeddings");
+    json_decref(body);
+    return;
+  }
   if (!s->cfg->model_count || (s->classifier && requested &&
       !strcmp(requested, s->cfg->decision_model.name))) {
     respond_error(c, 400, "invalid_request_error", "not_chat", "use /v1/systemone for Decision");
@@ -2799,6 +2808,8 @@ static json_t *decision_model_json(server *s) {
 }
 
 static json_t *lookup_any_model_json(server *s, const char *id) {
+  if (s->embeddings.engine && !strcmp(id, s->cfg->embedding_model.name))
+    return qe_model_info(id);
   if (s->classifier && !strcmp(id, s->cfg->decision_model.name))
     return decision_model_json(s);
   int idx = find_model(s->cfg, id);
@@ -2925,6 +2936,8 @@ static void handle(server *s, int fd) {
       json_array_append_new(list, asr_model_json(s, i));
     for (uint32_t i = 0; i < s->cfg->video_model_count; ++i)
       json_array_append_new(list, video_model_json(s, i));
+    if (s->embeddings.engine)
+      json_array_append_new(list, qe_model_info(s->cfg->embedding_model.name));
     if (s->classifier)
       json_array_append_new(list, decision_model_json(s));
     respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
@@ -2942,6 +2955,17 @@ static void handle(server *s, int fd) {
     load_model(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/embeddings")) {
+    int status;
+    const char *message;
+    json_t *result = qe_request(&s->embeddings, s->cfg->embedding_model.name,
+                                r.body, r.body_len, &status, &message);
+    if (result)
+      respond_json(&c, status, result);
+    else
+      respond_error(&c, status, status == 429 ? "rate_limit_error" :
+                    status == 500 ? "server_error" : "invalid_request_error",
+                    status == 404 ? "model_not_found" : NULL, message);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/systemone")) {
     systemone(s, &c, &r);
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/quench/progress/", 17) &&
@@ -3050,7 +3074,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--embedding-model [NAME=]FILE] [--embedding-lane-lib PATH] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -3183,6 +3207,9 @@ static int print_plan(server *s) {
       hw->measured, "simulated", hw->simulated, "gpu", hw->gpu, "gpu_support",
       qd_gpu_status_name(gpu.status), "gpu_summary", gpu.summary, "models", models);
   if (out) {
+    if (cfg->embedding_model.dir[0])
+      json_object_set_new(out, "embedding", json_pack("{s:s,s:b,s:b}", "model",
+                          cfg->embedding_model.name, "planned", 0, "validated", 0));
     json_dumpf(out, stdout, JSON_INDENT(1));
     puts("");
   }
@@ -3336,6 +3363,22 @@ int main(int argc, char **argv) {
         qd_model_dir(value, slot->dir, sizeof slot->dir);
         default_model_name(slot->dir, slot->name, sizeof slot->name);
       }
+    } else if (!strcmp(a, "--embedding-model")) {
+      media_slot *slot = &cfg.embedding_model;
+      if (slot->dir[0])
+        return usage_exit("only one --embedding-model is supported");
+      // An explicit checkpoint filename, including relative paths. Other
+      // media lanes accept names of directories under QUENCH_MODELS.
+      const char *sep = strchr(value, '=');
+      const char *file = sep ? sep + 1 : value;
+      const char *slash = strrchr(file, '/');
+      const char *name = sep ? value : slash ? slash + 1 : file;
+      size_t len = sep ? (size_t)(sep - value) : strlen(name);
+      if (!len || len >= sizeof slot->name || !*file || strlen(file) >= sizeof slot->dir)
+        return usage_exit("expected --embedding-model [NAME=]FILE");
+      memcpy(slot->name, name, len);
+      slot->name[len] = 0;
+      memcpy(slot->dir, file, strlen(file) + 1);
     } else if (!strcmp(a, "--image-model") || !strcmp(a, "--tts-model") ||
                !strcmp(a, "--asr-model") || !strcmp(a, "--video-model") ||
                !strcmp(a, "--decision-model")) {
@@ -3383,6 +3426,8 @@ int main(int argc, char **argv) {
       if (parse_real(value, 0, 1024, &cfg.gpu_budget_gib))
         return usage_exit("invalid --gpu-budget-gib");
       cfg.gpu_budget_set = 1;
+    } else if (!strcmp(a, "--embedding-lane-lib")) {
+      cfg.embedding_lane_lib = value;
     } else if (!strcmp(a, "--image-lane-lib")) {
       cfg.image_lane_lib = value;
     } else if (!strcmp(a, "--voice-lane-lib")) {
@@ -3558,8 +3603,10 @@ int main(int argc, char **argv) {
       if (!strcmp(slot->name, cfg.models[j].name))
         return usage_exit("duplicate model name");
   }
-  const char *all_names[MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS + 1];
+  const char *all_names[MAX_MODELS + MAX_IMAGE_MODELS + 2 * MAX_VOICE_MODELS + MAX_VIDEO_MODELS + 2];
   size_t name_count = 0;
+  if (cfg.embedding_model.dir[0])
+    all_names[name_count++] = cfg.embedding_model.name;
   if (cfg.decision_model.dir[0])
     all_names[name_count++] = cfg.decision_model.name;
   for (uint32_t i = 0; i < cfg.model_count; ++i)
@@ -3585,6 +3632,9 @@ int main(int argc, char **argv) {
   pthread_mutex_init(&s.meta_lock, NULL);
   pthread_mutex_init(&s.decision_lock, NULL);
   pthread_mutex_init(&s.plan_lock, NULL);
+  if (cfg.embedding_model.dir[0])
+    fprintf(stderr, "embedding model %s: Core AI memory excluded from LLM plans and GPU budget\n",
+            cfg.embedding_model.name);
   if (cfg.plan_only)
     return print_plan(&s);
   if (sq_gate_init(&s.queue, cfg.queue_depth)) {
@@ -3608,6 +3658,12 @@ int main(int argc, char **argv) {
     }
     if (fit.action == QS_WARN)
       say("warning: %s", fit.message);
+  }
+  if (cfg.embedding_model.dir[0] &&
+      qe_lane_open(&s.embeddings, cfg.embedding_lane_lib, argv[0],
+                   cfg.embedding_model.dir, error, sizeof error)) {
+    fprintf(stderr, "embedding model %s: %s\n", cfg.embedding_model.name, error);
+    return 1;
   }
   if (cfg.decision_model.dir[0]) {
     s.classifier = decision_open(cfg.decision_model.dir, error, sizeof error);
@@ -3790,6 +3846,7 @@ int main(int argc, char **argv) {
   pthread_mutex_destroy(&s.decision_lock);
   pthread_mutex_destroy(&s.plan_lock);
   decision_close(s.classifier);
+  qe_lane_close(&s.embeddings);
   if (cfg.cache_tokenizers) {
     for (uint32_t i = 0; i < cfg.model_count; ++i)
       if (s.cached[i])
