@@ -497,11 +497,11 @@ int quench_check_main(int argc, char **argv) {
     capability_list(qd_capabilities(p.arch), caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
     if (m5_variants)
-      printf("  No engine in this build yet: the reader, tokenizer, chat format and this\n"
-             "  plan come first (docs/nemochonk.md). The plan is an uncalibrated estimate.\n");
+      printf("  The engine runs converted checkpoints only (tools/nemochonk_convert.py,\n"
+             "  docs/nemochonk.md). This plan of the original is an uncalibrated estimate.\n");
     else if (m5)
-      printf("  Converted checkpoint, planned as stored: text only, the MTP head not counted.\n"
-             "  No engine in this build yet (docs/nemochonk.md).\n");
+      printf("  Converted checkpoint, planned as the engine binds it: text only, the MTP\n"
+             "  head not counted (docs/nemochonk.md#engine).\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)

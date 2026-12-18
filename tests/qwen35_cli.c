@@ -5,14 +5,17 @@
 //             "loop_depth": N}}
 //   {"ids": [...], "max_tokens": N, "splits": [...], "stops": [...],
 //    "head": {"allow": [[first, last], ...], "block": [[first, last], ...]},
-//    "taps": [logical layers], "logits": bool, "dump": PATH}
+//    "taps": [logical layers], "logits": bool, "dump": PATH, "force": [...]}
 //   {"close": true}
 // and prints one JSON line per command: generated IDs, with "logits" each
 // step's BF16 logits (uint16 bit patterns; with allow ranges only allowed
 // entries), and with "taps" the last forward's tap rows. With "dump" the
 // logits (steps x vocab) go to PATH.logits and the taps (in order, each
 // rows x width, listed in "tap_shapes") to PATH.taps as raw little-endian
-// uint16 instead of JSON.
+// uint16 instead of JSON. With "force" step i continues from force[i]
+// instead of the engine's choice (teacher forcing; "out" still lists the
+// engine's own choices). Head restriction and taps are set only when given,
+// so engines without them (NemoChonk) run the rest.
 #include "../src/adapter.h"
 #include "../src/engine.h"
 
@@ -26,6 +29,8 @@ typedef struct {
   json_t *out, *logits;
   FILE *dump;
   int failed;
+  const uint32_t *force;
+  uint32_t forced, step;
 } sink;
 
 static json_t *u16_array(const uint16_t *v, size_t n) {
@@ -39,6 +44,9 @@ static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
   for (uint32_t i = 0; i < count; ++i)
     json_array_append_new(s->out, json_integer(ids[i]));
+  if (count == 1 && s->step < s->forced)
+    ids[0] = s->force[s->step];
+  s->step += count;
   if (s->dump) {
     uint32_t n = 0;
     const uint16_t *l = qd_engine_logits(s->e, &n);
@@ -117,7 +125,8 @@ int main(void) {
       e = NULL;
       puts("{\"closed\": true}");
     } else {
-      uint32_t count, splits, stops, taps, na = 0, nb = 0;
+      uint32_t count, splits, stops, taps, forced, na = 0, nb = 0;
+      uint32_t *force = array(json_object_get(c, "force"), &forced);
       uint32_t *ids = array(json_object_get(c, "ids"), &count);
       uint32_t *split = array(json_object_get(c, "splits"), &splits);
       uint32_t *stop = array(json_object_get(c, "stops"), &stops);
@@ -130,7 +139,7 @@ int main(void) {
       char dump_path[4096];
       sink s = {e, json_array(),
                 json_is_true(json_object_get(c, "logits")) ? json_array() : NULL,
-                NULL, 0};
+                NULL, 0, force, forced, 0};
       if (dump) {
         snprintf(dump_path, sizeof dump_path, "%s.logits", dump);
         s.dump = fopen(dump_path, "wb");
@@ -142,8 +151,9 @@ int main(void) {
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .splits = split, .split_count = splits};
       qd_engine_result r;
-      int status = !e || s.failed || qd_engine_set_head(e, &h) ||
-                   qd_engine_set_taps(e, tap, taps) || qd_engine_stream(e, &q, &r);
+      int status = !e || s.failed || (head && qd_engine_set_head(e, &h)) ||
+                   (json_object_get(c, "taps") && qd_engine_set_taps(e, tap, taps)) ||
+                   qd_engine_stream(e, &q, &r);
       if (s.dump && fclose(s.dump))
         s.failed = 1;
       status = status || s.failed;
@@ -203,6 +213,7 @@ int main(void) {
       free(split);
       free(stop);
       free(tap);
+      free(force);
       free(allow);
       free(block);
     }

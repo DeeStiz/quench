@@ -93,8 +93,8 @@ static const qd_model_family k_families[] = {
     },
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
-        // params.json, tekken tokenizer. Reader, tokenizer, chat format and
-        // memory plan only; no engine yet (docs/nemochonk.md).
+        // params.json, tekken tokenizer. The engine (src/nemochonk.c) runs
+        // converted checkpoints, text only and without MTP (docs/nemochonk.md).
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",

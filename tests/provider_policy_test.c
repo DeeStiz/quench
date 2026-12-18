@@ -61,7 +61,7 @@ int main(void) {
   assert(g4->think_temp == 1.0f && g4->think_top_p == 0.95f &&
          g4->think_top_k == 64u);
 
-  // Mistral 5 has no engine yet: no drafts, tuning or NVFP4; effort names go
+  // Mistral 5's engine is text only: no drafts, tuning or NVFP4; effort names go
   // through the server's mapping (medium -> high, max -> xhigh).
   const qd_provider_policy *m5 = qd_provider_policy_for_arch(QD_ARCH_MISTRAL5);
   assert(!qd_policy_has(m5, QD_CAP_NVFP4) && !qd_policy_has(m5, QD_CAP_MTP) &&
