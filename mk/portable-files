@@ -116,3 +116,8 @@ src/nemochonk_residual.h
 src/nemochonk_residual.metal
 tests/nemochonk_residual_unit_test.c
 mk/nemochonk_residual.mk
+# NemoChonk converter core and its acceptance tests
+# (make nemochonk-convert-test, run by make portable-test).
+tools/nemochonk_convert.py
+tests/nemochonk_convert_test.py
+mk/nemochonk_convert.mk
