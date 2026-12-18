@@ -95,6 +95,9 @@ tests/mistral5_config_test.c
 src/nemochonk_graph.c
 src/nemochonk_graph.h
 mk/nemochonk.mk
+src/nemochonk_embedding.c
+src/nemochonk_embedding.h
+tests/nemochonk_embedding_test.c
 src/nemochonk_prefix.c
 src/nemochonk_prefix.h
 tests/nemochonk_prefix_test.c

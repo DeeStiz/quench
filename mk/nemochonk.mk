@@ -3,7 +3,15 @@
 # forward graph builder the planner shares (src/nemochonk_graph.c) and the
 # converted-checkpoint reader (src/mistral5_config.c). The kernels and their
 # emitters come from mk/nemochonk_{residual,gdp,attn,moe}.mk.
-ENGINE_SOURCES += src/mistral5_config.c src/nemochonk_graph.c src/nemochonk_prefix.c src/nemochonk.c
+ENGINE_SOURCES += src/mistral5_config.c src/nemochonk_graph.c src/nemochonk_prefix.c src/nemochonk_embedding.c src/nemochonk.c
+
+build/nemochonk_embedding_test: $(OBJ)/tests/nemochonk_embedding_test.o $(OBJ)/src/nemochonk_embedding.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: nemochonk-embedding-test
+nemochonk-embedding-test: build/nemochonk_embedding_test
+	build/nemochonk_embedding_test
+portable-test: nemochonk-embedding-test
 
 build/nemochonk_prefix_test: $(OBJ)/tests/nemochonk_prefix_test.o $(OBJ)/src/nemochonk_prefix.o \
     $(OBJ)/src/nemochonk_gdp.o $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o

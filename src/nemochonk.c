@@ -14,6 +14,7 @@
 #include "decode_graph.h"
 #include "logit_sampler.h"
 #include "mistral5_config.h"
+#include "nemochonk_embedding.h"
 #include "nemochonk_graph.h"
 #include "nemochonk_prefix.h"
 
@@ -32,9 +33,6 @@ const char *stage_open_error(void);
 void stage_close(void);
 int stage_buffer(size_t bytes);
 void *stage_data(unsigned index);
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_seal_buffer(unsigned index);
 int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
                             uint32_t count, const uint32_t *params, uint32_t gx,
                             uint32_t gy, uint32_t gz, uint32_t width,
@@ -53,7 +51,6 @@ double stage_warm_residency(void);
 
 enum {
   NK_VARIANTS = 64,
-  NK_SPAN_LIMIT = 1u << 30,
   NK_DEFAULT_CAPACITY = 32768,
   NK_DEFAULT_CHUNK = 512,
 };
@@ -73,9 +70,9 @@ typedef struct {
   m5_config c;
   m5_converted conv;
   qd_checkpoint *ck;
-  uint32_t *handles; // per checkpoint tensor; 0 when not bound
-  uint32_t *by_name; // tensor indices sorted by name
-  uint32_t count;
+  qd_weights *weights;
+  const qd_bound_tensor **by_name;
+  nk_input input;
   int opened, failed;
   double bind_s, prewarm_s;
   uint64_t state_bytes, conv_bytes;
@@ -112,121 +109,57 @@ static int fail(char *error, size_t size, const char *format, ...) {
 
 // ---- Weights ---------------------------------------------------------------
 
-typedef struct {
-  uint32_t index;
-  uint64_t offset, bytes;
-} span_entry;
-
-static int by_offset(const void *a, const void *b) {
-  const span_entry *p = a, *q = b;
-  return (p->offset > q->offset) - (p->offset < q->offset);
-}
-
-static const qd_checkpoint *g_sort_ck; // qsort context (open is single-threaded)
 static int by_tensor_name(const void *a, const void *b) {
-  return strcmp(qd_checkpoint_tensor(g_sort_ck, *(const uint32_t *)a)->name,
-                qd_checkpoint_tensor(g_sort_ck, *(const uint32_t *)b)->name);
+  const qd_bound_tensor *const *p = a, *const *q = b;
+  return strcmp((*p)->name, (*q)->name);
 }
 
-// An aligned, sealed copy of a tensor whose file offset is not 16-byte
-// aligned (a converted checkpoint has none; kept for safety).
-static int copy_tensor(int fd, uint64_t offset, uint64_t bytes) {
-  int h = stage_buffer(bytes);
-  uint8_t *data = h < 0 ? NULL : stage_data((unsigned)h);
-  if (!data)
-    return -1;
-  for (uint64_t done = 0; done < bytes;) {
-    ssize_t n = pread(fd, data + done, bytes - done, (off_t)(offset + done));
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return -1;
-    done += (uint64_t)n;
-  }
-  return stage_seal_buffer((unsigned)h) ? -1 : h;
-}
-
-// Map every trunk tensor (QD_BACKBONE; the MTP head is not bound): spans of
-// adjacent payloads (at most 1 GiB from the span start unless one tensor is
-// larger) as read-only file mappings, each tensor a slice.
 static int bind_weights(nk_engine *e) {
-  uint32_t n_all = qd_checkpoint_count(e->ck);
-  e->count = n_all;
-  e->handles = calloc(n_all ? n_all : 1, sizeof *e->handles);
-  e->by_name = calloc(n_all ? n_all : 1, sizeof *e->by_name);
-  span_entry *list = calloc(n_all ? n_all : 1, sizeof *list);
-  if (!e->handles || !e->by_name || !list) {
-    free(list);
+  e->weights = qd_weights_bind_selected(e->ck, QD_BACKBONE, nk_resident,
+                                        e->f.error, sizeof e->f.error);
+  if (!e->weights)
+    return -1;
+  uint32_t n = qd_weights_count(e->weights);
+  e->by_name = calloc(n, sizeof *e->by_name);
+  if (!e->by_name)
     return EFAIL(e, "out of memory");
-  }
-  for (uint32_t i = 0; i < n_all; ++i)
-    e->by_name[i] = i;
-  g_sort_ck = e->ck;
-  qsort(e->by_name, n_all, sizeof *e->by_name, by_tensor_name);
-  int st = 0;
-  int dir = qd_checkpoint_directory(e->ck);
-  for (uint32_t s = 0; s < qd_checkpoint_shards(e->ck) && !st; ++s) {
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < n_all; ++i) {
-      const qd_tensor *t = qd_checkpoint_tensor(e->ck, i);
-      if (t->shard == s && t->component == QD_BACKBONE)
-        list[n++] = (span_entry){i, t->offset, t->bytes};
-    }
-    if (!n)
-      continue;
-    qsort(list, n, sizeof *list, by_offset);
-    const char *name = qd_checkpoint_shard(e->ck, s);
-    int fd = openat(dir, name, O_RDONLY);
-    if (fd < 0) {
-      st = EFAIL(e, "%s: %s", name, strerror(errno));
-      break;
-    }
-    for (uint32_t i = 0; i < n && !st;) {
-      uint32_t first = i;
-      uint64_t start = list[i].offset, end = start + list[i].bytes;
-      for (++i; i < n && list[i].offset + list[i].bytes - start <= NK_SPAN_LIMIT; ++i)
-        end = list[i].offset + list[i].bytes;
-      int backing = -1;
-      for (uint32_t j = first; j < i && !st; ++j) {
-        const span_entry *t = &list[j];
-        int h;
-        if (t->offset % 16) {
-          h = copy_tensor(fd, t->offset, t->bytes);
-        } else {
-          if (backing < 0 && (backing = stage_map_file(fd, start, end - start)) < 0) {
-            st = EFAIL(e, "cannot map %s: %s", name, strerror(errno));
-            break;
-          }
-          h = stage_mapped_slice((unsigned)backing, t->offset - start, t->bytes);
-        }
-        if (h <= 0)
-          st = EFAIL(e, "cannot bind %s", qd_checkpoint_tensor(e->ck, t->index)->name);
-        else
-          e->handles[t->index] = (uint32_t)h;
-      }
-    }
-    close(fd);
-  }
-  free(list);
-  return st;
+  for (uint32_t i = 0; i < n; ++i)
+    e->by_name[i] = qd_weights_tensor(e->weights, i);
+  qsort(e->by_name, n, sizeof *e->by_name, by_tensor_name);
+  return 0;
 }
 
-static const qd_tensor *find(nk_engine *e, const char *name, uint32_t *handle) {
-  uint32_t lo = 0, hi = e->count;
-  while (lo < hi) {
-    uint32_t mid = (lo + hi) / 2;
-    const qd_tensor *t = qd_checkpoint_tensor(e->ck, e->by_name[mid]);
-    int k = strcmp(t->name, name);
-    if (!k) {
-      *handle = e->handles[e->by_name[mid]];
-      return *handle ? t : NULL;
-    }
-    if (k < 0)
-      lo = mid + 1;
-    else
-      hi = mid;
+static int bind_input(nk_engine *e) {
+  const m5_quant *q = m5_converted_matrix(&e->conv, "tok_embeddings");
+  if (!q)
+    return EFAIL(e, "missing token embedding layout");
+  e->input.vocab = e->f.vocab;
+  e->input.capacity = nk_prime_rows(e->options.chunk, e->f.capacity);
+  uint32_t h[NK_TABLES] = {0};
+  for (uint32_t i = 0; i < qd_checkpoint_count(e->ck); ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(e->ck, i);
+    int part = nk_input_table(t->name);
+    if (part < 0)
+      continue;
+    const char *name = qd_checkpoint_shard(e->ck, t->shard);
+    int fd = openat(qd_checkpoint_directory(e->ck), name, O_RDONLY);
+    if (fd < 0)
+      return EFAIL(e, "%s: %s", name, strerror(errno));
+    nk_input_view *v = &e->input.view[part];
+    int st = nk_input_map(v, fd, t, e->input.vocab);
+    close(fd);
+    if (st)
+      return EFAIL(e, "cannot map %s", t->name);
+    int buffer = stage_buffer(v->stride * e->input.capacity);
+    if (buffer <= 0 || !(v->chunk = stage_data((unsigned)buffer)))
+      return EFAIL(e, "cannot allocate input rows for %s", t->name);
+    h[part] = (uint32_t)buffer;
   }
-  return NULL;
+  if (!h[NK_CODES] || !h[NK_SCALES] || !h[NK_BIASES])
+    return EFAIL(e, "incomplete token embedding table");
+  e->f.embed = (q35_matrix){.weight = h[NK_CODES], .scales = h[NK_SCALES],
+                             .biases = h[NK_BIASES], .bits = q->bits, .group = q->group};
+  return 0;
 }
 
 static int need(nk_engine *e, uint32_t *out, const char *fmt, ...) {
@@ -235,8 +168,13 @@ static int need(nk_engine *e, uint32_t *out, const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
-  if (!find(e, name, out))
+  qd_bound_tensor key = {.name = name};
+  const qd_bound_tensor *needle = &key;
+  const qd_bound_tensor *const *t = bsearch(&needle, e->by_name, qd_weights_count(e->weights),
+                                            sizeof *e->by_name, by_tensor_name);
+  if (!t)
     return EFAIL(e, "missing NemoChonk tensor %s", name);
+  *out = (*t)->handle;
   return 0;
 }
 
@@ -267,7 +205,7 @@ static int bind_connection(nk_engine *e, ncr_connection *c, uint32_t layer,
 
 static int bind_roles(nk_engine *e) {
   nk_forward *f = &e->f;
-  if (need_matrix(e, &f->embed, "tok_embeddings") || need_matrix(e, &f->head, "output") ||
+  if (bind_input(e) || need_matrix(e, &f->head, "output") ||
       need(e, &f->readout, "wide_residual_readout.read_logit") ||
       need(e, &f->norm_f, "norm.weight"))
     return -1;
@@ -376,6 +314,11 @@ static int alloc_state(nk_engine *e) {
       !(f->logits = zero_buf(e, (size_t)V * 2u)) ||
       !(f->pairs = zero_buf(e, (size_t)blocks * 8u)) || !(f->token = zero_buf(e, 256)))
     return -1;
+  // ncr_embed indexes the packed chunk in request order. Retain token IDs
+  // in the caller for sampling, streaming, and prefix comparisons.
+  uint32_t *indices = stage_data(f->io_ids);
+  for (uint32_t i = 0; i < e->input.capacity; ++i)
+    indices[i] = i;
   e->ops = calloc(NK_MAX_OPS, sizeof *e->ops);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
   if (!e->ops || !e->chunk_s)
@@ -537,10 +480,8 @@ static uint32_t variants_count(const nk_engine *e) {
 
 static int run_rows(nk_engine *e, const uint32_t *ids, uint32_t rows, uint32_t mode, int want,
                     uint32_t *next) {
-  uint32_t *dev = stage_data(e->f.io_ids);
-  if (!dev)
-    return EFAIL(e, "unmapped io.ids");
-  memcpy(dev, ids, (size_t)rows * sizeof *ids);
+  if (nk_input_stage(&e->input, ids, rows))
+    return EFAIL(e, "invalid input embedding rows");
   uint32_t count = 0;
   if (nk_forward_build(&e->f, e->pos, rows, mode, want, e->ops, NK_MAX_OPS, &count) ||
       submit_ops(e, e->ops, count))
@@ -746,9 +687,10 @@ static void nk_close(qd_adapter *a) {
   qs_close(e->sampler);
   if (e->opened)
     stage_close();
+  nk_input_close(&e->input);
+  qd_weights_free(e->weights);
   qd_checkpoint_close(e->ck);
   m5_converted_free(&e->conv);
-  free(e->handles);
   free(e->by_name);
   qd_scratch_free(&e->f.scratch);
   for (uint32_t i = 0; i < NK_VARIANTS; ++i) {
@@ -842,7 +784,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
     e->opened = 1;
   double t0 = now();
   // Take buffer 0 first (unused), so a bound tensor's handle is never 0: 0
-  // marks an unbound tensor in handles[] and a failed zero_buf.
+  // marks an unbound input table or a failed zero_buf.
   if (!st && stage_buffer(16) < 0)
     st = EFAIL(e, "cannot allocate");
   if (!st)

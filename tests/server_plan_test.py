@@ -354,8 +354,27 @@ class NemoChonkPlan(unittest.TestCase):
         # Measured with qwen35_cli on the converted checkpoint. The planner
         # also counts small page-alignment overheads.
         self.assertEqual(plan["scratch"], 480788480)
-        self.assertLess(abs(plan["total"] - 36752736256) / 36752736256, 0.001, plan["total"])
+        self.assertLess(abs(plan["total"] - 36307255296) / 36307255296, 0.001, plan["total"])
         self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
+
+    def test_embedding_pages_stop_at_capacity(self):
+        # This conversion has 1,536 code bytes and two 96-byte scale/bias
+        # rows per ID. Only the IDs of one chunk need space on the device.
+        small = cli(NEMOCHONK, *self.MAC, "--capacity", 128, code=0)
+        large = cli(NEMOCHONK, *self.MAC, "--capacity", 2048, code=0)
+        self.assertEqual((small["chunk"], large["chunk"]), (2048, 2048))
+        self.assertEqual(small["weights"], large["weights"])
+        # State includes the page rounding for scratch. On these two
+        # shapes that is the gap to the next whole 16 KiB page.
+        page = 16384
+
+        def state(plan):
+            return plan["state"] - (-plan["scratch"] % page)
+
+        def pages(rows):
+            return sum((rows * stride + page - 1) // page for stride in (1536, 96, 96))
+
+        self.assertEqual(state(large) - state(small), (pages(2048) - pages(128)) * page)
 
     def test_score_storage_is_bounded(self):
         short = cli(NEMOCHONK, *self.MAC, code=0)

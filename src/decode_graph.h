@@ -373,6 +373,12 @@ qd_weights *qd_weights_bind(const char *directory, uint32_t component,
 // families directly from the shard instead of keeping a second mapped view.
 qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
                                   char *error, size_t error_size);
+// Bind only the selected typed tensors of an already validated checkpoint.
+// The caller keeps the checkpoint open until the weights have been freed.
+struct qd_checkpoint;
+qd_weights *qd_weights_bind_selected(const struct qd_checkpoint *checkpoint,
+                                      uint32_t component, int (*keep)(const char *),
+                                      char *error, size_t error_size);
 // Aligned copies of the byte-aligned tensors whose names contain pattern.
 int qd_weights_align(qd_weights *w, const char *pattern, char *error,
                      size_t error_size);

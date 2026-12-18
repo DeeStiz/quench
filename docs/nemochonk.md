@@ -79,7 +79,7 @@ The family's capabilities are chat and tools. The registry has no reasoning-effo
 
 ### Memory plan (`src/plan_mistral5.c`)
 
-`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place (every tensor is aligned, so no copies), no requantisation options, and no MTP head, KV or verify checkpoints because the engine does not load the head yet ("drafts none"). `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
+`build/quench check MODEL` plans the original checkpoint as stored, and the variants beside it. A converted folder is planned as the engine binds it: its trunk mapped in place except for the [token embedding rows](#token-embedding-memory), no requantisation options, and no MTP head, KV or verify checkpoints because the engine does not load the head yet ("drafts none"). `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
 
 - **Weights as stored:** the shared binder over the backbone and vision components; the MTP head counts as draft weights. In the preview's shards 60,616 of the 60,861 tensors (58.26 GiB) start at offsets that are not 16-byte aligned, so the binder plans copies of 56.52 of the 57.20 GiB of trunk and vision weights instead of mapping them in place. A converted checkpoint should align them.
 - **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (the converter requantises the BF16 source). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
@@ -87,7 +87,7 @@ The family's capabilities are chat and tools. The registry has no reasoning-effo
 - **KV, per position:** BF16 K and V for the one KV head of each attention layer (1,024 bytes × 8), fp8 indexer keys with an fp32 scale (132 bytes × 8), and the MTP layer's own pair when the head is kept. That is 10,404 bytes a position with MTP: 0.64 GiB at 65,536. `m5_state` also gives vLLM's fp8 KV row (528 bytes), which the CLI does not offer yet; NVFP4 KV is refused.
 - **Scratch** comes from the same graph builder as the engine. The planner calls `nk_take_scratch` on a counting pool for a full chunk ending at capacity. [Reusing buffers and banding scores](#scratch-reuse) holds scratch at 480,788,480 bytes for a 2,048-row chunk at both 65,536 and 131,072 positions.
 
-At 65,536 positions and a 2,048-row chunk, `quench check` plans 34.23 GiB for the converted checkpoint (33.19 weights, 0.03 state, 0.56 KV, 0.45 scratch). This leaves 3.2 GiB of the M5 Max's 37.44 GiB working set. The engine allocated 36,752,736,256 bytes, about 3.3 MB under the plan.
+At 65,536 positions and a 2,048-row chunk, `quench check` plans 33.81 GiB for the converted checkpoint (32.77 weights, 0.03 state, 0.56 KV, 0.45 scratch). This leaves 3.6 GiB of the M5 Max's 37.44 GiB working set. The engine allocated [36,307,255,296 bytes](#token-embedding-memory), 640 KiB above the plan.
 
 The original's variants stay estimates. On the 48 GiB M5 Max (37.44 GiB working set), at capacity 65,536 and BF16 KV, with the scratch and state above (the head priced at q8g64 when requantised, as the converter writes it):
 
@@ -1004,7 +1004,7 @@ Memory was measured on a rerun of three representative shards (one MoE layer's e
 - **Structure.** 1,990 tensors in 31 shards; every tensor on a 16-byte file offset, every size equal to its shape, each shard's ranges, its 245 `__pad__` tensors included, tiling the byte buffer from 0 to the end of the file with no hole, the index agreeing with the headers. No problems. `safetensors` 0.x `safe_open` opens all 31 shards.
 - **Allocation.** The recorded SHA-256 equals `tools/nemochonk_alloc_ks33mg.json`'s (`fef35342…5e9da8`); the plan refuses a file whose counts disagree with its widths or whose layers are not the checkpoint's MoE layers.
 - **Round trip.** Dequantised from the written bytes and compared with quantising the re-read source two ways: the converter's numpy rules, and the study's own torch `fake()` (`affine` and `affine_free` in `tools/nemochonk_quant_study.py`). 22 matrices on 128–256 random rows each (head, embedding, `mtp_linear`, three router gates, 16 others), and 30 experts found through the stored table: three of each width in layers 5, 36 and 66 (the first, middle and last MoE layers), three MTP experts, up and down. **All 82 matrices (22 + 60) are equal to both bit for bit**, so no group's clip choice broke a near-tie differently from the study's summation order. Eight copied tensors (`A_log` widened, `conv_w`, `o_norm`, read logits) are exact.
-- **`quench check`** reads the folder through the converted path keyed on `quench_nemochonk.json` (`m5_converted_load`, `m5_check_converted`): all 1,990 tensors and every expert table check, and it plans 34.23 GiB at 65,536 positions (`make nemochonk-converted-check`). Before that path it refused the folder (`layers.5.experts.table: unknown tensor namespace`).
+- **`quench check`** reads the folder through the converted path keyed on `quench_nemochonk.json` (`m5_converted_load`, `m5_check_converted`): all 1,990 tensors and every expert table check, and it plans 33.81 GiB at 65,536 positions (`make nemochonk-converted-check`). Before that path it refused the folder (`layers.5.experts.table: unknown tensor namespace`).
 
 ### KL on the converted bytes
 
@@ -1251,6 +1251,24 @@ The specialized build decoded faster in all three pairs. Opening the model is ti
 
 Checkpoint manifest SHA-256 was `aaaaed9c4893decb109aba2dbe1995c8bd0810fadcf18f08f445022d6e33d0cd` for these runs. To recompute it, hash the output of `LC_ALL=C shasum -a 256 model-*.safetensors model.safetensors.index.json params.json quench_nemochonk.json tekken.json` in the model directory.
 
+### Token embedding memory
+
+A 262,144-row input table supplies at most one token per position. The converted KS33mg checkpoint stores 1,536 bytes of codes, 96 bytes of scales and 96 bytes of biases per row. Binding the full tables costs 432 MiB. The [input reader](../src/nemochonk_embedding.c) maps all three files or slices read-only on the CPU. It copies just the packed rows for `min(chunk, capacity)` positions into shared Metal buffers. The existing GPU kernel reads sequential indices and performs the same dequantization. The engine keeps the original token IDs for sampling, prefix matching and output. Repeated IDs and rows from either end of the vocabulary use the same lookup.
+
+The planner and [checkpoint binder](../src/checkpoint_bind.c) use the same predicate to omit the three tables from resident weights. [State](../src/plan_mistral5.c) includes the three row buffers, rounded separately to 16 KiB. At 2,048 rows they total 3.375 MiB. At 128 rows they total 224 KiB. The CPU mappings still use virtual address space, and pages touched by the lookup can remain in the file cache. The Metal difference does not measure total host memory saved.
+
+On December 18, 2026 we used fresh `qwen35_cli` processes with the same KS33mg checkpoint, BF16 KV and [control](https://github.com/DeeStiz/quench/commit/b052a46a8b17b7f39eb78b3a43bb38ab6c866db1) on the 48 GiB M5 Max. The table compares Metal bytes at open with the new total predicted by `quench check`.
+
+| Capacity | Chunk | Control | Staged input | New plan | Measured saving (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 65,536 | 2,048 | 36,752,736,256 | 36,307,255,296 | 36,306,599,936 | 424.84 |
+| 128 | 2,048 | 35,782,885,376 | 35,334,062,080 | 35,333,586,944 | 428.03 |
+| 2,304 | 256 | 35,827,941,376 | 35,379,380,224 | 35,378,872,320 | 427.78 |
+
+The difference between the predicted saving of 428.625 MiB and the measured 424.84 MiB at default capacity includes the change from a private span builder to the shared binder. The measured allocation is 640 KiB above the plan. The device's working set still has little room for other models.
+
+All eight comparisons matched the complete output IDs, logits and first-layer values. At default capacity we used 9, 24, 2,048 and 2,305 prompt IDs, then 24 greedy IDs. With capacity 128 we used prompts of 15 and 112 IDs with 16 outputs. With 256-row chunks we split the 24- and 2,060-ID prompts across calls and compared 24 outputs each. Host pressure and swap activity during the default-capacity runs exclude them from speed comparisons.
+
 ### Scratch reuse
 
 The graph reuses eleven Metal buffers across the GDP, attention, dense, MoE and readout phases. Within a phase, tensors that can be live together have separate storage. Sorting each phase's requests by size lets the largest request in each phase share a handle, then the second largest, and so on. The stream and mixer buffers have explicit last consumers. For example, a routed block can write its packed expert input over the original streams once the shortcut has read them. The alternate streams and the router logits, IDs and weights stay live through their respective consumers. The graph records the shared handles so the barrier planner sees the dependencies.
@@ -1315,7 +1333,7 @@ build/quench-server ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp ... \
   --alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench
 ```
 
-The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is given as `NAME=DIR`. With a 2,048-row chunk the defaults plan 34.23 GiB at 65,536 positions. The 131,072-position plan is 34.80 GiB. Both are tight on the 48 GiB M5 Max. See [scratch reuse](#scratch-reuse) for measured allocations.
+The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is given as `NAME=DIR`. With a 2,048-row chunk the defaults plan 33.81 GiB at 65,536 positions. The 131,072-position plan is 34.38 GiB. Both are tight on the 48 GiB M5 Max. See [token embedding memory](#token-embedding-memory) for measured allocations.
 
 - **Chat format.** `src/chat_mistral5.c` handles system messages (`developer` too), multi-turn history, tools, tool calls and results. Reasoning from earlier assistant turns (`reasoning_content` or `reasoning`) is always rendered, as mistral-common does. `chat_template_kwargs.preserve_thinking` is accepted and ignored.
 - **Reasoning effort.** The model always reasons. Requests go through the server's mapping: `minimal` and `low` become low, `medium` and `high` become high, and `xhigh` and `max` become max. With no effort, the default is high. `reasoning_effort: "none"` and `enable_thinking: false` are refused with 400 ("use reasoning_effort=low"). `reasoning_budget` is Qwen4-only and is refused.

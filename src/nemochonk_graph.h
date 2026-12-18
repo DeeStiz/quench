@@ -41,7 +41,7 @@ typedef struct {
   nk_block block[M5_MAX_BLOCKS];
   q35_matrix embed, head;
   uint32_t readout, norm_f; // F32 [streams] read logits, BF16 [dim]
-  uint32_t io_ids, dummy, logits, pairs, token;
+  uint32_t io_ids, dummy, logits, pairs, token; // io_ids indexes the staged embedding rows
   // Debug taps (0: off, no ops recorded): F32 [blocks, nk_tap_width] of the
   // last row after each block: its S streams, then for an MoE block the
   // router logits [experts], the chosen IDs [topk] (u32) and weights [topk].

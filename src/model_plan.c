@@ -157,8 +157,8 @@ static int generic_rule(const char *name, uint64_t offset, int quantized, void *
   return offset % 16 == 0 || (!typed && quantized);
 }
 
-int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
-                            qd_bind_bytes *out) {
+static int plan_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
+                           int (*keep)(const char *), qd_bind_bytes *out) {
   *out = (qd_bind_bytes){0};
   uint32_t total = qd_checkpoint_count(c), n = 0;
   bind_item *t = malloc((total ? total : 1) * sizeof *t);
@@ -166,7 +166,7 @@ int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int type
     return -1;
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *x = qd_checkpoint_tensor(c, i);
-    if (x->component == component && x->bytes)
+    if (x->component == component && x->bytes && (!keep || keep(x->name)))
       t[n++] = (bind_item){x->name, qd_checkpoint_shard(c, x->shard), x->offset, x->bytes, 0};
   }
   qsort(t, n, sizeof *t, by_file);
@@ -175,6 +175,16 @@ int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int type
     status = bind_spans(t, n, generic_rule, &typed, QD_BIND_SPLIT_COPIES, out);
   free(t);
   return status;
+}
+
+int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
+                            qd_bind_bytes *out) {
+  return plan_checkpoint(c, component, typed, NULL, out);
+}
+
+int qd_plan_bind_selected(const qd_checkpoint *c, uint32_t component,
+                           int (*keep)(const char *), qd_bind_bytes *out) {
+  return plan_checkpoint(c, component, 1, keep, out);
 }
 
 int qd_plan_bind_file(qd_plan_tensor *tensors, uint32_t count, qd_map_rule rule,

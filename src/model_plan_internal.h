@@ -63,6 +63,10 @@ typedef int (*qd_map_rule)(const char *name, uint64_t offset, int quantized,
 int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component,
                             int typed, qd_bind_bytes *out);
 
+// Match qd_weights_bind_selected for an aligned, filtered component.
+int qd_plan_bind_selected(const qd_checkpoint *c, uint32_t component,
+                           int (*keep)(const char *), qd_bind_bytes *out);
+
 // The DFlash2 and DSpark loaders' layout over one safetensors file's tensors
 // (sorted by offset here), with rule deciding which tensors map: a span covers
 // its whole contiguous group, copies included (QD_BIND_WHOLE_GROUP).
