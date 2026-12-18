@@ -907,7 +907,7 @@ Step 1 of [Next: Metal](#next-metal). numpy and the standard library only (no to
 - `pack_codes` and `unpack_codes`: one LSB-first bit stream per row in little-endian `uint32` words, for any width from 1 to 8 bits (3- and 6-bit codes cross words). Codes that do not fit are refused.
 - `mxfp4_dequant`: E2M1 codes, low nibble first, UE8M0 scale `2^(e − 127)` per 32 values.
 - `allocate(usage, budget_bpw)`: the study's greedy knapsack with mean smoothing and ties to the lowest (layer, expert). The converter itself reads the widths from the allocation file and never reallocates; `allocate` is there so the rule that makes those files is tested.
-- `write_safetensors` and the streaming `ShardWriter`: every tensor starts on a 16-byte file offset (the header is padded with spaces to 16 bytes and zero bytes pad between tensors), and data whose size disagrees with its shape is refused.
+- `write_safetensors` and the streaming `ShardWriter`: every tensor starts on a 16-byte file offset (the header is padded with spaces to 16 bytes), each gap before a boundary is indexed as a zero `U8 [gap]` tensor named `__pad__.<n>` so the byte buffer has no holes (the safetensors format forbids them), and data whose size disagrees with its shape is refused. Names starting `__pad__.` are reserved.
 
 The searches are vectorised over groups in slices of 8,192 groups, so the temporaries stay in cache; nothing loops per weight. One expert's two matrices take 0.14 s at q2g128a (16 clip pairs) and 0.067 s at q3g128c or q4g128c (5 pairs) on one core of the M5 Max.
 
@@ -940,7 +940,7 @@ KS-33mg/R-q4 from the [recommendation](#recommendation), with two departures: th
 | Norms, logits, conv weights, `A_log`, `dt_bias`, router biases | BF16 / F32 | 0.005 |
 | **Text only** | | **33.188** |
 | MTP head: 512 experts at q2g128a, its matrices q4g64 / q8g64, norms | | 0.886 |
-| **Total** (36,586,465,152 bytes on disk in 31 shards, headers included) | | **34.074** |
+| **Total** (36,586,484,400 bytes on disk in 31 shards, headers included) | | **34.074** |
 
 The text-only total is the study's 33.00 GiB plus the head's 0.1875 GiB. The plan in the [recommendation](#recommendation) (KS-33m with MTP, 35.56 GiB, 1.9 GiB spare at 65,536 positions) came from `quench check --rest-bits 4.5`, which prices large BF16 matrices, the head included, at the rest bits, so the converted head's q8g64 should leave about 1.7 GiB (an estimate; `quench check` cannot read the folder yet).
 
@@ -957,7 +957,7 @@ The text-only total is the study's 33.00 GiB plus the head's 0.1875 GiB. The pla
 | `quench_nemochonk.json` | the metadata block below |
 | `params.json`, `tekken.json` | copied unchanged: the C reader's configuration and the tokenizer |
 
-Every shard's `__metadata__` holds `format` (`quench-nemochonk/1`), `expert_layout`, `allocation_sha256`, `plan_sha256` and `config` (`quench_nemochonk.json`). Every tensor starts on a 16-byte file offset.
+Every shard's `__metadata__` holds `format` (`quench-nemochonk/1`), `expert_layout`, `allocation_sha256`, `plan_sha256` and `config` (`quench_nemochonk.json`). Every tensor starts on a 16-byte file offset. Gaps are filled by zero `U8` tensors named `__pad__.<n>` (1–15 bytes each, numbered per shard), so stock `safetensors` readers open every shard; they are not in the index's `weight_map`, and `src/checkpoint.c` and `src/model_plan.c` skip them.
 
 Names keep the consolidated checkpoint's prefixes (`layers.N.` with N the sublayer index, so an MoE block's weights sit under its mixer's index as before, `mtp_layers.0.`, top-level names), with these rules:
 
@@ -989,8 +989,8 @@ The FP8 indexer keys are computed at run time (`nca_index_key`: LayerNorm with b
 
 - Every output tensor's dtype, shape and offset is planned from the source index and the allocation before any weight is read, so each shard's header is written first and the data streams after it.
 - Experts run in two `spawn` worker processes, four experts a job, each reading its own experts with `pread` and `F_NOCACHE` (the live server's page cache is left alone); the writer also sets `F_NOCACHE`. Large matrices (embedding, head, dense FFNs) are quantised in row chunks of 16 M source values.
-- A shard is written as `NAME.partial` and renamed when complete. A rerun skips shards whose size matches the plan (tested: a run stopped during shard 2 and rerun skipped shard 1, and shards 1 and 2 were byte-identical to the full run's); an `flock` on `.convert-lock` refuses a second run on the same folder; `.convert-plan` holds the plan's SHA-256, and a rerun against a different plan is refused. `model.safetensors.index.json`, `quench_nemochonk.json` and the copied files are written last, so a folder without the index is unfinished.
-- The run took 833 s under `nice -n 10`: 24–29 s a layer of experts (38 s for the MTP head's, all at q2g128a), 36 s for the two rest shards. The main process read 9.5 GiB; the workers read the experts (44.6 GiB of MXFP4 by the reader's tally, not counted during the run).
+- A shard is written as `NAME.partial` and renamed when complete. A rerun skips shards whose size matches the plan and whose header carries the same plan SHA-256 (tested: a run stopped during shard 2 and rerun skipped shard 1, and shards 1 and 2 were byte-identical to the full run's); an `flock` on `.convert-lock` refuses a second run on the same folder; `.convert-plan` holds the plan's SHA-256, and a rerun against a different plan is refused. `model.safetensors.index.json`, `quench_nemochonk.json` and the copied files are written last, so a folder without the index is unfinished.
+- `--replace` rewrites a finished folder in place: it removes the index first (so the folder reads as unfinished) and rewrites every shard whose header names another plan. The folder was rewritten this way when the padding tensors were added (874 s); all 1,990 tensors' bytes have the same SHA-256 as before, so the round trip and KL results below carry over. The first run took 833 s under `nice -n 10`: 24–29 s a layer of experts (38 s for the MTP head's, all at q2g128a), 36 s for the two rest shards. The main process read 9.5 GiB; the workers read the experts (44.6 GiB of MXFP4 by the reader's tally, not counted during the run).
 
 Memory was measured on a rerun of three representative shards (one MoE layer's experts and both rest shards) under `/usr/bin/time -l`, since the full run was not wrapped: the main process peaks at 2.80 GiB (2,869 MiB) while it quantises the head (it holds the head's 0.8 GiB of codes until the shard's write), each worker at 0.70 GiB, so the conversion stays under 4.2 GiB in all. The rest shard's payload was bit-identical to the full run's.
 
@@ -998,7 +998,7 @@ Memory was measured on a rerun of three representative shards (one MoE layer's e
 
 `verify --study` (`build/verify.json`, not committed) reads the written files with its own header parser:
 
-- **Structure.** 1,990 tensors in 31 shards; every tensor on a 16-byte file offset, every size equal to its shape, each shard's last tensor ending at the end of its file, the index agreeing with the headers. No problems.
+- **Structure.** 1,990 tensors in 31 shards; every tensor on a 16-byte file offset, every size equal to its shape, each shard's ranges, its 245 `__pad__` tensors included, tiling the byte buffer from 0 to the end of the file with no hole, the index agreeing with the headers. No problems. `safetensors` 0.x `safe_open` opens all 31 shards.
 - **Allocation.** The recorded SHA-256 equals `tools/nemochonk_alloc_ks33mg.json`'s (`fef35342…5e9da8`); the plan refuses a file whose counts disagree with its widths or whose layers are not the checkpoint's MoE layers.
 - **Round trip.** Dequantised from the written bytes and compared with quantising the re-read source two ways: the converter's numpy rules, and the study's own torch `fake()` (`affine` and `affine_free` in `tools/nemochonk_quant_study.py`). 22 matrices on 128–256 random rows each (head, embedding, `mtp_linear`, three router gates, 16 others), and 30 experts found through the stored table: three of each width in layers 5, 36 and 66 (the first, middle and last MoE layers), three MTP experts, up and down. **All 82 matrices (22 + 60) are equal to both bit for bit**, so no group's clip choice broke a near-tie differently from the study's summation order. Eight copied tensors (`A_log` widened, `conv_w`, `o_norm`, read logits) are exact.
 - **`quench check`** refuses the folder: `layers.5.experts.table: unknown tensor namespace`. The C reader (`src/checkpoint.c`, `m5_check_tensors`) knows only the consolidated names. It needs a converted-checkpoint path keyed on `quench_nemochonk.json`'s `format`; see [Next: Metal](#next-metal).
@@ -1031,7 +1031,7 @@ The converted checkpoint reproduces the study's row to the head's difference (0.
 | Search slices of 2,048, 8,192 or 32,768 groups | | 0.141–0.151 s an expert at q2 | 8,192 kept; no difference |
 | MTP experts at q3g128c | +0.37 GiB | not measured | q2g128a, as the study sized the head (0.89 GiB); MTP acceptance is unmeasured at any width |
 | A torch converter | | | numpy only, so the core's tests run on Linux without torch |
-| Contiguous tensors, so stock `safetensors` loads every shard | | the 16-byte alignment needs zero padding after tensors such as the F32 `[3]` logits, and `safetensors` 0.x refuses the gaps ("invalid offset") in the two rest shards; the expert shards load | alignment kept (the acceptance tests require it); Quench's reader checks each range against its shape and the file only |
+| Zero gaps between tensors without index entries | | the first conversion did this; `safetensors` 0.x refused the two rest shards ("invalid offset"), and the format forbids holes in the byte buffer | gaps are now `__pad__.<n>` U8 tensors; every shard opens with `safe_open` |
 
 ## Next: Metal
 
