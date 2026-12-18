@@ -16,8 +16,8 @@ nemochonk-moe-unit-test: build/nemochonk_moe_unit_test
 	build/nemochonk_moe_unit_test src/nemochonk_moe.metal
 portable-test: nemochonk-moe-unit-test
 
-# Oracle fixture (CPU, reads about 5 GiB of the checkpoint, writes about
-# 2.6 GB): the Python oracle through block 4 on 512 IDs, then MoE blocks 3
+# Oracle fixture (CPU, about 2 minutes; reads about 4 GiB through the oracle
+# and 3.2 GiB of MXFP4 experts to pack, writes about 2.6 GB): the Python oracle through block 4 on 512 IDs, then MoE blocks 3
 # and 4 requantised (experts 2/3/4-bit by expert ID, the rest q4g64 and
 # q8g64). Needs the oracle's environment (torch, safetensors, mistral-common).
 # Run it before the GPU window; the GPU goal does not rebuild it.

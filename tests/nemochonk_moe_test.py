@@ -45,7 +45,16 @@ U32 = ct.c_uint32
 # the matrix-unit kernels, each up to 2^-9 relative. The negative controls land
 # far above.
 TOL = 1e-2
-TOL_WTS = 1e-4     # routing weights: F32 throughout
+# Per row (max |diff| over the largest value of the row's update or either of
+# its parts): up to five BF16 roundings stack on one element (latent, normed
+# latent, routed output, shared hidden layer, shared output), about 5 * 2^-9.
+# The worst of the 4,096 rows checked reached 1.09% (block 3 with the router
+# bias dropped), so a 1% row gate was too tight; the block-wide gate stays 1%.
+ROW_TOL = 2e-2
+# Routing weights are F32 throughout, but an element of the BF16 reader output
+# can land on the neighbouring BF16 value when the F32 sums differ in their
+# last bit; one such element moves a logit by about 1e-4.
+TOL_WTS = 1e-3
 TIE_MARGIN = 1e-4  # oracle key margin below which a different top-10 is a near-tie
 NEG_MARGIN = 10.0
 
@@ -193,9 +202,22 @@ def bf16_float(u):
 def rel(got, ref):
     got, ref = np.asarray(got, np.float64), np.asarray(ref, np.float64)
     top = float(np.abs(ref).max())
-    return {"max_rel": float(np.abs(got - ref).max() / top),
-            "rms_rel": float(np.sqrt(((got - ref) ** 2).mean() / (ref ** 2).mean())),
-            "max_ref": top}
+    out = {"max_rel": float(np.abs(got - ref).max() / top),
+           "rms_rel": float(np.sqrt(((got - ref) ** 2).mean() / (ref ** 2).mean())),
+           "max_ref": top}
+    if got.ndim == 2:  # the worst row against that row's own largest value
+        out["row_max_rel"] = float((np.abs(got - ref).max(1) / np.abs(ref).max(1)).max())
+    return out
+
+
+def parts_rel(got, ref, routed, shared):
+    """rel(), plus the worst row's max |diff| over the largest value of that row's
+    update or either of its parts: the BF16 rounding errors scale with the routed
+    and shared outputs, which can cancel in their sum."""
+    out = rel(got, ref)
+    scale = np.maximum(np.abs(ref).max(1), np.maximum(np.abs(routed).max(1), np.abs(shared).max(1)))
+    out["row_parts_rel"] = float((np.abs(np.asarray(got, np.float64) - ref).max(1) / scale).max())
+    return out
 
 
 def split3(words, cols):
@@ -283,9 +305,11 @@ def main():
         report.append({"case": case, **kw})
         print(json.dumps(report[-1]), flush=True)
 
-    def check(name, stats, tol):
-        ok = stats["max_rel"] <= tol
-        note(name, **{k: round(v, 7) for k, v in stats.items()}, tol=tol, **{"pass": ok})
+    def check(name, stats, tol, row_key=None, row_tol=None):
+        row_tol = tol if row_tol is None else row_tol
+        ok = stats["max_rel"] <= tol and (row_key is None or stats[row_key] <= row_tol)
+        extra = {"row_tol": row_tol} if row_key else {}
+        note(name, **{k: round(v, 7) for k, v in stats.items()}, tol=tol, **extra, **{"pass": ok})
         if not ok:
             failures.append(name)
         return ok
@@ -316,14 +340,16 @@ def main():
                 ref_order = np.argsort(a["ids"][np.asarray(rows)[same]], 1)
                 w_got = np.take_along_axis(wts[same], order, 1)
                 w_ref = np.take_along_axis(a["wts"][np.asarray(rows)[same]], ref_order, 1)
-                check(f"{tag} {name} routing weights", rel(w_got, w_ref), TOL_WTS)
+                check(f"{tag} {name} routing weights", rel(w_got, w_ref), TOL_WTS, "row_max_rel")
             return same
 
         def compare(name, rows, mode, slots=None):
             rows = list(rows)
             u, ids, wts, _, _ = blk.run(rows, mode)
             same = routing(name, rows, ids, wts)
-            check(f"{tag} {name} update", rel(u[same], a["u"][np.asarray(rows)[same]]), TOL)
+            r = np.asarray(rows)[same]
+            check(f"{tag} {name} update", parts_rel(u[same], a["u"][r], a["routed"][r], a["shared"][r]),
+                  TOL, "row_parts_rel", ROW_TOL)
             if slots is not None:
                 slots.append(ids.ravel())
             return u
@@ -331,21 +357,28 @@ def main():
         # Prefill over every row, and at lengths across tile and run edges.
         pre_slots = []
         full = compare(f"prefill {N}", range(N), PREFILL, pre_slots)
+        sc_gpu = dev.read(blk.s.sc, np.uint16, N * blk.D).astype(np.int32)
+        sc_ref = (a["sc"].astype(np.float32).view(np.uint32) >> 16).astype(np.int32).ravel()
+        note(f"{tag} BF16 reader output against the oracle's rounding (not gated)",
+             elements_differing=int((sc_gpu != sc_ref).sum()), elements=int(sc_ref.size),
+             max_ulps=int(np.abs(sc_gpu - sc_ref).max()))
         for T in (1, 9, 16, 17, 100):
             compare(f"prefill {T}", range(T), PREFILL)
         # Decode one row a dispatch, then 4- and 8-row batches.
-        dec_slots, dec = [], []
+        dec_slots, dec, dec_s = [], [], []
         for t in range(N):
-            u, ids, wts, _, _ = blk.run([t], DECODE)
+            u, ids, wts, sec, _ = blk.run([t], DECODE)
             dec.append(u[0])
             dec_slots.append(ids.ravel())
+            dec_s.append(sec)
         dec = np.stack(dec)
         ids_dec = np.concatenate(dec_slots).reshape(N, K)
         same = (np.sort(ids_dec.astype(np.int64), 1) == ref_sets).all(1)
         bad = np.flatnonzero(~same)
         gate(f"{tag} decode 1x{N} routing", bool((a["margin"][bad] < TIE_MARGIN).all()),
              differing=int(bad.size), differing_margins=[float(f"{m:.3g}") for m in a["margin"][bad][:8]])
-        check(f"{tag} decode 1x{N} update", rel(dec[same], a["u"][same]), TOL)
+        check(f"{tag} decode 1x{N} update",
+              parts_rel(dec[same], a["u"][same], a["routed"][same], a["shared"][same]), TOL, "row_parts_rel", ROW_TOL)
         for B in (4, 8):
             compare(f"decode {B} rows at 40", range(40, 40 + B), DECODE)
         note(f"{tag} decode vs prefill (not gated)", **{k: round(v, 7) for k, v in rel(dec, full).items()})
@@ -378,6 +411,8 @@ def main():
         miss = rel(u, a["u"])["max_rel"]
         routed = bf16_float(dev.read(blk.s.routed, np.uint16, N * blk.D)).reshape(N, blk.D)
         miss_routed = rel(routed, a["routed"])["max_rel"]
+        check(f"{tag} router bias dropped against the oracle without bias",
+              parts_rel(u, a["u_nobias"], a["u_nobias"] - a["shared"], a["shared"]), TOL, "row_parts_rel", ROW_TOL)
         # The shared expert is unchanged and the routed weights still sum to
         # routed_scale, so the update moves less than the selections: gate on the
         # selections moving and the update failing the check the real path passes.
@@ -405,7 +440,8 @@ def main():
 
         # Timing (not gated): one command buffer per dispatch of the whole block
         # (submission included), and the block or its routed-expert ops replayed
-        # back to back in one command buffer (GPU time per copy, best of three).
+        # back to back in one command buffer (GPU time per copy, best of three;
+        # the same rows each copy, so the same experts stay warm in decode).
         def timing(rows, mode, copies):
             n = len(rows)
             dev.write(blk.s_in, a["s_in"][rows])
@@ -423,6 +459,7 @@ def main():
         moved = sum(8 * int(meta["hidden"]) * int(meta["latent"]) * int(bits[e]) // 32 +
                     4 * 2 * int(meta["hidden"]) * int(meta["latent"]) // 128 for e in used)
         note(f"{tag} timing (not gated)", **t,
+             decode_each_row_submit_ms_median=round(float(np.median(dec_s)) * 1e3, 3),
              prefill_expert_bytes_once=moved)
 
     if failures:

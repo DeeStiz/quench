@@ -407,7 +407,7 @@ quench-build gpu --consumers-paused -- make nemochonk-moe-gpu-test
 **Unit test.** It checks dimensions and refusals, the expert table's offsets and 16-byte alignment, the scratch sizes and grouped bounds, and the signature table against the `.metal` source. It also checks the decode and prefill op lists, their grids and parameters, and the barrier plan. It passes on Linux under `make portable-test`.
 
 **Fixture.** `tools/nemochonk_moe_fixture.py` runs the oracle on 512 IDs of mixed text (prose, code, French and German, numbers) through block 4. It captures MoE blocks 3 (after attention) and 4 (after GDP): the streams at both read points and the oracle's update with the checkpoint's weights. Then it requantises:
-- **Routed experts.** All 512 per layer, from MXFP4, by expert ID mod 3: q2g128a, q3g128c and q4g128c (the study's free affine with clip search). Real allocation comes from the knapsack later. They are packed in the [pinned layout](#expert-layout).
+- **Routed experts.** All 512 per layer, from MXFP4, by expert ID mod 3: q2g128a, q3g128c and q4g128c (the study's free affine with clip search). Real allocation comes from the knapsack later. They are packed in the layout settled on `spike/nemochonk-expert-layout` (its `docs/nemochonk.md` "Expert layout"; not on main yet).
 - **Gate** q8g64. **Latent projections and shared expert** q4g64 by MLX's rule, from the BF16 source as the study's requantising policies do (FP8 qscales dropped).
 
 It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm`, `_route`, `_experts`, `_dense`). The weights are dequantised exactly, as `code · scale + bias` in F32. The reader outputs are rounded to BF16 as the kernels store them. Without that rounding, 10 of 512 rows (block 3) and 17 (block 4) change their top 10.
@@ -417,13 +417,16 @@ It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm
 | Check | Worst | Gate |
 | --- | ---: | ---: |
 | Routing, every prefill and decode case | one row of block 4's 512 differs, in prefill and in decode (oracle margin 9.0e-6 between the 10th and 11th key); block 3 none | differences only below a 1e-4 margin |
-| Routing weights (rows with the same top 10) | 7.8e-5 | 1e-4 |
-| Prefill update: 512 rows, and 1, 9, 16, 17 and 100 | 0.44% (block 4, 1 row) | 1% |
-| Decode update: every row alone, and 4- and 8-row batches | 0.27% | 1% |
+| Routing weights (rows with the same top 10) | 7.8e-5; worst row 1.7e-4 of its largest weight | 1e-3, rows too |
+| Prefill update: 512 rows, and 1, 9, 16, 17 and 100 | 0.44% (block 4, 1 row); worst row 0.85% | 1%; rows 2% |
+| Decode update: every row alone, and 4- and 8-row batches | 0.27%; worst row 0.79% | 1%; rows 2% |
 | Forced routing: one row repeated 100 and 200 times (2 and 4 runs an expert) | 0.39%; all rows bit-identical | 1% |
+| Router bias dropped, against the oracle without the bias | 0.22%; worst row 1.09% | 1%; rows 2% |
 | Negative control: 3-bit experts in the split layout | 32–98% | must exceed 10% |
 | Negative control: router bias dropped | 96–99% of rows move, 100% match the oracle's choice without bias; update 5.9–6.9% | rows move, update misses 1% |
 
+- **Per row.** "Worst row" is a row's max |Metal − oracle| over the largest value of that row's update or of either part (routed, shared), which can cancel in the sum.
+- **Reader output.** Of 1,572,864 BF16 reader outputs, 53 (block 3) and 8 (block 4) differ from the oracle's rounding of its F32 value. Block 4's differ by 1 ulp. Block 3's reach 21 ulps on values near zero, where the three streams cancel. One such element moves a logit by about 1e-4, which is what the routing-weight error and the near-tie are made of.
 - **Coverage.** Slots at 2/3/4 bits: 1,681/1,693/1,746 (block 3) and 1,575/1,783/1,762 (block 4), the same in prefill and decode. 504 and 498 experts are used. The most rows on one expert is 47 and 113, so block 4 takes the multi-run path on real routing as well.
 - **Decode against prefill** (not gated): 0.31–0.34%.
 - **Gap to the checkpoint's own weights** (MXFP4 experts, FP8-rounded shared expert, F32 input): max 12.1% and 19.6%, RMS 28% and 19% of the update's RMS. This is the ID-mod-3 requantisation, a third of it at 2 bits, not a kernel error.
@@ -431,14 +434,16 @@ It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm
 
 | Rows | Block (ms) | Routed experts (ms) | One submission (ms) |
 | ---: | ---: | ---: | ---: |
-| 1 (decode) | 0.18 | 0.058 | 0.29–0.32 |
-| 4 (decode) | 0.39–0.40 | 0.20–0.21 | 0.52 |
-| 160 (prefill) | 5.5–5.7 | 5.0–5.3 | 5.6–5.9 |
-| 512 (prefill) | 7.7 | 6.3–6.4 | 7.8–7.9 |
+| 1 (decode) | 0.18 | 0.058 | 0.31–0.33 |
+| 4 (decode) | 0.39–0.40 | 0.20–0.21 | 0.51–0.53 |
+| 160 (prefill) | 5.4–5.8 | 5.0–5.3 | 5.6–5.9 |
+| 512 (prefill) | 7.6–7.7 | 6.1–6.4 | 7.8–7.9 |
+
+The replays repeat the same rows, so in decode the same ten experts stay warm. Each of the 512 rows decoded alone, one command buffer each, has a median of 0.32 ms with submission included.
 
 - **Decode experts.** 58 µs for one token's ten experts sits on the layout spike's bytes line (45–64 µs at 2–4 bits), with a third of the slots at 4 bits here. The other 0.12 ms of the decode block reads about 17 MB (gate, latent projections, shared expert) and is not at the bandwidth line: `q35_affine_linear` and five small kernels.
 - **Prefill experts.** 512 rows read 1.29 GB of expert weights if each is read once. That is 2.6 ms at 500 GB/s; the kernels take 6.4 ms. Each run rereads its expert, and a run of one tile leaves three of four simdgroups idle.
-- **Projection.** Over 28 MoE layers, about 5 ms of a decoded token's time is MoE (1.6 ms of it routed experts), and 512-token prefill is about 0.22 s.
+- **Projection,** from the same-row replays: over 28 MoE layers, about 5 ms of a decoded token's time is MoE (1.6 ms of it routed experts), and 512-token prefill is about 0.22 s.
 
 ### Tried and dropped
 
@@ -446,7 +451,10 @@ It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm
 - **The staged q8 kernel's F32 split-K partials for the prefill router.** Not built. Its BF16 weight tiles would make prefill and decode pick differently at near-ties. The router kernel is the same for both.
 - **32-row tiles,** as Gemma 4 and Nemotron-H group. Not built. At an average of 10 rows an expert they would pad 3.2× against about 1.6× for 16-row tiles.
 - **The existing plan kernels** (`gemma4_moe_plan`, `nh_moe_plan`). They hold 256 experts in threadgroup memory and loop every slot per expert. `ncm_plan` counts with threadgroup atomics for up to 1,024 experts.
-- **Reference without BF16 reader output.** The first fixture design compared against the oracle on the F32 reader output. That moves 10 and 17 rows' top 10, so the reference rounds the reader output as the kernels do, and the fixture records the count.
+- **Reference on the F32 reader output.** Measured in the fixture as a diagnostic: routing on the F32 reader output instead of its BF16 rounding moves 10 (block 3) and 17 (block 4) rows' top 10. The reference therefore rounds the reader output as the kernels do, and the fixture prints the count.
+- **Tighter gates, changed after measuring.**
+  - Routing weights at 1e-4. The worst row reached 1.7e-4, from reader outputs that land on a neighbouring BF16 value. The gate is now 1e-3.
+  - Rows at 1%. The worst row reached 1.09% on the bias-dropped routing and 0.85% on the real routing. About five BF16 roundings (5 × 2⁻⁹ ≈ 1%) can stack on one element. The row gate is now 2%; the block-wide gate stays 1%.
 - **Negative control gate of 10× the tolerance on the router-bias control.** The first GPU run failed it: dropping the bias moved 96–99% of the rows' selections, yet the update missed by only 5.9% and 6.9%. The shared expert is unchanged and the routed weights still sum to 3.16. The gate is now that the selections move and match the oracle's own choice without the bias, and that the update fails the 1% tolerance. The routed output alone misses by 8.5–10.3%. The layout control keeps the 10× gate.
 - **Not tried.**
   - Fusing the up and down expert matrices per run, so the BF16 hidden layer (104 MiB at 512 rows) never reaches memory.
@@ -459,7 +467,7 @@ It reruns the oracle's own MoE pieces in `run_blocks`' order (`_read`, `rms_norm
   - **Codes:** `U32`, experts in ID order. Each expert holds up `[4096, 768·b/32]` then down `[768, 4096·b/32]`, each row one LSB-first stream in little-endian words. That is 196,608 / 294,912 / 393,216 words a matrix at 2 / 3 / 4 bits.
   - **Scales:** `BF16`; per expert, up scales `[4096, 6]`, up biases, down scales `[768, 32]`, down biases: 98,304 values (196,608 bytes) an expert.
   - **Table:** `U32 [512, 5]`: bits, up code word, up scale index, down code word, down scale index. `ncm_expert_table` builds it from the widths, so the converter can store either the table or the widths (`U8 [512]`) and let the adapter build it.
-  - **Alignment:** every expert's codes and scales are multiples of 16 bytes, so 16-byte tensor starts keep every record aligned. Offsets fit 32 bits up to 4-bit experts.
+  - **Alignment, required:** the MoE kernels read expert codes, scales and the gate through aligned `uint`, `ushort` and `bfloat` pointers (no byte-aligned `FileWord` reads), so these tensors must start on 16 bytes. Every expert's codes and scales are multiples of 16 bytes, so each record stays aligned. Offsets fit 32 bits up to 4-bit experts.
   - **Metadata:** record the layout and group in the safetensors metadata, for example `"expert_layout": "lsb-stream-u32/g128/bf16-scale-then-bias/record5"`.
 - **Rest of the block.** Gate q8g64; `router_biases` F32 `[512]`; `routed_expert_down_proj`, `routed_expert_up_proj` and the shared expert's `w1`, `w2` q4g64 from the BF16 source; `routed_expert_norm`, `ffn_norm`, `shortcut_moe_pre_norm` BF16. The kernels read the 3-wide read logits (`shortcut_moe_reader`, `ffn_connection.reader`, stored BF16) as F32, so the converter widens them.
 - **Wiring.**
