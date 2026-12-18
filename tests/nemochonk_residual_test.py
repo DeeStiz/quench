@@ -57,8 +57,11 @@ TOL_INC_ALL = 4e-2
 # In the chain the router's input carries the upstream blocks' BF16 noise
 # (about 0.4% of the streams), so near-ties are wider than in the MoE test
 # (1e-4 there): a differing top-10 passes when the oracle's 10th-to-11th key
-# margin is under CHAIN_TIE, and at most MAX_FLIPS of the rows may differ.
-CHAIN_TIE = 5e-3
+# margin is under CHAIN_TIE (the largest measured was 1.6e-3), and at most
+# MAX_FLIPS of the rows may differ (3.7-5.9% measured). The margin bound is
+# weak on its own: 53% (block 3) and 66% (block 4) of the rows have margins
+# under 2e-3. The share of rows is the binding routing gate.
+CHAIN_TIE = 2e-3
 MAX_FLIPS = 0.1
 # The residual ops alone, on F32 inputs: fma against a product and a sum.
 TOL_EXACT = 1e-6
@@ -446,8 +449,9 @@ def main():
     b_s, b_l, b_n = dev.buffer(fs), dev.buffer(fz["readout_logit"]), dev.buffer(fz["norm"])
     b_pre, b_out = dev.buffer(nbytes=n * D * 4), dev.buffer(nbytes=n * D * 2)
     dev.run(lambda g: L.ncr_emit_readout(g, P_(rd), b_s, b_l, b_n, b_pre, b_out, n))
-    check("ncr_readout on the oracle's final streams: before the norm", dev.read(b_pre, np.float32).reshape(n, D),
-          fz["pre"], TOL_EXACT, max_stream=round(float(np.abs(fs).max()), 2))
+    got_pre = dev.read(b_pre, np.float32).reshape(n, D)
+    check("ncr_readout on the oracle's final streams: before the norm", got_pre, fz["pre"], TOL_EXACT,
+          max_stream=round(float(np.abs(fs).max()), 2), same_bits=bool(np.array_equal(got_pre, fz["pre"])))
     check("ncr_readout on the oracle's final streams: normed (BF16)",
           bf16_float(dev.read(b_out, np.uint16)).reshape(n, D), fz["normed"], TOL_BF16)
 
@@ -478,9 +482,11 @@ def main():
                         np.sort(refs[k]["ref.ids"].astype(np.int64), 1)).all(1)
                 bad = np.flatnonzero(~same)
                 margins = refs[k]["ref.margin"][bad]
+                swaps = [int(np.setdiff1d(routes[k][r], refs[k]["ref.ids"][r]).size) for r in bad]
                 gate(f"{name} block {k} routing", bool((margins < CHAIN_TIE).all()) and
                      bad.size <= MAX_FLIPS * N, differing=int(bad.size), rows=N,
                      largest_margin=float(f"{margins.max():.3g}") if bad.size else 0.0,
+                     experts_swapped_per_row=np.bincount(swaps, minlength=2)[1:].tolist() if swaps else [],
                      tie=CHAIN_TIE, max_share=MAX_FLIPS)
                 flipped |= ~same
             ok = ~flipped

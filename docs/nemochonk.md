@@ -766,9 +766,9 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 | Check | Worst | Gate |
 | --- | ---: | ---: |
 | `ncr_write` on the oracle's two writes, F32 update; BF16 update, in place | 1e-8 to 7e-8 | 1e-6 |
-| `ncr_readout` on the oracle's final streams (values up to 1,661): before the norm; normed | 0 (same bits); 0.19% | 1e-6; 0.5% |
+| `ncr_readout` on the oracle's final streams (values up to 1,661): before the norm; normed | same bits (`np.array_equal`); 0.19% | 1e-6; 0.5% |
 | `ncr_embed` | same bits as the exact dequantisation | exact |
-| MoE routing, prefill: rows whose top 10 differs | block 3: 19 of 512, oracle margins up to 7.7e-4; block 4: 30, up to 1.6e-3 | margins under 5e-3, at most 10% of rows |
+| MoE routing, prefill: rows whose top 10 differs | block 3: 19 of 512, oracle margins up to 7.7e-4; block 4: 30, up to 1.6e-3; each differs by one expert | at most 10% of rows, margins under 2e-3 |
 | Prefill streams after each block, rows routed alike (493 and 465 rows in blocks 3 and 4) | 0.38–0.41% | 1% |
 | Prefill increments (streams after − before), rows routed alike | 0.12–0.73% | 1% |
 | Prefill, all rows: streams; increments | 1.02%; 2.6% (block 4) | 2%; 4% |
@@ -780,10 +780,10 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 | The same rows against the oracle, rows routed alike | 0.22% | 1% |
 | Readout of the chain's last streams: before the norm; normed | 0.39%; 0.37% (rows routed alike); 0.99%; 0.58% (all rows) | 1% rows routed alike, 2% all |
 | Negative control: retention logits negated | block 0's increment 5.7%, streams after block 4 12.6% | must fail 4% and 2% |
-| Negative control: the MoE shortcut reading the streams after the mixer's write | block 3 moves 329 rows (36 outside the near-tie band); increment on the rest 1.23% | must fail the routing gate and 1% |
+| Negative control: the MoE shortcut reading the streams after the mixer's write | block 3 moves 329 of 512 rows (127 with margins over 2e-3); increment on the rest 1.23% | must fail the routing gate (51 rows) and 1% |
 
-- **Routing near-ties.** The chain's router sees inputs that already carry three blocks' BF16 noise (0.4% of the streams), so its near-ties are wider than the MoE test's teacher-forced 1e-4. A row whose top 10 differs changes its update by up to 2.6% of the block's largest increment. Excluding those rows, the MoE blocks 3 and 4 stay within 0.43% and 0.52% (increment) and 0.41% (streams). Through block 4's GDP state they also reach later rows, which stay inside the 1% gate.
-- **Error sources.** Each block's increment error on rows routed alike (0.12–0.73%) is the level each kernel family reached alone (GDP 0.47%, attention 0.31%, MoE 0.44%). The residual ops add nothing measurable: `ncr_write` and `ncr_readout` agree with the oracle to F32 rounding.
+- **Routing near-ties.** The chain's router sees inputs that already carry three blocks' BF16 noise (0.4% of the streams), so its near-ties are wider than the MoE test's teacher-forced 1e-4. Every differing row swaps exactly one expert. The margin bound is weak on its own: 53% (block 3) and 66% (block 4) of the rows have oracle margins under 2e-3 (19% and 28% under 5e-4), so the binding routing gate is the share of rows (3.7–5.9% measured, 10% allowed). Across 28 MoE layers a full-stack comparison will not be row-exact; the engine's acceptance needs routing-aware or logit-level gates. A row whose top 10 differs changes its update by up to 2.6% of the block's largest increment. Excluding those rows, the MoE blocks 3 and 4 stay within 0.43% and 0.52% (increment) and 0.41% (streams). Through block 4's GDP state they also reach later rows, which stay inside the 1% gate.
+- **Error sources.** Each block's increment error on rows routed alike (0.12–0.73%) is near the level each kernel family reached alone (GDP 0.47%, attention 0.31%, MoE 0.44%); block 1's 0.73% is above all three, which is the dense FFN on BF16 input carrying block 0's error (the dense FFN has no separate check). `ncr_write` and `ncr_readout` agree with the oracle to F32 rounding.
 - **Decode against prefill** (not gated): 0.51% on the final streams.
 - **Gap to the checkpoint's own weights** (not gated): 4.7–8.5% of the streams' largest value after blocks 0 to 4. This is the requantisation (a third of the experts at 2 bits), not a kernel error.
 - **Timing (not tuned).** Prefill of 512 rows: 18–25 ms a block. Decode: a median of 1.57 ms a token for the embedding and five blocks in one command buffer (1.51–1.73 ms over two runs).
@@ -794,6 +794,8 @@ quench-build gpu --consumers-paused -- make nemochonk-residual-gpu-test
 - **A separate F32 reader kernel.** `ncm_read_norm` already computes the read and the norm the mixers need. Only the readout needs the F32 read as well, so `ncr_readout` writes both.
 - **Streams and increments over all rows at 1% and 2%.** The first GPU run failed block 4 at 1.02% (streams) and 2.6% (increment). In block 4 every row with an increment error over 0.52% has a top 10 that differs from the oracle's at a near-tie (oracle margins up to 1.6e-3, where the MoE test's teacher-forced rows only reached 1e-4). The gates are now 1% on the rows routed alike, plus 2% and 4% on all rows, with the differing rows gated as near-ties.
 - **Negative control gate of 10 times the tolerance on the retention sign.** Negating the retention logits moves block 0's increment by 5.7% and the streams after block 4 by 12.6%: the sign error moves a stream by at most a tenth of its value a write (`max_forget`), and the real retention already keeps 0.93–1.0. The gate is now that the control fails the loosest gates the real path passes (4% and 2%).
+- **A near-tie band of 5e-3.** It covered 81% (block 3) and 85% (block 4) of the rows, so it did not separate ties from real routing changes; it is now 2e-3, just above the largest margin that differed (1.6e-3).
+- **The shortcut control gated on all rows' increment at 2%.** The wrong wiring moved block 3's increment by 1.5%, under that gate. Routing catches it (329 rows moved against a limit of 51); the increment on the rows still routed alike (1.23% against 1%) is a thin second margin.
 - **Not tried.** Fusing the writer into the preceding kernel (`wo`, `ncm_add`), or the readers into the following projection. Each writer and reader reads and writes the 36 KiB of streams a row.
 
 ## Engine assembly
