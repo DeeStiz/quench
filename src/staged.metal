@@ -11,6 +11,7 @@
 #include <metal_stdlib>
 #include <metal_tensor>
 #include "mpp_accumulator.h"
+#include "gemma4_geglu.h"
 using namespace metal;
 using namespace mpp::tensor_ops;
 typedef bfloat B;
@@ -426,6 +427,7 @@ inline void glu_accumulate(thread const B4 (&current)[4][2],
 // Gather each activation from its original token row and reuse it for both
 // gate and up. The output stays in expert order for the down projection.
 // Grid: (n / 32, bound, 1), width 128.
+template <bool GEGLU>
 kernel void affine_staged_q4_glu_dual32(
     device const B *x, device const FileWord *gate,
     device const FileBF16 *gate_scales, device const FileBF16 *gate_biases,
@@ -452,6 +454,18 @@ kernel void affine_staged_q4_glu_dual32(
   }
   threadgroup B weights[2 * GLU_TILE];
   uint index = sg * 32 + lane, channel = index >> 2, shift = (index & 3) * 16;
+  if constexpr (GEGLU) {
+    // Gemma's configurable expert bank can span more than 2^32 codes.
+    // Move to its slice once, keeping the hot loop's offsets 32-bit.
+    ulong offset = ulong(expert) * n * k;
+    gate += offset / 8;
+    up += offset / 8;
+    gate_scales += offset / group;
+    up_scales += offset / group;
+    gate_biases += offset / group;
+    up_biases += offset / group;
+    expert = 0;
+  }
   uint value = (expert * n + col + channel) * k + shift;
   threadgroup B *dst = weights + channel * GLU_STRIDE + shift;
   uint2 at = fragment_coord(lane);
@@ -509,7 +523,21 @@ kernel void affine_staged_q4_glu_dual32(
 #pragma clang loop unroll(full)
       for (uint c = 0; c < 4; c++) {
         B a = B(acc_g[j][h * 4 + c]), u = B(acc_u[j][h * 4 + c]);
-        out[base + h * 8 * ulong(n) + j * 16 + c] =
-            B(a * gate_probability(a)) * u;
+        ulong index = base + h * 8 * ulong(n) + j * 16 + c;
+        if constexpr (GEGLU)
+          out[index] = gemma_geglu_value(a, u);
+        else
+          out[index] = B(a * gate_probability(a)) * u;
       }
 }
+
+#define DUAL_GLU(GEGLU, NAME)                                                 \
+  template [[host_name(NAME)]] kernel void affine_staged_q4_glu_dual32<GEGLU>( \
+      device const B *, device const FileWord *, device const FileBF16 *,     \
+      device const FileBF16 *, device B *, device const uint *,               \
+      device const uint *, device const FileWord *, device const FileBF16 *,  \
+      device const FileBF16 *, device const uint *, constant uint *, uint3,   \
+      uint, uint);
+DUAL_GLU(false, "affine_staged_q4_glu_dual32")
+DUAL_GLU(true, "affine_staged_q4_glu_dual32_geglu")
+#undef DUAL_GLU

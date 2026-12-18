@@ -439,6 +439,29 @@ class Check(unittest.TestCase):
                              code=0)
         return plan["scratch"]
 
+    def test_gemma_moe_scratch(self):
+        # Same backbone, with and without the 26B expert bank. No packed
+        # input matrix or separate up matrix, including just past 8 rows.
+        dense = dict(GEMMA, hidden_size=2816)
+        moe = dict(dense, enable_moe_block=True, num_experts=128,
+                   top_k_experts=8, moe_intermediate_size=704)
+        write_model(self.root / "dense", dense, TENSORS)
+        write_model(self.root / "moe", moe, TENSORS)
+        for rows in (8, 9, 2048):
+            args = ("--chunk", str(rows))
+            extra = self.scratch(self.root / "moe", *args) - self.scratch(self.root / "dense", *args)
+            padded = (rows + 15) // 16 * 16
+            slots = rows * 8
+            buffers = [padded * 2816 * 2] * 3 + [padded * 128 * 2, slots * 4, slots * 4,
+                                                 8 * 8 * 704 * 2]
+            if rows > 8:
+                active = min(slots, 128)
+                cap = (active + (slots - active) // 16) * 16
+                bound = active + (slots - active) // 64
+                buffers += [slots * 4, cap // 16 * 4, (bound + 1) * 4,
+                            cap * 4, cap * 704 * 2, cap * 2816 * 2]
+            self.assertEqual(extra, sum((size + 16383) // 16384 * 16384 for size in buffers))
+
     def test_scratch_is_what_the_engine_reports(self):
         # scratch_bytes from quench-generate for an 8-ID and a 2,500-ID prompt
         # (chunks of 2,048 and 452 rows) and 64 output IDs on the checkpoints

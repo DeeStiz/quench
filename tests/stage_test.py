@@ -846,6 +846,103 @@ class StageTest(unittest.TestCase):
             self.assertTrue(np.any(reference))
             np.testing.assert_array_equal(d.read(new, (capacity, n), "uint16"), reference)
 
+    def test_gemma_expert_plan_full_bank(self):
+        # One selection for every expert, then exactly 31 more full runs
+        # on the last 16 experts. This reaches both host allocation bounds.
+        d = self.d
+        e, top = 256, 16
+        ids = np.arange(e, dtype=np.uint32).reshape(-1, top)
+        ids = np.vstack((ids, np.tile(ids[-1], (31 * 64, 1))))
+        slots = ids.size
+        cap = (e + (slots - e) // 16) * 16
+        bound = e + (slots - e) // 64
+        sizes = [slots, cap // 16, bound + 1, cap]
+        marker = 0xDEADBEEF
+        buf = [d.upload(np.full(n + 1, marker, np.uint32)) for n in sizes]
+        start = d.count()
+        d.op("gemma4_moe_plan", [d.upload(ids), *buf], [slots, e, top], (1, 1, 1), 256)
+        d.run_range(start, d.count())
+        pos, owner, runs, source = [d.read(b, (n + 1,), "uint32") for b, n in zip(buf, sizes)]
+        for a in (pos, owner, runs, source):
+            self.assertEqual(a[-1], marker)
+        counts = np.bincount(ids.ravel())
+        tiles = (counts + 15) // 16
+        bases = np.cumsum(tiles) - tiles
+        np.testing.assert_array_equal(owner[:-1], np.repeat(np.arange(e), tiles))
+        expected = [int(base + j) | (min(4, int(count) - j) << 24)
+                    for base, count in zip(bases, tiles) for j in range(0, count, 4)]
+        np.testing.assert_array_equal(runs[:-1], [bound, *expected])
+        np.testing.assert_array_equal(owner[pos[:-1] // 16], ids.ravel())
+        np.testing.assert_array_equal(source[pos[:-1]], np.arange(slots) // top)
+        live = np.zeros(cap, bool)
+        live[pos[:-1]] = True
+        self.assertEqual(live.sum(), slots)
+        np.testing.assert_array_equal(source[:-1][~live], 0)
+
+    def test_gemma_expert_gather_matches_separate_geglu(self):
+        d, rng = self.d, np.random.default_rng(713)
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        # Two full runs, tails, and unused experts. The real 26B bank has
+        # H=2816 and MF=704. Only the first three experts need weights.
+        h, n, e = 2816, 704, 64
+
+        def projection():
+            shape = (3, n, h // 64)
+            return [d.upload(rng.integers(2**32, size=(3, n, h // 8), dtype=np.uint32)),
+                    d.upload(bf16(rng.uniform(.001, .01, shape))),
+                    d.upload(bf16(rng.uniform(-.1, 0, shape)))]
+
+        gate, up = projection(), projection()
+        for rows, top in ((65, 2), (9, 1), (273, 2)):
+            ids = np.zeros((rows, top), np.uint32)
+            if top == 2:
+                ids[:, 1] = 1
+                ids[-1, 1] = 2
+                ids[::2] = ids[::2, ::-1].copy()
+            tokens = bf16(rng.standard_normal((rows, h)) * 4)
+            slots = ids.size
+            counts = np.bincount(ids.ravel(), minlength=e)
+            padded = (counts + 15) // 16 * 16
+            used = int(padded.sum())
+            bound = int(((counts + 63) // 64).sum())
+            pos, owner, runs = d.alloc(slots * 4), d.alloc(used // 16 * 4), d.alloc((bound + 1) * 4)
+            source = d.upload(np.full(used, 0xFFFFFFFF, np.uint32))
+            start = d.count()
+            d.op("gemma4_moe_plan", [d.upload(ids), pos, owner, runs, source],
+                 [slots, e, top], (1, 1, 1), 256)
+            d.run_range(start, d.count())
+            # Atomics may order the rows within an expert differently on
+            # each submission. Check the permutation and invert it once.
+            inverse = d.read(pos, (slots,), "uint32")
+            mapping = np.zeros(used, np.uint32)
+            for expert, base in enumerate(np.cumsum(padded) - padded):
+                indices = np.flatnonzero(ids.ravel() == expert)
+                np.testing.assert_array_equal(np.sort(inverse[indices]), base + np.arange(len(indices)))
+                mapping[inverse[indices]] = indices // top
+            np.testing.assert_array_equal(d.read(source, (used,), "uint32"), mapping)
+            expected_owner = np.repeat(np.arange(e), padded // 16)
+            np.testing.assert_array_equal(d.read(owner, (len(expected_owner),), "uint32"), expected_owner)
+            self.assertEqual(int(d.read(runs, (1,), "uint32")[0]), bound)
+            old, tmp, new = [d.alloc(used * n * 2) for _ in range(3)]
+            packed = d.upload(tokens[mapping])
+            params = [h, n, used, 64, 2, 1]
+            start = d.count()
+            for weights, out in ((gate, old), (up, tmp)):
+                d.op("affine_staged_q4", [packed, *weights, out, owner, runs],
+                     params, (n // 64, bound, 1), 128)
+            d.flat("gemma_geglu", [old, tmp], used * n, used * n)
+            d.op("affine_staged_q4_glu_dual32_geglu",
+                 [d.upload(tokens), *gate, new, owner, runs, *up, source],
+                 params, (n // 32, bound, 1), 128)
+            d.run_range(start, d.count())
+            ref = d.read(old, (used, n), "uint16")
+            self.assertTrue(np.any(ref))
+            self.assertTrue(np.all((ref & 0x7f80) != 0x7f80))
+            np.testing.assert_array_equal(d.read(new, (used, n), "uint16"), ref)
+
     def test_narrow_mpp_tiles_match_full_reduction(self):
         d = self.d
         rng = np.random.default_rng(217)
