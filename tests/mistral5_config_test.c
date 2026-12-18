@@ -5,12 +5,14 @@
 //   build/mistral5_config_test DIR [REAL_CHECKPOINT]
 //
 // With a second argument it also checks a real checkpoint's params.json and
-// every tensor, and prints its byte categories.
+// every tensor, and prints its byte categories: the consolidated preview, or
+// a converted folder (quench_nemochonk.json) with its expert tables.
 #include "../src/checkpoint.h"
 #include "../src/mistral5_config.h"
 #include "../src/model_plan.h"
 
 #include <assert.h>
+#include <stdarg.h>
 #include <errno.h>
 #include <jansson.h>
 #include <stdio.h>
@@ -239,10 +241,12 @@ static void expect_problem(const char *dir, const char *skip, const char *reshap
   }
 }
 
+static int check_converted(const char *dir, char *error, size_t size, m5_manifest *m);
+
 static void real_checkpoint(const char *dir) {
   char error[1024];
   m5_manifest m;
-  if (check_dir(dir, error, sizeof error, &m)) {
+  if ((m5_is_converted(dir) ? check_converted : check_dir)(dir, error, sizeof error, &m)) {
     fprintf(stderr, "%s: %s\n", dir, error);
     exit(1);
   }
@@ -250,6 +254,337 @@ static void real_checkpoint(const char *dir) {
          (double)m.total / (1ull << 30));
   for (int i = 0; i < M5_BYTES_COUNT; ++i)
     printf("  %-18s %6.2f GiB\n", m5_bytes_name(i), (double)m.bytes[i] / (1ull << 30));
+}
+
+
+// ---- Converted checkpoints ------------------------------------------------------
+//
+// A tiny converted folder written from the consolidated list as
+// tools/nemochonk_convert.py names it (docs/nemochonk.md, "Converted
+// checkpoint"), with the expert latent widened to 64 so every packed matrix
+// has whole groups of 64. One shard, tensors on 16-byte offsets with the gaps
+// indexed as __pad__.<n> U8 tensors (not in the weight map).
+
+enum { CV_OK, CV_FORMAT, CV_BITS6, CV_RECORD, CV_SKIP, CV_CODES, CV_VISION, CV_UNPADDED };
+
+typedef struct {
+  char name[160];
+  const char *dtype;
+  uint64_t shape[2];
+  int rank;
+  uint64_t bytes;
+  uint32_t *data; // tables only
+} cv_tensor;
+
+typedef struct {
+  cv_tensor *t;
+  size_t n, cap;
+  const m5_config *c;
+  json_t *quant;
+  int mode;
+} cv_list;
+
+static cv_tensor *cv_add(cv_list *l, const char *dtype, uint64_t rows, uint64_t columns,
+                         const char *fmt, ...) {
+  if (l->n == l->cap) {
+    l->cap = l->cap ? l->cap * 2 : 256;
+    l->t = realloc(l->t, l->cap * sizeof *l->t);
+    assert(l->t);
+  }
+  cv_tensor *t = &l->t[l->n++];
+  memset(t, 0, sizeof *t);
+  va_list a;
+  va_start(a, fmt);
+  vsnprintf(t->name, sizeof t->name, fmt, a);
+  va_end(a);
+  t->dtype = dtype;
+  uint64_t size = !strcmp(dtype, "BF16") ? 2 : !strcmp(dtype, "U8") ? 1 : 4;
+  t->rank = columns ? 2 : 1;
+  t->shape[0] = rows, t->shape[1] = columns;
+  t->bytes = size * rows * (columns ? columns : 1);
+  return t;
+}
+
+static int cv_ends(const char *s, const char *suffix) {
+  size_t n = strlen(s), m = strlen(suffix);
+  return n >= m && !strcmp(s + n - m, suffix);
+}
+
+static void cv_each(void *context, const char *name, uint8_t dtype, uint64_t rows,
+                    uint64_t columns) {
+  cv_list *l = context;
+  const m5_config *c = l->c;
+  if (!strncmp(name, "vision_encoder.", 15) || !strncmp(name, "patch_merger.", 13) ||
+      !strncmp(name, "pre_mm_projector_norm.", 22) ||
+      !strncmp(name, "vision_language_adapter.", 24) || cv_ends(name, ".qscale_weight"))
+    return;
+  const char *ex = strstr(name, ".experts.");
+  if (ex) {
+    if (!cv_ends(name, ".experts.0.w1.weight"))
+      return;
+    int n = (int)(ex - name) + 1;
+    // Widths cycle 2, 3, 4 by expert; the records as ncm_expert_table builds.
+    cv_tensor *t = cv_add(l, "U32", c->experts, 5, "%.*sexperts.table", n, name);
+    t->data = calloc(c->experts * 5, sizeof *t->data);
+    uint64_t words = 0, values = 0;
+    uint64_t hl = (uint64_t)c->expert_hidden * c->expert_latent;
+    for (uint32_t e = 0; e < c->experts; ++e) {
+      uint32_t b = 2 + e % 3, *r = t->data + 5 * e;
+      r[0] = b, r[1] = (uint32_t)words, r[2] = (uint32_t)values;
+      r[3] = (uint32_t)(words + hl * b / 32), r[4] = (uint32_t)(values + 2 * hl / 128);
+      if (l->mode == CV_RECORD && e == 1)
+        r[3] += 1;
+      words += 2 * hl * b / 32, values += 4 * hl / 128;
+    }
+    cv_add(l, "U32", words + (l->mode == CV_CODES), 0, "%.*sexperts.codes", n, name);
+    cv_add(l, "BF16", values, 0, "%.*sexperts.scales", n, name);
+    return;
+  }
+  if (cv_ends(name, ".k_conv1d.weight") || cv_ends(name, ".v_conv1d.weight"))
+    return;
+  if (cv_ends(name, ".q_conv1d.weight")) {
+    uint64_t h = c->gdp_heads, j = c->gdp_householder;
+    cv_add(l, "BF16", h * c->gdp_qk_dim * (1 + j) + h * j * c->gdp_v_dim, c->gdp_conv,
+           "%.*sconv_w", (int)(strlen(name) - strlen("q_conv1d.weight")), name);
+    return;
+  }
+  if (dtype == QD_TYPE_BF16 && columns) {
+    int n = (int)strlen(name) - 7; // without .weight
+    if (l->mode == CV_SKIP && !strcmp(name, "layers.0.attention.wq.weight"))
+      return;
+    uint32_t bits = !strcmp(name, "output.weight") || cv_ends(name, ".gate.weight") ||
+                            cv_ends(name, ".w_decay.weight") || cv_ends(name, ".w_beta.weight") ||
+                            cv_ends(name, ".weights_proj.weight")
+                        ? 8
+                        : 4;
+    if (l->mode == CV_BITS6 && !strcmp(name, "output.weight"))
+      bits = 6;
+    char stem[160];
+    snprintf(stem, sizeof stem, "%.*s", n, name);
+    json_object_set_new(l->quant, stem,
+                        json_pack("{s:i,s:i,s:s,s:[I,I]}", "bits", (int)bits, "group", 64, "mode",
+                                  "", "shape", (json_int_t)rows, (json_int_t)columns));
+    cv_add(l, "U32", rows, columns * bits / 32, "%s.weight", stem);
+    cv_add(l, "BF16", rows, columns / 64, "%s.scales", stem);
+    cv_add(l, "BF16", rows, columns / 64, "%s.biases", stem);
+    return;
+  }
+  int wide = cv_ends(name, "_logit") || cv_ends(name, ".attention.decay.A_log") ||
+             cv_ends(name, ".attention.decay.dt_bias") || dtype == QD_TYPE_F32;
+  cv_add(l, wide ? "F32" : "BF16", rows, columns, "%s", name);
+}
+
+static json_t *cv_params(void) {
+  json_t *p = params();
+  json_object_set_new(json_object_get(p, "moe"), "expert_latent_dim", json_integer(64));
+  return p;
+}
+
+// DIR: params.json, quench_nemochonk.json, one shard and
+// model.safetensors.index.json. Returns the payload bytes (pads included).
+static uint64_t write_converted(const char *dir, int mode) {
+  mkdir(dir, 0755);
+  char path[1024];
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  unlink(path);
+  json_t *p = cv_params();
+  snprintf(path, sizeof path, "%s/params.json", dir);
+  assert(!json_dump_file(p, path, JSON_INDENT(2)));
+  m5_config c;
+  char error[512];
+  if (m5_config_parse(p, &c, error, sizeof error)) {
+    fprintf(stderr, "converted params: %s\n", error);
+    exit(1);
+  }
+  json_decref(p);
+  cv_list l = {.c = &c, .quant = json_object(), .mode = mode};
+  assert(!m5_expected_tensors(&c, cv_each, &l));
+  // quench_nemochonk.json: the fields the reader checks.
+  json_t *blocks = json_array();
+  for (uint32_t b = 0; b < c.blocks; ++b) {
+    const m5_block *k = &c.block[b];
+    json_t *o = json_pack("{s:i,s:s,s:i}", "block", (int)b, "mixer",
+                          k->mixer == M5_MIXER_GDP ? "gdp" : "attn", "mix_layer",
+                          (int)k->mixer_sublayer);
+    if (k->ffn == M5_FFN_NONE) {
+      json_object_set_new(o, "ffn", json_null());
+      json_object_set_new(o, "ffn_layer", json_null());
+    } else {
+      json_object_set_new(o, "ffn", json_string(k->ffn == M5_FFN_DENSE ? "dense" : "moe"));
+      json_object_set_new(o, "ffn_layer", json_integer(k->ffn == M5_FFN_MOE ? k->mixer_sublayer
+                                                                             : k->ffn_sublayer));
+    }
+    json_array_append_new(blocks, o);
+  }
+  json_t *meta = json_pack(
+      "{s:s,s:s,s:{s:b},s:{s:b},s:{s:i,s:i,s:{s:i,s:i},s:{s:i,s:i,s:i,s:i,s:i},"
+      "s:{s:i,s:i,s:i,s:i,s:i,s:i},s:{s:i,s:i,s:i,s:i,s:i}},s:o,s:o}",
+      "format", mode == CV_FORMAT ? "quench-nemochonk/2" : M5_CONVERTED_FORMAT, "expert_layout",
+      M5_EXPERT_LAYOUT, "vision", "included", mode == CV_VISION, "mtp", "included", 1, "dims",
+      "dim", (int)c.dim, "vocab", (int)c.vocab, "residual", "streams", (int)c.residual_streams,
+      "dense_hidden", (int)c.hidden_dim, "gdp", "heads", (int)c.gdp_heads, "key_dim",
+      (int)c.gdp_qk_dim, "value_dim", (int)c.gdp_v_dim, "householder", (int)c.gdp_householder,
+      "conv", (int)c.gdp_conv, "attn", "heads", (int)c.heads, "head_dim", (int)c.head_dim,
+      "kv_heads", (int)c.kv_heads, "index_heads", (int)c.index_heads, "index_dim",
+      (int)c.index_head_dim, "topk", (int)c.index_topk, "moe", "experts", (int)c.experts, "topk",
+      (int)c.experts_per_token, "latent", (int)c.expert_latent, "hidden", (int)c.expert_hidden,
+      "group", 128, "blocks", blocks, "quant", l.quant);
+  assert(meta);
+  snprintf(path, sizeof path, "%s/quench_nemochonk.json", dir);
+  assert(!json_dump_file(meta, path, JSON_INDENT(2)));
+  json_decref(meta);
+  // One shard: each tensor on a 16-byte offset, gaps as __pad__.<n>.
+  json_t *header = json_object(), *map = json_object();
+  const char *shard = "model-00001-of-00001.safetensors";
+  uint64_t offset = 0;
+  uint32_t pads = 0;
+  uint64_t *at = calloc(l.n, sizeof *at);
+  for (size_t i = 0; i < l.n; ++i) {
+    uint64_t gap = (16 - offset % 16) % 16;
+    if (gap && mode != CV_UNPADDED) {
+      char pad[32];
+      snprintf(pad, sizeof pad, "__pad__.%u", pads++);
+      json_object_set_new(header, pad,
+                          json_pack("{s:s,s:[I],s:[I,I]}", "dtype", "U8", "shape", (json_int_t)gap,
+                                    "data_offsets", (json_int_t)offset,
+                                    (json_int_t)(offset + gap)));
+      offset += gap;
+    } else if (gap) {
+      offset += gap; // an unindexed hole
+    }
+    cv_tensor *t = &l.t[i];
+    json_t *shape = t->rank == 2 ? json_pack("[I,I]", (json_int_t)t->shape[0],
+                                             (json_int_t)t->shape[1])
+                                 : json_pack("[I]", (json_int_t)t->shape[0]);
+    json_object_set_new(header, t->name,
+                        json_pack("{s:s,s:o,s:[I,I]}", "dtype", t->dtype, "shape", shape,
+                                  "data_offsets", (json_int_t)offset,
+                                  (json_int_t)(offset + t->bytes)));
+    json_object_set_new(map, t->name, json_string(shard));
+    at[i] = offset;
+    offset += t->bytes;
+  }
+  char *text = json_dumps(header, JSON_COMPACT);
+  size_t len = strlen(text), padded = (len + 8 + 15) / 16 * 16 - 8;
+  snprintf(path, sizeof path, "%s/%s", dir, shard);
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  uint8_t n8[8];
+  for (int i = 0; i < 8; ++i)
+    n8[i] = (uint8_t)(padded >> (8 * i));
+  fwrite(n8, 1, 8, f);
+  fwrite(text, 1, len, f);
+  for (size_t i = len; i < padded; ++i)
+    fputc(' ', f);
+  uint8_t *payload = calloc(offset ? offset : 1, 1);
+  for (size_t i = 0; i < l.n; ++i)
+    if (l.t[i].data)
+      memcpy(payload + at[i], l.t[i].data, l.t[i].bytes);
+  fwrite(payload, 1, offset, f);
+  assert(!fclose(f));
+  free(payload);
+  free(text);
+  free(at);
+  json_t *index = json_pack("{s:{s:I},s:o}", "metadata", "total_size", (json_int_t)offset,
+                            "weight_map", map);
+  snprintf(path, sizeof path, "%s/model.safetensors.index.json", dir);
+  assert(!json_dump_file(index, path, JSON_INDENT(2)));
+  json_decref(index);
+  json_decref(header);
+  for (size_t i = 0; i < l.n; ++i)
+    free(l.t[i].data);
+  free(l.t);
+  return offset;
+}
+
+// Opens and checks a converted folder: 0, or -1 with the message.
+static int check_converted(const char *dir, char *error, size_t size, m5_manifest *m) {
+  m5_config c;
+  if (m5_config_load(dir, &c, error, size))
+    return -1;
+  qd_checkpoint *k = qd_checkpoint_open(dir, error, size);
+  if (!k)
+    return -1;
+  m5_converted v;
+  int st = m5_converted_load(dir, &c, &v, error, size);
+  if (!st) {
+    st = m5_check_converted(&c, &v, k, m, error, size);
+    m5_converted_free(&v);
+  }
+  qd_checkpoint_close(k);
+  return st;
+}
+
+static void expect_converted_problem(const char *dir, int mode, const char *want) {
+  write_converted(dir, mode);
+  char error[1024] = "";
+  m5_manifest m;
+  if (!check_converted(dir, error, sizeof error, &m) || !strstr(error, want)) {
+    fprintf(stderr, "converted mode %d: expected a refusal holding '%s', got '%s'\n", mode, want,
+            error);
+    exit(1);
+  }
+}
+
+static void converted_checks(const char *base) {
+  char dir[1100], error[1024];
+  snprintf(dir, sizeof dir, "%s-converted", base);
+  uint64_t payload = write_converted(dir, CV_OK);
+  char probe[512];
+  assert(qd_detect_arch(dir, probe, sizeof probe) == QD_ARCH_MISTRAL5);
+  assert(m5_is_consolidated(dir) && m5_is_converted(dir));
+  m5_manifest m;
+  if (check_converted(dir, error, sizeof error, &m)) {
+    fprintf(stderr, "converted fixture: %s\n", error);
+    exit(1);
+  }
+  // Every byte but the pads is a tensor; experts, embedding, head and MTP are
+  // counted in their categories.
+  assert(m.total <= payload && payload - m.total < 16ull * m.tensors);
+  assert(m.bytes[M5_BYTES_EXPERTS] && m.bytes[M5_BYTES_EMBED] && m.bytes[M5_BYTES_HEAD] &&
+         m.bytes[M5_BYTES_MTP] && !m.bytes[M5_BYTES_VISION]);
+
+  // The plan binds the trunk as stored (no copies: everything is aligned),
+  // leaves the MTP head out (the engine does not bind it) and refuses
+  // requantisation.
+  qd_plan_context *pc = qd_plan_open(dir, error, sizeof error);
+  if (!pc) {
+    fprintf(stderr, "converted plan: %s\n", error);
+    exit(1);
+  }
+  qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .capacity = 4096, .chunk = 512};
+  qd_memory_plan p;
+  if (qd_plan_eval(pc, &o, &p, error, sizeof error)) {
+    fprintf(stderr, "converted plan: %s\n", error);
+    exit(1);
+  }
+  assert(p.weights && !p.weight_copies && !p.draft_weights && !strcmp(p.drafts, "none"));
+  // The trunk's bytes; each mapping covers whole 16 KiB pages from the page
+  // its first tensor starts in.
+  uint64_t trunk = m.total - m.bytes[M5_BYTES_MTP];
+  if (p.weights < trunk || p.weights > trunk + 2 * p.weight_buffers * 16384ull) {
+    fprintf(stderr, "converted plan: weights %llu in %llu buffers for a %llu-byte trunk\n",
+            (unsigned long long)p.weights, (unsigned long long)p.weight_buffers,
+            (unsigned long long)trunk);
+    exit(1);
+  }
+  assert(p.scratch && p.kv && p.state);
+  o.requant = (qd_plan_requant){2.5, 4, 0, 0};
+  assert(qd_plan_eval(pc, &o, &p, error, sizeof error) && strstr(error, "as stored"));
+  qd_plan_close(pc);
+
+  // Refusals by cause.
+  snprintf(dir, sizeof dir, "%s-converted-broken", base);
+  expect_converted_problem(dir, CV_FORMAT, "format is quench-nemochonk/2");
+  expect_converted_problem(dir, CV_BITS6, "4 or 8 bits");
+  expect_converted_problem(dir, CV_RECORD, "record");
+  expect_converted_problem(dir, CV_SKIP, "layers.0.attention.wq");
+  expect_converted_problem(dir, CV_CODES, "experts.codes");
+  expect_converted_problem(dir, CV_VISION, "vision");
+  // An unindexed gap is refused by the checkpoint reader itself.
+  write_converted(dir, CV_UNPADDED);
+  qd_checkpoint *k = qd_checkpoint_open(dir, error, sizeof error);
+  assert(!k && strstr(error, "gap"));
 }
 
 int main(int argc, char **argv) {
@@ -380,6 +715,10 @@ int main(int argc, char **argv) {
   for (size_t i = 0; i < l.n; ++i)
     free(l.t[i].name);
   free(l.t);
+
+  // 8. A converted checkpoint (quench_nemochonk.json): detection, the tensor
+  // and table checks, the plan as stored, and refusals.
+  converted_checks(dir);
   if (argc > 2)
     real_checkpoint(argv[2]);
   puts("mistral5 config: ok");

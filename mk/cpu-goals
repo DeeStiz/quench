@@ -65,6 +65,7 @@ graph-scratch-test
 qwen3-tts-config-test
 qwen3-tts-cpu-test
 mistral5-check
+nemochonk-converted-check
 mistral5-tokenizer-test
 mistral5-chat-test
 mistral5-config-test

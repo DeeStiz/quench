@@ -42,7 +42,8 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
   src/scratch_pool.c src/decode_graph.c src/nemotron_h_graph.c src/qwen35_ops.c \
   src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c \
-  src/mistral5_config.c src/plan_mistral5.c
+  src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
+  src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
