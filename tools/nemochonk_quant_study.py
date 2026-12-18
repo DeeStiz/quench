@@ -969,6 +969,8 @@ def cmd_chat_calibrate(args):
 def mixed_usage(args):
     """usage.json + chat_weight x usage_chat.json (minus usage_chat_prompts.json
     with --no-prompts: the continuations alone, exact because routing is causal)."""
+    if args.chat_weight is None:
+        raise SystemExit("--chat-weight is required (0 for the text calibration alone)")
     text = _load(args, "usage.json")
     if not args.chat_weight:
         return text
@@ -992,6 +994,8 @@ def cmd_export_allocation(args):
     """Write the per-(layer, expert) widths of the mean-smoothed knapsack at
     --budget GiB (text-only, R-q4 rest) for the converter. The usage is
     rebuilt from its parts (mixed_usage), so the provenance is exact."""
+    if not args.recipe or not args.export:
+        raise SystemExit("export-allocation needs --recipe and --export (and --chat-weight/--no-prompts for the mix)")
     ck = R.Checkpoint(args.model)
     cfg = R.Config.from_checkpoint(ck)
     usage = mixed_usage(args)
@@ -1021,7 +1025,7 @@ def cmd_export_allocation(args):
     calib["usage_sha256"] = usage_sha
     doc = {
         "format": "nemochonk-expert-allocation/1",
-        "recipe": args.recipe or f"KS-{args.budget:g}m/R-q4",
+        "recipe": args.recipe,
         "checkpoint": os.path.basename(os.path.normpath(os.path.expanduser(args.model))),
         "budget_text_only_gib": args.budget,
         "text_only_gib": round(got["text_only_gib"], 4),
@@ -1246,7 +1250,7 @@ def main(argv=None):
     ap.add_argument("--calib-new", type=int, default=64, help="chat-generate: new IDs per calibration prompt")
     ap.add_argument("--usage-new", help="eval: usage file for the KS-33mc candidates (e.g. usage_combined.json)")
     ap.add_argument("--prompts-only", action="store_true", help="chat-calibrate: usage of the prompts alone")
-    ap.add_argument("--chat-weight", type=float, default=1.0, help="mix-usage: weight of the chat usage")
+    ap.add_argument("--chat-weight", type=float, help="mix-usage, export-allocation (required): weight of the chat usage, 0 for text only")
     ap.add_argument("--no-prompts", action="store_true", help="mix-usage: drop the chat prompts' usage")
     ap.add_argument("--save", help="mix-usage: output usage file name")
     ap.add_argument("--budget", type=float, default=33.0, help="export-allocation: text-only GiB")
