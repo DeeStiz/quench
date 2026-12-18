@@ -147,14 +147,19 @@ kernel void nca_index_key(device const B *k, device const B *w,
 // so that nca_select sees one zero.
 // p: pos0, band rows, keys, Hi, scale_bits, w_row, first query row.
 // Grid ((keys + 31) / 32, rows, 1), width 256: simdgroup sg takes four keys.
-kernel void nca_index_score(device const B *q, device const B *wt,
-                            device const uchar *keys,
-                            device const float *scales, device float *scores,
-                            NCA_P, NCA_GROUP, NCA_SG, NCA_LANE) {
-  uint pos0 = p[0], L = p[2], Hi = p[3], row = p[6] + g.y, last = pos0 + row;
+// Keep the installed model's four query heads in registers with static
+// loop bounds. Other supported indexers use the same arithmetic, including
+// the order of the per-head accumulation and the FP8 key conversion.
+template <uint H>
+static inline void nca_score_impl(device const B *q, device const B *wt,
+                                  device const uchar *keys,
+                                  device const float *scales, device float *scores,
+                                  constant uint *p, uint3 g, uint sg, uint lane) {
+  constexpr uint limit = H ? H : NCA_MAX_HI;
+  uint pos0 = p[0], L = p[2], Hi = H ? H : p[3], row = p[6] + g.y, last = pos0 + row;
   float sc = as_type<float>(p[4]);
-  float qv[NCA_MAX_HI][4], wh[NCA_MAX_HI];
-  for (uint h = 0; h < NCA_MAX_HI; ++h) {
+  float qv[limit][4], wh[limit];
+  for (uint h = 0; h < limit; ++h) {
     wh[h] = h < Hi ? float(wt[ulong(row) * p[5] + h]) * sc : 0.0f;
     for (uint i = 0; i < 4u; ++i)
       qv[h][i] = h < Hi ? float(q[(ulong(row) * Hi + h) * NCA_DI + lane * 4u + i])
@@ -185,6 +190,16 @@ kernel void nca_index_score(device const B *q, device const B *wt,
     if (!lane)
       out[l] = s + 0.0f;
   }
+}
+
+kernel void nca_index_score(device const B *q, device const B *wt,
+                            device const uchar *keys,
+                            device const float *scales, device float *scores,
+                            NCA_P, NCA_GROUP, NCA_SG, NCA_LANE) {
+  if (p[3] == 4u)
+    nca_score_impl<4>(q, wt, keys, scales, scores, p, g, sg, lane);
+  else
+    nca_score_impl<0>(q, wt, keys, scales, scores, p, g, sg, lane);
 }
 
 // ---- Top-k selection ------------------------------------------------------------
@@ -285,11 +300,16 @@ kernel void nca_select(device const float *scores, device uint *sel, NCA_P,
 // out: BF16 [rows, heads, D].
 // p: pos0, rows, heads, D (<= 256, % 32 == 0), scale_bits, topk.
 // Grid (heads, rows, 1), width 256.
-kernel void nca_attend(device const B *q, device const B *k_cache,
-                       device const B *v_cache, device const uint *sel,
-                       device B *out, NCA_P, NCA_GROUP, NCA_TID, NCA_SG,
-                       NCA_LANE) {
-  uint pos0 = p[0], heads = p[2], D = p[3], K = p[5];
+// Specialize the 256-wide head so the compiler can unroll all eight
+// components per lane. Both branches keep the same SIMD reductions,
+// selected-key traversal, online softmax and final threadgroup merge.
+template <uint Width>
+static inline void nca_attend_impl(
+    device const B *q, device const B *k_cache, device const B *v_cache,
+    device const uint *sel, device B *out, constant uint *p, uint3 g,
+    uint tid, uint sg, uint lane, threadgroup float (&sm_m)[8],
+    threadgroup float (&sm_l)[8], threadgroup float (&sm_acc)[8][256]) {
+  uint pos0 = p[0], heads = p[2], D = Width ? Width : p[3], K = p[5];
   float scale = as_type<float>(p[4]);
   uint head = g.x, row = g.y;
   uint keys = pos0 + row + 1u;
@@ -321,8 +341,6 @@ kernel void nca_attend(device const B *q, device const B *k_cache,
       acc[i] = acc[i] * f + e * float(vr[i]);
     m = nm;
   }
-  threadgroup float sm_m[8], sm_l[8];
-  threadgroup float sm_acc[8][256];
   if (!lane) {
     sm_m[sg] = m;
     sm_l[sg] = l;
@@ -342,4 +360,18 @@ kernel void nca_attend(device const B *q, device const B *k_cache,
       o += sm_m[s] == -INFINITY ? 0.0f : sm_acc[s][d] * exp(sm_m[s] - M);
     out[(ulong(row) * heads + head) * D + d] = B(o / L);
   }
+}
+
+kernel void nca_attend(device const B *q, device const B *k_cache,
+                       device const B *v_cache, device const uint *sel,
+                       device B *out, NCA_P, NCA_GROUP, NCA_TID, NCA_SG,
+                       NCA_LANE) {
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  if (p[3] == 256u)
+    nca_attend_impl<256>(q, k_cache, v_cache, sel, out, p, g, tid, sg, lane,
+                         sm_m, sm_l, sm_acc);
+  else
+    nca_attend_impl<0>(q, k_cache, v_cache, sel, out, p, g, tid, sg, lane,
+                       sm_m, sm_l, sm_acc);
 }

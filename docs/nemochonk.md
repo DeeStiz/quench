@@ -1216,6 +1216,41 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (801d3ad) and the merge, the engine sources changed only in c963034, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
+### Sparse attention on the M5 Max
+
+`nca_index_score` specializes the four indexer heads and `nca_attend` specializes the 256 channels of the converted checkpoint. Other head counts and widths keep the general loops. Both variants use the same dispatches, score bands, FP8 key conversion, top-k cutoff and order of the reductions. The 51 attention fixture cases passed, including rollback across 2,048. Separate exact tests exercise one, four and eight indexer heads and 32-, 96- and 256-wide attention with Metal API and shader validation.
+
+The [kernel comparison](../tools/nemochonk_attention_bench.py) uses synthetic tensors. It starts with 2,048, 3,583, 8,191, 32,767, 65,535 or 130,976 cached positions and appends one or 64 rows. The metallib from `909179d` is the control. The next merge `d69c53d` produced the same control metallib. Build both with `make stage-probe build/stages.metallib`. Pass the two library paths to this command from the candidate checkout after pausing consumers and draining the service.
+
+```sh
+quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
+  python3.15 tools/nemochonk_attention_bench.py "$baseline" build/stages.metallib build/nca.jsonl
+```
+
+On December 18, 2026 the [36 comparisons](../benchmarks/nemochonk-attention-2026-12-18.csv) matched bit for bit on the 48 GiB M5 Max with macOS 27.2.1. All had nominal thermals, normal memory pressure and zero measured swapouts. Order alternated across shapes. Each stage ran once to warm up and 17 times for timing, with six dispatches per sample at one row and two at 64 rows. The table gives the median of the six ratios of candidate to control time, each using the medians for that shape.
+
+| Stage | 1 row | 64 rows |
+| --- | ---: | ---: |
+| Index scores | 0.620 | 0.485 |
+| Selection (unchanged) | 1.006 | 1.007 |
+| Attention | 0.338 | 0.334 |
+
+Attention was faster in all 12 shapes. Index scoring was slightly slower at 2,048 past positions and 64 rows. These timings exclude projections, cache updates and the rest of the model.
+
+On `NemoChonk-95B-A7B-KS33mg-quench` the two libraries produced identical full logits, layer-zero taps and 24 greedy IDs apiece from prompts of 24, 854, 2,047, 2,048, 2,305 and 3,583 IDs (capacity 4,096, chunk 512). A separate 128-output comparison used 2,048 and 3,584 prompt IDs and matched all IDs in five alternating pairs. No pair qualified for timing because of thermal changes, memory pressure or swapouts.
+
+A [second comparison](../benchmarks/nemochonk-decode-2026-12-18.csv) held the `qwen35_cli` binary fixed and changed only the metallib. With BF16 KV, capacity 2,304, chunk 256 and 2,048 input IDs, all ten fresh processes emitted the same 96 greedy IDs. Pair zero warmed both builds. In pair three memory pressure rose during the candidate request, so both timings were excluded. The other three pairs on AC power had nominal thermals, normal pressure and zero swapouts. We alternated the starting build and waited at least 18 seconds before each process.
+
+| Median of eligible runs | Control | Specialized |
+| --- | ---: | ---: |
+| First ID, seconds | 3.560 | 3.555 |
+| Next 95 IDs, IDs/s | 67.23 | 76.96 |
+| Request through JSON reply, seconds | 4.970 | 4.794 |
+
+The specialized build decoded faster in all three pairs. Opening the model is timed separately. Each build reported 35,827,941,376 device bytes including 140,841,344 scratch bytes. The CSV's process footprint is a separate host measurement. To reproduce the input, concatenate `f"Record {i}: station {i * 37 % 401} received {i * 19 % 107} crates.\n"` for `i in range(256)`, encode with `tools/nemochonk_reference.py`'s `text_tokens` including BOS and take the first 2,048 IDs. Hashes of prompt and output IDs cover little-endian unsigned 32-bit integers.
+
+Checkpoint manifest SHA-256 was `aaaaed9c4893decb109aba2dbe1995c8bd0810fadcf18f08f445022d6e33d0cd` for these runs. To recompute it, hash the output of `LC_ALL=C shasum -a 256 model-*.safetensors model.safetensors.index.json params.json quench_nemochonk.json tekken.json` in the model directory.
+
 ### Scratch reuse
 
 The graph reuses eleven Metal buffers across the GDP, attention, dense, MoE and readout phases. Within a phase, tensors that can be live together have separate storage. Sorting each phase's requests by size lets the largest request in each phase share a handle, then the second largest, and so on. The stream and mixer buffers have explicit last consumers. For example, a routed block can write its packed expert input over the original streams once the shortcut has read them. The alternate streams and the router logits, IDs and weights stay live through their respective consumers. The graph records the shared handles so the barrier planner sees the dependencies.

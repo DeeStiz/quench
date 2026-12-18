@@ -303,6 +303,45 @@ def same_rows(gpu_sel, ref_sel):
                      for a, b in zip(gpu_sel, ref_sel)])
 
 
+def attention_shapes(dev):
+    """Exact cases for both the checkpoint shapes and the general loops."""
+    def bf(x):
+        return (np.asarray(x, np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+    def dispatch(name, values, output, params, groups):
+        buffers = [dev.buffer(x) for x in values] + [dev.buffer(nbytes=output.nbytes)]
+        dev.fill(buffers[-1], 0xff)
+        assert dev.lib.stage_op_with_read_mask(name, (U32 * 15)(*buffers), 5, (U32 * 8)(*params),
+                                               *groups, 1, 256, 0xf) == 0
+        assert dev.lib.stage_run_range(0, 1) >= 0
+        dev.lib.stage_truncate_ops(0)
+        got = dev.read(buffers[-1], output.dtype).reshape(output.shape)
+        np.testing.assert_array_equal(got, output, err_msg=name.decode())
+
+    # Four real keys on the first row, five on the second. Each query
+    # contributes only its last component. E4M3 0x38 decodes to 1.
+    one = 0x3f800000
+    for heads in (1, 4, 8):
+        q = np.zeros((2, heads, 128), np.float32)
+        q[:, :, -1] = np.arange(1, heads + 1)
+        weights = np.ones((2, heads), np.float32)
+        weights[1, -1] = -1
+        scales = np.arange(1, 6, dtype=np.float32)
+        scores = (q[:, :, -1] * weights).sum(axis=1)[:, None] * scales
+        scores[0, 4] = -np.inf
+        dispatch(b"nca_index_score", [bf(q), bf(weights), np.full((5, 128), 0x38, np.uint8), scales],
+                 scores, [3, 2, 5, heads, one, heads], (1, 2))
+
+    # Equal logits give an exact mean. The first row ignores the forged
+    # selection and the second skips position 2. V varies by lane.
+    for width in (32, 96, 256):
+        v = np.arange(width) % 32 + 4 * np.arange(5)[:, None]
+        sel = np.array([[4, 4, 4, 4], [0, 1, 3, 4]], np.uint32)
+        out = np.stack((v[:4].mean(axis=0), v[sel[1]].mean(axis=0)))
+        dispatch(b"nca_attend", [bf(np.zeros((2, 2, width))), bf(np.zeros_like(v)), bf(v), sel],
+                 bf(np.repeat(out[:, None, :], 2, axis=1)), [3, 2, 2, width, one, 4], (2, 2))
+
+
 def main():
     root = Path(sys.argv[1])
     if not (root / "meta.json").exists():
@@ -310,6 +349,7 @@ def main():
     meta = json.loads((root / "meta.json").read_text())
     a = dict(np.load(root / "block.npz"))
     dev = Device(sys.argv[2], sys.argv[3])
+    attention_shapes(dev)
     N, TOPK = len(meta["ids"]), meta["topk"]
     S, SK = meta["small_rows"], meta["small_topk"]
     blk = Block(dev, meta, a, N + 8)
