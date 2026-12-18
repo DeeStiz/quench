@@ -21,7 +21,7 @@ portable-test: nemochonk-residual-unit-test
 # Oracle fixture (CPU, under nice): the Python oracle over all 40 blocks on
 # 512 IDs (the real final streams for the readout), then blocks 0 to 4
 # requantised and rerun as one chain with the oracle's own pieces. Writes
-# about 2.7 GB (two layers of packed experts). Needs the oracle's environment
+# about 3.3 GB (two layers of packed experts and the reference streams). Needs the oracle's environment
 # (torch, safetensors, mistral-common). Run it before the GPU window; the GPU
 # goal does not rebuild it.
 NEMOCHONK_PYTHON ?= build/venv/bin/python

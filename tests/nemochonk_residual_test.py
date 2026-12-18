@@ -15,11 +15,14 @@ Checks:
   fixture's exact dequantisation;
 - blocks 0 to 4 (GDP + dense, GDP + dense, GDP, attention + MoE, GDP + MoE)
   chained from the embedding through ncr_emit_block, every block fed the
-  previous block's Metal output: the streams after each block, and the block's
-  increment (streams after minus streams before), against the oracle rerun
-  with the same requantised weights; in prefill (512 rows, one dispatch per
-  block; the same in one command buffer; split 200 + 312) and decode (16 rows
-  of prefill, then one row a command buffer, every block's streams read);
+  previous block's Metal output: each MoE block's routing (differences only at
+  near-ties), the streams after each block and the block's increment (streams
+  after minus streams before), on the rows routed alike and on all rows,
+  against the oracle rerun with the same requantised weights; in prefill (512
+  rows, one command buffer a block), decode (16 rows of prefill, then one row
+  a step, every block's streams read); prefill in one command buffer, split
+  200 + 312, and decode with each step in one command buffer must give the
+  same bits;
 - MTP-shaped rollback: a captured four-row verify with two rejected drafts,
   the GDP layers restored, then decoding on, against the uninterrupted run;
 - the readout of the chain's last streams;
@@ -40,17 +43,26 @@ P = ct.POINTER
 
 # Largest |difference| / largest |reference| over a block's streams, and over
 # its increment (streams after minus streams before, both sides from their own
-# input). The oracle uses the same weights and rounds to BF16 where the
+# input), on the rows whose MoE routing agreed with the oracle's in every MoE
+# block so far. The oracle uses the same weights and rounds to BF16 where the
 # kernels store BF16 at block boundaries; what remains is the BF16 inside the
 # kernels (each block family alone stays under 0.5% of its output) carried
 # through five blocks.
 TOL = 1e-2
-TOL_INC = 2e-2
+TOL_INC = 1e-2
+# All rows, including those whose top-10 differs from the oracle's at a
+# near-tie: one swapped expert moves that row's update by a few percent.
+TOL_ALL = 2e-2
+TOL_INC_ALL = 4e-2
+# In the chain the router's input carries the upstream blocks' BF16 noise
+# (about 0.4% of the streams), so near-ties are wider than in the MoE test
+# (1e-4 there): a differing top-10 passes when the oracle's 10th-to-11th key
+# margin is under CHAIN_TIE, and at most MAX_FLIPS of the rows may differ.
+CHAIN_TIE = 5e-3
+MAX_FLIPS = 0.1
 # The residual ops alone, on F32 inputs: fma against a product and a sum.
 TOL_EXACT = 1e-6
 TOL_BF16 = 5e-3  # one BF16 rounding of the normed readout (2^-8)
-NEG_MARGIN = 10.0
-TIE_MARGIN = 1e-4
 
 
 class Op(ct.Structure):
@@ -368,11 +380,15 @@ class Model:
             return [self.streams(n)]
         self.dev.run(self.emit_embed(n))
         out = [self.streams(n)]
+        self.routes = {}
         for k, b in enumerate(blocks):
             sec = self.dev.run(self.emit_block(k, pos0, n, mode, b))
             if times is not None:
                 times.append(sec)
             out.append(self.streams(n))
+            if self.blocks[k]["info"]["ffn"] == "moe":
+                K = self.meta["moe"]["topk"]
+                self.routes[k] = self.dev.read(self.ms.ids, np.uint32, n * K).reshape(n, K)
         return out
 
     def restore(self, accepted):
@@ -448,24 +464,40 @@ def main():
     gate("ncr_embed against the exact dequantisation", np.array_equal(s0, refs[0]["ref.s_in"]),
          max_abs=float(np.abs(s0 - refs[0]["ref.s_in"]).max()))
 
-    def chain(name, outs, rows=None):
+    def chain(name, outs, routes):
         """Streams after each block, and each block's increment, against the
-        reference; outs[k] holds the streams before block k (outs[0] the embedding)."""
-        rows = np.arange(N) if rows is None else np.asarray(rows)
-        worst = {}
+        reference; outs[k] holds the streams before block k (outs[0] the
+        embedding), routes[k] the GPU's top-10 of MoE block k. Returns the rows
+        whose routing differed somewhere."""
+        flipped = np.zeros(N, bool)
         for k in range(len(refs)):
-            ref, s_in = refs[k]["ref.s"][rows], refs[k]["ref.s_in"][rows]
+            ref, s_in = refs[k]["ref.s"], refs[k]["ref.s_in"]
             got, got_in = outs[k + 1], outs[k]
-            st = check(f"{name} block {k} streams", got, ref, TOL)
-            inc = check(f"{name} block {k} increment", got - got_in, ref - s_in, TOL_INC)
-            worst[k] = (st["max_rel"], inc["max_rel"])
-        return worst
+            if k in routes:
+                same = (np.sort(routes[k].astype(np.int64), 1) ==
+                        np.sort(refs[k]["ref.ids"].astype(np.int64), 1)).all(1)
+                bad = np.flatnonzero(~same)
+                margins = refs[k]["ref.margin"][bad]
+                gate(f"{name} block {k} routing", bool((margins < CHAIN_TIE).all()) and
+                     bad.size <= MAX_FLIPS * N, differing=int(bad.size), rows=N,
+                     largest_margin=float(f"{margins.max():.3g}") if bad.size else 0.0,
+                     tie=CHAIN_TIE, max_share=MAX_FLIPS)
+                flipped |= ~same
+            ok = ~flipped
+            check(f"{name} block {k} streams, rows routed alike", got[ok], ref[ok], TOL,
+                  rows=int(ok.sum()))
+            check(f"{name} block {k} increment, rows routed alike", (got - got_in)[ok],
+                  (ref - s_in)[ok], TOL_INC)
+            check(f"{name} block {k} streams, all rows", got, ref, TOL_ALL)
+            check(f"{name} block {k} increment, all rows", got - got_in, ref - s_in, TOL_INC_ALL)
+        return flipped
 
     # ---- Prefill: one command buffer a block, then all in one, then split. -------
     t_pre = []
     model.reset()
     outs = model.forward(ids, 0, PREFILL, per_block=True, times=t_pre)
-    chain(f"prefill {N}", outs)
+    pre_routes = dict(model.routes)
+    chain(f"prefill {N}", outs, pre_routes)
     model.reset()
     one = model.forward(ids, 0, PREFILL)[0]
     gate(f"prefill {N} in one command buffer: same bits as one a block", np.array_equal(one, outs[-1]))
@@ -474,29 +506,41 @@ def main():
     a = model.forward(ids[:split], 0, PREFILL)[0]
     b = model.forward(ids[split:], split, PREFILL)[0]
     both = np.concatenate([a, b])
-    check(f"prefill split {split} + {N - split}: final streams", both, refs[-1]["ref.s"], TOL,
-          same_bits_as_one=bool(np.array_equal(both, one)))
+    gate(f"prefill split {split} + {N - split}: same bits as one dispatch", np.array_equal(both, one))
     hq = np.load(root / "chain_readout.npz")
     b_pre2, b_out2 = dev.buffer(nbytes=N * D * 4), dev.buffer(nbytes=N * D * 2)
     model.dev.write(model.A, one)
     dev.run(lambda g: L.ncr_emit_readout(g, P_(rd), model.A, b_l, b_n, b_pre2, b_out2, N))
-    check("readout of the chain's last streams: before the norm",
-          dev.read(b_pre2, np.float32).reshape(N, D), hq["pre"], TOL)
-    check("readout of the chain's last streams: normed",
-          bf16_float(dev.read(b_out2, np.uint16)).reshape(N, D), hq["normed"], TOL)
+    pre_flipped = np.zeros(N, bool)
+    for k, v in pre_routes.items():
+        pre_flipped |= ~(np.sort(v.astype(np.int64), 1) ==
+                         np.sort(refs[k]["ref.ids"].astype(np.int64), 1)).all(1)
+    got_pre = dev.read(b_pre2, np.float32).reshape(N, D)
+    got_out = bf16_float(dev.read(b_out2, np.uint16)).reshape(N, D)
+    ok = ~pre_flipped
+    check("readout of the chain's last streams: before the norm, rows routed alike", got_pre[ok],
+          hq["pre"][ok], TOL, rows=int(ok.sum()))
+    check("readout of the chain's last streams: normed, rows routed alike", got_out[ok],
+          hq["normed"][ok], TOL)
+    check("readout of the chain's last streams: before the norm, all rows", got_pre, hq["pre"], TOL_ALL)
+    check("readout of the chain's last streams: normed, all rows", got_out, hq["normed"], TOL_ALL)
 
     # ---- Decode: 16 rows of prefill, then one row a command buffer. -------------
     P0 = 16
     model.reset()
     pre_outs = model.forward(ids[:P0], 0, PREFILL, per_block=True)
     dec = [[o] for o in pre_outs]
+    dec_routes = {k: [v] for k, v in model.routes.items()}
     t_dec = []
     for t in range(P0, N):
         o = model.forward(ids[t:t + 1], t, DECODE, per_block=True)
         for k in range(len(o)):
             dec[k].append(o[k])
+        for k, v in model.routes.items():
+            dec_routes[k].append(v)
     dec = [np.concatenate(d) for d in dec]
-    chain(f"decode (prefill {P0}, then one row a step to {N})", dec)
+    dec_flipped = chain(f"decode (prefill {P0}, then one row a step to {N})", dec,
+                        {k: np.concatenate(v) for k, v in dec_routes.items()})
     model.reset()
     model.forward(ids[:P0], 0, PREFILL)
     whole = [model.forward(ids[t:t + 1], t, DECODE, times=t_dec)[0] for t in range(P0, N)]
@@ -524,9 +568,12 @@ def main():
          verify_rows_same_bits=bool(np.array_equal(ver[:2], plain[:2])),
          verify_rows_max_rel=round(rel(ver[:2], plain[:2])["max_rel"], 8),
          max_rel=round(st["max_rel"], 9), tol=TOL_EXACT)
-    check(f"rollback at {V0}: against the oracle", after, refs[-1]["ref.s"][V0 + 2:END], TOL)
+    ok = ~dec_flipped[V0 + 2:END]
+    check(f"rollback at {V0}: against the oracle, rows the decode run routed alike", after[ok],
+          refs[-1]["ref.s"][V0 + 2:END][ok], TOL, rows=int(ok.sum()))
 
     # ---- Negative controls. --------------------------------------------------
+    # Retention logits negated: block 0's increment, from the same embedding.
     neg = []
     for h in model.blocks:
         b = RBlock.from_buffer_copy(h["blk"])
@@ -537,14 +584,19 @@ def main():
                               dev.buffer(-a["ffn_keep"]))
         neg.append(b)
     model.reset()
-    o = model.forward(ids, 0, PREFILL, blocks=neg)[0]
-    m = rel(o, refs[-1]["ref.s"])["max_rel"]
+    o = model.forward(ids, 0, PREFILL, per_block=True, blocks=neg)
+    m0 = rel(o[1] - o[0], refs[0]["ref.s"] - refs[0]["ref.s_in"])["max_rel"]
+    m4 = rel(o[-1], refs[-1]["ref.s"])["max_rel"]
     keep = [float(1 - meta["max_forget"] * sigmoid(-h["a"]["attn_keep"]).min()) for h in model.blocks]
-    gate("negative control: retention logits negated", m > NEG_MARGIN * TOL, max_rel=round(m, 4),
-         must_exceed=NEG_MARGIN * TOL, smallest_keep_real=round(min(keep), 6))
+    # It must fail the loosest gates the real path passes (block 0's increment
+    # is 0.38% there, the streams after block 4 1.0%).
+    gate("negative control: retention logits negated", m0 > TOL_INC_ALL and m4 > TOL_ALL,
+         block0_increment_max_rel=round(m0, 4), block4_streams_max_rel=round(m4, 4),
+         must_exceed=[TOL_INC_ALL, TOL_ALL], smallest_keep=round(min(keep), 6))
 
-    # The MoE shortcut reading the streams after the mixer's write: blocks 3 and
-    # 4 built by hand with streams_in = the second buffer.
+    # The MoE shortcut reading the streams after the mixer's write: block 3
+    # built by hand with streams_in = the second buffer, after blocks 0 to 2
+    # as usual (so its input is outs[3]).
     def wrong_moe(k, pos0, n, mode):
         h, sc = model.blocks[k], model.scratch
         b = h["blk"]
@@ -568,19 +620,22 @@ def main():
                                            b.ffn_conn.keep, model.A, n)]
         return out
 
-    # Blocks 0 to 2 are unchanged, so block 3's input is outs[3]; its increment
-    # is gated, and the streams after block 4 reported.
     model.reset()
     dev.write(model.ids_buf, ids)
     dev.run(model.emit_embed(N), *[e for k in range(4) for e in wrong_moe(k, 0, N, PREFILL)])
     o3 = model.streams(N)
-    inc3 = rel(o3 - outs[3], refs[3]["ref.s"] - refs[3]["ref.s_in"])["max_rel"]
-    model.reset()
-    dev.run(model.emit_embed(N), *[e for k in range(len(refs)) for e in wrong_moe(k, 0, N, PREFILL)])
-    o4 = model.streams(N)
-    gate("negative control: MoE shortcut reads the streams after the mixer", inc3 > TOL_INC,
-         block3_increment_max_rel=round(inc3, 4),
-         block4_streams_max_rel=round(rel(o4, refs[4]["ref.s"])["max_rel"], 4), must_exceed=TOL_INC)
+    ids3 = dev.read(model.ms.ids, np.uint32, N * meta["moe"]["topk"]).reshape(N, -1)
+    moved = ~(np.sort(ids3.astype(np.int64), 1) == np.sort(refs[3]["ref.ids"].astype(np.int64), 1)).all(1)
+    wide = int((moved & (refs[3]["ref.margin"] >= CHAIN_TIE)).sum())
+    ok = ~moved
+    inc3 = rel((o3 - outs[3])[ok], (refs[3]["ref.s"] - refs[3]["ref.s_in"])[ok])["max_rel"]
+    # It must fail both gates the real path passes: the routing (more than
+    # MAX_FLIPS of the rows move, some outside the near-tie band) and the
+    # increment on the rows still routed alike.
+    gate("negative control: MoE shortcut reads the streams after the mixer",
+         moved.sum() > MAX_FLIPS * N and wide > 0 and inc3 > TOL_INC,
+         rows_moved=int(moved.sum()), rows_moved_outside_ties=wide,
+         block3_increment_max_rel_rows_routed_alike=round(inc3, 4), must_exceed=TOL_INC)
 
     # ---- Timing (not tuned, not gated). ----------------------------------------
     note("timing (not gated)", prefill_ms_per_block=[round(1e3 * t, 3) for t in t_pre],
