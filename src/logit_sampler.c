@@ -15,6 +15,7 @@ struct qs_sampler {
   qd_engine_sampling options;
   uint64_t rng;
   cand *c;
+  uint32_t *bins; // lazy histogram for unrestricted streaming top-p
   uint32_t *count; // penalty occurrences per ID (sparse reset)
 };
 
@@ -36,6 +37,7 @@ void qs_close(qs_sampler *s) {
   if (!s)
     return;
   free(s->c);
+  free(s->bins);
   free(s->count);
   free(s);
 }
@@ -203,8 +205,112 @@ void qs_record(qs_sampler *s, uint32_t id) {
     s->count[id] = 1;
 }
 
+enum { BF16_VALUES = 1u << 16 };
+
+// BF16 logits repeat heavily on large vocabularies. A presence penalty can
+// split each BF16 value into two distinct scores. Visit each distinct key
+// once for temperature, exp and sorting.
+static uint32_t score_key(const qs_sampler *s, const uint16_t *logits, uint32_t id) {
+  return logits[id] | (s->options.presence != 0 && s->count[id] ? BF16_VALUES : 0u);
+}
+
+// Only the drawn mass needs an ID tie-break. Tag *all* keys with that
+// mass (signed zero, rounded logits, penalties), then find the chosen rank
+// in ascending token order, even when top-p cut the tie in the middle.
+static int64_t tied_token(qs_sampler *s, const uint16_t *logits, size_t first,
+                          size_t groups, uint32_t rank) {
+  for (size_t i = first; i < groups && s->c[i].p == s->c[first].p; ++i)
+    s->bins[s->c[i].id] = UINT32_MAX; // larger than any count
+  for (uint32_t id = 0; id < s->vocab; ++id) {
+    if (s->bins[score_key(s, logits, id)] != UINT32_MAX)
+      continue;
+    if (!rank)
+      return id;
+    --rank;
+  }
+  return -1;
+}
+
+static int64_t draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rng) {
+  const qd_engine_sampling *o = &s->options;
+  if (!s->bins)
+    s->bins = malloc(2u * BF16_VALUES * sizeof *s->bins);
+  if (!s->bins)
+    return -1; // fall back to sorting tokens
+  uint32_t *bins = s->bins;
+  memset(bins, 0, (o->presence != 0 ? 2u : 1u) * BF16_VALUES * sizeof *bins);
+  size_t unique = 0;
+  float best = -INFINITY;
+  for (uint32_t id = 0; id < s->vocab; ++id) {
+    float l = bf16(logits[id]);
+    if (!isfinite(l))
+      continue;
+    uint32_t key = score_key(s, logits, id);
+    if (bins[key]++)
+      continue;
+    if (key >= BF16_VALUES)
+      l -= o->presence;
+    l /= o->temperature;
+    if (l > best)
+      best = l;
+    s->c[unique++] = (cand){l, key};
+  }
+  if (!isfinite(best))
+    return -1;
+  size_t groups = 0;
+  for (size_t i = 0; i < unique; ++i) {
+    cand c = s->c[i];
+    c.p = exp(c.p - best);
+    if (c.p >= o->min_p)
+      s->c[groups++] = c;
+  }
+  if (!groups)
+    return -1;
+  qsort(s->c, groups, sizeof *s->c, compare);
+  // Add one mass at a time. Multiplying by the number of identical IDs
+  // would round differently near the top-p boundary and the sampled ID.
+  double total = 0;
+  for (size_t i = 0; i < groups; ++i)
+    for (uint32_t j = 0; j < bins[s->c[i].id]; ++j)
+      total += s->c[i].p;
+  double limit = total * o->top_p;
+  total = 0;
+  uint32_t taken = 0;
+  for (size_t i = 0; i < groups && total < limit; ++i) {
+    for (uint32_t j = 0; j < bins[s->c[i].id] && total < limit; ++j) {
+      total += s->c[i].p;
+      ++taken;
+    }
+  }
+  uint32_t rank = 0;
+  double target = qs_uniform(rng) * total, run = 0;
+  size_t first = 0;
+  for (size_t i = 0; i < groups; ++i) {
+    if (s->c[i].p != s->c[first].p) {
+      first = i;
+      rank = 0;
+    }
+    for (uint32_t j = 0; j < bins[s->c[i].id]; ++j, ++rank) {
+      run += s->c[i].p;
+      --taken;
+      if (run > target || !taken)
+        return tied_token(s, logits, first, groups, rank);
+    }
+  }
+  return -1;
+}
+
 int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed) {
   const qd_engine_sampling *o = &s->options;
-  qs_params p = {o->temperature, o->top_k, o->top_p ? o->top_p : 1, 1, 0};
+  qs_params p = {o->temperature, o->top_k, o->top_p != 0 ? o->top_p : 1, 1, 0};
+  if (logits && !allowed && !p.top_k && p.top_p > 0 && p.top_p < 1 &&
+      s->vocab >= 4096 && s->vocab < UINT32_MAX) {
+    uint64_t rng = s->rng;
+    int64_t result = draw_by_score(s, logits, &rng);
+    if (result >= 0) {
+      s->rng = rng;
+      return result;
+    }
+  }
   return sample(s, logits, allowed, &p, NULL, 0, &s->rng, 1);
 }
