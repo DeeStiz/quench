@@ -971,11 +971,11 @@ def mixed_usage(args):
     with --no-prompts: the continuations alone, exact because routing is causal)."""
     if args.chat_weight is None:
         raise SystemExit("--chat-weight is required (0 for the text calibration alone)")
-    text = _load(args, "usage.json")
+    text = _need(args, "usage.json", "calibrate")
     if not args.chat_weight:
         return text
-    chat = _load(args, "usage_chat.json")
-    prom = _load(args, "usage_chat_prompts.json") if args.no_prompts else None
+    chat = _need(args, "usage_chat.json", "chat-calibrate")
+    prom = _need(args, "usage_chat_prompts.json", "chat-calibrate --prompts-only") if args.no_prompts else None
     out = {}
     for b in text:
         out[b] = {}
@@ -1238,6 +1238,14 @@ def _load(args, name):
         return None
     with open(p) as f:
         return json.load(f)
+
+
+def _need(args, name, producer):
+    """_load, but a missing file is an error naming the command that writes it."""
+    data = _load(args, name)
+    if data is None:
+        raise SystemExit(f"{os.path.join(args.out, name)} is missing: run {producer} first")
+    return data
 
 
 def main(argv=None):
