@@ -249,6 +249,47 @@ def _topic(name):
     return topics[name]
 
 
+# Quench files are read at this commit (git show), so later edits to the docs
+# or sources do not move the rows. CPython 3.15.3 supplies the stdlib and pydoc
+# texts. These are the text hashes the published results used; rows() warns on
+# any mismatch.
+REPO_REV = "edd420444ee683a9f6da36b0333850f2acc41b55"
+EXPECTED_SHA = {
+    "pydoc topic 'for'+'while'": "5830ea076cc70552",
+    "Lib/fractions.py": "26021be3f65366c0",
+    "quench docs/memory-planning.md": "75eb2b50c8f72291",
+    "quench src/tokenizer.c": "9cb5a1787f9b94e5",
+    "synthetic(seed=1)": "dcb14ba4bec920ec",
+    "pydoc topic 'class'+'function'": "afecb387d167717d",
+    "CPython test/cjkencodings Japanese (utf-8)": "dd49d416607defd6",
+    "quench src/delta.metal": "acd2cc3a8d8d798f",
+    "quench mk/qwen4.mk+mk/mistral5.mk+mk/media.mk": "700f8ff8d8b8319f",
+    "pydoc topic 'if'+'try'": "952bbc7b40a3dd45",
+    "Lib/textwrap.py": "b28d4142d06d8b49",
+    "quench docs/hardware.md": "887d6c4e7124fc2f",
+    "synthetic(seed=2)": "136bbd5e8bf94536",
+    "pydoc topic 'with'+'import'": "1cb26962f164296f",
+    "Lib/statistics.py": "d2b65e134f51cac5",
+    "quench docs/server.md": "8174661ee52f3fdb",
+    "maths(seed=5)": "ed7c7eab1977491e",
+    "pydoc topic 'types'": "3f7abaf5cfb33f9e",
+    "Lib/json/decoder.py": "19e7d9c023281775",
+    "quench src/server_queue.c": "8765739b56ddcf12",
+    "CPython test/cjkencodings Chinese+Korean (utf-8)": "6a73845fa6533cc0",
+    "synthetic(seed=3)": "1f7a189c9cca6692",
+    "quench docs/benchmarks.md": "47c442522a6d6039",
+    "Lib/argparse.py": "c89be8d86987b857",
+    "maths(seed=6)": "840c26b18ff2a938",
+}
+
+
+def _repo(path, start=0):
+    import subprocess
+    out = subprocess.run(["git", "-C", REPO, "show", f"{REPO_REV}:{path}"], check=True,
+                         capture_output=True).stdout
+    return out.decode("utf-8")[start:]
+
+
 def _file(path, start=0):
     with open(path, encoding="utf-8") as f:
         return f.read()[start:]
@@ -297,7 +338,7 @@ def _cjk(names) -> str:
 
 
 def _cat(paths) -> str:
-    return "\n".join(_file(os.path.join(REPO, p)) for p in paths)
+    return "\n".join(_repo(p) for p in paths)
 
 
 def sources():
@@ -305,32 +346,32 @@ def sources():
     ev = [
         ("prose", "pydoc topic 'for'+'while'", lambda: _topic("for") + "\n\n" + _topic("while")),
         ("code", "Lib/fractions.py", lambda: _file(_stdlib("fractions.py"), 1500)),
-        ("prose", "quench docs/memory-planning.md", lambda: _file(os.path.join(REPO, "docs/memory-planning.md"))),
-        ("code", "quench src/tokenizer.c", lambda: _file(os.path.join(REPO, "src/tokenizer.c"))),
+        ("prose", "quench docs/memory-planning.md", lambda: _repo("docs/memory-planning.md")),
+        ("code", "quench src/tokenizer.c", lambda: _repo("src/tokenizer.c")),
         ("data", "synthetic(seed=1)", lambda: _synthetic(1)),
         ("prose", "pydoc topic 'class'+'function'", lambda: _topic("class") + "\n\n" + _topic("function")),
         # Held out by kind: no Japanese, Metal or Makefile text is in the calibration rows.
         ("ood", "CPython test/cjkencodings Japanese (utf-8)",
          lambda: _cjk(["shift_jis-utf8.txt", "euc_jp-utf8.txt", "iso2022_jp-utf8.txt", "euc_jisx0213-utf8.txt"])),
-        ("ood", "quench src/delta.metal", lambda: _file(os.path.join(REPO, "src/delta.metal"))),
+        ("ood", "quench src/delta.metal", lambda: _repo("src/delta.metal")),
         ("ood", "quench mk/qwen4.mk+mk/mistral5.mk+mk/media.mk", lambda: _cat(["mk/qwen4.mk", "mk/mistral5.mk", "mk/media.mk"])),
     ]
     cal = [
         ("prose", "pydoc topic 'if'+'try'", lambda: _topic("if") + "\n\n" + _topic("try")),
         ("code", "Lib/textwrap.py", lambda: _file(_stdlib("textwrap.py"), 1000)),
-        ("prose", "quench docs/hardware.md", lambda: _file(os.path.join(REPO, "docs/hardware.md"))),
+        ("prose", "quench docs/hardware.md", lambda: _repo("docs/hardware.md")),
         ("data", "synthetic(seed=2)", lambda: _synthetic(2)),
         ("prose", "pydoc topic 'with'+'import'", lambda: _topic("with") + "\n\n" + _topic("import")),
         ("code", "Lib/statistics.py", lambda: _file(_stdlib("statistics.py"), 2000)),
-        ("prose", "quench docs/server.md", lambda: _file(os.path.join(REPO, "docs/server.md"))),
+        ("prose", "quench docs/server.md", lambda: _repo("docs/server.md")),
         ("data", "maths(seed=5)", lambda: _maths(5)),
         ("prose", "pydoc topic 'types'", lambda: _topic("types")),
         ("code", "Lib/json/decoder.py", lambda: _file(_stdlib("json/decoder.py"))),
-        ("code", "quench src/server_queue.c", lambda: _file(os.path.join(REPO, "src/server_queue.c"))),
+        ("code", "quench src/server_queue.c", lambda: _repo("src/server_queue.c")),
         ("data", "CPython test/cjkencodings Chinese+Korean (utf-8)",
          lambda: _cjk(["gb2312-utf8.txt", "big5-utf8.txt", "euc_kr-utf8.txt", "cp949-utf8.txt", "gb18030-utf8.txt"])),
         ("data", "synthetic(seed=3)", lambda: _synthetic(3)),
-        ("prose", "quench docs/benchmarks.md", lambda: _file(os.path.join(REPO, "docs/benchmarks.md"))),
+        ("prose", "quench docs/benchmarks.md", lambda: _repo("docs/benchmarks.md")),
         ("code", "Lib/argparse.py", lambda: _file(_stdlib("argparse.py"), 4000)),
         ("data", "maths(seed=6)", lambda: _maths(6)),
     ]
@@ -346,6 +387,9 @@ def sources():
 def rows(tok, split):
     ids, meta = [], []
     for cat, name, text, sha in sources()[split]:
+        if EXPECTED_SHA.get(name) not in (None, sha):
+            print(f"warning: {name} text differs from the published results "
+                  f"({sha} against {EXPECTED_SHA[name]})", file=sys.stderr)
         t = R.text_tokens(tok, text)
         if len(t) < ROW:
             raise ValueError(f"{name}: only {len(t)} tokens")
@@ -544,8 +588,13 @@ def candidates_round2(usage, cfg, ck):
         name = f"KS-{total:g}"
         c[name] = Candidate(name, "q2g128a", "q4c", allocation=alloc)
         for sm in ("sqrt", "mean"):
+            if total == 31.0:
+                continue  # not measured
             nm = f"{name}{sm[0]}"
             c[nm] = Candidate(nm, "q2g128a", "q4c", allocation=allocate(usage, cfg, bpw, sm))
+    # the rest at plain MLX-rule q4 (round 1's rest) under the recommended experts
+    c["E-mxfp4/R-q4"] = Candidate("E-mxfp4/R-q4", "mxfp4", "q4")
+    c["KS-33m/R-q4"] = Candidate("KS-33m/R-q4", "q2g128a", "q4", allocation=c["KS-33m"].allocation)
     ranked = sorted(((w, blk, e) for blk in moe for e, w in enumerate(usage[str(blk)]["weight"])))
     cold = {(blk, e) for _, blk, e in ranked[:round(0.2 * len(ranked))]}
     c["prune20/q3g128c"] = Candidate("prune20/q3g128c", "q3g128c", "q4c", pruned=cold, n_experts=cfg.n_experts)
@@ -613,7 +662,7 @@ def cmd_calibrate(args):
 
 def hot_overlap(ua, ub, frac=0.29):
     """Jaccard overlap of each MoE layer's hottest experts (by routing weight)
-    between two calibration halves, and of the KS-31 bit allocations."""
+    between two calibration halves."""
     out = {}
     for blk in ua:
         k = round(frac * len(ua[blk]["weight"]))
