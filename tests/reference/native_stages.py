@@ -58,6 +58,10 @@ def kernel_signatures(sources=SOURCES):
     """Map kernel names to (buffer slot count, writable slots) from MSL sources."""
     found, macros = {}, {}
     for path in sorted(Path(sources).glob("*.metal")):
+        # These have their own libraries. In particular, fish.metal's
+        # route writes logits and sorts before the text model's route.
+        if path.name in ("fish.metal", "qwen3_tts.metal", "router.metal"):
+            continue
         text = path.read_text()
         for m in re.finditer(r"\bkernel\s+void\s+(\w+)\s*(?:<[^>]*>)?\s*\(", text):
             sig = _buffers(text[m.end() : _closing(text, m.end() - 1)])
