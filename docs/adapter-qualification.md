@@ -205,6 +205,55 @@ Both [0.8B](#packed-qwen35-matrices) and 4B ran with their original 4-bit weight
 
 All 24 runs recorded thermal state 1 at both boundaries. Swap fell from 12,839 to 12,823 MiB. Every pair improved on both prompts. These rates apply to the two packed Q4 checkpoints. Q8 has synthetic correctness coverage only.
 
+### Shared 256-channel attention
+
+The installed Qwen3.5 0.8B and 4B models, ACE and NemoChonk all have attention heads with 256 channels. Telling the Metal compiler that each lane has eight values lets it unroll the dot product and value update in `q35_attention`. Other widths keep the runtime loop bounds. Both variants use the same BF16 loads, key order, FP32 online softmax, eight SIMD groups and final merge. The [sparse stage](nemochonk.md#sparse-attention-on-the-m5-max) handles later NemoChonk rows separately.
+
+On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/8ca3e476e3f8adbe87f0a375b3e3d27533e338c6) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each shape used one warmup submission and the median of 17 timed submissions. A second series used 31. A submission contains six copies of the stage at 64 rows or fewer and one otherwise. Both times are per dispatch. GPU time comes from Metal command buffer start and end timestamps. Wall time runs from the start of encoding through the completion notification. The order of the two libraries alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
+
+| Causal prefill, 2,048 rows | Control GPU (ms) | Specialized GPU (ms) | Control wall (ms) | Specialized wall (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 8 queries per token, 2 KV heads | 21.85 | 5.86 | 22.06 | 6.00 |
+| 16 queries per token, 4 KV heads | 43.48 | 11.69 | 43.71 | 11.88 |
+| 16 queries per token, 1 KV head | 43.50 | 11.69 | 43.74 | 11.90 |
+
+These medians are from the first series. Across all eleven 256-channel cases with at least 512 query rows, the median ratio of candidate to control GPU time was 0.268, then 0.286. The corresponding wall time ratios were 0.272 and 0.304. The 14 narrower cases retained the runtime loop. Their median GPU time ratios were 1.009 and 1.010. Individual small dispatches varied. For example, the 64-row 8/2 case took 187.46 → 59.20 µs on the GPU in the first run and 50.23 → 58.71 µs on repeat.
+
+Build both checkouts with `make stage-probe build/chat_cli build/quench-generate`. From the candidate, after pausing consumers and draining the service, run the [stage comparison](../tools/qwen35_attention_bench.py) with `baseline` set to the control build directory. For the repeat use `--trials 31` and another output file. For Metal validation use `--small --trials 1` with the API and shader validators enabled.
+
+```sh
+quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
+  python3.15 tools/qwen35_attention_bench.py "$baseline/stages.metallib" \
+  build/stages.metallib build/qwen35-attention.jsonl
+```
+
+On the two packed Q4 checkpoints above, identical binaries loaded the two Metal libraries. The [paired trials](../benchmarks/qwen35-shared-2026-12-18.csv) used fresh processes with BF16 KV, no drafts, no autotuning, 2,048-row chunks, a capacity of input length plus 47 and 48 greedy outputs. Time to the first ID starts after setup. Decode counts the next 47 IDs. The CSV includes full process time, Metal allocation, scratch and peak physical footprint. We did not measure wired bytes separately. ID hashes cover little-endian uint32 arrays.
+
+Use the code and reasoning inputs from [adapter_bench.py](../tools/adapter_bench.py). For the other cases, render one user message with `enable_thinking=false` through `build/chat_cli`, then take the first 256, 2,048 or 4,096 IDs. Both tokenizers have SHA-256 `87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4`.
+
+```python
+records = "".join(f"record {i:06d} value {i*73:06d}\n" for i in range(820))
+content = "Find the matching record.\n" + records + "Give the value of record 000113."
+```
+
+Within an exclusive benchmark window, pass each array to `build/quench-generate "$model" --metallib "$library" --ids-stdin --chunk 2048 --tokens 48 --no-autotune`. Start with a warmup pair, candidate first, then four pairs, reversing the order each time. Before each process wait at least two seconds for 0.8B, three seconds for 4B, and require nominal thermals and normal memory pressure. Discard both times if either run leaves those states at the measurement boundaries, swapouts increase or the footprint exceeds 28 GiB. Check every output ID even in excluded pairs.
+
+| Checkpoint and input | Pairs | First ID (ms) | Decode (IDs/s) | Peak GiB |
+| --- | ---: | ---: | ---: | ---: |
+| 0.8B code | 4 | 23.18 → 23.27 | 422.75 → 425.72 | 0.55 → 0.55 |
+| 0.8B reasoning | 4 | 24.41 → 24.42 | 419.78 → 426.07 | 0.55 → 0.55 |
+| 0.8B 256 | 4 | 112.53 → 110.58 | 385.15 → 417.48 | 0.57 → 0.57 |
+| 0.8B 2,048 | 4 | 924.39 → 828.05 | 235.62 → 348.94 | 0.73 → 0.73 |
+| 0.8B 4,096 | 4 | 2,096.86 → 1,715.30 | 162.50 → 291.66 | 0.75 → 0.75 |
+| 4B code | 4 | 76.15 → 76.10 | 128.53 → 129.42 | 2.39 → 2.39 |
+| 4B 256 | 4 | 563.70 → 560.06 | 124.02 → 128.17 | 2.43 → 2.43 |
+| 4B 2,048 | 4 | 4,724.23 → 4,470.70 | 97.12 → 117.95 | 2.77 → 2.77 |
+| 4B 4,096 | 2 | 10,380.64 → 9,381.24 | 77.81 → 108.30 | 2.83 → 2.82 |
+
+All 90 processes agreed with the control on all 48 IDs for each case. The table shows medians, control → candidate. All kept samples had nominal thermals, normal pressure and zero swapouts. Both excluded measured pairs changed thermal state during the control. That left only the two control-first pairs for 4B at 4,096. The small code and reasoning differences do not establish a speed change. In a separate check, each packed model matched all 32 IDs and 7,946,240 BF16 logits from its expanded weights.
+
+NemoChonk KS33mg retained all 24 generated IDs, logits and first-layer values per prompt on eight inputs from 9 to 3,583 IDs, including both sides of the 2,048-key boundary. Capacity was 4,096 with 512-row chunks. The 51 attention tests passed. The synthetic ACE DiT continuation check at forwards 0, 8 and 15 had a worst per-block error ratio of 1.02 relative to the MLX BF16 reference, both compared with FP32.
+
 ### Full music pipeline
 
 The [12-second piano prompt](ace-music.md#validation-levels) used real ACE-Music-V1-Flash weights, seed 42, 15 AB3 steps and `--fast-decoder` in both builds. Only the candidate enabled `--fast-dit`. Each fresh `quench-music` process generated the plan, music codes, latent and stereo WAV. The CLI measures total time from text preparation through WAV close, including model loading. DiT time covers conditioning and denoising. The CLI does not report thermal state.

@@ -308,6 +308,10 @@ class Device:
     def run_range(self, begin, end, barriers=None):
         """Run ops [begin, end) as one submission.
 
+        Return wall seconds from the start of encoding through the completion
+        notification. Read self.api.stage_gpu_seconds() after this call for the
+        Metal command buffer's GPU interval.
+
         barriers[i] is truthy to keep the barrier before op begin + i. Dropping
         one between dependent ops races; only timing probes do that.
         """

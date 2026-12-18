@@ -1227,7 +1227,7 @@ quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
   python3.15 tools/nemochonk_attention_bench.py "$baseline" build/stages.metallib build/nca.jsonl
 ```
 
-On December 18, 2026 the [36 comparisons](../benchmarks/nemochonk-attention-2026-12-18.csv) matched bit for bit on the 48 GiB M5 Max with macOS 27.2.1. All had nominal thermals, normal memory pressure and zero measured swapouts. Order alternated across shapes. Each stage ran once to warm up and 17 times for timing, with six dispatches per sample at one row and two at 64 rows. The table gives the median of the six ratios of candidate to control time, each using the medians for that shape.
+On December 18, 2026 the [36 comparisons](../benchmarks/nemochonk-attention-2026-12-18.csv) matched bit for bit on the 48 GiB M5 Max with macOS 27.2.1. All had nominal thermals, normal memory pressure and zero measured swapouts. Order alternated across shapes. Each stage ran once to warm up and 17 times for timing, with six dispatches per sample at one row and two at 64 rows. The times are wall microseconds per dispatch, including command encoding, submission and completion notification divided by the repeat count. The table gives the median of the six ratios of candidate to control time, each using the medians for that shape.
 
 | Stage | 1 row | 64 rows |
 | --- | ---: | ---: |
