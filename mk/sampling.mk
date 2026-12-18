@@ -7,6 +7,7 @@ build/logit_sampler_test: $(OBJ)/tests/logit_sampler_test.o $(OBJ)/src/logit_sam
 .PHONY: logit-sampler-test
 logit-sampler-test: build/logit_sampler_test
 	build/logit_sampler_test
+portable-test: logit-sampler-test
 
 .PHONY: qwen4-sampler-test
 qwen4-sampler-test: build/qwen4_sampler_test
