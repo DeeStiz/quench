@@ -1160,7 +1160,7 @@ Below 2,048 positions the indexer selects every key, so the gates above never ru
 
 **The logits barely see the selection.** On this prompt the dense oracle is KL 0.0022 from the sparse one, with 94.5% top-1 agreement. That is about the engine's own distance from the sparse oracle (0.0023). The engine is 0.0029 from the dense one, slightly farther, but the difference is inside the noise, so the gate was not applied. A logit-level pass therefore does not show that the engine selects the right keys. It does show that sparse decoding past 2,048 positions keeps the oracle's output.
 
-Position by position, the logits do not settle it either:
+Position by position (`compare` prints these as `REPORT` lines), the logits do not settle it either:
 
 - **Closer per position.** The engine is closer to the sparse oracle at 71 of 128 positions.
 - **Where the oracles differ most.** Over the 16 positions where sparse and dense differ most, its mean KL is 0.0047 to sparse and 0.0077 to dense.
@@ -1201,12 +1201,12 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 128 | 1 | 0.27 | 475 | 81.0 | 2 |
 | 512 | 1 | 0.84 | 611 | 78.5 (77.9 on a rerun) | 2 |
-| 2,048 | 1 | 3.31 | 618 | 34.3 † | 3 |
-| 8,192 | 4 | 17.44 | 470 † | 36.6 † | 6 |
+| 2,048 | 1 | 3.31 | 618 | 34.3 †, superseded: 66 in the rerun below | 3 |
+| 8,192 | 4 | 17.44 | 470 † | 36.6 †, superseded: 63–64 below | 6 |
 
 † Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block); the [long-context gates](#long-context-gates-past-2048-positions) cover it.
 
-**Rerun, December 18 (thermal state 1).** The same build, with prompts cut from or repeating the long-context gates' 3,584 IDs, two fresh processes each:
+**Rerun, December 18 (thermal state 1).** The same build ran `build/quench-generate MODEL --ids-stdin --tokens N --chunk 2048` on prompts cut from or repeating the long-context gates' 3,584 IDs, two fresh processes each. The `engine-taps` phase of `tests/nemochonk_long_test.py` now repeats these runs:
 
 | Prompt IDs | Decode IDs | Chunks | First ID (s) | Decode (IDs/s) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -1214,7 +1214,7 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 | 3,584 | 128 | 2 | 6.28–6.57 | 65.7–66.2 |
 | 8,192 | 64 | 4 | 16.0–19.2 | 63.3–63.8 |
 
-The 34.3 and 36.6 IDs/s in the table above were not reproduced, and the cause was not found. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
+This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (801d3ad) and the merge, the engine sources changed only in c963034, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
 ### Memory
 
@@ -1237,7 +1237,7 @@ The 34.3 and 36.6 IDs/s in the table above were not reproduced, and the cause wa
 - The MTP rollback hooks at the engine level.
 - Host sampling against an oracle. It is seeded and repeatable through the server, but its distribution was not checked.
 - NemoChonk in the live LaunchAgent's full model list. The private server ran only the primary, NemoChonk and Qwen3-TTS, so the image and Decision lanes were not exercised while NemoChonk is active.
-- The `force` option of `build/qwen35_cli`, which the gates do not use.
+- The `force` option of `build/qwen35_cli` beyond the decode taps. Those taps depend on it. In that run, the forced step's next ID (1096) equals the gate run's first ID, and at block 3 decode and prefill differ by 1.3e-4.
 - Contexts longer than 8,192 (speed and memory only up to 8,192; logits only up to 3,711).
 
 ### Tried and dropped
@@ -1279,7 +1279,8 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   - **Refusals.** The three ways of turning reasoning off.
   - **Replies.** Reasoning and content, plain and streamed. A stop string, the `</s>` stop, `max_tokens`, one and two tool calls (plain and streamed) and a tool round trip.
   - **Server.** The catalog entry (chat and tools; no prefix reuse, parking or MTP), switching to the primary and back, `/health`, and zero reuse on every request.
-  All 30 checks pass.
+  - **A foreign tool call ID.** A history whose call ID is in OpenAI's `call_…` format renders as mistral-common renders it.
+  All 31 checks pass.
 - **`make provider-policy-test`** also asserts the row's lack of reuse and parking, its thinking and tool flags, and that it has no reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
 - **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, under the LaunchAgent's global flags. All checks passed in two runs on December 18, 2026; the second run added the TTS and flag rows:

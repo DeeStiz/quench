@@ -3,7 +3,7 @@
 
 Below 2,048 positions the DSA indexer selects every key, so
 tests/nemochonk_engine_test.py never runs the sparse path. This test prefills
-a 3,584-ID prompt (two chunks: 2,048 + 1,536) and decodes 64 IDs from position
+a 3,584-ID prompt (two chunks: 2,048 + 1,536) and decodes 128 IDs from position
 3,584, so the prefill rows past 2,048 and every decode step attend to the
 indexer's top 2,048 keys only. It compares the engine's final logits with
 Quench's own CPU oracle (tools/nemochonk_reference.py through
@@ -13,18 +13,23 @@ numbers are agreement with that oracle, not with vLLM or Mistral's release.
 
 The oracle also runs a dense variant of the same sequence (top-k past the
 length, so every key is attended): how far dense is from sparse says how much
-the gates can see of the selection. It is reported, not gated.
+the gates can see of the selection. The selection gate applies only when dense
+is at least DENSE_FLOOR from sparse; per-position and per-block comparisons are
+reported, not gated.
 
 Phases, never at the same time (the oracle and the engine do not fit in memory
 together):
   prompts  (CPU, seconds)
-  engine   (GPU; quench-build gpu --consumers-paused -- ...)
-  oracle   (CPU, about an hour, nice -n 10)
-  compare  (CPU, seconds)
+  engine       (GPU; quench-build gpu --consumers-paused -- ...)
+  engine-taps  (GPU, optional) decode-path taps at the last prompt row and
+               quench-generate's speed at 2,048, 3,584 and 8,192 IDs
+  oracle       (CPU, about 12 minutes for both variants, nice -n 10)
+  compare      (CPU, seconds)
 
 Usage (DIR defaults to build/nemochonk-long-gates):
   build/venv/bin/python -I tests/nemochonk_long_test.py prompts
   quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_long_test.py engine
+  quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_long_test.py engine-taps
   nice -n 10 build/venv/bin/python -I tests/nemochonk_long_test.py oracle
   build/venv/bin/python -I tests/nemochonk_long_test.py compare
 
@@ -142,16 +147,21 @@ def cmd_engine_taps(a):
     print("decode taps: out", r["out"])
     cli.close()
     gen = os.path.join(os.path.dirname(a.cli), "quench-generate")
-    for run in range(2):
-        t = time.time()
-        g = subprocess.run([gen, a.converted, "--ids-stdin", "--tokens", str(STEPS), "--chunk", "2048",
-                            "--metallib", a.metallib], input=json.dumps(p["long"]),
-                           capture_output=True, text=True)
-        with open(os.path.join(a.dir, f"generate-{run}.log"), "w") as f:
-            f.write(g.stdout + g.stderr)
-        print(f"quench-generate run {run}: exit {g.returncode} in {time.time() - t:.1f} s")
-        print("\n".join(x for x in (g.stdout + g.stderr).splitlines() if x.strip())[-1500:])
-    return 0
+    failed = 0
+    # Prompts cut from or repeating the gate prompt; two fresh processes each.
+    for n, tokens in ((PROMPT_IDS, STEPS), (2048, 64), (8192, 64)):
+        ids = (p["long"] * 3)[:n]
+        for run in range(2):
+            g = subprocess.run([gen, a.converted, "--ids-stdin", "--tokens", str(tokens), "--chunk", "2048",
+                                "--metallib", a.metallib], input=json.dumps(ids), capture_output=True, text=True)
+            with open(os.path.join(a.dir, f"generate-{n}-{run}.log"), "w") as f:
+                f.write(g.stdout + g.stderr)
+            failed |= g.returncode != 0
+            j = json.loads(g.stdout[g.stdout.index("{"):]) if g.returncode == 0 and "{" in g.stdout else {}
+            print(f"quench-generate {n} IDs + {tokens}, run {run}: exit {g.returncode}",
+                  {k: j.get(k) for k in ("first_id_s", "decode_tokens_s", "native_variants",
+                                         "metal_allocated_bytes", "thermal")}, flush=True)
+    return 1 if failed else 0
 
 
 def cmd_oracle(a):
@@ -278,6 +288,17 @@ def cmd_compare(a):
             kl_dense_engine=float(G.kl(dz, e).mean()),
             top1_dense_engine=float((dz.argmax(-1) == chosen).mean()))
         print("REPORT dense oracle (every key attended): " + json.dumps(dense))
+        ks, kd, ksd = k, G.kl(dz, e), G.kl(o, dz)
+        flips = np.nonzero(o.argmax(-1) != dz.argmax(-1))[0]
+        far = np.argsort(-ksd)[:16]
+        per_pos = dict(closer_to_sparse=int((ks < kd).sum()), positions=STEPS,
+                       far16_kl_sparse=float(ks[far].mean()), far16_kl_dense=float(kd[far].mean()),
+                       far16_closer_to_sparse=int((ks[far] < kd[far]).sum()),
+                       argmax_flips=[int(i) for i in flips],
+                       engine_took_sparse=int((chosen[flips] == o[flips].argmax(-1)).sum()),
+                       engine_took_dense=int((chosen[flips] == dz[flips].argmax(-1)).sum()))
+        dense["per_position"] = per_pos
+        print("REPORT per position, not gated: " + json.dumps(per_pos))
         if dense["kl_sparse_dense"] >= DENSE_FLOOR:
             gate(f"selection: engine closer to the sparse oracle than the dense one (dense is "
                  f"{dense['kl_sparse_dense']:.4f} >= {DENSE_FLOOR} from sparse)",

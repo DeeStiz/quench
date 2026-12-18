@@ -261,6 +261,25 @@ def run(server, s, tok):
           status == 200 and s.last_prompt() == oracle(tok, history, [COLOR])
           and r["choices"][0]["message"]["content"] == "teal", r)
 
+    # A tool call ID in another server's format (OpenAI's call_...): Quench must
+    # do what mistral-common does, render the same IDs or refuse.
+    foreign = body["messages"] + [
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_Xk2pQ9rT7mWv", "type": "function",
+                                                               "function": {"name": "lookup_color", "arguments": '{"item_id": 17}'}}]},
+        {"role": "tool", "tool_call_id": "call_Xk2pQ9rT7mWv", "content": "teal"}]
+    try:
+        want = oracle(tok, foreign, [COLOR])
+    except Exception as e:  # mistral-common raises many exception types
+        want = None
+        why = f"{type(e).__name__}: {e}"
+    if want is not None:
+        s.add(s.ids("teal", "</s>"))
+    status, r = reply(dict(messages=foreign, tools=[COLOR], max_tokens=16))
+    check("a foreign tool call ID: " + ("rendered as the oracle" if want is not None else "refused by both"),
+          (status == 200 and s.last_prompt() == want) if want is not None else status == 400,
+          (status, r, None if want is not None else why))
+    print("     foreign tool call ID:", "rendered" if want is not None else f"refused ({r.get('error', {}).get('message')})")
+
     s.add([97, 98, 99])  # the stub engine reads a line for every request
     status, _, r, _ = server.post("/v1/chat/completions",
                                   dict(model="stub", messages=[U("hi")], max_tokens=3, temperature=0))
