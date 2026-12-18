@@ -6,18 +6,16 @@
 // (decode_graph.c) and the merged kernel emitters (src/nemochonk_*.c), wired
 // by the Metal-free graph builder (src/nemochonk_graph.c) the planner shares.
 //
-// First milestone: text only, prefill in chunks and greedy (or host-sampled)
-// decoding one token at a time. Each request starts from zeroed GDP state;
-// no prefix reuse, parking, MTP drafts or vision. The MTP rollback hooks are
-// in the emitters (NCR_CAPTURE, ncg_emit_restore) and the graph builder
-// (nk_forward_restore); this adapter does not allocate checkpoints or run
-// them (docs/nemochonk.md#engine).
+// Text only. Streamed requests can reuse the resident GDP state or its
+// prompt checkpoint. The attention KV and FP8 indexer rows remain in place.
+// Fixed-ID requests reset. No parking, MTP drafts or vision.
 #include "adapter.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
 #include "logit_sampler.h"
 #include "mistral5_config.h"
 #include "nemochonk_graph.h"
+#include "nemochonk_prefix.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -83,6 +81,7 @@ typedef struct {
   uint64_t state_bytes, conv_bytes;
   uint32_t tap_buffer;
   uint32_t pos;
+  nk_prefix prefix;
 
   qd_op *ops;
   nk_variant variants[NK_VARIANTS];
@@ -90,7 +89,6 @@ typedef struct {
   uint64_t tick;
   double gpu_seconds;
 
-  uint32_t *chunks;
   double *chunk_s;
 } nk_engine;
 
@@ -379,9 +377,8 @@ static int alloc_state(nk_engine *e) {
       !(f->pairs = zero_buf(e, (size_t)blocks * 8u)) || !(f->token = zero_buf(e, 256)))
     return -1;
   e->ops = calloc(NK_MAX_OPS, sizeof *e->ops);
-  e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunks);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
-  if (!e->ops || !e->chunks || !e->chunk_s)
+  if (!e->ops || !e->chunk_s)
     return EFAIL(e, "out of memory");
   return 0;
 }
@@ -569,29 +566,38 @@ static int check_request(nk_engine *e, const uint32_t *ids, uint32_t count, uint
   return 0;
 }
 
-static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count, const uint32_t *splits,
-                   uint32_t split_count, uint32_t *first, qd_engine_result *r) {
+static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
+                   const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
+  // A debug tap describes the most recent forward. A checkpoint cannot
+  // reproduce it without replaying the prompt.
+  int reuse = q && q->reuse && !e->f.tap;
   double t = now();
-  reset_state(e);
+  if (reuse)
+    nk_prefix_resume(&e->prefix, &e->f, stage_data, ids, count, r);
+  else
+    nk_prefix_clear(&e->prefix);
+  if (r->reused)
+    e->pos = r->reused;
+  else
+    reset_state(e);
   r->reset_s = now() - t;
-  uint32_t n = 0, chunk = e->options.chunk;
-  for (uint32_t i = 0; i < count;) {
-    uint32_t end = i + chunk < count ? i + chunk : count;
-    for (uint32_t s = 0; s < split_count; ++s)
-      if (splits[s] > i && splits[s] < end)
-        end = splits[s];
-    e->chunks[n++] = end - i;
-    i = end;
-  }
-  r->chunks = n;
-  for (uint32_t i = 0, done = 0; i < n; ++i) {
+  if (e->pos == count)
+    *first = *(const uint32_t *)stage_data(e->f.token);
+  while (e->pos < count) {
+    uint32_t end = e->pos + e->options.chunk;
+    if (end > count)
+      end = count;
+    for (uint32_t i = 0; q && i < q->split_count; ++i)
+      if (q->splits[i] > e->pos && q->splits[i] < end)
+        end = q->splits[i];
     double tc = now();
-    if (run_rows(e, ids + done, e->chunks[i], NCR_PREFILL, i + 1 == n, first))
+    if (run_rows(e, ids + e->pos, end - e->pos, NCR_PREFILL, end == count, first))
       return -1;
-    e->chunk_s[i] = now() - tc;
-    done += e->chunks[i];
+    e->chunk_s[r->chunks++] = now() - tc;
   }
   r->chunk_seconds = e->chunk_s;
+  if (reuse)
+    nk_prefix_save(&e->prefix, &e->f, stage_data, ids, count, r->reused);
   return 0;
 }
 
@@ -611,7 +617,7 @@ static int nk_generate(qd_adapter *a, const uint32_t *ids, uint32_t count, uint3
     return -1;
   e->failed = 1;
   double start = now();
-  if (prefill(e, ids, count, NULL, 0, &out[0], r))
+  if (prefill(e, ids, count, NULL, &out[0], r))
     return -1;
   double first_at = now();
   r->first_id_s = first_at - start;
@@ -652,7 +658,7 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
   e->failed = 1;
   double start = now();
   uint32_t id = 0, n = 0;
-  if (prefill(e, q->ids, q->count, q->splits, q->split_count, &id, r))
+  if (prefill(e, q->ids, q->count, q, &id, r))
     return -1;
   double first_at = 0;
   double gpu0 = e->gpu_seconds;
@@ -680,8 +686,10 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
       return EFAIL(e, "replacement token outside vocabulary");
     if (sample)
       qs_record(e->sampler, id);
-    if (run_rows(e, &id, 1, NCR_DECODE, 1, &id))
+    uint32_t consumed = id;
+    if (run_rows(e, &consumed, 1, NCR_DECODE, 1, &id))
       return -1;
+    nk_prefix_push(&e->prefix, consumed);
   }
   r->generated = n;
   r->decode_wall_s = now() - first_at;
@@ -748,7 +756,7 @@ static void nk_close(qd_adapter *a) {
     free(e->variants[i].plan);
   }
   free(e->ops);
-  free(e->chunks);
+  nk_prefix_clear(&e->prefix);
   free(e->chunk_s);
   free(e);
 }

@@ -1045,7 +1045,7 @@ The converted checkpoint reproduces the study's row to the head's difference (0.
 - **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the q8g64 head.
 - **Decode.** One token per graph in `NCR_DECODE` mode. Greedy argmax runs on the GPU, and host sampling uses the shared sampler. The stream callback may replace an ID, which is how the tests teacher-force.
 - **Graph variants.** Graphs are saved and replayed with patched parameters (the Qwen3.5 adapter's scheme, up to 64 variants).
-- **Between requests.** Each request zeroes the GDP state and conv windows. The attention caches are written before any row reads them. There is no prefix reuse, parking, MTP or vision.
+- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. There is no parking, MTP or vision.
 - **Scratch.** When the engine opens, it builds the largest graph (one chunk ending at the capacity) without running it. Every later graph runs in those buffers.
 - **Debug taps.** `set_taps` with any layer list records each block's last-row streams and MoE routing into a tap buffer (`tap` returns it); with none, no ops are added. `tools/nemochonk_tap_bisect.py` uses them.
 - **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` stay in the emitters. The adapter allocates no checkpoints (they point at a dummy buffer) and never runs the hooks. They are untested at the engine level.
@@ -1285,8 +1285,8 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 - **Chat format.** `src/chat_mistral5.c` handles system messages (`developer` too), multi-turn history, tools, tool calls and results. Reasoning from earlier assistant turns (`reasoning_content` or `reasoning`) is always rendered, as mistral-common does. `chat_template_kwargs.preserve_thinking` is accepted and ignored.
 - **Reasoning effort.** The model always reasons. Requests go through the server's mapping: `minimal` and `low` become low, `medium` and `high` become high, and `xhigh` and `max` become max. With no effort, the default is high. `reasoning_effort: "none"` and `enable_thinking: false` are refused with 400 ("use reasoning_effort=low"). `reasoning_budget` is Qwen4-only and is refused.
 - **Replies.** `[THINK]…[/THINK]` becomes `reasoning_content`, and `[TOOL_CALLS]name[ARGS]{json}` becomes `tool_calls` with finish reason `tool_calls`. Streaming, stop strings, `max_tokens` (finish `length`) and the `</s>` stop ID behave as for other families.
-- **No prefix reuse or parking.** Each request zeroes the GDP state and prefills its whole prompt. A second turn costs a full prefill (about 570 IDs/s, so roughly 1.8 s per 1,000 IDs of history), and `cached_tokens` is always 0. Reuse would need GDP state snapshots at chunk boundaries, as Nemotron-H and Qwen3.5 keep them. The engine has none.
-- **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. It is seeded and repeats exactly with the same seed, but decodes at 29–30 IDs/s against 83–88 greedy.
+- **[Prefix reuse](#prefix-reuse).** The engine keeps the current conversation and the last prompt. `usage.prompt_tokens_details.cached_tokens` counts the input IDs actually skipped. No parking.
+- **Sampling.** The policy defaults are temperature 0.7, top-p 0.95, no top-k. They are provisional: the preview's card gives none. With `temperature` 0 the engine picks the argmax on the GPU. Sampling reads the logits back to the host and draws there. The [grouped BF16 sampler](#host-sampling) resets the seed and penalty history for each request.
 - **Refused.** Image input, MTP and drafts.
 - **Qwen3-TTS.** With NemoChonk active, `POST /v1/audio/speech` for `qwen3-tts` returns 503 because the voice lane needs 4.26 GiB and the remaining GPU working set is smaller. The error's `type` is `invalid_request_error`. Supertonic and Qwen3-ASR run on the CPU and are unaffected. In the other direction, a switch to NemoChonk while Qwen3-TTS is loaded does not fit at first, so `chat_fit` drains speech, unloads Qwen3-TTS and decides again. `tests/server_plan_test.py` checks the first decision without a GPU, and the GPU test saw the unload. Qwen3-TTS answers again after a switch back to the primary.
 
@@ -1296,12 +1296,12 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   - **Rendering.** For 14 requests, the prompt IDs the server hands the engine equal mistral-common's: plain, system, every effort name, two turns with reasoning, `preserve_thinking` false, tools with a call and its result, `tool_choice: "none"` and effort in `chat_template_kwargs`.
   - **Refusals.** The three ways of turning reasoning off.
   - **Replies.** Reasoning and content, plain and streamed. A stop string, the `</s>` stop, `max_tokens`, one and two tool calls (plain and streamed) and a tool round trip.
-  - **Server.** The catalog entry (chat and tools; no prefix reuse, parking or MTP), switching to the primary and back, `/health`, and zero reuse on every request.
+  - **Server.** The catalog entry (chat, tools and prefix reuse, no parking or MTP), switching to the primary and back, `/health`, and forwarding the reuse flag with and without `--no-reuse`.
   - **A foreign tool call ID.** A history whose call ID is in OpenAI's `call_…` format renders as mistral-common renders it.
-  All 31 checks pass.
-- **`make provider-policy-test`** also asserts the row's lack of reuse and parking, its thinking and tool flags, and that it has no reasoning budget.
+  The stub checks HTTP behavior. It cannot demonstrate a cache hit.
+- **`make provider-policy-test`** also asserts that the row supports reuse without parking, its thinking and tool flags, and that it has no reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
-- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, under the LaunchAgent's global flags. All checks passed in two runs on December 18, 2026; the second run added the TTS and flag rows:
+- **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, under the LaunchAgent's global flags. The table records the two December 18, 2026 runs before prefix reuse. The second run added the TTS and flag rows.
 
 | Check (temperature 0, effort low) | Result |
 | --- | --- |
@@ -1319,6 +1319,23 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
 | `/health` before and after | `ok` |
 
 Server log before [grouped BF16 sampling](#host-sampling), prompt IDs → first token, decode: 20 → 0.08–0.09 s, 84–85 IDs/s; 92 → 0.19 s, 85; 127 → 0.26 s, 87–89; sampled 20 → 0.09 s, 29–30. For long prompts see the [speed rerun](#speed): 66 IDs/s decode at 2,048–3,711 positions and 63 past 8,192; first ID 6.3 s at 3,584 IDs.
+
+### Prefix reuse
+
+`src/nemochonk_prefix.c` tracks token IDs and two places where the recurrent GDP state is available. Matching uses the rendered token IDs, including reasoning and tool history. With `--no-reuse`, fixed-ID generation or debug taps the engine clears this history.
+
+| Next input | Where computation resumes |
+| --- | --- |
+| Starts with the complete live sequence | After the last ID the engine actually consumed. This excludes the final ID it returned, including a stop or cancellation. |
+| Starts with the last prompt but branches inside the reply | At the end of the prompt. The engine restores its GDP state and convolution windows and replays the changed suffix from there. |
+| Equals either of those sequences | Uses the saved logits or greedy choice directly. Sampling begins again with the request's seed and penalties. |
+| Earlier edit, model switch or missing checkpoint | Full prefill. There is no parked history. |
+
+Attention KV and FP8 indexer rows are append-only up to either boundary, so neither is copied. The single host checkpoint adds about 28 MiB at 65,536 positions for the 32 GDP layers, BF16 logits, greedy ID and token history. Its size is independent of the reply length. It is allocated on first use and falls back to a cold prefill if allocation fails.
+
+- `make nemochonk-prefix-test` checks the state, window and score copies with synthetic host buffers.
+- In an exclusive GPU window, `make nemochonk-prefix-gpu-test` checks every output ID and the final BF16 logits. The converted checkpoint run crosses position 2,048 and covers retries, forks, early stops, cancellation, sampling and invalidation. The first 2,043-ID prompt took 3,450 ms to its first ID. The exact repeat skipped all 2,043 IDs and took 0.45 ms. These are individual engine observations at capacity 4,096 and chunk 512, with no HTTP or tokenization.
+- `tests/nemochonk_server_test.py` checks real HTTP usage. The second turn returned `teal` with 80 IDs reused and a first delta at 0.06 s. A repeated seeded request returned `pong` both times, with 0 of 20 prompt IDs reused and then 20 of 20.
 
 ### Host sampling
 
@@ -1344,7 +1361,7 @@ No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 posi
 1. **Converter, C reader, kernels and text engine:** done; see [converted checkpoint](#converted-checkpoint) and [engine](#engine). Logits agree with the oracle at mean KL 0.00175 and 98.0% top-1 below 2,048 positions; every gate passes after the near-tie rule was revised on bisection evidence (code step 50: a routing near tie at block 8).
 2. **Positions past 2,048:** gated ([long-context gates](#long-context-gates-past-2048-positions)): mean KL 0.0023 and 97.7% top-1 over 128 positions from 3,584. To check the selection itself, use a prompt where dense and sparse attention differ by more than the engine's noise (a retrieval prompt longer than 2,048 whose answer sits in keys the indexer should drop), or compare the selected key sets directly. Then decide whether to tile the attention scores for long contexts.
 3. **Prefill speed:** the GDP and attention projections use the GEMV kernel even in prefill (470–618 IDs/s now); a GEMM path for them is the obvious first step. Nothing was tuned.
-4. **Chat server:** done ([chat server](#chat-server)). Still open: prefix reuse, which needs GDP state snapshots at chunk boundaries; and whether to keep temperature 0.7 as the default while host sampling runs at about a third of greedy speed.
+4. The [chat server](#chat-server) now supports [prefix reuse](#prefix-reuse) and [grouped sampling](#host-sampling).
 5. **MTP head** (depth 3 in `params.json`): bind it, allocate the verify checkpoints the plan already prices, run the rollback hooks, then the vision encoder.
 
 Check each kernel against the [Python oracle](#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.

@@ -61,6 +61,7 @@ static void record_prompt(const qd_engine_request *q) {
   for (uint32_t i = 0; i < q->count; ++i)
     fprintf(f, i ? ",%u" : "%u", q->ids[i]);
   fputc('\n', f);
+  fprintf(stderr, "stub: request reuse=%d\n", !!q->reuse);
   fclose(f);
 }
 
