@@ -102,3 +102,10 @@ src/nemochonk_attn.h
 src/nemochonk_attn.metal
 tests/nemochonk_attn_unit_test.c
 mk/nemochonk_attn.mk
+# NemoChonk latent MoE: emit helpers and their model-free test
+# (make nemochonk-moe-unit-test, run by make portable-test).
+src/nemochonk_moe.c
+src/nemochonk_moe.h
+src/nemochonk_moe.metal
+tests/nemochonk_moe_unit_test.c
+mk/nemochonk_moe.mk
