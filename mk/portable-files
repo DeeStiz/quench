@@ -120,4 +120,5 @@ mk/nemochonk_residual.mk
 # (make nemochonk-convert-test, run by make portable-test).
 tools/nemochonk_convert.py
 tests/nemochonk_convert_test.py
+tests/nemochonk_convert_cli_test.py
 mk/nemochonk_convert.mk

@@ -8,6 +8,7 @@
 .PHONY: nemochonk-convert-test nemochonk-convert nemochonk-convert-verify
 nemochonk-convert-test:
 	$(PYTHON) -I tests/nemochonk_convert_test.py
+	$(PYTHON) -I tests/nemochonk_convert_cli_test.py
 portable-test: nemochonk-convert-test
 
 # The conversion itself (Mac, where the checkpoint lives; about 15 minutes with

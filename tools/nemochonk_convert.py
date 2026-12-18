@@ -927,19 +927,56 @@ def _log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
 
-def plan_digest(plan: Plan):
+SOURCE_FILES = ("params.json", "consolidated.safetensors.index.json", "tekken.json")
+
+
+def source_identity(root, chunk=64 << 20):
+    """SHA-256 over the source checkpoint's content: params.json, the index and
+    tekken.json (when present), then every shard the index names, by name,
+    size and every byte (read with F_NOCACHE; about 30 s for the 59 GB
+    preview). A resumed or replaced conversion reuses shards only when this
+    and everything else in the plan are unchanged."""
+    root = Path(os.path.expanduser(root))
+    h = hashlib.sha256()
+    for f in SOURCE_FILES:
+        p = root / f
+        if p.exists():
+            h.update(f"{f}\0{sha256_file(p)}\0".encode())
+    index = json.loads((root / "consolidated.safetensors.index.json").read_text())["weight_map"]
+    for f in sorted(set(index.values())):
+        p = root / f
+        size = p.stat().st_size
+        h.update(f"{f}\0{size}\0".encode())
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            if fcntl is not None and hasattr(fcntl, "F_NOCACHE"):
+                fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+            off = 0
+            while off < size:
+                buf = os.pread(fd, min(chunk, size - off), off)
+                if not buf:
+                    raise OSError(f"{p}: short read at {off}")
+                h.update(buf)
+                off += len(buf)
+        finally:
+            os.close(fd)
+    return h.hexdigest()
+
+
+def plan_digest(plan: Plan, source_sha):
     rows = []
     for fname, items in plan.shards():
         for it in items:
             rows.append([fname, it[1], plan.outputs(it)])
     blob = json.dumps({"alloc": plan.alloc_sha, "mtp": plan.mtp_expert_bits, "rows": rows,
-                       "format": FORMAT, "layout": "u8-pad-tensors"}, sort_keys=True).encode()
+                       "format": FORMAT, "layout": "u8-pad-tensors", "source": source_sha},
+                      sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
 
-def shard_metadata(plan: Plan, digest):
+def shard_metadata(plan: Plan, digest, source_sha=""):
     return {"format": FORMAT, "expert_layout": EXPERT_LAYOUT, "allocation_sha256": plan.alloc_sha,
-            "plan_sha256": digest, "config": "quench_nemochonk.json"}
+            "source_sha256": source_sha, "plan_sha256": digest, "config": "quench_nemochonk.json"}
 
 
 def write_shard(plan: Plan, path, items, meta, pool, chunk):
@@ -999,7 +1036,10 @@ def cmd_convert(args):
     out = Path(os.path.expanduser(args.out))
     if out.resolve() == src.root.resolve() or src.root.resolve() in out.resolve().parents:
         raise SystemExit("refusing to write inside the source checkpoint")
-    digest = plan_digest(plan)
+    t_id = time.time()
+    source_sha = source_identity(src.root)
+    _log(f"source content SHA-256 {source_sha} ({time.time() - t_id:.0f} s)")
+    digest = plan_digest(plan, source_sha)
     out.mkdir(parents=True, exist_ok=True)
     lock = os.open(out / ".convert-lock", os.O_RDWR | os.O_CREAT, 0o644)
     if fcntl is not None:
@@ -1018,7 +1058,7 @@ def cmd_convert(args):
         raise SystemExit(f"{out} holds a different plan; remove it or choose another --out")
     stamp.write_text(digest + "\n")
     shards = plan.shards()
-    meta = shard_metadata(plan, digest)
+    meta = shard_metadata(plan, digest, source_sha)
     pool = None
     if args.jobs > 1:
         import multiprocessing as mp
@@ -1055,6 +1095,7 @@ def cmd_convert(args):
     cfg = plan.config()
     cfg["shards"] = [f for f, _ in shards]
     cfg["plan_sha256"] = digest
+    cfg["source"]["content_sha256"] = source_sha
     cfg["total_bytes"] = total
     for f in COPY_FILES:
         shutil.copyfile(src.root / f, out / (f + ".tmp"))
@@ -1083,7 +1124,7 @@ def cmd_plan(args):
     total = 0
     for fname, items in plan.shards():
         tensors = [o for it in items for o in plan.outputs(it)]
-        head, _, payload = _layout(tensors, shard_metadata(plan, "0" * 64))
+        head, _, payload = _layout(tensors, shard_metadata(plan, "0" * 64, "0" * 64))
         total += len(head) + payload
         for it in items:
             pre, stem, _ = _split(it[2])
@@ -1280,8 +1321,24 @@ def cmd_verify(args):
     if study:
         sb = [r for r in results if "study_equal" in r and not r["study_equal"]]
         report["study_mismatches"] = [{k: r[k] for k in r if k != "numpy_rule_equal"} for r in sb]
+    report["failures"] = verify_failures(report)
     print(json.dumps(report, indent=1))
-    return 1 if problems or bad else 0
+    return 1 if report["failures"] else 0
+
+
+def verify_failures(report):
+    """Every requested check that failed: structure, the NumPy round trip,
+    the study's torch rules (--study) and the allocation file (--alloc)."""
+    out = []
+    if report.get("structure_problems"):
+        out.append(f"{len(report['structure_problems'])} structure problems")
+    if report.get("numpy_rule_mismatches"):
+        out.append(f"{report['numpy_rule_mismatches']} NumPy round-trip mismatches")
+    if report.get("study_mismatches"):
+        out.append(f"{len(report['study_mismatches'])} mismatches with the study's torch rules")
+    if report.get("alloc_sha_matches_file") is False:
+        out.append("the recorded allocation SHA-256 is not --alloc's")
+    return out
 
 
 def main(argv=None):
