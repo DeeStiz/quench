@@ -58,6 +58,7 @@ server-plan-test
 studio-test
 reasoning-bench-test
 scratch-pool-test
+nemochonk-convert-test
 server-queue-test
 server-queue-http-test
 graph-scratch-test

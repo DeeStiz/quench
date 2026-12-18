@@ -82,7 +82,7 @@ The family's capabilities are chat and tools. The registry has no reasoning-effo
 `build/quench check MODEL` plans the checkpoint as stored, and the variants beside it. `--expert-bits B --rest-bits B --no-vision --no-mtp` plans one variant directly; other families refuse those options. The bit counts are effective bits per weight, scales included.
 
 - **Weights as stored:** the shared binder over the backbone and vision components; the MTP head counts as draft weights. In the preview's shards 60,616 of the 60,861 tensors (58.26 GiB) start at offsets that are not 16-byte aligned, so the binder plans copies of 56.52 of the 57.20 GiB of trunk and vision weights instead of mapping them in place. A converted checkpoint should align them.
-- **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (a converter folds them in). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
+- **Weights requantised:** tensor by tensor from the index. Routed experts are planned at the expert bits (their old scales dropped). BF16 matrices of at least 256 × 256, except the router gate, are planned at the rest bits, and the fp8 qscale tensors are dropped (the converter requantises the BF16 source). Everything else stays as stored. The largest buffer is one layer's experts or the unembedding.
 - **State:** GDP recurrent state `[24 heads, 64, 128]` fp32 plus three-position BF16 convolution tails, 32 layers: 28,409,856 bytes (27.1 MiB).
 - **KV, per position:** BF16 K and V for the one KV head of each attention layer (1,024 bytes × 8), fp8 indexer keys with an fp32 scale (132 bytes × 8), and the MTP layer's own pair when the head is kept. That is 10,404 bytes a position with MTP: 0.64 GiB at 65,536. `m5_state` also gives vLLM's fp8 KV row (528 bytes), which the CLI does not offer yet; NVFP4 KV is refused.
 - **Scratch, an estimate:** for one 2,048-row chunk, the three fp32 residual streams in and out, plus the largest of three working sets. These are the GDP projections, the attention with the indexer's fp32 scores over every cached position and its top 2,048, or each token's ten routed experts in the latent space. The 1 MiB of logits for one row is added on top. That is 0.94 GiB at 65,536 positions.
@@ -103,7 +103,7 @@ The stored checkpoint needs 60.5 GiB and cannot run on this Mac. Even with the M
 
 ### What is refused or left out
 
-- Generation: no adapter, Metal kernels, converter or requantised checkpoint yet. `quench-server` and `quench-generate` refuse the model.
+- Generation: no adapter yet (the Metal kernels and the [converted checkpoint](#converted-checkpoint) exist, but the reader does not know the converted names). `quench-server` and `quench-generate` refuse the model.
 - Image input: the vision encoder is checked and planned, but chat refuses image parts.
 - Structured output: `tekken.json` also has a `json_schema` setting (`response_format`). The renderer writes only `reasoning_effort`.
 - Continuing a final assistant message (mistral-common's `prefix`) is refused, as a conversation must end on a user or tool turn.
@@ -850,7 +850,7 @@ One decode token at position p, one command buffer:
 | attention + MoE (3, 7, 12, 17, 22, 27, 32, 36) | 8 | 23 (≤ 2,048 positions), 28 past | 25, 30 past |
 
 3. `ncr_readout`: the readout in F32 (kept for the MTP head) and its RMSNorm in BF16.
-4. The head (q6g64, 262,144 × 3,072). `q35_affine_linear` takes only 4 and 8 bits, so the head needs a 6-bit decode path (`affine_projection` and `staged` read 6-bit codes); unbuilt.
+4. The head (q8g64 in the [converted checkpoint](#converted-checkpoint), 262,144 × 3,072) through `q35_affine_linear`. The study's q6g64 would have needed a 6-bit decode path, so the converter writes q8g64.
 5. Sampling (existing argmax and top-p kernels).
 
 That is 868 ops a token up to 2,048 positions and 908 past it, plus the embedding, readout, head and sampler. Prefill runs the same list per chunk with the prefill kernels; only the last row needs the readout and head (every row's readout if the MTP head needs the prompt's hidden states for its own cache; not settled).
@@ -899,9 +899,143 @@ At capacity 65,536 and a 2,048-row chunk, `build/quench check ~/models/NemoChonk
 
 So the plan's total holds to within 0.03 GiB, but for the wrong reasons: it overcounts the MoE (each token's ten experts at their full hidden width in F32, where the kernels group rows in BF16) and the indexer, and leaves out the residual scratch and the verify checkpoints. `src/plan_mistral5.c` should take these figures from the scratch-size functions when the adapter lands; this change does not edit it. At 131,072 positions the attention scores alone are 1 GiB a 2,048-row chunk, so the chunk must shrink deep in the context or the scores be tiled (as [sparse attention](#sparse-attention-on-metal-srcnemochonk_attn) notes).
 
+## Converter core (`tools/nemochonk_convert.py`)
+
+Step 1 of [Next: Metal](#next-metal). numpy and the standard library only (no torch), so `make portable-test` runs its tests on Linux. The [acceptance tests](../tests/nemochonk_convert_test.py) were written before the code and pin:
+
+- `quantize(w, bits, group, mode)` and `dequantize`: mode `""` is MLX's rule (the study's `affine()` without clip; equal to it bit for bit), `"c"` and `"a"` the study's free-range searches (`affine_free()`). Scales and biases are BF16 bits; `dequantize` is `code · scale + bias` in F32 with two roundings, as the study computes it.
+- `pack_codes` and `unpack_codes`: one LSB-first bit stream per row in little-endian `uint32` words, for any width from 1 to 8 bits (3- and 6-bit codes cross words). Codes that do not fit are refused.
+- `mxfp4_dequant`: E2M1 codes, low nibble first, UE8M0 scale `2^(e − 127)` per 32 values.
+- `allocate(usage, budget_bpw)`: the study's greedy knapsack with mean smoothing and ties to the lowest (layer, expert). The converter itself reads the widths from the allocation file and never reallocates; `allocate` is there so the rule that makes those files is tested.
+- `write_safetensors` and the streaming `ShardWriter`: every tensor starts on a 16-byte file offset (the header is padded with spaces to 16 bytes), each gap before a boundary is indexed as a zero `U8 [gap]` tensor named `__pad__.<n>` so the byte buffer has no holes (the safetensors format forbids them), and data whose size disagrees with its shape is refused. Names starting `__pad__.` are reserved.
+
+The searches are vectorised over groups in slices of 8,192 groups, so the temporaries stay in cache; nothing loops per weight. One expert's two matrices take 0.14 s at q2g128a (16 clip pairs) and 0.067 s at q3g128c or q4g128c (5 pairs) on one core of the M5 Max.
+
+```
+make nemochonk-convert-test                 # model-free; part of portable-test
+make nemochonk-convert                      # the conversion (Mac, ~14 minutes)
+make nemochonk-convert-verify               # headers, alignment, sizes, sampled round trip
+```
+
+## Converted checkpoint
+
+`~/models/NemoChonk-95B-A7B-KS33mg-quench`, written by
+
+```
+nice -n 10 python3.15 -I tools/nemochonk_convert.py convert --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+    --alloc tools/nemochonk_alloc_ks33mg.json --expect-alloc-sha fef35342…5e9da8 --out ~/models/NemoChonk-95B-A7B-KS33mg-quench
+```
+
+### Format
+
+KS-33mg/R-q4 from the [recommendation](#recommendation), with two departures: the head is q8g64, not q6g64, because `q35_affine_linear` takes only 4 and 8 bits and there is no 6-bit linear op (q8g64 measured no different from q6g64 in the study and costs 0.19 GiB more); and the MTP head is included.
+
+| Part | Format | GiB |
+| --- | --- | ---: |
+| Routed experts, 28 layers: 5,814 / 8,114 / 408 at q2g128a / q3g128c / q4g128c (2.87 bpw), widths from `tools/nemochonk_alloc_ks33mg.json` | packed per layer | 30.166 |
+| GDP, attention, shared, dense, latent and indexer `wq_b` / `wk` matrices | q4g64, MLX's rule | 1.745 |
+| Router gates, decay, beta and indexer `weights_proj` | q8g64, MLX's rule | 0.053 |
+| Embedding | q4g64 | 0.422 |
+| Head | q8g64 | 0.797 |
+| Norms, logits, conv weights, `A_log`, `dt_bias`, router biases | BF16 / F32 | 0.005 |
+| **Text only** | | **33.188** |
+| MTP head: 512 experts at q2g128a, its matrices q4g64 / q8g64, norms | | 0.886 |
+| **Total** (36,586,484,400 bytes on disk in 31 shards, headers included) | | **34.074** |
+
+The text-only total is the study's 33.00 GiB plus the head's 0.1875 GiB. The plan in the [recommendation](#recommendation) (KS-33m with MTP, 35.56 GiB, 1.9 GiB spare at 65,536 positions) came from `quench check --rest-bits 4.5`, which prices large BF16 matrices, the head included, at the rest bits, so the converted head's q8g64 should leave about 1.7 GiB (an estimate; `quench check` cannot read the folder yet).
+
+- **Matrices are requantised from the BF16 source.** The 112 FP8 `qscale_weight` tensors are dropped, as the study's requantising policies and the kernel fixtures do; the study's KL numbers were measured that way. Folding the qscales in (quantising the FP8-rounded weights the official loader serves) was not measured and was not done.
+- **Experts are requantised from MXFP4**, dequantised exactly, then quantised by their rung's search. The 59,392 MXFP4 tensors are not kept.
+- **Vision is left out** (276 tensors); `quench_nemochonk.json` records it.
+
+### Files and tensor names
+
+| File | Contents |
+| --- | --- |
+| `model-000NN-of-00031.safetensors` | shards 1–28: one MoE layer's experts each, in layer order; 29: the MTP head's experts; 30–31: everything else (embedding, blocks in sublayer order, readout, norm, head, the rest of the MTP head), at most 2 GiB each |
+| `model.safetensors.index.json` | `weight_map`, and `metadata` with the format, total size and allocation SHA-256 |
+| `quench_nemochonk.json` | the metadata block below |
+| `params.json`, `tekken.json` | copied unchanged: the C reader's configuration and the tokenizer |
+
+Every shard's `__metadata__` holds `format` (`quench-nemochonk/1`), `expert_layout`, `allocation_sha256`, `plan_sha256` and `config` (`quench_nemochonk.json`). Every tensor starts on a 16-byte file offset. Gaps are filled by zero `U8` tensors named `__pad__.<n>` (1–15 bytes each, numbered per shard), so stock `safetensors` readers open every shard; they are not in the index's `weight_map`, and `src/checkpoint.c` and `src/model_plan.c` skip them.
+
+Names keep the consolidated checkpoint's prefixes (`layers.N.` with N the sublayer index, so an MoE block's weights sit under its mixer's index as before, `mtp_layers.0.`, top-level names), with these rules:
+
+- **A packed matrix** `NAME` (the source name without `.weight`) is `NAME.weight` (`U32 [rows, cols · bits / 32]`), `NAME.scales` and `NAME.biases` (`BF16 [rows, cols / group]`), as Qwen3.5's binder reads them. Bits, group and rule are in `quench_nemochonk.json`'s `quant` map (443 matrices), since the group cannot be read from the shapes.
+- **Routed experts** of a layer are `PREFIX.experts.table` (`U32 [512, 5]`: bits, up word, up scale index, down word, down scale index, exactly as `ncm_expert_table` builds them), `PREFIX.experts.codes` (`U32`, 1-D, experts in ID order, each its up `[4096, 768]` codes then its down `[768, 4096]` codes) and `PREFIX.experts.scales` (`BF16`, 1-D: per expert, up scales `[4096, 6]`, up biases, down scales `[768, 32]`, down biases). Up is the checkpoint's `w1`, down its `w2`. All offsets fit 32 bits; the largest layer has 277,610,496 code words.
+- **`layers.N.attention.conv_w`** is `BF16 [16,896, 4]`: `cat(q_conv1d, k_conv1d, v_conv1d)` (3,072 + 9,216 + 4,608 rows), as `ncg_weights.conv_w` reads it. The three source names are gone.
+- **Widened to F32:** every `*_connection.reader.read_logit`, `writer.write_logit` and `writer.discount.retention_logit`, `shortcut_moe_reader.read_logit`, `wide_residual_readout.read_logit`, `attention.decay.A_log` and `attention.decay.dt_bias`. `router_biases` were F32 already.
+- **Unchanged BF16:** every norm weight, the indexer LayerNorms' weights and biases, `attention.o_norm.weight`, `mtp_norm`, `mtp_norm_e`, `mtp_norm_h`.
+
+The kernel structs bind as follows (N the block's mixer sublayer, F its FFN's):
+
+| Struct field | Tensor |
+| --- | --- |
+| `ncg_weights` `wq`, `wk`, `wv`, `wo_gate`, `wo` / `w_decay`, `w_beta` | `layers.N.attention.{wq,wk,wv,wo_gate,wo}` q4g64 / `attention.{w_decay,w_beta}` q8g64 |
+| `ncg_weights` `conv_w`, `a_log`, `dt_bias`, `o_norm` | `attention.conv_w`, `attention.decay.A_log`, `attention.decay.dt_bias`, `attention.o_norm.weight` |
+| `nca_weights` `wq`, `wk`, `wv`, `wo`, `iq`, `ik` / `iw` | `layers.N.attention.{wq,wk,wv,wo}`, `attention.indexer.wq_b`, `attention.indexer.wk` q4g64 / `attention.indexer.weights_proj` q8g64 |
+| `nca_weights` `q_norm_w`, `q_norm_b`, `k_norm_w`, `k_norm_b` | `attention.indexer.q_input_norm.{weight,bias}`, `attention.indexer.k_norm.{weight,bias}` |
+| `ncm_weights` `gate`, `router_bias`, `down`, `up`, `shared_w1`, `shared_w2`, `latent_norm` | `layers.F.gate` q8g64, `router_biases`, `routed_expert_down_proj`, `routed_expert_up_proj`, `shared_experts.w1`, `shared_experts.w2` q4g64, `routed_expert_norm.weight` |
+| `ncm_weights` `sc_read`, `sc_norm`, `table`, `codes`, `scales` | `layers.F.shortcut_moe_reader.read_logit`, `shortcut_moe_pre_norm.weight`, `experts.table`, `experts.codes`, `experts.scales` |
+| `ncr_connection` (mixer / FFN) `read`, `norm`, `write`, `keep` | `layers.N.attention_connection.reader.read_logit`, `attention_norm.weight`, `…writer.write_logit`, `…writer.discount.retention_logit` / the same under `layers.F.ffn_connection` and `ffn_norm.weight` |
+| `ncr_dense_weights` `w1`, `w2` | `layers.F.ffn.ffn.{w1,w2}` q4g64 (F is the dense FFN's own sublayer) |
+| `ncr_emit_embed` table; `ncr_emit_readout`; head | `tok_embeddings` q4g64; `wide_residual_readout.read_logit`, `norm.weight`; `output` q8g64 |
+
+The FP8 indexer keys are computed at run time (`nca_index_key`: LayerNorm with bias, then E4M3 with a power-of-two scale per position), so the checkpoint holds only `attention.indexer.wk` and its `k_norm`; the metadata records the cache format. The MTP head has its own attention (one KV head, 16 query heads), indexer and MoE with the same names under `mtp_layers.0.`, no residual connections (it reads `attention_norm`, `ffn_norm` and `shortcut_moe_pre_norm` only), and `mtp_linear` (q4g64, `[3,072, 6,144]`) with `mtp_norm`, `mtp_norm_e` and `mtp_norm_h`.
+
+`quench_nemochonk.json` holds: the format; the source's name and the SHA-256 of its `params.json` and index; the recipe; the allocation file, its SHA-256, counts and bits per weight; the MTP expert format; the affine conventions; the expert layout, record and matrix shapes; the dimensions each kernel family's `*_dims` struct needs (residual, GDP with the conv row split, attention with the indexer and its key cache format, MoE); the 40 blocks (`block`, `mixer`, `mix_layer`, `ffn`, `ffn_layer`); MTP and vision; what was dropped and widened; the `quant` map; the shards, plan SHA-256 and total size.
+
+### Streaming, memory and resuming
+
+- Every output tensor's dtype, shape and offset is planned from the source index and the allocation before any weight is read, so each shard's header is written first and the data streams after it.
+- Experts run in two `spawn` worker processes, four experts a job, each reading its own experts with `pread` and `F_NOCACHE` (the live server's page cache is left alone); the writer also sets `F_NOCACHE`. Large matrices (embedding, head, dense FFNs) are quantised in row chunks of 16 M source values.
+- A shard is written as `NAME.partial` and renamed when complete. The plan SHA-256 covers the allocation, the MTP width, every output tensor and the layout, and the source checkpoint's content: a SHA-256 over `params.json`, the index, `tekken.json` and every byte of the four shards (28.6 s for the 59 GB preview, read with `F_NOCACHE`), so a same-shaped but different checkpoint cannot reuse shards. A rerun skips shards whose size matches the plan and whose header carries the same plan SHA-256 (tested: a run stopped during shard 2 and rerun skipped shard 1, and shards 1 and 2 were byte-identical to the full run's); an `flock` on `.convert-lock` refuses a second run on the same folder; `.convert-plan` holds the plan's SHA-256, and a rerun against a different plan is refused. `model.safetensors.index.json`, `quench_nemochonk.json` and the copied files are written last, so a folder without the index is unfinished.
+- `--replace` rewrites a finished folder in place: it removes the index first (so the folder reads as unfinished) and rewrites every shard whose header names another plan. The folder was rewritten this way when the padding tensors were added (874 s); all 1,990 tensors' bytes have the same SHA-256 as before, so the round trip and KL results below carry over. The first run took 833 s under `nice -n 10`: 24–29 s a layer of experts (38 s for the MTP head's, all at q2g128a), 36 s for the two rest shards. The main process read 9.5 GiB; the workers read the experts (44.6 GiB of MXFP4 by the reader's tally, not counted during the run).
+
+Memory was measured on a rerun of three representative shards (one MoE layer's experts and both rest shards) under `/usr/bin/time -l`, since the full run was not wrapped: the main process peaks at 2.80 GiB (2,869 MiB) while it quantises the head (it holds the head's 0.8 GiB of codes until the shard's write), each worker at 0.70 GiB, so the conversion stays under 4.2 GiB in all. The rest shard's payload was bit-identical to the full run's.
+
+### Verification
+
+`verify --study` (`build/verify.json`, not committed) reads the written files with its own header parser. It exits 1 when any requested check fails: structure, the NumPy round trip, the study's torch rules (with `--study`) or the allocation file's SHA-256 (with `--alloc`).
+
+- **Structure.** 1,990 tensors in 31 shards; every tensor on a 16-byte file offset, every size equal to its shape, each shard's ranges, its 245 `__pad__` tensors included, tiling the byte buffer from 0 to the end of the file with no hole, the index agreeing with the headers. No problems. `safetensors` 0.x `safe_open` opens all 31 shards.
+- **Allocation.** The recorded SHA-256 equals `tools/nemochonk_alloc_ks33mg.json`'s (`fef35342…5e9da8`); the plan refuses a file whose counts disagree with its widths or whose layers are not the checkpoint's MoE layers.
+- **Round trip.** Dequantised from the written bytes and compared with quantising the re-read source two ways: the converter's numpy rules, and the study's own torch `fake()` (`affine` and `affine_free` in `tools/nemochonk_quant_study.py`). 22 matrices on 128–256 random rows each (head, embedding, `mtp_linear`, three router gates, 16 others), and 30 experts found through the stored table: three of each width in layers 5, 36 and 66 (the first, middle and last MoE layers), three MTP experts, up and down. **All 82 matrices (22 + 60) are equal to both bit for bit**, so no group's clip choice broke a near-tie differently from the study's summation order. Eight copied tensors (`A_log` widened, `conv_w`, `o_norm`, read logits) are exact.
+- **`quench check`** refuses the folder: `layers.5.experts.table: unknown tensor namespace`. The C reader (`src/checkpoint.c`, `m5_check_tensors`) knows only the consolidated names. It needs a converted-checkpoint path keyed on `quench_nemochonk.json`'s `format`; see [Next: Metal](#next-metal).
+
+### KL on the converted bytes
+
+`tools/nemochonk_convert_eval.py` reruns the study's eval with the written checkpoint as the candidate: one oracle pass over the nine eval rows (4,608 IDs) and the twelve held-out chat prompts (576 IDs), with the unmodified model (the study's base) and a variant whose every weight is read back from the converted files and dequantised there (experts through the stored table, the embedding, the head, the small tensors and the split `conv_w` included). A wrong layer, expert or row would show here, which the per-tensor round trip cannot.
+
+```
+nice -n 10 build/venv/bin/python -I tools/nemochonk_convert_eval.py --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+    --out ~/models/NemoChonk-95B-A7B-KS33mg-quench --threads 4
+```
+
+| | KL | Top-1 | dNLL | KL ood | Held-out chat | Held-out KL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Converted checkpoint (q8g64 head) | 0.1807 | 85.4% | +0.138 | 0.155 | 83.5% | 0.206 |
+| Study, KS-33mg/R-q4 (q6g64 head, fake-quantised) | 0.1812 | 85.3% | +0.138 | 0.155 | 83.5% | 0.206 |
+
+The converted checkpoint reproduces the study's row to the head's difference (0.0005 KL, under the 0.01 noise floor). Per category: code 0.213, data 0.031, ood 0.155, prose 0.235. "Why is the ocean salty?" at effort low again agrees on 24 of 48 IDs (KL 1.09). The pass took 988 s with four threads under `nice -n 10`, at a peak resident set of 9.8 GiB (12.6 GiB footprint); the live server stayed up. Results go to `build/nemochonk-study/results_converted.json` (not committed).
+
+### Tried and dropped
+
+| Idea | Size | Result | Verdict |
+| --- | ---: | --- | --- |
+| Head at q6g64, as the study recommends | −0.19 GiB | no 6-bit linear op (`q35_affine_linear` takes 4 and 8 bits) | q8g64; the study measured q8 no different from q6 |
+| Fusing `wq|wk|wv` into one q4g64 matrix and `w_decay|w_beta` into one q8g64 (as [the GDP section](#what-the-adapter-will-need) suggests) | same | the merged emitters take separate `q35_matrix`es and pass `w_row` 0 | kept separate; the bytes of a row-wise concatenation are the same, so the adapter can still fuse by binding |
+| Folding the FP8 qscales (quantising the FP8-rounded weights) | same | not measured | not done; the study and the fixtures requantise the BF16 source |
+| Storing the widths (`U8 [512]`) and building the table in the adapter | −10 KiB a layer | | the full table is stored, as the owner asked; the widths are its first column |
+| One worker process | | 0.14 s an expert at q2, 0.067 s at q3 and q4, so about 27 minutes by that estimate (not run) | two workers: 14 minutes measured |
+| Search slices of 2,048, 8,192 or 32,768 groups | | 0.141–0.151 s an expert at q2 | 8,192 kept; no difference |
+| MTP experts at q3g128c | +0.37 GiB | not measured | q2g128a, as the study sized the head (0.89 GiB); MTP acceptance is unmeasured at any width |
+| A torch converter | | | numpy only, so the core's tests run on Linux without torch |
+| Zero gaps between tensors without index entries | | the first conversion did this; `safetensors` 0.x refused the two rest shards ("invalid offset"), and the format forbids holes in the byte buffer | gaps are now `__pad__.<n>` U8 tensors; every shard opens with `safe_open` |
+
 ## Next: Metal
 
-1. **Converter** (Python tooling, output in `~/models/<name>`). It requantises to the [recommended format](#recommendation) (experts mixed 2/3/4-bit by router usage at 2.87 bpw, widths read from `tools/nemochonk_alloc_ks33mg.json` or the owner's alternative, the rest at 4 bits), folds the fp8 qscales and packs each layer's experts into one buffer in the pinned [expert layout](#expert-layout). It writes 16-byte-aligned tensors and its tensor list from `m5_expected_tensors`.
+1. **Converter:** done; see [converter core](#converter-core-toolsnemochonk_convertpy) and [converted checkpoint](#converted-checkpoint) (`~/models/NemoChonk-95B-A7B-KS33mg-quench`, 34.07 GiB with MTP). Still to do: teach the C reader (`src/checkpoint.c`, `src/mistral5_config.c`, `src/plan_mistral5.c`) the converted names, keyed on `quench_nemochonk.json`'s `format`, so `quench check` plans it as stored; then the adapter binds the tables above.
 2. **GDP mixer:** done as kernels; see [GDP mixer on Metal](#gdp-mixer-on-metal-srcnemochonk_gdp). Still to do: wiring it into the engine.
 3. **Sparse attention:** done as kernels; see [sparse attention on Metal](#sparse-attention-on-metal-srcnemochonk_attn). Still to do: wiring it into the engine.
 4. **Latent MoE:** done as kernels; see [Latent MoE on Metal](#latent-moe-on-metal-srcnemochonk_moe). Still to do: wiring it into the engine.

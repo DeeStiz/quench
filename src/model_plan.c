@@ -224,7 +224,7 @@ int qd_plan_read_safetensors(const char *path, qd_plan_tensor **tensors,
   uint32_t n = 0;
   status = t ? 0 : fail(error, size, "out of memory");
   json_object_foreach(root, key, value) {
-    if (status || !strcmp(key, "__metadata__"))
+    if (status || !strcmp(key, "__metadata__") || !strncmp(key, "__pad__.", 8))
       continue;
     json_t *range = json_object_get(value, "data_offsets");
     json_t *b = json_array_get(range, 0), *e = json_array_get(range, 1);

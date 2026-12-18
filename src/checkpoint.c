@@ -339,7 +339,9 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
   json_object_foreach(header, key, value) {
     if (status)
       break;
-    if (!strcmp(key, "__metadata__"))
+    // Converters may index alignment gaps as __pad__.<n> tensors
+    // (docs/nemochonk.md#converted-checkpoint); they hold no weights.
+    if (!strcmp(key, "__metadata__") || !strncmp(key, "__pad__.", 8))
       continue;
     const char *assigned = map ? string_value(x, json_object_get(map, key), key) : name;
     if (!assigned) {
