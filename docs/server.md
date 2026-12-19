@@ -280,6 +280,12 @@ An earlier variant also shortened edit, read and shell. It saved 679 tokens but 
 
 ### Experimental early prefix checkpoint
 
+[Glimmer](muse-glimmer.md#conversation-reuse) can also use this option. It
+checkpoints a complete chunk at or before position 12,288 in a cold prompt.
+It shares the per-model parking budget with displaced conversations.
+Use `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to allow up to 2 GiB for these
+snapshots. Quench keeps on generating if there is no room for one.
+
 With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
 
 For a fresh isolated Qwen4 server on port 18296 with 2,048-token chunks and the option enabled, run `python3.15 tests/early_mark_test.py MODEL_ID` in an exclusive GPU window. For the two-file repair, use `python3.15 tests/opencode_repair_test.py MODEL_ID REQUEST.json original` or `compact` with a trusted local OpenCode fixture. Only its system message and tool catalog are reused. The harness checks the sequence of calls, restricts generated edits to a macro and arithmetic, and runs a fixed Clang build and test instead of executing generated commands.

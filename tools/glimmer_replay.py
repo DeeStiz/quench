@@ -63,6 +63,7 @@ def main():
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--park", type=int, default=8)
     parser.add_argument("--park-gib", type=int, default=2)
+    parser.add_argument("--early-mark", action="store_true")
     parser.add_argument("--compact-tools", action="store_true")
     parser.add_argument("--render-only", action="store_true")
     parser.add_argument("--greedy", action="store_true")
@@ -82,6 +83,7 @@ def main():
     for i, row in enumerate(rows):
         if len(row["ids"]) + row["max_tokens"] > args.capacity:
             raise ValueError(f"request {i} exceeds capacity")
+        row["early_mark"] = args.early_mark
         if args.greedy:
             del row["sampling"]
         digest = hashlib.sha256(json.dumps(row["ids"]).encode()).hexdigest()

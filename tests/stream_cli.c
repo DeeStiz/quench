@@ -113,6 +113,7 @@ int main(void) {
           .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .reuse = json_is_true(json_object_get(c, "reuse")),
+          .early_mark = json_is_true(json_object_get(c, "early_mark")),
           .splits = split, .split_count = splits};
       json_t *sj = json_object_get(c, "sampling");
       qd_engine_sampling sampling = {
@@ -162,6 +163,7 @@ int main(void) {
         json_object_set_new(result, "peak_bytes",
                             json_integer((json_int_t)usage.ri_lifetime_max_phys_footprint));
         json_object_set_new(result, "thermal", json_pack("[i,i]", initial_thermal, stage_thermal()));
+        json_object_set_new(result, "chunks", json_integer(r.chunks));
         json_object_set_new(result, "decode_gpu_s", json_real(r.decode_gpu_s));
       }
       if (!status && json_is_true(json_object_get(c, "logits"))) {

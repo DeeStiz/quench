@@ -4,6 +4,22 @@ Muse Glimmer 1.5 (`meta-models/Muse-Glimmer-1.5-30B-INT4`) is a 30B dense multim
 
 Quench registers it as `QD_ARCH_MUSE_GLIMMER` (`muse_glimmer`) and loads Meta's official Apache-2.0 QAT INT4 checkpoint directly with zero conversion.
 
+## Tuning an OpenCode session
+
+Start with the server log for the slow request. Keep `xhigh` and compare
+`prompt`, `reused`, time to first token, generated tokens per second and
+queue time separately. A large first prompt benefits from [shorter inputs](#optional-opencode-context-hook).
+A large prompt with zero reuse just after a summary benefits from
+[conversation snapshots](#conversation-reuse). A slow stream after the first
+token calls for a decode comparison on the same prompt and sampling settings.
+
+The [measured setup](#december-19-xhigh-workload) uses the native INT4
+checkpoint, BF16 KV, 2,048-token prefill chunks and a 131,072-position server
+capacity, with OpenCode allowing 114,688 input and 16,384 output tokens. Check
+capacity on your hardware before increasing it. Set `--early-prefix-mark`
+and `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to keep up to 2 GiB of Glimmer
+snapshots in host memory. Leave prefix reuse enabled.
+
 ## Checkpoint format (`fractional_q4`)
 
 - Backbone weights (`model.language_model.*` and `lm_head.*`, 13.38 GiB across shards 1–3) use `fractional_q4`:
@@ -23,6 +39,7 @@ Quench registers it as `QD_ARCH_MUSE_GLIMMER` (`muse_glimmer`) and loads Meta's 
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
 | `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
+| `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
 | `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse) and `response_format: json_schema` in v1. |
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
 | `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading the INT4 shards directly (`--device cpu|gpu`). |
@@ -67,7 +84,35 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 - **Hybrid Q4 global KV cache:** implementing the trained `fractional_q4` `group_size=32` KV cache for the 13 global layers (leaving the 39 sliding layers BF16) would match `qat_quantization_spec.json` and enable 262K–1M contexts in minimal memory.
 - **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
 - **Dynamic INT8 activation quantization:** evaluate W4A16 vs per-token symmetric INT8 activations per `qat_quantization_spec.json` on a larger perplexity/task suite.
-- **Host-RAM parking & prefill tuning:** bounded parking for multi-conversation switching and per-dispatch tuning of `mg15_q4_staged` prefill (currently ~711 tok/s at 2K).
+- **Prefill tuning** covers per-dispatch tuning of `mg15_q4_staged` prefill (currently ~711 tok/s at 2K).
+
+## Conversation reuse
+
+Glimmer can resume a parked chat after a different request uses the GPU.
+Quench compares token IDs with both the active conversation and the snapshots.
+A rewind is safe only if the oldest required key and value remain in every
+sliding ring. The engine remembers the highest position written, even on a
+branch that was subsequently shortened. A retry can use saved prompt logits
+and draw again with the requested sampling settings. It never returns a
+cached answer.
+
+The server's `--park` and `--park-gib` bounds apply together. The engine skips
+histories shorter than 256 IDs and evicts the oldest snapshot first. A restore
+counts against the byte budget while in progress. A tight budget can therefore
+allow a restore without saving the outgoing conversation. Either limit set
+to zero disables host snapshots. Live prefix reuse still works.
+
+With `--early-prefix-mark` and parking enabled, a prompt longer than 4,096
+IDs that reuses fewer than 4,096 can save the last complete chunk strictly
+before the end and no later than 12,288. A short title request can therefore
+precede the chat. This retains shared instructions when the tail of a long
+prompt changes. It does not split a batch or displace an existing chat.
+Explicit test splits disable the checkpoint.
+
+Run `make muse-glimmer-park-test` for synthetic ring, branch and budget tests.
+After building the two CLIs and metallib below, use the exclusive GPU window
+for `tests/muse_glimmer_park_gpu.py "$MODEL"` with the project interpreter.
+Add `--early-mark` to the replay driver to exercise the checkpoint.
 
 ## OpenCode replay
 
@@ -139,3 +184,32 @@ memory pressure and no observed swapouts. Candidate peak physical footprint was
 2,384,970,592 bytes (mapped weights are separate). Baseline physical footprint
 and wired GPU bytes were unavailable. Aggregate time sums the engine requests
 and excludes model load, fixture setup and tool execution.
+
+### Restoring interrupted OpenCode conversations
+
+The same 14 original xhigh requests, fixed seeds and output lengths took
+420.22 seconds with eight snapshot slots, a 2 GiB host budget and the early
+prefix mark. Sum to first ID was 148.33 seconds. Decode took 271.85 seconds.
+This is a comparison against the **unmodified prompts**, separate from the
+12-request context change above. The two savings overlap.
+
+| Request (one-based) | Prefix restored | Earlier first ID | With parking |
+| --- | ---: | ---: | ---: |
+| 3, initial summary | 12,288 | 34.27 s | 9.54 s |
+| 4, main request | 12,288 | 36.47 s | 13.45 s |
+| 11, summary update | 17,483 | 61.23 s | 29.06 s |
+| 12, back to the main chat | 34,054 | 65.55 s | 2.66 s |
+
+The engine reported 0.36 seconds of parking work, a peak retained payload of
+1,683,363,744 bytes and peak physical footprint of 3,614,018,608 bytes. Thermal
+state was fair throughout, pressure normal and swapouts unchanged. Metal buffer
+wiring was not measured. These times exclude tool execution and model load.
+
+For validation, replay the summary requests (3 and 11) as one uninterrupted
+session and the other twelve as another. Keep the original seeds, order within
+each session and exact recorded prompt bodies. Both uninterrupted streams matched
+every generated ID with the interleaved parked run (6,362 total). The cold
+comparison matched the first ten requests, then differed on the final four.
+A cold prefill and a continuation can group BF16 operations differently.
+The separate 12-request fixture with the context hook matched all 5,089 IDs
+with and without parking. It never switched conversations.
