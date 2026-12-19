@@ -1,8 +1,10 @@
 """Run private OpenCode requests through chat_cli and stream_cli, without executing tools.
 
 Input is JSON Lines, one {"request": {...}, "generated": N, "seed": S} per turn.
-Only the generated length comes from the recorded response. The engine samples new
-tokens against each recorded prompt. This isolates timing from agent decisions.
+By default only the generated length comes from the recorded response. Use
+--follow-output and add "output_ids": [...] to each row for teacher forcing.
+The engine still draws from xhigh at each step. It consumes the recorded ID for
+the next step, keeping tool calls and the next turn's shared history intact.
 Output includes generated token IDs. Keep inputs and output local.
 """
 import argparse
@@ -28,7 +30,7 @@ def call(proc, command):
     return result
 
 
-def prepare(item, renderer, compact):
+def prepare(item, renderer, compact, follow=False):
     req = item["request"]
     if (req.get("reasoning_effort") != "xhigh" or req.get("chat_template_kwargs")
             or req.get("enable_thinking") is False
@@ -50,8 +52,15 @@ def prepare(item, renderer, compact):
         raise ValueError("invalid recorded length")
     if type(item["seed"]) is not int or not 0 <= item["seed"] < 2**63:
         raise ValueError("invalid seed")
-    return dict(ids=prompt["ids"], max_tokens=item["generated"], reuse=True, measure=True,
-                sampling=dict(temperature=1, top_p=0.95, top_k=64, seed=item["seed"]))
+    row = dict(ids=prompt["ids"], max_tokens=item["generated"], reuse=True, measure=True,
+               sampling=dict(temperature=1, top_p=0.95, top_k=64, seed=item["seed"]))
+    if follow:
+        path = item.get("output_ids")
+        if (not isinstance(path, list) or len(path) != row["max_tokens"] or
+                any(type(i) is not int or not 0 <= i < 202048 for i in path)):
+            raise ValueError("expected one Glimmer output ID per generated position")
+        row["follow_ids"] = path
+    return row
 
 
 def main():
@@ -67,6 +76,8 @@ def main():
     parser.add_argument("--compact-tools", action="store_true")
     parser.add_argument("--render-only", action="store_true")
     parser.add_argument("--greedy", action="store_true")
+    parser.add_argument("--follow-output", action="store_true",
+                        help="feed recorded output_ids back after each target draw")
     args = parser.parse_args()
     if not args.render_only and os.environ.get("QUENCH_SLOT") != "exclusive":
         parser.error("GPU replay requires an exclusive quench-build benchmark window")
@@ -76,7 +87,8 @@ def main():
     with subprocess.Popen([args.build / "chat_cli", args.model], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as renderer:
         with args.trace.open() as f:
-            rows = [prepare(json.loads(line), renderer, args.compact_tools) for line in f]
+            rows = [prepare(json.loads(line), renderer, args.compact_tools, args.follow_output)
+                    for line in f]
         renderer.stdin.close()
         if renderer.wait() or not rows:
             raise RuntimeError("renderer failed or trace empty")
@@ -87,8 +99,11 @@ def main():
         if args.greedy:
             del row["sampling"]
         digest = hashlib.sha256(json.dumps(row["ids"]).encode()).hexdigest()
-        print(json.dumps(dict(turn=i, count=len(row["ids"]), sha256=digest,
-                              length=row["max_tokens"], sampling=row.get("sampling"))), flush=True)
+        meta = dict(turn=i, count=len(row["ids"]), sha256=digest,
+                    length=row["max_tokens"], sampling=row.get("sampling"))
+        if args.follow_output:
+            meta["output_sha256"] = hashlib.sha256(json.dumps(row["follow_ids"]).encode()).hexdigest()
+        print(json.dumps(meta), flush=True)
     if args.render_only:
         return
     opts = dict(model=str(args.model), metallib=str(args.build / "stages.metallib"),
@@ -108,6 +123,9 @@ def main():
             elapsed = time.monotonic() - start
             if len(result["out"]) != row["max_tokens"]:
                 raise RuntimeError(f"short generation at turn {i}")
+            if args.follow_output and (result["out"] != row["follow_ids"] or
+                                       len(result.get("steps", [])) != row["max_tokens"]):
+                raise RuntimeError(f"engine did not follow the recorded output at turn {i}")
             print(json.dumps(dict(turn=i, elapsed_s=elapsed, before=before,
                                   after=host_state(), **result)), flush=True)
         engine.stdin.close()
