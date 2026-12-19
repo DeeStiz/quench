@@ -124,7 +124,7 @@ void qc_stops_flush(qc_stops *s, qc_output emit, void *context) {
 
 void qc_stops_push(qc_stops *s, const char *text, size_t len,
                    qc_output emit, void *context) {
-  if (s->stopped || !len)
+  if (s->sequence || !len)
     return;
   if (!s->count) {
     emit(context, text, len);
@@ -133,15 +133,16 @@ void qc_stops_push(qc_stops *s, const char *text, size_t len,
   // Advance all patterns together. Stop at the first complete match,
   // choosing the earliest start when two matches end at the same byte.
   size_t used = 0;
-  uint32_t hold = 0, hit = 0;
+  uint32_t hold = 0;
+  const qc_pattern *hit = NULL;
   const char *prefix = NULL;
   while (used < len && !hit) {
     hold = 0;
     for (uint32_t i = 0; i < s->count; ++i) {
       qc_pattern *p = &s->patterns[i];
       p->matched = advance(p, p->matched, text[used]);
-      if (p->matched == p->len && p->len > hit)
-        hit = p->len;
+      if (p->matched == p->len && (!hit || p->len > hit->len))
+        hit = p;
       if (p->matched > hold) {
         hold = p->matched;
         prefix = p->text;
@@ -152,12 +153,12 @@ void qc_stops_push(qc_stops *s, const char *text, size_t len,
   // The pending suffix is identical to a pattern prefix. Borrow those
   // bytes from the request instead of copying or rescanning a growing
   // buffer. The parser supplies whole UTF-8 characters per call.
-  size_t release = s->held_len + used - (hit ? hit : hold);
+  size_t release = s->held_len + used - (hit ? hit->len : hold);
   if (release && s->held_len)
     emit(context, s->held, release < s->held_len ? release : s->held_len);
   if (release > s->held_len)
     emit(context, text, release - s->held_len);
-  s->stopped = hit != 0;
+  s->sequence = hit ? hit->text : NULL;
   s->held = prefix;
   s->held_len = hit ? 0 : hold;
 }

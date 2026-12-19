@@ -75,7 +75,11 @@ static void splits(const char *patterns, const char *text, size_t n) {
         start = i + 1;
       }
     qc_stops_flush(&s, append, &b);
-    assert(s.stopped == (keep != n));
+    assert((s.sequence != NULL) == (keep != n));
+    if (s.sequence) {
+      assert(strlen(s.sequence) == end - keep);
+      assert(!memcmp(s.sequence, text + keep, end - keep));
+    }
     assert(b.len == keep && !memcmp(b.data, text, keep));
     qc_stops_free(&s);
   }
@@ -118,6 +122,8 @@ int main(void) {
   SPLITS("\"ok\"", "a\0bokx");
   SPLITS("[\"水草\",\"海\"]", "水面水草!");
   SPLITS("\"Øll\"", "pØlØll!");
+  SPLITS("[\"cd\",\"bcde\",\"bcd\"]", "abcdef");
+  SPLITS("[\"bcd\",\"cd\"]", "abcdef");
   SPLITS("[]", "hello");
   SPLITS("null", "hello");
 #undef SPLITS
@@ -129,7 +135,7 @@ int main(void) {
   assert(!b.len);
   qc_stops_flush(&s, append, &b);
   qc_stops_push(&s, "d", 1, append, &b);
-  assert(!s.stopped && b.len == 4 && !memcmp(b.data, "abcd", 4));
+  assert(!s.sequence && b.len == 4 && !memcmp(b.data, "abcd", 4));
   qc_stops_free(&s);
   json_decref(stop);
   puts("chat request validation and stop matching passed");

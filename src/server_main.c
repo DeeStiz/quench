@@ -688,7 +688,7 @@ static void deliver_content(void *context, const char *text, size_t len) {
 
 static void out_reasoning(void *context, const char *text, size_t len) {
   reply *x = context;
-  if (x->stops.stopped)
+  if (x->stops.sequence)
     return;
   qc_stops_flush(&x->stops, deliver_content, x);
   if (x->loop)
@@ -709,7 +709,7 @@ static void out_content(void *context, const char *text, size_t len) {
 
 static void out_call(void *context, const char *name, const char *arguments) {
   reply *x = context;
-  if (x->stops.stopped)
+  if (x->stops.sequence)
     return;
   qc_stops_flush(&x->stops, deliver_content, x);
   char id[40];
@@ -750,7 +750,7 @@ static int on_prefill(void *context, uint32_t done, uint32_t total) {
 
 static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   reply *x = context;
-  for (uint32_t i = 0; i < count && !x->ended && !x->stops.stopped; ++i) {
+  for (uint32_t i = 0; i < count && !x->ended && !x->stops.sequence; ++i) {
     ++x->generated;
     int in_reason = qc_parser_in_reasoning(x->parser);
     int tok_hit =
@@ -781,7 +781,7 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   }
   if (x->stream)
     flush_sse(x);
-  return x->ended || x->stops.stopped || gone(x->c);
+  return x->ended || x->stops.sequence || gone(x->c);
 }
 
 static const char *effort_name(const qd_provider_policy *pol, const char *requested) {
@@ -1554,17 +1554,19 @@ static void chat_locked(server *s, connection *c, json_t *body,
   if (c->profile)
     profile_memory("end", c->send_s);
   if (!status && !x.parse_failed) {
-    if (!x.stops.stopped)
+    if (!x.stops.sequence)
       qc_parser_finish(x.parser);
     qc_stops_flush(&x.stops, deliver_content, &x);
     if (x.stream)
       flush_sse(&x);
   }
   const char *finish = x.call_count ? "tool_calls"
-                       : (x.ended || x.stops.stopped) ? "stop"
+                       : (x.ended || x.stops.sequence) ? "stop"
                                                        : "length";
+  // A tool call takes precedence over any string match in later text.
+  const char *sequence = x.call_count ? NULL : x.stops.sequence;
   // The engine may have verified a suffix beyond a string stop.
-  uint32_t completion = x.stops.stopped ? x.generated : result.generated;
+  uint32_t completion = x.stops.sequence ? x.generated : result.generated;
   if (status || x.parse_failed) {
     const char *why = status ? qd_engine_error(s->engine) : "cannot decode generated ID";
     say("request failed: %s", why);
@@ -1577,8 +1579,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
     if (status)
       reopen(s);
   } else if (x.stream && x.anthropic) {
-    const char *sr = qa_map_stop_reason(finish, x.call_count > 0, x.stops.stopped);
-    qa_stream_finish(&x.qa, sr, NULL, completion);
+    const char *sr = qa_map_stop_reason(finish, x.call_count > 0, sequence != NULL);
+    qa_stream_finish(&x.qa, sr, sequence, completion);
   } else if (x.stream) {
     sse(&x, chunk(&x, json_object(), finish));
     json_t *options = json_object_get(body, "stream_options");
@@ -1589,11 +1591,11 @@ static void chat_locked(server *s, connection *c, json_t *body,
                         usage(count, completion, result.reused, &x)));
     send_all(c, "data: [DONE]\n\n", 14);
   } else if (x.anthropic) {
-    const char *sr = qa_map_stop_reason(finish, x.call_count > 0, x.stops.stopped);
+    const char *sr = qa_map_stop_reason(finish, x.call_count > 0, sequence != NULL);
     respond_json(c, 200,
                  qa_build_response(x.id, x.model, x.reasoning.data,
                                    x.reasoning.len, x.content.data,
-                                   x.content.len, x.calls, sr, NULL, count,
+                                   x.content.len, x.calls, sr, sequence, count,
                                    completion, result.reused));
   } else {
     json_t *message = json_pack("{s:s}", "role", "assistant");

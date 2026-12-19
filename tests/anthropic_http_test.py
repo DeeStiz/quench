@@ -79,7 +79,7 @@ def main():
                   and body.get("id", "").startswith("msg_")
                   and body.get("usage", {}).get("input_tokens", 0) > 0
                   and body.get("usage", {}).get("output_tokens", 0) == 6
-                  and body.get("stop_reason") == "max_tokens",
+                  and body.get("stop_reason") == "max_tokens" and body["stop_sequence"] is None,
                   f"{st} {raw}")
 
             # Validation error returns Anthropic error format (400).
@@ -90,6 +90,29 @@ def main():
             check("400 missing max_tokens",
                   st == 400 and err.get("type") == "error" and err["error"]["type"] == "invalid_request_error",
                   f"{st} {raw}")
+
+            # The stub emits abcdef... one ID at a time. Two sequences end
+            # on d. The longer match wins and the client only sees a.
+            for stream in (False, True):
+                st, raw = post_json(port, "/v1/messages", {
+                    "model": "tiny-qwen35",
+                    "max_tokens": 8,
+                    "stream": stream,
+                    "thinking": {"type": "disabled"},
+                    "stop_sequences": ["cd", "bcde", "bcd"],
+                    "messages": [{"role": "user", "content": "hello"}],
+                }, headers={"x-api-key": "secret-key"})
+                if stream:
+                    events = parse_sse(raw)
+                    end = next(d["delta"] for e, d in events if e == "message_delta")
+                    text = "".join(d["delta"]["text"] for e, d in events
+                                   if e == "content_block_delta" and d["delta"]["type"] == "text_delta")
+                else:
+                    end = json.loads(raw)
+                    text = "".join(b["text"] for b in end["content"] if b["type"] == "text")
+                check(f"stop sequence stream={stream}",
+                      st == 200 and text == "a" and end["stop_reason"] == "stop_sequence"
+                      and end["stop_sequence"] == "bcd", f"{st} {raw[:1400]}")
 
             # Streaming SSE lifecycle via x-api-key.
             st, raw = post_json(port, "/v1/messages", {
@@ -111,6 +134,7 @@ def main():
             md = [d for e, d in events if e == "message_delta"]
             check("stream message_delta usage",
                   len(md) == 1 and md[0]["delta"]["stop_reason"] == "max_tokens"
+                  and md[0]["delta"]["stop_sequence"] is None
                   and md[0]["usage"]["output_tokens"] == 5,
                   str(md))
 

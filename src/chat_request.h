@@ -16,7 +16,7 @@ typedef struct {
   uint32_t count;
   const char *held;
   size_t held_len;
-  int stopped;
+  const char *sequence; // matched stop string borrowed from the request, else NULL
 } qc_stops;
 
 typedef void (*qc_output)(void *context, const char *text, size_t len);
