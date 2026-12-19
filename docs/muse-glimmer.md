@@ -33,6 +33,12 @@ See [DFlash-2 on the same build](muse-glimmer-performance.md#dflash-2-on-the-sam
 for an on/off comparison. On the recorded 12-request xhigh path on
 54e3dca, it reduced model request time from 232.95 to 166.98 seconds.
 
+See [what made xhigh faster](muse-glimmer-engines.md) for the latest
+replay, a fresh tool-driven coding task and the differences between
+Quench, MLX and Meta's Mac path. The checkpoint label INT4 describes
+the weights. Quench still uses BF16 activations and KV. The experimental
+sampler and INT8 prompt kernels are unavailable in the server.
+
 Use [follow-up timings](muse-glimmer-performance.md) for changes on
 the recorded OpenCode conversation. The tables below document earlier
 builds and individual experiments. Their speeds depend on prompt length,
@@ -125,7 +131,8 @@ use the project interpreter to run the following checks.
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
 | `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, fused `mg15_q4_swiglu`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
-| `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant and selects a verification width. The graph builder emits its taps and predictions. |
+| `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant, builds the prompt-specific vocabulary shortlist and selects a verification width. The graph builder emits its taps and predictions. |
+| `src/muse_glimmer_prefix.{h,c}` | Optional restart checkpoint format, validation and disk limits. |
 | `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
 | `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse) and `response_format: json_schema` in v1. |
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
@@ -169,8 +176,8 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 
 - **Hybrid Q4 global KV cache.** [The first packed kernel](#sustained-verification-and-attention) cost more time than BF16. Revisit for longer contexts only with memory and quality measurements.
 - **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
-- **Dynamic INT8 activation quantization:** evaluate W4A16 vs per-token symmetric INT8 activations per `qat_quantization_spec.json` on a larger perplexity/task suite.
-- **Prefill tuning** continues with [matched OpenCode measurements](#glimmer-prefill).
+- **Dynamic INT8 activations.** The [prefill pilot](muse-glimmer-engines.md#int8-prefill-quality) changed 372 of 5,089 sampled choices. Keep BF16 for exact comparisons. Any precision option needs separate validation on completed tasks and paired timing.
+- **Prompt processing.** Compare [stable histories](muse-glimmer-engines.md#keeping-long-histories-stable) on a long session. The [matched MLX projections](muse-glimmer-engines.md#comparing-the-two-large-projections-with-mlx) were already close to Quench.
 
 ## Conversation reuse
 

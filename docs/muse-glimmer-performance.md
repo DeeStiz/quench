@@ -1,5 +1,10 @@
 # Glimmer 1.5 on an OpenCode conversation
 
+Start with the [xhigh results and engine comparison](muse-glimmer-engines.md)
+for a summary across releases, separate live runs and the precision tests.
+The [last selector comparison](#fresh-processes-with-the-complete-selector)
+uses 35,088 new positions after filtering repeated results.
+
 These are follow-up measurements on the 48 GiB M5 Max. The
 [workload and original comparison](muse-glimmer.md#december-19-xhigh-workload)
 and [replay instructions](muse-glimmer.md#following-recorded-responses)

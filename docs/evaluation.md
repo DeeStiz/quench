@@ -2,6 +2,12 @@
 
 [reasoning_bench.py](../tools/reasoning_bench.py) scores complete, non-streamed chat replies from a running Quench server with deterministic graders. Precision, drafting and KV-format changes are accepted or rejected partly on these scores, so this page states what a score can and cannot show.
 
+The standard live entry point checks for an active Qwen4 model. The
+[Glimmer precision experiment](muse-glimmer-engines.md#int8-prefill-quality)
+used a separate test harness for Glimmer's sampling settings and xhigh
+tasks. Both precision paths passed 24 of 24 selected tasks in one pass.
+The result is specific to that model, seed and task selection.
+
 ## Suites
 
 | Suite | Tasks | Use |

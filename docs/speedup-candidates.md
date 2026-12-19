@@ -1,8 +1,8 @@
 # Speedup candidates
 
-December 19, 2026 · written from the recorded trials through [#283](https://github.com/DeeStiz/quench/pull/283), not from new runs
+December 19, 2026 · Glimmer measurements through [#291](https://github.com/DeeStiz/quench/pull/291) and follow-up experiments
 
-This page lists places where a speedup could be tested and what the existing measurements say about each. **Nothing here was measured for this page.** It was written in a cloud session with no Mac and no GPU. Every size is an estimate derived from numbers already in the linked reports, and each candidate names the test that would confirm or reject it. Check [experiment decisions](experiments.md) before starting one, and follow [benchmark acceptance](benchmarks.md#how-to-claim-a-result) when measuring it. All figures are from the 48 GiB M5 Max.
+The original estimates used the reports through [#283](https://github.com/DeeStiz/quench/pull/283). The Glimmer rows now include follow-up measurements on the 48 GiB M5 Max. Check [experiment decisions](experiments.md) before starting a trial and follow [benchmark acceptance](benchmarks.md#how-to-claim-a-result) when measuring it.
 
 ## What the record says first
 
@@ -15,11 +15,12 @@ This page lists places where a speedup could be tested and what the existing mea
 
 | # | Candidate | Evidence | Possible size | Test |
 | ---: | --- | --- | --- | --- |
-| G1 | Prefill projections | Prefill runs at 590–700 IDs/s through 65,536 positions, and 79.5–92% of a chunk is staged INT4 projections ([Glimmer prefill](muse-glimmer.md#glimmer-prefill)). For a 30B dense model that is roughly 35–42 TFLOPS. Stock MLX `affine_q4` sustained 51–59 TFLOPS and raw `int8 × int8` reached 90–107 in the [media kernel trial](media.md#native-mlx-parity-and-benchmarks-on-december-15-2026). Wider tiles and other chunk sizes were tried and did not help. A new OpenCode session pays this directly: its first request is 15,278 IDs and took 21.65–23.54 s to the first ID ([first request](muse-glimmer-performance.md#first-request-and-reuse-across-projects)). | Up to about 25–40% of prefill at BF16 activations if the staged kernel can reach MLX's rate. That is 15–25 s of the 63.5 s on the replay. | Time the staged INT4 projection alone at 2,048 rows against MLX `affine_q4` on the same shapes (6,656 → 19,968 and back), reporting TFLOPS. Build nothing until that gap is confirmed. |
-| G2 | INT8 activations in prefill | The checkpoint's own `qat_quantization_spec.json` describes per-token symmetric INT8 activations, and the evaluation is already listed under [remaining work](muse-glimmer.md#remaining-work--follow-ups). Raw integer products ran at about twice the rate of `affine_q4` in the media trial. Fused `W4A8` lost there because of rescaling per group of 64; Glimmer's groups are 256 wide. On oMLX, 8-bit prefill activations cut cold 64K time on Qwen4 and shifted greedy wording and KL ([earlier trials](benchmarks.md#where-to-optimize)). | Possibly up to 2× on projections. It changes outputs, so it is a separate precision tier and not a drop-in. | Measure quality first on the [task suite](evaluation.md) and a perplexity set against W4A16. Only then time one projection with the group-256 rescale included. |
+| G1 | Prefill projections | [Matched first-layer products](muse-glimmer-engines.md#comparing-the-two-large-projections-with-mlx) reached 39.38–39.43 TFLOPS on the Quench gate and 39.69–39.80 with MLX. | The estimated 25–40% gain did not appear on these shapes. | Keep the native path. The MLX additive bias changed rounding on these weights. |
+| G2 | INT8 activations in prefill | [The private pilot](muse-glimmer-engines.md#int8-prefill-quality) matched its CPU reference. Full-response perplexity went from 1.5318 to 1.5368. | Both paths passed 24/24 tasks. Summed time to first token fell from 81.10 to 50.80 s on six long prompts in one order. | Keep BF16 for the released path. Reverse the order, measure the OpenCode trace without logging full scores and check the 372 changed seeded draws. |
 | G3 | Cost of each extra verification row | The [target-only sweep](muse-glimmer-performance.md#verification-cost-by-row-count) measured 37.97, 42.86, 52.23, 64.47 and 108.73 ms at 2, 3, 4, 5 and 8 rows on the recorded question. | [Revising the schedule and shrinking the assistant projection](muse-glimmer-performance.md#draft-vocabulary-and-verification-width) saved 2.36% of decode time across four recordings. | For a new verification kernel, compare the full target scores on all rows, including rejections. Measure new width costs before raising the cap. |
 | G4 | Assistant features during prefill | The [43,205-ID comparison](muse-glimmer-performance.md#assistant-cost-before-the-first-token) averaged 64.06 s without the assistant and 64.61 s with it. | The 0.55 s gap is smaller than run variation. | Keep current feature coverage. Any deferral needs retry, branch and restore checks. |
 | G5 | Snapshots that survive a restart | [Opt-in Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) keep only aligned cold prefixes. A restart can use the saved prefix when the model files, settings and prompt match. | [Measured on two recorded turns](muse-glimmer-performance.md#restoring-a-cold-prompt-after-a-restart). Time to first ID on the first turn went from 17.37–19.31 s to 3.78–3.80 s on a disk hit. | Default off. Costs a write on a cold miss and stores unencrypted prompt data. Host parking handles the next turn. |
+| G6 | Stable read previews | [Two fewer prefix breaks](muse-glimmer-engines.md#keeping-long-histories-stable) on a longer history. The 12-turn session showed no gain. | The longer final prompt costs extra attention. | Replay both policies on the same 30 requests and check tool accuracy before changing the hook. |
 
 ## Qwen4
 
@@ -49,11 +50,11 @@ This page lists places where a speedup could be tested and what the existing mea
 
 ## Suggested order
 
-1. **G1 and G3.** Compare prefill with MLX on the actual shapes. Use the measured width costs above to judge future verification kernels.
+1. **G6.** Test the long history before changing the OpenCode hook. For G3 compare new verification kernels with the measured row costs. Keep the existing sampler after the [sampled acceptance trial](muse-glimmer-engines.md#acceptance-when-sampling).
 2. **Q1 and Q3** in the same or the next window. They are profiles, and they decide Q2 and Q5.
 3. **G5** is available for restart workloads. Check the [storage requirements](muse-glimmer.md#restart-checkpoints) before enabling it.
 4. **O1** when NemoChonk is next worked on, after O2 explains the variance.
-5. **G2** only with a quality evaluation ahead of any timing.
+5. **G2** needs separate quality and timing checks. Treat it as a precision change.
 6. Leave Q4, O3 and O4 until a workload needs them.
 
 ## Not candidates

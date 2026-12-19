@@ -26,6 +26,21 @@ The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks)
 
 The [trellis comparison](trellis.md) holds the native engine, prompt IDs and drafting policy fixed across three Qwen4 checkpoints. It measures the cost of changing models. Quantizer quality against BF16 needs a common source model.
 
+## Glimmer on OpenCode
+
+Use the [sampled replay checks](muse-glimmer.md#comparing-sampled-runs)
+for changes that should preserve token choices. Compare prompt hashes,
+recorded paths, every target draw before feedback and every reused
+length. Count the first ID of each turn in its prompt interval. Report
+decode separately and keep the CLI clock for a fresh tool-driven run.
+The [engine comparison](muse-glimmer-engines.md) separates those clocks.
+
+A sampler that consumes different random draws or a new activation
+precision needs its own quality evidence. Compare free generation on
+matched prompts, report lengths and grade the completed tasks. A forced
+path can measure divergence, even when it cannot predict how much work
+a live answer will do.
+
 ## Reading the trial data
 
 Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
