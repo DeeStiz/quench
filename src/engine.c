@@ -7,10 +7,11 @@
 
 #include "adapter.h"
 #include "checkpoint.h"
-#include "ple_layout.h"
 #include "decode_graph.h"
-#include "vision.h"
 #include "dflash.h"
+#include "ple_layout.h"
+#include "stage_device.h"
+#include "vision.h"
 
 #include <dispatch/dispatch.h>
 #include <jansson.h>
@@ -23,10 +24,6 @@
 static uint32_t copy_limit(const qd_engine_options *o) {
   return o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT;
 }
-
-int stage_open(const char *path);
-const char *stage_open_error(void);
-void stage_close(void);
 
 enum {
   VOCAB_IDS = Q4_VOCAB_IDS,

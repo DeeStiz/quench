@@ -11,9 +11,12 @@ typedef struct qd_stage_ctx qd_stage_ctx;
 
 // Create, switch or destroy an isolated stage context. Callers that never touch
 // contexts use the default process context via stage_open / stage_close.
-qd_stage_ctx *stage_ctx_create(void);
+// Opt-in, serial use only. Binding waits for pending submissions and returns
+// the previous context. NULL selects the default. No adapter switches implicitly.
+qd_stage_ctx *stage_ctx_create(const char *library_path, char *error,
+                               size_t error_size);
 qd_stage_ctx *stage_ctx_current(void);
-void stage_ctx_bind(qd_stage_ctx *ctx);
+qd_stage_ctx *stage_ctx_bind(qd_stage_ctx *ctx);
 void stage_ctx_destroy(qd_stage_ctx *ctx);
 
 const char *stage_open_error(void);

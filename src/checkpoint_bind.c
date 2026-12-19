@@ -13,6 +13,7 @@
 #include "bind_layout.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "stage_device.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,13 +21,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-const void *stage_mapped_data(unsigned index);
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_seal_buffer(unsigned index);
 
 struct qd_weights {
   qd_checkpoint *checkpoint;
@@ -51,24 +45,44 @@ static int by_file(const void *a, const void *b) {
   return (p->offset > q->offset) - (p->offset < q->offset);
 }
 
-static int by_name(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
+typedef struct {
+  const char *name;
+  uint32_t idx;
+} named_index;
 
 static int ends_with(const char *s, const char *suffix) {
   size_t n = strlen(s), k = strlen(suffix);
   return n >= k && !strcmp(s + n - k, suffix);
 }
 
+static int by_named_index(const void *a, const void *b) {
+  const named_index *p = a, *q = b;
+  return strcmp(p->name, q->name);
+}
+
+static named_index *find_named(named_index *sorted, uint32_t count,
+                               const char *name) {
+  named_index key = {.name = name};
+  return bsearch(&key, sorted, count, sizeof *sorted, by_named_index);
+}
+
+static void mark_suffix(qd_bound_tensor *t, named_index *sorted, uint32_t count,
+                        char *buf, size_t stem, const char *suffix) {
+  strcpy(buf + stem, suffix);
+  named_index *hit = find_named(sorted, count, buf);
+  if (hit)
+    t[hit->idx].quantized = 1;
+}
+
 // Names of the weight, scales (and optional biases) of every quantized family
 // (MLX affine weight+scales+biases, or microscaled NVFP4/MXFP8 weight+scales).
 static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
-  const char **names = malloc((count ? count : 1) * sizeof *names);
-  if (!names)
+  named_index *sorted = malloc((count ? count : 1) * sizeof *sorted);
+  if (!sorted)
     return -1;
   for (uint32_t i = 0; i < count; ++i)
-    names[i] = t[i].name;
-  qsort(names, count, sizeof *names, by_name);
+    sorted[i] = (named_index){.name = t[i].name, .idx = i};
+  qsort(sorted, count, sizeof *sorted, by_named_index);
   for (uint32_t i = 0; i < count; ++i) {
     // Only the packed trellis bitstream has a byte-aligned Metal reader.
     // Its sign and scale arrays retain the typed alignment requirement.
@@ -86,16 +100,12 @@ static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
         continue;
       memcpy(name, t[i].name, stem);
       strcpy(name + stem, "weight_packed");
-      const char *key = name;
-      if (!bsearch(&key, names, count, sizeof *names, by_name))
+      if (!find_named(sorted, count, name))
         continue;
-      for (uint32_t j = 0; j < count; ++j)
-        if (!strncmp(t[j].name, t[i].name, stem) &&
-            (!strcmp(t[j].name + stem, "weight_packed") ||
-             !strcmp(t[j].name + stem, "weight_scale") ||
-             !strcmp(t[j].name + stem, "weight_offset") ||
-             !strcmp(t[j].name + stem, "weight_min")))
-          t[j].quantized = 1;
+      t[i].quantized = 1;
+      mark_suffix(t, sorted, count, name, stem, "weight_packed");
+      mark_suffix(t, sorted, count, name, stem, "weight_offset");
+      mark_suffix(t, sorted, count, name, stem, "weight_min");
       continue;
     }
     if (strcmp(dot + 1, "scales"))
@@ -106,17 +116,13 @@ static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
       continue;
     memcpy(name, t[i].name, stem);
     strcpy(name + stem, "weight");
-    const char *key = name;
-    if (!bsearch(&key, names, count, sizeof *names, by_name))
+    if (!find_named(sorted, count, name))
       continue;
-    for (uint32_t j = 0; j < count; ++j)
-      if (!strncmp(t[j].name, t[i].name, stem) &&
-          (!strcmp(t[j].name + stem, "weight") ||
-           !strcmp(t[j].name + stem, "scales") ||
-           !strcmp(t[j].name + stem, "biases")))
-        t[j].quantized = 1;
+    t[i].quantized = 1;
+    mark_suffix(t, sorted, count, name, stem, "weight");
+    mark_suffix(t, sorted, count, name, stem, "biases");
   }
-  free(names);
+  free(sorted);
   return 0;
 }
 

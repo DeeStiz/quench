@@ -184,6 +184,8 @@ mk/muse_glimmer.mk
 # Modular runtime headers, manifest lint, and newly wired portable C unit suites.
 src/stage_device.h
 src/graph_ir.h
+src/graph_cache.h
+src/graph_cache.c
 src/weights_bind.h
 src/qwen4_graph.h
 src/lane_abi.h
@@ -209,6 +211,7 @@ mk/gemma4.mk
 mk/nemotron_h.mk
 mk/http_body.mk
 mk/draft-config.mk
+mk/graph_cache.mk
 mk/portable-files
 mk/cpu-goals
 tests/model_family_test.c
@@ -225,4 +228,5 @@ tests/qwen4_sampler_test.c
 tests/dflash_config_test.c
 tests/dspark_config_test.c
 tests/verify_width_test.c
+tests/graph_cache_test.c
 tests/manifest_lint_test.py

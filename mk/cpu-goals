@@ -91,3 +91,4 @@ muse-glimmer-tokenizer-test
 muse-glimmer-chat-test
 verify-width-test
 manifest-lint-test
+graph-cache-test
