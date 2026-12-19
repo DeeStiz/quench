@@ -45,17 +45,17 @@ static uint32_t mixer_linear(q35_forward *f, q35_graph *g, uint32_t hn,
   uint32_t y = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t gn = scratch_alloc(f, (uint64_t)rows * vd * 2);
   uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
-  q35_matrix_linear(g, hn, L->qkv, qkv, H, cd, rows);
-  q35_matrix_linear(g, hn, L->z, z, H, vd, rows);
-  q35_matrix_linear(g, hn, L->a, a, H, Hv, rows);
-  q35_matrix_linear(g, hn, L->b, b, H, Hv, rows);
+  q35_matrix_project(g, hn, L->qkv, qkv, H, cd, rows, cd, 0);
+  q35_matrix_project(g, hn, L->z, z, H, vd, rows, vd, 0);
+  q35_matrix_project(g, hn, L->a, a, H, Hv, rows, Hv, 0);
+  q35_matrix_project(g, hn, L->b, b, H, Hv, rows, Hv, 0);
   q35_op_conv_silu(g, qkv, L->conv_w, S->conv, conv, rows, cd, c->conv_kernel,
                    cd);
   // mlx_lm normalize_qk uses eps 1e-6 regardless of rms_norm_eps.
   q35_op_gdn_recur(g, conv, a, b, L->a_log, L->dt_bias, S->rec, y, rows,
                    c->k_heads, Hv, c->k_dim, c->v_dim, cd, 1e-6f);
   q35_op_gated_rmsnorm(g, y, z, L->gnorm, gn, c->v_dim, c->eps, Hv, vd, rows);
-  q35_matrix_linear(g, gn, L->out, r, vd, H, rows);
+  q35_matrix_project(g, gn, L->out, r, vd, H, rows, H, 0);
   return r;
 }
 
@@ -73,9 +73,9 @@ static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
   uint32_t att = scratch_alloc(f, (uint64_t)rows * Q * 2);
   uint32_t ga = scratch_alloc(f, (uint64_t)rows * Q * 2);
   uint32_t r = scratch_alloc(f, (uint64_t)rows * H * 2);
-  q35_matrix_linear(g, hn, L->q, qp, H, 2 * Q, rows);
-  q35_matrix_linear(g, hn, L->k, k, H, KV, rows);
-  q35_matrix_linear(g, hn, L->v, v, H, KV, rows);
+  q35_matrix_project(g, hn, L->q, qp, H, 2 * Q, rows, 2 * Q, 0);
+  q35_matrix_project(g, hn, L->k, k, H, KV, rows, KV, 0);
+  q35_matrix_project(g, hn, L->v, v, H, KV, rows, KV, 0);
   q35_op_rmsnorm(g, qp, L->q_norm, qn, D, c->eps, f->norm_flags, rows * nh, nh,
                  2 * Q, 2 * D, Q, D);
   q35_op_rmsnorm(g, k, L->k_norm, kn, D, c->eps, f->norm_flags, rows * nkv, nkv,
@@ -91,7 +91,7 @@ static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
   q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
                    nkv, D, (float)pow((double)D, -0.5), 0);
   q35_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
-  q35_matrix_linear(g, ga, L->o, r, Q, H, rows);
+  q35_matrix_project(g, ga, L->o, r, Q, H, rows, H, 0);
   return r;
 }
 
@@ -147,7 +147,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
       uint32_t proj = f->dummy, nx = x == xa ? xb : xa;
       if (d == 0) {
         proj = scratch_alloc(f, (uint64_t)rows * H * 2);
-        q35_matrix_linear(&g, x, f->loop_proj, proj, H, H, rows);
+        q35_matrix_project(&g, x, f->loop_proj, proj, H, H, rows, H, 0);
       }
       q35_op_loop_boundary(&g, x, proj, write, f->loop_initial, f->loop_scale,
                            f->loop_decay, nx, H, d == 0, f->loop.ortho, start,
@@ -168,10 +168,10 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
     uint32_t upb = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t act = scratch_alloc(f, (uint64_t)rows * I * 2);
     uint32_t down = scratch_alloc(f, (uint64_t)rows * H * 2);
-    q35_matrix_linear(&g, hn2, L->gate, gate, H, I, rows);
-    q35_matrix_linear(&g, hn2, L->up, upb, H, I, rows);
+    q35_matrix_project(&g, hn2, L->gate, gate, H, I, rows, I, 0);
+    q35_matrix_project(&g, hn2, L->up, upb, H, I, rows, I, 0);
     q35_op_swiglu(&g, gate, upb, act, rows * I);
-    q35_matrix_linear(&g, act, L->down, down, I, H, rows);
+    q35_matrix_project(&g, act, L->down, down, I, H, rows, H, 0);
     // Residual add fused with the next layer's input norm, unless the loop
     // boundary or the head comes next.
     int routed = f->loop.loopres && v + 1 >= 48 && v + 1 <= 80 && (v + 1) % 4 == 0;
@@ -201,7 +201,7 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
                             a->last - a->first + 1, 1, a->first, V, a->first);
       }
     } else {
-      q35_matrix_linear(&g, normed_last, f->head, f->logits, H, V, 1);
+      q35_matrix_project(&g, normed_last, f->head, f->logits, H, V, 1, V, 0);
     }
     q35_op_argmax(&g, f->logits, f->restricted ? f->allow : 0, f->pairs,
                   f->token, f->dummy, V, 0, 0, 0);

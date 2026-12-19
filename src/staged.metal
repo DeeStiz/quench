@@ -77,7 +77,8 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
                               uint row, uint col, uint limit, uint expert,
                               threadgroup B *weights, uint sg, uint lane,
                               thread F8 (&acc)[4], uint source_mask = 63,
-                              uint block_stride = 16) {
+                              uint block_stride = 16,
+                              uint last_row = 0xffffffffu) {
   // Each thread dequantizes 32 values of one output channel: BITS words,
   // which start on a word for 4, 6 and 8 bits. Six-bit codes form a
   // little-endian bit stream (MLX packs four in three bytes).
@@ -115,8 +116,10 @@ inline void staged_accumulate(device const B *x, device const FileWord *codes,
   bool active = sg * 16 < limit;
   // Keep even inactive SIMD groups' base pointers inside the final allocation.
   uint input_row = active ? row + sg * 16 + at.y : 0;
-  device const B *x0 = x + ulong(input_row) * k + at.x;
-  device const B *x1 = x0 + 8 * ulong(k);
+  // last_row clamps the loads of a tail fragment to real input rows (the
+  // default leaves every row of a padded allocation readable).
+  device const B *x0 = x + ulong(min(input_row, last_row)) * k + at.x;
+  device const B *x1 = x + ulong(min(input_row + 8, last_row)) * k + at.x;
   B4 current[4][2], next[4][2];
 #pragma clang loop unroll(full)
   for (uint j = 0; j < 4; j++)
@@ -272,6 +275,54 @@ STAGED_KERNEL(affine_staged_q8, 8, 64)
 STAGED_KERNEL(affine_staged_q6, 6, 64)
 STAGED_KERNEL(affine_staged_q4_rows128, 4, 128)
 STAGED_KERNEL(affine_staged_q8_rows128, 8, 128)
+
+// The same tiles over exactly m rows: loads of a tail fragment repeat the
+// last real row and only real rows are stored, so x and y need no 16-row
+// padding. Row r goes to y + r * y_row + y_col (a column range of a wider
+// buffer or a cache slot). p: k (% 64), n (% 64), m, power-of-two affine
+// group size (>= 32), y_row, y_col. Grid (n / 64, (m + 63) / 64), width 128.
+template <uint BITS>
+inline void staged_rows(device const B *x, device const FileWord *codes,
+                        device const FileBF16 *scales,
+                        device const FileBF16 *biases, device B *y,
+                        constant uint *p, threadgroup B *weights, uint3 g,
+                        uint sg, uint lane) {
+  uint k = p[0], n = p[1], m = p[2], group = p[3];
+  uint col = g.x * 64, row = g.y * 64, limit = min(64u, m - row);
+  F8 acc[4];
+  staged_accumulate<BITS, 64>(x, codes, scales, biases, k, n, group, 0, k, row,
+                              col, limit, 0, weights, sg, lane, acc, 63, 16,
+                              m - 1);
+  if (sg * 16 >= limit)
+    return;
+  uint2 at = fragment_coord(lane);
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2; h++) {
+    uint r = row + sg * 16 + at.y + h * 8;
+    if (r >= m)
+      continue;
+    device B *out = y + ulong(r) * p[4] + p[5] + col + at.x;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; j++)
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < 4; c++)
+        out[j * 16 + c] = B(acc[j][h * 4 + c]);
+  }
+}
+
+#define STAGED_ROWS_KERNEL(NAME, BITS)                                         \
+  kernel void NAME(device const B *x, device const FileWord *codes,            \
+                   device const FileBF16 *scales,                              \
+                   device const FileBF16 *biases, device B *y,                 \
+                   constant uint *p [[buffer(15)]],                            \
+                   uint3 g [[threadgroup_position_in_grid]],                   \
+                   uint sg [[simdgroup_index_in_threadgroup]],                 \
+                   uint lane [[thread_index_in_simdgroup]]) {                  \
+    threadgroup B weights[2 * TILE];                                           \
+    staged_rows<BITS>(x, codes, scales, biases, y, p, weights, g, sg, lane);   \
+  }
+STAGED_ROWS_KERNEL(affine_staged_rows_q4, 4)
+STAGED_ROWS_KERNEL(affine_staged_rows_q8, 8)
 
 // A mixed 64-channel tile uses the same left fragment for 32 QKV and 32 Z
 // channels. The wider QKV projection finishes in ordinary 64-channel tiles.

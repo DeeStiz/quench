@@ -22,6 +22,8 @@ int q35_ops_register(void);
 // The signature table and the kernels the helpers can emit (for pipeline
 // precompilation); *count receives the length.
 const qd_signature *q35_ops_signatures(uint32_t *count);
+// The src/staged.metal kernels q35_ops_register also registers.
+const qd_signature *q35_ops_staged_signatures(uint32_t *count);
 const char *const *q35_ops_kernels(uint32_t *count);
 
 typedef struct {
@@ -55,6 +57,18 @@ void q35_matrix_range(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                       uint32_t y_row, uint32_t y_col);
 void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                        uint32_t K, uint32_t N, uint32_t M);
+
+// Prefill projections of the Qwen3.5 forward graph (same y layout as
+// q35_matrix_range with w_row 0). Affine Q4/Q8 at Q35_STAGED_ROWS rows or
+// more with K and N divisible by 64 take the 64 x 64 matrix-unit tiles of
+// affine_staged_rows_q* (exact rows, no padding, strided y). Everything else
+// keeps q35_matrix_linear / q35_matrix_range, so decode steps keep their
+// bits. A staged row rounds differently from q35_affine_linear but does not
+// depend on M or the chunk split.
+enum { Q35_STAGED_ROWS = 16 };
+void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                        uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
+                        uint32_t y_col);
 
 void q35_op_embed(q35_graph *g, uint32_t ids, uint32_t table, uint32_t out,
                   uint32_t H, uint32_t rows);
