@@ -77,7 +77,28 @@ static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
       continue;
     }
     const char *dot = strrchr(t[i].name, '.');
-    if (!dot || strcmp(dot + 1, "scales"))
+    if (!dot)
+      continue;
+    if (!strcmp(dot + 1, "weight_scale")) {
+      size_t stem = (size_t)(dot + 1 - t[i].name);
+      char name[512];
+      if (stem + 14 > sizeof name)
+        continue;
+      memcpy(name, t[i].name, stem);
+      strcpy(name + stem, "weight_packed");
+      const char *key = name;
+      if (!bsearch(&key, names, count, sizeof *names, by_name))
+        continue;
+      for (uint32_t j = 0; j < count; ++j)
+        if (!strncmp(t[j].name, t[i].name, stem) &&
+            (!strcmp(t[j].name + stem, "weight_packed") ||
+             !strcmp(t[j].name + stem, "weight_scale") ||
+             !strcmp(t[j].name + stem, "weight_offset") ||
+             !strcmp(t[j].name + stem, "weight_min")))
+          t[j].quantized = 1;
+      continue;
+    }
+    if (strcmp(dot + 1, "scales"))
       continue;
     size_t stem = (size_t)(dot + 1 - t[i].name);
     char name[512];

@@ -1,0 +1,560 @@
+// Muse Glimmer 1.5 text adapter (QD_ARCH_MUSE_GLIMMER) for Meta's official
+// fractional_q4 packed INT4 checkpoints (meta-models/Muse-Glimmer-1.5-30B-INT4).
+//
+// Text only, BF16 KV cache (linear for global NoPE layers, ring-buffered for
+// sliding-window RoPE layers). Supports fixed-token greedy generation, seeded
+// server sampling (qs_sampler), exact retry and ring-safe live prefix reuse.
+// Vision and DFlash-2 speculative decoding are separate follow-ups.
+#include "adapter.h"
+#include "checkpoint.h"
+#include "decode_graph.h"
+#include "logit_sampler.h"
+#include "muse_glimmer_config.h"
+#include "muse_glimmer_graph.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+int stage_open(const char *path);
+const char *stage_open_error(void);
+void stage_close(void);
+int stage_buffer(size_t bytes);
+void *stage_data(unsigned index);
+int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
+                            uint32_t count, const uint32_t *params, uint32_t gx,
+                            uint32_t gy, uint32_t gz, uint32_t width,
+                            uint32_t readMask);
+double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
+double stage_gpu_seconds(void);
+void stage_truncate_ops(uint32_t count);
+uint32_t stage_op_count(void);
+int stage_compile_pipelines(const char *const *kernels, uint32_t count);
+double stage_warm_residency(void);
+
+enum {
+  MG15_DEFAULT_CAPACITY = 65536,
+  MG15_DEFAULT_CHUNK = 2048,
+};
+
+typedef struct {
+  qd_engine_options options;
+  qd_weights *weights;
+  qs_sampler *sampler;
+  mg15_graph g;
+  uint32_t chunk;
+  uint32_t valid, written;
+  uint32_t saved_count, saved_token;
+  uint32_t *history;
+  uint16_t *saved_logits;
+  uint32_t tap_buf;
+  int opened, failed;
+  double bind_s, prewarm_s, gpu_seconds;
+  double *chunk_s;
+  qd_op *ops;
+  uint8_t *plan;
+} mg15_engine;
+
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static int fail_msg(char *error, size_t size, const char *fmt, ...) {
+  if (size) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(error, size, fmt, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+#define EFAIL(e, ...) fail_msg((e)->g.error, sizeof (e)->g.error, __VA_ARGS__)
+
+static int scratch_alloc_cb(void *ctx, uint64_t bytes) {
+  (void)ctx;
+  return stage_buffer((size_t)bytes);
+}
+
+static int find_handle(mg15_engine *e, uint32_t *out, const char *fmt, ...) {
+  char name[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(name, sizeof name, fmt, ap);
+  va_end(ap);
+  uint32_t n = qd_weights_count(e->weights);
+  for (uint32_t i = 0; i < n; ++i) {
+    const qd_bound_tensor *t = qd_weights_tensor(e->weights, i);
+    if (!strcmp(t->name, name)) {
+      *out = t->handle;
+      return 0;
+    }
+  }
+  return EFAIL(e, "missing bound tensor %s", name);
+}
+
+static int bind_q4(mg15_engine *e, mg15_q4 *out, const char *fmt, ...) {
+  char stem[224];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(stem, sizeof stem, fmt, ap);
+  va_end(ap);
+  return find_handle(e, &out->packed, "%s.weight_packed", stem) ||
+         find_handle(e, &out->scale, "%s.weight_scale", stem) ||
+         find_handle(e, &out->offset, "%s.weight_offset", stem);
+}
+
+static int bind_roles(mg15_engine *e) {
+  mg15_graph *g = &e->g;
+  if (bind_q4(e, &g->embed, "model.language_model.embed_tokens") ||
+      bind_q4(e, &g->head, "lm_head") ||
+      find_handle(e, &g->final_norm, "model.language_model.norm.weight"))
+    return -1;
+  for (uint32_t i = 0; i < g->cfg.layers; ++i) {
+    mg15_layer_handles *l = &g->layers[i];
+    if (find_handle(e, &l->input_norm,
+                    "model.language_model.layers.%u.input_layernorm.weight", i) ||
+        find_handle(e, &l->post_attn_norm,
+                    "model.language_model.layers.%u.post_attention_layernorm.weight", i) ||
+        find_handle(e, &l->pre_ff_norm,
+                    "model.language_model.layers.%u.pre_feedforward_layernorm.weight", i) ||
+        find_handle(e, &l->post_ff_norm,
+                    "model.language_model.layers.%u.post_feedforward_layernorm.weight", i) ||
+        bind_q4(e, &l->q, "model.language_model.layers.%u.self_attn.q_proj", i) ||
+        bind_q4(e, &l->k, "model.language_model.layers.%u.self_attn.k_proj", i) ||
+        bind_q4(e, &l->v, "model.language_model.layers.%u.self_attn.v_proj", i) ||
+        bind_q4(e, &l->gate, "model.language_model.layers.%u.self_attn.gate_proj", i) ||
+        bind_q4(e, &l->o, "model.language_model.layers.%u.self_attn.o_proj", i) ||
+        bind_q4(e, &l->mlp_gate, "model.language_model.layers.%u.mlp.gate_proj", i) ||
+        bind_q4(e, &l->mlp_up, "model.language_model.layers.%u.mlp.up_proj", i) ||
+        bind_q4(e, &l->mlp_down, "model.language_model.layers.%u.mlp.down_proj", i))
+      return -1;
+  }
+  return 0;
+}
+
+static int alloc_state(mg15_engine *e) {
+  mg15_graph *g = &e->g;
+  const mg15_config *c = &g->cfg;
+  uint32_t kv_dim = mg15_kv_dim(c);
+  uint32_t sliding_slots = mg15_sliding_slots(c, g->capacity, e->chunk);
+
+  int dummy = stage_buffer(64);
+  int io = stage_buffer((size_t)e->chunk * 4u);
+  int logits = stage_buffer((size_t)c->vocab * 2u);
+  int token = stage_buffer(4u);
+  if (dummy <= 0 || io <= 0 || logits <= 0 || token <= 0)
+    return EFAIL(e, "cannot allocate Muse Glimmer I/O buffers");
+  g->dummy = (uint32_t)dummy;
+  g->io_ids = (uint32_t)io;
+  g->logits = (uint32_t)logits;
+  g->token = (uint32_t)token;
+
+  for (uint32_t i = 0; i < c->layers; ++i) {
+    mg15_layer_handles *l = &g->layers[i];
+    l->slots = c->is_sliding[i] ? sliding_slots : g->capacity;
+    size_t bytes = (size_t)l->slots * kv_dim * 2u;
+    int kc = stage_buffer(bytes);
+    int vc = stage_buffer(bytes);
+    if (kc <= 0 || vc <= 0)
+      return EFAIL(e, "Muse Glimmer KV allocation failed at layer %u", i);
+    l->kc = (uint32_t)kc;
+    l->vc = (uint32_t)vc;
+  }
+
+  e->history = calloc(g->capacity, sizeof *e->history);
+  e->saved_logits = calloc(c->vocab, sizeof *e->saved_logits);
+  e->chunk_s = calloc(g->capacity, sizeof *e->chunk_s);
+  e->ops = calloc(MG15_MAX_OPS, sizeof *e->ops);
+  e->plan = calloc(MG15_MAX_OPS, sizeof *e->plan);
+  if (!e->history || !e->saved_logits || !e->chunk_s || !e->ops || !e->plan)
+    return EFAIL(e, "out of memory allocating Muse Glimmer state");
+  return 0;
+}
+
+static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
+                    uint32_t rows, int want_logits) {
+  if (e->failed)
+    return -1;
+  if (pos0 + rows > e->written)
+    e->written = pos0 + rows;
+  memcpy(stage_data(e->g.io_ids), ids, (size_t)rows * sizeof *ids);
+  uint32_t count = 0;
+  if (mg15_graph_build(&e->g, pos0, rows, want_logits, e->ops, MG15_MAX_OPS,
+                       &count)) {
+    e->failed = 1;
+    return -1;
+  }
+  if (qd_plan_ops(e->ops, count, e->plan)) {
+    e->failed = 1;
+    return EFAIL(e, "barrier planner failed on Muse Glimmer graph");
+  }
+  stage_truncate_ops(0u);
+  for (uint32_t i = 0; i < count; ++i) {
+    const qd_op *op = &e->ops[i];
+    const qd_signature *sig = qd_lookup(op->kernel);
+    if (!sig ||
+        stage_op_with_read_mask(op->kernel, op->buffers, op->count, op->params,
+                                op->groups[0], op->groups[1], op->groups[2],
+                                op->width, sig->byte_reads)) {
+      e->failed = 1;
+      return EFAIL(e, "cannot encode kernel %s", op->kernel);
+    }
+  }
+  double t = stage_run_mask(0u, count, e->plan);
+  if (t < 0.0) {
+    e->failed = 1;
+    return EFAIL(e, "Muse Glimmer GPU execution failed");
+  }
+  e->gpu_seconds += stage_gpu_seconds();
+  return 0;
+}
+
+static uint32_t ring_slots(const mg15_engine *e) {
+  uint32_t s = e->g.capacity;
+  for (uint32_t i = 0; i < e->g.cfg.layers; ++i)
+    if (e->g.cfg.is_sliding[i] && e->g.layers[i].slots < s)
+      s = e->g.layers[i].slots;
+  return s;
+}
+
+static uint32_t match_prefix(mg15_engine *e, const qd_engine_request *q,
+                             qd_engine_result *r) {
+  if (!q->reuse || !e->valid)
+    return 0;
+  uint32_t shared = 0;
+  while (shared < q->count && shared < e->valid &&
+         e->history[shared] == q->ids[shared])
+    ++shared;
+  r->shared = shared;
+  int exact = shared == q->count && e->saved_count == q->count;
+  uint32_t n = shared - (uint32_t)(shared == q->count && !exact);
+  uint32_t win = e->g.cfg.sliding_window;
+  uint32_t earliest = n >= win ? n - win + 1u : 0u;
+  uint32_t slots = ring_slots(e);
+  if (!n || earliest + slots < e->written)
+    return 0;
+  if (exact) {
+    memcpy(stage_data(e->g.logits), e->saved_logits,
+           (size_t)e->g.cfg.vocab * 2u);
+    *(uint32_t *)stage_data(e->g.token) = e->saved_token;
+  }
+  r->reuse_source = exact ? QD_REUSE_EXACT : QD_REUSE_LIVE;
+  r->reused = n;
+  return n;
+}
+
+static void reset_state(mg15_engine *e) {
+  e->valid = 0;
+  e->written = 0;
+  e->saved_count = 0;
+  e->saved_token = 0;
+}
+
+static int run_request(mg15_engine *e, const qd_engine_request *q,
+                       uint32_t *out_ids, qd_engine_result *r) {
+  memset(r, 0, sizeof *r);
+  if (e->failed)
+    return -1;
+  if (!q->count)
+    return EFAIL(e, "prompt must not be empty");
+  if (!qd_request_fits(e->g.capacity, q->count, q->max_tokens))
+    return EFAIL(e, "request (%u + %u) exceeds capacity %u", q->count,
+                 q->max_tokens, e->g.capacity);
+
+  int sampling = q->sampling && q->sampling->temperature > 0.0f;
+  if (sampling && qs_begin(&e->sampler, e->g.cfg.vocab, q->sampling))
+    return EFAIL(e, "invalid sampling parameters");
+
+  e->gpu_seconds = 0.0;
+  double t0 = now();
+  uint32_t reused = match_prefix(e, q, r);
+  if (!reused)
+    reset_state(e);
+  else if (reused < e->valid)
+    e->valid = reused;
+  if (reused < q->count)
+    e->saved_count = 0;
+  r->reset_s = now() - t0;
+
+  uint32_t chunks = 0;
+  if (reused < q->count) {
+    uint32_t pos = reused;
+    uint32_t split_i = 0;
+    while (pos < q->count) {
+      uint32_t left = q->count - pos;
+      uint32_t step = left < e->chunk ? left : e->chunk;
+      if (q->splits) {
+        while (split_i < q->split_count && q->splits[split_i] <= pos)
+          ++split_i;
+        if (split_i < q->split_count) {
+          uint32_t to_split = q->splits[split_i] - pos;
+          if (to_split < step)
+            step = to_split;
+        }
+      }
+      int last = (pos + step == q->count);
+      double tc = now();
+      if (run_step(e, q->ids + pos, pos, step, last))
+        return -1;
+      e->chunk_s[chunks++] = now() - tc;
+      memcpy(e->history + pos, q->ids + pos, (size_t)step * sizeof *q->ids);
+      pos += step;
+      e->valid = pos;
+      if (q->prefill_progress && q->prefill_progress(q->context, pos, q->count))
+        return EFAIL(e, "request cancelled");
+    }
+    e->saved_count = q->count;
+    e->saved_token = *(const uint32_t *)stage_data(e->g.token);
+    memcpy(e->saved_logits, stage_data(e->g.logits),
+           (size_t)e->g.cfg.vocab * 2u);
+  }
+  r->chunks = chunks;
+  r->chunk_seconds = e->chunk_s;
+
+  double prefill_gpu = e->gpu_seconds;
+  uint32_t pos = q->count;
+  uint32_t generated = 0;
+  double first_id_s = -1.0;
+  for (uint32_t step = 0; step < q->max_tokens; ++step) {
+    uint32_t tok = 0;
+    if (sampling) {
+      int64_t drawn = qs_draw(e->sampler, stage_data(e->g.logits), NULL);
+      if (drawn < 0)
+        return EFAIL(e, "sampling failed");
+      tok = (uint32_t)drawn;
+    } else {
+      tok = *(const uint32_t *)stage_data(e->g.token);
+    }
+    if (first_id_s < 0.0)
+      first_id_s = now() - t0;
+    int stop = 0;
+    if (q->emit && q->emit(q->context, &tok, 1u))
+      stop = 1;
+    if (out_ids)
+      out_ids[generated] = tok;
+    ++generated;
+    for (uint32_t s = 0; s < q->stop_count; ++s)
+      if (q->stops[s] == tok)
+        stop = 1;
+    if (sampling)
+      qs_record(e->sampler, tok);
+    if (stop || step + 1u == q->max_tokens)
+      break;
+    // Note: advancing past `pos` invalidates saved_logits at q->count.
+    e->saved_count = 0;
+    if (run_step(e, &tok, pos, 1u, 1))
+      return -1;
+    e->history[pos++] = tok;
+    e->valid = pos;
+  }
+  double t_end = now();
+  r->first_id_s = first_id_s >= 0.0 ? first_id_s : (t_end - t0);
+  r->decode_wall_s = generated > 1u ? (t_end - t0 - r->first_id_s) : 0.0;
+  r->decode_gpu_s = e->gpu_seconds - prefill_gpu;
+  r->generated = generated;
+  r->scratch_bytes = e->g.scratch.bytes;
+  r->bind_s = e->bind_s;
+  r->prewarm_s = e->prewarm_s;
+  return 0;
+}
+
+static int mg15_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
+                         uint32_t tokens, uint32_t *out, qd_engine_result *r) {
+  mg15_engine *e = (mg15_engine *)a;
+  qd_engine_request q = {
+      .ids = ids, .count = count, .max_tokens = tokens, .reuse = 0};
+  return run_request(e, &q, out, r);
+}
+
+static int mg15_stream(qd_adapter *a, const qd_engine_request *q,
+                       qd_engine_result *r) {
+  return run_request((mg15_engine *)a, q, NULL, r);
+}
+
+static int mg15_set_taps(qd_adapter *a, const uint32_t *layers, uint32_t count) {
+  mg15_engine *e = (mg15_engine *)a;
+  (void)layers;
+  if (!count) {
+    e->g.tap = 0;
+    return 0;
+  }
+  if (!e->tap_buf) {
+    int h = stage_buffer((size_t)e->g.cfg.layers * e->g.cfg.hidden * 2u);
+    if (h <= 0)
+      return EFAIL(e, "cannot allocate tap buffer");
+    e->tap_buf = (uint32_t)h;
+  }
+  e->g.tap = e->tap_buf;
+  return 0;
+}
+
+static const uint16_t *mg15_tap(const qd_adapter *a, uint32_t i, uint32_t *rows,
+                                uint32_t *width) {
+  const mg15_engine *e = (const mg15_engine *)a;
+  if (!e->g.tap || i != 0)
+    return NULL;
+  *rows = e->g.cfg.layers;
+  *width = e->g.cfg.hidden;
+  return stage_data(e->g.tap);
+}
+
+static const uint16_t *mg15_logits(const qd_adapter *a, uint32_t *count) {
+  const mg15_engine *e = (const mg15_engine *)a;
+  if (count)
+    *count = e->g.cfg.vocab;
+  return stage_data(e->g.logits);
+}
+
+static uint32_t mg15_logical_layers(const qd_adapter *a) {
+  return ((const mg15_engine *)a)->g.cfg.layers;
+}
+
+static void mg15_close(qd_adapter *a) {
+  mg15_engine *e = (mg15_engine *)a;
+  if (!e)
+    return;
+  qs_close(e->sampler);
+  qd_weights_free(e->weights);
+  if (e->opened)
+    stage_close();
+  qd_scratch_free(&e->g.scratch);
+  free(e->history);
+  free(e->saved_logits);
+  free(e->chunk_s);
+  free(e->ops);
+  free(e->plan);
+  free(e);
+}
+
+static qd_adapter *mg15_open(const char *directory, const char *metallib,
+                             const qd_engine_options *options, char *error,
+                             size_t error_size) {
+  if (options->depth || options->dflash_dir || options->batch_verify ||
+      options->copy_gram || options->vocab_limit || options->kv_cache_q4) {
+    fail_msg(error, error_size,
+             "Muse Glimmer 1.5: MTP, DFlash-2, copies, batched verification "
+             "and NVFP4 KV cache are not supported yet (use --kv-cache bf16)");
+    return NULL;
+  }
+  mg15_engine *e = calloc(1, sizeof *e);
+  if (!e) {
+    fail_msg(error, error_size, "out of memory");
+    return NULL;
+  }
+  e->options = *options;
+  e->chunk = options->chunk && options->chunk <= QD_MAX_CHUNK
+                 ? options->chunk
+                 : MG15_DEFAULT_CHUNK;
+  e->g.scratch.create = scratch_alloc_cb;
+  e->g.scratch.context = e;
+  e->g.scratch.lowest_handle = 1;
+  e->g.scratch.limit =
+      options->scratch_limit ? options->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
+
+  if (mg15_parse_config(directory, &e->g.cfg, e->g.error, sizeof e->g.error) ||
+      mg15_validate_checkpoint(directory, e->g.error, sizeof e->g.error)) {
+    fail_msg(error, error_size, "%s", e->g.error);
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  uint32_t limit = e->g.cfg.max_positions < QD_POSITION_LIMIT
+                       ? e->g.cfg.max_positions
+                       : QD_POSITION_LIMIT;
+  e->g.capacity = options->capacity ? options->capacity
+                                    : (limit < MG15_DEFAULT_CAPACITY
+                                           ? limit
+                                           : MG15_DEFAULT_CAPACITY);
+  if (e->g.capacity > limit) {
+    fail_msg(error, error_size, "capacity %u exceeds %u positions",
+             e->g.capacity, limit);
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  if (e->chunk > e->g.capacity)
+    e->chunk = e->g.capacity;
+
+  if (mg15_ops_register()) {
+    fail_msg(error, error_size, "cannot register Muse Glimmer kernels");
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  if (stage_open(metallib)) {
+    fail_msg(error, error_size, "%s", stage_open_error());
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  e->opened = 1;
+
+  double t0 = now();
+  // Reserve buffer 0 first so no valid buffer handle is 0 (0 marks absent).
+  if (stage_buffer(64) < 0) {
+    fail_msg(error, error_size, "cannot allocate initial stage buffer");
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  e->weights =
+      qd_weights_bind(directory, QD_BACKBONE, e->g.error, sizeof e->g.error);
+  if (!e->weights || bind_roles(e) || alloc_state(e)) {
+    fail_msg(error, error_size, "%s", e->g.error);
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  e->bind_s = now() - t0;
+
+  if (mg15_graph_prime(&e->g, e->chunk, e->ops, MG15_MAX_OPS)) {
+    fail_msg(error, error_size, "%s", e->g.error);
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  if (options->prewarm) {
+    double tp = now();
+    uint32_t nk = 0;
+    const char *const *kernels = mg15_ops_kernels(&nk);
+    if (stage_compile_pipelines(kernels, nk) || stage_warm_residency() < 0) {
+      fail_msg(error, error_size, "cannot compile Muse Glimmer pipelines");
+      mg15_close((qd_adapter *)e);
+      return NULL;
+    }
+    e->prewarm_s = now() - tp;
+  }
+  return (qd_adapter *)e;
+}
+
+static uint32_t mg15_capacity(const qd_adapter *a) {
+  return ((const mg15_engine *)a)->g.capacity;
+}
+
+static double mg15_warm(qd_adapter *a) {
+  return a ? stage_warm_residency() : -1.0;
+}
+
+static const char *mg15_error(const qd_adapter *a) {
+  return ((const mg15_engine *)a)->g.error;
+}
+
+static const char *mg15_draft_mode(const qd_adapter *a) {
+  (void)a;
+  return "plain";
+}
+
+const qd_adapter_ops qd_muse_glimmer_adapter_ops = {
+    .arch = QD_ARCH_MUSE_GLIMMER,
+    .name = "muse_glimmer",
+    .open = mg15_open,
+    .close = mg15_close,
+    .generate = mg15_generate,
+    .stream = mg15_stream,
+    .capacity = mg15_capacity,
+    .warm = mg15_warm,
+    .error = mg15_error,
+    .draft_mode = mg15_draft_mode,
+    .set_taps = mg15_set_taps,
+    .tap = mg15_tap,
+    .logits = mg15_logits,
+    .logical_layers = mg15_logical_layers,
+};

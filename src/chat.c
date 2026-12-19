@@ -812,6 +812,7 @@ static const qc_chat_ops *const k_chat_ops[QD_ARCH_COUNT] = {
     [QD_ARCH_QWEN35] = &qc_qwen35_chat_ops,
     [QD_ARCH_GEMMA4] = &qc_gemma4_chat_ops,
     [QD_ARCH_MISTRAL5] = &qc_mistral5_chat_ops,
+    [QD_ARCH_MUSE_GLIMMER] = &qc_muse_glimmer_chat_ops,
 };
 
 const qc_chat_ops *qc_chat_ops_for_format(int format) {

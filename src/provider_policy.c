@@ -141,6 +141,26 @@ static const qd_provider_policy k_policies[] = {
         .plain_top_k = 0u,
         .plain_presence = 0.0f,
     },
+    {
+        // Meta Muse Glimmer 1.5 (INT4 fractional_q4 text engine): sampling
+        // defaults from generation_config.json / model card (T=1.0, top_p=0.95,
+        // top_k=64), native effort names (low/medium/high/xhigh).
+        .arch = QD_ARCH_MUSE_GLIMMER,
+        .display_name = "Muse Glimmer 1.5",
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 65536,
+        .preserves_thinking_by_default = 1,
+        .native_effort_names = 1,
+        .think_temp = 1.0f,
+        .think_top_p = 0.95f,
+        .think_top_k = 64u,
+        .think_presence = 0.0f,
+        .plain_temp = 1.0f,
+        .plain_top_p = 0.95f,
+        .plain_top_k = 64u,
+        .plain_presence = 0.0f,
+    },
 };
 
 const qd_provider_policy *qd_provider_policy_for_arch(qd_arch arch) {

@@ -8,7 +8,8 @@
 int main(void) {
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
-                            QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5};
+                            QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
+                            QD_ARCH_MUSE_GLIMMER};
   for (size_t i = 0; i < sizeof arches / sizeof *arches; ++i) {
     const qd_provider_policy *by_arch = qd_provider_policy_for_arch(arches[i]);
     assert(!qd_provider_policy_missing(arches[i]));
@@ -72,6 +73,13 @@ int main(void) {
          qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS) && m5->preserves_thinking_by_default &&
          !m5->supports_reasoning_budget && !m5->accepts_truncate_thinking &&
          m5->media_kind == QD_MEDIA_IMAGES && !m5->supports_compact_tools);
+
+  const qd_provider_policy *mg = qd_provider_policy_for_arch(QD_ARCH_MUSE_GLIMMER);
+  assert(!qd_policy_has(mg, QD_CAP_NVFP4) && !qd_policy_has(mg, QD_CAP_MTP) &&
+         !mg->auto_drafts && !mg->supports_tuning && mg->native_effort_names &&
+         mg->preserves_thinking_by_default && mg->default_chunk == 2048);
+  assert(qd_policy_has(mg, QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE));
+  assert(mg->think_temp == 1.0f && mg->think_top_p == 0.95f && mg->think_top_k == 64u);
 
   puts("provider_policy_test: all checks passed");
   return 0;

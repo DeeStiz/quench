@@ -103,6 +103,18 @@ static const qd_model_family k_families[] = {
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },
+    {
+        // Meta Muse Glimmer 1.5 (30B dense multimodal): native fractional_q4
+        // (INT4 gs=256) text engine; vision and DFlash-2 are separate follow-ups.
+        .arch = QD_ARCH_MUSE_GLIMMER,
+        .name = "muse_glimmer",
+        .display_name = "Muse Glimmer 1.5",
+        MATCHES({"muse_glimmer", "muse_glimmer_text"},
+                {"muse_glimmer_text", QD_ABSENT}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+                        QD_CAP_REUSE,
+        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
+    },
 };
 
 // Checkpoints that reuse a family's tokenizer and chat format but run on

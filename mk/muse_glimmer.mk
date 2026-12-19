@@ -1,0 +1,21 @@
+# Muse Glimmer 1.5 text tower (fractional_q4 packed INT4, group_size 256).
+ENGINE_SOURCES += src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer.c
+STAGE_AIR += build/muse_glimmer.air
+
+MUSE_GLIMMER_MODEL ?= $(HOME)/models/Muse-Glimmer-1.5-30B-INT4
+
+build/muse_glimmer_config_test: $(OBJ)/tests/muse_glimmer_config_test.o \
+    $(OBJ)/src/muse_glimmer_config.o $(OBJ)/src/muse_glimmer_graph.o \
+    $(OBJ)/src/scratch_pool.o $(OBJ)/src/decode_graph.o $(OBJ)/src/checkpoint.o Makefile | build
+	$(CC) $(LDFLAGS) $(filter-out Makefile,$^) $(JSON_LIBS) -lm -o $@
+
+.PHONY: muse-glimmer-config-test muse-glimmer-tokenizer-test muse-glimmer-chat-test
+muse-glimmer-config-test: build/muse_glimmer_config_test
+	./build/muse_glimmer_config_test
+portable-test: muse-glimmer-config-test
+
+muse-glimmer-tokenizer-test: build/tokenizer_cli
+	$(PYTHON) tests/muse_glimmer_tokenizer_test.py "$(MUSE_GLIMMER_MODEL)" build/tokenizer_cli
+
+muse-glimmer-chat-test: build/chat_cli build/tokenizer_cli
+	$(PYTHON) tests/muse_glimmer_chat_test.py "$(MUSE_GLIMMER_MODEL)" build/chat_cli

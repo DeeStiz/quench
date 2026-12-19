@@ -187,7 +187,7 @@ static void default_capacity(void) {
   static const uint32_t families[] = {0, 9, 10, 11};
   static const qd_arch archs[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
                                   QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
-                                  QD_ARCH_UNKNOWN};
+                                  QD_ARCH_MUSE_GLIMMER, QD_ARCH_UNKNOWN};
   unsigned checked = 0, long_context = 0;
   for (size_t w = 0; w < sizeof weights / sizeof *weights; ++w) {
     // Two shards, as tune_device.m summed every *.safetensors in the folder.
