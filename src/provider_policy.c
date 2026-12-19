@@ -147,6 +147,7 @@ static const qd_provider_policy k_policies[] = {
         // top_k=64), native effort names (low/medium/high/xhigh).
         .arch = QD_ARCH_MUSE_GLIMMER,
         .display_name = "Muse Glimmer 1.5",
+        .prefill_progress_sse = 1,
         .media_label = "images",
         .default_chunk = 2048,
         .default_capacity = 65536,

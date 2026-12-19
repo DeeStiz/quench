@@ -301,6 +301,41 @@ opportunity for a hit. A fresh run took 168.84 s against the previous
 draws and 349,831 reused positions matched. Copying checkpoints took
 54 ms compared with 48 ms.
 
+## Cancelling a long prompt
+
+Send the first recorded 15,278-token xhigh request to a fresh HTTP
+server with BF16 KV, DFlash-2 capped at five rows, 2,048-token prompt
+chunks, early marks and 2 GiB of host parking. Use the same model
+revisions and sampling as [the replay](#how-to-read-the-timings).
+After the initial assistant role event, wait for the indicated delay
+and reset the connection. Immediately send a second streaming xhigh
+request. Measure from that submission to its first nonempty delta.
+The server stays loaded across the two requests.
+
+| Second request | Delay before reset | b9779fd | With disconnect checks | Reused on the new build |
+| --- | ---: | ---: | ---: | ---: |
+| New 147-token question | 0.5 s | 20.06 s | 1.98 s | 30 |
+| Same prompt | 0.5 s | 20.46 s | 20.32 s | 2,048 |
+| Same prompt | 7 s | 14.31 s | 14.60 s | 6,144 |
+
+The first row averages two fresh servers per build in opposite orders.
+The retries have one measurement per build and delay. With a 32-token
+output limit the streamed text and finish reason matched within
+each pair. The old build finished the abandoned prompt and then reused
+all of it on an exact retry. Checking the connection between chunks
+frees the engine for other requests. Keeping a completed chunk in spare
+memory avoids repeating that work on an immediate retry. A reset can
+still arrive during a chunk, and a graceful disconnect can remain
+undetected until a write fails.
+
+A separate HTTP test finished a 5,552-token prompt after the client
+closed its write side. Resetting a different request stopped it at
+4,096 of 10,145 input positions. The original prompt still reused
+5,552 positions and returned the same output. The interrupted prompt
+then resumed at 4,096. Each server planned 17.23 GiB at the 131,072-token
+capacity used for the recording. Thermal state was fair and
+pressure normal at the sample points with no increase in swapouts.
+
 ## Distributing short verification batches
 
 With three or four target rows, one SIMD group now handles a single
