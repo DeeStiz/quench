@@ -29,6 +29,10 @@ on the reasoning budget. To check the active Glimmer entry in
 set to `dflash2`, `quench.dflash_max_rows` set to 5 and `quench.kv_cache`
 set to `bf16`.
 
+See [DFlash-2 on the same build](muse-glimmer-performance.md#dflash-2-on-the-same-build)
+for an on/off comparison. On the recorded 12-request xhigh path on
+54e3dca, it reduced model request time from 232.95 to 166.98 seconds.
+
 Use [follow-up timings](muse-glimmer-performance.md) for changes on
 the recorded OpenCode conversation. The tables below document earlier
 builds and individual experiments. Their speeds depend on prompt length,
@@ -239,6 +243,45 @@ are tautological here. A change in acceptance between consecutive callbacks
 counts the match at the earlier position. New proposals start at the next one.
 Run `tests/muse_glimmer_replay_gpu.py "$MODEL"` with the project interpreter
 in a coordinated GPU window to check replacements, reuse and input validation.
+
+### Comparing sampled runs
+
+For an assisted versus plain comparison use the same checkout, checkpoint,
+prompt bodies, output IDs and seeds. Capture the model revisions and check
+the active build and options for each run. The example uses the context
+hook's recorded requests. Keep the four output logs private. After pausing
+consumers and draining the server, run the following in one exclusive
+benchmark window with the project interpreter.
+
+```sh
+set -eu
+MODEL="$HOME/models/Muse-Glimmer-1.5-30B-INT4"
+DRAFT="$MODEL-assistant"
+replay_glimmer() {
+  python3.15 tools/glimmer_replay.py "$MODEL" "$TRACE" --follow-output \
+    --capacity 131072 --early-mark --compact-tools "$@"
+}
+replay_glimmer > "$OUT/plain1.jsonl"
+replay_glimmer --dflash "$DRAFT" --dflash-max-rows 5 > "$OUT/draft1.jsonl"
+replay_glimmer --dflash "$DRAFT" --dflash-max-rows 5 > "$OUT/draft2.jsonl"
+replay_glimmer > "$OUT/plain2.jsonl"
+```
+
+The comparison itself needs neither the GPU nor a model.
+
+```sh
+python3.15 tools/glimmer_compare.py "$OUT/plain1.jsonl" "$OUT/draft1.jsonl" \
+  "$OUT/draft2.jsonl" "$OUT/plain2.jsonl"
+```
+
+Results appear in argument order. The tool requires matching header
+hashes and sampling, complete recordings, identical reuse lengths and
+every target draw. Proposal counts can change. Compare prompt reductions
+or changes to reuse separately because they change the work. Check the
+reported thermal, pressure and swap samples before interpreting times.
+The comparison cannot establish model provenance, tool correctness or
+quality on a fresh session. Run `make muse-glimmer-compare-test` for the
+model-free checks.
 
 ### Optional OpenCode context hook
 

@@ -175,4 +175,6 @@ tests/muse_glimmer_park_test.c
 src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c
+tools/glimmer_compare.py
+tests/glimmer_compare_test.py
 mk/muse_glimmer.mk

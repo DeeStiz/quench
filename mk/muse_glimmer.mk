@@ -26,3 +26,8 @@ muse-glimmer-park-test: build/muse_glimmer_park_test
 build/muse_glimmer_park_test: $(OBJ)/tests/muse_glimmer_park_test.o $(OBJ)/src/muse_glimmer_park.o
 	$(CC) $(LDFLAGS) $^ -o $@
 portable-test: muse-glimmer-park-test
+
+.PHONY: muse-glimmer-compare-test
+muse-glimmer-compare-test:
+	$(PYTHON) tests/glimmer_compare_test.py
+portable-test: muse-glimmer-compare-test
