@@ -194,7 +194,7 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
     return qt_fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens", path);
   }
   t->hf_nfc = nfc == QT_HF_NFC_LETTERS ? QT_HF_NFC_LETTERS : nfc == QT_HF_NFC_MARKS ? QT_HF_NFC_MARKS : QT_HF_NFC_NONE;
-  t->ignore_merges = (qt_quirks(t) & QD_TOK_NEMOTRON_H) &&
+  t->ignore_merges = ((qt_quirks(t) & (QD_TOK_NEMOTRON_H | QD_TOK_IGNORE_MERGES)) != 0) &&
                       json_is_true(json_object_get(model, "ignore_merges"));
   t->base = base_max;
   t->vocab = max_id;
@@ -286,8 +286,19 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
   free(by_id);
   free(is_raw);
 
-  // For NFC tokenizers, exact lookup also serves the large music-token alphabet.
-  if (t->hf_nfc && t->special_count) {
+  // For NFC tokenizers (and large angle-bracket special sets such as Muse
+  // Glimmer's 2,048 added tokens), build a hash table for O(1) lookup.
+  int all_angle = t->hf_nfc != 0;
+  if (!all_angle && t->special_count > 64) {
+    all_angle = 1;
+    for (size_t j = 0; j < t->special_count && all_angle; ++j) {
+      size_t n;
+      const uint8_t *name = qt_bytes(t, t->special_ids[j], &n);
+      if (!name || n < 3 || name[0] != '<' || memchr(name, '>', n) != name + n - 1)
+        all_angle = 0;
+    }
+  }
+  if (all_angle && t->special_count) {
     uint32_t cap = 1;
     while (cap / 2 < t->special_count)
       cap *= 2;

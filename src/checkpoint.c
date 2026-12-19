@@ -150,6 +150,9 @@ static int classify(context *x, const char *name) {
     return QD_MTP;
   // Qwen towers and Unified Gemma projections live outside the text backbone.
   if (!strncmp(name, "model.visual.", 13) ||
+      !strncmp(name, "model.vision_tower.", 19) ||
+      !strncmp(name, "model.vision_adapter.", 21) ||
+      !strncmp(name, "model.vision_projection.", 24) ||
       !strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
       !strncmp(name, "embed_vision.", 13))
     return QD_VISION;
@@ -282,6 +285,7 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
     return bad(x, "out of memory indexing tensors");
   const char *dtype = json_string_value(json_object_get(tensor, "dtype"));
   uint8_t type = !strcmp(dtype, "BF16") ? QD_TYPE_BF16
+                 : !strcmp(dtype, "F16") ? QD_TYPE_F16
                  : !strcmp(dtype, "I64") ? QD_TYPE_I64
                  : !strcmp(dtype, "U32") ? QD_TYPE_U32
                  : !strcmp(dtype, "F32") ? QD_TYPE_F32

@@ -146,3 +146,12 @@ src/park_store.c
 src/park_store.h
 tests/park_store_test.c
 mk/park_store.mk
+# Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
+src/muse_glimmer_config.c
+src/muse_glimmer_config.h
+src/muse_glimmer_graph.c
+src/muse_glimmer_graph.h
+src/plan_muse_glimmer.c
+src/chat_muse_glimmer.c
+tests/muse_glimmer_config_test.c
+mk/muse_glimmer.mk

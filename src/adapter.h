@@ -67,6 +67,7 @@ extern const qd_adapter_ops qd_nemotron_h_adapter_ops;
 extern const qd_adapter_ops qd_qwen35_adapter_ops;
 extern const qd_adapter_ops qd_gemma4_adapter_ops;
 extern const qd_adapter_ops qd_mistral5_adapter_ops;
+extern const qd_adapter_ops qd_muse_glimmer_adapter_ops;
 
 // The engine for a family, or NULL when this build has none.
 const qd_adapter_ops *qd_adapter_for_arch(qd_arch arch);

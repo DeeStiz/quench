@@ -26,7 +26,7 @@ enum { QD_BACKBONE, QD_MTP, QD_PLE, QD_VISION, QD_AUDIO, QD_COMPONENTS };
 // Typed layouts consumed directly by the native readers. Other supported
 // formats still pass through the generic checkpoint index.
 enum { QD_TYPE_OTHER, QD_TYPE_BF16, QD_TYPE_I64, QD_TYPE_U32, QD_TYPE_F32,
-       QD_TYPE_U8, QD_TYPE_E4M3 };
+       QD_TYPE_U8, QD_TYPE_E4M3, QD_TYPE_F16 };
 
 typedef struct {
   char *name;

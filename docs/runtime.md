@@ -8,7 +8,7 @@ This table is the canonical list of what Quench supports today—separate from w
 
 For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Family detection ([`src/model_family.c`](../src/model_family.c)) reads `config.json` (or `params.json` for Mistral consolidated checkpoints) and matches `model_type` names exactly. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
 
-### Chat / LLM adapters (six families)
+### Chat / LLM adapters (seven families)
 
 | Adapter | Example checkpoints | Fixed IDs | Chat & modalities | State and drafting |
 | --- | --- | --- | --- | --- |
@@ -19,6 +19,7 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 | [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Plain `0.8B`/`4B` 4-bit, [Sandflow Dust 9B](server.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](sabi.md) | Greedy, ACE or Sabi LoopRes | Text including Sabi, [inline images](server.md#image-input) on plain checkpoints (and Dust 9B), no ACE or tools | BF16 KV, BF16 and [packed MLX affine weights](server.md#qwen35-text-chat), restricted heads and hidden taps; no reuse, parking or drafts |
 | [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on, tools](nemochonk.md#chat-server); text only | BF16 KV, one live prefix and one [prompt checkpoint](nemochonk.md#prefix-reuse); no parking or drafts. Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
 | [Gemma 4](google-models.md) | `gemma-4-12B-it-4bit`, `gemma-4-26b-a4b-it-4bit`; `gemma-4-31b-it-4bit` config/kernel-tested only | Greedy, optional copy drafts | Text, thinking, sampling, tools, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | BF16 KV with local rings and GQA-grouped global/sliding decode. Live text prefix reuse, bounded host-RAM parking, repetition-loop guard, 8-token copy drafts by default in server |
+| [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4` | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 zero-copy weights, BF16 KV with 2,048-position sliding rings, live prefix reuse; no parking or drafts |
 
 ### Non-LLM models and lanes
 
@@ -34,13 +35,13 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 | Speech (standalone) | [Fish Speech S2 Pro & Fish Realtime1-Mini-Thinker](speech.md) | `build/quench-speech` only | Optional ONNX (S2 Pro, CPU) or native Realtime1-Mini-Thinker (CPU default, `--metal` exclusive GPU window) |
 | Music (standalone) | [ACE-Music-V1-Flash](ace-music.md) | `build/quench-music`, `build/quench-dit`, `build/quench-decode` | Metal 4 shared stage session (`--fast-dit` and `--fast-decoder` opt-in); no server endpoint |
 
-Qwen4, Inkling-2 and Nemotron-H have BF16 and NVFP4 KV paths. Qwen3.5, Gemma 4 and NemoChonk reject NVFP4. Qwen3.5 and NemoChonk reject all drafting. Gemma 4 supports copies only. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
+Qwen4, Inkling-2 and Nemotron-H have BF16 and NVFP4 KV paths. Qwen3.5, Gemma 4, NemoChonk and Muse Glimmer 1.5 reject NVFP4. Qwen3.5, NemoChonk and Muse Glimmer 1.5 reject all drafting. Gemma 4 supports copies only. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 
 For [DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.
 
 ## Modular architecture
 
-All six LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
+All seven LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
 
 ```text
                 ┌───────────────────────────────────────────────────────┐
@@ -55,10 +56,10 @@ All six LLM providers share the same layered layout: table-driven server policy,
 │  & validation, keyed by family      │   │  reasoning & token loop guards      │
 └─────────────────────────────────────┘   └──────────────────────────┬──────────┘
                                                                      │
-  ┌─────────────┬──────────────┬─────────────┬─────────────┬─────────┴───┬──────────────┐
-  ▼             ▼              ▼             ▼             ▼             ▼              │
-chat_qwen4  chat_inkling2  chat_nemotron  chat_qwen35  chat_gemma4  chat_mistral5       │
-  └─────────────┴──────────────┴─────────────┴─────────────┴─────────────┘              │
+  ┌─────────────┬──────────────┬─────────────┬─────────────┬─────────┴───┬──────────────┬───────────────┐
+  ▼             ▼              ▼             ▼             ▼             ▼              ▼               │
+chat_qwen4  chat_inkling2  chat_nemotron  chat_qwen35  chat_gemma4  chat_mistral5  chat_muse_glimmer    │
+  └─────────────┴──────────────┴─────────────┴─────────────┴─────────────┴──────────────┬───────────────┘
                                        │                                                │
 ┌──────────────────────────────────┐   │   ┌─────────────────────────────────────────┐  │
 │        vision_adapter.c          │   │   │              tokenizer.c                │  │
@@ -76,16 +77,16 @@ chat_qwen4  chat_inkling2  chat_nemotron  chat_qwen35  chat_gemma4  chat_mistral
 │                vocabulary · quant_decode                                              │
 └──────────────────────────────────────┬────────────────────────────────────────────────┘
                                        │  mk/<provider>.mk
-  ┌─────────────┬──────────────┬───────┴─────┬─────────────┬─────────────┬──────────────┐
-  ▼             ▼              ▼             ▼             ▼             ▼              │
-  Qwen4     Inkling-2      Nemotron-H     Qwen3.5       Gemma 4     NemoChonk           │
- qwen4.mk  inkling2.mk   nemotron_h.mk   qwen35.mk     gemma4.mk   nemochonk.mk         │
-├─────────┼─────────────┼──────────────┼─────────────┼─────────────┼──────────────┤     │
-│ple, park│config, park │config, park  │config, ops  │config, moe  │config, prefix│     │
-│engine,  │inkling2.c,  │nemotron_h.c, │qwen35.c,    │park, vit,   │nemochonk.c,  │     │
-│decode_*,│graph, dspark│graph         │forward      │gemma4.c     │graph, gdp,   │     │
-│dflash   │             │              │             │             │attn, moe, res│     │
-└─────────┴─────────────┴──────────────┴─────────────┴─────────────┴──────────────┘     │
+  ┌─────────────┬──────────────┬───────┴─────┬─────────────┬─────────────┬──────────────┬───────────────┐
+  ▼             ▼              ▼             ▼             ▼             ▼              ▼               │
+  Qwen4     Inkling-2      Nemotron-H     Qwen3.5       Gemma 4     NemoChonk      Muse Glimmer 1.5     │
+ qwen4.mk  inkling2.mk   nemotron_h.mk   qwen35.mk     gemma4.mk   nemochonk.mk   muse_glimmer.mk       │
+├─────────┼─────────────┼──────────────┼─────────────┼─────────────┼──────────────┼───────────────┤     │
+│ple, park│config, park │config, park  │config, ops  │config, moe  │config, prefix│config, graph  │     │
+│engine,  │inkling2.c,  │nemotron_h.c, │qwen35.c,    │park, vit,   │nemochonk.c,  │muse_glimmer.c,│     │
+│decode_*,│graph, dspark│graph         │forward      │gemma4.c     │graph, gdp,   │.metal         │     │
+│dflash   │             │              │             │             │attn, moe, res│               │     │
+└─────────┴─────────────┴──────────────┴─────────────┴─────────────┴──────────────┴───────────────┘     │
 
 Server extensions (mk/server_lanes.mk, mk/server_queue.mk, mk/server_plan.mk, mk/embed.mk):
   server_lanes.c (GPU budget + FIFO coordinator across LLM, Image & Video lanes)
@@ -110,6 +111,7 @@ Standalone CLIs & apps (reuse tokenizer + checkpoint + stage_session):
 | Qwen3.5 | [`mk/qwen35.mk`](../mk/qwen35.mk) | [`src/qwen35_config.c`](../src/qwen35_config.c) | Live prefix reuse only | [`src/qwen35.c`](../src/qwen35.c), `qwen35_ops.c` | [`src/chat_qwen35.c`](../src/chat_qwen35.c) |
 | Mistral 5 NemoChonk | [`mk/nemochonk.mk`](../mk/nemochonk.mk) | [`src/mistral5_config.c`](../src/mistral5_config.c) | [`src/nemochonk_prefix.c`](../src/nemochonk_prefix.c) (prompt snapshot only) | [`src/nemochonk.c`](../src/nemochonk.c), `nemochonk_graph.c`, `nemochonk_{gdp,attn,moe,residual}.c` | [`src/chat_mistral5.c`](../src/chat_mistral5.c) |
 | Gemma 4 | [`mk/gemma4.mk`](../mk/gemma4.mk) | [`src/gemma4_config.c`](../src/gemma4_config.c) | [`src/gemma4_park.c`](../src/gemma4_park.c) | [`src/gemma4.c`](../src/gemma4.c), `gemma4_moe.c`, `gemma4_vit.c` | [`src/chat_gemma4.c`](../src/chat_gemma4.c) |
+| Muse Glimmer 1.5 | [`mk/muse_glimmer.mk`](../mk/muse_glimmer.mk) | [`src/muse_glimmer_config.c`](../src/muse_glimmer_config.c) | Live prefix reuse only | [`src/muse_glimmer.c`](../src/muse_glimmer.c), `muse_glimmer_graph.c`, `muse_glimmer.metal` | [`src/chat_muse_glimmer.c`](../src/chat_muse_glimmer.c) |
 
 ## Adding a model
 
@@ -162,7 +164,7 @@ mkdir -p build && clang -std=c23 -Wall -Wextra -Wconversion -Iinclude tests/stdb
 #### Host dependencies and conventions
 
 - **Tokenization.** `src/tokenizer.c` owns core tables, Unicode/NFC helpers and tiktoken loading; `src/tokenizer_hf.c` owns Hugging Face ByteLevel and Gemma 4 BPE tokenizers; `src/tokenizer_tekken.c` owns Mistral's `tekken.json` tokenizer. Hugging Face NFC normalization uses CoreFoundation on Apple platforms. The non-Apple path rejects non-ASCII spans requiring NFC. Qwen4 does not use this normalization.
-- **Chat and provider policy.** `src/chat.c` provides shared JSON, loop-guard and stream primitives and dispatches per-architecture rendering/parsing via `qc_chat_ops` to `src/chat_qwen4.c`, `src/chat_inkling2.c`, `src/chat_nemotron_h.c`, `src/chat_qwen35.c`, `src/chat_gemma4.c` and `src/chat_mistral5.c`. Family detection, capabilities and tokenizer quirks live in `src/model_family.c`; server-side per-family defaults and protocol flags live in the table-driven `src/provider_policy.c`, and `quench-generate`'s draft defaults in `src/generate_options.c`, rather than inline branches in `src/server_main.c` or `src/generate_main.c`. Each LLM provider registers its sources, shaders and CPU tests in its own `mk/<provider>.mk` fragment (`mk/qwen4.mk`, `mk/inkling2.mk`, `mk/nemotron_h.mk`, `mk/qwen35.mk`, `mk/gemma4.mk`, `mk/nemochonk.mk`).
+- **Chat and provider policy.** `src/chat.c` provides shared JSON, loop-guard and stream primitives and dispatches per-architecture rendering/parsing via `qc_chat_ops` to `src/chat_qwen4.c`, `src/chat_inkling2.c`, `src/chat_nemotron_h.c`, `src/chat_qwen35.c`, `src/chat_gemma4.c`, `src/chat_mistral5.c` and `src/chat_muse_glimmer.c`. Family detection, capabilities and tokenizer quirks live in `src/model_family.c`; server-side per-family defaults and protocol flags live in the table-driven `src/provider_policy.c`, and `quench-generate`'s draft defaults in `src/generate_options.c`, rather than inline branches in `src/server_main.c` or `src/generate_main.c`. Each LLM provider registers its sources, shaders and CPU tests in its own `mk/<provider>.mk` fragment (`mk/qwen4.mk`, `mk/inkling2.mk`, `mk/nemotron_h.mk`, `mk/qwen35.mk`, `mk/gemma4.mk`, `mk/nemochonk.mk`, `mk/muse_glimmer.mk`).
 - **Multi-lane media and embedding serving.** `mk/server_lanes.mk` adds `src/server_lanes.c` (GPU budget coordinator across `QL_LANE_LLM`, `QL_LANE_IMAGE`, `QL_LANE_VIDEO`) and `src/server_media.c` (`dlopen` loaders for `quench_image_lane.dylib` and `quench_voice_lane.dylib`, CoreGraphics/ImageIO I2V normalization, multipart/base64 helpers and `quench-media` subprocess execution). `mk/embed.mk` adds `src/embed.c` and `src/server_embed.c` (`quench_embed_lane.dylib` for LiteRT-LM/Core AI). This keeps `libmlxc`, `libonnxruntime`, `libstable-diffusion` and LiteRT-LM decoupled from `quench-server`.
 - **Request queue and protocol adapters.** `mk/server_queue.mk` adds `src/server_queue.c`: chat and model-load requests wait for the engine first come, first served within a client and in turns across clients, with depth and wait limits ([rules](server.md#request-queue)). The queue logic takes the time as an argument and is tested without a server (`make server-queue-test`); `build/quench-server-stub` links `src/server_main.c` with a scripted engine for HTTP tests without a model. `mk/api_anthropic.mk` adds `src/api_anthropic.c`, translating `POST /v1/messages` over the same pipeline (`make api-anthropic-test`, `make anthropic-http-test`). `mk/park_store.mk` adds `src/park_store.c`, a standalone pure-C23 `F_NOCACHE` content-addressed blob store with SHA-256 integrity and LRU eviction (`make park-store-test`) ready for per-adapter persistent-parking hooks (not yet wired into the five adapter parkers).
 - **JSON and HTTP/TLS:** Use a small C JSON parser for configs, safetensors headers, and tool schemas; in Phase 2, use Apple’s `Foundation`/`NSURLSession` (already reachable via the Objective-C bridge) or system `libcurl` for Hub range requests and downloads.

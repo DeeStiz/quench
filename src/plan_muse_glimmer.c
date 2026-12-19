@@ -1,0 +1,91 @@
+// Memory plan for Muse Glimmer 1.5 (fractional_q4 packed INT4 text engine).
+// Weights come from the shared untyped binder (zero-copy mmap for packed,
+// scale, offset tensors; aligned copies for unaligned 1D BF16 norms); KV and
+// sliding rings match src/muse_glimmer.c; scratch runs mg15_graph_prime on a
+// counting pool.
+#include "model_plan_internal.h"
+#include "muse_glimmer_config.h"
+#include "muse_glimmer_graph.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+
+static int weights(const qd_plan_source *s, const qd_plan_settings *o,
+                   qd_memory_plan *p, char *error, size_t size) {
+  (void)o;
+  qd_bind_bytes b;
+  // typed = 0 keeps fractional_q4 weight_packed/weight_scale/weight_offset
+  // zero-copy even when a shard-3 tensor starts at offset % 16 == 8.
+  if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  p->weights = b.total;
+  p->weight_copies = b.copies;
+  p->weight_duplicates = b.duplicates;
+  p->largest_buffer = b.largest;
+  p->weight_buffers = b.buffers;
+  return 0;
+}
+
+static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
+                   qd_memory_plan *p, char *error, size_t size) {
+  mg15_config c;
+  if (mg15_parse_config(s->directory, &c, error, size))
+    return -1;
+  if (o->nvfp4) {
+    snprintf(error, size, "Muse Glimmer 1.5 requires --kv-cache bf16");
+    return -1;
+  }
+  uint32_t max_cap =
+      c.max_positions < QD_ENGINE_MAX_CAPACITY ? c.max_positions
+                                             : QD_ENGINE_MAX_CAPACITY;
+  p->max_capacity = max_cap;
+  uint32_t cap = o->capacity;
+  uint32_t chunk = o->chunk < cap ? o->chunk : cap;
+  uint32_t kv_dim = mg15_kv_dim(&c);
+  uint32_t sliding = mg15_sliding_layers(&c);
+  uint32_t global = c.layers - sliding;
+  uint32_t slots = mg15_sliding_slots(&c, cap, chunk);
+  uint64_t global_kv = qd_pg((uint64_t)cap * kv_dim * 2u);
+  uint64_t sliding_kv = qd_pg((uint64_t)slots * kv_dim * 2u);
+  p->kv = 2ull * global * global_kv;
+  p->state = 2ull * sliding * sliding_kv;
+  p->per_position = 2ull * global * kv_dim * 2u +
+                    (cap < (uint64_t)c.sliding_window + chunk - 1u
+                         ? 2ull * sliding * kv_dim * 2u
+                         : 0u);
+  p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(global_kv, sliding_kv));
+  // Fixed I/O buffers: io_ids, logits, token, dummy.
+  uint64_t io = qd_pg((uint64_t)chunk * 4u) + qd_pg((uint64_t)c.vocab * 2u) +
+                qd_pg(4u) + qd_pg(64u);
+  p->state += io;
+
+  mg15_graph *g = calloc(1, sizeof *g);
+  qd_op *ops = calloc(MG15_MAX_OPS, sizeof *ops);
+  if (!g || !ops) {
+    free(g), free(ops);
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  g->cfg = c;
+  g->capacity = cap;
+  g->dummy = g->io_ids = g->logits = g->token = QD_PLAN_HANDLE;
+  qd_plan_counter counter = {0};
+  g->scratch = qd_plan_pool(&counter, 0);
+  int st = mg15_graph_prime(g, chunk, ops, MG15_MAX_OPS);
+  if (st)
+    snprintf(error, size, "%s", g->error);
+  else
+    qd_plan_take_scratch(p, &g->scratch, &counter);
+  qd_scratch_free(&g->scratch);
+  free(ops);
+  free(g);
+  return st;
+}
+
+static int validate(const char *directory, char *error, size_t size) {
+  return mg15_validate_checkpoint(directory, error, size);
+}
+
+const qd_family_planner qd_plan_muse_glimmer = {weights, runtime, validate};

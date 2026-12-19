@@ -2,14 +2,14 @@
 
 Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
 
-[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Modular layout](docs/runtime.md#modular-architecture) · [Supported models](docs/runtime.md#running-a-model) · [Gemma 4](docs/google-models.md) · [Mistral 5 NemoChonk](docs/nemochonk.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
+[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Modular layout](docs/runtime.md#modular-architecture) · [Supported models](docs/runtime.md#running-a-model) · [Gemma 4](docs/google-models.md) · [Mistral 5 NemoChonk](docs/nemochonk.md) · [Muse Glimmer 1.5](docs/muse-glimmer.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
-| Stream chat, reasoning, tools, images, voice and video | [`build/quench-server`](docs/server.md) | Unified multi-lane OpenAI-compatible server across six LLM adapters (Qwen4, Inkling-2-Loop, Nemotron-H, Qwen3.5, [Gemma 4 12B Unified & 26B-A4B MoE](docs/google-models.md), [Mistral 5 NemoChonk](docs/nemochonk.md)) plus optional image (`flux2-klein` up to 2K + edits via `quench_image_lane.dylib`), voice (`supertonic` TTS and `qwen3-asr` ASR on CPU/ONNX, [`qwen3-tts`](docs/qwen3-tts.md) voice-cloning TTS on Metal, via `quench_voice_lane.dylib`), video (`ltx-2.5` with quality presets, `image_b64` I2V and one-shot `init_image` via `quench-media`), Decision (`/v1/systemone`) and embeddings (`/v1/embeddings`). Coordinates GPU lanes under `--gpu-budget-gib` and exposes `GET /v1/quench/progress/:id`. |
+| Stream chat, reasoning, tools, images, voice and video | [`build/quench-server`](docs/server.md) | Unified multi-lane OpenAI-compatible server across seven LLM adapters (Qwen4, Inkling-2-Loop, Nemotron-H, Qwen3.5, [Gemma 4 12B Unified & 26B-A4B MoE](docs/google-models.md), [Mistral 5 NemoChonk](docs/nemochonk.md), [Muse Glimmer 1.5](docs/muse-glimmer.md)) plus optional image (`flux2-klein` up to 2K + edits via `quench_image_lane.dylib`), voice (`supertonic` TTS and `qwen3-asr` ASR on CPU/ONNX, [`qwen3-tts`](docs/qwen3-tts.md) voice-cloning TTS on Metal, via `quench_voice_lane.dylib`), video (`ltx-2.5` with quality presets, `image_b64` I2V and one-shot `init_image` via `quench-media`), Decision (`/v1/systemone`) and embeddings (`/v1/embeddings`). Coordinates GPU lanes under `--gpu-budget-gib` and exposes `GET /v1/quench/progress/:id`. |
 | [Embed text for local search](docs/server.md#local-text-embeddings) | `POST /v1/embeddings` | Optional EmbeddingGemma 2 through LiteRT-LM and Apple Core AI |
 | [Classify evidence and score options](docs/decision.md) | `build/quench-decision` or `POST /v1/systemone` | Nemotron 3.5 Decision 8B NVFP4 on Metal or CPU |
-| Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All six chat adapters. Drafting and cache options depend on the adapter. |
+| Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All seven chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
 | Check whether a model runs here | [`build/quench check MODEL`](docs/memory-planning.md) | Family, capabilities, planned GPU memory and the longest context that fits, from headers only. |
@@ -102,6 +102,7 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [Qwen4 adapter](docs/qwen4.md), [dimensions](docs/qwen4-dimensions.md), [Swift](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [tuning](docs/tuning.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference and calibration |
 | [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking and integration points |
 | [Mistral 5 NemoChonk](docs/nemochonk.md) | Consolidated reader, tekken tokenizer, v15 chat, oracle, requantisation study, converter, engine, sparse attention and server path |
+| [Muse Glimmer 1.5](docs/muse-glimmer.md) | Native `fractional_q4` INT4 adapter, `o200k_base` `ignore_merges` tokenizer, ATEM tool/reasoning chat template and parity checks |
 | [Sabi-Noema 1.5](docs/sabi.md) | Qwen3.5 LoopRes adapter, checkpoint packing and verification |
 | [Nemotron Decision](docs/decision.md) | Nemotron 3.5 Decision 8B NVFP4 System One CLI and `/v1/systemone` endpoint |
 | [Quench 3D](docs/studio.md) | Native macOS app for Sandflow Dust 9B generation and sandboxed Blender Sand3D builds |

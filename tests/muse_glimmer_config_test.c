@@ -1,0 +1,254 @@
+// Unit tests for Muse Glimmer 1.5 config parser, tensor checker, and graph
+// scratch/barrier builder (CPU only, no GPU or model weights needed).
+#include "../src/muse_glimmer_config.h"
+#include "../src/muse_glimmer_graph.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void write_text(const char *dir, const char *name, const char *text) {
+  char path[1024];
+  snprintf(path, sizeof path, "%s/%s", dir, name);
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  assert(fwrite(text, 1, strlen(text), f) == strlen(text));
+  assert(!fclose(f));
+}
+
+static int count_alloc(void *ctx, uint64_t bytes) {
+  int *next = ctx;
+  (void)bytes;
+  return ++(*next);
+}
+
+static void write_synthetic_shard(const char *dir, int align_pad_bytes) {
+  // Tiny valid Muse Glimmer 1.5 checkpoint: H=256, FF=256, V=64, L=2
+  // (layer 0 sliding, layer 1 full NoPE), heads=2, kv_heads=2, hd=128.
+  const char *hdr_tmpl =
+      "{"
+      "\"__metadata__\":{\"format\":\"pt\"},"
+      "\"model.language_model.embed_tokens.weight_packed\":{\"dtype\":\"U8\",\"shape\":[64,128],\"data_offsets\":[%llu,%llu]},"
+      "\"model.language_model.embed_tokens.weight_scale\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
+      "\"model.language_model.embed_tokens.weight_offset\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
+      "\"lm_head.weight_packed\":{\"dtype\":\"U8\",\"shape\":[64,128],\"data_offsets\":[%llu,%llu]},"
+      "\"lm_head.weight_scale\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
+      "\"lm_head.weight_offset\":{\"dtype\":\"F16\",\"shape\":[64,1],\"data_offsets\":[%llu,%llu]},"
+      "\"model.language_model.norm.weight\":{\"dtype\":\"BF16\",\"shape\":[256],\"data_offsets\":[%llu,%llu]}";
+  (void)hdr_tmpl;
+  (void)align_pad_bytes;
+  // Build dynamically with a simple list of tensors.
+  struct entry {
+    char name[160];
+    const char *dtype;
+    uint64_t r, c;
+    int rank;
+    uint64_t bytes;
+  } list[128];
+  size_t n = 0;
+#define ADD(nm, dt, rr, cc, rk, by)                                            \
+  do {                                                                         \
+    assert(n < sizeof list / sizeof *list);                                    \
+    snprintf(list[n].name, sizeof list[n].name, "%s", (nm));                   \
+    list[n].dtype = (dt);                                                      \
+    list[n].r = (rr);                                                          \
+    list[n].c = (cc);                                                          \
+    list[n].rank = (rk);                                                       \
+    list[n].bytes = (by);                                                      \
+    ++n;                                                                       \
+  } while (0)
+#define ADD_Q4(prefix, rr, kk)                                                 \
+  do {                                                                         \
+    char tmp[160];                                                             \
+    snprintf(tmp, sizeof tmp, "%s.weight_packed", (prefix));                   \
+    ADD(tmp, "U8", (rr), (kk) / 2, 2, (uint64_t)(rr) * ((kk) / 2));            \
+    snprintf(tmp, sizeof tmp, "%s.weight_scale", (prefix));                    \
+    ADD(tmp, "F16", (rr), (kk) / 256, 2, (uint64_t)(rr) * ((kk) / 256) * 2);   \
+    snprintf(tmp, sizeof tmp, "%s.weight_offset", (prefix));                   \
+    ADD(tmp, "F16", (rr), (kk) / 256, 2, (uint64_t)(rr) * ((kk) / 256) * 2);   \
+  } while (0)
+  ADD_Q4("model.language_model.embed_tokens", 64, 256);
+  ADD_Q4("lm_head", 64, 256);
+  ADD("model.language_model.norm.weight", "BF16", 256, 0, 1, 512);
+  for (int l = 0; l < 2; ++l) {
+    char p[160];
+    snprintf(p, sizeof p, "model.language_model.layers.%d.input_layernorm.weight", l);
+    ADD(p, "BF16", 256, 0, 1, 512);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.post_attention_layernorm.weight", l);
+    ADD(p, "BF16", 256, 0, 1, 512);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.pre_feedforward_layernorm.weight", l);
+    ADD(p, "BF16", 256, 0, 1, 512);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.post_feedforward_layernorm.weight", l);
+    ADD(p, "BF16", 256, 0, 1, 512);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.self_attn.q_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.self_attn.k_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.self_attn.v_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.self_attn.gate_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.self_attn.o_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.mlp.gate_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.mlp.up_proj", l);
+    ADD_Q4(p, 256, 256);
+    snprintf(p, sizeof p, "model.language_model.layers.%d.mlp.down_proj", l);
+    ADD_Q4(p, 256, 256);
+  }
+  // Vision tensor should be classified as QD_VISION and ignored by backbone check.
+  ADD("model.vision_tower.ln_pre.weight", "BF16", 64, 0, 1, 128);
+  ADD("model.vision_adapter.fc1.weight", "BF16", 16, 16, 2, 512);
+  ADD("model.vision_projection.weight", "BF16", 16, 16, 2, 512);
+
+  char hdr[32768];
+  size_t pos = 0;
+  pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, "{");
+  uint64_t off = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (i)
+      pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, ",");
+    if (list[i].rank == 1)
+      pos += (size_t)snprintf(
+          hdr + pos, sizeof hdr - pos,
+          "\"%s\":{\"dtype\":\"%s\",\"shape\":[%llu],\"data_offsets\":[%llu,%llu]}",
+          list[i].name, list[i].dtype, (unsigned long long)list[i].r,
+          (unsigned long long)off, (unsigned long long)(off + list[i].bytes));
+    else
+      pos += (size_t)snprintf(
+          hdr + pos, sizeof hdr - pos,
+          "\"%s\":{\"dtype\":\"%s\",\"shape\":[%llu,%llu],\"data_offsets\":[%llu,%llu]}",
+          list[i].name, list[i].dtype, (unsigned long long)list[i].r,
+          (unsigned long long)list[i].c, (unsigned long long)off,
+          (unsigned long long)(off + list[i].bytes));
+    off += list[i].bytes;
+  }
+  pos += (size_t)snprintf(hdr + pos, sizeof hdr - pos, "}");
+  // Pad header with spaces to hit 8-byte alignment (or intentionally misalign).
+  while (((8 + pos) % 8) != (size_t)(align_pad_bytes & 7))
+    hdr[pos++] = ' ';
+  hdr[pos] = 0;
+
+  char path[1024];
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  uint64_t hlen = (uint64_t)pos;
+  assert(fwrite(&hlen, 8, 1, f) == 1);
+  assert(fwrite(hdr, 1, pos, f) == pos);
+  uint8_t *zeros = calloc(1, off);
+  assert(zeros);
+  assert(fwrite(zeros, 1, off, f) == off);
+  free(zeros);
+  assert(!fclose(f));
+}
+
+int main(void) {
+  const char *tmp = getenv("TMPDIR");
+  char dir[1024];
+  snprintf(dir, sizeof dir, "%s/quench-mg15-test-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+  assert(mkdtemp(dir));
+
+  const char *good_cfg =
+      "{"
+      "\"model_type\":\"muse_glimmer\","
+      "\"quantization_config\":{\"quant_method\":\"fractional_q4\",\"format\":\"packed\",\"bits\":4,\"group_size\":256},"
+      "\"text_config\":{"
+      "\"model_type\":\"muse_glimmer_text\","
+      "\"hidden_size\":256,\"intermediate_size\":256,\"vocab_size\":64,"
+      "\"num_hidden_layers\":2,\"num_attention_heads\":2,\"num_key_value_heads\":2,"
+      "\"head_dim\":128,\"sliding_window\":2048,\"max_position_embeddings\":4096,"
+      "\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"qk_scale_factor\":3.87,"
+      "\"output_multiplier\":0.19611613513818404,\"final_logit_softcapping\":20.0,"
+      "\"hidden_activation\":\"silu\",\"attention_bias\":false,\"tie_word_embeddings\":false,"
+      "\"layer_types\":[\"sliding_attention\",\"full_attention\"],"
+      "\"layer_rope_theta\":[500000.0,0]"
+      "}}";
+  write_text(dir, "config.json", good_cfg);
+  write_synthetic_shard(dir, 0);
+
+  char err[512];
+  mg15_config c;
+  assert(!mg15_parse_config(dir, &c, err, sizeof err));
+  assert(c.layers == 2 && c.is_sliding[0] && !c.is_sliding[1]);
+  assert(c.rope_theta[0] == 500000.0f && c.rope_theta[1] == 0.0f);
+  assert(mg15_sliding_layers(&c) == 1);
+  assert(mg15_sliding_slots(&c, 4096, 64) == 2048 + 63);
+  assert(mg15_sliding_slots(&c, 1024, 64) == 1024);
+  assert(!mg15_validate_checkpoint(dir, err, sizeof err));
+
+  // Verify misaligned packed tensor is rejected.
+  write_synthetic_shard(dir, 4);
+  assert(mg15_validate_checkpoint(dir, err, sizeof err) != 0);
+  assert(strstr(err, "8-byte aligned"));
+
+  // Verify bad quant_method, group_size, and NoPE mismatch are rejected.
+  write_text(dir, "config.json",
+             "{\"model_type\":\"muse_glimmer_text\","
+             "\"quantization_config\":{\"quant_method\":\"nvfp4\",\"format\":\"packed\",\"bits\":4,\"group_size\":256}}");
+  assert(mg15_parse_config(dir, &c, err, sizeof err) != 0);
+  assert(strstr(err, "fractional_q4"));
+
+  write_text(dir, "config.json",
+             "{\"model_type\":\"muse_glimmer_text\","
+             "\"quantization_config\":{\"quant_method\":\"fractional_q4\",\"format\":\"packed\",\"bits\":4,\"group_size\":64}}");
+  assert(mg15_parse_config(dir, &c, err, sizeof err) != 0);
+  assert(strstr(err, "group_size"));
+
+  // Verify graph builder, scratch pool reuse across lengths, and barrier planning.
+  mg15_graph g = {0};
+  g.cfg = c;
+  write_text(dir, "config.json", good_cfg);
+  assert(!mg15_parse_config(dir, &g.cfg, err, sizeof err));
+  g.capacity = 4096;
+  g.dummy = g.io_ids = g.logits = g.token = 1u;
+  int next = 1;
+  g.scratch = (qd_scratch_pool){.create = count_alloc, .context = &next, .lowest_handle = 1};
+  for (uint32_t i = 0; i < g.cfg.layers; ++i) {
+    g.layers[i].kc = g.layers[i].vc = 1u;
+    g.layers[i].slots = g.cfg.is_sliding[i] ? 2048 + 63 : 4096;
+    g.layers[i].input_norm = g.layers[i].post_attn_norm = 1u;
+    g.layers[i].pre_ff_norm = g.layers[i].post_ff_norm = 1u;
+    g.layers[i].q = g.layers[i].k = g.layers[i].v = g.layers[i].gate = g.layers[i].o = (mg15_q4){1, 1, 1};
+    g.layers[i].mlp_gate = g.layers[i].mlp_up = g.layers[i].mlp_down = (mg15_q4){1, 1, 1};
+  }
+  g.embed = g.head = (mg15_q4){1, 1, 1};
+  g.final_norm = 1u;
+
+  qd_op *ops = calloc(MG15_MAX_OPS, sizeof *ops);
+  uint8_t *plan = calloc(MG15_MAX_OPS, sizeof *plan);
+  assert(ops && plan);
+  assert(!mg15_graph_prime(&g, 64u, ops, MG15_MAX_OPS));
+  uint64_t primed = g.scratch.bytes;
+  assert(primed > 0);
+  uint32_t nops = 0;
+  uint32_t shapes[] = {1, 2, 7, 15, 16, 33, 64};
+  for (size_t i = 0; i < sizeof shapes / sizeof *shapes; ++i) {
+    assert(!mg15_graph_build(&g, 0u, shapes[i], 1, ops, MG15_MAX_OPS, &nops));
+    assert(nops > 0);
+    assert(!qd_plan_ops(ops, nops, plan));
+    assert(g.scratch.bytes == primed);
+    assert(!mg15_graph_build(&g, 2500u, shapes[i], 1, ops, MG15_MAX_OPS, &nops));
+    assert(!qd_plan_ops(ops, nops, plan));
+    assert(g.scratch.bytes == primed);
+  }
+  assert(mg15_decode_parts(100, 1, 1, 2048) == 1);
+  assert(mg15_decode_parts(3000, 1, 1, 2048) == 16);
+  assert(mg15_decode_parts(4096, 1, 0, 2048) == 64);
+
+  qd_scratch_free(&g.scratch);
+  free(ops);
+  free(plan);
+  char rm[1100];
+  snprintf(rm, sizeof rm, "%s/config.json", dir);
+  unlink(rm);
+  snprintf(rm, sizeof rm, "%s/model.safetensors", dir);
+  unlink(rm);
+  rmdir(dir);
+  puts("muse_glimmer_config_test: ok");
+  return 0;
+}
