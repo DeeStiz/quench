@@ -492,7 +492,7 @@ constant float MG_ATTN_LOG2E = 0.08838834764831845f * 1.4426950408889634f;
 // Overlap the independent dot products before applying online softmax.
 // The slot advances once per key, even when the ring wraps inside a tile.
 // Each head keeps the original key order, lane mapping and FP32 recurrence.
-template <bool LOCAL, uint HEADS, uint KEYS>
+template <bool LOCAL, uint HEADS, uint KEYS, bool TWO>
 inline void mg_gqa_tile(device const B *k, device const B *v,
                          thread const float4 *query, thread float4 *acc,
                          thread float *peak, thread float *total,
@@ -502,7 +502,10 @@ inline void mg_gqa_tile(device const B *k, device const B *v,
   float scores[KEYS][HEADS];
 #pragma clang loop unroll(full)
   for (uint r = 0; r < KEYS; ++r) {
-    ulong off = (ulong(slot) * kv_heads + kv) * 128u + col;
+    // Two KV heads at the engine limit of 131,200 slots fit in 32 bits.
+    // Other layouts retain the general address calculation.
+    ulong off = TWO ? ulong((slot * 2u + kv) * 128u + col)
+                    : (ulong(slot) * kv_heads + kv) * 128u + col;
     float4 key = float4(*(device const bfloat4 *)(k + off));
     values[r] = float4(*(device const bfloat4 *)(v + off));
 #pragma clang loop unroll(full)
@@ -516,6 +519,21 @@ inline void mg_gqa_tile(device const B *k, device const B *v,
   }
 #pragma clang loop unroll(full)
   for (uint i = 0; i < HEADS; ++i) {
+    // When no score sets a new peak, the rescaling factor is one.
+    // Exponentials are then independent. Add values in the same order.
+    float largest = -INFINITY;
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < KEYS; ++r)
+      largest = max(largest, scores[r][i]);
+    if (KEYS > 1 && largest <= peak[i]) {
+#pragma clang loop unroll(full)
+      for (uint r = 0; r < KEYS; ++r) {
+        float b = fast::exp(scores[r][i] - peak[i]);
+        total[i] += b;
+        acc[i] = fma(b, values[r], acc[i]);
+      }
+      continue;
+    }
 #pragma clang loop unroll(full)
     for (uint r = 0; r < KEYS; ++r) {
       float score = scores[r][i];
@@ -533,7 +551,7 @@ inline void mg_gqa_tile(device const B *k, device const B *v,
 // One SIMD group advances several query heads over their common KV row.
 // Local parameters: position, parts, slots, heads, KV heads, window.
 // Global parameters: position, parts, heads, KV heads.
-template <bool LOCAL, uint HEADS>
+template <bool LOCAL, uint HEADS, bool TWO>
 inline void mg_gqa(device const B *q, device const B *k, device const B *v,
                    device float *parts, constant uint *p, uint3 g,
                    uint sg, uint lane, uint simds) {
@@ -558,14 +576,14 @@ inline void mg_gqa(device const B *q, device const B *k, device const B *v,
   uint slot = LOCAL ? first % slots : first;
   // Short local partitions with four heads benefit from a smaller tile.
   // The scalar tail also covers partitions shorter than either tile.
-  constexpr uint keys = LOCAL && HEADS == 4u ? 2u : 6u;
+  constexpr uint keys = LOCAL && HEADS == 4u ? 4u : 8u;
   uint t = first;
   for (; stop - t >= keys; t += keys)
-    mg_gqa_tile<LOCAL, HEADS, keys>(k, v, query, acc, peak, total, slot,
-                                    slots, kv_heads, kv, col);
+    mg_gqa_tile<LOCAL, HEADS, keys, TWO>(k, v, query, acc, peak, total,
+                                         slot, slots, kv_heads, kv, col);
   for (; t < stop; ++t)
-    mg_gqa_tile<LOCAL, HEADS, 1>(k, v, query, acc, peak, total, slot,
-                                 slots, kv_heads, kv, col);
+    mg_gqa_tile<LOCAL, HEADS, 1, TWO>(k, v, query, acc, peak, total,
+                                      slot, slots, kv_heads, kv, col);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < HEADS; ++i) {
     ulong index = ulong(g.z) * heads + head + i;
@@ -585,7 +603,11 @@ inline void mg_gqa(device const B *q, device const B *k, device const B *v,
   kernel void NAME(device const B *q, device const B *k, device const B *v,    \
                    device float *parts, MG_P, MG_GROUP, MG_SG, MG_LANE,        \
                    uint3 width [[threads_per_threadgroup]]) {                 \
-    mg_gqa<LOCAL, HEADS>(q, k, v, parts, p, g, sg, lane, width.x >> 5);        \
+    uint simds = width.x >> 5;                                                \
+    if (p[LOCAL ? 4u : 3u] == 2u)                                             \
+      mg_gqa<LOCAL, HEADS, true>(q, k, v, parts, p, g, sg, lane, simds);      \
+    else                                                                      \
+      mg_gqa<LOCAL, HEADS, false>(q, k, v, parts, p, g, sg, lane, simds);     \
   }
 MG15_GQA(mg15_local_gqa_parts, true, 1)
 MG15_GQA(mg15_global_gqa_parts, false, 1)
