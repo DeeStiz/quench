@@ -24,7 +24,7 @@ def compare(build, model, ids, chunk):
         rows = []
         scratch = None
         for size in (15, 16, 17, 31, 33, 63, 64, 65, 127, 128, 129, 255, 256,
-                     257, 511, 1023, 1024, 1025, 1055, 1056, 2048, 2049,
+                     257, 511, 1023, 1024, 1025, 1055, 1056, 1087, 1088, 2048, 2049,
                      65, 129, 2048):
             length += size
             result = call(ids=ids[:length], max_tokens=1, reuse=True, logits=True)

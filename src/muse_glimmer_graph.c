@@ -375,6 +375,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       *out_count = 0;
     return 0;
   }
+  const uint32_t input_rows = rows;
   b.verify = want_logits == MG15_VERIFY;
   if (b.verify && (!g->draft || rows > MGDF_MAX_VERIFY))
     return fail(&b, "invalid DFlash verification width");
@@ -445,21 +446,45 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       emit(&b, "mg15_norm_rope", B(x, l->input_norm, norm_h), 3,
            P(H, 1u, eps_pre, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
            256u);
-    emit_linear(&b, norm_h, l->q, q, H, Q, rows);
+    // An intermediate chunk has no consumer of the last layer's output.
+    // Its keys and values and the assistant's input taps still cover every row.
+    int last = i + 1u == c->layers && !g->tap;
+    int kv_only = last && !want_logits;
+    if (!kv_only)
+      emit_linear(&b, norm_h, l->q, q, H, Q, rows);
     emit_linear(&b, norm_h, l->k, k, H, KV, rows);
     emit_linear(&b, norm_h, l->v, v, H, KV, rows);
-    emit_linear(&b, norm_h, l->gate, gate_a, H, Q, rows);
-
     // QK norm (weightless, eps = rms_norm_eps), q * qk_scale, RoPE on sliding.
-    emit(&b, "mg15_norm_rope", B(q, g->dummy, qr), 3,
-         P(D, heads, eps_pre, q_flags, qk_scale, theta_bits, pos0), 7, heads,
-         rows, 1u, 128u);
+    if (!kv_only) {
+      emit_linear(&b, norm_h, l->gate, gate_a, H, Q, rows);
+      emit(&b, "mg15_norm_rope", B(q, g->dummy, qr), 3,
+           P(D, heads, eps_pre, q_flags, qk_scale, theta_bits, pos0), 7, heads,
+           rows, 1u, 128u);
+    }
     emit(&b, "mg15_norm_rope", B(k, g->dummy, kr), 3,
          P(D, kvh, eps_pre, k_flags, 0u, theta_bits, pos0), 7, kvh, rows, 1u,
          128u);
 
     emit(&b, "mg15_kv_append", B(kr, v, l->kc, l->vc), 4,
          P(KV, rows, pos0, l->slots), 4, up_div(rows * KV, 256u), 1u, 1u, 256u);
+
+    if (kv_only)
+      break;
+
+    // Retain the last 64 to 127 rows for the output tile. A multiple of
+    // 64 preserves the attention and projection tile boundaries. Only
+    // compact large prompt chunks. The dropped region is larger than
+    // the tail, so each copy reads and writes disjoint ranges.
+    if (last && rows >= 1024u && rows <= 2048u) {
+      uint32_t drop = (rows / 64u - 1u) * 64u;
+      rows -= drop;
+      emit(&b, "mg15_copy_row", B(x, x), 2, P(rows * H, drop * H, 0u), 3,
+           up_div(rows * H, 256u), 1u, 1u, 256u);
+      emit(&b, "mg15_copy_row", B(qr, qr), 2, P(rows * Q, drop * Q, 0u), 3,
+           up_div(rows * Q, 256u), 1u, 1u, 256u);
+      emit(&b, "mg15_copy_row", B(gate_a, gate_a), 2, P(rows * Q, drop * Q, 0u), 3,
+           up_div(rows * Q, 256u), 1u, 1u, 256u);
+    }
 
     if (rows < 16u) {
       uint32_t parts =
@@ -497,7 +522,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
         pack = 1u;
       emit(&b, sliding ? "mg15_prefill_local" : "mg15_prefill_global",
            B(qr, l->kc, l->vc, ctx), 4,
-           P(pos0, rows, l->slots, heads, kvh, c->sliding_window),
+           P(pos0 + (input_rows - rows), rows, l->slots, heads, kvh, c->sliding_window),
            sliding ? 6u : 5u, heads / pack, up_div(rows, 16u), 1u, pack * 32u);
     }
 
@@ -550,7 +575,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
          1u, output, 1u, 256u);
   }
   if (g->draft && !b.failed)
-    draft_append(&b, pos0, rows);
+    draft_append(&b, pos0, input_rows);
 
   if (b.failed)
     return -1;
