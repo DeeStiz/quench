@@ -7,6 +7,7 @@ STAGE_AIR += build/hc_short.air build/stages.air build/delta.air build/sparse.ai
 build/qwen4_graph_test: $(OBJ)/tests/qwen4_graph_test.o $(OBJ)/src/decode_build.o $(OBJ)/src/decode_graph.o Makefile | build
 	$(CC) $(LDFLAGS) $(OBJ)/tests/qwen4_graph_test.o $(OBJ)/src/decode_build.o $(OBJ)/src/decode_graph.o -o $@
 
+portable-test: qwen4-graph-test
 .PHONY: qwen4-graph-test
 qwen4-graph-test: build/qwen4_graph_test
 	build/qwen4_graph_test

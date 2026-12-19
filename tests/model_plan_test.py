@@ -691,6 +691,24 @@ class Check(unittest.TestCase):
         plan = json.loads(r.stdout) if r.stdout.strip() else None
         return plan, r
 
+    def test_qwen4_score_pool_limit(self):
+        def scratch(capacity, rows, fmt):
+            plan, result = self.qwen4_check(
+                f"band-{rows}-{fmt}-{capacity}", qwen4_config(40, "LLLA"),
+                "--capacity", str(capacity), "--chunk", str(rows), "--kv-cache", fmt)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return plan["scratch"]
+
+        for rows, fmt, end, mib in ((2048, "bf16", 32768, 64),
+                                    (2048, "nvfp4", 16384, 32),
+                                    (1024, "bf16", 32768, 32)):
+            with self.subTest(rows=rows, fmt=fmt):
+                small = scratch(end // 2, rows, fmt)
+                at_limit = scratch(end, rows, fmt)
+                self.assertEqual(at_limit - small, mib << 20)
+                self.assertEqual(scratch(65536, rows, fmt), at_limit)
+                self.assertEqual(scratch(131072, rows, fmt), at_limit)
+
     def test_qwen4_layers_follow_the_config(self):
         # The layer count and the order of layer kinds are the sizes the Qwen4
         # check leaves open (docs/qwen4-dimensions.md). The plan counts the

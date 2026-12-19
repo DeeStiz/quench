@@ -73,6 +73,8 @@ For Qwen4, keep three comparisons separate.
 
 ## Current performance
 
+**December 18, Qwen4 scratch.** Reusing scores across bands of query rows cut scratch by 128 MiB at 65,536 input IDs with BF16 KV and 448 MiB at 131,072 IDs with NVFP4 KV on the M5 Max. All 15 comparison pairs agreed on generated IDs and draft counters. Only one pair qualified for timing at 131,072 IDs. [Protocol, output checks and memory estimates](memory-planning.md#bounded-index-scoring).
+
 **December 14, Qwen4.** Across four alternating pairs, median time to the first correct tool fragment on 65,536 IDs was 11.457 s on the [final build](engine-audit.md#final-build) and 12.759 s on oMLX 0.8.6rc2. Without `--omlx-tool-descriptions`, the request omitted an empty tool parameter description and rendered 65,532 IDs; the cold median fell from 12.466 to 11.461 s against the pre-audit setup, and exact retries took 123 ms. The [earlier service test](engine-audit.md#service-workload) also retrieved the expected words at 114,688 and 130,944 IDs. See the [precision checks](engine-audit.md#precision-choice) before changing KV or prefill settings.
 
 Quench met the 12 s target in **four of four** matched cold pairs. From *process launch* to the first local tool fragment the median was 12.139 s. The [Qwen4 tool check](engine-audit.md#launchagent-verification) on #179 took 11.686 s cold, 124 ms on exact retry and 127 ms after another conversation. Those three observations came from one service check.
@@ -126,14 +128,13 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 4. Keep FP8 indexing, SSD spill and [oQ6 sizing](qwen4.md#what-oq6-could-fit-on-48-gib) separate from qualified configurations.
 5. Measure Qwen4 scratch from its own graph builder as the other adapters now do; `src/decode_build.c` needs injectable `stage_*` calls, a headers-only weight binding and a shared step schedule first ([memory planning](memory-planning.md)).
 6. Run on M1–M4 and M6 hardware, then decide on calibration and a fallback from measured speed ([hardware](hardware.md)).
-7. Measure Qwen4 scratch with a prompt that fills 64K and 128K contexts. The planner adds the code's bound of up to 496 MiB for long-context prefill pools, which no run has reached ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)).
-8. Port Qwen3-ASR to Metal and decide whether Qwen3-TTS retires Supertonic ([speech](speech.md#removing-onnx-runtime)).
-9. Qwen3-TTS: the 0.6B checkpoints (the Metal kernels assume a 128-wide head), CustomVoice, clip-plus-transcript cloning and streaming audio to clients.
-10. Mistral 5 NemoChonk: a prompt where sparse and dense attention differ enough to check the key selection, a GEMM prefill path for the projections, then MTP ([next steps](nemochonk.md#next-metal)).
-11. Persistent parking & preemption: wire `src/park_store.c` into `qwen4_park.c`, `gemma4_park.c`, `inkling2_park.c`, `nemotron_h_park.c` and `nemochonk_prefix.c` behind `--park-dir`/`--park-disk-gib` with GPU parity and restart tests; extract `qd_turn_state` for deterministic verification-block preemption ([server](server.md#not-yet-interrupting-a-running-generation)).
-12. Anthropic `/v1/messages` & live server: run a GPU smoke test of `POST /v1/messages` with thinking, `tool_use`/`tool_result`, base64 images and streaming SSE, then rebuild and restart any managed `quench-server` onto the new build.
-13. Lane ABI & planner calibration: standardize one versioned `.dylib` ABI across `quench_{image,voice,embed}_lane.dylib`, and refresh the [memory-planning calibration table](memory-planning.md#calibration-m5-max-48-gib-december-16-2026) post-#220/#224/#230 (adding NemoChonk, Qwen3-TTS and Decision).
-14. Docs structure: split `docs/nemochonk.md` and `docs/server.md`, add a `docs/README.md` index grouping living guides separately from historical stage gates, and add a portable markdown link/anchor check.
+7. Port Qwen3-ASR to Metal and decide whether Qwen3-TTS retires Supertonic ([speech](speech.md#removing-onnx-runtime)).
+8. Qwen3-TTS: the 0.6B checkpoints (the Metal kernels assume a 128-wide head), CustomVoice, clip-plus-transcript cloning and streaming audio to clients.
+9. Mistral 5 NemoChonk: a prompt where sparse and dense attention differ enough to check the key selection, a GEMM prefill path for the projections, then MTP ([next steps](nemochonk.md#next-metal)).
+10. Persistent parking & preemption: wire `src/park_store.c` into `qwen4_park.c`, `gemma4_park.c`, `inkling2_park.c`, `nemotron_h_park.c` and `nemochonk_prefix.c` behind `--park-dir`/`--park-disk-gib` with GPU parity and restart tests; extract `qd_turn_state` for deterministic verification-block preemption ([server](server.md#not-yet-interrupting-a-running-generation)).
+11. Anthropic `/v1/messages` & live server: run a GPU smoke test of `POST /v1/messages` with thinking, `tool_use`/`tool_result`, base64 images and streaming SSE, then rebuild and restart any managed `quench-server` onto the new build.
+12. Lane ABI & planner calibration: standardize one versioned `.dylib` ABI across `quench_{image,voice,embed}_lane.dylib`, and refresh the [memory-planning calibration table](memory-planning.md#calibration-m5-max-48-gib-december-16-2026) post-#220/#224/#230 (adding NemoChonk, Qwen3-TTS and Decision).
+13. Docs structure: split `docs/nemochonk.md` and `docs/server.md`, add a `docs/README.md` index grouping living guides separately from historical stage gates, and add a portable markdown link/anchor check.
 
 Dropped from the planner (December 16, 2026): a "tight" verdict whenever less than a quarter of memory (at most 8 GiB) stayed free. Metal's working set already leaves 22–33% of memory to macOS, so that rule never bound below the working set on any simulated Mac and only demoted 4 GiB Macs. "Tight" now means the last eighth of the working set.
 

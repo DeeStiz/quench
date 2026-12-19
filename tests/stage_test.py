@@ -1058,6 +1058,52 @@ class StageTest(unittest.TestCase):
                     actual[..., part], expected[..., part], f"{name} {past} {rows}"
                 )
 
+    def test_index_score_bands_preserve_picks(self):
+        d, rng = self.d, np.random.default_rng(41)
+        for end, rows, band, selector, threads in (
+            (16388, 85, 32, "select_blocks", 256),
+            (65536, 137, 64, "select_blocks_512", 512),
+            (131200, 33, 16, "select_blocks_wide", 1024),
+        ):
+            width = (end // 4 + 31) // 32 * 32
+            count = (rows + 7) // 8 * 32
+
+            def bf16(shape):
+                x = rng.standard_normal(shape, dtype=np.float32)
+                return (x.view("uint32") >> 16).astype("uint16")
+
+            q = d.upload(bf16((count, 128)))
+            keys = bf16((width, 128))
+            keys[1::2] = keys[::2]  # identical scores test tie order
+            k = d.upload(keys)
+            full = d.alloc(rows * width * 4)
+            part = d.alloc((band + 1) * width * 4)
+            sentinel = 0x7FC0ABED
+            d.view(part, (band + 1, width), "uint32").fill(sentinel)
+            result = d.alloc((rows + 1) * 512 * 4)
+            d.view(result, (rows + 1, 512), "uint32").fill(sentinel)
+            begin = d.count()
+            d.op("index_scores_reduced_32x128", [q, k, full], [count, width, rows],
+                 ((width + 127) // 128, count // 32, 1), 128)
+            for first in range(0, rows, band):
+                take = min(rows - first, band)
+                heads = (take + 7) // 8 * 32
+                d.op("index_scores_band_32x128", [q, k, part], [heads, width, take, first],
+                     ((width + 127) // 128, heads // 32, 1), 128)
+                d.op(selector, [part, result], [end - rows + first, width, first],
+                     (take, 1, 1), threads)
+            d.run_range(begin, d.count(), d.plan(begin))
+            selections = d.read(result, (rows + 1, 512), "uint32")
+            scores = d.read(full, (rows, width), "float32")
+            for row in range(rows):
+                valid = (end - rows + row + 1) // 4
+                ids = np.argsort(-scores[row, :valid], kind="stable")[:512]
+                np.testing.assert_array_equal(selections[row], np.sort(ids))
+            self.assertTrue(np.all(selections[rows] == sentinel))
+            last = d.read(part, (band + 1, width), "uint32")
+            self.assertTrue(np.all(last[band] == sentinel))
+            np.testing.assert_array_equal(last[:take], scores[-take:].view("uint32"))
+
     def test_fused_index_scores_match_two_pass(self):
         d = self.d
         rng = np.random.default_rng(7)

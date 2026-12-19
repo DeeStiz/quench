@@ -218,6 +218,10 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   // the filled positions pass a size class (measured up to 4,096 positions).
   uint64_t base = size_class(k * 1024 * 4);
   uint64_t top = size_class(k * qd_round_up((c + 3) / 4, 32) * 4);
+  // The fast path reuses one score buffer across bands throughout a chunk.
+  uint64_t limit = qd_index_band_bytes(o->chunk, o->nvfp4);
+  if (top > limit)
+    top = limit;
   for (uint64_t pool = base * 2; pool <= top; pool *= 2)
     scratch += (double)pool;
   p->scratch = (uint64_t)scratch;
