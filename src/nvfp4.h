@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_NVFP4_H
+#define QUENCH_NVFP4_H
 #include <metal_stdlib>
 using namespace metal;
 
@@ -94,3 +95,5 @@ static inline void nvfp4_store_d128(device uchar *dst, uint lane,
   if ((lane & 3u) == 0u)
     *(device half *)(dst + 64u + (lane >> 2) * 2u) = half(sc);
 }
+
+#endif

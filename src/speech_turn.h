@@ -1,6 +1,7 @@
 // 16 kHz mono, 20 ms blocks. Keep the onset, use separate start/end
 // thresholds and require sustained silence to avoid clipping mid-word.
-#pragma once
+#ifndef QUENCH_SPEECH_TURN_H
+#define QUENCH_SPEECH_TURN_H
 #include <math.h>
 #include <string.h>
 enum { BLOCK = 320, LEAD = 12, PAUSE = 32, LIMIT = 1500 };
@@ -43,3 +44,5 @@ static int turn_finish(speech_turn *t) {
   t->blocks = t->quiet = t->active = t->loud = 0;
   return n * BLOCK;
 }
+
+#endif

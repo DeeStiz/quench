@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_LTX_H
+#define QUENCH_LTX_H
 #include <stable-diffusion.h>
 #define LTX_VAE "ltx-2.5-video-vae-conv-bf16.safetensors"
 #define LTX_AUDIO_VAE "ltx-2.5-audio-vae-bf16.safetensors"
@@ -46,3 +47,5 @@ int ltx_generate(const char *dir, const char *const paths[5],
                  const ltx_job *jobs, size_t count, int w, int h, int frames,
                  const sd_tensor_t *first, bool cache, bool buffered,
                  bool cache_image, const char *mlx_weights, bool two_stage);
+
+#endif

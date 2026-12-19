@@ -1,4 +1,5 @@
 // Modular media lane helpers for quench-server.
+#include "lane_abi.h"
 #include "server_media.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -342,6 +343,27 @@ void *qm_dlopen_sibling(const char *override_path, const char *argv0,
   return NULL;
 }
 
+static int check_lane_abi(void *h, qd_lane_plugin_kind kind, size_t struct_bytes,
+                          const char *lib_name, char *error, size_t err_size) {
+  qd_lane_abi_fn fn = (qd_lane_abi_fn)dlsym(h, "quench_lane_abi");
+  if (!fn) {
+    snprintf(error, err_size, "%s missing quench_lane_abi symbol; rebuild lane",
+             lib_name);
+    return -1;
+  }
+  const qd_lane_abi_info *info = fn();
+  if (!info || info->abi_version != QUENCH_LANE_ABI_VERSION ||
+      info->kind != (uint32_t)kind || info->struct_bytes != struct_bytes) {
+    snprintf(error, err_size,
+             "%s ABI mismatch (got v%u kind %u size %u, expected v%u kind %u size %zu)",
+             lib_name, info ? info->abi_version : 0u, info ? info->kind : 0u,
+             info ? info->struct_bytes : 0u, QUENCH_LANE_ABI_VERSION,
+             (uint32_t)kind, struct_bytes);
+    return -1;
+  }
+  return 0;
+}
+
 int qm_load_image_lane_api(const char *override_path, const char *argv0,
                            qi_lane_api *api, char *error, size_t err_size) {
   memset(api, 0, sizeof *api);
@@ -349,6 +371,11 @@ int qm_load_image_lane_api(const char *override_path, const char *argv0,
                            "build/quench_image_lane.dylib", error, err_size);
   if (!h)
     return -1;
+  if (check_lane_abi(h, QD_LANE_PLUGIN_IMAGE, sizeof *api,
+                     "quench_image_lane.dylib", error, err_size)) {
+    dlclose(h);
+    return -1;
+  }
   api->dl_handle = h;
   *(void **)&api->open = dlsym(h, "qi_open");
   *(void **)&api->unload = dlsym(h, "qi_unload");
@@ -375,6 +402,11 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
                            "build/quench_voice_lane.dylib", error, err_size);
   if (!h)
     return -1;
+  if (check_lane_abi(h, QD_LANE_PLUGIN_VOICE, sizeof *api,
+                     "quench_voice_lane.dylib", error, err_size)) {
+    dlclose(h);
+    return -1;
+  }
   api->dl_handle = h;
   *(void **)&api->tts_open = dlsym(h, "qv_tts_open");
   *(void **)&api->tts_close = dlsym(h, "qv_tts_close");

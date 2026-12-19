@@ -13,16 +13,13 @@
 // loudness gain or soft clip).
 #include "ace_decoder.h"
 #include "audio_io.h"
+#include "stage_device.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-int stage_open(const char *path);
-const char *stage_open_error(void);
-void stage_close(void);
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 

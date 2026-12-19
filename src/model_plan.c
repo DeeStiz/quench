@@ -28,6 +28,10 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
 };
 static_assert(QD_ARCH_COUNT == 8, "a new family needs a planner row");
 
+int qd_plan_has_arch(qd_arch arch) {
+  return (unsigned)arch < QD_ARCH_COUNT && k_planners[arch] != NULL;
+}
+
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
     va_list args;

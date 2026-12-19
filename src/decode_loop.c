@@ -10,53 +10,20 @@
 #include "ple_layout.h"
 #include "qwen4_config.h"
 #include "dflash.h"
+#include "stage_device.h"
 #include "tuning.h"
 #include "verify_width.h"
 #include "target_sampling.h"
 #include "vision.h"
 
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
-
-void *stage_data(unsigned index);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
-                           int (*ready)(void *), void *context);
-double stage_gpu_seconds(void);
-double stage_phase_seconds(uint32_t i);
-void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
-int stage_save_range(uint32_t begin, uint32_t end);
-int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
-int stage_slots_busy(void);
-int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
-                          uint32_t value);
-int stage_replay_saved(uint32_t index);
-int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
-                      const uint8_t *barrier);
-void stage_discard_slot(uint32_t slot);
-int stage_commit_slot(uint32_t slot);
-double stage_wait_slot(uint32_t slot);
-int stage_profiling(void);
-uint32_t stage_stamp_count(void);
-uint32_t stage_stamp_op(uint32_t k);
-double stage_stamp_seconds(uint32_t k);
-const char *stage_stamp_kernel(uint32_t k);
-int stage_compile_pipelines(const char *const *kernels, uint32_t count);
-double stage_warm_residency(void);
-int stage_pread_gather(const int32_t *fds, const uint64_t *offsets,
-                       const uint32_t *sizes, const uint64_t *targets,
-                       uint32_t count, void *dst);
-const char *stage_map_ple_fd(int32_t fd, uint64_t *size);
-int stage_ple_gather_mapped(const char *const *srcs, const uint32_t *sizes,
-                            const uint64_t *targets, uint32_t count, void *dst);
 
 enum {
   MAX_OPS = QD_MAX_OPS, // trellis rotations and routed expert stages
@@ -120,7 +87,9 @@ struct qd_decoder {
   const char **piece_srcs;
   uint64_t *piece_offsets, *piece_targets;
   uint32_t *piece_sizes, pieces;
+#ifdef __APPLE__
   dispatch_group_t group;
+#endif
   int reading;
   volatile int read_status;
   int broken; // a submission failed; GPU state may be partial
@@ -194,7 +163,9 @@ qd_decoder *qd_decoder_new(qd_model *m) {
     return NULL;
   d->model = m;
   d->ops = calloc(MAX_OPS, sizeof *d->ops);
+#ifdef __APPLE__
   d->group = dispatch_group_create();
+#endif
   for (uint32_t i = 0; i < VARIANTS; ++i)
     d->variants[i].saved = d->variants[i].reuse = -1;
   d->variant_limit = VARIANTS;
@@ -205,7 +176,11 @@ qd_decoder *qd_decoder_new(qd_model *m) {
   d->piece_offsets = malloc(pieces * sizeof *d->piece_offsets);
   d->piece_targets = malloc(pieces * sizeof *d->piece_targets);
   d->piece_sizes = malloc(pieces * sizeof *d->piece_sizes);
-  if (!d->ops || !d->group || !d->piece_fds || !d->piece_srcs ||
+  if (!d->ops ||
+#ifdef __APPLE__
+      !d->group ||
+#endif
+      !d->piece_fds || !d->piece_srcs ||
       !d->piece_offsets || !d->piece_targets || !d->piece_sizes ||
       qd_binding(m, "io.ids", &d->ids) ||
       qd_binding(m, "io.positions", &d->positions) ||
@@ -238,8 +213,10 @@ void qd_decoder_free(qd_decoder *d) {
   free(d->seen);
   free(d->candidates);
   free(d->probs);
+#ifdef __APPLE__
   if (d->group)
     dispatch_release(d->group);
+#endif
   free(d);
 }
 
@@ -349,7 +326,15 @@ double qd_decoder_phase_seconds(const qd_decoder *d, uint32_t i) {
   return i < QD_PHASES ? d->phases[i] : -1;
 }
 
-static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+static double now(void) {
+#ifdef __APPLE__
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
 
 static void advance_history(qd_decoder *d, uint32_t history[2],
                             const uint32_t *tokens, uint32_t rows) {
@@ -414,6 +399,7 @@ static int ple_start_into(qd_decoder *d, uint32_t packed_handle) {
     return fail(d, "unmapped PLE row buffer");
   d->reading = 1;
   d->read_status = 0;
+#ifdef __APPLE__
   dispatch_group_async(d->group,
                        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                          d->read_status =
@@ -428,6 +414,16 @@ static int ple_start_into(qd_decoder *d, uint32_t packed_handle) {
                          if (!d->read_status && d->ple_spread)
                            qd_ple_spread(packed, d->pieces / 3);
                        });
+#else
+  d->read_status =
+      d->ple_mapped
+          ? stage_ple_gather_mapped(d->piece_srcs, d->piece_sizes,
+                                    d->piece_targets, d->pieces, packed)
+          : stage_pread_gather(d->piece_fds, d->piece_offsets, d->piece_sizes,
+                               d->piece_targets, d->pieces, packed);
+  if (!d->read_status && d->ple_spread)
+    qd_ple_spread(packed, d->pieces / 3);
+#endif
   return 0;
 }
 
@@ -440,7 +436,9 @@ static int ple_finish(void *context) {
   if (!d->reading)
     return 0;
   double t = now();
+#ifdef __APPLE__
   dispatch_group_wait(d->group, DISPATCH_TIME_FOREVER);
+#endif
   d->reading = 0;
   d->phases[QD_PHASES - 1] += now() - t;
   if (d->read_status)

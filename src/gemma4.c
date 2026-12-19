@@ -7,32 +7,21 @@
 #include "gemma4_moe.h"
 #include "gemma4_park.h"
 #include "gemma4_scratch.h"
+#include "graph_cache.h"
 #include "logit_sampler.h"
 #include "qwen35_ops.h"
+#include "stage_device.h"
 #include "vision.h"
+#include "weights_bind.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-int stage_open(const char *);
-const char *stage_open_error(void);
-void stage_close(void);
-int stage_buffer(size_t);
-void *stage_data(unsigned);
-int stage_op_with_read_mask(const char *, const uint32_t *, uint32_t,
-                            const uint32_t *, uint32_t, uint32_t, uint32_t,
-                            uint32_t, uint32_t);
-double stage_run_mask(uint32_t, uint32_t, const uint8_t *);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t);
-uint32_t stage_op_count(void);
-int stage_compile_pipelines(const char *const *, uint32_t);
-double stage_warm_residency(void);
-
 enum {
-  MAX_OPS = 2048,
+  MAX_OPS = 4096,
+  GEMMA_VARIANTS = 64,
   PARTS = GEMMA4_PARTS,
   GLOBAL_RECORD = GEMMA4_GLOBAL_RECORD
 };
@@ -63,8 +52,8 @@ typedef struct {
   uint64_t scratch;
   int opened, failed;
   double bind_s, prewarm_s, gpu_s, *times;
+  qd_graph_cache cache;
   qd_op ops[MAX_OPS];
-  uint8_t plan[MAX_OPS];
   char error[512];
 } gemma;
 
@@ -266,27 +255,10 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
     q35_op_argmax(&g, e->logits, 0, e->pairs, e->token, e->ids, V, 1, 258882,
                   258883);
   }
-  if (g.failed || qd_plan_ops(e->ops, g.count, e->plan))
-    return fail(e, "cannot plan Gemma graph");
-  uint32_t base = stage_op_count();
-  for (uint32_t i = 0; i < g.count; i++) {
-    qd_op *op = g.ops + i;
-    const qd_signature *s = qd_lookup(op->kernel);
-    if (!s || s->count != op->count ||
-        stage_op_with_read_mask(op->kernel, op->buffers, op->count, op->params,
-                                op->groups[0], op->groups[1], op->groups[2],
-                                op->width,
-                                ((1u << op->count) - 1u) & ~s->writes) < 0) {
-      stage_truncate_ops(base);
-      return fail(e, "cannot encode %s", op->kernel);
-    }
-  }
-  double elapsed = stage_run_mask(base, base + g.count, e->plan);
-  stage_truncate_ops(base);
-  if (elapsed < 0)
-    return fail(e, "Gemma Metal submission failed");
-  e->gpu_s += stage_gpu_seconds();
-  return 0;
+  if (g.failed)
+    return fail(e, "cannot build Gemma graph");
+  return qd_graph_cache_run(&e->cache, e->ops, g.count, &e->gpu_s, e->error,
+                            sizeof e->error);
 }
 #undef NORM
 #undef EMIT
@@ -549,6 +521,8 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     e->valid = pos;
   r->decode_wall_s = now() - first;
   r->decode_gpu_s = e->gpu_s - gpu;
+  r->variants = qd_graph_cache_count(&e->cache);
+  r->evictions = (uint32_t)e->cache.evictions;
   e->failed = 0;
   return 0;
 }
@@ -576,6 +550,7 @@ static void close_model(qd_adapter *a) {
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
+  qd_graph_cache_free(&e->cache);
   free(e);
 }
 
@@ -618,6 +593,10 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   }
   if (e->chunk > e->cap)
     e->chunk = e->cap;
+  if (qd_graph_cache_init(&e->cache, o->variant_limit ? o->variant_limit : GEMMA_VARIANTS)) {
+    fail(e, "out of memory");
+    goto bad;
+  }
   e->gram = o->copy_gram;
   e->limit =
       e->gram ? (o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT) : 0;

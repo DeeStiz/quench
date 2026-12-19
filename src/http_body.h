@@ -1,6 +1,6 @@
 // HTTP/1.1 body framing for the one-request-per-connection chat server.
-#pragma once
-
+#ifndef QUENCH_HTTP_BODY_H
+#define QUENCH_HTTP_BODY_H
 #include <stddef.h>
 
 enum { QH_DONE = 0, QH_MORE = 1 };
@@ -25,3 +25,5 @@ int qh_parse(qh_headers *out, char *fields, size_t limit);
 // complete chunks in place. Returns QH_MORE, QH_DONE, or an HTTP error.
 // After QH_DONE the first decoded bytes of the buffer are the body.
 int qh_decode(qh_chunks *s, char *buf, size_t received, size_t limit);
+
+#endif

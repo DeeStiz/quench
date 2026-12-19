@@ -2,7 +2,8 @@
 // count and sample rate, written in streamed pieces. The header is written up
 // front with placeholder sizes and fixed on close; on an unseekable stream (a
 // pipe) the sizes stay 0xFFFFFFFF, the usual streaming convention.
-#pragma once
+#ifndef QUENCH_AUDIO_IO_H
+#define QUENCH_AUDIO_IO_H
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,3 +29,5 @@ uint64_t qa_wav_frames(const qa_wav *w);
 // Fixes the header sizes, flushes and closes (a created file). 0, or -1 if
 // any write failed; w is freed either way.
 int qa_wav_close(qa_wav *w);
+
+#endif

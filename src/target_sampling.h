@@ -1,6 +1,7 @@
 // The target distribution for Qwen4 and Inkling speculative decoding.
 // The caller owns the RNG and the draft distribution.
-#pragma once
+#ifndef QUENCH_TARGET_SAMPLING_H
+#define QUENCH_TARGET_SAMPLING_H
 #include "engine.h"
 
 typedef struct {
@@ -51,3 +52,5 @@ typedef struct {
 // u and accept are independent uniforms in [0, 1). Returns vocab on error.
 uint32_t qd_target_pick(qd_target_row row, const qd_proposal *proposal,
                         double u, double accept);
+
+#endif

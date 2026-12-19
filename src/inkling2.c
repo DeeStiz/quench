@@ -7,48 +7,23 @@
 #include "inkling2_park.h"
 
 #include "checkpoint.h"
-#include "decode_graph.h"
 #include "dspark.h"
+#include "graph_cache.h"
 #include "inkling2_graph.h"
-#include "verify_width.h"
+#include "stage_device.h"
 #include "target_sampling.h"
+#include "verify_width.h"
+#include "weights_bind.h"
 
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_open(const char *path);
-const char *stage_open_error(void);
-void stage_close(void);
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
-int stage_save_range(uint32_t begin, uint32_t end);
-int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
-int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
-                          uint32_t value);
-int stage_replay_saved(uint32_t index);
-int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
-                      const uint8_t *barrier);
-void stage_discard_slot(uint32_t slot);
-int stage_commit_slot(uint32_t slot);
-double stage_wait_slot(uint32_t slot);
-int stage_slots_busy(void);
-int stage_compile_pipelines(const char *const *kernels, uint32_t count);
-double stage_warm_residency(void);
-int stage_profiling(void);
 
 enum {
   INK_VARIANTS = 256,
@@ -57,17 +32,7 @@ enum {
   INK_COPY_PAUSE = 8,
 };
 
-
 typedef ink_visit_state visit_state;
-
-typedef struct {
-  uint64_t key;
-  int saved, reuse;
-  uint64_t used;
-  uint32_t count;
-  qd_op *ops;
-  uint8_t *plan;
-} ink_variant;
 
 typedef struct {
   uint32_t gram, limit, count, cap, misses, pause;
@@ -94,11 +59,8 @@ typedef struct {
 
   // Graph ops & variant cache:
   qd_op *ops;
-  uint8_t plan[INK_MAX_OPS];
-  ink_variant variants[INK_VARIANTS];
-  ink_variant *in_flight; // variant currently executing in slot 0 (never evict/patch)
-  uint32_t variant_limit, evictions, overlapped;
-  uint64_t tick;
+  qd_graph_cache cache;
+  uint32_t variant_limit, overlapped;
   double gpu_seconds;
 
   // Optional reusable DSpark block-8 speculative drafter:
@@ -324,194 +286,22 @@ static int build_dspark_block(ink_engine *e, const ds_owed *owed,
   return 0;
 }
 
-// ---- Variant cache & Metal submission --------------------------------------
-
-static uint64_t hash_ops(const qd_op *ops, uint32_t count) {
-  uint64_t h = 1469598103934665603ull;
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *o = &ops[i];
-    h = (h ^ (uintptr_t)o->kernel) * 1099511628211ull;
-    h = (h ^ o->count ^ ((uint64_t)o->width << 8)) * 1099511628211ull;
-    for (uint32_t j = 0; j < 3; ++j)
-      h = (h ^ o->groups[j]) * 1099511628211ull;
-    for (uint32_t j = 0; j < o->count; ++j)
-      h = (h ^ o->buffers[j]) * 1099511628211ull;
-  }
-  return h;
-}
-
-static int same_shape(const ink_variant *v, const qd_op *ops, uint32_t count) {
-  if (v->count != count)
-    return 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *a = &v->ops[i], *b = &ops[i];
-    if (a->kernel != b->kernel || a->count != b->count || a->width != b->width ||
-        memcmp(a->groups, b->groups, sizeof a->groups) ||
-        memcmp(a->buffers, b->buffers, a->count * sizeof *a->buffers))
-      return 0;
-  }
-  return 1;
-}
-
-static int prepare_variant(ink_engine *e, ink_variant *v, const qd_op *ops,
-                           uint32_t count) {
-  if (v->saved >= 0) {
-    for (uint32_t i = 0; i < count; ++i)
-      for (uint32_t s = 0; s < 8; ++s)
-        if (v->ops[i].params[s] != ops[i].params[s]) {
-          if (stage_patch_saved_u32((uint32_t)v->saved, i, s, ops[i].params[s]))
-            return fail(e->g.error, sizeof e->g.error, "cannot patch saved op");
-          v->ops[i].params[s] = ops[i].params[s];
-        }
-    return 0;
-  }
-  uint32_t begin = stage_op_count();
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *o = &ops[i];
-    const qd_signature *sig = qd_lookup(o->kernel);
-    if (!sig || sig->count != o->count) {
-      stage_truncate_ops(begin);
-      return fail(e->g.error, sizeof e->g.error, "unknown kernel %s", o->kernel);
-    }
-    uint32_t rmask = ((1u << o->count) - 1u) & ~(uint32_t)sig->writes;
-    if (stage_op_with_read_mask(o->kernel, o->buffers, o->count, o->params,
-                                o->groups[0], o->groups[1], o->groups[2],
-                                o->width, rmask) < 0) {
-      stage_truncate_ops(begin);
-      return fail(e->g.error, sizeof e->g.error, "cannot encode %s", o->kernel);
-    }
-  }
-  int saved = v->reuse >= 0
-                  ? (stage_resave_range((uint32_t)v->reuse, begin,
-                                        begin + count)
-                         ? -1
-                         : v->reuse)
-                  : stage_save_range(begin, begin + count);
-  stage_truncate_ops(begin);
-  if (saved < 0)
-    return fail(e->g.error, sizeof e->g.error, "cannot save graph variant");
-  v->ops = malloc(count * sizeof *v->ops);
-  v->plan = malloc(count);
-  if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan)) {
-    free(v->ops);
-    free(v->plan);
-    v->ops = NULL;
-    v->plan = NULL;
-    return fail(e->g.error, sizeof e->g.error, "cannot plan barriers");
-  }
-  memcpy(v->ops, ops, count * sizeof *v->ops);
-  v->count = count;
-  v->saved = saved;
-  v->reuse = -1;
-  return 0;
-}
-
-static ink_variant *find_variant(ink_engine *e, const qd_op *ops,
-                                 uint32_t count, int *need_wait) {
-  if (need_wait)
-    *need_wait = 0;
-  uint64_t key = hash_ops(ops, count);
-  ink_variant *slot = NULL, *victim = NULL;
-  for (uint32_t i = 0; i < e->variant_limit; ++i) {
-    ink_variant *v = &e->variants[i];
-    if (v->saved >= 0) {
-      if (v->key == key && same_shape(v, ops, count)) {
-        if (e->in_flight && v == e->in_flight) {
-          if (need_wait)
-            *need_wait = 1;
-          return NULL;
-        }
-        v->used = ++e->tick;
-        return v;
-      }
-      if (v != e->in_flight && (!victim || v->used < victim->used))
-        victim = v;
-    } else if (!slot) {
-      slot = v;
-    }
-  }
-  if (e->in_flight) {
-    // Do not create or evict a variant while slot 0 is executing on the GPU.
-    if (need_wait)
-      *need_wait = 1;
-    return NULL;
-  }
-  if (!slot) {
-    if (stage_slots_busy()) {
-      fail(e->g.error, sizeof e->g.error, "cannot evict variant while slot busy");
-      return NULL;
-    }
-    slot = victim;
-    free(slot->ops);
-    free(slot->plan);
-    slot->ops = NULL;
-    slot->plan = NULL;
-    slot->reuse = slot->saved;
-    slot->saved = -1;
-    ++e->evictions;
-  }
-  slot->key = key;
-  slot->used = ++e->tick;
-  return slot;
-}
+// ---- Variant cache & Metal submission (src/graph_cache.c) ------------------
 
 static int submit_ops(ink_engine *e, const qd_op *ops, uint32_t count) {
-  ink_variant *v = find_variant(e, ops, count, NULL);
-  if (!v || prepare_variant(e, v, ops, count))
-    return -1;
-  stage_truncate_ops(0);
-  if (stage_replay_saved((uint32_t)v->saved))
-    return fail(e->g.error, sizeof e->g.error, "cannot replay saved ops");
-  double w = stage_run_mask(0, count, v->plan);
-  stage_truncate_ops(0);
-  if (w < 0)
-    return fail(e->g.error, sizeof e->g.error, "Metal dispatch failed");
-  e->gpu_seconds += stage_gpu_seconds();
-  return 0;
+  return qd_graph_cache_run(&e->cache, ops, count, &e->gpu_seconds, e->g.error,
+                            sizeof e->g.error);
 }
 
-// Encode ops into command buffer slot (0 or 1). When e->in_flight != NULL (slot 0
-// pending), returns 1 if encoding would need to create/evict/patch an active
-// variant (caller then skips overlap and runs synchronously after slot 0 finishes).
 static int encode_slot_ops(ink_engine *e, uint32_t slot, const qd_op *ops,
-                           uint32_t count, ink_variant **out_var) {
-  int wait = 0;
-  ink_variant *v = find_variant(e, ops, count, &wait);
-  if (!v)
-    return wait ? 1 : -1;
-  if (e->in_flight && v->saved < 0)
-    return 1;
-  if (prepare_variant(e, v, ops, count))
-    return -1;
-  stage_truncate_ops(0);
-  if (stage_replay_saved((uint32_t)v->saved)) {
-    stage_truncate_ops(0);
-    return fail(e->g.error, sizeof e->g.error, "cannot replay saved ops");
-  }
-  int rc = stage_encode_slot(slot, 0, count, v->plan);
-  stage_truncate_ops(0);
-  if (rc)
-    return fail(e->g.error, sizeof e->g.error, "cannot encode Metal slot %u", slot);
-  if (out_var)
-    *out_var = v;
-  return 0;
+                           uint32_t count, qd_graph_variant **out_var) {
+  return qd_graph_cache_encode_slot(&e->cache, slot, ops, count, out_var,
+                                    e->g.error, sizeof e->g.error);
 }
 
 static int wait_slot_ops(ink_engine *e, uint32_t slot) {
-  double w = stage_wait_slot(slot);
-  if (slot == 0)
-    e->in_flight = NULL;
-  if (w < 0)
-    return fail(e->g.error, sizeof e->g.error, "Metal slot %u failed", slot);
-  e->gpu_seconds += stage_gpu_seconds();
-  return 0;
-}
-
-static uint32_t variants_count(const ink_engine *e) {
-  uint32_t n = 0;
-  for (uint32_t i = 0; i < e->variant_limit; ++i)
-    n += e->variants[i].saved >= 0;
-  return n;
+  return qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_seconds, e->g.error,
+                                  sizeof e->g.error);
 }
 
 // ---- Copy drafts -----------------------------------------------------------
@@ -836,11 +626,11 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
                                                             : last_ds_rows)
                           : 1u);
         if (can_overlap) {
-          ink_variant *v0 = NULL;
+          qd_graph_variant *v0 = NULL;
           if (encode_slot_ops(e, 0, e->ops, ds_ops, &v0) ||
               stage_commit_slot(0))
             return fail(e->g.error, sizeof e->g.error, "cannot submit DSpark slot 0");
-          e->in_flight = v0;
+          qd_graph_cache_set_in_flight(&e->cache, v0);
           // Overlap: pre-encode target verify graph into slot 1 while GPU runs slot 0!
           uint32_t v_ops = 0;
           if (!ink_graph_forward(&e->g, e->pos, pre_rows, 2, pre_rows > 1, 1, e->ops,
@@ -1257,17 +1047,13 @@ static int prewarm_inkling(ink_engine *e) {
   int cap_ds = e->dspark ? 1 : 0;
   uint32_t cnt = 0;
   for (uint32_t r = 1; r <= max_r; ++r) {
-    if (ink_graph_forward(&e->g, 0, r, 2, r > 1, cap_ds, e->ops, INK_MAX_OPS, &cnt))
-      return -1;
-    ink_variant *v = find_variant(e, e->ops, cnt, NULL);
-    if (!v || prepare_variant(e, v, e->ops, cnt))
+    if (ink_graph_forward(&e->g, 0, r, 2, r > 1, cap_ds, e->ops, INK_MAX_OPS, &cnt) ||
+        qd_graph_cache_prepare(&e->cache, e->ops, cnt, e->g.error, sizeof e->g.error))
       return -1;
   }
   if (e->options.batch_verify && !e->dspark) {
-    if (build_restore(e, 1, e->ops, INK_MAX_OPS, &cnt))
-      return -1;
-    ink_variant *v = find_variant(e, e->ops, cnt, NULL);
-    if (!v || prepare_variant(e, v, e->ops, cnt))
+    if (build_restore(e, 1, e->ops, INK_MAX_OPS, &cnt) ||
+        qd_graph_cache_prepare(&e->cache, e->ops, cnt, e->g.error, sizeof e->g.error))
       return -1;
   }
   if (e->dspark && e->options.batch_verify) {
@@ -1279,10 +1065,8 @@ static int prewarm_inkling(ink_engine *e) {
           continue;
         ds_owed o = {.restore_keep = rest ? 1u : 0u, .commit_pos = 0, .commit_rows = cr};
         if (build_dspark_block(e, &o, 64, e->ds_max_drafts, NULL, e->ops,
-                               INK_MAX_OPS, &cnt))
-          return -1;
-        ink_variant *v = find_variant(e, e->ops, cnt, NULL);
-        if (!v || prepare_variant(e, v, e->ops, cnt))
+                               INK_MAX_OPS, &cnt) ||
+            qd_graph_cache_prepare(&e->cache, e->ops, cnt, e->g.error, sizeof e->g.error))
           return -1;
       }
     }
@@ -1299,10 +1083,7 @@ static void inkling2_close(qd_adapter *a) {
   if (e->opened)
     stage_close();
   qd_scratch_free(&e->g.scratch);
-  for (uint32_t i = 0; i < INK_VARIANTS; ++i) {
-    free(e->variants[i].ops);
-    free(e->variants[i].plan);
-  }
+  qd_graph_cache_free(&e->cache);
   free(e->copy.ids);
   free(e->copy.latest);
   free(e->seen);
@@ -1351,8 +1132,11 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
       (e->options.variant_limit >= 8 && e->options.variant_limit <= INK_VARIANTS)
           ? e->options.variant_limit
           : INK_VARIANTS;
-  for (uint32_t i = 0; i < INK_VARIANTS; ++i)
-    e->variants[i].saved = e->variants[i].reuse = -1;
+  if (qd_graph_cache_init(&e->cache, e->variant_limit)) {
+    fail(error, error_size, "out of memory");
+    inkling2_close((qd_adapter *)e);
+    return NULL;
+  }
 
   if (load_config(e, directory)) {
     fail(error, error_size, "%s", e->g.error);
@@ -1444,7 +1228,7 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
       return NULL;
     }
     e->prewarm_s = now() - tp;
-    e->prewarm_variants = variants_count(e);
+    e->prewarm_variants = qd_graph_cache_count(&e->cache);
   }
   return (qd_adapter *)e;
 }
@@ -1512,8 +1296,8 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->copy[0] = e->copy.blocks;
   r->copy[1] = e->copy.proposed;
   r->copy[2] = e->copy.accepted;
-  r->variants = variants_count(e);
-  r->evictions = e->evictions;
+  r->variants = qd_graph_cache_count(&e->cache);
+  r->evictions = (uint32_t)e->cache.evictions;
   r->scratch_bytes = e->g.scratch.bytes;
   r->chunk_seconds = e->chunk_s;
   e->failed = 0;
@@ -1640,8 +1424,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->copy[0] = e->copy.blocks;
   r->copy[1] = e->copy.proposed;
   r->copy[2] = e->copy.accepted;
-  r->variants = variants_count(e);
-  r->evictions = e->evictions;
+  r->variants = qd_graph_cache_count(&e->cache);
+  r->evictions = (uint32_t)e->cache.evictions;
   r->scratch_bytes = e->g.scratch.bytes;
   ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
   free(out);

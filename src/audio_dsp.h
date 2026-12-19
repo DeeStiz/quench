@@ -12,7 +12,8 @@
 // caller plans barriers (qd_plan_ops) and submits (qa_submit or its own
 // stage_op / stage_run_mask sequence). Call qa_dsp_register() once before
 // planning so qd_lookup knows these kernels.
-#pragma once
+#ifndef QUENCH_AUDIO_DSP_H
+#define QUENCH_AUDIO_DSP_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -132,3 +133,5 @@ int qa_irfft_frames(const qa_istft *s, const float *spectrum, uint32_t frames,
 // in the references.
 int qa_overlap_add(const qa_istft *s, const float *blocks, uint32_t frames,
                    size_t first, size_t count, float *out, size_t out_stride);
+
+#endif

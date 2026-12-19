@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_SPEECH_ORT_H
+#define QUENCH_SPEECH_ORT_H
 #include "fish_voice.h"
 #include "tokenizer.h"
 #include "speech_graph.h"
@@ -23,3 +24,5 @@ struct fish_voice {
 struct fast_style *read_style(const char *dir);
 float *supertonic(fish_voice *v, const char *text, size_t *length,
                   fish_cancel cancel, void *user);
+
+#endif

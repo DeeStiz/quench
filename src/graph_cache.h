@@ -1,0 +1,62 @@
+#ifndef QUENCH_GRAPH_CACHE_H
+#define QUENCH_GRAPH_CACHE_H
+
+// Shared LRU cache of saved Metal 4 op graphs across token adapters.
+//
+// Each entry hashes the op sequence shape (kernel pointer, buffer handles,
+// threadgroup counts, and threadgroup width), records it once via
+// stage_save_range / stage_resave_range, plans dispatch barriers once via
+// qd_plan_ops, and on subsequent hits patches only changed u32 parameter words
+// in-place via stage_patch_saved_u32 before replaying directly through
+// stage_run_saved or stage_encode_saved_slot.
+
+#include "graph_ir.h"
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+  uint64_t key;
+  uint64_t used;
+  qd_op *ops;
+  uint8_t *plan;
+  uint32_t count;
+  int32_t saved;
+  int32_t reuse;
+} qd_graph_variant;
+
+typedef struct {
+  qd_graph_variant *entries;
+  uint32_t capacity;
+  uint64_t tick;
+  uint64_t evictions;
+  qd_graph_variant *in_flight;
+} qd_graph_cache;
+
+int qd_graph_cache_init(qd_graph_cache *c, uint32_t capacity);
+void qd_graph_cache_free(qd_graph_cache *c);
+uint32_t qd_graph_cache_count(const qd_graph_cache *c);
+
+// Record/patch ops in the cache without executing them (for prewarming).
+int qd_graph_cache_prepare(qd_graph_cache *c, const qd_op *ops, uint32_t count,
+                           char *error, size_t error_size);
+
+// Synchronously prepare/patch and run ops via saved-graph execution.
+// Adds stage_gpu_seconds() to *gpu_seconds when non-NULL.
+int qd_graph_cache_run(qd_graph_cache *c, const qd_op *ops, uint32_t count,
+                       double *gpu_seconds, char *error, size_t error_size);
+
+// Encode ops into split command-buffer slot (0 or 1).
+// When c->in_flight != NULL, returns 1 if encoding would touch/evict/create a
+// variant while slot 0 is executing on the GPU (caller then falls back to
+// synchronous submission after waiting). Returns 0 on success and -1 on error.
+int qd_graph_cache_encode_slot(qd_graph_cache *c, uint32_t slot,
+                               const qd_op *ops, uint32_t count,
+                               qd_graph_variant **out_variant, char *error,
+                               size_t error_size);
+
+void qd_graph_cache_set_in_flight(qd_graph_cache *c, qd_graph_variant *v);
+int qd_graph_cache_wait_slot(qd_graph_cache *c, uint32_t slot,
+                             double *gpu_seconds, char *error,
+                             size_t error_size);
+
+#endif

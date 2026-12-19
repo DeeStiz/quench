@@ -2,7 +2,10 @@
 // Metal talker + CPU codec, src/qwen3_tts_lane.c) and Qwen3-ASR 0.6B
 // (16 kHz, CPU/ONNX). Supertonic and ASR use no GPU memory; Qwen3-TTS
 // checks GPU headroom when it loads and can be unloaded (qv_tts_unload).
+#include "lane_abi.h"
 #include "voice_engine.h"
+
+QUENCH_EXPORT_LANE_ABI(QD_LANE_PLUGIN_VOICE, "voice", qv_voice_lane_api)
 
 #include "fish_voice.h"
 #include "qwen3_tts.h"

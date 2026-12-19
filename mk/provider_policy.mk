@@ -6,13 +6,15 @@ build/quench-generate: $(OBJ)/src/provider_policy.o $(OBJ)/src/generate_options.
 
 .PHONY: provider-policy-test model-family-test generate-options-test
 provider-policy-test: build/provider_policy_test
-	./build/provider_policy_test
+	build/provider_policy_test
 
 model-family-test: build/model_family_test
-	./build/model_family_test
+	build/model_family_test
 
 generate-options-test: build/generate_options_test
-	./build/generate_options_test
+	build/generate_options_test
+
+portable-test: model-family-test provider-policy-test generate-options-test
 
 build/provider_policy_test: $(OBJ)/tests/provider_policy_test.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
@@ -20,7 +22,7 @@ build/provider_policy_test: $(OBJ)/tests/provider_policy_test.o $(OBJ)/src/provi
 # Links every layer that keys a table by family (chat, policy, registry) so a
 # family missing a row fails here, without Metal.
 build/model_family_test: $(OBJ)/tests/model_family_test.o $(OBJ)/src/provider_policy.o $(CHAT)
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -lm -o $@
 
 build/generate_options_test: $(OBJ)/tests/generate_options_test.o $(OBJ)/src/generate_options.o $(OBJ)/src/provider_policy.o $(OBJ)/src/model_family.o
 	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@

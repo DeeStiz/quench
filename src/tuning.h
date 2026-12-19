@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_TUNING_H
+#define QUENCH_TUNING_H
 #include "engine.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -74,3 +75,5 @@ void tune_apply(tune_options options, const char *model, const char *library,
                 qd_engine_options *engine);
 int tune_command(int argc, char **argv);
 int tune_measure(tune_plan *plan, const char *path, int deep);
+
+#endif

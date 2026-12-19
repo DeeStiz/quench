@@ -21,9 +21,10 @@
 #include "vision.h"
 
 #include "adapter.h"
+#include "graph_cache.h"
 #include "logit_sampler.h"
-#include "decode_graph.h"
 #include "qwen35_forward.h"
+#include "stage_device.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -35,44 +36,10 @@
 #include <time.h>
 #include <unistd.h>
 
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_open(const char *path);
-const char *stage_open_error(void);
-void stage_close(void);
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-const void *stage_mapped_data(unsigned index);
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_seal_buffer(unsigned index);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
-int stage_save_range(uint32_t begin, uint32_t end);
-int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
-int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
-                          uint32_t value);
-int stage_replay_saved(uint32_t index);
-int stage_compile_pipelines(const char *const *kernels, uint32_t count);
-double stage_warm_residency(void);
-
 enum {
   Q35_VARIANTS = 64,
   Q35_SPAN_LIMIT = 1u << 30,
 };
-
-typedef struct {
-  uint64_t key, used;
-  int saved, reuse;
-  uint32_t count;
-  qd_op *ops;
-  uint8_t *plan;
-} q35_variant;
 
 typedef struct {
   qd_engine_options options;
@@ -90,9 +57,7 @@ typedef struct {
   uint32_t tap_rows; // rows the taps hold
 
   qd_op *ops;
-  q35_variant variants[Q35_VARIANTS];
-  uint32_t evictions;
-  uint64_t tick;
+  qd_graph_cache cache;
   double gpu_seconds;
 
   uint32_t *chunks;
@@ -420,146 +385,11 @@ static int overlay(q35_forward *f, uint32_t xa, uint32_t start, uint32_t rows) {
   return 0;
 }
 
-// ---- Saved graph variants (same scheme as the Nemotron-H adapter) -----------
+// ---- Saved graph variants (src/graph_cache.c) -------------------------------
 
-static uint64_t hash_ops(const qd_op *ops, uint32_t count) {
-  uint64_t h = 1469598103934665603ull;
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *o = &ops[i];
-    h = (h ^ (uintptr_t)o->kernel) * 1099511628211ull;
-    h = (h ^ o->count ^ ((uint64_t)o->width << 8)) * 1099511628211ull;
-    for (uint32_t j = 0; j < 3; ++j)
-      h = (h ^ o->groups[j]) * 1099511628211ull;
-    for (uint32_t j = 0; j < o->count; ++j)
-      h = (h ^ o->buffers[j]) * 1099511628211ull;
-  }
-  return h;
-}
-
-static int same_shape(const q35_variant *v, const qd_op *ops, uint32_t count) {
-  if (v->count != count)
-    return 0;
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *a = &v->ops[i], *b = &ops[i];
-    if (a->kernel != b->kernel || a->count != b->count || a->width != b->width ||
-        memcmp(a->groups, b->groups, sizeof a->groups) ||
-        memcmp(a->buffers, b->buffers, a->count * sizeof *a->buffers))
-      return 0;
-  }
-  return 1;
-}
-
-static int prepare_variant(q35_engine *e, q35_variant *v, const qd_op *ops,
-                           uint32_t count) {
-  if (v->saved >= 0) {
-    for (uint32_t i = 0; i < count; ++i)
-      for (uint32_t s = 0; s < 8; ++s)
-        if (v->ops[i].params[s] != ops[i].params[s]) {
-          if (stage_patch_saved_u32((uint32_t)v->saved, i, s, ops[i].params[s]))
-            return fail(e->f.error, sizeof e->f.error, "cannot patch saved op");
-          v->ops[i].params[s] = ops[i].params[s];
-        }
-    return 0;
-  }
-  uint32_t begin = stage_op_count();
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *o = &ops[i];
-    const qd_signature *sig = qd_lookup(o->kernel);
-    if (!sig || sig->count != o->count) {
-      stage_truncate_ops(begin);
-      return fail(e->f.error, sizeof e->f.error, "unknown kernel %s", o->kernel);
-    }
-    uint32_t rmask = ((1u << o->count) - 1u) & ~(uint32_t)sig->writes;
-    if (stage_op_with_read_mask(o->kernel, o->buffers, o->count, o->params,
-                                o->groups[0], o->groups[1], o->groups[2],
-                                o->width, rmask) < 0) {
-      stage_truncate_ops(begin);
-      return fail(e->f.error, sizeof e->f.error, "cannot encode %s", o->kernel);
-    }
-  }
-  int saved = v->reuse >= 0
-                  ? (stage_resave_range((uint32_t)v->reuse, begin, begin + count)
-                         ? -1
-                         : v->reuse)
-                  : stage_save_range(begin, begin + count);
-  stage_truncate_ops(begin);
-  if (saved < 0)
-    return fail(e->f.error, sizeof e->f.error, "cannot save graph variant");
-  v->ops = malloc(count * sizeof *v->ops);
-  v->plan = malloc(count);
-  if (!v->ops || !v->plan || qd_plan_ops(ops, count, v->plan)) {
-    free(v->ops);
-    free(v->plan);
-    v->ops = NULL;
-    v->plan = NULL;
-    return fail(e->f.error, sizeof e->f.error, "cannot plan barriers");
-  }
-  memcpy(v->ops, ops, count * sizeof *v->ops);
-  v->count = count;
-  v->saved = saved;
-  v->reuse = -1;
-  return 0;
-}
-
-static q35_variant *find_variant(q35_engine *e, const qd_op *ops,
-                                 uint32_t count) {
-  uint64_t key = hash_ops(ops, count);
-  q35_variant *slot = NULL, *victim = NULL;
-  for (uint32_t i = 0; i < Q35_VARIANTS; ++i) {
-    q35_variant *v = &e->variants[i];
-    if (v->saved >= 0) {
-      if (v->key == key && same_shape(v, ops, count)) {
-        v->used = ++e->tick;
-        return v;
-      }
-      if (!victim || v->used < victim->used)
-        victim = v;
-    } else if (!slot) {
-      slot = v;
-    }
-  }
-  if (!slot) {
-    slot = victim;
-    free(slot->ops);
-    free(slot->plan);
-    slot->ops = NULL;
-    slot->plan = NULL;
-    slot->reuse = slot->saved;
-    slot->saved = -1;
-    ++e->evictions;
-  }
-  slot->key = key;
-  slot->used = ++e->tick;
-  return slot;
-}
-
-// The graph runs as ops [base, base + count) after whatever the device's op
-// list holds (nothing when the adapter owns the device; on a shared session
-// another component's recorded ops), and the list is truncated back to base.
 static int submit_ops(q35_engine *e, const qd_op *ops, uint32_t count) {
-  q35_variant *v = find_variant(e, ops, count);
-  if (prepare_variant(e, v, ops, count))
-    return -1;
-  uint32_t base = stage_op_count();
-  if (stage_replay_saved((uint32_t)v->saved)) {
-    stage_truncate_ops(base);
-    return fail(e->f.error, sizeof e->f.error, "cannot replay saved ops");
-  }
-  double w = stage_op_count() == base + count
-                 ? stage_run_mask(base, base + count, v->plan)
-                 : -1.0;
-  stage_truncate_ops(base);
-  if (w < 0)
-    return fail(e->f.error, sizeof e->f.error, "Metal dispatch failed");
-  e->gpu_seconds += stage_gpu_seconds();
-  return 0;
-}
-
-static uint32_t variants_count(const q35_engine *e) {
-  uint32_t n = 0;
-  for (uint32_t i = 0; i < Q35_VARIANTS; ++i)
-    n += e->variants[i].saved >= 0;
-  return n;
+  return qd_graph_cache_run(&e->cache, ops, count, &e->gpu_seconds, e->f.error,
+                            sizeof e->f.error);
 }
 
 // ---- Running ---------------------------------------------------------------
@@ -627,8 +457,8 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
 }
 
 static void finish_result(const q35_engine *e, qd_engine_result *r) {
-  r->variants = variants_count(e);
-  r->evictions = e->evictions;
+  r->variants = qd_graph_cache_count(&e->cache);
+  r->evictions = (uint32_t)e->cache.evictions;
   r->scratch_bytes = e->f.scratch.bytes;
 }
 
@@ -825,10 +655,7 @@ static void q35_close(qd_adapter *a) {
   q35_manifest_free(&e->m);
   free(e->handles);
   qd_scratch_free(&e->f.scratch);
-  for (uint32_t i = 0; i < Q35_VARIANTS; ++i) {
-    free(e->variants[i].ops);
-    free(e->variants[i].plan);
-  }
+  qd_graph_cache_free(&e->cache);
   free(e->ops);
   free(e->chunks);
   free(e->chunk_s);
@@ -860,8 +687,11 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->f.scratch.lowest_handle = 1;
   e->f.scratch.limit = e->options.scratch_limit ? e->options.scratch_limit
                                               : QD_ENGINE_SCRATCH_LIMIT;
-  for (uint32_t i = 0; i < Q35_VARIANTS; ++i)
-    e->variants[i].saved = e->variants[i].reuse = -1;
+  if (qd_graph_cache_init(&e->cache, options->variant_limit ? options->variant_limit : Q35_VARIANTS)) {
+    fail(error, error_size, "out of memory");
+    q35_close((qd_adapter *)e);
+    return NULL;
+  }
 
   // Config, loop and every tensor role, from the headers, before Metal opens.
   uint32_t depth = 0;

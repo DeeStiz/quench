@@ -415,12 +415,48 @@ static const qd_signature signatures[] = {
 };
 
 // Tables registered by modules with their own kernels (static storage).
-enum { QD_MODULE_TABLES = 32 };
+enum { QD_MODULE_TABLES = 32, QD_SIG_HASH_CAP = 2048 };
 static struct {
   const qd_signature *table;
   uint32_t count;
 } modules[QD_MODULE_TABLES];
 static uint32_t module_count;
+
+// Open-addressed FNV-1a lookup table over built-in + module signatures.
+static const qd_signature *sig_hash[QD_SIG_HASH_CAP];
+static uint32_t sig_hash_gen, sig_reg_gen = 1;
+
+static uint32_t hash_kernel_name(const char *s) {
+  uint32_t h = 2166136261u;
+  for (; *s; ++s)
+    h = (h ^ (uint8_t)*s) * 16777619u;
+  return h;
+}
+
+static void insert_sig_hash(const qd_signature *sig) {
+  uint32_t mask = QD_SIG_HASH_CAP - 1u;
+  uint32_t slot = hash_kernel_name(sig->name) & mask;
+  for (uint32_t probe = 0; probe < QD_SIG_HASH_CAP; ++probe) {
+    const qd_signature *cur = sig_hash[slot];
+    if (!cur) {
+      sig_hash[slot] = sig;
+      return;
+    }
+    if (!strcmp(cur->name, sig->name))
+      return; // preserve first-registered precedence
+    slot = (slot + 1u) & mask;
+  }
+}
+
+static void rebuild_sig_hash(void) {
+  memset(sig_hash, 0, sizeof sig_hash);
+  for (size_t i = 0; i < sizeof signatures / sizeof *signatures; ++i)
+    insert_sig_hash(&signatures[i]);
+  for (uint32_t t = 0; t < module_count; ++t)
+    for (uint32_t i = 0; i < modules[t].count; ++i)
+      insert_sig_hash(&modules[t].table[i]);
+  sig_hash_gen = sig_reg_gen;
+}
 
 int qd_register_signatures(const qd_signature *table, uint32_t count) {
   if (!table || !count)
@@ -432,6 +468,7 @@ int qd_register_signatures(const qd_signature *table, uint32_t count) {
     return -1;
   modules[module_count].table = table;
   modules[module_count++].count = count;
+  ++sig_reg_gen;
   return 0;
 }
 
@@ -447,9 +484,19 @@ const qd_signature *qd_registered_signature_at(uint32_t i) {
 const qd_signature *qd_lookup(const char *kernel) {
   if (!kernel)
     return NULL;
-  for (size_t i = 0; i < sizeof signatures / sizeof *signatures; ++i)
-    if (!strcmp(signatures[i].name, kernel))
-      return &signatures[i];
+  if (sig_hash_gen != sig_reg_gen)
+    rebuild_sig_hash();
+  uint32_t mask = QD_SIG_HASH_CAP - 1u;
+  uint32_t slot = hash_kernel_name(kernel) & mask;
+  for (uint32_t probe = 0; probe < QD_SIG_HASH_CAP; ++probe) {
+    const qd_signature *cur = sig_hash[slot];
+    if (!cur)
+      return NULL;
+    if (!strcmp(cur->name, kernel))
+      return cur;
+    slot = (slot + 1u) & mask;
+  }
+  // A full index must not hide a successfully registered module.
   for (uint32_t t = 0; t < module_count; ++t)
     for (uint32_t i = 0; i < modules[t].count; ++i)
       if (!strcmp(modules[t].table[i].name, kernel))
@@ -469,16 +516,28 @@ typedef struct {
 
 typedef op_view (*op_at)(const void *ctx, uint32_t i);
 
+enum { QD_PLAN_STACK_HANDLES = 4096 };
+
 static int plan_core(const void *ctx, op_at at, uint32_t count, uint32_t limit,
                      uint8_t *plan) {
   // A buffer is in the written (read) set when its stamp equals the epoch;
-  // clearing both sets is one increment.
-  uint32_t *written = calloc(limit ? limit : 1, sizeof *written);
-  uint32_t *read = calloc(limit ? limit : 1, sizeof *read);
-  if (!written || !read) {
-    free(written);
-    free(read);
-    return -1;
+  // clearing both sets is one increment. Keep typical graphs off the heap.
+  uint32_t stack_written[QD_PLAN_STACK_HANDLES];
+  uint32_t stack_read[QD_PLAN_STACK_HANDLES];
+  uint32_t *written = stack_written;
+  uint32_t *read = stack_read;
+  int heap = limit > QD_PLAN_STACK_HANDLES;
+  if (heap) {
+    written = calloc(limit, sizeof *written);
+    read = calloc(limit, sizeof *read);
+    if (!written || !read) {
+      free(written);
+      free(read);
+      return -1;
+    }
+  } else if (limit) {
+    memset(written, 0, (size_t)limit * sizeof *written);
+    memset(read, 0, (size_t)limit * sizeof *read);
   }
   uint32_t epoch = 1;
   int status = 0;
@@ -510,8 +569,10 @@ static int plan_core(const void *ctx, op_at at, uint32_t count, uint32_t limit,
       read[b[s]] = epoch;
     }
   }
-  free(written);
-  free(read);
+  if (heap) {
+    free(written);
+    free(read);
+  }
   return status;
 }
 

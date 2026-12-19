@@ -1,5 +1,6 @@
 // Model-independent validation and content stop matching for chat completions.
-#pragma once
+#ifndef QUENCH_CHAT_REQUEST_H
+#define QUENCH_CHAT_REQUEST_H
 #include <jansson.h>
 #include <stdint.h>
 
@@ -40,3 +41,5 @@ void qc_stops_free(qc_stops *s);
 void qc_stops_push(qc_stops *s, const char *text, size_t len,
                    qc_output emit, void *context);
 void qc_stops_flush(qc_stops *s, qc_output emit, void *context);
+
+#endif

@@ -65,6 +65,9 @@ typedef struct {
 
 typedef struct qd_plan_context qd_plan_context;
 
+// Whether arch has a registered memory planner in src/model_plan.c.
+int qd_plan_has_arch(qd_arch arch);
+
 // Reads config.json and every safetensors header in directory. NULL with a
 // message for an unreadable checkpoint or a family without a planner;
 // qd_detect_arch's message explains an unsupported family.

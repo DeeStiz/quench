@@ -1,8 +1,8 @@
 // Qwen4 config.json checks that need no GPU (src/qwen4_config.c), and the one
 // architecture shape this build's graph builder and Metal kernels implement.
 // docs/qwen4-dimensions.md traces every value to the code that fixes it.
-#pragma once
-
+#ifndef QUENCH_QWEN4_CONFIG_H
+#define QUENCH_QWEN4_CONFIG_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -96,3 +96,5 @@ int qwen4_config_read(const char *directory, qwen4_config *c, char *error, size_
 // tap layers; -1 with a message when the trunk has no such layer.
 int qwen4_config_taps(uint32_t layers, const uint32_t *taps, uint32_t count,
                       char *error, size_t size);
+
+#endif

@@ -1,7 +1,8 @@
 // DFlash2 block-diffusion speculative draft model loader and CPU CandidateSelector
 // (RadixArk/Qwen4-35B-A3B-Dflash2: 5 causal sliding-window GQA layers, B=8,
 // grouped dynamic 2-tap conv, rank-256 top-16 bilinear candidate selector).
-#pragma once
+#ifndef QUENCH_DFLASH_H
+#define QUENCH_DFLASH_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -74,3 +75,5 @@ void qd_dflash_walk(uint32_t vocab, const uint16_t *pred_cb, const uint16_t *suc
 // pre-encoded row count in slot 1 (receives hysteresis against re-encoding).
 uint32_t qd_dflash_choose_rows(const float *slot_conf, uint32_t max_rows,
                                uint32_t pre_rows, int sampling);
+
+#endif

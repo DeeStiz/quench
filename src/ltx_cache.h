@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_LTX_CACHE_H
+#define QUENCH_LTX_CACHE_H
 #include <limits.h>
 #include <stable-diffusion.h>
 
@@ -24,3 +25,5 @@ bool ltx_image_init(ltx_image_cache *cache, const char *home, const char *graph,
                     const char *vae, const sd_tensor_t *pixels, int w, int h);
 sd_tensor_t *ltx_image_read(const ltx_image_cache *cache);
 bool ltx_image_write(const ltx_image_cache *cache, const sd_tensor_t *latent);
+
+#endif

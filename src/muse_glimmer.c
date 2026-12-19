@@ -7,13 +7,15 @@
 // With the optional DFlash-2 assistant the target still draws every output ID.
 #include "adapter.h"
 #include "checkpoint.h"
-#include "decode_graph.h"
 #include "dflash.h"
-#include "muse_glimmer_draft.h"
+#include "graph_ir.h"
 #include "logit_sampler.h"
 #include "muse_glimmer_config.h"
+#include "muse_glimmer_draft.h"
 #include "muse_glimmer_graph.h"
 #include "muse_glimmer_park.h"
+#include "stage_device.h"
+#include "weights_bind.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -27,27 +29,6 @@
 _Static_assert((unsigned)MGDF_RANK == QD_DFLASH_RANK &&
                (unsigned)MGDF_TOP == QD_DFLASH_TOPK,
                "Glimmer codebooks must match the DFlash selector");
-
-int stage_open(const char *path);
-const char *stage_open_error(void);
-void stage_close(void);
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-const void *stage_mapped_data(unsigned index);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t count);
-int stage_save_range(uint32_t begin, uint32_t end);
-int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
-int stage_replay_saved(uint32_t index);
-int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
-                          uint32_t value);
-int stage_compile_pipelines(const char *const *kernels, uint32_t count);
-double stage_warm_residency(void);
 
 enum {
   MG15_DEFAULT_CAPACITY = 65536,
@@ -281,7 +262,7 @@ static int same_shape(const mg15_saved *v, const qd_op *ops, uint32_t count) {
 
 static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
   if (same_shape(v, e->ops, count)) {
-    // stage_run_mask has waited for the previous submission. No saved set
+    // stage_run_saved has waited for the previous submission. No saved set
     // aliases a different set's parameters.
     for (uint32_t i = 0; i < count; ++i)
       for (uint32_t j = 0; j < 8u; ++j) {
@@ -292,11 +273,6 @@ static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
           v->ops[i].params[j] = value;
         }
       }
-    if (e->active != v) {
-      stage_truncate_ops(0);
-      if (stage_replay_saved(v->handle))
-        return EFAIL(e, "cannot restore saved dispatches");
-    }
     return 0;
   }
 
@@ -307,7 +283,7 @@ static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
   }
   if (qd_plan_ops(e->ops, count, v->plan))
     return EFAIL(e, "barrier planner failed on Muse Glimmer graph");
-  stage_truncate_ops(0);
+  uint32_t base = stage_op_count();
   for (uint32_t i = 0; i < count; ++i) {
     const qd_op *op = &e->ops[i];
     const qd_signature *sig = qd_lookup(op->kernel);
@@ -316,16 +292,22 @@ static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
     if (!sig || sig->count != op->count ||
         stage_op_with_read_mask(op->kernel, op->buffers, op->count, op->params,
                                 op->groups[0], op->groups[1], op->groups[2],
-                                op->width, ((1u << op->count) - 1u) & ~sig->writes))
+                                op->width, ((1u << op->count) - 1u) & ~sig->writes)) {
+      stage_truncate_ops(base);
       return EFAIL(e, "cannot encode kernel %s", op->kernel);
+    }
   }
   if (!v->count) {
-    int saved = stage_save_range(0, count);
+    int saved = stage_save_range(base, base + count);
+    stage_truncate_ops(base);
     if (saved < 0)
       return EFAIL(e, "cannot save dispatches");
     v->handle = (uint32_t)saved;
-  } else if (stage_resave_range(v->handle, 0, count)) {
-    return EFAIL(e, "cannot replace saved dispatches");
+  } else {
+    int rc = stage_resave_range(v->handle, base, base + count);
+    stage_truncate_ops(base);
+    if (rc)
+      return EFAIL(e, "cannot replace saved dispatches");
   }
   memcpy(v->ops, e->ops, (size_t)count * sizeof *e->ops);
   v->count = count;
@@ -339,7 +321,7 @@ static int submit(mg15_engine *e, uint32_t count, unsigned slot) {
     return -1;
   }
   e->active = v;
-  if (stage_run_mask(0, count, v->plan) < 0.0) {
+  if (stage_run_saved(v->handle, v->plan) < 0.0) {
     e->failed = 1;
     return EFAIL(e, "Muse Glimmer GPU execution failed");
   }

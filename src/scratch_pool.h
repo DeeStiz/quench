@@ -26,7 +26,8 @@
 // The pool has no Metal or stage_* dependency: the adapters pass a backend
 // that calls stage_buffer, and a test or a planner can pass one that only
 // counts.
-#pragma once
+#ifndef QUENCH_SCRATCH_POOL_H
+#define QUENCH_SCRATCH_POOL_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -80,3 +81,5 @@ uint32_t qd_scratch_alloc(qd_scratch_pool *s, uint64_t bytes, char *error,
 
 // Free the pool's tables. The buffers belong to the backend.
 void qd_scratch_free(qd_scratch_pool *s);
+
+#endif

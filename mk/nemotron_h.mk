@@ -15,4 +15,6 @@ nemotron-h-chat-test: build/tokenizer_cli build/chat_cli
 	$(PYTHON) tests/nemotron_h_chat_test.py "$(NEMOTRON_H_MODEL)"
 
 nemotron-h-park-test: build/nemotron_h_park_test
-	./build/nemotron_h_park_test
+	build/nemotron_h_park_test
+
+portable-test: nemotron-h-park-test

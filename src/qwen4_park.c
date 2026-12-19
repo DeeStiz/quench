@@ -1,7 +1,9 @@
 // Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
 #include "qwen4_park.h"
 
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,12 +55,21 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
   const uint64_t *offs = offsets;
   void *const *ptrs = bufs;
   const uint64_t *sizes = e->state_sizes;
+#ifdef __APPLE__
   dispatch_apply(e->state_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
     if (save)
       memcpy(data + offs[i], ptrs[i], sizes[i]);
     else
       memcpy(ptrs[i], data + offs[i], sizes[i]);
   });
+#else
+  for (size_t i = 0; i < e->state_count; ++i) {
+    if (save)
+      memcpy(data + offs[i], ptrs[i], sizes[i]);
+    else
+      memcpy(ptrs[i], data + offs[i], sizes[i]);
+  }
+#endif
   return 0;
 }
 
@@ -169,7 +180,11 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
   const uint64_t (*off)[Q4_CACHE_PARTS] = offsets;
   uint8_t *const *ptrs = buffers;
   uint32_t *same = equal;
+#ifdef __APPLE__
   dispatch_apply(e->part_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+#else
+  for (size_t i = 0; i < e->part_count; ++i) {
+#endif
     const q4_cache_part *c = &e->parts[i];
     uint64_t span = Q4_PAGE_IDS / c->per * c->unit;
     for (uint32_t j = first; j < pages; ++j) {
@@ -190,11 +205,16 @@ int q4_cache_transfer(qwen4_park_state *e, q4_parked *q, uint32_t len,
           memcpy(b, a, bytes);
         else if (memcmp(a, b, bytes)) {
           same[i] = j;
-          return;
+          goto next_part;
         }
       }
     }
+  next_part:;
+#ifdef __APPLE__
   });
+#else
+  }
+#endif
   if (matched) {
     *matched = pages;
     for (uint32_t i = 0; i < e->part_count; ++i)

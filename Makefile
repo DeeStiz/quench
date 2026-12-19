@@ -16,8 +16,13 @@ PYTHON ?= python3.15
 CPPFLAGS += -Iinclude
 ifeq ($(shell uname -s),Linux)
 CPPFLAGS += -D_DEFAULT_SOURCE
+DEAD_STRIP_CFLAGS = -ffunction-sections -fdata-sections
+DEAD_STRIP_LDFLAGS = -Wl,--gc-sections
+else
+DEAD_STRIP_CFLAGS =
+DEAD_STRIP_LDFLAGS = -Wl,-dead_strip
 endif
-CFLAGS += -std=c23 -Wall -Wextra -Wconversion -O2
+CFLAGS += -std=c23 -Wall -Wextra -Wconversion -O2 $(DEAD_STRIP_CFLAGS)
 JSON_CFLAGS = $(shell pkg-config --cflags jansson)
 JSON_LIBS = $(shell pkg-config --libs jansson)
 
@@ -88,10 +93,13 @@ build/bind_layout_test: $(OBJ)/tests/bind_layout_test.o $(OBJ)/src/bind_layout.o
 bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
-.PHONY: portable-test accuracy-test reasoning-bench-test
-portable-test: test loop-test accuracy-test reasoning-bench-test
+.PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test
+portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
+
+manifest-lint-test:
+	$(PYTHON) tests/manifest_lint_test.py
 
 # Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
 reasoning-bench-test:
@@ -162,9 +170,9 @@ build/qwen4_dims_test: $(OBJ)/tests/qwen4_dims_test.o $(OBJ)/src/qwen4_config.o
 qwen4-dims-test: build/qwen4_dims_test
 	build/qwen4_dims_test
 
-# The selector test links the native drafter with Darwin dead stripping.
+# The selector test links the native drafter with dead stripping.
 build/verify_width_test: $(OBJ)/tests/verify_width_test.o
-	$(CC) $(LDFLAGS) -Wl,-dead_strip $< $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $(DEAD_STRIP_LDFLAGS) $< $(JSON_LIBS) -lm -o $@
 
 .PHONY: verify-width-test
 verify-width-test: build/verify_width_test

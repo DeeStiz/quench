@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "hardware.h"
+#include "stage_device.h"
 #include <errno.h>
 #include <libproc.h>
 #include <stdint.h>
@@ -51,7 +52,7 @@ enum { SLAB_SLOTS = 8192 };
 static NSMutableArray<id<MTLBuffer>> *slabs;
 static uint32_t *freeSlots, *retiring;
 static size_t freeCount, retiringCount, retiringCap, slotsMade;
-static uint32_t generation;
+static uint32_t generation, next_generation;
 
 static id<MTLLibrary> library;
 static id<MTL4Compiler> compiler;
@@ -70,13 +71,45 @@ static void ensure_residency(void) {
     residencyAttached = YES;
   }
 }
-// Only mapped handles have a logical byte range within their backing buffer.
-static NSMutableDictionary<NSNumber *, NSValue *> *mappedRanges;
+typedef struct {
+  uint8_t valid;
+  size_t location;
+  size_t length;
+} StageMappedSpan;
+
+// Only mapped or sealed handles have a logical byte range within their backing buffer.
+static StageMappedSpan *mappedSpans;
+static uint32_t mappedSpanCap;
 static NSMutableArray<StageOp *> *ops;
 static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 // A recorded decode layer reuses the same immutable argument tables, including
 // their parameter slots. Its model and scratch buffers belong to this device.
 static NSMutableArray<NSArray<StageOp *> *> *savedOps;
+
+static inline const StageMappedSpan *mapped_span(unsigned index) {
+  return index < mappedSpanCap && mappedSpans[index].valid ? &mappedSpans[index]
+                                                           : NULL;
+}
+
+static int set_mapped_span(unsigned index, size_t location, size_t length) {
+  if (index >= mappedSpanCap) {
+    uint32_t next = mappedSpanCap ? mappedSpanCap * 2u : 1024u;
+    while (next <= index)
+      next *= 2u;
+    StageMappedSpan *grown = realloc(mappedSpans, (size_t)next * sizeof *grown);
+    if (!grown) {
+      errno = ENOMEM;
+      return -1;
+    }
+    memset(grown + mappedSpanCap, 0,
+           (size_t)(next - mappedSpanCap) * sizeof *grown);
+    mappedSpans = grown;
+    mappedSpanCap = next;
+  }
+  mappedSpans[index] =
+      (StageMappedSpan){.valid = 1, .location = location, .length = length};
+  return 0;
+}
 
 static void release_constant(uint32_t slot, uint32_t made) {
   if (!slabs || made != generation)
@@ -197,14 +230,16 @@ int stage_open(const char *path) {
       return -1;
     }
     buffers = [NSMutableArray new];
-    mappedRanges = nil;
+    free(mappedSpans);
+    mappedSpans = NULL;
+    mappedSpanCap = 0;
     ops = [NSMutableArray new];
     pipelines = [NSMutableDictionary new];
     slabs = [NSMutableArray new];
     residencyDirty = NO;
     residencyAttached = NO;
     freeCount = retiringCount = slotsMade = 0;
-    ++generation;
+    generation = ++next_generation;
     return 0;
   }
 }
@@ -233,20 +268,20 @@ static void *buffer_contents(unsigned index) {
 }
 
 void *stage_data(unsigned index) {
-  if (mappedRanges && mappedRanges[@(index)])
+  if (mapped_span(index))
     return NULL;
   return index < buffers.count ? buffer_contents(index) : NULL;
 }
 // Bytes a handle covers: its range for a mapping view, else the buffer.
 size_t stage_length(unsigned index) {
   if (index >= buffers.count) return 0;
-  NSValue *value = mappedRanges[@(index)];
-  return value ? value.rangeValue.length : buffers[index].length;
+  const StageMappedSpan *span = mapped_span(index);
+  return span ? span->length : buffers[index].length;
 }
 const void *stage_mapped_data(unsigned index) {
-  NSValue *value = mappedRanges[@(index)];
-  if (!value) return NULL;
-  return (const char *)buffer_contents(index) + value.rangeValue.location;
+  const StageMappedSpan *span = mapped_span(index);
+  if (!span) return NULL;
+  return (const char *)buffer_contents(index) + span->location;
 }
 
 int stage_map_file(int fd, uint64_t offset, size_t bytes) {
@@ -268,39 +303,38 @@ int stage_map_file(int fd, uint64_t offset, size_t bytes) {
                        options:MTLResourceStorageModeShared
                        deallocator:^(void *base, NSUInteger n) { munmap(base, n); }];
     if (!b) { munmap(ptr, length); errno = ENOMEM; return -1; }
+    unsigned index = (unsigned)buffers.count;
+    if (set_mapped_span(index, skip, bytes))
+      return -1;
     [residency addAllocation:b];
     residencyDirty = YES;
-    unsigned index = (unsigned)buffers.count;
     [buffers addObject:b];
-    if (!mappedRanges) mappedRanges = [NSMutableDictionary new];
-    mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(skip, bytes)];
     return (int)index;
   }
 }
 
 int stage_mapped_slice(unsigned source, size_t skip, size_t size) {
   @autoreleasepool {
-    NSValue *value = mappedRanges[@(source)];
-    if (!value) { errno = EINVAL; return -1; }
-    NSRange parent = value.rangeValue;
-    if (!size || skip > parent.length || size > parent.length - skip) {
+    const StageMappedSpan *parent = mapped_span(source);
+    if (!parent) { errno = EINVAL; return -1; }
+    size_t parent_loc = parent->location, parent_len = parent->length;
+    if (!size || skip > parent_len || size > parent_len - skip) {
       errno = EINVAL;
       return -1;
     }
-    if (skip == 0 && size == parent.length) return (int)source;
+    if (skip == 0 && size == parent_len) return (int)source;
     unsigned index = (unsigned)buffers.count;
+    if (set_mapped_span(index, parent_loc + skip, size))
+      return -1;
     [buffers addObject:buffers[source]];
-    mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(parent.location + skip, size)];
     return (int)index;
   }
 }
 // An aligned copy of an unaligned file tensor has the same read-only binding
 // contract as a file mapping. Preserve subrange and typed host-view support.
 int stage_seal_buffer(unsigned index) {
-  if (index >= buffers.count || mappedRanges[@(index)]) return -1;
-  if (!mappedRanges) mappedRanges = [NSMutableDictionary new];
-  mappedRanges[@(index)] = [NSValue valueWithRange:NSMakeRange(0, buffers[index].length)];
-  return 0;
+  if (index >= buffers.count || mapped_span(index)) return -1;
+  return set_mapped_span(index, 0, buffers[index].length);
 }
 uint64_t stage_footprint(void) {
   struct rusage_info_v4 usage = {};
@@ -310,7 +344,7 @@ uint64_t stage_footprint(void) {
 }
 // Read directly into the final shared allocation, with bounded read sizes.
 int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size) {
-  if (mappedRanges && mappedRanges[@(index)]) {
+  if (mapped_span(index)) {
     errno = EACCES;
     return -1;
   }
@@ -544,12 +578,10 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t co
       if (ids[i] >= buffers.count)
         return -1;
       MTLGPUAddress address = buffers[ids[i]].gpuAddress;
-      if (mappedRanges) {
-        NSValue *range = mappedRanges[@(ids[i])];
-        if (range) {
-          if (!(readMask & (1u << i))) return -1;
-          address += range.rangeValue.location;
-        }
+      const StageMappedSpan *span = mapped_span(ids[i]);
+      if (span) {
+        if (!(readMask & (1u << i))) return -1;
+        address += span->location;
       }
       [table setAddress:address atIndex:i];
     }
@@ -778,9 +810,10 @@ static double uptime(void) {
 // commit; a nonzero result abandons the submission. Host work the GPU needs
 // only at execution, such as reading file rows into a shared buffer, can
 // overlap the encoding this way.
-double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
-                           int (*ready)(void *), void *context) {
-  if (begin >= end || end > ops.count || slotPending[0])
+static double run_op_list(NSArray<StageOp *> *list, uint32_t begin,
+                          uint32_t end, const uint8_t *barrier,
+                          int (*ready)(void *), void *context) {
+  if (!list || begin >= end || end > list.count || slotPending[0])
     return -1;
   slotEncoded[0] = NO;
   @autoreleasepool {
@@ -790,7 +823,6 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
     [command beginCommandBufferWithAllocator:allocator];
     id<MTL4ComputeCommandEncoder> enc = [command computeCommandEncoder];
     if (!enc) {
-      // Close the shared buffer so the next submission can begin it again.
       [command endCommandBuffer];
       return -1;
     }
@@ -800,7 +832,7 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
     BOOL pending = NO;
     uint32_t nstamps = 0;
     for (uint32_t i = begin; i < end; ++i) {
-      StageOp *op = ops[i];
+      StageOp *op = list[i];
       if (skipPrefixes && skipped(op)) {
         pending = pending || (!first && (!barrier || barrier[i - begin]));
         continue;
@@ -881,6 +913,19 @@ double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
     return woke - start;
   }
 }
+
+double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
+                           int (*ready)(void *), void *context) {
+  return run_op_list(ops, begin, end, barrier, ready, context);
+}
+
+double stage_run_saved(uint32_t saved_index, const uint8_t *barrier) {
+  if (!savedOps || saved_index >= savedOps.count)
+    return -1;
+  NSArray<StageOp *> *list = savedOps[saved_index];
+  return run_op_list(list, 0, (uint32_t)list.count, barrier, NULL, NULL);
+}
+
 double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
   return stage_run_mask_then(begin, end, barrier, NULL, NULL);
 }
@@ -904,9 +949,11 @@ static double slotCommit[2];
 
 int stage_profiling(void) { return stamps != nil; }
 
-int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
-                      const uint8_t *barrier) {
-  if (slot > 1 || begin >= end || end > ops.count || stamps || slotPending[slot])
+static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
+                               uint32_t begin, uint32_t end,
+                               const uint8_t *barrier) {
+  if (!list || slot > 1 || begin >= end || end > list.count || stamps ||
+      slotPending[slot])
     return -1;
   id<MTL4CommandAllocator> alloc = slot ? second_allocator : allocator;
   id<MTL4CommandBuffer> cb = slot ? second_command : command;
@@ -923,7 +970,7 @@ int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
     double created = uptime();
     BOOL first = YES, pending = NO;
     for (uint32_t i = begin; i < end; ++i) {
-      StageOp *op = ops[i];
+      StageOp *op = list[i];
       if (skipPrefixes && skipped(op)) {
         pending = pending || (!first && (!barrier || barrier[i - begin]));
         continue;
@@ -947,6 +994,19 @@ int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
     slotEncoded[slot] = YES;
     return 0;
   }
+}
+
+int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
+                      const uint8_t *barrier) {
+  return encode_op_list_slot(slot, ops, begin, end, barrier);
+}
+
+int stage_encode_saved_slot(uint32_t slot, uint32_t saved_index,
+                            const uint8_t *barrier) {
+  if (!savedOps || saved_index >= savedOps.count)
+    return -1;
+  NSArray<StageOp *> *list = savedOps[saved_index];
+  return encode_op_list_slot(slot, list, 0, (uint32_t)list.count, barrier);
 }
 
 void stage_discard_slot(uint32_t slot) {
@@ -1065,7 +1125,9 @@ void stage_close(void) {
       [residency endResidency];
     }
     savedOps = nil;
-    mappedRanges = nil;
+    free(mappedSpans);
+    mappedSpans = NULL;
+    mappedSpanCap = 0;
     // Decoder shard pointers and synchronous PLE gathers are session-local.
     while (mapped_count) {
       --mapped_count;
@@ -1097,4 +1159,212 @@ void stage_close(void) {
     queue = nil;
     gpu = nil;
   }
+}
+
+struct qd_stage_ctx {
+  id<MTLDevice> gpu;
+  qd_gpu_support support;
+  id<MTL4CommandQueue> queue;
+  id<MTL4CommandAllocator> allocator, second_allocator;
+  id<MTL4CommandBuffer> command, second_command;
+  BOOL slotEncoded[2], slotPending[2];
+  dispatch_semaphore_t slotDone[2];
+  NSError *slotFailure[2];
+  double slotGPU[2][2], slotTimes[2][4], slotCommit[2];
+  id<MTLBuffer> warmScratch;
+  id<MTL4ArgumentTable> warmTable;
+  NSMutableArray<id<MTLBuffer>> *slabs;
+  uint32_t *freeSlots, *retiring;
+  size_t freeCount, retiringCount, retiringCap, slotsMade;
+  uint32_t generation;
+  id<MTLLibrary> library;
+  id<MTL4Compiler> compiler;
+  id<MTLResidencySet> residency;
+  BOOL residencyDirty, residencyAttached;
+  NSMutableArray<id<MTLBuffer>> *buffers;
+  StageMappedSpan *mappedSpans;
+  uint32_t mappedSpanCap;
+  NSMutableArray<StageOp *> *ops;
+  NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
+  NSMutableArray<NSArray<StageOp *> *> *savedOps;
+  double last_gpu_seconds, phases[5], gpu_start, gpu_end;
+  id<MTL4CounterHeap> stamps;
+  double stampFrequency;
+  MTL4TimestampGranularity stampGranularity;
+  uint32_t stampCount;
+  typeof(mapped) fileMaps;
+  uint32_t fileMapCount;
+  typeof(stampOps) profileOps;
+  typeof(stampSeconds) profileSeconds;
+  typeof(stampKernels) profileKernels;
+};
+
+static struct qd_stage_ctx default_stage_ctx;
+static struct qd_stage_ctx *bound_stage_ctx = &default_stage_ctx;
+
+static void snapshot_stage_ctx(struct qd_stage_ctx *c) {
+  c->gpu = gpu;
+  c->support = support;
+  c->queue = queue;
+  c->allocator = allocator;
+  c->second_allocator = second_allocator;
+  c->command = command;
+  c->second_command = second_command;
+  memcpy(c->slotEncoded, slotEncoded, sizeof slotEncoded);
+  memcpy(c->slotPending, slotPending, sizeof slotPending);
+  c->slotDone[0] = slotDone[0];
+  c->slotDone[1] = slotDone[1];
+  c->slotFailure[0] = slotFailure[0];
+  c->slotFailure[1] = slotFailure[1];
+  memcpy(c->slotGPU, slotGPU, sizeof slotGPU);
+  memcpy(c->slotTimes, slotTimes, sizeof slotTimes);
+  memcpy(c->slotCommit, slotCommit, sizeof slotCommit);
+  c->warmScratch = warmScratch;
+  c->warmTable = warmTable;
+  c->slabs = slabs;
+  c->freeSlots = freeSlots;
+  c->retiring = retiring;
+  c->freeCount = freeCount;
+  c->retiringCount = retiringCount;
+  c->retiringCap = retiringCap;
+  c->slotsMade = slotsMade;
+  c->generation = generation;
+  c->library = library;
+  c->compiler = compiler;
+  c->residency = residency;
+  c->residencyDirty = residencyDirty;
+  c->residencyAttached = residencyAttached;
+  c->buffers = buffers;
+  c->mappedSpans = mappedSpans;
+  c->mappedSpanCap = mappedSpanCap;
+  c->ops = ops;
+  c->pipelines = pipelines;
+  c->savedOps = savedOps;
+  c->last_gpu_seconds = last_gpu_seconds;
+  memcpy(c->phases, phases, sizeof phases);
+  c->gpu_start = gpu_start;
+  c->gpu_end = gpu_end;
+  c->stamps = stamps;
+  c->stampFrequency = stampFrequency;
+  c->stampGranularity = stampGranularity;
+  c->stampCount = stampCount;
+  c->fileMapCount = mapped_count;
+  memcpy(c->fileMaps, mapped, sizeof mapped);
+  memcpy(c->profileOps, stampOps, sizeof stampOps);
+  memcpy(c->profileSeconds, stampSeconds, sizeof stampSeconds);
+  memcpy(c->profileKernels, stampKernels, sizeof stampKernels);
+}
+
+static void restore_stage_ctx(struct qd_stage_ctx *c) {
+  gpu = c->gpu;
+  support = c->support;
+  queue = c->queue;
+  allocator = c->allocator;
+  second_allocator = c->second_allocator;
+  command = c->command;
+  second_command = c->second_command;
+  memcpy(slotEncoded, c->slotEncoded, sizeof slotEncoded);
+  memcpy(slotPending, c->slotPending, sizeof slotPending);
+  slotDone[0] = c->slotDone[0];
+  slotDone[1] = c->slotDone[1];
+  slotFailure[0] = c->slotFailure[0];
+  slotFailure[1] = c->slotFailure[1];
+  memcpy(slotGPU, c->slotGPU, sizeof slotGPU);
+  memcpy(slotTimes, c->slotTimes, sizeof slotTimes);
+  memcpy(slotCommit, c->slotCommit, sizeof slotCommit);
+  warmScratch = c->warmScratch;
+  warmTable = c->warmTable;
+  slabs = c->slabs;
+  freeSlots = c->freeSlots;
+  retiring = c->retiring;
+  freeCount = c->freeCount;
+  retiringCount = c->retiringCount;
+  retiringCap = c->retiringCap;
+  slotsMade = c->slotsMade;
+  generation = c->generation;
+  library = c->library;
+  compiler = c->compiler;
+  residency = c->residency;
+  residencyDirty = c->residencyDirty;
+  residencyAttached = c->residencyAttached;
+  buffers = c->buffers;
+  mappedSpans = c->mappedSpans;
+  mappedSpanCap = c->mappedSpanCap;
+  ops = c->ops;
+  pipelines = c->pipelines;
+  savedOps = c->savedOps;
+  last_gpu_seconds = c->last_gpu_seconds;
+  memcpy(phases, c->phases, sizeof phases);
+  gpu_start = c->gpu_start;
+  gpu_end = c->gpu_end;
+  stamps = c->stamps;
+  stampFrequency = c->stampFrequency;
+  stampGranularity = c->stampGranularity;
+  stampCount = c->stampCount;
+  mapped_count = c->fileMapCount;
+  memcpy(mapped, c->fileMaps, sizeof mapped);
+  memcpy(stampOps, c->profileOps, sizeof stampOps);
+  memcpy(stampSeconds, c->profileSeconds, sizeof stampSeconds);
+  memcpy(stampKernels, c->profileKernels, sizeof stampKernels);
+  // The globals now own the live resources. Drop the snapshot's ARC retains.
+  *c = (qd_stage_ctx){0};
+}
+
+qd_stage_ctx *stage_ctx_create(const char *library_path, char *error,
+                               size_t error_size) {
+  if (!library_path) {
+    if (error && error_size)
+      snprintf(error, error_size, "missing Metal library path");
+    return NULL;
+  }
+  qd_stage_ctx *c = calloc(1, sizeof *c);
+  if (!c) {
+    if (error && error_size)
+      snprintf(error, error_size, "out of memory allocating stage context");
+    return NULL;
+  }
+  qd_stage_ctx *prev = stage_ctx_bind(c);
+  if (stage_open(library_path) < 0) {
+    if (error && error_size)
+      snprintf(error, error_size, "%s", stage_open_error());
+    stage_close();
+    stage_ctx_bind(prev);
+    *c = (qd_stage_ctx){0};
+    free(c);
+    return NULL;
+  }
+  stage_ctx_bind(prev);
+  return c;
+}
+
+qd_stage_ctx *stage_ctx_current(void) { return bound_stage_ctx; }
+
+qd_stage_ctx *stage_ctx_bind(qd_stage_ctx *ctx) {
+  qd_stage_ctx *target = ctx ? ctx : &default_stage_ctx;
+  qd_stage_ctx *prev = bound_stage_ctx;
+  if (target != prev) {
+    // Slot callbacks write the currently bound globals until signalled.
+    for (unsigned slot = 0; slot < 2; ++slot)
+      if (slotPending[slot])
+        stage_wait_slot(slot);
+    snapshot_stage_ctx(prev);
+    restore_stage_ctx(target);
+    bound_stage_ctx = target;
+  }
+  return prev;
+}
+
+void stage_ctx_destroy(qd_stage_ctx *ctx) {
+  if (!ctx || ctx == &default_stage_ctx)
+    return;
+  qd_stage_ctx *prev = bound_stage_ctx;
+  if (prev != ctx)
+    stage_ctx_bind(ctx);
+  for (unsigned slot = 0; slot < 2; ++slot)
+    if (slotPending[slot])
+      stage_wait_slot(slot);
+  stage_close();
+  stage_ctx_bind(prev == ctx ? &default_stage_ctx : prev);
+  *ctx = (qd_stage_ctx){0};
+  free(ctx);
 }

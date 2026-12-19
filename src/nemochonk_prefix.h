@@ -1,8 +1,8 @@
 // NemoChonk keeps one live stream and its prompt checkpoint. The GPU
 // caches are append-only during decode. A retry can reuse every attention
 // row up to the prompt by restoring only the GDP state, logits and top ID.
-#pragma once
-
+#ifndef QUENCH_NEMOCHONK_PREFIX_H
+#define QUENCH_NEMOCHONK_PREFIX_H
 #include "engine.h"
 #include "nemochonk_graph.h"
 
@@ -24,3 +24,5 @@ void nk_prefix_save(nk_prefix *p, const nk_forward *f, nk_data_fn data,
                     const uint32_t *ids, uint32_t count, uint32_t reused);
 // Record decoded inputs only after the forward step consumed them.
 void nk_prefix_push(nk_prefix *p, uint32_t id);
+
+#endif

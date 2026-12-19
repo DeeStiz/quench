@@ -1,5 +1,8 @@
 // Model-free HTTP fixture for the optional C lane.
 #include "../src/embed.h"
+#include "../src/lane_abi.h"
+
+QUENCH_EXPORT_LANE_ABI(QD_LANE_PLUGIN_EMBED, "embed", int)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

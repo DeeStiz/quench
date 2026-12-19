@@ -1,22 +1,12 @@
 // Standalone stage owner for the bidirectional Decision network.
 #include "decision_internal.h"
+#include "stage_device.h"
 #include "stage_session.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_op_with_read_mask(const char *, const uint32_t *, uint32_t, const uint32_t *,
-                            uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-uint32_t stage_op_count(void);
-void stage_truncate_ops(uint32_t count);
-double stage_gpu_seconds(void);
-double stage_run_range(uint32_t begin, uint32_t end);
 
 typedef struct decision_gpu {
   qd_stage_session *session;

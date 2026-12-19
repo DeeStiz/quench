@@ -3,7 +3,8 @@
 // It masks ranks whose inclusive cumulative probability exceeds top_p
 // and always restores rank zero. This excludes the crossing rank unless
 // it is the first. Apply temperature only after selecting these candidates.
-#pragma once
+#ifndef QUENCH_FISH_SAMPLING_H
+#define QUENCH_FISH_SAMPLING_H
 #include <math.h>
 enum { S2_TOP_K = 30 };
 static int s2_candidates(const float *x, int n, int retry, int top[S2_TOP_K]) {
@@ -37,3 +38,5 @@ static int s2_candidates(const float *x, int n, int retry, int top[S2_TOP_K]) {
   }
   return k;
 }
+
+#endif
