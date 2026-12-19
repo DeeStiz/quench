@@ -32,6 +32,40 @@ time the competing kernels on identical positions in one process,
 rotating which runs first. These diagnostic passes repeat work and are
 excluded from the fresh-process totals.
 
+## DFlash-2 on the same build
+
+On 54e3dca the only change between runs was whether to load the
+assistant at a five-row verification cap. This comparison uses the
+[repeat index](muse-glimmer.md#optional-opencode-context-hook) on the
+recorded question. It gives 35,088 new prompt IDs and 324,705 reused
+positions across the same 12 requests. The last prompt has 38,320 IDs.
+Each row below starts in a fresh process with a cold conversation cache.
+
+| Order | Sum to first ID (s) | Decode (s) | Decode IDs/s | First tool (s) | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain | 53.79 | 172.96 | 29.35 | 27.36 | 196.88 | 226.79 |
+| DFlash-2 | 57.30 | 109.27 | 46.46 | 28.44 | 148.82 | 166.60 |
+| DFlash-2 | 56.74 | 110.59 | 45.91 | 27.81 | 148.97 | 167.37 |
+| Plain | 58.46 | 180.61 | 28.11 | 30.09 | 209.03 | 239.10 |
+
+The assistant saved 65.96 s on average, from 232.95 to 166.98 s
+(28.3%). Sum to first ID rose by 0.90 s while decode fell by 66.86 s.
+Across both runs per configuration decode rose from 28.72 to 46.18
+IDs/s. The first tool timings overlap. The final answer began 54.06 s
+earlier on average.
+
+All four runs matched the 5,089 target draws before feedback and all
+reused lengths. Each assisted run accepted 3,166 of 4,658 proposed
+tokens over 1,911 blocks including single-row steps. Of the proposals
+reached before a mismatch, 1,197/1,246 matched in tool arguments,
+1,210/1,893 in reasoning and 537/664 in the final answer. An early
+mismatch also discards any unexamined proposals in the block.
+
+Thermal state was fair and pressure normal, with no swapouts. The largest
+reported process footprint rose from 2.46 to 3.20 GiB, excluding weights
+mapped separately. These numbers characterize this response path.
+A live answer can make different calls and choose a different length.
+
 ## Reading several keys at a time
 
 The grouped attention kernels can issue independent dot products
