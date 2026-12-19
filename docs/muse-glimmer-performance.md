@@ -113,3 +113,45 @@ relative RMS difference was 0.00102 and the maximum absolute difference
 was 0.001953125. The plain decoder and assisted caps two through eight
 each matched the reference across 316 transitions and all final BF16
 logit rows. The HTTP test also exercised xhigh and a tool call.
+
+## Keeping the running attention maximum
+
+When no dot product in a tile exceeds the running maximum, the old
+softmax would multiply the numerator and denominator by one for each
+key. The new path evaluates the exponentials independently and adds the
+terms in the same order. Tiles with a new maximum and one-key tails
+keep the full recurrence.
+
+Four-head sliding attention handles four keys per tile. Other decode
+kernels handle eight. With two KV heads, a slot index through the
+engine limit of 131,200 fits in a 32-bit element offset. Other layouts
+still use 64-bit arithmetic.
+
+In a diagnostic replay, each sampled target batch ran four times in
+rotating order. All 328,530,048 BF16 vocabulary scores matched, including
+those in rejected rows. The table shows time spent verifying the same
+475 batches. It excludes assistant time and prefill.
+
+| Target variant | GPU seconds | Median reduction from 1819312 | Pairs faster |
+| --- | ---: | ---: | ---: |
+| 1819312 | 24.456 | — | — |
+| Skip redundant scaling | 23.877 | 2.17% | 465 |
+| Also use four and eight keys | 23.876 | 2.18% | 462 |
+| Also specialize two KV heads | 23.557 | 3.60% | 474 |
+
+The two-row and five-row batches saved a median 3.56% and 3.87%
+respectively. Separate checks covered 200 combinations of head counts,
+ring wrap, tails and lengths through 131,200. All 112,369,920 FP32
+partial values matched.
+
+| Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1819312 | 63.65 | 122.93 | 41.30 | 166.50 | 186.62 |
+| Updated attention | 64.33 | 119.68 | 42.42 | 164.71 | 184.06 |
+
+Both fresh processes matched all 5,089 target draws and 349,831
+reused positions. Both accepted 3,177 of 4,597 proposals. The 95th
+percentile time per decode block, including prediction and target
+draws, fell from 84.99 to 81.54 ms. Peak process footprint was
+3,433,662,648 bytes across both runs. Pressure was normal,
+thermal state at most fair and swapouts stayed at zero.
