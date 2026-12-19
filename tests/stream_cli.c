@@ -8,6 +8,8 @@
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
 //   Add "measure": true for thermal endpoints, process peak and GPU decode time.
 //   Add "logits": true to return the last BF16 row as hex words.
+//   Add "progress": true to return the prefill boundaries reported through
+//   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
 //   {"close": true}
 // and prints one JSON result line per request.
 // Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
@@ -33,7 +35,16 @@ typedef struct {
   json_t *follow, *steps;
   const qd_engine_result *result;
   double start;
+  json_t *progress;
+  uint32_t cancel_at;
 } sink;
+
+static int on_progress(void *context, uint32_t done, uint32_t total) {
+  sink *s = context;
+  (void)total;
+  json_array_append_new(s->progress, json_integer(done));
+  return s->cancel_at && done >= s->cancel_at;
+}
 
 static double seconds(void) {
   struct timespec ts;
@@ -154,6 +165,11 @@ int main(void) {
           .reuse = json_is_true(json_object_get(c, "reuse")),
           .early_mark = json_is_true(json_object_get(c, "early_mark")),
           .splits = split, .split_count = splits};
+      s.cancel_at = (uint32_t)json_integer_value(json_object_get(c, "cancel_at"));
+      if (s.cancel_at || json_is_true(json_object_get(c, "progress"))) {
+        s.progress = json_array();
+        q.prefill_progress = on_progress;
+      }
       json_t *sj = json_object_get(c, "sampling");
       qd_engine_sampling sampling = {
           .temperature = (float)json_number_value(json_object_get(sj, "temperature")),
@@ -205,8 +221,14 @@ int main(void) {
       if (status) {
         json_decref(s.out);
         json_decref(s.steps);
-      } else if (s.steps) {
-        json_object_set_new(result, "steps", s.steps);
+        json_decref(s.progress);
+      } else {
+        if (s.steps)
+          json_object_set_new(result, "steps", s.steps);
+        if (s.progress) {
+          json_object_set_new(result, "progress", s.progress);
+          json_object_set_new(result, "chunks", json_integer(r.chunks));
+        }
       }
       if (!status && measure) {
         struct rusage_info_v4 usage = {0};

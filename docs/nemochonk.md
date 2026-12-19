@@ -1384,6 +1384,7 @@ Server log before [grouped BF16 sampling](#host-sampling), prompt IDs → first 
 | Starts with the last prompt but branches inside the reply | At the end of the prompt. The engine restores its GDP state and convolution windows and replays the changed suffix from there. |
 | Equals either of those sequences | Uses the saved logits or greedy choice directly. Sampling begins again with the request's seed and penalties. |
 | Earlier edit, model switch or missing checkpoint | Full prefill. There is no parked history. |
+| After a prompt stopped between chunks (the client left) | Full prefill. The GDP state had moved past both places, so the engine dropped the history. |
 
 Attention KV and FP8 indexer rows are append-only up to either boundary, so neither is copied. The single host checkpoint adds about 28 MiB at 65,536 positions for the 32 GDP layers, BF16 logits, greedy ID and token history. Its size is independent of the reply length. It is allocated on first use and falls back to a cold prefill if allocation fails.
 
