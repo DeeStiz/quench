@@ -296,6 +296,9 @@ static void default_capacity(void) {
 }
 
 int main(void) {
+  assert(!qd_plan_has_arch(QD_ARCH_UNKNOWN) && !qd_plan_has_arch((qd_arch)999));
+  for (uint32_t i = 1; i < QD_ARCH_COUNT; ++i)
+    assert(qd_plan_has_arch((qd_arch)i));
   decisions();
   default_capacity();
   puts("server memory decisions: ok");

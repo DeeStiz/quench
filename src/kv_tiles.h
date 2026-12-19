@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_KV_TILES_H
+#define QUENCH_KV_TILES_H
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_simdgroup>
 #include <metal_stdlib>
@@ -83,3 +84,5 @@ inline void kv_value_step(thread F8 &c0, thread F8 &c1, F8 w, B8 v0, B8 v1) {
     c1[i] = acc[8u + i];
   }
 }
+
+#endif

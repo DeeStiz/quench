@@ -1,5 +1,8 @@
 // Every byte contributes to a per-threadgroup digest. Byte positions are
 // relative to the tensor, so both loader arms produce the same checksums.
+#ifndef QUENCH_WEIGHT_TOUCH_H
+#define QUENCH_WEIGHT_TOUCH_H
+
 inline uint weight_word(device const uchar *bytes, uint word) {
   return as_type<uint>(uchar4(((device const packed_uchar4 *)bytes)[word]));
 }
@@ -20,3 +23,5 @@ inline uint weight_sum(Bytes bytes, uint count, uint thread_index,
     sum += uint(bytes[i]) << ((i % 4) * 8);
   return sum;
 }
+
+#endif

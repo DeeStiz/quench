@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_FISH_VOICE_H
+#define QUENCH_FISH_VOICE_H
 #include <stddef.h>
 typedef struct fish_voice fish_voice;
 typedef int (*fish_cancel)(void *);
@@ -8,3 +9,5 @@ void fish_voice_close(fish_voice *v);
 // cancellation.
 float *fish_voice_render(fish_voice *v, const char *text, size_t *length,
                          fish_cancel cancel, void *user);
+
+#endif

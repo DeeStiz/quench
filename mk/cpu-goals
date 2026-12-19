@@ -89,3 +89,5 @@ muse-glimmer-park-test
 muse-glimmer-prefix-test
 muse-glimmer-tokenizer-test
 muse-glimmer-chat-test
+verify-width-test
+manifest-lint-test

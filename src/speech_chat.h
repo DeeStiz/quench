@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_SPEECH_CHAT_H
+#define QUENCH_SPEECH_CHAT_H
 #import <Foundation/Foundation.h>
 #include <stdatomic.h>
 
@@ -16,3 +17,5 @@ NSString *speech_chat(NSString *model, NSArray *messages, BOOL thinking,
 - (NSArray *)messagesFor:(NSString *)heard;
 - (void)remember:(NSString *)heard answer:(NSString *)answer;
 @end
+
+#endif

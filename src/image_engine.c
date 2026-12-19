@@ -3,6 +3,9 @@
 // maps, MLX streams, and cross-lane evictions always execute on the same thread
 // while overlapping concurrently with Metal 4 LLM decoding on another thread.
 #include "image_engine.h"
+#include "lane_abi.h"
+
+QUENCH_EXPORT_LANE_ABI(QD_LANE_PLUGIN_IMAGE, "image", qi_lane_api)
 
 #include "flow.h"
 #include "image_io.h"

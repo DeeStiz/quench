@@ -18,7 +18,9 @@ gemma4-config-test: build/gemma4_config_test
 	./build/gemma4_config_test
 
 gemma4-park-test: build/gemma4_park_test
-	./build/gemma4_park_test
+	build/gemma4_park_test
+
+portable-test: gemma4-config-test gemma4-park-test
 
 gemma4-chat-test: build/chat_cli build/tokenizer_cli
 	$(PYTHON) tests/gemma4_chat_test.py "$(GEMMA4_MODEL)"

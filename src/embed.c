@@ -1,5 +1,8 @@
 // Optional, separately linked LiteRT-LM C API backend for Apple Core AI.
 #include "embed.h"
+#include "lane_abi.h"
+
+QUENCH_EXPORT_LANE_ABI(QD_LANE_PLUGIN_EMBED, "embed", int)
 
 #include <CLiteRTLM/embedding_engine.h>
 #include <dlfcn.h>

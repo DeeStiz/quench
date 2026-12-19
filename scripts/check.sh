@@ -18,14 +18,29 @@ if command -v clang >/dev/null && ! clang -std=c23 -x c -fsyntax-only /dev/null 
   missing+=("clang with -std=c23")
 fi
 
-# The Makefile defaults to the owner's Python 3.15; other machines use python3.
+# The Makefile defaults to the owner's Python 3.15; linked worktrees and other
+# machines fall back to the primary checkout's venv or system python3.
 python=${PYTHON:-}
 if [ -z "$python" ]; then
-  candidates=(build/venv/bin/python3.15 python3.15)
-  if [ "$(uname -s)" = Linux ]; then candidates+=(python3); fi
+  common_git=$(git rev-parse --git-common-dir 2>/dev/null || echo "")
+  main_venv=""
+  if [ -n "$common_git" ]; then
+    main_venv="$(cd "$common_git/.." 2>/dev/null && pwd)/build/venv/bin/python3.15"
+  fi
+  candidates=(build/venv/bin/python3.15)
+  if [ -n "$main_venv" ]; then candidates+=("$main_venv"); fi
+  candidates+=(python3.15 build/venv/bin/python3 python3)
   for candidate in "${candidates[@]}"; do
-    if command -v "$candidate" >/dev/null 2>&1; then python=$candidate; break; fi
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import numpy' >/dev/null 2>&1; then
+      python=$candidate
+      break
+    fi
   done
+  if [ -z "$python" ]; then
+    for candidate in "${candidates[@]}"; do
+      if command -v "$candidate" >/dev/null 2>&1; then python=$candidate; break; fi
+    done
+  fi
 fi
 if [ -z "$python" ]; then
   missing+=("Python 3")

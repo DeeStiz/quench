@@ -1,19 +1,8 @@
+#include "stage_device.h"
 #include "tuning.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-
-int stage_open(const char *);
-const char *stage_open_error(void);
-void stage_close(void);
-int stage_buffer(size_t);
-void *stage_data(unsigned);
-int stage_op(const char *, const uint32_t *, uint32_t, const uint32_t *,
-             uint32_t, uint32_t, uint32_t, uint32_t);
-double stage_run(void);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t);
-int stage_thermal(void);
 
 tune_plan qd_plan;
 

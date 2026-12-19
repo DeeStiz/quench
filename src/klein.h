@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_KLEIN_H
+#define QUENCH_KLEIN_H
 // Internal to the one-shot image CLI. All arrays use one stream. A scope
 // retains temporary C handles until its outputs have been materialized.
 #include <math.h>
@@ -55,3 +56,5 @@ static inline A mul(A x, A y) { return OP(multiply, x, y); }
 static inline A sub(A x, A y) { return OP(subtract, x, y); }
 static inline A silu(A x) { return mul(x, OP(sigmoid, x)); }
 static inline A rms(A x, A w) { return OP(fast_rms_norm, x, w, 1e-6f); }
+
+#endif

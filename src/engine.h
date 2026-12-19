@@ -1,8 +1,6 @@
-// A Qwen4 request from token IDs to token IDs, in C (src/engine.c): greedy,
-// or sampled when streamed with qd_engine_request.sampling.
-// The engine binds the checkpoint, owns the decode state and runs the native
-// prefill, decode and MTP loops; tools/native_generate.py's C paths, without
-// Python.
+// Multi-architecture token generation facade in C (src/adapter.c): dispatches
+// greedy and sampled prefill, decode, speculative drafting, prefix reuse, and
+// conversation parking across all registered model families (src/model_family.h).
 #ifndef QUENCH_ENGINE_H
 #define QUENCH_ENGINE_H
 
@@ -60,9 +58,19 @@ typedef struct {
   uint32_t dflash_max_rows; // Qwen4 3-8, Glimmer 2-8, including the pending ID. 0 uses 8.
   int mtp_optional;       // depth is a default: decode plainly when the
                           // checkpoint has no MTP head (an explicit depth errors)
-  // Optional Glimmer-only cache of initial prompt chunks. Zero disables it.
-  const char *glimmer_prefix_dir;
-  uint64_t glimmer_prefix_bytes;
+  // Optional content-addressed SSD cache of aligned prompt prefix checkpoints
+  // (src/park_store.c). glimmer_prefix_* aliases preserve existing callers.
+  union {
+    const char *prefix_dir;
+    const char *glimmer_prefix_dir;
+  };
+  union {
+    uint64_t prefix_bytes;
+    uint64_t glimmer_prefix_bytes;
+  };
+  // Optional architecture-specific extension struct (matched against ext_arch).
+  uint32_t ext_arch;
+  const void *arch_ext;
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -162,7 +170,7 @@ typedef struct {
   uint32_t split_count;
   const qd_engine_sampling *sampling;
   const struct qv_prompt *vision; // Projected media. Incompatible with ID-only reuse.
-  // Gemma and Glimmer call this between prefill chunks. Return nonzero to cancel
+  // Adapters call this between prefill chunks. Return nonzero to cancel
   // before generation and discard the incomplete live state. Independent
   // checkpoints of completed chunks can survive in the host cache.
   int (*prefill_progress)(void *context, uint32_t done, uint32_t total);

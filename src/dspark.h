@@ -5,8 +5,8 @@
 // captures target hidden taps and supplies a Q4 affine lm_head can run DSpark
 // block-8 drafting, NVFP4/BF16 context KV caching, exact rejection sampling,
 // and snapshot/park state persistence with zero model-specific code here.
-#pragma once
-
+#ifndef QUENCH_DSPARK_H
+#define QUENCH_DSPARK_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -118,3 +118,5 @@ void qd_dspark_copy_global(const qd_dspark *ds, uint8_t *buf, uint32_t len,
 // Throughput-maximizing verify row count R in [3, max_rows] from slot_conf[0..].
 uint32_t qd_dspark_choose_rows(const float *slot_conf, uint32_t max_rows,
                                uint32_t pre_rows, int sampling);
+
+#endif

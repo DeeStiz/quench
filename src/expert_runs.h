@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_EXPERT_RUNS_H
+#define QUENCH_EXPERT_RUNS_H
 // One 256-thread group computes the tile and run bases in expert order.
 // Each entry packs a first tile and the number of tiles in a <=64-row run.
 template <uint TILE_ROWS>
@@ -38,3 +39,5 @@ inline uint build_expert_runs(uint rows,
     runs[++used] = (first + j) | min(per_run, tiles - j) << 24;
   return first * TILE_ROWS;
 }
+
+#endif

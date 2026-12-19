@@ -7,8 +7,9 @@
 // tensors (536 MB) are mapped as two contiguous stage_map_file spans.
 #include "dflash.h"
 #include "checkpoint.h"
-#include "verify_width.h"
 #include "decode_graph.h"
+#include "stage_device.h"
+#include "verify_width.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,12 +22,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-int stage_seal_buffer(unsigned index);
 
 typedef struct {
   char *name; // "dflash.<safetensor_key>"

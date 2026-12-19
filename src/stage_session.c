@@ -1,14 +1,10 @@
 // Stage session bookkeeping. See stage_session.h.
+#include "stage_device.h"
 #include "stage_session.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_open(const char *path);
-const char *stage_open_error(void);
-void stage_close(void);
 
 struct qd_stage_session {
   uint32_t borrowers;

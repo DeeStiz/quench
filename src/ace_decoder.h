@@ -20,7 +20,8 @@
 // synchronous and single-threaded: each chunk is one submission recorded after
 // the device's current op list and truncated back, so it must not run while
 // another module holds an encoded or pending submission.
-#pragma once
+#ifndef QUENCH_ACE_DECODER_H
+#define QUENCH_ACE_DECODER_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -68,3 +69,5 @@ int ace_decoder_decode(ace_decoder *d, const float *latent, uint32_t frames,
                        uint64_t start_sample, ace_pcm_sink sink, void *context);
 
 const char *ace_decoder_error(const ace_decoder *d);
+
+#endif

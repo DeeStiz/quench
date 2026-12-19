@@ -1,5 +1,6 @@
 // Generated from Unicode 17.0.0 for o200k_base pre-tokenization.
-#pragma once
+#ifndef QUENCH_UNICODE_CASE_H
+#define QUENCH_UNICODE_CASE_H
 #include "unicode_tables.h"
 
 static const qt_range qt_upper[658] = {
@@ -1330,3 +1331,4 @@ static const qt_range qt_lower[664] = {
     {0x1E922, 0x1E943},
 };
 
+#endif

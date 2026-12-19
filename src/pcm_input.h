@@ -1,6 +1,7 @@
 // Shared local speech input. Return the unpadded frame count at 16 kHz.
 // Keep the allocation zero-padded to 40 ms for Gemma's projection.
-#pragma once
+#ifndef QUENCH_PCM_INPUT_H
+#define QUENCH_PCM_INPUT_H
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,3 +56,5 @@ static int qa_pcm16_input(const uint8_t *p, size_t len, float **out) {
   }
   return -1;
 }
+
+#endif

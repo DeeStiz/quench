@@ -1,5 +1,5 @@
-#pragma once
-
+#ifndef QUENCH_VERIFY_WIDTH_H
+#define QUENCH_VERIFY_WIDTH_H
 #include <stdint.h>
 
 // The target selects one attention plan for the whole batch from its
@@ -64,3 +64,5 @@ static inline void qd_dspark_observe(qd_dspark_feedback *w, uint32_t proposed,
     w->blocks = w->offered = w->hits = 0;
   }
 }
+
+#endif

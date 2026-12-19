@@ -13,4 +13,6 @@ inkling2-config-test: build/inkling2_config_test
 	./build/inkling2_config_test
 
 inkling2-park-test: build/inkling2_park_test
-	./build/inkling2_park_test
+	build/inkling2_park_test
+
+portable-test: inkling2-config-test inkling2-park-test

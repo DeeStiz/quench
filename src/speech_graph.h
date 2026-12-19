@@ -1,4 +1,5 @@
-#pragma once
+#ifndef QUENCH_SPEECH_GRAPH_H
+#define QUENCH_SPEECH_GRAPH_H
 #include <onnxruntime_c_api.h>
 #include <stdio.h>
 static int failed(const OrtApi *a, OrtStatus *s) {
@@ -31,3 +32,5 @@ done:
   a->ReleaseTensorTypeAndShapeInfo(info);
   return p;
 }
+
+#endif

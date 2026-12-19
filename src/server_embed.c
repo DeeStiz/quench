@@ -1,5 +1,6 @@
 // Text-only /v1/embeddings. Each input is one vector, including in a batch.
 // Never submit a chat turn, evict a KV cache or load a path from a request.
+#include "lane_abi.h"
 #include "server_embed.h"
 #include "server_media.h"
 
@@ -17,6 +18,14 @@ int qe_lane_open(qe_lane *lane, const char *library, const char *argv0,
                               "build/quench_embed_lane.dylib", error, capacity);
   if (!h)
     return -1;
+  qd_lane_abi_fn abi_fn = (qd_lane_abi_fn)dlsym(h, "quench_lane_abi");
+  const qd_lane_abi_info *abi = abi_fn ? abi_fn() : NULL;
+  if (!abi || abi->abi_version != QUENCH_LANE_ABI_VERSION ||
+      abi->kind != QD_LANE_PLUGIN_EMBED) {
+    snprintf(error, capacity, "embedding lane ABI mismatch; rebuild quench_embed_lane.dylib");
+    dlclose(h);
+    return -1;
+  }
   typeof(qe_open) *open_model = dlsym(h, "qe_open");
   lane->close = dlsym(h, "qe_close");
   lane->embed = dlsym(h, "qe_embed");

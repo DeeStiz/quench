@@ -2,6 +2,7 @@
 // See dspark.h for interface and dspark.metal for GPU kernels.
 #include "dspark.h"
 #include "checkpoint.h"
+#include "stage_device.h"
 #include "verify_width.h"
 
 #include <errno.h>
@@ -14,20 +15,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_seal_buffer(unsigned index);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
 
 enum {
   DS_FOLD_ROW_BYTES = 272u, // 256 int8 + 8 half scales (16-B aligned)

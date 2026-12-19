@@ -1,5 +1,6 @@
 // Realtime1-Mini-Thinker. The audio encoder is shared by both text backends.
-#pragma once
+#ifndef QUENCH_FISH_H
+#define QUENCH_FISH_H
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -62,3 +63,5 @@ typedef struct {
 int fish_reply(const fish_options *opt, const fish_model *m, const float *audio,
                int rows, const char *prompt, char *reply, size_t size,
                char *error, size_t error_size);
+
+#endif
