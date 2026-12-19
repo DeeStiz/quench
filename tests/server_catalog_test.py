@@ -140,12 +140,20 @@ def run(base):
         assert ids(server, gateway) == names
         assert load(server, "new-16")["changed"]
         checkpoint(root / "dust-research-v1-9b")
-        wait_for(server, names | {"dust-research-v1-9b"})
+        renamed = root / "renamed"
+        checkpoint(renamed)
+        (renamed / "config.json").write_text(json.dumps({
+            **mp.QWEN35, "_name_or_path": "Sandflow/dust-research-v1-9b"
+        }))
+        wait_for(server, names | {"dust-research-v1-9b", "renamed"})
         assert ids(server, gateway) == names
         root.rename(base / "offline")
         assert server.get(gateway)[0] == 503
         (base / "offline").rename(root)
         assert ids(server, gateway) == names
+    with Server(mp.RUNNER, primary, "--alt-model", f"special={renamed}") as server:
+        assert ids(server) == {"stub", "special"}
+        assert ids(server, gateway) == {"stub"}
     with Server(mp.RUNNER, primary, "--api-key", "test-only") as server:
         assert server.get("/v1/opencode/models")[0] == 401
     with Server(mp.RUNNER, primary) as server:

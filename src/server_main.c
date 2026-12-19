@@ -2797,9 +2797,16 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   uint32_t media_caps = m->vision.ops ? m->vision.ops->capabilities : 0;
   flags = (flags & ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO)) |
           (flags & media_caps);
-  // Dust accepts a single user turn with a fixed system prompt.
-  if (opencode && (m->vision.dust || (m->arch == QD_ARCH_QWEN35 && qd_is_dust(NULL, m->dir))))
-    return NULL;
+  // Match the tokenizer even for a renamed, text-only Dust checkpoint.
+  // Its fixed single-turn protocol cannot handle OpenCode conversations.
+  if (opencode && m->arch == QD_ARCH_QWEN35) {
+    int consolidated;
+    json_t *config = qd_load_model_config(m->dir, &consolidated, NULL, 0);
+    int dust = qd_is_dust(config, m->dir);
+    json_decref(config);
+    if (dust)
+      return NULL;
+  }
   if (opencode)
     return qs_opencode_model(m->name, m->cache.capacity, flags);
   static const struct { uint32_t flag; const char *key;
