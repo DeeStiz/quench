@@ -10,6 +10,11 @@ Starts a fresh quench-server on MODEL, then:
 4. the baseline again and the long prompt again: both must return the same
    text, finish reason and completion count as before the cancellation.
 
+The chunk is the one the server reports in its memory plan line: --chunk
+for Qwen4, the family's own prefill chunk otherwise (the server applies
+--chunk only to families with tuning; Inkling-2 defaults to 1,024, the
+others to 2,048).
+
 Requires an exclusive GPU window (QUENCH_SLOT=exclusive).
 """
 import argparse
@@ -136,7 +141,14 @@ def main():
                     time.sleep(0.2)
             else:
                 raise TimeoutError("loading the model")
-            pos, total = exercise(args.port, base, args.chunk)
+            # pread leaves the offset the server shares with this file alone.
+            startup = os.pread(log.fileno(), 1 << 20, 0).decode(errors="replace")
+            planned = re.findall(r"memory plan for target: .*?, chunk (\d+),", startup)
+            chunk = int(planned[0]) if planned else args.chunk
+            print(f"prefill chunk {chunk} (--chunk {args.chunk}"
+                  f"{', from the memory plan' if planned else ', no memory plan line'})",
+                  flush=True)
+            pos, total = exercise(args.port, base, chunk)
         finally:
             server.terminate()
             try:
