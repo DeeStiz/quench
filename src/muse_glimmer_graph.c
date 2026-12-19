@@ -450,7 +450,9 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       uint32_t group = heads / kvh;
       uint32_t pack = 1u;
       const char *op = sliding ? "mg15_local_gqa_parts" : "mg15_global_gqa_parts";
-      if (rows >= 3u && group % 4u == 0u) {
+      // Small batches need more independent SIMD groups. With five
+      // or more rows, amortize each KV read across four query heads.
+      if (rows >= 5u && group % 4u == 0u) {
         pack = 4u;
         op = sliding ? "mg15_local_gqa_quad" : "mg15_global_gqa_quad";
       } else if (!sliding && group % 2u == 0u) {

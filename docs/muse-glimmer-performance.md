@@ -300,3 +300,66 @@ opportunity for a hit. A fresh run took 168.84 s against the previous
 170.23 s. Treat that difference as run variation. All 5,089 target
 draws and 349,831 reused positions matched. Copying checkpoints took
 54 ms compared with 48 ms.
+
+## Distributing short verification batches
+
+With three or four target rows, one SIMD group now handles a single
+sliding-window query head or two global query heads. Larger batches still
+share each KV read across four heads. The projection also
+addresses a pair of packed 32-bit words directly. Each pair contains 16
+INT4 weights. The reader already requires complete 512-column strips.
+
+Four paths ran on each multi-row batch, rotating their order within
+each width. All 1,311,695,616 BF16 target scores and 1,527,684,928
+assistant scores matched byte for byte, including unused rows. The
+assistant changed only its vocabulary projection.
+
+| Change from a76a47b | Target GPU time (s) | Median saving per target batch | Faster batches out of 1,895 |
+| --- | ---: | ---: | ---: |
+| Reference | 96.903 | — | — |
+| Attention groups | 96.470 | 0.22% | 1,228 |
+| Packed addresses | 96.502 | 0.44% | 1,487 |
+| Both | 96.030 | 0.65% | 1,666 |
+
+The attention change applied to 590 batches. On those, both changes
+together saved a median 2.12% and improved 574 batches. The assistant
+took 14.586 s on the reference and 14.573 s with both changes. These
+are sums of GPU intervals, excluding single-row work, sampling and
+prompt processing.
+
+Six fresh processes replayed the conversation in forward and reverse
+order. All matched the 5,089 target draws before feedback, the 11 reuse
+boundaries and 3,177 accepted proposals out of 4,597.
+
+| Build | Sum to first ID (s) | Decode (s) | Decode IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 52.82 | 100.86 | 50.34 | 135.44 | 153.72 |
+| Groups | 68.54 | 114.90 | 44.19 | 164.71 | 183.48 |
+| Both | 67.47 | 113.50 | 44.73 | 162.53 | 181.01 |
+| Both | 65.37 | 109.37 | 46.42 | 156.96 | 174.78 |
+| Groups | 64.94 | 109.57 | 46.34 | 156.61 | 174.55 |
+| Reference | 64.11 | 108.35 | 46.86 | 154.86 | 172.50 |
+
+The reference finished sooner in both orders. Its two runs differed
+by 18.78 s including an 11.29 s swing in prompt time, where neither
+change applies. A further pair on each build put the reference at
+165.31 and 172.92 s and both changes at 171.76 and 172.27 s.
+These runs do not establish a shorter end-to-end time. All ten ran
+at up to fair thermal state, with normal pressure and no swapouts.
+The largest reported process footprint was 3.34 GiB.
+
+To check the effect under sustained decode, two more passes ran each
+batch once. Within each width, the first pass assigned batches to
+reference, candidate, candidate and reference in sequence. The second
+pass reversed each assignment. All 5,089 draws and reuse lengths still
+matched. Summing the times from submission through completion on the
+1,895 target batches gave 92.157 s versus 91.695 s. The 590 batches
+with three or four rows accounted for 0.435 s of that 0.462 s saving.
+GPU time alone fell from 91.289 to 90.827 s. The measured benefit is
+local to verification.
+
+These runs used macOS 27.2.1. The planner reported 18,498,912,256 bytes
+with this assistant. Observed Metal allocation and wired bytes were
+unavailable in the replay. The HTTP test also checked xhigh streaming,
+a tool round trip and token counts. With row limits two through eight
+the GPU test matched 316 transitions per limit against plain decoding.
