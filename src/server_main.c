@@ -3259,8 +3259,14 @@ static int spawn_connection(server *s, int fd) {
     // The main thread's stack size: it served every request of a one-worker
     // server, and the engine runs on whichever thread holds the lane.
     failed = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) ||
-             pthread_attr_setstacksize(&attr, 8u << 20) ||
-             pthread_create(&thread, &attr, serve_connection, a);
+             pthread_attr_setstacksize(&attr, 8u << 20);
+#ifdef __APPLE__
+    // Darwin threads start at QOS_CLASS_DEFAULT whatever their creator's
+    // class; the engine runs here, so ask for performance cores.
+    if (!failed)
+      failed = pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+#endif
+    failed = failed || pthread_create(&thread, &attr, serve_connection, a);
     pthread_attr_destroy(&attr);
   }
   if (failed) {
