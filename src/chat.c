@@ -9,6 +9,74 @@
 #include <string.h>
 #include <strings.h>
 
+// OpenCode fingerprints cover the complete description, including
+// whitespace. Leave custom text, other versions and all schemas untouched.
+int qc_compact_tools(json_t *tools, int format) {
+  static const struct {
+    int format;
+    const char *name;
+    size_t bytes;
+    uint64_t hash;
+    const char *brief;
+  } known[] = {
+    // 2.6.3. Enable these only for the Glimmer prompt measured with this catalog.
+    {QT_FORMAT_MUSE_GLIMMER, "question", 754, 0x6b8df9400ed62343ULL,
+     "Ask only for decisions or clarification unavailable in context or code. "
+     "Free text is automatic. Set multiple for multi-select. Put a recommended "
+     "choice first with (Recommended) suffix."},
+    {QT_FORMAT_MUSE_GLIMMER, "subagent", 1175, 0xe3fe1a253342a852ULL,
+     "Start a background child with full instructions and fresh context or pass sessionID "
+     "to resume or join. Returns sessionID immediately and sends a background-result "
+     "each time idle. Work independently or announce launch and end turn. Never sleep, poll "
+     "or proactively check. Use explore for read-only broad searches by excerpt, not audits. "
+     "Use general for complex research and parallel multi-step tasks."},
+    {QT_FORMAT_MUSE_GLIMMER, "execute", 1077, 0xfb7b7bb784d7aea0ULL,
+     "Send plain JavaScript without wrappers. Fresh Code Mode per call. sessionID is the caller. "
+     "Use fetch for HTTP. No imports, direct files, timers or sleep. Otherwise only tools from "
+     "Code Mode catalog or search, with exact paths and signatures including bracket notation. "
+     "Ignore outside tools. Await calls before exit or pending work is interrupted. Batch "
+     "independent calls with Promise.allSettled, dependent ones in order. Prefer explicit "
+     "return, else last expression."},
+    // 2.5.1
+    {QT_FORMAT_QWEN4, "question", 596, 0x7c485a5d42b69f08ULL,
+     "Ask the user for clarification, preferences or decisions. Free text is automatic. "
+     "Set multiple for multi-select. Put any recommended choice first with (Recommended) suffix."},
+    {QT_FORMAT_QWEN4, "subagent", 1380, 0x2a1d4e7e8810e2efULL,
+     "Start a background child with full instructions and fresh context or pass sessionID "
+     "to resume or join. Returns sessionID immediately and sends a subagent background-result "
+     "each time idle. Work independently or announce launch and end turn. Never sleep, poll "
+     "or proactively check. Use explore for files, keywords and code questions with quick, "
+     "medium or very thorough scope. Use general for complex research and parallel multi-step tasks."},
+    {QT_FORMAT_QWEN4, "execute", 1025, 0x3e3d8ea6c99adea9ULL,
+     "Send plain JavaScript without wrappers. Fresh Code Mode per call. Use fetch for HTTP. "
+     "No imports, direct files, timers or sleep. Otherwise only tools from Code Mode catalog "
+     "or search, with exact paths and signatures including bracket notation. Ignore outside "
+     "tools. Await calls before exit or pending work is interrupted. Batch independent calls "
+     "with Promise.allSettled, dependent ones in order. Prefer explicit return, else last expression."},
+  };
+  size_t i;
+  json_t *tool;
+  json_array_foreach(tools, i, tool) {
+    json_t *fn = json_object_get(tool, "function");
+    json_t *name = json_object_get(fn, "name");
+    json_t *desc = json_object_get(fn, "description");
+    for (size_t j = 0; j < sizeof known / sizeof *known; ++j) {
+      if (format != known[j].format || json_string_length(desc) != known[j].bytes ||
+          json_string_length(name) != strlen(known[j].name) ||
+          strcmp(json_string_value(name), known[j].name))
+        continue;
+      const unsigned char *s = (const unsigned char *)json_string_value(desc);
+      uint64_t hash = 1469598103934665603ULL;
+      for (size_t k = 0; k < known[j].bytes; k++)
+        hash = (hash ^ s[k]) * 1099511628211ULL;
+      if (hash == known[j].hash &&
+          json_object_set_new(fn, "description", json_string(known[j].brief))) return -1;
+      break;
+    }
+  }
+  return 0;
+}
+
 int qc_fail(char *error, size_t size, const char *format, ...) {
   va_list args;
   va_start(args, format);

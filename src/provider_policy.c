@@ -152,6 +152,7 @@ static const qd_provider_policy k_policies[] = {
         .default_capacity = 65536,
         .preserves_thinking_by_default = 1,
         .native_effort_names = 1,
+        .supports_compact_tools = 1,
         .think_temp = 1.0f,
         .think_top_p = 0.95f,
         .think_top_k = 64u,

@@ -1,0 +1,117 @@
+"""Run private OpenCode requests through chat_cli and stream_cli, without executing tools.
+
+Input is JSON Lines, one {"request": {...}, "generated": N, "seed": S} per turn.
+Only the generated length comes from the recorded response. The engine samples new
+tokens against each recorded prompt. This isolates timing from agent decisions.
+Output includes generated token IDs. Keep inputs and output local.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+from memory_probe import host_state, wait_for_idle_memory
+
+
+def call(proc, command):
+    proc.stdin.write(json.dumps(command) + "\n")
+    proc.stdin.flush()
+    line = proc.stdout.readline()
+    if not line:
+        raise RuntimeError(f"{proc.args[0]} exited early")
+    result = json.loads(line)
+    if "error" in result:
+        raise RuntimeError(result["error"])
+    return result
+
+
+def prepare(item, renderer, compact):
+    req = item["request"]
+    if (req.get("reasoning_effort") != "xhigh" or req.get("chat_template_kwargs")
+            or req.get("enable_thinking") is False
+            or any(m.get("role") == "user" and not isinstance(m.get("content"), str)
+                   for m in req.get("messages", []))):
+        raise ValueError("expected a text-only OpenCode xhigh request without template overrides")
+    if req.get("tool_choice", "auto") != "auto":
+        raise ValueError("only default tool selection supported")
+    for key, expected in (("temperature", 1), ("top_p", 0.95), ("top_k", 64),
+                          ("presence_penalty", 0), ("min_p", 0)):
+        if req.get(key, expected) != expected:
+            raise ValueError(f"unexpected {key}, use the measured Glimmer settings")
+    opts = dict(messages=req["messages"], tools=req.get("tools"), reasoning_effort="xhigh",
+                preserve_thinking=True, quench_compact_tools=compact)
+    prompt = call(renderer, opts)
+    if "Reasoning strength: 512." not in prompt["text"]:
+        raise ValueError("expected Glimmer xhigh renderer")
+    if type(item["generated"]) is not int or not 0 < item["generated"] <= 131072:
+        raise ValueError("invalid recorded length")
+    if type(item["seed"]) is not int or not 0 <= item["seed"] < 2**63:
+        raise ValueError("invalid seed")
+    return dict(ids=prompt["ids"], max_tokens=item["generated"], reuse=True, measure=True,
+                sampling=dict(temperature=1, top_p=0.95, top_k=64, seed=item["seed"]))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("--build", type=Path, default=Path("build"))
+    parser.add_argument("--capacity", type=int, default=65536)
+    parser.add_argument("--chunk", type=int, default=2048)
+    parser.add_argument("--park", type=int, default=8)
+    parser.add_argument("--park-gib", type=int, default=2)
+    parser.add_argument("--compact-tools", action="store_true")
+    parser.add_argument("--render-only", action="store_true")
+    parser.add_argument("--greedy", action="store_true")
+    args = parser.parse_args()
+    if not args.render_only and os.environ.get("QUENCH_SLOT") != "exclusive":
+        parser.error("GPU replay requires an exclusive quench-build benchmark window")
+    if not (1 <= args.chunk <= 2048 and args.chunk <= args.capacity <= 131072 and
+            0 <= args.park <= 64 and 0 <= args.park_gib <= 64):
+        parser.error("invalid capacity, chunk or parking limits")
+    with subprocess.Popen([args.build / "chat_cli", args.model], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as renderer:
+        with args.trace.open() as f:
+            rows = [prepare(json.loads(line), renderer, args.compact_tools) for line in f]
+        renderer.stdin.close()
+        if renderer.wait() or not rows:
+            raise RuntimeError("renderer failed or trace empty")
+    for i, row in enumerate(rows):
+        if len(row["ids"]) + row["max_tokens"] > args.capacity:
+            raise ValueError(f"request {i} exceeds capacity")
+        if args.greedy:
+            del row["sampling"]
+        digest = hashlib.sha256(json.dumps(row["ids"]).encode()).hexdigest()
+        print(json.dumps(dict(turn=i, count=len(row["ids"]), sha256=digest,
+                              length=row["max_tokens"], sampling=row.get("sampling"))), flush=True)
+    if args.render_only:
+        return
+    opts = dict(model=str(args.model), metallib=str(args.build / "stages.metallib"),
+                capacity=args.capacity, chunk=args.chunk, park=args.park,
+                park_bytes=args.park_gib * 2**30)
+    wait_for_idle_memory()
+    with subprocess.Popen([args.build / "stream_cli"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as engine:
+        start = time.monotonic()
+        if not call(engine, {"open": opts})["opened"]:
+            raise RuntimeError("could not open model")
+        print(json.dumps(dict(open_s=time.monotonic()-start, options=opts)), flush=True)
+        for i, row in enumerate(rows):
+            before = host_state()
+            start = time.monotonic()
+            result = call(engine, row)
+            elapsed = time.monotonic() - start
+            if len(result["out"]) != row["max_tokens"]:
+                raise RuntimeError(f"short generation at turn {i}")
+            print(json.dumps(dict(turn=i, elapsed_s=elapsed, before=before,
+                                  after=host_state(), **result)), flush=True)
+        engine.stdin.close()
+        if engine.wait():
+            raise RuntimeError("engine failed")
+
+
+if __name__ == "__main__":
+    main()

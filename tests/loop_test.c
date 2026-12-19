@@ -110,7 +110,8 @@ static void step_tests(void) {
   json_t *catalog = json_pack("[{s:{s:s,s:s}}]", "function", "name", "edit",
                                "description", "Preserve custom instructions.");
   json_t *before = json_deep_copy(catalog);
-  assert(!qc_compact_tools(catalog) && json_equal(before, catalog));
+  assert(!qc_compact_tools(catalog, QT_FORMAT_QWEN4) && json_equal(before, catalog));
+  assert(!qc_compact_tools(catalog, QT_FORMAT_MUSE_GLIMMER) && json_equal(before, catalog));
   json_decref(before);
   json_decref(catalog);
   qc_loop code = {.detect_cycles = 1};

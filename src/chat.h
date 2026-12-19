@@ -30,8 +30,9 @@ enum {
   QC_EFFORT_HIGH,
   QC_EFFORT_XHIGH
 };
+// Opt-in shortening of known OpenCode descriptions for this chat format.
+int qc_compact_tools(json_t *tools, int format);
 // Qwen4 only. Zero preserves the existing reasoning policy.
-int qc_compact_tools(json_t *tools);
 uint32_t qc_step_budget(const json_t *messages, const json_t *tools,
                         const char **step);
 uint32_t qc_auto_budget(const json_t *messages, const json_t *tools);

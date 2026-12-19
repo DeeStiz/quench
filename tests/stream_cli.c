@@ -6,6 +6,7 @@
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
+//   Add "measure": true for thermal endpoints, process peak and GPU decode time.
 //   Add "logits": true to return the last BF16 row as hex words.
 //   {"close": true}
 // and prints one JSON result line per request.
@@ -13,9 +14,14 @@
 #include "../src/engine.h"
 
 #include <jansson.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int stage_thermal(void);
 
 typedef struct {
   json_t *out;
@@ -118,6 +124,8 @@ int main(void) {
           .seed = (uint64_t)json_integer_value(json_object_get(sj, "seed"))};
       if (sj)
         q.sampling = &sampling;
+      int measure = json_is_true(json_object_get(c, "measure"));
+      int initial_thermal = measure ? stage_thermal() : 0;
       qd_engine_result r;
       int status = -1;
       if (e && json_is_true(json_object_get(c, "fixed"))) {
@@ -147,6 +155,15 @@ int main(void) {
                       "fork", (int)r.fork);
       if (status)
         json_decref(s.out);
+      if (!status && measure) {
+        struct rusage_info_v4 usage = {0};
+        if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage))
+          return 1;
+        json_object_set_new(result, "peak_bytes",
+                            json_integer((json_int_t)usage.ri_lifetime_max_phys_footprint));
+        json_object_set_new(result, "thermal", json_pack("[i,i]", initial_thermal, stage_thermal()));
+        json_object_set_new(result, "decode_gpu_s", json_real(r.decode_gpu_s));
+      }
       if (!status && json_is_true(json_object_get(c, "logits"))) {
         uint32_t nlogits = 0;
         const uint16_t *row = qd_engine_logits(e, &nlogits);

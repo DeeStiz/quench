@@ -68,3 +68,74 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 - **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
 - **Dynamic INT8 activation quantization:** evaluate W4A16 vs per-token symmetric INT8 activations per `qat_quantization_spec.json` on a larger perplexity/task suite.
 - **Host-RAM parking & prefill tuning:** bounded parking for multi-conversation switching and per-dispatch tuning of `mg15_q4_staged` prefill (currently ~711 tok/s at 2K).
+
+## OpenCode replay
+
+Use `make build/chat_cli build/stream_cli build/stages.metallib`. Keep private request bodies,
+tool results and token IDs outside version control. Each JSON Lines record contains
+`request` (the original OpenCode chat body), `generated` (the server’s recorded output
+length, including reasoning) and `seed` (fixed for paired runs). Exclude title generation.
+Include checkpoint requests in arrival order. The driver checks for xhigh, renders the
+actual text and tools, and samples at temperature 1, top-p 0.95 and top-k 64.
+
+```sh
+MODEL="$HOME/models/Muse-Glimmer-1.5-30B-INT4"
+python3.15 tools/glimmer_replay.py "$MODEL" "$TRACE" --render-only
+# After pausing consumers and draining requests
+quench-build benchmark --consumers-paused -- python3.15 tools/glimmer_replay.py "$MODEL" "$TRACE"
+```
+
+Each request starts from the captured prompt. A different draw can shorten the reusable
+prefix on the next request. The driver generates the recorded number of IDs even past
+a stop token. It never executes model-generated calls. Use complete ID comparisons
+for identical prompts and settings. Use a separate live OpenCode session to check tool
+choice, answer quality and actual completion time. Check host pressure, swap deltas,
+thermal state, process peak and first-ID and decode times. Exclude the model open from
+warm service timings.
+
+### Optional OpenCode context hook
+
+For OpenCode 2.6.3, install [the Glimmer hook](../tools/opencode-glimmer/server.js)
+as a local plugin directory and put its path before any older read-trimming plugin
+in `plugins`. It applies only to the Quench provider and the exact Glimmer model ID.
+It keeps one copy of identical marked build instructions. For unbounded reads of
+large READMEs and Markdown under docs, it sends a labeled preview and a heading index.
+The full result stays in OpenCode. Ask for an explicit offset or limit to read the
+rest. Bounded reads, agent instruction files, source code and user messages are
+unchanged. Remove the plugin entry to disable this behavior.
+
+The separate server option `--compact-opencode-tools` shortens three fingerprinted
+OpenCode descriptions. Set `quench_compact_tools` to false to opt out. Both changes
+can affect the model’s choices. Neither sets a reasoning cap.
+
+### December 19 xhigh workload
+
+The original 2.6.3 session took 577 seconds on a 48 GiB M5 Max. Its 12 main turns
+included 23 read and search calls, with another two requests for compaction. A
+standalone local OpenCode fixture replayed the stored response parts and tool calls,
+with the recorded tool results and date restored before tokenization. The baseline
+matched all 14 prompt lengths from the server log. Original wire hashes and sampling
+seeds were unavailable. Title generation and activity after the session went idle
+are excluded.
+
+| Fixed-length replay | Requests | First two prompt lengths | Sum to first ID | Decode | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 608b5f7, 65,536 capacity | 14 | 17,447 / 42,912 | 294.87 s | 278.52 s | 573.53 s |
+| Hook, compact tools, 131,072 capacity | 12 | 15,278 / 19,968 | 59.83 s | 207.09 s | 266.97 s |
+
+The second fixture kept the same 5,089 main output positions and 16,384-token
+output allowance. At 114,688 input positions it needed neither the foreground
+summary nor the background checkpoint update (1,273 output positions combined).
+The hook alone at 65,536 still triggered a checkpoint. Compact descriptions alone
+saved 437 input tokens on the first prompt. This comparison bundles context
+changes and measures one sustained run per configuration. It does not establish
+a kernel gain or a quality score.
+
+Both fresh processes used checkpoint revision
+`a40eef960bfbb0afd41ced4ba1fc168f46d968bf`, plain BF16 KV, 2,048-row chunks,
+one sequential request at a time and seeds 20261218 plus the original one-based
+request index. Temperatures went from nominal to fair on both runs, with normal
+memory pressure and no observed swapouts. Candidate peak physical footprint was
+2,384,970,592 bytes (mapped weights are separate). Baseline physical footprint
+and wired GPU bytes were unavailable. Aggregate time sums the engine requests
+and excludes model load, fixture setup and tool execution.

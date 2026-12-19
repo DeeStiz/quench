@@ -258,11 +258,11 @@ For Qwen4, each tool call is sent whole when its closing tag arrives, with argum
 
 ### Experimental OpenCode tool descriptions
 
-Qwen4 accepts `"quench_compact_tools": true` per chat request. Set `--compact-opencode-tools` for the server default and send `false` to opt out. Keep this setting consistent within a session. Tool definitions occur early in the prefix, so changing them can invalidate most cached work.
+Qwen4 and [Muse Glimmer](muse-glimmer.md#opencode-replay) accept `"quench_compact_tools": true` per chat request. Set `--compact-opencode-tools` for the server default and send `false` to opt out. Keep this setting consistent within a session. Tool definitions occur early in the prefix, so changing them can invalidate most cached work.
 
-Quench checks tool names, description lengths and fingerprints against three English descriptions from OpenCode 2.5.1 on macOS. It shortens the descriptions of question, subagent and execute when they match. Tool order, parameter schemas, other descriptions, system instructions, messages and tool outputs stay intact. The model sees different instructions and can choose different actions. This option is independent of reasoning budgets.
+Quench checks tool names, description lengths and fingerprints against three English descriptions from OpenCode on macOS (2.5.1 for Qwen4 and 2.6.3 for Muse Glimmer). It shortens the descriptions of question, subagent and execute when they match. Tool order, parameter schemas, other descriptions, system instructions, messages and tool outputs stay intact. The model sees different instructions and can choose different actions. This option is independent of reasoning budgets.
 
-For a local first-turn capture with one system message and one text user message, build `make build/chat_cli` and run `python3.15 tests/opencode_cost.py MODEL_DIR REQUEST.json [PEER.json]`. Use private fixture requests and keep them out of Git. Counts use the default Qwen4 renderer, removing sections in order. The shared token prefix is an upper bound on possible reuse. Check actual hits in `usage.prompt_tokens_details.cached_tokens`.
+For a local first-turn capture with one system message and one text user message, build `make build/chat_cli` and run `python3.15 tests/opencode_cost.py MODEL_DIR REQUEST.json [PEER.json]`. Use private fixture requests and keep them out of Git. Counts use the selected model’s renderer and requested effort, removing sections in order. The shared token prefix is an upper bound on possible reuse. Check actual hits in `usage.prompt_tokens_details.cached_tokens`.
 
 On December 12, 2026 an isolated OpenCode 2.5.1 request with 12 tools and 88 skills took 19,554 tokens with the stock catalog. A copy of the local quench-context plugin reduced it to 7,709. The plugin shortens skills and adds other guidance. Compact descriptions reduced that to 7,269.
 
