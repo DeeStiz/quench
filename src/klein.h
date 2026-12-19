@@ -32,6 +32,7 @@ A slice(A x, int axis, int start, int count);
 A cat(A x, A y, int axis);
 A linear(A x, const char *prefix, const char *name);
 A heads(A x, int d);
+A full_attention(A q, A k, A v, float scale, A mask, bool force_fused);
 A attend(A q, A k, A v, A mask);
 A encode_prompt(const uint32_t *ids, int length);
 A denoise(A latent, A condition, A reference, int h, int w);

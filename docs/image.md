@@ -48,6 +48,10 @@ The CLI builds the graph in C. [MLX C](https://github.com/ml-explore/mlx-c) supp
 
 The implementation follows the [Diffusers Klein pipeline](https://github.com/huggingface/diffusers/blob/53daeb594cfd53bc3ed709a1ef1ae8c8ac0d506d/src/diffusers/pipelines/flux2/pipeline_flux2_klein.py) and [FLUX.2 transformer](https://github.com/huggingface/diffusers/blob/53daeb594cfd53bc3ed709a1ef1ae8c8ac0d506d/src/diffusers/models/transformers/transformer_flux2.py).
 
+## MLX C compatibility
+
+Klein and LTX share the attention adapter in [klein_tensor.c](../src/klein_tensor.c). Some Homebrew revisions of mlx-c 0.8.0 add a `window_size` parameter. The adapter selects the signature from the installed header and passes `-1` for full attention when that parameter exists. Keep the headers and runtime library from the same installation. Rebuild both targets after changing MLX C.
+
 ## Checks
 
 ```sh
@@ -59,4 +63,4 @@ quench-build gpu --consumers-paused -- \
   "$HOME/.local/share/omlx-python315/0.8.5/bin/python" tests/klein_parity.py "$KLEIN"
 ```
 
-`image-test` checks the time grid, coordinate axes, attention masking, option validation and output protection on CPU. Setting `KLEIN_MODEL` adds tokenizer fixtures. The [encoder comparison](../tests/klein_parity.py) runs the native probe and MLX-LM sequentially and checks all three taps, scoring real and padded rows separately. It covers the text stage only.
+`image-test` checks the time grid, coordinate axes, masked and unrestricted attention, option validation and output protection on CPU. Setting `KLEIN_MODEL` adds tokenizer fixtures. The [encoder comparison](../tests/klein_parity.py) runs the native probe and MLX-LM sequentially and checks all three taps, scoring real and padded rows separately. It covers the text stage only.
