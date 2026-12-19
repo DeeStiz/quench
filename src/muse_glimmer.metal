@@ -1089,9 +1089,9 @@ template <uint M>
 inline void mgdf_verify(device const B *x, device const uint2 *codes,
                         device const half *scales, device const half *offsets,
                         device B *y, device const float *xs, constant uint *p,
-                        uint3 g, uint sg, uint lane, uint nw) {
+                        uint n, uint src, uint lane) {
   constexpr uint DOTS = 2u;
-  uint K = p[0], N = p[1], n = (g.x * nw + sg) * DOTS;
+  uint K = p[0], N = p[1];
   if (n >= N)
     return;
   uint groups = K >> 8;
@@ -1102,8 +1102,8 @@ inline void mgdf_verify(device const B *x, device const uint2 *codes,
     float scale[DOTS], offset[DOTS];
 #pragma clang loop unroll(full)
     for (uint d = 0; d < DOTS; ++d) {
-      uint ix = (n + d) * groups + grp;
-      w[d] = codes[(n + d) * (K >> 4) + (elem >> 4)];
+      uint ix = (src + d) * groups + grp;
+      w[d] = codes[(src + d) * (K >> 4) + (elem >> 4)];
       scale[d] = float(scales[ix]);
       offset[d] = float(offsets[ix]);
     }
@@ -1144,7 +1144,8 @@ inline void mgdf_verify(device const B *x, device const uint2 *codes,
       device const B *x, device const uint2 *codes, device const half *s,      \
       device const half *o, device B *y, device const float *xs, MG_P,         \
       MG_GROUP, MG_SG, MG_LANE, uint3 width [[threads_per_threadgroup]]) {     \
-    mgdf_verify<WIDTH>(x, codes, s, o, y, xs, p, g, sg, lane, width.x >> 5);   \
+    uint n = (g.x * (width.x >> 5) + sg) * 2u;                                 \
+    mgdf_verify<WIDTH>(x, codes, s, o, y, xs, p, n, n, lane);                  \
   }
 MGDF_VERIFY(2)
 MGDF_VERIFY(3)
@@ -1154,6 +1155,24 @@ MGDF_VERIFY(6)
 MGDF_VERIFY(7)
 MGDF_VERIFY(8)
 #undef MGDF_VERIFY
+
+#define MGDF_SHORT(WIDTH)                                                      \
+  kernel void mg15_short_##WIDTH(                                              \
+      device const B *x, device const uint2 *codes, device const half *s,      \
+      device const half *o, device B *y, device const float *xs,               \
+      device const uint *channels, MG_P, MG_GROUP, MG_SG, MG_LANE,             \
+      uint3 width [[threads_per_threadgroup]]) {                               \
+    uint n = (g.x * (width.x >> 5) + sg) * 2u;                                 \
+    uint source = channels[n >> 2] + (n & 3u);                                 \
+    mgdf_verify<WIDTH>(x, codes, s, o, y, xs, p, n, source, lane);             \
+  }
+MGDF_SHORT(2)
+MGDF_SHORT(3)
+MGDF_SHORT(4)
+MGDF_SHORT(5)
+MGDF_SHORT(6)
+MGDF_SHORT(7)
+#undef MGDF_SHORT
 
 // Pack a target layer's input residual into one column group of the FC input.
 // p: H, taps, tap index. Grid: (ceil(H/256), rows, 1).

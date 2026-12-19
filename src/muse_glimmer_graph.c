@@ -9,6 +9,12 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 
 static const qd_signature k_mg15_sigs[] = {
+    {"mg15_short_2", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_short_3", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_short_4", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_short_5", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_short_6", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_short_7", 7, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_sums", 2, BIT(1), 0},
     {"mg15_verify_2", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_3", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
@@ -70,13 +76,22 @@ const char *const *mg15_ops_kernels(uint32_t *count) {
   return k_mg15_kernels;
 }
 
+#define MGDF_SHORT_KERNELS                                                     \
+    "mg15_short_2", "mg15_short_3", "mg15_short_4",                            \
+    "mg15_short_5", "mg15_short_6", "mg15_short_7"
+
+static const char *const mgdf_short[] = {MGDF_SHORT_KERNELS};
+static_assert(sizeof mgdf_short / sizeof *mgdf_short == MGDF_MAX_VERIFY - 2u);
+
 static const char *const mgdf_kernels[] = {
     "mg15_verify_2", "mg15_verify_3", "mg15_verify_4", "mg15_verify_5",
     "mg15_verify_6", "mg15_verify_7", "mg15_verify_8", "mg15_draft_tap",
+    MGDF_SHORT_KERNELS,
     "mg15_verify_sums", "mg15_draft_q4", "mg15_draft_conv",
     "mg15_draft_parts", "vocab_topk_pass1_16",
     "vocab_topk_pass2_16", "dflash_bf16_linear_small"
 };
+#undef MGDF_SHORT_KERNELS
 
 const char *const *mgdf_ops_kernels(uint32_t *count) {
   *count = (uint32_t)(sizeof mgdf_kernels / sizeof *mgdf_kernels);
@@ -350,10 +365,23 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
   // Only the selector's narrow vocabulary projection uses the verifier.
   // The five transformer layers still see the complete 16-row block.
   b.verify = rows > 1u;
-  emit_linear(&b, norm, g->head, scores, h, v, rows);
+  uint32_t choices = v;
+  if (rows > 1u && d->shortlist) {
+    choices = d->shortlist;
+    if (choices > v || choices < MGDF_TOP || choices % 4u || !d->channels)
+      return fail(&b, "invalid DFlash shortlist");
+    emit(&b, "mg15_verify_sums", B(norm, b.sums), 2, P(0u), 1,
+         h / 512u * rows, 1u, 1u, 32u);
+    uint32_t groups = rows < 5u ? 2u : 1u;
+    emit(&b, mgdf_short[rows - 2u],
+         B(norm, g->head.packed, g->head.scale, g->head.offset, scores, b.sums, d->channels), 7,
+         P(h, choices, rows), 3, choices / (2u * groups), 1u, 1u, 32u * groups);
+  } else {
+    emit_linear(&b, norm, g->head, scores, h, v, rows);
+  }
   draft_bf16(&b, norm, d->hidden_projection, d->proj, MGDF_RANK, rows);
   emit(&b, "vocab_topk_pass1_16", B(scores, g->dummy, vals, ids, bad),
-       5, P(v, blocks, 0u, 0u), 4, blocks, rows, 1u, 256u);
+       5, P(choices, blocks, 0u, 0u), 4, blocks, rows, 1u, 256u);
   emit(&b, "vocab_topk_pass2_16",
        B(vals, ids, bad, d->top_logits, d->top_ids, meta), 6, P(blocks, 0u),
        2, 1u, rows, 1u, 256u);

@@ -11,7 +11,8 @@ enum {
   MGDF_LAYERS = 5, MGDF_TAPS = 5, MGDF_H = 6656, MGDF_FF = 19968,
   MGDF_KV = 1024, MGDF_Q = 4096, MGDF_BLOCK = 16, MGDF_WINDOW = 2048,
   MGDF_RANK = 256, MGDF_TOP = 16, MGDF_VOCAB = 202048, MGDF_MASK = 201818,
-  MGDF_CONV = 4 * (MGDF_H / 16), MGDF_MAX_VERIFY = 8
+  MGDF_CONV = 4 * (MGDF_H / 16), MGDF_MAX_VERIFY = 8,
+  MGDF_MAP_BYTES = (MGDF_VOCAB / 4u) * sizeof(uint32_t)
 };
 
 typedef struct {
@@ -32,7 +33,17 @@ typedef struct mg15_draft {
   mgdf_layer layer[MGDF_LAYERS];
   // Workspace shared across calls. The tap matrix is row-major [M, 5 * H].
   uint32_t taps, ids, proj, top_ids, top_logits, slots, verify_rows;
+  uint32_t channels;  // Buffer of assistant head row groups.
+  uint32_t shortlist; // Vocabulary rows to score, or zero for the full head.
 } mg15_draft;
+
+// Fill out[MGDF_VOCAB / 4] with sorted base IDs for groups of four
+// assistant head rows. Return the number of vocabulary rows to score.
+uint32_t mgdf_channels(const uint32_t *token, uint32_t count, uint32_t *out);
+
+// Keep the shortlist only while it covers the emitted target IDs.
+int mgdf_covered(const uint32_t *groups, uint32_t count, uint32_t token,
+                 uint64_t *misses);
 
 // Decide how much of a deterministic proposal to verify. The target has
 // not drawn any tokens for these slots. Index zero is the first proposal.

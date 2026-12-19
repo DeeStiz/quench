@@ -91,8 +91,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
     g->draft = &d;
     uint64_t taps = qd_pg((uint64_t)chunk * MGDF_TAPS * MGDF_H * 2u);
     uint64_t layer = qd_pg((uint64_t)d.slots * MGDF_KV * 2u);
-    p->state += taps + 2ull * MGDF_LAYERS * layer + qd_pg(MGDF_BLOCK * 4u) +
-                qd_pg((verify - 1u) * MGDF_RANK * 2u) +
+    p->state += qd_pg(MGDF_MAP_BYTES) + taps + 2ull * MGDF_LAYERS * layer +
+                qd_pg(MGDF_BLOCK * 4u) + qd_pg((verify - 1u) * MGDF_RANK * 2u) +
                 2u * qd_pg((verify - 1u) * MGDF_TOP * 4u);
     if (cap < (uint64_t)c.sliding_window + chunk - 1u)
       p->per_position += 2ull * MGDF_LAYERS * MGDF_KV * 2u;
