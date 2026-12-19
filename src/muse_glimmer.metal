@@ -807,16 +807,60 @@ kernel void mg15_swiglu(device const B *gate, device const B *up, device B *out,
 // Post-sublayer RMSNorm, residual add and the next centered RMSNorm
 // use identical rows and the same 256-thread reduction order. Round both
 // boundaries to BF16 before consuming them. Keep the residual for taps.
+//
+// At 6,656 channels each lane owns 26 values. Preload the residual
+// and post-norm weights before the first reduction. Reuse both sets
+// of rounded BF16 results without another device read.
+inline void mg_residual_6656(device B *x, device B *update, device const B *post,
+                             device const B *pre, constant uint *p, uint row,
+                             uint tid, uint sg, uint lane, threadgroup float *sm) {
+  uint dim = p[0], offset = row * dim;
+  B values[26], residual[26], weights[26];
+  float ss = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 26u; ++i) {
+    uint c = tid + i * 256u;
+    values[i] = update[offset + c];
+    residual[i] = x[offset + c];
+    weights[i] = post[c];
+    ss = fma(float(values[i]), float(values[i]), ss);
+  }
+  float inv = rsqrt(mg_tg_sum(ss, sm, sg, lane, 8u) / float(dim) + as_type<float>(p[1]));
+  ss = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 26u; ++i) {
+    float a = float(values[i]) * inv;
+    B delta = B(a * (1.0f + float(weights[i])));
+    B value = B(float(residual[i]) + float(delta));
+    x[offset + tid + i * 256u] = value;
+    values[i] = value;
+    ss = fma(float(value), float(value), ss);
+  }
+  if (!p[3])
+    return;
+  inv = rsqrt(mg_tg_sum(ss, sm, sg, lane, 8u) / float(dim) + as_type<float>(p[2]));
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 26u; ++i) {
+    uint c = tid + i * 256u;
+    float a = float(values[i]) * inv;
+    update[offset + c] = B(a * (1.0f + float(pre[c])));
+  }
+}
+
 kernel void mg15_residual_norm(device B *x, device B *update,
                                 device const B *post, device const B *pre,
                                 MG_P, MG_GROUP, MG_TID, MG_SG, MG_LANE) {
+  threadgroup float sm[8];
+  if (p[0] == 6656u) {
+    mg_residual_6656(x, update, post, pre, p, g.y, tid, sg, lane, sm);
+    return;
+  }
   uint dim = p[0], offset = g.y * dim;
   float ss = 0.0f;
   for (uint c = tid; c < dim; c += 256u) {
     float a = float(update[offset + c]);
     ss = fma(a, a, ss);
   }
-  threadgroup float sm[8];
   float inv = rsqrt(mg_tg_sum(ss, sm, sg, lane, 8u) / float(dim) + as_type<float>(p[1]));
   ss = 0.0f;
   for (uint c = tid; c < dim; c += 256u) {
@@ -910,6 +954,8 @@ kernel void mg15_verify_sums(device const B *x, device float *sum,
   sum[i] = t;
 }
 
+// emit_linear bounds K * N in scalar elements. Converting a 4-bit code
+// through half is exact. Products and accumulation stay in float.
 template <uint M>
 inline void mgdf_verify(device const B *x, device const uint *codes,
                         device const half *scales, device const half *offsets,
@@ -927,8 +973,8 @@ inline void mgdf_verify(device const B *x, device const uint *codes,
     float scale[DOTS], offset[DOTS];
 #pragma clang loop unroll(full)
     for (uint d = 0; d < DOTS; ++d) {
-      ulong ix = ulong(n + d) * groups + grp;
-      w[d] = *(device const uint2 *)(codes + (ulong(n + d) * K + elem) / 8u);
+      uint ix = (n + d) * groups + grp;
+      w[d] = *(device const uint2 *)(codes + ((n + d) * K + elem) / 8u);
       scale[d] = float(scales[ix]);
       offset[d] = float(offsets[ix]);
     }
@@ -946,7 +992,7 @@ inline void mgdf_verify(device const B *x, device const uint *codes,
           float a = float(v[i]);
 #pragma clang loop unroll(full)
           for (uint d = 0; d < DOTS; ++d)
-            qx[d] = fma(float((w[d][j >> 1] >> shift) & 15u), a, qx[d]);
+            qx[d] = fma(float(half((w[d][j >> 1] >> shift) & 15u)), a, qx[d]);
         }
       }
 #pragma clang loop unroll(full)

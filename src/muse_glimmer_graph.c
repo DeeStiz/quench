@@ -166,6 +166,12 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
     emit(b, "mg15_q4_matvec_m1", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, 1u), 3, up_div(n, 8u), 1u, 1u, 256u);
   } else if (b->verify) {
+    // Each SIMD group reads full 512-column strips for two output
+    // channels. Bound the uncompressed weight index before narrowing.
+    if (!k || k % 512u || !n || n % 4u || (uint64_t)k * n > UINT32_MAX) {
+      fail(b, "invalid verification matrix %u x %u", k, n);
+      return;
+    }
     if (b->sum_input != x || !x)
       emit(b, "mg15_verify_sums", B(x, b->sums), 2, P(0u), 1,
            k / 512u * m, 1u, 1u, 32u);

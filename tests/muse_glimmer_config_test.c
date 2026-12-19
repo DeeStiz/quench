@@ -221,6 +221,8 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
       } else if (!strncmp(op->kernel, "mg15_verify_", 12)) {
         assert(op->count == 6 && op->buffers[0] == input && op->buffers[5] == sum);
         assert(elements == rows * op->params[0] && op->params[2] == rows);
+        assert((uint64_t)op->params[0] * op->params[1] <= UINT32_MAX);
+        assert(!(op->params[0] % 512u) && !(op->params[1] % 4u));
         assert(op->groups[0] * (op->width / 32u) * 2u == op->params[1]);
         ++projections;
       } else {
@@ -297,6 +299,12 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   }
   assert(mgdf_graph(&g, 0, MGDF_MAX_VERIFY, ops, MG15_MAX_OPS, &n));
   assert(mg15_graph_build(&g, 0, MGDF_MAX_VERIFY + 1, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  // Even with aligned dimensions a larger vocabulary could wrap the
+  // 32-bit weight index. Reject that shape before GPU submission.
+  g.cfg.vocab = (UINT32_MAX / MGDF_H + 64u) & ~63u;
+  assert(mg15_graph_build(&g, 0, 2, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  assert(strstr(g.error, "invalid verification matrix"));
+  g.cfg.vocab = MGDF_VOCAB;
   g.draft = NULL;
   assert(mg15_graph_build(&g, 0, 2, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
   qd_scratch_free(&g.scratch);
