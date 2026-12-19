@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 forward graph builder. See muse_glimmer_graph.h.
 #include "muse_glimmer_graph.h"
+#include "muse_glimmer_draft.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -8,6 +9,16 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 
 static const qd_signature k_mg15_sigs[] = {
+    {"mg15_verify_2", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_3", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_5", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_6", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_7", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_draft_tap", 2, BIT(1), 0},
+    {"mg15_draft_conv", 4, BIT(3), 0},
+    {"mg15_draft_block", 4, BIT(3), 0},
     {"mg15_q4_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
@@ -48,6 +59,18 @@ const char *const *mg15_ops_kernels(uint32_t *count) {
   return k_mg15_kernels;
 }
 
+static const char *const mgdf_kernels[] = {
+    "mg15_verify_2", "mg15_verify_3", "mg15_verify_4", "mg15_verify_5",
+    "mg15_verify_6", "mg15_verify_7", "mg15_verify_8", "mg15_draft_tap",
+    "mg15_draft_conv", "mg15_draft_block", "vocab_topk_pass1_16",
+    "vocab_topk_pass2_16", "dflash_bf16_linear_small"
+};
+
+const char *const *mgdf_ops_kernels(uint32_t *count) {
+  *count = (uint32_t)(sizeof mgdf_kernels / sizeof *mgdf_kernels);
+  return mgdf_kernels;
+}
+
 static inline uint32_t f32_bits(float v) {
   uint32_t u;
   memcpy(&u, &v, sizeof u);
@@ -79,7 +102,7 @@ typedef struct {
   mg15_graph *g;
   qd_op *ops;
   uint32_t count, max;
-  int failed;
+  int failed, verify;
 } builder;
 
 static int fail(builder *b, const char *fmt, ...) {
@@ -130,6 +153,9 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
   if (m == 1u) {
     emit(b, "mg15_q4_matvec_m1", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, 1u), 3, up_div(n, 8u), 1u, 1u, 256u);
+  } else if (b->verify) {
+    emit(b, mgdf_kernels[m - 2u], B(x, w.packed, w.scale, w.offset, y), 5,
+         P(k, n, m), 3, up_div(n, 8u), 1u, 1u, 256u);
   } else if (m < 16u) {
     emit(b, "mg15_q4_matvec", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, up_div(n, 4u), 1u, 1u, 128u);
@@ -137,6 +163,135 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
     emit(b, "mg15_q4_staged", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, n / 64u, up_div(m, 64u), 1u, 128u);
   }
+}
+
+static void draft_norm(builder *b, uint32_t in, uint32_t weight, uint32_t out,
+                       uint32_t rows, uint32_t heads, uint32_t pos) {
+  uint32_t dim = heads == 1u ? MGDF_H : 128u;
+  uint32_t flags = heads == 1u ? 0u : MG15_NORM_ROPE;
+  emit(b, "mg15_norm_rope", B(in, weight, out), 3,
+       P(dim, heads, f32_bits(1e-5f), flags, 0u, f32_bits(500000.0f), pos),
+       7, heads, rows, 1u, heads == 1u ? 256u : 128u);
+}
+
+// Project the five tapped residual streams once and append projected keys
+// and values for every assistant layer. A speculative suffix is unreachable
+// after truncation. Keeping ring indices identical makes restores exact.
+static void draft_append(builder *b, uint32_t pos, uint32_t rows) {
+  mg15_graph *g = b->g;
+  const mg15_draft *d = g->draft;
+  uint32_t hidden = alloc_buf(g, (uint64_t)rows * MGDF_H * 2u);
+  uint32_t k = alloc_buf(g, (uint64_t)rows * MGDF_KV * 2u);
+  uint32_t kr = alloc_buf(g, (uint64_t)rows * MGDF_KV * 2u);
+  uint32_t v = alloc_buf(g, (uint64_t)rows * MGDF_KV * 2u);
+  if (g->error[0]) {
+    b->failed = 1;
+    return;
+  }
+  emit_linear(b, d->taps, d->fc, hidden, MGDF_H * MGDF_TAPS, MGDF_H, rows);
+  draft_norm(b, hidden, d->hidden_norm, hidden, rows, 1, pos);
+  for (uint32_t i = 0; i < MGDF_LAYERS; ++i) {
+    const mgdf_layer *l = &d->layer[i];
+    emit_linear(b, hidden, l->k, k, MGDF_H, MGDF_KV, rows);
+    emit_linear(b, hidden, l->v, v, MGDF_H, MGDF_KV, rows);
+    draft_norm(b, k, l->k_norm, kr, rows, 8, pos);
+    emit(b, "mg15_kv_append", B(kr, v, l->kc, l->vc), 4,
+         P(MGDF_KV, rows, pos, d->slots), 4, rows * MGDF_KV / 256u, 1u, 1u, 256u);
+  }
+}
+
+static void draft_bf16(builder *b, uint32_t x, uint32_t w, uint32_t y,
+                       uint32_t n, uint32_t m) {
+  emit(b, "dflash_bf16_linear_small", B(x, w, y), 3, P(MGDF_H, n, m),
+       3, n / 8u, up_div(m, 8u), 1u, 128u);
+}
+
+static void draft_conv(builder *b, mgdf_conv conv, uint32_t x, uint32_t delta,
+                       uint32_t out, uint32_t side) {
+  if (!side)
+    draft_bf16(b, x, conv.projection, delta, MGDF_CONV, MGDF_BLOCK);
+  emit(b, "mg15_draft_conv", B(x, delta, conv.base, out), 4, P(MGDF_H, side),
+       2, MGDF_H / 256, MGDF_BLOCK, 1u, 256u);
+}
+
+int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
+               uint32_t max_ops, uint32_t *count) {
+  g->error[0] = 0;
+  builder b = {.g = g, .ops = ops, .max = max_ops};
+  const mg15_draft *d = g->draft;
+  if (!d || !rows || rows >= MGDF_MAX_VERIFY || prefix >= g->capacity)
+    return fail(&b, "invalid Glimmer DFlash block");
+  // All sixteen hidden rows interact even when only a few predictions will
+  // be verified. Only the requested mask rows need vocabulary projections.
+  const uint32_t m = MGDF_BLOCK, h = MGDF_H, f = MGDF_FF, v = MGDF_VOCAB;
+  const uint32_t q = MGDF_Q, kv = MGDF_KV;
+  qd_scratch_reset(&g->scratch);
+  uint32_t x = alloc_buf(g, m * h * 2u);
+  uint32_t norm = alloc_buf(g, m * h * 2u);
+  uint32_t conv = alloc_buf(g, m * h * 2u);
+  uint32_t delta = alloc_buf(g, m * MGDF_CONV * 2u);
+  uint32_t query = alloc_buf(g, m * q * 2u);
+  uint32_t qr = alloc_buf(g, m * q * 2u);
+  uint32_t key = alloc_buf(g, m * kv * 2u);
+  uint32_t kr = alloc_buf(g, m * kv * 2u);
+  uint32_t value = alloc_buf(g, m * kv * 2u);
+  uint32_t gate = alloc_buf(g, m * f * 2u);
+  uint32_t up = alloc_buf(g, m * f * 2u);
+  uint32_t scores = alloc_buf(g, rows * v * 2u);
+  const uint32_t blocks = 64;
+  uint32_t vals = alloc_buf(g, rows * blocks * MGDF_TOP * 4u);
+  uint32_t ids = alloc_buf(g, rows * blocks * MGDF_TOP * 4u);
+  uint32_t bad = alloc_buf(g, rows * blocks * 4u);
+  uint32_t meta = alloc_buf(g, rows * 16u);
+  if (g->error[0])
+    return -1;
+  // The assistant shares the raw embedding table. Its input RMSNorm is
+  // applied by the first transformer layer.
+  emit(&b, "mg15_q4_embed",
+       B(d->ids, g->embed.packed, g->embed.scale, g->embed.offset, x), 5,
+       P(h, m, 0u), 3, 1u, m, 1u, 256u);
+  for (uint32_t i = 0; i < MGDF_LAYERS && !b.failed; ++i) {
+    const mgdf_layer *l = &d->layer[i];
+    draft_norm(&b, x, l->in_norm, norm, m, 1, prefix);
+    draft_conv(&b, l->attn_conv, norm, delta, conv, 0);
+    emit_linear(&b, conv, l->q, query, h, q, m);
+    emit_linear(&b, conv, l->k, key, h, kv, m);
+    emit_linear(&b, conv, l->v, value, h, kv, m);
+    draft_norm(&b, query, l->q_norm, qr, m, 32, prefix);
+    draft_norm(&b, key, l->k_norm, kr, m, 8, prefix);
+    // The assistant ring has sixteen extra slots for these disposable K/Vs.
+    emit(&b, "mg15_kv_append", B(kr, value, l->kc, l->vc), 4,
+         P(kv, m, prefix, d->slots), 4, m * kv / 256, 1, 1, 256);
+    emit(&b, "mg15_draft_block", B(qr, l->kc, l->vc, query), 4,
+         P(prefix, m, d->slots, 32u, 8u, MGDF_WINDOW), 6, 32u, 1u, 1u, 32u);
+    emit_linear(&b, query, l->o, norm, q, h, m);
+    draft_conv(&b, l->attn_conv, norm, delta, conv, 1);
+    emit(&b, "mg15_residual_add", B(x, conv), 2, P(m * h), 1,
+         m * h / 256u, 1u, 1u, 256u);
+
+    draft_norm(&b, x, l->mid_norm, norm, m, 1, prefix);
+    draft_conv(&b, l->mlp_conv, norm, delta, conv, 0);
+    emit_linear(&b, conv, l->gate, gate, h, f, m);
+    emit_linear(&b, conv, l->up, up, h, f, m);
+    emit(&b, "mg15_swiglu", B(gate, up, gate), 3, P(m * f), 1,
+         m * f / 256u, 1u, 1u, 256u);
+    emit_linear(&b, gate, l->down, norm, f, h, m);
+    draft_conv(&b, l->mlp_conv, norm, delta, conv, 1);
+    emit(&b, "mg15_residual_add", B(x, conv), 2, P(m * h), 1,
+         m * h / 256u, 1u, 1u, 256u);
+  }
+  emit(&b, "mg15_copy_row", B(x, conv), 2, P(rows * h, h, 0u), 3,
+       rows * h / 256u, 1u, 1u, 256u);
+  draft_norm(&b, conv, d->norm, norm, rows, 1, prefix);
+  emit_linear(&b, norm, g->head, scores, h, v, rows);
+  draft_bf16(&b, norm, d->hidden_projection, d->proj, MGDF_RANK, rows);
+  emit(&b, "vocab_topk_pass1_16", B(scores, g->dummy, vals, ids, bad),
+       5, P(v, blocks, 0u, 0u), 4, blocks, rows, 1u, 256u);
+  emit(&b, "vocab_topk_pass2_16",
+       B(vals, ids, bad, d->top_logits, d->top_ids, meta), 6, P(blocks, 0u),
+       2, 1u, rows, 1u, 256u);
+  *count = b.count;
+  return b.failed ? -1 : 0;
 }
 
 int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
@@ -153,6 +308,9 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       *out_count = 0;
     return 0;
   }
+  b.verify = want_logits == MG15_VERIFY;
+  if (b.verify && (!g->draft || rows > MGDF_MAX_VERIFY))
+    return fail(&b, "invalid DFlash verification width");
   if (pos0 + rows > g->capacity)
     return fail(&b, "position %u+%u exceeds capacity %u", pos0, rows, g->capacity);
 
@@ -181,10 +339,13 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   if (g->error[0])
     return -1;
 
+  // Match the per-row decode partition count when verifying. The caller
+  // stops before a length that would change either partition count.
+  uint32_t parallel = b.verify ? 1u : rows;
   uint32_t partial = 0;
   if (rows < 16u) {
-    uint32_t max_parts = mg15_decode_parts(pos0 + rows, rows, 0, c->sliding_window);
-    uint32_t loc_parts = mg15_decode_parts(pos0 + rows, rows, 1, c->sliding_window);
+    uint32_t max_parts = mg15_decode_parts(pos0 + rows, parallel, 0, c->sliding_window);
+    uint32_t loc_parts = mg15_decode_parts(pos0 + rows, parallel, 1, c->sliding_window);
     if (loc_parts > max_parts)
       max_parts = loc_parts;
     partial = alloc_buf(g, (uint64_t)rows * heads * max_parts * (D + 2u) * 4u);
@@ -205,6 +366,10 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
                        (sliding ? MG15_NORM_ROPE : 0u);
     uint32_t k_flags = MG15_NORM_NO_WEIGHT | (sliding ? MG15_NORM_ROPE : 0u);
 
+    // The released Glimmer assistant taps inputs to layers 1, 13, 25, 37, 49.
+    if (g->draft && i % 12u == 1u && i / 12u < MGDF_TAPS)
+      emit(&b, "mg15_draft_tap", B(x, g->draft->taps), 2, P(H, MGDF_TAPS, i / 12u),
+           3, up_div(H, 256u), rows, 1u, 256u);
     // Pre-attention centered RMSNorm (eps = rms_norm_eps)
     emit(&b, "mg15_norm_rope", B(x, l->input_norm, norm_h), 3,
          P(H, 1u, eps_pre, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
@@ -228,7 +393,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
 
     if (rows < 16u) {
       uint32_t parts =
-          mg15_decode_parts(pos0 + rows, rows, sliding, c->sliding_window);
+          mg15_decode_parts(pos0 + rows, parallel, sliding, c->sliding_window);
       uint32_t group = heads / kvh;
       if (sliding) {
         emit(&b, "mg15_local_gqa_parts", B(qr, l->kc, l->vc, partial), 4,
@@ -296,17 +461,20 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   }
 
   if (want_logits && !b.failed) {
-    emit(&b, "mg15_copy_row", B(x, norm_h), 2, P(H, (rows - 1u) * H, 0u), 3,
-         up_div(H, 256u), 1u, 1u, 256u);
-    // Final norm is SCALED (NOT centered): flags = 0.
+    uint32_t output = b.verify ? rows : 1u;
+    emit(&b, "mg15_copy_row", B(x, norm_h), 2, P(H * output, (rows - output) * H, 0u),
+         3, up_div(H * output, 256u), 1u, 1u, 256u);
+    // Final norm is scaled, without the intermediate norms' offset.
     emit(&b, "mg15_norm_rope", B(norm_h, g->final_norm, x), 3,
-         P(H, 1u, eps_pre, 0u, 0u, 0u, 0u), 7, 1u, 1u, 1u, 256u);
-    emit_linear(&b, x, g->head, g->logits, H, V, 1u);
-    emit(&b, "mg15_softcap", B(g->logits), 1, P(V, out_mult, softcap), 3,
-         up_div(V, 256u), 1u, 1u, 256u);
-    emit(&b, "mg15_argmax", B(g->logits, g->token), 2, P(V), 1, 1u, 1u, 1u,
-         256u);
+         P(H, 1u, eps_pre, 0u, 0u, 0u, 0u), 7, 1u, output, 1u, 256u);
+    emit_linear(&b, x, g->head, g->logits, H, V, output);
+    emit(&b, "mg15_softcap", B(g->logits), 1, P(V * output, out_mult, softcap), 3,
+         up_div(V * output, 256u), 1u, 1u, 256u);
+    emit(&b, "mg15_argmax", B(g->logits, g->token), 2, P(V), 1,
+         1u, output, 1u, 256u);
   }
+  if (g->draft && !b.failed)
+    draft_append(&b, pos0, rows);
 
   if (b.failed)
     return -1;
@@ -321,6 +489,12 @@ int mg15_graph_prime(mg15_graph *g, uint32_t chunk, qd_op *ops,
   uint32_t count = 0;
   if (mg15_graph_build(g, 0u, rows, 1, ops, max_ops, &count))
     return -1;
+  if (g->draft) {
+    uint32_t width = rows < MGDF_MAX_VERIFY ? rows : MGDF_MAX_VERIFY;
+    if (mg15_graph_build(g, g->capacity - width, width, MG15_VERIFY, ops, max_ops, &count) ||
+        mgdf_graph(g, 0, MGDF_MAX_VERIFY - 1u, ops, max_ops, &count))
+      return -1;
+  }
   // The attention partial and the per-row activations are simultaneously
   // live for short batches. They also need the unfused up projection. Build
   // each short shape at maximum context so the planner sees the same peak as

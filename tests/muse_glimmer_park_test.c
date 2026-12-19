@@ -108,5 +108,25 @@ int main(void) {
   assert(m.parked && !m.exact && m.reused == 299);
   verify(&s, 100);
   mg15_park_close(p);
+  // Pressure drops previous snapshots and blocks parking on a miss, but
+  // live retries still work. Admission resumes as soon as pressure clears.
+  p = mg15_park_open(&g, data, 3, 12288);
+  s = install(100, 300, 311);
+  mg15_park_mark(p, &s);
+  s = install(200, 320, 320);
+  assert(!mg15_park_select(p, &g, &s, c, 300).reused);
+  assert(mg15_park_count(p) == 2);
+  mg15_park_pressure(p, 1);
+  assert(!mg15_park_count(p) && !mg15_park_bytes(p));
+  mg15_park_mark(p, &s);
+  assert(!mg15_park_select(p, &g, &s, a, 300).reused);
+  assert(!mg15_park_count(p) && !mg15_park_bytes(p));
+  m = mg15_park_select(p, &g, &s, b, 320);
+  assert(m.exact && m.reused == 320 && !m.parked);
+  verify(&s, 200);
+  mg15_park_pressure(p, 0);
+  mg15_park_mark(p, &s);
+  assert(mg15_park_count(p) == 1 && mg15_park_bytes(p));
+  mg15_park_close(p);
   puts("muse_glimmer_park_test: ok");
 }

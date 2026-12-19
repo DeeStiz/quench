@@ -27,7 +27,7 @@ typedef struct {
   uint32_t chunk;         // prefill rows per step
   int kv_nvfp4;           // -1 default (BF16), 0 BF16, 1 NVFP4 where supported
   int mtp_depth;          // -1 family default, 0 off
-  const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4)
+  const char *dflash_dir; // DFlash2 draft checkpoint (Qwen4 or Muse Glimmer)
   int no_dspark;          // ignore Inkling's DSpark sidecar
   int plain;              // no drafts and one row per decode step (quench-generate --mtp 0)
   // The Mac whose server defaults apply (Qwen4 with NVFP4 KV defaults to

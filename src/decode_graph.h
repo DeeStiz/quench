@@ -386,6 +386,9 @@ qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
 // Bind only the selected typed tensors of an already validated checkpoint.
 // The caller keeps the checkpoint open until the weights have been freed.
 struct qd_checkpoint;
+// As above with the packed-weight alignment rules and no selection filter.
+qd_weights *qd_weights_bind_packed(const struct qd_checkpoint *checkpoint,
+                                   uint32_t component, char *error, size_t error_size);
 qd_weights *qd_weights_bind_selected(const struct qd_checkpoint *checkpoint,
                                       uint32_t component, int (*keep)(const char *),
                                       char *error, size_t error_size);

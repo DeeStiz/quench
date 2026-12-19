@@ -57,7 +57,7 @@ typedef struct {
   int kv_cache_q4;       // QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller)
   const char *dflash_dir; // DFlash2 draft checkpoint directory (mutually exclusive with depth)
   int no_dspark;          // Inkling copy-only benchmark, ignore the optional sidecar
-  uint32_t dflash_max_rows; // 3-8 including the pending ID, 0 uses 8. Copies have their own limit.
+  uint32_t dflash_max_rows; // Qwen4 3-8, Glimmer 2-8, including the pending ID. 0 uses 8.
   int mtp_optional;       // depth is a default: decode plainly when the
                           // checkpoint has no MTP head (an explicit depth errors)
 } qd_engine_options;
@@ -159,7 +159,7 @@ typedef struct {
   uint32_t split_count;
   const qd_engine_sampling *sampling;
   const struct qv_prompt *vision; // Projected media. Incompatible with ID-only reuse.
-  // Gemma calls this between prefill chunks. Return nonzero to cancel
+  // Gemma and Glimmer call this between prefill chunks. Return nonzero to cancel
   // before generation and discard the incomplete prefix.
   int (*prefill_progress)(void *context, uint32_t done, uint32_t total);
 } qd_engine_request;

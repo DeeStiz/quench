@@ -1,4 +1,5 @@
 #include "muse_glimmer_park.h"
+#include "muse_glimmer_draft.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +17,7 @@ struct mg15_park {
   void *(*data)(unsigned);
   uint64_t limit, bytes;
   uint32_t capacity, count;
+  int suspended;
   snapshot slots[MAX_SLOTS]; // oldest first
 };
 
@@ -41,9 +43,16 @@ static snapshot take(mg15_park *p, uint32_t index) {
   return s;
 }
 
-void mg15_park_close(mg15_park *p) {
-  while (p && p->count)
+void mg15_park_pressure(mg15_park *p, int elevated) {
+  if (!p)
+    return;
+  p->suspended = elevated;
+  while (elevated && p->count)
     free(take(p, 0).state.history);
+}
+
+void mg15_park_close(mg15_park *p) {
+  mg15_park_pressure(p, 1);
   free(p);
 }
 
@@ -73,6 +82,13 @@ static size_t layer_bytes(const mg15_graph *g, uint32_t i, const mg15_state *s) 
   if (g->cfg.is_sliding[i] && rows > g->layers[i].slots)
     rows = g->layers[i].slots;
   return (size_t)rows * mg15_kv_dim(&g->cfg) * sizeof(uint16_t);
+}
+
+static size_t draft_bytes(const mg15_graph *g, const mg15_state *s) {
+  if (!g->draft)
+    return 0;
+  uint32_t n = s->valid < g->draft->slots ? s->valid : g->draft->slots;
+  return (size_t)n * MGDF_KV * sizeof(uint16_t);
 }
 
 static void transfer(const mg15_park *p, snapshot *slot, mg15_state *live, int restore) {
@@ -109,16 +125,31 @@ static void transfer(const mg15_park *p, snapshot *slot, mg15_state *live, int r
       cursor += bytes;
     }
   }
+  if (g->draft) {
+    size_t bytes = draft_bytes(g, s);
+    for (uint32_t i = 0; i < MGDF_LAYERS; ++i) {
+      const mgdf_layer *l = &g->draft->layer[i];
+      for (int v = 0; v < 2; ++v) {
+        void *buf = p->data(v ? l->vc : l->kc);
+        if (restore)
+          memcpy(buf, cursor, bytes);
+        else
+          memcpy(cursor, buf, bytes);
+        cursor += bytes;
+      }
+    }
+  }
 }
 
 static void save(mg15_park *p, mg15_state *live, int mark) {
-  if (!p || live->valid < MIN_HISTORY)
+  if (!p || p->suspended || live->valid < MIN_HISTORY)
     return;
   uint64_t bytes = (uint64_t)live->valid * sizeof(uint32_t);
   if (live->saved_count)
     bytes += (uint64_t)p->g->cfg.vocab * sizeof(uint16_t);
   for (uint32_t i = 0; i < p->g->cfg.layers; ++i)
     bytes += 2u * layer_bytes(p->g, i, live);
+  bytes += 2u * MGDF_LAYERS * draft_bytes(p->g, live);
   if (bytes > p->limit || bytes > SIZE_MAX)
     return;
   for (uint32_t i = 0; i < p->count; ++i) {

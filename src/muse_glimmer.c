@@ -4,10 +4,12 @@
 // Text only, BF16 KV cache (linear for global NoPE layers, ring-buffered for
 // sliding-window RoPE layers). Supports fixed-token greedy generation, seeded
 // server sampling (qs_sampler), exact retry and ring-safe live and parked reuse.
-// Vision and DFlash-2 speculative decoding are separate follow-ups.
+// With the optional DFlash-2 assistant the target still draws every output ID.
 #include "adapter.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "dflash.h"
+#include "muse_glimmer_draft.h"
 #include "logit_sampler.h"
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_graph.h"
@@ -18,12 +20,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
+
+_Static_assert((unsigned)MGDF_RANK == QD_DFLASH_RANK &&
+               (unsigned)MGDF_TOP == QD_DFLASH_TOPK,
+               "Glimmer codebooks must match the DFlash selector");
 
 int stage_open(const char *path);
 const char *stage_open_error(void);
 void stage_close(void);
 int stage_buffer(size_t bytes);
 void *stage_data(unsigned index);
+const void *stage_mapped_data(unsigned index);
 int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
                             uint32_t count, const uint32_t *params, uint32_t gx,
                             uint32_t gy, uint32_t gz, uint32_t width,
@@ -43,6 +53,9 @@ enum {
 typedef struct {
   qd_engine_options options;
   qd_weights *weights;
+  qd_checkpoint *draft_ck;
+  qd_weights *draft_weights;
+  mg15_draft draft;
   qs_sampler *sampler;
   mg15_graph g;
   uint32_t chunk;
@@ -136,6 +149,61 @@ static int bind_roles(mg15_engine *e) {
   return 0;
 }
 
+static uint32_t draft_handle(void *ctx, const char *name) {
+  const qd_weights *weights = ctx;
+  for (uint32_t i = 0; i < qd_weights_count(weights); ++i) {
+    const qd_bound_tensor *t = qd_weights_tensor(weights, i);
+    if (!strcmp(t->name, name))
+      return t->handle;
+  }
+  return 0;
+}
+
+static const void *codebook(uint32_t handle) {
+  const void *data = stage_mapped_data(handle);
+  return data ? data : stage_data(handle);
+}
+
+static int prepare_draft(mg15_engine *e, const char *directory) {
+  mg15_graph *g = &e->g;
+  mg15_draft *d = &e->draft;
+  e->draft_ck = mgdf_checkpoint(directory, &g->cfg, g->error, sizeof g->error);
+  if (!e->draft_ck)
+    return -1;
+  e->draft_weights = qd_weights_bind_packed(e->draft_ck, QD_BACKBONE,
+                                           g->error, sizeof g->error);
+  if (!e->draft_weights ||
+      mgdf_tensors(e->draft_ck, d, draft_handle, e->draft_weights, g->error, sizeof g->error))
+    return -1;
+  if (!codebook(d->predecessor) || !codebook(d->successor))
+    return EFAIL(e, "cannot read DFlash codebooks");
+  d->verify_rows = e->options.dflash_max_rows ? e->options.dflash_max_rows : MGDF_MAX_VERIFY;
+  d->slots = mg15_sliding_slots(&g->cfg, g->capacity, e->chunk) + MGDF_BLOCK;
+  const uint32_t slots = MGDF_MAX_VERIFY - 1u;
+  int taps = stage_buffer((size_t)e->chunk * MGDF_TAPS * MGDF_H * 2u);
+  int ids = stage_buffer(MGDF_BLOCK * 4u);
+  int proj = stage_buffer(slots * MGDF_RANK * 2u);
+  int top_ids = stage_buffer(slots * MGDF_TOP * 4u);
+  int top_logits = stage_buffer(slots * MGDF_TOP * 4u);
+  if (taps <= 0 || ids <= 0 || proj <= 0 || top_ids <= 0 || top_logits <= 0)
+    return EFAIL(e, "cannot allocate DFlash assistant workspace");
+  d->taps = (uint32_t)taps;
+  d->ids = (uint32_t)ids;
+  d->proj = (uint32_t)proj;
+  d->top_ids = (uint32_t)top_ids;
+  d->top_logits = (uint32_t)top_logits;
+  for (uint32_t i = 0; i < MGDF_LAYERS; ++i) {
+    size_t bytes = (size_t)d->slots * MGDF_KV * 2u;
+    int k = stage_buffer(bytes), v = stage_buffer(bytes);
+    if (k <= 0 || v <= 0)
+      return EFAIL(e, "cannot allocate DFlash cache at layer %u", i);
+    d->layer[i].kc = (uint32_t)k;
+    d->layer[i].vc = (uint32_t)v;
+  }
+  g->draft = d;
+  return 0;
+}
+
 static int alloc_state(mg15_engine *e) {
   mg15_graph *g = &e->g;
   const mg15_config *c = &g->cfg;
@@ -144,8 +212,9 @@ static int alloc_state(mg15_engine *e) {
 
   int dummy = stage_buffer(64);
   int io = stage_buffer((size_t)e->chunk * 4u);
-  int logits = stage_buffer((size_t)c->vocab * 2u);
-  int token = stage_buffer(4u);
+  uint32_t width = g->draft ? MGDF_MAX_VERIFY : 1u;
+  int logits = stage_buffer((size_t)c->vocab * 2u * width);
+  int token = stage_buffer(4u * width);
   if (dummy <= 0 || io <= 0 || logits <= 0 || token <= 0)
     return EFAIL(e, "cannot allocate Muse Glimmer I/O buffers");
   g->dummy = (uint32_t)dummy;
@@ -175,6 +244,34 @@ static int alloc_state(mg15_engine *e) {
   return 0;
 }
 
+static int submit(mg15_engine *e, uint32_t count) {
+  if (qd_plan_ops(e->ops, count, e->plan)) {
+    e->failed = 1;
+    return EFAIL(e, "barrier planner failed on Muse Glimmer graph");
+  }
+  stage_truncate_ops(0u);
+  for (uint32_t i = 0; i < count; ++i) {
+    const qd_op *op = &e->ops[i];
+    const qd_signature *sig = qd_lookup(op->kernel);
+    // Mapped BF16 assistant weights use the binder's aligned typed views.
+    // Only read-only arguments may point into a mapped weight.
+    if (!sig || sig->count != op->count ||
+        stage_op_with_read_mask(op->kernel, op->buffers, op->count, op->params,
+                                op->groups[0], op->groups[1], op->groups[2],
+                                op->width, ((1u << op->count) - 1u) & ~sig->writes)) {
+      e->failed = 1;
+      return EFAIL(e, "cannot encode kernel %s", op->kernel);
+    }
+  }
+  double t = stage_run_mask(0u, count, e->plan);
+  if (t < 0.0) {
+    e->failed = 1;
+    return EFAIL(e, "Muse Glimmer GPU execution failed");
+  }
+  e->gpu_seconds += stage_gpu_seconds();
+  return 0;
+}
+
 static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
                     uint32_t rows, int want_logits) {
   if (e->failed)
@@ -188,29 +285,66 @@ static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
     e->failed = 1;
     return -1;
   }
-  if (qd_plan_ops(e->ops, count, e->plan)) {
+  return submit(e, count);
+}
+
+// A verification batch uses the same key partitions as sequential decode.
+// End at a partition boundary so the reduction order stays identical on
+// short prompts as well as for sliding windows and long global contexts.
+static uint32_t verify_width(const mg15_engine *e, uint32_t pos, uint32_t left) {
+  if (!e->g.draft || e->g.tap)
+    return 1u;
+  uint32_t max = e->g.draft->verify_rows;
+  if (max > left)
+    max = left;
+  if (max > e->chunk)
+    max = e->chunk;
+  uint32_t window = e->g.cfg.sliding_window;
+  for (uint32_t i = 1; i < max; ++i)
+    for (int local = 0; local <= 1; ++local)
+      if (mg15_decode_parts(pos + 1, 1u, local, window) !=
+          mg15_decode_parts(pos + 1 + i, 1u, local, window))
+        return i;
+  return max;
+}
+
+static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
+                   uint32_t *width, uint32_t *out) {
+  float confidence[MGDF_MAX_VERIFY - 1u];
+  uint32_t slots = *width - 1u;
+  const mg15_draft *d = e->g.draft;
+  uint32_t *block = stage_data(d->ids);
+  block[0] = anchor;
+  for (unsigned i = 1; i < MGDF_BLOCK; ++i)
+    block[i] = MGDF_MASK;
+  uint32_t count = 0;
+  if (mgdf_graph(&e->g, pos, slots, e->ops, MG15_MAX_OPS, &count) ||
+      submit(e, count)) {
     e->failed = 1;
-    return EFAIL(e, "barrier planner failed on Muse Glimmer graph");
+    return -1;
   }
-  stage_truncate_ops(0u);
-  for (uint32_t i = 0; i < count; ++i) {
-    const qd_op *op = &e->ops[i];
-    const qd_signature *sig = qd_lookup(op->kernel);
-    if (!sig ||
-        stage_op_with_read_mask(op->kernel, op->buffers, op->count, op->params,
-                                op->groups[0], op->groups[1], op->groups[2],
-                                op->width, sig->byte_reads)) {
-      e->failed = 1;
-      return EFAIL(e, "cannot encode kernel %s", op->kernel);
-    }
-  }
-  double t = stage_run_mask(0u, count, e->plan);
-  if (t < 0.0) {
-    e->failed = 1;
-    return EFAIL(e, "Muse Glimmer GPU execution failed");
-  }
-  e->gpu_seconds += stage_gpu_seconds();
+  qd_dflash_walk(MGDF_VOCAB, codebook(d->predecessor), codebook(d->successor),
+                 slots, anchor, stage_data(d->top_ids), stage_data(d->top_logits),
+                 MGDF_TOP, stage_data(d->proj), 1, 1.0f, NULL, out, NULL, confidence);
+  *width = mgdf_verify_rows(confidence, *width);
+  for (uint32_t i = 0; i < slots; ++i)
+    if (out[i] >= MGDF_VOCAB)
+      return EFAIL(e, "invalid assistant ID");
   return 0;
+}
+
+// Sample on the inference thread. An asynchronous purge would race with
+// a snapshot transfer. Unknown pressure leaves the current policy alone.
+static void check_pressure(mg15_park *park) {
+#ifdef __APPLE__
+  int level = 0;
+  size_t size = sizeof level;
+  if (park && !sysctlbyname("kern.memorystatus_vm_pressure_level", &level,
+                            &size, NULL, 0) && size == sizeof level)
+    mg15_park_pressure(park, level > 1);
+#else
+  (void)park;
+#endif
 }
 
 static uint32_t match_prefix(mg15_engine *e, const qd_engine_request *q,
@@ -256,6 +390,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
 
   e->gpu_seconds = 0.0;
   double t0 = now();
+  check_pressure(e->park);
   uint32_t reused = match_prefix(e, q, r);
   if (!reused)
     reset_state(e);
@@ -299,6 +434,8 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       memcpy(e->state.history + pos, q->ids + pos, (size_t)step * sizeof *q->ids);
       pos += step;
       e->state.valid = pos;
+      if (pos == mark || mg15_park_count(e->park))
+        check_pressure(e->park);
       if (pos == mark) {
         double tp = now();
         mg15_park_mark(e->park, &e->state);
@@ -312,8 +449,6 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     memcpy(e->state.saved_logits, stage_data(e->g.logits),
            (size_t)e->g.cfg.vocab * 2u);
   }
-  r->parked = mg15_park_count(e->park);
-  r->parked_bytes = mg15_park_bytes(e->park);
   r->chunks = chunks;
   r->chunk_seconds = e->chunk_s;
 
@@ -321,43 +456,78 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   uint32_t pos = q->count;
   uint32_t generated = 0;
   double first_id_s = -1.0;
+  uint32_t batch[MGDF_MAX_VERIFY], cursor = 0, pending = 0;
+  uint16_t *logits = stage_data(e->g.logits);
+  uint32_t *tokens = stage_data(e->g.token);
+  const uint32_t vocab = e->g.cfg.vocab;
   for (uint32_t step = 0; step < q->max_tokens; ++step) {
-    uint32_t tok = 0;
+    // Sample the target, never the draft. Consume one draw per emitted ID,
+    // in order. A match allows reuse of the next verified row. On mismatch
+    // the already drawn ID is the correction; discard all remaining rows.
+    uint32_t tok;
     if (sampling) {
-      int64_t drawn = qs_draw(e->sampler, stage_data(e->g.logits), NULL);
+      int64_t drawn = qs_draw(e->sampler, logits + (size_t)cursor * vocab, NULL);
       if (drawn < 0)
         return EFAIL(e, "sampling failed");
       tok = (uint32_t)drawn;
     } else {
-      tok = *(const uint32_t *)stage_data(e->g.token);
+      tok = tokens[cursor];
     }
     if (first_id_s < 0.0)
       first_id_s = now() - t0;
-    int stop = 0;
-    if (q->emit && q->emit(q->context, &tok, 1u))
-      stop = 1;
+    int stop = q->emit && q->emit(q->context, &tok, 1u);
     if (out_ids)
       out_ids[generated] = tok;
     ++generated;
+    if (!(generated & 127u) && mg15_park_count(e->park))
+      check_pressure(e->park);
     for (uint32_t s = 0; s < q->stop_count; ++s)
       if (q->stops[s] == tok)
         stop = 1;
     if (sampling)
       qs_record(e->sampler, tok);
-    if (stop || step + 1u == q->max_tokens)
+    if (stop || generated == q->max_tokens) {
+      if (cursor) {
+        memcpy(logits, logits + (size_t)cursor * vocab, (size_t)vocab * 2u);
+        tokens[0] = tokens[cursor];
+      }
       break;
-    // Retain the prompt scores for exact retries. The ring high-water
-    // check still applies after advancing beyond the saved position.
-    if (run_step(e, &tok, pos, 1u, 1))
-      return -1;
+    }
+    if (tok >= vocab)
+      return EFAIL(e, "invalid replacement ID");
+    if (cursor < pending && batch[cursor + 1u] == tok) {
+      ++cursor;
+      ++r->mtp[1];
+    } else {
+      uint32_t left = q->max_tokens - generated;
+      uint32_t width = verify_width(e, pos, left);
+      batch[0] = tok;
+      if (width > 1u) {
+        if (propose(e, pos, tok, &width, batch + 1))
+          return -1;
+        r->mtp[0] += width - 1u;
+        ++r->mtp[3];
+      }
+      if (run_step(e, batch, pos, width, width > 1u ? MG15_VERIFY : 1))
+        return -1;
+      if (e->g.draft)
+        ++r->mtp[2];
+      cursor = 0;
+      pending = width - 1u;
+    }
+    // Only the anchor and matched inputs become visible to subsequent turns.
+    // The write position still covers every row that touched the rings.
     e->state.history[pos++] = tok;
     e->state.valid = pos;
   }
+
   double t_end = now();
   r->first_id_s = first_id_s >= 0.0 ? first_id_s : (t_end - t0);
   r->decode_wall_s = generated > 1u ? (t_end - t0 - r->first_id_s) : 0.0;
   r->decode_gpu_s = e->gpu_seconds - prefill_gpu;
   r->generated = generated;
+  r->parked = mg15_park_count(e->park);
+  r->parked_bytes = mg15_park_bytes(e->park);
   r->scratch_bytes = e->g.scratch.bytes;
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
@@ -421,6 +591,8 @@ static void mg15_close(qd_adapter *a) {
     return;
   mg15_park_close(e->park);
   qs_close(e->sampler);
+  qd_weights_free(e->draft_weights);
+  qd_checkpoint_close(e->draft_ck);
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
@@ -436,11 +608,14 @@ static void mg15_close(qd_adapter *a) {
 static qd_adapter *mg15_open(const char *directory, const char *metallib,
                              const qd_engine_options *options, char *error,
                              size_t error_size) {
-  if (options->depth || options->dflash_dir || options->batch_verify ||
-      options->copy_gram || options->vocab_limit || options->kv_cache_q4) {
+  int draft = options->dflash_dir && *options->dflash_dir;
+  if (options->depth || (!draft && options->batch_verify) ||
+      options->copy_gram || options->vocab_limit || options->kv_cache_q4 ||
+      (options->dflash_max_rows && (!draft || options->dflash_max_rows < 2u ||
+                                    options->dflash_max_rows > MGDF_MAX_VERIFY))) {
     fail_msg(error, error_size,
-             "Muse Glimmer 1.5: MTP, DFlash-2, copies, batched verification "
-             "and NVFP4 KV cache are not supported yet (use --kv-cache bf16)");
+             "Muse Glimmer 1.5 requires BF16 KV, plain decoding or its INT4 "
+             "DFlash-2 assistant (verification width 2-8)");
     return NULL;
   }
   mg15_engine *e = calloc(1, sizeof *e);
@@ -501,7 +676,8 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   }
   e->weights =
       qd_weights_bind(directory, QD_BACKBONE, e->g.error, sizeof e->g.error);
-  if (!e->weights || bind_roles(e) || alloc_state(e)) {
+  if (!e->weights || bind_roles(e) ||
+      (draft && prepare_draft(e, options->dflash_dir)) || alloc_state(e)) {
     fail_msg(error, error_size, "%s", e->g.error);
     mg15_close((qd_adapter *)e);
     return NULL;
@@ -518,7 +694,11 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     double tp = now();
     uint32_t nk = 0;
     const char *const *kernels = mg15_ops_kernels(&nk);
-    if (stage_compile_pipelines(kernels, nk) || stage_warm_residency() < 0) {
+    uint32_t nd = 0;
+    const char *const *extra = mgdf_ops_kernels(&nd);
+    if (stage_compile_pipelines(kernels, nk) ||
+        (draft && stage_compile_pipelines(extra, nd)) ||
+        stage_warm_residency() < 0) {
       fail_msg(error, error_size, "cannot compile Muse Glimmer pipelines");
       mg15_close((qd_adapter *)e);
       return NULL;
@@ -541,8 +721,7 @@ static const char *mg15_error(const qd_adapter *a) {
 }
 
 static const char *mg15_draft_mode(const qd_adapter *a) {
-  (void)a;
-  return "plain";
+  return ((const mg15_engine *)a)->g.draft ? "dflash2" : "plain";
 }
 
 const qd_adapter_ops qd_muse_glimmer_adapter_ops = {

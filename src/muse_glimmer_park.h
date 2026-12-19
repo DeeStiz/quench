@@ -21,6 +21,9 @@ typedef struct {
 mg15_park *mg15_park_open(const mg15_graph *g, void *(*data)(unsigned),
                           uint32_t count, uint64_t bytes);
 void mg15_park_close(mg15_park *p);
+// Under memory pressure discard inactive sessions and suspend new snapshots.
+// This never touches the current session's KV, history or retry logits.
+void mg15_park_pressure(mg15_park *p, int elevated);
 uint32_t mg15_park_count(const mg15_park *p);
 uint64_t mg15_park_bytes(const mg15_park *p);
 // Snapshot a completed prefill chunk. No hidden state beyond the committed prefix.

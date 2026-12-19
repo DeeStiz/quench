@@ -80,7 +80,7 @@ int main(void) {
          mg->preserves_thinking_by_default && mg->supports_compact_tools &&
          mg->default_chunk == 2048);
   assert(mg->supports_early_mark && qd_policy_has(mg, QD_CAP_CHAT | QD_CAP_TOOLS |
-         QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK));
+         QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH));
   assert(mg->think_temp == 1.0f && mg->think_top_p == 0.95f && mg->think_top_k == 64u);
 
   puts("provider_policy_test: all checks passed");

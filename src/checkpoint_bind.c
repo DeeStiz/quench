@@ -373,6 +373,15 @@ qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
   return bind_weights(NULL, directory, component, 1, NULL, error, error_size);
 }
 
+qd_weights *qd_weights_bind_packed(const qd_checkpoint *checkpoint, uint32_t component,
+                                   char *error, size_t error_size) {
+  if (!checkpoint) {
+    fail(error, error_size, "missing checkpoint%s%s", "", "");
+    return NULL;
+  }
+  return bind_weights(checkpoint, "checkpoint", component, 0, NULL, error, error_size);
+}
+
 qd_weights *qd_weights_bind_selected(const qd_checkpoint *checkpoint,
                                       uint32_t component, int (*keep)(const char *),
                                       char *error, size_t error_size) {
