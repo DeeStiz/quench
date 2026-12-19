@@ -432,7 +432,7 @@ state 0. MTP went from 0 to 1 during the first process, then stayed at 1.
 No host swapouts occurred. The generator's `first_id_s` excludes reset.
 
 Run `make engine-abi-test` on CPU to check C and Python layout before
-profiling. A missing `short_chunk` field previously made the profiler
+profiling. It is part of `make portable-test`. A missing `short_chunk` field previously made the profiler
 reserve the last ID, even on an exact multiple of the chunk length.
 In an [exclusive GPU window](../AGENTS.md), `make reuse-test` includes
 the empty-prefix regression. To check DFlash2 separately, run

@@ -236,3 +236,6 @@ tests/dspark_config_test.c
 tests/verify_width_test.c
 tests/graph_cache_test.c
 tests/manifest_lint_test.py
+mk/engine.mk
+tests/engine_abi_test.py
+tests/native_engine_reset_test.py
