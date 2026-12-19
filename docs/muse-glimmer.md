@@ -138,6 +138,31 @@ choice, answer quality and actual completion time. Check host pressure, swap del
 thermal state, process peak and first-ID and decode times. Exclude the model open from
 warm service timings.
 
+### Following recorded responses
+
+When a sampled replay reaches a stop token before its recorded length,
+subsequent draws can repeat it. That can overstate a draft model's benefit.
+For a second measurement, add an `output_ids` array to **every** request in the
+private fixture and pass `--follow-output`. Include the message headers, tool
+syntax and final stop ID. Each array must contain exactly `generated` IDs.
+Check that appending these IDs to the rendered prompt reproduces the next
+request's prefix wherever the client retained the full message.
+
+The benchmark still samples at every position. The test client's mutable stream
+callback replaces the result with the recorded ID before the next model step.
+This technique, called teacher forcing, preserves the recorded response and
+next-turn reuse. It does not measure whether a fresh run would produce that
+answer. Only the test client accepts `follow_ids`.
+
+The `steps` array records the target ID before replacement, cumulative proposed
+and accepted counts before feedback, and seconds from stream start to the
+callback. Compare **all target draws** across engines with identical seeds,
+prompt hashes, output hashes and reused lengths. Identical `out` arrays alone
+are tautological here. A change in acceptance between consecutive callbacks
+counts the match at the earlier position. New proposals start at the next one.
+Run `tests/muse_glimmer_replay_gpu.py "$MODEL"` with the project interpreter
+in a coordinated GPU window to check replacements, reuse and input validation.
+
 ### Optional OpenCode context hook
 
 For OpenCode 2.6.3, install [the Glimmer hook](../tools/opencode-glimmer/server.js)
