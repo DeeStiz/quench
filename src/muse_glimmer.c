@@ -41,7 +41,11 @@ int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
 double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
 double stage_gpu_seconds(void);
 void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
+int stage_save_range(uint32_t begin, uint32_t end);
+int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end);
+int stage_replay_saved(uint32_t index);
+int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot,
+                          uint32_t value);
 int stage_compile_pipelines(const char *const *kernels, uint32_t count);
 double stage_warm_residency(void);
 
@@ -49,6 +53,19 @@ enum {
   MG15_DEFAULT_CAPACITY = 65536,
   MG15_DEFAULT_CHUNK = 2048,
 };
+
+// One replaceable graph for prefill, single-row decode and the assistant,
+// plus a graph per verification width (2 through MGDF_MAX_VERIFY).
+enum {
+  MG_GRAPH_PREFILL, MG_GRAPH_SINGLE, MG_GRAPH_PREDICT, MG_GRAPH_VERIFY,
+  MG_GRAPH_COUNT = MG_GRAPH_VERIFY + MGDF_MAX_VERIFY - 1
+};
+
+typedef struct {
+  uint32_t handle, count;
+  qd_op *ops;
+  uint8_t plan[MG15_MAX_OPS];
+} mg15_saved;
 
 typedef struct {
   qd_engine_options options;
@@ -66,7 +83,7 @@ typedef struct {
   double bind_s, prewarm_s, gpu_seconds;
   double *chunk_s;
   qd_op *ops;
-  uint8_t *plan;
+  mg15_saved saved[MG_GRAPH_COUNT], *active;
 } mg15_engine;
 
 static double now(void) {
@@ -238,18 +255,56 @@ static int alloc_state(mg15_engine *e) {
   e->state.saved_logits = calloc(c->vocab, sizeof *e->state.saved_logits);
   e->chunk_s = calloc(g->capacity, sizeof *e->chunk_s);
   e->ops = calloc(MG15_MAX_OPS, sizeof *e->ops);
-  e->plan = calloc(MG15_MAX_OPS, sizeof *e->plan);
-  if (!e->state.history || !e->state.saved_logits || !e->chunk_s || !e->ops || !e->plan)
+  if (!e->state.history || !e->state.saved_logits || !e->chunk_s || !e->ops)
     return EFAIL(e, "out of memory allocating Muse Glimmer state");
   return 0;
 }
 
-static int submit(mg15_engine *e, uint32_t count) {
-  if (qd_plan_ops(e->ops, count, e->plan)) {
-    e->failed = 1;
-    return EFAIL(e, "barrier planner failed on Muse Glimmer graph");
+// A graph's handles and grid determine its argument tables and barrier plan.
+// Absolute positions, ring offsets and other scalar parameters may vary. Check
+// every binding before reuse so switching shapes, taps or pools is safe.
+static int same_shape(const mg15_saved *v, const qd_op *ops, uint32_t count) {
+  if (!v->ops || v->count != count)
+    return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const qd_op *a = &v->ops[i], *b = &ops[i];
+    if (a->kernel != b->kernel || a->width != b->width || a->count != b->count ||
+        memcmp(a->groups, b->groups, sizeof a->groups) ||
+        memcmp(a->buffers, b->buffers, a->count * sizeof *a->buffers))
+      return 0;
   }
-  stage_truncate_ops(0u);
+  return 1;
+}
+
+static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
+  if (same_shape(v, e->ops, count)) {
+    // stage_run_mask has waited for the previous submission. No saved set
+    // aliases a different set's parameters.
+    for (uint32_t i = 0; i < count; ++i)
+      for (uint32_t j = 0; j < 8u; ++j) {
+        uint32_t value = e->ops[i].params[j];
+        if (v->ops[i].params[j] != value) {
+          if (stage_patch_saved_u32(v->handle, i, j, value))
+            return EFAIL(e, "cannot patch saved dispatch");
+          v->ops[i].params[j] = value;
+        }
+      }
+    if (e->active != v) {
+      stage_truncate_ops(0);
+      if (stage_replay_saved(v->handle))
+        return EFAIL(e, "cannot restore saved dispatches");
+    }
+    return 0;
+  }
+
+  if (!v->ops) {
+    v->ops = calloc(MG15_MAX_OPS, sizeof *v->ops);
+    if (!v->ops)
+      return EFAIL(e, "out of memory saving dispatches");
+  }
+  if (qd_plan_ops(e->ops, count, v->plan))
+    return EFAIL(e, "barrier planner failed on Muse Glimmer graph");
+  stage_truncate_ops(0);
   for (uint32_t i = 0; i < count; ++i) {
     const qd_op *op = &e->ops[i];
     const qd_signature *sig = qd_lookup(op->kernel);
@@ -258,13 +313,30 @@ static int submit(mg15_engine *e, uint32_t count) {
     if (!sig || sig->count != op->count ||
         stage_op_with_read_mask(op->kernel, op->buffers, op->count, op->params,
                                 op->groups[0], op->groups[1], op->groups[2],
-                                op->width, ((1u << op->count) - 1u) & ~sig->writes)) {
-      e->failed = 1;
+                                op->width, ((1u << op->count) - 1u) & ~sig->writes))
       return EFAIL(e, "cannot encode kernel %s", op->kernel);
-    }
   }
-  double t = stage_run_mask(0u, count, e->plan);
-  if (t < 0.0) {
+  if (!v->count) {
+    int saved = stage_save_range(0, count);
+    if (saved < 0)
+      return EFAIL(e, "cannot save dispatches");
+    v->handle = (uint32_t)saved;
+  } else if (stage_resave_range(v->handle, 0, count)) {
+    return EFAIL(e, "cannot replace saved dispatches");
+  }
+  memcpy(v->ops, e->ops, (size_t)count * sizeof *e->ops);
+  v->count = count;
+  return 0;
+}
+
+static int submit(mg15_engine *e, uint32_t count, unsigned slot) {
+  mg15_saved *v = &e->saved[slot];
+  if (prepare(e, v, count)) {
+    e->failed = 1;
+    return -1;
+  }
+  e->active = v;
+  if (stage_run_mask(0, count, v->plan) < 0.0) {
     e->failed = 1;
     return EFAIL(e, "Muse Glimmer GPU execution failed");
   }
@@ -285,7 +357,10 @@ static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
     e->failed = 1;
     return -1;
   }
-  return submit(e, count);
+  unsigned slot = rows == 1u ? MG_GRAPH_SINGLE : MG_GRAPH_PREFILL;
+  if (rows > 1u && want_logits == MG15_VERIFY)
+    slot = MG_GRAPH_VERIFY + rows - 2u;
+  return submit(e, count, slot);
 }
 
 // A verification batch uses the same key partitions as sequential decode.
@@ -319,7 +394,7 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
     block[i] = MGDF_MASK;
   uint32_t count = 0;
   if (mgdf_graph(&e->g, pos, slots, e->ops, MG15_MAX_OPS, &count) ||
-      submit(e, count)) {
+      submit(e, count, MG_GRAPH_PREDICT)) {
     e->failed = 1;
     return -1;
   }
@@ -601,7 +676,8 @@ static void mg15_close(qd_adapter *a) {
   free(e->state.saved_logits);
   free(e->chunk_s);
   free(e->ops);
-  free(e->plan);
+  for (unsigned i = 0; i < MG_GRAPH_COUNT; ++i)
+    free(e->saved[i].ops);
   free(e);
 }
 

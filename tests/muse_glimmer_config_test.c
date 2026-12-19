@@ -194,6 +194,10 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   for (uint32_t i = 0; i < g.cfg.layers; ++i) {
     g.cfg.is_sliding[i] = i % 4 != 3;
     g.layers[i].slots = g.cfg.is_sliding[i] ? 4095 : g.capacity;
+    g.layers[i].input_norm = 3000 + i;
+    g.layers[i].post_attn_norm = 3100 + i;
+    g.layers[i].pre_ff_norm = 3200 + i;
+    g.layers[i].post_ff_norm = 3300 + i;
   }
   int next = 1;
   g.scratch = (qd_scratch_pool){.context = &next, .create = count_alloc, .lowest_handle = 1};
@@ -204,7 +208,7 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   for (uint32_t rows = 2; rows <= MGDF_MAX_VERIFY; ++rows) {
     assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));
-    uint32_t taps = 0, head = 0, inputs = 0, projections = 0;
+    uint32_t taps = 0, head = 0, inputs = 0, projections = 0, residuals = 0;
     uint32_t sum = 0, input = 0, elements = 0;
     for (uint32_t i = 0; i < n; ++i) {
       const qd_op *op = &ops[i];
@@ -222,6 +226,17 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
       } else {
         sum = 0;
       }
+      if (!strcmp(op->kernel, "mg15_residual_norm")) {
+        uint32_t j = residuals / 2u;
+        int ff = residuals & 1u;
+        assert(j < g.cfg.layers);
+        uint32_t next = !ff ? g.layers[j].pre_ff_norm :
+                        j + 1u < g.cfg.layers ? g.layers[j + 1u].input_norm : g.dummy;
+        assert(op->buffers[2] == (ff ? g.layers[j].post_ff_norm : g.layers[j].post_attn_norm));
+        assert(op->buffers[3] == next && op->params[3] == (next != g.dummy));
+        assert(op->width == 256 && op->groups[1] == rows);
+        ++residuals;
+      }
       if (!strcmp(ops[i].kernel, "mg15_draft_tap")) {
         assert(ops[i].params[2] == taps && ops[i].groups[1] == rows);
         ++taps;
@@ -232,9 +247,19 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
       }
     }
     assert(taps == MGDF_TAPS && head == 1);
+    assert(residuals == g.cfg.layers * 2u);
     assert(inputs && projections > inputs);
     assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));
+    const qd_op *vocab = &ops[n - 4];
+    if (rows == 2u) {
+      assert(!strcmp(vocab->kernel, "mg15_q4_matvec_m1"));
+    } else {
+      assert(!strcmp(ops[n - 5].kernel, "mg15_verify_sums"));
+      assert(!strncmp(vocab->kernel, "mg15_verify_", 12));
+      assert(vocab->params[2] == rows - 1u);
+    }
+    assert(vocab->params[1] == MGDF_VOCAB);
     assert(!strcmp(ops[n - 1].kernel, "vocab_topk_pass2_16"));
     assert(ops[n - 1].groups[1] == rows - 1u && g.scratch.bytes == primed);
   }

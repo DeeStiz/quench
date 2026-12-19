@@ -25,6 +25,7 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_swiglu", 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
     {"mg15_q4_staged", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_residual_norm", 4, BIT(0) | BIT(1), BIT(2) | BIT(3)},
     {"mg15_norm_rope", 3, BIT(2), BIT(1)},
     {"mg15_kv_append", 4, BIT(2) | BIT(3), 0},
     {"mg15_local_gqa_parts", 4, BIT(3), 0},
@@ -47,6 +48,7 @@ static const char *const k_mg15_kernels[] = {
     "mg15_q4_embed",        "mg15_q4_matvec",        "mg15_q4_matvec_m1",
     "mg15_q4_staged",       "mg15_norm_rope",        "mg15_kv_append",
     "mg15_local_gqa_parts", "mg15_global_gqa_parts", "mg15_attn_merge",
+    "mg15_residual_norm",
     "mg15_local_gqa_quad",  "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_prefill_local",   "mg15_prefill_global",   "mg15_attn_gate",
     "mg15_swiglu",          "mg15_residual_add",     "mg15_copy_row",
@@ -257,6 +259,8 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
   uint32_t ids = alloc_buf(g, rows * blocks * MGDF_TOP * 4u);
   uint32_t bad = alloc_buf(g, rows * blocks * 4u);
   uint32_t meta = alloc_buf(g, rows * 16u);
+  if (rows > 1u)
+    b.sums = alloc_buf(g, (uint64_t)rows * (h / 16u) * 4u);
   if (g->error[0])
     return -1;
   // The assistant shares the raw embedding table. Its input RMSNorm is
@@ -297,6 +301,9 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
   emit(&b, "mg15_copy_row", B(x, conv), 2, P(rows * h, h, 0u), 3,
        rows * h / 256u, 1u, 1u, 256u);
   draft_norm(&b, conv, d->norm, norm, rows, 1, prefix);
+  // Only the selector's narrow vocabulary projection uses the verifier.
+  // The five transformer layers still see the complete 16-row block.
+  b.verify = rows > 1u;
   emit_linear(&b, norm, g->head, scores, h, v, rows);
   draft_bf16(&b, norm, d->hidden_projection, d->proj, MGDF_RANK, rows);
   emit(&b, "vocab_topk_pass1_16", B(scores, g->dummy, vals, ids, bad),
@@ -387,11 +394,11 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     if (g->draft && i % 12u == 1u && i / 12u < MGDF_TAPS)
       emit(&b, "mg15_draft_tap", B(x, g->draft->taps), 2, P(H, MGDF_TAPS, i / 12u),
            3, up_div(H, 256u), rows, 1u, 256u);
-    // Pre-attention centered RMSNorm (eps = rms_norm_eps)
-    emit(&b, "mg15_norm_rope", B(x, l->input_norm, norm_h), 3,
-         P(H, 1u, eps_pre, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
-         256u);
-
+    // Subsequent input norms are part of the preceding residual.
+    if (!i)
+      emit(&b, "mg15_norm_rope", B(x, l->input_norm, norm_h), 3,
+           P(H, 1u, eps_pre, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
+           256u);
     emit_linear(&b, norm_h, l->q, q, H, Q, rows);
     emit_linear(&b, norm_h, l->k, k, H, KV, rows);
     emit_linear(&b, norm_h, l->v, v, H, KV, rows);
@@ -452,16 +459,8 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
 
     // Output projection + post-attention centered RMSNorm (post_norm_eps).
     emit_linear(&b, qr, l->o, norm_h, Q, H, rows);
-    emit(&b, "mg15_norm_rope", B(norm_h, l->post_attn_norm, norm_h), 3,
-         P(H, 1u, eps_post, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
-         256u);
-    emit(&b, "mg15_residual_add", B(x, norm_h), 2, P(rows * H), 1,
-         up_div(rows * H, 256u), 1u, 1u, 256u);
-
-    // Pre-feedforward centered RMSNorm (eps = rms_norm_eps).
-    emit(&b, "mg15_norm_rope", B(x, l->pre_ff_norm, norm_h), 3,
-         P(H, 1u, eps_pre, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
-         256u);
+    emit(&b, "mg15_residual_norm", B(x, norm_h, l->post_attn_norm, l->pre_ff_norm), 4,
+         P(H, eps_post, eps_pre, 1u), 4, 1u, rows, 1u, 256u);
 
     if (rows < 16u) {
       emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
@@ -476,12 +475,10 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     }
     emit_linear(&b, ff_g, l->mlp_down, norm_h, FF, H, rows);
 
-    // Post-feedforward centered RMSNorm (post_norm_eps).
-    emit(&b, "mg15_norm_rope", B(norm_h, l->post_ff_norm, norm_h), 3,
-         P(H, 1u, eps_post, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
-         256u);
-    emit(&b, "mg15_residual_add", B(x, norm_h), 2, P(rows * H), 1,
-         up_div(rows * H, 256u), 1u, 1u, 256u);
+    uint32_t more = i + 1u < c->layers;
+    uint32_t next = more ? g->layers[i + 1u].input_norm : g->dummy;
+    emit(&b, "mg15_residual_norm", B(x, norm_h, l->post_ff_norm, next), 4,
+         P(H, eps_post, eps_pre, more), 4, 1u, rows, 1u, 256u);
 
     if (g->tap) {
       emit(&b, "mg15_copy_row", B(x, g->tap), 2,
