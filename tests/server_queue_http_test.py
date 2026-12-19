@@ -35,8 +35,8 @@ def check(name, ok, detail=""):
     print("ok  " if ok else "FAIL", name, "" if ok else detail, flush=True)
 
 
-def write_model(root):
-    """A Qwen3.5 text checkpoint with no weights: every byte is a token."""
+def write_model(root, kind="qwen3_5_text"):
+    """A text checkpoint with no weights. Every byte is a token."""
     plain = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     names, extra = {}, 0
     for byte in range(256):
@@ -46,6 +46,9 @@ def write_model(root):
             names[chr(256 + extra)] = byte
             extra += 1
     specials = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+    if kind == "muse_glimmer_text":
+        specials = ["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
+                    "<|eot|>", "<|eom|>"]
     tokenizer = {
         "normalizer": {"type": "NFC"},
         "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
@@ -57,7 +60,7 @@ def write_model(root):
                          for i, text in enumerate(specials)],
     }
     (root / "tokenizer.json").write_text(json.dumps(tokenizer))
-    (root / "config.json").write_text(json.dumps({"model_type": "qwen3_5_text"}))
+    (root / "config.json").write_text(json.dumps({"model_type": kind}))
 
 
 class Server:
@@ -472,6 +475,35 @@ def keep_alive(binary, model):
         server.release(holder)
 
 
+def background_priority(binary, model):
+    """Hold the engine until both requests from the same client are queued."""
+    prefix = "You name conversations so the user can find them later"
+    end = '"hey" -> Greeting'
+    title = chat("Here is the first message of the conversation:\n\n<message>\n"
+                 "Hello\n</message>\n\nReply with only the title.", 3)
+    title["messages"].insert(0, dict(role="system", content=prefix.ljust(1806 - len(end)) + end))
+    for kind, enabled, deferred in (("qwen3_5_text", True, False),
+                                    ("muse_glimmer_text", False, False),
+                                    ("muse_glimmer_text", True, True)):
+        write_model(model, kind)
+        flags = ["--defer-opencode-background"] if enabled else []
+        with Server(binary, model, *flags) as server:
+            holder = server.hold()
+            bg = Request(server, title, "opencode")
+            server.until("the title to queue", lambda q: q["waiting"] == 1)
+            fg = Request(server, chat("main", 3), "opencode")
+            server.until("both to queue", lambda q: q["waiting"] == 2)
+            server.release(holder)
+            bg.join(10)
+            fg.join(10)
+            lengths = [int(line.split()[2].split("-")[0]) for line in server.log().splitlines()
+                       if line.startswith("stub: a ") and "prompt starts" in line]
+            check(f"title priority for {kind}, flag {enabled}",
+                  all(r.result and r.result[0] == 200 for r in (bg, fg))
+                  and len(lengths) == 3 and lengths[1] != lengths[2]
+                  and (lengths[1] < lengths[2]) == deferred, server.log())
+
+
 def main():
     binary = sys.argv[1]
     Path("build").mkdir(exist_ok=True)
@@ -487,6 +519,7 @@ def main():
         depth_limit(binary, model)
         wait_limit(binary, model)
         keep_alive(binary, model)
+        background_priority(binary, model)
     if failures:
         raise SystemExit(f"{failures} check(s) failed")
     print("server queue over HTTP: passed")

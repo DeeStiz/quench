@@ -3,12 +3,16 @@
 // contending for the lane coordinator's ticket, so they can be ordered fairly,
 // bounded, timed out and cancelled.
 //
-// Order: first come, first served within a client, round-robin across
+// Default order: first come, first served within a client, round-robin across
 // clients. A client joins the round behind every client already waiting; the
 // client whose request is running rejoins it, behind them, when that request
 // ends. So a client with many requests queued cannot keep another client's
 // request waiting for more than one request per waiting client, and a client
 // that waits is served after at most the clients ahead of it when it joined.
+//
+// Opt-in background requests yield to up to 16 foreground turns. When
+// only those wait, leave a short idle interval for the next foreground
+// tool result. Neither class interrupts a running generation.
 //
 // sq_queue is the scheduler alone: no threads, no clock (the caller passes
 // the time), no engine. sq_gate wraps it for the server's connection threads.
@@ -26,7 +30,7 @@ enum {
 
 typedef enum {
   SQ_RUN = 0, // the request holds the lane
-  SQ_WAIT,    // queued (sq_submit only)
+  SQ_WAIT,    // queued (sq_submit or sq_defer)
   SQ_FULL,    // the queue is at its depth limit: not queued
   SQ_TIMEOUT, // waited longer than allowed: removed
   SQ_GONE,    // the caller gave up (its client left): removed
@@ -35,12 +39,14 @@ typedef enum {
 typedef struct {
   uint64_t ticket; // 0: none
   uint64_t client;
+  unsigned yields; // foreground starts left before regaining ordinary priority
   uint64_t turn; // the client's place in the round
   double since;  // when it started waiting, then when it started running
   char label[SQ_LABEL];
 } sq_request;
 
 typedef struct {
+  double idle_until; // earliest dispatch of background work on an idle lane
   uint32_t max_waiting, waiting_count;
   sq_request waiting[SQ_MAX_WAITING]; // in arrival order
   sq_request running;                 // ticket 0 while the lane is free
@@ -59,6 +65,11 @@ void sq_init(sq_queue *q, uint32_t max_waiting);
 // holds the lane now. SQ_WAIT: it is queued under *ticket. SQ_FULL: refused.
 sq_result sq_submit(sq_queue *q, uint64_t client, const char *label,
                     double now, uint64_t *ticket);
+// Background requests still count toward the depth limit. Poll while
+// waiting so the lane can start the next one after the idle interval.
+sq_result sq_defer(sq_queue *q, uint64_t client, const char *label,
+                   double now, uint64_t *ticket);
+uint64_t sq_poll(sq_queue *q, double now);
 // Whether this ticket holds the lane.
 int sq_running(const sq_queue *q, uint64_t ticket);
 // Waiting requests that run before this one if nothing else arrives or
@@ -110,6 +121,7 @@ typedef struct {
   uint64_t client;
   const char *label;
   double max_wait_s; // 0: wait as long as it takes
+  int background; // yield briefly to foreground requests on the same queue
   double poll_s;     // seconds between tick calls while waiting
   // Called without the lock once a request is queued, then about every
   // poll_s and once more when its turn comes. Nonzero abandons the request.

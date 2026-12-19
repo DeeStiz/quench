@@ -9,6 +9,44 @@ static const json_t *setting(const json_t *body, const char *name) {
   return json_is_null(v) ? NULL : v;
 }
 
+// Only inspect the protocol wrappers. Do not scan tool outputs or
+// search user messages for phrases that might occur in ordinary chat.
+static int wrapped(const json_t *content, const char *prefix, const char *suffix) {
+  const char *s = json_string_value(content);
+  size_t n = json_string_length(content), a = strlen(prefix), b = strlen(suffix);
+  return s && n >= a + b && !memcmp(s, prefix, a) && !memcmp(s + n - b, suffix, b);
+}
+
+static int role_is(const json_t *message, const char *role) {
+  const json_t *v = json_object_get(message, "role");
+  return json_string_length(v) == strlen(role) &&
+         !memcmp(json_string_value(v), role, strlen(role));
+}
+
+int qc_opencode_background(const json_t *body) {
+  const json_t *messages = json_object_get(body, "messages");
+  size_t n = json_array_size(messages);
+  if (n < 2)
+    return 0;
+  const json_t *a = json_array_get(messages, 0), *b = json_array_get(messages, n - 1);
+  if (!role_is(a, "system") || !role_is(b, "user"))
+    return 0;
+  const json_t *system = json_object_get(a, "content"), *user = json_object_get(b, "content");
+  if (n == 2 && !json_array_size(json_object_get(body, "tools")) &&
+      json_string_length(system) == 1806 &&
+      wrapped(system, "You name conversations so the user can find them later", "\"hey\" -> Greeting"))
+    return wrapped(user, "Here is the first message of the conversation:\n\n<message>\n",
+                    "\n</message>\n\nReply with only the title.");
+  if (n < 3 || !wrapped(system, "You are an AI agent running in OpenCode,", ""))
+    return 0;
+  const char *end = "Return only the structured summary in the requested format. "
+                    "Do not include a preamble, explanation, or other commentary.";
+  return (json_string_length(user) == 2723 &&
+          wrapped(user, "You MUST summarize the conversation above into a structured summary", end)) ||
+         (json_string_length(user) == 3347 &&
+          wrapped(user, "Update the existing checkpoint in the conversation above", end));
+}
+
 static int valid_stop(const json_t *v) {
   size_t n = json_string_length(v);
   return n && n <= UINT32_MAX && !memchr(json_string_value(v), 0, n);
