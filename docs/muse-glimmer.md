@@ -18,7 +18,9 @@ checkpoint, BF16 KV, 2,048-token prefill chunks and a 131,072-position server
 capacity, with OpenCode allowing 114,688 input and 16,384 output tokens. Check
 capacity on your hardware before increasing it. Set `--early-prefix-mark`
 and `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to keep up to 2 GiB of Glimmer
-snapshots in host memory. Leave prefix reuse enabled.
+snapshots in host memory. Leave prefix reuse enabled. See the
+[follow-up timings](muse-glimmer-performance.md) for verification and
+whole-conversation measurements on the recorded responses.
 
 ## Native DFlash-2
 
@@ -65,7 +67,9 @@ use the project interpreter to run the following checks.
 
 - `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 7 8`
   compares complete outputs and final BF16 logits across greedy, sampled,
-  interrupted, retried, evicted and restored turns.
+  interrupted, retried, evicted and restored turns. Pass `--reference DIR`
+  to compare the candidate's plain and assisted paths with a previous
+  build's plain decoder using the same prompts and that build's metallib.
 - `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
   primary to an assisted alternate. It compares xhigh reasoning, streamed
   function arguments, the answer after tool feedback and usage.

@@ -489,8 +489,48 @@ kernel void mg15_kv_append(device const B *k, device const B *v, device B *kc,
 constant float MG_ATTN_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
 constant float MG_ATTN_LOG2E = 0.08838834764831845f * 1.4426950408889634f;
 
+// Overlap the independent dot products before applying online softmax.
+// The slot advances once per key, even when the ring wraps inside a tile.
+// Each head keeps the original key order, lane mapping and FP32 recurrence.
+template <bool LOCAL, uint HEADS, uint KEYS>
+inline void mg_gqa_tile(device const B *k, device const B *v,
+                         thread const float4 *query, thread float4 *acc,
+                         thread float *peak, thread float *total,
+                         thread uint &slot, uint slots, uint kv_heads,
+                         uint kv, uint col) {
+  float4 values[KEYS];
+  float scores[KEYS][HEADS];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < KEYS; ++r) {
+    ulong off = (ulong(slot) * kv_heads + kv) * 128u + col;
+    float4 key = float4(*(device const bfloat4 *)(k + off));
+    values[r] = float4(*(device const bfloat4 *)(v + off));
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < HEADS; ++i) {
+      float4 d4 = query[i] * key;
+      scores[r][i] = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+    }
+    ++slot;
+    if (LOCAL && slot == slots)
+      slot = 0u;
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < HEADS; ++i) {
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < KEYS; ++r) {
+      float score = scores[r][i];
+      // One exponential is exp(0). The first score has zero prior weight.
+      float other = fast::exp(-abs(peak[i] - score));
+      float a = peak[i] < score ? other : 1.0f;
+      float b = peak[i] < score ? 1.0f : other;
+      total[i] = total[i] * a + b;
+      acc[i] = fma(b, values[r], acc[i] * a);
+      peak[i] = max(peak[i], score);
+    }
+  }
+}
+
 // One SIMD group advances several query heads over their common KV row.
-// Each head retains its original key order, lane mapping and FP32 recurrence.
 // Local parameters: position, parts, slots, heads, KV heads, window.
 // Global parameters: position, parts, heads, KV heads.
 template <bool LOCAL, uint HEADS>
@@ -516,27 +556,16 @@ inline void mg_gqa(device const B *q, device const B *k, device const B *v,
     total[i] = 0.0f;
   }
   uint slot = LOCAL ? first % slots : first;
-  for (uint t = first; t < stop; ++t) {
-    ulong off = (ulong(slot) * kv_heads + kv) * 128u + col;
-    float4 key = float4(*(device const bfloat4 *)(k + off));
-    float4 value = float4(*(device const bfloat4 *)(v + off));
-#pragma clang loop unroll(full)
-    for (uint i = 0; i < HEADS; ++i) {
-      float4 d4 = query[i] * key;
-      float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
-      // One exponential is always exp(0). Select it directly and preserve
-      // the zero prior weight at the beginning of a partition.
-      float other = fast::exp(-abs(peak[i] - score));
-      float a = peak[i] < score ? other : 1.0f;
-      float b = peak[i] < score ? 1.0f : other;
-      total[i] = total[i] * a + b;
-      acc[i] = fma(b, value, acc[i] * a);
-      peak[i] = max(peak[i], score);
-    }
-    ++slot;
-    if (LOCAL && slot == slots)
-      slot = 0u;
-  }
+  // Short local partitions with four heads benefit from a smaller tile.
+  // The scalar tail also covers partitions shorter than either tile.
+  constexpr uint keys = LOCAL && HEADS == 4u ? 2u : 6u;
+  uint t = first;
+  for (; stop - t >= keys; t += keys)
+    mg_gqa_tile<LOCAL, HEADS, keys>(k, v, query, acc, peak, total, slot,
+                                    slots, kv_heads, kv, col);
+  for (; t < stop; ++t)
+    mg_gqa_tile<LOCAL, HEADS, 1>(k, v, query, acc, peak, total, slot,
+                                 slots, kv_heads, kv, col);
 #pragma clang loop unroll(full)
   for (uint i = 0; i < HEADS; ++i) {
     ulong index = ulong(g.z) * heads + head + i;
