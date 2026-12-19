@@ -210,7 +210,7 @@ int main(void) {
   g.scratch = (qd_scratch_pool){.create = count_alloc, .context = &next, .lowest_handle = 1};
   for (uint32_t i = 0; i < g.cfg.layers; ++i) {
     g.layers[i].kc = g.layers[i].vc = 1u;
-    g.layers[i].slots = g.cfg.is_sliding[i] ? 2048 + 63 : 4096;
+    g.layers[i].slots = g.cfg.is_sliding[i] ? 2048 + 255 : 4096;
     g.layers[i].input_norm = g.layers[i].post_attn_norm = 1u;
     g.layers[i].pre_ff_norm = g.layers[i].post_ff_norm = 1u;
     g.layers[i].q = g.layers[i].k = g.layers[i].v = g.layers[i].gate = g.layers[i].o = (mg15_q4){1, 1, 1};
@@ -222,14 +222,34 @@ int main(void) {
   qd_op *ops = calloc(MG15_MAX_OPS, sizeof *ops);
   uint8_t *plan = calloc(MG15_MAX_OPS, sizeof *plan);
   assert(ops && plan);
-  assert(!mg15_graph_prime(&g, 64u, ops, MG15_MAX_OPS));
+  assert(!mg15_graph_prime(&g, 256u, ops, MG15_MAX_OPS));
   uint64_t primed = g.scratch.bytes;
   assert(primed > 0);
   uint32_t nops = 0;
-  uint32_t shapes[] = {1, 2, 7, 15, 16, 33, 64};
+  uint32_t shapes[] = {1, 2, 7, 15, 16, 33, 64, 127, 128, 129, 255, 256};
   for (size_t i = 0; i < sizeof shapes / sizeof *shapes; ++i) {
     assert(!mg15_graph_build(&g, 0u, shapes[i], 1, ops, MG15_MAX_OPS, &nops));
     assert(nops > 0);
+    unsigned staged = 0, prefill = 0, fused = 0;
+    for (uint32_t j = 0; j < nops; ++j) {
+      if (!strcmp(ops[j].kernel, "mg15_q4_staged")) {
+        ++staged;
+        assert(ops[j].groups[1] == (shapes[i] + 63) / 64);
+        assert(ops[j].width == 128);
+      } else if (!strcmp(ops[j].kernel, "mg15_q4_swiglu")) {
+        ++fused;
+        assert(ops[j].groups[0] == g.cfg.intermediate / 32);
+        assert(ops[j].groups[1] == (shapes[i] + 63) / 64);
+        assert(ops[j].width == 128 && ops[j].count == 8);
+      } else if (!strncmp(ops[j].kernel, "mg15_prefill_", 13)) {
+        ++prefill;
+        assert(ops[j].groups[0] == g.cfg.heads && ops[j].width == 32);
+        assert(ops[j].groups[1] == (shapes[i] + 15) / 16);
+      }
+    }
+    assert(staged == (shapes[i] >= 16 ? 6 * g.cfg.layers : 0));
+    assert(fused == (shapes[i] >= 16 ? g.cfg.layers : 0));
+    assert(prefill == (shapes[i] >= 16 ? g.cfg.layers : 0));
     assert(!qd_plan_ops(ops, nops, plan));
     assert(g.scratch.bytes == primed);
     assert(!mg15_graph_build(&g, 2500u, shapes[i], 1, ops, MG15_MAX_OPS, &nops));
@@ -240,6 +260,23 @@ int main(void) {
   assert(mg15_decode_parts(3000, 1, 1, 2048) == 16);
   assert(mg15_decode_parts(4096, 1, 0, 2048) == 64);
 
+  qd_scratch_free(&g.scratch);
+  g.scratch = (qd_scratch_pool){.create = count_alloc, .context = &next, .lowest_handle = 1};
+  // Production GQA ratio, including an incomplete final query tile.
+  g.cfg.heads = 32;
+  g.cfg.kv_heads = 2;
+  assert(!mg15_graph_build(&g, 2500u, 129u, 1, ops, MG15_MAX_OPS, &nops));
+  unsigned local = 0, global = 0;
+  for (uint32_t j = 0; j < nops; ++j) {
+    if (!strcmp(ops[j].kernel, "mg15_prefill_local")) {
+      ++local;
+      assert(ops[j].groups[0] == 16 && ops[j].width == 64);
+    } else if (!strcmp(ops[j].kernel, "mg15_prefill_global")) {
+      ++global;
+      assert(ops[j].groups[0] == 8 && ops[j].width == 128);
+    }
+  }
+  assert(local == 1 && global == 1);
   qd_scratch_free(&g.scratch);
   free(ops);
   free(plan);

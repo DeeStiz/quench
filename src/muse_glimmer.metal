@@ -245,31 +245,43 @@ inline void mg_mma(thread F8 &c0, thread F8 &c1, B8 a, B8 b0, B8 b1) {
   }
 }
 
-// p: K, N, M. Grid (N/64, ceil(M/64), 1), width 128 (4 simdgroups).
-kernel void mg15_q4_staged(device const B *x, device const uint *codes,
-                           device const half *scales,
-                           device const half *offsets, device B *out, MG_P,
-                           MG_GROUP, MG_SG, MG_LANE) {
+// The two feedforward projections have identical inputs. A fused tile
+// puts 32 channels of gate and 32 channels of up in the same accumulator,
+// so only the final 32-channel activation has to leave the threadgroup.
+template <bool SWIGLU>
+inline void mg_staged(device const B *x, device const uint *codes,
+                      device const half *scales, device const half *offsets,
+                      device B *out, device const uint *up_codes,
+                      device const half *up_scales, device const half *up_offsets,
+                      constant uint *p, uint3 g, uint sg, uint lane,
+                      threadgroup B *weights) {
   uint K = p[0], N = p[1], M = p[2];
-  uint col = g.x * 64u, row = g.y * 64u;
+  uint col = g.x * (SWIGLU ? 32u : 64u), row = g.y * 64u;
   uint limit = min(64u, M - row);
-
-  threadgroup B weights[2u * MG_TILE];
   uint index = sg * 32u + lane;
   uint channel = index >> 1;
   uint shift = (index & 1u) * 32u;
-  ulong value = ulong(col + channel) * K + shift;
+  if (SWIGLU && channel >= 32u) {
+    codes = up_codes;
+    scales = up_scales;
+    offsets = up_offsets;
+  }
+  ulong value = ulong(col + (SWIGLU ? channel & 31u : channel)) * K + shift;
   uint raw[4];
   float scale = 0.0f, offset = 0.0f;
 
+  // Each lane covers the same half-tile in four successive K steps.
+  // All four use one 256-value scale and offset pair.
 #define MG_FETCH(first)                                                        \
   {                                                                            \
     device const uint *word = codes + ((value + (first)) >> 3);                \
     _Pragma("clang loop unroll(full)") for (uint i = 0; i < 4u; ++i)           \
         raw[i] = word[i];                                                      \
-    ulong gidx = (value + (first)) >> 8;                                       \
-    scale = float(scales[gidx]);                                               \
-    offset = float(offsets[gidx]);                                             \
+    if (((first) & 255u) == 0u) {                                              \
+      ulong gidx = (value + (first)) >> 8;                                     \
+      scale = float(scales[gidx]);                                             \
+      offset = float(offsets[gidx]);                                           \
+    }                                                                          \
   }
 #define MG_STORE(tile)                                                         \
   {                                                                            \
@@ -307,6 +319,7 @@ kernel void mg15_q4_staged(device const B *x, device const uint *codes,
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+#pragma clang loop unroll_count(4)
   for (uint first = 0u, step = 0u; first < K; first += 64u, ++step) {
     bool more = first + 64u < K;
     if (more)
@@ -362,7 +375,7 @@ kernel void mg15_q4_staged(device const B *x, device const uint *codes,
   if (!active)
     return;
 #pragma clang loop unroll(full)
-  for (uint j = 0; j < 4u; ++j)
+  for (uint j = 0; j < (SWIGLU ? 2u : 4u); ++j)
 #pragma clang loop unroll(full)
     for (uint h = 0; h < 2u; ++h) {
       uint out_r = row + sg * 16u + at.y + h * 8u;
@@ -370,9 +383,39 @@ kernel void mg15_q4_staged(device const B *x, device const uint *codes,
         continue;
       ulong base = ulong(out_r) * N + col + j * 16u + at.x;
 #pragma clang loop unroll(full)
-      for (uint c = 0; c < 4u; ++c)
-        out[base + c] = B(acc[j][h * 4u + c]);
+      for (uint c = 0; c < 4u; ++c) {
+        uint i = h * 4u + c;
+        B value = B(acc[j][i]);
+        if constexpr (SWIGLU) {
+          // Match both projection stores and the SiLU rounding in mg15_swiglu.
+          float gate = float(value);
+          float silu = float(B(gate * mg_sigmoid(gate)));
+          value = B(silu * float(B(acc[j + 2u][i])));
+        }
+        out[base + c] = value;
+      }
     }
+}
+
+// p: K, N, M. Grid (N/64, ceil(M/64), 1), width 128.
+kernel void mg15_q4_staged(device const B *x, device const uint *codes,
+                            device const half *scales, device const half *offsets,
+                            device B *out, MG_P, MG_GROUP, MG_SG, MG_LANE) {
+  threadgroup B weights[2u * MG_TILE];
+  mg_staged<false>(x, codes, scales, offsets, out, codes, scales, offsets, p,
+                   g, sg, lane, weights);
+}
+
+// p: K, N, M. Grid (N/32, ceil(M/64), 1), width 128.
+kernel void mg15_q4_swiglu(device const B *x, device const uint *codes,
+                            device const half *scales, device const half *offsets,
+                            device B *out, device const uint *up_codes,
+                            device const half *up_scales,
+                            device const half *up_offsets, MG_P, MG_GROUP,
+                            MG_SG, MG_LANE) {
+  threadgroup B weights[2u * MG_TILE];
+  mg_staged<true>(x, codes, scales, offsets, out, up_codes, up_scales, up_offsets,
+                  p, g, sg, lane, weights);
 }
 
 // ---- RMSNorm (scaled / centered / weightless) + optional qk_scale & RoPE ---
@@ -549,7 +592,7 @@ kernel void mg15_attn_merge(device const float *parts, device B *out, MG_P,
   out[ulong(head) * 128u + tid] = B(acc / total);
 }
 
-// ---- MPP 16x32 causal prefill attention (D = 128, 1 simdgroup/group) ------
+// ---- MPP 16x32 causal prefill attention (D = 128, one head per SIMD group) ------
 template <bool LOCAL>
 inline void mg_prefill(device const B *q, device const B *k, device const B *v,
                        device B *out, constant uint *p, uint3 g, uint lane) {
@@ -588,13 +631,18 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
       kv_score_step(scores[0], scores[1], query[c >> 4],
                     kv_load_dev(k + off.x + c, k + off.y + c),
                     kv_load_dev(k + off.z + c, k + off.w + c));
+    // A middle tile is visible to all 16 queries when its last key is
+    // causal for the first query and its first key still fits the last
+    // query's window. Keep the per-element mask at both edges and tails.
+    bool full = first + 16u <= count && t + 32u <= past + first + 1u &&
+                (!LOCAL || t + window >= past + first + 16u);
     float2 next = peak;
 #pragma clang loop unroll(full)
     for (uint f = 0; f < 2u; ++f) {
 #pragma clang loop unroll(full)
       for (uint i = 0; i < 8u; ++i) {
         uint h = i >> 2, key = t + f * 16u + at.x + (i & 3u);
-        float z = (row[h] < count && key >= begin[h] && key < end[h])
+        float z = (full || (row[h] < count && key >= begin[h] && key < end[h]))
                       ? scores[f][i] * MG_ATTN_LOG2E
                       : -INFINITY;
         scores[f][i] = z;
@@ -611,7 +659,7 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
 #pragma clang loop unroll(full)
       for (uint i = 0; i < 8u; ++i) {
         uint h = i >> 2;
-        float e = (scores[f][i] == -INFINITY || isinf(peak[h]))
+        float e = (!full && (scores[f][i] == -INFINITY || isinf(peak[h])))
                       ? 0.0f
                       : fast::exp2(scores[f][i] - peak[h]);
         scores[f][i] = e;
@@ -651,14 +699,18 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
 }
 
 kernel void mg15_prefill_local(device const B *q, device const B *k,
-                               device const B *v, device B *out, MG_P, MG_GROUP,
-                               MG_LANE) {
+                               device const B *v, device B *out, MG_P,
+                               MG_GROUP, MG_LANE, MG_SG,
+                               uint3 width [[threads_per_threadgroup]]) {
+  g.x = g.x * (width.x >> 5) + sg;
   mg_prefill<true>(q, k, v, out, p, g, lane);
 }
 
 kernel void mg15_prefill_global(device const B *q, device const B *k,
                                 device const B *v, device B *out, MG_P,
-                                MG_GROUP, MG_LANE) {
+                                MG_GROUP, MG_LANE, MG_SG,
+                                uint3 width [[threads_per_threadgroup]]) {
+  g.x = g.x * (width.x >> 5) + sg;
   mg_prefill<false>(q, k, v, out, p, g, lane);
 }
 
