@@ -205,12 +205,6 @@ Both [0.8B](#packed-qwen35-matrices) and 4B ran with their original 4-bit weight
 
 All 24 runs recorded thermal state 1 at both boundaries. Swap fell from 12,839 to 12,823 MiB. Every pair improved on both prompts. These rates apply to the two packed Q4 checkpoints. Q8 has synthetic correctness coverage only.
 
-### Qwen3.5 staged prefill projections
-
-On December 19, 2026, packed Q4 and Q8 projections with at least 16 rows and K and N divisible by 64 moved from `q35_affine_linear`, which rereads the weights for every 8 rows, to `affine_staged_rows_q4/q8`. That kernel uses the 64×64 matrix-unit tiles of `affine_staged_q4` over exactly M rows, so the scratch plan is unchanged. Decode steps, narrow outputs such as the GatedDeltaNet `a`/`b` gates, restricted heads and BF16 matrices keep their kernels. A staged row rounds differently from the row kernel, so a token-at-a-time prefill no longer gives a chunked prefill's bits on packed checkpoints. Within one route, each staged row is still independent of M and the chunk split. `make qwen35-checkpoint-test` therefore compares packed and expanded engines with 8-row chunks.
-
-Against `ba97a91`, 0.8B, 4B and Sabi-Noema 1.5 matched all greedy IDs on an 80-ID prompt (32 outputs) and a 3,000-ID prompt with 1,024-row chunks (16 outputs). With the 3,000-ID prompt, 2 outputs, one warm-up per arm and 4 A,B,B,A pairs of fresh processes, median prefill went from 356.2 to 1,861.0 IDs/s on 4B and from 38.2 to 280.3 IDs/s on Sabi. Every run had thermal state 1 and no swapouts ([decision](experiments.md#december-19-2026-affine-projection-routing)). Other sessions loaded the host during the window. These rates cover the two Q4 checkpoints at that prompt length.
-
 ### Shared 256-channel attention
 
 The installed Qwen3.5 0.8B and 4B models, ACE and NemoChonk all have attention heads with 256 channels. Telling the Metal compiler that each lane has eight values lets it unroll the dot product and value update in `q35_attention`. Other widths keep the runtime loop bounds. Both variants use the same BF16 loads, key order, FP32 online softmax, eight SIMD groups and final merge. The [sparse stage](nemochonk.md#sparse-attention-on-the-m5-max) handles later NemoChonk rows separately.
