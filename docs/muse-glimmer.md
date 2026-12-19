@@ -37,7 +37,7 @@ snapshots in host memory. Leave prefix reuse enabled.
 | --- | --- |
 | `src/muse_glimmer_config.{h,c}` | Parses and validates `config.json` (`fractional_q4`, `bits=4`, `group_size=256`, `head_dim=128`, layer pattern and NoPE invariant) and checks every backbone tensor's name, dtype, shape and 8-byte alignment. |
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
-| `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
+| `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, fused `mg15_q4_swiglu`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
 | `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
 | `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse) and `response_format: json_schema` in v1. |
@@ -84,7 +84,7 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 - **Hybrid Q4 global KV cache:** implementing the trained `fractional_q4` `group_size=32` KV cache for the 13 global layers (leaving the 39 sliding layers BF16) would match `qat_quantization_spec.json` and enable 262K–1M contexts in minimal memory.
 - **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
 - **Dynamic INT8 activation quantization:** evaluate W4A16 vs per-token symmetric INT8 activations per `qat_quantization_spec.json` on a larger perplexity/task suite.
-- **Prefill tuning** covers per-dispatch tuning of `mg15_q4_staged` prefill (currently ~711 tok/s at 2K).
+- **Prefill tuning** continues with [matched OpenCode measurements](#glimmer-prefill).
 
 ## Conversation reuse
 
@@ -238,3 +238,66 @@ comparison matched the first ten requests, then differed on the final four.
 A cold prefill and a continuation can group BF16 operations differently.
 The separate 12-request fixture with the context hook matched all 5,089 IDs
 with and without parking. It never switched conversations.
+
+On the uninterrupted 12-turn fixture, a separate four-process run alternated
+the two builds in A, B, B, A order. Every one of the 5,089 sampled IDs matched.
+Without snapshots it took 298.09 and 312.98 seconds. With snapshots it took
+314.12 and 313.92 seconds. The mean with snapshots was 2.8% slower, with
+36–37 ms spent in the parking code. All four processes reported fair thermal
+state, normal memory pressure and zero additional swapouts. Use parking to
+avoid lost context when switching conversations. This run showed no speed
+gain for uninterrupted turns.
+
+### Glimmer prefill
+
+In a timestamped baseline, the final 2,048-row chunk at 4,096 positions spent
+92% of its time in dispatch intervals starting with staged INT4 projections.
+At 32,768 positions this was 79.5%. Global attention accounted for 15.0%,
+local attention 2.9%, normalization 1.4%, SwiGLU 0.6%, residual addition 0.4%
+and attention gating 0.1%. Precise GPU timestamps can serialize work. These
+percentages guide kernel selection, separate from the wall times below.
+
+For 16 or more input rows the gate and up projections share one 64-channel
+tile. Each half computes 32 channels. Both values and the SiLU result still
+round to BF16 before the final multiplication. This removes the full-sized
+up activation and two dispatches per layer. The staged kernels keep a scale
+and offset pair across the four 64-value steps of a quantization group. They
+retain the original 64-row tile. Wider tiles did worse on this workload.
+
+Prefill attention groups neighboring heads from the same KV head and skips
+per-element masking on fully visible intermediate tiles. Edge tiles still
+check causal, sliding and partial-row bounds. The graph also primes the
+unfused projections and attention partial together for short batches.
+
+Run `tests/muse_glimmer_prefill_gpu.py "$MODEL" --reference OLD_BUILD` with the
+project interpreter and a coordinated GPU window. On this checkpoint at
+16,384 capacity both 256 and 2,048 chunks matched every next ID and all
+202,048 BF16 scores for 20 continuation shapes each. At 2,048 rows the
+measured scratch allocation fell from 288,608,000 to 208,166,912 bytes.
+
+The 12 main OpenCode turns were also replayed with `--follow-output`.
+The reconstructed assistant messages include 2,388 reasoning IDs, 1,551
+tool IDs, 815 answer IDs, 100 progress IDs and 235 protocol IDs. The stored
+counts matched on every turn, and all 11 available next prompts retained
+the full previous response. The 131,072-capacity, 2,048-chunk builds used
+identical settings and seeds. Every target draw before replacement and all
+349,831 reused positions matched.
+
+| Recorded response path | Sum to first ID | Decode | Total | Scratch |
+| --- | ---: | ---: | ---: | ---: |
+| 7a728d8 | 64.67 s | 213.26 s | 277.97 s | 289,423,360 B |
+| Fused prefill | 59.23 s | 220.31 s | 279.58 s | 208,166,912 B |
+
+The first reasoning ID arrived at 22.00 and 17.17 seconds respectively.
+The first tool arguments arrived at 29.99 and 24.90 seconds. The longer
+decode offset the prefill gain, leaving total time within 1%.
+
+A second comparison trimmed the fixed-length sampled fixture to 158 output
+positions while preserving its 12 prompts and all 346,745 reused positions.
+Four fresh processes ran in A, B, B, A order, A being 7a728d8. All output
+IDs matched. The cumulative times to first ID were 70.96, 70.53, 74.95 and
+83.84 seconds. The fused mean was 72.74 seconds against 77.40 seconds
+(6.0% lower). The baseline spread was larger than the difference in means.
+All six processes reported fair thermal state, normal pressure and no
+additional swapouts. The repeatable benefit here was the 28% reduction in
+scratch memory at 131,072 capacity.

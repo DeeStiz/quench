@@ -11,6 +11,7 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_q4_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_q4_swiglu", 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
     {"mg15_q4_staged", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_norm_rope", 3, BIT(2), BIT(1)},
     {"mg15_kv_append", 4, BIT(2) | BIT(3), 0},
@@ -33,7 +34,7 @@ static const char *const k_mg15_kernels[] = {
     "mg15_local_gqa_parts", "mg15_global_gqa_parts", "mg15_attn_merge",
     "mg15_prefill_local",   "mg15_prefill_global",   "mg15_attn_gate",
     "mg15_swiglu",          "mg15_residual_add",     "mg15_copy_row",
-    "mg15_softcap",         "mg15_argmax",
+    "mg15_softcap",         "mg15_argmax",           "mg15_q4_swiglu",
 };
 
 int mg15_ops_register(void) {
@@ -176,7 +177,7 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   uint32_t v = alloc_buf(g, (uint64_t)rows * KV * 2u);
   uint32_t ctx = alloc_buf(g, (uint64_t)rows * Q * 2u);
   uint32_t ff_g = alloc_buf(g, (uint64_t)rows * FF * 2u);
-  uint32_t ff_u = alloc_buf(g, (uint64_t)rows * FF * 2u);
+  uint32_t ff_u = rows < 16u ? alloc_buf(g, (uint64_t)rows * FF * 2u) : 0;
   if (g->error[0])
     return -1;
 
@@ -239,14 +240,16 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       }
       emit(&b, "mg15_attn_merge", B(partial, ctx), 2, P(parts, heads), 2, heads,
            rows, 1u, D);
-    } else if (sliding) {
-      emit(&b, "mg15_prefill_local", B(qr, l->kc, l->vc, ctx), 4,
-           P(pos0, rows, l->slots, heads, kvh, c->sliding_window), 6, heads,
-           up_div(rows, 16u), 1u, 32u);
     } else {
-      emit(&b, "mg15_prefill_global", B(qr, l->kc, l->vc, ctx), 4,
-           P(pos0, rows, l->slots, heads, kvh), 5, heads, up_div(rows, 16u), 1u,
-           32u);
+      // Adjacent query heads share the same KV reads. Keep groups inside
+      // a single GQA family, falling back to one head for irregular shapes.
+      uint32_t pack = sliding ? 2u : 4u;
+      if ((heads / kvh) % pack)
+        pack = 1u;
+      emit(&b, sliding ? "mg15_prefill_local" : "mg15_prefill_global",
+           B(qr, l->kc, l->vc, ctx), 4,
+           P(pos0, rows, l->slots, heads, kvh, c->sliding_window),
+           sliding ? 6u : 5u, heads / pack, up_div(rows, 16u), 1u, pack * 32u);
     }
 
     // Output gate: ctx = ctx * sigmoid(gate_a) (writes back to qr).
@@ -266,10 +269,17 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
          P(H, 1u, eps_pre, MG15_NORM_OFFSET, 0u, 0u, pos0), 7, 1u, rows, 1u,
          256u);
 
-    emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
-    emit_linear(&b, norm_h, l->mlp_up, ff_u, H, FF, rows);
-    emit(&b, "mg15_swiglu", B(ff_g, ff_u, ff_g), 3, P(rows * FF), 1,
-         up_div(rows * FF, 256u), 1u, 1u, 256u);
+    if (rows < 16u) {
+      emit_linear(&b, norm_h, l->mlp_gate, ff_g, H, FF, rows);
+      emit_linear(&b, norm_h, l->mlp_up, ff_u, H, FF, rows);
+      emit(&b, "mg15_swiglu", B(ff_g, ff_u, ff_g), 3, P(rows * FF), 1,
+           up_div(rows * FF, 256u), 1u, 1u, 256u);
+    } else {
+      emit(&b, "mg15_q4_swiglu",
+           B(norm_h, l->mlp_gate.packed, l->mlp_gate.scale, l->mlp_gate.offset,
+             ff_g, l->mlp_up.packed, l->mlp_up.scale, l->mlp_up.offset),
+           8, P(H, FF, rows), 3, FF / 32u, up_div(rows, 64u), 1u, 128u);
+    }
     emit_linear(&b, ff_g, l->mlp_down, norm_h, FF, H, rows);
 
     // Post-feedforward centered RMSNorm (post_norm_eps).
@@ -311,23 +321,12 @@ int mg15_graph_prime(mg15_graph *g, uint32_t chunk, qd_op *ops,
   uint32_t count = 0;
   if (mg15_graph_build(g, 0u, rows, 1, ops, max_ops, &count))
     return -1;
-  // Also reserve the largest decode partial buffer so plain decode never grows
-  // the scratch pool after open.
-  uint64_t best_partial = 0;
-  for (uint32_t m = 1u; m < 16u && m <= g->capacity; ++m) {
-    uint32_t mp = mg15_decode_parts(g->capacity, m, 0, g->cfg.sliding_window);
-    uint32_t lp = mg15_decode_parts(g->capacity, m, 1, g->cfg.sliding_window);
-    if (lp > mp)
-      mp = lp;
-    uint64_t need = (uint64_t)m * g->cfg.heads * mp * (g->cfg.head_dim + 2u) * 4u;
-    if (need > best_partial)
-      best_partial = need;
-  }
-  if (best_partial) {
-    qd_scratch_reset(&g->scratch);
-    alloc_buf(g, best_partial);
-    if (g->error[0])
+  // The attention partial and the per-row activations are simultaneously
+  // live for short batches. They also need the unfused up projection. Build
+  // each short shape at maximum context so the planner sees the same peak as
+  // the engine, including dimensions where a partial can reuse an activation.
+  for (uint32_t m = rows < 16u ? rows : 15u; m > 0; --m)
+    if (mg15_graph_build(g, g->capacity - m, m, 1, ops, max_ops, &count))
       return -1;
-  }
   return 0;
 }
