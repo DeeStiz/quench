@@ -118,7 +118,7 @@ typedef struct {
   // comments to a queued streaming client (0: none).
   uint32_t queue_depth;
   double queue_wait, queue_beat;
-  int adaptive_reasoning, step_reasoning, compact_tools, early_mark;
+  int adaptive_reasoning, step_reasoning, compact_tools, early_mark, defer_opencode;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
@@ -1727,8 +1727,11 @@ static int queue_tick(void *context, const sq_pass *p) {
   connection *c = w->c;
   if (!w->announced) {
     w->announced = 1;
-    say("queued %s: %u ahead, the running request (%s) is %.1f s old", w->client,
-        p->ahead, p->running, p->running_s);
+    if (p->running[0])
+      say("queued %s: %u ahead, the running request (%s) is %.1f s old", w->client,
+          p->ahead, p->running, p->running_s);
+    else
+      say("queued %s: %u ahead, waiting for foreground work", w->client, p->ahead);
   }
   if (gone(c))
     return 1;
@@ -1763,7 +1766,7 @@ static int queue_tick(void *context, const sq_pass *p) {
 // (sq_gate_leave when done) after pass->wait_s seconds. -1: it was refused
 // (and answered) or its client left.
 static int queue_enter(server *s, connection *c, const request *r, const char *user,
-                       int stream, sq_pass *pass) {
+                       int stream, int background, sq_pass *pass) {
   char label[SQ_LABEL], peer[INET_ADDRSTRLEN] = "";
   struct sockaddr_in from;
   socklen_t size = sizeof from;
@@ -1774,7 +1777,7 @@ static int queue_enter(server *s, connection *c, const request *r, const char *u
   sq_wait w = {.client = sq_client_id(user, r->authorization, r->user_agent, peer,
                                       label, sizeof label),
                .label = label, .max_wait_s = s->cfg->queue_wait, .poll_s = 0.1,
-               .tick = queue_tick, .context = &wait};
+               .tick = queue_tick, .context = &wait, .background = background};
   sq_result result = sq_gate_enter(&s->queue, &w, pass);
   if (result == SQ_RUN)
     return 0;
@@ -1823,8 +1826,11 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     return;
   }
   sq_pass pass;
+  int background = s->cfg->defer_opencode && requested && want_idx >= 0 &&
+                   s->cfg->models[want_idx].arch == QD_ARCH_MUSE_GLIMMER &&
+                   qc_opencode_background(body);
   if (queue_enter(s, c, r, json_string_value(json_object_get(body, "user")),
-                  json_is_true(json_object_get(body, "stream")), &pass)) {
+                  json_is_true(json_object_get(body, "stream")), background, &pass)) {
     json_decref(body);
     return;
   }
@@ -3073,7 +3079,7 @@ static void load_model(server *s, connection *c, const request *r) {
   }
   uint32_t target = (uint32_t)idx;
   // A switch takes its turn with the chat requests instead of passing them.
-  if (queue_enter(s, c, r, NULL, 0, &(sq_pass){0}))
+  if (queue_enter(s, c, r, NULL, 0, 0, &(sq_pass){0}))
     return;
   if (discovered && prepare_discovered(s, c, &entry, &target)) {
     sq_gate_leave(&s->queue);
@@ -3297,7 +3303,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--models-dir DIR] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--embedding-model [NAME=]FILE] [--embedding-lane-lib PATH] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
+          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--defer-opencode-background] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -3487,6 +3493,7 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--early-prefix-mark")) { cfg.early_mark = 1; continue; }
+    if (!strcmp(a, "--defer-opencode-background")) { cfg.defer_opencode = 1; continue; }
     if (!strcmp(a, "--compact-opencode-tools")) { cfg.compact_tools = 1; continue; }
     if (!strcmp(a, "--step-reasoning")) { cfg.step_reasoning = 1; continue; }
     if (!strcmp(a, "--adaptive-reasoning")) { cfg.adaptive_reasoning = 1; continue; }

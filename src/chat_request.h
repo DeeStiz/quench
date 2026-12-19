@@ -24,6 +24,10 @@ typedef void (*qc_output)(void *context, const char *text, size_t len);
 // Returns a request error before switching models or rendering the prompt.
 const char *qc_request_error(const json_t *body);
 
+// Recognize OpenCode v2 title and checkpoint envelopes. A match only
+// affects the order of requests when the server opts in.
+int qc_opencode_background(const json_t *body);
+
 // After qc_request_error succeeds, clamp the requested completion budget
 // to the advertised context length. Zero means the prompt fills the context.
 uint32_t qc_completion_limit(const json_t *body, uint32_t capacity,

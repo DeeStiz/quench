@@ -20,12 +20,28 @@ static void set_label(sq_request *r, const char *label) {
   snprintf(r->label, sizeof r->label, "%s", label ? label : "");
 }
 
-sq_result sq_submit(sq_queue *q, uint64_t client, const char *label,
-                    double now, uint64_t *ticket) {
+// Keep the ordinary round intact within each class. Bound the number
+// of times a new foreground request can pass a background request.
+enum { BACKGROUND_YIELDS = 16 };
+static const double idle_grace = 0.35;
+
+static void start_turn(sq_queue *q) {
+  for (uint32_t i = 0; i < q->waiting_count; ++i) {
+    if (q->waiting[i].client == q->running.client)
+      q->waiting[i].turn = SQ_HELD;
+    if (!q->running.yields && q->waiting[i].yields)
+      --q->waiting[i].yields;
+  }
+}
+
+static sq_result submit(sq_queue *q, uint64_t client, const char *label,
+                        double now, uint64_t *ticket, unsigned yields) {
   *ticket = 0;
-  if (!q->running.ticket && !q->waiting_count) {
+  // An idle queue can contain only requests in the grace interval.
+  if (!q->running.ticket && (!yields || !q->max_waiting)) {
     q->running = (sq_request){.ticket = ++q->next_ticket, .client = client, .since = now};
     set_label(&q->running, label);
+    start_turn(q);
     *ticket = q->running.ticket;
     q->last_wait_s = 0;
     ++q->served;
@@ -43,11 +59,24 @@ sq_result sq_submit(sq_queue *q, uint64_t client, const char *label,
       turn = q->waiting[i].turn;
   if (!turn)
     turn = q->running.ticket && q->running.client == client ? SQ_HELD : ++q->next_turn;
+  if (!q->running.ticket && !q->waiting_count)
+    q->idle_until = now + idle_grace;
   sq_request *r = &q->waiting[q->waiting_count++];
   *r = (sq_request){.ticket = ++q->next_ticket, .client = client, .turn = turn, .since = now};
+  r->yields = yields;
   set_label(r, label);
   *ticket = r->ticket;
   return SQ_WAIT;
+}
+
+sq_result sq_submit(sq_queue *q, uint64_t client, const char *label,
+                    double now, uint64_t *ticket) {
+  return submit(q, client, label, now, ticket, 0);
+}
+
+sq_result sq_defer(sq_queue *q, uint64_t client, const char *label,
+                   double now, uint64_t *ticket) {
+  return submit(q, client, label, now, ticket, BACKGROUND_YIELDS);
 }
 
 int sq_running(const sq_queue *q, uint64_t ticket) {
@@ -72,7 +101,10 @@ static void remove_at(sq_queue *q, uint32_t i) {
 static int next_index(const sq_queue *q) {
   int best = -1;
   for (uint32_t i = 0; i < q->waiting_count; ++i)
-    if (best < 0 || q->waiting[i].turn < q->waiting[best].turn)
+    if (best < 0 ||
+        (!q->waiting[i].yields && q->waiting[best].yields) ||
+        (!!q->waiting[i].yields == !!q->waiting[best].yields &&
+         q->waiting[i].turn < q->waiting[best].turn))
       best = (int)i;
   return best;
 }
@@ -95,11 +127,9 @@ uint32_t sq_ahead(const sq_queue *q, uint64_t ticket) {
     int pick = next_index(&copy);
     if (pick < 0 || copy.waiting[pick].ticket == ticket)
       return ahead;
-    uint64_t client = copy.waiting[pick].client;
+    copy.running = copy.waiting[pick];
     remove_at(&copy, (uint32_t)pick);
-    for (uint32_t i = 0; i < copy.waiting_count; ++i)
-      if (copy.waiting[i].client == client)
-        copy.waiting[i].turn = SQ_HELD;
+    start_turn(&copy);
     ++ahead;
   }
 }
@@ -122,6 +152,7 @@ uint64_t sq_finish(sq_queue *q, double now) {
   double held = now - q->running.since;
   if (held >= 0)
     q->service_s = q->service_s > 0 ? 0.75 * q->service_s + 0.25 * held : held;
+  q->idle_until = now + (q->running.yields ? 0.0 : idle_grace);
   q->running = (sq_request){0};
   // The client that ran rejoins the round behind everyone already waiting.
   for (uint32_t i = 0, rejoined = 0; i < q->waiting_count; ++i)
@@ -130,8 +161,14 @@ uint64_t sq_finish(sq_queue *q, double now) {
         ++q->next_turn;
       q->waiting[i].turn = q->next_turn;
     }
+  return sq_poll(q, now);
+}
+
+uint64_t sq_poll(sq_queue *q, double now) {
+  if (q->running.ticket)
+    return 0;
   int pick = next_index(q);
-  if (pick < 0)
+  if (pick < 0 || (q->waiting[pick].yields && now < q->idle_until))
     return 0;
   q->running = q->waiting[pick];
   remove_at(q, (uint32_t)pick);
@@ -142,9 +179,7 @@ uint64_t sq_finish(sq_queue *q, double now) {
   q->running.since = now;
   q->running.turn = 0;
   ++q->served;
-  for (uint32_t i = 0; i < q->waiting_count; ++i)
-    if (q->waiting[i].client == q->running.client)
-      q->waiting[i].turn = SQ_HELD;
+  start_turn(q);
   return q->running.ticket;
 }
 
@@ -274,7 +309,14 @@ sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
   pthread_mutex_lock(&g->mu);
   double start = mono_now(), now = start, counted = -1;
   uint64_t ticket;
-  sq_result r = sq_submit(&g->q, w->client, w->label, now, &ticket);
+  // A very short queue timeout cannot absorb the grace interval, even
+  // on an idle server. Preserve ordinary scheduling for that configuration.
+  // Compare in milliseconds so the 0.45 s boundary includes one 0.1 s poll.
+  int defer = w->background &&
+              (w->max_wait_s <= 0 || 1000 * w->max_wait_s > 1000 * idle_grace + 1000 * poll_s);
+  sq_result r = defer
+      ? sq_defer(&g->q, w->client, w->label, now, &ticket)
+      : sq_submit(&g->q, w->client, w->label, now, &ticket);
   if (r == SQ_FULL) {
     pass->waiting = g->q.waiting_count;
     pass->retry_after_s = sq_retry_after(&g->q);
@@ -314,6 +356,10 @@ sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
       pass->waiting = g->q.waiting_count;
       pass->retry_after_s = sq_retry_after(&g->q);
       break;
+    }
+    if (!g->q.running.ticket && sq_poll(&g->q, now)) {
+      pthread_cond_broadcast(&g->cv);
+      continue;
     }
     wait_for(g, left < poll_s ? left : poll_s);
     now = mono_now();
