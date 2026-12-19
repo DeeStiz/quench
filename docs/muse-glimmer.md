@@ -166,17 +166,25 @@ and draw again with the requested sampling settings. It never returns a
 cached answer.
 
 The server's `--park` and `--park-gib` bounds apply together. The engine skips
-histories shorter than 256 IDs and evicts the oldest snapshot first. A restore
-counts against the byte budget while in progress. A tight budget can therefore
-allow a restore without saving the outgoing conversation. Either limit set
-to zero disables host snapshots. Live prefix reuse still works.
+histories shorter than 256 IDs and evicts shallow checkpoints first, then the
+oldest remaining snapshot. A restore counts against the byte budget while
+in progress. A tight budget can therefore allow a restore without saving
+the outgoing conversation. Either limit set to zero disables host snapshots.
+Live prefix reuse still works.
 
 With `--early-prefix-mark` and parking enabled, a prompt longer than 4,096
 IDs that reuses fewer than 4,096 can save the last complete chunk strictly
 before the end and no later than 12,288. A short title request can therefore
 precede the chat. This retains shared instructions when the tail of a long
 prompt changes. It does not split a batch or displace an existing chat.
-Explicit test splits disable the checkpoint.
+
+Two projects may share only the beginning of the OpenCode instructions.
+If the main checkpoint falls at or after 8,192 and reuse falls below
+2,048, Quench also tries to save the first chunk ending at or beyond
+2,048. This earlier checkpoint uses spare space only. It yields to chats
+and deeper checkpoints. Quench skips a shallow restore if keeping it
+in memory during the swap would crowd out a chat or deeper checkpoint
+that would otherwise fit. Explicit test splits disable both checkpoints.
 
 Run `make muse-glimmer-park-test` for synthetic ring, branch and budget tests.
 After building the two CLIs and metallib below, use the exclusive GPU window
