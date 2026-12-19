@@ -1,6 +1,6 @@
 # Current implementation and performance
 
-December 18, 2026 · [Supported models](runtime.md#running-a-model) · [Gemma 4](google-models.md) · [Mistral 5 NemoChonk](nemochonk.md) · Qwen4 performance baseline [#179](engine-audit.md#launchagent-verification) · 48 GiB M5 Max
+December 19, 2026 · [Supported models](runtime.md#running-a-model) · [Gemma 4](google-models.md) · [Mistral 5 NemoChonk](nemochonk.md) · Qwen4 performance baseline [#179](engine-audit.md#launchagent-verification) · 48 GiB M5 Max
 
 **The loaded Qwen4 service met the 12 s cold tool target.** The [matched test](#current-performance) took 11.457 s at the median. The [strict task score](engine-audit.md#task-results) was unchanged overall. BF16 KV costs more memory and passed a long-input accuracy check that NVFP4 missed.
 
@@ -10,6 +10,7 @@ December 18, 2026 · [Supported models](runtime.md#running-a-model) · [Gemma 4]
 
 | Path | Implementation and evidence |
 | --- | --- |
+| [Muse Glimmer 1.5 INT4](muse-glimmer.md) | Text chat and tools with BF16 KV. For slow OpenCode sessions, see [xhigh workload measurements](muse-glimmer.md#december-19-xhigh-workload) and [resuming a chat after compaction](muse-glimmer.md#conversation-reuse). |
 | Qwen4 oQ4 | Fixed-token generation and chat with [inline image support](server.md#image-input) on the 48 GiB M5 Max. The original and [Swift](swift-qwen4.md) use the same adapter. [Greedy verification](qwen4-verification.md) matched the corresponding plain runs through 256 IDs at DFlash2 ceilings of four, six and eight on the tested fixtures. |
 | [Qwen4 oQh v2](trellis.md) | Native packed trellis inference on the Jundot 35B-A3B oQ3h and oQ4h exports. [Tiled prefill](trellis.md#matched-first-id-results) cut median first-ID time from 11.53 to 7.93 s on oQ3h and 17.63 to 8.21 s on oQ4h at 6,184 input IDs. The primary remains abliterated oQ4. |
 | [Qwen4 mlx-lm text](qwen4.md#mlx-lm-text-exports) | `Qwen4-35B-A3B-4bit-text` loads directly, without an MTP head or vision tower. All five greedy cases matched the pinned mlx-lm reference through the first stop or output limit. Forced continuation after the Python answer differed at ID 21 of 24. |

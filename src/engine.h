@@ -132,6 +132,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 //
 // With park_count, a request that would overwrite another conversation
 // saves its deepest state. Resuming it restores that state (QD_REUSE_PARKED).
+// Glimmer preserves BF16 rings with their write positions and prompt logits.
 // Qwen4 reserves host space for the full cache and copies complete pages
 // only when an incoming request could overwrite them.
 // Qwen4 can also restore a parked prompt exactly when the byte budget

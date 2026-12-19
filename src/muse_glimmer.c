@@ -3,7 +3,7 @@
 //
 // Text only, BF16 KV cache (linear for global NoPE layers, ring-buffered for
 // sliding-window RoPE layers). Supports fixed-token greedy generation, seeded
-// server sampling (qs_sampler), exact retry and ring-safe live prefix reuse.
+// server sampling (qs_sampler), exact retry and ring-safe live and parked reuse.
 // Vision and DFlash-2 speculative decoding are separate follow-ups.
 #include "adapter.h"
 #include "checkpoint.h"
@@ -11,6 +11,7 @@
 #include "logit_sampler.h"
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_graph.h"
+#include "muse_glimmer_park.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,10 +46,8 @@ typedef struct {
   qs_sampler *sampler;
   mg15_graph g;
   uint32_t chunk;
-  uint32_t valid, written;
-  uint32_t saved_count, saved_token;
-  uint32_t *history;
-  uint16_t *saved_logits;
+  mg15_state state;
+  mg15_park *park;
   uint32_t tap_buf;
   int opened, failed;
   double bind_s, prewarm_s, gpu_seconds;
@@ -166,12 +165,12 @@ static int alloc_state(mg15_engine *e) {
     l->vc = (uint32_t)vc;
   }
 
-  e->history = calloc(g->capacity, sizeof *e->history);
-  e->saved_logits = calloc(c->vocab, sizeof *e->saved_logits);
+  e->state.history = calloc(g->capacity, sizeof *e->state.history);
+  e->state.saved_logits = calloc(c->vocab, sizeof *e->state.saved_logits);
   e->chunk_s = calloc(g->capacity, sizeof *e->chunk_s);
   e->ops = calloc(MG15_MAX_OPS, sizeof *e->ops);
   e->plan = calloc(MG15_MAX_OPS, sizeof *e->plan);
-  if (!e->history || !e->saved_logits || !e->chunk_s || !e->ops || !e->plan)
+  if (!e->state.history || !e->state.saved_logits || !e->chunk_s || !e->ops || !e->plan)
     return EFAIL(e, "out of memory allocating Muse Glimmer state");
   return 0;
 }
@@ -180,8 +179,8 @@ static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
                     uint32_t rows, int want_logits) {
   if (e->failed)
     return -1;
-  if (pos0 + rows > e->written)
-    e->written = pos0 + rows;
+  if (pos0 + rows > e->state.written)
+    e->state.written = pos0 + rows;
   memcpy(stage_data(e->g.io_ids), ids, (size_t)rows * sizeof *ids);
   uint32_t count = 0;
   if (mg15_graph_build(&e->g, pos0, rows, want_logits, e->ops, MG15_MAX_OPS,
@@ -214,45 +213,30 @@ static int run_step(mg15_engine *e, const uint32_t *ids, uint32_t pos0,
   return 0;
 }
 
-static uint32_t ring_slots(const mg15_engine *e) {
-  uint32_t s = e->g.capacity;
-  for (uint32_t i = 0; i < e->g.cfg.layers; ++i)
-    if (e->g.cfg.is_sliding[i] && e->g.layers[i].slots < s)
-      s = e->g.layers[i].slots;
-  return s;
-}
-
 static uint32_t match_prefix(mg15_engine *e, const qd_engine_request *q,
                              qd_engine_result *r) {
-  if (!q->reuse || !e->valid)
+  if (!q->reuse)
     return 0;
-  uint32_t shared = 0;
-  while (shared < q->count && shared < e->valid &&
-         e->history[shared] == q->ids[shared])
-    ++shared;
-  r->shared = shared;
-  int exact = shared == q->count && e->saved_count == q->count;
-  uint32_t n = shared - (uint32_t)(shared == q->count && !exact);
-  uint32_t win = e->g.cfg.sliding_window;
-  uint32_t earliest = n >= win ? n - win + 1u : 0u;
-  uint32_t slots = ring_slots(e);
-  if (!n || earliest + slots < e->written)
-    return 0;
-  if (exact) {
-    memcpy(stage_data(e->g.logits), e->saved_logits,
-           (size_t)e->g.cfg.vocab * 2u);
-    *(uint32_t *)stage_data(e->g.token) = e->saved_token;
+  double start = now();
+  mg15_match m = mg15_park_select(e->park, &e->g, &e->state, q->ids, q->count);
+  if (e->park)
+    r->park_s += now() - start;
+  r->shared = m.shared;
+  if (m.exact) {
+    memcpy(stage_data(e->g.logits), e->state.saved_logits, (size_t)e->g.cfg.vocab * 2u);
+    *(uint32_t *)stage_data(e->g.token) = e->state.saved_token;
   }
-  r->reuse_source = exact ? QD_REUSE_EXACT : QD_REUSE_LIVE;
-  r->reused = n;
-  return n;
+  r->reuse_source = m.parked ? QD_REUSE_PARKED : m.exact ? QD_REUSE_EXACT
+                    : m.reused ? QD_REUSE_LIVE : QD_REUSE_NONE;
+  r->reused = m.reused;
+  return m.reused;
 }
 
 static void reset_state(mg15_engine *e) {
-  e->valid = 0;
-  e->written = 0;
-  e->saved_count = 0;
-  e->saved_token = 0;
+  e->state.valid = 0;
+  e->state.written = 0;
+  e->state.saved_count = 0;
+  e->state.saved_token = 0;
 }
 
 static int run_request(mg15_engine *e, const qd_engine_request *q,
@@ -275,16 +259,26 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   uint32_t reused = match_prefix(e, q, r);
   if (!reused)
     reset_state(e);
-  else if (reused < e->valid)
-    e->valid = reused;
+  else if (reused < e->state.valid)
+    e->state.valid = reused;
   if (reused < q->count)
-    e->saved_count = 0;
+    e->state.saved_count = 0;
   r->reset_s = now() - t0;
 
   uint32_t chunks = 0;
   if (reused < q->count) {
     uint32_t pos = reused;
     uint32_t split_i = 0;
+    // Checkpoint only existing prefill boundaries, never split a Metal batch.
+    // Keep the prefix before the changing tools and task-specific tail.
+    uint32_t mark = 0;
+    // OpenCode may send a short title request before the chat. Preserve the
+    // mark even if a small part of that wrapper already matched.
+    if (e->park && q->reuse && q->early_mark && reused < 4096u &&
+        !q->split_count && q->count > 4096u) {
+      uint32_t limit = q->count - 1u < 12288u ? q->count - 1u : 12288u;
+      mark = reused + (limit - reused) / e->chunk * e->chunk;
+    }
     while (pos < q->count) {
       uint32_t left = q->count - pos;
       uint32_t step = left < e->chunk ? left : e->chunk;
@@ -302,17 +296,24 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       if (run_step(e, q->ids + pos, pos, step, last))
         return -1;
       e->chunk_s[chunks++] = now() - tc;
-      memcpy(e->history + pos, q->ids + pos, (size_t)step * sizeof *q->ids);
+      memcpy(e->state.history + pos, q->ids + pos, (size_t)step * sizeof *q->ids);
       pos += step;
-      e->valid = pos;
+      e->state.valid = pos;
+      if (pos == mark) {
+        double tp = now();
+        mg15_park_mark(e->park, &e->state);
+        r->park_s += now() - tp;
+      }
       if (q->prefill_progress && q->prefill_progress(q->context, pos, q->count))
         return EFAIL(e, "request cancelled");
     }
-    e->saved_count = q->count;
-    e->saved_token = *(const uint32_t *)stage_data(e->g.token);
-    memcpy(e->saved_logits, stage_data(e->g.logits),
+    e->state.saved_count = q->count;
+    e->state.saved_token = *(const uint32_t *)stage_data(e->g.token);
+    memcpy(e->state.saved_logits, stage_data(e->g.logits),
            (size_t)e->g.cfg.vocab * 2u);
   }
+  r->parked = mg15_park_count(e->park);
+  r->parked_bytes = mg15_park_bytes(e->park);
   r->chunks = chunks;
   r->chunk_seconds = e->chunk_s;
 
@@ -345,12 +346,12 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       qs_record(e->sampler, tok);
     if (stop || step + 1u == q->max_tokens)
       break;
-    // Note: advancing past `pos` invalidates saved_logits at q->count.
-    e->saved_count = 0;
+    // Retain the prompt scores for exact retries. The ring high-water
+    // check still applies after advancing beyond the saved position.
     if (run_step(e, &tok, pos, 1u, 1))
       return -1;
-    e->history[pos++] = tok;
-    e->valid = pos;
+    e->state.history[pos++] = tok;
+    e->state.valid = pos;
   }
   double t_end = now();
   r->first_id_s = first_id_s >= 0.0 ? first_id_s : (t_end - t0);
@@ -418,13 +419,14 @@ static void mg15_close(qd_adapter *a) {
   mg15_engine *e = (mg15_engine *)a;
   if (!e)
     return;
+  mg15_park_close(e->park);
   qs_close(e->sampler);
   qd_weights_free(e->weights);
   if (e->opened)
     stage_close();
   qd_scratch_free(&e->g.scratch);
-  free(e->history);
-  free(e->saved_logits);
+  free(e->state.history);
+  free(e->state.saved_logits);
   free(e->chunk_s);
   free(e->ops);
   free(e->plan);
@@ -504,6 +506,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     mg15_close((qd_adapter *)e);
     return NULL;
   }
+  e->park = mg15_park_open(&e->g, stage_data, options->park_count, options->park_bytes);
   e->bind_s = now() - t0;
 
   if (mg15_graph_prime(&e->g, e->chunk, e->ops, MG15_MAX_OPS)) {

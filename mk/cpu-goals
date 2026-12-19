@@ -84,5 +84,6 @@ api-anthropic-test
 anthropic-http-test
 park-store-test
 muse-glimmer-config-test
+muse-glimmer-park-test
 muse-glimmer-tokenizer-test
 muse-glimmer-chat-test
