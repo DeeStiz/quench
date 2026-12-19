@@ -18,6 +18,9 @@ int main(void) {
     assert(by_arch->media_label && by_arch->media_label[0]);
     assert(by_arch->default_chunk >= 1024);
     assert(by_arch->default_capacity == 65536);
+    // Every adapter reports progress and honours cancellation between
+    // prefill chunks (qd_engine_request.prefill_progress).
+    assert(by_arch->prefill_progress_sse);
   }
 
   // 2. Fallback for unknown values is non-NULL and conservative.
@@ -25,7 +28,8 @@ int main(void) {
   assert(unk == qd_provider_policy_for_arch((qd_arch)999));
   assert(unk->arch == QD_ARCH_UNKNOWN);
   assert(!qd_policy_has(unk, QD_CAP_NVFP4) && !qd_policy_has(unk, QD_CAP_DFLASH) &&
-         !qd_policy_has(unk, QD_CAP_REUSE) && !unk->auto_drafts);
+         !qd_policy_has(unk, QD_CAP_REUSE) && !unk->auto_drafts &&
+         !unk->prefill_progress_sse);
 
   // 3. Key per-provider invariants preserved from server_main.c:
   const qd_provider_policy *q4 = qd_provider_policy_for_arch(QD_ARCH_QWEN4);

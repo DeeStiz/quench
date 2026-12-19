@@ -1382,6 +1382,20 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
         return -1;
       e->chunk_s[c] = now() - tc0;
       done += e->chunks[c];
+      if (!last && q->prefill_progress &&
+          q->prefill_progress(q->context, done, count)) {
+        // The live sequence now ends inside this prompt and is discarded.
+        // Snapshots up to the reused prefix and parked copies stay valid.
+        r->chunks = c + 1;
+        r->chunk_seconds = e->chunk_s;
+        ink_park_record_live(&e->park, q->ids, count, NULL, 0, e->pos);
+        r->variants = qd_graph_cache_count(&e->cache);
+        r->evictions = (uint32_t)e->cache.evictions;
+        r->scratch_bytes = e->g.scratch.bytes;
+        r->parked_bytes = ink_park_total(&e->park, &r->parked);
+        e->failed = 0;
+        return 0;
+      }
     }
     r->chunk_seconds = e->chunk_s;
     const uint16_t *logits = stage_data(e->g.logits_buf);
