@@ -141,6 +141,11 @@ src/api_anthropic.c
 src/api_anthropic.h
 tests/api_anthropic_test.c
 mk/api_anthropic.mk
+# Both chat endpoints use the same stop matcher.
+mk/chat_request.mk
+src/chat_request.c
+src/chat_request.h
+tests/chat_request_test.c
 # Pure-C23 F_NOCACHE persistent SSD parking/prefix blob store and its CPU test.
 src/park_store.c
 src/park_store.h
