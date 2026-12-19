@@ -153,7 +153,25 @@ On the same M5 Max, measure base-only decoding, the prior head, and the refreshe
 
 ## Where to optimize
 
-Start with the [Quench prefill profile](engine-audit.md#prefill-profile) and [tested alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace. Recheck their cost on the current precision and request before using them to predict gains.
+Start with the [speedup candidates](speedup-candidates.md), the [Quench prefill profile](engine-audit.md#prefill-profile) and [tested alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace, before the native engine existed. Recheck their cost on the current precision and request before using them to predict gains.
+
+Several items in the list below now have a recorded outcome. Read the result before repeating one.
+
+| Item below | Outcome |
+| --- | --- |
+| Token-grouped 4-bit `gather_qmm` with fused SwiGLU | Done: [fused gate, up and SwiGLU](speed-experiments.md#initial-measurements-on-the-48-gib-m5-max), [row gather](adapter-qualification.md#qwen4-expert-row-gather), [narrow tiles](adapter-qualification.md#narrow-q4-expert-tiles) |
+| Last-layer prefill row pruning | Done for intermediate chunks on the DFlash2 path. No sustained speedup was established ([intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks)). |
+| Larger prefill chunks | Rejected: 4,096 rows was slower at 65,536 IDs and changed output IDs ([prefill and tool latency](adapter-qualification.md#qwen4-prefill-and-tool-latency)). |
+| MTP with three speculative tokens | Rejected: depth two is the default ([generation trials](experiments.md#qwen4-generation)). |
+| DFlash2 block drafting | Done ([draft methods](engine-audit.md#draft-methods)). |
+| Fused Metal top-k and top-p verify sampling | Done: the batched GPU top-k path ([chat server](current-status.md#buildquench-server-chat-server)). |
+| Overlapping PLE staging beside layer 0 | Low value: about 0.2 ms of GPU work precedes the read. Concurrent row reads were done instead ([decode profile](decode-profile.md#concurrent-ple-row-reads)). |
+| Low-dispatch and fused decode launches | Low value where only dispatches are removed ([decode profile](decode-profile.md#what-this-implies)). |
+| Shared and routed MoE fusion, skinny verify products | Partly tested: [Q4 and Q8 alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the current dispatch. |
+| `MADV_WILLNEED` read-ahead | Slowed a Qwen4 model switch ([trial](adapter-qualification.md#switch-read-ahead-trial)) and was dropped for idle Qwen3-TTS requests ([pinned weights](qwen3-tts.md#idle-requests-and-pinned-weights)). `mincore()` recovery has no recorded run. |
+| NVFP4 KV as a capacity tier | Done. BF16 is the tested primary's choice after the [precision sweep](engine-audit.md#precision-choice). |
+
+`QxA8` activations, the FP8 indexer cache, SSD KV spill, idle release and the oQ6 checks have no recorded Quench run.
 
 - **Long prompt.** In the earlier 64K trace, the GPU was active for about 92% of the 13.84-second first-token window, with routed experts, Gated DeltaNet, and sparse attention ahead of the embedding lookup. Target clean-room Metal 4 / MPP optimizations across all hot prefill stages: token-grouped 4-bit and **6-bit** affine `gather_qmm` with fused SwiGLU (using the router arithmetic captured in Step 0), column-first multi-row-tile walks on a fixed-width grid, tensor-unit QSA block scoring, inverse-norm hyper-connection prefill (eliminating full-stream DRAM round-trips), **last-layer prefill row pruning** (computing only KV for non-final prompt rows on layer 39), and **evenly split larger prefill chunks `C`** where tighter native scratch arenas increase tokens per expert (`C × 8 / 256`). Measure routing and scatter costs, GPU time, wired memory, and end-to-end latency at matched 16-bit/BF16 activation precision. Benchmark any register-decoded **QxA8** INT8-activation prefill mode strictly as a separate precision tier across both 4K and 64K prompts alongside quality checks.
 - **Generation.** Compare non-speculative decoding first, then measure built-in MTP (including `num_speculative_tokens = 3` and `index_share_for_mtp_iteration` parity/speedup) and optional **DFlash2** block drafting (verifying `next_layer_mix` capture acceptance rate) with matched sampling and verification settings. Report accepted output tokens per second, draft acceptance, and verify time. Test 1–2-row register column-tile GEMV, low-dispatch/fused decode launches (`M = 1..4`), skinny tensor-op verify GEMMs (`M = 9..48`), bit-identical hyper-connection dispatch reductions (folding combines into the next norm and `low` into down-projections), overlapping PLE staging beside Layer 0, 1-launch M5+ GDN verify with separate narrow 8-row vs. 16-row tree-verify kernels, single-GEMM multi-row QSA verify scoring, fused Metal top-k/top-p verify sampling, streaming token 0 before draft init, host-only rollback metadata, shared + routed MoE fusion, and multi-turn reply-state folding (GDN + PLE + QSA pending keys).
