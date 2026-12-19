@@ -417,3 +417,55 @@ and 2,048-row chunk sizes. Every next ID and all 202,048 logits for each
 extension matched. A mask test filled unused key and value slots with
 NaNs. All 19 shapes matched the reference byte for byte, including
 wrapping and partially filled rings.
+
+## Last layer during prefill
+
+Each intermediate chunk needs the last layer's keys and values for the
+next chunk. Once the engine has written them it can skip the queries,
+gate, attention and MLP for that layer. The final chunk also needs the
+last token's logits. For 1,024 through 2,048 rows, move the last 64 to
+127 rows to the front of the scratch buffers before the last attention.
+Dropping a multiple of 64 keeps the same tile boundaries. Attention uses
+the original positions. The assistant always receives every input row.
+Layer inspection keeps the full graph.
+
+A private probe started at a9d41e3 and ran each of the 26 prompt chunks
+four times in rotating order, toggling each change independently. The
+two runs with each setting give two observations per chunk. For each
+layer the probe compared every new BF16 key and value, including wrapped
+writes in the target and assistant. It also compared the full final
+logits. All 1,475,989,248 values per path matched.
+
+| Work changed | Input IDs | Mean GPU time before | Mean GPU time after | Chunks faster |
+| --- | ---: | ---: | ---: | ---: |
+| Intermediate chunks | 28,672 | 38.844 s | 37.922 s | 12 of 14 |
+| Large final chunks | 7,470 | 12.211 s | 11.899 s | 4 of 5 |
+
+The other seven final chunks were too small for compaction. The two
+changes together saved about 1.23 s of GPU work on the affected chunks.
+On this path they leave the decode graph unchanged.
+
+Six fresh processes replayed the conversation in the order below.
+Each matched all 5,089 target draws, all reuse lengths and 3,177 of
+4,597 proposals accepted. Peak process footprint reached 3.34 GiB.
+Thermal state reached fair, memory pressure stayed normal and there
+were no new swapouts.
+
+| Build | Sum to first ID (s) | Decode (s) | Decode IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 53.51 | 96.53 | 52.59 | 133.35 | 150.09 |
+| Intermediate only | 60.99 | 107.47 | 47.24 | 150.88 | 168.51 |
+| Both | 61.38 | 108.33 | 46.87 | 152.09 | 169.75 |
+| Both | 58.20 | 103.84 | 48.89 | 144.71 | 162.07 |
+| Intermediate only | 62.00 | 109.46 | 46.38 | 153.72 | 171.51 |
+| Reference | 63.37 | 108.73 | 46.69 | 154.49 | 172.14 |
+
+The first process in each order finished fastest. The reference alone
+varied by 22.05 s overall. These totals cannot resolve the smaller gain
+visible in the paired GPU measurements.
+
+The separate extension test matched all 202,048 BF16 logits and the
+next ID on 27 turns each at chunk sizes 256 and 2,048. The short GPU
+test matched all 316 transitions at every verification cap from two
+through eight. The xhigh HTTP test matched the plain decoder's stream,
+tool round trip and usage.

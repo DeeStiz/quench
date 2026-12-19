@@ -207,7 +207,8 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   uint32_t n = 0;
   // Test the prefill threshold, partial and exact 32-row tiles, and a
   // full chunk. The assistant also appends five pairs of K/V projections.
-  static const uint32_t sizes[] = {16, 1023, 1024, 1025, 1055, 1056, 2048};
+  static const uint32_t sizes[] = {16, 1023, 1024, 1025, 1055, 1056, 1087, 1088, 2048};
+  g.tap = 4096u; // Full-layer inspection retains every projection.
   for (size_t t = 0; t < sizeof sizes / sizeof sizes[0]; ++t) {
     uint32_t rows = sizes[t];
     assert(!mg15_graph_build(&g, 32019u, rows, 1, ops, MG15_MAX_OPS, &n));
@@ -244,6 +245,42 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(direct == (rows < 1024u ? 0u : expected));
     assert(fused + gate_staged == g.cfg.layers);
     assert(direct + staged == expected + g.cfg.layers + 1u);
+  }
+  // Only the final output tile may shrink. The target and assistant
+  // append every prompt row, including intermediate chunks with no logits.
+  g.tap = 0;
+  for (size_t t = 0; t < sizeof sizes / sizeof sizes[0]; ++t) {
+    uint32_t rows = sizes[t];
+    for (int logits = 0; logits <= 1; ++logits) {
+      assert(!mg15_graph_build(&g, 2305u, rows, logits, ops, MG15_MAX_OPS, &n));
+      assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+      uint32_t keep = rows >= 1024u ? 64u + rows % 64u : rows;
+      uint32_t appends = 0, copies = 0, attn = 0, taps = 0, outputs = 0;
+      for (uint32_t j = 0; j < n; ++j) {
+        const qd_op *op = &ops[j];
+        if (!strcmp(op->kernel, "mg15_draft_tap")) {
+          assert(op->groups[1] == rows);
+          ++taps;
+        } else if (!strcmp(op->kernel, "mg15_kv_append")) {
+          assert(op->params[1] == rows && op->params[2] == 2305u);
+          ++appends;
+        } else if (!strcmp(op->kernel, "mg15_copy_row") && op->buffers[0] == op->buffers[1]) {
+          uint32_t dim = copies ? MGDF_Q : MGDF_H;
+          assert(op->params[0] == keep * dim && op->params[1] == (rows - keep) * dim);
+          assert(op->params[2] == 0 && op->params[1] >= op->params[0]);
+          ++copies;
+        } else if (!strncmp(op->kernel, "mg15_prefill_", 13)) {
+          uint32_t m = ++attn == g.cfg.layers ? keep : rows;
+          assert(op->params[0] == 2305u + rows - m && op->params[1] == m);
+          assert(op->groups[1] == (m + 15u) / 16u);
+        } else if (!strcmp(op->kernel, "mg15_argmax")) {
+          ++outputs;
+        }
+      }
+      assert(appends == g.cfg.layers + MGDF_LAYERS && taps == MGDF_TAPS);
+      assert(copies == (logits && keep < rows ? 3u : 0u));
+      assert(attn == g.cfg.layers - !logits && outputs == (uint32_t)logits);
+    }
   }
   for (uint32_t rows = 2; rows <= MGDF_MAX_VERIFY; ++rows) {
     assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
