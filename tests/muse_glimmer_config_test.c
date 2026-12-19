@@ -205,6 +205,46 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   uint64_t primed = g.scratch.bytes;
   assert(primed > 0);
   uint32_t n = 0;
+  // Test the prefill threshold, partial and exact 32-row tiles, and a
+  // full chunk. The assistant also appends five pairs of K/V projections.
+  static const uint32_t sizes[] = {16, 1023, 1024, 1025, 1055, 1056, 2048};
+  for (size_t t = 0; t < sizeof sizes / sizeof sizes[0]; ++t) {
+    uint32_t rows = sizes[t];
+    assert(!mg15_graph_build(&g, 32019u, rows, 1, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+    uint32_t fused = 0, direct = 0, staged = 0, gate_staged = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const qd_op *op = &ops[i];
+      uint32_t k = op->params[0], channels = op->params[1];
+      int gate = !strcmp(op->kernel, "mg15_direct_swiglu");
+      if (gate || !strcmp(op->kernel, "mg15_direct_q4")) {
+        assert(k == MGDF_H || (k == MGDF_Q && channels == MGDF_H));
+        assert(op->params[2] == rows && op->count == (gate ? 8u : 5u));
+        assert(op->groups[0] * (gate ? 32u : 64u) == channels);
+        assert(op->groups[1] == (rows + 31u) / 32u);
+        assert(op->groups[2] == 1u && op->width == 64u);
+        if (gate) {
+          assert(channels == MGDF_FF);
+          ++fused;
+        } else {
+          ++direct;
+        }
+      } else if (!strcmp(op->kernel, "mg15_q4_staged")) {
+        if (rows >= 1024u) {
+          assert(k == MGDF_FF || k == MGDF_TAPS * MGDF_H);
+          assert(channels == MGDF_H && op->width == 128u);
+        }
+        ++staged;
+      } else if (!strcmp(op->kernel, "mg15_q4_swiglu")) {
+        ++gate_staged;
+      }
+    }
+    uint32_t expected = 5u * g.cfg.layers + 2u * MGDF_LAYERS;
+    assert(fused == (rows < 1024u ? 0u : g.cfg.layers));
+    assert(direct == (rows < 1024u ? 0u : expected));
+    assert(fused + gate_staged == g.cfg.layers);
+    assert(direct + staged == expected + g.cfg.layers + 1u);
+  }
   for (uint32_t rows = 2; rows <= MGDF_MAX_VERIFY; ++rows) {
     assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));

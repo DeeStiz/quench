@@ -25,7 +25,9 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_q4_matvec", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_swiglu", 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
+    {"mg15_direct_swiglu", 8, BIT(4), BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
     {"mg15_q4_staged", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_direct_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_residual_norm", 4, BIT(0) | BIT(1), BIT(2) | BIT(3)},
     {"mg15_norm_rope", 3, BIT(2), BIT(1)},
     {"mg15_kv_append", 4, BIT(2) | BIT(3), 0},
@@ -47,6 +49,7 @@ static const qd_signature k_mg15_sigs[] = {
 
 static const char *const k_mg15_kernels[] = {
     "mg15_q4_embed",        "mg15_q4_matvec",        "mg15_q4_matvec_m1",
+    "mg15_direct_q4",       "mg15_direct_swiglu",
     "mg15_q4_staged",       "mg15_norm_rope",        "mg15_kv_append",
     "mg15_local_gqa_parts", "mg15_global_gqa_parts", "mg15_attn_merge",
     "mg15_residual_norm",
@@ -160,6 +163,18 @@ static uint32_t alloc_buf(mg15_graph *g, uint64_t bytes) {
 #define B(...) ((uint32_t[]){__VA_ARGS__})
 #define P(...) ((uint32_t[]){__VA_ARGS__})
 
+// Keep the staged kernel for shorter prompts and wide reductions.
+// These long-prompt shapes have complete 256-weight groups, full
+// column tiles and 32-bit element indices.
+static int direct_q4(uint32_t k, uint32_t n, uint32_t m) {
+  if (m < 1024u || m > 2048u)
+    return 0;
+  if (k == MGDF_Q && n == MGDF_H)
+    return 1;
+  return k == MGDF_H && (n == MGDF_Q || n == 2u * MG15_HEAD_DIM ||
+                         n == MGDF_KV || n == MGDF_FF);
+}
+
 static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
                         uint32_t k, uint32_t n, uint32_t m) {
   if (m == 1u) {
@@ -183,6 +198,9 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
   } else if (m < 16u) {
     emit(b, "mg15_q4_matvec", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, up_div(n, 4u), 1u, 1u, 128u);
+  } else if (direct_q4(k, n, m)) {
+    emit(b, "mg15_direct_q4", B(x, w.packed, w.scale, w.offset, y), 5,
+         P(k, n, m), 3, n / 64u, up_div(m, 32u), 1u, 64u);
   } else {
     emit(b, "mg15_q4_staged", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, n / 64u, up_div(m, 64u), 1u, 128u);
@@ -498,10 +516,12 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
       emit(&b, "mg15_swiglu", B(ff_g, ff_u, ff_g), 3, P(rows * FF), 1,
            up_div(rows * FF, 256u), 1u, 1u, 256u);
     } else {
-      emit(&b, "mg15_q4_swiglu",
+      int direct = direct_q4(H, FF, rows);
+      emit(&b, direct ? "mg15_direct_swiglu" : "mg15_q4_swiglu",
            B(norm_h, l->mlp_gate.packed, l->mlp_gate.scale, l->mlp_gate.offset,
              ff_g, l->mlp_up.packed, l->mlp_up.scale, l->mlp_up.offset),
-           8, P(H, FF, rows), 3, FF / 32u, up_div(rows, 64u), 1u, 128u);
+           8, P(H, FF, rows), 3, FF / 32u, up_div(rows, direct ? 32u : 64u),
+           1u, direct ? 64u : 128u);
     }
     emit_linear(&b, ff_g, l->mlp_down, norm_h, FF, H, rows);
 

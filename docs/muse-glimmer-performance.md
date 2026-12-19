@@ -363,3 +363,57 @@ with this assistant. Observed Metal allocation and wired bytes were
 unavailable in the replay. The HTTP test also checked xhigh streaming,
 a tool round trip and token counts. With row limits two through eight
 the GPU test matched 316 transitions per limit against plain decoding.
+
+## Prefill projections and visible attention tiles
+
+For batches of 1,024 through 2,048 tokens, a SIMD group now computes two
+16-by-32 tiles directly from the packed weights on selected projections.
+Gate and up share each tile. The SwiGLU keeps its original BF16 rounding
+points. Shorter batches, longer batches and the reduction over 19,968
+channels keep their earlier paths. Attention uses a separate softmax
+update when all 16 queries can see all 32 keys. Boundary tiles retain the
+causal and sliding masks.
+
+The comparison starts at 8232bfd. Each of the 26 recorded prompt batches
+ran on all four paths in rotating order. The test compared all hidden
+rows on 14 intermediate chunks and the final vocabulary scores on the
+other 12. All 193,265,408 BF16 values matched.
+
+| Change | Sum of prefill GPU times (s) | Median saving per batch | Faster batches out of 26 |
+| --- | ---: | ---: | ---: |
+| Reference | 62.579 | — | — |
+| Attention only | 61.681 | 0.87% | 19 |
+| Direct projections only | 61.419 | 1.61% | 20 |
+| Both | 60.943 | 2.20% | 19 |
+
+Among the 19 batches large enough to use the direct projections, the
+combined change saved a median 2.50%. The assistant shares both kernels.
+A second diagnostic checked all 1,528,089,024 BF16 assistant scores across
+1,895 batches. All matched. Assistant GPU time went from 12.161 to 12.134 s.
+
+The following fresh processes ran between the extra reference launches
+in the [short-batch test](#distributing-short-verification-batches).
+“Layout only” is 8232bfd. The second group ran in reverse order.
+
+| Build | Sum to first ID (s) | Decode (s) | Decode IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Layout only | 64.19 | 107.52 | 47.22 | 154.20 | 171.76 |
+| Direct projections | 63.16 | 107.81 | 47.09 | 153.25 | 171.01 |
+| Both | 62.62 | 108.11 | 46.96 | 152.83 | 170.77 |
+| Both | 59.49 | 103.72 | 48.95 | 145.94 | 163.26 |
+| Direct projections | 62.64 | 107.77 | 47.11 | 152.93 | 170.46 |
+| Layout only | 64.28 | 107.95 | 47.03 | 154.76 | 172.27 |
+
+Time to first ID summed across the conversation fell in both orders.
+The 163.26 s run also had faster decode. The paired prefill timings
+above give a better estimate of the saving from the kernels alone.
+All six processes matched the 5,089 target draws, reuse lengths and
+3,177 accepted proposals out of 4,597. Peak reported process footprint
+was 3.34 GiB. The runs reached fair thermal state and had normal pressure
+and no swapouts. Observed Metal allocation and wired bytes were unavailable.
+
+The separate GPU check compared 25 prefix extensions at each of 256-
+and 2,048-row chunk sizes. Every next ID and all 202,048 logits for each
+extension matched. A mask test filled unused key and value slots with
+NaNs. All 19 shapes matched the reference byte for byte, including
+wrapping and partially filled rings.
