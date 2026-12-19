@@ -64,4 +64,112 @@ for (const changes of [{id:"unknown"}, {name:"shell"}, {result:{type:"error", va
   hooks.context(c)
   assert.equal(read(c), read(original))
 }
+
+// Only repeat evidence that is still visible in this prompt. Include a
+// changed line, a gap and a second file with the same lines.
+const doc = "/repo/docs/setup.md"
+const block = (start, end, change) => Array.from({length: end - start + 1},
+  (_, i) => (start + i) + ": " + (start + i === change ? "new" : "z".repeat(96))).join("\n")
+const range = (path, start, end, change) =>
+  "Read file " + path + ", lines " + start + "-" + end + "\n" + block(start, end, change)
+const sample = (...pairs) => ({
+  system: [], model, messages: pairs.flatMap(([name, path, text], i) => [
+    {role:"assistant", content:[{type:"tool-call", id:"a"+i, name, input:{path, limit:100}}]},
+    {role:"tool", content:[{type:"tool-result", id:"a"+i, name, result:{type:"text", value:text}}]},
+  ]),
+})
+const result = (ctx, i) => ctx.messages[2*i+1].content[0].result.value
+const repeat = sample(["read", doc, range(doc, 1, 30)],
+  ["read", doc, range(doc, 8, 42, 18)],
+  ["read", doc+"2", range(doc+"2", 1, 30)])
+const oldRepeat = structuredClone(repeat)
+const storedRepeat = repeat.messages[3].content[0]
+hooks.context(repeat)
+assert.deepEqual(storedRepeat, oldRepeat.messages[3].content[0])
+assert.equal(result(repeat, 0), result(oldRepeat, 0))
+assert.equal(result(repeat, 2), result(oldRepeat, 2))
+assert.match(result(repeat, 1), /Lines 8-17 are identical/)
+assert.match(result(repeat, 1), /18: new\n\[Lines 19-30 are identical/)
+assert.ok(result(repeat, 1).endsWith(block(31, 42)))
+const twice = structuredClone(repeat)
+hooks.generate(repeat)
+assert.deepEqual(repeat, twice)
+const readPair = (path, text) => ["read", path, text]
+const body1 = range(doc, 1, 30)
+const body2 = range(doc, 5, 30)
+for (const pair of [
+  [readPair(doc, "Read file " + doc + ", lines 1-30\n[Earlier read omitted]"), readPair(doc, body2)],
+  [readPair(doc, body1), readPair(doc, body2.replace("7: ", "6: "))],
+  [readPair(doc, body1), readPair(doc, body2.replace("30: ", "31: "))],
+  [readPair(doc, body1), readPair("/other", body2)],
+  [readPair(doc, body1), readPair(doc, body2), readPair(doc, "x".repeat(135000))],
+  ...["/repo/docs/AGENTS.md", "/repo/docs/SKILL.md", "/repo/src/file.c"].map(path =>
+    [readPair(path, range(path, 1, 30)), readPair(path, range(path, 1, 30))]),
+]) {
+  const ctx = sample(...pair)
+  const copy = structuredClone(ctx.messages)
+  hooks.generate(ctx)
+  assert.deepEqual(ctx.messages, copy)
+}
+
+const matches = path => path + ":\n  Line 42: " + "x".repeat(1100)
+const grep = (a, b) => "Found 2 matches\n" + matches(a) + "\n\n" + matches(b)
+const search = (text) => ["grep", "/repo", text]
+const left = "/repo/a", right = "/repo/b"
+const data = sample(search(grep(left, right)), search(grep(right, left)),
+  search(grep(left, right).replace("42:", "43:")), search(grep(right, left).replace("2 matches", "1 matches")),
+  search(grep(right, left) + "\n[Truncated.]"))
+const previous = structuredClone(data)
+hooks.context(data)
+assert.ok(result(data,1).endsWith("/repo/b: 42\n/repo/a: 42"))
+for (const i of [0,2,3,4]) assert.equal(result(data,i), result(previous,i))
+const storedData = structuredClone(data)
+hooks.generate(data)
+assert.deepEqual(data, storedData)
+const pre = fixture()
+const full = read(pre).replace("1-300", "1-5000") + "\n" + "x".repeat(140000)
+const bounded = "Read file /repo/docs/runtime.md, lines 1-20\n" +
+  body.split("\n").slice(0,20).join("\n")
+const repeated = sample(readPair("/repo/docs/runtime.md", full), readPair("/repo/docs/runtime.md", bounded))
+delete repeated.messages[0].content[0].input.limit
+hooks.context(repeated)
+assert.match(result(repeated,0),/Preview ends/)
+assert.match(result(repeated,1),/Lines 1-20 are identical/)
+// No evidence may come from the previous generation, a mismatched
+// call, a different model, or a result no longer retained by OpenCode.
+const compact = sample(search(grep(left, right)), search(grep(left, right)),
+  readPair(doc, body1), readPair(doc, body2))
+const untouched = structuredClone(compact.messages)
+hooks.compaction(compact)
+assert.deepEqual(compact.messages, untouched)
+const wrongModel = {...compact, model:{...model, id:"other"}}
+hooks.generate(wrongModel)
+assert.deepEqual(wrongModel.messages, untouched)
+const noSource = sample(search(grep(left, right)), readPair(doc, body2))
+const retained = structuredClone(noSource.messages)
+hooks.generate(noSource)
+assert.deepEqual(noSource.messages, retained)
+for (const mutation of [
+  c => { c.messages[0].content[0].name = "glob" },
+  c => { c.messages[0].content[0].id = "different" },
+  c => { c.messages[1].content[0].result.type = "error" },
+  c => { c.messages[1].content[0].result.value += "\nRead omitted" },
+  c => { c.messages[1].content[0].result.value = grep(left, right).replace("xxxx", "yyyy") },
+]) {
+  const c = sample(search(grep(left, right)), search(grep(left, right)))
+  mutation(c)
+  const before = structuredClone(c.messages)
+  hooks.generate(c)
+  assert.deepEqual(c.messages, before)
+}
+const prev = fixture()
+prev.messages.push({role:"assistant",content:[{type:"tool-call", id:"b", name:"read",
+  input:{path:"/repo/docs/runtime.md", offset:220, limit:12}}]})
+prev.messages.push({role:"tool",content:[{type:"tool-result", id:"b", name:"read",
+  result:{type:"text",value:"Read file /repo/docs/runtime.md, lines 220-231\n" +
+    body.split("\n").slice(219,231).join("\n")}}]})
+const middle = prev.messages[4].content[0].result.value
+hooks.context(prev)
+hooks.generate(prev)
+assert.equal(prev.messages[4].content[0].result.value, middle)
 console.log("Glimmer OpenCode context tests passed")
