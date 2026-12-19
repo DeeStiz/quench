@@ -60,6 +60,9 @@ typedef struct {
   uint32_t dflash_max_rows; // Qwen4 3-8, Glimmer 2-8, including the pending ID. 0 uses 8.
   int mtp_optional;       // depth is a default: decode plainly when the
                           // checkpoint has no MTP head (an explicit depth errors)
+  // Optional Glimmer-only cache of initial prompt chunks. Zero disables it.
+  const char *glimmer_prefix_dir;
+  uint64_t glimmer_prefix_bytes;
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -105,7 +108,7 @@ typedef struct {
 } qd_engine_result;
 
 enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
-       QD_REUSE_PARKED };
+       QD_REUSE_PARKED, QD_REUSE_PREFIX_DISK };
 
 typedef struct qd_engine qd_engine;
 // Clears the default MTP settings (mtp_optional) when the Qwen4 checkpoint

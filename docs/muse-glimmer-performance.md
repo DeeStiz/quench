@@ -469,3 +469,53 @@ next ID on 27 turns each at chunk sizes 256 and 2,048. The short GPU
 test matched all 316 transitions at every verification cap from two
 through eight. The xhigh HTTP test matched the plain decoder's stream,
 tool round trip and usage.
+
+## Restoring a cold prompt after a restart
+
+Replay the first two OpenCode turns after the initial prompt reduction.
+The prompts contain 15,278 and 19,968 IDs. The recorded outputs are 375
+and 210 IDs. Each of five new processes starts with an empty live cache
+on the same Mac, with xhigh, DFlash-2 capped at five rows, BF16 KV,
+131,072 capacity, 2,048-ID chunks, early marks, eight host slots and
+a 2 GiB host limit. Only the middle three processes share a private
+1 GiB disk cache. The first of those starts with an empty directory.
+
+Times below are seconds. The first ID includes lookup, restore or writes
+and the remaining prefill. It excludes engine open, tokenization, tool
+execution and the rest of generation. Parking time is included in the
+first ID time.
+
+| First prompt | Engine open | Reused | Parking | First ID | Next prompt first ID |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Disk off | 0.441 | 0 | 0.057 | 17.371 | 5.318 |
+| First write | 0.441 | 0 | 0.303 | 17.943 | 5.708 |
+| Restore | 0.419 | 12,288 | 0.228 | 3.782 | 5.895 |
+| Restore | 0.427 | 12,288 | 0.215 | 3.803 | 5.875 |
+| Disk off | 0.419 | 0 | 0.069 | 19.315 | 5.842 |
+
+The stored boundaries were 2,048 and 12,288. Together the two records
+used 562,418,864 bytes. Each restore skipped the first 12,288 positions
+and retained the verified prefix in a spare host slot. A retry in the
+first restore process reused all 15,278 positions. Every continuation
+reused the same 15,652 positions from the live cache. All five runs matched
+all 585 sampled target decisions before feedback, all recorded output IDs
+and all 202,048 final BF16 scores on each turn. The retry matched as well.
+The highest process peak reported by the replay was 3,573,647,712 bytes.
+Thermal state ranged from nominal to fair, pressure stayed normal and
+swapouts did not increase.
+
+The cache is [opt-in](muse-glimmer.md#restart-checkpoints). It helps when
+a matching prompt comes back after the engine has closed. On a first
+visit it adds a write. With the checkpoint files removed there is no
+speedup. An independent HTTP test on a 5,552-ID input matched streamed
+output and completion counts across four fresh processes. It reported
+4,096 cached IDs on the restore and zero on the first write and both
+disabled controls.
+
+The Mac uses CommonCrypto for SHA-256 of payloads that fit the one-shot
+length argument. The portable implementation handles larger inputs.
+On synthetic 411,309,056-byte payloads on the same volume, two reads
+including verification took 1.046 and 1.044 s with the portable digest,
+0.176 and 0.165 s with CommonCrypto. Both paths checked every byte.
+This is the cost of reading a checkpoint, separate from processing
+the remaining prompt. The temporary benchmark store was removed.

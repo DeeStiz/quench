@@ -115,6 +115,8 @@ int main(void) {
           .copy_gram = plain ? 0 : 8, .prewarm = 1, .overlap = 1,
           .scratch_limit = (uint64_t)json_integer_value(
               json_object_get(open, "scratch_limit")),
+          .glimmer_prefix_dir = json_string_value(json_object_get(open, "glimmer_prefix_dir")),
+          .glimmer_prefix_bytes = (uint64_t)json_integer_value(json_object_get(open, "glimmer_prefix_bytes")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
           .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),

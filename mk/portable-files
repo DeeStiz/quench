@@ -168,10 +168,13 @@ src/muse_glimmer_config.h
 src/muse_glimmer_graph.c
 src/muse_glimmer_graph.h
 src/muse_glimmer_park.c
+src/muse_glimmer_prefix.c
+src/muse_glimmer_prefix.h
 src/muse_glimmer_park.h
 src/muse_glimmer_draft.c
 src/muse_glimmer_draft.h
 tests/muse_glimmer_park_test.c
+tests/muse_glimmer_prefix_test.c
 src/plan_muse_glimmer.c
 src/chat_muse_glimmer.c
 tests/muse_glimmer_config_test.c

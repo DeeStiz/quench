@@ -1,5 +1,6 @@
 # Muse Glimmer 1.5 text tower (fractional_q4 packed INT4, group_size 256).
-ENGINE_SOURCES += src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_park.c src/muse_glimmer_draft.c src/muse_glimmer.c
+ENGINE_SOURCES += src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_park.c src/muse_glimmer_draft.c src/muse_glimmer.c \
+  src/muse_glimmer_prefix.c src/park_store.c
 STAGE_AIR += build/muse_glimmer.air
 
 MUSE_GLIMMER_MODEL ?= $(HOME)/models/Muse-Glimmer-1.5-30B-INT4
@@ -23,9 +24,18 @@ muse-glimmer-chat-test: build/chat_cli build/tokenizer_cli
 .PHONY: muse-glimmer-park-test
 muse-glimmer-park-test: build/muse_glimmer_park_test
 	$<
-build/muse_glimmer_park_test: $(OBJ)/tests/muse_glimmer_park_test.o $(OBJ)/src/muse_glimmer_park.o
+build/muse_glimmer_park_test: $(OBJ)/tests/muse_glimmer_park_test.o $(OBJ)/src/muse_glimmer_park.o \
+    $(OBJ)/src/park_store.o
 	$(CC) $(LDFLAGS) $^ -o $@
 portable-test: muse-glimmer-park-test
+
+.PHONY: muse-glimmer-prefix-test
+muse-glimmer-prefix-test: build/muse_glimmer_prefix_test
+	$<
+build/muse_glimmer_prefix_test: $(OBJ)/tests/muse_glimmer_prefix_test.o \
+    $(OBJ)/src/muse_glimmer_park.o $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o
+	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+portable-test: muse-glimmer-prefix-test
 
 .PHONY: muse-glimmer-compare-test
 muse-glimmer-compare-test:

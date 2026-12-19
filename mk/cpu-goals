@@ -86,5 +86,6 @@ park-store-test
 muse-glimmer-compare-test
 muse-glimmer-config-test
 muse-glimmer-park-test
+muse-glimmer-prefix-test
 muse-glimmer-tokenizer-test
 muse-glimmer-chat-test

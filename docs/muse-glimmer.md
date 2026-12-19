@@ -195,6 +195,57 @@ After building the two CLIs and metallib below, use the exclusive GPU window
 for `tests/muse_glimmer_park_gpu.py "$MODEL"` with the project interpreter.
 Add `--early-mark` to the replay driver to exercise the checkpoint.
 
+## Restart checkpoints
+
+By default Glimmer discards parked data when the engine closes. On a
+trusted single-user machine, the server can also keep cold prefill
+checkpoints across engine restarts and model switches. An example set
+of extra server arguments for a registered Glimmer model is
+
+```sh
+--early-prefix-mark --park 8 --park-gib Muse-Glimmer-1.5-30B-INT4=2 \
+--glimmer-prefix-dir "$HOME/.quench/private-prefixes" --glimmer-prefix-gib 1
+```
+
+**This writes unencrypted prompt IDs and key/value data to disk.** These
+can contain instructions, source code and user messages. Only opt in if
+storing that data locally is appropriate. Choose a dedicated absolute
+directory outside the models, in a trusted parent, with no other writers
+or cloud sync. The engine creates it with mode 0700 if absent. Both it
+and its `glimmer-v1` child must be private and owned by the current user.
+Only one engine can hold the directory lock. To clear stored data, stop
+the server and remove that dedicated child. Disabling the options leaves
+existing files in place.
+
+The two options apply together to registered Glimmer models. They require
+reuse, early marks and nonzero host parking. The disk limit covers the
+shared store, independently of the per-model host limit. The engine saves
+only checkpoints admitted to memory during an aligned cold prefill.
+It looks for the longest complete matching checkpoint before the last
+prompt ID, up to position 12,288. A nonempty live or parked match keeps
+its original batching. Explicit test splits and feature capture skip
+disk reuse. Loading the model, generating the response and processing
+any unmatched tail still take time.
+
+Keep local model files immutable. The cache key includes the target and
+optional assistant file generations (device, inode, size and modification
+and change times for files in each top-level directory), Metal library
+generation, host system and build, architecture, capacity, chunk size,
+KV format and layout version. File metadata avoids a second pass over
+the weights. It assumes trusted files and a standard flat model layout.
+Bump the version in `mg15_prefix_key` when changing stored state or
+prefill arithmetic. The loader checks the token IDs, expected size and
+SHA-256 of the entire payload before touching live state. A bad payload,
+memory pressure or inadequate host budget falls back to normal prefill.
+A write failure leaves the request usable. The server logs a restored
+prefix as `disk prefix`.
+
+Run `make muse-glimmer-prefix-test park-store-test` for CPU coverage.
+With the server, both CLIs and metallib built, run
+`tests/muse_glimmer_prefix_gpu.py "$MODEL" "$ASSISTANT"` with the project
+interpreter in an exclusive GPU window. See the [restart
+measurements](muse-glimmer-performance.md#restoring-a-cold-prompt-after-a-restart).
+
 ## OpenCode replay
 
 Use `make build/chat_cli build/stream_cli build/stages.metallib`. Keep private request bodies,

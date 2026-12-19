@@ -1,6 +1,9 @@
 // Pure-C23 F_NOCACHE content-addressed persistent SSD parking/prefix store.
 #include "park_store.h"
 
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -123,6 +126,12 @@ static void sha_final(qp_sha_ctx *c, uint8_t out[32]) {
 }
 
 void qp_sha256(const void *data, size_t len, uint8_t out[32]) {
+#ifdef __APPLE__
+  // Snapshot payloads can be hundreds of MiB. Use the system SHA-256
+  // implementation without truncating the length of a larger record.
+  if (len && len <= UINT32_MAX && CC_SHA256(data, (CC_LONG)len, out))
+    return;
+#endif
   qp_sha_ctx c;
   sha_init(&c);
   if (len)
