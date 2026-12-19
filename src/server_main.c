@@ -49,6 +49,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -3271,6 +3274,13 @@ static int spawn_connection(server *s, int fd) {
 typedef struct { server *s; int listener; } worker_args;
 static void *serve_worker(void *ctx) {
   worker_args *args = ctx;
+#ifdef __APPLE__
+  // A plain pthread starts at QOS_CLASS_DEFAULT whatever its creator's class.
+  // An accept thread serves a connection itself when no thread can start.
+  // Raise only: the main thread also runs here and may already be higher.
+  if (qos_class_self() < QOS_CLASS_USER_INITIATED)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
   for (;;) {
     int fd = accept(args->listener, NULL, NULL);
     if (fd < 0) {
