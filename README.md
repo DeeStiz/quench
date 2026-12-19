@@ -121,7 +121,8 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 - [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal): add a prompt that exercises key selection where sparse and dense attention differ, a GEMM prefill path for projections, and MTP.
 - [Qwen3-TTS](docs/qwen3-tts.md) and [speech](docs/speech.md#removing-onnx-runtime): port Qwen3-ASR to Metal, decide whether Qwen3-TTS retires Supertonic, and add Qwen3-TTS 0.6B, CustomVoice, clip-plus-transcript cloning and streaming audio.
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
-- Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
+- Wire standalone `src/park_store.c` into the five adapter parkers with GPU parity/restart tests, extract `qd_turn_state` for deterministic preemption ([server](docs/server.md#not-yet-interrupting-a-running-generation)), run live GPU checks for `POST /v1/messages` (and rebuild/restart any running server), standardize the lane `.dylib` ABI, and refresh the [memory-planning calibration table](docs/memory-planning.md#calibration-m5-max-48-gib-december-16-2026).
+- Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), split `docs/nemochonk.md` / `docs/server.md` with a `docs/README.md` index and link check, and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
 
 ## Naming and release
 

@@ -1,0 +1,184 @@
+// Pure-C23 tests for src/park_store.c (no model, no GPU).
+#include "../src/park_store.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void flip_last_byte_of_smallest(const char *dir) {
+  DIR *d = opendir(dir);
+  assert(d);
+  char target[512] = "";
+  off_t best = -1;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    size_t len = strlen(ent->d_name);
+    if (len != 68 || strcmp(ent->d_name + 64, ".qpk") != 0)
+      continue;
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+    struct stat st;
+    if (!stat(path, &st) && (best < 0 || st.st_size < best)) {
+      best = st.st_size;
+      snprintf(target, sizeof target, "%s", path);
+    }
+  }
+  closedir(d);
+  assert(target[0] && best > 0);
+  int fd = open(target, O_RDWR);
+  assert(fd >= 0);
+  unsigned char byte = 0;
+  assert(pread(fd, &byte, 1, best - 1) == 1);
+  byte ^= 1;
+  assert(pwrite(fd, &byte, 1, best - 1) == 1);
+  close(fd);
+}
+
+static void rm_tree(const char *dir) {
+  DIR *d = opendir(dir);
+  if (!d)
+    return;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+      continue;
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+    (void)unlink(path);
+  }
+  closedir(d);
+  (void)rmdir(dir);
+}
+
+static void hex(const uint8_t d[32], char out[65]) {
+  static const char *h = "0123456789abcdef";
+  for (int i = 0; i < 32; ++i) {
+    out[i * 2] = h[d[i] >> 4];
+    out[i * 2 + 1] = h[d[i] & 15];
+  }
+  out[64] = 0;
+}
+
+static void test_sha256(void) {
+  uint8_t d[32];
+  char s[65];
+  qp_sha256("", 0, d);
+  hex(d, s);
+  assert(!strcmp(s, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+  qp_sha256("abc", 3, d);
+  hex(d, s);
+  assert(!strcmp(s, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
+static void test_store_lifecycle(void) {
+  char tmpl[] = "/tmp/quench_park_store_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  assert(dir);
+
+  // Disabled store returns NULL.
+  char err[256] = "";
+  assert(!qp_store_open(dir, 0, err, sizeof err));
+
+  // Leave a stale temp file; open() must remove it.
+  char stale[512];
+  snprintf(stale, sizeof stale, "%s/.tmp.9999.1", dir);
+  int sfd = open(stale, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  assert(sfd >= 0);
+  close(sfd);
+
+  qp_store *s = qp_store_open(dir, 1024, err, sizeof err);
+  assert(s);
+  assert(access(stale, F_OK) != 0);
+
+  uint8_t ns1[32], ns2[32];
+  qp_namespace_hash("qwen4", "digest-a", "bf16", 1, ns1);
+  qp_namespace_hash("qwen4", "digest-a", "nvfp4", 1, ns2);
+  assert(memcmp(ns1, ns2, 32) != 0);
+
+  uint32_t ids1[] = {10, 20, 30, 40};
+  uint32_t ids2[] = {10, 20, 30, 40, 50, 60};
+  char p1[128], p2[128], buf[256];
+  memset(p1, 'A', sizeof p1);
+  memset(p2, 'B', sizeof p2);
+
+  assert(qp_store_put(s, ns1, ids1, 4, p1, sizeof p1, err, sizeof err) == 1);
+  assert(qp_store_put(s, ns1, ids2, 6, p2, sizeof p2, err, sizeof err) == 1);
+
+  // Oversized single entry is skipped cleanly (returns 0).
+  char huge[2048] = {0};
+  assert(qp_store_put(s, ns1, ids1, 1, huge, sizeof huge, err, sizeof err) == 0);
+
+  // Buffer-too-small returns 0 with required size.
+  size_t need = 0;
+  assert(qp_store_get(s, ns1, ids1, 4, buf, 16, &need) == 0);
+  assert(need == sizeof p1);
+
+  // Exact hit & namespace isolation.
+  assert(qp_store_get(s, ns1, ids1, 4, buf, sizeof buf, &need) == 1);
+  assert(need == sizeof p1 && !memcmp(buf, p1, sizeof p1));
+  assert(qp_store_get(s, ns2, ids1, 4, buf, sizeof buf, &need) == 0);
+
+  // Longest prefix lookup.
+  uint32_t query[] = {10, 20, 30, 40, 50, 60, 70};
+  uint32_t pref = 0;
+  assert(qp_store_find_prefix(s, ns1, query, 7, &pref) == 1 && pref == 6);
+  assert(qp_store_find_prefix(s, ns1, query, 5, &pref) == 1 && pref == 4);
+  assert(qp_store_find_prefix(s, ns1, query, 3, &pref) == 0 && pref == 0);
+  assert(qp_store_find_prefix(s, ns2, query, 7, &pref) == 0 && pref == 0);
+
+  // Restart persistence: close and reopen.
+  qp_store_close(s);
+  s = qp_store_open(dir, 1024, err, sizeof err);
+  assert(s);
+  qp_stats st;
+  qp_store_stats(s, &st);
+  assert(st.entries == 2);
+  assert(qp_store_get(s, ns1, ids2, 6, buf, sizeof buf, &need) == 1);
+  assert(need == sizeof p2 && !memcmp(buf, p2, sizeof p2));
+
+  // LRU eviction under tight budget: touch ids1 so ids2 becomes oldest.
+  assert(qp_store_get(s, ns1, ids1, 4, buf, sizeof buf, &need) == 1);
+  char p3[400];
+  memset(p3, 'C', sizeof p3);
+  uint32_t ids3[] = {1, 2};
+  assert(qp_store_put(s, ns1, ids3, 2, p3, sizeof p3, err, sizeof err) == 1);
+  char p4[400];
+  memset(p4, 'D', sizeof p4);
+  uint32_t ids4[] = {3, 4};
+  assert(qp_store_put(s, ns1, ids4, 2, p4, sizeof p4, err, sizeof err) == 1);
+  qp_store_stats(s, &st);
+  assert(st.bytes <= 1024 && st.evictions >= 1);
+  assert(qp_store_get(s, ns1, ids2, 6, buf, sizeof buf, &need) == 0);
+
+  // Corrupt one stored file's payload byte; get must reject and unlink it.
+  // Write a fresh small entry and flip a byte in its file.
+  char p5[64];
+  memset(p5, 'E', sizeof p5);
+  uint32_t ids5[] = {99};
+  assert(qp_store_put(s, ns1, ids5, 1, p5, sizeof p5, err, sizeof err) == 1);
+  qp_store_close(s);
+
+  flip_last_byte_of_smallest(dir);
+
+  s = qp_store_open(dir, 1024, err, sizeof err);
+  assert(s);
+  assert(qp_store_get(s, ns1, ids5, 1, buf, sizeof buf, &need) == 0);
+  qp_store_stats(s, &st);
+  assert(st.corruptions >= 1);
+  qp_store_close(s);
+
+  rm_tree(dir);
+}
+
+int main(void) {
+  test_sha256();
+  test_store_lifecycle();
+  puts("park_store_test: ok");
+  return 0;
+}

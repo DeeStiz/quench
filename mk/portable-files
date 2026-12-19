@@ -136,3 +136,13 @@ tools/nemochonk_convert.py
 tests/nemochonk_convert_test.py
 tests/nemochonk_convert_cli_test.py
 mk/nemochonk_convert.mk
+# Thin Anthropic Messages API (/v1/messages) translator and its CPU test.
+src/api_anthropic.c
+src/api_anthropic.h
+tests/api_anthropic_test.c
+mk/api_anthropic.mk
+# Pure-C23 F_NOCACHE persistent SSD parking/prefix blob store and its CPU test.
+src/park_store.c
+src/park_store.h
+tests/park_store_test.c
+mk/park_store.mk

@@ -120,6 +120,12 @@ static void decisions(void) {
   qs_decide(&none, &hw, 30 * GIB, 0, 0, &d);
   assert(d.action == QS_LOAD && d.capacity == 65536 && !d.message[0]);
   assert(!qs_memory_json(&none, &hw));
+  assert(qs_lane_bytes(&none, 41 * GIB) == 41 * GIB);
+  assert(qs_lane_bytes(NULL, 41 * GIB) == 41 * GIB);
+  qs_model_plan q4 = planned(25 * GIB, 131072, 1);
+  assert(qs_lane_bytes(&q4, 41 * GIB) == 25 * GIB);
+  q4.plan.total = 0;
+  assert(qs_lane_bytes(&q4, 41 * GIB) == 41 * GIB);
 
   // The log line carries the parts and the verdict.
   char line[1024];

@@ -9,7 +9,7 @@ build/quench-server: $(OBJ)/src/server_queue.o
 # adds it to SERVER_STUB_PARTS too (this link fails until it does).
 SERVER_STUB_PARTS = $$(ENGINE_OBJECTS) $(CHAT) $$(DECISION) $$(VISION) \
   $(filter-out $(OBJ)/src/check.o,$(PLAN)) \
-  $(addprefix $(OBJ)/src/,chat_request.o http_body.o provider_policy.o \
+  $(addprefix $(OBJ)/src/,api_anthropic.o chat_request.o http_body.o provider_policy.o \
     server_lanes.o server_media.o server_embed.o server_plan.o server_queue.o)
 
 $(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile | $(OBJ)/tests

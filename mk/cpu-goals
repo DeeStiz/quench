@@ -77,3 +77,6 @@ nemochonk-gdp-unit-test
 nemochonk-attn-unit-test
 nemochonk-moe-unit-test
 nemochonk-residual-unit-test
+api-anthropic-test
+anthropic-http-test
+park-store-test
