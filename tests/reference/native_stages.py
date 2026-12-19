@@ -58,6 +58,10 @@ def kernel_signatures(sources=SOURCES):
     """Map kernel names to (buffer slot count, writable slots) from MSL sources."""
     found, macros = {}, {}
     for path in sorted(Path(sources).glob("*.metal")):
+        # These have their own libraries. In particular, fish.metal's
+        # route writes logits and sorts before the text model's route.
+        if path.name in ("fish.metal", "qwen3_tts.metal", "router.metal"):
+            continue
         text = path.read_text()
         for m in re.finditer(r"\bkernel\s+void\s+(\w+)\s*(?:<[^>]*>)?\s*\(", text):
             sig = _buffers(text[m.end() : _closing(text, m.end() - 1)])
@@ -303,6 +307,10 @@ class Device:
 
     def run_range(self, begin, end, barriers=None):
         """Run ops [begin, end) as one submission.
+
+        Return wall seconds from the start of encoding through the completion
+        notification. Read self.api.stage_gpu_seconds() after this call for the
+        Metal command buffer's GPU interval.
 
         barriers[i] is truthy to keep the barrier before op begin + i. Dropping
         one between dependent ops races; only timing probes do that.

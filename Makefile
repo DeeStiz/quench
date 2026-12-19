@@ -30,7 +30,7 @@ DEPFLAGS = -MMD -MP -MF $@.d -MT $@
 OBJ := build/obj
 TOKENIZER_SOURCES := src/model_family.c src/tokenizer.c src/tokenizer_hf.c src/tokenizer_tekken.c
 TOKENIZER := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(TOKENIZER_SOURCES))))
-CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c
+CHAT_SOURCES := src/chat.c src/chat_qwen4.c src/chat_inkling2.c src/chat_nemotron_h.c src/chat_qwen35.c src/chat_gemma4.c src/chat_mistral5.c src/chat_muse_glimmer.c
 CHAT := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(CHAT_SOURCES)))) $(TOKENIZER)
 CHECKPOINT := $(OBJ)/src/checkpoint.o
 # build/quench check: the memory planner (pure C) and a hardware probe that
@@ -42,7 +42,9 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
   src/scratch_pool.c src/decode_graph.c src/nemotron_h_graph.c src/qwen35_ops.c \
   src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c \
-  src/mistral5_config.c src/plan_mistral5.c
+  src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
+  src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
+  src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))
 ifeq ($(shell uname -s),Darwin)
 PLAN += $(OBJ)/src/hardware_apple.o
@@ -210,7 +212,7 @@ chat-test: build/chat_cli
 
 test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
     build/graph_scratch_test build/qwen4_dims_test build/server_queue_test build/qwen3_tts_config_test \
-    build/mistral5_config_test
+    build/mistral5_config_test build/api_anthropic_test build/park_store_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
@@ -218,6 +220,8 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 	build/graph_scratch_test
 	build/server_plan_test
 	build/server_queue_test
+	build/api_anthropic_test
+	build/park_store_test
 	build/qwen4_dims_test
 	build/qwen3_tts_config_test build/qwen3_tts_fixture
 	build/quench check build/qwen3_tts_fixture --memory-gib 16 > /dev/null

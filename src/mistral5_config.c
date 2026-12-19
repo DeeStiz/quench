@@ -8,11 +8,13 @@
 #include <jansson.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -585,9 +587,11 @@ static int category(const char *name) {
     return M5_BYTES_MTP;
   if (is_vision(name))
     return M5_BYTES_VISION;
-  if (!strcmp(name, "tok_embeddings.weight"))
+  // The converted checkpoint's packed embedding and head add .scales and
+  // .biases.
+  if (starts(name, "tok_embeddings."))
     return M5_BYTES_EMBED;
-  if (!strcmp(name, "output.weight"))
+  if (starts(name, "output."))
     return M5_BYTES_HEAD;
   if (strstr(name, ".experts."))
     return M5_BYTES_EXPERTS;
@@ -612,7 +616,10 @@ typedef struct {
 } entries;
 
 static uint64_t dtype_bytes(uint8_t t) {
-  return t == QD_TYPE_BF16 ? 2 : t == QD_TYPE_F32 ? 4 : t == QD_TYPE_U8 ? 1 : 0;
+  return t == QD_TYPE_BF16 ? 2
+         : t == QD_TYPE_F32 || t == QD_TYPE_U32 ? 4
+         : t == QD_TYPE_U8 || t == QD_TYPE_E4M3 ? 1
+                                                 : 0;
 }
 static const char *dtype_name(uint8_t t) {
   return t == QD_TYPE_BF16  ? "BF16"
@@ -844,11 +851,12 @@ static void free_entries(entries *e) {
   free(e->items);
 }
 
-int m5_check_tensors(const m5_config *c, const qd_checkpoint *checkpoint, m5_manifest *out,
-                     char *error, size_t size) {
+// Compares the expected list with the checkpoint's tensors by canonical key
+// (consumes want_list). An expected vector with rows 0 takes any length.
+static int compare(const m5_config *c, entries *want_list_in, const qd_checkpoint *checkpoint,
+                   m5_manifest *out, char *error, size_t size) {
   memset(out, 0, sizeof *out);
-  entries want_list = {0}, have = {0};
-  expected(c, &want_list);
+  entries want_list = *want_list_in, have = {0};
   uint32_t n = qd_checkpoint_count(checkpoint);
   int st = 0;
   for (uint32_t i = 0; i < n && !st; ++i) {
@@ -896,6 +904,8 @@ int m5_check_tensors(const m5_config *c, const qd_checkpoint *checkpoint, m5_man
                 qd_checkpoint_tensor(checkpoint, (uint32_t)have.items[j + 1].index)->name);
       else if (w->dtype != h->dtype)
         PROBLEM("%s is %s; expected %s", name, dtype_name(h->dtype), dtype_name(w->dtype));
+      else if (w->rank == 1 && !w->rows && h->rank == 1)
+        ; // any length (checked elsewhere)
       else if (w->rows != h->rows || w->bytes != h->bytes ||
                (w->rank == 2 && h->rank == 2 && w->columns != h->columns) ||
                (w->rank == 1 && h->rank != 1))
@@ -916,6 +926,13 @@ int m5_check_tensors(const m5_config *c, const qd_checkpoint *checkpoint, m5_man
   free_entries(&want_list);
   free_entries(&have);
   return st;
+}
+
+int m5_check_tensors(const m5_config *c, const qd_checkpoint *checkpoint, m5_manifest *out,
+                     char *error, size_t size) {
+  entries want_list = {0};
+  expected(c, &want_list);
+  return compare(c, &want_list, checkpoint, out, error, size);
 }
 
 // ---- Requantised variants ------------------------------------------------------
@@ -951,7 +968,9 @@ int m5_requant_plan(const m5_config *c, const qd_checkpoint *checkpoint, const m
       out->rest += bytes;
     } else if (r->rest_bits && t->dtype == QD_TYPE_BF16 && t->rank == 2 && t->rows >= 256 &&
                t->columns >= 256 && !ends(t->name, ".gate.weight")) {
-      bytes = bits_bytes(t->rows * t->columns, r->rest_bits);
+      // The converter writes the head at q8g64 (8.5 bits with its scales and
+      // biases): the linear kernels take 4 or 8 bits, not the study's 6.
+      bytes = bits_bytes(t->rows * t->columns, !strcmp(t->name, "output.weight") ? 8.5 : r->rest_bits);
       out->rest += bytes;
     } else {
       bytes = t->bytes;
@@ -1022,4 +1041,370 @@ int m5_expected_tensors(const m5_config *c, m5_tensor_fn fn, void *context) {
   }
   free_entries(&e);
   return st;
+}
+
+// ---- Converted checkpoints -----------------------------------------------------
+
+int m5_is_converted(const char *directory) {
+  char path[4096];
+  struct stat st;
+  snprintf(path, sizeof path, "%s/quench_nemochonk.json", directory);
+  return !stat(path, &st) && S_ISREG(st.st_mode);
+}
+
+static int by_quant(const void *a, const void *b) {
+  return strcmp(((const m5_quant *)a)->name, ((const m5_quant *)b)->name);
+}
+
+void m5_converted_free(m5_converted *v) {
+  for (uint32_t i = 0; i < v->quant_count; ++i)
+    free(v->quant[i].name);
+  free(v->quant);
+  memset(v, 0, sizeof *v);
+}
+
+const m5_quant *m5_converted_matrix(const m5_converted *v, const char *name) {
+  m5_quant key = {.name = (char *)name};
+  return v->quant_count ? bsearch(&key, v->quant, v->quant_count, sizeof key, by_quant) : NULL;
+}
+
+uint64_t m5_expert_words(const m5_config *c, uint32_t bits) {
+  return 2ull * c->expert_hidden * c->expert_latent * bits / 32;
+}
+
+uint64_t m5_expert_values(const m5_config *c) {
+  return 2ull * 2 * c->expert_hidden * c->expert_latent / M5_EXPERT_GROUP;
+}
+
+// An unsigned field of a JSON object path ("a.b"), or -1 when absent.
+static int64_t juint(const json_t *o, const char *path) {
+  char key[64];
+  snprintf(key, sizeof key, "%s", path);
+  char *at = key, *dot;
+  while (o && (dot = strchr(at, '.'))) {
+    *dot = 0;
+    o = json_object_get(o, at);
+    at = dot + 1;
+  }
+  const json_t *v = o ? json_object_get(o, at) : NULL;
+  return json_is_integer(v) && json_integer_value(v) >= 0 ? (int64_t)json_integer_value(v) : -1;
+}
+
+int m5_converted_load(const char *directory, const m5_config *c, m5_converted *out,
+                      char *error, size_t size) {
+  memset(out, 0, sizeof *out);
+  char path[4096];
+  snprintf(path, sizeof path, "%s/quench_nemochonk.json", directory);
+  json_error_t je;
+  json_t *m = json_load_file(path, 0, &je);
+  if (!json_is_object(m)) {
+    json_decref(m);
+    return fail(error, size, "quench_nemochonk.json: %s", je.text);
+  }
+  int st = 0;
+  const char *format = json_string_value(json_object_get(m, "format"));
+  const char *layout = json_string_value(json_object_get(m, "expert_layout"));
+  const json_t *vision = json_object_get(json_object_get(m, "vision"), "included");
+  const json_t *mtp = json_object_get(json_object_get(m, "mtp"), "included");
+  const json_t *dims = json_object_get(m, "dims");
+  if (!format || strcmp(format, M5_CONVERTED_FORMAT))
+    st = fail(error, size, "quench_nemochonk.json: format is %s; this build reads %s",
+              format ? format : "missing", M5_CONVERTED_FORMAT);
+  else if (!layout || strcmp(layout, M5_EXPERT_LAYOUT))
+    st = fail(error, size, "quench_nemochonk.json: expert_layout is %s; the MoE kernels read %s",
+              layout ? layout : "missing", M5_EXPERT_LAYOUT);
+  else if (!json_is_false(vision))
+    st = fail(error, size, "quench_nemochonk.json: a converted vision encoder is not supported");
+  else if (!json_is_boolean(mtp))
+    st = fail(error, size, "quench_nemochonk.json: mtp.included is missing");
+  else if (!json_is_object(dims))
+    st = fail(error, size, "quench_nemochonk.json: dims is missing");
+  out->mtp = json_is_true(mtp);
+  if (!st && out->mtp && !c->mtp_layers)
+    st = fail(error, size, "quench_nemochonk.json: an MTP head that params.json does not have");
+  // The dimensions the converter recorded must be params.json's.
+  struct {
+    const char *path;
+    uint64_t want;
+  } checks[] = {
+      {"dim", c->dim},
+      {"vocab", c->vocab},
+      {"residual.streams", c->residual_streams},
+      {"residual.dense_hidden", c->hidden_dim},
+      {"gdp.heads", c->gdp_heads},
+      {"gdp.key_dim", c->gdp_qk_dim},
+      {"gdp.value_dim", c->gdp_v_dim},
+      {"gdp.householder", c->gdp_householder},
+      {"gdp.conv", c->gdp_conv},
+      {"attn.heads", c->heads},
+      {"attn.head_dim", c->head_dim},
+      {"attn.kv_heads", c->kv_heads},
+      {"attn.index_heads", c->index_heads},
+      {"attn.index_dim", c->index_head_dim},
+      {"attn.topk", c->index_topk},
+      {"moe.experts", c->experts},
+      {"moe.topk", c->experts_per_token},
+      {"moe.latent", c->expert_latent},
+      {"moe.hidden", c->expert_hidden},
+      {"moe.group", M5_EXPERT_GROUP},
+  };
+  for (size_t i = 0; !st && i < sizeof checks / sizeof *checks; ++i) {
+    int64_t v = juint(dims, checks[i].path);
+    if (v != (int64_t)checks[i].want)
+      st = fail(error, size, "quench_nemochonk.json: dims.%s is %lld; params.json gives %llu",
+                checks[i].path, (long long)v, (unsigned long long)checks[i].want);
+  }
+  const json_t *blocks = json_object_get(m, "blocks");
+  if (!st && (!json_is_array(blocks) || json_array_size(blocks) != c->blocks))
+    st = fail(error, size, "quench_nemochonk.json: blocks do not list the %u blocks", c->blocks);
+  for (uint32_t b = 0; !st && b < c->blocks; ++b) {
+    const json_t *o = json_array_get(blocks, b);
+    const m5_block *k = &c->block[b];
+    const char *mixer = json_string_value(json_object_get(o, "mixer"));
+    const char *ffn = json_string_value(json_object_get(o, "ffn"));
+    const char *want_ffn = k->ffn == M5_FFN_DENSE ? "dense" : k->ffn == M5_FFN_MOE ? "moe" : NULL;
+    int ok = mixer && !strcmp(mixer, k->mixer == M5_MIXER_GDP ? "gdp" : "attn") &&
+             juint(o, "mix_layer") == k->mixer_sublayer &&
+             // ffn_layer is where the FFN's weights sit: a dense FFN's own
+             // sublayer, an MoE block's mixer sublayer.
+             (want_ffn ? ffn && !strcmp(ffn, want_ffn) &&
+                             juint(o, "ffn_layer") == (k->ffn == M5_FFN_MOE ? k->mixer_sublayer
+                                                                            : k->ffn_sublayer)
+                       : json_is_null(json_object_get(o, "ffn")));
+    if (!ok)
+      st = fail(error, size, "quench_nemochonk.json: block %u differs from params.json's pattern", b);
+  }
+  const json_t *quant = json_object_get(m, "quant");
+  if (!st && !json_is_object(quant))
+    st = fail(error, size, "quench_nemochonk.json: quant is missing");
+  if (!st) {
+    out->quant = calloc(json_object_size(quant) + 1, sizeof *out->quant);
+    if (!out->quant)
+      st = fail(error, size, "out of memory");
+  }
+  const char *name;
+  const json_t *q;
+  if (!st)
+    json_object_foreach((json_t *)quant, name, q) {
+      int64_t bits = juint(q, "bits"), group = juint(q, "group");
+      const json_t *shape = json_object_get(q, "shape");
+      if (!json_is_array(shape) || json_array_size(shape) != 2) {
+        st = fail(error, size, "quench_nemochonk.json: quant %s has no 2-D shape", name);
+        break;
+      }
+      if ((bits != 4 && bits != 8) || group != 64) {
+        st = fail(error, size,
+                  "quench_nemochonk.json: %s is %lld-bit with groups of %lld; the linear "
+                  "kernels take 4 or 8 bits with groups of 64",
+                  name, (long long)bits, (long long)group);
+        break;
+      }
+      m5_quant *e = &out->quant[out->quant_count];
+      e->name = strdup(name);
+      e->bits = (uint32_t)bits;
+      e->group = (uint32_t)group;
+      e->rows = (uint64_t)json_integer_value(json_array_get(shape, 0));
+      e->columns = (uint64_t)json_integer_value(json_array_get(shape, 1));
+      if (!e->name) {
+        st = fail(error, size, "out of memory");
+        break;
+      }
+      ++out->quant_count;
+    }
+  if (!st)
+    qsort(out->quant, out->quant_count, sizeof *out->quant, by_quant);
+  json_decref(m);
+  if (st)
+    m5_converted_free(out);
+  return st;
+}
+
+// The checkpoint name of an expected key (see m5_expected_tensors).
+static char *checkpoint_name(const m5_config *c, const char *key) {
+  if (key[0] != 'B')
+    return strdup(key);
+  char *rest;
+  unsigned long b = strtoul(key + 1, &rest, 10);
+  const m5_block *k = &c->block[b];
+  int dense = k->ffn == M5_FFN_DENSE &&
+              (starts(rest, ".ffn_norm.") || starts(rest, ".ffn.") ||
+               starts(rest, ".ffn_connection."));
+  return format("layers.%u%s", dense ? k->ffn_sublayer : k->mixer_sublayer, rest);
+}
+
+// The converted checkpoint's tensors, from the consolidated list. Sets
+// *problem (with a message) for a matrix the quant map does not hold.
+static void expected_converted(const m5_config *c, const m5_converted *v, entries *out,
+                               char *problem, size_t size) {
+  entries src = {0};
+  expected(c, &src);
+  out->oom = src.oom;
+  uint32_t matched = 0;
+  for (size_t i = 0; i < src.count && !out->oom; ++i) {
+    const entry *w = &src.items[i];
+    const char *key = w->key;
+    if (is_vision(key) || ends(key, ".qscale_weight") || (starts(key, "mtp_") && !v->mtp))
+      continue;
+    const char *ex = strstr(key, ".experts.");
+    if (ex) {
+      // One set per layer, written when its first expert tensor comes by.
+      if (!ends(key, ".experts.0.w1.weight"))
+        continue;
+      size_t n = (size_t)(ex - key) + 1;
+      char prefix[96];
+      snprintf(prefix, sizeof prefix, "%.*s", (int)n, key);
+      want(out, QD_TYPE_U32, c->experts, M5_EXPERT_RECORD, "%sexperts.table", prefix);
+      push(out, format("%sexperts.codes", prefix), QD_TYPE_U32, 1, 0, 0, 0, -1);
+      want(out, QD_TYPE_BF16, (uint64_t)c->experts * m5_expert_values(c), 0, "%sexperts.scales",
+           prefix);
+      continue;
+    }
+    if (ends(key, ".attention.k_conv1d.weight") || ends(key, ".attention.v_conv1d.weight"))
+      continue;
+    if (ends(key, ".attention.q_conv1d.weight")) {
+      uint64_t h = c->gdp_heads, hh = c->gdp_householder;
+      uint64_t rows = h * c->gdp_qk_dim * (1 + hh) + hh * h * c->gdp_v_dim;
+      size_t n = strlen(key) - strlen("q_conv1d.weight");
+      want(out, QD_TYPE_BF16, rows, c->gdp_conv, "%.*sconv_w", (int)n, key);
+      continue;
+    }
+    if (w->dtype == QD_TYPE_BF16 && w->rank == 2) {
+      if (!ends(key, ".weight")) {
+        if (!problem[0])
+          snprintf(problem, size, "no converted form for %s", key);
+        continue;
+      }
+      char *name = checkpoint_name(c, key);
+      if (!name) {
+        out->oom = 1;
+        break;
+      }
+      size_t n = strlen(name);
+      if (n > 7 && !strcmp(name + n - 7, ".weight"))
+        name[n - 7] = 0;
+      const m5_quant *q = m5_converted_matrix(v, name);
+      if (!q && !problem[0])
+        snprintf(problem, size, "quench_nemochonk.json: no quant entry for %s", name);
+      free(name);
+      if (!q)
+        continue;
+      ++matched;
+      if ((q->rows != w->rows || q->columns != w->columns) && !problem[0])
+        snprintf(problem, size, "quench_nemochonk.json: quant %s has shape %llu x %llu; expected "
+                                "%llu x %llu",
+                 q->name, (unsigned long long)q->rows, (unsigned long long)q->columns,
+                 (unsigned long long)w->rows, (unsigned long long)w->columns);
+      size_t stem = strlen(key) - 7;
+      want(out, QD_TYPE_U32, w->rows, w->columns * q->bits / 32, "%.*s.weight", (int)stem, key);
+      want(out, QD_TYPE_BF16, w->rows, w->columns / q->group, "%.*s.scales", (int)stem, key);
+      want(out, QD_TYPE_BF16, w->rows, w->columns / q->group, "%.*s.biases", (int)stem, key);
+      continue;
+    }
+    uint8_t dtype = w->dtype;
+    if (ends(key, "_logit") || ends(key, ".attention.decay.A_log") ||
+        ends(key, ".attention.decay.dt_bias"))
+      dtype = QD_TYPE_F32;
+    want(out, dtype, w->rows, w->columns, "%s", key);
+  }
+  if (!problem[0] && matched != v->quant_count)
+    snprintf(problem, size, "quench_nemochonk.json: %u quant entries name no matrix of this "
+                            "configuration",
+             v->quant_count - matched);
+  free_entries(&src);
+}
+
+// Reads one tensor's bytes.
+static int read_tensor(const qd_checkpoint *checkpoint, const qd_tensor *t, void *data) {
+  int fd = openat(qd_checkpoint_directory(checkpoint), qd_checkpoint_shard(checkpoint, t->shard),
+                  O_RDONLY);
+  if (fd < 0)
+    return -1;
+  uint64_t done = 0;
+  while (done < t->bytes) {
+    ssize_t n = pread(fd, (uint8_t *)data + done, t->bytes - done, (off_t)(t->offset + done));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    done += (uint64_t)n;
+  }
+  close(fd);
+  return done == t->bytes ? 0 : -1;
+}
+
+static const qd_tensor *find_tensor(const qd_checkpoint *checkpoint, const char *name) {
+  uint32_t n = qd_checkpoint_count(checkpoint);
+  for (uint32_t i = 0; i < n; ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(checkpoint, i);
+    if (!strcmp(t->name, name))
+      return t;
+  }
+  return NULL;
+}
+
+// Each layer's table against the records its widths give, and the lengths of
+// its code and scale buffers.
+static int check_tables(const m5_config *c, const qd_checkpoint *checkpoint, char *error,
+                        size_t size) {
+  uint32_t n = qd_checkpoint_count(checkpoint);
+  uint32_t *table = malloc((size_t)c->experts * M5_EXPERT_RECORD * sizeof *table);
+  if (!table)
+    return fail(error, size, "out of memory");
+  int st = 0;
+  for (uint32_t i = 0; i < n && !st; ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(checkpoint, i);
+    if (!ends(t->name, ".experts.table"))
+      continue;
+    if (read_tensor(checkpoint, t, table)) {
+      st = fail(error, size, "%s: cannot read", t->name);
+      break;
+    }
+    uint64_t words = 0, values = 0;
+    for (uint32_t e = 0; e < c->experts && !st; ++e) {
+      const uint32_t *r = table + (size_t)e * M5_EXPERT_RECORD;
+      uint32_t bits = r[0];
+      uint64_t half = m5_expert_words(c, bits) / 2, sv = m5_expert_values(c) / 2;
+      if (bits < 2 || bits > 4)
+        st = fail(error, size, "%s: expert %u is %u-bit; the kernels take 2, 3 or 4", t->name, e,
+                  bits);
+      else if (r[1] != words || r[2] != values || r[3] != words + half || r[4] != values + sv)
+        st = fail(error, size, "%s: expert %u's record is not the packed layout's", t->name, e);
+      words += 2 * half;
+      values += 2 * sv;
+      if (words > UINT32_MAX)
+        st = fail(error, size, "%s: code offsets pass 32 bits", t->name);
+    }
+    if (st)
+      break;
+    char name[256];
+    size_t stem = strlen(t->name) - strlen("table");
+    snprintf(name, sizeof name, "%.*scodes", (int)stem, t->name);
+    const qd_tensor *codes = find_tensor(checkpoint, name);
+    snprintf(name, sizeof name, "%.*sscales", (int)stem, t->name);
+    const qd_tensor *scales = find_tensor(checkpoint, name);
+    if (!codes || codes->bytes != words * 4)
+      st = fail(error, size, "%.*scodes: expected %llu words from the table", (int)stem, t->name,
+                (unsigned long long)words);
+    else if (!scales || scales->bytes != values * 2)
+      st = fail(error, size, "%.*sscales: expected %llu values from the table", (int)stem,
+                t->name, (unsigned long long)values);
+  }
+  free(table);
+  return st;
+}
+
+int m5_check_converted(const m5_config *c, const m5_converted *v,
+                       const qd_checkpoint *checkpoint, m5_manifest *out, char *error,
+                       size_t size) {
+  entries want_list = {0};
+  char problem[512] = "";
+  expected_converted(c, v, &want_list, problem, sizeof problem);
+  if (problem[0]) {
+    memset(out, 0, sizeof *out);
+    free_entries(&want_list);
+    return fail(error, size, "%s", problem);
+  }
+  if (compare(c, &want_list, checkpoint, out, error, size))
+    return -1;
+  return check_tables(c, checkpoint, error, size);
 }

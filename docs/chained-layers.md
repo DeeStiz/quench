@@ -46,4 +46,4 @@ Medians of 32 kept calls, in milliseconds. Native cells give wall and GPU time.
 
 ## Evidence
 
-Under `<archive>/step2/20261207T223651Z-chained-layers`: `results.json` (SHA-256 `fb57fb60bd7ff29ddc30794e5637f32b1e71ae205cda9afc4eeadebee0d8e33d`) with every call, its gap and thermal state, plus the run log, the host library, the metallib and the tool source.
+Under `$ARCHIVE/step2/20261207T223651Z-chained-layers` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)): `results.json` (SHA-256 `fb57fb60bd7ff29ddc30794e5637f32b1e71ae205cda9afc4eeadebee0d8e33d`) with every call, its gap and thermal state, plus the run log, the host library, the metallib and the tool source.

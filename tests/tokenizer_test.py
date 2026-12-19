@@ -54,6 +54,14 @@ def corpus(quick: bool, repo: Path):
     for _ in range(2000 if quick else 40000):
         n = rng.randint(1, 40)
         yield "".join(rng.choice(ALPHABET) for _ in range(n)), False
+    # Cross the short/long BPE cutoff, with odd lengths and equal ranks.
+    # Include exact powers of two and neighbors at several levels.
+    for n in (62, 63, 64, 65, 66, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025, 8193):
+        for text in ("x" * n, ("ababaa" * n)[:n], "!" * n, "漢字" * n,
+                     "".join(rng.choices("ABCDEabcdef", k=n))):
+            yield text, False
+    yield "7" * 16385 + "٠١٢③" + "0" * 128, False
+    yield "abc" * 512 + "<|im_end|>" + "xyz" * 384, True
     for n in (1, 2, 3, 50, 3000):
         for ws in (" ", "\n", "\t", " \n", "\r\n", "\n ", "  \t"):
             yield ws * n, False

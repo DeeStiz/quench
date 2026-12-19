@@ -10,14 +10,19 @@ The default output budget is eight IDs. The built-in chunk size is 2,048, capped
 
 | Adapter | Behaviour and options |
 | --- | --- |
-| Qwen4 | With no overrides, plain below 32 **output** IDs, otherwise depth-2 batched MTP, 32,768 draft IDs and copies (gram 8, limit 7). Setting batch verification, a draft vocabulary or copies also selects this preset on shorter requests unless depth or DFlash2 is explicit. |
+| Qwen4 with an MTP head | With no overrides, plain below 32 **output** IDs, otherwise depth-2 batched MTP, 32,768 draft IDs and copies (gram 8, limit 7). Setting batch verification, a draft vocabulary or copies also selects this preset on shorter requests unless depth or DFlash2 is explicit. |
+| [Qwen4 mlx-lm text](qwen4.md#mlx-lm-text-exports) | Without an MTP head, automatic decoding stays plain at all output lengths. Explicit MTP and its draft options still require a head. |
 | Qwen4 explicit modes | `--mtp 0` for plain, `--mtp 1` through `--mtp 3` for the head with extras opt-in. `--dflash DIR` selects [DFlash2](dflash-performance.md) with batched verification. It rejects positive MTP depth and a draft vocabulary. Add `--copy-drafts` explicitly for copies with DFlash2. |
 | Inkling-2-Loop | At 32 output IDs the automatic path enables copies and looks for `mtp.safetensors`. Automatic greedy decoding pauses DSpark proposals for 32 generated IDs when 12 eligible blocks accept fewer than 0.1 drafts per block plus 20% of the proposed drafts. Copy proposals and DSpark state updates continue. Explicit `--mtp 1` through `--mtp 7` requests DSpark and caps drafts at the trained width. `--mtp 0` alone disables the automatic preset. |
 | Nemotron-H | Plain greedy generation. No draft or reuse options. |
 | Qwen3.5 | Plain greedy generation with BF16 KV and [BF16 or affine weights](server.md#qwen35-text-chat). [Sabi LoopRes](sabi.md) runs at depth 2. `--loop-depth 1` through `3` overrides an ACE sidecar’s depth. See [ACE-Music](ace-music.md) for required sidecar files. Other families reject `--loop-depth` and a set `QUENCH_LOOP_DEPTH`. |
-| [Gemma 4 12B Unified](google-models.md) | Greedy by default with BF16 KV. Pass rendered text IDs including BOS. Add `--copy-drafts 4 --copy-limit 7` for [verified copies](google-models.md#reuse-conversation-parking-loop-guard-and-speculative-decoding). No MTP, DFlash2 or loop sidecar. Generation continues through turn boundaries to the requested count. |
+| [Gemma 4](google-models.md) | 12B Unified and 26B-A4B MoE. Greedy by default with BF16 KV. Pass rendered text IDs including BOS. Add `--copy-drafts 8 --copy-limit 7` (matching the server default) for [verified copies](google-models.md#reuse-conversation-parking-loop-guard-and-speculative-decoding). No MTP, DFlash2 or loop sidecar. Generation continues through turn boundaries to the requested count. |
+| [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2) | Plain greedy with BF16 KV. Add `--dflash DIR` for the matching INT4 assistant. |
+| [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg checkpoint only (`tools/nemochonk_convert.py`). Plain greedy generation with BF16 KV; refuses `--mtp`, DFlash2, copy drafts, batched verification and NVFP4 KV. |
 
 For long prompts, `--ids-stdin` reads a single JSON array of unsigned token IDs instead of `--ids ID...`. The same position limit applies. For an Inkling copy-only baseline, use `--copy-drafts 8 --no-dspark` even when the sidecar is installed. See [matched comparisons](benchmarks.md#adapter-comparisons).
+
+Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--optimize auto|latency|throughput|memory`, `--explain`, `--metallib PATH`, `--no-overlap`, `--no-prewarm`, `--prime-parts`, `--scratch-limit-gib GIB`, `--experimental-batch-verify` and `--experimental-draft-vocab`.
 
 `--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`. On Qwen4, `QUENCH_KV_CACHE=nvfp4` supplies the command-line default when the option is omitted. An explicit `--kv-cache bf16` wins. C callers set `kv_cache_q4` directly. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
 
@@ -32,7 +37,7 @@ build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6 --mtp 3
 ```
 
-`MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 131,200 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). The optional `--dflash-max-rows N` bounds target verification at 3–8 rows including the pending token (default 8). The reported `mtp_depth` is this limit minus one. Copied drafts still use `--copy-limit`. See the [original four-row comparison](swift-qwen4.md), [corrected boundary tests](qwen4-verification.md#when-a-block-crosses-an-attention-boundary) and [BF16 head comparison](engine-audit.md#draft-methods). The deployed six-row ceiling is specific to the primary profile. For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
+`MODEL` is a model folder or the name of one in `~/.quench/models` (or `$QUENCH_MODELS`). Native requests use up to 131,200 positions. Use `--dflash DIR` for [DFlash2 drafting](dflash-performance.md). The optional `--dflash-max-rows N` bounds target verification at 3–8 rows for Qwen4 or 2–8 for Glimmer including the pending token (default 8). The reported `mtp_depth` is this limit minus one. Copied drafts still use `--copy-limit`. See the [original four-row comparison](swift-qwen4.md), [corrected boundary tests](qwen4-verification.md#when-a-block-crosses-an-attention-boundary) and [BF16 head comparison](engine-audit.md#draft-methods). The deployed six-row ceiling is specific to the primary profile. For capacity accounting, see [the entry point](native-engine.md#entry-point). To work with text, use the [chat server](server.md).
 
 ## Qwen4 checks and measurements
 
@@ -93,7 +98,7 @@ On the final expert-fusion build, the same bindings used for generation reached 
 
 ## Checking a completion
 
-Run hardware comparisons in an [approved isolated benchmark window](../AGENTS.md). For `PY` and fixture paths see the [historical setup](step2-handoff.md#reproduce-on-dereks-m5-max). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
+Run hardware comparisons in an [approved isolated benchmark window](../AGENTS.md). For `PY` and fixture paths see the [historical setup](step2-handoff.md#reproduce-the-archived-step-2-environment). The pinned reference is the oMLX 0.8.6rc1 release (commit `9f86abb`). Run it with the Python inside that release's app, whose compiled kernels the published wheels cannot load under Python 3.15. Mount the app image read-only; nothing needs installing. `tools/pin_check.py` records the image's SHA-256, and the reference tools check the oMLX and MLX versions, the compiled kernels and the checkpoint metadata before loading:
 
 ```sh
 gh release download v0.8.6rc1 -R jundot/omlx -p 'oMLX-0.8.6rc1-macos26-27.dmg' -D "$TMPDIR"

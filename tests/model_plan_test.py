@@ -439,6 +439,29 @@ class Check(unittest.TestCase):
                              code=0)
         return plan["scratch"]
 
+    def test_gemma_moe_scratch(self):
+        # Same backbone, with and without the 26B expert bank. No packed
+        # input matrix or separate up matrix, including just past 8 rows.
+        dense = dict(GEMMA, hidden_size=2816)
+        moe = dict(dense, enable_moe_block=True, num_experts=128,
+                   top_k_experts=8, moe_intermediate_size=704)
+        write_model(self.root / "dense", dense, TENSORS)
+        write_model(self.root / "moe", moe, TENSORS)
+        for rows in (8, 9, 2048):
+            args = ("--chunk", str(rows))
+            extra = self.scratch(self.root / "moe", *args) - self.scratch(self.root / "dense", *args)
+            padded = (rows + 15) // 16 * 16
+            slots = rows * 8
+            buffers = [padded * 2816 * 2] * 3 + [padded * 128 * 2, slots * 4, slots * 4,
+                                                 8 * 8 * 704 * 2]
+            if rows > 8:
+                active = min(slots, 128)
+                cap = (active + (slots - active) // 16) * 16
+                bound = active + (slots - active) // 64
+                buffers += [slots * 4, cap // 16 * 4, (bound + 1) * 4,
+                            cap * 4, cap * 704 * 2, cap * 2816 * 2]
+            self.assertEqual(extra, sum((size + 16383) // 16384 * 16384 for size in buffers))
+
     def test_scratch_is_what_the_engine_reports(self):
         # scratch_bytes from quench-generate for an 8-ID and a 2,500-ID prompt
         # (chunks of 2,048 and 452 rows) and 64 output IDs on the checkpoints
@@ -667,6 +690,52 @@ class Check(unittest.TestCase):
                            capture_output=True, text=True, env=env)
         plan = json.loads(r.stdout) if r.stdout.strip() else None
         return plan, r
+
+    def test_qwen4_score_pool_limit(self):
+        def scratch(capacity, rows, fmt):
+            plan, result = self.qwen4_check(
+                f"band-{rows}-{fmt}-{capacity}", qwen4_config(40, "LLLA"),
+                "--capacity", str(capacity), "--chunk", str(rows), "--kv-cache", fmt)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return plan["scratch"]
+
+        for rows, fmt, end, mib in ((2048, "bf16", 32768, 64),
+                                    (2048, "nvfp4", 16384, 32),
+                                    (1024, "bf16", 32768, 32)):
+            with self.subTest(rows=rows, fmt=fmt):
+                small = scratch(end // 2, rows, fmt)
+                at_limit = scratch(end, rows, fmt)
+                self.assertEqual(at_limit - small, mib << 20)
+                self.assertEqual(scratch(65536, rows, fmt), at_limit)
+                self.assertEqual(scratch(131072, rows, fmt), at_limit)
+
+    def test_qwen4_mlx_layout(self):
+        # Sparse files with representative dimensions. All the source
+        # tensors are 16-byte aligned, so only conversions add copies.
+        model = self.root / "mlx-text"
+        hc = "model.layers.0.attn_hyper_connection.input_mix_weight_down"
+        ple = "model.layers.1.ple.ple_embedding.ngram_embedding.0.weight"
+        tensors = [("model.embed_tokens.weight", "U32", [32, 256]),
+                   ("lm_head.weight", "U32", [32, 256]),
+                   (hc + ".weight", "U32", [260, 1024]),
+                   (hc + ".scales", "BF16", [260, 128]),
+                   (hc + ".biases", "BF16", [260, 128]),
+                   ("model.layers.0.self_attn.q_norm.weight", "BF16", [256]),
+                   (ple, "U32", [8, 16])]
+        write_model(model, qwen4_config(), tensors)
+        plan, _ = self.check(str(model), "--memory-gib", "64", code=0)
+        self.assertEqual((plan["drafts"], plan["draft_weights"]), ("none", 0))
+        self.assertEqual(plan["host_bytes"], 8 * 64)
+        converted = pg(32 * 2048) + pg(32 * 1536)
+        converted += pg(256 * 8192) + pg(4 * 8192)  # split and widen the mix down
+        converted += 2 * (pg(256 * 256) + pg(4 * 256))
+        converted += pg(512) + pg(2)  # norm and folded PLE scale
+        self.assertEqual(plan["weight_copies"], converted)
+        plain, _ = self.check(str(model), "--memory-gib", "64", "--plain", code=0)
+        self.assertEqual(plan["total"], plain["total"])
+        _, error = self.check(str(model), "--mtp", "2")
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn("no MTP head", error.stdout + error.stderr)
 
     def test_qwen4_layers_follow_the_config(self):
         # The layer count and the order of layer kinds are the sizes the Qwen4

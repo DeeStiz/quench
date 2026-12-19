@@ -6,26 +6,67 @@
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
+//   Add "measure": true for thermal endpoints, process peak and GPU decode time.
 //   Add "logits": true to return the last BF16 row as hex words.
 //   {"close": true}
 // and prints one JSON result line per request.
+// Glimmer only: "follow_ids" feeds recorded IDs back through the mutable
+// stream callback. "steps" retains each target draw and the draft counters
+// immediately before replacing it, plus elapsed wall time from stream start.
 #include "../src/adapter.h"
 #include "../src/engine.h"
 
 #include <jansson.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+int stage_thermal(void);
 
 typedef struct {
   json_t *out;
   uint32_t stop_after;
+  json_t *follow, *steps;
+  const qd_engine_result *result;
+  double start;
 } sink;
+
+static double seconds(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int valid_path(qd_engine *e, const json_t *path, uint32_t count) {
+  uint32_t vocab = 0;
+  if (!count || !json_is_array(path) || json_array_size(path) != count ||
+      strcmp(qd_engine_arch(e), "muse_glimmer") || !qd_engine_logits(e, &vocab))
+    return 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const json_t *id = json_array_get(path, i);
+    if (!json_is_integer(id) || json_integer_value(id) < 0 ||
+        json_integer_value(id) >= (json_int_t)vocab)
+      return 0;
+  }
+  return 1;
+}
 
 static int emit(void *context, uint32_t *ids, uint32_t count) {
   sink *s = context;
-  for (uint32_t i = 0; i < count; ++i)
+  for (uint32_t i = 0; i < count; ++i) {
+    if (s->follow) {
+      json_array_append_new(s->steps, json_pack("[i,i,i,f]", (int)ids[i],
+                            (int)s->result->mtp[0], (int)s->result->mtp[1],
+                            seconds() - s->start));
+      ids[i] = (uint32_t)json_integer_value(
+          json_array_get(s->follow, json_array_size(s->out)));
+    }
     json_array_append_new(s->out, json_integer(ids[i]));
+  }
   return s->stop_after && json_array_size(s->out) >= s->stop_after;
 }
 
@@ -55,7 +96,9 @@ int main(void) {
                                : QD_ARCH_UNKNOWN;
       int is_ink = arch == QD_ARCH_INKLING2;
       int plain = arch == QD_ARCH_NEMOTRON_H ||
-                  arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4; // no drafts yet
+                  arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4 ||
+                  arch == QD_ARCH_MISTRAL5 ||
+                  arch == QD_ARCH_MUSE_GLIMMER;
       json_t *ld = json_object_get(open, "loop_depth");
       if (json_is_integer(ld)) {
         char depth[16];
@@ -76,7 +119,8 @@ int main(void) {
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
           .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
-          .dflash_dir = df};
+          .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
+          .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
       if (arch == QD_ARCH_GEMMA4) {
         o.copy_gram =
             (uint32_t)json_integer_value(json_object_get(open, "copy_gram"));
@@ -98,13 +142,15 @@ int main(void) {
       uint32_t *ids = array(json_object_get(c, "ids"), &count);
       uint32_t *split = array(json_object_get(c, "splits"), &splits);
       uint32_t *stop = array(json_object_get(c, "stops"), &stops);
-      sink s = {json_array(),
-                (uint32_t)json_integer_value(json_object_get(c, "stop_after"))};
+      sink s = {.out = json_array(),
+                .stop_after = (uint32_t)json_integer_value(json_object_get(c, "stop_after")),
+                .follow = json_object_get(c, "follow_ids")};
       qd_engine_request q = {
           .ids = ids, .count = count,
           .max_tokens = (uint32_t)json_integer_value(json_object_get(c, "max_tokens")),
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .reuse = json_is_true(json_object_get(c, "reuse")),
+          .early_mark = json_is_true(json_object_get(c, "early_mark")),
           .splits = split, .split_count = splits};
       json_t *sj = json_object_get(c, "sampling");
       qd_engine_sampling sampling = {
@@ -116,9 +162,19 @@ int main(void) {
           .seed = (uint64_t)json_integer_value(json_object_get(sj, "seed"))};
       if (sj)
         q.sampling = &sampling;
+      int measure = json_is_true(json_object_get(c, "measure"));
+      int initial_thermal = measure ? stage_thermal() : 0;
       qd_engine_result r;
       int status = -1;
-      if (e && json_is_true(json_object_get(c, "fixed"))) {
+      int fixed = json_is_true(json_object_get(c, "fixed"));
+      int invalid = s.follow && (fixed || stops || s.stop_after ||
+                                 !valid_path(e, s.follow, q.max_tokens));
+      if (s.follow && !invalid) {
+        s.steps = json_array();
+        s.result = &r;
+        s.start = seconds();
+      }
+      if (e && fixed && !invalid) {
         uint32_t *out = q.max_tokens <= QD_ENGINE_MAX_CAPACITY
                             ? calloc(q.max_tokens, sizeof *out) : NULL;
         if (out)
@@ -128,11 +184,12 @@ int main(void) {
           r.generated = q.max_tokens;
         }
         free(out);
-      } else if (e) {
+      } else if (e && !invalid) {
         status = qd_engine_stream(e, &q, &r);
       }
       json_t *result = status
-          ? json_pack("{s:s}", "error", e ? qd_engine_error(e) : "no engine")
+          ? json_pack("{s:s}", "error", invalid ? "invalid Glimmer follow_ids"
+                                                  : e ? qd_engine_error(e) : "no engine")
           : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i,s:i}", "out", s.out,
                       "reused", (int)r.reused, "source", (int)r.reuse_source,
                       "generated", (int)r.generated, "first_id_s", r.first_id_s,
@@ -143,8 +200,22 @@ int main(void) {
                       "parked_bytes", (json_int_t)r.parked_bytes,
                       "park_s", r.park_s, "shared", (int)r.shared,
                       "fork", (int)r.fork);
-      if (status)
+      if (status) {
         json_decref(s.out);
+        json_decref(s.steps);
+      } else if (s.steps) {
+        json_object_set_new(result, "steps", s.steps);
+      }
+      if (!status && measure) {
+        struct rusage_info_v4 usage = {0};
+        if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage))
+          return 1;
+        json_object_set_new(result, "peak_bytes",
+                            json_integer((json_int_t)usage.ri_lifetime_max_phys_footprint));
+        json_object_set_new(result, "thermal", json_pack("[i,i]", initial_thermal, stage_thermal()));
+        json_object_set_new(result, "chunks", json_integer(r.chunks));
+        json_object_set_new(result, "decode_gpu_s", json_real(r.decode_gpu_s));
+      }
       if (!status && json_is_true(json_object_get(c, "logits"))) {
         uint32_t nlogits = 0;
         const uint16_t *row = qd_engine_logits(e, &nlogits);

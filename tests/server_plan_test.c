@@ -120,6 +120,12 @@ static void decisions(void) {
   qs_decide(&none, &hw, 30 * GIB, 0, 0, &d);
   assert(d.action == QS_LOAD && d.capacity == 65536 && !d.message[0]);
   assert(!qs_memory_json(&none, &hw));
+  assert(qs_lane_bytes(&none, 41 * GIB) == 41 * GIB);
+  assert(qs_lane_bytes(NULL, 41 * GIB) == 41 * GIB);
+  qs_model_plan q4 = planned(25 * GIB, 131072, 1);
+  assert(qs_lane_bytes(&q4, 41 * GIB) == 25 * GIB);
+  q4.plan.total = 0;
+  assert(qs_lane_bytes(&q4, 41 * GIB) == 41 * GIB);
 
   // The log line carries the parts and the verdict.
   char line[1024];
@@ -181,7 +187,7 @@ static void default_capacity(void) {
   static const uint32_t families[] = {0, 9, 10, 11};
   static const qd_arch archs[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
                                   QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
-                                  QD_ARCH_UNKNOWN};
+                                  QD_ARCH_MUSE_GLIMMER, QD_ARCH_UNKNOWN};
   unsigned checked = 0, long_context = 0;
   for (size_t w = 0; w < sizeof weights / sizeof *weights; ++w) {
     // Two shards, as tune_device.m summed every *.safetensors in the folder.

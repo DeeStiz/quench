@@ -335,5 +335,67 @@ class ServerPlanFlag(unittest.TestCase):
             self.assertEqual(out["models"][0]["capacity"], capacity, family)
 
 
+NEMOCHONK = Path(os.environ.get("QUENCH_TEST_NEMOCHONK",
+                                str(Path.home() / "models/NemoChonk-95B-A7B-KS33mg-quench")))
+QWEN3_TTS_GIB = 4.26  # Qwen3-TTS 1.7B-Base's admission plan (docs/qwen3-tts.md)
+
+
+@unittest.skipUnless((NEMOCHONK / "quench_nemochonk.json").exists(), "no converted NemoChonk checkpoint")
+class NemoChonkPlan(unittest.TestCase):
+    """The converted NemoChonk checkpoint as an alternate on the 48 GiB M5 Max
+    (simulated: 36 GiB working set; the real one is 37.44 GiB). Reads only
+    safetensors headers."""
+    MAC = ("--memory-gib", 48, "--gpu-family", 10)
+
+    def test_plan_matches_the_engine(self):
+        plan = cli(NEMOCHONK, *self.MAC, code=0)
+        self.assertEqual((plan["family"], plan["capacity"], plan["chunk"], plan["kv"], plan["drafts"]),
+                         ("mistral_large5", 65536, 2048, "bf16", "none"))
+        # Measured with qwen35_cli on the converted checkpoint. The planner
+        # also counts small page-alignment overheads.
+        self.assertEqual(plan["scratch"], 480788480)
+        self.assertLess(abs(plan["total"] - 36307255296) / 36307255296, 0.001, plan["total"])
+        self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
+
+    def test_embedding_pages_stop_at_capacity(self):
+        # This conversion has 1,536 code bytes and two 96-byte scale/bias
+        # rows per ID. Only the IDs of one chunk need space on the device.
+        small = cli(NEMOCHONK, *self.MAC, "--capacity", 128, code=0)
+        large = cli(NEMOCHONK, *self.MAC, "--capacity", 2048, code=0)
+        self.assertEqual((small["chunk"], large["chunk"]), (2048, 2048))
+        self.assertEqual(small["weights"], large["weights"])
+        # State includes the page rounding for scratch. On these two
+        # shapes that is the gap to the next whole 16 KiB page.
+        page = 16384
+
+        def state(plan):
+            return plan["state"] - (-plan["scratch"] % page)
+
+        def pages(rows):
+            return sum((rows * stride + page - 1) // page for stride in (1536, 96, 96))
+
+        self.assertEqual(state(large) - state(small), (pages(2048) - pages(128)) * page)
+
+    def test_score_storage_is_bounded(self):
+        short = cli(NEMOCHONK, *self.MAC, code=0)
+        full = cli(NEMOCHONK, *self.MAC, "--capacity", 131072, code=0)
+        self.assertEqual(full["capacity"], 131072)
+        self.assertEqual(full["scratch"], short["scratch"])
+        self.assertEqual(full["total"] - short["total"], full["kv_bytes"] - short["kv_bytes"])
+
+    def test_no_room_for_qwen3_tts(self):
+        # Qwen3-TTS's own admission (allocated + plan <= working set) cannot
+        # pass beside NemoChonk, so /v1/audio/speech with qwen3-tts gets 503
+        # while NemoChonk is the active chat model.
+        plan = cli(NEMOCHONK, *self.MAC, code=0)
+        self.assertGreater(plan["total"] + QWEN3_TTS_GIB * GIB, plan["working_set"])
+        self.assertGreater(plan["total"] + QWEN3_TTS_GIB * GIB, 40200896512)  # the real M5 Max
+        # Switching to NemoChonk while Qwen3-TTS is resident does not fit; the
+        # server then unloads speech (chat_fit) and decides again.
+        plan = cli(NEMOCHONK, *self.MAC, "--resident-gib", QWEN3_TTS_GIB, "--switch", code=1)
+        self.assertEqual((plan["action"], plan["fit"]), ("refuse", "does not fit"))
+        self.assertIn("other lanes hold 4.26 GiB", plan["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,10 @@ void qs_decide(const qs_model_plan *p, const qd_hardware *hw, uint64_t resident,
 #undef ADD
 }
 
+uint64_t qs_lane_bytes(const qs_model_plan *p, uint64_t fallback_bytes) {
+  return p && p->planned && p->plan.total ? p->plan.total : fallback_bytes;
+}
+
 void qs_plan_line(const qs_model_plan *p, const qd_hardware *hw, char *out, size_t size) {
   if (!p->planned) {
     snprintf(out, size, "memory plan for %s: none (%s), %u positions", p->name,

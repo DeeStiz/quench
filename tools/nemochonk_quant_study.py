@@ -14,6 +14,14 @@ Subcommands (run in this order; each writes JSON under --out):
                  teacher-forced chat continuations; writes results_round{N}.json
                  (--round 1: MLX-rule rounding; 2: free affine, knapsack
                  allocations, pruning) and prints a markdown table
+  chat-generate  the base model's greedy continuations of CHAT_CALIB and
+                 CHAT_HELDOUT, all prompts decoded together (chat_rows.json)
+  save-chat-rows the committed copy, tools/nemochonk_chat_calibration.json
+  chat-calibrate router usage of the chat calibration rows (--prompts-only:
+                 of their prompts alone)
+  mix-usage      text usage plus weighted chat usage, for eval --usage-new
+  export-allocation  per-(layer, expert) widths of the KS knapsack as JSON for
+                 the converter (tools/nemochonk_alloc_*.json)
 
 Formats use Quench's existing MLX-style affine encoding (b-bit codes, one
 BF16 scale and bias per group) or OCP MXFP4. Sizes count scales and biases.
@@ -407,6 +415,208 @@ CHAT = [
 ]
 
 
+# Chat-format calibration: the model's own continuations of prompts unlike the
+# five in CHAT (coding, maths, general, tool calls), at reasoning effort low
+# and high. "calib" rows only feed router usage; "heldout" rows only score.
+TOOLS = {
+    "weather": {"name": "get_weather", "description": "Current weather for a city.",
+                "parameters": {"type": "object", "properties": {
+                    "city": {"type": "string"}, "unit": {"type": "string", "enum": ["c", "f"]}},
+                    "required": ["city"]}},
+    "search": {"name": "web_search", "description": "Search the web and return the top results.",
+               "parameters": {"type": "object", "properties": {
+                   "query": {"type": "string"}, "count": {"type": "integer"}}, "required": ["query"]}},
+    "calendar": {"name": "create_event", "description": "Add an event to the user's calendar.",
+                 "parameters": {"type": "object", "properties": {
+                     "title": {"type": "string"}, "start": {"type": "string", "description": "ISO 8601"},
+                     "minutes": {"type": "integer"}}, "required": ["title", "start"]}},
+    "files": {"name": "read_file", "description": "Read a file from the user's project.",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                             "required": ["path"]}},
+    "sql": {"name": "run_sql", "description": "Run a read-only SQL query on the sales database.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                           "required": ["query"]}},
+    "email": {"name": "send_email", "description": "Send an email.",
+              "parameters": {"type": "object", "properties": {
+                  "to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}},
+                  "required": ["to", "subject", "body"]}},
+}
+
+CHAT_CALIB = [
+    # coding
+    ("code", None, "Write a C function that checks whether a string is a palindrome, ignoring case."),
+    ("code", None, "What does this Python print and why? x = [1, 2, 3]; y = x; y.append(4); print(x)"),
+    ("code", None, "Implement binary search in Rust over a sorted slice of i32."),
+    ("code", None, "My JavaScript fetch call returns a Promise instead of the data. What am I doing wrong?"),
+    ("code", None, "Write a SQL query that returns the three customers with the highest total order value."),
+    ("code", None, "Explain the difference between a mutex and a semaphore with a short example in Go."),
+    ("code", None, "Refactor this to use a dictionary comprehension: d = {}\nfor k in keys:\n    d[k] = len(k)"),
+    ("code", None, "Write a bash one-liner that counts lines in every .c file under src, sorted by size."),
+    ("code", None, "How do I avoid a race condition when two goroutines append to the same slice?"),
+    ("code", None, "Write a Swift struct for a 2D vector with addition and a dot product."),
+    ("code", None, "Why does my C program segfault? int *p; *p = 5; printf(\"%d\", *p);"),
+    ("code", None, "Write a Metal compute kernel that adds two float arrays."),
+    ("code", None, "Give me a regular expression that matches ISO dates like 2026-12-18."),
+    ("code", None, "Write a Python generator that yields Fibonacci numbers forever."),
+    ("code", None, "Explain what a closure is in JavaScript with a counter example."),
+    ("code", None, "Write a TypeScript type for a function that takes a callback and returns a Promise."),
+    ("code", None, "Implement an LRU cache in Python with get and put in O(1)."),
+    ("code", None, "What is the time complexity of quicksort in the worst case, and how do you avoid it?"),
+    ("code", None, "Write a Makefile rule that rebuilds build/app when any file in src changes."),
+    ("code", None, "Convert this loop to use numpy: total = 0\nfor i in range(n):\n    total += a[i] * b[i]"),
+    ("code", None, "How do I read a large CSV file in chunks with pandas?"),
+    ("code", None, "Write a Kotlin data class for a user with a name, an email and an optional age."),
+    ("code", None, "Explain git rebase versus git merge for a feature branch."),
+    ("code", None, "Write a C++ RAII wrapper for a FILE pointer."),
+    # maths
+    ("maths", None, "What is the derivative of x^3 * sin(x)?"),
+    ("maths", None, "Solve for x: 3x + 7 = 2x - 5."),
+    ("maths", None, "A train travels 180 km in 2.5 hours. What is its average speed in m/s?"),
+    ("maths", None, "Is 221 a prime number?"),
+    ("maths", None, "What is the sum of the integers from 1 to 250?"),
+    ("maths", None, "Integrate 1 / (1 + x^2) from 0 to 1."),
+    ("maths", None, "How many ways can 5 people sit in a row if two of them must sit together?"),
+    ("maths", None, "What is the probability of rolling at least one six in four rolls of a fair die?"),
+    ("maths", None, "Find the eigenvalues of the matrix [[2, 1], [1, 2]]."),
+    ("maths", None, "Convert 0.375 to a fraction in lowest terms."),
+    ("maths", None, "What is 15% of 840, and what is 840 increased by 15%?"),
+    ("maths", None, "Prove that the square root of 2 is irrational."),
+    ("maths", None, "If log2(x) = 5, what is x?"),
+    ("maths", None, "A rectangle has a perimeter of 36 and an area of 80. What are its sides?"),
+    ("maths", None, "What is the greatest common divisor of 462 and 1071?"),
+    ("maths", None, "Compute 2^20 and say how many bytes that is in KiB."),
+    ("maths", None, "Expand (a + b)^4."),
+    ("maths", None, "What is the limit of (1 + 1/n)^n as n goes to infinity?"),
+    ("maths", None, "A loan of 10,000 at 5% interest compounded yearly: what is owed after 3 years?"),
+    ("maths", None, "Find the area of a triangle with sides 13, 14 and 15."),
+    ("maths", None, "How many diagonals does a convex decagon have?"),
+    ("maths", None, "Solve the system: x + y = 10, x - y = 4."),
+    ("maths", None, "What is the expected value of the maximum of two fair dice?"),
+    ("maths", None, "Simplify (x^2 - 9) / (x - 3)."),
+    # general
+    ("general", None, "Give me three tips for sleeping better."),
+    ("general", None, "Summarise the causes of the First World War in a paragraph."),
+    ("general", None, "Write a haiku about a lighthouse in winter."),
+    ("general", None, "What is the difference between weather and climate?"),
+    ("general", None, "How does a refrigerator keep food cold?"),
+    ("general", None, "Draft a polite email declining a meeting invitation."),
+    ("general", None, "Traduis en anglais : Je voudrais réserver une table pour deux ce soir."),
+    ("general", None, "¿Cuál es la capital de Australia y por qué no es Sídney?"),
+    ("general", None, "Explain photosynthesis to a ten-year-old."),
+    ("general", None, "What should I pack for a three-day hiking trip?"),
+    ("general", None, "Why do onions make people cry?"),
+    ("general", None, "Recommend a reading order for getting into science fiction."),
+    ("general", None, "What are the pros and cons of working from home?"),
+    ("general", None, "Write a short product description for a stainless steel water bottle."),
+    ("general", None, "How do vaccines train the immune system?"),
+    ("general", None, "Was ist der Unterschied zwischen 'seit' und 'seid'?"),
+    ("general", None, "Give me a recipe for a simple tomato soup."),
+    ("general", None, "Explain how compound interest works with an example."),
+    ("general", None, "What happened during the Apollo 13 mission?"),
+    ("general", None, "Write a limerick about a cat who learns to code."),
+    ("general", None, "How can I improve my public speaking?"),
+    ("general", None, "日本の首都はどこですか？簡単に説明してください。"),
+    ("general", None, "Compare electric cars and hybrids for someone who drives 20 km a day."),
+    ("general", None, "What is the plot of Hamlet in five sentences?"),
+    # tool calls
+    ("tool", ("weather",), "What's the weather like in Lisbon right now?"),
+    ("tool", ("weather", "calendar"), "If it's sunny in Oslo tomorrow, add a picnic at noon to my calendar."),
+    ("tool", ("search",), "Find the latest stable release of the Linux kernel."),
+    ("tool", ("search", "email"), "Look up today's euro to dollar rate and email it to finance@example.com."),
+    ("tool", ("calendar",), "Schedule a 30-minute call with the design team on Monday at 10:00."),
+    ("tool", ("files",), "Open src/main.c and tell me what the program does."),
+    ("tool", ("sql",), "Which product sold the most units last month?"),
+    ("tool", ("sql",), "How many orders were placed in each region in 2025?"),
+    ("tool", ("email",), "Email Sam that I'll be ten minutes late to standup."),
+    ("tool", ("weather",), "Should I bring an umbrella in Tokyo today?"),
+    ("tool", ("search",), "Who won the most recent Tour de France?"),
+    ("tool", ("files", "search"), "Read package.json and check whether any dependency has a known vulnerability."),
+    ("tool", ("calendar", "email"), "Book a team lunch for Friday at 12:30 and email the team about it."),
+    ("tool", ("sql", "email"), "Send me a summary of this week's revenue by product line."),
+    ("tool", ("weather",), "Compare the temperature in Paris and Berlin in Fahrenheit."),
+    ("tool", ("files",), "What version is set in the README.md of my project?"),
+    ("tool", ("search",), "Find three highly rated Italian restaurants near Union Square."),
+    ("tool", ("sql",), "List customers who have not ordered anything this year."),
+    ("tool", ("calendar",), "Move my dentist appointment to next Thursday at 15:00."),
+    ("tool", ("weather", "search"), "Is there a storm warning for Miami this weekend?"),
+    ("tool", ("email",), "Write and send a thank-you note to alex@example.com for the interview."),
+    ("tool", ("files", "sql"), "Read queries/report.sql and run it."),
+    ("tool", ("search",), "What is the population of Iceland?"),
+    ("tool", ("calendar", "weather"), "Plan a run for tomorrow morning when it is not raining in London."),
+]
+
+CHAT_HELDOUT = [
+    ("code", None, "Write a Python function that merges two sorted lists into one sorted list."),
+    ("code", None, "What does the static keyword mean on a C function?"),
+    ("code", None, "Write a Go HTTP handler that returns the current time as JSON."),
+    ("maths", None, "What is 144 divided by 0.12?"),
+    ("maths", None, "How many seconds are there in a leap year?"),
+    ("maths", None, "Factor x^2 + 5x + 6."),
+    ("general", None, "Why is the ocean salty?"),
+    ("general", None, "Write two sentences welcoming new members to a chess club."),
+    ("general", None, "What is the difference between a virus and a bacterium?"),
+    ("tool", ("weather",), "Do I need a coat in Chicago this evening?"),
+    ("tool", ("sql",), "What was our best sales day in November?"),
+    ("tool", ("calendar", "email"), "Set up a review meeting on Wednesday at 14:00 and tell Priya about it."),
+]
+
+
+def chat_request_ids(tok, text, effort, tools=None):
+    from mistral_common.protocol.instruct.messages import UserMessage
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from mistral_common.protocol.instruct.tool_calls import Function, Tool
+    tl = [Tool(function=Function(**TOOLS[t])) for t in tools] if tools else None
+    req = ChatCompletionRequest(messages=[UserMessage(content=text)], tools=tl, reasoning_effort=effort)
+    return tok.encode_chat_completion(req).tokens
+
+
+CHAT_ROWS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nemochonk_chat_calibration.json")
+
+
+def load_chat_rows(args):
+    """chat_rows.json from the study directory, else the committed copy
+    (tools/nemochonk_chat_calibration.json, generated IDs only; the prompt IDs
+    are re-encoded and checked against the recorded hash)."""
+    rows_ = _load(args, "chat_rows.json")
+    if rows_ is not None or not os.path.exists(CHAT_ROWS_FILE):
+        return rows_
+    with open(CHAT_ROWS_FILE) as f:
+        saved = json.load(f)
+    tok = R.load_tokenizer(args.model)
+    for r in saved["rows"]:
+        r["prompt_ids"] = chat_request_ids(tok, r["prompt"], r["effort"], r["tools"])
+        r["done"] = True
+    got = hashlib.sha256(json.dumps([r["prompt_ids"] for r in saved["rows"]]).encode()).hexdigest()
+    if got != saved["prompt_ids_sha256"]:
+        print(f"warning: prompt IDs differ from the recorded ones ({got})", file=sys.stderr)
+    return saved["rows"]
+
+
+def cmd_save_chat_rows(args):
+    """Write the committed copy of chat_rows.json (no prompt IDs)."""
+    rows_ = _load(args, "chat_rows.json")
+    keep = ("split", "category", "effort", "tools", "prompt", "max_new", "ids")
+    out = {"about": "NemoChonk base-model greedy continuations (tools/nemochonk_reference.py, BF16/FP8/MXFP4 "
+                    "as stored) of CHAT_CALIB and CHAT_HELDOUT; see docs/nemochonk.md",
+           "prompt_ids_sha256": hashlib.sha256(json.dumps([r["prompt_ids"] for r in rows_]).encode()).hexdigest(),
+           "rows": [{k: r[k] for k in keep} for r in rows_]}
+    text = "{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(v)}" for k, v in out.items() if k != "rows")
+    text += ',\n "rows": [\n' + ",\n".join("  " + json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in out["rows"]) + "\n ]\n}\n"
+    with open(CHAT_ROWS_FILE, "w") as f:
+        f.write(text)
+    print(f"{CHAT_ROWS_FILE}: {len(rows_)} rows")
+
+
+def chat_jobs(calib_new, heldout_new):
+    """Calibration prompts alternate effort low/high; held-out ones too."""
+    jobs = []
+    for split, items, n in (("calib", CHAT_CALIB, calib_new), ("heldout", CHAT_HELDOUT, heldout_new)):
+        for i, (cat, tools, text) in enumerate(items):
+            jobs.append({"split": split, "category": cat, "effort": ("low", "high")[i % 2],
+                         "tools": list(tools) if tools else None, "prompt": text, "max_new": n})
+    return jobs
+
+
 # ---------------------------------------------------------------------------
 # Sizes
 # ---------------------------------------------------------------------------
@@ -567,7 +777,7 @@ def allocate(usage, cfg, expert_bits_avg, smooth=None):
     return {k: LADDER[lv][0] for k, lv in level.items()}
 
 
-def candidates_round2(usage, cfg, ck):
+def candidates_round2(usage, cfg, ck, usage_new=None):
     moe = [b.index for b in cfg.blocks if b.ffn == "moe"]
     c = {
         "base": R.Policy(),
@@ -595,6 +805,13 @@ def candidates_round2(usage, cfg, ck):
     # the rest at plain MLX-rule q4 (round 1's rest) under the recommended experts
     c["E-mxfp4/R-q4"] = Candidate("E-mxfp4/R-q4", "mxfp4", "q4")
     c["KS-33m/R-q4"] = Candidate("KS-33m/R-q4", "q2g128a", "q4", allocation=c["KS-33m"].allocation)
+    # extra calibrations: {label: usage}; "c" is text plus chat rows (usage_combined.json)
+    for label, un in (usage_new or {}).items():
+        bpw = (33.0 - rest_gib) * GiB * 8 / p
+        alloc = allocate(un, cfg, bpw, "mean")
+        c[f"KS-33m{label}"] = Candidate(f"KS-33m{label}", "q2g128a", "q4c", allocation=alloc)
+        c[f"KS-33m{label}/R-q4"] = Candidate(f"KS-33m{label}/R-q4", "q2g128a", "q4", allocation=alloc)
+    c["E-q3g128c/R-q4"] = Candidate("E-q3g128c/R-q4", "q3g128c", "q4")
     ranked = sorted(((w, blk, e) for blk in moe for e, w in enumerate(usage[str(blk)]["weight"])))
     cold = {(blk, e) for _, blk, e in ranked[:round(0.2 * len(ranked))]}
     c["prune20/q3g128c"] = Candidate("prune20/q3g128c", "q3g128c", "q4c", pruned=cold, n_experts=cfg.n_experts)
@@ -660,6 +877,179 @@ def cmd_calibrate(args):
     print(json.dumps(hot_overlap(half["a"], half["b"])))
 
 
+def cmd_chat_generate(args):
+    """Greedy continuations of CHAT_CALIB and CHAT_HELDOUT with the base model,
+    all prompts decoded together (one Variant each, so block and expert reads
+    are shared). Resumable: chat_rows.json is rewritten after every step."""
+    model = R.Model(args.model, threads=args.threads, verbose=False)
+    tok = R.load_tokenizer(args.model)
+    head = model.head_weight(R.Policy())
+    eos = tok.instruct_tokenizer.tokenizer.eos_id
+    rows_ = _load(args, "chat_rows.json")
+    if rows_ is None:
+        rows_ = chat_jobs(args.calib_new, args.max_new)
+        for r in rows_:
+            r["prompt_ids"] = chat_request_ids(tok, r["prompt"], r["effort"], r["tools"])
+            r["ids"] = []
+    live = [r for r in rows_ if not r.get("done")]
+    if args.limit:
+        live = live[:args.limit]
+    vs = []
+    for r in live:
+        v = R.Variant(f"chat{rows_.index(r)}", R.Policy(), tokens=torch.tensor([r["prompt_ids"] + r["ids"]]))
+        vs.append((r, v))
+    step = 0
+    while vs:
+        t0 = time.time()
+        hs = model.forward(None, [v for _, v in vs])
+        h = torch.cat([x[0, -1:] for x in hs])
+        nxt = R.Model.logits(h, head).argmax(-1).tolist()
+        keep = []
+        for (r, v), t in zip(vs, nxt):
+            r["ids"].append(t)
+            if t == eos or len(r["ids"]) >= r["max_new"]:
+                r["done"] = True
+                r["text"] = R.decode(tok, r["ids"])
+                v.cache = {}
+                continue
+            v.tokens = torch.tensor([[t]])
+            keep.append((r, v))
+        vs = keep
+        step += 1
+        _save(args, "chat_rows.json", rows_)
+        print(f"step {step}: {len(nxt)} rows in {time.time() - t0:.1f}s; {len(vs)} left; "
+              f"{json.dumps({k: round(x, 1) for k, x in model.timings.items()})}", flush=True)
+    n_new = sum(len(r["ids"]) for r in rows_ if r["split"] == "calib")
+    print(f"calibration rows: {n_new} new IDs, "
+          f"{sum(len(r['prompt_ids']) + len(r['ids']) for r in rows_ if r['split'] == 'calib')} with prompts")
+
+
+def cmd_chat_calibrate(args):
+    """Router usage over the chat calibration rows (prompt + continuation, one
+    unpadded Variant per row). Writes usage_chat.json, its even/odd halves and
+    usage_combined.json = usage.json + usage_chat.json (summed weights, so each
+    ID counts once whichever set it came from)."""
+    model = R.Model(args.model, threads=args.threads)
+    model.collect_usage = True
+    rows_ = [r for r in load_chat_rows(args) if r["split"] == "calib"]
+    if not all(r.get("done") for r in rows_):
+        raise SystemExit("chat_rows.json: generation not finished")
+    if args.prompts_only:
+        # routing is causal, so usage_chat minus this is the continuations' usage
+        vs = [R.Variant(f"r{i}", R.Policy(), tokens=torch.tensor([r["prompt_ids"]])) for i, r in enumerate(rows_)]
+    else:
+        vs = [R.Variant(f"r{i}", R.Policy(), tokens=torch.tensor([r["prompt_ids"] + r["ids"]])) for i, r in enumerate(rows_)]
+    model.on_block = lambda b, vv, s: vv.cache.pop(b.index, None)
+    model.forward(None, vs)
+    def total(sel):
+        out = {}
+        for v in sel:
+            for b, (cnt, w) in v.usage.items():
+                o = out.setdefault(str(b), {"count": torch.zeros_like(cnt), "weight": torch.zeros_like(w)})
+                o["count"] += cnt
+                o["weight"] += w
+        return {b: {k: x.tolist() for k, x in d.items()} for b, d in out.items()}
+    chat = total(vs)
+    if args.prompts_only:
+        _save(args, "usage_chat_prompts.json", chat)
+        print(f"chat prompts: {sum(len(r['prompt_ids']) for r in rows_)} IDs")
+        return
+    half = {"a": total(vs[0::2]), "b": total(vs[1::2])}
+    text = _load(args, "usage.json")
+    comb = {b: {k: [x + y for x, y in zip(text[b][k], chat[b][k])] for k in ("count", "weight")} for b in text}
+    _save(args, "usage_chat.json", chat)
+    _save(args, "usage_chat_halves.json", half)
+    _save(args, "usage_combined.json", comb)
+    n = sum(len(r["prompt_ids"]) + len(r["ids"]) for r in rows_)
+    print(f"chat calibration: {len(rows_)} rows, {n} IDs; {json.dumps({k: round(x, 1) for k, x in model.timings.items()})}")
+    print("chat halves:", json.dumps({k: v for k, v in hot_overlap(half["a"], half["b"]).items() if k != "per_layer"}))
+    print("text vs chat:", json.dumps({k: v for k, v in hot_overlap(text, chat).items() if k != "per_layer"}))
+
+
+def mixed_usage(args):
+    """usage.json + chat_weight x usage_chat.json (minus usage_chat_prompts.json
+    with --no-prompts: the continuations alone, exact because routing is causal)."""
+    if args.chat_weight is None:
+        raise SystemExit("--chat-weight is required (0 for the text calibration alone)")
+    text = _need(args, "usage.json", "calibrate")
+    if not args.chat_weight:
+        return text
+    chat = _need(args, "usage_chat.json", "chat-calibrate")
+    prom = _need(args, "usage_chat_prompts.json", "chat-calibrate --prompts-only") if args.no_prompts else None
+    out = {}
+    for b in text:
+        out[b] = {}
+        for k in ("count", "weight"):
+            ch = chat[b][k] if prom is None else [x - y for x, y in zip(chat[b][k], prom[b][k])]
+            out[b][k] = [x + args.chat_weight * max(y, 0.0) for x, y in zip(text[b][k], ch)]
+    return out
+
+
+def cmd_mix_usage(args):
+    _save(args, args.save, mixed_usage(args))
+    print(f"{args.save}: text + {args.chat_weight:g} x chat{' continuations' if args.no_prompts else ''}")
+
+
+def cmd_export_allocation(args):
+    """Write the per-(layer, expert) widths of the mean-smoothed knapsack at
+    --budget GiB (text-only, R-q4 rest) for the converter. The usage is
+    rebuilt from its parts (mixed_usage), so the provenance is exact."""
+    if not args.recipe or not args.export:
+        raise SystemExit("export-allocation needs --recipe and --export (and --chat-weight/--no-prompts for the mix)")
+    ck = R.Checkpoint(args.model)
+    cfg = R.Config.from_checkpoint(ck)
+    usage = mixed_usage(args)
+    usage_sha = hashlib.sha256(json.dumps(usage, sort_keys=True).encode()).hexdigest()
+    probe = Candidate("x", "q2g128a", "q4")
+    sz = sizes(ck, cfg, {"x": probe})
+    p = sz["_params"]["experts"]
+    rest_gib = sz["x"]["text_only_gib"] - sz["x"]["experts_gib"]
+    bpw = (args.budget - rest_gib) * GiB * 8 / p
+    alloc = allocate(usage, cfg, bpw, "mean")
+    cand = Candidate("KS", "q2g128a", "q4", allocation=alloc)
+    got = sizes(ck, cfg, {"KS": cand})["KS"]
+    bits = {f: int(f[1]) for f, _, _ in LADDER}
+    moe = [b for b in cfg.blocks if b.ffn == "moe"]
+    calib = {"text_ids": 8192, "text_rows": "nemochonk_quant_study.py sources()['calibration'], 16 rows of 512",
+             "text_rows_sha256_16": [m["sha256_16"] for m in (_load(args, "calibration_rows.json") or [])]}
+    if args.chat_weight:
+        rows_ = [r for r in load_chat_rows(args) if r["split"] == "calib"]
+        calib.update({
+            "chat_weight": args.chat_weight,
+            "chat_part": "generated continuations only" if args.no_prompts else "prompts and generated continuations",
+            "chat_rows": len(rows_), "chat_prompt_ids": sum(len(r["prompt_ids"]) for r in rows_),
+            "chat_generated_ids": sum(len(r["ids"]) for r in rows_),
+            "chat_rows_file": "tools/nemochonk_chat_calibration.json",
+            "chat_ids_sha256": hashlib.sha256(json.dumps([r["prompt_ids"] + r["ids"] for r in rows_]).encode()).hexdigest(),
+        })
+    calib["usage_sha256"] = usage_sha
+    doc = {
+        "format": "nemochonk-expert-allocation/1",
+        "recipe": args.recipe,
+        "checkpoint": os.path.basename(os.path.normpath(os.path.expanduser(args.model))),
+        "budget_text_only_gib": args.budget,
+        "text_only_gib": round(got["text_only_gib"], 4),
+        "experts_bpw": round(got["experts_bpw"], 4),
+        "rungs": {str(bits[f]): {"format": f, "bits_per_weight": b, "relative_mse": m} for f, b, m in LADDER},
+        "rung_formats": {"q2g128a": "affine 2-bit, g128, BF16 scale and free bias, low and high ends shrunk independently",
+                         "q3g128c": "affine 3-bit, g128, BF16 scale and free bias, symmetric clip search 1.0-0.6",
+                         "q4g128c": "affine 4-bit, g128, BF16 scale and free bias, symmetric clip search 1.0-0.6"},
+        "rest": "q4g64 MLX rule (GDP, attention, shared, dense, latent, indexer matrices, embedding); "
+                "q8g64 router, decay, beta, indexer weights; q6g64 head",
+        "allocation": "greedy knapsack on usage x relative-MSE drop per added bit; usage is each expert's summed "
+                      "routing weight plus its layer's mean (smoothing 'mean')",
+        "calibration": calib,
+        "counts": {f: sum(1 for v in alloc.values() if v == f) for f, _, _ in LADDER},
+        "layers": [{"block": b.index, "layer": b.ffn_at, "bits": [bits[alloc[(b.index, e)]] for e in range(cfg.n_experts)]}
+                   for b in moe],
+    }
+    text = json.dumps({k: v for k, v in doc.items() if k != "layers"}, indent=1)[:-2]
+    text += ',\n "layers": [\n' + ",\n".join("  " + json.dumps(L, separators=(",", ":")) for L in doc["layers"]) + "\n ]\n}\n"
+    with open(args.export, "w") as f:
+        f.write(text)
+    print(f"{args.export}: {doc['counts']} {doc['experts_bpw']} bpw {doc['text_only_gib']} GiB "
+          f"sha256 {hashlib.sha256(text.encode()).hexdigest()}")
+
 def hot_overlap(ua, ub, frac=0.29):
     """Jaccard overlap of each MoE layer's hottest experts (by routing weight)
     between two calibration halves."""
@@ -678,13 +1068,21 @@ def cmd_eval(args):
     tok = R.load_tokenizer(args.model)
     usage = _load(args, "usage.json")
     chat = _load(args, "chat_baseline.json")
-    cands = candidates(usage, model.cfg) if args.round == 1 else candidates_round2(usage, model.cfg, model.ck)
+    usage_new = {}
+    for i, spec in enumerate((args.usage_new or "").split(",")):
+        if spec:
+            label, _, fname = spec.rpartition("=")
+            usage_new[label or "c"] = _load(args, fname)
+    cands = candidates(usage, model.cfg) if args.round == 1 else candidates_round2(usage, model.cfg, model.ck, usage_new)
     if args.only:
         keep = set(args.only.split(","))
         cands = {k: v for k, v in cands.items() if k in keep or k == "base"}
     ids, meta = rows(tok, "eval")
     if args.rows:
         ids, meta = ids[:args.rows], meta[:args.rows]
+    chat = [dict(c, set="chat") for c in chat or []]
+    if args.heldout:
+        chat += [dict(r, set="heldout") for r in load_chat_rows(args) if r["split"] == "heldout"]
     # chat rows: prompt + baseline continuation, right-padded (padding is causal-safe)
     seqs = [c["prompt_ids"] + c["ids"] for c in chat] if chat else []
     tchat = None
@@ -734,13 +1132,25 @@ def cmd_eval(args):
                     if r != 0:
                         continue
                     hb = hidden["base#chat"][i, P - 1:P - 1 + n]
-                    top2 = torch.log_softmax(R.Model.logits(hb, base_head), -1).topk(2, dim=-1).values
+                    lpb = torch.log_softmax(R.Model.logits(hb, base_head), -1)
+                    top2 = lpb.topk(2, dim=-1).values
                     margin = (top2[:, 0] - top2[:, 1]).tolist()
                     for out_name, src in users:
                         hc = hidden[src + "#chat"][i, P - 1:P - 1 + n]
-                        pred = R.Model.logits(hc, head).argmax(-1)
+                        lc = R.Model.logits(hc, head)
+                        pred = lc.argmax(-1)
                         ok = (pred == torch.tensor(c["ids"])).tolist()
                         st = results[out_name]
+                        kl = float((lpb.exp() * (lpb - torch.log_softmax(lc, -1))).sum(-1).sum())
+                        s2 = st["sets"].setdefault(c["set"], {"match": 0, "total": 0, "kl": 0.0, "first_miss": [], "rows": []})
+                        s2["rows"].append({"category": c.get("category"), "effort": c.get("effort", "low"),
+                                           "match": sum(ok), "ids": len(ok), "kl": kl})
+                        s2["match"] += sum(ok)
+                        s2["total"] += len(ok)
+                        s2["kl"] += kl
+                        s2["first_miss"].append(ok.index(False) if False in ok else len(ok))
+                        if c["set"] != "chat":
+                            continue
                         st["chat_match"] += sum(ok)
                         st["chat_total"] += len(ok)
                         fm = ok.index(False) if False in ok else len(ok)
@@ -762,7 +1172,7 @@ def cmd_eval(args):
 
 def _new_stats():
     return {"kl": 0.0, "n": 0, "top1": 0, "nll": 0.0, "nll_base": 0.0, "by_cat": {},
-            "chat_match": 0, "chat_total": 0, "chat_first_miss": [], "chat_first_miss_margin": []}
+            "chat_match": 0, "chat_total": 0, "chat_first_miss": [], "chat_first_miss_margin": [], "sets": {}}
 
 
 def _accumulate(st, lb, lc, ids, cat):
@@ -796,17 +1206,23 @@ def _finish(st):
         out["chat_match"] = st["chat_match"] / st["chat_total"]
         out["chat_first_miss"] = st["chat_first_miss"]
         out["chat_first_miss_margin"] = st["chat_first_miss_margin"]
+    out["chat_sets"] = {k: {"match": s["match"] / s["total"], "ids": s["total"], "kl": s["kl"] / s["total"],
+                            "first_miss": s["first_miss"], "rows": s["rows"]} for k, s in st["sets"].items()}
     return out
 
 
 def markdown(final):
-    lines = ["| Candidate | Expert bpw | Text-only GiB | Mean KL | Top-1 agree | dNLL | Chat TF agree | First miss |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
+    lines = ["| Candidate | Expert bpw | Text-only GiB | Mean KL | Top-1 agree | dNLL | Chat TF agree | First miss | Chat KL | Held-out agree | Held-out KL |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |"]
     for name, r in final.items():
         s = r["size"]
+        cs = r.get("chat_sets", {})
         lines.append(f"| {name} | {s['experts_bpw']:.2f} | {s['text_only_gib']:.2f} | {r['kl']:.4f} | "
                      f"{100 * r['top1']:.1f}% | {r['nll'] - r['nll_base']:+.4f} | "
-                     f"{100 * r.get('chat_match', float('nan')):.1f}% | {r.get('chat_first_miss')} |")
+                     f"{100 * r.get('chat_match', float('nan')):.1f}% | {r.get('chat_first_miss')} | "
+                     f"{cs.get('chat', {}).get('kl', float('nan')):.4f} | "
+                     f"{100 * cs.get('heldout', {}).get('match', float('nan')):.1f}% | "
+                     f"{cs.get('heldout', {}).get('kl', float('nan')):.4f} |")
     return "\n".join(lines)
 
 
@@ -824,20 +1240,41 @@ def _load(args, name):
         return json.load(f)
 
 
+def _need(args, name, producer):
+    """_load, but a missing file is an error naming the command that writes it."""
+    data = _load(args, name)
+    if data is None:
+        raise SystemExit(f"{os.path.join(args.out, name)} is missing: run {producer} first")
+    return data
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=("sizes", "chat-baseline", "calibrate", "eval"))
+    ap.add_argument("command", choices=("sizes", "chat-baseline", "calibrate", "eval", "chat-generate", "chat-calibrate", "export-allocation", "mix-usage", "save-chat-rows"))
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", default=os.path.join(REPO, "build", "nemochonk-study"))
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--max-new", type=int, default=48)
+    ap.add_argument("--calib-new", type=int, default=64, help="chat-generate: new IDs per calibration prompt")
+    ap.add_argument("--usage-new", help="eval: usage file for the KS-33mc candidates (e.g. usage_combined.json)")
+    ap.add_argument("--prompts-only", action="store_true", help="chat-calibrate: usage of the prompts alone")
+    ap.add_argument("--chat-weight", type=float, help="mix-usage, export-allocation (required): weight of the chat usage, 0 for text only")
+    ap.add_argument("--no-prompts", action="store_true", help="mix-usage: drop the chat prompts' usage")
+    ap.add_argument("--save", help="mix-usage: output usage file name")
+    ap.add_argument("--budget", type=float, default=33.0, help="export-allocation: text-only GiB")
+    ap.add_argument("--recipe", help="export-allocation: recipe name recorded in the file")
+    ap.add_argument("--export", help="export-allocation: output JSON path")
+    ap.add_argument("--heldout", action="store_true", help="eval: also score the held-out rows of chat_rows.json")
+    ap.add_argument("--limit", type=int, default=0, help="chat-generate: decode only the first N unfinished rows")
     ap.add_argument("--rows", type=int, default=0, help="use only the first N eval rows")
     ap.add_argument("--only", help="comma-separated candidate names (base is always run)")
     ap.add_argument("--results", help="results file name (default results_round{N}.json)")
     ap.add_argument("--round", type=int, default=2, help="candidate set: 1 (MLX-rule rounding) or 2")
     args = ap.parse_args(argv)
     {"sizes": cmd_sizes, "chat-baseline": cmd_chat_baseline, "calibrate": cmd_calibrate,
-     "eval": cmd_eval}[args.command](args)
+     "eval": cmd_eval, "chat-generate": cmd_chat_generate, "chat-calibrate": cmd_chat_calibrate,
+     "export-allocation": cmd_export_allocation, "mix-usage": cmd_mix_usage,
+     "save-chat-rows": cmd_save_chat_rows}[args.command](args)
 
 
 if __name__ == "__main__":

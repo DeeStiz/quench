@@ -72,6 +72,8 @@ int main(void) {
   assert(detect("{\"model_type\":\"gemma4_unified\",\"text_config\":{\"model_type\":\"gemma4_unified_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4\",\"text_config\":{\"model_type\":\"gemma4_text\"}}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
+  assert(detect("{\"model_type\":\"muse_glimmer\",\"text_config\":{\"model_type\":\"muse_glimmer_text\"}}") == QD_ARCH_MUSE_GLIMMER);
+  assert(detect("{\"model_type\":\"muse_glimmer_text\"}") == QD_ARCH_MUSE_GLIMMER);
   // Mistral consolidated checkpoints are matched from params.json, by the
   // model_type vLLM derives (a hybrid pattern with a gdp block).
   assert(detect_params("{\"hybrid_layer_pattern\":\"M-*E\",\"gdp\":{\"n_heads\":24},"
@@ -97,6 +99,8 @@ int main(void) {
       "{\"model_type\":\"qwen3_asr\"}",
       "{\"model_type\":\"fish_omni\"}",
       "{\"text_config\":{\"ple_layer_ids\":[1,2]}}",
+      "{\"model_type\":\"muse_glimmer\"}",
+      "{\"model_type\":\"muse_glimmer_text\",\"text_config\":{\"model_type\":\"other\"}}",
       "{}",
   };
   for (size_t i = 0; i < sizeof unclaimed / sizeof *unclaimed; ++i)
@@ -127,8 +131,9 @@ int main(void) {
   assert(qd_family(QD_ARCH_NEMOTRON_H)->tokenizer_quirks == QD_TOK_NEMOTRON_H);
   assert(qd_family(QD_ARCH_MISTRAL5)->tokenizer_quirks == QD_TOK_TEKKEN &&
          qd_family(QD_ARCH_MISTRAL5)->consolidated);
-  assert(!qd_family(QD_ARCH_QWEN4)->tokenizer_quirks &&
-         !qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
+  assert(qd_family(QD_ARCH_MUSE_GLIMMER)->tokenizer_quirks == QD_TOK_IGNORE_MERGES);
+  assert(qd_family(QD_ARCH_QWEN4)->tokenizer_quirks == QD_TOK_TIKTOKEN);
+  assert(!qd_family(QD_ARCH_QWEN35)->tokenizer_quirks &&
          !qd_family(QD_ARCH_INKLING2)->tokenizer_quirks);
 
   puts("model family registry: ok");

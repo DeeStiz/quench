@@ -16,13 +16,17 @@ typedef struct {
   uint32_t count;
   const char *held;
   size_t held_len;
-  int stopped;
+  const char *sequence; // matched stop string borrowed from the request, else NULL
 } qc_stops;
 
 typedef void (*qc_output)(void *context, const char *text, size_t len);
 
 // Returns a request error before switching models or rendering the prompt.
 const char *qc_request_error(const json_t *body);
+
+// Recognize OpenCode v2 title and checkpoint envelopes. A match only
+// affects the order of requests when the server opts in.
+int qc_opencode_background(const json_t *body);
 
 // After qc_request_error succeeds, clamp the requested completion budget
 // to the advertised context length. Zero means the prompt fills the context.

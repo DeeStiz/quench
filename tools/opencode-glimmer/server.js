@@ -1,0 +1,183 @@
+// Optional OpenCode v2 session hook. Only changes the outgoing Glimmer context.
+const model = "Muse-Glimmer-1.5-30B-INT4"
+const guide = "For large documentation, search for relevant headings first and use read with offset and limit. A preview omits lines. Read the needed ranges before relying on them. Reuse evidence already in context."
+
+function uniqueRules(text, seen) {
+  return text.replace(/^<!-- build-agent-rules SHA256 [0-9a-f]{64} -->\r?\n[\s\S]*?^<!-- \/build-agent-rules -->\r?$/gm, block => {
+    if (seen.has(block)) return "[Identical build rules included above.]"
+    seen.add(block)
+    return block
+  })
+}
+
+function isDoc(path) {
+  return typeof path === "string" &&
+    /(?:^|\/)(?:README\.md|docs\/[^\n]+\.md)$/i.test(path) &&
+    !/(?:^|\/)(?:AGENTS|CLAUDE|SKILL|GEMINI|CONTRIBUTING)\.md$/i.test(path)
+}
+
+// Leave bounded reads and instruction files alone. Keep original line numbers
+// so the model can request every omitted section. Do not change stored results.
+function preview(input, value) {
+  if (!isDoc(input?.path) || "limit" in input || "offset" in input ||
+      typeof value !== "string" || value.length < 10000) return value
+  const lines = value.split("\n")
+  const header = lines.shift()
+  const prefix = "Read file " + input.path + ", lines 1-"
+  if (!header.startsWith(prefix) || !/^\d+$/.test(header.slice(prefix.length))) return value
+  const kept = []
+  const headings = []
+  let size = 0
+  for (const line of lines) {
+    size += line.length + 1
+    if (size <= 4608) kept.push(line)
+    else if (headings.length < 24 && /^\d+: #{1,4} /.test(line)) headings.push(line.slice(0, 130))
+  }
+  if (!kept.length) return value
+  return [header, ...kept, "[Preview ends here. Use read with offset and limit for omitted lines.]",
+          ...(headings.length ? ["Later headings:", ...headings] : [])].join("\n")
+}
+
+// A repeated search can return the same file groups in a different order.
+// Compare every displayed line within each file, only in this request. Keep
+// the order of the later result and the matching line numbers as an index.
+function repeatedSearch(value, seen) {
+  if (typeof value !== "string" || value.length < 2048 || value.includes("\r")) return value
+  const lines = value.split("\n")
+  const header = /^Found ([1-9]\d*) matches$/.exec(lines[0])
+  if (!header) return value
+  const groups = []
+  let count = 0
+  for (const line of lines.slice(1)) {
+    if (!line) continue
+    if (line.startsWith("/") && line.endsWith(":")) {
+      groups.push({path:line, text:[line], numbers:[]})
+    } else {
+      const match = /^  Line ([1-9]\d*): /.exec(line)
+      if (!match || !groups.length) return value
+      const group = groups.at(-1)
+      group.text.push(line)
+      group.numbers.push(match[1])
+      count++
+    }
+  }
+  if (Number(header[1]) !== count || groups.some(g => !g.numbers.length)) return value
+  const key = JSON.stringify(groups.map(g => g.text.join("\n")).sort())
+  if (!seen.has(key)) {
+    seen.add(key)
+    return value
+  }
+  const index = groups.map(g => g.path + " " + g.numbers.join(", ")).join("\n")
+  const short = lines[0] + "\n[Identical matches shown in an earlier grep result above. Lines by file]\n" + index
+  return short.length < value.length ? short : value
+}
+
+// When an explicit reread overlaps an earlier range, keep the new lines
+// and point back to each identical run. The index only lives for this
+// outgoing prompt. An omitted read or an unnumbered line adds no evidence.
+function repeatedLines(input, value, byPath) {
+  const path = input?.path
+  if (!isDoc(path) || typeof value !== "string") return value
+  const lines = value.split("\n")
+  const prefix = "Read file " + path + ", lines "
+  if (!lines[0].startsWith(prefix)) return value
+  const range = /^([1-9]\d*)-([1-9]\d*)$/.exec(lines[0].slice(prefix.length))
+  if (!range) return value
+  const start = Number(range[1]), end = Number(range[2])
+  if (!Number.isSafeInteger(end) || start > end) return value
+  const seen = byPath.get(path) ?? new Map()
+  const result = [lines[0]]
+  let prev = start - 1, begin = 1, size = 0
+  const flush = i => {
+    if (size >= 600)
+      result.push("[Lines " + (prev - (i - begin) + 1) + "-" + prev + " are identical to the earlier read above.]")
+    else
+      for (let j = begin; j < i; j++) result.push(lines[j])
+    begin = i
+    size = 0
+  }
+  const additions = []
+  for (let i = 1; i < lines.length; i++) {
+    const match = /^([1-9]\d*): /.exec(lines[i])
+    if (!match) {
+      flush(i)
+      result.push(lines[i])
+      begin = i + 1
+      continue
+    }
+    const n = Number(match[1])
+    if (n <= prev || n > end) return value
+    if (n !== prev + 1) flush(i)
+    if (seen.get(n) !== lines[i]) {
+      flush(i)
+      result.push(lines[i])
+      begin = i + 1
+      additions.push([n, lines[i]])
+    } else size += lines[i].length
+    prev = n
+  }
+  flush(lines.length)
+  for (const [n, line] of additions) seen.set(n, line)
+  byPath.set(path, seen)
+  return result.join("\n")
+}
+
+export function reduceContext(ctx, compacting = false) {
+  if (ctx.model?.providerID !== "quench" || ctx.model.id !== model) return
+  const seen = new Set()
+  for (const part of ctx.system) {
+    if (typeof part.text === "string") part.text = uniqueRules(part.text, seen)
+  }
+  if (!compacting && !ctx.system.some(p => p.text === guide)) ctx.system.push({type:"text", text:guide})
+  const calls = new Map()
+  const searches = new Set()
+  const reads = []
+  let chars = 0
+  for (const message of ctx.messages) {
+    if (!Array.isArray(message.content)) continue
+    if (message.role === "assistant") {
+      for (const part of message.content) {
+        if (part.type === "tool-call" && (part.name === "read" || part.name === "grep") && part.id)
+          calls.set(part.id, part)
+      }
+    } else if (message.role === "tool") {
+      message.content = message.content.map((part, index) => {
+        if (part.type !== "tool-result" || part.result?.type !== "text" ||
+            typeof part.result.value !== "string") return part
+        const call = calls.get(part.id)
+        const matches = call && part.name === call.name
+        let value = part.result.value
+        if (part.name === "read") {
+          if (matches) {
+            value = preview(call.input, value)
+            reads.push({message, index, input:call.input})
+          }
+          chars += value.length
+        } else if (matches && !compacting && part.name === "grep") {
+          value = repeatedSearch(value, searches)
+        }
+        return value === part.result.value ? part : {...part, result:{...part.result, value}}
+      })
+    }
+  }
+
+  // OpenCode 2.6.3 can send the context output directly. Check the size
+  // after previews, before indexing reads. At 135,000 characters the
+  // separate quench-context hook may remove the earlier copy.
+  if (compacting || chars >= 135000) return
+  const byPath = new Map()
+  for (const {message, index, input} of reads) {
+    const part = message.content[index]
+    const value = repeatedLines(input, part.result.value, byPath)
+    if (value !== part.result.value)
+      message.content[index] = {...part, result:{...part.result, value}}
+  }
+}
+
+export default {
+  id:"quench-glimmer",
+  async setup(api) {
+    for (const phase of ["context", "compaction", "generate"])
+      await api.session.hook(phase, ctx => reduceContext(ctx, phase === "compaction"))
+  },
+}

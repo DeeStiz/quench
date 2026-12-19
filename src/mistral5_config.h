@@ -142,4 +142,52 @@ void m5_state(const m5_config *c, int bf16_kv, m5_state_sizes *out);
 // config.json.
 int m5_is_consolidated(const char *directory);
 
+// ---- Converted checkpoints (tools/nemochonk_convert.py) -------------------
+//
+// A folder with quench_nemochonk.json beside params.json (docs/nemochonk.md,
+// "Converted checkpoint"): the consolidated names, with every large BF16
+// matrix packed as NAME.weight (U32 codes), NAME.scales and NAME.biases (BF16)
+// at the bits and group of the metadata's quant map, each MoE layer's routed
+// experts as PREFIX.experts.table (U32 [E, 5]), .codes (U32) and .scales
+// (BF16), the GDP conv weights joined into attention.conv_w, logits and decay
+// vectors widened to F32, the fp8 qscales and the vision encoder dropped.
+#define M5_CONVERTED_FORMAT "quench-nemochonk/1"
+#define M5_EXPERT_LAYOUT "lsb-stream-u32/g128/bf16-scale-then-bias/record5"
+enum { M5_EXPERT_GROUP = 128, M5_EXPERT_RECORD = 5 };
+
+typedef struct {
+  char *name;     // packed matrix (checkpoint name without .weight)
+  uint32_t bits, group;
+  uint64_t rows, columns;
+} m5_quant;
+
+typedef struct {
+  int mtp;          // the MTP head was converted
+  m5_quant *quant;  // sorted by name
+  uint32_t quant_count;
+} m5_converted;
+
+// DIRECTORY holds quench_nemochonk.json.
+int m5_is_converted(const char *directory);
+// Reads DIRECTORY/quench_nemochonk.json and checks it against c: the format,
+// the expert layout, the dimensions and blocks it records, that vision is
+// absent, and the quant map (bits 4 or 8 with groups of 64, which the kernels
+// take). 0, or -1 with a message.
+int m5_converted_load(const char *directory, const m5_config *c, m5_converted *out,
+                      char *error, size_t size);
+void m5_converted_free(m5_converted *v);
+// The packed matrix NAME (without .weight), or NULL.
+const m5_quant *m5_converted_matrix(const m5_converted *v, const char *name);
+// Checks every tensor of a converted checkpoint (as m5_check_tensors does for
+// the consolidated one), and each expert table against the widths in its first
+// column: the records ncm_expert_table would build, and the code and scale
+// buffers' lengths. Reads the tables (10 KiB a layer). 0, or -1 with the first
+// problem.
+int m5_check_converted(const m5_config *c, const m5_converted *v,
+                       const qd_checkpoint *checkpoint, m5_manifest *out, char *error,
+                       size_t size);
+// Code words and scale values of one expert at bits (up and down together).
+uint64_t m5_expert_words(const m5_config *c, uint32_t bits);
+uint64_t m5_expert_values(const m5_config *c);
+
 #endif

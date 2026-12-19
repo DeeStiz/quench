@@ -42,7 +42,8 @@ class Options(ct.Structure):
                 ("prime_parts", ct.c_int), ("masked_attention", ct.c_int),
                 ("park_count", u32), ("park_bytes", ct.c_uint64),
                 ("kv_cache_q4", ct.c_int), ("dflash_dir", ct.c_char_p),
-                ("no_dspark", ct.c_int), ("dflash_max_rows", u32)]  # qd_engine_options, in order
+                ("no_dspark", ct.c_int), ("dflash_max_rows", u32),
+                ("mtp_optional", ct.c_int)]  # qd_engine_options, in order
 
 
 class Result(ct.Structure):

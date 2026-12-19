@@ -17,15 +17,16 @@ static const qd_signature moe_signatures[] = {
     {"gemma4_moe_route", 4, BIT(2) | BIT(3), 0},
     {"gemma4_moe_geglu_q4", 9, BIT(8), 0},
     {"gemma4_moe_down_q4", 7, BIT(6), 0},
-    {"gemma4_moe_plan", 4, BIT(1) | BIT(2) | BIT(3), 0},
-    {"gemma4_moe_pack", 3, BIT(2), 0},
+    {"gemma4_moe_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
+    {"affine_staged_q4_glu_dual32_geglu", 11, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
     {"gemma4_moe_combine", 4, BIT(3), 0},
     {"gemma4_moe_add", 3, BIT(2), 0},
 };
 
 static const char *const moe_kernel_names[] = {
     "gemma4_moe_router_norm", "gemma4_moe_route", "gemma4_moe_geglu_q4",
-    "gemma4_moe_down_q4",     "gemma4_moe_plan",  "gemma4_moe_pack",
+    "gemma4_moe_down_q4",     "gemma4_moe_plan", "affine_staged_q4_glu_dual32_geglu",
     "gemma4_moe_combine",     "gemma4_moe_add",   "affine_staged_q8",
 };
 
@@ -46,7 +47,7 @@ int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
   uint32_t max_slots = chunk * c->top_k;
   s->max_cap = chunk > 8u ? gemma4_grouped_cap(max_slots, c->num_experts) : 0u;
   s->max_bound =
-      chunk > 8u ? gemma4_grouped_bound(s->max_cap, max_slots, c->num_experts) : 0u;
+      chunk > 8u ? gemma4_grouped_bound(max_slots, c->num_experts) : 0u;
 
   // One buffer per nonzero size in gemma4_moe_scratch_sizes, in its order.
   size_t bytes[GEMMA4_MOE_SCRATCH];
@@ -54,7 +55,7 @@ int gemma4_moe_alloc(const gemma4_config *c, uint32_t chunk,
   uint32_t *const handle[GEMMA4_MOE_SCRATCH] = {
       &s->r_in,  &s->r_logits, &s->ids,       &s->wts,   &s->h2_in,
       &s->h2_out, &s->mid_small, &s->pos,      &s->owner, &s->runs,
-      &s->packed_in, &s->g_buf, &s->u_buf,     &s->packed_out};
+      &s->source, &s->mid, &s->packed_out};
   for (size_t i = 0; i < GEMMA4_MOE_SCRATCH; i++) {
     if (!bytes[i])
       continue;
@@ -123,25 +124,19 @@ void gemma4_moe_emit(q35_graph *g, const gemma4_config *c,
              7, B(H, MF, K), 3, UP(H, 4u), m, 1, 128);
   } else {
     uint32_t cap = gemma4_grouped_cap(slots, E);
-    uint32_t bound = gemma4_grouped_bound(cap, slots, E);
-    q35_emit(g, "gemma4_moe_plan", B(s->ids, s->pos, s->owner, s->runs), 4,
-             B(slots, E), 2, 1, 1, 1, 256);
-    q35_emit(g, "gemma4_moe_pack", B(s->h2_in, s->pos, s->packed_in), 3,
-             B(H, K), 2, slots, 1, 1, 256);
+    uint32_t bound = gemma4_grouped_bound(slots, E);
+    q35_emit(g, "gemma4_moe_plan",
+             B(s->ids, s->pos, s->owner, s->runs, s->source), 5,
+             B(slots, E, K), 3, 1, 1, 1, 256);
+    q35_emit(g, "affine_staged_q4_glu_dual32_geglu",
+             B(s->h2_in, ml->gate.weight, ml->gate.scales, ml->gate.biases,
+               s->mid, s->owner, s->runs, ml->up.weight, ml->up.scales,
+               ml->up.biases, s->source),
+             11, B(H, MF, cap, 64, 2, 1), 6, MF / 32u, bound, 1, 128);
     q35_emit(g, "affine_staged_q4",
-             B(s->packed_in, ml->gate.weight, ml->gate.scales, ml->gate.biases,
-               s->g_buf, s->owner, s->runs),
-             7, B(H, MF, cap, 64, 1, 1), 6, MF / 64u, bound, 1, 128);
-    q35_emit(g, "affine_staged_q4",
-             B(s->packed_in, ml->up.weight, ml->up.scales, ml->up.biases,
-               s->u_buf, s->owner, s->runs),
-             7, B(H, MF, cap, 64, 1, 1), 6, MF / 64u, bound, 1, 128);
-    q35_emit(g, "gemma_geglu", B(s->g_buf, s->u_buf), 2, B(cap * MF), 1,
-             UP(cap * MF, 256u), 1, 1, 256);
-    q35_emit(g, "affine_staged_q4",
-             B(s->g_buf, ml->down.weight, ml->down.scales, ml->down.biases,
+             B(s->mid, ml->down.weight, ml->down.scales, ml->down.biases,
                s->packed_out, s->owner, s->runs),
-             7, B(MF, H, cap, 64, 1, 1), 6, H / 64u, bound, 1, 128);
+             7, B(MF, H, cap, 64, 2, 1), 6, H / 64u, bound, 1, 128);
     q35_emit(g, "gemma4_moe_combine",
              B(s->packed_out, s->pos, s->wts, work_buf), 4, B(H, K, m), 3,
              UP(m * H, 256u), 1, 1, 256);

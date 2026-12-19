@@ -3,18 +3,67 @@
 // one ID every QUENCH_STUB_TOKEN_MS milliseconds (default 20), up to the
 // request's max_tokens. With tests/server_queue_http_test.py's byte-level
 // tokenizer the ID of a letter is its ASCII code.
+//
+// Two optional files script a real tokenizer's requests (tests/mistral5_server_test.py):
+// QUENCH_STUB_PROMPTS, when set, gets one line per request with the prompt's
+// IDs separated by commas; QUENCH_STUB_SCRIPT holds one line of comma-separated
+// output IDs per request, in request order. A scripted request stops after a
+// stop ID, as the engines do (the stop ID is emitted, then generation ends).
 #include "server_stub_engine.h"
 
 #include "../src/engine.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 struct qd_engine {
   uint32_t capacity;
   long token_ms;
 };
+
+static uint32_t g_requests; // requests started in this process (stub engines come and go)
+
+// The request's scripted output IDs (line g_requests of QUENCH_STUB_SCRIPT), or 0.
+static uint32_t scripted(uint32_t **out) {
+  const char *path = getenv("QUENCH_STUB_SCRIPT");
+  FILE *f = path ? fopen(path, "r") : NULL;
+  if (!f)
+    return 0;
+  char *line = NULL;
+  size_t cap = 0;
+  uint32_t n = 0;
+  for (uint32_t i = 0; getline(&line, &cap, f) >= 0; ++i) {
+    if (i != g_requests)
+      continue;
+    *out = malloc((strlen(line) / 2 + 2) * sizeof **out);
+    for (char *p = line, *end; *out; p = end) {
+      unsigned long v = strtoul(p, &end, 10);
+      if (end == p)
+        break;
+      (*out)[n++] = (uint32_t)v;
+      if (*end == ',')
+        ++end;
+    }
+    break;
+  }
+  free(line);
+  fclose(f);
+  return n;
+}
+
+static void record_prompt(const qd_engine_request *q) {
+  const char *path = getenv("QUENCH_STUB_PROMPTS");
+  FILE *f = path ? fopen(path, "a") : NULL;
+  if (!f)
+    return;
+  for (uint32_t i = 0; i < q->count; ++i)
+    fprintf(f, i ? ",%u" : "%u", q->ids[i]);
+  fputc('\n', f);
+  fprintf(stderr, "stub: request reuse=%d\n", !!q->reuse);
+  fclose(f);
+}
 
 static double now(void) {
   struct timespec t;
@@ -25,7 +74,8 @@ static double now(void) {
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size) {
-  (void)directory;
+  fprintf(stderr, "stub: open %s park_bytes=%llu\n", directory,
+          (unsigned long long)options->park_bytes);
   (void)metallib;
   qd_engine *e = calloc(1, sizeof *e);
   if (!e) {
@@ -40,18 +90,25 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
 
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result *r) {
   double start = now();
-  uint32_t n = 0;
+  uint32_t n = 0, *script = NULL;
   fprintf(stderr, "stub: a %u-ID prompt starts\n", q->count);
-  while (n < q->max_tokens) {
+  record_prompt(q);
+  uint32_t scripted_count = scripted(&script);
+  ++g_requests;
+  while (n < q->max_tokens && (!script || n < scripted_count)) {
     struct timespec pause = {.tv_sec = e->token_ms / 1000,
                              .tv_nsec = e->token_ms % 1000 * 1000000L};
     nanosleep(&pause, NULL);
-    uint32_t id = 'a' + n % 26;
+    uint32_t id = script ? script[n] : 'a' + n % 26;
     if (!n++)
       r->first_id_s = now() - start;
-    if (q->emit(q->context, &id, 1))
+    int stop = 0;
+    for (uint32_t i = 0; script && i < q->stop_count; ++i)
+      stop |= q->stops[i] == id;
+    if (q->emit(q->context, &id, 1) || stop)
       break;
   }
+  free(script);
   r->generated = n;
   r->decode_wall_s = now() - start;
   fprintf(stderr, "stub: a %u-ID prompt ends after %u IDs\n", q->count, n);

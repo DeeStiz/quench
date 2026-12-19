@@ -24,8 +24,9 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_QWEN35] = &qd_plan_qwen35,
     [QD_ARCH_GEMMA4] = &qd_plan_gemma4,
     [QD_ARCH_MISTRAL5] = &qd_plan_mistral5,
+    [QD_ARCH_MUSE_GLIMMER] = &qd_plan_muse_glimmer,
 };
-static_assert(QD_ARCH_COUNT == 7, "a new family needs a planner row");
+static_assert(QD_ARCH_COUNT == 8, "a new family needs a planner row");
 
 static int fail(char *error, size_t size, const char *format, ...) {
   if (size) {
@@ -85,6 +86,25 @@ static int mark_quantized(bind_item *t, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) {
     if (ends_with(t[i].name, ".tq_words")) {
       t[i].quantized = 1;
+      continue;
+    }
+    if (ends_with(t[i].name, ".weight_scale")) {
+      size_t stem = strlen(t[i].name) - strlen("weight_scale");
+      char name[512];
+      if (stem + 14 > sizeof name)
+        continue;
+      memcpy(name, t[i].name, stem);
+      strcpy(name + stem, "weight_packed");
+      const char *key = name;
+      if (!bsearch(&key, names, n, sizeof *names, by_name))
+        continue;
+      for (uint32_t j = 0; j < n; ++j)
+        if (!strncmp(t[j].name, t[i].name, stem) &&
+            (!strcmp(t[j].name + stem, "weight_packed") ||
+             !strcmp(t[j].name + stem, "weight_scale") ||
+             !strcmp(t[j].name + stem, "weight_offset") ||
+             !strcmp(t[j].name + stem, "weight_min")))
+          t[j].quantized = 1;
       continue;
     }
     if (!ends_with(t[i].name, ".scales"))
@@ -157,8 +177,8 @@ static int generic_rule(const char *name, uint64_t offset, int quantized, void *
   return offset % 16 == 0 || (!typed && quantized);
 }
 
-int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
-                            qd_bind_bytes *out) {
+static int plan_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
+                           int (*keep)(const char *), qd_bind_bytes *out) {
   *out = (qd_bind_bytes){0};
   uint32_t total = qd_checkpoint_count(c), n = 0;
   bind_item *t = malloc((total ? total : 1) * sizeof *t);
@@ -166,7 +186,7 @@ int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int type
     return -1;
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *x = qd_checkpoint_tensor(c, i);
-    if (x->component == component && x->bytes)
+    if (x->component == component && x->bytes && (!keep || keep(x->name)))
       t[n++] = (bind_item){x->name, qd_checkpoint_shard(c, x->shard), x->offset, x->bytes, 0};
   }
   qsort(t, n, sizeof *t, by_file);
@@ -175,6 +195,16 @@ int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int type
     status = bind_spans(t, n, generic_rule, &typed, QD_BIND_SPLIT_COPIES, out);
   free(t);
   return status;
+}
+
+int qd_plan_bind_checkpoint(const qd_checkpoint *c, uint32_t component, int typed,
+                            qd_bind_bytes *out) {
+  return plan_checkpoint(c, component, typed, NULL, out);
+}
+
+int qd_plan_bind_selected(const qd_checkpoint *c, uint32_t component,
+                           int (*keep)(const char *), qd_bind_bytes *out) {
+  return plan_checkpoint(c, component, 1, keep, out);
 }
 
 int qd_plan_bind_file(qd_plan_tensor *tensors, uint32_t count, qd_map_rule rule,
@@ -224,7 +254,7 @@ int qd_plan_read_safetensors(const char *path, qd_plan_tensor **tensors,
   uint32_t n = 0;
   status = t ? 0 : fail(error, size, "out of memory");
   json_object_foreach(root, key, value) {
-    if (status || !strcmp(key, "__metadata__"))
+    if (status || !strcmp(key, "__metadata__") || !strncmp(key, "__pad__.", 8))
       continue;
     json_t *range = json_object_get(value, "data_offsets");
     json_t *b = json_array_get(range, 0), *e = json_array_get(range, 1);
@@ -424,7 +454,11 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .prompt = o->prompt,
       .tokens = o->tokens ? o->tokens : 1,
       .requant = o->requant};
-  if (o->plain) {
+  // The server and generator omit default MTP on headless Qwen4 exports.
+  // A positive explicit depth still needs a head (plan_qwen4.c).
+  int headless = c->arch == QD_ARCH_QWEN4 && !dflash && o->mtp_depth <= 0 &&
+                 !qd_checkpoint_payload(c->checkpoint, QD_MTP);
+  if (o->plain || headless) {
     if (o->mtp_depth > 0 || dflash)
       return fail(error, size, "--plain takes no drafts");
     s->depth = s->vocab_limit = s->copy_gram = 0;

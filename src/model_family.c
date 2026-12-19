@@ -52,6 +52,8 @@ static const qd_model_family k_families[] = {
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
                         QD_CAP_IMAGE,
+        // For tokenizer.json exports (mlx-lm); tiktoken.model needs none.
+        .tokenizer_quirks = QD_TOK_TIKTOKEN,
     },
     {
         .arch = QD_ARCH_INKLING2,
@@ -93,15 +95,27 @@ static const qd_model_family k_families[] = {
     },
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
-        // params.json, tekken tokenizer. Reader, tokenizer, chat format and
-        // memory plan only; no engine yet (docs/nemochonk.md).
+        // params.json, tekken tokenizer. The engine (src/nemochonk.c) runs
+        // converted checkpoints, text only and without MTP (docs/nemochonk.md).
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
+    },
+    {
+        // Meta Muse Glimmer 1.5 (30B dense multimodal): native fractional_q4
+        // (INT4 gs=256) text engine; vision and DFlash-2 are separate follow-ups.
+        .arch = QD_ARCH_MUSE_GLIMMER,
+        .name = "muse_glimmer",
+        .display_name = "Muse Glimmer 1.5",
+        MATCHES({"muse_glimmer", "muse_glimmer_text"},
+                {"muse_glimmer_text", QD_ABSENT}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
+        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
     },
 };
 

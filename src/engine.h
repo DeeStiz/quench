@@ -57,7 +57,9 @@ typedef struct {
   int kv_cache_q4;       // QAT-native NVFP4 KV cache (160 B/row, 3.2x smaller)
   const char *dflash_dir; // DFlash2 draft checkpoint directory (mutually exclusive with depth)
   int no_dspark;          // Inkling copy-only benchmark, ignore the optional sidecar
-  uint32_t dflash_max_rows; // 3-8 including the pending ID, 0 uses 8. Copies have their own limit.
+  uint32_t dflash_max_rows; // Qwen4 3-8, Glimmer 2-8, including the pending ID. 0 uses 8.
+  int mtp_optional;       // depth is a default: decode plainly when the
+                          // checkpoint has no MTP head (an explicit depth errors)
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -106,6 +108,10 @@ enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
        QD_REUSE_PARKED };
 
 typedef struct qd_engine qd_engine;
+// Clears the default MTP settings (mtp_optional) when the Qwen4 checkpoint
+// has no MTP head, as qd_engine_open does; callers that report the options
+// resolve them first.
+void qd_engine_resolve_mtp(const char *directory, qd_engine_options *o);
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);
@@ -126,6 +132,7 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 //
 // With park_count, a request that would overwrite another conversation
 // saves its deepest state. Resuming it restores that state (QD_REUSE_PARKED).
+// Glimmer preserves BF16 rings with their write positions and prompt logits.
 // Qwen4 reserves host space for the full cache and copies complete pages
 // only when an incoming request could overwrite them.
 // Qwen4 can also restore a parked prompt exactly when the byte budget
@@ -152,7 +159,7 @@ typedef struct {
   uint32_t split_count;
   const qd_engine_sampling *sampling;
   const struct qv_prompt *vision; // Projected media. Incompatible with ID-only reuse.
-  // Gemma calls this between prefill chunks. Return nonzero to cancel
+  // Gemma and Glimmer call this between prefill chunks. Return nonzero to cancel
   // before generation and discard the incomplete prefix.
   int (*prefill_progress)(void *context, uint32_t done, uint32_t total);
 } qd_engine_request;

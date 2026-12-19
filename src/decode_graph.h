@@ -55,9 +55,16 @@ int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 enum {
   QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY,
   QD_MAX_CHUNK = 2048,
+  QD_INDEX_MIN_BAND_BYTES = 32u << 20,
   QD_VERIFY_ROWS = 8,
   QD_MAX_OPS = 4096,
 };
+// Full BF16 chunks already use 64 MiB buffers elsewhere in the graph.
+// A wider band reuses that size class and needs fewer scoring dispatches.
+static inline uint32_t qd_index_band_bytes(uint32_t rows, int nvfp4) {
+  return rows == QD_MAX_CHUNK && !nvfp4 ? 64u << 20 : QD_INDEX_MIN_BAND_BYTES;
+}
+
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
@@ -294,12 +301,15 @@ int qd_decoder_variant_limit(qd_decoder *d, uint32_t limit);
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
-// Streaming for qd_decoder_speculate: emit (if not NULL) receives each
+// Stream one target ID at a time when the checkpoint has no draft head.
+int qd_decoder_plain_stream(qd_decoder *d, uint32_t first, uint32_t max_tokens,
+                            uint32_t *tokens);
+// For either streaming loop, emit (if not NULL) receives each
 // block's new IDs and returns nonzero to end the run after that block. A stop
 // ID ends the run too: a draft equal to one is not accepted, so a stop ID is
 // always the run's last ID and is never fed to the trunk. Afterwards the
 // trunk holds every ID but the last (qd_decoder_generated of them were
-// produced), and the head has folded all pairs before the last fed row.
+// produced). With MTP the head has folded all pairs before the last fed row.
 // emit may replace the block's last ID (the one not yet fed to the trunk);
 // the run continues from the replacement.
 enum { QD_STOP_IDS = 8 };
@@ -307,7 +317,7 @@ int qd_decoder_stream(qd_decoder *d,
                       int (*emit)(void *, uint32_t *, uint32_t),
                       void *context, const uint32_t *stops, uint32_t count);
 
-// Sampling for qd_decoder_speculate (batched verification). temperature 0
+// Sampling for plain streaming and batched verification. Temperature 0
 // (or NULL settings) is greedy. top_k 0 and top_p 1 keep everything.
 // The presence penalty applies once per emitted ID. Changing the draft
 // distribution can change the sequence for a given seed.
@@ -373,6 +383,15 @@ qd_weights *qd_weights_bind(const char *directory, uint32_t component,
 // families directly from the shard instead of keeping a second mapped view.
 qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
                                   char *error, size_t error_size);
+// Bind only the selected typed tensors of an already validated checkpoint.
+// The caller keeps the checkpoint open until the weights have been freed.
+struct qd_checkpoint;
+// As above with the packed-weight alignment rules and no selection filter.
+qd_weights *qd_weights_bind_packed(const struct qd_checkpoint *checkpoint,
+                                   uint32_t component, char *error, size_t error_size);
+qd_weights *qd_weights_bind_selected(const struct qd_checkpoint *checkpoint,
+                                      uint32_t component, int (*keep)(const char *),
+                                      char *error, size_t error_size);
 // Aligned copies of the byte-aligned tensors whose names contain pattern.
 int qd_weights_align(qd_weights *w, const char *pattern, char *error,
                      size_t error_size);

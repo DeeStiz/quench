@@ -60,7 +60,7 @@ Medians of 32 kept dispatches per engine, in milliseconds, for two full runs:
 
 ## Evidence
 
-Under `<archive>/step2`:
+Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-handoff.md#reproduce-the-archived-step-2-environment)):
 
 - Run 1: `20261207T214637Z-burst-full-4twshsba`, `results.json` SHA-256 `a5e917307d201c5aab961ac643cb872d18b8a145ea9047f5d8e6f65e28cb52b9`
 - Run 2: `20261207T214756Z-burst-full-repeat-e6_l6s8t`, `results.json` SHA-256 `569d18cd837aee78fec42982a1a5c4c30966226f477d12765b4932cdf2a5d64e`

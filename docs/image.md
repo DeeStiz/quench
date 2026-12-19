@@ -20,7 +20,7 @@ The default model name `flux2-klein` selects this directory. Use `--model DIR` f
 
 ## Generate and edit
 
-On the configured Mac, obtain an [exclusive GPU window](../AGENTS.md), pause clients and drain requests before using the wrapper below. It stops an idle managed Quench service and restores it after the command. Check health before resuming clients. On a standalone Mac with no running inference engine, run the binary directly.
+If a background Quench service already holds the GPU, obtain an [exclusive GPU window](../AGENTS.md), pause clients and drain requests before using the wrapper below. It stops an idle managed Quench service and restores it after the command. Check health before resuming clients. On a standalone Mac with no running inference engine, run the binary directly.
 
 ```sh
 quench-build gpu --consumers-paused -- build/quench-image \

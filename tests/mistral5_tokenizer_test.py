@@ -76,6 +76,10 @@ def main():
     # and runs mixing ASCII with multibyte digits.
     strings += ["7" * 100000, "1" * 100001 + "x", "x" + "2" * 99999 + " y",
                 "12" + chr(0x663) * 4 + "5" + chr(0x2462) * 2 + "678"]
+    # Tekken also merges raw byte spans, after its own pre-tokenization.
+    for n in (63, 64, 65, 127, 128, 129, 255, 256, 257, 8193):
+        strings.extend(["x" * n, ("banana" * n)[:n], "漢字" * n,
+                        "".join(rng.choices("abcde", k=n))])
     for s, got in zip(strings, encode_c(cli, model, strings)):
         want = ref(s)
         if got != want:

@@ -136,7 +136,7 @@ int main(int argc, char **argv) {
     }
 
     // Exercise smart quotes + multi-sentence chunking + 44.1kHz -> 16kHz ASR.
-    const char *phrase = "Hello there — Quench voice lane is running live on CPU.";
+    const char *phrase = "Hello — Quench voice lane is running live on CPU.";
     qv_tts_result tres = {0};
     if (api.tts_synthesize_wav(tts, phrase, &tres, err, sizeof err)) {
       fprintf(stderr, "tts failed: %s\n", err);

@@ -1,0 +1,209 @@
+// Pure-C23 tests for src/api_anthropic.c (no model, no GPU, no sockets).
+#include "../src/api_anthropic.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  char data[8192];
+  size_t len;
+  int fail_after;
+  int calls;
+} sink;
+
+static int sink_emit(void *ctx, const char *buf, size_t len) {
+  sink *s = ctx;
+  s->calls++;
+  if (s->fail_after && s->calls > s->fail_after)
+    return -1;
+  assert(s->len + len < sizeof s->data);
+  memcpy(s->data + s->len, buf, len);
+  s->len += len;
+  s->data[s->len] = 0;
+  return 0;
+}
+
+static void test_request_translation(void) {
+  const char *raw =
+      "{"
+      "  \"model\": \"qwen4\","
+      "  \"max_tokens\": 256,"
+      "  \"stream\": true,"
+      "  \"temperature\": 0.5,"
+      "  \"top_p\": 0.9,"
+      "  \"top_k\": 40,"
+      "  \"stop_sequences\": [\"DONE\"],"
+      "  \"metadata\": {\"user_id\": \"agent-a\"},"
+      "  \"thinking\": {\"type\": \"enabled\", \"budget_tokens\": 128},"
+      "  \"system\": [{\"type\": \"text\", \"text\": \"Be concise.\"}],"
+      "  \"tools\": [{\"name\": \"lookup\", \"description\": \"Find item\","
+      "               \"input_schema\": {\"type\": \"object\","
+      "                                  \"properties\": {\"id\": {\"type\": \"integer\"}}}}],"
+      "  \"tool_choice\": {\"type\": \"auto\"},"
+      "  \"messages\": ["
+      "    {\"role\": \"user\", \"content\": ["
+      "      {\"type\": \"text\", \"text\": \"Look at this\"},"
+      "      {\"type\": \"image\", \"source\": {\"type\": \"base64\","
+      "                                        \"media_type\": \"image/png\","
+      "                                        \"data\": \"QUJD\"}}"
+      "    ]},"
+      "    {\"role\": \"assistant\", \"content\": ["
+      "      {\"type\": \"thinking\", \"thinking\": \"check tool\"},"
+      "      {\"type\": \"tool_use\", \"id\": \"toolu_1\", \"name\": \"lookup\","
+      "       \"input\": {\"id\": 7}}"
+      "    ]},"
+      "    {\"role\": \"user\", \"content\": ["
+      "      {\"type\": \"tool_result\", \"tool_use_id\": \"toolu_1\","
+      "       \"content\": [{\"type\": \"text\", \"text\": \"found\"}]},"
+      "      {\"type\": \"text\", \"text\": \"Summarize.\"}"
+      "    ]}"
+      "  ]"
+      "}";
+  json_error_t je;
+  json_t *in = json_loads(raw, 0, &je);
+  assert(in);
+  json_t *out = NULL;
+  char err[256] = "";
+  assert(qa_to_openai_request(in, &out, err, sizeof err) == 0);
+  json_decref(in);
+
+  assert(!strcmp(json_string_value(json_object_get(out, "model")), "qwen4"));
+  assert(json_integer_value(json_object_get(out, "max_tokens")) == 256);
+  assert(json_is_true(json_object_get(out, "stream")));
+  assert(json_is_true(json_object_get(json_object_get(out, "stream_options"),
+                                      "include_usage")));
+  assert(!strcmp(json_string_value(json_object_get(out, "user")), "agent-a"));
+  assert(json_is_true(json_object_get(out, "enable_thinking")));
+  assert(json_integer_value(json_object_get(out, "reasoning_budget")) == 128);
+  assert(!json_object_get(out, "tool_choice")); // auto keeps tools enabled
+
+  json_t *msgs = json_object_get(out, "messages");
+  assert(json_array_size(msgs) == 5); // system, user, assistant, tool, user
+  assert(!strcmp(json_string_value(json_object_get(json_array_get(msgs, 0), "role")), "system"));
+  assert(!strcmp(json_string_value(json_object_get(json_array_get(msgs, 0), "content")), "Be concise."));
+
+  json_t *img = json_array_get(json_object_get(json_array_get(msgs, 1), "content"), 1);
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(img, "image_url"), "url")),
+                 "data:image/png;base64,QUJD"));
+
+  json_t *asst = json_array_get(msgs, 2);
+  assert(!strcmp(json_string_value(json_object_get(asst, "reasoning_content")), "check tool"));
+  assert(json_is_null(json_object_get(asst, "content")));
+  json_t *tc0 = json_array_get(json_object_get(asst, "tool_calls"), 0);
+  assert(!strcmp(json_string_value(json_object_get(tc0, "id")), "toolu_1"));
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(tc0, "function"), "arguments")),
+                 "{\"id\":7}"));
+
+  json_t *tres = json_array_get(msgs, 3);
+  assert(!strcmp(json_string_value(json_object_get(tres, "role")), "tool"));
+  assert(!strcmp(json_string_value(json_object_get(tres, "tool_call_id")), "toolu_1"));
+  assert(!strcmp(json_string_value(json_object_get(tres, "content")), "found"));
+
+  json_t *u2 = json_array_get(msgs, 4);
+  assert(!strcmp(json_string_value(json_object_get(u2, "role")), "user"));
+  json_decref(out);
+
+  // tool_choice "none" and thinking disabled.
+  in = json_loads("{\"max_tokens\":8,\"thinking\":{\"type\":\"disabled\"},"
+                  "\"tool_choice\":{\"type\":\"none\"},"
+                  "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                  0, &je);
+  assert(in && qa_to_openai_request(in, &out, err, sizeof err) == 0);
+  assert(json_is_false(json_object_get(out, "enable_thinking")));
+  assert(!strcmp(json_string_value(json_object_get(out, "tool_choice")), "none"));
+  json_decref(in);
+  json_decref(out);
+
+  // Invalid inputs.
+  static const char *const bad[] = {
+      "{}",
+      "{\"max_tokens\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"max_tokens\":8,\"messages\":[]}",
+      "{\"max_tokens\":8,\"messages\":[{\"role\":\"system\",\"content\":\"x\"}]}",
+      "{\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://x\"}}]}]}",
+      "{\"max_tokens\":8,\"thinking\":{\"type\":\"maybe\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) {
+    in = json_loads(bad[i], 0, &je);
+    assert(in);
+    out = NULL;
+    err[0] = 0;
+    assert(qa_to_openai_request(in, &out, err, sizeof err) == -1);
+    assert(!out && err[0]);
+    json_decref(in);
+  }
+}
+
+static void test_response_and_errors(void) {
+  assert(!strcmp(qa_map_stop_reason("tool_calls", 0, 0), "tool_use"));
+  assert(!strcmp(qa_map_stop_reason("stop", 1, 0), "tool_use"));
+  assert(!strcmp(qa_map_stop_reason("stop", 0, 1), "stop_sequence"));
+  assert(!strcmp(qa_map_stop_reason("length", 0, 0), "max_tokens"));
+  assert(!strcmp(qa_map_stop_reason("stop", 0, 0), "end_turn"));
+
+  json_t *calls = json_pack("[{s:s,s:s,s:{s:s,s:s}}]", "id", "call_1", "type",
+                            "function", "function", "name", "lookup",
+                            "arguments", "{\"k\":\"v\"}");
+  json_t *resp = qa_build_response("msg_1", "qwen4", "think", 5, "ok", 2, calls,
+                                   "tool_use", NULL, 10, 4, 6);
+  json_decref(calls);
+  assert(!strcmp(json_string_value(json_object_get(resp, "type")), "message"));
+  assert(!strcmp(json_string_value(json_object_get(resp, "stop_reason")), "tool_use"));
+  json_t *content = json_object_get(resp, "content");
+  assert(json_array_size(content) == 3);
+  assert(!strcmp(json_string_value(json_object_get(json_array_get(content, 0), "type")), "thinking"));
+  assert(!strcmp(json_string_value(json_object_get(json_array_get(content, 1), "text")), "ok"));
+  json_t *tu = json_array_get(content, 2);
+  assert(!strcmp(json_string_value(json_object_get(tu, "type")), "tool_use"));
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(tu, "input"), "k")), "v"));
+  json_t *u = json_object_get(resp, "usage");
+  assert(json_integer_value(json_object_get(u, "input_tokens")) == 10);
+  assert(json_integer_value(json_object_get(u, "output_tokens")) == 4);
+  assert(json_integer_value(json_object_get(u, "cache_read_input_tokens")) == 6);
+  json_decref(resp);
+
+  json_t *e = qa_error_json(503, "server_error", "busy");
+  assert(!strcmp(json_string_value(json_object_get(e, "type")), "error"));
+  assert(!strcmp(json_string_value(json_object_get(json_object_get(e, "error"), "type")),
+                 "overloaded_error"));
+  json_decref(e);
+}
+
+static void test_streaming(void) {
+  sink s = {0};
+  qa_stream st;
+  qa_stream_init(&st, sink_emit, &s);
+  assert(qa_stream_start(&st, "msg_42", "qwen4", 12, 4) == 0);
+  assert(qa_stream_push_thinking(&st, "hm", 2) == 0);
+  assert(qa_stream_push_text(&st, "Hel", 3) == 0);
+  assert(qa_stream_push_text(&st, "lo", 2) == 0);
+  assert(qa_stream_push_tool_use(&st, "call_9", "lookup", "{\"a\":1}") == 0);
+  assert(qa_stream_finish(&st, "tool_use", NULL, 9) == 0);
+
+  assert(strstr(s.data, "event: message_start\n"));
+  assert(strstr(s.data, "\"cache_read_input_tokens\":4"));
+  assert(strstr(s.data, "\"thinking_delta\""));
+  assert(strstr(s.data, "\"text_delta\""));
+  assert(strstr(s.data, "\"input_json_delta\""));
+  assert(strstr(s.data, "\"stop_reason\":\"tool_use\""));
+  assert(strstr(s.data, "\"output_tokens\":9"));
+  assert(strstr(s.data, "event: message_stop\n"));
+  assert(st.next_index == 3);
+
+  // Broken sink fails cleanly without crashing.
+  sink broken = {.fail_after = 1};
+  qa_stream_init(&st, sink_emit, &broken);
+  assert(qa_stream_start(&st, "msg_1", "qwen4", 1, 0) == 0);
+  assert(qa_stream_push_text(&st, "x", 1) == -1);
+  assert(st.failed == 1);
+}
+
+int main(void) {
+  test_request_translation();
+  test_response_and_errors();
+  test_streaming();
+  puts("api_anthropic_test: ok");
+  return 0;
+}

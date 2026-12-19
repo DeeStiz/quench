@@ -288,7 +288,7 @@ No audio is committed (`examples/speech` is not in git either).
 
 ### Measured beside the Qwen4 primary
 
-The test used one test server on port 8091, built from this branch, inside `quench-build gpu --consumers-paused` (live service stopped). It ran the primary `Qwen4-35B-A3B-abliterated-oQ4-mtp` with its live flags (bf16 KV, capacity 131,072, DFlash, park 2 GiB), `qwen3-tts`, `supertonic` and `qwen3-asr`. Script: `tests/qwen3_tts_server_test.sh` (committed; the figures in this table come from an earlier version of it at `c216913`, before the admission gates). The primary was loaded and warm before the first speech request.
+The test used one test server on port 8091, built from this branch, inside `quench-build gpu --consumers-paused` (any running service stopped). It ran the primary `Qwen4-35B-A3B-abliterated-oQ4-mtp` (`--kv-cache bf16 --capacity 131072 --dflash Qwen4-35B-A3B-Dflash2 --park-gib 2`), `qwen3-tts`, `supertonic` and `qwen3-asr`. Script: `tests/qwen3_tts_server_test.sh` (committed; the figures in this table come from an earlier version of it at `c216913`, before the admission gates). The primary was loaded and warm before the first speech request.
 
 | Request | Audio | Wall | Qwen3-ASR transcript |
 | --- | --- | --- | --- |
@@ -336,7 +336,7 @@ In the slowest requests the CPU codec also ran at a third of its usual speed (2.
 
 **Fix: wire the weights while the engine is open.** The lane now calls `qt_engine_pin`, which `mlock`s the model file mapping and every codec decoder allocation (weights and state). The pins are released when the engine closes, including when the server unloads it for image or video work. `QUENCH_TTS_PIN=0` turns pinning off. If the OS refuses, the lane logs one line and runs unpinned.
 
-Measured on a test server on port 8091 with the live service's full arguments, inside one `quench-build gpu --consumers-paused` window, in the order pinned, unpinned, pinned. Each run did two requests after each idle gap:
+Measured on a test server on port 8091 with the same primary flags, inside one `quench-build gpu --consumers-paused` window, in the order pinned, unpinned, pinned. Each run did two requests after each idle gap:
 
 | Idle | Pinned (two runs), first request | Unpinned, first request |
 | --- | --- | --- |

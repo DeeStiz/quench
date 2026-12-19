@@ -89,9 +89,8 @@ def main():
     # Gated GQA attention: causal prefill chunk after 37 cached keys, a decode row,
     # and the bidirectional (no mask) variant.
     kvh, cap = 2, 64
-    for name, q_rows, start, mode in (("attn_prefill", 5, 37, "causal"),
-                                      ("attn_decode", 1, 41, None),
-                                      ("attn_bidir", 6, 0, "bidir")):
+
+    def attention(name, q_rows, start, mode, D, heads, kvh):
         keys = start + q_rows if mode != "bidir" else 23
         q = randn((q_rows, heads, D))
         k = randn((keys, kvh, D))
@@ -110,6 +109,10 @@ def main():
                       "kv_len": keys if mode == "bidir" else 0,
                       "q": put(name, "q", q), "k_cache": put(name, "kc", kc),
                       "v_cache": put(name, "vc", vc), "expect": put(name, "out", ref)})
+
+    attention("attn_prefill", 5, 37, "causal", D, heads, kvh)
+    attention("attn_decode", 1, 41, None, D, heads, kvh)
+    attention("attn_bidir", 6, 0, "bidir", D, heads, kvh)
 
     # KV append into a [kv_heads, cap, D] cache at positions 37..41.
     k, v = randn((rows, kvh, D)), randn((rows, kvh, D))
@@ -232,6 +235,12 @@ def main():
     ids = mx.array([5, 299, 0, 17, 5], dtype=mx.uint32)
     cases.append({"op": "embed", "name": "embed", "H": H, "rows": 5, "ids": put("emb", "ids", ids),
                   "table": put("emb", "table", table), "expect": put("emb", "out", table[ids])})
+
+    # NemoChonk shares one KV head across sixteen query heads. Exercise
+    # both ends of the dynamic width path without changing the earlier fixtures.
+    attention("attn_mqa", 7, 0, "causal", 256, 16, 1)
+    attention("attn_narrow", 5, 37, "causal", 32, 4, 2)
+    attention("attn_bidir_tail", 6, 0, "bidir", 224, 4, 2)
 
     np.savez(out / "ops.npz", **arrays)
     (out / "ops.json").write_text(json.dumps(cases, indent=1))

@@ -132,9 +132,9 @@ int main(int argc, char **argv) {
         return usage("invalid --mtp");
       depth_set = 1;
     } else if (!strcmp(a, "--dflash-max-rows") && i + 1 < argc) {
-      if (number(argv[++i], &o.dflash_max_rows) || o.dflash_max_rows < 3 ||
+      if (number(argv[++i], &o.dflash_max_rows) || o.dflash_max_rows < 2 ||
           o.dflash_max_rows > 8)
-        return usage("invalid --dflash-max-rows (3 to 8)");
+        return usage("invalid --dflash-max-rows (2 to 8, minimum 3 for Qwen4)");
     } else if (!strcmp(a, "--dflash") && i + 1 < argc) {
       o.dflash_dir = qd_model_dir(argv[++i], dflash_dir, sizeof dflash_dir);
     } else if (!strcmp(a, "--experimental-draft-vocab") && i + 1 < argc) {
@@ -195,6 +195,10 @@ int main(int argc, char **argv) {
     free(ids);
     return 1;
   }
+  if (o.dflash_max_rows == 2 && arch != QD_ARCH_MUSE_GLIMMER) {
+    free(ids);
+    return usage("invalid --dflash-max-rows (minimum 3 outside Muse Glimmer)");
+  }
   int copy_only = qd_generate_copy_only(arch);
   char option_err[256];
   if (qd_generate_resolve(arch, tokens, depth_set,
@@ -223,6 +227,8 @@ int main(int argc, char **argv) {
   o.capacity = count + tokens - 1;
   int thermal[2] = {stage_thermal(), 0};
   char error[512];
+  if (arch == QD_ARCH_QWEN4)
+    qd_engine_resolve_mtp(model, &o);
   qd_engine *e = qd_engine_open(model, metallib, &o, error, sizeof error);
   if (!e) {
     fprintf(stderr, "quench-generate: %s\n", error);
@@ -260,7 +266,7 @@ int main(int argc, char **argv) {
     printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
            "\"copy_accepted\": %u",
            o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
-  if (has_draft && !copy_only)
+  if (has_draft && !copy_only && arch != QD_ARCH_MUSE_GLIMMER)
     printf("}, \"draft_vocab_limit\": %u, ",
            o.vocab_limit ? o.vocab_limit : 248320);
   else if (has_draft)

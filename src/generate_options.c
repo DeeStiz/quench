@@ -35,6 +35,8 @@ int qd_generate_resolve(qd_arch arch, uint32_t tokens, int depth_set,
         (mtp && o->vocab_limit) || o->copy_gram || o->copy_limit) {
       if (mtp) {
         o->depth = pol->default_mtp_depth;
+        // An explicit request for drafting still needs a head.
+        o->mtp_optional = !(o->batch_verify || o->vocab_limit || o->copy_gram || o->copy_limit);
         if (!o->vocab_limit)
           o->vocab_limit = pol->default_mtp_vocab_limit;
       }

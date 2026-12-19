@@ -1,6 +1,6 @@
 # DFlash2 on Qwen4 oQ4, December 11, 2026
 
-This report covers [PR #117](https://github.com/DeeStiz/quench/pull/117). For binary defaults and the local service configuration see [the server guide](server.md#local-service).
+This report covers [PR #117](https://github.com/DeeStiz/quench/pull/117). For binary defaults and server configuration options see [the server guide](server.md).
 
 The [verification report](qwen4-verification.md) covers the later reduction-order and boundary fixes. For profiling both heads use [the updated submission path](engine-audit.md#measuring-speculative-decoding).
 

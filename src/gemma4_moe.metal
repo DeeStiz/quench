@@ -3,12 +3,13 @@
 //   router: rms_norm(x, scale * H^-0.5) -> router.proj -> top-k -> softmax(top-k)
 //           * per_expert_scale[top-k]
 //   experts: sum_k weight_k * down[e_k](geglu(gate[e_k](h2), up[e_k](h2)))
-// Prefill (m > 8) reuses affine_staged_q4 in expert-grouped mode (p[4] = 1).
+// Prefill (m > 8) gathers the original input rows in the fused Q4 GeGLU.
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
 
 #include "file_affine.h"
+#include "expert_runs.h"
 
 typedef bfloat B;
 #define G4M_P constant uint *p [[buffer(15)]]
@@ -241,53 +242,35 @@ kernel void gemma4_moe_down_q4(device const B *mid, device const uint *ids,
     out[ulong(row) * H + o] = B(acc);
 }
 
-// ---- Expert-grouped prefill planning, scatter, and combine (m > 8) ----------
-// Matches affine_staged_q4 expert-grouped mode (p[4] = 1: 32-row tiles in runs
-// of 1 or 2 tiles). p: slots (rows * K), E (<= 256). Grid (1, 1, 1), width 256.
+// ---- Expert-grouped prefill planning, gather, and combine (m > 8) ----------
+// One threadgroup builds 16-row expert tiles and runs of up to 64 rows.
+// p: slots (rows * K), E (<= 256), K. Each active slot gets a unique row.
+// The inverse map restores the original top-K summation order.
 kernel void gemma4_moe_plan(device const uint *ids, device uint *pos,
-                            device uint *owner, device uint *runs, G4M_P,
-                            G4M_TID) {
-  uint S = p[0], E = p[1];
-  threadgroup uint tiles_sm[256];
-  uint count = 0;
-  if (tid < E)
-    for (uint s = 0; s < S; ++s)
-      count += uint(ids[s] == tid);
-  uint tiles = (count + 31u) / 32u;
-  tiles_sm[tid] = tid < E ? tiles : 0u;
+                            device uint *owner, device uint *runs,
+                            device uint *source, G4M_P, G4M_TID, G4M_LANE) {
+  uint slots = p[0];
+  threadgroup atomic_uint counts[256];
+  threadgroup uint base[256];
+  threadgroup uint2 offsets[8];
+  atomic_store_explicit(counts + tid, 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  uint first = 0, run0 = 0, all_runs = 0;
-  for (uint e = 0; e < 256u; ++e) {
-    uint t = tiles_sm[e], r = (t + 1u) / 2u;
-    if (e < tid) {
-      first += t;
-      run0 += r;
-    }
-    all_runs += r;
-  }
-  if (tid == 0)
-    runs[0] = all_runs;
-  if (tid >= E || !count)
-    return;
-  for (uint j = 0; j < tiles; ++j)
-    owner[first + j] = tid;
-  for (uint j = 0; j < tiles; j += 2u)
-    runs[1u + run0 + j / 2u] = (first + j) | (min(2u, tiles - j) << 24);
-  uint at = first * 32u;
-  for (uint s = 0; s < S; ++s)
-    if (ids[s] == tid)
-      pos[s] = at++;
-}
+  for (uint s = tid; s < slots; s += 256u)
+    pos[s] = atomic_fetch_add_explicit(counts + ids[s], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-// Gather each slot's input row into its packed expert-ordered position.
-// p: H (multiple of 4), K. Grid (slots, 1, 1), width 256.
-kernel void gemma4_moe_pack(device const B *x, device const uint *pos,
-                            device B *packed, G4M_P, G4M_GROUP, G4M_TID) {
-  uint H = p[0], K = p[1], s = g.x;
-  device const bfloat4 *src = (device const bfloat4 *)(x + ulong(s / K) * H);
-  device bfloat4 *dst = (device bfloat4 *)(packed + ulong(pos[s]) * H);
-  for (uint j = tid; j < H / 4u; j += 256u)
-    dst[j] = src[j];
+  uint count = atomic_load_explicit(counts + tid, memory_order_relaxed);
+  uint first = build_expert_runs<16>(count, owner, nullptr, runs, tid, lane, offsets);
+  base[tid] = first;
+  // Inactive lanes of the last tile must still load a valid input token.
+  for (uint j = count; j < ((count + 15u) & ~15u); ++j)
+    source[first + j] = 0;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = tid; s < slots; s += 256u) {
+    uint at = base[ids[s]] + pos[s];
+    pos[s] = at;
+    source[at] = s / p[2];
+  }
 }
 
 // Weighted sum of expert-grouped down outputs into row order.

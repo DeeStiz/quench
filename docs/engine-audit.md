@@ -144,7 +144,7 @@ The new build saved 645 ms (5.2%) at the median and won every cold pair. Retry l
 
 ## Local service
 
-On December 13 the [LaunchAgent](server.md#local-service) kept the same four checkpoints and 131,072 positions on the primary. The primary uses BF16 KV, a 2 GiB limit for parked conversations, DFlash2, early prefix marks and 2,048-row chunks. Cached tokenizers avoid rebuilding them when returning to a model. The global KV default for the other three entries is still NVFP4. Switching models still clears active state.
+On December 13 the [audited server configuration](#local-service) kept the same four checkpoints and 131,072 positions on the primary. The primary uses BF16 KV, a 2 GiB limit for parked conversations, DFlash2, early prefix marks and 2,048-row chunks. Cached tokenizers avoid rebuilding them when returning to a model. The global KV default for the other three entries is still NVFP4. Switching models still clears active state.
 
 The primary's 8 GiB parking trial retained about 3.7 GiB of inactive state, reached warning pressure and added 32,012 swapouts. With 2 GiB a long active conversation can still reuse its prefix, but its inactive copy may be evicted sooner. Four cooled pairs on PR #158 with DFlash2 capped at eight put BF16 at 11.660 s cold, 140 ms warm and 5.12 GiB peak process footprint, versus NVFP4 at 11.873 s, 121 ms and 3.40 GiB. The [12,000-ID comparison](#precision-choice) was the deciding factor.
 
@@ -440,7 +440,7 @@ We compared 11 shapes with 64 to 2,048 rows, 32 or 64 columns and all three affi
 
 The [merged change](https://github.com/DeeStiz/quench/pull/175) includes a regression test that poisons the buffers, checks every FP32 sum across 32 calls and compares every BF16 result with MLX. It passed with and without shader validation on Metal 4.0 and 4.1. Each release library also passed 1,760 instrumented trials on those 11 shapes. For each library the fixed fixture matched in an additional 300 uninstrumented and 900 instrumented trials across the three submission methods.
 
-To repeat the focused test with the release library, build `stage-probe` first and follow the [GPU handoff](server.md#local-service). Drain requests and pause consumers before invoking the wrapper. Use a Python environment with the [reference dependencies](benchmarks.md).
+To repeat the focused test with the release library, build `stage-probe` first and follow the [GPU handoff](../AGENTS.md). Drain requests and pause consumers before invoking the wrapper. Use a Python environment with the [reference dependencies](benchmarks.md).
 
 ```sh
 quench-build gpu --consumers-paused -- env \

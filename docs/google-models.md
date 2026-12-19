@@ -99,7 +99,7 @@ To prevent runaway repetition loops on long prompts, the server enables the sent
 The Gemma 4 stack is split into five independent modules:
 
 - **Config & role validation ([`src/gemma4_config.h`](../src/gemma4_config.h), [`src/gemma4_config.c`](../src/gemma4_config.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-config-test`). Parses `config.json` for `gemma4_unified` (`gemma4_unified_text`) and `gemma4` (`gemma4_text`), including per-layer 8-bit `router.proj` quantization overrides on 26B-A4B, and validates exact 1D/2D/3D tensor shapes, dtypes, byte lengths and alignment (`1,324` text tensors for 12B, `1,339` for 26B-A4B, `1,654` for 31B).
-- **Mixture-of-Experts subsystem ([`src/gemma4_moe.h`](../src/gemma4_moe.h), [`src/gemma4_moe.c`](../src/gemma4_moe.c), [`src/gemma4_moe.metal`](../src/gemma4_moe.metal)):** Allocated and emitted only when `enable_moe_block` is true. Implements `gemma4_moe_router_norm` (`rms_norm(x, scale * H^-0.5)`), 8-bit/4-bit `router.proj` (`q35_matrix_linear` for `m < 16`, `affine_staged_q8`/`q4` for `m >= 16`), `gemma4_moe_route` (top-`K` selection with softmax over the selected `K` logits × `per_expert_scale`), fused decode/short-batch kernels (`gemma4_moe_geglu_q4` + `gemma4_moe_down_q4` for `m <= 8`), and expert-grouped prefill (`gemma4_moe_plan`, `gemma4_moe_pack`, `affine_staged_q4` in mode `p[4]=1`, `gemma_geglu`, `gemma4_moe_combine` for `m > 8`), then `post_feedforward_layernorm_2` + `gemma4_moe_add` (`h1 + h2`) before the shared `post_feedforward_layernorm`.
+- **Mixture-of-Experts subsystem ([`src/gemma4_moe.h`](../src/gemma4_moe.h), [`src/gemma4_moe.c`](../src/gemma4_moe.c), [`src/gemma4_moe.metal`](../src/gemma4_moe.metal)):** Allocated and emitted only when `enable_moe_block` is true. Implements `gemma4_moe_router_norm` (`rms_norm(x, scale * H^-0.5)`), 8-bit/4-bit `router.proj` (`q35_matrix_linear` for `m < 16`, `affine_staged_q8`/`q4` for `m >= 16`), `gemma4_moe_route` (top-`K` selection with softmax over the selected `K` logits × `per_expert_scale`), fused decode/short-batch kernels (`gemma4_moe_geglu_q4` + `gemma4_moe_down_q4` for `m <= 8`), and [expert-grouped prefill](#fused-expert-prefill) (`gemma4_moe_plan`, `affine_staged_q4_glu_dual32_geglu`, `affine_staged_q4` in mode `p[4]=2`, `gemma4_moe_combine` for `m > 8`), then `post_feedforward_layernorm_2` + `gemma4_moe_add` (`h1 + h2`) before the shared `post_feedforward_layernorm`.
 - **Host-RAM conversation parking ([`src/gemma4_park.h`](../src/gemma4_park.h), [`src/gemma4_park.c`](../src/gemma4_park.c)):** Pure C23 with no Metal dependency (tested on CPU by `make gemma4-park-test`). Provides bounded-byte LRU storage of global KV prefixes, wrapped sliding ring slices, token histories and exact-prompt logits, with atomic `gemma4_park_swap` (safe even with a 1-slot budget).
 - **Shared text backbone ([`src/gemma4.c`](../src/gemma4.c), [`src/gemma4.metal`](../src/gemma4.metal)):** Dispatched from [`src/adapter.c`](../src/adapter.c) as architecture `"gemma4"`. Shares packed matrix helpers ([`src/qwen35_ops.metal`](../src/qwen35_ops.metal), [`src/staged.metal`](../src/staged.metal)). Parameterizes `H`, `FF`, `embed_scale`, `n_heads`, `kv_heads`, `global_kv_heads` and `layer_types` per model (`16/8/1` on 12B, `16/8/2` on 26B-A4B, `32/16/4` on 31B). Global layers share `k_proj` with values before normalization and apply proportional RoPE (`partial_rotary_factor = 0.25`, `theta = 1e6`). Sliding KV rings hold `1,024 + chunk - 1` rows; only sliding layers attend bidirectionally within an image or video frame.
 - **Modular media connectors:** Per-connector capability masks in [`src/vision_input.h`](../src/vision_input.h) and [`src/vision_adapter.c`](../src/vision_adapter.c) ensure `/v1/models` and [`src/gemma_media.m`](../src/gemma_media.m) advertise and accept only supported modalities per checkpoint:
@@ -161,6 +161,36 @@ The December 14 rerun preserved all 13 greedy IDs. The feature suite also exerci
 | Speculation | With a two-token match the streaming engine accepted four of seven proposals on the six-word task. The seven-output CLI accepted three of three. Complete greedy and seeded test outputs matched the copy-disabled path. Cancellation after five tokens and retry passed. |
 
 These are correctness fixtures. Media results are behavioral checks. No end-to-end speedup or media logit parity has been established. See [long prompts](#long-prompts-in-opencode) for later text checks. Open-ended answer quality, sustained speed and memory pressure during long conversations remain unmeasured. The Qwen4 tool timings elsewhere in this repository apply only to Qwen4.
+
+### Fused expert prefill
+
+For more than eight input rows, `gemma4_moe_plan` counts routed slots with one threadgroup, then builds 16-row tiles and runs of at most 64 rows. Each slot records its expert row. The inverse map supplies the source token to the two projections. Every unused lane reads a valid token, and the final combination visits the original top-K order even when atomic increments assigned different row numbers.
+
+[LiteRT's MoE delegate](https://github.com/google-ai-edge/LiteRT/blob/v2.5.0/ml_drift_delegate/delegate/composite/moe_experts_kernel.cc) uses an inverse map to avoid intermediate copies. Quench already combined expert outputs by slot. Here the input gather runs inside Quench's tiled gate and up projections. Both projections round to BF16, the activated gate rounds to BF16, then the product rounds again. This keeps the old GeGLU arithmetic and removes the packed input and separate up buffer. The down projection reads the result in expert order. The helper in [expert_runs.h](../src/expert_runs.h) is shared with the existing Qwen4 kernels.
+
+If `S` is the slot count, `A = min(S, E)` is the maximum number of active experts. At most `A + floor((S - A) / T)` tiles of height `T` are needed. Each active expert consumes one slot to start a tile and another `T` slots for each additional tile. The bound increases with the active count. The scratch planner uses `T = 16` for rows and `T = 64` for run metadata. `StageTest.test_gemma_expert_plan_full_bank` reaches both bounds with 256 active experts. `test_gemma_expert_gather_matches_separate_geglu` compares every BF16 output with the separate projections and activation.
+
+#### Gemma 4 26B-A4B results
+
+[Fresh-process trials](../benchmarks/gemma-experts-2026-12-18.csv) used the 26B checkpoint above on the 48 GiB M5 Max, macOS 27.2.1 (26B131), AC power. The control was `48ed78b`, the candidate that revision plus the expert changes. Both ran `quench-generate` with `--ids-stdin --tokens 32 --chunk 2048 --kv-cache bf16 --no-autotune`. Each row shows medians, with the control first. Time to first ID includes prompt processing and excludes process startup, binding and tokenization.
+
+| Input IDs | Kept pairs | First ID (ms) | Decode (IDs/s) | Scratch (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 9 | 4 | 42.14 → 37.48 | 95.81 → 96.79 | 33.18 → 9.98 |
+| 65 | 4 | 52.13 → 44.02 | 86.66 → 85.87 | 69.43 → 25.18 |
+| 2,048 | 4 | 389.12 → 313.03 | 92.86 → 92.52 | 493.11 → 342.79 |
+| 2,500 | 4 | 498.90 → 401.45 | 91.77 → 92.81 | 493.11 → 342.79 |
+| 8,192 | 3 | 1,673.33 → 1,408.18 | 88.53 → 88.28 | 493.11 → 342.79 |
+
+All 50 runs matched the full 32-ID continuation for their prompt. Each length used one warmup pair (pair 0), then four pairs alternating order with one second between runs. Retain only pairs with matching, stable thermal readings of 0 or 1, normal pressure, zero swap-outs and peak process footprint below 28 GiB. One 8,192-ID pair changed thermal state. All 19 retained pairs improved first-ID time. Maximum process footprint was 13.56 GiB before and 13.41 GiB after. The CSV hashes little-endian 32-bit IDs.
+
+To reconstruct the prompts, render this one user message with `build/chat_cli MODEL` and `enable_thinking` false. Take the first indicated number of IDs. The three pinned weight shard SHA-256 prefixes in file order were `683f420ee095`, `feab2873c297`, `bc607486deb1` and the tokenizer was `cc8d3a0ce364`.
+
+```python
+text = "Find the matching record.\n"
+text += "".join(f"record {i:06d} value {i*73:06d}\n" for i in range(9000))
+text += "Give the value of record 000113."
+```
 
 ### Gemma 4 26B-A4B MoE verification (December 15, 2026)
 

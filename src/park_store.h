@@ -1,0 +1,75 @@
+// Pure-C23 content-addressed persistent SSD parking/prefix blob store.
+// Zero Metal or adapter dependencies; uses F_NOCACHE on macOS so spilled
+// pages do not pollute the unified file cache. Writes are atomic via temp
+// file + fsync + rename; reads verify magic, version, namespace, token IDs,
+// length and SHA-256 digest before returning a hit.
+#ifndef QUENCH_PARK_STORE_H
+#define QUENCH_PARK_STORE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct qp_store qp_store;
+
+typedef struct {
+  uint32_t entries;
+  uint64_t bytes;
+  uint64_t max_bytes;
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t evictions;
+  uint64_t corruptions;
+} qp_stats;
+
+// Compute a SHA-256 digest over arbitrary bytes.
+void qp_sha256(const void *data, size_t len, uint8_t out[32]);
+
+// Build a 32-byte namespace hash isolating entries by model digest,
+// architecture name, KV format string, and binary layout version.
+void qp_namespace_hash(const char *arch, const char *model_digest,
+                       const char *kv_format, uint32_t layout_version,
+                       uint8_t out[32]);
+
+// Open (creating if absent) a bounded persistent store at dir. Rebuilds its
+// in-memory header index from valid *.qpk files and removes stale *.tmp files.
+// max_bytes == 0 disables disk writes (returns NULL).
+qp_store *qp_store_open(const char *dir, uint64_t max_bytes, char *err,
+                        size_t err_size);
+void qp_store_close(qp_store *s);
+
+// Store payload for (ns_hash, ids[0..id_count)). Replaces identical key,
+// atomically commits to disk, and evicts least-recently-used entries until
+// total bytes <= max_bytes. Returns 1 if stored, 0 if skipped (e.g. entry
+// exceeds max_bytes), -1 on I/O or overflow error.
+int qp_store_put(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                 uint32_t id_count, const void *payload, size_t payload_len,
+                 char *err, size_t err_size);
+
+// Retrieve the exact record for (ns_hash, ids[0..id_count)). Verifies header,
+// namespace, token IDs, and SHA-256 over the payload. Corrupt files are
+// unlinked and counted in stats.corruptions.
+// Returns 1 on hit (*out_len set; if payload_len > out_cap returns 0 with
+// *out_len set to required bytes), 0 on miss, -1 on I/O error.
+int qp_store_get(qp_store *s, const uint8_t ns_hash[32], const uint32_t *ids,
+                 uint32_t id_count, void *out_buf, size_t out_cap,
+                 size_t *out_len);
+
+// Find the longest stored entry in ns_hash whose token IDs are a prefix of
+// ids[0..count). Writes the matched prefix length into *out_len (0 if none).
+// If matched_ids is non-NULL and *out_len fits, returns 1 with *out_len set;
+// actual payload can be fetched with qp_store_get(s, ns_hash, ids, *out_len, ...).
+int qp_store_find_prefix(qp_store *s, const uint8_t ns_hash[32],
+                         const uint32_t *ids, uint32_t count,
+                         uint32_t *out_prefix_len);
+
+void qp_store_stats(const qp_store *s, qp_stats *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

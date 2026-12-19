@@ -25,6 +25,7 @@ struct qd_checkpoint {
 typedef struct {
   char *error;
   size_t size;
+  int draft;
   int consolidated; // Mistral consolidated names (consolidated.safetensors.index.json)
 } context;
 
@@ -131,32 +132,53 @@ static int classify_consolidated(context *x, const char *name) {
       !strncmp(name, "pre_mm_projector_norm.", 22) ||
       !strncmp(name, "vision_language_adapter.", 24))
     return QD_VISION;
-  if (!strncmp(name, "layers.", 7) || !strcmp(name, "tok_embeddings.weight") ||
-      !strcmp(name, "norm.weight") || !strcmp(name, "output.weight") ||
+  // A converted checkpoint (quench_nemochonk.json) keeps these prefixes; its
+  // packed embedding and head add .scales and .biases beside .weight.
+  if (!strncmp(name, "layers.", 7) || !strncmp(name, "tok_embeddings.", 15) ||
+      !strcmp(name, "norm.weight") || !strncmp(name, "output.", 7) ||
       !strncmp(name, "wide_residual_readout.", 22))
     return QD_BACKBONE;
   return bad(x, "%s: unknown tensor namespace", name);
 }
 
+// Qwen4 n-gram tables: the oQ export's equal row shards (shards.N) or the
+// mlx-lm export's one table per head (ngram_embedding.N).
+static int ngram_table(const char *name) {
+  const char *at = strstr(name, ".ple_embedding.ngram_embedding.");
+  if (!at)
+    return 0;
+  at += sizeof ".ple_embedding.ngram_embedding." - 1;
+  return !strncmp(at, "shards.", 7) || (*at >= '0' && *at <= '9');
+}
+
 static int classify(context *x, const char *name) {
+  if (x->draft)
+    return QD_BACKBONE;
   if (x->consolidated)
     return classify_consolidated(x, name);
   if (!strncmp(name, "language_model.", sizeof "language_model." - 1))
-    return strstr(name, ".ple_embedding.ngram_embedding.shards.") ? QD_PLE
-                                                                  : QD_BACKBONE;
+    return ngram_table(name) ? QD_PLE : QD_BACKBONE;
   if (!strncmp(name, "mtp.", 4))
     return QD_MTP;
   // Qwen towers and Unified Gemma projections live outside the text backbone.
   if (!strncmp(name, "model.visual.", 13) ||
+      !strncmp(name, "model.vision_tower.", 19) ||
+      !strncmp(name, "model.vision_adapter.", 21) ||
+      !strncmp(name, "model.vision_projection.", 24) ||
       !strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
       !strncmp(name, "embed_vision.", 13))
     return QD_VISION;
   if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14))
     return QD_AUDIO;
+  // Qwen4 mlx-lm exports put per-head PLE tables under model.layers.
+  if (!strncmp(name, "model.layers.", 13) && ngram_table(name))
+    return QD_PLE;
   // Nemotron-H (mlx-lm nemotron_h layout): trunk under backbone., head apart.
   if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8) ||
       !strncmp(name, "model.language_model.", 21) ||
       !strncmp(name, "model.layers.", 13) ||
+      !strncmp(name, "model.hyper_connection_mixer.", sizeof "model.hyper_connection_mixer." - 1) ||
+      !strcmp(name, "model.embed_tokens.biases") || !strcmp(name, "model.embed_tokens.scales") ||
       !strcmp(name, "model.embed_tokens.weight") || !strcmp(name, "model.norm.weight"))
     return QD_BACKBONE;
   // Qwen3-TTS: talker and code predictor, speaker encoder, and the 12 Hz
@@ -280,6 +302,7 @@ static int add_tensor(context *x, qd_checkpoint *c, const char *name,
     return bad(x, "out of memory indexing tensors");
   const char *dtype = json_string_value(json_object_get(tensor, "dtype"));
   uint8_t type = !strcmp(dtype, "BF16") ? QD_TYPE_BF16
+                 : !strcmp(dtype, "F16") ? QD_TYPE_F16
                  : !strcmp(dtype, "I64") ? QD_TYPE_I64
                  : !strcmp(dtype, "U32") ? QD_TYPE_U32
                  : !strcmp(dtype, "F32") ? QD_TYPE_F32
@@ -341,6 +364,19 @@ static int read_shard(context *x, qd_checkpoint *c, uint32_t shard,
       break;
     if (!strcmp(key, "__metadata__"))
       continue;
+    // Converters may index alignment gaps as __pad__.<n> tensors
+    // (docs/nemochonk.md#converted-checkpoint). They hold no weights and are
+    // not in the index's weight map, but they tile the payload like any
+    // tensor, so the gap check below still sees every byte accounted for.
+    if (!strncmp(key, "__pad__.", 8)) {
+      span s;
+      if (tensor_span(x, key, value, payload, &s)) {
+        status = -1;
+        break;
+      }
+      spans[count++] = s;
+      continue;
+    }
     const char *assigned = map ? string_value(x, json_object_get(map, key), key) : name;
     if (!assigned) {
       status = -1;
@@ -429,9 +465,9 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
   return status;
 }
 
-qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
-                                  size_t error_size) {
-  context x = {error, error_size, 0};
+static qd_checkpoint *open_index(const char *directory, char *error,
+                                 size_t error_size, int draft) {
+  context x = {.error = error, .size = error_size, .draft = draft};
   if (error_size)
     error[0] = 0;
   qd_checkpoint *c = calloc(1, sizeof *c);
@@ -455,6 +491,11 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
       (fstatat(c->directory, "consolidated.safetensors.index.json", &st, 0) == 0 ||
        errno != ENOENT)) {
     index_name = "consolidated.safetensors.index.json";
+    x.consolidated = 1;
+  } else if (fstatat(c->directory, "quench_nemochonk.json", &st, 0) == 0) {
+    // A converted NemoChonk checkpoint (tools/nemochonk_convert.py): a
+    // Hugging Face style index over Mistral's consolidated names. The reader
+    // (src/mistral5_config.c) checks its format.
     x.consolidated = 1;
   } else if (fstatat(c->directory, index_name, &st, AT_SYMLINK_NOFOLLOW) < 0 &&
              errno == ENOENT) {
@@ -490,9 +531,19 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
   return c;
 }
 
+qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
+                                  size_t error_size) {
+  return open_index(directory, error, error_size, 0);
+}
+
+qd_checkpoint *qd_checkpoint_open_draft(const char *directory, char *error,
+                                        size_t error_size) {
+  return open_index(directory, error, error_size, 1);
+}
+
 qd_checkpoint *qd_checkpoint_open_single(const char *directory, char *error,
                                          size_t error_size) {
-  context x = {error, error_size, 0};
+  context x = {.error = error, .size = error_size};
   if (error_size)
     error[0] = 0;
   const char *name = "model.safetensors";

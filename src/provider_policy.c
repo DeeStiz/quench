@@ -119,9 +119,13 @@ static const qd_provider_policy k_policies[] = {
         .plain_presence = 0.0f,
     },
     {
-        // No engine yet (docs/nemochonk.md). Effort names follow the server's
-        // mapping (medium -> high, max -> xhigh, which the chat format writes
-        // as "max"); sampling is provisional until the model card says more.
+        // The converted checkpoint's text engine (src/nemochonk.c) keeps
+        // one live prefix and its prompt snapshot. No drafts or parking.
+        // Effort names follow the server's mapping (minimal ->
+        // low, medium -> high, max -> xhigh, which the chat format writes as
+        // "max"); "none" and enable_thinking=false are refused (the model
+        // always reasons). Sampling is provisional until the model card says
+        // more (docs/nemochonk.md#chat-server).
         .arch = QD_ARCH_MISTRAL5,
         .display_name = "Mistral 5 NemoChonk",
         .media_label = "images",
@@ -135,6 +139,28 @@ static const qd_provider_policy k_policies[] = {
         .plain_temp = 0.7f,
         .plain_top_p = 0.95f,
         .plain_top_k = 0u,
+        .plain_presence = 0.0f,
+    },
+    {
+        // Meta Muse Glimmer 1.5 (INT4 fractional_q4 text engine): sampling
+        // defaults from generation_config.json / model card (T=1.0, top_p=0.95,
+        // top_k=64), native effort names (low/medium/high/xhigh).
+        .arch = QD_ARCH_MUSE_GLIMMER,
+        .display_name = "Muse Glimmer 1.5",
+        .media_label = "images",
+        .default_chunk = 2048,
+        .default_capacity = 65536,
+        .preserves_thinking_by_default = 1,
+        .native_effort_names = 1,
+        .supports_compact_tools = 1,
+        .supports_early_mark = 1,
+        .think_temp = 1.0f,
+        .think_top_p = 0.95f,
+        .think_top_k = 64u,
+        .think_presence = 0.0f,
+        .plain_temp = 1.0f,
+        .plain_top_p = 0.95f,
+        .plain_top_k = 64u,
         .plain_presence = 0.0f,
     },
 };

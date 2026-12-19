@@ -95,7 +95,7 @@ static void test_round_robin(void) {
 
 // sq_ahead predicts the service order from any state: drive a random
 // workload, and at each step replay the queue to its end on a copy.
-static void test_ahead_matches_service(void) {
+static void test_ahead_matches_service(int mixed) {
   sq_queue q;
   sq_init(&q, 24);
   uint64_t seed = 0x9e3779b97f4a7c15ull, live[64];
@@ -107,7 +107,10 @@ static void test_ahead_matches_service(void) {
     now += 0.25;
     if (roll % 8 < 5) {
       uint64_t ticket;
-      sq_result r = sq_submit(&q, 1 + (roll >> 3) % 5, "c", now, &ticket);
+      uint64_t client = 1 + (roll >> 3) % 5;
+      sq_result r = mixed && (roll & 512)
+          ? sq_defer(&q, client, "background", now, &ticket)
+          : sq_submit(&q, client, "c", now, &ticket);
       CHECK(r != SQ_FULL || q.waiting_count == 24);
       if (r == SQ_WAIT)
         live[live_count++] = ticket;
@@ -119,6 +122,8 @@ static void test_ahead_matches_service(void) {
       sq_abandon(&q, live[at], roll & 4096 ? SQ_GONE : SQ_TIMEOUT);
       live[at] = live[--live_count];
     }
+    if (mixed)
+      sq_poll(&q, now);
     // Keep only the tickets still waiting (the rest ran or run now).
     for (uint32_t i = 0; i < live_count;) {
       uint32_t at = 0;
@@ -138,7 +143,11 @@ static void test_ahead_matches_service(void) {
           CHECK(!expected); // one request per position
           expected = q.waiting[i].ticket;
         }
-      CHECK(expected && sq_finish(&replay, now) == expected);
+      double t = now + position;
+      uint64_t next = sq_finish(&replay, t);
+      if (mixed && !next)
+        next = sq_poll(&replay, t + 0.5);
+      CHECK(expected && next == expected);
     }
   }
   CHECK(q.served > 500 && q.cancelled > 50 && q.timed_out > 50);
@@ -342,6 +351,7 @@ typedef struct {
   uint64_t client;
   int name;
   double max_wait_s;
+  int background;
   int leave_after;   // tick: the client leaves on this call (0: never)
   int leave_at_turn; // tick: the client leaves when its turn comes
   // Results.
@@ -370,7 +380,7 @@ static void *fake_request(void *context) {
   fake_client *c = context;
   char label[16];
   snprintf(label, sizeof label, "client-%d", c->name);
-  sq_wait w = {.client = c->client, .label = label, .max_wait_s = c->max_wait_s,
+  sq_wait w = {.background = c->background, .client = c->client, .label = label, .max_wait_s = c->max_wait_s,
                .poll_s = 0.005, .tick = fake_tick, .context = c};
   c->result = sq_gate_enter(c->gate, &w, &c->pass);
   if (c->result != SQ_RUN)
@@ -491,10 +501,84 @@ static void test_gate_limits(void) {
   sq_gate_destroy(&g);
 }
 
+static void test_background(void) {
+  sq_queue q;
+  uint64_t a, b, c;
+  sq_init(&q, 0);
+  CHECK(sq_defer(&q, A, "title", 0, &a) == SQ_RUN);
+  CHECK(!sq_finish(&q, 1));
+
+  sq_init(&q, 2);
+  CHECK(sq_defer(&q, A, "title", 0, &a) == SQ_WAIT);
+  CHECK(!sq_poll(&q, 0.25));
+  uint64_t first = submit(&q, A, 0.26, SQ_RUN);
+  CHECK(sq_defer(&q, A, "checkpoint", 0.27, &b) == SQ_WAIT);
+  CHECK(sq_defer(&q, A, "extra", 0.28, &c) == SQ_FULL);
+  CHECK(sq_running(&q, first) && !sq_finish(&q, 11.0));
+  CHECK(!sq_poll(&q, 11.1));
+  uint64_t tool = submit(&q, A, 11.2, SQ_RUN);
+  CHECK(sq_running(&q, tool) && !sq_finish(&q, 12.0));
+  CHECK(sq_poll(&q, 12.5) == a && sq_finish(&q, 13) == b);
+  CHECK(!sq_finish(&q, 14) && q.served == 4 && q.rejected == 1);
+  CHECK(q.longest_wait_s > 12);
+
+  sq_init(&q, 4);
+  submit(&q, B, 0, SQ_RUN);
+  CHECK(sq_defer(&q, A, "checkpoint", 0.1, &a) == SQ_WAIT);
+  b = submit(&q, B, 0.2, SQ_WAIT);
+  c = submit(&q, C, 0.3, SQ_WAIT);
+  CHECK(sq_ahead(&q, a) == 2 && sq_ahead(&q, b) == 1);
+  CHECK(sq_finish(&q, 1) == c && sq_finish(&q, 2) == b);
+  CHECK(!sq_finish(&q, 3) && sq_abandon(&q, a, SQ_GONE));
+  CHECK(!sq_poll(&q, 4) && q.cancelled == 1);
+
+  sq_init(&q, 4);
+  CHECK(sq_defer(&q, A, "title", 0, &a) == SQ_WAIT);
+  for (int n = 0; n < 16; ++n) {
+    submit(&q, A, n, SQ_RUN);
+    CHECK(sq_finish(&q, n + 1) == (n == 15 ? a : 0));
+  }
+  CHECK(sq_running(&q, a) && !sq_finish(&q, 20));
+}
+
+static void test_background_gate(void) {
+  order_count = 0;
+  sq_gate g;
+  CHECK(!sq_gate_init(&g, 3));
+  sq_wait holder = {.client = A, .label = "holder"};
+  CHECK(sq_gate_enter(&g, &holder, NULL) == SQ_RUN);
+  fake_client title = {.gate = &g, .client = A, .name = 1, .background = 1};
+  fake_client tool = {.gate = &g, .client = A, .name = 2};
+  pthread_t bg, fg;
+  CHECK(!pthread_create(&bg, NULL, fake_request, &title));
+  until_waiting(&g, 1);
+  CHECK(!pthread_create(&fg, NULL, fake_request, &tool));
+  until_waiting(&g, 2);
+  sq_gate_leave(&g);
+  CHECK(!pthread_join(fg, NULL));
+  CHECK(!pthread_join(bg, NULL));
+  CHECK(order_count == 2 && order[0] == 2 && order[1] == 1);
+  CHECK(title.result == SQ_RUN && title.pass.wait_s >= 0.35 && title.ticks > 1);
+  CHECK(tool.result == SQ_RUN);
+  holder.background = 1;
+  holder.max_wait_s = 0.45;
+  CHECK(sq_gate_enter(&g, &holder, NULL) == SQ_RUN);
+  sq_gate_leave(&g);
+  fake_client leaver = {.gate = &g, .client = B, .background = 1, .leave_after = 2};
+  fake_request(&leaver);
+  CHECK(leaver.result == SQ_GONE);
+  sq_stats stats;
+  sq_gate_stats(&g, &stats);
+  CHECK(!stats.running && !stats.waiting && stats.served == 4 && stats.cancelled == 1);
+  sq_gate_destroy(&g);
+}
+
 int main(void) {
+  test_background();
   test_fifo();
   test_round_robin();
-  test_ahead_matches_service();
+  test_ahead_matches_service(0);
+  test_ahead_matches_service(1);
   test_no_starvation();
   test_limits();
   test_abandon();
@@ -502,6 +586,7 @@ int main(void) {
   test_client_id();
   test_gate_order();
   test_gate_limits();
+  test_background_gate();
   puts("server queue: FIFO per client, round-robin across clients, limits, cancellation and the gate passed");
   return 0;
 }

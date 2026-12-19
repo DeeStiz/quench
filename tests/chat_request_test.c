@@ -75,7 +75,11 @@ static void splits(const char *patterns, const char *text, size_t n) {
         start = i + 1;
       }
     qc_stops_flush(&s, append, &b);
-    assert(s.stopped == (keep != n));
+    assert((s.sequence != NULL) == (keep != n));
+    if (s.sequence) {
+      assert(strlen(s.sequence) == end - keep);
+      assert(!memcmp(s.sequence, text + keep, end - keep));
+    }
     assert(b.len == keep && !memcmp(b.data, text, keep));
     qc_stops_free(&s);
   }
@@ -102,7 +106,46 @@ static void completion_limits(void) {
   json_decref(body);
 }
 
+static json_t *envelope(size_t size, const char *start, const char *end) {
+  char buf[4096];
+  assert(size <= sizeof buf && strlen(start) + strlen(end) <= size);
+  memset(buf, ' ', size);
+  memcpy(buf, start, strlen(start));
+  memcpy(buf + size - strlen(end), end, strlen(end));
+  return json_stringn(buf, size);
+}
+
+static void background(void) {
+  json_t *body = json_pack("{s:[{s:s},{s:s,s:s}]}", "messages", "role", "system",
+                           "role", "user", "content",
+                           "Here is the first message of the conversation:\n\n<message>\n"
+                           "Test\n</message>\n\nReply with only the title.");
+  json_t *m = json_object_get(body, "messages"), *system = json_array_get(m, 0);
+  json_t *user = json_array_get(m, 1);
+  assert(!qc_opencode_background(body));
+  json_object_set_new(system, "content", envelope(1806,
+      "You name conversations so the user can find them later", "\"hey\" -> Greeting"));
+  assert(qc_opencode_background(body));
+  json_object_set_new(body, "tools", json_pack("[{}]"));
+  assert(!qc_opencode_background(body));
+  json_array_insert_new(m, 1, json_pack("{s:s,s:s}", "role", "assistant", "content", "a"));
+  json_object_set_new(system, "content", json_string("You are an AI agent running in OpenCode, ..."));
+  assert(!qc_opencode_background(body));
+  const char *end = "Return only the structured summary in the requested format. "
+                    "Do not include a preamble, explanation, or other commentary.";
+  json_object_set_new(user, "content", envelope(2723,
+      "You MUST summarize the conversation above into a structured summary", end));
+  assert(qc_opencode_background(body));
+  json_object_set_new(user, "content", envelope(3347,
+      "Update the existing checkpoint in the conversation above", end));
+  assert(qc_opencode_background(body));
+  json_object_set_new(user, "role", json_string("tool"));
+  assert(!qc_opencode_background(body));
+  json_decref(body);
+}
+
 int main(void) {
+  background();
   requests();
   completion_limits();
 #define SPLITS(p, t) splits((p), (t), sizeof(t) - 1)
@@ -118,6 +161,8 @@ int main(void) {
   SPLITS("\"ok\"", "a\0bokx");
   SPLITS("[\"水草\",\"海\"]", "水面水草!");
   SPLITS("\"Øll\"", "pØlØll!");
+  SPLITS("[\"cd\",\"bcde\",\"bcd\"]", "abcdef");
+  SPLITS("[\"bcd\",\"cd\"]", "abcdef");
   SPLITS("[]", "hello");
   SPLITS("null", "hello");
 #undef SPLITS
@@ -129,7 +174,7 @@ int main(void) {
   assert(!b.len);
   qc_stops_flush(&s, append, &b);
   qc_stops_push(&s, "d", 1, append, &b);
-  assert(!s.stopped && b.len == 4 && !memcmp(b.data, "abcd", 4));
+  assert(!s.sequence && b.len == 4 && !memcmp(b.data, "abcd", 4));
   qc_stops_free(&s);
   json_decref(stop);
   puts("chat request validation and stop matching passed");

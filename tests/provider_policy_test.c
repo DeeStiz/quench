@@ -8,7 +8,8 @@
 int main(void) {
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
-                            QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5};
+                            QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
+                            QD_ARCH_MUSE_GLIMMER};
   for (size_t i = 0; i < sizeof arches / sizeof *arches; ++i) {
     const qd_provider_policy *by_arch = qd_provider_policy_for_arch(arches[i]);
     assert(!qd_provider_policy_missing(arches[i]));
@@ -61,12 +62,26 @@ int main(void) {
   assert(g4->think_temp == 1.0f && g4->think_top_p == 0.95f &&
          g4->think_top_k == 64u);
 
-  // Mistral 5 has no engine yet: no drafts, tuning or NVFP4; effort names go
+  // Mistral 5's engine is text only: no drafts, tuning or NVFP4; effort names go
   // through the server's mapping (medium -> high, max -> xhigh).
   const qd_provider_policy *m5 = qd_provider_policy_for_arch(QD_ARCH_MISTRAL5);
   assert(!qd_policy_has(m5, QD_CAP_NVFP4) && !qd_policy_has(m5, QD_CAP_MTP) &&
          !m5->auto_drafts && !m5->supports_tuning && !m5->default_mtp_depth &&
          !m5->native_effort_names && m5->default_chunk == 2048);
+  // Reuse is resident only. Preserve reasoning across turns and calls to tools.
+  assert(qd_policy_has(m5, QD_CAP_REUSE) && !qd_policy_has(m5, QD_CAP_PARK) &&
+         qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS) && m5->preserves_thinking_by_default &&
+         !m5->supports_reasoning_budget && !m5->accepts_truncate_thinking &&
+         m5->media_kind == QD_MEDIA_IMAGES && !m5->supports_compact_tools);
+
+  const qd_provider_policy *mg = qd_provider_policy_for_arch(QD_ARCH_MUSE_GLIMMER);
+  assert(!qd_policy_has(mg, QD_CAP_NVFP4) && !qd_policy_has(mg, QD_CAP_MTP) &&
+         !mg->auto_drafts && !mg->supports_tuning && mg->native_effort_names &&
+         mg->preserves_thinking_by_default && mg->supports_compact_tools &&
+         mg->default_chunk == 2048);
+  assert(mg->supports_early_mark && qd_policy_has(mg, QD_CAP_CHAT | QD_CAP_TOOLS |
+         QD_CAP_SAMPLING | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH));
+  assert(mg->think_temp == 1.0f && mg->think_top_p == 0.95f && mg->think_top_k == 64u);
 
   puts("provider_policy_test: all checks passed");
   return 0;

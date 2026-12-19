@@ -9,6 +9,44 @@ static const json_t *setting(const json_t *body, const char *name) {
   return json_is_null(v) ? NULL : v;
 }
 
+// Only inspect the protocol wrappers. Do not scan tool outputs or
+// search user messages for phrases that might occur in ordinary chat.
+static int wrapped(const json_t *content, const char *prefix, const char *suffix) {
+  const char *s = json_string_value(content);
+  size_t n = json_string_length(content), a = strlen(prefix), b = strlen(suffix);
+  return s && n >= a + b && !memcmp(s, prefix, a) && !memcmp(s + n - b, suffix, b);
+}
+
+static int role_is(const json_t *message, const char *role) {
+  const json_t *v = json_object_get(message, "role");
+  return json_string_length(v) == strlen(role) &&
+         !memcmp(json_string_value(v), role, strlen(role));
+}
+
+int qc_opencode_background(const json_t *body) {
+  const json_t *messages = json_object_get(body, "messages");
+  size_t n = json_array_size(messages);
+  if (n < 2)
+    return 0;
+  const json_t *a = json_array_get(messages, 0), *b = json_array_get(messages, n - 1);
+  if (!role_is(a, "system") || !role_is(b, "user"))
+    return 0;
+  const json_t *system = json_object_get(a, "content"), *user = json_object_get(b, "content");
+  if (n == 2 && !json_array_size(json_object_get(body, "tools")) &&
+      json_string_length(system) == 1806 &&
+      wrapped(system, "You name conversations so the user can find them later", "\"hey\" -> Greeting"))
+    return wrapped(user, "Here is the first message of the conversation:\n\n<message>\n",
+                    "\n</message>\n\nReply with only the title.");
+  if (n < 3 || !wrapped(system, "You are an AI agent running in OpenCode,", ""))
+    return 0;
+  const char *end = "Return only the structured summary in the requested format. "
+                    "Do not include a preamble, explanation, or other commentary.";
+  return (json_string_length(user) == 2723 &&
+          wrapped(user, "You MUST summarize the conversation above into a structured summary", end)) ||
+         (json_string_length(user) == 3347 &&
+          wrapped(user, "Update the existing checkpoint in the conversation above", end));
+}
+
 static int valid_stop(const json_t *v) {
   size_t n = json_string_length(v);
   return n && n <= UINT32_MAX && !memchr(json_string_value(v), 0, n);
@@ -124,7 +162,7 @@ void qc_stops_flush(qc_stops *s, qc_output emit, void *context) {
 
 void qc_stops_push(qc_stops *s, const char *text, size_t len,
                    qc_output emit, void *context) {
-  if (s->stopped || !len)
+  if (s->sequence || !len)
     return;
   if (!s->count) {
     emit(context, text, len);
@@ -133,15 +171,16 @@ void qc_stops_push(qc_stops *s, const char *text, size_t len,
   // Advance all patterns together. Stop at the first complete match,
   // choosing the earliest start when two matches end at the same byte.
   size_t used = 0;
-  uint32_t hold = 0, hit = 0;
+  uint32_t hold = 0;
+  const qc_pattern *hit = NULL;
   const char *prefix = NULL;
   while (used < len && !hit) {
     hold = 0;
     for (uint32_t i = 0; i < s->count; ++i) {
       qc_pattern *p = &s->patterns[i];
       p->matched = advance(p, p->matched, text[used]);
-      if (p->matched == p->len && p->len > hit)
-        hit = p->len;
+      if (p->matched == p->len && (!hit || p->len > hit->len))
+        hit = p;
       if (p->matched > hold) {
         hold = p->matched;
         prefix = p->text;
@@ -152,12 +191,12 @@ void qc_stops_push(qc_stops *s, const char *text, size_t len,
   // The pending suffix is identical to a pattern prefix. Borrow those
   // bytes from the request instead of copying or rescanning a growing
   // buffer. The parser supplies whole UTF-8 characters per call.
-  size_t release = s->held_len + used - (hit ? hit : hold);
+  size_t release = s->held_len + used - (hit ? hit->len : hold);
   if (release && s->held_len)
     emit(context, s->held, release < s->held_len ? release : s->held_len);
   if (release > s->held_len)
     emit(context, text, release - s->held_len);
-  s->stopped = hit != 0;
+  s->sequence = hit ? hit->text : NULL;
   s->held = prefix;
   s->held_len = hit ? 0 : hold;
 }

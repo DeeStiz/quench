@@ -2,6 +2,8 @@
 // barrier plan as the Python runner's rows == 1 path (tools/native_forward.py,
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_graph.h"
+#include "affine_widen.h"
+#include "qwen4_mlx.h"
 #include "checkpoint.h"
 #include "target_sampling.h"
 #include "tuning.h"
@@ -290,22 +292,153 @@ int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
   return qd_bind(m, name, handle, size);
 }
 
+// ---- mlx-lm text exports -------------------------------------------------
+// mlx-community's Qwen4 MoE text exports (mlx-lm) name the trunk model.* and
+// the head lm_head.*, quantize every matrix to 4 bits in groups of 64, merge
+// each hyper connection's block inject into the last four rows of its mix
+// down, store the folded norms as 1 + w and drop the n-gram weight scale.
+// The binder renames, splits and zero-extends them into the oQ layout the
+// graphs read. Every conversion keeps the dequantized values exact.
+
+// A new sealed buffer bound as `name` with the given layout.
+static uint8_t *new_weight(qd_model *m, uint64_t bytes, int *handle) {
+  *handle = stage_buffer(bytes);
+  uint8_t *data = *handle < 0 ? NULL : stage_data((unsigned)*handle);
+  if (!data)
+    fail(m, "cannot create a converted weight");
+  return data;
+}
+
+static int bind_new(qd_model *m, const char *name, int handle, uint64_t bytes,
+                    uint8_t dtype, uint32_t rank, uint64_t rows, uint64_t columns) {
+  if (stage_seal_buffer((unsigned)handle))
+    return fail(m, "cannot seal %s", name);
+  if (qd_bind_weight(m, name, (uint32_t)handle, bytes, 0))
+    return -1;
+  binding *b = slot(m, name);
+  b->rows = rows;
+  b->columns = columns;
+  b->rank = rank;
+  b->dtype = dtype;
+  return 0;
+}
+
+// Rows [first, first + rows) of a 4-bit matrix with k columns, as 8-bit
+// (one byte per value) or 6-bit (four values in three bytes) codes.
+static int bind_widened(qd_model *m, const char *name, const uint8_t *src,
+                        uint64_t first, uint64_t rows, uint32_t k, uint32_t bits) {
+  uint64_t row_bytes = (uint64_t)k * bits / 8, bytes = rows * row_bytes;
+  int h;
+  uint8_t *dst = new_weight(m, bytes, &h);
+  if (!dst)
+    return -1;
+  qd_widen_q4(src + first * (k / 2), rows, k, bits, dst);
+  return bind_new(m, name, h, bytes, QD_TYPE_U32, 2, rows, row_bytes / 4);
+}
+
+// Rows [first, first + rows) of a BF16 or packed matrix, copied.
+static int bind_rows(qd_model *m, const char *name, const uint8_t *src,
+                     uint64_t first, uint64_t rows, uint64_t row_bytes,
+                     uint8_t dtype, uint64_t columns) {
+  int h;
+  uint8_t *dst = new_weight(m, rows * row_bytes, &h);
+  if (!dst)
+    return -1;
+  memcpy(dst, src + first * row_bytes, rows * row_bytes);
+  return bind_new(m, name, h, rows * row_bytes, dtype, 2, rows, columns);
+}
+
+// The kernels add 1 to the norm. Reject folded values that cannot
+// survive subtracting 1 and adding it back at BF16 precision.
+static int bind_unfolded(qd_model *m, const char *name, const qd_bound_tensor *t,
+                         const uint8_t *src) {
+  int h;
+  uint8_t *dst = new_weight(m, t->bytes, &h);
+  if (!dst)
+    return -1;
+  for (uint64_t i = 0; i < t->bytes / 2; ++i) {
+    uint16_t v;
+    memcpy(&v, src + 2 * i, 2);
+    uint16_t w;
+    if (qd_bf16_unfold(v, &w))
+      return fail(m, "%s: cannot recover w from 1 + w exactly", name);
+    memcpy(dst + 2 * i, &w, 2);
+  }
+  return bind_new(m, name, h, t->bytes, t->dtype, t->rank, t->rows, t->columns);
+}
+
+// A bound tensor's bytes: its file mapping, or the copy the binder made.
+static const uint8_t *host_bytes(uint32_t handle) {
+  const void *p = stage_mapped_data(handle);
+  return p ? p : stage_data(handle);
+}
+
+// A zero result means no conversion. Positive means the converted
+// buffer(s) are bound and the original should be skipped.
+static int bind_mlx(qd_model *m, const qd_bound_tensor *t, const char *name) {
+  qd_mlx_copy copy;
+  int convert = qd_mlx_layout(t->name, t->dtype, t->rank, t->rows, t->bytes, &copy);
+  if (convert < 0)
+    return fail(m, "%s: unsupported mlx-lm tensor layout", name);
+  if (!convert)
+    return 0;
+  const uint8_t *src = host_bytes(t->handle);
+  if (!src)
+    return fail(m, "cannot read %s", name);
+  if (copy.unfold)
+    return bind_unfolded(m, name, t, src) ? -1 : 1;
+  uint64_t first = 0;
+  char other[300];
+  for (unsigned part = 0; part < (copy.inject ? 2u : 1u); ++part) {
+    uint64_t rows = part ? copy.inject : copy.rows;
+    if (first) {
+      const char *at = strstr(name, "input_mix_weight_down.");
+      if (!at)
+        return fail(m, "cannot split %s", name);
+      snprintf(other, sizeof other, "%.*sblock_inject_weight%s",
+               (int)(at - name), name, strrchr(name, '.'));
+      name = other;
+    }
+    int rc = copy.bits ? bind_widened(m, name, src, first, rows, copy.k, copy.bits)
+                       : bind_rows(m, name, src, first, rows, copy.row_bytes, t->dtype, copy.k / 64);
+    if (rc)
+      return -1;
+    first += rows;
+  }
+  return 1;
+}
+
 int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
+  int mlx = 0;
   for (uint32_t i = 0, n = qd_weights_count(w); i < n; ++i) {
     const qd_bound_tensor *t = qd_weights_tensor(w, i);
     uint32_t handle = t->handle, columns = t->columns, remainder = t->remainder;
     uint64_t bytes = t->bytes;
+    char renamed[256];
+    const char *name = t->name;
+    if (qd_mlx_name(name)) {
+      if (snprintf(renamed, sizeof renamed, "language_model.%s", name) >= (int)sizeof renamed)
+        return fail(m, "mlx-lm tensor name too long");
+      name = renamed;
+      mlx = 1;
+      int status = bind_mlx(m, t, name);
+      if (status) {
+        if (status < 0)
+          return -1;
+        continue;
+      }
+    }
     // oQ3h uses affine Q6 for a few narrow delta gates. Zero-extend
     // their codes once at bind, keeping the exact BF16 scales and biases.
     if (t->rank == 2 && t->rows == 32 && columns == 384 &&
         t->dtype == QD_TYPE_U32 && bytes == 32 * 384 * 4 &&
-        (strstr(t->name, ".linear_attn.in_proj_a.weight") ||
-         strstr(t->name, ".linear_attn.in_proj_b.weight"))) {
+        (strstr(name, ".linear_attn.in_proj_a.weight") ||
+         strstr(name, ".linear_attn.in_proj_b.weight"))) {
       const uint8_t *src = stage_mapped_data(handle);
       int h = stage_buffer(32 * HIDDEN);
       uint8_t *dst = h < 0 ? NULL : stage_data((unsigned)h);
       if (!src || !dst)
-        return fail(m, "cannot widen %s", t->name);
+        return fail(m, "cannot widen %s", name);
       for (uint32_t i = 0; i < 32 * HIDDEN; i += 4, src += 3) {
         uint32_t pack = src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
         for (uint32_t j = 0; j < 4; ++j)
@@ -313,18 +446,33 @@ int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
       }
       handle = (uint32_t)h;
       if (stage_seal_buffer(handle))
-        return fail(m, "cannot seal %s", t->name);
+        return fail(m, "cannot seal %s", name);
       columns = HIDDEN / 4;
       bytes = 32 * HIDDEN;
       remainder = 0;
     }
-    if (qd_bind_weight(m, t->name, handle, bytes, remainder))
+    if (qd_bind_weight(m, name, handle, bytes, remainder))
       return -1;
-    binding *b = slot(m, t->name);
+    binding *b = slot(m, name);
     b->rows = t->rows;
     b->columns = columns;
     b->rank = t->rank;
     b->dtype = t->dtype;
+  }
+  // The mlx-lm export folds the n-gram weight scale into the tables.
+  char scale[128];
+  snprintf(scale, sizeof scale,
+           "language_model.model.layers.%u.ple.ple_embedding.ngram_embedding.weight_scale",
+           m->ple_layer);
+  if (mlx && !slot(m, scale)->name) {
+    int h;
+    uint8_t *one = new_weight(m, 2, &h);
+    if (!one)
+      return -1;
+    uint16_t bits = qd_bf16_bits(1.0f);
+    memcpy(one, &bits, 2);
+    if (bind_new(m, scale, h, 2, QD_TYPE_BF16, 1, 1, 0))
+      return -1;
   }
   return 0;
 }
@@ -673,8 +821,10 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
       int down = j == 2;
       snprintf(name, sizeof name, "%s.mlp.%s.%s", base,
                family ? "shared_expert" : "switch_mlp", parts[j]);
+      // The shared expert is Q8 g128 in oQ exports and Q4 g64 in mlx-lm's;
+      // moe_block sends any other format through the generic grouped path.
       resolve_affine(m, &a, name, "", family ? 1 : 256, down ? 512 : HIDDEN,
-                     down ? HIDDEN : 512, family ? 8 : 4, family ? 128 : 64);
+                     down ? HIDDEN : 512, family ? 0 : 4, family ? 0 : 64);
       uint32_t *out = down ? e->down + 3 * family : e->glu + 6 * family + 3 * j;
       out[0] = a.w, out[1] = a.s, out[2] = a.b;
       (family ? e->shared : e->expert)[j] = a;
@@ -1683,21 +1833,47 @@ static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
 // The selector scans packed pairs of 16-bit counts, one per complete block.
 _Static_assert(QD_POSITION_LIMIT / 4 <= UINT16_MAX, "selector count overflow");
 
-static void select_attention_blocks(qd_model *m, uint32_t combined,
+_Static_assert(QD_INDEX_MIN_BAND_BYTES >= ((QD_POSITION_LIMIT / 4 + 31) / 32 * 32) * 8 * 4,
+               "an index band must hold one full scoring tile");
+
+// The four head scores are reduced into one FP32 score per row and
+// complete block. Consume one band before reusing its scores. The picks
+// remain in prompt order for the full attention dispatch.
+static void select_attention_blocks(qd_model *m, uint32_t iq, uint32_t bank,
                                     uint32_t picks, uint32_t start,
-                                    uint32_t width, uint32_t rows, int fast) {
-  uint32_t total = start + rows;
-  // Large batches fill the GPU with smaller groups at short lengths.
-  // Above 64 blocks per thread, widen to keep the two membership masks.
+                                    uint32_t rows, int fast) {
+  uint32_t total = start + rows, width = (total / 4 + 31) / 32 * 32;
+  // Keep the selector width of the original chunk even for a short tail.
+  const char *selector;
+  uint32_t threads;
   if (!fast || !m->wide_select || (rows >= 128 && total <= 32768) ||
-      (rows == 1 && qd_plan.active && qd_plan.selector[tune_bucket(total)] == 2))
-    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
-  else if (total / 4 <= 512 * 64)
-    OP(m, "select_blocks_512", B(combined, picks), P(start, width), rows, 1, 1,
-       512);
-  else
-    OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1,
-       1024);
+      (rows == 1 && qd_plan.active && qd_plan.selector[tune_bucket(total)] == 2)) {
+    selector = "select_blocks";
+    threads = 256;
+  } else if (total / 4 <= 512 * 64) {
+    selector = "select_blocks_512";
+    threads = 512;
+  } else {
+    selector = "select_blocks_wide";
+    threads = 1024;
+  }
+  uint32_t limit = qd_index_band_bytes(rows, m->quant_kv);
+  uint32_t band = rows;
+  if (fast && (uint64_t)rows * width * 4 > limit) {
+    // A scoring tile reads eight rows. Only the last band may use padding.
+    band = (limit / (width * 4)) & ~7u;
+  }
+  uint32_t combined = alloc(m, (uint64_t)band * width * 4);
+  const char *score = band < rows ? "index_scores_band_32x128"
+                                  : "index_scores_reduced_32x128";
+  for (uint32_t first = 0; first < rows; first += band) {
+    uint32_t take = rows - first < band ? rows - first : band;
+    uint32_t count = (take * 4 + 31) / 32 * 32;
+    OP(m, score, B(iq, bank, combined), P(count, width, take, first),
+       (width + 127) / 128, count / 32, 1, 128);
+    OP(m, selector, B(combined, picks), P(start + first, width, first),
+       take, 1, 1, threads);
+  }
 }
 
 static void partition_gate(qd_model *m, uint32_t partial, uint32_t query,
@@ -1716,15 +1892,11 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
                                  uint32_t query, uint32_t raw, uint32_t pos,
                                  uint32_t start, uint32_t rows) {
   uint32_t total = start + rows;
-  uint32_t width = (total / 4 + 31) / 32 * 32;
   uint32_t count = (rows * 4 + 31) / 32 * 32;
   uint32_t picks = alloc(m, (uint64_t)rows * 512 * 4);
   uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                     128, rows, (count + 3) / 4);
-  uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
-  OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
-     P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-  select_attention_blocks(m, combined, picks, start, width, rows, 1);
+  select_attention_blocks(m, iq, a->bank, picks, start, rows, 1);
   if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
     uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
@@ -1791,15 +1963,11 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
     return 0;
   uint32_t picks = m->dummy;
   if (sparse) {
-    uint32_t width = (total / 4 + 31) / 32 * 32;
     uint32_t count = (rows * 4 + 31) / 32 * 32;
     picks = alloc(m, (uint64_t)rows * 512 * 4);
     uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                       128, rows, (count + 3) / 4);
-    uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
-    OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
-       P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-    select_attention_blocks(m, combined, picks, start, width, rows, m->fast_decode);
+    select_attention_blocks(m, iq, a->bank, picks, start, rows, m->fast_decode);
   }
   uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (m->quant_kv) {
@@ -1910,6 +2078,14 @@ static uint32_t attention_block(qd_model *m, const attention *a, uint32_t x,
 }
 
 
+// The fused small-batch MoE kernels decode the shared expert as Q8 g128.
+static int shared_q8(const moe *e) {
+  for (int j = 0; j < 3; ++j)
+    if (e->shared[j].bits != 8 || e->shared[j].group != 128)
+      return 0;
+  return 1;
+}
+
 static const char *const routers[9] = {
     [1] = "moe_router_r1", [2] = "moe_router_r2", [3] = "moe_router_r3",
     [4] = "moe_router_r4", [5] = "moe_router_r5", [6] = "moe_router_r6",
@@ -1920,7 +2096,7 @@ static const char *const routers[9] = {
 // scatter the weighted sum.
 static void moe_grouped(qd_model *m, const moe *e, uint32_t x, uint32_t out,
                         uint32_t rows) {
-  if (m->fast_decode && rows <= QD_VERIFY_ROWS) {
+  if (m->fast_decode && rows <= QD_VERIFY_ROWS && shared_q8(e)) {
     static const char *const sh_glu[9] = {
         [1] = "moe_shared_glu_r1", [2] = "moe_shared_glu_r2", [3] = "moe_shared_glu_r3",
         [4] = "moe_shared_glu_r4", [5] = "moe_shared_glu_r5", [6] = "moe_shared_glu_r6",
@@ -2167,7 +2343,8 @@ static void moe_block(qd_model *m, const moe *e, uint32_t x, uint32_t out,
     moe_large(m, e, x, out, rows);
     return;
   }
-  if (rows > 1 && !m->verify_rows) {
+  // The fused shared-expert kernels read Q8 g128 only.
+  if ((rows > 1 && !m->verify_rows) || !shared_q8(e)) {
     moe_grouped(m, e, x, out, rows);
     return;
   }

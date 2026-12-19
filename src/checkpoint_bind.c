@@ -77,7 +77,28 @@ static int mark_quantized(qd_bound_tensor *t, uint32_t count) {
       continue;
     }
     const char *dot = strrchr(t[i].name, '.');
-    if (!dot || strcmp(dot + 1, "scales"))
+    if (!dot)
+      continue;
+    if (!strcmp(dot + 1, "weight_scale")) {
+      size_t stem = (size_t)(dot + 1 - t[i].name);
+      char name[512];
+      if (stem + 14 > sizeof name)
+        continue;
+      memcpy(name, t[i].name, stem);
+      strcpy(name + stem, "weight_packed");
+      const char *key = name;
+      if (!bsearch(&key, names, count, sizeof *names, by_name))
+        continue;
+      for (uint32_t j = 0; j < count; ++j)
+        if (!strncmp(t[j].name, t[i].name, stem) &&
+            (!strcmp(t[j].name + stem, "weight_packed") ||
+             !strcmp(t[j].name + stem, "weight_scale") ||
+             !strcmp(t[j].name + stem, "weight_offset") ||
+             !strcmp(t[j].name + stem, "weight_min")))
+          t[j].quantized = 1;
+      continue;
+    }
+    if (strcmp(dot + 1, "scales"))
       continue;
     size_t stem = (size_t)(dot + 1 - t[i].name);
     char name[512];
@@ -239,21 +260,26 @@ static int index_slices(qd_weights *w, char *error, size_t size) {
   return 0;
 }
 
-static qd_weights *bind_weights(int typed, const char *directory, uint32_t component,
-                            char *error, size_t error_size) {
+static qd_weights *bind_weights(const qd_checkpoint *c, const char *directory,
+                                uint32_t component, int typed, int (*keep)(const char *),
+                                char *error, size_t error_size) {
   if (component != QD_BACKBONE && component != QD_MTP) {
     fail(error, error_size, "cannot bind this component%s%s", "", "");
     return NULL;
   }
   qd_weights *w = calloc(1, sizeof *w);
-  if (!w)
-    return NULL;
-  w->checkpoint = qd_checkpoint_open(directory, error, error_size);
-  if (!w->checkpoint) {
-    qd_weights_free(w);
+  if (!w) {
+    fail(error, error_size, "out of memory%s%s", "", "");
     return NULL;
   }
-  qd_checkpoint *c = w->checkpoint;
+  if (!c) {
+    w->checkpoint = qd_checkpoint_open(directory, error, error_size);
+    if (!w->checkpoint) {
+      qd_weights_free(w);
+      return NULL;
+    }
+    c = w->checkpoint;
+  }
   uint32_t total = qd_checkpoint_count(c);
   w->spans = calloc(total ? total : 1, sizeof *w->spans);
   if (!w->spans) {
@@ -263,7 +289,7 @@ static qd_weights *bind_weights(int typed, const char *directory, uint32_t compo
   }
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(c, i);
-    if (t->component != component || !t->bytes)
+    if (t->component != component || !t->bytes || (keep && !keep(t->name)))
       continue;
     qd_bound_tensor *b = append(w);
     if (!b) {
@@ -339,12 +365,31 @@ static qd_weights *bind_weights(int typed, const char *directory, uint32_t compo
 
 qd_weights *qd_weights_bind(const char *directory, uint32_t component,
                             char *error, size_t error_size) {
-  return bind_weights(0, directory, component, error, error_size);
+  return bind_weights(NULL, directory, component, 0, NULL, error, error_size);
 }
 
 qd_weights *qd_weights_bind_typed(const char *directory, uint32_t component,
                                   char *error, size_t error_size) {
-  return bind_weights(1, directory, component, error, error_size);
+  return bind_weights(NULL, directory, component, 1, NULL, error, error_size);
+}
+
+qd_weights *qd_weights_bind_packed(const qd_checkpoint *checkpoint, uint32_t component,
+                                   char *error, size_t error_size) {
+  if (!checkpoint) {
+    fail(error, error_size, "missing checkpoint%s%s", "", "");
+    return NULL;
+  }
+  return bind_weights(checkpoint, "checkpoint", component, 0, NULL, error, error_size);
+}
+
+qd_weights *qd_weights_bind_selected(const qd_checkpoint *checkpoint,
+                                      uint32_t component, int (*keep)(const char *),
+                                      char *error, size_t error_size) {
+  if (!checkpoint) {
+    fail(error, error_size, "missing checkpoint%s%s", "", "");
+    return NULL;
+  }
+  return bind_weights(checkpoint, "checkpoint", component, 1, keep, error, error_size);
 }
 
 int qd_weights_align(qd_weights *w, const char *pattern, char *error,

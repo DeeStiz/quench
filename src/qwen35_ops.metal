@@ -189,10 +189,16 @@ kernel void q35_kv_append(device const B *k, device const B *v,
 // q: [rows, heads, D]; caches [kv_heads, cap, D]; out [rows, heads, D].
 // p: pos0, rows, cap, heads, kv_heads, D (<= 256, % 32 == 0), scale_bits,
 // kv_len. Grid (heads, rows, 1), width 256.
-kernel void q35_attention(device const B *q, device const B *k_cache,
-                          device const B *v_cache, device B *out, Q35_P,
-                          Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
-  uint pos0 = p[0], cap = p[2], heads = p[3], kvh = p[4], D = p[5];
+// Most Qwen3.5 and NemoChonk layers use eight channels per lane.
+// Keep the key order, online softmax and eight-way merge identical.
+template <uint Width>
+static inline void q35_attend_impl(
+    device const B *q, device const B *k_cache, device const B *v_cache,
+    device B *out, constant uint *p, uint3 g, uint tid, uint sg, uint lane,
+    threadgroup float (&sm_m)[8], threadgroup float (&sm_l)[8],
+    threadgroup float (&sm_acc)[8][256]) {
+  uint pos0 = p[0], cap = p[2], heads = p[3], kvh = p[4];
+  uint D = Width ? Width : p[5];
   float scale = as_type<float>(p[6]);
   uint head = g.x, row = g.y, kv = head / (heads / kvh);
   uint keys = p[7] ? p[7] : pos0 + row + 1u;
@@ -220,8 +226,6 @@ kernel void q35_attention(device const B *q, device const B *k_cache,
       acc[i] = acc[i] * f + e * float(vr[i]);
     m = nm;
   }
-  threadgroup float sm_m[8], sm_l[8];
-  threadgroup float sm_acc[8][256];
   if (!lane) {
     sm_m[sg] = m;
     sm_l[sg] = l;
@@ -241,6 +245,19 @@ kernel void q35_attention(device const B *q, device const B *k_cache,
       o += sm_m[s] == -INFINITY ? 0.0f : sm_acc[s][d] * exp(sm_m[s] - M);
     out[(ulong(row) * heads + head) * D + d] = B(o / L);
   }
+}
+
+kernel void q35_attention(device const B *q, device const B *k_cache,
+                          device const B *v_cache, device B *out, Q35_P,
+                          Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  if (p[5] == 256u)
+    q35_attend_impl<256>(q, k_cache, v_cache, out, p, g, tid, sg, lane,
+                         sm_m, sm_l, sm_acc);
+  else
+    q35_attend_impl<0>(q, k_cache, v_cache, out, p, g, tid, sg, lane,
+                       sm_m, sm_l, sm_acc);
 }
 
 // ---- Output gate --------------------------------------------------------------

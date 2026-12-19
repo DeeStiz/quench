@@ -49,7 +49,8 @@ int main(int argc, char **argv) {
     }
     json_t *out;
     json_t *tools = json_object_get(r, "tools");
-    if (json_is_true(json_object_get(r, "quench_compact_tools")) && qc_compact_tools(tools))
+    if (json_is_true(json_object_get(r, "quench_compact_tools")) &&
+        qc_compact_tools(tools, qt_format(t)))
       return 1;
     if (json_object_get(r, "parse")) {
       parsed p = {.calls = json_array()};
@@ -100,6 +101,7 @@ int main(int argc, char **argv) {
     }
     char *s = json_dumps(out, JSON_COMPACT);
     puts(s);
+    fflush(stdout);
     free(s);
     json_decref(out);
     json_decref(r);

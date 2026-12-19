@@ -71,7 +71,7 @@ Keeping the older families on built-in choices is deliberate. The sweep's candid
 ## What is unverified on other chips
 
 - **Any run at all.** No kernel has been compiled into a pipeline, and no token produced, on families 7–9 or 11.
-- **Tensor operations.** Sixteen of the 26 shaders use Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
+- **Tensor operations.** Fifteen of the 28 stage shaders (`STAGE_AIR`) reference Metal Performance Primitives `matmul2d` (14 with `matmul2d<` declarations plus `kv_attention.metal`). Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
 - **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
@@ -98,11 +98,11 @@ Each requirement is one of: **(a)** needs Metal 4 and macOS 26 on any Apple sili
 
 ### Shaders
 
-All 26 files in `src/*.metal` compile into one library with `-std=metal4.0 -mmacosx-version-min=26.2`.
+Twenty-eight files in `src/*.metal` (`STAGE_AIR` in `Makefile` and `mk/*.mk`) compile into `build/stages.metallib` with `-std=metal4.0 -mmacosx-version-min=26.2`; three more (`router.metal`, `fish.metal`, `qwen3_tts.metal`) build standalone libraries (31 `.metal` files total).
 
 | Used by the shaders | Where | First family or version | Class |
 | --- | --- | --- | --- |
-| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope (34 declarations) | 16 shaders, through `src/kv_tiles.h` and `src/mpp_accumulator.h` | 7, MSL 4.0, macOS 26 | (a) |
+| Tensors and `matmul2d` with cooperative tensors, in `execution_simdgroup` and `execution_simdgroups<N>` scope | 15 `STAGE_AIR` shaders (14 declaring `matmul2d<` plus `kv_attention.metal`, through `src/kv_tiles.h` and `src/mpp_accumulator.h`), plus standalone `router.metal` | 7, MSL 4.0, macOS 26 | (a) |
 | `bfloat` scalars and vectors | most shaders | 6, MSL 3.1 | (d) |
 | SIMD-scoped permute: `simd_shuffle`, `simd_shuffle_xor`, `simd_shuffle_down` | most shaders | 6 | (d) |
 | SIMD-scoped reduction: `simd_sum`, `simd_max`, `simd_min`, `simd_any`, prefix sums | most shaders | 7 | (b) family 7 |
@@ -118,7 +118,7 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 | M5 assumption | Where | Effect elsewhere |
 | --- | --- | --- |
-| Hardware tensor path for `matmul2d` | the 16 tensor shaders | Slower. No second kernel set exists. |
+| Hardware tensor path for `matmul2d` | the 15 `STAGE_AIR` tensor shaders (plus `router.metal`) | Slower. No second kernel set exists. |
 | Kernel sweep candidates and the 3% threshold | `src/tuning.c` | The sweep is not run below family 10. |
 | 131,072-position default: 48 GiB of memory, a 36 GiB working set, 12 GiB and 3 GiB of headroom | `tune_context` in `src/tuning.h` | Smaller Macs, and families below 10, default to 65,536. |
 | Parking cap of a sixth of memory | `tune_park` in `src/tuning.h` | Scales with memory. |
@@ -130,12 +130,12 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 ### The macOS floor
 
-Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. All 26 shaders also compile at 26.0 and 26.1, but the resulting library is a different binary that has never been run, so the target stays where it was measured. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
+Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. On December 16, 2026 all 26 shaders present then compiled at 26.0 and 26.1 as well, but the resulting library is a different binary that has never been run, so the target stays where it was measured. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
 
 ## Not built
 
-- **A SIMD-group fallback for `matmul2d`.** Rewriting 34 tensor call sites as explicit SIMD-group arithmetic is neither small nor equivalent on paper: the accumulation order would differ from the tensor operation's, and so could tokens. Apple's tables list tensors from family 7, so the fallback is not needed to load. It would matter only if the tensor path proved too slow on M1–M4, which needs a measurement first.
-- **A separate library per capability.** Ten of the 26 shaders compile without tensors at MSL 3.2 and macOS 15. Splitting them out would change the library the M5 loads, and with it every saved tuning profile, for no supported configuration.
+- **A SIMD-group fallback for `matmul2d`.** Rewriting the tensor call sites (34 declarations when audited on December 16, 2026) as explicit SIMD-group arithmetic is neither small nor equivalent on paper: the accumulation order would differ from the tensor operation's, and so could tokens. Apple's tables list tensors from family 7, so the fallback is not needed to load. It would matter only if the tensor path proved too slow on M1–M4, which needs a measurement first.
+- **A separate library per capability.** On December 16, 2026 ten of the 26 shaders compiled without tensors at MSL 3.2 and macOS 15. Splitting them out would change the library the M5 loads, and with it every saved tuning profile, for no supported configuration.
 - **A lower deployment target**, for the reason [above](#the-macos-floor).
 - **Calibration on families 7–9**, for the reason given under [what depends on the chip](#what-depends-on-the-chip).
 

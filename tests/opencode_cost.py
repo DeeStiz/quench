@@ -1,4 +1,4 @@
-"""Count local Qwen4 prompt components without printing request content."""
+"""Count local chat prompt components without printing request content."""
 import copy
 import json
 from pathlib import Path
@@ -8,7 +8,8 @@ import sys
 
 
 def render(model, request):
-    body = {k: request[k] for k in ("messages", "tools", "quench_compact_tools") if k in request}
+    keys = ("messages", "tools", "reasoning_effort", "quench_compact_tools")
+    body = {k: request[k] for k in keys if k in request}
     raw = subprocess.check_output(["build/chat_cli", model], text=True, input=json.dumps(body)+"\n")
     return json.loads(raw)["ids"]
 
@@ -39,6 +40,9 @@ def profile(model, request, other):
     record("descriptions")
     del body["tools"]
     record("tool_schemas_and_template")
+    system["content"] = re.sub(r"(?ms)^<!-- build-agent-rules SHA256 [0-9a-f]{64} -->\r?\n"
+                               r".*?^<!-- /build-agent-rules -->\r?$", "", system["content"])
+    record("build_rules")
     for tag in ("available_skills", "env"):
         system["content"] = re.sub(f"<{tag}>.*?</{tag}>", "", system["content"], flags=re.S)
         record(tag)

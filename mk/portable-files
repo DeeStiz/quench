@@ -2,6 +2,16 @@
 # one path per line. The build router syncs each listed file that exists.
 src/adapter.h
 src/engine.h
+src/affine_widen.h
+src/qwen4_mlx.h
+src/ple_layout.h
+tests/tokenizer_cli.c
+tests/qwen4_layout_test.c
+tests/qwen4_tokenizer_json_test.py
+src/logit_sampler.c
+src/logit_sampler.h
+mk/sampling.mk
+tests/logit_sampler_test.c
 src/stage_session.h
 src/tuning.h
 src/provider_policy.c
@@ -57,6 +67,11 @@ tools/reasoning_compare.py
 tests/reasoning_bench_test.py
 # The Qwen4 config check's matrix test (make qwen4-dims-test).
 tests/qwen4_dims_test.c
+
+# Synthetic Qwen4 prefill, verify and decode graphs run without Metal.
+mk/qwen4.mk
+src/decode_build.c
+tests/qwen4_graph_test.c
 # The graph scratch pool and its counting-backend test.
 src/scratch_pool.c
 src/scratch_pool.h
@@ -87,4 +102,77 @@ src/mistral5_config.c
 src/mistral5_config.h
 src/plan_mistral5.c
 tests/mistral5_config_test.c
+# The NemoChonk forward graph's scratch requests, which the planner counts.
+src/nemochonk_graph.c
+src/nemochonk_graph.h
+mk/nemochonk.mk
+src/nemochonk_embedding.c
+src/nemochonk_embedding.h
+tests/nemochonk_embedding_test.c
+src/nemochonk_prefix.c
+src/nemochonk_prefix.h
+tests/nemochonk_prefix_test.c
 mk/mistral5.mk
+# NemoChonk GDP mixer: emit helpers and their model-free test
+# (make nemochonk-gdp-unit-test, run by make portable-test).
+src/nemochonk_gdp.c
+src/nemochonk_gdp.h
+src/nemochonk_gdp.metal
+tests/nemochonk_gdp_unit_test.c
+mk/nemochonk_gdp.mk
+# NemoChonk sparse attention: emit helpers and their model-free test
+# (make nemochonk-attn-unit-test, run by make portable-test).
+src/nemochonk_attn.c
+src/nemochonk_attn.h
+src/nemochonk_attn.metal
+tests/nemochonk_attn_unit_test.c
+mk/nemochonk_attn.mk
+# NemoChonk latent MoE: emit helpers and their model-free test
+# (make nemochonk-moe-unit-test, run by make portable-test).
+src/nemochonk_moe.c
+src/nemochonk_moe.h
+src/nemochonk_moe.metal
+tests/nemochonk_moe_unit_test.c
+mk/nemochonk_moe.mk
+# NemoChonk wide residual: emit helpers, block assembly and their model-free
+# test (make nemochonk-residual-unit-test, run by make portable-test).
+src/nemochonk_residual.c
+src/nemochonk_residual.h
+src/nemochonk_residual.metal
+tests/nemochonk_residual_unit_test.c
+mk/nemochonk_residual.mk
+# NemoChonk converter core and its acceptance tests
+# (make nemochonk-convert-test, run by make portable-test).
+tools/nemochonk_convert.py
+tests/nemochonk_convert_test.py
+tests/nemochonk_convert_cli_test.py
+mk/nemochonk_convert.mk
+# Thin Anthropic Messages API (/v1/messages) translator and its CPU test.
+src/api_anthropic.c
+src/api_anthropic.h
+tests/api_anthropic_test.c
+mk/api_anthropic.mk
+# Both chat endpoints use the same stop matcher.
+mk/chat_request.mk
+src/chat_request.c
+src/chat_request.h
+tests/chat_request_test.c
+# Pure-C23 F_NOCACHE persistent SSD parking/prefix blob store and its CPU test.
+src/park_store.c
+src/park_store.h
+tests/park_store_test.c
+mk/park_store.mk
+# Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
+src/muse_glimmer_config.c
+src/muse_glimmer_config.h
+src/muse_glimmer_graph.c
+src/muse_glimmer_graph.h
+src/muse_glimmer_park.c
+src/muse_glimmer_park.h
+src/muse_glimmer_draft.c
+src/muse_glimmer_draft.h
+tests/muse_glimmer_park_test.c
+src/plan_muse_glimmer.c
+src/chat_muse_glimmer.c
+tests/muse_glimmer_config_test.c
+mk/muse_glimmer.mk

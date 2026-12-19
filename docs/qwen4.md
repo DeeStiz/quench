@@ -2,9 +2,54 @@
 
 The first target is the installed seven-shard **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp`** on the 48 GiB M5 Max. The intended Q6 comparison is **`TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp`** from the same publisher. Use each checkpoint’s original weights, guided by the upstream model card and the [Qwen4-35B-A3B vLLM serving recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B). [oQ4 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) · [oQ6 model card](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ6-mtp)
 
-The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](dflash-performance.md) used DFlash2 and NVFP4. The [deployed primary](server.md#local-service) now uses DFlash2 and BF16 KV after the [12,000-ID precision comparison](engine-audit.md#precision-choice). oQ6 fit and throughput are unmeasured.
+The [native engine](native-engine.md) runs oQ4 text with BF16 activations, up to 2,048 prefill rows per chunk and 131,200 positions. [Accuracy comparisons](fixed-token-generation.md#accuracy-against-omlxs-own-noise) use pinned oMLX and specific configurations. The [December 11 tool test](dflash-performance.md) used DFlash2 and NVFP4. The [December 14 matched server build](engine-audit.md#final-build) uses DFlash2 and BF16 KV after the [12,000-ID precision comparison](engine-audit.md#precision-choice). oQ6 fit and throughput are unmeasured.
 
 For Jundot’s mixed-precision trellis exports, see the [oQh v2 layout, validation and comparison](trellis.md). The shard counts, sizes and precision assumptions below describe the TokenAI-zer checkpoints.
+
+## mlx-lm text exports
+
+The [mlx-community 4-bit text checkpoint](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text/tree/a273992c21ffb7ce7fdfd67c360a6497d5bb364f) has no MTP head or vision tower. Give the original directory to Quench. No weight conversion on disk is needed.
+
+```sh
+MODEL="$HOME/models/Qwen4-35B-A3B-4bit-text"
+build/quench check "$MODEL" --capacity 65536 --kv-cache bf16 --json
+build/quench-server "$MODEL" --plan --capacity 65536 --kv-cache bf16
+```
+
+For this checkpoint the default plan reports `drafts=none`. The generator stays in plain mode even at 32 or more requested output IDs. Explicit positive `--mtp` fails. The active server entry reports `draft_mode=plain` when no external drafter is configured. The catalog's [capabilities](server.md) describe the adapter, so use the active mode to tell which draft path is running.
+
+### What changes at load time
+
+- Quench maps `model.*` and `lm_head.*` into the `language_model.*` namespace. The [binder and planner](../src/qwen4_mlx.h) share the layout rules.
+- The packed matrices use 4-bit affine groups of 64. Quench widens codes for hyper-connections, PLE key and value projections and input embeddings to 8 bits, and for `lm_head` to 6 bits. The scales and biases stay the same. Rows 256–259 of each layer's hyper-connection down projection become the block injection weights.
+- The query, key, hyper-connection, DeltaNet and indexer norms store `1 + w`. The binder recovers `w` and checks the BF16 round trip.
+- The 16 n-gram tables have one scale and bias per 64 values. The [decoder](../src/decode_loop.c) duplicates them for each pair of 32-value groups. The [PLE reader](../src/qwen4_ple.c) reconstructs missing hash constants from the configured vocabulary base and seed (default 1234). The export already includes the weight scale in its tables.
+- The shared expert stays at 4 bits per weight in groups of 64. The fused small-batch kernels expect 8 bits in groups of 128, so the graph uses the grouped MoE path here.
+- The Qwen4 JSON tokenizer follows the tiktoken piece pattern and checks for whole pieces when `ignore_merges` is enabled. It recognizes the names in the export. In particular, `<|reserved_token_248300|>` is ordinary text here. The oQ4 tiktoken loader supplies a reserved name for that ID.
+
+### Checks on the 48 GiB M5 Max
+
+Use `make qwen4-layout-test qwen4-tokenizer-json-test ple-tables-test model-plan-test` for synthetic checks. With real weights in an [exclusive window](../AGENTS.md), run the [streaming regression](../tests/qwen4_mlx_stream_test.py) against a checkpoint without an MTP head.
+
+```sh
+make build/stream_cli build/stages.metallib
+quench-build gpu --consumers-paused -- python3.15 tests/qwen4_mlx_stream_test.py \
+  "$MODEL" build/stream_cli build/stages.metallib
+```
+
+On December 18, 2026 we ran greedy decoding against [mlx-lm at `2740208`](https://github.com/jundot/mlx-lm/commit/27402086c3bb87b3cdcf0a1a88ea14c33b017854) with MLX 0.32.5. Use the same checkpoint above, a single user message in `build/chat_cli` with `enable_thinking=false` and identical rendered IDs in both runners. Quench used `--ids-stdin --kv-cache bf16 --no-autotune --chunk 2048` and the indicated `--tokens`. The reference used `generate_step` with `prefill_step_size=2048` and the same budget.
+
+| User message | Input IDs | Matching initial IDs / requested |
+| --- | --- | --- |
+| Return only 7 plus 8. | 31 | 3 / 3 |
+| Reply with just the word pong. | 30 | 2 / 2 |
+| Print integers 1 through 50, separated by commas. No code or commentary. | 41 | 40 / 40 |
+| Write a Python function square(x) that returns the square of x. Code only. | 40 | 20 / 24 |
+| Records followed by “Return only the number for item 204.” | 3,079 | 4 / 4 |
+
+The records prefix is `"".join(f"item {n} is {n*7}.\n" for n in range(255))`. All five sequences matched through the first stop ID or the output limit. The Python reply ended with `<|im_end|>` at ID 16. When forced to continue, the first difference was at ID 21 (Quench 95772, mlx-lm 98055). The three-ID arithmetic case checks only the beginning of a reply.
+
+Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison with Hugging Face tokenizers 0.23.3 used the export's `tokenizer.json` with added tokens enabled, and the same model without the added-token list for Quench's literal mode. Both modes matched on 42,278 cases in total plus all 33 added names in both modes.
 
 ## Checkpoint contract
 

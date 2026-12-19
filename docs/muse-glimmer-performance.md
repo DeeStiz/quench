@@ -1,0 +1,212 @@
+# Glimmer 1.5 on an OpenCode conversation
+
+These are follow-up measurements on the 48 GiB M5 Max. The
+[workload and original comparison](muse-glimmer.md#december-19-xhigh-workload)
+and [replay instructions](muse-glimmer.md#following-recorded-responses)
+describe the December 18 OpenCode session. All input, tool results, model
+answers and traces stayed local.
+
+## How to read the timings
+
+Unless otherwise stated, compare the same 12 main requests **before**
+the repeated-result filter. They contain 39,973 new and 349,831 reused
+prompt positions in total. They use the same 131,072-token capacity,
+2,048-row chunks, early mark, BF16 KV and 2 GiB host snapshot limit.
+The target is `a40eef960bfbb0afd41ced4ba1fc168f46d968bf`. The DFlash-2
+assistant is `1966a87abdb368b106ae19d1382667ecf6d0b928`. Verification
+uses up to five rows unless otherwise noted.
+
+The replay renders xhigh (512), temperature 1, top-p 0.95 and top-k 64.
+Each request uses seed 20261218 plus its original one-based index. The
+model makes a fresh draw, which we compare with the plain decoder on that
+prefix. The replay then supplies the stored token so the next step sees
+the recorded conversation. A complete comparison covers 5,089 draws,
+including first tokens. Decode throughput counts the remaining 5,077
+tokens after subtracting time to first token in each request. First
+answer time is measured from the first request to the first answer token.
+
+Fresh-process totals sum wall time inside model requests. They exclude
+model loading, OpenCode and tools. Temperature and clock changes can mask
+small gains even between consecutive runs. For smaller changes we also
+time the competing kernels on identical positions in one process,
+rotating which runs first. These diagnostic passes repeat work and are
+excluded from the fresh-process totals.
+
+## Reading several keys at a time
+
+The grouped attention kernels can issue independent dot products
+before updating the softmax. The global kernels and single-head local
+kernel handle six keys together. The four-head local kernel handles
+two. The smaller tile keeps fewer values live across the four heads.
+The score reduction, key order and FP32 update per query head stay
+the same. A single-key tail covers uneven partitions.
+
+On every fourth verification batch within each width in a diagnostic
+replay, all 328,530,048 BF16 scores matched the prior implementation,
+including speculative rows past a mismatch. GPU time for target
+verification fell on 474 of 475 pairs. The median reduction was 3.65%.
+The 169 two-row pairs saved a median 3.77% and the 158 five-row pairs
+saved 2.91%. This measures the change to target verification alone.
+
+| Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2b021c6 | 69.67 | 137.76 | 36.86 | 185.29 | 207.46 |
+| Key tiles | 69.22 | 134.33 | 37.79 | 182.03 | 203.59 |
+
+Both runs matched every target draw and reused length. Both accepted 3,179
+of 4,594 proposals. Peak process footprint was 3,428,108,592 bytes across
+the two runs. Pressure was normal, thermal state at most fair and there
+were no swapouts. Separate comparisons covered single-key tails, ring
+wrap and contexts through 131,072. The previous plain decoder, new plain
+decoder and all assisted caps from two to eight matched on 316 transitions
+each and every final BF16 logit row, including retries and interruptions.
+
+## Reducing work in the assistant
+
+Each of the five assistant layers projects 16 rows. A SIMD group now
+computes a 16 by 32 output tile directly from the packed weights, with
+the accumulators in registers. The previous projection staged weights
+for a 64-row batch. The inner loop uses eight 16-element steps. An earlier
+version compared its induction variable to a moving upper bound and made
+the assistant slower on all 1,895 paired blocks, even though it ran the
+same number of steps. Keeping that bound constant matters on this M5 Max.
+
+Attention still sees the entire 16-row mask block. Up to 16 partitions
+process the visible range in 32-key tiles. Each produces an FP32 numerator,
+maximum and sum. The existing attention merge combines them before BF16
+rounding. This changes the assistant's reduction order and can change its
+proposals. The target still samples each position with its own causal mask.
+
+### Recorded conversation
+
+| Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 30ad63b | 63.85 | 124.47 | 40.79 | 168.05 | 188.36 |
+| Both changes | 63.49 | 121.96 | 41.63 | 165.58 | 185.49 |
+
+All target draws and reused lengths matched. The target accepted
+3,179 of 4,594 proposals before and 3,177 of 4,597 after. Peak process
+footprint was 3,440,544,024 bytes across the two runs. Planned GPU
+scratch grew by 4,259,840 bytes to 250,724,352 bytes at 131,072 positions.
+
+### Testing the changes separately
+
+In a diagnostic build we ran every turn once, then retried that exact
+prompt three times. Each variant ran once per turn and three times in
+each position. The table counts decode after the first ID, excluding the
+prefill for the initial request and the prompt restores for the retries.
+
+| Assistant | Decode (s) | GPU decode (s) | IDs/s |
+| --- | ---: | ---: | ---: |
+| 30ad63b | 128.84 | 127.09 | 39.40 |
+| Direct projection | 126.92 | 125.19 | 40.00 |
+| Attention partitions | 127.95 | 126.20 | 39.68 |
+| Both changes | 126.13 | 124.40 | 40.25 |
+
+All 5,089 draws matched the plain decoder in each variant. The combined
+change reduced decode time on 11 of 12 turns and by 2.1% in aggregate.
+Pressure was normal, thermal state at most fair and no swapouts occurred in either experiment.
+
+Separately, all 614,400 BF16 projection values across the five shapes
+matched. Across 19 attention cases including ring wrap, the maximum
+relative RMS difference was 0.00102 and the maximum absolute difference
+was 0.001953125. The plain decoder and assisted caps two through eight
+each matched the reference across 316 transitions and all final BF16
+logit rows. The HTTP test also exercised xhigh and a tool call.
+
+## Keeping the running attention maximum
+
+When no dot product in a tile exceeds the running maximum, the old
+softmax would multiply the numerator and denominator by one for each
+key. The new path evaluates the exponentials independently and adds the
+terms in the same order. Tiles with a new maximum and one-key tails
+keep the full recurrence.
+
+Four-head sliding attention handles four keys per tile. Other decode
+kernels handle eight. With two KV heads, a slot index through the
+engine limit of 131,200 fits in a 32-bit element offset. Other layouts
+still use 64-bit arithmetic.
+
+In a diagnostic replay, each sampled target batch ran four times in
+rotating order. All 328,530,048 BF16 vocabulary scores matched, including
+those in rejected rows. The table shows time spent verifying the same
+475 batches. It excludes assistant time and prefill.
+
+| Target variant | GPU seconds | Median reduction from 1819312 | Pairs faster |
+| --- | ---: | ---: | ---: |
+| 1819312 | 24.456 | — | — |
+| Skip redundant scaling | 23.877 | 2.17% | 465 |
+| Also use four and eight keys | 23.876 | 2.18% | 462 |
+| Also specialize two KV heads | 23.557 | 3.60% | 474 |
+
+The two-row and five-row batches saved a median 3.56% and 3.87%
+respectively. Separate checks covered 200 combinations of head counts,
+ring wrap, tails and lengths through 131,200. All 112,369,920 FP32
+partial values matched.
+
+| Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1819312 | 63.65 | 122.93 | 41.30 | 166.50 | 186.62 |
+| Updated attention | 64.33 | 119.68 | 42.42 | 164.71 | 184.06 |
+
+Both fresh processes matched all 5,089 target draws and 349,831
+reused positions. Both accepted 3,177 of 4,597 proposals. The 95th
+percentile time per decode block, including prediction and target
+draws, fell from 84.99 to 81.54 ms. Peak process footprint was
+3,433,662,648 bytes across both runs. Pressure was normal,
+thermal state at most fair and swapouts stayed at zero.
+
+## Verification indices and residual normalization
+
+Each verification lane works on 16 weights at a time. The graph checks
+the strip and output alignment and the full uncompressed element count
+before using 32-bit weight indices. The largest supported matrix has
+6,656 × 202,048 elements. An intermediate half exactly represents each
+integer from 0 through 15. Products, offset correction and accumulation
+remain in FP32. The assistant uses the same kernel for its vocabulary.
+
+The 6,656-channel residual kernel loads 26 activations, residuals and
+post-norm weights per thread before the first reduction. It keeps the
+same BF16 rounding points and reuses the rounded residual in the second
+norm. Other hidden sizes keep the original loop.
+
+Two diagnostic passes rotated four variants on every fourth batch in
+each width. The first compared indexing and conversion on top of
+`2866e6c`. The second tested normalization with just the conversion
+enabled. Each target comparison covered 475 batches and 328,530,048 BF16
+scores. The first also compared 381,870,720 scores in 473 assistant
+batches. Every score matched, including unused speculative rows.
+
+| Change | Median GPU time saved | Faster batches |
+| --- | ---: | ---: |
+| Target, 32-bit indices | 5.61% | 467/475 |
+| Target, 4-bit conversion | 4.76% | 472/475 |
+| Target, both | 8.57% | 475/475 |
+| Assistant, both | 3.98% | 473/473 |
+| Target, specialized residual | 3.17% | 471/475 |
+
+The percentages have different denominators. The residual test only
+changes the 104 normalizations in one verification batch. The following
+fresh processes include prefill, sampling, draft and target costs.
+
+| Build in run order | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2866e6c | 63.78 | 118.72 | 42.76 | 163.40 | 182.55 |
+| Conversion alone | 63.84 | 113.11 | 44.88 | 158.73 | 177.00 |
+| Conversion and indexing | 63.55 | 108.66 | 46.72 | 154.57 | 172.26 |
+| Both plus residual | 63.50 | 106.70 | 47.58 | 152.84 | 170.23 |
+| Conversion and indexing | 63.55 | 108.82 | 46.66 | 154.59 | 172.41 |
+| 2866e6c | 63.55 | 118.77 | 42.75 | 163.24 | 182.35 |
+
+All six runs matched the reference on 5,089 target draws and 349,831
+reused positions. Each accepted 3,177 of 4,597 proposals. The combined
+build reached 40.95 IDs/s on the final turn. Peak process footprint
+across the six replays was 3,429,714,200 bytes. Thermal state stayed at
+or below fair, pressure was normal and there were no swapouts.
+
+Separate checks matched 61,541,376 BF16 residual and update values in
+64 cases across hidden sizes 128 through 8,192, both with and without a
+following norm. The prefill test matched 40 complete logit rows. Widths
+two through eight each matched plain decode on 316 transitions and the
+final scores. The 131,072-token memory plan stayed at 18,498,912,256
+bytes, including 250,724,352 bytes of scratch.

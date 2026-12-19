@@ -6,7 +6,7 @@ For [spoken replies](speech.md), use `build/quench-speech --gemma input.wav outp
 
 ## Run
 
-For a standalone instance on a free GPU, use the following commands. On the shared Mac, check the [local service](#local-service) first and follow the [GPU procedure](../AGENTS.md) before launching a second process.
+For a standalone instance on a free GPU, use the following commands. If a background service already holds the GPU, follow the [GPU procedure](../AGENTS.md) before launching a second process.
 
 ```sh
 make build/quench-server build/stages.metallib
@@ -19,6 +19,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | --- | --- | --- |
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
+| `--models-dir DIR` | off | [Discover additional chat checkpoints](#discover-chat-checkpoints-on-disk) on demand |
 | `--alt-model [NAME=]MODEL` | none | Register up to 15 additional checkpoints, one flag per checkpoint |
 | `--decision-model [NAME=]DIR` | none | [Nemotron Decision 8B](decision.md) for System One. A positional Decision checkpoint can serve alone. |
 | `--decision-device metal\|cpu` | `metal` | Metal reads evict the chat engine and its prefix caches. Select CPU to keep chat resident. |
@@ -31,19 +32,23 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--gpu-budget-gib GIB` | 32 | Shared GPU working-set budget across the LLM, image, and video lanes; lanes run simultaneously when their combined estimate fits and auto-evict idle conflicting lanes when exceeded (`0` forces strict mutual exclusion) |
 | `--allow-overcommit` | off | Load a model whose [memory plan](#memory-planning) does not fit, with a warning, instead of refusing it |
 | `--plan` | off | Print every LLM's memory plan and the startup decision as JSON, then exit without opening a model. `--plan-memory-gib G` and `--plan-gpu-family N` plan for another Mac |
+| `--embedding-model [NAME=]FILE` | none | Register one [EmbeddingGemma 2 text encoder](#local-text-embeddings). The ID defaults to the filename. |
+| `--embedding-lane-lib PATH` | beside the executable | Override the path to `quench_embed_lane.dylib` |
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
 | `--capacity [NAME=]N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
-| `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
-| `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 alternate, by its exact model ID. Order is independent of `--alt-model`. |
-| `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
+| `--dflash DIR` | off | Use a matching DFlash2 assistant for the primary Qwen4 or [Muse Glimmer](muse-glimmer.md#native-dflash-2) model |
+| `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 or Muse Glimmer alternate, by its exact model ID. Order is independent of `--alt-model`. |
+| `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows for Qwen4 or 2–8 for Muse Glimmer, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
+| `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
+| `--defer-opencode-background` | off | Let foreground requests pass queued OpenCode titles and checkpoints for a named Glimmer model. See [request queue](#request-queue) |
 | `--queue-depth N` | 64 | Chat and model-load requests that may wait for the engine in the [request queue](#request-queue), 0–256. One more is refused with HTTP 429 |
 | `--queue-wait S` | 0 (no limit) | Longest wait in that queue, 0.1–86,400 seconds, before HTTP 503 |
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
@@ -97,7 +102,7 @@ Each LLM in `/v1/models` has `quench.memory` once it has been planned:
 
 `verdict` is `fits`, `tight` or `does not fit` against the working set alone, as in `quench check`. The primary is planned at startup and the alternates on a background thread right after, so the endpoint only reads cached values. An entry without a plan has no `memory` object.
 
-The lane coordinator still admits and evicts lanes by its own estimate (1.25 times the safetensors bytes plus 0.5 GiB) against `--gpu-budget-gib`. The plan does not replace that estimate.
+The lane coordinator admits and evicts LLM slots using the cached planner total (`qs_lane_bytes` in `src/server_plan.c`) once planned, falling back to `1.25 × safetensors + 0.5 GiB` only for unplanned models or before the background alternate plan completes. This avoids counting disk-backed tables (such as Qwen4's 12 GiB PLE tables) as GPU RAM.
 
 `quench-server MODEL ... --plan` takes the same arguments as a real start and prints the plans without opening a model, lane or stage device. It reads this Mac's limits from the Metal device, as `quench check` does, and reports the stage device's verdict on the GPU ([hardware support](hardware.md)) as `hardware.gpu_support` (`supported`, `unverified`, `unsupported` or `unchecked`) with its one-line reason. Exit status is 1 when the server would refuse to start: a primary whose explicit capacity does not fit, or a GPU the engine refuses.
 
@@ -106,60 +111,52 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash Qwen4-35B-A3B-Dfl
 build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-gpu-family 10
 ```
 
-### Local service
+### Running as a macOS LaunchAgent
 
-The local configuration registers 14 models across five lanes with nine LLMs (original, Swift and [trellis Qwen4](trellis.md), Inkling, Nemotron-H, Dust 9B, Gemma 4 12B Unified and Gemma 4 26B-A4B MoE) plus five media models (`flux2-klein`, `supertonic`, `qwen3-tts`, `qwen3-asr` and `ltx-2.5`). One LLM engine is active at a time with its own capacity and KV precision.
+Quench has no built-in model list or fixed local catalog: a running `quench-server` exposes exactly the checkpoints you pass on the command line (see [supported models](runtime.md#running-a-model) for what Quench supports and `build/quench check MODEL` to see what fits on a given Mac). For example, a multi-lane server combining a primary LLM with alternates, Decision, embeddings and media lanes looks like:
 
-| Model ID | Positions | KV | Draft policy |
-| --- | ---: | --- | --- |
-| Qwen4-35B-A3B-abliterated-oQ4-mtp | 131,072 | BF16 | DFlash2, calibrated ceiling of six target rows |
-| Qwen4-35B-A3B-oQ3h-mtp | 131,072 | BF16 | DFlash2, ceiling of six |
-| Qwen4-35B-A3B-oQ4h-mtp | 131,072 | BF16 | DFlash2, ceiling of six |
-| Swift-Qwen4-35B-A3B-oQ4e-mtp | 131,072 | NVFP4 | DFlash2, ceiling of four |
-| Inkling-2-Mini-MLX-4bit | 65,536 | NVFP4 | DSpark and copy |
-| NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit | 65,536 | NVFP4 | Plain |
-| [dust-research-v1-9b](#sandflow-dust-9b) | 16,384 | BF16 | Plain |
-| [gemma-4-12B-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match |
-| [gemma-4-26b-a4b-it-4bit](google-models.md) | 65,536 | BF16 | Verified copies, eight-token match (`--park-gib 4`) |
-| `flux2-klein` ([FLUX.2-klein-4B](image.md)) | — | Image lane | Resident MLX C (`POST /v1/images/generations`, `POST /v1/images/edits`, `256`–`2048` multiples of 16, tiled VAE above `1024`, `b64_json` PNG); co-resident with smaller LLMs within `--gpu-budget-gib 32` |
-| `supertonic` ([Supertonic 2](speech.md)) | — | TTS lane (CPU) | CPU ONNX (`POST /v1/audio/speech`, `44.1 kHz` WAV or `b64_json`, zero GPU contention); the default for requests without a `model` |
-| `qwen3-tts` ([Qwen3-TTS 1.7B-Base](qwen3-tts.md)) | — | TTS lane (Metal) | Loads on first request after a Metal headroom check, about 4.2 GiB beside the primary, outside `--gpu-budget-gib`; weights pinned while open; image, video, Decision and model switches unload it (`POST /v1/audio/speech`, 24 kHz WAV, voice cloned from `--tts-voice`, or a request's `voice` set to `NAME` picks `NAME.wav` in the same folder) |
-| `qwen3-asr` ([Qwen3-ASR 0.6B](speech.md)) | — | ASR lane (CPU) | CPU ONNX (`POST /v1/audio/transcriptions`, multipart/raw WAV/JSON, zero GPU contention) |
-| `ltx-2.5` ([LTX-2.5](media.md)) | — | Video lane | Native MLX C (`POST /v1/videos/generations`, default `768×512`, `1`–`4 s`, `mlx-q6`, `fast`/`balanced`/`high` quality presets, `image_b64` I2V, one-shot `init_image: "flux2-klein"`, 48 kHz stereo audio); auto-evicts idle GPU lanes and releases all GPU RAM on exit |
+```sh
+build/quench-server "$MODEL_DIR/Qwen4-35B-A3B-abliterated-oQ4-mtp" \
+  --port 8090 --capacity 131072 --kv-cache bf16 --chunk 2048 \
+  --dflash "$MODEL_DIR/Qwen4-35B-A3B-Dflash2" --park-gib 2 \
+  --cache-tokenizers --early-prefix-mark --compact-opencode-tools \
+  --alt-model "$MODEL_DIR/gemma-4-26b-a4b-it-4bit" \
+  --alt-model "$MODEL_DIR/NemoChonk-95B-A7B-KS33mg-quench" \
+  --decision-model "decision=$MODEL_DIR/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4" \
+  --image-model "flux2-klein=$MODEL_DIR/FLUX.2-klein-4B" \
+  --tts-model "supertonic=$MODEL_DIR/supertonic-2" \
+  --tts-model "qwen3-tts=$MODEL_DIR/Qwen3-TTS-12Hz-1.7B-Base" --tts-voice "$VOICE_WAV" \
+  --asr-model "qwen3-asr=$MODEL_DIR/Qwen3-ASR-0.6B" \
+  --video-model "ltx-2.5=$MODEL_DIR/LTX-2.5" \
+  --embedding-model "vectors=$EMBED_LITERTLM"
+```
 
-The LaunchAgent enables `--cache-tokenizers`, `--early-prefix-mark` and
-`--compact-opencode-tools`. It sets `--chunk 2048` for Qwen4 and overrides the
-global NVFP4 setting and parking budget for the primary and both trellis exports. Their
-2 GiB limit can evict older inactive conversations sooner. Use the catalog
-to check the effective settings after updating the binaries or recalibrating.
-Every model in this configuration [plans](#memory-planning) as "fits" on the 48 GiB M5 Max;
-the primary's startup line is the example there. It sets none of the [request queue](#request-queue)
-options: up to 64 requests wait, with no wait limit and no keep-alive comments.
+Pass only the lanes you need and have on disk. One LLM engine is active at a time with its own capacity and KV precision; `--gpu-budget-gib` (default 32) coordinates overlapping LLM, image and video lanes, CPU/ONNX voice runs concurrently, and Qwen3-TTS loads on first request outside `--gpu-budget-gib` after a Metal headroom check.
 
-The [December 14 switch check](google-models.md#live-service-check) returned to the original Qwen4 after a successful Gemma response. In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads.
+If you run the server as a persistent macOS LaunchAgent (`~/Library/LaunchAgents/<label>.plist`), killing the PID only restarts it. Use `launchctl` to manage it (and pause consumers / drain requests before restarting, since restarting discards cached conversations):
 
-For greedy local helper calls, send `"temperature": 0`. The LaunchAgent leaves
-[sampling defaults](#qwen4-behaviour-and-limits) to the active model when
-a request omits the sampling fields.
+- Stop: `launchctl bootout gui/$(id -u)/<label>`
+- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
+- Reload a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
+
+With build routing configured, `quench-build restart --consumers-paused` wraps draining and restarting. Check health and the effective catalog (including per-model `context_length`, `quench.kv_cache`, `quench.capabilities` and `quench.memory`) after startup or recalibration:
 
 ```sh
 curl -fsS http://127.0.0.1:8090/health
 curl -fsS http://127.0.0.1:8090/v1/models
 ```
 
-On the user's Mac the server runs as the LaunchAgent `<label>` (`~/Library/LaunchAgents/<label>.plist`, log `~/.local/state/quench/server.log`). Killing the process only restarts it. For an authorized restart pause consumers, drain requests and use `quench-build restart --consumers-paused`. Check health before resuming. Restarting discards cached conversations. Manual recovery commands follow.
-
-- Stop: `launchctl bootout gui/$(id -u)/<label>`
-- Start: `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<label>.plist`
-- Load a rebuilt binary: `launchctl kickstart -k gui/$(id -u)/<label>`
+In [the catalog implementation](../src/server_main.c) and [provider policy table](../src/provider_policy.c), `quench.capabilities` describes adapter features with media inputs filtered by connector availability. Read `kv_cache` for the selected format and `draft_mode` on the active entry for the running method. An inactive DFlash2 entry without an explicit cap can report eight until its profile loads. For greedy helper calls, send `"temperature": 0`; requests that omit sampling fields use the active model's [sampling defaults](#qwen4-behaviour-and-limits).
 
 ## API
 
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
+- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (`none` drops tools; others keep them without forcing), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](#request-queue): the running request's age, the requests waiting, and counts since startup.
-- `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
+- `GET /v1/opencode/models` serves [OpenCode discovery](#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
+- `GET /v1/models` lists registered and discovered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
 - `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention. A Qwen3-TTS model answers `POST /v1/audio/speech` with 24 kHz audio on Metal. It returns 503 when its Metal memory does not fit and 400 for an invalid `voice` name.
@@ -212,13 +209,24 @@ Send one description or one to four [inline image parts](#image-input) with no c
 
 The BF16 checkpoint at `a27c8b9172695616e3bfe398a56b00e039ae946d` has SHA-256 `b00c7eb94d175913ac5e5286403304132746205acff8d0481c0edb1c3d66f682` for the weights. Run `make dust-chat-test` for the manifest and prompt IDs. In an approved GPU window run `sh tests/qwen35_gpu_guard.sh python3.15 tests/dust_server_test.py "$HOME/models/dust-research-v1-9b" photo-guitar.png` using the published sample. The M5 Max smoke test produced Sand3D prefixes for a cup and a guitar in 64 greedy tokens each. It did not validate complete programs or geometry.
 
+### Discover chat checkpoints on disk
+
+Add `--models-dir "$HOME/models"` to the server command, keeping a primary model. Drop a complete [supported chat checkpoint](runtime.md#running-a-model) into `~/models/NAME` or `~/models/PUBLISHER/NAME`. Its ID is `NAME`. No restart is needed. To preview the list without opening an engine, use the same arguments with `--plan` and look for `"role": "discovered"`.
+
+- Only use a trusted local directory. Anyone who can add a checkpoint can make it available to server clients. Stage downloads in a hidden directory and rename it into place when finished. Switch away before moving or replacing an active checkpoint. Never overwrite mapped weights in place.
+- Use ordinary folders and files. Quench skips hidden folders, symlinked checkpoints and shards, incomplete or unsupported layouts, ACE loop sidecars and ambiguous IDs. Explicit registrations win by both ID and directory. Use `--alt-model` for aliases, external drafters or custom cache settings.
+- Catalog reads and requests for a non-pinned ID check for changes on disk. Quench checks the family, checkpoint headers, memory plan and chat tokenizer, caching the results until files change. A discovered model uses BF16 KV and the family's default context and must fit the machine's memory budget. The plan cannot guarantee a successful engine load. Other resident lanes can still affect admission.
+- `GET /v1/models` marks these entries with `quench.discovered`. Discovery does not switch models. Selecting an ID for chat or loading uses the normal queue. With `--models-dir`, unknown names return 404 so a stale picker cannot silently route to the active model. Removing a directory withdraws the entry on refresh.
+
+For automatic updates in OpenCode, [configure its provider once](#pointing-a-client-at-it).
+
 ### Selecting a model
 
 For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
 
 To try [Swift Qwen4](swift-qwen4.md) as an alternate, add `--alt-model swift=Swift-Qwen4-35B-A3B-oQ4e-mtp`. It uses MTP by default. Add `--alt-dflash swift=Qwen4-35B-A3B-Dflash2` to try the external drafter instead. With that flag, `--dflash-max-rows swift=4` limits Swift alone. The model catalog reports `quench.dflash_max_rows` for configured DFlash2 entries. The service loads one checkpoint at a time.
 
-An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
+An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` or `--models-dir` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
 
 A model picker can start the switch while the user writes. For the example above, send the following when the user selects Inkling.
 
@@ -251,11 +259,11 @@ For Qwen4, each tool call is sent whole when its closing tag arrives, with argum
 
 ### Experimental OpenCode tool descriptions
 
-Qwen4 accepts `"quench_compact_tools": true` per chat request. Set `--compact-opencode-tools` for the server default and send `false` to opt out. Keep this setting consistent within a session. Tool definitions occur early in the prefix, so changing them can invalidate most cached work.
+Qwen4 and [Muse Glimmer](muse-glimmer.md#opencode-replay) accept `"quench_compact_tools": true` per chat request. Set `--compact-opencode-tools` for the server default and send `false` to opt out. Keep this setting consistent within a session. Tool definitions occur early in the prefix, so changing them can invalidate most cached work.
 
-Quench checks tool names, description lengths and fingerprints against three English descriptions from OpenCode 2.5.1 on macOS. It shortens the descriptions of question, subagent and execute when they match. Tool order, parameter schemas, other descriptions, system instructions, messages and tool outputs stay intact. The model sees different instructions and can choose different actions. This option is independent of reasoning budgets.
+Quench checks tool names, description lengths and fingerprints against three English descriptions from OpenCode on macOS (2.5.1 for Qwen4 and 2.6.3 for Muse Glimmer). It shortens the descriptions of question, subagent and execute when they match. Tool order, parameter schemas, other descriptions, system instructions, messages and tool outputs stay intact. The model sees different instructions and can choose different actions. This option is independent of reasoning budgets.
 
-For a local first-turn capture with one system message and one text user message, build `make build/chat_cli` and run `python3.15 tests/opencode_cost.py MODEL_DIR REQUEST.json [PEER.json]`. Use private fixture requests and keep them out of Git. Counts use the default Qwen4 renderer, removing sections in order. The shared token prefix is an upper bound on possible reuse. Check actual hits in `usage.prompt_tokens_details.cached_tokens`.
+For a local first-turn capture with one system message and one text user message, build `make build/chat_cli` and run `python3.15 tests/opencode_cost.py MODEL_DIR REQUEST.json [PEER.json]`. Use private fixture requests and keep them out of Git. Counts use the selected model’s renderer and requested effort, removing sections in order. The shared token prefix is an upper bound on possible reuse. Check actual hits in `usage.prompt_tokens_details.cached_tokens`.
 
 On December 12, 2026 an isolated OpenCode 2.5.1 request with 12 tools and 88 skills took 19,554 tokens with the stock catalog. A copy of the local quench-context plugin reduced it to 7,709. The plugin shortens skills and adds other guidance. Compact descriptions reduced that to 7,269.
 
@@ -272,6 +280,12 @@ On December 12, 2026 an isolated OpenCode 2.5.1 request with 12 tools and 88 ski
 An earlier variant also shortened edit, read and shell. It saved 679 tokens but failed the required initial build step in the repair exercise. The narrower version saves 440 tokens and retains all three original coding tool descriptions.
 
 ### Experimental early prefix checkpoint
+
+[Glimmer](muse-glimmer.md#conversation-reuse) can also use this option. It
+checkpoints a complete chunk at or before position 12,288 in a cold prompt.
+It shares the per-model parking budget with displaced conversations.
+Use `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to allow up to 2 GiB for these
+snapshots. Quench keeps on generating if there is no room for one.
 
 With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
 
@@ -346,16 +360,30 @@ can park in RAM with their used KV rows, recurrent state and snapshot.
 Nemotron evicts the oldest entry at the configured count (up to 16) or byte
 limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
+### Mistral 5 NemoChonk
+
+The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 33.81 GiB](nemochonk.md#token-embedding-memory) at the default 65,536 positions ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
+
+- **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. `reasoning_effort` maps `minimal`/`low` to low, `medium`/`high` to high and `xhigh`/`max` to max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
+- **Limits.**
+  - [Prefix reuse](nemochonk.md#prefix-reuse) keeps the active conversation and its last prompt. Repeating a prompt reuses all its IDs. A different continuation can reuse the prompt or the full sequence processed so far. An earlier edit or a model switch starts a fresh prefill. No parking. Pass `--no-reuse` to turn this off.
+  - No MTP or drafts, and no image input.
+  - [Sampling](nemochonk.md#host-sampling) (default temperature 0.7, top-p 0.95) runs on the host. The updated sampler decoded at 81.7 IDs/s in a 20-ID prompt smoke test. Greedy (`"temperature": 0`) decodes at 84–89 IDs/s on short prompts and 63–66 IDs/s at 2,048–8,192 positions.
+- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 because speech needs 4.26 GiB and the model leaves less than that available. Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first, and Qwen3-TTS answers again once the primary is back (all seen in `tests/nemochonk_server_test.py --tts`).
+
 ## Request queue
 
-Chat completions and `POST /v1/models/load` share one engine, so they run one at a time. A request that arrives while another holds the engine waits in a queue ([`src/server_queue.c`](../src/server_queue.c)). A request that finds the engine free does not wait and is handled exactly as before the queue existed, with the same tokens, sampling, caches and response.
+Chat completions and `POST /v1/models/load` share one engine, so they run one at a time. A request that arrives while another holds the engine waits in a queue ([`src/server_queue.c`](../src/server_queue.c)). By default a request that finds the engine free does not wait and is handled exactly as before the queue existed, with the same tokens, sampling, caches and response.
 
-- **Order.** Within a client, requests run in arrival order. Across clients the server takes turns. A client joins the round behind the clients already waiting, each turn runs one request, and a client with more requests waiting goes to the back of the round. The client whose request is running rejoins the round when that request ends, behind every client that arrived meanwhile. So a request waits for at most one request from each client ahead of it, however many requests those clients have queued.
+- **Default order.** Within a client, requests run in arrival order. Across clients the server takes turns. A client joins the round behind the clients already waiting, each turn runs one request, and a client with more requests waiting goes to the back of the round. The client whose request is running rejoins the round when that request ends, behind every client that arrived meanwhile. So a request waits for at most one request from each client ahead of it, however many requests those clients have queued.
 
   | Arrivals while a request from A runs | Order served |
   | --- | --- |
   | A sends a2, a3, a4 and a5, then B sends b1, then C sends c1 and c2 | b1, c1, a2, c2, a3, a4, a5 |
 
+- **OpenCode background work.** With `--defer-opencode-background`, the server checks the first and last messages of requests that explicitly name a registered Muse Glimmer model. It recognizes the OpenCode 2.6.3 title, initial checkpoint and checkpoint update templates by role, wrapper text and length. Unknown templates use the ordinary queue. This is a scheduling hint. A required checkpoint and a speculative one can use the same template.
+  - A waiting match yields to ordinary requests, including new tool results from the same client. After 16 ordinary starts it regains ordinary priority. If only deferred work waits, the server gives the next foreground request 350 ms to arrive after the engine becomes free or the first deferred request arrives on an idle engine. Dispatch happens on the next connection poll, normally within another 100 ms. Consecutive deferred requests can run back to back.
+  - The depth, disconnect, keep-alive and timeout rules still apply. Depth zero or a wait limit of 450 ms or less disables deferral. A title may finish much later under load. A summary that has already started still runs to completion.
 - **Clients.** A request belongs to the `user` named in its body when that is a nonempty string. Otherwise the client is the combination of the peer address, the `Authorization` value and the `User-Agent`. On a loopback service every tool has the same address, so two tools are told apart by their `User-Agent` or API key. Two sessions of one tool are one client and share its turns unless they send different `user` values. The log names the client by `user:NAME` or by address and `User-Agent`; a key appears only as a four-digit hash.
 - **Limits.** At most `--queue-depth` requests wait (64 by default, the size of the listen backlog that held them before). One more gets HTTP 429 with type `rate_limit_error` and code `queue_full` at once. With `--queue-wait S`, a request that has waited S seconds gets HTTP 503 with type `server_error` and code `queue_timeout`; the default is no limit. Both carry `Retry-After`, the recent duration of a request rounded up, between 1 and 60 seconds. A limit never interrupts the running request. The wait limit covers the wait in this queue, not a later wait for a media lane to release the GPU.
 - **Clients that leave.** The server checks a waiting request's connection every 0.1 s and again when its turn comes. A request whose connection has failed or been reset is dropped before it reaches the engine. An end of input alone does not say that the client left: a client may [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) and still read. The first time a waiting connection reports an end of input, the server writes to it once: an interim `HTTP/1.1 100 Continue` for an HTTP/1.1 request, which clients [must accept](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2) before a final response, or a comment line on an event stream that is already open. A client that only closed its write side ignores it and keeps its place. One that left answers with a reset and is dropped at the next check. An HTTP/1.0 request is not probed and keeps its place.
@@ -389,12 +417,41 @@ With a scripted engine in place of a model (20 ms a token, [`tests/server_stub_e
 
 ### Not yet: interrupting a running generation
 
-The queue takes turns between requests. A long generation still runs to its end before the next client's request starts, so the worst wait is one whole generation for each client ahead. Pausing a generation to run another client's request and then resuming it is not implemented, because a resumed generation cannot yet be shown to produce the same tokens.
+The queue takes turns between requests. A long generation still runs to its end before the next client's request starts, so the default worst wait is one whole generation for each client ahead. Pausing a generation to run another client's request and then resuming it is not implemented, because a resumed generation cannot yet be shown to produce the same tokens.
 
 - **What exists.** The resident state covers the prompt and all but the last output ID, and [parking](#qwen4-behaviour-and-limits) moves it to host memory when another conversation takes the device caches. A paused generation could be parked and later re-entered as a continuation of its prompt plus the output so far.
-- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the five adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
+- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the six adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
 - **Cost of a switch**, from earlier measurements of conversation switches, not repeated here. On Qwen4 with a 65,532-ID prompt held, a short chat from another conversation reached its first text in 77 ms and the return to the long prompt reached its first tool fragment in 122 ms, against 11.469 s for a cold prefill; over 20 switches the medians were 55.1 and 120.9 ms ([measurements](engine-audit.md#keeping-untouched-pages-in-place)). Parking and restoring 16,384-ID conversations took 173 and 165 ms in two runs, each the sum over ten requests ([shared pages](qwen4-sparse-trials.md)). Gemma 4 switched between parked 3,932-token conversations in 86.8–94.1 ms to the first token, against 941.6–968.0 ms cold ([Gemma parking](google-models.md)). Keeping the state to resume that 65,532-ID prompt in full cost 75,791,504 bytes more host memory. A paused conversation has to fit under `--park-gib` (2 GiB for the local primary); one that does not would pay the full prefill when it resumes.
 - **Sketch.** Interrupt only between verification blocks, only after a request has produced a set number of tokens while another client waits, never when the paused state would not fit in parking, and never across a model switch.
+
+## Local text embeddings
+
+On Apple silicon with macOS 27, a separate [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM/releases/tag/v0.21.0) library can serve [EmbeddingGemma 2](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/tree/8e39b14c46793eb93dbcda2aa21c6c7bf9779689) through [Core AI](https://developers.google.com/edge/litert/next/litert_lm_npu). Chat continues through the native Metal adapters. The default build and service need no LiteRT files.
+
+Use the Core AI `.litertlm` checkpoint from that revision. The tested file has SHA-256 `8de99434743050c930be7ed9539f4bfc10720dd5da5aba7cf144f3ecc3a7bf4a`. Keep it in the model store. Install the C SDK and dispatch library once per build directory. The fetcher checks both archives against pinned hashes. Pass `--archives DIR` to use local copies of `CLiteRTLM_mac.xcframework.zip` and `litert_prebuilts.zip`. Keep `build/litert/` beside the lane library.
+
+```sh
+python3.15 tools/fetch_litert.py
+make build/quench-server build/stages.metallib build/quench_embed_lane.dylib
+weights="$HOME/models/embeddinggemma-2-740m-litert-lm/embeddinggemma-2-740m_coreai.litertlm"
+# In an exclusive window, add these flags to your usual server command.
+build/quench-server "$MODEL" --embedding-model "vectors=$weights"
+```
+
+The optional lane opens at startup and stays resident. It requests the Neural Engine. Core AI decides where individual operations execute. Allow extra unified memory for the model, its bundled encoders and runtime caches. A fresh process reached [2.07 GiB resident with an empty cache](benchmarks.md#core-ai-text-embedding-measurements) on the 48 GiB M5 Max. The LLM plan and GPU budget exclude this cost. `--plan` reports `embedding.planned=false` and `embedding.validated=false` without opening the library or weights. Startup fails if an explicitly requested lane cannot open. Set `QUENCH_COREAI_CACHE` to a writable directory to control where LiteRT caches compiled artifacts. Initial load and first use can each take several seconds.
+
+`POST /v1/embeddings` requires the exact embedding ID. Use the [task prefixes](https://huggingface.co/google/embeddinggemma-2) appropriate to your index. The server passes text through unchanged. For example, compare the two returned vectors by dot product.
+
+```sh
+curl -sS http://127.0.0.1:8090/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"vectors","dimensions":256,"input":["task: search result | query: How often should I water basil?","title: Basil | text: Water when the soil surface feels dry."]}'
+```
+
+- Send one nonempty string or an ordered batch of up to 32 strings. Each string can use up to 32,768 UTF-8 bytes. The whole JSON body is limited to 256 KiB. The pinned Core AI file accepts up to 1,024 tokens per string including the model’s own special tokens. The lane rejects longer inputs with HTTP 400 and returns no partial batch. Split longer documents before indexing.
+- Choose 128, 256, 512 or 768 dimensions (default). Each vector has unit length. `encoding_format` accepts `float` (default) or `base64` (little-endian float32). Results have zero-based indices. The C API supplies no token counts, so the response omits `usage`.
+- A batch uses one handle and runs independently of the chat queue. A second simultaneous embedding request gets HTTP 429. Embeddings do not switch the active chat model or use its prefix cache.
+- Use `make server-embedding-test` for the model-free HTTP checks. With the dependency installed, run `make server-embedding-gpu-test EMBEDDING_MODEL="$weights"` inside an exclusive GPU window to check retrieval, dimension prefixes and recovery after a failed batch.
 
 ## Image input
 
@@ -436,10 +493,10 @@ hits. Image requests recompute the language prompt and report zero cached
 tokens because identical placeholder IDs can refer to different pixels.
 Text requests keep their usual cache rules. The fixed-token CLI takes IDs only.
 
-For OpenCode, check context separately after changing hardware, weights, KV precision or server flags. Run `python3.15 tools/sync_opencode_images.py --context` to preview Qwen4 limits from the running server. Add `--apply` to set the input budget to context minus the configured output reserve. Run `opencode reload` when idle. At 131,072 positions with 16,384 reserved for output this gives 114,688 input tokens before the client's compaction buffer. Automatic summarization and file read policies belong to the client.
+For explicit OpenCode model overrides, check context separately after changing hardware, weights, KV precision or server flags. Run `python3.15 tools/sync_opencode_images.py --context` to preview Qwen4 limits from the running server. Add `--apply` to set the input budget to context minus the configured output reserve. Run `opencode reload` when idle. At 131,072 positions with 16,384 reserved for output this gives 114,688 input tokens before the client's compaction buffer. Automatic summarization and file read policies belong to the client.
 
-For OpenCode, preview changes with `python3.15 tools/sync_opencode_images.py`.
-Use `--apply` and run `opencode reload` after changing the server catalog.
+To update existing static overrides, preview with `python3.15 tools/sync_opencode_images.py`.
+Use `--apply` and run `opencode reload` when idle. Discovered entries need no sync script.
 Run `python3.15 tests/opencode_images_test.py` for the offline sync test.
 Only matching entries in `providers.quench.models` are updated. Remove hooks
 that replace image parts with text. Prior text summaries cannot recover pixels.
@@ -462,7 +519,7 @@ connectors share preprocessing, the encoder and merged patch positions.
   - **Calibration:** in 810 stored opencode reasonings it matched exactly the six that had looped (four had run to the 8,192-token limit) and none of the others.
 - **One generation at a time.** Ready requests wait for the engine in the [request queue](#request-queue), which takes turns between clients and drops a waiting request whose client has left. During generation Quench checks for connection errors between verification blocks and stops on a failed write. A client can [close its write side](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) after a complete request and still read the reply. A graceful disconnect can look the same until the server writes, so an abandoned nonstreaming request can run to completion. The write timeout is 30 seconds.
 - **Context.** The default is 65,536 positions, or 131,072 for [eligible Qwen4 NVFP4 models](tuning.md#context-capacity). Use `--capacity 65664` for a full 65,536-token prompt with 128 output positions. For a 131,072-ID prompt plus 128 output positions use `--capacity 131200`. A prompt at or above capacity gets HTTP 400 with code `context_length_exceeded`. Otherwise the [HTTP budget](engine-audit.md#request-handling-and-model-lifetime) caps the reply at the remaining positions and counts the final generated ID. For example, a 131,071-ID prompt on the 131,072-position server allows one output ID. If both limits are present, `max_completion_tokens` takes precedence.
-- **Decoding.** Qwen4 defaults to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
+- **Decoding.** Qwen4 checkpoints with an MTP head default to depth-2 MTP, batched verification, the 32,768-ID draft vocabulary and copied drafts. The [mlx-lm text export](qwen4.md#mlx-lm-text-exports) has no MTP head and defaults to plain decoding. With `--dflash`, it proposes up to seven tokens and varies the number verified together. An end token (`<|im_end|>` or `<|endoftext|>`) is never accepted as a draft, so it is always the last ID and never fed to the trunk.
 - **No match.** Qwen4 starts from an [empty prefix](native-engine.md#empty-prefix-resets) without clearing the full cache.
 - **Greedy retries.** Immediately repeating the same prompt with the same greedy budget replays the prompt snapshot and regenerates the answer without parking the previous suffix. A disconnect or changed stop condition can shorten the suffix retained for the next turn. Sampling and different budgets still use normal parking.
 - **Sampled retries.** An exact prompt snapshot needs scores to sample its first output. [If score allocation failed](engine-audit.md#qwen4-sampled-retries), Quench skips that exact snapshot for sampling. Greedy retries and longer prompts can still use its rolling state.
@@ -498,27 +555,33 @@ With the default 300 s window, a separate run on a warm file cache reached healt
 
 ## Pointing a client at it
 
-For opencode, add the following entry to the provider map.
+OpenCode v2.6.0 and later support [gateway model discovery](https://opencode.ai/docs/providers/#gateway-model-discovery). Merge this entry into `providers` in `~/.config/opencode/opencode.json`. If you already use the Quench provider, just add `discovery`. Keep any custom names, limits or reasoning variants in `models`. Those entries take precedence and remain visible even if you remove a folder.
 
 ```json
 {
-  "quench": {
-    "name": "Quench",
-    "package": "@opencode/ai/providers/openai-compatible",
-    "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
-    "models": {
-      "Qwen4-35B-A3B-abliterated-oQ4-mtp": {
-        "name": "Qwen4 35B A3B oQ4-MTP (Quench)",
-        "capabilities": { "input": ["text", "image"] },
-        "limit": { "context": 65536, "input": 57344, "output": 8192 },
-        "variants": [{ "id": "off", "body": { "reasoning_effort": "off" } }]
-      }
+  "providers": {
+    "quench": {
+      "name": "Quench",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
+      "compatibility": {
+        "reasoningField": "reasoning_content",
+        "streamUsage": true,
+        "maxTokensField": "max_completion_tokens"
+      },
+      "discovery": { "format": "openrouter", "path": "/v1/opencode/models" }
     }
   }
 }
 ```
 
+The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types and tool calling. The output reserve is a quarter of the context, capped at 16,384 tokens.
+
+OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
+
 ## Tests
+
+`make server-catalog-test` runs the directory discovery, queue and OpenCode HTTP checks with synthetic checkpoints and the scripted engine.
 
 `make vision-input-test` runs CPU checks on the Mac. Add `MODEL=...` and
 `IMAGE_REQUEST=...` to exercise the tower with a JSON array of messages
@@ -538,8 +601,10 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make model-family-test` | CPU checks that every family in `src/model_family.c` is detected only from its own `config.json` shapes and has its policy and chat rows |
 | `make generate-options-test` | CPU checks of `quench-generate`'s per-family draft defaults and option validation (`src/generate_options.c`) |
 | `make server-plan-test` | CPU checks of the [memory decisions](#memory-planning): what loads, warns or is refused at startup and on a switch, the default capacity against the earlier rule on simulated Macs, and `quench-server --plan` on synthetic checkpoints (the first two also run in `make portable-test`) |
-| `make server-queue-test` | CPU checks of the [request queue](#request-queue) (`src/server_queue.c`): arrival order within a client, turns across clients, the predicted position against the order served over 4,000 random steps, no starvation under a burst, depth and wait limits, cancellation, client identity, and threads passing through the gate (also in `make portable-test`) |
-| `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, and keep-alive comments |
+| `make server-queue-test` | CPU checks of the [request queue](#request-queue) (`src/server_queue.c`): arrival order within a client, turns across clients, the predicted position against service over 4,000 random steps each with and without background requests, no starvation under a burst, depth and wait limits, cancellation, client identity, and threads passing through the gate (also in `make portable-test`) |
+| `make mistral5-server-test PYTHON=...` | The Mistral 5 chat path through the real HTTP code with no weights and no GPU (`build/quench-server-stub`, NemoChonk's `params.json` and `tekken.json`): rendered prompts against mistral-common 2.0.0rc1 for system, two turns, every effort name and tools; refusals; parsed reasoning, content and tool calls, streamed and not; stops; switching and the prefix reuse flag. `PYTHON` needs mistral-common |
+| `quench-build gpu --consumers-paused -- build/venv/bin/python -I tests/nemochonk_server_test.py [--tts DIR]` | A private server with the primary and NemoChonk: chat, streaming, cached second turn, a tool round trip, a seeded retry, Qwen3-TTS's 503 beside it, switching back and `/health` |
+| `make server-queue-http-test` | The queue through the real HTTP path with no model and no GPU: `build/quench-server-stub` is `src/server_main.c` over a scripted engine. Checks unchanged single-client replies, order of service, health and status during a generation, a queued model load, 429 and 503 with `Retry-After`, a queued client that leaves or only closes its write side, keep-alive comments and Glimmer-only OpenCode priority |
 | `python3.15 tools/bench_fairness.py MODE --url URL --model ID` | Against an isolated server: `replies` records a fixed set of replies to compare between builds, `fairness` times a short request behind another client's burst and `/health` meanwhile, `limits` fills the queue |
 | `make server-lanes-test` | CPU concurrency tests for `src/server_lanes.c` & `src/server_media.c`: simultaneous within-budget overlap, 3-lane video eviction, solo oversize admission, keep-warm locking, base64 codec, multipart WAV parsing, and CoreGraphics I2V image normalization |
 | `make voice-lane-test` | CPU check for `build/quench_voice_lane.dylib` ABI and the Qwen3-TTS lane without a GPU (opening, voice checks, sentence splitting); pass `TTS_DIR ASR_DIR` for live Supertonic → Qwen3-ASR CPU round-trip |
@@ -556,4 +621,4 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | [`tests/adapter_switch_test.py URL`](../tests/adapter_switch_test.py) | Start an isolated server with the [switch test catalog](adapter-qualification.md#conversation-state-and-switching). Check failed requests, streamed replies, explicit selection and same-model cache reuse. |
 | `tests/server_test.py URL` | A running server: plain and streamed replies, a tool call and its follow-up turn, a stop string, errors, a client leaving mid-stream, and a 36,000-token tool-style prompt with its follow-up |
 
-The Python is the oMLX environment, which has tiktoken (`$PY` in the [M5 Max handoff](step2-handoff.md#reproduce-on-dereks-m5-max)).
+The Python is the oMLX environment, which has tiktoken (`$PY` in the [Step 2 handoff](step2-handoff.md#reproduce-the-archived-step-2-environment)).

@@ -32,6 +32,7 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 scoring](../benchmarks/qwen4-score-bands-2026-12-18.csv) | Compare the same input, cache and pair. Use `kept=1` for timing. The [protocol](memory-planning.md#bounded-index-scoring) gives build hashes and flags. | Scratch is part of the Metal allocation. Adding the two counts it twice. |
 | [Service](../benchmarks/service-2026-12-13.csv) | `final-local-long` compares #135 and #179 at 65,532 IDs. `final-comparison` compares #179 and oMLX at 65,536. Filter `eligible=1` and separate cold and warm phases. | `ttft_ms` begins at request submission. `process_first_ms` starts at launch and may refer to the greeting. |
 | [Replay](../benchmarks/replay-2026-12-13.csv) | Match the step in each sequence and check cached IDs, image hits and reply hashes. | An immediate retry and a return after other conversations exercise different state. |
 | [Decode](../benchmarks/decoding-2026-12-13.csv) | Match task, precision, head and copy policy. The 256-ID runs time 255 transitions after the first ID. | Comparing rates without matching the generated ID hashes can reward a different answer. |
@@ -39,10 +40,39 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 | [Trellis](../benchmarks/trellis-2026-12-14.csv) | Group the 128-ID runs by prompt and model. Compare DFlash2 and batched MTP output hashes with that model’s plain control. | The three models can generate different text. Metal bytes include file mappings. |
 | [Startup](../benchmarks/startup-2026-12-14.csv) | Compare open time within each adapter and KV format. Exclude priming and excessive reads. | Warm-file engine opening omits HTTP startup and tokenizer costs. |
 | [Task quality](../benchmarks/quality-2026-12-14.csv) | Group the eligible ten tasks by build and effort. Count strict passes and sum all turn times. | Three effort settings reuse the same ten tasks. Timing and correctness can move independently. |
+| [Trellis tasks](../benchmarks/trellis-tasks-2026-12-14.csv) | Compare oQ3h, oQ4h and abliterated oQ4 on the same ten low-effort tasks. | Separate strict pass rate, token count and time. |
+| [EmbeddingGemma 2](../benchmarks/embeddinggemma-2026-12-18.csv) | Compare CPU vs Neural Engine preference within scored pairs (pair 0 is cold cache). | RSS and sampled footprint exclude accelerator memory. |
+| [Gemma 4 experts](../benchmarks/gemma-experts-2026-12-18.csv) | Compare paired first-ID time and scratch per prompt length on 26B-A4B (`48ed78b` vs fused gather/GeGLU). | Exclude pair 0 warmup and thermally unstable pairs. |
+| [NemoChonk attention](../benchmarks/nemochonk-attention-2026-12-18.csv) | Compare synthetic stage wall µs/dispatch per shape and row count (1 vs 64). | Excludes projections, cache updates and full model overhead. |
+| [NemoChonk decode](../benchmarks/nemochonk-decode-2026-12-18.csv) | Compare eligible paired 96-ID runs holding `qwen35_cli` fixed across metallibs. | Pair 0 is warmup; exclude pairs with memory pressure. |
+| [Qwen3.5 attention](../benchmarks/qwen35-attention-2026-12-18.csv) | Compare `q35_attention` stage GPU/wall times per shape and head width. | Narrower heads keep the runtime loop and should sit near 1.0×. |
+| [Qwen3.5 shared decode](../benchmarks/qwen35-shared-2026-12-18.csv) | Compare paired 48-ID runs on 0.8B and 4B across prompt lengths. | Discard pairs with thermal changes or swapouts; check ID hashes. |
+| [Speed history](../benchmarks/speed-history.csv) & [Trials](../benchmarks/trials.csv) | Historical Step 2 run summaries and individual samples across the December 7 baseline. | Do not compare directly across changed thermal states or KV precisions. |
 
 Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference is six one-way flips.
 
 For the earlier [fixed-ID baseline](baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
+
+## Core AI text embedding measurements
+
+Use the [optional EmbeddingGemma 2 setup](server.md#local-text-embeddings) and its pinned Core AI checkpoint. After pausing consumers and draining the service, run the [benchmark](../tools/embed_bench.py) in an exclusive window. It takes a fresh output file.
+
+```sh
+make stage-probe build/quench_embed_lane.dylib
+quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
+  python3.15 tools/embed_bench.py "$weights" build/embed.jsonl --pairs 4
+```
+
+On December 18, 2026 the 48 GiB M5 Max ran this test on AC power with macOS 27.2.1, LiteRT-LM v0.21.0 and LiteRT 2.5.0's Apple Core AI dispatch library. [Results](../benchmarks/embeddinggemma-2026-12-18.csv) include the first pair with empty compilation caches and four scored pairs. Each run used a fresh process. The order alternated. Both processes in every scored pair had normal memory pressure, zero swapouts and nominal thermal readings.
+
+| Requested compute unit | Cached open | First call | Warm short | Warm long | Peak RSS | Sampled footprint peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU | 224 ms | 44 ms | 21.25 ms | 231.83 ms | 2,305 MiB | 258 MiB |
+| Neural Engine | 462 ms | 54 ms | 5.11 ms | 14.69 ms | 1,161 MiB | 504 MiB |
+
+The table shows medians. An empty cache took 6.34 s and 9.77 s to open respectively. Each call measured the lane's C API including tokenization and normalization to 768 dimensions. HTTP, model opening and JSON encoding are outside those call times. Each process embedded all inputs twice. The warm short value uses the median for the second pass through eight query and document pairs. The long value measures the second pass through one repeated sentence sample. Peak resident size and sampled process footprint count memory differently. Neither measures total accelerator memory.
+
+Every pass ranked each paired document first. The lowest cosine to the first Neural Engine preference run exceeded 0.9999. Repeating the same text with the same settings gave cosine above 0.9999. Core AI controls placement per operation. These measurements cover the two preferences on this encoder only.
 
 ## Fast Qwen4 accuracy traces
 
@@ -123,25 +153,7 @@ On the same M5 Max, measure base-only decoding, the prior head, and the refreshe
 
 ## Where to optimize
 
-Start with the [speedup candidates](speedup-candidates.md), the [Quench prefill profile](engine-audit.md#prefill-profile) and [tested alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace, before the native engine existed. Recheck their cost on the current precision and request before using them to predict gains.
-
-Several items in the list below now have a recorded outcome. Read the result before repeating one.
-
-| Item below | Outcome |
-| --- | --- |
-| Token-grouped 4-bit `gather_qmm` with fused SwiGLU | Done: [fused gate, up and SwiGLU](speed-experiments.md#initial-measurements-on-the-48-gib-m5-max), [row gather](adapter-qualification.md#qwen4-expert-row-gather), [narrow tiles](adapter-qualification.md#narrow-q4-expert-tiles) |
-| Last-layer prefill row pruning | Done for intermediate chunks on the DFlash2 path. No sustained speedup was established ([intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks)). |
-| Larger prefill chunks | Rejected: 4,096 rows was slower at 65,536 IDs and changed output IDs ([prefill and tool latency](adapter-qualification.md#qwen4-prefill-and-tool-latency)). |
-| MTP with three speculative tokens | Rejected: depth two is the default ([generation trials](experiments.md#qwen4-generation)). |
-| DFlash2 block drafting | Done, and the local primary uses it ([draft methods](engine-audit.md#draft-methods)). |
-| Fused Metal top-k and top-p verify sampling | Done: the batched GPU top-k path ([chat server](current-status.md#buildquench-server-chat-server)). |
-| Overlapping PLE staging beside layer 0 | Low value: about 0.2 ms of GPU work precedes the read. Concurrent row reads were done instead ([decode profile](decode-profile.md#concurrent-ple-row-reads)). |
-| Low-dispatch and fused decode launches | Low value where only dispatches are removed ([decode profile](decode-profile.md#what-this-implies)). |
-| Shared and routed MoE fusion, skinny verify products | Partly tested: [Q4 and Q8 alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the current dispatch. |
-| `MADV_WILLNEED` read-ahead | Slowed a Qwen4 model switch ([trial](adapter-qualification.md#switch-read-ahead-trial)) and was dropped for idle Qwen3-TTS requests ([pinned weights](qwen3-tts.md#idle-requests-and-pinned-weights)). `mincore()` recovery has no recorded run. |
-| NVFP4 KV as a capacity tier | Done. BF16 is the primary's default after the [precision sweep](engine-audit.md#precision-choice). |
-
-`QxA8` activations, the FP8 indexer cache, SSD KV spill, idle release and the oQ6 checks have no recorded Quench run.
+Start with the [Quench prefill profile](engine-audit.md#prefill-profile) and [tested alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace. Recheck their cost on the current precision and request before using them to predict gains.
 
 - **Long prompt.** In the earlier 64K trace, the GPU was active for about 92% of the 13.84-second first-token window, with routed experts, Gated DeltaNet, and sparse attention ahead of the embedding lookup. Target clean-room Metal 4 / MPP optimizations across all hot prefill stages: token-grouped 4-bit and **6-bit** affine `gather_qmm` with fused SwiGLU (using the router arithmetic captured in Step 0), column-first multi-row-tile walks on a fixed-width grid, tensor-unit QSA block scoring, inverse-norm hyper-connection prefill (eliminating full-stream DRAM round-trips), **last-layer prefill row pruning** (computing only KV for non-final prompt rows on layer 39), and **evenly split larger prefill chunks `C`** where tighter native scratch arenas increase tokens per expert (`C × 8 / 256`). Measure routing and scatter costs, GPU time, wired memory, and end-to-end latency at matched 16-bit/BF16 activation precision. Benchmark any register-decoded **QxA8** INT8-activation prefill mode strictly as a separate precision tier across both 4K and 64K prompts alongside quality checks.
 - **Generation.** Compare non-speculative decoding first, then measure built-in MTP (including `num_speculative_tokens = 3` and `index_share_for_mtp_iteration` parity/speedup) and optional **DFlash2** block drafting (verifying `next_layer_mix` capture acceptance rate) with matched sampling and verification settings. Report accepted output tokens per second, draft acceptance, and verify time. Test 1–2-row register column-tile GEMV, low-dispatch/fused decode launches (`M = 1..4`), skinny tensor-op verify GEMMs (`M = 9..48`), bit-identical hyper-connection dispatch reductions (folding combines into the next norm and `low` into down-projections), overlapping PLE staging beside Layer 0, 1-launch M5+ GDN verify with separate narrow 8-row vs. 16-row tree-verify kernels, single-GEMM multi-row QSA verify scoring, fused Metal top-k/top-p verify sampling, streaming token 0 before draft init, host-only rollback metadata, shared + routed MoE fusion, and multi-turn reply-state folding (GDN + PLE + QSA pending keys).
