@@ -593,7 +593,7 @@ kernel void mg15_attn_merge(device const float *parts, device B *out, MG_P,
 }
 
 // ---- MPP 16x32 causal prefill attention (D = 128, one head per SIMD group) ------
-template <bool LOCAL>
+template <bool LOCAL, bool BLOCK = false>
 inline void mg_prefill(device const B *q, device const B *k, device const B *v,
                        device B *out, constant uint *p, uint3 g, uint lane) {
   uint past = p[0], count = p[1], slots = p[2];
@@ -606,6 +606,8 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
   uint2 safe = min(row, uint2(count - 1u));
   uint2 end = past + safe + 1u;
   uint2 begin = LOCAL ? (max(end, uint2(window)) - window) : uint2(0u);
+  if (BLOCK)
+    end = uint2(past + count);
   uint limit = simd_max(max(end.x, end.y));
   uint start = LOCAL ? (max(past + first + 1u, window) - window) : 0u;
   uint channel = at.x;
@@ -761,8 +763,10 @@ kernel void mg15_softcap(device B *logits, MG_P,
 // Greedy argmax (tie-breaking to lowest token ID) in one threadgroup.
 // p: V. Grid (1, 1, 1), width 256.
 kernel void mg15_argmax(device const B *logits, device uint *token, MG_P,
-                        MG_TID, MG_SG, MG_LANE) {
+                        MG_GROUP, MG_TID, MG_SG, MG_LANE) {
   uint V = p[0];
+  logits += g.y * V;
+  token += g.y;
   float best = -INFINITY;
   uint idx = 0xffffffffu;
   for (uint i = tid; i < V; i += 256u) {
@@ -789,4 +793,99 @@ kernel void mg15_argmax(device const B *logits, device uint *token, MG_P,
     if (!lane)
       token[0] = id;
   }
+}
+
+// Verification reuses each 512-column weight strip across several token rows.
+// Keep the single-row product, offset correction and reduction order exactly.
+// All supported 30B target projection widths are multiples of 512.
+template <uint M>
+inline void mgdf_verify(device const B *x, device const uint *codes,
+                        device const half *scales, device const half *offsets,
+                        device B *y, constant uint *p, uint3 g, uint sg, uint lane) {
+  uint K = p[0], N = p[1], n = g.x * 8u + sg;
+  if (n >= N)
+    return;
+  uint groups = K >> 8;
+  device const uint *wrow = codes + ulong(n) * (K >> 3);
+  device const half *srow = scales + ulong(n) * groups;
+  device const half *orow = offsets + ulong(n) * groups;
+  float acc[M] = {};
+  for (uint g0 = 0; g0 < K; g0 += 512u) {
+    uint grp = (g0 >> 8) + (lane >> 4);
+    uint elem = g0 + lane * 16u;
+    uint2 w = *(device const uint2 *)(wrow + (elem >> 3));
+    float scale = float(srow[grp]), offset = float(orow[grp]);
+#pragma clang loop unroll(full)
+    for (uint row = 0; row < M; ++row) {
+      device const B *input = x + ulong(row) * K + elem;
+      float xsum = 0.f, qx = 0.f;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j) {
+        B4 v = *(device const B4 *)(input + j * 4u);
+#pragma clang loop unroll(full)
+        for (uint k = 0; k < 4u; ++k) {
+          uint shift = (j & 1u) * 16u + k * 4u;
+          float weight = float((w[j >> 1] >> shift) & 15u);
+          xsum += float(v[k]);
+          qx = fma(weight, float(v[k]), qx);
+        }
+      }
+      acc[row] = fma(fma(offset, xsum, qx), scale, acc[row]);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint row = 0; row < M; ++row) {
+    float v = simd_sum(acc[row]);
+    if (!lane)
+      y[row * N + n] = B(v);
+  }
+}
+
+#define MGDF_VERIFY(WIDTH)                                                    \
+  kernel void mg15_verify_##WIDTH(                                            \
+      device const B *x, device const uint *codes, device const half *s,      \
+      device const half *o, device B *y, MG_P, MG_GROUP, MG_SG, MG_LANE) {   \
+    mgdf_verify<WIDTH>(x, codes, s, o, y, p, g, sg, lane);                    \
+  }
+MGDF_VERIFY(2)
+MGDF_VERIFY(3)
+MGDF_VERIFY(4)
+MGDF_VERIFY(5)
+MGDF_VERIFY(6)
+MGDF_VERIFY(7)
+MGDF_VERIFY(8)
+#undef MGDF_VERIFY
+
+// Pack a target layer's input residual into one column group of the FC input.
+// p: H, taps, tap index. Grid: (ceil(H/256), rows, 1).
+kernel void mg15_draft_tap(device const B *src, device B *dst, MG_P,
+                          MG_GROUP, MG_TID) {
+  uint i = g.x * 256u + tid;
+  if (i < p[0])
+    dst[(g.y * p[1] + p[2]) * p[0] + i] = src[g.y * p[0] + i];
+}
+
+// Per-channel two-tap conv, with a learned correction per group of 16.
+// Both the input and output sides use deltas predicted from the normed input.
+// p: hidden, side. Grid: (hidden/256, rows, 1).
+kernel void mg15_draft_conv(device const B *x, device const B *delta,
+                            device const B *base, device B *out, MG_P,
+                            MG_GROUP, MG_TID) {
+  uint h = p[0], side = p[1], i = g.x * 256u + tid;
+  uint offset = g.y * h + i;
+  uint b = side * 2u * h + i;
+  uint d = (g.y * 4u + side * 2u) * (h / 16u) + i / 16u;
+  float total = float(x[offset]) * (float(base[b]) + float(delta[d]));
+  if (g.y)
+    total = fma(float(x[offset - h]),
+                float(base[b + h]) + float(delta[d + h / 16u]), total);
+  out[offset] = B(total);
+}
+
+// The assistant attends to the whole noisy block in a single forward pass.
+// The target's local and global kernels remain causal.
+kernel void mg15_draft_block(device const B *q, device const B *k,
+                             device const B *v, device B *out, MG_P,
+                             MG_GROUP, MG_LANE) {
+  mg_prefill<true, true>(q, k, v, out, p, g, lane);
 }

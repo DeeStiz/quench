@@ -41,7 +41,7 @@ def main():
                                     capture_output=True, timeout=15)
             assert result.returncode == 2 and b"invalid --dflash-max-rows" in result.stderr, result
     limit = ["--dflash-max-rows", "candidate=4"]
-    for bad in (["--dflash-max-rows", "4"], ["--dflash-max-rows", "unknown=4"],
+    for bad in (["--dflash-max-rows", "candidate=2"], ["--dflash-max-rows", "4"], ["--dflash-max-rows", "unknown=4"],
                 limit + limit):
         result = subprocess.run(cmd + alt + flag + bad, capture_output=True, timeout=15)
         assert result.returncode == 2 and b"--dflash-max-rows" in result.stderr.splitlines()[0]

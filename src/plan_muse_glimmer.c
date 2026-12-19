@@ -6,13 +6,13 @@
 #include "model_plan_internal.h"
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_graph.h"
+#include "muse_glimmer_draft.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 
 static int weights(const qd_plan_source *s, const qd_plan_settings *o,
                    qd_memory_plan *p, char *error, size_t size) {
-  (void)o;
   qd_bind_bytes b;
   // typed = 0 keeps fractional_q4 weight_packed/weight_scale/weight_offset
   // zero-copy even when a shard-3 tensor starts at offset % 16 == 8.
@@ -25,6 +25,22 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o,
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   p->weight_buffers = b.buffers;
+  if (o->dflash_dir) {
+    mg15_config c;
+    if (mg15_parse_config(s->directory, &c, error, size))
+      return -1;
+    qd_checkpoint *ck = mgdf_checkpoint(o->dflash_dir, &c, error, size);
+    if (!ck)
+      return -1;
+    int rc = qd_plan_bind_checkpoint(ck, QD_BACKBONE, 0, &b);
+    qd_checkpoint_close(ck);
+    if (rc) {
+      snprintf(error, size, "cannot plan Glimmer assistant weights");
+      return -1;
+    }
+    p->draft_weights = b.total;
+    p->largest_buffer = qd_max64(p->largest_buffer, b.largest);
+  }
   return 0;
 }
 
@@ -57,7 +73,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
                          : 0u);
   p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(global_kv, sliding_kv));
   // Fixed I/O buffers: io_ids, logits, token, dummy.
-  uint64_t io = qd_pg((uint64_t)chunk * 4u) + qd_pg((uint64_t)c.vocab * 2u) +
+  uint32_t verify = o->dflash_dir ? MGDF_MAX_VERIFY : 1u;
+  uint64_t io = qd_pg((uint64_t)chunk * 4u) + qd_pg((uint64_t)c.vocab * 2u * verify) +
                 qd_pg(4u) + qd_pg(64u);
   p->state += io;
 
@@ -67,6 +84,19 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
     free(g), free(ops);
     snprintf(error, size, "out of memory");
     return -1;
+  }
+  mg15_draft d = {0};
+  if (o->dflash_dir) {
+    d.slots = slots + MGDF_BLOCK;
+    g->draft = &d;
+    uint64_t taps = qd_pg((uint64_t)chunk * MGDF_TAPS * MGDF_H * 2u);
+    uint64_t layer = qd_pg((uint64_t)d.slots * MGDF_KV * 2u);
+    p->state += taps + 2ull * MGDF_LAYERS * layer + qd_pg(MGDF_BLOCK * 4u) +
+                qd_pg((verify - 1u) * MGDF_RANK * 2u) +
+                2u * qd_pg((verify - 1u) * MGDF_TOP * 4u);
+    if (cap < (uint64_t)c.sliding_window + chunk - 1u)
+      p->per_position += 2ull * MGDF_LAYERS * MGDF_KV * 2u;
+    p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(taps, layer));
   }
   g->cfg = c;
   g->capacity = cap;

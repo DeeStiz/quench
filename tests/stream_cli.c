@@ -98,7 +98,7 @@ int main(void) {
       int plain = arch == QD_ARCH_NEMOTRON_H ||
                   arch == QD_ARCH_QWEN35 || arch == QD_ARCH_GEMMA4 ||
                   arch == QD_ARCH_MISTRAL5 ||
-                  arch == QD_ARCH_MUSE_GLIMMER; // no drafts yet
+                  arch == QD_ARCH_MUSE_GLIMMER;
       json_t *ld = json_object_get(open, "loop_depth");
       if (json_is_integer(ld)) {
         char depth[16];
@@ -119,6 +119,7 @@ int main(void) {
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
           .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
+          .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
       if (arch == QD_ARCH_GEMMA4) {
         o.copy_gram =

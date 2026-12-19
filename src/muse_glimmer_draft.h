@@ -1,0 +1,50 @@
+// Optional Meta Muse Glimmer 1.5 INT4 DFlash-2 assistant.
+// The predictor has a 16-row noncausal block (one anchor and 15 mask rows).
+#ifndef QUENCH_MUSE_GLIMMER_DRAFT_H
+#define QUENCH_MUSE_GLIMMER_DRAFT_H
+
+#include "muse_glimmer_graph.h"
+
+#include <jansson.h>
+
+enum {
+  MGDF_LAYERS = 5, MGDF_TAPS = 5, MGDF_H = 6656, MGDF_FF = 19968,
+  MGDF_KV = 1024, MGDF_Q = 4096, MGDF_BLOCK = 16, MGDF_WINDOW = 2048,
+  MGDF_RANK = 256, MGDF_TOP = 16, MGDF_VOCAB = 202048, MGDF_MASK = 201818,
+  MGDF_CONV = 4 * (MGDF_H / 16), MGDF_MAX_VERIFY = 8
+};
+
+typedef struct {
+  uint32_t projection, base;
+} mgdf_conv;
+
+typedef struct {
+  mg15_q4 q, k, v, o, gate, up, down;
+  uint32_t in_norm, mid_norm, q_norm, k_norm;
+  mgdf_conv attn_conv, mlp_conv;
+  uint32_t kc, vc;
+} mgdf_layer;
+
+typedef struct mg15_draft {
+  // Weight handles.
+  mg15_q4 fc;
+  uint32_t hidden_norm, norm, hidden_projection, predecessor, successor;
+  mgdf_layer layer[MGDF_LAYERS];
+  // Workspace shared across calls. The tap matrix is row-major [M, 5 * H].
+  uint32_t taps, ids, proj, top_ids, top_logits, slots, verify_rows;
+} mg15_draft;
+
+// Decide how much of a deterministic proposal to verify. The target has
+// not drawn any tokens for these slots. Index zero is the first proposal.
+uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit);
+
+typedef uint32_t (*mgdf_resolver)(void *context, const char *key);
+int mgdf_config(const json_t *root, char *error, size_t size);
+int mgdf_tensors(const qd_checkpoint *ck, mg15_draft *d, mgdf_resolver resolve,
+                 void *context, char *error, size_t size);
+qd_checkpoint *mgdf_checkpoint(const char *directory, const mg15_config *target,
+                               char *error, size_t size);
+const char *const *mgdf_ops_kernels(uint32_t *count);
+int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
+               uint32_t max_ops, uint32_t *count);
+#endif

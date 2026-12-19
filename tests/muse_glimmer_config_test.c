@@ -1,6 +1,7 @@
 // Unit tests for Muse Glimmer 1.5 config parser, tensor checker, and graph
 // scratch/barrier builder (CPU only, no GPU or model weights needed).
 #include "../src/muse_glimmer_config.h"
+#include "../src/muse_glimmer_draft.h"
 #include "../src/muse_glimmer_graph.h"
 
 #include <assert.h>
@@ -147,6 +148,88 @@ static void write_synthetic_shard(const char *dir, int align_pad_bytes) {
   assert(!fclose(f));
 }
 
+// Exercise the assistant and target graphs with production dimensions and
+// counting handles. These tests require neither the weights nor Metal.
+static void test_assistant(qd_op *ops, uint8_t *plan) {
+  char err[256];
+  json_t *root = json_loads(
+      "{\"architectures\":[\"DFlash2DraftModel\"],\"model_type\":\"qwen3\","
+      "\"hidden_size\":6656,\"intermediate_size\":19968,\"vocab_size\":202048,"
+      "\"num_hidden_layers\":5,\"num_attention_heads\":32,\"num_key_value_heads\":8,"
+      "\"head_dim\":128,\"rms_norm_eps\":1e-5,\"hidden_act\":\"silu\","
+      "\"rope_parameters\":{\"rope_theta\":500000,\"rope_type\":\"default\"},"
+      "\"attention_bias\":false,\"tie_word_embeddings\":false,\"is_causal\":false,"
+      "\"dtype\":\"bfloat16\",\"num_target_layers\":52,\"max_position_embeddings\":1048576,"
+      "\"sliding_window\":2048,\"use_sliding_window\":true,\"max_window_layers\":5,"
+      "\"layer_types\":[\"sliding_attention\",\"sliding_attention\",\"sliding_attention\","
+      "\"sliding_attention\",\"sliding_attention\"],"
+      "\"dflash_config\":{\"target_layer_ids\":[1,13,25,37,49],\"block_size\":16,"
+      "\"mask_token_id\":201818,\"conv_kernel_size\":2,\"conv_group_size\":16,"
+      "\"selector_rank\":256,\"selector_top_k\":16},"
+      "\"quantization_config\":{\"quant_method\":\"fractional_q4\","
+      "\"format\":\"packed\",\"bits\":4,\"group_size\":256}}", 0, NULL);
+  assert(root && !mgdf_config(root, err, sizeof err));
+  json_t *cfg = json_object_get(root, "dflash_config");
+  assert(!json_object_set_new(cfg, "block_size", json_integer(8)));
+  assert(mgdf_config(root, err, sizeof err) && strstr(err, "block_size"));
+  assert(!json_object_set_new(cfg, "block_size", json_integer(16)));
+  assert(!json_array_set_new(json_object_get(cfg, "target_layer_ids"), 3, json_integer(36)));
+  assert(mgdf_config(root, err, sizeof err) && strstr(err, "target_layer_ids"));
+  json_decref(root);
+  assert(mgdf_config(NULL, err, sizeof err));
+
+  float confident[] = {1, 1, 1, 1, 1, 1, 1};
+  float uncertain[] = {0.2f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+  float mixed[] = {1, 1, 1, 0, 1, 1, 1};
+  for (uint32_t n = 1; n <= MGDF_MAX_VERIFY; ++n) {
+    assert(mgdf_verify_rows(confident, n) == n);
+    assert(mgdf_verify_rows(uncertain, n) == (n < 2u ? n : 2u));
+    assert(mgdf_verify_rows(mixed, n) == (n < 4u ? n : 4u));
+  }
+  mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
+  mg15_graph g = {.capacity = 65536, .draft = &d};
+  g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
+                         .intermediate = MGDF_FF, .heads = 32, .kv_heads = 2,
+                         .head_dim = 128, .sliding_window = MGDF_WINDOW};
+  for (uint32_t i = 0; i < g.cfg.layers; ++i) {
+    g.cfg.is_sliding[i] = i % 4 != 3;
+    g.layers[i].slots = g.cfg.is_sliding[i] ? 4095 : g.capacity;
+  }
+  int next = 1;
+  g.scratch = (qd_scratch_pool){.context = &next, .create = count_alloc, .lowest_handle = 1};
+  assert(!mg15_graph_prime(&g, 2048u, ops, MG15_MAX_OPS));
+  uint64_t primed = g.scratch.bytes;
+  assert(primed > 0);
+  uint32_t n = 0;
+  for (uint32_t rows = 2; rows <= MGDF_MAX_VERIFY; ++rows) {
+    assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan));
+    uint32_t taps = 0, head = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!strcmp(ops[i].kernel, "mg15_draft_tap")) {
+        assert(ops[i].params[2] == taps && ops[i].groups[1] == rows);
+        ++taps;
+      }
+      if (!strcmp(ops[i].kernel, "mg15_argmax")) {
+        assert(ops[i].groups[1] == rows);
+        ++head;
+      }
+    }
+    assert(taps == MGDF_TAPS && head == 1);
+    assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan));
+    assert(!strcmp(ops[n - 1].kernel, "vocab_topk_pass2_16"));
+    assert(ops[n - 1].groups[1] == rows - 1u && g.scratch.bytes == primed);
+  }
+  assert(mgdf_graph(&g, 0, 0, ops, MG15_MAX_OPS, &n));
+  assert(mgdf_graph(&g, 0, MGDF_MAX_VERIFY, ops, MG15_MAX_OPS, &n));
+  assert(mg15_graph_build(&g, 0, MGDF_MAX_VERIFY + 1, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  g.draft = NULL;
+  assert(mg15_graph_build(&g, 0, 2, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
+  qd_scratch_free(&g.scratch);
+}
+
+
 int main(void) {
   const char *tmp = getenv("TMPDIR");
   char dir[1024];
@@ -278,6 +361,7 @@ int main(void) {
   }
   assert(local == 1 && global == 1);
   qd_scratch_free(&g.scratch);
+  test_assistant(ops, plan);
   free(ops);
   free(plan);
   char rm[1100];

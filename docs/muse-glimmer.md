@@ -20,6 +20,59 @@ capacity on your hardware before increasing it. Set `--early-prefix-mark`
 and `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to keep up to 2 GiB of Glimmer
 snapshots in host memory. Leave prefix reuse enabled.
 
+## Native DFlash-2
+
+Use Meta's `Muse-Glimmer-1.5-30B-INT4-assistant` with the matching 30B INT4
+target. Leave the assistant out for plain decoding. The assistant needs its
+own model directory, including the original config, index and packed shards.
+
+```sh
+MODEL="$HOME/models/Muse-Glimmer-1.5-30B-INT4"
+DRAFT="$MODEL-assistant"
+build/quench check "$MODEL" --capacity 131072 --chunk 2048 --dflash "$DRAFT" --json
+```
+
+In a coordinated GPU window, add `--dflash "$DRAFT" --dflash-max-rows 4`
+to the primary server or fixed-token command. For an alternate registered
+as `glimmer`, use `--alt-dflash "glimmer=$DRAFT" --dflash-max-rows glimmer=4`.
+Keep BF16 KV and send `reasoning_effort: "xhigh"` as usual. Check
+`quench.draft_mode` on the active model and the server log's accepted and
+proposed counts. Changing models releases the current engine and snapshots.
+
+The five-layer assistant reads the residual entering layers 1, 13, 25, 37
+and 49. It projects them into its own sliding KV rings and uses the target's
+embedding and vocabulary weights. A noncausal 16-row block predicts from
+the pending token and 15 masks. The bilinear selector scores 16 candidates
+per requested slot using a rank-256 projection.
+
+The target verifies 2–8 rows including the pending token. The row limit
+defaults to 8. The scheduler uses the estimated probability of reaching
+each row and a measured block-cost slope. It shortens uncertain proposals,
+respects the remaining output and chunk limits and splits before an attention
+partition changes. A single row falls back to plain decoding.
+
+The selector is greedy. Only the target consumes random numbers, one draw
+per emitted ID. On a mismatch the sampled ID becomes the next pending token.
+Later verified rows remain outside the live history. The ring high-water
+mark still accounts for those writes. Snapshots include the assistant rings
+and keep their 16 disposable positions separate from live history. Elevated
+host pressure drops inactive snapshots and suspends new ones at the next
+pressure check. The active conversation and its saved prompt scores remain.
+
+Run `make portable-test` and build the server, `build/chat_cli`,
+`build/stream_cli` and `build/stages.metallib`. In an exclusive GPU window
+use the project interpreter to run the following checks.
+
+- `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 7 8`
+  compares complete outputs and final BF16 logits across greedy, sampled,
+  interrupted, retried, evicted and restored turns.
+- `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
+  primary to an assisted alternate. It compares xhigh reasoning, streamed
+  function arguments, the answer after tool feedback and usage.
+- For an [OpenCode replay](#opencode-replay) use
+  `--follow-output --dflash "$DRAFT" --dflash-max-rows 5` and compare the
+  unmodified target draws with the plain run.
+
 ## Checkpoint format (`fractional_q4`)
 
 - Backbone weights (`model.language_model.*` and `lm_head.*`, 13.38 GiB across shards 1–3) use `fractional_q4`:
@@ -39,6 +92,7 @@ snapshots in host memory. Leave prefix reuse enabled.
 | `src/muse_glimmer_graph.{h,c}` | Metal-free forward graph builder on `qd_scratch_pool`, shared with the planner; registers `mg15_*` kernel signatures (`byte_reads` marks mapped weight slots including `mg15_norm_rope` slot 1). |
 | `src/muse_glimmer.metal` | `mg15_q4_embed`, `mg15_q4_matvec_m1`, `mg15_q4_matvec`, double-buffered `64×64` MPP `mg15_q4_staged`, fused `mg15_q4_swiglu`, `mg15_norm_rope`, `mg15_kv_append`, GQA-grouped `mg15_local_gqa_parts`/`mg15_global_gqa_parts`/`mg15_attn_merge`, barrier-free `16×32` MPP `mg15_prefill_local`/`mg15_prefill_global`, `mg15_attn_gate`, `mg15_swiglu`, `mg15_residual_add`, `mg15_copy_row`, `mg15_softcap`, `mg15_argmax`. |
 | `src/muse_glimmer.c` | Token engine adapter (`qd_muse_glimmer_adapter_ops`): greedy generation, `qs_sampler` sampling, exact retry and ring-safe live prefix reuse, optional residual taps. |
+| `src/muse_glimmer_draft.{h,c}` | Validates the packed assistant and selects a verification width. The graph builder emits its taps and predictions. |
 | `src/muse_glimmer_park.{h,c}` | Bounded host snapshots of histories, prompt scores, global KV, local rings and their write positions. |
 | `src/chat_muse_glimmer.c` | `chat_template.jinja` renderer (system prompt, `Reasoning strength` rewrite, escaping, tool schemas with `additionalProperties: false`, namespaces/deferred tools, ATEM tool history, `<tool_output>`) and streaming parser (`to=self` reasoning, `to=commentary`/`to=user` content, `to=<tool>` ATEM XML calls). Rejects `enable_thinking=false` and image/video parts in text-only v1; omits `Current date:` (deterministic prefix reuse) and `response_format: json_schema` in v1. |
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
@@ -80,7 +134,6 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 
 ## Remaining work / follow-ups
 
-- **DFlash-2 speculative decoding:** `meta-models/Muse-Glimmer-1.5-30B-INT4-assistant` (1.75 GB, 5 layers, `block_size=16`, `fractional_q4` gs=256) uses the same bilinear candidate selector family as Qwen4 DFlash-2 and could push decode well past plain memory-bandwidth speed (~40 tok/s ceiling on M5 Max).
 - **Hybrid Q4 global KV cache:** implementing the trained `fractional_q4` `group_size=32` KV cache for the 13 global layers (leaving the 39 sliding layers BF16) would match `qat_quantization_spec.json` and enable 262K–1M contexts in minimal memory.
 - **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
 - **Dynamic INT8 activation quantization:** evaluate W4A16 vs per-token symmetric INT8 activations per `qat_quantization_spec.json` on a larger perplexity/task suite.
@@ -301,3 +354,95 @@ IDs matched. The cumulative times to first ID were 70.96, 70.53, 74.95 and
 All six processes reported fair thermal state, normal pressure and no
 additional swapouts. The repeatable benefit here was the 28% reduction in
 scratch memory at 131,072 capacity.
+
+A separate chunk sweep used all 42,912 IDs from the second original
+OpenCode prompt followed by 22,624 IDs from a different OpenCode request.
+Each fresh process prefetched the same sequence incrementally, retained
+the entire preceding input and drew one ID per checkpoint, then 32 at
+65,536. All 36 draws matched. The table gives cumulative tokens per
+second through each length using the sum of times to first ID.
+
+| Chunk, in run order | 2,048 | 8,192 | 16,384 | 32,768 | 65,536 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 701 | 673 | 661 | 641 | 590 |
+| 1,024 | 705 | 687 | 672 | 630 | 567 |
+| 512 | 1,097 | 786 | 683 | 621 | 557 |
+| 2,048 repeat | 1,115 | 686 | 596 | 546 | 514 |
+
+The spread across the two 2,048 runs exceeded the differences between
+chunk sizes at 65,536. The thermal state stayed fair and the swapout count
+was unchanged. Keep the existing default. This sweep did not establish a
+faster universal chunk size.
+
+### Sizing the DFlash-2 target batch
+
+The target revision above used assistant revision
+`1966a87abdb368b106ae19d1382667ecf6d0b928`. An exploratory fixed-width
+build followed all 375 recorded IDs on the first OpenCode turn. Every
+target draw matched the plain reference. The assistant always processed
+the complete 16-row noncausal block. The table varies how much of that
+block the target verified. The 16-row verification variant was a probe.
+
+| Target width | Accepted / proposed | Emitted IDs per block | Median block time | Decode IDs/s |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 166 / 208 | 1.80 | 59.7 ms | 30.8 |
+| 4 | 232 / 426 | 2.63 | 86.6 ms | 30.5 |
+| 8 | 260 / 798 | 3.28 | 156.0 ms | 21.1 |
+| 16 | 272 / 1,515 | 3.67 | 304.3 ms | 12.1 |
+
+At width four, 104 of 109 tool positions reached before the first
+mismatch in each block matched, compared with 88 of 161 reasoning
+positions. Counting every proposed slot, including those discarded after
+a mismatch, gives denominators of 116 and 252 respectively. These
+measurements motivated shortening blocks based on selector confidence.
+
+### Checking the assisted path on OpenCode
+
+An M5 Max with 48 GiB ran the same 12 post-hook xhigh prompts described
+above. Each fresh process replayed the complete 5,089 recorded IDs using
+`--follow-output`, BF16 KV, 131,072 positions, 2,048-row chunks, the early
+prefix mark and a 2 GiB snapshot limit. The target drew with temperature
+1, top-p 0.95, top-k 64 and the same per-turn seeds. Check both the
+draws **before** feeding back the recorded IDs and the reused lengths.
+The original session's sampling state is unknown. Following the recorded
+path lets us measure exactly its mix of reasoning, prose and tool calls.
+It does not show that a fresh conversation will take the same path.
+
+A separate 4,160-position GPU test compared all 316 transitions per cap
+from 2 through 8 with plain decoding, including the last 202,048 BF16
+scores of each turn. All matched. The test crossed short-context partition
+changes and ring wrap and included an interruption, exact retry, parked
+restore, presence penalty, greedy outputs and sampled outputs. Five was
+the fastest cap in that short test, at 39.52 decode IDs/s. The assisted
+memory plan for the full replay was 18,494,636,032 bytes, including
+1,750,745,088 assistant weight bytes and 246,448,128 scratch bytes.
+Host snapshots have a separate budget.
+
+The table compares adaptive verification capped at five against an
+experimental build verifying four rows whenever possible, in ABBA order.
+The plain run is a separate reference. Times sum model requests, excluding
+OpenCode, tools and model load. Decode rate excludes each turn's first ID.
+
+| Run | Sum to first ID (s) | Decode (s) | Decode IDs/s | Total (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Plain reference | 59.23 | 220.31 | 23.04 | 279.58 |
+| Adaptive, cap 5 | 67.63 | 180.19 | 28.18 | 247.86 |
+| Fixed 4 | 72.80 | 206.02 | 24.64 | 278.87 |
+| Fixed 4 | 74.40 | 206.25 | 24.62 | 280.69 |
+| Adaptive, cap 5 | 75.26 | 188.79 | 26.89 | 264.09 |
+
+All four runs matched all 5,089 target draws and all 12 reused lengths.
+The adaptive pair averaged 184.49 s in decode and 255.98 s overall,
+versus 206.14 and 279.78 s for the fixed pair. Projecting assistant
+features during prefill adds cost. Time to first reasoning on the two
+adaptive runs was 24.28 and 26.64 s, to first tool 32.00 and 34.64 s,
+and to first answer text 217.78 and 233.05 s. Thermal state was fair,
+pressure normal, and swapouts unchanged. Peak process footprint reached
+3,433,417,344 bytes, excluding separately mapped weights.
+
+Adaptive verification accepted 3,179 of 4,594 proposals. Fixed width
+accepted 3,115 of 5,866. An adaptive block commits 2.67 inputs on average.
+Counting only slots reached before rejection gives 1,219 / 1,870 matches
+in reasoning, 1,198 / 1,253 in tool calls, 540 / 661 in the answer,
+51 / 78 in progress messages and 171 / 177 in protocol spans. This trace
+has no separate fenced-code sample.

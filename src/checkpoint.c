@@ -25,6 +25,7 @@ struct qd_checkpoint {
 typedef struct {
   char *error;
   size_t size;
+  int draft;
   int consolidated; // Mistral consolidated names (consolidated.safetensors.index.json)
 } context;
 
@@ -151,6 +152,8 @@ static int ngram_table(const char *name) {
 }
 
 static int classify(context *x, const char *name) {
+  if (x->draft)
+    return QD_BACKBONE;
   if (x->consolidated)
     return classify_consolidated(x, name);
   if (!strncmp(name, "language_model.", sizeof "language_model." - 1))
@@ -462,9 +465,9 @@ static int index_shards(context *x, qd_checkpoint *c, json_t *map) {
   return status;
 }
 
-qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
-                                  size_t error_size) {
-  context x = {error, error_size, 0};
+static qd_checkpoint *open_index(const char *directory, char *error,
+                                 size_t error_size, int draft) {
+  context x = {.error = error, .size = error_size, .draft = draft};
   if (error_size)
     error[0] = 0;
   qd_checkpoint *c = calloc(1, sizeof *c);
@@ -528,9 +531,19 @@ qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
   return c;
 }
 
+qd_checkpoint *qd_checkpoint_open(const char *directory, char *error,
+                                  size_t error_size) {
+  return open_index(directory, error, error_size, 0);
+}
+
+qd_checkpoint *qd_checkpoint_open_draft(const char *directory, char *error,
+                                        size_t error_size) {
+  return open_index(directory, error, error_size, 1);
+}
+
 qd_checkpoint *qd_checkpoint_open_single(const char *directory, char *error,
                                          size_t error_size) {
-  context x = {error, error_size, 0};
+  context x = {.error = error, .size = error_size};
   if (error_size)
     error[0] = 0;
   const char *name = "model.safetensors";

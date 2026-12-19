@@ -103,7 +103,7 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [Qwen4 adapter](docs/qwen4.md), [dimensions](docs/qwen4-dimensions.md), [Swift](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [tuning](docs/tuning.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference and calibration |
 | [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking and integration points |
 | [Mistral 5 NemoChonk](docs/nemochonk.md) | Consolidated reader, tekken tokenizer, v15 chat, oracle, requantisation study, converter, engine, sparse attention and server path |
-| [Muse Glimmer 1.5](docs/muse-glimmer.md) | Native `fractional_q4` INT4 adapter, `o200k_base` `ignore_merges` tokenizer, ATEM tool/reasoning chat template and parity checks |
+| [Muse Glimmer 1.5](docs/muse-glimmer.md) | Native `fractional_q4` INT4 adapter, `o200k_base` `ignore_merges` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and parity checks |
 | [Sabi-Noema 1.5](docs/sabi.md) | Qwen3.5 LoopRes adapter, checkpoint packing and verification |
 | [Nemotron Decision](docs/decision.md) | Nemotron 3.5 Decision 8B NVFP4 System One CLI and `/v1/systemone` endpoint |
 | [Quench 3D](docs/studio.md) | Native macOS app for Sandflow Dust 9B generation and sandboxed Blender Sand3D builds |

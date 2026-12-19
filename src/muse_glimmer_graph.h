@@ -14,6 +14,7 @@
 
 enum {
   MG15_MAX_OPS = 2048,
+  MG15_VERIFY = 2, // Compute target logits for every verification input.
   MG15_ARGMAX_SPAN = 4096,
   MG15_NORM_OFFSET = 1u,    // (1 + w) centered RMSNorm
   MG15_NORM_NO_WEIGHT = 2u, // weightless RMSNorm (qk_norm, embed_norm)
@@ -42,6 +43,7 @@ typedef struct {
   // Optional debug tap buffer (0 = disabled): [layers, hidden] BF16 storing
   // the residual stream of the last row after each decoder layer.
   uint32_t tap;
+  struct mg15_draft *draft;
   mg15_layer_handles layers[MG15_MAX_LAYERS];
   qd_scratch_pool scratch;
   char error[512];

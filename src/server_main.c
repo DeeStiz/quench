@@ -3764,11 +3764,11 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < limit_count; ++i) {
     const char *arg = row_limits[i], *eq = strchr(arg, '=');
     const char *n = eq ? eq + 1 : arg;
-    if (n[0] < '3' || n[0] > '8' || n[1])
-      return usage_exit("invalid --dflash-max-rows (3 to 8)");
+    if (n[0] < '2' || n[0] > '8' || n[1])
+      return usage_exit("invalid --dflash-max-rows (2 to 8, minimum 3 for Qwen4)");
     model_slot *m = eq ? named_slot(&cfg, arg, (size_t)(eq - arg)) : cfg.models;
     if (!m || !m->dflash[0] || m->dflash_max_rows)
-      return usage_exit("--dflash-max-rows requires a unique DFlash2 model");
+      return usage_exit("invalid --dflash-max-rows (requires a unique DFlash2 model)");
     m->dflash_max_rows = (uint32_t)(n[0] - '0');
   }
   if (!cfg.plan_only && (cfg.plan_memory_gib > 0 || cfg.plan_gpu_family))
@@ -3808,6 +3808,8 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < cfg.model_count; ++i) {
     model_slot *slot = &cfg.models[i];
     slot->arch = qd_detect_arch(slot->dir, error, sizeof error);
+    if (slot->dflash_max_rows == 2 && slot->arch != QD_ARCH_MUSE_GLIMMER)
+      return usage_exit("invalid --dflash-max-rows (minimum 3 outside Muse Glimmer)");
     if (i && slot->arch == QD_ARCH_UNKNOWN && decision_is_checkpoint(slot->dir))
       return usage_exit("register Nemotron Decision with --decision-model");
     if (i && slot->arch == QD_ARCH_UNKNOWN)
@@ -3815,7 +3817,7 @@ int main(int argc, char **argv) {
                       "detected: %s\n", slot->name, error);
     const qd_provider_policy *pol = qd_provider_policy_for_arch(slot->arch);
     if (i && slot->dflash[0] && !qd_policy_has(pol, QD_CAP_DFLASH))
-      return usage_exit("--alt-dflash requires an alternate whose family supports DFlash2 (Qwen4)");
+      return usage_exit("--alt-dflash requires an alternate whose family supports DFlash2 (Qwen4 or Muse Glimmer)");
     if (slot->arch != QD_ARCH_UNKNOWN) {
       if (pol->reject_loop_sidecar) {
         char loop[4096];

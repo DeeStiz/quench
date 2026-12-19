@@ -40,9 +40,9 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
 | `--api-key KEY`, `--api-key-file PATH` | none | Require `Authorization: Bearer KEY` |
 | `--capacity [NAME=]N` | [Automatic per model](tuning.md#context-capacity) | Context positions, prompt plus output, up to 131,200 |
-| `--dflash DIR` | off | Use DFlash2 in place of MTP for the primary Qwen4 model only |
-| `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 alternate, by its exact model ID. Order is independent of `--alt-model`. |
-| `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
+| `--dflash DIR` | off | Use a matching DFlash2 assistant for the primary Qwen4 or [Muse Glimmer](muse-glimmer.md#native-dflash-2) model |
+| `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4 or Muse Glimmer alternate, by its exact model ID. Order is independent of `--alt-model`. |
+| `--dflash-max-rows [NAME=]N` | 8 | Limit DFlash2 target verification to 3–8 rows for Qwen4 or 2–8 for Muse Glimmer, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |

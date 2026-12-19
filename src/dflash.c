@@ -328,14 +328,22 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
                       uint32_t topk_stride, const uint16_t *proj_h, int greedy,
                       float temperature, const float *uniforms,
                       uint32_t *draft_ids, float *q_probs, float *slot_conf) {
-  const uint32_t vocab = df->vocab_size;
-  const uint16_t *pred_cb = df->pred_cb;
-  const uint16_t *succ_cb = df->succ_cb;
+  qd_dflash_walk(df->vocab_size, df->pred_cb, df->succ_cb, QD_DFLASH_SLOTS,
+                 anchor_id, cand_ids, unary_logits, topk_stride, proj_h, greedy,
+                 temperature, uniforms, draft_ids, q_probs, slot_conf);
+}
+
+void qd_dflash_walk(uint32_t vocab, const uint16_t *pred_cb, const uint16_t *succ_cb,
+                    uint32_t slots, uint32_t anchor_id, const uint32_t *cand_ids,
+                    const float *unary_logits, uint32_t topk_stride,
+                    const uint16_t *proj_h, int greedy, float temperature,
+                    const float *uniforms, uint32_t *draft_ids, float *q_probs,
+                    float *slot_conf) {
   uint32_t prev_tok = anchor_id < vocab ? anchor_id : 0u;
   float prod[QD_DFLASH_RANK];
   float scores[QD_DFLASH_TOPK];
 
-  for (uint32_t slot = 0; slot < QD_DFLASH_SLOTS; ++slot) {
+  for (uint32_t slot = 0; slot < slots; ++slot) {
     const uint16_t *arow = pred_cb + (size_t)prev_tok * QD_DFLASH_RANK;
     const uint16_t *hrow = proj_h + (size_t)slot * QD_DFLASH_RANK;
     for (uint32_t r = 0; r < QD_DFLASH_RANK; ++r)

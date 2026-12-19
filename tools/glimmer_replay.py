@@ -72,6 +72,8 @@ def main():
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--park", type=int, default=8)
     parser.add_argument("--park-gib", type=int, default=2)
+    parser.add_argument("--dflash", type=Path)
+    parser.add_argument("--dflash-max-rows", type=int, choices=range(2, 9))
     parser.add_argument("--early-mark", action="store_true")
     parser.add_argument("--compact-tools", action="store_true")
     parser.add_argument("--render-only", action="store_true")
@@ -109,6 +111,10 @@ def main():
     opts = dict(model=str(args.model), metallib=str(args.build / "stages.metallib"),
                 capacity=args.capacity, chunk=args.chunk, park=args.park,
                 park_bytes=args.park_gib * 2**30)
+    if args.dflash_max_rows and not args.dflash:
+        parser.error("--dflash-max-rows requires --dflash")
+    if args.dflash:
+        opts.update(dflash=str(args.dflash), dflash_max_rows=args.dflash_max_rows or 8)
     wait_for_idle_memory()
     with subprocess.Popen([args.build / "stream_cli"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as engine:

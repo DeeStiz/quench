@@ -61,6 +61,14 @@ void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
                       float temperature, const float *uniforms,
                       uint32_t *draft_ids, float *q_probs, float *slot_conf);
 
+// Same selector on explicit rank-256 codebooks and a variable slot count.
+void qd_dflash_walk(uint32_t vocab, const uint16_t *pred_cb, const uint16_t *succ_cb,
+                    uint32_t slots, uint32_t anchor_id, const uint32_t *cand_ids,
+                    const float *unary_logits, uint32_t topk_stride,
+                    const uint16_t *proj_h, int greedy, float temperature,
+                    const float *uniforms, uint32_t *draft_ids, float *q_probs,
+                    float *slot_conf);
+
 // Choose the throughput-maximizing verify row count R in [3, max_rows] from
 // per-slot T=1 confidence estimates (slot_conf[0..6]). pre_rows is the
 // pre-encoded row count in slot 1 (receives hysteresis against re-encoding).
