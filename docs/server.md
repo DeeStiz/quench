@@ -47,6 +47,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
+| `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](#idle-wake-up). Use 0 to turn it off |
 | `--defer-opencode-background` | off | Let foreground requests pass queued OpenCode titles and checkpoints for a named Glimmer model. See [request queue](#request-queue) |
 | `--queue-depth N` | 64 | Chat and model-load requests that may wait for the engine in the [request queue](#request-queue), 0–256. One more is refused with HTTP 429 |
@@ -286,6 +287,12 @@ checkpoints a complete chunk at or before position 12,288 in a cold prompt.
 It shares the per-model parking budget with displaced conversations.
 Use `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to allow up to 2 GiB for these
 snapshots. Quench keeps on generating if there is no room for one.
+
+For a trusted single-user installation only, [Glimmer restart
+checkpoints](muse-glimmer.md#restart-checkpoints) can also keep aligned
+cold prefixes across reloads. This requires both disk options, early
+marks, reuse and host parking. It writes unencrypted prompt data. The
+default uses memory only.
 
 With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
 

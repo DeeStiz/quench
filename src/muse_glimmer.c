@@ -78,6 +78,7 @@ typedef struct {
   uint32_t chunk;
   mg15_state state;
   mg15_park *park;
+  mg15_prefix disk;
   uint32_t tap_buf;
   int opened, failed;
   double bind_s, prewarm_s, gpu_seconds;
@@ -494,6 +495,19 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       if (mark >= 8192u && reused < 2048u)
         early = reused + (2048u - reused + e->chunk - 1u) / e->chunk * e->chunk;
     }
+    // Only persist standard, aligned cold prefixes. A nonempty live
+    // or parked match keeps its own chunk boundaries and arithmetic.
+    const mg15_prefix *disk =
+        !reused && mark && !e->g.tap && e->disk.store ? &e->disk : NULL;
+    if (disk) {
+      double tp = now();
+      pos = mg15_park_resume(e->park, disk, &e->state, q->ids, mark, e->chunk);
+      if (pos) {
+        r->reused = r->shared = pos;
+        r->reuse_source = QD_REUSE_PREFIX_DISK;
+      }
+      r->park_s += now() - tp;
+    }
     while (pos < q->count) {
       uint32_t left = q->count - pos;
       uint32_t step = left < e->chunk ? left : e->chunk;
@@ -518,7 +532,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
         check_pressure(e->park);
       if (pos == mark || pos == early) {
         double tp = now();
-        mg15_park_mark(e->park, &e->state, pos == early);
+        mg15_park_mark(e->park, &e->state, pos == early, disk);
         r->park_s += now() - tp;
       }
       if (q->prefill_progress && q->prefill_progress(q->context, pos, q->count))
@@ -669,6 +683,7 @@ static void mg15_close(qd_adapter *a) {
   mg15_engine *e = (mg15_engine *)a;
   if (!e)
     return;
+  mg15_prefix_close(&e->disk);
   mg15_park_close(e->park);
   qs_close(e->sampler);
   qd_weights_free(e->draft_weights);
@@ -713,6 +728,21 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   e->g.scratch.lowest_handle = 1;
   e->g.scratch.limit =
       options->scratch_limit ? options->scratch_limit : QD_ENGINE_SCRATCH_LIMIT;
+
+  int disk = options->glimmer_prefix_dir && *options->glimmer_prefix_dir;
+  if (disk != !!options->glimmer_prefix_bytes ||
+      (disk && (!options->park_count || !options->park_bytes))) {
+    fail_msg(error, error_size, "Glimmer disk prefix reuse requires a directory, "
+             "a disk budget and host parking");
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
+  if (disk && mg15_prefix_key(directory, options->dflash_dir, metallib,
+                              options->capacity, options->chunk, e->disk.key)) {
+    fail_msg(error, error_size, "cannot identify files for Glimmer disk prefix reuse");
+    mg15_close((qd_adapter *)e);
+    return NULL;
+  }
 
   if (mg15_parse_config(directory, &e->g.cfg, e->g.error, sizeof e->g.error) ||
       mg15_validate_checkpoint(directory, e->g.error, sizeof e->g.error)) {
@@ -764,6 +794,21 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->park = mg15_park_open(&e->g, stage_data, options->park_count, options->park_bytes);
+  if (disk) {
+    uint8_t key[32];
+    if (!e->park || mg15_prefix_key(directory, options->dflash_dir, metallib,
+                                     options->capacity, options->chunk, key) ||
+        memcmp(key, e->disk.key, sizeof key)) {
+      fail_msg(error, error_size, "cannot establish a stable Glimmer prefix cache");
+      mg15_close((qd_adapter *)e);
+      return NULL;
+    }
+    if (mg15_prefix_open(&e->disk, options->glimmer_prefix_dir,
+                         options->glimmer_prefix_bytes, error, error_size)) {
+      mg15_close((qd_adapter *)e);
+      return NULL;
+    }
+  }
   e->bind_s = now() - t0;
 
   if (mg15_graph_prime(&e->g, e->chunk, e->ops, MG15_MAX_OPS)) {

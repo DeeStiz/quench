@@ -71,6 +71,12 @@ static void test_sha256(void) {
   hex(d, s);
   assert(!strcmp(s, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
 
+  static char a[1000000];
+  memset(a, 'a', sizeof a);
+  qp_sha256(a, sizeof a, d);
+  hex(d, s);
+  assert(!strcmp(s, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+
   qp_sha256("abc", 3, d);
   hex(d, s);
   assert(!strcmp(s, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));

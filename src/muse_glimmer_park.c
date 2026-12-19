@@ -1,6 +1,7 @@
 #include "muse_glimmer_park.h"
 #include "muse_glimmer_draft.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -176,12 +177,12 @@ static int can_restore_shallow(const mg15_park *p, const mg15_state *live,
   return incoming <= spare;
 }
 
-static void save(mg15_park *p, mg15_state *live, snapshot_kind type) {
+static snapshot *save(mg15_park *p, mg15_state *live, snapshot_kind type) {
   if (!p || p->suspended || live->valid < MIN_HISTORY)
-    return;
+    return NULL;
   uint64_t bytes = state_bytes(p, live);
   if (bytes > p->limit || bytes > SIZE_MAX)
-    return;
+    return NULL;
   for (uint32_t i = 0; i < p->count; ++i) {
     const mg15_state *s = &p->slots[i].state;
     if (s->valid == live->valid &&
@@ -189,7 +190,7 @@ static void save(mg15_park *p, mg15_state *live, snapshot_kind type) {
       if (type != MG_CHAT) {
         if (type == MG_PREFIX && p->slots[i].type == MG_SHALLOW)
           p->slots[i].type = MG_PREFIX;
-        return;
+        return NULL;
       }
       free(take(p, i).state.history);
       break;
@@ -199,28 +200,76 @@ static void save(mg15_park *p, mg15_state *live, snapshot_kind type) {
     // Shallow checkpoints may occupy spare slots only. A deeper mark
     // must never displace another deep mark or a parked conversation.
     if (type == MG_SHALLOW)
-      return;
+      return NULL;
     uint32_t i = 0;
     while (i < p->count && p->slots[i].type != MG_SHALLOW)
       ++i;
     if (i == p->count && type == MG_PREFIX)
-      return;
+      return NULL;
     free(take(p, i < p->count ? i : 0u).state.history);
   }
   snapshot slot = {.state = *live, .bytes = bytes, .type = type};
   slot.state.history = malloc((size_t)bytes);
   slot.state.saved_logits = NULL;
   if (!slot.state.history)
-    return; // cache admission is optional
+    return NULL; // cache admission is optional
   transfer(p, &slot, live, 0);
   p->slots[p->count++] = slot;
   p->bytes += bytes;
+  return &p->slots[p->count - 1u];
 }
 
-void mg15_park_mark(mg15_park *p, const mg15_state *state, int shallow) {
+void mg15_park_mark(mg15_park *p, const mg15_state *state, int shallow,
+                    const mg15_prefix *disk) {
   mg15_state prefix = *state;
   prefix.saved_count = 0;
-  save(p, &prefix, shallow ? MG_SHALLOW : MG_PREFIX);
+  snapshot *s = save(p, &prefix, shallow ? MG_SHALLOW : MG_PREFIX);
+  if (!s || !disk || !disk->store || prefix.written != prefix.valid)
+    return;
+  // Store just the flat token history and K/V bytes. Never persist the
+  // snapshot struct, sampler, host pointers or speculative output rows.
+  char error[160] = "";
+  if (qp_store_put(disk->store, disk->key, prefix.history, prefix.valid,
+                   s->state.history, (size_t)s->bytes, error, sizeof error) < 0)
+    fprintf(stderr, "Glimmer prefix write failed: %s\n", error);
+}
+
+uint32_t mg15_park_resume(mg15_park *p, const mg15_prefix *disk, mg15_state *live,
+                          const uint32_t *ids, uint32_t limit, uint32_t chunk) {
+  uint32_t n = 0;
+  if (!p || p->suspended || !disk || !disk->store || !chunk ||
+      qp_store_find_prefix(disk->store, disk->key, ids, limit, &n) != 1 ||
+      !n || n > limit || n > p->g->capacity || n % chunk)
+    return 0;
+
+  // Calculate the size from the bound model. Validate the entire record
+  // before writing any live state. The temporary copy shares the host limit.
+  snapshot s = {.state = {.valid = n, .written = n}};
+  s.bytes = state_bytes(p, &s.state);
+  if (s.bytes > p->limit - p->bytes || s.bytes > SIZE_MAX)
+    return 0;
+  s.state.history = malloc((size_t)s.bytes);
+  if (!s.state.history)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(disk->store, disk->key, ids, n, s.state.history,
+                         (size_t)s.bytes, &got) == 1 &&
+           got == s.bytes && !memcmp(s.state.history, ids, n * sizeof(*ids));
+  if (!ok) {
+    free(s.state.history);
+    return 0;
+  }
+  transfer(p, &s, live, 1);
+  // Retain the verified copy in an unused host slot. A later branch
+  // can rewind within its rings without a second read from disk.
+  if (p->count < p->capacity) {
+    s.type = n == limit ? MG_PREFIX : MG_SHALLOW;
+    p->slots[p->count++] = s;
+    p->bytes += s.bytes;
+  } else {
+    free(s.state.history);
+  }
+  return n;
 }
 
 mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,

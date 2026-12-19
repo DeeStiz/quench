@@ -97,7 +97,7 @@ int main(void) {
   mg15_park_close(p);
 
   p = mg15_park_open(&g, data, 3, 12288);
-  mg15_park_mark(p, &s, 0);
+  mg15_park_mark(p, &s, 0, NULL);
   assert(mg15_park_bytes(p) == bytes - VOCAB * 2);
   s = install(200, 400, 400);
   m = mg15_park_select(p, &g, &s, a, 301);
@@ -111,13 +111,13 @@ int main(void) {
   // The shallow mark must yield its only slot to a deeper checkpoint.
   p = mg15_park_open(&g, data, 1, 8192);
   s = install(100, 300, 300);
-  mg15_park_mark(p, &s, 1);
+  mg15_park_mark(p, &s, 1, NULL);
   uint64_t small = mg15_park_bytes(p);
   s = install(100, 400, 400);
-  mg15_park_mark(p, &s, 0);
+  mg15_park_mark(p, &s, 0, NULL);
   assert(small && mg15_park_count(p) == 1 && mg15_park_bytes(p) > small);
   s = install(200, 320, 320);
-  mg15_park_mark(p, &s, 1);
+  mg15_park_mark(p, &s, 1, NULL);
   m = mg15_park_select(p, &g, &s, a, 401);
   assert(m.parked && m.reused == 400 && !m.exact);
   verify(&s, 100);
@@ -129,7 +129,7 @@ int main(void) {
   s = install(100, 300, 300);
   assert(!mg15_park_select(p, &g, &s, b, 300).reused);
   s = install(200, 300, 300);
-  mg15_park_mark(p, &s, 1);
+  mg15_park_mark(p, &s, 1, NULL);
   assert(mg15_park_count(p) == 2);
   s = install(300, 300, 300);
   uint32_t another[1] = {999};
@@ -150,7 +150,7 @@ int main(void) {
       assert(!mg15_park_select(p, &g, &s, a, 301).reused);
     }
     s = install(100, 300, 300);
-    mg15_park_mark(p, &s, 1);
+    mg15_park_mark(p, &s, 1, NULL);
     assert(mg15_park_count(p) == prior + 1);
     s = install(200, 300, 300);
     assert(!mg15_park_select(p, &g, &s, a, 301).reused);
@@ -173,20 +173,20 @@ int main(void) {
   // live retries still work. Admission resumes as soon as pressure clears.
   p = mg15_park_open(&g, data, 3, 12288);
   s = install(100, 300, 311);
-  mg15_park_mark(p, &s, 0);
+  mg15_park_mark(p, &s, 0, NULL);
   s = install(200, 320, 320);
   assert(!mg15_park_select(p, &g, &s, c, 300).reused);
   assert(mg15_park_count(p) == 2);
   mg15_park_pressure(p, 1);
   assert(!mg15_park_count(p) && !mg15_park_bytes(p));
-  mg15_park_mark(p, &s, 0);
+  mg15_park_mark(p, &s, 0, NULL);
   assert(!mg15_park_select(p, &g, &s, a, 300).reused);
   assert(!mg15_park_count(p) && !mg15_park_bytes(p));
   m = mg15_park_select(p, &g, &s, b, 320);
   assert(m.exact && m.reused == 320 && !m.parked);
   verify(&s, 200);
   mg15_park_pressure(p, 0);
-  mg15_park_mark(p, &s, 0);
+  mg15_park_mark(p, &s, 0, NULL);
   assert(mg15_park_count(p) == 1 && mg15_park_bytes(p));
   mg15_park_close(p);
   puts("muse_glimmer_park_test: ok");

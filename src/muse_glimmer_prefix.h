@@ -1,0 +1,19 @@
+// Private, opt-in storage for aligned Glimmer prefill checkpoints.
+#ifndef QUENCH_MUSE_GLIMMER_PREFIX_H
+#define QUENCH_MUSE_GLIMMER_PREFIX_H
+
+#include "park_store.h"
+
+typedef struct {
+  qp_store *store;
+  int lock;
+  uint8_t key[32];
+} mg15_prefix;
+
+int mg15_prefix_key(const char *target, const char *assistant, const char *library,
+                    uint32_t capacity, uint32_t chunk, uint8_t key[32]);
+int mg15_prefix_open(mg15_prefix *d, const char *root, uint64_t budget,
+                     char *error, size_t size);
+void mg15_prefix_close(mg15_prefix *d);
+
+#endif
