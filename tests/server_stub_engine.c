@@ -74,7 +74,8 @@ static double now(void) {
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size) {
-  (void)directory;
+  fprintf(stderr, "stub: open %s park_bytes=%llu\n", directory,
+          (unsigned long long)options->park_bytes);
   (void)metallib;
   qd_engine *e = calloc(1, sizeof *e);
   if (!e) {

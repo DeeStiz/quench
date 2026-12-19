@@ -19,6 +19,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | --- | --- | --- |
 | `--host`, `--port` | 127.0.0.1, 8090 | Listening address |
 | `--model-name` | model folder name | Primary model ID in `/v1/models` |
+| `--models-dir DIR` | off | [Discover additional chat checkpoints](#discover-chat-checkpoints-on-disk) on demand |
 | `--alt-model [NAME=]MODEL` | none | Register up to 15 additional checkpoints, one flag per checkpoint |
 | `--decision-model [NAME=]DIR` | none | [Nemotron Decision 8B](decision.md) for System One. A positional Decision checkpoint can serve alone. |
 | `--decision-device metal\|cpu` | `metal` | Metal reads evict the chat engine and its prefix caches. Select CPU to keep chat resident. |
@@ -153,7 +154,8 @@ In [the catalog implementation](../src/server_main.c) and [provider policy table
 - `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (`none` drops tools; others keep them without forcing), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](#request-queue): the running request's age, the requests waiting, and counts since startup.
-- `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
+- `GET /v1/opencode/models` serves [OpenCode discovery](#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
+- `GET /v1/models` lists registered and discovered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.
 - `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
 - `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
 - `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention. A Qwen3-TTS model answers `POST /v1/audio/speech` with 24 kHz audio on Metal. It returns 503 when its Metal memory does not fit and 400 for an invalid `voice` name.
@@ -206,13 +208,24 @@ Send one description or one to four [inline image parts](#image-input) with no c
 
 The BF16 checkpoint at `a27c8b9172695616e3bfe398a56b00e039ae946d` has SHA-256 `b00c7eb94d175913ac5e5286403304132746205acff8d0481c0edb1c3d66f682` for the weights. Run `make dust-chat-test` for the manifest and prompt IDs. In an approved GPU window run `sh tests/qwen35_gpu_guard.sh python3.15 tests/dust_server_test.py "$HOME/models/dust-research-v1-9b" photo-guitar.png` using the published sample. The M5 Max smoke test produced Sand3D prefixes for a cup and a guitar in 64 greedy tokens each. It did not validate complete programs or geometry.
 
+### Discover chat checkpoints on disk
+
+Add `--models-dir "$HOME/models"` to the server command, keeping a primary model. Drop a complete [supported chat checkpoint](runtime.md#running-a-model) into `~/models/NAME` or `~/models/PUBLISHER/NAME`. Its ID is `NAME`. No restart is needed. To preview the list without opening an engine, use the same arguments with `--plan` and look for `"role": "discovered"`.
+
+- Only use a trusted local directory. Anyone who can add a checkpoint can make it available to server clients. Stage downloads in a hidden directory and rename it into place when finished. Switch away before moving or replacing an active checkpoint. Never overwrite mapped weights in place.
+- Use ordinary folders and files. Quench skips hidden folders, symlinked checkpoints and shards, incomplete or unsupported layouts, ACE loop sidecars and ambiguous IDs. Explicit registrations win by both ID and directory. Use `--alt-model` for aliases, external drafters or custom cache settings.
+- Catalog reads and requests for a non-pinned ID check for changes on disk. Quench checks the family, checkpoint headers, memory plan and chat tokenizer, caching the results until files change. A discovered model uses BF16 KV and the family's default context and must fit the machine's memory budget. The plan cannot guarantee a successful engine load. Other resident lanes can still affect admission.
+- `GET /v1/models` marks these entries with `quench.discovered`. Discovery does not switch models. Selecting an ID for chat or loading uses the normal queue. With `--models-dir`, unknown names return 404 so a stale picker cannot silently route to the active model. Removing a directory withdraws the entry on refresh.
+
+For automatic updates in OpenCode, [configure its provider once](#pointing-a-client-at-it).
+
 ### Selecting a model
 
 For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
 
 To try [Swift Qwen4](swift-qwen4.md) as an alternate, add `--alt-model swift=Swift-Qwen4-35B-A3B-oQ4e-mtp`. It uses MTP by default. Add `--alt-dflash swift=Qwen4-35B-A3B-Dflash2` to try the external drafter instead. With that flag, `--dflash-max-rows swift=4` limits Swift alone. The model catalog reports `quench.dflash_max_rows` for configured DFlash2 entries. The service loads one checkpoint at a time.
 
-An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
+An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` or `--models-dir` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
 
 A model picker can start the switch while the user writes. For the example above, send the following when the user selects Inkling.
 
@@ -470,10 +483,10 @@ hits. Image requests recompute the language prompt and report zero cached
 tokens because identical placeholder IDs can refer to different pixels.
 Text requests keep their usual cache rules. The fixed-token CLI takes IDs only.
 
-For OpenCode, check context separately after changing hardware, weights, KV precision or server flags. Run `python3.15 tools/sync_opencode_images.py --context` to preview Qwen4 limits from the running server. Add `--apply` to set the input budget to context minus the configured output reserve. Run `opencode reload` when idle. At 131,072 positions with 16,384 reserved for output this gives 114,688 input tokens before the client's compaction buffer. Automatic summarization and file read policies belong to the client.
+For explicit OpenCode model overrides, check context separately after changing hardware, weights, KV precision or server flags. Run `python3.15 tools/sync_opencode_images.py --context` to preview Qwen4 limits from the running server. Add `--apply` to set the input budget to context minus the configured output reserve. Run `opencode reload` when idle. At 131,072 positions with 16,384 reserved for output this gives 114,688 input tokens before the client's compaction buffer. Automatic summarization and file read policies belong to the client.
 
-For OpenCode, preview changes with `python3.15 tools/sync_opencode_images.py`.
-Use `--apply` and run `opencode reload` after changing the server catalog.
+To update existing static overrides, preview with `python3.15 tools/sync_opencode_images.py`.
+Use `--apply` and run `opencode reload` when idle. Discovered entries need no sync script.
 Run `python3.15 tests/opencode_images_test.py` for the offline sync test.
 Only matching entries in `providers.quench.models` are updated. Remove hooks
 that replace image parts with text. Prior text summaries cannot recover pixels.
@@ -532,27 +545,33 @@ With the default 300 s window, a separate run on a warm file cache reached healt
 
 ## Pointing a client at it
 
-For opencode, add the following entry to the provider map.
+OpenCode v2.6.0 and later support [gateway model discovery](https://opencode.ai/docs/providers/#gateway-model-discovery). Merge this entry into `providers` in `~/.config/opencode/opencode.json`. If you already use the Quench provider, just add `discovery`. Keep any custom names, limits or reasoning variants in `models`. Those entries take precedence and remain visible even if you remove a folder.
 
 ```json
 {
-  "quench": {
-    "name": "Quench",
-    "package": "@opencode/ai/providers/openai-compatible",
-    "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
-    "models": {
-      "Qwen4-35B-A3B-abliterated-oQ4-mtp": {
-        "name": "Qwen4 35B A3B oQ4-MTP (Quench)",
-        "capabilities": { "input": ["text", "image"] },
-        "limit": { "context": 65536, "input": 57344, "output": 8192 },
-        "variants": [{ "id": "off", "body": { "reasoning_effort": "off" } }]
-      }
+  "providers": {
+    "quench": {
+      "name": "Quench",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8090/v1", "apiKey": "unused" },
+      "compatibility": {
+        "reasoningField": "reasoning_content",
+        "streamUsage": true,
+        "maxTokensField": "max_completion_tokens"
+      },
+      "discovery": { "format": "openrouter", "path": "/v1/opencode/models" }
     }
   }
 }
 ```
 
+The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types and tool calling. The output reserve is a quarter of the context, capped at 16,384 tokens.
+
+OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
+
 ## Tests
+
+`make server-catalog-test` runs the directory discovery, queue and OpenCode HTTP checks with synthetic checkpoints and the scripted engine.
 
 `make vision-input-test` runs CPU checks on the Mac. Add `MODEL=...` and
 `IMAGE_REQUEST=...` to exercise the tower with a JSON array of messages
