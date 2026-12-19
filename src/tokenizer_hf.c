@@ -194,7 +194,8 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
     return qt_fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens", path);
   }
   t->hf_nfc = nfc == QT_HF_NFC_LETTERS ? QT_HF_NFC_LETTERS : nfc == QT_HF_NFC_MARKS ? QT_HF_NFC_MARKS : QT_HF_NFC_NONE;
-  t->ignore_merges = ((qt_quirks(t) & (QD_TOK_NEMOTRON_H | QD_TOK_IGNORE_MERGES)) != 0) &&
+  t->ignore_merges = ((qt_quirks(t) & (QD_TOK_NEMOTRON_H | QD_TOK_IGNORE_MERGES |
+                                    QD_TOK_TIKTOKEN)) != 0) &&
                       json_is_true(json_object_get(model, "ignore_merges"));
   t->base = base_max;
   t->vocab = max_id;

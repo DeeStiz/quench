@@ -454,7 +454,11 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
       .prompt = o->prompt,
       .tokens = o->tokens ? o->tokens : 1,
       .requant = o->requant};
-  if (o->plain) {
+  // The server and generator omit default MTP on headless Qwen4 exports.
+  // A positive explicit depth still needs a head (plan_qwen4.c).
+  int headless = c->arch == QD_ARCH_QWEN4 && !dflash && o->mtp_depth <= 0 &&
+                 !qd_checkpoint_payload(c->checkpoint, QD_MTP);
+  if (o->plain || headless) {
     if (o->mtp_depth > 0 || dflash)
       return fail(error, size, "--plain takes no drafts");
     s->depth = s->vocab_limit = s->copy_gram = 0;

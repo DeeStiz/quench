@@ -2,6 +2,12 @@
 # one path per line. The build router syncs each listed file that exists.
 src/adapter.h
 src/engine.h
+src/affine_widen.h
+src/qwen4_mlx.h
+src/ple_layout.h
+tests/tokenizer_cli.c
+tests/qwen4_layout_test.c
+tests/qwen4_tokenizer_json_test.py
 src/logit_sampler.c
 src/logit_sampler.h
 mk/sampling.mk

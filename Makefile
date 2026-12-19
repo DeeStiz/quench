@@ -89,13 +89,25 @@ bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
 .PHONY: portable-test accuracy-test reasoning-bench-test
-portable-test: test loop-test accuracy-test reasoning-bench-test
+portable-test: test loop-test accuracy-test reasoning-bench-test qwen4-layout-test qwen4-tokenizer-json-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
 
 # Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
 reasoning-bench-test:
 	$(PYTHON) tests/reasoning_bench_test.py
+
+build/qwen4_layout_test: $(OBJ)/tests/qwen4_layout_test.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: qwen4-layout-test
+qwen4-layout-test: build/qwen4_layout_test
+	build/qwen4_layout_test
+
+# A Qwen4 tokenizer.json splits and merges as tiktoken.model (synthetic files).
+.PHONY: qwen4-tokenizer-json-test
+qwen4-tokenizer-json-test: build/tokenizer_cli
+	$(PYTHON) tests/qwen4_tokenizer_json_test.py build/tokenizer_cli
 
 # The C tokenizer against the checkpoint's tiktoken encoder (needs tiktoken).
 .PHONY: tokenizer-test

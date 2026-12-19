@@ -58,6 +58,8 @@ typedef struct {
   const char *dflash_dir; // DFlash2 draft checkpoint directory (mutually exclusive with depth)
   int no_dspark;          // Inkling copy-only benchmark, ignore the optional sidecar
   uint32_t dflash_max_rows; // 3-8 including the pending ID, 0 uses 8. Copies have their own limit.
+  int mtp_optional;       // depth is a default: decode plainly when the
+                          // checkpoint has no MTP head (an explicit depth errors)
 } qd_engine_options;
 
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
@@ -106,6 +108,10 @@ enum { QD_REUSE_NONE, QD_REUSE_SNAPSHOT, QD_REUSE_LIVE, QD_REUSE_EXACT,
        QD_REUSE_PARKED };
 
 typedef struct qd_engine qd_engine;
+// Clears the default MTP settings (mtp_optional) when the Qwen4 checkpoint
+// has no MTP head, as qd_engine_open does; callers that report the options
+// resolve them first.
+void qd_engine_resolve_mtp(const char *directory, qd_engine_options *o);
 qd_engine *qd_engine_open(const char *directory, const char *metallib,
                           const qd_engine_options *options, char *error,
                           size_t error_size);

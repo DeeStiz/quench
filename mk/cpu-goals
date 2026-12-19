@@ -36,6 +36,8 @@ forward-trace-test
 ple-tables-test
 qwen4-graph-test
 qwen4-dims-test
+qwen4-layout-test
+qwen4-tokenizer-json-test
 bench-engine-test
 gemma4-config-test
 gemma4-park-test
