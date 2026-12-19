@@ -211,7 +211,7 @@ chat-test: build/chat_cli
 
 test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test build/scratch_pool_test build/server_plan_test build/server_plan_cli \
     build/graph_scratch_test build/qwen4_dims_test build/server_queue_test build/qwen3_tts_config_test \
-    build/mistral5_config_test
+    build/mistral5_config_test build/api_anthropic_test build/park_store_test
 	build/stdbit_test
 	build/bind_layout_test
 	build/hardware_test
@@ -219,6 +219,8 @@ test: build/quench build/stdbit_test build/hardware_test build/bind_layout_test 
 	build/graph_scratch_test
 	build/server_plan_test
 	build/server_queue_test
+	build/api_anthropic_test
+	build/park_store_test
 	build/qwen4_dims_test
 	build/qwen3_tts_config_test build/qwen3_tts_fixture
 	build/quench check build/qwen3_tts_fixture --memory-gib 16 > /dev/null

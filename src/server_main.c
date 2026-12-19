@@ -19,6 +19,7 @@
 // tool calls as OpenAI tool_calls. The engine keeps the state of recent
 // prompts and continues from the longest one the next prompt extends.
 #include "adapter.h"
+#include "api_anthropic.h"
 #include "chat.h"
 #include "chat_request.h"
 #include "http_body.h"
@@ -192,6 +193,7 @@ typedef struct {
   int broken; // socket error or failed write
   int sse;    // the event-stream head is out: an error follows as an event
   int probed; // a queued request already asked whether its client left
+  int anthropic; // emit Anthropic error / SSE framing (/v1/messages)
   unsigned retry_after; // seconds, for the Retry-After of a refusal
   int profile;
   double send_s;
@@ -251,6 +253,8 @@ static void respond(connection *c, int status, const char *type,
   // keep-alive). The status line is spent, so the body goes out as an event,
   // as a failure during generation does.
   if (c->sse) {
+    if (c->anthropic)
+      send_all(c, "event: error\n", 13);
     send_all(c, "data: ", 6);
     send_all(c, body, len);
     send_all(c, "\n\n", 2);
@@ -279,6 +283,10 @@ static void respond_json(connection *c, int status, json_t *body) {
 
 static void respond_error(connection *c, int status, const char *type,
                           const char *code, const char *message) {
+  if (c->anthropic) {
+    respond_json(c, status, qa_error_json(status, type, message));
+    return;
+  }
   respond_json(c, status,
                json_pack("{s:{s:s,s:s,s:s?}}", "error", "message", message,
                          "type", type, "code", code));
@@ -287,6 +295,7 @@ static void respond_error(connection *c, int status, const char *type,
 typedef struct {
   char method[16], path[256];
   char *authorization;
+  char *x_api_key;
   char *content_type;
   char *request_id;
   char *user_agent;
@@ -368,6 +377,7 @@ static int read_request(connection *c, request *r) {
   r->content_type = extract_header_value(line + 2, "Content-Type");
   r->request_id = extract_header_value(line + 2, "X-Request-ID");
   r->user_agent = extract_header_value(line + 2, "User-Agent");
+  r->x_api_key = extract_header_value(line + 2, "x-api-key");
   qh_headers h;
   int status = qh_parse(&h, line + 2, MAX_BODY);
   if (!status && h.authorization && !(r->authorization = strdup(h.authorization)))
@@ -420,6 +430,7 @@ static int read_request(connection *c, request *r) {
 
 static void request_free(request *r) {
   free(r->authorization);
+  free(r->x_api_key);
   free(r->content_type);
   free(r->request_id);
   free(r->user_agent);
@@ -577,6 +588,8 @@ static void quench_progress_get(connection *c, const char *id) {
 typedef struct {
   connection *c;
   int stream;
+  int anthropic;
+  qa_stream qa;
   const char *id, *model;
   long created;
   qc_parser *parser;
@@ -629,7 +642,23 @@ static json_t *chunk(reply *x, json_t *delta, const char *finish) {
                    "finish_reason", finish);
 }
 
+static int qa_emit_conn(void *ctx, const char *data, size_t len) {
+  return send_all((connection *)ctx, data, len);
+}
+
 static void flush_sse(reply *x) {
+  if (x->anthropic) {
+    if (x->sse_reasoning.len) {
+      qa_stream_push_thinking(&x->qa, x->sse_reasoning.data,
+                              x->sse_reasoning.len);
+      x->sse_reasoning.len = 0;
+    }
+    if (x->sse_content.len) {
+      qa_stream_push_text(&x->qa, x->sse_content.data, x->sse_content.len);
+      x->sse_content.len = 0;
+    }
+    return;
+  }
   if (x->sse_reasoning.len) {
     sse(x, chunk(x, json_pack("{s:s%}", "reasoning_content",
                               x->sse_reasoning.data, x->sse_reasoning.len),
@@ -692,7 +721,12 @@ static void out_call(void *context, const char *name, const char *arguments) {
   ++x->call_count;
   if (x->stream) {
     flush_sse(x);
-    sse(x, chunk(x, json_pack("{s:[o]}", "tool_calls", call), NULL));
+    if (x->anthropic) {
+      qa_stream_push_tool_use(&x->qa, id, name, arguments);
+      json_decref(call);
+    } else {
+      sse(x, chunk(x, json_pack("{s:[o]}", "tool_calls", call), NULL));
+    }
   } else {
     json_object_del(call, "index");
     json_array_append_new(x->calls, call);
@@ -868,6 +902,20 @@ static void slot_plan(server *s, uint32_t i, qs_model_plan *out) {
   s->plans[i] = *out;
   s->plan_ready[i] = 1;
   pthread_mutex_unlock(&s->plan_lock);
+}
+
+// Bytes the lane coordinator should reserve/report for LLM slot idx: the
+// planner's total once cached (avoiding counting disk-backed tables such as
+// Qwen4's PLE as GPU RAM), falling back to the safetensors estimate until
+// planned.
+static uint64_t llm_resident_bytes(server *s, uint32_t idx) {
+  pthread_mutex_lock(&s->plan_lock);
+  uint64_t bytes =
+      s->plan_ready[idx]
+          ? qs_lane_bytes(&s->plans[idx], s->cfg->models[idx].est_bytes)
+          : s->cfg->models[idx].est_bytes;
+  pthread_mutex_unlock(&s->plan_lock);
+  return bytes;
 }
 
 // Plans the alternates off the request path, so /v1/models can report their
@@ -1457,10 +1505,12 @@ static void chat_locked(server *s, connection *c, json_t *body,
   reply x = {.c = c, .budget = limit_reasoning, .step = step,
              .report_budget = adaptive || steps || budget,
              .stream = json_is_true(json_object_get(body, "stream")),
+             .anthropic = c->anthropic,
              .created = (long)time(NULL), .calls = json_array(), .loop = loop,
              .think_close = qc_reasoning_close_id(s->tokenizer)};
   char id[48];
-  snprintf(id, sizeof id, "chatcmpl-%08x%08x", arc4random(), arc4random());
+  snprintf(id, sizeof id, x.anthropic ? "msg_%08x%08x" : "chatcmpl-%08x%08x",
+           arc4random(), arc4random());
   x.id = id;
   x.model = requested ? requested : s->cfg->models[s->active].name;
   x.parser = qc_parser_new(s->tokenizer, tools, o.effort != QC_EFFORT_OFF,
@@ -1477,7 +1527,12 @@ static void chat_locked(server *s, connection *c, json_t *body,
   }
   if (x.stream) {
     open_stream(c);
-    sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
+    if (x.anthropic) {
+      qa_stream_init(&x.qa, qa_emit_conn, c);
+      qa_stream_start(&x.qa, x.id, x.model, count, 0);
+    } else {
+      sse(&x, chunk(&x, json_pack("{s:s,s:s}", "role", "assistant", "content", ""), NULL));
+    }
   }
   uint32_t stops[3];
   uint32_t stop_count = qc_stop_ids(s->tokenizer, stops);
@@ -1513,12 +1568,17 @@ static void chat_locked(server *s, connection *c, json_t *body,
   if (status || x.parse_failed) {
     const char *why = status ? qd_engine_error(s->engine) : "cannot decode generated ID";
     say("request failed: %s", why);
-    if (x.stream)
+    if (x.stream && x.anthropic)
+      qa_stream_error(&x.qa, "api_error", why);
+    else if (x.stream)
       sse(&x, json_pack("{s:{s:s,s:s}}", "error", "message", why, "type", "server_error"));
     else
       respond_error(c, 500, "server_error", NULL, why);
     if (status)
       reopen(s);
+  } else if (x.stream && x.anthropic) {
+    const char *sr = qa_map_stop_reason(finish, x.call_count > 0, x.stops.stopped);
+    qa_stream_finish(&x.qa, sr, NULL, completion);
   } else if (x.stream) {
     sse(&x, chunk(&x, json_object(), finish));
     json_t *options = json_object_get(body, "stream_options");
@@ -1528,6 +1588,13 @@ static void chat_locked(server *s, connection *c, json_t *body,
                         "model", x.model, "choices", "usage",
                         usage(count, completion, result.reused, &x)));
     send_all(c, "data: [DONE]\n\n", 14);
+  } else if (x.anthropic) {
+    const char *sr = qa_map_stop_reason(finish, x.call_count > 0, x.stops.stopped);
+    respond_json(c, 200,
+                 qa_build_response(x.id, x.model, x.reasoning.data,
+                                   x.reasoning.len, x.content.data,
+                                   x.content.len, x.calls, sr, NULL, count,
+                                   completion, result.reused));
   } else {
     json_t *message = json_pack("{s:s}", "role", "assistant");
     json_object_set_new(message, "content",
@@ -1667,14 +1734,7 @@ static int queue_enter(server *s, connection *c, const request *r, const char *u
   return -1;
 }
 
-static void chat(server *s, connection *c, request *r) {
-  json_error_t je;
-  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
-  if (!json_is_object(body)) {
-    json_decref(body);
-    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
-    return;
-  }
+static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
   const char *requested = json_string_value(json_object_get(body, "model"));
   if (s->embeddings.engine && requested && !strcmp(requested, s->cfg->embedding_model.name)) {
     respond_error(c, 400, "invalid_request_error", "not_chat", "use /v1/embeddings for embeddings");
@@ -1711,13 +1771,43 @@ static void chat(server *s, connection *c, request *r) {
   uint32_t cur_active = s->active;
   pthread_mutex_unlock(&s->meta_lock);
   uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : cur_active;
-  int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, s->cfg->models[target].est_bytes);
+  int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
   chat_locked(s, c, body, requested, target, overlapped, pass.wait_s);
   ql_release(&s->lanes, QL_LANE_LLM,
-             s->engine ? s->cfg->models[s->active].est_bytes : 0,
+             s->engine ? llm_resident_bytes(s, s->active) : 0,
              s->engine != NULL);
   sq_gate_leave(&s->queue);
   json_decref(body);
+}
+
+static void chat(server *s, connection *c, request *r) {
+  json_error_t je;
+  json_t *body = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(body)) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  chat_with_body(s, c, r, body);
+}
+
+static void anthropic_messages(server *s, connection *c, request *r) {
+  json_error_t je;
+  json_t *in = json_loadb(r->body ? r->body : "", r->body_len, JSON_ALLOW_NUL, &je);
+  if (!json_is_object(in)) {
+    json_decref(in);
+    respond_error(c, 400, "invalid_request_error", NULL, "the body is not a JSON object");
+    return;
+  }
+  json_t *body = NULL;
+  char err[512];
+  if (qa_to_openai_request(in, &body, err, sizeof err)) {
+    json_decref(in);
+    respond_error(c, 400, "invalid_request_error", NULL, err);
+    return;
+  }
+  json_decref(in);
+  chat_with_body(s, c, r, body);
 }
 
 static int parse_size_str(const char *s, int min_v, int max_v, int mult, int *w,
@@ -2860,14 +2950,14 @@ static void load_model(server *s, connection *c, const request *r) {
   // A switch takes its turn with the chat requests instead of passing them.
   if (queue_enter(s, c, r, NULL, 0, &(sq_pass){0}))
     return;
-  ql_acquire(&s->lanes, QL_LANE_LLM, s->cfg->models[target].est_bytes);
+  ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
   int changed = !s->engine || target != s->active;
   double begin = now();
   char error[512];
   int rc = switch_model(s, target, error, sizeof error);
   double elapsed = now() - begin;
   ql_release(&s->lanes, QL_LANE_LLM,
-             s->engine ? s->cfg->models[s->active].est_bytes : 0,
+             s->engine ? llm_resident_bytes(s, s->active) : 0,
              s->engine != NULL);
   sq_gate_leave(&s->queue);
   if (rc) {
@@ -2913,6 +3003,12 @@ static void handle(server *s, int fd) {
   const char *path = r.path;
   if (!strncmp(path, "/v1/", 4))
     path += 3;
+  if (!strcmp(r.method, "POST") && !strcmp(path, "/messages"))
+    c.anthropic = 1;
+  int key_ok = !s->cfg->key ||
+               (r.authorization && !strncmp(r.authorization, "Bearer ", 7) &&
+                !strcmp(r.authorization + 7, s->cfg->key)) ||
+               (c.anthropic && r.x_api_key && !strcmp(r.x_api_key, s->cfg->key));
   if (!strcmp(r.method, "OPTIONS")) {
     const char *h = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
                     "Access-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: "
@@ -2920,8 +3016,7 @@ static void handle(server *s, int fd) {
     send_all(&c, h, strlen(h));
   } else if (!strcmp(path, "/health")) {
     respond_json(&c, 200, json_pack("{s:s}", "status", "ok"));
-  } else if (s->cfg->key && (!r.authorization || strncmp(r.authorization, "Bearer ", 7) ||
-                             strcmp(r.authorization + 7, s->cfg->key))) {
+  } else if (!key_ok) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");
   } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
@@ -2955,6 +3050,8 @@ static void handle(server *s, int fd) {
     load_model(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/chat/completions")) {
     chat(s, &c, &r);
+  } else if (!strcmp(r.method, "POST") && !strcmp(path, "/messages")) {
+    anthropic_messages(s, &c, &r);
   } else if (!strcmp(r.method, "POST") && !strcmp(path, "/embeddings")) {
     int status;
     const char *message;
@@ -3755,7 +3852,7 @@ int main(int argc, char **argv) {
       s.cached[0] = s.tokenizer;
     if (reopen(&s))
       return 1;
-    ql_mark_loaded(&s.lanes, QL_LANE_LLM, cfg.models[0].est_bytes);
+    ql_mark_loaded(&s.lanes, QL_LANE_LLM, llm_resident_bytes(&s, 0));
   }
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   int one = 1;
@@ -3772,7 +3869,7 @@ int main(int argc, char **argv) {
         qd_provider_policy_for_arch(cfg.models[0].arch);
     say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
         cfg.models[0].name, qd_engine_arch(s.engine),
-        (double)cfg.models[0].est_bytes / (double)(1ull << 30), host, port,
+        (double)llm_resident_bytes(&s, 0) / (double)(1ull << 30), host, port,
         cfg.models[0].cache.capacity,
         cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
         cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",

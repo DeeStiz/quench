@@ -70,6 +70,11 @@ typedef struct {
 void qs_decide(const qs_model_plan *p, const qd_hardware *hw, uint64_t resident,
                int startup, int allow_overcommit, qs_decision *d);
 
+// Bytes the lane coordinator should reserve/report for a model slot: the
+// planner's total when planned, otherwise fallback_bytes (the safetensors
+// estimate). Keeps unplanned models on the conservative fallback.
+uint64_t qs_lane_bytes(const qs_model_plan *p, uint64_t fallback_bytes);
+
 // One log line: total, weights, drafts, state, KV, scratch, the working set
 // and the verdict.
 void qs_plan_line(const qs_model_plan *p, const qd_hardware *hw, char *out, size_t size);

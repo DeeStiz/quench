@@ -1,0 +1,768 @@
+// Thin pure-C23 translator for Anthropic Messages API (/v1/messages).
+#include "api_anthropic.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int qa_fail(char *err, size_t err_size, const char *fmt, ...) {
+  if (err && err_size) {
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(err, err_size, fmt, args);
+    va_end(args);
+  }
+  return -1;
+}
+
+static int append_text_buf(char **buf, size_t *len, size_t *cap,
+                           const char *src, size_t n) {
+  if (!n)
+    return 0;
+  if (*len + n + 1 > *cap) {
+    size_t ncap = *cap ? *cap * 2 : 128;
+    while (ncap < *len + n + 1)
+      ncap *= 2;
+    char *grown = realloc(*buf, ncap);
+    if (!grown)
+      return -1;
+    *buf = grown;
+    *cap = ncap;
+  }
+  memcpy(*buf + *len, src, n);
+  *len += n;
+  (*buf)[*len] = 0;
+  return 0;
+}
+
+static int flatten_text_blocks(const json_t *val, char **out, size_t *out_len,
+                               const char *field, char *err, size_t err_size) {
+  *out = NULL;
+  *out_len = 0;
+  if (!val)
+    return 0;
+  if (json_is_string(val)) {
+    const char *s = json_string_value(val);
+    size_t n = json_string_length(val);
+    size_t cap = 0;
+    if (n && append_text_buf(out, out_len, &cap, s, n))
+      return qa_fail(err, err_size, "out of memory");
+    if (!*out) {
+      *out = calloc(1, 1);
+      if (!*out)
+        return qa_fail(err, err_size, "out of memory");
+    }
+    return 0;
+  }
+  if (!json_is_array(val))
+    return qa_fail(err, err_size, "%s must be a string or array of text blocks",
+                   field);
+  size_t cap = 0, i;
+  json_t *blk;
+  json_array_foreach(val, i, blk) {
+    if (!json_is_object(blk))
+      return free(*out), *out = NULL,
+             qa_fail(err, err_size, "%s[%zu] must be an object", field, i);
+    const char *type = json_string_value(json_object_get(blk, "type"));
+    if (!type || strcmp(type, "text") != 0)
+      return free(*out), *out = NULL,
+             qa_fail(err, err_size, "%s[%zu] only supports type \"text\"",
+                     field, i);
+    json_t *txt = json_object_get(blk, "text");
+    if (!json_is_string(txt))
+      return free(*out), *out = NULL,
+             qa_fail(err, err_size, "%s[%zu].text must be a string", field, i);
+    if (append_text_buf(out, out_len, &cap, json_string_value(txt),
+                        json_string_length(txt)))
+      return free(*out), *out = NULL, qa_fail(err, err_size, "out of memory");
+  }
+  if (!*out) {
+    *out = calloc(1, 1);
+    if (!*out)
+      return qa_fail(err, err_size, "out of memory");
+  }
+  return 0;
+}
+
+static json_t *image_block_to_openai(const json_t *blk, char *err,
+                                     size_t err_size) {
+  const json_t *src = json_object_get(blk, "source");
+  if (!json_is_object(src)) {
+    qa_fail(err, err_size, "image block missing source object");
+    return NULL;
+  }
+  const char *stype = json_string_value(json_object_get(src, "type"));
+  if (!stype || strcmp(stype, "base64") != 0) {
+    qa_fail(err, err_size, "only base64 image sources are supported");
+    return NULL;
+  }
+  const char *media = json_string_value(json_object_get(src, "media_type"));
+  const char *data = json_string_value(json_object_get(src, "data"));
+  size_t dlen = data ? json_string_length(json_object_get(src, "data")) : 0;
+  if (!media || !*media || !data || !dlen) {
+    qa_fail(err, err_size, "base64 image source needs media_type and data");
+    return NULL;
+  }
+  size_t mlen = strlen(media);
+  size_t url_len = 5 + mlen + 8 + dlen;
+  char *url = malloc(url_len + 1);
+  if (!url) {
+    qa_fail(err, err_size, "out of memory");
+    return NULL;
+  }
+  memcpy(url, "data:", 5);
+  memcpy(url + 5, media, mlen);
+  memcpy(url + 5 + mlen, ";base64,", 8);
+  memcpy(url + 5 + mlen + 8, data, dlen);
+  url[url_len] = 0;
+  json_t *part = json_pack("{s:s,s:{s:s%}}", "type", "image_url", "image_url",
+                           "url", url, url_len);
+  free(url);
+  if (!part)
+    qa_fail(err, err_size, "out of memory");
+  return part;
+}
+
+static int convert_user_message(const json_t *content, json_t *out_msgs,
+                                char *err, size_t err_size) {
+  if (json_is_string(content)) {
+    json_t *m = json_pack("{s:s,s:O}", "role", "user", "content", content);
+    if (!m || json_array_append_new(out_msgs, m))
+      return json_decref(m), qa_fail(err, err_size, "out of memory");
+    return 0;
+  }
+  if (!json_is_array(content))
+    return qa_fail(err, err_size,
+                   "user message content must be a string or array");
+  json_t *parts = json_array();
+  if (!parts)
+    return qa_fail(err, err_size, "out of memory");
+  size_t i;
+  json_t *blk;
+  json_array_foreach(content, i, blk) {
+    if (!json_is_object(blk)) {
+      json_decref(parts);
+      return qa_fail(err, err_size, "user content[%zu] must be an object", i);
+    }
+    const char *type = json_string_value(json_object_get(blk, "type"));
+    if (!type) {
+      json_decref(parts);
+      return qa_fail(err, err_size, "user content[%zu] missing type", i);
+    }
+    if (!strcmp(type, "text")) {
+      json_t *txt = json_object_get(blk, "text");
+      if (!json_is_string(txt)) {
+        json_decref(parts);
+        return qa_fail(err, err_size, "user text block requires string text");
+      }
+      json_t *p = json_pack("{s:s,s:O}", "type", "text", "text", txt);
+      if (!p || json_array_append_new(parts, p)) {
+        json_decref(p);
+        json_decref(parts);
+        return qa_fail(err, err_size, "out of memory");
+      }
+    } else if (!strcmp(type, "image")) {
+      json_t *p = image_block_to_openai(blk, err, err_size);
+      if (!p || json_array_append_new(parts, p)) {
+        json_decref(p);
+        json_decref(parts);
+        return -1;
+      }
+    } else if (!strcmp(type, "tool_result")) {
+      const char *id = json_string_value(json_object_get(blk, "tool_use_id"));
+      if (!id || !*id) {
+        json_decref(parts);
+        return qa_fail(err, err_size, "tool_result requires tool_use_id");
+      }
+      char *text = NULL;
+      size_t tlen = 0;
+      if (flatten_text_blocks(json_object_get(blk, "content"), &text, &tlen,
+                              "tool_result.content", err, err_size)) {
+        json_decref(parts);
+        return -1;
+      }
+      json_t *tm = json_pack("{s:s,s:s,s:s%}", "role", "tool", "tool_call_id",
+                             id, "content", text, tlen);
+      free(text);
+      if (!tm || json_array_append_new(out_msgs, tm)) {
+        json_decref(tm);
+        json_decref(parts);
+        return qa_fail(err, err_size, "out of memory");
+      }
+    } else {
+      json_decref(parts);
+      return qa_fail(err, err_size, "unsupported user content block type '%s'",
+                     type);
+    }
+  }
+  if (json_array_size(parts) > 0) {
+    json_t *m = json_pack("{s:s,s:o}", "role", "user", "content", parts);
+    if (!m || json_array_append_new(out_msgs, m)) {
+      json_decref(m);
+      return qa_fail(err, err_size, "out of memory");
+    }
+    return 0;
+  }
+  json_decref(parts);
+  return 0;
+}
+
+static int convert_assistant_message(const json_t *content, json_t *out_msgs,
+                                     char *err, size_t err_size) {
+  if (json_is_string(content)) {
+    json_t *m = json_pack("{s:s,s:O}", "role", "assistant", "content", content);
+    if (!m || json_array_append_new(out_msgs, m))
+      return json_decref(m), qa_fail(err, err_size, "out of memory");
+    return 0;
+  }
+  if (!json_is_array(content))
+    return qa_fail(err, err_size,
+                   "assistant message content must be a string or array");
+  char *text = NULL, *think = NULL;
+  size_t text_len = 0, text_cap = 0, think_len = 0, think_cap = 0;
+  json_t *calls = json_array();
+  if (!calls)
+    return qa_fail(err, err_size, "out of memory");
+  size_t i;
+  json_t *blk;
+  json_array_foreach(content, i, blk) {
+    if (!json_is_object(blk))
+      goto oom_or_err;
+    const char *type = json_string_value(json_object_get(blk, "type"));
+    if (!type) {
+      qa_fail(err, err_size, "assistant content[%zu] missing type", i);
+      goto fail;
+    }
+    if (!strcmp(type, "text")) {
+      json_t *t = json_object_get(blk, "text");
+      if (!json_is_string(t)) {
+        qa_fail(err, err_size, "assistant text block requires string text");
+        goto fail;
+      }
+      if (append_text_buf(&text, &text_len, &text_cap, json_string_value(t),
+                          json_string_length(t)))
+        goto oom;
+    } else if (!strcmp(type, "thinking")) {
+      json_t *t = json_object_get(blk, "thinking");
+      if (!json_is_string(t)) {
+        qa_fail(err, err_size, "thinking block requires string thinking");
+        goto fail;
+      }
+      if (append_text_buf(&think, &think_len, &think_cap, json_string_value(t),
+                          json_string_length(t)))
+        goto oom;
+    } else if (!strcmp(type, "tool_use")) {
+      const char *id = json_string_value(json_object_get(blk, "id"));
+      const char *name = json_string_value(json_object_get(blk, "name"));
+      json_t *input = json_object_get(blk, "input");
+      if (!id || !*id || !name || !*name) {
+        qa_fail(err, err_size, "tool_use requires nonempty id and name");
+        goto fail;
+      }
+      char *args = NULL;
+      if (input) {
+        if (!json_is_object(input)) {
+          qa_fail(err, err_size, "tool_use.input must be a JSON object");
+          goto fail;
+        }
+        args = json_dumps(input, JSON_COMPACT);
+      } else {
+        args = strdup("{}");
+      }
+      if (!args)
+        goto oom;
+      json_t *tc = json_pack("{s:s,s:s,s:{s:s,s:s}}", "id", id, "type",
+                             "function", "function", "name", name, "arguments",
+                             args);
+      free(args);
+      if (!tc || json_array_append_new(calls, tc)) {
+        json_decref(tc);
+        goto oom;
+      }
+    } else {
+      qa_fail(err, err_size, "unsupported assistant content block type '%s'",
+              type);
+      goto fail;
+    }
+  }
+  json_t *m = json_pack("{s:s}", "role", "assistant");
+  if (!m)
+    goto oom;
+  if (text_len)
+    json_object_set_new(m, "content", json_stringn(text, text_len));
+  else if (json_array_size(calls))
+    json_object_set_new(m, "content", json_null());
+  else
+    json_object_set_new(m, "content", json_string(""));
+  if (think_len)
+    json_object_set_new(m, "reasoning_content", json_stringn(think, think_len));
+  if (json_array_size(calls))
+    json_object_set_new(m, "tool_calls", calls);
+  else
+    json_decref(calls);
+  free(text);
+  free(think);
+  if (json_array_append_new(out_msgs, m)) {
+    json_decref(m);
+    return qa_fail(err, err_size, "out of memory");
+  }
+  return 0;
+
+oom_or_err:
+  qa_fail(err, err_size, "assistant content[%zu] must be an object", i);
+  goto fail;
+oom:
+  qa_fail(err, err_size, "out of memory");
+fail:
+  free(text);
+  free(think);
+  json_decref(calls);
+  return -1;
+}
+
+int qa_to_openai_request(const json_t *in, json_t **openai_out, char *err,
+                         size_t err_size) {
+  *openai_out = NULL;
+  if (!json_is_object(in))
+    return qa_fail(err, err_size, "the body is not a JSON object");
+
+  json_t *max_tok = json_object_get(in, "max_tokens");
+  if (!json_is_integer(max_tok) || json_integer_value(max_tok) <= 0)
+    return qa_fail(err, err_size, "max_tokens must be a positive integer");
+
+  json_t *in_msgs = json_object_get(in, "messages");
+  if (!json_is_array(in_msgs) || json_array_size(in_msgs) == 0)
+    return qa_fail(err, err_size, "messages must be a nonempty array");
+
+  json_t *out = json_object();
+  json_t *out_msgs = json_array();
+  if (!out || !out_msgs) {
+    json_decref(out);
+    json_decref(out_msgs);
+    return qa_fail(err, err_size, "out of memory");
+  }
+  json_object_set_new(out, "messages", out_msgs);
+  json_object_set(out, "max_tokens", max_tok);
+
+  json_t *model = json_object_get(in, "model");
+  if (model) {
+    if (!json_is_string(model))
+      return json_decref(out), qa_fail(err, err_size, "model must be a string");
+    json_object_set(out, "model", model);
+  }
+
+  json_t *sys = json_object_get(in, "system");
+  if (sys) {
+    char *stext = NULL;
+    size_t slen = 0;
+    if (flatten_text_blocks(sys, &stext, &slen, "system", err, err_size))
+      return json_decref(out), -1;
+    if (slen) {
+      json_t *sm = json_pack("{s:s,s:s%}", "role", "system", "content", stext,
+                             slen);
+      if (!sm || json_array_append_new(out_msgs, sm)) {
+        free(stext);
+        json_decref(sm);
+        json_decref(out);
+        return qa_fail(err, err_size, "out of memory");
+      }
+    }
+    free(stext);
+  }
+
+  size_t i;
+  json_t *msg;
+  json_array_foreach(in_msgs, i, msg) {
+    if (!json_is_object(msg))
+      return json_decref(out),
+             qa_fail(err, err_size, "messages[%zu] must be an object", i);
+    const char *role = json_string_value(json_object_get(msg, "role"));
+    json_t *content = json_object_get(msg, "content");
+    if (!role || !content)
+      return json_decref(out),
+             qa_fail(err, err_size, "messages[%zu] needs role and content", i);
+    if (!strcmp(role, "user")) {
+      if (convert_user_message(content, out_msgs, err, err_size))
+        return json_decref(out), -1;
+    } else if (!strcmp(role, "assistant")) {
+      if (convert_assistant_message(content, out_msgs, err, err_size))
+        return json_decref(out), -1;
+    } else {
+      return json_decref(out),
+             qa_fail(err, err_size,
+                     "messages[%zu].role must be \"user\" or \"assistant\"", i);
+    }
+  }
+
+  json_t *stream = json_object_get(in, "stream");
+  if (stream) {
+    if (!json_is_boolean(stream))
+      return json_decref(out),
+             qa_fail(err, err_size, "stream must be a boolean");
+    json_object_set(out, "stream", stream);
+    if (json_is_true(stream))
+      json_object_set_new(out, "stream_options",
+                          json_pack("{s:b}", "include_usage", 1));
+  }
+
+  static const char *const passthrough[] = {"temperature", "top_p", "top_k"};
+  for (size_t k = 0; k < sizeof passthrough / sizeof *passthrough; ++k) {
+    json_t *v = json_object_get(in, passthrough[k]);
+    if (v)
+      json_object_set(out, passthrough[k], v);
+  }
+
+  json_t *stops = json_object_get(in, "stop_sequences");
+  if (stops) {
+    if (!json_is_array(stops))
+      return json_decref(out),
+             qa_fail(err, err_size, "stop_sequences must be an array");
+    if (json_array_size(stops) > 0)
+      json_object_set(out, "stop", stops);
+  }
+
+  json_t *meta = json_object_get(in, "metadata");
+  if (json_is_object(meta)) {
+    json_t *uid = json_object_get(meta, "user_id");
+    if (json_is_string(uid) && json_string_length(uid) > 0)
+      json_object_set(out, "user", uid);
+  }
+
+  json_t *thinking = json_object_get(in, "thinking");
+  if (thinking) {
+    if (!json_is_object(thinking))
+      return json_decref(out),
+             qa_fail(err, err_size, "thinking must be an object");
+    const char *ttype = json_string_value(json_object_get(thinking, "type"));
+    if (!ttype)
+      return json_decref(out),
+             qa_fail(err, err_size, "thinking.type is required");
+    if (!strcmp(ttype, "disabled")) {
+      json_object_set_new(out, "enable_thinking", json_false());
+    } else if (!strcmp(ttype, "enabled")) {
+      json_object_set_new(out, "enable_thinking", json_true());
+      json_t *bt = json_object_get(thinking, "budget_tokens");
+      if (bt) {
+        if (!json_is_integer(bt) || json_integer_value(bt) <= 0)
+          return json_decref(out),
+                 qa_fail(err, err_size,
+                         "thinking.budget_tokens must be a positive integer");
+        json_object_set(out, "reasoning_budget", bt);
+      }
+    } else {
+      return json_decref(out),
+             qa_fail(err, err_size,
+                     "thinking.type must be \"enabled\" or \"disabled\"");
+    }
+  }
+
+  json_t *tools = json_object_get(in, "tools");
+  if (tools) {
+    if (!json_is_array(tools))
+      return json_decref(out),
+             qa_fail(err, err_size, "tools must be an array");
+    if (json_array_size(tools) > 0) {
+      json_t *otools = json_array();
+      if (!otools)
+        return json_decref(out), qa_fail(err, err_size, "out of memory");
+      json_t *t;
+      json_array_foreach(tools, i, t) {
+        if (!json_is_object(t)) {
+          json_decref(otools);
+          json_decref(out);
+          return qa_fail(err, err_size, "tools[%zu] must be an object", i);
+        }
+        const char *name = json_string_value(json_object_get(t, "name"));
+        if (!name || !*name) {
+          json_decref(otools);
+          json_decref(out);
+          return qa_fail(err, err_size, "tools[%zu] requires name", i);
+        }
+        json_t *fn = json_pack("{s:s}", "name", name);
+        json_t *desc = json_object_get(t, "description");
+        if (json_is_string(desc))
+          json_object_set(fn, "description", desc);
+        json_t *schema = json_object_get(t, "input_schema");
+        if (schema)
+          json_object_set(fn, "parameters", schema);
+        else
+          json_object_set_new(fn, "parameters",
+                              json_pack("{s:s,s:{}}", "type", "object",
+                                        "properties"));
+        json_t *ot = json_pack("{s:s,s:o}", "type", "function", "function", fn);
+        if (!ot || json_array_append_new(otools, ot)) {
+          json_decref(ot);
+          json_decref(otools);
+          json_decref(out);
+          return qa_fail(err, err_size, "out of memory");
+        }
+      }
+      json_object_set_new(out, "tools", otools);
+    }
+  }
+
+  json_t *tc = json_object_get(in, "tool_choice");
+  if (tc) {
+    const char *tct = json_is_object(tc)
+                          ? json_string_value(json_object_get(tc, "type"))
+                          : json_string_value(tc);
+    if (!tct)
+      return json_decref(out),
+             qa_fail(err, err_size, "invalid tool_choice");
+    if (!strcmp(tct, "none"))
+      json_object_set_new(out, "tool_choice", json_string("none"));
+    else if (strcmp(tct, "auto") && strcmp(tct, "any") && strcmp(tct, "tool"))
+      return json_decref(out),
+             qa_fail(err, err_size, "unsupported tool_choice type '%s'", tct);
+  }
+
+  *openai_out = out;
+  return 0;
+}
+
+const char *qa_map_stop_reason(const char *finish_reason, int saw_tool_use,
+                               int stopped_by_sequence) {
+  if (saw_tool_use || (finish_reason && !strcmp(finish_reason, "tool_calls")))
+    return "tool_use";
+  if (stopped_by_sequence ||
+      (finish_reason && !strcmp(finish_reason, "stop_sequence")))
+    return "stop_sequence";
+  if (finish_reason && !strcmp(finish_reason, "length"))
+    return "max_tokens";
+  return "end_turn";
+}
+
+static json_t *parse_tool_input(const char *arguments_json) {
+  if (!arguments_json || !*arguments_json)
+    return json_object();
+  json_error_t je;
+  json_t *parsed = json_loads(arguments_json, 0, &je);
+  if (json_is_object(parsed))
+    return parsed;
+  json_decref(parsed);
+  return json_object();
+}
+
+json_t *qa_build_response(const char *msg_id, const char *model,
+                          const char *reasoning, size_t reasoning_len,
+                          const char *content, size_t content_len,
+                          const json_t *tool_calls, const char *stop_reason,
+                          const char *stop_sequence, uint32_t input_tokens,
+                          uint32_t output_tokens, uint32_t cached_tokens) {
+  json_t *blocks = json_array();
+  if (!blocks)
+    return NULL;
+  if (reasoning && reasoning_len)
+    json_array_append_new(
+        blocks, json_pack("{s:s,s:s%}", "type", "thinking", "thinking",
+                          reasoning, reasoning_len));
+  if (content && content_len)
+    json_array_append_new(blocks, json_pack("{s:s,s:s%}", "type", "text",
+                                            "text", content, content_len));
+  if (json_is_array(tool_calls)) {
+    size_t i;
+    json_t *call;
+    json_array_foreach(tool_calls, i, call) {
+      const char *id = json_string_value(json_object_get(call, "id"));
+      const json_t *fn = json_object_get(call, "function");
+      const char *name = json_string_value(json_object_get(fn, "name"));
+      const char *args = json_string_value(json_object_get(fn, "arguments"));
+      if (!id || !name)
+        continue;
+      json_array_append_new(blocks,
+                            json_pack("{s:s,s:s,s:s,s:o}", "type", "tool_use",
+                                      "id", id, "name", name, "input",
+                                      parse_tool_input(args)));
+    }
+  }
+  json_t *usage = json_pack("{s:I,s:I}", "input_tokens",
+                            (json_int_t)input_tokens, "output_tokens",
+                            (json_int_t)output_tokens);
+  if (cached_tokens)
+    json_object_set_new(usage, "cache_read_input_tokens",
+                        json_integer((json_int_t)cached_tokens));
+  return json_pack("{s:s,s:s,s:s,s:s,s:o,s:s,s:s?,s:o}", "id",
+                   msg_id ? msg_id : "msg_quench", "type", "message", "role",
+                   "assistant", "model", model ? model : "", "content", blocks,
+                   "stop_reason", stop_reason ? stop_reason : "end_turn",
+                   "stop_sequence", stop_sequence, "usage", usage);
+}
+
+json_t *qa_error_json(int http_status, const char *type, const char *message) {
+  const char *atype = "api_error";
+  if (http_status == 400)
+    atype = "invalid_request_error";
+  else if (http_status == 401)
+    atype = "authentication_error";
+  else if (http_status == 404)
+    atype = "not_found_error";
+  else if (http_status == 429)
+    atype = "rate_limit_error";
+  else if (http_status == 503)
+    atype = "overloaded_error";
+  else if (type && (!strcmp(type, "invalid_request_error") ||
+                    !strcmp(type, "authentication_error") ||
+                    !strcmp(type, "not_found_error") ||
+                    !strcmp(type, "rate_limit_error") ||
+                    !strcmp(type, "overloaded_error")))
+    atype = type;
+  return json_pack("{s:s,s:{s:s,s:s}}", "type", "error", "error", "type", atype,
+                   "message", message ? message : "error");
+}
+
+static int emit_event(qa_stream *st, const char *event, json_t *payload) {
+  if (!payload || st->failed) {
+    json_decref(payload);
+    st->failed = 1;
+    return -1;
+  }
+  char *body = json_dumps(payload, JSON_COMPACT);
+  json_decref(payload);
+  if (!body) {
+    st->failed = 1;
+    return -1;
+  }
+  size_t elen = strlen(event), blen = strlen(body);
+  size_t total = 7 + elen + 7 + blen + 2;
+  char *frame = malloc(total + 1);
+  if (!frame) {
+    free(body);
+    st->failed = 1;
+    return -1;
+  }
+  int n = snprintf(frame, total + 1, "event: %s\ndata: %s\n\n", event, body);
+  free(body);
+  int rc = n > 0 ? st->emit(st->ctx, frame, (size_t)n) : -1;
+  free(frame);
+  if (rc)
+    st->failed = 1;
+  return rc;
+}
+
+static int close_open_block(qa_stream *st) {
+  if (st->block_kind == QA_BLOCK_NONE)
+    return 0;
+  int idx = st->next_index - 1;
+  st->block_kind = QA_BLOCK_NONE;
+  return emit_event(
+      st, "content_block_stop",
+      json_pack("{s:s,s:i}", "type", "content_block_stop", "index", idx));
+}
+
+void qa_stream_init(qa_stream *st, qa_emit_fn emit, void *ctx) {
+  memset(st, 0, sizeof *st);
+  st->emit = emit;
+  st->ctx = ctx;
+}
+
+int qa_stream_start(qa_stream *st, const char *msg_id, const char *model,
+                    uint32_t input_tokens, uint32_t cached_tokens) {
+  if (st->started)
+    return 0;
+  st->started = 1;
+  json_t *usage = json_pack("{s:I,s:I}", "input_tokens",
+                            (json_int_t)input_tokens, "output_tokens",
+                            (json_int_t)0);
+  if (cached_tokens)
+    json_object_set_new(usage, "cache_read_input_tokens",
+                        json_integer((json_int_t)cached_tokens));
+  return emit_event(st, "message_start",
+                    json_pack("{s:s,s:{s:s,s:s,s:s,s:s,s:[],s:n,s:n,s:o}}",
+                              "type", "message_start", "message", "id",
+                              msg_id ? msg_id : "msg_quench", "type", "message",
+                              "role", "assistant", "model", model ? model : "",
+                              "content", "stop_reason", "stop_sequence",
+                              "usage", usage));
+}
+
+int qa_stream_push_thinking(qa_stream *st, const char *text, size_t len) {
+  if (!len || st->finished || st->failed)
+    return st->failed ? -1 : 0;
+  if (st->block_kind != QA_BLOCK_THINKING) {
+    if (close_open_block(st))
+      return -1;
+    int idx = st->next_index++;
+    st->block_kind = QA_BLOCK_THINKING;
+    if (emit_event(st, "content_block_start",
+                   json_pack("{s:s,s:i,s:{s:s,s:s}}", "type",
+                             "content_block_start", "index", idx,
+                             "content_block", "type", "thinking", "thinking",
+                             "")))
+      return -1;
+  }
+  return emit_event(st, "content_block_delta",
+                    json_pack("{s:s,s:i,s:{s:s,s:s%}}", "type",
+                              "content_block_delta", "index",
+                              st->next_index - 1, "delta", "type",
+                              "thinking_delta", "thinking", text, len));
+}
+
+int qa_stream_push_text(qa_stream *st, const char *text, size_t len) {
+  if (!len || st->finished || st->failed)
+    return st->failed ? -1 : 0;
+  if (st->block_kind != QA_BLOCK_TEXT) {
+    if (close_open_block(st))
+      return -1;
+    int idx = st->next_index++;
+    st->block_kind = QA_BLOCK_TEXT;
+    if (emit_event(st, "content_block_start",
+                   json_pack("{s:s,s:i,s:{s:s,s:s}}", "type",
+                             "content_block_start", "index", idx,
+                             "content_block", "type", "text", "text", "")))
+      return -1;
+  }
+  return emit_event(st, "content_block_delta",
+                    json_pack("{s:s,s:i,s:{s:s,s:s%}}", "type",
+                              "content_block_delta", "index",
+                              st->next_index - 1, "delta", "type", "text_delta",
+                              "text", text, len));
+}
+
+int qa_stream_push_tool_use(qa_stream *st, const char *id, const char *name,
+                            const char *arguments_json) {
+  if (st->finished || st->failed)
+    return st->failed ? -1 : 0;
+  if (close_open_block(st))
+    return -1;
+  int idx = st->next_index++;
+  st->saw_tool_use = 1;
+  if (emit_event(st, "content_block_start",
+                 json_pack("{s:s,s:i,s:{s:s,s:s,s:s,s:{}}}", "type",
+                           "content_block_start", "index", idx, "content_block",
+                           "type", "tool_use", "id", id ? id : "", "name",
+                           name ? name : "", "input")))
+    return -1;
+  const char *args = arguments_json && *arguments_json ? arguments_json : "{}";
+  if (emit_event(st, "content_block_delta",
+                 json_pack("{s:s,s:i,s:{s:s,s:s}}", "type",
+                           "content_block_delta", "index", idx, "delta", "type",
+                           "input_json_delta", "partial_json", args)))
+    return -1;
+  return emit_event(
+      st, "content_block_stop",
+      json_pack("{s:s,s:i}", "type", "content_block_stop", "index", idx));
+}
+
+int qa_stream_finish(qa_stream *st, const char *stop_reason,
+                     const char *stop_sequence, uint32_t output_tokens) {
+  if (st->finished || st->failed)
+    return st->failed ? -1 : 0;
+  st->finished = 1;
+  if (close_open_block(st))
+    return -1;
+  if (emit_event(st, "message_delta",
+                 json_pack("{s:s,s:{s:s,s:s?},s:{s:I}}", "type",
+                           "message_delta", "delta", "stop_reason",
+                           stop_reason ? stop_reason : "end_turn",
+                           "stop_sequence", stop_sequence, "usage",
+                           "output_tokens", (json_int_t)output_tokens)))
+    return -1;
+  return emit_event(st, "message_stop",
+                    json_pack("{s:s}", "type", "message_stop"));
+}
+
+int qa_stream_error(qa_stream *st, const char *type, const char *message) {
+  st->finished = 1;
+  return emit_event(st, "error", qa_error_json(500, type, message));
+}

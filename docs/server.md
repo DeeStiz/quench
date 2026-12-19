@@ -100,7 +100,7 @@ Each LLM in `/v1/models` has `quench.memory` once it has been planned:
 
 `verdict` is `fits`, `tight` or `does not fit` against the working set alone, as in `quench check`. The primary is planned at startup and the alternates on a background thread right after, so the endpoint only reads cached values. An entry without a plan has no `memory` object.
 
-The lane coordinator still admits and evicts lanes by its own estimate (1.25 times the safetensors bytes plus 0.5 GiB) against `--gpu-budget-gib`. The plan does not replace that estimate.
+The lane coordinator admits and evicts LLM slots using the cached planner total (`qs_lane_bytes` in `src/server_plan.c`) once planned, falling back to `1.25 × safetensors + 0.5 GiB` only for unplanned models or before the background alternate plan completes. This avoids counting disk-backed tables (such as Qwen4's 12 GiB PLE tables) as GPU RAM.
 
 `quench-server MODEL ... --plan` takes the same arguments as a real start and prints the plans without opening a model, lane or stage device. It reads this Mac's limits from the Metal device, as `quench check` does, and reports the stage device's verdict on the GPU ([hardware support](hardware.md)) as `hardware.gpu_support` (`supported`, `unverified`, `unsupported` or `unchecked`) with its one-line reason. Exit status is 1 when the server would refuse to start: a primary whose explicit capacity does not fit, or a GPU the engine refuses.
 
@@ -150,6 +150,7 @@ In [the catalog implementation](../src/server_main.c) and [provider policy table
 
 - [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
 - `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
+- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (`none` drops tools; others keep them without forcing), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). Errors return Anthropic `{"type":"error","error":{...}}` JSON.
 - `GET /health` reports service health.
 - `GET /v1/quench/queue` reports the [request queue](#request-queue): the running request's age, the requests waiting, and counts since startup.
 - `GET /v1/models` lists registered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](#memory-planning) as `quench.memory`.

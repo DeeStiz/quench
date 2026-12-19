@@ -225,7 +225,7 @@ The server asks for the plan of what it opens: its capacity, the family's chunk 
 
 Three things stay as they were:
 
-- **Lane admission.** `src/server_lanes.c` still admits and evicts by `est_bytes` (1.25 times the safetensors bytes plus 0.5 GiB) against `--gpu-budget-gib` (32 GiB by default). On the live primary that estimate is 41.5 GiB against a 24.72 GiB plan, because it counts the 12 GiB of PLE tables that stay on disk. Replacing it would change which lanes stay resident together.
+- **Lane admission.** `src/server_lanes.c` now receives each LLM slot's cached planned total (`qs_lane_bytes`) once planned, falling back to `est_bytes` (`1.25 × safetensors + 0.5 GiB`) only for unplanned models or before the background alternate planner completes. On the live primary that avoids charging Qwen4's 12 GiB of disk-backed PLE tables against `--gpu-budget-gib` (24.72 GiB planned vs 41.5 GiB safetensors estimate).
 - **A default that does not fit.** On a 32 GiB Mac the Qwen4 default of 65,536 positions plans to 22.09 GiB against a 21.33 GiB assumed working set, and 10,240 positions is the most that fits (8,192 with DFlash2; 4,096 and 1,024 with BF16 KV). The server keeps 65,536 and warns. Lowering the default to what fits was not adopted: it would change a context length the server has always given, on Macs whose limits are assumed.
 - **Models the planner will not plan.** A checkpoint whose adapter check refuses it, or a capacity past the planner's position limit, loads as before. A Gemma checkpoint whose `max_position_embeddings` is under 65,536 is one: the planner stops its default there, while the server opens 65,536.
 
