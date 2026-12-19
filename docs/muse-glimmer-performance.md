@@ -155,3 +155,58 @@ percentile time per decode block, including prediction and target
 draws, fell from 84.99 to 81.54 ms. Peak process footprint was
 3,433,662,648 bytes across both runs. Pressure was normal,
 thermal state at most fair and swapouts stayed at zero.
+
+## Verification indices and residual normalization
+
+Each verification lane works on 16 weights at a time. The graph checks
+the strip and output alignment and the full uncompressed element count
+before using 32-bit weight indices. The largest supported matrix has
+6,656 × 202,048 elements. An intermediate half exactly represents each
+integer from 0 through 15. Products, offset correction and accumulation
+remain in FP32. The assistant uses the same kernel for its vocabulary.
+
+The 6,656-channel residual kernel loads 26 activations, residuals and
+post-norm weights per thread before the first reduction. It keeps the
+same BF16 rounding points and reuses the rounded residual in the second
+norm. Other hidden sizes keep the original loop.
+
+Two diagnostic passes rotated four variants on every fourth batch in
+each width. The first compared indexing and conversion on top of
+`2866e6c`. The second tested normalization with just the conversion
+enabled. Each target comparison covered 475 batches and 328,530,048 BF16
+scores. The first also compared 381,870,720 scores in 473 assistant
+batches. Every score matched, including unused speculative rows.
+
+| Change | Median GPU time saved | Faster batches |
+| --- | ---: | ---: |
+| Target, 32-bit indices | 5.61% | 467/475 |
+| Target, 4-bit conversion | 4.76% | 472/475 |
+| Target, both | 8.57% | 475/475 |
+| Assistant, both | 3.98% | 473/473 |
+| Target, specialized residual | 3.17% | 471/475 |
+
+The percentages have different denominators. The residual test only
+changes the 104 normalizations in one verification batch. The following
+fresh processes include prefill, sampling, draft and target costs.
+
+| Build in run order | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2866e6c | 63.78 | 118.72 | 42.76 | 163.40 | 182.55 |
+| Conversion alone | 63.84 | 113.11 | 44.88 | 158.73 | 177.00 |
+| Conversion and indexing | 63.55 | 108.66 | 46.72 | 154.57 | 172.26 |
+| Both plus residual | 63.50 | 106.70 | 47.58 | 152.84 | 170.23 |
+| Conversion and indexing | 63.55 | 108.82 | 46.66 | 154.59 | 172.41 |
+| 2866e6c | 63.55 | 118.77 | 42.75 | 163.24 | 182.35 |
+
+All six runs matched the reference on 5,089 target draws and 349,831
+reused positions. Each accepted 3,177 of 4,597 proposals. The combined
+build reached 40.95 IDs/s on the final turn. Peak process footprint
+across the six replays was 3,429,714,200 bytes. Thermal state stayed at
+or below fair, pressure was normal and there were no swapouts.
+
+Separate checks matched 61,541,376 BF16 residual and update values in
+64 cases across hidden sizes 128 through 8,192, both with and without a
+following norm. The prefill test matched 40 complete logit rows. Widths
+two through eight each matched plain decode on 316 transitions and the
+final scores. The 131,072-token memory plan stayed at 18,498,912,256
+bytes, including 250,724,352 bytes of scratch.
