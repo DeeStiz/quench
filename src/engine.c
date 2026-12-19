@@ -835,6 +835,11 @@ static void qwen4_close(qd_adapter *a) {
   free(e);
 }
 
+static uint32_t qwen4_shed(qd_adapter *a, int level, uint64_t *freed) {
+  qd_engine *e = (qd_engine *)a;
+  return e->options.park_count ? q4_park_shed(&e->park, level, freed) : 0;
+}
+
 #undef qd_engine
 
 const qd_adapter_ops qd_qwen4_adapter_ops = {
@@ -848,4 +853,5 @@ const qd_adapter_ops qd_qwen4_adapter_ops = {
     .warm = qwen4_warm,
     .error = qwen4_error,
     .draft_mode = qwen4_draft_mode,
+    .shed_parked = qwen4_shed,
 };

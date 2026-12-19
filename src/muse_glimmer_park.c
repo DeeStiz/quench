@@ -1,5 +1,6 @@
 #include "muse_glimmer_park.h"
 #include "muse_glimmer_draft.h"
+#include "park_shed.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,30 @@ void mg15_park_pressure(mg15_park *p, int elevated) {
   p->suspended = elevated;
   while (elevated && p->count)
     free(take(p, 0).state.history);
+}
+
+// slots[] is oldest first; remove from the highest index down.
+uint32_t mg15_park_shed(mg15_park *p, int level, uint64_t *freed) {
+  uint32_t n = p ? p->count : 0, k = n;
+  uint64_t before = p ? p->bytes : 0;
+  if (level >= QD_SHED_CRITICAL) {
+    mg15_park_pressure(p, 1); // the next request's sysctl check resets it
+  } else if (n) {
+    qd_shed_entry list[MAX_SLOTS];
+    uint32_t drop[MAX_SLOTS];
+    uint8_t gone[MAX_SLOTS] = {0};
+    for (uint32_t i = 0; i < n; ++i)
+      list[i] = (qd_shed_entry){p->slots[i].bytes, i};
+    k = qd_shed_select(level, list, n, drop);
+    for (uint32_t j = 0; j < k; ++j)
+      gone[drop[j]] = 1;
+    for (uint32_t i = n; i-- > 0;)
+      if (gone[i])
+        free(take(p, i).state.history);
+  }
+  if (freed)
+    *freed = before - (p ? p->bytes : 0);
+  return k;
 }
 
 void mg15_park_close(mg15_park *p) {

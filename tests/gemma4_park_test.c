@@ -1,5 +1,6 @@
 // Pure CPU unit test for modular Gemma 4 host-RAM conversation parking.
 #include "../src/gemma4_park.h"
+#include "../src/park_shed.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -141,6 +142,18 @@ int main(void) {
   assert(gemma4_park_count(one) == 1);
   assert(gemma4_park_match(one, &cfg, hist_b, 40, &idx, &exact) == 39);
   gemma4_park_close(one);
+
+  // Test 7: memory pressure (park_shed.h). A warning drops the least
+  // recent (A) until at most half the bytes remain; critical drops the rest.
+  uint64_t before = gemma4_park_bytes(park), freed = 0;
+  assert(gemma4_park_shed(park, QD_SHED_WARN, &freed) == 1 && gemma4_park_count(park) == 1);
+  assert(freed && freed == before - gemma4_park_bytes(park));
+  assert(gemma4_park_match(park, &cfg, hist_a, 45, &idx, &exact) == 0);
+  assert(gemma4_park_match(park, &cfg, hist_c, 40, &idx, &exact) == 39);
+  assert(gemma4_park_shed(park, QD_SHED_CRITICAL, &freed) == 1 && !gemma4_park_count(park) &&
+         !gemma4_park_bytes(park));
+  assert(gemma4_park_shed(park, QD_SHED_CRITICAL, &freed) == 0 && !freed);
+  assert(gemma4_park_shed(NULL, QD_SHED_CRITICAL, &freed) == 0 && !freed);
 
   gemma4_park_close(park);
   for (int i = 0; i < 4; ++i)

@@ -526,6 +526,10 @@ static const char *nh_draft_mode(const qd_adapter *a) {
   return "plain";
 }
 
+static uint32_t nh_shed(qd_adapter *a, int level, uint64_t *freed) {
+  return nh_park_shed(&((nh_engine *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .arch = QD_ARCH_NEMOTRON_H,
     .name = "nemotron_h",
@@ -537,4 +541,5 @@ const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .warm = nh_warm,
     .error = nh_error,
     .draft_mode = nh_draft_mode,
+    .shed_parked = nh_shed,
 };

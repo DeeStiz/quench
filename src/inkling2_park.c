@@ -1,6 +1,7 @@
 // Inkling-2-Loop host-RAM snapshots and bounded conversation parking.
 #include "inkling2_park.h"
 #include "park_copy.h"
+#include "park_shed.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -365,4 +366,23 @@ void ink_park_record_live(ink_park_store *st, const uint32_t *prompt_ids,
   } else {
     st->live_len = 0;
   }
+}
+
+uint32_t ink_park_shed(ink_park_store *st, int level, uint64_t *freed) {
+  qd_shed_entry list[INK_MAX_PARKED];
+  uint32_t slot[INK_MAX_PARKED], drop[INK_MAX_PARKED], n = 0;
+  uint64_t released = 0;
+  for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
+    if (st->parks[i].valid) {
+      list[n] = (qd_shed_entry){st->parks[i].bytes, st->parks[i].tick};
+      slot[n++] = i;
+    }
+  uint32_t k = qd_shed_select(level, list, n, drop);
+  for (uint32_t j = 0; j < k; ++j) {
+    released += st->parks[slot[drop[j]]].bytes;
+    drop_park(&st->parks[slot[drop[j]]]);
+  }
+  if (freed)
+    *freed = released;
+  return k;
 }

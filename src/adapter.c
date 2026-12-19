@@ -147,6 +147,13 @@ double qd_engine_warm(qd_engine *e) {
   return e && e->impl ? e->ops->warm(e->impl) : -1.0;
 }
 
+uint32_t qd_engine_shed_parked(qd_engine *e, int level, uint64_t *freed) {
+  if (freed)
+    *freed = 0;
+  return e && e->impl && e->ops->shed_parked ? e->ops->shed_parked(e->impl, level, freed)
+                                             : 0;
+}
+
 const char *qd_engine_error(const qd_engine *e) {
   return e && e->impl ? e->ops->error(e->impl) : "no engine";
 }

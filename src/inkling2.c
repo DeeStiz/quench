@@ -1467,6 +1467,10 @@ static const char *inkling2_draft_mode(const qd_adapter *a) {
   return (e->options.copy_gram && e->options.batch_verify) ? "copy" : "plain";
 }
 
+static uint32_t inkling2_shed(qd_adapter *a, int level, uint64_t *freed) {
+  return ink_park_shed(&((ink_engine *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_inkling2_adapter_ops = {
     .arch = QD_ARCH_INKLING2,
     .name = "inkling2_loop",
@@ -1478,4 +1482,5 @@ const qd_adapter_ops qd_inkling2_adapter_ops = {
     .warm = inkling2_warm,
     .error = inkling2_error,
     .draft_mode = inkling2_draft_mode,
+    .shed_parked = inkling2_shed,
 };

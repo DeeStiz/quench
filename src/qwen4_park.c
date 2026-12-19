@@ -1,6 +1,7 @@
 // Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
 #include "qwen4_park.h"
 #include "park_copy.h"
+#include "park_shed.h"
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -599,4 +600,23 @@ int q4_unpark_prompt(qwen4_park_state *e, q4_parked *q, int consuming) {
   if (consuming)
     q4_drop_parked(q);
   return 0;
+}
+
+// Shared pages stay until their last parked owner goes, so the bytes
+// released come from the deduplicated totals.
+uint32_t q4_park_shed(qwen4_park_state *e, int level, uint64_t *freed) {
+  qd_shed_entry list[Q4_PARK_SLOTS];
+  uint32_t slot[Q4_PARK_SLOTS], drop[Q4_PARK_SLOTS], n = 0, count;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    if (e->parks[i].valid) {
+      list[n] = (qd_shed_entry){e->parks[i].bytes, e->parks[i].tick};
+      slot[n++] = i;
+    }
+  uint64_t before = q4_parked_total(e, NULL, NULL, &count);
+  uint32_t k = qd_shed_select(level, list, n, drop);
+  for (uint32_t j = 0; j < k; ++j)
+    q4_drop_parked(&e->parks[slot[drop[j]]]);
+  if (freed)
+    *freed = before - q4_parked_total(e, NULL, NULL, &count);
+  return k;
 }

@@ -1,6 +1,7 @@
 // Modular host-RAM conversation parking for Gemma 4. See gemma4_park.h.
 #include "gemma4_park.h"
 #include "park_copy.h"
+#include "park_shed.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -324,4 +325,30 @@ uint32_t gemma4_park_swap(gemma4_park *p, const gemma4_config *cfg,
              saved_logits);
   free_slot(&target);
   return valid;
+}
+
+uint32_t gemma4_park_shed(gemma4_park *p, int level, uint64_t *freed) {
+  uint32_t n = p ? p->count : 0, k = 0;
+  uint64_t before = p ? p->total_bytes : 0;
+  if (n) {
+    qd_shed_entry *list = malloc(n * sizeof *list);
+    uint32_t *drop = malloc(n * sizeof *drop);
+    uint8_t *gone = calloc(n, 1);
+    if (list && drop && gone) {
+      for (uint32_t i = 0; i < n; ++i)
+        list[i] = (qd_shed_entry){p->slots[i].bytes, p->slots[i].tick};
+      k = qd_shed_select(level, list, n, drop);
+      for (uint32_t j = 0; j < k; ++j)
+        gone[drop[j]] = 1;
+      for (uint32_t i = n; i-- > 0;)
+        if (gone[i])
+          remove_slot(p, i);
+    }
+    free(list);
+    free(drop);
+    free(gone);
+  }
+  if (freed)
+    *freed = before - (p ? p->total_bytes : 0);
+  return k;
 }

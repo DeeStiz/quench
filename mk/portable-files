@@ -239,3 +239,4 @@ tests/manifest_lint_test.py
 mk/engine.mk
 tests/engine_abi_test.py
 tests/native_engine_reset_test.py
+src/park_shed.h

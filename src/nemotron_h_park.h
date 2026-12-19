@@ -54,5 +54,8 @@ int nh_park_resume(nh_park_store *st, nh_stage_data_fn data_fn,
 void nh_park_save_prompt(nh_park_store *st, nh_stage_data_fn data_fn,
                          const uint32_t *ids, uint32_t count, uint32_t reused);
 void nh_park_push_live(nh_park_store *st, uint32_t id);
+// Memory pressure (park_shed.h): drop least recent parked conversations,
+// never the live one. Returns how many; *freed gets the host bytes released.
+uint32_t nh_park_shed(nh_park_store *st, int level, uint64_t *freed);
 
 #endif

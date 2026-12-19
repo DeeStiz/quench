@@ -133,6 +133,9 @@ int q4_preserve_pages(qwen4_park_state *e, uint32_t end,
 int q4_tail_copy(qwen4_park_state *e, uint32_t len, uint8_t *tail, int save);
 void q4_release_snapshot(q4_snapshot *s);
 void q4_drop_parked(q4_parked *p);
+// Memory pressure (park_shed.h): drop least recent parked conversations,
+// never the live one. Returns how many; *freed gets the host bytes released.
+uint32_t q4_park_shed(qwen4_park_state *e, int level, uint64_t *freed);
 int q4_mark_in(const q4_snapshot *s, const uint32_t *ids, uint32_t len);
 void q4_adopt_marks(qwen4_park_state *e, q4_parked *q, uint32_t len,
                     int consuming);

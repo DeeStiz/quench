@@ -870,6 +870,10 @@ static const char *mg15_draft_mode(const qd_adapter *a) {
   return ((const mg15_engine *)a)->g.draft ? "dflash2" : "plain";
 }
 
+static uint32_t mg15_shed(qd_adapter *a, int level, uint64_t *freed) {
+  return mg15_park_shed(((mg15_engine *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_muse_glimmer_adapter_ops = {
     .arch = QD_ARCH_MUSE_GLIMMER,
     .name = "muse_glimmer",
@@ -885,4 +889,5 @@ const qd_adapter_ops qd_muse_glimmer_adapter_ops = {
     .tap = mg15_tap,
     .logits = mg15_logits,
     .logical_layers = mg15_logical_layers,
+    .shed_parked = mg15_shed,
 };

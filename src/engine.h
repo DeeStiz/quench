@@ -190,6 +190,12 @@ const char *qd_engine_draft_mode(const qd_engine *e);
 // One small GPU submission, so the GPU does not idle between requests;
 // returns its seconds, or -1 (also while a request runs).
 double qd_engine_warm(qd_engine *e);
+// Memory pressure: level QD_SHED_WARN (1) drops the least recent host-parked
+// conversations until at most half of their bytes remain, QD_SHED_CRITICAL
+// (2) drops them all (park_shed.h). The live conversation is kept. Call only
+// between requests, from the thread that owns the engine. Returns how many
+// were dropped (0 for families without parking) and the bytes in *freed.
+uint32_t qd_engine_shed_parked(qd_engine *e, int level, uint64_t *freed);
 void qd_engine_close(qd_engine *e);
 
 #endif

@@ -1,5 +1,6 @@
 // Synthetic BF16 buffers exercise modulo wrap, branch rejection and score restore.
 #include "../src/muse_glimmer_park.h"
+#include "../src/park_shed.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -177,6 +178,10 @@ int main(void) {
   s = install(200, 320, 320);
   assert(!mg15_park_select(p, &g, &s, c, 300).reused);
   assert(mg15_park_count(p) == 2);
+  // A server warning (park_shed.h) drops the older snapshot, keeps admitting.
+  uint64_t before = mg15_park_bytes(p), freed = 0;
+  assert(mg15_park_shed(p, QD_SHED_WARN, &freed) >= 1 && mg15_park_count(p) <= 1 &&
+         freed == before - mg15_park_bytes(p) && freed);
   mg15_park_pressure(p, 1);
   assert(!mg15_park_count(p) && !mg15_park_bytes(p));
   mg15_park_mark(p, &s, 0, NULL);
@@ -188,6 +193,9 @@ int main(void) {
   mg15_park_pressure(p, 0);
   mg15_park_mark(p, &s, 0, NULL);
   assert(mg15_park_count(p) == 1 && mg15_park_bytes(p));
+  assert(mg15_park_shed(p, QD_SHED_CRITICAL, &freed) == 1 && !mg15_park_count(p) && freed);
+  mg15_park_pressure(p, 0);
   mg15_park_close(p);
+  assert(mg15_park_shed(NULL, QD_SHED_WARN, &freed) == 0 && !freed);
   puts("muse_glimmer_park_test: ok");
 }
