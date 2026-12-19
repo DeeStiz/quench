@@ -350,9 +350,8 @@ static A run_cross_attn(const char *prefix, A x, A ctx, int nheads, int hd,
     k = apply_split_rope(k, k_rope ? *k_rope : *q_rope);
   }
 
-  A out = OP(fast_scaled_dot_product_attention, cast(q, MLX_FLOAT16),
-             cast(k, MLX_FLOAT16), v, 1.0f / sqrtf((float)hd), "", none, none,
-             true);
+  A out = full_attention(cast(q, MLX_FLOAT16), cast(k, MLX_FLOAT16), v,
+                         1.0f / sqrtf((float)hd), none, true);
 
   // Gated attention: 2 * sigmoid(to_gate_logits(x)) per head (computed in F32).
   A gl = proj(x, prefix, "to_gate_logits.weight", true);

@@ -33,6 +33,15 @@ int main(void) {
   assert(out[0] == 1 && out[1] == 2 && out[2] == 2 && out[3] == 3 &&
          out[4] == 2 && out[5] == 3);
   release_to(0);
+  // Equal logits must average all three values, including the distant row.
+  x = hold(mlx_array_new_data(data, DIMS(3, 2), MLX_FLOAT32));
+  v = heads(x, 2);
+  q = mul(v, scalar(0));
+  a = finish(0, attend(q, q, v, none));
+  out = mlx_array_data_float32(a);
+  for (int i = 0; i < 6; ++i)
+    assert(fabsf(out[i] - (3 + i % 2)) < 1e-5f);
+  release_to(0);
   mlx_stream_free(stream);
   return 0;
 }

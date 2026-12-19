@@ -172,8 +172,36 @@ A linear(A x, const char *prefix, const char *name) {
 A heads(A x, int d) {
   return permute(reshape(x, 1, dim(x, 0), -1, d), 0, 2, 1, 3);
 }
+// Homebrew ships both signatures as mlx-c 0.8.0. Dispatch on the declaration
+// so a different ABI fails at compile time instead of shifting mask arguments.
+typedef int (*legacy_sdpa)(A *, A, A, A, float, const char *, A, A, bool,
+                           mlx_stream);
+typedef int (*window_sdpa)(A *, A, A, A, float, int, const char *, A, A, bool,
+                           mlx_stream);
+
+static int legacy_attention(legacy_sdpa fn, A *out, A q, A k, A v, float scale,
+                            A mask, bool fused) {
+  return fn(out, q, k, v, scale, mask.ctx ? "array" : "", mask, none, fused,
+            stream);
+}
+
+static int window_attention(window_sdpa fn, A *out, A q, A k, A v, float scale,
+                            A mask, bool fused) {
+  // MLX uses -1 for unrestricted attention.
+  return fn(out, q, k, v, scale, -1, mask.ctx ? "array" : "", mask, none, fused,
+            stream);
+}
+
+A full_attention(A q, A k, A v, float scale, A mask, bool force_fused) {
+  A out = mlx_array_new();
+  auto fn = &mlx_fast_scaled_dot_product_attention;
+  auto call = _Generic(fn, legacy_sdpa: legacy_attention,
+                       window_sdpa: window_attention);
+  check(call(fn, &out, q, k, v, scale, mask, force_fused));
+  return hold(out);
+}
+
 A attend(A q, A k, A v, A mask) {
-  A a = OP(fast_scaled_dot_product_attention, q, k, v, 1.f / sqrtf(dim(q, 3)),
-           mask.ctx ? "array" : "", mask, none, false);
+  A a = full_attention(q, k, v, 1.f / sqrtf(dim(q, 3)), mask, false);
   return reshape(permute(a, 0, 2, 1, 3), dim(a, 2), -1);
 }
