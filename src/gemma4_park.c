@@ -1,5 +1,6 @@
 // Modular host-RAM conversation parking for Gemma 4. See gemma4_park.h.
 #include "gemma4_park.h"
+#include "park_copy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -52,32 +53,54 @@ static uint32_t lru_index(const gemma4_park *p) {
   return best;
 }
 
-static void ring_copy_out(uint8_t *dst, const uint8_t *ring, uint32_t slots,
-                          uint32_t start, uint32_t len, size_t row_bytes) {
+// Queue the copy of rows [start, start + len) of a ring of `slots` rows
+// to (save) or from a contiguous host buffer: at most two spans.
+static void ring_queue(pc_batch *b, uint8_t *ring, uint8_t *host, uint32_t slots,
+                       uint32_t start, uint32_t len, size_t row_bytes, int save) {
   if (!len)
     return;
   uint32_t s0 = start % slots;
   uint32_t first = slots - s0;
   if (first > len)
     first = len;
-  memcpy(dst, ring + (size_t)s0 * row_bytes, (size_t)first * row_bytes);
-  if (len > first)
-    memcpy(dst + (size_t)first * row_bytes, ring,
-           (size_t)(len - first) * row_bytes);
+  uint8_t *r[2] = {ring + (size_t)s0 * row_bytes, ring};
+  uint8_t *h[2] = {host, host + (size_t)first * row_bytes};
+  size_t n[2] = {(size_t)first * row_bytes, (size_t)(len - first) * row_bytes};
+  for (int i = 0; i < 2; ++i)
+    if (save)
+      pc_add(b, h[i], r[i], n[i]);
+    else
+      pc_add(b, r[i], h[i], n[i]);
 }
 
-static void ring_copy_in(uint8_t *ring, const uint8_t *src, uint32_t slots,
-                         uint32_t start, uint32_t len, size_t row_bytes) {
-  if (!len)
-    return;
-  uint32_t s0 = start % slots;
-  uint32_t first = slots - s0;
-  if (first > len)
-    first = len;
-  memcpy(ring + (size_t)s0 * row_bytes, src, (size_t)first * row_bytes);
-  if (len > first)
-    memcpy(ring, src + (size_t)first * row_bytes,
-           (size_t)(len - first) * row_bytes);
+// Copy every layer's K and V between the live caches and a slot's packed
+// payload: full layers' first `valid` rows, sliding layers' ring rows
+// [slide_start, slide_start + slide_len).
+static void copy_kv(const gemma4_config *cfg, const gemma4_roles *roles,
+                    void *(*data_fn)(unsigned), uint8_t *host, uint32_t valid,
+                    uint32_t slide_start, uint32_t slide_len, int save) {
+  size_t glb_row = (size_t)cfg->global_kv_heads * cfg->global_head_dim * 2u;
+  size_t loc_row = (size_t)cfg->kv_heads * cfg->head_dim * 2u;
+  pc_batch b = {0};
+  for (uint32_t i = 0; i < cfg->layers; ++i) {
+    const gemma4_layer *l = &roles->layers[i];
+    uint8_t *cache[2] = {data_fn(l->kc), data_fn(l->vc)};
+    for (int kv = 0; kv < 2; ++kv) {
+      if (cfg->layer_is_full[i]) {
+        size_t nbytes = (size_t)valid * glb_row;
+        if (save)
+          pc_add(&b, host, cache[kv], nbytes);
+        else
+          pc_add(&b, cache[kv], host, nbytes);
+        host += nbytes;
+      } else {
+        ring_queue(&b, cache[kv], host, l->slots, slide_start, slide_len, loc_row, save);
+        host += (size_t)slide_len * loc_row;
+      }
+    }
+  }
+  pc_run(&b);
+  pc_free(&b);
 }
 
 gemma4_park *gemma4_park_open(uint32_t max_slots, uint64_t max_bytes) {
@@ -200,27 +223,7 @@ int gemma4_park_save(gemma4_park *p, const gemma4_config *cfg,
   s.bytes = entry_bytes;
   s.tick = ++p->clock;
 
-  uint8_t *dst = s.kv;
-  size_t glb_row = (size_t)cfg->global_kv_heads * cfg->global_head_dim * 2u;
-  size_t loc_row = (size_t)cfg->kv_heads * cfg->head_dim * 2u;
-  for (uint32_t i = 0; i < cfg->layers; ++i) {
-    const gemma4_layer *l = &roles->layers[i];
-    const uint8_t *kc = (const uint8_t *)data_fn(l->kc);
-    const uint8_t *vc = (const uint8_t *)data_fn(l->vc);
-    if (cfg->layer_is_full[i]) {
-      size_t nbytes = (size_t)valid * glb_row;
-      memcpy(dst, kc, nbytes);
-      dst += nbytes;
-      memcpy(dst, vc, nbytes);
-      dst += nbytes;
-    } else {
-      size_t nbytes = (size_t)slide_len * loc_row;
-      ring_copy_out(dst, kc, l->slots, slide_start, slide_len, loc_row);
-      dst += nbytes;
-      ring_copy_out(dst, vc, l->slots, slide_start, slide_len, loc_row);
-      dst += nbytes;
-    }
-  }
+  copy_kv(cfg, roles, data_fn, s.kv, valid, slide_start, slide_len, 1);
 
   p->slots[p->count++] = s;
   p->total_bytes += entry_bytes;
@@ -277,27 +280,7 @@ static void apply_slot(const park_slot *s, const gemma4_config *cfg,
     *saved_count = 0u;
     *saved_token = 0u;
   }
-  const uint8_t *src = s->kv;
-  size_t glb_row = (size_t)cfg->global_kv_heads * cfg->global_head_dim * 2u;
-  size_t loc_row = (size_t)cfg->kv_heads * cfg->head_dim * 2u;
-  for (uint32_t i = 0; i < cfg->layers; ++i) {
-    const gemma4_layer *l = &roles->layers[i];
-    uint8_t *kc = (uint8_t *)data_fn(l->kc);
-    uint8_t *vc = (uint8_t *)data_fn(l->vc);
-    if (cfg->layer_is_full[i]) {
-      size_t nbytes = (size_t)valid * glb_row;
-      memcpy(kc, src, nbytes);
-      src += nbytes;
-      memcpy(vc, src, nbytes);
-      src += nbytes;
-    } else {
-      size_t nbytes = (size_t)s->slide_len * loc_row;
-      ring_copy_in(kc, src, l->slots, s->slide_start, s->slide_len, loc_row);
-      src += nbytes;
-      ring_copy_in(vc, src, l->slots, s->slide_start, s->slide_len, loc_row);
-      src += nbytes;
-    }
-  }
+  copy_kv(cfg, roles, data_fn, s->kv, valid, s->slide_start, s->slide_len, 0);
 }
 
 uint32_t gemma4_park_restore(gemma4_park *p, const gemma4_config *cfg,

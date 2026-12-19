@@ -1,5 +1,6 @@
 // Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
 #include "qwen4_park.h"
+#include "park_copy.h"
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -40,7 +41,8 @@ void q4_park_free(qwen4_park_state *e) {
   memset(e, 0, sizeof *e);
 }
 
-// Copy the rolling state of bank out (save) or in, in parallel across layers.
+// Copy the rolling state of bank out (save) or in (park_copy splits large
+// copies across threads).
 int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
   uint64_t offsets[Q4_STATE_PARTS];
   void *bufs[Q4_STATE_PARTS];
@@ -52,24 +54,11 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
     offsets[i] = off;
     off += e->state_sizes[i];
   }
-  const uint64_t *offs = offsets;
-  void *const *ptrs = bufs;
-  const uint64_t *sizes = e->state_sizes;
-#ifdef __APPLE__
-  dispatch_apply(e->state_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
-    if (save)
-      memcpy(data + offs[i], ptrs[i], sizes[i]);
-    else
-      memcpy(ptrs[i], data + offs[i], sizes[i]);
-  });
-#else
-  for (size_t i = 0; i < e->state_count; ++i) {
-    if (save)
-      memcpy(data + offs[i], ptrs[i], sizes[i]);
-    else
-      memcpy(ptrs[i], data + offs[i], sizes[i]);
-  }
-#endif
+  pc_span spans[Q4_STATE_PARTS];
+  for (uint32_t i = 0; i < e->state_count; ++i)
+    spans[i] = save ? (pc_span){data + offsets[i], bufs[i], e->state_sizes[i]}
+                    : (pc_span){bufs[i], data + offsets[i], e->state_sizes[i]};
+  pc_copy(spans, e->state_count);
   return 0;
 }
 

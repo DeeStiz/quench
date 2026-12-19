@@ -159,6 +159,11 @@ src/chat_request.c
 src/chat_request.h
 tests/chat_request_test.c
 # Pure-C23 F_NOCACHE persistent SSD parking/prefix blob store and its CPU test.
+src/park_copy.c
+src/park_copy.h
+tests/park_copy_test.c
+tests/park_copy_bench.c
+mk/park_copy.mk
 src/park_store.c
 src/park_store.h
 tests/park_store_test.c

@@ -84,6 +84,8 @@ nemochonk-residual-unit-test
 api-anthropic-test
 anthropic-http-test
 park-store-test
+park-copy-test
+park-copy-benchmark
 muse-glimmer-compare-test
 muse-glimmer-config-test
 muse-glimmer-park-test
