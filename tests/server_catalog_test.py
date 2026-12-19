@@ -96,6 +96,7 @@ def run(base):
         assert entry["pricing"]["prompt"] == "0"
         assert server.get("/v1/models/stub")[1]["quench"]["active"]
         assert load(server, "quench/one")["changed"]
+        assert f"vendor/one park_bytes={8 << 30}\n" in server.log()
         assert not load(server, "one")["changed"]
         # Finish a shard in place, drop in a new model, and clear a duplicate.
         checkpoint(root / "unfinished")
@@ -151,6 +152,9 @@ def run(base):
         assert server.get(gateway)[0] == 503
         (base / "offline").rename(root)
         assert ids(server, gateway) == names
+    with Server(mp.RUNNER, primary, *flags, "--park-gib", "2", "--park-gib", "stub=1") as server:
+        assert load(server, "two")["changed"]
+        assert f"/two park_bytes={2 << 30}\n" in server.log()
     with Server(mp.RUNNER, primary, "--alt-model", f"special={renamed}") as server:
         assert ids(server) == {"stub", "special"}
         assert ids(server, gateway) == {"stub"}

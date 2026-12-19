@@ -103,6 +103,7 @@ typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
   const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
   model_slot models[ENGINE_SLOTS];
+  cache_settings discovery_cache;
   media_slot image_models[MAX_IMAGE_MODELS];
   media_slot tts_models[MAX_VOICE_MODELS];
   media_slot asr_models[MAX_VOICE_MODELS];
@@ -1328,10 +1329,11 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
 
 // Only the generation queue owner writes these slots. The catalog and HTTP
 // threads use independent snapshots. A switch can still reopen its predecessor.
-static void discovered_slot(model_slot *m, const qs_entry *e) {
+static void discovered_slot(const config *cfg, model_slot *m, const qs_entry *e) {
   *m = (model_slot){.arch = e->arch, .vision = e->vision, .stamp = e->stamp,
-                    .cache = {.capacity = e->plan.capacity},
+                    .cache = cfg->discovery_cache,
                     .est_bytes = e->plan.plan.total};
+  m->cache.capacity = e->plan.capacity;
   strcpy(m->dir, e->dir);
   strcpy(m->name, e->plan.name);
 }
@@ -1357,7 +1359,7 @@ static int prepare_discovered(server *s, connection *c, const qs_entry *entry,
     qt_free(s->cached[i]);
     s->cached[i] = NULL;
   }
-  discovered_slot(&s->cfg->models[i], entry);
+  discovered_slot(s->cfg, &s->cfg->models[i], entry);
   pthread_mutex_lock(&s->plan_lock);
   s->plans[i] = entry->plan;
   s->plan_ready[i] = 1;
@@ -2872,7 +2874,7 @@ static json_t *model_json(server *s, uint32_t i, int opencode) {
 
 static json_t *discovered_json(server *s, const qs_entry *e, int opencode) {
   model_slot m;
-  discovered_slot(&m, e);
+  discovered_slot(s->cfg, &m, e);
   return describe_model(s, &m, &e->plan, opencode);
 }
 
@@ -3734,6 +3736,10 @@ int main(int argc, char **argv) {
   }
   for (uint32_t i = 0; i < cfg.model_count; ++i)
     cfg.models[i].cache = defaults;
+  // Drop-ins use BF16 and the planned capacity, but inherit the global
+  // parking budget (including whether tuning may choose it).
+  cfg.discovery_cache.park_gib = defaults.park_gib;
+  cfg.discovery_cache.park_set = defaults.park_set;
   for (enum cache_key key = 0; key < CACHE_KEYS; ++key) {
     for (uint32_t i = 0; i < counts[key]; ++i) {
       const char *arg = overrides[key][i], *eq = strchr(arg, '=');
