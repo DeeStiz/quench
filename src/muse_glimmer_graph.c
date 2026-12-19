@@ -18,8 +18,9 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_verify_7", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_verify_8", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_draft_tap", 2, BIT(1), 0},
+    {"mg15_draft_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_draft_conv", 4, BIT(3), 0},
-    {"mg15_draft_block", 4, BIT(3), 0},
+    {"mg15_draft_parts", 4, BIT(3), 0},
     {"mg15_q4_embed", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_q4_matvec_m1", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
@@ -69,7 +70,8 @@ const char *const *mg15_ops_kernels(uint32_t *count) {
 static const char *const mgdf_kernels[] = {
     "mg15_verify_2", "mg15_verify_3", "mg15_verify_4", "mg15_verify_5",
     "mg15_verify_6", "mg15_verify_7", "mg15_verify_8", "mg15_draft_tap",
-    "mg15_verify_sums", "mg15_draft_conv", "mg15_draft_block", "vocab_topk_pass1_16",
+    "mg15_verify_sums", "mg15_draft_q4", "mg15_draft_conv",
+    "mg15_draft_parts", "vocab_topk_pass1_16",
     "vocab_topk_pass2_16", "dflash_bf16_linear_small"
 };
 
@@ -230,6 +232,15 @@ static void draft_conv(builder *b, mgdf_conv conv, uint32_t x, uint32_t delta,
        2, MGDF_H / 256, MGDF_BLOCK, 1u, 256u);
 }
 
+// A single mask block always covers all 16 rows. Two SIMD groups
+// cover adjacent tiles on the wider query and feedforward projections.
+static void draft_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t out,
+                         uint32_t k, uint32_t n) {
+  uint32_t groups = n == MGDF_Q || n == MGDF_FF ? 2u : 1u;
+  emit(b, "mg15_draft_q4", B(x, w.packed, w.scale, w.offset, out), 5,
+       P(k, n, MGDF_BLOCK), 3, n / (32u * groups), 1u, 1u, 32u * groups);
+}
+
 int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
                uint32_t max_ops, uint32_t *count) {
   g->error[0] = 0;
@@ -259,6 +270,15 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
   uint32_t ids = alloc_buf(g, rows * blocks * MGDF_TOP * 4u);
   uint32_t bad = alloc_buf(g, rows * blocks * 4u);
   uint32_t meta = alloc_buf(g, rows * 16u);
+  // Provision the largest block for every prefix, including the primer at 0.
+  const uint32_t max_parts = 16u;
+  // Each query sees a local prefix and all later mask positions.
+  // The first query sees the longest span. Split it into 32-key tiles.
+  uint32_t span = prefix + 1u < MGDF_WINDOW ? prefix + 1u : MGDF_WINDOW;
+  uint32_t parts = up_div(span + m - 1u, 32u);
+  if (parts > max_parts)
+    parts = max_parts;
+  uint32_t partial = alloc_buf(g, m * 32u * max_parts * 130u * 4u);
   if (rows > 1u)
     b.sums = alloc_buf(g, (uint64_t)rows * (h / 16u) * 4u);
   if (g->error[0])
@@ -272,28 +292,30 @@ int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
     const mgdf_layer *l = &d->layer[i];
     draft_norm(&b, x, l->in_norm, norm, m, 1, prefix);
     draft_conv(&b, l->attn_conv, norm, delta, conv, 0);
-    emit_linear(&b, conv, l->q, query, h, q, m);
-    emit_linear(&b, conv, l->k, key, h, kv, m);
-    emit_linear(&b, conv, l->v, value, h, kv, m);
+    draft_linear(&b, conv, l->q, query, h, q);
+    draft_linear(&b, conv, l->k, key, h, kv);
+    draft_linear(&b, conv, l->v, value, h, kv);
     draft_norm(&b, query, l->q_norm, qr, m, 32, prefix);
     draft_norm(&b, key, l->k_norm, kr, m, 8, prefix);
     // The assistant ring has sixteen extra slots for these disposable K/Vs.
     emit(&b, "mg15_kv_append", B(kr, value, l->kc, l->vc), 4,
          P(kv, m, prefix, d->slots), 4, m * kv / 256, 1, 1, 256);
-    emit(&b, "mg15_draft_block", B(qr, l->kc, l->vc, query), 4,
-         P(prefix, m, d->slots, 32u, 8u, MGDF_WINDOW), 6, 32u, 1u, 1u, 32u);
-    emit_linear(&b, query, l->o, norm, q, h, m);
+    emit(&b, "mg15_draft_parts", B(qr, l->kc, l->vc, partial), 4,
+         P(prefix, m, d->slots, 32u, 8u, MGDF_WINDOW, parts), 7, 32u, 1u, parts, 32u);
+    emit(&b, "mg15_attn_merge", B(partial, query), 2, P(parts, 32u), 2, 32u,
+         m, 1u, 128u);
+    draft_linear(&b, query, l->o, norm, q, h);
     draft_conv(&b, l->attn_conv, norm, delta, conv, 1);
     emit(&b, "mg15_residual_add", B(x, conv), 2, P(m * h), 1,
          m * h / 256u, 1u, 1u, 256u);
 
     draft_norm(&b, x, l->mid_norm, norm, m, 1, prefix);
     draft_conv(&b, l->mlp_conv, norm, delta, conv, 0);
-    emit_linear(&b, conv, l->gate, gate, h, f, m);
-    emit_linear(&b, conv, l->up, up, h, f, m);
+    draft_linear(&b, conv, l->gate, gate, h, f);
+    draft_linear(&b, conv, l->up, up, h, f);
     emit(&b, "mg15_swiglu", B(gate, up, gate), 3, P(m * f), 1,
          m * f / 256u, 1u, 1u, 256u);
-    emit_linear(&b, gate, l->down, norm, f, h, m);
+    draft_linear(&b, gate, l->down, norm, f, h);
     draft_conv(&b, l->mlp_conv, norm, delta, conv, 1);
     emit(&b, "mg15_residual_add", B(x, conv), 2, P(m * h), 1,
          m * h / 256u, 1u, 1u, 256u);

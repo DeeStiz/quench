@@ -60,3 +60,56 @@ were no swapouts. Separate comparisons covered single-key tails, ring
 wrap and contexts through 131,072. The previous plain decoder, new plain
 decoder and all assisted caps from two to eight matched on 316 transitions
 each and every final BF16 logit row, including retries and interruptions.
+
+## Reducing work in the assistant
+
+Each of the five assistant layers projects 16 rows. A SIMD group now
+computes a 16 by 32 output tile directly from the packed weights, with
+the accumulators in registers. The previous projection staged weights
+for a 64-row batch. The inner loop uses eight 16-element steps. An earlier
+version compared its induction variable to a moving upper bound and made
+the assistant slower on all 1,895 paired blocks, even though it ran the
+same number of steps. Keeping that bound constant matters on this M5 Max.
+
+Attention still sees the entire 16-row mask block. Up to 16 partitions
+process the visible range in 32-key tiles. Each produces an FP32 numerator,
+maximum and sum. The existing attention merge combines them before BF16
+rounding. This changes the assistant's reduction order and can change its
+proposals. The target still samples each position with its own causal mask.
+
+### Recorded conversation
+
+| Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 30ad63b | 63.85 | 124.47 | 40.79 | 168.05 | 188.36 |
+| Both changes | 63.49 | 121.96 | 41.63 | 165.58 | 185.49 |
+
+All target draws and reused lengths matched. The target accepted
+3,179 of 4,594 proposals before and 3,177 of 4,597 after. Peak process
+footprint was 3,440,544,024 bytes across the two runs. Planned GPU
+scratch grew by 4,259,840 bytes to 250,724,352 bytes at 131,072 positions.
+
+### Testing the changes separately
+
+In a diagnostic build we ran every turn once, then retried that exact
+prompt three times. Each variant ran once per turn and three times in
+each position. The table counts decode after the first ID, excluding the
+prefill for the initial request and the prompt restores for the retries.
+
+| Assistant | Decode (s) | GPU decode (s) | IDs/s |
+| --- | ---: | ---: | ---: |
+| 30ad63b | 128.84 | 127.09 | 39.40 |
+| Direct projection | 126.92 | 125.19 | 40.00 |
+| Attention partitions | 127.95 | 126.20 | 39.68 |
+| Both changes | 126.13 | 124.40 | 40.25 |
+
+All 5,089 draws matched the plain decoder in each variant. The combined
+change reduced decode time on 11 of 12 turns and by 2.1% in aggregate.
+Pressure was normal, thermal state at most fair and no swapouts occurred in either experiment.
+
+Separately, all 614,400 BF16 projection values across the five shapes
+matched. Across 19 attention cases including ring wrap, the maximum
+relative RMS difference was 0.00102 and the maximum absolute difference
+was 0.001953125. The plain decoder and assisted caps two through eight
+each matched the reference across 316 transitions and all final BF16
+logit rows. The HTTP test also exercised xhigh and a tool call.

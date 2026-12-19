@@ -264,6 +264,37 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(ops[n - 1].groups[1] == rows - 1u && g.scratch.bytes == primed);
   }
   assert(mgdf_graph(&g, 0, 0, ops, MG15_MAX_OPS, &n));
+  // Exercise both sides of the first tile and the partition cap,
+  // then the window limit and the ring crossing with a partial tail.
+  static const struct {
+    uint32_t prefix, parts;
+  } spans[] = {{0, 1}, {16, 1}, {17, 2}, {464, 15}, {465, 16},
+               {2047, 16}, {2048, 16}, {4105, 16}, {32019, 16}};
+  for (size_t i = 0; i < sizeof spans / sizeof spans[0]; ++i) {
+    assert(!mgdf_graph(&g, spans[i].prefix, 4u, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan) && g.scratch.bytes == primed);
+    uint32_t matrices = 0, merges = 0;
+    for (uint32_t j = 0; j < n; ++j) {
+      const qd_op *op = &ops[j];
+      if (!strcmp(op->kernel, "mg15_draft_q4")) {
+        assert(!(op->params[0] % 256u) && op->params[2] == MGDF_BLOCK);
+        assert(op->groups[0] * op->width == op->params[1]);
+        assert(op->groups[1] == 1u && op->groups[2] == 1u);
+        assert(op->width == 32u || op->width == 64u);
+        ++matrices;
+      } else if (!strcmp(op->kernel, "mg15_draft_parts")) {
+        assert(op->groups[2] == spans[i].parts && op->params[6] == spans[i].parts);
+        assert(op->params[0] == spans[i].prefix && op->params[1] == MGDF_BLOCK);
+        assert(j + 1u < n);
+        const qd_op *merge = &ops[j + 1u];
+        assert(!strcmp(merge->kernel, "mg15_attn_merge"));
+        assert(merge->buffers[0] == op->buffers[3]);
+        assert(merge->params[0] == spans[i].parts && merge->groups[1] == MGDF_BLOCK);
+        ++merges;
+      }
+    }
+    assert(matrices == 7u * MGDF_LAYERS && merges == MGDF_LAYERS);
+  }
   assert(mgdf_graph(&g, 0, MGDF_MAX_VERIFY, ops, MG15_MAX_OPS, &n));
   assert(mg15_graph_build(&g, 0, MGDF_MAX_VERIFY + 1, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
   g.draft = NULL;
