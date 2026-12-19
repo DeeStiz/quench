@@ -9,13 +9,14 @@
 #define BIT(n) ((uint16_t)(1u << (n)))
 
 static const qd_signature k_mg15_sigs[] = {
-    {"mg15_verify_2", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_3", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_5", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_6", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_7", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"mg15_verify_8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_sums", 2, BIT(1), 0},
+    {"mg15_verify_2", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_3", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_4", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_5", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_6", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_7", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"mg15_verify_8", 6, BIT(4), BIT(1) | BIT(2) | BIT(3)},
     {"mg15_draft_tap", 2, BIT(1), 0},
     {"mg15_draft_conv", 4, BIT(3), 0},
     {"mg15_draft_block", 4, BIT(3), 0},
@@ -28,6 +29,9 @@ static const qd_signature k_mg15_sigs[] = {
     {"mg15_kv_append", 4, BIT(2) | BIT(3), 0},
     {"mg15_local_gqa_parts", 4, BIT(3), 0},
     {"mg15_global_gqa_parts", 4, BIT(3), 0},
+    {"mg15_local_gqa_quad", 4, BIT(3), 0},
+    {"mg15_global_gqa_pair", 4, BIT(3), 0},
+    {"mg15_global_gqa_quad", 4, BIT(3), 0},
     {"mg15_attn_merge", 2, BIT(1), 0},
     {"mg15_prefill_local", 4, BIT(3), 0},
     {"mg15_prefill_global", 4, BIT(3), 0},
@@ -43,6 +47,7 @@ static const char *const k_mg15_kernels[] = {
     "mg15_q4_embed",        "mg15_q4_matvec",        "mg15_q4_matvec_m1",
     "mg15_q4_staged",       "mg15_norm_rope",        "mg15_kv_append",
     "mg15_local_gqa_parts", "mg15_global_gqa_parts", "mg15_attn_merge",
+    "mg15_local_gqa_quad",  "mg15_global_gqa_pair",  "mg15_global_gqa_quad",
     "mg15_prefill_local",   "mg15_prefill_global",   "mg15_attn_gate",
     "mg15_swiglu",          "mg15_residual_add",     "mg15_copy_row",
     "mg15_softcap",         "mg15_argmax",           "mg15_q4_swiglu",
@@ -62,7 +67,7 @@ const char *const *mg15_ops_kernels(uint32_t *count) {
 static const char *const mgdf_kernels[] = {
     "mg15_verify_2", "mg15_verify_3", "mg15_verify_4", "mg15_verify_5",
     "mg15_verify_6", "mg15_verify_7", "mg15_verify_8", "mg15_draft_tap",
-    "mg15_draft_conv", "mg15_draft_block", "vocab_topk_pass1_16",
+    "mg15_verify_sums", "mg15_draft_conv", "mg15_draft_block", "vocab_topk_pass1_16",
     "vocab_topk_pass2_16", "dflash_bf16_linear_small"
 };
 
@@ -103,6 +108,7 @@ typedef struct {
   qd_op *ops;
   uint32_t count, max;
   int failed, verify;
+  uint32_t sums, sum_input;
 } builder;
 
 static int fail(builder *b, const char *fmt, ...) {
@@ -125,6 +131,8 @@ static void emit(builder *b, const char *kernel, const uint32_t *bufs,
     b->failed = 1;
     return;
   }
+  // A projection can only reuse its immediate sibling's activation sums.
+  b->sum_input = 0;
   if (b->count >= b->max) {
     fail(b, "Muse Glimmer graph exceeded %u ops", b->max);
     return;
@@ -154,8 +162,14 @@ static void emit_linear(builder *b, uint32_t x, mg15_q4 w, uint32_t y,
     emit(b, "mg15_q4_matvec_m1", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, 1u), 3, up_div(n, 8u), 1u, 1u, 256u);
   } else if (b->verify) {
-    emit(b, mgdf_kernels[m - 2u], B(x, w.packed, w.scale, w.offset, y), 5,
-         P(k, n, m), 3, up_div(n, 8u), 1u, 1u, 256u);
+    if (b->sum_input != x || !x)
+      emit(b, "mg15_verify_sums", B(x, b->sums), 2, P(0u), 1,
+           k / 512u * m, 1u, 1u, 32u);
+    uint32_t groups = m < 5u ? 2u : 1u;
+    emit(b, mgdf_kernels[m - 2u],
+         B(x, w.packed, w.scale, w.offset, y, b->sums), 6,
+         P(k, n, m), 3, n / (2u * groups), 1u, 1u, 32u * groups);
+    b->sum_input = x != y ? x : 0;
   } else if (m < 16u) {
     emit(b, "mg15_q4_matvec", B(x, w.packed, w.scale, w.offset, y), 5,
          P(k, n, m), 3, up_div(n, 4u), 1u, 1u, 128u);
@@ -339,6 +353,9 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
   if (g->error[0])
     return -1;
 
+  if (b.verify && rows > 1u)
+    b.sums = alloc_buf(g, (uint64_t)rows * (MGDF_H * MGDF_TAPS / 16u) * 4u);
+
   // Match the per-row decode partition count when verifying. The caller
   // stops before a length that would change either partition count.
   uint32_t parallel = b.verify ? 1u : rows;
@@ -394,14 +411,26 @@ int mg15_graph_build(mg15_graph *g, uint32_t pos0, uint32_t rows,
     if (rows < 16u) {
       uint32_t parts =
           mg15_decode_parts(pos0 + rows, parallel, sliding, c->sliding_window);
+      // A group of query heads can share reads only within one KV head.
       uint32_t group = heads / kvh;
+      uint32_t pack = 1u;
+      const char *op = sliding ? "mg15_local_gqa_parts" : "mg15_global_gqa_parts";
+      if (rows >= 3u && group % 4u == 0u) {
+        pack = 4u;
+        op = sliding ? "mg15_local_gqa_quad" : "mg15_global_gqa_quad";
+      } else if (!sliding && group % 2u == 0u) {
+        pack = 2u;
+        op = "mg15_global_gqa_pair";
+      }
+      uint32_t simds = (group / pack) % 2u ? 1u : 2u;
       if (sliding) {
-        emit(&b, "mg15_local_gqa_parts", B(qr, l->kc, l->vc, partial), 4,
-             P(pos0, parts, l->slots, heads, kvh, c->sliding_window), 6, kvh,
-             parts, rows, group * 32u);
+        emit(&b, op, B(qr, l->kc, l->vc, partial), 4,
+             P(pos0, parts, l->slots, heads, kvh, c->sliding_window), 6,
+             heads / (pack * simds), parts, rows, simds * 32u);
       } else {
-        emit(&b, "mg15_global_gqa_parts", B(qr, l->kc, l->vc, partial), 4,
-             P(pos0, parts, heads, kvh), 4, kvh, parts, rows, group * 32u);
+        emit(&b, op, B(qr, l->kc, l->vc, partial), 4,
+             P(pos0, parts, heads, kvh), 4,
+             heads / (pack * simds), parts, rows, simds * 32u);
       }
       emit(&b, "mg15_attn_merge", B(partial, ctx), 2, P(parts, heads), 2, heads,
            rows, 1u, D);
