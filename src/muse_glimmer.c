@@ -528,15 +528,26 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       memcpy(e->state.history + pos, q->ids + pos, (size_t)step * sizeof *q->ids);
       pos += step;
       e->state.valid = pos;
-      if (pos == mark || pos == early || mg15_park_count(e->park))
+      int cancelled = pos < q->count && q->prefill_progress &&
+                      q->prefill_progress(q->context, pos, q->count);
+      // An immediate retry can use a completed batch within the early
+      // checkpoint range. Only use spare RAM, never evict a conversation
+      // or start a disk write on cancellation.
+      int save = pos == mark || pos == early || (cancelled && pos < mark);
+      if (save || mg15_park_count(e->park))
         check_pressure(e->park);
-      if (pos == mark || pos == early) {
+      if (save) {
         double tp = now();
-        mg15_park_mark(e->park, &e->state, pos == early, disk);
+        mg15_park_mark(e->park, &e->state, cancelled || pos == early,
+                       cancelled ? NULL : disk);
         r->park_s += now() - tp;
       }
-      if (q->prefill_progress && q->prefill_progress(q->context, pos, q->count))
-        return EFAIL(e, "request cancelled");
+      if (cancelled) {
+        reset_state(e);
+        r->chunks = chunks;
+        r->chunk_seconds = e->chunk_s;
+        return 0;
+      }
     }
     e->state.saved_count = q->count;
     e->state.saved_token = *(const uint32_t *)stage_data(e->g.token);

@@ -161,6 +161,19 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 
 ## Conversation reuse
 
+During prefill the server [checks for a disconnect](muse-glimmer-performance.md#cancelling-a-long-prompt) between chunks and
+sends progress comments on a [streaming response](server.md#request-queue).
+A reset discards the unfinished live turn. Independent checkpoints and
+parked conversations can still be reused within the memory budget.
+If early checkpoints are enabled and the last completed chunk is within
+the eligible range, the engine can keep that chunk boundary in spare
+host memory for a retry. This never displaces a parked conversation or
+writes a checkpoint to disk at cancellation. A retry may have to
+process later chunks again. Run
+`tests/muse_glimmer_prefill_http.py MODEL ASSISTANT` with the project
+interpreter in an exclusive GPU window to check both a reset and a
+write-half close.
+
 Glimmer can resume a parked chat after a different request uses the GPU.
 Quench compares token IDs with both the active conversation and the snapshots.
 A rewind is safe only if the oldest required key and value remain in every

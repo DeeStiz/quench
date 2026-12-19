@@ -163,7 +163,8 @@ typedef struct {
   const qd_engine_sampling *sampling;
   const struct qv_prompt *vision; // Projected media. Incompatible with ID-only reuse.
   // Gemma and Glimmer call this between prefill chunks. Return nonzero to cancel
-  // before generation and discard the incomplete prefix.
+  // before generation and discard the incomplete live state. Independent
+  // checkpoints of completed chunks can survive in the host cache.
   int (*prefill_progress)(void *context, uint32_t done, uint32_t total);
 } qd_engine_request;
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q,

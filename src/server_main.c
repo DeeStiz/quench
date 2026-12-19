@@ -739,7 +739,7 @@ static void out_call(void *context, const char *name, const char *arguments) {
   }
 }
 
-// SSE comments keep long Gemma prompts alive and surface a closed
+// SSE comments keep long prompts alive and surface a closed
 // reader without treating a TCP write-half close as cancellation.
 static int on_prefill(void *context, uint32_t done, uint32_t total) {
   reply *x = context;
@@ -1614,6 +1614,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
   double wall = now() - start;
   if (c->profile)
     profile_memory("end", c->send_s);
+  if (!status && !result.generated && c->broken)
+    goto cleanup; // Disconnected between prompt chunks, before any output.
   if (!status && !x.parse_failed) {
     if (!x.stops.sequence)
       qc_parser_finish(x.parser);
@@ -1703,6 +1705,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
         result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued);
   }
+cleanup:
   qc_parser_free(x.parser);
   free(loop);
   qc_buf_free(&x.reasoning);
