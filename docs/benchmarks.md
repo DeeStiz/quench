@@ -32,6 +32,7 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
+| [Qwen4 scoring](../benchmarks/qwen4-score-bands-2026-12-18.csv) | Compare the same input, cache and pair. Use `kept=1` for timing. The [protocol](memory-planning.md#bounded-index-scoring) gives build hashes and flags. | Scratch is part of the Metal allocation. Adding the two counts it twice. |
 | [Service](../benchmarks/service-2026-12-13.csv) | `final-local-long` compares #135 and #179 at 65,532 IDs. `final-comparison` compares #179 and oMLX at 65,536. Filter `eligible=1` and separate cold and warm phases. | `ttft_ms` begins at request submission. `process_first_ms` starts at launch and may refer to the greeting. |
 | [Replay](../benchmarks/replay-2026-12-13.csv) | Match the step in each sequence and check cached IDs, image hits and reply hashes. | An immediate retry and a return after other conversations exercise different state. |
 | [Decode](../benchmarks/decoding-2026-12-13.csv) | Match task, precision, head and copy policy. The 256-ID runs time 255 transitions after the first ID. | Comparing rates without matching the generated ID hashes can reward a different answer. |

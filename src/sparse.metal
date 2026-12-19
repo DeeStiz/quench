@@ -100,10 +100,13 @@ kernel void index_scores(device B *queries, device B *keys,
 // positive scores in head order, as reduce_scores does. At the 64K chunk, 32x128
 // took 0.55 ms against 1.1 ms for 32x64 and 2.1 ms for 32x32; 64x64,
 // 64x128, 32x256 and 16x256 were slower than 32x128.
-template <int M, int N>
+template <int M, int N, bool Band>
 kernel void index_scores_reduced(device B *queries, device B *keys,
                                  device float *out, PARAM, GROUP,
                                  uint tid [[thread_index_in_threadgroup]]) {
+  // p[3] skips whole query rows, each with four 128-channel heads.
+  if constexpr (Band)
+    queries += p[3] * 512;
   using shape = dextents<int, 2>;
   threadgroup float tile[M * N];
   tensor<device B, shape, tensor_inline> lhs(queries, shape(128, p[0])),
@@ -126,11 +129,12 @@ kernel void index_scores_reduced(device B *queries, device B *keys,
     out[row * n + block] = s;
   }
 }
-#define SCORES(M, N)                                                           \
-  template [[host_name("index_scores_reduced_" #M "x" #N)]] kernel void         \
-  index_scores_reduced<M, N>(device B *, device B *, device float *, PARAM,     \
-                             GROUP, uint);
-SCORES(32, 128)
+template [[host_name("index_scores_reduced_32x128")]] kernel void
+index_scores_reduced<32, 128, false>(device B *, device B *, device float *,
+                                     PARAM, GROUP, uint);
+template [[host_name("index_scores_band_32x128")]] kernel void
+index_scores_reduced<32, 128, true>(device B *, device B *, device float *,
+                                    PARAM, GROUP, uint);
 kernel void reduce_scores(device const float *scores, device float *out, PARAM,
                           GLOBAL) {
   uint n = p[1], row = i / n, b = i % n;
@@ -256,12 +260,14 @@ inline void select_row(device const float *scores, device uint *selected,
   }
 }
 
+// Scores begin at band row zero. p[0] is its absolute position and p[2]
+// is the first output row in the prompt chunk (zero for a single band).
 kernel void select_blocks(device const float *scores, device uint *selected,
                           PARAM, GROUP,
                           uint tid [[thread_index_in_threadgroup]], LANE,
                           uint simd [[simdgroup_index_in_threadgroup]]) {
   threadgroup BlockSelection scratch;
-  select_row<256>(scores + g.x * p[1], selected + g.x * 512,
+  select_row<256>(scores + g.x * p[1], selected + (p[2] + g.x) * 512,
                   (p[0] + g.x + 1) / 4, tid, lane, simd, scratch);
 }
 
@@ -270,7 +276,7 @@ kernel void select_blocks_512(device const float *scores, device uint *selected,
                           uint tid [[thread_index_in_threadgroup]], LANE,
                           uint simd [[simdgroup_index_in_threadgroup]]) {
   threadgroup BlockSelection scratch;
-  select_row<512>(scores + g.x * p[1], selected + g.x * 512,
+  select_row<512>(scores + g.x * p[1], selected + (p[2] + g.x) * 512,
                   (p[0] + g.x + 1) / 4, tid, lane, simd, scratch);
 }
 
@@ -279,7 +285,7 @@ kernel void select_blocks_wide(device const float *scores, device uint *selected
                           uint tid [[thread_index_in_threadgroup]], LANE,
                           uint simd [[simdgroup_index_in_threadgroup]]) {
   threadgroup BlockSelection scratch;
-  select_row<1024>(scores + g.x * p[1], selected + g.x * 512,
+  select_row<1024>(scores + g.x * p[1], selected + (p[2] + g.x) * 512,
                   (p[0] + g.x + 1) / 4, tid, lane, simd, scratch);
 }
 

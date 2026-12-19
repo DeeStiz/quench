@@ -260,10 +260,10 @@ static void draft_model(void) {
 }
 
 // The engine's settings (src/engine.c setup) on a synthetic checkpoint.
-static void open_model(const spec *s) {
+static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant) {
   reset_device();
   bound = 0;
-  model = qd_model_new(CAPACITY, s->layers, s->kinds, 1);
+  model = qd_model_new(capacity, s->layers, s->kinds, 1);
   if (!model)
     die("qd_model_new");
   char name[200];
@@ -307,7 +307,8 @@ static void open_model(const spec *s) {
   if (qd_model_max_rows(model, CHUNK))
     die("qd_model_max_rows");
   qd_model_long_attention(model, 32, 1);
-  qd_model_fast_decode(model, 1);
+  qd_model_fast_decode(model, fast);
+  qd_model_quant_kv(model, quant);
   qd_model_deferred_delta(model, 1);
   qd_model_own_state(model, 1);
   if (qd_prepare(model))
@@ -441,7 +442,7 @@ static totals run(const spec *s, const char *prefix) {
            s->dflash ? "+dflash" : "");
   label_prefix = label;
   most_ops = 0;
-  open_model(s);
+  open_capacity(s, CAPACITY, 1, 0);
   build_all(s);
   totals t = {.bound = bound, .most_ops = most_ops, .buffers = buffer_count,
               .scratch = qd_model_scratch_bytes(model)};
@@ -483,7 +484,64 @@ static totals run(const spec *s, const char *prefix) {
     }                                                                            \
   } while (0)
 
+static void score_bands(int fast, int quant) {
+  // Exercise the largest op count and the four query heads on padded tails.
+  spec s = make(TEST_MAX_LAYERS, "A", 0, !quant, quant);
+  open_capacity(&s, QD_POSITION_LIMIT, fast, quant);
+  static const uint32_t lengths[][2] = {
+      {16384, 2048}, {16388, 2048}, {32768, 2048}, {32772, 2048},
+      {32769, 2047}, {65536, 2043},
+      {65536, 512},  {65536, 513},  {131072, 2048}, {QD_POSITION_LIMIT, 2048}};
+  for (size_t c = 0; c < sizeof lengths / sizeof *lengths; ++c) {
+    uint32_t end = lengths[c][0], rows = lengths[c][1], count;
+    uint32_t width = (end / 4 + 31) / 32 * 32;
+    uint32_t limit = (rows == 2048 && !quant ? 64u : 32u) << 20;
+    int split = fast && (uint64_t)rows * width * 4 > limit;
+    if (qd_build_prefill_chunk(model, end - rows, 0, rows, 0, ops, TEST_MAX_OPS, &count))
+      die("long prefill");
+    uint32_t layers = 0, first = 0, combined = 0, picks = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const qd_op *score = &ops[i];
+      if (strcmp(score->kernel, "index_scores_reduced_32x128") &&
+          strcmp(score->kernel, "index_scores_band_32x128"))
+        continue;
+      if (i + 1 == count)
+        die("missing selector");
+      const qd_op *pick = &ops[i + 1];
+      uint32_t take = score->params[2];
+      if (!first) {
+        combined = score->buffers[2];
+        picks = pick->buffers[1];
+      }
+      if (strcmp(score->kernel, split ? "index_scores_band_32x128"
+                                      : "index_scores_reduced_32x128") ||
+          !take || take > rows - first || (!split && take != rows) ||
+          first % 8 || score->params[3] != first || score->params[1] != width ||
+          score->params[0] != ((take + 7) / 8) * 32 ||
+          score->groups[1] != (take + 7) / 8 || score->buffers[2] != combined ||
+          buffers[combined].size < (uint64_t)take * width * 4 ||
+          (fast && buffers[combined].size > limit))
+        die("score band shape");
+      if (strncmp(pick->kernel, "select_blocks", 13) || pick->groups[0] != take ||
+          pick->params[0] != end - rows + first || pick->params[1] != width ||
+          pick->params[2] != first || pick->buffers[0] != combined ||
+          pick->buffers[1] != picks)
+        die("score band output");
+      first += take;
+      if (first == rows) {
+        ++layers;
+        first = 0;
+      }
+    }
+    CHECK(!first && layers == s.layers, "covered %u layers at %u rows", layers, rows);
+  }
+  close_model();
+}
+
 int main(int argc, char **argv) {
+  score_bands(1, 0);
+  score_bands(1, 1);
+  score_bands(0, 0);
   dumping = argc > 1 && !strcmp(argv[1], "--dump");
   static const char *const architectures[] = {"applegpu_g17s", "applegpu_g17g"};
   // The released shape: 40 layers, three linear then one attention.

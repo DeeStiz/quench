@@ -55,9 +55,16 @@ int qd_plan_ops(const qd_op *ops, uint32_t count, uint8_t *plan);
 enum {
   QD_POSITION_LIMIT = QD_ENGINE_MAX_CAPACITY,
   QD_MAX_CHUNK = 2048,
+  QD_INDEX_MIN_BAND_BYTES = 32u << 20,
   QD_VERIFY_ROWS = 8,
   QD_MAX_OPS = 4096,
 };
+// Full BF16 chunks already use 64 MiB buffers elsewhere in the graph.
+// A wider band reuses that size class and needs fewer scoring dispatches.
+static inline uint32_t qd_index_band_bytes(uint32_t rows, int nvfp4) {
+  return rows == QD_MAX_CHUNK && !nvfp4 ? 64u << 20 : QD_INDEX_MIN_BAND_BYTES;
+}
+
 typedef struct qd_model qd_model;
 
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };

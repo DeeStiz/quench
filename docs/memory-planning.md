@@ -112,7 +112,7 @@ A residual of 1–4 MiB per family covers constant slabs and small buffers.
 - **Inkling-2, Nemotron-H and Qwen3.5** build a graph for every step and take its scratch from one pool, [`src/scratch_pool.c`](../src/scratch_pool.c): sizes rounded up to 64 bytes, one buffer list per size, reused across graphs and across the layers of one graph. A request whose own size has no free buffer takes the free buffer of the smallest larger size that an earlier graph created, and only then creates one. Each engine builds, without running it, its whole chunk's graph (the chunk's rows, or the capacity's when fewer, with the head) when it opens (`nh_graph_prime`, `q35_forward_prime`, `ink_graph_prime`), so every later graph, whatever its rows, runs in those buffers. The pool creates buffers through a function its owner supplies. Each adapter's forward graph builder is in a file with no Metal calls ([`nemotron_h_graph.c`](../src/nemotron_h_graph.c), [`qwen35_forward.c`](../src/qwen35_forward.c), [`inkling2_graph.c`](../src/inkling2_graph.c)) that the engine and `quench check` both compile. The planner runs that builder for the steps an engine would take, on a pool whose backend only counts, and reports the pool's total. That total is the `scratch_bytes` the engine reports. Image rows and the DSpark drafter's ops reach the builders through callbacks and take no pool scratch. What a request adds to a graph (sampling and its shortlist pass, rollback snapshots, hidden-state taps, allowed-ID ranges) changes the ops and none of the scratch requests.
 - **NemoChonk** reserves scratch for a full chunk ending at capacity, even for a short request. Its [planner](../src/plan_mistral5.c) and engine both call `nk_take_scratch`.
 - **Gemma 4** allocates a fixed list once at open. [`src/gemma4_scratch.h`](../src/gemma4_scratch.h) holds the sizes; the adapter creates one buffer per entry and the planner adds them up.
-- **Qwen4** is fitted to the measurements below: piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by the chunk over 2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. Qwen4 also adds the power-of-two pools that sparse prefill takes as the filled positions grow past 4,096. That growth is a bound taken from the code: up to 496 MiB at 131,072 positions with 2,048-row chunks, never measured.
+- **Qwen4** is fitted to the measurements below: piecewise through 241,975,296 B at 43 rows, 294,207,488 at 512 and 850,739,200 at 2,048, held below 43. NVFP4 and DFlash2 subtract 64 MiB and 1.4 MiB, scaled by the chunk over 2,048. Trellis (oQ3h/oQ4h) multiplies by 1.4398. Qwen4 adds a conservative bound for the power-of-two score buffers as filled positions grow past 4,096. With 2,048-row chunks, [bounded scoring](#bounded-index-scoring) adds at most 112 MiB for BF16 KV (16 + 32 + 64 MiB) or 48 MiB for NVFP4 KV (16 + 32 MiB). Some of these buffers may already serve other layers. The calibration table below predates this change.
 
 For the pool families `scratch` is the pool's bytes, the unit of the engines' 6 GiB limit. Metal rounds every buffer up to the 16 KiB page, and that excess is counted under state.
 
@@ -147,6 +147,69 @@ What the plan leaves out:
 - **The order the graphs are built in.** The bound rests on the whole chunk's graph coming first. Shorter chunks (a `quench-tune` profile, forced split boundaries) then run in its buffers. Built the other way round, the larger graph cannot use the smaller one's buffers: one decode row and then a 2,048-row chunk hold 495,245,312 B on Lightning 30B, against 495,117,056 B for the chunk first. Before the pool took larger buffers, 50 random prompts held 14.0 GB on Lightning 30B, past the 6 GiB limit where the next graph fails to build, and every length from 9 to 2,048 rows held 120 GB.
 
 Two tests hold this without a GPU. `make graph-scratch-test` runs the three builders on a counting pool: Nemotron-H's requests against sizes worked out by hand (186,368 B for one row, 495,117,056 B for a 2,048-row chunk), every family's requests over the runs in the table, one step's buffers in creation order with and without sampling, snapshots, taps and ID ranges, every position against the one-graph-per-split rule, and a long-lived engine for each family (Lightning 30B, Qwen3.5 4B, Dust 9B, Sabi LoopRes and Inkling-2 Mini verifying up to eight rows) whose pool stays at the whole chunk's bytes over the prompts above. `make scratch-pool-test` covers the pool itself, including the larger-buffer rule against a model that keeps every buffer's state.
+
+## Bounded index scoring
+
+Each Qwen4 sparse attention layer scores every query row against complete four-token blocks. The [original fused scoring kernel](fused-index-scoring.md) reduces four head scores to one FP32 value per block. At 65,536 positions a 2,048-row chunk writes 128 MiB of these scores. At 131,072 it writes 256 MiB. The selector needs only one row at a time.
+
+The fast graph now scores a band of adjacent rows, selects 512 blocks per row and reuses the score buffer for the next band. It writes the picks into their original positions for one attention dispatch over the entire chunk. The absolute query positions, causal mask, tie rule, output order and selector thread count still refer to the same chunk. This keeps the four-token indexing and the remaining attention work unchanged.
+
+- The [graph builder](../src/decode_build.c) rounds each band down to a multiple of eight rows for the 32-query tile. Only the final band can include padding. The score stride in blocks is still rounded up to 32 for the whole chunk.
+- A full 2,048-row BF16 chunk can reuse a 64 MiB pool already in the graph. For other chunks and NVFP4 the score cap is 32 MiB. A graph that fits in one band still uses the original [scoring kernel](../src/sparse.metal).
+- The [memory estimate](../src/plan_qwen4.c) limits the extra score pools to the same sizes. Its sum is an upper bound on growth from these pools. A pool can serve different layers at different times, so bounding the sum can reduce the estimate more than it reduces actual scratch. The reference graph used for masked attention retains full scores.
+
+The [model-free check](../tests/qwen4_graph_test.c) exercises both cache formats and both schedules on a 48-layer all-attention model, including partial bands and chunks ending at 131,200. The [Metal fixture](../tests/stage_test.py) checks the block IDs against full scoring, including ties and spare buffer space.
+
+A separate graph experiment compared fixed caps of 16, 32, 64 and 128 MiB with full scores. It built consecutive 2,048-row chunks from position zero on a synthetic 40-layer affine model with DFlash2 and the released attention pattern. At a filled length of 65,536 with BF16 KV, the 16, 32 and 64 MiB caps each saved 128 MiB of allocated scratch. At 131,072 they each saved 384 MiB. At the 65,536 boundary the 64 MiB cap required only two bands, against four at 32 MiB. For NVFP4 KV, reducing the cap from 64 to 32 MiB saved another 64 MiB at both lengths. These are graph allocations without weights or model execution.
+
+### Long prompts on the M5 Max
+
+All 15 pairs matched on every output ID and draft counter, including the warmup and thermally excluded runs. The table gives medians for the eligible long runs, from control to candidate. A win means the candidate returned the first ID sooner. The 65,536-ID case used BF16 and the 131,072-ID case used NVFP4.
+
+| Input IDs | Kept pairs | First ID wins | First ID (ms) | Decode (IDs/s) | Scratch (MiB) | Peak process (GiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 65536 | 3 | 3 | 15,984.74 → 13,670.99 | 120.3 → 124.3 | 938.0 → 810.0 | 3.06 → 2.94 |
+| 131072 | 1 | 1 | 28,810.41 → 28,688.92 | 104.4 → 104.0 | 1,194.0 → 746.0 | 3.11 → 2.68 |
+
+The 65,536-ID BF16 run used 128 MiB less scratch in every pair. Three of the four timed pairs stayed at the same thermal level. The last control moved from fair to nominal, so the table excludes both launches of that pair. First-ID times in the eligible runs ranged from 11.69 to 17.82 s. Background GPU activity varied, so these timings describe this run only.
+
+The 131,072-ID NVFP4 run saved 448 MiB of scratch in both comparisons. The first pair moved from nominal to fair during the candidate run. The single eligible pair cannot establish a speed difference.
+
+At the boundary, 32,768 IDs with BF16 and 16,384 with NVFP4 used the same amount of scratch as the control. Above the boundary the BF16 saving was 64 MiB at 33,793 and 128 MiB at 34,816 and 34,817. NVFP4 saved 64 MiB at 18,431 through 18,433. The 34,817 case used MTP. Each boundary case is one pair to check correctness.
+
+Separately, three [planner probes](../tests/plan_gpu_test.py) prefilled 4,100 IDs at a 2,048-row chunk. With MTP the estimates were 0.48% over the measured Metal allocation at 65,536 BF16 positions and 0.20% over at 131,072 NVFP4 positions. With DFlash2 and BF16 at 131,072 the estimate was 0.45% over. These probes exercise allocation at the indicated capacities. The longer prompts above exercise the actual score bands.
+
+### Reproducing the scoring measurements
+
+On December 18, 2026 we tested the 48 GiB M5 Max on AC power, macOS 27.2.1 build 26B131, Xcode 27.3 build 27C47 and SDK 27.3. Each process ran one greedy `quench-generate` request on `Qwen4-35B-A3B-abliterated-oQ4-mtp` with `--ids-stdin --chunk 2048 --kv-cache bf16 --no-autotune --dflash <Qwen4-35B-A3B-Dflash2> --dflash-max-rows 6 --copy-drafts 8` unless specified below. Capacity was input length plus output length minus one.
+
+The [run log](../benchmarks/qwen4-score-bands-2026-12-18.csv) includes warmups, excluded runs, the generation duration after the first ID, setup, elapsed process time, allocation sizes and host conditions. SHA-256 pins each prompt and the full output as little-endian 32-bit IDs. For the checkpoint fingerprints, pipe each [identity](../tools/adapter_bench.py) object through `jq -cS . | shasum -a 256`, including the final newline.
+
+| File or manifest | SHA-256 |
+| --- | --- |
+| Target identity | `fc30c5b3a52f4ecf328b58e1209e494427c71d46f9f6443473b2112caf5ed506` |
+| Target tokenizer | `0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315` |
+| Drafter identity | `463b8ddc215bd09f35c838a45935a670733364d4ed43a4277f84ef53e21e3851` |
+| [Control](https://github.com/DeeStiz/quench/commit/df90773fc075737e96b8db4a715f75da1d8e1d01) generator | `bf7824dfabe10fd6f44daaeae05581a09fe633c52dbc13f9e16d59983a849e0c` |
+| Candidate generator | `5854905ce49effd73e4721a2945f165c471bd26a3f742c669c59ed7455b5ab98` |
+| Control metallib | `31c0a4fe26e6bbc6a786ec4496c45e8b1b0883519cf5c4001c3addc6378ac18c` |
+| Candidate metallib | `fd47ff04bfef8107df36f18bc7b673dd51d6987f9fe9b037a95fc9279df4065f` |
+
+Take the first N IDs rendered by `build/chat_cli` with `enable_thinking=false` and one user message constructed as follows.
+
+```python
+"Find the matching record.\n" + "".join(
+    f"record {i:06d} value {i*73:06d}\n" for i in range(9000)
+) + "Give the value of record 000113."
+```
+
+Each run used a fresh process. The boundary cases (`x3-edge`, `x3-mtp`, `x3-nv`) requested 40 IDs once per build at each length. The long cases requested 48 IDs, alternating launch order across pairs. Only `x3-cold` included a warmup pair (pair 0). The long BF16 and NVFP4 runs waited at least 18 and 24 seconds respectively before each launch.
+
+- `x3-edge` and `x3-cold` used the BF16 settings above.
+- `x3-nv` and `x3-max` changed the cache to `--kv-cache nvfp4`.
+- `x3-mtp` used BF16 with `--mtp 2 --experimental-batch-verify --experimental-draft-vocab 32768 --copy-drafts 8` in place of the DFlash2 flags.
+
+Compare every generated ID and draft counter before filtering. Keep a timed pair only if both launches have normal pressure at both ends, zero additional swapouts, peak process bytes at most 28 GiB and the same stable thermal state throughout the pair (0 nominal or 1 fair). Time to first ID starts after setup, includes prefill and ends with the first generated ID. Decode covers the remaining IDs. Peak process memory and Metal allocation measure different things on a unified-memory Mac.
 
 ## Calibration (M5 Max, 48 GiB, December 16, 2026)
 

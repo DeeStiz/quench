@@ -1683,21 +1683,47 @@ static uint32_t masked_partitions(const qd_model *m, uint32_t rows,
 // The selector scans packed pairs of 16-bit counts, one per complete block.
 _Static_assert(QD_POSITION_LIMIT / 4 <= UINT16_MAX, "selector count overflow");
 
-static void select_attention_blocks(qd_model *m, uint32_t combined,
+_Static_assert(QD_INDEX_MIN_BAND_BYTES >= ((QD_POSITION_LIMIT / 4 + 31) / 32 * 32) * 8 * 4,
+               "an index band must hold one full scoring tile");
+
+// The four head scores are reduced into one FP32 score per row and
+// complete block. Consume one band before reusing its scores. The picks
+// remain in prompt order for the full attention dispatch.
+static void select_attention_blocks(qd_model *m, uint32_t iq, uint32_t bank,
                                     uint32_t picks, uint32_t start,
-                                    uint32_t width, uint32_t rows, int fast) {
-  uint32_t total = start + rows;
-  // Large batches fill the GPU with smaller groups at short lengths.
-  // Above 64 blocks per thread, widen to keep the two membership masks.
+                                    uint32_t rows, int fast) {
+  uint32_t total = start + rows, width = (total / 4 + 31) / 32 * 32;
+  // Keep the selector width of the original chunk even for a short tail.
+  const char *selector;
+  uint32_t threads;
   if (!fast || !m->wide_select || (rows >= 128 && total <= 32768) ||
-      (rows == 1 && qd_plan.active && qd_plan.selector[tune_bucket(total)] == 2))
-    OP(m, "select_blocks", B(combined, picks), P(start, width), rows, 1, 1, 256);
-  else if (total / 4 <= 512 * 64)
-    OP(m, "select_blocks_512", B(combined, picks), P(start, width), rows, 1, 1,
-       512);
-  else
-    OP(m, "select_blocks_wide", B(combined, picks), P(start, width), rows, 1, 1,
-       1024);
+      (rows == 1 && qd_plan.active && qd_plan.selector[tune_bucket(total)] == 2)) {
+    selector = "select_blocks";
+    threads = 256;
+  } else if (total / 4 <= 512 * 64) {
+    selector = "select_blocks_512";
+    threads = 512;
+  } else {
+    selector = "select_blocks_wide";
+    threads = 1024;
+  }
+  uint32_t limit = qd_index_band_bytes(rows, m->quant_kv);
+  uint32_t band = rows;
+  if (fast && (uint64_t)rows * width * 4 > limit) {
+    // A scoring tile reads eight rows. Only the last band may use padding.
+    band = (limit / (width * 4)) & ~7u;
+  }
+  uint32_t combined = alloc(m, (uint64_t)band * width * 4);
+  const char *score = band < rows ? "index_scores_band_32x128"
+                                  : "index_scores_reduced_32x128";
+  for (uint32_t first = 0; first < rows; first += band) {
+    uint32_t take = rows - first < band ? rows - first : band;
+    uint32_t count = (take * 4 + 31) / 32 * 32;
+    OP(m, score, B(iq, bank, combined), P(count, width, take, first),
+       (width + 127) / 128, count / 32, 1, 128);
+    OP(m, selector, B(combined, picks), P(start + first, width, first),
+       take, 1, 1, threads);
+  }
 }
 
 static void partition_gate(qd_model *m, uint32_t partial, uint32_t query,
@@ -1716,15 +1742,11 @@ static uint32_t sparse_attention(qd_model *m, const attention *a, uint32_t q,
                                  uint32_t query, uint32_t raw, uint32_t pos,
                                  uint32_t start, uint32_t rows) {
   uint32_t total = start + rows;
-  uint32_t width = (total / 4 + 31) / 32 * 32;
   uint32_t count = (rows * 4 + 31) / 32 * 32;
   uint32_t picks = alloc(m, (uint64_t)rows * 512 * 4);
   uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                     128, rows, (count + 3) / 4);
-  uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
-  OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
-     P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-  select_attention_blocks(m, combined, picks, start, width, rows, 1);
+  select_attention_blocks(m, iq, a->bank, picks, start, rows, 1);
   if (m->quant_kv && rows <= QD_VERIFY_ROWS) {
     uint32_t parts = m->picked_parts ? m->picked_parts : 32u;
     uint32_t partial = alloc(m, (uint64_t)rows * 16 * parts * 258 * 4);
@@ -1791,15 +1813,11 @@ static uint32_t attention_large(qd_model *m, const attention *a, uint32_t x,
     return 0;
   uint32_t picks = m->dummy;
   if (sparse) {
-    uint32_t width = (total / 4 + 31) / 32 * 32;
     uint32_t count = (rows * 4 + 31) / 32 * 32;
     picks = alloc(m, (uint64_t)rows * 512 * 4);
     uint32_t iq = normalized_capacity(m, raw, a->index_q_norm, pos, 128, 4, 640,
                                       128, rows, (count + 3) / 4);
-    uint32_t combined = alloc(m, (uint64_t)rows * width * 4);
-    OP(m, "index_scores_reduced_32x128", B(iq, a->bank, combined),
-       P(count, width, rows), (width + 127) / 128, count / 32, 1, 128);
-    select_attention_blocks(m, combined, picks, start, width, rows, m->fast_decode);
+    select_attention_blocks(m, iq, a->bank, picks, start, rows, m->fast_decode);
   }
   uint32_t gated = alloc(m, (uint64_t)tile_rows(rows) * 4096 * 2);
   if (m->quant_kv) {
