@@ -481,13 +481,18 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     uint32_t split_i = 0;
     // Checkpoint only existing prefill boundaries, never split a Metal batch.
     // Keep the prefix before the changing tools and task-specific tail.
-    uint32_t mark = 0;
+    uint32_t mark = 0, early = 0;
     // OpenCode may send a short title request before the chat. Preserve the
     // mark even if a small part of that wrapper already matched.
     if (e->park && q->reuse && q->early_mark && reused < 4096u &&
         !q->split_count && q->count > 4096u) {
       uint32_t limit = q->count - 1u < 12288u ? q->count - 1u : 12288u;
       mark = reused + (limit - reused) / e->chunk * e->chunk;
+      // OpenCode sessions in different projects may share only the harness
+      // and tool catalog. Keep one earlier chunk if the deeper checkpoint
+      // cannot rewind that far. Never change the prefill schedule.
+      if (mark >= 8192u && reused < 2048u)
+        early = reused + (2048u - reused + e->chunk - 1u) / e->chunk * e->chunk;
     }
     while (pos < q->count) {
       uint32_t left = q->count - pos;
@@ -509,11 +514,11 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       memcpy(e->state.history + pos, q->ids + pos, (size_t)step * sizeof *q->ids);
       pos += step;
       e->state.valid = pos;
-      if (pos == mark || mg15_park_count(e->park))
+      if (pos == mark || pos == early || mg15_park_count(e->park))
         check_pressure(e->park);
-      if (pos == mark) {
+      if (pos == mark || pos == early) {
         double tp = now();
-        mg15_park_mark(e->park, &e->state);
+        mg15_park_mark(e->park, &e->state, pos == early);
         r->park_s += now() - tp;
       }
       if (q->prefill_progress && q->prefill_progress(q->context, pos, q->count))
