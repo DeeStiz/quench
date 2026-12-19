@@ -13,6 +13,7 @@
 
 #include "../src/engine.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@ struct qd_engine {
 };
 
 static uint32_t g_requests; // requests started in this process (stub engines come and go)
+static atomic_int g_streaming; // a qd_engine_stream call is running
 
 // The request's scripted output IDs (line g_requests of QUENCH_STUB_SCRIPT), or 0.
 static uint32_t scripted(uint32_t **out) {
@@ -92,6 +94,7 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result 
   double start = now();
   uint32_t n = 0, *script = NULL;
   fprintf(stderr, "stub: a %u-ID prompt starts\n", q->count);
+  atomic_store(&g_streaming, 1);
   record_prompt(q);
   uint32_t scripted_count = scripted(&script);
   ++g_requests;
@@ -109,6 +112,7 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result 
       break;
   }
   free(script);
+  atomic_store(&g_streaming, 0);
   r->generated = n;
   r->decode_wall_s = now() - start;
   fprintf(stderr, "stub: a %u-ID prompt ends after %u IDs\n", q->count, n);
@@ -120,4 +124,13 @@ double qd_engine_warm(qd_engine *e) { return e ? 0 : -1; }
 const char *qd_engine_error(const qd_engine *e) { return e ? "stub engine" : "no engine"; }
 const char *qd_engine_arch(const qd_engine *e) { return e ? "stub" : "unknown"; }
 const char *qd_engine_draft_mode(const qd_engine *e) { return e ? "none" : "none"; }
+// Reports whether the server ever sheds while a request runs; pretends to
+// drop two parked conversations of 1.5 MiB each.
+uint32_t qd_engine_shed_parked(qd_engine *e, int level, uint64_t *freed) {
+  fprintf(stderr, "stub: shed level %d %s\n", level,
+          atomic_load(&g_streaming) ? "during a request" : "between requests");
+  if (freed)
+    *freed = e ? 3u << 20 : 0;
+  return e ? 2 : 0;
+}
 void qd_engine_close(qd_engine *e) { free(e); }

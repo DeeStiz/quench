@@ -95,3 +95,5 @@ muse-glimmer-chat-test
 verify-width-test
 manifest-lint-test
 graph-cache-test
+park-shed-test
+server-memory-http-test

@@ -240,3 +240,7 @@ mk/engine.mk
 tests/engine_abi_test.py
 tests/native_engine_reset_test.py
 src/park_shed.h
+src/server_memory.c
+src/server_memory.h
+tests/park_shed_test.c
+mk/server_memory.mk

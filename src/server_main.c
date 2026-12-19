@@ -36,6 +36,8 @@
 #include "server_plan.h"
 #include "server_catalog.h"
 #include "server_queue.h"
+#include "server_memory.h"
+#include "park_shed.h"
 #include "tuning.h"
 
 #include <arpa/inet.h>
@@ -877,6 +879,7 @@ typedef struct {
   int hardware_known;
   qs_model_plan plans[ENGINE_SLOTS];
   uint8_t plan_ready[ENGINE_SLOTS];
+  qsm_monitor memory; // memory-pressure shedding (server_memory.h)
 } server;
 
 static int timer_stop;
@@ -1038,6 +1041,40 @@ static void evict_image_lane(void *ctx) {
     say("evicted image lane for GPU budget");
 }
 
+// ---- Memory pressure (server_memory.h) ------------------------------------
+
+// The shed takes the LLM lane only when it is loaded, idle and nobody waits;
+// otherwise the request holding it drains the pending level when it ends.
+static int memory_try_lock(void *context) {
+  return ql_try_acquire_idle(&((server *)context)->lanes, QL_LANE_LLM);
+}
+
+static void memory_unlock(void *context) {
+  ql_release_idle(&((server *)context)->lanes, QL_LANE_LLM);
+}
+
+static void memory_shed(void *context, int level) {
+  server *s = context;
+  uint64_t freed = 0;
+  uint32_t dropped = s->engine ? qd_engine_shed_parked(s->engine, level, &freed) : 0;
+  say("memory pressure %s: shed %u parked conversation%s (%.1f MiB)", qd_shed_name(level),
+      dropped, dropped == 1 ? "" : "s", (double)freed / (double)(1u << 20));
+}
+
+static void memory_start(server *s) {
+  qsm_init(&s->memory, &(qsm_hooks){memory_try_lock, memory_unlock, memory_shed, s});
+  if (qsm_start(&s->memory) < 0)
+    say("warning: cannot watch memory pressure; parked conversations stay until evicted");
+}
+
+// Around every release of the LLM lane after engine work.
+static void llm_release(server *s) {
+  qsm_drain(&s->memory);
+  ql_release(&s->lanes, QL_LANE_LLM, s->engine ? llm_resident_bytes(s, s->active) : 0,
+             s->engine != NULL);
+  qsm_retry(&s->memory);
+}
+
 static void *keep_warm(void *ctx) {
   server *s = ctx;
   const int profile = getenv("QUENCH_PROFILE_WARM") != NULL;
@@ -1054,6 +1091,7 @@ static void *keep_warm(void *ctx) {
           say("keep-warm %s %.3f ms", elapsed < 0 ? "failed" : "dispatch",
               elapsed * 1000);
       }
+      qsm_drain(&s->memory);
       ql_release_idle(&s->lanes, QL_LANE_LLM);
     }
   }
@@ -1858,9 +1896,7 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
   }
   int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
   chat_locked(s, c, body, requested, target, overlapped, pass.wait_s);
-  ql_release(&s->lanes, QL_LANE_LLM,
-             s->engine ? llm_resident_bytes(s, s->active) : 0,
-             s->engine != NULL);
+  llm_release(s);
   sq_gate_leave(&s->queue);
   json_decref(body);
 }
@@ -3102,9 +3138,7 @@ static void load_model(server *s, connection *c, const request *r) {
   char error[512];
   int rc = switch_model(s, target, error, sizeof error);
   double elapsed = now() - begin;
-  ql_release(&s->lanes, QL_LANE_LLM,
-             s->engine ? llm_resident_bytes(s, s->active) : 0,
-             s->engine != NULL);
+  llm_release(s);
   json_t *loaded = rc ? NULL : model_json(s, target, 0);
   sq_gate_leave(&s->queue);
   if (rc) {
@@ -4147,6 +4181,7 @@ int main(int argc, char **argv) {
   worker_args work = {&s, listener};
   pthread_t timer, planner;
   int planning = cfg.model_count > 1 && !pthread_create(&planner, NULL, plan_alternates, &s);
+  memory_start(&s);
   if (cfg.warm > 0 && pthread_create(&timer, NULL, keep_warm, &s)) {
     say("cannot start keep-warm timer");
     return 1;
@@ -4181,6 +4216,7 @@ int main(int argc, char **argv) {
       s.voice_api.asr_close(s.asr_engines[i]);
   if (s.voice_api.dl_handle)
     dlclose(s.voice_api.dl_handle);
+  qsm_stop(&s.memory);
   qv_cache_close(s.images);
   qd_engine_close(s.engine);
   ql_destroy(&s.lanes);
