@@ -489,86 +489,82 @@ kernel void mg15_kv_append(device const B *k, device const B *v, device B *kc,
 constant float MG_ATTN_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
 constant float MG_ATTN_LOG2E = 0.08838834764831845f * 1.4426950408889634f;
 
-// p: pos0, parts, slots, heads, kv_heads, window. Grid (kv_heads, parts, m).
-kernel void mg15_local_gqa_parts(device const B *q, device const B *k,
-                                 device const B *v, device float *parts, MG_P,
-                                 MG_GROUP, MG_SG, MG_LANE) {
-  uint end = p[0] + g.z + 1u, count = p[1], slots = p[2];
-  uint n_heads = p[3], kv_heads = p[4], window = p[5];
-  uint group = n_heads / kv_heads;
-  uint start = end > window ? end - window : 0u;
-  uint len = end - start;
-  uint first = start + len * g.y / count;
-  uint stop = start + len * (g.y + 1u) / count;
-  uint head = g.z * n_heads + g.x * group + sg;
-  uint col = lane * 4u;
-  float4 q0 = float4(*(device const bfloat4 *)(q + ulong(head) * 128u + col)) *
-              MG_ATTN_SCALE;
-  float4 a0 = 0.0f;
-  float peak = -INFINITY, total = 0.0f;
-  uint slot = first % slots;
+// One SIMD group advances several query heads over their common KV row.
+// Each head retains its original key order, lane mapping and FP32 recurrence.
+// Local parameters: position, parts, slots, heads, KV heads, window.
+// Global parameters: position, parts, heads, KV heads.
+template <bool LOCAL, uint HEADS>
+inline void mg_gqa(device const B *q, device const B *k, device const B *v,
+                   device float *parts, constant uint *p, uint3 g,
+                   uint sg, uint lane, uint simds) {
+  uint end = p[0] + g.z + 1u, count = p[1];
+  uint heads = p[LOCAL ? 3u : 2u], kv_heads = p[LOCAL ? 4u : 3u];
+  uint head = (g.x * simds + sg) * HEADS;
+  uint kv = head / (heads / kv_heads), col = lane * 4u;
+  uint slots = LOCAL ? p[2] : 0u, window = LOCAL ? p[5] : 0u;
+  uint start = LOCAL && end > window ? end - window : 0u;
+  uint first = start + (end - start) * g.y / count;
+  uint stop = start + (end - start) * (g.y + 1u) / count;
+  float4 query[HEADS], acc[HEADS];
+  float peak[HEADS], total[HEADS];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < HEADS; ++i) {
+    ulong addr = (ulong(g.z) * heads + head + i) * 128u + col;
+    query[i] = float4(*(device const bfloat4 *)(q + addr)) * MG_ATTN_SCALE;
+    acc[i] = 0.0f;
+    peak[i] = -INFINITY;
+    total[i] = 0.0f;
+  }
+  uint slot = LOCAL ? first % slots : first;
   for (uint t = first; t < stop; ++t) {
-    ulong off = (ulong(slot) * kv_heads + g.x) * 128u + col;
-    float4 k0 = float4(*(device const bfloat4 *)(k + off));
-    float4 d4 = q0 * k0;
-    float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
-    float next = max(peak, score);
-    float a = peak == -INFINITY ? 0.0f : fast::exp(peak - next);
-    float b = fast::exp(score - next);
-    total = total * a + b;
-    a0 = fma(b, float4(*(device const bfloat4 *)(v + off)), a0 * a);
-    peak = next;
-    if (++slot == slots)
+    ulong off = (ulong(slot) * kv_heads + kv) * 128u + col;
+    float4 key = float4(*(device const bfloat4 *)(k + off));
+    float4 value = float4(*(device const bfloat4 *)(v + off));
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < HEADS; ++i) {
+      float4 d4 = query[i] * key;
+      float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+      // One exponential is always exp(0). Select it directly and preserve
+      // the zero prior weight at the beginning of a partition.
+      float other = fast::exp(-abs(peak[i] - score));
+      float a = peak[i] < score ? other : 1.0f;
+      float b = peak[i] < score ? 1.0f : other;
+      total[i] = total[i] * a + b;
+      acc[i] = fma(b, value, acc[i] * a);
+      peak[i] = max(peak[i], score);
+    }
+    ++slot;
+    if (LOCAL && slot == slots)
       slot = 0u;
   }
-  device float *dst = parts + (ulong(head) * count + g.y) * 130u;
-  dst[col + 0u] = a0.x;
-  dst[col + 1u] = a0.y;
-  dst[col + 2u] = a0.z;
-  dst[col + 3u] = a0.w;
-  if (!lane) {
-    dst[128] = peak;
-    dst[129] = total;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < HEADS; ++i) {
+    ulong index = ulong(g.z) * heads + head + i;
+    device float *dst = parts + (index * count + g.y) * 130u;
+    dst[col] = acc[i].x;
+    dst[col + 1u] = acc[i].y;
+    dst[col + 2u] = acc[i].z;
+    dst[col + 3u] = acc[i].w;
+    if (!lane) {
+      dst[128] = peak[i];
+      dst[129] = total[i];
+    }
   }
 }
 
-// p: pos0, parts, heads, kv_heads. Grid (kv_heads, parts, m).
-kernel void mg15_global_gqa_parts(device const B *q, device const B *k,
-                                  device const B *v, device float *parts, MG_P,
-                                  MG_GROUP, MG_SG, MG_LANE) {
-  uint end = p[0] + g.z + 1u, count = p[1];
-  uint n_heads = p[2], kv_heads = p[3];
-  uint group = n_heads / kv_heads;
-  uint first = end * g.y / count;
-  uint stop = end * (g.y + 1u) / count;
-  uint head = g.z * n_heads + g.x * group + sg;
-  uint col = lane * 4u;
-  float4 q0 = float4(*(device const bfloat4 *)(q + ulong(head) * 128u + col)) *
-              MG_ATTN_SCALE;
-  float4 a0 = 0.0f;
-  float peak = -INFINITY, total = 0.0f;
-  for (uint t = first; t < stop; ++t) {
-    ulong off = (ulong(t) * kv_heads + g.x) * 128u + col;
-    float4 k0 = float4(*(device const bfloat4 *)(k + off));
-    float4 d4 = q0 * k0;
-    float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
-    float next = max(peak, score);
-    float a = peak == -INFINITY ? 0.0f : fast::exp(peak - next);
-    float b = fast::exp(score - next);
-    total = total * a + b;
-    a0 = fma(b, float4(*(device const bfloat4 *)(v + off)), a0 * a);
-    peak = next;
+#define MG15_GQA(NAME, LOCAL, HEADS)                                           \
+  kernel void NAME(device const B *q, device const B *k, device const B *v,    \
+                   device float *parts, MG_P, MG_GROUP, MG_SG, MG_LANE,        \
+                   uint3 width [[threads_per_threadgroup]]) {                 \
+    mg_gqa<LOCAL, HEADS>(q, k, v, parts, p, g, sg, lane, width.x >> 5);        \
   }
-  device float *dst = parts + (ulong(head) * count + g.y) * 130u;
-  dst[col + 0u] = a0.x;
-  dst[col + 1u] = a0.y;
-  dst[col + 2u] = a0.z;
-  dst[col + 3u] = a0.w;
-  if (!lane) {
-    dst[128] = peak;
-    dst[129] = total;
-  }
-}
+MG15_GQA(mg15_local_gqa_parts, true, 1)
+MG15_GQA(mg15_global_gqa_parts, false, 1)
+MG15_GQA(mg15_local_gqa_quad, true, 4)
+MG15_GQA(mg15_global_gqa_pair, false, 2)
+MG15_GQA(mg15_global_gqa_quad, false, 4)
+#undef MG15_GQA
+
 
 // p: parts, heads. Grid (heads, m, 1), width 128.
 kernel void mg15_attn_merge(device const float *parts, device B *out, MG_P,
@@ -798,54 +794,77 @@ kernel void mg15_argmax(device const B *logits, device uint *token, MG_P,
 // Verification reuses each 512-column weight strip across several token rows.
 // Keep the single-row product, offset correction and reduction order exactly.
 // All supported 30B target projection widths are multiples of 512.
+// Sum the same 16 activation values as a target GEMV lane, in order. Reuse
+// this partial across the entire output width and sibling projections.
+kernel void mg15_verify_sums(device const B *x, device float *sum,
+                    uint i [[thread_position_in_grid]]) {
+  float t = 0.0f;
+#pragma clang loop unroll(full)
+  for (uint j = 0; j < 16u; ++j)
+    t += float(x[i * 16u + j]);
+  sum[i] = t;
+}
+
 template <uint M>
 inline void mgdf_verify(device const B *x, device const uint *codes,
                         device const half *scales, device const half *offsets,
-                        device B *y, constant uint *p, uint3 g, uint sg, uint lane) {
-  uint K = p[0], N = p[1], n = g.x * 8u + sg;
+                        device B *y, device const float *xs, constant uint *p,
+                        uint3 g, uint sg, uint lane, uint nw) {
+  constexpr uint DOTS = 2u;
+  uint K = p[0], N = p[1], n = (g.x * nw + sg) * DOTS;
   if (n >= N)
     return;
   uint groups = K >> 8;
-  device const uint *wrow = codes + ulong(n) * (K >> 3);
-  device const half *srow = scales + ulong(n) * groups;
-  device const half *orow = offsets + ulong(n) * groups;
-  float acc[M] = {};
+  float acc[M][DOTS] = {};
   for (uint g0 = 0; g0 < K; g0 += 512u) {
-    uint grp = (g0 >> 8) + (lane >> 4);
-    uint elem = g0 + lane * 16u;
-    uint2 w = *(device const uint2 *)(wrow + (elem >> 3));
-    float scale = float(srow[grp]), offset = float(orow[grp]);
+    uint grp = (g0 >> 8) + (lane >> 4), elem = g0 + lane * 16u;
+    uint2 w[DOTS];
+    float scale[DOTS], offset[DOTS];
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < DOTS; ++d) {
+      ulong ix = ulong(n + d) * groups + grp;
+      w[d] = *(device const uint2 *)(codes + (ulong(n + d) * K + elem) / 8u);
+      scale[d] = float(scales[ix]);
+      offset[d] = float(offsets[ix]);
+    }
 #pragma clang loop unroll(full)
     for (uint row = 0; row < M; ++row) {
-      device const B *input = x + ulong(row) * K + elem;
-      float xsum = 0.f, qx = 0.f;
+      uint addr = row * K + elem;
+      float xsum = xs[addr >> 4];
+      float qx[DOTS] = {};
 #pragma clang loop unroll(full)
       for (uint j = 0; j < 4u; ++j) {
-        B4 v = *(device const B4 *)(input + j * 4u);
+        B4 v = *(device const B4 *)(x + addr + j * 4u);
 #pragma clang loop unroll(full)
-        for (uint k = 0; k < 4u; ++k) {
-          uint shift = (j & 1u) * 16u + k * 4u;
-          float weight = float((w[j >> 1] >> shift) & 15u);
-          xsum += float(v[k]);
-          qx = fma(weight, float(v[k]), qx);
+        for (uint i = 0; i < 4u; ++i) {
+          uint shift = (j & 1u) * 16u + i * 4u;
+          float a = float(v[i]);
+#pragma clang loop unroll(full)
+          for (uint d = 0; d < DOTS; ++d)
+            qx[d] = fma(float((w[d][j >> 1] >> shift) & 15u), a, qx[d]);
         }
       }
-      acc[row] = fma(fma(offset, xsum, qx), scale, acc[row]);
+#pragma clang loop unroll(full)
+      for (uint d = 0; d < DOTS; ++d)
+        acc[row][d] = fma(fma(offset[d], xsum, qx[d]), scale[d], acc[row][d]);
     }
   }
 #pragma clang loop unroll(full)
   for (uint row = 0; row < M; ++row) {
-    float v = simd_sum(acc[row]);
-    if (!lane)
-      y[row * N + n] = B(v);
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < DOTS; ++d) {
+      float v = simd_sum(acc[row][d]);
+      if (!lane)
+        y[row * N + n + d] = B(v);
+    }
   }
 }
-
-#define MGDF_VERIFY(WIDTH)                                                    \
-  kernel void mg15_verify_##WIDTH(                                            \
-      device const B *x, device const uint *codes, device const half *s,      \
-      device const half *o, device B *y, MG_P, MG_GROUP, MG_SG, MG_LANE) {   \
-    mgdf_verify<WIDTH>(x, codes, s, o, y, p, g, sg, lane);                    \
+#define MGDF_VERIFY(WIDTH)                                                     \
+  kernel void mg15_verify_##WIDTH(                                             \
+      device const B *x, device const uint *codes, device const half *s,       \
+      device const half *o, device B *y, device const float *xs, MG_P,         \
+      MG_GROUP, MG_SG, MG_LANE, uint3 width [[threads_per_threadgroup]]) {     \
+    mgdf_verify<WIDTH>(x, codes, s, o, y, xs, p, g, sg, lane, width.x >> 5);   \
   }
 MGDF_VERIFY(2)
 MGDF_VERIFY(3)

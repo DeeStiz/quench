@@ -134,7 +134,7 @@ Ran in an exclusive GPU window (`build/quench-server "$MODEL" --port 18099 --kv-
 
 ## Remaining work / follow-ups
 
-- **Hybrid Q4 global KV cache:** implementing the trained `fractional_q4` `group_size=32` KV cache for the 13 global layers (leaving the 39 sliding layers BF16) would match `qat_quantization_spec.json` and enable 262K–1M contexts in minimal memory.
+- **Hybrid Q4 global KV cache.** [The first packed kernel](#sustained-verification-and-attention) cost more time than BF16. Revisit for longer contexts only with memory and quality measurements.
 - **Vision & video encoder:** shard 4 (`model.vision_tower.*`, `int4_affine` gs=32 + `int8_symmetric` gs=32) plus `model.vision_adapter.*` / `model.vision_projection.*` for image/video inputs.
 - **Dynamic INT8 activation quantization:** evaluate W4A16 vs per-token symmetric INT8 activations per `qat_quantization_spec.json` on a larger perplexity/task suite.
 - **Prefill tuning** continues with [matched OpenCode measurements](#glimmer-prefill).
@@ -446,3 +446,70 @@ Counting only slots reached before rejection gives 1,219 / 1,870 matches
 in reasoning, 1,198 / 1,253 in tool calls, 540 / 661 in the answer,
 51 / 78 in progress messages and 171 / 177 in protocol spans. This trace
 has no separate fenced-code sample.
+
+### Sustained verification and attention
+
+The verifier computes the ordered 16-element activation sums once for
+adjacent projections with the same input. One SIMD group evaluates two
+output channels across all rows. Keeping the original per-channel product
+order makes the result comparable with a one-token decode. Attention shares
+KV reads between two or four query heads in one KV family when the group
+size permits. It evaluates one exponential for each update since one of
+the two weights is always one. The split count, key order, causal limit
+and local ring offsets are unchanged.
+
+The table uses the same OpenCode messages, recorded outputs, assistant,
+settings and timing boundaries as [the cap comparison](#sizing-the-dflash-2-target-batch).
+Each row started a fresh process on the 48 GiB M5 Max. The six replays ran
+back to back, in the order shown, at cap five. The reference is dc8d31f.
+The projection-only build used the old attention kernels.
+
+| Kernels | Sum to first ID (s) | Decode (s) | Decode IDs/s | Last turn IDs/s | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 61.25 | 164.84 | 30.80 | 25.63 | 226.13 |
+| Projection | 66.33 | 158.37 | 32.06 | 26.78 | 224.74 |
+| Projection and attention | 72.52 | 155.09 | 32.74 | 28.31 | 227.66 |
+| Projection and attention | 72.38 | 155.38 | 32.68 | 28.26 | 227.80 |
+| Projection | 68.33 | 153.12 | 33.16 | 28.91 | 221.48 |
+| Reference | 64.27 | 169.49 | 29.95 | 25.23 | 233.81 |
+
+The combined change cut mean decode time by 7.1%, from 167.17 to 155.24 s.
+First-ID times varied enough to leave only a 1.0% overall difference.
+The projection-only runs averaged 223.11 s overall. The combined runs
+averaged 227.73 s and the reference averaged 229.97 s. The last turn
+contained 1,846 IDs, including one outside the decode interval.
+All six processes reproduced the reference's 5,089 target draws, 349,831
+reused positions and 3,179 accepted proposals. For the combined runs the
+first reasoning text appeared at 25.91 and 25.97 s, tool arguments at
+32.90 and 32.91 s and final answer text at 202.82 and 202.81 s.
+Thermal state was fair and memory pressure normal with no new swapouts.
+Peak reported footprint was 3,433,498,856 bytes, excluding mapped weights.
+The activation sums added 16,384 bytes to the primed scratch pool.
+
+To separate kernel timing from changes in device speed, a local instrumented
+build replayed every fourth verification block of each width with all
+three graphs. It rotated through all six orders within each width and
+compared all 202,048 BF16 scores from every row, including rejected rows.
+All 328,732,096 scores across 1,627 rows were identical between graphs.
+Numbers below are median reductions in target GPU time measured on the
+same inputs. They exclude the assistant, sampling and prompt processing.
+
+| Rows | Blocks | Projection vs reference | Attention vs projection | Combined vs reference |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 170 | 4.7% | 4.6% | 9.3% |
+| 3 | 92 | 14.2% | 5.1% | 18.6% |
+| 4 | 54 | 18.5% | 7.1% | 24.2% |
+| 5 | 159 | 21.4% | 7.7% | 27.3% |
+
+The projection change won 455 of 475 paired comparisons. All 20 losses
+were at width two. Grouped attention saved time in 475 of 475, with a
+median reduction of 6.1% across 231 blocks past position 39,000. This is
+why both changes are enabled despite the noisy total time. Repeating
+graphs increases GPU load. Use the six ordinary replays for elapsed time.
+
+A separate Metal experiment packed only the global KV in fractional INT4
+groups of 32. On synthetic inputs at 15,247, 43,351, 81,166 and 129,001
+prior positions with one or four query rows, the fastest compressed kernel
+per shape took 10–23% longer than grouped BF16 even before charging for
+packing. These are kernel timings. They give no evidence about model quality
+with compressed KV. Both the global and sliding caches remain BF16.

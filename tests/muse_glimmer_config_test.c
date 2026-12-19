@@ -204,8 +204,24 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   for (uint32_t rows = 2; rows <= MGDF_MAX_VERIFY; ++rows) {
     assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));
-    uint32_t taps = 0, head = 0;
+    uint32_t taps = 0, head = 0, inputs = 0, projections = 0;
+    uint32_t sum = 0, input = 0, elements = 0;
     for (uint32_t i = 0; i < n; ++i) {
+      const qd_op *op = &ops[i];
+      if (!strcmp(op->kernel, "mg15_verify_sums")) {
+        input = op->buffers[0];
+        sum = op->buffers[1];
+        elements = op->groups[0] * op->width * 16u;
+        assert(sum && op->count == 2);
+        ++inputs;
+      } else if (!strncmp(op->kernel, "mg15_verify_", 12)) {
+        assert(op->count == 6 && op->buffers[0] == input && op->buffers[5] == sum);
+        assert(elements == rows * op->params[0] && op->params[2] == rows);
+        assert(op->groups[0] * (op->width / 32u) * 2u == op->params[1]);
+        ++projections;
+      } else {
+        sum = 0;
+      }
       if (!strcmp(ops[i].kernel, "mg15_draft_tap")) {
         assert(ops[i].params[2] == taps && ops[i].groups[1] == rows);
         ++taps;
@@ -216,6 +232,7 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
       }
     }
     assert(taps == MGDF_TAPS && head == 1);
+    assert(inputs && projections > inputs);
     assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));
     assert(!strcmp(ops[n - 1].kernel, "vocab_topk_pass2_16"));
@@ -360,6 +377,26 @@ int main(void) {
     }
   }
   assert(local == 1 && global == 1);
+  // Verify exactly one output for each contiguous query head, including
+  // non-power-of-two head ratios where packing must fall back.
+  for (uint32_t group = 1; group <= 16; ++group) {
+    g.cfg.heads = 2 * group;
+    for (uint32_t m = 1; m <= 4; ++m) {
+      assert(!mg15_graph_build(&g, 2500u, m, 1, ops, MG15_MAX_OPS, &nops));
+      unsigned seen = 0;
+      for (uint32_t j = 0; j < nops; ++j) {
+        const qd_op *op = &ops[j];
+        if (!strstr(op->kernel, "_gqa_"))
+          continue;
+        ++seen;
+        uint32_t pack = strstr(op->kernel, "quad") ? 4 : strstr(op->kernel, "pair") ? 2 : 1;
+        uint32_t queries = pack * (op->width / 32u);
+        assert(queries && group % queries == 0);
+        assert(op->groups[0] * queries == g.cfg.heads && op->groups[2] == m);
+      }
+      assert(seen == g.cfg.layers);
+    }
+  }
   qd_scratch_free(&g.scratch);
   test_assistant(ops, plan);
   free(ops);
