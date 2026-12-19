@@ -11,7 +11,7 @@ Quench runs local models on Apple Silicon. C handles inference and serving, Obje
 | Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All five chat adapters. Drafting and cache options depend on the adapter. |
 | Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |
 | Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
-| Check whether a model runs here | [`build/quench check MODEL`](docs/memory-planning.md) | Family, capabilities, planned GPU memory and the longest context that fits, from headers only. |
+| Check whether a model runs here | [`build/quench check MODEL`](docs/memory-planning.md) | Family, capabilities, planned GPU memory and the longest context that fits, from headers only. Also covers [Mistral 5 NemoChonk](docs/nemochonk.md), a sixth family that is detected, tokenized and planned but has no engine yet. |
 | [Generate or edit an image](docs/image.md) | `build/quench-image`, `build/quench_image_lane.dylib` | FLUX.2 Klein 4B on Apple Silicon with MLX C (`256`–`2048` multiples of 16, tiled VAE decode above `1024`). Runs standalone or as a resident/staged server lane (`/v1/images/generations`, `/v1/images/edits`). |
 | [Generate a still or a video with audio](docs/media.md) | `build/quench-media` | FLUX.3 Image Klein and LTX-2.5 distilled with a [native MLX C backend](docs/media.md#native-mlx-ltx-25-backend) (`mlx-q6`/`mlx-q4` DiT, FP32 Audio VAE, optional `--two-stage` 2× upscaler, exact `--sampler sd` / `--reference-decoder` fallback). Runs standalone or via `quench-server --video-model` (`/v1/videos/generations`). |
 | [Get a spoken reply](docs/speech.md) | `build/quench-speech`, `build/quench_voice_lane.dylib` | `--listen` uses Qwen3-ASR for English speech and local Qwen4 for answers, with Supertonic, Fish Speech S2 Pro or macOS speech. Supertonic 2 and Qwen3-ASR also serve on CPU/ONNX through `quench-server` (`/v1/audio/speech`, `/v1/audio/transcriptions`) with zero GPU contention, and [Qwen3-TTS](docs/qwen3-tts.md) serves on Metal (`build/quench-tts` from the command line). |
@@ -104,6 +104,13 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, synthetic comparisons and real checkpoint validation |
 | [Hardware support](docs/hardware.md), [memory planning](docs/memory-planning.md) | Which Macs run the engine and why, the capability checks and their sources, planned memory and context per model |
 | [Runtime design](docs/runtime.md), [Qwen4 adapter](docs/qwen4.md) | Modular architecture, hardware scope, memory planning, the Qwen4 architecture |
+| [Qwen4 oQh v2](docs/trellis.md), [Qwen4 tuning](docs/tuning.md) | Packed trellis exports and tiled prefill, local GPU measurements and cached profiles |
+| [Qwen3-TTS](docs/qwen3-tts.md), [Nemotron Decision](docs/decision.md), [Sabi-Noema](docs/sabi.md) | Voice cloning on Metal, System One scoring, the LoopRes second pass on Qwen3.5 |
+| [Mistral 5 NemoChonk](docs/nemochonk.md) | Reader, tekken tokenizer, memory plan, Python oracle and requantisation study. No engine yet. |
+| [Task suite](docs/evaluation.md) | 71 deterministic tasks and paired comparison of two builds |
+| [Quench 3D](docs/studio.md) | Mac app that builds Dust 9B output in Blender and exports meshes |
+| [Speedup candidates](docs/speedup-candidates.md) | Where a speedup could be tested next, with the evidence and the test for each. Estimates, not measurements. |
+| [Adding a model](docs/adding-a-model.md) | Registering a checkpoint or a new family |
 
 The [experiment log](docs/experiments.md) links the individual trials and [early stage gates](docs/experiments.md#early-stage-gates) to later decisions. See the [original Qwen4 measurements](docs/qwen4-history.md) for the December 9–11 results and [benchmark data](docs/benchmarks.md#reading-the-trial-data) for the recorded runs.
 
@@ -113,6 +120,12 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 - Use the [per-dispatch profile](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts. Recheck the full tool request and copy throughput after any change.
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
 - Longer-term [runtime plans](docs/runtime.md) include Hub inspection, an importer and quantizer, and validation across Mac sizes. The [oQ6 estimates](docs/qwen4.md#what-oq6-could-fit-on-48-gib) are still sizing work.
+- Build the [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal) converter and Metal kernels. Only the reader, tokenizer, plan and Python oracle exist.
+- Port Qwen3-ASR to Metal and decide whether [Qwen3-TTS](docs/qwen3-tts.md) retires Supertonic ([evaluation](docs/speech.md#removing-onnx-runtime)). Add the 0.6B checkpoints, CustomVoice and streaming audio to Qwen3-TTS.
+- Measure Qwen4 scratch from its own graph builder and at full 64K and 128K contexts ([memory planning](docs/memory-planning.md)), and run the engine on M1–M4 and M6 hardware ([hardware](docs/hardware.md)).
+- Test the [speedup candidates](docs/speedup-candidates.md), starting with decode at long context.
+
+The numbered list under [next](docs/current-status.md#next) is the full version of this section.
 
 ## Naming and release
 
