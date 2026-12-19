@@ -20,7 +20,7 @@
 #include <time.h>
 
 enum {
-  MAX_OPS = 4096,
+  MAX_OPS = 2048,
   GEMMA_VARIANTS = 64,
   PARTS = GEMMA4_PARTS,
   GLOBAL_RECORD = GEMMA4_GLOBAL_RECORD
