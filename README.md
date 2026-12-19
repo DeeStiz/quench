@@ -104,6 +104,8 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 | [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking and integration points |
 | [Mistral 5 NemoChonk](docs/nemochonk.md) | Consolidated reader, tekken tokenizer, v15 chat, oracle, requantisation study, converter, engine, sparse attention and server path |
 | [Muse Glimmer 1.5](docs/muse-glimmer.md) | Native `fractional_q4` INT4 adapter, `o200k_base` `ignore_merges` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and parity checks |
+| [Glimmer on an OpenCode conversation](docs/muse-glimmer-performance.md) | Follow-up decode and verification timings on the recorded xhigh session |
+| [Speedup candidates](docs/speedup-candidates.md) | Where a speedup could be tested next, with the evidence and the test for each. Estimates, not measurements. |
 | [Sabi-Noema 1.5](docs/sabi.md) | Qwen3.5 LoopRes adapter, checkpoint packing and verification |
 | [Nemotron Decision](docs/decision.md) | Nemotron 3.5 Decision 8B NVFP4 System One CLI and `/v1/systemone` endpoint |
 | [Quench 3D](docs/studio.md) | Native macOS app for Sandflow Dust 9B generation and sandboxed Blender Sand3D builds |
@@ -122,6 +124,7 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 - For Qwen4, use the [per-dispatch trace](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts, measure scratch at full 64K/128K contexts, and wire Qwen4 scratch directly to its graph builder ([memory planning](docs/memory-planning.md)).
 - [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal): add a prompt that exercises key selection where sparse and dense attention differ, a GEMM prefill path for projections, and MTP.
 - [Qwen3-TTS](docs/qwen3-tts.md) and [speech](docs/speech.md#removing-onnx-runtime): port Qwen3-ASR to Metal, decide whether Qwen3-TTS retires Supertonic, and add Qwen3-TTS 0.6B, CustomVoice, clip-plus-transcript cloning and streaming audio.
+- Test the [speedup candidates](docs/speedup-candidates.md): Glimmer prefill projections and the per-row cost of DFlash-2 verification first, then Qwen4 decode at long context.
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
 - Wire standalone `src/park_store.c` into the five adapter parkers with GPU parity/restart tests, extract `qd_turn_state` for deterministic preemption ([server](docs/server.md#not-yet-interrupting-a-running-generation)), run live GPU checks for `POST /v1/messages` (and rebuild/restart any running server), standardize the lane `.dylib` ABI, and refresh the [memory-planning calibration table](docs/memory-planning.md#calibration-m5-max-48-gib-december-16-2026).
 - Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), split `docs/nemochonk.md` / `docs/server.md` with a `docs/README.md` index and link check, and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).

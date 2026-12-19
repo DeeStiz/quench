@@ -61,7 +61,7 @@ Token IDs in, token IDs out, one greedy request at a time. The built-in preset a
 
 The Qwen4 server defaults to MTP; `--dflash DIR` selects DFlash2. DFlash2 and Inkling DSpark adapt verification width. See [verification changes and test scope](dflash-performance.md#checks-and-experiments).
 
-Quench uses the GPU for inference. Earlier Neural Engine exploration found no advantage.
+Chat inference runs on the GPU. Earlier Neural Engine exploration for chat found no advantage; no measurement from it is kept in this repository, so treat that as unrecorded. The optional [embedding lane](server.md#local-text-embeddings) is the exception and prefers the Neural Engine through Core AI.
 
 ## How correctness is checked
 
@@ -74,6 +74,8 @@ For Qwen4, keep three comparisons separate.
 - **Server state, exactly.** Reused, parked and save-point state must give the same output IDs as a fresh engine with the same chunk boundaries. Three continuation checks matched 24/24 IDs each with identical one-row steps. Changing to batched replay matched only 4, 23 and 20 of 24. The draft statistics must match too, except after prefix reuse, which is checked within 0.15 of fresh acceptance. Tokenizer and chat rendering are checked against the checkpoint's Python. [Server tests](server.md#tests)
 
 ## Current performance
+
+**December 19, Muse Glimmer on a recorded OpenCode session.** Twelve xhigh requests with 39,973 new and 349,831 reused prompt positions and 5,089 sampled output IDs took 279.58 s with plain decoding and 170.23 s with DFlash-2 capped at five rows and the December 19 verification kernels. Decode rose from 23.04 to 47.58 IDs/s. The sum of times to first ID stayed near 63.5 s. Every target draw matched the plain decoder and every reused length matched. Before those changes, the context hook, compact tool descriptions and a 131,072-position capacity had taken a fixed-length replay of the same session from 573.53 to 266.97 s. These are single sustained runs at up to fair thermal state. [Workload](muse-glimmer.md#december-19-xhigh-workload) · [assisted decoding](muse-glimmer.md#checking-the-assisted-path-on-opencode) · [follow-up timings](muse-glimmer-performance.md).
 
 **December 18, Qwen4 scratch.** Reusing scores across bands of query rows cut scratch by 128 MiB at 65,536 input IDs with BF16 KV and 448 MiB at 131,072 IDs with NVFP4 KV on the M5 Max. All 15 comparison pairs agreed on generated IDs and draft counters. Only one pair qualified for timing at 131,072 IDs. [Protocol, output checks and memory estimates](memory-planning.md#bounded-index-scoring).
 
@@ -137,6 +139,7 @@ See [what worked, what failed and what remains open](experiments.md) for the dec
 11. Anthropic `/v1/messages` & live server: run a GPU smoke test of `POST /v1/messages` with thinking, `tool_use`/`tool_result`, base64 images and streaming SSE, then rebuild and restart any managed `quench-server` onto the new build.
 12. Lane ABI & planner calibration: standardize one versioned `.dylib` ABI across `quench_{image,voice,embed}_lane.dylib`, and refresh the [memory-planning calibration table](memory-planning.md#calibration-m5-max-48-gib-december-16-2026) post-#220/#224/#230 (adding NemoChonk, Qwen3-TTS and Decision).
 13. Docs structure: split `docs/nemochonk.md` and `docs/server.md`, add a `docs/README.md` index grouping living guides separately from historical stage gates, and add a portable markdown link/anchor check.
+14. Work through the [speedup candidates](speedup-candidates.md), starting with two measurements on Glimmer (the prefill projection rate against MLX, and the cost of each extra verification row on the current build) and the Qwen4 decode profile at long context. That page is an estimate from the recorded trials, with no new measurements.
 
 Dropped from the planner (December 16, 2026): a "tight" verdict whenever less than a quarter of memory (at most 8 GiB) stayed free. Metal's working set already leaves 22–33% of memory to macOS, so that rule never bound below the working set on any simulated Mac and only demoted 4 GiB Macs. "Tight" now means the last eighth of the working set.
 
