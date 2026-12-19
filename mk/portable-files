@@ -12,6 +12,7 @@ src/logit_sampler.c
 src/logit_sampler.h
 mk/sampling.mk
 tests/logit_sampler_test.c
+tests/logit_sampler_bench.c
 src/stage_session.h
 src/tuning.h
 src/provider_policy.c

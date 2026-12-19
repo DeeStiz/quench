@@ -21,6 +21,7 @@ audio-test
 ace-condition-test
 ace-music-test
 logit-sampler-test
+logit-sampler-benchmark
 qwen35-chat-test
 dust-chat-test
 sabi-test

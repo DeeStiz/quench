@@ -1,12 +1,21 @@
 # Shared BF16 host sampler. ACE uses its existing windowed repetition rule.
 ENGINE_SOURCES += src/logit_sampler.c src/target_sampling.c
 
-build/logit_sampler_test: $(OBJ)/tests/logit_sampler_test.o $(OBJ)/src/logit_sampler.o
+# The test includes src/logit_sampler.c to reach its static helpers.
+build/logit_sampler_test: $(OBJ)/tests/logit_sampler_test.o
 	$(CC) $(LDFLAGS) $^ -lm -o $@
 
 .PHONY: logit-sampler-test
 logit-sampler-test: build/logit_sampler_test
 	build/logit_sampler_test
+
+# Single-threaded qs_draw timing at 151,936 and 262,144 IDs (CPU only).
+build/logit_sampler_bench: $(OBJ)/tests/logit_sampler_bench.o $(OBJ)/src/logit_sampler.o
+	$(CC) $(LDFLAGS) $^ -lm -o $@
+
+.PHONY: logit-sampler-benchmark
+logit-sampler-benchmark: build/logit_sampler_bench
+	build/logit_sampler_bench
 portable-test: logit-sampler-test qwen4-sampler-test
 
 .PHONY: qwen4-sampler-test
