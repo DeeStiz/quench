@@ -15,6 +15,10 @@ static void large_stream(void) {
   const uint16_t ties[] = {0x3f80, 0x0000, 0x8000, 0xbf80, 0x4000, 0x7fc0,
                            0xff80, 0x7f80, 0x0001, 0x8001, 0xc480, 0x3f00};
   const qd_engine_sampling cases[] = {
+      {.temperature = 1, .top_p = .95f, .top_k = 64, .seed = 20261218},
+      {.temperature = 1, .top_p = 1, .top_k = 1, .seed = 20261218},
+      {.temperature = 1, .top_k = 256, .seed = 707},
+      {.temperature = 1, .top_k = 63, .min_p = 0.1f, .seed = 601},
       {.temperature = .7f, .top_p = .95f, .seed = 42},
       {.temperature = 1, .top_p = .3f, .presence = 1, .seed = 314},
       {.temperature = 2, .top_p = .999999f, .min_p = .1f, .presence = -.5f},
@@ -80,7 +84,40 @@ static void all_keys(void) {
   qs_close(ref);
 }
 
+// Exercise a heap that fills late, never fills, or has exactly k finite
+// entries. With top_p=1, preserving the reference heap order is observable.
+static void sparse_stream(void) {
+  enum { N = 4127 };
+  uint16_t row[N];
+  uint32_t allowed[(N + 31) / 32];
+  memset(allowed, 0xff, sizeof allowed);
+  qs_sampler *fast = NULL, *ref = NULL;
+  for (uint32_t k = 1; k <= 256; k *= 2) {
+    for (unsigned cutoff = 0; cutoff < 2; ++cutoff) {
+      qd_engine_sampling opts = {.temperature = 1, .top_k = k,
+                                 .top_p = cutoff ? .95f : 1.0f, .seed = 13};
+      assert(!qs_begin(&fast, N, &opts) && !qs_begin(&ref, N, &opts));
+      for (unsigned step = 0; step < 64; ++step) {
+        uint32_t finite = k - 1 + step % 4;
+        for (uint32_t i = 0; i < N; ++i)
+          row[i] = (i & 1) ? 0x7fc0 : 0xff80;
+        for (uint32_t i = 0; i < finite; ++i)
+          row[N - 1 - i * 11] = (uint16_t)((step & 4 ? 0xbc00 : 0x3c00) + i % 7);
+        if (step & 8)
+          for (uint32_t i = 0; i < N / 4; ++i)
+            row[i] = (i & 1) ? 0x8000 : 0x0000;
+        if (step & 16)
+          row[N - 1] = 0x4000;
+        assert(qs_draw(fast, row, NULL) == qs_draw(ref, row, allowed));
+      }
+    }
+  }
+  qs_close(fast);
+  qs_close(ref);
+}
+
 int main(void) {
+  sparse_stream();
   all_keys();
   large_stream();
   const uint16_t logits[] = {0x3f80, 0x4000, 0x4000, 0xff80, 0x7fc0}; // 1,2,2,-inf,nan

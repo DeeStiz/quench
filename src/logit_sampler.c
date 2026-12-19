@@ -84,6 +84,60 @@ static void sift(cand *h, size_t n, size_t i) {
   }
 }
 
+// A top-k draw at T=1 with no penalties can keep the same heap as the
+// reference path without materializing one candidate per vocabulary entry.
+// IDs arrive in ascending order, so ties cannot beat the current minimum.
+static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
+                          float *best) {
+  size_t n = 0;
+  uint32_t id = 0;
+  for (; id < s->vocab; ++id) {
+    float l = bf16(logits[id]);
+    if (!isfinite(l))
+      continue;
+    if (n == k)
+      break;
+    s->c[n++] = (cand){l, id};
+    if (l > *best)
+      *best = l;
+  }
+  // Do not reorder a row with <= k valid entries, including when top_p=1.
+  if (id == s->vocab)
+    return n;
+  for (size_t i = k / 2; i-- > 0;)
+    sift(s->c, k, i);
+  while (id < s->vocab) {
+    uint32_t width = s->vocab - id;
+    if (width >= 32) {
+      width = 32;
+      if (s->c[0].p >= 0) {
+        // Positive BF16 bit patterns are ordered. Negative encodings are
+        // signed-negative and cannot beat a nonnegative root. NaNs and
+        // infinities that pass this filter are checked below.
+        int16_t high = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+          int16_t code = (int16_t)logits[id + i];
+          high = high > code ? high : code;
+        }
+        if (high <= (int16_t)(logits[s->c[0].id] & 0x7fff)) {
+          id += width;
+          continue;
+        }
+      }
+    }
+    for (uint32_t end = id + width; id < end; ++id) {
+      float l = bf16(logits[id]);
+      if (l > s->c[0].p && isfinite(l)) {
+        s->c[0] = (cand){l, id};
+        if (l > *best)
+          *best = l;
+        sift(s->c, k, 0);
+      }
+    }
+  }
+  return n;
+}
+
 static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed,
                   const qs_params *p, const uint32_t *history, size_t history_count,
                   uint64_t *rng, int stream) {
@@ -99,24 +153,29 @@ static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *all
         ++s->count[history[i]];
   size_t n = 0;
   float best = -INFINITY;
-  for (uint32_t id = 0; id < s->vocab; ++id) {
-    if (allowed && !(allowed[id >> 5] >> (id & 31) & 1u))
-      continue;
-    float l = bf16(logits[id]);
-    if (!isfinite(l))
-      continue;
-    if (stream && s->count[id])
-      l -= s->options.presence;
-    if (penalize && s->count[id]) {
-      float m = powf(p->penalty, (float)s->count[id]);
-      l = l < 0 ? l * m : l / m;
+  if (stream && !allowed && p->temperature == 1 && !s->options.presence &&
+      p->top_k && p->top_k <= 256 && s->vocab >= 4096) {
+    n = stream_topk(s, logits, p->top_k, &best);
+  } else {
+    for (uint32_t id = 0; id < s->vocab; ++id) {
+      if (allowed && !(allowed[id >> 5] >> (id & 31) & 1u))
+        continue;
+      float l = bf16(logits[id]);
+      if (!isfinite(l))
+        continue;
+      if (stream && s->count[id])
+        l -= s->options.presence;
+      if (penalize && s->count[id]) {
+        float m = powf(p->penalty, (float)s->count[id]);
+        l = l < 0 ? l * m : l / m;
+      }
+      l /= p->temperature;
+      s->c[n].id = id;
+      s->c[n].p = l;
+      if (l > best)
+        best = l;
+      ++n;
     }
-    l /= p->temperature;
-    s->c[n].id = id;
-    s->c[n].p = l;
-    if (l > best)
-      best = l;
-    ++n;
   }
   if (penalize)
     for (size_t i = first; i < history_count; ++i)
