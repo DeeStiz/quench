@@ -209,6 +209,7 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(!mg15_graph_build(&g, 32019u, rows, MG15_VERIFY, ops, MG15_MAX_OPS, &n));
     assert(!qd_plan_ops(ops, n, plan));
     uint32_t taps = 0, head = 0, inputs = 0, projections = 0, residuals = 0;
+    uint32_t attention = 0;
     uint32_t sum = 0, input = 0, elements = 0;
     for (uint32_t i = 0; i < n; ++i) {
       const qd_op *op = &ops[i];
@@ -227,6 +228,17 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
         ++projections;
       } else {
         sum = 0;
+      }
+      if (strstr(op->kernel, "_gqa_")) {
+        assert(attention < g.cfg.layers);
+        int local = g.cfg.is_sliding[attention++];
+        uint32_t pack = rows >= 5u ? 4u : local ? 1u : 2u;
+        const char *name = local
+            ? (pack == 4u ? "mg15_local_gqa_quad" : "mg15_local_gqa_parts")
+            : (pack == 4u ? "mg15_global_gqa_quad" : "mg15_global_gqa_pair");
+        assert(!strcmp(op->kernel, name));
+        assert(op->groups[0] * (op->width / 32u) * pack == g.cfg.heads);
+        assert(op->groups[1] == op->params[1] && op->groups[2] == rows);
       }
       if (!strcmp(op->kernel, "mg15_residual_norm")) {
         uint32_t j = residuals / 2u;
@@ -249,6 +261,7 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
       }
     }
     assert(taps == MGDF_TAPS && head == 1);
+    assert(attention == g.cfg.layers);
     assert(residuals == g.cfg.layers * 2u);
     assert(inputs && projections > inputs);
     assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));

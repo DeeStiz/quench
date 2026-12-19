@@ -957,7 +957,7 @@ kernel void mg15_verify_sums(device const B *x, device float *sum,
 // emit_linear bounds K * N in scalar elements. Converting a 4-bit code
 // through half is exact. Products and accumulation stay in float.
 template <uint M>
-inline void mgdf_verify(device const B *x, device const uint *codes,
+inline void mgdf_verify(device const B *x, device const uint2 *codes,
                         device const half *scales, device const half *offsets,
                         device B *y, device const float *xs, constant uint *p,
                         uint3 g, uint sg, uint lane, uint nw) {
@@ -974,7 +974,7 @@ inline void mgdf_verify(device const B *x, device const uint *codes,
 #pragma clang loop unroll(full)
     for (uint d = 0; d < DOTS; ++d) {
       uint ix = (n + d) * groups + grp;
-      w[d] = *(device const uint2 *)(codes + ((n + d) * K + elem) / 8u);
+      w[d] = codes[(n + d) * (K >> 4) + (elem >> 4)];
       scale[d] = float(scales[ix]);
       offset[d] = float(offsets[ix]);
     }
@@ -1012,7 +1012,7 @@ inline void mgdf_verify(device const B *x, device const uint *codes,
 }
 #define MGDF_VERIFY(WIDTH)                                                     \
   kernel void mg15_verify_##WIDTH(                                             \
-      device const B *x, device const uint *codes, device const half *s,       \
+      device const B *x, device const uint2 *codes, device const half *s,      \
       device const half *o, device B *y, device const float *xs, MG_P,         \
       MG_GROUP, MG_SG, MG_LANE, uint3 width [[threads_per_threadgroup]]) {     \
     mgdf_verify<WIDTH>(x, codes, s, o, y, xs, p, g, sg, lane, width.x >> 5);   \
