@@ -43,13 +43,6 @@ static const qd_signature q35_signatures[] = {
     {"q35_add_rmsnorm_f32", 5, BIT(3) | BIT(4), 0},
 };
 
-// Kernels from src/staged.metal that q35_matrix_project emits (the table
-// above covers src/qwen35_ops.metal).
-static const qd_signature q35_staged_signatures[] = {
-    {"affine_staged_rows_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-    {"affine_staged_rows_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
-};
-
 static const char *const q35_kernels[] = {
     "q35_affine_embed",  "q35_affine_linear",
     "q35_embed",         "q35_rmsnorm",       "q35_add_rmsnorm",
@@ -61,26 +54,16 @@ static const char *const q35_kernels[] = {
     "q35_bias_add",      "q35_silu",          "q35_conv_silu_dir",
     "q35_gdn_scan",      "q35_refiner",       "q35_rmsnorm_f32",
     "q35_add_rmsnorm_f32", "q35_linear_bias_range", "quant_bf16_linear_small",
-    "affine_staged_rows_q4", "affine_staged_rows_q8",
 };
 
 int q35_ops_register(void) {
-  if (qd_register_signatures(q35_signatures,
-                             sizeof q35_signatures / sizeof *q35_signatures))
-    return -1;
-  return qd_register_signatures(q35_staged_signatures,
-                                sizeof q35_staged_signatures /
-                                    sizeof *q35_staged_signatures);
+  return qd_register_signatures(
+      q35_signatures, sizeof q35_signatures / sizeof *q35_signatures);
 }
 
 const qd_signature *q35_ops_signatures(uint32_t *count) {
   *count = sizeof q35_signatures / sizeof *q35_signatures;
   return q35_signatures;
-}
-
-const qd_signature *q35_ops_staged_signatures(uint32_t *count) {
-  *count = sizeof q35_staged_signatures / sizeof *q35_staged_signatures;
-  return q35_staged_signatures;
 }
 
 const char *const *q35_ops_kernels(uint32_t *count) {
@@ -186,21 +169,6 @@ void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
     q35_op_linear(g, x, w.weight, y, K, N, M);
   else
     q35_matrix_range(g, x, w, y, K, N, M, 0, N, 0);
-}
-
-void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
-                        uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
-                        uint32_t y_col) {
-  if ((w.bits == 4 || w.bits == 8) && M >= Q35_STAGED_ROWS && K % 64 == 0 &&
-      N % 64 == 0 && w.group >= 32 && w.group <= 128) {
-    EMIT(g, w.bits == 8 ? "affine_staged_rows_q8" : "affine_staged_rows_q4",
-         B(x, w.weight, w.scales, w.biases, y),
-         B(K, N, M, w.group, y_row, y_col), N / 64, up(M, 64), 1, 128);
-  } else if (!w.bits && y_row == N && y_col == 0) {
-    q35_op_linear(g, x, w.weight, y, K, N, M);
-  } else {
-    q35_matrix_range(g, x, w, y, K, N, M, 0, y_row, y_col);
-  }
 }
 
 void q35_op_rmsnorm(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,

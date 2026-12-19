@@ -40,8 +40,6 @@ def main():
     lib.q35_ops_register.restype = ct.c_int
     lib.qd_lookup.argtypes = [ct.c_char_p]
     lib.qd_lookup.restype = ct.POINTER(Signature)
-    lib.q35_ops_staged_signatures.argtypes = [ct.POINTER(ct.c_uint32)]
-    lib.q35_ops_staged_signatures.restype = ct.POINTER(Signature)
     lib.qd_registered_signature_at.argtypes = [ct.c_uint32]
     lib.qd_registered_signature_at.restype = ct.POINTER(Signature)
 
@@ -60,46 +58,24 @@ def main():
     assert len(names) == len(set(names)), "duplicate entries"
     assert set(names) == set(parsed), f"kernels without entries: {set(parsed) - set(names)}"
 
-    # The staged.metal entries are macro and template instances: check the
-    # names and the slot layouts written out here.
-    staged_source = (ROOT / "src" / "staged.metal").read_text()
-    expected = {
-        "affine_staged_rows_q4": (5, {4}, {1, 2, 3}),
-        "affine_staged_rows_q8": (5, {4}, {1, 2, 3}),
-    }
-    scount = ct.c_uint32()
-    stable = lib.q35_ops_staged_signatures(ct.byref(scount))
-    staged = []
-    for i in range(scount.value):
-        entry = stable[i]
-        name = entry.name.decode()
-        staged.append(name)
-        assert re.search(rf"\b{name}\b", staged_source), f"{name}: not in staged.metal"
-        writes = {s for s in range(16) if entry.writes >> s & 1}
-        reads = {s for s in range(16) if entry.byte_reads >> s & 1}
-        assert (entry.count, writes, reads) == expected[name], name
-    assert sorted(staged) == sorted(expected) and not set(staged) & set(names)
-
     assert not lib.qd_lookup(b"q35_attention")  # not registered yet
     assert lib.q35_ops_register() == 0 and lib.q35_ops_register() == 0
-    for name in names + staged:
+    for name in names:
         found = lib.qd_lookup(name.encode())
         assert found and found.contents.name.decode() == name, name
     registered = []
     while lib.qd_registered_signature_at(len(registered)):
         registered.append(lib.qd_registered_signature_at(len(registered)).contents.name.decode())
-    assert registered == names + staged, "registered twice or out of order"
+    assert registered == names, "registered twice or out of order"
 
     kcount = ct.c_uint32()
     kernels = lib.q35_ops_kernels(ct.byref(kcount))
     listed = {kernels[i].decode() for i in range(kcount.value)}
-    assert set(names) | {"affine_staged_rows_q4", "affine_staged_rows_q8"} <= listed, \
-        set(names) - listed
+    assert set(names) <= listed, set(names) - listed
     # Projections reuse the built-in quant_bf16_linear_small entry.
     reused = lib.qd_lookup(b"quant_bf16_linear_small")
     assert reused and reused.contents.count == 3 and reused.contents.writes == 4
-    print(f"qwen35 signatures: {len(names)} kernels match qwen35_ops.metal, "
-          f"{len(staged)} staged.metal entries")
+    print(f"qwen35 signatures: {len(names)} kernels match qwen35_ops.metal")
 
 
 if __name__ == "__main__":
