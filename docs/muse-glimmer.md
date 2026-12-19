@@ -18,9 +18,21 @@ checkpoint, BF16 KV, 2,048-token prefill chunks and a 131,072-position server
 capacity, with OpenCode allowing 114,688 input and 16,384 output tokens. Check
 capacity on your hardware before increasing it. Set `--early-prefix-mark`
 and `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to keep up to 2 GiB of Glimmer
-snapshots in host memory. Leave prefix reuse enabled. See the
-[follow-up timings](muse-glimmer-performance.md) for verification and
-whole-conversation measurements on the recorded responses.
+snapshots in host memory. Leave prefix reuse enabled.
+
+On the M5 Max, start with [DFlash-2](#native-dflash-2) at a five-row cap,
+the [OpenCode hook](#optional-opencode-context-hook), `--compact-opencode-tools`
+and `--defer-opencode-background`. Leave `reasoning_effort` at `xhigh`.
+The cap limits the size of a single verification batch. It has no effect
+on the reasoning budget. To check the active Glimmer entry in
+`GET /v1/models`, look for `quench.active` set to true, `quench.draft_mode`
+set to `dflash2`, `quench.dflash_max_rows` set to 5 and `quench.kv_cache`
+set to `bf16`.
+
+Use [follow-up timings](muse-glimmer-performance.md) for changes on
+the recorded OpenCode conversation. The tables below document earlier
+builds and individual experiments. Their speeds depend on prompt length,
+proposal acceptance and how long the GPU has been working.
 
 ## Native DFlash-2
 
@@ -34,9 +46,9 @@ DRAFT="$MODEL-assistant"
 build/quench check "$MODEL" --capacity 131072 --chunk 2048 --dflash "$DRAFT" --json
 ```
 
-In a coordinated GPU window, add `--dflash "$DRAFT" --dflash-max-rows 4`
+In a coordinated GPU window, add `--dflash "$DRAFT" --dflash-max-rows 5`
 to the primary server or fixed-token command. For an alternate registered
-as `glimmer`, use `--alt-dflash "glimmer=$DRAFT" --dflash-max-rows glimmer=4`.
+as `glimmer`, use `--alt-dflash "glimmer=$DRAFT" --dflash-max-rows glimmer=5`.
 Keep BF16 KV and send `reasoning_effort: "xhigh"` as usual. Check
 `quench.draft_mode` on the active model and the server log's accepted and
 proposed counts. Changing models releases the current engine and snapshots.

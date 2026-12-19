@@ -620,7 +620,8 @@ kernel void mg15_attn_merge(device const float *parts, device B *out, MG_P,
 // ---- MPP 16x32 causal prefill attention (D = 128, one head per SIMD group) ------
 template <bool LOCAL, bool BLOCK = false>
 inline void mg_prefill(device const B *q, device const B *k, device const B *v,
-                       device B *out, constant uint *p, uint3 g, uint lane) {
+                       device B *out, constant uint *p, uint3 g, uint lane,
+                       device float *partial = nullptr) {
   uint past = p[0], count = p[1], slots = p[2];
   uint n_heads = p[3], kv_heads = p[4];
   uint window = LOCAL ? p[5] : 0u;
@@ -635,6 +636,13 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
     end = uint2(past + count);
   uint limit = simd_max(max(end.x, end.y));
   uint start = LOCAL ? (max(past + first + 1u, window) - window) : 0u;
+  if constexpr (BLOCK) {
+    // Only the assistant divides a 16-row noncausal block among groups.
+    // Split on tile boundaries so the first and last masks stay intact.
+    uint tiles = (limit - start + 31u) / 32u;
+    limit = min(limit, start + (tiles * (g.z + 1u) / p[6]) * 32u);
+    start += (tiles * g.z / p[6]) * 32u;
+  }
   uint channel = at.x;
   uint2 base = (safe * n_heads + g.x) * 128u + channel;
   uint kv = (g.x / (n_heads / kv_heads)) * 128u + channel;
@@ -716,6 +724,21 @@ inline void mg_prefill(device const B *q, device const B *k, device const B *v,
   for (uint h = 0; h < 2u; ++h) {
     if (row[h] >= count)
       continue;
+    if constexpr (BLOCK) {
+      uint head = row[h] * n_heads + g.x;
+      device float *dst = partial + (head * p[6] + g.z) * 130u;
+      if (!channel) {
+        // The shared merge uses natural exponents.
+        dst[128] = peak[h] * 0.6931471805599453f;
+        dst[129] = total[h];
+      }
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i)
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j)
+          dst[channel + i * 16u + j] = acc[i][4u * h + j];
+      continue;
+    }
     float inv = 1.0f / total[h];
 #pragma clang loop unroll(full)
     for (uint i = 0; i < 8u; ++i)
@@ -944,6 +967,66 @@ kernel void mg15_draft_tap(device const B *src, device B *dst, MG_P,
     dst[(g.y * p[1] + p[2]) * p[0] + i] = src[g.y * p[0] + i];
 }
 
+// The noncausal assistant always projects exactly 16 rows. One SIMD group
+// computes a 16 x 32 tile, without staging another three tiles or waiting
+// for other groups. Each lane reads four packed nibbles from a 16-bit word.
+// Only the validated assistant shapes reach this kernel. All K dimensions
+// are multiples of 256 and every matrix has fewer than 2^32 elements.
+kernel void mg15_draft_q4(device const B *x, device const ushort *codes,
+                          device const half *scales, device const half *offsets,
+                          device B *out, MG_P, MG_GROUP, MG_SG, MG_LANE,
+                          uint3 width [[threads_per_threadgroup]]) {
+  uint k = p[0], n = p[1];
+  uint col = (g.x * (width.x >> 5) + sg) * 32u;
+  uint2 at = kv_patch(lane);
+  uint x0 = at.y * k + at.x;
+  uint wi[4];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4u; ++i)
+    wi[i] = (col + at.y + i * 8u) * k + at.x;
+  F8 left = F8(0.0f), right = F8(0.0f);
+#pragma clang loop unroll(disable)
+  for (uint start = 0; start < k; start += 128u) {
+    float scale[4], offset[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+      uint index = (wi[i] + start) >> 8;
+      scale[i] = float(scales[index]);
+      offset[i] = float(offsets[index]);
+    }
+    // Keep a constant loop bound here. Comparing against start + 128
+    // slowed all five assistant projection shapes on the M5 Max.
+#pragma clang loop unroll(full)
+    for (uint delta = 0; delta < 128u; delta += 16u) {
+      uint s = start + delta;
+      B8 weight[2];
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 4u; ++i) {
+        uint packed = codes[(wi[i] + s) >> 2];
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j) {
+          uint code = (packed >> (4u * j)) & 15u;
+          weight[i >> 1][(i & 1u) * 4u + j] = B((float(code) + offset[i]) * scale[i]);
+        }
+      }
+      B8 a = kv_load_dev(x + x0 + s, x + x0 + s + 8u * k);
+      mg_mma(left, right, a, weight[0], weight[1]);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    uint index = (at.y + 8u * h) * n + col + at.x;
+    B4 lo, hi;
+#pragma clang loop unroll(full)
+    for (uint j = 0; j < 4u; ++j) {
+      lo[j] = B(left[4u * h + j]);
+      hi[j] = B(right[4u * h + j]);
+    }
+    *(device B4 *)(out + index) = lo;
+    *(device B4 *)(out + index + 16u) = hi;
+  }
+}
+
 // Per-channel two-tap conv, with a learned correction per group of 16.
 // Both the input and output sides use deltas predicted from the normed input.
 // p: hidden, side. Grid: (hidden/256, rows, 1).
@@ -963,8 +1046,8 @@ kernel void mg15_draft_conv(device const B *x, device const B *delta,
 
 // The assistant attends to the whole noisy block in a single forward pass.
 // The target's local and global kernels remain causal.
-kernel void mg15_draft_block(device const B *q, device const B *k,
-                             device const B *v, device B *out, MG_P,
+kernel void mg15_draft_parts(device const B *q, device const B *k,
+                             device const B *v, device float *parts, MG_P,
                              MG_GROUP, MG_LANE) {
-  mg_prefill<true, true>(q, k, v, out, p, g, lane);
+  mg_prefill<true, true>(q, k, v, nullptr, p, g, lane, parts);
 }
