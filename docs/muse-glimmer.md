@@ -63,10 +63,23 @@ embedding and vocabulary weights. A noncausal 16-row block predicts from
 the pending token and 15 masks. The bilinear selector scores 16 candidates
 per requested slot using a rank-256 projection.
 
+The assistant still receives the full prompt and the 16-row block.
+For a prompt of at least 4,096 IDs, when predicting two or more mask
+rows together, it can limit its vocabulary projection to IDs 0–65,535,
+the final 2,112 IDs including the protocol range and groups of four containing
+any prompt ID. The sorted group map costs 202,048 bytes before page
+rounding. The engine rebuilds it on every applicable request, including
+a retry or a fork. It maps the top 16 candidates back to token IDs before
+the bilinear selector uses them. If eight of the last 64 emitted IDs fall
+outside the map, subsequent proposals use the full head for that request.
+Single-mask predictions always use the full head. Only the assistant
+uses this shortcut. The target always scores all 202,048 IDs.
+
 The target verifies 2–8 rows including the pending token. The row limit
-defaults to 8. The scheduler uses the estimated probability of reaching
-each row and a measured block-cost slope. It shortens uncertain proposals,
-respects the remaining output and chunk limits and splits before an attention
+defaults to 8. The [scheduler](muse-glimmer-performance.md#draft-vocabulary-and-verification-width)
+uses the estimated probability of reaching each row and the measured
+cost of wider batches. It shortens uncertain proposals, respects the
+remaining output and chunk limits and splits before an attention
 partition changes. A single row falls back to plain decoding.
 
 The selector is greedy. Only the target consumes random numbers, one draw

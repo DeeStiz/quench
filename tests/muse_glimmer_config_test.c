@@ -178,6 +178,39 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
   json_decref(root);
   assert(mgdf_config(NULL, err, sizeof err));
 
+  // Groups stay unique and sorted, including the last bit of a word,
+  // the first bit of the next word and the transition to protocol IDs.
+  static uint32_t groups[MGDF_VOCAB / 4u];
+  const uint32_t seen[] = {123456, 65536, 65539, 65535, 65660, 65665, 199935,
+                           199936, MGDF_MASK, MGDF_VOCAB - 1};
+  uint32_t selected = mgdf_channels(seen, sizeof seen / sizeof *seen, groups);
+  assert(selected == 65536 + 5 * 4 + MGDF_VOCAB - 199936);
+  for (uint32_t i = 0; i < selected / 4; ++i) {
+    assert(groups[i] % 4 == 0 && groups[i] < MGDF_VOCAB);
+    assert(!i || groups[i] > groups[i - 1]);
+  }
+  assert(groups[0] == 0 && groups[16383] == 65532);
+  assert(groups[16384] == 65536 && groups[16385] == 65660);
+  assert(groups[16386] == 65664 && groups[16387] == 123456);
+  assert(groups[16388] == 199932 && groups[16389] == 199936);
+  assert(groups[selected / 4 - 1] == MGDF_VOCAB - 4);
+  uint64_t misses = 0;
+  for (uint32_t i = 0; i < sizeof seen / sizeof *seen; ++i)
+    assert(mgdf_covered(groups, selected, seen[i], &misses));
+  assert(!misses);
+  for (uint32_t i = 0; i < 7; ++i)
+    assert(mgdf_covered(groups, selected, 87654, &misses));
+  assert(misses == 127u);
+  assert(!mgdf_covered(groups, selected, 123455, &misses));
+  for (uint32_t i = 0; i < 64; ++i)
+    assert(mgdf_covered(groups, selected, 123457, &misses));
+  assert(!misses);
+  static uint32_t all[MGDF_VOCAB / 4u];
+  for (uint32_t i = 0; i < MGDF_VOCAB / 4u; ++i)
+    all[i] = 4u * i;
+  assert(mgdf_channels(all, MGDF_VOCAB / 4u, groups) == MGDF_VOCAB);
+  assert(!memcmp(groups, all, sizeof groups));
+
   float confident[] = {1, 1, 1, 1, 1, 1, 1};
   float uncertain[] = {0.2f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
   float mixed[] = {1, 1, 1, 0, 1, 1, 1};
@@ -186,6 +219,11 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(mgdf_verify_rows(uncertain, n) == (n < 2u ? n : 2u));
     assert(mgdf_verify_rows(mixed, n) == (n < 4u ? n : 4u));
   }
+  float third[] = {1.0f, 0.5f, 0.3f, 0.5f};
+  float fallback[] = {0.25f, 0.9f, 0.95f, 0.9f};
+  assert(mgdf_verify_rows(third, 5) == 3);
+  assert(mgdf_verify_rows(fallback, 5) == 2);
+  assert(mgdf_verify_rows(confident, MGDF_MAX_VERIFY + 1u) == MGDF_MAX_VERIFY);
   mg15_draft d = {.slots = 4095 + MGDF_BLOCK};
   mg15_graph g = {.capacity = 65536, .draft = &d};
   g.cfg = (mg15_config){.layers = 52, .hidden = MGDF_H, .vocab = MGDF_VOCAB,
@@ -354,7 +392,35 @@ static void test_assistant(qd_op *ops, uint8_t *plan) {
     assert(vocab->params[1] == MGDF_VOCAB);
     assert(!strcmp(ops[n - 1].kernel, "vocab_topk_pass2_16"));
     assert(ops[n - 1].groups[1] == rows - 1u && g.scratch.bytes == primed);
+    d.shortlist = 69732u;
+    d.channels = 4096u;
+    assert(!mgdf_graph(&g, 32019u, rows - 1u, ops, MG15_MAX_OPS, &n));
+    assert(!qd_plan_ops(ops, n, plan));
+    vocab = &ops[n - 4];
+    if (rows == 2u) {
+      assert(!strcmp(vocab->kernel, "mg15_q4_matvec_m1"));
+      assert(vocab->params[1] == MGDF_VOCAB);
+    } else {
+      char name[32];
+      snprintf(name, sizeof name, "mg15_short_%u", rows - 1u);
+      assert(!strcmp(vocab->kernel, name));
+      assert(vocab->params[1] == d.shortlist && vocab->params[2] == rows - 1u);
+      assert(vocab->count == 7 && vocab->buffers[6] == d.channels);
+      assert(vocab->groups[0] * (vocab->width / 32u) * 2u == d.shortlist);
+      assert(ops[n - 2].params[0] == d.shortlist);
+    }
+    assert(g.scratch.bytes == primed);
+    d.shortlist = d.channels = 0u;
   }
+  d.shortlist = 63;
+  d.channels = 4096;
+  assert(mgdf_graph(&g, 0, 3, ops, MG15_MAX_OPS, &n));
+  d.shortlist = MGDF_VOCAB + 4u;
+  assert(mgdf_graph(&g, 0, 3, ops, MG15_MAX_OPS, &n));
+  d.shortlist = 65536;
+  d.channels = 0;
+  assert(mgdf_graph(&g, 0, 3, ops, MG15_MAX_OPS, &n));
+  d.shortlist = 0;
   assert(mgdf_graph(&g, 0, 0, ops, MG15_MAX_OPS, &n));
   // Exercise both sides of the first tile and the partition cap,
   // then the window limit and the ring crossing with a partial tail.

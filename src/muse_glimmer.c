@@ -200,13 +200,15 @@ static int prepare_draft(mg15_engine *e, const char *directory) {
   const uint32_t slots = MGDF_MAX_VERIFY - 1u;
   int taps = stage_buffer((size_t)e->chunk * MGDF_TAPS * MGDF_H * 2u);
   int ids = stage_buffer(MGDF_BLOCK * 4u);
+  int channels = stage_buffer(MGDF_MAP_BYTES);
   int proj = stage_buffer(slots * MGDF_RANK * 2u);
   int top_ids = stage_buffer(slots * MGDF_TOP * 4u);
   int top_logits = stage_buffer(slots * MGDF_TOP * 4u);
-  if (taps <= 0 || ids <= 0 || proj <= 0 || top_ids <= 0 || top_logits <= 0)
+  if (channels <= 0 || taps <= 0 || ids <= 0 || proj <= 0 || top_ids <= 0 || top_logits <= 0)
     return EFAIL(e, "cannot allocate DFlash assistant workspace");
   d->taps = (uint32_t)taps;
   d->ids = (uint32_t)ids;
+  d->channels = (uint32_t)channels;
   d->proj = (uint32_t)proj;
   d->top_ids = (uint32_t)top_ids;
   d->top_logits = (uint32_t)top_logits;
@@ -399,6 +401,17 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
     e->failed = 1;
     return -1;
   }
+  // The assistant selector looks up the original codebooks by token ID.
+  // A one-row proposal still uses the complete single-row head.
+  if (slots > 1u && d->shortlist) {
+    const uint32_t *channels = stage_data(d->channels);
+    uint32_t *ids = stage_data(d->top_ids);
+    for (uint32_t i = 0; i < slots * MGDF_TOP; ++i) {
+      if (ids[i] >= d->shortlist)
+        return EFAIL(e, "invalid assistant shortlist index");
+      ids[i] = channels[ids[i] >> 2] + (ids[i] & 3u);
+    }
+  }
   qd_dflash_walk(MGDF_VOCAB, codebook(d->predecessor), codebook(d->successor),
                  slots, anchor, stage_data(d->top_ids), stage_data(d->top_logits),
                  MGDF_TOP, stage_data(d->proj), 1, 1.0f, NULL, out, NULL, confidence);
@@ -557,6 +570,18 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   r->chunks = chunks;
   r->chunk_seconds = e->chunk_s;
 
+  // Build a fresh map from this prompt only, including after a rewind.
+  mg15_draft *draft = &e->draft;
+  uint32_t *map = NULL;
+  uint64_t misses = 0;
+  draft->shortlist = 0;
+  if (e->g.draft && q->count >= 4096u && q->max_tokens > 2u && draft->verify_rows > 2u) {
+    map = stage_data(draft->channels);
+    draft->shortlist = mgdf_channels(q->ids, q->count, map);
+    if (draft->shortlist == MGDF_VOCAB)
+      draft->shortlist = 0;
+  }
+
   double prefill_gpu = e->gpu_seconds;
   uint32_t pos = q->count;
   uint32_t generated = 0;
@@ -600,6 +625,8 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     }
     if (tok >= vocab)
       return EFAIL(e, "invalid replacement ID");
+    if (draft->shortlist && !mgdf_covered(map, draft->shortlist, tok, &misses))
+      draft->shortlist = 0;
     if (cursor < pending && batch[cursor + 1u] == tok) {
       ++cursor;
       ++r->mtp[1];

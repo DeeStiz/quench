@@ -554,3 +554,217 @@ including verification took 1.046 and 1.044 s with the portable digest,
 0.176 and 0.165 s with CommonCrypto. Both paths checked every byte.
 This is the cost of reading a checkpoint, separate from processing
 the remaining prompt. The temporary benchmark store was removed.
+
+## Verification cost by row count
+
+Retest [the earlier width estimate](muse-glimmer.md#sizing-the-dflash-2-target-batch)
+on the target graph, Metal kernels and sampler from 8232bfd. A private
+probe proposes up to seven tokens at each output position. It times
+one target step at a time, rotating through widths 1, 6, 3, 8, 5, 2, 7
+and 4, clipped at turn and attention boundaries. It takes only the
+first row and feeds the recorded ID back. Each trajectory starts in a
+fresh process. This exercises even the uncertain positions that a
+wider batch could have skipped.
+
+Times are median milliseconds from just before building the target
+step to its completion, including submission and the features for the
+assistant. This excludes the preceding draft, selector, target sampling
+and logging.
+
+| Target rows | Original question | Fresh question | Coding A | Coding B |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 33.22 | 33.56 | 31.35 | 31.28 |
+| 2 | 37.97 | 38.70 | 34.67 | 34.64 |
+| 3 | 42.86 | 43.92 | 38.04 | 37.87 |
+| 4 | 52.23 | 53.56 | 45.76 | 45.70 |
+| 5 | 64.47 | 66.28 | 56.46 | 56.48 |
+| 6 | 77.35 | 79.51 | 67.70 | 67.79 |
+| 7 | 91.58 | 94.14 | 80.77 | 80.72 |
+| 8 | 108.73 | 111.53 | 95.97 | 95.79 |
+
+On the original question, moving from two to three rows added 4.89 ms.
+Moving from seven to eight added 17.15 ms. A five-row block verified
+in 64.47 ms. The earlier width sweep included the draft, so subtracting
+the two tables would overstate the gain. The current probe also spent
+about 9 ms before the target when proposing all seven IDs, including
+the cost of recording diagnostics.
+
+The four traces contributed 5,077, 4,118, 2,210 and 1,740 timed steps
+respectively. The question paths are the 12-turn recording before the
+repeat index and a separate nine-turn run of the same question. Each
+of the two coding paths has six turns. All 13,178 target draws including
+the first ID of each turn matched their reference before feedback.
+Pressure was normal, thermal state reached fair and swapouts were unchanged.
+
+## Assistant cost before the first token
+
+Use the 43,205-ID final prompt by itself on 8232bfd, with 22 prefill
+chunks, prefix reuse and parking disabled. Time through the first
+target ID, excluding model load. With a one-token limit the engine
+still projects the assistant features during prefill. It makes no
+draft proposal.
+
+| Fresh process | First ID (s) | Model load (s) |
+| --- | ---: | ---: |
+| Plain | 62.270 | 0.309 |
+| Assistant | 63.600 | 0.396 |
+| Assistant | 65.621 | 0.393 |
+| Plain | 65.853 | 0.316 |
+
+All four processes produced the same first token and all 202,048
+BF16 logits matched. Thermal state was fair, pressure normal and
+swapouts unchanged. The means were 64.062 and 64.610 s. The 0.549 s
+gap is smaller than the variation between repetitions of either
+configuration. The [earlier assisted runs](muse-glimmer.md#checking-the-assisted-path-on-opencode)
+do not establish a several-second penalty for computing these
+features. A change that skips rows would have to preserve the
+assistant's visible keys and values on a partial request, a retry
+and a restore as well as during uninterrupted generation.
+
+## Draft vocabulary and verification width
+
+On the 12-turn question, the assistant spent 1.69 ms of a 7.60 ms
+four-mask proposal on the vocabulary product in a diagnostic build.
+The target still has to evaluate the entire vocabulary. The assistant
+can save work if a smaller projection includes most likely choices.
+
+### Isolating projection time
+
+On synthetic inputs with 6,656 channels and 202,048 INT4 weight rows,
+compare the full projection to a sorted, noncontiguous selection of
+71,548–71,628 rows. The selection includes a dense beginning and end
+and sampled four-row groups in the middle. All 1,933,156 selected BF16
+scores matched the same rows in the full result, with no writes beyond
+the compact output. Each cell reports the median GPU milliseconds
+per dispatch over eight submissions of twelve calls each.
+
+| Mask rows | Full | Selected |
+| ---: | ---: | ---: |
+| 2 | 1.186 | 0.426 |
+| 3 | 1.193 | 0.428 |
+| 4 | 1.218 | 0.436 |
+| 5 | 2.088 | 0.753 |
+| 6 | 3.312 | 1.174 |
+| 7 | 3.654 | 1.287 |
+
+### Repeating each recorded turn
+
+Compare four variants in the same diagnostic process, after the last
+layer change on bf49521. Each turn runs four times with the same
+xhigh sampling and seed. The first request processes the new input.
+The other three retry it using the saved prompt scores. Times are
+decode seconds only, excluding each first ID. Rotate the order over
+successive turns and run a second fresh process in the reverse order.
+Each cell is the mean of those two processes.
+
+The schedule estimates the cost of 2–8 rows relative to two rows
+as 1, 1.10, 1.30, 1.60, 1.91, 2.22 and 2.53, following the shape
+of the [width measurements](#verification-cost-by-row-count).
+It weights the first proposed token by `p²` and each subsequent one
+by `p(1+p)/2`, where `p` is the selector confidence. It chooses the
+width with the most expected progress per unit of cost. These are
+heuristics for the assistant. The full target distribution and the
+sequence of random draws are unchanged.
+
+| Recording | IDs | Original | Schedule | Shortlist | Both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original question | 5,089 | 112.118 | 111.807 | 109.566 | 109.087 |
+| Fresh question | 4,127 | 92.803 | 92.246 | 91.235 | 90.899 |
+| Coding A | 2,216 | 35.942 | 35.888 | 35.553 | 35.177 |
+| Coding B | 1,746 | 26.690 | 26.570 | 26.338 | 26.089 |
+| All 33 turns | 13,178 | 267.553 | 266.510 | 262.692 | 261.252 |
+
+The shortlist reduced the projected vocabulary to 69,829–71,318 rows
+on average per recording. Together the changes saved 2.36% in decode
+time and improved 25 of 33 turn means. Throughput across the four
+recordings rose from 49.13 to 50.32 IDs/s. On the original question
+alone it went from 45.28 to 46.54 IDs/s. The first pass of Coding A
+took 36.06 s originally and 36.46 s with both changes, so a single
+run would have suggested the opposite. Across all eight passes of
+each trajectory the 105,424 sampled target decisions matched their
+references before feedback. Thermal state reached fair, pressure
+was normal and swapouts did not increase.
+
+### When to use the full head
+
+An unrestricted shortlist saved little on twelve short xhigh prompts
+in eleven languages. At 192 IDs each, aggregate decode time rose from
+39.32 to 39.63 s. Repeating with the recorded OpenCode instructions
+and up to 512 IDs gave 138.21 versus 139.56 s for 6,074 generated IDs.
+The full head and both 65,536- and 98,304-ID starting ranges matched
+the target outputs and full final BF16 scores. A smaller projection
+can lose enough correct proposals to outweigh its lower cost.
+
+On the four recorded paths, no 64 consecutive output tokens contained
+more than six IDs outside the prompt-based shortlist. Some multilingual
+answers reached 18. Keep the full head below 4,096 prompt IDs and fall
+back for the rest of a longer turn after eight misses in a 64-token
+window. Both thresholds are conservative heuristics. A new request
+starts over with its own prompt.
+
+### Checking the policy on current OpenCode prompts
+
+Run the same rotating comparison on the 12-turn question with the
+[repeat index](muse-glimmer.md#optional-opencode-context-hook) enabled.
+That changes the last prompt from 43,205 to 38,320 positions. The
+reference uses b9779fd. This time both the context length rule and
+the fallback are enabled. The largest number of misses in any span of 64 tokens was four.
+
+| Decode seconds | Reference | Schedule | Shortlist | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Forward rotation | 102.889 | 104.896 | 102.111 | 100.030 |
+| Reverse rotation | 112.693 | 112.896 | 111.183 | 110.341 |
+| Mean | 107.791 | 108.896 | 106.647 | 105.185 |
+
+The combined policy reduced decode time by 2.42% and improved nine
+of twelve turn means. Throughput rose from 47.10 to 48.27 IDs/s.
+Accepted proposals fell from 3,166 to 3,121. Faster individual
+steps outweighed the extra verification work. The schedule by itself
+was slower on this trace. All 40,712 target draws matched before
+feedback.
+
+On the multilingual test with the OpenCode wrapper, a single pair of
+separate processes took 132.98 s for the reference and 142.31 s for
+the combined policy. To check order effects, rotate six variants
+through the twelve prompts in a single process. The reference took
+140.92 s, the schedule 141.23 s, the shortlist 141.10 s and both
+141.35 s. Two variants that grew the map during generation took
+141.39 and 141.41 s. All 6,074 IDs and the final 202,048 BF16 scores
+per prompt matched in every run. There was no speedup on these prompts.
+Keep the map fixed for each request.
+
+### Fresh processes with the complete selector
+
+Repeat the twelve current requests with no diagnostic switch in the
+inference path. Reference and candidate both use DFlash-2 at the
+five-row cap. The reference in the first set is b9779fd. The second
+set starts from ea43768 and reverses the order. The intervening HTTP
+disconnect change has no client callback in these CLI runs.
+
+| Build | Sum to first ID (s) | Decode (s) | Decode IDs/s | First answer (s) | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reference | 50.76 | 102.78 | 49.40 | 136.41 | 153.58 |
+| Candidate | 53.26 | 105.90 | 47.94 | 141.88 | 159.20 |
+| Candidate | 53.82 | 105.92 | 47.93 | 142.41 | 159.77 |
+| Reference | 54.09 | 108.63 | 46.74 | 145.22 | 162.76 |
+| Candidate | 49.45 | 101.45 | 50.05 | 133.67 | 150.93 |
+| Reference | 54.52 | 109.74 | 46.26 | 146.49 | 164.29 |
+| Reference | 55.73 | 111.75 | 45.43 | 149.33 | 167.52 |
+| Candidate | 55.46 | 108.73 | 46.69 | 146.48 | 164.23 |
+
+The mean total went from 162.04 to 158.53 s. The first process in each
+set was fastest. The first set alone showed a 1.32 s regression and
+the second an 8.32 s saving. Across both sets, mean decode fell
+2.52%, from 108.23 to 105.50 s. All twelve turn averages improved
+in decode. Throughput rose from 46.91 to 48.12 IDs/s. The mean
+0.78 s difference in summed time to first ID is small compared with
+the variation in prefill.
+
+All eight processes matched the same prompt hashes, reuse, recorded
+responses and 5,089 pre-feedback target draws. The largest reported
+process footprint was 3.34 GiB excluding separately mapped weights.
+The two rotating tests and fresh runs had normal pressure, at most
+fair thermal state and no new swapouts. In the separate GPU regression
+suite each cap from two to eight rows matched 340 decisions and final
+BF16 scores against plain decoding, including a forced run of IDs
+outside the shortlist followed by an exact retry.

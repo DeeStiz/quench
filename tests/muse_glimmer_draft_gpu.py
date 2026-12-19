@@ -26,6 +26,11 @@ def main():
         text=True))["ids"]
     assert len(ids) > 4100
     sample = dict(temperature=1, top_k=64, top_p=0.95, seed=20261219)
+    # Force a run of groups absent from the long prompt, then retry the
+    # same prompt normally. Compare target draws before replacements too.
+    seen = {i // 4 for i in ids[:4100]}
+    rare = [i for i in range(120000, 121024, 4) if i // 4 not in seen][:15]
+    assert len(rare) == 15
     turns = [
         dict(ids=ids[:120], max_tokens=25),
         dict(ids=ids[:126], max_tokens=29, sampling=sample),
@@ -38,6 +43,8 @@ def main():
         dict(ids=ids[:4100], max_tokens=41, sampling=sample, early_mark=True),
         dict(ids=[*ids[:45], 801, *ids[46:500]], max_tokens=31, sampling=sample),
         dict(ids=ids[:4100], max_tokens=41, sampling=sample),
+        dict(ids=ids[:4100], max_tokens=len(rare), sampling=sample, follow_ids=rare),
+        dict(ids=ids[:4100], max_tokens=11, sampling=sample),
         dict(ids=ids[:4111], max_tokens=17),
         dict(ids=ids[:4159], max_tokens=2, sampling=sample),
         dict(ids=ids[:4160], max_tokens=1, sampling=sample),
@@ -72,6 +79,8 @@ def main():
                 data = call({"reuse": True, "logits": True, **turn})
                 assert len(data["logits"]) == 202048 * 4
                 assert data["generated"] == turn.get("stop_after", turn["max_tokens"])
+                if "follow_ids" in turn:
+                    assert data["out"] == rare and len(data["steps"]) == len(rare)
                 if index == 0:
                     reference.append(data)
                 else:
@@ -79,6 +88,8 @@ def main():
                     assert ref["out"] == data["out"], (i, width, ref["out"], data["out"])
                     assert ref["logits"] == data["logits"], ("logits", i, width)
                     assert ref["reused"] == data["reused"], ("reused", i, width)
+                    if "follow_ids" in turn:
+                        assert [s[0] for s in data["steps"]] == [s[0] for s in ref["steps"]]
                     if i == 10:
                         assert data["source"] == 4 and data["reused"] == 4100
                 accepted += data["accepted"]

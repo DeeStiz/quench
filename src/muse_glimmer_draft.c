@@ -5,24 +5,79 @@
 #include <stdio.h>
 #include <string.h>
 
-// Maximize expected committed inputs per verification cost. On the M5 Max
-// the median time for a Glimmer block (assistant plus target) grew from
-// 60 ms at two rows to 87 ms at four and 156 ms at eight. Use the local
-// slope near two to four rows and let the caller impose a hard upper bound.
-// Confidence comes only from the greedy draft. The target sampler always
-// draws in sequence, independently of this choice.
+enum { MGDF_FIRST = 65536, MGDF_TAIL = 199936 };
+
+// Keep the first 64K vocabulary rows, the protocol range starting at
+// 200000 (rounded down to a 128-ID boundary), and every group seen in
+// this prompt. Each bit covers four rows, emitted in token order so
+// the selector's tie break is unchanged among the retained candidates.
+// The target still scores all 202048 tokens for every verified row.
+uint32_t mgdf_channels(const uint32_t *token, uint32_t count, uint32_t *out) {
+  enum { first = MGDF_FIRST, tail = MGDF_TAIL, span = (tail - first) / 128 };
+  static_assert(first % 128 == 0 && tail % 128 == 0 && MGDF_VOCAB % 4 == 0);
+  uint32_t seen[span] = {0};
+  for (uint32_t j = 0; j < count; j++) {
+    uint32_t t = token[j];
+    if (t >= first && t < tail)
+      seen[(t - first) >> 7] |= 1u << ((t >> 2) & 31u);
+  }
+  uint32_t n = 0;
+  for (uint32_t t = 0; t < first; t += 4u)
+    out[n++] = t;
+  for (uint32_t i = 0; i < span; i++) {
+    for (uint32_t bits = seen[i]; bits; bits &= bits - 1u)
+      out[n++] = first + i * 128u + (uint32_t)__builtin_ctz(bits) * 4u;
+  }
+  for (uint32_t t = tail; t < MGDF_VOCAB; t += 4u)
+    out[n++] = t;
+  return n * 4u;
+}
+
+// A change of language or topic may put the answer outside the
+// vocabulary of the prompt. Revert for the rest of this request if
+// eight of the last 64 tokens fell outside the projected groups.
+int mgdf_covered(const uint32_t *groups, uint32_t count, uint32_t token,
+                 uint64_t *misses) {
+  *misses <<= 1;
+  if (token < MGDF_FIRST || token >= MGDF_TAIL)
+    return 1;
+  uint32_t first = MGDF_FIRST / 4u, last = count / 4u;
+  uint32_t id = token & ~3u;
+  while (first < last) {
+    uint32_t i = first + (last - first) / 2u;
+    if (groups[i] < id)
+      first = i + 1u;
+    else if (groups[i] > id)
+      last = i;
+    else
+      return 1;
+  }
+  *misses |= 1u;
+  return __builtin_popcountll(*misses) < 8;
+}
+
+// Compare expected progress per block, including the cost of proposing
+// the block. The first extra row is cheaper than widening a four-row
+// batch on M5 Max. Use the relative costs from the OpenCode width sweep,
+// keeping some headroom for long high-confidence runs. Confidence comes
+// from the assistant. Only the full target sampler consumes random draws.
 uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit) {
-  if (limit <= 2)
+  static const double cost[MGDF_MAX_VERIFY - 1u] = {
+      1.00, 1.10, 1.30, 1.60, 1.91, 2.22, 2.53};
+  if (limit <= 2u)
     return limit;
   double reach = 1.0, expected = 1.0, best_rate = 0;
   uint32_t best = 2;
-  for (uint32_t n = 2; n <= limit; ++n) {
-    reach *= confidence[n - 2];
+  for (uint32_t i = 0; i < MGDF_MAX_VERIFY - 1u && i + 2u <= limit; ++i) {
+    double p = confidence[i];
+    // Discount uncertain anchors more than predictions conditional on a
+    // matching prefix. The target uses its own distribution.
+    reach *= i ? p * (1.0 + p) * 0.5 : p * p;
     expected += reach;
-    double rate = expected / (1.0 + 0.24 * (n - 2));
+    double rate = expected / cost[i];
     if (rate > best_rate) {
       best_rate = rate;
-      best = n;
+      best = i + 2u;
     }
   }
   return best;
