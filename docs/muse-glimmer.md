@@ -224,8 +224,29 @@ in `plugins`. It applies only to the Quench provider and the exact Glimmer model
 It keeps one copy of identical marked build instructions. For unbounded reads of
 large READMEs and Markdown under docs, it sends a labeled preview and a heading index.
 The full result stays in OpenCode. Ask for an explicit offset or limit to read the
-rest. Bounded reads, agent instruction files, source code and user messages are
-unchanged. Remove the plugin entry to disable this behavior.
+rest. Source files, agent instructions and user messages stay intact.
+
+Before generation the hook also checks earlier tool results visible in this
+request. If two long searches show exactly the same matches in each file,
+the later copy lists paths and line numbers in the new order. For overlapping
+documentation reads, including bounded reads, a note replaces runs of at
+least 600 identical characters with the same path and line numbers. New and
+changed lines stay visible. The hook counts read characters after previews
+and skips this second read pass at 135,000 characters, where the separate
+`quench-context` hook may discard an earlier result. The index is rebuilt
+per request. Compaction receives the previews without the repeat index.
+Remove the plugin entry to disable this behavior.
+
+In the 12-request xhigh replay below, two overlapping documentation reads
+and a repeated search reduced the last prompt from 43,205 to 38,320 IDs.
+New input across the conversation fell from 39,973 to 35,088 IDs. All
+11 next prompts reused the preceding live prefix. On 52598bd at cap five,
+the original hook took 203.26 s and the repeat index took 186.13 s. Sum to
+first ID fell from 67.96 to 57.77 s. Both followed the 5,089 recorded output
+IDs at normal memory pressure with no swapouts. This single pair measures
+different inputs and cannot establish that independent answers agree. A
+separate 30-request conversation contained no qualifying repeats and kept
+its prompts intact.
 
 The separate server option `--compact-opencode-tools` shortens three fingerprinted
 OpenCode descriptions. Set `quench_compact_tools` to false to opt out. Both changes
