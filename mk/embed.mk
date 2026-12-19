@@ -12,9 +12,16 @@ build/quench-server: $(OBJ)/src/server_embed.o
 build/quench_embed_stub.dylib: $(OBJ)/tests/embed_stub.o
 	$(CC) $(LDFLAGS) -dynamiclib $^ -o $@
 
+# The same fixture exporting the image lane kind: the server must disable it.
+$(OBJ)/tests/embed_stub_bad_abi.o: tests/embed_stub.c mk/embed.mk | $(OBJ)/tests
+	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) -DEMBED_STUB_KIND=QD_LANE_PLUGIN_IMAGE -c $< -o $@
+
+build/quench_embed_stub_bad_abi.dylib: $(OBJ)/tests/embed_stub_bad_abi.o
+	$(CC) $(LDFLAGS) -dynamiclib $^ -o $@
+
 .PHONY: server-embedding-test
-server-embedding-test: build/quench-server-stub build/quench_embed_stub.dylib
-	$(PYTHON) tests/server_embed_test.py build/quench-server-stub build/quench_embed_stub.dylib
+server-embedding-test: build/quench-server-stub build/quench_embed_stub.dylib build/quench_embed_stub_bad_abi.dylib
+	$(PYTHON) tests/server_embed_test.py build/quench-server-stub build/quench_embed_stub.dylib build/quench_embed_stub_bad_abi.dylib
 
 EMBEDDING_MODEL ?= $(HOME)/models/embeddinggemma-2-740m-litert-lm/embeddinggemma-2-740m_coreai.litertlm
 .PHONY: server-embedding-gpu-test

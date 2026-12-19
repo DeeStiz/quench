@@ -23,6 +23,7 @@
 #include "chat.h"
 #include "chat_request.h"
 #include "http_body.h"
+#include "lane_abi.h"
 #include "provider_policy.h"
 #include "server_lanes.h"
 #include "decision.h"
@@ -3973,11 +3974,15 @@ int main(int argc, char **argv) {
     if (fit.action == QS_WARN)
       say("warning: %s", fit.message);
   }
-  if (cfg.embedding_model.dir[0] &&
-      qe_lane_open(&s.embeddings, cfg.embedding_lane_lib, argv[0],
-                   cfg.embedding_model.dir, error, sizeof error)) {
-    fprintf(stderr, "embedding model %s: %s\n", cfg.embedding_model.name, error);
-    return 1;
+  if (cfg.embedding_model.dir[0]) {
+    int rc = qe_lane_open(&s.embeddings, cfg.embedding_lane_lib, argv[0],
+                          cfg.embedding_model.dir, error, sizeof error);
+    if (rc == QD_LANE_ABI_MISMATCH) {
+      say("warning: %s; embedding lane disabled", error);
+    } else if (rc) {
+      fprintf(stderr, "embedding model %s: %s\n", cfg.embedding_model.name, error);
+      return 1;
+    }
   }
   if (cfg.decision_model.dir[0]) {
     s.classifier = decision_open(cfg.decision_model.dir, error, sizeof error);
@@ -3999,8 +4004,12 @@ int main(int argc, char **argv) {
   ql_set_evict(&s.lanes, QL_LANE_IMAGE, evict_image_lane, &s);
   double t0 = now();
   if (cfg.image_model_count) {
-    if (qm_load_image_lane_api(cfg.image_lane_lib, argv[0], &s.image_api, error,
-                               sizeof error)) {
+    int rc = qm_load_image_lane_api(cfg.image_lane_lib, argv[0], &s.image_api,
+                                    error, sizeof error);
+    if (rc == QD_LANE_ABI_MISMATCH) {
+      say("warning: %s; image lane disabled", error);
+      cfg.image_model_count = 0;
+    } else if (rc) {
       fprintf(stderr, "%s\n", error);
       return 1;
     }
@@ -4015,8 +4024,12 @@ int main(int argc, char **argv) {
     }
   }
   if (cfg.tts_model_count || cfg.asr_model_count) {
-    if (qm_load_voice_lane_api(cfg.voice_lane_lib, argv[0], &s.voice_api, error,
-                               sizeof error)) {
+    int rc = qm_load_voice_lane_api(cfg.voice_lane_lib, argv[0], &s.voice_api,
+                                    error, sizeof error);
+    if (rc == QD_LANE_ABI_MISMATCH) {
+      say("warning: %s; voice lane disabled", error);
+      cfg.tts_model_count = cfg.asr_model_count = 0;
+    } else if (rc) {
       fprintf(stderr, "%s\n", error);
       return 1;
     }

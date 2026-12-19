@@ -13,7 +13,7 @@ from pathlib import Path
 from server_queue_http_test import Server, chat, write_model
 
 
-def main(binary, library):
+def main(binary, library, bad_abi_library=None):
     with tempfile.TemporaryDirectory(dir="build", prefix="embed-http-") as tmp:
         root = Path(tmp).resolve()
         model = root / "model"
@@ -46,6 +46,15 @@ def main(binary, library):
         with Server(binary, model) as s:
             assert s.post(path, body)[0] == 404
             assert len(s.get("/v1/models")[1]["data"]) == 1
+        if bad_abi_library:
+            # A lane built for another ABI is refused; the server keeps serving.
+            with Server(binary, model, "--embedding-lane-lib", bad_abi_library,
+                        "--embedding-model", f"vectors={marker}") as s:
+                assert "embedding lane disabled" in s.log(), s.log()
+                assert "ABI mismatch" in s.log(), s.log()
+                assert s.post(path, body)[0] == 404
+                assert len(s.get("/v1/models")[1]["data"]) == 1
+                assert s.post("/v1/chat/completions", chat("hi", 2))[0] == 200
         with Server(binary, model, *flags) as s:
             catalog = s.get("/v1/models")[1]["data"]
             meta = s.get("/v1/models/vectors")[1]

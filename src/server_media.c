@@ -374,7 +374,7 @@ int qm_load_image_lane_api(const char *override_path, const char *argv0,
   if (check_lane_abi(h, QD_LANE_PLUGIN_IMAGE, sizeof *api,
                      "quench_image_lane.dylib", error, err_size)) {
     dlclose(h);
-    return -1;
+    return QD_LANE_ABI_MISMATCH;
   }
   api->dl_handle = h;
   *(void **)&api->open = dlsym(h, "qi_open");
@@ -405,7 +405,7 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
   if (check_lane_abi(h, QD_LANE_PLUGIN_VOICE, sizeof *api,
                      "quench_voice_lane.dylib", error, err_size)) {
     dlclose(h);
-    return -1;
+    return QD_LANE_ABI_MISMATCH;
   }
   api->dl_handle = h;
   *(void **)&api->tts_open = dlsym(h, "qv_tts_open");
