@@ -730,6 +730,37 @@ kernel void mg15_swiglu(device const B *gate, device const B *up, device B *out,
   out[i] = B(silu * float(up[i]));
 }
 
+// Post-sublayer RMSNorm, residual add and the next centered RMSNorm
+// use identical rows and the same 256-thread reduction order. Round both
+// boundaries to BF16 before consuming them. Keep the residual for taps.
+kernel void mg15_residual_norm(device B *x, device B *update,
+                                device const B *post, device const B *pre,
+                                MG_P, MG_GROUP, MG_TID, MG_SG, MG_LANE) {
+  uint dim = p[0], offset = g.y * dim;
+  float ss = 0.0f;
+  for (uint c = tid; c < dim; c += 256u) {
+    float a = float(update[offset + c]);
+    ss = fma(a, a, ss);
+  }
+  threadgroup float sm[8];
+  float inv = rsqrt(mg_tg_sum(ss, sm, sg, lane, 8u) / float(dim) + as_type<float>(p[1]));
+  ss = 0.0f;
+  for (uint c = tid; c < dim; c += 256u) {
+    float a = float(update[offset + c]) * inv;
+    B delta = B(a * (1.0f + float(post[c])));
+    B value = B(float(x[offset + c]) + float(delta));
+    x[offset + c] = value;
+    ss = fma(float(value), float(value), ss);
+  }
+  if (!p[3])
+    return;
+  inv = rsqrt(mg_tg_sum(ss, sm, sg, lane, 8u) / float(dim) + as_type<float>(p[2]));
+  for (uint c = tid; c < dim; c += 256u) {
+    float a = float(x[offset + c]) * inv;
+    update[offset + c] = B(a * (1.0f + float(pre[c])));
+  }
+}
+
 kernel void mg15_residual_add(device B *x, device const B *update, MG_P,
                               uint i [[thread_position_in_grid]]) {
   if (i >= p[0])

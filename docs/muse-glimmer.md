@@ -513,3 +513,64 @@ prior positions with one or four query rows, the fastest compressed kernel
 per shape took 10–23% longer than grouped BF16 even before charging for
 packing. These are kernel timings. They give no evidence about model quality
 with compressed KV. Both the global and sliding caches remain BF16.
+
+### Reducing work per verification
+
+The assistant projects the requested mask rows into the 202,048-token
+vocabulary with the narrow target projection. The transformer still sees
+the entire 16-row noisy block. A one-mask prediction keeps its single-row
+kernel. Draft arithmetic may affect proposals. All accepted IDs still
+come from the target sampler.
+
+The target combines the post-sublayer RMSNorm, residual addition and next
+input RMSNorm. Each addition and each normalized output still rounds to
+BF16. The final residual skips the next input norm. Both hidden-state
+taps and the standalone layer reader see the rounded residual.
+
+The engine retains one Metal dispatch list for prefill, one for a single
+row, one for prediction and seven for verification widths 2–8. After the
+previous submission finishes, it compares each kernel, grid, width and
+buffer binding. It patches changed constants in place on a match and
+replaces the entire list and barrier plan on a miss. These lists hold no
+conversation history. Closing the device releases them.
+
+On the 12-turn OpenCode response path, a private build ran every fourth
+block of each width three ways, rotating through all six orders. It ran
+the previous graph, the new kernels with ordinary submission, and the
+new kernels with saved dispatches. It compared every target row, including
+rejected speculative rows. All 328,732,096 BF16 scores matched. The new
+kernels reduced GPU time in 470 of 475 target comparisons, with a median
+reduction of 2.69%. Reusing dispatches saved a further 2.25 ms of median
+host time per target batch, measured as elapsed minus GPU time.
+
+The most frequent prediction projected four mask rows. All 472 such
+comparisons improved, from a median 13.27 ms to 8.74 ms on the GPU.
+The replay accepted the same 3,179 of 4,594 proposals. The repeated
+dispatches in this diagnostic make it unsuitable for end-to-end timing.
+
+The following fresh processes ran back to back, each following all
+5,089 recorded output IDs on the same 12 OpenCode prompts at cap five.
+The intermediate builds isolate the changes relative to 85de1d1. The
+non-GPU column subtracts Metal time from decode wall time and includes
+submission, sampling and the replay callback.
+
+| Build in run order | Sum to first ID (s) | Decode (s) | Non-GPU decode (s) | Decode IDs/s | Total (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 85de1d1 (start) | 63.34 | 139.31 | 7.76 | 36.44 | 202.69 |
+| Sampler alone (2e093f8 equivalent) | 67.95 | 144.62 | 6.72 | 35.11 | 212.61 |
+| Mask projection alone | 64.65 | 133.71 | 8.19 | 37.97 | 198.40 |
+| Projection and saved dispatches | 64.32 | 130.25 | 2.71 | 38.98 | 194.61 |
+| Projection and fused norms | 64.81 | 135.80 | 7.00 | 37.39 | 200.65 |
+| All three graph changes | 67.60 | 135.20 | 2.61 | 37.55 | 202.84 |
+| All three with the new sampler | 67.44 | 132.75 | 1.74 | 38.25 | 200.23 |
+| 85de1d1 (end) | 64.11 | 140.44 | 7.83 | 36.15 | 204.59 |
+
+Every process matched the plain reference's 5,089 target draws and 349,831
+reused positions. All accepted 3,179 of 4,594 proposals. Thermal state
+stayed at or below fair, with normal pressure, no swapouts and a peak
+process footprint of 3,433,908,480 bytes. The combined build took 1.7%
+less time than the mean of the opening and closing controls. Time to first
+answer text was 179.44 s. The spread in prefill time also affected
+individual rankings. Use the same-position measurements above to evaluate
+the smaller changes. These are model request times, excluding model load,
+OpenCode and the tools themselves.
