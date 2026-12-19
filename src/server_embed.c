@@ -20,11 +20,17 @@ int qe_lane_open(qe_lane *lane, const char *library, const char *argv0,
     return -1;
   qd_lane_abi_fn abi_fn = (qd_lane_abi_fn)dlsym(h, "quench_lane_abi");
   const qd_lane_abi_info *abi = abi_fn ? abi_fn() : NULL;
+  // The embedding lane exports plain functions, so its ABI struct is `int`.
   if (!abi || abi->abi_version != QUENCH_LANE_ABI_VERSION ||
-      abi->kind != QD_LANE_PLUGIN_EMBED) {
-    snprintf(error, capacity, "embedding lane ABI mismatch; rebuild quench_embed_lane.dylib");
+      abi->kind != QD_LANE_PLUGIN_EMBED || abi->struct_bytes != sizeof(int)) {
+    snprintf(error, capacity,
+             "embedding lane ABI mismatch (got v%u kind %u size %u, expected v%u "
+             "kind %u size %zu); rebuild quench_embed_lane.dylib",
+             abi ? abi->abi_version : 0u, abi ? abi->kind : 0u,
+             abi ? abi->struct_bytes : 0u, QUENCH_LANE_ABI_VERSION,
+             (uint32_t)QD_LANE_PLUGIN_EMBED, sizeof(int));
     dlclose(h);
-    return -1;
+    return QD_LANE_ABI_MISMATCH;
   }
   typeof(qe_open) *open_model = dlsym(h, "qe_open");
   lane->close = dlsym(h, "qe_close");

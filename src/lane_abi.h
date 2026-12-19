@@ -22,6 +22,10 @@ typedef struct {
 
 typedef const qd_lane_abi_info *(*qd_lane_abi_fn)(void);
 
+// Loader return value for a lane built against a different ABI. The server
+// logs the message and runs with that lane disabled; other failures stay fatal.
+enum { QD_LANE_ABI_MISMATCH = -2 };
+
 #define QUENCH_EXPORT_LANE_ABI(KIND, NAME, API_TYPE)                           \
   const qd_lane_abi_info *quench_lane_abi(void) {                              \
     static const qd_lane_abi_info k_info = {                                   \

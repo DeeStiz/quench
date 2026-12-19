@@ -2,7 +2,11 @@
 #include "../src/embed.h"
 #include "../src/lane_abi.h"
 
-QUENCH_EXPORT_LANE_ABI(QD_LANE_PLUGIN_EMBED, "embed", int)
+// EMBED_STUB_KIND builds a mismatched copy for the ABI rejection check.
+#ifndef EMBED_STUB_KIND
+#define EMBED_STUB_KIND QD_LANE_PLUGIN_EMBED
+#endif
+QUENCH_EXPORT_LANE_ABI(EMBED_STUB_KIND, "embed", int)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
