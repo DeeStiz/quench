@@ -140,12 +140,21 @@ static int classify_consolidated(context *x, const char *name) {
   return bad(x, "%s: unknown tensor namespace", name);
 }
 
+// Qwen4 n-gram tables: the oQ export's equal row shards (shards.N) or the
+// mlx-lm export's one table per head (ngram_embedding.N).
+static int ngram_table(const char *name) {
+  const char *at = strstr(name, ".ple_embedding.ngram_embedding.");
+  if (!at)
+    return 0;
+  at += sizeof ".ple_embedding.ngram_embedding." - 1;
+  return !strncmp(at, "shards.", 7) || (*at >= '0' && *at <= '9');
+}
+
 static int classify(context *x, const char *name) {
   if (x->consolidated)
     return classify_consolidated(x, name);
   if (!strncmp(name, "language_model.", sizeof "language_model." - 1))
-    return strstr(name, ".ple_embedding.ngram_embedding.shards.") ? QD_PLE
-                                                                  : QD_BACKBONE;
+    return ngram_table(name) ? QD_PLE : QD_BACKBONE;
   if (!strncmp(name, "mtp.", 4))
     return QD_MTP;
   // Qwen towers and Unified Gemma projections live outside the text backbone.
@@ -158,10 +167,15 @@ static int classify(context *x, const char *name) {
     return QD_VISION;
   if (!strncmp(name, "embed_audio.", 12) || !strncmp(name, "audio_encoder.", 14))
     return QD_AUDIO;
+  // Qwen4 mlx-lm exports put per-head PLE tables under model.layers.
+  if (!strncmp(name, "model.layers.", 13) && ngram_table(name))
+    return QD_PLE;
   // Nemotron-H (mlx-lm nemotron_h layout): trunk under backbone., head apart.
   if (!strncmp(name, "backbone.", 9) || !strncmp(name, "lm_head.", 8) ||
       !strncmp(name, "model.language_model.", 21) ||
       !strncmp(name, "model.layers.", 13) ||
+      !strncmp(name, "model.hyper_connection_mixer.", sizeof "model.hyper_connection_mixer." - 1) ||
+      !strcmp(name, "model.embed_tokens.biases") || !strcmp(name, "model.embed_tokens.scales") ||
       !strcmp(name, "model.embed_tokens.weight") || !strcmp(name, "model.norm.weight"))
     return QD_BACKBONE;
   // Qwen3-TTS: talker and code predictor, speaker encoder, and the 12 Hz

@@ -54,6 +54,10 @@ int main(int argc, char **argv) {
                          .overlap = pol->overlap,
                          .kv_cache_q4 = !strcmp(argv[5], "nvfp4"),
                          .dflash_dir = dflash};
+  if (arch == QD_ARCH_QWEN4) {
+    o.mtp_optional = 1;
+    qd_engine_resolve_mtp(argv[1], &o);
+  }
   uint64_t before = footprint();
   qd_engine *e = qd_engine_open(argv[1], argv[2], &o, error, sizeof error);
   if (!e) {

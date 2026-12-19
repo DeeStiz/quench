@@ -78,7 +78,7 @@ int main(void) {
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
           .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
-          .dflash_dir = df};
+          .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
       if (arch == QD_ARCH_GEMMA4) {
         o.copy_gram =
             (uint32_t)json_integer_value(json_object_get(open, "copy_gram"));

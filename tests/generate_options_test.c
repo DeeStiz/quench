@@ -21,11 +21,13 @@ int main(void) {
   // 8-gram copies; short ones decode plainly; --mtp 0 stays plain.
   o = resolve(QD_ARCH_QWEN4, 64, 0, (qd_engine_options){0}, &st);
   assert(!st && o.depth == 2 && o.batch_verify && o.vocab_limit == 32768 &&
-         o.copy_gram == 8);
+         o.copy_gram == 8 && o.mtp_optional);
   o = resolve(QD_ARCH_QWEN4, 8, 0, (qd_engine_options){0}, &st);
   assert(!st && !o.depth && !o.batch_verify && !o.copy_gram);
   o = resolve(QD_ARCH_QWEN4, 8, 0, (qd_engine_options){.vocab_limit = 1024}, &st);
-  assert(!st && o.depth == 2 && o.vocab_limit == 1024 && o.copy_gram == 8);
+  assert(!st && o.depth == 2 && o.vocab_limit == 1024 && o.copy_gram == 8 && !o.mtp_optional);
+  o = resolve(QD_ARCH_QWEN4, 64, 1, (qd_engine_options){.depth = 2}, &st);
+  assert(!st && o.depth == 2 && !o.mtp_optional);
   o = resolve(QD_ARCH_QWEN4, 64, 1, (qd_engine_options){0}, &st);
   assert(!st && !o.depth && !o.batch_verify);
   o = resolve(QD_ARCH_QWEN4, 64, 0, (qd_engine_options){.dflash_dir = "d"}, &st);

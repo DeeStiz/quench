@@ -8,6 +8,7 @@
 #include "decode_graph.h"
 #include "dflash.h"
 #include "qwen4_config.h"
+#include "qwen4_mlx.h"
 #include "qwen4_park.h"
 #include "model_plan_internal.h"
 
@@ -44,6 +45,14 @@ static int dflash_rule(const char *name, uint64_t offset, int quantized, void *c
   return offset % 16 == 0;
 }
 
+static void converted(qd_memory_plan *p, uint64_t bytes) {
+  uint64_t pages = qd_pg(bytes);
+  p->weights += pages;
+  p->weight_copies += pages;
+  ++p->weight_buffers;
+  p->largest_buffer = qd_max64(p->largest_buffer, pages);
+}
+
 static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   qd_bind_bytes b;
@@ -56,10 +65,26 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->weight_duplicates = b.duplicates;
   p->largest_buffer = b.largest;
   p->weight_buffers = b.buffers;
+  int mlx = 0, scale = 0;
   for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
     if (t->component != QD_BACKBONE)
       continue;
+    if (qd_mlx_name(t->name)) {
+      mlx = 1;
+      scale |= contains(t->name, ".ple_embedding.ngram_embedding.weight_scale");
+      qd_mlx_copy copy;
+      int rc = qd_mlx_layout(t->name, t->dtype, t->rank, t->rows, t->bytes, &copy);
+      if (rc < 0) {
+        snprintf(error, size, "%s: unsupported mlx-lm tensor layout", t->name);
+        return -1;
+      }
+      if (rc) {
+        converted(p, copy.rows * copy.row_bytes);
+        if (copy.inject)
+          converted(p, copy.inject * copy.row_bytes);
+      }
+    }
     // qd_weights_align copies shared-expert down projections that were mapped
     // at an unaligned offset (quantized groups; other unaligned tensors were
     // already copied by the binder).
@@ -71,6 +96,8 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
         t->dtype == QD_TYPE_U32 && t->rows == 32 && t->columns == 384)
       p->weights += 65536, p->weight_copies += 65536, ++p->weight_buffers;
   }
+  if (mlx && !scale)
+    converted(p, 2); // the folded PLE weight scale is bound as BF16 1
   p->host_bytes = qd_checkpoint_payload(s->checkpoint, QD_PLE);
   if (o->depth) {
     if (!qd_checkpoint_payload(s->checkpoint, QD_MTP)) {

@@ -10,7 +10,8 @@ The default output budget is eight IDs. The built-in chunk size is 2,048, capped
 
 | Adapter | Behaviour and options |
 | --- | --- |
-| Qwen4 | With no overrides, plain below 32 **output** IDs, otherwise depth-2 batched MTP, 32,768 draft IDs and copies (gram 8, limit 7). Setting batch verification, a draft vocabulary or copies also selects this preset on shorter requests unless depth or DFlash2 is explicit. |
+| Qwen4 with an MTP head | With no overrides, plain below 32 **output** IDs, otherwise depth-2 batched MTP, 32,768 draft IDs and copies (gram 8, limit 7). Setting batch verification, a draft vocabulary or copies also selects this preset on shorter requests unless depth or DFlash2 is explicit. |
+| [Qwen4 mlx-lm text](qwen4.md#mlx-lm-text-exports) | Without an MTP head, automatic decoding stays plain at all output lengths. Explicit MTP and its draft options still require a head. |
 | Qwen4 explicit modes | `--mtp 0` for plain, `--mtp 1` through `--mtp 3` for the head with extras opt-in. `--dflash DIR` selects [DFlash2](dflash-performance.md) with batched verification. It rejects positive MTP depth and a draft vocabulary. Add `--copy-drafts` explicitly for copies with DFlash2. |
 | Inkling-2-Loop | At 32 output IDs the automatic path enables copies and looks for `mtp.safetensors`. Automatic greedy decoding pauses DSpark proposals for 32 generated IDs when 12 eligible blocks accept fewer than 0.1 drafts per block plus 20% of the proposed drafts. Copy proposals and DSpark state updates continue. Explicit `--mtp 1` through `--mtp 7` requests DSpark and caps drafts at the trained width. `--mtp 0` alone disables the automatic preset. |
 | Nemotron-H | Plain greedy generation. No draft or reuse options. |

@@ -7,7 +7,19 @@ STAGE_AIR += build/hc_short.air build/stages.air build/delta.air build/sparse.ai
 build/qwen4_graph_test: $(OBJ)/tests/qwen4_graph_test.o $(OBJ)/src/decode_build.o $(OBJ)/src/decode_graph.o Makefile | build
 	$(CC) $(LDFLAGS) $(OBJ)/tests/qwen4_graph_test.o $(OBJ)/src/decode_build.o $(OBJ)/src/decode_graph.o -o $@
 
-portable-test: qwen4-graph-test
+portable-test: qwen4-graph-test qwen4-layout-test qwen4-tokenizer-json-test
 .PHONY: qwen4-graph-test
 qwen4-graph-test: build/qwen4_graph_test
 	build/qwen4_graph_test
+
+build/qwen4_layout_test: $(OBJ)/tests/qwen4_layout_test.o
+	$(CC) $(LDFLAGS) $^ -o $@
+
+.PHONY: qwen4-layout-test
+qwen4-layout-test: build/qwen4_layout_test
+	build/qwen4_layout_test
+
+# A Qwen4 tokenizer.json splits and merges as tiktoken.model (synthetic files).
+.PHONY: qwen4-tokenizer-json-test
+qwen4-tokenizer-json-test: build/tokenizer_cli
+	$(PYTHON) tests/qwen4_tokenizer_json_test.py build/tokenizer_cli
