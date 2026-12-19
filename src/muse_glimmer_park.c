@@ -6,10 +6,12 @@
 
 enum { MAX_SLOTS = 64, MIN_HISTORY = 256 };
 
+typedef enum { MG_CHAT, MG_PREFIX, MG_SHALLOW } snapshot_kind;
+
 typedef struct {
   mg15_state state;
   uint64_t bytes;
-  int mark;
+  snapshot_kind type;
 } snapshot;
 
 struct mg15_park {
@@ -141,33 +143,71 @@ static void transfer(const mg15_park *p, snapshot *slot, mg15_state *live, int r
   }
 }
 
-static void save(mg15_park *p, mg15_state *live, int mark) {
-  if (!p || p->suspended || live->valid < MIN_HISTORY)
-    return;
+static uint64_t state_bytes(const mg15_park *p, const mg15_state *live) {
   uint64_t bytes = (uint64_t)live->valid * sizeof(uint32_t);
   if (live->saved_count)
     bytes += (uint64_t)p->g->cfg.vocab * sizeof(uint16_t);
   for (uint32_t i = 0; i < p->g->cfg.layers; ++i)
     bytes += 2u * layer_bytes(p->g, i, live);
   bytes += 2u * MGDF_LAYERS * draft_bytes(p->g, live);
+  return bytes;
+}
+
+// A restore needs the incoming bytes until the transfer finishes. Do
+// not pin a shallow mark if this would prevent saving the outgoing
+// chat or displace an additional chat or deeper checkpoint.
+static int can_restore_shallow(const mg15_park *p, const mg15_state *live,
+                               uint64_t incoming) {
+  if (live->valid < MIN_HISTORY)
+    return 1;
+  uint64_t out = state_bytes(p, live);
+  if (out > p->limit)
+    return 1; // the outgoing chat cannot be parked even on a full miss
+  uint64_t spare = p->limit - out;
+  // Keep the newest suffix that would survive saving the chat alone.
+  for (uint32_t i = p->count; i; --i) {
+    const snapshot *s = &p->slots[i - 1u];
+    if (s->type == MG_SHALLOW)
+      continue;
+    if (s->bytes > spare)
+      break;
+    spare -= s->bytes;
+  }
+  return incoming <= spare;
+}
+
+static void save(mg15_park *p, mg15_state *live, snapshot_kind type) {
+  if (!p || p->suspended || live->valid < MIN_HISTORY)
+    return;
+  uint64_t bytes = state_bytes(p, live);
   if (bytes > p->limit || bytes > SIZE_MAX)
     return;
   for (uint32_t i = 0; i < p->count; ++i) {
     const mg15_state *s = &p->slots[i].state;
     if (s->valid == live->valid &&
         !memcmp(s->history, live->history, live->valid * sizeof(uint32_t))) {
-      if (mark)
+      if (type != MG_CHAT) {
+        if (type == MG_PREFIX && p->slots[i].type == MG_SHALLOW)
+          p->slots[i].type = MG_PREFIX;
         return;
+      }
       free(take(p, i).state.history);
       break;
     }
   }
   while (p->count >= p->capacity || p->limit - p->bytes < bytes) {
-    if (mark) // a speculative checkpoint must not evict a parked conversation
+    // Shallow checkpoints may occupy spare slots only. A deeper mark
+    // must never displace another deep mark or a parked conversation.
+    if (type == MG_SHALLOW)
       return;
-    free(take(p, 0).state.history);
+    uint32_t i = 0;
+    while (i < p->count && p->slots[i].type != MG_SHALLOW)
+      ++i;
+    if (i == p->count && type == MG_PREFIX)
+      return;
+    free(take(p, i < p->count ? i : 0u).state.history);
   }
-  snapshot slot = {.state = *live, .bytes = bytes, .mark = mark};
+  snapshot slot = {.state = *live, .bytes = bytes, .type = type};
   slot.state.history = malloc((size_t)bytes);
   slot.state.saved_logits = NULL;
   if (!slot.state.history)
@@ -177,10 +217,10 @@ static void save(mg15_park *p, mg15_state *live, int mark) {
   p->bytes += bytes;
 }
 
-void mg15_park_mark(mg15_park *p, const mg15_state *state) {
+void mg15_park_mark(mg15_park *p, const mg15_state *state, int shallow) {
   mg15_state prefix = *state;
   prefix.saved_count = 0;
-  save(p, &prefix, 1);
+  save(p, &prefix, shallow ? MG_SHALLOW : MG_PREFIX);
 }
 
 mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
@@ -196,6 +236,9 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
   for (uint32_t i = 0; i < p->count; ++i) {
     mg15_match m = match(&p->slots[i].state, ids, count, slots, g->cfg.sliding_window);
     if (m.reused > best.reused) {
+      if (p->slots[i].type == MG_SHALLOW &&
+          !can_restore_shallow(p, live, p->slots[i].bytes))
+        continue;
       best = m;
       best.parked = 1;
       index = i;
@@ -208,17 +251,17 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
     // The detached payload remains resident until transfer finishes.
     // Account for it even while the outgoing KV is being copied.
     p->limit -= s.bytes;
-    save(p, live, 0);
+    save(p, live, MG_CHAT);
     transfer(p, &s, live, 1);
     p->limit += s.bytes;
-    if (s.mark && p->count < p->capacity && s.bytes <= p->limit - p->bytes) {
+    if (s.type != MG_CHAT && p->count < p->capacity && s.bytes <= p->limit - p->bytes) {
       p->slots[p->count++] = s;
       p->bytes += s.bytes;
     } else {
       free(s.state.history);
     }
   } else if (!best.reused || (best.shared < live->valid && live->valid - best.shared > g->cfg.sliding_window)) {
-    save(p, live, 0);
+    save(p, live, MG_CHAT);
   }
   return best;
 }

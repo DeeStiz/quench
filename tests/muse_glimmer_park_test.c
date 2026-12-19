@@ -97,7 +97,7 @@ int main(void) {
   mg15_park_close(p);
 
   p = mg15_park_open(&g, data, 3, 12288);
-  mg15_park_mark(p, &s);
+  mg15_park_mark(p, &s, 0);
   assert(mg15_park_bytes(p) == bytes - VOCAB * 2);
   s = install(200, 400, 400);
   m = mg15_park_select(p, &g, &s, a, 301);
@@ -108,24 +108,85 @@ int main(void) {
   assert(m.parked && !m.exact && m.reused == 299);
   verify(&s, 100);
   mg15_park_close(p);
+  // The shallow mark must yield its only slot to a deeper checkpoint.
+  p = mg15_park_open(&g, data, 1, 8192);
+  s = install(100, 300, 300);
+  mg15_park_mark(p, &s, 1);
+  uint64_t small = mg15_park_bytes(p);
+  s = install(100, 400, 400);
+  mg15_park_mark(p, &s, 0);
+  assert(small && mg15_park_count(p) == 1 && mg15_park_bytes(p) > small);
+  s = install(200, 320, 320);
+  mg15_park_mark(p, &s, 1);
+  m = mg15_park_select(p, &g, &s, a, 401);
+  assert(m.parked && m.reused == 400 && !m.exact);
+  verify(&s, 100);
+  mg15_park_close(p);
+
+  // A chat older than the short mark survives eviction by bytes. The
+  // second chat fits only after dropping the short checkpoint.
+  p = mg15_park_open(&g, data, 4, bytes * 2u);
+  s = install(100, 300, 300);
+  assert(!mg15_park_select(p, &g, &s, b, 300).reused);
+  s = install(200, 300, 300);
+  mg15_park_mark(p, &s, 1);
+  assert(mg15_park_count(p) == 2);
+  s = install(300, 300, 300);
+  uint32_t another[1] = {999};
+  assert(!mg15_park_select(p, &g, &s, another, 1).reused);
+  assert(mg15_park_bytes(p) == bytes * 2u);
+  s = install(200, 300, 300);
+  m = mg15_park_select(p, &g, &s, a, 300);
+  assert(m.parked && m.exact && m.reused == 300);
+  verify(&s, 100);
+  mg15_park_close(p);
+
+  // The incoming prefix would pin enough bytes during the swap to lose
+  // the outgoing chat, or a second chat that would otherwise survive.
+  for (unsigned prior = 0; prior <= 1; ++prior) {
+    p = mg15_park_open(&g, data, 3, (prior + 1) * bytes);
+    if (prior) {
+      s = install(300, 300, 300);
+      assert(!mg15_park_select(p, &g, &s, a, 301).reused);
+    }
+    s = install(100, 300, 300);
+    mg15_park_mark(p, &s, 1);
+    assert(mg15_park_count(p) == prior + 1);
+    s = install(200, 300, 300);
+    assert(!mg15_park_select(p, &g, &s, a, 301).reused);
+    verify(&s, 200);
+    assert(mg15_park_bytes(p) == (prior + 1) * bytes);
+    s = install(400, 10, 10);
+    m = mg15_park_select(p, &g, &s, b, 300);
+    assert(m.parked && m.exact);
+    verify(&s, 200);
+    if (prior) {
+      s = install(400, 10, 10);
+      m = mg15_park_select(p, &g, &s, c, 300);
+      assert(m.parked && m.exact);
+      verify(&s, 300);
+    }
+    mg15_park_close(p);
+  }
+
   // Pressure drops previous snapshots and blocks parking on a miss, but
   // live retries still work. Admission resumes as soon as pressure clears.
   p = mg15_park_open(&g, data, 3, 12288);
   s = install(100, 300, 311);
-  mg15_park_mark(p, &s);
+  mg15_park_mark(p, &s, 0);
   s = install(200, 320, 320);
   assert(!mg15_park_select(p, &g, &s, c, 300).reused);
   assert(mg15_park_count(p) == 2);
   mg15_park_pressure(p, 1);
   assert(!mg15_park_count(p) && !mg15_park_bytes(p));
-  mg15_park_mark(p, &s);
+  mg15_park_mark(p, &s, 0);
   assert(!mg15_park_select(p, &g, &s, a, 300).reused);
   assert(!mg15_park_count(p) && !mg15_park_bytes(p));
   m = mg15_park_select(p, &g, &s, b, 320);
   assert(m.exact && m.reused == 320 && !m.parked);
   verify(&s, 200);
   mg15_park_pressure(p, 0);
-  mg15_park_mark(p, &s);
+  mg15_park_mark(p, &s, 0);
   assert(mg15_park_count(p) == 1 && mg15_park_bytes(p));
   mg15_park_close(p);
   puts("muse_glimmer_park_test: ok");

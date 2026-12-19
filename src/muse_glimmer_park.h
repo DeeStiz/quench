@@ -27,7 +27,8 @@ void mg15_park_pressure(mg15_park *p, int elevated);
 uint32_t mg15_park_count(const mg15_park *p);
 uint64_t mg15_park_bytes(const mg15_park *p);
 // Snapshot a completed prefill chunk. No hidden state beyond the committed prefix.
-void mg15_park_mark(mg15_park *p, const mg15_state *state);
+// A shallow checkpoint yields its space to ordinary checkpoints and chats.
+void mg15_park_mark(mg15_park *p, const mg15_state *state, int shallow);
 // Choose the longest ring-safe prefix. Park a displaced conversation, and
 // restore a deeper parked match before the caller truncates the live history.
 mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *state,

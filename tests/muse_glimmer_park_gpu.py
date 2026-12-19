@@ -32,9 +32,9 @@ def main():
             assert "error" not in r, r.get("error")
             return r
 
-        def start(park, budget):
+        def start(park, budget, capacity=8192):
             assert call(open=dict(model=model, metallib="build/stages.metallib",
-                                  capacity=8192, chunk=256, park=park,
+                                  capacity=capacity, chunk=256, park=park,
                                   park_bytes=budget))["opened"]
 
         def turn(ids, n=6, reuse=True, mark=False, sampled=True):
@@ -80,6 +80,19 @@ def main():
         branch[4383] = (branch[4383] + 1) % 10000
         r = turn(branch)
         assert r["source"] == 4 and r["reused"] == 4383
+        assert call(close=True)["closed"]
+
+        # A different project shares the harness but changes the catalog
+        # before the main checkpoint's oldest retained sliding key.
+        start(4, 2**30, capacity=10240)
+        long_prompt = prompt[:4608] * 2
+        marked = turn(long_prompt, mark=True)
+        assert marked["parked"] == 2 and marked["chunks"] == len(long_prompt) // 256
+        other = prompt[:3800]
+        other[3262] = (other[3262] + 1) % 10000
+        r = turn(other, mark=True)
+        assert r["source"] == 4 and r["reused"] == 2048
+        assert r["out"] == turn(other, reuse=False)["out"]
         assert call(close=True)["closed"]
 
         start(1, 128)

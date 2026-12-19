@@ -210,3 +210,59 @@ following norm. The prefill test matched 40 complete logit rows. Widths
 two through eight each matched plain decode on 316 transitions and the
 final scores. The 131,072-token memory plan stayed at 18,498,912,256
 bytes, including 250,724,352 bytes of scratch.
+
+## First request and reuse across projects
+
+The native chat renderer counted the first request below by adding one
+component at a time. The recorded session used the original OpenCode
+tool catalog. The hook removes a second copy of identical marked build
+rules, adds guidance for bounded reads, and works with the server's
+shorter descriptions for three known tools.
+
+| Component | Original IDs | With Glimmer hook and compact tools |
+| --- | ---: | ---: |
+| Chat template and user question | 157 | 157 |
+| OpenCode instructions | 1,311 | 1,311 |
+| Code Mode and MCP instructions | 2,453 | 2,453 |
+| Available skills | 1,585 | 1,585 |
+| Global, project, shared and local rules | 7,804 | 6,033 |
+| Date, environment and final guidance | 452 | 491 |
+| Tool definitions | 3,685 | 3,248 |
+| **Total** | **17,447** | **15,278** |
+
+The template, instructions and user question already exceed 10,000
+tokens before the tool definitions. Preserve the rules and check how
+much work the next conversation can reuse.
+
+A separate test switched among six OpenCode requests. It took the
+first 12 response IDs from each of two runs of a coding task, the
+recorded speed question and a fresh read-only session. The order was
+question, code A, reader, code B, question, reader. The first two
+prompts shared 3,262 IDs. Only the first 2,048 could be kept at an
+existing chunk boundary. The reader shared 11,415 with the question
+and could use the deeper checkpoint.
+
+The reference was 54e3dca. Both builds used the same xhigh sampling,
+DFlash-2 capped at five rows, eight snapshot slots, a 2 GiB host
+limit and the early prefix option. Each process began empty.
+
+| Order | First request (s to first ID) | Switch to code A (s to first ID) | All six requests (s) |
+| --- | ---: | ---: | ---: |
+| One checkpoint | 23.54 | 18.39 | 46.14 |
+| Two checkpoints | 23.19 | 14.46 | 41.60 |
+| Two checkpoints | 21.93 | 14.00 | 39.79 |
+| One checkpoint | 21.65 | 16.71 | 42.17 |
+
+The second request reused 2,048 positions instead of zero, saving
+3.32 s on average. The final four kept 11,415, 11,896, 15,278 and
+13,151 positions in both builds. All 72 target draws matched. The
+shallow checkpoint added 144 MiB and roughly 11 ms of copying on
+the first request. Peak snapshots grew from 1,593 to 1,721 MiB. By
+request four the shallow checkpoint had yielded its space. Pressure
+stayed normal with fair thermals and no swapouts.
+
+On the uninterrupted 12-turn question the extra checkpoint had no
+opportunity for a hit. A fresh run took 168.84 s against the previous
+170.23 s. Treat that difference as run variation. All 5,089 target
+draws and 349,831 reused positions matched. Copying checkpoints took
+54 ms compared with 48 ms.
