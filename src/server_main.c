@@ -1,6 +1,6 @@
 // build/quench-server: an OpenAI-compatible chat server over the C engine.
 //
-// quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME]
+// quench-server MODEL [--host 127.0.0.1] [--port 8090] [--model-name NAME] [--models-dir DIR]
 //   [--api-key KEY | --api-key-file PATH] [--capacity [NAME=]N]
 //   [--no-reuse] [--park N (8)] [--park-gib [NAME=]GIB] [--keep-warm S (300)]
 //   [--queue-depth N (64)] [--queue-wait S (0: no limit)] [--queue-keepalive S (0: off)]
@@ -8,7 +8,7 @@
 //   [--temperature T] [--top-p P] [--top-k K] [--presence-penalty X]
 //
 // POST /v1/chat/completions (streaming or not), GET /v1/models,
-// GET /v1/models/:id, GET /health, GET /v1/quench/queue.
+// GET /v1/models/:id, GET /v1/opencode/models, GET /health, GET /v1/quench/queue.
 // Every connection has its own thread; requests for the one engine wait in a
 // fair queue (server_queue.h): first come, first served for each client,
 // round-robin across clients.
@@ -33,6 +33,7 @@
 #include "hardware.h"
 #include "model_plan.h"
 #include "server_plan.h"
+#include "server_catalog.h"
 #include "server_queue.h"
 #include "tuning.h"
 
@@ -64,6 +65,8 @@ enum {
   MAX_HEADER = 65536,
   MAX_BODY = 256 << 20,
   MAX_MODELS = 16,
+  // Two extra engine slots: a discovered checkpoint and its replacement.
+  ENGINE_SLOTS = MAX_MODELS + 2,
   MAX_IMAGE_MODELS = 4,
   MAX_VOICE_MODELS = 2,
   MAX_VIDEO_MODELS = 2,
@@ -84,7 +87,7 @@ typedef struct {
   cache_settings cache;
   int capacity_set; // --capacity named it; otherwise cache.capacity is the default
   qv_connector vision;
-  uint64_t est_bytes;
+  uint64_t est_bytes, stamp;
   char dir[PATH_MAX];
   char name[256];
   char dflash[PATH_MAX];
@@ -99,7 +102,7 @@ typedef struct {
 typedef struct {
   const char *metallib, *key, *image_lane_lib, *voice_lane_lib, *media_bin;
   const char *tts_voice; // default reference clip for Qwen3-TTS (--tts-voice)
-  model_slot models[MAX_MODELS];
+  model_slot models[ENGINE_SLOTS];
   media_slot image_models[MAX_IMAGE_MODELS];
   media_slot tts_models[MAX_VOICE_MODELS];
   media_slot asr_models[MAX_VOICE_MODELS];
@@ -826,7 +829,10 @@ static json_t *usage(uint32_t prompt, uint32_t completion, uint32_t cached,
 }
 
 typedef struct {
-  const config *cfg;
+  config *cfg;
+  qs_catalog *catalog;
+  char published_name[256];
+  uint64_t published_stamp;
   ql_coordinator lanes;
   sq_gate queue; // chat and model-load requests wait here, then take the LLM lane
   pthread_mutex_t meta_lock, decision_lock;
@@ -836,7 +842,7 @@ typedef struct {
   char active_draft[64];
   int active_dflash_cap;
   qd_engine *engine;
-  qt_tokenizer *tokenizer, *cached[MAX_MODELS];
+  qt_tokenizer *tokenizer, *cached[ENGINE_SLOTS];
   int report_setup;
   qv_cache *images;
   qi_lane_api image_api;
@@ -862,8 +868,8 @@ typedef struct {
   pthread_mutex_t plan_lock;
   qd_hardware hardware;
   int hardware_known;
-  qs_model_plan plans[MAX_MODELS];
-  uint8_t plan_ready[MAX_MODELS];
+  qs_model_plan plans[ENGINE_SLOTS];
+  uint8_t plan_ready[ENGINE_SLOTS];
 } server;
 
 static int timer_stop;
@@ -938,6 +944,9 @@ static void *plan_alternates(void *ctx) {
 
 static void update_llm_meta(server *s) {
   pthread_mutex_lock(&s->meta_lock);
+  const model_slot *m = &s->cfg->models[s->active];
+  snprintf(s->published_name, sizeof s->published_name, "%s", s->engine ? m->name : "");
+  s->published_stamp = m->stamp;
   if (s->engine) {
     snprintf(s->active_draft, sizeof s->active_draft, "%s",
              qd_engine_draft_mode(s->engine));
@@ -1054,6 +1063,11 @@ static int reopen(server *s) {
   qd_engine_close(s->engine);
   double closed = now();
   s->engine = NULL;
+  // A reload or rollback must not reuse a tokenizer with replaced weights.
+  if (m->stamp && !qs_checkpoint_current(m->dir, m->stamp)) {
+    update_llm_meta(s);
+    return -1;
+  }
   const qd_provider_policy *pol = qd_provider_policy_for_arch(m->arch);
   int mtp = pol->default_mtp_depth && !m->dflash[0];
   qd_engine_options o = {.capacity = m->cache.capacity,
@@ -1309,6 +1323,46 @@ static int switch_model_held(server *s, uint32_t idx, int *drained, char *error,
   say("switched to %s (%s, kv-cache %s, draft %s) in %.2f s", m->name,
       qd_engine_arch(s->engine), m->cache.kv_cache_q4 ? "nvfp4" : "bf16",
       qd_engine_draft_mode(s->engine), now() - t0);
+  return 0;
+}
+
+// Only the generation queue owner writes these slots. The catalog and HTTP
+// threads use independent snapshots. A switch can still reopen its predecessor.
+static void discovered_slot(model_slot *m, const qs_entry *e) {
+  *m = (model_slot){.arch = e->arch, .vision = e->vision, .stamp = e->stamp,
+                    .cache = {.capacity = e->plan.capacity},
+                    .est_bytes = e->plan.plan.total};
+  strcpy(m->dir, e->dir);
+  strcpy(m->name, e->plan.name);
+}
+
+static int prepare_discovered(server *s, connection *c, const qs_entry *entry,
+                              uint32_t *target) {
+  qs_entry latest;
+  if (!qs_catalog_find(s->catalog, entry->plan.name, &latest) ||
+      latest.stamp != entry->stamp || strcmp(latest.dir, entry->dir) ||
+      !qs_checkpoint_current(entry->dir, entry->stamp)) {
+    respond_error(c, 404, "invalid_request_error", "model_not_found",
+                  "checkpoint changed or disappeared while queued");
+    return -1;
+  }
+  const model_slot *active = &s->cfg->models[s->active];
+  if (s->active >= MAX_MODELS && active->stamp == entry->stamp &&
+      !strcmp(active->dir, entry->dir)) {
+    *target = s->active;
+    return 0;
+  }
+  uint32_t i = s->active == MAX_MODELS ? MAX_MODELS + 1 : MAX_MODELS;
+  if (s->cached[i]) {
+    qt_free(s->cached[i]);
+    s->cached[i] = NULL;
+  }
+  discovered_slot(&s->cfg->models[i], entry);
+  pthread_mutex_lock(&s->plan_lock);
+  s->plans[i] = entry->plan;
+  s->plan_ready[i] = 1;
+  pthread_mutex_unlock(&s->plan_lock);
+  *target = i;
   return 0;
 }
 
@@ -1751,7 +1805,11 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     return;
   }
   int want_idx = find_model(s->cfg, requested);
-  if (s->cfg->strict_model && want_idx < 0 && json_object_get(body, "model")) {
+  qs_entry entry;
+  int discovered = want_idx < 0 && qs_catalog_find(s->catalog, requested, &entry);
+  // A stale picker entry must never silently send a prompt to the active model.
+  if ((s->catalog || s->cfg->strict_model) && want_idx < 0 && !discovered &&
+      json_object_get(body, "model")) {
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
     json_decref(body);
     return;
@@ -1774,6 +1832,11 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
   uint32_t cur_active = s->active;
   pthread_mutex_unlock(&s->meta_lock);
   uint32_t target = want_idx >= 0 ? (uint32_t)want_idx : cur_active;
+  if (discovered && prepare_discovered(s, c, &entry, &target)) {
+    sq_gate_leave(&s->queue);
+    json_decref(body);
+    return;
+  }
   int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
   chat_locked(s, c, body, requested, target, overlapped, pass.wait_s);
   ql_release(&s->lanes, QL_LANE_LLM,
@@ -2728,13 +2791,17 @@ static void url_decode(const char *src, char *dst, size_t size) {
   dst[out] = 0;
 }
 
-static json_t *model_json(server *s, uint32_t i) {
-  const config *cfg = s->cfg;
-  const model_slot *m = &cfg->models[i];
+static json_t *describe_model(server *s, const model_slot *m, const qs_model_plan *plan,
+                              int opencode) {
   uint32_t flags = qd_capabilities(m->arch);
   uint32_t media_caps = m->vision.ops ? m->vision.ops->capabilities : 0;
   flags = (flags & ~(QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO)) |
           (flags & media_caps);
+  // Dust accepts a single user turn with a fixed system prompt.
+  if (opencode && (m->vision.dust || (m->arch == QD_ARCH_QWEN35 && qd_is_dust(NULL, m->dir))))
+    return NULL;
+  if (opencode)
+    return qs_opencode_model(m->name, m->cache.capacity, flags);
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
@@ -2758,7 +2825,8 @@ static json_t *model_json(server *s, uint32_t i) {
   char draft[64] = "";
   int active = 0, dflash_cap = 8;
   pthread_mutex_lock(&s->meta_lock);
-  if (snap.lanes[QL_LANE_LLM].loaded && s->active == i) {
+  if (snap.lanes[QL_LANE_LLM].loaded && s->published_stamp == m->stamp &&
+      !strcmp(s->published_name, m->name)) {
     active = 1;
     snprintf(draft, sizeof draft, "%s", s->active_draft);
     if (s->active_dflash_cap)
@@ -2768,27 +2836,37 @@ static json_t *model_json(server *s, uint32_t i) {
   json_t *meta = json_pack("{s:s,s:s,s:o,s:b,s:s}", "architecture", qd_arch_name(m->arch),
                            "lane", "llm", "capabilities", caps, "active", active,
                            "kv_cache", m->cache.kv_cache_q4 ? "nvfp4" : "bf16");
+  if (m->stamp)
+    json_object_set_new(meta, "discovered", json_true());
   if (m->dflash[0])
     json_object_set_new(meta, "dflash_max_rows",
                         json_integer(m->dflash_max_rows ? m->dflash_max_rows :
                                      active ? dflash_cap : 8));
   if (active && draft[0])
     json_object_set_new(meta, "draft_mode", json_string(draft));
-  // The cached plan only: a model not planned yet has no "memory" until
-  // plan_alternates or a switch reaches it.
-  qs_model_plan plan;
-  pthread_mutex_lock(&s->plan_lock);
-  int planned = s->plan_ready[i];
-  if (planned)
-    plan = s->plans[i];
-  pthread_mutex_unlock(&s->plan_lock);
-  json_t *memory = planned ? qs_memory_json(&plan, &s->hardware) : NULL;
+  json_t *memory = plan ? qs_memory_json(plan, &s->hardware) : NULL;
   if (memory)
     json_object_set_new(meta, "memory", memory);
   return json_pack("{s:s,s:s,s:i,s:s,s:i,s:i,s:o}", "id", m->name,
                    "object", "model", "created", 0, "owned_by", "quench",
                    "context_length", (int)m->cache.capacity, "max_model_len",
                    (int)m->cache.capacity, "quench", meta);
+}
+
+static json_t *model_json(server *s, uint32_t i, int opencode) {
+  qs_model_plan plan;
+  pthread_mutex_lock(&s->plan_lock);
+  int planned = s->plan_ready[i];
+  if (planned)
+    plan = s->plans[i];
+  pthread_mutex_unlock(&s->plan_lock);
+  return describe_model(s, &s->cfg->models[i], planned ? &plan : NULL, opencode);
+}
+
+static json_t *discovered_json(server *s, const qs_entry *e, int opencode) {
+  model_slot m;
+  discovered_slot(&m, e);
+  return describe_model(s, &m, &e->plan, opencode);
 }
 
 static json_t *image_model_json(server *s, uint32_t i) {
@@ -2900,15 +2978,48 @@ static json_t *decision_model_json(server *s) {
                    "created", 0, "owned_by", "quench", "quench", meta);
 }
 
-static json_t *lookup_any_model_json(server *s, const char *id) {
+static void list_models(server *s, connection *c, int opencode) {
+  qs_entry *entries;
+  int count = qs_catalog_list(s->catalog, &entries);
+  if (count < 0) {
+    respond_error(c, 503, "server_error", NULL, "model directory unavailable");
+    return;
+  }
+  json_t *list = json_array();
+  for (uint32_t i = 0; i < s->cfg->model_count; ++i) {
+    json_t *row = model_json(s, i, opencode);
+    if (row)
+      json_array_append_new(list, row);
+  }
+  for (int i = 0; i < count; ++i) {
+    json_t *row = discovered_json(s, &entries[i], opencode);
+    if (row)
+      json_array_append_new(list, row);
+  }
+  free(entries);
+  if (!opencode) {
+    for (uint32_t i = 0; i < s->cfg->image_model_count; ++i)
+      json_array_append_new(list, image_model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
+      json_array_append_new(list, tts_model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->asr_model_count; ++i)
+      json_array_append_new(list, asr_model_json(s, i));
+    for (uint32_t i = 0; i < s->cfg->video_model_count; ++i)
+      json_array_append_new(list, video_model_json(s, i));
+    if (s->embeddings.engine)
+      json_array_append_new(list, qe_model_info(s->cfg->embedding_model.name));
+    if (s->classifier)
+      json_array_append_new(list, decision_model_json(s));
+  }
+  respond_json(c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
+}
+
+static json_t *lookup_non_llm(server *s, const char *id) {
   if (s->embeddings.engine && !strcmp(id, s->cfg->embedding_model.name))
     return qe_model_info(id);
   if (s->classifier && !strcmp(id, s->cfg->decision_model.name))
     return decision_model_json(s);
-  int idx = find_model(s->cfg, id);
-  if (idx >= 0)
-    return model_json(s, (uint32_t)idx);
-  idx = find_media_slot(s->cfg->image_models, s->cfg->image_model_count, id);
+  int idx = find_media_slot(s->cfg->image_models, s->cfg->image_model_count, id);
   if (idx >= 0)
     return image_model_json(s, (uint32_t)idx);
   idx = find_media_slot(s->cfg->tts_models, s->cfg->tts_model_count, id);
@@ -2937,9 +3048,11 @@ static void load_model(server *s, connection *c, const request *r) {
     return;
   }
   int idx = find_model(s->cfg, name);
-  json_t *non_llm = idx < 0 ? lookup_any_model_json(s, name) : NULL;
+  qs_entry entry;
+  int discovered = idx < 0 && qs_catalog_find(s->catalog, name, &entry);
+  json_t *non_llm = idx < 0 && !discovered ? lookup_non_llm(s, name) : NULL;
   json_decref(body);
-  if (idx < 0 && !non_llm) {
+  if (idx < 0 && !discovered && !non_llm) {
     respond_error(c, 404, "invalid_request_error", "model_not_found", "model not found");
     return;
   }
@@ -2953,6 +3066,10 @@ static void load_model(server *s, connection *c, const request *r) {
   // A switch takes its turn with the chat requests instead of passing them.
   if (queue_enter(s, c, r, NULL, 0, &(sq_pass){0}))
     return;
+  if (discovered && prepare_discovered(s, c, &entry, &target)) {
+    sq_gate_leave(&s->queue);
+    return;
+  }
   ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
   int changed = !s->engine || target != s->active;
   double begin = now();
@@ -2962,13 +3079,14 @@ static void load_model(server *s, connection *c, const request *r) {
   ql_release(&s->lanes, QL_LANE_LLM,
              s->engine ? llm_resident_bytes(s, s->active) : 0,
              s->engine != NULL);
+  json_t *loaded = rc ? NULL : model_json(s, target, 0);
   sq_gate_leave(&s->queue);
   if (rc) {
     respond_error(c, rc == -2 ? 503 : 500, "server_error",
                   rc == -2 ? "insufficient_memory" : NULL, error);
     return;
   }
-  respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", model_json(s, target),
+  respond_json(c, 200, json_pack("{s:o,s:b,s:f}", "model", loaded,
                                  "changed", changed, "load_s", elapsed));
 }
 
@@ -3022,28 +3140,22 @@ static void handle(server *s, int fd) {
   } else if (!key_ok) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");
-  } else if (!strcmp(r.method, "GET") && !strcmp(path, "/models")) {
-    json_t *list = json_array();
-    for (uint32_t i = 0; i < s->cfg->model_count; ++i)
-      json_array_append_new(list, model_json(s, i));
-    for (uint32_t i = 0; i < s->cfg->image_model_count; ++i)
-      json_array_append_new(list, image_model_json(s, i));
-    for (uint32_t i = 0; i < s->cfg->tts_model_count; ++i)
-      json_array_append_new(list, tts_model_json(s, i));
-    for (uint32_t i = 0; i < s->cfg->asr_model_count; ++i)
-      json_array_append_new(list, asr_model_json(s, i));
-    for (uint32_t i = 0; i < s->cfg->video_model_count; ++i)
-      json_array_append_new(list, video_model_json(s, i));
-    if (s->embeddings.engine)
-      json_array_append_new(list, qe_model_info(s->cfg->embedding_model.name));
-    if (s->classifier)
-      json_array_append_new(list, decision_model_json(s));
-    respond_json(&c, 200, json_pack("{s:s,s:o}", "object", "list", "data", list));
+  } else if (!strcmp(r.method, "GET") && (!strcmp(path, "/models") ||
+                                           !strcmp(path, "/opencode/models"))) {
+    list_models(s, &c, !strcmp(path, "/opencode/models"));
   } else if (!strcmp(r.method, "GET") && !strncmp(path, "/models/", 8) &&
              path[8]) {
     char id[256];
     url_decode(path + 8, id, sizeof id);
-    json_t *found = lookup_any_model_json(s, id);
+    int idx = find_model(s->cfg, id);
+    qs_entry entry;
+    json_t *found;
+    if (idx >= 0)
+      found = model_json(s, (uint32_t)idx, 0);
+    else if (qs_catalog_find(s->catalog, id, &entry))
+      found = discovered_json(s, &entry, 0);
+    else
+      found = lookup_non_llm(s, id);
     if (found)
       respond_json(&c, 200, found);
     else
@@ -3174,7 +3286,7 @@ static char *read_key(const char *path) {
 static int usage_exit(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--embedding-model [NAME=]FILE] [--embedding-lane-lib PATH] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
+          "[--model-name NAME] [--models-dir DIR] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--embedding-model [NAME=]FILE] [--embedding-lane-lib PATH] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
           "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
@@ -3289,6 +3401,21 @@ static int print_plan(server *s) {
     }
     json_array_append_new(models, entry ? entry : json_null());
   }
+  qs_entry *entries;
+  int count = qs_catalog_list(s->catalog, &entries);
+  if (count < 0) {
+    json_decref(models);
+    return usage_exit("model directory unavailable");
+  }
+  for (int i = 0; i < count; ++i) {
+    qs_decision fit;
+    qs_decide(&entries[i].plan, hw, 0, 0, 0, &fit);
+    json_t *row = qs_plan_json(&entries[i].plan, hw, &fit);
+    json_object_set_new(row, "role", json_string("discovered"));
+    json_object_set_new(row, "architecture", json_string(qd_arch_name(entries[i].arch)));
+    json_array_append_new(models, row);
+  }
+  free(entries);
   // The stage device's own verdict on the GPU (qd_hardware_support): a real
   // start stops in stage_open on a GPU it refuses.
   qd_gpu_support gpu = {.status = QD_GPU_UNCHECKED};
@@ -3339,6 +3466,7 @@ int main(int argc, char **argv) {
                      sizeof cfg.models[0].name);
   const char *host = "127.0.0.1";
   int port = 8090;
+  const char *models_dir = NULL;
   char metallib[PATH_MAX];
   snprintf(metallib, sizeof metallib, "%s", argv[0]);
   char *slash = strrchr(metallib, '/');
@@ -3426,6 +3554,12 @@ int main(int argc, char **argv) {
     if (!value)
       return usage_exit("missing value");
     ++i;
+    if (!strcmp(a, "--models-dir")) {
+      if (models_dir || !*value)
+        return usage_exit("expected one nonempty --models-dir");
+      models_dir = value;
+      continue;
+    }
     enum cache_key key = cache_key_for(a);
     if (key != CACHE_KEYS) {
       if (strchr(value, '=')) {
@@ -3735,8 +3869,24 @@ int main(int argc, char **argv) {
   if (cfg.embedding_model.dir[0])
     fprintf(stderr, "embedding model %s: Core AI memory excluded from LLM plans and GPU budget\n",
             cfg.embedding_model.name);
-  if (cfg.plan_only)
-    return print_plan(&s);
+  if (models_dir) {
+    if (!cfg.model_count)
+      return usage_exit("--models-dir requires a primary chat model");
+    const char *dirs[MAX_MODELS];
+    for (uint32_t i = 0; i < cfg.model_count; ++i)
+      dirs[i] = cfg.models[i].dir;
+    qs_model defaults = {.chunk = cfg.chunk, .no_dspark = cfg.no_dspark,
+                         .no_tune = cfg.tune.disabled || cfg.tune.policy == MEMORY};
+    s.catalog = qs_catalog_open(models_dir, all_names, name_count, dirs,
+                                cfg.model_count, defaults, hardware_known ? &s.hardware : NULL);
+    if (!s.catalog)
+      return usage_exit("cannot open --models-dir");
+  }
+  if (cfg.plan_only) {
+    int rc = print_plan(&s);
+    qs_catalog_close(s.catalog);
+    return rc;
+  }
   if (sq_gate_init(&s.queue, cfg.queue_depth)) {
     fprintf(stderr, "cannot initialize the generation queue\n");
     return 1;
@@ -3947,8 +4097,9 @@ int main(int argc, char **argv) {
   pthread_mutex_destroy(&s.plan_lock);
   decision_close(s.classifier);
   qe_lane_close(&s.embeddings);
+  qs_catalog_close(s.catalog);
   if (cfg.cache_tokenizers) {
-    for (uint32_t i = 0; i < cfg.model_count; ++i)
+    for (uint32_t i = 0; i < ENGINE_SLOTS; ++i)
       if (s.cached[i])
         qt_free(s.cached[i]);
   } else {
