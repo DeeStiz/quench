@@ -1464,7 +1464,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
     return;
   }
   if (pol->supports_compact_tools && (compact ? json_is_true(compact) : s->cfg->compact_tools)
-      && qc_compact_tools(tools)) {
+      && qc_compact_tools(tools, qt_format(s->tokenizer))) {
     respond_error(c, 500, "server_error", NULL, "cannot shorten tool descriptions");
     return;
   }
