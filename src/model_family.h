@@ -47,6 +47,9 @@ enum {
   QD_TOK_DUST = 4u,          // Sandflow single-turn Sand3D template
   QD_TOK_TEKKEN = 8u,        // Mistral tekken.json: specials at IDs 0-999
   QD_TOK_IGNORE_MERGES = 16u, // HF ByteLevel BPE ignore_merges without [INST] specials
+  QD_TOK_TIKTOKEN = 32u,     // tokenizer.json of a tiktoken encoding (Qwen4
+                             // mlx-lm exports): tiktoken.model's piece pattern,
+                             // and a piece in the vocabulary is one ID
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint

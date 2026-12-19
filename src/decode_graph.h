@@ -301,12 +301,15 @@ int qd_decoder_variant_limit(qd_decoder *d, uint32_t limit);
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats);
-// Streaming for qd_decoder_speculate: emit (if not NULL) receives each
+// Stream one target ID at a time when the checkpoint has no draft head.
+int qd_decoder_plain_stream(qd_decoder *d, uint32_t first, uint32_t max_tokens,
+                            uint32_t *tokens);
+// For either streaming loop, emit (if not NULL) receives each
 // block's new IDs and returns nonzero to end the run after that block. A stop
 // ID ends the run too: a draft equal to one is not accepted, so a stop ID is
 // always the run's last ID and is never fed to the trunk. Afterwards the
 // trunk holds every ID but the last (qd_decoder_generated of them were
-// produced), and the head has folded all pairs before the last fed row.
+// produced). With MTP the head has folded all pairs before the last fed row.
 // emit may replace the block's last ID (the one not yet fed to the trunk);
 // the run continues from the replacement.
 enum { QD_STOP_IDS = 8 };
@@ -314,7 +317,7 @@ int qd_decoder_stream(qd_decoder *d,
                       int (*emit)(void *, uint32_t *, uint32_t),
                       void *context, const uint32_t *stops, uint32_t count);
 
-// Sampling for qd_decoder_speculate (batched verification). temperature 0
+// Sampling for plain streaming and batched verification. Temperature 0
 // (or NULL settings) is greedy. top_k 0 and top_p 1 keep everything.
 // The presence penalty applies once per emitted ID. Changing the draft
 // distribution can change the sequence for a given seed.

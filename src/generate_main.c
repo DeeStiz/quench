@@ -223,6 +223,8 @@ int main(int argc, char **argv) {
   o.capacity = count + tokens - 1;
   int thermal[2] = {stage_thermal(), 0};
   char error[512];
+  if (arch == QD_ARCH_QWEN4)
+    qd_engine_resolve_mtp(model, &o);
   qd_engine *e = qd_engine_open(model, metallib, &o, error, sizeof error);
   if (!e) {
     fprintf(stderr, "quench-generate: %s\n", error);

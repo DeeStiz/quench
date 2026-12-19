@@ -280,6 +280,25 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
 
 static void qwen4_close(qd_adapter *a);
 
+void qd_engine_resolve_mtp(const char *directory, qd_engine_options *o) {
+  if (!o->depth || !o->mtp_optional)
+    return;
+  char error[256];
+  qd_checkpoint *c = qd_checkpoint_open(directory, error, sizeof error);
+  if (!c)
+    return; // The engine will report a checkpoint error.
+  o->mtp_optional = 0;
+  int found = qd_checkpoint_payload(c, QD_MTP) > 0;
+  qd_checkpoint_close(c);
+  if (found)
+    return;
+  // Text-only exports (mlx-lm) leave the MTP head out.
+  o->depth = 0;
+  o->vocab_limit = 0;
+  o->batch_verify = 0;
+  o->copy_gram = o->copy_limit = 0;
+}
+
 static qd_adapter *qwen4_open(const char *directory, const char *metallib,
                               const qd_engine_options *options, char *error,
                               size_t error_size) {
@@ -295,6 +314,7 @@ static qd_adapter *qwen4_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->options = *options;
+  qd_engine_resolve_mtp(directory, &e->options);
   if (setup(e, directory, metallib)) {
     fail(error, error_size, "%s", e->error);
     qwen4_close((qd_adapter *)e);
@@ -456,8 +476,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
   uint32_t count = q->count, tokens = q->max_tokens;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
-  if (!o->depth && !e->dflash)
-    return fail(e->error, sizeof e->error, "streaming needs an MTP or DFlash2 engine");
+  int plain = !o->depth && !e->dflash;
   if (!qd_request_fits(o->capacity, count, tokens))
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
@@ -691,22 +710,25 @@ select:
   r->first_id_s = first_at - begin;
   double gpu = qd_decoder_gpu_seconds(d);
   uint32_t overlapped = qd_decoder_overlapped(d);
-  uint32_t stats[5];
-  if (sampling)
+  uint32_t stats[5] = {0};
+  if (sampling && !plain)
     qd_decoder_seen(d, first);
   if (qd_decoder_stream(d, q->emit, q->context, q->stops, q->stop_count) ||
       qd_decoder_copy(d, o->copy_gram, copy_limit(o), ids, count,
                       count + tokens) ||
-      qd_decoder_speculate(d, first, hidden, tokens, out, NULL, stats)) {
+      (plain ? qd_decoder_plain_stream(d, first, tokens, out)
+             : qd_decoder_speculate(d, first, hidden, tokens, out, NULL, stats))) {
     qd_decoder_stream(d, NULL, NULL, NULL, 0);
     qd_decoder_sampling(d, NULL);
     free(out);
     forget(e);
-    return decoder_error(e, "speculate");
+    return decoder_error(e, plain ? "decode" : "speculate");
   }
   qd_decoder_stream(d, NULL, NULL, NULL, 0);
   qd_decoder_sampling(d, NULL);
   uint32_t n = qd_decoder_generated(d);
+  if (plain && n)
+    stats[2] = n - 1;
   memcpy(r->mtp, stats, sizeof r->mtp);
   qd_decoder_copy_stats(d, r->copy);
   r->generated = n;
@@ -719,14 +741,15 @@ select:
   uint32_t position, bank, older, last;
   qd_decoder_state(d, &position, &bank, &older, &last);
   if (n && position == count + n - 1 &&
-      (e->dflash || qd_decoder_head_offset(d) + 1 == position)) {
+      (!o->depth || qd_decoder_head_offset(d) + 1 == position)) {
     memcpy(pk->live, ids, (size_t)count * sizeof *ids);
     memcpy(pk->live + count, out, (size_t)(n - 1) * sizeof *out);
     pk->live_len = position;
     pk->greedy_prompt = sampling ? 0 : count;
     pk->greedy_budget = tokens;
     pk->live_bank = bank;
-    memcpy(pk->live_carry, qd_decoder_last_hidden(d), sizeof pk->live_carry);
+    if (o->depth)
+      memcpy(pk->live_carry, qd_decoder_last_hidden(d), sizeof pk->live_carry);
     pk->live_ok = 1;
   } else {
     pk->live_len = 0;

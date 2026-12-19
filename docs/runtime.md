@@ -13,6 +13,7 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 | Adapter | Example checkpoints | Fixed IDs | Chat & modalities | State and drafting |
 | --- | --- | --- | --- | --- |
 | [Qwen4 oQ4](qwen4.md) | `Qwen4-35B-A3B-abliterated-oQ4-mtp`, [Swift oQ4e](swift-qwen4.md) | Greedy | Sampled or greedy, tools, [inline images](server.md#image-input) | MTP or external DFlash2, copies, prefix reuse, [shared parked pages](native-engine.md#parked-qwen4-pages) and save points; BF16 or NVFP4 KV |
+| [Qwen4 mlx-lm text](qwen4.md#mlx-lm-text-exports) | `Qwen4-35B-A3B-4bit-text` | Greedy | Text only | Plain decoding by default, no MTP head. Tested with BF16 KV. |
 | [Qwen4 oQh v2](trellis.md) | `Qwen4-35B-A3B-oQ3h-mtp`, `Qwen4-35B-A3B-oQ4h-mtp` | Greedy | Text and tools tested | Mixed trellis and affine projections, SSD-backed n-grams, MTP or external DFlash2; tested with BF16 KV |
 | Inkling-2-Loop | `Inkling-2-Mini-MLX-4bit` | Greedy | Sampled or greedy, tools | Copies, optional DSpark sidecar, prefix reuse and parking; BF16 or NVFP4 KV |
 | Nemotron-H | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` | Greedy | Sampled or greedy, tools | Live prefixes, prompt snapshots and bounded parking, no drafts; BF16 or NVFP4 KV |

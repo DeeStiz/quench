@@ -709,6 +709,34 @@ class Check(unittest.TestCase):
                 self.assertEqual(scratch(65536, rows, fmt), at_limit)
                 self.assertEqual(scratch(131072, rows, fmt), at_limit)
 
+    def test_qwen4_mlx_layout(self):
+        # Sparse files with representative dimensions. All the source
+        # tensors are 16-byte aligned, so only conversions add copies.
+        model = self.root / "mlx-text"
+        hc = "model.layers.0.attn_hyper_connection.input_mix_weight_down"
+        ple = "model.layers.1.ple.ple_embedding.ngram_embedding.0.weight"
+        tensors = [("model.embed_tokens.weight", "U32", [32, 256]),
+                   ("lm_head.weight", "U32", [32, 256]),
+                   (hc + ".weight", "U32", [260, 1024]),
+                   (hc + ".scales", "BF16", [260, 128]),
+                   (hc + ".biases", "BF16", [260, 128]),
+                   ("model.layers.0.self_attn.q_norm.weight", "BF16", [256]),
+                   (ple, "U32", [8, 16])]
+        write_model(model, qwen4_config(), tensors)
+        plan, _ = self.check(str(model), "--memory-gib", "64", code=0)
+        self.assertEqual((plan["drafts"], plan["draft_weights"]), ("none", 0))
+        self.assertEqual(plan["host_bytes"], 8 * 64)
+        converted = pg(32 * 2048) + pg(32 * 1536)
+        converted += pg(256 * 8192) + pg(4 * 8192)  # split and widen the mix down
+        converted += 2 * (pg(256 * 256) + pg(4 * 256))
+        converted += pg(512) + pg(2)  # norm and folded PLE scale
+        self.assertEqual(plan["weight_copies"], converted)
+        plain, _ = self.check(str(model), "--memory-gib", "64", "--plain", code=0)
+        self.assertEqual(plan["total"], plain["total"])
+        _, error = self.check(str(model), "--mtp", "2")
+        self.assertNotEqual(error.returncode, 0)
+        self.assertIn("no MTP head", error.stdout + error.stderr)
+
     def test_qwen4_layers_follow_the_config(self):
         # The layer count and the order of layer kinds are the sizes the Qwen4
         # check leaves open (docs/qwen4-dimensions.md). The plan counts the
