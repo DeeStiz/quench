@@ -796,7 +796,8 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   return x->ended || x->stops.sequence || gone(x->c);
 }
 
-static const char *effort_name(const qd_provider_policy *pol, const char *requested) {
+static const char *effort_name(const qd_provider_policy *pol, uint32_t quirks,
+                               const char *requested) {
   if (!requested)
     return NULL;
   if (pol->native_effort_names) {
@@ -809,6 +810,8 @@ static const char *effort_name(const qd_provider_policy *pol, const char *reques
         return map[i].to;
     return requested;
   }
+  if ((quirks & QD_TOK_QWEN38_TEMPLATE) && !strcasecmp(requested, "medium"))
+    return "medium";
   static const struct { const char *from, *to; } map[] = {
       {"none", "off"}, {"off", "off"},       {"minimal", "low"}, {"low", "low"},
       {"medium", "high"}, {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}};
@@ -1465,14 +1468,17 @@ static void chat_locked(server *s, connection *c, json_t *body,
   json_t *truncate = pol->accepts_truncate_thinking
                          ? json_object_get(kwargs, "truncate_history_thinking")
                          : NULL;
+  int default_preserve = pol->preserves_thinking_by_default ||
+                         (qt_quirks(s->tokenizer) & QD_TOK_QWEN38_TEMPLATE) != 0;
   qc_options o = {.generation_prompt = 1,
-                  .preserve_thinking = pol->preserves_thinking_by_default
+                  .preserve_thinking = default_preserve
                       ? !json_is_false(preserve)
                       : (json_is_boolean(truncate) ? json_is_false(truncate)
                                                    : json_is_true(preserve))};
   if (qc_effort_for(s->tokenizer,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
-                    effort_name(pol, json_string_value(effort_v)),
+                    effort_name(pol, qt_quirks(s->tokenizer),
+                                json_string_value(effort_v)),
                     &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     return;
@@ -2864,13 +2870,16 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
           (flags & media_caps);
   // Match the tokenizer even for a renamed, text-only Dust checkpoint.
   // Its fixed single-turn protocol cannot handle OpenCode conversations.
-  if (opencode && m->arch == QD_ARCH_QWEN35) {
+  if (m->arch == QD_ARCH_QWEN35) {
     int consolidated;
     json_t *config = qd_load_model_config(m->dir, &consolidated, NULL, 0);
     int dust = qd_is_dust(config, m->dir);
     json_decref(config);
-    if (dust)
-      return NULL;
+    if (dust) {
+      if (opencode)
+        return NULL;
+      flags &= ~QD_CAP_TOOLS;
+    }
   }
   if (opencode)
     return qs_opencode_model(m->name, m->cache.capacity, flags);

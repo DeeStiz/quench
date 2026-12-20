@@ -1,4 +1,4 @@
-// Qwen3.5 text chat template and parser wiring.
+// Qwen3.5 / Qwen3.8 text chat template and XML tool-call wiring.
 #include "chat_internal.h"
 #include "vision.h"
 
@@ -65,27 +65,173 @@ static int dust_user(qc_segments *s, const json_t *value, qc_buf *b) {
   return st || s->failed;
 }
 
-// Qwen3.5 drops reasoning through the last user query and preserves
-// assistant thoughts on subsequent turns when requested.
+static int q35_arg_value(qc_buf *b, const json_t *v, int qwen38) {
+  if (json_is_string(v))
+    return qc_buf_put(b, json_string_value(v), json_string_length(v));
+  if (qwen38)
+    return qc_dumps(v, b);
+  if (json_is_boolean(v))
+    return qc_buf_puts(b, json_is_true(v) ? "True" : "False");
+  if (!v || json_is_null(v))
+    return qc_buf_puts(b, "None");
+  return qc_dumps(v, b);
+}
+
+static int q35_validate_tools(qc_segments *s, const json_t *tools) {
+  if (!tools || json_is_null(tools))
+    return 0;
+  if (!json_is_array(tools))
+    return qc_seg_bad(s, "tools must be a list");
+  size_t i;
+  json_t *tool;
+  json_array_foreach((json_t *)tools, i, tool) {
+    if (!json_is_object(tool))
+      return qc_seg_bad(s, "invalid tool specification");
+    const json_t *fn = json_object_get(tool, "function");
+    const json_t *target = fn ? fn : tool;
+    if (!json_is_object(target))
+      return qc_seg_bad(s, "invalid tool function specification");
+    const json_t *name = json_object_get(target, "name");
+    if (!json_is_string(name) || !json_string_length(name))
+      return qc_seg_bad(s, "tool specification requires a function name");
+  }
+  return 0;
+}
+
+static int q35_render_tools(qc_segments *s, qc_buf *b, const json_t *tools) {
+  if (qc_buf_puts(b, "# Tools\n\nYou have access to the following functions:\n\n<tools>"))
+    return qc_seg_bad(s, "out of memory");
+  size_t i;
+  json_t *tool;
+  json_array_foreach((json_t *)tools, i, tool) {
+    if (qc_buf_puts(b, "\n") || qc_dumps(tool, b))
+      return qc_seg_bad(s, "out of memory");
+  }
+  return qc_buf_puts(
+      b,
+      "\n</tools>"
+      "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+      "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\n"
+      "value_1\n</parameter>\n<parameter=example_parameter_2>\n"
+      "This is the value for the second parameter\nthat can span\nmultiple lines\n"
+      "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+      "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+      "- Required parameters MUST be specified\n"
+      "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+      "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+}
+
+static int q35_render_tool_calls(qc_segments *s, qc_buf *b, const json_t *calls,
+                                 int has_content, int qwen38) {
+  size_t i;
+  json_t *call;
+  json_array_foreach((json_t *)calls, i, call) {
+    if (!json_is_object(call))
+      return qc_seg_bad(s, "tool_calls entry must be an object");
+    const json_t *fn = json_object_get(call, "function");
+    const json_t *src = fn ? fn : call;
+    if (!json_is_object(src))
+      return qc_seg_bad(s, "tool call function must be an object");
+    const json_t *name_v = json_object_get(src, "name");
+    if (!json_is_string(name_v) || !json_string_length(name_v))
+      return qc_seg_bad(s, "a tool call requires a function name");
+    const json_t *args = json_object_get(src, "arguments");
+    json_t *parsed = NULL;
+    if (json_is_string(args)) {
+      if (json_string_length(args) == 0) {
+        args = NULL;
+      } else {
+        parsed = json_loadb(json_string_value(args), json_string_length(args),
+                            JSON_ALLOW_NUL, NULL);
+        if (!parsed || !json_is_object(parsed)) {
+          json_decref(parsed);
+          return qc_seg_bad(s, "tool arguments must be a JSON object");
+        }
+        args = parsed;
+      }
+    } else if (args && !json_is_null(args) && !json_is_object(args)) {
+      return qc_seg_bad(s, "tool arguments must be an object");
+    }
+    const char *prefix = i == 0
+                             ? (has_content ? "\n\n<tool_call>\n<function="
+                                            : "<tool_call>\n<function=")
+                             : "\n<tool_call>\n<function=";
+    int st = qc_buf_puts(b, prefix) ||
+             qc_buf_put(b, json_string_value(name_v), json_string_length(name_v)) ||
+             qc_buf_puts(b, ">\n");
+    if (!st && args && json_is_object(args)) {
+      const char *key;
+      json_t *val;
+      json_object_foreach((json_t *)args, key, val) {
+        st = st || qc_buf_puts(b, "<parameter=") || qc_buf_puts(b, key) ||
+             qc_buf_puts(b, ">\n") || q35_arg_value(b, val, qwen38) ||
+             qc_buf_puts(b, "\n</parameter>\n");
+      }
+    }
+    st = st || qc_buf_puts(b, "</function>\n</tool_call>");
+    json_decref(parsed);
+    if (st)
+      return qc_seg_bad(s, "out of memory");
+  }
+  return 0;
+}
+
+static const char *qwen38_reasoning_note(int effort) {
+  switch (effort) {
+  case QC_EFFORT_OFF:
+  case QC_EFFORT_MEDIUM:
+    return "";
+  case QC_EFFORT_MINIMAL:
+  case QC_EFFORT_LOW:
+    return "Reasoning effort is set to low. Keep your thinking brief and focused, "
+           "moving directly to the conclusion without unnecessary elaboration.";
+  default:
+    return "Reasoning effort is set to xhigh. Please think carefully through the task, "
+           "validate key assumptions, consider plausible alternatives, and prioritize "
+           "correctness, consistency, and clarity in the final answer.";
+  }
+}
+
+static int q35_is_tool_response_user(qc_segments *s, const json_t *content) {
+  qc_buf raw = {0}, text = {0};
+  int st = qc_content_parts(s, content, &raw, 1);
+  if (!st)
+    qc_strip_copy(raw.data ? raw.data : "", raw.len, &text, s);
+  int is_tr = 0;
+  if (!st && !s->failed && text.len >= 30) {
+    static const char open_tag[] = "<tool_response>";
+    static const char close_tag[] = "</tool_response>";
+    is_tr = !strncmp(text.data, open_tag, sizeof open_tag - 1) &&
+            !strcmp(text.data + text.len - (sizeof close_tag - 1), close_tag);
+  }
+  qc_buf_free(&raw);
+  qc_buf_free(&text);
+  return is_tr;
+}
+
+// Qwen3.5 drops reasoning through the last non-tool-response user query;
+// Qwen3.8 preserves reasoning when preserve_thinking is true and supports
+// reasoning_effort instructions in the system turn.
 static int encode_qwen35(qc_segments *s, const json_t *messages,
                          const json_t *tools, const qc_options *o, qc_buf *b,
-                         int dust) {
-  if (tools && !json_is_null(tools) && (!json_is_array(tools) || json_array_size(tools)))
-    return qc_seg_bad(s, "Qwen3.5 chat does not support tools");
-  size_t last = SIZE_MAX, i;
-  json_t *m;
-  json_array_foreach((json_t *)messages, i, m) {
-    const char *role = qc_role_of(m);
-    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") &&
-                  (i || strcmp(role, "system"))))
-      return qc_seg_bad(s, "expected an optional leading system message and user or assistant text");
-    if (!strcmp(role, "user"))
-      last = i;
-    json_t *calls = json_object_get(m, "tool_calls");
-    if (calls && !json_is_null(calls) && (!json_is_array(calls) || json_array_size(calls)))
-      return qc_seg_bad(s, "Qwen3.5 chat does not support tool calls");
-  }
+                         int dust, int qwen38) {
+  if (!json_is_array(messages) || !json_array_size(messages))
+    return qc_seg_bad(s, "expected an optional leading system message and user or assistant text");
   if (dust) {
+    if (tools && !json_is_null(tools) && (!json_is_array(tools) || json_array_size(tools)))
+      return qc_seg_bad(s, "Dust does not support tools");
+    size_t last = SIZE_MAX, i;
+    json_t *m;
+    json_array_foreach((json_t *)messages, i, m) {
+      const char *role = qc_role_of(m);
+      if (!role || (strcmp(role, "user") && (i || strcmp(role, "system"))))
+        return qc_seg_bad(s, "Dust expects a single user message");
+      if (!strcmp(role, "user"))
+        last = i;
+      json_t *calls = json_object_get(m, "tool_calls");
+      if (calls && !json_is_null(calls) && (!json_is_array(calls) || json_array_size(calls)))
+        return qc_seg_bad(s, "Dust does not support tool calls");
+    }
     static const char system[] = "You are a Sandflow 3D model.";
     if (o->effort != QC_EFFORT_OFF)
       return qc_seg_bad(s, "Dust does not support thinking");
@@ -105,10 +251,80 @@ static int encode_qwen35(qc_segments *s, const json_t *messages,
            qc_buf_puts(b, "<|im_end|>\n") ||
            (o->generation_prompt && qc_buf_puts(b, "<|im_start|>assistant\n"));
   }
+
+  if (q35_validate_tools(s, tools))
+    return -1;
+  size_t n = json_array_size(messages), last = SIZE_MAX;
+  for (size_t i = 0; i < n; ++i) {
+    const json_t *m = json_array_get(messages, i);
+    const char *role = qc_role_of(m);
+    if (!role || (strcmp(role, "user") && strcmp(role, "assistant") &&
+                  strcmp(role, "tool") && (i || strcmp(role, "system"))))
+      return qc_seg_bad(s, "expected an optional leading system message and user, assistant or tool turns");
+    json_t *calls = json_object_get(m, "tool_calls");
+    if (calls && !json_is_null(calls) && !json_is_array(calls))
+      return qc_seg_bad(s, "tool_calls must be a list");
+  }
+  for (size_t i = n; i-- > 0;) {
+    const json_t *m = json_array_get(messages, i);
+    const char *role = qc_role_of(m);
+    if (role && !strcmp(role, "user")) {
+      int is_tr = q35_is_tool_response_user(s, json_object_get(m, "content"));
+      if (s->failed)
+        return -1;
+      if (!is_tr) {
+        last = i;
+        break;
+      }
+    }
+  }
   if (last == SIZE_MAX)
     return qc_seg_bad(s, "Qwen3.5 requires a user query");
-  json_array_foreach((json_t *)messages, i, m) {
+
+  const char *note = qwen38 ? qwen38_reasoning_note(o->effort) : "";
+  int has_tools = json_is_array(tools) && json_array_size(tools) > 0;
+  const json_t *m0 = json_array_get(messages, 0);
+  int m0_sys = !strcmp(qc_role_of(m0), "system");
+  qc_buf sys_raw = {0}, sys_text = {0};
+  if (m0_sys) {
+    int st = qc_content_parts(s, json_object_get(m0, "content"), &sys_raw, 0);
+    if (!st && sys_raw.len && memchr(sys_raw.data, 0, sys_raw.len))
+      st = qc_seg_bad(s, "embedded NUL in Qwen3.5 message");
+    if (!st)
+      qc_strip_copy(sys_raw.data ? sys_raw.data : "", sys_raw.len, &sys_text, s);
+    qc_buf_free(&sys_raw);
+    if (st || s->failed) {
+      qc_buf_free(&sys_text);
+      return -1;
+    }
+  }
+  int sys_st = 0;
+  if (has_tools) {
+    sys_st = qc_buf_puts(b, "<|im_start|>system\n") ||
+             (note[0] && (qc_buf_puts(b, note) || qc_buf_puts(b, "\n\n"))) ||
+             q35_render_tools(s, b, tools) ||
+             (m0_sys && sys_text.len &&
+              (qc_buf_puts(b, "\n\n") || qc_buf_put(b, sys_text.data, sys_text.len))) ||
+             qc_buf_puts(b, "<|im_end|>\n");
+  } else if (m0_sys && (!qwen38 || sys_text.len || note[0])) {
+    sys_st = qc_buf_puts(b, "<|im_start|>system\n") ||
+             (note[0] && qc_buf_puts(b, note)) ||
+             (note[0] && sys_text.len && qc_buf_puts(b, "\n\n")) ||
+             (sys_text.len && qc_buf_put(b, sys_text.data, sys_text.len)) ||
+             qc_buf_puts(b, "<|im_end|>\n");
+  } else if (note[0]) {
+    sys_st = qc_buf_puts(b, "<|im_start|>system\n") ||
+             qc_buf_puts(b, note) || qc_buf_puts(b, "<|im_end|>\n");
+  }
+  qc_buf_free(&sys_text);
+  if (sys_st || s->failed)
+    return -1;
+
+  for (size_t i = m0_sys ? 1 : 0; i < n; ++i) {
+    const json_t *m = json_array_get(messages, i);
     const char *role = qc_role_of(m);
+    const char *prev_role = i > 0 ? qc_role_of(json_array_get(messages, i - 1)) : NULL;
+    const char *next_role = i + 1 < n ? qc_role_of(json_array_get(messages, i + 1)) : NULL;
     qc_buf raw = {0}, text = {0}, thought = {0};
     int st = qc_content_parts(s, json_object_get(m, "content"), &raw, !strcmp(role, "user"));
     if (!st && raw.len && memchr(raw.data, 0, raw.len))
@@ -116,13 +332,27 @@ static int encode_qwen35(qc_segments *s, const json_t *messages,
     if (!st)
       qc_strip_copy(raw.data ? raw.data : "", raw.len, &text, s);
     const char *content = text.data ? text.data : "";
-    if (!strcmp(role, "assistant")) {
-      const char *r = json_string_value(json_object_get(m, "reasoning_content"));
-      const char *end = strstr(content, "</think>");
+    if (!strcmp(role, "user")) {
+      st = st || s->failed || qc_buf_puts(b, "<|im_start|>user\n") ||
+           qc_buf_puts(b, content) || qc_buf_puts(b, "<|im_end|>\n");
+    } else if (!strcmp(role, "tool")) {
+      int open_user = prev_role && strcmp(prev_role, "tool") != 0;
+      int close_user = !next_role || strcmp(next_role, "tool") != 0;
+      st = st || s->failed ||
+           (open_user && qc_buf_puts(b, "<|im_start|>user")) ||
+           qc_buf_puts(b, "\n<tool_response>\n") ||
+           qc_buf_puts(b, content) ||
+           qc_buf_puts(b, "\n</tool_response>") ||
+           (close_user && qc_buf_puts(b, "<|im_end|>\n"));
+    } else {
+      const json_t *rc = json_object_get(m, "reasoning_content");
+      const char *r = json_string_value(rc);
+      const char *end = !qwen38 ? strstr(content, "</think>") : NULL;
       if (r) {
-        if (strlen(r) != json_string_length(json_object_get(m, "reasoning_content")))
+        if (strlen(r) != json_string_length(rc))
           st = qc_seg_bad(s, "embedded NUL in Qwen3.5 reasoning");
-        qc_strip_copy(r, strlen(r), &thought, s);
+        else
+          qc_strip_copy(r, strlen(r), &thought, s);
       } else if (end) {
         const char *start = strstr(content, "<think>");
         start = start && start < end ? start + 7 : content;
@@ -131,13 +361,17 @@ static int encode_qwen35(qc_segments *s, const json_t *messages,
         while (*content == '\n')
           ++content;
       }
+      int show_think = (qwen38 && o->preserve_thinking) || i > last;
+      st = st || s->failed || qc_buf_puts(b, "<|im_start|>assistant\n") ||
+           (show_think && (qc_buf_puts(b, "<think>\n") ||
+                           qc_buf_puts(b, thought.data ? thought.data : "") ||
+                           qc_buf_puts(b, "\n</think>\n\n"))) ||
+           qc_buf_puts(b, content);
+      const json_t *calls = json_object_get(m, "tool_calls");
+      if (!st && json_is_array(calls) && json_array_size(calls) > 0)
+        st = q35_render_tool_calls(s, b, calls, content[0] != 0, qwen38);
+      st = st || s->failed || qc_buf_puts(b, "<|im_end|>\n");
     }
-    st = st || s->failed || qc_buf_puts(b, "<|im_start|>") ||
-         qc_buf_puts(b, role) || qc_buf_puts(b, "\n") ||
-         (i > last && (qc_buf_puts(b, "<think>\n") ||
-                       qc_buf_puts(b, thought.data ? thought.data : "") ||
-                       qc_buf_puts(b, "\n</think>\n\n"))) ||
-         qc_buf_puts(b, content) || qc_buf_puts(b, "<|im_end|>\n");
     qc_buf_free(&raw);
     qc_buf_free(&text);
     qc_buf_free(&thought);
@@ -154,7 +388,35 @@ static int qwen35_effort(int enable_thinking, const char *effort, int *out,
                          char *error, size_t size) {
   if (enable_thinking < 0 && !effort)
     enable_thinking = 0;
-  return qc_effort(enable_thinking, effort, out, error, size);
+  int level = -1;
+  if (effort) {
+    static const struct { const char *name; int value; } map[] = {
+        {"off", QC_EFFORT_OFF},
+        {"low", QC_EFFORT_LOW},
+        {"medium", QC_EFFORT_MEDIUM},
+        {"high", QC_EFFORT_HIGH},
+        {"xhigh", QC_EFFORT_XHIGH}};
+    for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
+      if (!strcmp(effort, map[i].name))
+        level = map[i].value;
+    if (level < 0)
+      return qc_fail(error, size,
+                     "unsupported reasoning_effort value: '%s', expected one of "
+                     "xhigh, high, medium, low, off",
+                     effort);
+  }
+  if (enable_thinking < 0)
+    *out = level < 0 ? QC_EFFORT_HIGH : level;
+  else if (!enable_thinking && (level < 0 || level == QC_EFFORT_OFF))
+    *out = QC_EFFORT_OFF;
+  else if (enable_thinking && level != QC_EFFORT_OFF)
+    *out = level < 0 ? QC_EFFORT_HIGH : level;
+  else
+    return qc_fail(error, size,
+                   "conflicting thinking settings: enable_thinking=%s "
+                   "reasoning_effort=%s",
+                   enable_thinking ? "True" : "False", effort ? effort : "None");
+  return 0;
 }
 
 static uint32_t qwen35_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
@@ -176,8 +438,10 @@ static int qwen35_render(const qt_tokenizer *t, qc_segments *s,
                          const json_t *messages, const json_t *tools,
                          const qc_options *o, qt_ids *ids, qc_buf *text) {
   qc_buf prompt = {0};
+  uint32_t quirks = qt_quirks(t);
   int st = encode_qwen35(s, messages, tools, o, &prompt,
-                         (qt_quirks(t) & QD_TOK_DUST) != 0) ||
+                         (quirks & QD_TOK_DUST) != 0,
+                         (quirks & QD_TOK_QWEN38_TEMPLATE) != 0) ||
            qc_render_prompt_buf(t, s, &prompt, ids, text);
   qc_buf_free(&prompt);
   return st ? -1 : 0;
