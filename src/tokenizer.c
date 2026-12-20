@@ -151,15 +151,22 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       set_format(t, qd_chat_family_of_config(cfg));
       if (t->format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
         t->quirks |= QD_TOK_DUST;
-      else if (t->format == QT_FORMAT_QWEN35) {
+      else if (t->format == QT_FORMAT_QWEN35 ||
+               t->format == QT_FORMAT_NEMOTRON_H) {
         char tpl_path[4096];
         size_t tpl_bytes = 0;
         snprintf(tpl_path, sizeof tpl_path, "%s/chat_template.jinja", directory);
         char *tpl = read_file(tpl_path, &tpl_bytes);
         if (tpl) {
-          if (tpl_bytes < 65536 &&
-              strstr(tpl, "Reasoning effort is set to xhigh."))
-            t->quirks |= QD_TOK_QWEN38_TEMPLATE;
+          if (tpl_bytes < 65536) {
+            if (t->format == QT_FORMAT_QWEN35 &&
+                strstr(tpl, "Reasoning effort is set to xhigh."))
+              t->quirks |= QD_TOK_QWEN38_TEMPLATE;
+            else if (t->format == QT_FORMAT_NEMOTRON_H &&
+                     strstr(tpl, "render_tool_as_user") &&
+                     strstr(tpl, "truncate_history_thinking if truncate_history_thinking is defined else False"))
+              t->quirks |= QD_TOK_CASCADE3_TEMPLATE;
+          }
           free(tpl);
         }
       }

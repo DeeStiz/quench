@@ -1469,7 +1469,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
                          ? json_object_get(kwargs, "truncate_history_thinking")
                          : NULL;
   int default_preserve = pol->preserves_thinking_by_default ||
-                         (qt_quirks(s->tokenizer) & QD_TOK_QWEN38_TEMPLATE) != 0;
+                         (qt_quirks(s->tokenizer) &
+                          (QD_TOK_QWEN38_TEMPLATE | QD_TOK_CASCADE3_TEMPLATE)) != 0;
   qc_options o = {.generation_prompt = 1,
                   .preserve_thinking = default_preserve
                       ? !json_is_false(preserve)

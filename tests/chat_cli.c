@@ -78,9 +78,11 @@ int main(int argc, char **argv) {
       json_t *et = json_object_get(r, "enable_thinking");
       json_t *pt = json_object_get(r, "preserve_thinking");
       qc_options o = {.generation_prompt = !json_is_false(json_object_get(r, "add_generation_prompt")),
-                      .preserve_thinking = qt_format(t) == QT_FORMAT_NEMOTRON_H
-                                               ? json_is_true(pt)
-                                               : !json_is_false(pt)};
+                      .preserve_thinking =
+                          (qt_format(t) == QT_FORMAT_NEMOTRON_H &&
+                           !(qt_quirks(t) & QD_TOK_CASCADE3_TEMPLATE))
+                              ? json_is_true(pt)
+                              : !json_is_false(pt)};
       qt_ids ids = {0};
       qc_buf text = {0};
       if (qc_effort_for(t, !et || json_is_null(et) ? -1 : json_is_true(et),

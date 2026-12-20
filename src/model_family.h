@@ -51,6 +51,7 @@ enum {
                              // mlx-lm exports): tiktoken.model's piece pattern,
                              // and a piece in the vocabulary is one ID
   QD_TOK_QWEN38_TEMPLATE = 64u, // Qwen3.8 chat_template.jinja on qwen3_5
+  QD_TOK_CASCADE3_TEMPLATE = 128u, // Cascade-3 chat_template.jinja on nemotron_h
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint
