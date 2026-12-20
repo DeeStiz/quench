@@ -32,7 +32,7 @@ assert.equal(ctx.system[0].text.split("keep this rule").length, 2)
 assert.match(ctx.system[0].text, /different this rule/)
 assert.deepEqual(ctx.model, original.model)
 assert.deepEqual(ctx.messages.slice(0,2), original.messages.slice(0,2))
-assert.ok(read(ctx).length < 6000)
+assert.ok(read(ctx).length <= 4000)
 assert.match(read(ctx), /Preview ends here/)
 assert.match(read(ctx), /261: ## Later topic/)
 const after = structuredClone(ctx)
@@ -172,4 +172,39 @@ const middle = prev.messages[4].content[0].result.value
 hooks.context(prev)
 hooks.generate(prev)
 assert.equal(prev.messages[4].content[0].result.value, middle)
+// The preview and its heading index must fit together. Exercise a
+// heading that moves out of the introductory excerpt to make room.
+const list = fixture()
+const many = Array.from({length:300}, (_, i) =>
+  (i+1) + ": " + (i === 25 || i >= 100 ? "## " + "y".repeat(148) : "x".repeat(64)))
+many[100] = "101: ## " + "u".repeat(121) + "🐠" + "v".repeat(22)
+list.messages[2].content[0].result.value = read(list).split("\n")[0] + "\n" + many.join("\n")
+hooks.context(list)
+assert.ok(read(list).length <= 4000)
+assert.ok(read(list).isWellFormed())
+const titles = read(list).split("Later headings:\n")[1].split("\n")
+assert.equal(titles.length, 24)
+assert.match(titles[0], /^26: ## /)
+assert.match(titles[1], /^101: ## /)
+assert.match(titles.at(-1), /^123: ## /)
+const unchanged = structuredClone(list)
+hooks.generate(list)
+assert.deepEqual(list, unchanged)
+const single = fixture()
+single.messages[2].content[0].result.value = read(single).split("\n")[0] + "\n1: " + "x".repeat(11000)
+const tooLong = read(single)
+hooks.context(single)
+assert.equal(read(single), tooLong)
+
+// Short results do not push an otherwise safe large-read total over
+// the threshold. Long reads still suppress references at the boundary.
+const catalog = sample(readPair(doc, body1), readPair(doc, body2),
+  readPair(doc, "v".repeat(134999)), readPair(doc, "w".repeat(4095)))
+hooks.context(catalog)
+assert.match(result(catalog, 1), /identical/)
+const crowded = sample(readPair(doc, body1), readPair(doc, body2),
+  readPair(doc, "v".repeat(135000-4096)), readPair(doc, "w".repeat(4096)))
+const allVisible = structuredClone(crowded.messages)
+hooks.context(crowded)
+assert.deepEqual(crowded.messages, allVisible)
 console.log("Glimmer OpenCode context tests passed")
