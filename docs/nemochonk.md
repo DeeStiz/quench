@@ -1047,7 +1047,7 @@ The converted checkpoint reproduces the study's row to the head's difference (0.
 - **Prefill.** Chunks of up to the chunk size (2,048 by default, from the provider policy), split further at the request's `splits`. Only the last row goes through the readout and the q8g64 head.
 - **Decode.** One token per graph in `NCR_DECODE` mode. Greedy argmax runs on the GPU, and host sampling uses the shared sampler. The stream callback may replace an ID, which is how the tests teacher-force.
 - **Graph variants.** Graphs are saved and replayed with patched parameters (the Qwen3.5 adapter's scheme, up to 64 variants).
-- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. There is no parking, MTP or vision.
+- **Between requests.** Streamed requests can [reuse a prefix](#prefix-reuse). A cold prefill zeroes the GDP state and conv windows, then writes each attention row before reading it. Fixed-ID generation always starts cold. Other conversations can be [parked](#parking) in host memory. There is no MTP or vision.
 - **Scratch.** When the engine opens, it builds the largest graph (one chunk ending at the capacity) without running it. Every later graph runs in those buffers.
 - **Debug taps.** `set_taps` with any layer list records each block's last-row streams and MoE routing into a tap buffer (`tap` returns it); with none, no ops are added. `tools/nemochonk_tap_bisect.py` uses them.
 - **Rollback hooks.** `NCR_CAPTURE` and `ncg_emit_restore` stay in the emitters. The adapter allocates no checkpoints (they point at a dummy buffer) and never runs the hooks. They are untested at the engine level.
@@ -1384,7 +1384,8 @@ Server log before [grouped BF16 sampling](#host-sampling), prompt IDs → first 
 | Starts with the complete live sequence | After the last ID the engine actually consumed. This excludes the final ID it returned, including a stop or cancellation. |
 | Starts with the last prompt but branches inside the reply | At the end of the prompt. The engine restores its GDP state and convolution windows and replays the changed suffix from there. |
 | Equals either of those sequences | Uses the saved logits or greedy choice directly. Sampling begins again with the request's seed and penalties. |
-| Earlier edit, model switch or missing checkpoint | Full prefill. There is no parked history. |
+| Matches a parked conversation further than the live one | Restores it from host memory, then resumes as above. See [parking](#parking). |
+| Earlier edit, model switch or missing checkpoint | Full prefill. |
 | After a prompt stopped between chunks (the client left) | Full prefill. The GDP state had moved past both places, so the engine dropped the history. |
 
 Attention KV and FP8 indexer rows are append-only up to either boundary, so neither is copied. The single host checkpoint adds about 28 MiB at 65,536 positions for the 32 GDP layers, BF16 logits, greedy ID and token history. Its size is independent of the reply length. It is allocated on first use and falls back to a cold prefill if allocation fails.
@@ -1392,6 +1393,10 @@ Attention KV and FP8 indexer rows are append-only up to either boundary, so neit
 - `make nemochonk-prefix-test` checks the state, window and score copies with synthetic host buffers.
 - In an exclusive GPU window, `make nemochonk-prefix-gpu-test` checks every output ID and the final BF16 logits. The converted checkpoint run crosses position 2,048 and covers retries, forks, early stops, cancellation, sampling and invalidation. The first 2,043-ID prompt took 3,450 ms to its first ID. The exact repeat skipped all 2,043 IDs and took 0.45 ms. These are individual engine observations at capacity 4,096 and chunk 512, with no HTTP or tokenization.
 - `tests/nemochonk_server_test.py` checks real HTTP usage. The second turn returned `teal` with 80 IDs reused and a first delta at 0.06 s. A repeated seeded request returned `pong` both times, with 0 of 20 prompt IDs reused and then 20 of 20.
+
+### Parking
+
+With `--park` (server default 8) and `--park-gib`, `src/nemochonk_park.c` copies the live conversation to host memory before a request that shares nothing with it overwrites the device state: every GDP block's state and conv window, the logits, the greedy ID, the attention rows it filled (BF16 K and V, the FP8 indexer key and its scale) and its prompt checkpoint. A later request that reuses more of a parked conversation than of the live one swaps them, then resumes as the table above says (`parked` in the server log). The oldest is dropped first within `--park` and `--park-gib`, and memory pressure frees them ([server](server.md#memory-pressure)). The rolling state is about 28 MiB per conversation, twice with its prompt checkpoint, plus 9,248 bytes per position for the 8 attention blocks (BF16 K and V of one 256-channel head, 128 indexer bytes and a 4-byte scale each). `make nemochonk-park-test` (portable) checks swaps, budgets and shedding with host buffers.
 
 ### Host sampling
 
