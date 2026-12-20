@@ -40,6 +40,12 @@ qwen35-ops-test: build/stage_device.dylib build/stages.metallib
 qwen35-rows-test: build/stage_device.dylib build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_rows_test.py build/stage_device.dylib build/stages.metallib
 
+# The opt-in NVFP4 KV append and attention kernels against a numpy encoder and
+# float64 attention, and chunks against one-row steps (GPU, synthetic).
+.PHONY: qwen35-nvfp4-test
+qwen35-nvfp4-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_nvfp4_test.py build/stage_device.dylib build/stages.metallib
+
 # Whole-model parity on tiny synthetic checkpoints: Quench's outputs (GPU, short,
 # under the GPU guard), then the gates against a float32 oracle (CPU), with the
 # ACE stage heads from the pinned tokenizer (tokenizer files only).

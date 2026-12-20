@@ -67,7 +67,7 @@ Attention caches need no rollback: the next block overwrites the rejected positi
 - NemoChonk switches between dense and sparse attention at the indexer's top-k, and a block stays on one side.
 - Qwen3.5's attention computes each row independently and needs no cap.
 
-**Where copies do not run.** Nemotron-H with NVFP4 KV, Qwen3.5 image prompts, restricted heads, hidden taps, and NemoChonk debug taps decode plainly. Memory: the save buffers, eight logits rows and the per-row argmax are charged to `state` in each `plan_<family>.c` when copies are on. Planner scratch is unchanged.
+**Where copies do not run.** Nemotron-H and Qwen3.5 with NVFP4 KV, Qwen3.5 image prompts, restricted heads, hidden taps, and NemoChonk debug taps decode plainly. Memory: the save buffers, eight logits rows and the per-row argmax are charged to `state` in each `plan_<family>.c` when copies are on. Planner scratch is unchanged.
 
 ### Results (December 19, 2026)
 

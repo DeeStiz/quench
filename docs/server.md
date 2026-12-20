@@ -54,7 +54,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--queue-wait S` | 0 (no limit) | Longest wait in that queue, 0.1–86,400 seconds, before HTTP 503 |
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
 | `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
-| `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 and Gemma 4 use BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
+| `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 takes NVFP4 only as the primary or when named (`NAME=nvfp4`). A server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 with NVFP4 decodes without copies. Gemma 4 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
 | `--metallib PATH` | beside the executable | Metal library |
 

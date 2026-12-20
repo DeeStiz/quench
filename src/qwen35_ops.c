@@ -20,6 +20,8 @@ static const qd_signature q35_signatures[] = {
     {"q35_mrope", 2, BIT(0), 0},
     {"q35_kv_append", 4, BIT(2) | BIT(3), 0},
     {"q35_attention", 4, BIT(3), 0},
+    {"q35_kv_append_q4", 4, BIT(2) | BIT(3), 0},
+    {"q35_attention_q4", 4, BIT(3), 0},
     {"q35_gate_mul", 3, BIT(2), 0},
     {"q35_swiglu", 3, BIT(2), 0},
     {"q35_conv_silu", 4, BIT(2) | BIT(3), 0},
@@ -58,6 +60,7 @@ static const char *const q35_kernels[] = {
     "q35_gdn_scan",      "q35_refiner",       "q35_rmsnorm_f32",
     "q35_add_rmsnorm_f32", "q35_linear_bias_range", "quant_bf16_linear_small",
     "q35_affine_rows_q4", "q35_affine_rows_q8", "q35_linear_rows",
+    "q35_kv_append_q4",  "q35_attention_q4",
 };
 
 int q35_ops_register(void) {
@@ -261,6 +264,22 @@ void q35_op_attention(q35_graph *g, uint32_t q, uint32_t k_cache,
                       uint32_t kv_len) {
   EMIT(g, "q35_attention", B(q, k_cache, v_cache, out),
        B(pos0, rows, cap, heads, kv_heads, D, q35_f32_bits(scale), kv_len),
+       heads, rows, 1, 256);
+}
+
+void q35_op_kv_append_q4(q35_graph *g, uint32_t k, uint32_t v, uint32_t k_cache,
+                         uint32_t v_cache, uint32_t start, uint32_t cap,
+                         uint32_t kv_heads, uint32_t D, uint32_t rows) {
+  EMIT(g, "q35_kv_append_q4", B(k, v, k_cache, v_cache),
+       B(start, cap, kv_heads, D), 2u * kv_heads, rows, 1, 256);
+}
+
+void q35_op_attention_q4(q35_graph *g, uint32_t q, uint32_t k_cache,
+                         uint32_t v_cache, uint32_t out, uint32_t pos0,
+                         uint32_t rows, uint32_t cap, uint32_t heads,
+                         uint32_t kv_heads, float scale) {
+  EMIT(g, "q35_attention_q4", B(q, k_cache, v_cache, out),
+       B(pos0, rows, cap, heads, kv_heads, 256u, q35_f32_bits(scale), 0u),
        heads, rows, 1, 256);
 }
 

@@ -34,7 +34,8 @@ typedef struct {
 
 typedef struct {
   uint32_t conv, rec;      // GatedDeltaNet: BF16 [K - 1, C], F32 [Hv, Dv, Dk]
-  uint32_t k_cache, v_cache; // attention: BF16 [kv_heads, cap, D]
+  uint32_t k_cache, v_cache; // attention: [kv_heads, cap, D] BF16, or NVFP4
+                             // rows of D / 2 + D / 8 bytes (kv_q4)
   // Copy-draft verification (0 when the engine runs without copies): the
   // state before the verify block, and the block's GatedDeltaNet inputs
   // (projected qkv, conv output, a and b rows), so a rollback can rerun the
@@ -50,6 +51,7 @@ struct q35_forward {
   q35_loop loop;
   uint32_t capacity; // positions the attention caches hold
   uint32_t norm_flags;
+  int kv_q4; // NVFP4 attention caches (opt-in; head_dim 256)
 
   q35_matrix embed, head, loop_proj;
   uint32_t norm_f, loop_scale, loop_decay, loop_initial;

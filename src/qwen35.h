@@ -47,6 +47,11 @@ static inline uint32_t q35_value_dim(const q35_config *c) {
 static inline uint32_t q35_conv_dim(const q35_config *c) {
   return 2u * q35_key_dim(c) + q35_value_dim(c);
 }
+// Bytes of one cached key or value row of one KV head: BF16, or an NVFP4
+// row (D / 2 code bytes and D / 16 FP16 scales, src/nvfp4.h).
+static inline uint32_t q35_kv_row_bytes(const q35_config *c, int nvfp4) {
+  return nvfp4 ? c->head_dim / 2u + c->head_dim / 8u : c->head_dim * 2u;
+}
 
 // Read <directory>/config.json (top level or text_config) and check that the
 // kernels support it. Returns 0, or -1 with a message in error.

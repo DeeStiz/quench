@@ -109,9 +109,16 @@ static uint32_t mixer_attention(q35_forward *f, q35_graph *g, uint32_t hn,
     q35_op_rope(g, qn, nh, D, Q, c->rot_dims, start, c->rope_theta, rows);
     q35_op_rope(g, kn, nkv, D, KV, c->rot_dims, start, c->rope_theta, rows);
   }
-  q35_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
-  q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
-                   nkv, D, (float)pow((double)D, -0.5), 0);
+  float scale = (float)pow((double)D, -0.5);
+  if (f->kv_q4) {
+    q35_op_kv_append_q4(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
+    q35_op_attention_q4(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
+                        nkv, scale);
+  } else {
+    q35_op_kv_append(g, kn, v, S->k_cache, S->v_cache, start, cap, nkv, D, rows);
+    q35_op_attention(g, qn, S->k_cache, S->v_cache, att, start, rows, cap, nh,
+                     nkv, D, scale, 0);
+  }
   q35_op_gate_mul(g, att, qp, ga, Q, D, 2 * Q, 2 * D, D, rows);
   q35_matrix_project(g, ga, L->o, r, Q, H, rows, 0, H, 0);
   return r;

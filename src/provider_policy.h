@@ -46,6 +46,9 @@ typedef struct {
   uint8_t prefill_progress_sse;
   qd_media_kind media_kind;
   uint8_t reject_loop_sidecar;
+  // NVFP4 KV only when named for this model (or for the primary): an
+  // unqualified server-wide --kv-cache nvfp4 leaves such an alternate on BF16.
+  uint8_t nvfp4_named_only;
   // Default sampling when neither request nor server CLI overrides:
   float think_temp, think_top_p, think_presence;
   uint32_t think_top_k;

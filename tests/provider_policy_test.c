@@ -55,7 +55,7 @@ int main(void) {
          nh->accepts_truncate_thinking && !nh->preserves_thinking_by_default);
 
   const qd_provider_policy *q35 = qd_provider_policy_for_arch(QD_ARCH_QWEN35);
-  assert(qd_policy_has(q35, QD_CAP_REUSE | QD_CAP_PARK) && !qd_policy_has(q35, QD_CAP_NVFP4) &&
+  assert(qd_policy_has(q35, QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4) && q35->nvfp4_named_only &&
          qd_policy_has(q35, QD_CAP_COPIES) && q35->batch_verify &&
          q35->default_copy_gram == 8 && !q35->default_mtp_depth && !q35->auto_drafts &&
          q35->reject_loop_sidecar && !strcmp(q35->display_name, "Qwen3.5"));

@@ -80,7 +80,8 @@ static const qd_model_family k_families[] = {
         MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
                 {NULL, "qwen3_5_text"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REUSE |
-                        QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES,
+                        QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
+                        QD_CAP_NVFP4,
     },
     {
         .arch = QD_ARCH_GEMMA4,

@@ -19,6 +19,7 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 using namespace metal;
+#include "nvfp4.h"
 
 typedef bfloat B;
 typedef vec<B, 4> B4;
@@ -258,6 +259,109 @@ kernel void q35_attention(device const B *q, device const B *k_cache,
   else
     q35_attend_impl<0>(q, k_cache, v_cache, out, p, g, tid, sg, lane,
                        sm_m, sm_l, sm_acc);
+}
+
+// ---- NVFP4 KV cache (opt-in) ------------------------------------------------
+// The QAT-native NVFP4 E2M1 row of src/nvfp4.h (group 16, FP16 scale amax / 6,
+// D / 2 + D / 8 bytes): word w holds channels 8w..8w+7, low nibble first, and
+// the scales follow the codes. Caches [kv_heads, cap, row bytes].
+//
+// q35_kv_append_q4: as q35_kv_append, quantizing each row (one thread per
+// channel, D <= 256, D % 32 == 0). Grid (2 * kv_heads, rows, 1), width 256.
+kernel void q35_kv_append_q4(device const B *k, device const B *v,
+                             device uchar *k_cache, device uchar *v_cache,
+                             Q35_P, Q35_GROUP, Q35_TID) {
+  uint start = p[0], cap = p[1], kvh = p[2], D = p[3];
+  uint head = g.x % kvh, rb = nvfp4_row_bytes(D);
+  bool key = g.x < kvh;
+  device const B *src = (key ? k : v) + (ulong(g.y) * kvh + head) * D;
+  device uchar *dst = (key ? k_cache : v_cache) +
+                      (ulong(head) * cap + start + g.y) * rb;
+  float x = tid < D ? float(src[tid]) : 0.0f;
+  float a = fabs(x);
+  a = max(a, simd_shuffle_xor(a, 8));
+  a = max(a, simd_shuffle_xor(a, 4));
+  a = max(a, simd_shuffle_xor(a, 2));
+  a = max(a, simd_shuffle_xor(a, 1));
+  float inv = a > 0.0f ? 6.0f / a : 0.0f;
+  uint code = nvfp4_encode(x, inv) << ((tid & 7u) * 4u);
+  code |= simd_shuffle_xor(code, 1);
+  code |= simd_shuffle_xor(code, 2);
+  code |= simd_shuffle_xor(code, 4);
+  if (tid < D && (tid & 7u) == 0u)
+    *(device uint *)(dst + (tid >> 3) * 4u) = code;
+  if (tid < D && (tid & 15u) == 0u)
+    *(device half *)(dst + (D >> 1) + (tid >> 4) * 2u) =
+        half(a > 0.0f ? a * (1.0f / 6.0f) : 0.0f);
+}
+
+// Eight channels 8w..8w+7 of an NVFP4 row, decoded exactly in F32 (the FP4
+// value times the FP16 scale).
+static inline void q35_nvfp4_load8(device const uchar *row, uint w, uint D,
+                                   thread float (&x)[8]) {
+  uint word = *(device const uint *)(row + w * 4u);
+  float s = float(*(device const half *)(row + (D >> 1) + (w >> 1) * 2u));
+  for (uint i = 0; i < 4u; ++i) {
+    half2 pair = NVFP4_PAIR[(word >> (8u * i)) & 255u];
+    x[2u * i] = float(pair.x) * s;
+    x[2u * i + 1u] = float(pair.y) * s;
+  }
+}
+
+// q35_attention_q4: q35_attention<256> over NVFP4 caches, with the same key
+// order, online softmax and eight-way merge; lane l owns channels 8l..8l+7
+// (one code word). Causal only (kv_len 0). p as q35_attention with D == 256.
+// Grid (heads, rows, 1), width 256.
+kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
+                             device const uchar *v_cache, device B *out, Q35_P,
+                             Q35_GROUP, Q35_TID, Q35_SG, Q35_LANE) {
+  threadgroup float sm_m[8], sm_l[8];
+  threadgroup float sm_acc[8][256];
+  const uint D = 256u, rb = nvfp4_row_bytes(256u);
+  uint pos0 = p[0], cap = p[2], heads = p[3], kvh = p[4];
+  float scale = as_type<float>(p[6]);
+  uint head = g.x, row = g.y, kv = head / (heads / kvh);
+  uint keys = pos0 + row + 1u;
+  float qv[8], acc[8], kx[8], vx[8];
+  device const B *qr = q + (ulong(row) * heads + head) * D + lane * 8u;
+  for (uint i = 0; i < 8u; ++i) {
+    qv[i] = float(qr[i]) * scale;
+    acc[i] = 0.0f;
+  }
+  float m = -INFINITY, l = 0.0f;
+  device const uchar *kb = k_cache + ulong(kv) * cap * rb;
+  device const uchar *vb = v_cache + ulong(kv) * cap * rb;
+  for (uint j = sg; j < keys; j += 8u) {
+    q35_nvfp4_load8(kb + ulong(j) * rb, lane, D, kx);
+    float s = 0.0f;
+    for (uint i = 0; i < 8u; ++i)
+      s = fma(qv[i], kx[i], s);
+    s = simd_sum(s);
+    float nm = max(m, s);
+    float f = exp(m - nm), e = exp(s - nm);
+    l = l * f + e;
+    q35_nvfp4_load8(vb + ulong(j) * rb, lane, D, vx);
+    for (uint i = 0; i < 8u; ++i)
+      acc[i] = acc[i] * f + e * vx[i];
+    m = nm;
+  }
+  if (!lane) {
+    sm_m[sg] = m;
+    sm_l[sg] = l;
+  }
+  for (uint i = 0; i < 8u; ++i)
+    sm_acc[sg][lane * 8u + i] = acc[i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float M = -INFINITY;
+  for (uint s = 0; s < 8u; ++s)
+    M = max(M, sm_m[s]);
+  float L = 0.0f;
+  for (uint s = 0; s < 8u; ++s)
+    L += sm_m[s] == -INFINITY ? 0.0f : sm_l[s] * exp(sm_m[s] - M);
+  float o = 0.0f;
+  for (uint s = 0; s < 8u; ++s)
+    o += sm_m[s] == -INFINITY ? 0.0f : sm_acc[s][tid] * exp(sm_m[s] - M);
+  out[(ulong(row) * heads + head) * D + tid] = B(o / L);
 }
 
 // ---- Output gate --------------------------------------------------------------

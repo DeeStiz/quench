@@ -3919,6 +3919,8 @@ int main(int argc, char **argv) {
           return usage_exit(msg);
         }
         slot->cache.kv_cache_q4 = 0;
+      } else if (pol->nvfp4_named_only && i && !specified[CACHE_KV][i]) {
+        slot->cache.kv_cache_q4 = 0;
       }
     }
     if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])

@@ -155,6 +155,7 @@ static int scratch(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   }
   if (!st) {
     f->capacity = o->capacity;
+    f->kv_q4 = o->nvfp4;
     f->io_ids = f->dummy = f->logits = f->pairs = f->token = f->allow = QD_PLAN_HANDLE;
     f->scratch = qd_plan_pool(&w->counter, 0);
     // The whole chunk's graph the engine builds when it opens.
@@ -223,10 +224,16 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
     snprintf(error, size, "%s: incomplete Qwen3.5 text_config", s->directory);
     return -1;
   }
-  uint64_t c = o->capacity, k = o->chunk;
-  uint64_t layer_kv = qd_pg(nkv * c * hd * 2);
+  if (o->nvfp4 && hd != 256) {
+    snprintf(error, size, "%s: NVFP4 KV needs head_dim 256 (this checkpoint has %llu)",
+             s->directory, (unsigned long long)hd);
+    return -1;
+  }
+  // Cached rows (src/qwen35.c alloc_state): BF16, or NVFP4 (D / 2 + D / 8).
+  uint64_t c = o->capacity, k = o->chunk, row = o->nvfp4 ? hd / 2 + hd / 8 : hd * 2;
+  uint64_t layer_kv = qd_pg(nkv * c * row);
   p->kv = 2 * full * layer_kv;
-  p->per_position = 2 * full * nkv * hd * 2;
+  p->per_position = 2 * full * nkv * row;
   p->largest_buffer = qd_max64(p->largest_buffer, layer_kv);
   p->state = linear * (qd_pg((kernel - 1) * (2 * kh * kd + vh * vd) * 2) +
                        qd_pg(vh * vd * kd * 4)) +
@@ -235,8 +242,8 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              (1u << 20);
   // Copied drafts (src/qwen35.c alloc_state): per GatedDeltaNet visit the
   // state before a verify block and the block's qkv, conv, a and b rows;
-  // eight logits rows and the per-row argmax.
-  if (o->copy_gram && o->batch_verify) {
+  // eight logits rows and the per-row argmax. NVFP4 KV decodes plainly.
+  if (o->copy_gram && o->batch_verify && !o->nvfp4) {
     uint64_t cd = 2 * kh * kd + vh * vd, rows = 8;
     p->state += linear * (qd_pg((kernel - 1) * cd * 2) + qd_pg(vh * vd * kd * 4) +
                           2 * qd_pg(rows * cd * 2) + 2 * qd_pg(rows * vh * 2)) +

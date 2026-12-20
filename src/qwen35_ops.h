@@ -113,6 +113,17 @@ void q35_op_attention(q35_graph *g, uint32_t q, uint32_t k_cache,
                       uint32_t rows, uint32_t cap, uint32_t heads,
                       uint32_t kv_heads, uint32_t D, float scale,
                       uint32_t kv_len);
+// NVFP4 caches (src/nvfp4.h rows of D / 2 + D / 8 bytes, [kv_heads, cap,
+// row]): q35_op_kv_append quantizing each row (D <= 256, % 32), and causal
+// q35_op_attention over them for D == 256. Each row is still computed
+// independently of the others, so a chunk gives the bits of one-row steps.
+void q35_op_kv_append_q4(q35_graph *g, uint32_t k, uint32_t v, uint32_t k_cache,
+                         uint32_t v_cache, uint32_t start, uint32_t cap,
+                         uint32_t kv_heads, uint32_t D, uint32_t rows);
+void q35_op_attention_q4(q35_graph *g, uint32_t q, uint32_t k_cache,
+                         uint32_t v_cache, uint32_t out, uint32_t pos0,
+                         uint32_t rows, uint32_t cap, uint32_t heads,
+                         uint32_t kv_heads, float scale);
 void q35_op_gate_mul(q35_graph *g, uint32_t a, uint32_t gate, uint32_t y,
                      uint32_t width, uint32_t D, uint32_t g_row,
                      uint32_t g_head, uint32_t g_off, uint32_t rows);

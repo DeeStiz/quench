@@ -254,6 +254,26 @@ class ServerPlanFlag(unittest.TestCase):
         self.assertIn("at 8192 positions, chunk 2048, KV bf16, drafts copy: fits", r.stderr)
         self.assertIn("memory plan for side: ", r.stderr)
 
+    def test_qwen35_nvfp4_is_named_only(self):
+        # A server-wide --kv-cache nvfp4 (as on the LaunchAgent) leaves a
+        # Qwen3.5 alternate on BF16; naming it, or making it the primary,
+        # selects its opt-in NVFP4 KV.
+        mac = ("--plan", "--plan-memory-gib", 16, "--plan-gpu-family", 10)
+        out, r = self.server(self.nem, "--model-name", "main", "--alt-model", f"side={self.q35}",
+                             "--kv-cache", "nvfp4", *mac)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([m["kv"] for m in out["models"]], ["nvfp4", "bf16"])
+        out, r = self.server(self.nem, "--model-name", "main", "--alt-model", f"side={self.q35}",
+                             "--kv-cache", "nvfp4", "--kv-cache", "side=nvfp4", *mac)
+        self.assertEqual([m["kv"] for m in out["models"]], ["nvfp4", "nvfp4"])
+        out, r = self.server(self.q35, "--kv-cache", "nvfp4", *mac)
+        self.assertEqual((r.returncode, out["models"][0]["kv"]), (0, "nvfp4"), r.stderr)
+        nvfp4 = out["models"][0]
+        out, r = self.server(self.q35, *mac)
+        self.assertEqual(out["models"][0]["kv"], "bf16")
+        self.assertEqual(nvfp4["kv_bytes"] * 16, out["models"][0]["kv_bytes"] * 5)
+        self.assertEqual(nvfp4["scratch"], out["models"][0]["scratch"])
+
     def test_refusals_and_the_override(self):
         mac = ("--plan", "--plan-memory-gib", 4)
         # The default capacity does not fit on 4 GiB: kept, with a warning.

@@ -337,7 +337,8 @@ static int alloc_state(q35_engine *e) {
   uint32_t cap = e->options.capacity, H = c->hidden;
   e->conv_bytes = (uint64_t)(c->conv_kernel - 1) * q35_conv_dim(c) * 2u;
   e->rec_bytes = (uint64_t)c->v_heads * c->v_dim * c->k_dim * 4u;
-  size_t kv = (size_t)c->n_kv * cap * c->head_dim * 2u;
+  uint32_t row = q35_kv_row_bytes(c, e->f.kv_q4);
+  size_t kv = (size_t)c->n_kv * cap * row;
   for (uint32_t v = 0; v < e->f.visit_count; ++v) {
     q35_state *S = &e->f.state[v];
     if (c->kind[e->f.visits[v]] == 'L') {
@@ -385,7 +386,7 @@ static int alloc_state(q35_engine *e) {
   (void)H;
   q35_park_layout layout = {.visits = e->f.visit_count, .logits = e->f.logits,
                              .token = e->f.token, .vocab = c->vocab,
-                             .kv_heads = c->n_kv, .kv_row_bytes = c->head_dim * 2u,
+                             .kv_heads = c->n_kv, .kv_row_bytes = row,
                              .capacity = cap, .conv_bytes = e->conv_bytes,
                              .rec_bytes = e->rec_bytes};
   for (uint32_t v = 0; v < e->f.visit_count; ++v) {
@@ -921,12 +922,12 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
                                  const qd_engine_options *options, char *error,
                                  size_t error_size) {
   // Copied drafts are the only drafts: they need batched verification.
-  if (options->depth || options->dflash_dir || options->vocab_limit || options->kv_cache_q4 ||
+  if (options->depth || options->dflash_dir || options->vocab_limit ||
       !!options->batch_verify != !!options->copy_gram || options->copy_gram > 64 ||
       options->copy_limit > QD_ENGINE_COPY_LIMIT || (!options->copy_gram && options->copy_limit)) {
     fail(error, error_size,
-         "Qwen3.5: MTP, DFlash and quantized KV caches are not implemented; copied "
-         "drafts need batched verification (use --mtp 0 or --copy-drafts)");
+         "Qwen3.5: MTP and DFlash are not implemented; copied drafts need "
+         "batched verification (use --mtp 0 or --copy-drafts)");
     return NULL;
   }
   q35_engine *e = calloc(1, sizeof *e);
@@ -937,7 +938,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->options = *options;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
-  e->copier.gram = options->copy_gram;
+  // Copied drafts verify with BF16 caches only; NVFP4 KV decodes plainly
+  // (as Nemotron-H does).
+  e->copier.gram = options->kv_cache_q4 ? 0 : options->copy_gram;
   e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
   e->f.overlay = overlay;
   e->f.scratch.create = scratch_buffer;
@@ -983,6 +986,12 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     st = fail(e->f.error, sizeof e->f.error, "capacity %u exceeds %u positions",
               e->options.capacity, limit);
   e->f.capacity = e->options.capacity;
+  // NVFP4 attention caches (opt-in): one code word per lane needs D == 256.
+  e->f.kv_q4 = options->kv_cache_q4 != 0;
+  if (!st && e->f.kv_q4 && e->f.c.head_dim != 256)
+    st = fail(e->f.error, sizeof e->f.error,
+              "NVFP4 KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
+              e->f.c.head_dim);
   if (!st) {
     e->f.norm_flags = e->m.offset_norms ? Q35_NORM_OFFSET : 0;
     e->f.visit_count = q35_visits(&e->f.c, &e->f.loop, e->f.visits);
