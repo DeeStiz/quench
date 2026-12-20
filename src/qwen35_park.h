@@ -44,9 +44,12 @@ typedef struct {
   uint64_t conv_bytes, rec_bytes;
 } q35_park_layout;
 
+// turn: where the last prompt's final assistant header starts
+// (qd_engine_request.turn_mark), with turn_mark its rolling state; a later
+// request that re-renders that turn resumes there.
 typedef struct {
-  uint32_t *ids, length, prompt;
-  unsigned char *mark, *packed;
+  uint32_t *ids, length, prompt, turn;
+  unsigned char *mark, *turn_mark, *packed;
   size_t bytes;
 } q35_history;
 
@@ -66,8 +69,8 @@ void q35_park_free(q35_park_store *st);
 // without being tracked). Parked conversations are independent copies.
 void q35_park_clear_live(q35_park_store *st);
 // Called after validating the request. Picks the deepest reusable state for
-// ids[0..count): the live conversation, its mark, a parked conversation or a
-// parked mark, restoring what it needs. r->reused gets the positions to skip
+// ids[0..count): the live conversation, its mark or turn mark, a parked
+// conversation or one of its marks, restoring what it needs. r->reused gets the positions to skip
 // (0: the caller zeros the rolling state), with reuse_source, shared,
 // parked, parked_bytes and park_s. Returns -1 when host memory runs out.
 int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
@@ -76,6 +79,9 @@ int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
 // (skipped when the mark already holds exactly this prompt).
 void q35_park_save_prompt(q35_park_store *st, q35_stage_data_fn data_fn,
                           const uint32_t *ids, uint32_t count, uint32_t reused);
+// During prefill, after the chunk that ends at pos (the request's turn_mark,
+// above the resume point): checkpoint the rolling state there.
+void q35_park_save_turn(q35_park_store *st, q35_stage_data_fn data_fn, uint32_t pos);
 // Record a decoded input after it is queued for the forward step.
 void q35_park_push_live(q35_park_store *st, uint32_t id);
 // Memory pressure (park_shed.h): drop least recent parked conversations,

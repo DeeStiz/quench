@@ -199,11 +199,12 @@ Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel t
 | --- | --- |
 | Starts with the whole live sequence | After the last ID consumed (`live`). Nothing is copied. |
 | Equals the last prompt | The mark, with its logits and greedy ID (`exact`). Sampling redraws from the saved logits. |
-| Leaves the live sequence inside the reply (a re-rendered assistant turn, an edited reply) | The mark, then prefill of the rest (`snapshot`). |
+| Leaves the live sequence inside the reply (an edited reply) | The mark, then prefill of the rest (`snapshot`). |
+| Leaves it inside the generation prompt (the next turn: history drops the empty thinking block) | The turn mark, taken where the final `<|im_start|>assistant` header starts (`snapshot`). The server finds that header in the prompt IDs and passes it as `turn_mark`; prefill splits there, which gives the same IDs as one chunk. |
 | Matches a parked conversation further | Restores it from host memory (`parked`), whole or at its mark, and parks the live one. |
 | Leaves every held sequence inside its prompt, image requests, head restrictions | Full prefill. |
 
-With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its mark: twice the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
+With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
 
 For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 

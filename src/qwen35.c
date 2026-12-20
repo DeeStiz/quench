@@ -499,12 +499,17 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
     reset_state(e);
     r->reset_s = now() - t;
   }
+  // Checkpoint where the final assistant turn starts (q->turn_mark). Qwen3.5
+  // prefill gives the same IDs for any chunk boundaries.
+  uint32_t turn = e->reusing && q->turn_mark > e->pos && q->turn_mark < count ? q->turn_mark : 0;
   uint32_t n = 0, chunk = e->options.chunk;
   for (uint32_t i = e->pos; i < count;) {
     uint32_t end = i + chunk < count ? i + chunk : count;
     for (uint32_t s = 0; s < split_count; ++s)
       if (splits[s] > i && splits[s] < end)
         end = splits[s];
+    if (turn > i && turn < end)
+      end = turn;
     e->chunks[n++] = end - i;
     i = end;
   }
@@ -517,6 +522,8 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
       return -1;
     e->chunk_s[i] = now() - tc;
     done += e->chunks[i];
+    if (turn && done == turn)
+      q35_park_save_turn(&e->park, stage_data, turn);
     if (i + 1 < n && q && q->prefill_progress &&
         q->prefill_progress(q->context, done, count)) {
       r->chunks = i + 1;

@@ -167,6 +167,32 @@ int main(void) {
   assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.shared == 5);
   q35_park_free(&st);
 
+  // Turn marks: a request that re-renders the final assistant turn (history
+  // drops the generation prompt's thinking block) resumes at its header.
+  q35_park_init(&st, &L, 2, 1u << 20);
+  uint32_t t1[8] = {1, 2, 3, 4, 50, 51, 52, 53}; // header at 4, then 51..53
+  resume(&st, t1, 8);
+  fill_rolling(0x11);
+  q35_park_save_turn(&st, mock_data, 4); // prefill split at the header
+  fill_rolling(0x12);
+  q35_park_save_prompt(&st, mock_data, t1, 8, 0);
+  q35_park_push_live(&st, 60);
+  fill_rolling(0x13);
+  uint32_t t2[9] = {1, 2, 3, 4, 50, 61, 62, 63, 64}; // re-rendered turn
+  r = resume(&st, t2, 9);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_SNAPSHOT && rolling_is(0x11));
+  assert(!st.live.prompt && st.live.turn == 4 && st.live.length == 4);
+  q35_park_save_turn(&st, mock_data, 7);
+  q35_park_save_prompt(&st, mock_data, t2, 9, 4);
+  // Parked with both marks; the turn mark comes back with it.
+  uint32_t other[3] = {90, 91, 92};
+  r = resume(&st, other, 3);
+  assert(r.parked == 1 && st.parked[0].turn == 7 && st.parked[0].turn_mark);
+  uint32_t t3[10] = {1, 2, 3, 4, 50, 61, 62, 70, 71, 72};
+  r = resume(&st, t3, 10);
+  assert(r.reused == 7 && r.reuse_source == QD_REUSE_PARKED);
+  q35_park_free(&st);
+
   // Budgets: a conversation larger than park_bytes is dropped, not parked;
   // park_count bounds the list, oldest first out.
   q35_park_init(&st, &L, 4, 64);

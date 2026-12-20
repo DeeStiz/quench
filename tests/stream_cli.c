@@ -7,7 +7,8 @@
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
 //   Add "measure": true for thermal endpoints, process peak and GPU decode time.
-//   Add "logits": true to return the last BF16 row as hex words.
+//   Add "logits": true to return the last BF16 row as hex words, and
+//   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
 //   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
 //   {"close": true}
@@ -171,6 +172,7 @@ int main(void) {
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .reuse = json_is_true(json_object_get(c, "reuse")),
           .early_mark = json_is_true(json_object_get(c, "early_mark")),
+          .turn_mark = (uint32_t)json_integer_value(json_object_get(c, "turn_mark")),
           .splits = split, .split_count = splits};
       s.cancel_at = (uint32_t)json_integer_value(json_object_get(c, "cancel_at"));
       if (s.cancel_at || json_is_true(json_object_get(c, "progress"))) {

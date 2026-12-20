@@ -166,6 +166,11 @@ typedef struct {
   void *context;
   int reuse;
   int early_mark; // optional first prompt checkpoint below the regular interval
+  // With reuse, where the final assistant turn's header starts (0: unknown).
+  // A later request re-renders that turn differently (templates drop
+  // reasoning and the empty thinking block from history), so an adapter
+  // whose state has no random access (Qwen3.5) checkpoints there.
+  uint32_t turn_mark;
   const uint32_t *splits;
   uint32_t split_count;
   const qd_engine_sampling *sampling;

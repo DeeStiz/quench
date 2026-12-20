@@ -52,6 +52,7 @@ static void transfer_state(const q35_park_store *st, q35_stage_data_fn data_fn,
 static void discard(q35_history *h) {
   free(h->packed);
   free(h->mark);
+  free(h->turn_mark);
   free(h->ids);
   *h = (q35_history){0};
 }
@@ -72,7 +73,8 @@ static void park_live(q35_park_store *st, q35_stage_data_fn data_fn) {
   q35_history *h = &st->live;
   size_t packed = st->rolling_bytes + st->kv_bytes_per_row * h->length;
   int mark = h->mark && h->prompt && h->prompt <= h->length;
-  size_t bytes = packed + (mark ? st->rolling_bytes : 0) + (size_t)h->length * sizeof(uint32_t);
+  int turn = h->turn_mark && h->turn && h->turn <= h->length;
+  size_t bytes = packed + (mark + turn) * st->rolling_bytes + (size_t)h->length * sizeof(uint32_t);
   if (!h->length || !st->park_count || bytes > st->park_bytes) {
     h->length = h->prompt = 0;
     return;
@@ -94,6 +96,11 @@ static void park_live(q35_park_store *st, q35_stage_data_fn data_fn) {
     h->mark = NULL;
     h->prompt = 0;
   }
+  if (!turn) {
+    free(h->turn_mark);
+    h->turn_mark = NULL;
+    h->turn = 0;
+  }
   uint32_t *ids = realloc(h->ids, (size_t)h->length * sizeof *ids);
   if (ids)
     h->ids = ids;
@@ -114,7 +121,9 @@ static uint32_t matched(const q35_history *h, const uint32_t *ids, uint32_t coun
     r->shared = i;
   if (h->length && i == h->length)
     return i;
-  return h->prompt && h->mark && i >= h->prompt ? h->prompt : 0;
+  if (h->prompt && h->mark && i >= h->prompt)
+    return h->prompt;
+  return h->turn && h->turn_mark && i >= h->turn ? h->turn : 0;
 }
 
 void q35_park_init(q35_park_store *st, const q35_park_layout *layout,
@@ -139,7 +148,7 @@ void q35_park_free(q35_park_store *st) {
 }
 
 void q35_park_clear_live(q35_park_store *st) {
-  st->live.prompt = st->live.length = 0;
+  st->live.prompt = st->live.length = st->live.turn = 0;
 }
 
 int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
@@ -178,9 +187,13 @@ int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
                                           : QD_REUSE_SNAPSHOT;
   }
   if (best && best < h->length)
-    transfer_state(st, data_fn, h->mark, 0, 1);
+    transfer_state(st, data_fn, best == h->prompt ? h->mark : h->turn_mark, 0, 1);
   if (best < h->length)
     h->length = best; // the live IDs past the resume point are stale
+  if (best < h->prompt)
+    h->prompt = 0;
+  if (best < h->turn)
+    h->turn = 0;
   if (!h->ids)
     h->ids = malloc((size_t)st->l.capacity * sizeof(uint32_t));
   if (!h->mark)
@@ -202,6 +215,14 @@ void q35_park_save_prompt(q35_park_store *st, q35_stage_data_fn data_fn,
   if (h->prompt != count || reused != count)
     transfer_state(st, data_fn, h->mark, 0, 0);
   h->prompt = h->length = count;
+}
+
+void q35_park_save_turn(q35_park_store *st, q35_stage_data_fn data_fn, uint32_t pos) {
+  q35_history *h = &st->live;
+  if (!h->turn_mark && !(h->turn_mark = malloc(st->rolling_bytes)))
+    return; // the turn mark is optional
+  transfer_state(st, data_fn, h->turn_mark, 0, 0);
+  h->turn = pos;
 }
 
 void q35_park_push_live(q35_park_store *st, uint32_t id) {
