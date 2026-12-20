@@ -2,7 +2,7 @@
 
 Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
 
-[Current status](docs/current-status.md) · [Experiment decisions](docs/experiments.md) · [Modular layout](docs/runtime.md#modular-architecture) · [Supported models](docs/runtime.md#running-a-model) · [Gemma 4](docs/google-models.md) · [Mistral 5 NemoChonk](docs/nemochonk.md) · [Muse Glimmer 1.5](docs/muse-glimmer.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
+[Current status](docs/current-status.md) · [Docs index](docs/README.md) · [Experiment decisions](docs/experiments.md) · [Modular layout](docs/runtime.md#modular-architecture) · [Supported models](docs/runtime.md#running-a-model) · [Gemma 4](docs/google-models.md) · [Mistral 5 NemoChonk](docs/nemochonk.md) · [Muse Glimmer 1.5](docs/muse-glimmer.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
 
 | Task | Entry point | Scope |
 | --- | --- | --- |
@@ -93,6 +93,7 @@ set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
 
 | Document | Covers |
 | --- | --- |
+| [Docs index](docs/README.md) | Complete index separating living guides from historical stage gates |
 | [Current status](docs/current-status.md) | What runs, how correctness is checked, measured performance, next steps |
 | [Supported models and runtime design](docs/runtime.md) | Canonical compatibility matrix, modular architecture, hardware scope, planned features |
 | [Adding a model](docs/adding-a-model.md) | Family registry, engine adapter, chat, tokenizer, policy and planner checklist |
@@ -122,12 +123,12 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 
 - Extend [Gemma 4 validation](docs/google-models.md) to longer tool conversations, more media and matched copy-on/off timings before claiming broad greedy parity or throughput.
 - For Qwen4, use the [per-dispatch trace](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts, measure scratch at full 64K/128K contexts, and wire Qwen4 scratch directly to its graph builder ([memory planning](docs/memory-planning.md)).
-- [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal): add a prompt that exercises key selection where sparse and dense attention differ, a GEMM prefill path for projections, and MTP.
+- [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal): add a prompt that exercises key selection where sparse and dense attention differ, evaluate matrix-unit GEMM tiles against the [many-row projection kernels](docs/experiments.md#december-19-2026-projections-with-the-row-kernels-bits) on near ties, and add MTP.
 - [Qwen3-TTS](docs/qwen3-tts.md) and [speech](docs/speech.md#removing-onnx-runtime): port Qwen3-ASR to Metal, decide whether Qwen3-TTS retires Supertonic, and add Qwen3-TTS 0.6B, CustomVoice, clip-plus-transcript cloning and streaming audio.
 - Use the [speedup candidates](docs/speedup-candidates.md) to choose the next comparison. For Glimmer, start with [prompt reuse on long histories](docs/muse-glimmer-engines.md#keeping-long-histories-stable) and the [precision results](docs/muse-glimmer-engines.md#int8-prefill-quality).
 - Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
-- Wire standalone `src/park_store.c` into the five adapter parkers with GPU parity/restart tests, extract `qd_turn_state` for deterministic preemption ([server](docs/server.md#not-yet-interrupting-a-running-generation)), run live GPU checks for `POST /v1/messages` (and rebuild/restart any running server), standardize the lane `.dylib` ABI, and refresh the [memory-planning calibration table](docs/memory-planning.md#calibration-m5-max-48-gib-december-16-2026).
-- Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), split `docs/nemochonk.md` / `docs/server.md` with a `docs/README.md` index and link check, and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
+- Wire standalone `src/park_store.c` (used by opt-in Glimmer restart checkpoints) into the six remaining adapter parkers with GPU parity/restart tests, extract `qd_turn_state` for deterministic preemption ([server](docs/server.md#not-yet-interrupting-a-running-generation)), run live GPU checks for `POST /v1/messages` (and rebuild/restart any running server), and refresh the [memory-planning calibration table](docs/memory-planning.md#calibration-m5-max-48-gib-december-16-2026).
+- Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), split `docs/nemochonk.md` / `docs/server.md` and add a portable markdown link/anchor check, and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
 
 ## Naming and release
 

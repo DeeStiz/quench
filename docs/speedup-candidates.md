@@ -1,6 +1,6 @@
 # Speedup candidates
 
-December 19, 2026 · Glimmer measurements through [#291](https://github.com/DeeStiz/quench/pull/291) and follow-up experiments
+December 20, 2026 · Glimmer measurements through [#291](https://github.com/DeeStiz/quench/pull/291) and follow-up experiments through [#300](experiments.md#december-20-2026-nemochonk-exact-conversation-reuse)
 
 The original estimates used the reports through [#283](https://github.com/DeeStiz/quench/pull/283). The Glimmer rows now include follow-up measurements on the 48 GiB M5 Max. Check [experiment decisions](experiments.md) before starting a trial and follow [benchmark acceptance](benchmarks.md#how-to-claim-a-result) when measuring it.
 
@@ -39,7 +39,7 @@ The original estimates used the reports through [#283](https://github.com/DeeSti
 | O1 | NemoChonk prefill through a matrix product | The GDP and attention projections now take the [many-row kernels](experiments.md#december-19-2026-projections-with-the-row-kernels-bits) at 8 rows or more, with unchanged bits. Prefill on the 3,000-ID fixture went from 429 to 796 IDs/s. Matrix-unit tiles reached 1,836 IDs/s but changed output ID 15. | Most of the remaining prefill gap. | Only with matching output IDs. Check a near tie against `tools/nemochonk_reference.py` before accepting a rounding change. |
 | O2 | NemoChonk decode variance | A rerun decoded at 63–66 IDs/s. The 34–37 IDs/s recorded at merge were not reproduced and the cause was not found ([status](current-status.md#december-17-changes)). | None directly. An unexplained 2× swing can hide or fake any later result on this adapter. | Record thermal state, pressure, page-ins and file residency around five fresh launches. |
 | O3 | The gap between opening an engine and switching over HTTP | `qd_engine_open` takes 0.50 s on the BF16 Qwen4 primary with a warm file cache ([starting a model](engine-audit.md#starting-a-model)). A switch takes 4.65–5.47 s ([explicit selection](adapter-qualification.md#explicit-model-selection)), and Glimmer's prewarm alone took 3.41 s of a 4.1 s boot ([HTTP smoke test](muse-glimmer.md#live-quench-server-http-smoke-test)). Read-ahead and parallel page touches were [dropped](adapter-qualification.md#switching-costs). | Up to a few seconds per switch if prewarm or page-in dominates. Matters more now that [model discovery](server.md) makes switching routine. | Time each phase of one switch: close, tokenizer, map, bind, prewarm, residency, first chunk. Record page-ins. |
-| O4 | Copied drafts for Nemotron-H and Qwen3.5. **Done:** [hybrid recurrent adapters](copy-drafts.md#hybrid-recurrent-adapters), including NemoChonk | Neither drafts ([supported models](runtime.md#running-a-model)). Copies took Qwen4 from 124.6 to 481–486 IDs/s on repeated text and did nothing for novel text ([how many IDs to copy](engine-audit.md#how-many-ids-to-copy)). Dust 9B writes repetitive Sand3D Python. | Large on repetitive output. None elsewhere. | Port the eight-ID match with a multi-row verifier and require the plain greedy IDs on every prompt, including one with novel text. |
+| O4 | Copied drafts for Nemotron-H, Qwen3.5 and NemoChonk. **Done:** [hybrid recurrent adapters](copy-drafts.md#hybrid-recurrent-adapters) (#297) | Copies took Qwen4 from 124.6 to 481–486 IDs/s on repeated text and did nothing for novel text ([how many IDs to copy](engine-audit.md#how-many-ids-to-copy)). Now enabled by default (`copy_gram = 8`) on Nemotron-H, Qwen3.5 and NemoChonk (repeat +114–195%; novel doc +7.8–12.5%, Sabi −3.0%). | Large on repetitive output. | Complete. Disable per request (`copy_gram` 0) on novel-only Sabi workloads if needed. |
 | O5 | NVFP4 KV for Qwen3.5 full-attention layers | Shipped opt-in ([experiment](experiments.md#december-20-2026-qwen35-nvfp4-kv-and-decode-after-many-row-prefill)): `--kv-cache nvfp4` keeps 160-byte rows, 31% of BF16 (10 KiB per position for 4B and Dust, against 32 KiB). On 4B it saved 741 MB at 32,768 IDs. Divergences from BF16 were near ties. Decode speed did not change at 4,096 or 32,768 IDs. | Memory only. Attention is latency-bound, so fewer bytes did not speed up decode. | Done. A faster decode would need a split-key attention kernel first. |
 
 ## Smaller leads
@@ -56,7 +56,7 @@ The original estimates used the reports through [#283](https://github.com/DeeSti
 3. **G5** is available for restart workloads. Check the [storage requirements](muse-glimmer.md#restart-checkpoints) before enabling it.
 4. **O1** when NemoChonk is next worked on, after O2 explains the variance.
 5. **G2** needs separate quality and timing checks. Treat it as a precision change.
-6. Leave Q4, O3 and O4 until a workload needs them.
+6. Leave Q4 and O3 until a workload needs them. O4 and O5 are complete.
 
 ## Not candidates
 
