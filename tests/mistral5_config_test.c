@@ -559,7 +559,7 @@ static void converted_checks(const char *base) {
     fprintf(stderr, "converted plan: %s\n", error);
     exit(1);
   }
-  assert(p.weights && !p.weight_copies && !p.draft_weights && !strcmp(p.drafts, "none"));
+  assert(p.weights && !p.weight_copies && !p.draft_weights && !strcmp(p.drafts, "copy"));
   // The trunk's bytes; each mapping covers whole 16 KiB pages from the page
   // its first tensor starts in.
   uint64_t trunk = m.total - m.bytes[M5_BYTES_MTP];
@@ -819,7 +819,7 @@ int main(int argc, char **argv) {
   assert(stored.kv >= (uint64_t)4096 * (st.index_per_position + 2 * 32 * 2));
   o.requant = (qd_plan_requant){2.5, 4, 1, 1};
   assert(!qd_plan_eval(pc, &o, &req, error, sizeof error));
-  assert(!req.draft_weights && req.weights < stored.weights && !strcmp(req.drafts, "none"));
+  assert(!req.draft_weights && req.weights < stored.weights && !strcmp(req.drafts, "copy"));
   o.requant = (qd_plan_requant){0};
   o.mtp_depth = 1;
   assert(qd_plan_eval(pc, &o, &req, error, sizeof error) && strstr(error, "MTP"));

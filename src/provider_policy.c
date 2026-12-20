@@ -72,6 +72,9 @@ static const qd_provider_policy k_policies[] = {
         .default_chunk = 2048,
         .default_capacity = 65536,
         .prefill_progress_sse = 1,
+        // Copied drafts (BF16 KV only; NVFP4 KV decodes plainly).
+        .default_copy_gram = 8,
+        .batch_verify = 1,
         .accepts_truncate_thinking = 1,
         .think_temp = 0.0f,
         .think_top_p = 0.95f,
@@ -89,6 +92,9 @@ static const qd_provider_policy k_policies[] = {
         .default_chunk = 2048,
         .default_capacity = 65536,
         .prefill_progress_sse = 1,
+        // Copied drafts on text requests (image prompts decode plainly).
+        .default_copy_gram = 8,
+        .batch_verify = 1,
         .accepts_truncate_thinking = 1,
         .reject_loop_sidecar = 1,
         .think_temp = 0.0f,
@@ -124,7 +130,8 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         // The converted checkpoint's text engine (src/nemochonk.c) keeps
-        // one live prefix and its prompt snapshot. No drafts or parking.
+        // one live prefix and its prompt snapshot. Copied drafts only; no
+        // MTP or parking.
         // Effort names follow the server's mapping (minimal ->
         // low, medium -> high, max -> xhigh, which the chat format writes as
         // "max"); "none" and enable_thinking=false are refused (the model
@@ -136,6 +143,8 @@ static const qd_provider_policy k_policies[] = {
         .default_chunk = 2048,
         .default_capacity = 65536,
         .prefill_progress_sse = 1,
+        .default_copy_gram = 8,
+        .batch_verify = 1,
         .preserves_thinking_by_default = 1,
         .think_temp = 0.7f,
         .think_top_p = 0.95f,

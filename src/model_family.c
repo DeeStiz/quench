@@ -70,7 +70,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Nemotron-H",
         MATCHES({"nemotron_h", NULL}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
-                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4,
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_NEMOTRON_H,
     },
     {
@@ -80,7 +80,7 @@ static const qd_model_family k_families[] = {
         MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
                 {NULL, "qwen3_5_text"}),
         .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_IMAGE |
-                        QD_CAP_LOOP_DEPTH,
+                        QD_CAP_LOOP_DEPTH | QD_CAP_COPIES,
     },
     {
         .arch = QD_ARCH_GEMMA4,
@@ -101,7 +101,7 @@ static const qd_model_family k_families[] = {
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },

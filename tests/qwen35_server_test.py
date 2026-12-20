@@ -15,7 +15,8 @@ def check(base):
     with urlopen(base + "/models", timeout=5) as response:
         info = json.load(response)["data"][0]["quench"]
     assert info["architecture"] == "qwen3_5" and info["kv_cache"] == "bf16", info
-    assert set(info["capabilities"]) == {"chat", "sampling"}, info
+    assert set(info["capabilities"]) == {"chat", "sampling", "copies"}, info
+    assert info["draft_mode"] == "copy", info
     body = dict(messages=[dict(role="user", content="Say hello")], max_tokens=5, temperature=0)
     for request in (body, dict(body, enable_thinking=True, stream=True),
                     dict(body, seed=123, temperature=0.7)):
