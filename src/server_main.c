@@ -1465,8 +1465,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
   json_t *truncate = pol->accepts_truncate_thinking
                          ? json_object_get(kwargs, "truncate_history_thinking")
                          : NULL;
+  int default_preserve = pol->preserves_thinking_by_default ||
+                         (qt_quirks(s->tokenizer) & QD_TOK_QWEN38_TEMPLATE) != 0;
   qc_options o = {.generation_prompt = 1,
-                  .preserve_thinking = pol->preserves_thinking_by_default
+                  .preserve_thinking = default_preserve
                       ? !json_is_false(preserve)
                       : (json_is_boolean(truncate) ? json_is_false(truncate)
                                                    : json_is_true(preserve))};
@@ -2864,13 +2866,16 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
           (flags & media_caps);
   // Match the tokenizer even for a renamed, text-only Dust checkpoint.
   // Its fixed single-turn protocol cannot handle OpenCode conversations.
-  if (opencode && m->arch == QD_ARCH_QWEN35) {
+  if (m->arch == QD_ARCH_QWEN35) {
     int consolidated;
     json_t *config = qd_load_model_config(m->dir, &consolidated, NULL, 0);
     int dust = qd_is_dust(config, m->dir);
     json_decref(config);
-    if (dust)
-      return NULL;
+    if (dust) {
+      if (opencode)
+        return NULL;
+      flags &= ~QD_CAP_TOOLS;
+    }
   }
   if (opencode)
     return qs_opencode_model(m->name, m->cache.capacity, flags);

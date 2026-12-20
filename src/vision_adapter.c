@@ -51,7 +51,7 @@ static int qwen35(json_t *j, qv_connector *c) {
   if (!qwen_config(j, c))
     return 0;
   if (c->width == 1152 && c->depth == 27 && c->head == 72 &&
-      c->out == 4096 && c->ff == 4304)
+      (c->out == 4096 || c->out == 5120) && c->ff == 4304)
     return 1;
   return c->head == 64 && c->ff == 4 * c->width &&
          ((c->width == 768 && c->depth == 12 && c->out == 1024) ||
