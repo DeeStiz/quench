@@ -4,13 +4,16 @@ from pathlib import Path
 import subprocess
 import sys
 
-from jinja2 import Template
+from jinja2 import Environment
 from tokenizers import Tokenizer
 
 model = Path(sys.argv[1])
 tpl_text = (model / "chat_template.jinja").read_text()
 is_qwen38 = "Reasoning effort is set to xhigh." in tpl_text
-template = Template(tpl_text)
+# Match Transformers' tojson filter, including key order and literal Unicode.
+env = Environment()
+env.filters["tojson"] = lambda value: json.dumps(value, ensure_ascii=False)
+template = env.from_string(tpl_text)
 tokenizer = Tokenizer.from_file(str(model / "tokenizer.json"))
 
 user = dict(role="user", content="  What's 2 + 2?  ")
