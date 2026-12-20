@@ -4,8 +4,10 @@
 // qd_qwen35_adapter_ops over the shared Metal 4 runtime (stage_device.m),
 // the barrier planner (decode_graph.c) and the op helpers in qwen35_ops.c.
 //
-// First milestone: fixed-ID greedy generation, plain decoding. Each request
-// starts from zeroed state; no prefix reuse, parking or drafts yet.
+// Fixed-ID requests start from zeroed state. Streamed requests can reuse the
+// live conversation or its prompt snapshot and restore a byte-budgeted
+// parked conversation (src/qwen35_park.c); image requests, head
+// restrictions and taps run without reuse.
 // The adapter either owns the stage device (open: stage_open ... stage_close)
 // or borrows a stage session another host opened (open_in_session,
 // stage_session.h): then each submission runs only the ops it appended after
@@ -25,6 +27,7 @@
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "qwen35_forward.h"
+#include "qwen35_park.h"
 #include "stage_device.h"
 
 #include <errno.h>
@@ -56,6 +59,8 @@ typedef struct {
   uint64_t conv_bytes, rec_bytes;
   uint32_t pos;
   uint32_t tap_rows; // rows the taps hold
+  q35_park_store park;
+  int reusing; // the current request tracks the live conversation
 
   // Copied drafts (options.copy_gram): the proposer, the prompt and
   // consumed IDs it searches, and the logits row the last step left current.
@@ -378,6 +383,18 @@ static int alloc_state(q35_engine *e) {
       !(e->f.allow = zero_buf(e, (size_t)(c->vocab + 31) / 32 * 4u)))
     return -1;
   (void)H;
+  q35_park_layout layout = {.visits = e->f.visit_count, .logits = e->f.logits,
+                             .token = e->f.token, .vocab = c->vocab,
+                             .kv_heads = c->n_kv, .kv_row_bytes = c->head_dim * 2u,
+                             .capacity = cap, .conv_bytes = e->conv_bytes,
+                             .rec_bytes = e->rec_bytes};
+  for (uint32_t v = 0; v < e->f.visit_count; ++v) {
+    const q35_state *S = &e->f.state[v];
+    layout.state[v] = c->kind[e->f.visits[v]] == 'L'
+                          ? (q35_park_state){'L', S->conv, S->rec}
+                          : (q35_park_state){'A', S->k_cache, S->v_cache};
+  }
+  q35_park_init(&e->park, &layout, e->options.park_count, e->options.park_bytes);
   e->ops = calloc(Q35_MAX_OPS, sizeof *e->ops);
   e->chunks = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunks);
   e->chunk_s = malloc((QD_POSITION_LIMIT + 1u) * sizeof *e->chunk_s);
@@ -459,16 +476,31 @@ static int check_request(q35_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
-// Every request starts from a cleared state, so a cancellation (return 1
-// from q->prefill_progress at a chunk boundary) leaves nothing to undo.
+// Only prefill the unmatched suffix (q35_park_resume). Forced boundaries
+// let tests compare against a fresh request with exactly the same prefill
+// arithmetic. Returns 1 when q->prefill_progress cancels at a chunk
+// boundary: the live conversation no longer matches the advanced rolling
+// state and is dropped. Parked conversations are independent copies.
 static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
                    const uint32_t *splits, uint32_t split_count, uint32_t *first,
                    const qd_engine_request *q, qd_engine_result *r) {
-  double t = now();
-  reset_state(e);
-  r->reset_s = now() - t;
+  // Image rows are not ID addressable; a head restriction changes the saved
+  // top ID and taps describe the last forward.
+  e->reusing = q && q->reuse && !q->vision && !e->f.restricted && !e->f.tap_count;
+  if (e->reusing) {
+    if (q35_park_resume(&e->park, stage_data, ids, count, r))
+      return fail(e->f.error, sizeof e->f.error, "cannot allocate Qwen3.5 prompt snapshot");
+    e->pos = r->reused;
+  } else {
+    q35_park_clear_live(&e->park);
+  }
+  if (!r->reused) {
+    double t = now();
+    reset_state(e);
+    r->reset_s = now() - t;
+  }
   uint32_t n = 0, chunk = e->options.chunk;
-  for (uint32_t i = 0; i < count;) {
+  for (uint32_t i = e->pos; i < count;) {
     uint32_t end = i + chunk < count ? i + chunk : count;
     for (uint32_t s = 0; s < split_count; ++s)
       if (splits[s] > i && splits[s] < end)
@@ -477,7 +509,9 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
     i = end;
   }
   r->chunks = n;
-  for (uint32_t i = 0, done = 0; i < n; ++i) {
+  if (!n)
+    *first = *(const uint32_t *)stage_data(e->f.token);
+  for (uint32_t i = 0, done = e->pos; i < n; ++i) {
     double tc = now();
     if (run_rows(e, ids + done, e->chunks[i], i + 1 == n, first))
       return -1;
@@ -487,10 +521,14 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
         q->prefill_progress(q->context, done, count)) {
       r->chunks = i + 1;
       r->chunk_seconds = e->chunk_s;
+      q35_park_clear_live(&e->park);
+      e->reusing = 0;
       return 1;
     }
   }
   r->chunk_seconds = e->chunk_s;
+  if (e->reusing)
+    q35_park_save_prompt(&e->park, stage_data, ids, count, r->reused);
   return 0;
 }
 
@@ -748,6 +786,8 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       return fail(e->f.error, sizeof e->f.error, "replacement token outside vocabulary");
     if (sample)
       qs_record(e->sampler, id);
+    if (e->reusing)
+      q35_park_push_live(&e->park, id);
     if (run_rows(e, &id, 1, 1, &id))
       return -1;
   }
@@ -851,6 +891,7 @@ static void q35_close(qd_adapter *a) {
     return;
   qs_close(e->sampler);
   free(e->history);
+  q35_park_free(&e->park);
   if (e->session)
     qd_stage_session_return(e->session);
   else if (e->opened)
@@ -1010,6 +1051,10 @@ static const char *q35_draft_mode(const qd_adapter *a) {
   return ((const q35_engine *)a)->copier.gram ? "copy" : "plain";
 }
 
+static uint32_t q35_shed(qd_adapter *a, int level, uint64_t *freed) {
+  return q35_park_shed(&((q35_engine *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_qwen35_adapter_ops = {
     .arch = QD_ARCH_QWEN35,
     .name = "qwen3_5",
@@ -1027,4 +1072,5 @@ const qd_adapter_ops qd_qwen35_adapter_ops = {
     .logits = q35_logits,
     .logical_layers = q35_logical_layers,
     .open_in_session = q35_open_in_session,
+    .shed_parked = q35_shed,
 };

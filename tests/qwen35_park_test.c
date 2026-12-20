@@ -1,0 +1,214 @@
+// Pure-CPU unit tests for src/qwen35_park.c: live reuse, prompt marks,
+// bounded parking with marks, and memory-pressure shedding.
+#include "../src/qwen35_park.h"
+#include "../src/park_shed.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *g_bufs[32];
+static void *mock_data(unsigned idx) { return g_bufs[idx]; }
+
+enum { CAP = 16, VOCAB = 16, KV_HEADS = 2, ROW = 8, CONV = 24, REC = 32 };
+static q35_park_layout L;
+
+static void fill_rolling(uint8_t v) {
+  for (uint32_t i = 0; i < L.visits; ++i)
+    if (L.state[i].kind == 'L') {
+      memset(g_bufs[L.state[i].a], v, CONV);
+      memset(g_bufs[L.state[i].b], v + 1, REC);
+    }
+  memset(g_bufs[L.logits], v + 2, VOCAB * 2);
+  *(uint32_t *)g_bufs[L.token] = v;
+}
+
+static int rolling_is(uint8_t v) {
+  for (uint32_t i = 0; i < L.visits; ++i)
+    if (L.state[i].kind == 'L') {
+      const uint8_t *c = g_bufs[L.state[i].a], *r = g_bufs[L.state[i].b];
+      for (int j = 0; j < CONV; ++j)
+        if (c[j] != v)
+          return 0;
+      for (int j = 0; j < REC; ++j)
+        if (r[j] != (uint8_t)(v + 1))
+          return 0;
+    }
+  return ((const uint8_t *)g_bufs[L.logits])[VOCAB * 2 - 1] == (uint8_t)(v + 2) &&
+         *(const uint32_t *)g_bufs[L.token] == v;
+}
+
+// Attention rows [from, to) of every head take v.
+static void fill_rows(uint32_t from, uint32_t to, uint8_t v) {
+  for (uint32_t i = 0; i < L.visits; ++i)
+    if (L.state[i].kind == 'A')
+      for (uint32_t h = 0; h < KV_HEADS; ++h) {
+        memset((uint8_t *)g_bufs[L.state[i].a] + (h * CAP + from) * ROW, v, (to - from) * ROW);
+        memset((uint8_t *)g_bufs[L.state[i].b] + (h * CAP + from) * ROW, v ^ 0xff,
+               (to - from) * ROW);
+      }
+}
+
+static int rows_are(uint32_t from, uint32_t to, uint8_t v) {
+  for (uint32_t i = 0; i < L.visits; ++i)
+    if (L.state[i].kind == 'A')
+      for (uint32_t h = 0; h < KV_HEADS; ++h)
+        for (uint32_t b = (h * CAP + from) * ROW; b < (h * CAP + to) * ROW; ++b)
+          if (((uint8_t *)g_bufs[L.state[i].a])[b] != v ||
+              ((uint8_t *)g_bufs[L.state[i].b])[b] != (uint8_t)(v ^ 0xff))
+            return 0;
+  return 1;
+}
+
+static qd_engine_result resume(q35_park_store *st, const uint32_t *ids, uint32_t n) {
+  qd_engine_result r = {0};
+  assert(q35_park_resume(st, mock_data, ids, n, &r) == 0);
+  return r;
+}
+
+int main(void) {
+  // Three logical layers as a loop may visit them: recurrent, attention,
+  // recurrent.
+  unsigned id = 1;
+  L = (q35_park_layout){.visits = 3, .vocab = VOCAB, .kv_heads = KV_HEADS,
+                        .kv_row_bytes = ROW, .capacity = CAP, .conv_bytes = CONV,
+                        .rec_bytes = REC};
+  L.logits = id, g_bufs[id++] = calloc(1, VOCAB * 2);
+  L.token = id, g_bufs[id++] = calloc(1, 64);
+  const char kinds[3] = {'L', 'A', 'L'};
+  for (int v = 0; v < 3; ++v) {
+    size_t a = kinds[v] == 'L' ? CONV : (size_t)KV_HEADS * CAP * ROW;
+    size_t b = kinds[v] == 'L' ? REC : (size_t)KV_HEADS * CAP * ROW;
+    L.state[v] = (q35_park_state){kinds[v], id, id + 1};
+    g_bufs[id++] = calloc(1, a);
+    g_bufs[id++] = calloc(1, b);
+  }
+
+  q35_park_store st;
+  q35_park_init(&st, &L, 1, 1u << 20); // one slot: restores swap atomically
+  assert(st.rolling_bytes == 2 * (CONV + REC) + VOCAB * 2 + 4);
+  assert(st.kv_bytes_per_row == 2 * KV_HEADS * ROW);
+
+  // A fresh prompt: nothing to reuse; prefill writes rows 0..3.
+  uint32_t a[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  qd_engine_result r = resume(&st, a, 4);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && !r.parked);
+  fill_rolling(0x10);
+  fill_rows(0, 4, 0x13);
+  q35_park_save_prompt(&st, mock_data, a, 4, 0);
+  q35_park_push_live(&st, 5); // decoding feeds 5 and 6 back
+  q35_park_push_live(&st, 6);
+  fill_rolling(0x20);
+  fill_rows(4, 6, 0x23);
+
+  // The next turn extends everything fed back: live, nothing copied.
+  r = resume(&st, a, 7);
+  assert(r.reused == 6 && r.reuse_source == QD_REUSE_LIVE && r.shared == 6);
+  assert(rolling_is(0x20));
+  fill_rolling(0x30);
+  fill_rows(6, 7, 0x33);
+  q35_park_save_prompt(&st, mock_data, a, 7, 6);
+  q35_park_push_live(&st, 8);
+  fill_rolling(0x40);
+  fill_rows(7, 8, 0x43);
+
+  // The same prompt again: exact, from the mark.
+  r = resume(&st, a, 7);
+  assert(r.reused == 7 && r.reuse_source == QD_REUSE_EXACT && rolling_is(0x30));
+  q35_park_save_prompt(&st, mock_data, a, 7, 7);
+  assert(st.live.length == 7 && st.live.prompt == 7);
+  q35_park_push_live(&st, 8);
+  fill_rolling(0x40);
+
+  // A history that leaves the reply: the mark, then prefill the rest.
+  uint32_t fork[8] = {1, 2, 3, 4, 5, 6, 7, 99};
+  r = resume(&st, fork, 8);
+  assert(r.reused == 7 && r.reuse_source == QD_REUSE_SNAPSHOT && rolling_is(0x30));
+  fill_rolling(0x50);
+  fill_rows(7, 8, 0x53);
+  q35_park_save_prompt(&st, mock_data, fork, 8, 7);
+  q35_park_push_live(&st, 9);
+  fill_rolling(0x60);
+  fill_rows(8, 9, 0x63);
+
+  // Another conversation parks this one (prompt fork, 9 IDs fed).
+  uint32_t b[6] = {20, 21, 22, 23, 24, 25};
+  r = resume(&st, b, 4);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.parked == 1 && r.parked_bytes);
+  assert(st.parked[0].length == 9 && st.parked[0].prompt == 8 && st.parked[0].mark);
+  fill_rolling(0x70);
+  fill_rows(0, 4, 0x73);
+  q35_park_save_prompt(&st, mock_data, b, 4, 0);
+  q35_park_push_live(&st, 24);
+  fill_rolling(0x80);
+  fill_rows(4, 5, 0x83);
+
+  // Back to the first conversation's whole history: parked, every row back.
+  uint32_t a2[10] = {1, 2, 3, 4, 5, 6, 7, 99, 9, 11};
+  r = resume(&st, a2, 10);
+  assert(r.reused == 9 && r.reuse_source == QD_REUSE_PARKED && r.parked == 1);
+  assert(rolling_is(0x60) && rows_are(0, 4, 0x13) && rows_are(4, 6, 0x23) &&
+         rows_are(6, 7, 0x33) && rows_are(7, 8, 0x53) && rows_are(8, 9, 0x63));
+  fill_rolling(0x90);
+  q35_park_save_prompt(&st, mock_data, a2, 10, 9);
+  q35_park_push_live(&st, 12);
+
+  // B's prompt again: B's parked mark, with B's rows.
+  r = resume(&st, b, 4);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && rolling_is(0x70) &&
+         rows_are(0, 4, 0x73));
+  q35_park_save_prompt(&st, mock_data, b, 4, 4);
+  q35_park_push_live(&st, 24);
+
+  // A branch inside the parked conversation's prompt: cold start.
+  uint32_t cold[6] = {1, 2, 3, 4, 5, 77};
+  r = resume(&st, cold, 6);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.shared == 5);
+  q35_park_free(&st);
+
+  // Budgets: a conversation larger than park_bytes is dropped, not parked;
+  // park_count bounds the list, oldest first out.
+  q35_park_init(&st, &L, 4, 64);
+  resume(&st, a, 4);
+  q35_park_save_prompt(&st, mock_data, a, 4, 0);
+  r = resume(&st, b, 4);
+  assert(!r.parked && !r.parked_bytes);
+  q35_park_free(&st);
+  q35_park_init(&st, &L, 2, 1u << 20);
+  uint32_t c[3][4] = {{30, 31, 32, 33}, {40, 41, 42, 43}, {50, 51, 52, 53}};
+  for (int i = 0; i < 3; ++i) {
+    resume(&st, c[i], 4);
+    fill_rolling((uint8_t)(0xa0 + 0x10 * i));
+    q35_park_save_prompt(&st, mock_data, c[i], 4, 0);
+  }
+  r = resume(&st, b, 4);
+  assert(r.parked == 2 && st.parked[0].ids[0] == 40 && st.parked[1].ids[0] == 50);
+  q35_park_save_prompt(&st, mock_data, b, 4, 0);
+  r = resume(&st, c[1], 4); // restores 40, parks b
+  assert(r.reuse_source == QD_REUSE_PARKED && r.reused == 4 && rolling_is(0xb0));
+
+  // Memory pressure drops parked conversations, never the live one.
+  uint64_t total = st.parked_bytes, freed = 0;
+  assert(st.parked_count == 2);
+  assert(q35_park_shed(&st, QD_SHED_WARN, &freed) == 1 && freed && freed < total);
+  assert(st.parked_count == 1 && st.parked_bytes == total - freed);
+  assert(q35_park_shed(&st, QD_SHED_CRITICAL, &freed) == 1 && !st.parked_count &&
+         !st.parked_bytes);
+  assert(q35_park_shed(&st, QD_SHED_CRITICAL, &freed) == 0 && !freed);
+  assert(st.live.length == 4 && rolling_is(0xb0));
+  r = resume(&st, c[1], 4); // still live
+  assert(r.reuse_source == QD_REUSE_EXACT && r.reused == 4);
+
+  // A cancelled prefill drops the live conversation.
+  q35_park_clear_live(&st);
+  q35_park_push_live(&st, 7); // ignored without a prompt
+  r = resume(&st, c[1], 4);
+  assert(!r.reused && st.live.length == 0);
+  q35_park_free(&st);
+
+  for (unsigned i = 1; i < id; ++i)
+    free(g_bufs[i]);
+  puts("qwen35_park_test: all checks passed");
+  return 0;
+}
