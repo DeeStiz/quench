@@ -654,6 +654,8 @@ static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first
       return fail(e->f.error, sizeof e->f.error, "replacement token outside vocabulary");
     if (sample)
       qs_record(e->sampler, id);
+    if (e->reusing) // the state consumes id below (accepted row or next block)
+      q35_park_push_live(&e->park, id);
     h[n++] = id;
     if (accepted) {
       ++row; // this ID was the block's row + 1 input: already consumed
