@@ -192,6 +192,23 @@ text += "".join(f"record {i:06d} value {i*73:06d}\n" for i in range(9000))
 text += "Give the value of record 000113."
 ```
 
+### Fused dense prefill
+
+Every step of 16 or more rows runs the dense FFN's gate and up projections and GeGLU in one `affine_staged_q4_glu_dual32_geglu` dispatch. This is the expert kernel above in non-grouped mode (`p[4] = 0`), tiled 64 rows by 32 channels. It reads activation rows through an identity row map. The fused steps leave the `up` buffer unused, so the map lives there and scratch does not change. Steps under 16 rows keep `q35_matrix_linear` and the separate `gemma_geglu`. Each projection adds its 16-input slices in the same order as `affine_staged_q4` and rounds to BF16 before `gemma_geglu_value`. `StageTest.test_gemma_dense_fused_geglu_matches_separate_geglu` checks that every BF16 output matches the three-step path, with tails at 16, 37, 80 and 257 rows. All layers take the fused path or none do, because the unfused path writes the buffer that holds the map.
+
+On December 20, 2026 the change was checked against `c553d53` in one exclusive window on the 48 GiB M5 Max, thermal state 1, with zero swap-outs. 12B and 26B-A4B matched complete output IDs in all 12 greedy cases. The cases used the 86-ID and 3,000-ID fixtures, chunks of 2,048, 1,024 and 997, and copied drafts (`--copy-drafts 8 --copy-limit 7`). Seeded sampling matched all 16 64-ID runs. In `stream_cli`, a 2,000-ID prompt matched the baseline's last-row logits bit for bit, whole and in four split layouts, one with a 9-row step. Its 128 generated IDs matched too. Splits at 700/709/1,400 and 333/1,000/1,500/1,990 change the logits and later IDs against the whole prompt on both builds. That is existing behaviour.
+
+The timings used fresh `quench-generate --ids-stdin --tokens 128 --no-autotune` processes at the default 2,048-row chunk. Each arm had one warm-up run, then the arms ran three pairs in A,B,B,A,A,B order. Medians, baseline first:
+
+| Model | Prompt IDs | First ID (s) | Decode (IDs/s) |
+| --- | ---: | ---: | ---: |
+| 12B | 3,000 | 1.935 → 1.856 | 39.11 → 39.14 |
+| 12B | 86 | 0.0688 → 0.0646 | 37.30 → 37.18 |
+| 26B-A4B | 3,000 | 0.4917 → 0.4867 | 108.39 → 108.49 |
+| 26B-A4B | 86 | 0.0444 → 0.0443 | 100.53 → 100.58 |
+
+On the 3,000-ID prompt every candidate first-ID time beat every baseline one, by 4.1% on 12B and 1.0% on 26B-A4B. Decode runs the same graph on both builds, and its ranges overlap. 31B Dense takes the same path but was not measured.
+
 ### Gemma 4 26B-A4B MoE verification (December 15, 2026)
 
 On the 48 GiB M5 Max (thermal warnings none, swap steady at 5,094 MiB used / 6,144 MiB total), `mlx-community/gemma-4-26b-a4b-it-4bit` (`0d77464eeb233a2da68ebf9d7dc4edaac7db956d`, 3 shards totaling 15,341,205,776 bytes: 1,339 backbone tensors / 14.20 GB + 358 vision tensors / 1.14 GB) passed all CPU and GPU checks while 12B Unified retained all 13/13 MLX-LM greedy IDs (`cosine >= 0.99970`).

@@ -145,6 +145,12 @@ All rows ran on the 48 GiB M5 Max against a `009d7c4` build in one exclusive win
 | --- | --- | --- |
 | [Copies for Nemotron-H, Qwen3.5 and NemoChonk](copy-drafts.md#hybrid-recurrent-adapters) (speedup candidate O4) | Blocks of up to eight rows are verified in one forward, and the recurrent state is rolled back to the accepted rows: Mamba2 and GatedDeltaNet replay from a saved state, GDP restores per-row checkpoints. Complete greedy IDs matched plain `009d7c4` decoding across six fresh processes per prompt, and seeded sampling matched 4/4 per family. Repeated text went from 133 to 391 IDs/s on Lightning, 11.2 to 30.7 on Sabi, 99 to 213 on Qwen3.5 4B and 69 to 165 on NemoChonk. On a novel 3,000-ID document, copies gained 8–13% everywhere except Sabi (−3.0%, 4 of 9 copies accepted). | Enabled by default (`default_copy_gram = 8`), Sabi included, since its repeated-text gain far outweighs the document loss. Nemotron-H with NVFP4 KV and Qwen3.5 image prompts decode plainly. |
 
+## December 20, 2026: Gemma 4 dense prefill GeGLU
+
+| Area | Result | Decision |
+| --- | --- | --- |
+| [Fused dense gate/up/GeGLU](google-models.md#fused-dense-prefill) | From 16 rows, the dense FFN runs the expert kernel `affine_staged_q4_glu_dual32_geglu` in non-grouped mode, with an identity row map in the unused `up` buffer. A stage test matched every BF16 output. Against `c553d53`, 12 greedy cases on 12B and 26B-A4B matched (including chunk 997 and copied drafts), as did 16 seeded 64-ID runs. Whole and split prefill matched the baseline's logits bit for bit. Over 3 A,B,B,A,A,B pairs on the 3,000-ID prompt, median first ID fell from 1.935 to 1.856 s on 12B and from 0.4917 to 0.4867 s on 26B-A4B, with no range overlap. Decode was unchanged. | Ship in `src/gemma4.c`. Scratch is unchanged. |
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.

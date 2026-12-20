@@ -947,6 +947,44 @@ class StageTest(unittest.TestCase):
             self.assertTrue(np.all((ref & 0x7f80) != 0x7f80))
             np.testing.assert_array_equal(d.read(new, (used, n), "uint16"), ref)
 
+    def test_gemma_dense_fused_geglu_matches_separate_geglu(self):
+        # Dense prefill (src/gemma4.c): non-grouped mode with an identity row
+        # map, against the separate projections and gemma_geglu, including a
+        # 16-row tail of a partial 64-row tile.
+        d, rng = self.d, np.random.default_rng(714)
+
+        def bf16(values):
+            return (values.astype(np.float32).view(np.uint32) >> 16).astype(np.uint16)
+
+        h, n = 1024, 1536
+
+        def projection():
+            shape = (n, h // 64)
+            return [d.upload(rng.integers(2**32, size=(n, h // 8), dtype=np.uint32)),
+                    d.upload(bf16(rng.uniform(.001, .01, shape))),
+                    d.upload(bf16(rng.uniform(-.1, 0, shape)))]
+
+        gate, up = projection(), projection()
+        for m in (16, 37, 80, 257):
+            rows = (m + 15) // 16 * 16
+            x = d.upload(bf16(rng.standard_normal((rows, h)) * 4))
+            source = d.upload(np.arange(rows, dtype=np.uint32))
+            old, tmp, new = [d.alloc(rows * n * 2) for _ in range(3)]
+            params = [h, n, rows, 64, 0, 1]
+            start = d.count()
+            for weights, out in ((gate, old), (up, tmp)):
+                d.op("affine_staged_q4", [x, *weights, out, x, x], params,
+                     (n // 64, (rows + 63) // 64, 1), 128)
+            d.flat("gemma_geglu", [old, tmp], m * n, m * n)
+            d.op("affine_staged_q4_glu_dual32_geglu",
+                 [x, *gate, new, x, x, *up, source], params,
+                 (n // 32, (rows + 63) // 64, 1), 128)
+            d.run_range(start, d.count())
+            ref = d.read(old, (m, n), "uint16")
+            self.assertTrue(np.any(ref))
+            self.assertTrue(np.all((ref & 0x7f80) != 0x7f80))
+            np.testing.assert_array_equal(d.read(new, (m, n), "uint16"), ref)
+
     def test_narrow_mpp_tiles_match_full_reduction(self):
         d = self.d
         rng = np.random.default_rng(217)

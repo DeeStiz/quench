@@ -34,7 +34,9 @@ static const qd_signature signatures[] = {
     {"gemma_global_parts", 4, 8, 0},   {"gemma_global_gqa_parts", 4, 8, 0},
     {"gemma_global_merge", 2, 2, 0},   {"gemma_local_gqa_parts", 4, 8, 0},
     {"gemma_local_merge", 2, 2, 0},    {"gemma_attention", 5, 8, 0},
-    {"gemma_pick", 2, 2, 0}};
+    {"gemma_pick", 2, 2, 0},
+    {"affine_staged_q4_glu_dual32_geglu", 11, 1u << 4,
+     (1u << 1) | (1u << 2) | (1u << 3) | (1u << 7) | (1u << 8) | (1u << 9)}};
 
 typedef struct {
   qd_weights *weights;
@@ -140,6 +142,26 @@ static void project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
            B(k, n, rows, 64, 0, 1), 6, n / 64, (rows + 63) / 64, 1, 128);
 }
 
+// From 16 rows, fuse the gate and up projections and GeGLU in one
+// 32-channel tiled pass (src/staged.metal). Each projection accumulates its
+// 16-input slices in the same order as affine_staged_q4 and rounds to BF16
+// before gemma_geglu_value, so the result matches the three-step path bit
+// for bit. Verification of 16 or more rows takes it too, as project() does.
+// All layers or none: the unfused path writes the up buffer the fused one
+// reads its row map from.
+static int fused_geglu(const gemma *e, uint32_t m) {
+  const gemma4_config *c = &e->cfg;
+  if (m < 16 || c->hidden % 64 || c->ff % 32)
+    return 0;
+  for (uint32_t i = 0; i < c->layers; i++) {
+    const gemma4_layer *l = e->roles.layers + i;
+    if (l->gate.bits != 4 || l->up.bits != 4 || l->gate.group != 64 ||
+        l->up.group != 64)
+      return 0;
+  }
+  return 1;
+}
+
 static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
                    uint32_t head, const qv_prompt *vision) {
   const gemma4_config *c = &e->cfg;
@@ -150,6 +172,16 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
   uint32_t *local = stage_data(e->ids), *ends = stage_data(e->ends);
   memcpy(local, ids, m * sizeof *ids);
   memset(ends, 0, 4 * m);
+  // The fused GeGLU reads activation rows through a row map. Its steps
+  // leave the up buffer unused, so it holds the identity map, padded rows
+  // included (unfused steps overwrite it).
+  uint32_t rows = (m + 15u) & ~15u;
+  int fuse = fused_geglu(e, m);
+  if (fuse) {
+    uint32_t *map = stage_data(e->up);
+    for (uint32_t r = 0; r < rows; r++)
+      map[r] = r;
+  }
   if (vision) {
     qv_overlay(vision, pos, m, local, stage_data(e->x), 1);
     for (uint32_t i = 0; i < vision->count; i++) {
@@ -228,9 +260,20 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
     EMIT("gemma_residual", B(e->x, e->hidden, l->scalar), B(m * H, 0),
          up_div(m * H, 256u), 1);
     NORM(e->x, l->pre_ff, e->hidden, H, 1, 0, 0);
-    project(&g, e->hidden, l->gate, e->gate, H, FF, m);
-    project(&g, e->hidden, l->up, e->up, H, FF, m);
-    EMIT("gemma_geglu", B(e->gate, e->up), B(m * FF), up_div(m * FF, 256u), 1);
+    if (fuse) {
+      // Non-grouped mode: owner and runs are unused.
+      q35_emit(&g, "affine_staged_q4_glu_dual32_geglu",
+               B(e->hidden, l->gate.weight, l->gate.scales, l->gate.biases,
+                 e->gate, e->hidden, e->hidden, l->up.weight, l->up.scales,
+                 l->up.biases, e->up),
+               11, B(H, FF, rows, 64, 0, 1), 6, FF / 32, (rows + 63) / 64, 1,
+               128);
+    } else {
+      project(&g, e->hidden, l->gate, e->gate, H, FF, m);
+      project(&g, e->hidden, l->up, e->up, H, FF, m);
+      EMIT("gemma_geglu", B(e->gate, e->up), B(m * FF), up_div(m * FF, 256u),
+           1);
+    }
     project(&g, e->gate, l->down, e->update, FF, H, m);
     if (c->enable_moe) {
       NORM(e->update, l->moe.post_ff1, e->hidden, H, 1, 0, 0);
@@ -640,7 +683,8 @@ static qd_adapter *open_model(const char *dir, const char *lib,
         "q35_affine_embed",     "q35_affine_linear",      "q35_copy",
         "q35_argmax",           "gemma_norm",             "gemma_append",
         "gemma_attention",      "gemma_residual",         "gemma_embed_scale",
-        "gemma_softcap",        "gemma_geglu",            "gemma_pick"};
+        "gemma_softcap",        "gemma_geglu",            "gemma_pick",
+        "affine_staged_q4_glu_dual32_geglu"};
     uint32_t moe_n = 0;
     const char *const *moe_k = gemma4_moe_kernels(&moe_n);
     if (stage_compile_pipelines(kernels, sizeof kernels / sizeof *kernels) ||
