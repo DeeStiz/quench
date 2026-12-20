@@ -251,7 +251,7 @@ class ServerPlanFlag(unittest.TestCase):
         self.assertEqual(side["kv"], "nvfp4")
         # One log line per model, as at startup.
         self.assertIn("memory plan for main: ", r.stderr)
-        self.assertIn("at 8192 positions, chunk 2048, KV bf16, drafts none: fits", r.stderr)
+        self.assertIn("at 8192 positions, chunk 2048, KV bf16, drafts copy: fits", r.stderr)
         self.assertIn("memory plan for side: ", r.stderr)
 
     def test_refusals_and_the_override(self):
@@ -350,11 +350,12 @@ class NemoChonkPlan(unittest.TestCase):
     def test_plan_matches_the_engine(self):
         plan = cli(NEMOCHONK, *self.MAC, code=0)
         self.assertEqual((plan["family"], plan["capacity"], plan["chunk"], plan["kv"], plan["drafts"]),
-                         ("mistral_large5", 65536, 2048, "bf16", "none"))
-        # Measured with qwen35_cli on the converted checkpoint. The planner
+                         ("mistral_large5", 65536, 2048, "bf16", "copy"))
+        # Metal bytes at open, measured with build/plan_probe on the converted
+        # checkpoint with the server's options (copied drafts on). The planner
         # also counts small page-alignment overheads.
         self.assertEqual(plan["scratch"], 480788480)
-        self.assertLess(abs(plan["total"] - 36307255296) / 36307255296, 0.001, plan["total"])
+        self.assertLess(abs(plan["total"] - 36538466304) / 36538466304, 0.001, plan["total"])
         self.assertEqual((plan["action"], plan["verdict"]), ("load", "tight"))
 
     def test_embedding_pages_stop_at_capacity(self):

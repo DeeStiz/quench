@@ -384,7 +384,7 @@ limit. Earlier forks without a matching prompt snapshot recompute from zero.
 
 ### Mistral 5 NemoChonk
 
-The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 33.81 GiB](nemochonk.md#token-embedding-memory) at the default 65,536 positions ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
+The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 34.03 GiB](nemochonk.md#memory-plan-srcplan_mistral5c) at the default 65,536 positions with copied drafts ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
 
 - **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. `reasoning_effort` maps `minimal`/`low` to low, `medium`/`high` to high and `xhigh`/`max` to max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
 - **Limits.**
