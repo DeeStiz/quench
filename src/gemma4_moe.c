@@ -18,16 +18,16 @@ static const qd_signature moe_signatures[] = {
     {"gemma4_moe_geglu_q4", 9, BIT(8), 0},
     {"gemma4_moe_down_q4", 7, BIT(6), 0},
     {"gemma4_moe_plan", 5, BIT(1) | BIT(2) | BIT(3) | BIT(4), 0},
-    {"affine_staged_q4_glu_dual32_geglu", 11, BIT(4),
-     BIT(1) | BIT(2) | BIT(3) | BIT(7) | BIT(8) | BIT(9)},
     {"gemma4_moe_combine", 4, BIT(3), 0},
     {"gemma4_moe_add", 3, BIT(2), 0},
 };
 
+// The dense backbone (src/gemma4.c) registers and prewarms the fused
+// affine_staged_q4_glu_dual32_geglu the grouped experts also use.
 static const char *const moe_kernel_names[] = {
     "gemma4_moe_router_norm", "gemma4_moe_route", "gemma4_moe_geglu_q4",
-    "gemma4_moe_down_q4",     "gemma4_moe_plan", "affine_staged_q4_glu_dual32_geglu",
-    "gemma4_moe_combine",     "gemma4_moe_add",   "affine_staged_q8",
+    "gemma4_moe_down_q4",     "gemma4_moe_plan",  "gemma4_moe_combine",
+    "gemma4_moe_add",         "affine_staged_q8",
 };
 
 int gemma4_moe_register(void) {
