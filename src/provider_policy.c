@@ -92,11 +92,14 @@ static const qd_provider_policy k_policies[] = {
         .default_chunk = 2048,
         .default_capacity = 65536,
         .prefill_progress_sse = 1,
-        // Copied drafts on text requests (image prompts decode plainly).
+        // Copied drafts on text requests with BF16 KV (image prompts and
+        // NVFP4 KV decode plainly).
         .default_copy_gram = 8,
         .batch_verify = 1,
         .accepts_truncate_thinking = 1,
         .reject_loop_sidecar = 1,
+        // Opt-in NVFP4 KV (full-attention layers, head_dim 256).
+        .nvfp4_named_only = 1,
         .think_temp = 0.0f,
         .think_top_p = 0.95f,
         .think_top_k = 20u,

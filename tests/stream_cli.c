@@ -118,6 +118,10 @@ int main(void) {
         setenv("QUENCH_LOOP_DEPTH", depth, 1);
       }
       const char *kv = json_string_value(json_object_get(open, "kv_cache"));
+      // STREAM_CLI_KV_CACHE supplies a default, so wrapper tests that open
+      // their own engines (prefill_cancel_test.py) can run with NVFP4 KV.
+      if (!kv)
+        kv = getenv("STREAM_CLI_KV_CACHE");
       const char *df = json_string_value(json_object_get(open, "dflash"));
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),

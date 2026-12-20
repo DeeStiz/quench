@@ -361,6 +361,20 @@ class Check(unittest.TestCase):
         write_model(self.root / "q35_hd", {**QWEN35, "text_config": derived}, TENSORS)
         plan, _ = self.check(str(self.root / "q35_hd"), "--memory-gib", "64", code=0)
         self.assertEqual(plan["kv_bytes"], plans[1][0])
+        # Opt-in NVFP4 KV: 160-byte rows for head_dim 256 (5/16 of BF16), the
+        # same graph scratch, and no copy-draft state (NVFP4 decodes plainly);
+        # BF16 stays the default.
+        q4, _ = self.check(str(self.root / "q35_hd"), "--kv-cache", "nvfp4", "--memory-gib", "64",
+                           code=0)
+        self.assertEqual((q4["kv"], plan["kv"]), ("nvfp4", "bf16"))
+        self.assertEqual(q4["kv_bytes"] * 16, plan["kv_bytes"] * 5)
+        self.assertEqual(q4["scratch"], plan["scratch"])
+        self.assertLess(q4["state"], plan["state"])
+        narrow = dict(derived, hidden_size=1024)  # head_dim 128
+        write_model(self.root / "q35_d128", {**QWEN35, "text_config": narrow}, TENSORS)
+        _, r = self.check(str(self.root / "q35_d128"), "--kv-cache", "nvfp4", "--memory-gib", "64",
+                          code=2)
+        self.assertIn("head_dim 256", r.stderr)
         # A loop sidecar repeats layers 4-11 (four full, four linear) at depth 2,
         # adds its files and caps positions at the initial state's rows.
         looped = self.root / "q35_loop"
