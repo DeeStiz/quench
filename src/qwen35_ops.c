@@ -41,6 +41,9 @@ static const qd_signature q35_signatures[] = {
     {"q35_linear_bias_range", 4, BIT(3), 0},
     {"q35_rmsnorm_f32", 3, BIT(2), 0},
     {"q35_add_rmsnorm_f32", 5, BIT(3) | BIT(4), 0},
+    {"q35_affine_rows_q4", 5, BIT(4), 0},
+    {"q35_affine_rows_q8", 5, BIT(4), 0},
+    {"q35_linear_rows", 5, BIT(4), 0},
 };
 
 static const char *const q35_kernels[] = {
@@ -54,6 +57,7 @@ static const char *const q35_kernels[] = {
     "q35_bias_add",      "q35_silu",          "q35_conv_silu_dir",
     "q35_gdn_scan",      "q35_refiner",       "q35_rmsnorm_f32",
     "q35_add_rmsnorm_f32", "q35_linear_bias_range", "quant_bf16_linear_small",
+    "q35_affine_rows_q4", "q35_affine_rows_q8", "q35_linear_rows",
 };
 
 int q35_ops_register(void) {
@@ -169,6 +173,37 @@ void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
     q35_op_linear(g, x, w.weight, y, K, N, M);
   else
     q35_matrix_range(g, x, w, y, K, N, M, 0, N, 0);
+}
+
+// Every q35_affine_rows_* / q35_linear_rows tile: 8 rows by 4 columns per
+// simdgroup, four simdgroups along the columns (src/qwen35_ops.metal).
+enum { ROWS_RS = 8, ROWS_CS = 4, ROWS_SC = 4 };
+
+int q35_matrix_rows(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                    uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                    uint32_t y_row, uint32_t y_col) {
+  if (K % 8 || (w.bits && w.bits != 4 && w.bits != 8))
+    return -1;
+  const char *kernel = !w.bits        ? "q35_linear_rows"
+                       : w.bits == 8 ? "q35_affine_rows_q8"
+                                     : "q35_affine_rows_q4";
+  uint32_t s = w.bits ? w.scales : w.weight, b = w.bits ? w.biases : w.weight;
+  EMIT(g, kernel, B(x, w.weight, s, b, y),
+       B(K, N, M, w_row, y_row, y_col, w.bits, w.group), up(N, ROWS_CS * ROWS_SC),
+       up(M, ROWS_RS), 1, 32u * ROWS_SC);
+  return 0;
+}
+
+void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                        uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                        uint32_t y_row, uint32_t y_col) {
+  if (M >= Q35_ROWS_MIN &&
+      !q35_matrix_rows(g, x, w, y, K, N, M, w_row, y_row, y_col))
+    return;
+  if (!w.bits && w_row == 0 && y_row == N && y_col == 0)
+    q35_op_linear(g, x, w.weight, y, K, N, M);
+  else
+    q35_matrix_range(g, x, w, y, K, N, M, w_row, y_row, y_col);
 }
 
 void q35_op_rmsnorm(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,

@@ -56,6 +56,22 @@ void q35_matrix_range(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
 void q35_matrix_linear(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                        uint32_t K, uint32_t N, uint32_t M);
 
+// q35_matrix_range for projections that may have many rows. At
+// Q35_ROWS_MIN rows or more, BF16 and affine Q4/Q8 matrices with K % 8 == 0
+// take q35_matrix_rows; fewer rows keep the row kernels. Same bits either way.
+enum { Q35_ROWS_MIN = 8 };
+void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                        uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                        uint32_t y_row, uint32_t y_col);
+// The same product through q35_linear_rows / q35_affine_rows_q4/q8 at any M:
+// every output has the bits of q35_op_linear / q35_matrix_range (the lanes
+// split K and nest the FMAs as the row kernels do), but each weight load
+// serves 8 rows and each input load 4 columns. Returns -1 (nothing emitted)
+// for other code widths or K % 8 != 0.
+int q35_matrix_rows(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                    uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
+                    uint32_t y_row, uint32_t y_col);
+
 void q35_op_embed(q35_graph *g, uint32_t ids, uint32_t table, uint32_t out,
                   uint32_t H, uint32_t rows);
 // y[M, N] = x[M, K] . W[N, K]^T.

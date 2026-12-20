@@ -582,6 +582,116 @@ kernel void q35_affine_linear(device const B *x, device const uint *w,
   }
 }
 
+// ---- Projections over many rows ---------------------------------------------
+// The same bits per output as q35_affine_linear (packed weights) and
+// q35_linear_range / quant_bf16_linear_small (BF16 weights): lane L of a
+// simdgroup accumulates k = 8L + 256j with the same FMA nesting, and one
+// simd_sum gives each output. A simdgroup computes RS rows by CS columns,
+// so a dequantized weight vector serves RS rows and an input vector CS
+// columns; the row kernels reread the weights every 8 rows and the inputs
+// every 2 columns. Every row is independent of M and of which kernel ran.
+// p: K, N, M, w_row, y_row, y_col, bits, group (as q35_affine_linear).
+// Grid (ceil(N / (CS * SC)), ceil(M / (RS * SR)), 1), width 32 * SR * SC.
+template <uint BITS>
+static inline void q35_rows_weights(device const uint *w,
+                                    device const B *scales,
+                                    device const B *biases, ulong at,
+                                    uint group, thread float4 &u0,
+                                    thread float4 &u1) {
+  B4 lo, hi;
+  q35_unpack8(w, scales, biases, at, BITS, group, lo, hi);
+  u0 = float4(lo);
+  u1 = float4(hi);
+}
+
+template <>
+inline void q35_rows_weights<16>(device const uint *w, device const B *,
+                                 device const B *, ulong at, uint,
+                                 thread float4 &u0, thread float4 &u1) {
+  device const B *wr = (device const B *)w + at;
+  u0 = float4(*(device const B4 *)(wr));
+  u1 = float4(*(device const B4 *)(wr + 4u));
+}
+
+template <uint BITS, uint RS, uint CS, uint SR, uint SC>
+static inline void q35_rows_impl(device const B *x, device const uint *w,
+                                 device const B *scales,
+                                 device const B *biases, device B *y,
+                                 constant uint *p, uint3 g, uint sg,
+                                 uint lane) {
+  uint K = p[0], N = p[1], M = p[2];
+  uint row0 = (g.y * SR + sg / SC) * RS;
+  uint col0 = (g.x * SC + sg % SC) * CS;
+  if (row0 >= M || col0 >= N)
+    return;
+  // Tail rows and columns repeat the last real one and are not stored.
+  ulong wrow[CS];
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < CS; ++c)
+    wrow[c] = ulong(p[3] + min(col0 + c, N - 1u)) * K;
+  device const B *xr[RS];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < RS; ++r)
+    xr[r] = x + ulong(min(row0 + r, M - 1u)) * K;
+  float acc[RS][CS];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < RS; ++r)
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < CS; ++c)
+      acc[r][c] = 0.0f;
+  for (uint k = lane * 8u; k < K; k += 256u) {
+    float4 u0[CS], u1[CS];
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < CS; ++c)
+      q35_rows_weights<BITS>(w, scales, biases, wrow[c] + k, p[7], u0[c],
+                             u1[c]);
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < RS; ++r) {
+      float4 x0 = float4(*(device const B4 *)(xr[r] + k));
+      float4 x1 = float4(*(device const B4 *)(xr[r] + k + 4u));
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < CS; ++c) {
+        float4 a = u0[c], b = u1[c];
+        acc[r][c] = fma(x0.x, a.x, fma(x0.y, a.y, fma(x0.z, a.z, fma(x0.w, a.w,
+                    fma(x1.x, b.x, fma(x1.y, b.y, fma(x1.z, b.z, fma(x1.w, b.w,
+                    acc[r][c]))))))));
+      }
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < RS; ++r)
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < CS; ++c) {
+      float s = simd_sum(acc[r][c]);
+      uint row = row0 + r, col = col0 + c;
+      if (lane == ((r * CS + c) & 31u) && row < M && col < N)
+        y[ulong(row) * p[4] + p[5] + col] = B(s);
+    }
+}
+
+#define Q35_ROWS_CALL x, w, scales, biases, y, p, g, sg, lane
+
+kernel void q35_affine_rows_q4(device const B *x, device const uint *w,
+                               device const B *scales, device const B *biases,
+                               device B *y, Q35_P, Q35_GROUP, Q35_SG,
+                               Q35_LANE) {
+  q35_rows_impl<4, 8, 4, 1, 4>(Q35_ROWS_CALL);
+}
+
+kernel void q35_affine_rows_q8(device const B *x, device const uint *w,
+                               device const B *scales, device const B *biases,
+                               device B *y, Q35_P, Q35_GROUP, Q35_SG,
+                               Q35_LANE) {
+  q35_rows_impl<8, 8, 4, 1, 4>(Q35_ROWS_CALL);
+}
+
+// BF16 weights in w (read as B); scales and biases are unused.
+kernel void q35_linear_rows(device const B *x, device const uint *w,
+                            device const B *scales, device const B *biases,
+                            device B *y, Q35_P, Q35_GROUP, Q35_SG, Q35_LANE) {
+  q35_rows_impl<16, 8, 4, 1, 4>(Q35_ROWS_CALL);
+}
+
 // ---- Restricted argmax -------------------------------------------------------------
 // Pass 1 (flags bit 2 clear): block g.x of `span` logits -> (value bits,
 // index) of its largest allowed logit, ties to the lowest index; IDs whose
