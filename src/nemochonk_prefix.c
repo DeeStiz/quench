@@ -31,34 +31,46 @@ static void transfer(const nk_forward *f, nk_data_fn data, unsigned char *p, int
   copy(p, data(f->token), sizeof(uint32_t), restore);
 }
 
-uint32_t nk_prefix_match(const nk_prefix *p, const uint32_t *ids, uint32_t count,
-                         uint32_t *shared) {
+static uint32_t common_prefix(const nk_prefix *p, const uint32_t *ids, uint32_t count) {
   uint32_t common = 0;
   while (common < p->length && common < count && p->ids[common] == ids[common])
     ++common;
+  return common;
+}
+
+uint32_t nk_prefix_match(const nk_prefix *p, const uint32_t *ids, uint32_t count,
+                         uint32_t *shared) {
+  uint32_t common = common_prefix(p, ids, count);
   if (shared && common > *shared)
     *shared = common;
-  if (p->length && common == p->length)
-    return p->length;
   return p->prompt && p->snapshot && common >= p->prompt ? p->prompt : 0;
 }
 
-void nk_prefix_resume(const nk_prefix *p, const nk_forward *f, nk_data_fn data,
-                      const uint32_t *ids, uint32_t count, qd_engine_result *r) {
-  uint32_t common = 0;
-  while (common < p->length && common < count && p->ids[common] == ids[common])
-    ++common;
+void nk_prefix_rewind(nk_prefix *p, const nk_forward *f, nk_data_fn data) {
+  if (!p->prompt || !p->snapshot)
+    return;
+  transfer(f, data, p->snapshot, 1);
+  p->length = p->prompt;
+}
+
+void nk_prefix_resume(nk_prefix *p, const nk_forward *f, nk_data_fn data, const uint32_t *ids,
+                      uint32_t count, qd_engine_result *r) {
+  uint32_t common = common_prefix(p, ids, count);
   r->shared = common;
-  if (p->length && common == p->length) {
-    r->reused = p->length;
-    r->reuse_source = common == count ? QD_REUSE_EXACT : QD_REUSE_LIVE;
-  } else if (p->prompt && common >= p->prompt) {
-    // GDP has no random access. A partial match in generated IDs must
-    // replay that part from the prompt, even though the KV rows exist.
-    transfer(f, data, p->snapshot, 1);
-    r->reused = p->prompt;
-    r->reuse_source = p->prompt == count ? QD_REUSE_EXACT : QD_REUSE_SNAPSHOT;
-  }
+  if (!p->prompt || !p->snapshot || common < p->prompt)
+    return;
+  // Never resume from state a decode step or a copied-draft block wrote: a
+  // one-row decode can round near ties differently from a prefill row
+  // (docs/nemochonk.md#prefix-reuse). GDP has no random access, so restore
+  // the prompt's state and conv windows and replay the rest as prefill. The
+  // attention and indexer rows below the prompt are append-only and stay.
+  int moved = p->length != p->prompt;
+  if (moved)
+    nk_prefix_rewind(p, f, data);
+  r->reused = p->prompt;
+  r->reuse_source = p->prompt == count ? QD_REUSE_EXACT
+                    : moved            ? QD_REUSE_SNAPSHOT
+                                       : QD_REUSE_LIVE;
 }
 
 void nk_prefix_save(nk_prefix *p, const nk_forward *f, nk_data_fn data,

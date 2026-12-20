@@ -52,36 +52,57 @@ int main(void) {
 
   const uint32_t ids[] = {1, 2, 3, 4, 5, 6, 7, 8};
   const uint32_t other[] = {1, 2, 3, 4, 9};
+  uint32_t shared = 0;
   paint(10);
   resume(ids, 3, 10, 0, 0, QD_REUSE_NONE);
-  nk_prefix_save(&history, &f, data, ids, 3, 0);
+  nk_prefix_save(&history, &f, data, ids, 3, 0); // prompt checkpoint: tag 10
   nk_prefix_push(&history, 4);
   nk_prefix_push(&history, 5);
-  paint(20);
-  resume(ids, 8, 20, 5, 5, QD_REUSE_LIVE);
-  resume(ids, 2, 20, 0, 2, QD_REUSE_NONE);
-  resume(ids, 5, 20, 5, 5, QD_REUSE_EXACT);
-  resume(other, 5, 10, 3, 4, QD_REUSE_SNAPSHOT);
+  paint(20); // what the decode steps wrote
+  // Matching counts only the prompt, however far the live IDs agree.
+  assert(nk_prefix_match(&history, ids, 8, &shared) == 3 && shared == 5);
+  assert(nk_prefix_match(&history, ids, 2, NULL) == 0);
+  resume(ids, 2, 20, 0, 2, QD_REUSE_NONE); // shorter than the prompt: untouched
+  // Extending the live sequence restores the prompt's state and replays the
+  // reply as prefill: never the decode-written state.
+  resume(ids, 8, 10, 3, 5, QD_REUSE_SNAPSHOT);
+  assert(history.length == 3 && history.prompt == 3);
+  // Already at the prompt: nothing to copy.
   paint(30);
-  resume(ids, 3, 10, 3, 3, QD_REUSE_EXACT);
-  nk_prefix_save(&history, &f, data, ids, 3, 3);
-  assert(history.length == 3);
+  resume(ids, 8, 30, 3, 3, QD_REUSE_LIVE);
+  // Equal to the live sequence: also from the prompt, not the decode logits.
   nk_prefix_push(&history, 4);
-  nk_prefix_push(&history, 9);
+  nk_prefix_push(&history, 5);
   paint(40);
-  resume(other, 5, 40, 5, 5, QD_REUSE_EXACT);
-  nk_prefix_save(&history, &f, data, other, 5, 5);
-  nk_prefix_push(&history, 6);
+  resume(ids, 5, 10, 3, 5, QD_REUSE_SNAPSHOT);
+  // Equal to the prompt after a reply: the prefill logits.
+  nk_prefix_push(&history, 4);
+  nk_prefix_push(&history, 5);
   paint(50);
-  resume(ids, 8, 50, 0, 4, QD_REUSE_NONE);
-  resume(other, 5, 40, 5, 5, QD_REUSE_EXACT);
+  resume(ids, 3, 10, 3, 3, QD_REUSE_EXACT);
+  nk_prefix_save(&history, &f, data, ids, 3, 3); // unchanged: no copy
+  nk_prefix_push(&history, 4);
+  paint(60);
+  resume(ids, 3, 10, 3, 3, QD_REUSE_EXACT);
+  // A fork inside the reply.
+  nk_prefix_push(&history, 4);
+  paint(70);
+  resume(other, 5, 10, 3, 4, QD_REUSE_SNAPSHOT);
+  paint(70);
+  nk_prefix_save(&history, &f, data, other, 5, 3); // new checkpoint: tag 70
+  assert(history.length == 5 && history.prompt == 5);
+  nk_prefix_push(&history, 6);
+  paint(80);
+  resume(ids, 8, 80, 0, 4, QD_REUSE_NONE); // leaves the prompt: cold
+  resume(other, 5, 70, 5, 5, QD_REUSE_EXACT);
   nk_prefix_clear(&history);
-  resume(other, 5, 40, 0, 0, QD_REUSE_NONE);
+  resume(other, 5, 70, 0, 0, QD_REUSE_NONE);
   nk_prefix_push(&history, 7);
   assert(!history.length && !history.ids && !history.snapshot);
   nk_prefix_save(&history, &f, data, ids, 8, 0);
-  resume(ids, 8, 40, 8, 8, QD_REUSE_EXACT);
+  paint(90);
+  resume(ids, 8, 90, 8, 8, QD_REUSE_EXACT);
   nk_prefix_clear(&history);
-  puts("NemoChonk prefix: live, exact, divergent suffix and invalidation passed");
+  puts("NemoChonk prefix: prompt-only resume, exact, divergent suffix and invalidation passed");
   return 0;
 }
