@@ -493,8 +493,16 @@ int quench_check_main(int argc, char **argv) {
     json_decref(variants);
   } else {
     const qd_model_family *f = qd_family(p.arch);
+    uint32_t caps_bits = qd_capabilities(p.arch);
+    if (p.arch == QD_ARCH_QWEN35) {
+      int consolidated;
+      json_t *cfg = qd_load_model_config(dir, &consolidated, NULL, 0);
+      if (qd_is_dust(cfg, dir))
+        caps_bits &= ~QD_CAP_TOOLS;
+      json_decref(cfg);
+    }
     char caps[256];
-    capability_list(qd_capabilities(p.arch), caps, sizeof caps);
+    capability_list(caps_bits, caps, sizeof caps);
     printf("%s: %s\n  Can: %s\n", dir, f->display_name, caps);
     if (m5_variants)
       printf("  The engine runs converted checkpoints only (tools/nemochonk_convert.py,\n"

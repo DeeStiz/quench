@@ -50,6 +50,7 @@ enum {
   QD_TOK_TIKTOKEN = 32u,     // tokenizer.json of a tiktoken encoding (Qwen4
                              // mlx-lm exports): tiktoken.model's piece pattern,
                              // and a piece in the vocabulary is one ID
+  QD_TOK_QWEN38_TEMPLATE = 64u, // Qwen3.8 chat_template.jinja on qwen3_5
 };
 
 // Dust ships a stock Qwen3.5 config. Only opt in by exact checkpoint

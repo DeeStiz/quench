@@ -91,7 +91,7 @@ def run(base):
         assert entry["context_length"] == found["context_length"] == 65536
         assert entry["top_provider"]["max_completion_tokens"] == 16384
         assert entry["architecture"] == {"input_modalities": ["text"], "output_modalities": ["text"]}
-        assert "tools" not in entry["supported_parameters"]
+        assert "tools" in entry["supported_parameters"]
         assert "reasoning" in entry["supported_parameters"]
         assert entry["pricing"]["prompt"] == "0"
         assert server.get("/v1/models/stub")[1]["quench"]["active"]
