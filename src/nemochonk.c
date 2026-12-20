@@ -350,6 +350,8 @@ static int check_request(nk_engine *e, const uint32_t *ids, uint32_t count, uint
   return 0;
 }
 
+// Returns 1 when q->prefill_progress cancels at a chunk boundary. The GDP
+// state has moved past the saved prefix, which is dropped.
 static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
                    const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
   // A debug tap describes the most recent forward. A checkpoint cannot
@@ -378,6 +380,12 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
     if (run_rows(e, ids + e->pos, end - e->pos, NCR_PREFILL, end == count, first))
       return -1;
     e->chunk_s[r->chunks++] = now() - tc;
+    if (e->pos < count && q && q->prefill_progress &&
+        q->prefill_progress(q->context, e->pos, count)) {
+      r->chunk_seconds = e->chunk_s;
+      nk_prefix_clear(&e->prefix);
+      return 1;
+    }
   }
   r->chunk_seconds = e->chunk_s;
   if (reuse)
@@ -442,8 +450,14 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
   e->failed = 1;
   double start = now();
   uint32_t id = 0, n = 0;
-  if (prefill(e, q->ids, q->count, q, &id, r))
+  int status = prefill(e, q->ids, q->count, q, &id, r);
+  if (status < 0)
     return -1;
+  if (status) {
+    finish_result(e, r);
+    e->failed = 0;
+    return 0;
+  }
   double first_at = 0;
   double gpu0 = e->gpu_seconds;
   for (;;) {

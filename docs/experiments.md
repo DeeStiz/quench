@@ -119,6 +119,16 @@ Tried and dropped in this work:
 - **A moving loop bound in the assistant projection.** Comparing the induction variable with a moving upper bound made the assistant slower on all 1,895 paired blocks at the same step count. The bound is constant now.
 - **Replay totals as the test for small kernel changes.** Prefill time varied by several seconds between consecutive runs, so changes under about 3% are judged by rotating the kernels on identical positions in one process.
 
+## December 19, 2026: affine projection routing
+
+All rows ran on the 48 GiB M5 Max against a `ba97a91` build, with fresh `quench-generate --no-autotune` processes, BF16 KV and complete greedy output IDs compared. A/B prefill is the 3,000-ID fixture with `--chunk 1024` and 2 output IDs. Each arm had one unscored warm-up run, then 4 pairs in A,B,B,A,A,B,B,A order. Thermal state was 1 at both ends of every run, and swap stayed at 6.3 GiB used. One NemoChonk baseline run saw 1,200 swapouts and the rest saw none. Host load average was 3–12 because other sessions were building, so treat the ratios as indicative of size rather than precise.
+
+| Area | Result | Decision |
+| --- | --- | --- |
+| Qwen3.5 prefill through staged affine rows | `affine_staged_rows_q4/q8` (`src/staged.metal`) takes the 64×64 matrix-unit tiles over exactly M rows (tail loads clamped, strided output, no padding, so planner scratch is unchanged). `q35_matrix_project` sends Q4/Q8 projections with M ≥ 16 and K, N divisible by 64 there. Greedy IDs matched the baseline on Qwen3.5 0.8B, Qwen3.5 4B and Sabi-Noema 1.5 (80-ID and 3,000-ID prompts), and on BF16 Dust (unchanged path). Prefill medians rose from 38.2 to 280.3 IDs/s on Sabi and from 356.2 to 1,861.0 IDs/s on 4B. | Shipped, then reverted the same day. A staged row rounds differently from `q35_affine_linear`, so a split prefill no longer reproduces a whole one: `make sabi-gpu-test` (whole versus `[1, n-1]` split logits must be bit-identical) failed, and a seeded Sabi run (temperature 0.7, top_k 20, top_p 0.95, seed 1234, 80-ID prompt) changed at output 33 of 64 against `ba97a91`. Re-land only with a route that keeps every prefill row on one kernel regardless of chunk size, or with an agreed change to that test. |
+| NemoChonk GDP and attention prefill through the same rows | Prefill medians rose from 521.3 to 1,836.0 IDs/s. The 75-ID prompt matched, but on the 3,000-ID prompt output ID 15 of 16 changed (8655 → 3475). | Not shipped: the complete-ID gate failed. Re-qualify against `tools/nemochonk_reference.py` (is ID 15 a near tie?) before routing `src/nemochonk_{gdp,attn}.c` through `q35_matrix_project`. |
+| Decode and verify (M ≤ 8) through `quant_affine_q4_r1..8` / `quant_affine_q4_nax` | Gemma 4 26B-A4B diverged at output ID 15 both plain and with 8 copied drafts. Gemma 4 12B, Qwen3.5 and NemoChonk matched. Sabi decode was 13.79 IDs/s before and 13.69 after, from one unpaired run per arm. | Rejected for every family. Keep `q35_affine_linear` for decode. |
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.

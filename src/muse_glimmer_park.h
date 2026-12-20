@@ -25,6 +25,10 @@ void mg15_park_close(mg15_park *p);
 // Under memory pressure discard inactive sessions and suspend new snapshots.
 // This never touches the current session's KV, history or retry logits.
 void mg15_park_pressure(mg15_park *p, int elevated);
+// A server pressure event (park_shed.h): a critical level is
+// mg15_park_pressure(p, 1); a warning drops the least recent snapshots without
+// suspending new ones. Returns how many; *freed gets the bytes released.
+uint32_t mg15_park_shed(mg15_park *p, int level, uint64_t *freed);
 uint32_t mg15_park_count(const mg15_park *p);
 uint64_t mg15_park_bytes(const mg15_park *p);
 // Snapshot a completed prefill chunk. No hidden state beyond the committed prefix.

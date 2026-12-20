@@ -87,6 +87,9 @@ void ink_park_forget(ink_park_store *st);
 void ink_park_reset_conv(const ink_park_store *st, const ink_visit_state *vs,
                          ink_stage_data_fn data_fn, const ink_dspark_hooks *ds);
 uint64_t ink_park_total(const ink_park_store *st, uint32_t *count);
+// Memory pressure (park_shed.h): drop least recent parked conversations,
+// never the live one. Returns how many; *freed gets the host bytes released.
+uint32_t ink_park_shed(ink_park_store *st, int level, uint64_t *freed);
 
 void ink_park_take_snapshot(ink_park_store *st, const ink_visit_state *vs,
                             ink_stage_data_fn data_fn,

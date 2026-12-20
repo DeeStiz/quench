@@ -14,5 +14,6 @@
 #define qd_engine_error qd_stub_engine_error
 #define qd_engine_arch qd_stub_engine_arch
 #define qd_engine_draft_mode qd_stub_engine_draft_mode
+#define qd_engine_shed_parked qd_stub_engine_shed_parked
 
 #endif

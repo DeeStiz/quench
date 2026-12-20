@@ -20,6 +20,9 @@ void gemma4_park_close(gemma4_park *p);
 
 uint32_t gemma4_park_count(const gemma4_park *p);
 uint64_t gemma4_park_bytes(const gemma4_park *p);
+// Memory pressure (park_shed.h): drop least recent parked conversations,
+// never the live one. Returns how many; *freed gets the host bytes released.
+uint32_t gemma4_park_shed(gemma4_park *p, int level, uint64_t *freed);
 
 // Save live KV state (accessed via data_fn(handle)) into a parked LRU slot.
 // Skips silently when valid < min_tokens or entry exceeds max_bytes.

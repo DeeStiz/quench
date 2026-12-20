@@ -59,6 +59,10 @@ typedef struct {
   qd_adapter *(*open_in_session)(qd_stage_session *s, const char *directory,
                                  const qd_engine_options *options, char *error,
                                  size_t error_size);
+  // Memory pressure (park_shed.h): free least recent host-parked
+  // conversations, never the live one. Called between requests only.
+  // Returns how many were dropped and the bytes released in *freed.
+  uint32_t (*shed_parked)(qd_adapter *a, int level, uint64_t *freed);
 } qd_adapter_ops;
 
 extern const qd_adapter_ops qd_qwen4_adapter_ops;

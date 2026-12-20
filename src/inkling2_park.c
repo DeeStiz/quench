@@ -1,5 +1,7 @@
 // Inkling-2-Loop host-RAM snapshots and bounded conversation parking.
 #include "inkling2_park.h"
+#include "park_copy.h"
+#include "park_shed.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -11,47 +13,43 @@ static double now(void) {
   return (double)t.tv_sec + t.tv_nsec * 1e-9;
 }
 
+// Queue one device <-> host copy in the direction of save.
+static void queue(pc_batch *b, void *device, uint8_t *host, size_t bytes, int save) {
+  if (save)
+    pc_add(b, host, device, bytes);
+  else
+    pc_add(b, device, host, bytes);
+}
+
 static void copy_conv_all(const ink_park_store *st, const ink_visit_state *vs,
                           ink_stage_data_fn data_fn, uint8_t *buf, int save) {
   size_t kv_sz = (size_t)3u * st->cfg.n_kv * st->cfg.head_dim * 4u;
   size_t h_sz = (size_t)3u * st->cfg.hidden * 4u;
   uint8_t *p = buf;
+  pc_batch b = {0};
   for (uint32_t v = 0; v < st->cfg.num_visits; ++v) {
-    void *a = data_fn(vs[v].conv_k);
-    void *b = data_fn(vs[v].conv_v);
-    void *c = data_fn(vs[v].conv_attn);
-    void *d = data_fn(vs[v].conv_mlp);
-    if (save) {
-      memcpy(p, a, kv_sz); p += kv_sz;
-      memcpy(p, b, kv_sz); p += kv_sz;
-      memcpy(p, c, h_sz);  p += h_sz;
-      memcpy(p, d, h_sz);  p += h_sz;
-    } else {
-      memcpy(a, p, kv_sz); p += kv_sz;
-      memcpy(b, p, kv_sz); p += kv_sz;
-      memcpy(c, p, h_sz);  p += h_sz;
-      memcpy(d, p, h_sz);  p += h_sz;
-    }
+    queue(&b, data_fn(vs[v].conv_k), p, kv_sz, save);    p += kv_sz;
+    queue(&b, data_fn(vs[v].conv_v), p, kv_sz, save);    p += kv_sz;
+    queue(&b, data_fn(vs[v].conv_attn), p, h_sz, save);  p += h_sz;
+    queue(&b, data_fn(vs[v].conv_mlp), p, h_sz, save);   p += h_sz;
   }
+  pc_run(&b);
+  pc_free(&b);
 }
 
 static void copy_sliding_all(const ink_park_store *st, const ink_visit_state *vs,
                              ink_stage_data_fn data_fn, uint8_t *buf, int save) {
   size_t one = (size_t)st->cfg.n_kv * st->cfg.ring_cap * st->kv_row_bytes;
   uint8_t *p = buf;
+  pc_batch b = {0};
   for (uint32_t v = 0; v < st->cfg.num_visits; ++v) {
     if (!st->cfg.layer_is_sliding[st->cfg.visit_phys[v]])
       continue;
-    void *k = data_fn(vs[v].k_cache);
-    void *val = data_fn(vs[v].v_cache);
-    if (save) {
-      memcpy(p, k, one);   p += one;
-      memcpy(p, val, one); p += one;
-    } else {
-      memcpy(k, p, one);   p += one;
-      memcpy(val, p, one); p += one;
-    }
+    queue(&b, data_fn(vs[v].k_cache), p, one, save); p += one;
+    queue(&b, data_fn(vs[v].v_cache), p, one, save); p += one;
   }
+  pc_run(&b);
+  pc_free(&b);
 }
 
 static uint64_t global_kv_bytes(const ink_park_store *st, uint32_t len) {
@@ -68,21 +66,19 @@ static void copy_global_kv(const ink_park_store *st, const ink_visit_state *vs,
   size_t head_stride = (size_t)st->capacity * st->kv_row_bytes;
   size_t copy_bytes = (size_t)len * st->kv_row_bytes;
   uint8_t *p = buf;
+  pc_batch b = {0};
   for (uint32_t v = 0; v < st->cfg.num_visits; ++v) {
     if (st->cfg.layer_is_sliding[st->cfg.visit_phys[v]])
       continue;
     uint8_t *kb = data_fn(vs[v].k_cache);
     uint8_t *vb = data_fn(vs[v].v_cache);
     for (uint32_t h = 0; h < st->cfg.n_kv; ++h) {
-      if (save) {
-        memcpy(p, kb + h * head_stride, copy_bytes); p += copy_bytes;
-        memcpy(p, vb + h * head_stride, copy_bytes); p += copy_bytes;
-      } else {
-        memcpy(kb + h * head_stride, p, copy_bytes); p += copy_bytes;
-        memcpy(vb + h * head_stride, p, copy_bytes); p += copy_bytes;
-      }
+      queue(&b, kb + h * head_stride, p, copy_bytes, save); p += copy_bytes;
+      queue(&b, vb + h * head_stride, p, copy_bytes, save); p += copy_bytes;
     }
   }
+  pc_run(&b);
+  pc_free(&b);
 }
 
 static void drop_park(ink_parked *p) {
@@ -370,4 +366,23 @@ void ink_park_record_live(ink_park_store *st, const uint32_t *prompt_ids,
   } else {
     st->live_len = 0;
   }
+}
+
+uint32_t ink_park_shed(ink_park_store *st, int level, uint64_t *freed) {
+  qd_shed_entry list[INK_MAX_PARKED];
+  uint32_t slot[INK_MAX_PARKED], drop[INK_MAX_PARKED], n = 0;
+  uint64_t released = 0;
+  for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
+    if (st->parks[i].valid) {
+      list[n] = (qd_shed_entry){st->parks[i].bytes, st->parks[i].tick};
+      slot[n++] = i;
+    }
+  uint32_t k = qd_shed_select(level, list, n, drop);
+  for (uint32_t j = 0; j < k; ++j) {
+    released += st->parks[slot[drop[j]]].bytes;
+    drop_park(&st->parks[slot[drop[j]]]);
+  }
+  if (freed)
+    *freed = released;
+  return k;
 }

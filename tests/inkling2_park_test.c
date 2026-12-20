@@ -1,5 +1,6 @@
 // Pure-CPU unit tests for src/inkling2_park.c (snapshots + bounded LRU parking).
 #include "../src/inkling2_park.h"
+#include "../src/park_shed.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -120,6 +121,18 @@ int main(void) {
   assert(((uint8_t *)g_bufs[vs[0].k_cache])[0] == 0xBC);
   assert(((uint8_t *)g_bufs[vs[1].k_cache])[0] == 0xBD);
   assert(ds.local[0] == 0xBE && ds.global[0] == 0xBF);
+
+  // Memory pressure drops the parked conversation (B, parked by an unrelated
+  // prompt), not the live state.
+  uint32_t b_more[2] = {88, 89}, c1[5] = {90, 91, 92, 93, 94};
+  ink_park_record_live(&st, b2, 7, b_more, 2, 8);
+  ink_park_resume(&st, vs, mock_data, &dsh, c1, 5, &ri);
+  uint64_t parked = ink_park_total(&st, &pcnt), freed = 0;
+  assert(pcnt == 1 && parked);
+  assert(ink_park_shed(&st, QD_SHED_WARN, &freed) == 1 && freed == parked);
+  assert(!ink_park_total(&st, &pcnt) && !pcnt);
+  assert(((uint8_t *)g_bufs[vs[0].conv_k])[0] == 0xBB);
+  assert(ink_park_shed(&st, QD_SHED_CRITICAL, &freed) == 0 && !freed);
 
   ink_park_free(&st);
   for (unsigned i = 1; i < next_id; ++i) free(g_bufs[i]);

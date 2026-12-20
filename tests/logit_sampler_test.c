@@ -1,8 +1,64 @@
-#include "../src/logit_sampler.h"
+// Includes the sampler source to reach its static exact-sum helper.
+#include "../src/logit_sampler.c"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static uint64_t test_rng = 0x9e3779b97f4a7c15ull;
+static double test_uniform(void) { return qs_uniform(&test_rng); }
+
+// add_repeat must equal n sequential adds with the same early stop,
+// including halfway roundings, binade crossings and stops inside a run.
+static uint32_t naive_repeat(double *acc, double p, uint32_t n, double stop,
+                             int strict) {
+  uint32_t done = 0;
+  while (done < n) {
+    *acc += p;
+    ++done;
+    if (strict ? *acc > stop : *acc >= stop)
+      break;
+  }
+  return done;
+}
+
+static void exact_repeat(void) {
+  const double ulp1 = 0x1p-52;
+  const double fixed[][2] = {
+      {1, ulp1 / 2},         {1, ulp1 * 1.5},       {1, ulp1 * 2.5},
+      {1 + ulp1, ulp1 / 2},  {0.75, 0x1p-54 * 3},   {0, 0.25},
+      {0x1p-1000, 0x1p-1010}, {1, 1e-300},          {1, 0.999999},
+      {0.5, 0x1p-60},         {1 - ulp1 / 2, ulp1 / 4},
+  };
+  for (size_t i = 0; i < sizeof fixed / sizeof *fixed; ++i)
+    for (int strict = 0; strict < 2; ++strict) {
+      double a = fixed[i][0], b = a, p = fixed[i][1];
+      uint32_t n = 100000;
+      double stop = strict ? INFINITY : a + n * p * .6;
+      if (a >= stop)
+        continue; // the caller never starts at the stop
+      uint32_t x = add_repeat(&a, p, n, stop, strict),
+               y = naive_repeat(&b, p, n, stop, strict);
+      assert(x == y && a == b);
+    }
+  size_t adds = 0;
+  for (int trial = 0; trial < 4000 && adds < 40000000; ++trial) {
+    double a = trial % 7 ? test_uniform() * ldexp(1, (int)(test_uniform() * 40) - 20) : 0;
+    double p = exp(-test_uniform() * (trial % 3 ? 30 : 700));
+    if (trial % 11 == 0) // a value with few significant bits: many ties
+      p = ldexp(floor(test_uniform() * 8) + 1, -(int)(test_uniform() * 60));
+    uint32_t n = (uint32_t)(test_uniform() * (trial % 5 ? 2000 : 200000)) + 1;
+    int strict = trial & 1;
+    double stop = trial % 4 == 0 ? INFINITY : a + test_uniform() * n * p * 1.2;
+    if (!(strict ? a > stop : a >= stop)) {
+      double b = a;
+      uint32_t x = add_repeat(&a, p, n, stop, strict),
+               y = naive_repeat(&b, p, n, stop, strict);
+      assert(x == y && a == b);
+      adds += y;
+    }
+  }
+}
 
 // The all-ones mask runs the per-ID sorter with the same distribution as
 // the unrestricted draw. Compare complete sequences, including ties across
@@ -25,6 +81,21 @@ static void large_stream(void) {
       {.temperature = .001f, .top_p = .1f, .min_p = 1, .presence = 2},
       {.temperature = 1e30f, .top_p = .51f, .presence = -1},
       {.temperature = 1e-30f, .top_p = .95f},
+      // Streamed top-k with temperature and a nonnegative presence penalty.
+      {.temperature = .6f, .top_k = 20, .top_p = .95f, .presence = 1.5f, .seed = 9},
+      {.temperature = .6f, .top_k = 20, .top_p = .95f, .seed = 10},
+      {.temperature = 1e-30f, .top_k = 7, .seed = 11},
+      {.temperature = 1e30f, .top_k = 40, .top_p = .8f, .presence = .5f, .min_p = .1f},
+      {.temperature = .001f, .top_k = 256, .presence = 2, .seed = 12},
+      {.temperature = 2, .top_k = 33, .top_p = 1, .presence = 1e37f, .seed = 13},
+      {.temperature = .5f, .top_k = 16, .presence = -.25f, .seed = 14},
+      // Unfiltered rows and large top-k use the memoized exp.
+      {.temperature = 1, .top_p = 1, .seed = 15},
+      {.temperature = .7f, .top_p = 1, .presence = .5f, .seed = 16},
+      {.temperature = 3, .min_p = .2f, .presence = -1, .seed = 17},
+      {.temperature = 1e-30f, .presence = 1, .seed = 18},
+      {.temperature = 1, .top_k = 5000, .top_p = .9f, .seed = 19},
+      {.temperature = .8f, .top_k = 4100, .presence = 1, .seed = 20},
   };
   qs_sampler *fast = NULL, *ref = NULL;
   for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
@@ -92,11 +163,18 @@ static void sparse_stream(void) {
   uint32_t allowed[(N + 31) / 32];
   memset(allowed, 0xff, sizeof allowed);
   qs_sampler *fast = NULL, *ref = NULL;
+  for (unsigned variant = 0; variant < 3; ++variant)
   for (uint32_t k = 1; k <= 256; k *= 2) {
     for (unsigned cutoff = 0; cutoff < 2; ++cutoff) {
-      qd_engine_sampling opts = {.temperature = 1, .top_k = k,
-                                 .top_p = cutoff ? .95f : 1.0f, .seed = 13};
+      const float temperature[] = {1, .6f, 1.7f}, presence[] = {0, 0, .75f};
+      qd_engine_sampling opts = {.temperature = temperature[variant], .top_k = k,
+                                 .top_p = cutoff ? .95f : 1.0f,
+                                 .presence = presence[variant], .seed = 13};
       assert(!qs_begin(&fast, N, &opts) && !qs_begin(&ref, N, &opts));
+      for (uint32_t id = N - 1; id > N / 2; id -= 22) {
+        qs_record(fast, id);
+        qs_record(ref, id);
+      }
       for (unsigned step = 0; step < 64; ++step) {
         uint32_t finite = k - 1 + step % 4;
         for (uint32_t i = 0; i < N; ++i)
@@ -117,6 +195,7 @@ static void sparse_stream(void) {
 }
 
 int main(void) {
+  exact_repeat();
   sparse_stream();
   all_keys();
   large_stream();

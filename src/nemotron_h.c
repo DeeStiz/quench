@@ -263,6 +263,9 @@ static int check_request(nh_engine *e, const uint32_t *ids, uint32_t count,
 
 // Only prefill the unmatched suffix. Forced boundaries let the test driver
 // compare against a fresh request with exactly the same prefill arithmetic.
+// Returns 1 when q->prefill_progress cancels at a chunk boundary: the live
+// history no longer matches the advanced SSM state, so it is dropped.
+// Parked conversations are independent copies and survive.
 static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
                    const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
   int reuse = q && q->reuse;
@@ -291,6 +294,12 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
     if (run_rows(e, ids + e->pos, end - e->pos, end == count, first))
       return -1;
     e->chunk_s[r->chunks++] = now() - tc;
+    if (e->pos < count && q && q->prefill_progress &&
+        q->prefill_progress(q->context, e->pos, count)) {
+      r->chunk_seconds = e->chunk_s;
+      nh_park_clear_live(&e->park);
+      return 1;
+    }
   }
   r->chunk_seconds = e->chunk_s;
   if (reuse)
@@ -353,8 +362,14 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
   e->failed = 1;
   double start = now();
   uint32_t id = 0, n = 0;
-  if (prefill(e, q->ids, q->count, q, &id, r))
+  int status = prefill(e, q->ids, q->count, q, &id, r);
+  if (status < 0)
     return -1;
+  if (status) {
+    finish_result(e, r);
+    e->failed = 0;
+    return 0;
+  }
   double first_at = 0;
   double gpu0 = e->gpu_seconds;
   for (;;) {
@@ -511,6 +526,10 @@ static const char *nh_draft_mode(const qd_adapter *a) {
   return "plain";
 }
 
+static uint32_t nh_shed(qd_adapter *a, int level, uint64_t *freed) {
+  return nh_park_shed(&((nh_engine *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .arch = QD_ARCH_NEMOTRON_H,
     .name = "nemotron_h",
@@ -522,4 +541,5 @@ const qd_adapter_ops qd_nemotron_h_adapter_ops = {
     .warm = nh_warm,
     .error = nh_error,
     .draft_mode = nh_draft_mode,
+    .shed_parked = nh_shed,
 };

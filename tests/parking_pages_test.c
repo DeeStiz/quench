@@ -1,6 +1,7 @@
 // Exercise the production Qwen4 parking module (src/qwen4_park.c) on host
 // buffers, without a model, GPU or dead-stripping workaround.
 #include "../src/qwen4_park.h"
+#include "../src/park_shed.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -272,6 +273,27 @@ int main(void) {
   q4_drop_parked(keep);
   q4_parked_total(e, NULL, NULL, &count);
   assert(count == Q4_MAX_PARKED);
+  // Memory pressure (park_shed.h): a warning drops the least recent half of
+  // these equal conversations; their shared first page stays for the rest.
+  uint64_t newest = 0, before = q4_parked_total(e, NULL, NULL, &count), freed = 0;
+  q4_cache_page *shared = NULL;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    if (e->parks[i].valid) {
+      newest = e->parks[i].tick > newest ? e->parks[i].tick : newest;
+      shared = e->parks[i].pages[0];
+    }
+  assert(shared && shared->refs == Q4_MAX_PARKED);
+  uint32_t dropped = q4_park_shed(e, QD_SHED_WARN, &freed);
+  uint64_t after = q4_parked_total(e, NULL, NULL, &count);
+  assert(dropped == Q4_MAX_PARKED / 2 && count == Q4_MAX_PARKED - dropped);
+  assert(freed == before - after && freed > 0 && shared->refs == count);
+  int kept_newest = 0;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    kept_newest |= e->parks[i].valid && e->parks[i].tick == newest;
+  assert(kept_newest);
+  assert(q4_park_shed(e, QD_SHED_CRITICAL, &freed) == count && freed == after);
+  q4_parked_total(e, NULL, NULL, &count);
+  assert(!count && q4_park_shed(e, QD_SHED_CRITICAL, &freed) == 0 && !freed);
   for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
     q4_drop_parked(&e->parks[i]);
   free(e);

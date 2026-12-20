@@ -1,5 +1,6 @@
 // Nemotron-H host-RAM prompt snapshots and bounded conversation parking.
 #include "nemotron_h_park.h"
+#include "park_shed.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -188,4 +189,27 @@ void nh_park_save_prompt(nh_park_store *st, nh_stage_data_fn data_fn,
 void nh_park_push_live(nh_park_store *st, uint32_t id) {
   if (st->live.ids && st->live.length < st->capacity)
     st->live.ids[st->live.length++] = id;
+}
+
+// parked[] is oldest first. Remove from the highest index down so the
+// remaining indexes stay put.
+uint32_t nh_park_shed(nh_park_store *st, int level, uint64_t *freed) {
+  qd_shed_entry list[NH_PARK_MAX];
+  uint32_t drop[NH_PARK_MAX], n = st->parked_count;
+  uint8_t gone[NH_PARK_MAX] = {0};
+  uint64_t released = 0;
+  for (uint32_t i = 0; i < n; ++i)
+    list[i] = (qd_shed_entry){st->parked[i].bytes, i};
+  uint32_t k = qd_shed_select(level, list, n, drop);
+  for (uint32_t j = 0; j < k; ++j)
+    gone[drop[j]] = 1;
+  for (uint32_t i = n; i-- > 0;)
+    if (gone[i]) {
+      nh_history h = take_parked(st, i);
+      released += h.bytes;
+      discard(&h);
+    }
+  if (freed)
+    *freed = released;
+  return k;
 }

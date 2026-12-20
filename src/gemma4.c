@@ -675,6 +675,10 @@ static const char *draft_mode(const qd_adapter *a) {
   return ((const gemma *)a)->gram ? "copy" : "none";
 }
 
+static uint32_t shed_parked(qd_adapter *a, int level, uint64_t *freed) {
+  return gemma4_park_shed(((gemma *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_gemma4_adapter_ops = {
     .draft_mode = draft_mode,
     .arch = QD_ARCH_GEMMA4,
@@ -686,4 +690,5 @@ const qd_adapter_ops qd_gemma4_adapter_ops = {
     .capacity = capacity,
     .warm = warm,
     .error = message,
-    .logits = logits};
+    .logits = logits,
+    .shed_parked = shed_parked};

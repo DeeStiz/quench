@@ -3,6 +3,9 @@
 engine-abi-test: | build
 	$(PYTHON) tests/engine_abi_test.py > build/engine_abi_test.c
 	$(CC) $(CPPFLAGS) $(STRICT) -Isrc -fsyntax-only build/engine_abi_test.c
+# tools/profile_prefill.py and tests/profile_decode_test.py pass these
+# ctypes structures to stage_device.dylib; keep the mirror in step.
+portable-test: engine-abi-test
 
 forward-test: engine-abi-test
 

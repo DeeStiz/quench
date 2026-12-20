@@ -429,9 +429,11 @@ static int check_request(q35_engine *e, const uint32_t *ids, uint32_t count,
   return 0;
 }
 
+// Every request starts from a cleared state, so a cancellation (return 1
+// from q->prefill_progress at a chunk boundary) leaves nothing to undo.
 static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
                    const uint32_t *splits, uint32_t split_count, uint32_t *first,
-                   qd_engine_result *r) {
+                   const qd_engine_request *q, qd_engine_result *r) {
   double t = now();
   reset_state(e);
   r->reset_s = now() - t;
@@ -451,6 +453,12 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
       return -1;
     e->chunk_s[i] = now() - tc;
     done += e->chunks[i];
+    if (i + 1 < n && q && q->prefill_progress &&
+        q->prefill_progress(q->context, done, count)) {
+      r->chunks = i + 1;
+      r->chunk_seconds = e->chunk_s;
+      return 1;
+    }
   }
   r->chunk_seconds = e->chunk_s;
   return 0;
@@ -473,7 +481,7 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
     return -1;
   e->failed = 1;
   double start = now();
-  if (prefill(e, ids, count, NULL, 0, &out[0], r))
+  if (prefill(e, ids, count, NULL, 0, &out[0], NULL, r))
     return -1;
   double first_at = now();
   r->first_id_s = first_at - start;
@@ -518,8 +526,15 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   e->failed = 1;
   double start = now();
   uint32_t id = 0, n = 0;
-  if (prefill(e, q->ids, q->count, q->splits, q->split_count, &id, r))
+  int status = prefill(e, q->ids, q->count, q->splits, q->split_count, &id, q, r);
+  if (status < 0)
     return -1;
+  if (status) {
+    finish_result(e, r);
+    e->f.vision = NULL;
+    e->failed = 0;
+    return 0;
+  }
   double first_at = 0;
   double gpu0 = e->gpu_seconds;
   for (;;) {

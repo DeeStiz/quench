@@ -1,5 +1,7 @@
 // Qwen4 host-RAM snapshots, save points and shared-page conversation parking.
 #include "qwen4_park.h"
+#include "park_copy.h"
+#include "park_shed.h"
 
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -40,7 +42,8 @@ void q4_park_free(qwen4_park_state *e) {
   memset(e, 0, sizeof *e);
 }
 
-// Copy the rolling state of bank out (save) or in, in parallel across layers.
+// Copy the rolling state of bank out (save) or in (park_copy splits large
+// copies across threads).
 int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
   uint64_t offsets[Q4_STATE_PARTS];
   void *bufs[Q4_STATE_PARTS];
@@ -52,24 +55,11 @@ int q4_state_copy(qwen4_park_state *e, uint32_t bank, uint8_t *data, int save) {
     offsets[i] = off;
     off += e->state_sizes[i];
   }
-  const uint64_t *offs = offsets;
-  void *const *ptrs = bufs;
-  const uint64_t *sizes = e->state_sizes;
-#ifdef __APPLE__
-  dispatch_apply(e->state_count, DISPATCH_APPLY_AUTO, ^(size_t i) {
-    if (save)
-      memcpy(data + offs[i], ptrs[i], sizes[i]);
-    else
-      memcpy(ptrs[i], data + offs[i], sizes[i]);
-  });
-#else
-  for (size_t i = 0; i < e->state_count; ++i) {
-    if (save)
-      memcpy(data + offs[i], ptrs[i], sizes[i]);
-    else
-      memcpy(ptrs[i], data + offs[i], sizes[i]);
-  }
-#endif
+  pc_span spans[Q4_STATE_PARTS];
+  for (uint32_t i = 0; i < e->state_count; ++i)
+    spans[i] = save ? (pc_span){data + offsets[i], bufs[i], e->state_sizes[i]}
+                    : (pc_span){bufs[i], data + offsets[i], e->state_sizes[i]};
+  pc_copy(spans, e->state_count);
   return 0;
 }
 
@@ -610,4 +600,23 @@ int q4_unpark_prompt(qwen4_park_state *e, q4_parked *q, int consuming) {
   if (consuming)
     q4_drop_parked(q);
   return 0;
+}
+
+// Shared pages stay until their last parked owner goes, so the bytes
+// released come from the deduplicated totals.
+uint32_t q4_park_shed(qwen4_park_state *e, int level, uint64_t *freed) {
+  qd_shed_entry list[Q4_PARK_SLOTS];
+  uint32_t slot[Q4_PARK_SLOTS], drop[Q4_PARK_SLOTS], n = 0, count;
+  for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
+    if (e->parks[i].valid) {
+      list[n] = (qd_shed_entry){e->parks[i].bytes, e->parks[i].tick};
+      slot[n++] = i;
+    }
+  uint64_t before = q4_parked_total(e, NULL, NULL, &count);
+  uint32_t k = qd_shed_select(level, list, n, drop);
+  for (uint32_t j = 0; j < k; ++j)
+    q4_drop_parked(&e->parks[slot[drop[j]]]);
+  if (freed)
+    *freed = before - q4_parked_total(e, NULL, NULL, &count);
+  return k;
 }

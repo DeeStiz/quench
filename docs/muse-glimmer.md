@@ -95,6 +95,10 @@ mark still accounts for those writes. Snapshots include the assistant rings
 and keep their 16 disposable positions separate from live history. Elevated
 host pressure drops inactive snapshots and suspends new ones at the next
 pressure check. The active conversation and its saved prompt scores remain.
+The server also sheds between requests on a system pressure event
+([memory pressure](server.md#memory-pressure)). A warning drops the oldest
+snapshots and keeps admitting new ones. A critical level does the same as
+the check above.
 
 Run `make portable-test` and build the server, `build/chat_cli`,
 `build/stream_cli` and `build/stages.metallib`. In an exclusive GPU window

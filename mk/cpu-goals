@@ -21,6 +21,7 @@ audio-test
 ace-condition-test
 ace-music-test
 logit-sampler-test
+logit-sampler-benchmark
 qwen35-chat-test
 dust-chat-test
 sabi-test
@@ -83,6 +84,8 @@ nemochonk-residual-unit-test
 api-anthropic-test
 anthropic-http-test
 park-store-test
+park-copy-test
+park-copy-benchmark
 muse-glimmer-compare-test
 muse-glimmer-config-test
 muse-glimmer-park-test
@@ -92,3 +95,5 @@ muse-glimmer-chat-test
 verify-width-test
 manifest-lint-test
 graph-cache-test
+park-shed-test
+server-memory-http-test

@@ -460,6 +460,20 @@ static int unpark(qd_engine *e, q4_parked *q) {
   return 0;
 }
 
+// Forwards the decoder's per-segment chunk boundaries to the request's
+// prefill callback in prompt positions, counting the chunks it completed.
+typedef struct {
+  const qd_engine_request *q;
+  uint32_t offset, completed;
+} q4_progress;
+
+static int q4_on_progress(void *context, uint32_t done, uint32_t total) {
+  q4_progress *p = context;
+  (void)total;
+  ++p->completed;
+  return p->q->prefill_progress(p->q->context, p->offset + done, p->q->count);
+}
+
 static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
                         qd_engine_result *r) {
   qd_engine *e = (qd_engine *)a;
@@ -650,7 +664,9 @@ select:
                          ? ((count - 1) / chunk) * chunk : 0;
     r->fork = fork;
     uint32_t total = 0, position, bank, older, last;
-    for (uint32_t from_at = start; from_at < count;) {
+    q4_progress progress = {q, 0, 0};
+    int cancelled = 0;
+    for (uint32_t from_at = start; from_at < count && !cancelled;) {
       uint32_t stop = count;
       if (marking && (from_at / Q4_MARK_EVERY + 1) * Q4_MARK_EVERY < count)
         stop = (from_at / Q4_MARK_EVERY + 1) * Q4_MARK_EVERY;
@@ -667,21 +683,48 @@ select:
         chunks[n++] = end - at;
         at = end;
       }
-      if (qd_decoder_prefill(d, ids + from_at, stop - from_at, chunks, n, &first,
-                             hidden, e->seconds + total)) {
+      progress.offset = from_at;
+      progress.completed = 0;
+      qd_decoder_prefill_progress(d, q->prefill_progress ? q4_on_progress : NULL,
+                                  &progress);
+      int status = qd_decoder_prefill(d, ids + from_at, stop - from_at, chunks, n,
+                                      &first, hidden, e->seconds + total);
+      qd_decoder_prefill_progress(d, NULL, NULL);
+      if (status) {
         free(out);
         return decoder_error(e, "prefill");
+      }
+      if (qd_decoder_was_cancelled(d)) {
+        total += progress.completed;
+        cancelled = 1;
+        break;
       }
       total += n;
       qd_decoder_state(d, &position, &bank, &older, &last);
       if (stop < count) {
         q4_take_into(pk, pk->marks, Q4_MARKS, ids, stop, bank, 0, hidden, NULL, 0);
         qd_decoder_carry(d, hidden);
+        cancelled = q->prefill_progress && q->prefill_progress(q->context, stop, count);
       }
       from_at = stop;
     }
     r->chunks = total;
     r->chunk_seconds = e->seconds;
+    if (cancelled) {
+      // The live state stops at a chunk boundary and is discarded. Snapshots
+      // and save points at or below it stay valid, as do parked pages.
+      qd_decoder_carry(d, NULL);
+      qd_decoder_sampling(d, NULL);
+      free(out);
+      pk->live_len = 0;
+      if (q->vision) {
+        forget(e);
+        qd_decoder_vision(d, NULL);
+      }
+      r->parked_bytes = q4_parked_total(pk, NULL, NULL, &r->parked);
+      e->failed = 0;
+      return 0;
+    }
     const uint16_t *logits = qd_decoder_prefill_logits(d);
     if (q->reuse) {
       q4_take_snapshot(pk, ids, count, bank, first, hidden);
@@ -792,6 +835,11 @@ static void qwen4_close(qd_adapter *a) {
   free(e);
 }
 
+static uint32_t qwen4_shed(qd_adapter *a, int level, uint64_t *freed) {
+  qd_engine *e = (qd_engine *)a;
+  return e->options.park_count ? q4_park_shed(&e->park, level, freed) : 0;
+}
+
 #undef qd_engine
 
 const qd_adapter_ops qd_qwen4_adapter_ops = {
@@ -805,4 +853,5 @@ const qd_adapter_ops qd_qwen4_adapter_ops = {
     .warm = qwen4_warm,
     .error = qwen4_error,
     .draft_mode = qwen4_draft_mode,
+    .shed_parked = qwen4_shed,
 };

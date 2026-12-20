@@ -537,6 +537,7 @@ A throwaway CPU emulation of that rounding (numpy over the packed codes; not com
 
 ### Tried and dropped
 
+- **Staged prefill projections (December 19, 2026).** Sending the q4g64 GDP and attention projections of 16 or more rows through `affine_staged_rows_q4/q8` (via `q35_matrix_project`) raised median 3,000-ID prefill from 521.3 to 1,836.0 IDs/s (1,024-row chunks, 4 A,B,B,A pairs). The 75-ID prompt matched, but output ID 15 of 16 on the 3,000-ID prompt changed from 8655 to 3475. Not shipped until the oracle shows whether that is a near tie ([decision](experiments.md#december-19-2026-affine-projection-routing)).
 - **Reusing `q35_gdn_recur`.** It does one delta step per token, with a per-head v and beta and MLX's mean-based q/k norm with BF16 intermediates. NemoChonk needs three steps and plain L2 with eps inside the sum.
 - **Reusing `q35_gated_rmsnorm`.** It norms and then gates, with a Dv-wide weight. The oracle gates and then norms, with a 1,536-wide `o_norm`.
 - **Reusing `q35_conv_silu`.** It rounds the conv sum to BF16 before SiLU and has no checkpoints. `ncg_conv` rounds once and can capture.
@@ -1383,6 +1384,7 @@ Server log before [grouped BF16 sampling](#host-sampling), prompt IDs → first 
 | Starts with the last prompt but branches inside the reply | At the end of the prompt. The engine restores its GDP state and convolution windows and replays the changed suffix from there. |
 | Equals either of those sequences | Uses the saved logits or greedy choice directly. Sampling begins again with the request's seed and penalties. |
 | Earlier edit, model switch or missing checkpoint | Full prefill. There is no parked history. |
+| After a prompt stopped between chunks (the client left) | Full prefill. The GDP state had moved past both places, so the engine dropped the history. |
 
 Attention KV and FP8 indexer rows are append-only up to either boundary, so neither is copied. The single host checkpoint adds about 28 MiB at 65,536 positions for the 32 GDP layers, BF16 logits, greedy ID and token history. Its size is independent of the reply length. It is allocated on first use and falls back to a cold prefill if allocation fails.
 

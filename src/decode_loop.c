@@ -128,6 +128,11 @@ struct qd_decoder {
   // and is never fed to the trunk.
   int (*emit)(void *, uint32_t *, uint32_t);
   void *emit_context;
+  // qd_decoder_prefill_progress: polled after each completed prefill chunk
+  // but the last; nonzero stops qd_decoder_prefill there (cancelled).
+  int (*progress)(void *, uint32_t, uint32_t);
+  void *progress_context;
+  int cancelled;
   // Sampling (qd_decoder_sampling): the verification logits and the IDs
   // output so far for the presence penalty.
   int sampling, gpu_topk, has_topk_meta;
@@ -907,10 +912,20 @@ static int prime_chunk(qd_decoder *d, uint32_t bank, const uint32_t *tokens,
   return 0;
 }
 
+void qd_decoder_prefill_progress(
+    qd_decoder *d, int (*fn)(void *context, uint32_t done, uint32_t total),
+    void *context) {
+  d->progress = fn;
+  d->progress_context = context;
+}
+
+int qd_decoder_was_cancelled(const qd_decoder *d) { return d->cancelled; }
+
 int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
                        const uint32_t *chunks, uint32_t chunk_count,
                        uint32_t *next, uint16_t *hidden, double *seconds) {
   d->error[0] = 0;
+  d->cancelled = 0;
   if (d->broken)
     return fail(d, "an earlier decode step failed");
   if (!d->ple_ready)
@@ -1078,6 +1093,14 @@ int qd_decoder_prefill(qd_decoder *d, const uint32_t *ids, uint32_t count,
     }
     if (seconds)
       seconds[c] = now() - t0;
+    // The chunk has finished on the GPU. Stopping here leaves a consistent
+    // prefix of done + rows positions; drain the next chunk's PLE gather.
+    if (!last && d->progress && d->progress(d->progress_context, done + rows, count)) {
+      d->cancelled = 1;
+      int status = ple_finish(d);
+      qd_model_ple_slot(d->model, 0);
+      return status;
+    }
   }
   qd_model_ple_slot(d->model, 0);
   return 0;

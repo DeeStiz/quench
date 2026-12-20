@@ -1,5 +1,6 @@
 // Pure-CPU unit tests for src/nemotron_h_park.c (snapshots + bounded parking).
 #include "../src/nemotron_h_park.h"
+#include "../src/park_shed.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -82,6 +83,14 @@ int main(void) {
   assert(r.reuse_source == QD_REUSE_PARKED && r.reused == 5 && r.parked == 1);
   assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x31);
   assert(((uint8_t *)g_bufs[ph.layers[1].k_cache])[0] == 0x33);
+
+  // Memory pressure drops the parked conversation (A), never the live one.
+  uint64_t freed = 0;
+  assert(nh_park_shed(&st, QD_SHED_WARN, &freed) == 1 && freed && !st.parked_count &&
+         !st.parked_bytes);
+  assert(st.live.ids && st.live.length == 5 && st.live.ids[0] == 7);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x31);
+  assert(nh_park_shed(&st, QD_SHED_CRITICAL, &freed) == 0 && !freed);
 
   nh_park_free(&st);
   for (unsigned i = 1; i < id; ++i) free(g_bufs[i]);

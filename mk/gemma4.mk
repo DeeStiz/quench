@@ -10,8 +10,8 @@ GEMMA4_MODEL ?= $(HOME)/models/gemma-4-12B-it-4bit
 build/gemma4_config_test: $(OBJ)/tests/gemma4_config_test.o $(OBJ)/src/gemma4_config.o $(OBJ)/src/checkpoint.o Makefile | build
 	$(CC) $(LDFLAGS) $(OBJ)/tests/gemma4_config_test.o $(OBJ)/src/gemma4_config.o $(OBJ)/src/checkpoint.o $(JSON_LIBS) -lm -o $@
 
-build/gemma4_park_test: $(OBJ)/tests/gemma4_park_test.o $(OBJ)/src/gemma4_park.o Makefile | build
-	$(CC) $(LDFLAGS) $(OBJ)/tests/gemma4_park_test.o $(OBJ)/src/gemma4_park.o -o $@
+build/gemma4_park_test: $(OBJ)/tests/gemma4_park_test.o $(OBJ)/src/gemma4_park.o $(OBJ)/src/park_copy.o Makefile | build
+	$(CC) $(LDFLAGS) $(OBJ)/tests/gemma4_park_test.o $(OBJ)/src/gemma4_park.o $(OBJ)/src/park_copy.o -o $@
 
 .PHONY: gemma4-config-test gemma4-park-test gemma4-chat-test
 gemma4-config-test: build/gemma4_config_test
