@@ -8,6 +8,8 @@ and the converted NemoChonk folder as --alt-model (and, with --tts, a
 Qwen3-TTS lane), then checks, at temperature 0 unless noted:
   - a chat completion, a streamed one, a two-turn conversation and a tool
     call round trip on NemoChonk, with reasoning and finish reasons;
+  - an unrelated prompt starts cold (0 cached IDs), and the first request's
+    prompt comes back from parking with every ID cached;
   - seeded sampling (temperature 0.7) gives the same reply on a cached retry;
   - with --tts: Qwen3-TTS answers beside the primary, the switch to NemoChonk
     unloads it, it answers 503 while NemoChonk is active and 200 again after
@@ -193,6 +195,16 @@ def run(base, a, log_path):
         check("tool round trip -> teal", "teal" in ((c.get("message") or {}).get("content") or "").lower()
               and c.get("finish_reason") == "stop", text)
 
+    # A prompt that leaves every held conversation inside its prompt.
+    status, text = post(v1, dict(body, messages=[
+        {"role": "user", "content": "Name one prime number between 10 and 20. Digits only."}]), timeout=900)
+    u = json.loads(text).get("usage", {}) if status == 200 else {}
+    check("unrelated prompt starts cold",
+          status == 200 and u.get("prompt_tokens_details", {}).get("cached_tokens") == 0, u)
+
+    # The seeded request renders the first request's prompt ("pong"), which
+    # was parked when the next request shared nothing with it (--park
+    # defaults to 8): it comes back from host memory, then is reused live.
     sampled = dict(body, temperature=0.7, top_p=0.95, seed=321)
     replies = []
     for retry in range(2):
@@ -200,8 +212,9 @@ def run(base, a, log_path):
         data = json.loads(text) if status == 200 else {}
         u = data.get("usage", {})
         hit = u.get("prompt_tokens_details", {}).get("cached_tokens")
-        check("seeded request reuses exactly its prompt" if retry else "unrelated prompt starts cold",
-              status == 200 and hit == (u["prompt_tokens"] if retry else 0), u)
+        check("seeded request reuses exactly its prompt" if retry
+              else "seeded request restores the parked pong prompt",
+              status == 200 and hit == u["prompt_tokens"], u)
         replies.append(data["choices"][0] if status == 200 else text)
     check("seeded sampling (t 0.7) repeats and answers", replies[0] == replies[1]
           and "pong" in ((replies[0].get("message") or {}).get("content") or "").lower(), replies)
