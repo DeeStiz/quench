@@ -210,6 +210,7 @@ src/decode_loop.c
 src/dflash.c
 src/dspark.c
 src/verify_width.h
+src/copy_draft.h
 mk/provider_policy.mk
 mk/parking.mk
 mk/inkling2.mk
