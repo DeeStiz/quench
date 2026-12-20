@@ -796,7 +796,8 @@ static int on_ids(void *context, uint32_t *ids, uint32_t count) {
   return x->ended || x->stops.sequence || gone(x->c);
 }
 
-static const char *effort_name(const qd_provider_policy *pol, const char *requested) {
+static const char *effort_name(const qd_provider_policy *pol, uint32_t quirks,
+                               const char *requested) {
   if (!requested)
     return NULL;
   if (pol->native_effort_names) {
@@ -809,6 +810,8 @@ static const char *effort_name(const qd_provider_policy *pol, const char *reques
         return map[i].to;
     return requested;
   }
+  if ((quirks & QD_TOK_QWEN38_TEMPLATE) && !strcasecmp(requested, "medium"))
+    return "medium";
   static const struct { const char *from, *to; } map[] = {
       {"none", "off"}, {"off", "off"},       {"minimal", "low"}, {"low", "low"},
       {"medium", "high"}, {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}};
@@ -1474,7 +1477,8 @@ static void chat_locked(server *s, connection *c, json_t *body,
                                                    : json_is_true(preserve))};
   if (qc_effort_for(s->tokenizer,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
-                    effort_name(pol, json_string_value(effort_v)),
+                    effort_name(pol, qt_quirks(s->tokenizer),
+                                json_string_value(effort_v)),
                     &o.effort, error, sizeof error)) {
     respond_error(c, 400, "invalid_request_error", NULL, error);
     return;

@@ -388,7 +388,35 @@ static int qwen35_effort(int enable_thinking, const char *effort, int *out,
                          char *error, size_t size) {
   if (enable_thinking < 0 && !effort)
     enable_thinking = 0;
-  return qc_effort(enable_thinking, effort, out, error, size);
+  int level = -1;
+  if (effort) {
+    static const struct { const char *name; int value; } map[] = {
+        {"off", QC_EFFORT_OFF},
+        {"low", QC_EFFORT_LOW},
+        {"medium", QC_EFFORT_MEDIUM},
+        {"high", QC_EFFORT_HIGH},
+        {"xhigh", QC_EFFORT_XHIGH}};
+    for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
+      if (!strcmp(effort, map[i].name))
+        level = map[i].value;
+    if (level < 0)
+      return qc_fail(error, size,
+                     "unsupported reasoning_effort value: '%s', expected one of "
+                     "xhigh, high, medium, low, off",
+                     effort);
+  }
+  if (enable_thinking < 0)
+    *out = level < 0 ? QC_EFFORT_HIGH : level;
+  else if (!enable_thinking && (level < 0 || level == QC_EFFORT_OFF))
+    *out = QC_EFFORT_OFF;
+  else if (enable_thinking && level != QC_EFFORT_OFF)
+    *out = level < 0 ? QC_EFFORT_HIGH : level;
+  else
+    return qc_fail(error, size,
+                   "conflicting thinking settings: enable_thinking=%s "
+                   "reasoning_effort=%s",
+                   enable_thinking ? "True" : "False", effort ? effort : "None");
+  return 0;
 }
 
 static uint32_t qwen35_stop_ids(const qt_tokenizer *t, uint32_t stops[3]) {
