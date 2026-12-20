@@ -1,12 +1,13 @@
 // Host-RAM parking for the converted Mistral 5 NemoChonk engine. The live
 // conversation (nemochonk_prefix.h: its IDs and the GDP state at the end of
 // its prompt) stays on the device; a request that would overwrite it first
-// copies it to host memory, with every GDP block's state, the logits, the top
-// ID and the attention rows it filled (K, V, indexer key and scale). A later
-// request that reuses more of a parked conversation than of the live one
-// restores it and resumes as nk_prefix_resume would: the whole history, or
-// the prompt snapshot when the new IDs leave the reply. Bounded by
-// park_count and park_bytes, oldest dropped first. No Metal dependency.
+// copies it to host memory: its IDs, its prompt snapshot and the attention
+// rows below the prompt (K, V, indexer key and scale). Rows and state the
+// reply's decode steps wrote are not kept, since a resume never uses them. A
+// later request that reuses more of a parked conversation than of the live
+// one (both counted at their prompts) restores it at the end of its prompt
+// and replays the rest, as nk_prefix_resume does. Bounded by park_count and
+// park_bytes, oldest dropped first. No Metal dependency.
 #ifndef QUENCH_NEMOCHONK_PARK_H
 #define QUENCH_NEMOCHONK_PARK_H
 
@@ -16,7 +17,7 @@ enum { NK_PARK_MAX = 16 };
 
 typedef struct {
   nk_prefix p;           // its IDs (exactly length of them) and prompt snapshot
-  unsigned char *packed; // device state at p.length
+  unsigned char *packed; // attention rows [0, p.prompt)
   size_t bytes;          // host bytes held, counted against park_bytes
 } nk_parked;
 
@@ -29,13 +30,15 @@ typedef struct {
 
 void nk_park_init(nk_park_store *s, uint32_t park_count, uint64_t park_bytes);
 void nk_park_free(nk_park_store *s);
-// Host bytes of the device state at length positions (without the IDs and
-// the prompt snapshot).
+// Host bytes of the attention rows of length positions plus one copy of the
+// rolling state (GDP, logits, greedy ID): a parked conversation holds this
+// at its prompt, besides its IDs.
 size_t nk_park_state_bytes(const nk_forward *f, uint32_t length);
 // Call before nk_prefix_resume, after validating the request. When a parked
-// conversation reuses more of ids than live does, parks live and moves the
-// parked one onto the device and into live; when nothing reuses any of ids,
-// parks live. Sets r->parked, parked_bytes and park_s. Returns 1 when it
+// conversation reuses more of ids than live does (nk_prefix_match: each at
+// most its prompt), parks live and moves the parked one onto the device and
+// into live, rewound to its prompt; when nothing reuses any of ids, parks
+// live. Sets r->parked, parked_bytes and park_s. Returns 1 when it
 // restored a parked conversation (the caller then reports QD_REUSE_PARKED),
 // 0 when not, -1 when host memory ran out (live is then empty).
 int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_data_fn data,

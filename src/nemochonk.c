@@ -6,8 +6,10 @@
 // (decode_graph.c) and the merged kernel emitters (src/nemochonk_*.c), wired
 // by the Metal-free graph builder (src/nemochonk_graph.c) the planner shares.
 //
-// Text only. Streamed requests can reuse the resident GDP state or its
-// prompt checkpoint. The attention KV and FP8 indexer rows remain in place.
+// Text only. Streamed requests resume at the last prompt's checkpoint, never
+// at state a decode step wrote, and replay the rest as prefill, so a reused
+// reply equals a cold one. The attention KV and FP8 indexer rows below the
+// prompt remain in place.
 // With park_count, a conversation another request would overwrite moves to
 // host memory and comes back when its IDs return (src/nemochonk_park.c).
 // Fixed-ID requests reset. No MTP drafts or vision.

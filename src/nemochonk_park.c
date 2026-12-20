@@ -37,24 +37,21 @@ size_t nk_park_state_bytes(const nk_forward *f, uint32_t length) {
   return bytes;
 }
 
+// Only the attention rows below the prompt: the GDP state, logits and ID a
+// resume needs are the prompt snapshot (nemochonk_prefix.h), and rows past
+// the prompt were written by decode steps, which a resume never keeps.
 static void transfer(const nk_forward *f, nk_data_fn data, unsigned char *p, uint32_t rows,
                      int restore) {
-  size_t state = ncg_state_bytes(&f->d.gdp), conv = ncg_conv_bytes(&f->d.gdp);
   size_t kv = (size_t)rows * attn_row_bytes(f);
   pc_batch b = {0};
-  p = queue(&b, p, data(f->logits), (size_t)f->vocab * 2u, restore);
-  p = queue(&b, p, data(f->token), sizeof(uint32_t), restore);
-  for (uint32_t i = 0; i < f->blocks; ++i) {
+  for (uint32_t i = 0; rows && i < f->blocks; ++i) {
     const nk_block *k = &f->block[i];
-    if (k->mixer == NCR_MIX_GDP) {
-      p = queue(&b, p, data(k->gdp_cache.state), state, restore);
-      p = queue(&b, p, data(k->gdp_cache.conv), conv, restore);
-    } else if (rows) {
-      p = queue(&b, p, data(k->attn_cache.k), kv, restore);
-      p = queue(&b, p, data(k->attn_cache.v), kv, restore);
-      p = queue(&b, p, data(k->attn_cache.ik), (size_t)rows * f->d.attn.index_dim, restore);
-      p = queue(&b, p, data(k->attn_cache.iks), (size_t)rows * 4u, restore);
-    }
+    if (k->mixer == NCR_MIX_GDP)
+      continue;
+    p = queue(&b, p, data(k->attn_cache.k), kv, restore);
+    p = queue(&b, p, data(k->attn_cache.v), kv, restore);
+    p = queue(&b, p, data(k->attn_cache.ik), (size_t)rows * f->d.attn.index_dim, restore);
+    p = queue(&b, p, data(k->attn_cache.iks), (size_t)rows * 4u, restore);
   }
   pc_run(&b);
   pc_free(&b);
@@ -75,14 +72,15 @@ static nk_parked take(nk_park_store *s, uint32_t i) {
   return e;
 }
 
-// Copies live to host memory and empties live. A conversation that cannot
-// be parked stays live and is overwritten by the request.
+// Copies live to host memory and empties live: its IDs, prompt snapshot and
+// the attention rows below the prompt. A conversation that cannot be parked
+// stays live and is overwritten by the request.
 static void park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_data_fn data) {
-  if (!live->length || !live->ids || !s->park_count)
+  if (!live->length || !live->ids || !live->prompt || !live->snapshot || !s->park_count)
     return;
-  size_t packed = nk_park_state_bytes(f, live->length);
-  size_t snapshot = live->prompt && live->snapshot ? nk_park_state_bytes(f, 0) : 0;
-  size_t bytes = packed + snapshot + (size_t)live->length * sizeof(uint32_t);
+  size_t rolling = nk_park_state_bytes(f, 0);
+  size_t packed = nk_park_state_bytes(f, live->prompt) - rolling;
+  size_t bytes = packed + rolling + (size_t)live->length * sizeof(uint32_t);
   if (bytes > s->park_bytes)
     return;
   while (s->count && (s->count >= NK_PARK_MAX || s->count >= s->park_count ||
@@ -90,17 +88,12 @@ static void park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk
     nk_parked old = take(s, 0);
     drop(&old);
   }
-  nk_parked e = {.packed = malloc(packed), .bytes = bytes};
+  nk_parked e = {.packed = malloc(packed ? packed : 1), .bytes = bytes};
   if (!e.packed)
     return;
-  transfer(f, data, e.packed, live->length, 0);
+  transfer(f, data, e.packed, live->prompt, 0);
   e.p = *live;
   *live = (nk_prefix){0};
-  if (!snapshot) {
-    free(e.p.snapshot);
-    e.p.snapshot = NULL;
-    e.p.prompt = 0;
-  }
   uint32_t *ids = realloc(e.p.ids, (size_t)e.p.length * sizeof *ids);
   if (ids)
     e.p.ids = ids;
@@ -136,7 +129,7 @@ int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_da
     park_live(s, live, f, data);
     if (saved.packed) {
       nk_prefix_clear(live);
-      transfer(f, data, saved.packed, saved.p.length, 1);
+      transfer(f, data, saved.packed, saved.p.prompt, 1);
       free(saved.packed);
       *live = saved.p;
       live->capacity = f->capacity;
@@ -146,11 +139,9 @@ int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_da
         return -1;
       }
       live->ids = grown;
-      // nk_prefix_save writes the next prompt checkpoint here.
-      if (!live->snapshot && !(live->snapshot = malloc(nk_park_state_bytes(f, 0)))) {
-        nk_prefix_clear(live);
-        return -1;
-      }
+      // The device now holds the rows below the prompt; the snapshot
+      // supplies the rest of the state at the end of the prompt.
+      nk_prefix_rewind(live, f, data);
       restored = 1;
     }
     r->park_s = now() - t;

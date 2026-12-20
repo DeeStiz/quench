@@ -1,5 +1,6 @@
-// NemoChonk host-RAM parking without Metal: parking on a switch, whole and
-// prompt-snapshot restores, budgets and memory-pressure shedding.
+// NemoChonk host-RAM parking without Metal: parking on a switch, restores at
+// the prompt snapshot (never the decoded rows), selection by the prompt each
+// conversation can resume, budgets and memory-pressure shedding.
 #include "../src/nemochonk_park.h"
 #include "../src/park_shed.h"
 
@@ -109,28 +110,33 @@ int main(void) {
   paint_rows(3, 4, 0x20);
   nk_prefix_push(&live, 4);
 
-  // Another conversation parks A (prompt 3, four IDs fed).
+  // Another conversation parks A (prompt 3, four IDs fed): its IDs, prompt
+  // snapshot and the three rows below the prompt, not the decoded row.
   const uint32_t b[] = {9, 10, 11, 12, 13};
   r = resume(b, 4);
-  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.parked == 1 && r.parked_bytes);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.parked == 1);
+  assert(r.parked_bytes == nk_park_state_bytes(&f, 3) + 4 * sizeof(uint32_t));
   assert(!live.length && park.list[0].p.length == 4 && park.list[0].p.prompt == 3);
   paint_rolling(30);
   paint_rows(0, 4, 0x30);
   nk_prefix_save(&live, &f, data, b, 4, 0);
   paint_rolling(40);
+  paint_rows(4, 5, 0x40);
   nk_prefix_push(&live, 13);
 
-  // A's whole history comes back with its rows, and B is parked.
+  // A comes back at the end of its prompt: the prompt's rows and snapshot,
+  // and the request replays 4 and 77 as prefill. B is parked.
   const uint32_t a2[] = {1, 2, 3, 4, 77};
   r = resume(a2, 5);
-  assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && r.parked == 1);
-  assert(rolling_is(20) && rows_are(0, 3, 0x10) && rows_are(3, 4, 0x20));
-  assert(live.capacity == CAP && live.length == 4);
+  assert(r.reused == 3 && r.reuse_source == QD_REUSE_PARKED && r.parked == 1 && r.shared == 4);
+  assert(rolling_is(10) && rows_are(0, 3, 0x10) && rows_are(3, 4, 0x30) &&
+         rows_are(4, 5, 0x40));
+  assert(live.capacity == CAP && live.length == 3 && live.prompt == 3);
   paint_rolling(50);
-  nk_prefix_save(&live, &f, data, a2, 5, 4);
+  nk_prefix_save(&live, &f, data, a2, 5, 3);
   nk_prefix_push(&live, 6);
 
-  // B's prompt again: parked, then its prompt snapshot (B fed 13 after it).
+  // B's prompt again: parked, at its prompt snapshot (B fed 13 after it).
   r = resume(b, 4);
   assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && rolling_is(30) &&
          rows_are(0, 4, 0x30));
@@ -140,6 +146,39 @@ int main(void) {
   const uint32_t c[] = {1, 2, 99};
   r = resume(c, 3);
   assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.shared == 2 && r.parked == 1);
+  nk_park_free(&park);
+  nk_prefix_clear(&live);
+
+  // Selection compares what each conversation can resume, at most its
+  // prompt: a parked 4-ID prompt beats a live 2-ID prompt whose reply
+  // matches 6 IDs of the request.
+  nk_park_init(&park, 2, 1u << 20);
+  const uint32_t p1[] = {1, 2, 3, 4}, x[] = {1, 2}, q[] = {1, 2, 3, 4, 5, 6, 7};
+  resume(p1, 4);
+  paint_rolling(60);
+  paint_rows(0, 4, 0x50);
+  nk_prefix_save(&live, &f, data, p1, 4, 0);
+  nk_prefix_push(&live, 50);
+  r = resume(x, 2); // ends inside p1's prompt: cold, parks p1
+  assert(!r.reused && r.parked == 1 && r.shared == 2);
+  paint_rolling(70);
+  paint_rows(0, 2, 0x60);
+  nk_prefix_save(&live, &f, data, x, 2, 0);
+  for (uint32_t id = 3; id <= 6; ++id)
+    nk_prefix_push(&live, id);
+  {
+    uint32_t shared = 0;
+    assert(nk_prefix_match(&live, q, 7, &shared) == 2 && shared == 6);
+  }
+  r = resume(q, 7);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && r.shared == 6 && r.parked == 1);
+  assert(rolling_is(60) && rows_are(0, 4, 0x50));
+  // The live one was parked with its 2-ID prompt and comes back for it.
+  assert(park.list[0].p.prompt == 2 && park.list[0].p.length == 6);
+  nk_prefix_save(&live, &f, data, q, 7, 4);
+  r = resume(x, 2);
+  assert(r.reused == 2 && r.reuse_source == QD_REUSE_PARKED && rolling_is(70) &&
+         rows_are(0, 2, 0x60));
   nk_park_free(&park);
   nk_prefix_clear(&live);
 
