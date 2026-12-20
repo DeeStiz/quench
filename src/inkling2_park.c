@@ -81,6 +81,15 @@ static void copy_global_kv(const ink_park_store *st, const ink_visit_state *vs,
   pc_free(&b);
 }
 
+static void free_snapshot(ink_snapshot *s) {
+  free(s->ids);
+  free(s->conv_data);
+  free(s->sliding_data);
+  free(s->dspark_local);
+  free(s->logits);
+  memset(s, 0, sizeof *s);
+}
+
 static void drop_park(ink_parked *p) {
   free(p->ids);
   free(p->conv_data);
@@ -88,7 +97,47 @@ static void drop_park(ink_parked *p) {
   free(p->global_data);
   free(p->dspark_local);
   free(p->dspark_global);
+  free_snapshot(&p->mark);
   memset(p, 0, sizeof *p);
+}
+
+// Host bytes a snapshot holds besides its IDs.
+static uint64_t snapshot_bytes(const ink_park_store *st, const ink_snapshot *s,
+                               uint64_t ds_local) {
+  return st->conv_bytes + st->sliding_bytes + (uint64_t)st->cfg.unpadded_vocab * 2u +
+         (s->dspark_local ? ds_local : 0u) + (uint64_t)s->len * sizeof(uint32_t);
+}
+
+// The newest valid snapshot whose IDs are a prefix of ids[0..len), or -1.
+static int prefix_snapshot(const ink_park_store *st, const uint32_t *ids, uint32_t len) {
+  int best = -1;
+  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
+    const ink_snapshot *s = &st->snaps[i];
+    if (!s->valid || !s->len || s->len > len ||
+        memcmp(s->ids, ids, (size_t)s->len * sizeof(uint32_t)))
+      continue;
+    if (best < 0 || s->len > st->snaps[best].len)
+      best = (int)i;
+  }
+  return best;
+}
+
+// Move a snapshot's buffers into the least recent snapshot slot.
+static void install_snapshot(ink_park_store *st, ink_snapshot *from) {
+  ink_snapshot *slot = &st->snaps[0];
+  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
+    if (!st->snaps[i].valid) {
+      slot = &st->snaps[i];
+      break;
+    }
+    if (st->snaps[i].tick < slot->tick)
+      slot = &st->snaps[i];
+  }
+  free_snapshot(slot);
+  *slot = *from;
+  memset(from, 0, sizeof *from);
+  slot->tick = ++st->reuse_tick;
+  slot->valid = 1;
 }
 
 int ink_park_init(ink_park_store *st, const ink_config *cfg, uint32_t capacity,
@@ -116,13 +165,8 @@ int ink_park_init(ink_park_store *st, const ink_config *cfg, uint32_t capacity,
 
 void ink_park_free(ink_park_store *st) {
   free(st->live);
-  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
-    free(st->snaps[i].ids);
-    free(st->snaps[i].conv_data);
-    free(st->snaps[i].sliding_data);
-    free(st->snaps[i].dspark_local);
-    free(st->snaps[i].logits);
-  }
+  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i)
+    free_snapshot(&st->snaps[i]);
   for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
     drop_park(&st->parks[i]);
   memset(st, 0, sizeof *st);
@@ -218,6 +262,15 @@ static void park_live(ink_park_store *st, const ink_visit_state *vs,
                   ds_gbytes + (uint64_t)st->live_len * sizeof(uint32_t);
   if (need > st->park_bytes)
     return;
+  // Carry the prompt snapshot along when the budget admits it too.
+  int mark = prefix_snapshot(st, st->live, st->live_len);
+  if (mark >= 0) {
+    uint64_t with = need + snapshot_bytes(st, &st->snaps[mark], ds_lbytes);
+    if (with <= st->park_bytes)
+      need = with;
+    else
+      mark = -1;
+  }
   uint32_t limit = st->park_count < INK_MAX_PARKED ? st->park_count : INK_MAX_PARKED;
   for (;;) {
     uint32_t cnt = 0;
@@ -265,6 +318,10 @@ static void park_live(ink_park_store *st, const ink_visit_state *vs,
     ds->copy_local(ds->ctx, p->dspark_local, 1);
   if (ds_gbytes)
     ds->copy_global(ds->ctx, p->dspark_global, st->live_len, 1);
+  if (mark >= 0) {
+    p->mark = st->snaps[mark];
+    memset(&st->snaps[mark], 0, sizeof st->snaps[mark]);
+  }
   p->len = st->live_len;
   p->bytes = need;
   p->tick = ++st->reuse_tick;
@@ -277,56 +334,65 @@ void ink_park_prune_snapshots(ink_park_store *st, uint32_t from) {
       st->snaps[i].valid = 0;
 }
 
+static void restore_snapshot(const ink_park_store *st, const ink_visit_state *vs,
+                             ink_stage_data_fn data_fn, const ink_dspark_hooks *ds,
+                             const ink_snapshot *s, uint32_t count, ink_resume_info *out) {
+  copy_conv_all(st, vs, data_fn, s->conv_data, 0);
+  copy_sliding_all(st, vs, data_fn, s->sliding_data, 0);
+  if (ds && ds->ctx && s->dspark_local)
+    ds->copy_local(ds->ctx, s->dspark_local, 0);
+  out->from = s->len;
+  if (s->len == count) {
+    out->have_first = 1;
+    out->first = s->first;
+    out->exact_logits = s->has_logits ? s->logits : NULL;
+  }
+}
+
+// Picks the deepest of: the live sequence (a strict prefix of the prompt), a
+// prompt snapshot, a parked conversation (a strict prefix) or a parked
+// conversation's prompt snapshot. Ties prefer the choice that copies least.
 void ink_park_resume(ink_park_store *st, const ink_visit_state *vs,
                      ink_stage_data_fn data_fn, const ink_dspark_hooks *ds,
                      const uint32_t *ids, uint32_t count,
                      ink_resume_info *out) {
   memset(out, 0, sizeof *out);
   out->reuse_source = QD_REUSE_NONE;
-  // 1. Live resident strict prefix.
-  if (st->live_len > 0 && st->live_len < count &&
-      !memcmp(st->live, ids, (size_t)st->live_len * sizeof(uint32_t))) {
-    out->from = st->live_len;
+  uint32_t live = st->live_len > 0 && st->live_len < count &&
+                          !memcmp(st->live, ids, (size_t)st->live_len * sizeof(uint32_t))
+                      ? st->live_len
+                      : 0;
+  int best_s = prefix_snapshot(st, ids, count);
+  uint32_t snap = best_s >= 0 ? st->snaps[best_s].len : 0;
+  int best_p = -1, full = 0;
+  uint32_t park = 0;
+  for (uint32_t i = 0; st->park_count && i < INK_MAX_PARKED; ++i) {
+    const ink_parked *p = &st->parks[i];
+    if (!p->valid)
+      continue;
+    uint32_t n = 0;
+    int whole = 0;
+    if (p->len < count && !memcmp(p->ids, ids, (size_t)p->len * sizeof(uint32_t)))
+      n = p->len, whole = 1;
+    else if (p->mark.valid && p->mark.len <= count &&
+             !memcmp(p->mark.ids, ids, (size_t)p->mark.len * sizeof(uint32_t)))
+      n = p->mark.len;
+    if (n > park)
+      park = n, best_p = (int)i, full = whole;
+  }
+  if (live && live >= snap && live >= park) {
+    out->from = live;
     out->reuse_source = QD_REUSE_LIVE;
     return;
   }
-  // 2. Exact or prefix snapshot in memory.
-  int best_s = -1;
-  for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i) {
-    if (!st->snaps[i].valid || st->snaps[i].len > count)
-      continue;
-    if (!memcmp(st->snaps[i].ids, ids, (size_t)st->snaps[i].len * sizeof(uint32_t)))
-      if (best_s < 0 || st->snaps[i].len > st->snaps[best_s].len)
-        best_s = (int)i;
-  }
-  if (best_s >= 0) {
-    ink_snapshot *s = &st->snaps[best_s];
-    copy_conv_all(st, vs, data_fn, s->conv_data, 0);
-    copy_sliding_all(st, vs, data_fn, s->sliding_data, 0);
-    if (ds && ds->ctx && s->dspark_local)
-      ds->copy_local(ds->ctx, s->dspark_local, 0);
-    out->from = s->len;
-    if (s->len == count) {
-      out->have_first = 1;
-      out->first = s->first;
-      out->exact_logits = s->has_logits ? s->logits : NULL;
-      out->reuse_source = QD_REUSE_EXACT;
-    } else {
-      out->reuse_source = QD_REUSE_SNAPSHOT;
-    }
+  if (snap && snap >= park) {
+    restore_snapshot(st, vs, data_fn, ds, &st->snaps[best_s], count, out);
+    out->reuse_source = out->have_first ? QD_REUSE_EXACT : QD_REUSE_SNAPSHOT;
     return;
   }
   if (!st->park_count)
     return;
-  // 3. Parked conversations (detach winner before parking live, even with 1 slot).
-  int best_p = -1;
-  for (uint32_t i = 0; i < INK_MAX_PARKED; ++i) {
-    if (!st->parks[i].valid || st->parks[i].len >= count)
-      continue;
-    if (!memcmp(st->parks[i].ids, ids, (size_t)st->parks[i].len * sizeof(uint32_t)))
-      if (best_p < 0 || st->parks[i].len > st->parks[best_p].len)
-        best_p = (int)i;
-  }
+  // Detach the winner before parking live, even with one slot.
   double tp0 = now();
   ink_parked selected = {0};
   if (best_p >= 0) {
@@ -349,6 +415,14 @@ void ink_park_resume(ink_park_store *st, const ink_visit_state *vs,
         ds->copy_global(ds->ctx, p->dspark_global, p->len, 0);
     }
     out->from = p->len;
+    // The device now holds the parked conversation, so its prompt snapshot
+    // is valid again: reinstall it, then resume from it when only it matches.
+    if (p->mark.valid) {
+      install_snapshot(st, &p->mark);
+      if (!full)
+        restore_snapshot(st, vs, data_fn, ds, &st->snaps[prefix_snapshot(st, ids, count)],
+                         count, out);
+    }
     out->reuse_source = QD_REUSE_PARKED;
     drop_park(p);
   }

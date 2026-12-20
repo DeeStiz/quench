@@ -43,6 +43,13 @@ typedef struct {
   uint64_t tick;
 } ink_snapshot;
 
+// A parked conversation: everything the device held at len, plus the
+// prompt snapshot taken at the end of its last prefill (mark, when it was
+// still valid). The mark lets a request that repeats the prompt, or that
+// re-renders the reply differently (chat templates drop reasoning from
+// history), resume at the prompt boundary instead of starting cold. Global
+// KV rows past the mark are restored too and are overwritten by the next
+// prefill before anything reads them.
 typedef struct {
   uint32_t *ids, len;
   uint8_t *conv_data;
@@ -50,6 +57,7 @@ typedef struct {
   uint8_t *global_data;   // global visits' K+V for [0..len)
   uint8_t *dspark_local;  // optional DSpark local ring KV + last_taps
   uint8_t *dspark_global; // optional DSpark global KV for [0..len)
+  ink_snapshot mark;      // valid when the prompt snapshot came along
   uint64_t bytes, tick;
   int valid;
 } ink_parked;
