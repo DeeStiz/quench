@@ -1388,6 +1388,8 @@ Server log before [grouped BF16 sampling](#host-sampling), prompt IDs → first 
 | Earlier edit, model switch or missing checkpoint | Full prefill. |
 | After a prompt stopped between chunks (the client left) | Full prefill. The GDP state had moved past both places, so the engine dropped the history. |
 
+Resuming after the live sequence keeps the KV and GDP state that the decode steps (or copied-draft blocks) wrote for the reply. A decode step is not a prefill row: the two can [route near ties differently](#bisecting-the-two-divergences), so a later greedy reply can differ from a cold request for the same prompt. Resuming at the end of a prompt has no such difference, because chunked prefill is bit-exact. Over HTTP (December 20, 2026), two interleaved conversations with copies and parking (eight greedy requests) were compared with a `--no-reuse` server. Of the six reused requests, one live and one parked request changed inside reasoning. Main (`009d7c4`, no copies or parking) gave the same reply on the live request, also different from its own `--no-reuse` reply.
+
 Attention KV and FP8 indexer rows are append-only up to either boundary, so neither is copied. The single host checkpoint adds about 28 MiB at 65,536 positions for the 32 GDP layers, BF16 logits, greedy ID and token history. Its size is independent of the reply length. It is allocated on first use and falls back to a cold prefill if allocation fails.
 
 - `make nemochonk-prefix-test` checks the state, window and score copies with synthetic host buffers.
