@@ -19,7 +19,7 @@ static const qd_signature nca_signatures[] = {
 
 static const char *const nca_kernels[] = {
     "nca_layernorm", "nca_index_key", "nca_index_score", "nca_select",
-    "nca_attend",    "q35_affine_linear", "q35_attention",
+    "nca_attend",    "q35_affine_linear", "q35_affine_rows_q4", "q35_affine_rows_q8", "q35_attention",
 };
 
 int nca_ops_register(void) {
@@ -151,7 +151,7 @@ int nca_emit_attend(q35_graph *g, const nca_dims *d, const nca_weights *w,
        B(pos0, rows, d->heads, d->head_dim, q35_f32_bits(attn_scale(d)),
          d->topk),
        d->heads, rows, 1, 256);
-  q35_matrix_range(g, s->attn, w->wo, out, qw, d->dim, rows, 0, d->dim, 0);
+  q35_matrix_project(g, s->attn, w->wo, out, qw, d->dim, rows, 0, d->dim, 0);
   return g->failed ? -1 : 0;
 }
 
@@ -162,25 +162,25 @@ int nca_emit_block(q35_graph *g, const nca_dims *d, const nca_weights *w,
     return -1;
   uint32_t K = d->dim, D = d->head_dim, qw = d->heads * D;
   uint32_t Hi = d->index_heads, Di = d->index_dim;
-  q35_matrix_range(g, x, w->wq, s->q, K, qw, rows, 0, qw, 0);
+  q35_matrix_project(g, x, w->wq, s->q, K, qw, rows, 0, qw, 0);
   // One KV head: cache row pos0 + r is element (pos0 + r) * D.
-  q35_matrix_range(g, x, w->wk, c->k, K, D, rows, 0, D, pos0 * D);
-  q35_matrix_range(g, x, w->wv, c->v, K, D, rows, 0, D, pos0 * D);
-  q35_matrix_range(g, x, w->ik, s->ik, K, Di, rows, 0, Di, 0);
+  q35_matrix_project(g, x, w->wk, c->k, K, D, rows, 0, D, pos0 * D);
+  q35_matrix_project(g, x, w->wv, c->v, K, D, rows, 0, D, pos0 * D);
+  q35_matrix_project(g, x, w->ik, s->ik, K, Di, rows, 0, Di, 0);
   EMIT(g, "nca_index_key", B(s->ik, w->k_norm_w, w->k_norm_b, c->ik, c->iks),
        B(rows, pos0, q35_f32_bits(d->eps)), rows, 1, 1, 32);
   if (!nca_sparse(d, pos0, rows)) {
     q35_op_attention(g, s->q, c->k, c->v, s->attn, pos0, rows, c->cap,
                      d->heads, 1, D, attn_scale(d), 0);
-    q35_matrix_range(g, s->attn, w->wo, out, qw, K, rows, 0, K, 0);
+    q35_matrix_project(g, s->attn, w->wo, out, qw, K, rows, 0, K, 0);
     return g->failed ? -1 : 0;
   }
   uint32_t keys = pos0 + rows;
   float iscale = (float)(1.0 / sqrt((double)Di) / sqrt((double)Hi));
   EMIT(g, "nca_layernorm", B(x, w->q_norm_w, w->q_norm_b, s->xn),
        B(K, q35_f32_bits(d->eps)), rows, 1, 1, 256);
-  q35_matrix_range(g, s->xn, w->iq, s->iq, K, Hi * Di, rows, 0, Hi * Di, 0);
-  q35_matrix_range(g, x, w->iw, s->iw, K, Hi, rows, 0, Hi, 0);
+  q35_matrix_project(g, s->xn, w->iq, s->iq, K, Hi * Di, rows, 0, Hi * Di, 0);
+  q35_matrix_project(g, x, w->iw, s->iw, K, Hi, rows, 0, Hi, 0);
   uint32_t band = (uint32_t)(score_values(keys, rows) / keys);
   for (uint32_t first = 0; first < rows && !g->failed;) {
     uint32_t n = rows - first < band ? rows - first : band;
