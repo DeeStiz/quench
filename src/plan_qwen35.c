@@ -233,6 +233,16 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
              2 * qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) +
              qd_pg((vocab + 4095) / 4096 * 8) + qd_pg(64) + qd_pg((vocab + 31) / 32 * 4) +
              (1u << 20);
+  // Copied drafts (src/qwen35.c alloc_state): per GatedDeltaNet visit the
+  // state before a verify block and the block's qkv, conv, a and b rows;
+  // eight logits rows and the per-row argmax.
+  if (o->copy_gram && o->batch_verify) {
+    uint64_t cd = 2 * kh * kd + vh * vd, rows = 8;
+    p->state += linear * (qd_pg((kernel - 1) * cd * 2) + qd_pg(vh * vd * kd * 4) +
+                          2 * qd_pg(rows * cd * 2) + 2 * qd_pg(rows * vh * 2)) +
+                qd_pg(rows * 2 * vocab) - qd_pg(2 * vocab) + 2 * qd_pg(rows * 64 * 4) +
+                qd_pg(rows * 4);
+  }
   return scratch(s, o, p, error, size);
 }
 

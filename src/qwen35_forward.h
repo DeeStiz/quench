@@ -35,6 +35,11 @@ typedef struct {
 typedef struct {
   uint32_t conv, rec;      // GatedDeltaNet: BF16 [K - 1, C], F32 [Hv, Dv, Dk]
   uint32_t k_cache, v_cache; // attention: BF16 [kv_heads, cap, D]
+  // Copy-draft verification (0 when the engine runs without copies): the
+  // state before the verify block, and the block's GatedDeltaNet inputs
+  // (projected qkv, conv output, a and b rows), so a rollback can rerun the
+  // accepted rows' conv and recurrence from the saved state.
+  uint32_t conv_save, rec_save, in_qkv, in_conv, in_a, in_b;
 } q35_state;
 
 // What a forward graph is built from. The handles only name buffers in the
@@ -55,6 +60,9 @@ struct q35_forward {
   q35_state state[Q35_MAX_VISITS];
 
   uint32_t io_ids, dummy, logits, pairs, token, allow, image_positions;
+  // Verify blocks (Q35_VERIFY): per-row argmax partials and IDs. logits
+  // then holds one row per verified ID.
+  uint32_t row_vals, row_ids, row_tokens;
   // Image input for the step (NULL for text): attention takes its positions
   // from image_positions, and overlay writes the image rows of xa (rows of
   // the hidden width from start) before anything is recorded. overlay returns
@@ -76,7 +84,11 @@ struct q35_forward {
 
 // Record rows starting at start into ops, with the head and argmax when
 // logits is set, taking scratch from f->scratch. Returns 0 with the op count,
-// or -1 with f->error set.
+// or -1 with f->error set. logits Q35_VERIFY (at most Q35_VERIFY_ROWS rows)
+// writes every row's logits and greedy ID (row_tokens), saves the
+// GatedDeltaNet state and inputs into the per-visit save buffers, and
+// requires them to be bound.
+enum { Q35_VERIFY = 2, Q35_VERIFY_ROWS = 8 };
 int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
                       qd_op *ops, uint32_t max_ops, uint32_t *out_count);
 
@@ -86,5 +98,12 @@ int q35_forward_build(q35_forward *f, uint32_t start, uint32_t rows, int logits,
 // planner does the same, so every later graph takes its scratch from these
 // buffers (src/scratch_pool.h) and the pool stays at one chunk's working set.
 int q35_forward_prime(q35_forward *f, uint32_t chunk, qd_op *ops, uint32_t max_ops);
+
+// After a Q35_VERIFY block, return every GatedDeltaNet visit to its state
+// after the block's first keep rows: restore the saved state and rerun the
+// conv and recurrence over those rows' saved inputs. Attention caches need
+// nothing (the next block overwrites the rejected positions).
+int q35_forward_rollback(q35_forward *f, uint32_t keep, qd_op *ops, uint32_t max_ops,
+                         uint32_t *out_count);
 
 #endif

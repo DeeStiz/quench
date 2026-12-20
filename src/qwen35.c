@@ -21,6 +21,7 @@
 #include "vision.h"
 
 #include "adapter.h"
+#include "copy_draft.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "qwen35_forward.h"
@@ -55,6 +56,11 @@ typedef struct {
   uint64_t conv_bytes, rec_bytes;
   uint32_t pos;
   uint32_t tap_rows; // rows the taps hold
+
+  // Copied drafts (options.copy_gram): the proposer, the prompt and
+  // consumed IDs it searches, and the logits row the last step left current.
+  qd_copier copier;
+  uint32_t *history;
 
   qd_op *ops;
   qd_graph_cache cache;
@@ -339,10 +345,34 @@ static int alloc_state(q35_engine *e) {
     }
   }
   uint32_t blocks = (c->vocab + Q35_ARGMAX_SPAN - 1) / Q35_ARGMAX_SPAN;
+  // Copies keep each GatedDeltaNet visit's state and inputs across a verify
+  // block, and one logits row per verified ID.
+  uint32_t vrows = e->copier.gram ? Q35_VERIFY_ROWS : 1u;
+  if (e->copier.gram) {
+    uint32_t cd = q35_conv_dim(c);
+    for (uint32_t v = 0; v < e->f.visit_count; ++v) {
+      q35_state *S = &e->f.state[v];
+      if (c->kind[e->f.visits[v]] != 'L')
+        continue;
+      if (!(S->conv_save = zero_buf(e, e->conv_bytes)) ||
+          !(S->rec_save = zero_buf(e, e->rec_bytes)) ||
+          !(S->in_qkv = zero_buf(e, (size_t)vrows * cd * 2u)) ||
+          !(S->in_conv = zero_buf(e, (size_t)vrows * cd * 2u)) ||
+          !(S->in_a = zero_buf(e, (size_t)vrows * c->v_heads * 2u)) ||
+          !(S->in_b = zero_buf(e, (size_t)vrows * c->v_heads * 2u)))
+        return -1;
+    }
+    if (!(e->f.row_vals = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
+        !(e->f.row_ids = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
+        !(e->f.row_tokens = zero_buf(e, (size_t)vrows * 4u)))
+      return -1;
+    if (!(e->history = malloc((size_t)cap * sizeof *e->history)))
+      return fail(e->f.error, sizeof e->f.error, "out of memory");
+  }
   if (!(e->f.image_positions = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
       !(e->f.io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
       !(e->f.dummy = zero_buf(e, 256)) ||
-      !(e->f.logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
+      !(e->f.logits = zero_buf(e, (size_t)vrows * c->vocab * 2u)) ||
       !(e->f.pairs = zero_buf(e, (size_t)blocks * 8u)) ||
       !(e->f.token = zero_buf(e, 64)) ||
       !(e->f.allow = zero_buf(e, (size_t)(c->vocab + 31) / 32 * 4u)))
@@ -470,6 +500,154 @@ static void finish_result(const q35_engine *e, qd_engine_result *r) {
   r->scratch_bytes = e->f.scratch.bytes;
 }
 
+static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
+  for (uint32_t i = 0; i < count; ++i)
+    if (stops[i] == id)
+      return 1;
+  return 0;
+}
+
+// ---- Copied drafts -----------------------------------------------------------
+
+// Copies run only where a verify block is an exact stand-in for one-row
+// steps: an unrestricted head, no taps and no image rows.
+static int copies_on(const q35_engine *e, const qd_engine_request *q) {
+  return e->copier.gram && !e->f.restricted && !e->f.allow_count &&
+         !e->f.tap_count && !q->vision;
+}
+
+// rows IDs from e->pos in one forward with every row's logits and ID.
+static int run_verify(q35_engine *e, const uint32_t *ids, uint32_t rows) {
+  uint32_t *dev = stage_data(e->f.io_ids);
+  if (!dev)
+    return fail(e->f.error, sizeof e->f.error, "unmapped io.ids");
+  memcpy(dev, ids, (size_t)rows * sizeof *ids);
+  uint32_t count = 0;
+  if (q35_forward_build(&e->f, e->pos, rows, Q35_VERIFY, e->ops, Q35_MAX_OPS, &count) ||
+      submit_ops(e, e->ops, count))
+    return -1;
+  e->pos += rows;
+  e->tap_rows = rows;
+  return 0;
+}
+
+// Keep the first keep rows of the verify block that started at start.
+static int run_rollback(q35_engine *e, uint32_t start, uint32_t keep) {
+  uint32_t count = 0;
+  if (q35_forward_rollback(&e->f, keep, e->ops, Q35_MAX_OPS, &count) ||
+      submit_ops(e, e->ops, count))
+    return -1;
+  e->pos = start + keep;
+  return 0;
+}
+
+// Decode after the prefill (first: its greedy ID) with copied drafts. Each
+// step forwards the last ID plus the IDs that followed the latest earlier
+// match of the last copy_gram IDs; row r's logits are those a one-row step
+// would see after the block's first r + 1 IDs, so greedy picks and seeded
+// draws (one per emitted ID, in order) equal plain decoding's. A rejected
+// row restores the recurrent state to the accepted rows (run_rollback).
+// out, when set, receives the emitted IDs; q->emit may replace an ID, which
+// then ends the block like a rejection.
+static int copy_decode(q35_engine *e, const qd_engine_request *q, uint32_t first,
+                       uint32_t *out, int sample, double start, qd_engine_result *r) {
+  uint32_t V = e->f.c.vocab, n = q->count, *h = e->history;
+  memcpy(h, q->ids, (size_t)n * sizeof *h);
+  uint32_t block[Q35_VERIFY_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
+  uint32_t limit = e->options.chunk - 1u;
+  int verified = 0;
+  double first_at = now(), gpu0 = e->gpu_seconds;
+  e->copier.misses = e->copier.pause = 0;
+  for (uint32_t i = 0; i < q->max_tokens; ++i) {
+    const uint16_t *logits = (const uint16_t *)stage_data(e->f.logits) +
+                             (size_t)(verified ? row : 0) * V;
+    uint32_t id;
+    if (sample) {
+      int64_t choice = qs_draw(e->sampler, logits, NULL);
+      if (choice < 0)
+        return fail(e->f.error, sizeof e->f.error, "no finite sampling candidates");
+      id = (uint32_t)choice;
+    } else {
+      id = !i ? first
+              : verified ? ((const uint32_t *)stage_data(e->f.row_tokens))[row]
+                         : *(const uint32_t *)stage_data(e->f.token);
+    }
+    if (id >= V)
+      return fail(e->f.error, sizeof e->f.error,
+                  "no allowed finite logit (head restriction or nonfinite)");
+    if (!i) {
+      first_at = now();
+      r->first_id_s = first_at - start;
+    }
+    if (out)
+      out[i] = id;
+    uint32_t emitted = id;
+    int stop = is_stop(q->stops, q->stop_count, id);
+    if (q->emit && q->emit(q->context, &emitted, 1))
+      stop = 1;
+    id = emitted; // emit may replace the last ID
+    r->generated = i + 1;
+    int accepted = verified && row < drafts && id == block[row + 1];
+    if (accepted) {
+      ++r->mtp[1];
+      ++r->copy[2];
+    }
+    if (stop || i + 1 == q->max_tokens) {
+      // Leave the state after the consumed IDs and the last ID's logits and
+      // greedy ID in row 0, as plain decoding does.
+      if (verified && drafts > row && run_rollback(e, block_start, row + 1))
+        return -1;
+      if (verified) {
+        uint16_t *all = stage_data(e->f.logits);
+        memmove(all, all + (size_t)row * V, (size_t)V * sizeof *all);
+        *(uint32_t *)stage_data(e->f.token) =
+            ((const uint32_t *)stage_data(e->f.row_tokens))[row];
+      }
+      break;
+    }
+    if (id >= V)
+      return fail(e->f.error, sizeof e->f.error, "replacement token outside vocabulary");
+    if (sample)
+      qs_record(e->sampler, id);
+    h[n++] = id;
+    if (accepted) {
+      ++row; // this ID was the block's row + 1 input: already consumed
+      continue;
+    }
+    if (verified) {
+      qd_copy_observe(&e->copier, drafts, row);
+      if (drafts > row && run_rollback(e, block_start, row + 1))
+        return -1;
+    }
+    block[0] = id;
+    drafts = qd_copy_propose(&e->copier, h, n, q->max_tokens - i - 1, block + 1);
+    if (drafts > limit)
+      drafts = limit;
+    if (drafts > Q35_VERIFY_ROWS - 1u)
+      drafts = Q35_VERIFY_ROWS - 1u;
+    block_start = e->pos;
+    row = 0;
+    ++r->mtp[2];
+    if (drafts) {
+      ++r->copy[0];
+      r->copy[1] += drafts;
+      r->mtp[0] += drafts;
+      ++r->mtp[3];
+      if (run_verify(e, block, drafts + 1))
+        return -1;
+      verified = 1;
+    } else {
+      uint32_t next;
+      if (run_rows(e, block, 1, 1, &next))
+        return -1;
+      verified = 0;
+    }
+  }
+  r->decode_wall_s = now() - first_at;
+  r->decode_gpu_s = e->gpu_seconds - gpu0;
+  return 0;
+}
+
 static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
                         uint32_t tokens, uint32_t *out, qd_engine_result *r) {
   q35_engine *e = (q35_engine *)a;
@@ -483,6 +661,14 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   double start = now();
   if (prefill(e, ids, count, NULL, 0, &out[0], NULL, r))
     return -1;
+  if (e->copier.gram && !e->f.restricted && !e->f.allow_count && !e->f.tap_count) {
+    qd_engine_request req = {.ids = ids, .count = count, .max_tokens = tokens};
+    if (copy_decode(e, &req, out[0], out, 0, start, r))
+      return -1;
+    finish_result(e, r);
+    e->failed = 0;
+    return 0;
+  }
   double first_at = now();
   r->first_id_s = first_at - start;
   double gpu0 = e->gpu_seconds;
@@ -495,13 +681,6 @@ static int q35_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   finish_result(e, r);
   e->f.vision = NULL;
   e->failed = 0;
-  return 0;
-}
-
-static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
-  for (uint32_t i = 0; i < count; ++i)
-    if (stops[i] == id)
-      return 1;
   return 0;
 }
 
@@ -530,6 +709,14 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
   if (status < 0)
     return -1;
   if (status) {
+    finish_result(e, r);
+    e->f.vision = NULL;
+    e->failed = 0;
+    return 0;
+  }
+  if (copies_on(e, q)) {
+    if (copy_decode(e, q, id, NULL, sample, start, r))
+      return -1;
     finish_result(e, r);
     e->f.vision = NULL;
     e->failed = 0;
@@ -663,6 +850,7 @@ static void q35_close(qd_adapter *a) {
   if (!e)
     return;
   qs_close(e->sampler);
+  free(e->history);
   if (e->session)
     qd_stage_session_return(e->session);
   else if (e->opened)
@@ -682,11 +870,13 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
                                  const char *directory, const char *metallib,
                                  const qd_engine_options *options, char *error,
                                  size_t error_size) {
-  if (options->depth || options->dflash_dir || options->batch_verify ||
-      options->copy_gram || options->vocab_limit || options->kv_cache_q4) {
+  // Copied drafts are the only drafts: they need batched verification.
+  if (options->depth || options->dflash_dir || options->vocab_limit || options->kv_cache_q4 ||
+      !!options->batch_verify != !!options->copy_gram || options->copy_gram > 64 ||
+      options->copy_limit > QD_ENGINE_COPY_LIMIT || (!options->copy_gram && options->copy_limit)) {
     fail(error, error_size,
-         "Qwen3.5: drafts, batched verification and quantized KV caches are "
-         "not implemented (use --mtp 0)");
+         "Qwen3.5: MTP, DFlash and quantized KV caches are not implemented; copied "
+         "drafts need batched verification (use --mtp 0 or --copy-drafts)");
     return NULL;
   }
   q35_engine *e = calloc(1, sizeof *e);
@@ -697,6 +887,8 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->options = *options;
   if (!e->options.chunk || e->options.chunk > QD_MAX_CHUNK)
     e->options.chunk = 512;
+  e->copier.gram = options->copy_gram;
+  e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
   e->f.overlay = overlay;
   e->f.scratch.create = scratch_buffer;
   e->f.scratch.lowest_handle = 1;
@@ -815,8 +1007,7 @@ static const char *q35_error(const qd_adapter *a) {
   return ((const q35_engine *)a)->f.error;
 }
 static const char *q35_draft_mode(const qd_adapter *a) {
-  (void)a;
-  return "plain";
+  return ((const q35_engine *)a)->copier.gram ? "copy" : "plain";
 }
 
 const qd_adapter_ops qd_qwen35_adapter_ops = {
