@@ -120,6 +120,12 @@ static int m5_runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_mem
   if (mtp)
     p->state += c.gdp_blocks * (qd_pg((1 + c.mtp_depth) * gdp_state) +
                                 qd_pg((1 + c.mtp_depth) * gdp_conv));
+  // Copied drafts: the same captures over eight verify rows, eight logits
+  // rows and the per-row argmax (src/nemochonk.c alloc_state).
+  if (o->copy_gram && o->batch_verify)
+    p->state += c.gdp_blocks * (qd_pg(8 * gdp_state) + qd_pg(8 * gdp_conv)) +
+                qd_pg(8ull * c.vocab * 2) - qd_pg((uint64_t)c.vocab * 2) +
+                2 * qd_pg(8 * 64 * 4) + qd_pg(8 * 4);
   // Input IDs, BF16 logits, the argmax's pairs and token, a dummy. The
   // engine sizes the IDs and primes its scratch with the whole chunk it was
   // opened with (nk_open, nk_forward_prime), whatever the prompt; a shorter

@@ -42,6 +42,9 @@ typedef struct {
   q35_matrix embed, head;
   uint32_t readout, norm_f; // F32 [streams] read logits, BF16 [dim]
   uint32_t io_ids, dummy, logits, pairs, token; // io_ids indexes the staged embedding rows
+  // Verify blocks (logits NK_VERIFY): per-row argmax partials and IDs;
+  // logits then holds one row per verified ID.
+  uint32_t row_vals, row_ids, row_tokens;
   // Debug taps (0: off, no ops recorded): F32 [blocks, nk_tap_width] of the
   // last row after each block: its S streams, then for an MoE block the
   // router logits [experts], the chosen IDs [topk] (u32) and weights [topk].
@@ -69,8 +72,17 @@ int nk_take_scratch(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode, 
 // 8 rows) rows tokens from io_ids at positions pos0 ..: the embedding, every
 // block, and with logits the readout, the head on the last row (BF16 logits)
 // and the argmax into token. 0 with the op count, or -1 with f->error set.
+// logits NK_VERIFY (mode NCR_DECODE | NCR_CAPTURE, with the GDP checkpoints
+// bound) gives every row's logits and greedy ID (row_tokens) instead.
+enum { NK_VERIFY = 2 };
 int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count);
+
+// After a captured verify block, return every GDP block's state and conv
+// window to their checkpoint after the block's first keep rows. Attention
+// caches need nothing: the next block overwrites the rejected positions.
+int nk_forward_rollback(nk_forward *f, uint32_t keep, qd_op *ops, uint32_t max_ops,
+                        uint32_t *out_count);
 
 // The largest graph the engine runs: a whole chunk (or the capacity, when
 // smaller) ending at the capacity, so the attention scores cover every cached

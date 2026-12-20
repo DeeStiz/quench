@@ -181,7 +181,18 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
       }
     }
   }
-  if (logits && !g.failed) {
+  if (logits == NK_VERIFY && !g.failed) {
+    // Every row through the head and argmax of a one-row step; each kernel
+    // computes a row independently of the others.
+    uint32_t dim = d->res.dim, V = f->vocab;
+    ncr_emit_readout(&g, &d->res, w.streams, f->readout, f->norm_f, w.pre, w.out, rows);
+    q35_matrix_linear(&g, w.out, f->head, f->logits, dim, V, rows);
+    q35_emit(&g, "vocab_argmax_rows_p1", (const uint32_t[]){f->logits, f->row_vals, f->row_ids},
+             3, (const uint32_t[]){V, 64}, 2, 64, rows, 1, 256);
+    q35_emit(&g, "vocab_argmax_rows_p2",
+             (const uint32_t[]){f->row_vals, f->row_ids, f->row_tokens}, 3,
+             (const uint32_t[]){64}, 1, 1, rows, 1, 64);
+  } else if (logits && !g.failed) {
     uint32_t dim = d->res.dim;
     ncr_emit_readout(&g, &d->res, w.streams, f->readout, f->norm_f, w.pre, w.out, rows);
     q35_op_copy(&g, w.out, w.last, dim, (rows - 1) * dim, 0);
@@ -191,6 +202,24 @@ int nk_forward_build(nk_forward *f, uint32_t pos0, uint32_t rows, uint32_t mode,
   if (g.failed || f->error[0]) {
     if (!f->error[0])
       fail(f->error, sizeof f->error, "cannot build the NemoChonk graph");
+    return -1;
+  }
+  *out_count = g.count;
+  return 0;
+}
+
+int nk_forward_rollback(nk_forward *f, uint32_t keep, qd_op *ops, uint32_t max_ops,
+                        uint32_t *out_count) {
+  *out_count = 0;
+  f->error[0] = 0;
+  q35_graph g = {.ops = ops, .max = max_ops, .error = f->error,
+                 .error_size = sizeof f->error};
+  for (uint32_t b = 0; b < f->blocks && !g.failed; ++b)
+    if (f->block[b].mixer == NCR_MIX_GDP)
+      ncg_emit_restore(&g, &f->d.gdp, &f->block[b].gdp_cache, keep);
+  if (g.failed || f->error[0]) {
+    if (!f->error[0])
+      fail(f->error, sizeof f->error, "cannot build the NemoChonk rollback");
     return -1;
   }
   *out_count = g.count;
