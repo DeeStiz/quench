@@ -1354,7 +1354,7 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   - **Server.** The catalog entry (chat, tools, prefix reuse and parking, no MTP), switching to the primary and back, `/health`, and forwarding the reuse flag with and without `--no-reuse`.
   - **A foreign tool call ID.** A history whose call ID is in OpenAI's `call_…` format renders as mistral-common renders it.
   The stub checks HTTP behavior. It cannot demonstrate a cache hit.
-- **`make provider-policy-test`** also asserts that the row supports reuse without parking, its thinking and tool flags, and that it has no reasoning budget.
+- **`make provider-policy-test`** also asserts that the row supports reuse, host-RAM parking and copied drafts, its thinking and tool flags, and that it has no MTP or reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
 - **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, with `--kv-cache nvfp4 --chunk 2048 --cache-tokenizers --early-prefix-mark --compact-opencode-tools`. The table records the two December 18, 2026 runs before prefix reuse. The second run added the TTS and flag rows.
 
@@ -1434,8 +1434,8 @@ No `--capacity`, `--kv-cache` or `--park-gib` is needed: the default 65,536 posi
 
 1. **Converter, C reader, kernels and text engine:** done; see [converted checkpoint](#converted-checkpoint) and [engine](#engine). Logits agree with the oracle at mean KL 0.00175 and 98.0% top-1 below 2,048 positions; every gate passes after the near-tie rule was revised on bisection evidence (code step 50: a routing near tie at block 8).
 2. **Positions past 2,048:** gated ([long-context gates](#long-context-gates-past-2048-positions)): mean KL 0.0023 and 97.7% top-1 over 128 positions from 3,584. To check the selection itself, use a prompt where dense and sparse attention differ by more than the engine's noise (a retrieval prompt longer than 2,048 whose answer sits in keys the indexer should drop), or compare the selected key sets directly. Then decide whether to tile the attention scores for long contexts.
-3. **Prefill speed:** the GDP and attention projections use the GEMV kernel even in prefill (470–618 IDs/s now); a GEMM path for them is the obvious first step. Nothing was tuned.
-4. The [chat server](#chat-server) now supports [prefix reuse](#prefix-reuse) and [grouped sampling](#host-sampling).
+3. **Prefill speed:** the GDP and attention projections now route through the bit-preserving [many-row kernels](experiments.md#december-19-2026-projections-with-the-row-kernels-bits) (`q35_matrix_project`) from 8 rows, raising 3,000-ID prefill from 429 to 796 IDs/s (up from 470–618 IDs/s untuned on GEMV). Matrix-unit staged tiles reached 1,836 IDs/s but changed output ID 15; check near ties against the oracle before adopting them.
+4. The [chat server](#chat-server) now supports [exact prompt-checkpoint reuse](#prefix-reuse), [host-RAM parking](#parking), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) and [grouped sampling](#host-sampling).
 5. **MTP head** (depth 3 in `params.json`): bind it, allocate the verify checkpoints the plan already prices, run the rollback hooks, then the vision encoder.
 
 Check each kernel against the [Python oracle](#python-oracle-toolsnemochonk_referencepy) (`--dump`) before any speed work.

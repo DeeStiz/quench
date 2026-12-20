@@ -70,8 +70,10 @@ prefix but will need recomputation after eviction. Other models keep their
 usual context and parking budgets.
 
 Names match exactly, regardless of option order. An unknown name or two
-overrides of the same option for one model are errors. Qwen3.5 and Gemma 4 always use
-BF16 and reject an explicit named NVFP4 override. For Qwen4, named choices
+overrides of the same option for one model are errors. Gemma 4 always uses
+BF16 and rejects an explicit named NVFP4 override. Qwen3.5 accepts an explicit
+primary or named NVFP4 override (`head_dim 256`, copies off); a server-wide
+`--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16. For Qwen4, named choices
 take precedence over global flags, then `QUENCH_KV_CACHE=nvfp4`, then BF16.
 Check `context_length` and `quench.kv_cache` in `/v1/models`. With tuning
 enabled, `--explain` also shows the applied Qwen4 parking budget in bytes.
@@ -189,7 +191,7 @@ channel. Use temperature zero for greedy output. Sampling defaults to temperatur
 
 [Sabi-Noema 1.5](sabi.md) uses this text route with a two-pass LoopRes adapter and separate state for each pass. See its guide for conversion and verification.
 
-Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](#image-input) in user messages. Tool calls, audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. There is no drafting for this adapter.
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](#image-input) in user messages. Tool calls, audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, NVFP4 KV, restricted heads and hidden taps decode plainly.
 
 #### Qwen3.5 conversation reuse
 
@@ -206,7 +208,7 @@ Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel t
 
 With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
 
-For a primary Qwen3.5 model, use `--kv-cache bf16`. A Qwen3.5 alternate always uses BF16 KV. The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
+For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
 
 ### Sandflow Dust 9B
 
@@ -359,7 +361,7 @@ On December 12, 2026 both modes repaired page rounding and ring indexing over 65
 
 When testing reuse, fork a conversation, overwrite its suffix, then request the first branch again. [The branch regression](engine-audit.md#inkling-branches) showed that a full cache hit could replay the wrong list. Inkling now drops snapshots beyond the fork before writing new global attention rows. A parked conversation keeps the snapshot taken at the end of its last prompt (when the budget admits it), so repeating that prompt, or re-rendering the reply differently (the chat template drops reasoning from history), restores the conversation at the prompt boundary. Before this, parking discarded the snapshots and HTTP switches reported 0 cached IDs, because a parked history only matched when the new prompt extended every ID it had generated.
 
-Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is specific to Qwen4.
+Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is available on Qwen4 and [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), not Inkling.
 
 For Inkling, `enable_thinking: false` sets the template’s effort level to zero. The model can still emit reasoning before the answer. A short `max_tokens` budget can run out during reasoning and leave `content` empty. Check `finish_reason` and allow more tokens if it is `length`.
 
@@ -373,7 +375,9 @@ removed by default; set `chat_template_kwargs.truncate_history_thinking` to
 
 Nemotron defaults to greedy decoding. A positive temperature enables seeded
 BF16 logit sampling on the CPU with `top_k`, `top_p`, `min_p` and
-`presence_penalty`. The penalty applies to emitted IDs. There is no drafter.
+`presence_penalty`. The penalty applies to emitted IDs. There is no draft head;
+[copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) are on
+by default with BF16 KV.
 
 With reuse enabled the engine keeps the live prefix through the penultimate
 output ID. It snapshots recurrent state and logits at the prompt boundary,
@@ -446,7 +450,7 @@ With a scripted engine in place of a model (20 ms a token, [`tests/server_stub_e
 The queue takes turns between requests. A long generation still runs to its end before the next client's request starts, so the default worst wait is one whole generation for each client ahead. Pausing a generation to run another client's request and then resuming it is not implemented, because a resumed generation cannot yet be shown to produce the same tokens.
 
 - **What exists.** The resident state covers the prompt and all but the last output ID, and [parking](#qwen4-behaviour-and-limits) moves it to host memory when another conversation takes the device caches. A paused generation could be parked and later re-entered as a continuation of its prompt plus the output so far.
-- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the six adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
+- **What is missing.** The decoding state of a request lives only inside its `qd_engine_stream` call: the position in the sampler's random sequence (the draw for an output depends on the seed and the output's index in the request), the presence-penalty history, the DFlash2 width and MTP draft state, and the last generated ID, which has not been fed yet. A second call would restart the sequence, forget the penalty history and feed that ID through prefill instead of a verification row. Step shapes matter: three continuation tests matched 24 of 24 IDs when replayed with the same one-row steps, and 5, 6 and 5 of 24 when the transcript was rebuilt in a batch ([engine audit](engine-audit.md)). An earlier experiment that interleaved generations through conversation continuation [changed three responses](tuning.md). Each of the seven adapters would need a pause and resume entry that saves this state, with a test that a paused greedy and a paused seeded generation match the uninterrupted ones ID for ID.
 - **Cost of a switch**, from earlier measurements of conversation switches, not repeated here. On Qwen4 with a 65,532-ID prompt held, a short chat from another conversation reached its first text in 77 ms and the return to the long prompt reached its first tool fragment in 122 ms, against 11.469 s for a cold prefill; over 20 switches the medians were 55.1 and 120.9 ms ([measurements](engine-audit.md#keeping-untouched-pages-in-place)). Parking and restoring 16,384-ID conversations took 173 and 165 ms in two runs, each the sum over ten requests ([shared pages](qwen4-sparse-trials.md)). Gemma 4 switched between parked 3,932-token conversations in 86.8–94.1 ms to the first token, against 941.6–968.0 ms cold ([Gemma parking](google-models.md)). Keeping the state to resume that 65,532-ID prompt in full cost 75,791,504 bytes more host memory. A paused conversation has to fit under `--park-gib` (2 GiB for the local primary); one that does not would pay the full prefill when it resumes.
 - **Sketch.** Interrupt only between verification blocks, only after a request has produced a set number of tokens while another client waits, never when the paused state would not fit in parking, and never across a model switch.
 
@@ -575,7 +579,7 @@ connectors share preprocessing, the encoder and merged patch positions.
 
 ### Idle wake-up
 
-After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The dispatch clears a private 1 KiB scratch buffer on all four text adapters. Keeping the GPU awake can use extra power.
+After startup and each request that takes an engine ticket (including a model listing), a dedicated timer waits 750 ms between submissions until `--keep-warm` seconds have elapsed. Health checks and partially received requests do not renew the window. The timer uses the engine lock and skips generation, queued work and model changes. The dispatch calls `stage_warm_residency()` across all seven text adapters to keep the GPU awake, which can use extra power.
 
 Set `QUENCH_PROFILE_WARM=1` to log the idle time and dispatch duration. In an exclusive window, run `python3.15 tests/server_warm_test.py MODEL` to check partial HTTP requests with one and four workers, expiry, reactivation and opt-out.
 
