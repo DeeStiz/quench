@@ -74,7 +74,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
 
-build/quench: $(OBJ)/src/inspect.o $(CHECKPOINT) $(PLAN)
+build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/gguf.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
 build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)
@@ -94,7 +94,7 @@ bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
 .PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test docs-link-test
-portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test
+portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test gguf-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
 

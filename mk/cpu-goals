@@ -99,4 +99,5 @@ manifest-lint-test
 graph-cache-test
 park-shed-test
 server-memory-http-test
+gguf-test
 docs-link-test
