@@ -93,13 +93,16 @@ build/bind_layout_test: $(OBJ)/tests/bind_layout_test.o $(OBJ)/src/bind_layout.o
 bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
-.PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test
+.PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test docs-link-test
 portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
 
 manifest-lint-test:
 	$(PYTHON) tests/manifest_lint_test.py
+
+docs-link-test:
+	$(PYTHON) tests/docs_link_test.py
 
 # Graders, prompt generation and compare mode of tools/reasoning_bench.py (no server).
 reasoning-bench-test:
