@@ -25,17 +25,38 @@ function preview(input, value) {
   const header = lines.shift()
   const prefix = "Read file " + input.path + ", lines 1-"
   if (!header.startsWith(prefix) || !/^\d+$/.test(header.slice(prefix.length))) return value
+  // Keep the opening and the heading index together. OpenCode's
+  // quench-context hook can discard an older read of 4,096 characters
+  // or more. Losing a preview near the start invalidates every later ID.
+  const note = "[Preview ends here. Use read with offset and limit for omitted lines.]"
+  const title = "Later headings:"
+  const heading = line => /^\d+: #{1,4} /.test(line)
+  const label = line => line.slice(0, 130).replace(/[\uD800-\uDBFF]$/, "")
   const kept = []
   const headings = []
-  let size = 0
-  for (const line of lines) {
-    size += line.length + 1
-    if (size <= 4608) kept.push(line)
-    else if (headings.length < 24 && /^\d+: #{1,4} /.test(line)) headings.push(line.slice(0, 130))
+  let size = header.length + note.length + title.length + 2
+  let i = 0
+  while (i < lines.length && size + lines[i].length + 1 <= 4000) {
+    size += lines[i].length + 1
+    kept.push(lines[i++])
+  }
+  for (; i < lines.length && headings.length < 24; i++) {
+    if (!heading(lines[i])) continue
+    const text = label(lines[i])
+    headings.push(text)
+    size += text.length + 1
+  }
+  while (size > 4000 && kept.length) {
+    const line = kept.pop()
+    size -= line.length + 1
+    if (!heading(line)) continue
+    const text = label(line)
+    headings.unshift(text)
+    size += text.length + 1
+    if (headings.length > 24) size -= headings.pop().length + 1
   }
   if (!kept.length) return value
-  return [header, ...kept, "[Preview ends here. Use read with offset and limit for omitted lines.]",
-          ...(headings.length ? ["Later headings:", ...headings] : [])].join("\n")
+  return [header, ...kept, note, ...(headings.length ? [title, ...headings] : [])].join("\n")
 }
 
 // A repeated search can return the same file groups in a different order.
@@ -152,7 +173,9 @@ export function reduceContext(ctx, compacting = false) {
             value = preview(call.input, value)
             reads.push({message, index, input:call.input})
           }
-          chars += value.length
+          // Shorter results do not count toward quench-context's
+          // budget for large reads. Count every other read conservatively.
+          if (value.length >= 4096) chars += value.length
         } else if (matches && !compacting && part.name === "grep") {
           value = repeatedSearch(value, searches)
         }
