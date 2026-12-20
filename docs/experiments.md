@@ -139,6 +139,12 @@ All rows ran on the 48 GiB M5 Max against a `009d7c4` build in one exclusive win
 | Other register tiles | In the synthetic 1,024-row benchmark, an 8×4 tile per simdgroup was fastest or tied on all six shapes, with four simdgroups along the columns or two by four. The same tile with the simdgroups along the rows was 1–18% slower. 4×8, 8×8 and 16×4 tiles were 37–85% slower, and 16×2 was 7–80% slower. | Keep 8×4 with four simdgroups along the columns. |
 | Span-ordered GQA attention with split keys | Each row's keys were split into up to 64 spans. Spans ran in parallel threadgroups, one per KV head, sharing K/V reads, and merged in order. Prefill, verify and decode gave the same bits as each other, but not as `q35_attention`. Single-run decode at 4,096 IDs rose from 94.2 to 102.1 IDs/s on 4B and from 253 to 329 on 0.8B. The 32,767-key kernel time fell from 1.57 to 0.42 ms. Greedy IDs diverged from the baseline at output 10 (4B, 4,096 IDs), 24 (0.8B, 4,096 IDs) and 29 (Dust, 80 IDs). The span records also needed free V-cache positions, because the planner pins the decode step's scratch. | Dropped: the order change alters output IDs. Grouping query heads that only shares K/V loads would keep the bits, but with fewer threadgroups at decode. Not tried. |
 
+## December 19, 2026: copied drafts on the hybrid recurrent adapters
+
+| Area | Result | Decision |
+| --- | --- | --- |
+| [Copies for Nemotron-H, Qwen3.5 and NemoChonk](copy-drafts.md#hybrid-recurrent-adapters) (speedup candidate O4) | Blocks of up to eight rows are verified in one forward, and the recurrent state is rolled back to the accepted rows: Mamba2 and GatedDeltaNet replay from a saved state, GDP restores per-row checkpoints. Complete greedy IDs matched plain `009d7c4` decoding across six fresh processes per prompt, and seeded sampling matched 4/4 per family. Repeated text went from 133 to 391 IDs/s on Lightning, 11.2 to 30.7 on Sabi, 99 to 213 on Qwen3.5 4B and 69 to 165 on NemoChonk. On a novel 3,000-ID document, copies gained 8–13% everywhere except Sabi (−3.0%, 4 of 9 copies accepted). | Enabled by default (`default_copy_gram = 8`), Sabi included, since its repeated-text gain far outweighs the document loss. Nemotron-H with NVFP4 KV and Qwen3.5 image prompts decode plainly. |
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.
