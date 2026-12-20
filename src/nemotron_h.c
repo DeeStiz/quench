@@ -14,6 +14,7 @@
 
 #include "adapter.h"
 #include "checkpoint.h"
+#include "copy_draft.h"
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "stage_device.h"
@@ -39,6 +40,11 @@ typedef struct {
 
   uint64_t conv_bytes, ssm_bytes;
   uint32_t pos;
+
+  // Copied drafts (options.copy_gram with BF16 KV): the proposer and the
+  // prompt and consumed IDs it searches.
+  qd_copier copier;
+  uint32_t *history;
 
   qd_op *ops;
   qd_graph_cache cache;
@@ -187,9 +193,29 @@ static int alloc_state(nh_engine *e) {
     }
   }
   uint32_t blocks = (c->vocab + 255u) / 256u;
+  // Copies keep each Mamba2 layer's state and inputs across a verify block,
+  // and one logits row per verified ID.
+  uint32_t vrows = e->copier.gram ? NH_VERIFY_ROWS : 1u;
+  if (e->copier.gram) {
+    for (uint32_t l = 0; l < c->layers; ++l) {
+      nh_layer *L = &e->g.layer[l];
+      if (c->kind[l] == 'M' &&
+          (!(L->conv_save = zero_buf(e, e->conv_bytes)) ||
+           !(L->ssm_save = zero_buf(e, e->ssm_bytes)) ||
+           !(L->proj_save = zero_buf(e, (size_t)vrows * nh_in_proj(c) * 2u)) ||
+           !(L->conv_out_save = zero_buf(e, (size_t)vrows * nh_conv_dim(c) * 2u))))
+        return -1;
+    }
+    if (!(e->g.row_vals = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
+        !(e->g.row_ids = zero_buf(e, (size_t)vrows * 64u * 4u)) ||
+        !(e->g.row_tokens = zero_buf(e, (size_t)vrows * 4u)))
+      return -1;
+    if (!(e->history = malloc((size_t)e->options.capacity * sizeof *e->history)))
+      return fail(e->g.error, sizeof e->g.error, "out of memory");
+  }
   if (!(e->g.io_ids = zero_buf(e, (size_t)e->options.chunk * 4u)) ||
       !(e->g.dummy = zero_buf(e, 256)) ||
-      !(e->g.logits = zero_buf(e, (size_t)c->vocab * 2u)) ||
+      !(e->g.logits = zero_buf(e, (size_t)vrows * c->vocab * 2u)) ||
       !(e->g.winners = zero_buf(e, (size_t)blocks * 4u)) ||
       !(e->g.token = zero_buf(e, 64)))
     return -1;
@@ -313,6 +339,161 @@ static void finish_result(const nh_engine *e, qd_engine_result *r) {
   r->scratch_bytes = e->g.scratch.bytes;
 }
 
+static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
+  for (uint32_t i = 0; i < count; ++i)
+    if (stops[i] == id)
+      return 1;
+  return 0;
+}
+
+// ---- Copied drafts -----------------------------------------------------------
+
+// rows IDs from e->pos in one forward with every row's logits and ID.
+static int run_verify(nh_engine *e, const uint32_t *ids, uint32_t rows) {
+  uint32_t *dev = stage_data(e->g.io_ids);
+  if (!dev)
+    return fail(e->g.error, sizeof e->g.error, "unmapped io.ids");
+  memcpy(dev, ids, (size_t)rows * sizeof *ids);
+  uint32_t count = 0;
+  if (nh_graph_forward(&e->g, e->pos, rows, NH_VERIFY, e->ops, NH_MAX_OPS, &count) ||
+      submit_ops(e, e->ops, count))
+    return -1;
+  e->pos += rows;
+  return 0;
+}
+
+// Keep the first keep rows of the verify block that started at start.
+static int run_rollback(nh_engine *e, uint32_t start, uint32_t keep) {
+  uint32_t count = 0;
+  if (nh_graph_rollback(&e->g, keep, e->ops, NH_MAX_OPS, &count) ||
+      submit_ops(e, e->ops, count))
+    return -1;
+  e->pos = start + keep;
+  return 0;
+}
+
+// Drafts the block at start can verify exactly: the split-K attention takes
+// its partition count from the block's last position, so every row must fall
+// in the partition range of a one-row step at its own position.
+static uint32_t exact_drafts(const nh_engine *e, uint32_t start, uint32_t drafts) {
+  uint32_t parts = nh_graph_parts(&e->g, start, 1);
+  if (!parts)
+    return 0;
+  while (drafts && nh_graph_parts(&e->g, start, drafts + 1u) != parts)
+    --drafts;
+  return drafts;
+}
+
+// Decode after the prefill (first: its greedy ID) with copied drafts. Each
+// step forwards the last ID plus the IDs that followed the latest earlier
+// match of the last copy_gram IDs. Row r's logits are those a one-row step
+// would see after the block's first r + 1 IDs, so greedy picks and seeded
+// draws (one per emitted ID, in order) equal plain decoding's. A rejected
+// row restores the Mamba2 state to the accepted rows (run_rollback). out,
+// when set, receives the emitted IDs; q->emit may replace an ID, which then
+// ends the block like a rejection. With q->reuse every consumed ID joins
+// the live history, as in plain decoding.
+static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
+                       uint32_t *out, int sample, double start, qd_engine_result *r) {
+  uint32_t V = e->g.c.vocab, n = q->count, *h = e->history;
+  memcpy(h, q->ids, (size_t)n * sizeof *h);
+  uint32_t block[NH_VERIFY_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
+  uint32_t limit = e->options.chunk - 1u;
+  int verified = 0;
+  double first_at = now(), gpu0 = e->gpu_seconds;
+  e->copier.misses = e->copier.pause = 0;
+  for (uint32_t i = 0; i < q->max_tokens; ++i) {
+    const uint16_t *logits = (const uint16_t *)stage_data(e->g.logits) +
+                             (size_t)(verified ? row : 0) * V;
+    uint32_t id;
+    if (sample) {
+      int64_t choice = qs_draw(e->sampler, logits, NULL);
+      if (choice < 0)
+        return fail(e->g.error, sizeof e->g.error, "no finite sampling candidates");
+      id = (uint32_t)choice;
+    } else {
+      id = !i ? first
+              : verified ? ((const uint32_t *)stage_data(e->g.row_tokens))[row]
+                         : *(const uint32_t *)stage_data(e->g.token);
+    }
+    if (id >= V)
+      return fail(e->g.error, sizeof e->g.error, "nonfinite vocabulary logits");
+    if (!i) {
+      first_at = now();
+      r->first_id_s = first_at - start;
+    }
+    if (out)
+      out[i] = id;
+    uint32_t emitted = id;
+    int stop = is_stop(q->stops, q->stop_count, id);
+    if (q->emit && q->emit(q->context, &emitted, 1))
+      stop = 1;
+    id = emitted; // emit may replace the last ID
+    r->generated = i + 1;
+    int accepted = verified && row < drafts && id == block[row + 1];
+    if (accepted) {
+      ++r->mtp[1];
+      ++r->copy[2];
+    }
+    if (stop || i + 1 == q->max_tokens) {
+      // Leave the state after the consumed IDs and the last ID's logits and
+      // greedy ID in row 0 (what parking keeps), as plain decoding does.
+      if (verified && drafts > row && run_rollback(e, block_start, row + 1))
+        return -1;
+      if (verified) {
+        uint16_t *all = stage_data(e->g.logits);
+        memmove(all, all + (size_t)row * V, (size_t)V * sizeof *all);
+        *(uint32_t *)stage_data(e->g.token) =
+            ((const uint32_t *)stage_data(e->g.row_tokens))[row];
+      }
+      break;
+    }
+    if (id >= V)
+      return fail(e->g.error, sizeof e->g.error, "replacement token outside vocabulary");
+    if (sample)
+      qs_record(e->sampler, id);
+    if (q->reuse)
+      nh_park_push_live(&e->park, id);
+    h[n++] = id;
+    if (accepted) {
+      ++row; // this ID was the block's row + 1 input: already consumed
+      continue;
+    }
+    if (verified) {
+      qd_copy_observe(&e->copier, drafts, row);
+      if (drafts > row && run_rollback(e, block_start, row + 1))
+        return -1;
+    }
+    block[0] = id;
+    drafts = qd_copy_propose(&e->copier, h, n, q->max_tokens - i - 1, block + 1);
+    if (drafts > limit)
+      drafts = limit;
+    if (drafts > NH_VERIFY_ROWS - 1u)
+      drafts = NH_VERIFY_ROWS - 1u;
+    drafts = exact_drafts(e, e->pos, drafts);
+    block_start = e->pos;
+    row = 0;
+    ++r->mtp[2];
+    if (drafts) {
+      ++r->copy[0];
+      r->copy[1] += drafts;
+      r->mtp[0] += drafts;
+      ++r->mtp[3];
+      if (run_verify(e, block, drafts + 1))
+        return -1;
+      verified = 1;
+    } else {
+      uint32_t next;
+      if (run_rows(e, block, 1, 1, &next))
+        return -1;
+      verified = 0;
+    }
+  }
+  r->decode_wall_s = now() - first_at;
+  r->decode_gpu_s = e->gpu_seconds - gpu0;
+  return 0;
+}
+
 static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
                        uint32_t tokens, uint32_t *out, qd_engine_result *r) {
   nh_engine *e = (nh_engine *)a;
@@ -325,6 +506,14 @@ static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   double start = now();
   if (prefill(e, ids, count, NULL, &out[0], r))
     return -1;
+  if (e->copier.gram) {
+    qd_engine_request req = {.ids = ids, .count = count, .max_tokens = tokens};
+    if (copy_decode(e, &req, out[0], out, 0, start, r))
+      return -1;
+    finish_result(e, r);
+    e->failed = 0;
+    return 0;
+  }
   double first_at = now();
   r->first_id_s = first_at - start;
   double gpu0 = e->gpu_seconds;
@@ -336,13 +525,6 @@ static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
   r->decode_gpu_s = e->gpu_seconds - gpu0;
   finish_result(e, r);
   e->failed = 0;
-  return 0;
-}
-
-static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
-  for (uint32_t i = 0; i < count; ++i)
-    if (stops[i] == id)
-      return 1;
   return 0;
 }
 
@@ -366,6 +548,13 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
   if (status < 0)
     return -1;
   if (status) {
+    finish_result(e, r);
+    e->failed = 0;
+    return 0;
+  }
+  if (e->copier.gram) {
+    if (copy_decode(e, q, id, NULL, sample, start, r))
+      return -1;
     finish_result(e, r);
     e->failed = 0;
     return 0;
@@ -419,7 +608,8 @@ static const char *const nh_kernels[] = {
     "ink_affine_q4_r4", "ink_affine_q4_r5", "ink_affine_q4_r6",
     "ink_affine_q4_r7", "ink_affine_q4_r8", "affine_staged_q4",
     "kv_append_q4_d128", "kv_flash_prefill_d128_bf16",
-    "kv_flash_prefill_d128_q4", "vocab_argmax",
+    "kv_flash_prefill_d128_q4", "vocab_argmax", "vocab_argmax_rows_p1",
+    "vocab_argmax_rows_p2", "ink_copy_bf16",
 };
 
 static void nh_close(qd_adapter *a) {
@@ -427,6 +617,7 @@ static void nh_close(qd_adapter *a) {
   if (!e)
     return;
   qs_close(e->sampler);
+  free(e->history);
   nh_park_free(&e->park);
   qd_weights_free(e->weights);
   if (e->opened)
@@ -446,10 +637,12 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
          "Nemotron-H: this checkpoint ships no MTP tensors (use --mtp 0)");
     return NULL;
   }
-  if (options->dflash_dir || options->batch_verify || options->copy_gram ||
-      options->vocab_limit) {
+  // Copied drafts are the only drafts: they need batched verification.
+  if (options->dflash_dir || options->vocab_limit ||
+      !!options->batch_verify != !!options->copy_gram || options->copy_gram > 64 ||
+      options->copy_limit > QD_ENGINE_COPY_LIMIT || (!options->copy_gram && options->copy_limit)) {
     fail(error, error_size,
-         "Nemotron-H: drafts and batched verification are not implemented");
+         "Nemotron-H: DFlash is not implemented; copied drafts need batched verification");
     return NULL;
   }
   nh_engine *e = calloc(1, sizeof *e);
@@ -462,6 +655,11 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
     e->options.chunk = 512;
   if (!e->options.capacity || e->options.capacity > QD_POSITION_LIMIT)
     e->options.capacity = 32768;
+  // A verify block must match one-row steps exactly: the NVFP4 KV path
+  // attends through the prefill kernel, which is not checked for that, so it
+  // decodes plainly.
+  e->copier.gram = options->kv_cache_q4 ? 0 : options->copy_gram;
+  e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
   e->g.capacity = e->options.capacity;
   e->g.kv_cache_q4 = e->options.kv_cache_q4;
   e->g.scratch.create = scratch_buffer;
@@ -522,8 +720,7 @@ static const char *nh_error(const qd_adapter *a) {
   return ((const nh_engine *)a)->g.error;
 }
 static const char *nh_draft_mode(const qd_adapter *a) {
-  (void)a;
-  return "plain";
+  return ((const nh_engine *)a)->copier.gram ? "copy" : "plain";
 }
 
 static uint32_t nh_shed(qd_adapter *a, int level, uint64_t *freed) {
