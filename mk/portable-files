@@ -248,6 +248,11 @@ tests/manifest_lint_test.py
 mk/engine.mk
 tests/engine_abi_test.py
 tests/native_engine_reset_test.py
+# Clean-room GGUF v2/v3 header reader and tensor inspector.
+src/gguf.c
+src/gguf.h
+tests/gguf_test.c
+mk/gguf.mk
 src/park_shed.h
 src/server_memory.c
 src/server_memory.h

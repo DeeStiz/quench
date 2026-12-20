@@ -13,6 +13,7 @@
 
 #include "check.h"
 #include "checkpoint.h"
+#include "gguf.h"
 
 static const char *const labels[] = {"backbone", "mtp", "ple", "vision", "audio"};
 
@@ -41,6 +42,39 @@ int main(int argc, char **argv)
 #endif
                 );
     char error[512];
+    if (!strcmp(argv[1], "inspect") && qg_is_gguf(argv[2])) {
+        qg_file *g = qg_open(argv[2], error, sizeof error);
+        if (!g) errx(1, "%s", error);
+        uint64_t tc = qg_tensor_count(g), params = 0, payload = 0;
+        json_t *mix = json_object();
+        if (!mix) errx(1, "out of memory");
+        for (uint64_t i = 0; i < tc; ++i) {
+            const qg_tensor *t = qg_tensor_at(g, i);
+            params += t->elements;
+            payload += t->bytes;
+            const char *tn = qg_type_name(t->type);
+            json_int_t prev = json_integer_value(json_object_get(mix, tn));
+            json_object_set_new(mix, tn, json_integer(prev + 1));
+        }
+        json_t *out = json_pack("{s:s,s:I,s:s,s:s,s:I,s:I,s:I,s:I,s:I,s:I,s:o}",
+                                "format", "gguf",
+                                "version", (json_int_t)qg_version(g),
+                                "architecture", qg_architecture(g) ? qg_architecture(g) : "",
+                                "name", qg_name(g) ? qg_name(g) : "",
+                                "alignment", (json_int_t)qg_alignment(g),
+                                "data_offset", (json_int_t)qg_data_offset(g),
+                                "file_bytes", (json_int_t)qg_file_bytes(g),
+                                "tensors", (json_int_t)tc,
+                                "parameters", (json_int_t)params,
+                                "payload_bytes", (json_int_t)payload,
+                                "quant_mix", mix);
+        if (!out || json_dumpf(out, stdout, JSON_COMPACT) < 0)
+            errx(1, "could not write GGUF inspect JSON");
+        puts("");
+        json_decref(out);
+        qg_close(g);
+        return 0;
+    }
     qd_checkpoint *c = qd_checkpoint_open(argv[2], error, sizeof error);
     if (!c) errx(1, "%s", error);
     uint32_t count = qd_checkpoint_count(c);
