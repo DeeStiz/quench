@@ -8,7 +8,9 @@
 //
 // Text only. Streamed requests can reuse the resident GDP state or its
 // prompt checkpoint. The attention KV and FP8 indexer rows remain in place.
-// Fixed-ID requests reset. No parking, MTP drafts or vision.
+// With park_count, a conversation another request would overwrite moves to
+// host memory and comes back when its IDs return (src/nemochonk_park.c).
+// Fixed-ID requests reset. No MTP drafts or vision.
 #include "adapter.h"
 #include "checkpoint.h"
 #include "copy_draft.h"
@@ -17,6 +19,7 @@
 #include "mistral5_config.h"
 #include "nemochonk_embedding.h"
 #include "nemochonk_graph.h"
+#include "nemochonk_park.h"
 #include "nemochonk_prefix.h"
 #include "stage_device.h"
 #include "weights_bind.h"
@@ -52,6 +55,7 @@ typedef struct {
   uint32_t tap_buffer;
   uint32_t pos;
   nk_prefix prefix;
+  nk_park_store park;
 
   // Copied drafts (options.copy_gram): the proposer and the prompt and
   // consumed IDs it searches.
@@ -377,10 +381,19 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   // reproduce it without replaying the prompt.
   int reuse = q && q->reuse && !e->f.tap;
   double t = now();
-  if (reuse)
+  if (reuse) {
+    int parked = nk_park_select(&e->park, &e->prefix, &e->f, stage_data, ids, count, r);
+    if (parked < 0)
+      return EFAIL(e, "cannot restore a parked NemoChonk conversation");
+    uint32_t shared = r->shared;
     nk_prefix_resume(&e->prefix, &e->f, stage_data, ids, count, r);
-  else
+    if (r->shared < shared)
+      r->shared = shared;
+    if (parked)
+      r->reuse_source = QD_REUSE_PARKED;
+  } else {
     nk_prefix_clear(&e->prefix);
+  }
   if (r->reused)
     e->pos = r->reused;
   else
@@ -734,6 +747,7 @@ static void nk_close(qd_adapter *a) {
   qd_graph_cache_free(&e->cache);
   free(e->ops);
   nk_prefix_clear(&e->prefix);
+  nk_park_free(&e->park);
   free(e->chunk_s);
   free(e);
 }
@@ -786,6 +800,7 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
     e->options.chunk = NK_DEFAULT_CHUNK;
   e->copier.gram = options->copy_gram;
   e->copier.limit = options->copy_limit ? options->copy_limit : QD_ENGINE_COPY_LIMIT;
+  nk_park_init(&e->park, options->park_count, options->park_bytes);
   e->f.scratch.create = scratch_buffer;
   e->f.scratch.lowest_handle = 1;
   e->f.scratch.limit =
@@ -866,6 +881,10 @@ static const char *nk_draft_mode(const qd_adapter *a) {
   return ((const nk_engine *)a)->copier.gram ? "copy" : "plain";
 }
 
+static uint32_t nk_shed(qd_adapter *a, int level, uint64_t *freed) {
+  return nk_park_shed(&((nk_engine *)a)->park, level, freed);
+}
+
 const qd_adapter_ops qd_mistral5_adapter_ops = {
     .arch = QD_ARCH_MISTRAL5,
     .name = "mistral_large5",
@@ -881,4 +900,5 @@ const qd_adapter_ops qd_mistral5_adapter_ops = {
     .set_taps = nk_set_taps,
     .tap = nk_tap,
     .logical_layers = nk_logical_layers,
+    .shed_parked = nk_shed,
 };

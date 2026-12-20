@@ -1,0 +1,196 @@
+// NemoChonk host-RAM parking without Metal: parking on a switch, whole and
+// prompt-snapshot restores, budgets and memory-pressure shedding.
+#include "../src/nemochonk_park.h"
+#include "../src/park_shed.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { CAP = 8, BUFS = 11 };
+static nk_forward f;
+static unsigned char *buffers[BUFS];
+static size_t sizes[BUFS];
+// Buffer handles: GDP block 0 (1, 2), attention block 1 (3 k, 4 v, 5 ik,
+// 6 iks), GDP block 2 (7, 8), logits 9, token 10.
+
+static void *data(unsigned index) {
+  assert(index > 0 && index < BUFS);
+  return buffers[index];
+}
+
+// Rolling state (GDP, logits, token) takes tag + handle.
+static void paint_rolling(unsigned tag) {
+  for (unsigned i = 1; i < BUFS; ++i)
+    if (i < 3 || i > 6)
+      memset(buffers[i], (int)(tag + i), sizes[i]);
+}
+
+static int rolling_is(unsigned tag) {
+  for (unsigned i = 1; i < BUFS; ++i)
+    if (i < 3 || i > 6)
+      for (size_t j = 0; j < sizes[i]; ++j)
+        if (buffers[i][j] != (unsigned char)(tag + i))
+          return 0;
+  return 1;
+}
+
+// Attention rows [from, to) take v in all four caches.
+static void paint_rows(uint32_t from, uint32_t to, unsigned char v) {
+  for (unsigned i = 3; i <= 6; ++i) {
+    size_t row = sizes[i] / CAP;
+    memset(buffers[i] + from * row, v + i, (to - from) * row);
+  }
+}
+
+static int rows_are(uint32_t from, uint32_t to, unsigned char v) {
+  for (unsigned i = 3; i <= 6; ++i) {
+    size_t row = sizes[i] / CAP;
+    for (size_t j = from * row; j < to * row; ++j)
+      if (buffers[i][j] != (unsigned char)(v + i))
+        return 0;
+  }
+  return 1;
+}
+
+static nk_park_store park;
+static nk_prefix live;
+
+// What nemochonk.c does for a reused request.
+static qd_engine_result resume(const uint32_t *ids, uint32_t n) {
+  qd_engine_result r = {0};
+  int parked = nk_park_select(&park, &live, &f, data, ids, n, &r);
+  assert(parked >= 0);
+  uint32_t shared = r.shared;
+  nk_prefix_resume(&live, &f, data, ids, n, &r);
+  if (r.shared < shared)
+    r.shared = shared;
+  if (parked)
+    r.reuse_source = QD_REUSE_PARKED;
+  return r;
+}
+
+int main(void) {
+  f.capacity = CAP;
+  f.blocks = 3;
+  f.vocab = 63;
+  f.logits = 9;
+  f.token = 10;
+  f.d.gdp = (ncg_dims){.heads = 1, .key_dim = 128, .value_dim = 16,
+                        .householder = 1, .conv = 4, .dim = 64};
+  f.d.attn = (nca_dims){.heads = 2, .head_dim = 16, .kv_heads = 1, .index_dim = 128};
+  f.block[0].mixer = f.block[2].mixer = NCR_MIX_GDP;
+  f.block[0].gdp_cache = (ncg_cache){.state = 1, .conv = 2};
+  f.block[1].mixer = NCR_MIX_ATTN;
+  f.block[1].attn_cache = (nca_cache){.k = 3, .v = 4, .ik = 5, .iks = 6, .cap = CAP};
+  f.block[2].gdp_cache = (ncg_cache){.state = 7, .conv = 8};
+  sizes[1] = sizes[7] = ncg_state_bytes(&f.d.gdp);
+  sizes[2] = sizes[8] = ncg_conv_bytes(&f.d.gdp);
+  sizes[3] = sizes[4] = (size_t)CAP * f.d.attn.head_dim * 2;
+  sizes[5] = (size_t)CAP * f.d.attn.index_dim;
+  sizes[6] = (size_t)CAP * 4;
+  sizes[9] = f.vocab * 2;
+  sizes[10] = 4;
+  for (unsigned i = 1; i < BUFS; ++i)
+    assert((buffers[i] = calloc(1, sizes[i])));
+  assert(nk_park_state_bytes(&f, 0) == sizes[1] + sizes[2] + sizes[7] + sizes[8] + sizes[9] + 4);
+  assert(nk_park_state_bytes(&f, 2) ==
+         nk_park_state_bytes(&f, 0) + 2 * (sizes[3] + sizes[4] + sizes[5] + sizes[6]) / CAP);
+
+  nk_park_init(&park, 1, 1u << 20); // one slot: restores swap atomically
+  const uint32_t a[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  qd_engine_result r = resume(a, 3);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && !r.parked);
+  paint_rolling(10);
+  paint_rows(0, 3, 0x10);
+  nk_prefix_save(&live, &f, data, a, 3, 0);
+  paint_rolling(20); // decode feeds 4 back
+  paint_rows(3, 4, 0x20);
+  nk_prefix_push(&live, 4);
+
+  // Another conversation parks A (prompt 3, four IDs fed).
+  const uint32_t b[] = {9, 10, 11, 12, 13};
+  r = resume(b, 4);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.parked == 1 && r.parked_bytes);
+  assert(!live.length && park.list[0].p.length == 4 && park.list[0].p.prompt == 3);
+  paint_rolling(30);
+  paint_rows(0, 4, 0x30);
+  nk_prefix_save(&live, &f, data, b, 4, 0);
+  paint_rolling(40);
+  nk_prefix_push(&live, 13);
+
+  // A's whole history comes back with its rows, and B is parked.
+  const uint32_t a2[] = {1, 2, 3, 4, 77};
+  r = resume(a2, 5);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && r.parked == 1);
+  assert(rolling_is(20) && rows_are(0, 3, 0x10) && rows_are(3, 4, 0x20));
+  assert(live.capacity == CAP && live.length == 4);
+  paint_rolling(50);
+  nk_prefix_save(&live, &f, data, a2, 5, 4);
+  nk_prefix_push(&live, 6);
+
+  // B's prompt again: parked, then its prompt snapshot (B fed 13 after it).
+  r = resume(b, 4);
+  assert(r.reused == 4 && r.reuse_source == QD_REUSE_PARKED && rolling_is(30) &&
+         rows_are(0, 4, 0x30));
+  nk_prefix_save(&live, &f, data, b, 4, 4);
+
+  // Leaving the parked prompt: cold, and the live conversation is parked.
+  const uint32_t c[] = {1, 2, 99};
+  r = resume(c, 3);
+  assert(!r.reused && r.reuse_source == QD_REUSE_NONE && r.shared == 2 && r.parked == 1);
+  nk_park_free(&park);
+  nk_prefix_clear(&live);
+
+  // Too large for park_bytes: not parked, stays live and is overwritten.
+  nk_park_init(&park, 2, 64);
+  resume(a, 3);
+  nk_prefix_save(&live, &f, data, a, 3, 0);
+  r = resume(b, 4);
+  assert(!r.parked && !r.parked_bytes && live.length == 3);
+  nk_park_free(&park);
+  nk_prefix_clear(&live);
+
+  // park_count bounds the list (oldest out); shedding never drops live.
+  nk_park_init(&park, 2, 1u << 20);
+  const uint32_t d[3][2] = {{20, 21}, {30, 31}, {40, 41}};
+  for (int i = 0; i < 3; ++i) {
+    resume(d[i], 2);
+    paint_rolling(60 + 10 * i);
+    nk_prefix_save(&live, &f, data, d[i], 2, 0);
+  }
+  r = resume(b, 4);
+  assert(r.parked == 2 && park.list[0].p.ids[0] == 30 && park.list[1].p.ids[0] == 40);
+  nk_prefix_save(&live, &f, data, b, 4, 0);
+  r = resume(d[1], 2);
+  assert(r.reuse_source == QD_REUSE_PARKED && r.reused == 2 && rolling_is(70));
+  uint64_t total = park.bytes, freed = 0;
+  assert(park.count == 2);
+  // A warning drops the least recent (the smaller d[2]) until at most half
+  // remains: here both.
+  uint32_t first = nk_park_shed(&park, QD_SHED_WARN, &freed);
+  assert(first >= 1 && freed && freed <= total);
+  assert(park.count == 2 - first && park.bytes == total - freed);
+  assert(nk_park_shed(&park, QD_SHED_CRITICAL, &freed) == 2 - first && !park.count &&
+         !park.bytes);
+  assert(nk_park_shed(&park, QD_SHED_CRITICAL, &freed) == 0 && !freed);
+  r = resume(d[1], 2);
+  assert(r.reuse_source == QD_REUSE_EXACT && r.reused == 2);
+  nk_park_free(&park);
+  nk_prefix_clear(&live);
+
+  // Without park_count nothing is copied: the old single-stream behaviour.
+  nk_park_init(&park, 0, 1u << 20);
+  resume(a, 3);
+  nk_prefix_save(&live, &f, data, a, 3, 0);
+  r = resume(b, 4);
+  assert(!r.reused && !r.parked && !r.park_s);
+  nk_park_free(&park);
+  nk_prefix_clear(&live);
+
+  for (unsigned i = 1; i < BUFS; ++i)
+    free(buffers[i]);
+  puts("nemochonk_park_test: all checks passed");
+  return 0;
+}
