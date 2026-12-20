@@ -79,8 +79,8 @@ static const qd_model_family k_families[] = {
         .display_name = "Qwen3.5",
         MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
                 {NULL, "qwen3_5_text"}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_IMAGE |
-                        QD_CAP_LOOP_DEPTH | QD_CAP_COPIES,
+        .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REUSE |
+                        QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES,
     },
     {
         .arch = QD_ARCH_GEMMA4,
@@ -96,12 +96,13 @@ static const qd_model_family k_families[] = {
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
         // params.json, tekken tokenizer. The engine (src/nemochonk.c) runs
-        // converted checkpoints, text only and without MTP (docs/nemochonk.md).
+        // converted checkpoints, text only and without MTP (docs/nemochonk.md),
+        // with live reuse and host-RAM parking.
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE | QD_CAP_COPIES,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },

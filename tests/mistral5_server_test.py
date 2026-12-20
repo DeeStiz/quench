@@ -21,7 +21,7 @@ Checks, all against mistral-common 2.0.0rc1 (the oracle, tests only):
   - scripted output IDs come back as reasoning_content, content, tool calls,
     finish reasons and usage, streamed and not, with stop strings, the </s>
     stop ID and max_tokens;
-  - /v1/models lists NemoChonk with chat, tools and prefix reuse;
+  - /v1/models lists NemoChonk with chat, tools, prefix reuse and parking;
   - switching to the primary and back, and /health.
 """
 import json
@@ -154,8 +154,8 @@ def run(server, s, tok):
     status, models, _ = server.get("/v1/models")
     entry = next((m for m in models["data"] if m["id"] == NAME), None)
     caps = set(entry["quench"]["capabilities"]) if entry else set()
-    check("/v1/models lists NemoChonk with chat, tools and prefix reuse, no parking",
-          status == 200 and {"chat", "tools", "prefix_reuse"} <= caps and not caps & {"parking", "mtp"},
+    check("/v1/models lists NemoChonk with chat, tools, prefix reuse and parking, no MTP",
+          status == 200 and {"chat", "tools", "prefix_reuse", "parking"} <= caps and "mtp" not in caps,
           entry)
 
     answer = s.ids("[THINK]", "Count them.", "[/THINK]", "There are 25.", "</s>")

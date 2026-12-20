@@ -130,8 +130,8 @@ static const qd_provider_policy k_policies[] = {
     },
     {
         // The converted checkpoint's text engine (src/nemochonk.c) keeps
-        // one live prefix and its prompt snapshot. Copied drafts only; no
-        // MTP or parking.
+        // one live prefix and its prompt snapshot, and parks the others in
+        // host memory (src/nemochonk_park.c). Copied drafts only; no MTP.
         // Effort names follow the server's mapping (minimal ->
         // low, medium -> high, max -> xhigh, which the chat format writes as
         // "max"); "none" and enable_thinking=false are refused (the model
