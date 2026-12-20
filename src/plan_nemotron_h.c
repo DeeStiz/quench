@@ -167,6 +167,16 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   p->state = mamba * (qd_pg((kernel - 1) * conv * 2) + qd_pg(heads * head_dim * ssm * 4)) +
              qd_pg(4 * k) + qd_pg(256) + qd_pg(2 * vocab) + qd_pg((vocab + 255) / 256 * 4) +
              qd_pg(64) + (1u << 20);
+  // Copied drafts with BF16 KV (src/nemotron_h.c alloc_state): per Mamba2
+  // layer the state before a verify block and the block's in_proj and conv
+  // rows; eight logits rows and the per-row argmax.
+  if (o->copy_gram && o->batch_verify && !o->nvfp4) {
+    uint64_t in_proj = heads * head_dim + conv + heads, rows = 8;
+    p->state += mamba * (qd_pg((kernel - 1) * conv * 2) + qd_pg(heads * head_dim * ssm * 4) +
+                         qd_pg(rows * in_proj * 2) + qd_pg(rows * conv * 2)) +
+                qd_pg(rows * 2 * vocab) - qd_pg(2 * vocab) + 2 * qd_pg(rows * 64 * 4) +
+                qd_pg(rows * 4);
+  }
   return scratch(s, o, p, error, size);
 }
 

@@ -27,13 +27,18 @@ build/qwen35_cli: $$(ENGINE_OBJECTS) $(OBJ)/tests/qwen35_cli.o
 	$(CC) $(LDFLAGS) $^ $(APPLE_LIBS) $(JSON_LIBS) -o $@
 
 # Kernel signature table against src/qwen35_ops.metal (no GPU).
-.PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test qwen35-session-test
+.PHONY: qwen35-signature-test qwen35-ops-test qwen35-parity-test qwen35-session-test qwen35-rows-test
 qwen35-signature-test: build/stage_device.dylib
 	$(QWEN35_PYTHON) tests/qwen35_signature_test.py build/stage_device.dylib
 
 qwen35-ops-test: build/stage_device.dylib build/stages.metallib
 	$(QWEN35_PYTHON) tests/qwen35_ops_reference.py "$(QWEN35_TMP)/ops"
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_ops_test.py "$(QWEN35_TMP)/ops" build/stage_device.dylib build/stages.metallib
+
+# The many-row projection kernels against the row kernels, bit for bit (GPU,
+# synthetic buffers at real Qwen3.5 and NemoChonk shapes).
+qwen35-rows-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_rows_test.py build/stage_device.dylib build/stages.metallib
 
 # Whole-model parity on tiny synthetic checkpoints: Quench's outputs (GPU, short,
 # under the GPU guard), then the gates against a float32 oracle (CPU), with the

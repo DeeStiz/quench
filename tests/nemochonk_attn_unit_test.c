@@ -140,11 +140,19 @@ static const nca_weights weights = {
 static const nca_scratch scratch = {40, 41, 42, 43, 44, 45, 46, 47};
 static const nca_cache cache = {50, 51, 52, 53, 4096};
 
+// Projections of Q35_ROWS_MIN rows or more take the many-row kernels, which
+// keep q35_affine_linear's parameters and bits.
+static int is_kernel(const qd_op *o, const char *want) {
+  if (!strcmp(want, "q35_affine_linear") && o->params[2] >= Q35_ROWS_MIN)
+    want = o->params[6] == 8 ? "q35_affine_rows_q8" : "q35_affine_rows_q4";
+  return !strcmp(o->kernel, want);
+}
+
 static void check_order(const q35_graph *g, const char *const *order,
                         uint32_t n) {
   CHECK(g->count == n);
   for (uint32_t i = 0; i < g->count && i < n; ++i) {
-    CHECK(!strcmp(g->ops[i].kernel, order[i]));
+    CHECK(is_kernel(&g->ops[i], order[i]));
     const qd_signature *s = qd_lookup(g->ops[i].kernel);
     CHECK(s && s->count == g->ops[i].count);
   }

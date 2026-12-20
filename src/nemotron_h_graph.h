@@ -27,6 +27,9 @@ typedef struct {
   nh_q4 in_proj, out_proj;
   uint32_t conv_w, conv_b, a_log, d, dt_bias, gnorm;
   uint32_t conv_state, ssm_state; // BF16 [3, conv_dim], FP32 [heads, 64, 128]
+  // Copy-draft verification (0 without copies): the state before a verify
+  // block and the block's in_proj and conv rows, which a rollback reruns.
+  uint32_t conv_save, ssm_save, proj_save, conv_out_save;
   // Attention
   nh_q4 q, k, v, o;
   uint32_t k_cache, v_cache;
@@ -45,6 +48,9 @@ typedef struct {
   uint32_t norm_f;
   nh_layer layer[NH_MAX_LAYERS];
   uint32_t io_ids, dummy, logits, winners, token;
+  // Verify blocks (NH_VERIFY): per-row argmax partials and IDs; logits then
+  // holds one row per verified ID.
+  uint32_t row_vals, row_ids, row_tokens;
   qd_scratch_pool scratch;
   char error[512];
 } nh_graph;
@@ -60,8 +66,19 @@ uint32_t nh_graph_parts(const nh_graph *g, uint32_t start, uint32_t rows);
 // Record rows starting at start into ops, with the head and argmax when
 // logits is set, taking scratch from g->scratch. Returns 0 with the op count,
 // or -1 with g->error set.
+// logits 1: the last row's logits and greedy ID. NH_VERIFY (at most
+// NH_VERIFY_ROWS rows, BF16 KV): every row's logits and ID (row_tokens), with
+// each Mamba2 layer's state and inputs kept in its save buffers.
+enum { NH_VERIFY = 2, NH_VERIFY_ROWS = 8 };
 int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count);
+
+// After an NH_VERIFY block, return every Mamba2 layer to its state after the
+// block's first keep rows: restore the saved state, then rerun the conv and
+// selective update over those rows' saved inputs. The attention caches need
+// nothing: the next block overwrites the rejected positions.
+int nh_graph_rollback(nh_graph *g, uint32_t keep, qd_op *ops, uint32_t max_ops,
+                      uint32_t *out_count);
 
 // Build, without running it, the largest graph the engine takes: a whole
 // chunk (or the capacity when smaller) at position 0 with the head. The

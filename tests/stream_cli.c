@@ -1,13 +1,14 @@
 // Test driver for qd_engine_stream. Each stdin line is a JSON command:
 //   {"open": {"model": DIR, "metallib": PATH, "capacity": N, "chunk": N,
-//             "loop_depth": N}}
+//             "loop_depth": N, "copy_gram": N}}
 //   {"ids": [...], "max_tokens": N, "reuse": bool, "splits": [...],
 //    "sampling": {"temperature": T, "top_p": P, "top_k": K, "min_p": M,
 //                 "presence": R, "seed": S},
 //    "stops": [...], "stop_after": N}
 //   {"fixed": true, "ids": [...], "max_tokens": N} uses qd_engine_generate
 //   Add "measure": true for thermal endpoints, process peak and GPU decode time.
-//   Add "logits": true to return the last BF16 row as hex words.
+//   Add "logits": true to return the last BF16 row as hex words, and
+//   "turn_mark": N for qd_engine_request.turn_mark.
 //   Add "progress": true to return the prefill boundaries reported through
 //   prefill_progress, or "cancel_at": N to also cancel at the first one >= N.
 //   {"close": true}
@@ -134,9 +135,16 @@ int main(void) {
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
-      if (arch == QD_ARCH_GEMMA4) {
-        o.copy_gram =
-            (uint32_t)json_integer_value(json_object_get(open, "copy_gram"));
+      // Copy drafts on the copy-only adapters ("copy_gram": N in open).
+      if (arch == QD_ARCH_GEMMA4 || arch == QD_ARCH_NEMOTRON_H || arch == QD_ARCH_QWEN35 ||
+          arch == QD_ARCH_MISTRAL5) {
+        // STREAM_CLI_COPY_GRAM supplies a default, so wrapper tests that
+        // open their own engines can run with copies on.
+        const char *dflt = getenv("STREAM_CLI_COPY_GRAM");
+        json_t *cg = json_object_get(open, "copy_gram");
+        o.copy_gram = json_is_integer(cg) ? (uint32_t)json_integer_value(cg)
+                      : dflt                ? (uint32_t)strtoul(dflt, NULL, 10)
+                                            : 0u;
         o.batch_verify = o.copy_gram != 0;
       }
       char error[512];
@@ -164,6 +172,7 @@ int main(void) {
           .stops = stop, .stop_count = stops, .emit = emit, .context = &s,
           .reuse = json_is_true(json_object_get(c, "reuse")),
           .early_mark = json_is_true(json_object_get(c, "early_mark")),
+          .turn_mark = (uint32_t)json_integer_value(json_object_get(c, "turn_mark")),
           .splits = split, .split_count = splits};
       s.cancel_at = (uint32_t)json_integer_value(json_object_get(c, "cancel_at"));
       if (s.cancel_at || json_is_true(json_object_get(c, "progress"))) {

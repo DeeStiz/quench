@@ -295,7 +295,8 @@ static void blocks(void) {
   CHECK(!strcmp(ops[0].kernel, "ncm_read_norm") && ops[0].buffers[0] == STREAMS &&
         ops[0].buffers[1] == 20 && ops[0].buffers[2] == 21 &&
         ops[0].buffers[3] == X);
-  CHECK(!strcmp(ops[1].kernel, "q35_affine_linear") && ops[1].buffers[0] == X);
+  // 100 rows: the GDP projections take the many-row kernel (same bits).
+  CHECK(!strcmp(ops[1].kernel, "q35_affine_rows_q4") && ops[1].buffers[0] == X);
   CHECK(find(&g, "ncg_prefill", 0) > 0 && find(&g, "ncg_decode", 0) < 0);
   uint32_t w = g.count - 1;
   CHECK(!strcmp(ops[w].kernel, "ncr_write") && ops[w].buffers[0] == STREAMS &&

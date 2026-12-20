@@ -18,7 +18,7 @@ static const qd_signature ncg_signatures[] = {
 
 static const char *const ncg_kernels[] = {
     "ncg_conv", "ncg_prefill", "ncg_decode", "ncg_gate_norm", "ncg_copy",
-    "q35_affine_linear",
+    "q35_affine_linear", "q35_affine_rows_q4", "q35_affine_rows_q8",
 };
 
 int ncg_ops_register(void) {
@@ -151,13 +151,13 @@ int ncg_emit_block(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
   uint32_t H = d->heads, Dk = d->key_dim, Dv = d->value_dim,
            J = d->householder, K = d->dim;
   uint32_t C = ncg_channels(d), gates = ncg_gate_width(d), o = H * Dv;
-  q35_matrix_range(g, x, w->wq, s->qkv, K, H * Dk, rows, 0, C, 0);
-  q35_matrix_range(g, x, w->wk, s->qkv, K, H * J * Dk, rows, 0, C, H * Dk);
-  q35_matrix_range(g, x, w->wv, s->qkv, K, H * J * Dv, rows, 0, C,
+  q35_matrix_project(g, x, w->wq, s->qkv, K, H * Dk, rows, 0, C, 0);
+  q35_matrix_project(g, x, w->wk, s->qkv, K, H * J * Dk, rows, 0, C, H * Dk);
+  q35_matrix_project(g, x, w->wv, s->qkv, K, H * J * Dv, rows, 0, C,
                    H * Dk * (1u + J));
-  q35_matrix_range(g, x, w->w_decay, s->ab, K, H, rows, 0, gates, 0);
-  q35_matrix_range(g, x, w->w_beta, s->ab, K, H * J, rows, 0, gates, H);
-  q35_matrix_range(g, x, w->wo_gate, s->z, K, o, rows, 0, o, 0);
+  q35_matrix_project(g, x, w->w_decay, s->ab, K, H, rows, 0, gates, 0);
+  q35_matrix_project(g, x, w->w_beta, s->ab, K, H * J, rows, 0, gates, H);
+  q35_matrix_project(g, x, w->wo_gate, s->z, K, o, rows, 0, o, 0);
   int capture = (mode & NCG_CAPTURE) != 0;
   EMIT(g, "ncg_conv",
        B(s->qkv, c->conv, w->conv_w, s->conv_out, c->conv,
@@ -167,7 +167,7 @@ int ncg_emit_block(q35_graph *g, const ncg_dims *d, const ncg_weights *w,
     return -1;
   EMIT(g, "ncg_gate_norm", B(s->y, s->z, w->o_norm, s->normed),
        B(H, Dv, o, q35_f32_bits(d->eps)), H, rows, 1, 32);
-  q35_matrix_range(g, s->normed, w->wo, out, o, K, rows, 0, K, 0);
+  q35_matrix_project(g, s->normed, w->wo, out, o, K, rows, 0, K, 0);
   return g->failed ? -1 : 0;
 }
 

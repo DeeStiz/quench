@@ -31,6 +31,18 @@ static void transfer(const nk_forward *f, nk_data_fn data, unsigned char *p, int
   copy(p, data(f->token), sizeof(uint32_t), restore);
 }
 
+uint32_t nk_prefix_match(const nk_prefix *p, const uint32_t *ids, uint32_t count,
+                         uint32_t *shared) {
+  uint32_t common = 0;
+  while (common < p->length && common < count && p->ids[common] == ids[common])
+    ++common;
+  if (shared && common > *shared)
+    *shared = common;
+  if (p->length && common == p->length)
+    return p->length;
+  return p->prompt && p->snapshot && common >= p->prompt ? p->prompt : 0;
+}
+
 void nk_prefix_resume(const nk_prefix *p, const nk_forward *f, nk_data_fn data,
                       const uint32_t *ids, uint32_t count, qd_engine_result *r) {
   uint32_t common = 0;

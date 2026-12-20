@@ -135,6 +135,59 @@ int main(void) {
   assert(ink_park_shed(&st, QD_SHED_CRITICAL, &freed) == 0 && !freed);
 
   ink_park_free(&st);
+
+  // Parked prompt snapshots: a parked conversation keeps the snapshot taken
+  // at the end of its prompt, so a repeated prompt or a reply re-rendered
+  // differently (HTTP history) resumes at the prompt boundary.
+  assert(ink_park_init(&st, &cfg, cap, rb, 2, 1ull << 20, 4) == 0);
+  uint8_t *conv = g_bufs[vs[0].conv_k], *glob = g_bufs[vs[1].k_cache];
+  memset(conv, 0xA1, kv_conv_sz);
+  memset(glob, 0xA3, glob_sz);
+  ink_park_take_snapshot(&st, vs, mock_data, &dsh, a1, 5, 15, a_logits);
+  memset(conv, 0xA2, kv_conv_sz); // decode moves the state past the prompt
+  ink_park_record_live(&st, a1, 5, a_gen, 2, 6);
+  ink_park_resume(&st, vs, mock_data, &dsh, b1, 5, &ri);
+  assert(ri.reuse_source == QD_REUSE_NONE && !ri.from);
+  assert(ink_park_total(&st, &pcnt) && pcnt == 1);
+  int marked = 0;
+  for (uint32_t i = 0; i < INK_MAX_PARKED; ++i)
+    marked += st.parks[i].valid && st.parks[i].mark.valid && st.parks[i].mark.len == 5;
+  assert(marked == 1);
+  memset(conv, 0xB1, kv_conv_sz);
+  memset(glob, 0xB3, glob_sz);
+  uint16_t b_logits[16];
+  for (int i = 0; i < 16; ++i) b_logits[i] = (uint16_t)(200 + i);
+  ink_park_take_snapshot(&st, vs, mock_data, &dsh, b1, 5, 25, b_logits);
+  memset(conv, 0xB2, kv_conv_sz);
+  ink_park_record_live(&st, b1, 5, b_gen, 2, 6);
+
+  // The same prompt again: exact from A's parked prompt snapshot.
+  ink_park_resume(&st, vs, mock_data, &dsh, a1, 5, &ri);
+  assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 5 && ri.have_first &&
+         ri.first == 15 && ri.exact_logits && ri.exact_logits[7] == 107);
+  assert(conv[0] == 0xA1 && glob[0] == 0xA3);
+  assert(ink_park_total(&st, &pcnt) && pcnt == 1); // B parked, A live
+  ink_park_record_live(&st, a1, 5, a_gen, 2, 6);
+  memset(conv, 0xA2, kv_conv_sz);
+
+  // A branch inside A's reply reuses the reinstalled prompt snapshot.
+  uint32_t a_branch[7] = {10, 11, 12, 13, 14, 77, 78};
+  ink_park_resume(&st, vs, mock_data, &dsh, a_branch, 7, &ri);
+  assert(ri.reuse_source == QD_REUSE_SNAPSHOT && ri.from == 5 && !ri.have_first);
+  assert(conv[0] == 0xA1);
+  ink_park_record_live(&st, a_branch, 7, b_more, 2, 8);
+
+  // A history that leaves B inside its reply: B's prompt snapshot, not its
+  // decoded state, with B's KV rows.
+  uint32_t b_branch[6] = {20, 21, 22, 23, 24, 55};
+  ink_park_resume(&st, vs, mock_data, &dsh, b_branch, 6, &ri);
+  assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 5 && !ri.have_first);
+  assert(conv[0] == 0xB1 && glob[0] == 0xB3);
+  // A (now parked by the switch) still restores whole as a strict prefix.
+  uint32_t a3[9] = {10, 11, 12, 13, 14, 77, 78, 88, 5};
+  ink_park_resume(&st, vs, mock_data, &dsh, a3, 9, &ri);
+  assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 8);
+  ink_park_free(&st);
   for (unsigned i = 1; i < next_id; ++i) free(g_bufs[i]);
   puts("inkling2_park_test: all checks passed");
   return 0;

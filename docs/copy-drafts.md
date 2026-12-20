@@ -43,3 +43,65 @@ December 8, 2026, M5 Max, `tools/bench_engine.py`, three alternating fresh-proce
 Each engine repeated its output in every run, and the two engines' outputs matched except doc4100, where they part at a near-tie at position 59 as before. Two of the p120 pairs had one arm above nominal thermal state; the others were nominal. A match length of 4 to 12 changed rates by a few percent in single runs; 8 is the default.
 
 Copies then stopped at three drafts because batched verification handled at most four rows; oMLX copies up to 15.
+
+
+## Hybrid recurrent adapters
+
+Nemotron-H, Qwen3.5 (plain checkpoints, Dust 9B and Sabi-Noema LoopRes) and the converted NemoChonk engine draft only from copies. The proposer is [`src/copy_draft.h`](../src/copy_draft.h). It takes the continuation of the latest earlier occurrence of the last `copy_gram` IDs (default 8), up to `copy_limit` IDs (default 7). After two consecutive blocks with no accepted copy it pauses for eight steps. The server turns copies on through the provider policy (`default_copy_gram = 8`, `batch_verify = 1`). `quench-generate` takes `--copy-drafts`. `stream_cli` takes `"copy_gram"` in `open`, or `STREAM_CLI_COPY_GRAM` for wrapper tests.
+
+A step forwards the last ID plus the copied IDs in one graph of at most eight rows. Every row goes through the final norm, the head and `vocab_argmax_rows_p1/p2`. These are the same kernels a one-row step uses (`ink_affine_q4_rN` and `q35_affine_linear` compute each row independently). Row r's logits are therefore the logits plain decoding would see after the block's first r + 1 IDs. Greedy picks read row r's ID. Seeded sampling draws once per emitted ID, in order, from row r's logits. The draws and the recorded presence history are the ones plain decoding makes. If the stream callback replaces an ID, the block ends as on a rejection.
+
+Verifying k rows moves the recurrent state through all k. After j accepted rows the state must equal the state after exactly j rows:
+
+| Adapter | Verify mode | Rollback to j rows |
+| --- | --- | --- |
+| Nemotron-H (Mamba2) | `NH_VERIFY` copies each Mamba2 layer's conv window and SSM state into save buffers and keeps the block's `in_proj` and conv rows (`proj_save`, `conv_out_save`) | `nh_graph_rollback`: copy the saved state back, then rerun `nh_conv` and `nh_ssm` over the first j saved rows. Same kernels and inputs, so the state is bit-identical |
+| Qwen3.5 (GatedDeltaNet) | `Q35_VERIFY` saves each linear visit's conv window and recurrent state and keeps the block's qkv, conv, a and b rows (`in_*`) | `q35_forward_rollback`: restore, then rerun `q35_conv_silu` and `q35_gdn_recur` over the first j rows. LoopRes visits each keep their own buffers |
+| NemoChonk (GDP) | `NK_VERIFY` runs `NCR_DECODE \| NCR_CAPTURE`; `ncg_conv` and `ncg_decode` write the state and conv window after every row into the checkpoint buffers | `nk_forward_rollback`: `ncg_emit_restore(j)` per GDP block (two copies) |
+
+Attention caches need no rollback: the next block overwrites the rejected positions. At the end of a request the accepted row's logits and ID move to row 0, which is what parking and the prompt snapshot keep.
+
+**Block caps.** A block never spans an attention-plan switch that a one-row step would make at its own position:
+
+- Nemotron-H's split-K decode attention takes its partition count from the block's last position (4, 8, 32 or 64 parts at 1,024, 4,096 and 16,384 keys), so drafts shrink until every row shares the first row's count.
+- NemoChonk switches between dense and sparse attention at the indexer's top-k, and a block stays on one side.
+- Qwen3.5's attention computes each row independently and needs no cap.
+
+**Where copies do not run.** Nemotron-H with NVFP4 KV, Qwen3.5 image prompts, restricted heads, hidden taps, and NemoChonk debug taps decode plainly. Memory: the save buffers, eight logits rows and the per-row argmax are charged to `state` in each `plan_<family>.c` when copies are on. Planner scratch is unchanged.
+
+### Results (December 19, 2026)
+
+M5 Max 48 GiB, `stream_cli` with capacity 16,384 and chunk 2,048. The baseline is a `009d7c4` (w2-baseline) build decoding plainly; the branch decodes with copies (`copy_gram` 8). The arms ran in fresh processes in the order A,B,B,A,A,B: three per arm, each process running both prompts with 128 greedy IDs. "Repeat" is a 300-ID passage from the family's 3,000-ID fixture, then the same passage again, then its first 40 IDs. "Chat" is the family's short chat fixture. Swap stayed at 6.2–6.6 GiB used and pmset recorded no thermal limit. Complete greedy IDs were identical across all six processes on every row. Seeded sampling matched in 4/4 cases per family (64 IDs, two settings × two prompts). `tests/prefill_cancel_test.py` and `tests/nemotron_h_stream_test.py` passed with copies on and off. Medians in IDs/s:
+
+| Model | Prompt | Plain | Copies | Change | Copied / accepted |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Nemotron-H Lightning 30B-A3B 4-bit | repeat | 133.42 | 390.59 | +192.8% | 116 / 110 |
+| | chat | 135.69 | 400.60 | +195.2% | 111 / 111 |
+| Qwen3.5 Sabi-Noema 1.5 | repeat | 11.23 | 30.66 | +172.9% | 115 / 110 |
+| | chat | 11.28 | 12.43 | +10.3% | 14 / 13 |
+| Qwen3.5 4B 4-bit | repeat | 99.42 | 213.06 | +114.3% | 110 / 103 |
+| | chat | 94.13 | 254.72 | +170.6% | 111 / 111 |
+| NemoChonk KS33mg (converted) | repeat | 69.49 | 165.32 | +137.9% | 111 / 111 |
+| | chat | 67.13 | 75.13 | +11.9% | 14 / 13 |
+
+On Nemotron-H and Qwen3.5 4B the greedy chat reply repeats itself, so the chat rows there are not novel text. In both Sabi and NemoChonk, the first plain process ran 14.3 and 81.2 IDs/s, faster than every later process of either arm. The medians exclude it.
+
+A second window on the final build repeated complete greedy parity: one plain and one copy process per model, both prompts, 128 IDs, all identical. `make qwen35-parity-test` and `make sabi-gpu-test` also passed with copies on in the server. It then measured text that copies rarely match, with the same A,B,B,A,A,B protocol:
+
+- "doc" continues the family's 3,000-ID fixture greedily for 128 IDs.
+- "chat sampled" draws 128 IDs from the chat fixture at temperature 0.7, top-p 0.95, top-k 20, seed 4242.
+
+Output IDs matched across all six processes in every row. Medians in IDs/s:
+
+| Model | Prompt | Plain | Copies | Change | Copied / accepted |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Nemotron-H Lightning | doc | 119.59 | 128.97 | +7.8% | 28 / 20 |
+| | chat sampled | 131.00 | 139.20 | +6.3% | 14 / 13 |
+| Qwen3.5 Sabi-Noema 1.5 | doc | 11.45 | 11.11 | −3.0% | 9 / 4 |
+| | chat sampled | 11.93 | 27.45 | +130.0% | 106 / 104 |
+| Qwen3.5 4B | doc | 101.21 | 109.28 | +8.0% | 28 / 18 |
+| | chat sampled | 105.94 | 114.15 | +7.8% | 21 / 15 |
+| NemoChonk KS33mg | doc | 70.43 | 79.23 | +12.5% | 25 / 20 |
+| | chat sampled | 71.55 | 78.45 | +9.6% | 14 / 13 |
+
+The only loss is Sabi on the document, at −3.0% with 4 of 9 copied IDs accepted. Its 64-layer LoopRes target pays a full verify row for each rejected copy. Copies stay on for Sabi because repeated text gained 173% and its sampled chat 130%. Disable them per request (`copy_gram` 0) if a workload is mostly novel prose. These numbers hold only for the measured configuration: 128 output IDs, BF16 KV, capacity 16,384, chunk 2,048.

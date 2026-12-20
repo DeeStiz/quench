@@ -134,6 +134,37 @@ static uint32_t emit_q4(builder *b, uint32_t x, const nh_q4 *w, uint32_t rows,
 
 static uint32_t elementwise_groups(uint32_t count) { return (count + 255u) / 256u; }
 
+// Copy count BF16 elements (ink_copy_bf16 as one row of count).
+static void emit_copy(builder *b, uint32_t src, uint32_t dst, uint32_t count) {
+  EMIT(b, "ink_copy_bf16", B(src, dst), P(count, 1, 0, 0), elementwise_groups(count), 1, 1,
+       256);
+}
+
+static uint32_t conv_elements(const nh_config *c) {
+  return (c->conv_kernel - 1u) * nh_conv_dim(c);
+}
+static uint32_t ssm_elements(const nh_config *c) {
+  return c->m_heads * c->m_head_dim * c->m_state * 2u;
+}
+
+static void emit_conv(builder *b, const nh_layer *L, uint32_t proj, uint32_t conv,
+                      uint32_t rows) {
+  const nh_config *c = &b->g->c;
+  uint32_t di = nh_d_inner(c), cd = nh_conv_dim(c), ip = nh_in_proj(c);
+  EMIT(b, "nh_conv", B(proj, L->conv_w, L->conv_b, L->conv_state, conv),
+       P(rows, ip, di, cd), (cd + 255u) / 256u, 1, 1, 256);
+}
+
+static void emit_ssm(builder *b, const nh_layer *L, uint32_t conv, uint32_t proj, uint32_t y,
+                     uint32_t rows) {
+  const nh_config *c = &b->g->c;
+  uint32_t di = nh_d_inner(c), cd = nh_conv_dim(c), ip = nh_in_proj(c);
+  EMIT(b, "nh_ssm", B(conv, proj, L->a_log, L->d, L->dt_bias, L->ssm_state, y),
+       P(rows, ip, di + cd, cd, di, c->m_heads / c->m_groups, f32_bits(c->dt_lo),
+         f32_bits(c->dt_hi)),
+       c->m_heads, c->m_head_dim / 4u, 1, 128);
+}
+
 int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
                      qd_op *ops, uint32_t max_ops, uint32_t *out_count) {
   *out_count = 0;
@@ -146,6 +177,11 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
   uint32_t SI = c->shared_inter, eps = f32_bits(c->eps);
   uint32_t scale = f32_bits(1.0f / sqrtf((float)c->head_dim));
   int q4kv = g->kv_cache_q4;
+  int verify = logits == NH_VERIFY;
+  if (verify && (rows > NH_VERIFY_ROWS || q4kv))
+    return fail(g->error, sizeof g->error,
+                "a Nemotron-H verify block takes at most %u rows with BF16 KV",
+                (unsigned)NH_VERIFY_ROWS);
 
   qd_scratch_reset(&g->scratch);
   uint32_t xa = scratch_alloc(g, (uint64_t)padded * H * 2);
@@ -164,16 +200,17 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
     const nh_layer *L = &g->layer[l];
     uint32_t mix = 0, extra = g->dummy, has_extra = 0;
     if (c->kind[l] == 'M') {
-      uint32_t proj = emit_q4(&b, h, &L->in_proj, rows, 0);
-      uint32_t conv = scratch_alloc(g, (uint64_t)rows * cd * 2);
-      EMIT(&b, "nh_conv", B(proj, L->conv_w, L->conv_b, L->conv_state, conv),
-           P(rows, ip, di, cd), (cd + 255u) / 256u, 1, 1, 256);
+      if (verify) {
+        // Keep the state before the block; the block's inputs stay in the
+        // layer's save buffers instead of scratch.
+        emit_copy(&b, L->conv_state, L->conv_save, conv_elements(c));
+        emit_copy(&b, L->ssm_state, L->ssm_save, ssm_elements(c));
+      }
+      uint32_t proj = emit_q4(&b, h, &L->in_proj, rows, verify ? L->proj_save : 0);
+      uint32_t conv = verify ? L->conv_out_save : scratch_alloc(g, (uint64_t)rows * cd * 2);
+      emit_conv(&b, L, proj, conv, rows);
       uint32_t y = scratch_alloc(g, (uint64_t)rows * di * 2);
-      EMIT(&b, "nh_ssm",
-           B(conv, proj, L->a_log, L->d, L->dt_bias, L->ssm_state, y),
-           P(rows, ip, di + cd, cd, di, c->m_heads / c->m_groups,
-             f32_bits(c->dt_lo), f32_bits(c->dt_hi)),
-           c->m_heads, c->m_head_dim / 4u, 1, 128);
+      emit_ssm(&b, L, conv, proj, y, rows);
       uint32_t gn = scratch_alloc(g, (uint64_t)padded * di * 2);
       EMIT(&b, "nh_gated_norm", B(y, proj, L->gnorm, gn),
            P(di, di / c->m_groups, ip, eps), c->m_groups, rows, 1, 256);
@@ -268,7 +305,19 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
     h = hn;
   }
 
-  if (logits && !b.failed) {
+  if (verify && !b.failed) {
+    // Every row through the norm, head and argmax of a one-row step; each
+    // kernel computes a row independently of the others.
+    qd_scratch_restore(&g->scratch);
+    uint32_t normed = scratch_alloc(g, (uint64_t)rows * H * 2);
+    EMIT(&b, "nh_rmsnorm", B(x, g->norm_f, normed), P(H, eps, 0, 0), 1, rows, 1, 256);
+    emit_q4(&b, normed, &g->head, rows, g->logits);
+    uint32_t V = c->vocab;
+    EMIT(&b, "vocab_argmax_rows_p1", B(g->logits, g->row_vals, g->row_ids), P(V, 64), 64,
+         rows, 1, 256);
+    EMIT(&b, "vocab_argmax_rows_p2", B(g->row_vals, g->row_ids, g->row_tokens), P(64), 1,
+         rows, 1, 64);
+  } else if (logits && !b.failed) {
     qd_scratch_restore(&g->scratch);
     uint32_t normed = scratch_alloc(g, (uint64_t)H * 2);
     EMIT(&b, "nh_rmsnorm", B(x, g->norm_f, normed), P(H, eps, rows - 1u, 0), 1,
@@ -283,6 +332,37 @@ int nh_graph_forward(nh_graph *g, uint32_t start, uint32_t rows, int logits,
   if (b.failed) {
     if (!g->error[0])
       fail(g->error, sizeof g->error, "cannot build the Nemotron-H graph");
+    return -1;
+  }
+  *out_count = b.count;
+  return 0;
+}
+
+int nh_graph_rollback(nh_graph *g, uint32_t keep, qd_op *ops, uint32_t max_ops,
+                      uint32_t *out_count) {
+  *out_count = 0;
+  g->error[0] = 0;
+  const nh_config *c = &g->c;
+  if (!keep || keep > NH_VERIFY_ROWS)
+    return fail(g->error, sizeof g->error, "cannot roll back to %u rows", keep);
+  builder b = {.g = g, .ops = ops, .max = max_ops};
+  qd_scratch_reset(&g->scratch);
+  uint32_t conv = scratch_alloc(g, (uint64_t)keep * nh_conv_dim(c) * 2);
+  uint32_t y = scratch_alloc(g, (uint64_t)keep * nh_d_inner(c) * 2);
+  for (uint32_t l = 0; l < c->layers && !b.failed; ++l) {
+    const nh_layer *L = &g->layer[l];
+    if (c->kind[l] != 'M')
+      continue;
+    emit_copy(&b, L->conv_save, L->conv_state, conv_elements(c));
+    emit_copy(&b, L->ssm_save, L->ssm_state, ssm_elements(c));
+    // The verify block's kernels over its first keep rows: the conv output
+    // equals conv_out_save, which the selective update reads.
+    emit_conv(&b, L, L->proj_save, conv, keep);
+    emit_ssm(&b, L, L->conv_out_save, L->proj_save, y, keep);
+  }
+  if (b.failed) {
+    if (!g->error[0])
+      fail(g->error, sizeof g->error, "cannot build the Nemotron-H rollback");
     return -1;
   }
   *out_count = b.count;

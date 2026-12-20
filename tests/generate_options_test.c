@@ -48,13 +48,15 @@ int main(void) {
   assert(!st && o.batch_verify && !o.depth);
   o = resolve(QD_ARCH_GEMMA4, 64, 0, (qd_engine_options){.no_dspark = 1, .copy_gram = 8}, &st);
   assert(st);
-  // Nemotron-H and Qwen3.5: plain.
-  o = resolve(QD_ARCH_NEMOTRON_H, 64, 0, (qd_engine_options){0}, &st);
-  assert(!st && !o.depth && !o.batch_verify && !o.copy_gram);
-  o = resolve(QD_ARCH_QWEN35, 64, 0, (qd_engine_options){0}, &st);
-  assert(!st && !o.depth && !o.batch_verify && !o.copy_gram);
-  o = resolve(QD_ARCH_QWEN35, 64, 0, (qd_engine_options){.copy_gram = 8}, &st);
-  assert(st); // copies need batched verification it cannot run
+  // Nemotron-H, Qwen3.5 and NemoChonk: plain unless asked, copies on request.
+  const qd_arch hybrid[] = {QD_ARCH_NEMOTRON_H, QD_ARCH_QWEN35, QD_ARCH_MISTRAL5};
+  for (size_t i = 0; i < sizeof hybrid / sizeof *hybrid; ++i) {
+    o = resolve(hybrid[i], 64, 0, (qd_engine_options){0}, &st);
+    assert(!st && !o.depth && !o.batch_verify && !o.copy_gram);
+    o = resolve(hybrid[i], 64, 0, (qd_engine_options){.copy_gram = 8}, &st);
+    assert(!st && o.batch_verify && o.copy_gram == 8 && !o.depth);
+    assert(qd_generate_copy_only(hybrid[i]));
+  }
   // Loop depth: only families with an ACE loop sidecar.
   char error[256];
   qd_engine_options p = {0};
@@ -63,7 +65,7 @@ int main(void) {
   assert(!qd_generate_resolve(QD_ARCH_QWEN35, 8, 0, 1, &p, error, sizeof error));
   // Verifier naming: copy-only families report the engine's draft mode.
   assert(qd_generate_copy_only(QD_ARCH_INKLING2) && qd_generate_copy_only(QD_ARCH_GEMMA4));
-  assert(!qd_generate_copy_only(QD_ARCH_QWEN4) && !qd_generate_copy_only(QD_ARCH_QWEN35));
+  assert(!qd_generate_copy_only(QD_ARCH_QWEN4));
   puts("generate options: ok");
   return 0;
 }
