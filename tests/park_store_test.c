@@ -182,9 +182,48 @@ static void test_store_lifecycle(void) {
   rm_tree(dir);
 }
 
+static void test_private_and_namespace(void) {
+  char root[256], mdir[256], lib[256], err[256];
+  snprintf(root, sizeof root, "/tmp/quench_ppriv_%ld", (long)getpid());
+  snprintf(mdir, sizeof mdir, "/tmp/quench_pmodel_%ld", (long)getpid());
+  snprintf(lib, sizeof lib, "%s/stages.metallib", mdir);
+  rm_tree(root);
+  char sub[320];
+  snprintf(sub, sizeof sub, "%s/qwen35-v1", root);
+  rm_tree(sub);
+  rm_tree(mdir);
+  assert(mkdir(mdir, 0700) == 0);
+  FILE *f = fopen(lib, "wb");
+  assert(f && fwrite("META", 1, 4, f) == 4 && fclose(f) == 0);
+
+  qp_private_store ps = {0};
+  assert(qp_private_open(&ps, root, "qwen35-v1", 4096, err, sizeof err) == 0);
+  assert(ps.store && ps.lock_fd >= 0);
+  // Second exclusive open on same dir must fail while locked.
+  qp_private_store ps2 = {0};
+  assert(qp_private_open(&ps2, root, "qwen35-v1", 4096, err, sizeof err) != 0);
+  qp_private_close(&ps);
+
+  // Relative root or subdir containing slash is rejected.
+  assert(qp_private_open(&ps, "relative/dir", "v1", 4096, err, sizeof err) != 0);
+  assert(qp_private_open(&ps, root, "a/b", 4096, err, sizeof err) != 0);
+
+  uint8_t h1[32], h2[32], h3[32];
+  assert(qp_model_namespace_hash("qwen3_5", "bf16", 1, mdir, NULL, lib, 65536, 2048, h1) == 0);
+  assert(qp_model_namespace_hash("qwen3_5", "bf16", 1, mdir, NULL, lib, 65536, 2048, h2) == 0);
+  assert(memcmp(h1, h2, 32) == 0);
+  assert(qp_model_namespace_hash("qwen3_5", "nvfp4", 1, mdir, NULL, lib, 65536, 2048, h3) == 0);
+  assert(memcmp(h1, h3, 32) != 0);
+
+  rm_tree(sub);
+  rm_tree(root);
+  rm_tree(mdir);
+}
+
 int main(void) {
   test_sha256();
   test_store_lifecycle();
+  test_private_and_namespace();
   puts("park_store_test: ok");
   return 0;
 }

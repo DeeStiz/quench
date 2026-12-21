@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 // ---- Minimal self-contained SHA-256 (FIPS 180-4) --------------------------
@@ -684,4 +686,184 @@ void qp_store_stats(const qp_store *s, qp_stats *out) {
   out->misses = s->misses;
   out->evictions = s->evictions;
   out->corruptions = s->corruptions;
+}
+
+static int ensure_private_dir(const char *path) {
+  struct stat st;
+  if (mkdir(path, 0700) && errno != EEXIST)
+    return -1;
+  return lstat(path, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+                 (st.st_mode & 0077)
+             ? -1
+             : 0;
+}
+
+int qp_private_open(qp_private_store *d, const char *root, const char *subdir,
+                    uint64_t budget, char *err, size_t err_size) {
+  if (!d)
+    return -1;
+  d->store = NULL;
+  d->lock_fd = -1;
+  if (!root || !root[0] || !subdir || !subdir[0] || strchr(subdir, '/')) {
+    if (err_size)
+      snprintf(err, err_size, "invalid private park store path");
+    return -1;
+  }
+  char path[4096];
+  int n = snprintf(path, sizeof path, "%s/%s", root, subdir);
+  if (!budget || root[0] != '/' || n < 0 || (size_t)n + 80 >= sizeof path ||
+      ensure_private_dir(root) || ensure_private_dir(path)) {
+    if (err_size)
+      snprintf(err, err_size,
+               "persistent park store requires a private absolute directory");
+    return -1;
+  }
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) {
+    if (fd >= 0)
+      close(fd);
+    if (err_size)
+      snprintf(err, err_size, "cannot lock persistent park store %s", path);
+    return -1;
+  }
+  qp_store *s = qp_store_open(path, budget, err, err_size);
+  if (!s) {
+    close(fd);
+    return -1;
+  }
+  d->store = s;
+  d->lock_fd = fd;
+  return 0;
+}
+
+void qp_private_close(qp_private_store *d) {
+  if (!d)
+    return;
+  if (d->store) {
+    qp_store_close(d->store);
+    d->store = NULL;
+  }
+  if (d->lock_fd >= 0) {
+    close(d->lock_fd);
+    d->lock_fd = -1;
+  }
+}
+
+static void feed_str(qp_sha_ctx *c, const char *s) {
+  uint32_t len = s ? (uint32_t)strlen(s) : 0;
+  uint8_t b[4];
+  put_le32(b, len);
+  sha_update(c, b, 4);
+  if (len)
+    sha_update(c, s, len);
+}
+
+static void feed_stat(qp_sha_ctx *c, const char *name, const struct stat *st) {
+#ifdef __APPLE__
+  struct timespec m = st->st_mtimespec, ct = st->st_ctimespec;
+#else
+  struct timespec m = st->st_mtim, ct = st->st_ctim;
+#endif
+  feed_str(c, name);
+  uint8_t b[56];
+  put_le64(b, (uint64_t)st->st_dev);
+  put_le64(b + 8, (uint64_t)st->st_ino);
+  put_le64(b + 16, (uint64_t)st->st_size);
+  put_le64(b + 24, (uint64_t)m.tv_sec);
+  put_le64(b + 32, (uint64_t)m.tv_nsec);
+  put_le64(b + 40, (uint64_t)ct.tv_sec);
+  put_le64(b + 48, (uint64_t)ct.tv_nsec);
+  sha_update(c, b, sizeof b);
+}
+
+static int cmp_names(const void *a, const void *b) {
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int feed_dir(qp_sha_ctx *c, const char *role, const char *path) {
+  DIR *dir = opendir(path);
+  if (!dir)
+    return -1;
+  char **names = NULL;
+  size_t count = 0, cap = 0;
+  int ok = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *e = readdir(dir);
+    if (!e) {
+      ok = !errno && count > 0;
+      break;
+    }
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+      continue;
+    struct stat st;
+    if (fstatat(dirfd(dir), e->d_name, &st, 0))
+      break;
+    if (!S_ISREG(st.st_mode))
+      continue;
+    if (count == cap) {
+      size_t nc = cap ? cap * 2 : 32;
+      char **nn = realloc(names, nc * sizeof *nn);
+      if (!nn)
+        break;
+      names = nn;
+      cap = nc;
+    }
+    names[count] = strdup(e->d_name);
+    if (!names[count])
+      break;
+    ++count;
+  }
+  if (ok) {
+    qsort(names, count, sizeof *names, cmp_names);
+    feed_str(c, role);
+    uint8_t nb[4];
+    put_le32(nb, (uint32_t)count);
+    sha_update(c, nb, 4);
+    for (size_t i = 0; i < count; ++i) {
+      struct stat st;
+      if (fstatat(dirfd(dir), names[i], &st, 0)) {
+        ok = 0;
+        break;
+      }
+      feed_stat(c, names[i], &st);
+    }
+  }
+  for (size_t i = 0; i < count; ++i)
+    free(names[i]);
+  free(names);
+  closedir(dir);
+  return ok ? 0 : -1;
+}
+
+int qp_model_namespace_hash(const char *arch, const char *kv_format,
+                            uint32_t layout_version, const char *model_dir,
+                            const char *aux_dir, const char *library_path,
+                            uint32_t capacity, uint32_t chunk,
+                            uint8_t out[32]) {
+  struct utsname os;
+  struct stat st;
+  if (!arch || !kv_format || !model_dir || !library_path || !out ||
+      uname(&os) || stat(library_path, &st) || !S_ISREG(st.st_mode))
+    return -1;
+  qp_sha_ctx c;
+  sha_init(&c);
+  feed_str(&c, "quench-model-ns-v1");
+  feed_str(&c, arch);
+  feed_str(&c, kv_format);
+  uint8_t num[12];
+  put_le32(num, layout_version);
+  put_le32(num + 4, capacity);
+  put_le32(num + 8, chunk);
+  sha_update(&c, num, sizeof num);
+  feed_str(&c, os.sysname);
+  feed_str(&c, os.version);
+  feed_str(&c, os.machine);
+  feed_stat(&c, "kernels", &st);
+  if (feed_dir(&c, "model", model_dir))
+    return -1;
+  if (aux_dir && aux_dir[0] && feed_dir(&c, "aux", aux_dir))
+    return -1;
+  sha_final(&c, out);
+  return 0;
 }

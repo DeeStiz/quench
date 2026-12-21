@@ -68,6 +68,28 @@ int qp_store_find_prefix(qp_store *s, const uint8_t ns_hash[32],
 
 void qp_store_stats(const qp_store *s, qp_stats *out);
 
+// Private, single-operator persistent store wrapper shared across adapters.
+// Opens <root>/<subdir> with 0700 ownership checks, O_NOFOLLOW directory open,
+// and an exclusive non-blocking flock so concurrent processes never corrupt it.
+typedef struct {
+  qp_store *store;
+  int lock_fd;
+} qp_private_store;
+
+int qp_private_open(qp_private_store *d, const char *root, const char *subdir,
+                    uint64_t budget, char *err, size_t err_size);
+void qp_private_close(qp_private_store *d);
+
+// Compute a 32-byte namespace hash from OS build, kernel library file metadata
+// (dev/ino/size/mtime/ctime), model directory shard metadata, arch name,
+// KV format string, capacity, chunk and layout version — without reading
+// model weights or depending on Jansson.
+int qp_model_namespace_hash(const char *arch, const char *kv_format,
+                            uint32_t layout_version, const char *model_dir,
+                            const char *aux_dir, const char *library_path,
+                            uint32_t capacity, uint32_t chunk,
+                            uint8_t out[32]);
+
 #ifdef __cplusplus
 }
 #endif

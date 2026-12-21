@@ -1,5 +1,6 @@
 // Nemotron-H host-RAM prompt snapshots and bounded conversation parking.
 #include "nemotron_h_park.h"
+#include "park_copy.h"
 #include "park_shed.h"
 
 #include <stdlib.h>
@@ -12,34 +13,38 @@ static double now(void) {
   return (double)t.tv_sec + t.tv_nsec * 1e-9;
 }
 
-static unsigned char *transfer(unsigned char *p, void *buf, size_t n, int restore) {
+static unsigned char *queue_copy(pc_batch *b, unsigned char *p, void *buf,
+                                 size_t n, int restore) {
   if (restore)
-    memcpy(buf, p, n);
+    pc_add(b, buf, p, n);
   else
-    memcpy(p, buf, n);
+    pc_add(b, p, buf, n);
   return p + n;
 }
 
 static void transfer_state(const nh_park_store *st, nh_stage_data_fn data_fn,
                            unsigned char *p, uint32_t rows, int restore) {
-  p = transfer(p, data_fn(st->handles.logits), (size_t)st->cfg.vocab * 2, restore);
-  p = transfer(p, data_fn(st->handles.token), sizeof(uint32_t), restore);
+  pc_batch b = {0};
+  p = queue_copy(&b, p, data_fn(st->handles.logits), (size_t)st->cfg.vocab * 2, restore);
+  p = queue_copy(&b, p, data_fn(st->handles.token), sizeof(uint32_t), restore);
   for (uint32_t l = 0; l < st->cfg.layers; ++l) {
     const nh_park_layer *a = &st->handles.layers[l];
     if (st->cfg.kind[l] == 'M') {
-      p = transfer(p, data_fn(a->conv_state), st->conv_bytes, restore);
-      p = transfer(p, data_fn(a->ssm_state), st->ssm_bytes, restore);
+      p = queue_copy(&b, p, data_fn(a->conv_state), st->conv_bytes, restore);
+      p = queue_copy(&b, p, data_fn(a->ssm_state), st->ssm_bytes, restore);
     } else if (rows && st->cfg.kind[l] == '*') {
       size_t stride = st->kv_row_bytes;
       for (uint32_t h = 0; h < st->cfg.n_kv; ++h) {
         size_t offset = h * stride * st->capacity;
-        p = transfer(p, (unsigned char *)data_fn(a->k_cache) + offset,
-                     rows * stride, restore);
-        p = transfer(p, (unsigned char *)data_fn(a->v_cache) + offset,
-                     rows * stride, restore);
+        p = queue_copy(&b, p, (unsigned char *)data_fn(a->k_cache) + offset,
+                       rows * stride, restore);
+        p = queue_copy(&b, p, (unsigned char *)data_fn(a->v_cache) + offset,
+                       rows * stride, restore);
       }
     }
   }
+  pc_run(&b);
+  pc_free(&b);
 }
 
 static void discard(nh_history *h) {
