@@ -145,6 +145,7 @@ int ink_park_init(ink_park_store *st, const ink_config *cfg, uint32_t capacity,
                   uint32_t kv_row_bytes, uint32_t park_count,
                   uint64_t park_bytes, uint32_t min_park_len) {
   memset(st, 0, sizeof *st);
+  st->disk.lock_fd = -1;
   st->cfg = *cfg;
   st->capacity = capacity;
   st->kv_row_bytes = kv_row_bytes;

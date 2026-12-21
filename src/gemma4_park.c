@@ -122,6 +122,7 @@ gemma4_park *gemma4_park_open(uint32_t max_slots, uint64_t max_bytes) {
   }
   p->max_slots = max_slots;
   p->max_bytes = max_bytes;
+  p->disk.lock_fd = -1;
   return p;
 }
 

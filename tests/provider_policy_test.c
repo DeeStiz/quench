@@ -43,7 +43,8 @@ int main(void) {
 
   const qd_provider_policy *ink = qd_provider_policy_for_arch(QD_ARCH_INKLING2);
   assert(ink->default_chunk == 1024 && ink->default_copy_gram == 8 &&
-         ink->native_effort_names && ink->overlap && ink->batch_verify && ink->auto_drafts);
+         ink->native_effort_names && ink->overlap && ink->batch_verify &&
+         ink->auto_drafts && ink->supports_early_mark);
   assert(ink->think_temp == 1.0f && ink->think_top_p == 1.0f &&
          ink->think_top_k == 0u);
 
@@ -66,6 +67,7 @@ int main(void) {
   assert(qd_policy_has(g4, QD_CAP_REUSE) && !qd_policy_has(g4, QD_CAP_NVFP4) && !g4->auto_drafts && g4->batch_verify &&
          g4->default_copy_gram == 8 && !g4->overlap && g4->loop_guard_always &&
          g4->loop_detect_cycles && g4->prefill_progress_sse &&
+         g4->supports_early_mark &&
          g4->media_kind == QD_MEDIA_GEMMA_BLOCKS);
   assert(!strcmp(g4->display_name, "Gemma 4") &&
          !strcmp(g4->media_label, "media blocks"));
