@@ -273,13 +273,15 @@ int qv_qwen_encode(const qv_connector *cfg, const qd_checkpoint *ck,
     return -1;
   }
   const int D = cfg->width, HEAD = cfg->head, FF = cfg->ff, MERGE = 4 * D;
+  const int WMAX = cfg->out > MERGE ? cfg->out : MERGE;
   int n = (int)(4 * im->height * im->width);
   int rc = -1;
   void *gpu = metal ? qv_gpu_open() : NULL;
   tower t = {
-      ck, qv_alloc(gpu, MERGE * MERGE * 4), malloc(MERGE * 4), error, size, cfg,
-      gpu};
-  float *x = qv_alloc(gpu, n * D * 4), *y = qv_alloc(gpu, n * D * 4),
+      ck, qv_alloc(gpu, (size_t)WMAX * MERGE * 4), malloc((size_t)WMAX * 4),
+      error, size, cfg, gpu};
+  float *x = qv_alloc(gpu, (size_t)n * D * 4),
+        *y = qv_alloc(gpu, (size_t)(n / 4) * WMAX * 4),
         *a = malloc(n * HEAD * 4);
   int scratch = ATTN_TILE * ATTN_WORKERS;
   float *p = qv_alloc(gpu, n * FF * 4);
