@@ -21,23 +21,7 @@
 // Upstream array expressions are separate F32 operations; do not fuse them.
 #pragma STDC FP_CONTRACT OFF
 
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-const void *stage_mapped_data(unsigned index);
-int stage_map_file(int fd, uint64_t offset, size_t bytes);
-int stage_mapped_slice(unsigned source, size_t skip, size_t size);
-int stage_seal_buffer(unsigned index);
-int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
-int stage_compile_pipelines(const char *const *kernels, uint32_t count);
+#include "stage_device.h"
 
 enum { MAX_OPS = 8192, SPAN_LIMIT = 1u << 30, LATENT = 128, FREQ = 256, MAX_LAYERS = 64 };
 

@@ -20,6 +20,7 @@
 #include "engine.h"
 #include "generate_options.h"
 #include "provider_policy.h"
+#include "stage_device.h"
 #include "tuning.h"
 
 #include <jansson.h>
@@ -31,9 +32,6 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
-
-int stage_thermal(void);
-uint64_t stage_bytes(void);
 
 static double now(void) {
   struct timespec t;

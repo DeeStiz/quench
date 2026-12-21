@@ -3,12 +3,11 @@
 #include "gemma4_moe.h"
 
 #include "gemma4_scratch.h"
+#include "stage_device.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-int stage_buffer(size_t);
 
 #define BIT(n) (1u << (n))
 
