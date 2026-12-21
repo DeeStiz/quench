@@ -338,3 +338,13 @@ uint32_t q35_park_disk_resume(q35_park_store *st, q35_stage_data_fn data_fn,
   free(buf);
   return ok ? n : 0;
 }
+
+size_t q35_park_turn_bytes(const q35_park_store *st, uint32_t rows) {
+  size_t head = (size_t)st->l.vocab * 2u + sizeof(uint32_t);
+  return (st->rolling_bytes - head) + st->kv_bytes_per_row * rows;
+}
+
+void q35_park_turn_transfer(const q35_park_store *st, q35_stage_data_fn data_fn,
+                            unsigned char *buf, uint32_t rows, int restore) {
+  transfer_state(st, data_fn, buf, rows, restore, 0);
+}

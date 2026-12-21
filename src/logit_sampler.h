@@ -43,6 +43,9 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
 int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options);
 int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed);
 void qs_record(qs_sampler *s, uint32_t id);
+uint64_t qs_rng(const qs_sampler *s);
+int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options,
+               uint64_t rng, const uint32_t *seen_ids, uint32_t seen_count);
 
 // SplitMix64 uniform in [0, 1) (53 bits).
 double qs_uniform(uint64_t *rng);

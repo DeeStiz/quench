@@ -79,4 +79,13 @@ uint32_t gemma4_park_swap(gemma4_park *p, const gemma4_config *cfg,
                           uint32_t *saved_token, uint16_t *saved_logits,
                           uint32_t min_tokens, uint32_t *out_slide_start);
 
+// Deterministic turn-state device snapshot helpers (src/turn_state.h).
+uint64_t gemma4_park_turn_bytes(const gemma4_config *cfg, uint32_t valid,
+                                uint32_t slide_start);
+void gemma4_park_turn_transfer(const gemma4_config *cfg,
+                               const gemma4_roles *roles,
+                               void *(*data_fn)(unsigned), uint8_t *buf,
+                               uint32_t valid, uint32_t slide_start,
+                               int save);
+
 #endif

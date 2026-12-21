@@ -179,6 +179,16 @@ typedef struct {
   // before generation and discard the incomplete live state. Independent
   // checkpoints of completed chunks can survive in the host cache.
   int (*prefill_progress)(void *context, uint32_t done, uint32_t total);
+  // Deterministic verification-block preemption (src/turn_state.h).
+  // preempt_check runs only between completed verification blocks (never
+  // mid-block). When nonzero and the snapshot fits turn_max_bytes (0: no cap),
+  // the adapter flushes pending draft/rollback state, writes the exact turn
+  // state to *turn_out, and returns 0. Pass resume_turn to continue from that
+  // exact boundary with identical greedy and seeded output IDs.
+  int (*preempt_check)(void *context, uint32_t generated);
+  uint64_t turn_max_bytes;
+  struct qd_turn_state *resume_turn;
+  struct qd_turn_state **turn_out;
 } qd_engine_request;
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q,
                      qd_engine_result *r);

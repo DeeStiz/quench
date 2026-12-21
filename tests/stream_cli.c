@@ -18,6 +18,7 @@
 // immediately before replacing it, plus elapsed wall time from stream start.
 #include "../src/adapter.h"
 #include "../src/engine.h"
+#include "../src/turn_state.h"
 
 #include <jansson.h>
 #include <libproc.h>
@@ -38,7 +39,18 @@ typedef struct {
   double start;
   json_t *progress;
   uint32_t cancel_at;
+  uint32_t preempt_at;
+  int preempted;
 } sink;
+
+static int on_preempt(void *context, uint32_t generated) {
+  sink *s = context;
+  if (s->preempt_at && !s->preempted && generated >= s->preempt_at) {
+    s->preempted = 1;
+    return 1;
+  }
+  return 0;
+}
 
 static int on_progress(void *context, uint32_t done, uint32_t total) {
   sink *s = context;
@@ -92,6 +104,7 @@ static uint32_t *array(json_t *a, uint32_t *count) {
 
 int main(void) {
   qd_engine *e = NULL;
+  qd_turn_state *saved_turn = NULL;
   char *line = NULL;
   size_t cap = 0;
   ssize_t n;
@@ -163,6 +176,8 @@ int main(void) {
       if (!e)
         fprintf(stderr, "%s\n", error);
     } else if (json_object_get(c, "close")) {
+      qd_turn_state_free(saved_turn);
+      saved_turn = NULL;
       qd_engine_close(e);
       e = NULL;
       puts("{\"closed\": true}");
@@ -187,6 +202,22 @@ int main(void) {
         s.progress = json_array();
         q.prefill_progress = on_progress;
       }
+      s.preempt_at = (uint32_t)json_integer_value(json_object_get(c, "preempt_at"));
+      qd_turn_state *new_turn = NULL;
+      int new_turn_saved = 0;
+      if (s.preempt_at) {
+        q.preempt_check = on_preempt;
+        q.turn_max_bytes = (uint64_t)json_integer_value(json_object_get(c, "turn_max_bytes"));
+        q.turn_out = &new_turn;
+      }
+      int want_resume = json_is_true(json_object_get(c, "resume_turn"));
+      if (want_resume) {
+        q.resume_turn = saved_turn;
+        q.turn_max_bytes = (uint64_t)json_integer_value(json_object_get(c, "turn_max_bytes"));
+        q.turn_out = &new_turn;
+        if (s.preempt_at)
+          q.preempt_check = on_preempt;
+      }
       json_t *sj = json_object_get(c, "sampling");
       qd_engine_sampling sampling = {
           .temperature = (float)json_number_value(json_object_get(sj, "temperature")),
@@ -202,8 +233,9 @@ int main(void) {
       qd_engine_result r;
       int status = -1;
       int fixed = json_is_true(json_object_get(c, "fixed"));
-      int invalid = s.follow && (fixed || stops || s.stop_after ||
-                                 !valid_path(e, s.follow, q.max_tokens));
+      int invalid = (s.follow && (fixed || stops || s.stop_after ||
+                                  !valid_path(e, s.follow, q.max_tokens))) ||
+                    (want_resume && !saved_turn);
       if (s.follow && !invalid) {
         s.steps = json_array();
         s.result = &r;
@@ -221,9 +253,21 @@ int main(void) {
         free(out);
       } else if (e && !invalid) {
         status = qd_engine_stream(e, &q, &r);
+        if (q.resume_turn && !status) {
+          qd_turn_state_free(saved_turn);
+          saved_turn = NULL;
+        }
+        if (!status && new_turn) {
+          qd_turn_state_free(saved_turn);
+          saved_turn = new_turn;
+          new_turn = NULL;
+          new_turn_saved = 1;
+        }
       }
       json_t *result = status
-          ? json_pack("{s:s}", "error", invalid ? "invalid Glimmer follow_ids"
+          ? json_pack("{s:s}", "error", invalid ? (want_resume && !saved_turn
+                                                        ? "no saved turn state"
+                                                        : "invalid Glimmer follow_ids")
                                                   : e ? qd_engine_error(e) : "no engine")
           : json_pack("{s:o,s:i,s:i,s:i,s:f,s:f,s:f,s:i,s:i,s:I,s:i,s:I,s:f,s:i,s:i}", "out", s.out,
                       "reused", (int)r.reused, "source", (int)r.reuse_source,
@@ -246,6 +290,13 @@ int main(void) {
           json_object_set_new(result, "progress", s.progress);
           json_object_set_new(result, "chunks", json_integer(r.chunks));
         }
+        if (new_turn_saved)
+          json_object_set_new(result, "paused", json_true());
+        if (new_turn_saved)
+          json_object_set_new(result, "turn_bytes",
+                              json_integer((json_int_t)qd_turn_state_bytes(saved_turn)));
+        if (s.preempted && !new_turn_saved)
+          json_object_set_new(result, "pause_skipped", json_true());
       }
       if (!status && measure) {
         struct rusage_info_v4 usage = {0};
@@ -282,6 +333,7 @@ int main(void) {
     fflush(stdout);
     json_decref(c);
   }
+  qd_turn_state_free(saved_turn);
   qd_engine_close(e);
   free(line);
   return 0;
