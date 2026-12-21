@@ -101,7 +101,7 @@ To keep the original primary at its default width while adding Swift with a sepa
   --dflash-max-rows Swift-Qwen4-35B-A3B-oQ4e-mtp=4
 ```
 
-Use the explicit ID `Swift-Qwen4-35B-A3B-oQ4e-mtp` with the [model selection API](server.md#selecting-a-model). Switching discards the previous session cache. Send the original ID to switch back.
+Use the explicit ID `Swift-Qwen4-35B-A3B-oQ4e-mtp` with the [model selection API](server-api.md#selecting-a-model). Switching discards the previous session cache. Send the original ID to switch back.
 
 ### Sampling sensitivity
 

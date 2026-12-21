@@ -53,7 +53,7 @@ Seven chat renders gave the same IDs as the oQ4 tokenizer. A separate comparison
 
 ## Checkpoint contract
 
-- **Chat.** The C tokenizer and renderer implement the publisher’s `tiktoken.model` and encoder, reasoning controls and XML tool calls. The checkpoint has no Jinja template. The [server](server.md#qwen4-behaviour-and-limits) uses thinking temperature 0.6 (publisher recommendation 1.0), top-p 0.95 and top-k 20. Thinking off uses 0.7, 0.8, 20 and presence penalty 1.5. The repetition guard can close looping reasoning. Strict EOS masking inside a thought remains a proposal.
+- **Chat.** The C tokenizer and renderer implement the publisher’s `tiktoken.model` and encoder, reasoning controls and XML tool calls. The checkpoint has no Jinja template. The [server](server-lanes.md#qwen4-behaviour-and-limits) uses thinking temperature 0.6 (publisher recommendation 1.0), top-p 0.95 and top-k 20. Thinking off uses 0.7, 0.8, 20 and presence penalty 1.5. The repetition guard can close looping reasoning. Strict EOS masking inside a thought remains a proposal.
 - **Architecture.** `Qwen4MoeForConditionalGeneration` interleaves 30 Gated DeltaNet layers and 10 Qwen Sparse Attention (QSA) layers. Each MoE selects eight of 256 routed experts and runs a shared expert. The second decoder block (`language_model.model.layers.1.ple`) looks up bigrams and trigrams. Its two-token history must survive rollback. The model’s 1,048,576-position specification exceeds the native limit.
 - **State.** BF16 KV is the default unless overridden by [environment or flags](server.md#per-model-cache-settings). `--kv-cache nvfp4` compresses K/V. [Shared parked cache pages](native-engine.md#parked-qwen4-pages) reduce duplicate host storage. Parking and save points preserve rolling state for conversation reuse. FP8 indexer storage, compressed recurrent snapshots and SSD KV spill remain proposals. The affine 8-bit KV study below is a sizing reference.
 - **Drafts.** The built-in head supports depths 1–3. The automatic MTP path uses depth 2, batched verification, a 32,768-ID shortlist and copied drafts. Alternatively, `--dflash DIR` selects a separate block drafter with up to seven proposals. The [generation guide](fixed-token-generation.md#choosing-a-decoding-path) covers option interactions. Text inference skips the vision encoder.
@@ -104,7 +104,7 @@ All sizes below are GiB (2³⁰ bytes). Q4 storage was calculated from the insta
 | Language model | 19.57 | 27.19 | Keep the packed backbone resident and GPU-accessible |
 | MTP head | 0.48 | 0.66 | Resident for built-in MTP |
 | N-gram embedding table | 11.92 | 16.69 | File-backed, with bounded row reads and caching |
-| Vision encoder | 0.83 | 0.83 | [Loaded on demand for still images](server.md#image-input) |
+| Vision encoder | 0.83 | 0.83 | [Loaded on demand for still images](server-lanes.md#image-input) |
 | Whole checkpoint | **32.80** | **45.37** | On-disk weight inventory |
 | Text and MTP weights | **20.04** | **27.85** | Starting point for the text working set |
 

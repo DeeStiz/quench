@@ -350,7 +350,7 @@ Measured on a test server on port 8091 with the same primary flags, inside one `
 
 The pinned runs had at most 32 page-ins per request. The second request after each gap took 0.70–0.90 s in every run. Process footprint was unchanged (5.88–5.95 GB). Pinning adds no memory; it only stops the system from reclaiming pages the engine already uses. Those 3.8 GB now stay in RAM while the engine is open, so under pressure the system reclaims from other processes instead.
 
-An idle gap of a second or more still adds 110–280 ms to prefill (18 ms back to back) with no page-ins, in both modes. This is probably the GPU waking up, as with the [chat keep-warm](server.md#idle-wake-up) timer, but it was not measured separately. Greedy `quench-tts` output from this branch and from `main` differed by at most one LSB, at 100–111 dB. Two runs of `main` differ by the same amount (99 dB) because of the CPU codec's threading.
+An idle gap of a second or more still adds 110–280 ms to prefill (18 ms back to back) with no page-ins, in both modes. This is probably the GPU waking up, as with the [chat keep-warm](server-lanes.md#idle-wake-up) timer, but it was not measured separately. Greedy `quench-tts` output from this branch and from `main` differed by at most one LSB, at 100–111 dB. Two runs of `main` differ by the same amount (99 dB) because of the CPU codec's threading.
 
 Tried and dropped:
 - **A Metal residency set** for the no-copy weights buffer (`addResidencySet` with `requestResidency`). It kept the file resident through 10 s idle, but it was at 39% after 20 s and 0% after 40 s, at 1.7–2.0 s per request.

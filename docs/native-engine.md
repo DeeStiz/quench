@@ -11,7 +11,7 @@ The inference path has moved from the Python runner into C, Objective-C (only to
 
 ## Request bounds
 
-All five text adapters reserve `prompt IDs + requested output IDs - 1` cache positions. Both counts must be positive. Prefill produces the first output and the final output never needs a cache slot. The native limit is 131,200 positions. The [HTTP server](server.md#qwen4-behaviour-and-limits) rejects a prompt at or above capacity and clamps the output budget to the remaining room.
+All five text adapters reserve `prompt IDs + requested output IDs - 1` cache positions. Both counts must be positive. Prefill produces the first output and the final output never needs a cache slot. The native limit is 131,200 positions. The [HTTP server](server-lanes.md#qwen4-behaviour-and-limits) rejects a prompt at or above capacity and clamps the output budget to the remaining room.
 
 In an exclusive GPU window, run `make engine-capacity-test MODEL=/path/to/checkpoint` for each adapter. This exercises both C entry points, including a request that exactly fills the cache after rejected budgets. The Qwen4 [state test](../tests/native_state_test.py) checks that a rejected multi-chunk prefill leaves position, bank and two-token PLE history intact.
 
@@ -334,7 +334,7 @@ After `qd_model_own_state(m, batch)`, `qd_prepare` creates every state and I/O r
 
 For Qwen4, `src/qwen4_ple.c` reads PLE table layouts and keeps shard file descriptors open for row reads, `src/qwen4_park.c` owns host-RAM snapshots, save points and shared-page parking, and `src/engine.c` reads layer kinds from `config.json`, binds the backbone and any enabled MTP head, makes aligned shared-down copies, and owns the model state. The PLE description includes the hash constants and three file pieces per table partition. After prewarming, the engine chunks the prompt and runs plain or speculative decoding. [DFlash2](dflash-performance.md) uses an external checkpoint and a rolling draft cache.
 
-`qd_engine_generate` resets state between requests while retaining graph variants. `qd_engine_stream` supports callbacks, sampling and optional [prefix reuse and parking](server.md#qwen4-behaviour-and-limits). The scratch limit bounds graph scratch only. Monitor total memory pressure and swap separately.
+`qd_engine_generate` resets state between requests while retaining graph variants. `qd_engine_stream` supports callbacks, sampling and optional [prefix reuse and parking](server-lanes.md#qwen4-behaviour-and-limits). The scratch limit bounds graph scratch only. Monitor total memory pressure and swap separately.
 
 ### Parked Qwen4 pages
 

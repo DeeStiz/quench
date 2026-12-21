@@ -70,7 +70,7 @@ For the earlier [fixed-ID baseline](baseline.md) and [kernel gate](#kernel-gate)
 
 ## Core AI text embedding measurements
 
-Use the [optional EmbeddingGemma 2 setup](server.md#local-text-embeddings) and its pinned Core AI checkpoint. After pausing consumers and draining the service, run the [benchmark](../tools/embed_bench.py) in an exclusive window. It takes a fresh output file.
+Use the [optional EmbeddingGemma 2 setup](server-lanes.md#local-text-embeddings) and its pinned Core AI checkpoint. After pausing consumers and draining the service, run the [benchmark](../tools/embed_bench.py) in an exclusive window. It takes a fresh output file.
 
 ```sh
 make stage-probe build/quench_embed_lane.dylib
@@ -157,7 +157,7 @@ The command verifies the seven metadata and tokenizer fingerprints before import
 
 - **Matched 64K tool latency.** Repeat the [paired test](engine-audit.md#reproducing-the-service-trials) with the [fixture and serialization flag](dflash-performance.md#65536-token-tool-request). Compare the same KV precision, prefix state and output budget. Measure from the client through the first correct tool fragment. Report setup, first ID, peak memory and warm reuse separately. Profile routed experts and sparse attention by chunk in separate diagnostic runs.
 - **Drafting and reuse.** See [matched draft settings](engine-audit.md#draft-methods) and the [conversation replay](engine-audit.md#returning-to-a-long-prompt). A direct comparison needs the same prompts, chunk boundaries, cache precision and sampling settings for plain, MTP and DFlash2. Record complete greedy outputs, accepted drafts, verification time and the prompt IDs reused on follow-ups.
-- **Load and idle time.** Repeat the [idle timer test](server.md#idle-wake-up). Separate process start to ready, process start to first token, and first-token latency after more than five idle minutes. Record warm or evicted file caches, residency policy, keep-warm interval and counter scope.
+- **Load and idle time.** Repeat the [idle timer test](server-lanes.md#idle-wake-up). Separate process start to ready, process start to first token, and first-token latency after more than five idle minutes. Record warm or evicted file caches, residency policy, keep-warm interval and counter scope.
 - **Host variation.** Apply the [timing and memory checks](engine-audit.md#configuration-and-timing). Alternate fresh processes on AC power under consistent warmup and cooldown. Record thermals, compression and swap deltas. Rebaseline the fastest comparison configuration before a new speed claim.
 
 ### Comparing the December 7 MTP heads
