@@ -309,6 +309,14 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
 
 // Only a committed prefix can be reused. A speculative write past a
 // rejection still advances the oldest resident key in each sliding ring.
+static uint32_t gemma_ring_slots(const gemma *e) {
+  uint32_t ring_slots = e->cap;
+  for (uint32_t i = 0; i < e->cfg.layers; i++)
+    if (!e->cfg.layer_is_full[i] && e->roles.layers[i].slots < ring_slots)
+      ring_slots = e->roles.layers[i].slots;
+  return ring_slots;
+}
+
 static uint32_t prefix(gemma *e, const qd_engine_request *q,
                        qd_engine_result *r) {
   if (!q->reuse || q->vision) {
@@ -323,10 +331,7 @@ static uint32_t prefix(gemma *e, const qd_engine_request *q,
     }
     return 0;
   }
-  uint32_t ring_slots = e->cap;
-  for (uint32_t i = 0; i < e->cfg.layers; i++)
-    if (!e->cfg.layer_is_full[i] && e->roles.layers[i].slots < ring_slots)
-      ring_slots = e->roles.layers[i].slots;
+  uint32_t ring_slots = gemma_ring_slots(e);
 
   uint32_t live_shared = 0, live_n = 0;
   int live_exact = 0;
@@ -480,10 +485,11 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       uint32_t got = gemma4_park_disk_resume(e->park, &e->cfg, &e->roles,
                                              stage_data, q->ids, disk_mark,
                                              e->chunk, &slide_start);
-      (void)slide_start;
       if (got) {
+        uint32_t ring_slots = gemma_ring_slots(e);
+        uint32_t floor_written = slide_start ? slide_start + ring_slots : got;
         pos = got;
-        e->written = got;
+        e->written = got > floor_written ? got : floor_written;
         r->reused = got;
         if (got > r->shared)
           r->shared = got;
