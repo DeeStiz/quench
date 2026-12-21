@@ -1033,10 +1033,19 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
       st = fail(e->f.error, sizeof e->f.error, "too many logical layers");
   }
   uint8_t disk_key[32] = {0};
+  char aux_buf[4096];
+  const char *aux_dir = NULL;
+  if (e->f.loop.present) {
+    if (snprintf(aux_buf, sizeof aux_buf, "%s/%s", directory,
+                 ace ? "loop" : "loopres_adapter") >= (int)sizeof aux_buf)
+      st = fail(e->f.error, sizeof e->f.error, "sidecar path too long");
+    else
+      aux_dir = aux_buf;
+  }
   if (!st && disk &&
-      q35_park_disk_key(directory, metallib, e->f.kv_q4, depth, e->f.loop.loopres,
-                        e->f.norm_flags, e->options.capacity, e->options.chunk,
-                        disk_key))
+      q35_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
+                        e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
+                        e->options.capacity, e->options.chunk, disk_key))
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
   if (!st && q35_ops_register())
@@ -1063,9 +1072,9 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   e->bind_s = now() - t0;
   if (disk) {
     uint8_t check[32];
-    if (q35_park_disk_key(directory, metallib, e->f.kv_q4, depth, e->f.loop.loopres,
-                          e->f.norm_flags, e->options.capacity, e->options.chunk,
-                          check) ||
+    if (q35_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
+                          e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
+                          e->options.capacity, e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable Qwen3.5 prefix cache");
       q35_close((qd_adapter *)e);

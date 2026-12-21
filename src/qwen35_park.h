@@ -92,8 +92,9 @@ void q35_park_push_live(q35_park_store *st, uint32_t id);
 uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed);
 
 // Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
-int q35_park_disk_key(const char *model_dir, const char *library_path,
-                      int kv_cache_q4, uint32_t loop_depth, int loopres,
+int q35_park_disk_key(const char *model_dir, const char *aux_dir,
+                      const char *library_path, int kv_cache_q4,
+                      uint32_t loop_depth, int loop_present, int loopres,
                       uint32_t norm_flags, uint32_t capacity, uint32_t chunk,
                       uint8_t key[32]);
 int q35_park_disk_open(q35_park_store *st, const char *root, uint64_t budget,

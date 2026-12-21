@@ -266,14 +266,15 @@ static size_t disk_payload_bytes(const q35_park_store *st, uint32_t len) {
   return (size_t)len * sizeof(uint32_t) + body + st->kv_bytes_per_row * len;
 }
 
-int q35_park_disk_key(const char *model_dir, const char *library_path,
-                      int kv_cache_q4, uint32_t loop_depth, int loopres,
+int q35_park_disk_key(const char *model_dir, const char *aux_dir,
+                      const char *library_path, int kv_cache_q4,
+                      uint32_t loop_depth, int loop_present, int loopres,
                       uint32_t norm_flags, uint32_t capacity, uint32_t chunk,
                       uint8_t key[32]) {
   char fmt[64];
-  snprintf(fmt, sizeof fmt, "%s-d%u-l%d-n%u", kv_cache_q4 ? "nvfp4" : "bf16",
-           loop_depth, loopres != 0, norm_flags);
-  return qp_model_namespace_hash("qwen3_5", fmt, 1, model_dir, NULL,
+  snprintf(fmt, sizeof fmt, "%s-d%u-p%d-l%d-n%u", kv_cache_q4 ? "nvfp4" : "bf16",
+           loop_depth, loop_present != 0, loopres != 0, norm_flags);
+  return qp_model_namespace_hash("qwen3_5", fmt, 1, model_dir, aux_dir,
                                  library_path, capacity, chunk, key);
 }
 

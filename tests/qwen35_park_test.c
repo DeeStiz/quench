@@ -297,6 +297,35 @@ int main(void) {
   q35_park_free(&st);
   rm_store(tmpl, "qwen35-v1");
 
+  // Sidecar directory changes must invalidate q35_park_disk_key.
+  char mtmpl[] = "/tmp/quench_q35_model_XXXXXX";
+  assert(mkdtemp(mtmpl) != NULL);
+  char side[512], shard[512], lib[512];
+  snprintf(side, sizeof side, "%s/loopres_adapter", mtmpl);
+  assert(mkdir(side, 0700) == 0);
+  snprintf(shard, sizeof shard, "%s/model.safetensors", mtmpl);
+  snprintf(lib, sizeof lib, "%s/stages.metallib", mtmpl);
+  FILE *fp = fopen(shard, "wb");
+  assert(fp && fputs("base", fp) >= 0 && fclose(fp) == 0);
+  fp = fopen(lib, "wb");
+  assert(fp && fputs("lib", fp) >= 0 && fclose(fp) == 0);
+  char adapter[512];
+  snprintf(adapter, sizeof adapter, "%s/adapter.safetensors", side);
+  fp = fopen(adapter, "wb");
+  assert(fp && fputs("v1", fp) >= 0 && fclose(fp) == 0);
+  uint8_t k_none[32], k_v1[32], k_v2[32], k_flag[32];
+  assert(!q35_park_disk_key(mtmpl, NULL, lib, 0, 0, 0, 0, 0, 4096, 512, k_none));
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 4096, 512, k_v1));
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 0, 0, 4096, 512, k_flag));
+  assert(memcmp(k_none, k_v1, 32) != 0);
+  assert(memcmp(k_v1, k_flag, 32) != 0);
+  fp = fopen(adapter, "wb");
+  assert(fp && fputs("v2-longer", fp) >= 0 && fclose(fp) == 0);
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 4096, 512, k_v2));
+  assert(memcmp(k_v1, k_v2, 32) != 0);
+  assert(!unlink(adapter) && !rmdir(side) && !unlink(shard) && !unlink(lib) &&
+         !rmdir(mtmpl));
+
   for (unsigned i = 1; i < id; ++i)
     free(g_bufs[i]);
   puts("qwen35_park_test: all checks passed");
