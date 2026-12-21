@@ -100,9 +100,8 @@ def chat(model, tok):
                 for call in message.get('tool_calls', []):
                     if 'function' in call:
                         call['function']['arguments'] = json.dumps(call['function']['arguments'])
-            request = dict(messages=sent, tools=ts, enable_thinking=thinking)
-            if not truncate:
-                request['preserve_thinking'] = True
+            request = dict(messages=sent, tools=ts, enable_thinking=thinking,
+                           preserve_thinking=not truncate)
             requests.append(request)
     results = cli('chat_cli', model, requests)
     for i, (got, exp) in enumerate(zip(results, expected)):
@@ -115,8 +114,8 @@ def chat(model, tok):
     expected_parse = dict(reasoning='  Je pense.', content='Voilà.\n',
                           tool_calls=[dict(name='lookup', arguments=dict(query=' true \r\nsecond line', limit=2,
                               enabled=True, nullable=None, either=True, either_json=False, optional=None))])
-    requests = [dict(parse=tok.encode(generated).ids, reasoning=True, tools=tools),
-                dict(parse=tok.encode('OK</s>ignored').ids)]
+    requests = [dict(parse=tok.encode(generated, add_special_tokens=False).ids, reasoning=True, tools=tools),
+                dict(parse=tok.encode('OK</s>ignored', add_special_tokens=False).ids)]
     got = cli('chat_cli', model, requests)
     assert got == [expected_parse, dict(reasoning='', content='OK', tool_calls=[])], got
     print(f'Nemotron chat: {len(results)} rendered prompts and {len(got)} streaming parses match')

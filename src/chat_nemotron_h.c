@@ -164,7 +164,8 @@ static int nh_nonblank(const char *s, size_t len) {
   return 0;
 }
 
-static int nh_assistant(qc_segments *s, qc_buf *b, const json_t *m, int truncate) {
+static int nh_assistant(qc_segments *s, qc_buf *b, const json_t *m,
+                        int truncate, int cascade3) {
   qc_buf body = {0}, content = {0};
   int st = nh_text(s, json_object_get(m, "content"), &content);
   const json_t *r = json_object_get(m, "reasoning_content");
@@ -172,12 +173,25 @@ static int nh_assistant(qc_segments *s, qc_buf *b, const json_t *m, int truncate
   size_t n_reason = json_string_length(r);
   const char *open = content.len ? memmem(content.data, content.len, "<think>", 7) : NULL;
   const char *close = content.len ? memmem(content.data, content.len, "</think>", 8) : NULL;
-  if (!st && reason && nh_nonblank(reason, n_reason))
-    st = qc_buf_puts(&body, "<think>\n") || qc_buf_put(&body, reason, n_reason) ||
-         qc_buf_puts(&body, "</think>");
-  else if (!st && !open && !close)
+  if (!st && reason && nh_nonblank(reason, n_reason)) {
+    if (cascade3) {
+      qc_segment rg = {.text = (char *)reason, .len = n_reason};
+      qc_lstrip(&rg);
+      rg.len = qc_rstripped(rg.text, rg.len);
+      qc_segment cg = {.text = content.data ? content.data : "", .len = content.len};
+      qc_lstrip(&cg);
+      cg.len = qc_rstripped(cg.text, cg.len);
+      st = qc_buf_puts(&body, "<think>") || qc_buf_put(&body, rg.text, rg.len) ||
+           qc_buf_puts(&body, "</think>") || qc_buf_put(&body, cg.text, cg.len);
+      content.len = 0;
+    } else {
+      st = qc_buf_puts(&body, "<think>\n") || qc_buf_put(&body, reason, n_reason) ||
+           qc_buf_puts(&body, "</think>");
+    }
+  } else if (!st && !open && !close) {
     st = qc_buf_puts(&body, "<think></think>");
-  if (!st)
+  }
+  if (!st && content.len)
     st = qc_buf_put(&body, content.data, content.len);
   qc_buf_free(&content);
   if (st) {
@@ -232,7 +246,8 @@ static int nh_assistant(qc_segments *s, qc_buf *b, const json_t *m, int truncate
 }
 
 static int encode_nemotron(qc_segments *s, const json_t *messages,
-                           const json_t *tools, const qc_options *o, qc_buf *b) {
+                           const json_t *tools, const qc_options *o, qc_buf *b,
+                           int cascade3) {
   size_t n = json_array_size(messages);
   if (!n)
     return qc_seg_bad(s, "messages must be a nonempty list");
@@ -261,10 +276,12 @@ static int encode_nemotron(qc_segments *s, const json_t *messages,
     if (!role)
       return qc_seg_bad(s, "message role must be a string");
     if (!strcmp(role, "assistant")) {
-      st = nh_assistant(s, b, m, !o->preserve_thinking && found_user && i < last_user);
+      st = nh_assistant(s, b, m, !o->preserve_thinking && found_user && i < last_user,
+                        cascade3);
     } else if (!strcmp(role, "tool")) {
       const char *next = qc_role_of(json_array_get(messages, i + 1));
-      st = (i > first && !prev_tool && qc_buf_puts(b, "<|im_start|>user\n")) ||
+      st = (i > first && !prev_tool &&
+            qc_buf_puts(b, cascade3 ? "<|im_start|>tool\n" : "<|im_start|>user\n")) ||
            qc_buf_puts(b, "<tool_response>\n") ||
            nh_text(s, json_object_get(m, "content"), b) ||
            qc_buf_puts(b, "\n</tool_response>\n") ||
@@ -279,7 +296,8 @@ static int encode_nemotron(qc_segments *s, const json_t *messages,
   if (!st && o->generation_prompt)
     st = qc_buf_puts(b, o->effort == QC_EFFORT_OFF
                             ? "<|im_start|>assistant\n<think></think>"
-                            : "<|im_start|>assistant\n<think>\n");
+                            : (cascade3 ? "<|im_start|>assistant\n<think>"
+                                        : "<|im_start|>assistant\n<think>\n"));
   return st;
 }
 
@@ -386,7 +404,8 @@ static int nemotron_render(const qt_tokenizer *t, qc_segments *s,
                            const json_t *messages, const json_t *tools,
                            const qc_options *o, qt_ids *ids, qc_buf *text) {
   qc_buf prompt = {0};
-  int st = encode_nemotron(s, messages, tools, o, &prompt) ||
+  int st = encode_nemotron(s, messages, tools, o, &prompt,
+                           (qt_quirks(t) & QD_TOK_CASCADE3_TEMPLATE) != 0) ||
            qc_render_prompt_buf(t, s, &prompt, ids, text);
   qc_buf_free(&prompt);
   return st ? -1 : 0;
