@@ -56,7 +56,7 @@ Living guides are grouped first, followed by model guides, modality lanes, curre
 | [speedup-candidates.md](speedup-candidates.md) | Untested and follow-up optimization leads grounded in prior records |
 | [roadmap-models.md](roadmap-models.md) | Verified configs and bring-up specs for GGUF, mixed-bit `oQ4e`, dense GQA, `gpt_oss`, Laya and DeepSeek-V4.1 |
 | [benchmarks.md](benchmarks.md) | Acceptance rules, Core AI embedding measurements and CSV guide |
-| [engine-audit.md](engine-audit.md) | December 13–14 Qwen4 service audit, precision checks and matched oMLX comparison |
+| [engine-audit.md](engine-audit.md) | December 13–14 Qwen4 service audit, precision checks and tool latency measurements |
 | [adapter-qualification.md](adapter-qualification.md) | December 11–13 multi-adapter, Qwen3.5 packed, switching and attention qualifications |
 | [copy-drafts.md](copy-drafts.md) | Context-copy drafting for Qwen4 and the hybrid recurrent adapters |
 | [dflash-performance.md](dflash-performance.md) | Qwen4 DFlash2 draft cache, sampled verification and 64K tool test |

@@ -1,144 +1,283 @@
 # Quench
 
-Quench runs local models on Apple Silicon. C handles inference and serving, Objective-C bridges Apple frameworks, and Metal runs the GPU kernels. Python is used for tests and tooling.
+**Native C23 and Metal 4 inference engine for Apple Silicon.**
 
-[Current status](docs/current-status.md) · [Docs index](docs/README.md) · [Experiment decisions](docs/experiments.md) · [Modular layout](docs/runtime.md#modular-architecture) · [Supported models](docs/runtime.md#running-a-model) · [Gemma 4](docs/google-models.md) · [Mistral 5 NemoChonk](docs/nemochonk.md) · [Muse Glimmer 1.5](docs/muse-glimmer.md) · [Qwen4 oQ3h and oQ4h](docs/trellis.md)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-2f81f7.svg?style=flat-square)](LICENSE)
+[![Platform: Apple Silicon](https://img.shields.io/badge/Apple_Silicon-macOS_26.2+-111111.svg?style=flat-square)](docs/hardware.md)
+[![Stack: C23 · Metal 4 · ObjC](https://img.shields.io/badge/Stack-C23_%C2%B7_Metal_4_%C2%B7_ObjC-555555.svg?style=flat-square)](docs/runtime.md#modular-architecture)
 
-| Task | Entry point | Scope |
-| --- | --- | --- |
-| Stream chat, reasoning, tools, images, voice and video | [`build/quench-server`](docs/server.md) | Unified multi-lane OpenAI-compatible server across seven LLM adapters (Qwen4, Inkling-2-Loop, Nemotron-H, Qwen3.5, [Gemma 4 12B Unified & 26B-A4B MoE](docs/google-models.md), [Mistral 5 NemoChonk](docs/nemochonk.md), [Muse Glimmer 1.5](docs/muse-glimmer.md)) plus optional image (`flux2-klein` up to 2K + edits via `quench_image_lane.dylib`), voice (`supertonic` TTS and `qwen3-asr` ASR on CPU/ONNX, [`qwen3-tts`](docs/qwen3-tts.md) voice-cloning TTS on Metal, via `quench_voice_lane.dylib`), video (`ltx-2.5` with quality presets, `image_b64` I2V and one-shot `init_image` via `quench-media`), Decision (`/v1/systemone`) and embeddings (`/v1/embeddings`). Coordinates GPU lanes under `--gpu-budget-gib` and exposes `GET /v1/quench/progress/:id`. |
-| [Embed text for local search](docs/server-lanes.md#local-text-embeddings) | `POST /v1/embeddings` | Optional EmbeddingGemma 2 through LiteRT-LM and Apple Core AI |
-| [Classify evidence and score options](docs/decision.md) | `build/quench-decision` or `POST /v1/systemone` | Nemotron 3.5 Decision 8B NVFP4 on Metal or CPU |
-| Generate greedy token IDs | [`build/quench-generate`](docs/fixed-token-generation.md) | All seven chat adapters. Drafting and cache options depend on the adapter. |
-| Inspect hardware and tune Qwen4 | [`build/quench hardware` and `build/quench tune`](docs/tuning.md) | Local GPU measurements, cached model profiles and manual overrides. |
-| Inspect local shards | `build/quench inspect CHECKPOINT` | Check the index, headers and byte ranges without running inference. |
-| Check whether a model runs here | [`build/quench check MODEL`](docs/memory-planning.md) | Family, capabilities, planned GPU memory and the longest context that fits, from headers only. |
-| [Generate or edit an image](docs/image.md) | `build/quench-image`, `build/quench_image_lane.dylib` | FLUX.2 Klein 4B on Apple Silicon with MLX C (`256`–`2048` multiples of 16, tiled VAE decode above `1024`). Runs standalone or as a resident/staged server lane (`/v1/images/generations`, `/v1/images/edits`). |
-| [Generate a still or a video with audio](docs/media.md) | `build/quench-media` | FLUX.3 Image Klein and LTX-2.5 distilled with a [native MLX C backend](docs/media.md#native-mlx-ltx-25-backend) (`mlx-q6`/`mlx-q4` DiT, FP32 Audio VAE, optional `--two-stage` 2× upscaler, exact `--sampler sd` / `--reference-decoder` fallback). Runs standalone or via `quench-server --video-model` (`/v1/videos/generations`). |
-| [Get a spoken reply](docs/speech.md) | `build/quench-speech`, `build/quench_voice_lane.dylib` | `--listen` uses Qwen3-ASR for English speech and local Qwen4 for answers, with Supertonic, Fish Speech S2 Pro or macOS speech. Supertonic 2 and Qwen3-ASR also serve on CPU/ONNX through `quench-server` (`/v1/audio/speech`, `/v1/audio/transcriptions`) with zero GPU contention, and [Qwen3-TTS](docs/qwen3-tts.md) serves on Metal (`build/quench-tts` from the command line). |
-| Work on ACE-Music | [`build/quench-music`](docs/ace-music.md), [`build/quench-dit`](docs/ace-dit.md), [`build/quench-decode`](docs/audio.md) | Experimental CLI. Two independent options change the audio. `--fast-dit` speeds up latent generation and `--fast-decoder` speeds up reconstruction. See [timings and sample differences](docs/adapter-qualification.md#full-music-pipeline). |
+Quench runs local LLMs and multimodal lanes directly on Apple Silicon. Pure **C23** drives inference, memory planning, tokenization, and HTTP serving; **Metal 4** executes the GPU kernels; **Objective-C** bridges Apple frameworks. Python is strictly limited to tests, reference oracles, and offline tooling.
 
-See [supported models](docs/runtime.md#running-a-model) for every checkpoint family, modality and lane Quench runs—independent of what happens to be downloaded on any given machine. Run `build/quench check MODEL` to check whether a checkpoint fits in a Mac's memory. [Dust 9B](docs/server-api.md#sandflow-dust-9b) writes Sand3D Python from a description or up to four images, and [Quench 3D](docs/studio.md) builds it in Blender, previews the mesh on Mac and exports STL, 3MF or GLB. Chat generation stays serialized per active LLM while smaller GPU lanes overlap within `--gpu-budget-gib` and CPU voice runs concurrently.
+[Quickstart](#build-and-run) · [Performance](#measured-performance) · [Entry points](#entry-points) · [Supported models](#supported-models-and-lanes) · [Repository layout](#repository-layout) · [For agents](#for-agents-and-contributors) · [Current status](docs/current-status.md) · [Docs index](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
-On the 48 GiB M5 Max the [matched 65,536-ID comparison](docs/engine-audit.md#final-build) took **11.457 s on Quench and 12.759 s on oMLX 0.8.6rc2** at the median from request to first correct tool fragment. Both used a loaded Qwen4 model, a cold prompt cache, BF16 KV and DFlash2. With `--omlx-tool-descriptions` omitted (dropping empty parameter descriptions), the same request rendered 65,532 IDs. [Strict task scores](docs/engine-audit.md#task-results) stayed at 22/30 across the previous and tested Quench configurations.
+---
+
+## Highlights
+
+- **Seven native LLM adapters** behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and fixed-token CLI (`build/quench-generate`): **Qwen4** (oQ4, oQ3h/oQ4h trellis, Swift oQ4e, 4-bit text exports), **Inkling-2-Loop**, **Nemotron-H**, **Qwen3.5** (including Dust 9B and Sabi-Noema 1.5), **Gemma 4** (12B Unified, 26B-A4B MoE, 31B Dense), **Mistral 5 NemoChonk**, and **Muse Glimmer 1.5**.
+- **Multi-lane multimodal serving** with dynamic `.dylib` lanes so `quench-server` stays decoupled from MLX, ONNX Runtime, and LiteRT-LM: **FLUX.2 Klein 4B** images (up to 2K + edits), **LTX-2.5** audio-video and I2V, **Supertonic 2** and **Qwen3-ASR 0.6B** on CPU/ONNX, **Qwen3-TTS** Metal voice cloning, **Nemotron Decision** (`/v1/systemone`), and **EmbeddingGemma 2** (`/v1/embeddings` via Core AI).
+- **Preflight memory planning** (`build/quench check MODEL`) inspects checkpoint headers without loading weights and reports hardware verdicts, planned GPU memory, and maximum fitting context.
+- **Native Metal 4 throughput (48 GiB M5 Max):** Up to **286–312 IDs/s** on Qwen4 35B-A3B oQ4 code/reasoning with DFlash2 (**486 IDs/s** on copy-heavy workloads), **11.47 s** cold / **125.7 ms** warm cached time-to-first-fragment at 65,532 prompt IDs, **138 tok/s** on Cascade-3 30B-A3B, and **86 tok/s** (**5,159 tok/s** prefill) on Gemma 4 26B-A4B MoE.
+
+---
+
+## Measured performance
+
+All measurements below were recorded on a **48 GiB M5 Max** (macOS 26.2+, nominal thermals, zero host swapouts unless noted). See [docs/current-status.md](docs/current-status.md#current-performance) and [docs/benchmarks.md](docs/benchmarks.md) for exact revisions, inputs, and timing boundaries.
+
+### LLM throughput and latency
+
+| Model & precision | Workload / Context | Decode throughput | Latency / Prefill | Memory | Source |
+| --- | --- | ---: | ---: | ---: | --- |
+| **Qwen4 35B-A3B oQ4** (BF16 KV) | Code · 256 IDs (Plain / MTP / DFlash2) | **131.4 / 222.6 / 286.3 IDs/s** | 67.0–67.9 ms first ID | 1.4–1.5 GiB footprint | [engine-audit](docs/engine-audit.md#draft-methods) |
+| **Qwen4 35B-A3B oQ4** (BF16 KV) | Reasoning · 256 IDs (Plain / MTP / DFlash2) | **131.2 / 247.8 / 312.1 IDs/s** | 67.1–68.4 ms first ID | 1.4–1.5 GiB footprint | [engine-audit](docs/engine-audit.md#draft-methods) |
+| **Qwen4 35B-A3B oQ4** (BF16 KV) | Copy-heavy · 3,620 IDs (Plain / MTP / DFlash2) | **124.6 / 481.7 / 486.1 IDs/s** | 608.0–617.5 ms first ID | 1.4–1.5 GiB footprint | [engine-audit](docs/engine-audit.md#draft-methods) |
+| **Qwen4 35B-A3B oQ4** (BF16 KV, DFlash2) | Tool call · 65,532-ID prompt (cold / warm) | — | **11.47 s** cold · **125.7 ms** warm | 5.12 GiB footprint | [engine-audit](docs/engine-audit.md#choosing-the-language-target) |
+| **Qwen4 35B-A3B oQ4** (BF16 KV, DFlash2) | Retrieval · 130,944-ID prompt (cold / warm) | — | **24.56 s** cold · **70 ms** warm | 6.06 GiB footprint | [engine-audit](docs/engine-audit.md#launchagent-verification) |
+| **Nemotron Cascade-3 30B-A3B** (4-bit, BF16 KV) | Short greedy prompts (`copy_gram = 8`) | **138.0–138.5 tok/s** | — | 16.68 GiB Metal | [current-status](docs/current-status.md#what-runs) |
+| **Gemma 4 26B-A4B MoE** (4-bit, BF16 KV) | Short / 32,726-token context | **86.1 / 73.7–74.8 tok/s** wall (104.1 / 90.6–91.4 GPU) | **5,158.6 tok/s** 2K prefill | — | [current-status](docs/current-status.md#what-runs) |
+| **Qwen3.5 0.8B / 4B** (packed Q4, BF16 KV) | 28-ID coding · 4,096-ID context | **414 / 123 IDs/s** (28 IDs) · **291.7 / 108.3 IDs/s** (4K) | **615.3 IDs/s** 3K prefill (4B) | 3.80 GiB (4B @ 32K) | [current-status](docs/current-status.md#what-runs) |
+| **Qwen3.8 27B** (4-bit, BF16 KV) | Short greedy prompts (`copy_gram = 8`) | **24.5–24.6 tok/s** | — | 14.25 GiB Metal | [current-status](docs/current-status.md#what-runs) |
+| **Mistral 5 NemoChonk 95B-A7B** (KS-33mg) | 2,048-ID context · 3,000-ID prefill | **76.96 IDs/s** (2K) · **81–89 IDs/s** (short) | **796 IDs/s** 3K prefill | 33.4–34.3 GiB Metal | [current-status](docs/current-status.md#what-runs) |
+| **Muse Glimmer 1.5 30B** (INT4, DFlash-2) | 12-request coding replay (359K total pos.) | **48.12 IDs/s** avg | **158.53 s** full 12-req replay | — | [current-status](docs/current-status.md#current-performance) |
+
+### Multimodal and auxiliary lanes
+
+| Lane / Model | Measured workload | Speed / Latency | Memory | Source |
+| --- | --- | ---: | ---: | --- |
+| **Qwen3-TTS 1.7B-Base** (Metal + CPU codec) | Voice cloning (24 kHz WAV) | **13.0 ms** / 80 ms frame (**RTF 0.16–0.21**) · **0.20–0.24 s** first audio | 4.26 GiB Metal | [qwen3-tts](docs/qwen3-tts.md) |
+| **Supertonic 2 TTS / Qwen3-ASR 0.6B** (CPU/ONNX) | 4.44 s clip TTS → ASR round-trip | **0.18–0.19 s** TTS · **0.36–0.53 s** ASR | 0 GiB GPU | [current-status](docs/current-status.md#what-runs) |
+| **FLUX.2 Klein 4B** (MLX C, tiled VAE) | 2048×2048 image generation | **46.0 s** total (**13.95 s** VAE decode) | 31.67 GiB MLX peak | [image](docs/image.md) |
+| **LTX-2.5 22B** (MLX C, FP32 Audio VAE) | 512×512 4 s cached I2V (two-stage Q4 / Q6) | **32.88 s** (`8.22 s/s`) / **34.56 s** (`8.64 s/s`) | — | [media](docs/media.md) |
+| **EmbeddingGemma 2** (Core AI / Neural Engine) | 768-dim warm text embeddings (short / long) | **5.11 ms** / **14.69 ms** (462 ms cached open) | 0 GiB GPU budget | [benchmarks](docs/benchmarks.md#core-ai-text-embedding-measurements) |
+
+---
 
 ## Build and run
 
-The Metal engine behind the chat adapters runs on Apple silicon with macOS 26.2 or newer. It has been run and measured on one machine, an M5 Max with 48 GiB:
+### Hardware and prerequisites
 
-| Mac | Status | Reason |
+| Mac | Metal 4 engine status | Notes |
 | --- | --- | --- |
-| M5 | Supported | Verified on an M5 Max. |
-| M1, M2, M3, M4 | Expected to work, unverified | Apple documents every Metal feature the engine uses from M1. Never run there; slower by an unmeasured amount. |
-| M6 and later | Expected to work, unverified | Accepted on their capabilities. Never run there. |
-| Intel | Not supported | No Apple silicon GPU with Metal 4. |
+| **M5** | Supported | Verified and measured on a 48 GiB M5 Max (macOS 26.2+). |
+| **M1 – M4** | Expected to work, unverified | Apple documents all required Metal features from M1; untested here. |
+| **M6+** | Expected to work, unverified | Accepted on capability checks; untested here. |
+| **Intel** | Not supported | Requires Apple Silicon GPU with Metal 4. |
 
-`build/quench check MODEL` gives the verdict for this Mac and says whether the model fits in its memory. [Hardware support](docs/hardware.md) lists each requirement and its source. The MLX and ONNX media lanes have their own requirements.
+> [!NOTE]
+> Model weights do not ship with Quench and keep their publishers' licenses. Run `build/quench check MODEL` to check hardware compatibility and memory fit on your Mac ([hardware details](docs/hardware.md)). Optional MLX, ONNX, and Core AI media lanes have their own dependencies in their respective guides.
 
-To build, use Apple Clang with C23, the Metal 4 compiler, Make, pkg-config and Jansson (Homebrew `pkgconf` and `jansson`). From the repository root, build the executables **and** the shader library. The `all` target alone builds the executables including the tuning helper.
+**Dependencies (macOS):** Apple Clang (`-std=c23`), Metal 4 compiler, Make, `pkg-config`, and Jansson (`brew install pkgconf jansson`). Portable tests also use Python 3.15 + NumPy (or Python 3 + NumPy on Linux).
+
+### Quickstart
 
 ```sh
+# 1. Build executables and the Metal 4.0 shader library
 make all build/stages.metallib
+
+# 2. Check and inspect a local checkpoint directory (headers only, no GPU)
 MODEL="$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp"
+build/quench check "$MODEL"
 build/quench inspect "$MODEL"
+
+# 3. Run the model-free portable test suite
 make portable-test
 ```
 
-The default shader library uses Metal Shading Language 4.0 for macOS 26.2
-and newer. With a Metal 4.1 compiler, `make build/metal41/stages.metallib`
-builds a separate library for macOS 27 and newer. Pass
-`--metallib build/metal41/stages.metallib` to the generator or server to
-compare it. Run `make metal41-test` in an exclusive GPU window for the same
-kernel checks as `make stage-test`. Both builds use the same math flags.
-
-Use a local checkpoint directory. The server and generator also resolve names in `~/.quench/models` (overridable with `QUENCH_MODELS`).
-
-If the login service is running, check it with `curl -fsS http://127.0.0.1:8090/v1/models`. For standalone use choose **one** command below on a free GPU. On the shared Mac follow the [working guide](AGENTS.md) for approval and isolation first.
+Start **one** standalone inference process on an idle GPU (the server and generator also resolve model names inside `~/.quench/models`, overridable via `QUENCH_MODELS`):
 
 ```sh
+# Unified multi-lane HTTP server
 build/quench-server "$MODEL" --port 8090
-# Or run a single fixed-token request
+
+# Or a single deterministic fixed-token request
 build/quench-generate "$MODEL" --ids 279 6511 314 6124 --tokens 6
 ```
 
+If a background login service is already running, check it with `curl -fsS http://127.0.0.1:8090/v1/models` and stop or drain it before launching another GPU process (see [AGENTS.md](AGENTS.md)).
+
+<details>
+<summary><strong>Metal 4.1 shader library (macOS 27+)</strong></summary>
+
+The default `build/stages.metallib` targets Metal Shading Language 4.0 (macOS 26.2+). With a Metal 4.1 compiler, build and compare a separate shader library with the same math flags:
+
+```sh
+make build/metal41/stages.metallib
+build/quench-server "$MODEL" --metallib build/metal41/stages.metallib
+# Run kernel checks in an exclusive GPU window:
+make metal41-test
+```
+
+</details>
+
 ### Incremental builds and test routing
 
-Make shares the engine objects across the server, generator, streaming CLI and
-stage library. Clang and Metal record their header dependencies in `build/`.
-Use a fresh build directory after changing the SDK or compiler flags.
+Make shares engine object files across the server, generator, streaming CLI, and stage library, recording header dependencies in `build/`. Start from a clean `build/` directory after changing the SDK or compiler flags.
 
-`make portable-test` runs the C bit operations and loop checks, the graph
-scratch pool check, synthetic Qwen4 graphs, inspector tests, timing-client
-tests, accuracy tooling tests and the [task suite](docs/evaluation.md)
-self-test. It requires Jansson, Python 3.15 and NumPy. `make test` alone
-omits the loop and accuracy checks. The optional `chat-test` and
-`tokenizer-test` also need tiktoken and the Qwen4 tokenizer files in `MODEL`.
+| Command | Scope | Requirements |
+| --- | --- | --- |
+| `make portable-test` / `bash scripts/check.sh` | C unit tests, scratch/planner/graph checks, inspector, timing, accuracy, [task suite](docs/evaluation.md) self-test, manifest lint, repo hygiene | Jansson, Python 3 / 3.15, NumPy (macOS or Linux; no GPU or models) |
+| `make test` | Core C and Python unit checks (omits loop, accuracy, and lint extras) | Jansson, Python, NumPy |
+| `make docs-link-test` | Verifies every internal Markdown link, anchor, and `docs/README.md` entry | Python 3 |
+| `make tokenizer-test chat-test MODEL=...` | Qwen4 C tokenizer and chat template parity | `tiktoken` + Qwen4 tokenizer files |
+| `make stage-test` / `make metal41-test` | Metal kernel verification (exclusive GPU window) | Python 3.15 + MLX + NumPy, idle GPU |
 
-Hosts with `~/.config/build-router/quench` opt into `quench-build`. Other hosts
-use local Make rules. When build routing is configured, run Make directly from the project
-root. Portable checks run on a configured remote Linux worker. Local binaries, shader compilation,
-model-dependent checks and GPU work stay on the Mac. Mixed requests run
-portable checks first and stop on failure. Remote test artifacts are ephemeral.
-Request a binary target explicitly when you need the executable here.
-The [module fragments](mk/) add binaries, objects, shaders and test goals.
-[`mk/cpu-goals`](mk/cpu-goals) lists additional local CPU checks for the router.
-Some need checkpoint headers, tokenizers or an upstream reference checkout.
+<details>
+<summary><strong>Optional build-router setup (<code>quench-build</code>)</strong></summary>
 
-Compiling a shader does not start an engine. Tests that execute Metal or
-launch another engine need an isolated window. See the [working guide](AGENTS.md)
-before using `quench-build gpu`, `benchmark` or `restart`. For `stage-test`,
-set `PYTHON` to a Python 3.15 environment with MLX and NumPy installed.
+Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts use standard local Make rules. When configured, invoke `make` directly from the repository root:
+
+- Portable checks run on a configured remote Linux worker (remote artifacts are ephemeral; request a binary target explicitly when you need the executable locally).
+- Native binaries, shader compilation, model-dependent checks, [`mk/cpu-goals`](mk/cpu-goals) CPU goals, and GPU suites stay on the Mac.
+- Mixed goals run portable checks first and stop on failure. The [module fragments](mk/) declare per-subsystem binaries, objects, shaders, and test goals.
+- Compiling a shader does not touch the GPU; tests that execute Metal require an isolated GPU window (see [AGENTS.md](AGENTS.md) before using `quench-build gpu`, `benchmark`, or `restart`).
+
+</details>
+
+---
+
+## Entry points
+
+| Binary / Target | Purpose | Guide |
+| --- | --- | --- |
+| `build/quench-server` | Multi-lane OpenAI / Anthropic HTTP server (`--gpu-budget-gib`, `/v1/quench/progress/:id`) | [Server](docs/server.md) · [API](docs/server-api.md) |
+| `build/quench-generate` | Deterministic greedy fixed-token CLI across all seven chat adapters | [Fixed-token generation](docs/fixed-token-generation.md) |
+| `build/quench check` | Family, capabilities, planned GPU memory, and max fitting context (headers only) | [Memory planning](docs/memory-planning.md) |
+| `build/quench inspect` | Validate checkpoint index, headers, and byte ranges without inference | [Build and run](#build-and-run) |
+| `build/quench hardware` / `tune` | Local GPU measurements, cached Qwen4 profiles, and manual overrides | [Tuning](docs/tuning.md) |
+| `build/quench-decision` | Nemotron 3.5 Decision 8B NVFP4 evidence classifier / scorer (Metal or CPU) | [Decision](docs/decision.md) |
+| `build/quench-image` | FLUX.2 Klein 4B image generation and editing (`256`–`2048`, tiled VAE > `1024`) | [Image generation](docs/image.md) |
+| `build/quench-media` | FLUX.3 Image Klein and LTX-2.5 distilled audio-video + I2V (native MLX C) | [FLUX.3 & LTX-2.5](docs/media.md) |
+| `build/quench-speech` / `quench-tts` | Voice chat (`--listen`), Supertonic 2, Qwen3-ASR, Fish Speech, Qwen3-TTS cloning | [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) |
+| `build/quench-music` / `dit` / `decode` | Experimental ACE-Music pipeline (`--fast-dit`, `--fast-decoder` opt-in; [timings](docs/adapter-qualification.md#full-music-pipeline)) | [ACE-Music](docs/ace-music.md) |
+| `studio/` (**Quench 3D**) | Native macOS app for Sandflow Dust 9B → sandboxed Blender STL/3MF/GLB exports | [Quench 3D](docs/studio.md) |
+
+---
+
+## Supported models and lanes
+
+See [supported models](docs/runtime.md#running-a-model) for the canonical compatibility matrix, exact checkpoint layouts, and adapter-specific KV/drafting semantics.
+
+### LLM chat adapters (7 families)
+
+| Family | Highlights | Guide |
+| --- | --- | --- |
+| **Qwen4** | oQ4, [Swift oQ4e](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [4-bit text exports](docs/qwen4.md#mlx-lm-text-exports); MTP / DFlash2, copy drafts, shared parked pages, inline images | [qwen4.md](docs/qwen4.md) |
+| **Inkling-2-Loop** | Copy drafts or optional DSpark sidecar, prefix reuse and parking, BF16 / NVFP4 KV | [runtime.md](docs/runtime.md#running-a-model) |
+| **Nemotron-H** | Lightning & Cascade-3 30B-A3B, Mamba2 rollback, copy drafts, prompt snapshots and parking | [runtime.md](docs/runtime.md#running-a-model) |
+| **Qwen3.5** | Plain 0.8B/4B & Qwen3.8-27B (vision + XML tools), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](docs/sabi.md) | [server-api.md](docs/server-api.md#qwen35-text-chat) |
+| **Gemma 4** | 12B Unified (image/audio/video), 26B-A4B MoE (ViT images), 31B Dense; reuse, parking, copy drafts | [google-models.md](docs/google-models.md) |
+| **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints, `tekken.json`, GDP + sparse attention + latent MoE, reuse and parking | [nemochonk.md](docs/nemochonk.md) |
+| **Muse Glimmer 1.5** | Native `fractional_q4` INT4, `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
+
+### Non-LLM server lanes and standalone models
+
+Chat generation stays serialized per active LLM while smaller GPU lanes overlap within `--gpu-budget-gib` and CPU/Core AI lanes run concurrently:
+
+| Modality | Model | Server lane / Endpoint | Backend |
+| --- | --- | --- | --- |
+| **Images** | FLUX.2 Klein 4B (`256`–`2048`) | `quench_image_lane.dylib` (`/v1/images/generations`, `/v1/images/edits`) | Native MLX C |
+| **Video + Audio** | LTX-2.5 distilled (`image_b64`, `init_image`) | `quench-media` subprocess (`/v1/videos/generations`) | [Native MLX C](docs/media.md#native-mlx-ltx-25-backend) (FP32 Audio VAE) |
+| **TTS & ASR (CPU)** | Supertonic 2 · Qwen3-ASR 0.6B | `quench_voice_lane.dylib` (`/v1/audio/speech`, `/v1/audio/transcriptions`) | CPU / ONNX (zero GPU contention) |
+| **Voice Cloning** | Qwen3-TTS 12Hz 1.7B-Base | `quench_voice_lane.dylib` (`/v1/audio/speech`) | Metal talker + CPU codec |
+| **Decision** | Nemotron 3.5 Decision 8B NVFP4 | `POST /v1/systemone` | Metal 4 or CPU |
+| **Embeddings** | [EmbeddingGemma 2](docs/server-lanes.md#local-text-embeddings) | Optional `quench_embed_lane.dylib` (`POST /v1/embeddings`) | LiteRT-LM + Apple Core AI (macOS 27) |
+| **Music** | ACE-Music-V1-Flash | Standalone CLIs (`quench-music`, `quench-dit`, `quench-decode`) | Metal 4 shared stage session |
+
+---
+
+## Repository layout
+
+```text
+quench/
+├── Makefile              # Core build, shared runtime objects, and top-level test targets
+├── mk/                   # Per-family & per-lane build fragments, mk/portable-files, mk/cpu-goals
+├── src/                  # C23 engine, Metal 4 shaders (.metal), ObjC bridges (.m), server, lanes
+├── include/              # Portable C23 compatibility headers (stdbit.h)
+├── tests/                # Portable C/Python suites, parity/GPU tests, manifest & hygiene lints
+├── tools/                # Offline benchmarks, converters, profilers, reference oracles (off hot path)
+├── studio/               # Quench 3D macOS app (Sandflow Dust 9B + Blender Sand3D)
+├── benchmarks/           # Recorded CSV measurement logs
+├── scripts/              # Fresh-clone portable runner (check.sh) & maintainer review gate
+└── docs/                 # Living guides, architecture specs, experiment decisions & stage gates
+```
+
+See the full component diagram in [docs/runtime.md#modular-architecture](docs/runtime.md#modular-architecture).
+
+---
+
+## For agents and contributors
+
+Read [AGENTS.md](AGENTS.md) for engine invariants, module routing, and GPU coordination, and [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, test tiers, and pull request guidelines.
+
+| Task | Start here |
+| --- | --- |
+| **Orient on live status & prior trials** | [docs/current-status.md](docs/current-status.md) · [docs/experiments.md](docs/experiments.md) · [docs/speedup-candidates.md](docs/speedup-candidates.md) |
+| **Add a checkpoint export or model family** | [docs/adding-a-model.md](docs/adding-a-model.md) → register in `src/model_family.c` → run `make model-family-test` |
+| **Add C sources, headers, or test goals** | Wire rules in `mk/*.mk`, list portable inputs in [`mk/portable-files`](mk/portable-files), list GPU-free Mac goals in [`mk/cpu-goals`](mk/cpu-goals) |
+| **Verify before opening a PR** | `bash scripts/check.sh` (or `make portable-test`) + `make docs-link-test` when editing Markdown |
+| **Benchmark or tune a kernel** | [docs/benchmarks.md](docs/benchmarks.md) — pin revisions/inputs, alternate fresh processes, verify exact output IDs, log memory/thermal/swap |
+| **Run Metal or live-model checks** | Stop or drain any active `quench-server` first; GPU suites require an exclusive GPU window |
+
+**Key invariants:**
+- Everything on the inference and serving path stays in **C23, Metal 4, or Objective-C** (never Python).
+- Include [`src/stage_device.h`](src/stage_device.h), [`src/graph_ir.h`](src/graph_ir.h), and [`src/weights_bind.h`](src/weights_bind.h) instead of redeclaring internal prototypes; reuse `qd_graph_cache` and `src/scratch_pool.c`.
+- `tests/manifest_lint_test.py` and `tests/repo_hygiene_test.py` run automatically inside `make portable-test` to catch manifest drift, include guards, Metal signatures, credentials, and machine-specific paths.
+- There is no GitHub Actions CI — run applicable checks locally and note any untested GPU/model steps in your PR description.
+
+---
 
 ## Documents
 
+Browse the [complete docs index](docs/README.md) separating living guides from historical stage gates.
+
+| Core guides | Covers |
+| --- | --- |
+| [Current status](docs/current-status.md) | What runs, correctness checks, measured performance, next steps |
+| [Supported models and runtime design](docs/runtime.md) | Canonical compatibility matrix, modular architecture, hardware scope |
+| [Adding a model](docs/adding-a-model.md) | Family registry, adapter, chat, tokenizer, policy and planner checklist |
+| [Chat server](docs/server.md) · [API](docs/server-api.md) · [Lanes](docs/server-lanes.md) | Multi-lane APIs, GPU budget coordination, request queue, LaunchAgent setup |
+| [Fixed-token generation](docs/fixed-token-generation.md) | `quench-generate` options, per-adapter draft defaults, verification |
+| [Hardware](docs/hardware.md) · [Memory planning](docs/memory-planning.md) · [Tuning](docs/tuning.md) | Capability verdicts, `quench check`, `quench hardware` / `tune` profiles |
+| [Evaluation](docs/evaluation.md) · [Benchmarks](docs/benchmarks.md) | Deterministic 71-task suite, benchmark protocol, CSV guide |
+
+<details>
+<summary><strong>Model, modality, audit, and historical guides</strong></summary>
+
 | Document | Covers |
 | --- | --- |
-| [Docs index](docs/README.md) | Complete index separating living guides from historical stage gates |
-| [Current status](docs/current-status.md) | What runs, how correctness is checked, measured performance, next steps |
-| [Supported models and runtime design](docs/runtime.md) | Canonical compatibility matrix, modular architecture, hardware scope, planned features |
-| [Adding a model](docs/adding-a-model.md) | Family registry, engine adapter, chat, tokenizer, policy and planner checklist |
-| [Engine audit](docs/engine-audit.md) | Matched tool latency, model switching, precision and verifier checks, tested builds |
-| [DFlash2 performance](docs/dflash-performance.md) | Draft cache, sampled verification, profiling and the 64K tool test |
-| [Chat server](docs/server.md) | Running the multi-lane server, chat/image/voice/video/embedding/decision APIs, GPU budget coordination, request queue, LaunchAgent setup, tests |
-| [Fixed-token generation](docs/fixed-token-generation.md) | `quench-generate` commands, options, correctness and accuracy checks |
-| [Qwen4 adapter](docs/qwen4.md), [dimensions](docs/qwen4-dimensions.md), [Swift](docs/swift-qwen4.md), [oQ3h/oQ4h trellis](docs/trellis.md), [tuning](docs/tuning.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference and calibration |
-| [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking and integration points |
-| [Mistral 5 NemoChonk](docs/nemochonk.md) | Consolidated reader, tekken tokenizer, v15 chat, oracle, requantisation study, converter, engine, sparse attention and server path |
-| [Muse Glimmer 1.5](docs/muse-glimmer.md) | Native `fractional_q4` INT4 adapter, `o200k_base` `ignore_merges` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and parity checks |
-| [Glimmer on an OpenCode conversation](docs/muse-glimmer-performance.md) | [What made xhigh faster](docs/muse-glimmer-engines.md), real coding sessions, comparisons with other engines and the INT8 quality check |
-| [Speedup candidates](docs/speedup-candidates.md) | Where a speedup could be tested next, with the evidence and the test for each. Estimates, not measurements. |
-| [Sabi-Noema 1.5](docs/sabi.md) | Qwen3.5 LoopRes adapter, checkpoint packing and verification |
-| [Nemotron Decision](docs/decision.md) | Nemotron 3.5 Decision 8B NVFP4 System One CLI and `/v1/systemone` endpoint |
-| [Quench 3D](docs/studio.md) | Native macOS app for Sandflow Dust 9B generation and sandboxed Blender Sand3D builds |
-| [Image generation](docs/image.md), [FLUX.3 and LTX-2.5](docs/media.md), [Speech](docs/speech.md), [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B (up to 2K tiled VAE + image lane), LTX-2.5 native MLX C audio-video + I2V, Supertonic 2 / Qwen3-ASR / Fish voice lanes, Qwen3-TTS voice cloning on Metal |
-| [Task evaluation](docs/evaluation.md), [Benchmarks and acceptance](docs/benchmarks.md) | Deterministic 71-task suite, benchmark protocol, CSV guide and acceptance criteria |
-| [Native engine](docs/native-engine.md) | Graph, loops, prefill and their measurements |
-| [Baseline against oMLX](docs/baseline.md) | Matched comparisons with oMLX 0.8.6rc1 |
-| [ACE-Music](docs/ace-music.md), [flow and timeline](docs/ace-flow.md), [DiT](docs/ace-dit.md), [decoder](docs/audio.md) | Pipeline, stage sessions, synthetic comparisons and real checkpoint validation |
-| [Hardware support](docs/hardware.md), [memory planning](docs/memory-planning.md) | Which Macs run the engine and why, the capability checks and their sources, planned memory and context per model |
+| [Qwen4](docs/qwen4.md) · [dimensions](docs/qwen4-dimensions.md) · [Swift](docs/swift-qwen4.md) · [oQ3h/oQ4h trellis](docs/trellis.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference |
+| [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking |
+| [Mistral 5 NemoChonk](docs/nemochonk.md) · [kernels](docs/nemochonk-kernels.md) · [studies](docs/nemochonk-studies.md) | Consolidated reader, tekken tokenizer, converter, engine, sparse attention, server path |
+| [Muse Glimmer 1.5](docs/muse-glimmer.md) · [OpenCode replays](docs/muse-glimmer-performance.md) · [engine comparisons](docs/muse-glimmer-engines.md) | Native `fractional_q4` INT4, `o200k_base`, ATEM tools, DFlash-2, INT8 quality check |
+| [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |
+| [Image](docs/image.md) · [FLUX.3 & LTX-2.5](docs/media.md) · [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B, LTX-2.5 MLX C audio-video + I2V, Supertonic/ASR/Fish, Qwen3-TTS cloning |
+| [ACE-Music](docs/ace-music.md) · [flow](docs/ace-flow.md) · [DiT](docs/ace-dit.md) · [decoder](docs/audio.md) | Experimental music pipeline, stage sessions, validation levels |
+| [Engine audit](docs/engine-audit.md) · [DFlash2](docs/dflash-performance.md) · [Native engine](docs/native-engine.md) | Tool latency, model switching, precision and verifier checks, graph/prefill records |
+| [Experiment decisions](docs/experiments.md) · [Speedup candidates](docs/speedup-candidates.md) · [Roadmap models](docs/roadmap-models.md) | Accepted/rejected trials, untested optimization leads, upcoming model specs |
 
-The [experiment log](docs/experiments.md) links the individual trials and [early stage gates](docs/experiments.md#early-stage-gates) to later decisions. See the [original Qwen4 measurements](docs/qwen4-history.md) for the December 9–11 results, [verification details](docs/qwen4-verification.md) and [sparse trials](docs/qwen4-sparse-trials.md) for Qwen4 follow-ups, and [benchmark data](docs/benchmarks.md#reading-the-trial-data) for the recorded runs.
+Historical Qwen4 records: [original measurements](docs/qwen4-history.md), [verification details](docs/qwen4-verification.md), [sparse trials](docs/qwen4-sparse-trials.md), [early stage gates](docs/experiments.md#early-stage-gates), and [benchmark data](docs/benchmarks.md#reading-the-trial-data).
+
+</details>
+
+---
 
 ## Remaining work
 
-- Extend [Gemma 4 validation](docs/google-models.md) to longer tool conversations, more media and matched copy-on/off timings before claiming broad greedy parity or throughput.
-- For Qwen4, use the [per-dispatch trace](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts, measure scratch at full 64K/128K contexts, and wire Qwen4 scratch directly to its graph builder ([memory planning](docs/memory-planning.md)).
-- [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal): add a prompt that exercises key selection where sparse and dense attention differ, evaluate matrix-unit GEMM tiles against the [many-row projection kernels](docs/experiments.md#december-19-2026-projections-with-the-row-kernels-bits) on near ties, and add MTP.
-- [Qwen3-TTS](docs/qwen3-tts.md) and [speech](docs/speech.md#removing-onnx-runtime): port Qwen3-ASR to Metal, decide whether Qwen3-TTS retires Supertonic, and add Qwen3-TTS 0.6B, CustomVoice, clip-plus-transcript cloning and streaming audio.
-- Use the [speedup candidates](docs/speedup-candidates.md) to choose the next comparison. For Glimmer, start with [prompt reuse on long histories](docs/muse-glimmer-engines.md#keeping-long-histories-stable) and the [precision results](docs/muse-glimmer-engines.md#int8-prefill-quality).
-- Compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run and assess quality across longer songs.
-- Wire standalone `src/park_store.c` (used by opt-in Glimmer restart checkpoints) into the six remaining adapter parkers with GPU parity/restart tests, extract `qd_turn_state` for deterministic preemption ([server](docs/server.md#not-yet-interrupting-a-running-generation)), finish live GPU checks for `POST /v1/messages` (base64 images + SSE streaming), and track the refreshed [memory-planning calibration table](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026).
-- Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)) and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
+- **Adapters and validation:** Extend [Gemma 4 validation](docs/google-models.md) to longer tool and media conversations; exercise sparse vs dense key selection, compare GEMM tiles against [many-row projection kernels](docs/experiments.md#december-19-2026-projections-with-the-row-kernels-bits), and add MTP for [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal); evaluate [Glimmer long-history reuse](docs/muse-glimmer-engines.md#keeping-long-histories-stable) and [INT8 prefill](docs/muse-glimmer-engines.md#int8-prefill-quality).
+- **Qwen4 and memory:** Use the [per-dispatch prefill profile](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts, measure scratch at full 64K/128K contexts, and wire Qwen4 scratch directly to its graph builder ([memory planning](docs/memory-planning.md)).
+- **Server and persistence:** Wire `src/park_store.c` across the remaining six adapter parkers with GPU parity/restart tests, extract `qd_turn_state` for deterministic preemption ([server](docs/server.md#not-yet-interrupting-a-running-generation)), finish live GPU checks for `POST /v1/messages` (base64 images + SSE), and track the refreshed [calibration table](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026).
+- **Speech and audio:** Port Qwen3-ASR to Metal, decide whether [Qwen3-TTS](docs/qwen3-tts.md) retires Supertonic ([speech](docs/speech.md#removing-onnx-runtime)), add Qwen3-TTS 0.6B, CustomVoice, clip-plus-transcript cloning and streaming audio, and compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run.
+- **Hardware and roadmap:** Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), choose next comparisons from [speedup candidates](docs/speedup-candidates.md), and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer, and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
+
+---
 
 ## Naming and release
 
-Quench is named for the fast cooling step that hardens metal. The repository lives at `DeeStiz/quench`. Releases track:
-- recorded dependency and model provenance;
-- reproducible benchmark fixtures with redistribution rights;
-- the tested combinations of checkpoint, quantization and hardware.
+Quench is named for the fast cooling step that hardens metal. Releases at `DeeStiz/quench` track recorded dependency and model provenance, reproducible benchmark fixtures with redistribution rights, and the tested combinations of checkpoint, quantization, and hardware.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing, and submitting changes.
 
 ## License
 
-Quench is licensed under the [Apache License 2.0](LICENSE). Model weights keep their publishers' licenses and do not ship with Quench. Third-party code that Quench adapts or patches keeps its own license: see the [third-party notices](THIRD_PARTY_NOTICES.md) for the MLX kernels and the optional ggml patch, and for the Fish Audio model terms. The [Studio build](docs/studio.md) bundles the pinned Sand3D source with its own Apache license.
+Quench is licensed under the [Apache License 2.0](LICENSE). Model weights keep their publishers' licenses and do not ship with Quench. Third-party code that Quench adapts or patches keeps its own license — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the MLX kernels, optional ggml patch, and Fish Audio model terms. The [Studio build](docs/studio.md) bundles the pinned Sand3D source with its own Apache license.
