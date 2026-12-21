@@ -6,6 +6,7 @@
 
 #include "dflash.h"
 #include "engine.h"
+#include "park_store.h"
 #include "qwen4_config.h"
 
 #include <stddef.h>
@@ -104,6 +105,8 @@ typedef struct {
   uint64_t tail_bytes;
   // One temporary slot while exchanging a parked and live conversation.
   q4_parked parks[Q4_PARK_SLOTS];
+  qp_private_store disk;
+  uint8_t disk_key[32];
   char error[512];
 } qwen4_park_state;
 
@@ -152,5 +155,22 @@ int q4_unpark_copy(qwen4_park_state *e, q4_parked *q);
 void q4_unpark_commit(qwen4_park_state *e, q4_parked *q);
 int q4_unpark_to(qwen4_park_state *e, q4_parked *q, uint32_t len, int consuming);
 int q4_unpark_prompt(qwen4_park_state *e, q4_parked *q, int consuming);
+
+// Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
+int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
+                     const char *library_path, int kv_cache_q4, uint32_t depth,
+                     int batch_verify, uint32_t vocab_limit,
+                     int masked_attention, int prime_parts,
+                     uint32_t short_chunk, uint32_t capacity, uint32_t chunk,
+                     uint8_t key[32]);
+int q4_park_disk_open(qwen4_park_state *e, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size);
+void q4_park_disk_close(qwen4_park_state *e);
+void q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
+                       uint32_t bank, const uint16_t hidden[Q4_STREAMS],
+                       uint32_t chunk);
+uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
+                             uint32_t limit, uint32_t chunk, uint32_t *out_bank,
+                             uint16_t out_hidden[Q4_STREAMS]);
 
 #endif

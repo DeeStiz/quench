@@ -4,16 +4,42 @@
 #include "../src/park_shed.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_store(const char *root, const char *sub) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char fp[768];
+      snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+      unlink(fp);
+    }
+    closedir(d);
+    rmdir(path);
+  }
+  rmdir(root);
+}
 
 enum { N = 2 * Q4_PAGE_IDS + 3 };
-static uint8_t heads[2][N], pooled[(N + 3) / 4];
+static uint8_t heads[2][N], pooled[(N + 3) / 4], rolling_buf[2];
 static uint32_t ids[N];
 static uint16_t carry[8192];
 
 void *stage_data(uint32_t handle) {
+  if (handle == 2)
+    return &rolling_buf[0];
+  if (handle == 3)
+    return &rolling_buf[1];
   return handle ? (void *)pooled : (void *)heads;
 }
 
@@ -296,6 +322,57 @@ int main(void) {
   assert(!count && q4_park_shed(e, QD_SHED_CRITICAL, &freed) == 0 && !freed);
   for (uint32_t i = 0; i < Q4_PARK_SLOTS; ++i)
     q4_drop_parked(&e->parks[i]);
+
+  // Disk persistence: aligned cold prompt prefix round-trip with bank + carry
+  // residual + flat cache parts (including partial page & tail rows).
+  e->state_count = 1;
+  e->state_sizes[0] = 1;
+  e->state_handles[0][0] = 2;
+  e->state_handles[1][0] = 3;
+  e->state_bytes = 1;
+  e->tail_parts[0] = (q4_cache_part){.unit = 1};
+  e->tail_part_count = 1;
+  e->tail_bytes = 4;
+  e->park_bytes = 1 << 20;
+  char tmpl[] = "/tmp/quench_q4_disk_XXXXXX";
+  assert(mkdtemp(tmpl) != NULL);
+  assert(chmod(tmpl, 0700) == 0);
+  uint8_t key[32];
+  qp_namespace_hash("qwen4", "test", "bf16-plain-d0-b0-v0-m0-p0-sc0", 1, key);
+  char derr[160] = "";
+  assert(q4_park_disk_open(e, tmpl, 1 << 20, key, derr, sizeof derr) == 0);
+  uint32_t len = 513; // non-multiple of 4 to exercise tail_copy
+  for (uint32_t i = 0; i < len + 8; ++i)
+    ids[i] = 1000 + i;
+  rolling_buf[1] = 0x7a;
+  carry[0] = 0x1234;
+  carry[Q4_STREAMS - 1] = 0x5678;
+  memset(heads[0], 0x33, len);
+  memset(heads[1], 0x44, len);
+  memset(pooled, 0x55, (len + 3) / 4);
+  q4_park_disk_save(e, ids, len - 1, 1, carry, len);
+  q4_park_disk_save(e, ids, len, 1, carry, len);
+  q4_park_disk_close(e);
+
+  rolling_buf[1] = 0;
+  memset(carry, 0, sizeof carry);
+  memset(heads, 0, sizeof heads);
+  memset(pooled, 0, sizeof pooled);
+  assert(q4_park_disk_open(e, tmpl, 1 << 20, key, derr, sizeof derr) == 0);
+  uint32_t out_bank = 99;
+  assert(q4_park_disk_resume(e, ids, len - 1, len, &out_bank, carry) == 0);
+  assert(q4_park_disk_resume(e, ids, len + 4, len, &out_bank, carry) == len);
+  assert(out_bank == 1 && rolling_buf[1] == 0x7a);
+  assert(carry[0] == 0x1234 && carry[Q4_STREAMS - 1] == 0x5678);
+  assert(heads[0][len - 1] == 0x33 && heads[1][len - 1] == 0x44);
+  assert(pooled[(len - 1) / 4] == 0x55);
+  uint8_t bad_key[32];
+  qp_namespace_hash("qwen4", "test", "nvfp4-df-d0-b1-v0-m0-p0-sc0", 1, bad_key);
+  memcpy(e->disk_key, bad_key, sizeof bad_key);
+  assert(q4_park_disk_resume(e, ids, len + 4, len, &out_bank, carry) == 0);
+  q4_park_free(e);
+  rm_store(tmpl, "qwen4-v1");
+
   free(e);
   puts("Shared page ownership, byte fallback, partial restores and eviction passed");
 }

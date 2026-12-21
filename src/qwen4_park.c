@@ -30,6 +30,7 @@ void q4_park_forget(qwen4_park_state *e) {
 }
 
 void q4_park_free(qwen4_park_state *e) {
+  q4_park_disk_close(e);
   free(e->live);
   for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i)
     q4_release_snapshot(&e->snapshots[i]);
@@ -619,4 +620,151 @@ uint32_t q4_park_shed(qwen4_park_state *e, int level, uint64_t *freed) {
   if (freed)
     *freed = before - q4_parked_total(e, NULL, NULL, &count);
   return k;
+}
+
+static int cache_flat_copy(const qwen4_park_state *e, uint32_t len,
+                           uint8_t *buf, int save) {
+  pc_batch b = {0};
+  uint8_t *p = buf;
+  for (uint32_t i = 0; i < e->part_count; ++i) {
+    const q4_cache_part *c = &e->parts[i];
+    uint8_t *dev = stage_data(c->handle);
+    if (!dev) {
+      pc_free(&b);
+      return -1;
+    }
+    uint64_t bytes = ((uint64_t)len + c->per - 1u) / c->per * c->unit;
+    for (uint32_t h = 0; h < c->heads; ++h) {
+      uint8_t *slice = dev + h * c->stride;
+      if (save)
+        pc_add(&b, p, slice, (size_t)bytes);
+      else
+        pc_add(&b, slice, p, (size_t)bytes);
+      p += bytes;
+    }
+  }
+  pc_run(&b);
+  pc_free(&b);
+  return 0;
+}
+
+static uint64_t disk_payload_bytes(const qwen4_park_state *e, uint32_t len) {
+  return (uint64_t)len * sizeof(uint32_t) + 8u +
+         (uint64_t)Q4_STREAMS * sizeof(uint16_t) + e->state_bytes +
+         q4_cache_bytes(e, len) + e->tail_bytes;
+}
+
+int q4_park_disk_key(const char *model_dir, const char *dflash_dir,
+                     const char *library_path, int kv_cache_q4, uint32_t depth,
+                     int batch_verify, uint32_t vocab_limit,
+                     int masked_attention, int prime_parts,
+                     uint32_t short_chunk, uint32_t capacity, uint32_t chunk,
+                     uint8_t key[32]) {
+  int use_df = dflash_dir && dflash_dir[0];
+  char fmt[128];
+  snprintf(fmt, sizeof fmt, "%s-%s-d%u-b%d-v%u-m%d-p%d-sc%u",
+           kv_cache_q4 ? "nvfp4" : "bf16",
+           use_df ? "df" : (depth ? "mtp" : "plain"), depth,
+           batch_verify != 0, vocab_limit, masked_attention != 0,
+           prime_parts != 0, short_chunk);
+  return qp_model_namespace_hash("qwen4", fmt, 1, model_dir,
+                                 use_df ? dflash_dir : NULL, library_path,
+                                 capacity, chunk, key);
+}
+
+int q4_park_disk_open(qwen4_park_state *e, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size) {
+  if (!e || !key)
+    return -1;
+  if (qp_private_open(&e->disk, root, "qwen4-v1", budget, err, err_size))
+    return -1;
+  memcpy(e->disk_key, key, sizeof e->disk_key);
+  return 0;
+}
+
+void q4_park_disk_close(qwen4_park_state *e) {
+  if (!e)
+    return;
+  qp_private_close(&e->disk);
+}
+
+void q4_park_disk_save(qwen4_park_state *e, const uint32_t *ids, uint32_t len,
+                       uint32_t bank, const uint16_t hidden[Q4_STREAMS],
+                       uint32_t chunk) {
+  if (!e || !e->disk.store || !ids || !hidden || !len || !chunk ||
+      (len % chunk) || bank > 1)
+    return;
+  uint64_t id_bytes = (uint64_t)len * sizeof(uint32_t);
+  uint64_t hid_bytes = (uint64_t)Q4_STREAMS * sizeof(uint16_t);
+  uint64_t cache_bytes = q4_cache_bytes(e, len);
+  uint64_t total = disk_payload_bytes(e, len);
+  if (total > e->park_bytes || total > SIZE_MAX)
+    return;
+  uint8_t *buf = malloc((size_t)total);
+  if (!buf)
+    return;
+  uint8_t *p = buf;
+  memcpy(p, ids, (size_t)id_bytes);
+  p += id_bytes;
+  memcpy(p, &bank, sizeof bank);
+  memset(p + sizeof bank, 0, 8u - sizeof bank);
+  p += 8u;
+  memcpy(p, hidden, (size_t)hid_bytes);
+  p += hid_bytes;
+  if (e->tail_bytes)
+    memset(p + e->state_bytes + cache_bytes, 0, (size_t)e->tail_bytes);
+  if (q4_state_copy(e, bank, p, 1) ||
+      cache_flat_copy(e, len, p + e->state_bytes, 1) ||
+      q4_tail_copy(e, len, p + e->state_bytes + cache_bytes, 1)) {
+    free(buf);
+    return;
+  }
+  char err[160] = "";
+  if (qp_store_put(e->disk.store, e->disk_key, ids, len, buf, (size_t)total,
+                   err, sizeof err) < 0)
+    fprintf(stderr, "Qwen4 prefix write failed: %s\n", err);
+  free(buf);
+}
+
+uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
+                             uint32_t limit, uint32_t chunk, uint32_t *out_bank,
+                             uint16_t out_hidden[Q4_STREAMS]) {
+  uint32_t n = 0;
+  if (!e || !e->disk.store || !ids || !limit || !chunk || !out_bank ||
+      !out_hidden ||
+      qp_store_find_prefix(e->disk.store, e->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit || (n % chunk))
+    return 0;
+  uint64_t id_bytes = (uint64_t)n * sizeof(uint32_t);
+  uint64_t hid_bytes = (uint64_t)Q4_STREAMS * sizeof(uint16_t);
+  uint64_t cache_bytes = q4_cache_bytes(e, n);
+  uint64_t total = disk_payload_bytes(e, n);
+  if (total > e->park_bytes || total > SIZE_MAX)
+    return 0;
+  uint8_t *buf = malloc((size_t)total);
+  if (!buf)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(e->disk.store, e->disk_key, ids, n, buf, (size_t)total,
+                        &got) == 1 &&
+           got == total && !memcmp(buf, ids, (size_t)id_bytes);
+  uint32_t bank = 0;
+  if (ok) {
+    memcpy(&bank, buf + id_bytes, sizeof bank);
+    ok = bank <= 1;
+  }
+  if (ok) {
+    const uint8_t *p = buf + id_bytes + 8u;
+    uint8_t *state_p = buf + id_bytes + 8u + hid_bytes;
+    if (q4_state_copy(e, bank, state_p, 0) ||
+        cache_flat_copy(e, n, state_p + e->state_bytes, 0) ||
+        q4_tail_copy(e, n, state_p + e->state_bytes + cache_bytes, 0)) {
+      ok = 0;
+    } else {
+      *out_bank = bank;
+      memcpy(out_hidden, p, (size_t)hid_bytes);
+    }
+  }
+  free(buf);
+  return ok ? n : 0;
 }

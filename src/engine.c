@@ -155,6 +155,18 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
       (o->batch_verify && !o->depth && !use_dflash) ||
       (use_dflash && o->depth))
     return fail(error, size, "invalid engine options");
+  int disk = o->prefix_dir && *o->prefix_dir;
+  if (disk != !!o->prefix_bytes ||
+      (disk && (!o->park_count || !o->park_bytes)))
+    return fail(error, size,
+                "Qwen4 disk prefix reuse requires a directory, a disk budget and host parking");
+  uint8_t disk_key[32] = {0};
+  if (disk && q4_park_disk_key(directory, o->dflash_dir, metallib,
+                               o->kv_cache_q4, o->depth, o->batch_verify,
+                               o->vocab_limit, o->masked_attention,
+                               o->prime_parts, o->short_chunk, o->capacity,
+                               o->chunk, disk_key))
+    return fail(error, size, "cannot identify files for Qwen4 disk prefix reuse");
   qwen4_config *c = &e->config;
   if (qwen4_config_read(directory, c, error, size))
     return -1;
@@ -243,6 +255,18 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
   }
   if (o->park_count && find_parts(e))
     return fail(error, size, "cannot find the attention caches to park");
+  if (disk) {
+    uint8_t check[32];
+    if (q4_park_disk_key(directory, o->dflash_dir, metallib, o->kv_cache_q4,
+                         o->depth, o->batch_verify, o->vocab_limit,
+                         o->masked_attention, o->prime_parts, o->short_chunk,
+                         o->capacity, o->chunk, check) ||
+        memcmp(check, disk_key, sizeof check))
+      return fail(error, size, "cannot establish a stable Qwen4 prefix cache");
+    if (q4_park_disk_open(&e->park, o->prefix_dir, o->prefix_bytes, disk_key,
+                          error, size))
+      return -1;
+  }
   if (!(e->decoder = qd_decoder_new(e->model)))
     return fail(error, size, "cannot create the decoder");
   const qd_ple_tables *t = &e->ple;
@@ -610,6 +634,31 @@ select:
         pk->marks[i].valid = 0;
   }
   pk->live_ok = 0;
+  uint32_t req_chunk = o->short_chunk && o->short_chunk < o->chunk && count <= 4096
+                           ? o->short_chunk : o->chunk;
+  uint32_t disk_mark = 0;
+  int use_disk = 0;
+  if (source == QD_REUSE_NONE && q->reuse && !q->vision && q->early_mark &&
+      !q->split_count && pk->disk.store && count > req_chunk &&
+      req_chunk == o->chunk) {
+    uint32_t d_limit = count - 1u < 12288u ? count - 1u : 12288u;
+    disk_mark = (d_limit / req_chunk) * req_chunk;
+    use_disk = disk_mark > 0;
+  }
+  uint32_t disk_bank = 0;
+  uint16_t disk_hidden[Q4_STREAMS];
+  if (source == QD_REUSE_NONE && use_disk) {
+    double tp = now();
+    uint32_t got = q4_park_disk_resume(pk, ids, disk_mark, req_chunk,
+                                       &disk_bank, disk_hidden);
+    if (got) {
+      start = got;
+      source = QD_REUSE_PREFIX_DISK;
+      if (got > shared)
+        r->shared = shared = got;
+    }
+    r->park_s += now() - tp;
+  }
   if (source == QD_REUSE_NONE) {
     if (e->used && reset_request(e))
       return -1;
@@ -617,6 +666,12 @@ select:
         (o->depth && qd_decoder_mtp(d, o->depth, limit, 0, o->batch_verify)))
       return decoder_error(e, "start");
     qd_decoder_carry(d, NULL);
+  } else if (source == QD_REUSE_PREFIX_DISK) {
+    uint32_t older = start >= 2 ? ids[start - 2] : (uint32_t)e->ple.eos;
+    if (qd_decoder_start(d, start, disk_bank, older, ids[start - 1]) ||
+        (o->depth && qd_decoder_mtp(d, o->depth, limit, start - 1, o->batch_verify)))
+      return decoder_error(e, "restore");
+    qd_decoder_carry(d, o->depth ? disk_hidden : NULL);
   } else if (from) {
     uint32_t p = from->len;
     if (q4_state_copy(pk, from->bank, from->data, 0))
@@ -670,6 +725,8 @@ select:
         stop = (from_at / Q4_MARK_EVERY + 1) * Q4_MARK_EVERY;
       if (early > from_at && early < stop)
         stop = early;
+      if (use_disk && disk_mark > from_at && disk_mark < stop)
+        stop = disk_mark;
       if (fork > from_at && fork < stop)
         stop = fork;
       uint32_t *chunks = e->chunks + total, n = 0;
@@ -703,6 +760,11 @@ select:
         q4_take_into(pk, pk->marks, Q4_MARKS, ids, stop, bank, 0, hidden, NULL, 0);
         qd_decoder_carry(d, hidden);
         cancelled = q->prefill_progress && q->prefill_progress(q->context, stop, count);
+        if (!cancelled && use_disk && stop == disk_mark) {
+          double tp = now();
+          q4_park_disk_save(pk, ids, stop, bank, hidden, req_chunk);
+          r->park_s += now() - tp;
+        }
       }
       from_at = stop;
     }
