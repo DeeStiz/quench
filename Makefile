@@ -94,7 +94,7 @@ bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
 .PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test docs-link-test
-portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test gguf-test dense-gqa-config-test
+portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test gguf-test dense-gqa-config-test dense-gqa-graph-test
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
 
