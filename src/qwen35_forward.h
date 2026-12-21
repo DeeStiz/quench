@@ -51,6 +51,10 @@ struct q35_forward {
   q35_loop loop;
   uint32_t capacity; // positions the attention caches hold
   uint32_t norm_flags;
+  // Prefill chunks of Q35_STAGED_ROWS rows or more take the matrix-unit
+  // kernels where the shapes fit. Off: every row keeps the row kernels' bits.
+  // The scratch requests are the same either way.
+  int matrix_prefill;
   int kv_q4; // NVFP4 attention caches (opt-in; head_dim 256)
 
   q35_matrix embed, head, loop_proj;

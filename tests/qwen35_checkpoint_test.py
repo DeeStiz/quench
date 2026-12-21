@@ -4,6 +4,7 @@ Run under the GPU guard with a trusted local model. Only the test expands
 weights. Temporary files live under build and are discarded on exit.
 """
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -43,7 +44,10 @@ def run(model, dump, vocab, prompts):
                               capacity=128, chunk=16)}]
     for i, ids in enumerate(prompts):
         commands.append(dict(ids=ids, max_tokens=16, dump=str(dump / str(i))))
+    # The row kernels: only they give packed and expanded weights the same bits.
+    # tests/qwen35_prefill_accuracy.py holds the matrix-unit route to them.
     result = subprocess.check_output(["build/qwen35_cli"], text=True,
+                                     env=dict(os.environ, QUENCH_QWEN35_PREFILL="rows"),
                                      input="".join(json.dumps(c) + "\n" for c in commands))
     opened, *runs = map(json.loads, result.splitlines())
     assert opened["opened"], opened

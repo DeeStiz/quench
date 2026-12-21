@@ -30,7 +30,13 @@ distance from float32 on the same contexts as the yardstick:
            logit gate constrains Quench;
   taps     each logical layer's prefill rows within TAP_RATIO times MLX BF16's error.
 
-Exact (Quench against Quench, no tolerance):
+Routes (--route, set for the engine through QUENCH_QWEN35_PREFILL): `rows` keeps
+prefill on the kernels of a decode step and must pass everything here. `matrix`
+sends chunks of 16 rows or more through the matrix units, whose rounding depends
+on the chunk, so its Quench-against-Quench bit comparisons are reported and not
+gated; the float32 gates apply to it unchanged.
+
+Exact (Quench against Quench, no tolerance; gated on the rows route):
   chunking   prefill as one chunk, token at a time and in split chunks give the same IDs
              and bit-identical logits;
   heads      restricted runs (tiny model block / allow lists at depth 2; the ACE
@@ -253,7 +259,9 @@ def check(args):
     prompts, vocab, hidden = ref["prompts"], ref["vocab"], ref["hidden"]
     failures, report = [], []
 
-    def record(entry, ok):
+    def record(entry, ok, exact=False):
+        if exact and args.route == "matrix":
+            entry["informational"], entry["bit_equal"], ok = True, bool(ok), True
         entry["pass"] = bool(ok)
         report.append(entry)
         print(json.dumps(entry), flush=True)
@@ -294,7 +302,8 @@ def check(args):
                 same = same_ids and np.array_equal(
                     logits_bits(out, f"{name}.{mode}.p{i}", vocab),
                     logits_bits(out, f"{name}.one_chunk.p{i}", vocab))
-                record({"check": f"{name}.chunking.{mode}.prompt{i}", "bit_identical": same}, same)
+                record({"check": f"{name}.chunking.{mode}.prompt{i}", "bit_identical": same}, same,
+                       exact=True)
         eq, eb = [s["err_q"] for s in steps], [s["err_b"] for s in steps]
         stats = {"median_q": float(np.median(eq)), "median_b": float(np.median(eb)),
                  "max_q": max(eq), "max_b": max(eb),
@@ -326,12 +335,12 @@ def check(args):
         ok = all(split[layer].shape[0] == rows and
                  np.array_equal(split[layer], pre[layer][-rows:]) for layer in layers)
         record({"check": f"{name}.taps.split_rows_bit_identical",
-                "rows": int(split[layers[0]].shape[0])}, ok)
+                "rows": int(split[layers[0]].shape[0])}, ok, exact=True)
         step = tap_rows(out, f"{name}.tapstep", t["step"])
         step_ref = tap_rows(out, f"{name}.tapstepref", t["step_prefill"])
         ok = all(step[layer].shape[0] == 1 and np.array_equal(step[layer][0], step_ref[layer][-1])
                  for layer in layers)
-        record({"check": f"{name}.taps.decode_step_bit_identical"}, ok)
+        record({"check": f"{name}.taps.decode_step_bit_identical"}, ok, exact=True)
         # The last layer's tap through the final norm and the tied head (CPU, float64 on
         # the BF16 values) against Quench's logits for that prefill.
         x = as_float(pre[layers[-1]][-1]).astype(np.float64)
@@ -394,7 +403,8 @@ def check(args):
         entry = {"check": f"heads.{key}", "ids": ids, "all_allowed": allowed_ids,
                  "plumbing_mismatches": plumb, "far_from_f32": far,
                  "steps_restriction_changed": changed, "argmax_ties": ties}
-        record(entry, allowed_ids and not plumb and not far)
+        record(entry, allowed_ids and not far)
+        record({"check": f"heads.{key}.plumbing"}, not plumb, exact=True)
     for stage in ("plan", "abc", "music"):
         keys = [k for k, h in got["heads"].items() if h.get("stage") == stage]
         if keys:
@@ -428,7 +438,10 @@ def main():
     c.add_argument("model")
     c.add_argument("out")
     c.add_argument("--ace-ref", default=os.environ.get("ACE_REF", str(Path.home() / "Worktrees/ace-music-ref")))
+    for command in (r, c):
+        command.add_argument("--route", choices=("rows", "matrix"), default="rows")
     args = parser.parse_args()
+    os.environ["QUENCH_QWEN35_PREFILL"] = args.route
     return run(args) if args.command == "run" else check(args)
 
 

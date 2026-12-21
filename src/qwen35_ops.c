@@ -48,6 +48,24 @@ static const qd_signature q35_signatures[] = {
     {"q35_linear_rows", 5, BIT(4), 0},
 };
 
+// Matrix-unit prefill kernels (src/staged.metal, src/qwen35_prefill.metal).
+// Slots 1-3 and 5-7 of the staged kernels are checkpoint tensors at any byte
+// offset.
+static const qd_signature q35_prefill_signatures[] = {
+    {"affine_staged_rows_q4", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_staged_rows_q8", 5, BIT(4), BIT(1) | BIT(2) | BIT(3)},
+    {"affine_staged_rows_q4_glu", 8, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
+    {"affine_staged_rows_q8_glu", 8, BIT(4),
+     BIT(1) | BIT(2) | BIT(3) | BIT(5) | BIT(6) | BIT(7)},
+    {"q35_attention_prefill", 4, BIT(3), 0},
+};
+static const char *const q35_prefill_kernel_names[] = {
+    "affine_staged_rows_q4", "affine_staged_rows_q8",
+    "affine_staged_rows_q4_glu", "affine_staged_rows_q8_glu",
+    "q35_attention_prefill",
+};
+
 static const char *const q35_kernels[] = {
     "q35_affine_embed",  "q35_affine_linear",
     "q35_embed",         "q35_rmsnorm",       "q35_add_rmsnorm",
@@ -64,8 +82,22 @@ static const char *const q35_kernels[] = {
 };
 
 int q35_ops_register(void) {
-  return qd_register_signatures(
-      q35_signatures, sizeof q35_signatures / sizeof *q35_signatures);
+  if (qd_register_signatures(q35_signatures,
+                             sizeof q35_signatures / sizeof *q35_signatures))
+    return -1;
+  return qd_register_signatures(q35_prefill_signatures,
+                                sizeof q35_prefill_signatures /
+                                    sizeof *q35_prefill_signatures);
+}
+
+const qd_signature *q35_prefill_table(uint32_t *count) {
+  *count = sizeof q35_prefill_signatures / sizeof *q35_prefill_signatures;
+  return q35_prefill_signatures;
+}
+
+const char *const *q35_prefill_kernels(uint32_t *count) {
+  *count = sizeof q35_prefill_kernel_names / sizeof *q35_prefill_kernel_names;
+  return q35_prefill_kernel_names;
 }
 
 const qd_signature *q35_ops_signatures(uint32_t *count) {
@@ -207,6 +239,48 @@ void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
     q35_op_linear(g, x, w.weight, y, K, N, M);
   else
     q35_matrix_range(g, x, w, y, K, N, M, w_row, y_row, y_col);
+}
+
+// Rows, shape and codes the staged tiles take.
+static int staged_fits(q35_matrix w, uint32_t K, uint32_t N, uint32_t M) {
+  return M >= Q35_STAGED_ROWS && (w.bits == 4 || w.bits == 8) && K % 64 == 0 &&
+         N % 64 == 0 && w.group >= 32 && w.group <= 128;
+}
+
+int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                      uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
+                      uint32_t y_col) {
+  if (!staged_fits(w, K, N, M))
+    return -1;
+  EMIT(g, w.bits == 8 ? "affine_staged_rows_q8" : "affine_staged_rows_q4",
+       B(x, w.weight, w.scales, w.biases, y), B(K, N, M, w.group, y_row, y_col),
+       N / 64, up(M, 64), 1, 128);
+  return 0;
+}
+
+int q35_glu_staged(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
+                   uint32_t y, uint32_t K, uint32_t N, uint32_t M) {
+  if (!staged_fits(gate, K, N, M) || upw.bits != gate.bits ||
+      upw.group != gate.group)
+    return -1;
+  EMIT(g,
+       gate.bits == 8 ? "affine_staged_rows_q8_glu" : "affine_staged_rows_q4_glu",
+       B(x, gate.weight, gate.scales, gate.biases, y, upw.weight, upw.scales,
+         upw.biases),
+       B(K, N, M, gate.group, N, 0), N / 64, up(M, 64), 1, 128);
+  return 0;
+}
+
+int q35_op_attention_prefill(q35_graph *g, uint32_t q, uint32_t k_cache,
+                             uint32_t v_cache, uint32_t out, uint32_t pos0,
+                             uint32_t rows, uint32_t cap, uint32_t heads,
+                             uint32_t kv_heads, uint32_t D, float scale) {
+  if (rows < Q35_STAGED_ROWS || D != 256)
+    return -1;
+  EMIT(g, "q35_attention_prefill", B(q, k_cache, v_cache, out),
+       B(pos0, rows, cap, heads, kv_heads, D, q35_f32_bits(scale), 0), heads,
+       up(rows, 64), 1, 256);
+  return 0;
 }
 
 void q35_op_rmsnorm(q35_graph *g, uint32_t x, uint32_t w, uint32_t out,

@@ -189,6 +189,19 @@ Tried and dropped in this pass:
 - **TG-staged 64-row bit-exact `q35_rows64` (`64×4` & `64×2`).** Passed 351/351 bit-exact checks, but lost on every `M = 1,024` shape in `qwen35_rows_test.py --bench` (`sabi.down` `36.17` / `78.21 ms` vs `20.13 ms` for zero-TGEM `q35_rows_impl`; `nemochonk.wo` `9.66` / `4.97 ms` vs `2.81 ms`) due to register pressure (`64×4`) or losing column reuse on `x` (`64×2`). Dropped; kept zero-TGEM `q35_rows_impl` with hoisted `gshift` and `BITS=4/8` specialization.
 - **Qwen3.5 NAX staged prefill + fused GLU + NAX FA2 `D=256` (`affine_staged_q4`/`affine_staged_q4_glu` + `q35_attention_prefill_nax_d256`).** Measured on `Qwen3.8-27B-4bit` 4,309-ID prefill: cut TTFT **4.56×** (`52.57 → 11.52 s`, `−78.1%`, zero extra scratch, `16/16` exact greedy IDs after 4K prefill), and `q35_attention_prefill_nax_d256` ran `7.73×–12.51×` faster (`52.81 → 4.24 ms` at `pos0 = 2048, rows = 2048`). Not landed by default because, as recorded on [December 19](#december-19-2026-affine-projection-routing), mixing NAX prefill tiles with `q35_affine_linear` breaks Qwen3.5's bit-identical whole-vs-split logit invariant (`make sabi-gpu-test`, `make qwen35-parity-test`, `make qwen35-checkpoint-test`; a 27-ID prompt also flipped token 114 of 128 on a near tie). Revisit only with an agreed change to that invariant or an opt-in prefill precision mode.
 
+## December 21, 2026: Qwen3.5 matrix-unit prefill
+
+The [cross-family pass](#december-21-2026-cross-family-host-pipelining-o1-copies-and-bit-exact-q35_affine_linear) held this back because whole and split prefill no longer share every bit. The owner then replaced that rule for the matrix route with an accuracy check. The limits were fixed before measuring: a forced step's own choice within 0.5 logit of the row kernels' best and in their top 5, and prompt-end KL at most 0.02.
+
+| Area | Result | Decision |
+| --- | --- | --- |
+| Speed | Fresh `quench-generate` processes on the 48 GiB M5 Max against a clean `01a6dbb` build, alternating, chunk 2,048, BF16 KV, `--no-autotune`, no thermal warning, swap flat. Median first ID: 0.8B 0.676 to 0.190 s and 4B 3.859 to 0.845 s (3,000 IDs, 4 pairs), Dust 6.184 to 5.953 s (3,000 IDs, 4 pairs), `Qwen3.8-27B-4bit` 36.44 to 7.81 s (4,309 IDs, 3 pairs), Sabi 18.45 to 4.42 s (1,500 IDs, 3 pairs). The first-ID ranges did not overlap except on Dust (6.04–6.32 against 5.84–6.08 s). Scratch and Metal allocation were unchanged. Decode kernels are the same: medians moved by at most 2.8% with overlapping ranges, except 0.8B, which read 8% faster. | Ship as the default from GPU family 10. |
+| Accuracy | `tests/qwen35_prefill_accuracy.py` forced the row kernels' greedy IDs through the matrix route, whole and in uneven chunks. Over 34 prompt cases and 1,024 forced steps, 12 choices changed, with a largest gap of 0.125 logit. The largest prompt-end KL was 0.0024, and 0.0093 at any step. | Pass. |
+| Synthetic checks | All 65 kernel cases held to float64, with the row kernels' error as the yardstick (`make qwen35-prefill-test`). On the tiny checkpoints both routes passed 97 of 97 checks against the float32 oracle, with similar median errors. | Pass. |
+| Row route | `QUENCH_QWEN35_PREFILL=rows` still gives bit-identical whole and split logits on all five checkpoints, and the 351 row-kernel cases, the packed-against-expanded checkpoint test, prefill cancellation and the chat server tests pass. | Keep as the switch and the reference. |
+
+Dust at 1,500 IDs measured the same on both routes (3.04 against 3.09 s over three alternating pairs). An accuracy run had shown 4.31 against 2.37 s, but it ran every row case first.
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.

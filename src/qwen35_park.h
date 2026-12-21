@@ -95,7 +95,7 @@ uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed);
 int q35_park_disk_key(const char *model_dir, const char *aux_dir,
                       const char *library_path, int kv_cache_q4,
                       uint32_t loop_depth, int loop_present, int loopres,
-                      uint32_t norm_flags, uint32_t capacity, uint32_t chunk,
+                      uint32_t norm_flags, int matrix_prefill, uint32_t capacity, uint32_t chunk,
                       uint8_t key[32]);
 int q35_park_disk_open(q35_park_store *st, const char *root, uint64_t budget,
                        const uint8_t key[32], char *err, size_t err_size);

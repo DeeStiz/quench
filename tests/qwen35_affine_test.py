@@ -1,5 +1,6 @@
 """Run inside the GPU guard. Compare full logits with expanded BF16 weights."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,6 +9,8 @@ import tempfile
 import mlx.core as mx
 
 mx.set_default_device(mx.cpu)
+# Packed and expanded weights share bits only on the row kernels.
+os.environ["QUENCH_QWEN35_PREFILL"] = "rows"
 
 
 def run(path, config, weights):

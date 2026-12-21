@@ -25,7 +25,7 @@ Use the same ID for chat. The [Qwen3.5 text chat](server-api.md#qwen35-text-chat
 
 The host test checks the manifest, negative cases, template IDs, dispatch parameters and planner. With [exclusive GPU approval and consumers paused](../AGENTS.md), run
 `quench-build gpu --consumers-paused -- make sabi-gpu-test`.
-The test compares all nine Metal routing sites with NumPy on one and three rows, compares four steps of full logits across two prefill schedules, and checks a temporary chat server. These tests do not establish full-model agreement with the publisher's BF16 implementation.
+The test compares all nine Metal routing sites with NumPy on one and three rows, compares four steps of full logits across two prefill schedules on the row kernels, checks that the [matrix-unit route](server-api.md#qwen35-prefill-route) gives the same IDs, and checks a temporary chat server. These tests do not establish full-model agreement with the publisher's BF16 implementation.
 
 ## Execution
 
