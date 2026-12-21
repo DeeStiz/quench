@@ -488,9 +488,29 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
   // Image rows are not ID addressable; a head restriction changes the saved
   // top ID and taps describe the last forward.
   e->reusing = q && q->reuse && !q->vision && !e->f.restricted && !e->f.tap_count;
+  uint32_t disk_mark = 0;
+  int use_disk = 0;
   if (e->reusing) {
     if (q35_park_resume(&e->park, stage_data, ids, count, r))
       return fail(e->f.error, sizeof e->f.error, "cannot allocate Qwen3.5 prompt snapshot");
+    if (!r->reused && q->early_mark && !split_count && e->park.disk.store &&
+        count > e->options.chunk) {
+      uint32_t limit = count - 1u < 12288u ? count - 1u : 12288u;
+      disk_mark = (limit / e->options.chunk) * e->options.chunk;
+      if (disk_mark && (!q->turn_mark || q->turn_mark >= disk_mark)) {
+        use_disk = 1;
+        double tp = now();
+        uint32_t got = q35_park_disk_resume(&e->park, stage_data, ids,
+                                            disk_mark, e->options.chunk);
+        if (got) {
+          r->reused = got;
+          if (got > r->shared)
+            r->shared = got;
+          r->reuse_source = QD_REUSE_PREFIX_DISK;
+        }
+        r->park_s += now() - tp;
+      }
+    }
     e->pos = r->reused;
   } else {
     q35_park_clear_live(&e->park);
@@ -525,8 +545,14 @@ static int prefill(q35_engine *e, const uint32_t *ids, uint32_t count,
     done += e->chunks[i];
     if (turn && done == turn)
       q35_park_save_turn(&e->park, stage_data, turn);
-    if (i + 1 < n && q && q->prefill_progress &&
-        q->prefill_progress(q->context, done, count)) {
+    int cancelled = i + 1 < n && q && q->prefill_progress &&
+                    q->prefill_progress(q->context, done, count);
+    if (!cancelled && use_disk && done == disk_mark) {
+      double tp = now();
+      q35_park_disk_save(&e->park, stage_data, ids, done, e->options.chunk);
+      r->park_s += now() - tp;
+    }
+    if (cancelled) {
       r->chunks = i + 1;
       r->chunk_seconds = e->chunk_s;
       q35_park_clear_live(&e->park);
@@ -930,6 +956,14 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
          "batched verification (use --mtp 0 or --copy-drafts)");
     return NULL;
   }
+  int disk = options->prefix_dir && *options->prefix_dir;
+  if (disk != !!options->prefix_bytes ||
+      (disk && (!options->park_count || !options->park_bytes || session || !metallib))) {
+    fail(error, error_size,
+         "Qwen3.5 disk prefix reuse requires a standalone engine, directory, "
+         "disk budget and host parking");
+    return NULL;
+  }
   q35_engine *e = calloc(1, sizeof *e);
   if (!e) {
     fail(error, error_size, "out of memory");
@@ -998,6 +1032,13 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     if (e->f.visit_count > Q35_MAX_VISITS)
       st = fail(e->f.error, sizeof e->f.error, "too many logical layers");
   }
+  uint8_t disk_key[32] = {0};
+  if (!st && disk &&
+      q35_park_disk_key(directory, metallib, e->f.kv_q4, depth, e->f.loop.loopres,
+                        e->f.norm_flags, e->options.capacity, e->options.chunk,
+                        disk_key))
+    st = fail(e->f.error, sizeof e->f.error,
+              "cannot identify files for Qwen3.5 disk prefix reuse");
   if (!st && q35_ops_register())
     st = fail(e->f.error, sizeof e->f.error, "cannot register Qwen3.5 kernels");
   if (!st && session) {
@@ -1020,6 +1061,22 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     return NULL;
   }
   e->bind_s = now() - t0;
+  if (disk) {
+    uint8_t check[32];
+    if (q35_park_disk_key(directory, metallib, e->f.kv_q4, depth, e->f.loop.loopres,
+                          e->f.norm_flags, e->options.capacity, e->options.chunk,
+                          check) ||
+        memcmp(check, disk_key, sizeof check)) {
+      fail(error, error_size, "cannot establish a stable Qwen3.5 prefix cache");
+      q35_close((qd_adapter *)e);
+      return NULL;
+    }
+    if (q35_park_disk_open(&e->park, options->prefix_dir, options->prefix_bytes,
+                           disk_key, error, error_size)) {
+      q35_close((qd_adapter *)e);
+      return NULL;
+    }
+  }
   // The whole chunk's graph, built and not run, takes the scratch every later
   // graph runs in (src/scratch_pool.h).
   if (q35_forward_prime(&e->f, e->options.chunk, e->ops, Q35_MAX_OPS)) {

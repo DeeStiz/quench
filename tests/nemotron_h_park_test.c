@@ -3,9 +3,31 @@
 #include "../src/park_shed.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_store(const char *root, const char *sub) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char fp[768];
+      snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+      unlink(fp);
+    }
+    closedir(d);
+    rmdir(path);
+  }
+  rmdir(root);
+}
 
 static void *g_bufs[64];
 static void *mock_data(unsigned idx) { return g_bufs[idx]; }
@@ -93,6 +115,54 @@ int main(void) {
   assert(nh_park_shed(&st, QD_SHED_CRITICAL, &freed) == 0 && !freed);
 
   nh_park_free(&st);
+
+  // Disk persistence: aligned cold prompt prefix round-trip across stores,
+  // excluding logits/token bytes and validating chunk alignment + namespace.
+  char tmpl[] = "/tmp/quench_nh_disk_XXXXXX";
+  assert(mkdtemp(tmpl) != NULL);
+  assert(chmod(tmpl, 0700) == 0);
+  uint8_t key[32];
+  qp_namespace_hash("nemotron_h", "test", "bf16", 1, key);
+  char derr[160] = "";
+  nh_park_init(&st, &cfg, &ph, cap, rb, 1, 1ull << 20);
+  assert(nh_park_disk_open(&st, tmpl, 1ull << 20, key, derr, sizeof derr) == 0);
+  memset(g_bufs[ph.layers[0].conv_state], 0x55, conv_sz);
+  memset(g_bufs[ph.layers[0].ssm_state], 0x66, ssm_sz);
+  memset(g_bufs[ph.layers[1].k_cache], 0x77, kv_sz);
+  memset(g_bufs[ph.layers[1].v_cache], 0x88, kv_sz);
+  memset(g_bufs[ph.logits], 0xee, (size_t)cfg.vocab * 2u);
+  *(uint32_t *)g_bufs[ph.token] = 99;
+  uint32_t dp[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+  // Misaligned length (3 for chunk 4) is ignored.
+  nh_park_disk_save(&st, mock_data, dp, 3, 4);
+  nh_park_disk_save(&st, mock_data, dp, 4, 4);
+  nh_park_free(&st);
+
+  memset(g_bufs[ph.layers[0].conv_state], 0, conv_sz);
+  memset(g_bufs[ph.layers[0].ssm_state], 0, ssm_sz);
+  memset(g_bufs[ph.layers[1].k_cache], 0, kv_sz);
+  memset(g_bufs[ph.layers[1].v_cache], 0, kv_sz);
+  memset(g_bufs[ph.logits], 0xaa, (size_t)cfg.vocab * 2u);
+  *(uint32_t *)g_bufs[ph.token] = 42;
+  nh_park_init(&st, &cfg, &ph, cap, rb, 1, 1ull << 20);
+  assert(nh_park_disk_open(&st, tmpl, 1ull << 20, key, derr, sizeof derr) == 0);
+  assert(nh_park_disk_resume(&st, mock_data, dp, 3, 4) == 0);
+  assert(nh_park_disk_resume(&st, mock_data, dp, 7, 4) == 4);
+  assert(((uint8_t *)g_bufs[ph.layers[0].conv_state])[0] == 0x55);
+  assert(((uint8_t *)g_bufs[ph.layers[0].ssm_state])[0] == 0x66);
+  assert(((uint8_t *)g_bufs[ph.layers[1].k_cache])[0] == 0x77);
+  assert(((uint8_t *)g_bufs[ph.layers[1].v_cache])[0] == 0x88);
+  assert(((uint8_t *)g_bufs[ph.logits])[0] == 0xaa);
+  assert(*(uint32_t *)g_bufs[ph.token] == 42);
+  // Different namespace misses cleanly.
+  uint8_t bad_key[32];
+  qp_namespace_hash("nemotron_h", "test", "nvfp4", 1, bad_key);
+  memcpy(st.disk_key, bad_key, sizeof bad_key);
+  assert(nh_park_disk_resume(&st, mock_data, dp, 7, 4) == 0);
+  nh_park_free(&st);
+
+  rm_store(tmpl, "nemotron_h-v1");
+
   for (unsigned i = 1; i < id; ++i) free(g_bufs[i]);
   puts("nemotron_h_park_test: all checks passed");
   return 0;

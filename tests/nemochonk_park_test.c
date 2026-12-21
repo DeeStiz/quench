@@ -5,9 +5,31 @@
 #include "../src/park_shed.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_store(const char *root, const char *sub) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char fp[768];
+      snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+      unlink(fp);
+    }
+    closedir(d);
+    rmdir(path);
+  }
+  rmdir(root);
+}
 
 enum { CAP = 8, BUFS = 11 };
 static nk_forward f;
@@ -227,6 +249,44 @@ int main(void) {
   assert(!r.reused && !r.parked && !r.park_s);
   nk_park_free(&park);
   nk_prefix_clear(&live);
+
+  // Disk persistence: aligned cold prompt prefix round-trip across stores,
+  // excluding logits/token bytes and validating chunk alignment + namespace.
+  char tmpl[] = "/tmp/quench_nk_disk_XXXXXX";
+  assert(mkdtemp(tmpl) != NULL);
+  assert(chmod(tmpl, 0700) == 0);
+  uint8_t key[32];
+  qp_namespace_hash("mistral5", "test", "bf16", 1, key);
+  char derr[160] = "";
+  nk_park_init(&park, 1, 1u << 20);
+  assert(nk_park_disk_open(&park, tmpl, 1u << 20, key, derr, sizeof derr) == 0);
+  paint_rolling(0x50);
+  memset(buffers[9], 0xee, sizes[9]);
+  *(uint32_t *)buffers[10] = 99;
+  paint_rows(0, 4, 0x60);
+  nk_park_disk_save(&park, &f, data, a, 3, 4);
+  nk_park_disk_save(&park, &f, data, a, 4, 4);
+  nk_park_free(&park);
+
+  paint_rolling(0);
+  memset(buffers[9], 0xaa, sizes[9]);
+  *(uint32_t *)buffers[10] = 42;
+  paint_rows(0, 4, 0);
+  nk_park_init(&park, 1, 1u << 20);
+  assert(nk_park_disk_open(&park, tmpl, 1u << 20, key, derr, sizeof derr) == 0);
+  assert(nk_park_disk_resume(&park, &f, data, a, 3, 4) == 0);
+  assert(nk_park_disk_resume(&park, &f, data, a, 7, 4) == 4);
+  for (unsigned i = 1; i <= 8; ++i)
+    if (i < 3 || i > 6)
+      assert(buffers[i][0] == (unsigned char)(0x50 + i));
+  assert(rows_are(0, 4, 0x60));
+  assert(buffers[9][0] == 0xaa && *(uint32_t *)buffers[10] == 42);
+  uint8_t bad_key[32];
+  qp_namespace_hash("mistral5", "test", "other", 1, bad_key);
+  memcpy(park.disk_key, bad_key, sizeof bad_key);
+  assert(nk_park_disk_resume(&park, &f, data, a, 7, 4) == 0);
+  nk_park_free(&park);
+  rm_store(tmpl, "nemochonk-v1");
 
   for (unsigned i = 1; i < BUFS; ++i)
     free(buffers[i]);

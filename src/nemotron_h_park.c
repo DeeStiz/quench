@@ -3,6 +3,7 @@
 #include "park_copy.h"
 #include "park_shed.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -23,10 +24,13 @@ static unsigned char *queue_copy(pc_batch *b, unsigned char *p, void *buf,
 }
 
 static void transfer_state(const nh_park_store *st, nh_stage_data_fn data_fn,
-                           unsigned char *p, uint32_t rows, int restore) {
+                           unsigned char *p, uint32_t rows, int restore,
+                           int include_head) {
   pc_batch b = {0};
-  p = queue_copy(&b, p, data_fn(st->handles.logits), (size_t)st->cfg.vocab * 2, restore);
-  p = queue_copy(&b, p, data_fn(st->handles.token), sizeof(uint32_t), restore);
+  if (include_head) {
+    p = queue_copy(&b, p, data_fn(st->handles.logits), (size_t)st->cfg.vocab * 2, restore);
+    p = queue_copy(&b, p, data_fn(st->handles.token), sizeof(uint32_t), restore);
+  }
   for (uint32_t l = 0; l < st->cfg.layers; ++l) {
     const nh_park_layer *a = &st->handles.layers[l];
     if (st->cfg.kind[l] == 'M') {
@@ -81,7 +85,7 @@ static void park_live(nh_park_store *st, nh_stage_data_fn data_fn) {
     h->length = h->prompt = 0;
     return;
   }
-  transfer_state(st, data_fn, h->packed, h->length, 0);
+  transfer_state(st, data_fn, h->packed, h->length, 0, 1);
   h->bytes = bytes;
   st->parked_bytes += bytes;
   st->parked[st->parked_count++] = *h;
@@ -121,6 +125,7 @@ void nh_park_init(nh_park_store *st, const nh_config *cfg,
 }
 
 void nh_park_free(nh_park_store *st) {
+  nh_park_disk_close(st);
   discard(&st->live);
   for (uint32_t i = 0; i < st->parked_count; ++i)
     discard(&st->parked[i]);
@@ -158,7 +163,7 @@ int nh_park_resume(nh_park_store *st, nh_stage_data_fn data_fn,
     if (saved.length) {
       discard(h);
       *h = saved;
-      transfer_state(st, data_fn, h->packed, h->length, 1);
+      transfer_state(st, data_fn, h->packed, h->length, 1, 1);
       free(h->packed);
       h->packed = NULL;
       r->reuse_source = QD_REUSE_PARKED;
@@ -170,7 +175,7 @@ int nh_park_resume(nh_park_store *st, nh_stage_data_fn data_fn,
                                          : QD_REUSE_SNAPSHOT;
   }
   if (best && best < h->length)
-    transfer_state(st, data_fn, h->mark, 0, 1);
+    transfer_state(st, data_fn, h->mark, 0, 1, 1);
   if (!h->ids)
     h->ids = malloc((size_t)st->capacity * sizeof(uint32_t));
   if (!h->mark)
@@ -187,7 +192,7 @@ void nh_park_save_prompt(nh_park_store *st, nh_stage_data_fn data_fn,
                          const uint32_t *ids, uint32_t count, uint32_t reused) {
   memcpy(st->live.ids, ids, count * sizeof *ids);
   if (st->live.prompt != count || reused != count)
-    transfer_state(st, data_fn, st->live.mark, 0, 0);
+    transfer_state(st, data_fn, st->live.mark, 0, 0, 1);
   st->live.prompt = st->live.length = count;
 }
 
@@ -217,4 +222,79 @@ uint32_t nh_park_shed(nh_park_store *st, int level, uint64_t *freed) {
   if (freed)
     *freed = released;
   return k;
+}
+
+static size_t disk_payload_bytes(const nh_park_store *st, uint32_t len) {
+  size_t head = (size_t)st->cfg.vocab * 2u + sizeof(uint32_t);
+  size_t body = st->rolling_bytes - head;
+  return (size_t)len * sizeof(uint32_t) + body + st->kv_bytes_per_row * len;
+}
+
+int nh_park_disk_key(const char *model_dir, const char *library_path,
+                     int kv_cache_q4, uint32_t capacity, uint32_t chunk,
+                     uint8_t key[32]) {
+  return qp_model_namespace_hash("nemotron_h", kv_cache_q4 ? "nvfp4" : "bf16",
+                                 1, model_dir, NULL, library_path, capacity,
+                                 chunk, key);
+}
+
+int nh_park_disk_open(nh_park_store *st, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size) {
+  if (!st || !key)
+    return -1;
+  if (qp_private_open(&st->disk, root, "nemotron_h-v1", budget, err, err_size))
+    return -1;
+  memcpy(st->disk_key, key, sizeof st->disk_key);
+  return 0;
+}
+
+void nh_park_disk_close(nh_park_store *st) {
+  if (!st)
+    return;
+  qp_private_close(&st->disk);
+}
+
+void nh_park_disk_save(nh_park_store *st, nh_stage_data_fn data_fn,
+                       const uint32_t *ids, uint32_t len, uint32_t chunk) {
+  if (!st || !st->disk.store || !ids || !len || !chunk || (len % chunk) ||
+      len > st->capacity)
+    return;
+  size_t id_bytes = (size_t)len * sizeof(uint32_t);
+  size_t total = disk_payload_bytes(st, len);
+  if (total > st->park_bytes)
+    return;
+  unsigned char *buf = malloc(total);
+  if (!buf)
+    return;
+  memcpy(buf, ids, id_bytes);
+  transfer_state(st, data_fn, buf + id_bytes, len, 0, 0);
+  char err[160] = "";
+  if (qp_store_put(st->disk.store, st->disk_key, ids, len, buf, total, err,
+                   sizeof err) < 0)
+    fprintf(stderr, "Nemotron-H prefix write failed: %s\n", err);
+  free(buf);
+}
+
+uint32_t nh_park_disk_resume(nh_park_store *st, nh_stage_data_fn data_fn,
+                             const uint32_t *ids, uint32_t limit,
+                             uint32_t chunk) {
+  uint32_t n = 0;
+  if (!st || !st->disk.store || !ids || !limit || !chunk ||
+      qp_store_find_prefix(st->disk.store, st->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit || n > st->capacity || (n % chunk))
+    return 0;
+  size_t id_bytes = (size_t)n * sizeof(uint32_t);
+  size_t total = disk_payload_bytes(st, n);
+  if (total > st->park_bytes)
+    return 0;
+  unsigned char *buf = malloc(total);
+  if (!buf)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(st->disk.store, st->disk_key, ids, n, buf, total, &got) == 1 &&
+           got == total && !memcmp(buf, ids, id_bytes);
+  if (ok)
+    transfer_state(st, data_fn, buf + id_bytes, n, 1, 0);
+  free(buf);
+  return ok ? n : 0;
 }

@@ -4,6 +4,7 @@
 #include "park_copy.h"
 #include "park_shed.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -106,6 +107,7 @@ void nk_park_init(nk_park_store *s, uint32_t park_count, uint64_t park_bytes) {
 }
 
 void nk_park_free(nk_park_store *s) {
+  nk_park_disk_close(s);
   for (uint32_t i = 0; i < s->count; ++i)
     drop(&s->list[i]);
   *s = (nk_park_store){0};
@@ -172,4 +174,104 @@ uint32_t nk_park_shed(nk_park_store *s, int level, uint64_t *freed) {
   if (freed)
     *freed = released;
   return k;
+}
+
+static size_t disk_gdp_bytes(const nk_forward *f) {
+  size_t per = ncg_state_bytes(&f->d.gdp) + ncg_conv_bytes(&f->d.gdp), bytes = 0;
+  for (uint32_t i = 0; i < f->blocks; ++i)
+    if (f->block[i].mixer == NCR_MIX_GDP)
+      bytes += per;
+  return bytes;
+}
+
+static void transfer_gdp(const nk_forward *f, nk_data_fn data, unsigned char *p,
+                         int restore) {
+  size_t st = ncg_state_bytes(&f->d.gdp), cv = ncg_conv_bytes(&f->d.gdp);
+  pc_batch b = {0};
+  for (uint32_t i = 0; i < f->blocks; ++i) {
+    const nk_block *k = &f->block[i];
+    if (k->mixer != NCR_MIX_GDP)
+      continue;
+    p = queue(&b, p, data(k->gdp_cache.state), st, restore);
+    p = queue(&b, p, data(k->gdp_cache.conv), cv, restore);
+  }
+  pc_run(&b);
+  pc_free(&b);
+}
+
+static size_t disk_payload_bytes(const nk_forward *f, uint32_t len) {
+  size_t head = (size_t)f->vocab * 2u + sizeof(uint32_t);
+  return (size_t)len * sizeof(uint32_t) + nk_park_state_bytes(f, len) - head;
+}
+
+int nk_park_disk_key(const char *model_dir, const char *library_path,
+                     uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
+  return qp_model_namespace_hash("mistral5", "bf16", 1, model_dir, NULL,
+                                 library_path, capacity, chunk, key);
+}
+
+int nk_park_disk_open(nk_park_store *s, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size) {
+  if (!s || !key)
+    return -1;
+  if (qp_private_open(&s->disk, root, "nemochonk-v1", budget, err, err_size))
+    return -1;
+  memcpy(s->disk_key, key, sizeof s->disk_key);
+  return 0;
+}
+
+void nk_park_disk_close(nk_park_store *s) {
+  if (!s)
+    return;
+  qp_private_close(&s->disk);
+}
+
+void nk_park_disk_save(nk_park_store *s, const nk_forward *f, nk_data_fn data,
+                       const uint32_t *ids, uint32_t len, uint32_t chunk) {
+  if (!s || !s->disk.store || !f || !ids || !len || !chunk || (len % chunk) ||
+      len > f->capacity)
+    return;
+  size_t id_bytes = (size_t)len * sizeof(uint32_t);
+  size_t gdp_bytes = disk_gdp_bytes(f);
+  size_t total = disk_payload_bytes(f, len);
+  if (total > s->park_bytes)
+    return;
+  unsigned char *buf = malloc(total);
+  if (!buf)
+    return;
+  memcpy(buf, ids, id_bytes);
+  transfer_gdp(f, data, buf + id_bytes, 0);
+  transfer(f, data, buf + id_bytes + gdp_bytes, len, 0);
+  char err[160] = "";
+  if (qp_store_put(s->disk.store, s->disk_key, ids, len, buf, total, err,
+                   sizeof err) < 0)
+    fprintf(stderr, "NemoChonk prefix write failed: %s\n", err);
+  free(buf);
+}
+
+uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
+                             nk_data_fn data, const uint32_t *ids,
+                             uint32_t limit, uint32_t chunk) {
+  uint32_t n = 0;
+  if (!s || !s->disk.store || !f || !ids || !limit || !chunk ||
+      qp_store_find_prefix(s->disk.store, s->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit || n > f->capacity || (n % chunk))
+    return 0;
+  size_t id_bytes = (size_t)n * sizeof(uint32_t);
+  size_t gdp_bytes = disk_gdp_bytes(f);
+  size_t total = disk_payload_bytes(f, n);
+  if (total > s->park_bytes)
+    return 0;
+  unsigned char *buf = malloc(total);
+  if (!buf)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(s->disk.store, s->disk_key, ids, n, buf, total, &got) == 1 &&
+           got == total && !memcmp(buf, ids, id_bytes);
+  if (ok) {
+    transfer_gdp(f, data, buf + id_bytes, 1);
+    transfer(f, data, buf + id_bytes + gdp_bytes, n, 1);
+  }
+  free(buf);
+  return ok ? n : 0;
 }

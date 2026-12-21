@@ -5,6 +5,7 @@
 
 #include "engine.h"
 #include "nemotron_h.h"
+#include "park_store.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -40,6 +41,8 @@ typedef struct {
   size_t rolling_bytes, kv_bytes_per_row, parked_bytes;
   uint32_t parked_count;
   nh_history live, parked[NH_PARK_MAX];
+  qp_private_store disk;
+  uint8_t disk_key[32];
 } nh_park_store;
 
 void nh_park_init(nh_park_store *st, const nh_config *cfg,
@@ -57,5 +60,22 @@ void nh_park_push_live(nh_park_store *st, uint32_t id);
 // Memory pressure (park_shed.h): drop least recent parked conversations,
 // never the live one. Returns how many; *freed gets the host bytes released.
 uint32_t nh_park_shed(nh_park_store *st, int level, uint64_t *freed);
+
+// Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
+int nh_park_disk_key(const char *model_dir, const char *library_path,
+                     int kv_cache_q4, uint32_t capacity, uint32_t chunk,
+                     uint8_t key[32]);
+int nh_park_disk_open(nh_park_store *st, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size);
+void nh_park_disk_close(nh_park_store *st);
+// Persist aligned cold prompt prefix [0, len) (conv/ssm + attention KV only;
+// logits and token IDs are never written).
+void nh_park_disk_save(nh_park_store *st, nh_stage_data_fn data_fn,
+                       const uint32_t *ids, uint32_t len, uint32_t chunk);
+// Restore the longest chunk-aligned stored prefix <= limit into live buffers.
+// Returns restored prefix length (0 on miss or validation failure).
+uint32_t nh_park_disk_resume(nh_park_store *st, nh_stage_data_fn data_fn,
+                             const uint32_t *ids, uint32_t limit,
+                             uint32_t chunk);
 
 #endif

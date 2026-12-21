@@ -831,8 +831,8 @@ static int reopen(server *s) {
                          .prewarm = 1,
                          .overlap = pol->overlap,
                          .park_count = s->cfg->park,
-                         .glimmer_prefix_dir = m->glimmer_prefix_dir,
-                         .glimmer_prefix_bytes = m->glimmer_prefix_bytes,
+                         .prefix_dir = m->park_dir ? m->park_dir : m->glimmer_prefix_dir,
+                         .prefix_bytes = m->park_dir ? m->park_disk_bytes : m->glimmer_prefix_bytes,
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
@@ -2197,7 +2197,7 @@ static int usage_exit(const char *message) {
           "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
           "[--model-name NAME] [--models-dir DIR] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--embedding-model [NAME=]FILE] [--embedding-lane-lib PATH] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
           "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--defer-opencode-background] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--glimmer-prefix-dir DIR --glimmer-prefix-gib GIB] [--keep-warm S] "
+          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--defer-opencode-background] [--early-prefix-mark] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--park-dir DIR --park-disk-gib GIB] [--glimmer-prefix-dir DIR --glimmer-prefix-gib GIB] [--keep-warm S] "
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
@@ -2388,8 +2388,8 @@ int main(int argc, char **argv) {
            sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
            "stages.metallib");
   cfg.metallib = metallib;
-  const char *prefix_dir = NULL;
-  uint64_t prefix_bytes = 0;
+  const char *prefix_dir = NULL, *park_dir = NULL;
+  uint64_t prefix_bytes = 0, park_disk_bytes = 0;
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
@@ -2592,6 +2592,16 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--api-key-file")) {
       if (!(cfg.key = read_key(value)))
         return usage_exit("cannot read the API key file");
+    } else if (!strcmp(a, "--park-dir")) {
+      if (park_dir || value[0] != '/' || !value[1])
+        return usage_exit("--park-dir takes one absolute directory");
+      park_dir = value;
+    } else if (!strcmp(a, "--park-disk-gib")) {
+      double gib;
+      if (park_disk_bytes || parse_real(value, 0, 0x1p34, &gib) ||
+          gib < 0x1p-30 || gib >= 0x1p34)
+        return usage_exit("invalid --park-disk-gib");
+      park_disk_bytes = (uint64_t)(gib * (1ull << 30));
     } else if (!strcmp(a, "--glimmer-prefix-dir")) {
       if (prefix_dir || value[0] != '/' || !value[1])
         return usage_exit("--glimmer-prefix-dir takes one absolute directory");
@@ -2774,6 +2784,31 @@ int main(int argc, char **argv) {
   }
   // An operator must explicitly opt in. Never apply the disk setting
   // to a model that appears later via directory discovery.
+  if ((prefix_dir || prefix_bytes) && (park_dir || park_disk_bytes))
+    return usage_exit("use either --park-dir/--park-disk-gib or "
+                      "--glimmer-prefix-dir/--glimmer-prefix-gib, not both");
+  if (park_dir || park_disk_bytes) {
+    if (!park_dir || !park_disk_bytes || !cfg.park || !cfg.early_mark || !cfg.reuse)
+      return usage_exit("disk prefix cache requires --park-dir, --park-disk-gib, "
+                        "--early-prefix-mark, reuse and parking");
+    int found = 0;
+    for (uint32_t i = 0; i < cfg.model_count; ++i) {
+      model_slot *m = &cfg.models[i];
+      if (m->arch != QD_ARCH_NEMOTRON_H && m->arch != QD_ARCH_QWEN35 &&
+          m->arch != QD_ARCH_MISTRAL5 && m->arch != QD_ARCH_MUSE_GLIMMER)
+        continue;
+      if (m->cache.park_gib < 0x1p-30)
+        return usage_exit("disk prefix cache requires nonzero --park-gib");
+      m->park_dir = park_dir;
+      m->park_disk_bytes = park_disk_bytes;
+      found = 1;
+    }
+    if (!found)
+      return usage_exit("disk prefix cache requires a supported registered model");
+    if (!cfg.plan_only)
+      say("disk prefix cache enabled for supported registered models. "
+          "Prompt IDs and K/V are stored unencrypted.");
+  }
   if (prefix_dir || prefix_bytes) {
     if (!prefix_dir || !prefix_bytes || !cfg.park || !cfg.early_mark || !cfg.reuse)
       return usage_exit("Glimmer disk cache requires --glimmer-prefix-dir, "

@@ -4,6 +4,7 @@
 #include "park_copy.h"
 #include "park_shed.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -26,11 +27,14 @@ static unsigned char *queue(pc_batch *b, unsigned char *p, void *device, size_t 
 // The rolling state (always) and the first rows of every attention cache,
 // packed in visit order, to or from p.
 static void transfer_state(const q35_park_store *st, q35_stage_data_fn data_fn,
-                           unsigned char *p, uint32_t rows, int restore) {
+                           unsigned char *p, uint32_t rows, int restore,
+                           int include_head) {
   const q35_park_layout *l = &st->l;
   pc_batch b = {0};
-  p = queue(&b, p, data_fn(l->logits), (size_t)l->vocab * 2u, restore);
-  p = queue(&b, p, data_fn(l->token), sizeof(uint32_t), restore);
+  if (include_head) {
+    p = queue(&b, p, data_fn(l->logits), (size_t)l->vocab * 2u, restore);
+    p = queue(&b, p, data_fn(l->token), sizeof(uint32_t), restore);
+  }
   size_t stride = (size_t)l->capacity * l->kv_row_bytes, n = (size_t)rows * l->kv_row_bytes;
   for (uint32_t v = 0; v < l->visits; ++v) {
     const q35_park_state *s = &l->state[v];
@@ -90,7 +94,7 @@ static void park_live(q35_park_store *st, q35_stage_data_fn data_fn) {
     h->length = h->prompt = 0;
     return;
   }
-  transfer_state(st, data_fn, h->packed, h->length, 0);
+  transfer_state(st, data_fn, h->packed, h->length, 0, 1);
   if (!mark) {
     free(h->mark);
     h->mark = NULL;
@@ -141,6 +145,7 @@ void q35_park_init(q35_park_store *st, const q35_park_layout *layout,
 }
 
 void q35_park_free(q35_park_store *st) {
+  q35_park_disk_close(st);
   discard(&st->live);
   for (uint32_t i = 0; i < st->parked_count; ++i)
     discard(&st->parked[i]);
@@ -170,7 +175,7 @@ int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
     if (saved.length) {
       discard(h);
       *h = saved;
-      transfer_state(st, data_fn, h->packed, h->length, 1);
+      transfer_state(st, data_fn, h->packed, h->length, 1, 1);
       free(h->packed);
       h->packed = NULL;
       h->bytes = 0;
@@ -187,7 +192,7 @@ int q35_park_resume(q35_park_store *st, q35_stage_data_fn data_fn,
                                           : QD_REUSE_SNAPSHOT;
   }
   if (best && best < h->length)
-    transfer_state(st, data_fn, best == h->prompt ? h->mark : h->turn_mark, 0, 1);
+    transfer_state(st, data_fn, best == h->prompt ? h->mark : h->turn_mark, 0, 1, 1);
   if (best < h->length)
     h->length = best; // the live IDs past the resume point are stale
   if (best < h->prompt)
@@ -213,7 +218,7 @@ void q35_park_save_prompt(q35_park_store *st, q35_stage_data_fn data_fn,
     return;
   memcpy(h->ids, ids, (size_t)count * sizeof *ids);
   if (h->prompt != count || reused != count)
-    transfer_state(st, data_fn, h->mark, 0, 0);
+    transfer_state(st, data_fn, h->mark, 0, 0, 1);
   h->prompt = h->length = count;
 }
 
@@ -221,7 +226,7 @@ void q35_park_save_turn(q35_park_store *st, q35_stage_data_fn data_fn, uint32_t 
   q35_history *h = &st->live;
   if (!h->turn_mark && !(h->turn_mark = malloc(st->rolling_bytes)))
     return; // the turn mark is optional
-  transfer_state(st, data_fn, h->turn_mark, 0, 0);
+  transfer_state(st, data_fn, h->turn_mark, 0, 0, 1);
   h->turn = pos;
 }
 
@@ -252,4 +257,82 @@ uint32_t q35_park_shed(q35_park_store *st, int level, uint64_t *freed) {
   if (freed)
     *freed = released;
   return k;
+}
+
+static size_t disk_payload_bytes(const q35_park_store *st, uint32_t len) {
+  size_t head = (size_t)st->l.vocab * 2u + sizeof(uint32_t);
+  size_t body = st->rolling_bytes - head;
+  return (size_t)len * sizeof(uint32_t) + body + st->kv_bytes_per_row * len;
+}
+
+int q35_park_disk_key(const char *model_dir, const char *library_path,
+                      int kv_cache_q4, uint32_t loop_depth, int loopres,
+                      uint32_t norm_flags, uint32_t capacity, uint32_t chunk,
+                      uint8_t key[32]) {
+  char fmt[64];
+  snprintf(fmt, sizeof fmt, "%s-d%u-l%d-n%u", kv_cache_q4 ? "nvfp4" : "bf16",
+           loop_depth, loopres != 0, norm_flags);
+  return qp_model_namespace_hash("qwen3_5", fmt, 1, model_dir, NULL,
+                                 library_path, capacity, chunk, key);
+}
+
+int q35_park_disk_open(q35_park_store *st, const char *root, uint64_t budget,
+                       const uint8_t key[32], char *err, size_t err_size) {
+  if (!st || !key)
+    return -1;
+  if (qp_private_open(&st->disk, root, "qwen35-v1", budget, err, err_size))
+    return -1;
+  memcpy(st->disk_key, key, sizeof st->disk_key);
+  return 0;
+}
+
+void q35_park_disk_close(q35_park_store *st) {
+  if (!st)
+    return;
+  qp_private_close(&st->disk);
+}
+
+void q35_park_disk_save(q35_park_store *st, q35_stage_data_fn data_fn,
+                        const uint32_t *ids, uint32_t len, uint32_t chunk) {
+  if (!st || !st->disk.store || !ids || !len || !chunk || (len % chunk) ||
+      len > st->l.capacity)
+    return;
+  size_t id_bytes = (size_t)len * sizeof(uint32_t);
+  size_t total = disk_payload_bytes(st, len);
+  if (total > st->park_bytes)
+    return;
+  unsigned char *buf = malloc(total);
+  if (!buf)
+    return;
+  memcpy(buf, ids, id_bytes);
+  transfer_state(st, data_fn, buf + id_bytes, len, 0, 0);
+  char err[160] = "";
+  if (qp_store_put(st->disk.store, st->disk_key, ids, len, buf, total, err,
+                   sizeof err) < 0)
+    fprintf(stderr, "Qwen3.5 prefix write failed: %s\n", err);
+  free(buf);
+}
+
+uint32_t q35_park_disk_resume(q35_park_store *st, q35_stage_data_fn data_fn,
+                              const uint32_t *ids, uint32_t limit,
+                              uint32_t chunk) {
+  uint32_t n = 0;
+  if (!st || !st->disk.store || !ids || !limit || !chunk ||
+      qp_store_find_prefix(st->disk.store, st->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit || n > st->l.capacity || (n % chunk))
+    return 0;
+  size_t id_bytes = (size_t)n * sizeof(uint32_t);
+  size_t total = disk_payload_bytes(st, n);
+  if (total > st->park_bytes)
+    return 0;
+  unsigned char *buf = malloc(total);
+  if (!buf)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(st->disk.store, st->disk_key, ids, n, buf, total, &got) == 1 &&
+           got == total && !memcmp(buf, ids, id_bytes);
+  if (ok)
+    transfer_state(st, data_fn, buf + id_bytes, n, 1, 0);
+  free(buf);
+  return ok ? n : 0;
 }

@@ -4,9 +4,31 @@
 #include "../src/park_shed.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_store(const char *root, const char *sub) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char fp[768];
+      snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+      unlink(fp);
+    }
+    closedir(d);
+    rmdir(path);
+  }
+  rmdir(root);
+}
 
 static void *g_bufs[32];
 static void *mock_data(unsigned idx) { return g_bufs[idx]; }
@@ -232,6 +254,48 @@ int main(void) {
   r = resume(&st, c[1], 4);
   assert(!r.reused && st.live.length == 0);
   q35_park_free(&st);
+
+  // Disk persistence: aligned cold prompt prefix round-trip across stores,
+  // excluding logits/token bytes and validating chunk alignment + namespace.
+  char tmpl[] = "/tmp/quench_q35_disk_XXXXXX";
+  assert(mkdtemp(tmpl) != NULL);
+  assert(chmod(tmpl, 0700) == 0);
+  uint8_t key[32];
+  qp_namespace_hash("qwen3_5", "test", "bf16-d0-l0-n0", 1, key);
+  char derr[160] = "";
+  q35_park_init(&st, &L, 1, 1u << 20);
+  assert(q35_park_disk_open(&st, tmpl, 1u << 20, key, derr, sizeof derr) == 0);
+  fill_rolling(0x55);
+  memset(g_bufs[L.logits], 0xee, VOCAB * 2);
+  *(uint32_t *)g_bufs[L.token] = 99;
+  fill_rows(0, 4, 0x66);
+  uint32_t dp[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+  q35_park_disk_save(&st, mock_data, dp, 3, 4);
+  q35_park_disk_save(&st, mock_data, dp, 4, 4);
+  q35_park_free(&st);
+
+  fill_rolling(0);
+  memset(g_bufs[L.logits], 0xaa, VOCAB * 2);
+  *(uint32_t *)g_bufs[L.token] = 42;
+  fill_rows(0, 4, 0);
+  q35_park_init(&st, &L, 1, 1u << 20);
+  assert(q35_park_disk_open(&st, tmpl, 1u << 20, key, derr, sizeof derr) == 0);
+  assert(q35_park_disk_resume(&st, mock_data, dp, 3, 4) == 0);
+  assert(q35_park_disk_resume(&st, mock_data, dp, 7, 4) == 4);
+  for (uint32_t v = 0; v < L.visits; ++v)
+    if (L.state[v].kind == 'L') {
+      assert(((uint8_t *)g_bufs[L.state[v].a])[0] == 0x55);
+      assert(((uint8_t *)g_bufs[L.state[v].b])[0] == 0x56);
+    }
+  assert(rows_are(0, 4, 0x66));
+  assert(((uint8_t *)g_bufs[L.logits])[0] == 0xaa);
+  assert(*(uint32_t *)g_bufs[L.token] == 42);
+  uint8_t bad_key[32];
+  qp_namespace_hash("qwen3_5", "test", "nvfp4-d0-l0-n0", 1, bad_key);
+  memcpy(st.disk_key, bad_key, sizeof bad_key);
+  assert(q35_park_disk_resume(&st, mock_data, dp, 7, 4) == 0);
+  q35_park_free(&st);
+  rm_store(tmpl, "qwen35-v1");
 
   for (unsigned i = 1; i < id; ++i)
     free(g_bufs[i]);

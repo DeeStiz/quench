@@ -3,7 +3,7 @@
 ENGINE_SOURCES += src/nemochonk_park.c
 
 build/nemochonk_park_test: $(OBJ)/tests/nemochonk_park_test.o $(OBJ)/src/nemochonk_park.o \
-    $(OBJ)/src/nemochonk_prefix.o $(OBJ)/src/park_copy.o $(OBJ)/src/nemochonk_gdp.o \
+    $(OBJ)/src/nemochonk_prefix.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o $(OBJ)/src/nemochonk_gdp.o \
     $(OBJ)/src/qwen35_ops.o $(OBJ)/src/decode_graph.o
 	$(CC) $(LDFLAGS) $^ -lm -o $@
 
