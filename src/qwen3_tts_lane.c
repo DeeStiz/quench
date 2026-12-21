@@ -240,11 +240,32 @@ uint32_t qt_lane_split(const char *t, size_t max, size_t *start, size_t *len, ui
   return count;
 }
 
-int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **pcm,
-                       size_t *samples, uint32_t *rate, char *error, size_t size) {
-  *pcm = NULL;
-  *samples = 0;
-  *rate = l->config.sample_rate;
+typedef struct {
+  qt_lane_audio_fn cb;
+  void *ctx;
+  uint32_t rate;
+  int stopped;
+} stream_bridge;
+
+static int on_engine_audio(const float *pcm, size_t samples, void *ctx) {
+  stream_bridge *b = ctx;
+  if (b->cb(pcm, samples, b->rate, b->ctx)) {
+    b->stopped = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static int run_pieces(qt_lane *l, const char *text, const char *voice,
+                      qt_lane_audio_fn on_audio, void *ctx,
+                      float **pcm, size_t *samples, uint32_t *rate,
+                      char *error, size_t size) {
+  if (pcm)
+    *pcm = NULL;
+  if (samples)
+    *samples = 0;
+  if (rate)
+    *rate = l->config.sample_rate;
   size_t start[MAX_PIECES], len[MAX_PIECES];
   uint32_t pieces = qt_lane_split(text, PIECE_BYTES, start, len, MAX_PIECES);
   if (!pieces)
@@ -262,11 +283,17 @@ int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **
   pthread_mutex_lock(&l->mu);
   int rc = ensure_engine(l, error, size);
   const float *x = rc ? NULL : voice_xvector(l, voice, &rc, error, size);
-  float *out = NULL;
+  float *out = NULL, *silence = NULL;
   size_t total = 0, gap = (size_t)l->config.sample_rate * GAP_MS / 1000;
+  if (!rc && on_audio && pieces > 1 && gap) {
+    silence = calloc(gap, sizeof *silence);
+    if (!silence)
+      rc = fail(-1, error, size, "out of memory");
+  }
   char *piece = malloc(PIECE_BYTES + 1);
   if (!rc && !piece)
     rc = fail(-1, error, size, "out of memory");
+  stream_bridge bridge = {.cb = on_audio, .ctx = ctx, .rate = l->config.sample_rate};
   for (uint32_t i = 0; !rc && i < pieces; ++i) {
     memcpy(piece, text + start[i], len[i]);
     piece[len[i]] = 0;
@@ -274,6 +301,10 @@ int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **
       if (*c == '\n' || *c == '\r' || *c == '\t')
         *c = ' ';
     qt_request r = {.language = "auto", .xvector = x};
+    if (on_audio) {
+      r.on_audio = on_engine_audio;
+      r.ctx = &bridge;
+    }
     qt_engine_sampling(l->engine, &r.sampling);
     r.sampling.seed = l->seed++;
     qt_result res;
@@ -289,9 +320,21 @@ int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **
             i + 1, pieces, res.frames, res.prompt_s * 1e3, res.prefill_s * 1e3, res.talker_s * 1e3,
             res.frame_ms, res.busy_ms, res.encode_ms, res.max_frame_ms, res.codec_s * 1e3,
             res.first_audio_s * 1e3, res.total_s * 1e3, res.page_faults);
-    if (!res.stopped)
+    if (!bridge.stopped && !res.stopped)
       fprintf(stderr, "qwen3-tts: piece %u of %u reached its %u-frame cap without EOS; audio is cut\n",
               i + 1, pieces, res.frames);
+    if (on_audio) {
+      qt_result_free(&res);
+      if (bridge.stopped) {
+        rc = QT_LANE_STOPPED;
+        break;
+      }
+      if (i + 1 < pieces && silence && on_audio(silence, gap, bridge.rate, ctx)) {
+        rc = QT_LANE_STOPPED;
+        break;
+      }
+      continue;
+    }
     size_t add = res.samples + (i + 1 < pieces ? gap : 0);
     float *grown = realloc(out, (total + add) * sizeof *out);
     if (!grown) {
@@ -306,12 +349,28 @@ int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **
     qt_result_free(&res);
   }
   pthread_mutex_unlock(&l->mu);
+  free(silence);
   free(piece);
   if (rc) {
     free(out);
     return rc;
   }
-  *pcm = out;
-  *samples = total;
+  if (pcm)
+    *pcm = out;
+  if (samples)
+    *samples = total;
   return 0;
+}
+
+int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **pcm,
+                       size_t *samples, uint32_t *rate, char *error, size_t size) {
+  return run_pieces(l, text, voice, NULL, NULL, pcm, samples, rate, error, size);
+}
+
+int qt_lane_synthesize_stream(qt_lane *l, const char *text, const char *voice,
+                              qt_lane_audio_fn on_audio, void *ctx,
+                              char *error, size_t size) {
+  if (!l || !text || !on_audio)
+    return fail(QT_LANE_BAD_REQUEST, error, size, "invalid streaming TTS request");
+  return run_pieces(l, text, voice, on_audio, ctx, NULL, NULL, NULL, error, size);
 }

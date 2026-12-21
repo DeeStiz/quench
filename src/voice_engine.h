@@ -37,13 +37,20 @@ void qv_tts_result_free(qv_tts_result *out);
 // Supertonic. Other voices are NAME.wav beside it.
 qv_tts *qv_tts_open_voice(const char *model_dir, const char *voice_wav, char *error,
                           size_t err_size);
-enum { QV_TTS_NO_MEMORY = -2, QV_TTS_BAD_REQUEST = -3 };
+enum { QV_TTS_NO_MEMORY = -2, QV_TTS_BAD_REQUEST = -3, QV_TTS_STOPPED = -4 };
 // voice: a NAME.wav beside the default clip; NULL or a name without a file
 // gets the default.
 // 0, -1, QV_TTS_NO_MEMORY (the GPU engine does not fit now) or
 // QV_TTS_BAD_REQUEST (unknown voice or unusable text).
 int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
                                 qv_tts_result *out, char *error, size_t err_size);
+typedef int (*qv_tts_pcm_fn)(const uint8_t *pcm16le, size_t bytes,
+                             uint32_t sample_rate, void *ctx);
+// Stream signed 16-bit little-endian mono PCM chunks as synthesis progresses.
+// Returning non-zero from on_pcm stops synthesis early (QV_TTS_STOPPED).
+int qv_tts_synthesize_stream(qv_tts *t, const char *text, const char *voice,
+                             qv_tts_pcm_fn on_pcm, void *ctx,
+                             char *error, size_t err_size);
 const char *qv_tts_device(const qv_tts *t);       // "metal" or "cpu"
 const char *qv_tts_architecture(const qv_tts *t); // "qwen3_tts" or "supertonic2"
 uint64_t qv_tts_resident_bytes(qv_tts *t);        // Metal bytes held now
@@ -69,6 +76,9 @@ typedef struct {
                             size_t err_size);
   int (*tts_synthesize_voice_wav)(qv_tts *t, const char *text, const char *voice,
                                   qv_tts_result *out, char *error, size_t err_size);
+  int (*tts_synthesize_stream)(qv_tts *t, const char *text, const char *voice,
+                               qv_tts_pcm_fn on_pcm, void *ctx,
+                               char *error, size_t err_size);
   const char *(*tts_device)(const qv_tts *t);
   const char *(*tts_architecture)(const qv_tts *t);
   uint64_t (*tts_resident_bytes)(qv_tts *t);

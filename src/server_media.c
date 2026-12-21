@@ -418,6 +418,7 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
   *(void **)&api->asr_result_free = dlsym(h, "qv_asr_result_free");
   *(void **)&api->tts_open_voice = dlsym(h, "qv_tts_open_voice");
   *(void **)&api->tts_synthesize_voice_wav = dlsym(h, "qv_tts_synthesize_voice_wav");
+  *(void **)&api->tts_synthesize_stream = dlsym(h, "qv_tts_synthesize_stream");
   *(void **)&api->tts_device = dlsym(h, "qv_tts_device");
   *(void **)&api->tts_architecture = dlsym(h, "qv_tts_architecture");
   *(void **)&api->tts_resident_bytes = dlsym(h, "qv_tts_resident_bytes");

@@ -15,7 +15,7 @@ typedef struct qt_lane qt_lane;
 qt_lane *qt_lane_open(const char *directory, const char *voice_wav, char *error, size_t size);
 void qt_lane_close(qt_lane *l);
 
-enum { QT_LANE_NO_MEMORY = -2, QT_LANE_BAD_REQUEST = -3 };
+enum { QT_LANE_NO_MEMORY = -2, QT_LANE_BAD_REQUEST = -3, QT_LANE_STOPPED = -4 };
 // 24 kHz mono float PCM (malloc'ed) for text, in voice (a NAME, or NULL for
 // the default; a name with no NAME.wav also gets the default). 0;
 // QT_LANE_NO_MEMORY when the engine does not fit beside the process's other
@@ -23,6 +23,12 @@ enum { QT_LANE_NO_MEMORY = -2, QT_LANE_BAD_REQUEST = -3 };
 // clip that cannot be read or text with nothing to speak; -1 otherwise.
 int qt_lane_synthesize(qt_lane *l, const char *text, const char *voice, float **pcm,
                        size_t *samples, uint32_t *rate, char *error, size_t size);
+// Stream 24 kHz mono float PCM chunks as the codec thread produces them.
+// Returning non-zero from on_audio halts generation early (returns QT_LANE_STOPPED).
+typedef int (*qt_lane_audio_fn)(const float *pcm, size_t samples, uint32_t rate, void *ctx);
+int qt_lane_synthesize_stream(qt_lane *l, const char *text, const char *voice,
+                              qt_lane_audio_fn on_audio, void *ctx,
+                              char *error, size_t size);
 // Metal bytes the open engine needs (planned), and holds now (0 unloaded;
 // does not wait for a running request).
 uint64_t qt_lane_planned_bytes(const qt_lane *l);

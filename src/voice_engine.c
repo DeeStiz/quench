@@ -119,6 +119,24 @@ static size_t sanitize_ascii(const char *src, char *dst, size_t cap) {
   return out;
 }
 
+static void encode_pcm16le(const float *pcm, size_t samples, uint8_t *dst) {
+  for (size_t i = 0; i < samples; ++i) {
+    float s = pcm[i];
+    if (!isfinite(s))
+      s = 0.0f;
+    if (s > 1.0f)
+      s = 1.0f;
+    else if (s < -1.0f)
+      s = -1.0f;
+    long v = lrintf(s * 32767.0f);
+    if (v > 32767)
+      v = 32767;
+    if (v < -32768)
+      v = -32768;
+    put_u16le(dst + i * 2, (uint16_t)(int16_t)v);
+  }
+}
+
 static int encode_wav_pcm16(const float *pcm, size_t samples,
                             uint32_t sample_rate, uint8_t **out_data,
                             size_t *out_len) {
@@ -142,22 +160,7 @@ static int encode_wav_pcm16(const float *pcm, size_t samples,
   put_u16le(buf + 34, 16u);
   memcpy(buf + 36, "data", 4);
   put_u32le(buf + 40, data_bytes);
-  uint8_t *dst = buf + 44;
-  for (size_t i = 0; i < samples; ++i) {
-    float s = pcm[i];
-    if (!isfinite(s))
-      s = 0.0f;
-    if (s > 1.0f)
-      s = 1.0f;
-    else if (s < -1.0f)
-      s = -1.0f;
-    long v = lrintf(s * 32767.0f);
-    if (v > 32767)
-      v = 32767;
-    if (v < -32768)
-      v = -32768;
-    put_u16le(dst + i * 2, (uint16_t)(int16_t)v);
-  }
+  encode_pcm16le(pcm, samples, buf + 44);
   *out_data = buf;
   *out_len = total;
   return 0;
@@ -253,6 +256,69 @@ static int native_synthesize(qv_tts *t, const char *text, const char *voice,
 int qv_tts_synthesize_wav(qv_tts *t, const char *text, qv_tts_result *out,
                           char *error, size_t err_size) {
   return qv_tts_synthesize_voice_wav(t, text, NULL, out, error, err_size);
+}
+
+typedef struct {
+  qv_tts_pcm_fn cb;
+  void *ctx;
+  uint8_t *buf;
+  size_t cap;
+  int oom;
+} pcm_stream_bridge;
+
+static int on_native_pcm(const float *pcm, size_t samples, uint32_t rate, void *ctx) {
+  pcm_stream_bridge *b = ctx;
+  if (!samples)
+    return 0;
+  if (samples > SIZE_MAX / 2u) {
+    b->oom = 1;
+    return 1;
+  }
+  size_t bytes = samples * 2u;
+  if (bytes > b->cap) {
+    uint8_t *grown = realloc(b->buf, bytes);
+    if (!grown) {
+      b->oom = 1;
+      return 1;
+    }
+    b->buf = grown;
+    b->cap = bytes;
+  }
+  encode_pcm16le(pcm, samples, b->buf);
+  return b->cb(b->buf, bytes, rate, b->ctx);
+}
+
+int qv_tts_synthesize_stream(qv_tts *t, const char *text, const char *voice,
+                             qv_tts_pcm_fn on_pcm, void *ctx,
+                             char *error, size_t err_size) {
+  if (!t || !text || !on_pcm)
+    return set_error(error, err_size, "invalid streaming TTS request");
+  size_t raw_len = strlen(text);
+  if (!raw_len || raw_len > 8192)
+    return set_error(error, err_size, "input text must be 1..8192 bytes");
+  if (t->native) {
+    pcm_stream_bridge b = {.cb = on_pcm, .ctx = ctx};
+    int rc = qt_lane_synthesize_stream(t->native, text, voice, on_native_pcm,
+                                       &b, error, err_size);
+    free(b.buf);
+    if (b.oom)
+      return set_error(error, err_size, "out of memory");
+    if (rc == QT_LANE_NO_MEMORY)
+      return QV_TTS_NO_MEMORY;
+    if (rc == QT_LANE_BAD_REQUEST)
+      return QV_TTS_BAD_REQUEST;
+    if (rc == QT_LANE_STOPPED)
+      return QV_TTS_STOPPED;
+    return rc ? -1 : 0;
+  }
+  qv_tts_result res = {0};
+  int rc = qv_tts_synthesize_voice_wav(t, text, NULL, &res, error, err_size);
+  if (rc)
+    return rc;
+  if (res.wav_len > 44 && on_pcm(res.wav_data + 44, res.wav_len - 44, res.sample_rate, ctx))
+    rc = QV_TTS_STOPPED;
+  qv_tts_result_free(&res);
+  return rc;
 }
 
 int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
