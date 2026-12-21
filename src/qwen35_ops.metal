@@ -206,9 +206,19 @@ static inline void q35_attend_impl(
   uint per = D / 32u;
   float qv[8], acc[8];
   device const B *qr = q + (ulong(row) * heads + head) * D + lane * per;
-  for (uint i = 0; i < 8u; ++i) {
-    qv[i] = i < per ? float(qr[i]) * scale : 0.0f;
-    acc[i] = 0.0f;
+  if (Width == 256u) {
+    float4 q0 = float4(*(device const B4 *)(qr)) * scale;
+    float4 q1 = float4(*(device const B4 *)(qr + 4u)) * scale;
+    qv[0] = q0.x; qv[1] = q0.y; qv[2] = q0.z; qv[3] = q0.w;
+    qv[4] = q1.x; qv[5] = q1.y; qv[6] = q1.z; qv[7] = q1.w;
+#pragma clang loop unroll(full)
+    for (uint i = 0u; i < 8u; ++i)
+      acc[i] = 0.0f;
+  } else {
+    for (uint i = 0; i < 8u; ++i) {
+      qv[i] = i < per ? float(qr[i]) * scale : 0.0f;
+      acc[i] = 0.0f;
+    }
   }
   float m = -INFINITY, l = 0.0f;
   device const B *kb = k_cache + ulong(kv) * cap * D + lane * per;
@@ -216,15 +226,41 @@ static inline void q35_attend_impl(
   for (uint j = sg; j < keys; j += 8u) {
     device const B *kr = kb + ulong(j) * D;
     float s = 0.0f;
-    for (uint i = 0; i < per; ++i)
-      s = fma(qv[i], float(kr[i]), s);
+    if (Width == 256u) {
+      float4 k0 = float4(*(device const B4 *)(kr));
+      float4 k1 = float4(*(device const B4 *)(kr + 4u));
+      s = fma(qv[0], k0.x, s);
+      s = fma(qv[1], k0.y, s);
+      s = fma(qv[2], k0.z, s);
+      s = fma(qv[3], k0.w, s);
+      s = fma(qv[4], k1.x, s);
+      s = fma(qv[5], k1.y, s);
+      s = fma(qv[6], k1.z, s);
+      s = fma(qv[7], k1.w, s);
+    } else {
+      for (uint i = 0; i < per; ++i)
+        s = fma(qv[i], float(kr[i]), s);
+    }
     s = simd_sum(s);
     float nm = max(m, s);
     float f = exp(m - nm), e = exp(s - nm);
     l = l * f + e;
     device const B *vr = vb + ulong(j) * D;
-    for (uint i = 0; i < per; ++i)
-      acc[i] = acc[i] * f + e * float(vr[i]);
+    if (Width == 256u) {
+      float4 v0 = float4(*(device const B4 *)(vr));
+      float4 v1 = float4(*(device const B4 *)(vr + 4u));
+      acc[0] = acc[0] * f + e * v0.x;
+      acc[1] = acc[1] * f + e * v0.y;
+      acc[2] = acc[2] * f + e * v0.z;
+      acc[3] = acc[3] * f + e * v0.w;
+      acc[4] = acc[4] * f + e * v1.x;
+      acc[5] = acc[5] * f + e * v1.y;
+      acc[6] = acc[6] * f + e * v1.z;
+      acc[7] = acc[7] * f + e * v1.w;
+    } else {
+      for (uint i = 0; i < per; ++i)
+        acc[i] = acc[i] * f + e * float(vr[i]);
+    }
     m = nm;
   }
   if (!lane) {
@@ -446,11 +482,60 @@ kernel void q35_gdn_recur(device const B *conv, device const B *a,
   uint hv = g.x, hk = hv / (Hv / Hk), dv = g.y * 4u + sg;
   uint per = Dk / 32u;
   device float *st = state + (ulong(hv) * Dv + dv) * Dk + lane * per;
+  float decay_rate = exp(A_log[hv]);
+  float bias = float(dt_bias[hv]);
+  if (Dk == 128u && (xs & 3u) == 0u) {
+    float4 s = *(device const float4 *)st;
+    for (uint t = 0u; t < rows; ++t) {
+      device const B *row = conv + ulong(t) * xs;
+      float4 qv = float4(*(device const B4 *)(row + hk * 128u + lane * 4u));
+      float4 kv =
+          float4(*(device const B4 *)(row + (Hk + hk) * 128u + lane * 4u));
+      float qq = fma(qv.x, qv.x, 0.0f);
+      qq = fma(qv.y, qv.y, qq);
+      qq = fma(qv.z, qv.z, qq);
+      qq = fma(qv.w, qv.w, qq);
+      float kk = fma(kv.x, kv.x, 0.0f);
+      kk = fma(kv.y, kv.y, kk);
+      kk = fma(kv.z, kv.z, kk);
+      kk = fma(kv.w, kv.w, kk);
+      float qi = rsqrt(simd_sum(qq) * (1.0f / 128.0f) + eps);
+      float ki = rsqrt(simd_sum(kk) * (1.0f / 128.0f) + eps);
+      qv = float4(q35_bf(q_scale * q35_bf(qv.x * qi)),
+                  q35_bf(q_scale * q35_bf(qv.y * qi)),
+                  q35_bf(q_scale * q35_bf(qv.z * qi)),
+                  q35_bf(q_scale * q35_bf(qv.w * qi)));
+      kv = float4(q35_bf(k_scale * q35_bf(kv.x * ki)),
+                  q35_bf(k_scale * q35_bf(kv.y * ki)),
+                  q35_bf(k_scale * q35_bf(kv.z * ki)),
+                  q35_bf(k_scale * q35_bf(kv.w * ki)));
+      float sp =
+          q35_bf(q35_softplus(q35_bf(float(a[ulong(t) * Hv + hv]) + bias)));
+      float gate = exp(-decay_rate * sp);
+      float beta = q35_bf(q35_sigmoid(float(b[ulong(t) * Hv + hv])));
+      float v = float(row[2u * Hk * 128u + hv * Dv + dv]);
+      s *= gate;
+      float mem = fma(s.x, kv.x, 0.0f);
+      mem = fma(s.y, kv.y, mem);
+      mem = fma(s.z, kv.z, mem);
+      mem = fma(s.w, kv.w, mem);
+      mem = simd_sum(mem);
+      float delta = (v - mem) * beta;
+      s = fma(kv, float4(delta), s);
+      float o = fma(s.x, qv.x, 0.0f);
+      o = fma(s.y, qv.y, o);
+      o = fma(s.z, qv.z, o);
+      o = fma(s.w, qv.w, o);
+      o = simd_sum(o);
+      if (!lane)
+        y[(ulong(t) * Hv + hv) * Dv + dv] = B(o);
+    }
+    *(device float4 *)st = s;
+    return;
+  }
   float s[8];
   for (uint i = 0; i < 8u; ++i)
     s[i] = i < per ? st[i] : 0.0f;
-  float decay_rate = exp(A_log[hv]);
-  float bias = float(dt_bias[hv]);
   for (uint t = 0; t < rows; ++t) {
     device const B *row = conv + ulong(t) * xs;
     device const B *qr = row + hk * Dk + lane * per;
@@ -644,6 +729,134 @@ kernel void q35_affine_embed(device const uint *ids, device const uint *w,
   out[1] = hi;
 }
 
+// Compile-time row- and bit-width-specialized body for q35_affine_linear: keeps
+// accumulators in registers (eliminating thread-local stack spills on a0[8]/a1[8])
+// and hoists group shift and bit-width dispatch outside the K loop while
+// preserving the exact lane assignment, BF16 weight rounding, and FMA nesting.
+template <uint R, uint BITS>
+static inline void q35_affine_linear_impl(device const B *x,
+                                          device const uint *w,
+                                          device const B *scales,
+                                          device const B *biases, device B *y,
+                                          uint K, uint col0, bool has1,
+                                          uint row0, ulong row, uint y_row,
+                                          uint y_col, uint bits, uint group,
+                                          uint lane) {
+  uint gshift = ctz(group);
+  ulong row1 = row + (has1 ? ulong(K) : 0ul);
+  float a0[R], a1[R];
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < R; ++r) {
+    a0[r] = 0.0f;
+    a1[r] = 0.0f;
+  }
+  for (uint k = lane * 8u; k < K; k += 256u) {
+    float4 u0, u1, v0, v1;
+    if constexpr (BITS == 4u) {
+      ulong at0 = row + k, at1 = row1 + k;
+      float s0 = float(scales[at0 >> gshift]), b0 = float(biases[at0 >> gshift]);
+      float s1 = float(scales[at1 >> gshift]), b1 = float(biases[at1 >> gshift]);
+      uint w0 = w[at0 >> 3], w1 = w[at1 >> 3];
+      u0 = float4(B4(fma(float4(float(w0 & 15u), float((w0 >> 4) & 15u),
+                                float((w0 >> 8) & 15u), float((w0 >> 12) & 15u)),
+                         float4(s0), float4(b0))));
+      u1 = float4(B4(fma(float4(float((w0 >> 16) & 15u), float((w0 >> 20) & 15u),
+                                float((w0 >> 24) & 15u), float((w0 >> 28) & 15u)),
+                         float4(s0), float4(b0))));
+      v0 = float4(B4(fma(float4(float(w1 & 15u), float((w1 >> 4) & 15u),
+                                float((w1 >> 8) & 15u), float((w1 >> 12) & 15u)),
+                         float4(s1), float4(b1))));
+      v1 = float4(B4(fma(float4(float((w1 >> 16) & 15u), float((w1 >> 20) & 15u),
+                                float((w1 >> 24) & 15u), float((w1 >> 28) & 15u)),
+                         float4(s1), float4(b1))));
+    } else if constexpr (BITS == 8u) {
+      ulong at0 = row + k, at1 = row1 + k;
+      float s0 = float(scales[at0 >> gshift]), b0 = float(biases[at0 >> gshift]);
+      float s1 = float(scales[at1 >> gshift]), b1 = float(biases[at1 >> gshift]);
+      uint w0a = w[at0 >> 2], w0b = w[(at0 >> 2) + 1u];
+      uint w1a = w[at1 >> 2], w1b = w[(at1 >> 2) + 1u];
+      u0 = float4(B4(fma(float4(as_type<uchar4>(w0a)), float4(s0), float4(b0))));
+      u1 = float4(B4(fma(float4(as_type<uchar4>(w0b)), float4(s0), float4(b0))));
+      v0 = float4(B4(fma(float4(as_type<uchar4>(w1a)), float4(s1), float4(b1))));
+      v1 = float4(B4(fma(float4(as_type<uchar4>(w1b)), float4(s1), float4(b1))));
+    } else {
+      B4 lo, hi, lo1, hi1;
+      q35_unpack8(w, scales, biases, row + k, bits, group, lo, hi);
+      q35_unpack8(w, scales, biases, row1 + k, bits, group, lo1, hi1);
+      u0 = float4(lo);
+      u1 = float4(hi);
+      v0 = float4(lo1);
+      v1 = float4(hi1);
+    }
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < R; ++r) {
+      device const B *xr = x + ulong(row0 + r) * K + k;
+      float4 x0 = float4(*(device const B4 *)(xr));
+      float4 x1 = float4(*(device const B4 *)(xr + 4u));
+      a0[r] = fma(x0.x, u0.x, fma(x0.y, u0.y, fma(x0.z, u0.z, fma(x0.w, u0.w,
+              fma(x1.x, u1.x, fma(x1.y, u1.y, fma(x1.z, u1.z, fma(x1.w, u1.w, a0[r]))))))));
+      a1[r] = fma(x0.x, v0.x, fma(x0.y, v0.y, fma(x0.z, v0.z, fma(x0.w, v0.w,
+              fma(x1.x, v1.x, fma(x1.y, v1.y, fma(x1.z, v1.z, fma(x1.w, v1.w, a1[r]))))))));
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < R; ++r) {
+    float s0 = simd_sum(a0[r]), s1 = simd_sum(a1[r]);
+    if (!lane) {
+      device B *yr = y + ulong(row0 + r) * y_row + y_col;
+      yr[col0] = B(s0);
+      if (has1)
+        yr[col0 + 1u] = B(s1);
+    }
+  }
+}
+
+template <uint BITS>
+static inline void q35_affine_linear_dispatch(device const B *x,
+                                              device const uint *w,
+                                              device const B *scales,
+                                              device const B *biases,
+                                              device B *y, uint K, uint col0,
+                                              bool has1, uint row0, uint rows,
+                                              ulong row, uint y_row, uint y_col,
+                                              uint bits, uint group,
+                                              uint lane) {
+  switch (rows) {
+  case 1u:
+    q35_affine_linear_impl<1u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  case 2u:
+    q35_affine_linear_impl<2u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  case 3u:
+    q35_affine_linear_impl<3u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  case 4u:
+    q35_affine_linear_impl<4u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  case 5u:
+    q35_affine_linear_impl<5u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  case 6u:
+    q35_affine_linear_impl<6u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  case 7u:
+    q35_affine_linear_impl<7u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  default:
+    q35_affine_linear_impl<8u, BITS>(x, w, scales, biases, y, K, col0, has1,
+                                     row0, row, y_row, y_col, bits, group, lane);
+    break;
+  }
+}
+
 // Same row ranges, lane order and reductions as q35_linear_range.
 // p[6:8] are the code width and affine group size.
 kernel void q35_affine_linear(device const B *x, device const uint *w,
@@ -657,33 +870,19 @@ kernel void q35_affine_linear(device const B *x, device const uint *w,
     return;
   bool has1 = (col0 + 1u) < N;
   ulong row = ulong(p[3] + col0) * K;
-  float a0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  float a1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  for (uint k = lane * 8u; k < K; k += 256u) {
-    B4 lo, hi, lo1, hi1;
-    q35_unpack8(w, scales, biases, row + k, p[6], p[7], lo, hi);
-    q35_unpack8(w, scales, biases, row + (has1 ? K : 0) + k, p[6], p[7], lo1, hi1);
-    float4 u0 = float4(lo), u1 = float4(hi);
-    float4 v0 = float4(lo1), v1 = float4(hi1);
-    for (uint r = 0; r < rows; ++r) {
-      device const B *xr = x + ulong(row0 + r) * K + k;
-      float4 x0 = float4(*(device const B4 *)(xr));
-      float4 x1 = float4(*(device const B4 *)(xr + 4u));
-      a0[r] = fma(x0.x, u0.x, fma(x0.y, u0.y, fma(x0.z, u0.z, fma(x0.w, u0.w,
-              fma(x1.x, u1.x, fma(x1.y, u1.y, fma(x1.z, u1.z, fma(x1.w, u1.w, a0[r]))))))));
-      a1[r] = fma(x0.x, v0.x, fma(x0.y, v0.y, fma(x0.z, v0.z, fma(x0.w, v0.w,
-              fma(x1.x, v1.x, fma(x1.y, v1.y, fma(x1.z, v1.z, fma(x1.w, v1.w, a1[r]))))))));
-    }
-  }
-  for (uint r = 0; r < rows; ++r) {
-    float s0 = simd_sum(a0[r]), s1 = simd_sum(a1[r]);
-    if (!lane) {
-      device B *yr = y + ulong(row0 + r) * p[4] + p[5];
-      yr[col0] = B(s0);
-      if (has1)
-        yr[col0 + 1u] = B(s1);
-    }
-  }
+  uint bits = p[6], group = p[7];
+  if (bits == 4u)
+    q35_affine_linear_dispatch<4u>(x, w, scales, biases, y, K, col0, has1,
+                                   row0, rows, row, p[4], p[5], bits, group,
+                                   lane);
+  else if (bits == 8u)
+    q35_affine_linear_dispatch<8u>(x, w, scales, biases, y, K, col0, has1,
+                                   row0, rows, row, p[4], p[5], bits, group,
+                                   lane);
+  else
+    q35_affine_linear_dispatch<0u>(x, w, scales, biases, y, K, col0, has1,
+                                   row0, rows, row, p[4], p[5], bits, group,
+                                   lane);
 }
 
 // ---- Projections over many rows ---------------------------------------------
@@ -697,24 +896,32 @@ kernel void q35_affine_linear(device const B *x, device const uint *w,
 // p: K, N, M, w_row, y_row, y_col, bits, group (as q35_affine_linear).
 // Grid (ceil(N / (CS * SC)), ceil(M / (RS * SR)), 1), width 32 * SR * SC.
 template <uint BITS>
-static inline void q35_rows_weights(device const uint *w,
-                                    device const B *scales,
-                                    device const B *biases, ulong at,
-                                    uint group, thread float4 &u0,
-                                    thread float4 &u1) {
-  B4 lo, hi;
-  q35_unpack8(w, scales, biases, at, BITS, group, lo, hi);
-  u0 = float4(lo);
-  u1 = float4(hi);
-}
-
-template <>
-inline void q35_rows_weights<16>(device const uint *w, device const B *,
-                                 device const B *, ulong at, uint,
-                                 thread float4 &u0, thread float4 &u1) {
-  device const B *wr = (device const B *)w + at;
-  u0 = float4(*(device const B4 *)(wr));
-  u1 = float4(*(device const B4 *)(wr + 4u));
+static inline void q35_rows_unpack_b4(device const uint *w,
+                                      device const B *scales,
+                                      device const B *biases, ulong at,
+                                      uint gshift, thread B4 &lo,
+                                      thread B4 &hi) {
+  if constexpr (BITS == 4u) {
+    ulong index = at >> gshift;
+    float s = float(scales[index]), b = float(biases[index]);
+    uint word = w[at >> 3];
+    lo = B4(fma(float4(float(word & 15u), float((word >> 4) & 15u),
+                       float((word >> 8) & 15u), float((word >> 12) & 15u)),
+                float4(s), float4(b)));
+    hi = B4(fma(float4(float((word >> 16) & 15u), float((word >> 20) & 15u),
+                       float((word >> 24) & 15u), float((word >> 28) & 15u)),
+                float4(s), float4(b)));
+  } else if constexpr (BITS == 8u) {
+    ulong index = at >> gshift;
+    float s = float(scales[index]), b = float(biases[index]);
+    uint w0 = w[at >> 2], w1 = w[(at >> 2) + 1u];
+    lo = B4(fma(float4(as_type<uchar4>(w0)), float4(s), float4(b)));
+    hi = B4(fma(float4(as_type<uchar4>(w1)), float4(s), float4(b)));
+  } else {
+    device const B *wr = (device const B *)w + at;
+    lo = *(device const B4 *)(wr);
+    hi = *(device const B4 *)(wr + 4u);
+  }
 }
 
 template <uint BITS, uint RS, uint CS, uint SR, uint SC>
@@ -728,6 +935,7 @@ static inline void q35_rows_impl(device const B *x, device const uint *w,
   uint col0 = (g.x * SC + sg % SC) * CS;
   if (row0 >= M || col0 >= N)
     return;
+  uint gshift = BITS == 16u ? 0u : ctz(p[7]);
   // Tail rows and columns repeat the last real one and are not stored.
   ulong wrow[CS];
 #pragma clang loop unroll(full)
@@ -746,9 +954,12 @@ static inline void q35_rows_impl(device const B *x, device const uint *w,
   for (uint k = lane * 8u; k < K; k += 256u) {
     float4 u0[CS], u1[CS];
 #pragma clang loop unroll(full)
-    for (uint c = 0; c < CS; ++c)
-      q35_rows_weights<BITS>(w, scales, biases, wrow[c] + k, p[7], u0[c],
-                             u1[c]);
+    for (uint c = 0; c < CS; ++c) {
+      B4 lo, hi;
+      q35_rows_unpack_b4<BITS>(w, scales, biases, wrow[c] + k, gshift, lo, hi);
+      u0[c] = float4(lo);
+      u1[c] = float4(hi);
+    }
 #pragma clang loop unroll(full)
     for (uint r = 0; r < RS; ++r) {
       float4 x0 = float4(*(device const B4 *)(xr[r] + k));

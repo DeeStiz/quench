@@ -3,6 +3,7 @@
 // live in gemma4_moe.c + gemma4_moe.metal.
 #include "adapter.h"
 #include "checkpoint.h"
+#include "copy_draft.h"
 #include "gemma4_config.h"
 #include "gemma4_moe.h"
 #include "gemma4_park.h"
@@ -48,6 +49,7 @@ typedef struct {
   gemma4_moe_scratch moe;
   uint32_t cap, chunk, ends;
   uint32_t gram, limit, row, valid, written, saved_count, saved_token;
+  qd_copier copier;
   uint32_t *history;
   uint16_t *saved;
   uint32_t ids, x, hidden, q, k, v, qr, kr, vr, context, update, gate, up, last,
@@ -163,11 +165,8 @@ static int fused_geglu(const gemma *e, uint32_t m) {
   return 1;
 }
 
-static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
-                   uint32_t head, const qv_prompt *vision) {
-  const gemma4_config *c = &e->cfg;
-  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
-           HEADS = c->heads;
+static void stage_inputs(gemma *e, const uint32_t *ids, uint32_t pos,
+                         uint32_t m, const qv_prompt *vision) {
   if (pos + m > e->written)
     e->written = pos + m;
   uint32_t *local = stage_data(e->ids), *ends = stage_data(e->ends);
@@ -177,8 +176,7 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
   // leave the up buffer unused, so it holds the identity map, padded rows
   // included (unfused steps overwrite it).
   uint32_t rows = (m + 15u) & ~15u;
-  int fuse = fused_geglu(e, m);
-  if (fuse) {
+  if (fused_geglu(e, m)) {
     uint32_t *map = stage_data(e->up);
     for (uint32_t r = 0; r < rows; r++)
       map[r] = r;
@@ -195,6 +193,15 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
         ends[j - pos] = end;
     }
   }
+}
+
+static int build_forward(gemma *e, uint32_t pos, uint32_t m, uint32_t head,
+                         const qv_prompt *vision, uint32_t *out_count) {
+  const gemma4_config *c = &e->cfg;
+  uint32_t H = c->hidden, FF = c->ff, V = c->vocab, L = c->layers,
+           HEADS = c->heads;
+  uint32_t rows = (m + 15u) & ~15u;
+  int fuse = fused_geglu(e, m);
   q35_graph g = {.ops = e->ops,
                  .max = MAX_OPS,
                  .error = e->error,
@@ -301,7 +308,17 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
   }
   if (g.failed)
     return fail(e, "cannot build Gemma graph");
-  return qd_graph_cache_run(&e->cache, e->ops, g.count, &e->gpu_s, e->error,
+  *out_count = g.count;
+  return 0;
+}
+
+static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
+                   uint32_t head, const qv_prompt *vision) {
+  stage_inputs(e, ids, pos, m, vision);
+  uint32_t count = 0;
+  if (build_forward(e, pos, m, head, vision, &count))
+    return -1;
+  return qd_graph_cache_run(&e->cache, e->ops, count, &e->gpu_s, e->error,
                             sizeof e->error);
 }
 #undef NORM
@@ -401,27 +418,13 @@ static uint32_t prefix(gemma *e, const qd_engine_request *q,
   return live_n;
 }
 
-// Copy the continuation of the latest matching n-gram. The model scores
-// the actual token and all proposals in a single causal forward pass.
+// Copy the continuation of the latest matching suffix in O(1) via qd_copier.
+// The model scores the actual token and all proposals in one causal forward.
 static uint32_t propose(gemma *e, uint32_t n, uint32_t *block, uint32_t room) {
-  uint32_t gram = e->gram;
-  if (!gram || n <= gram || room < 2)
+  if (!e->gram || n <= e->gram || room < 2u)
     return 0;
-  uint32_t limit = e->limit;
-  if (limit >= room)
-    limit = room - 1;
-  if (limit >= e->chunk)
-    limit = e->chunk - 1;
-  const uint32_t *h = e->history;
-  for (uint32_t j = n - 1; j >= gram; --j) {
-    if (h[j - 1] != h[n - 1] || memcmp(h + j - gram, h + n - gram, gram * 4))
-      continue;
-    if (limit > n - j)
-      limit = n - j;
-    memcpy(block + 1, h + j, limit * 4);
-    return limit;
-  }
-  return 0;
+  uint32_t max_room = room < e->chunk ? room : e->chunk;
+  return qd_copy_propose(&e->copier, e->history, n, max_room, block + 1);
 }
 
 static int media_valid(const qd_engine_request *q, uint32_t hidden,
@@ -523,6 +526,13 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   int sample = 0;
   double start = now(), first = 0, gpu = 0, gpu_base = 0;
   uint32_t block[QD_ENGINE_COPY_LIMIT + 1] = {0}, drafts = 0, i = 0, id = 0;
+  e->copier.gram = e->gram;
+  e->copier.limit = e->limit;
+  e->copier.misses = e->copier.pause = 0;
+  int overlap = !stage_profiling();
+  int pre_ready = 0;
+  uint32_t pre_slot = 0, pre_pos = 0, cur_slot = 0;
+  qd_graph_variant *pre_var = NULL;
   if (ts) {
     if (qd_turn_state_validate(ts, QD_ARCH_GEMMA4, e->cap, V))
       return fail(e, "invalid Gemma turn state");
@@ -663,12 +673,18 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       uint16_t *logits = (uint16_t *)stage_data(e->logits) + (size_t)e->row * V;
       logits[258882] = logits[258883] = 0xff80;
       int64_t pick = qs_draw(e->sampler, logits, NULL);
-      if (pick < 0)
+      if (pick < 0) {
+        if (pre_ready)
+          stage_discard_slot(pre_slot);
         return fail(e, "no finite sampling candidates");
+      }
       id = (uint32_t)pick;
     }
-    if (id >= V)
+    if (id >= V) {
+      if (pre_ready)
+        stage_discard_slot(pre_slot);
       return fail(e, "invalid Gemma prediction");
+    }
     if (!i) {
       first = now();
       r->first_id_s = first - start;
@@ -682,15 +698,23 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     r->generated++;
     if (q->emit && q->emit(q->context, &id, 1))
       stop = 1;
-    if (id >= V)
+    if (id >= V) {
+      if (pre_ready)
+        stage_discard_slot(pre_slot);
       return fail(e, "replacement ID outside vocabulary");
+    }
     int accepted = e->row < drafts && id == block[e->row + 1];
     if (accepted) {
       r->mtp[1]++;
       r->copy[2]++;
     }
-    if (stop || i + 1 == max_tokens)
+    if (stop || i + 1 == max_tokens) {
+      if (pre_ready) {
+        stage_discard_slot(pre_slot);
+        pre_ready = 0;
+      }
       break;
+    }
     if (sample)
       qs_record(e->sampler, id);
     e->history[pos++] = id;
@@ -698,8 +722,14 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       ++e->row;
       continue;
     }
+    if (drafts)
+      qd_copy_observe(&e->copier, drafts, e->row);
     if (!q->vision && q->preempt_check && q->turn_out &&
         q->preempt_check(q->context, i + 1)) {
+      if (pre_ready) {
+        stage_discard_slot(pre_slot);
+        pre_ready = 0;
+      }
       int ps = pause_gemma_turn(e, q, prompt_count, i + 1, pos - 1u, max_tokens,
                                 stops, stop_count, sample, samp, r->first_id_s,
                                 gpu_base + (e->gpu_s - gpu), r);
@@ -725,9 +755,71 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     }
     e->row = 0;
     ++r->mtp[2];
-    if (forward(e, block, pos - 1, drafts + 1, drafts + 1, NULL))
-      return -1;
+    if (!drafts && overlap) {
+      uint32_t step_pos = pos - 1u;
+      uint32_t slot = cur_slot;
+      qd_graph_variant *var = NULL;
+      if (pre_ready && pre_pos == step_pos) {
+        slot = pre_slot;
+        var = pre_var;
+        pre_ready = 0;
+        stage_inputs(e, block, step_pos, 1u, NULL);
+      } else {
+        if (pre_ready) {
+          stage_discard_slot(pre_slot);
+          pre_ready = 0;
+        }
+        stage_inputs(e, block, step_pos, 1u, NULL);
+        uint32_t op_count = 0;
+        if (build_forward(e, step_pos, 1u, 1u, NULL, &op_count) ||
+            qd_graph_cache_encode_slot(&e->cache, slot, e->ops, op_count, &var,
+                                       e->error, sizeof e->error))
+          return -1;
+      }
+      if (stage_commit_slot(slot))
+        return fail(e, "cannot commit Gemma slot %u", slot);
+      qd_graph_cache_set_slot_in_flight(&e->cache, slot, var);
+      // Overlap: pre-encode the next 1-row step into the alternate command
+      // buffer while the GPU runs the current step.
+      if (i + 2u < max_tokens) {
+        uint32_t next_slot = slot ^ 1u;
+        uint32_t next_count = 0;
+        if (!build_forward(e, step_pos + 1u, 1u, 1u, NULL, &next_count)) {
+          qd_graph_variant *nvar = NULL;
+          int enc = qd_graph_cache_encode_slot(&e->cache, next_slot, e->ops,
+                                               next_count, &nvar, e->error,
+                                               sizeof e->error);
+          if (enc < 0) {
+            qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_s, e->error,
+                                     sizeof e->error);
+            return -1;
+          }
+          if (enc == 0) {
+            pre_ready = 1;
+            pre_slot = next_slot;
+            pre_pos = step_pos + 1u;
+            pre_var = nvar;
+          }
+        }
+      }
+      if (qd_graph_cache_wait_slot(&e->cache, slot, &e->gpu_s, e->error,
+                                   sizeof e->error)) {
+        if (pre_ready)
+          stage_discard_slot(pre_slot);
+        return -1;
+      }
+      cur_slot = slot ^ 1u;
+    } else {
+      if (pre_ready) {
+        stage_discard_slot(pre_slot);
+        pre_ready = 0;
+      }
+      if (forward(e, block, pos - 1, drafts + 1, drafts + 1, NULL))
+        return -1;
+    }
   }
+  if (pre_ready)
+    stage_discard_slot(pre_slot);
   if (!ts && q->reuse && !q->vision)
     e->valid = pos;
   r->decode_wall_s = now() - first;
@@ -755,6 +847,7 @@ static void close_model(qd_adapter *a) {
     return;
   qs_close(e->sampler);
   gemma4_park_close(e->park);
+  qd_copy_free(&e->copier);
   free(e->times);
   free(e->history);
   free(e->saved);

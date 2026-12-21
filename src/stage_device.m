@@ -6,6 +6,8 @@
 #include <libproc.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -42,6 +44,12 @@ static id<MTL4CommandBuffer> command;
 static id<MTL4CommandAllocator> second_allocator;
 static id<MTL4CommandBuffer> second_command;
 static BOOL slotEncoded[2], slotPending[2];
+static dispatch_semaphore_t slotDone[2];
+static MTL4CommitFeedbackHandler slotHandler[2];
+static NSError *slotFailure[2];
+static double slotGPU[2][2];
+static double slotTimes[2][4]; // start, created, encoded, committed
+static double slotCommit[2];
 static id<MTLBuffer> warmScratch;
 static id<MTL4ArgumentTable> warmTable;
 // Each op's eight parameter words live in a 32-byte slot of a shared slab,
@@ -85,6 +93,78 @@ static NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 // A recorded decode layer reuses the same immutable argument tables, including
 // their parameter slots. Its model and scratch buffers belong to this device.
 static NSMutableArray<NSArray<StageOp *> *> *savedOps;
+
+// Flat C mirror of each saved op list: avoids per-op NSArray subscripting,
+// StageOp ObjC property sends and slab array lookups in the hot dispatch and
+// parameter-patching paths. Holds only __unsafe_unretained pointers kept alive
+// by savedOps and raw contents pointers into slabs (never extends ARC lifetimes).
+typedef struct {
+  __unsafe_unretained id<MTLComputePipelineState> pipeline;
+  __unsafe_unretained id<MTL4ArgumentTable> table;
+  MTLSize groups;
+  MTLSize threads;
+  uint32_t *params;
+} StageFlatOp;
+
+typedef struct {
+  StageFlatOp *ops;
+  uint32_t count;
+} StageFlatList;
+
+static StageFlatList *savedFlat;
+static uint32_t savedFlatCount, savedFlatCap;
+
+// Process-wide cache of immutable Metal library, compiler and compiled compute
+// pipelines, keyed by metallib identity and GPU. Never retains buffers, slabs,
+// residency sets or StageOps across stage_close.
+static struct {
+  BOOL valid;
+  dev_t dev;
+  ino_t ino;
+  off_t size;
+  time_t mtimeSec;
+  long mtimeNsec;
+  uint64_t gpuRegistryID;
+  id<MTLLibrary> library;
+  id<MTL4Compiler> compiler;
+  NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
+} pipelineCache;
+
+static void free_saved_flat(void) {
+  for (uint32_t i = 0; i < savedFlatCount; ++i)
+    free(savedFlat[i].ops);
+  free(savedFlat);
+  savedFlat = NULL;
+  savedFlatCount = savedFlatCap = 0;
+}
+
+static int build_flat_list(NSArray<StageOp *> *list, StageFlatList *out) {
+  uint32_t n = (uint32_t)list.count;
+  StageFlatOp *flat = calloc(n ? n : 1u, sizeof *flat);
+  if (!flat)
+    return -1;
+  @autoreleasepool {
+    for (uint32_t i = 0; i < n; ++i) {
+      StageOp *op = list[i];
+      uint32_t *p = NULL;
+      if (op.constant) {
+        uint32_t c = op.constant - 1u;
+        NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> slab = slabs[c / SLAB_SLOTS];
+        p = (uint32_t *)((char *)slab.contents + (size_t)(c % SLAB_SLOTS) * 32u);
+      }
+      flat[i] = (StageFlatOp){
+          .pipeline = op.pipeline,
+          .table = op.table,
+          .groups = op.groups,
+          .threads = MTLSizeMake(op.width, 1, 1),
+          .params = p,
+      };
+    }
+  }
+  out->ops = flat;
+  out->count = n;
+  return 0;
+}
 
 static inline const StageMappedSpan *mapped_span(unsigned index) {
   return index < mappedSpanCap && mappedSpans[index].valid ? &mappedSpans[index]
@@ -204,16 +284,48 @@ int stage_open(const char *path) {
       warned = YES;
       fprintf(stderr, "quench: %s\n", support.summary);
     }
-    library = [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(path)]
-                               error:&error];
-    if (!library) {
-      snprintf(open_error, sizeof open_error, "cannot open Metal library %s: %s", path,
-               error.localizedDescription.UTF8String ?: "unknown error");
-      unverified_hint();
-      return -1;
+    struct stat libStat;
+    BOOL hasStat = (stat(path, &libStat) == 0);
+    const char *noCacheEnv = getenv("QUENCH_NO_PIPELINE_CACHE");
+    BOOL allowProcCache =
+        !(noCacheEnv && noCacheEnv[0] && strcmp(noCacheEnv, "0") != 0);
+    BOOL cacheHit =
+        allowProcCache && hasStat && pipelineCache.valid &&
+        pipelineCache.dev == libStat.st_dev &&
+        pipelineCache.ino == libStat.st_ino &&
+        pipelineCache.size == libStat.st_size &&
+        pipelineCache.mtimeSec == libStat.st_mtimespec.tv_sec &&
+        pipelineCache.mtimeNsec == libStat.st_mtimespec.tv_nsec &&
+        pipelineCache.gpuRegistryID == gpu.registryID;
+    if (cacheHit) {
+      library = pipelineCache.library;
+      compiler = pipelineCache.compiler;
+      pipelines = pipelineCache.pipelines;
+    } else {
+      library = [gpu newLibraryWithURL:[NSURL fileURLWithPath:@(path)]
+                                 error:&error];
+      if (!library) {
+        snprintf(open_error, sizeof open_error, "cannot open Metal library %s: %s",
+                 path, error.localizedDescription.UTF8String ?: "unknown error");
+        unverified_hint();
+        return -1;
+      }
+      compiler = [gpu newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
+                                          error:&error];
+      pipelines = [NSMutableDictionary new];
+      if (compiler && allowProcCache && hasStat) {
+        pipelineCache.valid = YES;
+        pipelineCache.dev = libStat.st_dev;
+        pipelineCache.ino = libStat.st_ino;
+        pipelineCache.size = libStat.st_size;
+        pipelineCache.mtimeSec = libStat.st_mtimespec.tv_sec;
+        pipelineCache.mtimeNsec = libStat.st_mtimespec.tv_nsec;
+        pipelineCache.gpuRegistryID = gpu.registryID;
+        pipelineCache.library = library;
+        pipelineCache.compiler = compiler;
+        pipelineCache.pipelines = pipelines;
+      }
     }
-    compiler = [gpu newCompilerWithDescriptor:[MTL4CompilerDescriptor new]
-                                        error:&error];
     queue = [gpu newMTL4CommandQueue];
     allocator = [gpu newCommandAllocator];
     command = [gpu newCommandBuffer];
@@ -229,13 +341,26 @@ int stage_open(const char *path) {
       unverified_hint();
       return -1;
     }
+    for (uint32_t s = 0; s < 2; ++s) {
+      slotDone[s] = dispatch_semaphore_create(0);
+      slotFailure[s] = nil;
+      slotEncoded[s] = NO;
+      slotPending[s] = NO;
+      dispatch_semaphore_t done = slotDone[s];
+      slotHandler[s] = [^(id<MTL4CommitFeedback> feedback) {
+        slotFailure[s] = feedback.error;
+        slotGPU[s][0] = feedback.GPUStartTime;
+        slotGPU[s][1] = feedback.GPUEndTime;
+        dispatch_semaphore_signal(done);
+      } copy];
+    }
     buffers = [NSMutableArray new];
     free(mappedSpans);
     mappedSpans = NULL;
     mappedSpanCap = 0;
     ops = [NSMutableArray new];
-    pipelines = [NSMutableDictionary new];
     slabs = [NSMutableArray new];
+    free_saved_flat();
     residencyDirty = NO;
     residencyAttached = NO;
     freeCount = retiringCount = slotsMade = 0;
@@ -678,6 +803,8 @@ int stage_compile_pipelines(const char *const *kernels, uint32_t count) {
         [names addObject:name];
     }
     NSUInteger n = names.count;
+    if (!n)
+      return 0;
     NSMutableArray *compiled = [NSMutableArray arrayWithCapacity:n];
     for (NSUInteger i = 0; i < n; ++i)
       [compiled addObject:[NSNull null]];
@@ -810,8 +937,43 @@ static double uptime(void) {
 // commit; a nonzero result abandons the submission. Host work the GPU needs
 // only at execution, such as reading file rows into a shared buffer, can
 // overlap the encoding this way.
-static double run_op_list(NSArray<StageOp *> *list, uint32_t begin,
-                          uint32_t end, const uint8_t *barrier,
+// Fast flat-array encoder: avoids NSArray subscripting, StageOp property
+// message sends, redundant pipeline state binds, and ARC traffic.
+static void encode_flat_ops(id<MTL4ComputeCommandEncoder> enc,
+                            const StageFlatOp *flat, uint32_t count,
+                            const uint8_t *barrier) {
+  typedef void (*BarrierFn)(id, SEL, MTLStages, MTLStages,
+                            MTL4VisibilityOptions);
+  typedef void (*SetPsoFn)(id, SEL, __unsafe_unretained id);
+  typedef void (*SetTableFn)(id, SEL, __unsafe_unretained id);
+  typedef void (*DispatchFn)(id, SEL, MTLSize, MTLSize);
+  NSObject *obj = (NSObject *)enc;
+  SEL sBarrier =
+      @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:);
+  SEL sPso = @selector(setComputePipelineState:);
+  SEL sTable = @selector(setArgumentTable:);
+  SEL sDispatch = @selector(dispatchThreadgroups:threadsPerThreadgroup:);
+  BarrierFn fnBarrier = (BarrierFn)[obj methodForSelector:sBarrier];
+  SetPsoFn fnPso = (SetPsoFn)[obj methodForSelector:sPso];
+  SetTableFn fnTable = (SetTableFn)[obj methodForSelector:sTable];
+  DispatchFn fnDispatch = (DispatchFn)[obj methodForSelector:sDispatch];
+  __unsafe_unretained id lastPso = nil;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (i && (!barrier || barrier[i]))
+      fnBarrier(enc, sBarrier, MTLStageDispatch, MTLStageDispatch,
+                MTL4VisibilityOptionDevice);
+    const StageFlatOp *f = &flat[i];
+    if (f->pipeline != lastPso) {
+      fnPso(enc, sPso, f->pipeline);
+      lastPso = f->pipeline;
+    }
+    fnTable(enc, sTable, f->table);
+    fnDispatch(enc, sDispatch, f->groups, f->threads);
+  }
+}
+
+static double run_op_list(NSArray<StageOp *> *list, const StageFlatOp *flat,
+                          uint32_t begin, uint32_t end, const uint8_t *barrier,
                           int (*ready)(void *), void *context) {
   if (!list || begin >= end || end > list.count || slotPending[0])
     return -1;
@@ -827,48 +989,58 @@ static double run_op_list(NSArray<StageOp *> *list, uint32_t begin,
       return -1;
     }
     double created = uptime();
-    BOOL first = YES;
-    BOOL selected = NO;
-    BOOL pending = NO;
     uint32_t nstamps = 0;
-    for (uint32_t i = begin; i < end; ++i) {
-      StageOp *op = list[i];
-      if (skipPrefixes && skipped(op)) {
-        pending = pending || (!first && (!barrier || barrier[i - begin]));
-        continue;
+    if (flat && !skipPrefixes && !stamps && begin == 0) {
+      encode_flat_ops(enc, flat, end, barrier);
+    } else {
+      BOOL first = YES;
+      BOOL selected = NO;
+      BOOL pending = NO;
+      __unsafe_unretained id lastPso = nil;
+      for (uint32_t i = begin; i < end; ++i) {
+        StageOp *op = list[i];
+        if (skipPrefixes && skipped(op)) {
+          pending = pending || (!first && (!barrier || barrier[i - begin]));
+          continue;
+        }
+        BOOL fence = !first && (pending || !barrier || barrier[i - begin]);
+        pending = NO;
+        if (fence)
+          [enc barrierAfterEncoderStages:MTLStageDispatch
+                     beforeEncoderStages:MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        if (stamps && (first || fence)) {
+          BOOL next = stamp_selected(op);
+          if ((selected || next) && nstamps + 1 < STAMP_CAPACITY) {
+            stampOps[nstamps] = i;
+            snprintf(stampKernels[nstamps], sizeof stampKernels[0], "%s",
+                     op.kernel.UTF8String);
+            [enc writeTimestampWithGranularity:stampGranularity
+                                      intoHeap:stamps
+                                       atIndex:nstamps++];
+          }
+          selected = next;
+        }
+        first = NO;
+        id<MTLComputePipelineState> p = op.pipeline;
+        if (p != lastPso) {
+          [enc setComputePipelineState:p];
+          lastPso = p;
+        }
+        [enc setArgumentTable:op.table];
+        [enc dispatchThreadgroups:op.groups
+            threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
       }
-      BOOL fence = !first && (pending || !barrier || barrier[i - begin]);
-      pending = NO;
-      if (fence)
+      if (stamps && selected) {
         [enc barrierAfterEncoderStages:MTLStageDispatch
                    beforeEncoderStages:MTLStageDispatch
                      visibilityOptions:MTL4VisibilityOptionDevice];
-      if (stamps && (first || fence)) {
-        BOOL next = stamp_selected(op);
-        if ((selected || next) && nstamps + 1 < STAMP_CAPACITY) {
-          stampOps[nstamps] = i;
-          snprintf(stampKernels[nstamps], sizeof stampKernels[0], "%s", op.kernel.UTF8String);
-          [enc writeTimestampWithGranularity:stampGranularity
-                                    intoHeap:stamps
-                                     atIndex:nstamps++];
-        }
-        selected = next;
+        stampOps[nstamps] = end;
+        stampKernels[nstamps][0] = 0;
+        [enc writeTimestampWithGranularity:stampGranularity
+                                  intoHeap:stamps
+                                   atIndex:nstamps++];
       }
-      first = NO;
-      [enc setComputePipelineState:op.pipeline];
-      [enc setArgumentTable:op.table];
-      [enc dispatchThreadgroups:op.groups
-          threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
-    }
-    if (stamps && selected) {
-      [enc barrierAfterEncoderStages:MTLStageDispatch
-                 beforeEncoderStages:MTLStageDispatch
-                   visibilityOptions:MTL4VisibilityOptionDevice];
-      stampOps[nstamps] = end;
-      stampKernels[nstamps][0] = 0;
-      [enc writeTimestampWithGranularity:stampGranularity
-                                intoHeap:stamps
-                                 atIndex:nstamps++];
     }
     [enc endEncoding];
     [command endCommandBuffer];
@@ -876,24 +1048,20 @@ static double run_op_list(NSArray<StageOp *> *list, uint32_t begin,
     if (ready && ready(context))
       return -1;
     double readied = uptime(); // the commit phase excludes the wait
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    slotFailure[0] = nil;
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
-    __block NSError *failure = nil;
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-      failure = feedback.error;
-      gpu_start = feedback.GPUStartTime;
-      gpu_end = feedback.GPUEndTime;
-      last_gpu_seconds = gpu_end - gpu_start;
-      dispatch_semaphore_signal(done);
-    }];
+    [opts addFeedbackHandler:slotHandler[0]];
     [queue commit:&command count:1 options:opts];
     double committed = uptime();
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    dispatch_semaphore_wait(slotDone[0], DISPATCH_TIME_FOREVER);
     double woke = uptime();
-    if (failure) {
-      fprintf(stderr, "%s\n", failure.description.UTF8String);
+    if (slotFailure[0]) {
+      fprintf(stderr, "%s\n", slotFailure[0].description.UTF8String);
       return -1;
     }
+    gpu_start = slotGPU[0][0];
+    gpu_end = slotGPU[0][1];
+    last_gpu_seconds = gpu_end - gpu_start;
     stampCount = 0;
     if (stamps && nstamps) {
       NSData *data = [stamps resolveCounterRange:NSMakeRange(0, nstamps)];
@@ -916,14 +1084,16 @@ static double run_op_list(NSArray<StageOp *> *list, uint32_t begin,
 
 double stage_run_mask_then(uint32_t begin, uint32_t end, const uint8_t *barrier,
                            int (*ready)(void *), void *context) {
-  return run_op_list(ops, begin, end, barrier, ready, context);
+  return run_op_list(ops, NULL, begin, end, barrier, ready, context);
 }
 
 double stage_run_saved(uint32_t saved_index, const uint8_t *barrier) {
   if (!savedOps || saved_index >= savedOps.count)
     return -1;
   NSArray<StageOp *> *list = savedOps[saved_index];
-  return run_op_list(list, 0, (uint32_t)list.count, barrier, NULL, NULL);
+  const StageFlatOp *flat =
+      saved_index < savedFlatCount ? savedFlat[saved_index].ops : NULL;
+  return run_op_list(list, flat, 0, (uint32_t)list.count, barrier, NULL, NULL);
 }
 
 double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
@@ -941,17 +1111,12 @@ double stage_run_range(uint32_t begin, uint32_t end) {
 // they are enabled. Timing (stage_gpu_seconds, stage_phase_seconds) describes
 // the last slot waited for; its wake phase includes any host work done
 // between the GPU finishing and the wait.
-static dispatch_semaphore_t slotDone[2];
-static NSError *slotFailure[2];
-static double slotGPU[2][2];
-static double slotTimes[2][4]; // start, created, encoded, committed
-static double slotCommit[2];
 
 int stage_profiling(void) { return stamps != nil; }
 
 static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
-                               uint32_t begin, uint32_t end,
-                               const uint8_t *barrier) {
+                               const StageFlatOp *flat, uint32_t begin,
+                               uint32_t end, const uint8_t *barrier) {
   if (!list || slot > 1 || begin >= end || end > list.count || stamps ||
       slotPending[slot])
     return -1;
@@ -968,23 +1133,32 @@ static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
       return -1;
     }
     double created = uptime();
-    BOOL first = YES, pending = NO;
-    for (uint32_t i = begin; i < end; ++i) {
-      StageOp *op = list[i];
-      if (skipPrefixes && skipped(op)) {
-        pending = pending || (!first && (!barrier || barrier[i - begin]));
-        continue;
+    if (flat && !skipPrefixes && begin == 0) {
+      encode_flat_ops(enc, flat, end, barrier);
+    } else {
+      BOOL first = YES, pending = NO;
+      __unsafe_unretained id lastPso = nil;
+      for (uint32_t i = begin; i < end; ++i) {
+        StageOp *op = list[i];
+        if (skipPrefixes && skipped(op)) {
+          pending = pending || (!first && (!barrier || barrier[i - begin]));
+          continue;
+        }
+        if (!first && (pending || !barrier || barrier[i - begin]))
+          [enc barrierAfterEncoderStages:MTLStageDispatch
+                     beforeEncoderStages:MTLStageDispatch
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+        pending = NO;
+        first = NO;
+        id<MTLComputePipelineState> p = op.pipeline;
+        if (p != lastPso) {
+          [enc setComputePipelineState:p];
+          lastPso = p;
+        }
+        [enc setArgumentTable:op.table];
+        [enc dispatchThreadgroups:op.groups
+            threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
       }
-      if (!first && (pending || !barrier || barrier[i - begin]))
-        [enc barrierAfterEncoderStages:MTLStageDispatch
-                   beforeEncoderStages:MTLStageDispatch
-                     visibilityOptions:MTL4VisibilityOptionDevice];
-      pending = NO;
-      first = NO;
-      [enc setComputePipelineState:op.pipeline];
-      [enc setArgumentTable:op.table];
-      [enc dispatchThreadgroups:op.groups
-          threadsPerThreadgroup:MTLSizeMake(op.width, 1, 1)];
     }
     [enc endEncoding];
     [cb endCommandBuffer];
@@ -998,7 +1172,7 @@ static int encode_op_list_slot(uint32_t slot, NSArray<StageOp *> *list,
 
 int stage_encode_slot(uint32_t slot, uint32_t begin, uint32_t end,
                       const uint8_t *barrier) {
-  return encode_op_list_slot(slot, ops, begin, end, barrier);
+  return encode_op_list_slot(slot, ops, NULL, begin, end, barrier);
 }
 
 int stage_encode_saved_slot(uint32_t slot, uint32_t saved_index,
@@ -1006,7 +1180,9 @@ int stage_encode_saved_slot(uint32_t slot, uint32_t saved_index,
   if (!savedOps || saved_index >= savedOps.count)
     return -1;
   NSArray<StageOp *> *list = savedOps[saved_index];
-  return encode_op_list_slot(slot, list, 0, (uint32_t)list.count, barrier);
+  const StageFlatOp *flat =
+      saved_index < savedFlatCount ? savedFlat[saved_index].ops : NULL;
+  return encode_op_list_slot(slot, list, flat, 0, (uint32_t)list.count, barrier);
 }
 
 void stage_discard_slot(uint32_t slot) {
@@ -1018,17 +1194,9 @@ int stage_commit_slot(uint32_t slot) {
   if (slot > 1 || !slotEncoded[slot])
     return -1;
   @autoreleasepool {
-    if (!slotDone[slot])
-      slotDone[slot] = dispatch_semaphore_create(0);
-    dispatch_semaphore_t done = slotDone[slot];
     slotFailure[slot] = nil;
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
-    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-      slotFailure[slot] = feedback.error;
-      slotGPU[slot][0] = feedback.GPUStartTime;
-      slotGPU[slot][1] = feedback.GPUEndTime;
-      dispatch_semaphore_signal(done);
-    }];
+    [opts addFeedbackHandler:slotHandler[slot]];
     id<MTL4CommandBuffer> cb = slot ? second_command : command;
     double before = uptime();
     [queue commit:&cb count:1 options:opts];
@@ -1070,7 +1238,23 @@ int stage_save_range(uint32_t begin, uint32_t end) {
   @autoreleasepool {
     if (!savedOps)
       savedOps = [NSMutableArray new];
-    [savedOps addObject:[ops subarrayWithRange:NSMakeRange(begin, end - begin)]];
+    NSArray<StageOp *> *sub =
+        [ops subarrayWithRange:NSMakeRange(begin, end - begin)];
+    StageFlatList flat = {0};
+    if (build_flat_list(sub, &flat))
+      return -1;
+    if (savedFlatCount == savedFlatCap) {
+      uint32_t cap = savedFlatCap ? savedFlatCap * 2u : 64u;
+      StageFlatList *grown = realloc(savedFlat, (size_t)cap * sizeof *grown);
+      if (!grown) {
+        free(flat.ops);
+        return -1;
+      }
+      savedFlat = grown;
+      savedFlatCap = cap;
+    }
+    savedFlat[savedFlatCount++] = flat;
+    [savedOps addObject:sub];
   }
   return (int)savedOps.count - 1;
 }
@@ -1080,17 +1264,30 @@ int stage_save_range(uint32_t begin, uint32_t end) {
 int stage_resave_range(uint32_t index, uint32_t begin, uint32_t end) {
   if (end > ops.count || end <= begin || index >= savedOps.count) return -1;
   @autoreleasepool {
-    savedOps[index] = [ops subarrayWithRange:NSMakeRange(begin, end - begin)];
+    NSArray<StageOp *> *sub =
+        [ops subarrayWithRange:NSMakeRange(begin, end - begin)];
+    StageFlatList flat = {0};
+    if (build_flat_list(sub, &flat))
+      return -1;
+    if (index < savedFlatCount) {
+      free(savedFlat[index].ops);
+      savedFlat[index] = flat;
+    } else {
+      free(flat.ops);
+    }
+    savedOps[index] = sub;
   }
   return 0;
 }
 // Call only after the previous submission has completed and only for
 // privately saved graphs whose parameters are not shared with immutable replays.
 int stage_patch_saved_u32(uint32_t index, uint32_t op, uint32_t slot, uint32_t value) {
-  if (index >= savedOps.count || op >= savedOps[index].count || slot >= 8) return -1;
-  uint32_t constant = savedOps[index][op].constant - 1;
-  NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> slab = slabs[constant / SLAB_SLOTS];
-  ((uint32_t *)((char *)slab.contents + (size_t)(constant % SLAB_SLOTS) * 32))[slot] = value;
+  if (index >= savedFlatCount || op >= savedFlat[index].count || slot >= 8)
+    return -1;
+  uint32_t *p = savedFlat[index].ops[op].params;
+  if (!p)
+    return -1;
+  p[slot] = value;
   return 0;
 }
 int stage_replay_saved(uint32_t index) {
@@ -1124,6 +1321,7 @@ void stage_close(void) {
         [queue removeResidencySet:residency];
       [residency endResidency];
     }
+    free_saved_flat();
     savedOps = nil;
     free(mappedSpans);
     mappedSpans = NULL;
@@ -1141,6 +1339,9 @@ void stage_close(void) {
     freeCount = retiringCount = retiringCap = slotsMade = 0;
     slotEncoded[0] = slotEncoded[1] = 0;
     slotPending[0] = slotPending[1] = 0;
+    slotHandler[0] = slotHandler[1] = nil;
+    slotDone[0] = slotDone[1] = nil;
+    slotFailure[0] = slotFailure[1] = nil;
     stamps = nil;
     stampCount = 0;
     buffers = nil;
@@ -1169,6 +1370,7 @@ struct qd_stage_ctx {
   id<MTL4CommandBuffer> command, second_command;
   BOOL slotEncoded[2], slotPending[2];
   dispatch_semaphore_t slotDone[2];
+  MTL4CommitFeedbackHandler slotHandler[2];
   NSError *slotFailure[2];
   double slotGPU[2][2], slotTimes[2][4], slotCommit[2];
   id<MTLBuffer> warmScratch;
@@ -1187,6 +1389,8 @@ struct qd_stage_ctx {
   NSMutableArray<StageOp *> *ops;
   NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
   NSMutableArray<NSArray<StageOp *> *> *savedOps;
+  StageFlatList *savedFlat;
+  uint32_t savedFlatCount, savedFlatCap;
   double last_gpu_seconds, phases[5], gpu_start, gpu_end;
   id<MTL4CounterHeap> stamps;
   double stampFrequency;
@@ -1214,6 +1418,8 @@ static void snapshot_stage_ctx(struct qd_stage_ctx *c) {
   memcpy(c->slotPending, slotPending, sizeof slotPending);
   c->slotDone[0] = slotDone[0];
   c->slotDone[1] = slotDone[1];
+  c->slotHandler[0] = slotHandler[0];
+  c->slotHandler[1] = slotHandler[1];
   c->slotFailure[0] = slotFailure[0];
   c->slotFailure[1] = slotFailure[1];
   memcpy(c->slotGPU, slotGPU, sizeof slotGPU);
@@ -1240,6 +1446,9 @@ static void snapshot_stage_ctx(struct qd_stage_ctx *c) {
   c->ops = ops;
   c->pipelines = pipelines;
   c->savedOps = savedOps;
+  c->savedFlat = savedFlat;
+  c->savedFlatCount = savedFlatCount;
+  c->savedFlatCap = savedFlatCap;
   c->last_gpu_seconds = last_gpu_seconds;
   memcpy(c->phases, phases, sizeof phases);
   c->gpu_start = gpu_start;
@@ -1267,6 +1476,8 @@ static void restore_stage_ctx(struct qd_stage_ctx *c) {
   memcpy(slotPending, c->slotPending, sizeof slotPending);
   slotDone[0] = c->slotDone[0];
   slotDone[1] = c->slotDone[1];
+  slotHandler[0] = c->slotHandler[0];
+  slotHandler[1] = c->slotHandler[1];
   slotFailure[0] = c->slotFailure[0];
   slotFailure[1] = c->slotFailure[1];
   memcpy(slotGPU, c->slotGPU, sizeof slotGPU);
@@ -1293,6 +1504,9 @@ static void restore_stage_ctx(struct qd_stage_ctx *c) {
   ops = c->ops;
   pipelines = c->pipelines;
   savedOps = c->savedOps;
+  savedFlat = c->savedFlat;
+  savedFlatCount = c->savedFlatCount;
+  savedFlatCap = c->savedFlatCap;
   last_gpu_seconds = c->last_gpu_seconds;
   memcpy(phases, c->phases, sizeof phases);
   gpu_start = c->gpu_start;

@@ -18,10 +18,11 @@ typedef struct {
   uint64_t key;
   uint64_t used;
   qd_op *ops;
+  uint32_t *bank_params[2]; // 8 * count u32 words per independent constant bank
   uint8_t *plan;
   uint32_t count;
-  int32_t saved;
-  int32_t reuse;
+  int32_t saved[2];
+  int32_t reuse[2];
 } qd_graph_variant;
 
 typedef struct {
@@ -29,7 +30,10 @@ typedef struct {
   uint32_t capacity;
   uint64_t tick;
   uint64_t evictions;
-  qd_graph_variant *in_flight;
+  qd_graph_variant *in_flight;         // slot 0 in-flight (compatibility alias)
+  qd_graph_variant *slot_in_flight[2]; // active variant per command-buffer slot
+  uint8_t slot_bank[2];                // bank (0 or 1) used by in-flight slot
+  uint8_t last_bank[2];                // bank most recently encoded into slot
 } qd_graph_cache;
 
 int qd_graph_cache_init(qd_graph_cache *c, uint32_t capacity);
@@ -55,6 +59,8 @@ int qd_graph_cache_encode_slot(qd_graph_cache *c, uint32_t slot,
                                size_t error_size);
 
 void qd_graph_cache_set_in_flight(qd_graph_cache *c, qd_graph_variant *v);
+void qd_graph_cache_set_slot_in_flight(qd_graph_cache *c, uint32_t slot,
+                                       qd_graph_variant *v);
 int qd_graph_cache_wait_slot(qd_graph_cache *c, uint32_t slot,
                              double *gpu_seconds, char *error,
                              size_t error_size);
