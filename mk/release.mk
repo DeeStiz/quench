@@ -52,6 +52,13 @@ release:
 		"$(RELEASE_DIR)/quench-server" \
 		"$(RELEASE_DIR)/quench-tune" \
 		"$(RELEASE_DIR)/quench-decision"
+	@for bin in quench quench-generate quench-server quench-tune quench-decision; do \
+		minos="$$(otool -l "$(RELEASE_DIR)/$$bin" | awk '/LC_BUILD_VERSION/{f=1} f && /minos /{print $$2; exit}')"; \
+		if [ "$$minos" != "$(MACOS_MIN)" ]; then \
+			echo "release binary $$bin has macOS minos '$$minos' (expected $(MACOS_MIN))" >&2; \
+			exit 1; \
+		fi; \
+	done
 	@if [ '$(RELEASE_STATIC_JANSSON)' = '1' ]; then \
 		for bin in quench quench-generate quench-server quench-tune quench-decision; do \
 			bad="$$(otool -L "$(RELEASE_DIR)/$$bin" | tail -n +2 | awk '{print $$1}' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)"; \
