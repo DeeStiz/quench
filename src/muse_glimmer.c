@@ -522,7 +522,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   const qd_turn_state *ts = q->resume_turn;
   const uint32_t vocab = e->g.cfg.vocab;
   e->gpu_seconds = 0.0;
-  double t0 = now();
+  double t0 = now(), decode_t0 = t0;
   int sampling = 0;
   const qd_engine_sampling *samp = NULL;
   uint32_t chunks = 0, prompt_count = 0, max_tokens = 0, stop_count = 0;
@@ -575,6 +575,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     gpu_base = ts->decode_gpu_s;
     memcpy(r->mtp, ts->stats_mtp, sizeof r->mtp);
     memcpy(r->copy, ts->stats_copy, sizeof r->copy);
+    decode_t0 = now();
     goto next_block;
   }
   if (!q->count)
@@ -771,7 +772,9 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
 
   double t_end = now();
   r->first_id_s = first_id_s >= 0.0 ? first_id_s : (t_end - t0);
-  r->decode_wall_s = generated > 1u ? (t_end - t0 - r->first_id_s) : 0.0;
+  r->decode_wall_s =
+      ts ? (t_end - decode_t0)
+         : (generated > 1u ? (t_end - t0 - r->first_id_s) : 0.0);
   r->decode_gpu_s = gpu_base + (e->gpu_seconds - prefill_gpu);
   r->generated = generated;
   r->parked = mg15_park_count(e->park);
