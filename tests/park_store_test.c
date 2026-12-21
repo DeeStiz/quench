@@ -196,12 +196,21 @@ static void test_private_and_namespace(void) {
   FILE *f = fopen(lib, "wb");
   assert(f && fwrite("META", 1, 4, f) == 4 && fclose(f) == 0);
 
+  // Closing a zero-initialized private store (lock_fd == 0, store == NULL)
+  // must not close fd 0 (stdin).
+  int fd0_open = fcntl(0, F_GETFD) != -1;
+  qp_private_store zero = {0};
+  qp_private_close(&zero);
+  if (fd0_open)
+    assert(fcntl(0, F_GETFD) != -1);
+
   qp_private_store ps = {0};
   assert(qp_private_open(&ps, root, "qwen35-v1", 4096, err, sizeof err) == 0);
   assert(ps.store && ps.lock_fd >= 0);
   // Second exclusive open on same dir must fail while locked.
   qp_private_store ps2 = {0};
   assert(qp_private_open(&ps2, root, "qwen35-v1", 4096, err, sizeof err) != 0);
+  assert(!ps2.store && ps2.lock_fd == -1);
   qp_private_close(&ps);
 
   // Relative root or subdir containing slash is rejected.

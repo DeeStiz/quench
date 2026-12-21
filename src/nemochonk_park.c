@@ -103,7 +103,9 @@ static void park_live(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk
 }
 
 void nk_park_init(nk_park_store *s, uint32_t park_count, uint64_t park_bytes) {
-  *s = (nk_park_store){.park_count = park_count, .park_bytes = park_bytes};
+  *s = (nk_park_store){.park_count = park_count,
+                       .park_bytes = park_bytes,
+                       .disk = {.lock_fd = -1}};
 }
 
 void nk_park_free(nk_park_store *s) {

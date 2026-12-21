@@ -133,6 +133,7 @@ static uint32_t matched(const q35_history *h, const uint32_t *ids, uint32_t coun
 void q35_park_init(q35_park_store *st, const q35_park_layout *layout,
                    uint32_t park_count, uint64_t park_bytes) {
   memset(st, 0, sizeof *st);
+  st->disk.lock_fd = -1;
   st->l = *layout;
   st->park_count = park_count;
   st->park_bytes = park_bytes;

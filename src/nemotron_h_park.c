@@ -107,6 +107,7 @@ void nh_park_init(nh_park_store *st, const nh_config *cfg,
                   uint32_t kv_row_bytes, uint32_t park_count,
                   uint64_t park_bytes) {
   memset(st, 0, sizeof *st);
+  st->disk.lock_fd = -1;
   st->cfg = *cfg;
   st->handles = *handles;
   st->capacity = capacity;

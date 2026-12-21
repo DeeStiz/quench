@@ -52,13 +52,15 @@ int main(void) {
   // forward and roll their recurrent state back to the accepted rows.
   assert(qd_policy_has(nh, QD_CAP_REUSE | QD_CAP_NVFP4 | QD_CAP_COPIES) && !nh->auto_drafts &&
          nh->batch_verify && nh->default_copy_gram == 8 && !nh->default_mtp_depth &&
-         nh->accepts_truncate_thinking && !nh->preserves_thinking_by_default);
+         nh->accepts_truncate_thinking && !nh->preserves_thinking_by_default &&
+         nh->supports_early_mark);
 
   const qd_provider_policy *q35 = qd_provider_policy_for_arch(QD_ARCH_QWEN35);
   assert(qd_policy_has(q35, QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4) && q35->nvfp4_named_only &&
          qd_policy_has(q35, QD_CAP_COPIES) && q35->batch_verify &&
          q35->default_copy_gram == 8 && !q35->default_mtp_depth && !q35->auto_drafts &&
-         q35->reject_loop_sidecar && !strcmp(q35->display_name, "Qwen3.5"));
+         q35->reject_loop_sidecar && q35->supports_early_mark &&
+         !strcmp(q35->display_name, "Qwen3.5"));
 
   const qd_provider_policy *g4 = qd_provider_policy_for_arch(QD_ARCH_GEMMA4);
   assert(qd_policy_has(g4, QD_CAP_REUSE) && !qd_policy_has(g4, QD_CAP_NVFP4) && !g4->auto_drafts && g4->batch_verify &&
@@ -83,7 +85,8 @@ int main(void) {
   assert(qd_policy_has(m5, QD_CAP_REUSE | QD_CAP_PARK) &&
          qd_policy_has(m5, QD_CAP_CHAT | QD_CAP_TOOLS) && m5->preserves_thinking_by_default &&
          !m5->supports_reasoning_budget && !m5->accepts_truncate_thinking &&
-         m5->media_kind == QD_MEDIA_IMAGES && !m5->supports_compact_tools);
+         m5->supports_early_mark && m5->media_kind == QD_MEDIA_IMAGES &&
+         !m5->supports_compact_tools);
 
   const qd_provider_policy *mg = qd_provider_policy_for_arch(QD_ARCH_MUSE_GLIMMER);
   assert(!qd_policy_has(mg, QD_CAP_NVFP4) && !qd_policy_has(mg, QD_CAP_MTP) &&
