@@ -214,13 +214,15 @@ Compare every generated ID and draft counter before filtering. Keep a timed pair
 
 ## Calibration (M5 Max, 48 GiB, December 20, 2026)
 
-Re-measured on `main` (`43fe6d7`) via `tests/plan_gpu_test.py` and `build/plan_probe` (post-#220/#224/#230/#297/#302). Every tested model is within `−0.00%` to `+0.48%` of measured Metal allocation, and every pooled family's `--prompt 4100 --tokens 64` scratch estimate matches the engine's `scratch_bytes` exactly (`+0` B):
+Measured via `tests/plan_gpu_test.py` and `build/plan_probe` on `main` (`43fe6d7`, December 20) and refreshed for Qwen4 builder-reported scratch and Inkling-2 on December 21. Every tested model is within `−0.04%` to `+1.42%` of measured Metal allocation (Qwen4's unrestricted plan includes all reachable prefill tail classes `1..1536` below `chunk=2048`), and every pooled family's `--prompt`/`--tokens 64` scratch estimate matches the engine's `scratch_bytes` exactly (`+0` B):
 
 | Configuration | Planned GiB | Measured GiB | Error | Scratch (plan / engine) |
 | --- | ---: | ---: | ---: | --- |
-| Qwen4 abliterated oQ4, 65,536, BF16 | 22.937 | 22.828 | +0.48% | *(fit)* |
-| Qwen4 abliterated oQ4, 131,072, BF16, DFlash2 (live) | 24.346 | 24.237 | +0.45% | *(fit)* |
-| Qwen4 abliterated oQ4, 65,536, NVFP4 | 21.866 | 21.820 | +0.21% | *(fit)* |
+| Qwen4 abliterated oQ4, 65,536, BF16 | 23.075 | 22.828 | +1.08% | `850,739,200` (`+0`) |
+| Qwen4 abliterated oQ4, 131,072, BF16, DFlash2 (live) | 24.484 | 24.237 | +1.02% | `849,297,408` (`+0`) |
+| Qwen4 abliterated oQ4, 65,536, NVFP4 | 22.129 | 21.820 | +1.42% | `783,630,336` (`+0`) |
+| Inkling-2 Mini, 65,536, NVFP4 | 17.306 | 17.313 | −0.04% | `289,428,544` (`+0`) |
+| Inkling-2 Mini, 65,536, BF16 | 19.068 | 19.075 | −0.04% | `289,428,544` (`+0`) |
 | Nemotron-H Lightning 30B-A3B, 65,536, NVFP4 | 17.184 | 17.181 | +0.01% | `495,117,056` (`+0`) |
 | Nemotron-H Cascade-3 30B-A3B, 65,536, BF16 | 17.495 | 17.493 | +0.01% | `495,117,056` (`+0`) |
 | Qwen3.5 4B, 65,536, BF16 | 4.601 | 4.597 | +0.09% | `306,456,576` (`+0`) |
@@ -230,7 +232,7 @@ Re-measured on `main` (`43fe6d7`) via `tests/plan_gpu_test.py` and `build/plan_p
 | NemoChonk KS-33mg, 65,536, BF16 | 34.029 | 34.029 | −0.00% | `480,788,480` (`+0`) |
 | Muse Glimmer 1.5 30B, 131,072, BF16, DFlash-2 | 17.229 | 17.229 | −0.00% | *(pool)* |
 
-*(Note: Qwen3-TTS and Nemotron Decision run outside `plan_probe`; Inkling-2 was not re-measured in this run.)*
+*(Note: Qwen3-TTS and Nemotron Decision run outside `plan_probe`.)*
 
 ### Earlier calibration (M5 Max, 48 GiB, December 16, 2026)
 
