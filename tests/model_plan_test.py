@@ -808,6 +808,26 @@ class Check(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
         self.assertGreater(long_gen["scratch"], short_gen["scratch"])
 
+    def test_qwen4_unrestricted_covers_intermediate_tails(self):
+        # An 8-layer affine LLLA model with no drafter must not allocate extra
+        # scratch for intermediate tail prefills (e.g. 33 rows crossing the
+        # 32 MiB moe_large packed bucket while tile is still 32).
+        for fmt in ("bf16", "nvfp4"):
+            base, r0 = self.qwen4_check(
+                f"tail-base-{fmt}", qwen4_config(8, "LLLA"),
+                "--capacity", "65536", "--chunk", "2048", "--kv-cache", fmt)
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+            for tail in (9, 31, 33, 49, 63, 65, 129, 255, 513, 545, 1025, 1569, 2047):
+                prompt = 65536 - 2048 + tail
+                req, r1 = self.qwen4_check(
+                    f"tail-{fmt}-{tail}", qwen4_config(8, "LLLA"),
+                    "--capacity", "65536", "--chunk", "2048", "--kv-cache", fmt,
+                    "--prompt", str(prompt), "--tokens", "1")
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                self.assertLessEqual(
+                    req["scratch"], base["scratch"],
+                    f"{fmt} tail={tail} scratch {req['scratch']} > unrestricted {base['scratch']}")
+
     def test_qwen4_mlx_layout(self):
         # Sparse files with representative dimensions. All the source
         # tensors are 16-byte aligned, so only conversions add copies.

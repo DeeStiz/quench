@@ -385,17 +385,15 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
         seen_cls = cls;
       }
     }
-    // Sample every tail allocation class below eff_chunk (power-of-two sizes
-    // plus intermediate thresholds) because smaller tails can trigger distinct
-    // kernel paths and scratch pool buckets not reused by eff_chunk.
-    if (!rc && o->capacity > eff_chunk) {
-      static const uint32_t tails[] = {1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1536};
-      for (size_t i = 0; i < sizeof tails / sizeof *tails && !rc; ++i) {
-        if (tails[i] < eff_chunk && tails[i] < o->capacity) {
-          uint32_t at = o->capacity - tails[i];
-          rc = qd_build_prefill_chunk(m, at, 0, tails[i], 0, ops, QD_MAX_OPS,
-                                      &count);
-        }
+    // Enumerate every reachable prefill tail width below min(eff_chunk, capacity)
+    // so intermediate kernel/padding transitions (such as moe_large switching
+    // from tile=32 to tile=16 at rows=64, which pushes rows=33..63 above the
+    // 32 MiB packed buffer bucket) cannot exceed the unrestricted plan.
+    if (!rc) {
+      uint32_t max_tail = eff_chunk < o->capacity ? eff_chunk : o->capacity;
+      for (uint32_t tail = 1; tail < max_tail && !rc; ++tail) {
+        uint32_t at = o->capacity - tail;
+        rc = qd_build_prefill_chunk(m, at, 0, tail, 0, ops, QD_MAX_OPS, &count);
       }
     }
   }

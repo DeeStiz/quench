@@ -214,7 +214,7 @@ Compare every generated ID and draft counter before filtering. Keep a timed pair
 
 ## Calibration (M5 Max, 48 GiB, December 20, 2026)
 
-Measured via `tests/plan_gpu_test.py` and `build/plan_probe` on `main` (`43fe6d7`, December 20) and refreshed for Qwen4 builder-reported scratch and Inkling-2 on December 21. Every tested model is within `−0.04%` to `+1.42%` of measured Metal allocation (Qwen4's unrestricted plan includes all reachable prefill tail classes `1..1536` below `chunk=2048`), and every pooled family's `--prompt`/`--tokens 64` scratch estimate matches the engine's `scratch_bytes` exactly (`+0` B):
+Measured via `tests/plan_gpu_test.py` and `build/plan_probe` on `main` (`43fe6d7`, December 20) and refreshed for Qwen4 builder-reported scratch and Inkling-2 on December 21. Every tested model is within `−0.04%` to `+1.42%` of measured Metal allocation (Qwen4 rows reflect sampled tail classes `1..1536` below `chunk=2048`; `src/plan_qwen4.c` now enumerates every tail width `1..min(eff_chunk, capacity) - 1`, pending re-measurement on the real checkpoint), and every pooled family's `--prompt`/`--tokens 64` scratch estimate matches the engine's `scratch_bytes` exactly (`+0` B):
 
 | Configuration | Planned GiB | Measured GiB | Error | Scratch (plan / engine) |
 | --- | ---: | ---: | ---: | --- |
