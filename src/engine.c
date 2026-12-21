@@ -145,6 +145,7 @@ static int find_parts(qd_engine *e) {
 
 static int setup(qd_engine *e, const char *directory, const char *metallib) {
   const qd_engine_options *o = &e->options;
+  e->park.disk.lock_fd = -1;
   char *error = e->error;
   size_t size = sizeof e->error;
   int use_dflash = o->dflash_dir && o->dflash_dir[0];
