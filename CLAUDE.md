@@ -6,7 +6,7 @@ These instructions and [`scripts/codex-gate.cjs`](scripts/codex-gate.cjs) are fo
 
 These apply when `CLAUDE_CODE_REMOTE` is `true` (a claude.ai/code session on Ubuntu). Steps in AGENTS.md that use this Mac, `quench-build`, `launchctl`, remote Linux workers or `~/.local/bin` don't apply there, because none of them exist in the cloud.
 
-- **Test command:** `bash scripts/check.sh`. The Stop hook runs it too. It requests fixes twice, then warns on a third failure. A warning still blocks merging. Node.js reads the hook session ID and runs the review helper. If a check is wrong or a package is missing, say so in the PR instead of changing the check, since the checks are what let the owner trust an unattended PR.
+- **Test command:** `bash scripts/check.sh`. Run it yourself before opening or merging the PR. `.claude/` isn't in the repository, so a fresh clone has no Stop hook to run it for you. Where the hook is installed, it requests fixes twice, then warns on a third failure. A failed check or a warning still blocks merging. Node.js reads the hook session ID and runs the review helper. If a check is wrong or a package is missing, say so in the PR instead of changing the check, since the checks are what let the owner trust an unattended PR.
 - **Done means** a PR to `main` from a task branch, `scripts/check.sh` passing, Codex's review complete on the final head, and a PR description listing what still needs the Mac (any Metal, GPU, model or speed check).
 - **Off limits:**
   - Metal shaders, `.m` files and GPU behaviour can't be built or run here. Change them only when the task asks, and say in the PR that they're untested.
