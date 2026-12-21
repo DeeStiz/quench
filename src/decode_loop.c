@@ -708,6 +708,16 @@ static int trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
       ple_finish(d);
     return -1;
   }
+  // A later submission (including DFlash/MTP commit) replaces the stamp buffer.
+  if (verify && stage_profiling() && getenv("QUENCH_TRACE_VERIFY")) {
+    uint32_t stamps = stage_stamp_count();
+    for (uint32_t k = 0; k + 1 < stamps; ++k) {
+      uint32_t op = stage_stamp_op(k);
+      fprintf(stderr, "verify\t%u\t%u\t%u\t%s\t%.9f\n", d->position, rows, op,
+              stage_stamp_kernel(k),
+              stage_stamp_seconds(k + 1) - stage_stamp_seconds(k));
+    }
+  }
   return trunk_advance(d, tokens, rows, verify, next);
 }
 
