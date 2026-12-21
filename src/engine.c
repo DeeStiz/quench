@@ -11,6 +11,7 @@
 #include "dflash.h"
 #include "ple_layout.h"
 #include "stage_device.h"
+#include "turn_state.h"
 #include "vision.h"
 
 #include <dispatch/dispatch.h>
@@ -254,7 +255,7 @@ static int setup(qd_engine *e, const char *directory, const char *metallib) {
     if (!(e->park.live = malloc((size_t)o->capacity * sizeof *e->park.live)))
       return fail(error, size, "out of memory");
   }
-  if (o->park_count && find_parts(e))
+  if (find_parts(e))
     return fail(error, size, "cannot find the attention caches to park");
   if (disk) {
     uint8_t check[32];
@@ -497,20 +498,203 @@ static int q4_on_progress(void *context, uint32_t done, uint32_t total) {
   return p->q->prefill_progress(p->q->context, p->offset + done, p->q->count);
 }
 
+typedef struct {
+  const qd_engine_request *q;
+  qwen4_park_state *pk;
+  uint32_t prompt_count;
+  int plain;
+} q4_preempt_ctx;
+
+static int q4_check_preempt(void *ctx, uint32_t generated) {
+  q4_preempt_ctx *pc = ctx;
+  if (!pc->q->preempt_check || !pc->q->turn_out ||
+      pc->q->stop_count > QD_TURN_MAX_STOPS ||
+      !pc->q->preempt_check(pc->q->context, generated))
+    return 0;
+  if (!pc->q->turn_max_bytes)
+    return 1;
+  uint32_t pos = pc->prompt_count + generated - 1u;
+  uint64_t dev = q4_park_turn_bytes(pc->pk, pos);
+  uint64_t carry = pc->plain ? 0 : (uint64_t)Q4_STREAMS * sizeof(uint16_t);
+  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
+                 ((uint64_t)pc->prompt_count + generated) * sizeof(uint32_t) +
+                 carry + dev;
+  return est <= pc->q->turn_max_bytes;
+}
+
+static int save_q4_turn(qd_engine *e, const qd_engine_request *q,
+                        const uint32_t *prompt_ids, uint32_t prompt_count,
+                        const uint32_t *gen_ids, uint32_t gen_count,
+                        uint32_t max_tokens, const uint32_t *stops,
+                        uint32_t stop_count, int sampling,
+                        const qd_engine_sampling *samp, int plain,
+                        const qd_engine_result *r) {
+  if (!q->turn_out || stop_count > QD_TURN_MAX_STOPS)
+    return 0;
+  qd_decoder *d = e->decoder;
+  qwen4_park_state *pk = &e->park;
+  uint32_t position, bank, older, last;
+  qd_decoder_state(d, &position, &bank, &older, &last);
+  uint32_t last_df_rows = 0, copy_state[5] = {0};
+  qd_decoder_get_turn_meta(d, &last_df_rows, copy_state);
+  uint64_t dev_bytes = q4_park_turn_bytes(pk, position);
+  if (dev_bytes > SIZE_MAX)
+    return -1;
+  qd_turn_state *ts = qd_turn_state_new();
+  if (!ts)
+    return -1;
+  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
+  if ((dev_bytes && !dev) ||
+      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count) ||
+      (!plain && qd_turn_state_set_bytes(&ts->carry, &ts->carry_bytes,
+                                         qd_decoder_last_hidden(d),
+                                         (size_t)Q4_STREAMS * sizeof(uint16_t))) ||
+      q4_park_turn_transfer(pk, position, bank, dev, 1)) {
+    free(dev);
+    qd_turn_state_free(ts);
+    return -1;
+  }
+  ts->arch = QD_ARCH_QWEN4;
+  ts->capacity = e->options.capacity;
+  ts->pos = position;
+  ts->bank = bank;
+  ts->pending_id = gen_ids[gen_count - 1u];
+  ts->max_tokens = max_tokens;
+  ts->stop_count = stop_count;
+  if (stop_count)
+    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
+  ts->has_sampling = sampling;
+  if (sampling && samp)
+    ts->sampling = *samp;
+  ts->sample_cursor = gen_count;
+  ts->copy_misses = copy_state[0];
+  ts->copy_pause = copy_state[1];
+  ts->draft_head_offset = e->options.depth ? qd_decoder_head_offset(d) : 0;
+  ts->draft_last_rows = last_df_rows;
+  ts->extra_history[0] = older;
+  ts->extra_history[1] = last;
+  ts->reuse = (uint32_t)q->reuse;
+  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
+  memcpy(ts->stats_copy, copy_state + 2, sizeof ts->stats_copy);
+  ts->first_id_s = r->first_id_s;
+  ts->decode_gpu_s = r->decode_gpu_s;
+  ts->device_state = dev;
+  ts->device_bytes = (size_t)dev_bytes;
+  *q->turn_out = ts;
+  return 1;
+}
+
 static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
                         qd_engine_result *r) {
   qd_engine *e = (qd_engine *)a;
   qwen4_park_state *pk = &e->park;
   const qd_engine_options *o = &e->options;
   memset(r, 0, sizeof *r);
+  if (q->turn_out)
+    *q->turn_out = NULL;
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->prewarm_variants = e->prewarm_variants;
-  const uint32_t *ids = q->ids;
-  uint32_t count = q->count, tokens = q->max_tokens;
   if (e->failed)
     return fail(e->error, sizeof e->error, "an earlier request failed");
   int plain = !o->depth && !e->dflash;
+  qd_decoder *d = e->decoder;
+  uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
+  const qd_turn_state *ts = q->resume_turn;
+  if (ts) {
+    if (qd_turn_state_validate(ts, QD_ARCH_QWEN4, o->capacity,
+                               (uint32_t)e->ple.vocab))
+      return fail(e->error, sizeof e->error, "invalid Qwen4 turn state");
+    uint64_t need_dev = q4_park_turn_bytes(pk, ts->pos);
+    size_t need_carry = plain ? 0 : (size_t)Q4_STREAMS * sizeof(uint16_t);
+    if (ts->bank > 1 || ts->device_bytes != need_dev ||
+        ts->carry_bytes != need_carry)
+      return fail(e->error, sizeof e->error, "Qwen4 turn state size mismatch");
+    qd_decoder_vision(d, NULL);
+    forget(e);
+    e->failed = 1;
+    e->used = 1;
+    if (q4_park_turn_transfer(pk, ts->pos, ts->bank, ts->device_state, 0))
+      return fail(e->error, sizeof e->error, "cannot restore Qwen4 turn state");
+    if (qd_decoder_start(d, ts->pos, ts->bank, ts->extra_history[0],
+                         ts->extra_history[1]) ||
+        (o->depth &&
+         qd_decoder_mtp(d, o->depth, limit, ts->draft_head_offset,
+                        o->batch_verify)))
+      return decoder_error(e, "restore turn");
+    qd_decoder_carry(d, NULL);
+    const qd_engine_sampling *qs = ts->has_sampling ? &ts->sampling : NULL;
+    if (qd_decoder_sampling(d, qs)) {
+      qd_decoder_sampling(d, NULL);
+      return decoder_error(e, "sampling");
+    }
+    if (ts->has_sampling)
+      for (uint32_t i = 0; i < ts->generated; ++i)
+        qd_decoder_seen(d, ts->ids[ts->prompt_count + i]);
+    uint32_t *out = malloc((size_t)ts->max_tokens * sizeof *out);
+    if (!out) {
+      qd_decoder_sampling(d, NULL);
+      return fail(e->error, sizeof e->error, "out of memory");
+    }
+    memcpy(out, ts->ids + ts->prompt_count, (size_t)ts->generated * sizeof *out);
+    uint32_t copy_state[5] = {ts->copy_misses, ts->copy_pause,
+                              ts->stats_copy[0], ts->stats_copy[1],
+                              ts->stats_copy[2]};
+    q4_preempt_ctx pctx = {q, pk, ts->prompt_count, plain};
+    qd_decoder_resume_state(d, ts->generated, ts->draft_last_rows, copy_state,
+                            ts->stats_mtp);
+    qd_decoder_preempt(d, (q->preempt_check && q->turn_out) ? q4_check_preempt : NULL,
+                       &pctx);
+    double first_at = now(), gpu = qd_decoder_gpu_seconds(d);
+    uint32_t overlapped = qd_decoder_overlapped(d), stats[5] = {0};
+    if (qd_decoder_stream(d, q->emit, q->context, ts->stops, ts->stop_count) ||
+        qd_decoder_copy(d, o->copy_gram, copy_limit(o), ts->ids,
+                        ts->prompt_count + ts->generated,
+                        ts->prompt_count + ts->max_tokens) ||
+        (plain ? qd_decoder_plain_stream(d, ts->pending_id, ts->max_tokens, out)
+               : qd_decoder_speculate(d, ts->pending_id,
+                                      (const uint16_t *)ts->carry,
+                                      ts->max_tokens, out, NULL, stats))) {
+      qd_decoder_preempt(d, NULL, NULL);
+      qd_decoder_stream(d, NULL, NULL, NULL, 0);
+      qd_decoder_sampling(d, NULL);
+      free(out);
+      forget(e);
+      return decoder_error(e, plain ? "decode" : "speculate");
+    }
+    int paused = qd_decoder_was_paused(d);
+    qd_decoder_preempt(d, NULL, NULL);
+    qd_decoder_stream(d, NULL, NULL, NULL, 0);
+    qd_decoder_sampling(d, NULL);
+    uint32_t n = qd_decoder_generated(d);
+    if (plain && n)
+      stats[2] = n - 1;
+    memcpy(r->mtp, stats, sizeof r->mtp);
+    qd_decoder_copy_stats(d, r->copy);
+    r->generated = n;
+    r->first_id_s = ts->first_id_s;
+    r->decode_wall_s = now() - first_at;
+    r->decode_gpu_s = ts->decode_gpu_s + (qd_decoder_gpu_seconds(d) - gpu);
+    r->overlapped = qd_decoder_overlapped(d) - overlapped;
+    r->variants = qd_decoder_variants(d);
+    r->evictions = qd_decoder_evictions(d);
+    r->scratch_bytes = qd_model_scratch_bytes(e->model);
+    if (paused && save_q4_turn(e, q, ts->ids, ts->prompt_count, out, n,
+                               ts->max_tokens, ts->stops, ts->stop_count,
+                               ts->has_sampling, &ts->sampling, plain, r) < 0) {
+      free(out);
+      forget(e);
+      return fail(e->error, sizeof e->error, "cannot save Qwen4 turn state");
+    }
+    pk->live_len = 0;
+    pk->live_ok = 0;
+    free(out);
+    r->parked_bytes = q4_parked_total(pk, NULL, NULL, &r->parked);
+    e->failed = 0;
+    return 0;
+  }
+  const uint32_t *ids = q->ids;
+  uint32_t count = q->count, tokens = q->max_tokens;
   if (!qd_request_fits(o->capacity, count, tokens))
     return fail(e->error, sizeof e->error,
                 "the request must stay below position %u and within the "
@@ -519,8 +703,6 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
   for (uint32_t i = 0; i < count; ++i)
     if (ids[i] >= e->ple.vocab)
       return fail(e->error, sizeof e->error, "token ID outside the vocabulary");
-  qd_decoder *d = e->decoder;
-  uint32_t limit = o->vocab_limit ? o->vocab_limit : (uint32_t)e->ple.vocab;
   if (q->vision && (q->reuse || !qv_valid(q->vision, ids, count, QV_DIM)))
     return fail(e->error, sizeof e->error, "invalid image request");
   qd_decoder_vision(d, q->vision);
@@ -814,17 +996,25 @@ select:
   uint32_t stats[5] = {0};
   if (sampling && !plain)
     qd_decoder_seen(d, first);
+  q4_preempt_ctx pctx = {q, pk, count, plain};
+  qd_decoder_preempt(d, (!q->vision && q->preempt_check && q->turn_out)
+                            ? q4_check_preempt
+                            : NULL,
+                     &pctx);
   if (qd_decoder_stream(d, q->emit, q->context, q->stops, q->stop_count) ||
       qd_decoder_copy(d, o->copy_gram, copy_limit(o), ids, count,
                       count + tokens) ||
       (plain ? qd_decoder_plain_stream(d, first, tokens, out)
              : qd_decoder_speculate(d, first, hidden, tokens, out, NULL, stats))) {
+    qd_decoder_preempt(d, NULL, NULL);
     qd_decoder_stream(d, NULL, NULL, NULL, 0);
     qd_decoder_sampling(d, NULL);
     free(out);
     forget(e);
     return decoder_error(e, plain ? "decode" : "speculate");
   }
+  int paused = qd_decoder_was_paused(d);
+  qd_decoder_preempt(d, NULL, NULL);
   qd_decoder_stream(d, NULL, NULL, NULL, 0);
   qd_decoder_sampling(d, NULL);
   uint32_t n = qd_decoder_generated(d);
@@ -839,21 +1029,32 @@ select:
   r->variants = qd_decoder_variants(d);
   r->evictions = qd_decoder_evictions(d);
   r->scratch_bytes = qd_model_scratch_bytes(e->model);
-  uint32_t position, bank, older, last;
-  qd_decoder_state(d, &position, &bank, &older, &last);
-  if (n && position == count + n - 1 &&
-      (!o->depth || qd_decoder_head_offset(d) + 1 == position)) {
-    memcpy(pk->live, ids, (size_t)count * sizeof *ids);
-    memcpy(pk->live + count, out, (size_t)(n - 1) * sizeof *out);
-    pk->live_len = position;
-    pk->greedy_prompt = sampling ? 0 : count;
-    pk->greedy_budget = tokens;
-    pk->live_bank = bank;
-    if (o->depth)
-      memcpy(pk->live_carry, qd_decoder_last_hidden(d), sizeof pk->live_carry);
-    pk->live_ok = 1;
-  } else {
+  if (paused) {
+    if (save_q4_turn(e, q, ids, count, out, n, tokens, q->stops, q->stop_count,
+                     sampling, qs, plain, r) < 0) {
+      free(out);
+      forget(e);
+      return fail(e->error, sizeof e->error, "cannot save Qwen4 turn state");
+    }
     pk->live_len = 0;
+    pk->live_ok = 0;
+  } else {
+    uint32_t position, bank, older, last;
+    qd_decoder_state(d, &position, &bank, &older, &last);
+    if (n && position == count + n - 1 &&
+        (!o->depth || qd_decoder_head_offset(d) + 1 == position)) {
+      memcpy(pk->live, ids, (size_t)count * sizeof *ids);
+      memcpy(pk->live + count, out, (size_t)(n - 1) * sizeof *out);
+      pk->live_len = position;
+      pk->greedy_prompt = sampling ? 0 : count;
+      pk->greedy_budget = tokens;
+      pk->live_bank = bank;
+      if (o->depth)
+        memcpy(pk->live_carry, qd_decoder_last_hidden(d), sizeof pk->live_carry);
+      pk->live_ok = 1;
+    } else {
+      pk->live_len = 0;
+    }
   }
   if (q->vision) {
     forget(e);

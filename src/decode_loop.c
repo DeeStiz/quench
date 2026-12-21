@@ -146,6 +146,12 @@ struct qd_decoder {
   qd_candidate *candidates;
   double *probs;
   uint32_t stop_ids[QD_STOP_IDS], stop_count, generated;
+  // Deterministic verification-block preemption hooks (src/turn_state.h).
+  int (*preempt_check)(void *context, uint32_t generated);
+  void *preempt_context;
+  int paused;
+  uint32_t resume_generated, resume_last_df_rows, saved_last_df_rows;
+  uint32_t resume_copy[5], resume_mtp[4];
   // A residual row to fold into the head with the next prefill's first ID.
   int carry;
   uint16_t carry_hidden[STREAMS];
@@ -1692,6 +1698,45 @@ void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats) {
   stats[2] = d->copy.accepted;
 }
 
+void qd_decoder_preempt(qd_decoder *d,
+                        int (*check)(void *context, uint32_t generated),
+                        void *context) {
+  d->preempt_check = check;
+  d->preempt_context = context;
+  d->paused = 0;
+}
+
+void qd_decoder_resume_state(qd_decoder *d, uint32_t generated,
+                             uint32_t last_df_rows,
+                             const uint32_t copy_state[5],
+                             const uint32_t mtp_stats[4]) {
+  d->resume_generated = generated;
+  d->resume_last_df_rows = last_df_rows;
+  if (copy_state)
+    memcpy(d->resume_copy, copy_state, sizeof d->resume_copy);
+  else
+    memset(d->resume_copy, 0, sizeof d->resume_copy);
+  if (mtp_stats)
+    memcpy(d->resume_mtp, mtp_stats, sizeof d->resume_mtp);
+  else
+    memset(d->resume_mtp, 0, sizeof d->resume_mtp);
+}
+
+int qd_decoder_was_paused(const qd_decoder *d) { return d->paused; }
+
+void qd_decoder_get_turn_meta(const qd_decoder *d, uint32_t *last_df_rows,
+                              uint32_t copy_state[5]) {
+  if (last_df_rows)
+    *last_df_rows = d->saved_last_df_rows;
+  if (copy_state) {
+    copy_state[0] = d->copy.misses;
+    copy_state[1] = d->copy.pause;
+    copy_state[2] = d->copy.blocks;
+    copy_state[3] = d->copy.proposed;
+    copy_state[4] = d->copy.accepted;
+  }
+}
+
 static int is_stop(const qd_decoder *d, uint32_t id) {
   for (uint32_t i = 0; i < d->stop_count; ++i)
     if (d->stop_ids[i] == id)
@@ -1893,14 +1938,20 @@ int qd_decoder_stream(qd_decoder *d,
 // pending, and the callback can replace it before the next PLE lookup.
 int qd_decoder_plain_stream(qd_decoder *d, uint32_t first, uint32_t max_tokens,
                             uint32_t *tokens) {
-  d->generated = 0;
+  uint32_t i = 0;
+  if (d->resume_generated) {
+    i = d->resume_generated;
+    d->resume_generated = 0;
+  }
+  d->generated = i;
+  d->paused = 0;
   if (d->mtp || d->dflash)
     return fail(d, "plain streaming needs a plain engine");
-  if (max_tokens && !qd_positions_fit(qd_model_capacity(d->model), d->position,
-                                      max_tokens - 1))
+  if (max_tokens > i && !qd_positions_fit(qd_model_capacity(d->model),
+                                          d->position, max_tokens - i - 1))
     return fail(d, "decode beyond cache capacity");
   uint32_t next = first;
-  for (uint32_t i = 0; i < max_tokens; ++i) {
+  for (; i < max_tokens; ++i) {
     if (i && qd_decoder_step(d, tokens[i - 1], &next))
       return -1;
     if (i && d->sampling)
@@ -1911,6 +1962,11 @@ int qd_decoder_plain_stream(qd_decoder *d, uint32_t first, uint32_t max_tokens,
     ++d->generated;
     if (emit_new(d, tokens + i, 1))
       break;
+    if (d->generated < max_tokens && d->preempt_check &&
+        d->preempt_check(d->preempt_context, d->generated)) {
+      d->paused = 1;
+      break;
+    }
   }
   return 0;
 }
@@ -2027,8 +2083,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
   if (!d->mtp && !d->dflash)
     return fail(d, "MTP or DFlash2 is not configured");
-  if (max_tokens && !qd_positions_fit(qd_model_capacity(d->model), d->position,
-                                      max_tokens - 1))
+  uint32_t resume_n = d->resume_generated;
+  d->resume_generated = 0;
+  d->paused = 0;
+  if (max_tokens > resume_n &&
+      !qd_positions_fit(qd_model_capacity(d->model), d->position,
+                        max_tokens - resume_n - 1))
     return fail(d, "speculation beyond cache capacity");
   uint16_t (*verified_hidden)[STREAMS] = d->verified_hidden;
   uint16_t *hidden = d->draft_hidden_host;
@@ -2052,7 +2112,20 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   copier *c = &d->copy;
   int stopped = 0;
   d->generated = 0;
-  if (max_tokens) {
+  if (resume_n) {
+    n = resume_n;
+    d->generated = n;
+    last_df_rows = d->resume_last_df_rows ? d->resume_last_df_rows : QD_VERIFY_ROWS;
+    c->misses = d->resume_copy[0];
+    c->pause = d->resume_copy[1];
+    c->blocks = d->resume_copy[2];
+    c->proposed = d->resume_copy[3];
+    c->accepted = d->resume_copy[4];
+    proposed = d->resume_mtp[0];
+    accepted = d->resume_mtp[1];
+    calls = d->resume_mtp[2];
+    blocks = d->resume_mtp[3];
+  } else if (max_tokens) {
     tokens[n++] = first;
     stopped = emit_new(d, tokens, 1);
     if (c->gram)
@@ -2286,8 +2359,14 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     if (c->gram)
       for (uint32_t i = n - rows; i < n; ++i)
         copy_add(c, tokens[i]);
+    if (!stopped && n < max_tokens && d->preempt_check &&
+        d->preempt_check(d->preempt_context, n)) {
+      d->paused = 1;
+      break;
+    }
   }
   d->generated = n;
+  d->saved_last_df_rows = last_df_rows;
   // Leave the trunk and head/DFlash2 caches synced through all fed rows.
   if (d->dflash) {
     if (d->pending_delta) {

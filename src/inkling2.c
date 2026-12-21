@@ -12,6 +12,7 @@
 #include "inkling2_graph.h"
 #include "stage_device.h"
 #include "target_sampling.h"
+#include "turn_state.h"
 #include "verify_width.h"
 #include "weights_bind.h"
 
@@ -538,12 +539,83 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
   return 0;
 }
 
-static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
-                       uint32_t *out, int (*emit)(void *, uint32_t *, uint32_t),
-                       void *ctx, const uint32_t *stops, uint32_t stop_count,
-                       uint32_t *out_n, uint32_t mtp_stats[4]) {
+static int pause_ink_turn(ink_engine *e, const qd_engine_request *q,
+                          const ink_dspark_hooks *dsp,
+                          const uint32_t *prompt_ids, uint32_t prompt_count,
+                          const uint32_t *gen_ids, uint32_t gen_count,
+                          uint32_t max_tokens, const uint32_t *stops,
+                          uint32_t stop_count, uint32_t last_ds_rows,
+                          const qd_dspark_feedback *window,
+                          const uint32_t mtp_stats[4], double first_id_s,
+                          double decode_gpu_s) {
+  if (!q || !q->preempt_check || !q->turn_out || *q->turn_out ||
+      stop_count > QD_TURN_MAX_STOPS)
+    return 0;
+  uint64_t dev_bytes = ink_park_turn_bytes(&e->park, dsp, e->pos);
+  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
+                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
+                 dev_bytes;
+  if (dev_bytes > SIZE_MAX || (q->turn_max_bytes && est > q->turn_max_bytes))
+    return 0;
+  qd_turn_state *ts = qd_turn_state_new();
+  if (!ts)
+    return -1;
+  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
+  if ((dev_bytes && !dev) ||
+      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count)) {
+    free(dev);
+    qd_turn_state_free(ts);
+    return -1;
+  }
+  if (dev_bytes)
+    ink_park_turn_transfer(&e->park, e->g.state, stage_data, dsp, dev, e->pos,
+                           1);
+  ts->arch = QD_ARCH_INKLING2;
+  ts->capacity = e->options.capacity;
+  ts->pos = e->pos;
+  ts->pending_id = gen_ids[gen_count - 1u];
+  ts->max_tokens = max_tokens;
+  ts->stop_count = stop_count;
+  if (stop_count)
+    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
+  ts->has_sampling = e->g.sampling;
+  if (e->g.sampling)
+    ts->sampling = e->g.sample;
+  ts->sample_cursor = gen_count;
+  ts->copy_misses = e->copy.misses;
+  ts->copy_pause = e->copy.pause;
+  ts->draft_last_rows = last_ds_rows;
+  ts->draft_feedback[0] = window->blocks;
+  ts->draft_feedback[1] = window->offered;
+  ts->draft_feedback[2] = window->hits;
+  ts->draft_feedback[3] = window->resume;
+  ts->reuse = (uint32_t)q->reuse;
+  memcpy(ts->stats_mtp, mtp_stats, sizeof ts->stats_mtp);
+  ts->stats_copy[0] = e->copy.blocks;
+  ts->stats_copy[1] = e->copy.proposed;
+  ts->stats_copy[2] = e->copy.accepted;
+  ts->first_id_s = first_id_s;
+  ts->decode_gpu_s = decode_gpu_s;
+  ts->device_state = dev;
+  ts->device_bytes = (size_t)dev_bytes;
+  ink_park_forget(&e->park);
+  *q->turn_out = ts;
+  return 1;
+}
+
+static int decode_loop(ink_engine *e, const qd_engine_request *req,
+                       const qd_turn_state *resume,
+                       const ink_dspark_hooks *dsp,
+                       const uint32_t *prompt_ids, uint32_t prompt_count,
+                       uint32_t first, uint32_t max_tokens, uint32_t *out,
+                       int (*emit)(void *, uint32_t *, uint32_t), void *ctx,
+                       const uint32_t *stops, uint32_t stop_count,
+                       double first_id_s, double gpu_base, double gpu0,
+                       uint32_t *out_n, uint32_t mtp_stats[4], int *paused) {
   uint32_t n = 0, proposed = 0, accepted = 0, calls = 0, blocks = 0;
   int stopped = 0;
+  if (paused)
+    *paused = 0;
   ink_copier *c = &e->copy;
   int use_dspark = e->dspark != NULL && e->options.batch_verify;
   // Back off proposals only. Committing target rows keeps resumed drafting
@@ -553,7 +625,19 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
   ds_owed owed = {0};
   uint32_t last_ds_rows = e->ds_max_drafts + 1u;
 
-  if (max_tokens) {
+  if (resume) {
+    n = resume->generated;
+    memcpy(out, resume->ids + resume->prompt_count, (size_t)n * sizeof *out);
+    proposed = resume->stats_mtp[0];
+    accepted = resume->stats_mtp[1];
+    calls = resume->stats_mtp[2];
+    blocks = resume->stats_mtp[3];
+    last_ds_rows = resume->draft_last_rows;
+    window.blocks = resume->draft_feedback[0];
+    window.offered = resume->draft_feedback[1];
+    window.hits = resume->draft_feedback[2];
+    window.resume = resume->draft_feedback[3];
+  } else if (max_tokens) {
     out[n++] = first;
     if (emit && emit(ctx, &out[0], 1))
       stopped = 1;
@@ -769,11 +853,41 @@ static int decode_loop(ink_engine *e, uint32_t first, uint32_t max_tokens,
         mark_seen(e, base[i]);
       copy_add(c, base[i]);
     }
+    if (!stopped && n < max_tokens && req && req->preempt_check &&
+        req->turn_out && req->preempt_check(req->context, n)) {
+      uint64_t dev_bytes = ink_park_turn_bytes(&e->park, dsp, e->pos);
+      uint64_t est = (uint64_t)sizeof(qd_turn_state) +
+                     ((uint64_t)prompt_count + n) * sizeof(uint32_t) +
+                     dev_bytes;
+      if (!req->turn_max_bytes || est <= req->turn_max_bytes) {
+        if (use_dspark && (owed.restore_keep || owed.commit_rows)) {
+          uint32_t ds_ops = 0;
+          if (build_dspark_block(e, &owed, e->pos, 0, NULL, e->ops, INK_MAX_OPS,
+                                 &ds_ops) ||
+              submit_ops(e, e->ops, ds_ops))
+            return -1;
+          memset(&owed, 0, sizeof owed);
+        }
+        uint32_t stats[4] = {proposed, accepted, calls, blocks};
+        int ps = pause_ink_turn(e, req, dsp, prompt_ids, prompt_count, out, n,
+                                max_tokens, stops, stop_count, last_ds_rows,
+                                &window, stats, first_id_s,
+                                gpu_base + (e->gpu_seconds - gpu0));
+        if (ps < 0)
+          return -1;
+        if (ps > 0) {
+          if (paused)
+            *paused = 1;
+          break;
+        }
+      }
+    }
   }
 
   // Flush any deferred rollback & DSpark context commit so resident state
   // (for prefix reuse, snapshots, and parking) stays 100% synced at e->pos!
-  if (use_dspark && (owed.restore_keep || owed.commit_rows)) {
+  if ((!paused || !*paused) && use_dspark &&
+      (owed.restore_keep || owed.commit_rows)) {
     uint32_t ds_ops = 0;
     if (build_dspark_block(e, &owed, e->pos, 0, NULL, e->ops, INK_MAX_OPS,
                            &ds_ops) ||
@@ -1318,7 +1432,8 @@ static int inkling2_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
                 count + tokens))
     return -1;
   uint32_t gen = 0;
-  if (decode_loop(e, out[0], tokens, out, NULL, NULL, NULL, 0, &gen, r->mtp))
+  if (decode_loop(e, NULL, NULL, NULL, ids, count, out[0], tokens, out, NULL,
+                  NULL, NULL, 0, r->first_id_s, 0.0, gpu0, &gen, r->mtp, NULL))
     return -1;
   r->generated = gen;
   r->decode_wall_s = now() - first_at;
@@ -1344,6 +1459,75 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->prewarm_variants = e->prewarm_variants;
   if (e->failed)
     return fail(e->g.error, sizeof e->g.error, "an earlier request failed");
+  if (q->turn_out)
+    *q->turn_out = NULL;
+  ink_dspark_hooks ds = dspark_hooks(e);
+  const ink_dspark_hooks *dsp = e->dspark ? &ds : NULL;
+  const qd_turn_state *ts = q->resume_turn;
+  if (ts) {
+    if (qd_turn_state_validate(ts, QD_ARCH_INKLING2, e->options.capacity,
+                               e->g.unpadded_vocab))
+      return fail(e->g.error, sizeof e->g.error, "invalid Inkling-2 turn state");
+    uint64_t need_dev = ink_park_turn_bytes(&e->park, dsp, ts->pos);
+    if (ts->device_bytes != need_dev)
+      return fail(e->g.error, sizeof e->g.error, "Inkling-2 turn state size mismatch");
+    e->g.sampling = ts->has_sampling;
+    if (e->g.sampling) {
+      e->g.sample = ts->sampling;
+      reset_seen(e);
+      for (uint32_t i = 0; i < ts->generated; ++i)
+        mark_seen(e, ts->ids[ts->prompt_count + i]);
+    }
+    e->failed = 1;
+    e->used = 1;
+    ink_park_forget(&e->park);
+    ink_park_turn_transfer(&e->park, e->g.state, stage_data, dsp,
+                           ts->device_state, ts->pos, 0);
+    e->pos = ts->pos;
+    uint32_t *out = malloc((size_t)ts->max_tokens * sizeof(uint32_t));
+    if (!out)
+      return fail(e->g.error, sizeof e->g.error, "out of memory");
+    if (copy_init(e, e->options.copy_gram, e->options.copy_limit, ts->ids,
+                  ts->prompt_count + ts->generated,
+                  ts->prompt_count + ts->max_tokens)) {
+      free(out);
+      return -1;
+    }
+    e->copy.misses = ts->copy_misses;
+    e->copy.pause = ts->copy_pause;
+    e->copy.blocks = ts->stats_copy[0];
+    e->copy.proposed = ts->stats_copy[1];
+    e->copy.accepted = ts->stats_copy[2];
+    double first_at = now(), gpu0 = e->gpu_seconds;
+    uint32_t ov0 = e->overlapped, gen = 0;
+    int paused = 0;
+    int st = decode_loop(e, q, ts, dsp, ts->ids, ts->prompt_count,
+                         ts->pending_id, ts->max_tokens, out, q->emit,
+                         q->context, ts->stops, ts->stop_count, ts->first_id_s,
+                         ts->decode_gpu_s, gpu0, &gen, r->mtp, &paused);
+    if (st) {
+      free(out);
+      ink_park_forget(&e->park);
+      return -1;
+    }
+    r->first_id_s = ts->first_id_s;
+    r->generated = gen;
+    r->decode_wall_s = now() - first_at;
+    r->decode_gpu_s = ts->decode_gpu_s + (e->gpu_seconds - gpu0);
+    r->overlapped = e->overlapped - ov0;
+    r->copy[0] = e->copy.blocks;
+    r->copy[1] = e->copy.proposed;
+    r->copy[2] = e->copy.accepted;
+    r->variants = qd_graph_cache_count(&e->cache);
+    r->evictions = (uint32_t)e->cache.evictions;
+    r->scratch_bytes = e->g.scratch.bytes;
+    if (!paused)
+      ink_park_record_live(&e->park, ts->ids, ts->prompt_count, out, gen, e->pos);
+    free(out);
+    r->parked_bytes = ink_park_total(&e->park, &r->parked);
+    e->failed = 0;
+    return 0;
+  }
   uint32_t count = q->count, tokens = q->max_tokens;
   if (!qd_request_fits(e->options.capacity, count, tokens))
     return fail(e->g.error, sizeof e->g.error, "request exceeds capacity %u",
@@ -1362,9 +1546,6 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   uint32_t from = 0, first = 0;
   int have_first = 0;
   r->reuse_source = QD_REUSE_NONE;
-
-  ink_dspark_hooks ds = dspark_hooks(e);
-  const ink_dspark_hooks *dsp = e->dspark ? &ds : NULL;
 
   if (q->reuse && e->used) {
     ink_resume_info ri = {0};
@@ -1489,8 +1670,10 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   }
 
   uint32_t gen = 0;
-  int st = decode_loop(e, first, tokens, out, q->emit, q->context, q->stops,
-                       q->stop_count, &gen, r->mtp);
+  int paused = 0;
+  int st = decode_loop(e, q, NULL, dsp, q->ids, count, first, tokens, out,
+                       q->emit, q->context, q->stops, q->stop_count,
+                       r->first_id_s, 0.0, gpu0, &gen, r->mtp, &paused);
   if (st) {
     free(out);
     ink_park_forget(&e->park);
@@ -1507,7 +1690,8 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   r->variants = qd_graph_cache_count(&e->cache);
   r->evictions = (uint32_t)e->cache.evictions;
   r->scratch_bytes = e->g.scratch.bytes;
-  ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
+  if (!paused)
+    ink_park_record_live(&e->park, q->ids, count, out, gen, e->pos);
   free(out);
   r->parked_bytes = ink_park_total(&e->park, &r->parked);
   e->failed = 0;

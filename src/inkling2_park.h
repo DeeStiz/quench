@@ -131,4 +131,12 @@ uint32_t ink_park_disk_resume(ink_park_store *st, const ink_visit_state *vs,
                               const ink_dspark_hooks *ds, const uint32_t *ids,
                               uint32_t limit, uint32_t chunk);
 
+// Deterministic turn-state device snapshot helpers (src/turn_state.h).
+uint64_t ink_park_turn_bytes(const ink_park_store *st,
+                             const ink_dspark_hooks *ds, uint32_t len);
+void ink_park_turn_transfer(const ink_park_store *st, const ink_visit_state *vs,
+                            ink_stage_data_fn data_fn,
+                            const ink_dspark_hooks *ds, uint8_t *buf,
+                            uint32_t len, int save);
+
 #endif

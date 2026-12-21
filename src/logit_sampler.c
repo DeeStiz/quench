@@ -426,6 +426,20 @@ void qs_record(qs_sampler *s, uint32_t id) {
     s->count[id] = 1;
 }
 
+uint64_t qs_rng(const qs_sampler *s) { return s ? s->rng : 0; }
+
+int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p,
+               uint64_t rng, const uint32_t *seen_ids, uint32_t seen_count) {
+  if (qs_begin(slot, vocab, p))
+    return -1;
+  qs_sampler *s = *slot;
+  for (uint32_t i = 0; i < seen_count; ++i)
+    if (seen_ids[i] < vocab)
+      s->count[seen_ids[i]] = 1;
+  s->rng = rng;
+  return 0;
+}
+
 // Only the drawn mass needs an ID tie-break. Tag *all* keys with that
 // mass (signed zero, rounded logits, penalties), then find the chosen rank
 // in ascending token order, even when top-p cut the tie in the middle.

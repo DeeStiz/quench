@@ -277,3 +277,15 @@ uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
   free(buf);
   return ok ? n : 0;
 }
+
+size_t nk_park_turn_bytes(const nk_forward *f, uint32_t rows) {
+  size_t head = (size_t)f->vocab * 2u + sizeof(uint32_t);
+  return nk_park_state_bytes(f, rows) - head;
+}
+
+void nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
+                           unsigned char *buf, uint32_t rows, int restore) {
+  size_t gdp_bytes = disk_gdp_bytes(f);
+  transfer_gdp(f, data, buf, restore);
+  transfer(f, data, buf + gdp_bytes, rows, restore);
+}

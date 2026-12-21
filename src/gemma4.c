@@ -11,6 +11,7 @@
 #include "logit_sampler.h"
 #include "qwen35_ops.h"
 #include "stage_device.h"
+#include "turn_state.h"
 #include "vision.h"
 #include "weights_bind.h"
 #include <stdarg.h>
@@ -449,29 +450,142 @@ static int media_valid(const qd_engine_request *q, uint32_t hidden,
   return 1;
 }
 
+static int pause_gemma_turn(gemma *e, const qd_engine_request *q,
+                            uint32_t prompt_count, uint32_t gen_count,
+                            uint32_t kv_valid, uint32_t max_tokens,
+                            const uint32_t *stops, uint32_t stop_count,
+                            int sample, const qd_engine_sampling *samp,
+                            double first_id_s, double decode_gpu_s,
+                            const qd_engine_result *r) {
+  if (!q->preempt_check || !q->turn_out || *q->turn_out ||
+      stop_count > QD_TURN_MAX_STOPS)
+    return 0;
+  uint32_t slide_start =
+      kv_valid >= e->cfg.window ? kv_valid - e->cfg.window : 0u;
+  uint64_t dev_bytes =
+      gemma4_park_turn_bytes(&e->cfg, kv_valid, slide_start);
+  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
+                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
+                 dev_bytes;
+  if (dev_bytes > SIZE_MAX || (q->turn_max_bytes && est > q->turn_max_bytes))
+    return 0;
+  qd_turn_state *ts = qd_turn_state_new();
+  if (!ts)
+    return -1;
+  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
+  if ((dev_bytes && !dev) ||
+      qd_turn_state_set_ids(ts, e->history, prompt_count,
+                            e->history + prompt_count, gen_count)) {
+    free(dev);
+    qd_turn_state_free(ts);
+    return -1;
+  }
+  if (dev_bytes)
+    gemma4_park_turn_transfer(&e->cfg, &e->roles, stage_data, dev, kv_valid,
+                              slide_start, 1);
+  ts->arch = QD_ARCH_GEMMA4;
+  ts->capacity = e->cap;
+  ts->pos = kv_valid;
+  ts->pending_id = e->history[prompt_count + gen_count - 1u];
+  ts->max_tokens = max_tokens;
+  ts->stop_count = stop_count;
+  if (stop_count)
+    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
+  ts->has_sampling = sample;
+  if (sample && samp)
+    ts->sampling = *samp;
+  ts->sampler_rng = sample ? qs_rng(e->sampler) : 0;
+  ts->extra_written = e->written;
+  ts->reuse = (uint32_t)q->reuse;
+  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
+  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
+  ts->first_id_s = first_id_s;
+  ts->decode_gpu_s = decode_gpu_s;
+  ts->device_state = dev;
+  ts->device_bytes = (size_t)dev_bytes;
+  e->valid = e->saved_count = 0;
+  *q->turn_out = ts;
+  return 1;
+}
+
 static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
                qd_engine_result *r) {
   uint32_t V = e->cfg.vocab;
   memset(r, 0, sizeof *r);
+  if (q->turn_out)
+    *q->turn_out = NULL;
   if (e->failed)
     return fail(e, "reopen Gemma after a failed dispatch");
+  const qd_turn_state *ts = q->resume_turn;
+  uint32_t pos = 0, prompt_count = 0, max_tokens = 0, stop_count = 0;
+  const uint32_t *stops = NULL;
+  const qd_engine_sampling *samp = NULL;
+  int sample = 0;
+  double start = now(), first = 0, gpu = 0, gpu_base = 0;
+  uint32_t block[QD_ENGINE_COPY_LIMIT + 1] = {0}, drafts = 0, i = 0, id = 0;
+  if (ts) {
+    if (qd_turn_state_validate(ts, QD_ARCH_GEMMA4, e->cap, V))
+      return fail(e, "invalid Gemma turn state");
+    uint32_t slide_start =
+        ts->pos >= e->cfg.window ? ts->pos - e->cfg.window : 0u;
+    uint64_t need_dev = gemma4_park_turn_bytes(&e->cfg, ts->pos, slide_start);
+    if (ts->device_bytes != need_dev)
+      return fail(e, "Gemma turn state size mismatch");
+    sample = ts->has_sampling;
+    samp = &ts->sampling;
+    if (sample && qs_restore(&e->sampler, V, samp, ts->sampler_rng,
+                             ts->ids + ts->prompt_count, ts->generated))
+      return fail(e, "cannot restore Gemma sampler");
+    r->bind_s = e->bind_s;
+    r->prewarm_s = e->prewarm_s;
+    r->chunk_seconds = e->times;
+    r->scratch_bytes = e->scratch;
+    r->first_id_s = ts->first_id_s;
+    r->generated = ts->generated;
+    memcpy(r->mtp, ts->stats_mtp, sizeof r->mtp);
+    memcpy(r->copy, ts->stats_copy, sizeof r->copy);
+    e->failed = 1;
+    e->valid = e->saved_count = 0;
+    e->row = 0;
+    e->written = ts->extra_written;
+    gemma4_park_turn_transfer(&e->cfg, &e->roles, stage_data, ts->device_state,
+                              ts->pos, slide_start, 0);
+    prompt_count = ts->prompt_count;
+    max_tokens = ts->max_tokens;
+    stop_count = ts->stop_count;
+    stops = ts->stops;
+    memcpy(e->history, ts->ids,
+           ((size_t)prompt_count + ts->generated) * sizeof(uint32_t));
+    pos = ts->pos + 1u;
+    i = ts->generated - 1u;
+    id = ts->pending_id;
+    first = start;
+    gpu = e->gpu_s;
+    gpu_base = ts->decode_gpu_s;
+    goto next_block;
+  }
   if (!q->ids || !qd_request_fits(e->cap, q->count, q->max_tokens) ||
       (q->split_count && !q->splits) || (q->stop_count && !q->stops))
     return fail(e, "invalid Gemma request or context exceeded");
   if (!media_valid(q, e->cfg.hidden, e->chunk))
     return fail(e, "invalid Gemma media layout");
-  for (uint32_t i = 0; i < q->count; i++)
-    if (q->ids[i] >= V)
+  for (uint32_t k = 0; k < q->count; k++)
+    if (q->ids[k] >= V)
       return fail(e, "Gemma ID outside vocabulary");
-  int sample = q->sampling && q->sampling->temperature > 0;
-  if (sample && qs_begin(&e->sampler, V, q->sampling))
+  sample = q->sampling && q->sampling->temperature > 0;
+  samp = q->sampling;
+  if (sample && qs_begin(&e->sampler, V, samp))
     return fail(e, "invalid sampling options");
+  prompt_count = q->count;
+  max_tokens = q->max_tokens;
+  stop_count = q->stop_count;
+  stops = q->stops;
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->chunk_seconds = e->times;
   r->scratch_bytes = e->scratch;
-  double start = now(), first = 0;
-  uint32_t pos = prefix(e, q, r);
+  start = now();
+  pos = prefix(e, q, r);
   uint32_t disk_mark = 0;
   int use_disk = 0;
   if (q->reuse && !q->vision && !pos && q->early_mark && !q->split_count &&
@@ -508,13 +622,13 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     uint32_t end = pos + e->chunk;
     if (end > q->count)
       end = q->count;
-    for (uint32_t i = 0; i < q->split_count; i++)
-      if (q->splits[i] > pos && q->splits[i] < end)
-        end = q->splits[i];
+    for (uint32_t k = 0; k < q->split_count; k++)
+      if (q->splits[k] > pos && q->splits[k] < end)
+        end = q->splits[k];
     // Keep an entire visual block together for local bidirectional attention.
     if (q->vision)
-      for (uint32_t i = 0; i < q->vision->count; i++) {
-        const qv_image *im = q->vision->images + i;
+      for (uint32_t k = 0; k < q->vision->count; k++) {
+        const qv_image *im = q->vision->images + k;
         uint32_t last = im->start + im->width * im->height;
         if (q->ids[im->start] != GEM_AUDIO && im->start < end && last > end)
           end = im->start == pos ? last : im->start;
@@ -542,10 +656,9 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     e->saved_token = *(uint32_t *)stage_data(e->token);
     e->saved_count = q->count;
   }
-  double gpu = e->gpu_s;
-  uint32_t block[QD_ENGINE_COPY_LIMIT + 1] = {0}, drafts = 0;
-  for (uint32_t i = 0; i < q->max_tokens; i++) {
-    uint32_t id = ((uint32_t *)stage_data(e->token))[e->row];
+  gpu = e->gpu_s;
+  for (; i < max_tokens; i++) {
+    id = ((uint32_t *)stage_data(e->token))[e->row];
     if (sample) {
       uint16_t *logits = (uint16_t *)stage_data(e->logits) + (size_t)e->row * V;
       logits[258882] = logits[258883] = 0xff80;
@@ -563,8 +676,8 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     if (out)
       out[i] = id;
     int stop = 0;
-    for (uint32_t j = 0; j < q->stop_count; j++)
-      if (id == q->stops[j])
+    for (uint32_t j = 0; j < stop_count; j++)
+      if (id == stops[j])
         stop = 1;
     r->generated++;
     if (q->emit && q->emit(q->context, &id, 1))
@@ -576,7 +689,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       r->mtp[1]++;
       r->copy[2]++;
     }
-    if (stop || i + 1 == q->max_tokens)
+    if (stop || i + 1 == max_tokens)
       break;
     if (sample)
       qs_record(e->sampler, id);
@@ -585,8 +698,25 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       ++e->row;
       continue;
     }
+    if (!q->vision && q->preempt_check && q->turn_out &&
+        q->preempt_check(q->context, i + 1)) {
+      int ps = pause_gemma_turn(e, q, prompt_count, i + 1, pos - 1u, max_tokens,
+                                stops, stop_count, sample, samp, r->first_id_s,
+                                gpu_base + (e->gpu_s - gpu), r);
+      if (ps < 0)
+        return -1;
+      if (ps > 0) {
+        r->decode_wall_s = now() - first;
+        r->decode_gpu_s = gpu_base + (e->gpu_s - gpu);
+        r->variants = qd_graph_cache_count(&e->cache);
+        r->evictions = (uint32_t)e->cache.evictions;
+        e->failed = 0;
+        return 0;
+      }
+    }
+  next_block:
     block[0] = id;
-    drafts = propose(e, pos, block, q->max_tokens - i - 1);
+    drafts = propose(e, pos, block, max_tokens - i - 1);
     if (drafts) {
       r->copy[0]++;
       r->copy[1] += drafts;
@@ -598,10 +728,10 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     if (forward(e, block, pos - 1, drafts + 1, drafts + 1, NULL))
       return -1;
   }
-  if (q->reuse && !q->vision)
+  if (!ts && q->reuse && !q->vision)
     e->valid = pos;
   r->decode_wall_s = now() - first;
-  r->decode_gpu_s = e->gpu_s - gpu;
+  r->decode_gpu_s = gpu_base + (e->gpu_s - gpu);
   r->variants = qd_graph_cache_count(&e->cache);
   r->evictions = (uint32_t)e->cache.evictions;
   e->failed = 0;

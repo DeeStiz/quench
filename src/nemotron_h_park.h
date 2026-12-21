@@ -78,4 +78,10 @@ uint32_t nh_park_disk_resume(nh_park_store *st, nh_stage_data_fn data_fn,
                              const uint32_t *ids, uint32_t limit,
                              uint32_t chunk);
 
+// Exact rolling + attention KV snapshot for deterministic turn preemption
+// (excludes logits and token IDs).
+size_t nh_park_turn_bytes(const nh_park_store *st, uint32_t rows);
+void nh_park_turn_transfer(const nh_park_store *st, nh_stage_data_fn data_fn,
+                           unsigned char *buf, uint32_t rows, int restore);
+
 #endif

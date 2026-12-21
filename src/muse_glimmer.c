@@ -15,6 +15,7 @@
 #include "muse_glimmer_graph.h"
 #include "muse_glimmer_park.h"
 #include "stage_device.h"
+#include "turn_state.h"
 #include "weights_bind.h"
 
 #include <stdarg.h>
@@ -444,23 +445,154 @@ static void reset_state(mg15_engine *e) {
   e->state.saved_token = 0;
 }
 
+static int pause_mg15_turn(mg15_engine *e, const qd_engine_request *q,
+                           uint32_t prompt_count, uint32_t gen_count,
+                           uint32_t pos, uint32_t tok, uint32_t max_tokens,
+                           const uint32_t *stops, uint32_t stop_count,
+                           int sampling, const qd_engine_sampling *samp,
+                           uint64_t misses, double first_id_s,
+                           double decode_gpu_s, const qd_engine_result *r) {
+  if (!q->preempt_check || !q->turn_out || *q->turn_out ||
+      stop_count > QD_TURN_MAX_STOPS)
+    return 0;
+  uint64_t dev_bytes = mg15_park_turn_bytes(&e->g, pos);
+  uint64_t aux_bytes =
+      (e->g.draft && e->draft.shortlist) ? (uint64_t)MGDF_MAP_BYTES : 0;
+  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
+                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
+                 aux_bytes + dev_bytes;
+  if (dev_bytes > SIZE_MAX || (q->turn_max_bytes && est > q->turn_max_bytes))
+    return 0;
+  qd_turn_state *ts = qd_turn_state_new();
+  if (!ts)
+    return -1;
+  uint8_t *dev = dev_bytes ? malloc((size_t)dev_bytes) : NULL;
+  if (dev_bytes && !dev) {
+    qd_turn_state_free(ts);
+    return -1;
+  }
+  e->state.history[pos] = tok;
+  int ids_rc = qd_turn_state_set_ids(ts, e->state.history, prompt_count,
+                                     e->state.history + prompt_count, gen_count);
+  int aux_rc = aux_bytes ? qd_turn_state_set_bytes(
+                               &ts->aux, &ts->aux_bytes,
+                               stage_data(e->draft.channels), (size_t)aux_bytes)
+                         : 0;
+  if (ids_rc || aux_rc) {
+    free(dev);
+    qd_turn_state_free(ts);
+    return -1;
+  }
+  if (dev_bytes)
+    mg15_park_turn_transfer(&e->g, stage_data, dev, pos, 1);
+  ts->arch = QD_ARCH_MUSE_GLIMMER;
+  ts->capacity = e->g.capacity;
+  ts->pos = pos;
+  ts->pending_id = tok;
+  ts->max_tokens = max_tokens;
+  ts->stop_count = stop_count;
+  if (stop_count)
+    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
+  ts->has_sampling = sampling;
+  if (sampling && samp)
+    ts->sampling = *samp;
+  ts->sampler_rng = sampling ? qs_rng(e->sampler) : 0;
+  ts->draft_shortlist = e->g.draft ? e->draft.shortlist : 0;
+  ts->draft_shortlist_misses = misses;
+  ts->extra_written = e->state.written;
+  ts->reuse = (uint32_t)q->reuse;
+  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
+  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
+  ts->first_id_s = first_id_s;
+  ts->decode_gpu_s = decode_gpu_s;
+  ts->device_state = dev;
+  ts->device_bytes = (size_t)dev_bytes;
+  reset_state(e);
+  *q->turn_out = ts;
+  return 1;
+}
+
 static int run_request(mg15_engine *e, const qd_engine_request *q,
                        uint32_t *out_ids, qd_engine_result *r) {
   memset(r, 0, sizeof *r);
+  if (q->turn_out)
+    *q->turn_out = NULL;
   if (e->failed)
     return -1;
+  const qd_turn_state *ts = q->resume_turn;
+  const uint32_t vocab = e->g.cfg.vocab;
+  e->gpu_seconds = 0.0;
+  double t0 = now(), decode_t0 = t0;
+  int sampling = 0;
+  const qd_engine_sampling *samp = NULL;
+  uint32_t chunks = 0, prompt_count = 0, max_tokens = 0, stop_count = 0;
+  const uint32_t *stops = NULL;
+  mg15_draft *draft = &e->draft;
+  uint32_t *map = NULL;
+  uint64_t misses = 0;
+  double prefill_gpu = 0.0, gpu_base = 0.0;
+  uint32_t pos = 0, generated = 0, step = 0, tok = 0;
+  double first_id_s = -1.0;
+  uint32_t batch[MGDF_MAX_VERIFY], cursor = 0, pending = 0;
+  uint16_t *logits = stage_data(e->g.logits);
+  uint32_t *tokens = stage_data(e->g.token);
+  if (ts) {
+    if (qd_turn_state_validate(ts, QD_ARCH_MUSE_GLIMMER, e->g.capacity, vocab))
+      return EFAIL(e, "invalid Glimmer turn state");
+    uint64_t need_dev = mg15_park_turn_bytes(&e->g, ts->pos);
+    if (ts->device_bytes != need_dev)
+      return EFAIL(e, "Glimmer turn state size mismatch");
+    if (ts->draft_shortlist &&
+        (!e->g.draft || !draft->channels || !ts->aux ||
+         ts->aux_bytes != MGDF_MAP_BYTES))
+      return EFAIL(e, "Glimmer shortlist state mismatch");
+    sampling = ts->has_sampling;
+    samp = &ts->sampling;
+    if (sampling && qs_restore(&e->sampler, vocab, samp, ts->sampler_rng,
+                               ts->ids + ts->prompt_count, ts->generated))
+      return EFAIL(e, "cannot restore Glimmer sampler");
+    reset_state(e);
+    if (need_dev)
+      mg15_park_turn_transfer(&e->g, stage_data, ts->device_state, ts->pos, 0);
+    e->state.valid = ts->pos;
+    e->state.written = ts->extra_written;
+    memcpy(e->state.history, ts->ids, (size_t)ts->pos * sizeof(uint32_t));
+    draft->shortlist = ts->draft_shortlist;
+    misses = ts->draft_shortlist_misses;
+    if (draft->shortlist) {
+      map = stage_data(draft->channels);
+      memcpy(map, ts->aux, MGDF_MAP_BYTES);
+    }
+    prompt_count = ts->prompt_count;
+    max_tokens = ts->max_tokens;
+    stop_count = ts->stop_count;
+    stops = ts->stops;
+    pos = ts->pos;
+    generated = ts->generated;
+    step = ts->generated - 1u;
+    tok = ts->pending_id;
+    first_id_s = ts->first_id_s;
+    gpu_base = ts->decode_gpu_s;
+    memcpy(r->mtp, ts->stats_mtp, sizeof r->mtp);
+    memcpy(r->copy, ts->stats_copy, sizeof r->copy);
+    decode_t0 = now();
+    goto next_block;
+  }
   if (!q->count)
     return EFAIL(e, "prompt must not be empty");
   if (!qd_request_fits(e->g.capacity, q->count, q->max_tokens))
     return EFAIL(e, "request (%u + %u) exceeds capacity %u", q->count,
                  q->max_tokens, e->g.capacity);
 
-  int sampling = q->sampling && q->sampling->temperature > 0.0f;
-  if (sampling && qs_begin(&e->sampler, e->g.cfg.vocab, q->sampling))
+  sampling = q->sampling && q->sampling->temperature > 0.0f;
+  samp = q->sampling;
+  if (sampling && qs_begin(&e->sampler, vocab, samp))
     return EFAIL(e, "invalid sampling parameters");
+  prompt_count = q->count;
+  max_tokens = q->max_tokens;
+  stop_count = q->stop_count;
+  stops = q->stops;
 
-  e->gpu_seconds = 0.0;
-  double t0 = now();
   check_pressure(e->park);
   uint32_t reused = match_prefix(e, q, r);
   if (!reused)
@@ -471,7 +603,6 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     e->state.saved_count = 0;
   r->reset_s = now() - t0;
 
-  uint32_t chunks = 0;
   if (reused < q->count) {
     uint32_t pos = reused;
     uint32_t split_i = 0;
@@ -553,9 +684,6 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   r->chunk_seconds = e->chunk_s;
 
   // Build a fresh map from this prompt only, including after a rewind.
-  mg15_draft *draft = &e->draft;
-  uint32_t *map = NULL;
-  uint64_t misses = 0;
   draft->shortlist = 0;
   if (e->g.draft && q->count >= 4096u && q->max_tokens > 2u && draft->verify_rows > 2u) {
     map = stage_data(draft->channels);
@@ -564,19 +692,12 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       draft->shortlist = 0;
   }
 
-  double prefill_gpu = e->gpu_seconds;
-  uint32_t pos = q->count;
-  uint32_t generated = 0;
-  double first_id_s = -1.0;
-  uint32_t batch[MGDF_MAX_VERIFY], cursor = 0, pending = 0;
-  uint16_t *logits = stage_data(e->g.logits);
-  uint32_t *tokens = stage_data(e->g.token);
-  const uint32_t vocab = e->g.cfg.vocab;
-  for (uint32_t step = 0; step < q->max_tokens; ++step) {
+  prefill_gpu = e->gpu_seconds;
+  pos = q->count;
+  for (; step < max_tokens; ++step) {
     // Sample the target, never the draft. Consume one draw per emitted ID,
     // in order. A match allows reuse of the next verified row. On mismatch
     // the already drawn ID is the correction; discard all remaining rows.
-    uint32_t tok;
     if (sampling) {
       int64_t drawn = qs_draw(e->sampler, logits + (size_t)cursor * vocab, NULL);
       if (drawn < 0)
@@ -593,12 +714,12 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     ++generated;
     if (!(generated & 127u) && mg15_park_count(e->park))
       check_pressure(e->park);
-    for (uint32_t s = 0; s < q->stop_count; ++s)
-      if (q->stops[s] == tok)
+    for (uint32_t s = 0; s < stop_count; ++s)
+      if (stops[s] == tok)
         stop = 1;
     if (sampling)
       qs_record(e->sampler, tok);
-    if (stop || generated == q->max_tokens) {
+    if (stop || generated == max_tokens) {
       if (cursor) {
         memcpy(logits, logits + (size_t)cursor * vocab, (size_t)vocab * 2u);
         tokens[0] = tokens[cursor];
@@ -613,21 +734,35 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       ++cursor;
       ++r->mtp[1];
     } else {
-      uint32_t left = q->max_tokens - generated;
-      uint32_t width = verify_width(e, pos, left);
-      batch[0] = tok;
-      if (width > 1u) {
-        if (propose(e, pos, tok, &width, batch + 1))
+      if (!e->g.tap && q->preempt_check && q->turn_out &&
+          q->preempt_check(q->context, generated)) {
+        int ps = pause_mg15_turn(e, q, prompt_count, generated, pos, tok,
+                                 max_tokens, stops, stop_count, sampling, samp,
+                                 misses, first_id_s,
+                                 gpu_base + (e->gpu_seconds - prefill_gpu), r);
+        if (ps < 0)
           return -1;
-        r->mtp[0] += width - 1u;
-        ++r->mtp[3];
+        if (ps > 0)
+          break;
       }
-      if (run_step(e, batch, pos, width, width > 1u ? MG15_VERIFY : 1))
-        return -1;
-      if (e->g.draft)
-        ++r->mtp[2];
-      cursor = 0;
-      pending = width - 1u;
+    next_block:
+      {
+        uint32_t left = max_tokens - generated;
+        uint32_t width = verify_width(e, pos, left);
+        batch[0] = tok;
+        if (width > 1u) {
+          if (propose(e, pos, tok, &width, batch + 1))
+            return -1;
+          r->mtp[0] += width - 1u;
+          ++r->mtp[3];
+        }
+        if (run_step(e, batch, pos, width, width > 1u ? MG15_VERIFY : 1))
+          return -1;
+        if (e->g.draft)
+          ++r->mtp[2];
+        cursor = 0;
+        pending = width - 1u;
+      }
     }
     // Only the anchor and matched inputs become visible to subsequent turns.
     // The write position still covers every row that touched the rings.
@@ -637,8 +772,10 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
 
   double t_end = now();
   r->first_id_s = first_id_s >= 0.0 ? first_id_s : (t_end - t0);
-  r->decode_wall_s = generated > 1u ? (t_end - t0 - r->first_id_s) : 0.0;
-  r->decode_gpu_s = e->gpu_seconds - prefill_gpu;
+  r->decode_wall_s =
+      ts ? (t_end - decode_t0)
+         : (generated > 1u ? (t_end - t0 - r->first_id_s) : 0.0);
+  r->decode_gpu_s = gpu_base + (e->gpu_seconds - prefill_gpu);
   r->generated = generated;
   r->parked = mg15_park_count(e->park);
   r->parked_bytes = mg15_park_bytes(e->park);

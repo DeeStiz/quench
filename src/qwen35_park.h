@@ -110,4 +110,10 @@ uint32_t q35_park_disk_resume(q35_park_store *st, q35_stage_data_fn data_fn,
                               const uint32_t *ids, uint32_t limit,
                               uint32_t chunk);
 
+// Exact rolling + attention KV snapshot for deterministic turn preemption
+// (excludes logits and token IDs).
+size_t q35_park_turn_bytes(const q35_park_store *st, uint32_t rows);
+void q35_park_turn_transfer(const q35_park_store *st, q35_stage_data_fn data_fn,
+                            unsigned char *buf, uint32_t rows, int restore);
+
 #endif

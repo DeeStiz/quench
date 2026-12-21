@@ -271,3 +271,7 @@ VERSION
 src/version.h
 mk/release.mk
 tests/version_test.py
+src/turn_state.c
+src/turn_state.h
+tests/turn_state_test.c
+mk/turn_state.mk

@@ -66,4 +66,9 @@ uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
                              nk_data_fn data, const uint32_t *ids,
                              uint32_t limit, uint32_t chunk);
 
+// Exact GDP + attention snapshot for deterministic turn preemption (no logits/token).
+size_t nk_park_turn_bytes(const nk_forward *f, uint32_t rows);
+void nk_park_turn_transfer(const nk_forward *f, nk_data_fn data,
+                           unsigned char *buf, uint32_t rows, int restore);
+
 #endif

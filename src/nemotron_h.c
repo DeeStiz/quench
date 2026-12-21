@@ -18,6 +18,7 @@
 #include "graph_cache.h"
 #include "logit_sampler.h"
 #include "stage_device.h"
+#include "turn_state.h"
 #include "weights_bind.h"
 
 #include <math.h>
@@ -419,19 +420,97 @@ static uint32_t exact_drafts(const nh_engine *e, uint32_t start, uint32_t drafts
 // when set, receives the emitted IDs; q->emit may replace an ID, which then
 // ends the block like a rejection. With q->reuse every consumed ID joins
 // the live history, as in plain decoding.
+static int pause_turn(nh_engine *e, const qd_engine_request *q,
+                      const uint32_t *prompt_ids, uint32_t prompt_count,
+                      const uint32_t *gen_ids, uint32_t gen_count,
+                      uint32_t max_tokens, const uint32_t *stops,
+                      uint32_t stop_count, int sample,
+                      const qd_engine_sampling *samp, double first_id_s,
+                      double decode_gpu_s, const qd_engine_result *r) {
+  if (!q->preempt_check || !q->turn_out || *q->turn_out ||
+      stop_count > QD_TURN_MAX_STOPS)
+    return 0;
+  size_t dev_bytes = nh_park_turn_bytes(&e->park, e->pos);
+  uint64_t est = (uint64_t)sizeof(qd_turn_state) +
+                 ((uint64_t)prompt_count + gen_count) * sizeof(uint32_t) +
+                 dev_bytes;
+  if (q->turn_max_bytes && est > q->turn_max_bytes)
+    return 0;
+  qd_turn_state *ts = qd_turn_state_new();
+  if (!ts)
+    return -1;
+  uint8_t *dev = dev_bytes ? malloc(dev_bytes) : NULL;
+  if ((dev_bytes && !dev) ||
+      qd_turn_state_set_ids(ts, prompt_ids, prompt_count, gen_ids, gen_count)) {
+    free(dev);
+    qd_turn_state_free(ts);
+    return -1;
+  }
+  if (dev_bytes)
+    nh_park_turn_transfer(&e->park, stage_data, dev, e->pos, 0);
+  ts->arch = QD_ARCH_NEMOTRON_H;
+  ts->capacity = e->options.capacity;
+  ts->pos = e->pos;
+  ts->pending_id = gen_ids[gen_count - 1u];
+  ts->max_tokens = max_tokens;
+  ts->stop_count = stop_count;
+  if (stop_count)
+    memcpy(ts->stops, stops, (size_t)stop_count * sizeof *stops);
+  ts->has_sampling = sample;
+  if (sample && samp)
+    ts->sampling = *samp;
+  ts->sampler_rng = sample ? qs_rng(e->sampler) : 0;
+  ts->copy_misses = e->copier.misses;
+  ts->copy_pause = e->copier.pause;
+  ts->reuse = (uint32_t)q->reuse;
+  memcpy(ts->stats_mtp, r->mtp, sizeof ts->stats_mtp);
+  memcpy(ts->stats_copy, r->copy, sizeof ts->stats_copy);
+  ts->first_id_s = first_id_s;
+  ts->decode_gpu_s = decode_gpu_s;
+  ts->device_state = dev;
+  ts->device_bytes = dev_bytes;
+  nh_park_clear_live(&e->park);
+  *q->turn_out = ts;
+  return 1;
+}
+
 static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
-                       uint32_t *out, int sample, double start, qd_engine_result *r) {
-  uint32_t V = e->g.c.vocab, n = q->count, *h = e->history;
-  memcpy(h, q->ids, (size_t)n * sizeof *h);
+                       uint32_t *out, int sample, double start,
+                       const qd_turn_state *resume, qd_engine_result *r) {
+  uint32_t V = e->g.c.vocab, *h = e->history;
+  uint32_t prompt_count = resume ? resume->prompt_count : q->count;
+  uint32_t max_tokens = resume ? resume->max_tokens : q->max_tokens;
+  uint32_t stop_count = resume ? resume->stop_count : q->stop_count;
+  const uint32_t *stops = resume ? resume->stops : q->stops;
+  const qd_engine_sampling *samp = resume ? &resume->sampling : q->sampling;
+  uint32_t n = prompt_count;
   uint32_t block[NH_VERIFY_ROWS] = {0}, drafts = 0, row = 0, block_start = 0;
   uint32_t limit = e->options.chunk - 1u;
   int verified = 0;
+  uint32_t i = 0, id = first;
   double first_at = now(), gpu0 = e->gpu_seconds;
+  double gpu_base = 0;
+  if (resume) {
+    memcpy(h, resume->ids,
+           ((size_t)prompt_count + resume->generated) * sizeof *h);
+    n = prompt_count + resume->generated;
+    e->pos = resume->pos;
+    e->copier.misses = resume->copy_misses;
+    e->copier.pause = resume->copy_pause;
+    memcpy(r->mtp, resume->stats_mtp, sizeof r->mtp);
+    memcpy(r->copy, resume->stats_copy, sizeof r->copy);
+    r->first_id_s = resume->first_id_s;
+    r->generated = resume->generated;
+    gpu_base = resume->decode_gpu_s;
+    i = resume->generated - 1u;
+    id = resume->pending_id;
+    goto next_block;
+  }
+  memcpy(h, q->ids, (size_t)prompt_count * sizeof *h);
   e->copier.misses = e->copier.pause = 0;
-  for (uint32_t i = 0; i < q->max_tokens; ++i) {
+  for (; i < max_tokens; ++i) {
     const uint16_t *logits = (const uint16_t *)stage_data(e->g.logits) +
                              (size_t)(verified ? row : 0) * V;
-    uint32_t id;
     if (sample) {
       int64_t choice = qs_draw(e->sampler, logits, NULL);
       if (choice < 0)
@@ -451,7 +530,7 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
     if (out)
       out[i] = id;
     uint32_t emitted = id;
-    int stop = is_stop(q->stops, q->stop_count, id);
+    int stop = is_stop(stops, stop_count, id);
     if (q->emit && q->emit(q->context, &emitted, 1))
       stop = 1;
     id = emitted; // emit may replace the last ID
@@ -461,7 +540,7 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
       ++r->mtp[1];
       ++r->copy[2];
     }
-    if (stop || i + 1 == q->max_tokens) {
+    if (stop || i + 1 == max_tokens) {
       // Leave the state after the consumed IDs and the last ID's logits and
       // greedy ID in row 0 (what parking keeps), as plain decoding does.
       if (verified && drafts > row && run_rollback(e, block_start, row + 1))
@@ -478,7 +557,7 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
       return fail(e->g.error, sizeof e->g.error, "replacement token outside vocabulary");
     if (sample)
       qs_record(e->sampler, id);
-    if (q->reuse)
+    if (q->reuse && !resume)
       nh_park_push_live(&e->park, id);
     h[n++] = id;
     if (accepted) {
@@ -490,8 +569,18 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
       if (drafts > row && run_rollback(e, block_start, row + 1))
         return -1;
     }
+    if (q->preempt_check && q->turn_out && q->preempt_check(q->context, i + 1)) {
+      int ps = pause_turn(e, q, h, prompt_count, h + prompt_count, i + 1,
+                          max_tokens, stops, stop_count, sample, samp,
+                          r->first_id_s, gpu_base + (e->gpu_seconds - gpu0), r);
+      if (ps < 0)
+        return -1;
+      if (ps > 0)
+        break;
+    }
+  next_block:
     block[0] = id;
-    drafts = qd_copy_propose(&e->copier, h, n, q->max_tokens - i - 1, block + 1);
+    drafts = qd_copy_propose(&e->copier, h, n, max_tokens - i - 1, block + 1);
     if (drafts > limit)
       drafts = limit;
     if (drafts > NH_VERIFY_ROWS - 1u)
@@ -516,7 +605,7 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
     }
   }
   r->decode_wall_s = now() - first_at;
-  r->decode_gpu_s = e->gpu_seconds - gpu0;
+  r->decode_gpu_s = gpu_base + (e->gpu_seconds - gpu0);
   return 0;
 }
 
@@ -534,7 +623,7 @@ static int nh_generate(qd_adapter *a, const uint32_t *ids, uint32_t count,
     return -1;
   if (e->copier.gram) {
     qd_engine_request req = {.ids = ids, .count = count, .max_tokens = tokens};
-    if (copy_decode(e, &req, out[0], out, 0, start, r))
+    if (copy_decode(e, &req, out[0], out, 0, start, NULL, r))
       return -1;
     finish_result(e, r);
     e->failed = 0;
@@ -562,6 +651,94 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
   r->bind_s = e->bind_s;
   r->prewarm_s = e->prewarm_s;
   r->reuse_source = QD_REUSE_NONE;
+  if (q->turn_out)
+    *q->turn_out = NULL;
+  const qd_turn_state *ts = q->resume_turn;
+  if (ts) {
+    if (e->failed ||
+        qd_turn_state_validate(ts, QD_ARCH_NEMOTRON_H, e->options.capacity,
+                               e->g.c.vocab))
+      return fail(e->g.error, sizeof e->g.error, "invalid Nemotron-H turn state");
+    size_t need_dev = nh_park_turn_bytes(&e->park, ts->pos);
+    if (ts->device_bytes != need_dev)
+      return fail(e->g.error, sizeof e->g.error, "Nemotron-H turn state size mismatch");
+    int sample = ts->has_sampling;
+    if (sample && qs_restore(&e->sampler, e->g.c.vocab, &ts->sampling,
+                             ts->sampler_rng, ts->ids + ts->prompt_count,
+                             ts->generated))
+      return fail(e->g.error, sizeof e->g.error, "cannot restore Nemotron-H sampler");
+    e->failed = 1;
+    nh_park_clear_live(&e->park);
+    nh_park_turn_transfer(&e->park, stage_data, ts->device_state, ts->pos, 1);
+    e->pos = ts->pos;
+    if (e->copier.gram) {
+      if (copy_decode(e, q, ts->pending_id, NULL, sample, now(), ts, r))
+        return -1;
+      finish_result(e, r);
+      e->failed = 0;
+      return 0;
+    }
+    uint32_t id = ts->pending_id, n = ts->generated;
+    double first_at = now(), gpu0 = e->gpu_seconds, gpu_base = ts->decode_gpu_s;
+    r->first_id_s = ts->first_id_s;
+    uint32_t *hist = NULL;
+    size_t hlen = (size_t)ts->prompt_count + ts->generated;
+    if (q->preempt_check && q->turn_out) {
+      hist = malloc((size_t)(ts->prompt_count + ts->max_tokens) * sizeof *hist);
+      if (!hist)
+        return fail(e->g.error, sizeof e->g.error, "out of memory");
+      memcpy(hist, ts->ids, hlen * sizeof *hist);
+    }
+    for (;;) {
+      if (run_rows(e, &id, 1, 1, &id)) {
+        free(hist);
+        return -1;
+      }
+      if (sample) {
+        int64_t choice = qs_draw(e->sampler, stage_data(e->g.logits), NULL);
+        if (choice < 0) {
+          free(hist);
+          return fail(e->g.error, sizeof e->g.error, "no finite sampling candidates");
+        }
+        id = (uint32_t)choice;
+      }
+      ++n;
+      uint32_t emitted = id;
+      int stop = is_stop(ts->stops, ts->stop_count, id);
+      if (q->emit && q->emit(q->context, &emitted, 1))
+        stop = 1;
+      id = emitted;
+      if (stop || n >= ts->max_tokens)
+        break;
+      if (id >= e->g.c.vocab) {
+        free(hist);
+        return fail(e->g.error, sizeof e->g.error, "replacement token outside vocabulary");
+      }
+      if (sample)
+        qs_record(e->sampler, id);
+      if (hist)
+        hist[hlen++] = id;
+      if (hist && q->preempt_check(q->context, n)) {
+        int ps = pause_turn(e, q, hist, ts->prompt_count,
+                            hist + ts->prompt_count, n, ts->max_tokens,
+                            ts->stops, ts->stop_count, sample, &ts->sampling,
+                            r->first_id_s, gpu_base + (e->gpu_seconds - gpu0), r);
+        if (ps < 0) {
+          free(hist);
+          return -1;
+        }
+        if (ps > 0)
+          break;
+      }
+    }
+    free(hist);
+    r->generated = n;
+    r->decode_wall_s = now() - first_at;
+    r->decode_gpu_s = gpu_base + (e->gpu_seconds - gpu0);
+    finish_result(e, r);
+    e->failed = 0;
+    return 0;
+  }
   int sample = q->sampling && q->sampling->temperature > 0.f;
   if (sample && qs_begin(&e->sampler, e->g.c.vocab, q->sampling))
     return fail(e->g.error, sizeof e->g.error, "invalid sampling parameters or allocation failure");
@@ -579,19 +756,28 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
     return 0;
   }
   if (e->copier.gram) {
-    if (copy_decode(e, q, id, NULL, sample, start, r))
+    if (copy_decode(e, q, id, NULL, sample, start, NULL, r))
       return -1;
     finish_result(e, r);
     e->failed = 0;
     return 0;
+  }
+  uint32_t *hist = NULL;
+  if (q->preempt_check && q->turn_out) {
+    hist = malloc((size_t)(q->count + q->max_tokens) * sizeof *hist);
+    if (!hist)
+      return fail(e->g.error, sizeof e->g.error, "out of memory");
+    memcpy(hist, q->ids, (size_t)q->count * sizeof *hist);
   }
   double first_at = 0;
   double gpu0 = e->gpu_seconds;
   for (;;) {
     if (sample) {
       int64_t choice = qs_draw(e->sampler, stage_data(e->g.logits), NULL);
-      if (choice < 0)
+      if (choice < 0) {
+        free(hist);
         return fail(e->g.error, sizeof e->g.error, "no finite sampling candidates");
+      }
       id = (uint32_t)choice;
     }
     if (!n) {
@@ -607,15 +793,33 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
       id = emitted;
     if (stop || n >= q->max_tokens)
       break;
-    if (id >= e->g.c.vocab)
+    if (id >= e->g.c.vocab) {
+      free(hist);
       return fail(e->g.error, sizeof e->g.error, "replacement token outside vocabulary");
+    }
     if (sample)
       qs_record(e->sampler, id);
+    if (hist)
+      hist[q->count + n - 1u] = id;
+    if (hist && q->preempt_check(q->context, n)) {
+      int ps = pause_turn(e, q, hist, q->count, hist + q->count, n,
+                          q->max_tokens, q->stops, q->stop_count, sample,
+                          q->sampling, r->first_id_s, e->gpu_seconds - gpu0, r);
+      if (ps < 0) {
+        free(hist);
+        return -1;
+      }
+      if (ps > 0)
+        break;
+    }
     if (q->reuse)
       nh_park_push_live(&e->park, id);
-    if (run_rows(e, &id, 1, 1, &id))
+    if (run_rows(e, &id, 1, 1, &id)) {
+      free(hist);
       return -1;
+    }
   }
+  free(hist);
   r->generated = n;
   r->decode_wall_s = now() - first_at;
   r->decode_gpu_s = e->gpu_seconds - gpu0;

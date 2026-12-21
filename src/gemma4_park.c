@@ -448,3 +448,18 @@ uint32_t gemma4_park_disk_resume(gemma4_park *p, const gemma4_config *cfg,
   free(buf);
   return ok ? n : 0;
 }
+
+uint64_t gemma4_park_turn_bytes(const gemma4_config *cfg, uint32_t valid,
+                                uint32_t slide_start) {
+  uint32_t slide_len = valid > slide_start ? valid - slide_start : 0u;
+  return kv_payload_bytes(cfg, valid, slide_len);
+}
+
+void gemma4_park_turn_transfer(const gemma4_config *cfg,
+                               const gemma4_roles *roles,
+                               void *(*data_fn)(unsigned), uint8_t *buf,
+                               uint32_t valid, uint32_t slide_start,
+                               int save) {
+  uint32_t slide_len = valid > slide_start ? valid - slide_start : 0u;
+  copy_kv(cfg, roles, data_fn, buf, valid, slide_start, slide_len, save);
+}
