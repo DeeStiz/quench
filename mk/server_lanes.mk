@@ -1,5 +1,6 @@
 # Multi-lane GPU memory budget coordinator and media/voice/video lane helpers.
-build/quench-server: $(OBJ)/src/server_lanes.o $(OBJ)/src/server_media.o
+build/quench-server: $(OBJ)/src/server_lanes.o $(OBJ)/src/server_media.o \
+  $(OBJ)/src/server_progress.o $(OBJ)/src/server_media_http.o
 build/quench-server: LDFLAGS += -framework CoreFoundation -framework CoreGraphics -framework ImageIO
 
 build/server_lanes_test: $(OBJ)/tests/server_lanes_test.o $(OBJ)/src/server_lanes.o $(OBJ)/src/server_media.o Makefile | build
