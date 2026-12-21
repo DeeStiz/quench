@@ -212,7 +212,27 @@ Each run used a fresh process. The boundary cases (`x3-edge`, `x3-mtp`, `x3-nv`)
 
 Compare every generated ID and draft counter before filtering. Keep a timed pair only if both launches have normal pressure at both ends, zero additional swapouts, peak process bytes at most 28 GiB and the same stable thermal state throughout the pair (0 nominal or 1 fair). Time to first ID starts after setup, includes prefill and ends with the first generated ID. Decode covers the remaining IDs. Peak process memory and Metal allocation measure different things on a unified-memory Mac.
 
-## Calibration (M5 Max, 48 GiB, December 16, 2026)
+## Calibration (M5 Max, 48 GiB, December 20, 2026)
+
+Re-measured on `main` (`43fe6d7`) via `tests/plan_gpu_test.py` and `build/plan_probe` (post-#220/#224/#230/#297/#302). Every tested model is within `−0.00%` to `+0.48%` of measured Metal allocation, and every pooled family's `--prompt 4100 --tokens 64` scratch estimate matches the engine's `scratch_bytes` exactly (`+0` B):
+
+| Configuration | Planned GiB | Measured GiB | Error | Scratch (plan / engine) |
+| --- | ---: | ---: | ---: | --- |
+| Qwen4 abliterated oQ4, 65,536, BF16 | 22.937 | 22.828 | +0.48% | *(fit)* |
+| Qwen4 abliterated oQ4, 131,072, BF16, DFlash2 (live) | 24.346 | 24.237 | +0.45% | *(fit)* |
+| Qwen4 abliterated oQ4, 65,536, NVFP4 | 21.866 | 21.820 | +0.21% | *(fit)* |
+| Nemotron-H Lightning 30B-A3B, 65,536, NVFP4 | 17.184 | 17.181 | +0.01% | `495,117,056` (`+0`) |
+| Nemotron-H Cascade-3 30B-A3B, 65,536, BF16 | 17.495 | 17.493 | +0.01% | `495,117,056` (`+0`) |
+| Qwen3.5 4B, 65,536, BF16 | 4.601 | 4.597 | +0.09% | `306,456,576` (`+0`) |
+| Qwen3.8 27B, 65,536, BF16 | 18.931 | 18.925 | +0.03% | `562,450,432` (`+0`) |
+| Gemma 4 12B, 65,536, BF16 | 8.481 | 8.477 | +0.04% | *(fixed)* |
+| Gemma 4 26B A4B, 65,536, BF16 | 15.407 | 15.402 | +0.03% | *(fixed)* |
+| NemoChonk KS-33mg, 65,536, BF16 | 34.029 | 34.029 | −0.00% | `480,788,480` (`+0`) |
+| Muse Glimmer 1.5 30B, 131,072, BF16, DFlash-2 | 17.229 | 17.229 | −0.00% | *(pool)* |
+
+*(Note: Qwen3-TTS and Nemotron Decision run outside `plan_probe`; Inkling-2 was not re-measured in this run.)*
+
+### Earlier calibration (M5 Max, 48 GiB, December 16, 2026)
 
 [`tests/plan_probe.c`](../tests/plan_probe.c) opens each engine with the server's options in a fresh process, prefills 4,100 IDs and records Metal's allocation. The first rows are planned against the allocation after the run; "open" rows, whose prompt did not fit, against the allocation after open.
 

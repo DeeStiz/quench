@@ -25,7 +25,9 @@ Living guides are grouped first, followed by model guides, modality lanes, curre
 | [swift-qwen4.md](swift-qwen4.md) | Swift Qwen4 oQ4e comparison on the Qwen4 adapter |
 | [trellis.md](trellis.md) | Jundot Qwen4 oQ3h/oQ4h v2 trellis layout, tiled prefill and comparisons |
 | [google-models.md](google-models.md) | Gemma 4 12B Unified, 26B-A4B MoE and 31B Dense, ViT/audio/video and fused prefill |
-| [nemochonk.md](nemochonk.md) | Mistral 5 NemoChonk reader, tekken tokenizer, oracle, converter, engine, sparse attention and exact reuse |
+| [nemochonk.md](nemochonk.md) | Mistral 5 NemoChonk reader, tokenizer, memory plan, converted checkpoint, engine and chat server |
+| [nemochonk-kernels.md](nemochonk-kernels.md) | NemoChonk expert layout, GDP mixer, sparse attention, latent MoE, wide residual and engine assembly |
+| [nemochonk-studies.md](nemochonk-studies.md) | NemoChonk Python oracle, requantisation study and converter core |
 | [muse-glimmer.md](muse-glimmer.md) | Muse Glimmer 1.5 INT4 adapter, DFlash-2, reuse, restart checkpoints and OpenCode replays |
 | [sabi.md](sabi.md) | Sabi-Noema 1.5 LoopRes on Qwen3.5 |
 
