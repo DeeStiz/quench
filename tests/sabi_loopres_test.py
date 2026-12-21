@@ -2,6 +2,7 @@
 import argparse
 import ctypes as ct
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -108,7 +109,10 @@ def prompt(model):
     return tokenizer, ids
 
 
-def check_generation(model):
+def check_generation(model, route):
+    # Whole and split prefill share every bit on the row kernels. The
+    # matrix-unit route rounds by chunk: same IDs and reply here, and its
+    # logits are held to the row kernels by tests/qwen35_prefill_accuracy.py.
     tokenizer, ids = prompt(model)
     with tempfile.TemporaryDirectory() as tmp:
         commands = [{"open": dict(model=str(model), metallib="build/stages.metallib",
@@ -117,14 +121,16 @@ def check_generation(model):
             commands.append(dict(ids=ids, splits=splits, max_tokens=4,
                                  dump=str(Path(tmp) / str(i))))
         text = "".join(json.dumps(c) + "\n" for c in commands)
-        lines = subprocess.check_output(["build/qwen35_cli"], text=True, input=text)
+        lines = subprocess.check_output(["build/qwen35_cli"], text=True, input=text,
+                                        env=dict(os.environ, QUENCH_QWEN35_PREFILL=route))
         opened, whole, split = map(json.loads, lines.splitlines())
         assert opened["opened"] and whole["chunks"] == 1 and split["chunks"] == 3
         assert whole["out"] == split["out"] and len(whole["out"]) == 4, lines
         logits = [(Path(tmp) / f"{i}.logits").read_bytes() for i in range(2)]
-        assert len(logits[0]) == 4 * 248320 * 2 and logits[0] == logits[1]
+        assert len(logits[0]) == 4 * 248320 * 2
+        assert route == "matrix" or logits[0] == logits[1]
         reply = tokenizer.decode(whole["out"]).strip()
-        print("Whole and split prefill matched at all logits:", whole["out"], repr(reply))
+        print(f"Whole and split prefill matched ({route}):", whole["out"], repr(reply))
         assert reply.startswith("4"), reply
 
 
@@ -227,4 +233,5 @@ if __name__ == "__main__":
         prompt(args.model)
     check_ops(args.model, args.metal)
     if args.metal:
-        check_generation(args.model)
+        for route in ("rows", "matrix"):
+            check_generation(args.model, route)

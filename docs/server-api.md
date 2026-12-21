@@ -46,6 +46,12 @@ Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel t
 
 When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and prior reasoning is preserved by default. Set `reasoning_effort` to `medium` for no extra reasoning instruction or `low` for a brief one. Set `enable_thinking` to false to turn thinking off.
 
+#### Qwen3.5 prefill route
+
+On M5 and later, prefill chunks of 16 rows or more run the affine projections, the fused gate and up products and BF16 attention (`head_dim` 256) on the GPU's matrix units (`affine_staged_rows_*` in [`src/staged.metal`](../src/staged.metal), [`src/qwen35_prefill.metal`](../src/qwen35_prefill.metal)). Shorter chunks, decode steps and copied-draft verification keep the row kernels, and so do ACE-Music, older GPUs and shapes the tiles do not take. BF16 checkpoints such as Dust gain only the attention kernel.
+
+The two routes round differently, so the logits after a prompt depend slightly on where its chunks end. A reply that resumes a conversation can therefore differ from a fresh one at a near tie. Set `QUENCH_QWEN35_PREFILL=rows` to keep every row on the row kernels, which give the same bits for any chunking, or `=matrix` to use the matrix units on any GPU. Restart checkpoints from one route are not read by the other. `make qwen35-prefill-accuracy QWEN35_MODEL=DIR` holds the matrix route to the row kernels on a real checkpoint.
+
 #### Qwen3.5 conversation reuse
 
 `src/qwen35_park.c` keeps the IDs the device holds (the prompt and every output ID fed back) and a mark: each GatedDeltaNet visit's conv window and recurrent state, the logits and the greedy ID at the end of the last prompt. Attention caches are position indexed, so resuming at the prompt restores only the mark and overwrites the later rows.

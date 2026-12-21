@@ -72,6 +72,27 @@ int q35_matrix_rows(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                     uint32_t K, uint32_t N, uint32_t M, uint32_t w_row,
                     uint32_t y_row, uint32_t y_col);
 
+// Matrix-unit prefill (src/staged.metal, src/qwen35_prefill.metal). Each
+// returns -1 with nothing emitted when the shape does not fit (fewer than
+// Q35_STAGED_ROWS rows, K or N not divisible by 64, BF16 weights, a head_dim
+// other than 256) and the caller takes the row kernels. Rounding differs from
+// those by about one BF16 step, so a prompt's logits depend slightly on where
+// its chunks end; a verify block or a decode step never comes here.
+enum { Q35_STAGED_ROWS = 16 };
+int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                      uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
+                      uint32_t y_col);
+// y[M, N] = silu(x . gate^T) * (x . up^T).
+int q35_glu_staged(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
+                   uint32_t y, uint32_t K, uint32_t N, uint32_t M);
+// Causal attention over BF16 caches, as q35_op_attention with kv_len 0.
+int q35_op_attention_prefill(q35_graph *g, uint32_t q, uint32_t k_cache,
+                             uint32_t v_cache, uint32_t out, uint32_t pos0,
+                             uint32_t rows, uint32_t cap, uint32_t heads,
+                             uint32_t kv_heads, uint32_t D, float scale);
+const qd_signature *q35_prefill_table(uint32_t *count);
+const char *const *q35_prefill_kernels(uint32_t *count);
+
 void q35_op_embed(q35_graph *g, uint32_t ids, uint32_t table, uint32_t out,
                   uint32_t H, uint32_t rows);
 // y[M, N] = x[M, K] . W[N, K]^T.

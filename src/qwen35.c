@@ -25,6 +25,7 @@
 #include "adapter.h"
 #include "copy_draft.h"
 #include "graph_cache.h"
+#include "hardware.h"
 #include "logit_sampler.h"
 #include "qwen35_forward.h"
 #include "qwen35_park.h"
@@ -1258,6 +1259,25 @@ static void q35_close(qd_adapter *a) {
 }
 
 // Owned (session NULL: opens metallib) or borrowed (session: metallib unused).
+// Whether prefill takes the matrix-unit kernels: from the first GPU family
+// they were measured on (src/hardware.h), except for ACE-Music, whose
+// acceptance runs are pinned to the row kernels. QUENCH_QWEN35_PREFILL=rows
+// keeps every row on the kernels a decode step runs, so a prompt's logits do
+// not depend on its chunks; =matrix asks for the matrix units on any GPU.
+static int matrix_prefill(int ace) {
+  const char *route = getenv("QUENCH_QWEN35_PREFILL");
+  if (route && !strcmp(route, "rows"))
+    return 0;
+  if (route && !strcmp(route, "matrix"))
+    return 1;
+  qd_hardware hw;
+  qd_gpu_support support;
+  if (ace || qd_hardware_probe(&hw))
+    return 0;
+  qd_hardware_support(&hw, &support);
+  return support.tuned != 0;
+}
+
 static qd_adapter *q35_open_with(qd_stage_session *session,
                                  const char *directory, const char *metallib,
                                  const qd_engine_options *options, char *error,
@@ -1341,6 +1361,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     st = fail(e->f.error, sizeof e->f.error,
               "NVFP4 KV needs head_dim 256 (this checkpoint has %u); use --kv-cache bf16",
               e->f.c.head_dim);
+  e->f.matrix_prefill = matrix_prefill(ace);
   if (!st) {
     e->f.norm_flags = e->m.offset_norms ? Q35_NORM_OFFSET : 0;
     e->f.visit_count = q35_visits(&e->f.c, &e->f.loop, e->f.visits);
@@ -1360,7 +1381,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
   if (!st && disk &&
       q35_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
                         e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
-                        e->options.capacity, e->options.chunk, disk_key))
+                        e->f.matrix_prefill, e->options.capacity, e->options.chunk, disk_key))
     st = fail(e->f.error, sizeof e->f.error,
               "cannot identify files for Qwen3.5 disk prefix reuse");
   if (!st && q35_ops_register())
@@ -1389,7 +1410,7 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     uint8_t check[32];
     if (q35_park_disk_key(directory, aux_dir, metallib, e->f.kv_q4, depth,
                           e->f.loop.present, e->f.loop.loopres, e->f.norm_flags,
-                          e->options.capacity, e->options.chunk, check) ||
+                          e->f.matrix_prefill, e->options.capacity, e->options.chunk, check) ||
         memcmp(check, disk_key, sizeof check)) {
       fail(error, error_size, "cannot establish a stable Qwen3.5 prefix cache");
       q35_close((qd_adapter *)e);
@@ -1412,7 +1433,11 @@ static qd_adapter *q35_open_with(qd_stage_session *session,
     double tp = now();
     uint32_t n;
     const char *const *kernels = q35_ops_kernels(&n);
-    if (stage_compile_pipelines(kernels, n) || stage_warm_residency() < 0) {
+    uint32_t np;
+    const char *const *prefill = q35_prefill_kernels(&np);
+    if (stage_compile_pipelines(kernels, n) ||
+        (e->f.matrix_prefill && stage_compile_pipelines(prefill, np)) ||
+        stage_warm_residency() < 0) {
       fail(error, error_size, "cannot compile Qwen3.5 pipelines");
       q35_close((qd_adapter *)e);
       return NULL;

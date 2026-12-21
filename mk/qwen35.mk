@@ -6,7 +6,7 @@
 # (qd_engine_open_in_session); adapter.c refers to it, so every engine binary
 # links it.
 ENGINE_SOURCES += src/qwen35_ops.c src/qwen35_config.c src/qwen35_forward.c src/qwen35.c src/stage_session.c
-STAGE_AIR += build/qwen35_ops.air
+STAGE_AIR += build/qwen35_ops.air build/qwen35_prefill.air
 
 # Config, loop sidecar and every tensor role against the safetensors headers
 # (CPU only: no Metal, no tensor payloads). QWEN35_MODEL defaults to the
@@ -40,6 +40,17 @@ qwen35-ops-test: build/stage_device.dylib build/stages.metallib
 qwen35-rows-test: build/stage_device.dylib build/stages.metallib
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_rows_test.py build/stage_device.dylib build/stages.metallib
 
+# The matrix-unit prefill kernels against float64, with the row kernels' error
+# as the yardstick (GPU, synthetic).
+.PHONY: qwen35-prefill-test qwen35-prefill-accuracy
+qwen35-prefill-test: build/stage_device.dylib build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_prefill_test.py build/stage_device.dylib build/stages.metallib
+
+# Real checkpoint: matrix-unit prefill, whole and split, against the row
+# kernels (near ties and prompt-end KL).
+qwen35-prefill-accuracy: build/qwen35_cli build/stages.metallib
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_prefill_accuracy.py "$(QWEN35_MODEL)"
+
 # The opt-in NVFP4 KV append and attention kernels against a numpy encoder and
 # float64 attention, and chunks against one-row steps (GPU, synthetic).
 .PHONY: qwen35-nvfp4-test
@@ -54,6 +65,8 @@ qwen35-parity-test: build/quench-server build/qwen35_cli build/quench-generate b
 	build/ace_head_cli "$(ACE_MODEL)/lm" 280845 > "$(QWEN35_TMP)/ace_heads.json"
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_parity_test.py run "$(QWEN35_TMP)/model" build "$(QWEN35_TMP)/parity" --ace-heads "$(QWEN35_TMP)/ace_heads.json"
 	$(QWEN35_PYTHON) tests/qwen35_parity_test.py check "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/parity" --ace-ref "$(ACE_MUSIC_REF)"
+	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_parity_test.py run "$(QWEN35_TMP)/model" build "$(QWEN35_TMP)/parity-matrix" --route matrix
+	$(QWEN35_PYTHON) tests/qwen35_parity_test.py check "$(QWEN35_TMP)/model" "$(QWEN35_TMP)/parity-matrix" --ace-ref "$(ACE_MUSIC_REF)" --route matrix
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_affine_test.py "$(QWEN35_TMP)/model/plain"
 	sh tests/qwen35_gpu_guard.sh $(QWEN35_PYTHON) tests/qwen35_server_test.py "$(QWEN35_TMP)/model/ace" "$(ACE_MODEL)/lm"
 

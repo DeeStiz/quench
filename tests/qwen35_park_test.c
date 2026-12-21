@@ -314,14 +314,18 @@ int main(void) {
   fp = fopen(adapter, "wb");
   assert(fp && fputs("v1", fp) >= 0 && fclose(fp) == 0);
   uint8_t k_none[32], k_v1[32], k_v2[32], k_flag[32];
-  assert(!q35_park_disk_key(mtmpl, NULL, lib, 0, 0, 0, 0, 0, 4096, 512, k_none));
-  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 4096, 512, k_v1));
-  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 0, 0, 4096, 512, k_flag));
+  assert(!q35_park_disk_key(mtmpl, NULL, lib, 0, 0, 0, 0, 0, 0, 4096, 512, k_none));
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 0, 4096, 512, k_v1));
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 0, 0, 0, 4096, 512, k_flag));
   assert(memcmp(k_none, k_v1, 32) != 0);
   assert(memcmp(k_v1, k_flag, 32) != 0);
   fp = fopen(adapter, "wb");
   assert(fp && fputs("v2-longer", fp) >= 0 && fclose(fp) == 0);
-  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 4096, 512, k_v2));
+  // So must the prefill route: its states round differently.
+  uint8_t k_route[32];
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 1, 4096, 512, k_route));
+  assert(memcmp(k_route, k_v1, 32));
+  assert(!q35_park_disk_key(mtmpl, side, lib, 0, 0, 1, 1, 0, 0, 4096, 512, k_v2));
   assert(memcmp(k_v1, k_v2, 32) != 0);
   assert(!unlink(adapter) && !rmdir(side) && !unlink(shard) && !unlink(lib) &&
          !rmdir(mtmpl));

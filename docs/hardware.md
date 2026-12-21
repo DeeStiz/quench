@@ -57,21 +57,22 @@ It only lowers the family. A value at or above the device's own, or anything tha
 
 ## What depends on the chip
 
-The engine runs the same kernels and the same shader library on every accepted GPU. Two defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
+The engine runs the same kernels and the same shader library on every accepted GPU. Three defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
 
 | Default | Family 10 and up | Families 7–9 |
 | --- | --- | --- |
 | Kernel calibration ([`build/quench tune`](tuning.md)) | Sweep, saved per device and shader library | Not run. Built-in kernel choices, with "no usable calibration" at startup |
 | Qwen4 default context with NVFP4 KV | 131,072 positions where `tune_context` allows | 65,536 positions |
+| [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels |
 
-Both can be set explicitly on any chip (`--capacity`, `--chunk` and the other [tuning overrides](tuning.md)). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
+All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md) and `QUENCH_QWEN35_PREFILL`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
 
 Keeping the older families on built-in choices is deliberate. The sweep's candidates and its 3% threshold were chosen from M5 measurements, and a profile is only as good as the runs that validated it. Opening calibration to families 7–9 needs a run on that hardware first.
 
 ## What is unverified on other chips
 
 - **Any run at all.** No kernel has been compiled into a pipeline, and no token produced, on families 7–9 or 11.
-- **Tensor operations.** Fifteen of the 28 stage shaders (`STAGE_AIR`) reference Metal Performance Primitives `matmul2d` (14 with `matmul2d<` declarations plus `kv_attention.metal`). Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
+- **Tensor operations.** Sixteen of the 29 stage shaders (`STAGE_AIR`) reference Metal Performance Primitives `matmul2d` (14 with `matmul2d<` declarations plus `kv_attention.metal` and `qwen35_prefill.metal`). Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
 - **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
