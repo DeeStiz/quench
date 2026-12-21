@@ -126,6 +126,35 @@ int main(void) {
   assert(qd_graph_cache_run(&c, &op_c, 1, &gpu_s, err, sizeof err) == 0);
   assert(c.evictions == 1 && g_resaves == 1 && g_saved_count == 2);
 
+  // Dual-bank same-variant overlap: once bank 1 is lazily populated while idle,
+  // slot 0 and slot 1 ping-pong on the SAME variant shape with disjoint banks!
+  qd_graph_variant *v_c0 = NULL, *v_c1 = NULL;
+  op_c.params[0] = 100;
+  assert(qd_graph_cache_encode_slot(&c, 0, &op_c, 1, &v_c0, err, sizeof err) == 0);
+  assert(v_c0 != NULL && v_c0->saved[0] >= 0 && v_c0->saved[1] < 0);
+  qd_graph_cache_set_slot_in_flight(&c, 0, v_c0);
+  // First overlap attempt defers because bank 1 is not yet created.
+  op_c.params[0] = 101;
+  assert(qd_graph_cache_encode_slot(&c, 1, &op_c, 1, NULL, err, sizeof err) == 1);
+  assert(qd_graph_cache_wait_slot(&c, 0, &gpu_s, err, sizeof err) == 0);
+  // Now idle: encoding into slot 1 populates bank 1.
+  assert(qd_graph_cache_encode_slot(&c, 1, &op_c, 1, &v_c1, err, sizeof err) == 0);
+  assert(v_c1 == v_c0 && v_c0->saved[1] >= 0 && v_c0->saved[1] != v_c0->saved[0]);
+  qd_graph_cache_set_slot_in_flight(&c, 1, v_c1);
+  // While slot 1 runs bank 1 (param=101), slot 0 encodes bank 0 (param=102) cleanly!
+  op_c.params[0] = 102;
+  assert(qd_graph_cache_encode_slot(&c, 0, &op_c, 1, &v_c0, err, sizeof err) == 0);
+  assert(g_patch_vals[v_c0->saved[1]][0][0] == 101);
+  assert(g_patch_vals[v_c0->saved[0]][0][0] == 102);
+  assert(qd_graph_cache_wait_slot(&c, 1, &gpu_s, err, sizeof err) == 0);
+  // Flip: slot 0 in flight (bank 0 = 102), slot 1 encodes bank 1 (param=103).
+  qd_graph_cache_set_slot_in_flight(&c, 0, v_c0);
+  op_c.params[0] = 103;
+  assert(qd_graph_cache_encode_slot(&c, 1, &op_c, 1, &v_c1, err, sizeof err) == 0);
+  assert(g_patch_vals[v_c0->saved[0]][0][0] == 102);
+  assert(g_patch_vals[v_c0->saved[1]][0][0] == 103);
+  assert(qd_graph_cache_wait_slot(&c, 0, &gpu_s, err, sizeof err) == 0);
+
   qd_graph_cache_free(&c);
   puts("graph_cache_test: ok");
   return 0;

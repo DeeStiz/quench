@@ -22,6 +22,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 typedef struct {
   char *name; // "dflash.<safetensor_key>"
@@ -307,6 +310,7 @@ uint32_t qd_dflash_mask_token(const qd_dflash *df) { return df->mask_token_id; }
 
 const uint32_t *qd_dflash_tap_layers(const qd_dflash *df) { return df->tap_layers; }
 
+#if !defined(__aarch64__)
 static inline float bf16_to_f32(uint16_t v) {
   union { uint32_t u; float f; } x = {(uint32_t)v << 16};
   return x.f;
@@ -317,6 +321,7 @@ static inline float bf16_round(float v) {
   x.u = (x.u + 0x7fffu + ((x.u >> 16) & 1u)) & 0xffff0000u;
   return x.f;
 }
+#endif
 
 void qd_dflash_select(const qd_dflash *df, uint32_t anchor_id,
                       const uint32_t *cand_ids, const float *unary_logits,
@@ -341,8 +346,24 @@ void qd_dflash_walk(uint32_t vocab, const uint16_t *pred_cb, const uint16_t *suc
   for (uint32_t slot = 0; slot < slots; ++slot) {
     const uint16_t *arow = pred_cb + (size_t)prev_tok * QD_DFLASH_RANK;
     const uint16_t *hrow = proj_h + (size_t)slot * QD_DFLASH_RANK;
+#if defined(__aarch64__)
+    const uint32x4_t round_bias = vdupq_n_u32(0x7fffu);
+    const uint32x4_t one_u32 = vdupq_n_u32(1u);
+    const uint32x4_t bf16_mask = vdupq_n_u32(0xffff0000u);
+    for (uint32_t r = 0; r < QD_DFLASH_RANK; r += 4) {
+      float32x4_t af =
+          vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(arow + r)), 16));
+      float32x4_t hf =
+          vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(hrow + r)), 16));
+      uint32x4_t u = vreinterpretq_u32_f32(vmulq_f32(af, hf));
+      uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), one_u32);
+      u = vandq_u32(vaddq_u32(vaddq_u32(u, round_bias), lsb), bf16_mask);
+      vst1q_f32(prod + r, vreinterpretq_f32_u32(u));
+    }
+#else
     for (uint32_t r = 0; r < QD_DFLASH_RANK; ++r)
       prod[r] = bf16_round(bf16_to_f32(arow[r]) * bf16_to_f32(hrow[r]));
+#endif
 
     const uint32_t *cids = cand_ids + (size_t)slot * topk_stride;
     const float *ul = unary_logits + (size_t)slot * topk_stride;
@@ -352,7 +373,22 @@ void qd_dflash_walk(uint32_t vocab, const uint16_t *pred_cb, const uint16_t *suc
         scores[c] = -INFINITY;
         continue;
       }
+      if (c + 1u < QD_DFLASH_TOPK && cids[c + 1u] < vocab)
+        __builtin_prefetch(succ_cb + (size_t)cids[c + 1u] * QD_DFLASH_RANK, 0,
+                           0);
       const uint16_t *brow = succ_cb + (size_t)cid * QD_DFLASH_RANK;
+#if defined(__aarch64__)
+      float32x4_t acc = vdupq_n_f32(0.0f);
+      for (uint32_t r = 0; r < QD_DFLASH_RANK; r += 4) {
+        float32x4_t pv = vld1q_f32(prod + r);
+        float32x4_t bv = vreinterpretq_f32_u32(
+            vshlq_n_u32(vmovl_u16(vld1_u16(brow + r)), 16));
+        acc = vfmaq_f32(acc, pv, bv);
+      }
+      float s0 = vgetq_lane_f32(acc, 0), s1 = vgetq_lane_f32(acc, 1);
+      float s2 = vgetq_lane_f32(acc, 2), s3 = vgetq_lane_f32(acc, 3);
+      scores[c] = ul[c] + (s0 + s1) + (s2 + s3);
+#else
       float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
       for (uint32_t r = 0; r < QD_DFLASH_RANK; r += 4) {
         s0 += prod[r] * bf16_to_f32(brow[r]);
@@ -361,6 +397,7 @@ void qd_dflash_walk(uint32_t vocab, const uint16_t *pred_cb, const uint16_t *suc
         s3 += prod[r + 3] * bf16_to_f32(brow[r + 3]);
       }
       scores[c] = ul[c] + (s0 + s1) + (s2 + s3);
+#endif
     }
 
     uint32_t pick = 0;

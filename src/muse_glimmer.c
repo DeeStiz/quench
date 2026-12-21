@@ -36,11 +36,11 @@ enum {
   MG15_DEFAULT_CHUNK = 2048,
 };
 
-// One replaceable graph for prefill, single-row decode and the assistant,
-// plus a graph per verification width (2 through MGDF_MAX_VERIFY).
+// One replaceable graph for prefill, two alternating single-row decode banks,
+// the assistant, plus a graph per verification width (2 through MGDF_MAX_VERIFY).
 enum {
-  MG_GRAPH_PREFILL, MG_GRAPH_SINGLE, MG_GRAPH_PREDICT, MG_GRAPH_VERIFY,
-  MG_GRAPH_COUNT = MG_GRAPH_VERIFY + MGDF_MAX_VERIFY - 1
+  MG_GRAPH_PREFILL, MG_GRAPH_SINGLE, MG_GRAPH_SINGLE_ALT, MG_GRAPH_PREDICT,
+  MG_GRAPH_VERIFY, MG_GRAPH_COUNT = MG_GRAPH_VERIFY + MGDF_MAX_VERIFY - 1
 };
 
 typedef struct {
@@ -261,21 +261,28 @@ static int same_shape(const mg15_saved *v, const qd_op *ops, uint32_t count) {
   return 1;
 }
 
-static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
-  if (same_shape(v, e->ops, count)) {
-    // stage_run_saved has waited for the previous submission. No saved set
-    // aliases a different set's parameters.
-    for (uint32_t i = 0; i < count; ++i)
-      for (uint32_t j = 0; j < 8u; ++j) {
-        uint32_t value = e->ops[i].params[j];
-        if (v->ops[i].params[j] != value) {
-          if (stage_patch_saved_u32(v->handle, i, j, value))
-            return EFAIL(e, "cannot patch saved dispatch");
-          v->ops[i].params[j] = value;
-        }
+static int patch_existing(mg15_engine *e, mg15_saved *v, uint32_t count) {
+  if (!same_shape(v, e->ops, count))
+    return 1; // shape mismatch or uninitialized
+  for (uint32_t i = 0; i < count; ++i) {
+    if (memcmp(v->ops[i].params, e->ops[i].params, 8u * sizeof(uint32_t)) == 0)
+      continue;
+    for (uint32_t j = 0; j < 8u; ++j) {
+      uint32_t value = e->ops[i].params[j];
+      if (v->ops[i].params[j] != value) {
+        if (stage_patch_saved_u32(v->handle, i, j, value))
+          return EFAIL(e, "cannot patch saved dispatch");
+        v->ops[i].params[j] = value;
       }
-    return 0;
+    }
   }
+  return 0;
+}
+
+static int prepare(mg15_engine *e, mg15_saved *v, uint32_t count) {
+  int prc = patch_existing(e, v, count);
+  if (prc <= 0)
+    return prc;
 
   if (!v->ops) {
     v->ops = calloc(MG15_MAX_OPS, sizeof *v->ops);
@@ -370,7 +377,8 @@ static uint32_t verify_width(const mg15_engine *e, uint32_t pos, uint32_t left) 
 }
 
 static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
-                   uint32_t *width, uint32_t *out) {
+                   uint32_t *width, uint32_t *out, uint32_t *pre_width_io,
+                   int *slot1_ready) {
   float confidence[MGDF_MAX_VERIFY - 1u];
   uint32_t slots = *width - 1u;
   const mg15_draft *d = e->g.draft;
@@ -379,8 +387,50 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
   for (unsigned i = 1; i < MGDF_BLOCK; ++i)
     block[i] = MGDF_MASK;
   uint32_t count = 0;
-  if (mgdf_graph(&e->g, pos, slots, e->ops, MG15_MAX_OPS, &count) ||
-      submit(e, count, MG_GRAPH_PREDICT)) {
+  if (mgdf_graph(&e->g, pos, slots, e->ops, MG15_MAX_OPS, &count)) {
+    e->failed = 1;
+    return -1;
+  }
+  *slot1_ready = 0;
+  uint32_t guess_w = *pre_width_io;
+  if (guess_w < 2u || guess_w > *width)
+    guess_w = *width;
+  if (!stage_profiling() && guess_w >= 2u) {
+    mg15_saved *vp = &e->saved[MG_GRAPH_PREDICT];
+    if (prepare(e, vp, count) ||
+        stage_encode_saved_slot(0, vp->handle, vp->plan) ||
+        stage_commit_slot(0)) {
+      e->failed = 1;
+      return EFAIL(e, "Muse Glimmer assistant slot 0 failed");
+    }
+    e->active = vp;
+    // Overlap: pre-encode the predicted target verify graph into slot 1 while
+    // the GPU runs the DFlash-2 assistant in slot 0. Only patches an already
+    // saved graph (zero new allocations while slot 0 is in flight).
+    uint32_t vcount = 0;
+    mg15_saved *vv = &e->saved[MG_GRAPH_VERIFY + guess_w - 2u];
+    if (vv->count &&
+        !mg15_graph_build(&e->g, pos, guess_w, MG15_VERIFY, e->ops,
+                          MG15_MAX_OPS, &vcount)) {
+      int prc = patch_existing(e, vv, vcount);
+      if (prc < 0) {
+        stage_wait_slot(0);
+        e->failed = 1;
+        return -1;
+      }
+      if (prc == 0 && !stage_encode_saved_slot(1, vv->handle, vv->plan))
+        *slot1_ready = 1;
+    }
+    if (stage_wait_slot(0) < 0.0) {
+      if (*slot1_ready) {
+        stage_discard_slot(1);
+        *slot1_ready = 0;
+      }
+      e->failed = 1;
+      return EFAIL(e, "Muse Glimmer assistant GPU execution failed");
+    }
+    e->gpu_seconds += stage_gpu_seconds();
+  } else if (submit(e, count, MG_GRAPH_PREDICT)) {
     e->failed = 1;
     return -1;
   }
@@ -390,8 +440,13 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
     const uint32_t *channels = stage_data(d->channels);
     uint32_t *ids = stage_data(d->top_ids);
     for (uint32_t i = 0; i < slots * MGDF_TOP; ++i) {
-      if (ids[i] >= d->shortlist)
+      if (ids[i] >= d->shortlist) {
+        if (*slot1_ready) {
+          stage_discard_slot(1);
+          *slot1_ready = 0;
+        }
         return EFAIL(e, "invalid assistant shortlist index");
+      }
       ids[i] = channels[ids[i] >> 2] + (ids[i] & 3u);
     }
   }
@@ -399,9 +454,19 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
                  slots, anchor, stage_data(d->top_ids), stage_data(d->top_logits),
                  MGDF_TOP, stage_data(d->proj), 1, 1.0f, NULL, out, NULL, confidence);
   *width = mgdf_verify_rows(confidence, *width);
+  *pre_width_io = *width;
+  if (*slot1_ready && *width != guess_w) {
+    stage_discard_slot(1);
+    *slot1_ready = 0;
+  }
   for (uint32_t i = 0; i < slots; ++i)
-    if (out[i] >= MGDF_VOCAB)
+    if (out[i] >= MGDF_VOCAB) {
+      if (*slot1_ready) {
+        stage_discard_slot(1);
+        *slot1_ready = 0;
+      }
       return EFAIL(e, "invalid assistant ID");
+    }
   return 0;
 }
 
@@ -534,6 +599,9 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   uint32_t pos = 0, generated = 0, step = 0, tok = 0;
   double first_id_s = -1.0;
   uint32_t batch[MGDF_MAX_VERIFY], cursor = 0, pending = 0;
+  uint32_t last_verify_w = e->g.draft ? e->g.draft->verify_rows : 0u;
+  int single_pre_ready = 0;
+  uint32_t single_pre_slot = 0, single_pre_pos = 0, single_cur_slot = 0;
   uint16_t *logits = stage_data(e->g.logits);
   uint32_t *tokens = stage_data(e->g.token);
   if (ts) {
@@ -700,8 +768,11 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     // the already drawn ID is the correction; discard all remaining rows.
     if (sampling) {
       int64_t drawn = qs_draw(e->sampler, logits + (size_t)cursor * vocab, NULL);
-      if (drawn < 0)
+      if (drawn < 0) {
+        if (single_pre_ready)
+          stage_discard_slot(single_pre_slot);
         return EFAIL(e, "sampling failed");
+      }
       tok = (uint32_t)drawn;
     } else {
       tok = tokens[cursor];
@@ -720,14 +791,21 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     if (sampling)
       qs_record(e->sampler, tok);
     if (stop || generated == max_tokens) {
+      if (single_pre_ready) {
+        stage_discard_slot(single_pre_slot);
+        single_pre_ready = 0;
+      }
       if (cursor) {
         memcpy(logits, logits + (size_t)cursor * vocab, (size_t)vocab * 2u);
         tokens[0] = tokens[cursor];
       }
       break;
     }
-    if (tok >= vocab)
+    if (tok >= vocab) {
+      if (single_pre_ready)
+        stage_discard_slot(single_pre_slot);
       return EFAIL(e, "invalid replacement ID");
+    }
     if (draft->shortlist && !mgdf_covered(map, draft->shortlist, tok, &misses))
       draft->shortlist = 0;
     if (cursor < pending && batch[cursor + 1u] == tok) {
@@ -736,6 +814,10 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     } else {
       if (!e->g.tap && q->preempt_check && q->turn_out &&
           q->preempt_check(q->context, generated)) {
+        if (single_pre_ready) {
+          stage_discard_slot(single_pre_slot);
+          single_pre_ready = 0;
+        }
         int ps = pause_mg15_turn(e, q, prompt_count, generated, pos, tok,
                                  max_tokens, stops, stop_count, sampling, samp,
                                  misses, first_id_s,
@@ -750,14 +832,98 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
         uint32_t left = max_tokens - generated;
         uint32_t width = verify_width(e, pos, left);
         batch[0] = tok;
+        int slot1_ready = 0;
         if (width > 1u) {
-          if (propose(e, pos, tok, &width, batch + 1))
+          if (single_pre_ready) {
+            stage_discard_slot(single_pre_slot);
+            single_pre_ready = 0;
+          }
+          if (propose(e, pos, tok, &width, batch + 1, &last_verify_w, &slot1_ready))
             return -1;
           r->mtp[0] += width - 1u;
           ++r->mtp[3];
         }
-        if (run_step(e, batch, pos, width, width > 1u ? MG15_VERIFY : 1))
-          return -1;
+        if (slot1_ready && width > 1u) {
+          if (pos + width > e->state.written)
+            e->state.written = pos + width;
+          memcpy(stage_data(e->g.io_ids), batch, (size_t)width * sizeof *batch);
+          e->active = &e->saved[MG_GRAPH_VERIFY + width - 2u];
+          if (stage_commit_slot(1) || stage_wait_slot(1) < 0.0) {
+            e->failed = 1;
+            return EFAIL(e, "Muse Glimmer verify slot 1 failed");
+          }
+          e->gpu_seconds += stage_gpu_seconds();
+        } else if (width == 1u && !stage_profiling()) {
+          uint32_t slot = single_cur_slot;
+          unsigned gslot = slot ? MG_GRAPH_SINGLE_ALT : MG_GRAPH_SINGLE;
+          if (single_pre_ready && single_pre_pos == pos) {
+            slot = single_pre_slot;
+            gslot = slot ? MG_GRAPH_SINGLE_ALT : MG_GRAPH_SINGLE;
+            single_pre_ready = 0;
+            if (pos + 1u > e->state.written)
+              e->state.written = pos + 1u;
+            *(uint32_t *)stage_data(e->g.io_ids) = tok;
+          } else {
+            if (single_pre_ready) {
+              stage_discard_slot(single_pre_slot);
+              single_pre_ready = 0;
+            }
+            if (pos + 1u > e->state.written)
+              e->state.written = pos + 1u;
+            *(uint32_t *)stage_data(e->g.io_ids) = tok;
+            uint32_t count = 0;
+            if (mg15_graph_build(&e->g, pos, 1u, 1, e->ops, MG15_MAX_OPS,
+                                 &count) ||
+                prepare(e, &e->saved[gslot], count) ||
+                stage_encode_saved_slot(slot, e->saved[gslot].handle,
+                                        e->saved[gslot].plan)) {
+              e->failed = 1;
+              return -1;
+            }
+          }
+          e->active = &e->saved[gslot];
+          if (stage_commit_slot(slot)) {
+            e->failed = 1;
+            return EFAIL(e, "Muse Glimmer single-row slot %u commit failed", slot);
+          }
+          if (left > 1u) {
+            uint32_t next_slot = slot ^ 1u;
+            unsigned ngslot = next_slot ? MG_GRAPH_SINGLE_ALT : MG_GRAPH_SINGLE;
+            mg15_saved *nv = &e->saved[ngslot];
+            uint32_t ncount = 0;
+            if (nv->count &&
+                !mg15_graph_build(&e->g, pos + 1u, 1u, 1, e->ops, MG15_MAX_OPS,
+                                  &ncount)) {
+              int prc = patch_existing(e, nv, ncount);
+              if (prc < 0) {
+                stage_wait_slot(slot);
+                e->failed = 1;
+                return -1;
+              }
+              if (prc == 0 &&
+                  !stage_encode_saved_slot(next_slot, nv->handle, nv->plan)) {
+                single_pre_ready = 1;
+                single_pre_slot = next_slot;
+                single_pre_pos = pos + 1u;
+              }
+            }
+          }
+          if (stage_wait_slot(slot) < 0.0) {
+            if (single_pre_ready)
+              stage_discard_slot(single_pre_slot);
+            e->failed = 1;
+            return EFAIL(e, "Muse Glimmer single-row slot %u failed", slot);
+          }
+          e->gpu_seconds += stage_gpu_seconds();
+          single_cur_slot = slot ^ 1u;
+        } else {
+          if (single_pre_ready) {
+            stage_discard_slot(single_pre_slot);
+            single_pre_ready = 0;
+          }
+          if (run_step(e, batch, pos, width, width > 1u ? MG15_VERIFY : 1))
+            return -1;
+        }
         if (e->g.draft)
           ++r->mtp[2];
         cursor = 0;
@@ -769,6 +935,8 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     e->state.history[pos++] = tok;
     e->state.valid = pos;
   }
+  if (single_pre_ready)
+    stage_discard_slot(single_pre_slot);
 
   double t_end = now();
   r->first_id_s = first_id_s >= 0.0 ? first_id_s : (t_end - t0);

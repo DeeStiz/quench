@@ -223,6 +223,8 @@ src/dflash.c
 src/dspark.c
 src/verify_width.h
 src/copy_draft.h
+mk/copy_draft.mk
+tests/copy_draft_test.c
 mk/provider_policy.mk
 mk/parking.mk
 mk/inkling2.mk
