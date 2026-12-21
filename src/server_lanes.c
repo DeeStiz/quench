@@ -78,7 +78,8 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes) {
         other_active++;
       if (o->evicting)
         other_evicting++;
-      if (!o->active && !o->evicting && (o->loaded || o->resident_bytes > 0)) {
+      if (!o->active && !o->evicting && !o->pinned &&
+          (o->loaded || o->resident_bytes > 0)) {
         if (evict_target < 0 ||
             o->resident_bytes > c->lanes[evict_target].resident_bytes)
           evict_target = i;
@@ -90,7 +91,7 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes) {
     if (lane == QL_LANE_LLM || lane == QL_LANE_DECISION) {
       int peer = lane == QL_LANE_LLM ? QL_LANE_DECISION : QL_LANE_LLM;
       ql_lane_state *owner = &c->lanes[peer];
-      if (owner->active || owner->evicting) {
+      if (owner->active || owner->evicting || owner->pinned) {
         pthread_cond_wait(&c->cv, &c->mu);
         continue;
       }
@@ -148,6 +149,19 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes) {
 
     pthread_cond_wait(&c->cv, &c->mu);
   }
+}
+
+void ql_pin(ql_coordinator *c, ql_lane lane) {
+  pthread_mutex_lock(&c->mu);
+  c->lanes[lane].pinned++;
+  pthread_mutex_unlock(&c->mu);
+}
+
+void ql_unpin(ql_coordinator *c, ql_lane lane) {
+  pthread_mutex_lock(&c->mu);
+  if (c->lanes[lane].pinned && --c->lanes[lane].pinned == 0)
+    pthread_cond_broadcast(&c->cv);
+  pthread_mutex_unlock(&c->mu);
 }
 
 void ql_release(ql_coordinator *c, ql_lane lane, uint64_t resident_bytes,

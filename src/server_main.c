@@ -1201,10 +1201,14 @@ static void chat_locked(server *s, connection *c, json_t *body,
     ts = next_ts;
     next_ts = NULL;
     ++preempt_count;
+    // Pin the LLM lane across yield so Decision/Image cannot evict the engine
+    // while a paused turn snapshot references it.
+    ql_pin(&s->lanes, QL_LANE_LLM);
     llm_release(s);
     sq_pass yp;
     sq_result yr = sq_gate_yield(&s->queue, wait_ctx, ticket, &yp);
     if (yr != SQ_RUN) {
+      ql_unpin(&s->lanes, QL_LANE_LLM);
       *still_holds_lane = 0;
       qd_turn_state_free(ts);
       ts = NULL;
@@ -1214,6 +1218,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
       goto cleanup;
     }
     overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
+    ql_unpin(&s->lanes, QL_LANE_LLM);
     if (!s->engine || s->engine_gen != start_gen) {
       qd_turn_state_free(ts);
       ts = NULL;
