@@ -34,12 +34,22 @@ static void start_turn(sq_queue *q) {
   }
 }
 
+static uint64_t paused_model_key(const sq_queue *q) {
+  for (uint32_t i = 0; i < q->waiting_count; ++i)
+    if (q->waiting[i].paused && q->waiting[i].model_key)
+      return q->waiting[i].model_key;
+  return 0;
+}
+
 static sq_result submit(sq_queue *q, uint64_t client, uint64_t model_key,
                         const char *label, double now, uint64_t *ticket,
                         unsigned yields) {
   *ticket = 0;
-  // An idle queue can contain only requests in the grace interval.
-  if (!q->running.ticket && (!yields || !q->max_waiting)) {
+  uint64_t paused_model = paused_model_key(q);
+  int model_ok = !paused_model || !model_key || model_key == paused_model;
+  // An idle queue can contain only requests in the grace interval; still
+  // refuse immediate admission for a different model while a turn is paused.
+  if (!q->running.ticket && (!yields || !q->max_waiting) && model_ok) {
     q->running = (sq_request){.ticket = ++q->next_ticket,
                               .client = client,
                               .model_key = model_key,
@@ -108,12 +118,7 @@ static void remove_at(sq_queue *q, uint32_t i) {
 // whose turn is lowest. -1 when none waits. Requests targeting a different
 // model wait behind any paused turn so an engine switch cannot invalidate it.
 static int next_index(const sq_queue *q) {
-  uint64_t paused_model = 0;
-  for (uint32_t i = 0; i < q->waiting_count; ++i)
-    if (q->waiting[i].paused && q->waiting[i].model_key) {
-      paused_model = q->waiting[i].model_key;
-      break;
-    }
+  uint64_t paused_model = paused_model_key(q);
   int best = -1;
   for (uint32_t i = 0; i < q->waiting_count; ++i) {
     if (paused_model && q->waiting[i].model_key &&

@@ -1181,6 +1181,9 @@ static void chat_locked(server *s, connection *c, json_t *body,
   const char *pause_err = NULL;
   double decode_wall_total = 0.0;
   uint32_t preempt_count = 0;
+  int have_initial = 0;
+  uint32_t init_reused = 0, init_shared = 0, init_reuse_source = 0, init_fork = 0;
+  double init_first_id_s = 0.0;
   if (c->profile)
     profile_memory("start", c->send_s);
   double start = now();
@@ -1190,6 +1193,14 @@ static void chat_locked(server *s, connection *c, json_t *body,
     q.resume_turn = ts;
     q.turn_out = allow_preempt ? &next_ts : NULL;
     status = qd_engine_stream(s->engine, &q, &result);
+    if (!have_initial) {
+      init_reused = result.reused;
+      init_shared = result.shared;
+      init_reuse_source = result.reuse_source;
+      init_fork = result.fork;
+      init_first_id_s = result.first_id_s;
+      have_initial = 1;
+    }
     decode_wall_total += result.decode_wall_s;
     if (status || !next_ts || x.parse_failed || x.ended || x.stops.sequence ||
         x.closed_loop || x.closed_budget || c->broken) {
@@ -1226,6 +1237,13 @@ static void chat_locked(server *s, connection *c, json_t *body,
       pause_err = "engine changed while request was paused";
       break;
     }
+  }
+  if (have_initial) {
+    result.reused = init_reused;
+    result.shared = init_shared;
+    result.reuse_source = init_reuse_source;
+    result.fork = init_fork;
+    result.first_id_s = init_first_id_s;
   }
   qd_turn_state_free(ts);
   qv_free(&vision);
