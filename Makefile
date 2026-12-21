@@ -21,13 +21,17 @@ CPPFLAGS += -DQUENCH_GIT_SHA=\"$(QUENCH_GIT_SHA)\"
 endif
 ifeq ($(shell uname -s),Linux)
 CPPFLAGS += -D_DEFAULT_SOURCE
+DARWIN_MIN_FLAGS =
 DEAD_STRIP_CFLAGS = -ffunction-sections -fdata-sections
 DEAD_STRIP_LDFLAGS = -Wl,--gc-sections
 else
+MACOS_MIN ?= 26.2
+DARWIN_MIN_FLAGS = -mmacosx-version-min=$(MACOS_MIN)
 DEAD_STRIP_CFLAGS =
 DEAD_STRIP_LDFLAGS = -Wl,-dead_strip
+LDFLAGS += $(DARWIN_MIN_FLAGS)
 endif
-CFLAGS += -std=c23 -Wall -Wextra -Wconversion -O2 $(DEAD_STRIP_CFLAGS)
+CFLAGS += -std=c23 -Wall -Wextra -Wconversion -O2 $(DARWIN_MIN_FLAGS) $(DEAD_STRIP_CFLAGS)
 JSON_CFLAGS = $(shell pkg-config --cflags jansson)
 JSON_LIBS = $(shell pkg-config --libs jansson)
 
@@ -260,10 +264,10 @@ MACOS_SDK = $(shell xcrun -sdk macosx --show-sdk-path)
 router-probe: build/router_gate build/router.metallib
 
 build/router_gate: src/router_gate.m | build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework Metal $< -o $@
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(DARWIN_MIN_FLAGS) -fobjc-arc -framework Foundation -framework Metal $< -o $@
 
 build/router.air: src/router.metal Makefile | build
-	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=26.2 -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
+	$(METALC) -isysroot "$(MACOS_SDK)" -std=metal4.0 -mmacosx-version-min=$(MACOS_MIN) -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 
 build/router.metallib: build/router.air
 	$(METALC) -isysroot "$(MACOS_SDK)" -o $@ $<
@@ -302,7 +306,7 @@ build/hc_short.air build/metal41/hc_short.air: STAGE_MATH = -fmetal-math-mode=sa
 STAGE_MATH = -fno-fast-math -ffp-contract=off
 compile_stage = $(METALC) -isysroot "$(MACOS_SDK)" -std=$(1) $(STAGE_MATH) -mmacosx-version-min=$(2) -fmodules-cache-path=build/module-cache $(DEPFLAGS) -c $< -o $@
 $(STAGE_AIR): build/%.air: src/%.metal Makefile | build
-	$(call compile_stage,metal4.0,26.2)
+	$(call compile_stage,metal4.0,$(MACOS_MIN))
 
 # Include only files produced by a previous successful compilation.
 -include $(wildcard $(OBJ)/src/*.o.d $(OBJ)/tests/*.o.d build/*.air.d)
@@ -326,6 +330,6 @@ forward-test: stage-test
 	$(PYTHON) tests/native_graph_test.py build/stage_device.dylib
 
 build/command_times.dylib: tools/command_times.m | build
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc -dynamiclib -framework Foundation -framework Metal $< -o $@
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror $(DARWIN_MIN_FLAGS) -fobjc-arc -dynamiclib -framework Foundation -framework Metal $< -o $@
 
 endif
