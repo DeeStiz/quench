@@ -11,7 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -106,8 +108,346 @@ static void voice_checks(void) {
   check(qt_voice_language(&c, &v) == -1, "unknown speaker refused");
 }
 
+static uint16_t f32_to_bf16(float x) {
+  uint32_t u;
+  memcpy(&u, &x, 4);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return (uint16_t)(u >> 16);
+}
+
+static float bf16_to_f32(uint16_t b) {
+  uint32_t u = (uint32_t)b << 16;
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+typedef struct {
+  json_t *header[2];
+  uint64_t offset[2];
+  uint8_t *data[2];
+  uint64_t cap[2];
+  uint64_t seed;
+} synth_writer;
+
+static float synth_next(uint64_t *state) {
+  *state = *state * 6364136223846793005ull + 1442695040888963407ull;
+  int32_t v = (int32_t)((*state >> 40) % 2001) - 1000;
+  return (float)v * 0.0001f;
+}
+
+static int synth_add(const qt_tensor_spec *t, void *ctx) {
+  synth_writer *w = ctx;
+  uint64_t elems = t->dims[0] * t->dims[1] * t->dims[2];
+  uint64_t width = t->dtype == QT_BF16 ? 2 : 4;
+  uint64_t bytes = elems * width;
+  int f = t->file;
+  if (w->offset[f] + bytes > w->cap[f]) {
+    uint64_t ncap = (w->offset[f] + bytes) * 2 + 4096;
+    uint8_t *np = realloc(w->data[f], (size_t)ncap);
+    if (!np)
+      return -1;
+    w->data[f] = np, w->cap[f] = ncap;
+  }
+  if (t->dtype == QT_BF16) {
+    uint16_t *dst = (uint16_t *)(w->data[f] + w->offset[f]);
+    for (uint64_t i = 0; i < elems; ++i)
+      dst[i] = f32_to_bf16(synth_next(&w->seed));
+  } else {
+    memset(w->data[f] + w->offset[f], 0, (size_t)bytes);
+  }
+  json_t *shape = json_array();
+  for (int i = 0; i < t->rank; ++i)
+    json_array_append_new(shape, json_integer((json_int_t)t->dims[i]));
+  json_object_set_new(w->header[f], t->name,
+                      json_pack("{s:s,s:o,s:[I,I]}", "dtype", t->dtype == QT_BF16 ? "BF16" : "F32",
+                                "shape", shape, "data_offsets", (json_int_t)w->offset[f],
+                                (json_int_t)(w->offset[f] + bytes)));
+  w->offset[f] += bytes;
+  return 0;
+}
+
+static int synth_write_st(const char *path, json_t *header, const uint8_t *data, uint64_t bytes) {
+  char *h = json_dumps(header, JSON_COMPACT | JSON_SORT_KEYS);
+  if (!h)
+    return -1;
+  size_t n = strlen(h), padded = (n + 7) / 8 * 8;
+  FILE *f = fopen(path, "wb");
+  if (!f) {
+    free(h);
+    return -1;
+  }
+  unsigned char prefix[8];
+  for (int i = 0; i < 8; ++i)
+    prefix[i] = (unsigned char)(padded >> (8 * i));
+  int bad = fwrite(prefix, 1, 8, f) != 8 || fwrite(h, 1, n, f) != n;
+  for (size_t i = n; !bad && i < padded; ++i)
+    bad |= fputc(' ', f) == EOF;
+  if (!bad && bytes)
+    bad |= fwrite(data, 1, (size_t)bytes, f) != (size_t)bytes;
+  bad |= fclose(f) != 0;
+  free(h);
+  return bad ? -1 : 0;
+}
+
+static int synth_write_text(const char *path, const char *text) {
+  FILE *f = fopen(path, "w");
+  if (!f)
+    return -1;
+  int bad = fputs(text, f) == EOF || fclose(f) != 0;
+  return bad ? -1 : 0;
+}
+
+static void synth_cleanup(const char *dir) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/speech_tokenizer/model.safetensors", dir);
+  unlink(path);
+  snprintf(path, sizeof path, "%s/speech_tokenizer/config.json", dir);
+  unlink(path);
+  snprintf(path, sizeof path, "%s/speech_tokenizer", dir);
+  rmdir(path);
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  unlink(path);
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  unlink(path);
+  rmdir(dir);
+}
+
+static int synth_create(const char *dir, const char *cfg_json, const char *codec_json,
+                        uint64_t seed) {
+  char path[4096];
+  mkdir(dir, 0755);
+  snprintf(path, sizeof path, "%s/speech_tokenizer", dir);
+  mkdir(path, 0755);
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  if (synth_write_text(path, cfg_json))
+    return -1;
+  snprintf(path, sizeof path, "%s/speech_tokenizer/config.json", dir);
+  if (synth_write_text(path, codec_json))
+    return -1;
+  qt_config c;
+  char error[512];
+  if (qt_config_load(dir, &c, error, sizeof error))
+    return -1;
+  synth_writer w = {.header = {json_object(), json_object()}, .seed = seed};
+  int rc = qt_each_tensor(&c, synth_add, &w);
+  if (!rc) {
+    snprintf(path, sizeof path, "%s/model.safetensors", dir);
+    rc |= synth_write_st(path, w.header[0], w.data[0], w.offset[0]);
+    snprintf(path, sizeof path, "%s/speech_tokenizer/model.safetensors", dir);
+    rc |= synth_write_st(path, w.header[1], w.data[1], w.offset[1]);
+  }
+  json_decref(w.header[0]);
+  json_decref(w.header[1]);
+  free(w.data[0]), free(w.data[1]);
+  return rc;
+}
+
+static void ref_project_text(const qt_weights *w, uint32_t id, float *out) {
+  const qt_config *c = qt_weights_config(w);
+  uint32_t th = c->text_hidden, h = c->talker.hidden;
+  const uint16_t *emb = qt_tensor(w, "talker.model.text_embedding.weight", NULL);
+  const uint16_t *w1 = qt_tensor(w, "talker.text_projection.linear_fc1.weight", NULL);
+  const uint16_t *b1 = qt_tensor(w, "talker.text_projection.linear_fc1.bias", NULL);
+  const uint16_t *w2 = qt_tensor(w, "talker.text_projection.linear_fc2.weight", NULL);
+  const uint16_t *b2 = qt_tensor(w, "talker.text_projection.linear_fc2.bias", NULL);
+  float mid[128];
+  for (uint32_t j = 0; j < th; ++j) {
+    double s = bf16_to_f32(b1[j]);
+    for (uint32_t k = 0; k < th; ++k)
+      s += (double)bf16_to_f32(emb[(size_t)id * th + k]) * bf16_to_f32(w1[(size_t)j * th + k]);
+    mid[j] = (float)(s / (1.0 + exp(-s)));
+  }
+  for (uint32_t j = 0; j < h; ++j) {
+    double s = bf16_to_f32(b2[j]);
+    for (uint32_t k = 0; k < th; ++k)
+      s += (double)mid[k] * bf16_to_f32(w2[(size_t)j * th + k]);
+    out[j] = (float)s;
+  }
+}
+
+static int rows_close(const qt_weights *w, const float *got, uint32_t text_id, int codec_id,
+                      const float *xvec) {
+  const qt_config *c = qt_weights_config(w);
+  uint32_t h = c->talker.hidden;
+  float ref[128];
+  ref_project_text(w, text_id, ref);
+  if (xvec) {
+    for (uint32_t i = 0; i < h; ++i)
+      ref[i] += xvec[i];
+  } else if (codec_id >= 0) {
+    const uint16_t *cemb = qt_tensor(w, "talker.model.codec_embedding.weight", NULL);
+    for (uint32_t i = 0; i < h; ++i)
+      ref[i] += bf16_to_f32(cemb[(size_t)codec_id * h + i]);
+  }
+  double max_d = 0;
+  for (uint32_t i = 0; i < h; ++i)
+    max_d = fmax(max_d, fabs((double)got[i] - ref[i]));
+  return max_d < 1e-5;
+}
+
+static void synthetic_variant_checks(void) {
+  static const char *k_codec =
+      "{\"model_type\":\"qwen3_tts_tokenizer_12hz\",\"output_sample_rate\":24000,"
+      "\"decode_upsample_rate\":16,\"decoder_config\":{\"latent_dim\":32,\"codebook_dim\":16,"
+      "\"codebook_size\":64,\"decoder_dim\":64,\"hidden_size\":32,\"intermediate_size\":48,"
+      "\"head_dim\":16,\"num_attention_heads\":2,\"num_hidden_layers\":1,\"num_key_value_heads\":2,"
+      "\"num_quantizers\":4,\"rms_norm_eps\":1e-05,\"rope_theta\":10000,\"sliding_window\":8,"
+      "\"upsample_rates\":[2,2],\"upsampling_ratios\":[2,2]}}";
+  static const char *k_custom =
+      "{\"model_type\":\"qwen3_tts\",\"tokenizer_type\":\"qwen3_tts_tokenizer_12hz\","
+      "\"tts_model_type\":\"custom_voice\",\"tts_model_size\":\"0b6\",\"im_start_token_id\":1,"
+      "\"im_end_token_id\":2,\"assistant_token_id\":3,\"tts_bos_token_id\":4,"
+      "\"tts_eos_token_id\":5,\"tts_pad_token_id\":6,"
+      "\"talker_config\":{\"hidden_size\":16,\"intermediate_size\":32,\"num_hidden_layers\":1,"
+      "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":8,\"rms_norm_eps\":1e-06,"
+      "\"rope_theta\":1000000,\"vocab_size\":128,\"text_vocab_size\":256,\"text_hidden_size\":32,"
+      "\"num_code_groups\":4,\"rope_scaling\":{\"mrope_section\":[2,1,1],\"rope_type\":\"default\"},"
+      "\"codec_bos_id\":80,\"codec_eos_token_id\":81,\"codec_think_id\":84,"
+      "\"codec_nothink_id\":85,\"codec_pad_id\":79,\"codec_think_bos_id\":86,"
+      "\"codec_think_eos_id\":87,\"codec_language_id\":{\"english\":70,\"chinese\":71,"
+      "\"beijing_dialect\":72},\"spk_id\":{\"ryan\":90,\"dylan\":91},"
+      "\"spk_is_dialect\":{\"ryan\":false,\"dylan\":\"beijing_dialect\"},"
+      "\"code_predictor_config\":{\"hidden_size\":16,\"intermediate_size\":32,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":8,"
+      "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000,\"vocab_size\":64}}}";
+  static const char *k_0b6 =
+      "{\"model_type\":\"qwen3_tts\",\"tokenizer_type\":\"qwen3_tts_tokenizer_12hz\","
+      "\"tts_model_type\":\"base\",\"tts_model_size\":\"0b6\",\"im_start_token_id\":1,"
+      "\"im_end_token_id\":2,\"assistant_token_id\":3,\"tts_bos_token_id\":4,"
+      "\"tts_eos_token_id\":5,\"tts_pad_token_id\":6,"
+      "\"speaker_encoder_config\":{\"enc_dim\":16,\"mel_dim\":128,"
+      "\"enc_channels\":[16,16,16,16,48],\"enc_attention_channels\":8,\"enc_se_channels\":8},"
+      "\"talker_config\":{\"hidden_size\":16,\"intermediate_size\":32,\"num_hidden_layers\":1,"
+      "\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":8,\"rms_norm_eps\":1e-06,"
+      "\"rope_theta\":1000000,\"vocab_size\":128,\"text_vocab_size\":256,\"text_hidden_size\":32,"
+      "\"num_code_groups\":4,\"rope_scaling\":{\"mrope_section\":[2,1,1],\"rope_type\":\"default\"},"
+      "\"codec_bos_id\":80,\"codec_eos_token_id\":81,\"codec_think_id\":84,"
+      "\"codec_nothink_id\":85,\"codec_pad_id\":79,\"codec_think_bos_id\":86,"
+      "\"codec_think_eos_id\":87,\"codec_language_id\":{\"english\":70,\"chinese\":71},"
+      "\"code_predictor_config\":{\"hidden_size\":16,\"intermediate_size\":32,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":8,"
+      "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000,\"vocab_size\":64}}}";
+
+  char custom_tmpl[] = "/tmp/qt_cpu_custom_XXXXXX", base_tmpl[] = "/tmp/qt_cpu_0b6_XXXXXX";
+  char *custom_dir = mkdtemp(custom_tmpl), *base_dir = mkdtemp(base_tmpl);
+  if (!custom_dir || !base_dir) {
+    check(0, "create temp dirs for synthetic variant checks");
+    return;
+  }
+  char error[512] = "";
+  int made = !synth_create(custom_dir, k_custom, k_codec, 11) &&
+             !synth_create(base_dir, k_0b6, k_codec, 23);
+  check(made, "synthetic CustomVoice and 0.6B checkpoints created");
+  if (!made) {
+    synth_cleanup(custom_dir), synth_cleanup(base_dir);
+    return;
+  }
+  qt_weights *wc = qt_weights_open(custom_dir, error, sizeof error);
+  qt_weights *wb = qt_weights_open(base_dir, error, sizeof error);
+  check(wc && wb, "synthetic CustomVoice and 0.6B weights open");
+  if (wc && wb) {
+    const uint32_t text_ids[2] = {10, 11};
+    qt_prompt p;
+    // CustomVoice dialect override for chinese.
+    qt_voice v = {"chinese", NULL, "dylan"};
+    int rc = qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error);
+    check(!rc && p.hidden == 16 && p.prefill_rows == 10 && p.trailing_rows == 2 &&
+              rows_close(wc, p.prefill + 0 * 16, 1, -1, NULL) &&
+              rows_close(wc, p.prefill + 3 * 16, 6, 84, NULL) &&
+              rows_close(wc, p.prefill + 5 * 16, 6, 72, NULL) &&
+              rows_close(wc, p.prefill + 7 * 16, 6, 91, NULL) &&
+              rows_close(wc, p.prefill + 8 * 16, 4, 79, NULL) &&
+              rows_close(wc, p.prefill + 9 * 16, 10, 80, NULL) &&
+              rows_close(wc, p.trailing + 0 * 16, 11, -1, NULL) &&
+              rows_close(wc, p.trailing + 1 * 16, 5, -1, NULL) &&
+              rows_close(wc, p.pad, 6, -1, NULL),
+          "CustomVoice prompt dialect override for chinese");
+    qt_prompt_free(&p);
+    // CustomVoice dialect override for auto.
+    v = (qt_voice){"auto", NULL, "Dylan"};
+    rc = qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error);
+    check(!rc && p.prefill_rows == 10 && rows_close(wc, p.prefill + 5 * 16, 6, 72, NULL) &&
+              rows_close(wc, p.prefill + 7 * 16, 6, 91, NULL),
+          "CustomVoice prompt dialect override for auto");
+    qt_prompt_free(&p);
+    // CustomVoice explicit english preserved on dialect speaker.
+    v = (qt_voice){"english", NULL, "dylan"};
+    rc = qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error);
+    check(!rc && p.prefill_rows == 10 && rows_close(wc, p.prefill + 5 * 16, 6, 70, NULL),
+          "CustomVoice prompt preserves explicit english");
+    qt_prompt_free(&p);
+    // CustomVoice plain speaker with auto uses codec_nothink (9 prefill rows).
+    v = (qt_voice){"auto", NULL, "ryan"};
+    rc = qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error);
+    check(!rc && p.prefill_rows == 9 && rows_close(wc, p.prefill + 3 * 16, 6, 85, NULL) &&
+              rows_close(wc, p.prefill + 6 * 16, 6, 90, NULL),
+          "CustomVoice plain speaker auto uses nothink");
+    qt_prompt_free(&p);
+    // CustomVoice errors: empty/unknown speaker and x-vector rejected.
+    v = (qt_voice){"english", NULL, "nobody"};
+    check(qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error) == -1,
+          "CustomVoice rejects unknown speaker");
+    v = (qt_voice){"english", NULL, ""};
+    check(qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error) == -1,
+          "CustomVoice rejects empty speaker");
+    float fake_xvec[16];
+    for (int i = 0; i < 16; ++i)
+      fake_xvec[i] = 0.05f * (float)(i + 1);
+    v = (qt_voice){"english", fake_xvec, NULL};
+    check(qt_prompt_build(wc, text_ids, 2, &v, &p, error, sizeof error) == -1,
+          "CustomVoice rejects x-vector");
+    check(qt_spk_open(wc, error, sizeof error) == NULL,
+          "CustomVoice has no speaker encoder");
+
+    // 0.6B-shaped prompt (text_hidden=32 != talker.hidden=16) with x-vector.
+    v = (qt_voice){"english", fake_xvec, NULL};
+    rc = qt_prompt_build(wb, text_ids, 2, &v, &p, error, sizeof error);
+    check(!rc && p.hidden == 16 && p.prefill_rows == 10 && p.trailing_rows == 2 &&
+              rows_close(wb, p.prefill + 5 * 16, 6, 70, NULL) &&
+              rows_close(wb, p.prefill + 7 * 16, 6, -1, fake_xvec) &&
+              rows_close(wb, p.prefill + 8 * 16, 4, 79, NULL) &&
+              rows_close(wb, p.prefill + 9 * 16, 10, 80, NULL) &&
+              rows_close(wb, p.trailing + 0 * 16, 11, -1, NULL) &&
+              rows_close(wb, p.trailing + 1 * 16, 5, -1, NULL) &&
+              rows_close(wb, p.pad, 6, -1, NULL),
+          "0.6B-shaped prompt (text_hidden 32 -> talker 16)");
+    qt_prompt_free(&p);
+    // 0.6B-shaped speaker encoder (spk_dim=16).
+    qt_spk *spk = qt_spk_open(wb, error, sizeof error);
+    check(spk != NULL, "0.6B-shaped speaker encoder opens");
+    if (spk) {
+      float pcm[4096], x1[16], x2[16];
+      for (int i = 0; i < 4096; ++i)
+        pcm[i] = (float)(0.3 * sin(2 * M_PI * 440.0 * i / 24000.0));
+      long frames = qt_spk_mel(pcm, 4096, NULL);
+      float *mel = malloc((size_t)frames * 128 * sizeof *mel);
+      int ok = mel && qt_spk_mel(pcm, 4096, mel) == frames &&
+               !qt_spk_embed(spk, pcm, 4096, x1) &&
+               !qt_spk_xvector(spk, mel, (uint32_t)frames, x2);
+      int finite_nz = 0, same = 1;
+      for (int i = 0; ok && i < 16; ++i) {
+        if (!isfinite(x1[i]))
+          ok = 0;
+        if (fabsf(x1[i]) > 1e-8f)
+          finite_nz = 1;
+        if (fabsf(x1[i] - x2[i]) > 1e-6f)
+          same = 0;
+      }
+      check(ok && finite_nz && same, "0.6B-shaped speaker encoder embed matches xvector");
+      free(mel);
+      qt_spk_close(spk);
+    }
+  }
+  qt_weights_close(wc);
+  qt_weights_close(wb);
+  synth_cleanup(custom_dir);
+  synth_cleanup(base_dir);
+}
+
 static void unit_checks(void) {
   voice_checks();
+  synthetic_variant_checks();
   // Resampling a 1 kHz sine 16 -> 24 kHz keeps its amplitude and frequency.
   enum { N = 16000 };
   float *x = malloc(N * sizeof *x), *y = NULL;

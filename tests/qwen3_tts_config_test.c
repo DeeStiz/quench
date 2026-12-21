@@ -174,18 +174,54 @@ static const char *k_tiny_codec =
     "\"num_quantizers\":4,\"rms_norm_eps\":1e-05,\"rope_theta\":10000,\"sliding_window\":8,"
     "\"upsample_rates\":[2,2],\"upsampling_ratios\":[2,2]}}";
 
-static void fixture(const char *dir, const char *broken) {
+static const char *k_tiny_0b6 =
+    "{\"model_type\":\"qwen3_tts\",\"tokenizer_type\":\"qwen3_tts_tokenizer_12hz\","
+    "\"tts_model_type\":\"base\",\"tts_model_size\":\"0b6\",\"im_start_token_id\":151644,"
+    "\"im_end_token_id\":151645,\"assistant_token_id\":77091,\"tts_bos_token_id\":151672,"
+    "\"tts_eos_token_id\":151673,\"tts_pad_token_id\":151671,"
+    "\"speaker_encoder_config\":{\"enc_dim\":64,\"enc_channels\":[16,16,16,16,48],"
+    "\"enc_attention_channels\":8,\"enc_se_channels\":8},"
+    "\"talker_config\":{\"hidden_size\":64,\"intermediate_size\":96,\"num_hidden_layers\":2,"
+    "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,\"rms_norm_eps\":1e-06,"
+    "\"rope_theta\":1000000,\"vocab_size\":3072,\"text_vocab_size\":151936,\"text_hidden_size\":16,"
+    "\"num_code_groups\":4,\"rope_scaling\":{\"mrope_section\":[4,2,2],\"rope_type\":\"default\"},"
+    "\"codec_bos_id\":2149,\"codec_eos_token_id\":2150,\"codec_think_id\":2154,"
+    "\"codec_nothink_id\":2155,\"codec_pad_id\":2148,\"codec_think_bos_id\":2156,"
+    "\"codec_think_eos_id\":2157,\"codec_language_id\":{\"english\":2050},"
+    "\"code_predictor_config\":{\"hidden_size\":64,\"intermediate_size\":96,"
+    "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":16,"
+    "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000,\"vocab_size\":2048}}}";
+static const char *k_tiny_custom =
+    "{\"model_type\":\"qwen3_tts\",\"tokenizer_type\":\"qwen3_tts_tokenizer_12hz\","
+    "\"tts_model_type\":\"custom_voice\",\"tts_model_size\":\"0b6\",\"im_start_token_id\":151644,"
+    "\"im_end_token_id\":151645,\"assistant_token_id\":77091,\"tts_bos_token_id\":151672,"
+    "\"tts_eos_token_id\":151673,\"tts_pad_token_id\":151671,"
+    "\"talker_config\":{\"hidden_size\":64,\"intermediate_size\":96,\"num_hidden_layers\":2,"
+    "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,\"rms_norm_eps\":1e-06,"
+    "\"rope_theta\":1000000,\"vocab_size\":3072,\"text_vocab_size\":151936,\"text_hidden_size\":16,"
+    "\"num_code_groups\":4,\"rope_scaling\":{\"mrope_section\":[4,2,2],\"rope_type\":\"default\"},"
+    "\"codec_bos_id\":2149,\"codec_eos_token_id\":2150,\"codec_think_id\":2154,"
+    "\"codec_nothink_id\":2155,\"codec_pad_id\":2148,\"codec_think_bos_id\":2156,"
+    "\"codec_think_eos_id\":2157,\"codec_language_id\":{\"english\":2050,\"chinese\":2055,"
+    "\"beijing_dialect\":2074},\"spk_id\":{\"ryan\":3061,\"dylan\":2878},"
+    "\"spk_is_dialect\":{\"ryan\":false,\"dylan\":\"beijing_dialect\"},"
+    "\"code_predictor_config\":{\"hidden_size\":64,\"intermediate_size\":96,"
+    "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":16,"
+    "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000,\"vocab_size\":2048}}}";
+
+static void fixture_ex(const char *dir, const char *cfg_json, const char *codec_json,
+                       const char *broken) {
   char path[4096];
   mkdir(dir, 0755);
   snprintf(path, sizeof path, "%s/speech_tokenizer", dir);
   mkdir(path, 0755);
   snprintf(path, sizeof path, "%s/config.json", dir);
-  write_file(path, k_tiny);
+  write_file(path, cfg_json);
   snprintf(path, sizeof path, "%s/speech_tokenizer/config.json", dir);
-  write_file(path, k_tiny_codec);
+  write_file(path, codec_json);
   qt_config c;
   char error[512];
-  assert(!parse(k_tiny, k_tiny_codec, &c, error, sizeof error));
+  assert(!parse(cfg_json, codec_json, &c, error, sizeof error));
   writer w = {{json_object(), json_object()}, {0, 0}, broken};
   assert(!qt_each_tensor(&c, add, &w));
   // An unused tensor (the codec encoder's) is allowed.
@@ -199,6 +235,10 @@ static void fixture(const char *dir, const char *broken) {
   write_safetensors(path, w.header[1], w.offset[1]);
   json_decref(w.header[0]);
   json_decref(w.header[1]);
+}
+
+static void fixture(const char *dir, const char *broken) {
+  fixture_ex(dir, k_tiny, k_tiny_codec, broken);
 }
 
 int main(int argc, char **argv) {
@@ -221,6 +261,7 @@ int main(int argc, char **argv) {
   assert(!qt_each_tensor(&c, count, &n));
   assert(n.model == 480); // every tensor in the published model.safetensors
   assert(!parse(config("base", 1024, 3072, 1), k_codec, &c, error, sizeof error));
+  assert(c.spk_dim == 1024 && c.talker.hidden == 1024 && c.predictor.hidden == 1024);
   counts small = {0};
   assert(!qt_each_tensor(&c, count, &small));
   assert(small.model == 478); // predictor width equals the talker: no projection
@@ -230,6 +271,10 @@ int main(int argc, char **argv) {
   assert(c.variant == QT_CUSTOM_VOICE && custom.model == 480 - 76 && custom.codec == n.codec);
   assert(qt_speaker_id(&c, "Ryan") == 3061 && qt_speaker_id(&c, "nobody") == -1);
   assert(!strcmp(c.speakers[1].dialect, "beijing_dialect") || !strcmp(c.speakers[0].dialect, "beijing_dialect"));
+  assert(!parse(config("custom_voice", 1024, 3072, 0), k_codec, &c, error, sizeof error));
+  counts custom0b6 = {0};
+  assert(!qt_each_tensor(&c, count, &custom0b6));
+  assert(c.variant == QT_CUSTOM_VOICE && custom0b6.model == 478 - 76 && custom0b6.codec == n.codec);
 
   // 2. Unsupported or inconsistent configurations name the field.
   const char *base = config("base", 2048, 6144, 1);
@@ -281,6 +326,41 @@ int main(int argc, char **argv) {
   fixture(broken, "talker.model.layers.1.mlp.up_proj.weight");
   assert(!qt_weights_open(broken, error, sizeof error));
   assert(strstr(error, "talker.model.layers.1.mlp.up_proj.weight") && strstr(error, "shape"));
+
+  char dir_0b6[4096], dir_custom[4096];
+  snprintf(dir_0b6, sizeof dir_0b6, "%s-0b6", argv[1]);
+  fixture_ex(dir_0b6, k_tiny_0b6, k_tiny_codec, NULL);
+  w = qt_weights_open(dir_0b6, error, sizeof error);
+  if (!w) {
+    fprintf(stderr, "0b6 fixture: %s\n", error);
+    return 1;
+  }
+  const qt_config *c0 = qt_weights_config(w);
+  assert(c0->variant == QT_BASE && !strcmp(c0->size, "0b6") &&
+         c0->talker.hidden == 64 && c0->predictor.hidden == 64 && c0->text_hidden == 16 &&
+         c0->spk_dim == 64);
+  assert(qt_tensor(w, "talker.code_predictor.small_to_mtp_projection.weight", NULL) == NULL);
+  assert(qt_tensor(w, "talker.code_predictor.small_to_mtp_projection.bias", NULL) == NULL);
+  assert(qt_tensor(w, "speaker_encoder.fc.weight", &bytes) && bytes == 64ull * 96 * 2);
+  qt_weights_close(w);
+  assert(!qt_plan(dir_0b6, 0, &p, error, sizeof error));
+  assert(p.frames == QT_DEFAULT_FRAMES && p.weights == p.model_file && p.kv > 0 && p.total > p.weights);
+
+  snprintf(dir_custom, sizeof dir_custom, "%s-custom", argv[1]);
+  fixture_ex(dir_custom, k_tiny_custom, k_tiny_codec, NULL);
+  w = qt_weights_open(dir_custom, error, sizeof error);
+  if (!w) {
+    fprintf(stderr, "custom_voice fixture: %s\n", error);
+    return 1;
+  }
+  const qt_config *cc = qt_weights_config(w);
+  assert(cc->variant == QT_CUSTOM_VOICE && !strcmp(cc->size, "0b6") &&
+         qt_speaker_id(cc, "Ryan") == 3061 && qt_speaker_id(cc, "Dylan") == 2878);
+  assert(qt_tensor(w, "speaker_encoder.fc.weight", NULL) == NULL);
+  assert(qt_tensor(w, "talker.code_predictor.small_to_mtp_projection.weight", NULL) == NULL);
+  qt_weights_close(w);
+  assert(!qt_plan(dir_custom, 0, &p, error, sizeof error));
+  assert(p.frames == QT_DEFAULT_FRAMES && p.weights == p.model_file && p.kv > 0 && p.total > p.weights);
 
   // 4. Optionally a real checkpoint (headers only; nothing is read).
   if (argc > 2 && argv[2][0]) {

@@ -100,15 +100,29 @@ Use an empty directory. Rerun the same command after an interruption to verify c
 
 ## Removing ONNX Runtime
 
-Evaluated December 17, 2026 (read-only; nothing changed yet). ONNX Runtime 1.32.0 from Homebrew is used only here: `src/supertonic.c`, `src/fish_voice.c`, `src/qwen_asr.c`, `src/speech_graph.h`, `src/speech_ort.h` and `src/voice_engine.c`, built under `-DFISH_ORT` by `mk/speech.mk` (without it the voices compile to stubs). It links into `build/quench-speech` and `build/quench_voice_lane.dylib` and pulls in about 62 MB of Homebrew libraries (ORT, onnx, protobuf, re2, abseil). It is MIT-licensed, so removing it is about packaging and build simplicity, not licensing.
+**Decision (December 21, 2026): defer the Qwen3-ASR Metal port.** Keep ONNX Runtime as an optional build-time dependency isolated to `build/quench-speech` and `build/quench_voice_lane.dylib`.
 
-| Model | Today (CPU, M5 Max) | Recommendation |
+Re-evaluated December 21, 2026 against the December 17 baseline (read-only code inspection; no runtime re-benchmark). ONNX Runtime 1.32.0 from Homebrew (~62 MB with onnx, protobuf, re2 and abseil; MIT-licensed, so removal is about packaging and build simplicity, not licensing) is used only by `src/qwen_asr.c`, `src/fish_voice.c` and `src/supertonic.c` (via `src/speech_graph.h` and `src/speech_ort.h`). `src/voice_engine.c` has no ORT headers or `#ifdef FISH_ORT` guards, and `otool -L` confirms `build/quench-server` never links `libonnxruntime`. Porting Qwen3-ASR alone would not remove ORT while Supertonic 2 (ONNX-only weights) and Fish S2 Pro stay supported, and CPU ONNX avoids competing with chat and Qwen3-TTS for unified memory and GPU bandwidth.
+
+| Model | Baseline (CPU, M5 Max, Dec 17) | Decision (Dec 21, 2026) |
 | --- | --- | --- |
-| Qwen3-ASR 0.6B | 0.36–0.53 s for a 4.44 s clip | Port to Metal. The decoder is a dense Qwen3-0.6B (28 layers, 1024 wide, 16/8 heads), the same shape as the Qwen3-TTS code predictor, and the Qwen3.5 kernels cover most of it. The audio encoder needs a strided 2-D convolution, exact-erf GELU, LayerNorm with bias and windowed bidirectional attention that reproduces upstream's 100-frame chunks and 800-frame windows. About four PRs, under 1 GiB of GPU memory (estimate). |
-| Supertonic 2 | 4.44 s of speech in 0.18–0.19 s | Decide after Qwen3-TTS: retire it, or port it to C on the CPU (about three PRs). Its weights are published only as ONNX (OpenRAIL-M). |
-| Fish S2 Pro | 2.37 s of speech in 44.13 s (one run) | Do not port: 4.6B parameters, about 3–3.7 GiB of GPU memory, and the Fish Audio Research License requires a separate agreement for commercial use. Support stays for users who install it, so ONNX Runtime would remain an optional dependency for S2 Pro. |
+| Qwen3-ASR 0.6B | 0.36–0.53 s for a 4.44 s clip (0 GiB GPU) | **Defer Metal port.** Already fast with zero GPU contention. |
+| Supertonic 2 | 4.44 s of speech in 0.18–0.19 s (0 GiB GPU) | **Keep on optional CPU/ONNX.** Weights exist only as ONNX (OpenRAIL-M); revisit retiring or porting only if ORT must go. |
+| Fish S2 Pro | 2.37 s of speech in 44.13 s (one run) | **Do not port.** 4.6B parameters (~3–3.7 GiB GPU estimate) and the non-commercial Fish Audio Research License; stays on optional CPU/ONNX. |
+| Qwen3-TTS 1.7B-Base | Native Metal ([Qwen3-TTS](qwen3-tts.md)) | **Already ORT-free.** Uses its own Metal headroom check and admission gate outside `--gpu-budget-gib` ([stage d](qwen3-tts.md#stage-d-server-voice-lane)). |
 
-Moving speech to the GPU means it competes with chat, which CPU ONNX never did; voice has its own admission outside `--gpu-budget-gib` so that a voice turn never evicts the chat model.
+**Building without ONNX Runtime.** `mk/speech.mk` gates `-DFISH_ORT`, `pkg-config --cflags libonnxruntime`, `$(ORT_LIBS)` and `$(ORT_RPATH)` on `pkg-config --libs libonnxruntime`, and switches `VOICE_CONFIG` between `build/speech-onnx.stamp` and `build/speech-system.stamp` so the three optional objects rebuild whenever ORT is added or removed. When `libonnxruntime` is absent:
+- `build/quench_voice_lane.dylib` links neither `libonnxruntime` nor `ORT_RPATH`, and still serves Qwen3-TTS cleanly because `qv_tts_open_voice` in `src/voice_engine.c` dispatches `qt_is_checkpoint(model_dir)` to `src/qwen3_tts_lane.c` before calling `fish_voice_open`.
+- `src/qwen_asr.c`, `src/fish_voice.c` and `src/supertonic.c` pass `clang -std=c23 -Wall -Wextra -Werror -O2 -Iinclude -Isrc -fsyntax-only` cleanly without `-DFISH_ORT`. `qwen_asr_features` stays available unconditionally in `src/fish_audio.c`.
+- Supertonic 2 and Qwen3-ASR stubs return `NULL` / `-1`, and `qv_tts_open_voice` / `qv_asr_open` report `"requires ONNX Runtime"`. Two minor quirks remain: `src/supertonic.c` becomes an empty translation unit under `#ifndef FISH_ORT` (accepted without `-Wpedantic`), and `src/fish_voice.c`'s stub prints `"Rebuild quench-speech with libonnxruntime installed to use neural voices"` to stderr even when loaded via `quench_voice_lane.dylib`.
+
+**Revisit the Qwen3-ASR Metal port if:**
+- Homebrew `onnxruntime` breaks on macOS or blocks updates;
+- shipping self-contained, zero-Homebrew signed app bundles becomes a requirement;
+- latency matters on longer clips (note `qwen_asr_transcribe` currently caps input at 30 s, while `decode_wav_to_16k_mono` accepts up to 120 s); or
+- Supertonic 2 and Fish S2 Pro are retired so ORT can be dropped outright.
+
+If revisited, scope is roughly four PRs and under 1 GiB of GPU memory (estimate): the audio encoder needs a strided 2-D convolution, exact-erf GELU, LayerNorm with bias and windowed bidirectional attention reproducing upstream's 100-frame chunks and 800-frame windows; the decoder is a dense Qwen3-0.6B (28 layers, 1,024 wide, 16/8 heads of 128, 151,936-ID vocab — sharing width and head geometry with the 5-layer Qwen3-TTS code predictor, though Qwen3-TTS's Metal driver caps vocab at 4,096 and Qwen3.5 kernels cover most dense ops). It would also need GPU admission outside `--gpu-budget-gib`, matching Qwen3-TTS, so an ASR turn never evicts the chat model.
 
 ## Verification
 

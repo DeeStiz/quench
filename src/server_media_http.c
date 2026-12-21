@@ -284,6 +284,89 @@ void images_edits(server *s, connection *c, const request *r) {
   s->image_api.result_free(&qres);
 }
 
+static void write_u16le(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void write_u32le(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void write_stream_wav_header(uint8_t h[44], uint32_t sample_rate) {
+  memcpy(h + 0, "RIFF", 4);
+  write_u32le(h + 4, 0xFFFFFFFFu);
+  memcpy(h + 8, "WAVE", 4);
+  memcpy(h + 12, "fmt ", 4);
+  write_u32le(h + 16, 16u);
+  write_u16le(h + 20, 1u); // PCM
+  write_u16le(h + 22, 1u); // mono
+  write_u32le(h + 24, sample_rate);
+  write_u32le(h + 28, sample_rate * 2u);
+  write_u16le(h + 32, 2u);  // block align
+  write_u16le(h + 34, 16u); // bits per sample
+  memcpy(h + 36, "data", 4);
+  write_u32le(h + 40, 0xFFFFFFFFu);
+}
+
+static int send_http_chunk(connection *c, const void *data, size_t len) {
+  if (!len)
+    return 0;
+  char hdr[32];
+  int n = snprintf(hdr, sizeof hdr, "%zx\r\n", len);
+  if (n <= 0 || send_all(c, hdr, (size_t)n) || send_all(c, data, len) ||
+      send_all(c, "\r\n", 2))
+    return -1;
+  return 0;
+}
+
+typedef struct {
+  connection *c;
+  int as_pcm;
+  int headers_sent;
+  size_t bytes_sent;
+} speech_stream_ctx;
+
+static int speech_stream_cb(const int16_t *pcm, size_t samples, uint32_t rate,
+                            void *arg) {
+  speech_stream_ctx *st = arg;
+  if (!samples)
+    return 0;
+  if (!st->headers_sent) {
+    char head[512];
+    int n = snprintf(
+        head, sizeof head,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Cache-Control: no-cache\r\n"
+        "X-Sample-Rate: %u\r\n"
+        "X-Audio-Channels: 1\r\n"
+        "X-Audio-Format: s16le\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n",
+        st->as_pcm ? "audio/pcm" : "audio/wav", rate);
+    if (n <= 0 || n >= (int)sizeof head || send_all(st->c, head, (size_t)n))
+      return -1;
+    st->headers_sent = 1;
+    if (!st->as_pcm) {
+      uint8_t wav[44];
+      write_stream_wav_header(wav, rate);
+      if (send_http_chunk(st->c, wav, sizeof wav))
+        return -1;
+      st->bytes_sent += sizeof wav;
+    }
+  }
+  size_t bytes = samples * sizeof(int16_t);
+  if (send_http_chunk(st->c, pcm, bytes))
+    return -1;
+  st->bytes_sent += bytes;
+  return 0;
+}
+
 void audio_speech(server *s, connection *c, const request *r) {
   if (!s->cfg->tts_model_count || !s->voice_api.tts_synthesize_wav) {
     respond_error(c, 404, "invalid_request_error", "no_tts_model",
@@ -306,6 +389,17 @@ void audio_speech(server *s, connection *c, const request *r) {
   }
   const char *requested = json_string_value(json_object_get(body, "model"));
   const char *voice = json_string_value(json_object_get(body, "voice"));
+  const char *language = NULL;
+  json_t *lv = json_object_get(body, "language");
+  if (lv && !json_is_null(lv)) {
+    if (!json_is_string(lv)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "language must be a string");
+      return;
+    }
+    language = json_string_value(lv);
+  }
   uint32_t slot = 0;
   if (requested && *requested) {
     int idx = find_media_slot(s->cfg->tts_models, s->cfg->tts_model_count, requested);
@@ -317,17 +411,52 @@ void audio_speech(server *s, connection *c, const request *r) {
     }
     slot = (uint32_t)idx;
   }
-  int as_json = 0;
+  int as_json = 0, as_pcm = 0;
   json_t *rf = json_object_get(body, "response_format");
   if (rf) {
     const char *fmt = json_string_value(rf);
-    if (!fmt || (strcmp(fmt, "wav") && strcmp(fmt, "b64_json"))) {
+    if (!fmt || (strcmp(fmt, "wav") && strcmp(fmt, "b64_json") && strcmp(fmt, "pcm"))) {
       json_decref(body);
       respond_error(c, 400, "invalid_request_error", NULL,
-                    "response_format must be \"wav\" or \"b64_json\"");
+                    "response_format must be \"wav\", \"b64_json\", or \"pcm\"");
       return;
     }
     as_json = !strcmp(fmt, "b64_json");
+    as_pcm = !strcmp(fmt, "pcm");
+  }
+  int stream = 0;
+  json_t *sv = json_object_get(body, "stream");
+  if (sv) {
+    if (!json_is_boolean(sv)) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "stream must be a boolean");
+      return;
+    }
+    stream = json_is_true(sv);
+  }
+  json_t *sf = json_object_get(body, "stream_format");
+  if (sf) {
+    const char *sfs = json_string_value(sf);
+    if (!sfs || strcmp(sfs, "audio")) {
+      json_decref(body);
+      respond_error(c, 400, "invalid_request_error", NULL,
+                    "stream_format must be \"audio\"");
+      return;
+    }
+    stream = 1;
+  }
+  if (stream && as_json) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "streaming requires response_format \"wav\" or \"pcm\"");
+    return;
+  }
+  if (stream && !s->voice_api.tts_synthesize_stream) {
+    json_decref(body);
+    respond_error(c, 400, "invalid_request_error", NULL,
+                  "streaming audio is not supported by this voice lane build");
+    return;
   }
 
   // Supertonic runs on the CPU. Qwen3-TTS runs its talker on Metal beside
@@ -338,15 +467,54 @@ void audio_speech(server *s, connection *c, const request *r) {
   const char *device = tts_device(s, engine);
   progress_start(r->request_id, "Synthesizing speech");
   progress_cb("Synthesizing speech", 0, 0, 0.25f, (void *)r->request_id);
-  qv_tts_result tres = {0};
   char error[512] = {0};
   // Supertonic has one voice: OpenAI clients send names such as "alloy".
   int native = !strcmp(device, "metal");
+  if (stream) {
+    speech_stream_ctx sc = {.c = c, .as_pcm = as_pcm};
+    qv_tts_stream_stats stats = {0};
+    int cold = native ? speech_begin(s, engine) : 0;
+    int rc = s->voice_api.tts_synthesize_stream(
+        engine, input, native ? voice : NULL, native ? language : NULL,
+        speech_stream_cb, &sc, &stats, error, sizeof error);
+    if (native)
+      speech_end(s, cold);
+    progress_finish(r->request_id);
+    if (rc == QV_TTS_CANCELLED) {
+      say("tts stream %s cancelled after %.2fs audio (%zu bytes %s, %s)",
+          s->cfg->tts_models[slot].name, stats.duration_s, sc.bytes_sent,
+          as_pcm ? "PCM" : "WAV", device);
+    } else if (rc) {
+      say("tts stream request failed: %s", error);
+      if (!sc.headers_sent) {
+        int status = rc == QV_TTS_NO_MEMORY ? 503 : rc == QV_TTS_BAD_REQUEST ? 400 : 500;
+        respond_error(c, status, status == 500 ? "server_error" : "invalid_request_error", NULL,
+                      error[0] ? error : "speech synthesis failed");
+      }
+      // If headers were already sent, close without the terminating 0-chunk so
+      // the client detects an incomplete stream rather than a clean truncation.
+    } else if (!sc.headers_sent) {
+      respond_error(c, 500, "server_error", NULL, "empty speech synthesis output");
+    } else {
+      send_all(c, "0\r\n\r\n", 5);
+      say("tts stream %s %.2fs audio (first audio %.2fs) in %.2fs (%zu bytes %s, %s)",
+          s->cfg->tts_models[slot].name, stats.duration_s, stats.first_audio_s,
+          stats.total_s, sc.bytes_sent, as_pcm ? "PCM" : "WAV", device);
+    }
+    json_decref(body);
+    return;
+  }
+
+  qv_tts_result tres = {0};
   int cold = native ? speech_begin(s, engine) : 0;
-  int rc = s->voice_api.tts_synthesize_voice_wav
-               ? s->voice_api.tts_synthesize_voice_wav(engine, input, native ? voice : NULL,
-                                                       &tres, error, sizeof error)
-               : s->voice_api.tts_synthesize_wav(engine, input, &tres, error, sizeof error);
+  int rc = s->voice_api.tts_synthesize_voice_lang_wav
+               ? s->voice_api.tts_synthesize_voice_lang_wav(
+                     engine, input, native ? voice : NULL, native ? language : NULL,
+                     &tres, error, sizeof error)
+               : s->voice_api.tts_synthesize_voice_wav
+                     ? s->voice_api.tts_synthesize_voice_wav(
+                           engine, input, native ? voice : NULL, &tres, error, sizeof error)
+                     : s->voice_api.tts_synthesize_wav(engine, input, &tres, error, sizeof error);
   if (native)
     speech_end(s, cold);
   progress_finish(r->request_id);
@@ -371,12 +539,19 @@ void audio_speech(server *s, connection *c, const request *r) {
         "duration_s", tres.duration_s, "total_s", tres.total_s);
     respond_json(c, 200, resp);
     free(b64);
+  } else if (as_pcm) {
+    if (tres.wav_len <= 44) {
+      s->voice_api.tts_result_free(&tres);
+      respond_error(c, 500, "server_error", NULL, "empty PCM output");
+      return;
+    }
+    respond(c, 200, "audio/pcm", (const char *)tres.wav_data + 44, tres.wav_len - 44);
   } else {
     respond(c, 200, "audio/wav", (const char *)tres.wav_data, tres.wav_len);
   }
-  say("tts %s %.2fs audio in %.2fs (%zu bytes WAV, %s)",
+  say("tts %s %.2fs audio in %.2fs (%zu bytes %s, %s)",
       s->cfg->tts_models[slot].name, tres.duration_s, tres.total_s,
-      tres.wav_len, device);
+      as_pcm ? tres.wav_len - 44 : tres.wav_len, as_pcm ? "PCM" : "WAV", device);
   s->voice_api.tts_result_free(&tres);
 }
 

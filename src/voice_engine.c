@@ -119,6 +119,24 @@ static size_t sanitize_ascii(const char *src, char *dst, size_t cap) {
   return out;
 }
 
+static void float_to_pcm16(const float *pcm, size_t samples, int16_t *dst) {
+  for (size_t i = 0; i < samples; ++i) {
+    float s = pcm[i];
+    if (!isfinite(s))
+      s = 0.0f;
+    if (s > 1.0f)
+      s = 1.0f;
+    else if (s < -1.0f)
+      s = -1.0f;
+    long v = lrintf(s * 32767.0f);
+    if (v > 32767)
+      v = 32767;
+    if (v < -32768)
+      v = -32768;
+    dst[i] = (int16_t)v;
+  }
+}
+
 static int encode_wav_pcm16(const float *pcm, size_t samples,
                             uint32_t sample_rate, uint8_t **out_data,
                             size_t *out_len) {
@@ -143,20 +161,14 @@ static int encode_wav_pcm16(const float *pcm, size_t samples,
   memcpy(buf + 36, "data", 4);
   put_u32le(buf + 40, data_bytes);
   uint8_t *dst = buf + 44;
-  for (size_t i = 0; i < samples; ++i) {
-    float s = pcm[i];
-    if (!isfinite(s))
-      s = 0.0f;
-    if (s > 1.0f)
-      s = 1.0f;
-    else if (s < -1.0f)
-      s = -1.0f;
-    long v = lrintf(s * 32767.0f);
-    if (v > 32767)
-      v = 32767;
-    if (v < -32768)
-      v = -32768;
-    put_u16le(dst + i * 2, (uint16_t)(int16_t)v);
+  int16_t tmp[1024];
+  size_t off = 0;
+  while (off < samples) {
+    size_t n = samples - off < 1024 ? samples - off : 1024;
+    float_to_pcm16(pcm + off, n, tmp);
+    for (size_t i = 0; i < n; ++i)
+      put_u16le(dst + (off + i) * 2, (uint16_t)tmp[i]);
+    off += n;
   }
   *out_data = buf;
   *out_len = total;
@@ -218,6 +230,29 @@ const char *qv_tts_device(const qv_tts *t) { return t && t->native ? "metal" : "
 const char *qv_tts_architecture(const qv_tts *t) {
   return t && t->native ? "qwen3_tts" : "supertonic2";
 }
+const char *qv_tts_variant(const qv_tts *t) {
+  return t && t->native ? qt_variant_name(qt_lane_config(t->native)->variant) : NULL;
+}
+const char *qv_tts_size(const qv_tts *t) {
+  if (!t || !t->native)
+    return NULL;
+  const char *sz = qt_lane_config(t->native)->size;
+  return sz[0] ? sz : NULL;
+}
+uint32_t qv_tts_sample_rate(const qv_tts *t) {
+  if (!t)
+    return 0;
+  return t->native ? qt_lane_config(t->native)->sample_rate : 44100u;
+}
+uint32_t qv_tts_speaker_count(const qv_tts *t) {
+  return t && t->native ? qt_lane_config(t->native)->speaker_count : 0;
+}
+const char *qv_tts_speaker_name(const qv_tts *t, uint32_t index) {
+  if (!t || !t->native)
+    return NULL;
+  const qt_config *c = qt_lane_config(t->native);
+  return index < c->speaker_count ? c->speakers[index].name : NULL;
+}
 uint64_t qv_tts_resident_bytes(qv_tts *t) {
   return t && t->native ? qt_lane_resident_bytes(t->native) : 0;
 }
@@ -226,19 +261,27 @@ uint64_t qv_tts_planned_bytes(const qv_tts *t) {
 }
 int qv_tts_unload(qv_tts *t) { return t && t->native ? qt_lane_unload(t->native) : 0; }
 
-static int native_synthesize(qv_tts *t, const char *text, const char *voice,
-                             qv_tts_result *out, char *error, size_t err_size) {
-  double start = now_s();
-  float *pcm = NULL;
-  size_t samples = 0;
-  uint32_t rate = 0;
-  int rc = qt_lane_synthesize(t->native, text, voice, &pcm, &samples, &rate, error, err_size);
+static int map_qt_rc(int rc) {
   if (rc == QT_LANE_NO_MEMORY)
     return QV_TTS_NO_MEMORY;
   if (rc == QT_LANE_BAD_REQUEST)
     return QV_TTS_BAD_REQUEST;
+  if (rc == QT_LANE_CANCELLED)
+    return QV_TTS_CANCELLED;
+  return rc ? -1 : 0;
+}
+
+static int native_synthesize(qv_tts *t, const char *text, const char *voice,
+                             const char *language, qv_tts_result *out,
+                             char *error, size_t err_size) {
+  double start = now_s();
+  float *pcm = NULL;
+  size_t samples = 0;
+  uint32_t rate = 0;
+  int rc = qt_lane_synthesize_ex(t->native, text, voice, language, &pcm, &samples,
+                                 &rate, error, err_size);
   if (rc)
-    return -1;
+    return map_qt_rc(rc);
   if (!samples || encode_wav_pcm16(pcm, samples, rate, &out->wav_data, &out->wav_len)) {
     free(pcm);
     return set_error(error, err_size, samples ? "WAV encoding failed" : "empty TTS output");
@@ -250,13 +293,56 @@ static int native_synthesize(qv_tts *t, const char *text, const char *voice,
   return 0;
 }
 
+enum { SUPERTONIC_MAX_CHUNK = 240, SUPERTONIC_PAUSE_SAMPLES = 7056 }; // 160 ms @ 44.1 kHz
+
+static size_t next_supertonic_chunk(const char *clean, size_t clean_len, size_t *pos,
+                                    char chunk[SUPERTONIC_MAX_CHUNK + 1]) {
+  while (*pos < clean_len && clean[*pos] == ' ')
+    ++(*pos);
+  if (*pos >= clean_len)
+    return 0;
+  size_t rem = clean_len - *pos;
+  size_t take = rem;
+  if (take > SUPERTONIC_MAX_CHUNK) {
+    // Prefer splitting on sentence punctuation, else word boundary.
+    size_t best = 0;
+    for (size_t i = SUPERTONIC_MAX_CHUNK; i > 40; --i) {
+      char ch = clean[*pos + i - 1];
+      if ((ch == '.' || ch == '!' || ch == '?') &&
+          (*pos + i == clean_len || clean[*pos + i] == ' ')) {
+        best = i;
+        break;
+      }
+    }
+    if (!best) {
+      for (size_t i = SUPERTONIC_MAX_CHUNK; i > 20; --i) {
+        if (clean[*pos + i] == ' ') {
+          best = i;
+          break;
+        }
+      }
+    }
+    take = best ? best : SUPERTONIC_MAX_CHUNK;
+  }
+  memcpy(chunk, clean + *pos, take);
+  chunk[take] = 0;
+  *pos += take;
+  return take;
+}
+
 int qv_tts_synthesize_wav(qv_tts *t, const char *text, qv_tts_result *out,
                           char *error, size_t err_size) {
-  return qv_tts_synthesize_voice_wav(t, text, NULL, out, error, err_size);
+  return qv_tts_synthesize_voice_lang_wav(t, text, NULL, NULL, out, error, err_size);
 }
 
 int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
                                 qv_tts_result *out, char *error, size_t err_size) {
+  return qv_tts_synthesize_voice_lang_wav(t, text, voice, NULL, out, error, err_size);
+}
+
+int qv_tts_synthesize_voice_lang_wav(qv_tts *t, const char *text, const char *voice,
+                                     const char *language, qv_tts_result *out,
+                                     char *error, size_t err_size) {
   if (!t || !text || !out)
     return set_error(error, err_size, "invalid TTS request");
   memset(out, 0, sizeof *out);
@@ -264,7 +350,7 @@ int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
   if (!raw_len || raw_len > 8192)
     return set_error(error, err_size, "input text must be 1..8192 bytes");
   if (t->native)
-    return native_synthesize(t, text, voice, out, error, err_size);
+    return native_synthesize(t, text, voice, language, out, error, err_size);
 
   char *clean = malloc(raw_len + 1);
   if (!clean)
@@ -279,44 +365,12 @@ int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
   float *all_pcm = NULL;
   size_t all_len = 0;
   size_t all_cap = 0;
-  enum { MAX_CHUNK = 240, PAUSE_SAMPLES = 7056 }; // 160 ms @ 44.1 kHz
 
   pthread_mutex_lock(&t->mu);
   size_t pos = 0;
   int rc = 0;
-  while (pos < clean_len) {
-    while (pos < clean_len && clean[pos] == ' ')
-      ++pos;
-    if (pos >= clean_len)
-      break;
-    size_t rem = clean_len - pos;
-    size_t take = rem;
-    if (take > MAX_CHUNK) {
-      // Prefer splitting on sentence punctuation, else word boundary.
-      size_t best = 0;
-      for (size_t i = MAX_CHUNK; i > 40; --i) {
-        char ch = clean[pos + i - 1];
-        if ((ch == '.' || ch == '!' || ch == '?') &&
-            (pos + i == clean_len || clean[pos + i] == ' ')) {
-          best = i;
-          break;
-        }
-      }
-      if (!best) {
-        for (size_t i = MAX_CHUNK; i > 20; --i) {
-          if (clean[pos + i] == ' ') {
-            best = i;
-            break;
-          }
-        }
-      }
-      take = best ? best : MAX_CHUNK;
-    }
-    char chunk[MAX_CHUNK + 1];
-    memcpy(chunk, clean + pos, take);
-    chunk[take] = 0;
-    pos += take;
-
+  char chunk[SUPERTONIC_MAX_CHUNK + 1];
+  while (next_supertonic_chunk(clean, clean_len, &pos, chunk)) {
     size_t part_len = 0;
     float *part = fish_voice_render(t->voice, chunk, &part_len, NULL, NULL);
     if (!part || !part_len) {
@@ -324,7 +378,7 @@ int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
       rc = set_error(error, err_size, "Supertonic synthesis failed for chunk");
       break;
     }
-    size_t gap = all_len ? PAUSE_SAMPLES : 0;
+    size_t gap = all_len ? SUPERTONIC_PAUSE_SAMPLES : 0;
     if (all_len + gap + part_len > all_cap) {
       size_t next_cap = all_cap ? all_cap * 2 : (all_len + gap + part_len);
       while (next_cap < all_len + gap + part_len)
@@ -366,6 +420,129 @@ int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
   out->duration_s = (double)all_len / 44100.0;
   out->total_s = now_s() - start;
   return 0;
+}
+
+typedef struct {
+  qv_tts_pcm_fn on_pcm;
+  void *ctx;
+  int16_t buf[2048];
+} native_stream_ctx;
+
+static int emit_float_pcm16(const float *pcm, size_t samples, uint32_t rate,
+                            qv_tts_pcm_fn on_pcm, void *ctx, int16_t buf[2048]) {
+  while (samples) {
+    size_t n = samples < 2048 ? samples : 2048;
+    float_to_pcm16(pcm, n, buf);
+    if (on_pcm(buf, n, rate, ctx))
+      return 1;
+    pcm += n;
+    samples -= n;
+  }
+  return 0;
+}
+
+static int native_stream_cb(const float *pcm, size_t samples, uint32_t rate, void *arg) {
+  native_stream_ctx *ns = arg;
+  return emit_float_pcm16(pcm, samples, rate, ns->on_pcm, ns->ctx, ns->buf);
+}
+
+int qv_tts_synthesize_stream(qv_tts *t, const char *text, const char *voice,
+                             const char *language, qv_tts_pcm_fn on_pcm, void *ctx,
+                             qv_tts_stream_stats *stats, char *error, size_t err_size) {
+  if (stats)
+    memset(stats, 0, sizeof *stats);
+  if (!t || !text || !on_pcm) {
+    set_error(error, err_size, "invalid TTS request");
+    return QV_TTS_BAD_REQUEST;
+  }
+  size_t raw_len = strlen(text);
+  if (!raw_len || raw_len > 8192) {
+    set_error(error, err_size, "input text must be 1..8192 bytes");
+    return QV_TTS_BAD_REQUEST;
+  }
+  if (t->native) {
+    native_stream_ctx ns = {.on_pcm = on_pcm, .ctx = ctx};
+    qt_lane_stats lst = {0};
+    int rc = qt_lane_synthesize_stream(t->native, text, voice, language, native_stream_cb,
+                                       &ns, &lst, error, err_size);
+    if (stats) {
+      stats->sample_rate = lst.sample_rate;
+      stats->duration_s = lst.duration_s;
+      stats->total_s = lst.total_s;
+      stats->first_audio_s = lst.first_audio_s;
+    }
+    return map_qt_rc(rc);
+  }
+
+  char *clean = malloc(raw_len + 1);
+  if (!clean)
+    return set_error(error, err_size, "out of memory");
+  size_t clean_len = sanitize_ascii(text, clean, raw_len + 1);
+  if (!clean_len) {
+    free(clean);
+    set_error(error, err_size, "input contains no speakable ASCII text");
+    return QV_TTS_BAD_REQUEST;
+  }
+
+  double start = now_s();
+  double first_audio_s = 0.0;
+  int got_audio = 0;
+  size_t total_samples = 0;
+  int16_t buf[2048];
+  int16_t zeros[1024] = {0};
+
+  pthread_mutex_lock(&t->mu);
+  size_t pos = 0;
+  int rc = 0;
+  char chunk[SUPERTONIC_MAX_CHUNK + 1];
+  while (next_supertonic_chunk(clean, clean_len, &pos, chunk)) {
+    size_t part_len = 0;
+    float *part = fish_voice_render(t->voice, chunk, &part_len, NULL, NULL);
+    if (!part || !part_len) {
+      free(part);
+      rc = set_error(error, err_size, "Supertonic synthesis failed for chunk");
+      break;
+    }
+    if (total_samples) {
+      size_t rem = SUPERTONIC_PAUSE_SAMPLES;
+      while (rem) {
+        size_t n = rem < 1024 ? rem : 1024;
+        if (on_pcm(zeros, n, 44100u, ctx)) {
+          rc = QV_TTS_CANCELLED;
+          break;
+        }
+        total_samples += n;
+        rem -= n;
+      }
+      if (rc) {
+        free(part);
+        break;
+      }
+    }
+    if (!got_audio) {
+      got_audio = 1;
+      first_audio_s = now_s() - start;
+    }
+    if (emit_float_pcm16(part, part_len, 44100u, on_pcm, ctx, buf)) {
+      free(part);
+      rc = QV_TTS_CANCELLED;
+      break;
+    }
+    total_samples += part_len;
+    free(part);
+  }
+  pthread_mutex_unlock(&t->mu);
+  free(clean);
+
+  if (stats) {
+    stats->sample_rate = 44100u;
+    stats->duration_s = (double)total_samples / 44100.0;
+    stats->total_s = now_s() - start;
+    stats->first_audio_s = first_audio_s;
+  }
+  if (!rc && !total_samples)
+    return set_error(error, err_size, "empty TTS synthesis output");
+  return rc;
 }
 
 void qv_tts_result_free(qv_tts_result *out) {

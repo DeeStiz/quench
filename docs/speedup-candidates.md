@@ -47,7 +47,7 @@ The original estimates used the reports through [#283](https://github.com/DeeSti
 
 - **Qwen4 decode after large prefill chunks.** Plain decode ran at 83–86 IDs/s after 512- and 2,048-row chunks against 91–93 after 8-row chunks on the two longer prompts. Thermal state differed and the report [leaves it unexplained](native-engine.md#in-the-engine). Repeat with cooling before treating it as real.
 - **Glimmer reasoning acceptance.** Reasoning matched 1,219 of 1,870 reached slots against 1,198 of 1,253 for tool calls ([assisted path](muse-glimmer.md#checking-the-assisted-path-on-opencode)). Reasoning is also most of an xhigh reply. This is a property of the assistant model, so the engine lever is the selector's confidence threshold per span type.
-- **Streaming Qwen3-TTS audio.** First audio is ready after 0.20–0.24 s and a four-second sentence returns in 0.80 s ([Qwen3-TTS](qwen3-tts.md)). Streaming changes when the listener hears the start, not the total. Already item 8 under [next](current-status.md#next).
+- **Streaming Qwen3-TTS audio.** First audio is ready after 0.20–0.24 s and a four-second sentence returns in 0.80 s ([Qwen3-TTS](qwen3-tts.md)). Streaming changes when the listener hears the start, not the total. Already item 7 under [next](current-status.md#next).
 - **Settings under sustained load.** The Glimmer replays ran at up to fair thermal state, and uncooled Qwen4 65,536-ID runs took up to 23 s against 11.5 s cooled ([intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks)). The Qwen4 service settings were chosen from cooled launches. Whether the same chunk size and row ceiling win at fair thermal state has not been measured.
 
 ## Suggested order

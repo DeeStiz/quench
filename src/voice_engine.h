@@ -37,15 +37,37 @@ void qv_tts_result_free(qv_tts_result *out);
 // Supertonic. Other voices are NAME.wav beside it.
 qv_tts *qv_tts_open_voice(const char *model_dir, const char *voice_wav, char *error,
                           size_t err_size);
-enum { QV_TTS_NO_MEMORY = -2, QV_TTS_BAD_REQUEST = -3 };
-// voice: a NAME.wav beside the default clip; NULL or a name without a file
-// gets the default.
+enum { QV_TTS_NO_MEMORY = -2, QV_TTS_BAD_REQUEST = -3, QV_TTS_CANCELLED = -4 };
+
+typedef int (*qv_tts_pcm_fn)(const int16_t *pcm, size_t samples, uint32_t sample_rate,
+                             void *ctx);
+
+typedef struct {
+  uint32_t sample_rate;
+  double duration_s;
+  double total_s;
+  double first_audio_s;
+} qv_tts_stream_stats;
+
+// voice: a NAME.wav beside the default clip (Base) or a speaker name
+// (CustomVoice); NULL or an OpenAI default name gets the default.
 // 0, -1, QV_TTS_NO_MEMORY (the GPU engine does not fit now) or
-// QV_TTS_BAD_REQUEST (unknown voice or unusable text).
+// QV_TTS_BAD_REQUEST (unknown voice/speaker/language or unusable text).
 int qv_tts_synthesize_voice_wav(qv_tts *t, const char *text, const char *voice,
                                 qv_tts_result *out, char *error, size_t err_size);
+int qv_tts_synthesize_voice_lang_wav(qv_tts *t, const char *text, const char *voice,
+                                     const char *language, qv_tts_result *out,
+                                     char *error, size_t err_size);
+int qv_tts_synthesize_stream(qv_tts *t, const char *text, const char *voice,
+                             const char *language, qv_tts_pcm_fn on_pcm, void *ctx,
+                             qv_tts_stream_stats *stats, char *error, size_t err_size);
 const char *qv_tts_device(const qv_tts *t);       // "metal" or "cpu"
 const char *qv_tts_architecture(const qv_tts *t); // "qwen3_tts" or "supertonic2"
+const char *qv_tts_variant(const qv_tts *t);      // "base", "custom_voice", or NULL
+const char *qv_tts_size(const qv_tts *t);         // "1b7", "0b6", or NULL
+uint32_t qv_tts_sample_rate(const qv_tts *t);
+uint32_t qv_tts_speaker_count(const qv_tts *t);
+const char *qv_tts_speaker_name(const qv_tts *t, uint32_t index);
 uint64_t qv_tts_resident_bytes(qv_tts *t);        // Metal bytes held now
 uint64_t qv_tts_planned_bytes(const qv_tts *t);   // Metal bytes when loaded
 int qv_tts_unload(qv_tts *t);                     // 1 if it freed Metal memory
@@ -74,6 +96,17 @@ typedef struct {
   uint64_t (*tts_resident_bytes)(qv_tts *t);
   uint64_t (*tts_planned_bytes)(const qv_tts *t);
   int (*tts_unload)(qv_tts *t);
+  int (*tts_synthesize_voice_lang_wav)(qv_tts *t, const char *text, const char *voice,
+                                       const char *language, qv_tts_result *out,
+                                       char *error, size_t err_size);
+  int (*tts_synthesize_stream)(qv_tts *t, const char *text, const char *voice,
+                               const char *language, qv_tts_pcm_fn on_pcm, void *ctx,
+                               qv_tts_stream_stats *stats, char *error, size_t err_size);
+  const char *(*tts_variant)(const qv_tts *t);
+  const char *(*tts_size)(const qv_tts *t);
+  uint32_t (*tts_sample_rate)(const qv_tts *t);
+  uint32_t (*tts_speaker_count)(const qv_tts *t);
+  const char *(*tts_speaker_name)(const qv_tts *t, uint32_t index);
   qv_asr *(*asr_open)(const char *model_dir, char *error, size_t err_size);
   void (*asr_close)(qv_asr *a);
   int (*asr_transcribe_wav)(qv_asr *a, const uint8_t *wav, size_t wav_len,
