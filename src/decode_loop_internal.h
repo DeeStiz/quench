@@ -153,6 +153,7 @@ struct qd_decoder {
   int carry;
   uint16_t carry_hidden[STREAMS];
   double gpu_seconds;
+  double last_wait_s;
   // Host seconds by phase; see QD_PHASES.
   double phases[QD_PHASES];
   char error[256];

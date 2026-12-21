@@ -479,6 +479,13 @@ int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
     return -1;
   double patched = qd_dl_now();
   double seconds = stage_run_mask_then(0, count, d->plan, ready, d);
+  if (seconds > 0) {
+    double wait_s = stage_phase_seconds(3) + stage_gpu_seconds() +
+                    stage_phase_seconds(4);
+    d->last_wait_s = wait_s > 0 ? wait_s : 0;
+  } else {
+    d->last_wait_s = 0;
+  }
   stage_truncate_ops(0);
   if (!(seconds > 0)) {
     // A short row read abandons the encoded command buffer uncommitted; that

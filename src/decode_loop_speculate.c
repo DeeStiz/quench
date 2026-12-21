@@ -10,7 +10,9 @@ typedef struct {
 
 // Wait for a slot committed by head_begin or verify_encode and account it.
 int qd_dl_finish_slot(qd_decoder *d, uint32_t slot) {
+  double tw = qd_dl_now();
   double seconds = stage_wait_slot(slot);
+  d->last_wait_s = qd_dl_now() - tw;
   if (!slot)
     d->in_flight_count = 0;
   if (!(seconds > 0)) {
@@ -820,10 +822,15 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   uint32_t n = 0, drafted = 0, last_df_rows = QD_VERIFY_ROWS;
   const int profile = d->dflash && getenv("QUENCH_PROFILE_DRAFT");
   double phase_start[QD_PHASES], t_start = 0, gpu_start = 0;
-  struct {
+  typedef struct {
     uint32_t blocks, kept, reencoded;
     double draft_gpu, verify_gpu, select, elapsed;
-  } timings[QD_VERIFY_ROWS + 1] = {0};
+    double draft_begin, verify_enc, draft_wait, reencode, verify_host,
+        verify_wait, post_host;
+  } dflash_block_timing;
+  dflash_block_timing timings[QD_VERIFY_ROWS + 1] = {0},
+                      copy_timings[QD_VERIFY_ROWS + 1] = {0};
+  double flush_wall = 0, flush_gpu = 0;
   if (profile) {
     memcpy(phase_start, d->phases, sizeof phase_start);
     t_start = qd_dl_now();
@@ -887,6 +894,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     int head_pending, encoded = 0;
     double block_start_s = profile ? qd_dl_now() : 0;
     double before_gpu = d->gpu_seconds, selector_s = 0;
+    double t_db0 = block_start_s, t_db1 = block_start_s;
+    double t_ve0 = 0, t_ve1 = 0, t_dw = 0, t_re = 0, t_vh = 0, t_vw = 0;
     int df_draft = d->dflash && !copied && count > 0;
     uint32_t pre_rows = count + 1;
     if (df_draft && count >= 2 && last_df_rows < pre_rows)
@@ -894,14 +903,25 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     // Timestamp collection requires synchronous dispatches. Check before
     // submitting the head, since slot encoding would fail before verify_encode.
     int overlap = !d->no_overlap && !stage_profiling();
+    d->last_wait_s = 0;
     if (d->dflash) {
       if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending))
         return -1;
+      if (profile) {
+        t_db1 = qd_dl_now();
+        if (!overlap) {
+          t_dw += d->last_wait_s;
+          double adj = t_db1 - d->last_wait_s;
+          t_db1 = adj > t_db0 ? adj : t_db0;
+        }
+      }
     } else if (head_begin(d, &o, copied ? 0 : count, pending, hidden,
                           d->batch && overlap, &head_pending)) {
       return -1;
     }
     if (head_pending) {
+      if (profile)
+        t_ve0 = qd_dl_now();
       int status = verify_encode(d, pre_rows);
       if (status < 0) {
         qd_dl_finish_slot(d, 0); // leave no submission pending
@@ -921,9 +941,12 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           return -1;
         }
       }
+      if (profile)
+        t_ve1 = qd_dl_now();
     }
     float df_conf[QD_DFLASH_SLOTS] = {0};
     if (d->dflash) {
+      d->last_wait_s = 0;
       if (dflash_end(d, &dfb, pending, df_draft, head_pending, guesses,
                      df_conf, profile ? &selector_s : NULL)) {
         if (encoded)
@@ -931,6 +954,8 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         qd_dl_ple_finish(d);
         return -1;
       }
+      if (profile && head_pending)
+        t_dw += d->last_wait_s;
       if (df_draft && count >= 2) {
         // Selected by local whole-request trials. Never let a sampled
         // continuation depend on timing or a greedy trial's fitted cost.
@@ -941,8 +966,11 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         last_df_rows = opt_rows;
         count = opt_rows - 1;
         if (encoded && opt_rows != pre_rows) {
+          double tr0 = profile ? qd_dl_now() : 0;
           stage_discard_slot(1);
           encoded = 0;
+          if (profile)
+            t_re = qd_dl_now() - tr0;
         }
       }
     } else if (head_end(d, &o, copied ? 0 : count, head_pending, guesses)) {
@@ -974,9 +1002,16 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
           return qd_dl_fail(d, "unmapped PLE convolution state");
         memcpy(d->ple_checkpoint, conv, sizeof d->ple_checkpoint);
       }
+      double tv0 = profile ? qd_dl_now() : 0;
+      d->last_wait_s = 0;
       if (encoded ? verify_commit(d, inputs, count + 1, verified)
                   : qd_dl_trunk_rows(d, inputs, count + 1, 1, verified))
         return -1;
+      if (profile) {
+        double tv_tot = qd_dl_now() - tv0;
+        t_vw = d->last_wait_s;
+        t_vh = tv_tot > t_vw ? tv_tot - t_vw : 0;
+      }
       const uint16_t *rows_out = stage_data(d->residual[d->bank]);
       memcpy(verified_hidden, rows_out, (size_t)(count + 1) * STREAMS * 2);
       ++calls;
@@ -1028,16 +1063,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     ++blocks;
     proposed += count;
     accepted += keep;
-    if (profile && df_draft) {
-      uint32_t w = count + 1;
-      timings[w].blocks++;
-      timings[w].kept += keep;
-      timings[w].reencoded += (pre_rows != w);
-      timings[w].draft_gpu += verify_start_gpu - before_gpu;
-      timings[w].verify_gpu += d->gpu_seconds - verify_start_gpu;
-      timings[w].select += selector_s;
-      timings[w].elapsed += qd_dl_now() - block_start_s;
-    }
+    double verify_end_gpu = d->gpu_seconds;
     if (d->dflash) {
       if (copied) {
         ++c->blocks;
@@ -1080,6 +1106,29 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     if (c->gram)
       for (uint32_t i = n - rows; i < n; ++i)
         copy_add(c, tokens[i]);
+    if (profile && (df_draft || copied)) {
+      uint32_t w = count + 1;
+      double el = qd_dl_now() - block_start_s;
+      double db = t_db1 - t_db0;
+      double ve = t_ve1 - t_ve0;
+      double accounted = db + ve + t_dw + selector_s + t_re + t_vh + t_vw;
+      double ph = el > accounted ? el - accounted : 0;
+      dflash_block_timing *slot = df_draft ? &timings[w] : &copy_timings[w];
+      slot->blocks++;
+      slot->kept += keep;
+      slot->reencoded += (df_draft && pre_rows != w);
+      slot->draft_gpu += verify_start_gpu - before_gpu;
+      slot->verify_gpu += verify_end_gpu - verify_start_gpu;
+      slot->select += selector_s;
+      slot->elapsed += el;
+      slot->draft_begin += db;
+      slot->verify_enc += ve;
+      slot->draft_wait += t_dw;
+      slot->reencode += t_re;
+      slot->verify_host += t_vh;
+      slot->verify_wait += t_vw;
+      slot->post_host += ph;
+    }
     if (!stopped && n < max_tokens && d->preempt_check &&
         d->preempt_check(d->preempt_context, n)) {
       d->paused = 1;
@@ -1096,9 +1145,14 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
       d->pending_delta = 0;
     }
     int sub = 0;
+    double tf0 = profile ? qd_dl_now() : 0, tfg0 = d->gpu_seconds;
     if (dflash_begin(d, &dfb, 0, 0, 0, &sub) ||
         dflash_end(d, &dfb, 0, 0, sub, NULL, NULL, NULL))
       return -1;
+    if (profile) {
+      flush_wall = qd_dl_now() - tf0;
+      flush_gpu = d->gpu_seconds - tfg0;
+    }
   } else {
     if (d->pending_delta) {
       o.block.flush_delta = d->pending_delta;
@@ -1124,6 +1178,49 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
               timings[w].draft_gpu * 1e3, timings[w].verify_gpu * 1e3,
               timings[w].select * 1e3, timings[w].elapsed * 1e3);
     }
+    double tot_db = 0, tot_ve = 0, tot_dw = 0, tot_sel = 0, tot_re = 0,
+           tot_vh = 0, tot_vw = 0, tot_ph = 0, tot_dg = 0, tot_vg = 0, tot_el = 0;
+    for (int kind = 0; kind < 2; ++kind) {
+      const dflash_block_timing *arr = kind ? copy_timings : timings;
+      const char *name = kind ? "copy" : "dflash";
+      for (uint32_t w = 1; w <= QD_VERIFY_ROWS; ++w) {
+        if (!arr[w].blocks)
+          continue;
+        fprintf(stderr,
+                "dflash_detail kind=%s rows=%u blocks=%u kept=%u changed=%u "
+                "draft_begin_ms=%.3f verify_enc_ms=%.3f draft_wait_ms=%.3f "
+                "selector_ms=%.3f reencode_ms=%.3f verify_host_ms=%.3f "
+                "verify_wait_ms=%.3f post_host_ms=%.3f draft_gpu_ms=%.3f "
+                "verify_gpu_ms=%.3f block_ms=%.3f\n",
+                name, w, arr[w].blocks, arr[w].kept, arr[w].reencoded,
+                arr[w].draft_begin * 1e3, arr[w].verify_enc * 1e3,
+                arr[w].draft_wait * 1e3, arr[w].select * 1e3,
+                arr[w].reencode * 1e3, arr[w].verify_host * 1e3,
+                arr[w].verify_wait * 1e3, arr[w].post_host * 1e3,
+                arr[w].draft_gpu * 1e3, arr[w].verify_gpu * 1e3,
+                arr[w].elapsed * 1e3);
+        tot_db += arr[w].draft_begin;
+        tot_ve += arr[w].verify_enc;
+        tot_dw += arr[w].draft_wait;
+        tot_sel += arr[w].select;
+        tot_re += arr[w].reencode;
+        tot_vh += arr[w].verify_host;
+        tot_vw += arr[w].verify_wait;
+        tot_ph += arr[w].post_host;
+        tot_dg += arr[w].draft_gpu;
+        tot_vg += arr[w].verify_gpu;
+        tot_el += arr[w].elapsed;
+      }
+    }
+    fprintf(stderr,
+            "dflash_totals draft_begin_ms=%.3f verify_enc_ms=%.3f draft_wait_ms=%.3f "
+            "selector_ms=%.3f reencode_ms=%.3f verify_host_ms=%.3f "
+            "verify_wait_ms=%.3f post_host_ms=%.3f flush_ms=%.3f "
+            "draft_gpu_ms=%.3f verify_gpu_ms=%.3f flush_gpu_ms=%.3f blocks_ms=%.3f\n",
+            tot_db * 1e3, tot_ve * 1e3, tot_dw * 1e3, tot_sel * 1e3,
+            tot_re * 1e3, tot_vh * 1e3, tot_vw * 1e3, tot_ph * 1e3,
+            flush_wall * 1e3, tot_dg * 1e3, tot_vg * 1e3, flush_gpu * 1e3,
+            tot_el * 1e3);
   }
   stats[0] = proposed;
   stats[1] = accepted;
