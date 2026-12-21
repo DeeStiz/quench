@@ -32,16 +32,18 @@ def run_once(exe, open_cfg, req_cfg):
     return lines[1]
 
 
-def make_prompt_ids(model, count):
+def make_prompt_ids(build_dir, model, count):
     text = "Read this numbered log carefully." + "".join(
         f" entry {i:04d} alpha beta gamma delta" for i in range(count // 6 + 64)
     ) + "\nRepeat the first entry number."
-    payload = json.dumps({"messages": [{"role": "user", "content": text}], "enable_thinking": False}) + "\n"
-    out = subprocess.check_output(["build/chat_cli", str(model)], input=payload, text=True).strip()
-    ids = json.loads(out)["ids"]
-    if len(ids) > count:
-        ids = ids[:count]
-    return ids
+    for opts in ({"enable_thinking": False}, {"reasoning_effort": "low"}):
+        payload = json.dumps({"messages": [{"role": "user", "content": text}], **opts}) + "\n"
+        out = subprocess.check_output([str(build_dir / "chat_cli"), str(model)], input=payload, text=True).strip()
+        parsed = json.loads(out)
+        if "ids" in parsed:
+            ids = parsed["ids"]
+            return ids[:count] if len(ids) > count else ids
+    raise RuntimeError(f"chat_cli failed for {model}: {parsed}")
 
 
 def main():
@@ -62,7 +64,7 @@ def main():
 
     exe = args.build / "stream_cli"
     metallib = args.build / "stages.metallib"
-    ids = make_prompt_ids(args.model, args.prompt_tokens)
+    ids = make_prompt_ids(args.build, args.model, args.prompt_tokens)
     expected_mark = (min(len(ids) - 1, 12288) // args.chunk) * args.chunk
     assert expected_mark > 0 and expected_mark < len(ids), (len(ids), args.chunk)
 

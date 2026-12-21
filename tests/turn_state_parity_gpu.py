@@ -25,13 +25,17 @@ import tempfile
 
 
 def make_prompt_ids(build_dir, model, text):
-    payload = json.dumps(
-        {"messages": [{"role": "user", "content": text}], "enable_thinking": False}
-    ) + "\n"
-    out = subprocess.check_output(
-        [str(build_dir / "chat_cli"), str(model)], input=payload, text=True
-    ).strip()
-    return json.loads(out)["ids"]
+    for opts in ({"enable_thinking": False}, {"reasoning_effort": "low"}):
+        payload = json.dumps(
+            {"messages": [{"role": "user", "content": text}], **opts}
+        ) + "\n"
+        out = subprocess.check_output(
+            [str(build_dir / "chat_cli"), str(model)], input=payload, text=True
+        ).strip()
+        parsed = json.loads(out)
+        if "ids" in parsed:
+            return parsed["ids"]
+    raise RuntimeError(f"chat_cli failed for {model}: {parsed}")
 
 
 def run_session(exe, open_cfg, requests):
