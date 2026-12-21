@@ -180,13 +180,10 @@ typedef struct {
   qsm_monitor memory; // memory-pressure shedding (server_memory.h)
 } server;
 
-// Core logging, HTTP response, and lane coordination helpers (server_main.c).
+// Core logging, planning, and lane coordination helpers (server_main.c).
 void say(const char *format, ...);
-void respond(connection *c, int status, const char *type, const char *body,
-             size_t len);
-void respond_json(connection *c, int status, json_t *body);
-void respond_error(connection *c, int status, const char *type,
-                   const char *code, const char *message);
+void slot_plan(server *s, uint32_t i, qs_model_plan *out);
+void discovered_slot(const config *cfg, model_slot *m, const qs_entry *e);
 const char *tts_device(server *s, const qv_tts *t);
 void heavy_begin(server *s);
 void heavy_end(server *s);
@@ -194,6 +191,39 @@ int speech_begin(server *s, qv_tts *engine);
 void speech_end(server *s, int cold);
 int find_media_slot(const media_slot *slots, uint32_t count,
                     const char *requested);
+
+// HTTP framing, response, and URL helpers (server_http.c).
+int send_all(connection *c, const char *data, size_t len);
+int gone(connection *c);
+const char *status_text(int status);
+void respond(connection *c, int status, const char *type, const char *body,
+             size_t len);
+void respond_json(connection *c, int status, json_t *body);
+void respond_error(connection *c, int status, const char *type,
+                   const char *code, const char *message);
+int read_request(connection *c, request *r);
+void request_free(request *r);
+void open_stream(connection *c);
+void url_decode(const char *src, char *dst, size_t size);
+
+// Model catalog and queue status HTTP handlers (server_catalog_http.c).
+json_t *model_json(server *s, uint32_t i, int opencode);
+json_t *discovered_json(server *s, const qs_entry *e, int opencode);
+void list_models(server *s, connection *c, int opencode);
+json_t *lookup_non_llm(server *s, const char *id);
+void queue_status(server *s, connection *c);
+
+// CLI parsing and --plan output helpers (server_cli.c).
+enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_KEYS };
+char *read_key(const char *path);
+int usage_exit(const char *message);
+int parse_real(const char *s, double min, double max, double *result);
+int parse_int(const char *s, long min, long max, long *result);
+void default_model_name(const char *dir, char *out, size_t size);
+model_slot *named_slot(config *cfg, const char *name, size_t len);
+enum cache_key cache_key_for(const char *option);
+int cache_value(cache_settings *cache, enum cache_key key, const char *value);
+int print_plan(server *s);
 
 // Live media progress registry (server_progress.c).
 int valid_progress_id(const char *id);
