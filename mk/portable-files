@@ -253,6 +253,11 @@ src/gguf.c
 src/gguf.h
 tests/gguf_test.c
 mk/gguf.mk
+# Pure-C23 dense GQA (qwen3/llama) config and safetensors manifest validator.
+src/dense_gqa.h
+src/dense_gqa_config.c
+tests/dense_gqa_config_test.c
+mk/dense_gqa.mk
 src/park_shed.h
 src/server_memory.c
 src/server_memory.h
