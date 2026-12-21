@@ -20,6 +20,7 @@ enum {
   DG_OP_RESIDUAL_ADD = 7,
   DG_OP_SWIGLU = 8,
   DG_OP_ARGMAX = 9,
+  DG_OP_SLICE_LAST = 10,
 };
 
 enum {

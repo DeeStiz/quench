@@ -80,7 +80,13 @@ int main(void) {
 
   uint32_t n_full = 0, n_mid = 0, n_dec = 0;
   assert(dg_graph_build(&gq, 0, 128, 1, ops, DG_MAX_OPS, &n_full) == 0);
-  assert(n_full > 0);
+  assert(n_full > 4);
+  // Multi-row prefill with logits must slice row (rows - 1) before final norm.
+  assert(ops[n_full - 4].kind == DG_OP_SLICE_LAST &&
+         ops[n_full - 4].start == 127 && ops[n_full - 4].rows == 128 &&
+         ops[n_full - 3].kind == DG_OP_RMSNORM &&
+         ops[n_full - 3].a == ops[n_full - 4].out &&
+         ops[n_full - 3].start == 127);
   uint32_t qk_norms = 0;
   for (uint32_t i = 0; i < n_full; ++i)
     if (ops[i].kind == DG_OP_RMSNORM && (ops[i].flags & DG_FLAG_QK_NORM))
@@ -88,7 +94,11 @@ int main(void) {
   assert(qk_norms == 8); // 2 per layer * 4 layers
 
   assert(dg_graph_build(&gq, 128, 37, 1, ops, DG_MAX_OPS, &n_mid) == 0);
+  assert(ops[n_mid - 4].kind == DG_OP_SLICE_LAST &&
+         ops[n_mid - 4].start == 36 && ops[n_mid - 4].rows == 37);
   assert(dg_graph_build(&gq, 165, 1, 1, ops, DG_MAX_OPS, &n_dec) == 0);
+  assert(ops[n_dec - 4].kind != DG_OP_SLICE_LAST &&
+         ops[n_dec - 3].kind == DG_OP_RMSNORM && ops[n_dec - 3].start == 165);
   assert(gq.scratch.bytes == primed_bytes);
   qd_scratch_free(&gq.scratch);
 

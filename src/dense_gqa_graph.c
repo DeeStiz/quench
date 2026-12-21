@@ -152,20 +152,31 @@ int dg_graph_build(dg_graph *g, uint32_t start, uint32_t rows, int logits,
   }
 
   if (logits) {
+    uint32_t last = x;
+    if (rows > 1) {
+      last = take(g, (uint64_t)c->hidden * 2u);
+      if (!last || emit(g, ops, max_ops, out_count,
+                        (dg_op){.kind = DG_OP_SLICE_LAST, .layer = c->layers,
+                                .start = rows - 1u, .rows = rows,
+                                .n = c->hidden, .a = x, .out = last}))
+        return -1;
+    }
     uint32_t head_buf = g->logits ? g->logits : take(g, (uint64_t)c->vocab * 2u);
     if (!head_buf)
       return -1;
     if (emit(g, ops, max_ops, out_count,
-             (dg_op){.kind = DG_OP_RMSNORM, .layer = c->layers, .start = start,
-                     .rows = 1, .n = c->hidden, .a = x, .b = g->norm_f,
-                     .out = norm_out}) ||
+             (dg_op){.kind = DG_OP_RMSNORM, .layer = c->layers,
+                     .start = start + rows - 1u, .rows = 1, .n = c->hidden,
+                     .a = last, .b = g->norm_f, .out = norm_out}) ||
         emit(g, ops, max_ops, out_count,
-             (dg_op){.kind = DG_OP_LINEAR, .layer = c->layers, .start = start,
-                     .rows = 1, .k = c->hidden, .n = c->vocab,
-                     .a = norm_out, .b = g->lm_head, .out = head_buf}) ||
+             (dg_op){.kind = DG_OP_LINEAR, .layer = c->layers,
+                     .start = start + rows - 1u, .rows = 1, .k = c->hidden,
+                     .n = c->vocab, .a = norm_out, .b = g->lm_head,
+                     .out = head_buf}) ||
         emit(g, ops, max_ops, out_count,
-             (dg_op){.kind = DG_OP_ARGMAX, .layer = c->layers, .start = start,
-                     .rows = 1, .n = c->vocab, .a = head_buf, .out = g->token}))
+             (dg_op){.kind = DG_OP_ARGMAX, .layer = c->layers,
+                     .start = start + rows - 1u, .rows = 1, .n = c->vocab,
+                     .a = head_buf, .out = g->token}))
       return -1;
   }
   return 0;
