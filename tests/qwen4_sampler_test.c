@@ -1,6 +1,7 @@
 // Exercise the production Qwen4 sampler with host-backed Metal results.
 // Dead stripping removes unused decoder entry points and GPU dependencies.
 #include "../src/decode_loop.c"
+#include "../src/decode_loop_speculate.c"
 #include <assert.h>
 
 static uint16_t logits[VOCAB];

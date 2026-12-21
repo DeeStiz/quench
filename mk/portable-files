@@ -217,6 +217,8 @@ src/qwen35_park.h
 mk/qwen35_park.mk
 src/target_sampling.c
 src/decode_loop.c
+src/decode_loop_internal.h
+src/decode_loop_speculate.c
 src/dflash.c
 src/dspark.c
 src/verify_width.h
