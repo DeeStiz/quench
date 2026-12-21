@@ -54,7 +54,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/provider_policy.c src/model_family.c \
   src/nemotron_h_config.c src/qwen35_config.c src/inkling2_config.c src/gemma4_config.c \
   src/dflash_check.c src/qwen4_config.c src/dspark_check.c src/bind_layout.c \
-  src/scratch_pool.c src/decode_graph.c src/nemotron_h_graph.c src/qwen35_ops.c \
+  src/scratch_pool.c src/decode_graph.c src/decode_build.c src/decode_build_layers.c src/decode_build_draft.c src/nemotron_h_graph.c src/qwen35_ops.c \
   src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \

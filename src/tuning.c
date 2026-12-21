@@ -4,8 +4,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-tune_plan qd_plan;
-
 typedef struct {
   const char *name;
   uint32_t count, groups, rows, threads;

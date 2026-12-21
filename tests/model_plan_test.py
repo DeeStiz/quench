@@ -146,6 +146,72 @@ TENSORS = [("language_model.a.weight", "BF16", [8, 8]),      # 128 B
            ("language_model.d.weight", "BF16", [2])]
 
 
+def qwen4_tensors(config):
+    """Representative full-size Qwen4 tensor headers (matching tests/qwen4_graph_test.c)
+    so the planner can run the real qd_model graph builder."""
+    HIDDEN, STREAMS, VOCAB = 2048, 8192, 248320
+    out = []
+
+    def affine(base, experts, k, n, bits, group):
+        prefix = (experts,) if experts > 1 else ()
+        out.append((f"{base}.weight", "U32", [*prefix, n, k * bits // 32]))
+        out.append((f"{base}.scales", "BF16", [*prefix, n, k // group]))
+        out.append((f"{base}.biases", "BF16", [*prefix, n, k // group]))
+
+    def hyper(base, inject):
+        out.append((f"{base}.hc_norm.weight", "BF16", [STREAMS]))
+        affine(f"{base}.input_mix_weight_down", 1, STREAMS, 256, 8, 64)
+        affine(f"{base}.input_mix_weight_up", 1, 256, STREAMS, 8, 64)
+        if inject:
+            affine(f"{base}.block_inject_weight", 1, STREAMS, 4, 8, 64)
+
+    for i, kind in enumerate(config["text_config"]["layer_types"]):
+        base = f"language_model.model.layers.{i}"
+        hyper(f"{base}.attn_hyper_connection", True)
+        hyper(f"{base}.mlp_hyper_connection", True)
+        if kind == "linear_attention":
+            for name, k, n in (("in_proj_qkv", HIDDEN, 8192), ("in_proj_z", HIDDEN, 4096),
+                               ("in_proj_a", HIDDEN, 32), ("in_proj_b", HIDDEN, 32),
+                               ("out_proj", 4096, HIDDEN)):
+                affine(f"{base}.linear_attn.{name}", 1, k, n, 4, 64)
+            out.append((f"{base}.linear_attn.conv1d.weight", "BF16", [STREAMS, 4]))
+            out.append((f"{base}.linear_attn.A_log", "BF16", [32]))
+            out.append((f"{base}.linear_attn.dt_bias", "BF16", [32]))
+            out.append((f"{base}.linear_attn.norm.weight", "BF16", [128]))
+        else:
+            for name, k, n in (("q_proj", HIDDEN, 8192), ("k_proj", HIDDEN, 512),
+                               ("v_proj", HIDDEN, 512), ("o_proj", 4096, HIDDEN)):
+                affine(f"{base}.self_attn.{name}", 1, k, n, 4, 64)
+            affine(f"{base}.self_attn.indexer.index_qk_proj", 1, HIDDEN, 640, 4, 64)
+            out.append((f"{base}.self_attn.q_norm.weight", "BF16", [256]))
+            out.append((f"{base}.self_attn.k_norm.weight", "BF16", [256]))
+            out.append((f"{base}.self_attn.indexer.k_layernorm.weight", "BF16", [128]))
+            out.append((f"{base}.self_attn.indexer.q_layernorm.weight", "BF16", [128]))
+        out.append((f"{base}.mlp.gate.weight", "BF16", [256, HIDDEN]))
+        affine(f"{base}.mlp.shared_expert_gate", 1, HIDDEN, 1, 8, 64)
+        for shared, bits, group in ((0, 4, 64), (1, 8, 128)):
+            group_name = "shared_expert" if shared else "switch_mlp"
+            experts = 1 if shared else 256
+            for j, part in enumerate(("gate_proj", "up_proj", "down_proj")):
+                affine(f"{base}.mlp.{group_name}.{part}", experts,
+                       512 if j == 2 else HIDDEN, HIDDEN if j == 2 else 512, bits, group)
+
+    hyper("language_model.model.hyper_connection_mixer", False)
+    ple = "language_model.model.layers.1.ple"
+    out.append((f"{ple}.ple_embedding.ngram_embedding.weight_scale", "BF16", [1]))
+    out.append((f"{ple}.conv1d.weight", "BF16", [STREAMS, 4]))
+    affine(f"{ple}.key_proj", 1, HIDDEN, 8192, 8, 64)
+    affine(f"{ple}.value_proj", 1, HIDDEN, HIDDEN, 8, 64)
+    for norm in ("norm_key", "norm_query", "norm_conv"):
+        out.append((f"{ple}.{norm}.weight", "BF16", [STREAMS]))
+    for table, cols in (("language_model.model.embed_tokens", 512),
+                        ("language_model.lm_head", 384)):
+        out.append((f"{table}.weight", "U32", [VOCAB, cols]))
+        out.append((f"{table}.scales", "BF16", [VOCAB, 32]))
+        out.append((f"{table}.biases", "BF16", [VOCAB, 32]))
+    return out
+
+
 class Check(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -694,10 +760,11 @@ class Check(unittest.TestCase):
         self.assertEqual(plan["hardware"]["working_set"], 8 * 2**30 // 3 * 2)
         self.assertEqual(plan["fit"], "fits")
 
-    def qwen4_check(self, name, config, *args):
+    def qwen4_check(self, name, config, *args, full_tensors=True):
         """quench check --mtp 0 of a synthetic Qwen4 checkpoint with the engine's
         config check on, as the engine would open it."""
-        write_model(self.root / name, config, TENSORS)
+        tensors = qwen4_tensors(config) if full_tensors else TENSORS
+        write_model(self.root / name, config, tensors)
         env = {k: v for k, v in os.environ.items() if k != "QUENCH_PLAN_SKIP_ADAPTER_CHECK"}
         r = subprocess.run([RUNNER, "check", str(self.root / name), "--mtp", "0",
                             "--memory-gib", "512", *args, "--json"],
@@ -713,15 +780,53 @@ class Check(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return plan["scratch"]
 
-        for rows, fmt, end, mib in ((2048, "bf16", 32768, 64),
-                                    (2048, "nvfp4", 16384, 32),
-                                    (1024, "bf16", 32768, 32)):
+        # With builder-reported scratch, the banded sparse score buffer reuses
+        # power-of-two pools already allocated by the chunk and tail graphs, so
+        # scratch stays flat across 16K..128K instead of double-counting tiers.
+        bf2048 = scratch(32768, 2048, "bf16")
+        nv2048 = scratch(16384, 2048, "nvfp4")
+        bf1024 = scratch(32768, 1024, "bf16")
+        self.assertGreaterEqual(bf2048, nv2048)
+        self.assertGreater(nv2048, bf1024)
+        for rows, fmt, end, expected in ((2048, "bf16", 32768, bf2048),
+                                         (2048, "nvfp4", 16384, nv2048),
+                                         (1024, "bf16", 32768, bf1024)):
             with self.subTest(rows=rows, fmt=fmt):
-                small = scratch(end // 2, rows, fmt)
-                at_limit = scratch(end, rows, fmt)
-                self.assertEqual(at_limit - small, mib << 20)
-                self.assertEqual(scratch(65536, rows, fmt), at_limit)
-                self.assertEqual(scratch(131072, rows, fmt), at_limit)
+                self.assertEqual(scratch(end // 2, rows, fmt), expected)
+                self.assertEqual(scratch(65536, rows, fmt), expected)
+                self.assertEqual(scratch(131072, rows, fmt), expected)
+        # Request-specific plans must cover decode transitions through prompt+tokens-1.
+        short_gen, r1 = self.qwen4_check(
+            "req-short", qwen4_config(40, "LLLA"),
+            "--capacity", "65536", "--chunk", "2048", "--kv-cache", "bf16",
+            "--prompt", "1", "--tokens", "1")
+        long_gen, r2 = self.qwen4_check(
+            "req-long", qwen4_config(40, "LLLA"),
+            "--capacity", "65536", "--chunk", "2048", "--kv-cache", "bf16",
+            "--prompt", "1", "--tokens", "32768")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertGreater(long_gen["scratch"], short_gen["scratch"])
+
+    def test_qwen4_unrestricted_covers_intermediate_tails(self):
+        # An 8-layer affine LLLA model with no drafter must not allocate extra
+        # scratch for intermediate tail prefills (e.g. 33 rows crossing the
+        # 32 MiB moe_large packed bucket while tile is still 32).
+        for fmt in ("bf16", "nvfp4"):
+            base, r0 = self.qwen4_check(
+                f"tail-base-{fmt}", qwen4_config(8, "LLLA"),
+                "--capacity", "65536", "--chunk", "2048", "--kv-cache", fmt)
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+            for tail in (9, 31, 33, 49, 63, 65, 129, 255, 513, 545, 1025, 1569, 2047):
+                prompt = 65536 - 2048 + tail
+                req, r1 = self.qwen4_check(
+                    f"tail-{fmt}-{tail}", qwen4_config(8, "LLLA"),
+                    "--capacity", "65536", "--chunk", "2048", "--kv-cache", fmt,
+                    "--prompt", str(prompt), "--tokens", "1")
+                self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+                self.assertLessEqual(
+                    req["scratch"], base["scratch"],
+                    f"{fmt} tail={tail} scratch {req['scratch']} > unrestricted {base['scratch']}")
 
     def test_qwen4_mlx_layout(self):
         # Sparse files with representative dimensions. All the source
@@ -776,8 +881,9 @@ class Check(unittest.TestCase):
             self.assertEqual(plan["kv_bytes"], attentions * attention, name)
             self.assertEqual(plan["state"] - base["state"], (linears - 30) * linear, name)
             self.assertEqual(plan["scratch"], base["scratch"], name)
-            self.assertEqual(plan["weights"], base["weights"], name)
             self.assertEqual(plan["per_position"] * 10, base["per_position"] * attentions, name)
+        self.assertGreater(plans["q48"]["weights"], base["weights"])
+        self.assertGreater(base["weights"], plans["q8"]["weights"])
 
     def test_qwen4_refusals_name_the_field(self):
         # The planner runs the engine's own check, so each refusal names the
@@ -806,7 +912,7 @@ class Check(unittest.TestCase):
              "unsupported Qwen4 configuration: ple_layer_ids 4:"),
         )
         for i, (config, message) in enumerate(cases):
-            plan, r = self.qwen4_check(f"bad{i}", config)
+            plan, r = self.qwen4_check(f"bad{i}", config, full_tensors=False)
             self.assertEqual(r.returncode, 3, message + r.stdout + r.stderr)
             self.assertIn(message, r.stdout + r.stderr)
 

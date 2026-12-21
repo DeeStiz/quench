@@ -35,7 +35,7 @@ DEFAULTS = [
     "NemoChonk-95B-A7B-KS33mg-quench:65536:2048:bf16",
 ]
 # Families whose scratch the planner computes, and the bytes a plan may be over.
-POOLED = {"nemotron_h": 0, "qwen3_5": 0, "inkling2_loop": 16 << 20, "mistral_large5": 0}
+POOLED = {"qwen4": 0, "nemotron_h": 0, "qwen3_5": 0, "inkling2_loop": 16 << 20, "mistral_large5": 0}
 
 
 def check(model, *args):
