@@ -74,7 +74,7 @@ Keeping the older families on built-in choices is deliberate. The sweep's candid
 - **Tensor operations.** Fifteen of the 28 stage shaders (`STAGE_AIR`) reference Metal Performance Primitives `matmul2d` (14 with `matmul2d<` declarations plus `kv_attention.metal`). Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Where there is no hardware tensor path it is expected to be slower, by an amount nobody has measured here.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
-- **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-16-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
+- **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
 
 ## Discovery: what the engine uses
 
