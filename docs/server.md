@@ -50,6 +50,9 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
 | `--defer-opencode-background` | off | Let foreground requests pass queued OpenCode titles and checkpoints for a named Glimmer model. See [request queue](#request-queue) |
+| `--preempt`, `--no-preempt` | off | Pause a running text generation at a completed verification block when another client waits on the same model, then resume with identical output IDs (`qd_turn_state`). Background requests yield immediately to foreground arrivals; foreground requests yield after `--preempt-slice-s` |
+| `--preempt-slice-s S` | 0.5 | Minimum run slice in seconds (0.05–60) before a foreground request yields to another client waiting on the same model |
+| `--preempt-max-gib GIB` | 2.0 | Maximum host bytes per paused `qd_turn_state` snapshot (0 for no cap, up to 64 GiB); requests exceeding it continue uninterrupted |
 | `--queue-depth N` | 64 | Chat and model-load requests that may wait for the engine in the [request queue](#request-queue), 0–256. One more is refused with HTTP 429 |
 | `--queue-wait S` | 0 (no limit) | Longest wait in that queue, 0.1–86,400 seconds, before HTTP 503 |
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |

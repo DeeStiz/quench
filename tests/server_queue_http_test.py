@@ -510,6 +510,68 @@ def background_priority(binary, model):
                   and (lengths[1] < lengths[2]) == deferred, server.log())
 
 
+def preemption(binary, model):
+    """A long foreground request yields to a waiting short request from another
+    client after --preempt-slice-s and resumes seamlessly to its full output."""
+    write_model(model)
+    with Server(binary, model, "--preempt", "--preempt-slice-s", "0.05") as server:
+        # 24 tokens * 20 ms = 480 ms (well past 50 ms slice).
+        long_req = Request(server, chat("L" * 10, 24), "long-client")
+        server.until("long request to run", lambda q: q["running"])
+        time.sleep(0.08)
+        short_req = Request(server, chat("S" * 10, 2), "short-client")
+        short_req.join(10)
+        long_req.join(10)
+        check("short request finishes before preempted long request",
+              short_req.done_at and long_req.done_at and short_req.done_at < long_req.done_at,
+              (short_req.done_at, long_req.done_at))
+        check("both replies are complete and exact",
+              short_req.result and short_req.result[0] == 200
+              and short_req.result[2]["choices"][0]["message"]["content"] == "ab"
+              and long_req.result and long_req.result[0] == 200
+              and long_req.result[2]["choices"][0]["message"]["content"] == "abcdefghijklmnopqrstuvwx",
+              (short_req.result, long_req.result))
+        state = server.until("queue to drain after preemption", lambda q: not q["running"] and not q["waiting"])
+        check("queue reports preemption with exact served count",
+              state["preemptions"] >= 1 and state["paused"] == 0 and state["served"] == 2,
+              state)
+        log = server.log()
+        check("stub logged pause and resume",
+              "paused after " in log and "resumes at " in log, log)
+
+        # Streaming long request preempted mid-stream delivers exact concatenation.
+        s_long = server.send(chat("T" * 10, 24, stream=True), agent="long-stream")
+        server.until("streaming long request to run", lambda q: q["running"])
+        time.sleep(0.08)
+        s_short = Request(server, chat("U" * 10, 2), "short-client-2")
+        s_short.join(10)
+        raw = read_all(s_long)
+        payloads, _ = events(raw[len(STREAM_HEAD):])
+        check("streaming reply resumes intact after preemption",
+              s_short.result and s_short.result[0] == 200
+              and raw.startswith(STREAM_HEAD)
+              and payloads[-1] == "[DONE]"
+              and stream_text(payloads) == "abcdefghijklmnopqrstuvwx",
+              (s_short.result, raw[-200:]))
+
+        # Waiter disconnects while paused request is running -> harmlessly completes.
+        # Paused request disconnects while short request holds lane -> dropped cleanly.
+        before = server.queue()
+        d_long = server.send(chat("V" * 10, 30, stream=True), agent="drop-long")
+        server.until("drop-long to run", lambda q: q["running"])
+        time.sleep(0.08)
+        d_short = Request(server, chat("W" * 10, 12), "hold-short")
+        server.until("drop-long to pause", lambda q: q["paused"] == 1, seconds=5)
+        d_long.close()
+        d_short.join(10)
+        state = server.until("queue drained after paused disconnect",
+                             lambda q: not q["running"] and not q["waiting"], seconds=5)
+        check("disconnecting while paused drops cleanly without stalling",
+              d_short.result and d_short.result[0] == 200
+              and state["paused"] == 0 and state["preemptions"] > before["preemptions"],
+              state)
+
+
 def main():
     binary = sys.argv[1]
     Path("build").mkdir(exist_ok=True)
@@ -526,6 +588,7 @@ def main():
         wait_limit(binary, model)
         keep_alive(binary, model)
         background_priority(binary, model)
+        preemption(binary, model)
     if failures:
         raise SystemExit(f"{failures} check(s) failed")
     print("server queue over HTTP: passed")

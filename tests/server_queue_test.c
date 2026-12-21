@@ -573,8 +573,85 @@ static void test_background_gate(void) {
   sq_gate_destroy(&g);
 }
 
+static void test_preemption(void) {
+  sq_queue q;
+  sq_init(&q, 8);
+  uint64_t a1, a2, b1, c1;
+  CHECK(sq_submit(&q, A, "a1", 0.0, &a1) == SQ_RUN);
+  sq_set_model(&q, a1, 1);
+  // No waiter -> never yield.
+  CHECK(!sq_should_yield(&q, a1, 10.0, 0.5));
+  // Same-client waiter (SQ_HELD) -> never yield.
+  CHECK(sq_submit(&q, A, "a2", 0.1, &a2) == SQ_WAIT);
+  CHECK(!sq_should_yield(&q, a1, 10.0, 0.5));
+  // Other-client waiter on same model -> wait until min_slice_s.
+  CHECK(sq_submit(&q, B, "b1", 0.2, &b1) == SQ_WAIT);
+  CHECK(!sq_should_yield(&q, a1, 0.4, 0.5));
+  CHECK(sq_should_yield(&q, a1, 0.5, 0.5));
+  // Different model waiter -> do not preempt.
+  sq_set_model(&q, a1, 1);
+  q.waiting[1].model_key = 2;
+  CHECK(!sq_should_yield(&q, a1, 10.0, 0.5));
+  q.waiting[1].model_key = 1;
+  // Yield hands lane to B without double-counting served; A resumes before A's held a2.
+  CHECK(sq_yield(&q, a1, 0.5) == SQ_WAIT);
+  CHECK(sq_running(&q, b1) && q.preemptions == 1 && q.served == 2);
+  // C arrives while A is paused and B is running.
+  CHECK(sq_submit(&q, C, "c1", 0.6, &c1) == SQ_WAIT);
+  // B finishes -> paused A resumes before C and A's held a2.
+  CHECK(sq_finish(&q, 0.7) == a1);
+  CHECK(sq_running(&q, a1) && q.served == 2);
+  CHECK(sq_finish(&q, 1.0) == c1);
+  CHECK(sq_finish(&q, 1.1) == a2);
+  CHECK(sq_finish(&q, 1.2) == 0 && q.served == 4);
+
+  // Background request yields immediately to foreground waiter.
+  sq_init(&q, 8);
+  uint64_t bg, fg;
+  CHECK(sq_defer(&q, A, "bg", 0.0, &bg) == SQ_WAIT);
+  CHECK(sq_poll(&q, 0.4) == bg && sq_running(&q, bg));
+  CHECK(sq_submit(&q, B, "fg", 0.41, &fg) == SQ_WAIT);
+  CHECK(sq_should_yield(&q, bg, 0.41, 5.0));
+  CHECK(sq_yield(&q, bg, 0.41) == SQ_WAIT);
+  CHECK(sq_running(&q, fg) && q.preemptions == 1);
+  CHECK(sq_finish(&q, 0.5) == 0); // idle grace holds paused bg briefly
+  CHECK(sq_poll(&q, 0.9) == bg && q.served == 2);
+  CHECK(sq_finish(&q, 1.0) == 0);
+
+  // Foreground request never yields to background waiter.
+  sq_init(&q, 8);
+  CHECK(sq_submit(&q, A, "fg", 0.0, &fg) == SQ_RUN);
+  CHECK(sq_defer(&q, B, "bg", 0.1, &bg) == SQ_WAIT);
+  CHECK(!sq_should_yield(&q, fg, 10.0, 0.0));
+  CHECK(sq_finish(&q, 10.0) == 0);
+
+  // Gate yield / resume + disconnect while paused.
+  sq_gate g;
+  CHECK(!sq_gate_init(&g, 4));
+  sq_wait hw = {.client = A, .model_key = 1, .label = "a"};
+  sq_pass hp;
+  CHECK(sq_gate_enter(&g, &hw, &hp) == SQ_RUN);
+  CHECK(sq_gate_should_yield(&g, hp.ticket, 0.0) == 0);
+  fake_client waiter = {.gate = &g, .client = B, .name = 9};
+  order_count = 0;
+  pthread_t tb;
+  CHECK(!pthread_create(&tb, NULL, fake_request, &waiter));
+  until_waiting(&g, 1);
+  CHECK(sq_gate_should_yield(&g, hp.ticket, 0.0) == 1);
+  sq_pass yp;
+  CHECK(sq_gate_yield(&g, &hw, hp.ticket, &yp) == SQ_RUN);
+  CHECK(!pthread_join(tb, NULL));
+  CHECK(waiter.result == SQ_RUN && order_count == 1 && order[0] == 9);
+  sq_gate_leave(&g);
+  sq_stats st;
+  sq_gate_stats(&g, &st);
+  CHECK(st.preemptions == 1 && st.paused == 0 && st.served == 2 && !st.running);
+  sq_gate_destroy(&g);
+}
+
 int main(void) {
   test_background();
+  test_preemption();
   test_fifo();
   test_round_robin();
   test_ahead_matches_service(0);

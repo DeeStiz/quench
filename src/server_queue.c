@@ -34,12 +34,16 @@ static void start_turn(sq_queue *q) {
   }
 }
 
-static sq_result submit(sq_queue *q, uint64_t client, const char *label,
-                        double now, uint64_t *ticket, unsigned yields) {
+static sq_result submit(sq_queue *q, uint64_t client, uint64_t model_key,
+                        const char *label, double now, uint64_t *ticket,
+                        unsigned yields) {
   *ticket = 0;
   // An idle queue can contain only requests in the grace interval.
   if (!q->running.ticket && (!yields || !q->max_waiting)) {
-    q->running = (sq_request){.ticket = ++q->next_ticket, .client = client, .since = now};
+    q->running = (sq_request){.ticket = ++q->next_ticket,
+                              .client = client,
+                              .model_key = model_key,
+                              .since = now};
     set_label(&q->running, label);
     start_turn(q);
     *ticket = q->running.ticket;
@@ -62,7 +66,11 @@ static sq_result submit(sq_queue *q, uint64_t client, const char *label,
   if (!q->running.ticket && !q->waiting_count)
     q->idle_until = now + idle_grace;
   sq_request *r = &q->waiting[q->waiting_count++];
-  *r = (sq_request){.ticket = ++q->next_ticket, .client = client, .turn = turn, .since = now};
+  *r = (sq_request){.ticket = ++q->next_ticket,
+                    .client = client,
+                    .model_key = model_key,
+                    .turn = turn,
+                    .since = now};
   r->yields = yields;
   set_label(r, label);
   *ticket = r->ticket;
@@ -71,12 +79,12 @@ static sq_result submit(sq_queue *q, uint64_t client, const char *label,
 
 sq_result sq_submit(sq_queue *q, uint64_t client, const char *label,
                     double now, uint64_t *ticket) {
-  return submit(q, client, label, now, ticket, 0);
+  return submit(q, client, 0, label, now, ticket, 0);
 }
 
 sq_result sq_defer(sq_queue *q, uint64_t client, const char *label,
                    double now, uint64_t *ticket) {
-  return submit(q, client, label, now, ticket, BACKGROUND_YIELDS);
+  return submit(q, client, 0, label, now, ticket, BACKGROUND_YIELDS);
 }
 
 int sq_running(const sq_queue *q, uint64_t ticket) {
@@ -171,6 +179,8 @@ uint64_t sq_poll(sq_queue *q, double now) {
   if (pick < 0 || (q->waiting[pick].yields && now < q->idle_until))
     return 0;
   q->running = q->waiting[pick];
+  int resumed = q->running.paused;
+  q->running.paused = 0;
   remove_at(q, (uint32_t)pick);
   double waited = now - q->running.since;
   q->last_wait_s = waited > 0 ? waited : 0;
@@ -178,9 +188,48 @@ uint64_t sq_poll(sq_queue *q, double now) {
     q->longest_wait_s = q->last_wait_s;
   q->running.since = now;
   q->running.turn = 0;
-  ++q->served;
+  if (!resumed)
+    ++q->served;
   start_turn(q);
   return q->running.ticket;
+}
+
+int sq_should_yield(const sq_queue *q, uint64_t ticket, double now,
+                    double min_slice_s) {
+  if (!ticket || q->running.ticket != ticket || q->waiting_count >= SQ_MAX_WAITING)
+    return 0;
+  int pick = next_index(q);
+  if (pick < 0)
+    return 0;
+  const sq_request *w = &q->waiting[pick];
+  if (w->turn == SQ_HELD)
+    return 0;
+  if (w->model_key && q->running.model_key && w->model_key != q->running.model_key)
+    return 0;
+  if (!q->running.yields && w->yields)
+    return 0;
+  if (q->running.yields && !w->yields)
+    return 1;
+  return min_slice_s >= 0 && (now - q->running.since) >= min_slice_s;
+}
+
+sq_result sq_yield(sq_queue *q, uint64_t ticket, double now) {
+  if (!ticket || q->running.ticket != ticket || q->waiting_count >= SQ_MAX_WAITING)
+    return SQ_RUN;
+  sq_request y = q->running;
+  y.paused = 1;
+  y.since = now;
+  y.turn = ++q->next_turn;
+  q->waiting[q->waiting_count++] = y;
+  ++q->preemptions;
+  q->running = (sq_request){0};
+  sq_poll(q, now);
+  return SQ_WAIT;
+}
+
+void sq_set_model(sq_queue *q, uint64_t ticket, uint64_t model_key) {
+  if (ticket && q->running.ticket == ticket)
+    q->running.model_key = model_key;
 }
 
 uint64_t sq_skip(sq_queue *q, double now) {
@@ -300,27 +349,12 @@ static void describe(const sq_queue *q, double start, double now, sq_pass *pass)
   snprintf(pass->running, sizeof pass->running, "%s", q->running.label);
 }
 
-sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
-  sq_pass local;
-  if (!pass)
-    pass = &local;
-  memset(pass, 0, sizeof *pass);
+static sq_result wait_for_turn(sq_gate *g, const sq_wait *w, uint64_t ticket,
+                               double start, double now, double max_wait_s,
+                               sq_pass *pass) {
+  sq_result r = SQ_WAIT;
   double poll_s = w->poll_s > 0 ? w->poll_s : 0.1;
-  pthread_mutex_lock(&g->mu);
-  double start = mono_now(), now = start, counted = -1;
-  uint64_t ticket;
-  // A very short queue timeout cannot absorb the grace interval, even
-  // on an idle server. Preserve ordinary scheduling for that configuration.
-  // Compare in milliseconds so the 0.45 s boundary includes one 0.1 s poll.
-  int defer = w->background &&
-              (w->max_wait_s <= 0 || 1000 * w->max_wait_s > 1000 * idle_grace + 1000 * poll_s);
-  sq_result r = defer
-      ? sq_defer(&g->q, w->client, w->label, now, &ticket)
-      : sq_submit(&g->q, w->client, w->label, now, &ticket);
-  if (r == SQ_FULL) {
-    pass->waiting = g->q.waiting_count;
-    pass->retry_after_s = sq_retry_after(&g->q);
-  }
+  double counted = -1;
   while (r == SQ_WAIT) {
     // The tick runs without the lock: once queued, about every poll_s, and
     // once more with the lane in hand, so a client that left while waiting
@@ -349,7 +383,7 @@ sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
       }
       continue; // a turn that came during the tick gets its own tick
     }
-    double left = w->max_wait_s > 0 ? w->max_wait_s - (now - start) : poll_s;
+    double left = max_wait_s > 0 ? max_wait_s - (now - start) : poll_s;
     if (gone || left <= 0) {
       r = gone ? SQ_GONE : SQ_TIMEOUT;
       sq_abandon(&g->q, ticket, r);
@@ -365,8 +399,67 @@ sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
     now = mono_now();
   }
   pass->wait_s = now - start;
+  return r;
+}
+
+sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass) {
+  sq_pass local;
+  if (!pass)
+    pass = &local;
+  memset(pass, 0, sizeof *pass);
+  double poll_s = w->poll_s > 0 ? w->poll_s : 0.1;
+  pthread_mutex_lock(&g->mu);
+  double start = mono_now(), now = start;
+  uint64_t ticket;
+  // A very short queue timeout cannot absorb the grace interval, even
+  // on an idle server. Preserve ordinary scheduling for that configuration.
+  // Compare in milliseconds so the 0.45 s boundary includes one 0.1 s poll.
+  int defer = w->background &&
+              (w->max_wait_s <= 0 || 1000 * w->max_wait_s > 1000 * idle_grace + 1000 * poll_s);
+  sq_result r = submit(&g->q, w->client, w->model_key, w->label, now, &ticket,
+                       defer ? BACKGROUND_YIELDS : 0);
+  pass->ticket = ticket;
+  if (r == SQ_FULL) {
+    pass->waiting = g->q.waiting_count;
+    pass->retry_after_s = sq_retry_after(&g->q);
+    pass->wait_s = now - start;
+  } else if (r == SQ_WAIT) {
+    r = wait_for_turn(g, w, ticket, start, now, w->max_wait_s, pass);
+  }
   pthread_mutex_unlock(&g->mu);
   return r;
+}
+
+int sq_gate_should_yield(sq_gate *g, uint64_t ticket, double min_slice_s) {
+  pthread_mutex_lock(&g->mu);
+  int yes = sq_should_yield(&g->q, ticket, mono_now(), min_slice_s);
+  pthread_mutex_unlock(&g->mu);
+  return yes;
+}
+
+sq_result sq_gate_yield(sq_gate *g, const sq_wait *w, uint64_t ticket,
+                        sq_pass *pass) {
+  sq_pass local;
+  if (!pass)
+    pass = &local;
+  memset(pass, 0, sizeof *pass);
+  pass->ticket = ticket;
+  pthread_mutex_lock(&g->mu);
+  double start = mono_now();
+  sq_result r = sq_yield(&g->q, ticket, start);
+  if (r == SQ_WAIT) {
+    pthread_cond_broadcast(&g->cv);
+    // Never time out an already-started request while paused (only disconnect).
+    r = wait_for_turn(g, w, ticket, start, start, 0, pass);
+  }
+  pthread_mutex_unlock(&g->mu);
+  return r;
+}
+
+void sq_gate_set_model(sq_gate *g, uint64_t ticket, uint64_t model_key) {
+  pthread_mutex_lock(&g->mu);
+  sq_set_model(&g->q, ticket, model_key);
+  pthread_mutex_unlock(&g->mu);
 }
 
 void sq_gate_leave(sq_gate *g) {
@@ -380,15 +473,20 @@ void sq_gate_stats(sq_gate *g, sq_stats *out) {
   pthread_mutex_lock(&g->mu);
   const sq_queue *q = &g->q;
   double now = mono_now();
+  uint32_t paused = 0;
+  for (uint32_t i = 0; i < q->waiting_count; ++i)
+    paused += q->waiting[i].paused != 0;
   *out = (sq_stats){.running = q->running.ticket != 0,
                     .running_s = q->running.ticket ? now - q->running.since : 0,
                     .waiting = q->waiting_count,
+                    .paused = paused,
                     .clients = sq_clients(q),
                     .max_waiting = q->max_waiting,
                     .served = q->served,
                     .rejected = q->rejected,
                     .timed_out = q->timed_out,
                     .cancelled = q->cancelled,
+                    .preemptions = q->preemptions,
                     .last_wait_s = q->last_wait_s,
                     .longest_wait_s = q->longest_wait_s,
                     .service_s = q->service_s};
