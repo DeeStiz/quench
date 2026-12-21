@@ -484,29 +484,3 @@ int qd_build_dflash_block(qd_model *m, const qd_dflash_block *b, qd_op *ops,
   *count = m->op_count;
   return 0;
 }
-
-double qd_submit(const qd_op *ops, uint32_t count) {
-  uint8_t *plan = malloc(count ? count : 1);
-  if (!plan || qd_plan_ops(ops, count, plan)) {
-    free(plan);
-    return -1;
-  }
-  double seconds = -1;
-  uint32_t i = 0;
-  for (; i < count; ++i) {
-    const qd_signature *sig = qd_lookup(ops[i].kernel);
-    if (!sig || sig->count != ops[i].count)
-      break;
-    uint32_t reads = ((1u << ops[i].count) - 1) & ~(uint32_t)sig->writes;
-    if (stage_op_with_read_mask(ops[i].kernel, ops[i].buffers, ops[i].count,
-                                ops[i].params, ops[i].groups[0],
-                                ops[i].groups[1], ops[i].groups[2],
-                                ops[i].width, reads))
-      break;
-  }
-  if (i == count)
-    seconds = stage_run_mask(0, count, plan);
-  stage_truncate_ops(0);
-  free(plan);
-  return seconds;
-}

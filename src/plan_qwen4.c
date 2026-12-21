@@ -19,6 +19,10 @@
 enum { VOCAB = Q4_VOCAB_IDS };
 
 static int contains(const char *s, const char *part) { return strstr(s, part) != NULL; }
+static int ends_with(const char *s, const char *suffix) {
+  size_t n = strlen(s), k = strlen(suffix);
+  return n >= k && !strcmp(s + n - k, suffix);
+}
 
 // checkpoint_bind.c mark_quantized for one tensor: trellis words, or the
 // weight, scales or biases of a group whose X.scales and X.weight exist.
@@ -174,6 +178,324 @@ static uint64_t size_class(uint64_t bytes) {
   return c;
 }
 
+typedef struct {
+  uint32_t next;
+  const char *arch;
+} q4_plan_stage;
+
+static int plan_buffer(void *ctx, size_t bytes) {
+  (void)bytes;
+  q4_plan_stage *st = ctx;
+  return st->next < 1u << 24 ? (int)st->next++ : -1;
+}
+
+static void *plan_data(void *ctx, unsigned index) {
+  q4_plan_stage *st = ctx;
+  static uint8_t page[16384];
+  return index && index < st->next ? page : NULL;
+}
+
+static const void *plan_mapped(void *ctx, unsigned index) {
+  return plan_data(ctx, index);
+}
+
+static int plan_seal(void *ctx, unsigned index) {
+  q4_plan_stage *st = ctx;
+  return index && index < st->next ? 0 : -1;
+}
+
+static const char *plan_arch(void *ctx) {
+  return ((q4_plan_stage *)ctx)->arch;
+}
+
+static int plan_bind_tensor(qd_model *m, q4_plan_stage *st, const char *name,
+                            uint64_t bytes, uint32_t remainder) {
+  int h = plan_buffer(st, (size_t)bytes);
+  return h < 0 ? -1 : qd_bind_weight(m, name, (uint32_t)h, bytes, remainder);
+}
+
+// Compute exact graph scratch by running the real Qwen4 graph builder
+// (src/decode_build*.c) on a counting hook backend. Returns 1 if the
+// checkpoint headers do not bind (only allowed to fall back under
+// QUENCH_PLAN_SKIP_ADAPTER_CHECK for incomplete synthetic test fixtures).
+static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
+                           uint64_t *out, char *error, size_t size) {
+  qwen4_config cfg;
+  if (qwen4_config_read(s->directory, &cfg, error, size))
+    return 1;
+  uint32_t eff_chunk = o->chunk < o->capacity ? o->chunk : o->capacity;
+  int batch = (o->depth && o->batch_verify) || o->dflash_dir != NULL;
+  q4_plan_stage st = {.next = 1, .arch = "applegpu_g17s"};
+  qd_stage_hooks hooks = {
+      .ctx = &st,
+      .buffer = plan_buffer,
+      .data = plan_data,
+      .mapped_data = plan_mapped,
+      .seal_buffer = plan_seal,
+      .architecture = plan_arch,
+  };
+  qd_model *m =
+      qd_model_new_hooks(o->capacity, cfg.layers, cfg.kinds, cfg.ple_layer, &hooks);
+  if (!m) {
+    snprintf(error, size, "cannot create Qwen4 planner graph");
+    return -1;
+  }
+  int mlx = 0, scale = 0, rc = 0;
+  for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n && !rc; ++i) {
+    const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
+    if (t->component != QD_BACKBONE && !(o->depth && t->component == QD_MTP))
+      continue;
+    char renamed[320];
+    const char *name = t->name;
+    if (t->component == QD_BACKBONE && qd_mlx_name(name)) {
+      mlx = 1;
+      scale |= contains(name, ".ple_embedding.ngram_embedding.weight_scale");
+      snprintf(renamed, sizeof renamed, "language_model.%s", name);
+      name = renamed;
+      qd_mlx_copy copy;
+      int conv = qd_mlx_layout(t->name, t->dtype, t->rank, t->rows, t->bytes, &copy);
+      if (conv < 0) {
+        rc = -1;
+        break;
+      }
+      if (conv) {
+        uint64_t bytes = copy.rows * copy.row_bytes;
+        rc = plan_bind_tensor(m, &st, name, bytes, 0);
+        if (!rc && copy.inject) {
+          const char *at = strstr(name, "input_mix_weight_down.");
+          if (at) {
+            char other[360];
+            snprintf(other, sizeof other, "%.*sblock_inject_weight%s",
+                     (int)(at - name), name, strrchr(name, '.'));
+            rc = plan_bind_tensor(m, &st, other, copy.inject * copy.row_bytes, 0);
+          }
+        }
+        continue;
+      }
+    }
+    uint64_t bytes = t->bytes;
+    uint32_t remainder = (uint32_t)(t->offset % 16);
+    if ((contains(name, ".linear_attn.in_proj_a.weight") ||
+         contains(name, ".linear_attn.in_proj_b.weight")) &&
+        t->dtype == QD_TYPE_U32 && t->rows == 32 && t->columns == 384) {
+      bytes = 32u * Q4_HIDDEN;
+      remainder = 0;
+    }
+    if (remainder && !quantized_group(s->checkpoint, t->name))
+      remainder = 0; // binder copies unaligned non-quantized tensors
+    rc = plan_bind_tensor(m, &st, name, bytes, remainder);
+    if (!rc && contains(name, ".self_attn.indexer.index_qk_proj.") &&
+        (ends_with(name, ".weight") || ends_with(name, ".scales") ||
+         ends_with(name, ".biases")) &&
+        t->rows >= 640 && t->bytes % t->rows == 0) {
+      char sliced[360];
+      snprintf(sliced, sizeof sliced, "%s[512:640]", name);
+      uint64_t width = t->bytes / t->rows;
+      uint32_t slice_rem = (uint32_t)((remainder + 512u * width) % 16);
+      rc = plan_bind_tensor(m, &st, sliced, 128u * width, slice_rem);
+    }
+    if (!rc && contains(name, ".mlp.shared_expert.down_proj.") &&
+        t->offset % 16 && quantized_group(s->checkpoint, t->name)) {
+      char aligned[360];
+      snprintf(aligned, sizeof aligned, "%s@aligned", name);
+      rc = plan_bind_tensor(m, &st, aligned, bytes, 0);
+    }
+  }
+  if (!rc && mlx && !scale) {
+    char sname[160];
+    snprintf(sname, sizeof sname,
+             "language_model.model.layers.%u.ple.ple_embedding.ngram_embedding.weight_scale",
+             cfg.ple_layer);
+    rc = plan_bind_tensor(m, &st, sname, 2, 0);
+  }
+  if (!rc && o->dflash_dir) {
+    qd_dflash_info draft;
+    if (qd_dflash_read_config(o->dflash_dir, &draft, error, size)) {
+      qd_model_free(m);
+      return -1;
+    }
+    char path[4096];
+    snprintf(path, sizeof path, "%s/model.safetensors", o->dflash_dir);
+    qd_plan_tensor *dt = NULL;
+    uint32_t dn = 0;
+    if (qd_plan_read_safetensors(path, &dt, &dn, error, size)) {
+      qd_model_free(m);
+      return -1;
+    }
+    for (uint32_t i = 0; i < dn && !rc; ++i) {
+      const char *raw =
+          !strncmp(dt[i].name, "model.", 6) ? dt[i].name + 6 : dt[i].name;
+      if (!strcmp(raw, "candidate_selector.predecessor_codebook") ||
+          !strcmp(raw, "candidate_selector.successor_codebook"))
+        continue;
+      char dname[320];
+      snprintf(dname, sizeof dname, "dflash.%s", raw);
+      rc = plan_bind_tensor(m, &st, dname, dt[i].bytes, 0);
+    }
+    qd_plan_free_tensors(dt, dn);
+    if (!rc)
+      qd_model_dflash(m, draft.mask_token_id, draft.tap_layers);
+  }
+  if (rc || qd_model_max_rows(m, eff_chunk)) {
+    snprintf(error, size, "%s", qd_error(m)[0] ? qd_error(m) : "bind failed");
+    qd_model_free(m);
+    return 1;
+  }
+  qd_model_long_attention(m, 32, 1);
+  qd_model_fast_decode(m, 1);
+  if (o->nvfp4)
+    qd_model_quant_kv(m, 1);
+  if (batch)
+    qd_model_deferred_delta(m, 1);
+  qd_model_own_state(m, batch);
+  if (qd_prepare(m)) {
+    snprintf(error, size, "%s", qd_error(m));
+    qd_model_free(m);
+    return 1;
+  }
+  qd_op *ops = malloc((size_t)QD_MAX_OPS * sizeof *ops);
+  if (!ops) {
+    qd_model_free(m);
+    snprintf(error, size, "out of memory");
+    return -1;
+  }
+  uint32_t count = 0, starts[8], segments = 0;
+  // Prefill chunks: exact prompt chunks when --prompt is given, otherwise
+  // position 0, each sparse score size-class transition, and the final chunk.
+  if (o->prompt) {
+    for (uint32_t at = 0; !rc && at < o->prompt; at += eff_chunk) {
+      uint32_t rows = o->prompt - at < eff_chunk ? o->prompt - at : eff_chunk;
+      rc = qd_build_prefill_chunk(m, at, 0, rows, o->prompt - at - rows, ops,
+                                  QD_MAX_OPS, &count);
+    }
+  } else {
+    uint64_t seen_cls = 0;
+    uint32_t band_cap = qd_index_band_bytes(eff_chunk, o->nvfp4);
+    for (uint32_t at = 0; !rc && at < o->capacity; at += eff_chunk) {
+      uint32_t rows = o->capacity - at < eff_chunk ? o->capacity - at : eff_chunk;
+      uint64_t blocks = qd_round_up(((uint64_t)at + rows + 3) / 4, 32);
+      uint64_t cls = size_class((uint64_t)rows * blocks * 4);
+      if (cls > band_cap)
+        cls = band_cap;
+      int boundary = (at + rows == 32768);
+      int last = at + rows >= o->capacity;
+      if (at == 0 || cls != seen_cls || boundary || last) {
+        rc = qd_build_prefill_chunk(m, at, 0, rows, o->capacity - at - rows, ops,
+                                    QD_MAX_OPS, &count);
+        seen_cls = cls;
+      }
+    }
+    // Small tail chunks (e.g. prompt % chunk == 4) take a distinct non-verify
+    // path inside qd_build_prefill_chunk.
+    if (!rc && o->capacity > eff_chunk) {
+      static const uint32_t tails[] = {4, 32, 64, 256};
+      for (size_t i = 0; i < sizeof tails / sizeof *tails && !rc; ++i) {
+        if (tails[i] < eff_chunk && tails[i] < o->capacity) {
+          uint32_t at = o->capacity - tails[i];
+          rc = qd_build_prefill_chunk(m, at, 0, tails[i], 0, ops, QD_MAX_OPS,
+                                      &count);
+        }
+      }
+    }
+  }
+  // Decode / verify steps at dense and (if reachable) sparse positions.
+  uint32_t max_pos = o->capacity > QD_VERIFY_ROWS ? o->capacity - QD_VERIFY_ROWS : 0;
+  uint32_t pos_list[2] = {0, 0}, npos = 0;
+  if (o->prompt) {
+    pos_list[npos++] = o->prompt < max_pos ? o->prompt : max_pos;
+  } else {
+    pos_list[npos++] = max_pos > 1024 ? 1024 : max_pos;
+    if (o->capacity > 2052 && max_pos > pos_list[0])
+      pos_list[npos++] = max_pos;
+  }
+  for (uint32_t p = 0; p < npos && !rc; ++p) {
+    uint32_t pos = pos_list[p];
+    if (batch) {
+      for (uint32_t rows = 1; rows <= QD_VERIFY_ROWS && !rc; ++rows) {
+        if (pos + rows > o->capacity)
+          break;
+        qd_model_pending_delta(m, rows > 1 ? rows - 1 : 0);
+        rc = qd_build_verify_rows(m, pos, 0, rows, ops, QD_MAX_OPS, &count);
+      }
+      qd_model_pending_delta(m, 0);
+      if (!rc)
+        rc = qd_build_restore(m, pos, 0, 1, ops, QD_MAX_OPS, &count);
+    } else {
+      rc = qd_build(m, pos < o->capacity ? pos : o->capacity - 1, 0, ops,
+                    QD_MAX_OPS, &count);
+    }
+  }
+  if (!rc && o->depth) {
+    if (eff_chunk > 8)
+      rc = qd_build_prime(m, 0, eff_chunk, 0, ops, QD_MAX_OPS, &count);
+    if (!rc) {
+      qd_block b = {.restore_count = 1,
+                    .restore_position = pos_list[0],
+                    .flush_delta = 1,
+                    .fold_rows = 1,
+                    .fold_offset = pos_list[0],
+                    .predicts = o->depth,
+                    .predict_offset = pos_list[0] + 1,
+                    .vocab_limit = 32768};
+      rc = qd_build_block(m, &b, ops, QD_MAX_OPS, &count, starts, &segments);
+    }
+  }
+  if (!rc && o->dflash_dir) {
+    rc = qd_build_dflash_commit(m, 0, eff_chunk, ops, QD_MAX_OPS, &count);
+    if (!rc) {
+      qd_dflash_block db = {.restore_count = 1,
+                            .restore_position = pos_list[0],
+                            .flush_delta = 1,
+                            .commit_rows = 1,
+                            .commit_position = pos_list[0],
+                            .draft_prefix = pos_list[0],
+                            .do_draft = 1};
+      rc = qd_build_dflash_block(m, &db, ops, QD_MAX_OPS, &count, starts,
+                                 &segments);
+    }
+  }
+  free(ops);
+  if (rc) {
+    snprintf(error, size, "%s", qd_error(m)[0] ? qd_error(m) : "graph build failed");
+    qd_model_free(m);
+    return -1;
+  }
+  *out = qd_model_scratch_bytes(m);
+  qd_model_free(m);
+  return 0;
+}
+
+static uint64_t fitted_scratch(const qd_plan_source *s,
+                               const qd_plan_settings *o, uint64_t c,
+                               uint64_t k) {
+  int trellis = 0;
+  for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n && !trellis; ++i)
+    trellis = strstr(qd_checkpoint_tensor(s->checkpoint, i)->name, ".tq_words") != NULL;
+  static const double rows_at[] = {43, 512, 2048},
+                      bytes_at[] = {241975296.0, 294207488.0, 850739200.0};
+  double scratch = bytes_at[0];
+  for (int i = 1; i < 3; ++i)
+    if ((double)k > rows_at[i - 1])
+      scratch = bytes_at[i - 1] + (bytes_at[i] - bytes_at[i - 1]) *
+                                      ((double)k - rows_at[i - 1]) / (rows_at[i] - rows_at[i - 1]);
+  if ((double)k > rows_at[2])
+    scratch = bytes_at[2];
+  if (o->nvfp4)
+    scratch -= 67108864.0 * (double)k / 2048.0;
+  if (o->dflash_dir)
+    scratch -= 1441792.0 * (double)k / 2048.0;
+  if (trellis)
+    scratch *= 1.4398;
+  uint64_t base = size_class(k * 1024 * 4);
+  uint64_t top = size_class(k * qd_round_up((c + 3) / 4, 32) * 4);
+  uint64_t limit = qd_index_band_bytes(o->chunk, o->nvfp4);
+  if (top > limit)
+    top = limit;
+  for (uint64_t pool = base * 2; pool <= top; pool *= 2)
+    scratch += (double)pool;
+  return (uint64_t)scratch;
+}
+
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory_plan *p,
                    char *error, size_t size) {
   const json_t *types = json_object_get(s->text, "layer_types");
@@ -215,44 +537,19 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   state += 4u << 20; // constant slabs and small buffers (measured residual)
   p->state = state;
 
-  // Graph scratch, fitted to measured allocations (docs/memory-planning.md):
-  // affine checkpoints at chunks 512 and 2048; trellis words keep FP32
-  // intermediates for every routed projection.
-  int trellis = 0;
-  for (uint32_t i = 0, n = qd_checkpoint_count(s->checkpoint); i < n && !trellis; ++i)
-    trellis = strstr(qd_checkpoint_tensor(s->checkpoint, i)->name, ".tq_words") != NULL;
-  // Pools round to powers of two, so small chunks keep a floor: measured
-  // 241,975,296 bytes at 43 rows, 294,207,488 at 512 and 850,739,200 at
-  // 2,048 (BF16 KV, MTP), interpolated between and held below 43 rows.
-  static const double rows_at[] = {43, 512, 2048},
-                      bytes_at[] = {241975296.0, 294207488.0, 850739200.0};
-  double scratch = bytes_at[0];
-  for (int i = 1; i < 3; ++i)
-    if ((double)k > rows_at[i - 1])
-      scratch = bytes_at[i - 1] + (bytes_at[i] - bytes_at[i - 1]) *
-                                      ((double)k - rows_at[i - 1]) / (rows_at[i] - rows_at[i - 1]);
-  if ((double)k > rows_at[2])
-    scratch = bytes_at[2];
-  // NVFP4 KV and DFlash2 save this much at 2,048 rows (one point each);
-  // scale the saving down with the chunk rather than claim it unmeasured.
-  if (o->nvfp4)
-    scratch -= 67108864.0 * (double)k / 2048.0;
-  if (o->dflash_dir)
-    scratch -= 1441792.0 * (double)k / 2048.0;
-  if (trellis) // oQ3h and oQ4h at 2,048 rows
-    scratch *= 1.4398;
-  // Sparse prefill's combined buffer takes a new power-of-two pool each time
-  // the filled positions pass a size class (measured up to 4,096 positions).
-  uint64_t base = size_class(k * 1024 * 4);
-  uint64_t top = size_class(k * qd_round_up((c + 3) / 4, 32) * 4);
-  // The fast path reuses one score buffer across bands throughout a chunk.
-  uint64_t limit = qd_index_band_bytes(o->chunk, o->nvfp4);
-  if (top > limit)
-    top = limit;
-  for (uint64_t pool = base * 2; pool <= top; pool *= 2)
-    scratch += (double)pool;
-  p->scratch = (uint64_t)scratch;
-  return 0;
+  uint64_t built = 0;
+  char berr[256] = "";
+  int st = builder_scratch(s, o, &built, berr, sizeof berr);
+  if (!st) {
+    p->scratch = built;
+    return 0;
+  }
+  if (st > 0 && getenv("QUENCH_PLAN_SKIP_ADAPTER_CHECK")) {
+    p->scratch = fitted_scratch(s, o, c, k);
+    return 0;
+  }
+  snprintf(error, size, "%s: %s", s->directory, berr[0] ? berr : "scratch plan failed");
+  return -1;
 }
 
 // The engine's config.json checks (src/qwen4_config.c). The scratch fit above

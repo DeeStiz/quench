@@ -96,7 +96,7 @@ uint32_t qd_db_alloc(qd_model *m, uint64_t size) {
            (double)m->scratch_limit / (1u << 30));
       return 0;
     }
-    int handle = stage_buffer(size);
+    int handle = m->hooks.buffer(m->hooks.ctx, size);
     if (handle < 0) {
       qd_db_fail(m, "Metal buffer of %llu bytes", (unsigned long long)size);
       return 0;

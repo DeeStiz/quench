@@ -3,6 +3,8 @@
 // tools/native_stages.py, tools/native_ple.py, tools/native_vocabulary.py).
 #include "decode_build_internal.h"
 
+tune_plan qd_plan;
+
 int qd_db_fail(qd_model *m, const char *format, ...) {
   va_list args;
   va_start(args, format);
@@ -24,19 +26,35 @@ static binding *slot(qd_model *m, const char *name) {
       return &m->table[i];
 }
 
-qd_model *qd_model_new(uint32_t capacity, uint32_t layers, const uint8_t *kinds,
-                       uint32_t ple_layer) {
+qd_model *qd_model_new_hooks(uint32_t capacity, uint32_t layers,
+                             const uint8_t *kinds, uint32_t ple_layer,
+                             const qd_stage_hooks *hooks) {
   if (!capacity || capacity > QD_POSITION_LIMIT || !layers ||
-      layers > MAX_LAYERS || ple_layer >= layers)
+      layers > MAX_LAYERS || ple_layer >= layers || !hooks || !hooks->buffer ||
+      !hooks->data || !hooks->architecture)
     return NULL;
   qd_model *m = calloc(1, sizeof *m);
   if (!m)
     return NULL;
+  m->hooks = *hooks;
   m->capacity = capacity;
   m->layers = layers;
   m->ple_layer = ple_layer;
   memcpy(m->kinds, kinds, layers);
   return m;
+}
+
+void qd_db_set_meta(qd_model *m, const char *name, uint8_t dtype, uint32_t rank,
+                    uint64_t rows, uint64_t columns) {
+  binding *b = slot(m, name);
+  b->dtype = dtype;
+  b->rank = rank;
+  b->rows = rows;
+  b->columns = columns;
+}
+
+int qd_db_has_binding(qd_model *m, const char *name) {
+  return slot(m, name)->name != NULL;
 }
 
 void qd_model_free(qd_model *m) {
@@ -89,191 +107,6 @@ int qd_bind_weight(qd_model *m, const char *name, uint32_t handle,
     m->byte_aligned[byte] |= (uint8_t)(1u << (handle % 8));
   }
   return qd_bind(m, name, handle, size);
-}
-
-// ---- mlx-lm text exports -------------------------------------------------
-// mlx-community's Qwen4 MoE text exports (mlx-lm) name the trunk model.* and
-// the head lm_head.*, quantize every matrix to 4 bits in groups of 64, merge
-// each hyper connection's block inject into the last four rows of its mix
-// down, store the folded norms as 1 + w and drop the n-gram weight scale.
-// The binder renames, splits and zero-extends them into the oQ layout the
-// graphs read. Every conversion keeps the dequantized values exact.
-
-// A new sealed buffer bound as `name` with the given layout.
-static uint8_t *new_weight(qd_model *m, uint64_t bytes, int *handle) {
-  *handle = stage_buffer(bytes);
-  uint8_t *data = *handle < 0 ? NULL : stage_data((unsigned)*handle);
-  if (!data)
-    qd_db_fail(m, "cannot create a converted weight");
-  return data;
-}
-
-static int bind_new(qd_model *m, const char *name, int handle, uint64_t bytes,
-                    uint8_t dtype, uint32_t rank, uint64_t rows, uint64_t columns) {
-  if (stage_seal_buffer((unsigned)handle))
-    return qd_db_fail(m, "cannot seal %s", name);
-  if (qd_bind_weight(m, name, (uint32_t)handle, bytes, 0))
-    return -1;
-  binding *b = slot(m, name);
-  b->rows = rows;
-  b->columns = columns;
-  b->rank = rank;
-  b->dtype = dtype;
-  return 0;
-}
-
-// Rows [first, first + rows) of a 4-bit matrix with k columns, as 8-bit
-// (one byte per value) or 6-bit (four values in three bytes) codes.
-static int bind_widened(qd_model *m, const char *name, const uint8_t *src,
-                        uint64_t first, uint64_t rows, uint32_t k, uint32_t bits) {
-  uint64_t row_bytes = (uint64_t)k * bits / 8, bytes = rows * row_bytes;
-  int h;
-  uint8_t *dst = new_weight(m, bytes, &h);
-  if (!dst)
-    return -1;
-  qd_widen_q4(src + first * (k / 2), rows, k, bits, dst);
-  return bind_new(m, name, h, bytes, QD_TYPE_U32, 2, rows, row_bytes / 4);
-}
-
-// Rows [first, first + rows) of a BF16 or packed matrix, copied.
-static int bind_rows(qd_model *m, const char *name, const uint8_t *src,
-                     uint64_t first, uint64_t rows, uint64_t row_bytes,
-                     uint8_t dtype, uint64_t columns) {
-  int h;
-  uint8_t *dst = new_weight(m, rows * row_bytes, &h);
-  if (!dst)
-    return -1;
-  memcpy(dst, src + first * row_bytes, rows * row_bytes);
-  return bind_new(m, name, h, rows * row_bytes, dtype, 2, rows, columns);
-}
-
-// The kernels add 1 to the norm. Reject folded values that cannot
-// survive subtracting 1 and adding it back at BF16 precision.
-static int bind_unfolded(qd_model *m, const char *name, const qd_bound_tensor *t,
-                         const uint8_t *src) {
-  int h;
-  uint8_t *dst = new_weight(m, t->bytes, &h);
-  if (!dst)
-    return -1;
-  for (uint64_t i = 0; i < t->bytes / 2; ++i) {
-    uint16_t v;
-    memcpy(&v, src + 2 * i, 2);
-    uint16_t w;
-    if (qd_bf16_unfold(v, &w))
-      return qd_db_fail(m, "%s: cannot recover w from 1 + w exactly", name);
-    memcpy(dst + 2 * i, &w, 2);
-  }
-  return bind_new(m, name, h, t->bytes, t->dtype, t->rank, t->rows, t->columns);
-}
-
-// A bound tensor's bytes: its file mapping, or the copy the binder made.
-static const uint8_t *host_bytes(uint32_t handle) {
-  const void *p = stage_mapped_data(handle);
-  return p ? p : stage_data(handle);
-}
-
-// A zero result means no conversion. Positive means the converted
-// buffer(s) are bound and the original should be skipped.
-static int bind_mlx(qd_model *m, const qd_bound_tensor *t, const char *name) {
-  qd_mlx_copy copy;
-  int convert = qd_mlx_layout(t->name, t->dtype, t->rank, t->rows, t->bytes, &copy);
-  if (convert < 0)
-    return qd_db_fail(m, "%s: unsupported mlx-lm tensor layout", name);
-  if (!convert)
-    return 0;
-  const uint8_t *src = host_bytes(t->handle);
-  if (!src)
-    return qd_db_fail(m, "cannot read %s", name);
-  if (copy.unfold)
-    return bind_unfolded(m, name, t, src) ? -1 : 1;
-  uint64_t first = 0;
-  char other[300];
-  for (unsigned part = 0; part < (copy.inject ? 2u : 1u); ++part) {
-    uint64_t rows = part ? copy.inject : copy.rows;
-    if (first) {
-      const char *at = strstr(name, "input_mix_weight_down.");
-      if (!at)
-        return qd_db_fail(m, "cannot split %s", name);
-      snprintf(other, sizeof other, "%.*sblock_inject_weight%s",
-               (int)(at - name), name, strrchr(name, '.'));
-      name = other;
-    }
-    int rc = copy.bits ? bind_widened(m, name, src, first, rows, copy.k, copy.bits)
-                       : bind_rows(m, name, src, first, rows, copy.row_bytes, t->dtype, copy.k / 64);
-    if (rc)
-      return -1;
-    first += rows;
-  }
-  return 1;
-}
-
-int qd_model_bind_weights(qd_model *m, const qd_weights *w) {
-  int mlx = 0;
-  for (uint32_t i = 0, n = qd_weights_count(w); i < n; ++i) {
-    const qd_bound_tensor *t = qd_weights_tensor(w, i);
-    uint32_t handle = t->handle, columns = t->columns, remainder = t->remainder;
-    uint64_t bytes = t->bytes;
-    char renamed[256];
-    const char *name = t->name;
-    if (qd_mlx_name(name)) {
-      if (snprintf(renamed, sizeof renamed, "language_model.%s", name) >= (int)sizeof renamed)
-        return qd_db_fail(m, "mlx-lm tensor name too long");
-      name = renamed;
-      mlx = 1;
-      int status = bind_mlx(m, t, name);
-      if (status) {
-        if (status < 0)
-          return -1;
-        continue;
-      }
-    }
-    // oQ3h uses affine Q6 for a few narrow delta gates. Zero-extend
-    // their codes once at bind, keeping the exact BF16 scales and biases.
-    if (t->rank == 2 && t->rows == 32 && columns == 384 &&
-        t->dtype == QD_TYPE_U32 && bytes == 32 * 384 * 4 &&
-        (strstr(name, ".linear_attn.in_proj_a.weight") ||
-         strstr(name, ".linear_attn.in_proj_b.weight"))) {
-      const uint8_t *src = stage_mapped_data(handle);
-      int h = stage_buffer(32 * HIDDEN);
-      uint8_t *dst = h < 0 ? NULL : stage_data((unsigned)h);
-      if (!src || !dst)
-        return qd_db_fail(m, "cannot widen %s", name);
-      for (uint32_t i = 0; i < 32 * HIDDEN; i += 4, src += 3) {
-        uint32_t pack = src[0] | ((uint32_t)src[1] << 8) | ((uint32_t)src[2] << 16);
-        for (uint32_t j = 0; j < 4; ++j)
-          dst[i + j] = (pack >> (6 * j)) & 63;
-      }
-      handle = (uint32_t)h;
-      if (stage_seal_buffer(handle))
-        return qd_db_fail(m, "cannot seal %s", name);
-      columns = HIDDEN / 4;
-      bytes = 32 * HIDDEN;
-      remainder = 0;
-    }
-    if (qd_bind_weight(m, name, handle, bytes, remainder))
-      return -1;
-    binding *b = slot(m, name);
-    b->rows = t->rows;
-    b->columns = columns;
-    b->rank = t->rank;
-    b->dtype = t->dtype;
-  }
-  // The mlx-lm export folds the n-gram weight scale into the tables.
-  char scale[128];
-  snprintf(scale, sizeof scale,
-           "language_model.model.layers.%u.ple.ple_embedding.ngram_embedding.weight_scale",
-           m->ple_layer);
-  if (mlx && !slot(m, scale)->name) {
-    int h;
-    uint8_t *one = new_weight(m, 2, &h);
-    if (!one)
-      return -1;
-    uint16_t bits = qd_bf16_bits(1.0f);
-    memcpy(one, &bits, 2);
-    if (bind_new(m, scale, h, 2, QD_TYPE_BF16, 1, 1, 0))
-      return -1;
-  }
-  return 0;
 }
 
 static int byte_aligned(const qd_model *m, uint32_t handle) {
@@ -393,8 +226,8 @@ static uint32_t role(qd_model *m, uint64_t size, const char *format, ...) {
   if (m->own_state && !slot(m, name)->name && !m->error[0]) {
     // Metal zero-fills newBufferWithLength:options: in stage_buffer.
     // Reused buffers still need the explicit clear in qd_model_reset_state.
-    int created = stage_buffer(size);
-    void *data = created < 0 ? NULL : stage_data((unsigned)created);
+    int created = m->hooks.buffer(m->hooks.ctx, size);
+    void *data = created < 0 ? NULL : m->hooks.data(m->hooks.ctx, (unsigned)created);
     if (!data || qd_bind(m, name, (uint32_t)created, size) ||
         remember(m, (uint32_t)created, size)) {
       qd_db_fail(m, "cannot create %s", name);
@@ -408,7 +241,7 @@ int qd_model_reset_state(qd_model *m) {
   if (!m->own_state)
     return qd_db_fail(m, "the model does not own its state");
   for (uint32_t i = 0; i < m->created_count; ++i) {
-    void *data = stage_data(m->created[i].handle);
+    void *data = m->hooks.data(m->hooks.ctx, m->created[i].handle);
     if (!data)
       return qd_db_fail(m, "cannot reset a created buffer");
     memset(data, 0, m->created[i].size);
@@ -647,7 +480,7 @@ static void resolve_layer(qd_model *m, layer *l, uint32_t kind,
 int qd_prepare(qd_model *m) {
   m->error[0] = 0;
   m->prepared = 0;
-  const char *architecture = stage_architecture();
+  const char *architecture = m->hooks.architecture(m->hooks.ctx);
   size_t length = architecture ? strlen(architecture) : 0;
   m->max_class = length && architecture[length - 1] == 's';
   for (uint32_t i = 0; i < m->layers; ++i) {
@@ -745,7 +578,7 @@ int qd_prepare(qd_model *m) {
           if (m->error[0])
             return -1;
         } else {
-          int created = stage_buffer(size);
+          int created = m->hooks.buffer(m->hooks.ctx, size);
           if (created < 0 || qd_bind(m, name, (uint32_t)created, size) ||
               (m->own_state && remember(m, (uint32_t)created, size))) {
             qd_db_fail(m, "cannot create %s", name);

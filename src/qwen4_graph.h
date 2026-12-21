@@ -14,10 +14,22 @@ static inline uint32_t qd_index_band_bytes(uint32_t rows, int nvfp4) {
 
 typedef struct qd_model qd_model;
 
+typedef struct {
+  void *ctx;
+  int (*buffer)(void *ctx, size_t bytes);
+  void *(*data)(void *ctx, unsigned index);
+  const void *(*mapped_data)(void *ctx, unsigned index);
+  int (*seal_buffer)(void *ctx, unsigned index);
+  const char *(*architecture)(void *ctx);
+} qd_stage_hooks;
+
 enum { QD_LINEAR = 0, QD_ATTENTION = 1 };
 
 qd_model *qd_model_new(uint32_t capacity, uint32_t layers, const uint8_t *kinds,
                        uint32_t ple_layer);
+qd_model *qd_model_new_hooks(uint32_t capacity, uint32_t layers,
+                             const uint8_t *kinds, uint32_t ple_layer,
+                             const qd_stage_hooks *hooks);
 void qd_model_free(qd_model *m);
 const char *qd_error(const qd_model *m);
 

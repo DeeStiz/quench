@@ -11,7 +11,6 @@
 #include "tuning.h"
 #include "dflash.h"
 #include "qwen4_config.h"
-#include "stage_device.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -109,6 +108,7 @@ typedef struct {
 } pool;
 
 struct qd_model {
+  qd_stage_hooks hooks;
   uint32_t capacity, layers, ple_layer;
   uint8_t kinds[MAX_LAYERS];
   uint32_t layer_start[MAX_LAYERS + 1];
@@ -233,6 +233,9 @@ static inline uint32_t f32_bits(float v) {
 // decode_build.c
 int qd_db_fail(qd_model *m, const char *format, ...);
 uint32_t qd_db_need(qd_model *m, uint64_t size, const char *format, ...);
+void qd_db_set_meta(qd_model *m, const char *name, uint8_t dtype, uint32_t rank,
+                    uint64_t rows, uint64_t columns);
+int qd_db_has_binding(qd_model *m, const char *name);
 
 // decode_build_layers.c
 void qd_db_scope(qd_model *m);

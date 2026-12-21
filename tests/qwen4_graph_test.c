@@ -34,9 +34,6 @@ enum {
 
 // ---- Stage device stand-in --------------------------------------------------
 
-// The untuned defaults (src/tuning.c holds the measured plan in the engine).
-tune_plan qd_plan;
-
 enum { MAX_BUFFERS = 1 << 17 };
 static struct {
   size_t size;
@@ -45,7 +42,8 @@ static struct {
 static uint32_t buffer_count = 1; // handle 0 stays unused
 static const char *architecture = "applegpu_g17s";
 
-int stage_buffer(size_t bytes) {
+static int mock_buffer(void *ctx, size_t bytes) {
+  (void)ctx;
   if (buffer_count == MAX_BUFFERS)
     return -1;
   buffers[buffer_count].size = bytes;
@@ -54,34 +52,33 @@ int stage_buffer(size_t bytes) {
 
 // Roles are checked for a mapping when created; nothing here reads or writes
 // one, so every role shares a page.
-void *stage_data(unsigned index) {
+static void *mock_data(void *ctx, unsigned index) {
+  (void)ctx;
   static uint8_t page[16384];
   return index && index < buffer_count ? page : NULL;
 }
 
-const void *stage_mapped_data(unsigned index) { return stage_data(index); }
-int stage_seal_buffer(unsigned index) { return index && index < buffer_count ? 0 : -1; }
-const char *stage_architecture(void) { return architecture; }
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t count,
-                            const uint32_t *params, uint32_t gx, uint32_t gy,
-                            uint32_t gz, uint32_t width, uint32_t mask) {
-  (void)kernel, (void)ids, (void)count, (void)params, (void)gx, (void)gy, (void)gz;
-  (void)width, (void)mask;
-  return -1;
+static const void *mock_mapped_data(void *ctx, unsigned index) {
+  return mock_data(ctx, index);
 }
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier) {
-  (void)begin, (void)end, (void)barrier;
-  return -1;
+
+static int mock_seal_buffer(void *ctx, unsigned index) {
+  (void)ctx;
+  return index && index < buffer_count ? 0 : -1;
 }
-void stage_truncate_ops(uint32_t count) { (void)count; }
-uint32_t qd_weights_count(const qd_weights *w) {
-  (void)w;
-  return 0;
+
+static const char *mock_architecture(void *ctx) {
+  (void)ctx;
+  return architecture;
 }
-const qd_bound_tensor *qd_weights_tensor(const qd_weights *w, uint32_t i) {
-  (void)w, (void)i;
-  return NULL;
-}
+
+static const qd_stage_hooks mock_hooks = {
+    .buffer = mock_buffer,
+    .data = mock_data,
+    .mapped_data = mock_mapped_data,
+    .seal_buffer = mock_seal_buffer,
+    .architecture = mock_architecture,
+};
 
 static void reset_device(void) {
   memset(buffers, 0, (size_t)buffer_count * sizeof *buffers);
@@ -113,7 +110,7 @@ static void bind(uint64_t bytes, const char *format, ...) {
   va_start(args, format);
   vsnprintf(name, sizeof name, format, args);
   va_end(args);
-  int handle = stage_buffer(bytes);
+  int handle = mock_buffer(NULL, bytes);
   if (handle < 0 || qd_bind_weight(model, name, (uint32_t)handle, bytes, 0))
     die(name);
   ++bound;
@@ -263,7 +260,7 @@ static void draft_model(void) {
 static void open_capacity(const spec *s, uint32_t capacity, int fast, int quant) {
   reset_device();
   bound = 0;
-  model = qd_model_new(capacity, s->layers, s->kinds, 1);
+  model = qd_model_new_hooks(capacity, s->layers, s->kinds, 1, &mock_hooks);
   if (!model)
     die("qd_model_new");
   char name[200];
