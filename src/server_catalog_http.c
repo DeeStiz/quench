@@ -118,8 +118,52 @@ static json_t *tts_model_json(server *s, uint32_t i) {
   const qv_tts *t = s->tts_engines[i];
   const char *arch = s->voice_api.tts_architecture && t ? s->voice_api.tts_architecture(t)
                                                         : "supertonic2";
-  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b}", "architecture", arch, "lane", "tts",
-                           "device", tts_device(s, t), "capabilities", caps, "active", t != NULL);
+  int streaming = s->voice_api.tts_synthesize_stream != NULL;
+  json_t *meta = json_pack("{s:s,s:s,s:s,s:o,s:b,s:b}", "architecture", arch, "lane", "tts",
+                           "device", tts_device(s, t), "capabilities", caps, "active", t != NULL,
+                           "streaming", streaming);
+  if (s->voice_api.tts_sample_rate && t) {
+    uint32_t rate = s->voice_api.tts_sample_rate(t);
+    if (rate)
+      json_object_set_new(meta, "sample_rate", json_integer((json_int_t)rate));
+  }
+  if (!strcmp(arch, "qwen3_tts") && t) {
+    if (s->voice_api.tts_variant) {
+      const char *variant = s->voice_api.tts_variant(t);
+      if (variant && *variant)
+        json_object_set_new(meta, "variant", json_string(variant));
+    }
+    if (s->voice_api.tts_size) {
+      const char *sz = s->voice_api.tts_size(t);
+      if (sz && *sz)
+        json_object_set_new(meta, "size", json_string(sz));
+    }
+    if (s->voice_api.tts_speaker_count && s->voice_api.tts_speaker_name) {
+      uint32_t n = s->voice_api.tts_speaker_count(t);
+      if (n > 0) {
+        const char *names[64];
+        uint32_t count = 0;
+        for (uint32_t j = 0; j < n && count < 64; ++j) {
+          const char *name = s->voice_api.tts_speaker_name(t, j);
+          if (name && *name)
+            names[count++] = name;
+        }
+        for (uint32_t a = 1; a < count; ++a) {
+          const char *key = names[a];
+          uint32_t b = a;
+          while (b > 0 && strcmp(names[b - 1], key) > 0) {
+            names[b] = names[b - 1];
+            --b;
+          }
+          names[b] = key;
+        }
+        json_t *arr = json_array();
+        for (uint32_t j = 0; j < count; ++j)
+          json_array_append_new(arr, json_string(names[j]));
+        json_object_set_new(meta, "speakers", arr);
+      }
+    }
+  }
   if (s->voice_api.tts_resident_bytes && t && !strcmp(tts_device(s, t), "metal")) {
     json_object_set_new(meta, "resident_gib",
                         json_real((double)s->voice_api.tts_resident_bytes(s->tts_engines[i]) /

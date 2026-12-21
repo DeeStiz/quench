@@ -30,8 +30,9 @@ The family shares one layout, keyed by `config.json` (`src/qwen3_tts.h` reads ev
 | Variant | Talker | Code predictor | Voice |
 | --- | --- | --- | --- |
 | 1.7B-Base | 28 × 2048, FFN 6144, 16 Q / 8 KV heads of 128 | 5 × 1024, FFN 3072, input projection 2048 → 1024 | x-vector from a reference clip (speaker encoder, 2048 wide) |
-| 0.6B-Base | 28 × 1024, FFN 3072 | 5 × 1024, no projection | x-vector (1024 wide) |
-| 1.7B-CustomVoice | as 1.7B-Base | as 1.7B-Base | nine named speakers as rows of the codec embedding; no speaker encoder |
+| 0.6B-Base | 28 × 1024, FFN 3072 | 5 × 1024, no projection | x-vector (1024 wide); verified on official checkpoint (`2.26 GiB` Metal, `10.22 ms/frame`) |
+| 1.7B-CustomVoice | as 1.7B-Base | as 1.7B-Base | nine named speakers as rows of the codec embedding; no speaker encoder; verified on official checkpoint (`4.13 GiB` Metal, `13.35–13.78 ms/frame`) |
+| 0.6B-CustomVoice | as 0.6B-Base | as 0.6B-Base | named speakers, no projection; verified on official checkpoint (`2.24 GiB` Metal, `9.11 ms/frame`) |
 
 All variants read text through a 151,936 × 2048 embedding and a two-layer SiLU projection to the talker width, emit 16 codebooks of 2,048 entries per 80 ms frame (12.5 frames per second) and share the codec.
 
@@ -96,7 +97,7 @@ Reference, December 17, 1.7B-Base, `build/jfk.wav` (the public 11 s JFK clip, SH
 
 `src/qwen3_tts_gpu.m` (Objective-C), `src/qwen3_tts.metal` and `mk/qwen3_tts.mk` (`build/qwen3_tts.metallib`) run both decoder stacks. The API is `src/qwen3_tts_gpu.h`: `qt_gpu_open` binds the model file, `qt_gpu_prefill` feeds float32 prompt rows (stage c builds them), and each `qt_gpu_frame` returns the 16 codes of one frame, or 1 at EOS. `qt_sampling_load` reads `generation_config.json`.
 
-**Layout.** The whole `model.safetensors` mapping is one no-copy `MTLBuffer` (BF16, every tensor offset checked to be 8-byte aligned). Activations, both KV caches, rotary tables and logits live in one float32 buffer. Codes, uniforms, forced codes and the repetition mask live in one integer buffer. Kernels take element offsets in a small argument block, so the three buffers are bound once per command buffer and each dispatch only sets its pipeline and arguments. Every dimension comes from `qt_config`. `qt_gpu_open` refuses a `head_dim` other than 128 (fixed in the rotary and attention kernels) and vocabularies above 4,096. 1.7B-Base meets both; no 0.6B config or checkpoint was checked here, so 0.6B's head width and its no-projection path (a copy instead of `small_to_mtp_projection`) are unverified.
+**Layout.** The whole `model.safetensors` mapping is one no-copy `MTLBuffer` (BF16, every tensor offset checked to be 8-byte aligned). Activations, both KV caches, rotary tables and logits live in one float32 buffer. Codes, uniforms, forced codes and the repetition mask live in one integer buffer. Kernels take element offsets in a small argument block, so the three buffers are bound once per command buffer and each dispatch only sets its pipeline and arguments. Every dimension comes from `qt_config`. `qt_gpu_open` refuses a `head_dim` other than 128 (fixed in the rotary and attention kernels) and vocabularies above 4,096. All four published 12 Hz Base and CustomVoice checkpoints (0.6B and 1.7B) meet both limits and run cleanly on Metal, including 0.6B's no-projection copy path.
 
 **Kernels.** There are seven kernels, six dispatches per decoder layer:
 - one matrix-vector kernel, a SIMD group per output row, 1 or 8 input rows per weight read, that also does:
@@ -134,7 +135,7 @@ quench-build gpu --consumers-paused -- make qwen3-tts-talker-test MODEL=$M QT_RE
 
 The sampled run differs from the reference's 54 frames because torch's generator cannot be reproduced; the check is that every draw is the one the algorithm defines.
 
-Not covered: prefills over 128 rows (the chunked path), 0.6B, and timing beside the live chat model (all timings come from `quench-build gpu` windows with the server stopped).
+Not covered: prefills over 128 rows (the chunked path) and teacher-forced PyTorch reference parity on 0.6B/CustomVoice (which passed end-to-end CLI, HTTP streaming, and Qwen3-ASR transcription checks on December 21, 2026).
 
 ### Speed and memory
 
@@ -209,7 +210,7 @@ The model-free part checks:
 - stereo downmix;
 - the log-mel frame count and the mel band of a 3 kHz tone (band 77).
 
-**Not verified against a real checkpoint:** the CustomVoice speaker row and the dialect override. No CustomVoice checkpoint is on this Mac, so only the synthetic config checks them.
+**Verified against official checkpoints (December 21, 2026):** `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (`5d839924`, SHA-256 `180b3b10…`), `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (`0c0e3051`, SHA-256 `38b1d597…`), and `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` (`85e237c1`, SHA-256 `bc3c7e78…`) share the exact `speech_tokenizer/model.safetensors` codec (`836b7b35…`). All three passed `qwen3_tts_config_test`, `quench check`, end-to-end CLI streaming, live HTTP `/v1/audio/speech` streaming (`0.047–0.059 s` warm first-audio chunk), and Qwen3-ASR transcription on the 48 GiB M5 Max. Named speakers (`aiden`, `dylan`, `eric`, `ono_anna`, `ryan`, `serena`, `sohee`, `uncle_fu`, `vivian`), invalid-speaker `400` listing, OpenAI `"alloy"` fallback, and `dylan` with `language: "auto"` on Chinese input all passed; `0.6B-CustomVoice` ran with no `--tts-voice` flag.
 
 ### Speed
 
@@ -242,10 +243,11 @@ In a profile of three 54-frame decodes (816 ms in total), the vocoder convolutio
 ```sh
 make build/quench-tts       # also builds build/qwen3_tts.metallib next to it
 build/quench-tts ~/models/Qwen3-TTS-12Hz-1.7B-Base --ref VOICE.wav --text "..." --out out.wav \
-    [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N]
+    [--language english|auto] [--seed N] [--greedy] [--temperature T] [--top-k K] [--max-frames N] \
+    [--stream] [--format wav|pcm]
 ```
 
-The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). The command prints one JSON line of timings and warns when the frame limit cut the utterance short. Without `--max-frames` the limit is 40 + 8 frames per text ID ([stage d](#stage-d-server-voice-lane)).
+The engine samples with `generation_config.json` by default (temperature 0.9, top-k 50, repetition penalty 1.05), because greedy decoding loops and does not stop (see [Accuracy](#accuracy)). With `--stream`, each decoded block is written as it finishes (RIFF/WAVE with `0xFFFFFFFF` sizes for `--format wav`, or raw mono s16le samples for `--format pcm`). The command prints one JSON line of timings and warns when the frame limit cut the utterance short. Without `--max-frames` the limit is 40 + 8 frames per text ID ([stage d](#stage-d-server-voice-lane)).
 
 ### Measured
 
@@ -267,13 +269,18 @@ M5 Max 48 GiB, `quench-build gpu --consumers-paused` (server stopped), reference
 
 ## Stage d: server voice lane
 
-`--tts-model qwen3-tts=DIR --tts-voice WAV` serves a Qwen3-TTS Base checkpoint through `POST /v1/audio/speech`, in the same voice lane as Supertonic (`build/quench_voice_lane.dylib`). The lane detects the checkpoint by `model_type`. It is `src/qwen3_tts_lane.c`, behind optional `qv_tts_*` symbols in `src/voice_engine.h`: a server built before them treats every TTS model as CPU.
+`--tts-model qwen3-tts=DIR [--tts-voice WAV|SPEAKER]` serves a Qwen3-TTS Base or CustomVoice checkpoint through `POST /v1/audio/speech`, in the same voice lane as Supertonic (`build/quench_voice_lane.dylib`). The lane detects the checkpoint by `model_type`. It is `src/qwen3_tts_lane.c`, behind optional `qv_tts_*` symbols in `src/voice_engine.h`: a server built before them treats every TTS model as CPU.
 
 - **Loading.** Nothing reaches the GPU at startup. The first request checks that this process's Metal allocations plus the plan (model file, KV and scratch: 4.26 GiB for 1.7B-Base) stay within the device's recommended working set. If they do not, the request gets 503. Otherwise the engine opens: 3.6 s for the first request in the measurement below, including the codec weight copy and the cold prefill.
-- **Admission.** The engine stays outside the `--gpu-budget-gib` coordinator. The primary's coordinator estimate (1.25 × its 32.8 GiB of safetensors + 0.5 GiB = 41.5 GiB) already exceeds the 32 GiB default budget. So a speech lane counted there would evict the chat model on every request, and every chat request would evict it. Instead the server keeps a separate gate between GPU speech and image and video work (`heavy_begin`/`heavy_end`, `speech_begin`/`speech_end`). An image or video request stops new speech from starting, waits for speech already running, unloads the Qwen3-TTS engines and only then acquires its lane. Speech that arrives meanwhile waits until every image and video request has released, then reloads the engine. This also covers the LTX subprocess, whose memory the in-process headroom check cannot see. Chat model switches and reloads count the resident speech engine in their memory plan (`chat_fit`). When the model would not load cleanly beside it, they drain and unload speech the same way and hold it back until the new engine is open. A chat engine load and a cold speech engine load never overlap (`chat_load_begin`, `speech_begin`), and only one speech engine loads at a time. Each admission therefore sees the other's memory. Metal Decision requests (`acquire_decision`) count as chat loads for this purpose. They also unload resident speech when Decision, speech and the other lanes together would exceed the working set. The `/v1/models` byte counts are read without waiting for a running request. `/v1/models` reports `device: metal`, `planned_gib` and `resident_gib`.
-- **Voices.** `--tts-voice` is the default reference clip. A request's `voice` selects `NAME.wav` beside it. Names OpenAI clients send by default (`alloy`) have no file and get the default voice. Names outside `[A-Za-z0-9_-]` get 400. x-vectors are cached per voice, up to eight.
+- **Admission.** The engine stays outside the `--gpu-budget-gib` coordinator. The primary's coordinator estimate (1.25 × its 32.8 GiB of safetensors + 0.5 GiB = 41.5 GiB) already exceeds the 32 GiB default budget. So a speech lane counted there would evict the chat model on every request, and every chat request would evict it. Instead the server keeps a separate gate between GPU speech and image and video work (`heavy_begin`/`heavy_end`, `speech_begin`/`speech_end`). An image or video request stops new speech from starting, waits for speech already running, unloads the Qwen3-TTS engines and only then acquires its lane. Speech that arrives meanwhile waits until every image and video request has released, then reloads the engine. This also covers the LTX subprocess, whose memory the in-process headroom check cannot see. Chat model switches and reloads count the resident speech engine in their memory plan (`chat_fit`). When the model would not load cleanly beside it, they drain and unload speech the same way and hold it back until the new engine is open. A chat engine load and a cold speech engine load never overlap (`chat_load_begin`, `speech_begin`), and only one speech engine loads at a time. Each admission therefore sees the other's memory. Metal Decision requests (`acquire_decision`) count as chat loads for this purpose. They also unload resident speech when Decision, speech and the other lanes together would exceed the working set. The `/v1/models` byte counts are read without waiting for a running request. `/v1/models` reports `device: metal`, `streaming`, `sample_rate`, `variant`, `size` (when set), `speakers` (sorted array, CustomVoice), `planned_gib` and `resident_gib`.
+- **Voices and speakers.**
+  - **Base** requires `--tts-voice WAV` as the default reference clip. A request's `voice` selects `NAME.wav` beside it; missing names (such as OpenAI defaults like `alloy`) fall back to the default clip. Names outside `[A-Za-z0-9_-]` get 400. x-vectors are cached per voice, up to eight.
+  - **CustomVoice** needs no `--tts-voice`. Because `--tts-voice` is server-wide, a value containing `/` or ending in `.wav` is ignored on CustomVoice and the lexicographically smallest speaker in `spk_id` becomes the default; a value matching a speaker name (case-insensitive) sets that default. Per request, `voice` selects a speaker (case-insensitive), OpenAI default names (`alloy`, `ash`, `ballad`, `coral`, `echo`, `fable`, `nova`, `onyx`, `sage`, `shimmer`, `verse`) fall back to the default speaker, and any other unknown name returns 400 listing the valid speakers.
+- **Language.** Requests may pass an optional `"language"` string (default `"auto"`). Unknown languages are rejected with 400 before touching the GPU.
+- **Streaming and formats.** `POST /v1/audio/speech` accepts `"response_format": "wav" | "b64_json" | "pcm"` and `"stream": true` (or `"stream_format": "audio"`). Streaming emits HTTP chunked `audio/wav` (with a 44-byte `0xFFFFFFFF`-sized RIFF/WAVE header) or raw mono 16-bit little-endian `audio/pcm` with `X-Sample-Rate`, `X-Audio-Channels: 1` and `X-Audio-Format: s16le`, holding back HTTP 200 headers until the first decoded audio block so 400/500/503 errors still return JSON. Streaming + `"b64_json"` returns 400. Supertonic 2 also supports streaming chunk by chunk (160 ms pauses between chunks).
 - **Long input.** The endpoint takes up to 8,192 bytes. The lane splits it at sentence ends (then spaces, then character boundaries) into pieces of at most 400 bytes, well inside the talker's 496-ID prompt room. It speaks each piece with the same voice and joins them with 120 ms of silence. With no explicit limit, each piece is capped at 40 + 8 frames per text ID. Measured speech took up to 5.5 frames per ID (77 frames for 14 IDs), so a sample that never emits EOS stops after a few seconds instead of 164 s. A piece that hits the cap is logged ("reached its … cap without EOS") and its audio is kept as cut.
-- **Text** goes to the model as UTF-8. The ASCII sanitizer Supertonic needs is not applied. The language is `auto`.
+- **Text** goes to the model as UTF-8. The ASCII sanitizer Supertonic needs is not applied. The language defaults to `auto`.
+- **Verification scope.** End-to-end GPU measurements below cover downloaded **1.7B-Base** weights only. **CustomVoice** speaker resolution, **0.6B** no-projection support, and streaming error paths are covered by synthetic fixtures/tests (`tests/voice_lane_test.c`, `tests/qwen3_tts_config_test.c`); real downloaded CustomVoice and 0.6B checkpoints have not yet been verified here.
 
 ### Default voice
 

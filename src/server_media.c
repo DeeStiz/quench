@@ -423,6 +423,14 @@ int qm_load_voice_lane_api(const char *override_path, const char *argv0,
   *(void **)&api->tts_resident_bytes = dlsym(h, "qv_tts_resident_bytes");
   *(void **)&api->tts_planned_bytes = dlsym(h, "qv_tts_planned_bytes");
   *(void **)&api->tts_unload = dlsym(h, "qv_tts_unload");
+  *(void **)&api->tts_synthesize_voice_lang_wav =
+      dlsym(h, "qv_tts_synthesize_voice_lang_wav");
+  *(void **)&api->tts_synthesize_stream = dlsym(h, "qv_tts_synthesize_stream");
+  *(void **)&api->tts_variant = dlsym(h, "qv_tts_variant");
+  *(void **)&api->tts_size = dlsym(h, "qv_tts_size");
+  *(void **)&api->tts_sample_rate = dlsym(h, "qv_tts_sample_rate");
+  *(void **)&api->tts_speaker_count = dlsym(h, "qv_tts_speaker_count");
+  *(void **)&api->tts_speaker_name = dlsym(h, "qv_tts_speaker_name");
   if (!api->tts_open || !api->tts_close || !api->tts_synthesize_wav ||
       !api->tts_result_free || !api->asr_open || !api->asr_close ||
       !api->asr_transcribe_wav || !api->asr_result_free) {

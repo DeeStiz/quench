@@ -8,6 +8,69 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+static int dummy_pcm_cb(const int16_t *pcm, size_t samples, uint32_t rate, void *ctx) {
+  (void)pcm;
+  (void)samples;
+  (void)rate;
+  (void)ctx;
+  return 0;
+}
+
+static void write_text_file(const char *path, const char *text) {
+  FILE *f = fopen(path, "w");
+  assert(f);
+  fputs(text, f);
+  fclose(f);
+}
+
+static void write_stub_safetensors(const char *path) {
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  static const uint8_t stub[16] = {8, 0, 0, 0, 0, 0, 0, 0, '{', '}', ' ', ' ', ' ', ' ', ' ', ' '};
+  assert(fwrite(stub, 1, sizeof stub, f) == sizeof stub);
+  fclose(f);
+}
+
+static void write_custom_voice_fixture(const char *dir) {
+  char path[512];
+  mkdir(dir, 0755);
+  snprintf(path, sizeof path, "%s/speech_tokenizer", dir);
+  mkdir(path, 0755);
+  static const char *k_cv =
+      "{\"model_type\":\"qwen3_tts\",\"tokenizer_type\":\"qwen3_tts_tokenizer_12hz\","
+      "\"tts_model_type\":\"custom_voice\",\"tts_model_size\":\"1b7\",\"im_start_token_id\":151644,"
+      "\"im_end_token_id\":151645,\"assistant_token_id\":77091,\"tts_bos_token_id\":151672,"
+      "\"tts_eos_token_id\":151673,\"tts_pad_token_id\":151671,"
+      "\"talker_config\":{\"hidden_size\":64,\"intermediate_size\":96,\"num_hidden_layers\":2,"
+      "\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":16,\"rms_norm_eps\":1e-06,"
+      "\"rope_theta\":1000000,\"vocab_size\":3072,\"text_vocab_size\":151936,\"text_hidden_size\":16,"
+      "\"num_code_groups\":4,\"rope_scaling\":{\"mrope_section\":[4,2,2],\"rope_type\":\"default\"},"
+      "\"codec_bos_id\":2149,\"codec_eos_token_id\":2150,\"codec_think_id\":2154,"
+      "\"codec_nothink_id\":2155,\"codec_pad_id\":2148,\"codec_think_bos_id\":2156,"
+      "\"codec_think_eos_id\":2157,\"codec_language_id\":{\"english\":2050,\"chinese\":2055,"
+      "\"beijing_dialect\":2074},\"spk_id\":{\"ryan\":3061,\"dylan\":2878},"
+      "\"spk_is_dialect\":{\"ryan\":false,\"dylan\":\"beijing_dialect\"},"
+      "\"code_predictor_config\":{\"hidden_size\":32,\"intermediate_size\":48,"
+      "\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":1,\"head_dim\":16,"
+      "\"rms_norm_eps\":1e-06,\"rope_theta\":1000000,\"vocab_size\":2048}}}";
+  static const char *k_cv_codec =
+      "{\"model_type\":\"qwen3_tts_tokenizer_12hz\",\"output_sample_rate\":24000,"
+      "\"decode_upsample_rate\":16,\"decoder_config\":{\"latent_dim\":32,\"codebook_dim\":16,"
+      "\"codebook_size\":2048,\"decoder_dim\":64,\"hidden_size\":32,\"intermediate_size\":48,"
+      "\"head_dim\":16,\"num_attention_heads\":2,\"num_hidden_layers\":1,\"num_key_value_heads\":2,"
+      "\"num_quantizers\":4,\"rms_norm_eps\":1e-05,\"rope_theta\":10000,\"sliding_window\":8,"
+      "\"upsample_rates\":[2,2],\"upsampling_ratios\":[2,2]}}";
+  snprintf(path, sizeof path, "%s/config.json", dir);
+  write_text_file(path, k_cv);
+  snprintf(path, sizeof path, "%s/speech_tokenizer/config.json", dir);
+  write_text_file(path, k_cv_codec);
+  snprintf(path, sizeof path, "%s/model.safetensors", dir);
+  write_stub_safetensors(path);
+  snprintf(path, sizeof path, "%s/speech_tokenizer/model.safetensors", dir);
+  write_stub_safetensors(path);
+}
 
 static void lower_str(const char *s, char *out, size_t cap) {
   size_t n = 0;
@@ -42,8 +105,17 @@ static void qwen3_tts_checks(void *h) {
   const char *fixture = "build/qwen3_tts_fixture";
   qv_tts *(*open_voice)(const char *, const char *, char *, size_t);
   int (*speak)(qv_tts *, const char *, const char *, qv_tts_result *, char *, size_t);
+  int (*speak_lang)(qv_tts *, const char *, const char *, const char *, qv_tts_result *, char *,
+                    size_t);
+  int (*speak_stream)(qv_tts *, const char *, const char *, const char *, qv_tts_pcm_fn, void *,
+                      qv_tts_stream_stats *, char *, size_t);
   const char *(*device)(const qv_tts *);
   const char *(*arch)(const qv_tts *);
+  const char *(*variant)(const qv_tts *);
+  const char *(*size)(const qv_tts *);
+  uint32_t (*sample_rate)(const qv_tts *);
+  uint32_t (*speaker_count)(const qv_tts *);
+  const char *(*speaker_name)(const qv_tts *, uint32_t);
   uint64_t (*resident)(qv_tts *);
   uint64_t (*planned)(const qv_tts *);
   int (*unload)(qv_tts *);
@@ -51,14 +123,23 @@ static void qwen3_tts_checks(void *h) {
   uint32_t (*split)(const char *, size_t, size_t *, size_t *, uint32_t);
   *(void **)&open_voice = dlsym(h, "qv_tts_open_voice");
   *(void **)&speak = dlsym(h, "qv_tts_synthesize_voice_wav");
+  *(void **)&speak_lang = dlsym(h, "qv_tts_synthesize_voice_lang_wav");
+  *(void **)&speak_stream = dlsym(h, "qv_tts_synthesize_stream");
   *(void **)&device = dlsym(h, "qv_tts_device");
   *(void **)&arch = dlsym(h, "qv_tts_architecture");
+  *(void **)&variant = dlsym(h, "qv_tts_variant");
+  *(void **)&size = dlsym(h, "qv_tts_size");
+  *(void **)&sample_rate = dlsym(h, "qv_tts_sample_rate");
+  *(void **)&speaker_count = dlsym(h, "qv_tts_speaker_count");
+  *(void **)&speaker_name = dlsym(h, "qv_tts_speaker_name");
   *(void **)&resident = dlsym(h, "qv_tts_resident_bytes");
   *(void **)&planned = dlsym(h, "qv_tts_planned_bytes");
   *(void **)&unload = dlsym(h, "qv_tts_unload");
   *(void **)&close_tts = dlsym(h, "qv_tts_close");
   *(void **)&split = dlsym(h, "qt_lane_split");
-  assert(open_voice && speak && device && arch && resident && planned && unload && split);
+  assert(open_voice && speak && speak_lang && speak_stream && device && arch && variant && size &&
+         sample_rate && speaker_count && speaker_name && resident && planned && unload &&
+         close_tts && split);
 
   size_t st[8], ln[8];
   const char *t = "One. Two!  Three? Four";
@@ -90,12 +171,79 @@ static void qwen3_tts_checks(void *h) {
     assert(0);
   }
   assert(!strcmp(device(q), "metal") && !strcmp(arch(q), "qwen3_tts"));
+  assert(variant(q) && !strcmp(variant(q), "base"));
+  assert(sample_rate(q) == 24000);
+  assert(speaker_count(q) == 0 && speaker_name(q, 0) == NULL);
   assert(resident(q) == 0 && planned(q) > 0 && unload(q) == 0);
   qv_tts_result r = {0};
+  qv_tts_stream_stats st_stats = {0};
   assert(speak(q, "Hello.", "../etc", &r, err, sizeof err) == QV_TTS_BAD_REQUEST);
   assert(speak(q, "   ", NULL, &r, err, sizeof err) == QV_TTS_BAD_REQUEST);
+  assert(speak_lang(q, "Hello.", NULL, "klingon", &r, err, sizeof err) == QV_TTS_BAD_REQUEST);
+  assert(speak_stream(q, "", NULL, NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(q, "   ", NULL, NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(q, "Hello.", "../etc", NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(q, "Hello.", NULL, "klingon", dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(q, "Hello.", NULL, NULL, NULL, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  char too_long[8194];
+  memset(too_long, 'a', 8193);
+  too_long[8193] = 0;
+  assert(speak_stream(q, too_long, NULL, NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
   assert(resident(q) == 0);
   close_tts(q);
+
+  // Synthetic CustomVoice fixture checks (no GPU).
+  const char *cv_fixture = "build/qwen3_tts_custom_fixture";
+  write_custom_voice_fixture(cv_fixture);
+  qv_tts *cv = open_voice(cv_fixture, NULL, err, sizeof err);
+  if (!cv) {
+    fprintf(stderr, "qwen3 custom_voice open(NULL): %s\n", err);
+    assert(0);
+  }
+  assert(!strcmp(device(cv), "metal") && !strcmp(arch(cv), "qwen3_tts"));
+  assert(variant(cv) && !strcmp(variant(cv), "custom_voice"));
+  assert(size(cv) && !strcmp(size(cv), "1b7"));
+  assert(sample_rate(cv) == 24000);
+  assert(speaker_count(cv) == 2 && speaker_name(cv, 2) == NULL);
+  int has_ryan = 0, has_dylan = 0;
+  for (uint32_t i = 0; i < speaker_count(cv); ++i) {
+    const char *nm = speaker_name(cv, i);
+    assert(nm);
+    if (!strcmp(nm, "ryan"))
+      has_ryan = 1;
+    if (!strcmp(nm, "dylan"))
+      has_dylan = 1;
+  }
+  assert(has_ryan && has_dylan);
+  assert(resident(cv) == 0 && planned(cv) > 0 && unload(cv) == 0);
+  err[0] = 0;
+  assert(speak_lang(cv, "Hello.", "nobody", NULL, &r, err, sizeof err) == QV_TTS_BAD_REQUEST);
+  assert(strstr(err, "dylan") && strstr(err, "ryan"));
+  assert(speak_lang(cv, "Hello.", "ryan", "klingon", &r, err, sizeof err) == QV_TTS_BAD_REQUEST);
+  assert(speak_stream(cv, "Hello.", "nobody", NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(cv, "Hello.", "ryan", "klingon", dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(cv, "", "ryan", NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(speak_stream(cv, too_long, "ryan", NULL, dummy_pcm_cb, NULL, &st_stats, err, sizeof err) ==
+         QV_TTS_BAD_REQUEST);
+  assert(resident(cv) == 0);
+  close_tts(cv);
+  // A server-wide WAV path is ignored for CustomVoice, and a speaker name is accepted.
+  cv = open_voice(cv_fixture, "/some/default.wav", err, sizeof err);
+  assert(cv && resident(cv) == 0);
+  close_tts(cv);
+  cv = open_voice(cv_fixture, "ryan", err, sizeof err);
+  assert(cv && resident(cv) == 0);
+  close_tts(cv);
+
   puts("voice_lane_test: Qwen3-TTS lane checks passed (no GPU)");
 }
 

@@ -15,6 +15,10 @@ build/qwen3_tts_talker_test: $(OBJ)/tests/qwen3_tts_talker_test.o $(OBJ)/src/qwe
 # Reference dumps from tools/qwen3_tts_reference.py: a sampled run that stops
 # by itself (--sample 1) and a greedy run, under QT_REF (default build/qwen3_tts;
 # qwen3-tts-cpu-test reads QT_REF as one dump and runs model-free without it).
-.PHONY: qwen3-tts-talker-test
+.PHONY: qwen3-tts-talker-test qwen3-tts-synthetic-gpu-test
 qwen3-tts-talker-test: build/qwen3_tts_talker_test
 	build/qwen3_tts_talker_test $(MODEL) $(or $(QT_REF),build/qwen3_tts)/sample1 $(or $(QT_REF),build/qwen3_tts)/ref1
+
+# GPU: synthetic 0.6B-shaped (has_proj == 0) check; run only in a quench-build gpu window (not a CPU goal).
+qwen3-tts-synthetic-gpu-test: build/qwen3_tts_talker_test
+	build/qwen3_tts_talker_test --synthetic
