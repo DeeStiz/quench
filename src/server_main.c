@@ -1472,10 +1472,10 @@ static void chat_locked(server *s, connection *c, json_t *body,
                          (qt_quirks(s->tokenizer) &
                           (QD_TOK_QWEN38_TEMPLATE | QD_TOK_CASCADE3_TEMPLATE)) != 0;
   qc_options o = {.generation_prompt = 1,
-                  .preserve_thinking = default_preserve
-                      ? !json_is_false(preserve)
-                      : (json_is_boolean(truncate) ? json_is_false(truncate)
-                                                   : json_is_true(preserve))};
+                  .preserve_thinking = json_is_boolean(truncate)
+                      ? json_is_false(truncate)
+                      : (json_is_boolean(preserve) ? json_is_true(preserve)
+                                                   : default_preserve)};
   if (qc_effort_for(s->tokenizer,
                     json_is_boolean(thinking) ? json_is_true(thinking) : -1,
                     effort_name(pol, qt_quirks(s->tokenizer),
