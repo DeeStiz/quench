@@ -1,9 +1,14 @@
 #include "decision.h"
+#include "version.h"
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
 int main(int argc, char **argv) {
+  if (argc == 2 && quench_is_version_flag(argv[1])) {
+    quench_print_version("quench-decision");
+    return 0;
+  }
   char path[PATH_MAX];
   const char *slash = strrchr(argv[0], '/');
   snprintf(path, sizeof path, "%.*sstages.metallib", slash ? (int)(slash + 1 - argv[0]) : 0, argv[0]);

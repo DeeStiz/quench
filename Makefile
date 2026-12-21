@@ -13,7 +13,12 @@ else
 .DELETE_ON_ERROR:
 CC = clang
 PYTHON ?= python3.15
-CPPFLAGS += -Iinclude
+QUENCH_VERSION ?= $(or $(strip $(shell cat VERSION 2>/dev/null)),0.0.0-dev)
+QUENCH_GIT_SHA ?= $(strip $(shell git rev-parse --short=12 HEAD 2>/dev/null))
+CPPFLAGS += -Iinclude -DQUENCH_VERSION=\"$(QUENCH_VERSION)\"
+ifneq ($(QUENCH_GIT_SHA),)
+CPPFLAGS += -DQUENCH_GIT_SHA=\"$(QUENCH_GIT_SHA)\"
+endif
 ifeq ($(shell uname -s),Linux)
 CPPFLAGS += -D_DEFAULT_SOURCE
 DEAD_STRIP_CFLAGS = -ffunction-sections -fdata-sections
@@ -73,6 +78,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
+$(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o: VERSION
 
 build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/gguf.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)

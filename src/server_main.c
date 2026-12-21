@@ -40,6 +40,7 @@
 #include "server_memory.h"
 #include "park_shed.h"
 #include "tuning.h"
+#include "version.h"
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -2030,7 +2031,8 @@ static void handle(server *s, int fd) {
                     "GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
     send_all(&c, h, strlen(h));
   } else if (!strcmp(path, "/health")) {
-    respond_json(&c, 200, json_pack("{s:s}", "status", "ok"));
+    respond_json(&c, 200,
+                 json_pack("{s:s,s:s}", "status", "ok", "version", QUENCH_VERSION));
   } else if (!key_ok) {
     respond_error(&c, 401, "invalid_request_error", "invalid_api_key",
                   "missing or wrong API key");
@@ -2199,7 +2201,8 @@ static int usage_exit(const char *message) {
           "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
           "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
           "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
-          "[--metallib PATH]\n",
+          "[--metallib PATH]\n"
+          "       quench-server --version\n",
           message);
   return 2;
 }
@@ -2352,6 +2355,10 @@ static int print_plan(server *s) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && quench_is_version_flag(argv[1])) {
+    quench_print_version("quench-server");
+    return 0;
+  }
   if (argc < 2)
     return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
   const char *alt_drafts[MAX_MODELS - 1];
@@ -2983,10 +2990,10 @@ int main(int argc, char **argv) {
   if (cfg.model_count) {
     const qd_provider_policy *primary_pol =
         qd_provider_policy_for_arch(cfg.models[0].arch);
-    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
+    say("serving %s (%s, ~%.1f GiB) on http://%s:%d/v1 (quench %s, context %u, prefix reuse %s, kv-cache %s, draft %s, %u chat + %u image + %u tts + %u asr + %u video, gpu budget %.1f GiB) after %.1f s",
         cfg.models[0].name, qd_engine_arch(s.engine),
         (double)llm_resident_bytes(&s, 0) / (double)(1ull << 30), host, port,
-        cfg.models[0].cache.capacity,
+        QUENCH_VERSION, cfg.models[0].cache.capacity,
         cfg.reuse && qd_policy_has(primary_pol, QD_CAP_REUSE) ? "on" : "off",
         cfg.models[0].cache.kv_cache_q4 ? "nvfp4" : "bf16",
         qd_engine_draft_mode(s.engine), cfg.model_count, cfg.image_model_count,

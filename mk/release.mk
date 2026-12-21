@@ -1,0 +1,67 @@
+# Version checks (portable) and self-contained macOS release archives.
+.PHONY: version-test release
+
+portable-test: version-test
+
+version-test: build/quench
+	$(PYTHON) tests/version_test.py build/quench
+
+RELEASE_NAME := quench-v$(QUENCH_VERSION)-macos-arm64
+RELEASE_DIR := build/release/$(RELEASE_NAME)
+RELEASE_TARBALL := build/release/$(RELEASE_NAME).tar.gz
+RELEASE_SHA256 := $(RELEASE_TARBALL).sha256
+RELEASE_BINS := build/quench build/quench-generate build/quench-server build/quench-tune build/quench-decision
+RELEASE_VERSION_OBJS := $(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o \
+  $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o
+RELEASE_STATIC_JANSSON ?= 1
+RELEASE_METAL41 ?= 0
+
+ifeq ($(RELEASE_METAL41),1)
+RELEASE_METALLIBS := build/stages.metallib build/metal41/stages.metallib
+else
+RELEASE_METALLIBS := build/stages.metallib
+endif
+
+release:
+	@if [ "$$(uname -s)" != "Darwin" ] || [ "$$(uname -m)" != "arm64" ]; then \
+		echo "make release requires Apple Silicon macOS (Darwin arm64)" >&2; \
+		exit 1; \
+	fi
+	@json_libs='$(JSON_LIBS)'; \
+	if [ '$(RELEASE_STATIC_JANSSON)' = '1' ]; then \
+		libdir="$$(pkg-config --variable=libdir jansson 2>/dev/null || true)"; \
+		static_lib="$$libdir/libjansson.a"; \
+		if [ ! -f "$$static_lib" ]; then \
+			echo "missing static libjansson.a at $$static_lib (set RELEASE_STATIC_JANSSON=0 to link dynamically)" >&2; \
+			exit 1; \
+		fi; \
+		json_libs="$$static_lib"; \
+	fi; \
+	rm -f $(RELEASE_BINS) $(RELEASE_VERSION_OBJS); \
+	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
+	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
+	@mkdir -p "$(RELEASE_DIR)"
+	@cp $(RELEASE_BINS) build/stages.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md README.md "$(RELEASE_DIR)/"
+	@if [ '$(RELEASE_METAL41)' = '1' ]; then \
+		mkdir -p "$(RELEASE_DIR)/metal41"; \
+		cp build/metal41/stages.metallib "$(RELEASE_DIR)/metal41/"; \
+	fi
+	@$(PYTHON) tests/version_test.py \
+		"$(RELEASE_DIR)/quench" \
+		"$(RELEASE_DIR)/quench-generate" \
+		"$(RELEASE_DIR)/quench-server" \
+		"$(RELEASE_DIR)/quench-tune" \
+		"$(RELEASE_DIR)/quench-decision"
+	@if [ '$(RELEASE_STATIC_JANSSON)' = '1' ]; then \
+		for bin in quench quench-generate quench-server quench-tune quench-decision; do \
+			bad="$$(otool -L "$(RELEASE_DIR)/$$bin" | tail -n +2 | awk '{print $$1}' | grep -Ev '^(/System/Library/|/usr/lib/)' || true)"; \
+			if [ -n "$$bad" ]; then \
+				echo "release binary $$bin has non-system dynamic dependencies:" >&2; \
+				echo "$$bad" >&2; \
+				exit 1; \
+			fi; \
+		done; \
+	fi
+	@COPYFILE_DISABLE=1 tar -czf "$(RELEASE_TARBALL)" -C build/release "$(RELEASE_NAME)"
+	@(cd build/release && shasum -a 256 "$(RELEASE_NAME).tar.gz" > "$(RELEASE_NAME).tar.gz.sha256")
+	@cat "$(RELEASE_SHA256)"
