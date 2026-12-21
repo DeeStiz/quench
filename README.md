@@ -276,6 +276,8 @@ Historical Qwen4 records: [original measurements](docs/qwen4-history.md), [verif
 
 Quench is named for the fast cooling step that hardens metal. Releases at `DeeStiz/quench` track recorded dependency and model provenance, reproducible benchmark fixtures with redistribution rights, and the tested combinations of checkpoint, quantization, and hardware.
 
+The release version lives in [`VERSION`](VERSION) (`quench --version`, `quench-generate --version`, `quench-server --version`, and `GET /health`). On Apple Silicon macOS, `make release` builds a self-contained arm64 tarball (with `libjansson.a` linked statically) and SHA-256 checksum under `build/release/`.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing, and submitting changes.
 
 ## License

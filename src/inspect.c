@@ -14,11 +14,16 @@
 #include "check.h"
 #include "checkpoint.h"
 #include "gguf.h"
+#include "version.h"
 
 static const char *const labels[] = {"backbone", "mtp", "ple", "vision", "audio"};
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && (quench_is_version_flag(argv[1]) || !strcmp(argv[1], "version"))) {
+        quench_print_version("quench");
+        return 0;
+    }
 #ifdef __APPLE__
     if (argc >= 2 && (!strcmp(argv[1], "hardware") || !strcmp(argv[1], "tune"))) {
         char exe[4096];
@@ -40,6 +45,7 @@ int main(int argc, char **argv)
 #ifdef __APPLE__
                 "\n       quench hardware | tune [--help]"
 #endif
+                "\n       quench version | --version"
                 );
     char error[512];
     if (!strcmp(argv[1], "inspect") && qg_is_gguf(argv[2])) {

@@ -267,3 +267,7 @@ src/server_memory.c
 src/server_memory.h
 tests/park_shed_test.c
 mk/server_memory.mk
+VERSION
+src/version.h
+mk/release.mk
+tests/version_test.py

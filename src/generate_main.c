@@ -22,6 +22,7 @@
 #include "provider_policy.h"
 #include "stage_device.h"
 #include "tuning.h"
+#include "version.h"
 
 #include <jansson.h>
 #include <libproc.h>
@@ -52,7 +53,8 @@ static int usage(const char *message) {
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] [--dflash-max-rows N] "
           "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
           "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
-          "[--metallib PATH] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--loop-depth N]\n",
+          "[--metallib PATH] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--loop-depth N]\n"
+          "       quench-generate --version\n",
           message);
   return 2;
 }
@@ -68,6 +70,10 @@ static int number(const char *s, uint32_t *out) {
 
 int main(int argc, char **argv) {
   double started = now();
+  if (argc == 2 && quench_is_version_flag(argv[1])) {
+    quench_print_version("quench-generate");
+    return 0;
+  }
   if (argc < 2)
     return usage("missing model (a folder, or a name in ~/.quench/models)");
   char model_dir[PATH_MAX], dflash_dir[PATH_MAX];

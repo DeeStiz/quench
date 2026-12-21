@@ -13,7 +13,7 @@ SERVER_STUB_PARTS = $$(ENGINE_OBJECTS) $(CHAT) $$(DECISION) $$(VISION) \
     server_lanes.o server_media.o server_media_http.o server_progress.o server_embed.o \
     server_plan.o server_queue.o server_catalog.o server_memory.o)
 
-$(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile | $(OBJ)/tests
+$(OBJ)/tests/server_main_stub.o: src/server_main.c tests/server_stub_engine.h Makefile VERSION | $(OBJ)/tests
 	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -include tests/server_stub_engine.h -c $< -o $@
 
 build/quench-server-stub: $(OBJ)/tests/server_main_stub.o $(OBJ)/tests/server_stub_engine.o $(SERVER_STUB_PARTS)

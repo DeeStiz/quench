@@ -1,7 +1,12 @@
 #include "tuning.h"
+#include "version.h"
 #include <stdio.h>
 
 int main(int argc, char **argv) {
+  if (argc == 2 && quench_is_version_flag(argv[1])) {
+    quench_print_version("quench-tune");
+    return 0;
+  }
   int help = argc == 3 && !strcmp(argv[2], "--help");
   int result = help ? 0 : tune_command(argc, argv);
   if (help || result == 2)

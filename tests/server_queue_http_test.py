@@ -267,11 +267,17 @@ def fair_order(server):
           and state["waiting_clients"] == 4 and "holder" in state["running_client"]
           and state["running_s"] > 0, state)
     slow = []
+    health_body = None
     for path in ("/health", "/v1/models", "/v1/quench/queue", "/v1/models/stub"):
-        status, _, seconds = server.get(path)
+        status, body, seconds = server.get(path)
+        if path == "/health":
+            health_body = body
         if status != 200 or seconds > 1:
             slow.append((path, status, seconds))
     check("health, catalog and status answer during a generation", not slow, slow)
+    expected_version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
+    check("health reports version",
+          health_body == {"status": "ok", "version": expected_version}, health_body)
     status, _, reply, seconds = server.post("/v1/chat/completions", chat("x", 0))
     check("an invalid request is refused without waiting", status == 400 and seconds < 1,
           (status, reply, seconds))
