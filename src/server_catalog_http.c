@@ -237,14 +237,15 @@ void queue_status(server *s, connection *c) {
   sq_stats q;
   sq_gate_stats(&s->queue, &q);
   respond_json(c, 200,
-               json_pack("{s:s,s:b,s:f,s:s,s:i,s:i,s:i,s:f,s:I,s:I,s:I,s:I,s:f,s:f,s:f}",
+               json_pack("{s:s,s:b,s:f,s:s,s:i,s:i,s:i,s:i,s:f,s:I,s:I,s:I,s:I,s:I,s:f,s:f,s:f}",
                          "object", "quench.queue", "running", q.running, "running_s",
                          q.running_s, "running_client", q.running_client, "waiting",
-                         (int)q.waiting, "waiting_clients", (int)q.clients, "max_waiting",
-                         (int)q.max_waiting, "max_wait_s", s->cfg->queue_wait, "served",
-                         (json_int_t)q.served, "rejected", (json_int_t)q.rejected,
-                         "timed_out", (json_int_t)q.timed_out, "cancelled",
-                         (json_int_t)q.cancelled, "last_wait_s", q.last_wait_s,
+                         (int)q.waiting, "paused", (int)q.paused, "waiting_clients",
+                         (int)q.clients, "max_waiting", (int)q.max_waiting, "max_wait_s",
+                         s->cfg->queue_wait, "served", (json_int_t)q.served, "rejected",
+                         (json_int_t)q.rejected, "timed_out", (json_int_t)q.timed_out,
+                         "cancelled", (json_int_t)q.cancelled, "preemptions",
+                         (json_int_t)q.preemptions, "last_wait_s", q.last_wait_s,
                          "longest_wait_s", q.longest_wait_s, "recent_request_s",
                          q.service_s));
 }

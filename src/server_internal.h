@@ -88,6 +88,8 @@ typedef struct {
   uint32_t queue_depth;
   double queue_wait, queue_beat;
   int adaptive_reasoning, step_reasoning, compact_tools, early_mark, defer_opencode;
+  int preempt;
+  double preempt_slice_s, preempt_max_gib;
   tune_options tune;
   uint32_t chunk;
   uint32_t model_count;
@@ -149,6 +151,7 @@ typedef struct {
   char active_draft[64];
   int active_dflash_cap;
   qd_engine *engine;
+  uint64_t engine_gen;
   qt_tokenizer *tokenizer, *cached[ENGINE_SLOTS];
   int report_setup;
   qv_cache *images;

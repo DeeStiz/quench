@@ -39,6 +39,7 @@
 #include "server_queue.h"
 #include "server_memory.h"
 #include "park_shed.h"
+#include "turn_state.h"
 #include "tuning.h"
 #include "version.h"
 
@@ -145,6 +146,7 @@ typedef struct {
   int closed_loop, closed_budget, report_budget;
   const char *step;
   uint32_t budget;
+  struct preempt_ctx *preempt;
 } reply;
 
 // The event-stream head, once: a queued request's keep-alive may have sent it
@@ -569,6 +571,37 @@ static void *keep_warm(void *ctx) {
   return NULL;
 }
 
+typedef struct preempt_ctx {
+  server *s;
+  connection *c;
+  uint64_t ticket;
+  double slice_s;
+} preempt_ctx;
+
+static int server_preempt_check(void *context, uint32_t generated) {
+  (void)generated;
+  reply *x = context;
+  preempt_ctx *p = x->preempt;
+  if (!p || x->c->broken || x->ended || x->stops.sequence || x->closed_loop ||
+      x->closed_budget)
+    return 0;
+  return sq_gate_should_yield(&p->s->queue, p->ticket, p->slice_s);
+}
+
+static uint64_t model_name_key(const char *name) {
+  uint64_t h = 0xcbf29ce484222325ull;
+  for (const unsigned char *p = (const unsigned char *)(name ? name : ""); *p; ++p)
+    h = (h ^ *p) * 0x100000001b3ull;
+  // Set high bit so discovered hashes never collide with 1..MAX_MODELS or UINT64_MAX.
+  h |= 1ull << 63;
+  return h == UINT64_MAX ? h - 1 : h;
+}
+
+static uint64_t slot_model_key(const server *s, uint32_t target) {
+  return target >= MAX_MODELS ? model_name_key(s->cfg->models[target].name)
+                              : (uint64_t)target + 1u;
+}
+
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
@@ -579,6 +612,7 @@ static int reopen(server *s) {
   qd_engine_close(s->engine);
   double closed = now();
   s->engine = NULL;
+  ++s->engine_gen;
   // A reload or rollback must not reuse a tokenizer with replaced weights.
   if (m->stamp && !qs_checkpoint_current(m->dir, m->stamp)) {
     update_llm_meta(s);
@@ -910,7 +944,8 @@ int find_media_slot(const media_slot *slots, uint32_t count,
 
 static void chat_locked(server *s, connection *c, json_t *body,
                         const char *requested, uint32_t target, int overlapped,
-                        double queued_s) {
+                        double queued_s, const sq_wait *wait_ctx,
+                        uint64_t ticket, int *still_holds_lane) {
   json_t *messages = json_object_get(body, "messages");
   char error[512];
   int switched = switch_model(s, target, error, sizeof error);
@@ -1123,6 +1158,13 @@ static void chat_locked(server *s, connection *c, json_t *body,
       turn_mark = i;
       break;
     }
+  uint64_t start_gen = s->engine_gen;
+  preempt_ctx pc = {.s = s,
+                    .c = c,
+                    .ticket = ticket,
+                    .slice_s = s->cfg->preempt_slice_s};
+  int allow_preempt = s->cfg->preempt && !vision.count && ticket != 0;
+  x.preempt = allow_preempt ? &pc : NULL;
   qd_engine_request q = {.ids = ids.ids, .count = count, .max_tokens = max_tokens,
                          .stops = stops, .stop_count = stop_count, .emit = on_ids,
                          .context = &x,
@@ -1131,12 +1173,79 @@ static void chat_locked(server *s, connection *c, json_t *body,
                          .turn_mark = turn_mark,
                          .prefill_progress = pol->prefill_progress_sse ? on_prefill : NULL,
                          .vision = vision.count ? &vision : NULL,
-                         .sampling = &sampling};
+                         .sampling = &sampling,
+                         .preempt_check = allow_preempt ? server_preempt_check : NULL,
+                         .turn_max_bytes = (uint64_t)(s->cfg->preempt_max_gib * (double)(1ull << 30))};
   qd_engine_result result = {0};
+  qd_turn_state *ts = NULL, *next_ts = NULL;
+  const char *pause_err = NULL;
+  double decode_wall_total = 0.0;
+  uint32_t preempt_count = 0;
+  int have_initial = 0;
+  uint32_t init_reused = 0, init_shared = 0, init_reuse_source = 0, init_fork = 0;
+  double init_first_id_s = 0.0;
   if (c->profile)
     profile_memory("start", c->send_s);
   double start = now();
-  int status = qd_engine_stream(s->engine, &q, &result);
+  int status = 0;
+  for (;;) {
+    next_ts = NULL;
+    q.resume_turn = ts;
+    q.turn_out = allow_preempt ? &next_ts : NULL;
+    status = qd_engine_stream(s->engine, &q, &result);
+    if (!have_initial) {
+      init_reused = result.reused;
+      init_shared = result.shared;
+      init_reuse_source = result.reuse_source;
+      init_fork = result.fork;
+      init_first_id_s = result.first_id_s;
+      have_initial = 1;
+    }
+    decode_wall_total += result.decode_wall_s;
+    if (status || !next_ts || x.parse_failed || x.ended || x.stops.sequence ||
+        x.closed_loop || x.closed_budget || c->broken) {
+      qd_turn_state_free(next_ts);
+      next_ts = NULL;
+      break;
+    }
+    qd_turn_state_free(ts);
+    ts = next_ts;
+    next_ts = NULL;
+    ++preempt_count;
+    // Pin the LLM lane across yield so Decision/Image cannot evict the engine
+    // while a paused turn snapshot references it.
+    ql_pin(&s->lanes, QL_LANE_LLM);
+    llm_release(s);
+    sq_pass yp;
+    sq_result yr = sq_gate_yield(&s->queue, wait_ctx, ticket, &yp);
+    if (yr != SQ_RUN) {
+      ql_unpin(&s->lanes, QL_LANE_LLM);
+      *still_holds_lane = 0;
+      qd_turn_state_free(ts);
+      ts = NULL;
+      say("dropped paused %s after %.1f s: the client left",
+          wait_ctx && wait_ctx->label ? wait_ctx->label : "client", yp.wait_s);
+      qv_free(&vision);
+      goto cleanup;
+    }
+    overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
+    ql_unpin(&s->lanes, QL_LANE_LLM);
+    if (!s->engine || s->engine_gen != start_gen) {
+      qd_turn_state_free(ts);
+      ts = NULL;
+      status = -1;
+      pause_err = "engine changed while request was paused";
+      break;
+    }
+  }
+  if (have_initial) {
+    result.reused = init_reused;
+    result.shared = init_shared;
+    result.reuse_source = init_reuse_source;
+    result.fork = init_fork;
+    result.first_id_s = init_first_id_s;
+  }
+  qd_turn_state_free(ts);
   qv_free(&vision);
   double wall = now() - start;
   if (c->profile)
@@ -1158,7 +1267,9 @@ static void chat_locked(server *s, connection *c, json_t *body,
   // The engine may have verified a suffix beyond a string stop.
   uint32_t completion = x.stops.sequence ? x.generated : result.generated;
   if (status || x.parse_failed) {
-    const char *why = status ? qd_engine_error(s->engine) : "cannot decode generated ID";
+    const char *why = pause_err ? pause_err
+                    : status ? qd_engine_error(s->engine)
+                             : "cannot decode generated ID";
     say("request failed: %s", why);
     if (x.stream && x.anthropic)
       qa_stream_error(&x.qa, "api_error", why);
@@ -1166,7 +1277,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
       sse(&x, json_pack("{s:{s:s,s:s}}", "error", "message", why, "type", "server_error"));
     else
       respond_error(c, 500, "server_error", NULL, why);
-    if (status)
+    if (status && !pause_err)
       reopen(s);
   } else if (x.stream && x.anthropic) {
     const char *sr = qa_map_stop_reason(finish, x.call_count > 0, sequence != NULL);
@@ -1211,18 +1322,20 @@ static void chat_locked(server *s, connection *c, json_t *body,
     }
     static const char *const sources[] = {"none", "snapshot", "live", "exact",
                                           "parked", "disk prefix"};
-    double tps = result.decode_wall_s > 0 ? completion / result.decode_wall_s : 0;
-    char fork[32] = "", queued[40] = "";
+    double tps = decode_wall_total > 0 ? completion / decode_wall_total : 0;
+    char fork[32] = "", queued[40] = "", preempted[32] = "";
     if (result.fork)
       snprintf(fork, sizeof fork, ", save point %u", result.fork);
     if (queued_s > 0)
       snprintf(queued, sizeof queued, ", queued %.2f s", queued_s);
+    if (preempt_count)
+      snprintf(preempted, sizeof preempted, ", preempted %u", preempt_count);
     // drafts: accepted of proposed (head and copied), then the copied drafts
     // alone and their blocks; gpu: decode GPU time per output token.
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
         "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u (copied %u/%u "
         "in %u blocks), gpu %.2f "
-        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s%s",
+        "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s%s%s",
         count, result.reused, sources[result.reuse_source % (sizeof sources / sizeof *sources)],
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
@@ -1230,7 +1343,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
         sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
-        result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued);
+        result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued, preempted);
   }
 cleanup:
   qc_parser_free(x.parser);
@@ -1300,8 +1413,9 @@ static int queue_tick(void *context, const sq_pass *p) {
 // (sq_gate_leave when done) after pass->wait_s seconds. -1: it was refused
 // (and answered) or its client left.
 static int queue_enter(server *s, connection *c, const request *r, const char *user,
-                       int stream, int background, sq_pass *pass) {
-  char label[SQ_LABEL], peer[INET_ADDRSTRLEN] = "";
+                       int stream, int background, uint64_t model_key,
+                       char label[SQ_LABEL], sq_pass *pass) {
+  char peer[INET_ADDRSTRLEN] = "";
   struct sockaddr_in from;
   socklen_t size = sizeof from;
   if (!getpeername(c->fd, (struct sockaddr *)&from, &size) && from.sin_family == AF_INET)
@@ -1309,7 +1423,8 @@ static int queue_enter(server *s, connection *c, const request *r, const char *u
   queue_wait wait = {.s = s, .c = c, .client = label, .stream = stream,
                      .http11 = r->http11, .beat = s->cfg->queue_beat};
   sq_wait w = {.client = sq_client_id(user, r->authorization, r->user_agent, peer,
-                                      label, sizeof label),
+                                      label, SQ_LABEL),
+               .model_key = model_key,
                .label = label, .max_wait_s = s->cfg->queue_wait, .poll_s = 0.1,
                .tick = queue_tick, .context = &wait, .background = background};
   sq_result result = sq_gate_enter(&s->queue, &w, pass);
@@ -1360,11 +1475,16 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     return;
   }
   sq_pass pass;
+  char label[SQ_LABEL] = "";
   int background = s->cfg->defer_opencode && requested && want_idx >= 0 &&
                    s->cfg->models[want_idx].arch == QD_ARCH_MUSE_GLIMMER &&
                    qc_opencode_background(body);
+  int stream = json_is_true(json_object_get(body, "stream"));
+  uint64_t mkey = discovered ? model_name_key(entry.plan.name)
+                  : want_idx >= 0 ? (uint64_t)want_idx + 1u
+                                  : 0;
   if (queue_enter(s, c, r, json_string_value(json_object_get(body, "user")),
-                  json_is_true(json_object_get(body, "stream")), background, &pass)) {
+                  stream, background, mkey, label, &pass)) {
     json_decref(body);
     return;
   }
@@ -1379,10 +1499,19 @@ static void chat_with_body(server *s, connection *c, request *r, json_t *body) {
     json_decref(body);
     return;
   }
+  sq_gate_set_model(&s->queue, pass.ticket, slot_model_key(s, target));
   int overlapped = ql_acquire(&s->lanes, QL_LANE_LLM, llm_resident_bytes(s, target));
-  chat_locked(s, c, body, requested, target, overlapped, pass.wait_s);
-  llm_release(s);
-  sq_gate_leave(&s->queue);
+  queue_wait ywait = {.s = s, .c = c, .client = label, .stream = stream,
+                      .http11 = r->http11, .announced = 1,
+                      .beat = s->cfg->queue_beat};
+  sq_wait yw = {.label = label, .poll_s = 0.1, .tick = queue_tick, .context = &ywait};
+  int still_holds_lane = 1;
+  chat_locked(s, c, body, requested, target, overlapped, pass.wait_s, &yw,
+              pass.ticket, &still_holds_lane);
+  if (still_holds_lane) {
+    llm_release(s);
+    sq_gate_leave(&s->queue);
+  }
   json_decref(body);
 }
 
@@ -1480,7 +1609,8 @@ static void load_model(server *s, connection *c, const request *r) {
   }
   uint32_t target = (uint32_t)idx;
   // A switch takes its turn with the chat requests instead of passing them.
-  if (queue_enter(s, c, r, NULL, 0, 0, &(sq_pass){0}))
+  char label[SQ_LABEL] = "";
+  if (queue_enter(s, c, r, NULL, 0, 0, UINT64_MAX, label, &(sq_pass){0}))
     return;
   if (discovered && prepare_discovered(s, c, &entry, &target)) {
     sq_gate_leave(&s->queue);
@@ -1694,6 +1824,7 @@ int main(int argc, char **argv) {
   config cfg = {.model_count = 1,
                 .image_resident = 1, .gpu_budget_gib = 32.0,
                 .queue_depth = 64,
+                .preempt_slice_s = 0.5, .preempt_max_gib = 2.0,
                 .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
                 .presence = NAN, .top_k = -1};
   cfg.tune.server = 1;
@@ -1721,6 +1852,20 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--early-prefix-mark")) { cfg.early_mark = 1; continue; }
+    if (!strcmp(a, "--preempt")) { cfg.preempt = 1; continue; }
+    if (!strcmp(a, "--no-preempt")) { cfg.preempt = 0; continue; }
+    if (!strcmp(a, "--preempt-slice-s")) {
+      if (!value || parse_real(value, 0.05, 60.0, &cfg.preempt_slice_s))
+        return usage_exit("--preempt-slice-s requires 0.05-60 seconds");
+      ++i;
+      continue;
+    }
+    if (!strcmp(a, "--preempt-max-gib")) {
+      if (!value || parse_real(value, 0.0, 64.0, &cfg.preempt_max_gib))
+        return usage_exit("--preempt-max-gib requires 0 (no cap) or <= 64 GiB");
+      ++i;
+      continue;
+    }
     if (!strcmp(a, "--defer-opencode-background")) { cfg.defer_opencode = 1; continue; }
     if (!strcmp(a, "--compact-opencode-tools")) { cfg.compact_tools = 1; continue; }
     if (!strcmp(a, "--step-reasoning")) { cfg.step_reasoning = 1; continue; }

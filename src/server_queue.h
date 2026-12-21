@@ -12,7 +12,8 @@
 //
 // Opt-in background requests yield to up to 16 foreground turns. When
 // only those wait, leave a short idle interval for the next foreground
-// tool result. Neither class interrupts a running generation.
+// tool result. With server preemption enabled, a running request yields
+// between verification blocks via sq_should_yield/sq_yield and resumes later.
 //
 // sq_queue is the scheduler alone: no threads, no clock (the caller passes
 // the time), no engine. sq_gate wraps it for the server's connection threads.
@@ -39,9 +40,11 @@ typedef enum {
 typedef struct {
   uint64_t ticket; // 0: none
   uint64_t client;
+  uint64_t model_key; // 0: any/active model; nonzero: slot or discovered hash
   unsigned yields; // foreground starts left before regaining ordinary priority
-  uint64_t turn; // the client's place in the round
-  double since;  // when it started waiting, then when it started running
+  int paused;      // 1 while yielded and waiting to resume with turn state
+  uint64_t turn;   // the client's place in the round
+  double since;    // when it started waiting, then when it started running
   char label[SQ_LABEL];
 } sq_request;
 
@@ -52,8 +55,8 @@ typedef struct {
   sq_request running;                 // ticket 0 while the lane is free
   uint64_t next_ticket, next_turn;
   // Requests given the lane, refused at the depth limit, removed after
-  // waiting too long, and removed because their caller gave up.
-  uint64_t served, rejected, timed_out, cancelled;
+  // waiting too long, removed because their caller gave up, and preempted.
+  uint64_t served, rejected, timed_out, cancelled, preemptions;
   double last_wait_s, longest_wait_s;
   double service_s; // recent time a request held the lane (moving average)
 } sq_queue;
@@ -84,6 +87,18 @@ uint64_t sq_finish(sq_queue *q, double now);
 // as cancelled, not served, and does not enter the average behind
 // sq_retry_after. Returns the ticket that takes the lane, or 0.
 uint64_t sq_skip(sq_queue *q, double now);
+// Returns 1 when the running ticket should pause and yield to the next waiter.
+// Foreground requests yield to another client's foreground request on the same
+// model after min_slice_s. Background requests yield to a same-model foreground
+// request immediately.
+int sq_should_yield(const sq_queue *q, uint64_t ticket, double now,
+                    double min_slice_s);
+// Moves the running ticket back into waiting[] (paused = 1), increments
+// preemptions, and starts the next runnable waiter via sq_poll. Returns SQ_WAIT
+// when yielded, or SQ_RUN when ticket does not hold the lane or waiting[] is full.
+sq_result sq_yield(sq_queue *q, uint64_t ticket, double now);
+// Updates the resolved model key for the running ticket (0 = match any).
+void sq_set_model(sq_queue *q, uint64_t ticket, uint64_t model_key);
 // Seconds a refused client should wait before retrying (1-60): about one
 // recent request.
 uint32_t sq_retry_after(const sq_queue *q);
@@ -108,6 +123,7 @@ typedef struct {
 
 // What a waiting request sees, and what sq_gate_enter reports.
 typedef struct {
+  uint64_t ticket;        // assigned ticket (0 when SQ_FULL)
   double wait_s;          // time queued so far (in total, on return)
   int turn;               // the request holds the lane: the last tick
   uint32_t ahead;         // waiting requests that run before it
@@ -119,6 +135,7 @@ typedef struct {
 
 typedef struct {
   uint64_t client;
+  uint64_t model_key; // 0: match active; nonzero: slot or discovered hash
   const char *label;
   double max_wait_s; // 0: wait as long as it takes
   int background; // yield briefly to foreground requests on the same queue
@@ -133,8 +150,8 @@ typedef struct {
   int running;
   double running_s;
   char running_client[SQ_LABEL];
-  uint32_t waiting, clients, max_waiting;
-  uint64_t served, rejected, timed_out, cancelled;
+  uint32_t waiting, paused, clients, max_waiting;
+  uint64_t served, rejected, timed_out, cancelled, preemptions;
   double last_wait_s, longest_wait_s, service_s;
 } sq_stats;
 
@@ -143,6 +160,10 @@ void sq_gate_destroy(sq_gate *g);
 // Blocks until the request holds the lane (SQ_RUN; pair with sq_gate_leave)
 // or is refused or removed (SQ_FULL, SQ_TIMEOUT, SQ_GONE). pass may be NULL.
 sq_result sq_gate_enter(sq_gate *g, const sq_wait *w, sq_pass *pass);
+int sq_gate_should_yield(sq_gate *g, uint64_t ticket, double min_slice_s);
+sq_result sq_gate_yield(sq_gate *g, const sq_wait *w, uint64_t ticket,
+                        sq_pass *pass);
+void sq_gate_set_model(sq_gate *g, uint64_t ticket, uint64_t model_key);
 void sq_gate_leave(sq_gate *g);
 void sq_gate_stats(sq_gate *g, sq_stats *out);
 

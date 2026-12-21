@@ -12,6 +12,7 @@
 #include "server_stub_engine.h"
 
 #include "../src/engine.h"
+#include "../src/turn_state.h"
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -92,30 +93,93 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
 
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result *r) {
   double start = now();
-  uint32_t n = 0, *script = NULL;
-  fprintf(stderr, "stub: a %u-ID prompt starts\n", q->count);
+  const qd_turn_state *ts = q->resume_turn;
+  uint32_t n = 0, max_tokens = q->max_tokens, *script = NULL, scripted_count = 0;
+  uint32_t stop_count = q->stop_count;
+  uint32_t stops[QD_TURN_MAX_STOPS] = {0};
+  if (stop_count > QD_TURN_MAX_STOPS)
+    stop_count = QD_TURN_MAX_STOPS;
+  if (stop_count && q->stops)
+    memcpy(stops, q->stops, (size_t)stop_count * sizeof *stops);
+  if (q->turn_out)
+    *q->turn_out = NULL;
   atomic_store(&g_streaming, 1);
-  record_prompt(q);
-  uint32_t scripted_count = scripted(&script);
-  ++g_requests;
-  while (n < q->max_tokens && (!script || n < scripted_count)) {
+  if (ts) {
+    n = ts->generated;
+    max_tokens = ts->max_tokens;
+    stop_count = ts->stop_count;
+    memcpy(stops, ts->stops, (size_t)stop_count * sizeof *stops);
+    r->first_id_s = ts->first_id_s;
+    r->decode_gpu_s = ts->decode_gpu_s;
+    if (ts->aux && ts->aux_bytes >= sizeof(uint32_t)) {
+      scripted_count = (uint32_t)(ts->aux_bytes / sizeof(uint32_t));
+      script = malloc(ts->aux_bytes);
+      if (script)
+        memcpy(script, ts->aux, ts->aux_bytes);
+    }
+    fprintf(stderr, "stub: a %u-ID prompt resumes at %u IDs\n", ts->prompt_count, n);
+  } else {
+    fprintf(stderr, "stub: a %u-ID prompt starts\n", q->count);
+    record_prompt(q);
+    scripted_count = scripted(&script);
+    ++g_requests;
+  }
+  uint32_t prompt_count = ts ? ts->prompt_count : q->count;
+  int paused = 0;
+  while (n < max_tokens && (!script || n < scripted_count)) {
     struct timespec pause = {.tv_sec = e->token_ms / 1000,
                              .tv_nsec = e->token_ms % 1000 * 1000000L};
     nanosleep(&pause, NULL);
     uint32_t id = script ? script[n] : 'a' + n % 26;
-    if (!n++)
+    if (!n++ && !ts)
       r->first_id_s = now() - start;
     int stop = 0;
-    for (uint32_t i = 0; script && i < q->stop_count; ++i)
-      stop |= q->stops[i] == id;
+    for (uint32_t i = 0; script && i < stop_count; ++i)
+      stop |= stops[i] == id;
     if (q->emit(q->context, &id, 1) || stop)
       break;
+    if (n < max_tokens && (!script || n < scripted_count) && q->preempt_check &&
+        q->turn_out && q->preempt_check(q->context, n)) {
+      qd_turn_state *out = qd_turn_state_new();
+      if (out) {
+        out->arch = 0;
+        out->version = QD_TURN_STATE_VERSION;
+        out->capacity = e->capacity;
+        out->prompt_count = prompt_count;
+        out->generated = n;
+        out->max_tokens = max_tokens;
+        out->stop_count = stop_count;
+        if (stop_count)
+          memcpy(out->stops, stops, (size_t)stop_count * sizeof *stops);
+        out->first_id_s = r->first_id_s;
+        out->decode_gpu_s = r->decode_gpu_s;
+        if (script && scripted_count &&
+            qd_turn_state_set_bytes(&out->aux, &out->aux_bytes, script,
+                                    (size_t)scripted_count * sizeof *script)) {
+          qd_turn_state_free(out);
+          out = NULL;
+        }
+        if (out && q->turn_max_bytes &&
+            qd_turn_state_bytes(out) > q->turn_max_bytes) {
+          qd_turn_state_free(out);
+          out = NULL;
+        }
+        if (out) {
+          *q->turn_out = out;
+          paused = 1;
+          fprintf(stderr, "stub: a %u-ID prompt paused after %u IDs\n",
+                  prompt_count, n);
+          break;
+        }
+      }
+    }
   }
   free(script);
   atomic_store(&g_streaming, 0);
   r->generated = n;
   r->decode_wall_s = now() - start;
-  fprintf(stderr, "stub: a %u-ID prompt ends after %u IDs\n", q->count, n);
+  if (!paused)
+    fprintf(stderr, "stub: a %u-ID prompt ends after %u IDs\n", prompt_count, n);
   return 0;
 }
 

@@ -26,6 +26,7 @@ typedef struct {
   int active;
   int loaded;
   int evicting;
+  uint32_t pinned; // non-evictable while paused snapshots depend on this lane
   uint64_t resident_bytes;
   double last_used;
   ql_evict_fn evict;
@@ -67,6 +68,8 @@ int ql_acquire(ql_coordinator *c, ql_lane lane, uint64_t needed_bytes);
 // Release lane after request completion and record post-request residency.
 void ql_release(ql_coordinator *c, ql_lane lane, uint64_t resident_bytes,
                 int still_loaded);
+void ql_pin(ql_coordinator *c, ql_lane lane);
+void ql_unpin(ql_coordinator *c, ql_lane lane);
 
 // Non-blocking acquire for background keep-warm ticks (only succeeds if lane
 // is loaded, idle, non-evicting, and has no queued requests).
