@@ -105,15 +105,26 @@ static void remove_at(sq_queue *q, uint32_t i) {
 }
 
 // The waiting request that runs next: the earliest arrival of the client
-// whose turn is lowest. -1 when none waits.
+// whose turn is lowest. -1 when none waits. Requests targeting a different
+// model wait behind any paused turn so an engine switch cannot invalidate it.
 static int next_index(const sq_queue *q) {
-  int best = -1;
+  uint64_t paused_model = 0;
   for (uint32_t i = 0; i < q->waiting_count; ++i)
+    if (q->waiting[i].paused && q->waiting[i].model_key) {
+      paused_model = q->waiting[i].model_key;
+      break;
+    }
+  int best = -1;
+  for (uint32_t i = 0; i < q->waiting_count; ++i) {
+    if (paused_model && q->waiting[i].model_key &&
+        q->waiting[i].model_key != paused_model)
+      continue;
     if (best < 0 ||
         (!q->waiting[i].yields && q->waiting[best].yields) ||
         (!!q->waiting[i].yields == !!q->waiting[best].yields &&
          q->waiting[i].turn < q->waiting[best].turn))
       best = (int)i;
+  }
   return best;
 }
 
@@ -206,6 +217,13 @@ int sq_should_yield(const sq_queue *q, uint64_t ticket, double now,
     return 0;
   if (w->model_key && q->running.model_key && w->model_key != q->running.model_key)
     return 0;
+  // Do not yield while any queued request targets another model or load, so
+  // pausing cannot trap an engine switch behind the yielded slice or starve it.
+  if (q->running.model_key)
+    for (uint32_t i = 0; i < q->waiting_count; ++i)
+      if (q->waiting[i].model_key &&
+          q->waiting[i].model_key != q->running.model_key)
+        return 0;
   if (!q->running.yields && w->yields)
     return 0;
   if (q->running.yields && !w->yields)

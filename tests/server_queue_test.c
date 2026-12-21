@@ -593,17 +593,28 @@ static void test_preemption(void) {
   q.waiting[1].model_key = 2;
   CHECK(!sq_should_yield(&q, a1, 10.0, 0.5));
   q.waiting[1].model_key = 1;
+  // Different model waiter queued behind same-model waiter -> do not preempt.
+  CHECK(sq_submit(&q, C, "c_other", 0.5, &c1) == SQ_WAIT);
+  q.waiting[2].model_key = 2;
+  CHECK(!sq_should_yield(&q, a1, 10.0, 0.5));
+  CHECK(sq_abandon(&q, c1, SQ_GONE));
   // Yield hands lane to B without double-counting served; A resumes before A's held a2.
   CHECK(sq_yield(&q, a1, 0.5) == SQ_WAIT);
   CHECK(sq_running(&q, b1) && q.preemptions == 1 && q.served == 2);
-  // C arrives while A is paused and B is running.
+  // Cross-model request from another client arriving while A is paused waits
+  // behind A, even if foreground.
+  uint64_t other = 0;
+  CHECK(sq_submit(&q, C + 1, "other", 0.55, &other) == SQ_WAIT);
+  q.waiting[q.waiting_count - 1].model_key = 2;
+  // Same-model C arrives while A is paused and B is running.
   CHECK(sq_submit(&q, C, "c1", 0.6, &c1) == SQ_WAIT);
-  // B finishes -> paused A resumes before C and A's held a2.
+  // B finishes -> paused A resumes before other and C.
   CHECK(sq_finish(&q, 0.7) == a1);
   CHECK(sq_running(&q, a1) && q.served == 2);
-  CHECK(sq_finish(&q, 1.0) == c1);
-  CHECK(sq_finish(&q, 1.1) == a2);
-  CHECK(sq_finish(&q, 1.2) == 0 && q.served == 4);
+  CHECK(sq_finish(&q, 1.0) == other);
+  CHECK(sq_finish(&q, 1.1) == c1);
+  CHECK(sq_finish(&q, 1.2) == a2);
+  CHECK(sq_finish(&q, 1.3) == 0 && q.served == 5);
 
   // Background request yields immediately to foreground waiter.
   sq_init(&q, 8);
