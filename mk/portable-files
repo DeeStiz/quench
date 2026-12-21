@@ -72,6 +72,9 @@ tests/qwen4_dims_test.c
 # Synthetic Qwen4 prefill, verify and decode graphs run without Metal.
 mk/qwen4.mk
 src/decode_build.c
+src/decode_build_internal.h
+src/decode_build_layers.c
+src/decode_build_draft.c
 tests/qwen4_graph_test.c
 # The graph scratch pool and its counting-backend test.
 src/scratch_pool.c
@@ -214,6 +217,8 @@ src/qwen35_park.h
 mk/qwen35_park.mk
 src/target_sampling.c
 src/decode_loop.c
+src/decode_loop_internal.h
+src/decode_loop_speculate.c
 src/dflash.c
 src/dspark.c
 src/verify_width.h
