@@ -742,10 +742,10 @@ void qp_private_close(qp_private_store *d) {
   if (d->store) {
     qp_store_close(d->store);
     d->store = NULL;
-  }
-  if (d->lock_fd >= 0) {
-    close(d->lock_fd);
-    d->lock_fd = -1;
+    if (d->lock_fd >= 0) {
+      close(d->lock_fd);
+      d->lock_fd = -1;
+    }
   }
 }
 

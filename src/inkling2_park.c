@@ -3,6 +3,7 @@
 #include "park_copy.h"
 #include "park_shed.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -144,6 +145,7 @@ int ink_park_init(ink_park_store *st, const ink_config *cfg, uint32_t capacity,
                   uint32_t kv_row_bytes, uint32_t park_count,
                   uint64_t park_bytes, uint32_t min_park_len) {
   memset(st, 0, sizeof *st);
+  st->disk.lock_fd = -1;
   st->cfg = *cfg;
   st->capacity = capacity;
   st->kv_row_bytes = kv_row_bytes;
@@ -164,6 +166,7 @@ int ink_park_init(ink_park_store *st, const ink_config *cfg, uint32_t capacity,
 }
 
 void ink_park_free(ink_park_store *st) {
+  ink_park_disk_close(st);
   free(st->live);
   for (uint32_t i = 0; i < INK_SNAPSHOTS; ++i)
     free_snapshot(&st->snaps[i]);
@@ -459,4 +462,121 @@ uint32_t ink_park_shed(ink_park_store *st, int level, uint64_t *freed) {
   if (freed)
     *freed = released;
   return k;
+}
+
+static uint64_t disk_payload_bytes(const ink_park_store *st,
+                                   const ink_dspark_hooks *ds, uint32_t len) {
+  uint64_t gbytes = global_kv_bytes(st, len);
+  uint64_t ds_l = (ds && ds->ctx) ? ds->local_bytes : 0;
+  uint64_t ds_g =
+      (ds && ds->ctx && ds->global_bytes) ? ds->global_bytes(ds->ctx, len) : 0;
+  return (uint64_t)len * sizeof(uint32_t) + st->conv_bytes + st->sliding_bytes +
+         gbytes + ds_l + ds_g;
+}
+
+int ink_park_disk_key(const char *model_dir, const char *library_path,
+                      int kv_cache_q4, int has_dspark, uint32_t capacity,
+                      uint32_t chunk, uint8_t key[32]) {
+  char fmt[32];
+  snprintf(fmt, sizeof fmt, "%s-ds%d", kv_cache_q4 ? "nvfp4" : "bf16",
+           has_dspark != 0);
+  return qp_model_namespace_hash("inkling2_loop", fmt, 1, model_dir, NULL,
+                                 library_path, capacity, chunk, key);
+}
+
+int ink_park_disk_open(ink_park_store *st, const char *root, uint64_t budget,
+                       const uint8_t key[32], char *err, size_t err_size) {
+  if (!st || !key)
+    return -1;
+  if (qp_private_open(&st->disk, root, "inkling2-v1", budget, err, err_size))
+    return -1;
+  memcpy(st->disk_key, key, sizeof st->disk_key);
+  return 0;
+}
+
+void ink_park_disk_close(ink_park_store *st) {
+  if (!st)
+    return;
+  qp_private_close(&st->disk);
+}
+
+void ink_park_disk_save(ink_park_store *st, const ink_visit_state *vs,
+                        ink_stage_data_fn data_fn, const ink_dspark_hooks *ds,
+                        const uint32_t *ids, uint32_t len, uint32_t chunk) {
+  if (!st || !st->disk.store || !vs || !ids || !len || !chunk ||
+      (len % chunk) || len > st->capacity)
+    return;
+  uint64_t id_bytes = (uint64_t)len * sizeof(uint32_t);
+  uint64_t gbytes = global_kv_bytes(st, len);
+  uint64_t ds_l = (ds && ds->ctx) ? ds->local_bytes : 0;
+  uint64_t ds_g =
+      (ds && ds->ctx && ds->global_bytes) ? ds->global_bytes(ds->ctx, len) : 0;
+  uint64_t total = disk_payload_bytes(st, ds, len);
+  if (total > st->park_bytes || total > SIZE_MAX)
+    return;
+  uint8_t *buf = malloc((size_t)total);
+  if (!buf)
+    return;
+  uint8_t *p = buf;
+  memcpy(p, ids, (size_t)id_bytes); p += id_bytes;
+  copy_conv_all(st, vs, data_fn, p, 1); p += st->conv_bytes;
+  copy_sliding_all(st, vs, data_fn, p, 1); p += st->sliding_bytes;
+  if (gbytes) {
+    copy_global_kv(st, vs, data_fn, p, len, 1);
+    p += gbytes;
+  }
+  if (ds_l) {
+    ds->copy_local(ds->ctx, p, 1);
+    p += ds_l;
+  }
+  if (ds_g)
+    ds->copy_global(ds->ctx, p, len, 1);
+  char err[160] = "";
+  if (qp_store_put(st->disk.store, st->disk_key, ids, len, buf, (size_t)total,
+                   err, sizeof err) < 0)
+    fprintf(stderr, "Inkling-2 prefix write failed: %s\n", err);
+  free(buf);
+}
+
+uint32_t ink_park_disk_resume(ink_park_store *st, const ink_visit_state *vs,
+                              ink_stage_data_fn data_fn,
+                              const ink_dspark_hooks *ds, const uint32_t *ids,
+                              uint32_t limit, uint32_t chunk) {
+  uint32_t n = 0;
+  if (!st || !st->disk.store || !vs || !ids || !limit || !chunk ||
+      qp_store_find_prefix(st->disk.store, st->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit || n > st->capacity || (n % chunk))
+    return 0;
+  uint64_t id_bytes = (uint64_t)n * sizeof(uint32_t);
+  uint64_t gbytes = global_kv_bytes(st, n);
+  uint64_t ds_l = (ds && ds->ctx) ? ds->local_bytes : 0;
+  uint64_t ds_g =
+      (ds && ds->ctx && ds->global_bytes) ? ds->global_bytes(ds->ctx, n) : 0;
+  uint64_t total = disk_payload_bytes(st, ds, n);
+  if (total > st->park_bytes || total > SIZE_MAX)
+    return 0;
+  uint8_t *buf = malloc((size_t)total);
+  if (!buf)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(st->disk.store, st->disk_key, ids, n, buf, (size_t)total,
+                        &got) == 1 &&
+           got == total && !memcmp(buf, ids, (size_t)id_bytes);
+  if (ok) {
+    uint8_t *p = buf + id_bytes;
+    copy_conv_all(st, vs, data_fn, p, 0); p += st->conv_bytes;
+    copy_sliding_all(st, vs, data_fn, p, 0); p += st->sliding_bytes;
+    if (gbytes) {
+      copy_global_kv(st, vs, data_fn, p, n, 0);
+      p += gbytes;
+    }
+    if (ds_l) {
+      ds->copy_local(ds->ctx, p, 0);
+      p += ds_l;
+    }
+    if (ds_g)
+      ds->copy_global(ds->ctx, p, n, 0);
+  }
+  free(buf);
+  return ok ? n : 0;
 }

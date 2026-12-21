@@ -59,6 +59,8 @@ typedef struct {
   uint32_t dflash_max_rows;
   const char *glimmer_prefix_dir;
   uint64_t glimmer_prefix_bytes;
+  const char *park_dir;
+  uint64_t park_disk_bytes;
 } model_slot;
 
 typedef struct {

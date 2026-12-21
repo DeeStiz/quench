@@ -7,6 +7,7 @@
 #define QUENCH_GEMMA4_PARK_H
 
 #include "gemma4_config.h"
+#include "park_store.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -23,6 +24,23 @@ uint64_t gemma4_park_bytes(const gemma4_park *p);
 // Memory pressure (park_shed.h): drop least recent parked conversations,
 // never the live one. Returns how many; *freed gets the host bytes released.
 uint32_t gemma4_park_shed(gemma4_park *p, int level, uint64_t *freed);
+
+// Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
+int gemma4_park_disk_key(const char *model_dir, const char *library_path,
+                         uint32_t capacity, uint32_t chunk, uint8_t key[32]);
+int gemma4_park_disk_open(gemma4_park *p, const char *root, uint64_t budget,
+                          const uint8_t key[32], char *err, size_t err_size);
+void gemma4_park_disk_close(gemma4_park *p);
+int gemma4_park_disk_enabled(const gemma4_park *p);
+void gemma4_park_disk_save(gemma4_park *p, const gemma4_config *cfg,
+                           const gemma4_roles *roles,
+                           void *(*data_fn)(unsigned), const uint32_t *ids,
+                           uint32_t len, uint32_t chunk);
+uint32_t gemma4_park_disk_resume(gemma4_park *p, const gemma4_config *cfg,
+                                 const gemma4_roles *roles,
+                                 void *(*data_fn)(unsigned),
+                                 const uint32_t *ids, uint32_t limit,
+                                 uint32_t chunk, uint32_t *out_slide_start);
 
 // Save live KV state (accessed via data_fn(handle)) into a parked LRU slot.
 // Skips silently when valid < min_tokens or entry exceeds max_bytes.

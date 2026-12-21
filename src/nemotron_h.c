@@ -295,9 +295,29 @@ static int check_request(nh_engine *e, const uint32_t *ids, uint32_t count,
 static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
                    const qd_engine_request *q, uint32_t *first, qd_engine_result *r) {
   int reuse = q && q->reuse;
+  uint32_t disk_mark = 0;
+  int use_disk = 0;
   if (reuse) {
     if (nh_park_resume(&e->park, stage_data, q->ids, q->count, r))
       return fail(e->g.error, sizeof e->g.error, "cannot allocate Nemotron prompt snapshot");
+    if (!r->reused && q->early_mark && !q->split_count && e->park.disk.store &&
+        q->count > e->options.chunk) {
+      uint32_t limit = q->count - 1u < 12288u ? q->count - 1u : 12288u;
+      disk_mark = (limit / e->options.chunk) * e->options.chunk;
+      use_disk = disk_mark > 0;
+      if (use_disk) {
+        double tp = now();
+        uint32_t got = nh_park_disk_resume(&e->park, stage_data, ids, disk_mark,
+                                           e->options.chunk);
+        if (got) {
+          r->reused = got;
+          if (got > r->shared)
+            r->shared = got;
+          r->reuse_source = QD_REUSE_PREFIX_DISK;
+        }
+        r->park_s += now() - tp;
+      }
+    }
     e->pos = r->reused;
   } else {
     nh_park_clear_live(&e->park);
@@ -320,8 +340,14 @@ static int prefill(nh_engine *e, const uint32_t *ids, uint32_t count,
     if (run_rows(e, ids + e->pos, end - e->pos, end == count, first))
       return -1;
     e->chunk_s[r->chunks++] = now() - tc;
-    if (e->pos < count && q && q->prefill_progress &&
-        q->prefill_progress(q->context, e->pos, count)) {
+    int cancelled = e->pos < count && q && q->prefill_progress &&
+                    q->prefill_progress(q->context, e->pos, count);
+    if (!cancelled && use_disk && e->pos == disk_mark) {
+      double tp = now();
+      nh_park_disk_save(&e->park, stage_data, ids, e->pos, e->options.chunk);
+      r->park_s += now() - tp;
+    }
+    if (cancelled) {
       r->chunk_seconds = e->chunk_s;
       nh_park_clear_live(&e->park);
       return 1;
@@ -645,6 +671,21 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
          "Nemotron-H: DFlash is not implemented; copied drafts need batched verification");
     return NULL;
   }
+  int disk = options->prefix_dir && *options->prefix_dir;
+  if (disk != !!options->prefix_bytes ||
+      (disk && (!options->park_count || !options->park_bytes))) {
+    fail(error, error_size,
+         "Nemotron-H disk prefix reuse requires a directory, a disk budget and host parking");
+    return NULL;
+  }
+  uint8_t disk_key[32] = {0};
+  if (disk && nh_park_disk_key(directory, metallib, options->kv_cache_q4,
+                               options->capacity ? options->capacity : 32768u,
+                               (options->chunk && options->chunk <= QD_MAX_CHUNK) ? options->chunk : 512u,
+                               disk_key)) {
+    fail(error, error_size, "cannot identify files for Nemotron-H disk prefix reuse");
+    return NULL;
+  }
   nh_engine *e = calloc(1, sizeof *e);
   if (!e) {
     fail(error, error_size, "out of memory");
@@ -692,6 +733,21 @@ static qd_adapter *nh_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->bind_s = now() - t0;
+  if (disk) {
+    uint8_t check[32];
+    if (nh_park_disk_key(directory, metallib, options->kv_cache_q4,
+                         e->options.capacity, e->options.chunk, check) ||
+        memcmp(check, disk_key, sizeof check)) {
+      fail(error, error_size, "cannot establish a stable Nemotron-H prefix cache");
+      nh_close((qd_adapter *)e);
+      return NULL;
+    }
+    if (nh_park_disk_open(&e->park, options->prefix_dir, options->prefix_bytes,
+                          disk_key, error, error_size)) {
+      nh_close((qd_adapter *)e);
+      return NULL;
+    }
+  }
   // The whole chunk's graph, built and not run, takes the scratch every later
   // graph runs in (src/scratch_pool.h).
   if (nh_graph_prime(&e->g, e->options.chunk, e->ops, NH_MAX_OPS)) {

@@ -3,6 +3,7 @@
 #include "park_copy.h"
 #include "park_shed.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +27,8 @@ struct gemma4_park {
   uint64_t max_bytes;
   uint64_t total_bytes;
   uint64_t clock;
+  qp_private_store disk;
+  uint8_t disk_key[32];
 };
 
 static void free_slot(park_slot *s) {
@@ -119,12 +122,14 @@ gemma4_park *gemma4_park_open(uint32_t max_slots, uint64_t max_bytes) {
   }
   p->max_slots = max_slots;
   p->max_bytes = max_bytes;
+  p->disk.lock_fd = -1;
   return p;
 }
 
 void gemma4_park_close(gemma4_park *p) {
   if (!p)
     return;
+  gemma4_park_disk_close(p);
   for (uint32_t i = 0; i < p->count; ++i)
     free_slot(&p->slots[i]);
   free(p->slots);
@@ -351,4 +356,95 @@ uint32_t gemma4_park_shed(gemma4_park *p, int level, uint64_t *freed) {
   if (freed)
     *freed = before - (p ? p->total_bytes : 0);
   return k;
+}
+
+int gemma4_park_disk_key(const char *model_dir, const char *library_path,
+                         uint32_t capacity, uint32_t chunk, uint8_t key[32]) {
+  return qp_model_namespace_hash("gemma4", "bf16", 1, model_dir, NULL,
+                                 library_path, capacity, chunk, key);
+}
+
+int gemma4_park_disk_open(gemma4_park *p, const char *root, uint64_t budget,
+                          const uint8_t key[32], char *err, size_t err_size) {
+  if (!p || !key)
+    return -1;
+  if (qp_private_open(&p->disk, root, "gemma4-v1", budget, err, err_size))
+    return -1;
+  memcpy(p->disk_key, key, sizeof p->disk_key);
+  return 0;
+}
+
+void gemma4_park_disk_close(gemma4_park *p) {
+  if (!p)
+    return;
+  qp_private_close(&p->disk);
+}
+
+int gemma4_park_disk_enabled(const gemma4_park *p) {
+  return p && p->disk.store != NULL;
+}
+
+void gemma4_park_disk_save(gemma4_park *p, const gemma4_config *cfg,
+                           const gemma4_roles *roles,
+                           void *(*data_fn)(unsigned), const uint32_t *ids,
+                           uint32_t len, uint32_t chunk) {
+  if (!p || !p->disk.store || !cfg || !roles || !ids || !len || !chunk ||
+      (len % chunk))
+    return;
+  uint32_t slide_start = len >= cfg->window ? len - cfg->window : 0u;
+  uint32_t slide_len = len - slide_start;
+  for (uint32_t i = 0; i < cfg->layers; ++i)
+    if (!cfg->layer_is_full[i] && roles->layers[i].slots < slide_len)
+      return;
+  uint64_t id_bytes = (uint64_t)len * sizeof(uint32_t);
+  uint64_t kv_bytes = kv_payload_bytes(cfg, len, slide_len);
+  uint64_t total = id_bytes + kv_bytes;
+  if (total > p->max_bytes || total > SIZE_MAX)
+    return;
+  uint8_t *buf = malloc((size_t)total);
+  if (!buf)
+    return;
+  memcpy(buf, ids, (size_t)id_bytes);
+  copy_kv(cfg, roles, data_fn, buf + id_bytes, len, slide_start, slide_len, 1);
+  char err[160] = "";
+  if (qp_store_put(p->disk.store, p->disk_key, ids, len, buf, (size_t)total,
+                   err, sizeof err) < 0)
+    fprintf(stderr, "Gemma 4 prefix write failed: %s\n", err);
+  free(buf);
+}
+
+uint32_t gemma4_park_disk_resume(gemma4_park *p, const gemma4_config *cfg,
+                                 const gemma4_roles *roles,
+                                 void *(*data_fn)(unsigned),
+                                 const uint32_t *ids, uint32_t limit,
+                                 uint32_t chunk, uint32_t *out_slide_start) {
+  uint32_t n = 0;
+  if (!p || !p->disk.store || !cfg || !roles || !ids || !limit || !chunk ||
+      qp_store_find_prefix(p->disk.store, p->disk_key, ids, limit, &n) != 1 ||
+      !n || n > limit || (n % chunk))
+    return 0;
+  uint32_t slide_start = n >= cfg->window ? n - cfg->window : 0u;
+  uint32_t slide_len = n - slide_start;
+  for (uint32_t i = 0; i < cfg->layers; ++i)
+    if (!cfg->layer_is_full[i] && roles->layers[i].slots < slide_len)
+      return 0;
+  uint64_t id_bytes = (uint64_t)n * sizeof(uint32_t);
+  uint64_t kv_bytes = kv_payload_bytes(cfg, n, slide_len);
+  uint64_t total = id_bytes + kv_bytes;
+  if (total > p->max_bytes || total > SIZE_MAX)
+    return 0;
+  uint8_t *buf = malloc((size_t)total);
+  if (!buf)
+    return 0;
+  size_t got = 0;
+  int ok = qp_store_get(p->disk.store, p->disk_key, ids, n, buf, (size_t)total,
+                        &got) == 1 &&
+           got == total && !memcmp(buf, ids, (size_t)id_bytes);
+  if (ok) {
+    copy_kv(cfg, roles, data_fn, buf + id_bytes, n, slide_start, slide_len, 0);
+    if (out_slide_start)
+      *out_slide_start = slide_start;
+  }
+  free(buf);
+  return ok ? n : 0;
 }

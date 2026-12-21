@@ -382,6 +382,8 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
   // A debug tap describes the most recent forward. A checkpoint cannot
   // reproduce it without replaying the prompt.
   int reuse = q && q->reuse && !e->f.tap;
+  uint32_t disk_mark = 0;
+  int use_disk = 0;
   double t = now();
   if (reuse) {
     int parked = nk_park_select(&e->park, &e->prefix, &e->f, stage_data, ids, count, r);
@@ -393,6 +395,24 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
       r->shared = shared;
     if (parked)
       r->reuse_source = QD_REUSE_PARKED;
+    if (!r->reused && q->early_mark && !q->split_count && e->park.disk.store &&
+        count > e->options.chunk) {
+      uint32_t limit = count - 1u < 12288u ? count - 1u : 12288u;
+      disk_mark = (limit / e->options.chunk) * e->options.chunk;
+      use_disk = disk_mark > 0;
+      if (use_disk) {
+        double tp = now();
+        uint32_t got = nk_park_disk_resume(&e->park, &e->f, stage_data, ids,
+                                           disk_mark, e->options.chunk);
+        if (got) {
+          r->reused = got;
+          if (got > r->shared)
+            r->shared = got;
+          r->reuse_source = QD_REUSE_PREFIX_DISK;
+        }
+        r->park_s += now() - tp;
+      }
+    }
   } else {
     nk_prefix_clear(&e->prefix);
   }
@@ -414,8 +434,15 @@ static int prefill(nk_engine *e, const uint32_t *ids, uint32_t count,
     if (run_rows(e, ids + e->pos, end - e->pos, NCR_PREFILL, end == count, first))
       return -1;
     e->chunk_s[r->chunks++] = now() - tc;
-    if (e->pos < count && q && q->prefill_progress &&
-        q->prefill_progress(q->context, e->pos, count)) {
+    int cancelled = e->pos < count && q && q->prefill_progress &&
+                    q->prefill_progress(q->context, e->pos, count);
+    if (!cancelled && use_disk && e->pos == disk_mark) {
+      double tp = now();
+      nk_park_disk_save(&e->park, &e->f, stage_data, ids, e->pos,
+                        e->options.chunk);
+      r->park_s += now() - tp;
+    }
+    if (cancelled) {
       r->chunk_seconds = e->chunk_s;
       nk_prefix_clear(&e->prefix);
       return 1;
@@ -792,6 +819,13 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
          directory);
     return NULL;
   }
+  int disk = options->prefix_dir && *options->prefix_dir;
+  if (disk != !!options->prefix_bytes ||
+      (disk && (!options->park_count || !options->park_bytes))) {
+    fail(error, error_size,
+         "NemoChonk disk prefix reuse requires a directory, a disk budget and host parking");
+    return NULL;
+  }
   nk_engine *e = calloc(1, sizeof *e);
   if (!e) {
     fail(error, error_size, "out of memory");
@@ -836,6 +870,11 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
   e->f.capacity = e->options.capacity;
   e->f.vocab = e->c.vocab;
   e->f.blocks = e->c.blocks;
+  uint8_t disk_key[32] = {0};
+  if (!st && disk &&
+      nk_park_disk_key(directory, metallib, e->options.capacity,
+                       e->options.chunk, disk_key))
+    st = EFAIL(e, "cannot identify files for NemoChonk disk prefix reuse");
   if (!st && (q35_ops_register() || ncr_ops_register()))
     st = EFAIL(e, "cannot register the NemoChonk kernels");
   if (!st && stage_open(metallib))
@@ -855,6 +894,21 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
     return NULL;
   }
   e->bind_s = now() - t0;
+  if (disk) {
+    uint8_t check[32];
+    if (nk_park_disk_key(directory, metallib, e->options.capacity,
+                         e->options.chunk, check) ||
+        memcmp(check, disk_key, sizeof check)) {
+      fail(error, error_size, "cannot establish a stable NemoChonk prefix cache");
+      nk_close((qd_adapter *)e);
+      return NULL;
+    }
+    if (nk_park_disk_open(&e->park, options->prefix_dir, options->prefix_bytes,
+                          disk_key, error, error_size)) {
+      nk_close((qd_adapter *)e);
+      return NULL;
+    }
+  }
   // The largest graph, built and not run, takes the scratch every later graph
   // runs in (src/scratch_pool.h; the planner counts the same requests).
   if (nk_forward_prime(&e->f, e->options.chunk, e->ops, NK_MAX_OPS)) {

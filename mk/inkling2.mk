@@ -5,8 +5,8 @@ STAGE_AIR += build/inkling2.air build/dspark.air
 build/inkling2_config_test: $(OBJ)/tests/inkling2_config_test.o $(OBJ)/src/inkling2_config.o Makefile | build
 	$(CC) $(LDFLAGS) $(OBJ)/tests/inkling2_config_test.o $(OBJ)/src/inkling2_config.o $(JSON_LIBS) -o $@
 
-build/inkling2_park_test: $(OBJ)/tests/inkling2_park_test.o $(OBJ)/src/inkling2_park.o $(OBJ)/src/park_copy.o Makefile | build
-	$(CC) $(LDFLAGS) $(OBJ)/tests/inkling2_park_test.o $(OBJ)/src/inkling2_park.o $(OBJ)/src/park_copy.o -o $@
+build/inkling2_park_test: $(OBJ)/tests/inkling2_park_test.o $(OBJ)/src/inkling2_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o Makefile | build
+	$(CC) $(LDFLAGS) $(OBJ)/tests/inkling2_park_test.o $(OBJ)/src/inkling2_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o -o $@
 
 .PHONY: inkling2-config-test inkling2-park-test
 inkling2-config-test: build/inkling2_config_test

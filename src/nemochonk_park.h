@@ -12,6 +12,7 @@
 #define QUENCH_NEMOCHONK_PARK_H
 
 #include "nemochonk_prefix.h"
+#include "park_store.h"
 
 enum { NK_PARK_MAX = 16 };
 
@@ -26,6 +27,8 @@ typedef struct {
   uint64_t park_bytes, bytes;
   uint32_t count;
   nk_parked list[NK_PARK_MAX]; // oldest first
+  qp_private_store disk;
+  uint8_t disk_key[32];
 } nk_park_store;
 
 void nk_park_init(nk_park_store *s, uint32_t park_count, uint64_t park_bytes);
@@ -46,5 +49,21 @@ int nk_park_select(nk_park_store *s, nk_prefix *live, const nk_forward *f, nk_da
 // Memory pressure (park_shed.h): drop least recent parked conversations,
 // never the live one. Returns how many; *freed gets the host bytes released.
 uint32_t nk_park_shed(nk_park_store *s, int level, uint64_t *freed);
+
+// Optional persistent SSD store for aligned cold prompt prefixes (src/park_store.h).
+int nk_park_disk_key(const char *model_dir, const char *library_path,
+                     uint32_t capacity, uint32_t chunk, uint8_t key[32]);
+int nk_park_disk_open(nk_park_store *s, const char *root, uint64_t budget,
+                      const uint8_t key[32], char *err, size_t err_size);
+void nk_park_disk_close(nk_park_store *s);
+// Persist aligned cold prompt prefix [0, len) (GDP state/conv + attention rows
+// only; logits and token IDs are never written).
+void nk_park_disk_save(nk_park_store *s, const nk_forward *f, nk_data_fn data,
+                       const uint32_t *ids, uint32_t len, uint32_t chunk);
+// Restore the longest chunk-aligned stored prefix <= limit into live buffers.
+// Returns restored prefix length (0 on miss or validation failure).
+uint32_t nk_park_disk_resume(nk_park_store *s, const nk_forward *f,
+                             nk_data_fn data, const uint32_t *ids,
+                             uint32_t limit, uint32_t chunk);
 
 #endif

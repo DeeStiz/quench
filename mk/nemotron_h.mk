@@ -4,8 +4,8 @@ STAGE_AIR += build/nemotron_h.air
 
 NEMOTRON_H_MODEL ?= $(HOME)/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit
 
-build/nemotron_h_park_test: $(OBJ)/tests/nemotron_h_park_test.o $(OBJ)/src/nemotron_h_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/nemotron_h_config.o $(OBJ)/src/checkpoint.o Makefile | build
-	$(CC) $(LDFLAGS) $(OBJ)/tests/nemotron_h_park_test.o $(OBJ)/src/nemotron_h_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/nemotron_h_config.o $(OBJ)/src/checkpoint.o $(JSON_LIBS) -o $@
+build/nemotron_h_park_test: $(OBJ)/tests/nemotron_h_park_test.o $(OBJ)/src/nemotron_h_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o $(OBJ)/src/nemotron_h_config.o $(OBJ)/src/checkpoint.o Makefile | build
+	$(CC) $(LDFLAGS) $(OBJ)/tests/nemotron_h_park_test.o $(OBJ)/src/nemotron_h_park.o $(OBJ)/src/park_copy.o $(OBJ)/src/park_store.o $(OBJ)/src/nemotron_h_config.o $(OBJ)/src/checkpoint.o $(JSON_LIBS) -o $@
 
 .PHONY: nemotron-h-manifest nemotron-h-chat-test nemotron-h-park-test
 nemotron-h-manifest: build/nemotron_h_manifest_cli

@@ -309,6 +309,14 @@ static int forward(gemma *e, const uint32_t *ids, uint32_t pos, uint32_t m,
 
 // Only a committed prefix can be reused. A speculative write past a
 // rejection still advances the oldest resident key in each sliding ring.
+static uint32_t gemma_ring_slots(const gemma *e) {
+  uint32_t ring_slots = e->cap;
+  for (uint32_t i = 0; i < e->cfg.layers; i++)
+    if (!e->cfg.layer_is_full[i] && e->roles.layers[i].slots < ring_slots)
+      ring_slots = e->roles.layers[i].slots;
+  return ring_slots;
+}
+
 static uint32_t prefix(gemma *e, const qd_engine_request *q,
                        qd_engine_result *r) {
   if (!q->reuse || q->vision) {
@@ -323,10 +331,7 @@ static uint32_t prefix(gemma *e, const qd_engine_request *q,
     }
     return 0;
   }
-  uint32_t ring_slots = e->cap;
-  for (uint32_t i = 0; i < e->cfg.layers; i++)
-    if (!e->cfg.layer_is_full[i] && e->roles.layers[i].slots < ring_slots)
-      ring_slots = e->roles.layers[i].slots;
+  uint32_t ring_slots = gemma_ring_slots(e);
 
   uint32_t live_shared = 0, live_n = 0;
   int live_exact = 0;
@@ -467,6 +472,32 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   r->scratch_bytes = e->scratch;
   double start = now(), first = 0;
   uint32_t pos = prefix(e, q, r);
+  uint32_t disk_mark = 0;
+  int use_disk = 0;
+  if (q->reuse && !q->vision && !pos && q->early_mark && !q->split_count &&
+      gemma4_park_disk_enabled(e->park) && q->count > e->chunk) {
+    uint32_t limit = q->count - 1u < 12288u ? q->count - 1u : 12288u;
+    disk_mark = (limit / e->chunk) * e->chunk;
+    use_disk = disk_mark > 0;
+    if (use_disk) {
+      double tp = now();
+      uint32_t slide_start = 0;
+      uint32_t got = gemma4_park_disk_resume(e->park, &e->cfg, &e->roles,
+                                             stage_data, q->ids, disk_mark,
+                                             e->chunk, &slide_start);
+      if (got) {
+        uint32_t ring_slots = gemma_ring_slots(e);
+        uint32_t floor_written = slide_start ? slide_start + ring_slots : got;
+        pos = got;
+        e->written = got > floor_written ? got : floor_written;
+        r->reused = got;
+        if (got > r->shared)
+          r->shared = got;
+        r->reuse_source = QD_REUSE_PREFIX_DISK;
+      }
+      r->park_s += now() - tp;
+    }
+  }
   if (!pos)
     e->written = 0;
   e->failed = 1;
@@ -493,8 +524,15 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       return -1;
     e->times[r->chunks++] = now() - t;
     pos = end;
-    if (pos < q->count && q->prefill_progress &&
-        q->prefill_progress(q->context, pos, q->count)) {
+    int cancelled = pos < q->count && q->prefill_progress &&
+                    q->prefill_progress(q->context, pos, q->count);
+    if (!cancelled && use_disk && pos == disk_mark) {
+      double tp = now();
+      gemma4_park_disk_save(e->park, &e->cfg, &e->roles, stage_data, q->ids,
+                            pos, e->chunk);
+      r->park_s += now() - tp;
+    }
+    if (cancelled) {
       e->failed = 0;
       return 0; // A cancelled request leaves no valid prefix or logits.
     }
@@ -643,6 +681,17 @@ static qd_adapter *open_model(const char *dir, const char *lib,
   e->gram = o->copy_gram;
   e->limit =
       e->gram ? (o->copy_limit ? o->copy_limit : QD_ENGINE_COPY_LIMIT) : 0;
+  int disk = o->prefix_dir && *o->prefix_dir;
+  if (disk != !!o->prefix_bytes ||
+      (disk && (!o->park_count || !o->park_bytes))) {
+    fail(e, "Gemma 4 disk prefix reuse requires a directory, a disk budget and host parking");
+    goto bad;
+  }
+  uint8_t disk_key[32] = {0};
+  if (disk && gemma4_park_disk_key(dir, lib, e->cap, e->chunk, disk_key)) {
+    fail(e, "cannot identify files for Gemma 4 disk prefix reuse");
+    goto bad;
+  }
   if (gemma4_parse_config(dir, &e->cfg, e->error, sizeof e->error))
     goto bad;
   qd_checkpoint *ck = qd_checkpoint_open(dir, e->error, sizeof e->error);
@@ -673,6 +722,17 @@ static qd_adapter *open_model(const char *dir, const char *lib,
     goto bad;
   if (o->park_count && o->park_bytes)
     e->park = gemma4_park_open(o->park_count, o->park_bytes);
+  if (disk) {
+    uint8_t check[32];
+    if (!e->park || gemma4_park_disk_key(dir, lib, e->cap, e->chunk, check) ||
+        memcmp(check, disk_key, sizeof check)) {
+      fail(e, "cannot establish a stable Gemma 4 prefix cache");
+      goto bad;
+    }
+    if (gemma4_park_disk_open(e->park, o->prefix_dir, o->prefix_bytes, disk_key,
+                              e->error, sizeof e->error))
+      goto bad;
+  }
   e->bind_s = now() - t;
   if (o->prewarm) {
     t = now();

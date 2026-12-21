@@ -3,9 +3,31 @@
 #include "../src/park_shed.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_store(const char *root, const char *sub) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char fp[768];
+      snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+      unlink(fp);
+    }
+    closedir(d);
+    rmdir(path);
+  }
+  rmdir(root);
+}
 
 static void *g_bufs[128];
 static void *mock_data(unsigned idx) { return g_bufs[idx]; }
@@ -188,6 +210,47 @@ int main(void) {
   ink_park_resume(&st, vs, mock_data, &dsh, a3, 9, &ri);
   assert(ri.reuse_source == QD_REUSE_PARKED && ri.from == 8);
   ink_park_free(&st);
+
+  // Disk persistence: aligned cold prompt prefix round-trip including DSpark
+  // local+global state, validating alignment and namespace isolation.
+  char tmpl[] = "/tmp/quench_ink_disk_XXXXXX";
+  assert(mkdtemp(tmpl) != NULL);
+  assert(chmod(tmpl, 0700) == 0);
+  uint8_t key[32];
+  qp_namespace_hash("inkling2_loop", "test", "bf16-ds1", 1, key);
+  char derr[160] = "";
+  assert(ink_park_init(&st, &cfg, cap, rb, 1, 1ull << 20, 4) == 0);
+  assert(ink_park_disk_open(&st, tmpl, 1ull << 20, key, derr, sizeof derr) == 0);
+  memset(g_bufs[vs[0].conv_k], 0x51, kv_conv_sz);
+  memset(g_bufs[vs[0].k_cache], 0x52, slide_sz);
+  memset(g_bufs[vs[1].k_cache], 0x53, glob_sz);
+  memset(ds.local, 0x54, sizeof ds.local);
+  memset(ds.global, 0x55, sizeof ds.global);
+  uint32_t dp[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+  ink_park_disk_save(&st, vs, mock_data, &dsh, dp, 3, 4);
+  ink_park_disk_save(&st, vs, mock_data, &dsh, dp, 4, 4);
+  ink_park_free(&st);
+
+  memset(g_bufs[vs[0].conv_k], 0, kv_conv_sz);
+  memset(g_bufs[vs[0].k_cache], 0, slide_sz);
+  memset(g_bufs[vs[1].k_cache], 0, glob_sz);
+  memset(ds.local, 0, sizeof ds.local);
+  memset(ds.global, 0, sizeof ds.global);
+  assert(ink_park_init(&st, &cfg, cap, rb, 1, 1ull << 20, 4) == 0);
+  assert(ink_park_disk_open(&st, tmpl, 1ull << 20, key, derr, sizeof derr) == 0);
+  assert(ink_park_disk_resume(&st, vs, mock_data, &dsh, dp, 3, 4) == 0);
+  assert(ink_park_disk_resume(&st, vs, mock_data, &dsh, dp, 7, 4) == 4);
+  assert(((uint8_t *)g_bufs[vs[0].conv_k])[0] == 0x51);
+  assert(((uint8_t *)g_bufs[vs[0].k_cache])[0] == 0x52);
+  assert(((uint8_t *)g_bufs[vs[1].k_cache])[0] == 0x53);
+  assert(ds.local[0] == 0x54 && ds.global[0] == 0x55);
+  uint8_t bad_key[32];
+  qp_namespace_hash("inkling2_loop", "test", "bf16-ds0", 1, bad_key);
+  memcpy(st.disk_key, bad_key, sizeof bad_key);
+  assert(ink_park_disk_resume(&st, vs, mock_data, &dsh, dp, 7, 4) == 0);
+  ink_park_free(&st);
+  rm_store(tmpl, "inkling2-v1");
+
   for (unsigned i = 1; i < next_id; ++i) free(g_bufs[i]);
   puts("inkling2_park_test: all checks passed");
   return 0;
