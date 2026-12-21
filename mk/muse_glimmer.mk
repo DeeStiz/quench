@@ -34,7 +34,7 @@ muse-glimmer-prefix-test: build/muse_glimmer_prefix_test
 	$<
 build/muse_glimmer_prefix_test: $(OBJ)/tests/muse_glimmer_prefix_test.o \
     $(OBJ)/src/muse_glimmer_park.o $(OBJ)/src/muse_glimmer_prefix.o $(OBJ)/src/park_store.o
-	$(CC) $(LDFLAGS) $^ $(JSON_LIBS) -o $@
+	$(CC) $(LDFLAGS) $^ -o $@
 portable-test: muse-glimmer-prefix-test
 
 .PHONY: muse-glimmer-compare-test
