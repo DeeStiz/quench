@@ -580,3 +580,37 @@ uint32_t ink_park_disk_resume(ink_park_store *st, const ink_visit_state *vs,
   free(buf);
   return ok ? n : 0;
 }
+
+uint64_t ink_park_turn_bytes(const ink_park_store *st,
+                             const ink_dspark_hooks *ds, uint32_t len) {
+  uint64_t ds_l = (ds && ds->ctx) ? ds->local_bytes : 0;
+  uint64_t ds_g =
+      (ds && ds->ctx && ds->global_bytes) ? ds->global_bytes(ds->ctx, len) : 0;
+  return st->conv_bytes + st->sliding_bytes + global_kv_bytes(st, len) + ds_l +
+         ds_g;
+}
+
+void ink_park_turn_transfer(const ink_park_store *st, const ink_visit_state *vs,
+                            ink_stage_data_fn data_fn,
+                            const ink_dspark_hooks *ds, uint8_t *buf,
+                            uint32_t len, int save) {
+  uint64_t gbytes = global_kv_bytes(st, len);
+  uint64_t ds_l = (ds && ds->ctx) ? ds->local_bytes : 0;
+  uint64_t ds_g =
+      (ds && ds->ctx && ds->global_bytes) ? ds->global_bytes(ds->ctx, len) : 0;
+  uint8_t *p = buf;
+  copy_conv_all(st, vs, data_fn, p, save);
+  p += st->conv_bytes;
+  copy_sliding_all(st, vs, data_fn, p, save);
+  p += st->sliding_bytes;
+  if (gbytes) {
+    copy_global_kv(st, vs, data_fn, p, len, save);
+    p += gbytes;
+  }
+  if (ds_l) {
+    ds->copy_local(ds->ctx, p, save);
+    p += ds_l;
+  }
+  if (ds_g)
+    ds->copy_global(ds->ctx, p, len, save);
+}

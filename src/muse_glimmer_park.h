@@ -44,4 +44,9 @@ uint32_t mg15_park_resume(mg15_park *p, const mg15_prefix *disk, mg15_state *liv
 mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *state,
                             const uint32_t *ids, uint32_t count);
 
+// Deterministic turn-state device snapshot helpers (src/turn_state.h).
+uint64_t mg15_park_turn_bytes(const mg15_graph *g, uint32_t valid);
+void mg15_park_turn_transfer(const mg15_graph *g, void *(*data)(unsigned),
+                             uint8_t *buf, uint32_t valid, int save);
+
 #endif

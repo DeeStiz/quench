@@ -173,4 +173,9 @@ uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
                              uint32_t limit, uint32_t chunk, uint32_t *out_bank,
                              uint16_t out_hidden[Q4_STREAMS]);
 
+// Deterministic turn-state device snapshot helpers (src/turn_state.h).
+uint64_t q4_park_turn_bytes(const qwen4_park_state *e, uint32_t len);
+int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
+                          uint8_t *buf, int save);
+
 #endif

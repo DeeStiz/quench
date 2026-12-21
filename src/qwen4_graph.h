@@ -157,6 +157,17 @@ void qd_decoder_carry(qd_decoder *d, const uint16_t *hidden);
 int qd_decoder_copy(qd_decoder *d, uint32_t gram, uint32_t limit,
                     const uint32_t *ids, uint32_t count, uint32_t capacity);
 void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats);
+// Deterministic verification-block preemption hooks (src/turn_state.h).
+void qd_decoder_preempt(qd_decoder *d,
+                        int (*check)(void *context, uint32_t generated),
+                        void *context);
+void qd_decoder_resume_state(qd_decoder *d, uint32_t generated,
+                             uint32_t last_df_rows,
+                             const uint32_t copy_state[5],
+                             const uint32_t mtp_stats[4]);
+int qd_decoder_was_paused(const qd_decoder *d);
+void qd_decoder_get_turn_meta(const qd_decoder *d, uint32_t *last_df_rows,
+                              uint32_t copy_state[5]);
 
 int qd_model_bind_weights(qd_model *m, const qd_weights *w);
 int qd_check_ops(qd_model *m, const qd_op *ops, uint32_t count);

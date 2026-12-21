@@ -339,3 +339,44 @@ mg15_match mg15_park_select(mg15_park *p, const mg15_graph *g, mg15_state *live,
   }
   return best;
 }
+
+uint64_t mg15_park_turn_bytes(const mg15_graph *g, uint32_t valid) {
+  mg15_state s = {.valid = valid};
+  uint64_t bytes = 0;
+  for (uint32_t i = 0; i < g->cfg.layers; ++i)
+    bytes += 2u * layer_bytes(g, i, &s);
+  bytes += 2u * MGDF_LAYERS * draft_bytes(g, &s);
+  return bytes;
+}
+
+void mg15_park_turn_transfer(const mg15_graph *g, void *(*data)(unsigned),
+                             uint8_t *buf, uint32_t valid, int save) {
+  mg15_state s = {.valid = valid};
+  uint8_t *cursor = buf;
+  for (uint32_t i = 0; i < g->cfg.layers; ++i) {
+    const mg15_layer_handles *l = &g->layers[i];
+    size_t bytes = layer_bytes(g, i, &s);
+    for (int v = 0; v < 2; ++v) {
+      void *dev = data(v ? l->vc : l->kc);
+      if (save)
+        memcpy(cursor, dev, bytes);
+      else
+        memcpy(dev, cursor, bytes);
+      cursor += bytes;
+    }
+  }
+  if (g->draft) {
+    size_t bytes = draft_bytes(g, &s);
+    for (uint32_t i = 0; i < MGDF_LAYERS; ++i) {
+      const mgdf_layer *l = &g->draft->layer[i];
+      for (int v = 0; v < 2; ++v) {
+        void *dev = data(v ? l->vc : l->kc);
+        if (save)
+          memcpy(cursor, dev, bytes);
+        else
+          memcpy(dev, cursor, bytes);
+        cursor += bytes;
+      }
+    }
+  }
+}

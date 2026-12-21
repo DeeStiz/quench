@@ -768,3 +768,21 @@ uint32_t q4_park_disk_resume(qwen4_park_state *e, const uint32_t *ids,
   free(buf);
   return ok ? n : 0;
 }
+
+uint64_t q4_park_turn_bytes(const qwen4_park_state *e, uint32_t len) {
+  return e->state_bytes + q4_cache_bytes(e, len) + e->tail_bytes;
+}
+
+int q4_park_turn_transfer(qwen4_park_state *e, uint32_t len, uint32_t bank,
+                          uint8_t *buf, int save) {
+  if (!e || bank > 1 || (!buf && q4_park_turn_bytes(e, len)))
+    return -1;
+  uint64_t cache_bytes = q4_cache_bytes(e, len);
+  if (save && e->tail_bytes)
+    memset(buf + e->state_bytes + cache_bytes, 0, (size_t)e->tail_bytes);
+  if (q4_state_copy(e, bank, buf, save) ||
+      cache_flat_copy(e, len, buf + e->state_bytes, save) ||
+      q4_tail_copy(e, len, buf + e->state_bytes + cache_bytes, save))
+    return -1;
+  return 0;
+}
