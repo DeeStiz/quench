@@ -2,6 +2,7 @@
 #include "ace_decoder.h"
 
 #include "audio_dsp.h"
+#include "stage_device.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,12 +13,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-int stage_read_file(uint32_t index, int fd, uint64_t offset, size_t size);
-int stage_compile_pipelines(const char *const *kernels, uint32_t count);
 
 enum { STREAMS = 7, ACE_TENSORS = 76 };
 

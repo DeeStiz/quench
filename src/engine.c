@@ -327,8 +327,6 @@ static int park_error(qd_engine *e) {
 
 static void forget(qd_engine *e) { q4_park_forget(&e->park); }
 
-double stage_warm_residency(void);
-
 static double qwen4_warm(qd_adapter *a) {
   qd_engine *e = (qd_engine *)a;
   return e && e->decoder ? stage_warm_residency() : -1;

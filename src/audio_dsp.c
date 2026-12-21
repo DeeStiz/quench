@@ -1,22 +1,13 @@
 // Generic audio DSP: GPU op recorders (audio_dsp.metal) and the CPU inverse
 // STFT. See audio_dsp.h.
 #include "audio_dsp.h"
+#include "stage_device.h"
 
 #include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-// Shared Metal 4 runtime bridge (src/stage_device.m).
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-double stage_gpu_seconds(void);
-void stage_truncate_ops(uint32_t count);
-uint32_t stage_op_count(void);
 
 #define BIT(n) (uint16_t)(1u << (n))
 // Slot counts and writable slots, checked against audio_dsp.metal by

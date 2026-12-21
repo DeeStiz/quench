@@ -171,9 +171,10 @@ static void say(const char *format, ...) {
   fputc('\n', stderr);
 }
 
+#include "stage_device.h"
+
 // Opt-in diagnostics only. Swap counters cover the host. Footprint,
 // compression and page-ins cover the server process.
-int stage_thermal(void);
 static void profile_memory(const char *event, double writes) {
   struct rusage_info_v4 usage = {0};
   task_vm_info_data_t vm = {0};

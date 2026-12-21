@@ -9,23 +9,12 @@
 #include "tuning.h"
 #include "dflash.h"
 #include "qwen4_config.h"
+#include "stage_device.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-int stage_buffer(size_t bytes);
-void *stage_data(unsigned index);
-const void *stage_mapped_data(unsigned index);
-int stage_seal_buffer(unsigned index);
-const char *stage_architecture(void);
-int stage_op_with_read_mask(const char *kernel, const uint32_t *ids,
-                            uint32_t count, const uint32_t *params, uint32_t gx,
-                            uint32_t gy, uint32_t gz, uint32_t width,
-                            uint32_t readMask);
-double stage_run_mask(uint32_t begin, uint32_t end, const uint8_t *barrier);
-void stage_truncate_ops(uint32_t count);
 
 // The dimensions come from src/qwen4_config.h, which the config check
 // compares a checkpoint against; docs/qwen4-dimensions.md lists the kernels
