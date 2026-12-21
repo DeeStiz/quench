@@ -277,11 +277,10 @@ M5 Max 48 GiB, `quench-build gpu --consumers-paused` (server stopped), reference
 
 ### Default voice
 
-The Linux asset library has no neutral narrator clip. The matches were Quench's own speech fixtures, all spoken by a macOS system voice, and one-line game dialogue of about one second for a named character in another project. The default is the Quench fixture `examples/speech/fish-reply.wav` (Linux, project `quench`): a 6.1 s, 22.05 kHz mono clip of a macOS system voice. It is synthetic and was made locally. Copy it to `~/.quench/voices/default.wav`:
+Supply any clean, mono reference WAV clip as the default narrator voice and copy it to `~/.quench/voices/default.wav`:
 
 ```sh
-# copy local reference WAV (local asset library), then
-mkdir -p ~/.quench/voices && cp fish-reply.wav ~/.quench/voices/default.wav
+mkdir -p ~/.quench/voices && cp /path/to/reference.wav ~/.quench/voices/default.wav
 ```
 
 No audio is committed (`examples/speech` is not in git either).

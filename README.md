@@ -76,7 +76,7 @@ omits the loop and accuracy checks. The optional `chat-test` and
 
 Hosts with `~/.config/build-router/quench` opt into `quench-build`. Other hosts
 use local Make rules. When build routing is configured, run Make directly from the project
-root. Portable checks run on Linux. Local binaries, shader compilation,
+root. Portable checks run on a configured remote Linux worker. Local binaries, shader compilation,
 model-dependent checks and GPU work stay on the Mac. Mixed requests run
 portable checks first and stop on failure. Remote test artifacts are ephemeral.
 Request a binary target explicitly when you need the executable here.
@@ -132,12 +132,12 @@ The [experiment log](docs/experiments.md) links the individual trials and [early
 
 ## Naming and release
 
-Quench is named for the fast cooling step that hardens metal. The repository, `DeeStiz/quench`, is private. A public release needs:
+Quench is named for the fast cooling step that hardens metal. The repository lives at `DeeStiz/quench`. Releases track:
 - recorded dependency and model provenance;
 - reproducible benchmark fixtures with redistribution rights;
 - the tested combinations of checkpoint, quantization and hardware.
 
-Changing the repository's visibility is a separate decision.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for building, testing, and submitting changes.
 
 ## License
 

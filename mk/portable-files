@@ -1,4 +1,4 @@
-# Sources the portable build (Linux) needs beyond the router's base list,
+# Sources the portable Linux build needs beyond the router's base list,
 # one path per line. The build router syncs each listed file that exists.
 src/adapter.h
 src/engine.h

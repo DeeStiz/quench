@@ -13,7 +13,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parent.parent
 
-# Base paths always synced by quench_remote.py on Linux/Desktop.
+# Base paths always synced by the build router on remote Linux workers.
 ROUTER_BASE = {
     "Makefile",
     "include/stdbit.h",
