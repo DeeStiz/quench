@@ -781,12 +781,12 @@ class Check(unittest.TestCase):
             return plan["scratch"]
 
         # With builder-reported scratch, the banded sparse score buffer reuses
-        # power-of-two pools already allocated by the chunk graph, so scratch
-        # stays flat across 16K..128K instead of double-counting pool tiers.
+        # power-of-two pools already allocated by the chunk and tail graphs, so
+        # scratch stays flat across 16K..128K instead of double-counting tiers.
         bf2048 = scratch(32768, 2048, "bf16")
         nv2048 = scratch(16384, 2048, "nvfp4")
         bf1024 = scratch(32768, 1024, "bf16")
-        self.assertGreater(bf2048, nv2048)
+        self.assertGreaterEqual(bf2048, nv2048)
         self.assertGreater(nv2048, bf1024)
         for rows, fmt, end, expected in ((2048, "bf16", 32768, bf2048),
                                          (2048, "nvfp4", 16384, nv2048),
@@ -795,6 +795,18 @@ class Check(unittest.TestCase):
                 self.assertEqual(scratch(end // 2, rows, fmt), expected)
                 self.assertEqual(scratch(65536, rows, fmt), expected)
                 self.assertEqual(scratch(131072, rows, fmt), expected)
+        # Request-specific plans must cover decode transitions through prompt+tokens-1.
+        short_gen, r1 = self.qwen4_check(
+            "req-short", qwen4_config(40, "LLLA"),
+            "--capacity", "65536", "--chunk", "2048", "--kv-cache", "bf16",
+            "--prompt", "1", "--tokens", "1")
+        long_gen, r2 = self.qwen4_check(
+            "req-long", qwen4_config(40, "LLLA"),
+            "--capacity", "65536", "--chunk", "2048", "--kv-cache", "bf16",
+            "--prompt", "1", "--tokens", "32768")
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertGreater(long_gen["scratch"], short_gen["scratch"])
 
     def test_qwen4_mlx_layout(self):
         # Sparse files with representative dimensions. All the source

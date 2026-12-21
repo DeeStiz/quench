@@ -385,10 +385,11 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
         seen_cls = cls;
       }
     }
-    // Small tail chunks (e.g. prompt % chunk == 4) take a distinct non-verify
-    // path inside qd_build_prefill_chunk.
+    // Sample every tail allocation class below eff_chunk (power-of-two sizes
+    // plus intermediate thresholds) because smaller tails can trigger distinct
+    // kernel paths and scratch pool buckets not reused by eff_chunk.
     if (!rc && o->capacity > eff_chunk) {
-      static const uint32_t tails[] = {4, 32, 64, 256};
+      static const uint32_t tails[] = {1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 1536};
       for (size_t i = 0; i < sizeof tails / sizeof *tails && !rc; ++i) {
         if (tails[i] < eff_chunk && tails[i] < o->capacity) {
           uint32_t at = o->capacity - tails[i];
@@ -398,11 +399,21 @@ static int builder_scratch(const qd_plan_source *s, const qd_plan_settings *o,
       }
     }
   }
-  // Decode / verify steps at dense and (if reachable) sparse positions.
+  // Decode / verify steps at dense and (if reachable) sparse positions,
+  // including every transition inside [prompt, prompt + tokens - 1].
   uint32_t max_pos = o->capacity > QD_VERIFY_ROWS ? o->capacity - QD_VERIFY_ROWS : 0;
-  uint32_t pos_list[2] = {0, 0}, npos = 0;
+  uint32_t pos_list[12] = {0}, npos = 0;
   if (o->prompt) {
-    pos_list[npos++] = o->prompt < max_pos ? o->prompt : max_pos;
+    uint32_t p0 = o->prompt < max_pos ? o->prompt : max_pos;
+    uint64_t end = (uint64_t)o->prompt + (o->tokens ? o->tokens - 1 : 0);
+    uint32_t p1 = end < max_pos ? (uint32_t)end : max_pos;
+    pos_list[npos++] = p0;
+    static const uint32_t cuts[] = {2051, 2052, 4096, 8192, 16384, 32767, 32768, 65536};
+    for (size_t i = 0; i < sizeof cuts / sizeof *cuts; ++i)
+      if (cuts[i] > p0 && cuts[i] < p1 && npos < 11)
+        pos_list[npos++] = cuts[i];
+    if (p1 > p0 && npos < 12)
+      pos_list[npos++] = p1;
   } else {
     pos_list[npos++] = max_pos > 1024 ? 1024 : max_pos;
     if (o->capacity > 2052 && max_pos > pos_list[0])
