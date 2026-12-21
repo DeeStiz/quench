@@ -12,7 +12,7 @@ Keep each checkpoint's config, index, weight shards, tokenizer and chat template
 
 ## Selecting the model
 
-Check `GET /v1/models` for the exact ID. On a shared server, switching unloads the active engine and loses its cached conversation state. An unknown ID can fall back to the active engine unless the server uses `--strict-model`. [Explicit loading](server.md#selecting-a-model) rejects unknown IDs.
+Check `GET /v1/models` for the exact ID. On a shared server, switching unloads the active engine and loses its cached conversation state. An unknown ID can fall back to the active engine unless the server uses `--strict-model`. [Explicit loading](server-api.md#selecting-a-model) rejects unknown IDs.
 
 ```sh
 curl -fsS http://127.0.0.1:8090/v1/models/load -H 'Content-Type: application/json' \
@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: applicatio
   -d '{"model":"gemma-4-12B-it-4bit","messages":[{"role":"user","content":"What is 2+2? Reply with only the number."}],"temperature":0,"max_tokens":16}'
 ```
 
-Use `"stream":true` for server-sent events or `"enable_thinking":true` for a reasoning channel. The [sampling defaults](server.md#gemma-4-chat) follow the checkpoint. The default server capacity is 65,536 positions including the reply. The checkpoint advertises 262,144 positions, above Quench’s 131,200 native limit. The checks below cover shorter prompts.
+Use `"stream":true` for server-sent events or `"enable_thinking":true` for a reasoning channel. The [sampling defaults](server-api.md#gemma-4-chat) follow the checkpoint. The default server capacity is 65,536 positions including the reply. The checkpoint advertises 262,144 positions, above Quench’s 131,200 native limit. The checks below cover shorter prompts.
 
 Start with an optional system or developer message, followed by user and assistant messages. Use strings for plain text or an array of parts for mixed inputs. This adapter uses BF16 KV. Other Gemma sizes and packing formats need separate validation.
 

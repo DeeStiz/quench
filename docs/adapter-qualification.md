@@ -51,7 +51,7 @@ A separate NVFP4 trace over 32 chunks recorded 14.715 s in timestamp intervals. 
 - [Nemotron-H](../tests/nemotron_h_stream_test.py) on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` matched fresh runs at aligned chunk boundaries with BF16 and NVFP4 KV. Coverage includes seed changes, retry, cancellation, live extension, fork, parking and a one-byte budget. The [HTTP test](../tests/nemotron_h_server_test.py) verified default greedy output, streamed reasoning, a tool round trip, seeded replay and exact cached counts.
 - [Inkling](../tests/inkling2_park_test.py) matched uninterrupted output IDs and draft statistics for both conversations alternating through one parking slot with and without DSpark. The selected entry must leave the eviction pool before the outgoing conversation takes its slot.
 - The [switch test](../tests/adapter_switch_test.py) used a 4,096-position NVFP4 server with `--strict-model --cache-tokenizers`, primary `nem` and alternates `ink`, `qw` and `missing` (nonexistent folder). Both six-switch sequences passed, one with `--no-dspark`. Failed tokenizer loads left the primary usable. With DSpark enabled, the first Inkling tokenizer load took 0.542 s. Cached tokenizers measured 0.000 s at millisecond resolution, but return switches took 4.70–5.44 s. Engine replacement remains above the two-second goal.
-- [Qwen3.5 and ACE-Music](ace-music.md#validation-levels) cover seeded streaming, head restrictions, integrated synthetic parity and a real render. The [Qwen3.5 chat route](server.md#qwen35-text-chat) was added after this run.
+- [Qwen3.5 and ACE-Music](ace-music.md#validation-levels) cover seeded streaming, head restrictions, integrated synthetic parity and a real render. The [Qwen3.5 chat route](server-api.md#qwen35-text-chat) was added after this run.
 
 ## December 11 follow-up
 
@@ -178,7 +178,7 @@ All sampled thermal states were 0. End footprint was about 2,966 MiB, swap staye
 
 ### Explicit model selection
 
-[`POST /v1/models/load`](server.md#selecting-a-model) lets a client start replacing the active engine when the user selects a model. The [test](../tests/adapter_switch_test.py) uses the [same model catalog](#conversation-state-and-switching) with tokenizer caching and 4,096 positions. It compares a non-streamed reply, a streamed reply that triggers a switch and a streamed reply after explicit selection. The client times the full load request and the wait for the first nonempty delta separately.
+[`POST /v1/models/load`](server-api.md#selecting-a-model) lets a client start replacing the active engine when the user selects a model. The [test](../tests/adapter_switch_test.py) uses the [same model catalog](#conversation-state-and-switching) with tokenizer caching and 4,096 positions. It compares a non-streamed reply, a streamed reply that triggers a switch and a streamed reply after explicit selection. The client times the full load request and the wait for the first nonempty delta separately.
 
 | Destination | Chat-triggered switch to first delta (s) | Explicit load (s) | Chat after load (s) | Combined (s) |
 | --- | ---: | ---: | ---: | ---: |
@@ -508,5 +508,5 @@ through feature extraction, including file reads and allocations.
 | Qwen3.5 0.8B | 774 → 302 ms / 758 → 372 ms | 773 → 567 ms / 781 → 669 ms |
 
 `make vision-input-test` checks widening tails, both GELU modes and tiled
-attention against full matrices. See [image input](server.md#image-input)
+attention against full matrices. See [image input](server-lanes.md#image-input)
 and the [server tests](server.md#tests) for the two-image HTTP check.

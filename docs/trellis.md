@@ -2,7 +2,7 @@
 
 December 14, 2026 · 48 GiB · [Runtime](runtime.md) · [Server guide](server.md)
 
-The tested server configuration keeps abliterated oQ4 active by default. Both trellis models are [selectable alternates](server.md#selecting-a-model) under the exact directory names below. Allow extra time for new prompts on either trellis model. Only one engine is resident at a time.
+The tested server configuration keeps abliterated oQ4 active by default. Both trellis models are [selectable alternates](server-api.md#selecting-a-model) under the exact directory names below. Allow extra time for new prompts on either trellis model. Only one engine is resident at a time.
 
 **Keep the original for speed.** At six DFlash2 rows it led both short prompts. oQ3h freed about 4 GiB of Metal allocations and tied oQ4h at nine of ten low-effort tasks. [Tiled prefill](#matched-first-id-results) reduced median first-ID latency for the 6,184-ID lookup to 7.93 s on oQ3h and 8.21 s on oQ4h. See [generation rates](#measured-generation) and [task results](#chat-and-reuse).
 

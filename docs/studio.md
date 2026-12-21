@@ -1,6 +1,6 @@
 # Quench 3D
 
-Use **Quench 3D** on an Apple silicon Mac to turn a description or up to four photos into editable Sand3D source and a mesh. The app talks only to the [local Dust server](server.md#sandflow-dust-9b) on port 8090. Generation temporarily selects Dust and attempts to restore the previous LLM afterward. A model switch can evict cached chat state. You can open and rebuild existing source offline.
+Use **Quench 3D** on an Apple silicon Mac to turn a description or up to four photos into editable Sand3D source and a mesh. The app talks only to the [local Dust server](server-api.md#sandflow-dust-9b) on port 8090. Generation temporarily selects Dust and attempts to restore the previous LLM afterward. A model switch can evict cached chat state. You can open and rebuild existing source offline.
 
 ## Build and open
 

@@ -9,7 +9,9 @@ Living guides are grouped first, followed by model guides, modality lanes, curre
 | [current-status.md](current-status.md) | What runs today, verification summary, measured performance and next items |
 | [runtime.md](runtime.md) | Canonical model compatibility matrix, modular architecture and design goals |
 | [adding-a-model.md](adding-a-model.md) | Checklist for adding a checkpoint export or a new architecture family |
-| [server.md](server.md) | Multi-lane OpenAI/Anthropic HTTP server, model switching, discovery, queue, memory pressure and tests |
+| [server.md](server.md) | Multi-lane OpenAI/Anthropic HTTP server, LaunchAgent setup, request queue, memory pressure and tests |
+| [server-api.md](server-api.md) | Chat/streaming/tool APIs, explicit model switching, directory discovery and OpenCode catalog |
+| [server-lanes.md](server-lanes.md) | Local text embeddings, Qwen4/Qwen3.5 image input, idle wake-up and Qwen4 behaviour/limits |
 | [fixed-token-generation.md](fixed-token-generation.md) | `quench-generate` options, per-adapter draft defaults and validation |
 | [hardware.md](hardware.md) | Apple silicon capability checks, GPU family matrix and unverified chips |
 | [memory-planning.md](memory-planning.md) | `quench check`, binder layout, builder-reported scratch, bounded scoring and calibration |

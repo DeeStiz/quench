@@ -1,0 +1,252 @@
+# Quench Server API
+
+Companion to [server.md](server.md) and [server-lanes.md](server-lanes.md).
+
+## API
+
+- [`POST /v1/systemone`](decision.md) returns a single JSON response with named decisions.
+- `POST /v1/chat/completions`, streaming (server-sent events, with `stream_options.include_usage`) or not.
+- `POST /v1/messages` ([`src/api_anthropic.c`](../src/api_anthropic.c)), a thin Anthropic Messages API translator over the same chat queue, renderer and engine path. Accepts `x-api-key` or `Authorization: Bearer` when `--api-key` is set, `system`, `messages` (`text`, base64 `image`, `thinking`, `tool_use`, `tool_result`), `tools`, `tool_choice` (`none` drops tools; others keep them without forcing), `thinking` (`enabled` with optional `budget_tokens`, or `disabled`), `stop_sequences`, `metadata.user_id`, and `stream` (emitting `message_start`, `content_block_*`, `message_delta` and `message_stop`). When a stop string ends a reply, `stop_sequence` names the match in the response or final `message_delta`. Errors return Anthropic `{"type":"error","error":{...}}` JSON.
+- `GET /health` reports service health.
+- `GET /v1/quench/queue` reports the [request queue](server.md#request-queue): the running request's age, the requests waiting, and counts since startup.
+- `GET /v1/opencode/models` serves [OpenCode discovery](server.md#pointing-a-client-at-it) with the same API key policy as `/v1/models`.
+- `GET /v1/models` lists registered and discovered IDs. `GET /v1/models/:id` looks up a URL-encoded ID and returns HTTP 404 (`model_not_found`) for an unknown ID. Both report the configured capacity as `context_length` and `max_model_len`, and each LLM's [planned memory](server.md#memory-planning) as `quench.memory`.
+- `POST /v1/models/load` selects a registered model without generating a reply. See [selecting a model](#selecting-a-model).
+- `POST /v1/images/generations` and `POST /v1/images/edits` (multipart `image` + `prompt`) run FLUX.2 Klein 4B (`256`–`2048` multiples of 16) on `QL_LANE_IMAGE`.
+- `POST /v1/audio/speech` and `POST /v1/audio/transcriptions` run Supertonic 2 TTS and Qwen3-ASR 0.6B on CPU ONNX without GPU contention. A Qwen3-TTS model answers `POST /v1/audio/speech` with 24 kHz audio on Metal. It returns 503 when its Metal memory does not fit and 400 for an invalid `voice` name.
+- `POST /v1/videos/generations` runs LTX-2.5 audio-video generation on `QL_LANE_VIDEO`. Default size is `768x512`, default `seconds` is `2` (`1`–`4`), and default `quality` is `"balanced"` (`mlx-q6` when present, single-stage full-resolution at `<= 512×512`, two-stage above `512`). Use `"quality": "fast"` (`mlx-q4` two-stage) or `"quality": "high"` (`mlx-q6` full-resolution single-stage), or override `"sampler"` / `"two_stage"` directly. For image-to-video, send `"image_b64"` (PNG/JPEG/HEIC or `data:image/...;base64,...`, auto-oriented, aspect center-cropped, and resized to exact `W×H`), or send `"init_image": "flux2-klein"` (or `true`) with optional `"image_prompt"`, `"image_seed"`, and `"return_first_frame": true` to generate the composition-locked first frame on `QL_LANE_IMAGE` and animate it with LTX-2.5 in one call. Set `"response_format": "mp4"` for raw `video/mp4` bytes or omit (`"b64_json"`) for JSON with timing metadata.
+- `GET /v1/quench/progress/:id` reports live stage, step, fraction and elapsed seconds for an in-flight media request tagged with the `X-Request-ID` header (alphanumeric, `-` or `_`, up to 64 chars).
+
+Send chat JSON with `Content-Length` or `Transfer-Encoding: chunked`. The server accepts one request per connection. The header limit is 64 KiB and the body limit is 256 MiB including chunk framing. It reads through the final blank line, ignores chunk extensions and trailers, and honors `Expect: 100-continue` after checking the headers. Conflicting lengths or unsupported transfer encodings return HTTP 400. Test the reader without a model using `make http-body-test`.
+
+### Gemma 4 chat
+
+Register the [12B Unified or 26B-A4B MoE instruction checkpoint](google-models.md) with
+`--alt-model gemma-4-12B-it-4bit` or `--alt-model gemma-4-26b-a4b-it-4bit`, or serve either as the primary with BF16 KV.
+Use the exact catalog ID. Gemma accepts [inline images (plus speech and video on 12B Unified)](google-models.md#media-inputs)
+and [function calls and results](google-models.md#tool-calling). The server verifies
+eight-token copy drafts, enables the repetition-loop guard, reuses [live text prefixes](google-models.md#reuse-conversation-parking-loop-guard-and-speculative-decoding),
+and parks inactive conversations in bounded host RAM (`--park-gib`).
+Media prompts always start fresh.
+On [long prompts](google-models.md#long-prompts-in-opencode), streaming replies include
+`: prefill completed/total` SSE comments between chunks. Ignore comment lines when
+parsing JSON. They carry no generated tokens and OpenCode can hide them while
+waiting for content. Check the Quench log for progress. A disconnected reader
+can stop Gemma at a chunk boundary once a write fails.
+
+Thinking defaults off. Set `enable_thinking` to true for a separate reasoning
+channel. Use temperature zero for greedy output. Sampling defaults to temperature
+1, top-k 64, top-p 0.95 and zero presence penalty.
+
+### Qwen3.5 text chat
+
+[Sabi-Noema 1.5](sabi.md) uses this text route with a two-pass LoopRes adapter and separate state for each pass. See its guide for conversion and verification.
+
+Use a plain `qwen3_5` or `qwen3_5_text` checkpoint with the Qwen NFC ByteLevel tokenizer. A leading system message is optional. Include a user query and use strings or OpenAI text parts. Thinking defaults to off. Set `enable_thinking` to true for a reasoning prefix. The renderer discards prior reasoning through the last user turn. Compatible checkpoints also accept [inline images](server-lanes.md#image-input) in user messages. Plain checkpoints support function tools, XML tool calls and grouped tool results. Dust rejects tools. Audio, video and ACE loop sidecars are rejected. Sampling is supported. [Conversation reuse](#qwen35-conversation-reuse) keeps the live conversation and parks others in host memory. Text requests with BF16 KV enable [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) by default; image prompts, NVFP4 KV, restricted heads and hidden taps decode plainly.
+
+When the checkpoint uses the Qwen3.8 template, thinking defaults to `xhigh` and prior reasoning is preserved by default. Set `reasoning_effort` to `medium` for no extra reasoning instruction or `low` for a brief one. Set `enable_thinking` to false to turn thinking off.
+
+#### Qwen3.5 conversation reuse
+
+`src/qwen35_park.c` keeps the IDs the device holds (the prompt and every output ID fed back) and a mark: each GatedDeltaNet visit's conv window and recurrent state, the logits and the greedy ID at the end of the last prompt. Attention caches are position indexed, so resuming at the prompt restores only the mark and overwrites the later rows.
+
+| Next input | Where computation resumes |
+| --- | --- |
+| Starts with the whole live sequence | After the last ID consumed (`live`). Nothing is copied. |
+| Equals the last prompt | The mark, with its logits and greedy ID (`exact`). Sampling redraws from the saved logits. |
+| Leaves the live sequence inside the reply (an edited reply) | The mark, then prefill of the rest (`snapshot`). |
+| Leaves it inside the generation prompt (the next turn: history drops the empty thinking block) | The turn mark, taken where the final `<|im_start|>assistant` header starts (`snapshot`). The server finds that header in the prompt IDs and passes it as `turn_mark`; prefill splits there, which gives the same IDs as one chunk. |
+| Matches a parked conversation further | Restores it from host memory (`parked`), whole or at its mark, and parks the live one. |
+| Leaves every held sequence inside its prompt, image requests, head restrictions | Full prefill. |
+
+With `--park` and `--park-gib`, a request that shares nothing with the live conversation first copies it to host memory: the rolling state, the attention rows it filled and its marks: up to three times the rolling state (BF16 logits plus each linear-attention visit's conv window and F32 recurrent state) plus `2 × kv_heads × head_dim × 2` bytes per position for each full-attention visit. The oldest is dropped first. A prompt cancelled between chunks drops the live conversation; parked ones stay. `make qwen35-park-test` (portable) checks the store with host buffers.
+
+For a primary Qwen3.5 model, use `--kv-cache bf16` (or opt-in `--kv-cache nvfp4` for full-attention layers with `head_dim 256`, which turns copies off). A server-wide `--kv-cache nvfp4` leaves Qwen3.5 alternates on BF16 unless named explicitly (`NAME=nvfp4`). The loader accepts BF16 weights and uniform MLX affine U32 matrices at 4 or 8 bits with BF16 scales and biases, in groups of 32, 64 or 128. Embeddings, dense projections and restricted heads read codes directly in Metal. The kernels round each unpacked value to BF16 before multiplication. Per-head `A_log` decay vectors may be BF16 or F32. [Checkpoint validation](adapter-qualification.md#qwen35-packed-decode) compares all logits and Metal allocation with a BF16 control for 0.8B and 4B Q4 models.
+
+### Sandflow Dust 9B
+
+[Sandflow/dust-research-v1-9b](https://huggingface.co/Sandflow/dust-research-v1-9b) produces Sand3D Python. The server returns the program as text and never executes it. The [Quench 3D Mac app](studio.md) can build it in a separate Blender process, preview it and save editable revisions. The publisher lists the weights under CC BY-NC 4.0.
+
+Keep the checkpoint directory name `dust-research-v1-9b` so Quench selects the Sandflow prompt. The stock Qwen3.5 configuration alone cannot distinguish Dust. A Hugging Face Hub snapshot path or an exact `_name_or_path` of `Sandflow/dust-research-v1-9b` also works. Use the released BF16 `model.safetensors`, `config.json` and `tokenizer.json` directly. No conversion or index is needed. To register it alongside a primary, append `--alt-model dust-research-v1-9b --capacity dust-research-v1-9b=16384`.
+
+```sh
+curl -fsS http://127.0.0.1:8090/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dust-research-v1-9b","temperature":0,"max_tokens":15000,
+       "messages":[{"role":"user","content":"A simple cylindrical drinking glass."}]}'
+```
+
+Send one description or one to four [inline image parts](server-lanes.md#image-input) with no caption. Quench inserts the fixed system message, the compact `parts` header with joints off and one placeholder per view. It composites transparency on white, fits images to a 32-pixel grid within 512² pixels and uses Core Graphics interpolation. For `flat` CAD, joints or dimensions, supply the exact compact [model-card header](https://huggingface.co/Sandflow/dust-research-v1-9b#prompt) followed by a blank line before the description, or as a text part before the views. The matching system message is optional. Thinking, tools and history are unsupported.
+
+The BF16 checkpoint at `a27c8b9172695616e3bfe398a56b00e039ae946d` has SHA-256 `b00c7eb94d175913ac5e5286403304132746205acff8d0481c0edb1c3d66f682` for the weights. Run `make dust-chat-test` for the manifest and prompt IDs. In an approved GPU window run `sh tests/qwen35_gpu_guard.sh python3.15 tests/dust_server_test.py "$HOME/models/dust-research-v1-9b" photo-guitar.png` using the published sample. The M5 Max smoke test produced Sand3D prefixes for a cup and a guitar in 64 greedy tokens each. It did not validate complete programs or geometry.
+
+### Discover chat checkpoints on disk
+
+Add `--models-dir "$HOME/models"` to the server command, keeping a primary model. Drop a complete [supported chat checkpoint](runtime.md#running-a-model) into `~/models/NAME` or `~/models/PUBLISHER/NAME`. Its ID is `NAME`. No restart is needed. To preview the list without opening an engine, use the same arguments with `--plan` and look for `"role": "discovered"`.
+
+- Only use a trusted local directory. Anyone who can add a checkpoint can make it available to server clients. Stage downloads in a hidden directory and rename it into place when finished. Switch away before moving or replacing an active checkpoint. Never overwrite mapped weights in place.
+- Use ordinary folders and files. Quench skips hidden folders, symlinked checkpoints and shards, incomplete or unsupported layouts, ACE loop sidecars and ambiguous IDs. Explicit registrations win by both ID and directory. Use `--alt-model` for aliases, external drafters or custom cache settings.
+- Catalog reads and requests for a non-pinned ID check for changes on disk. Quench checks the family, checkpoint headers, memory plan and chat tokenizer, caching the results until files change. A discovered model uses BF16 KV and the family's default context and must fit the machine's memory budget. The plan cannot guarantee a successful engine load. Other resident lanes can still affect admission.
+- `GET /v1/models` marks these entries with `quench.discovered`. Discovery does not switch models. Selecting an ID for chat or loading uses the normal queue. With `--models-dir`, unknown names return 404 so a stale picker cannot silently route to the active model. Removing a directory withdraws the entry on refresh.
+
+For automatic updates in OpenCode, [configure its provider once](server.md#pointing-a-client-at-it).
+
+### Selecting a model
+
+For example, add `--alt-model inkling="$HOME/models/lmstudio-community/Inkling-2-Mini-MLX-4bit"` to the startup command. Send `"model": "inkling"` or `"model": "quench/inkling"` to select it. Use the primary ID to switch back.
+
+To try [Swift Qwen4](swift-qwen4.md) as an alternate, add `--alt-model swift=Swift-Qwen4-35B-A3B-oQ4e-mtp`. It uses MTP by default. Add `--alt-dflash swift=Qwen4-35B-A3B-Dflash2` to try the external drafter instead. With that flag, `--dflash-max-rows swift=4` limits Swift alone. The model catalog reports `quench.dflash_max_rows` for configured DFlash2 entries. The service loads one checkpoint at a time.
+
+An omitted chat model uses the active model. By default an unknown name does too, and the response can echo the submitted name. With `--strict-model` or `--models-dir` an explicit unknown, empty or non-string name returns HTTP 404 (`model_not_found`). Registered IDs must be unique. Matching is case-sensitive.
+
+A model picker can start the switch while the user writes. For the example above, send the following when the user selects Inkling.
+
+```sh
+curl -fsS http://127.0.0.1:8090/v1/models/load \
+  -H 'Content-Type: application/json' -d '{"model":"inkling"}'
+```
+
+This Quench extension blocks until the switch finishes. The response includes the active catalog entry in `model`, a boolean `changed` and server-side `load_s` in seconds. Selecting the active ID again preserves the conversation cache. A different ID evicts it. Requests remain serial and another client can switch again, so include the intended model ID in the chat request too.
+
+Supply exactly one `model` field with a nonempty string. Malformed bodies return 400. Unknown IDs always return 404, even with chat fallback enabled. A load failure returns 500. A model whose [memory plan](server.md#memory-planning) does not fit returns 503 (`insufficient_memory`) and leaves the active model loaded; a chat request naming it gets the same error. [Switch measurements](adapter-qualification.md#explicit-model-selection) include both the load and the following request.
+
+The server logs close and open times during replacement. The first successful completion after open also logs how much setup time went to binding and prewarming. These setup times precede generation.
+
+Each catalog entry has a `quench` object with `architecture`, `capabilities`, `active` and `kv_cache`. Capabilities describe adapter support. Only the active entry includes `draft_mode`, which reports the loaded configuration. For example, an Inkling adapter can support DSpark without a sidecar installed.
+
+Only the primary loads at startup. On a switch the server checks the new model's memory plan, opens the new tokenizer, closes the old engine and loads the new one. This loses resident and parked conversations. If engine loading fails it attempts to reopen the previous model and returns HTTP 500. The switch log separates tokenizer load or cache hit from engine replacement. `--cache-tokenizers` trades host memory for faster return visits. It never retains a second engine. A catalog entry alone does not guarantee a successful load.
+
+### Messages and replies
+
+Qwen4 request fields include `messages` (system, developer, user, assistant and tool roles, with [inline images](server-lanes.md#image-input) supported in user messages), `tools`, `tool_choice` (`"none"` drops the tools; other values are not enforced), `max_tokens` / `max_completion_tokens`, `stop` (up to four strings, applied to the content), `reasoning_effort` (`none`/`off`, `minimal`/`low`, `medium`/`high`, `xhigh`/`max`), `enable_thinking` and `chat_template_kwargs` (`enable_thinking`, `reasoning_effort`, `preserve_thinking`). Without them the checkpoint's default applies: high effort, earlier reasoning kept.
+
+Use a positive integer for either output limit. When both are present, `max_completion_tokens` wins. Omit the limits to use the remaining context. A request with `n` must ask for exactly one choice. Use a boolean for `stream` and integers for `seed` and `top_k`. Both `0` and `-1` disable top-k filtering. The server checks these options, sampling ranges and stop strings before switching to a requested model. Invalid values return HTTP 400.
+
+A stop can be a nonempty string or a list of up to four nonempty strings without null bytes. An empty list or `null` disables matching. The first completed match ends content in both streaming and ordinary responses. If multiple strings end at the same byte, the longest wins. The matched text is omitted. Completion usage counts through the token that completed the stop, excluding later tokens in the same speculative block.
+
+Responses carry `reasoning_content` (as oMLX sends it), `content`, `tool_calls` and `usage`, whose `prompt_tokens_details.cached_tokens` counts the prompt positions reused from earlier state. `usage.completion_tokens_details.reasoning_tokens` counts generated payload IDs inside reasoning, including truncated reasoning. Channel markers, end tokens, answers and tool calls are excluded. These IDs already count toward `completion_tokens`. `finish_reason` is `tool_calls`, `stop` (an end token or stop string) or `length`.
+
+For Qwen4, each tool call is sent whole when its closing tag arrives, with arguments typed by the tool's JSON schema as the checkpoint's `qwen4_detector.py` types them: a string parameter stays a string even when it looks like JSON. Text after the first tool call is dropped, as the detector drops it.
+
+### Experimental OpenCode tool descriptions
+
+Qwen4 and [Muse Glimmer](muse-glimmer.md#opencode-replay) accept `"quench_compact_tools": true` per chat request. Set `--compact-opencode-tools` for the server default and send `false` to opt out. Keep this setting consistent within a session. Tool definitions occur early in the prefix, so changing them can invalidate most cached work.
+
+Quench checks tool names, description lengths and fingerprints against three English descriptions from OpenCode on macOS (2.5.1 for Qwen4 and 2.6.3 for Muse Glimmer). It shortens the descriptions of question, subagent and execute when they match. Tool order, parameter schemas, other descriptions, system instructions, messages and tool outputs stay intact. The model sees different instructions and can choose different actions. This option is independent of reasoning budgets.
+
+For a local first-turn capture with one system message and one text user message, build `make build/chat_cli` and run `python3.15 tests/opencode_cost.py MODEL_DIR REQUEST.json [PEER.json]`. Use private fixture requests and keep them out of Git. Counts use the selected model’s renderer and requested effort, removing sections in order. The shared token prefix is an upper bound on possible reuse. Check actual hits in `usage.prompt_tokens_details.cached_tokens`.
+
+On December 12, 2026 an isolated OpenCode 2.5.1 request with 12 tools and 88 skills took 19,554 tokens with the stock catalog. A copy of the local quench-context plugin reduced it to 7,709. The plugin shortens skills and adds other guidance. Compact descriptions reduced that to 7,269.
+
+| Component | Plugin | Plugin plus compact tools |
+| --- | ---: | ---: |
+| Function descriptions | 1,302 | 862 |
+| Tool schemas and template | 2,013 | 2,013 |
+| Skill catalog | 1,518 | 1,518 |
+| Environment | 123 | 123 |
+| Code Mode | 748 | 748 |
+| Remaining system instructions | 1,920 | 1,920 |
+| User and framing | 85 | 85 |
+
+An earlier variant also shortened edit, read and shell. It saved 679 tokens but failed the required initial build step in the repair exercise. The narrower version saves 440 tokens and retains all three original coding tool descriptions.
+
+### Experimental early prefix checkpoint
+
+[Glimmer](muse-glimmer.md#conversation-reuse) can also use this option. It
+checkpoints a complete chunk at or before position 12,288 in a cold prompt.
+It shares the per-model parking budget with displaced conversations.
+Use `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to allow up to 2 GiB for these
+snapshots. Quench keeps on generating if there is no room for one.
+
+For a trusted single-user installation only, [Glimmer restart
+checkpoints](muse-glimmer.md#restart-checkpoints) can also keep aligned
+cold prefixes across reloads. This requires both disk options, early
+marks, reuse and host parking. It writes unencrypted prompt data. The
+default uses memory only.
+
+With `--early-prefix-mark`, Qwen4 can save a state on the first prefill of 4,097 through 8,191 tokens with reuse and parking enabled. The checkpoint is at the last complete chunk strictly before the end of the prompt. The engine skips this extra checkpoint on continuations, explicit splits or a detected fork. Regular checkpoints remain 8,192 tokens apart. This consumes a save point and can add cold prefill work. It only helps when a subsequent request shares the checkpoint prefix.
+
+For a fresh isolated Qwen4 server on port 18296 with 2,048-token chunks and the option enabled, run `python3.15 tests/early_mark_test.py MODEL_ID` in an exclusive GPU window. For the two-file repair, use `python3.15 tests/opencode_repair_test.py MODEL_ID REQUEST.json original` or `compact` with a trusted local OpenCode fixture. Only its system message and tool catalog are reused. The harness checks the sequence of calls, restricts generated edits to a macro and arithmetic, and runs a fixed Clang build and test instead of executing generated commands.
+
+On December 12, 2026 the 48 GiB M5 Max ran Qwen4 oQ4 at 131,072 context, NVFP4 KV, 2,048-token chunks and four-row DFlash2. The plugin-enabled requests shared 7,641 tokens when the user changed and 7,198 when the fixture directory changed. With original descriptions and one generated token, the new-question request went from zero reuse and 1.693 s to 6,144 reused and 0.491 s. Changing directories went from zero and 1.571 s to 6,144 and 0.471 s. Each is one local HTTP observation. The first cold request still pays for prefill. Three separate synthetic branches returned the expected distinct answers.
+
+With the early checkpoint enabled throughout, four fresh greedy server runs replayed the captured system and 12 tools in original, compact, compact, original order. The two-file repair took 10.000, 6.358, 5.975 and 9.545 s respectively from first request through final report, including compilation. All four exposed the required compiler error, fixed the header, reproduced the logic failure and passed 65,537 inputs after the source edit. Each original run generated 590 reasoning tokens and each compact run 214. No reasoning target or loop closure triggered. The difference reflects changed model behavior on one scripted fixture. Cold first-token times overlapped. The run does not establish general quality or speed. Memory pressure stayed normal and no thermal warning was recorded.
+
+### Experimental Qwen4 reasoning budgets
+
+The default server does not add a budget. Opt in per request with `"reasoning_budget": "auto"` or start `quench-server` with `--adaptive-reasoning`. A request can override the flag. Other adapters ignore the flag and reject the request field.
+
+| Request value | Behavior |
+| --- | --- |
+| `"auto"` | Shorten selected routine first turns. Explicit thinking or effort controls, conversation history, multimodal input and unmatched requests keep the original policy. |
+| `"steps"` | Add tool-step selection and earlier cycle detection to `"auto"`. Use `--step-reasoning` for this server default. |
+| `"unlimited"` | Bypass the extra budget. Existing loop detection, context and output limits still apply. |
+| integer 1–131200 | Manually request a reasoning token target. This can end useful reasoning early. Thinking disabled stays disabled. |
+
+The original `"auto"` policy uses the entire plain-text user request after any system or developer messages. It recognizes a few greetings and literal replies (16), addition of two numbers up to three digits each (32), and a single relative path in `Read file src/chat.c` form when a read tool with a path parameter is available (96). A tool result or previous assistant message excludes the request. Kernel reviews and general coding work keep their normal effort. This policy does not estimate task difficulty from prompt length.
+
+With `"steps"`, the server matches the last tool result to one assistant call by ID. A simple file list from `glob` or `list` with a read tool available gets a 96-token target. A clean test summary such as `42 passed in 1.30s` gets 256 tokens after `run_tests`, or after a recognized test command like `pytest -q`. Only the whole result counts. A failed command, mixed log, missing ID, parallel calls or a source file leaves the target unset.
+
+The rules above require a read-only catalog (`read`, `glob`, `grep`, `list`) or no tools for reporting. With mixed tools such as OpenCode's shell and editor, only a narrow first lookup gets a 96-token target (`step=lookup`). The user must name the file, the first assistant call must be a literal glob (`pages.c` or `**/pages.c`) or an exact shell command (`rg --files -g pages.c`), and the result must be one matching path. A `read` tool with a `path` parameter must be available. The next action is predicted, never forced. Multiple paths, source reads, later edits and test reports in mixed catalogs retain full reasoning.
+
+Step mode also watches for 12 consecutive matching prose sentences with a cycle of one to four sentences, or three complete repetitions of a five to eight sentence passage. Each must have at least five words. Numbers, code punctuation and truncated lines reset the detector. A cycle ends reasoning at the next replaceable token even on an otherwise unrestricted step. The existing 40-sentence guard still applies. Explicit thinking and effort controls bypass both new features. The ordinary loop guard remains available. Inspect `usage.quench_reasoning.step` and `loop_closed` on steps requests without explicit effort controls.
+
+When reasoning reaches its target, the next replaceable ID at the end of a verification block becomes the closing reasoning marker. A block can overshoot the target. Answer text and tool arguments are outside the budget. The ordinary completion limit still counts everything, so a small `max_tokens` can still truncate a response. Neither the prompt template nor the sampling defaults change.
+
+For budget-enabled requests, inspect `usage.quench_reasoning.budget` (zero means no additional limit) and `usage.quench_reasoning.closed` (the budget caused a close). Streaming requires `stream_options.include_usage`. The existing reasoning token count reports actual usage. For validation run `python3.15 tests/reasoning_server_test.py MODEL_ID` in an exclusive window against an isolated Qwen4 server on port 18296 with the flag enabled. The harness grades generated tool calls without executing them.
+
+For step selection, run `python3.15 tests/step_reasoning_test.py MODEL_ID` in the same isolated setup. The harness supplies tool history, checks read calls and evaluates generated integer expressions with a restricted interpreter. It never executes model-generated commands.
+
+On December 12, 2026 the 48 GiB M5 Max ran the original suite with Qwen4 oQ4, NVFP4 KV and DFlash2 at four rows. Both adaptive and unrestricted modes passed 61/61 comparisons per mode, including repetitions. The five protected greedy cases matched reasoning and answer text across both orderings. The separate fixed 128-token control passed three of four exact checks. It returned 397 characters on the page-count task that asked for just `5`.
+
+On the 36 additional sums, adaptive used 863 reasoning tokens versus 1,192 and took 5.321 versus 6.464 seconds summed over local HTTP calls, with balanced request order and a warm server. Only 15 of those 36 reached their target. This small synthetic comparison does not establish faster kernel development or general quality parity.
+
+The same configuration with `--step-reasoning` passed the original auto and unrestricted checks again. In two synthetic workflows, both modes selected the right file and reported the correct passing count. The initial edits and retries after a simulated failure matched across modes and passed 65,537 page-count and 8,256 ring-buffer inputs per pass. Simple navigation and reporting used zero reasoning tokens in both modes.
+
+**The stricter file selection gate remains open.** Across four modules and three seeds each at temperature 0.6, steps selected the exact C file in 10/12 probes and unrestricted in 8/12. Both missed the single-read requirement for pte at seed 53 and ring at seed 65. Steps used 557 reasoning tokens over 6.285 seconds versus 967 over 9.145 seconds unrestricted, summed over warm local HTTP requests with alternating order. Only four step requests reached the target. The harness requires 12/12 for steps and exits unsuccessfully on this run. Keep this experimental until it passes and real coding sessions confirm quality.
+
+For mixed tools, run `python3.15 tests/mixed_steps_test.py MODEL_ID` in the same isolated window with Clang available. The harness simulates file discovery and tool responses, restricts edits to unsigned arithmetic and compiles each repair against a fixed test program. Shell strings are checked against expected calls and never executed.
+
+On December 12, 2026 both modes repaired page rounding and ring indexing over 65,537 inputs each. Total session time including builds was 4.118 s for steps and 3.993 s unrestricted, one pair per task in opposite order. Both used 187 reasoning tokens. A separate OpenCode 2.5.1 page repair with 12 tools passed the same compiled checks in both modes. A local proxy buffered responses, allowed only fixture glob, read and validated edit calls and returned them as events. Each mode used 716 reasoning tokens including 469 for editing. All measured mixed lookups used zero reasoning tokens. No speedup was demonstrated.
+
+
+### Inkling-2-Loop
+
+When testing reuse, fork a conversation, overwrite its suffix, then request the first branch again. [The branch regression](engine-audit.md#inkling-branches) showed that a full cache hit could replay the wrong list. Inkling now drops snapshots beyond the fork before writing new global attention rows. A parked conversation keeps the snapshot taken at the end of its last prompt (when the budget admits it), so repeating that prompt, or re-rendering the reply differently (the chat template drops reasoning from history), restores the conversation at the prompt boundary. Before this, parking discarded the snapshots and HTTP switches reported 0 cached IDs, because a parked history only matched when the new prompt extended every ID it had generated.
+
+Inkling uses its own chat renderer and streamed tool parser. It distinguishes minimal, low, medium, high and extra-high effort. Its sampling defaults are temperature 1, top-p 1, top-k 0 and presence penalty 0. The server uses 1,024-row chunks, enables copied drafts and loads the DSpark sidecar (`mtp.safetensors`) when available. It supports prefix reuse and parking. DFlash2 is available on Qwen4 and [Muse Glimmer 1.5](muse-glimmer.md#native-dflash-2), not Inkling.
+
+For Inkling, `enable_thinking: false` sets the template’s effort level to zero. The model can still emit reasoning before the answer. A short `max_tokens` budget can run out during reasoning and leave `content` empty. Check `finish_reason` and allow more tokens if it is `length`.
+
+### Nemotron-H
+
+The Nemotron 3.5 Lightning 30B-A3B MLX 4-bit checkpoint uses Hugging Face
+ByteLevel BPE and its own C port of `chat_template.jinja`. It accepts text,
+streams reasoning and content, and uses XML function calls. Old reasoning is
+removed by default; set `chat_template_kwargs.truncate_history_thinking` to
+`false` to keep it. `enable_thinking: false` closes the thought in the prompt.
+
+Nemotron defaults to greedy decoding. A positive temperature enables seeded
+BF16 logit sampling on the CPU with `top_k`, `top_p`, `min_p` and
+`presence_penalty`. The penalty applies to emitted IDs. There is no draft head;
+[copied drafts](copy-drafts.md#hybrid-recurrent-adapters) (`copy_gram = 8`) are on
+by default with BF16 KV.
+
+With reuse enabled the engine keeps the live prefix through the penultimate
+output ID. It snapshots recurrent state and logits at the prompt boundary,
+so a retry can change sampling settings or the seed. Other conversations
+can park in RAM with their used KV rows, recurrent state and snapshot.
+Nemotron evicts the oldest entry at the configured count (up to 16) or byte
+limit. Earlier forks without a matching prompt snapshot recompute from zero.
+
+### Mistral 5 NemoChonk
+
+The converted [NemoChonk](nemochonk.md#chat-server) checkpoint (`tools/nemochonk_convert.py`) runs as an alternate: `--alt-model ~/.quench/models/NemoChonk-95B-A7B-KS33mg-quench`. It [plans 34.03 GiB](nemochonk.md#memory-plan-srcplan_mistral5c) at the default 65,536 positions with copied drafts ("tight" on the 48 GiB M5 Max) with BF16 KV whatever `--kv-cache` says.
+
+- **Requests.** System, multi-turn, tools and streaming work as for other families, with the Mistral v15 format checked against mistral-common. The model always reasons. `reasoning_effort` maps `minimal`/`low` to low, `medium`/`high` to high and `xhigh`/`max` to max, with high as the default. `"none"` and `enable_thinking: false` get 400. Earlier reasoning is always rendered, and `preserve_thinking` is ignored.
+- **Limits.**
+  - [Prefix reuse](nemochonk.md#prefix-reuse) keeps the active conversation and its last prompt. Repeating a prompt reuses all its IDs. A continuation, including the next turn, resumes at the end of the last prompt and replays the previous reply as prefill, so its reply equals a fresh request's; `cached_tokens` counts only the prompt. An earlier edit or a model switch starts a fresh prefill. With `--park`, a conversation another request would overwrite moves to host memory and comes back at its prompt when its IDs return ([parking](nemochonk.md#parking)). Pass `--no-reuse` to turn this off.
+  - No MTP and no image input. Copied drafts are on by default.
+  - [Sampling](nemochonk.md#host-sampling) (default temperature 0.7, top-p 0.95) runs on the host. The updated sampler decoded at 81.7 IDs/s in a 20-ID prompt smoke test. Greedy (`"temperature": 0`) decodes at 84–89 IDs/s on short prompts and 63–66 IDs/s at 2,048–8,192 positions.
+- **Qwen3-TTS.** While NemoChonk is active, `qwen3-tts` speech requests get 503 because speech needs 4.26 GiB and the model leaves less than that available. Supertonic and Qwen3-ASR are unaffected. A switch to NemoChonk unloads a resident Qwen3-TTS first, and Qwen3-TTS answers again once the primary is back (all seen in `tests/nemochonk_server_test.py --tts`).
+
