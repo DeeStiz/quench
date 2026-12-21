@@ -3,9 +3,31 @@
 #include "../src/park_shed.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void rm_store(const char *root, const char *sub) {
+  char path[512];
+  snprintf(path, sizeof path, "%s/%s", root, sub);
+  DIR *d = opendir(path);
+  if (d) {
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char fp[768];
+      snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+      unlink(fp);
+    }
+    closedir(d);
+    rmdir(path);
+  }
+  rmdir(root);
+}
 
 static uint8_t *mock_bufs[16];
 static void *mock_data(unsigned h) { return mock_bufs[h]; }
@@ -156,6 +178,49 @@ int main(void) {
   assert(gemma4_park_shed(NULL, QD_SHED_CRITICAL, &freed) == 0 && !freed);
 
   gemma4_park_close(park);
+
+  // Disk persistence: aligned cold prompt prefix round-trip across stores,
+  // preserving sliding ring offsets and global KV without logits/token state.
+  char tmpl[] = "/tmp/quench_g4_disk_XXXXXX";
+  assert(mkdtemp(tmpl) != NULL);
+  assert(chmod(tmpl, 0700) == 0);
+  uint8_t key[32];
+  qp_namespace_hash("gemma4", "test", "bf16", 1, key);
+  char derr[160] = "";
+  uint32_t dp[24];
+  for (uint32_t t = 0; t < 24; ++t) {
+    dp[t] = 300 + t;
+    memset(mock_bufs[0] + (t % 31) * loc_row, (int)(t + 10), loc_row);
+    memset(mock_bufs[1] + (t % 31) * loc_row, (int)(t + 70), loc_row);
+    memset(mock_bufs[2] + t * glb_row, (int)(t + 110), glb_row);
+    memset(mock_bufs[3] + t * glb_row, (int)(t + 170), glb_row);
+  }
+  gemma4_park *disk_a = gemma4_park_open(2, 1 << 20);
+  assert(disk_a && gemma4_park_disk_open(disk_a, tmpl, 1 << 20, key, derr, sizeof derr) == 0);
+  assert(gemma4_park_disk_enabled(disk_a));
+  gemma4_park_disk_save(disk_a, &cfg, &roles, mock_data, dp, 18, 20);
+  gemma4_park_disk_save(disk_a, &cfg, &roles, mock_data, dp, 20, 20);
+  gemma4_park_close(disk_a);
+
+  for (int i = 0; i < 4; ++i)
+    memset(mock_bufs[i], 0, (i < 2 ? 31 : 128) * loc_row);
+  gemma4_park *disk_b = gemma4_park_open(2, 1 << 20);
+  assert(disk_b && gemma4_park_disk_open(disk_b, tmpl, 1 << 20, key, derr, sizeof derr) == 0);
+  uint32_t slide_start = 99;
+  assert(gemma4_park_disk_resume(disk_b, &cfg, &roles, mock_data, dp, 19, 20, &slide_start) == 0);
+  assert(gemma4_park_disk_resume(disk_b, &cfg, &roles, mock_data, dp, 23, 20, &slide_start) == 20);
+  assert(slide_start == 4);
+  for (uint32_t t = 4; t < 20; ++t) {
+    assert(mock_bufs[0][(t % 31) * loc_row] == (uint8_t)(t + 10));
+    assert(mock_bufs[1][(t % 31) * loc_row] == (uint8_t)(t + 70));
+  }
+  for (uint32_t t = 0; t < 20; ++t) {
+    assert(mock_bufs[2][t * glb_row] == (uint8_t)(t + 110));
+    assert(mock_bufs[3][t * glb_row] == (uint8_t)(t + 170));
+  }
+  gemma4_park_close(disk_b);
+  rm_store(tmpl, "gemma4-v1");
+
   for (int i = 0; i < 4; ++i)
     free(mock_bufs[i]);
   printf("gemma4_park_test: all checks passed\n");

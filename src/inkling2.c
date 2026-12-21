@@ -1108,6 +1108,13 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
          QD_DSPARK_MAX_SLOTS);
     return NULL;
   }
+  int disk = options->prefix_dir && *options->prefix_dir;
+  if (disk != !!options->prefix_bytes ||
+      (disk && (!options->park_count || !options->park_bytes))) {
+    fail(error, error_size,
+         "Inkling-2 disk prefix reuse requires a directory, a disk budget and host parking");
+    return NULL;
+  }
   ink_engine *e = calloc(1, sizeof *e);
   if (!e) {
     fail(error, error_size, "out of memory");
@@ -1211,7 +1218,31 @@ static qd_adapter *inkling2_open(const char *directory, const char *metallib,
         e->options.batch_verify = 1;
     }
   }
+  uint8_t disk_key[32] = {0};
+  if (disk && ink_park_disk_key(directory, metallib, e->options.kv_cache_q4,
+                                e->dspark != NULL, e->options.capacity,
+                                e->options.chunk, disk_key)) {
+    fail(error, error_size, "cannot identify files for Inkling-2 disk prefix reuse");
+    inkling2_close((qd_adapter *)e);
+    return NULL;
+  }
   e->bind_s = now() - t0;
+  if (disk) {
+    uint8_t check[32];
+    if (ink_park_disk_key(directory, metallib, e->options.kv_cache_q4,
+                          e->dspark != NULL, e->options.capacity,
+                          e->options.chunk, check) ||
+        memcmp(check, disk_key, sizeof check)) {
+      fail(error, error_size, "cannot establish a stable Inkling-2 prefix cache");
+      inkling2_close((qd_adapter *)e);
+      return NULL;
+    }
+    if (ink_park_disk_open(&e->park, options->prefix_dir, options->prefix_bytes,
+                           disk_key, error, error_size)) {
+      inkling2_close((qd_adapter *)e);
+      return NULL;
+    }
+  }
   // The whole chunk's graph, built and not run, takes the scratch every later
   // graph runs in (src/scratch_pool.h), the prewarmed verify graphs included.
   if (ink_graph_prime(&e->g, e->options.chunk, e->ops, INK_MAX_OPS)) {
@@ -1366,6 +1397,27 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
   }
   e->used = 1;
 
+  uint32_t disk_mark = 0;
+  int use_disk = 0;
+  if (!have_first && q->reuse && q->early_mark && !from && !q->split_count &&
+      e->park.disk.store && count > e->options.chunk) {
+    uint32_t limit = count - 1u < 12288u ? count - 1u : 12288u;
+    disk_mark = (limit / e->options.chunk) * e->options.chunk;
+    use_disk = disk_mark > 0;
+    if (use_disk) {
+      double tp = now();
+      uint32_t got = ink_park_disk_resume(&e->park, e->g.state, stage_data, dsp,
+                                          q->ids, disk_mark, e->options.chunk);
+      if (got) {
+        from = got;
+        e->pos = got;
+        r->reused = r->shared = got;
+        r->reuse_source = QD_REUSE_PREFIX_DISK;
+      }
+      r->park_s += now() - tp;
+    }
+  }
+
   if (!have_first) {
     uint32_t rem = count - from;
     uint32_t n_chunks = 0, chunk_sz = e->options.chunk;
@@ -1376,14 +1428,28 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
     for (uint32_t c = 0; c < n_chunks; ++c) {
       double tc0 = now();
       int last = (c + 1 == n_chunks);
-      uint32_t rem_after = count - (done + e->chunks[c]);
-      if (run_prefill_chunk(e, q->ids + done, e->chunks[c], last, rem_after,
+      uint32_t end = done + e->chunks[c];
+      uint32_t rem_after = count - end;
+      // Ensure DSpark's local ring is populated up to disk_mark so a later
+      // shorter prompt resuming from disk_mark has its full local window.
+      uint32_t ds_rem = (use_disk && end <= disk_mark &&
+                         disk_mark - end < rem_after)
+                            ? (disk_mark - end)
+                            : rem_after;
+      if (run_prefill_chunk(e, q->ids + done, e->chunks[c], last, ds_rem,
                             last ? &first : NULL))
         return -1;
       e->chunk_s[c] = now() - tc0;
-      done += e->chunks[c];
-      if (!last && q->prefill_progress &&
-          q->prefill_progress(q->context, done, count)) {
+      done = end;
+      int cancelled = !last && q->prefill_progress &&
+                      q->prefill_progress(q->context, done, count);
+      if (!cancelled && use_disk && done == disk_mark) {
+        double tp = now();
+        ink_park_disk_save(&e->park, e->g.state, stage_data, dsp, q->ids, done,
+                           e->options.chunk);
+        r->park_s += now() - tp;
+      }
+      if (cancelled) {
         // The live sequence now ends inside this prompt and is discarded.
         // Snapshots up to the reused prefix and parked copies stay valid.
         r->chunks = c + 1;

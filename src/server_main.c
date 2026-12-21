@@ -2795,7 +2795,8 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < cfg.model_count; ++i) {
       model_slot *m = &cfg.models[i];
       if (m->arch != QD_ARCH_NEMOTRON_H && m->arch != QD_ARCH_QWEN35 &&
-          m->arch != QD_ARCH_MISTRAL5 && m->arch != QD_ARCH_MUSE_GLIMMER)
+          m->arch != QD_ARCH_MISTRAL5 && m->arch != QD_ARCH_MUSE_GLIMMER &&
+          m->arch != QD_ARCH_GEMMA4 && m->arch != QD_ARCH_INKLING2)
         continue;
       if (m->cache.park_gib < 0x1p-30)
         return usage_exit("disk prefix cache requires nonzero --park-gib");
