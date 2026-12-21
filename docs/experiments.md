@@ -202,6 +202,20 @@ The [cross-family pass](#december-21-2026-cross-family-host-pipelining-o1-copies
 
 Dust at 1,500 IDs measured the same on both routes (3.04 against 3.09 s over three alternating pairs). An accuracy run had shown 4.31 against 2.37 s, but it ran every row case first.
 
+## December 21, 2026: Qwen4 hyper-connection kernels and draft width
+
+Two ideas for faster Qwen4 decode on the 48 GiB M5 Max, both against `17ec56b` with BF16 KV and `--no-autotune`. Neither shipped.
+
+| Area | Result | Decision |
+| --- | --- | --- |
+| Hyper-connection kernels | One SIMD group per output column for `hc_window_up8_mix_fast` (four streams share the activation loads, no barrier) and two columns per SIMD group for `hc_window_down8_inject` at 6–8 rows. All 1,015,520 values compared matched the current kernels. Over 80 weight sets at six rows, up went from 13.56 to 11.40 µs and down from 11.74 to 11.11 µs. In the engine, four alternating pairs on each of three prompts moved decode GPU time per ID by −1.0 to +0.9% plain and −0.5 to +1.3% with six-row DFlash2. All IDs matched. | Drop. The isolated gain did not reach decode. |
+| Verification width | Every block verified at eight rows on 16 prompts (2,517 blocks, 512 IDs each), with block times from forced widths 3–8 on two of them. Median block time at 3, 4, 5, 6, 7 and 8 rows was 12.77, 13.56, 15.59, 16.43, 18.16 and 20.03 ms, drafting included. The replay ignores the cost of changing width. Against the default rule (slope 0.082, up to eight rows), slope 0.140 predicted +1.2%, the measured cost table +0.8% and the table with acceptance fitted on the other 15 prompts +1.0%. With the costs of one prompt alone the fitted rule fell to +0.0%. | Keep the default. Not built, since the prediction is below the tuner's 3% step and within run variation. |
+| Saved tuning | The last profile holding a DFlash2 cap (six rows, slope 0.140) dates from December 18. Profiles include the shader library digest, so each later shader build fell back to the defaults. The replay puts that profile 1.7% behind the default. | No retune needed. |
+
+The selector's confidence is close to the real acceptance rate: 0.98 at 0.995, 0.75 at 0.85, 0.46 at 0.55 and 0.19 at 0.25. The first draft was accepted 69% of the time. Choosing the best width with hindsight would give 226.5 IDs/s against 204.9 for the default rule, so width alone is bounded near 11%. Larger gains need better drafts.
+
+`tests/hc_fusion_test.py` now covers both kernels at one to eight rows. The current up kernel differs from the older unfused chain by one BF16 step on 72 of 901,120 values. Plain and verified rows both use it, and every row count matches its one-row form.
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.

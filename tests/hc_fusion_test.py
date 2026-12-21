@@ -10,6 +10,10 @@ on the same random inputs and requires identical bytes:
 - one to eight rows: hc_window_merge_norm (residual_write, hc_window_norm),
   hc_window_down8_low (hc_window_down8_grouped, hc_window_low) and
   hc_window_up8_mix (hc_window_up8, hc_window_mix);
+- one to eight rows: the decode kernels hc_window_down8_inject_r* and
+  hc_window_up8_mix_fast_r* against the same chains (the up kernel within one
+  BF16 step, and exactly against its one-row form), with the
+  injection against hc_window_down8_grouped and hc_window_inject;
 - more rows: hc_merge_norm (residual_write, hc_norm) and hc_up_combine
   (affine_staged_q8, hc_combine).
 """
@@ -78,6 +82,37 @@ def window(d, rows):
         same(d, f"hc_window_down8_low_r{rows}", active[1], active_r, rows * 256)
         same(d, f"hc_window_up8_mix_r{rows}", mixed[1], mixed_r, rows * 2048)
 
+    # The decode kernels. The down projection also computes the block injection.
+    inject = affine8(d, 4, 8192, 64)
+    wide, injected = d.alloc(padded * 4 * 4), [d.alloc(padded * 4 * 2) for _ in range(2)]
+    active_f, mixed_f = d.alloc(padded * 256 * 2), d.alloc(padded * 2048 * 2)
+    d.op("hc_window_down8_grouped", [norm[0], *inject, wide], [8192, 4, 64], (1, rows, 1), 512)
+    d.flat("hc_window_inject", [wide, injected[0]], rows * 4, rows * 4)
+    d.op(f"hc_window_down8_inject_r{rows}", [norm[0], *down, *inject, active_f, injected[1]],
+         [8192, 256, 64, 64], (65, 1, 1), 512)
+    d.op(f"hc_window_up8_mix_fast_r{rows}", [active[0], *up, norm[0], mixed_f], [256, 8192, 64],
+         (2048 // (2 if rows <= 4 else 1), 1, 1), 128)
+    d.run()
+    same(d, f"hc_window_down8_inject_r{rows}", active[0], active_f, rows * 256)
+    same(d, f"hc_window_down8_inject_r{rows} injection", injected[0], injected[1], rows * 4)
+    # The up kernel sums in another order than the chain, so a value can land
+    # one BF16 step away. Every row count must still match the one-row kernel.
+    got = d.read(mixed_f, (rows, 2048), np.uint16)
+    steps = np.abs(got.astype(np.int32) - d.read(mixed[0], (rows, 2048), np.uint16).astype(np.int32))
+    if steps.max() > 1 or np.count_nonzero(steps) > rows * 4:
+        raise AssertionError(f"hc_window_up8_mix_fast_r{rows}: {np.count_nonzero(steps)} values differ, "
+                             f"up to {steps.max()} steps")
+    source, normed = (d.read(h, (rows, n), np.uint16) for h, n in ((active[0], 256), (norm[0], 8192)))
+    ones = [d.alloc(2048 * 2) for _ in range(rows)]
+    for row, one in enumerate(ones):
+        d.op("hc_window_up8_mix_fast_r1", [d.upload(np.ascontiguousarray(source[row])), *up,
+                                           d.upload(np.ascontiguousarray(normed[row])), one],
+             [256, 8192, 64], (1024, 1, 1), 128)
+    d.run()
+    for row, one in enumerate(ones):
+        if not np.array_equal(got[row], d.read(one, (2048,), np.uint16)):
+            raise AssertionError(f"hc_window_up8_mix_fast_r{rows}: row {row} differs from the one-row kernel")
+
 
 def large(d, rows):
     padded = (rows + 31) // 32 * 32
@@ -108,7 +143,7 @@ def main():
     p.add_argument("--host", type=Path, default=ROOT / "build/stage_device.dylib")
     p.add_argument("--metallib", type=Path, default=ROOT / "build/stages.metallib")
     a = p.parse_args()
-    cases = [("window", r) for r in (1, 2, 3, 4, 8)] + [("large", r) for r in (9, 100, 2048)]
+    cases = [("window", r) for r in range(1, 9)] + [("large", r) for r in (9, 100, 2048)]
     for kind, rows in cases:
         d = Device(a.host, a.metallib)
         try:
