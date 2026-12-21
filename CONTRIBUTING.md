@@ -46,7 +46,7 @@ Quench uses three verification tiers (see [tests/README.md](tests/README.md)):
    bash scripts/check.sh
    ```
 
-   This compiles and runs the portable C unit tests, graph/planner checks, manifest lint (`tests/manifest_lint_test.py`), and Python tooling self-tests. Run `make docs-link-test` whenever you edit Markdown files to catch broken relative links, anchors, or missing entries in [docs/README.md](docs/README.md).
+   This compiles and runs the portable C unit tests, graph/planner checks, manifest lint (`tests/manifest_lint_test.py`), repo hygiene check (`tests/repo_hygiene_test.py`), and Python tooling self-tests. Run `make docs-link-test` whenever you edit Markdown files to catch broken relative links, anchors, or missing entries in [docs/README.md](docs/README.md).
 
 2. **Local CPU checks** (`mk/cpu-goals`):
 

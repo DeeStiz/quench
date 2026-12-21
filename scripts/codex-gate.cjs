@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Check the Codex connector's review for one PR revision. No checkout, merges or approvals.
+// Maintainer-only helper: check the Codex connector's review for one PR revision.
+// No checkout, merges or approvals. External contributors should ignore this script
+// and follow CONTRIBUTING.md — it hardcodes the DeeStiz GitHub account.
 // A copy of the owner's ~/.local/bin/codex-pr-review for cloud sessions, which
 // do not have it. Usage and exit codes are the same (0 complete or reconciled,
 // 2 findings or open threads, 3 missing/pending/failed, 1 error):

@@ -2,7 +2,7 @@
 
 ## Fast Model-Free & Portable Suite (`make portable-test` / `bash scripts/check.sh`)
 Runs in seconds on Linux or macOS without a GPU, server, or model weights:
-- **Architecture & Policy Registries:** `model_family_test.c`, `provider_policy_test.c`, `generate_options_test.c`, `manifest_lint_test.py`
+- **Architecture & Policy Registries:** `model_family_test.c`, `provider_policy_test.c`, `generate_options_test.c`, `manifest_lint_test.py`, `repo_hygiene_test.py`
 - **Memory Planner & Binder Layout:** `bind_layout_test.c`, `hardware_test.c`, `model_plan_test.py`, `server_plan_test.c`, `server_plan_test.py`, `scratch_pool_test.c`, `graph_scratch_test.c`
 - **Adapter Configs, Graphs & Parking (CPU):** `qwen4_dims_test.c`, `qwen4_graph_test.c`, `qwen4_layout_test.c`, `parking_pages_test.c`, `inkling2_config_test.c`, `inkling2_park_test.c`, `gemma4_config_test.c`, `gemma4_park_test.c`, `nemotron_h_park_test.c`, `mistral5_config_test.c`, `nemochonk_*_unit_test.c`, `nemochonk_prefix_test.c`, `muse_glimmer_config_test.c`, `muse_glimmer_park_test.c`, `muse_glimmer_prefix_test.c`, `dflash_config_test.c`, `dspark_config_test.c`, `qwen3_tts_config_test.c`
 - **Sampling & Speculative Width:** `logit_sampler_test.c`, `qwen4_sampler_test.c`, `verify_width_test.c`

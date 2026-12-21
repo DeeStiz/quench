@@ -1,6 +1,8 @@
 @AGENTS.md
 
-## Cloud sessions
+## Cloud sessions (maintainer-only)
+
+These instructions and [`scripts/codex-gate.cjs`](scripts/codex-gate.cjs) are for the repository maintainer's own automation (they hardcode the `DeeStiz` GitHub account and assume a private cloud environment). External contributors should follow [CONTRIBUTING.md](CONTRIBUTING.md) instead.
 
 These apply when `CLAUDE_CODE_REMOTE` is `true` (a claude.ai/code session on Ubuntu). Steps in AGENTS.md that use this Mac, `quench-build`, `launchctl`, remote Linux workers or `~/.local/bin` don't apply there, because none of them exist in the cloud.
 
