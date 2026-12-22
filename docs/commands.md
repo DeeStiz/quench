@@ -97,4 +97,4 @@ Stop `quench serve` and other programs that use the GPU first. Exit status is 0 
 
 ### NemoChonk copies wrongly
 
-On the M5 Max it goes wrong from token 33 at 512 tokens and from token 54 at 2,048, and is right at 8,192. The same numbers on your Mac do not point to your Mac. At 512 tokens the model itself makes the mistake. The one at 2,048 is [still open](current-status.md#models-and-features).
+On the M5 Max it goes wrong from token 33 at 512 tokens and from token 54 at 2,048, and is right at 8,192. The same numbers on your Mac do not point to your Mac. At 512 tokens the model itself makes the mistake. The one at 2,048 comes from [rounding between experts that nearly tie](experiments.md#december-22-2026-nemochonk-copies-a-ledger-wrongly), which the CPU reference repeats when it rounds the same way.

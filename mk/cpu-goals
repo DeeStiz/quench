@@ -106,6 +106,8 @@ muse-glimmer-prefix-test
 muse-glimmer-request-test
 muse-glimmer-tokenizer-test
 muse-glimmer-chat-test
+muse-glimmer-truth
+muse-glimmer-wide-truth
 verify-width-test
 manifest-lint-test
 repo-hygiene-test
@@ -130,3 +132,7 @@ options-doc-test
 shader-version-test
 older-gpu-test
 lfm3-config-test
+jinja-test
+jinja-reference-test
+chat-template-test
+chat-template-models-test

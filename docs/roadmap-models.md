@@ -83,7 +83,7 @@ Verified from Hub `encoder/config.json` and model card:
 
 ## Shared decoder for standard language models
 
-Agreed December 22, 2026. Nothing in this section is built yet.
+Agreed December 22, 2026. The [template interpreter](#prompt-templates) is built, but no model uses it yet. The rest isn't built.
 
 Adding LFM3 changed 74 files and added 4,672 lines. Its engine loop, config reader, graph and memory planner alone are 1,537 lines, and much of that repeats what other families already have. Seven adapters carry 3,537 lines of loop code between them. Their code for pausing a turn is 73–100% the same text, and their code for copied drafts 97–99%.
 
@@ -203,12 +203,12 @@ Each renderer in `src/chat_<family>.c` is written by hand against one version of
 
 DeepSeek-R1-0528-Qwen3-8B, the most downloaded `qwen3` build, has DeepSeek's template instead of Qwen's.
 
-A small interpreter would run the checkpoint's `chat_template` instead. The 31 checkpoints surveyed have 22 different templates. All of them parse with `if`, `for`, `set`, macros, about 20 filters and a few string methods. None uses includes, inheritance or recursion. The estimate is about 1,500 lines of C.
+A small interpreter ([`src/jinja.h`](../src/jinja.h)) runs the checkpoint's `chat_template` instead. The 37 checkpoints surveyed have 25 different templates, and it [gives the reference's prompts for all of them](experiments.md#december-22-2026-running-a-checkpoints-own-chat-template). None uses includes, inheritance or recursion.
 
 It replaces prompt rendering only, which is about 2,300 of the 6,000 lines in `src/chat*.c`. Reading replies (reasoning, tool calls) stays in C.
 
 - It parses the template when the model opens. An unsupported construct is refused by name and line.
-- Templates come with the download, so steps, nesting and output size are limited.
+- Templates come with the download, so steps, nesting and memory are limited.
 - It records which bytes came from messages, so text in a message can't act as a control token.
 - New families use it from the start. An existing renderer is replaced only after both give the same prompts for every installed model, and as a separate decision.
 
@@ -219,7 +219,7 @@ The split rules come from the tokenizer file, and an unknown pattern is refused 
 ### Order
 
 1. Tokenizer rules. Done.
-2. The template interpreter, compared with jinja2 and with today's renderers.
+2. The template interpreter, compared with jinja2 and with today's renderers. Done.
 3. The shared decoder, with Qwen3. It merges after the Qwen3.5 decode kernels and the shared weight formats, because it uses both.
 4. Llama. This is the first test of the 12-file, 400-line target.
 5. Text-only LFM3 and Ornith-1.5-9B.

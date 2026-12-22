@@ -325,6 +325,40 @@ Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
 
+## December 22, 2026: running a checkpoint's own chat template
+
+A small interpreter in C (`src/jinja_*.c`) runs the `chat_template` of a checkpoint, and [`src/chat_template.c`](../src/chat_template.c) turns a request into what the template expects. No model uses them yet. The reference is `apply_chat_template()` in transformers 5.25.1 with Jinja2 3.1.6.
+
+| Check | Result |
+| --- | --- |
+| 24 installed checkpoints, 19 requests with three settings each | Same text and token IDs, or refused by both. One difference is intended: a control token's name typed in a message stays text. DeepSeek's template has no place for tools. The reference drops them, Quench refuses the request. |
+| 25 templates from 37 checkpoints, 920 random conversations each | Same text, or refused by both. |
+| 20,000 random templates and 1,200 damaged copies of real ones | Same text, or refused by name and line. An iterator can't be used again after a loop or filter took part of it, because Python's result depends on how far it got. |
+| Upper and lower case of every Unicode character, value of every decimal digit | Same as Python 3.15. The C library on macOS got 220 of them wrong, `Ύ` among them, so the interpreter has its own table. |
+| Templates written to hang or to fill memory | Each ended within 7 s in a build with sanitizers, using at most 330 MiB. |
+| Speed on an x86 Linux worker | 82 messages take 0.3–2.7 ms. 4,002 messages (2.4 MB) take up to 70 ms, except on Gemma 4 (0.36 s) and gpt-oss (0.54 s). |
+
+The interpreter is about 4,000 lines plus a generated table, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
+
+The renderers in `src/chat_<family>.c` were then compared with the templates on 1,000 random conversations, with the same settings for thinking. Text parts were joined and `developer` messages renamed to `system` first. Counts are of conversations that both accept:
+
+| Checkpoint | Both accept | Same text | Where the rest differ |
+| --- | ---: | ---: | --- |
+| Nemotron 3.5 Lightning | 1,000 | 1,000 | |
+| Qwen4 text export | 986 | 986 | |
+| LFM3-VL 2B | 986 | 986 | |
+| Qwen3.8 27B | 977 | 977 | |
+| Muse Glimmer 1.5 | 461 | 461 | The template also adds the current date, which was removed for this count |
+| Inkling-2 Mini | 845 | 729 | Quench can drop the reasoning of earlier turns, the template can't |
+| Qwen3.5 4B | 977 | 947 | A stray `</think>` in a reply |
+| Cascade-3 | 1,000 | 873 | Blanks around the text before a tool call |
+| Gemma 4 12B | 349 | 260 | `null` arguments, `response` schemas, text next to a call that has no result yet |
+| Ornith-1.5 9B | 977 | 384 | The renderer drops the reasoning of earlier turns, the template keeps it |
+
+Dust isn't listed because its renderer has a fixed prompt of its own. The random conversations are full of blanks, stray tags and odd schemas, so these shares don't describe ordinary use. Gemma's renderer also refused 331 conversations that its template accepts. One cause matters in practice: a tool parameter with `anyOf`, `$ref`, a list of types or no type fails the whole request.
+
+**Decision.** New families use the template, and existing renderers stay. The agreed rule replaces one only when both give the same prompts for every installed model. Ornith and Gemma 4 can't meet that rule, because their renderers are the side that is wrong or refuses. Making an exception for those two is proposed, not decided. The Qwen4 oQ builds and NemoChonk come without a template, so they keep their renderers.
+
 ## December 22, 2026: Qwen3.5 decode kernels
 
 The [seven-model comparison](#december-22-2026-seven-models-on-one-4096-token-prompt) found plain decoding slower than mlx-lm on the 4B and the 27B. Decode steps now have [kernels of their own](server-api.md#qwen35-decode-kernels) on every supported GPU ([`src/qwen35_step.metal`](../src/qwen35_step.metal)). `QUENCH_QWEN35_DECODE=rows` keeps the old ones.
@@ -479,16 +513,57 @@ These rows all start from one reading of the story, and Supertonic speaks it a l
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
-**Meta's INT4 file exceeds the draft test's limit from 6 rows.** `tests/muse_glimmer_draft_gpu.py` read each BF16 score with its bytes swapped, so its limit for wide blocks (KL 0.03 from plain decoding) never applied. Read correctly, the MLX file passes and the INT4 file does not. `main` runs the same operations with the same kernels on that file, so MLX support did not cause this.
+## December 22, 2026: wide draft blocks for Glimmer's INT4 file
 
-| Turns of the test, INT4 file | Up to 5 rows | 6 rows | 16 rows |
+Draft blocks of 6 to 16 rows use [matrix kernels](muse-glimmer-performance.md#sixteen-row-verification) that round differently from plain decoding. `tests/muse_glimmer_draft_gpu.py` allowed the final scores of a turn a KL of 0.03 from plain decoding. It had read each BF16 score with its bytes swapped, so the limit never applied. Read correctly, the [oQ4e file](#december-22-2026-mlx-files-for-muse-glimmer) passes and Meta's INT4 file does not. MLX support did not cause this: the INT4 file runs the same operations as before.
+
+**On the test's old prompt, two turns decide.** That prompt repeats one line 330 times. An FP32 pass on the CPU scored seven of its 22 turns, with those over the limit among them. KL to FP32 at the end of each turn:
+
+| Prompt IDs, reply IDs | Plain | 6 rows | 16 rows |
 | --- | --- | --- | --- |
-| 500-ID prompt, 4 IDs | same as plain | KL 0.367 | KL 0.367 |
-| 2,041-ID prompt, 5 IDs | same as plain | last ID differs | last ID differs |
-| 2,041-ID prompt, 39 IDs | same as plain | KL 0.031 | KL 0.014 |
-| The other 19 | same as plain | KL 0.013 or less | KL 0.013 or less |
+| 500, 4 | 0.1865 | 0.0437 | 0.0437 |
+| 2,041, 5 | 0.0904 | 0.2472 | 0.2472 |
+| 2,041, 39 | 0.0045 | 0.0279 | 0.0094 |
+| 3,000, 4 | 0.0107 | 0.0251 | 0.0251 |
+| 4,111, 17 | 0.0037 | 0.0023 | 0.0033 |
+| 900, 3 | 0.0026 | 0.0026 | 0.0026 |
+| 1,500, 6 | 0.0022 | 0.0023 | 0.0023 |
+| Mean | 0.0430 | 0.0501 | 0.0477 |
 
-On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
+The first two rows decide the mean. Without the first, wide blocks are 2.7 and 2.5 times as far from FP32 as plain decoding. Without the second, they are 0.5 and 0.4 times as far. On the first, the top ID gets 33% in plain decoding, 71% in wide blocks and 60% in FP32. On the second, wide blocks draw a last ID that neither plain decoding nor FP32 prefers.
+
+**On ordinary text, wide blocks are as close to FP32 as plain decoding.** Four prompts of 153 to 2,727 IDs, scored over the first 32 IDs of each reply, with every block at full width (`make muse-glimmer-wide-test`). The rule was set before the run: a mean KL of at most 1.25 times plain's, at most 2 more positions above 0.03, and at most 2 fewer of FP32's top IDs.
+
+| 128 positions | Plain | 6 rows | 16 rows |
+| --- | --- | --- | --- |
+| Mean KL to FP32 | 0.00028 | 0.00029 | 0.00030 |
+| Positions above 0.03 | 0 | 0 | 0 |
+| FP32's top ID chosen | 128 | 128 | 127 |
+
+Both widths pass. The largest single change was from 0.0040 to 0.0102, at 16 rows.
+
+**The draft test now checks every position.** It moved to ordinary text for wide blocks, on sampled and greedy turns of up to 4,160 IDs. The INT4 file failed two versions of its limits:
+
+| Check against plain decoding | Result at 6 and at 16 rows |
+| --- | --- |
+| Last row of each turn, KL below 0.03 | at most 0.00096 |
+| Draws that differ, at most 5% | the same 25 of 381 |
+| Row behind every ID, KL below 0.03 | 0.373 at the 29th ID after a 4,100-ID prompt |
+
+- **Draws are no measure of accuracy.** The sampler walks the candidates in order of score, so two near-tied IDs that swap places change the draw while the distribution hardly moves. In the FP32 comparison above, a random draw would differ from plain decoding's at 0.93% of positions with FP32's own scores, 0.39% with 6 rows and 0.88% with 16. On one final row with a KL of 0.0005 the chance is 34%. The test now counts these draws without a limit. `--rows` saves the scores.
+- **One sampled turn moves the mean.** The replies of eight of the test's turns were scored with FP32 too:
+
+| 247 positions of the draft test | Plain | 6 and 16 rows |
+| --- | --- | --- |
+| Mean KL to FP32 | 0.00264 | 0.00433 |
+| Median | 0.00060 | 0.00057 |
+| Positions above 0.03 | 6 | 6 |
+| FP32's top ID chosen | 238 | 237 |
+| Mean without the 4,100-ID turn | 0.00172 | 0.00147 |
+
+The mean is 1.64 times plain's, over the 1.25 of the rule above. The turn with the 4,100-ID prompt causes all of it, with three positions that go from 0.006, 0.162 and 0.039 to 0.177, 0.261 and 0.217. Resampling the positions puts the ratio anywhere from 1.0 to 2.5. The scores themselves are equally precise: over FP32's 1,000 best IDs, the error of wide blocks is 1.01 times plain's (geometric mean) on these positions and on the 128 above. So rounding differs without being larger, and a few positions turn it into a visible change. Plain decoding has such positions too, up to 0.162.
+
+**Decision: the limit stays at 16 rows, and the draft test allows a few far positions.** At most 5% of positions may be above 0.03 from plain decoding, and the median must stay below 0.001. The INT4 file has 12 of 381 (3.1%) and 0.0004 at both widths. These limits were chosen after seeing those results. They catch an error in most rows, but one wrong row in a long reply would pass. `make muse-glimmer-wide-test` compares with FP32.
 
 ## December 22, 2026: NemoChonk copies a ledger wrongly
 
@@ -501,8 +576,36 @@ On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 3
 | 2,048, 49th, right on all sides | five leading scores | within 0.8 | not comparable |
 
 - **512 tokens:** the model does this, not the engine or the conversion. Given the right reply so far at each step, the reference picks 121 of 128 tokens correctly with the converted weights and 118 with the release. The reference is Quench's own reading of the architecture, so an error in that reading would show on both sides.
-- **2,048 tokens:** the engine is probably at fault. It puts the wrong token 5.5 above the right one, and the reference puts it 1.6 below. The [engine gates](nemochonk.md#logit-gates-against-the-oracle) allow 0.25 and 1.5. The converted weights make this token less certain than the release does, so a small error is enough to turn it.
-- **Ruled out:** the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree. The cause is [open work](current-status.md#models-and-features).
+- **2,048 tokens:** rounding decides this token. The converted weights leave it a thin margin (1.6 logits, against 25 with the release). Experts that nearly tie then turn rounding into a different answer. No kernel or key-selection error was found, so the engine and the check stay as they are.
+
+**What decides the 54th token.** One reference pass ran five variants of the converted weights over the same 2,175 IDs (411 s on the CPU). The last two add rounding to every block's inputs and updates, and nothing else.
+
+| Run | Right token | Engine's wrong token |
+| --- | ---: | ---: |
+| Reference, keys as the engine keeps them | 18.2 | 16.6 |
+| Reference, exact indexer keys (`fp8_index_keys` off) | 18.2 | 16.6 |
+| Reference, every key attended | 18.1 | 16.7 |
+| Reference, rounded to BF16 | 12.8 | 18.0 |
+| Reference, random relative noise of 2^-9 | 11.0 | 18.0 |
+| Engine | 11.4 | 16.9 |
+
+Both rounded runs still pick 126 of the 128 tokens correctly. They miss the 54th and 55th, and the unrounded reference misses the 55th and 82nd.
+
+**First block that differs.** The engine's [debug taps](nemochonk.md#bisecting-the-two-divergences) at position 2,100, which predicts this token, against the unrounded reference. The number is the RMS of the difference over the RMS of the reference's row:
+
+| Block | Engine | Reference, BF16 | Reference, noise | Experts |
+| ---: | ---: | ---: | ---: | --- |
+| 0 to 10 | 0.0034 to 0.0051 | 0.0018 to 0.0035 | 0.0022 to 0.0030 | same on all sides |
+| 11 | 0.012 | 0.012 | 0.011 | none (GDP only) |
+| 12 | 0.019 | 0.020 | 0.020 | same on all sides |
+| 13 | 0.042 | 0.044 | 0.045 | engine and BF16 take 149 for 118, noise 149 for 403; reference margin 9.3e-4 |
+| 18 | 0.29 | 0.31 | 0.27 | two swapped on each |
+| 39 | 0.22 | 0.27 | 0.27 | |
+
+- **Start.** Block 11 is the first above 1%. It chooses no experts, so its difference comes from its input or from earlier positions through its recurrent state. Three positions earlier, block 8 takes expert 425 for 35 in the engine and in both rounded runs (reference margin 1.3e-3). That is the likely source, but it was not isolated.
+- **Growth.** Block 13 is the first swap at this position, in the engine and in both rounded runs. More swaps follow in most later MoE blocks.
+- **Ruled out:** key selection and the FP8 key cache (table above), the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree.
+- **Not tried:** more precise activations in the engine. They would cost speed and memory on every token, and the model's experts would still tie elsewhere.
 
 ## December 21, 2026: ideas from Strata 0.2.37
 
