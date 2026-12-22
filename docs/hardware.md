@@ -53,11 +53,17 @@ QUENCH_GPU_FAMILY=9 build/quench hardware     # "unverified", simulated
 QUENCH_GPU_FAMILY=6 build/quench check MODEL  # refused, exit 1
 ```
 
-It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
+`QUENCH_MACOS=N` or `N.M` reports an older macOS in the same way, for the defaults that depend on it:
+
+```sh
+QUENCH_MACOS=26.2 build/quench hardware       # 8-bit prompts are off by default
+```
+
+Each only lowers its value. One at or above the device's own, or anything that is not a number, is ignored, so neither can carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
 
 ## What depends on the chip
 
-The engine runs the same kernels and the same shader library on every accepted GPU. Three defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
+The engine uses the same shader library on every accepted GPU. Three defaults were measured on family 10 and apply from family 10 up (`tuned` in `qd_gpu_support`):
 
 | Default | Family 10 and up | Families 7–9 |
 | --- | --- | --- |
@@ -65,7 +71,9 @@ The engine runs the same kernels and the same shader library on every accepted G
 | Qwen4 default context with NVFP4 KV | 131,072 positions where `tune_context` allows | 65,536 positions |
 | [Qwen3.5 prefill](server-api.md#qwen35-prefill-route) | Matrix-unit kernels | Row kernels |
 
-All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md) and `QUENCH_QWEN35_PREFILL`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
+[8-bit prompt inputs](int8-prefill.md) are an option for Muse Glimmer. `--prefill auto` uses them on family 10 and up with macOS 27 or later (`int8_prefill` in `qd_gpu_support`), and an explicit `int8` also on macOS 26. Families 7–9 lack the integer matrix units and always keep BF16.
+
+All three defaults can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tuning overrides](tuning.md) and `QUENCH_QWEN35_PREFILL`). The planner follows the same rule, so `quench check` and the server agree on the default capacity.
 
 Keeping the older families on built-in choices is deliberate. The sweep's candidates and its 3% threshold were chosen from M5 measurements, and a profile is only as good as the runs that validated it. Opening calibration to families 7–9 needs a run on that hardware first.
 

@@ -82,6 +82,8 @@ def main():
     parser.add_argument("--greedy", action="store_true")
     parser.add_argument("--follow-output", action="store_true",
                         help="feed recorded output_ids back after each target draw")
+    parser.add_argument("--prefill", choices=("auto", "bf16", "int8"), default="bf16",
+                        help="prompt precision (bf16)")
     parser.add_argument("--dump", type=Path, help="write each turn's logits to this new folder")
     args = parser.parse_args()
     if args.dump:
@@ -117,7 +119,7 @@ def main():
         return
     opts = dict(model=str(args.model), metallib=str(args.build / "stages.metallib"),
                 capacity=args.capacity, chunk=args.chunk, park=args.park,
-                park_bytes=args.park_gib * 2**30)
+                park_bytes=args.park_gib * 2**30, prefill=args.prefill)
     if args.dflash_max_rows and not args.dflash:
         parser.error("--dflash-max-rows requires --dflash")
     if args.dflash:
@@ -126,9 +128,14 @@ def main():
     with subprocess.Popen([args.build / "stream_cli"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True) as engine:
         start = time.monotonic()
-        if not call(engine, {"open": opts})["opened"]:
+        opened = call(engine, {"open": opts})
+        if not opened["opened"]:
             raise RuntimeError("could not open model")
-        print(json.dumps(dict(open_s=time.monotonic()-start, options=opts)), flush=True)
+        # Asking for int8 on a Mac without the kernels runs BF16.
+        if args.prefill != "auto" and opened["prefill"] != args.prefill:
+            raise RuntimeError(f"asked for {args.prefill}, got {opened['prefill']}")
+        print(json.dumps(dict(open_s=time.monotonic()-start, options=opts,
+                              prefill=opened["prefill"])), flush=True)
         for i, row in enumerate(rows):
             if args.dump:
                 row["dump"] = str(args.dump.resolve() / f"turn{i}.bf16")

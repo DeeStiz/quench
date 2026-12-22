@@ -17,6 +17,7 @@ Start with [current status](current-status.md) and [supported models](runtime.md
 | [hardware.md](hardware.md) | Apple silicon capability checks, GPU family matrix and unverified chips |
 | [memory-planning.md](memory-planning.md) | `quench check`, binder layout, builder-reported scratch, bounded scoring and calibration |
 | [tuning.md](tuning.md) | `quench hardware` and `quench tune` calibration, profiles and context defaults |
+| [int8-prefill.md](int8-prefill.md) | `--prefill`: prompt processing with 8-bit inputs on an M5 |
 | [evaluation.md](evaluation.md) | Deterministic 71-task suite (`reasoning_bench.py`) and paired comparison (`reasoning_compare.py`) |
 
 ## LLM family guides

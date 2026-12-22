@@ -20,6 +20,7 @@
 // immediately before replacing it, plus elapsed wall time from stream start.
 #include "../src/adapter.h"
 #include "../src/engine.h"
+#include "../src/int8_prefill.h"
 #include "../src/turn_state.h"
 
 #include <jansson.h>
@@ -148,6 +149,15 @@ int main(void) {
       if (!kv)
         kv = getenv("STREAM_CLI_KV_CACHE");
       const char *df = json_string_value(json_object_get(open, "dflash"));
+      // "prefill": "auto", "bf16" or "int8"; STREAM_CLI_PREFILL is its default.
+      const char *precision = json_string_value(json_object_get(open, "prefill"));
+      if (!precision)
+        precision = getenv("STREAM_CLI_PREFILL");
+      qd_prefill prefill = QD_PREFILL_DEFAULT;
+      if (precision && qd_prefill_parse(precision, &prefill)) {
+        fputs("invalid prefill (auto, bf16 or int8)\n", stderr);
+        return 1;
+      }
       qd_engine_options o = {
           .capacity = (uint32_t)json_integer_value(json_object_get(open, "capacity")),
           .chunk = (uint32_t)json_integer_value(json_object_get(open, "chunk")),
@@ -164,7 +174,7 @@ int main(void) {
                               : (uint64_t)json_integer_value(json_object_get(open, "glimmer_prefix_bytes")),
           .park_count = (uint32_t)json_integer_value(json_object_get(open, "park")),
           .park_bytes = (uint64_t)json_integer_value(json_object_get(open, "park_bytes")),
-          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"),
+          .kv_cache_q4 = kv && !strcmp(kv, "nvfp4"), .prefill = prefill,
           .no_dspark = json_is_true(json_object_get(open, "no_dspark")),
           .dflash_max_rows = (uint32_t)json_integer_value(json_object_get(open, "dflash_max_rows")),
           .dflash_dir = df, .mtp_optional = arch == QD_ARCH_QWEN4};
@@ -184,7 +194,7 @@ int main(void) {
       e = qd_engine_open(json_string_value(json_object_get(open, "model")),
                          json_string_value(json_object_get(open, "metallib")), &o,
                          error, sizeof error);
-      printf("{\"opened\": %s}\n", e ? "true" : "false");
+      printf("{\"opened\": %s, \"prefill\": \"%s\"}\n", e ? "true" : "false", qd_engine_prefill(e));
       if (!e)
         fprintf(stderr, "%s\n", error);
     } else if (json_object_get(c, "close")) {
