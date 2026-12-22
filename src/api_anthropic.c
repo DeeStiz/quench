@@ -595,6 +595,8 @@ json_t *qa_error_json(int http_status, const char *type, const char *message) {
     atype = "invalid_request_error";
   else if (http_status == 401)
     atype = "authentication_error";
+  else if (http_status == 403)
+    atype = "permission_error";
   else if (http_status == 404)
     atype = "not_found_error";
   else if (http_status == 429)

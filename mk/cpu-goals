@@ -39,6 +39,12 @@ qwen4-graph-test
 qwen4-dims-test
 qwen4-layout-test
 qwen4-tokenizer-json-test
+tokenizer-safety-test
+server-access-test
+server-http-test
+server-paths-test
+chat-utf8-test
+server-security-http-test
 bench-engine-test
 gemma4-config-test
 gemma4-park-test
@@ -109,6 +115,9 @@ docs-link-test
 version-test
 release
 turn-state-test
+speech-split-test
+voice-asr-test
 cli-test
 options-doc-test
+shader-version-test
 lfm3-config-test
