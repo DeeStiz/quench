@@ -338,7 +338,7 @@ A small interpreter in C (`src/jinja_*.c`) runs the `chat_template` of a checkpo
 | Templates written to hang or to fill memory | Each ended within 7 s in a build with sanitizers, using at most 330 MiB. |
 | Speed on an x86 Linux worker | 82 messages take 0.3–2.7 ms. 4,002 messages (2.4 MB) take up to 70 ms, except on Gemma 4 (0.36 s) and gpt-oss (0.54 s). |
 
-The interpreter is about 3,700 lines plus a generated table, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
+The interpreter is about 3,900 lines plus a generated table, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
 
 The renderers in `src/chat_<family>.c` were then compared with the templates on 1,000 random conversations, with the same settings for thinking. Text parts were joined and `developer` messages renamed to `system` first. Counts are of conversations that both accept:
 
@@ -358,6 +358,18 @@ The renderers in `src/chat_<family>.c` were then compared with the templates on 
 Dust isn't listed because its renderer has a fixed prompt of its own. The random conversations are full of blanks, stray tags and odd schemas, so these shares don't describe ordinary use. Gemma's renderer also refused 331 conversations that its template accepts. One cause matters in practice: a tool parameter with `anyOf`, `$ref`, a list of types or no type fails the whole request.
 
 **Decision.** New families use the template, and existing renderers stay. The agreed rule replaces one only when both give the same prompts for every installed model. Ornith and Gemma 4 can't meet that rule, because their renderers are the side that is wrong or refuses. Making an exception for those two is proposed, not decided. The Qwen4 oQ builds and NemoChonk come without a template, so they keep their renderers.
+
+## December 22, 2026: split rules from the tokenizer file
+
+A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.
+
+| Tokenizer | Before | Now |
+| --- | --- | --- |
+| LFM3 | 38 of 5,327 lines had wrong tokens. `JavaScript` became two. | 0 of 7,965 |
+| Inkling-2 | 2 of 5,363 lines, because `ignore_merges` was ignored | 0 of 7,997 |
+| The 21 other installed `tokenizer.json` files | Not measured again | 0 of about 8,000 each |
+
+The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.
 
 ## December 22, 2026: speech recognition for clips over 30 s
 

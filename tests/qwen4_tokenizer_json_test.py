@@ -14,6 +14,10 @@ import tempfile
 PATTERN = ("(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}"
            "| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+")
 
+PRE_TOKENIZER = {"type": "Sequence", "pretokenizers": [
+    {"type": "Split", "pattern": {"Regex": PATTERN}, "behavior": "Isolated", "invert": False},
+    {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]}
+
 
 def byte_symbols():
     keep = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
@@ -37,9 +41,7 @@ def write_model(root, model_type):
         "added_tokens": [{"id": 258, "content": "<|im_end|>", "special": True},
                          {"id": 259, "content": "<|fim_prefix|>", "special": False}],
         "normalizer": None,
-        "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-            {"type": "Split", "pattern": {"Regex": PATTERN}, "behavior": "Isolated", "invert": False},
-            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]},
+        "pre_tokenizer": PRE_TOKENIZER,
         "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
         "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
                   "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False,
@@ -76,10 +78,10 @@ def main():
         assert encode(cli, qwen4, fim, True) == [259]
         assert encode(cli, qwen4, fim) == list(fim.encode())
         assert encode(cli, qwen4, "<|im_end|>", True) == [258]
-        # Without the Qwen4 family the file keeps the generic HF rules.
+        # The rules are the file's, whatever the family.
         other = Path(tmp) / "other"
         write_model(other, "some_new_model")
-        assert encode(cli, other, "NaN") != [257]
+        assert encode(cli, other, "NaN") == [257]
     print("qwen4 tokenizer.json: tiktoken pieces and whole-vocabulary pieces passed")
 
 

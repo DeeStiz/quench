@@ -149,7 +149,7 @@ use the project interpreter to run the following checks.
 | `src/plan_muse_glimmer.c` | Memory planner running `mg15_graph_prime` on a counting pool. |
 | `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading the INT4 shards directly (`--device cpu|gpu`). |
 
-Tokenizer quirk `QD_TOK_IGNORE_MERGES` enables `ignore_merges: true` on the existing `o200k_base` ByteLevel BPE splitter (contractions and `\p{N}{1,3}` preserved, no Nemotron `[INST]` bracket scanning), and `src/tokenizer_hf.c` builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
+`src/tokenizer_hf.c` reads the `o200k_base` split pattern and `ignore_merges: true` from the tokenizer file, and builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
 
 ## Verification (48 GiB M5 Max, December 18, 2026)
 
