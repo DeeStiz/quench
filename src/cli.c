@@ -168,11 +168,12 @@ typedef struct {
   qd_arch arch;
 } settings;
 
-// The newest DFlash2 draft beside the target or in the models folder that has
+// The newest DFlash2 draft (by its config.json) beside the target or in the models folder that has
 // the target's shape and that the planner accepts. A draft only proposes
 // tokens, so a poor match costs speed and never changes what the target picks.
-static void find_draft(const char *target, qd_plan_context *plan, const qd_hardware *hw,
+static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_options *given,
                        settings *s) {
+  const qd_hardware *hw = given->hardware;
   const qd_provider_policy *pol = qd_provider_policy_for_arch(s->arch);
   json_t *config = qd_policy_has(pol, QD_CAP_DFLASH) ? load_config(target) : NULL;
   json_int_t hidden = config_int(config, "hidden_size"), vocab = config_int(config, "vocab_size");
@@ -200,7 +201,7 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_hardw
       char dir[PATH_MAX], file[PATH_MAX], error[512];
       struct stat st;
       int ok = snprintf(dir, sizeof dir, "%s/%s", roots[r], names[i]) < (int)sizeof dir &&
-               snprintf(file, sizeof file, "%s/model.safetensors", dir) < (int)sizeof file &&
+               snprintf(file, sizeof file, "%s/config.json", dir) < (int)sizeof file &&
                !stat(file, &st);
       free(names[i]);
       if (!ok)
@@ -209,7 +210,8 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_hardw
       ok = json_is_object(json_object_get(draft, "dflash_config")) &&
            config_int(draft, "hidden_size") == hidden && config_int(draft, "vocab_size") == vocab;
       json_decref(draft);
-      qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .dflash_dir = dir, .hardware = hw};
+      qd_plan_options o = *given;
+      o.dflash_dir = dir;
       qd_memory_plan p;
       if (!ok || qd_plan_eval(plan, &o, &p, error, sizeof error) ||
           (hw && qd_plan_fit(&p, hw) == QD_FIT_NO))
@@ -224,8 +226,11 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_hardw
   s->others = found ? found - 1 : 0;
 }
 
-// Fills the settings the user left open. 0, or an exit status with a message.
-static int choose(const char *dir, int want_draft, int want_capacity, settings *s) {
+static const qd_plan_options k_defaults = {.kv_nvfp4 = -1, .mtp_depth = -1};
+
+// Fills the settings the user left open, planning with those in given. 0, or
+// an exit status with a message.
+static int choose(const char *dir, qd_plan_options given, int want_draft, settings *s) {
   *s = (settings){0};
   char error[1024];
   s->arch = qd_detect_arch(dir, error, sizeof error);
@@ -238,11 +243,13 @@ static int choose(const char *dir, int want_draft, int want_capacity, settings *
     return 0; // no planner for this checkpoint: the server decides
   qd_hardware hw;
   const qd_hardware *known = qd_hardware_probe(&hw) ? NULL : &hw;
-  if (want_draft)
-    find_draft(dir, plan, known, s);
-  if (want_capacity && known) {
-    qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .hardware = known,
-                         .dflash_dir = s->draft[0] ? s->draft : NULL};
+  given.hardware = known;
+  if (want_draft && !given.dflash_dir)
+    find_draft(dir, plan, &given, s);
+  if (!given.capacity && known) {
+    qd_plan_options o = given;
+    if (s->draft[0])
+      o.dflash_dir = s->draft;
     qd_memory_plan p;
     if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && qd_plan_fit(&p, known) == QD_FIT_NO) {
       s->capacity = qd_plan_max_capacity(plan, &o, known, QD_FIT_YES);
@@ -423,17 +430,24 @@ static int add_settings(const settings *s, const char **args, int n, int set_row
   return n;
 }
 
+// The value of a [NAME=]VALUE option when it applies to the model called name.
+static const char *value_for(const char *value, const char *name) {
+  const char *eq = strchr(value, '=');
+  if (!eq)
+    return value;
+  return strlen(name) == (size_t)(eq - value) && !memcmp(value, name, (size_t)(eq - value)) ? eq + 1
+                                                                                            : NULL;
+}
+
 static int serve_main(int argc, char **argv) {
   if (argc < 3)
     return serve_usage(stderr, 2);
-  int want_draft = 1, want_capacity = 1, set_rows = 1, dry = 0;
+  int want_draft = 1, set_rows = 1, dry = 0;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
       return serve_usage(stdout, 0);
-    if (!strcmp(argv[i], "--dflash") || !strcmp(argv[i], "--no-draft"))
+    if (!strcmp(argv[i], "--no-draft"))
       want_draft = 0;
-    if (!strcmp(argv[i], "--capacity"))
-      want_capacity = 0;
     if (!strcmp(argv[i], "--dflash-max-rows"))
       set_rows = 0;
     if (!strcmp(argv[i], "--dry-run"))
@@ -447,7 +461,32 @@ static int serve_main(int argc, char **argv) {
   settings s;
   if (find_model(argv[2], dir, sizeof dir))
     return 1;
-  int status = choose(dir, want_draft, want_capacity, &s);
+  // Plan with the options that change memory, as the server will read them. It
+  // reports a bad value itself.
+  qd_plan_options given = k_defaults;
+  char draft[PATH_MAX];
+  const char *name = base_name(dir);
+  for (int i = 3; i + 1 < argc; ++i)
+    if (!strcmp(argv[i], "--model-name"))
+      name = argv[i + 1];
+  // A value naming the model wins over a plain one, whatever the order.
+  for (int named = 0; named < 2; ++named)
+    for (int i = 3; i < argc; ++i) {
+      const char *v = i + 1 < argc ? value_for(argv[i + 1], name) : NULL;
+      if (!strcmp(argv[i], "--no-dspark"))
+        given.no_dspark = 1;
+      else if (v && !strcmp(argv[i], "--dflash"))
+        given.dflash_dir = qd_model_dir(argv[i + 1], draft, sizeof draft);
+      else if (!v || (v != argv[i + 1]) != named)
+        continue;
+      else if (!strcmp(argv[i], "--capacity"))
+        given.capacity = (uint32_t)strtoul(v, NULL, 10);
+      else if (!strcmp(argv[i], "--chunk"))
+        given.chunk = (uint32_t)strtoul(v, NULL, 10);
+      else if (!strcmp(argv[i], "--kv-cache"))
+        given.kv_nvfp4 = !strcmp(v, "nvfp4");
+    }
+  int status = choose(dir, given, want_draft, &s);
   if (status)
     return status;
   if (server_path(server, sizeof server)) {
@@ -717,8 +756,28 @@ typedef struct {
   int think, port;    // think: -1 the model's default (hidden), 0 off, 1 on and shown
 } chat;
 
+typedef struct {
+  char *text;
+  size_t used, room;
+} buffer;
+
+static int append(buffer *b, const char *text) {
+  size_t n = strlen(text);
+  if (b->used + n + 1 > b->room) {
+    char *more = realloc(b->text, (b->used + n + 1) * 2);
+    if (!more)
+      return -1;
+    b->text = more;
+    b->room = (b->used + n + 1) * 2;
+  }
+  memcpy(b->text + b->used, text, n + 1);
+  b->used += n;
+  return 0;
+}
+
 // Sends the conversation and prints the reply as it arrives. Returns the
-// reply for the history, or NULL after a message.
+// assistant message for the history, with its reasoning, which some chat
+// templates render again on later turns. NULL after a message.
 static json_t *ask(const chat *c, const json_t *messages) {
   json_t *body = json_pack("{s:s,s:O,s:b,s:{s:b}}", "model", c->model, "messages", messages,
                            "stream", 1, "stream_options", "include_usage", 1);
@@ -747,8 +806,7 @@ static json_t *ask(const chat *c, const json_t *messages) {
   int color = isatty(2), thinking = 0, done = 0, failed = 0;
   json_int_t tokens = 0;
   double first = 0;
-  char *reply = NULL, last = 0;
-  size_t used = 0, room = 0;
+  buffer reply = {0}, reasoning = {0};
   for (char *line; !done && !failed && (line = next_line(&r)); free(line)) {
     if (strncmp(line, "data: ", 6))
       continue;
@@ -774,6 +832,8 @@ static json_t *ask(const chat *c, const json_t *messages) {
       first = now();
     if (thought && *thought) {
       int shown = c->think == 1;
+      if (append(&reasoning, thought))
+        failed = 1;
       if (!thinking && color)
         fputs(shown ? "\033[2m" : "\033[2m(thinking)", stderr);
       if (shown)
@@ -786,28 +846,17 @@ static json_t *ask(const chat *c, const json_t *messages) {
         fputs(color ? "\033[0m\n\n" : "\n\n", stderr);
         thinking = 2;
       }
-      size_t n = strlen(piece);
-      fwrite(piece, 1, n, stdout);
+      fputs(piece, stdout);
       fflush(stdout);
-      last = piece[n - 1];
-      if (used + n + 1 > room) {
-        char *more = realloc(reply, room = (used + n + 1) * 2);
-        if (!more)
-          failed = 1;
-        else
-          reply = more;
-      }
-      if (!failed) {
-        memcpy(reply + used, piece, n + 1);
-        used += n;
-      }
+      if (append(&reply, piece))
+        failed = 1;
     }
     json_decref(event);
   }
   close(r.fd);
   if (thinking == 1)
     fputs(color ? "\033[0m\n" : "\n", stderr);
-  if (used && last != '\n')
+  if (reply.used && reply.text[reply.used - 1] != '\n')
     putchar('\n');
   fflush(stdout);
   double seconds = now() - first;
@@ -818,8 +867,12 @@ static json_t *ask(const chat *c, const json_t *messages) {
   if (!failed && tokens > 1 && color && first > 0 && seconds > 0)
     fprintf(stderr, "\033[2m%lld tokens, %.0f per second\033[0m\n", (long long)tokens,
             (double)(tokens - 1) / seconds);
-  json_t *answer = failed ? NULL : json_string(reply ? reply : "");
-  free(reply);
+  json_t *answer = failed ? NULL : json_pack("{s:s,s:s}", "role", "assistant", "content",
+                                             reply.used ? reply.text : "");
+  if (answer && reasoning.used)
+    json_object_set_new(answer, "reasoning_content", json_string(reasoning.text));
+  free(reply.text);
+  free(reasoning.text);
   return answer;
 }
 
@@ -864,10 +917,9 @@ static int converse(const chat *c) {
     json_array_append_new(messages, question);
     json_t *answer = ask(c, messages);
     if (answer)
-      add_message(messages, "assistant", json_string_value(answer));
+      json_array_append_new(messages, answer);
     else
       json_array_remove(messages, json_array_size(messages) - 1);
-    json_decref(answer);
   }
   fputc('\n', stderr);
   free(line);
@@ -1011,9 +1063,13 @@ static int run_main(int argc, char **argv) {
   c.model = base_name(model);
   if (!found && !find_model(model, dir, sizeof dir)) {
     settings s;
-    if (!choose(dir, want_draft && !dflash, 1, &s)) {
+    char draft[PATH_MAX];
+    qd_plan_options given = k_defaults;
+    if (dflash)
+      given.dflash_dir = qd_model_dir(dflash, draft, sizeof draft);
+    if (!choose(dir, given, want_draft, &s)) {
       if (dflash)
-        qd_model_dir(dflash, s.draft, sizeof s.draft);
+        snprintf(s.draft, sizeof s.draft, "%s", draft);
       c.model = base_name(dir);
       c.port = start_server(dir, &s);
       found = c.port > 0;

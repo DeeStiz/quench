@@ -43,9 +43,10 @@ TOOLS = {
     "quench run": (
         lambda: set(re.findall(rf'"({OPTION})"', function("src/cli.c", "run_main"))),
         lambda: function("src/cli.c", "run_usage"), "docs/commands.md"),
+    # serve also reads some quench-server options, only to plan with them.
     "quench serve": (
         lambda: set(re.findall(rf'"({OPTION})"', function("src/cli.c", "serve_main")))
-        - {"--dflash-max-rows"} | {"--port"},
+        - {"--dflash-max-rows", "--model-name", "--no-dspark", "--chunk", "--kv-cache"} | {"--port"},
         lambda: function("src/cli.c", "serve_usage"), "docs/commands.md"),
     "quench check": (
         lambda: parsed("src/check.c"),

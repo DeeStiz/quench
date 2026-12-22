@@ -190,7 +190,10 @@ class CliTests(unittest.TestCase):
         out, _ = p.communicate(timeout=60)
         os.close(main)
         self.assertEqual((p.returncode, out), (0, "you said one\nyou said two\nyou said three\n"))
-        self.assertEqual([len(b["messages"]) for b in self.records("body")], [1, 3, 1])
+        bodies = self.records("body")
+        self.assertEqual([len(b["messages"]) for b in bodies], [1, 3, 1])
+        self.assertEqual(bodies[1]["messages"][1], {"role": "assistant", "content": "you said one",
+                                                    "reasoning_content": "hmm"})
         self.assert_stopped()
 
     def test_interrupt_stops_the_server(self):
