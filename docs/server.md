@@ -56,7 +56,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
 | `--early-prefix-mark` | off | Save a [reusable point](server-api.md#experimental-early-prefix-checkpoint) early in a long prompt, so a request that changes only the end starts sooner |
-| `--park-dir DIR`, `--park-disk-gib GIB` | off | Save prompt prefixes to an absolute directory, so they survive a restart, up to this much disk space. Works with every chat family. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
+| `--park-dir DIR`, `--park-disk-gib GIB` | off | [Keep the prompt cache across restarts](#keep-the-prompt-cache-across-restarts), up to this much disk space. Works with every chat family except LFM3. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
 | `--adaptive-reasoning`, `--step-reasoning` | off | Default to the `auto` or `steps` [reasoning budget](server-api.md#experimental-qwen4-reasoning-budgets) on Qwen4, which shortens reasoning on routine requests |
@@ -259,6 +259,25 @@ By default a running generation finishes before the next client's request starts
 - **What you see.** `GET /v1/quench/queue` counts `paused` requests and `preemptions` since startup, and the request's log line ends with `, preempted N`.
 - **How it is checked.** `tests/turn_state_parity_gpu.py MODEL` compares paused and uninterrupted runs ID for ID in an exclusive GPU window. `make server-queue-http-test` checks the order, streaming and disconnects with a scripted engine. The time a pause costs on a real model has not been recorded.
 
+## Keep the prompt cache across restarts
+
+Coding tools send the same long system prompt and tool list with every new conversation. The server can save the start of a prompt to disk, so that it doesn't have to be read again after a restart or a model switch. This is off by default.
+
+```sh
+build/quench-server "$MODEL" --early-prefix-mark --park-gib 2 \
+  --park-dir "$HOME/.quench/prompt-cache" --park-disk-gib 4
+```
+
+The files hold your prompts unencrypted, including any source code in them. Use a folder of its own that isn't synced to a cloud service. The server creates it so that only your user can open it.
+
+- **What is saved.** Up to the first 12,288 tokens of a text prompt that is longer than one prefill chunk (`--chunk`) and matches nothing already in memory.
+- **What is reused.** The longest saved part that matches the new prompt exactly. Changing the model files, the draft, the shader library, `--capacity`, `--chunk` or `--kv-cache` starts afresh.
+- **How to see it.** The request's log line says `disk prefix`, and `usage.prompt_tokens_details.cached_tokens` counts the reused tokens.
+- **Space.** Each model family has its own subfolder, and the server deletes the least recently used entries once a store reaches `--park-disk-gib`.
+- **Clearing it.** Stop the server and delete the folder. Leaving out the options stops the cache but keeps the files.
+
+LFM3 runs without this cache. If it is the only model, the server refuses these options.
+
 ## Memory pressure
 
 On macOS the server watches the system's memory-pressure level (`src/server_memory.c`) and frees host-parked conversations (`--park-gib`) for every family that parks them: Qwen4, Inkling-2, Nemotron-H, Gemma 4, Glimmer, Qwen3.5 and NemoChonk.
@@ -296,6 +315,45 @@ OpenCode v2.6.0 and later support [gateway model discovery](https://opencode.ai/
 The path is relative to the server origin. Replace `unused` with your configured key if required. Quench returns OpenRouter-format metadata locally. Chat still goes to the same Quench server. Only general chat models appear in this list. Dust's fixed single-turn protocol and separate media, embedding and classification lanes stay out of the picker. Capabilities include supported input types and tool calling. The output reserve is a quarter of the context, capped at 16,384 tokens.
 
 OpenCode checks for changes every ten minutes and when its configuration changes. To check each side, compare `curl -fsS http://127.0.0.1:8090/v1/opencode/models` with `opencode models | grep '^quench/'`. The first request after a new drop can take longer while Quench checks the files.
+
+### Xcode
+
+Xcode's coding assistant can chat with a local model. Tested with Xcode 27.3 and Qwen4.
+
+1. Open Xcode > Settings > Intelligence and click **Add a Chat Provider…** under Chat.
+2. Choose **Locally Hosted**, set the port to 8090 and enter a description, such as Quench. It takes no address or key, so it reaches only a server on the same Mac that runs without `--api-key`.
+3. In the Coding Assistant sidebar, open the **New Conversation** menu and pick the model under the provider's name.
+
+Xcode lists every model from `/v1/models`, including image and speech models that cannot chat. Turn off the ones you don't want in the provider's settings. Picking a chat model that isn't loaded makes the server switch to it.
+
+The assistant searches the project and applies edits to files. It does this through plain text, so the model needs no tool calling. Xcode's agents, such as Codex, are separate and don't use this provider.
+
+### Apple's Foundation Models framework
+
+On macOS 27, a Swift app can use Quench through Apple's Foundation Models framework. Add Apple's [foundation-models-utilities](https://github.com/apple/foundation-models-utilities) package, which has the client for servers like this one. Tested with version 1.1.0 and Qwen4.
+
+```swift
+import FoundationModels
+import FoundationModelsUtilities
+
+let model = ChatCompletionsLanguageModel(
+  name: "Qwen4-35B-A3B-abliterated-oQ4-mtp",  // an ID from /v1/models
+  url: URL(string: "http://127.0.0.1:8090/v1")!,
+  supportsGuidedGeneration: false
+)
+let session = LanguageModelSession(model: model)
+print(try await session.respond(to: "What is a paper crane?").content)
+```
+
+With `--api-key`, also pass `additionalHeaders: ["Authorization": "Bearer KEY"]`.
+
+Conversations, streaming, tools and images work. These don't yet:
+
+- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the reply is ordinary text that the framework cannot parse.
+- **`.greedy` sampling.** Replies are still sampled.
+- **`toolCallingMode: .required`.** The model may answer without calling a tool.
+
+The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-api.md) from your app directly, for example with `URLSession`.
 
 ## Tests
 
