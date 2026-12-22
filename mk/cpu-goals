@@ -117,6 +117,8 @@ docs-link-test
 version-test
 release
 turn-state-test
+speech-split-test
+voice-asr-test
 cli-test
 options-doc-test
 shader-version-test

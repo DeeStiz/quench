@@ -337,6 +337,22 @@ A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or 
 
 The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.
 
+## December 22, 2026: speech recognition for clips over 30 s
+
+The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anything in between failed. It now [cuts them at pauses](speech.md#how-long-recordings-are-transcribed). Supertonic 2 spoke a 215-word story, and the voice library built from this change transcribed it on the 48 GiB M5 Max CPU. Each clip ran once in its own process, the story twice with the same text.
+
+| Recording | Wrong words | Time | Peak memory |
+| --- | --- | ---: | ---: |
+| Story, 79.2 s | none | 7.8 and 8.6 s | 4.2 GiB |
+| Every pause cut to 30 ms, 58.7 s | none (one "grey" for "gray") | 7.3 s | 4.2 GiB |
+| Noise 20 dB below the speech, 79.2 s | none (one "harbour" for "harbor") | 8.0 s | 3.9 GiB |
+| Story and the start of a repeat, 119.5 s | one "of" too many, and one "harbour" | 11.4 s | 3.9 GiB |
+| Digital silence, 40 s | "The. The.", one made-up word for each part | 1.7 s | 1.6 GiB |
+
+The library from before the change refused the 79.2 s story. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
+
+**Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
