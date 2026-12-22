@@ -217,7 +217,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Qwen3.5** | Plain 0.8B/4B & Qwen3.8-27B (vision + XML tools), [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](docs/sabi.md) | [server-api.md](docs/server-api.md#qwen35-text-chat) |
 | **Gemma 4** | 12B Unified (image/audio/video), 26B-A4B MoE (ViT images), 31B Dense; reuse, parking, copy drafts | [google-models.md](docs/google-models.md) |
 | **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints, `tekken.json`, GDP + sparse attention + latent MoE, reuse and parking | [nemochonk.md](docs/nemochonk.md) |
-| **Muse Glimmer 1.5** | Native `fractional_q4` INT4, `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
+| **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
 | **LFM3-VL 2B** | BF16 or MLX 4-bit, short convolutions with attention, thinking, tools, inline images, optional DFlash2 | [lfm3.md](docs/lfm3.md) |
 
 ### Non-LLM server lanes and standalone models
@@ -300,7 +300,7 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Qwen4](docs/qwen4.md) · [dimensions](docs/qwen4-dimensions.md) · [Swift](docs/swift-qwen4.md) · [oQ3h/oQ4h trellis](docs/trellis.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference |
 | [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking |
 | [Mistral 5 NemoChonk](docs/nemochonk.md) · [kernels](docs/nemochonk-kernels.md) · [studies](docs/nemochonk-studies.md) | Consolidated reader, tekken tokenizer, converter, engine, sparse attention, server path |
-| [Muse Glimmer 1.5](docs/muse-glimmer.md) · [OpenCode replays](docs/muse-glimmer-performance.md) · [engine comparisons](docs/muse-glimmer-engines.md) | Native `fractional_q4` INT4, `o200k_base`, ATEM tools, DFlash-2, INT8 quality check |
+| [Muse Glimmer 1.5](docs/muse-glimmer.md) · [OpenCode replays](docs/muse-glimmer-performance.md) · [engine comparisons](docs/muse-glimmer-engines.md) | Native `fractional_q4` INT4, MLX conversions, `o200k_base`, ATEM tools, DFlash-2, INT8 quality check |
 | [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |
 | [Image](docs/image.md) · [FLUX.3 & LTX-2.5](docs/media.md) · [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B, LTX-2.5 MLX C audio-video + I2V, Supertonic/ASR/Fish, Qwen3-TTS cloning |
 | [ACE-Music](docs/ace-music.md) · [flow](docs/ace-flow.md) · [DiT](docs/ace-dit.md) · [decoder](docs/audio.md) | Experimental music pipeline, stage sessions, validation levels |
