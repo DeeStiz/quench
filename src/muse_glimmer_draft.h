@@ -21,7 +21,7 @@ typedef struct {
 } mgdf_conv;
 
 typedef struct {
-  mg15_q4 q, k, v, o, gate, up, down;
+  mg15_matrix q, k, v, o, gate, up, down;
   uint32_t in_norm, mid_norm, q_norm, k_norm;
   mgdf_conv attn_conv, mlp_conv;
   uint32_t kc, vc;
@@ -29,13 +29,15 @@ typedef struct {
 
 typedef struct mg15_draft {
   // Weight handles.
-  mg15_q4 fc;
+  mg15_matrix fc;
   uint32_t hidden_norm, norm, hidden_projection, predecessor, successor;
   mgdf_layer layer[MGDF_LAYERS];
   // Workspace shared across calls. The tap matrix is row-major [M, 5 * H].
   uint32_t taps, ids, proj, top_ids, top_logits, slots, verify_rows;
   uint32_t channels;  // Buffer of assistant head row groups.
-  uint32_t shortlist; // Vocabulary rows to score, or zero for the full head.
+  // Vocabulary rows to score, or zero for the full head. Packed INT4 heads
+  // only: no affine kernel scores a subset of the rows.
+  uint32_t shortlist;
 } mg15_draft;
 
 // Fill out[MGDF_VOCAB / 4] with sorted base IDs for groups of four
@@ -56,7 +58,6 @@ int mgdf_tensors(const qd_checkpoint *ck, mg15_draft *d, mgdf_resolver resolve,
                  void *context, char *error, size_t size);
 qd_checkpoint *mgdf_checkpoint(const char *directory, const mg15_config *target,
                                char *error, size_t size);
-const char *const *mgdf_ops_kernels(uint32_t *count);
 int mgdf_graph(mg15_graph *g, uint32_t prefix, uint32_t rows, qd_op *ops,
                uint32_t max_ops, uint32_t *count);
 #endif

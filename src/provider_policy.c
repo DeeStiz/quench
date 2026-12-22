@@ -164,9 +164,9 @@ static const qd_provider_policy k_policies[] = {
         .plain_presence = 0.0f,
     },
     {
-        // Meta Muse Glimmer 1.5 (INT4 fractional_q4 text engine): sampling
-        // defaults from generation_config.json / model card (T=1.0, top_p=0.95,
-        // top_k=64), native effort names (low/medium/high/xhigh).
+        // Meta Muse Glimmer 1.5 (text engine): sampling defaults from
+        // generation_config.json / model card (T=1.0, top_p=0.95, top_k=64),
+        // native effort names (low/medium/high/xhigh).
         .arch = QD_ARCH_MUSE_GLIMMER,
         .display_name = "Muse Glimmer 1.5",
         .prefill_progress_sse = 1,

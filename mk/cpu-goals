@@ -88,6 +88,7 @@ anthropic-http-test
 park-store-test
 park-copy-test
 park-copy-benchmark
+affine-format-test
 muse-glimmer-compare-test
 muse-glimmer-config-test
 muse-glimmer-park-test
