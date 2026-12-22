@@ -50,7 +50,7 @@ def serve(build, model, port):
             entry, = [m for m in models if m["quench"].get("active")]
             assert entry["quench"]["prefill"] == "int8", entry["quench"]
             text = "Item 7 is a red kite. " + "Item 8 is a plain grey stone. " * 500
-            body = dict(model=entry["id"], reasoning_effort="low", max_tokens=400, seed=7, messages=[
+            body = dict(model=entry["id"], reasoning_effort="low", max_tokens=3000, seed=7, messages=[
                 dict(role="user", content=text + "What is item 7? Answer in three words.")])
             request = Request(base + "/chat/completions", json.dumps(body).encode(),
                               {"Content-Type": "application/json"})
