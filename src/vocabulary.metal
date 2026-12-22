@@ -1033,7 +1033,8 @@ VOCAB_FAST(8)
 // Feeds exact integer Q6 codes (0..63 are bit-exact in BF16!) into NAX per
 // 64-element affine group, then applies s * acc_g + b * xsum in FP32 once per
 // group: zero inner-loop dequant FMAs and ~99.99% BF16 parity with scalar Q6.
-// Grid: ((vocab + 31) / 32, 1, 1), width 256.
+// p: rows to score, rows before the skip, rows skipped (both multiples of 32).
+// Grid: ((rows + 31) / 32, 1, 1), width 256.
 template <uint N>
 kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
                                        device const uchar *weight,
@@ -1071,6 +1072,14 @@ kernel void vocab_project_q6_nax_batch(device const bfloat *hidden,
   for (uint i = 0; i < 4; ++i) {
     out_tok[i] = min(first + cx + i, vocab - 1u);
     out_tok[4u + i] = min(first + 16u + cx + i, vocab - 1u);
+  }
+  // A shortlist scores rows [0, p[1]) and then the rows p[2] further on.
+  uint skip = first >= p[1] ? p[2] : 0u;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4; ++i) {
+    tok[i] += skip;
+    out_tok[i] += skip;
+    out_tok[4u + i] += skip;
   }
 
   for (uint g = sg; g < 32u; g += 8u) {

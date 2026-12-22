@@ -93,6 +93,7 @@ typedef struct {
   uint32_t commit_rows, commit_position;
   uint32_t draft_prefix;
   int do_draft;
+  int shortlist; // score QD_DFLASH_SHORT + QD_DFLASH_TAIL rows
 } qd_dflash_block;
 int qd_build_dflash_block(qd_model *m, const qd_dflash_block *b, qd_op *ops,
                           uint32_t max, uint32_t *count, uint32_t *starts,

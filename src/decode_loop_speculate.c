@@ -713,6 +713,7 @@ static int dflash_begin(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
     return qd_dl_fail(d, "an earlier decode step failed");
   b->do_draft = do_draft;
   b->draft_prefix = d->position;
+  b->shortlist = d->dflash_shortlist;
   if (!b->restore_count && !b->flush_delta && !b->commit_rows && !do_draft)
     return 0;
   *pending = 1;
@@ -780,8 +781,11 @@ static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
       return qd_dl_fail(d, "nonfinite DFlash2 draft logits");
     }
   }
+  uint32_t ids[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
+  for (uint32_t i = 0; i < QD_DFLASH_SLOTS * QD_DFLASH_TOPK; ++i)
+    ids[i] = d->dflash_shortlist ? qd_dflash_shortlist_id(cids[i]) : cids[i];
   if (d->sampling)
-    memcpy(d->dflash_cand_ids, cids, sizeof d->dflash_cand_ids);
+    memcpy(d->dflash_cand_ids, ids, sizeof d->dflash_cand_ids);
   float uniforms[QD_DFLASH_SLOTS] = {0};
   if (d->sampling) {
     for (uint32_t s = 0; s < QD_DFLASH_SLOTS; ++s) {
@@ -793,7 +797,7 @@ static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
       uniforms[s] = u;
     }
   }
-  qd_dflash_select(d->dflash, anchor, cids, unary, QD_DFLASH_TOPK, proj_h, !d->sampling,
+  qd_dflash_select(d->dflash, anchor, ids, unary, QD_DFLASH_TOPK, proj_h, !d->sampling,
                    d->sampling ? d->sample.temperature : 1.0f, uniforms, drafts,
                    d->sampling ? d->dflash_q_probs : NULL, slot_conf);
   if (selector_s)
@@ -905,6 +909,10 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     int overlap = !d->no_overlap && !stage_profiling();
     d->last_wait_s = 0;
     if (d->dflash) {
+      // The copy history also holds the prompt.
+      d->dflash_shortlist = qd_model_has_fast_decode(d->model) &&
+          (c->gram ? qd_dflash_use_shortlist(c->ids, c->count)
+                   : qd_dflash_use_shortlist(tokens, n));
       if (dflash_begin(d, &dfb, pending, df_draft, overlap, &head_pending))
         return -1;
       if (profile) {

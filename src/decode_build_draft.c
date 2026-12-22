@@ -331,7 +331,7 @@ static void emit_dflash_commit(qd_model *m, uint32_t position, uint32_t rows) {
   }
 }
 
-static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
+static void emit_dflash_draft(qd_model *m, uint32_t prefix_len, int shortlist) {
   if (!m->has_dflash || !m->has_batch) {
     qd_db_fail(m, "no prepared DFlash2 draft model");
     return;
@@ -414,10 +414,13 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
      P(7), 1, 7, 1, 256);
 
   uint32_t scores7 = m->batch_scores[7 - 3];
+  uint32_t head = VOCAB, scored = VOCAB;
+  if (shortlist && m->fast_decode)
+    head = QD_DFLASH_SHORT, scored = QD_DFLASH_SHORT + QD_DFLASH_TAIL;
   if (m->fast_decode)
     OP(m, "vocab_project_q6_nax_batch_r7",
-       B(h_a, m->head[0], m->head[1], m->head[2], scores7), P(VOCAB),
-       (VOCAB + 31) / 32, 1, 1, 256);
+       B(h_a, m->head[0], m->head[1], m->head[2], scores7),
+       P(scored, head, VOCAB - scored), (scored + 31) / 32, 1, 1, 256);
   else
     OP(m, "vocab_project_q6_n_7",
        B(h_a, m->head[0], m->head[1], m->head[2], scores7), P(VOCAB),
@@ -428,7 +431,7 @@ static void emit_dflash_draft(qd_model *m, uint32_t prefix_len) {
   OP(m, "vocab_topk_pass1_16",
      B(scores7, m->dummy, m->dflash_topk_p1_vals, m->dflash_topk_p1_ids,
        m->dflash_topk_p1_bad),
-     P(VOCAB, 64, 0, 0), 64, 7, 1, 256);
+     P(scored, 64, 0, 0), 64, 7, 1, 256);
   OP(m, "vocab_topk_pass2_16",
      B(m->dflash_topk_p1_vals, m->dflash_topk_p1_ids, m->dflash_topk_p1_bad,
        m->dflash_topk_vals, m->dflash_topk_ids, m->dflash_topk_meta),
@@ -476,7 +479,7 @@ int qd_build_dflash_block(qd_model *m, const qd_dflash_block *b, qd_op *ops,
   }
   if (b->do_draft) {
     starts[(*segments)++] = m->op_count;
-    emit_dflash_draft(m, b->draft_prefix);
+    emit_dflash_draft(m, b->draft_prefix, b->shortlist);
   }
   m->ops = NULL;
   if (m->error[0])

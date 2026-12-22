@@ -8,6 +8,7 @@
 #include "dflash.h"
 #include "checkpoint.h"
 #include "decode_graph.h"
+#include "qwen4_config.h"
 #include "stage_device.h"
 #include "verify_width.h"
 
@@ -304,6 +305,18 @@ int qd_dflash_bind(qd_model *m, const qd_dflash *df) {
   }
   qd_model_dflash(m, df->mask_token_id, df->tap_layers);
   return 0;
+}
+
+int qd_dflash_use_shortlist(const uint32_t *ids, uint32_t count) {
+  uint32_t first = count > QD_DFLASH_SHORT_WINDOW ? count - QD_DFLASH_SHORT_WINDOW : 0;
+  for (uint32_t i = first; i < count; ++i)
+    if (ids[i] >= QD_DFLASH_SHORT && ids[i] < Q4_VOCAB_IDS - QD_DFLASH_TAIL)
+      return 0;
+  return 1;
+}
+
+uint32_t qd_dflash_shortlist_id(uint32_t row) {
+  return row < QD_DFLASH_SHORT ? row : row + (Q4_VOCAB_IDS - QD_DFLASH_SHORT - QD_DFLASH_TAIL);
 }
 
 uint32_t qd_dflash_mask_token(const qd_dflash *df) { return df->mask_token_id; }

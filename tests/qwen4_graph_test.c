@@ -413,6 +413,9 @@ static void build_all(const spec *s) {
                            .do_draft = 1};
       built(qd_build_dflash_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments),
             count, "dflash block rows=%u", keep);
+      b.shortlist = 1;
+      built(qd_build_dflash_block(model, &b, ops, TEST_MAX_OPS, &count, starts, &segments),
+            count, "dflash shortlist block rows=%u", keep);
     }
   }
 }

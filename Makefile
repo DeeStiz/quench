@@ -319,6 +319,7 @@ stage-test: TEST_METALLIB = build/stages.metallib
 stage-test metal41-test:
 	$(PYTHON) tests/stage_test.py --metallib $(TEST_METALLIB)
 	$(PYTHON) tests/hc_fusion_test.py --metallib $(TEST_METALLIB)
+	$(PYTHON) tests/draft_shortlist_test.py --metallib $(TEST_METALLIB)
 	$(PYTHON) tests/verify_rows_test.py --metallib $(TEST_METALLIB)
 
 .PHONY: forward-test

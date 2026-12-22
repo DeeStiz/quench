@@ -243,6 +243,19 @@ The selector's confidence is close to the real acceptance rate: 0.98 at 0.995, 0
 
 `tests/hc_fusion_test.py` now covers both kernels at one to eight rows. The current up kernel differs from the older unfused chain by one BF16 step on 72 of 901,120 values. Plain and verified rows both use it, and every row count matches its one-row form.
 
+## December 21, 2026: cheaper Qwen4 DFlash2 drafts and draft trees
+
+Measured on the 48 GiB M5 Max with the r12 draft, BF16 KV, copied drafts and `--no-autotune`, in fresh alternating processes with no thermal warning. Every greedy run returned the same IDs as `main`'s engine (`17ec56b`).
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Shorter draft vocabulary | Score head rows 0–98,303 and the 288 rows at the end, 98,592 of 248,320, unless one of the conversation's last 64 IDs lies outside them. On 16 prompts of up to 256 IDs (main, new, new, main), total decode wall time improved 4.5% and GPU time 3.5%. Single prompts moved by −0.4 to +7.1% wall. | Kept, on by default. |
+| The same without the fallback | About +3% on six of eight prompts, but −9% on Spanish, where 8% of output IDs lie outside the shortlist (Japanese: 26%). | Fallback added. |
+| 4-bit draft weights | The q, o, gate, up and down projections quantized at load in groups of 64, with a fused SwiGLU kernel. Proposals were accepted less often (821 blocks against 808 over eight prompts), for −2.2% wall and −1.5% GPU. With the shortlist it gave +1.1% wall against +0.9% for the shortlist alone, before the fallback. | Dropped. |
+| Draft trees | CPU replay of 1,539 recorded blocks. With seven proposals always verified, a best-first tree yields 3.29 IDs a block against 2.99 for the chain. When both choose their width by the engine's row cost (slope 0.082), the tree gains 1.3% if it costs nothing extra and loses 4.2% at 1 ms a block. Trees of up to 15 nodes gave 1.5%. | Not built. It would also need tree versions of the DeltaNet, sparse attention and PLE kernels. |
+
+At the first rejected proposal, the target's ID was the draft's second choice 33% of the time, its third 14%, and outside its 16 candidates 28%. The replay covers greedy output only.
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.
