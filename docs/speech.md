@@ -36,6 +36,10 @@ Use `--asr DIR` to select a different install location. Gemma file mode uses dir
 
 A new onset stops playback and cancels an outstanding turn. A running kernel, encoder or voice graph can finish before cancellation takes effect. Only the latest pending turn is kept. Playback begins once the whole response is rendered. This is interruptible turn-taking, with no simultaneous streaming generation or strict realtime latency guarantee.
 
+### How long recordings are transcribed
+
+The recognizer takes at most 30 seconds at once. The server's `POST /v1/audio/transcriptions` accepts up to 120 seconds and [cuts](../src/speech_split.h) longer recordings into parts. Each cut goes in the middle of the quietest 300 ms in the last 10 seconds before the limit, which is normally a pause between sentences. The parts are transcribed one after another and the texts joined with a space. If someone talks through those 10 seconds without a pause, the cut can land in a word.
+
 ## Choose a voice
 
 The macOS synthesizer works without extra packages. For the neural voices install ONNX Runtime before building and use Python 3.15 with NumPy and curl for the download tool. Check the applicable model licenses first. The downloader verifies each pinned file, can resume at file boundaries and refuses to overwrite a mismatched file. Keep each model in its own directory.
@@ -119,14 +123,14 @@ Re-evaluated December 21, 2026 against the December 17 baseline (read-only code 
 **Revisit the Qwen3-ASR Metal port if:**
 - Homebrew `onnxruntime` breaks on macOS or blocks updates;
 - shipping self-contained, zero-Homebrew signed app bundles becomes a requirement;
-- latency matters on longer clips (note `qwen_asr_transcribe` currently caps input at 30 s, while `decode_wav_to_16k_mono` accepts up to 120 s); or
+- latency matters on longer clips, which the CPU recognizer takes [30 s at a time](#how-long-recordings-are-transcribed); or
 - Supertonic 2 and Fish S2 Pro are retired so ORT can be dropped outright.
 
 If revisited, scope is roughly four PRs and under 1 GiB of GPU memory (estimate): the audio encoder needs a strided 2-D convolution, exact-erf GELU, LayerNorm with bias and windowed bidirectional attention reproducing upstream's 100-frame chunks and 800-frame windows; the decoder is a dense Qwen3-0.6B (28 layers, 1,024 wide, 16/8 heads of 128, 151,936-ID vocab — sharing width and head geometry with the 5-layer Qwen3-TTS code predictor, though Qwen3-TTS's Metal driver caps vocab at 4,096 and Qwen3.5 kernels cover most dense ops). It would also need GPU admission outside `--gpu-budget-gib`, matching Qwen3-TTS, so an ASR turn never evicts the chat model.
 
 ## Verification
 
-`make speech-test` runs CPU checks for Fish and Qwen audio features against NumPy, history eviction, response filtering, simulated interruptions, attention, projections, Q4 packing, corrupt downloads and CLI error handling. `make voice-lane-test` checks `build/quench_voice_lane.dylib` ABI (and live Supertonic → Qwen3-ASR round-trip when passed `TTS_DIR ASR_DIR`). `make portable-test` covers inventory and shared model-free checks. To try the same [public sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav) used in the Gemma tests, run the following after preparing Fish.
+`make speech-test` runs CPU checks for Fish and Qwen audio features against NumPy, history eviction, response filtering, simulated interruptions, attention, projections, Q4 packing, corrupt downloads and CLI error handling. `make voice-lane-test` checks `build/quench_voice_lane.dylib` ABI (and, when passed `TTS_DIR ASR_DIR`, has Supertonic speak a phrase and a longer story for Qwen3-ASR to transcribe). `make speech-split-test voice-asr-test` checks where the server cuts long recordings and how it joins the parts, with a stand-in for the recognizer. `make portable-test` covers inventory and shared model-free checks. To try the same [public sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav) used in the Gemma tests, run the following after preparing Fish.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ggml-org/whisper.cpp/master/samples/jfk.wav -o build/jfk.wav
