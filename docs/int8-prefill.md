@@ -28,7 +28,7 @@ Pass `--prefill` to `quench-server`, `quench serve`, `quench-generate` or `quenc
 `src/int8_prefill.c` chooses the precision and describes the dispatches. `src/int8_prefill.metal` has the kernels.
 
 1. **Pack.** `int8_pack` splits each row of an input into blocks of 256 values. The block's smallest value takes code -128 and its largest 127, which gives the block a step and a base, and each value is rounded to the nearest code. Consecutive projections of one input share its codes.
-2. **Multiply.** A 4-bit weight is `(code + offset) * scale`, with one scale and offset per 256 weights. The matrix units multiply the input codes by the weight codes and give an exact 32-bit sum for each group. The step, scale and offset are applied to that sum in FP32.
+2. **Multiply.** A 4-bit weight is `(code + offset) * scale`, with one scale and offset per 256 weights. The matrix units multiply the input codes by the weight codes and give an exact 32-bit sum for each group. The step, base, scale and offset are applied in FP32.
 3. **Round once.** The groups are added in FP32 and the result is rounded to BF16, as the BF16 kernels do.
 
 So the input's rounding is the only new error. The checkpoint was trained with one step per token, centred on zero. A step per block is finer, because a single large value only coarsens its own 256 neighbours, and the base spends no codes on values the block does not have.
