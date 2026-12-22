@@ -16,3 +16,4 @@ Run locally on the Mac alongside a live `quench-server` (never open the Metal st
 ## Exclusive GPU Suites (`quench-build gpu --consumers-paused -- make <goal>`)
 Require stopping or draining the live `quench-server` on port 8090:
 - `stage-test`, `forward-test`, `reuse-test`, `park-test`, `sampling-test`, `pool-scratch-test`, `scratch-test`, and per-adapter `*-parity-test` / `*-gpu-test` targets.
+- Logits against another implementation, on the real checkpoint: `lfm3-oracle-test`, `inkling2-oracle-test` (run `make inkling2-float32` first for its 32-bit reference, which needs only the CPU).

@@ -16,3 +16,17 @@ inkling2-park-test: build/inkling2_park_test
 	build/inkling2_park_test
 
 portable-test: inkling2-config-test inkling2-park-test
+
+# Logits and greedy IDs against mlx-vlm on the real checkpoint. The 32-bit
+# reference takes minutes on the CPU. The test needs an exclusive GPU window.
+INKLING2_MODEL ?= $(HOME)/models/lmstudio-community/Inkling-2-Mini-MLX-4bit
+INKLING2_PYTHON ?= $(HOME)/.local/share/omlx-python315/0.8.5/bin/python
+INKLING2_ORACLE ?= build/inkling2-oracle
+.PHONY: inkling2-float32 inkling2-oracle-test
+inkling2-float32:
+	$(INKLING2_PYTHON) tests/inkling2_oracle.py float32 "$(INKLING2_MODEL)" "$(INKLING2_ORACLE)"
+
+inkling2-oracle-test: build/qwen35_cli build/stages.metallib
+	$(INKLING2_PYTHON) tests/inkling2_oracle.py mlx "$(INKLING2_MODEL)" "$(INKLING2_ORACLE)"
+	$(INKLING2_PYTHON) tests/inkling2_oracle.py quench "$(INKLING2_MODEL)" "$(INKLING2_ORACLE)" build/qwen35_cli build/stages.metallib
+	$(INKLING2_PYTHON) tests/inkling2_oracle.py judge "$(INKLING2_ORACLE)"
