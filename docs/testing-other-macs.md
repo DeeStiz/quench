@@ -43,7 +43,7 @@ Quench reads Qwen3.5 prompts with simpler code on M1 to M4. The two reports show
 
 ## Send the result
 
-[Open an issue](https://github.com/DeeStiz/quench/issues/new) and paste each report whole. A report has no user name, computer name, serial number or file path in it, and Quench sends nothing by itself.
+Paste each report whole in a comment on [issue #51](https://github.com/DeeStiz/quench/issues/51). A report has no user name, computer name, serial number or file path in it, and Quench sends nothing by itself.
 
 If something failed, add the command and everything it printed. A row that says `wrong from token N`, or an error that names a kernel, helps as much as a good result. If the error mentions `Impacting Interactivity` or `GPU Timeout`, macOS stopped a long piece of GPU work. Add `--chunk 256` to make the pieces shorter, and send that report too.
 
