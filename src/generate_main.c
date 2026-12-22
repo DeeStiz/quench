@@ -19,6 +19,7 @@
 #include "adapter.h"
 #include "engine.h"
 #include "generate_options.h"
+#include "program_path.h"
 #include "provider_policy.h"
 #include "stage_device.h"
 #include "tuning.h"
@@ -120,12 +121,8 @@ int main(int argc, char **argv) {
   if (!ids)
     return usage("cannot allocate input buffer");
   char metallib[PATH_MAX];
-  // Default: stages.metallib beside the executable.
-  snprintf(metallib, sizeof metallib, "%s", argv[0]);
-  char *slash = strrchr(metallib, '/');
-  snprintf(slash ? slash + 1 : metallib,
-           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
-           "stages.metallib");
+  if (qd_beside_program("stages.metallib", metallib, sizeof metallib))
+    return usage("cannot locate stages.metallib");
   for (int i = 2; i < argc; ++i) {
     const char *a = argv[i];
     if (!strcmp(a, "--no-autotune")) { tune.disabled = 1; continue; }

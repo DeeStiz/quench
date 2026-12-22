@@ -1,9 +1,5 @@
 /* Offline inventory for the first Qwen4 text completion in Quench. All payloads stay on disk. */
 #include <err.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#include <unistd.h>
-#endif
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +12,7 @@
 #include "cli.h"
 #include "gguf.h"
 #include "model_family.h"
+#include "program_path.h"
 #include "version.h"
 
 static const char *const labels[] = {"backbone", "mtp", "ple", "vision", "audio"};
@@ -28,13 +25,9 @@ int main(int argc, char **argv)
     }
 #ifdef __APPLE__
     if (argc >= 2 && (!strcmp(argv[1], "hardware") || !strcmp(argv[1], "tune"))) {
-        char exe[4096];
-        uint32_t size = sizeof exe;
-        if (_NSGetExecutablePath(exe, &size) || !strrchr(exe, '/'))
+        char exe[PATH_MAX];
+        if (qd_beside_program("quench-tune", exe, sizeof exe))
             errx(1, "cannot locate quench-tune");
-        char *base = strrchr(exe, '/') + 1;
-        if (strlcpy(base, "quench-tune", sizeof exe - (size_t)(base - exe)) >= sizeof exe - (size_t)(base - exe))
-            errx(1, "quench-tune path too long");
         execv(exe, argv);
         err(1, "build quench-tune with make all");
     }

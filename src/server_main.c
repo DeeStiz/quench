@@ -25,6 +25,7 @@
 #include "chat_request.h"
 #include "http_body.h"
 #include "lane_abi.h"
+#include "program_path.h"
 #include "provider_policy.h"
 #include "server_lanes.h"
 #include "decision.h"
@@ -1870,11 +1871,10 @@ int main(int argc, char **argv) {
   int port = 8090;
   const char *models_dir = NULL;
   char metallib[PATH_MAX];
-  snprintf(metallib, sizeof metallib, "%s", argv[0]);
-  char *slash = strrchr(metallib, '/');
-  snprintf(slash ? slash + 1 : metallib,
-           sizeof metallib - (size_t)(slash ? slash + 1 - metallib : 0),
-           "stages.metallib");
+  if (qd_beside_program("stages.metallib", metallib, sizeof metallib)) {
+    fputs("cannot locate stages.metallib\n", stderr);
+    return 1;
+  }
   cfg.metallib = metallib;
   const char *prefix_dir = NULL, *park_dir = NULL;
   uint64_t prefix_bytes = 0, park_disk_bytes = 0;

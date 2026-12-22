@@ -6,6 +6,7 @@
 #include "hardware.h"
 #include "model_family.h"
 #include "model_plan.h"
+#include "program_path.h"
 #include "provider_policy.h"
 
 #include <arpa/inet.h>
@@ -24,9 +25,6 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
 
 enum { DEFAULT_PORT = 8090, MIN_CONTEXT = 4096, MAX_FOUND = 256 };
 
@@ -393,24 +391,6 @@ static int list_main(int argc, char **argv) {
 
 // ---- Starting the server ----
 
-static int server_path(char *out, size_t size) {
-#ifdef __APPLE__
-  uint32_t n = (uint32_t)size;
-  if (_NSGetExecutablePath(out, &n))
-    return -1;
-#else
-  ssize_t n = readlink("/proc/self/exe", out, size - 1);
-  if (n <= 0)
-    return -1;
-  out[n] = 0;
-#endif
-  char *slash = strrchr(out, '/');
-  if (!slash || (size_t)(slash + 1 - out) + sizeof "quench-server" > size)
-    return -1;
-  memcpy(slash + 1, "quench-server", sizeof "quench-server");
-  return 0;
-}
-
 // Prints what was chosen and appends it to args. Returns the new count.
 static int add_settings(const settings *s, const char **args, int n, char *capacity, size_t size) {
   if (s->draft[0]) {
@@ -487,7 +467,7 @@ static int serve_main(int argc, char **argv) {
   int status = choose(dir, given, want_draft, &s);
   if (status)
     return status;
-  if (server_path(server, sizeof server)) {
+  if (qd_beside_program("quench-server", server, sizeof server)) {
     fputs("cannot locate quench-server\n", stderr);
     return 1;
   }
@@ -672,7 +652,8 @@ static int start_server(const char *dir, const settings *s) {
   socklen_t size = sizeof a;
   int probe = socket(AF_INET, SOCK_STREAM, 0);
   if (probe < 0 || bind(probe, (struct sockaddr *)&a, sizeof a) ||
-      getsockname(probe, (struct sockaddr *)&a, &size) || server_path(server, sizeof server)) {
+      getsockname(probe, (struct sockaddr *)&a, &size) ||
+      qd_beside_program("quench-server", server, sizeof server)) {
     fputs("cannot start quench-server\n", stderr);
     if (probe >= 0)
       close(probe);
