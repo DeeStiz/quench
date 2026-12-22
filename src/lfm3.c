@@ -484,8 +484,8 @@ static int64_t pick(lfm3_engine *e, const job *j, int verified, uint32_t row) {
   return id < V ? (int64_t)id : -1;
 }
 
-// Relative cost of a cycle verifying r rows: 1 + slope (r - 3). See
-// docs/lfm3.md for the measurement.
+// Relative cost of a cycle verifying r rows: 1 + slope (r - 3). A 4-bit cycle
+// takes 6.8 ms at two rows, 8.4 at eight and 10.8 at sixteen (docs/lfm3.md).
 static const double k_row_slope = 0.05;
 
 // Draft after the unconsumed ID `anchor` at e->pos. The proposals are the

@@ -58,6 +58,22 @@ Some shared parts grew a parameter: `q35_rope` can take the frequencies of a wid
 
 **Chat.** The two exports ship slightly different templates (the 4-bit one trims system, user and system-like text); Quench reads which one is present. The model thinks by default and `reasoning_effort: "none"` turns that off. Earlier reasoning is dropped from the prompt, as in the template. Sampling defaults are the checkpoint's temperature 0.1 and top-k 50. Its repetition penalty of 1.1 is not applied.
 
+## Speed
+
+Measured December 22, 2026 on the 48 GiB M5 Max with `build/lfm3_step_bench` and 16 prompts (code, essays, stories, math, explanations, tables, JSON, translation, shell and SQL), up to 200 new tokens each, plain and drafted runs alternating. Tokens per second over all prompts:
+
+| Model | Decoding | Plain | DFlash2 | Change |
+| --- | --- | ---: | ---: | ---: |
+| 4-bit, first pair | greedy / temperature | 266 / 267 | 331 / 322 | +24% / +21% |
+| 4-bit, second pair | greedy / temperature | 261 / 260 | 296 / 287 | +13% / +10% |
+| BF16 | greedy / temperature | 127 / 127 | 197 / 188 | +55% / +48% |
+
+A step yields about 2.5 tokens. Drafting pays most on math, code, tables and edits (711 against 268 on a file edit, 914 with copies) and loses on free prose and some translations, so `--no-draft` can be faster for those. The second 4-bit pair ran later in the same session and its drafted steps were 12% slower at the same acceptance; we did not find out why.
+
+One step at position 600 on the 4-bit model takes 3.9 ms plain. A draft pass takes 2.7 ms and verification 4.1 ms for two rows, 5.7 for eight and 8.2 for sixteen. An image of 7 × 11 merged patches takes about 90 ms to encode.
+
+**Accuracy.** Against FP32 on the CPU, logits differ by a KL of 5–8 × 10⁻⁴, the same as mlx-vlm's own BF16, and image features by 0.18% at most. Rows verified together are as close to FP32 as single rows, but not bit-identical, so a greedy drafted reply can leave the plain one where two tokens are nearly tied.
+
 ## Tests
 
 | Command | Checks |

@@ -64,12 +64,14 @@ def to_f32(net):
 def reference(model, out):
     import mlx.core as mx
     from mlx_vlm.utils import load_model
-    result = {}
+    # The IDs are saved too: the texts they come from change with the repository.
+    cases = sequences(model)
+    result = {f"ids{i}": np.array(ids) for i, (ids, _) in enumerate(cases)}
     net = load_model(Path(model))
     for name in ("native", "f32"):
         if name == "f32":
             to_f32(net)
-        for i, (ids, n) in enumerate(sequences(model)):
+        for i, (ids, n) in enumerate(cases):
             y = net.language_model(mx.array(ids)[None])
             y = getattr(y, "logits", y)[0, n - 1:-1].astype(mx.float32)
             mx.eval(y)
@@ -91,7 +93,11 @@ def distance(truth, x):
 
 def compare(model, saved, cli, metallib):
     truth = np.load(saved)
-    cases = sequences(model)
+    cases = []
+    while f"ids{len(cases)}" in truth:
+        ids = truth[f"ids{len(cases)}"].tolist()
+        cases.append((ids, len(ids) - STEPS))
+    assert cases, "the reference has no IDs: make lfm3-reference again"
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         lines = [{"open": {"model": model, "metallib": metallib, "capacity": 4096, "chunk": 1024}}]
