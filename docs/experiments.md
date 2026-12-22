@@ -286,8 +286,8 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | Weight codes unpacked to bytes in threadgroup memory, signed 8-bit products in 64 × 64 tiles | 10.7 → 5.6 ms and 13.3 → 8.4 ms. Packing the inputs adds 0.05 and 0.25 ms. The products alone, without scales, take 6.0 and 6.4 ms, so the unpacking and scaling cost little. | Kept. |
 | Packed 4-bit weights read in place by the matrix units | 8.3 and 9.0 ms with signed inputs, 8.3–8.8 and 9.2–9.5 ms with unsigned inputs and weights. | Dropped. |
 | One SIMD group per tile, or 64 × 128 tiles | 14.2 and 15.3 ms. | Dropped. |
-| One kernel for gate, up and SwiGLU, as the BF16 path has | 17.4 ms at best, against 21.4 ms for the BF16 kernel. Two tiles of weights do not fit beside each other as well as one. | Two separate products. The second multiplies into the gate's output in place, so it needs no buffer. |
-| 8-bit inputs for the DFlash-2 assistant | Its context projection is 33,280 inputs wide, past the buffer sized for the target, and it reads few rows. A graph test caught it before any run. | The assistant stays in BF16. |
+| One kernel for gate, up and SwiGLU, as the BF16 path has | 17.4 ms at best, against 21.4 ms for the BF16 kernel. | Two separate products. The second multiplies into the gate's output in place, so it needs no buffer. |
+| 8-bit inputs for the DFlash-2 assistant | Its context projection is 33,280 inputs wide, past the buffer sized for the target, which a graph test caught before any run. Its share of the prompt time was not measured. | The assistant stays in BF16. |
 
 ## December 22, 2026: LFM3-VL and its DFlash2 draft
 
