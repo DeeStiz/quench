@@ -760,7 +760,7 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
       return fail(e->g.error, sizeof e->g.error, "Nemotron-H turn state size mismatch");
     int sample = ts->has_sampling;
     if (sample && qs_restore(&e->sampler, e->g.c.vocab, &ts->sampling,
-                             ts->sampler_rng, ts->ids + ts->prompt_count,
+                             ts->sampler_rng, ts->ids, ts->prompt_count,
                              ts->generated))
       return fail(e->g.error, sizeof e->g.error, "cannot restore Nemotron-H sampler");
     e->failed = 1;
@@ -836,7 +836,7 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
     return 0;
   }
   int sample = q->sampling && q->sampling->temperature > 0.f;
-  if (sample && qs_begin(&e->sampler, e->g.c.vocab, q->sampling))
+  if (sample && qs_begin(&e->sampler, e->g.c.vocab, q->sampling, q->ids, q->count))
     return fail(e->g.error, sizeof e->g.error, "invalid sampling parameters or allocation failure");
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;

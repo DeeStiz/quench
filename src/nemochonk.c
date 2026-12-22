@@ -850,7 +850,7 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
       return EFAIL(e, "NemoChonk turn state size mismatch");
     int sample = ts->has_sampling;
     if (sample && qs_restore(&e->sampler, e->f.vocab, &ts->sampling,
-                             ts->sampler_rng, ts->ids + ts->prompt_count,
+                             ts->sampler_rng, ts->ids, ts->prompt_count,
                              ts->generated))
       return EFAIL(e, "cannot restore NemoChonk sampler");
     e->failed = 1;
@@ -929,7 +929,7 @@ static int nk_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_result
   if (q->vision)
     return EFAIL(e, "NemoChonk: image input is not supported");
   int sample = q->sampling && q->sampling->temperature > 0.f;
-  if (sample && qs_begin(&e->sampler, e->f.vocab, q->sampling))
+  if (sample && qs_begin(&e->sampler, e->f.vocab, q->sampling, q->ids, q->count))
     return EFAIL(e, "invalid sampling parameters or allocation failure");
   if (check_request(e, q->ids, q->count, q->max_tokens))
     return -1;

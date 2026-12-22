@@ -24,6 +24,7 @@ static void requests(void) {
       "\"max_completion_tokens\":0.5", "\"max_tokens\":\"10\"",
       "\"temperature\":-0.5", "\"temperature\":1e50", "\"temperature\":1e-50",
       "\"top_p\":1.1", "\"min_p\":-1", "\"presence_penalty\":-1e50",
+      "\"repetition_penalty\":0.9", "\"repetition_penalty\":\"1.1\"",
       "\"top_k\":-2", "\"top_k\":4294967296", "\"top_k\":1.5",
       "\"seed\":false", "\"stop\":true", "\"stop\":\"\"", "\"stop\":[0]",
       "\"stop\":\"a\\u0000b\"", "\"stop\":[\"a\",\"\"]",
@@ -31,6 +32,7 @@ static void requests(void) {
   const char *good[] = {
       "\"max_tokens\":9223372036854775807", "\"max_completion_tokens\":1",
       "\"n\":1,\"temperature\":0,\"top_p\":0,\"top_k\":-1,\"presence_penalty\":-2",
+      "\"repetition_penalty\":1", "\"repetition_penalty\":1.1",
       "\"seed\":-1,\"min_p\":1,\"stream\":false,\"top_k\":4294967295",
       "\"stop\":null,\"max_tokens\":null,\"top_p\":null,\"temperature\":null",
       "\"stop\":[]", "\"stop\":\"abc\"", "\"stop\":[\"a\",\"b\",\"c\",\"d\"]"};

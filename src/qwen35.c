@@ -969,7 +969,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
       return fail(e->f.error, sizeof e->f.error, "Qwen3.5 turn state size mismatch");
     int sample = ts->has_sampling;
     if (sample && qs_restore(&e->sampler, e->f.c.vocab, &ts->sampling,
-                             ts->sampler_rng, ts->ids + ts->prompt_count,
+                             ts->sampler_rng, ts->ids, ts->prompt_count,
                              ts->generated))
       return fail(e->f.error, sizeof e->f.error, "cannot restore Qwen3.5 sampler");
     e->f.vision = NULL;
@@ -1047,7 +1047,7 @@ static int q35_stream(qd_adapter *a, const qd_engine_request *q,
     return 0;
   }
   int sample = q->sampling && q->sampling->temperature > 0.f;
-  if (sample && qs_begin(&e->sampler, e->f.c.vocab, q->sampling))
+  if (sample && qs_begin(&e->sampler, e->f.c.vocab, q->sampling, q->ids, q->count))
     return fail(e->f.error, sizeof e->f.error, "invalid sampling parameters or allocation failure");
   if (q->vision && (e->f.loop.present || e->f.c.rot_dims != 64 ||
                     !qv_valid(q->vision, q->ids, q->count, e->f.c.hidden)))

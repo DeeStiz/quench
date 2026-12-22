@@ -109,8 +109,8 @@ typedef struct {
   uint32_t park;   // conversations kept in host memory
   double warm;     // seconds after a request to keep the GPU busy; 0 for off
   // A negative temperature, top_p or top_k means unset. Presence may
-  // be signed, so its unset sentinel is NaN.
-  double temperature, top_p, presence;
+  // be signed, so its unset sentinel is NaN, as is repetition's.
+  double temperature, top_p, presence, repetition;
   long top_k;
 } config;
 

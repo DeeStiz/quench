@@ -57,6 +57,9 @@ int main(int argc, char **argv) {
   } cases[] = {
       {"t0.6/k20/p0.95", {.temperature = .6f, .top_k = 20, .top_p = .95f, .seed = 1}},
       {"t0.6/k20/p0.95/pres1.5", {.temperature = .6f, .top_k = 20, .top_p = .95f, .presence = 1.5f, .seed = 2}},
+      {"t0.1/k50/rep1.1", {.temperature = .1f, .top_k = 50, .repetition = 1.1f, .seed = 6}},
+      {"t0.7/p0.95/rep1.1", {.temperature = .7f, .top_p = .95f, .repetition = 1.1f, .seed = 7}},
+      {"t0.7/p0.95/rep1.1/pres1", {.temperature = .7f, .top_p = .95f, .repetition = 1.1f, .presence = 1, .seed = 8}},
       {"t1/k64/p0.95", {.temperature = 1, .top_k = 64, .top_p = .95f, .seed = 3}},
       {"t1/k64/p0.95/minp.05", {.temperature = 1, .top_k = 64, .top_p = .95f, .min_p = .05f, .seed = 3}},
       {"t0.7/p0.95", {.temperature = .7f, .top_p = .95f, .seed = 4}},
@@ -72,11 +75,11 @@ int main(int argc, char **argv) {
       fill(rows + (size_t)r * vocab, vocab);
     for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
       qs_sampler *s = NULL;
-      if (qs_begin(&s, vocab, &cases[c].p))
+      if (qs_begin(&s, vocab, &cases[c].p, NULL, 0))
         return 1;
       for (int w = 0; w < 4; ++w) // warm-up, not timed or hashed
         (void)qs_draw(s, rows + (size_t)(w % ROWS) * vocab, NULL);
-      if (qs_begin(&s, vocab, &cases[c].p))
+      if (qs_begin(&s, vocab, &cases[c].p, NULL, 0))
         return 1;
       // Report the fastest of several 40-draw sets: the minimum is the
       // least sensitive to other load on a shared machine.

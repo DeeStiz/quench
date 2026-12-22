@@ -544,7 +544,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
     sample = ts->has_sampling;
     samp = &ts->sampling;
     if (sample && qs_restore(&e->sampler, V, samp, ts->sampler_rng,
-                             ts->ids + ts->prompt_count, ts->generated))
+                             ts->ids, ts->prompt_count, ts->generated))
       return fail(e, "cannot restore Gemma sampler");
     r->bind_s = e->bind_s;
     r->prewarm_s = e->prewarm_s;
@@ -584,7 +584,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       return fail(e, "Gemma ID outside vocabulary");
   sample = q->sampling && q->sampling->temperature > 0;
   samp = q->sampling;
-  if (sample && qs_begin(&e->sampler, V, samp))
+  if (sample && qs_begin(&e->sampler, V, samp, q->ids, q->count))
     return fail(e, "invalid sampling options");
   prompt_count = q->count;
   max_tokens = q->max_tokens;

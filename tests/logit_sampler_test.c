@@ -96,10 +96,22 @@ static void large_stream(void) {
       {.temperature = 1e-30f, .presence = 1, .seed = 18},
       {.temperature = 1, .top_k = 5000, .top_p = .9f, .seed = 19},
       {.temperature = .8f, .top_k = 4100, .presence = 1, .seed = 20},
+      // Repetition alone, then with presence, on every path.
+      {.temperature = .1f, .top_k = 50, .repetition = 1.1f, .seed = 21},
+      {.temperature = .7f, .top_p = .95f, .repetition = 1.3f, .seed = 22},
+      {.temperature = 1, .top_p = 1, .repetition = 2, .seed = 23},
+      {.temperature = 1, .top_k = 4100, .top_p = .9f, .repetition = 1.1f, .seed = 24},
+      {.temperature = 1, .top_k = 50, .repetition = 1.1f, .presence = .5f, .seed = 25},
+      {.temperature = .7f, .top_p = .95f, .repetition = 1.1f, .presence = .5f, .seed = 26},
+      {.temperature = 1, .top_p = 1, .repetition = 1.1f, .presence = -.5f, .seed = 27},
   };
+  uint32_t prompt[N / 5 + 1], prompt_count = 0;
+  for (uint32_t id = 0; id < N; id += 5)
+    prompt[prompt_count++] = id;
   qs_sampler *fast = NULL, *ref = NULL;
   for (size_t j = 0; j < sizeof cases / sizeof *cases; ++j) {
-    assert(!qs_begin(&fast, N, &cases[j]) && !qs_begin(&ref, N, &cases[j]));
+    assert(!qs_begin(&fast, N, &cases[j], prompt, prompt_count) &&
+           !qs_begin(&ref, N, &cases[j], prompt, prompt_count));
     for (uint32_t id = 1; id < N; id += 3) {
       qs_record(fast, id);
       qs_record(ref, id);
@@ -139,7 +151,7 @@ static void all_keys(void) {
   qs_sampler *fast = NULL, *ref = NULL;
   qd_engine_sampling p = {.temperature = 1e38f, .presence = 1e37f,
                           .top_p = .875f, .seed = 2049};
-  assert(!qs_begin(&fast, N, &p) && !qs_begin(&ref, N, &p));
+  assert(!qs_begin(&fast, N, &p, NULL, 0) && !qs_begin(&ref, N, &p, NULL, 0));
   for (uint32_t id = 0; id < N; ++id) {
     row[id] = (uint16_t)(id / 2);
     if (id & 1u) {
@@ -170,7 +182,7 @@ static void sparse_stream(void) {
       qd_engine_sampling opts = {.temperature = temperature[variant], .top_k = k,
                                  .top_p = cutoff ? .95f : 1.0f,
                                  .presence = presence[variant], .seed = 13};
-      assert(!qs_begin(&fast, N, &opts) && !qs_begin(&ref, N, &opts));
+      assert(!qs_begin(&fast, N, &opts, NULL, 0) && !qs_begin(&ref, N, &opts, NULL, 0));
       for (uint32_t id = N - 1; id > N / 2; id -= 22) {
         qs_record(fast, id);
         qs_record(ref, id);
@@ -194,7 +206,43 @@ static void sparse_stream(void) {
   qs_close(ref);
 }
 
+// Logits 4, 3.75, -1 and -1.25 for IDs 0 to 3, with ID 0 in the prompt.
+static void repetition(void) {
+  const uint16_t row[] = {0x4080, 0x4070, 0xbf80, 0xbfa0};
+  const uint32_t ids[] = {0, 9, 1, 2}; // the prompt (9 is out of range), then a reply
+  qs_sampler *s = NULL;
+  qd_engine_sampling p = {.temperature = 1, .top_k = 1};
+  assert(!qs_begin(&s, 4, &p, ids, 2) && qs_draw(s, row, NULL) == 0);
+  p.presence = 1; // counts the reply only
+  assert(!qs_begin(&s, 4, &p, ids, 2) && qs_draw(s, row, NULL) == 0);
+  p.presence = 0;
+  p.repetition = 1.1f; // 4 / 1.1 = 3.64
+  assert(!qs_begin(&s, 4, &p, ids, 2) && qs_draw(s, row, NULL) == 1);
+  qs_record(s, 1); // 3.75 / 1.1 = 3.41
+  assert(qs_draw(s, row, NULL) == 0);
+  qs_record(s, 0); // applies once, however often an ID occurs
+  assert(qs_draw(s, row, NULL) == 0);
+  uint32_t low = 12; // a negative logit is multiplied: -1 becomes -1.3
+  p.repetition = 1.3f;
+  assert(!qs_begin(&s, 4, &p, ids, 2) && qs_draw(s, row, &low) == 2);
+  qs_record(s, 2);
+  assert(qs_draw(s, row, &low) == 3);
+  assert(!qs_restore(&s, 4, &p, 0, ids, 2, 2)); // 0, 1 and 2 have occurred
+  assert(qs_draw(s, row, NULL) == 0 && qs_draw(s, row, &low) == 3);
+  p.presence = 1; // 4 / 1.3 = 3.08 for the prompt, 3.75 / 1.3 - 1 = 1.88 for the reply
+  uint32_t top = 3;
+  assert(!qs_restore(&s, 4, &p, 0, ids, 2, 2) && qs_draw(s, row, &top) == 0);
+  p.repetition = .9f;
+  assert(qs_begin(&s, 4, &p, ids, 2) < 0);
+  p.repetition = INFINITY;
+  assert(qs_begin(&s, 4, &p, ids, 2) < 0);
+  p.repetition = 1;
+  assert(qs_begin(&s, 4, &p, NULL, 2) < 0);
+  qs_close(s);
+}
+
 int main(void) {
+  repetition();
   exact_repeat();
   sparse_stream();
   all_keys();
@@ -203,20 +251,20 @@ int main(void) {
   uint32_t allowed = 5;
   qs_sampler *s = NULL;
   qd_engine_sampling p = {.temperature = 1, .top_k = 1, .presence = 2};
-  assert(!qs_begin(&s, 5, &p));
+  assert(!qs_begin(&s, 5, &p, NULL, 0));
   assert(qs_draw(s, logits, NULL) == 1);
   qs_record(s, 1);
   assert(qs_draw(s, logits, NULL) == 2);
   qs_record(s, 2);
   qs_record(s, 2);
   assert(qs_draw(s, logits, NULL) == 0);
-  assert(!qs_begin(&s, 5, &p));
+  assert(!qs_begin(&s, 5, &p, NULL, 0));
   assert(qs_draw(s, logits, &allowed) == 2);
   p.top_k = 0;
   p.min_p = .5f;
   int64_t sequence[1000];
   for (int run = 0; run < 2; ++run) {
-    assert(!qs_begin(&s, 5, &p));
+    assert(!qs_begin(&s, 5, &p, NULL, 0));
     int ones = 0;
     for (int i = 0; i < 1000; ++i) {
       int64_t x = qs_draw(s, logits, NULL);
@@ -231,13 +279,13 @@ int main(void) {
   }
   p.min_p = 0;
   p.top_p = .25f;
-  assert(!qs_begin(&s, 5, &p));
+  assert(!qs_begin(&s, 5, &p, NULL, 0));
   for (int i = 0; i < 100; ++i)
     assert(qs_draw(s, logits, NULL) == 1);
   allowed = 24;
   assert(qs_draw(s, logits, &allowed) < 0);
   p.temperature = NAN;
-  assert(qs_begin(&s, 5, &p) < 0);
+  assert(qs_begin(&s, 5, &p, NULL, 0) < 0);
   qs_close(s);
   puts("Stream sampling: masks, penalties, seed replay, top-k/p, min-p and invalid rows passed");
 }

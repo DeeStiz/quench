@@ -140,6 +140,21 @@ def main(model, draft, cli, metallib, tokens="256"):
         check(f"{label} pause at {len(paused['out'])} and resume", a, out, fresh["edit"][0]["out"])
         engine.close()
 
+    # A repetition penalty covers the prompt and the reply, also after a pause.
+    penalty = {"temperature": 0.7, "top_k": 50, "top_p": 1.0, "repetition": 1.3, "seed": 7}
+    engine = Engine(cli, **base, park=4, park_bytes=1 << 30)
+    ids = cases["edit"]
+    want = run(plain, ids, sampling=penalty)["out"]
+    paused = run(engine, ids, sampling=penalty, preempt_at=20, turn_max_bytes=1 << 32)
+    assert paused.get("paused"), paused
+    run(engine, cases["math"], sampling=penalty)
+    rest = engine.send(ids=[], max_tokens=tokens, stops=[EOS], resume_turn=True, turn_max_bytes=1 << 32)
+    got = rest["out"] if len(rest["out"]) >= len(want) else paused["out"] + rest["out"]
+    ok = got == want != fresh["edit"][1]["out"]
+    failed += not ok
+    print(f"{'ok' if ok else 'FAILED':6} repetition penalty across a pause: {len(want)} IDs", flush=True)
+    engine.close()
+
     # Replies that end on the last position: no drafted row may go past it.
     engine = Engine(cli, **base, dflash=draft, capacity=512, chunk=512)
     for n in (2, 3, 17, 40):

@@ -1103,6 +1103,7 @@ static void chat_locked(server *s, connection *c, json_t *body,
       .presence = isfinite(cfg->presence)
                       ? (float)cfg->presence
                       : (thinks ? pol->think_presence : pol->plain_presence),
+      .repetition = isfinite(cfg->repetition) ? (float)cfg->repetition : pol->repetition,
       .seed = ((uint64_t)arc4random() << 32) | arc4random()};
   json_t *setting;
   if (json_is_number(setting = json_object_get(body, "temperature")))
@@ -1115,8 +1116,20 @@ static void chat_locked(server *s, connection *c, json_t *body,
     sampling.min_p = (float)json_number_value(setting);
   if (json_is_number(setting = json_object_get(body, "presence_penalty")))
     sampling.presence = (float)json_number_value(setting);
+  if (json_is_number(setting = json_object_get(body, "repetition_penalty")))
+    sampling.repetition = (float)json_number_value(setting);
   if (json_is_integer(setting = json_object_get(body, "seed")))
     sampling.seed = (uint64_t)json_integer_value(setting);
+  if (!qd_policy_has(pol, QD_CAP_REPETITION))
+    sampling.repetition = 0;
+  // Greedy requests take the engine's argmax, which no penalty reaches. Draw
+  // from the single best penalized ID instead.
+  if (sampling.repetition > 1 && !(sampling.temperature > 0)) {
+    sampling.temperature = 1;
+    sampling.top_k = 1;
+    sampling.top_p = 1;
+    sampling.min_p = 0;
+  }
   int need_loop = thinks || pol->loop_guard_always;
   qc_loop *loop = need_loop ? calloc(1, sizeof *loop) : NULL;
   if (loop && (step || pol->loop_detect_cycles))
@@ -1339,14 +1352,15 @@ static void chat_locked(server *s, connection *c, json_t *body,
     // drafts: accepted of proposed (head and copied), then the copied drafts
     // alone and their blocks; gpu: decode GPU time per output token.
     say("prompt %u (reused %u, %s) first token %.2f s, %u tokens at %.1f/s, "
-        "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g; drafts %u/%u (copied %u/%u "
+        "%s%s%s, %.2f s; t %.2g p %.2g k %u pp %.2g rp %.3g; drafts %u/%u (copied %u/%u "
         "in %u blocks), gpu %.2f "
         "ms/token; %u parked (%.1f GiB, %.2f s), shares %u%s%s%s%s",
         count, result.reused, sources[result.reuse_source % (sizeof sources / sizeof *sources)],
         result.first_id_s, completion, tps, finish,
         x.closed_loop ? " (reasoning loop closed)" : x.closed_budget ? " (reasoning budget reached)" : "",
         c->broken ? " (client left)" : "", wall, sampling.temperature,
-        sampling.top_p, sampling.top_k, sampling.presence, result.mtp[1],
+        sampling.top_p, sampling.top_k, sampling.presence,
+        sampling.repetition > 1 ? sampling.repetition : 1, result.mtp[1],
         result.mtp[0], result.copy[2], result.copy[1], result.copy[0], completion ? result.decode_gpu_s * 1e3 / completion : 0,
         result.parked, (double)result.parked_bytes / (1ull << 30), result.park_s,
         result.shared, fork, overlapped ? " (concurrent with image lane)" : "", queued, preempted);
@@ -1835,7 +1849,7 @@ int main(int argc, char **argv) {
                 .queue_depth = 64,
                 .preempt_slice_s = 0.5, .preempt_max_gib = 2.0,
                 .reuse = 1, .park = 8, .warm = 300, .temperature = -1, .top_p = -1,
-                .presence = NAN, .top_k = -1};
+                .presence = NAN, .repetition = NAN, .top_k = -1};
   cfg.tune.server = 1;
   cache_settings defaults = {.park_gib = 8};
   const char *overrides[CACHE_KEYS][MAX_MODELS];
@@ -2119,6 +2133,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(a, "--presence-penalty")) {
       if (parse_real(value, -FLT_MAX, FLT_MAX, &cfg.presence))
         return usage_exit("invalid --presence-penalty");
+    } else if (!strcmp(a, "--repetition-penalty")) {
+      if (parse_real(value, 1, FLT_MAX, &cfg.repetition))
+        return usage_exit("invalid --repetition-penalty");
     } else if (!strcmp(a, "--decision-device")) {
       if (strcmp(value, "metal") && strcmp(value, "cpu"))
         return usage_exit("expected --decision-device metal|cpu");

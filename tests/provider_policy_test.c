@@ -73,6 +73,9 @@ int main(void) {
          !strcmp(g4->media_label, "media blocks"));
   assert(g4->think_temp == 1.0f && g4->think_top_p == 0.95f &&
          g4->think_top_k == 64u);
+  // Only LFM3's checkpoint asks for a repetition penalty.
+  assert(qd_provider_policy_for_arch(QD_ARCH_LFM3)->repetition == 1.1f &&
+         !g4->repetition && !q35->repetition && !q4->repetition);
 
   // Mistral 5's engine is text only: copied drafts but no MTP, tuning or
   // NVFP4; effort names go through the server's mapping (medium -> high,

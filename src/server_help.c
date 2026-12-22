@@ -24,6 +24,7 @@ static const help_line k_help[] = {
     {"Replies", NULL},
     {"--temperature T, --top-p P", "Sampling for requests that leave it out"},
     {"--top-k K, --presence-penalty X", "Sampling for requests that leave it out"},
+    {"--repetition-penalty X", "Discourage repeats (1 for off; not Qwen4 or Inkling)"},
     {"--adaptive-reasoning", "Reason less on simple, routine requests (Qwen4)"},
     {"--step-reasoning", "The same for each tool step, and stop loops sooner"},
     {"--strict-model", "Reject unknown model names"},

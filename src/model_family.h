@@ -38,6 +38,7 @@ enum {
   QD_CAP_NVFP4 = 16u, QD_CAP_COPIES = 32u, QD_CAP_MTP = 64u, QD_CAP_DFLASH = 128u,
   QD_CAP_DSPARK = 256u, QD_CAP_IMAGE = 512u, QD_CAP_AUDIO = 1024u,
   QD_CAP_VIDEO = 2048u, QD_CAP_TOOLS = 4096u,
+  QD_CAP_REPETITION = 16384u, // applies qd_engine_sampling.repetition
   QD_CAP_LOOP_DEPTH = 8192u // accepts --loop-depth (an ACE loop sidecar)
 };
 

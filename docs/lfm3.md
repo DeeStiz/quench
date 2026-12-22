@@ -56,7 +56,18 @@ Some shared parts grew a parameter: `q35_rope` can take the frequencies of a wid
 
 **Limits.** KV is BF16 only and there is no disk prefix cache. Images are scaled to at most 512 merged patches, as for the other families, where the model itself accepts up to 16,384. Video is not supported. Requests with images do not reuse earlier conversations.
 
-**Chat.** The two exports ship slightly different templates (the 4-bit one trims system, user and system-like text); Quench reads which one is present. The model thinks by default and `reasoning_effort: "none"` turns that off. Earlier reasoning is dropped from the prompt, as in the template. Sampling defaults are the checkpoint's temperature 0.1 and top-k 50. Its repetition penalty of 1.1 is not applied.
+**Chat.** The two exports ship slightly different templates (the 4-bit one trims system, user and system-like text); Quench reads which one is present. The model thinks by default and `reasoning_effort: "none"` turns that off. Earlier reasoning is dropped from the prompt, as in the template. Sampling defaults are the checkpoint's: temperature 0.1, top-k 50 and a repetition penalty of 1.1.
+
+**Long reasoning.** Without the penalty the 4-bit model can reason about a coding request until it runs out of tokens, in Quench and in mlx-vlm alike. The model card does not recommend it for coding. Four coding prompts with thinking on, drafting on and a limit of 12,000 new tokens (December 22, 2026, 48 GiB M5 Max):
+
+| Model | Penalty | Unfinished | New tokens | Tokens per second |
+| --- | ---: | ---: | ---: | ---: |
+| 4-bit | none | 5 of 16 | 118,496 | 338 |
+| 4-bit | 1.1 | 1 of 16 | 83,236 | 310 |
+| BF16 | none | 1 of 8 | 37,622 | 246 |
+| BF16 | 1.1 | 0 of 8 | 21,161 | 208 |
+
+The penalty makes a loop less likely but does not rule it out. Set `max_tokens`, or turn thinking off with `reasoning_effort: "none"`. Drafted steps are slower with the penalty because the draft does not know about it and fewer proposals are accepted. The [speeds](#speed) below were measured without it.
 
 ## Speed
 
