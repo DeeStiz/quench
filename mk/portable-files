@@ -94,6 +94,9 @@ src/qwen35_forward.c
 src/qwen35_forward.h
 src/qwen35_step.c
 src/qwen35_step.h
+src/gemma4_step.c
+src/gemma4_step.h
+src/gemma4_step.metal
 src/inkling2_graph.c
 src/inkling2_graph.h
 src/inkling2_park.h
@@ -252,6 +255,7 @@ mk/provider_policy.mk
 mk/parking.mk
 mk/inkling2.mk
 mk/gemma4.mk
+mk/gemma4_step.mk
 mk/nemotron_h.mk
 mk/http_body.mk
 mk/draft-config.mk
@@ -266,6 +270,7 @@ tests/inkling2_config_test.c
 tests/inkling2_park_test.c
 tests/gemma4_config_test.c
 tests/gemma4_park_test.c
+tests/gemma4_step_graph_test.c
 tests/nemotron_h_park_test.c
 tests/qwen35_park_test.c
 tests/http_body_test.c
