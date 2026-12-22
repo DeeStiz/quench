@@ -28,6 +28,8 @@ Additional tuning, path and diagnostic flags accepted by `quench-generate`: `--o
 
 `--kv-cache bf16` is the default. Qwen4, Inkling and Nemotron-H also accept `--kv-cache nvfp4`; Qwen3.5 accepts `--kv-cache nvfp4` opt-in for full-attention layers with `head_dim 256` (copies off). On Qwen4, `QUENCH_KV_CACHE=nvfp4` supplies the command-line default when the option is omitted. An explicit `--kv-cache bf16` wins. C callers set `kv_cache_q4` directly. `--masked-attention` selects the reference plan and skips the NVFP4 path. Do not use that flag to benchmark compressed KV.
 
+`--prefill auto|bf16|int8` sets the [prompt precision](int8-prefill.md) for Muse Glimmer; `bf16` is the default. The result's `prefill` field names the one that ran.
+
 ## Run
 
 Build from the repository root. Run the short Qwen4 prompt “ the capital of Japan” only in an [approved GPU window](../AGENTS.md).

@@ -299,8 +299,8 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < tokens; ++i)
     printf("%s%u", i ? ", " : "", out[i]);
   printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
-         "\"mtp_depth\": %u, ",
-         count, o.chunk, r.chunks,
+         "\"prefill\": \"%s\", \"mtp_depth\": %u, ",
+         count, o.chunk, r.chunks, qd_engine_prefill(e),
          o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
                       : o.depth);
   int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);

@@ -69,6 +69,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
 | `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
 | `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 takes NVFP4 only as the primary or when named (`NAME=nvfp4`). A server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 with NVFP4 decodes without copies. Gemma 4 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
+| `--prefill [NAME=]auto\|bf16\|int8` | bf16 | [Prompt precision](int8-prefill.md) for Muse Glimmer. `int8` rounds the inputs of prompt projections to 8 bits, which an M5 multiplies faster. `auto` does so on an M5 or newer with macOS 27 and keeps BF16 elsewhere. The log's `serving` line names the precision in use |
 | `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see [Sampling](#sampling) | Sampling for requests that leave it out |
 | `--repetition-penalty X` | 1.1 for LFM3, else off | [Repetition penalty](#repetition-penalty) for requests that leave it out; 1 turns it off |
 | `--metallib PATH` | beside the executable | Metal library |
