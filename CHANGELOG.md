@@ -55,6 +55,7 @@ Qwen4 with DFlash2 writes 4.5% faster on average over 16 prompts. The two prompt
 - A fixed seed can give a different reply than in 0.1.1 on Qwen4 with DFlash2 and on Muse Glimmer. On Glimmer, `--dflash-max-rows 5` matches plain decoding exactly.
 - LFM3 and Inkling-2 split a few words into tokens differently, because the rules now come from the model's own `tokenizer.json`. A file with rules that Quench does not know is refused. ([#43](https://github.com/DeeStiz/quench/pull/43))
 - A `response_format` that asks for JSON, and a `tool_choice` that forces a tool, return error 400. Earlier versions ignored them. A `top_p` of 0 now means greedy. ([#40](https://github.com/DeeStiz/quench/pull/40))
+- `quench tune` now runs on every supported GPU, not only the M5. If you have an M1 to M4, [please test it](docs/testing-other-macs.md). ([#48](https://github.com/DeeStiz/quench/pull/48))
 - After a wrong option, `quench-server` and `quench-generate` point to `--help` instead of printing every option.
 
 ### Fixed
