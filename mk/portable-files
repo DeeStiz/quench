@@ -304,6 +304,16 @@ src/server_cli.c
 src/generate_main.c
 src/tune_main.c
 src/tune_device.m
+src/server_internal.h
+src/server_catalog.h
+src/server_embed.h
+src/server_lanes.h
+src/server_media.h
+src/decision.h
+src/embed.h
+src/image_engine.h
+src/vision_input.h
+src/voice_engine.h
 mk/cli.mk
 tests/cli_test.py
 tests/options_doc_test.py
