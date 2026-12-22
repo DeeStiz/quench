@@ -122,6 +122,16 @@ class ManifestLintTest(unittest.TestCase):
             "C/H files synced for portable-test #include headers missing from mk/portable-files",
         )
 
+    def test_one_file_decides_which_web_pages_read_answers(self):
+        """An endpoint that writes its own response head adds connection.cors to it."""
+        for path in sorted((REPO / "src").glob("*.[chm]")):
+            if path.name != "server_http.c":
+                self.assertNotIn(
+                    "Access-Control-",
+                    path.read_text(errors="replace"),
+                    f"{path.relative_to(REPO)}: send connection.cors (src/server_http.h) instead",
+                )
+
     def test_portable_test_goals_in_cpu_goals(self):
         cpu_goals = {
             ln.strip()

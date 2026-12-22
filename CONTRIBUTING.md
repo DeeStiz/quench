@@ -95,7 +95,7 @@ Open an issue describing:
 - Exact command line, model family and quantization, and whether Metal validation was enabled (`--metallib` or `metal41` if applicable).
 - Relevant log output (with API keys, local paths, and personal tokens removed).
 
-For security disclosures, avoid posting live exploits or credentials in public issues.
+Report security problems privately, as [SECURITY.md](SECURITY.md) describes, not in a public issue.
 
 ## License
 

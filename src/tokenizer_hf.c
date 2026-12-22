@@ -46,6 +46,11 @@ static int gemma_layout(json_t *root) {
          json_is_false(json_object_get(split, "invert"));
 }
 
+// 1 for an integer the loader can index its tables with.
+static int is_token_id(const json_t *v) {
+  return json_is_integer(v) && json_integer_value(v) >= 0 && json_integer_value(v) < QT_MAX_VOCAB;
+}
+
 static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *error,
                      size_t size);
 
@@ -105,7 +110,10 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
   json_t *val;
   json_object_foreach(json_object_get(config, "added_tokens_decoder"), key, val) {
     json_t *a = json_deep_copy(val);
-    bad |= !a || json_object_set_new(a, "id", json_integer(strtoll(key, NULL, 10))) ||
+    char *end;
+    long long id = strtoll(key, &end, 10);
+    // load_root refuses -1 as it does any other ID out of range.
+    bad |= !a || json_object_set_new(a, "id", json_integer(*key && !*end ? id : -1)) ||
            json_array_append_new(added, a);
   }
   json_decref(config);
@@ -153,15 +161,26 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
   json_t *vocab = json_is_object(model) ? json_object_get(model, "vocab") : NULL;
   json_t *merges = json_is_object(model) ? json_object_get(model, "merges") : NULL;
   json_t *added = json_object_get(root, "added_tokens");
-  if (!json_is_object(vocab) || !json_is_array(merges)) {
+  if (!json_object_size(vocab) || !json_is_array(merges)) {
     json_decref(root);
     return qt_fail(error, size, "%s: expected BPE model.vocab and model.merges", path);
   }
+  size_t n_added = json_is_array(added) ? json_array_size(added) : 0;
 
+  // Check every ID once: they size and index the tables below.
+  int ids_ok = 1;
   uint32_t max_id = 0, base_max = 0;
   size_t pool_need = 0;
   const char *key;
   json_t *val;
+  json_object_foreach(vocab, key, val) ids_ok &= is_token_id(val);
+  for (size_t i = 0; i < n_added; ++i)
+    ids_ok &= is_token_id(json_object_get(json_array_get(added, i), "id"));
+  if (!ids_ok) {
+    json_decref(root);
+    return qt_fail(error, size, "%s: a token ID is not an integer from 0 to %d", path,
+                   QT_MAX_VOCAB - 1);
+  }
   json_object_foreach(vocab, key, val) {
     uint32_t id = (uint32_t)json_integer_value(val);
     if (id >= base_max)
@@ -169,7 +188,6 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
     pool_need += strlen(key);
   }
   max_id = base_max;
-  size_t n_added = json_is_array(added) ? json_array_size(added) : 0;
   for (size_t i = 0; i < n_added; ++i) {
     json_t *a = json_array_get(added, i);
     uint32_t id = (uint32_t)json_integer_value(json_object_get(a, "id"));
@@ -189,9 +207,11 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
     return qt_fail(error, size, "%s: unsupported Gemma 4 BPE layout", path);
   }
   int nfc = gemma ? QT_HF_NFC_NONE : hf_nfc_mode(root);
-  if (nfc < 0 || n_added >= (1u << QT_TABLE_BITS)) {
+  size_t n_merges = json_array_size(merges);
+  if (nfc < 0 || n_added >= (1u << QT_TABLE_BITS) || n_merges > QT_MAX_MERGES) {
     json_decref(root);
-    return qt_fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens", path);
+    return qt_fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens or merges",
+                   path);
   }
   t->hf_nfc = nfc == QT_HF_NFC_LETTERS ? QT_HF_NFC_LETTERS : nfc == QT_HF_NFC_MARKS ? QT_HF_NFC_MARKS : QT_HF_NFC_NONE;
   t->ignore_merges = ((qt_quirks(t) & (QD_TOK_NEMOTRON_H | QD_TOK_IGNORE_MERGES |
@@ -199,8 +219,8 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
                       json_is_true(json_object_get(model, "ignore_merges"));
   t->base = base_max;
   t->vocab = max_id;
-  t->mask = (1u << QT_TABLE_BITS) - 1;
-  t->merge_mask = (1u << QT_MERGE_BITS) - 1;
+  t->mask = qt_table_mask(t->base, QT_TABLE_BITS);
+  t->merge_mask = qt_table_mask(n_merges, QT_MERGE_BITS);
   t->offsets = calloc((size_t)t->vocab + 1, sizeof *t->offsets);
   t->pool = malloc(pool_need + 64);
   t->table = calloc((size_t)t->mask + 1, sizeof *t->table);
@@ -335,7 +355,6 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
   }
 
   // Build (left_id, right_id) -> (merge_rank, merged_id) hash table.
-  size_t n_merges = json_array_size(merges);
   uint8_t dec_l[512], dec_r[512], dec_both[1024];
   for (size_t m = 0; m < n_merges; ++m) {
     json_t *entry = json_array_get(merges, m);
@@ -605,79 +624,29 @@ static inline const qt_hf_merge *lookup_merge(const qt_tokenizer *t, uint32_t l,
   }
 }
 
-int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n,
-                    qt_ids *out) {
-  if (!n)
-    return 0;
-  if (t->ignore_merges) {
-    uint32_t whole = qt_rank(t, p, n);
-    if (whole != QT_NO_RANK)
-      return qt_ids_push(out, whole);
-  }
-  uint32_t stack[128];
-  uint32_t *ids = n <= 128 ? stack : malloc(n * sizeof *ids);
-  if (!ids)
-    return -1;
-  size_t count = n;
-  for (size_t i = 0; i < n; ++i)
-    ids[i] = t->byte_id[p[i]];
-  while (count > 1) {
-    uint32_t best_rank = QT_NO_RANK, best_merged = QT_NO_RANK;
-    size_t best_i = 0;
-    for (size_t i = 0; i + 1 < count; ++i) {
-      const qt_hf_merge *m = lookup_merge(t, ids[i], ids[i + 1]);
-      if (m && m->rank < best_rank) {
-        best_rank = m->rank;
-        best_merged = m->merged;
-        best_i = i;
-      }
-    }
-    if (best_rank == QT_NO_RANK)
-      break;
-    // Merge all non-overlapping adjacent occurrences of the winning pair left-to-right.
-    uint32_t l = ids[best_i], r = ids[best_i + 1];
-    size_t w = 0;
-    for (size_t i = 0; i < count;) {
-      if (i + 1 < count && ids[i] == l && ids[i + 1] == r) {
-        ids[w++] = best_merged;
-        i += 2;
-      } else {
-        ids[w++] = ids[i++];
-      }
-    }
-    count = w;
-  }
-  int status = 0;
-  for (size_t i = 0; i < count && !status; ++i)
-    status = qt_ids_push(out, ids[i]);
-  if (ids != stack)
-    free(ids);
-  return status;
-}
-
-// Gemma BPE starts with Unicode scalars, normalizes spaces to U+2581
-// and falls back to bytes only for missing scalars. No word boundaries.
-// Keep a min-heap of candidate pairs, breaking ties by the left position.
+// Byte-pair merging in the reference library's order: always the pair of the
+// lowest rank, the leftmost of equals. Symbols are a linked list and the
+// candidate pairs a min-heap, so time grows with n log n.
 typedef struct {
   uint32_t id, prev, next;
-} gemma_symbol;
+} bpe_symbol;
 typedef struct {
   uint32_t pos;
   const qt_hf_merge *m;
-} gemma_pair;
+} bpe_pair;
 
-static int earlier(gemma_pair a, gemma_pair b) {
+static int earlier(bpe_pair a, bpe_pair b) {
   return a.m->rank == b.m->rank ? a.pos < b.pos : a.m->rank < b.m->rank;
 }
 
-static void offer_pair(const qt_tokenizer *t, gemma_symbol *s, uint32_t i,
-                       gemma_pair *heap, size_t *count) {
+static void offer_pair(const qt_tokenizer *t, bpe_symbol *s, uint32_t i,
+                       bpe_pair *heap, size_t *count) {
   if (i == QT_NO_RANK || s[i].next == QT_NO_RANK)
     return;
   const qt_hf_merge *m = lookup_merge(t, s[i].id, s[s[i].next].id);
   if (!m)
     return;
-  gemma_pair pair = {i, m};
+  bpe_pair pair = {i, m};
   size_t j = ++*count;
   while (j > 1 && earlier(pair, heap[j / 2])) {
     heap[j] = heap[j / 2];
@@ -686,37 +655,23 @@ static void offer_pair(const qt_tokenizer *t, gemma_symbol *s, uint32_t i,
   heap[j] = pair;
 }
 
-int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
-                     qt_ids *out) {
-  if (!len)
+// Merges s[0..n), whose IDs are set, and appends what is left to out.
+static int merge_symbols(const qt_tokenizer *t, bpe_symbol *s, uint32_t n, qt_ids *out) {
+  if (!n)
     return 0;
-  if (len >= UINT32_MAX)
-    return -1;
-  gemma_symbol *s = malloc(len * sizeof *s);
   // One initial pair per symbol and at most two new pairs per merge.
-  gemma_pair *heap = malloc((3 * len + 1) * sizeof *heap);
-  int status = -1;
-  if (!s || !heap)
-    goto done;
-  uint32_t n = 0;
-  for (size_t i = 0, w; i < len; i += w) {
-    uint32_t c = qt_next_utf8(p, len, i, &w);
-    uint32_t id =
-        c == ' ' ? qt_rank(t, (const uint8_t *)"▁", 3) : qt_rank(t, p + i, w);
-    if (id != QT_NO_RANK)
-      s[n++].id = id;
-    else
-      for (size_t k = 0; k < w; ++k)
-        s[n++].id = t->byte_id[p[i + k]];
-  }
+  bpe_pair *heap = malloc((3 * (size_t)n + 1) * sizeof *heap);
+  if (!heap)
+    return -1;
   size_t count = 0;
   for (uint32_t i = 0; i < n; ++i) {
     s[i].prev = i ? i - 1 : QT_NO_RANK;
     s[i].next = i + 1 < n ? i + 1 : QT_NO_RANK;
-    offer_pair(t, s, i, heap, &count);
   }
+  for (uint32_t i = 0; i < n; ++i)
+    offer_pair(t, s, i, heap, &count);
   while (count) {
-    gemma_pair a = heap[1], last = heap[count--];
+    bpe_pair a = heap[1], last = heap[count--];
     size_t j = 1;
     while (2 * j <= count) {
       size_t child = 2 * j;
@@ -739,12 +694,96 @@ int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
     offer_pair(t, s, s[i].prev, heap, &count);
     offer_pair(t, s, i, heap, &count);
   }
-  for (uint32_t i = 0; i != QT_NO_RANK; i = s[i].next)
-    if (qt_ids_push(out, s[i].id))
-      goto done;
-  status = 0;
-done:
   free(heap);
+  int status = 0;
+  for (uint32_t i = 0; i != QT_NO_RANK && !status; i = s[i].next)
+    status = qt_ids_push(out, s[i].id);
+  return status;
+}
+
+// The same order for a piece short enough to scan for its best pair.
+static int merge_short(const qt_tokenizer *t, uint32_t *ids, size_t count, qt_ids *out) {
+  const qt_hf_merge *pairs[QT_SHORT_PIECE]; // pairs[i] joins ids[i] and ids[i + 1]
+  for (size_t i = 0; i + 1 < count; ++i)
+    pairs[i] = lookup_merge(t, ids[i], ids[i + 1]);
+  for (;;) {
+    const qt_hf_merge *best = NULL;
+    size_t at = 0;
+    for (size_t i = 0; i + 1 < count; ++i)
+      if (pairs[i] && (!best || pairs[i]->rank < best->rank))
+        best = pairs[at = i];
+    if (!best)
+      break;
+    ids[at] = best->merged;
+    --count;
+    memmove(ids + at + 1, ids + at + 2, (count - at - 1) * sizeof *ids);
+    if (at + 1 < count) {
+      memmove(pairs + at + 1, pairs + at + 2, (count - at - 2) * sizeof *pairs);
+      pairs[at] = lookup_merge(t, ids[at], ids[at + 1]);
+    }
+    if (at)
+      pairs[at - 1] = lookup_merge(t, ids[at - 1], ids[at]);
+  }
+  int status = 0;
+  for (size_t i = 0; i < count && !status; ++i)
+    status = qt_ids_push(out, ids[i]);
+  return status;
+}
+
+int qt_merge_hf(const qt_tokenizer *t, const uint8_t *p, size_t n,
+                    qt_ids *out) {
+  if (!n)
+    return 0;
+  if (n >= UINT32_MAX)
+    return -1;
+  if (t->ignore_merges) {
+    uint32_t whole = qt_rank(t, p, n);
+    if (whole != QT_NO_RANK)
+      return qt_ids_push(out, whole);
+  }
+  // A byte the vocabulary lacks is left out, as in the reference library.
+  uint32_t count = 0;
+  if (n <= QT_SHORT_PIECE) {
+    uint32_t ids[QT_SHORT_PIECE];
+    for (size_t i = 0; i < n; ++i)
+      if (t->byte_id[p[i]] != QT_NO_RANK)
+        ids[count++] = t->byte_id[p[i]];
+    return merge_short(t, ids, count, out);
+  }
+  bpe_symbol *s = malloc(n * sizeof *s);
+  if (!s)
+    return -1;
+  for (size_t i = 0; i < n; ++i)
+    if (t->byte_id[p[i]] != QT_NO_RANK)
+      s[count++].id = t->byte_id[p[i]];
+  int status = merge_symbols(t, s, count, out);
+  free(s);
+  return status;
+}
+
+// Gemma BPE starts with Unicode scalars, normalizes spaces to U+2581
+// and falls back to bytes only for missing scalars. No word boundaries.
+int qt_gemma_bpe(const qt_tokenizer *t, const uint8_t *p, size_t len,
+                     qt_ids *out) {
+  if (!len)
+    return 0;
+  if (len >= UINT32_MAX)
+    return -1;
+  bpe_symbol *s = malloc(len * sizeof *s);
+  if (!s)
+    return -1;
+  uint32_t n = 0;
+  for (size_t i = 0, w; i < len; i += w) {
+    uint32_t c = qt_next_utf8(p, len, i, &w);
+    uint32_t id =
+        c == ' ' ? qt_rank(t, (const uint8_t *)"▁", 3) : qt_rank(t, p + i, w);
+    if (id != QT_NO_RANK)
+      s[n++].id = id;
+    else
+      for (size_t k = 0; k < w; ++k)
+        s[n++].id = t->byte_id[p[i + k]];
+  }
+  int status = merge_symbols(t, s, n, out);
   free(s);
   return status;
 }
