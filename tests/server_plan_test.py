@@ -103,8 +103,12 @@ class ServerPlan(unittest.TestCase):
         plain = cli(glimmer, *mac)["scratch"]
         self.assertEqual(cli(glimmer, "--prefill", "bf16", *mac)["scratch"], plain)
         self.assertGreater(cli(glimmer, "--prefill", "int8", *mac)["scratch"], plain)
-        # An alternate without the kernels plans and runs as it did.
-        self.assertEqual(cli(self.q35, "--prefill", "int8", *mac), cli(self.q35, *mac))
+        # The planner refuses a family without the kernels. The server clears a
+        # server-wide choice before it plans one (test_prefill_needs_the_kernels).
+        plan = cli(self.q35, "--prefill", "int8", *mac)
+        self.assertNotIn("scratch", plan)
+        self.assertIn("no 8-bit prompt processing", json.dumps(plan))
+        self.assertEqual(cli(self.q35, "--prefill", "bf16", *mac), cli(self.q35, *mac))
 
     def test_explicit_capacity_that_cannot_fit(self):
         mac = ("--memory-gib", 4)

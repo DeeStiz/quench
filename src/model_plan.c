@@ -438,6 +438,8 @@ static int resolve(const qd_plan_context *c, const qd_plan_options *o, qd_plan_s
     return fail(error, size, "MTP and DFlash2 are exclusive");
   if (o->kv_nvfp4 == 1 && !(caps & QD_CAP_NVFP4))
     return fail(error, size, "%s requires --kv-cache bf16", name);
+  if (o->prefill == QD_PREFILL_INT8 && !(caps & QD_CAP_INT8_PREFILL))
+    return fail(error, size, "%s has no 8-bit prompt processing (use --prefill bf16)", name);
   const qd_plan_requant *q = &o->requant;
   if ((q->expert_bits || q->rest_bits || q->no_vision || q->no_mtp) &&
       c->arch != QD_ARCH_MISTRAL5)

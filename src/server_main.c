@@ -2288,13 +2288,15 @@ int main(int argc, char **argv) {
       } else if (pol->nvfp4_named_only && i && !specified[CACHE_KV][i]) {
         slot->cache.kv_cache_q4 = 0;
       }
-      // An alternate without the kernels ignores the server-wide choice.
-      if ((!i || specified[CACHE_PREFILL][i]) && slot->cache.prefill == QD_PREFILL_INT8 &&
-          !qd_policy_has(pol, QD_CAP_INT8_PREFILL)) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "%s has no 8-bit prompt processing (use --prefill bf16)",
-                 pol->display_name);
-        return usage_exit(msg);
+      if (!qd_policy_has(pol, QD_CAP_INT8_PREFILL)) {
+        if ((!i || specified[CACHE_PREFILL][i]) && slot->cache.prefill == QD_PREFILL_INT8) {
+          char msg[128];
+          snprintf(msg, sizeof msg, "%s has no 8-bit prompt processing (use --prefill bf16)",
+                   pol->display_name);
+          return usage_exit(msg);
+        }
+        // An alternate without the kernels ignores the server-wide choice.
+        slot->cache.prefill = QD_PREFILL_BF16;
       }
     }
     if (pol->supports_tuning && !global_kv && !specified[CACHE_KV][i])
