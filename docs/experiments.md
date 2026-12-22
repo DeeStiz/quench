@@ -325,6 +325,18 @@ Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
 
+## December 22, 2026: split rules from the tokenizer file
+
+A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.
+
+| Tokenizer | Before | Now |
+| --- | --- | --- |
+| LFM3 | 38 of 5,327 lines had wrong tokens. `JavaScript` became two. | 0 of 7,965 |
+| Inkling-2 | 2 of 5,363 lines, because `ignore_merges` was ignored | 0 of 7,997 |
+| The 21 other installed `tokenizer.json` files | Not measured again | 0 of about 8,000 each |
+
+The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.
+
 ## December 22, 2026: speech recognition for clips over 30 s
 
 The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anything in between failed. It now [cuts them at pauses](speech.md#how-long-recordings-are-transcribed). Supertonic 2 spoke a 215-word story, and the voice library built from this change transcribed it on the 48 GiB M5 Max CPU. Each clip ran once in its own process, the story twice with the same text.

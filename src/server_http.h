@@ -60,6 +60,8 @@ void respond(connection *c, int status, const char *type, const char *body,
 void respond_json(connection *c, int status, json_t *body);
 void respond_error(connection *c, int status, const char *type,
                    const char *code, const char *message);
+// A 400 about one field of the request.
+void respond_refusal(connection *c, const char *param, const char *message);
 // The answer to a browser that asks whether a page may send its request.
 void respond_preflight(connection *c);
 

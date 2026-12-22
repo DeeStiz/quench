@@ -29,6 +29,11 @@ build/quench-server-stub: $(OBJ)/tests/server_main_stub.o $(OBJ)/tests/server_st
 server-queue-http-test: build/quench-server-stub
 	$(PYTHON) tests/server_queue_http_test.py build/quench-server-stub
 
+# Forms of reply the server cannot promise get a 400 that names the field.
+.PHONY: reply-form-http-test
+reply-form-http-test: build/quench-server-stub
+	$(PYTHON) tests/reply_form_http_test.py build/quench-server-stub
+
 .PHONY: server-catalog-test
 server-catalog-test: build/quench-server-stub
 	$(PYTHON) tests/server_catalog_test.py build/quench-server-stub
