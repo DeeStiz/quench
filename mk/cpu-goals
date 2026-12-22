@@ -77,6 +77,8 @@ mistral5-tokenizer-test
 mistral5-chat-test
 mistral5-server-test
 mistral5-config-test
+nemochonk-mlx-test
+nemochonk-tokenizer-json-test
 nemochonk-embedding-test
 nemochonk-prefix-test
 nemochonk-gdp-unit-test

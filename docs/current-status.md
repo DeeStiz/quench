@@ -42,6 +42,7 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Models and features
 
 - **Gemma 4.** Extend the [checks](google-models.md) to longer tool conversations and more media. Time copied drafts on and off, sustained generation, and the first tool call on long prompts. 31B Dense has only had its config and kernels tested.
+- **Mistral 5 NemoChonk MLX files.** Run the whole [oQ4e export](nemochonk.md#mlx-files) against mlx-lm on a Mac with 96 GB or more, and measure its speed.
 - **Mistral 5 NemoChonk.** Find a prompt where sparse and dense attention differ enough to check the key selection. Then add the MTP head, then the vision encoder ([steps](nemochonk.md#next-metal)).
 - **Inkling-2.** Compare its logits and greedy IDs with MLX, which has never been recorded.
 - **Muse Glimmer images and video.** Load the vision tower, adapter and projection from shard 4, which stay [unmapped](muse-glimmer.md#checkpoint-format-fractional_q4) today.

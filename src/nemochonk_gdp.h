@@ -57,6 +57,11 @@ typedef struct {
   uint32_t a_log;   // F32 [H]
   uint32_t dt_bias; // F32 [H]
   uint32_t o_norm;  // BF16 [H * Dv]
+  // First row of each input projection. oQ files hold wq, wk, wv and wo_gate
+  // in one matrix and w_decay and w_beta in another.
+  struct {
+    uint32_t wk, wv, wo_gate, w_beta;
+  } row;
 } ncg_weights;
 
 typedef struct {

@@ -27,9 +27,9 @@ Inspection of top-level `config.json` quantization blocks confirmed that recent 
 | Checkpoint | `model_type` | Base quant | Per-module overrides |
 | --- | --- | --- | --- |
 | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | `muse_glimmer` | affine 4-bit g64 | 103 overrides (e.g., `lm_head` 6-bit, `embed_tokens`/selected `o_proj`/`down_proj` 5-bit g64 affine) |
-| `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` | `mistral_large5` | affine 4-bit g64 | 275 overrides (selected `o_proj`, `w1`/`w2`, indexer and routed experts 8-bit g64 affine) |
+| `mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` | `mistral_large5` | affine 4-bit g64 | 275 overrides (every quantized text matrix at 8 bits, and the routed experts in MXFP4, groups of 32) |
 
-Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026. To add them to another adapter:
+Muse Glimmer [runs these files](muse-glimmer.md#mlx-affine-checkpoints) since December 22, 2026, and NemoChonk [opens its oQ4e file](nemochonk.md#mlx-files). To add them to another adapter:
 - Keep one `qd_affine` record per matrix instead of a single `(bits, group_size)` pair. `qd_affine_parse` in [`src/affine_format.h`](../src/affine_format.h) reads `quantization.<module>`, and `qd_affine_words` and `qd_affine_groups` give the shapes to check the tensors against.
 - Take the dispatch from `qd_affine_project`. It covers 4, 5, 6 and 8 bits in groups of 64 with BF16 or F16 scales. Groups of 32 and 128 and 3-bit codes are still refused.
 - Check logits against FP32 and greedy IDs against `mlx_lm`, as [`tests/muse_glimmer_oracle.py`](../tests/muse_glimmer_oracle.py) does.

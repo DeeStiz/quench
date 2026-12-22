@@ -151,18 +151,21 @@ static int need(nk_engine *e, uint32_t *out, const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(name, sizeof name, fmt, ap);
   va_end(ap);
-  qd_bound_tensor key = {.name = name};
+  m5_place at;
+  if (e->conv.mlx && m5_mlx_name(&e->c, name, &at))
+    return EFAIL(e, "no MLX name for %s", name);
+  qd_bound_tensor key = {.name = e->conv.mlx ? at.name : name};
   const qd_bound_tensor *needle = &key;
   const qd_bound_tensor *const *t = bsearch(&needle, e->by_name, qd_weights_count(e->weights),
                                             sizeof *e->by_name, by_tensor_name);
   if (!t)
-    return EFAIL(e, "missing NemoChonk tensor %s", name);
+    return EFAIL(e, "missing NemoChonk tensor %s", key.name);
   *out = (*t)->handle;
   return 0;
 }
 
-// A packed matrix STEM: STEM.weight, .scales and .biases at the quant map's
-// bits and group.
+// A matrix STEM: STEM.weight, .scales and .biases at the quant map's bits and
+// group, or STEM.weight alone in BF16 (bits 0).
 static int need_matrix(nk_engine *e, q35_matrix *m, const char *fmt, ...) {
   char stem[256];
   va_list ap;
@@ -171,10 +174,21 @@ static int need_matrix(nk_engine *e, q35_matrix *m, const char *fmt, ...) {
   va_end(ap);
   const m5_quant *q = m5_converted_matrix(&e->conv, stem);
   if (!q)
-    return EFAIL(e, "%s is not a packed matrix of quench_nemochonk.json", stem);
+    return EFAIL(e, "no format for the matrix %s", stem);
   *m = (q35_matrix){.bits = q->bits, .group = q->group};
-  return need(e, &m->weight, "%s.weight", stem) || need(e, &m->scales, "%s.scales", stem) ||
-         need(e, &m->biases, "%s.biases", stem);
+  return need(e, &m->weight, "%s.weight", stem) ||
+         (q->bits &&
+          (need(e, &m->scales, "%s.scales", stem) || need(e, &m->biases, "%s.biases", stem)));
+}
+
+// The first row of STEM in the matrix that holds it.
+static uint32_t first_row(const nk_engine *e, uint32_t layer, const char *stem) {
+  char name[256];
+  m5_place at = {0};
+  snprintf(name, sizeof name, "layers.%u.%s", layer, stem);
+  if (e->conv.mlx)
+    m5_mlx_name(&e->c, name, &at);
+  return at.row;
 }
 
 static int bind_connection(nk_engine *e, ncr_connection *c, uint32_t layer,
@@ -214,6 +228,10 @@ static int bind_roles(nk_engine *e) {
           V(w->conv_w, "attention.conv_w") || V(w->a_log, "attention.decay.A_log") ||
           V(w->dt_bias, "attention.decay.dt_bias") || V(w->o_norm, "attention.o_norm.weight"))
         return -1;
+      w->row.wk = first_row(e, N, "attention.wk");
+      w->row.wv = first_row(e, N, "attention.wv");
+      w->row.wo_gate = first_row(e, N, "attention.wo_gate");
+      w->row.w_beta = first_row(e, N, "attention.w_beta");
     } else {
       nca_weights *w = &B->attn;
       if (M(w->wq, "attention.wq") || M(w->wk, "attention.wk") || M(w->wv, "attention.wv") ||
@@ -224,6 +242,8 @@ static int bind_roles(nk_engine *e) {
           V(w->k_norm_w, "attention.indexer.k_norm.weight") ||
           V(w->k_norm_b, "attention.indexer.k_norm.bias"))
         return -1;
+      w->wk_row = first_row(e, N, "attention.wk");
+      w->wv_row = first_row(e, N, "attention.wv");
     }
 #undef M
 #undef V
@@ -244,8 +264,13 @@ static int bind_roles(nk_engine *e) {
         M(w->shared_w1, "shared_experts.w1") || M(w->shared_w2, "shared_experts.w2") ||
         V(w->latent_norm, "routed_expert_norm.weight") ||
         V(w->sc_read, "shortcut_moe_reader.read_logit") ||
-        V(w->sc_norm, "shortcut_moe_pre_norm.weight") || V(w->table, "experts.table") ||
-        V(w->codes, "experts.codes") || V(w->scales, "experts.scales"))
+        V(w->sc_norm, "shortcut_moe_pre_norm.weight"))
+      return -1;
+    if (e->conv.mlx ? V(w->up_codes, "experts.w1.weight") || V(w->up_scales, "experts.w1.scales") ||
+                          V(w->down_codes, "experts.w2.weight") ||
+                          V(w->down_scales, "experts.w2.scales")
+                    : V(w->table, "experts.table") || V(w->codes, "experts.codes") ||
+                          V(w->scales, "experts.scales"))
       return -1;
     // ncr_emit_block passes the FFN connection's reader in their place.
     w->ffn_read = w->ffn_norm = 0;
@@ -1120,10 +1145,11 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
          "drafts need batched verification (use --mtp 0 or --copy-drafts)");
     return NULL;
   }
-  if (!m5_is_converted(directory)) {
+  if (!m5_is_packed(directory)) {
     fail(error, error_size,
-         "%s: the NemoChonk engine runs converted checkpoints only; convert it with "
-         "tools/nemochonk_convert.py (docs/nemochonk.md#converted-checkpoint)",
+         "%s: the NemoChonk engine does not run Mistral's consolidated files; convert them with "
+         "tools/nemochonk_convert.py (docs/nemochonk.md#converted-checkpoint) or use the oQ4e "
+         "MLX file",
          directory);
     return NULL;
   }
@@ -1157,10 +1183,11 @@ static qd_adapter *nk_open(const char *directory, const char *metallib,
 
   // Configuration, metadata and every tensor from the headers, before Metal.
   m5_manifest manifest;
-  int st = m5_config_load(directory, &e->c, e->f.error, sizeof e->f.error) ||
-           m5_converted_load(directory, &e->c, &e->conv, e->f.error, sizeof e->f.error);
+  int st = m5_config_load(directory, &e->c, e->f.error, sizeof e->f.error);
   if (!st && !(e->ck = qd_checkpoint_open(directory, e->f.error, sizeof e->f.error)))
     st = -1;
+  if (!st)
+    st = m5_converted_load(directory, &e->c, e->ck, &e->conv, e->f.error, sizeof e->f.error);
   if (!st)
     st = m5_check_converted(&e->c, &e->conv, e->ck, &manifest, e->f.error, sizeof e->f.error);
   if (!st) {

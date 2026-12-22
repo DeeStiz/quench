@@ -485,9 +485,9 @@ int quench_check_main(int argc, char **argv) {
   uint32_t fits = qd_plan_max_capacity(c, &any, &hw, QD_FIT_YES);
   uint32_t tight = qd_plan_max_capacity(c, &any, &hw, QD_FIT_TIGHT);
   int m5 = p.arch == QD_ARCH_MISTRAL5;
-  // A converted checkpoint runs as stored; the variants table plans the
+  // A packed checkpoint runs as stored; the variants table plans the
   // consolidated preview's requantisations.
-  int m5_variants = m5 && !m5_is_converted(dir);
+  int m5_variants = m5 && !m5_is_packed(dir);
   if (json) {
     json_t *variants = m5_variants ? mistral5_variants(c, &o, &hw, 1) : NULL;
     print_json(dir, &p, fit, &gpu, fits, tight, &hw, &o, variants);
@@ -509,8 +509,8 @@ int quench_check_main(int argc, char **argv) {
       printf("  The engine runs converted checkpoints only (tools/nemochonk_convert.py,\n"
              "  docs/nemochonk.md). This plan of the original is an uncalibrated estimate.\n");
     else if (m5)
-      printf("  Converted checkpoint, planned as the engine binds it: text only, the MTP\n"
-             "  head not counted (docs/nemochonk.md#engine).\n");
+      printf("  Planned as the engine binds this checkpoint: text only, the MTP head not\n"
+             "  counted (docs/nemochonk.md#engine).\n");
     describe_hardware(&hw);
     print_plan(&p);
     if (o.prompt)

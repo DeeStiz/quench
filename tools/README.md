@@ -13,6 +13,7 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 - `check_accuracy.py`, `pin_check.py`, `capture_inputs.py` — Reference output comparison and revision pinning (`make accuracy-test`).
 - `native_generate.py` — Historical Python oracle driver for Qwen4 (`tests/reference/`).
 - `nemochonk_convert.py`, `nemochonk_alloc_*.json`, `nemochonk_chat_calibration.json` — Mistral 5 NemoChonk checkpoint quantizer/converter (`make nemochonk-convert-test`).
+- `nemochonk_mlx_cut.py` — writes NemoChonk's first blocks in the oQ4e MLX layout and compares the engine with the FP32 oracle on them ([checks](../docs/nemochonk.md#checks-of-the-mlx-layout)).
 - `nemochonk_reference.py`, `nemochonk_*_fixture.py`, `nemochonk_quant_study.py`, `nemochonk_expert_layout.{m,metal,py,sh}`, `nemochonk_tap_bisect.py` — NemoChonk PyTorch reference oracle, block fixture generators, and quantization/layout studies (`mk/nemochonk_*.mk`).
 
 ## Non-LLM Media & Voice Packers

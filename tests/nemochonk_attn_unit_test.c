@@ -317,6 +317,29 @@ static void refusals(void) {
                        1) == 0);
 }
 
+// An oQ export's block: q, k and v are one matrix, read from their own rows,
+// and the indexer's projections are BF16.
+static void shared_matrices(void) {
+  nca_weights w = weights;
+  w.wk = w.wv = w.wq;
+  w.wk_row = 4096;
+  w.wv_row = 4352;
+  w.iq = (q35_matrix){22, 0, 0, 0, 0};
+  w.ik = (q35_matrix){25, 0, 0, 0, 0};
+  w.iw = (q35_matrix){28, 0, 0, 0, 0};
+  for (uint32_t rows = 1; rows <= 13; rows += 4) {
+    q35_graph g = graph();
+    CHECK(nca_emit_block(&g, &nemochonk, &w, &scratch, &cache, 1, 2, 0, rows) == 0);
+    CHECK(ops[0].params[3] == 0 && ops[1].params[3] == 4096 && ops[2].params[3] == 4352);
+    for (uint32_t i = 0; i < 3; ++i)
+      CHECK(ops[i].buffers[1] == 10);
+    for (uint32_t i = 0; i < g.count; ++i) {
+      const qd_signature *s = qd_lookup(ops[i].kernel);
+      CHECK(s && s->count == ops[i].count);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s src/nemochonk_attn.metal\n", argv[0]);
@@ -328,6 +351,7 @@ int main(int argc, char **argv) {
   sparse();
   score_bands();
   refusals();
+  shared_matrices();
   if (failures) {
     fprintf(stderr, "nemochonk_attn_unit_test: %d failures\n", failures);
     return 1;

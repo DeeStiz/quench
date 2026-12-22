@@ -342,6 +342,16 @@ Every setting repeated its own IDs in all rounds. Copied drafts changed one repl
 | Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
 | [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
 
+## December 22, 2026: an MLX file for NemoChonk
+
+[`mlx-community/NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp`](nemochonk.md#mlx-files), whose layout was read from its published headers.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Convert the file to the engine's KS-33mg format | Measured on Mistral's release: mean KL 0.181 and top-1 85.3%, against 0.039 and 92.4% for the study's mix nearest to the oQ4e file. It needs a second copy of the model on disk. | Dropped. The engine reads the file directly. |
+| Map its weights in place | None of its text tensors starts on a 16-byte offset. | All 48.8 GiB are copied when the model opens. |
+| Decode MXFP4 to BF16 before the kernels | Exact, but four times the experts' 44.6 GiB. | The kernels read the codes. |
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

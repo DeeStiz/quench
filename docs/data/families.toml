@@ -36,7 +36,7 @@ readme = "12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only); {inp
 [mistral_large5]
 guide = "docs/nemochonk.md"
 build = "mk/nemochonk*.mk, mk/mistral5.mk"
-readme = "Converted KS-33mg checkpoints; {input}; {drafting}; {kv}"
+readme = "Converted KS-33mg or oQ4e MLX checkpoints; {input}; {drafting}; {kv}"
 
 [muse_glimmer]
 guide = "docs/muse-glimmer.md"

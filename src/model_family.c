@@ -99,9 +99,10 @@ static const qd_model_family k_families[] = {
     },
     {
         // Mistral 5 hybrid (NemoChonk Nano 95B-A7B Preview): consolidated
-        // params.json, tekken tokenizer. The engine (src/nemochonk.c) runs
-        // converted checkpoints, text only and without MTP (docs/nemochonk.md),
-        // with live reuse and host-RAM parking.
+        // params.json or an oQ export's config.json, tekken tokenizer. The
+        // engine (src/nemochonk.c) runs converted checkpoints and oQ4e files,
+        // text only and without MTP (docs/nemochonk.md), with live reuse and
+        // host-RAM parking.
         .arch = QD_ARCH_MISTRAL5,
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
@@ -199,7 +200,7 @@ const qd_model_family *qd_family_match_config(const json_t *config) {
     return NULL;
   for (uint32_t i = 0; i < qd_family_count(); ++i) {
     const qd_model_family *f = &k_families[i];
-    for (uint32_t j = 0; !f->consolidated && j < f->match_count; ++j) {
+    for (uint32_t j = 0; j < f->match_count; ++j) {
       const qd_family_match *m = &f->matches[j];
       if (field_matches(m->model_type, mt) &&
           field_matches(m->text_model_type, tmt))
