@@ -48,6 +48,9 @@ int main(void) {
     assert(f->match_count > 0);
     assert(f->capabilities & QD_CAP_CHAT);
     assert(!strcmp(qd_arch_name(f->arch), f->name));
+    assert(f->capabilities & QD_CAP_DFLASH
+               ? f->dflash_min_rows >= 2 && f->dflash_max_rows > f->dflash_min_rows
+               : !f->dflash_min_rows && !f->dflash_max_rows);
     assert(qd_capabilities(f->arch) == f->capabilities);
     const qd_provider_policy *p = qd_provider_policy_for_arch(f->arch);
     assert(!qd_provider_policy_missing(f->arch) && p->arch == f->arch);

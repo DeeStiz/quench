@@ -20,13 +20,13 @@ capacity on your hardware before increasing it. Set `--early-prefix-mark`
 and `--park-gib Muse-Glimmer-1.5-30B-INT4=2` to keep up to 2 GiB of Glimmer
 snapshots in host memory. Leave prefix reuse enabled.
 
-On the M5 Max, start with [DFlash-2](#native-dflash-2) at a five-row cap,
+On the M5 Max, start with [DFlash-2](#native-dflash-2) at its default row limit,
 the [OpenCode hook](#optional-opencode-context-hook), `--compact-opencode-tools`
 and `--defer-opencode-background`. Leave `reasoning_effort` at `xhigh`.
 The cap limits the size of a single verification batch. It has no effect
 on the reasoning budget. To check the active Glimmer entry in
 `GET /v1/models`, look for `quench.active` set to true, `quench.draft_mode`
-set to `dflash2`, `quench.dflash_max_rows` set to 5 and `quench.kv_cache`
+set to `dflash2`, `quench.dflash_max_rows` set to 16 and `quench.kv_cache`
 set to `bf16`.
 
 See [DFlash-2 on the same build](muse-glimmer-performance.md#dflash-2-on-the-same-build)
@@ -56,9 +56,9 @@ DRAFT="$MODEL-assistant"
 build/quench check "$MODEL" --capacity 131072 --chunk 2048 --dflash "$DRAFT" --json
 ```
 
-In a coordinated GPU window, add `--dflash "$DRAFT" --dflash-max-rows 5`
+In a coordinated GPU window, add `--dflash "$DRAFT"`
 to the primary server or fixed-token command. For an alternate registered
-as `glimmer`, use `--alt-dflash "glimmer=$DRAFT" --dflash-max-rows glimmer=5`.
+as `glimmer`, use `--alt-dflash "glimmer=$DRAFT"`.
 Keep BF16 KV and send `reasoning_effort: "xhigh"` as usual. Check
 `quench.draft_mode` on the active model and the server log's accepted and
 proposed counts. Changing models releases the current engine and snapshots.
@@ -81,8 +81,14 @@ outside the map, subsequent proposals use the full head for that request.
 Single-mask predictions always use the full head. Only the assistant
 uses this shortcut. The target always scores all 202,048 IDs.
 
-The target verifies 2–8 rows including the pending token. The row limit
-defaults to 8. The [scheduler](muse-glimmer-performance.md#draft-vocabulary-and-verification-width)
+The target verifies 2–16 rows including the pending token. The row limit
+defaults to 16. Up to five rows use vector kernels that reproduce plain
+decoding exactly. From six rows the projections use the M5 matrix units,
+which cost about the same for 6 or 16 rows but round differently, so a
+sampled reply can part from a plain run at a near-tie
+([measurements](muse-glimmer-performance.md#sixteen-row-verification)).
+Set `--dflash-max-rows 5` when a run must match plain decoding. The
+[scheduler](muse-glimmer-performance.md#sixteen-row-verification)
 uses the estimated probability of reaching each row and the measured
 cost of wider batches. It shortens uncertain proposals, respects the
 remaining output and chunk limits and splits before an attention
@@ -104,9 +110,10 @@ Run `make portable-test` and build the server, `build/chat_cli`,
 `build/stream_cli` and `build/stages.metallib`. In an exclusive GPU window
 use the project interpreter to run the following checks.
 
-- `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 7 8`
-  compares complete outputs and final BF16 logits across greedy, sampled,
-  interrupted, retried, evicted and restored turns. Pass `--reference DIR`
+- `tests/muse_glimmer_draft_gpu.py "$MODEL" "$DRAFT" --widths 2 3 4 5 6 8 12 16`
+  covers greedy, sampled, interrupted, retried, evicted and restored turns.
+  Up to five rows, outputs and final BF16 logits must match plain decoding.
+  Wider blocks follow the plain run's IDs within score and draw limits. Pass `--reference DIR`
   to compare the candidate's plain and assisted paths with a previous
   build's plain decoder using the same prompts and that build's metallib.
 - `tests/muse_glimmer_draft_http.py "$MODEL" "$DRAFT"` switches from a plain
@@ -350,8 +357,8 @@ replay_glimmer() {
     --capacity 131072 --early-mark --compact-tools "$@"
 }
 replay_glimmer > "$OUT/plain1.jsonl"
-replay_glimmer --dflash "$DRAFT" --dflash-max-rows 5 > "$OUT/draft1.jsonl"
-replay_glimmer --dflash "$DRAFT" --dflash-max-rows 5 > "$OUT/draft2.jsonl"
+replay_glimmer --dflash "$DRAFT" > "$OUT/draft1.jsonl"
+replay_glimmer --dflash "$DRAFT" > "$OUT/draft2.jsonl"
 replay_glimmer > "$OUT/plain2.jsonl"
 ```
 

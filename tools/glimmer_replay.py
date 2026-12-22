@@ -73,7 +73,7 @@ def main():
     parser.add_argument("--park", type=int, default=8)
     parser.add_argument("--park-gib", type=int, default=2)
     parser.add_argument("--dflash", type=Path)
-    parser.add_argument("--dflash-max-rows", type=int, choices=range(2, 9))
+    parser.add_argument("--dflash-max-rows", type=int, choices=range(2, 17))
     parser.add_argument("--early-mark", action="store_true")
     parser.add_argument("--compact-tools", action="store_true")
     parser.add_argument("--render-only", action="store_true")

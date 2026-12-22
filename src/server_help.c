@@ -29,7 +29,7 @@ static const help_line k_help[] = {
     {"--strict-model", "Reject unknown model names"},
 
     {"Speed", NULL},
-    {"--dflash-max-rows [NAME=]N", "Tokens checked per draft step (8)"},
+    {"--dflash-max-rows [NAME=]N", "Most tokens checked per draft step"},
     {"--alt-dflash NAME=DIR", "Draft model for an --alt-model"},
     {"--bulk-copy", "Copy long passages faster (Qwen4 with a draft)"},
     {"--no-dspark", "Ignore Inkling's draft sidecar"},

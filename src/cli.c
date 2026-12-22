@@ -406,8 +406,7 @@ static int server_path(char *out, size_t size) {
 }
 
 // Prints what was chosen and appends it to args. Returns the new count.
-static int add_settings(const settings *s, const char **args, int n, int set_rows, char *capacity,
-                        size_t size) {
+static int add_settings(const settings *s, const char **args, int n, char *capacity, size_t size) {
   if (s->draft[0]) {
     fprintf(stderr, "Draft model: %s", base_name(s->draft));
     if (s->others)
@@ -415,11 +414,6 @@ static int add_settings(const settings *s, const char **args, int n, int set_row
     fputc('\n', stderr);
     args[n++] = "--dflash";
     args[n++] = s->draft;
-    // The measured best limit for Glimmer (docs/muse-glimmer.md).
-    if (s->arch == QD_ARCH_MUSE_GLIMMER && set_rows) {
-      args[n++] = "--dflash-max-rows";
-      args[n++] = "5";
-    }
   }
   if (s->capacity) {
     fprintf(stderr, "Context: %u tokens, the most that fits this Mac\n", s->capacity);
@@ -442,14 +436,12 @@ static const char *value_for(const char *value, const char *name) {
 static int serve_main(int argc, char **argv) {
   if (argc < 3)
     return serve_usage(stderr, 2);
-  int want_draft = 1, set_rows = 1, dry = 0;
+  int want_draft = 1, dry = 0;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
       return serve_usage(stdout, 0);
     if (!strcmp(argv[i], "--no-draft"))
       want_draft = 0;
-    if (!strcmp(argv[i], "--dflash-max-rows"))
-      set_rows = 0;
     if (!strcmp(argv[i], "--dry-run"))
       dry = 1;
   }
@@ -499,7 +491,7 @@ static int serve_main(int argc, char **argv) {
   int n = 0;
   args[n++] = server;
   args[n++] = dir;
-  n = add_settings(&s, args, n, set_rows, capacity, sizeof capacity);
+  n = add_settings(&s, args, n, capacity, sizeof capacity);
   for (int i = 3; i < argc; ++i)
     if (strcmp(argv[i], "--no-draft") && strcmp(argv[i], "--dry-run"))
       args[n++] = argv[i];
@@ -696,7 +688,7 @@ static int start_server(const char *dir, const settings *s) {
   args[n++] = dir;
   args[n++] = "--port";
   args[n++] = number;
-  n = add_settings(s, args, n, 1, capacity, sizeof capacity);
+  n = add_settings(s, args, n, capacity, sizeof capacity);
   args[n] = NULL;
   fprintf(stderr, "Loading %s...\n", base_name(dir));
   struct sigaction stop = {.sa_handler = on_signal};

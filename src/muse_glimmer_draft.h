@@ -11,7 +11,8 @@ enum {
   MGDF_LAYERS = 5, MGDF_TAPS = 5, MGDF_H = 6656, MGDF_FF = 19968,
   MGDF_KV = 1024, MGDF_Q = 4096, MGDF_BLOCK = 16, MGDF_WINDOW = 2048,
   MGDF_RANK = 256, MGDF_TOP = 16, MGDF_VOCAB = 202048, MGDF_MASK = 201818,
-  MGDF_CONV = 4 * (MGDF_H / 16), MGDF_MAX_VERIFY = 8,
+  MGDF_CONV = 4 * (MGDF_H / 16), MGDF_MAX_VERIFY = 16,
+  MGDF_TILE = 6, // Rows from which verification uses the matrix units.
   MGDF_MAP_BYTES = (MGDF_VOCAB / 4u) * sizeof(uint32_t)
 };
 
@@ -47,7 +48,7 @@ int mgdf_covered(const uint32_t *groups, uint32_t count, uint32_t token,
 
 // Decide how much of a deterministic proposal to verify. The target has
 // not drawn any tokens for these slots. Index zero is the first proposal.
-uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit);
+uint32_t mgdf_verify_rows(const float *confidence, uint32_t limit, uint32_t position);
 
 typedef uint32_t (*mgdf_resolver)(void *context, const char *key);
 int mgdf_config(const json_t *root, char *error, size_t size);
