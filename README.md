@@ -62,10 +62,9 @@ build/quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 
 ## Highlights
 
-- **Nine native LLM adapters** behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and fixed-token CLI (`build/quench-generate`): **Qwen4** (oQ4, oQ3h/oQ4h trellis, Swift oQ4e, 4-bit text exports), **Inkling-2-Loop**, **Nemotron-H**, **Qwen3.5** (including Dust 9B and Sabi-Noema 1.5), **Gemma 4** (12B Unified, 26B-A4B MoE, 31B Dense), **Mistral 5 NemoChonk**, **Muse Glimmer 1.5** and **LFM3-VL**.
+- **Native LLM adapters** for [these model families](#llm-chat-adapters), behind one OpenAI- and Anthropic-compatible server (`build/quench-server`) and a fixed-token CLI (`build/quench-generate`).
 - **Multi-lane multimodal serving** with dynamic `.dylib` lanes so `quench-server` stays decoupled from MLX, ONNX Runtime, and LiteRT-LM: **FLUX.2 Klein 4B** images (up to 2K + edits), **LTX-2.5** audio-video and I2V, **Supertonic 2** and **Qwen3-ASR 0.6B** on CPU/ONNX, **Qwen3-TTS** Metal voice cloning, **Nemotron Decision** (`/v1/systemone`), and **EmbeddingGemma 2** (`/v1/embeddings` via Core AI).
 - **Preflight memory planning** (`build/quench check MODEL`) inspects checkpoint headers without loading weights and reports hardware verdicts, planned GPU memory, and maximum fitting context.
-- **Native Metal 4 throughput (48 GiB M5 Max):** Up to **286–312 IDs/s** on Qwen4 35B-A3B oQ4 code/reasoning with DFlash2 (**486 IDs/s** on copy-heavy workloads), **11.47 s** cold / **125.7 ms** warm cached time-to-first-fragment at 65,532 prompt IDs, **138 tok/s** on Cascade-3 30B-A3B, and **86 tok/s** (**5,159 tok/s** prefill) on Gemma 4 26B-A4B MoE.
 
 ---
 
@@ -190,7 +189,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 | --- | --- | --- |
 | `build/quench list` / `run` / `serve` | See your models, chat with one, or start the server with suitable settings | [Commands](docs/commands.md) |
 | `build/quench-server` | Multi-lane OpenAI / Anthropic HTTP server (`--gpu-budget-gib`, `/v1/quench/progress/:id`) | [Server](docs/server.md) · [API](docs/server-api.md) |
-| `build/quench-generate` | Deterministic greedy fixed-token CLI across all seven chat adapters | [Fixed-token generation](docs/fixed-token-generation.md) |
+| `build/quench-generate` | Deterministic greedy fixed-token CLI for every chat adapter | [Fixed-token generation](docs/fixed-token-generation.md) |
 | `build/quench check` | Family, capabilities, planned GPU memory, and max fitting context (headers only) | [Memory planning](docs/memory-planning.md) |
 | `build/quench inspect` | Validate checkpoint index, headers, and byte ranges without inference | [Build and run](#build-and-run) |
 | `build/quench hardware` / `tune` | Local GPU measurements, cached Qwen4 profiles, and manual overrides | [Tuning](docs/tuning.md) |
@@ -207,7 +206,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 
 See [supported models](docs/runtime.md#running-a-model) for the canonical compatibility matrix, exact checkpoint layouts, and adapter-specific KV/drafting semantics.
 
-### LLM chat adapters (7 families)
+### LLM chat adapters
 
 | Family | Highlights | Guide |
 | --- | --- | --- |

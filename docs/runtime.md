@@ -8,7 +8,7 @@ This table is the canonical list of what Quench supports today—separate from w
 
 For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Family detection ([`src/model_family.c`](../src/model_family.c)) reads `config.json` (or `params.json` for Mistral consolidated checkpoints) and matches `model_type` names exactly. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
 
-### Chat / LLM adapters (nine families)
+### Chat / LLM adapters
 
 | Adapter | Example checkpoints | Fixed IDs | Chat & modalities | State and drafting |
 | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 | [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4` | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 zero-copy weights, BF16 activations and BF16 KV with 2,048-position sliding windows, exact retries and [bounded parking](muse-glimmer.md#conversation-reuse). Optional [DFlash-2](muse-glimmer.md#native-dflash-2). [Sampled OpenCode comparisons](muse-glimmer-engines.md) |
 | [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, tools, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, BF16 KV with 256-position windows and convolution rings, live reuse and parking, copied drafts, optional [DFlash2](lfm3.md#how-quench-runs-it) |
 
-*Not yet runnable (pure-C23 foundations only, unregistered in `src/model_family.c`):* GGUF v2/v3 header reader and `quench inspect` (`src/gguf.{h,c}`, [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad)), plus `qwen3`/`llama` dense-GQA config/manifest validator and Metal-free graph builder (`src/dense_gqa.{h,c}`, `src/dense_gqa_graph.{h,c}`, [#307](https://github.com/DeeStiz/quench/commit/e5f9a0d8f656ff1179320cf4238ade79f44db571)/#310). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
+*Not yet runnable (pure-C23 foundations only, unregistered in `src/model_family.c`):* GGUF v2/v3 header reader and `quench inspect` (`src/gguf.{h,c}`, [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad)), plus `qwen3`/`llama` dense-GQA config/manifest validator and Metal-free graph builder (`src/dense_gqa.{h,c}`, `src/dense_gqa_graph.{h,c}`, [#307](https://github.com/DeeStiz/quench/commit/e5f9a0d8f656ff1179320cf4238ade79f44db571)/[#310](https://github.com/DeeStiz/quench/commit/72657b92792119d8034f27f76acf266f7a38dc72)). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
 
 ### Non-LLM models and lanes
 
@@ -45,7 +45,7 @@ For [Qwen4 DFlash2](../src/dflash.c), set an integer `mask_token_id` in the voca
 
 ## Modular architecture
 
-All seven LLM providers share the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
+Every LLM provider uses the same layered layout: table-driven server policy, per-provider chat modules behind `qc_chat_ops`, split core/HF tokenizers, per-checkpoint media connectors, a shared Metal 4 runtime, and self-contained `mk/<provider>.mk` build fragments. Non-LLM server lanes (`mk/server_lanes.mk`) sit beside the LLM runtime behind `server_lanes.c` (GPU memory budget coordinator) and `server_media.c` (dynamic dylib loaders and video subprocess runner) so `quench-server` never links `libmlxc`, `libonnxruntime` or `libstable-diffusion`. Standalone modality CLIs reuse the same tokenizer, checkpoint, flow, audio and `stage_session` building blocks.
 
 ```text
                 ┌───────────────────────────────────────────────────────┐

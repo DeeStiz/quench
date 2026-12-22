@@ -51,7 +51,7 @@ Token IDs in, token IDs out, one greedy request at a time. The built-in preset a
 ### `build/quench-server` ([chat server](server.md))
 
 - OpenAI-compatible chat completions with streamed reasoning and text and Qwen4 tool calls.
-- Sampling (temperature, top-p/top-k, min-p, presence penalty, seed, and a [repetition penalty](server.md#repetition-penalty) on five families). The batched GPU top-k path verifies MTP and DFlash2 proposals with rejection sampling and draws copied and bonus rows directly from the target.
+- Sampling (temperature, top-p/top-k, min-p, presence penalty, seed, and, where the family supports it, a [repetition penalty](server.md#repetition-penalty)). The batched GPU top-k path verifies MTP and DFlash2 proposals with rejection sampling and draws copied and bonus rows directly from the target.
 - A guard that closes reasoning stuck restating itself.
 - A C tokenizer and chat renderer that match the checkpoint's own.
 - Prefix reuse across turns.
