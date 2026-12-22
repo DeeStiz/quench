@@ -43,10 +43,19 @@ MARKS = [
 
 # Templates are code from the internet: each of these has to end soon.
 LONG = "x" * 1_000_000
+WIDE = {f"key{i}": i for i in range(20_000)}
 LIMITS = [
     ("{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}", "nests too deeply"),
+    ("{% for i in range(99999) %}{% if wide == wider %}{% endif %}{% endfor %}", "takes too long"),
+    ("{% set s = ' ' * 1000000 %}{% for i in range(99999) %}{% set x = s|int %}{% endfor %}",
+     "takes too long"),
+    ("{% set s = 'a' * 1000000 %}{% set x = range(99999)|map(attribute=s)|list %}",
+     "takes too long"),
+    ("".join(f"{{% set a{i} = 1 %}}" for i in range(20000)) + "{% for i in range(99999) %}"
+     "{% if a0 and a19999 %}{% endif %}{% endfor %}", "takes too long"),
     ("{{ ('a' * 1000000)|trim(('b' * 1000000) ~ 'a') }}", "takes too long"),
-    *(("{% set s = 'a' * 1000000 %}{% set p = 'a' * 500000 ~ 'b' %}{{ " + use + " }}", "takes too long")
+    *(("{% set s = 'a' * 1000000 %}{% set p = 'a' * 500000 ~ 'b' %}{{ " + use + " }}",
+       "takes too long")
       for use in ("s.find(p)", "p in s", "s|replace(p, '')", "s.split(p)")),
     ("{{ " + "(" * 5000 + "1" + ")" * 5000 + " }}", "nest too deeply"),
     ("{{ 1" + " + 1" * 50000 + " }}", "nests too deeply"),
@@ -104,7 +113,7 @@ def check_stored(cli):
             failures.append((template, want, answer))
     for template, want in LIMITS:
         start = time.monotonic()
-        [answer] = run(cli, [{"template": template, "data": {"long": LONG}}], timeout=60)
+        [answer] = run(cli, [{"template": template, "data": {"long": LONG, "wide": WIDE, "wider": dict(WIDE)}}], timeout=60)
         if want not in (reason(answer) or ""):
             failures.append((template[:200], want, str(answer)[:300]))
         elif time.monotonic() - start > 10:

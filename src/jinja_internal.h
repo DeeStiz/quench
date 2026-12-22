@@ -276,7 +276,7 @@ void qj_append(qj_arena *a, qj_list *l, qj_value v); // to a list that is being 
 qj_value qj_add_lists(qj_arena *a, qj_list *x, const qj_list *y);
 qj_value qj_pair(qj_arena *a, qj_value x, qj_value y);
 qj_value qj_from_json(qj_arena *a, const json_t *v, uint8_t mark);
-qj_value *qj_get(const qj_dict *d, qj_str key); // NULL when it isn't there
+qj_value *qj_get(qj_arena *a, const qj_dict *d, qj_str key); // NULL when it isn't there
 void qj_set(qj_arena *a, qj_dict *d, qj_str key, qj_value value);
 [[noreturn]] void qj_fail_undefined(qj_arena *a, uint32_t line, qj_value v);
 bool qj_as_int(qj_value v, int64_t *out); // int or bool
