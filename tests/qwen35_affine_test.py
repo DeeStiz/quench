@@ -10,7 +10,7 @@ import mlx.core as mx
 
 mx.set_default_device(mx.cpu)
 # Packed and expanded weights share bits only on the row kernels.
-os.environ["QUENCH_QWEN35_PREFILL"] = "rows"
+os.environ.update(QUENCH_QWEN35_PREFILL="rows", QUENCH_QWEN35_DECODE="rows")
 
 
 def run(path, config, weights):

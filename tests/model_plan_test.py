@@ -553,10 +553,12 @@ class Check(unittest.TestCase):
         # 2,500-ID request holds one chunk's scratch. Before that the engines
         # reported 1,676,672 and 666,924,224 (Lightning), 1,313,920 and
         # 374,229,632 (Qwen3.5 4B), 1,645,696 and 466,426,496 (Dust 9B) and
-        # 2,455,040 and 709,890,048 (Inkling-2 Mini --mtp 0).
+        # 2,455,040 and 709,890,048 (Inkling-2 Mini --mtp 0). A Qwen3.5 decode
+        # step's attention records (1,056,768 here) are larger than any buffer
+        # of an 8-row chunk and fit in a long chunk's.
         measured = (("lightning", LIGHTNING, (), 1495680, 495117056),
-                    ("qwen35-4b", qwen35(2560, 9216, True), (), 1207296, 306456576),
-                    ("dust-9b", qwen35(4096, 12288, False), (), 1508352, 381960192),
+                    ("qwen35-4b", qwen35(2560, 9216, True), ("--plain",), 2264064, 306456576),
+                    ("dust-9b", qwen35(4096, 12288, False), ("--plain",), 2565120, 381960192),
                     # quench-generate --mtp 0
                     ("inkling-mini", INKLING, ("--plain",), 2266560, 578851904))
         for name, config, extra, short, long in measured:
@@ -582,6 +584,13 @@ class Check(unittest.TestCase):
         self.assertEqual(self.scratch(self.root / "qwen35-4b", "--chunk", "2048"),
                          self.scratch(self.root / "qwen35-4b", "--chunk", "2048", "--prompt",
                                       "2048", "--tokens", "2"))
+        # Copied drafts reserve a whole verify block: eight rows of attention
+        # records, which a long chunk's buffers hold.
+        qwen = self.root / "qwen35-4b"
+        self.assertEqual(self.scratch(qwen, "--chunk", "8", "--prompt", "8", "--tokens", "64"),
+                         2264064 + 7 * 1056768)
+        self.assertEqual(self.scratch(qwen, "--chunk", "2048", "--prompt", "8", "--tokens", "64"),
+                         306456576)
         # A smaller chunk holds less.
         self.assertLess(self.scratch(model, "--chunk", "1024"), 495117056)
         # Inkling-2 prewarms every verify width, and its server verifies copied
