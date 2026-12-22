@@ -171,9 +171,9 @@ rotating order. All 328,530,048 BF16 vocabulary scores matched, including
 those in rejected rows. The table shows time spent verifying the same
 475 batches. It excludes assistant time and prefill.
 
-| Target variant | GPU seconds | Median reduction from 1819312 | Pairs faster |
+| Target variant | GPU seconds | Median reduction from 1024b20 | Pairs faster |
 | --- | ---: | ---: | ---: |
-| 1819312 | 24.456 | — | — |
+| 1024b20 | 24.456 | — | — |
 | Skip redundant scaling | 23.877 | 2.17% | 465 |
 | Also use four and eight keys | 23.876 | 2.18% | 462 |
 | Also specialize two KV heads | 23.557 | 3.60% | 474 |
@@ -185,7 +185,7 @@ partial values matched.
 
 | Build | Sum to first ID (s) | Decode (s) | IDs/s | First answer (s) | Total (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1819312 | 63.65 | 122.93 | 41.30 | 166.50 | 186.62 |
+| 1024b20 | 63.65 | 122.93 | 41.30 | 166.50 | 186.62 |
 | Updated attention | 64.33 | 119.68 | 42.42 | 164.71 | 184.06 |
 
 Both fresh processes matched all 5,089 target draws and 349,831

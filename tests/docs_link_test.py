@@ -11,9 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
-MD_FILES = sorted(
-    path for folder in (ROOT, DOCS, DOCS / "archive", ROOT / "tests", ROOT / "tools") for path in folder.glob("*.md")
-)
+GUIDES = sorted(DOCS.rglob("*.md"))
+MD_FILES = GUIDES + sorted(path for folder in (ROOT, ROOT / "tests", ROOT / "tools") for path in folder.glob("*.md"))
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 HISTORY_RE = re.compile(r"https://github\.com/DeeStiz/quench/(commit|blob|tree|pull)/([^/#)\s]+)")
 NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
@@ -78,6 +77,14 @@ def in_history(kind: str, name: str, history: tuple[list[str], set[str]]) -> boo
     return name == "main" or len(name) >= 7 and any(commit.startswith(name) for commit in commits)
 
 
+def index_of(doc: Path) -> Path:
+    """The README that must list a guide: its folder's, or the nearest one above."""
+    folder = doc.parent.parent if doc.name == "README.md" else doc.parent
+    while not (folder / "README.md").is_file():
+        folder = folder.parent
+    return folder / "README.md"
+
+
 def has_figure(text: str, figure: str) -> bool:
     """Whether the text has this number, or one that rounds to it."""
     places = len(figure.partition(".")[2])
@@ -87,12 +94,10 @@ def has_figure(text: str, figure: str) -> bool:
 
 def main() -> int:
     errors: list[str] = []
-    for folder in (DOCS, DOCS / "archive"):
-        index = folder / "README.md"
-        text = index.read_text(encoding="utf-8") if index.is_file() else ""
-        for doc in sorted(folder.glob("*.md")):
-            if doc != index and f"({doc.name})" not in text:
-                errors.append(f"{doc.relative_to(ROOT)} is not listed in {index.relative_to(ROOT)}")
+    for doc in GUIDES:
+        index = index_of(doc)
+        if doc != DOCS / "README.md" and f"({doc.relative_to(index.parent)})" not in index.read_text(encoding="utf-8"):
+            errors.append(f"{doc.relative_to(ROOT)} is not listed in {index.relative_to(ROOT)}")
 
     history = public_history()
     cache: dict[Path, dict[str, str]] = {}

@@ -419,7 +419,7 @@ The experimental generator linked the same compiled graph object in a different 
 
 ### Sparse index selection
 
-On December 13, 2026 we compared the same M5 Max with `4879879`. A selector finds the 512 greatest scores of completed four-token blocks. It returns the block indices in increasing order, breaking cutoff ties in favor of the earliest blocks. Rows cannot attend to future blocks or to a partial block in the selection step.
+On December 13, 2026 we compared the same M5 Max with `1fc09f2`. A selector finds the 512 greatest scores of completed four-token blocks. It returns the block indices in increasing order, breaking cutoff ties in favor of the earliest blocks. Rows cannot attend to future blocks or to a partial block in the selection step.
 
 Each radix pass counts higher bins with a SIMD scan. A second scan combines two 16-bit counts per slice of the row, one for greater scores and one for ties. The 131,200-position cap bounds their sum to 32,800. Wider groups keep membership in two 64-bit masks per thread when the slice fits. The smaller kernel and longer slices can re-read scores. Prefill at 128 or more rows through 32,768 positions favors 256 threads. The usual fast path beyond that uses 512 and widens to 1,024 when there are more than 32,768 complete blocks. The tuner still compares the one-row path with 256 threads.
 
