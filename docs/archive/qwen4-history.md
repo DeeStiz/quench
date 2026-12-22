@@ -1,6 +1,6 @@
 # Earlier Qwen4 measurements
 
-These December 9–11 results explain the original defaults. Use the [decision log](experiments.md) for later changes and the [December 14 comparison](engine-audit.md#final-build) for service latency. Terms such as “current” below refer to the measured build. For the intervening December 13 trials see [sparse attention and parking](qwen4-sparse-trials.md).
+These December 9–11 results explain the original defaults. Use the [decision log](../experiments.md) for later changes and the [December 14 comparison](engine-audit.md#final-build) for service latency. Terms such as “current” below refer to the measured build. For the intervening December 13 trials see [sparse attention and parking](qwen4-sparse-trials.md).
 
 ## Server and prefill trials
 
@@ -18,7 +18,7 @@ In the [fixed-token comparison](dflash-performance.md#fixed-token-comparisons), 
 
 ### Qwen4 changes after the December 10 baseline
 
-[PR #115](https://github.com/DeeStiz/quench/commit/03f398f389caec18b0cebdc0dc72b17e34aac5ea) added NVFP4 KV, GPU top-64 sampling and [deferred DeltaNet replay](native-engine.md#batched-verification). It also changed PLE reads, parking, sparse attention, prefill projections and streamed delta batching. Individual commit measurements used different intermediate builds. For example, [the projection change](https://github.com/DeeStiz/quench/commit/72f250aa4122228b448b875f13831162a0d79444) brought the 16K code prompt from 3.909 to 3.221 s at thermal state 0 and 6.186 to 5.077 s at state 1, with matching output IDs.
+[PR #115](https://github.com/DeeStiz/quench/commit/03f398f389caec18b0cebdc0dc72b17e34aac5ea) added NVFP4 KV, GPU top-64 sampling and [deferred DeltaNet replay](../native-engine.md#batched-verification). It also changed PLE reads, parking, sparse attention, prefill projections and streamed delta batching. Individual commit measurements used different intermediate builds. For example, [the projection change](https://github.com/DeeStiz/quench/commit/72f250aa4122228b448b875f13831162a0d79444) brought the 16K code prompt from 3.909 to 3.221 s at thermal state 0 and 6.186 to 5.077 s at state 1, with matching output IDs.
 
 ### Earlier Qwen4 measurements
 
@@ -41,7 +41,7 @@ The December 10 baseline covers PRs through #110. These are fresh-process measur
 - With copied drafts it decodes faster on all four prompts: 125–285 tok/s against 98–202.
 - Plain decoding of long prompts is 3–6% slower.
 
-[Baseline against oMLX](baseline.md) · [Copied drafts](copy-drafts.md) · [Fastest configuration](baseline.md#fastest-configuration)
+[Baseline against oMLX](baseline.md) · [Copied drafts](../copy-drafts.md) · [Fastest configuration](baseline.md#fastest-configuration)
 
 Earlier comparisons made while Python still orchestrated decoding are recorded in [draft vocabulary](draft-vocabulary.md) and [attention replay](attention-replay.md); the native loops have since replaced them.
 

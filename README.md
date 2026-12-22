@@ -81,9 +81,9 @@ Tokens per second after the first token, and time to the first token, on a 48 Gi
 | Model | Workload | Plain | Drafted | First token | Measured |
 | --- | --- | --- | --- | --- | --- |
 | **Qwen4 35B-A3B oQ4** (r12 DFlash2 draft and copied drafts, BF16 KV) | Server: tool calls / 7,271-token coding session / code / chat | — | 327 / 205 / 217 / 164 | — | [Dec 21, 2026](docs/experiments.md#december-21-2026-qwen4-dflash2-draft-models), [`17ec56b`](https://github.com/DeeStiz/quench/commit/17ec56bea3450d694df618db77ebbb3c0115c12b) |
-| **Qwen4 35B-A3B oQ4** (built-in MTP head and copied drafts, BF16 KV) | 256 tokens of code / reasoning / repeated text | 131.4 / 131.2 / 124.6 | 222.6 / 247.8 / 481.7 | — | [Dec 13, 2026](docs/engine-audit.md#draft-methods), [`869eb2d`](https://github.com/DeeStiz/quench/commit/869eb2d3833363b590be02009db26d7f5e68aed7) |
-| **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Tool call after a 65,532-token prompt | — | — | 11.46 s, repeated 122.5 ms | [Dec 14, 2026](docs/engine-audit.md#final-build), [`6378426`](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) |
-| **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Lookup in a 130,944-token prompt | — | — | 24.56 s, repeated 70 ms | [Dec 13, 2026](docs/engine-audit.md#service-workload), [`cdde127`](https://github.com/DeeStiz/quench/commit/cdde127776af5b031fc0335c01a406c1f714301c) |
+| **Qwen4 35B-A3B oQ4** (built-in MTP head and copied drafts, BF16 KV) | 256 tokens of code / reasoning / repeated text | 131.4 / 131.2 / 124.6 | 222.6 / 247.8 / 481.7 | — | [Dec 13, 2026](docs/archive/engine-audit.md#draft-methods), [`869eb2d`](https://github.com/DeeStiz/quench/commit/869eb2d3833363b590be02009db26d7f5e68aed7) |
+| **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Tool call after a 65,532-token prompt | — | — | 11.46 s, repeated 122.5 ms | [Dec 14, 2026](docs/archive/engine-audit.md#final-build), [`6378426`](https://github.com/DeeStiz/quench/commit/6378426b520c122c7a40f901d7d61e66930db522) |
+| **Qwen4 35B-A3B oQ4** (DFlash2 draft, BF16 KV) | Lookup in a 130,944-token prompt | — | — | 24.56 s, repeated 70 ms | [Dec 13, 2026](docs/archive/engine-audit.md#service-workload), [`cdde127`](https://github.com/DeeStiz/quench/commit/cdde127776af5b031fc0335c01a406c1f714301c) |
 | **Nemotron 3.5 Lightning 30B-A3B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 117.6 | 116.6 | 1.13 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
 | **Nemotron Cascade-3 30B-A3B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,097-token prompt | 129.6 | 127.0 | 0.99 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
 | **Qwen3.5 4B** (4-bit, copied drafts, BF16 KV) | Rename a variable in a file, 4,096-token prompt | 124.4 | 125.0 | 1.07 s | [Dec 22, 2026](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), [`9b0ba5f`](https://github.com/DeeStiz/quench/commit/9b0ba5f8d1e86e49015156e002cef7419f06fee0) |
@@ -213,7 +213,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 | `build/quench-image` | FLUX.2 Klein 4B image generation and editing (`256`–`2048`, tiled VAE > `1024`) | [Image generation](docs/image.md) |
 | `build/quench-media` | FLUX.3 Image Klein and LTX-2.5 distilled audio-video + I2V (native MLX C) | [FLUX.3 & LTX-2.5](docs/media.md) |
 | `build/quench-speech` / `quench-tts` | Voice chat (`--listen`), Supertonic 2, Qwen3-ASR, Fish Speech, Qwen3-TTS cloning | [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) |
-| `build/quench-music` / `dit` / `decode` | Experimental ACE-Music pipeline (`--fast-dit`, `--fast-decoder` opt-in; [timings](docs/adapter-qualification.md#full-music-pipeline)) | [ACE-Music](docs/ace-music.md) |
+| `build/quench-music` / `dit` / `decode` | Experimental ACE-Music pipeline (`--fast-dit`, `--fast-decoder` opt-in; [timings](docs/archive/adapter-qualification.md#full-music-pipeline)) | [ACE-Music](docs/ace-music.md) |
 | `studio/` (**Quench 3D**) | Native macOS app for Sandflow Dust 9B → sandboxed Blender STL/3MF/GLB exports | [Quench 3D](docs/studio.md) |
 
 ---
@@ -323,10 +323,10 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |
 | [Image](docs/image.md) · [FLUX.3 & LTX-2.5](docs/media.md) · [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B, LTX-2.5 MLX C audio-video + I2V, Supertonic/ASR/Fish, Qwen3-TTS cloning |
 | [ACE-Music](docs/ace-music.md) · [flow](docs/ace-flow.md) · [DiT](docs/ace-dit.md) · [decoder](docs/audio.md) | Experimental music pipeline, stage sessions, validation levels |
-| [Engine audit](docs/engine-audit.md) · [DFlash2](docs/dflash-performance.md) · [Native engine](docs/native-engine.md) | Tool latency, model switching, precision and verifier checks, graph/prefill records |
+| [Engine audit](docs/archive/engine-audit.md) · [DFlash2](docs/archive/dflash-performance.md) · [Native engine](docs/native-engine.md) | Tool latency, model switching, precision and verifier checks, graph/prefill records |
 | [Experiment decisions](docs/experiments.md) · [Speedup candidates](docs/speedup-candidates.md) · [Roadmap models](docs/roadmap-models.md) | Accepted/rejected trials, untested optimization leads, upcoming model specs |
 
-Historical Qwen4 records: [original measurements](docs/qwen4-history.md), [verification details](docs/qwen4-verification.md), [sparse trials](docs/qwen4-sparse-trials.md), [early stage gates](docs/experiments.md#early-stage-gates), and [benchmark data](docs/benchmarks.md#reading-the-trial-data).
+Historical Qwen4 records: [original measurements](docs/archive/qwen4-history.md), [verification details](docs/archive/qwen4-verification.md), [sparse trials](docs/archive/qwen4-sparse-trials.md), [early stage gates](docs/experiments.md#early-stage-gates), and [benchmark data](docs/benchmarks.md#reading-the-trial-data).
 
 </details>
 
@@ -335,7 +335,7 @@ Historical Qwen4 records: [original measurements](docs/qwen4-history.md), [verif
 ## Remaining work
 
 - **Adapters and validation:** Extend [Gemma 4 validation](docs/google-models.md) to longer tool and media conversations; exercise sparse vs dense key selection, compare GEMM tiles against [many-row projection kernels](docs/experiments.md#december-19-2026-projections-with-the-row-kernels-bits), and add MTP for [Mistral 5 NemoChonk](docs/nemochonk.md#next-metal); evaluate [Glimmer long-history reuse](docs/muse-glimmer-engines.md#keeping-long-histories-stable) and [INT8 prefill](docs/muse-glimmer-engines.md#int8-prefill-quality).
-- **Qwen4 and memory:** Use the [per-dispatch prefill profile](docs/engine-audit.md#prefill-profile) to test large matrix products and routed experts, re-measure Qwen4's full-tail scratch plan and full 64K/128K contexts, and add `plan_probe` coverage for Qwen3-TTS and Nemotron Decision ([memory planning](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
+- **Qwen4 and memory:** Use the [per-dispatch prefill profile](docs/archive/engine-audit.md#prefill-profile) to test large matrix products and routed experts, re-measure Qwen4's full-tail scratch plan and full 64K/128K contexts, and add `plan_probe` coverage for Qwen3-TTS and Nemotron Decision ([memory planning](docs/memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
 - **Speech and audio:** Decide whether [Qwen3-TTS](docs/qwen3-tts.md) retires Supertonic (the Qwen3-ASR Metal port is deferred; ONNX Runtime stays optional in [speech](docs/speech.md#removing-onnx-runtime)), add clip-plus-transcript ICL cloning to Qwen3-TTS (streaming audio, 0.6B Base/CustomVoice, and 1.7B CustomVoice are verified on official checkpoints), and compare [ACE on real weights](docs/ace-music.md#validation-levels) against an independent upstream run.
 - **Hardware and roadmap:** Validate on M1–M4 and M6 hardware ([hardware](docs/hardware.md)), choose next comparisons from [speedup candidates](docs/speedup-candidates.md), and explore longer-term [runtime plans](docs/runtime.md) (Hub inspection, importer, quantizer, and [oQ6 sizing](docs/qwen4.md#what-oq6-could-fit-on-48-gib)).
 

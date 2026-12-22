@@ -1,6 +1,6 @@
 # Quench Documentation Index
 
-Living guides are grouped first, followed by model guides, modality lanes, current benchmark/decision records, and historical stage gates. Start with [current status](current-status.md) and [supported models](runtime.md#running-a-model).
+Start with [current status](current-status.md) and [supported models](runtime.md#running-a-model).
 
 ## Core guides
 
@@ -50,7 +50,7 @@ Living guides are grouped first, followed by model guides, modality lanes, curre
 | [ace-flow.md](ace-flow.md) | ACE-Music CPU flow and timeline |
 | [audio.md](audio.md) | ACE-Music audio decoder (`quench-decode`) |
 
-## Decisions, audits and performance records
+## Decisions and performance records
 
 | Document | Covers |
 | --- | --- |
@@ -58,17 +58,11 @@ Living guides are grouped first, followed by model guides, modality lanes, curre
 | [speedup-candidates.md](speedup-candidates.md) | Untested and follow-up optimization leads grounded in prior records |
 | [roadmap-models.md](roadmap-models.md) | Verified configs and bring-up specs for GGUF, mixed-bit `oQ4e`, dense GQA, `gpt_oss`, Laya and DeepSeek-V4.1 |
 | [benchmarks.md](benchmarks.md) | Acceptance rules, Core AI embedding measurements and CSV guide |
-| [engine-audit.md](engine-audit.md) | December 13–14 Qwen4 service audit, precision checks and tool latency measurements |
-| [adapter-qualification.md](adapter-qualification.md) | December 11–13 multi-adapter, Qwen3.5 packed, switching and attention qualifications |
 | [copy-drafts.md](copy-drafts.md) | Context-copy drafting for Qwen4 and the hybrid recurrent adapters |
-| [dflash-performance.md](dflash-performance.md) | Qwen4 DFlash2 draft cache, sampled verification and 64K tool test |
 | [muse-glimmer-performance.md](muse-glimmer-performance.md) | Muse Glimmer OpenCode replay timings and kernel changes |
 | [muse-glimmer-engines.md](muse-glimmer-engines.md) | Muse Glimmer engine comparisons, INT8 pilot and long-history reuse |
 | [native-engine.md](native-engine.md) | Qwen4 graph, loops, prefill, parked pages and empty-prefix resets |
 
-## Historical studies and early stage gates
+## Archive
 
-Preserved for provenance of earlier measurements and rejected ideas; do not treat current-build numbers here as live defaults.
-
-- Qwen4 baselines & follow-ups: [baseline.md](baseline.md), [qwen4-history.md](qwen4-history.md), [qwen4-verification.md](qwen4-verification.md), [qwen4-sparse-trials.md](qwen4-sparse-trials.md), [prefill-request-timing.md](prefill-request-timing.md), [decode-profile.md](decode-profile.md), [draft-vocabulary.md](draft-vocabulary.md), [experimental-verifier.md](experimental-verifier.md)
-- Kernel & kernel-gate history: [speed-experiments.md](speed-experiments.md), [m5-small-rows.md](m5-small-rows.md), [staged-projection.md](staged-projection.md), [projection-row-reuse.md](projection-row-reuse.md), [attention-replay.md](attention-replay.md), [dense-attention.md](dense-attention.md), [fused-index-scoring.md](fused-index-scoring.md), [chained-layers.md](chained-layers.md), [hazard-barriers.md](hazard-barriers.md), [back-to-back.md](back-to-back.md), [submission-overhead.md](submission-overhead.md), [delta-sparse-gate.md](delta-sparse-gate.md), [four-stage-gate.md](four-stage-gate.md), [kernel-gate-run.md](kernel-gate-run.md), [step2-parity.md](step2-parity.md), [step2-handoff.md](step2-handoff.md)
+[archive/README.md](archive/README.md) indexes dated reports: the December audits, early Qwen4 measurements and stage gates. They back up the records above and describe older builds.

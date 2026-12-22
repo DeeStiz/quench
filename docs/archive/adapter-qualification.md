@@ -10,7 +10,7 @@ Apple M5 Max, 48 GiB, isolated GPU windows. These are local measurements. The ch
 
 ## Greedy output and speed
 
-[Reproduction commands](benchmarks.md#adapter-comparisons). Three rounds per workload in alternating order, fresh native processes, NVFP4 KV, 64 generated IDs, no stop strings or sampling. Code, arithmetic and repeated records used the built-in messages. Median decode IDs/s counts 63 transitions after the first ID. All 63 requests returned every ID of the corresponding plain run. That tests agreement with the native greedy baseline. It does not score the answers.
+[Reproduction commands](../benchmarks.md#adapter-comparisons). Three rounds per workload in alternating order, fresh native processes, NVFP4 KV, 64 generated IDs, no stop strings or sampling. Code, arithmetic and repeated records used the built-in messages. Median decode IDs/s counts 63 transitions after the first ID. All 63 requests returned every ID of the corresponding plain run. That tests agreement with the native greedy baseline. It does not score the answers.
 
 | Adapter and mode | Code | Arithmetic | Repeated records | Accepted / proposed | Peak footprint GiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -22,7 +22,7 @@ Apple M5 Max, 48 GiB, isolated GPU windows. These are local measurements. The ch
 | Qwen4 MTP and copies | 230.4 | 245.0 | 284.6 | 387 / 471 | 1.469 |
 | Qwen4 DFlash2 and copies | 271.2 | 300.7 | 288.5 | 450 / 621 | 1.512 |
 
-The counts sum nine trials per mode, including copied proposals. Peak process footprint excludes much of the file-backed model and cannot size a machine. All trials reported thermal code 1 at both ends, with zero new host swapouts. Results are specific to these prompts, output length and precision. For Inkling try `--no-dspark` for this workload. The later automatic greedy policy is described in [fixed-token generation](fixed-token-generation.md).
+The counts sum nine trials per mode, including copied proposals. Peak process footprint excludes much of the file-backed model and cannot size a machine. All trials reported thermal code 1 at both ends, with zero new host swapouts. Results are specific to these prompts, output length and precision. For Inkling try `--no-dspark` for this workload. The later automatic greedy policy is described in [fixed-token generation](../fixed-token-generation.md).
 
 | Checkpoint | Input lengths | Chunk cap | SHA-256 of sorted model hash map |
 | --- | --- | ---: | --- |
@@ -48,10 +48,10 @@ A separate NVFP4 trace over 32 chunks recorded 14.715 s in timestamp intervals. 
 
 ## Conversation state and switching
 
-- [Nemotron-H](../tests/nemotron_h_stream_test.py) on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` matched fresh runs at aligned chunk boundaries with BF16 and NVFP4 KV. Coverage includes seed changes, retry, cancellation, live extension, fork, parking and a one-byte budget. The [HTTP test](../tests/nemotron_h_server_test.py) verified default greedy output, streamed reasoning, a tool round trip, seeded replay and exact cached counts.
-- [Inkling](../tests/inkling2_park_test.py) matched uninterrupted output IDs and draft statistics for both conversations alternating through one parking slot with and without DSpark. The selected entry must leave the eviction pool before the outgoing conversation takes its slot.
-- The [switch test](../tests/adapter_switch_test.py) used a 4,096-position NVFP4 server with `--strict-model --cache-tokenizers`, primary `nem` and alternates `ink`, `qw` and `missing` (nonexistent folder). Both six-switch sequences passed, one with `--no-dspark`. Failed tokenizer loads left the primary usable. With DSpark enabled, the first Inkling tokenizer load took 0.542 s. Cached tokenizers measured 0.000 s at millisecond resolution, but return switches took 4.70–5.44 s. Engine replacement remains above the two-second goal.
-- [Qwen3.5 and ACE-Music](ace-music.md#validation-levels) cover seeded streaming, head restrictions, integrated synthetic parity and a real render. The [Qwen3.5 chat route](server-api.md#qwen35-text-chat) was added after this run.
+- [Nemotron-H](../../tests/nemotron_h_stream_test.py) on `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` matched fresh runs at aligned chunk boundaries with BF16 and NVFP4 KV. Coverage includes seed changes, retry, cancellation, live extension, fork, parking and a one-byte budget. The [HTTP test](../../tests/nemotron_h_server_test.py) verified default greedy output, streamed reasoning, a tool round trip, seeded replay and exact cached counts.
+- [Inkling](../../tests/inkling2_park_test.py) matched uninterrupted output IDs and draft statistics for both conversations alternating through one parking slot with and without DSpark. The selected entry must leave the eviction pool before the outgoing conversation takes its slot.
+- The [switch test](../../tests/adapter_switch_test.py) used a 4,096-position NVFP4 server with `--strict-model --cache-tokenizers`, primary `nem` and alternates `ink`, `qw` and `missing` (nonexistent folder). Both six-switch sequences passed, one with `--no-dspark`. Failed tokenizer loads left the primary usable. With DSpark enabled, the first Inkling tokenizer load took 0.542 s. Cached tokenizers measured 0.000 s at millisecond resolution, but return switches took 4.70–5.44 s. Engine replacement remains above the two-second goal.
+- [Qwen3.5 and ACE-Music](../ace-music.md#validation-levels) cover seeded streaming, head restrictions, integrated synthetic parity and a real render. The [Qwen3.5 chat route](../server-api.md#qwen35-text-chat) was added after this run.
 
 ## December 11 follow-up
 
@@ -64,7 +64,7 @@ The real ACE-Music-V1-Flash decoder processed the same saved 300×128 piano late
 | Version | Decode seconds | Median GPU seconds | Device MiB |
 | --- | --- | ---: | ---: |
 | Full chunks | 15.74, 15.73, 16.06 | 15.64 | 3,790.9 |
-| [Bounded convolution input](audio.md#decoder) | 13.98, 13.97, 14.04 | 13.87 | 3,790.9 |
+| [Bounded convolution input](../audio.md#decoder) | 13.98, 13.97, 14.04 | 13.87 | 3,790.9 |
 
 All six float WAVs had SHA-256 `615f7960ac017afc4be90e7b6879802228a6c7358ec2561416dc308765b5841b`. Median decode wall time fell 11.2%. The 12-second clip still took longer than playback. These times exclude LM and DiT work. Host swap usage stayed at 11,277.81 MiB at the boundaries. Thermal data was unavailable for the audio CLI. Two earlier convolution kernel variants showed little improvement and were dropped.
 
@@ -80,13 +80,13 @@ Two fresh NVFP4 DFlash2 runs with copies and 2,048-row chunks consumed the pinne
 
 On the original 65,536 IDs, swapping NVFP4 lookup tables for bit arithmetic and vectorizing the Q4 GLU unpack both preserved 32/32 IDs across three fresh pairs each. Median first-ID times were 16.856 vs 16.485 s for the lookup experiment and 20.273 vs 20.263 s for GLU unpack. Neither change shipped. These CLI measurements exclude tool parsing and HTTP.
 
-The final build used the original Metal kernels. [The full-capacity test](../tests/qwen4_long_test.py) sent 131,072 IDs with DFlash2, NVFP4 and no stops. It matched all 129 outputs on exact retry, reusing the full prompt. The final ID needs no subsequent forward, so the request occupied 131,200 positions. Run `$PY tests/qwen4_long_test.py "$MODEL" "$DFLASH" prompt.json` in an isolated GPU window with the original 65,536-ID JSON array. The test duplicates it internally. This establishes capacity and replay for that configuration. Longer-context quality and other adapters at this length remain untested.
+The final build used the original Metal kernels. [The full-capacity test](../../tests/qwen4_long_test.py) sent 131,072 IDs with DFlash2, NVFP4 and no stops. It matched all 129 outputs on exact retry, reusing the full prompt. The final ID needs no subsequent forward, so the request occupied 131,200 positions. Run `$PY tests/qwen4_long_test.py "$MODEL" "$DFLASH" prompt.json` in an isolated GPU window with the original 65,536-ID JSON array. The test duplicates it internally. This establishes capacity and replay for that configuration. Longer-context quality and other adapters at this length remain untested.
 
 One final [tool request](#cold-tool-retrieval) with the original 65,536 IDs returned the correct Cedar call in 28 tokens. Time to first correct tool fragment was 17.892 s cold and 0.174 s warm. The retry reused all IDs. This single pair missed the 12 s cold target.
 
 ### Inkling automatic drafting
 
-The earlier table forced depth seven. This run compared automatic verification widths with and without [low-acceptance backoff](fixed-token-generation.md) at 128 output IDs, NVFP4 KV and 1,024-row chunks. All 21 fresh processes agreed on every ID within each task. The plain control ran once per task. Three alternating pairs gave these median decode IDs/s.
+The earlier table forced depth seven. This run compared automatic verification widths with and without [low-acceptance backoff](../fixed-token-generation.md) at 128 output IDs, NVFP4 KV and 1,024-row chunks. All 21 fresh processes agreed on every ID within each task. The plain control ran once per task. Three alternating pairs gave these median decode IDs/s.
 
 | Workload | Plain control | Prior auto | Auto with backoff |
 | --- | ---: | ---: | ---: |
@@ -98,7 +98,7 @@ An early fixed threshold reduced all three rates and was discarded. The final po
 
 ### Switching costs
 
-On a 4,096-position NVFP4 server with strict names and tokenizer caching, [the switch test](../tests/adapter_switch_test.py) completed six switches and recovered from two missing-model requests. Times below are seconds on the second visit to each model, including engine replacement. Binding and prewarming are parts of open time. Logging these phases separates setup from prompt processing.
+On a 4,096-position NVFP4 server with strict names and tokenizer caching, [the switch test](../../tests/adapter_switch_test.py) completed six switches and recovered from two missing-model requests. Times below are seconds on the second visit to each model, including engine replacement. Binding and prewarming are parts of open time. Logging these phases separates setup from prompt processing.
 
 | Destination | Total | Close | Open | Bind | Prewarm |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -129,7 +129,7 @@ An additional baseline/candidate pair with 1,023-row chunks on the short prompt 
 
 Two more six-switch runs used the [same test](#switching-costs). Each recovered from both missing-model requests. Advising the first 128 MiB of each large mapped span increased the second Qwen4 switch from 5.73 to 6.85 s. Inkling was 5.06 vs 5.05 s and Nemotron-H 5.13 vs 4.90 s. Read-ahead was dropped. This trial missed the two-second target.
 
-[The client test](../tests/adapter_switch_test.py) now compares a non-streamed reply on the first visit with the full streamed reply on the second visit, including reasoning and finish reason. All three matched. From request to first nonempty delta on the return visit, Inkling took 4.737 s, Qwen4 MTP 5.478 s and Nemotron-H 4.608 s. These times include prompt processing and the HTTP path.
+[The client test](../../tests/adapter_switch_test.py) now compares a non-streamed reply on the first visit with the full streamed reply on the second visit, including reasoning and finish reason. All three matched. From request to first nonempty delta on the return visit, Inkling took 4.737 s, Qwen4 MTP 5.478 s and Nemotron-H 4.608 s. These times include prompt processing and the HTTP path.
 
 ### Packed Qwen3.5 matrices
 
@@ -148,7 +148,7 @@ Replayed the [saved 12-second piano latent](#decoder-work) with `quench-decode` 
 | `615f9dc` FP32 | 14.03, 14.25, 14.17 | 14.00 | 14.17 |
 | `--fast-decoder` | 1.05, 1.98, 1.73 | 1.38 | 1.73 |
 
-The median ratio was 8.2× on this latent. Each mode repeated its own WAV bytes in all three runs. The rebuilt default decoder also matched the baseline byte for byte in 14.15 s. The integrated synthetic test measured 53.5 dB against FP32 with identical codes. Partial seeks matched the corresponding full decode in each mode. The fast float WAV had SHA-256 `ffa76ad6e9964e1a3c5523e4a05e0c46212966049a3707e17d056deccb36040f`. Compared with FP32, the samples were finite with 62.92 dB SNR, 0.000179 absolute error at the 95th percentile and 0.000794 maximum absolute error. This measures numerical differences on one clip. Listening quality and end-to-end generation speed require separate evaluation. [Both CLIs](audio.md#decoder) retain FP32 by default.
+The median ratio was 8.2× on this latent. Each mode repeated its own WAV bytes in all three runs. The rebuilt default decoder also matched the baseline byte for byte in 14.15 s. The integrated synthetic test measured 53.5 dB against FP32 with identical codes. Partial seeks matched the corresponding full decode in each mode. The fast float WAV had SHA-256 `ffa76ad6e9964e1a3c5523e4a05e0c46212966049a3707e17d056deccb36040f`. Compared with FP32, the samples were finite with 62.92 dB SNR, 0.000179 absolute error at the 95th percentile and 0.000794 maximum absolute error. This measures numerical differences on one clip. Listening quality and end-to-end generation speed require separate evaluation. [Both CLIs](../audio.md#decoder) retain FP32 by default.
 
 ## Latency experiments
 
@@ -178,7 +178,7 @@ All sampled thermal states were 0. End footprint was about 2,966 MiB, swap staye
 
 ### Explicit model selection
 
-[`POST /v1/models/load`](server-api.md#selecting-a-model) lets a client start replacing the active engine when the user selects a model. The [test](../tests/adapter_switch_test.py) uses the [same model catalog](#conversation-state-and-switching) with tokenizer caching and 4,096 positions. It compares a non-streamed reply, a streamed reply that triggers a switch and a streamed reply after explicit selection. The client times the full load request and the wait for the first nonempty delta separately.
+[`POST /v1/models/load`](../server-api.md#selecting-a-model) lets a client start replacing the active engine when the user selects a model. The [test](../../tests/adapter_switch_test.py) uses the [same model catalog](#conversation-state-and-switching) with tokenizer caching and 4,096 positions. It compares a non-streamed reply, a streamed reply that triggers a switch and a streamed reply after explicit selection. The client times the full load request and the wait for the first nonempty delta separately.
 
 | Destination | Chat-triggered switch to first delta (s) | Explicit load (s) | Chat after load (s) | Combined (s) |
 | --- | ---: | ---: | ---: | ---: |
@@ -207,9 +207,9 @@ All 24 runs recorded thermal state 1 at both boundaries. Swap fell from 12,839 t
 
 ### Shared 256-channel attention
 
-The installed Qwen3.5 0.8B and 4B models, ACE and NemoChonk all have attention heads with 256 channels. Telling the Metal compiler that each lane has eight values lets it unroll the dot product and value update in `q35_attention`. Other widths keep the runtime loop bounds. Both variants use the same BF16 loads, key order, FP32 online softmax, eight SIMD groups and final merge. The [sparse stage](nemochonk.md#sparse-attention-on-the-m5-max) handles later NemoChonk rows separately.
+The installed Qwen3.5 0.8B and 4B models, ACE and NemoChonk all have attention heads with 256 channels. Telling the Metal compiler that each lane has eight values lets it unroll the dot product and value update in `q35_attention`. Other widths keep the runtime loop bounds. Both variants use the same BF16 loads, key order, FP32 online softmax, eight SIMD groups and final merge. The [sparse stage](../nemochonk.md#sparse-attention-on-the-m5-max) handles later NemoChonk rows separately.
 
-On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/37a7abe6f29a070e3a1d38d433bf3760b070c34c) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each shape used one warmup submission and the median of 17 timed submissions. A second series used 31. A submission contains six copies of the stage at 64 rows or fewer and one otherwise. Both times are per dispatch. GPU time comes from Metal command buffer start and end timestamps. Wall time runs from the start of encoding through the completion notification. The order of the two libraries alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
+On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [control](https://github.com/DeeStiz/quench/commit/37a7abe6f29a070e3a1d38d433bf3760b070c34c) metallib with a version that changes just this kernel. Their SHA-256 digests start with `16e206bc065e` and `c20c3b964265` respectively. The [stage measurements](../../benchmarks/qwen35-attention-2026-12-18.csv) cover causal and bidirectional masks, prefill after a cached prefix, one, two and four KV heads, and every supported width. All 36 outputs matched bit for bit in two runs. Each shape used one warmup submission and the median of 17 timed submissions. A second series used 31. A submission contains six copies of the stage at 64 rows or fewer and one otherwise. Both times are per dispatch. GPU time comes from Metal command buffer start and end timestamps. Wall time runs from the start of encoding through the completion notification. The order of the two libraries alternated by shape. All endpoints recorded normal memory pressure, nominal thermal state and no swapouts.
 
 | Causal prefill, 2,048 rows | Control GPU (ms) | Specialized GPU (ms) | Control wall (ms) | Specialized wall (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -219,7 +219,7 @@ On December 18, 2026 we used a 48 GiB M5 Max on macOS 27.2.1 to compare the [con
 
 These medians are from the first series. Across all eleven 256-channel cases with at least 512 query rows, the median ratio of candidate to control GPU time was 0.268, then 0.286. The corresponding wall time ratios were 0.272 and 0.304. The 14 narrower cases retained the runtime loop. Their median GPU time ratios were 1.009 and 1.010. Individual small dispatches varied. For example, the 64-row 8/2 case took 187.46 → 59.20 µs on the GPU in the first run and 50.23 → 58.71 µs on repeat.
 
-Build both checkouts with `make stage-probe build/chat_cli build/quench-generate`. From the candidate, after pausing consumers and draining the service, run the [stage comparison](../tools/qwen35_attention_bench.py) with `baseline` set to the control build directory. For the repeat use `--trials 31` and another output file. For Metal validation use `--small --trials 1` with the API and shader validators enabled.
+Build both checkouts with `make stage-probe build/chat_cli build/quench-generate`. From the candidate, after pausing consumers and draining the service, run the [stage comparison](../../tools/qwen35_attention_bench.py) with `baseline` set to the control build directory. For the repeat use `--trials 31` and another output file. For Metal validation use `--small --trials 1` with the API and shader validators enabled.
 
 ```sh
 quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
@@ -227,9 +227,9 @@ quench-build benchmark --consumers-paused -- sh tests/qwen35_gpu_guard.sh \
   build/stages.metallib build/qwen35-attention.jsonl
 ```
 
-On the two packed Q4 checkpoints above, identical binaries loaded the two Metal libraries. The [paired trials](../benchmarks/qwen35-shared-2026-12-18.csv) used fresh processes with BF16 KV, no drafts, no autotuning, 2,048-row chunks, a capacity of input length plus 47 and 48 greedy outputs. Time to the first ID starts after setup. Decode counts the next 47 IDs. The CSV includes full process time, Metal allocation, scratch and peak physical footprint. We did not measure wired bytes separately. ID hashes cover little-endian uint32 arrays.
+On the two packed Q4 checkpoints above, identical binaries loaded the two Metal libraries. The [paired trials](../../benchmarks/qwen35-shared-2026-12-18.csv) used fresh processes with BF16 KV, no drafts, no autotuning, 2,048-row chunks, a capacity of input length plus 47 and 48 greedy outputs. Time to the first ID starts after setup. Decode counts the next 47 IDs. The CSV includes full process time, Metal allocation, scratch and peak physical footprint. We did not measure wired bytes separately. ID hashes cover little-endian uint32 arrays.
 
-Use the code and reasoning inputs from [adapter_bench.py](../tools/adapter_bench.py). For the other cases, render one user message with `enable_thinking=false` through `build/chat_cli`, then take the first 256, 2,048 or 4,096 IDs. Both tokenizers have SHA-256 `87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4`.
+Use the code and reasoning inputs from [adapter_bench.py](../../tools/adapter_bench.py). For the other cases, render one user message with `enable_thinking=false` through `build/chat_cli`, then take the first 256, 2,048 or 4,096 IDs. Both tokenizers have SHA-256 `87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4`.
 
 ```python
 records = "".join(f"record {i:06d} value {i*73:06d}\n" for i in range(820))
@@ -256,7 +256,7 @@ NemoChonk KS33mg retained all 24 generated IDs, logits and first-layer values pe
 
 ### Full music pipeline
 
-The [12-second piano prompt](ace-music.md#validation-levels) used real ACE-Music-V1-Flash weights, seed 42, 15 AB3 steps and `--fast-decoder` in both builds. Only the candidate enabled `--fast-dit`. Each fresh `quench-music` process generated the plan, music codes, latent and stereo WAV. The CLI measures total time from text preparation through WAV close, including model loading. DiT time covers conditioning and denoising. The CLI does not report thermal state.
+The [12-second piano prompt](../ace-music.md#validation-levels) used real ACE-Music-V1-Flash weights, seed 42, 15 AB3 steps and `--fast-decoder` in both builds. Only the candidate enabled `--fast-dit`. Each fresh `quench-music` process generated the plan, music codes, latent and stereo WAV. The CLI measures total time from text preparation through WAV close, including model loading. DiT time covers conditioning and denoising. The CLI does not report thermal state.
 
 | Mode | DiT times (s) | Total times (s) | Median total (s) |
 | --- | --- | --- | ---: |
@@ -282,9 +282,9 @@ The decoder comparison uses identical latents. The DiT comparison uses the fast 
 
 On the same M5 Max, `3658876` was the control. We used the [65,536-ID tool prompt](#cold-tool-retrieval), DFlash2, copies, NVFP4 KV and 2,048-row chunks unless specified.
 
-The [prefill trace](benchmarks.md#adapter-comparisons) recorded 14.945 s over 32 chunks. Intervals beginning with `projection_128x64` accounted for 3.483 s, `affine_staged_q4_glu_dual` 2.692 s, `attention_selected_fast_q4` 2.285 s, `affine_staged_q4` 1.321 s and `pack_tokens` 0.131 s. Each interval can include other operations. Precise timestamps change scheduling and prevent PLE overlap. One slow chunk at position 61,440 affected the totals.
+The [prefill trace](../benchmarks.md#adapter-comparisons) recorded 14.945 s over 32 chunks. Intervals beginning with `projection_128x64` accounted for 3.483 s, `affine_staged_q4_glu_dual` 2.692 s, `attention_selected_fast_q4` 2.285 s, `affine_staged_q4` 1.321 s and `pack_tokens` 0.131 s. Each interval can include other operations. Precise timestamps change scheduling and prevent PLE overlap. One slow chunk at position 61,440 affected the totals.
 
-The [row map](native-engine.md#the-c-graph-above-8-rows) replaces the expanded expert inputs. [The stage test](../tests/stage_test.py) compares the forward and inverse maps and every BF16 gate/up result against a materialized input with 16- and 32-row tiles, shuffled routes and a one-row tail per expert.
+The [row map](../native-engine.md#the-c-graph-above-8-rows) replaces the expanded expert inputs. [The stage test](../../tests/stage_test.py) compares the forward and inverse maps and every BF16 gate/up result against a materialized input with 16- and 32-row tiles, shuffled routes and a one-row tail per expert.
 
 The initial gather trial matched all 32 output IDs and draft counts on 2,201 IDs in 1,023-row chunks, 8,192 IDs and 65,536 IDs. Scratch at 65,536 fell from 1,117,732,864 to 983,515,136 bytes, saving 128 MiB. At 8,192 the same saving took scratch from 916,406,272 to 782,188,544 bytes. The shorter partial-chunk test saved 64 MiB. All reported thermal states were 0 and host swap held at 11,908 MiB.
 
@@ -304,7 +304,7 @@ A branchless selection between normal and subnormal values also matched but took
 
 ### Combined prefill checks
 
-The combined build passed 38 stage tests, eight hyper-connection fusion comparisons and 12 verification cases. [DFlash2 replay](../tests/dflash_test.py) passed with 2,048-row NVFP4 and 513-row BF16 chunks, including ring wrap, parking, branching and seeded sampling. On [131,072 prompt IDs](../tests/qwen4_long_test.py), the exact retry matched all 129 output IDs.
+The combined build passed 38 stage tests, eight hyper-connection fusion comparisons and 12 verification cases. [DFlash2 replay](../../tests/dflash_test.py) passed with 2,048-row NVFP4 and 513-row BF16 chunks, including ring wrap, parking, branching and seeded sampling. On [131,072 prompt IDs](../../tests/qwen4_long_test.py), the exact retry matched all 129 output IDs.
 
 Fixed-ID checks used fresh processes at thermal state 1 and 11,844 MiB host swap. Each 8,192-ID run matched 32 outputs and 19 accepted drafts. Order was control/candidate, candidate/control, control/candidate. On the full prompt one candidate/control pair matched 96 outputs and 53 accepted drafts. Scratch savings matched the gather-only trial. The first-ID measurements exclude engine setup. They do not establish a sustained speedup.
 
@@ -332,7 +332,7 @@ The first control logged 87,905 page-ins by the end of the cold request. The can
 
 On December 13, 2026 the control was `b83698d`. The fast path now computes 32 output channels per threadgroup instead of 64. Four threads unpack each 64-value weight row, each handling 16 codes. The gate and up projections share the same activations and keep the original accumulation and BF16 rounding order. Threadgroup storage fell from 18 to 12 KiB. The distinct kernel name makes an incompatible library fail lookup instead of launching a 64-column shader on a 32-column grid.
 
-On the 48 GiB M5 Max, 15 synthetic comparisons used 256 experts with K = 2,048, N = 512 and groups of 32, 64 and 128. Each group covered skewed assignments at 65, 512 and 2,048 rows, plus uniform random and full 64-row runs at 2,048. All output words matched. Over 31 interleaved timings per variant the kernel medians fell by 7.2–14.6%. Group 64 with 2,048 skewed rows went from 1.880 to 1.647 ms. [The regression test](../tests/stage_test.py) also compares both row maps with a packed reference at N = 512. API validation passed. Shader instrumentation doubles the packed reference's storage beyond the device's 32 KiB limit, so we compared the instrumented fast path separately with saved reference outputs.
+On the 48 GiB M5 Max, 15 synthetic comparisons used 256 experts with K = 2,048, N = 512 and groups of 32, 64 and 128. Each group covered skewed assignments at 65, 512 and 2,048 rows, plus uniform random and full 64-row runs at 2,048. All output words matched. Over 31 interleaved timings per variant the kernel medians fell by 7.2–14.6%. Group 64 with 2,048 skewed rows went from 1.880 to 1.647 ms. [The regression test](../../tests/stage_test.py) also compares both row maps with a packed reference at N = 512. API validation passed. Shader instrumentation doubles the packed reference's storage beyond the device's 32 KiB limit, so we compared the instrumented fast path separately with saved reference outputs.
 
 For the [pinned tool prompt](#cold-tool-retrieval) we used its first N IDs, the original oQ4 checkpoint, NVFP4 KV, DFlash2 capped at four rows with copies, 2,048-row chunks and no autotuning. Each pair alternated the launch order of fresh generator processes. Times in seconds are medians to the first ID after engine setup. All pairs matched every generated ID, draft count and scratch size. The shorter cases improved in all 12 pairs at nominal thermal state with zero swapouts.
 
@@ -360,7 +360,7 @@ The cold median fell 2.9%. Even the fastest run was above the 12 s target. The r
 
 On December 13, 2026 we compared against `5d73a9c` on the same M5 Max. The sparse prefill kernel handles eight heads per KV group. It now carries just those eight rows of the 16-row Metal tensor accumulator between tiles. It restores the unused rows as zero for the next multiply. Row addresses are 32-bit byte offsets within one cache head (at most 131,200 × 160 bytes). Only the last partial tile needs a causal mask. The cache layout, block choices, softmax order and decode kernels are unchanged.
 
-[The stage test](../tests/stage_test.py) checks representable values against the BF16 kernel across the 512-block boundary, including a padded stride, nonuniform attention and all four block tails. API and shader validation passed for the sparse cases with both Metal 4.0 and 4.1. A separate same-buffer comparison to the prior NVFP4 kernel matched all 25,939,968 output words. The synthetic fixture used two KV heads, a stride of start + rows + 21 and up to 512 randomly selected complete blocks sorted in causal order per query.
+[The stage test](../../tests/stage_test.py) checks representable values against the BF16 kernel across the 512-block boundary, including a padded stride, nonuniform attention and all four block tails. API and shader validation passed for the sparse cases with both Metal 4.0 and 4.1. A separate same-buffer comparison to the prior NVFP4 kernel matched all 25,939,968 output words. The synthetic fixture used two KV heads, a stride of start + rows + 21 and up to 512 randomly selected complete blocks sorted in causal order per query.
 
 | Start | Rows | Paired timings | Prior median (ms) | New median (ms) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -390,7 +390,7 @@ All four cold pairs improved, for a 2.1% lower median. Two of four runs beat 12 
 
 On December 13, 2026 we compared against `2660c94` on the 48 GiB M5 Max. One thread per expert computes the counts of padded tiles and runs of up to 64 rows. An exclusive sum in each SIMD group followed by a scan of eight subtotals gives each expert its own output range. This keeps the order, bit packing and buffer sizes of the serial loop. The new kernel names require the matching Metal library.
 
-[Stage tests](../tests/stage_test.py) compare bases, tile owners, total rows, run count, packed entries and trailing sentinels against a CPU reference, including zero rows, 31/32 and 127/128 expert boundaries and concentrated assignments. API and shader validation passed with Metal 4.0 and 4.1. The C and Python graphs matched on both banks for 9, 33, 65 and 2,048 rows, with and without final logits. Plain decode and MTP depths one through three matched all 243 state buffers.
+[Stage tests](../../tests/stage_test.py) compare bases, tile owners, total rows, run count, packed entries and trailing sentinels against a CPU reference, including zero rows, 31/32 and 127/128 expert boundaries and concentrated assignments. API and shader validation passed with Metal 4.0 and 4.1. The C and Python graphs matched on both banks for 9, 33, 65 and 2,048 rows, with and without final logits. Plain decode and MTP depths one through three matched all 243 state buffers.
 
 Across 20 input shapes (16- and 32-row tiles, 0–2,048 rows), the parallel kernel took less time from encoding through completion in 619 of 620 shuffled pairs. We timed 48 dispatches with barriers per sample, 31 pairs per shape. For 2,048 rows and 16-row tiles, median time per dispatch fell from 43.37 to 10.60 µs with skewed random assignments and from 42.16 to 5.14 µs with uniform random assignments. A separate run using command-buffer GPU timestamps won all 620 pairs. GPU medians for the same two shapes fell from 39.93 to 7.50 µs and from 38.54 to 1.41 µs.
 
@@ -423,7 +423,7 @@ On December 13, 2026 we compared the same M5 Max with `4879879`. A selector find
 
 Each radix pass counts higher bins with a SIMD scan. A second scan combines two 16-bit counts per slice of the row, one for greater scores and one for ties. The 131,200-position cap bounds their sum to 32,800. Wider groups keep membership in two 64-bit masks per thread when the slice fits. The smaller kernel and longer slices can re-read scores. Prefill at 128 or more rows through 32,768 positions favors 256 threads. The usual fast path beyond that uses 512 and widens to 1,024 when there are more than 32,768 complete blocks. The tuner still compares the one-row path with 256 threads.
 
-[Regression tests](../tests/stage_test.py) compare all three widths with a stable CPU sort and check unused output, tied bins, future scores and the last legal position. They passed Metal API and shader validation with both 4.0 and 4.1. A separate 60-shape sweep covered 8–2,048 rows at 4,096–32,768 positions. The selected width beat the prior 1,024-thread kernel in 1,016 of 1,020 shuffled submission pairs. Another 23 shapes, including flat, finely separated and sorted scores, matched all expected indices and sentinels.
+[Regression tests](../../tests/stage_test.py) compare all three widths with a stable CPU sort and check unused output, tied bins, future scores and the last legal position. They passed Metal API and shader validation with both 4.0 and 4.1. A separate 60-shape sweep covered 8–2,048 rows at 4,096–32,768 positions. The selected width beat the prior 1,024-thread kernel in 1,016 of 1,020 shuffled submission pairs. Another 23 shapes, including flat, finely separated and sorted scores, matched all expected indices and sentinels.
 
 Three inputs came from layer 3 in the [frozen reference](kernel-gate-run.md). Each timing is the median per dispatch over 23 shuffled pairs. Each submission repeated the dispatch five times for prefill and 36 times for the four-row case, with barriers. Wall time includes encoding, submission and waiting. The GPU column comes from a separate run using command-buffer timestamps.
 
@@ -450,7 +450,7 @@ Neither build had a swapout during the series. Both builds met the 12-second goa
 
 On December 13, 2026 we tested full-reduction Metal Performance Primitives (MPP) tiles on the M5 Max. The fast Qwen4 graph changes only three projections. The DeltaNet gates use 16×16 tiles in place of 32×32. The 256-column Q8 mixer and BF16 router previously used 64×64. They now use 16×16 through 384 padded rows, 16×32 through 1,280 and 32×64 above that. The smallest two tiles use one SIMD group and the largest uses two. The existing requirements on precision, minimum rows and padding still apply. Keeping the reduction intact allows a bitwise comparison.
 
-[Stage tests](../tests/stage_test.py) checked the original and new kernels and the unused output tail under Metal API and shader validation. Both MSL 4.0 and 4.1 passed. In a separate differential run we replayed the fast graph with its prior dispatches and compared both banks at positions 5 and 6, with and without logits. Residual rows, persistent state and selected IDs agreed in 36 cases across 64, 96, 256, 384, 448, 1,024, 1,280, 1,408 and 2,048 rows.
+[Stage tests](../../tests/stage_test.py) checked the original and new kernels and the unused output tail under Metal API and shader validation. Both MSL 4.0 and 4.1 passed. In a separate differential run we replayed the fast graph with its prior dispatches and compared both banks at positions 5 and 6, with and without logits. Residual rows, persistent state and selected IDs agreed in 36 cases across 64, 96, 256, 384, 448, 1,024, 1,280, 1,408 and 2,048 rows.
 
 A synthetic sweep of the shipping kernels used 95 shapes, 27 shuffled pairs per shape, explicit barriers and 6–20 repeated dispatches per GPU timestamp interval. All BF16 results matched, thermals stayed nominal and the candidate won 2,403 of 2,565 GPU intervals. The 32-column gates won all 918 pairs. Six 256-column shapes between 1,472 and 1,728 rows had 0.2–1.2% slower medians.
 
@@ -508,5 +508,5 @@ through feature extraction, including file reads and allocations.
 | Qwen3.5 0.8B | 774 → 302 ms / 758 → 372 ms | 773 → 567 ms / 781 → 669 ms |
 
 `make vision-input-test` checks widening tails, both GELU modes and tiled
-attention against full matrices. See [image input](server-lanes.md#image-input)
-and the [server tests](server.md#tests) for the two-image HTTP check.
+attention against full matrices. See [image input](../server-lanes.md#image-input)
+and the [server tests](../server.md#tests) for the two-image HTTP check.

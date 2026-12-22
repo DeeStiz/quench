@@ -14,7 +14,7 @@ The result is specific to that model, seed and task selection.
 | --- | ---: | --- |
 | `mixed` | 5 | The original patch, trace, schedule, modular and two-turn inventory tasks. |
 | `code` | 5 | The original LRU, interval, overflow, stable-sort and ring-buffer tasks. |
-| `all` (alias `legacy`) | 10 | `mixed` plus `code`. This is the "strict ten-task suite" of the [service audit](engine-audit.md#task-results) and the [trellis comparison](trellis.md). Its request bytes are pinned by the self-test, so old and new `--suite all` scores stay comparable. |
+| `all` (alias `legacy`) | 10 | `mixed` plus `code`. This is the "strict ten-task suite" of the [service audit](archive/engine-audit.md#task-results) and the [trellis comparison](trellis.md). Its request bytes are pinned by the self-test, so old and new `--suite all` scores stay comparable. |
 | `extended` | 61 | Generated tasks from [eval_tasks.py](../tools/eval_tasks.py), suite version `eval-1`. |
 | `full` | 71 | `all` followed by `extended`. Use this for new baselines. |
 

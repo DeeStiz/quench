@@ -2,7 +2,7 @@
 
 The [later matched serving comparison](engine-audit.md#final-build) uses oMLX 0.8.6rc2 and measures the first correct tool fragment after load. These rc1 results measure fixed IDs. Keep the two clocks separate.
 
-**Reproduction note (December 13).** The [original harness](https://github.com/DeeStiz/quench/blob/4e84b7b/tools/bench_engine.py) used the same chunk limit with different final calls. Quench could consume all remaining rows together while oMLX reserved the last ID. The recorded medians could include flagged runs. Keep these numbers as historical observations. The [current harness](fixed-token-generation.md#checking-a-completion) aligns the split and excludes an entire pair from the medians if either arm is ineligible.
+**Reproduction note (December 13).** The [original harness](https://github.com/DeeStiz/quench/blob/4e84b7b/tools/bench_engine.py) used the same chunk limit with different final calls. Quench could consume all remaining rows together while oMLX reserved the last ID. The recorded medians could include flagged runs. Keep these numbers as historical observations. The [current harness](../fixed-token-generation.md#checking-a-completion) aligns the split and excludes an entire pair from the medians if either arm is ineligible.
 
 Measured December 8, 2026 on the 48 GiB M5 Max with main at `b35dcb8`, the oQ4 MTP checkpoint, and the oMLX 0.8.6rc1 release (`9f86abb`) run from its app's own Python so its compiled kernels load. `tools/bench_engine.py` alternated fresh `build/quench-generate` and `tools/mtp_reference.py` processes on the same prompt IDs, three pairs per row unless noted, with 2,048-row prefill chunks for both. Unless marked, every arm ran at nominal thermal state with no new swap, and each engine repeated its output in every run. Quench's MTP arm uses depth 2, batched verification and the 32,768-ID draft vocabulary; oMLX's uses depth 2. Medians in tokens per second; first ID in seconds.
 
@@ -18,7 +18,7 @@ The prompts: `p120` (120 IDs of short repeated text), `code3000` (3,000 IDs of s
 | doc4100 | 96.6 | 100.8 | 1.15 | 2.74 | first 59 |
 | doc8300 | 94.5 | 100.0 | 2.19 | 3.98 | all 64 |
 
-Where outputs part, both engines passed the accuracy check on these prompt families earlier ([native engine](native-engine.md#in-the-engine)); the split is a near-tie, not an error. On long prompts oMLX decodes 3–6% faster. Quench's sparse attention adds about 1 ms per token from 2,052 keys and does not grow from 2,100 to 8,300 IDs (GPU 9.8–9.9 ms per token, against 8.3 ms at 120 IDs). Decode GPU time was the same after 8-row and 2,048-row chunks, so the slowdown after large chunks reported earlier did not reproduce.
+Where outputs part, both engines passed the accuracy check on these prompt families earlier ([native engine](../native-engine.md#in-the-engine)); the split is a near-tie, not an error. On long prompts oMLX decodes 3–6% faster. Quench's sparse attention adds about 1 ms per token from 2,052 keys and does not grow from 2,100 to 8,300 IDs (GPU 9.8–9.9 ms per token, against 8.3 ms at 120 IDs). Decode GPU time was the same after 8-row and 2,048-row chunks, so the slowdown after large chunks reported earlier did not reproduce.
 
 ## MTP decode, 64 tokens
 
@@ -140,7 +140,7 @@ Ideas measured and set aside:
 
 ### Plain decode overlap
 
-`qd_decoder_run` now encodes each plain step while the previous one runs ([decode loop](native-engine.md#decode-loop)). December 9, 2026, 256 tokens, three alternating fresh-process pairs against main `173015a`, identical output in every run:
+`qd_decoder_run` now encodes each plain step while the previous one runs ([decode loop](../native-engine.md#decode-loop)). December 9, 2026, 256 tokens, three alternating fresh-process pairs against main `173015a`, identical output in every run:
 
 | Prompt | Main | Overlapped | Wall minus GPU per token |
 | --- | ---: | ---: | ---: |
@@ -212,7 +212,7 @@ The routed projections reach about 1 TFLOP/s: with about 64 rows per expert, unp
 
 ## Reproduce
 
-See [Checking a completion](fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:
+See [Checking a completion](../fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:
 
 ```sh
 "$PY" tools/bench_engine.py "$MODEL" "$OUT/match" --prompt p120.ids doc8300.ids \

@@ -1,7 +1,7 @@
 # Qwen4 verification on the M5 Max
 
 December 13, 2026 · 48 GiB · macOS 27.2.1 · Xcode 27.2. The [earlier
-Swift comparison](swift-qwen4.md#greedy-verification) found that changing
+Swift comparison](../swift-qwen4.md#greedy-verification) found that changing
 the number of DFlash2 proposals could change greedy output. Four rows
 avoided some differences on 128-ID answers. It still diverged on Swift
 code at output index 158 when asked for 256 IDs.
@@ -27,7 +27,7 @@ The [later BF16 trials](engine-audit.md#draft-methods) used a six-row ceiling an
 
 ## Checks
 
-Use the [exclusive window](../AGENTS.md). Run `make forward-test` for
+Use the [exclusive window](../../AGENTS.md). Run `make forward-test` for
 the synthetic Q4, Q8 and Q6 comparisons and graph checks. For a real
 checkpoint, build `make all build/chat_cli build/stages.metallib`, then
 run this with each target and with the same prompt IDs. Replace the output
@@ -149,6 +149,6 @@ comparison measures depth one. It does not predict DFlash2 throughput.
 On Swift oQ4e both depth-one builds matched plain output for all 192 IDs
 on the same tasks. With BF16 KV the original model matched plain output
 for 96 IDs on code and reasoning at depth one, depth two and DFlash2
-capped at four. [The kernel test](../tests/verify_rows_test.py) checks
+capped at four. [The kernel test](../../tests/verify_rows_test.py) checks
 every batched width against individual rows, including a nonzero start
 and a partial final group.

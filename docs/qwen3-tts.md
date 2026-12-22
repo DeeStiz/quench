@@ -150,7 +150,7 @@ Not covered: prefills over 128 rows (the chunked path) and teacher-forced PyTorc
 | Prefill, 10 rows, warm | 19 ms | 18 ms |
 | Encoding one frame's 682 dispatches on the CPU | 0.19 ms | |
 
-- A frame streams about 5.3 GB of weights: 2.8 GB for the talker step and 15 × 0.16 GB for the predictor. At 12.7 ms that is about 420 GB/s, 68% of peak. That is close to what Quench's chat decode reaches with similarly sized dependent steps (360–500 GB/s, [baseline](baseline.md)).
+- A frame streams about 5.3 GB of weights: 2.8 GB for the talker step and 15 × 0.16 GB for the predictor. At 12.7 ms that is about 420 GB/s, 68% of peak. That is close to what Quench's chat decode reaches with similarly sized dependent steps (360–500 GB/s, [baseline](archive/baseline.md)).
 - **First-prefill wall time is unattributed.** Across four processes it took 1,084, 980, 1,129 and 279 ms, against 18–27 ms of GPU time; the warm prefill in the same process took 19 ms. Mapping the 3.6 GiB file into the GPU on first use is the likely cause, but this was not measured. This is about a second before the first frame. Stage d found the same cost after idle gaps and now pins the weights; see [Idle requests and pinned weights](#idle-requests-and-pinned-weights).
 - **Depth.** Teacher-forced over `ref1`'s 600 frames, the median was 14.0 ms a frame and 14.1 ms over the last 50 (positions 560–609), in a separate window from the 13.0 ms runs. Attention over the longer cache is a small share at this depth; positions up to 2,560 were not timed.
 - `MTLDevice.currentAllocatedSize` is 4.15 GiB with 2,560 positions, and it includes the no-copy file buffer: 3.59 GiB of weights plus 0.56 GiB of KV and scratch. That matches the plan above.

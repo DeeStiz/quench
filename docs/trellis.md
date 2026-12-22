@@ -142,7 +142,7 @@ The following SHA-256 digests identify the measured build.
 
 ### Chat and reuse
 
-One isolated server per model with 131,072 positions, BF16 KV, DFlash2 capped at six rows, 2,048-row chunks and a 2 GiB parking budget. We ran [the strict suite](../tools/reasoning_bench.py) with seed 117, temperature zero, top-p 0.95, top-k 20 and zero presence penalty. First pass with thinking disabled (256 output IDs per turn), then low effort (4,096). Each pass includes a two-turn tool request with a fixed inventory reply. No generated code or model-selected tools ran. The [earlier service audit](engine-audit.md#task-results) also tested high and extra-high effort. These ten deterministic tasks overlap across passes.
+One isolated server per model with 131,072 positions, BF16 KV, DFlash2 capped at six rows, 2,048-row chunks and a 2 GiB parking budget. We ran [the strict suite](../tools/reasoning_bench.py) with seed 117, temperature zero, top-p 0.95, top-k 20 and zero presence penalty. First pass with thinking disabled (256 output IDs per turn), then low effort (4,096). Each pass includes a two-turn tool request with a fixed inventory reply. No generated code or model-selected tools ran. The [earlier service audit](archive/engine-audit.md#task-results) also tested high and extra-high effort. These ten deterministic tasks overlap across passes.
 
 The final prompt asks for the stored quantity for depot 0105 among 384 rows. It crosses the sparse attention threshold and multiple prefill chunks. The expected answer is 7684. The retry checks both identical text and the number of cached input IDs. One request pair per model is a functional check and a latency sample.
 

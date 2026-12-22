@@ -4,7 +4,7 @@ For the same prompt serialization at matched precision, see the [December 14 tri
 
 This is the historical oMLX timeline. The [native DFlash2 tool report](dflash-performance.md#65536-token-tool-request) records the later cold and warm runs and their different cache precision.
 
-The 48 GiB M5 Max served the frozen 65,536-token Qwen4 oQ4 request from an already loaded oMLX v0.8.6rc1 server at `9f86abb`. Each arm used a fresh process and SSD prefix cache, a short warmup, the same 28 GB server guard, GPU prefill and the installed MTP head. The client checked zero cached prompt tokens and the complete `lookup_inventory({"station":"Cedar"})` response. The interval ends at the first streamed tool-call fragment from the verified response. Run ID `20261208T0050Z-prefill-critical-path`. [Reference settings and acceptance](benchmarks.md#kernel-gate)
+The 48 GiB M5 Max served the frozen 65,536-token Qwen4 oQ4 request from an already loaded oMLX v0.8.6rc1 server at `9f86abb`. Each arm used a fresh process and SSD prefix cache, a short warmup, the same 28 GB server guard, GPU prefill and the installed MTP head. The client checked zero cached prompt tokens and the complete `lookup_inventory({"station":"Cedar"})` response. The interval ends at the first streamed tool-call fragment from the verified response. Run ID `20261208T0050Z-prefill-critical-path`. [Reference settings and acceptance](../benchmarks.md#kernel-gate)
 
 ## Ordinary client result
 
@@ -19,7 +19,7 @@ Requesting 4,096 rows added 0.128–0.634 seconds in every pair. The scheduler i
 
 ## Request timeline
 
-The lightweight observer adds a completion handler to the isolated server's Metal command buffers. It reads their GPU start/end times after completion and timestamps the CPU's PLE gathers and row assembly, including work in the prefetch thread. The analyzer clips all intervals to the client window and takes their union. The output counts each instant once across the GPU command-buffer windows, host PLE outside those windows, and the remainder. The GPU interval can include preemption or internal idle time. Host PLE can overlap other CPU work. Crediting a time saving requires a measured implementation of the work in that interval. [Metal timing properties](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime) · [Observer and analyzer](../tools/request_timeline.py)
+The lightweight observer adds a completion handler to the isolated server's Metal command buffers. It reads their GPU start/end times after completion and timestamps the CPU's PLE gathers and row assembly, including work in the prefetch thread. The analyzer clips all intervals to the client window and takes their union. The output counts each instant once across the GPU command-buffer windows, host PLE outside those windows, and the remainder. The GPU interval can include preemption or internal idle time. Host PLE can overlap other CPU work. Crediting a time saving requires a measured implementation of the work in that interval. [Metal timing properties](https://developer.apple.com/documentation/metal/mtlcommandbuffer/gpustarttime) · [Observer and analyzer](../../tools/request_timeline.py)
 
 The first four instrumented pairs had nominal thermal samples at both ends. The fifth pair's 2,048 arm finished above nominal. Its replacement passed continuous warmup and sampled thermal checks. The table gives medians across the five eligible pairs in seconds.
 
@@ -28,7 +28,7 @@ The first four instrumented pairs had nominal thermal samples at both ends. The 
 | 2,048 | 13.07 | 11.99 | 0.51 | 0.56 | 0.55 |
 | 4,096 | 14.13 | 12.86 | 0.63 | 0.64 | 0.43 |
 
-The three disjoint durations sum to the client interval in each individual arm. Column medians are computed independently. At 2,048 the observer recorded about 19,000 command buffers per request. Host PLE outside their windows accounts for about half a second, including any overlap with other CPU work. Their generic encoder labels leave the time owned by individual DeltaNet, attention and MoE stages unresolved. For the Step 2 projection the attributable savings from these measurements are zero. The four-stage synchronized profile remains a diagnostic. [Gate requirements](benchmarks.md#kernel-gate)
+The three disjoint durations sum to the client interval in each individual arm. Column medians are computed independently. At 2,048 the observer recorded about 19,000 command buffers per request. Host PLE outside their windows accounts for about half a second, including any overlap with other CPU work. Their generic encoder labels leave the time owned by individual DeltaNet, attention and MoE stages unresolved. For the Step 2 projection the attributable savings from these measurements are zero. The four-stage synchronized profile remains a diagnostic. [Gate requirements](../benchmarks.md#kernel-gate)
 
 A separate Instruments diagnostic measured 12.19 seconds of target GPU activity in a 13.67-second client bracket. The trace recorded 10,237 active intervals. The same generic MLX compute encoder label appeared 10,225 times. The host recorded 6,872 new swapouts during collection, excluding this run from the timing comparison. This device reported stage-boundary timestamp sampling support and no dispatch-boundary sampling support.
 

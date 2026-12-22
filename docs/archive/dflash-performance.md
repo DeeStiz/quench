@@ -1,6 +1,6 @@
 # DFlash2 on Qwen4 oQ4, December 11, 2026
 
-This report covers [PR #117](https://github.com/DeeStiz/quench/commit/4441bc5a1998eaa90e16ebd0840704a2b2822786). For binary defaults and server configuration options see [the server guide](server.md).
+This report covers [PR #117](https://github.com/DeeStiz/quench/commit/4441bc5a1998eaa90e16ebd0840704a2b2822786). For binary defaults and server configuration options see [the server guide](../server.md).
 
 The [verification report](qwen4-verification.md) covers the later reduction-order and boundary fixes. For profiling both heads use [the updated submission path](engine-audit.md#measuring-speculative-decoding).
 
@@ -16,7 +16,7 @@ The [verification report](qwen4-verification.md) covers the later reduction-orde
 
 Use the 48 GiB M5 Max on AC and one engine at a time. The candidate code is `a9b7b6d`. The native baseline is `77cd946df127e08e0a605313dc146a8bb682589b`. Use the installed `TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp` and `RadixArk/Qwen4-35B-A3B-Dflash2` checkpoints. The SHA-256 of the seven lowercase oQ4 shard SHA-256 digests in filename order, each followed by LF, is `d007fb8ed818309926157b49c27aaeb55d04c8a7408633d69005ff50ff045d44`. The draft weights have SHA-256 `50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`.
 
-Set `MODEL` and `DFLASH` to the two checkpoint directories, `PY` to the test interpreter, `REQ` to the pinned request file and `OUT` to the timing output path. Use the [approved isolation procedure](../AGENTS.md) for the GPU and benchmark commands.
+Set `MODEL` and `DFLASH` to the two checkpoint directories, `PY` to the test interpreter, `REQ` to the pinned request file and `OUT` to the timing output path. Use the [approved isolation procedure](../../AGENTS.md) for the GPU and benchmark commands.
 
 ```sh
 make portable-test

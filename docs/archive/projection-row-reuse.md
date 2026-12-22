@@ -1,16 +1,16 @@
 # Projection row reuse
 
-> [Historical stage gate](experiments.md#early-stage-gates). See the [later short-row sweep](m5-small-rows.md) for decode and verification shapes.
+> [Historical stage gate](../experiments.md#early-stage-gates). See the [later short-row sweep](m5-small-rows.md) for decode and verification shapes.
 
 The [staged projection kernel](staged-projection.md) has replaced the kernels described here.
 
-**Decision at the time.** Hold Step 3. Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and cut its warm GPU time from 7.9 ms to 6.9 ms. At every offset, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
+**Decision at the time.** Hold Step 3. Sharing each unpacked weight tile across four row tiles cut the native Gated DeltaNet stage from about 11.2 ms to 6.7 ms on full 2,048-row chunks. All 20 stage/offset cases still pass the frozen numerical gate. A follow-up applied the same idea to the expert-grouped MoE projections and cut its warm GPU time from 7.9 ms to 6.9 ms. At every offset, every native MoE, DeltaNet and hyper-connection median is still slower than pinned oMLX. DeltaNet is about 1.7 times the reference and MoE about 2 times. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Previous timings](step2-parity.md)
 
 ## What changed
 
-`affine_projection` unpacks a 32-channel by 64-input weight tile for every 32-row output tile. `affine_projection_rows` in [packed.metal](../src/packed.metal) unpacks the tile once and runs the same 32×32×64 multiply-accumulate against four row tiles, each with its own FP32 accumulator. Every output element sees the same sequence of operations, so results match the old kernel bit-for-bit.
+`affine_projection` unpacks a 32-channel by 64-input weight tile for every 32-row output tile. `affine_projection_rows` in [packed.metal](../../src/packed.metal) unpacks the tile once and runs the same 32×32×64 multiply-accumulate against four row tiles, each with its own FP32 accumulator. Every output element sees the same sequence of operations, so results match the old kernel bit-for-bit.
 
-The [graph builder](../tests/reference/native_stages.py) selects it for dense packed projections with whole 128-row groups and at least 128 output channels. The partitioned hyper-connection down-projection and the short tail chunks keep the old kernel. Expert-grouped MoE projections are covered [below](#expert-grouped-moe-projections).
+The [graph builder](../../tests/reference/native_stages.py) selects it for dense packed projections with whole 128-row groups and at least 128 output channels. The partitioned hyper-connection down-projection and the short tail chunks keep the old kernel. Expert-grouped MoE projections are covered [below](#expert-grouped-moe-projections).
 
 ## Measurements
 
@@ -79,4 +79,4 @@ Under `$ARCHIVE/step2` (external Step 2 archive; see [step2-handoff.md](step2-ha
 - Expert-run full gate repeat: `20261207T210443Z-expert-runs-full-repeat-59i2scpl`, `results.json` SHA-256 `3b4514b6f058341dab4bb4d54e6850fad585eef88f65175a9b0993373a86a00e`
 - Expert-run and tile-shape probes, with their scripts: `20261207T210600Z-expert-runs-probes`
 
-All runs were on AC power with normal memory pressure and zero new host swapouts. The [run summaries](../benchmarks/speed-history.csv) and [individual trials](../benchmarks/trials.csv) include all five gate runs.
+All runs were on AC power with normal memory pressure and zero new host swapouts. The [run summaries](../../benchmarks/speed-history.csv) and [individual trials](../../benchmarks/trials.csv) include all five gate runs.

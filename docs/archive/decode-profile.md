@@ -1,6 +1,6 @@
 # Where a decode token's time goes
 
-> [Historical measurements](experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../tests/reference/). Use [native generation](fixed-token-generation.md) for current commands.
+> [Historical measurements](../experiments.md#early-stage-gates). The Python runner moved to [the test oracle](../../tests/reference/). Use [native generation](../fixed-token-generation.md) for current commands.
 
 Measured December 8, 2026 on the M5 Max with the local model service stopped. Kernel and runner code matched `bde8070`; the profiling options below were added afterward. The prompt was “ the capital of Japan” (`--ids 279 6511 314 6124 --chunk 4 --omlx-prefill-schedule`) with 32 greedy outputs. Every profiled, skipped-free and MTP run emitted the same 32 IDs.
 
@@ -188,4 +188,4 @@ With `--profile-dispatches host`, depth-2 coding took 391 ms of wall time and 31
 2. **Speed up the weight-streaming kernels.** Partly done: see [One-row projection and block injection kernels](#one-row-projection-and-block-injection-kernels). The projections now reach 470–530 GB/s in isolation. `hc_window_up8` is already near 410 GB/s.
 3. **Deprioritize fusion that only cuts dispatches.** Removing the short DeltaNet, norm and residual steps would save little GPU time on its own.
 4. **Host submission is a small lever.** Encode plus commit-to-start is about 0.35 ms per token with cached rows.
-5. **Use depth 2 with the batched verifier for MTP.** It is the only depth here that beat base decode. On current main it reaches 158–162 tokens/s on coding and reasoning with the draft vocabulary. The next lever there is host time between submissions. (Since then the decode and MTP loops moved to C and reached about 190 tokens/s; see [native engine](native-engine.md).)
+5. **Use depth 2 with the batched verifier for MTP.** It is the only depth here that beat base decode. On current main it reaches 158–162 tokens/s on coding and reasoning with the draft vocabulary. The next lever there is host time between submissions. (Since then the decode and MTP loops moved to C and reached about 190 tokens/s; see [native engine](../native-engine.md).)

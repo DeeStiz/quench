@@ -152,7 +152,7 @@ Two tests hold this without a GPU. `make graph-scratch-test` runs the three buil
 
 ## Bounded index scoring
 
-Each Qwen4 sparse attention layer scores every query row against complete four-token blocks. The [original fused scoring kernel](fused-index-scoring.md) reduces four head scores to one FP32 value per block. At 65,536 positions a 2,048-row chunk writes 128 MiB of these scores. At 131,072 it writes 256 MiB. The selector needs only one row at a time.
+Each Qwen4 sparse attention layer scores every query row against complete four-token blocks. The [original fused scoring kernel](archive/fused-index-scoring.md) reduces four head scores to one FP32 value per block. At 65,536 positions a 2,048-row chunk writes 128 MiB of these scores. At 131,072 it writes 256 MiB. The selector needs only one row at a time.
 
 The fast graph now scores a band of adjacent rows, selects 512 blocks per row and reuses the score buffer for the next band. It writes the picks into their original positions for one attention dispatch over the entire chunk. The absolute query positions, causal mask, tie rule, output order and selector thread count still refer to the same chunk. This keeps the four-token indexing and the remaining attention work unchanged.
 

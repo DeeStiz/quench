@@ -2,27 +2,27 @@
 
 The Qwen4 target is 12.0 seconds to the first correct tool delta on oQ4 with a loaded model and a cold 64K prefix-cache miss on the 48 GiB M5 Max. Compare at matched precision and record peak memory. Measure decode latency, process start to first token, and [oQ6 context headroom](qwen4.md#what-oq6-could-fit-on-48-gib) separately as those paths become available.
 
-**December 14, matched precision.** [Quench and oMLX 0.8.6rc2](engine-audit.md#final-build) used the same checkpoint, BF16 KV, DFlash2 and all 65,536 input IDs. The cold medians were 11.4574 and 12.7591 s. A separate diagnostic matched the 28 output IDs. The [service request](engine-audit.md#service-workload) uses 65,532 IDs because its tool schema omits an empty description.
+**December 14, matched precision.** [Quench and oMLX 0.8.6rc2](archive/engine-audit.md#final-build) used the same checkpoint, BF16 KV, DFlash2 and all 65,536 input IDs. The cold medians were 11.4574 and 12.7591 s. A separate diagnostic matched the 28 output IDs. The [service request](archive/engine-audit.md#service-workload) uses 65,532 IDs because its tool schema omits an empty description.
 
-**Earlier December 13 result.** [Narrow MPP projections](adapter-qualification.md#narrow-mpp-projections) improved first-ID time in 29 of 32 short-prompt pairs. On the cooled 65,536-ID server test, the medians were 11.9294 s before and 11.8938 s after. All four candidate runs met the target. The small median difference leaves the long-prompt effect uncertain.
+**Earlier December 13 result.** [Narrow MPP projections](archive/adapter-qualification.md#narrow-mpp-projections) improved first-ID time in 29 of 32 short-prompt pairs. On the cooled 65,536-ID server test, the medians were 11.9294 s before and 11.8938 s after. All four candidate runs met the target. The small median difference leaves the long-prompt effect uncertain.
 
-**Earlier December 13 result.** [Sparse index selection](adapter-qualification.md#sparse-index-selection) met the cold target in four of four cooled trials. The prior build also passed all four. Medians were 11.8682 s and 11.8937 s respectively. Both won two pairs, so this result establishes the target latency on these runs without establishing a reliable end-to-end gain.
+**Earlier December 13 result.** [Sparse index selection](archive/adapter-qualification.md#sparse-index-selection) met the cold target in four of four cooled trials. The prior build also passed all four. Medians were 11.8682 s and 11.8937 s respectively. Both won two pairs, so this result establishes the target latency on these runs without establishing a reliable end-to-end gain.
 
-**Earlier December 13 result.** [Narrow NVFP4 accumulators](adapter-qualification.md#narrow-nvfp4-attention-accumulators) reduced the cooled cold median from 12.2524 to 12.0009 s over four pairs. Two of four runs beat 12 s. All 16 cold and warm calls were correct. The median in that series missed the target by 0.9 ms.
+**Earlier December 13 result.** [Narrow NVFP4 accumulators](archive/adapter-qualification.md#narrow-nvfp4-attention-accumulators) reduced the cooled cold median from 12.2524 to 12.0009 s over four pairs. Two of four runs beat 12 s. All 16 cold and warm calls were correct. The median in that series missed the target by 0.9 ms.
 
-**Earlier December 13 result.** [Narrow Q4 expert tiles](adapter-qualification.md#narrow-q4-expert-tiles) reduced the cooled cold median from 12.600 to 12.230 s over three pairs. Every call was correct.
+**Earlier December 13 result.** [Narrow Q4 expert tiles](archive/adapter-qualification.md#narrow-q4-expert-tiles) reduced the cooled cold median from 12.600 to 12.230 s over three pairs. Every call was correct.
 
-**December 11 follow-up.** The [native KV comparison](adapter-qualification.md#cold-tool-retrieval) returned the right call on all eight requests. The best cold result in that comparison was 14.003 s. [Later cooled pairs](adapter-qualification.md#qwen4-prefill-and-tool-latency) reached a 13.083 s cold median. Different thermals prevent attributing the change from the earlier runs to code.
+**December 11 follow-up.** The [native KV comparison](archive/adapter-qualification.md#cold-tool-retrieval) returned the right call on all eight requests. The best cold result in that comparison was 14.003 s. [Later cooled pairs](archive/adapter-qualification.md#qwen4-prefill-and-tool-latency) reached a 13.083 s cold median. Different thermals prevent attributing the change from the earlier runs to code.
 
-**Earlier December 11 result.** The [native DFlash2 and NVFP4 runs](dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](prefill-request-timing.md) used different cache precision. Use the [December 14 comparison](engine-audit.md#final-build) for matched precision.
+**Earlier December 11 result.** The [native DFlash2 and NVFP4 runs](archive/dflash-performance.md#65536-token-tool-request) returned the correct call in 20.330 and 22.004 seconds cold, missing the target. Exact warm retries took 0.206 and 0.214 seconds. One cold run saw host swapouts. The [earlier oMLX request](archive/prefill-request-timing.md) used different cache precision. Use the [December 14 comparison](archive/engine-audit.md#final-build) for matched precision.
 
-The December 7 [stage gate](kernel-gate-run.md) and [loading tests](speed-experiments.md#full-backbone-read-only-mapping) are historical. See [current status](current-status.md) for whole-request evidence. For GPU measurements follow the [working guide](../AGENTS.md).
+The December 7 [stage gate](archive/kernel-gate-run.md) and [loading tests](archive/speed-experiments.md#full-backbone-read-only-mapping) are historical. See [current status](current-status.md) for whole-request evidence. For GPU measurements follow the [working guide](../AGENTS.md).
 
-Native output is judged for accuracy against pinned oMLX with `tools/check_accuracy.py`: logits (KL, largest difference, greedy picks) and one-row layer errors must stay within oMLX's own variation across chunk sizes, and greedy disagreements must be near-ties. Bit-for-bit parity is required only between the C engine and the Python test reference in `tests/reference/`. Separate runs measure end-to-end speed with boundary collection disabled. Use the same pinned prompt IDs for native and oMLX tool runs. [Fixed-token numerical and performance checks](fixed-token-generation.md) · [Ordinary 64K request](prefill-request-timing.md)
+Native output is judged for accuracy against pinned oMLX with `tools/check_accuracy.py`: logits (KL, largest difference, greedy picks) and one-row layer errors must stay within oMLX's own variation across chunk sizes, and greedy disagreements must be near-ties. Bit-for-bit parity is required only between the C engine and the Python test reference in `tests/reference/`. Separate runs measure end-to-end speed with boundary collection disabled. Use the same pinned prompt IDs for native and oMLX tool runs. [Fixed-token numerical and performance checks](fixed-token-generation.md) · [Ordinary 64K request](archive/prefill-request-timing.md)
 
-The [latency experiments](adapter-qualification.md#latency-experiments) compare against `381d7b0`. Report model load separately from chat latency. For music, time the whole pipeline as well as the individual stages and compare the latent and waveform on identical codes.
+The [latency experiments](archive/adapter-qualification.md#latency-experiments) compare against `381d7b0`. Report model load separately from chat latency. For music, time the whole pipeline as well as the individual stages and compare the latent and waveform on identical codes.
 
-The [Qwen4 prefill comparison](adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
+The [Qwen4 prefill comparison](archive/adapter-qualification.md#combined-prefill-checks) records both a fixed cooldown and a repeat with a thermal check before every launch. Host paging varied even with nominal starts. Compare within pairs and inspect the swap counters.
 
 The [trellis comparison](trellis.md) holds the native engine, prompt IDs and drafting policy fixed across three Qwen4 checkpoints. It measures the cost of changing models. Quantizer quality against BF16 needs a common source model.
 
@@ -43,7 +43,7 @@ a live answer will do.
 
 ## Reading the trial data
 
-Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
+Start with [reproduction and exclusions](archive/engine-audit.md#reproducing-the-service-trials). The file dates mark the series. Use the recorded build, prompt and timing boundary to identify a comparison. Keep excluded attempts for correctness and exclude the whole affected pair or round from speed comparisons.
 
 | Data | Compare within | Common mistake |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Start with [reproduction and exclusions](engine-audit.md#reproducing-the-service
 
 Compare task-suite runs between builds with [reasoning_compare.py](evaluation.md#comparing-two-builds). It reports flipped tasks and an exact McNemar p-value. On the 71-task suite, the smallest detectable difference is six one-way flips.
 
-For the earlier [fixed-ID baseline](baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
+For the earlier [fixed-ID baseline](archive/baseline.md) and [kernel gate](#kernel-gate), use their original controls. The [decision log](experiments.md) records which results carried forward.
 
 ## Core AI text embedding measurements
 
@@ -103,7 +103,7 @@ python3.15 tools/check_accuracy.py "$REF" "$OUT" --floor "$ALT1" "$ALT2" "$ALT3"
 
 ## Qwen4 parking comparisons
 
-[December 13 trials](qwen4-sparse-trials.md) separate memory held by parked
+[December 13 trials](archive/qwen4-sparse-trials.md) separate memory held by parked
 states from process footprint. Compare identical prompt IDs, chunk boundaries,
 draft settings and slot budgets. Include each previous answer when measuring
 continuations. Omitting it exercises a fork. Check restored positions, output
@@ -152,14 +152,14 @@ Run the capture with the installed TokenAI oQ4 checkpoint and a Python 3.15 envi
 HF_HUB_OFFLINE=1 python3.15 tools/capture_inputs.py "$HOME/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp" "$TMPDIR/qwen4-inputs.json"
 ```
 
-The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the oMLX revision used for the timing run. Tokenization is offline and needs no model server. The December 7 run used this manifest for four short activation fixtures and captured stage boundaries on a separate 64K serving request. Speculative draft replay remains pending. [Capture and replay](kernel-gate-run.md#reproduce-the-run)
+The command verifies the seven metadata and tokenizer fingerprints before importing the publisher tokenizer, hashes all seven shards with bounded reads, and saves a single JSON manifest atomically. It records the original messages and tools, client and encoder options, rendered chat, and exact token IDs for plain Unicode text, default and disabled thinking, multi-turn chat, and a tool follow-up. It also records the oMLX revision used for the timing run. Tokenization is offline and needs no model server. The December 7 run used this manifest for four short activation fixtures and captured stage boundaries on a separate 64K serving request. Speculative draft replay remains pending. [Capture and replay](archive/kernel-gate-run.md#reproduce-the-run)
 
 ### Repeating the comparisons
 
-- **Matched 64K tool latency.** Repeat the [paired test](engine-audit.md#reproducing-the-service-trials) with the [fixture and serialization flag](dflash-performance.md#65536-token-tool-request). Compare the same KV precision, prefix state and output budget. Measure from the client through the first correct tool fragment. Report setup, first ID, peak memory and warm reuse separately. Profile routed experts and sparse attention by chunk in separate diagnostic runs.
-- **Drafting and reuse.** See [matched draft settings](engine-audit.md#draft-methods) and the [conversation replay](engine-audit.md#returning-to-a-long-prompt). A direct comparison needs the same prompts, chunk boundaries, cache precision and sampling settings for plain, MTP and DFlash2. Record complete greedy outputs, accepted drafts, verification time and the prompt IDs reused on follow-ups.
+- **Matched 64K tool latency.** Repeat the [paired test](archive/engine-audit.md#reproducing-the-service-trials) with the [fixture and serialization flag](archive/dflash-performance.md#65536-token-tool-request). Compare the same KV precision, prefix state and output budget. Measure from the client through the first correct tool fragment. Report setup, first ID, peak memory and warm reuse separately. Profile routed experts and sparse attention by chunk in separate diagnostic runs.
+- **Drafting and reuse.** See [matched draft settings](archive/engine-audit.md#draft-methods) and the [conversation replay](archive/engine-audit.md#returning-to-a-long-prompt). A direct comparison needs the same prompts, chunk boundaries, cache precision and sampling settings for plain, MTP and DFlash2. Record complete greedy outputs, accepted drafts, verification time and the prompt IDs reused on follow-ups.
 - **Load and idle time.** Repeat the [idle timer test](server-lanes.md#idle-wake-up). Separate process start to ready, process start to first token, and first-token latency after more than five idle minutes. Record warm or evicted file caches, residency policy, keep-warm interval and counter scope.
-- **Host variation.** Apply the [timing and memory checks](engine-audit.md#configuration-and-timing). Alternate fresh processes on AC power under consistent warmup and cooldown. Record thermals, compression and swap deltas. Rebaseline the fastest comparison configuration before a new speed claim.
+- **Host variation.** Apply the [timing and memory checks](archive/engine-audit.md#configuration-and-timing). Alternate fresh processes on AC power under consistent warmup and cooldown. Record thermals, compression and swap deltas. Rebaseline the fastest comparison configuration before a new speed claim.
 
 ### Comparing the December 7 MTP heads
 
@@ -169,23 +169,23 @@ On the same M5 Max, measure base-only decoding, the prior head, and the refreshe
 
 ## Where to optimize
 
-Start with the [speedup candidates](speedup-candidates.md), the [Quench prefill profile](engine-audit.md#prefill-profile) and [tested alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace, before the native engine existed. Recheck their cost on the current precision and request before using them to predict gains.
+Start with the [speedup candidates](speedup-candidates.md), the [Quench prefill profile](archive/engine-audit.md#prefill-profile) and [tested alternatives](archive/engine-audit.md#q4-expert-and-q8-projection-alternatives). The priorities below came from the earlier oMLX trace, before the native engine existed. Recheck their cost on the current precision and request before using them to predict gains.
 
 Several items in the list below now have a recorded outcome. Read the result before repeating one.
 
 | Item below | Outcome |
 | --- | --- |
-| Token-grouped 4-bit `gather_qmm` with fused SwiGLU | Done: [fused gate, up and SwiGLU](speed-experiments.md#initial-measurements-on-the-48-gib-m5-max), [row gather](adapter-qualification.md#qwen4-expert-row-gather), [narrow tiles](adapter-qualification.md#narrow-q4-expert-tiles) |
-| Last-layer prefill row pruning | Done for intermediate chunks on the DFlash2 path. No sustained speedup was established ([intermediate chunks](adapter-qualification.md#qwen4-intermediate-prefill-chunks)). |
-| Larger prefill chunks | Rejected: 4,096 rows was slower at 65,536 IDs and changed output IDs ([prefill and tool latency](adapter-qualification.md#qwen4-prefill-and-tool-latency)). |
+| Token-grouped 4-bit `gather_qmm` with fused SwiGLU | Done: [fused gate, up and SwiGLU](archive/speed-experiments.md#initial-measurements-on-the-48-gib-m5-max), [row gather](archive/adapter-qualification.md#qwen4-expert-row-gather), [narrow tiles](archive/adapter-qualification.md#narrow-q4-expert-tiles) |
+| Last-layer prefill row pruning | Done for intermediate chunks on the DFlash2 path. No sustained speedup was established ([intermediate chunks](archive/adapter-qualification.md#qwen4-intermediate-prefill-chunks)). |
+| Larger prefill chunks | Rejected: 4,096 rows was slower at 65,536 IDs and changed output IDs ([prefill and tool latency](archive/adapter-qualification.md#qwen4-prefill-and-tool-latency)). |
 | MTP with three speculative tokens | Rejected: depth two is the default ([generation trials](experiments.md#qwen4-generation)). |
-| DFlash2 block drafting | Done ([draft methods](engine-audit.md#draft-methods)). |
+| DFlash2 block drafting | Done ([draft methods](archive/engine-audit.md#draft-methods)). |
 | Fused Metal top-k and top-p verify sampling | Done: the batched GPU top-k path ([chat server](current-status.md#buildquench-server-chat-server)). |
-| Overlapping PLE staging beside layer 0 | Low value: about 0.2 ms of GPU work precedes the read. Concurrent row reads were done instead ([decode profile](decode-profile.md#concurrent-ple-row-reads)). |
-| Low-dispatch and fused decode launches | Low value where only dispatches are removed ([decode profile](decode-profile.md#what-this-implies)). |
-| Shared and routed MoE fusion, skinny verify products | Partly tested: [Q4 and Q8 alternatives](engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the current dispatch. |
-| `MADV_WILLNEED` read-ahead | Slowed a Qwen4 model switch ([trial](adapter-qualification.md#switch-read-ahead-trial)) and was dropped for idle Qwen3-TTS requests ([pinned weights](qwen3-tts.md#idle-requests-and-pinned-weights)). `mincore()` recovery has no recorded run. |
-| NVFP4 KV as a capacity tier | Done. BF16 is the tested primary's choice after the [precision sweep](engine-audit.md#precision-choice). |
+| Overlapping PLE staging beside layer 0 | Low value: about 0.2 ms of GPU work precedes the read. Concurrent row reads were done instead ([decode profile](archive/decode-profile.md#concurrent-ple-row-reads)). |
+| Low-dispatch and fused decode launches | Low value where only dispatches are removed ([decode profile](archive/decode-profile.md#what-this-implies)). |
+| Shared and routed MoE fusion, skinny verify products | Partly tested: [Q4 and Q8 alternatives](archive/engine-audit.md#q4-expert-and-q8-projection-alternatives) kept the current dispatch. |
+| `MADV_WILLNEED` read-ahead | Slowed a Qwen4 model switch ([trial](archive/adapter-qualification.md#switch-read-ahead-trial)) and was dropped for idle Qwen3-TTS requests ([pinned weights](qwen3-tts.md#idle-requests-and-pinned-weights)). `mincore()` recovery has no recorded run. |
+| NVFP4 KV as a capacity tier | Done. BF16 is the tested primary's choice after the [precision sweep](archive/engine-audit.md#precision-choice). |
 
 `QxA8` activations, the FP8 indexer cache, SSD KV spill, idle release and the oQ6 checks have no recorded Quench run.
 
@@ -197,11 +197,11 @@ Earlier trials at oMLX revision `882afa12` and later `v0.8.6rc1` and Splash `1.7
 
 ## Kernel gate
 
-These are the historical Step 2 rules. [Numerical parity](step2-parity.md) and [typed weight loading](speed-experiments.md#full-backbone-read-only-mapping) qualified the original route. Later [integrated replays](engine-audit.md#integrated-verification) checked accuracy without repeating that loader decision.
+These are the historical Step 2 rules. [Numerical parity](archive/step2-parity.md) and [typed weight loading](archive/speed-experiments.md#full-backbone-read-only-mapping) qualified the original route. Later [integrated replays](archive/engine-audit.md#integrated-verification) checked accuracy without repeating that loader decision.
 
 The December 7 reference (`v0.8.6rc1`) runs on MLX’s Metal backend—using M5’s GPU Neural Accelerators across 4-bit and 6-bit MoE prefill, QSA block scoring, and hyper-connection prefill—plus custom Metal kernels for Gated DeltaNet, sparse attention, and fused decode/verify. The native runner must therefore target **Metal 4 / Metal Performance Primitives (`mpp::tensor_ops`)** directly on the M5 Max for the gate (compiled into a capability-gated metallib); an early-Apple-Silicon `simdgroup_matrix` kernel would not be competitive against MLX’s M5 path.
 
-The December 7 pinned cold median was 32.204 s across five trials, a 20.204 s gap to the target. A separate thermally recorded trial took 13.877 s cold, a 1.877 s gap. That spread makes a contemporaneous paired reference essential. The existing stage captures support the numerical check below. The GPU-ready loader route has since qualified in all five pairs; the projected-time route was not pursued further. [Pinned timings and conditions](kernel-gate-run.md#pinned-server-timings)
+The December 7 pinned cold median was 32.204 s across five trials, a 20.204 s gap to the target. A separate thermally recorded trial took 13.877 s cold, a 1.877 s gap. That spread makes a contemporaneous paired reference essential. The existing stage captures support the numerical check below. The GPU-ready loader route has since qualified in all five pairs; the projected-time route was not pursued further. [Pinned timings and conditions](archive/kernel-gate-run.md#pinned-server-timings)
 
 1. Write standalone clean-room **Metal 4 / MPP tensor-op** kernels for the oQ4 routed experts (4-bit affine), Gated DeltaNet, sparse attention, and hyper-connections using the checkpoint’s packed weights and 16-bit activations. Use **real chunked prefill shapes** (`[C, D]` matching the Step 0 prefill chunk size `C` for MoE, DeltaNet, and hyper-connections, plus growing KV/index history from `0` to `64K` for sparse attention)—not a single unrealistic 64K contiguous activation tensor. Include a token-grouped MoE variant (with routing/scatter costs) and test whether tighter native scratch arenas allow a larger evenly split chunk size `C` within budget.
 2. Time each kernel against the fastest current oMLX path for the same stage, on the same tensors and inputs, on the same Mac under controlled thermals. Alternate the order and record repeats and ranges. Check that outputs match the [per-layer fixtures](#per-layer-activation-fixtures) within a documented tolerance.

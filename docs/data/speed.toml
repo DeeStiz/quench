@@ -30,7 +30,7 @@ plain = "131.4 / 131.2 / 124.6"
 drafted = "222.6 / 247.8 / 481.7"
 date = 2026-12-13
 commit = "869eb2d3833363b590be02009db26d7f5e68aed7"
-source = "docs/engine-audit.md#draft-methods"
+source = "docs/archive/engine-audit.md#draft-methods"
 
 [[chat]]
 model = "Qwen4 35B-A3B oQ4"
@@ -39,7 +39,7 @@ workload = "Tool call after a 65,532-token prompt"
 first = "11.46 s, repeated 122.5 ms"
 date = 2026-12-14
 commit = "6378426b520c122c7a40f901d7d61e66930db522"
-source = "docs/engine-audit.md#final-build"
+source = "docs/archive/engine-audit.md#final-build"
 
 [[chat]]
 model = "Qwen4 35B-A3B oQ4"
@@ -48,7 +48,7 @@ workload = "Lookup in a 130,944-token prompt"
 first = "24.56 s, repeated 70 ms"
 date = 2026-12-13
 commit = "cdde127776af5b031fc0335c01a406c1f714301c"
-source = "docs/engine-audit.md#service-workload"
+source = "docs/archive/engine-audit.md#service-workload"
 
 [[chat]]
 model = "Nemotron 3.5 Lightning 30B-A3B"

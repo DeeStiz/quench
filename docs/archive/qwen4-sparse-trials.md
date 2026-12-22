@@ -9,7 +9,7 @@ The fixed-prefix prototype and production implementation are measured separately
 
 ## Production Qwen4 parking
 
-With parking enabled, [the engine](native-engine.md#parked-qwen4-pages)
+With parking enabled, [the engine](../native-engine.md#parked-qwen4-pages)
 automatically shares whole 2,048-position pages after checking both the
 token history and the bytes in every cache part. It can retain multiple
 unrelated histories, release the first page owner, and restore a full history
@@ -37,7 +37,7 @@ timing evidence. The new implementation also releases the old spare allocation,
 so the process peak reduction includes more than the shared pages.
 
 For a repeatable correctness check, run `make parking-pages-test` and the
-[GPU comparisons](benchmarks.md#qwen4-parking-comparisons). The host test
+[GPU comparisons](../benchmarks.md#qwen4-parking-comparisons). The host test
 covers mismatched bytes with equal IDs, partial-page reads, eviction and an
 exchange at the 16-slot cap. The GPU branch test passed with both NVFP4 MTP
 and NVFP4 DFlash2. It checks a tight budget against a wider one, including

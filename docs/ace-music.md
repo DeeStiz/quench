@@ -2,7 +2,7 @@
 
 [Commit `a71bb64`](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c) merged the experimental `build/quench-music` CLI. It connects a Qwen3.5 LM, [flow solver and timeline](ace-flow.md), [DiT](ace-dit.md) and [audio decoder](audio.md). The integrated CPU dry run passed. The [integrated GPU test](#validation-levels) passed and a short run exercised all three real checkpoints. There is no audio server route.
 
-For the latest real-weight evidence see [piano, drums and strings](adapter-qualification.md#full-music-pipeline). Both speed options change samples and default to off. The drum render exceeded full scale even in FP32. Independent upstream comparison and listening on longer tracks are still open.
+For the latest real-weight evidence see [piano, drums and strings](archive/adapter-qualification.md#full-music-pipeline). Both speed options change samples and default to off. The drum render exceeded full scale even in FP32. Independent upstream comparison and listening on longer tracks are still open.
 
 ## CPU quick check
 
@@ -133,7 +133,7 @@ order and resident until exit.
                  [--seed N] [--greedy] [--plan FILE] [--codes FILE] [--max-duration S]
                  [--steps N --sampler ab3 --cfg 1 --redo 16] [--fast-dit] [--fast-decoder] [--dump DIR] [--dry-run]
 
-`--fast-dit` uses [tiled BF16 projections](ace-dit.md#numerics) during conditioning and denoising. It can change the song latent and the WAV even with the same seed and music codes. The [full pipeline comparison](adapter-qualification.md#full-music-pipeline) holds decoder precision fixed.
+`--fast-dit` uses [tiled BF16 projections](ace-dit.md#numerics) during conditioning and denoising. It can change the song latent and the WAV even with the same seed and music codes. The [full pipeline comparison](archive/adapter-qualification.md#full-music-pipeline) holds decoder precision fixed.
 
 `--fast-decoder` opts into [mixed-precision convolutions](audio.md#decoder) for audio reconstruction. It changes the WAV samples and leaves the plan, codes and latent computation alone. Omit it to retain the FP32 reference path.
 
@@ -212,7 +212,7 @@ The CPU and component checks passed before [the merge](https://github.com/DeeSti
 | Synthetic GPU components | Qwen3.5 passed 107/107 oracle gates. The decoder passed 8/8 cases at ≥108 dB SNR. Two LMs and a decoder sharing a session matched isolated execution bit for bit. |
 | Synthetic DiT | [Revised gates and streaming](ace-dit.md#validation) passed, including the guided trace and all three continuation probes. |
 | Integrated GPU | 12 plan and 400 music IDs matched `qwen35_cli`. The 400 × 128 latent matched `quench-dit` bit for bit. The two-window WAV scored 112.0 dB SNR against upstream and replayed byte for byte from codes. The fast decoder scored 53.5 dB against FP32. Tiled DiT replay matched the standalone tiled CLI exactly and reached 0.999352 latent cosine against the standard path. Seed tests passed in both the stream and the music pipeline. |
-| Real weights | `ACE-Music-V1-Flash` produced 300 codes and 576,000 stereo frames at 48 kHz. The first plan was usable. All samples were finite, peak 0.681 and RMS 0.120. The [follow-up](adapter-qualification.md#full-music-pipeline) covers three instrumental prompts. Independent upstream real-weight comparison and listening evaluation remain open. |
+| Real weights | `ACE-Music-V1-Flash` produced 300 codes and 576,000 stereo frames at 48 kHz. The first plan was usable. All samples were finite, peak 0.681 and RMS 0.120. The [follow-up](archive/adapter-qualification.md#full-music-pipeline) covers three instrumental prompts. Independent upstream real-weight comparison and listening evaluation remain open. |
 
 The short real run used seed 42, `--max-duration 12`, `--lyrics "[Instrumental]"` and the default 15-step AB3 sampler. The caption was “Solo felt piano in 3/4 at 84 BPM, a quiet descending melody in D minor over softly broken chords, intimate room sound, no vocals.” The float WAV SHA-256 was `a732930fd0376d32b9bdc9fdecdfef035037818c453239cd484b440282bf2df1`.
 

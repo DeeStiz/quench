@@ -2,7 +2,7 @@
 
 The decoder is part of [quench-music](ace-music.md). Before [the merge](https://github.com/DeeStiz/quench/commit/a71bb64076e68f3dea99730d6704aed125cb391c), the CPU checks passed and so did eight synthetic GPU decoder cases at ≥108 dB SNR. The shared-session test also matched isolated PCM. The [integrated GPU tests](ace-music.md#validation-levels) now cover a synthetic comparison and a 12-second real checkpoint run.
 
-On [three real latents](adapter-qualification.md#full-music-pipeline), fast versus FP32 decoding measured 61.86–64.12 dB SNR. The drum peak reached 1.021 in FP32 and 1.022 with the fast decoder. Check peak amplitude as well as finiteness before playback.
+On [three real latents](archive/adapter-qualification.md#full-music-pipeline), fast versus FP32 decoding measured 61.86–64.12 dB SNR. The drum peak reached 1.021 in FP32 and 1.022 with the fast decoder. Check peak amplitude as well as finiteness before playback.
 
 ## Files
 
@@ -49,11 +49,11 @@ Chunking matches `iter_pcm` exactly:
 - Every chunk except the last stops `overlap / 2` frames early.
 - Decoding begins at `start_sample`, and chunks that end at or before it are skipped.
 
-Quench now limits each chunk to the latent frames that can affect the requested samples. It traces the interval back through the centred overlap-add, the 7×7 head, seven upsampling blocks and the pre-split block. Keeping whole frames preserves the FFT hop and convolution phases. Output chunk boundaries and zero padding are unchanged. [Decoder timings and exact replay](adapter-qualification.md#decoder-work).
+Quench now limits each chunk to the latent frames that can affect the requested samples. It traces the interval back through the centred overlap-add, the 7×7 head, seven upsampling blocks and the pre-split block. Keeping whole frames preserves the FFT hop and convolution phases. Output chunk boundaries and zero padding are unchanged. [Decoder timings and exact replay](archive/adapter-qualification.md#decoder-work).
 
 Quench defaults to the F32 path. With `--fast-decoder`, the M5 tensor kernel uses half-precision activation and weight operands for convolutions with input channels divisible by 16 and output channels divisible by 64. Accumulation, bias, residuals, tensor storage, the narrow spectral head and inverse STFT stay F32. Upstream defaults to FP16 and follows a different rounding schedule.
 
-Use the default for reference comparisons. See [decoder timings](adapter-qualification.md#mixed-precision-audio) and [sample differences on three real latents](adapter-qualification.md#full-music-pipeline). The option affects neither the LM nor the DiT. In C, call `ace_decoder_fast(decoder, 1)` after opening the decoder and before decoding.
+Use the default for reference comparisons. See [decoder timings](archive/adapter-qualification.md#mixed-precision-audio) and [sample differences on three real latents](archive/adapter-qualification.md#full-music-pipeline). The option affects neither the LM nor the DiT. In C, call `ace_decoder_fast(decoder, 1)` after opening the decoder and before decoding.
 
 **Lifecycle.** The host calls `stage_open` once, then `ace_decoder_open`. The decoder copies its
 weights into stage buffers (0.69 GiB real) and allocates scratch for one chunk (about 3 GiB at

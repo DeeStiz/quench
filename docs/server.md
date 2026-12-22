@@ -47,7 +47,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--alt-dflash NAME=DIR` | off | Configure a drafter for one registered Qwen4, Muse Glimmer or LFM3 alternate, by its exact model ID. Order is independent of `--alt-model`. |
 | `--dflash-max-rows [NAME=]N` | 8 for Qwen4, 16 for Muse Glimmer and LFM3 | Limit DFlash2 target verification to 3–8 rows for Qwen4 or 2–16 for Muse Glimmer and LFM3, including the pending token. Omit the name for the primary. Named limits affect only the selected DFlash2 registration. The limit for copied drafts stays separate. Muse Glimmer matches plain decoding exactly only [up to five rows](muse-glimmer.md#native-dflash-2). The cap controls verification work independently of reasoning effort. |
 | `--bulk-copy` | off | On Qwen4 models with DFlash2, verify [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) 64 or 128 IDs at a time. Greedy text can differ from plain decoding at near ties. |
-| `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
+| `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](archive/dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
 | `--chunk N` | 2,048, or tuned for Qwen4 | Prompt tokens processed per step, up to 2,048 |
 | `--no-autotune` | tuning on | Ignore saved [tuning](tuning.md) profiles and skip calibration |
@@ -289,7 +289,7 @@ containing one inline image. Against a running Qwen4 server, use
 with two distinct screenshots. It checks malformed inputs, transcription,
 streaming, a greedy repeat, two images in one request and text recovery. Keep the images local.
 
-Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratch and live server tests exercise the GPU. Follow the [working guide](../AGENTS.md) before running them. The Qwen4 stream tests do not substitute for the [DFlash2 replay checks](dflash-performance.md#how-to-reproduce).
+Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratch and live server tests exercise the GPU. Follow the [working guide](../AGENTS.md) before running them. The Qwen4 stream tests do not substitute for the [DFlash2 replay checks](archive/dflash-performance.md#how-to-reproduce).
 
 | Command | Checks |
 | --- | --- |
@@ -320,7 +320,7 @@ Start with the tokenizer, chat and loop checks. Reuse, parking, sampling, scratc
 | `make sampling-test MODEL=... PYTHON=...` | Sampling with `top_k` 1 gives the greedy IDs; a seed fixes the output and another changes it; an exact repeat samples the same IDs; a large presence penalty avoids repeats; a prompt leaving a held conversation keeps a save point there, and the next one restarts from it with a fresh engine's IDs |
 | `make loop-test` | The reasoning loop guard finds restated lines and passes varied reasoning, lists and repeated code lines |
 | `make scratch-test MODEL=... PYTHON=...` | Graph scratch over a 93-turn conversation growing to 60,000 positions with turns of 20–1,800 new IDs: at most 1.30 GiB (before rounding scratch sizes it reached 14 GiB by 36,000 positions and the GPU ran out of memory) |
-| [`tests/adapter_switch_test.py URL`](../tests/adapter_switch_test.py) | Start an isolated server with the [switch test catalog](adapter-qualification.md#conversation-state-and-switching). Check failed requests, streamed replies, explicit selection and same-model cache reuse. |
+| [`tests/adapter_switch_test.py URL`](../tests/adapter_switch_test.py) | Start an isolated server with the [switch test catalog](archive/adapter-qualification.md#conversation-state-and-switching). Check failed requests, streamed replies, explicit selection and same-model cache reuse. |
 | `tests/server_test.py URL` | A running server: plain and streamed replies, a tool call and its follow-up turn, a stop string, errors, a client leaving mid-stream, and a 36,000-token tool-style prompt with its follow-up |
 
-The Python is the oMLX environment, which has tiktoken (`$PY` in the [Step 2 handoff](step2-handoff.md#reproduce-the-archived-step-2-environment)).
+The Python is the oMLX environment, which has tiktoken (`$PY` in the [Step 2 handoff](archive/step2-handoff.md#reproduce-the-archived-step-2-environment)).
