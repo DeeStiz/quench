@@ -114,6 +114,14 @@ void respond_error(connection *c, int status, const char *type,
                          "type", type, "code", code));
 }
 
+void respond_refusal(connection *c, const char *param, const char *message) {
+  const char *type = "invalid_request_error";
+  respond_json(c, 400, c->anthropic
+                           ? qa_error_json(400, type, message)
+                           : json_pack("{s:{s:s,s:s,s:s,s:n}}", "error", "message", message,
+                                       "type", type, "param", param, "code"));
+}
+
 // "*" does not cover Authorization, which has to be named.
 void respond_preflight(connection *c) {
   char head[1024];
