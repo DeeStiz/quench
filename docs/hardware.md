@@ -168,7 +168,7 @@ So nothing the engine uses is first available above family 7. The earlier thresh
 
 ### The macOS floor
 
-Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. The link step names 26.2 too: without it the finished library is marked as needing the macOS of the Mac that built it, and an older one may refuse it. `make shader-version-test` checks the mark. On December 16, 2026 all 26 shaders present then compiled at 26.0 and 26.1 as well, but the resulting library is a different binary that has never been run, so the target stays where it was measured. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
+Metal 4 needs macOS 26. The floor is 26.2 because the library is built with that deployment target, and the target selects which tensor-operation entry points the shaders link. The link step names 26.2 too: without it the finished library is marked as needing the macOS of the Mac that built it, and an older one may refuse it. `make shader-version-test` checks the mark. On December 16, 2026 all 26 shaders present then compiled at 26.0 and 26.1 as well, but the resulting library is a different binary that has never been run, so the target stays where it was measured. All recorded runs were on macOS 27.2.1 and 27.3, so macOS 26 itself is untested. The [Metal 4.1 build](../README.md#build-and-run) targets macOS 27.
 
 ## Not built
 

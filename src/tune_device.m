@@ -1,6 +1,7 @@
 // Native first-run calibration. Profiles contain numeric choices, never code.
 #include "adapter.h"
 #include "hardware.h"
+#include "program_path.h"
 #include "tuning.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
@@ -313,8 +314,8 @@ void tune_apply(tune_options options, const char *model, const char *library,
 }
 
 static NSString *sibling(NSString *file) {
-  return [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent
-      stringByAppendingPathComponent:file];
+  char path[PATH_MAX];
+  return qd_beside_program(file.UTF8String, path, sizeof path) ? file : @(path);
 }
 
 static NSDictionary *probe(NSString *model, int chunk, NSArray *ids, int tokens,

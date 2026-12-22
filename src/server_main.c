@@ -25,6 +25,7 @@
 #include "chat_request.h"
 #include "http_body.h"
 #include "lane_abi.h"
+#include "program_path.h"
 #include "provider_policy.h"
 #include "server_lanes.h"
 #include "decision.h"
@@ -1855,10 +1856,10 @@ int main(int argc, char **argv) {
   const char *host = "127.0.0.1";
   int port = 8090;
   const char *models_dir = NULL;
-  // The files that come with the server lie beside it (server_paths.h).
+  // The files that come with the server lie beside it (program_path.h).
   char program[PATH_MAX], metallib[PATH_MAX];
-  if (qm_program_path(program, sizeof program) ||
-      qm_beside(program, "stages.metallib", metallib, sizeof metallib)) {
+  if (qd_program_path(program, sizeof program) ||
+      qd_beside(program, "stages.metallib", metallib, sizeof metallib)) {
     fprintf(stderr, "cannot find the folder quench-server is in\n");
     return 1;
   }

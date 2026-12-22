@@ -121,6 +121,7 @@ dense-gqa-graph-test
 docs-tables-test
 docs-link-test
 version-test
+release-files-test
 release
 turn-state-test
 speech-split-test
