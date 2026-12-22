@@ -15,6 +15,16 @@ machine = "48 GiB M5 Max"
 
 [[chat]]
 model = "Qwen4 35B-A3B oQ4"
+settings = "r12 DFlash2 draft, bulk copies, BF16 KV"
+workload = "Coding: write a module / edit a file / find a bug / write a test"
+drafted = "277 / 734 / 185 / 179"
+first = "0.14 / 0.83 / 3.50 / 0.12 s"
+date = 2026-12-22
+commit = "73c682adfb0ae517b880ec4fb73475c9cd7e0b54"
+source = "docs/experiments.md#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer"
+
+[[chat]]
+model = "Qwen4 35B-A3B oQ4"
 settings = "r12 DFlash2 draft and copied drafts, BF16 KV"
 workload = "Server: tool calls / 7,271-token coding session / code / chat"
 drafted = "327 / 205 / 217 / 164"
@@ -143,6 +153,16 @@ drafted = "40.2 / 98.6 / 143.3"
 date = 2026-12-22
 commit = "da2c9cb3fd56e650d3a99117b0561d43312543e7"
 source = "docs/experiments.md#december-22-2026-wider-verification-for-muse-glimmer"
+
+[[chat]]
+model = "Muse Glimmer 1.5 30B"
+settings = "INT4, DFlash-2 draft, BF16 KV"
+workload = "Coding: write a module / edit a file / find a bug / write a test"
+drafted = "159 / 193 / 85 / 90"
+first = "0.19 / 2.64 / 18.57 / 0.45 s"
+date = 2026-12-22
+commit = "73c682adfb0ae517b880ec4fb73475c9cd7e0b54"
+source = "docs/experiments.md#december-22-2026-coding-requests-on-qwen4-and-muse-glimmer"
 
 [[chat]]
 model = "LFM3-VL 2B"
