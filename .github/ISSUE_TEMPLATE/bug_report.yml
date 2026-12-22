@@ -1,0 +1,48 @@
+name: Bug report
+description: Something crashed, gave a wrong answer or was slower than it should be
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The exact command. For the server, add the request that failed.
+      placeholder: quench run Qwen3.5-4B-4bit "Why is the sky blue?"
+      render: sh
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Quench version
+      description: The output of `quench --version`.
+      placeholder: quench 0.2.0 (0123456789ab)
+    validations:
+      required: true
+  - type: textarea
+    id: mac
+    attributes:
+      label: Your Mac
+      description: The output of `quench hardware`. It lists the chip, memory and macOS version, and nothing personal.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Its name on Hugging Face, which includes the quantization. Add the draft model if you use one.
+      placeholder: mlx-community/Qwen3.5-4B-4bit
+  - type: textarea
+    id: log
+    attributes:
+      label: Output or server log
+      description: The last lines before the problem. Remove API keys, prompts you want to keep private and your user name in paths.
+      render: text
