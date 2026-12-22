@@ -11,7 +11,7 @@ STRINGS = ["'a'", "'Hello'", '"b c"', "''", "' x '", "'a,b,c'", "'\\n'", "'é日
            "'1.5'", '"it\'s"', "'role'", "'k'", "'b'"]
 VALUES = ["0", "1", "2", "3", "7", "1.5", "-1", "true", "false", "none", "[]", "{}", "()"]
 # The variables of tests/jinja_cases.json, some that templates set, and one that is never set.
-NAMES = "x y s e n t f r l w d o q both multi sp u i m ns missing".split()
+NAMES = "x y s e n t f r l w d o q both multi sp u i m ns g missing".split()
 FILTERS = """default('z') | default | d(1, true) | length | upper | lower | trim | trim('a')
  | string | join | join(', ') | join('-', attribute='role') | first | last | list | int | int(5)
  | float | tojson | tojson(indent=2) | tojson(sort_keys=true) | replace('a', 'b')
@@ -26,7 +26,8 @@ TESTS = """defined, undefined, none, string, number, integer, float, boolean, ma
  iterable, true, false, odd, even, divisibleby 2, divisibleby(3), eq 3, equalto('a'), ne 1, lt 3,
  gt 1, ge 2, le 2, in l, sameas none, sameas true, callable""".replace("\n", "").split(", ")
 METHODS = """upper() lower() strip() strip('a') lstrip() rstrip() split() split(',') split('l',1)
- startswith('a') endswith('o') replace('l','L') find('l') join(['a','b']) join(w) get('b')
+ startswith('a') endswith('o') startswith(('a','H')) endswith(('a',('o',)))
+ startswith(('H',1)) endswith(()) replace('l','L') find('l') join(['a','b']) join(w) get('b')
  get('missing',1) items() keys() values() items()|list keys()|list values()|list""".split()
 KEYS = ["b", "c", "k", "role", "content", "n", "items", "missing", "index", "first", "last"]
 OPERATORS = "+ - * / // % ~ ~ + == != < <= > >= in and or and or".split() + ["not in"]
@@ -123,6 +124,8 @@ class Writer:
         start = "{% set ns = namespace(b=1) %}" if r.random() < .4 else ""
         if r.random() < .3:
             start += "{% macro mac(a=1, b=2) %}{{ a }}{{ b }}{% endmacro %}"
+        if r.random() < .3:  # an iterator, which each reader leaves shorter
+            start += "{% set g = " + r.choice(["l", "w", "o"]) + "|" + r.choice(["select", "map('string')"]) + " %}"
         count = r.choice([1, 1, 2, 3])
         return start + "".join(self.space() + self.statement() for _ in range(count)) + self.space()
 

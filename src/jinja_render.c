@@ -110,15 +110,16 @@ static qj_value loop_attribute(qj_state *r, qj_loop *l, qj_str name) {
 
 static flow run_for(qj_state *r, const qj_node *n) {
   qj_loop *l = qj_alloc(&r->arena, sizeof *l);
+  qj_value over = qj_eval(r, n->a);
   *l = (qj_loop){.node = n,
                  .outer = r->scope,
-                 .source = qj_items(r, n, qj_eval(r, n->a)),
+                 .source = qj_items(r, n, over),
                  .level = r->arena.level};
   if (!n->d) {
     l->items = l->source;
     l->next = l->source.count;
   }
-  bool finished = false;
+  bool finished = false, stream = qj_share(over);
   flow f = NEXT;
   for (size_t i = 0; f != BREAK && has_item(r, l, i); ++i) {
     qj_mark mark = qj_begin(&r->arena);
@@ -133,6 +134,8 @@ static flow run_for(qj_state *r, const qj_node *n) {
     finished |= f == NEXT;
     qj_end(&r->arena, &mark);
   }
+  if (stream && f != BREAK)
+    over.list->shared = false; // read to its end
   // As in Jinja2, 'else' also runs when break or continue cut every pass short.
   return finished ? NEXT : run(r, n->c);
 }
@@ -226,7 +229,6 @@ static qj_value method_or_undefined(qj_state *r, qj_value v, qj_str name) {
       [QJ_BOOL] = number,
       [QJ_INT] = number,
       [QJ_FLOAT] = number,
-      [QJ_LIST] = "copy count index",
       [QJ_DICT] = "copy fromkeys get items keys values",
       [QJ_MACRO] = "arguments caller catch_kwargs catch_varargs explicit_caller name",
       [QJ_STRING] =
@@ -236,8 +238,16 @@ static qj_value method_or_undefined(qj_state *r, qj_value v, qj_str name) {
           "removeprefix removesuffix replace rfind rindex rjust rpartition rsplit rstrip split "
           "splitlines startswith strip swapcase title translate upper zfill",
   };
+  static const char *const lists[] = {
+      [QJ_ARRAY] = "copy count index",
+      [QJ_TUPLE] = "count index",
+      [QJ_RANGE] = "count index start step stop",
+      [QJ_VIEW] = "isdisjoint mapping",
+      [QJ_STREAM] = "close send throw",
+  };
   qj_spend(&r->arena, 0, 8);
-  bool method = methods[v.kind] && qj_listed(methods[v.kind], name);
+  const char *names = v.kind == QJ_LIST ? lists[v.list->form] : methods[v.kind];
+  bool method = names && qj_listed(names, name);
   return method ? (qj_value){.kind = QJ_METHOD} : qj_undefined(name);
 }
 
@@ -327,7 +337,7 @@ static qj_value slice(qj_state *r, const qj_node *n, qj_value v) {
   qj_list all = qj_items(r, n, v);
   if (list && step == 1) { // shares the items
     qj_value part = qj_new_list(&r->arena, 0, all.form);
-    *part.list = (qj_list){all.items + from, (size_t)size, 0, all.form};
+    *part.list = (qj_list){all.items + from, (size_t)size, 0, all.form, false};
     return part;
   }
   qj_value part = qj_new_list(&r->arena, (size_t)size, all.form);
@@ -343,6 +353,9 @@ static qj_value slice(qj_state *r, const qj_node *n, qj_value v) {
 qj_list qj_items(qj_state *r, const qj_node *n, qj_value v) {
   if (v.kind == QJ_LIST) {
     qj_list l = *v.list;
+    if (l.shared)
+      FAIL("the result of a filter can't be read again after a loop or filter took part of it. "
+           "Use |list first");
     if (l.form == QJ_STREAM)
       v.list->count = 0; // can be read once
     return l;
@@ -366,6 +379,24 @@ qj_list qj_items(qj_state *r, const qj_node *n, qj_value v) {
   return (qj_list){0};
 }
 
+static bool is_stream(qj_value v) { return v.kind == QJ_LIST && v.list->form == QJ_STREAM; }
+
+void qj_put_back(qj_value v, qj_list items, size_t taken) {
+  if (is_stream(v))
+    *v.list = (qj_list){items.items + taken, items.count - taken, 0, QJ_STREAM, false};
+}
+
+bool qj_share(qj_value v) {
+  if (is_stream(v))
+    v.list->shared = true;
+  return is_stream(v);
+}
+
+void qj_check_key(qj_state *r, const qj_node *n, qj_value v) {
+  if (v.kind == QJ_DICT || (v.kind == QJ_LIST && v.list->form == QJ_ARRAY))
+    FAIL("%s can't be the key of a mapping", qj_type(v));
+}
+
 bool qj_contains(qj_state *r, const qj_node *n, qj_value v, qj_value item) {
   if (v.kind == QJ_STRING) {
     if (item.kind != QJ_STRING)
@@ -374,14 +405,15 @@ bool qj_contains(qj_state *r, const qj_node *n, qj_value v, qj_value item) {
     return qj_find(v.s, item.s, 0) != SIZE_MAX;
   }
   if (v.kind == QJ_DICT) {
-    if (item.kind == QJ_DICT || (item.kind == QJ_LIST && item.list->form == QJ_ARRAY))
-      FAIL("%s can't be the key of a mapping", qj_type(item));
+    qj_check_key(r, n, item);
     return item.kind == QJ_STRING && key_of(r, n, v.dict, item.s);
   }
   qj_list l = qj_items(r, n, v);
   for (size_t i = 0; i < l.count; ++i)
-    if (qj_equal(&r->arena, n->line, l.items[i], item))
+    if (qj_equal(&r->arena, n->line, l.items[i], item)) {
+      qj_put_back(v, l, i + 1);
       return true;
+    }
   return false;
 }
 

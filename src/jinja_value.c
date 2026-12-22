@@ -347,7 +347,7 @@ qj_value qj_new_list(qj_arena *a, size_t count, qj_form form) {
   size_t size;
   if (ckd_mul(&size, count, sizeof *l->items))
     size = SIZE_MAX;
-  *l = (qj_list){qj_alloc(a, size), count, count, form};
+  *l = (qj_list){qj_alloc(a, size), count, count, form, false};
   return (qj_value){.kind = QJ_LIST, .list = l};
 }
 

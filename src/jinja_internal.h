@@ -104,6 +104,7 @@ typedef struct qj_list {
   qj_value *items;
   size_t count, room; // room above count is for this list alone to grow into
   qj_form form;
+  bool shared; // a stream that a loop or another stream may have read part of
 } qj_list;
 
 typedef struct qj_dict {
@@ -279,6 +280,10 @@ qj_value qj_apply(qj_state *r, const qj_node *n, qj_value in); // a filter or te
 qj_value qj_attribute(qj_state *r, const qj_node *n, qj_value v, qj_str name);
 qj_value qj_item(qj_state *r, const qj_node *n, qj_value v, qj_value key);
 qj_list qj_items(qj_state *r, const qj_node *n, qj_value v); // what a for loop visits
+// qj_items() empties a stream. When only some of its items were taken:
+void qj_put_back(qj_value v, qj_list items, size_t taken);
+void qj_check_key(qj_state *r, const qj_node *n, qj_value v); // as Python's hash()
+bool qj_share(qj_value v); // it's read bit by bit from now on. False if v is no stream
 bool qj_contains(qj_state *r, const qj_node *n, qj_value v, qj_value item);
 
 #endif

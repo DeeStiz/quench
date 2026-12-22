@@ -201,18 +201,17 @@ static qj_value split(qj_state *r, const qj_node *n, qj_value in, const qj_value
 }
 
 static bool has_end(qj_state *r, const qj_node *n, qj_str s, qj_value part, bool start) {
-  if (part.kind == QJ_LIST && part.list->form == QJ_TUPLE) {
-    for (size_t i = 0; i < part.list->count; ++i)
-      if (has_end(r, n, s, part.list->items[i], start))
-        return true;
-    return false;
+  bool tuple = part.kind == QJ_LIST && part.list->form == QJ_TUPLE, found = false;
+  for (size_t i = 0; i < (tuple ? part.list->count : 1) && !found; ++i) {
+    qj_value v = tuple ? part.list->items[i] : part;
+    if (v.kind != QJ_STRING)
+      FAIL("'%s' needs a string, not %s", n->builtin->name, qj_type(v));
+    size_t len = v.s.len;
+    qj_spend(&r->arena, n->line, 1 + len / 64);
+    found = len <= s.len &&
+            qj_same(v.s, start ? qj_part(s, 0, len) : qj_part(s, s.len - len, s.len));
   }
-  if (part.kind != QJ_STRING)
-    FAIL("'%s' needs a string, not %s", n->builtin->name, qj_type(part));
-  size_t len = part.s.len;
-  qj_spend(&r->arena, n->line, len / 64);
-  return len <= s.len &&
-         qj_same(part.s, start ? qj_part(s, 0, len) : qj_part(s, s.len - len, s.len));
+  return found;
 }
 
 static qj_value starts_with(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
@@ -324,7 +323,7 @@ static qj_value length(qj_state *r, const qj_node *n, qj_value in, const qj_valu
 
 static qj_value list_of(qj_state *r, qj_list items, qj_form form) {
   qj_value v = qj_new_list(&r->arena, 0, form);
-  *v.list = (qj_list){items.items, items.count, 0, form};
+  *v.list = (qj_list){items.items, items.count, 0, form, false};
   return v;
 }
 
@@ -338,8 +337,8 @@ static qj_value first(qj_state *r, const qj_node *n, qj_value in, const qj_value
   if (in.kind == QJ_STRING)
     return qj_item(r, n, in, qj_int(0));
   qj_list l = qj_items(r, n, in);
-  if (in.kind == QJ_LIST && in.list->form == QJ_STREAM && l.count)
-    *in.list = (qj_list){l.items + 1, l.count - 1, 0, QJ_STREAM};
+  if (l.count)
+    qj_put_back(in, l, 1);
   return l.count ? l.items[0] : qj_undefined(QJ_EMPTY);
 }
 
@@ -404,9 +403,17 @@ static qj_value join_method(qj_state *r, const qj_node *n, qj_value in, const qj
   return join(r, n, items, (qj_value[QJ_MAX_PARAMS]){in});
 }
 
+// The input of a filter that in Jinja2 reads an item only when it's asked for
+// one. Here it reads them all, so a stream it reads from can't be used again.
+static qj_list lazy_items(qj_state *r, const qj_node *n, qj_value in) {
+  qj_list l = qj_items(r, n, in);
+  qj_share(in);
+  return l;
+}
+
 // map, select and their kin take none, false and 0 for an empty list.
 static qj_list items_or_none(qj_state *r, const qj_node *n, qj_value in) {
-  return qj_truth(in) ? qj_items(r, n, in) : (qj_list){0};
+  return qj_truth(in) ? lazy_items(r, n, in) : (qj_list){0};
 }
 
 static qj_value map(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
@@ -485,10 +492,11 @@ static qj_value sort(qj_state *r, const qj_node *n, qj_value in, const qj_value 
 }
 
 static qj_value unique(qj_state *r, const qj_node *n, qj_value in, const qj_value *args) {
-  qj_list l = qj_items(r, n, in), seen = {0};
+  qj_list l = lazy_items(r, n, in), seen = {0};
   qj_value out = qj_new_list(&r->arena, 0, QJ_STREAM);
   for (size_t i = 0, k; i < l.count; ++i) {
     qj_value key = fold(r, n, by_name(r, n, l.items[i], args[1]), flag(args[0], false));
+    qj_check_key(r, n, key);
     for (k = 0; k < seen.count && !qj_equal(&r->arena, n->line, seen.items[k], key);)
       ++k;
     if (k < seen.count)

@@ -2,6 +2,24 @@
 "now": 1766401234,
 "data": {"x": 3, "y": 0, "s": "Hello wörld", "e": "", "n": null, "t": true, "f": false, "r": 2.5, "l": [1, 2, 3], "w": ["b", "A", "c", "B"], "d": {"b": 1, "A": 2, "c": {"k": "v"}}, "o": [{"role": "user", "content": "hi", "n": 2}, {"role": "assistant", "content": "yo", "n": 1}, {"role": "tool", "n": 3}], "q": "it's", "qq": "say \"hi\"", "both": "it's \"x\"", "multi": "a\nb\tc\\d", "sp": "  pad \n", "u": "\u2003x\u00a0", "html": "<b>&</b>"},
 "renders": {
+  "iterators": [
+    ["{{ [(1, 2), (1, 2)]|unique|list }}", "[(1, 2)]"],
+    ["{{ l.copy is defined }}{{ ().copy is defined }}{{ range(2).stop is defined }}{{ d.keys().count is defined }}{{ d.keys().mapping is defined }}", "TrueFalseTrueFalseTrue"],
+    ["{% set g = l|map('int') %}{{ g.index is defined }}{{ g.send is defined }}", "FalseTrue"],
+    ["{% set g = l|map('int') %}{{ 1 in g }}{{ g|list }}", "True[2, 3]"],
+    ["{% set g = l|map('int') %}{{ 2 in g }}{{ 3 in g }}{{ g|list }}", "TrueTrue[]"],
+    ["{% set g = l|map('int') %}{{ 9 in g }}{{ g|list }}", "False[]"],
+    ["{% set g = l|map('int') %}{{ 3 in g }}{{ 3 in g }}", "TrueFalse"],
+    ["{% set g = l|map('int') %}{{ g|first }}{{ 2 in g }}{{ g|join }}", "1True3"],
+    ["{% set g = l|map('int') %}{% for x in g %}{{ x }}{{ loop.length }}{% endfor %}{{ g|list }}", "132333[]"],
+    ["{% set g = l|map('int') %}{% for x in g|list %}{{ x }}{% break %}{% endfor %}{{ g|list }}", "1[]"],
+    ["{% set g = l|map('int') %}{% if g %}y{% endif %}{{ g|list }}{{ g is iterable }}", "y[1, 2, 3]True"],
+    ["{% set g = l|map('int') %}{{ g|unique|first }}{% if g %}y{% endif %}", "1y"]
+  ],
+  "prefixes": [
+    ["{{ 'xy'.startswith(('a', 'x')) }}{{ 'xy'.endswith(('a', 'x')) }}{{ 'x'.startswith(()) }}", "TrueFalseFalse"],
+    ["{{ 'x'.startswith(('x', ('x',))) }}{{ 'x'.endswith(('x', 1)) }}", "TrueTrue"]
+  ],
   "whitespace": [
     ["a\n", "a"],
     ["a\n\n", "a\n"],
@@ -440,6 +458,13 @@
   ]
 },
 "fails": {
+  "prefixes": [
+    ["{{ 'x'.startswith(('a', ('x',))) }}", "line 1: 'startswith' needs a string, not a tuple"],
+    ["{{ 'x'.endswith(('a', 1)) }}", "line 1: 'endswith' needs a string, not an integer"],
+    ["{{ 'x'.startswith(['x']) }}", "line 1: 'startswith' needs a string, not a list"],
+    ["{% set n = namespace(x=()) %}{% for i in range(40) %}{% set n.x = (n.x, n.x) %}{% endfor %}{{ 'x'.startswith(n.x) }}", "line 1: 'startswith' needs a string, not a tuple"],
+    ["{% set n = namespace(x=()) %}{% for i in range(40) %}{% set n.x = (n.x, n.x) %}{% endfor %}{{ 'x'.endswith(n.x) }}", "line 1: 'endswith' needs a string, not a tuple"]
+  ],
   "numbers": [
     ["{{ 1/0 }}", "line 1: division by zero"],
     ["{{ 1 % 0 }}", "line 1: division by zero"],
@@ -591,6 +616,16 @@
   ]
 },
 "refused": {
+  "iterators": [
+    ["{{ [{}, {}]|unique|list }}", "line 1: a mapping can't be the key of a mapping"],
+    ["{% set g = [[1], [1]]|unique %}{{ g|list }}", "line 1: a list can't be the key of a mapping"],
+    ["{% set g = l|map('int') %}{% for x in g %}{{ x }}{% break %}{% endfor %}{{ g|list }}", "line 1: the result of a filter can't be read again after a loop or filter took part of it. Use |list first"],
+    ["{% set g = l|map('int') %}{% for x in g %}{{ x }}{{ g|first }}{% endfor %}", "line 1: the result of a filter can't be read again after a loop or filter took part of it. Use |list first"],
+    ["{% set g = l|map('int') %}{% for x in g %}{{ 3 in g }}{% endfor %}", "line 1: the result of a filter can't be read again after a loop or filter took part of it. Use |list first"],
+    ["{% set g = l|map('int') %}{{ g|unique|first }}{{ g|list }}", "line 1: the result of a filter can't be read again after a loop or filter took part of it. Use |list first"],
+    ["{% set g = l|map('int') %}{% set h = g|select %}{{ h|first }}{{ g|list }}", "line 1: the result of a filter can't be read again after a loop or filter took part of it. Use |list first"],
+    ["{% set g = l|map('int') %}{% set h = g|map('string') %}{{ g|first }}{{ h|list }}", "line 1: the result of a filter can't be read again after a loop or filter took part of it. Use |list first"]
+  ],
   "kept": [
     ["{% set ns = namespace(m=none) %}{% for i in l %}{% macro m() %}{{ i }}{% endmacro %}{% if loop.first %}{% set ns.m = m %}{% endif %}{{ ns.m() }}{% endfor %}", "line 1: the macro 'm' belongs to a loop that has moved on"]
   ],
