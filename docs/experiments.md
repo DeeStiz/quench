@@ -338,6 +338,17 @@ Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
 
+## December 22, 2026: MLX files for Muse Glimmer
+
+[`mlx-community/Muse-Glimmer-1.5-30B-oQ4e`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-oQ4e/tree/a1db109ecb5c61a0d95db69aa093311d5c7a0165) on the 48 GiB M5 Max. Its text model has 315 matrices at 4 bits, 98 at 5 and 5 at 6.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Existing affine kernels, with 5 and 6-bit codes and F16 scales added | Against exact products, 1 to 16 rows are as close as rounding the result to BF16 allows. The kernels for more rows round the weights to BF16 first, for 1.39 to 1.48 times that error. A row gets the same bytes in batches of 1 to 5. | Row kernels up to 5 rows, `affine_short_nax_fast` up to 16, staged tiles above. |
+| Gate and up projection in one pass with the existing `_glu` kernels | Their BF16 sigmoid raises the error of `silu(gate) * up` on random inputs, from 0.00237 to 0.00326 with small gates (standard deviation 0.5) and from 0.00235 to 0.00261 at 2. | New `_swiglu` kernels with an FP32 sigmoid. They need gate and up in the same format. |
+| Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
+| [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

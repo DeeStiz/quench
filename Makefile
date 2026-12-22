@@ -61,6 +61,7 @@ PLAN_SOURCES := src/check.c src/model_plan.c src/plan_qwen4.c src/plan_inkling2.
   src/qwen35_forward.c src/inkling2_graph.c src/qwen3_tts_config.c \
   src/mistral5_config.c src/plan_mistral5.c src/nemochonk_graph.c src/nemochonk_residual.c \
   src/nemochonk_gdp.c src/nemochonk_attn.c src/nemochonk_moe.c \
+  src/affine_format.c \
   src/muse_glimmer_config.c src/muse_glimmer_graph.c src/muse_glimmer_draft.c src/plan_muse_glimmer.c \
   src/lfm3_config.c src/lfm3_graph.c src/lfm3_draft.c src/plan_lfm3.c src/int8_prefill.c
 PLAN := $(addprefix $(OBJ)/,$(addsuffix .o,$(basename $(PLAN_SOURCES))))

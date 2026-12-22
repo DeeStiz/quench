@@ -4,7 +4,7 @@
 
 This changes precision. A reply can differ from the BF16 one, so read [quality](#quality) before turning it on.
 
-Muse Glimmer has it today. Meta trained that checkpoint for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target.
+Muse Glimmer's packed INT4 checkpoint has it today. Meta trained that file for INT4 weights with INT8 activations: `qat_quantization_spec.json` describes the rounding, and the model card names the M5 as its target. [MLX conversions](muse-glimmer.md#mlx-affine-checkpoints) of the model have other weight groups and stay in BF16.
 
 ## Turning it on
 

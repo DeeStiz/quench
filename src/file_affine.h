@@ -13,7 +13,15 @@ struct FileBF16 {
     return float(as_type<bfloat>(as_type<ushort>(uchar2(bytes))));
   }
 };
+
+struct FileF16 {
+  packed_uchar2 bytes;
+  operator float() const device {
+    return float(as_type<half>(as_type<ushort>(uchar2(bytes))));
+  }
+};
 static_assert(alignof(FileWord) == 1 && sizeof(FileWord) == 4);
 static_assert(alignof(FileBF16) == 1 && sizeof(FileBF16) == 2);
+static_assert(alignof(FileF16) == 1 && sizeof(FileF16) == 2);
 
 #endif

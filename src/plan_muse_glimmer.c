@@ -1,8 +1,8 @@
-// Memory plan for Muse Glimmer 1.5 (fractional_q4 packed INT4 text engine).
-// Weights come from the shared untyped binder (zero-copy mmap for packed,
-// scale, offset tensors; aligned copies for unaligned 1D BF16 norms); KV and
-// sliding rings match src/muse_glimmer.c; scratch runs mg15_graph_prime on a
-// counting pool.
+// Memory plan for Muse Glimmer 1.5 (packed INT4 or MLX affine text engine).
+// Weights come from the shared untyped binder (zero-copy mmap for the codes,
+// scales and offsets or biases; aligned copies for unaligned 1D BF16 norms);
+// KV and sliding rings match src/muse_glimmer.c; scratch runs mg15_graph_prime
+// on a counting pool.
 #include "model_plan_internal.h"
 #include "muse_glimmer_config.h"
 #include "muse_glimmer_graph.h"
@@ -14,8 +14,9 @@
 static int weights(const qd_plan_source *s, const qd_plan_settings *o,
                    qd_memory_plan *p, char *error, size_t size) {
   qd_bind_bytes b;
-  // typed = 0 keeps fractional_q4 weight_packed/weight_scale/weight_offset
-  // zero-copy even when a shard-3 tensor starts at offset % 16 == 8.
+  // typed = 0 keeps the three tensors of a matrix zero-copy wherever they
+  // start. In the INT4 file some are at offset % 16 == 8, and MLX files can
+  // place them at any byte.
   if (qd_plan_bind_checkpoint(s->checkpoint, QD_BACKBONE, 0, &b)) {
     snprintf(error, size, "out of memory");
     return -1;
@@ -46,8 +47,10 @@ static int weights(const qd_plan_source *s, const qd_plan_settings *o,
 
 static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
                    qd_memory_plan *p, char *error, size_t size) {
+  // Kernels depend on how an affine file stores its scales and biases.
   mg15_config c;
-  if (mg15_parse_config(s->directory, &c, error, size))
+  if (mg15_parse_config(s->directory, &c, error, size) ||
+      (c.affine && mg15_check_tensors(&c, s->checkpoint, error, size)))
     return -1;
   if (o->nvfp4) {
     snprintf(error, size, "Muse Glimmer 1.5 requires --kv-cache bf16");
@@ -99,6 +102,7 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o,
     p->largest_buffer = qd_max64(p->largest_buffer, qd_max64(taps, layer));
   }
   g->cfg = c;
+  mg15_graph_formats(g);
   g->capacity = cap;
   g->int8_prefill = o->int8_prefill;
   g->dummy = g->io_ids = g->logits = g->token = QD_PLAN_HANDLE;
