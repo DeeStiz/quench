@@ -5,7 +5,7 @@
 Needs an M5 or newer on macOS 27 or later and an exclusive GPU window. Each case
 simulates an older GPU or macOS, asks for a precision and checks the one the
 engine reports. A fallback must give the BF16 run's IDs. The server must name
-the precision in its log and in /v1/models.
+the precision in its log and in /v1/models, and the reason for a fallback.
 """
 import argparse
 import json
@@ -31,12 +31,12 @@ def generate(build, model, ids, env, choice):
     return json.loads(run.stdout)
 
 
-def serve(build, model, port):
+def serve(build, model, port, env, choice, expected):
     base = f"http://127.0.0.1:{port}/v1"
     command = [build / "quench-server", model, "--metallib", build / "stages.metallib", "--port",
-               str(port), "--capacity", "16384", "--prefill", "auto"]
+               str(port), "--capacity", "16384", "--prefill", choice]
     with tempfile.TemporaryFile("w+") as log:
-        server = subprocess.Popen(command, stderr=log)
+        server = subprocess.Popen(command, stderr=log, env=dict(os.environ, **env))
         try:
             for _ in range(600):
                 if server.poll() is not None:
@@ -48,9 +48,9 @@ def serve(build, model, port):
                 except OSError:
                     time.sleep(0.2)
             entry, = [m for m in models if m["quench"].get("active")]
-            assert entry["quench"]["prefill"] == "int8", entry["quench"]
+            assert entry["quench"]["prefill"] == expected, entry["quench"]
             text = "Item 7 is a red kite. " + "Item 8 is a plain grey stone. " * 500
-            body = dict(model=entry["id"], reasoning_effort="low", max_tokens=400, seed=7, messages=[
+            body = dict(model=entry["id"], reasoning_effort="low", max_tokens=3000, seed=7, messages=[
                 dict(role="user", content=text + "What is item 7? Answer in three words.")])
             request = Request(base + "/chat/completions", json.dumps(body).encode(),
                               {"Content-Type": "application/json"})
@@ -61,9 +61,11 @@ def serve(build, model, port):
             server.terminate()
             server.wait(timeout=60)
         log.seek(0)
-        line, = [x for x in log if "serving " in x and "prefill " in x]
-        assert "prefill int8" in line, line
-        print("server:", line.strip()[:200])
+        lines = [x.strip() for x in log if "serving " in x or "prompts run in BF16" in x]
+        print("server:", *(x[:200] for x in lines), sep="\n  ")
+        assert f"prefill {expected}" in lines[-1], lines
+        assert len(lines) == (1 if expected == choice else 2), lines
+        return lines[0]
 
 
 def main():
@@ -91,7 +93,9 @@ def main():
                 plain[gpu] = generate(a.build, a.model, ids, env, "bf16")["generated_ids"]
             assert plain.setdefault(gpu, r["generated_ids"]) == r["generated_ids"], name
         print(f"{name}: {r['prefill']}, first ID {r['first_id_s']:.3f} s")
-    serve(a.build, a.model, a.port)
+    serve(a.build, a.model, a.port, {}, "int8", "int8")
+    assert "start with the M5" in serve(a.build, a.model, a.port, OLD_GPU, "int8", "bf16")
+    assert "not been tested on this macOS" in serve(a.build, a.model, a.port, OLD_MACOS, "auto", "bf16")
     print("every fallback held")
 
 

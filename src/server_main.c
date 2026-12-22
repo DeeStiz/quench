@@ -606,6 +606,19 @@ static uint64_t slot_model_key(const server *s, uint32_t target) {
                               : (uint64_t)target + 1u;
 }
 
+// Say why prompts run in BF16 after --prefill asked for more.
+static void explain_prefill(const server *s, const model_slot *m) {
+  qd_prefill asked = m->cache.prefill;
+  if ((asked != QD_PREFILL_AUTO && asked != QD_PREFILL_INT8) ||
+      !strcmp(qd_engine_prefill(s->engine), "int8"))
+    return;
+  static const qd_hardware unknown;
+  char why[160];
+  if (qd_int8_prefill(asked, s->hardware_known ? &s->hardware : &unknown, why, sizeof why))
+    snprintf(why, sizeof why, "the 8-bit kernels do not read this checkpoint's weights");
+  say("%s: prompts run in BF16: %s", m->name, why);
+}
+
 static int reopen(server *s) {
   char error[512];
   const model_slot *m = &s->cfg->models[s->active];
@@ -661,6 +674,8 @@ static int reopen(server *s) {
     say("engine close %.3f s, open %.3f s", closed - start, now() - closed);
   if (!s->engine)
     say("cannot open the engine: %s", error);
+  else
+    explain_prefill(s, m);
   return s->engine ? 0 : -1;
 }
 
