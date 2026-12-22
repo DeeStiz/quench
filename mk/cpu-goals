@@ -45,6 +45,7 @@ gemma4-park-test
 inkling2-config-test
 inkling2-park-test
 nemotron-h-park-test
+qwen35-formats-test
 qwen35-park-test
 nemochonk-park-test
 provider-policy-test

@@ -374,6 +374,8 @@ STAGED_ROWS_KERNEL(affine_staged_rows_q8_f16, 8, FileF16)
                                   sg, lane, up_codes, up_scales, up_biases);   \
   }
 STAGED_ROWS_GLU(affine_staged_rows_q4_glu, 4, FileBF16, GLU_BF16)
+STAGED_ROWS_GLU(affine_staged_rows_q5_glu, 5, FileBF16, GLU_BF16)
+STAGED_ROWS_GLU(affine_staged_rows_q6_glu, 6, FileBF16, GLU_BF16)
 STAGED_ROWS_GLU(affine_staged_rows_q8_glu, 8, FileBF16, GLU_BF16)
 STAGED_ROWS_GLU(affine_staged_rows_q4_swiglu, 4, FileBF16, GLU_FP32)
 STAGED_ROWS_GLU(affine_staged_rows_q5_swiglu, 5, FileBF16, GLU_FP32)
