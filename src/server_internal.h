@@ -220,6 +220,7 @@ void queue_status(server *s, connection *c);
 enum cache_key { CACHE_KV, CACHE_CAPACITY, CACHE_PARK, CACHE_KEYS };
 char *read_key(const char *path);
 int usage_exit(const char *message);
+int server_help(void); // src/server_help.c
 int parse_real(const char *s, double min, double max, double *result);
 int parse_int(const char *s, long min, long max, long *result);
 void default_model_name(const char *dir, char *out, size_t size);

@@ -7,7 +7,8 @@ int main(int argc, char **argv) {
     quench_print_version("quench-tune");
     return 0;
   }
-  int help = argc == 3 && !strcmp(argv[2], "--help");
+  int help = (argc == 2 || argc == 3) &&
+             (!strcmp(argv[argc - 1], "--help") || !strcmp(argv[argc - 1], "-h"));
   int result = help ? 0 : tune_command(argc, argv);
   if (help || result == 2)
     fputs("usage: quench hardware\n"

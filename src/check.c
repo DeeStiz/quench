@@ -392,7 +392,8 @@ int quench_check_main(int argc, char **argv) {
     return usage(argc < 3 ? stderr : stdout, argc < 3 ? 2 : 0);
   if (argv[2][0] == '-')
     return usage(stderr, 2);
-  const char *dir = argv[2];
+  char folder[4096];
+  const char *dir = qd_model_dir(argv[2], folder, sizeof folder);
   qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1};
   int json = 0;
   double memory_gib = 0;

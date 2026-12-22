@@ -13,7 +13,9 @@
 
 #include "check.h"
 #include "checkpoint.h"
+#include "cli.h"
 #include "gguf.h"
+#include "model_family.h"
 #include "version.h"
 
 static const char *const labels[] = {"backbone", "mtp", "ple", "vision", "audio"};
@@ -39,14 +41,24 @@ int main(int argc, char **argv)
 #endif
     if (argc >= 2 && !strcmp(argv[1], "check"))
         return quench_check_main(argc, argv);
-    if (argc != 3 || (strcmp(argv[1], "inspect") && strcmp(argv[1], "backbone-manifest")))
-        errx(2, "usage: quench {inspect|backbone-manifest} CHECKPOINT"
-                "\n       quench check MODEL [--help]"
-#ifdef __APPLE__
-                "\n       quench hardware | tune [--help]"
-#endif
-                "\n       quench version | --version"
-                );
+    if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help")) {
+        quench_help(argc < 2 ? stderr : stdout);
+        return argc < 2 ? 2 : 0;
+    }
+    int status = quench_cli_main(argc, argv);
+    if (status >= 0) return status;
+    if (strcmp(argv[1], "inspect") && strcmp(argv[1], "backbone-manifest")) {
+        fprintf(stderr, "unknown command %s\n\n", argv[1]);
+        quench_help(stderr);
+        return 2;
+    }
+    int help = argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"));
+    if (argc != 3 || help) {
+        fprintf(help ? stdout : stderr, "usage: quench %s CHECKPOINT\n", argv[1]);
+        return help ? 0 : 2;
+    }
+    char folder[4096];
+    if (!qg_is_gguf(argv[2])) argv[2] = (char *)(uintptr_t)qd_model_dir(argv[2], folder, sizeof folder);
     char error[512];
     if (!strcmp(argv[1], "inspect") && qg_is_gguf(argv[2])) {
         qg_file *g = qg_open(argv[2], error, sizeof error);

@@ -71,8 +71,8 @@ enum { LATENT = 128, PLAN_RETRIES = 5 };
 
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
-static void usage(void) {
-  fprintf(stderr,
+static void usage_to(FILE *out) {
+  fprintf(out,
           "usage: quench-music --model DIR (--caption TEXT | --caption-file F)\n"
           "                    [--lyrics TEXT | --lyrics-file F] -o OUT.wav [--seed N] [--greedy]\n"
           "                    [--plan FILE] [--codes FILE] [--plan-limit N] [--max-duration S]\n"
@@ -82,6 +82,8 @@ static void usage(void) {
           "                    [--lm DIR] [--dit DIR] [--decoder DIR] [--dump DIR] [--dry-run]\n"
           "                    [--metallib PATH]\n");
 }
+
+static void usage(void) { usage_to(stderr); }
 
 // ---- Small helpers ---------------------------------------------------------------
 
@@ -330,6 +332,10 @@ static size_t reusable_pcm(const ace_decoder_config *c, const ace_window *w,
 // ---- Main ---------------------------------------------------------------------------
 
 int main(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
+    return 0;
+  }
   const char *model = NULL, *lm_dir = NULL, *dit_dir = NULL, *dec_dir = NULL, *out = NULL;
   const char *caption_arg = NULL, *caption_file = NULL, *lyrics_arg = NULL, *lyrics_file = NULL;
   const char *plan_file = NULL, *codes_file = NULL, *dump = NULL, *noise_file = NULL;

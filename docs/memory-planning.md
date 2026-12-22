@@ -27,6 +27,7 @@ For a model that no family claims, `check` names a supported family with the sam
 
 Options mirror the server's: `--capacity`, `--chunk`, `--kv-cache bf16|nvfp4`, `--mtp N`, `--dflash DIR` and `--no-dspark`. Defaults come from the family's row in [`src/provider_policy.c`](../src/provider_policy.c), as the server's do. Three more choose the steps whose scratch is counted ([below](#which-steps-the-scratch-covers)): `--prompt N` and `--tokens T` plan one request, and `--plain` plans decoding without drafts, as `quench-generate --mtp 0` runs it.
 
+- `--expert-bits B`, `--rest-bits B`, `--no-vision` and `--no-mtp` plan a requantised [Mistral 5 NemoChonk](nemochonk.md) without converting it.
 - Without `--kv-cache`, KV is BF16 unless `QUENCH_KV_CACHE=nvfp4` is set for Qwen4, as in the server.
 - Qwen4 with NVFP4 KV defaults to the server's rule (`qd_plan_default_capacity`, which the server calls too): 131,072 positions where `tune_context` allows (this Mac), else 65,536. It needs GPU family 10 or newer, where that default was measured, so `--memory-gib` without `--gpu-family 10` plans 65,536, as does family 9 or older. `check` has no `--no-autotune` or `--optimize memory`, which keep 65,536 in the server.
 - A default capacity above the model's position limit is lowered to the limit. An explicit one past it is an error.

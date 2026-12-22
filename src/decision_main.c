@@ -9,6 +9,12 @@ int main(int argc, char **argv) {
     quench_print_version("quench-decision");
     return 0;
   }
+  static const char usage[] = "usage: quench-decision MODEL_DIR [--device metal|cpu] "
+                              "[--metallib PATH] < request.json\n";
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    fputs(usage, stdout);
+    return 0;
+  }
   char path[PATH_MAX];
   const char *slash = strrchr(argv[0], '/');
   snprintf(path, sizeof path, "%.*sstages.metallib", slash ? (int)(slash + 1 - argv[0]) : 0, argv[0]);
@@ -22,8 +28,8 @@ int main(int argc, char **argv) {
     else
       break;
   }
-  if (i != argc || (strcmp(device, "metal") && strcmp(device, "cpu"))) {
-    fprintf(stderr, "usage: quench-decision MODEL_DIR [--device metal|cpu] [--metallib PATH] < request.json\n");
+  if (argc < 2 || i != argc || (strcmp(device, "metal") && strcmp(device, "cpu"))) {
+    fputs(usage, stderr);
     return 2;
   }
   json_error_t e;
