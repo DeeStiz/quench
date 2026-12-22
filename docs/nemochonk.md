@@ -13,7 +13,7 @@ The checkpoint is `~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL`: `params.j
 A directory with `params.json` and no `config.json` is a Mistral consolidated checkpoint. Its model type is the one vLLM derives (`transformers_utils/configs/mistral.py`): `mistral_large5` when `params.json` has a non-empty `hybrid_layer_pattern` and `gdp` block, nothing otherwise.
 
 - `qd_load_model_config` (`src/model_family.c`) returns `config.json`, or `params.json` for a consolidated checkpoint. `qd_detect_arch`, `qd_plan_open`, `quench check` and the tokenizer use it.
-- The family row (`QD_ARCH_MISTRAL5`, capabilities chat and tools, tokenizer quirk `QD_TOK_TEKKEN`) is marked `consolidated`: it matches only the derived type, so a `config.json` that says `mistral_large5` is not claimed. A consolidated checkpoint without the hybrid pattern (Mistral Large 3 or 4, for example) is reported unsupported.
+- The family row (`QD_ARCH_MISTRAL5`, tokenizer quirk `QD_TOK_TEKKEN`, [capabilities](runtime.md#chat--llm-adapters)) is marked `consolidated`: it matches only the derived type, so a `config.json` that says `mistral_large5` is not claimed. A consolidated checkpoint without the hybrid pattern (Mistral Large 3 or 4, for example) is reported unsupported.
 - `src/checkpoint.c` reads `consolidated.safetensors.index.json` when there is no `model.safetensors.index.json`, and sorts tensors into backbone, MTP (`mtp_*`) and vision (`vision_encoder.`, `patch_merger.`, `pre_mm_projector_norm.`, `vision_language_adapter.`). An unknown namespace is refused.
 - A folder with `quench_nemochonk.json` is the [converted checkpoint](#converted-checkpoint): `src/checkpoint.c` reads its `model.safetensors.index.json` with the consolidated names (`tok_embeddings.` and `output.` prefixes for the packed embedding and head), and its `__pad__.<n>` alignment tensors fill the payload without becoming tensors. The [engine](#engine) (`src/adapter.c` row) opens only this format and refuses the original with a "convert it first" message.
 
@@ -75,7 +75,7 @@ The response parser reads `[THINK]...[/THINK]` as reasoning, then content, and e
 
 Tried and dropped: the oracle was first mistral-common 1.13.1. It renders an empty `reasoning` field as `[THINK][/THINK]` and validates the request before merging messages, so two of 39 cases differed. 2.0.0rc1 treats empty reasoning as absent, as the generated chat templates do, and validates after merging. Quench follows 2.0.0rc1.
 
-The family's capabilities are chat and tools. The registry has no reasoning-effort capability (`QD_CAP_*`): effort is handled by the chat format and the provider policy row (thinking preserved across turns).
+The registry has no reasoning-effort capability (`QD_CAP_*`): effort is handled by the chat format and the provider policy row (thinking preserved across turns).
 
 ### Memory plan (`src/plan_mistral5.c`)
 
@@ -560,10 +560,10 @@ The model ID is the folder name, `NemoChonk-95B-A7B-KS33mg-quench`, unless it is
   - **Rendering.** For 14 requests, the prompt IDs the server hands the engine equal mistral-common's: plain, system, every effort name, two turns with reasoning, `preserve_thinking` false, tools with a call and its result, `tool_choice: "none"` and effort in `chat_template_kwargs`.
   - **Refusals.** The three ways of turning reasoning off.
   - **Replies.** Reasoning and content, plain and streamed. A stop string, the `</s>` stop, `max_tokens`, one and two tool calls (plain and streamed) and a tool round trip.
-  - **Server.** The catalog entry (chat, tools, prefix reuse and parking, no MTP), switching to the primary and back, `/health`, and forwarding the reuse flag with and without `--no-reuse`.
+  - **Server.** The catalog entry (chat, tools, sampling, prefix reuse and parking, no MTP), `temperature` in the OpenCode list, switching to the primary and back, `/health`, and forwarding the reuse flag with and without `--no-reuse`.
   - **A foreign tool call ID.** A history whose call ID is in OpenAI's `call_…` format renders as mistral-common renders it.
   The stub checks HTTP behavior. It cannot demonstrate a cache hit.
-- **`make provider-policy-test`** also asserts that the row supports reuse, host-RAM parking and copied drafts, its thinking and tool flags, and that it has no MTP or reasoning budget.
+- **`make provider-policy-test`** also asserts that the row supports sampling, reuse, host-RAM parking and copied drafts, its thinking and tool flags, and that it has no MTP or reasoning budget.
 - **`tests/server_plan_test.py`'s `NemoChonkPlan`** runs only where the converted folder exists. It checks the plan against the engine's allocation (within 0.1%), "load, tight" on the 48 GiB M5 Max, and that Qwen3-TTS's 4.26 GiB does not fit beside it. With Qwen3-TTS resident, a switch is refused before speech is unloaded.
 - **`tests/nemochonk_server_test.py`** (GPU, `quench-build gpu --consumers-paused`) starts a private `build/quench-server` on a spare port. It runs the primary Qwen4 and NemoChonk, plus Qwen3-TTS with `--tts`, with `--kv-cache nvfp4 --chunk 2048 --cache-tokenizers --early-prefix-mark --compact-opencode-tools`. The table records the two December 18, 2026 runs before prefix reuse. The second run added the TTS and flag rows.
 
