@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Quench logo mark">
+  <defs>
+    <linearGradient id="qm-or-main" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFA043"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="qm-or-nose" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="qm-or-left" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="qm-rt-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="qm-rt-mid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="qm-rt-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="qm-ll-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="qm-cy-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="qm-cy-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="qm-cy-deep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+  </defs>
+  <g id="qm-mark" stroke-linejoin="miter">
+    <!-- Molten forge upper-left segment -->
+    <polygon points="58.67,149.00 244.00,42.00 222.66,148.48 135.79,193.92" fill="url(#qm-or-main)"/>
+    <polygon points="244.00,42.00 302.16,75.58 222.66,148.48" fill="url(#qm-or-nose)"/>
+    <polygon points="58.67,149.00 135.79,193.92 58.67,351.77" fill="url(#qm-or-left)"/>
+
+    <!-- Lower-left brushed platinum/steel corner -->
+    <polygon points="140.22,208.72 140.22,315.92 63.49,365.78" fill="url(#qm-rt-dark)"/>
+    <polygon points="63.49,365.78 140.22,315.92 239.07,372.99" fill="url(#qm-ll-hi)"/>
+    <polygon points="63.49,365.78 239.07,372.99 172.35,428.63" fill="url(#qm-rt-mid)"/>
+
+    <!-- Right brushed titanium structural wall -->
+    <polygon points="312.05,81.29 429.33,149.00 347.78,196.08" fill="url(#qm-rt-hi)"/>
+    <polygon points="312.05,81.29 347.78,196.08 249.04,139.07" fill="url(#qm-rt-mid)"/>
+    <polygon points="429.33,149.00 429.33,377.58 347.78,196.08" fill="url(#qm-rt-mid)"/>
+    <polygon points="347.78,196.08 429.33,377.58 347.78,330.50" fill="url(#qm-rt-dark)"/>
+
+    <!-- Bottom quenched cryo-cyan bath fold -->
+    <polygon points="182.40,434.43 244.00,470.00 244.00,375.84 249.12,378.79" fill="url(#qm-cy-deep)"/>
+    <polygon points="244.00,470.00 331.96,419.22 250.41,372.14 244.00,375.84" fill="url(#qm-cy-mid)"/>
+
+    <!-- 30-degree folded cryo-cyan quench tail -->
+    <polygon points="247.21,284.89 458.49,406.87 427.67,424.66 247.21,320.47" fill="url(#qm-cy-hi)"/>
+    <polygon points="247.21,320.47 427.67,424.66 394.29,443.94 247.21,359.02" fill="url(#qm-cy-mid)"/>
+  </g>
+</svg>

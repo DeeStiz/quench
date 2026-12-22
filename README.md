@@ -1,4 +1,10 @@
-# Quench
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quench-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/quench-logo-light.svg">
+    <img alt="Quench — C23 · Metal 4" src="docs/assets/quench-logo-light.svg" width="380">
+  </picture>
+</p>
 
 **Native C23 and Metal 4 inference engine for Apple Silicon.**
 

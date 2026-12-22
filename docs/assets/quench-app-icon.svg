@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Quench macOS App Icon">
+  <defs>
+    <linearGradient id="qa-bg" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#1A2436"/>
+      <stop offset="50%" stop-color="#101724"/>
+      <stop offset="100%" stop-color="#080C14"/>
+    </linearGradient>
+    <linearGradient id="qa-rim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#94A3B8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.75"/>
+    </linearGradient>
+    <filter id="qa-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+    <filter id="qa-mark-shadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.48"/>
+    </filter>
+    <linearGradient id="qa-or-main" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFA043"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="qa-or-nose" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="qa-or-left" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="qa-rt-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <linearGradient id="qa-rt-mid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="qa-rt-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748B"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="qa-ll-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F1F5F9"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="qa-cy-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="qa-cy-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="qa-cy-deep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+  </defs>
+  <g filter="url(#qa-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" ry="185" fill="url(#qa-bg)"/>
+    <rect x="104" y="104" width="816" height="816" rx="181" ry="181" fill="none" stroke="url(#qa-rim)" stroke-width="8"/>
+  </g>
+  <g filter="url(#qa-mark-shadow)">
+  <g id="qa-mark" stroke-linejoin="miter">
+    <!-- Molten forge upper-left segment -->
+    <polygon points="235.92,363.00 494.00,214.00 464.28,362.28 343.31,425.55" fill="url(#qa-or-main)"/>
+    <polygon points="494.00,214.00 574.99,260.76 464.28,362.28" fill="url(#qa-or-nose)"/>
+    <polygon points="235.92,363.00 343.31,425.55 235.92,645.36" fill="url(#qa-or-left)"/>
+
+    <!-- Lower-left brushed platinum/steel corner -->
+    <polygon points="349.48,446.16 349.48,595.44 242.63,664.87" fill="url(#qa-rt-dark)"/>
+    <polygon points="242.63,664.87 349.48,595.44 487.14,674.92" fill="url(#qa-ll-hi)"/>
+    <polygon points="242.63,664.87 487.14,674.92 394.23,752.40" fill="url(#qa-rt-mid)"/>
+
+    <!-- Right brushed titanium structural wall -->
+    <polygon points="588.76,268.71 752.08,363.00 638.52,428.56" fill="url(#qa-rt-hi)"/>
+    <polygon points="588.76,268.71 638.52,428.56 501.01,349.17" fill="url(#qa-rt-mid)"/>
+    <polygon points="752.08,363.00 752.08,681.31 638.52,428.56" fill="url(#qa-rt-mid)"/>
+    <polygon points="638.52,428.56 752.08,681.31 638.52,615.75" fill="url(#qa-rt-dark)"/>
+
+    <!-- Bottom quenched cryo-cyan bath fold -->
+    <polygon points="408.22,760.47 494.00,810.00 494.00,678.88 501.13,682.99" fill="url(#qa-cy-deep)"/>
+    <polygon points="494.00,810.00 616.48,739.29 502.93,673.73 494.00,678.88" fill="url(#qa-cy-mid)"/>
+
+    <!-- 30-degree folded cryo-cyan quench tail -->
+    <polygon points="498.47,552.23 792.68,722.09 749.76,746.87 498.47,601.78" fill="url(#qa-cy-hi)"/>
+    <polygon points="498.47,601.78 749.76,746.87 703.28,773.71 498.47,655.46" fill="url(#qa-cy-mid)"/>
+  </g>
+  </g>
+</svg>

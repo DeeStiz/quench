@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 220" width="760" height="220" role="img" aria-label="Quench — C23 · Metal 4">
+  <defs>
+    <linearGradient id="ql-light-or-main" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFA043"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="ql-light-or-nose" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="ql-light-or-left" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#C2410C"/>
+    </linearGradient>
+    <linearGradient id="ql-light-rt-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="ql-light-rt-mid" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="ql-light-rt-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#334155"/>
+    </linearGradient>
+    <linearGradient id="ql-light-ll-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="ql-light-cy-hi" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="ql-light-cy-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="ql-light-cy-deep" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#0369A1"/>
+    </linearGradient>
+  </defs>
+  <g id="ql-light-mark" stroke-linejoin="miter">
+    <!-- Molten forge upper-left segment -->
+    <polygon points="24.86,62.00 108.00,14.00 98.43,61.77 59.46,82.15" fill="url(#ql-light-or-main)"/>
+    <polygon points="108.00,14.00 134.09,29.06 98.43,61.77" fill="url(#ql-light-or-nose)"/>
+    <polygon points="24.86,62.00 59.46,82.15 24.86,152.96" fill="url(#ql-light-or-left)"/>
+
+    <!-- Lower-left brushed platinum/steel corner -->
+    <polygon points="61.44,88.79 61.44,136.88 27.02,159.25" fill="url(#ql-light-rt-dark)"/>
+    <polygon points="27.02,159.25 61.44,136.88 105.79,162.48" fill="url(#ql-light-ll-hi)"/>
+    <polygon points="27.02,159.25 105.79,162.48 75.86,187.44" fill="url(#ql-light-rt-mid)"/>
+
+    <!-- Right brushed titanium structural wall -->
+    <polygon points="138.53,31.62 191.14,62.00 154.56,83.12" fill="url(#ql-light-rt-hi)"/>
+    <polygon points="138.53,31.62 154.56,83.12 110.26,57.54" fill="url(#ql-light-rt-mid)"/>
+    <polygon points="191.14,62.00 191.14,164.54 154.56,83.12" fill="url(#ql-light-rt-mid)"/>
+    <polygon points="154.56,83.12 191.14,164.54 154.56,143.42" fill="url(#ql-light-rt-dark)"/>
+
+    <!-- Bottom quenched cryo-cyan bath fold -->
+    <polygon points="80.37,190.05 108.00,206.00 108.00,163.76 110.30,165.09" fill="url(#ql-light-cy-deep)"/>
+    <polygon points="108.00,206.00 147.46,183.22 110.88,162.10 108.00,163.76" fill="url(#ql-light-cy-mid)"/>
+
+    <!-- 30-degree folded cryo-cyan quench tail -->
+    <polygon points="109.44,122.96 204.22,177.68 190.39,185.66 109.44,138.92" fill="url(#ql-light-cy-hi)"/>
+    <polygon points="109.44,138.92 190.39,185.66 175.42,194.31 109.44,156.22" fill="url(#ql-light-cy-mid)"/>
+  </g>
+  <g fill="#0F172A" transform="translate(248.00,44.00) scale(0.860000)">
+  <g transform="translate(0.00,0)"><path fill-rule="evenodd" d="M42,0 C67.5,0 84,18.5 84,50 C84,65 80,77 73.5,85 L86.5,97.5 L72.5,107 L59.5,95 C54,98.2 48.2,100 42,100 C16.5,100 0,81.5 0,50 C0,18.5 16.5,0 42,0 Z M42,17.5 C26.5,17.5 19,29.5 19,50 C19,70.5 26.5,82.5 42,82.5 C57.5,82.5 65,70.5 65,50 C65,29.5 57.5,17.5 42,17.5 Z"/></g>
+  <g transform="translate(94.00,0)"><path d="M0,0 H19 V58 C19,74 26,82.5 37,82.5 C48,82.5 55,74 55,58 V0 H74 V59 C74,85 59,100 37,100 C15,100 0,85 0,59 Z"/></g>
+  <g transform="translate(184.00,0)"><path d="M0,0 H63 V17.5 H19 V41 H57 V58 H19 V82.5 H64 V100 H0 Z"/></g>
+  <g transform="translate(264.00,0)"><path d="M0,0 H19.5 L55.5,67.5 V0 H74 V100 H55 L18.5,31.5 V100 H0 Z"/></g>
+  <g transform="translate(352.00,0)"><path d="M43,0 C60,0 71,9 74,26 L55.5,29.5 C53.5,21 48.5,17.5 41.5,17.5 C26.5,17.5 19,29.5 19,50 C19,70.5 26.5,82.5 41.5,82.5 C49,82.5 54,78.5 56,69.5 L74.5,73 C71,91 59.5,100 42.5,100 C16.5,100 0,82 0,50 C0,18 16.5,0 43,0 Z"/></g>
+  <g transform="translate(440.00,0)"><path d="M0,0 H19 V41 H55 V0 H74 V100 H55 V58.5 H19 V100 H0 Z"/></g>
+</g>
+  <g fill="#475569" transform="translate(252.00,152.00) scale(0.240000)">
+  <g transform="translate(0.00,0)"><path d="M39,0 C54,0 64,8 67,22 L53,25 C51,16 46,12.5 38,12.5 C23,12.5 14,25 14,50 C14,75 23,87.5 38,87.5 C46,87.5 51.5,83.5 53.5,74.5 L67.5,77.5 C64,92 54,100 38.5,100 C15,100 0,82 0,50 C0,18 15,0 39,0 Z"/></g>
+  <g transform="translate(86.00,0)"><path d="M4,28 C6,10 18,0 35,0 C52,0 63,11 63,27 C63,40 56,50 40,64 L20,82 L20,87 H64 V100 H3 V84 L31,58 C44,46 49,38 49,27 C49,17.5 43,12.5 34.5,12.5 C25,12.5 18.5,18.5 17.5,30 Z"/></g>
+  <g transform="translate(168.00,0)"><path d="M6,23 C9,8 19,0 35,0 C51,0 62,10 62,25 C62,36 56,44 46,47.5 C57.5,50.5 64,59.5 64,72 C64,89 52,100 34.5,100 C18,100 7,91 4,76 L17.5,73.5 C19.5,83 25.5,87.5 34.5,87.5 C44.5,87.5 50.5,81.5 50.5,71.5 C50.5,61 44,54.5 32.5,54.5 H24 V42.5 H32 C42.5,42.5 48.5,36.5 48.5,26.5 C48.5,17.5 43,12.5 34.5,12.5 C26,12.5 21,17 19,25.5 Z"/></g>
+  <g transform="translate(282.00,0)"><circle cx="10" cy="50" r="9.5"/></g>
+  <g transform="translate(338.00,0)"><path d="M0,0 H17 L42,63 L67,0 H84 V100 H70.5 V26 L47.5,82 H36.5 L13.5,26 V100 H0 Z"/></g>
+  <g transform="translate(442.00,0)"><path d="M0,0 H59 V13 H14 V43 H53 V56 H14 V87 H60 V100 H0 Z"/></g>
+  <g transform="translate(520.00,0)"><path d="M0,0 H64 V13 H39 V100 H25 V13 H0 Z"/></g>
+  <g transform="translate(598.00,0)"><path fill-rule="evenodd" d="M28,0 H44 L73,100 H58 L51,75 H21 L14,100 H0 Z M25,62 H47 L36,21 Z"/></g>
+  <g transform="translate(686.00,0)"><path d="M0,0 H14 V87 H57 V100 H0 Z"/></g>
+  <g transform="translate(792.00,0)"><path fill-rule="evenodd" d="M40,0 H54 V66 H67 V78.5 H54 V100 H40.5 V78.5 H0 V66 Z M40.5,66 V18.5 L14,66 Z"/></g>
+</g>
+</svg>

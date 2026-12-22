@@ -18,7 +18,7 @@ mkdir -p "$res" "$app/Contents/MacOS"
 root=sand3d-9b1e7c579788c2c41445a830764e47549ee5115f
 tar -xzf "$archive" -C "$res" --strip-components 1 "$root/src/sand3d" "$root/LICENSE"
 cp studio/Info.plist "$app/Contents/"
-cp studio/geometry.py studio/blender.sb studio/Preview.metal "$res/"
+cp studio/geometry.py studio/blender.sb studio/Preview.metal studio/AppIcon.icns "$res/"
 xcrun swiftc -parse-as-library -swift-version 6 -target arm64-apple-macos15.0 -O -whole-module-optimization studio/*.swift -o "$app/Contents/MacOS/Quench3D"
 codesign -s - --force "$app"
 if [ -d 'build/Quench 3D.app' ]; then mv 'build/Quench 3D.app' "$stage/old.app"; fi
