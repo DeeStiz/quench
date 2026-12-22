@@ -165,7 +165,7 @@ For a file it cannot read, Quench names the first such tensor and the formats it
 | `src/affine_format.{h,c}`, `src/affine_rows.metal` | Formats and kernels of [MLX affine matrices](#mlx-affine-checkpoints), shared with `src/ple.metal` and `src/staged.metal`. |
 | `tools/muse_glimmer_reference.py` | Independent MLX reference oracle reading INT4 or MLX shards directly (`--device cpu|gpu`, `--dtype`). |
 
-Tokenizer quirk `QD_TOK_IGNORE_MERGES` enables `ignore_merges: true` on the existing `o200k_base` ByteLevel BPE splitter (contractions and `\p{N}{1,3}` preserved, no Nemotron `[INST]` bracket scanning), and `src/tokenizer_hf.c` builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
+`src/tokenizer_hf.c` reads the `o200k_base` split pattern and `ignore_merges: true` from the tokenizer file, and builds `added_table` for O(1) lookup of the 2,048 `<|...|>` added tokens.
 
 ## Verification (48 GiB M5 Max, December 18, 2026)
 

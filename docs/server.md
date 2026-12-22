@@ -132,7 +132,7 @@ build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-g
 
 ### Sampling
 
-A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy.
+A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy, and so is a request's `top_p` of 0.
 
 #### Repetition penalty
 
@@ -349,9 +349,8 @@ With `--api-key`, also pass `additionalHeaders: ["Authorization": "Bearer KEY"]`
 
 Conversations, streaming, tools and images work. These don't yet:
 
-- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the reply is ordinary text that the framework cannot parse.
-- **`.greedy` sampling.** Replies are still sampled.
-- **`toolCallingMode: .required`.** The model may answer without calling a tool.
+- **Guided generation** (`respond(to:generating:)`). Keep `supportsGuidedGeneration: false`, so that the framework reports an error. With `true`, the server refuses the request with HTTP 400.
+- **`toolCallingMode: .required`.** The server refuses the request with HTTP 400.
 
 The package needs macOS 27. On macOS 26, call [`/v1/chat/completions`](server-api.md) from your app directly, for example with `URLSession`.
 
