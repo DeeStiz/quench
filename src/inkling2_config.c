@@ -75,6 +75,15 @@ int ink_config_load(ink_config *c, const char *directory, uint32_t chunk,
     json_decref(root);
     return fail(error, error_size, "unsupported Inkling2 dimensions");
   }
+  // The core lies within the layers and its passes fit the visit schedule, so
+  // the loops that build the schedule below need no checks of their own.
+  if (c->core_start > c->core_end || c->core_end > c->layers || c->num_passes > INK_MAX_VISITS ||
+      c->layers + (c->core_end - c->core_start) * c->num_passes >
+          INK_MAX_VISITS + (c->core_end - c->core_start)) {
+    json_decref(root);
+    return fail(error, error_size, "unsupported Inkling2 loop: layers %u to %u of %u, %u passes",
+                c->core_start, c->core_end, c->layers, c->num_passes);
+  }
 
   // Mark sliding layers from local_layer_ids (default: (i+1)%6 != 0).
   json_t *local_ids = json_object_get(tc, "local_layer_ids");
@@ -101,16 +110,10 @@ int ink_config_load(ink_config *c, const char *directory, uint32_t chunk,
   for (uint32_t l = 0; l < c->core_start; ++l)
     c->visit_phys[v] = l, c->visit_pass[v++] = 0;
   for (uint32_t p = 0; p < c->num_passes; ++p)
-    for (uint32_t l = c->core_start; l < c->core_end; ++l) {
-      if (v >= INK_MAX_VISITS)
-        return fail(error, error_size, "too many Inkling2 visits");
+    for (uint32_t l = c->core_start; l < c->core_end; ++l)
       c->visit_phys[v] = l, c->visit_pass[v++] = p;
-    }
-  for (uint32_t l = c->core_end; l < c->layers; ++l) {
-    if (v >= INK_MAX_VISITS)
-      return fail(error, error_size, "too many Inkling2 visits");
+  for (uint32_t l = c->core_end; l < c->layers; ++l)
     c->visit_phys[v] = l, c->visit_pass[v++] = 0;
-  }
   c->num_visits = v;
   return 0;
 }

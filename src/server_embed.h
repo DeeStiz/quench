@@ -15,7 +15,7 @@ typedef struct {
   pthread_mutex_t lock;
 } qe_lane;
 
-int qe_lane_open(qe_lane *lane, const char *library, const char *argv0,
+int qe_lane_open(qe_lane *lane, const char *library, const char *program,
                  const char *model, char *error, size_t capacity);
 void qe_lane_close(qe_lane *lane);
 json_t *qe_model_info(const char *name);
