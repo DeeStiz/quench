@@ -38,7 +38,7 @@ A new onset stops playback and cancels an outstanding turn. A running kernel, en
 
 ### How long recordings are transcribed
 
-The recognizer takes at most 30 seconds at once. The server's `POST /v1/audio/transcriptions` accepts up to 120 seconds and [cuts](../src/speech_split.h) longer recordings into parts. Each cut goes in the middle of the quietest 300 ms in the last 10 seconds before the limit, which is normally a pause between sentences. The parts are transcribed one after another and the texts joined with a space. If someone talks through those 10 seconds without a pause, the cut can land in a word.
+The recognizer takes at most 30 seconds at once. The server's `POST /v1/audio/transcriptions` accepts up to 120 seconds and [cuts](../src/speech_split.h) longer recordings into parts. Each cut goes in the middle of the quietest 300 ms in the last 10 seconds before the limit, which is normally a pause between sentences. The parts are transcribed one after another and the texts joined with a space. If someone talks through those 10 seconds without a pause, the cut can land in a word. A long silence can add a stray "The.", which the recognizer makes up. A 79-second story [came back without a wrong word](experiments.md#december-22-2026-speech-recognition-for-clips-over-30-s) in about 8 seconds, using up to 4.2 GiB of memory.
 
 ## Choose a voice
 
