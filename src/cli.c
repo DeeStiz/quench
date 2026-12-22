@@ -1058,6 +1058,12 @@ static int run_main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   char dir[PATH_MAX];
   int status = 1;
+  // Tab completion ends a folder with a slash, which is not part of its name.
+  char name[PATH_MAX];
+  snprintf(name, sizeof name, "%s", model);
+  for (size_t n = strlen(name); n > 1 && name[n - 1] == '/';)
+    name[--n] = 0;
+  model = name;
   // A running server may know the model by a name that is not a folder here.
   int found = on_server(c.port, base_name(model));
   c.model = base_name(model);

@@ -174,6 +174,7 @@ class CliTests(unittest.TestCase):
                     break
             time.sleep(0.05)
         self.assertEqual(self.run_model("tiny", "hi").stdout, "you said hi\n")
+        self.assertEqual(self.run_model(f"{self.models}/tiny//", "hi").stdout, "you said hi\n")
         r = self.run_model("nested", "hi", status=1)
         self.assertIn("already running", r.stderr)
         self.assertIn("  tiny\n", r.stderr)
