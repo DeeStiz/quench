@@ -12,13 +12,14 @@ typedef struct {
 } qh_chunks;
 
 typedef struct {
-  const char *authorization;
+  const char *authorization, *host, *origin;
   size_t length;
   int chunked, expect_continue;
 } qh_headers;
 
-// Parse a NUL-terminated sequence of CRLF-terminated fields in place.
-// Authorization points into fields. Returns 0 or an HTTP error.
+// Parse a NUL-terminated sequence of CRLF-terminated fields in place. The
+// strings point into fields. Returns 0 or an HTTP error. Host and Origin
+// decide who is answered, so a request that repeats one is an error.
 int qh_parse(qh_headers *out, char *fields, size_t limit);
 
 // Append wire bytes at the previous received count. The decoder compacts
