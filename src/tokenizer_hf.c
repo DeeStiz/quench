@@ -6,28 +6,67 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The two NFC ByteLevel Qwen split variants, not the case-aware HF splitter.
-static int hf_nfc_mode(json_t *root) {
-  static const char letters[] =
-    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}|"
-    " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-  static const char marks[] =
-    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
-    " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-  const char *norm = json_string_value(json_object_get(json_object_get(root, "normalizer"), "type"));
-  if (!norm || strcmp(norm, "NFC"))
-    return QT_HF_NFC_NONE;
-  json_t *stages = json_object_get(json_object_get(root, "pre_tokenizer"), "pretokenizers");
-  json_t *split = json_array_get(stages, 0), *byte = json_array_get(stages, 1);
+// The split patterns that qt_piece_end_cased() and piece_end() implement. A file
+// with another one is refused, because a similar rule gives slightly wrong tokens.
+#define CONTRACTION "(?i:'s|'t|'re|'ve|'m|'ll|'d)"
+#define REST(newline) "[\\r\\n" newline "]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+#define LETTERS(digits)                                                                            \
+  CONTRACTION "|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}" digits "| ?[^\\s\\p{L}\\p{N}]+" REST("")
+#define BEFORE "[^\\r\\n\\p{L}\\p{N}]?"
+#define UPPER "[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]"
+#define LOWER "[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]"
+#define CASED(suffix, digits)                                                                      \
+  BEFORE UPPER "*" LOWER "+" suffix "|" BEFORE UPPER "+" LOWER "*" suffix "|\\p{N}" digits         \
+               "| ?[^\\s\\p{L}\\p{N}]+" REST("/")
+static const char k_letters[] = LETTERS("");
+static const struct {
+  const char *regex;
+  qt_split split;
+} k_splits[] = {
+    {CONTRACTION "|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+" REST(""),
+     QT_SPLIT_MARKS},
+    {k_letters, QT_SPLIT_LETTERS},
+    {LETTERS("{1,3}"), QT_SPLIT_LETTERS_3},
+    {CASED(CONTRACTION "?", "{1,3}"), QT_SPLIT_CASED_3},
+    {CASED("", ""), QT_SPLIT_CASED},
+};
+
+static const char *type_of(const json_t *stage) {
+  const char *type = json_string_value(json_object_get(stage, "type"));
+  return type ? type : "";
+}
+
+// Take normalization, split rules and merge options of a ByteLevel BPE from
+// the file. 0, or -1 with what isn't supported.
+static int read_rules(qt_tokenizer *t, const json_t *root, const char *path, char *error,
+                      size_t size) {
+  const json_t *normalizer = json_object_get(root, "normalizer");
+  const json_t *model = json_object_get(root, "model");
+  const json_t *stages = json_object_get(json_object_get(root, "pre_tokenizer"), "pretokenizers");
+  const json_t *split = json_array_get(stages, 0), *bytes = json_array_get(stages, 1);
   const char *mode = json_string_value(json_object_get(split, "behavior"));
   const char *regex = json_string_value(json_object_get(json_object_get(split, "pattern"), "Regex"));
-  const char *kind = json_string_value(json_object_get(byte, "type"));
-  if (json_array_size(stages) != 2 || !mode || strcmp(mode, "Isolated") ||
-      !json_is_false(json_object_get(split, "invert")) || !kind || strcmp(kind, "ByteLevel") ||
-      !json_is_false(json_object_get(byte, "use_regex")) ||
-      !json_is_false(json_object_get(byte, "add_prefix_space")) || !regex)
-    return -1;
-  return !strcmp(regex, letters) ? QT_HF_NFC_LETTERS : !strcmp(regex, marks) ? QT_HF_NFC_MARKS : -1;
+  t->nfc = !strcmp(type_of(normalizer), "NFC");
+  if (normalizer && !json_is_null(normalizer) && !t->nfc)
+    return qt_fail(error, size, "%s: normalizer '%s' is not supported", path, type_of(normalizer));
+  if (json_array_size(stages) != 2 || strcmp(type_of(split), "Split") || !regex || !mode ||
+      strcmp(mode, "Isolated") || !json_is_false(json_object_get(split, "invert")) ||
+      strcmp(type_of(bytes), "ByteLevel") || !json_is_false(json_object_get(bytes, "use_regex")) ||
+      !json_is_false(json_object_get(bytes, "add_prefix_space")))
+    return qt_fail(error, size,
+                   "%s: unsupported pre_tokenizer, expected a Split by a Regex and ByteLevel", path);
+  size_t i = 0, n = sizeof k_splits / sizeof *k_splits;
+  while (i < n && strcmp(regex, k_splits[i].regex))
+    ++i;
+  if (i == n)
+    return qt_fail(error, size, "%s: unsupported split pattern %s", path, regex);
+  t->split = k_splits[i].split;
+  static const char *const affixes[] = {"continuing_subword_prefix", "end_of_word_suffix"};
+  for (size_t k = 0; k < 2; ++k)
+    if (json_string_length(json_object_get(model, affixes[k])))
+      return qt_fail(error, size, "%s: %s is not supported", path, affixes[k]);
+  t->ignore_merges = json_is_true(json_object_get(model, "ignore_merges"));
+  return 0;
 }
 
 static int gemma_layout(json_t *root) {
@@ -68,7 +107,7 @@ int qt_load_hf_bpe(qt_tokenizer *t, const char *path, char *error,
 
 // A Qwen2 tokenizer shipped as vocab.json + merges.txt (+ the added tokens of
 // tokenizer_config.json) with no tokenizer.json: the same NFC normalizer,
-// pretokenizer regex and ByteLevel BPE that Qwen2TokenizerFast builds from
+// split pattern and ByteLevel BPE that Qwen2TokenizerFast builds from
 // those files, assembled as a tokenizer.json object for load_root.
 int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
                          size_t size) {
@@ -117,14 +156,11 @@ int qt_load_vocab_merges(qt_tokenizer *t, const char *directory, char *error,
            json_array_append_new(added, a);
   }
   json_decref(config);
-  static const char regex[] =
-    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}|"
-    " ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
   json_t *root = bad ? NULL : json_pack(
       "{s:{s:s},s:{s:s,s:[{s:s,s:{s:s},s:s,s:b},{s:s,s:b,s:b,s:b}]},s:{s:s,s:o,s:o},s:o}",
       "normalizer", "type", "NFC",
       "pre_tokenizer", "type", "Sequence", "pretokenizers",
-      "type", "Split", "pattern", "Regex", regex, "behavior", "Isolated", "invert", 0,
+      "type", "Split", "pattern", "Regex", k_letters, "behavior", "Isolated", "invert", 0,
       "type", "ByteLevel", "add_prefix_space", 0, "trim_offsets", 1, "use_regex", 0,
       "model", "type", "BPE", "vocab", vocab, "merges", merges,
       "added_tokens", added);
@@ -206,17 +242,15 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
     json_decref(root);
     return qt_fail(error, size, "%s: unsupported Gemma 4 BPE layout", path);
   }
-  int nfc = gemma ? QT_HF_NFC_NONE : hf_nfc_mode(root);
-  size_t n_merges = json_array_size(merges);
-  if (nfc < 0 || n_added >= (1u << QT_TABLE_BITS) || n_merges > QT_MAX_MERGES) {
+  if (!gemma && read_rules(t, root, path, error, size)) {
     json_decref(root);
-    return qt_fail(error, size, "%s: unsupported HF pretokenizer or too many added tokens or merges",
-                   path);
+    return -1;
   }
-  t->hf_nfc = nfc == QT_HF_NFC_LETTERS ? QT_HF_NFC_LETTERS : nfc == QT_HF_NFC_MARKS ? QT_HF_NFC_MARKS : QT_HF_NFC_NONE;
-  t->ignore_merges = ((qt_quirks(t) & (QD_TOK_NEMOTRON_H | QD_TOK_IGNORE_MERGES |
-                                    QD_TOK_TIKTOKEN)) != 0) &&
-                      json_is_true(json_object_get(model, "ignore_merges"));
+  size_t n_merges = json_array_size(merges);
+  if (n_added >= (1u << QT_TABLE_BITS) || n_merges > QT_MAX_MERGES) {
+    json_decref(root);
+    return qt_fail(error, size, "%s: too many added tokens or merges", path);
+  }
   t->base = base_max;
   t->vocab = max_id;
   t->mask = qt_table_mask(t->base, QT_TABLE_BITS);
@@ -253,7 +287,7 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
     json_t *a = json_array_get(added, i);
     uint32_t id = (uint32_t)json_integer_value(json_object_get(a, "id"));
     const char *c = json_string_value(json_object_get(a, "content"));
-    if (t->hf_nfc && (!c || c[0] != '<' || strlen(c) < 3 || strchr(c, '>') != c + strlen(c) - 1 ||
+    if (t->nfc && (!c || c[0] != '<' || strlen(c) < 3 || strchr(c, '>') != c + strlen(c) - 1 ||
         json_is_true(json_object_get(a, "single_word")) || json_is_true(json_object_get(a, "lstrip")) ||
         json_is_true(json_object_get(a, "rstrip")) || json_is_true(json_object_get(a, "normalized")))) {
       free(by_id);
@@ -309,7 +343,7 @@ static int load_root(qt_tokenizer *t, json_t *root, const char *path, char *erro
 
   // For NFC tokenizers (and large angle-bracket special sets such as Muse
   // Glimmer's 2,048 added tokens), build a hash table for O(1) lookup.
-  int all_angle = t->hf_nfc != 0;
+  int all_angle = t->nfc;
   if (!all_angle && t->special_count > 64) {
     all_angle = 1;
     for (size_t j = 0; j < t->special_count && all_angle; ++j) {
@@ -546,42 +580,36 @@ static size_t try_hf_word(qt_text t, size_t p, int branch, int contractions) {
   return contractions ? match_contraction(t, e2) : e2;
 }
 
-size_t qt_piece_end_hf(qt_text t, size_t i, int nemotron) {
+size_t qt_piece_end_cased(qt_text t, size_t i, int contractions, int digits) {
   const uint8_t *s = t.s;
   size_t w0;
   unsigned c0 = qt_class_at(t, i, &w0);
   int can_pre = !(c0 & (QT_NEWLINE | QT_LETTER | QT_NUMBER));
   // Branch 1: optional prefix + UP* LO+ + optional contraction
   if (can_pre && i + w0 < t.len) {
-    size_t e = try_hf_word(t, i + w0, 1, !nemotron);
+    size_t e = try_hf_word(t, i + w0, 1, contractions);
     if (e)
       return e;
   }
   {
-    size_t e = try_hf_word(t, i, 1, !nemotron);
+    size_t e = try_hf_word(t, i, 1, contractions);
     if (e)
       return e;
   }
   // Branch 2: optional prefix + UP+ LO* + optional contraction
   if (can_pre && i + w0 < t.len) {
-    size_t e = try_hf_word(t, i + w0, 2, !nemotron);
+    size_t e = try_hf_word(t, i + w0, 2, contractions);
     if (e)
       return e;
   }
   {
-    size_t e = try_hf_word(t, i, 2, !nemotron);
+    size_t e = try_hf_word(t, i, 2, contractions);
     if (e)
       return e;
   }
-  // Branch 3: \p{N} (Nemotron) or \p{N}{1,3} (Inkling).
-  if (c0 & QT_NUMBER) {
-    if (nemotron)
-      return i + w0;
-    size_t j = i + w0, w;
-    for (int k = 1; k < 3 && j < t.len && (qt_class_at(t, j, &w) & QT_NUMBER); ++k)
-      j += w;
-    return j;
-  }
+  // Branch 3: \p{N} or \p{N}{1,3}
+  if (c0 & QT_NUMBER)
+    return qt_digits(t, i, digits);
   // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
   size_t j = i;
   if (s[j] == ' ')

@@ -346,3 +346,15 @@ These reports preserve the order of decisions. A hold in a report applies to tha
 2. [Back-to-back trials](archive/back-to-back.md) ruled out idle gaps as the explanation. [Reusing submissions](archive/submission-overhead.md), [dependency barriers](archive/hazard-barriers.md) and [chaining layers](archive/chained-layers.md) saved work without closing the whole gap.
 3. [Dense attention](archive/dense-attention.md) narrowed the short-context gap. [Fused index scoring](archive/fused-index-scoring.md) improved long context. [Staged projections](archive/staged-projection.md) superseded [row reuse](archive/projection-row-reuse.md).
 4. [Byte-safe mapped loading](archive/speed-experiments.md#full-backbone-read-only-mapping) qualified the loader. [Python attention replay](archive/attention-replay.md) and [decode profiling](archive/decode-profile.md) preceded the [native loop](native-engine.md). The [rc1 fixed-ID baseline](archive/baseline.md) and [earlier request timeline](archive/prefill-request-timing.md) measure different clocks from the [rc2 service comparison](archive/engine-audit.md#final-build).
+
+## December 22, 2026: split rules from the tokenizer file
+
+A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.
+
+| Tokenizer | Before | Now |
+| --- | --- | --- |
+| LFM3 | 38 of 5,327 lines had wrong tokens. `JavaScript` became two. | 0 of 7,965 |
+| Inkling-2 | 2 of 5,363 lines, because `ignore_merges` was ignored | 0 of 7,997 |
+| The 21 other installed `tokenizer.json` files | Not measured again | 0 of about 8,000 each |
+
+The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.

@@ -39,6 +39,8 @@ qwen4-graph-test
 qwen4-dims-test
 qwen4-layout-test
 qwen4-tokenizer-json-test
+tokenizer-rules-test
+tokenizer-reference-test
 tokenizer-safety-test
 server-access-test
 server-http-test
