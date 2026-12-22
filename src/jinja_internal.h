@@ -97,7 +97,8 @@ typedef enum {
   QJ_ARRAY,
   QJ_TUPLE,
   QJ_RANGE,
-  QJ_VIEW,   // dict.keys(), values() and items(): can't be indexed
+  QJ_VIEW,   // dict.keys() and items(): can't be indexed, compare as sets
+  QJ_VALUES, // dict.values(): can't be indexed, only equal to itself
   QJ_STREAM, // what map, select and the like return: has no length, read once
 } qj_form;
 typedef struct qj_list {

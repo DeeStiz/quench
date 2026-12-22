@@ -135,6 +135,13 @@ def check_case(cli):
         want = ",".join(c.upper() for c in part) + ",".join(c.lower() for c in part)
         if answer.get("text") != want:
             failures.append((template, f"the case of {part[0]!r} to {part[-1]!r}", str(answer)[:99]))
+    digits = [c for c in every if unicodedata.category(c) == "Nd"]
+    template = "{% for c in t %}{{ c|int(-1) }},{% endfor %}"
+    # Everything that isn't a digit is -1, so check the digits and all their neighbours.
+    near = sorted({chr(ord(c) + i) for c in digits for i in (-1, 0, 1)})
+    [answer] = run(cli, [{"template": template, "data": {"t": "".join(near)}}])
+    if answer.get("text") != "".join(f"{unicodedata.decimal(c, -1)}," for c in near):
+        failures.append((template, "the value of every decimal digit", str(answer)[:99]))
     asked = [s for c in every if c.isascii() or c.lower() != c.upper()
              for s in (f"{c}\u03a3", f"a\u03a3{c}", f"a{c}\u03a3", f"{c}\u03a3{c}")]
     answers = run(cli, [{"template": "{{ t|lower }}", "data": {"t": s}} for s in asked])

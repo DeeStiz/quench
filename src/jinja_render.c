@@ -261,6 +261,7 @@ static qj_value method_or_undefined(qj_state *r, qj_value v, qj_str name) {
       [QJ_TUPLE] = "count index",
       [QJ_RANGE] = "count index start step stop",
       [QJ_VIEW] = "isdisjoint mapping",
+      [QJ_VALUES] = "mapping",
       [QJ_STREAM] = "close send throw",
   };
   qj_spend(&r->arena, 0, 8);

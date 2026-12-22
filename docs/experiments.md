@@ -334,11 +334,11 @@ A small interpreter in C (`src/jinja_*.c`) runs the `chat_template` of a checkpo
 | 24 installed checkpoints, 19 requests with three settings each | Same text and token IDs, or refused by both. One difference is intended: a control token's name typed in a message stays text. DeepSeek's template has no place for tools. The reference drops them, Quench refuses the request. |
 | 25 templates from 37 checkpoints, 920 random conversations each | Same text, or refused by both. |
 | 20,000 random templates and 1,200 damaged copies of real ones | Same text, or refused by name and line. An iterator can't be used again after a loop or filter took part of it, because Python's result depends on how far it got. |
-| Upper and lower case of every Unicode character | Same as Python 3.15. The C library on macOS got 220 of them wrong, `Ύ` among them, so the interpreter has its own table. |
+| Upper and lower case of every Unicode character, value of every decimal digit | Same as Python 3.15. The C library on macOS got 220 of them wrong, `Ύ` among them, so the interpreter has its own table. |
 | Templates written to hang or to fill memory | Each ended within 7 s in a build with sanitizers, using at most 330 MiB. |
 | Speed on an x86 Linux worker | 82 messages take 0.3–2.7 ms. 4,002 messages (2.4 MB) take up to 70 ms, except on Gemma 4 (0.36 s) and gpt-oss (0.54 s). |
 
-The interpreter is about 3,900 lines plus a generated table, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
+The interpreter is about 4,000 lines plus a generated table, where the [design](roadmap-models.md#prompt-templates) estimated 1,500.
 
 The renderers in `src/chat_<family>.c` were then compared with the templates on 1,000 random conversations, with the same settings for thinking. Text parts were joined and `developer` messages renamed to `system` first. Counts are of conversations that both accept:
 
