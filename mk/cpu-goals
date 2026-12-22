@@ -121,4 +121,5 @@ release
 turn-state-test
 cli-test
 options-doc-test
+shader-version-test
 lfm3-config-test
