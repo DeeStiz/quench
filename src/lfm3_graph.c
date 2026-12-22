@@ -162,9 +162,8 @@ int lfm3_graph_build(lfm3_graph *f, uint32_t start, uint32_t rows, int logits, q
   uint32_t q = take(f, m * Q * 2u), qr = take(f, m * Q * 2u), ctx = take(f, m * Q * 2u);
   uint32_t k = take(f, m * KV * 2u), kr = take(f, m * KV * 2u), v = take(f, m * KV * 2u);
   uint32_t hg = take(f, m * c->heads * 2u);
-  uint32_t ff = take(f, m * F * 2u), fu = 0, partial = 0;
-  if (rows < Q35_STAGED_ROWS || !f->layer[0].gate.bits)
-    fu = take(f, m * F * 2u);
+  // Layers whose gate and up projection cannot share a tile need both.
+  uint32_t ff = take(f, m * F * 2u), fu = take(f, m * F * 2u), partial = 0;
   if (rows < 16u) {
     uint32_t split = verify ? 1u : rows;
     uint32_t parts = split_keys(c, start + rows, split, 0);

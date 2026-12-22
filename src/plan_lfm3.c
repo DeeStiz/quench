@@ -99,14 +99,6 @@ static int runtime(const qd_plan_source *s, const qd_plan_settings *o, qd_memory
   g->c = c;
   g->capacity = cap;
   g->draft = o->dflash_dir ? &d : NULL;
-  // The builder asks only whether the MLP is packed.
-  for (uint32_t i = 0; i < qd_checkpoint_count(s->checkpoint); ++i) {
-    char name[128];
-    snprintf(name, sizeof name, "%slayers.0.feed_forward.w1.weight", prefix);
-    const qd_tensor *t = qd_checkpoint_tensor(s->checkpoint, i);
-    if (!strcmp(t->name, name) && t->dtype == QD_TYPE_U32)
-      g->layer[0].gate.bits = t->columns == c.hidden / 8u ? 4u : 8u;
-  }
   qd_plan_counter counter = {0};
   g->scratch = qd_plan_pool(&counter, 0);
   int st = lfm3_graph_prime(g, chunk, block ? rows : 0, ops, LFM3_MAX_OPS);

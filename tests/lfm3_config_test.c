@@ -279,6 +279,16 @@ static void check_graph(const char *dir, const char *draft_dir) {
       assert(count_ops(ops, n, "mg15_draft_conv") == 4u * LFM3_DRAFT_LAYERS);
     }
   assert(!draft_dir || lfm3_draft_graph(g, 0, LFM3_DRAFT_SLOTS + 1, ops, LFM3_MAX_OPS, &n));
+  // Layers may differ in format: a packed MLP first, then BF16, then one whose
+  // gate and up projection differ. Those two take the separate projections.
+  g->layer[0].gate = g->layer[0].up = (q35_matrix){.bits = 4, .group = 32};
+  g->layer[2].gate = (q35_matrix){.bits = 4, .group = 32};
+  g->layer[2].up = (q35_matrix){.bits = 8, .group = 32};
+  assert(!lfm3_graph_build(g, 0, 64, 1, ops, LFM3_MAX_OPS, &n));
+  assert(count_ops(ops, n, "affine_staged_rows_q4_glu") == 1);
+  assert(count_ops(ops, n, "q35_swiglu") == LAYERS - 1);
+  for (uint32_t i = 0; i < n; ++i)
+    assert(strcmp(ops[i].kernel, "q35_swiglu") || (ops[i].buffers[0] && ops[i].buffers[1]));
   assert(g->scratch.bytes == bytes); // the primed pool holds every shape
   assert(lfm3_graph_build(g, 1020, 5, 1, ops, LFM3_MAX_OPS, &n));
   assert(lfm3_graph_build(g, 0, LFM3_VERIFY_ROWS + 1, LFM3_VERIFY, ops, LFM3_MAX_OPS, &n));
