@@ -9,6 +9,10 @@
 #include <stdint.h>
 
 enum { QT_TABLE_BITS = 19, QT_MERGE_BITS = 20, QT_NO_RANK = UINT32_MAX };
+// More than any real vocabulary. A tokenizer file that asks for more is refused.
+enum { QT_MAX_VOCAB = 1 << 22, QT_MAX_MERGES = 1 << 24 };
+// The longest piece, in bytes, merged by scanning instead of with a heap.
+enum { QT_SHORT_PIECE = 128 };
 
 enum {
   QT_HF_NFC_NONE = 0,
@@ -70,6 +74,7 @@ typedef struct {
 int qt_fail(char *error, size_t size, const char *format, ...);
 uint64_t qt_hash(const uint8_t *s, size_t n);
 uint32_t qt_rank(const qt_tokenizer *t, const uint8_t *s, size_t n);
+uint32_t qt_table_mask(size_t entries, unsigned bits);
 uint32_t qt_next_utf8(const uint8_t *s, size_t len, size_t i, size_t *width);
 unsigned qt_class_at(qt_text t, size_t i, size_t *width);
 size_t qt_run(qt_text t, size_t i, unsigned want);

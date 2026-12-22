@@ -71,6 +71,11 @@ int qh_parse(qh_headers *out, char *fields, size_t limit) {
       out->expect_continue = !strcasecmp(v, "100-continue");
     } else if (!strcasecmp(line, "Authorization") && !out->authorization) {
       out->authorization = v;
+    } else if (!strcasecmp(line, "Host") || !strcasecmp(line, "Origin")) {
+      const char **field = strcasecmp(line, "Host") ? &out->origin : &out->host;
+      if (*field)
+        return 400;
+      *field = v;
     }
   }
   return out->chunked && has_length ? 400 : 0;
