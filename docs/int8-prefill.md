@@ -16,7 +16,7 @@ Pass `--prefill` to `quench-server`, `quench serve`, `quench-generate` or `quenc
 | `auto` | BF16 | BF16 | 8-bit |
 | `int8` | BF16 | 8-bit | 8-bit |
 
-- The server prints the precision in use in its `serving` and `switched to` lines, and `/v1/models` reports it as `quench.prefill` for the active model.
+- The server prints the precision in use in its `serving` and `switched to` lines, and `/v1/models` reports it as `quench.prefill` for the active model. When you asked for more than this Mac or checkpoint can do, a log line gives the reason.
 - `quench hardware` shows what the default and `auto` pick on this Mac, and why.
 - `--prefill NAME=int8` sets one model of a server. A model without the kernels refuses `int8`, and ignores a server-wide one when it is an alternate.
 - Saved prompts are kept apart by precision, so a switch reads a [saved prefix](muse-glimmer.md) again instead of mixing the two.
