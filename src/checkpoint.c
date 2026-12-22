@@ -160,12 +160,14 @@ static int classify(context *x, const char *name) {
     return ngram_table(name) ? QD_PLE : QD_BACKBONE;
   if (!strncmp(name, "mtp.", 4))
     return QD_MTP;
-  // Qwen towers and Unified Gemma projections live outside the text backbone.
+  // Qwen towers, Unified Gemma projections and Glimmer's vision modules (in
+  // MLX conversions without the leading model.) live outside the text backbone.
   if (!strncmp(name, "model.visual.", 13) ||
       !strncmp(name, "model.vision_tower.", 19) ||
       !strncmp(name, "model.vision_adapter.", 21) ||
       !strncmp(name, "model.vision_projection.", 24) ||
       !strncmp(name, "vision_tower.", 13) || !strncmp(name, "vision_embedder.", 16) ||
+      !strncmp(name, "vision_adapter.", 15) || !strncmp(name, "vision_projection.", 18) ||
       !strncmp(name, "embed_vision.", 13) || !strncmp(name, "multi_modal_projector.", 22) ||
       !strncmp(name, "model.multi_modal_projector.", 28))
     return QD_VISION;

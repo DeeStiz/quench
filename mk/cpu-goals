@@ -73,7 +73,9 @@ reasoning-bench-test
 scratch-pool-test
 nemochonk-convert-test
 server-queue-test
+server-compile-test
 server-queue-http-test
+reply-form-http-test
 server-catalog-test
 server-embedding-test
 graph-scratch-test
@@ -96,6 +98,7 @@ anthropic-http-test
 park-store-test
 park-copy-test
 park-copy-benchmark
+affine-format-test
 muse-glimmer-compare-test
 muse-glimmer-config-test
 muse-glimmer-park-test
