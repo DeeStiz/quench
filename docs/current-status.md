@@ -42,7 +42,6 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Models and features
 
 - **Gemma 4.** Extend the [checks](google-models.md) to longer tool conversations and more media. Time copied drafts on and off, sustained generation, and the first tool call on long prompts. 31B Dense has only had its config and kernels tested.
-- **Mistral 5 NemoChonk, wrong token.** In `quench bench`'s copy of 2,048 tokens, the engine's 54th token is wrong and the CPU reference on the same weights has it right. The scores are [too far apart for rounding](experiments.md#december-22-2026-nemochonk-copies-a-ledger-wrongly). Find the first block that differs. Position 2,101 is past the 2,048 keys that the indexer keeps, so begin with the key selection.
 - **Mistral 5 NemoChonk.** Find a prompt where sparse and dense attention differ enough to check the key selection. Then add the MTP head, then the vision encoder ([steps](nemochonk.md#next-metal)).
 - **Inkling-2.** Compare its logits and greedy IDs with MLX, which has never been recorded.
 - **Muse Glimmer images and video.** Load the vision tower, adapter and projection from shard 4, which stay [unmapped](muse-glimmer.md#checkpoint-format-fractional_q4) today.
