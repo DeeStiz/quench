@@ -101,21 +101,34 @@ def main():
 
     # Matrix-unit prefill kernels: the staged ones are macro instances whose
     # slots are the macro's `device` arguments (checkpoint tensors: FileWord
-    # and FileBF16, read at any byte offset).
+    # and TABLE, which is FileBF16 or FileF16, read at any byte offset).
     lib.q35_prefill_table.argtypes = [ct.POINTER(ct.c_uint32)]
     lib.q35_prefill_table.restype = ct.POINTER(Signature)
     staged = (ROOT / "src" / "staged.metal").read_text().replace("\\\n", "\n")
     expected = {}
-    for macro in ("STAGED_ROWS_KERNEL", "STAGED_ROWS_GLU"):
-        body = re.search(rf"#define {macro}\(NAME, BITS\)(.*?)\{{", staged, re.S).group(1)
+    for macro, extra_args in (("STAGED_ROWS_KERNEL", ""), ("STAGED_ROWS_GLU", ", ACTIVATION")):
+        body = re.search(rf"#define {macro}\(NAME, BITS, TABLE{extra_args}\)(.*?)\{{", staged,
+                         re.S).group(1)
         args = [a.strip() for a in body.split("(", 1)[1].split(",")]
         slots = [a for a in args if a.startswith("device")]
         shape = (len(slots), {i for i, a in enumerate(slots) if not a.startswith("device const")},
-                 {i for i, a in enumerate(slots) if "File" in a})
-        for name in re.findall(rf"^{macro}\((\w+), \d\)", staged, re.M):
+                 {i for i, a in enumerate(slots) if re.search(r"\b(File\w+|TABLE)\b", a)})
+        for name in re.findall(rf"^{macro}\((\w+), \d, File\w+(?:, \w+)?\)", staged, re.M):
             expected[name] = shape
     prefill = parse((ROOT / "src" / "qwen35_prefill.metal").read_text())
     expected.update({k: (n, w, set()) for k, (n, w) in prefill.items()})
+    # src/affine_format.c lists the staged kernels of every affine format. Some
+    # are the ones Qwen3.5 registers under the same names.
+    lib.qd_affine_register.restype = ct.c_int
+    affine = {}
+    assert lib.qd_affine_register() == 0
+    while lib.qd_registered_signature_at(len(affine)):
+        entry = lib.qd_registered_signature_at(len(affine)).contents
+        bits = [{s for s in range(16) if m >> s & 1} for m in (entry.writes, entry.byte_reads)]
+        affine[entry.name.decode()] = (entry.count, *bits)
+    shared = {k: v for k, v in affine.items() if k.startswith("affine_staged_rows_")}
+    for name, shape in shared.items():
+        assert shape == expected[name], (name, shape, expected[name])
     table = lib.q35_prefill_table(ct.byref(count))
     extra = []
     for i in range(count.value):
@@ -124,7 +137,8 @@ def main():
         extra.append(name)
         bits = [{s for s in range(16) if m >> s & 1} for m in (entry.writes, entry.byte_reads)]
         assert (entry.count, *bits) == expected[name], (name, entry.count, bits, expected[name])
-    assert sorted(extra) == sorted(expected) and not set(extra) & set(names)
+    assert sorted(extra) == sorted(set(expected) - (set(shared) - set(extra)))
+    assert not set(extra) & set(names)
 
     assert not lib.qd_lookup(b"q35_attention")  # not registered yet
     assert lib.q35_ops_register() == 0 and lib.q35_ops_register() == 0
@@ -134,7 +148,7 @@ def main():
     registered = []
     while lib.qd_registered_signature_at(len(registered)):
         registered.append(lib.qd_registered_signature_at(len(registered)).contents.name.decode())
-    assert registered == names + extra, "registered twice or out of order"
+    assert registered == [*affine, *names, *extra], "registered twice or out of order"
 
     kcount = ct.c_uint32()
     kernels = lib.q35_ops_kernels(ct.byref(kcount))
@@ -149,7 +163,8 @@ def main():
     reused = lib.qd_lookup(b"quant_bf16_linear_small")
     assert reused and reused.contents.count == 3 and reused.contents.writes == 4
     print(f"qwen35 signatures: {len(names)} kernels match qwen35_ops.metal, "
-          f"{len(extra)} matrix-unit prefill kernels match theirs")
+          f"{len(extra)} matrix-unit prefill kernels and {len(shared)} shared staged "
+          "kernels match theirs")
 
 
 if __name__ == "__main__":

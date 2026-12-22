@@ -178,6 +178,11 @@ src/park_store.c
 src/park_store.h
 tests/park_store_test.c
 mk/park_store.mk
+# Per-matrix MLX affine formats and their kernel table.
+src/affine_format.c
+src/affine_format.h
+tests/affine_format_test.c
+mk/affine.mk
 # Muse Glimmer 1.5: config parser, graph builder, memory plan, chat and tests.
 src/muse_glimmer_config.c
 src/muse_glimmer_config.h
@@ -362,5 +367,15 @@ tests/server_paths_test.py
 tests/planted_lane.c
 tests/chat_cli.c
 tests/chat_utf8_test.py
-# Read, not built, by the lint check.
+# Compiled, not linked, on Linux (make server-compile-test).
+mk/server_queue.mk
+src/server_catalog.c
+src/server_catalog_http.c
+src/server_embed.c
+src/server_lanes.c
 src/server_media_http.c
+src/server_progress.c
+tests/server_stub_engine.c
+tests/server_stub_engine.h
+tests/apple_headers/libproc.h
+tests/apple_headers/mach/mach.h
