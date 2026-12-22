@@ -1,0 +1,329 @@
+"""Random replies from the reply grammars, read back with each family's reader,
+and replies as the family's template writes them, which the grammar must take.
+
+    python tests/chat_grammar_test.py build/chat_grammar_cli build/chat_cli [MODEL ...]
+
+It makes a small tokenizer for every family except Gemma 4, whose loader takes
+only the real vocabulary, and then checks the MODELs given.
+"""
+
+import base64
+import json
+import random
+import re
+import string
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from json_grammar_test import valid
+
+ROOT = Path(__file__).resolve().parent.parent
+SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
+    r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+CHATML = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+          "<tool_response>", "</tool_response>"]
+# model_type and added tokens
+FAMILIES = {
+    "qwen4": (None, CHATML),
+    "qwen3_5": ("qwen3_5_text", CHATML),
+    "nemotron_h": ("nemotron_h", CHATML + ["</s>"]),
+    "lfm3": ("lfm3", CHATML + ["<function=", "</function>", "<parameter=", "</parameter>"]),
+    "muse_glimmer": ("muse_glimmer_text", ["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>",
+                                          "<|eot|>", "<|eom|>"]),
+    "inkling2": ("inkling2_loop", ["<|endoftext|>", "<|message_system|>", "<|message_user|>", "<|message_model|>",
+                                  "<|message_tool|>", "<|content_text|>", "<|content_thinking|>",
+                                  "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>",
+                                  "<|content_tool_error|>", "<|content_xml|>", "<|end_message|>",
+                                  "<|content_model_end_sampling|>"]),
+    "mistral5": (None, ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+                        "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
+                        "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]),
+}
+STOPS = ["<|im_end|>", "</s>", "<|eot|>", "<|content_model_end_sampling|>", "<|tool_response>", "<turn|>"]
+# Tokens that cross the seams of a reply's structure.
+PIECES = ['{"', '":', '": ', '", "', '"}', '"]', "}}", '{"a', "\n\n", ">\n", "\n<", "</", "=\"", "\n</", "</parameter",
+          ">\n<", "true", "null", "false", '"\n', "\r\n", "&lt;", "é", "日本", "\U0001f600", " to", "=self", "=user",
+          "assistant", 'name="', '">', "Paris", "12", "-1", ".5", "call:"]
+
+
+def byte_names():
+    plain = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    names, extra = {}, 0
+    for byte in range(256):
+        names[byte] = chr(byte) if byte in plain else chr(256 + extra)
+        extra += byte not in plain
+    return names
+
+
+def write_tokenizer(root, family):
+    model_type, specials = FAMILIES[family]
+    letters = string.ascii_lowercase + '"\\{}[]:,\n </>=_'
+    pick = random.Random(5)
+    words = list(PIECES)
+    while len(words) < 700:
+        word = "".join(pick.choice(letters) for _ in range(pick.randint(2, 4)))
+        if word not in words:
+            words.append(word)
+    pieces = [bytes([b]) for b in range(256)] + [w.encode() for w in words]
+    if family == "mistral5":
+        source = (ROOT / "src/tokenizer_tekken.c").read_text()
+        pattern = "".join(re.findall(r'^\s*"((?:[^"\\]|\\.)*)"', source.split("k_pattern[] =")[1].split(";")[0], re.M))
+        (root / "tekken.json").write_text(json.dumps({
+            "config": {"pattern": pattern.replace("\\\\", "\\"), "version": "v15",
+                       "default_vocab_size": len(pieces) + 32, "default_num_special_tokens": 32},
+            "vocab": [{"rank": i, "token_bytes": base64.b64encode(p).decode()} for i, p in enumerate(pieces)],
+            "special_tokens": [{"rank": i, "token_str": s} for i, s in enumerate(specials)],
+        }))
+        (root / "params.json").write_text(json.dumps({"hybrid_layer_pattern": "M", "gdp": {"x": 1}}))
+    elif family == "qwen4":
+        lines = [f"{base64.b64encode(p).decode()} {i}\n" for i, p in enumerate(pieces)]
+        (root / "tiktoken.model").write_text("".join(lines))
+        (root / "tokenizer_config.json").write_text(json.dumps(
+            {"added_tokens_decoder": {str(len(pieces) + i): {"content": s} for i, s in enumerate(specials)}}))
+        (root / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    else:
+        names = byte_names()
+        vocab = {"".join(names[b] for b in p): i for i, p in enumerate(pieces)}
+        config = {"model_type": model_type}
+        if family == "lfm3":
+            config = {"model_type": "lfm3_vl", "text_config": {"model_type": "lfm3"}}
+        (root / "tokenizer.json").write_text(json.dumps({
+            "normalizer": None if family == "lfm3" else {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}]},
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [{"id": len(pieces) + i, "content": s, "special": True, "single_word": False,
+                              "lstrip": False, "rstrip": False, "normalized": False}
+                             for i, s in enumerate(specials)],
+        }))
+        (root / "config.json").write_text(json.dumps(config))
+
+
+def tool(name, parameters=None, **more):
+    function = {"name": name, "description": "d", **more}
+    if parameters is not None:
+        function["parameters"] = parameters
+    return {"type": "function", "function": function}
+
+
+WEATHER = tool("get_weather", {
+    "type": "object",
+    "properties": {
+        "location": {"type": "string"},
+        "days": {"type": ["integer", "null"]},
+        "unit": {"enum": ["c", "f", None]},
+    },
+    "required": ["location"],
+})
+PLAN = tool("plan", {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string", "minLength": 2, "maxLength": 9},
+        "ok": {"type": "boolean"},
+        "steps": {"type": "array", "items": {"type": "object", "properties": {"do": {"type": "string"}},
+                                             "required": ["do"], "additionalProperties": False}, "maxItems": 3},
+        "note": {"anyOf": [{"type": "string", "pattern": "^[a-z]+$"}, {"type": "null"}]},
+        "size": {"type": "number", "minimum": 0},
+        "ref": {"$ref": "#/$defs/color"},
+    },
+    "required": ["title", "steps", "ref"],
+    "additionalProperties": False,
+    "$defs": {"color": {"enum": ["red", "blue"]}},
+}, strict=True)
+FREE = tool("get", {"type": "object"})
+BARE = tool("ping")
+TOOLS = [WEATHER, PLAN, FREE, BARE]
+# The same two functions for templates that want a type name in every property.
+PLAIN = [
+    tool("get_weather", {"type": "object", "properties": {"location": {"type": "string"}, "days": {"type": "integer"}}}),
+    tool("plan", {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "steps": {"type": "array", "items": {"type": "object", "properties": {"do": {"type": "string"}}}},
+            "ref": {"type": "string", "enum": ["red", "blue"]},
+        },
+        "required": ["title"],
+    }, strict=True),
+]
+ANSWER = {
+    "type": "object",
+    "properties": {"city": {"type": "string", "maxLength": 12}, "n": {"type": "integer"},
+                   "tags": {"type": "array", "items": {"enum": ["x", "y"]}, "maxItems": 2}},
+    "required": ["city", "n"],
+    "additionalProperties": False,
+}
+REQUESTS = [
+    {"calls": "none", "schema": ANSWER},
+    {"calls": "none", "schema": {"type": "object"}},
+    {"calls": "none", "schema": {"type": ["integer", "string"], "maxLength": 3}},
+    {"calls": "auto", "schema": ANSWER, "tools": TOOLS},
+    {"calls": "auto", "tools": TOOLS},
+    {"calls": "some", "tools": TOOLS},
+    {"calls": "some", "tools": [PLAN]},
+    {"calls": "auto", "one_call": True, "tools": TOOLS},
+    {"calls": "some", "one_call": True, "tools": TOOLS},
+    {"calls": "some", "one_call": True, "tools": TOOLS, "function": "plan"},
+    {"calls": "some", "one_call": True, "tools": TOOLS, "function": "get", "schema": ANSWER},
+    {"calls": "some", "one_call": True, "tools": TOOLS, "function": "ping"},
+]
+
+
+class Tool:
+    """A line-by-line JSON process."""
+
+    def __init__(self, *command):
+        self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def __call__(self, request):
+        self.proc.stdin.write(json.dumps(request) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise SystemExit(f"{self.proc.args[0]} stopped on {json.dumps(request)[:300]}")
+        return json.loads(line)
+
+    def close(self):
+        self.proc.stdin.close()
+        return self.proc.wait()
+
+
+def wrong_with(request, reply):
+    """What a reply breaks of its request, or None."""
+    if "bad" in reply:
+        return reply["bad"]
+    if not reply["stopped"]:
+        return "the reader did not see the end"
+    calls, mode = reply["tool_calls"], request["calls"]
+    functions = {t["function"]["name"]: t["function"] for t in request.get("tools", [])}
+    if mode == "none" and calls:
+        return "a call without tools"
+    if mode == "some" and (not calls or reply["content"].strip()):
+        return "no call, or content beside it"
+    if request.get("one_call") and len(calls) > 1:
+        return f"{len(calls)} calls"
+    if request.get("function") and calls[0]["name"] != request["function"]:
+        return "another function"
+    for call in calls:
+        function = functions.get(call["name"])
+        if not function:
+            return "an unknown function"
+        schema = function.get("parameters", {"properties": {}, "additionalProperties": False})
+        if not isinstance(call["arguments"], dict) or not valid(schema, call["arguments"], schema):
+            return "arguments that break the schema"
+        if "parameters" not in function and call["arguments"]:
+            return "arguments for a function without any"
+    if request.get("schema") and mode in ("none", "auto"):
+        if calls:
+            return "content beside a call" if reply["content"].strip() else None
+        try:
+            value = json.loads(reply["content"])
+        except ValueError:
+            return "content that is not JSON"
+        if not valid(request["schema"], value, request["schema"]):
+            return "content that breaks the schema"
+    return None
+
+
+def template_calls(chat, tools):
+    """How the family's template writes two calls, up to the end of the reply, or None."""
+    made = [("get_weather", {"location": "Paris <b>\"x\"</b>", "days": 3}),
+            ("plan", {"title": "Go", "steps": [{"do": "a\nb"}, {"do": ""}], "ref": "red"})]
+    calls = [{"id": f"call{i}abcd", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
+             for i, (n, a) in enumerate(made)]
+    results = [{"role": "tool", "tool_call_id": c["id"], "name": c["function"]["name"], "content": "ok"} for c in calls]
+    out = chat({"messages": [{"role": "user", "content": "Weather?"},
+                             {"role": "assistant", "content": "", "tool_calls": calls}, *results],
+                "tools": tools})
+    text = out.get("text", "")
+    # The last place that opens a call of the first function.
+    starts = [text.rfind(o) for o in ("<|message_model|>get_weather", " to=get_weather<|message|>",
+                                      "<|tool_call>call:get_weather{", "<tool_call>\n<function=get_weather>",
+                                      "[TOOL_CALLS]get_weather")]
+    if max(starts) < 0:
+        return None
+    said = text[max(starts):]
+    ends = [said.find(s) + len(s) for s in STOPS if s in said]
+    return said[:min(ends)] if ends else None
+
+
+def check(name, directory, cli, chat_cli, samples):
+    grammar, chat = Tool(cli, str(directory)), Tool(chat_cli, str(directory))
+    failures = replies = 0
+
+    def fail(what, detail):
+        nonlocal failures
+        failures += 1
+        if failures <= 6:
+            print(f"FAIL {name}: {what}: {detail}"[:1500])
+
+    for request in REQUESTS:
+        for reasoning in (False, True):
+            out = grammar({**request, "reasoning": reasoning, "samples": samples})
+            if "error" in out:
+                fail(json.dumps(request)[:120], out["error"])
+                continue
+            if not out["replies"]:
+                fail("no reply came to an end", json.dumps(request)[:150])
+            for reply in out["replies"]:
+                replies += 1
+                problem = wrong_with(request, reply)
+                if problem:
+                    reply.pop("ids", None)
+                    fail(problem, f"{json.dumps(request)[:200]}\n  {json.dumps(reply)}")
+
+    # What the template writes must be accepted as it stands.
+    tools, said = TOOLS, template_calls(chat, TOOLS)
+    if not said:
+        tools, said = PLAIN, template_calls(chat, PLAIN)
+    if not said:
+        fail("no call in the rendered history", "")
+    else:
+        for mode in ("some", "auto"):
+            out = grammar({"calls": mode, "tools": tools, "text": said})
+            if out.get("error") or out["accepted"] != out["count"] or not out["complete"]:
+                fail(f"refuses the template's own calls ({mode})", f"{out}\n  {said!r}")
+    refused = [
+        ({"calls": "some", "one_call": True, "tools": TOOLS, "function": "nope"}, '"tools" has no function named "nope"'),
+        ({"calls": "some", "tools": []}, '"tools" has no function to call'),
+        ({"calls": "none", "schema": {"type": "string", "not": {}}},
+         'response_format: "not" is not supported (at #)'),
+        ({"calls": "some", "tools": [tool("a", {"type": "object", "properties": {"b": {"not": {}}}}, strict=True)]},
+         'function "a": "not" is not supported (at #/properties/b)'),
+        ({"calls": "some", "tools": [tool("a b")]}, 'function "a b": a call with this name cannot be enforced'),
+    ]
+    for request, error in refused:
+        out = grammar({**request, "samples": 1})
+        if out.get("error") != error:
+            fail("wrong error", f"{out} for {request}")
+    out = grammar({"calls": "some", "tools": [tool("a", {"type": "object", "properties": {"b": {"not": {}}}})],
+                   "samples": 2})
+    if "error" in out:
+        fail("a schema that need not be strict", out["error"])
+    status = grammar.close() | chat.close()
+    if status:
+        fail("exit status", status)
+    print(f"{name}: {replies} replies, {failures} failures")
+    return failures
+
+
+def main():
+    cli, chat_cli, models = sys.argv[1], sys.argv[2], sys.argv[3:]
+    failures = 0
+    for family in FAMILIES:
+        with tempfile.TemporaryDirectory() as folder:
+            write_tokenizer(Path(folder), family)
+            failures += check(family, Path(folder), cli, chat_cli, 25)
+    for model in models:
+        failures += check(Path(model).name, Path(model), cli, chat_cli, 6)
+    print(f"chat_grammar_test.py: {failures} failures")
+    return failures != 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

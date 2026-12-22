@@ -606,6 +606,7 @@ static int copy_decode(nh_engine *e, const qd_engine_request *q, uint32_t first,
               : verified ? ((const uint32_t *)stage_data(e->g.row_tokens))[row]
                          : *(const uint32_t *)stage_data(e->g.token);
     }
+    id = qs_hold(q->constraint, id, logits, V, sample ? e->sampler : NULL);
     if (id >= V) {
       pipe_discard(&pipe);
       return fail(e->g.error, sizeof e->g.error, "nonfinite vocabulary logits");
@@ -798,6 +799,12 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
         }
         id = (uint32_t)choice;
       }
+      id = qs_hold(q->constraint, id, stage_data(e->g.logits), e->g.c.vocab,
+                   sample ? e->sampler : NULL);
+      if (id >= e->g.c.vocab) {
+        free(hist);
+        return fail(e->g.error, sizeof e->g.error, "no ID may come next");
+      }
       ++n;
       uint32_t emitted = id;
       int stop = is_stop(ts->stops, ts->stop_count, id);
@@ -877,6 +884,13 @@ static int nh_stream(qd_adapter *a, const qd_engine_request *q,
         return fail(e->g.error, sizeof e->g.error, "no finite sampling candidates");
       }
       id = (uint32_t)choice;
+    }
+    id = qs_hold(q->constraint, id, stage_data(e->g.logits), e->g.c.vocab,
+                 sample ? e->sampler : NULL);
+    if (id >= e->g.c.vocab) {
+      pipe_discard(&pipe);
+      free(hist);
+      return fail(e->g.error, sizeof e->g.error, "no ID may come next");
     }
     if (!n) {
       first_at = now();

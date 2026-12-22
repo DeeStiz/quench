@@ -165,6 +165,16 @@ typedef struct {
   uint32_t top_k;
   uint64_t seed;
 } qd_engine_sampling;
+// What a reply may consist of (src/chat_guard.c). An adapter passes every ID
+// it picks to accept, in the order of the reply and before emit sees it. An ID
+// that accept refuses is replaced by another pick from the same logits, among
+// the IDs in mask (qs_hold in logit_sampler.h).
+typedef struct {
+  void *context;
+  int (*accept)(void *context, uint32_t id);
+  // One bit per ID of a row of vocab logits. NULL fails the request.
+  const uint32_t *(*mask)(void *context, uint32_t vocab);
+} qd_constraint;
 typedef struct {
   const uint32_t *ids;
   uint32_t count, max_tokens;
@@ -182,6 +192,7 @@ typedef struct {
   const uint32_t *splits;
   uint32_t split_count;
   const qd_engine_sampling *sampling;
+  const qd_constraint *constraint; // NULL: any ID
   const struct qv_prompt *vision; // Projected media. Incompatible with ID-only reuse.
   // Adapters call this between prefill chunks. Return nonzero to cancel
   // before generation and discard the incomplete live state. Independent

@@ -9,9 +9,13 @@
 // IDs separated by commas; QUENCH_STUB_SCRIPT holds one line of comma-separated
 // output IDs per request, in request order. A scripted request stops after a
 // stop ID, as the engines do (the stop ID is emitted, then generation ends).
+// Where the request's constraint refuses the next ID, the first later one of
+// the script that may stand there takes its place, then a stop ID or whatever
+// closes the reply.
 #include "server_stub_engine.h"
 
 #include "../src/engine.h"
+#include "../src/logit_sampler.h"
 #include "../src/turn_state.h"
 
 #include <stdatomic.h>
@@ -40,7 +44,7 @@ static uint32_t scripted(uint32_t **out) {
   for (uint32_t i = 0; getline(&line, &cap, f) >= 0; ++i) {
     if (i != g_requests)
       continue;
-    *out = malloc((strlen(line) / 2 + 2) * sizeof **out);
+    *out = malloc((strlen(line) / 2 + 3) * sizeof **out); // one more for the place in it
     for (char *p = line, *end; *out; p = end) {
       unsigned long v = strtoul(p, &end, 10);
       if (end == p)
@@ -66,6 +70,32 @@ static void record_prompt(const qd_engine_request *q) {
   fputc('\n', f);
   fprintf(stderr, "stub: request reuse=%d\n", !!q->reuse);
   fclose(f);
+}
+
+// Picks from made-up logits: what the script says next, then what comes later
+// in it, then the stop IDs and closing characters. at is the place in it.
+static uint32_t held(const qd_constraint *c, uint32_t wanted, const uint32_t *script,
+                     uint32_t count, uint32_t *at, const uint32_t *stops, uint32_t stop_count) {
+  enum { VOCAB = 1 << 18 };
+  static const char closers[] = "}]\"";
+  static uint16_t logits[VOCAB];
+  const uint16_t least = 0xc100, half = 0x3f00; // -8 and 0.5
+  for (uint32_t i = 0; i < VOCAB; ++i)
+    logits[i] = least;
+  for (uint32_t i = 0; closers[i]; ++i)
+    logits[(uint8_t)closers[i]] = (uint16_t)(half - i);
+  for (uint32_t i = 0; i < stop_count; ++i)
+    logits[stops[i]] = 0x3f80; // 1
+  // Every step of the bits is a smaller positive number.
+  for (uint32_t i = count; script && i-- > *at;)
+    logits[script[i]] = (uint16_t)(0x4f00 - (i - *at));
+  uint32_t id = qs_hold(c, wanted, logits, VOCAB, NULL);
+  for (uint32_t i = *at; script && i < count; ++i)
+    if (script[i] == id) {
+      *at = i + 1;
+      break;
+    }
+  return id;
 }
 
 static double now(void) {
@@ -94,7 +124,7 @@ qd_engine *qd_engine_open(const char *directory, const char *metallib,
 int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result *r) {
   double start = now();
   const qd_turn_state *ts = q->resume_turn;
-  uint32_t n = 0, max_tokens = q->max_tokens, *script = NULL, scripted_count = 0;
+  uint32_t n = 0, max_tokens = q->max_tokens, *script = NULL, scripted_count = 0, at = 0;
   uint32_t stop_count = q->stop_count;
   uint32_t stops[QD_TURN_MAX_STOPS] = {0};
   if (stop_count > QD_TURN_MAX_STOPS)
@@ -111,11 +141,13 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result 
     memcpy(stops, ts->stops, (size_t)stop_count * sizeof *stops);
     r->first_id_s = ts->first_id_s;
     r->decode_gpu_s = ts->decode_gpu_s;
-    if (ts->aux && ts->aux_bytes >= sizeof(uint32_t)) {
-      scripted_count = (uint32_t)(ts->aux_bytes / sizeof(uint32_t));
+    if (ts->aux && ts->aux_bytes > sizeof(uint32_t)) { // the script and the place in it
+      scripted_count = (uint32_t)(ts->aux_bytes / sizeof(uint32_t)) - 1;
       script = malloc(ts->aux_bytes);
-      if (script)
+      if (script) {
         memcpy(script, ts->aux, ts->aux_bytes);
+        at = script[scripted_count];
+      }
     }
     fprintf(stderr, "stub: a %u-ID prompt resumes at %u IDs\n", ts->prompt_count, n);
   } else {
@@ -126,19 +158,23 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result 
   }
   uint32_t prompt_count = ts ? ts->prompt_count : q->count;
   int paused = 0;
-  while (n < max_tokens && (!script || n < scripted_count)) {
+  while (n < max_tokens && (!script || at < scripted_count || q->constraint)) {
     struct timespec pause = {.tv_sec = e->token_ms / 1000,
                              .tv_nsec = e->token_ms % 1000 * 1000000L};
     nanosleep(&pause, NULL);
-    uint32_t id = script ? script[n] : 'a' + n % 26;
+    uint32_t id = !script ? 'a' + n % 26 : at < scripted_count ? script[at] : stops[0];
+    if (q->constraint)
+      id = held(q->constraint, id, script, scripted_count, &at, stops, stop_count);
+    else
+      ++at;
     if (!n++ && !ts)
       r->first_id_s = now() - start;
     int stop = 0;
-    for (uint32_t i = 0; script && i < stop_count; ++i)
+    for (uint32_t i = 0; (script || q->constraint) && i < stop_count; ++i)
       stop |= stops[i] == id;
     if (q->emit(q->context, &id, 1) || stop)
       break;
-    if (n < max_tokens && (!script || n < scripted_count) && q->preempt_check &&
+    if (n < max_tokens && (!script || at < scripted_count) && q->preempt_check &&
         q->turn_out && q->preempt_check(q->context, n)) {
       qd_turn_state *out = qd_turn_state_new();
       if (out) {
@@ -153,9 +189,11 @@ int qd_engine_stream(qd_engine *e, const qd_engine_request *q, qd_engine_result 
           memcpy(out->stops, stops, (size_t)stop_count * sizeof *stops);
         out->first_id_s = r->first_id_s;
         out->decode_gpu_s = r->decode_gpu_s;
+        if (script && scripted_count)
+          script[scripted_count] = at;
         if (script && scripted_count &&
             qd_turn_state_set_bytes(&out->aux, &out->aux_bytes, script,
-                                    (size_t)scripted_count * sizeof *script)) {
+                                    ((size_t)scripted_count + 1) * sizeof *script)) {
           qd_turn_state_free(out);
           out = NULL;
         }

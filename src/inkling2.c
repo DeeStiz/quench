@@ -12,6 +12,7 @@
 #include "inkling2_graph.h"
 #include "stage_device.h"
 #include "target_sampling.h"
+#include "logit_sampler.h"
 #include "turn_state.h"
 #include "verify_width.h"
 #include "weights_bind.h"
@@ -396,6 +397,29 @@ static uint32_t draw_from_logits(ink_engine *e, const uint16_t *logits,
   return qd_target_pick(row, NULL, sample_u(e->g.sample.seed, index, 0), 0);
 }
 
+// What qs_hold does, for output index, in this engine's own way to draw.
+static uint32_t hold(ink_engine *e, const qd_constraint *c, uint32_t id,
+                     qd_target_row row, uint32_t index) {
+  uint32_t v = e->g.unpadded_vocab;
+  if (!c || !e->g.sampling)
+    return qs_hold(c, id, row.logits, v, NULL);
+  if (id >= v || c->accept(c->context, id))
+    return id;
+  if (!row.logits || !(row.allowed = c->mask(c->context, v)))
+    return v;
+  id = qd_target_pick(row, NULL, sample_u(e->g.sample.seed, index, 4), 0);
+  if (id < v)
+    c->accept(c->context, id);
+  return id;
+}
+
+static uint32_t hold_id(ink_engine *e, const qd_constraint *c, uint32_t id,
+                        const uint16_t *logits, uint32_t index) {
+  return hold(e, c, id, (qd_target_row){.sample = &e->g.sample, .vocab = e->g.unpadded_vocab,
+                                        .logits = logits, .seen = e->seen,
+                                        .c = e->cands, .probs = e->probs}, index);
+}
+
 // ---- State reset, snapshots & parking (delegated to inkling2_park.c) -------
 
 static uint64_t ds_hook_global_bytes(void *ctx, uint32_t len) {
@@ -497,7 +521,8 @@ static int is_stop(const uint32_t *stops, uint32_t count, uint32_t id) {
 // Verify sampled rows [0..count] using exact Leviathan/Chen rejection sampling
 // against DSpark's q distribution (when use_q is true and r < count), and direct
 // target distribution draws for bonus or copied rows.
-static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
+static int sample_verify_rows(ink_engine *e, const qd_constraint *constraint,
+                              uint32_t count, int use_q,
                               const uint32_t *guesses, uint32_t *verified,
                               uint32_t n_cursor, const uint32_t *stops,
                               uint32_t stop_count) {
@@ -515,7 +540,7 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
   uint32_t v = e->g.unpadded_vocab;
   for (uint32_t r = 0; r <= count; ++r) {
     qd_target_row row = {&e->g.sample, v, logits + (size_t)r * v, e->seen, intra,
-                         intra_n, values + r * 64, ids + r * 64, e->cands, e->probs};
+                         intra_n, values + r * 64, ids + r * 64, e->cands, e->probs, NULL};
     int propose = r < count && use_q;
     qd_proposal q = {0};
     if (propose) {
@@ -528,6 +553,7 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
     uint32_t x = qd_target_pick(row, propose ? &q : NULL,
                                 sample_u(e->g.sample.seed, n_cursor + r, propose ? 2 : 0),
                                 sample_u(e->g.sample.seed, n_cursor + r, 1));
+    x = hold(e, constraint, x, row, n_cursor + r);
     if (x >= v)
       return fail(e->g.error, sizeof e->g.error, "invalid sampling distribution");
     verified[r] = x;
@@ -535,6 +561,25 @@ static int sample_verify_rows(ink_engine *e, uint32_t count, int use_q,
       break;
     if (e->g.sample.presence && !(e->seen[x >> 3] & (1u << (x & 7))))
       intra[intra_n++] = x;
+  }
+  return 0;
+}
+
+// Holds the greedy IDs of a verified block, up to the one that ends it.
+static int hold_verify_rows(ink_engine *e, const qd_constraint *c, uint32_t count,
+                            const uint32_t *guesses, uint32_t *verified,
+                            uint32_t n_cursor, const uint32_t *stops,
+                            uint32_t stop_count) {
+  const uint16_t *logits = stage_data(e->g.logits_buf);
+  uint32_t v = e->g.unpadded_vocab;
+  if (!logits)
+    return fail(e->g.error, sizeof e->g.error, "unmapped vocabulary logits");
+  for (uint32_t r = 0; r <= count; ++r) {
+    verified[r] = hold_id(e, c, verified[r], logits + (size_t)r * v, n_cursor + r);
+    if (verified[r] >= v)
+      return fail(e->g.error, sizeof e->g.error, "no ID may come next");
+    if (r == count || verified[r] != guesses[r] || is_stop(stops, stop_count, verified[r]))
+      break;
   }
   return 0;
 }
@@ -803,11 +848,15 @@ static int decode_loop(ink_engine *e, const qd_engine_request *req,
     ++calls;
     ++blocks;
 
+    const qd_constraint *constraint = req ? req->constraint : NULL;
     if (e->g.sampling) {
       int use_q = use_dspark && !copied && count > 0;
-      if (sample_verify_rows(e, count, use_q, guesses, verified, n, stops,
+      if (sample_verify_rows(e, constraint, count, use_q, guesses, verified, n, stops,
                              stop_count))
         return -1;
+    } else if (constraint && hold_verify_rows(e, constraint, count, guesses, verified, n,
+                                              stops, stop_count)) {
+      return -1;
     }
 
     uint32_t keep = 0;
@@ -1560,6 +1609,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
       first = e->g.sampling && ri.exact_logits
                   ? draw_from_logits(e, ri.exact_logits, 0)
                   : ri.first;
+      first = hold_id(e, q->constraint, first, ri.exact_logits, 0);
       have_first = 1;
     }
   }
@@ -1651,6 +1701,7 @@ static int inkling2_stream(qd_adapter *a, const qd_engine_request *q,
                              first, logits);
     if (e->g.sampling && logits)
       first = draw_from_logits(e, logits, 0);
+    first = hold_id(e, q->constraint, first, logits, 0);
   }
 
   if (first >= e->g.unpadded_vocab)

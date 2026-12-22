@@ -669,9 +669,10 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
   gpu = e->gpu_s;
   for (; i < max_tokens; i++) {
     id = ((uint32_t *)stage_data(e->token))[e->row];
-    if (sample) {
-      uint16_t *logits = (uint16_t *)stage_data(e->logits) + (size_t)e->row * V;
+    uint16_t *logits = (uint16_t *)stage_data(e->logits) + (size_t)e->row * V;
+    if (sample || q->constraint)
       logits[258882] = logits[258883] = 0xff80;
+    if (sample) {
       int64_t pick = qs_draw(e->sampler, logits, NULL);
       if (pick < 0) {
         if (pre_ready)
@@ -680,6 +681,7 @@ static int run(gemma *e, const qd_engine_request *q, uint32_t *out,
       }
       id = (uint32_t)pick;
     }
+    id = qs_hold(q->constraint, id, logits, V, sample ? e->sampler : NULL);
     if (id >= V) {
       if (pre_ready)
         stage_discard_slot(pre_slot);

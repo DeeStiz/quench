@@ -356,6 +356,18 @@ int32_t qt_special(const qt_tokenizer *t, const char *name) {
   return -1;
 }
 
+uint8_t *qt_special_map(const qt_tokenizer *t) {
+  uint8_t *map = calloc(t->vocab ? t->vocab : 1, 1);
+  if (!map)
+    return NULL;
+  for (uint32_t k = 0; k < t->special_count; ++k)
+    if (t->special_ids[k] < t->vocab)
+      map[t->special_ids[k]] = 1;
+  for (uint32_t id = t->base; !t->special_count && id < t->vocab; ++id)
+    map[id] = 1;
+  return map;
+}
+
 // ---- Unicode classes ----------------------------------------------------
 
 static int in(const qt_range *r, size_t n, uint32_t c) {

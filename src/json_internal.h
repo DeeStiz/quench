@@ -1,0 +1,76 @@
+// Shared by the files of the JSON Schema compiler: json_grammar.c (schemas),
+// json_string.c, json_number.c and json_pattern.c.
+#ifndef QUENCH_JSON_INTERNAL_H
+#define QUENCH_JSON_INTERNAL_H
+
+#include "json_grammar.h"
+
+typedef struct {
+  const json_t *schema;
+  uint32_t rule, text; // text: the plain-text value it was compiled for, or 0
+} qj_known;
+
+struct qj_builder {
+  qg_grammar *g;
+  // Strings are written in one of three ways:
+  //   JSON     stop is NULL: quoted, with escapes.
+  //   marked   mark is a token, which opens and closes a string without
+  //            escapes; stop is its spelling (Gemma 4).
+  //   plain    only while qj_members compiles a value: no quotes or escapes,
+  //            up to the text stop, which also ends every other value.
+  const char *stop;
+  uint32_t mark;
+  const char *kind;  // plain: see qj_tags.kind
+  uint32_t text, texts;
+  uint32_t space, any, any_object, any_array, string, plain;
+  const char *plain_stop; // the stop of the rule plain
+  uint32_t tail1, tail2, tail3, after_e0, after_ed, after_f0, after_f4, escape;
+  // The schema being compiled.
+  const json_t *root;
+  json_t *no_members, *anything; // schemas of an object
+  int relax, failed, depth;
+  char *error;
+  size_t error_size;
+  char *path;
+  size_t path_len, path_cap;
+  qj_known *seen;
+  uint32_t seen_count, seen_cap;
+};
+
+static inline int qj_is_plain(const qj_builder *b) { return b->stop && b->mark == QG_NONE; }
+
+// ---- json_string.c -----------------------------------------------------------
+
+void qj_prepare_strings(qj_builder *b); // the rules other strings share
+uint32_t qj_range(qg_grammar *g, uint8_t lo, uint8_t hi, uint32_t next);
+uint32_t qj_rule_of(qg_grammar *g, uint32_t start);
+// What opens and what closes a string.
+uint32_t qj_open(qj_builder *b, uint32_t next);
+uint32_t qj_close(qj_builder *b, uint32_t next);
+// One character of a string, continuing at next, or what closes the string,
+// continuing at end. Either may be QG_NONE. Without quotes, the first byte of
+// what closes the string stands for nothing else.
+uint32_t qj_character(qj_builder *b, uint32_t next, uint32_t end);
+// One character outside ASCII.
+uint32_t qj_beyond_ascii(qj_builder *b, uint32_t next);
+// The rest of a string of min to max characters, from after what opens it.
+// max is at most qj_longest, or UINT32_MAX for any length.
+uint32_t qj_string_rest(qj_builder *b, uint32_t min, uint32_t max, uint32_t next);
+uint32_t qj_longest(const qj_builder *b);
+
+// ---- json_number.c -----------------------------------------------------------
+
+// Any number between the bounds, NULL for none. open leaves the bound itself
+// out. QG_NONE with a reason when there is none or a bound cannot be written.
+uint32_t qj_number(qg_grammar *g, const double *lo, int lo_open, const double *hi, int hi_open,
+                   int whole, uint32_t next, const char **why);
+
+// ---- json_pattern.c ----------------------------------------------------------
+
+// The inside of a string that matches an ECMA-262 regular expression, from
+// after what opens it to after what closes it. QG_NONE with a reason when the
+// expression uses something unsupported.
+uint32_t qj_pattern(qj_builder *b, const char *pattern, size_t len, uint32_t next,
+                    const char **why);
+
+#endif

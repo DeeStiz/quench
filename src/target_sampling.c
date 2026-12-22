@@ -212,6 +212,31 @@ uint32_t qd_target_dist(const qd_engine_sampling *s, uint32_t vocab,
   return filtered(s, c, probs, n, k);
 }
 
+// As qd_target_dist, over the allowed IDs of a full row.
+static uint32_t allowed_dist(qd_target_row row) {
+  const qd_engine_sampling *s = row.sample;
+  const float penalty = s->presence;
+  uint32_t n = 0;
+  if (!(s->temperature > 0) || !isfinite(s->temperature) || !isfinite(penalty) ||
+      !row.logits || (penalty && !row.seen))
+    return 0;
+  for (uint32_t i = 0; i < row.vocab; ++i) {
+    if (!(row.allowed[i >> 5] >> (i & 31) & 1u))
+      continue;
+    float value = bf16(row.logits[i]);
+    if (penalty && ((row.seen[i >> 3] & (1u << (i & 7))) ||
+                    contains(row.intra, row.intra_n, i)))
+      value -= penalty;
+    if (!isfinite(value))
+      return 0;
+    row.c[n++] = (qd_candidate){value, i};
+  }
+  order_all(row.c, row.c + row.vocab, n, penalty != 0);
+  if (s->top_k && s->top_k < n)
+    n = s->top_k;
+  return filtered(s, row.c, row.probs, n, n);
+}
+
 static double residual(qd_candidate *c, double *probs, uint32_t n,
                        uint32_t vocab, const uint32_t *ids,
                        const double *draft, uint32_t count) {
@@ -341,13 +366,14 @@ uint32_t qd_target_pick(qd_target_row row, const qd_proposal *q,
     if (!(qx > 0))
       return row.vocab;
   }
-  if (row.vocab >= 2 * 65536 && row.logits && !s->presence && !s->min_p &&
+  if (!row.allowed && row.vocab >= 2 * 65536 && row.logits && !s->presence && !s->min_p &&
       s->temperature > 0 && isfinite(s->temperature) &&
       (!s->top_p || s->top_p == 1) && (!s->top_k || s->top_k >= row.vocab))
     return full_draw(row, q, draft, qx, u, accept);
 
-  uint32_t n = qd_target_dist(s, row.vocab, row.logits, row.seen, row.intra,
-                              row.intra_n, row.values, row.ids, row.c, row.probs);
+  uint32_t n = row.allowed ? allowed_dist(row)
+                           : qd_target_dist(s, row.vocab, row.logits, row.seen, row.intra,
+                                            row.intra_n, row.values, row.ids, row.c, row.probs);
   if (!n)
     return row.vocab;
   if (q) {

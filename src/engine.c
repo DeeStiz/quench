@@ -628,7 +628,7 @@ static int qwen4_stream(qd_adapter *a, const qd_engine_request *q,
       return decoder_error(e, "restore turn");
     qd_decoder_carry(d, NULL);
     const qd_engine_sampling *qs = ts->has_sampling ? &ts->sampling : NULL;
-    if (qd_decoder_sampling(d, qs)) {
+    if (qd_decoder_sampling(d, qs) || qd_decoder_constrain(d, q->constraint)) {
       qd_decoder_sampling(d, NULL);
       return decoder_error(e, "sampling");
     }
@@ -727,7 +727,7 @@ select:
       start = pk->live_len, source = QD_REUSE_LIVE;
     for (uint32_t i = 0; i < Q4_SNAPSHOTS; ++i) {
       q4_snapshot *s = &pk->snapshots[i];
-      if (!q4_reusable_prompt(s, ids, count, sampling))
+      if (!q4_reusable_prompt(s, ids, count, sampling || q->constraint))
         continue;
       if (s->len == count) {
         from = s, start = count, source = QD_REUSE_EXACT;
@@ -783,7 +783,7 @@ select:
     }
     r->shared = shared = share;
     e->failed = 1;
-    int greedy = !q->sampling || q->sampling->temperature == 0;
+    int greedy = !sampling && !q->constraint;
     int retry = greedy && source == QD_REUSE_EXACT && here.ids == pk->live &&
                 count == pk->greedy_prompt && tokens == pk->greedy_budget;
     int exact = best && best_len == count;
@@ -875,7 +875,7 @@ select:
   }
   r->reset_s = now() - reset;
   r->reused = start;
-  if (qd_decoder_sampling(d, qs)) {
+  if (qd_decoder_sampling(d, qs) || qd_decoder_constrain(d, q->constraint)) {
     qd_decoder_sampling(d, NULL);
     return decoder_error(e, "sampling");
   }
@@ -889,6 +889,7 @@ select:
   uint32_t first;
   if (source == QD_REUSE_EXACT) {
     first = sampling ? qd_decoder_draw(d, from->logits, 0) : from->first;
+    first = qd_decoder_hold(d, first, from->logits, 0);
     memcpy(hidden, from->hidden, sizeof hidden);
     qd_decoder_carry(d, NULL);
   } else {
@@ -986,6 +987,7 @@ select:
     }
     if (sampling && logits)
       first = qd_decoder_draw(d, logits, 0);
+    first = qd_decoder_hold(d, first, logits, 0);
   }
   if (first >= VOCAB_IDS) {
     qd_decoder_sampling(d, NULL);
@@ -1050,7 +1052,7 @@ select:
       memcpy(pk->live, ids, (size_t)count * sizeof *ids);
       memcpy(pk->live + count, out, (size_t)(n - 1) * sizeof *out);
       pk->live_len = position;
-      pk->greedy_prompt = sampling ? 0 : count;
+      pk->greedy_prompt = sampling || q->constraint ? 0 : count;
       pk->greedy_budget = tokens;
       pk->live_bank = bank;
       if (o->depth)

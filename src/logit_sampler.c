@@ -454,6 +454,35 @@ void qs_record(qs_sampler *s, uint32_t id) {
     s->count[id] |= SEEN_REPLY;
 }
 
+uint32_t qs_best(const uint16_t *logits, uint32_t vocab, const uint32_t *allowed) {
+  uint32_t best = vocab;
+  float peak = -INFINITY;
+  for (uint32_t id = 0; id < vocab; ++id) {
+    if (!(allowed[id >> 5] >> (id & 31) & 1u))
+      continue;
+    float value = bf16(logits[id]);
+    if (value > peak && value < INFINITY) {
+      peak = value;
+      best = id;
+    }
+  }
+  return best;
+}
+
+uint32_t qs_hold(const qd_constraint *c, uint32_t id, const uint16_t *logits,
+                 uint32_t vocab, qs_sampler *s) {
+  if (!c || id >= vocab || c->accept(c->context, id))
+    return id;
+  const uint32_t *allowed = logits ? c->mask(c->context, vocab) : NULL;
+  if (!allowed)
+    return vocab;
+  int64_t drawn = s ? qs_draw(s, logits, allowed) : (int64_t)qs_best(logits, vocab, allowed);
+  if (drawn < 0 || drawn >= (int64_t)vocab)
+    return vocab;
+  c->accept(c->context, (uint32_t)drawn);
+  return (uint32_t)drawn;
+}
+
 uint64_t qs_rng(const qs_sampler *s) { return s ? s->rng : 0; }
 
 int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p,

@@ -474,14 +474,19 @@ static int pause_turn(lfm3_engine *e, const job *j, uint32_t n, double gpu_s) {
   return 1;
 }
 
-// The ID after the logits in `row`: a seeded draw, or the greedy ID.
+// The ID after the logits in `row`: a seeded draw, or the greedy ID, held to
+// the request's constraint.
 static int64_t pick(lfm3_engine *e, const job *j, int verified, uint32_t row) {
   uint32_t V = e->g.c.vocab;
-  if (j->sampling)
-    return qs_draw(e->sampler, (const uint16_t *)stage_data(e->g.logits) + (size_t)row * V, NULL);
-  uint32_t id = verified ? ((const uint32_t *)stage_data(e->g.row_tokens))[row]
-                         : *(const uint32_t *)stage_data(e->g.token);
-  return id < V ? (int64_t)id : -1;
+  const uint16_t *logits = (const uint16_t *)stage_data(e->g.logits) + (size_t)row * V;
+  int64_t id = j->sampling ? qs_draw(e->sampler, logits, NULL)
+               : verified  ? ((const uint32_t *)stage_data(e->g.row_tokens))[row]
+                           : *(const uint32_t *)stage_data(e->g.token);
+  if (id < 0 || id >= V)
+    return -1;
+  uint32_t held = qs_hold(j->q->constraint, (uint32_t)id, logits, V,
+                          j->sampling ? e->sampler : NULL);
+  return held < V ? (int64_t)held : -1;
 }
 
 // Relative cost of a cycle verifying r rows: 1 + slope (r - 3). A 4-bit cycle

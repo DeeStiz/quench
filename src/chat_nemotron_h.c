@@ -347,6 +347,8 @@ static unsigned nh_schema_types(const json_t *schema) {
   return mask;
 }
 
+int qc_nemotron_typed(const json_t *schema) { return nh_schema_types(schema) != 0; }
+
 // Nemotron's template spells booleans and None like Python. Trim only the
 // typed interpretation; a text argument (even one that looks like JSON)
 // retains its original bytes, including any surrounding whitespace.

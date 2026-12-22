@@ -30,6 +30,9 @@ tuning-test
 parking-pages-test
 qwen4-sampler-test
 chat-request-test
+json-grammar-test
+chat-grammar-test
+chat-form-test
 engine-abi-test
 http-body-test
 draft-config-test
