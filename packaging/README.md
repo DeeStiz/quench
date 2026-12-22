@@ -34,6 +34,15 @@ The formula installs the archive as it is. Without a bottle, Homebrew refuses to
 
 `brew install deestiz/tap/quench` adds the tap by itself. Homebrew 7 then asks once whether to trust the formula, because it comes from outside Homebrew's own collection, and installs after a `y`. It does not ask when it runs in a script.
 
+## The recording in the README
+
+`docs/assets/quench-run.svg` is a real run at its real speed. Make a new one when the speed or the output changes. The GPU has to be free, so follow the [live server steps](../AGENTS.md) first. Put the `quench` you want to show on `PATH`.
+
+```sh
+python3.15 tools/terminal_capture.py record run.cast 'quench run Qwen3.5-4B-4bit "Why is the sky blue?"'
+python3.15 tools/terminal_capture.py draw run.cast docs/assets/quench-run.svg
+```
+
 ## What macOS does with a downloaded copy
 
 The programs are signed ad hoc, not with an Apple developer certificate, and Apple has not notarized them. Tested on macOS 27.3:
@@ -43,21 +52,28 @@ The programs are signed ad hoc, not with an Apple developer certificate, and App
 | `brew install` | Runs. Homebrew does not mark its downloads. |
 | `curl`, unpacked with `tar` | Runs. `curl` does not mark its downloads. |
 | Browser, unpacked with `tar` in a terminal | Runs. `tar` does not pass the browser's mark on. |
-| Browser, unpacked by double-clicking in Finder | Blocked: "“quench” Not Opened. Apple could not verify “quench” is free of malware…" |
+| Browser, unpacked by double-clicking in Finder | Blocked, with the message below |
 
-In the last case, clear the mark from the unpacked folder. The release text says so too:
+The message is a window titled “quench” Not Opened. It says "Apple could not verify “quench” is free of malware that may harm your Mac or compromise your privacy." and has two buttons, Move to Trash and Done. Neither opens the program. There are two ways past it:
 
-```sh
-xattr -dr com.apple.quarantine quench-v0.2.0-macos-arm64
-```
+- **Clear the mark from the whole folder.** The release text tells people to do this, and it worked in our test.
+
+  ```sh
+  xattr -dr com.apple.quarantine quench-v0.2.0-macos-arm64
+  ```
+
+- **Allow it in System Settings.** We have not tried this. [Apple's steps](https://support.apple.com/guide/mac-help/mh40616/mac): within about an hour of the warning, open System Settings > Privacy & Security, go to Security, click Open, then Open Anyway, and enter your login password. That allows the program you tried to start, and Quench has five.
+
+Each launch of a marked copy opens the window, so do not test this on a Mac that someone is using. `spctl --assess --type execute FILE` opens nothing, but it rejects marked and unmarked copies alike, because neither is notarized.
 
 ## Notarizing
 
-This would remove the block above. It needs a paid Apple Developer account and has not been done.
+This is the real fix for browser downloads: Apple scans the programs, and macOS can then verify them. It needs a paid Apple Developer account and has not been done.
 
 1. Create a Developer ID Application certificate and a notary password, and save them with `xcrun notarytool store-credentials quench`.
 2. In `make release`, sign each program before the archive is made: `codesign --force --timestamp --options runtime --sign "Developer ID Application: NAME (TEAM)" PROGRAM`.
 3. Zip the signed folder with `ditto -c -k --keepParent FOLDER quench.zip`. The notary service takes zip, pkg and dmg files, not tar.gz.
 4. Send it with `xcrun notarytool submit quench.zip --keychain-profile quench --wait`.
+5. Pack the same signed programs into the release archive and make a new bottle from it.
 
-A plain program cannot carry the notary ticket, so the first launch of a browser download asks Apple online. A notarized `.pkg` or `.dmg` can carry it. `--options runtime` also stops a program from loading libraries that someone else signed, so a `quench-server` signed this way needs the `com.apple.security.cs.disable-library-validation` entitlement to load the image, voice and embedding libraries that people build themselves.
+Apple [cannot attach its ticket to a plain program](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow#Staple-the-ticket-to-your-distribution), so the first launch of a browser download asks Apple online. A notarized `.pkg` or `.dmg` can carry the ticket. `--options runtime` also stops a program from loading libraries that someone else signed, so a `quench-server` signed this way needs the `com.apple.security.cs.disable-library-validation` entitlement to load the image, voice and embedding libraries that people build themselves.

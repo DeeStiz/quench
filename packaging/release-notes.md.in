@@ -2,7 +2,7 @@
 
 ## Install
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max. M1 to M4 should work but are [unverified](docs/hardware.md).
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M1 to M4 and macOS 26 should work but are [unverified](docs/hardware.md).
 
 With Homebrew:
 
@@ -21,10 +21,17 @@ quench-v@VERSION@-macos-arm64/quench --version
 
 The last command prints `quench @VERSION@ (@COMMIT@)`.
 
-Apple has not notarized the programs. If you download the archive in a browser and unpack it in Finder, macOS blocks them until you clear the download mark:
+Apple has not notarized Quench. If you download the archive in a browser and unpack it in Finder, it does not start, and macOS says:
+
+> **“quench” Not Opened**
+> Apple could not verify “quench” is free of malware that may harm your Mac or compromise your privacy.
+
+Click Done. Check the archive with the `shasum` line above, then clear the mark that the browser left on the folder:
 
 ```sh
 xattr -dr com.apple.quarantine quench-v@VERSION@-macos-arm64
 ```
+
+Homebrew and the `curl` steps do not leave that mark.
 
 Models are separate downloads. The [quickstart](README.md#quickstart) gets and runs a first one.
