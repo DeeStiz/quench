@@ -87,7 +87,7 @@ typedef struct {
   // comments to a queued streaming client (0: none).
   uint32_t queue_depth;
   double queue_wait, queue_beat;
-  int adaptive_reasoning, step_reasoning, compact_tools, early_mark, defer_opencode;
+  int adaptive_reasoning, step_reasoning, compact_tools, early_mark, bulk_copy, defer_opencode;
   int preempt;
   double preempt_slice_s, preempt_max_gib;
   tune_options tune;

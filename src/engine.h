@@ -73,6 +73,11 @@ typedef struct {
   const void *arch_ext;
 } qd_engine_options;
 
+// arch_ext with ext_arch QD_ARCH_QWEN4, read while the engine opens.
+typedef struct {
+  int bulk_copy; // with DFlash2 and copied drafts: long copied runs in prefill chunks
+} qd_qwen4_options;
+
 #define QD_ENGINE_SCRATCH_LIMIT (6ull << 30)
 #define QD_ENGINE_MAX_CAPACITY 131200u
 #define QD_ENGINE_COPY_LIMIT 7

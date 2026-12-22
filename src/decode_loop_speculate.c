@@ -805,6 +805,80 @@ static int dflash_end(qd_decoder *d, qd_dflash_block *b, uint32_t anchor,
   return 0;
 }
 
+void qd_decoder_bulk_copy(qd_decoder *d, int on) { d->bulk_copy = on; }
+
+// Rows for a bulk copy block here, or 0. The drafts go to guesses.
+static uint32_t bulk_rows(qd_decoder *d, uint32_t room, uint32_t *guesses) {
+  // Short contexts, which take the masked plan, stay with ordinary blocks.
+  if (!d->bulk_copy || !d->dflash || d->position < 2051 ||
+      !qd_model_has_fast_decode(d->model) || !d->has_topk_meta ||
+      (d->sampling && !d->gpu_topk))
+    return 0;
+  uint32_t most = room < BULK_ROWS ? room : BULK_ROWS;
+  most = most < d->max_rows ? most : d->max_rows;
+  uint32_t rows = copy_propose(&d->copy, guesses, most ? most - 1 : 0) + 1;
+  rows = rows / 64 * 64;
+  return rows && qd_verify_span(d->position, rows) == rows ? rows : 0;
+}
+
+// Verify the pending token and rows - 1 copied drafts in one prefill chunk,
+// then score eight rows at a time up to the first rejection. Emits kept + 1
+// IDs into out and returns kept, or -1. The caller has submitted all owed work.
+static int bulk_block(qd_decoder *d, const uint32_t *inputs, uint32_t rows,
+                      uint32_t cursor, uint32_t *out) {
+  const uint16_t *conv = stage_data(d->conv_state);
+  if (!conv)
+    return qd_dl_fail(d, "unmapped PLE convolution state");
+  memcpy(d->ple_checkpoint, conv, sizeof d->ple_checkpoint);
+  uint32_t start = d->position, bank = d->bank;
+  uint32_t history[2] = {d->history[0], d->history[1]}, keep = 0;
+  if (qd_dl_chunk_rows(d, inputs, rows))
+    return -1;
+  for (int more = 1; more && keep < rows;) {
+    uint32_t base = keep;
+    if (qd_dl_row_picks(d, base))
+      return -1;
+    if (d->sampling) {
+      // Copied rows draw directly from the target, as the last row does.
+      if (sampled_rows(d, MAX_COPY, cursor + base, 1, inputs + base + 1, out + base))
+        return -1;
+    } else {
+      const uint32_t *picks = stage_data(d->topk_meta);
+      if (!picks)
+        return qd_dl_fail(d, "unmapped top-k metadata");
+      memcpy(out + base, picks, QD_VERIFY_ROWS * sizeof *out);
+    }
+    for (uint32_t r = 0; r < QD_VERIFY_ROWS; ++r) {
+      uint32_t id = out[base + r];
+      if (id >= VOCAB) {
+        d->broken = 1;
+        return qd_dl_fail(d, "nonfinite vocabulary logits");
+      }
+      if (base + r + 1 == rows || id != inputs[base + r + 1] || is_stop(d, id)) {
+        more = 0;
+        break;
+      }
+      // The next group's presence penalty covers this group's IDs.
+      mark_seen(d, id);
+      ++keep;
+    }
+  }
+  if (keep + 1 == rows)
+    return (int)keep;
+  // Return to the state before the chunk and append only the kept rows.
+  uint16_t *restored = stage_data(d->conv_state);
+  if (!restored)
+    return qd_dl_fail(d, "unmapped PLE convolution state");
+  memcpy(restored, d->ple_checkpoint, sizeof d->ple_checkpoint);
+  d->position = start, d->bank = bank;
+  d->history[0] = history[0], d->history[1] = history[1];
+  uint32_t ignored[QD_VERIFY_ROWS];
+  if (keep + 1 <= QD_VERIFY_ROWS ? qd_dl_trunk_rows(d, inputs, keep + 1, 1, ignored)
+                                 : qd_dl_chunk_rows(d, inputs, keep + 1))
+    return -1;
+  return (int)keep;
+}
+
 int qd_decoder_speculate(qd_decoder *d, uint32_t first,
                          const uint16_t *first_hidden, uint32_t max_tokens,
                          uint32_t *tokens, uint32_t *drafts, uint32_t *stats) {
@@ -843,6 +917,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
   uint32_t proposed = 0, accepted = 0, calls = 0, blocks = 0;
   copier *c = &d->copy;
   int stopped = 0;
+  uint32_t full_copies = 0; // full copy blocks in a row
   d->generated = 0;
   if (resume_n) {
     n = resume_n;
@@ -887,6 +962,48 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
         if (copied < 2 && (d->sampling || copied < room))
           copied = 0;
       }
+    }
+    uint32_t bulk_inputs[BULK_ROWS] = {pending}, bulk = 0;
+    if (copied == MAX_COPY && full_copies >= BULK_AFTER)
+      bulk = bulk_rows(d, max_tokens - n, bulk_inputs + 1);
+    if (bulk) {
+      uint32_t picked[BULK_ROWS], start = d->position;
+      // Submit what the last block still owes, as after the last block.
+      if (d->pending_delta) {
+        dfb.flush_delta = d->pending_delta;
+        dfb.flush_bank = d->bank;
+        d->pending_delta = 0;
+      }
+      int owed_pending = 0;
+      if (dflash_begin(d, &dfb, 0, 0, 0, &owed_pending) ||
+          dflash_end(d, &dfb, 0, 0, owed_pending, NULL, NULL, NULL))
+        return -1;
+      int kept = bulk_block(d, bulk_inputs, bulk, n, picked);
+      if (kept < 0)
+        return -1;
+      uint32_t rows = (uint32_t)kept + 1;
+      dfb.commit_position = start;
+      dfb.commit_rows = rows;
+      ++blocks, ++calls, ++c->blocks;
+      proposed += bulk - 1, c->proposed += bulk - 1;
+      accepted += rows - 1, c->accepted += rows - 1;
+      if (rows < bulk)
+        full_copies = 0;
+      const uint16_t *residual = stage_data(d->residual[d->bank]);
+      if (!residual)
+        return qd_dl_fail(d, "unmapped residual buffer");
+      memcpy(hidden, residual + (size_t)(rows - 1) * STREAMS, STREAMS * 2);
+      memcpy(tokens + n, picked, rows * sizeof *tokens);
+      n += rows;
+      stopped = emit_new(d, tokens + n - rows, rows);
+      for (uint32_t i = n - rows; i < n; ++i)
+        copy_add(c, tokens[i]);
+      if (!stopped && n < max_tokens && d->preempt_check &&
+          d->preempt_check(d->preempt_context, n)) {
+        d->paused = 1;
+        break;
+      }
+      continue;
     }
     if (copied)
       count = copied;
@@ -1106,6 +1223,7 @@ int qd_decoder_speculate(qd_decoder *d, uint32_t first,
     } else if (owe_fold(d, &o, 1, hidden, &pending)) {
       return -1;
     }
+    full_copies = copied == MAX_COPY && keep == copied ? full_copies + 1 : 0;
     for (uint32_t i = 0; i < keep; ++i)
       tokens[n++] = guesses[i];
     tokens[n++] = verified[rows - 1];

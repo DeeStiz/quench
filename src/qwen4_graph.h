@@ -85,6 +85,11 @@ typedef struct {
 int qd_build_block(qd_model *m, const qd_block *b, qd_op *ops, uint32_t max,
                    uint32_t *count, uint32_t *starts, uint32_t *segments);
 
+// Picks for rows row..row+7 of the chunk qd_build_prefill last ran, into the
+// buffers an eight-row verification uses. row is a multiple of eight.
+int qd_build_row_picks(qd_model *m, uint32_t row, qd_op *ops, uint32_t max,
+                       uint32_t *count);
+
 int qd_build_dflash_commit(qd_model *m, uint32_t position, uint32_t rows,
                            qd_op *ops, uint32_t max, uint32_t *count);
 typedef struct {
@@ -167,6 +172,10 @@ void qd_decoder_seen(qd_decoder *d, uint32_t id);
 uint32_t qd_decoder_generated(const qd_decoder *d);
 const uint16_t *qd_decoder_last_hidden(const qd_decoder *d);
 void qd_decoder_carry(qd_decoder *d, const uint16_t *hidden);
+// Verify long copied runs 64 or 128 rows at a time with the prefill kernels
+// (DFlash2 only). Their rounding differs from the verification kernels', so a
+// near tie can pick another ID than plain decoding.
+void qd_decoder_bulk_copy(qd_decoder *d, int on);
 int qd_decoder_copy(qd_decoder *d, uint32_t gram, uint32_t limit,
                     const uint32_t *ids, uint32_t count, uint32_t capacity);
 void qd_decoder_copy_stats(const qd_decoder *d, uint32_t *stats);

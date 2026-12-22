@@ -1411,6 +1411,47 @@ void qd_db_head_project(qd_model *m, uint32_t rows, uint32_t row) {
        P(row, VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
 }
 
+// The GPU's pick for each of rows logits: the top-64 lists a sampled target
+// draws from, or the greedy IDs. Needs fast_decode and the top-k buffers.
+static void emit_row_picks(qd_model *m, uint32_t logits, uint32_t rows) {
+  if (m->sampling_mode && qd_use_shortlist(&m->sample)) {
+    uint32_t apply_seen = m->sample.presence != 0.f ? 1u : 0u;
+    uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
+    OP(m, "vocab_topk_pass1",
+       B(logits, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad),
+       P(VOCAB, 64, pres_bits, apply_seen), 64, rows, 1, 256);
+    OP(m, "vocab_topk_pass2",
+       B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->topk_vals,
+         m->topk_ids, m->topk_meta),
+       P(64, apply_seen), 1, rows, 1, 256);
+    return;
+  }
+  OP(m, "vocab_argmax_rows_p1", B(logits, m->topk_p1_vals, m->topk_p1_ids),
+     P(VOCAB, 64), 64, rows, 1, 256);
+  OP(m, "vocab_argmax_rows_p2", B(m->topk_p1_vals, m->topk_p1_ids, m->topk_meta),
+     P(64), 1, rows, 1, 64);
+}
+
+int qd_build_row_picks(qd_model *m, uint32_t row, qd_op *ops, uint32_t max,
+                       uint32_t *count) {
+  *count = 0;
+  m->error[0] = 0;
+  if (!m->prepared || !m->has_batch || !m->fast_decode || !m->has_topk)
+    return qd_db_fail(m, "row picks need batched verification");
+  if (row % QD_VERIFY_ROWS || row + QD_VERIFY_ROWS > qd_model_rows(m))
+    return qd_db_fail(m, "invalid pick row %u", row);
+  m->ops = ops, m->op_max = max, m->op_count = 0;
+  qd_db_scope(m);
+  uint32_t logits = m->batch_scores[QD_VERIFY_ROWS - 3];
+  qd_db_fast_head(m, m->mixed, logits, VOCAB, row, QD_VERIFY_ROWS);
+  emit_row_picks(m, logits, QD_VERIFY_ROWS);
+  m->ops = NULL;
+  if (m->error[0])
+    return -1;
+  *count = m->op_count;
+  return 0;
+}
+
 // Build a prefill chunk or verify one through eight tokens from position.
 static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
                        uint32_t rows, int verify, int logits, int capture,
@@ -1529,31 +1570,10 @@ static int build_trunk(qd_model *m, uint32_t position, uint32_t bank,
     else if (batch)
       OP(m, heads[rows], B(m->mixed, m->head[0], m->head[1], m->head[2], batch),
          P(VOCAB), (VOCAB + 7) / 8, 1, 1, 64);
-    if (m->sampling_mode && qd_use_shortlist(&m->sample) &&
-        m->fast_decode && m->has_topk) {
+    if (m->fast_decode && m->has_topk) {
       if (!batch)
         qd_db_head_project(m, 1, 0);
-      uint32_t logits_buf = batch ? batch : m->scores;
-      uint32_t apply_seen = m->sample.presence != 0.f ? 1u : 0u;
-      uint32_t pres_bits = apply_seen ? f32_bits(m->sample.presence) : 0u;
-      OP(m, "vocab_topk_pass1",
-         B(logits_buf, m->vocab_seen, m->topk_p1_vals, m->topk_p1_ids,
-           m->topk_p1_bad),
-         P(VOCAB, 64, pres_bits, apply_seen), 64, rows, 1, 256);
-      OP(m, "vocab_topk_pass2",
-         B(m->topk_p1_vals, m->topk_p1_ids, m->topk_p1_bad, m->topk_vals,
-           m->topk_ids, m->topk_meta),
-         P(64, apply_seen), 1, rows, 1, 256);
-    } else if (m->fast_decode && m->has_topk) {
-      if (!batch)
-        qd_db_head_project(m, 1, 0);
-      uint32_t logits_buf = batch ? batch : m->scores;
-      OP(m, "vocab_argmax_rows_p1",
-         B(logits_buf, m->topk_p1_vals, m->topk_p1_ids),
-         P(VOCAB, 64), 64, rows, 1, 256);
-      OP(m, "vocab_argmax_rows_p2",
-         B(m->topk_p1_vals, m->topk_p1_ids, m->topk_meta),
-         P(64), 1, rows, 1, 64);
+      emit_row_picks(m, batch ? batch : m->scores, rows);
     } else {
       for (uint32_t row = 0; row < rows; ++row) {
         uint32_t logits = batch ? batch : m->scores;

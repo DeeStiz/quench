@@ -637,6 +637,11 @@ static int reopen(server *s) {
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL,
                          .mtp_optional = 1};
+  static const qd_qwen4_options bulk = {.bulk_copy = 1};
+  if (s->cfg->bulk_copy && m->arch == QD_ARCH_QWEN4 && m->dflash[0]) {
+    o.ext_arch = QD_ARCH_QWEN4;
+    o.arch_ext = &bulk;
+  }
   qd_plan = (tune_plan){0};
   if (pol->supports_tuning) {
     if (s->cfg->chunk) o.chunk = s->cfg->chunk;
@@ -1852,6 +1857,7 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--early-prefix-mark")) { cfg.early_mark = 1; continue; }
+    if (!strcmp(a, "--bulk-copy")) { cfg.bulk_copy = 1; continue; }
     if (!strcmp(a, "--preempt")) { cfg.preempt = 1; continue; }
     if (!strcmp(a, "--no-preempt")) { cfg.preempt = 0; continue; }
     if (!strcmp(a, "--preempt-slice-s")) {

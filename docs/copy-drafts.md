@@ -105,3 +105,24 @@ Output IDs matched across all six processes in every row. Medians in IDs/s:
 | | chat sampled | 71.55 | 78.45 | +9.6% | 14 / 13 |
 
 The only loss is Sabi on the document, at −3.0% with 4 of 9 copied IDs accepted. Its 64-layer LoopRes target pays a full verify row for each rejected copy. Copies stay on for Sabi because repeated text gained 173% and its sampled chat 130%. Disable them per request (`copy_gram` 0) if a workload is mostly novel prose. These numbers hold only for the measured configuration: 128 output IDs, BF16 KV, capacity 16,384, chunk 2,048.
+
+## Bulk copies with DFlash2
+
+`--bulk-copy` (generator and server, Qwen4 with `--dflash`, off by default) verifies long copied runs in one prefill chunk. After three copy blocks in a row accepted all seven drafts, the next one takes 128 rows, or 64 when fewer IDs are left to copy. The chunk's rows are then scored eight at a time with the verification head, stopping at the first rejection. A rejected chunk returns to the state before it and appends only the accepted rows. Positions below 2,051 keep ordinary blocks.
+
+The prefill kernels round differently from the verification kernels, so a near tie can pick another ID. Sampled replies draw every ID from the target's distribution as before, and repeat for the same seed and settings.
+
+Measured December 21, 2026 on the 48 GiB M5 Max with the r12 draft, BF16 KV and copied drafts, off/on/on/off in fresh processes, greedy, on prompts of about 6,000 IDs:
+
+| Reply | IDs | Off (IDs/s) | On (IDs/s) | Change | IDs |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Source file with one function renamed | 1,500 | 289 | 792 | +174% | same |
+| Document printed verbatim | 1,500 | 309 | 831 | +169% | same |
+| Source file with one variable renamed throughout | 1,500 | 285 | 433 | +52% | same |
+| Explanation of the file | 1,402 | 154 | 152 | −0.9% | differ from ID 1,235 |
+
+On a server, printing a 5,004-ID file with one rename took 7.2 s instead of 17.2 s greedy, including a 1.1–1.5 s first token, and 5.8–6.7 s instead of 15.0–16.1 s at temperature 0.6 with a presence penalty of 1.5. All replies were exact copies, and a follow-up reused the conversation.
+
+A CPU replay over 80 local agent sessions, with chunk costs of 42 ms plus 0.42 ms a row, predicted +15.5% decode speed for sessions that edit by quoting text and −1.4% for sessions that write patches. The replay leaves out hidden reasoning, which copies less, and its editing sessions repeat some whole outputs, so expect less in use.
+
+`tests/bulk_copy_test.py` compares both modes on a prompt you supply (GPU).

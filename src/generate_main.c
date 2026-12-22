@@ -2,7 +2,7 @@
 //
 // quench-generate MODEL --ids ID... [--tokens N] [--chunk N (default 2,048)]
 //   [--omlx-prefill-schedule] [--mtp DEPTH] [--experimental-batch-verify]
-//   [--copy-drafts [GRAM]] [--copy-limit N] [--no-dspark] [--prime-parts] [--masked-attention]
+//   [--copy-drafts [GRAM]] [--copy-limit N] [--bulk-copy] [--no-dspark] [--prime-parts] [--masked-attention]
 //   [--experimental-draft-vocab SIZE] [--no-prewarm] [--no-overlap]
 //   [--scratch-limit-gib GIB] [--metallib PATH] [--loop-depth N]
 //
@@ -51,7 +51,7 @@ static int usage(const char *message) {
   fprintf(stderr,
           "%s\nusage: quench-generate MODEL (--ids ID... | --ids-stdin) [--tokens N] "
           "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] [--dflash-max-rows N] "
-          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
+          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--bulk-copy] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
           "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
           "[--metallib PATH] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--loop-depth N]\n"
           "       quench-generate --version\n",
@@ -163,6 +163,10 @@ int main(int argc, char **argv) {
         return usage("invalid --kv-cache (use bf16 or nvfp4)");
     } else if (!strcmp(a, "--omlx-prefill-schedule")) {
       o.reserve_last = 1;
+    } else if (!strcmp(a, "--bulk-copy")) {
+      static const qd_qwen4_options bulk = {.bulk_copy = 1};
+      o.ext_arch = QD_ARCH_QWEN4;
+      o.arch_ext = &bulk;
     } else if (!strcmp(a, "--copy-drafts")) {
       o.copy_gram = 8;
       if (i + 1 < argc && argv[i + 1][0] != '-' &&

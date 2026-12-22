@@ -258,6 +258,13 @@ With the server's live settings (main, new, new, main), median decode speed over
 
 At the first rejected proposal, the target's ID was the draft's second choice 33% of the time, its third 14%, and outside its 16 candidates 28%. The replay covers greedy output only.
 
+## December 21, 2026: bulk copies and 8-bit prefill for Qwen4
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| [Bulk copies](copy-drafts.md#bulk-copies-with-dflash2) | Copied runs verified 64 or 128 rows at a time with the prefill kernels: +52 to +174% on replies that copy a file, no gain elsewhere. An earlier trial of 9–16-row copy blocks used the verification kernels, at about 2 ms a row. At 8,192 IDs a prefill chunk averaged 59 ms for 64 rows, 74 for 128 and 108 for 256, so 32 rows gain little and 256 cost more when rejected. | Kept as `--bulk-copy`, off by default because near ties can change greedy text. |
+| 8-bit activations in prefill | Not built. MLX's kernel ([ml-explore/mlx#4802](https://github.com/ml-explore/mlx/pull/4802)) reports 1.18–1.23× on 4-bit and about 1.2× on 8-bit projections on an M5 Max from 256 rows. Those products took about 56% of a 2,048-row Qwen4 chunk in the December 10 trace, which bounds prefill near +10%. oMLX reports +15–24% on its own kernels ([jundot/omlx#5945](https://github.com/jundot/omlx/pull/5945)), not reproduced here. | Closed for now. The gain is small and lossy, and MLX later turned its version off by default over precision. |
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.
