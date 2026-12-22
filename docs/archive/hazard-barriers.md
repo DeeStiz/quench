@@ -1,12 +1,12 @@
 # Barriers only on buffer hazards
 
-> [Historical stage gate](experiments.md#early-stage-gates). This trial reduced dispatch dependencies. The later [DeltaNet correction](engine-audit.md#deltanet-gate-reproducibility) concerns execution order within a threadgroup.
+> [Historical stage gate](../experiments.md#early-stage-gates). This trial reduced dispatch dependencies. The later [DeltaNet correction](engine-audit.md#deltanet-gate-reproducibility) concerns execution order within a threadgroup.
 
-**Decision at the time.** Hold Step 3. The native graph now keeps a dispatch barrier only where a dispatch depends on an earlier one. That removes a quarter to a half of each stage's barriers with bit-identical outputs, but saves little GPU time: about 0.1 ms per full-chunk DeltaNet stage and 0.04 to 0.07 ms per stage on the four-row tail, roughly 3 to 4 ms per 2,048-token chunk. The [chained probe](chained-layers.md) that dropped every barrier in the hyper-connection and DeltaNet stages saved 0.6 to 0.7 ms per DeltaNet layer by racing work that is in fact serial. [Step 2 decision rules](benchmarks.md#kernel-gate)
+**Decision at the time.** Hold Step 3. The native graph now keeps a dispatch barrier only where a dispatch depends on an earlier one. That removes a quarter to a half of each stage's barriers with bit-identical outputs, but saves little GPU time: about 0.1 ms per full-chunk DeltaNet stage and 0.04 to 0.07 ms per stage on the four-row tail, roughly 3 to 4 ms per 2,048-token chunk. The [chained probe](chained-layers.md) that dropped every barrier in the hyper-connection and DeltaNet stages saved 0.6 to 0.7 ms per DeltaNet layer by racing work that is in fact serial. [Step 2 decision rules](../benchmarks.md#kernel-gate)
 
 ## What changed
 
-[native_stages.py](../tests/reference/native_stages.py) reads every kernel's buffer parameters from the Metal sources. A `device` pointer without `const` may be written, and an atomic counts as a write. Macro-defined kernels are matched through their macro calls and template instantiations through their base name.
+[native_stages.py](../../tests/reference/native_stages.py) reads every kernel's buffer parameters from the Metal sources. A `device` pointer without `const` may be written, and an atomic counts as a write. Macro-defined kernels are matched through their macro calls and template instantiations through their base name.
 
 `Device.run()` builds a barrier plan for the graph and passes it to `stage_run_mask`. It keeps the barrier before a dispatch that touches a buffer written since the last barrier, or writes a buffer read since then. A kernel the parser cannot match, or whose buffer count differs from its signature, keeps a barrier on both sides. `Device(host, lib, barriers="all")` restores a barrier before every dispatch.
 

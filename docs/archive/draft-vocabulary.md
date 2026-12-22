@@ -1,6 +1,6 @@
 # Experimental draft vocabulary
 
-`--experimental-draft-vocab SIZE` restricts only the MTP draft head to token IDs `[0, SIZE)`. The target verifier still projects and selects from the entire vocabulary. The [Qwen4 automatic preset](fixed-token-generation.md#choosing-a-decoding-path) uses 32,768 IDs. An explicit `--mtp N` leaves the head unrestricted unless a size is supplied. The following measurements predate the automatic preset.
+`--experimental-draft-vocab SIZE` restricts only the MTP draft head to token IDs `[0, SIZE)`. The target verifier still projects and selects from the entire vocabulary. The [Qwen4 automatic preset](../fixed-token-generation.md#choosing-a-decoding-path) uses 32,768 IDs. An explicit `--mtp N` leaves the head unrestricted unless a size is supplied. The following measurements predate the automatic preset.
 
 For the later [plain, MTP and DFlash2 comparison](engine-audit.md#draft-methods), only MTP used this shortlist. Do not apply the MTP vocabulary flag to a DFlash2 run.
 

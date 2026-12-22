@@ -2,9 +2,9 @@
 
 The [later matched serving comparison](engine-audit.md#final-build) uses oMLX 0.8.6rc2 and measures the first correct tool fragment after load. These rc1 results measure fixed IDs. Keep the two clocks separate.
 
-**Reproduction note (December 13).** The [original harness](https://github.com/DeeStiz/quench/blob/edc162f/tools/bench_engine.py) used the same chunk limit with different final calls. Quench could consume all remaining rows together while oMLX reserved the last ID. The recorded medians could include flagged runs. Keep these numbers as historical observations. The [current harness](fixed-token-generation.md#checking-a-completion) aligns the split and excludes an entire pair from the medians if either arm is ineligible.
+**Reproduction note (December 13).** The [original harness](https://github.com/DeeStiz/quench/blob/4e84b7b/tools/bench_engine.py) used the same chunk limit with different final calls. Quench could consume all remaining rows together while oMLX reserved the last ID. The recorded medians could include flagged runs. Keep these numbers as historical observations. The [current harness](../fixed-token-generation.md#checking-a-completion) aligns the split and excludes an entire pair from the medians if either arm is ineligible.
 
-Measured December 8, 2026 on the 48 GiB M5 Max with main at `78995d4`, the oQ4 MTP checkpoint, and the oMLX 0.8.6rc1 release (`9f86abb`) run from its app's own Python so its compiled kernels load. `tools/bench_engine.py` alternated fresh `build/quench-generate` and `tools/mtp_reference.py` processes on the same prompt IDs, three pairs per row unless noted, with 2,048-row prefill chunks for both. Unless marked, every arm ran at nominal thermal state with no new swap, and each engine repeated its output in every run. Quench's MTP arm uses depth 2, batched verification and the 32,768-ID draft vocabulary; oMLX's uses depth 2. Medians in tokens per second; first ID in seconds.
+Measured December 8, 2026 on the 48 GiB M5 Max with main at `b35dcb8`, the oQ4 MTP checkpoint, and the oMLX 0.8.6rc1 release (`9f86abb`) run from its app's own Python so its compiled kernels load. `tools/bench_engine.py` alternated fresh `build/quench-generate` and `tools/mtp_reference.py` processes on the same prompt IDs, three pairs per row unless noted, with 2,048-row prefill chunks for both. Unless marked, every arm ran at nominal thermal state with no new swap, and each engine repeated its output in every run. Quench's MTP arm uses depth 2, batched verification and the 32,768-ID draft vocabulary; oMLX's uses depth 2. Medians in tokens per second; first ID in seconds.
 
 The prompts: `p120` (120 IDs of short repeated text), `code3000` (3,000 IDs of source code), `doc4100` (4,100 IDs of a document), `doc2100` (its first 2,100 IDs), `doc8300` (the document repeated to 8,300 IDs), and `mix65000` (document and code repeated to 65,000 IDs).
 
@@ -18,7 +18,7 @@ The prompts: `p120` (120 IDs of short repeated text), `code3000` (3,000 IDs of s
 | doc4100 | 96.6 | 100.8 | 1.15 | 2.74 | first 59 |
 | doc8300 | 94.5 | 100.0 | 2.19 | 3.98 | all 64 |
 
-Where outputs part, both engines passed the accuracy check on these prompt families earlier ([native engine](native-engine.md#in-the-engine)); the split is a near-tie, not an error. On long prompts oMLX decodes 3–6% faster. Quench's sparse attention adds about 1 ms per token from 2,052 keys and does not grow from 2,100 to 8,300 IDs (GPU 9.8–9.9 ms per token, against 8.3 ms at 120 IDs). Decode GPU time was the same after 8-row and 2,048-row chunks, so the slowdown after large chunks reported earlier did not reproduce.
+Where outputs part, both engines passed the accuracy check on these prompt families earlier ([native engine](../native-engine.md#in-the-engine)); the split is a near-tie, not an error. On long prompts oMLX decodes 3–6% faster. Quench's sparse attention adds about 1 ms per token from 2,052 keys and does not grow from 2,100 to 8,300 IDs (GPU 9.8–9.9 ms per token, against 8.3 ms at 120 IDs). Decode GPU time was the same after 8-row and 2,048-row chunks, so the slowdown after large chunks reported earlier did not reproduce.
 
 ## MTP decode, 64 tokens
 
@@ -62,7 +62,7 @@ A plain decode token reads about 2.9 GB of weights (1.8 GiB dense layers, 8 of 2
 
 The smaller the matrix, the lower the rate: each dependent dispatch carries a fixed cost of several microseconds, so the large projections run near 500 GB/s and the small ones far below. Giving `moe_one_down`'s SIMD groups two or four output columns each did not change its time. About 924 dependent intervals make up a token, so the chain of small dependent steps, not the bandwidth of the big kernels, holds decode below the memory limit.
 
-Three fused kernels remove 241 of a decode token's 1,288 ops: `hc_window_merge_norm` (the residual write and the hyper-connection norm), `hc_window_down8_low` (the down projection and its activation) and `hc_window_up8_mix` (the up projection and the stream mix). Each repeats the unfused kernels' arithmetic, including `hc_short.metal`'s fast `exp` and `rsqrt`, so output is bit-identical; the Python reference uses them too. Three alternating fresh-process rounds against main `890845e`, 64 tokens:
+Three fused kernels remove 241 of a decode token's 1,288 ops: `hc_window_merge_norm` (the residual write and the hyper-connection norm), `hc_window_down8_low` (the down projection and its activation) and `hc_window_up8_mix` (the up projection and the stream mix). Each repeats the unfused kernels' arithmetic, including `hc_short.metal`'s fast `exp` and `rsqrt`, so output is bit-identical; the Python reference uses them too. Three alternating fresh-process rounds against main `13ea1a7`, 64 tokens:
 
 | Prompt | Plain, main | Plain, fused | MTP depth 2, main | MTP depth 2, fused |
 | --- | ---: | ---: | ---: | ---: |
@@ -78,7 +78,7 @@ Where the two engines' outputs agree, Quench's draft head is accepted as often a
 
 ### Sparse attention decode
 
-From 2,052 keys, one decode row cost about 1.0 ms more per token than dense attention at 2,000 keys (8.78 → 9.78 ms of GPU time on main `765581f`). `tools/bench_kernels.py` timed each sparse step of one attention layer (10 of the 40 layers attend):
+From 2,052 keys, one decode row cost about 1.0 ms more per token than dense attention at 2,000 keys (8.78 → 9.78 ms of GPU time on main `32727e8`). `tools/bench_kernels.py` timed each sparse step of one attention layer (10 of the 40 layers attend):
 
 | Kernel | 2,100 keys | 8,300 keys |
 | --- | ---: | ---: |
@@ -94,7 +94,7 @@ Two changes:
 
 The masked plan sums in a different order, so output can change at a near-tie. It moves toward oMLX: on doc2100 the plain IDs now match oMLX for 25 tokens (6 before), on code3000 for all 64 (13 before), and on doc8300 for all 64 (as before). The C graph matches the Python reference bit for bit on the sparse path (decode and batched MTP at doc2100) and on the full suite.
 
-Three alternating fresh-process rounds against main `765581f`, 64 tokens, tokens per second (thermal state fair throughout, each output stable across runs):
+Three alternating fresh-process rounds against main `32727e8`, 64 tokens, tokens per second (thermal state fair throughout, each output stable across runs):
 
 | Prompt | Plain, main | Plain, new | MTP depth 2, main | MTP depth 2, new |
 | --- | ---: | ---: | ---: | ---: |
@@ -106,7 +106,7 @@ MTP verification of two or more rows already used the masked plan, so MTP gains 
 
 ### Fastest configuration
 
-December 9, 2026, main `8eb39a9`. First a sweep: 128 tokens, one run each over MTP depth 1–3, draft vocabulary 16,384 / 32,768 / full, and copied drafts on or off, every arm with batched verification. Every run's output matched plain decoding. The sweep ran under sustained load, so it only ranked configurations. Then the five leading configurations ran in three alternating rounds with 20-second cooldowns. Median tokens per second:
+December 9, 2026, main `97440b0`. First a sweep: 128 tokens, one run each over MTP depth 1–3, draft vocabulary 16,384 / 32,768 / full, and copied drafts on or off, every arm with batched verification. Every run's output matched plain decoding. The sweep ran under sustained load, so it only ranked configurations. Then the five leading configurations ran in three alternating rounds with 20-second cooldowns. Median tokens per second:
 
 | Configuration | p120 | code3000 | doc4100 | doc8300 | Geometric mean |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -140,7 +140,7 @@ Ideas measured and set aside:
 
 ### Plain decode overlap
 
-`qd_decoder_run` now encodes each plain step while the previous one runs ([decode loop](native-engine.md#decode-loop)). December 9, 2026, 256 tokens, three alternating fresh-process pairs against main `7ae270d`, identical output in every run:
+`qd_decoder_run` now encodes each plain step while the previous one runs ([decode loop](../native-engine.md#decode-loop)). December 9, 2026, 256 tokens, three alternating fresh-process pairs against main `173015a`, identical output in every run:
 
 | Prompt | Main | Overlapped | Wall minus GPU per token |
 | --- | ---: | ---: | ---: |
@@ -156,7 +156,7 @@ With batched verification each block has two submissions: the draft head (the pr
 
 The PLE read was 144 `pread` calls per depth-2 block (16 heads × 3 pieces of 64, 8 and 8 bytes per row), each a system call. The gather now copies the pieces from a read-only map of each shard file, made on first use and found by device and inode, so a reused descriptor number never reads a stale map; it falls back to `pread` when a file cannot be mapped. The copies stay concurrent so cold rows still fault in parallel. PLE wait fell from 4.3 to 0.9–1.5 ms per run at p120 and from 5.3 to 1.7 ms at doc4100; the footprint is unchanged (mapped file pages are clean and not counted).
 
-Three alternating fresh-process rounds against main `5f4e4ab`, 64 tokens, depth 2 (wall time beyond GPU time in parentheses):
+Three alternating fresh-process rounds against main `6888d7c`, 64 tokens, depth 2 (wall time beyond GPU time in parentheses):
 
 | Prompt | Main | Mapped gather |
 | --- | ---: | ---: |
@@ -168,7 +168,7 @@ Plain decode did not change: its PLE read already overlaps the encoding of the s
 
 ### 64K prefill
 
-`tools/profile_prefill.py` runs one engine request and times the last prefill chunk's barrier intervals with precise GPU timestamps; each interval goes to its first kernel. Relaxed timestamps came back unusable. On main `ea4b4a5`, a 2,048-row chunk at position 6,144 took 429 ms:
+`tools/profile_prefill.py` runs one engine request and times the last prefill chunk's barrier intervals with precise GPU timestamps; each interval goes to its first kernel. Relaxed timestamps came back unusable. On main `3f09cc2`, a 2,048-row chunk at position 6,144 took 429 ms:
 
 | Kernel | Time | Calls |
 | --- | ---: | ---: |
@@ -193,7 +193,7 @@ The chain each fusion replaces produces the same bytes on random inputs (`tests/
 
 Three alternating fresh processes per build, each after a 60-second cooldown, 65,000 IDs at 2,048-row chunks, thermal state nominal (one main run started fair):
 
-| | Main `ea4b4a5` | New |
+| | Main `3f09cc2` | New |
 | --- | ---: | ---: |
 | First ID, median | 14.51 s | 13.74 s (−5.3%) |
 | Mean chunk, chunks 2–9 | 0.432 s | 0.410 s |
@@ -212,7 +212,7 @@ The routed projections reach about 1 TFLOP/s: with about 64 rows per expert, unp
 
 ## Reproduce
 
-See [Checking a completion](fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:
+See [Checking a completion](../fixed-token-generation.md#checking-a-completion) for the oMLX setup, then for example:
 
 ```sh
 "$PY" tools/bench_engine.py "$MODEL" "$OUT/match" --prompt p120.ids doc8300.ids \

@@ -1,14 +1,14 @@
 # Fused index scoring
 
-> [Historical stage gate](experiments.md#early-stage-gates). For the subsequent selection changes see [sparse index selection](adapter-qualification.md#sparse-index-selection).
+> [Historical stage gate](../experiments.md#early-stage-gates). For the subsequent selection changes see [sparse index selection](adapter-qualification.md#sparse-index-selection).
 
-**Decision at the time.** Hold Step 3. Summing the indexer's four heads inside 32x128 scoring tiles cuts native sparse attention by about 1.4 ms at 32,768 incoming tokens and 3 ms at 63,488. Back to back, native now leads pinned oMLX by 1.2 to 1.4 ms at both offsets; it is still 0.6 ms behind on the first chunk. Preloading keys and values in `attention_selected` was measured and not kept. [Step 2 decision rules](benchmarks.md#kernel-gate) · [Dense attention](dense-attention.md)
+**Decision at the time.** Hold Step 3. Summing the indexer's four heads inside 32x128 scoring tiles cuts native sparse attention by about 1.4 ms at 32,768 incoming tokens and 3 ms at 63,488. Back to back, native now leads pinned oMLX by 1.2 to 1.4 ms at both offsets; it is still 0.6 ms behind on the first chunk. Preloading keys and values in `attention_selected` was measured and not kept. [Step 2 decision rules](../benchmarks.md#kernel-gate) · [Dense attention](dense-attention.md)
 
 ## What changed
 
 The block-selection path runs on every chunk whose rows see more than 512 four-token blocks: 31 of the 34 chunks in the captured 64K schedule, on the 10 sparse-attention layers. It scored each query row, indexer head and block into an FP32 matrix, 512 MiB at the 64K chunk, and a second dispatch read it back to sum the four heads' positive scores.
 
-`index_scores_reduced_32x128` in [sparse.metal](../src/sparse.metal) computes a tile of eight query rows by four heads against 128 blocks in threadgroup memory and writes only the four-head sum, in the same head order as `reduce_scores`. A stage test checks it bit for bit against the two-pass kernels on four shapes, including partial tiles in both directions. The old kernels stay in the library as that reference.
+`index_scores_reduced_32x128` in [sparse.metal](../../src/sparse.metal) computes a tile of eight query rows by four heads against 128 blocks in threadgroup memory and writes only the four-head sum, in the same head order as `reduce_scores`. A stage test checks it bit for bit against the two-pass kernels on four shapes, including partial tiles in both directions. The old kernels stay in the library as that reference.
 
 The wider tile accounts for most of the gain. On random data at the gate's shapes the fused kernel took, in milliseconds:
 
@@ -55,7 +55,7 @@ The full alternating gate passed all 20 cases at nominal thermal state on AC pow
 | Next tile's indices and all key fragments read before the dot products | 4.97, 4.86 | 5.32, 5.34 |
 | Also the tile's value fragments, before the softmax | 7.81, 7.79 | 8.04, 7.97 |
 
-Neither is faster. The second holds 16 more 16-byte vectors, 64 more registers, per lane and is much slower, consistent with register pressure; occupancy was not measured. Both variants are in [sparse.metal](../src/sparse.metal) as `attention_selected_prefetch` and `attention_selected_prefetch_values`; the graph does not use them.
+Neither is faster. The second holds 16 more 16-byte vectors, 64 more registers, per lane and is much slower, consistent with register pressure; occupancy was not measured. Both variants are in [sparse.metal](../../src/sparse.metal) as `attention_selected_prefetch` and `attention_selected_prefetch_values`; the graph does not use them.
 
 ## Evidence
 
