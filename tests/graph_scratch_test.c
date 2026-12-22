@@ -65,16 +65,19 @@ static_assert(NH_MAX_OPS <= 4096 && Q35_MAX_OPS <= 4096 && INK_MAX_OPS <= 4096);
 
 static nh_graph *nemotron;
 static q35_forward *qwen35;
+static int qwen35_copies;
 static ink_graph *inkling;
 
-// head: 0 none, 1 the last row's, 2 every row's (Inkling-2 verify steps).
+// head: 0 none, 1 the last row's, 2 every row's (Inkling-2 verify steps) or a
+// decode step's (Qwen3.5, whose verify blocks have more than one row).
 static int nemotron_step(uint32_t start, uint32_t rows, int head) {
   uint32_t count;
   return nh_graph_forward(nemotron, start, rows, head != 0, ops, NH_MAX_OPS, &count);
 }
 static int qwen35_step(uint32_t start, uint32_t rows, int head) {
   uint32_t count;
-  return q35_forward_build(qwen35, start, rows, head != 0, ops, Q35_MAX_OPS, &count);
+  int logits = head < 2 ? head : rows > 1 ? Q35_VERIFY : Q35_STEP;
+  return q35_forward_build(qwen35, start, rows, logits, ops, Q35_MAX_OPS, &count);
 }
 static int inkling_step(uint32_t start, uint32_t rows, int head) {
   uint32_t count;
@@ -88,7 +91,7 @@ static int nemotron_prime(uint32_t chunk) {
   return nh_graph_prime(nemotron, chunk, ops, NH_MAX_OPS);
 }
 static int qwen35_prime(uint32_t chunk) {
-  return q35_forward_prime(qwen35, chunk, ops, Q35_MAX_OPS);
+  return q35_forward_prime(qwen35, chunk, qwen35_copies, ops, Q35_MAX_OPS);
 }
 static int inkling_prime(uint32_t chunk) {
   return ink_graph_prime(inkling, chunk, ops, INK_MAX_OPS);
@@ -366,12 +369,14 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
   assert(g->visit_count == 32);
   g->capacity = 65536;
   g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
-  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts,
+  g->step = q35_forward_steps(g);
+  assert(g->step);
+  const family f = {.pool = &g->scratch, .decode = 2, .step = qwen35_step, .parts = no_parts,
                     .prime = qwen35_prime};
-  // One row takes 19 buffers in this order (2 x hidden and 2 x intermediate
-  // bytes among fixed attention and DeltaNet widths), whatever the request
-  // adds to the graph: hidden-state taps with offset norms, allowed ID
-  // ranges, or a bitmap of blocked IDs.
+  // A one-row chunk takes 19 buffers in this order (2 x hidden and 2 x
+  // intermediate bytes among fixed attention and DeltaNet widths), whatever
+  // the request adds to the graph: hidden-state taps with offset norms,
+  // allowed ID ranges, or a bitmap of blocked IDs.
   const uint64_t h = 2u * hidden, mlp = 2u * inter;
   const uint64_t row[] = {h, h, h,    16384, 8192, 64,  64,  16384, 8192, 8192,
                           h, h, mlp, mlp,   mlp,  h,   2048, 2048, 2048};
@@ -389,17 +394,80 @@ static void qwen35_family(const char *name, uint32_t hidden, uint32_t inter, int
     assert(!qwen35_step(0, 1, 1));
     assert(b.calls == 19 && !memcmp(b.size, row, sizeof row));
     qd_scratch_free(&g->scratch);
+    // A decode step takes 12: the residual row, its weighted copy and its sums
+    // of squares, then a linear visit's conv, a, b, z and output rows and the
+    // MLP's, then an attention visit's k, v and span records (its query and
+    // gate rows, queries and output reuse the linear visit's buffers). A list
+    // of allowed IDs adds a normalized row for the head, unless a freed buffer
+    // has its size.
+    const uint64_t step[] = {h, h, h / 8, 16384, 64, 64, 8192, 8192, mlp, 2048, 2048,
+                             16 * 64 * 258 * 4, h};
+    g->scratch = pool(&f, &b);
+    assert(!qwen35_step(0, 1, 2));
+    assert(b.calls == 12u + (request == 2 && h != 8192) &&
+           !memcmp(b.size, step, b.calls * sizeof *step));
+    qd_scratch_free(&g->scratch);
   }
   g->tap_count = g->allow_count = 0;
   g->norm_flags = 0;
   g->restricted = 0;
 
+  // A step that runs out of ops or scratch while it records the head fails: a
+  // graph without its argmax would return the previous step's ID.
+  for (uint32_t rows = 1; rows <= Q35_VERIFY_ROWS; rows += Q35_VERIFY_ROWS - 1) {
+    int logits = rows > 1 ? Q35_VERIFY : Q35_STEP;
+    uint32_t count, left;
+    backend b;
+    g->scratch = pool(&f, &b);
+    assert(!q35_forward_build(g, 0, rows, logits, ops, Q35_MAX_OPS, &count));
+    for (uint32_t short_by = 1; short_by <= 3; ++short_by)
+      assert(q35_forward_build(g, 0, rows, logits, ops, count - short_by, &left) == -1 && !left &&
+             g->error[0]);
+    qd_scratch_free(&g->scratch);
+  }
+  if (hidden != 4096) { // whose normalized row fits a buffer the step has freed
+    backend b;
+    g->scratch = pool(&f, &b);
+    assert(!qwen35_step(0, 1, 2));
+    uint64_t limit = g->scratch.bytes;
+    qd_scratch_free(&g->scratch);
+    g->scratch = pool(&f, &b);
+    g->scratch.limit = limit;
+    g->allow_count = 1;
+    assert(qwen35_step(0, 1, 2) == -1 && !strcmp(g->error, "scratch limit exceeded"));
+    g->allow_count = 0;
+    assert(!qwen35_step(0, 1, 2) && g->scratch.bytes == limit);
+    qd_scratch_free(&g->scratch);
+  }
+
+  // A capacity below a whole verify block reserves the longest one it holds.
+  for (g->capacity = 1; g->capacity < 10; ++g->capacity) {
+    uint32_t longest = q35_verify_rows(g);
+    assert(longest == (g->capacity < 8 ? g->capacity : 8));
+    backend b;
+    qwen35_copies = 1;
+    g->scratch = pool(&f, &b);
+    assert(!qwen35_prime(2048));
+    uint64_t opened = g->scratch.bytes;
+    for (uint32_t rows = 1; rows <= longest; ++rows)
+      assert(!qwen35_step(0, rows, 1) && !qwen35_step(0, rows, 2) &&
+             g->scratch.bytes == opened);
+    qd_scratch_free(&g->scratch);
+    qwen35_copies = 0;
+  }
+  g->capacity = 65536;
+
   assert(generation(&f, 8, 64, 8) == short_bytes);
   assert(generation(&f, 2500, 64, 2048) == long_bytes);
   // The decode step's sizes are the same after any prompt.
   assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
-  assert(long_lived(name, &f, 2048, 1) == long_bytes);
-  long_lived(name, &f, 512, 1);
+  // With copied drafts the engine also reserves a whole verify block, so steps
+  // of 1 to 8 rows add nothing either.
+  for (qwen35_copies = 0; qwen35_copies < 2; ++qwen35_copies) {
+    assert(long_lived(name, &f, 2048, qwen35_copies ? 8 : 1) == long_bytes);
+    long_lived(name, &f, 512, qwen35_copies ? 8 : 1);
+  }
+  qwen35_copies = 0;
   position(&f, 65536, 1);
   free(g);
 }
@@ -449,7 +517,9 @@ static void sabi_loopres(void) {
   assert(g->visit_count == 96);
   g->capacity = 65536;
   g->io_ids = g->dummy = g->logits = g->pairs = g->token = g->allow = STATE;
-  const family f = {.pool = &g->scratch, .decode = 1, .step = qwen35_step, .parts = no_parts,
+  g->step = q35_forward_steps(g);
+  assert(g->step);
+  const family f = {.pool = &g->scratch, .decode = 2, .step = qwen35_step, .parts = no_parts,
                     .prime = qwen35_prime};
   const q35_loop routed = g->loop;
   for (uint32_t rows = 1; rows <= 512; rows += 511) {
@@ -476,6 +546,16 @@ static void sabi_loopres(void) {
     qd_scratch_free(&g->scratch);
     g->loop = routed;
   }
+  // A decode step routes the same way, and the nine visits after a router
+  // that replaced the residual norm it on their own, as the first does.
+  uint32_t count;
+  backend b;
+  g->scratch = pool(&f, &b);
+  assert(!q35_forward_build(g, 0, 1, Q35_STEP, ops, Q35_MAX_OPS, &count));
+  assert(kernels(count, "q35_lr_save") == 17 && kernels(count, "q35_lr_down") == 9 &&
+         kernels(count, "q35_lr_up") == 9 && kernels(count, "q35_lr_mix") == 9 &&
+         kernels(count, "q35_step_norm") == 10);
+  qd_scratch_free(&g->scratch);
   // A step's requests do not depend on where it starts.
   assert(generation(&f, 2048, 2, 2048) == generation(&f, 2048, 64, 2048));
   long_lived("sabi", &f, 2048, 1);
@@ -625,8 +705,8 @@ int main(void) {
   nemotron_h();
   // Before the pool reused larger buffers: 1,313,920 and 374,229,632 bytes
   // (Qwen3.5 4B), 1,645,696 and 466,426,496 bytes (Dust 9B).
-  qwen35_family("qwen35-4b", 2560, 9216, 1, 1207296, 306456576); // Qwen3.5 4B
-  qwen35_family("dust-9b", 4096, 12288, 0, 1508352, 381960192);  // Dust 9B
+  qwen35_family("qwen35-4b", 2560, 9216, 1, 2264064, 306456576); // Qwen3.5 4B
+  qwen35_family("dust-9b", 4096, 12288, 0, 2565120, 381960192);  // Dust 9B
   sabi_loopres();
   inkling2();
   assert(!rmdir(root));

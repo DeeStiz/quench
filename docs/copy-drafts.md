@@ -47,16 +47,16 @@ Copies then stopped at three drafts because batched verification handled at most
 
 ## Hybrid recurrent adapters
 
-Nemotron-H, Qwen3.5 (plain checkpoints, Dust 9B and Sabi-Noema LoopRes) and the converted NemoChonk engine draft only from copies. The proposer is [`src/copy_draft.h`](../src/copy_draft.h). It takes the continuation of the latest earlier occurrence of the last `copy_gram` IDs (default 8), up to `copy_limit` IDs (default 7). After two consecutive blocks with no accepted copy it pauses for eight steps. The server turns copies on through the provider policy (`default_copy_gram = 8`, `batch_verify = 1`). `quench-generate` takes `--copy-drafts`. `stream_cli` takes `"copy_gram"` in `open`, or `STREAM_CLI_COPY_GRAM` for wrapper tests.
+Nemotron-H, Qwen3.5 (plain checkpoints, Dust 9B and Sabi-Noema LoopRes) and the converted NemoChonk engine draft only from copies. The proposer is [`src/copy_draft.h`](../src/copy_draft.h). It takes the continuation of the latest earlier occurrence of the last `copy_gram` IDs (default 8), up to `copy_limit` IDs (default 7). When those IDs end with the history, the text repeats with a short period, and Qwen3.5 fills the rest of the block with that period. After two consecutive blocks with no accepted copy it pauses for eight steps. The server turns copies on through the provider policy (`default_copy_gram = 8`, `batch_verify = 1`). `quench-generate` takes `--copy-drafts`. `stream_cli` takes `"copy_gram"` in `open`, or `STREAM_CLI_COPY_GRAM` for wrapper tests.
 
-A step forwards the last ID plus the copied IDs in one graph of at most eight rows. Every row goes through the final norm, the head and `vocab_argmax_rows_p1/p2`. These are the same kernels a one-row step uses (`ink_affine_q4_rN` and `q35_affine_linear` compute each row independently). Row r's logits are therefore the logits plain decoding would see after the block's first r + 1 IDs. Greedy picks read row r's ID. Seeded sampling draws once per emitted ID, in order, from row r's logits. The draws and the recorded presence history are the ones plain decoding makes. If the stream callback replaces an ID, the block ends as on a rejection.
+A step forwards the last ID plus the copied IDs in one graph of at most eight rows. Every row goes through the final norm, the head and `vocab_argmax_rows_p1/p2`. These are the same kernels a one-row step uses (`ink_affine_q4_rN` and `q35_affine_linear` compute each row independently). Qwen3.5's [decode kernels](server-api.md#qwen35-decode-kernels) have an eight-row form that performs the same operations in the same order for each row. Row r's logits are therefore the logits plain decoding would see after the block's first r + 1 IDs. Greedy picks read row r's ID. Seeded sampling draws once per emitted ID, in order, from row r's logits. The draws and the recorded presence history are the ones plain decoding makes. If the stream callback replaces an ID, the block ends as on a rejection.
 
 Verifying k rows moves the recurrent state through all k. After j accepted rows the state must equal the state after exactly j rows:
 
 | Adapter | Verify mode | Rollback to j rows |
 | --- | --- | --- |
 | Nemotron-H (Mamba2) | `NH_VERIFY` copies each Mamba2 layer's conv window and SSM state into save buffers and keeps the block's `in_proj` and conv rows (`proj_save`, `conv_out_save`) | `nh_graph_rollback`: copy the saved state back, then rerun `nh_conv` and `nh_ssm` over the first j saved rows. Same kernels and inputs, so the state is bit-identical |
-| Qwen3.5 (GatedDeltaNet) | `Q35_VERIFY` saves each linear visit's conv window and recurrent state and keeps the block's qkv, conv, a and b rows (`in_*`) | `q35_forward_rollback`: restore, then rerun `q35_conv_silu` and `q35_gdn_recur` over the first j rows. LoopRes visits each keep their own buffers |
+| Qwen3.5 (GatedDeltaNet) | `Q35_VERIFY` saves each linear visit's conv window and recurrent state and keeps the block's qkv, conv, a and b rows (`in_*`) | `q35_forward_rollback`: restore, then rerun `q35_conv_silu` and the block's recurrence kernel over the first j rows. LoopRes visits each keep their own buffers |
 | NemoChonk (GDP) | `NK_VERIFY` runs `NCR_DECODE \| NCR_CAPTURE`; `ncg_conv` and `ncg_decode` write the state and conv window after every row into the checkpoint buffers | `nk_forward_rollback`: `ncg_emit_restore(j)` per GDP block (two copies) |
 
 Attention caches need no rollback: the next block overwrites the rejected positions. At the end of a request the accepted row's logits and ID move to row 0, which is what parking and the prompt snapshot keep.
@@ -67,7 +67,7 @@ Attention caches need no rollback: the next block overwrites the rejected positi
 - NemoChonk switches between dense and sparse attention at the indexer's top-k, and a block stays on one side.
 - Qwen3.5's attention computes each row independently and needs no cap.
 
-**Where copies do not run.** Nemotron-H and Qwen3.5 with NVFP4 KV, Qwen3.5 image prompts, restricted heads, hidden taps, and NemoChonk debug taps decode plainly. Memory: the save buffers, eight logits rows and the per-row argmax are charged to `state` in each `plan_<family>.c` when copies are on. Planner scratch is unchanged.
+**Where copies do not run.** Nemotron-H and Qwen3.5 with NVFP4 KV, Qwen3.5 image prompts, restricted heads, hidden taps, and NemoChonk debug taps decode plainly. Memory: the save buffers, eight logits rows and the per-row argmax are charged to `state` in each `plan_<family>.c` when copies are on. Qwen3.5 also reserves a whole block's scratch when it opens, and its plan counts it. That adds nothing with a chunk of 512 rows or more, or of 1,024 on the 27B and Sabi-Noema.
 
 ### Results (December 19, 2026)
 

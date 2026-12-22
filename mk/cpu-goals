@@ -103,6 +103,7 @@ muse-glimmer-compare-test
 muse-glimmer-config-test
 muse-glimmer-park-test
 muse-glimmer-prefix-test
+muse-glimmer-request-test
 muse-glimmer-tokenizer-test
 muse-glimmer-chat-test
 verify-width-test
@@ -126,6 +127,7 @@ cli-test
 bench-test
 options-doc-test
 shader-version-test
+older-gpu-test
 lfm3-config-test
 jinja-test
 jinja-reference-test

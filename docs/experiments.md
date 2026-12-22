@@ -321,7 +321,7 @@ Seven checkpoints on the 48 GiB M5 Max in one exclusive window, `quench-generate
 | Nemotron 3.5 Lightning 30B-A3B, 4-bit | 117.6 | 116.6 | 1.13 s | 17.09 GiB | 112.3 | 1.50 s |
 | Muse Glimmer 1.5 30B, INT4 | 23.4 | — | 7.52 s | 13.78 GiB | did not load | — |
 
-Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade-3, and faster on Gemma 4 26B-A4B and Lightning. On the 4B the gap grows with the context: 132.6, 124.4 and 72.7 tokens/s at 160, 4,096 and 16,384 prompt tokens, against 156.6, 148.1 and 127.4 (two runs of 192 tokens at the first and last length).
+Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade-3, and faster on Gemma 4 26B-A4B and Lightning. On the 4B the gap grows with the context: 132.6, 124.4 and 72.7 tokens/s at 160, 4,096 and 16,384 prompt tokens, against 156.6, 148.1 and 127.4 (two runs of 192 tokens at the first and last length). The [Qwen3.5 decode kernels](#december-22-2026-qwen35-decode-kernels) have since changed the 4B and the 27B.
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
 
@@ -358,6 +358,113 @@ The renderers in `src/chat_<family>.c` were then compared with the templates on 
 Dust isn't listed because its renderer has a fixed prompt of its own. The random conversations are full of blanks, stray tags and odd schemas, so these shares don't describe ordinary use. Gemma's renderer also refused 331 conversations that its template accepts. One cause matters in practice: a tool parameter with `anyOf`, `$ref`, a list of types or no type fails the whole request.
 
 **Decision.** New families use the template, and existing renderers stay. The agreed rule replaces one only when both give the same prompts for every installed model. Ornith and Gemma 4 can't meet that rule, because their renderers are the side that is wrong or refuses. Making an exception for those two is proposed, not decided. The Qwen4 oQ builds and NemoChonk come without a template, so they keep their renderers.
+
+## December 22, 2026: Qwen3.5 decode kernels
+
+The [seven-model comparison](#december-22-2026-seven-models-on-one-4096-token-prompt) found plain decoding slower than mlx-lm on the 4B and the 27B. Decode steps now have [kernels of their own](server-api.md#qwen35-decode-kernels) on every supported GPU ([`src/qwen35_step.metal`](../src/qwen35_step.metal)). `QUENCH_QWEN35_DECODE=rows` keeps the old ones.
+
+Decode tokens/s on the 48 GB M5 Max, medians with the range, over alternating fresh processes that write 256 greedy tokens for the README's rename prompt. The window was limited to ten minutes: the 4B got three rounds, and the 27B two and a third mlx-lm run. The Mac was not idle, and Quench's thermal state was 1 in every 27B run. The decode kernels were ahead of `main` and of mlx-lm in every round, by 4 to 12% over mlx-lm on the 4B and by 6 and 21% on the 27B. Quench is `main` at [`cc801e0`](https://github.com/DeeStiz/quench/commit/cc801e076bbfa3e2bc1c78474d0d9ae0d8f975e2) and the decode kernels at [`2de68b7`](https://github.com/DeeStiz/quench/commit/2de68b7a75349fd495310988c68103dc739142cd) without drafts. mlx-lm read each prompt once before the timed pass. [Data](../benchmarks/qwen35-decode-2026-12-22.csv).
+
+| Model and prompt | mlx-lm | `main` | Decode kernels | Output against `main` |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3.5 4B, rename, 4,096 IDs | 157.2 (154.6–160.3) | 130.4 (122.9–130.9) | 174.7 (161.0–179.1) | differs from output 105 over 256 |
+| Qwen3.8 27B, rename, 4,096 IDs | 31.6 (28.2–31.9) | 25.5 (23.4–27.7) | 33.8 (33.6–34.1) | differs from output 47 over 256 |
+
+The first token still comes later than mlx-lm's: 1.02 s against 0.66 s on the 4B and 6.11 s against 5.21 s on the 27B, medians. Prompts keep their kernels, and `main` took 0.98 and 7.03 s.
+
+Dust, Sabi-Noema and the 0.8B passed the accuracy and copied-draft checks below but were not timed.
+
+**Where the time went.** GPU time per step at 4,096 keys, from per-dispatch timestamps:
+
+| 4,096 keys | 4B before | 4B now | 27B before | 27B now |
+| --- | ---: | ---: | ---: | ---: |
+| One row, whole step, quiet GPU | 7.62 ms | 5.57 ms | 34.2 ms | 28.4 ms |
+| One row, stamped | 9.13 | 6.53 | 49.9 | 34.4 |
+| Products, with the small operations now inside them | 6.00 | 5.86 | 40.0 | 32.1 |
+| Attention, with its norms, RoPE and append | 1.87 | 0.32 | 4.0 | 1.3 |
+| Residual adds and norms on their own | 0.63 | in the products | 3.0 | in the products |
+| Recurrence | 0.25 | 0.27 | 1.1 | 0.8 |
+| Eight-row verify block, stamped | 18.8 | 14.9 | 92.3 | 82.8 |
+
+Stamps add time to every dispatch, and the 27B's stamped rows ran on a warm GPU. The quiet 27B step was timed one product rounding earlier (see the dropped 16-channel sums below), which left the 4B's one-row time unchanged.
+
+**The prototype.** It changed two things: the shared attention from 256 keys, and the 4-bit products of shapes with a multiple of 512 channels. Decode tokens/s over two rounds of alternating fresh processes without drafts, on the 48 GB M5 Max:
+
+| Model and prompt | mlx-lm 0.32.3.dev8 | `main` | Prototype | Output against `main` |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3.5 4B, 4,096 IDs | 151.0, 150.6 | 127.6, 127.7 | 156.1, 156.1 | identical over 192 |
+| Qwen3.5 4B, 16,384 IDs | 136.0, 134.1 | 80.7, 77.7 | 134.1, 130.5 | first difference at output 99 |
+| Qwen3.8 27B, 4,096 IDs | 26.0, 24.8 | 18.7, 19.4 | 23.1, 23.6 | identical over 128 |
+
+Against a 32-bit CPU reference on the 4B over 96 steps, mean KL was 0.000238 for `main`, 0.000285 for the prototype and 0.000260 for mlx-lm, with the same top pick 96 of 96 times in all three. The 27B was still about 8% behind. Its 34.4 ms step spent 28.0 ms in products and 2.9 ms in 128 norm calls, which is why the kernels now fuse the small operations.
+
+**What changed.**
+- Attention: every query head used to read the keys and values of its key/value head again. One SIMD group now walks a run of keys for all of them and keeps each head's running softmax in registers. A second kernel merges the runs. It uses 64 runs, or 128 with six query heads per key/value head.
+- Products: a packed weight is rebuilt to F16 where the old kernels round it to BF16, which cuts that rounding error to an eighth. One row reads 16 channels per lane at a time. A verify block reads 8 at a time in the same order, because its sums need the registers.
+- Small operations: norms, SiLU gates, the short convolution, residual adds and output gates run inside the projections beside them.
+
+**Accuracy.** The rounding change is intentional, so the kernels are held to an [accuracy rule](server-api.md#qwen35-decode-kernels) instead of equal bits. `make qwen35-decode-accuracy` forces the row kernels' greedy IDs through the decode kernels for 64 steps. Every pick must stay within 0.5 logits of the reference's best and in its top five, and the mean KL divergence at or below 0.005:
+
+| Checkpoint | Mean KL after 27, 600 and 3,000 IDs | Picks changed | Largest gap of a changed pick |
+| --- | --- | ---: | ---: |
+| Qwen3.5 0.8B | 0.00031, 0.00047, 0.00017 | 1 of 192 | 0 |
+| Qwen3.5 4B | 0.00048, 0.00037, 0.00052 | 3 of 192 | 0.0625 |
+| Qwen3.8 27B | 0.00029, 0.00089, 0.00070 | 2 of 192 | 0.0625 |
+| Dust 9B | 0.00018, 0.00020, 0.00024 | 0 of 192 | — |
+| Sabi-Noema | 0.00042, 0.00025, 0.00034 | 1 of 192 | 0 |
+
+Against a 32-bit CPU reference on the 4B, 256 forced steps per prompt. The decode and row kernels differ by less than the noise (95% interval of the mean's change: −0.00005 to +0.00001 and −0.00007 to +0.00002):
+
+| Mean KL (steps with the reference's top pick) | 512 IDs | 4,096 IDs |
+| --- | ---: | ---: |
+| mlx-lm | 0.000190 (256) | 0.000261 (254) |
+| Row kernels | 0.000184 (256) | 0.000189 (254) |
+| Decode kernels | 0.000166 (256) | 0.000165 (254) |
+
+**Copied drafts.** A verify block runs each row through the same operations in the same order as a one-row step. Rows, rollbacks and whole replies matched plain decoding bit for bit on all five checkpoints. When a copy ends with the history, Qwen3.5 now repeats its period to fill the block, because the new kernels take as long for a short block as for eight rows (4B: 12.9 ms for two rows, 9.8 before).
+
+| Model and prompt | `main` with copies | Decode kernels with copies | Copies accepted, blocks | Output against plain |
+| --- | ---: | ---: | ---: | --- |
+| Qwen3.5 4B, rename, 4,096 IDs | 123.0 (112.6–123.4) | 172.1 (163.9–175.6) | 1 of 7 in 1; 1 of 14 in 2 | identical over 256 |
+| Qwen3.8 27B, rename, 4,096 IDs | 28.9 (27.7–30.1) | 55.3 (53.0–57.5) | 25 of 35 in 5; 125 of 132 in 19 | identical over 256 |
+
+The 27B's two copied-draft speeds are not comparable. Its reply parts from the one on `main` at output 47 and quotes the prompt's code sooner, as mlx-lm's reply does, so there is more to copy.
+
+**Tried and dropped.**
+
+| Trial | Result |
+| --- | --- |
+| A cut-over length for the new attention | The prototype gained nothing at 512 keys. The fused step is faster at every length tried. GPU ms per step at 32, 128, 4,096 and 16,384 keys: 5.98 → 5.10, 6.01 → 5.13, 7.44 → 5.37 and 11.79 → 6.07 on the 4B, and 31.79 → 28.41, 31.60 → 27.86, 34.15 → 28.38 and 43.32 → 30.20 on the 27B. One path serves every length. |
+| Runs per query head, µs per layer | At 4,096 keys with four query heads per key/value head: 37.9 with 64 runs, 39.9 with 128. With six: 45.6 and 43.0, and 201 against 155.5 at 16,384 keys. 256 runs gave no consistent gain. |
+| Keys per softmax rescale | Two instead of one cut 43.7 to 37.9 µs (four heads) and 57.6 to 45.6 µs (six) at 4,096 keys with 64 runs. Four gave no consistent gain. |
+| Queries held in BF16 | No consistent gain. |
+| Four weight columns per SIMD group for one row | 7.13 against 6.35 ms per step on the 4B, 41.0 against 38.1 on the 27B with two columns. |
+| The gated norm apart from the recurrence | 7.28 against 7.13 ms on the 4B, 40.6 against 41.0 on the 27B. |
+| Verify blocks with a run-time row count | The sums left the registers: eight rows took 31.4 against 21.4 ms on the 4B and 164.9 against 86.1 on the 27B. A constant 8 x 4 block fixed that. |
+| Summing the codes of 16 channels before the scale and bias, as `affine_vector_rows_q4_r2` does | As fast as F16 weights for one row (5.38 and 5.39 ms on the 4B), but eight rows took 15.5 ms against 13.6 for the old kernels on the 4B and 77.0 against 61.1 on the 27B. |
+| Weights rebuilt to F32 | 5.51 ms for one row on the 4B, and eight rows no longer fit the registers: 279 against 162 µs for the 27B's gate product. |
+| Three pointers per weight column instead of one offset | Eight-row products took 278 against 162 µs with pointers. With offsets they took 199 against 192 (27B gate). `metal-tt` can show this without a GPU: its native code records how many registers a kernel takes, in an undocumented field. The slow variants took 116 to 126 on the M5 Max, the final kernels 97 to 101 and the old ones 106. |
+| 1,024-ID prompt chunks on the 4B | 5.92 and 5.90 s to the first ID against 6.33 and 6.09 s with 2,048 at 16,384 IDs, and no difference at 4,096. Not enough to change the default. |
+
+**Gemma 4 12B's stray copied token.** In the seven-model runs copied drafts changed the 12B's reply from output 62. This is 16-bit rounding at an unstable spot, not an engine bug. Quench's hidden states were slightly closer to a 32-bit reference than mlx-lm's on a typical token, and at output 69 both engines missed the 32-bit pick.
+
+## December 22, 2026: preparing for M1 to M4
+
+Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 Max.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Name the oldest macOS when linking the shaders | Every library built so far, 0.1.1 included, was marked as needing macOS 27.3, because the link named no version. Marked for 26.2, it gave the same IDs on Qwen3.5 4B and Inkling-2 at 512 and 8,192 tokens. | Fixed. `make shader-version-test` checks the finished library. |
+| Compile the kernels for M1 to M4 on this Mac | Apple's offline compiler, `metal-tt`, translates all 511 kernels without tensor operations for M1, M2, M3, M4 and M5 Max. It refuses the other 93 for every GPU. | `make older-gpu-test`. |
+| Look for thread groups that an M1 cannot run | 29 kernels are dispatched with 512 or 1,024 threads. By the registers in the compiled code, an M1 or M2 allows at least that many for each. | They fit, so no narrower versions. |
+| Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. | Still the default below family 10, until someone measures both on such a chip. |
+| Run every model with the defaults of an M3 or M4 (`QUENCH_GPU_FAMILY=9`) | Of 16 models at 512 and 2,048 tokens, 15 copied the expected text and NemoChonk went wrong at the same tokens as on family 10. The stage, fusion, shortlist and verification tests passed too. | No fix needed. |
+| Tune on families 7 to 9 | It had been refused there. Allowed, it finishes as family 7 and as family 9, and the tuning test passes. The three runs differed only in the first two thread-group choices, on one GPU, so that is noise. | `quench tune` runs on every accepted GPU. |
+| Read prompts a few rows at a time, to avoid tensor operations | At 2,048 tokens it took 6 times as long on Gemma 4 12B, 7 to 11 on Inkling-2, Nemotron-H and LFM3, 16 on Muse Glimmer and 24 on Qwen4. | Not a default. The [estimates](hardware.md#kernels-with-tensor-operations) put tensor operations ahead on every chip. |
+| Shorter prompt steps on older chips | macOS let one step of 14.6 seconds finish. With Qwen3.5's row kernels, steps of 512 took 2.5 seconds instead of 2.8 on the 4B and 14.1 to 15.3 instead of 13.8 to 14.6 on Qwen3.8 27B. | Left at 2,048. If macOS stops a step on a slower Mac, 512 costs little. |
+| Choose between the two by timing them on the user's Mac | Not built. It would delay the first start to settle a question that [one report per chip](testing-other-macs.md) answers. | Left open. |
+| Pick Gemma 4's greedy token before the logit cap | Near its limit of 30 the BF16 cap gives one value to raw logits from 87.5 to 103.5, so a tie would go to the smallest ID. Leaving the cap out did not change a wrong copy on the 26B-A4B or the 12B: the logits there were far below the limit, and mlx-lm went wrong at the same tokens. | Not changed. |
+| `xcrun metal` in place of `xcrun -sdk macosx metal` | On this Mac the second reports a missing Metal Toolchain although it is installed. The first finds it. | Changed, so a build from source works without `METALC`. |
 
 ## December 22, 2026: split rules from the tokenizer file
 
