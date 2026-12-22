@@ -8,7 +8,7 @@ This table is the canonical list of what Quench supports today—separate from w
 
 For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-server`](server.md) resolve a model name or directory in [`src/adapter.c`](../src/adapter.c). Family detection ([`src/model_family.c`](../src/model_family.c)) reads `config.json` (or `params.json` for Mistral consolidated checkpoints) and matches `model_type` names exactly. Matching a family name alone does not establish compatibility with its tensor layout or tokenizer.
 
-### Chat / LLM adapters (seven families)
+### Chat / LLM adapters (nine families)
 
 | Adapter | Example checkpoints | Fixed IDs | Chat & modalities | State and drafting |
 | --- | --- | --- | --- | --- |
@@ -21,6 +21,7 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 | [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on, tools](nemochonk.md#chat-server); text only | BF16 KV, [exact reuse at prompt checkpoint](nemochonk.md#prefix-reuse), [host-RAM parking](nemochonk.md#parking); [copied drafts](copy-drafts.md#hybrid-recurrent-adapters), no MTP. Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
 | [Gemma 4](google-models.md) | `gemma-4-12B-it-4bit`, `gemma-4-26b-a4b-it-4bit`; `gemma-4-31b-it-4bit` config/kernel-tested only | Greedy, optional copy drafts | Text, thinking, sampling, tools, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | BF16 KV with local rings and GQA-grouped global/sliding decode. Live text prefix reuse, bounded host-RAM parking, repetition-loop guard, 8-token copy drafts by default in server |
 | [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4` | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 zero-copy weights, BF16 activations and BF16 KV with 2,048-position sliding windows, exact retries and [bounded parking](muse-glimmer.md#conversation-reuse). Optional [DFlash-2](muse-glimmer.md#native-dflash-2). [Sampled OpenCode comparisons](muse-glimmer-engines.md) |
+| [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, tools, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, BF16 KV with 256-position windows and convolution rings, live reuse and parking, copied drafts, optional [DFlash2](lfm3.md#how-quench-runs-it) |
 
 *Not yet runnable (pure-C23 foundations only, unregistered in `src/model_family.c`):* GGUF v2/v3 header reader and `quench inspect` (`src/gguf.{h,c}`, #303), plus `qwen3`/`llama` dense-GQA config/manifest validator and Metal-free graph builder (`src/dense_gqa.{h,c}`, `src/dense_gqa_graph.{h,c}`, #307/#310). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
 
@@ -80,16 +81,16 @@ chat_qwen4  chat_inkling2  chat_nemotron  chat_qwen35  chat_gemma4  chat_mistral
 │                vocabulary · quant_decode                                              │
 └──────────────────────────────────────┬────────────────────────────────────────────────┘
                                        │  mk/<provider>.mk
-  ┌─────────────┬──────────────┬───────┴─────┬─────────────┬─────────────┬──────────────┬───────────────┐
-  ▼             ▼              ▼             ▼             ▼             ▼              ▼               │
-  Qwen4     Inkling-2      Nemotron-H     Qwen3.5       Gemma 4     NemoChonk      Muse Glimmer 1.5     │
- qwen4.mk  inkling2.mk   nemotron_h.mk   qwen35.mk     gemma4.mk   nemochonk.mk   muse_glimmer.mk       │
-├─────────┼─────────────┼──────────────┼─────────────┼─────────────┼──────────────┼───────────────┤     │
-│ple, park│config, park │config, park  │config, ops  │config, moe  │config, prefix│config, graph  │     │
-│engine,  │inkling2.c,  │nemotron_h.c, │qwen35.c,    │park, vit,   │nemochonk.c,  │muse_glimmer.c,│     │
-│decode_*,│graph, dspark│graph         │forward      │gemma4.c     │graph, gdp,   │.metal         │     │
-│dflash   │             │              │             │             │attn, moe, res│               │     │
-└─────────┴─────────────┴──────────────┴─────────────┴─────────────┴──────────────┴───────────────┘     │
+  ┌─────────────┬──────────────┬───────┴─────┬─────────────┬─────────────┬──────────────┬───────────────┬─────────────┐
+  ▼             ▼              ▼             ▼             ▼             ▼              ▼               ▼             │
+  Qwen4     Inkling-2      Nemotron-H     Qwen3.5       Gemma 4     NemoChonk      Muse Glimmer 1.5  LFM3             │
+ qwen4.mk  inkling2.mk   nemotron_h.mk   qwen35.mk     gemma4.mk   nemochonk.mk   muse_glimmer.mk    lfm3.mk          │
+├─────────┼─────────────┼──────────────┼─────────────┼─────────────┼──────────────┼───────────────┼─────────────┤     │
+│ple, park│config, park │config, park  │config, ops  │config, moe  │config, prefix│config, graph  │config,      │     │
+│engine,  │inkling2.c,  │nemotron_h.c, │qwen35.c,    │park, vit,   │nemochonk.c,  │muse_glimmer.c,│graph, draft,│     │
+│decode_*,│graph, dspark│graph         │forward      │gemma4.c     │graph, gdp,   │.metal         │vision,      │     │
+│dflash   │             │              │             │             │attn, moe, res│               │lfm3.c       │     │
+└─────────┴─────────────┴──────────────┴─────────────┴─────────────┴──────────────┴───────────────┴─────────────┘     │
 
 Server extensions (mk/server_lanes.mk, mk/server_queue.mk, mk/server_plan.mk, mk/embed.mk):
   server_lanes.c (GPU budget + FIFO coordinator across LLM, Image & Video lanes)
@@ -115,6 +116,7 @@ Standalone CLIs & apps (reuse tokenizer + checkpoint + stage_session):
 | Mistral 5 NemoChonk | [`mk/nemochonk.mk`](../mk/nemochonk.mk) | [`src/mistral5_config.c`](../src/mistral5_config.c) | [`src/nemochonk_prefix.c`](../src/nemochonk_prefix.c), [`src/nemochonk_park.c`](../src/nemochonk_park.c) | [`src/nemochonk.c`](../src/nemochonk.c), `nemochonk_graph.c`, `nemochonk_{gdp,attn,moe,residual}.c` | [`src/chat_mistral5.c`](../src/chat_mistral5.c) |
 | Gemma 4 | [`mk/gemma4.mk`](../mk/gemma4.mk) | [`src/gemma4_config.c`](../src/gemma4_config.c) | [`src/gemma4_park.c`](../src/gemma4_park.c) | [`src/gemma4.c`](../src/gemma4.c), `gemma4_moe.c`, `gemma4_vit.c` | [`src/chat_gemma4.c`](../src/chat_gemma4.c) |
 | Muse Glimmer 1.5 | [`mk/muse_glimmer.mk`](../mk/muse_glimmer.mk) | [`src/muse_glimmer_config.c`](../src/muse_glimmer_config.c) | [`src/muse_glimmer_park.c`](../src/muse_glimmer_park.c) | [`src/muse_glimmer.c`](../src/muse_glimmer.c), `muse_glimmer_graph.c`, `muse_glimmer_draft.c`, `muse_glimmer.metal` | [`src/chat_muse_glimmer.c`](../src/chat_muse_glimmer.c) |
+| LFM3 | [`mk/lfm3.mk`](../mk/lfm3.mk) | [`src/lfm3_config.c`](../src/lfm3_config.c) | Qwen3.5's store ([`src/qwen35_park.c`](../src/qwen35_park.c)) | [`src/lfm3.c`](../src/lfm3.c), `lfm3_graph.c`, `lfm3_draft.c`, `lfm3_vision.c`, `lfm3.metal` | [`src/chat_lfm3.c`](../src/chat_lfm3.c) |
 
 Qwen4's rolling state and Inkling-2's and Gemma 4's KV parking go through the shared [`src/park_copy.c`](../src/park_copy.c) (`mk/park_copy.mk`). A batch of up to about 8 MiB copies serially; larger batches split into 1 MiB chunks across threads with `dispatch_apply` (serially on other platforms). The copied bytes are identical either way. On the M5 Max, with load average 9–15 from other work, one thread copied about 65 GB/s and the split copy about 160–185 GB/s at 64–256 MiB (`make park-copy-benchmark`). `make park-copy-test` checks that chunk boundaries inside spans copy exactly. Qwen4's page transfer (`q4_cache_transfer`) keeps its own per-part `dispatch_apply`, because it also compares pages.
 

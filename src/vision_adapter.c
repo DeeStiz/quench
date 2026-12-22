@@ -39,6 +39,9 @@ static int qwen_config(json_t *config, qv_connector *c) {
   c->ff = field(v, "intermediate_size");
   c->depth = field(v, "depth");
   c->out = field(v, "out_hidden_size");
+  c->pad = QV_PAD;
+  c->start = 248053;
+  c->end = 248054;
   return c->out == field(text, "hidden_size");
 }
 
@@ -110,6 +113,46 @@ static int gemma4_vit(json_t *j, qv_connector *c) {
   return 1;
 }
 
+static int lfm3(json_t *j, qv_connector *c) {
+  json_t *v = json_object_get(j, "vision_config");
+  json_t *types = json_object_get(v, "layer_types");
+  json_t *rope = json_object_get(v, "rope_parameters");
+  const char *type = json_string_value(json_object_get(v, "model_type"));
+  const char *axial = json_string_value(json_object_get(rope, "rope_type"));
+  const char *act = json_string_value(json_object_get(j, "projector_hidden_act"));
+  int d = field(v, "hidden_size"), heads = field(v, "num_attention_heads"),
+      kv = field(v, "num_key_value_heads"), depth = field(v, "num_hidden_layers");
+  if (!type || strcmp(type, "lfm3_vl_vision") || !axial || strcmp(axial, "axial") || !act ||
+      strcmp(act, "gelu") || !d || !heads || d % heads || d / heads % 4 || !kv || heads % kv ||
+      !depth || depth > 32 || json_array_size(types) != (size_t)depth ||
+      field(v, "patch_size") != 16 || field(v, "in_channels") != 3 ||
+      field(v, "temporal_patch_size") != 2 || field(v, "spatial_merge_size") != 2 ||
+      field(v, "conv_kernel_size") != 3 || field(j, "downsample_factor") != 2 ||
+      field(j, "projector_hidden_size") != 4 * d ||
+      !json_is_true(json_object_get(j, "projector_bias")) ||
+      json_number_value(json_object_get(j, "projector_layer_norm_eps")) != 1e-6 ||
+      json_number_value(json_object_get(v, "norm_eps")) != 1e-5 ||
+      json_number_value(json_object_get(rope, "rope_theta")) != 1e6)
+    return 0;
+  for (int i = 0; i < depth; ++i) {
+    const char *kind = json_string_value(json_array_get(types, (size_t)i));
+    if (!kind || (strcmp(kind, "conv") && strcmp(kind, "full_attention")))
+      return 0;
+    if (!strcmp(kind, "conv"))
+      c->conv_layers |= 1u << i;
+  }
+  c->width = d;
+  c->head = d / heads;
+  c->kv_heads = kv;
+  c->ff = field(v, "intermediate_size");
+  c->depth = depth;
+  c->out = field(json_object_get(j, "text_config"), "hidden_size");
+  c->pad = (uint32_t)field(j, "image_token_id");
+  c->start = (uint32_t)field(j, "vision_start_token_id");
+  c->end = (uint32_t)field(j, "vision_end_token_id");
+  return c->ff && c->out && c->pad && c->start && c->end;
+}
+
 // Each connector owns compatibility, weight verification and encoding.
 static const qd_vision_adapter_ops adapters[] = {
     {QD_ARCH_GEMMA4, QD_CAP_IMAGE | QD_CAP_AUDIO | QD_CAP_VIDEO, gemma,
@@ -118,6 +161,7 @@ static const qd_vision_adapter_ops adapters[] = {
      qv_gemma4_vit_encode},
     {QD_ARCH_QWEN4, QD_CAP_IMAGE, qwen4, qv_qwen_weights, qv_qwen_encode},
     {QD_ARCH_QWEN35, QD_CAP_IMAGE, qwen35, qv_qwen_weights, qv_qwen_encode},
+    {QD_ARCH_LFM3, QD_CAP_IMAGE, lfm3, qv_lfm3_weights, qv_lfm3_encode},
 };
 
 qv_connector qv_probe(qd_arch arch, const char *directory) {

@@ -77,7 +77,7 @@ int q35_matrix_rows(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
 // Q35_STAGED_ROWS rows, K or N not divisible by 64, BF16 weights, a head_dim
 // other than 256) and the caller takes the row kernels. Rounding differs from
 // those by about one BF16 step, so a prompt's logits depend slightly on where
-// its chunks end; a verify block or a decode step never comes here.
+// its chunks end; Qwen3.5's verify blocks and decode steps never come here.
 enum { Q35_STAGED_ROWS = 16 };
 int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                       uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
@@ -85,6 +85,13 @@ int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
 // y[M, N] = silu(x . gate^T) * (x . up^T).
 int q35_glu_staged(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
                    uint32_t y, uint32_t K, uint32_t N, uint32_t M);
+// The same two for any number of rows. A tile costs the same for 1 to 64, so
+// this pays from about nine (LFM3's verify blocks).
+int q35_matrix_tile(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                    uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
+                    uint32_t y_col);
+int q35_glu_tile(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
+                 uint32_t y, uint32_t K, uint32_t N, uint32_t M);
 // Causal attention over BF16 caches, as q35_op_attention with kv_len 0.
 int q35_op_attention_prefill(q35_graph *g, uint32_t q, uint32_t k_cache,
                              uint32_t v_cache, uint32_t out, uint32_t pos0,
@@ -124,6 +131,15 @@ void q35_op_mrope(q35_graph *g, uint32_t x, uint32_t heads,
 void q35_op_rope(q35_graph *g, uint32_t x, uint32_t heads,
                  uint32_t head_stride, uint32_t row_stride, uint32_t rot,
                  uint32_t pos0, float theta, uint32_t rows);
+// The same rotation with the frequencies and channel pairs of a span-wide
+// head, applied to its first rot / 2 pairs only (partial_rotary_factor).
+void q35_op_rope_prefix(q35_graph *g, uint32_t x, uint32_t heads,
+                        uint32_t head_stride, uint32_t row_stride, uint32_t rot,
+                        uint32_t span, uint32_t pos0, float theta, uint32_t rows);
+// Rotates adjacent channels (2i, 2i + 1) instead of the two halves of a head.
+void q35_op_rope_pairs(q35_graph *g, uint32_t x, uint32_t heads,
+                       uint32_t head_stride, uint32_t row_stride, uint32_t rot,
+                       uint32_t pos0, float theta, uint32_t rows);
 void q35_op_kv_append(q35_graph *g, uint32_t k, uint32_t v, uint32_t k_cache,
                       uint32_t v_cache, uint32_t start, uint32_t cap,
                       uint32_t kv_heads, uint32_t D, uint32_t rows);
@@ -148,6 +164,9 @@ void q35_op_attention_q4(q35_graph *g, uint32_t q, uint32_t k_cache,
 void q35_op_gate_mul(q35_graph *g, uint32_t a, uint32_t gate, uint32_t y,
                      uint32_t width, uint32_t D, uint32_t g_row,
                      uint32_t g_head, uint32_t g_off, uint32_t rows);
+// The gate with one value per head: y = a * sigmoid(gate[row, head]).
+void q35_op_head_gate(q35_graph *g, uint32_t a, uint32_t gate, uint32_t y,
+                      uint32_t heads, uint32_t D, uint32_t rows);
 void q35_op_swiglu(q35_graph *g, uint32_t gate, uint32_t up, uint32_t y,
                    uint32_t count);
 void q35_op_conv_silu(q35_graph *g, uint32_t x, uint32_t w, uint32_t state,

@@ -35,10 +35,10 @@ curl -sS http://127.0.0.1:8090/v1/embeddings \
 
 Check `/v1/models` for `image_input` in each model's `quench.capabilities`.
 [Gemma 4 Unified](google-models.md#media-inputs) uses its own image and audio
-projections and samples video frames. The rest of this section covers Qwen.
+projections and samples video frames. The rest of this section covers Qwen and [LFM3-VL](lfm3.md).
 Quench checks the configuration and BF16 vision tensor headers before advertising
-Qwen image support. Connectors cover Qwen4 35B-A3B oQ4 and Qwen3.5 0.8B, 4B and 9B
-layouts. Text-only exports, Inkling and Nemotron cannot read images. Send
+image support. Connectors cover Qwen4 35B-A3B oQ4, Qwen3.5 0.8B, 4B and 9B
+layouts and LFM3-VL. Text-only exports, Inkling and Nemotron cannot read images. Send
 image bytes in a user message.
 
 ```json

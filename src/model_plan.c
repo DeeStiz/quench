@@ -25,8 +25,9 @@ static const qd_family_planner *const k_planners[QD_ARCH_COUNT] = {
     [QD_ARCH_GEMMA4] = &qd_plan_gemma4,
     [QD_ARCH_MISTRAL5] = &qd_plan_mistral5,
     [QD_ARCH_MUSE_GLIMMER] = &qd_plan_muse_glimmer,
+    [QD_ARCH_LFM3] = &qd_plan_lfm3,
 };
-static_assert(QD_ARCH_COUNT == 8, "a new family needs a planner row");
+static_assert(QD_ARCH_COUNT == 9, "a new family needs a planner row");
 
 int qd_plan_has_arch(qd_arch arch) {
   return (unsigned)arch < QD_ARCH_COUNT && k_planners[arch] != NULL;

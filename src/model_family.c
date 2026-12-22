@@ -120,6 +120,18 @@ static const qd_model_family k_families[] = {
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
         .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
     },
+    {
+        // Liquid LFM3-VL (docs/lfm3.md): original BF16 and MLX affine text
+        // decoders.
+        .arch = QD_ARCH_LFM3,
+        .name = "lfm3",
+        .display_name = "LFM3",
+        MATCHES({"lfm3_vl", "lfm3"}),
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+                        QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES |
+                        QD_CAP_DFLASH | QD_CAP_IMAGE,
+        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
+    },
 };
 
 // Checkpoints that reuse a family's tokenizer and chat format but run on

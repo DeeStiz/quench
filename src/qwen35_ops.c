@@ -242,15 +242,15 @@ void q35_matrix_project(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
 }
 
 // Rows, shape and codes the staged tiles take.
-static int staged_fits(q35_matrix w, uint32_t K, uint32_t N, uint32_t M) {
-  return M >= Q35_STAGED_ROWS && (w.bits == 4 || w.bits == 8) && K % 64 == 0 &&
+static int staged_fits(q35_matrix w, uint32_t K, uint32_t N) {
+  return (w.bits == 4 || w.bits == 8) && K % 64 == 0 &&
          N % 64 == 0 && w.group >= 32 && w.group <= 128;
 }
 
-int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+int q35_matrix_tile(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
                       uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
                       uint32_t y_col) {
-  if (!staged_fits(w, K, N, M))
+  if (!staged_fits(w, K, N))
     return -1;
   EMIT(g, w.bits == 8 ? "affine_staged_rows_q8" : "affine_staged_rows_q4",
        B(x, w.weight, w.scales, w.biases, y), B(K, N, M, w.group, y_row, y_col),
@@ -258,9 +258,9 @@ int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
   return 0;
 }
 
-int q35_glu_staged(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
+int q35_glu_tile(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
                    uint32_t y, uint32_t K, uint32_t N, uint32_t M) {
-  if (!staged_fits(gate, K, N, M) || upw.bits != gate.bits ||
+  if (!staged_fits(gate, K, N) || upw.bits != gate.bits ||
       upw.group != gate.group)
     return -1;
   EMIT(g,
@@ -269,6 +269,17 @@ int q35_glu_staged(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
          upw.biases),
        B(K, N, M, gate.group, N, 0), N / 64, up(M, 64), 1, 128);
   return 0;
+}
+
+int q35_matrix_staged(q35_graph *g, uint32_t x, q35_matrix w, uint32_t y,
+                      uint32_t K, uint32_t N, uint32_t M, uint32_t y_row,
+                      uint32_t y_col) {
+  return M < Q35_STAGED_ROWS ? -1 : q35_matrix_tile(g, x, w, y, K, N, M, y_row, y_col);
+}
+
+int q35_glu_staged(q35_graph *g, uint32_t x, q35_matrix gate, q35_matrix upw,
+                   uint32_t y, uint32_t K, uint32_t N, uint32_t M) {
+  return M < Q35_STAGED_ROWS ? -1 : q35_glu_tile(g, x, gate, upw, y, K, N, M);
 }
 
 int q35_op_attention_prefill(q35_graph *g, uint32_t q, uint32_t k_cache,
@@ -324,6 +335,24 @@ void q35_op_rope(q35_graph *g, uint32_t x, uint32_t heads,
        heads, rows, 1, rot / 2u);
 }
 
+void q35_op_rope_prefix(q35_graph *g, uint32_t x, uint32_t heads,
+                        uint32_t head_stride, uint32_t row_stride, uint32_t rot,
+                        uint32_t span, uint32_t pos0, float theta, uint32_t rows) {
+  EMIT(g, "q35_rope", B(x),
+       B(heads, head_stride, row_stride, rot, pos0,
+         q35_f32_bits((float)log2((double)theta)), span),
+       heads, rows, 1, rot / 2u);
+}
+
+void q35_op_rope_pairs(q35_graph *g, uint32_t x, uint32_t heads,
+                       uint32_t head_stride, uint32_t row_stride, uint32_t rot,
+                       uint32_t pos0, float theta, uint32_t rows) {
+  EMIT(g, "q35_rope", B(x),
+       B(heads, head_stride, row_stride, rot, pos0,
+         q35_f32_bits((float)log2((double)theta)), 0, 1),
+       heads, rows, 1, rot / 2u);
+}
+
 void q35_op_kv_append(q35_graph *g, uint32_t k, uint32_t v, uint32_t k_cache,
                       uint32_t v_cache, uint32_t start, uint32_t cap,
                       uint32_t kv_heads, uint32_t D, uint32_t rows) {
@@ -362,6 +391,12 @@ void q35_op_gate_mul(q35_graph *g, uint32_t a, uint32_t gate, uint32_t y,
                      uint32_t g_head, uint32_t g_off, uint32_t rows) {
   EMIT(g, "q35_gate_mul", B(a, gate, y), B(width, D, g_row, g_head, g_off),
        up(width, 256), rows, 1, 256);
+}
+
+void q35_op_head_gate(q35_graph *g, uint32_t a, uint32_t gate, uint32_t y,
+                      uint32_t heads, uint32_t D, uint32_t rows) {
+  EMIT(g, "q35_gate_mul", B(a, gate, y), B(heads * D, D, heads, 1, 0, 1),
+       up(heads * D, 256), rows, 1, 256);
 }
 
 void q35_op_swiglu(q35_graph *g, uint32_t gate, uint32_t upb, uint32_t y,

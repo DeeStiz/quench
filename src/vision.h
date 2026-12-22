@@ -13,6 +13,7 @@ typedef struct {
 enum { QV_MEDIA=32, GEM_IMAGE=258880, GEM_AUDIO=258881, GEM_VIDEO=258884 };
 typedef struct qv_prompt {
   uint32_t count, dim, cache_hits;
+  uint32_t pad; // the image token, or 0 for QV_PAD
   qv_image images[QV_MEDIA];
 } qv_prompt;
 
@@ -42,7 +43,7 @@ static inline int qv_valid(const qv_prompt *v, const uint32_t *ids,
                            uint32_t count, uint32_t dim) {
   if (!v || !v->count || v->count > QV_IMAGES || v->dim != dim)
     return 0;
-  uint32_t end = 0;
+  uint32_t end = 0, pad = v->pad ? v->pad : QV_PAD;
   for (uint32_t i = 0; i < v->count; ++i) {
     const qv_image *im = v->images + i;
     if (!im->features || !im->height || !im->width || im->height > 128 ||
@@ -52,7 +53,7 @@ static inline int qv_valid(const qv_prompt *v, const uint32_t *ids,
       return 0;
     end = im->start + im->height * im->width;
     for (uint32_t j = im->start; j < end; ++j)
-      if (ids[j] != QV_PAD)
+      if (ids[j] != pad)
         return 0;
   }
   return 1;

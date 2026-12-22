@@ -67,13 +67,15 @@ int main(int argc, char **argv) {
     c = qv_probe(QD_ARCH_QWEN4, argv[1]);
     if (!c.ops)
       c = qv_probe(QD_ARCH_QWEN35, argv[1]);
+    if (!c.ops)
+      c = qv_probe(QD_ARCH_LFM3, argv[1]);
     assert(c.ops);
     qv_cache *cache = qv_cache_open(&c);
     assert(cache);
     messages = json_load_file(argv[2], 0, NULL);
     assert(messages);
-    assert(!qt_ids_push(&ids, 248053) && !qt_ids_push(&ids, QV_PAD) &&
-           !qt_ids_push(&ids, 248054));
+    assert(!qt_ids_push(&ids, c.start) && !qt_ids_push(&ids, c.pad) &&
+           !qt_ids_push(&ids, c.end));
     assert(qv_prepare(&c, cache, argv[1], messages, &ids, 3, &v, error,
                       sizeof error));
     assert(!v.count && ids.count == 3);
@@ -90,8 +92,8 @@ int main(int argc, char **argv) {
     assert(qv_valid(&v, ids.ids, (uint32_t)ids.count, c.out));
     assert(!qv_valid(&v, ids.ids, (uint32_t)ids.count, c.out + 1));
     qt_ids_free(&ids);
-    assert(!qt_ids_push(&ids, 248053) && !qt_ids_push(&ids, QV_PAD) &&
-           !qt_ids_push(&ids, 248054));
+    assert(!qt_ids_push(&ids, c.start) && !qt_ids_push(&ids, c.pad) &&
+           !qt_ids_push(&ids, c.end));
     qv_prompt repeat = {0};
     assert(!qv_prepare(&c, cache, argv[1], messages, &ids, 4096, &repeat, error,
                        sizeof error));

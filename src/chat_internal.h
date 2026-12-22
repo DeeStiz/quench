@@ -117,6 +117,7 @@ extern const qc_chat_ops qc_qwen35_chat_ops;
 extern const qc_chat_ops qc_gemma4_chat_ops;
 extern const qc_chat_ops qc_mistral5_chat_ops;
 extern const qc_chat_ops qc_muse_glimmer_chat_ops;
+extern const qc_chat_ops qc_lfm3_chat_ops;
 // The protocol registered for a tokenizer format (qd_arch), or NULL.
 const qc_chat_ops *qc_chat_ops_for_format(int format);
 

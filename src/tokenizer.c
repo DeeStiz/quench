@@ -152,7 +152,7 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
       if (t->format == QT_FORMAT_QWEN35 && qd_is_dust(cfg, directory))
         t->quirks |= QD_TOK_DUST;
       else if (t->format == QT_FORMAT_QWEN35 ||
-               t->format == QT_FORMAT_NEMOTRON_H) {
+               t->format == QT_FORMAT_NEMOTRON_H || t->format == QT_FORMAT_LFM3) {
         char tpl_path[4096];
         size_t tpl_bytes = 0;
         snprintf(tpl_path, sizeof tpl_path, "%s/chat_template.jinja", directory);
@@ -166,6 +166,9 @@ static int load(qt_tokenizer *t, const char *directory, char *error,
                      strstr(tpl, "render_tool_as_user") &&
                      strstr(tpl, "truncate_history_thinking if truncate_history_thinking is defined else False"))
               t->quirks |= QD_TOK_CASCADE3_TEMPLATE;
+            else if (t->format == QT_FORMAT_LFM3 &&
+                     strstr(tpl, "parse_content(messages[0][\"content\"]) | trim"))
+              t->quirks |= QD_TOK_LFM3_TRIM_TEMPLATE;
           }
           free(tpl);
         }

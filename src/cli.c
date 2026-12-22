@@ -152,9 +152,16 @@ static json_int_t config_int(const json_t *config, const char *key) {
   return json_integer_value(v);
 }
 
+// A DFlash2 draft has its settings in dflash_config or, in Liquid's, beside
+// the rest.
+static int is_draft_config(const json_t *config) {
+  return json_is_object(json_object_get(config, "dflash_config")) ||
+         json_is_integer(json_object_get(config, "selector_rank"));
+}
+
 static int is_draft(const char *dir) {
   json_t *config = load_config(dir);
-  int draft = json_is_object(json_object_get(config, "dflash_config"));
+  int draft = is_draft_config(config);
   json_decref(config);
   return draft;
 }
@@ -207,8 +214,7 @@ static void find_draft(const char *target, qd_plan_context *plan, const qd_plan_
       if (!ok)
         continue;
       json_t *draft = load_config(dir);
-      ok = json_is_object(json_object_get(draft, "dflash_config")) &&
-           config_int(draft, "hidden_size") == hidden && config_int(draft, "vocab_size") == vocab;
+      ok = is_draft_config(draft) && config_int(draft, "hidden_size") == hidden && config_int(draft, "vocab_size") == vocab;
       json_decref(draft);
       qd_plan_options o = *given;
       o.dflash_dir = dir;

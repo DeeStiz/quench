@@ -9,7 +9,7 @@ int main(void) {
   // 1. Every known family has its own row.
   const qd_arch arches[] = {QD_ARCH_QWEN4, QD_ARCH_INKLING2, QD_ARCH_NEMOTRON_H,
                             QD_ARCH_QWEN35, QD_ARCH_GEMMA4, QD_ARCH_MISTRAL5,
-                            QD_ARCH_MUSE_GLIMMER};
+                            QD_ARCH_MUSE_GLIMMER, QD_ARCH_LFM3};
   for (size_t i = 0; i < sizeof arches / sizeof *arches; ++i) {
     const qd_provider_policy *by_arch = qd_provider_policy_for_arch(arches[i]);
     assert(!qd_provider_policy_missing(arches[i]));

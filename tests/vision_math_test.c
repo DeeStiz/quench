@@ -71,8 +71,8 @@ int main(void) {
   for (size_t i = 0; i < sizeof rgba; ++i)
     rgba[i] = (uint8_t)(i * 13 + i / 11);
   float hf[PATCH], mlx[PATCH];
-  patch_row(hf, rgba, 19, 1);
-  patch_row(mlx, rgba, 19, 0);
+  qv_patch_row(hf, rgba, 19, 1);
+  qv_patch_row(mlx, rgba, 19, 0);
   for (int i = 0; i < 256; ++i)
     for (int c = 0; c < 3; ++c)
       for (int t = 0; t < 2; ++t) {

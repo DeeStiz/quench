@@ -307,7 +307,7 @@ int main(int argc, char **argv) {
     printf(", \"copy_gram\": %u, \"copy_blocks\": %u, \"copy_proposed\": %u, "
            "\"copy_accepted\": %u",
            o.copy_gram, r.copy[0], r.copy[1], r.copy[2]);
-  if (has_draft && !copy_only && arch != QD_ARCH_MUSE_GLIMMER)
+  if (has_draft && !copy_only && (qd_capabilities(arch) & QD_CAP_MTP))
     printf("}, \"draft_vocab_limit\": %u, ",
            o.vocab_limit ? o.vocab_limit : 248320);
   else if (has_draft)

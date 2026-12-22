@@ -74,6 +74,9 @@ int main(void) {
   assert(detect("{\"model_type\":\"gemma4_text\"}") == QD_ARCH_GEMMA4);
   assert(detect("{\"model_type\":\"muse_glimmer\",\"text_config\":{\"model_type\":\"muse_glimmer_text\"}}") == QD_ARCH_MUSE_GLIMMER);
   assert(detect("{\"model_type\":\"muse_glimmer_text\"}") == QD_ARCH_MUSE_GLIMMER);
+  assert(detect("{\"model_type\":\"lfm3_vl\",\"text_config\":{\"model_type\":\"lfm3\"}}") == QD_ARCH_LFM3);
+  assert(detect("{\"model_type\":\"lfm3\"}") == QD_ARCH_UNKNOWN);
+  assert(detect("{\"model_type\":\"lfm3_dflash2_draft\"}") == QD_ARCH_UNKNOWN);
   // Mistral consolidated checkpoints are matched from params.json, by the
   // model_type vLLM derives (a hybrid pattern with a gdp block).
   assert(detect_params("{\"hybrid_layer_pattern\":\"M-*E\",\"gdp\":{\"n_heads\":24},"

@@ -194,6 +194,19 @@ tests/muse_glimmer_config_test.c
 tools/glimmer_compare.py
 tests/glimmer_compare_test.py
 mk/muse_glimmer.mk
+# LFM3: config reader, graph builder, memory plan and chat.
+src/affine_quantize.c
+src/affine_quantize.h
+src/lfm3_config.c
+src/lfm3_config.h
+src/lfm3_graph.c
+src/lfm3_graph.h
+src/lfm3_draft.c
+src/lfm3_draft.h
+src/plan_lfm3.c
+src/chat_lfm3.c
+tests/lfm3_config_test.c
+mk/lfm3.mk
 # Modular runtime headers, manifest lint, and newly wired portable C unit suites.
 src/stage_device.h
 src/graph_ir.h

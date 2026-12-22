@@ -136,20 +136,28 @@ kernel void q35_add_rmsnorm(device const B *x, device const B *r,
 // mx.fast.rope(traditional=False) on the first `rot` channels of each head:
 // x1 = x[i], x2 = x[i + rot/2], theta = pos * base^(-2i/rot);
 // x1' = x1 cos - x2 sin, x2' = x1 sin + x2 cos. pos = pos0 + row.
-// p: heads, head_stride, row_stride, rot, pos0, log2(base) bits.
-// Grid (heads, rows, 1), width rot / 2.
+// p: heads, head_stride, row_stride, rot, pos0, log2(base) bits, span, pairs.
+// A nonzero span takes the frequencies and the pair distance of a head of
+// that width, x2 = x[i + span/2] and theta = pos * base^(-2i/span), and still
+// rotates only rot channels. pairs rotates adjacent channels, x1 = x[2i] and
+// x2 = x[2i + 1]. Grid (heads, rows, 1), width rot / 2.
 kernel void q35_rope(device B *x, Q35_P, Q35_GROUP, Q35_TID) {
   uint half_rot = p[3] / 2u;
   if (tid >= half_rot)
     return;
   device B *h = x + ulong(g.y) * p[2] + ulong(g.x) * p[1];
   float pos = float(p[4] + g.y);
-  float inv_freq = exp2(-(float(tid) / float(half_rot)) * as_type<float>(p[5]));
+  uint gap = p[6] ? p[6] / 2u : half_rot;
+  float inv_freq = exp2(-(float(tid) / float(gap)) * as_type<float>(p[5]));
+  if (p[7]) { // adjacent channels
+    h += tid;
+    gap = 1u;
+  }
   float theta = pos * inv_freq;
   float c = cos(theta), s = sin(theta);
-  float x1 = float(h[tid]), x2 = float(h[tid + half_rot]);
+  float x1 = float(h[tid]), x2 = float(h[tid + gap]);
   h[tid] = B(x1 * c - x2 * s);
-  h[tid + half_rot] = B(x1 * s + x2 * c);
+  h[tid + gap] = B(x1 * s + x2 * c);
 }
 
 // The image connector validates 64 rotary dimensions and [11,11,10] interleaving.
@@ -402,14 +410,15 @@ kernel void q35_attention_q4(device const B *q, device const uchar *k_cache,
 
 // ---- Output gate --------------------------------------------------------------
 // y[r, c] = bf16(a[r, c] * bf16(sigmoid(gate[r * g_row + (c / D) * g_head +
-// g_off + c % D]))) for c < width. p: width, D, g_row, g_head, g_off.
+// g_off + c % D]))) for c < width. p: width, D, g_row, g_head, g_off, scalar.
+// scalar drops the c % D: one gate value for each head.
 // Grid ((width + 255) / 256, rows, 1), width 256.
 kernel void q35_gate_mul(device const B *a, device const B *gate, device B *y,
                          Q35_P, Q35_GROUP, Q35_TID) {
   uint W = p[0], D = p[1], c = g.x * 256u + tid;
   if (c >= W)
     return;
-  float gv = float(gate[ulong(g.y) * p[2] + (c / D) * p[3] + p[4] + c % D]);
+  float gv = float(gate[ulong(g.y) * p[2] + (c / D) * p[3] + p[4] + (p[5] ? 0u : c % D)]);
   ulong i = ulong(g.y) * W + c;
   y[i] = B(float(a[i]) * q35_bf(q35_sigmoid(gv)));
 }
