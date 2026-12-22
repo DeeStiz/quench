@@ -59,7 +59,7 @@ Each prompt is a made-up ledger, a request to write its last entries again and t
 
 A length that does not fit the Mac's memory is left out, and so is one that would run past the time limit. The report says which and why. An error in one length does not stop the others, and Ctrl-C still prints the report.
 
-The report names the chip, macOS, Quench and the model. It has no user name, computer name, serial number or file path, and Quench sends it nowhere.
+The report names the chip, macOS, Quench and the model. Two reports with the same fingerprint measured the same model files. The report has no user name, computer name, serial number or file path, and Quench sends it nowhere.
 
 | Option | Meaning |
 | --- | --- |
