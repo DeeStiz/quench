@@ -86,7 +86,13 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 	$(CC) $(CPPFLAGS) $(STRICT) $(JSON_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
-$(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o: VERSION
+# A new version or commit rebuilds only the objects that name it.
+VERSION_OBJECTS := $(addprefix $(OBJ)/src/,inspect.o bench.o generate_main.o server_main.o tune_main.o decision_main.o)
+VERSION_STAMP := $(OBJ)/version-$(QUENCH_VERSION)-$(QUENCH_GIT_SHA)
+$(VERSION_OBJECTS): $(VERSION_STAMP)
+$(VERSION_STAMP): | $(OBJ)/src
+	rm -f $(OBJ)/version-*
+	touch $@
 
 build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/cli.o $(OBJ)/src/gguf.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)

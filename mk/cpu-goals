@@ -110,6 +110,7 @@ version-test
 release
 turn-state-test
 cli-test
+bench-test
 options-doc-test
 shader-version-test
 lfm3-config-test

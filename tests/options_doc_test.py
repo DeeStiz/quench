@@ -48,6 +48,9 @@ TOOLS = {
         lambda: set(re.findall(rf'"({OPTION})"', function("src/cli.c", "serve_main")))
         - {"--model-name", "--no-dspark", "--chunk", "--kv-cache"} | {"--port"},
         lambda: function("src/cli.c", "serve_usage"), "docs/commands.md"),
+    "quench bench": (
+        lambda: parsed("src/bench.c"),
+        lambda: function("src/bench.c", "bench_usage"), "docs/commands.md"),
     "quench check": (
         lambda: parsed("src/check.c"),
         lambda: function("src/check.c", "usage"), "docs/memory-planning.md"),

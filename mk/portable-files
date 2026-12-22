@@ -297,6 +297,12 @@ tests/turn_state_test.c
 mk/turn_state.mk
 src/cli.c
 src/cli.h
+src/bench.c
+src/bench.h
+src/bench_host.h
+src/bench_host_portable.c
+mk/bench.mk
+tests/bench_test.py
 src/server_favicon.h
 src/server_help.c
 src/server_main.c

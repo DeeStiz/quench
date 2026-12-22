@@ -1,0 +1,223 @@
+"""quench bench against a stub generator and a byte tokenizer (no GPU, no model).
+
+Usage: python tests/bench_test.py build/quench
+
+build/quench is copied beside a Python script named quench-generate, which goes
+on with the answer in the prompt as a model would, or misbehaves as told.
+"""
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from qwen4_tokenizer_json_test import write_model
+
+QUENCH = Path(sys.argv.pop(1)).resolve()
+
+STUB = '''#!%s
+import json, os, signal, sys, time
+args = sys.argv[1:]
+prompt = json.load(sys.stdin)
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write(json.dumps({"args": args, "prompt": prompt, "pid": os.getpid()}) + "\\n")
+mode, only = (os.environ.get("STUB_MODE", "") + ":").split(":")[:2]
+if only and len(prompt) != int(only):
+    mode = ""
+if mode == "hang":
+    time.sleep(60)
+if mode == "crash":
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+tail = prompt[-40:]
+at = next(i for i in range(len(prompt)) if prompt[i:i + 40] == tail) + 40
+reply = prompt[at:at + 128]
+if mode == "wrong":
+    reply[16] += 1
+beside = os.path.join(os.path.dirname(sys.argv[0]), "stages.metallib")
+library = args[args.index("--metallib") + 1] if "--metallib" in args else beside
+for n in range(int(args[args.index("--repeat") + 1])):
+    if mode == "fail" and n == 1:
+        sys.exit("a warning\\nquench-generate: cannot read %%s/x.bin or %%s: '/Volumes/My Disk/it/y.bin' and /Volumes/My Disk/z.bin: I/O error" %% (args[0], library))
+    speed = 100 if mode == "slow" else 10000
+    print(json.dumps({"generated_ids": reply, "prompt_ids": len(prompt), "chunk": min(2048, len(prompt)),
+                      "kv_cache": "bf16", "first_id_s": len(prompt) / speed * (1 + n / 10),
+                      "decode_tokens_s": 50.0 + n, "metal_allocated_bytes": 3 << 30,
+                      "peak_process_bytes": 1 << 30, "thermal": [0, n], "shader_library": library}), flush=True)
+''' % sys.executable
+
+
+SPECIAL = {260: "<|im_start|>", 261: "<think>", 262: "</think>", 263: "<|endoftext|>"}
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.bin, self.models, self.log = self.root / "bin", self.root / "models", self.root / "log"
+        self.bin.mkdir()
+        shutil.copy2(QUENCH, self.bin / "quench")
+        (self.bin / "quench-generate").write_text(STUB)
+        (self.bin / "quench-generate").chmod(0o755)
+        (self.bin / "stages.metallib").write_bytes(b"shaders")
+        self.add_model(self.models / "publisher/tiny")
+        self.env = dict(os.environ, QUENCH_MODELS=str(self.models), STUB_LOG=str(self.log),
+                        TMPDIR=str(self.root), HOME=str(self.root))
+
+    def add_model(self, folder, **config):
+        write_model(folder, "qwen3_5")
+        tokenizer = json.loads((folder / "tokenizer.json").read_text())
+        tokenizer["added_tokens"] += [{"id": i, "content": name, "special": True}
+                                      for i, name in SPECIAL.items()]
+        (folder / "tokenizer.json").write_text(json.dumps(tokenizer))
+        config = {"model_type": "qwen3_5", "quantization": {"bits": 4, "group_size": 64, "mode": "affine",
+                                                            "lm_head": {"bits": 8}}, **config}
+        (folder / "config.json").write_text(json.dumps(config))
+
+    def bench(self, *args, status=0, mode="", **env):
+        r = subprocess.run([self.bin / "quench", "bench", *args], capture_output=True, text=True,
+                           env=dict(self.env, STUB_MODE=mode, **env), timeout=60)
+        self.assertEqual(r.returncode, status, r.stdout + r.stderr)
+        for secret in (str(self.root), getpass.getuser(), socket.gethostname()):
+            if len(secret) > 3 and secret != "root":
+                self.assertNotIn(secret, r.stdout)
+        return r
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def row(self, report, length):
+        return next(line for line in report.splitlines() if line.split()[:1] == [length])
+
+    def test_report(self):
+        report = self.bench("publisher/tiny").stdout
+        self.assertTrue(report.startswith("```\nQuench "), report)
+        self.assertTrue(report.endswith("```\n"), report)
+        self.assertIn("Model: publisher/tiny (Qwen3.5, 4-bit mixed, 0.0 GB)\n", report)
+        self.assertIn(f"Shaders: Metal 4.0 library, SHA-256 {hashlib.sha256(b'shaders').hexdigest()[:12]}\n", report)
+        self.assertIn("Settings: BF16 context, no draft model, 128-token replies, median of 3 rounds\n", report)
+        # The middle of three rounds: 1.1 times the prompt's length / 10,000, and 51 tokens a second.
+        for length, first in (("512", "0.056"), ("2,048", "0.225"), ("8,192", "0.901"), ("32,768", "3.604")):
+            self.assertEqual(self.row(report, length).split(),
+                             [length, first, "s", "9,091", "51.0", "3.00", "GiB", "as", "expected"])
+        self.assertIn("Rounds differ by up to 18.2% (first token) and 3.9% (reply)\n", report)
+        self.assertIn("Thermal state: nominal at the start, serious at worst", report)
+        calls = self.calls()
+        self.assertEqual([len(c["prompt"]) for c in calls], [512, 2048, 8192, 32768])
+        self.assertEqual(calls[0]["args"][1:], ["--ids-stdin", "--tokens", "128", "--mtp", "0", "--repeat", "3"])
+
+    def test_prompt_holds_the_answer(self):
+        self.bench("publisher/tiny", "--lengths", "3000,700", "--rounds", "1")
+        names = {**SPECIAL, 258: "<|im_end|>"}
+        prompts = ["".join(names.get(i) or chr(i) for i in c["prompt"]) for c in self.calls()]
+        self.assertEqual([len(c["prompt"]) for c in self.calls()], [700, 3000])
+        for text in prompts:
+            user, answer = text.split("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            self.assertTrue(user.startswith("<|im_start|>user\nHere is a delivery ledger.\n\n1. On "), user[:80])
+            first, last = map(int, re.search(r"\nWrite out entries (\d+) to (\d+) again, exactly as above\.$", user).groups())
+            entries = re.findall(r"^\d+\. .*\n", user, re.M)
+            self.assertEqual(len(entries), last)
+            source = "".join(entries[first - 1:])
+            self.assertTrue(source.startswith(answer), answer)
+            self.assertGreaterEqual(len(answer), 40)
+            self.assertGreaterEqual(len(source) - len(answer), 128)
+
+    def test_json(self):
+        library = self.root / "metal41/stages.metallib"
+        library.parent.mkdir()
+        library.write_bytes(b"newer")
+        r = self.bench("publisher/tiny", "--json", "--lengths", "512", "--rounds", "2", "--metallib",
+                       str(library), "--kv-cache", "bf16")
+        report = json.loads(r.stdout)
+        self.assertEqual(report["model"], {"name": "publisher/tiny", "family": "Qwen3.5",
+                                           "format": "4-bit mixed", "bytes": report["model"]["bytes"]})
+        self.assertEqual(report["shaders"], {"library": "Metal 4.1",
+                                             "sha256_start": hashlib.sha256(b"newer").hexdigest()[:12]})
+        self.assertIs(report["output_as_expected"], True)
+        (one,) = report["lengths"]
+        self.assertEqual((one["status"], one["matching_reply_tokens"], len(one["rounds"])), ("ran", 128, 2))
+        self.assertAlmostEqual(one["first_token_s"], 0.05376)
+        self.assertEqual(report["thermal"], {"start": "nominal", "worst": "fair"})
+        self.assertEqual(self.calls()[0]["args"][8:], ["--kv-cache", "bf16", "--metallib", str(library)])
+
+    def test_switches(self):
+        env = dict(QUENCH_QWEN35_PREFILL="matrix", QUENCH_API_KEY="key-1234", QUENCH_COREAI_CACHE="/x/cache")
+        args = ("publisher/tiny", "--lengths", "512", "--rounds", "1")
+        text = self.bench(*args, **env).stdout
+        self.assertIn("replies, median of 1 round, QUENCH_QWEN35_PREFILL=matrix\n", text)
+        report = self.bench(*args, "--json", **env).stdout
+        self.assertEqual(json.loads(report)["settings"]["switches"], {"QUENCH_QWEN35_PREFILL": "matrix"})
+        for hidden in ("key-1234", "cache"):
+            self.assertNotIn(hidden, text)
+            self.assertNotIn(hidden, report.replace("kv_cache", ""))
+
+    def test_wrong_output(self):
+        report = self.bench("publisher/tiny", mode="wrong:2048", status=1).stdout
+        self.assertIn("wrong from token 17", self.row(report, "2,048"))
+        self.assertIn("as expected", self.row(report, "8,192"))
+
+    def test_failure_keeps_the_rest_and_hides_paths(self):
+        r = self.bench("publisher/tiny", mode="fail:2048", status=1)
+        row = self.row(r.stdout, "2,048")
+        self.assertTrue(row.endswith("as expected (1 round), then failed: quench-generate: cannot read "
+                                     "publisher/tiny/x.bin or stages.metallib: 'y.bin' and z.bin: I/O error"), row)
+        self.assertIn("as expected", self.row(r.stdout, "8,192"))
+        report = self.bench("publisher/tiny", mode="crash:512", status=1).stdout
+        self.assertIn("failed: quench-generate ended with signal 15", self.row(report, "512"))
+        (self.bin / "quench-generate").unlink()
+        report = self.bench("publisher/tiny", "--lengths", "512", status=1).stdout
+        self.assertIn("failed: cannot start quench-generate: No such file", self.row(report, "512"))
+
+    def test_time_limit(self):
+        report = self.bench("publisher/tiny", "--minutes", "1", mode="slow").stdout
+        self.assertIn("(2 rounds)", self.row(report, "2,048"))
+        self.assertRegex(self.row(report, "8,192"), r"not run: would take too long; add --minutes [5-9]$")
+        self.assertRegex(self.row(report, "32,768"), r"not run: would take too long; add --minutes 2\d$")
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_interrupt_still_reports(self):
+        p = subprocess.Popen([self.bin / "quench", "bench", "publisher/tiny"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=dict(self.env, STUB_MODE="hang:2048"))
+        for _ in range(400):
+            if self.log.exists() and self.log.read_text().count("\n") == 2:
+                break
+            time.sleep(0.05)
+        p.send_signal(signal.SIGINT)
+        report, _ = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("as expected", self.row(report, "512"))
+        self.assertIn("failed: stopped early", self.row(report, "2,048"))
+        self.assertIn("not run: stopped early", self.row(report, "32,768"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(self.calls()[1]["pid"], 0)
+
+    def test_model_names(self):
+        cached = self.root / "hub/models--someone--tiny-model/snapshots/0123abcd"
+        self.add_model(cached)
+        self.add_model(self.root / "plain", quantization=None, dtype="bfloat16")
+        for given, line in ((cached, "Model: someone/tiny-model (Qwen3.5, 4-bit mixed,"),
+                            (self.root / "plain", "Model: plain (Qwen3.5, bfloat16,")):
+            self.assertIn(line, self.bench(str(given) + "/", "--lengths", "512", "--rounds", "1").stdout)
+
+    def test_usage(self):
+        self.assertIn("usage: quench bench", self.bench("--help").stdout)
+        for bad in ([], ["publisher/tiny", "--lengths", "64"], ["publisher/tiny", "--lengths", "512,x"],
+                    ["publisher/tiny", "--lengths", "131073"], ["publisher/tiny", "--rounds", "0"],
+                    ["publisher/tiny", "--kv-cache", "fp8"], ["publisher/tiny", "extra"]):
+            with self.subTest(args=bad):
+                self.assertIn("usage: quench bench", self.bench(*bad, status=2).stderr)
+        self.assertIn("  publisher/tiny\n", self.bench("absent", status=1).stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
