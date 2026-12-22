@@ -2,7 +2,8 @@
 # The inner Make and unconfigured hosts use the ordinary dependency graph.
 ifneq ($(and $(wildcard $(HOME)/.config/build-router/quench),$(if $(QUENCH_ROUTED),,yes)),)
 requested := $(or $(MAKECMDGOALS),all)
-export QUENCH_GOALS := $(requested)
+# A worker's copy lacks most guides, so their links are checked on this side.
+export QUENCH_GOALS := $(requested) $(if $(filter portable-test,$(requested)),docs-link-test)
 export MODEL
 .PHONY: $(requested) route-quench
 $(requested): route-quench
@@ -104,8 +105,11 @@ build/bind_layout_test: $(OBJ)/tests/bind_layout_test.o $(OBJ)/src/bind_layout.o
 bind-layout-test: build/bind_layout_test
 	build/bind_layout_test
 
-.PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test repo-hygiene-test docs-link-test
-portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test gguf-test dense-gqa-config-test dense-gqa-graph-test
+.PHONY: portable-test accuracy-test reasoning-bench-test manifest-lint-test repo-hygiene-test docs-tables-test docs-link-test
+portable-test: test loop-test accuracy-test reasoning-bench-test verify-width-test manifest-lint-test repo-hygiene-test docs-tables-test gguf-test dense-gqa-config-test dense-gqa-graph-test
+ifneq ($(wildcard docs/README.md),)
+portable-test: docs-link-test
+endif
 accuracy-test:
 	$(PYTHON) tests/check_accuracy_test.py
 
@@ -114,6 +118,9 @@ manifest-lint-test:
 
 repo-hygiene-test:
 	$(PYTHON) tests/repo_hygiene_test.py
+
+docs-tables-test:
+	$(PYTHON) tests/docs_tables_test.py
 
 docs-link-test:
 	$(PYTHON) tests/docs_link_test.py

@@ -46,7 +46,7 @@ Quench uses three verification tiers (see [tests/README.md](tests/README.md)):
    bash scripts/check.sh
    ```
 
-   This compiles and runs the portable C unit tests, graph/planner checks, manifest lint (`tests/manifest_lint_test.py`), repo hygiene check (`tests/repo_hygiene_test.py`), and Python tooling self-tests. Run `make docs-link-test` whenever you edit Markdown files to catch broken relative links, anchors, or missing entries in [docs/README.md](docs/README.md).
+   This compiles and runs the portable C unit tests, graph/planner checks, manifest lint (`tests/manifest_lint_test.py`), repo hygiene check (`tests/repo_hygiene_test.py`), docs checks (`tests/docs_link_test.py`, `tests/docs_tables_test.py`), and Python tooling self-tests. After editing only Markdown, `make docs-link-test docs-tables-test` is enough.
 
 2. **Local CPU checks** (`mk/cpu-goals`):
 
@@ -67,7 +67,12 @@ Note that this repository does not use GitHub Actions CI. Run the applicable che
 - **Adding a model or export.** Follow the checklist in [docs/adding-a-model.md](docs/adding-a-model.md) so the family registry (`src/model_family.c`), adapter, chat parser, tokenizer, provider policy, memory planner, and tests stay in sync. Verify with `make model-family-test`.
 - **Correctness first.** Preserve exact token and state semantics, including rollback, prefix reuse, parking, and token-plus-history PLE lookup. Do not generalize parity or performance claims beyond the tested model, quantization, and hardware.
 - **Options.** Name every new command-line option in the tool's `--help` and its guide. `make options-doc-test` fails otherwise.
-- **Docs.** Keep living guides accurate when behavior changes, add new guides to [docs/README.md](docs/README.md), and run `make docs-link-test`.
+- **Docs.** Update the guide in the same change as the behavior, and keep each fact in one place:
+  - Model families: `src/model_family.c` and [`docs/data/families.toml`](docs/data/families.toml). Headline speeds: [`docs/data/speed.toml`](docs/data/speed.toml). After changing either, run `python3.15 tools/docs_tables.py` to rewrite the tables in the README, AGENTS.md and docs/runtime.md.
+  - Open work: [Next](docs/current-status.md#next).
+  - What was tried, kept or dropped: [docs/experiments.md](docs/experiments.md).
+  - List new guides in [docs/README.md](docs/README.md).
+  - Link merge commits instead of pull requests. Pull request numbers started again at 1 when the repository became public.
 
 ## Benchmarks
 

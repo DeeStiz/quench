@@ -10,18 +10,39 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 
 ### Chat / LLM adapters
 
+What each family supports, as registered in [`src/model_family.c`](../src/model_family.c):
+
+<!-- begin families: written by tools/docs_tables.py from src/model_family.c and docs/data/families.toml -->
+
+Every family has chat, tools, prefix reuse and parking.
+
+| Family | `model_type` | Input | Drafting | KV cache | Also |
+| --- | --- | --- | --- | --- | --- |
+| [Qwen4](qwen4.md) | `qwen4_moe`, `qwen4_moe_text` | text, images | MTP, DFlash2 (3–8 rows), copied drafts | BF16, NVFP4 | — |
+| [Inkling-2](runtime.md#running-a-model) | `inkling2_loop`, `inkling2_loop_text` | text | DSpark, copied drafts | BF16, NVFP4 | — |
+| [Nemotron-H](runtime.md#running-a-model) | `nemotron_h` | text | copied drafts | BF16, NVFP4 | repetition penalty |
+| [Qwen3.5](server-api.md#qwen35-text-chat) | `qwen3_5`, `qwen3_5_text` | text, images | copied drafts | BF16, NVFP4 | repetition penalty, `--loop-depth` |
+| [Gemma 4](google-models.md) | `gemma4_unified`, `gemma4`, `gemma4_text` | text, images, audio, video | copied drafts | BF16 | repetition penalty |
+| [Mistral 5 NemoChonk](nemochonk.md) | `mistral_large5` | text | copied drafts | BF16 | — |
+| [Muse Glimmer 1.5](muse-glimmer.md) | `muse_glimmer`, `muse_glimmer_text` | text | DFlash2 (2–16 rows) | BF16 | repetition penalty |
+| [LFM3](lfm3.md) | `lfm3_vl` | text, images | DFlash2 (2–16 rows), copied drafts | BF16 | repetition penalty |
+
+<!-- end families -->
+
+Checkpoints we have run, and what differs from the family above:
+
 | Adapter | Example checkpoints | Fixed IDs | Chat & modalities | State and drafting |
 | --- | --- | --- | --- | --- |
-| [Qwen4 oQ4](qwen4.md) | `Qwen4-35B-A3B-abliterated-oQ4-mtp`, [Swift oQ4e](swift-qwen4.md) | Greedy | Sampled or greedy, tools, [inline images](server-lanes.md#image-input) | MTP or external DFlash2, copies, prefix reuse, [shared parked pages](native-engine.md#parked-qwen4-pages) and save points; BF16 or NVFP4 KV |
+| [Qwen4 oQ4](qwen4.md) | `Qwen4-35B-A3B-abliterated-oQ4-mtp`, [Swift oQ4e](swift-qwen4.md) | Greedy | Sampled or greedy, [inline images](server-lanes.md#image-input) | [Shared parked pages](native-engine.md#parked-qwen4-pages) and save points |
 | [Qwen4 mlx-lm text](qwen4.md#mlx-lm-text-exports) | `Qwen4-35B-A3B-4bit-text` | Greedy | Text only | Plain decoding by default, no MTP head. Tested with BF16 KV. |
 | [Qwen4 oQh v2](trellis.md) | `Qwen4-35B-A3B-oQ3h-mtp`, `Qwen4-35B-A3B-oQ4h-mtp` | Greedy | Text and tools tested | Mixed trellis and affine projections, SSD-backed n-grams, MTP or external DFlash2; tested with BF16 KV |
-| Inkling-2-Loop | `Inkling-2-Mini-MLX-4bit` | Greedy | Sampled or greedy, tools | Copies, optional DSpark sidecar, prefix reuse and parking; BF16 or NVFP4 KV |
-| Nemotron-H | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit`, `Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit` | Greedy | Sampled or greedy, tools (Cascade-3 template parity [#308](https://github.com/DeeStiz/quench/commit/2ec44fa4fef43aa5f1ef833d5a5ddf591b8521cc); live `enable_thinking: true` tool call verified) | Live prefixes, prompt snapshots and bounded parking, [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) with BF16 KV; BF16 or NVFP4 KV |
-| [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Plain `0.8B`/`4B` 4-bit, `Qwen3.8-27B-4bit`, [Sandflow Dust 9B](server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](sabi.md) | Greedy, ACE or Sabi LoopRes | Text including Sabi, [inline images](server-lanes.md#image-input) on plain checkpoints (`0.8B`/`4B`, `Qwen3.8-27B-4bit` after [#309](https://github.com/DeeStiz/quench/commit/646f1a2231fbf4f32d8e5983366d312810f75e9c)) and Dust 9B, function tools except on Dust, no ACE sidecars | BF16 KV, BF16 and [packed MLX affine weights](server-api.md#qwen35-text-chat), restricted heads and hidden taps; [live reuse and parking](server-api.md#qwen35-conversation-reuse), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) on text requests |
-| [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on, tools](nemochonk.md#chat-server); text only | BF16 KV, [exact reuse at prompt checkpoint](nemochonk.md#prefix-reuse), [host-RAM parking](nemochonk.md#parking); [copied drafts](copy-drafts.md#hybrid-recurrent-adapters), no MTP. Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
-| [Gemma 4](google-models.md) | `gemma-4-12B-it-4bit`, `gemma-4-26b-a4b-it-4bit`; `gemma-4-31b-it-4bit` config/kernel-tested only | Greedy, optional copy drafts | Text, thinking, sampling, tools, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | BF16 KV with local rings and GQA-grouped global/sliding decode. Live text prefix reuse, bounded host-RAM parking, repetition-loop guard, 8-token copy drafts by default in server |
+| Inkling-2 | `Inkling-2-Mini-MLX-4bit` | Greedy | Sampled or greedy | The DSpark sidecar is optional |
+| Nemotron-H | `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit`, `Nemotron-Labs-Cascade-3-30B-A3B-MLX-4bit` | Greedy | Sampled or greedy (Cascade-3 template parity [#308](https://github.com/DeeStiz/quench/commit/2ec44fa4fef43aa5f1ef833d5a5ddf591b8521cc); live `enable_thinking: true` tool call verified) | Prompt snapshots; [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) need BF16 KV |
+| [Qwen3.5](ace-music.md#synthetic-qwen35-parity-gates) | Plain `0.8B`/`4B` 4-bit, `Qwen3.8-27B-4bit`, [Sandflow Dust 9B](server-api.md#sandflow-dust-9b), [Sabi-Noema 1.5 LoopRes](sabi.md) | Greedy, ACE or Sabi LoopRes | Text including Sabi, [inline images](server-lanes.md#image-input) on plain checkpoints (`0.8B`/`4B`, `Qwen3.8-27B-4bit` after [#309](https://github.com/DeeStiz/quench/commit/646f1a2231fbf4f32d8e5983366d312810f75e9c)) and Dust 9B, function tools except on Dust, no ACE sidecars | BF16 and [packed MLX affine weights](server-api.md#qwen35-text-chat), restricted heads and hidden taps; [conversation reuse](server-api.md#qwen35-conversation-reuse), [copied drafts](copy-drafts.md#hybrid-recurrent-adapters) on text requests |
+| [Mistral 5 NemoChonk](nemochonk.md#engine) | Converted KS-33mg (`tools/nemochonk_convert.py`) | Greedy (converted checkpoint only) | [Sampled or greedy, reasoning always on](nemochonk.md#chat-server) | [Exact reuse at prompt checkpoint](nemochonk.md#prefix-reuse), [host-RAM parking](nemochonk.md#parking); [copied drafts](copy-drafts.md#hybrid-recurrent-adapters), no MTP. Logits gated against Quench's CPU oracle below 2,048 positions and 3,584–3,711 (sparse attention) |
+| [Gemma 4](google-models.md) | `gemma-4-12B-it-4bit`, `gemma-4-26b-a4b-it-4bit`; `gemma-4-31b-it-4bit` config/kernel-tested only | Greedy, optional copy drafts | Sampled or greedy, thinking, [Unified media (12B) or ViT inline images (26B-A4B / 31B)](google-models.md#media-inputs) | Local rings and GQA-grouped global/sliding decode, repetition-loop guard, 8-token copied drafts by default in the server |
 | [Muse Glimmer 1.5](muse-glimmer.md) | `meta-models/Muse-Glimmer-1.5-30B-INT4` | Greedy | Sampled or greedy, thinking (always on), ATEM tools; text only (vision unmapped) | Native `fractional_q4` gs=256 zero-copy weights, BF16 activations and BF16 KV with 2,048-position sliding windows, exact retries and [bounded parking](muse-glimmer.md#conversation-reuse). Optional [DFlash-2](muse-glimmer.md#native-dflash-2). [Sampled OpenCode comparisons](muse-glimmer-engines.md) |
-| [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, tools, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, BF16 KV with 256-position windows and convolution rings, live reuse and parking, copied drafts, optional [DFlash2](lfm3.md#how-quench-runs-it) |
+| [LFM3-VL](lfm3.md) | `LFM3-VL-2B-MLX-4bit`, `LFM3-VL-2B` | Greedy | Sampled or greedy, thinking, [inline images](server-lanes.md#image-input) | BF16 or MLX affine weights, 256-position windows and convolution rings, optional [DFlash2](lfm3.md#how-quench-runs-it) |
 
 *Not yet runnable (pure-C23 foundations only, unregistered in `src/model_family.c`):* GGUF v2/v3 header reader and `quench inspect` (`src/gguf.{h,c}`, [#303](https://github.com/DeeStiz/quench/commit/f0bc5abc6bf28246f91978c452594c221b7e64ad)), plus `qwen3`/`llama` dense-GQA config/manifest validator and Metal-free graph builder (`src/dense_gqa.{h,c}`, `src/dense_gqa_graph.{h,c}`, [#307](https://github.com/DeeStiz/quench/commit/e5f9a0d8f656ff1179320cf4238ade79f44db571)/[#310](https://github.com/DeeStiz/quench/commit/72657b92792119d8034f27f76acf266f7a38dc72)). See [roadmap-models.md](roadmap-models.md) for specs including mixed-bit `oQ4e`/`oQ3e`, `gpt_oss` 20B, Laya and DeepSeek-V4.1.
 
@@ -39,7 +60,9 @@ For generation, [`quench-generate`](fixed-token-generation.md) and [`quench-serv
 | Speech (standalone) | [Fish Speech S2 Pro & Fish Realtime1-Mini-Thinker](speech.md) | `build/quench-speech` only | Optional ONNX (S2 Pro, CPU) or native Realtime1-Mini-Thinker (CPU default, `--metal` exclusive GPU window) |
 | Music (standalone) | [ACE-Music-V1-Flash](ace-music.md) | `build/quench-music`, `build/quench-dit`, `build/quench-decode` | Metal 4 shared stage session (`--fast-dit` and `--fast-decoder` opt-in); no server endpoint |
 
-Qwen4, Inkling-2 and Nemotron-H have BF16 and NVFP4 KV paths. Qwen3.5 has an opt-in NVFP4 path for head_dim 256 that saves memory but not decode time ([experiment](experiments.md#december-20-2026-qwen35-nvfp4-kv-and-decode-after-many-row-prefill)). The server applies it only to a Qwen3.5 primary or a named alternate. Gemma 4, NemoChonk and Muse Glimmer 1.5 reject NVFP4. Gemma 4, Nemotron-H, Qwen3.5 and NemoChonk support copies only. [ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
+Qwen3.5's NVFP4 KV path is opt-in, needs head_dim 256 and saves memory but not decode time ([experiment](experiments.md#december-20-2026-qwen35-nvfp4-kv-and-decode-after-many-row-prefill)). The server applies it only to a Qwen3.5 primary or a named alternate.
+
+[ACE-Music](ace-music.md) combines the LM, DiT and decoder on one stage device through `src/stage_session.c`. A session shares resources inside a process. The chat server switches engines instead.
 
 For [Qwen4 DFlash2](../src/dflash.c), set an integer `mask_token_id` in the vocabulary and five distinct `target_layer_ids` from 0 through 38. Each identifies a layer output captured on entry to the next layer. [DSpark](../src/dspark.c) uses the target adapter’s visit numbers instead. Inkling allows the final state after the last visit (48 on the Mini checkpoint). Local attention layer IDs index the draft layers starting at zero. Run `make draft-config-test` for both parsers without a GPU or model.
 
@@ -57,40 +80,32 @@ Every LLM provider uses the same layered layout: table-driven server policy, per
 ┌──────────────────▼──────────────────┐   ┌──────────────────────────▼──────────┐
 │          provider_policy.c          │   │               chat.c                │
 │  Table-driven defaults, capabilities│   │  qc_chat_ops vtable, JSON helpers,  │
-│  & validation, keyed by family      │   │  reasoning & token loop guards      │
+│  & validation, keyed by family      │   │  reasoning & token loop guards,     │
+│                                     │   │  one chat_<family>.c per family     │
 └─────────────────────────────────────┘   └──────────────────────────┬──────────┘
                                                                      │
-  ┌─────────────┬──────────────┬─────────────┬─────────────┬─────────┴───┬──────────────┬───────────────┐
-  ▼             ▼              ▼             ▼             ▼             ▼              ▼               │
-chat_qwen4  chat_inkling2  chat_nemotron  chat_qwen35  chat_gemma4  chat_mistral5  chat_muse_glimmer    │
-  └─────────────┴──────────────┴─────────────┴─────────────┴─────────────┴──────────────┬───────────────┘
-                                       │                                                │
-┌──────────────────────────────────┐   │   ┌─────────────────────────────────────────┐  │
-│        vision_adapter.c          │   │   │              tokenizer.c                │  │
-│  Qwen4 / 3.5: vision.c           │   │   │  Core tables, Unicode/NFC, tiktoken     │  │
-│  Gemma 12B:   gemma_project.c    │   │   │  tokenizer_hf.c (ByteLevel, Gemma BPE)  │  │
-│  Gemma 26B+:  gemma4_vit.c       │   │   │  tokenizer_tekken.c (Mistral tekken)    │  │
-└────────────────┬─────────────────┘   │   └─────────────────────────────────────────┘  │
-                 │                     │
-┌────────────────▼─────────────────────▼────────────────────────────────────────────────┐
-│                         Shared Core Runtime  (Makefile)                               │
-│  adapter.c · stage_device.m · decode_graph.c · checkpoint.c · checkpoint_bind.c       │
-│  model_plan.c · bind_layout.c · scratch_pool.c · stage_session.c · logit_sampler.c    │
-│  target_sampling.c · tuning.c · hardware_common.c                                     │
-│  Shared Metal: packed · staged · dense_attention · kv_attention · weight_touch ·      │
-│                vocabulary · quant_decode                                              │
-└──────────────────────────────────────┬────────────────────────────────────────────────┘
-                                       │  mk/<provider>.mk
-  ┌─────────────┬──────────────┬───────┴─────┬─────────────┬─────────────┬──────────────┬───────────────┬─────────────┐
-  ▼             ▼              ▼             ▼             ▼             ▼              ▼               ▼             │
-  Qwen4     Inkling-2      Nemotron-H     Qwen3.5       Gemma 4     NemoChonk      Muse Glimmer 1.5  LFM3             │
- qwen4.mk  inkling2.mk   nemotron_h.mk   qwen35.mk     gemma4.mk   nemochonk.mk   muse_glimmer.mk    lfm3.mk          │
-├─────────┼─────────────┼──────────────┼─────────────┼─────────────┼──────────────┼───────────────┼─────────────┤     │
-│ple, park│config, park │config, park  │config, ops  │config, moe  │config, prefix│config, graph  │config,      │     │
-│engine,  │inkling2.c,  │nemotron_h.c, │qwen35.c,    │park, vit,   │nemochonk.c,  │muse_glimmer.c,│graph, draft,│     │
-│decode_*,│graph, dspark│graph         │forward      │gemma4.c     │graph, gdp,   │.metal         │vision,      │     │
-│dflash   │             │              │             │             │attn, moe, res│               │lfm3.c       │     │
-└─────────┴─────────────┴──────────────┴─────────────┴─────────────┴──────────────┴───────────────┴─────────────┘     │
+┌─────────────────────────────────────┐   ┌──────────────────────────▼──────────┐
+│          vision_adapter.c           │   │             tokenizer.c             │
+│  Qwen4 / 3.5: vision.c              │   │  Core tables, Unicode/NFC, tiktoken │
+│  Gemma 12B:   gemma_project.c       │   │  tokenizer_hf.c (ByteLevel, Gemma)  │
+│  Gemma 26B+:  gemma4_vit.c          │   │  tokenizer_tekken.c (Mistral)       │
+│  LFM3:        lfm3_vision.c         │   │                                     │
+└──────────────────┬──────────────────┘   └──────────────────────────┬──────────┘
+                   │                                                 │
+┌──────────────────▼─────────────────────────────────────────────────▼──────────┐
+│                       Shared Core Runtime  (Makefile)                         │
+│  adapter.c · stage_device.m · decode_graph.c · checkpoint.c                   │
+│  checkpoint_bind.c · model_plan.c · bind_layout.c · scratch_pool.c            │
+│  stage_session.c · logit_sampler.c · target_sampling.c · tuning.c             │
+│  hardware_common.c                                                            │
+│  Shared Metal: packed · staged · dense_attention · kv_attention               │
+│                weight_touch · vocabulary · quant_decode                       │
+└──────────────────────────────────────┬────────────────────────────────────────┘
+                                       │
+┌──────────────────────────────────────▼────────────────────────────────────────┐
+│                  One adapter per family  (mk/<family>.mk)                     │
+│  config, graph, decode, draft, parking and .metal kernels: see the table      │
+└───────────────────────────────────────────────────────────────────────────────┘
 
 Server extensions (mk/server_lanes.mk, mk/server_queue.mk, mk/server_plan.mk, mk/embed.mk):
   server_lanes.c (GPU budget + FIFO coordinator across LLM, Image & Video lanes)

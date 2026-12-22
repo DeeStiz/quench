@@ -26,6 +26,7 @@ A new architecture needs its own engine. Registration is one row per layer, and 
 8. **Memory plan.** Add `src/plan_<family>.c` mirroring the adapter's allocations (graph scratch by running the adapter's own builder) and its row in `k_planners` ([`src/model_plan.c`](../src/model_plan.c)), so `build/quench check` can say whether and with how much context the model runs. Calibrate it with `build/plan_probe` as [memory planning](memory-planning.md#adding-a-familys-planner) describes.
 
 A checkpoint that reuses a family's tokenizer and chat format but runs on its own engine (Fish Audio's `fish_omni` uses Qwen3.5's) goes in `k_chat_aliases` instead of the family table.
+9. **Docs tables.** Add a `[<name>]` entry to [`docs/data/families.toml`](data/families.toml), then run `python3.15 tools/docs_tables.py` to put the family in the tables of the README, AGENTS.md and [the runtime guide](runtime.md#chat--llm-adapters). By hand, add its checkpoints and its provider row to the runtime guide. `make docs-tables-test` fails until this is done.
 
 ## What fails, and how
 

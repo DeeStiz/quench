@@ -18,3 +18,6 @@ Helper scripts, benchmarks, converters, and offline study harnesses. None of the
 ## Non-LLM Media & Voice Packers
 - `klein_pack.py`, `media_pack.py`, `ltx_mlx_pack.c` — Weight packers for FLUX.2 Klein image generation and LTX-2.5 video.
 - `fish_pack.py` — Voice/TTS checkpoint asset packer.
+
+## Docs
+- `docs_tables.py` — Writes the model-family and speed tables of the README, `AGENTS.md` and `docs/runtime.md` from `src/model_family.c` and `docs/data/` (`make docs-tables-test`).
