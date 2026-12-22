@@ -9,6 +9,7 @@ enum { VOCAB = 64, CAP = 64, CHUNK = 4, IO = 1, LOGITS, TOKEN, BUFFERS, SCRATCH 
 static uint32_t io_ids[CHUNK], next_id;
 static uint16_t logits[VOCAB];
 static uint32_t handles = SCRATCH, op_count, saved_count, runs, largest_id;
+static const char *embed; // the kernel that looks up the token IDs
 
 // ---- Stage and weight binder ------------------------------------------------
 void *stage_data(unsigned h) {
@@ -43,8 +44,9 @@ void stage_discard_slot(uint32_t slot) { (void)slot; }
 int stage_op_with_read_mask(const char *kernel, const uint32_t *ids, uint32_t count,
                             const uint32_t *params, uint32_t gx, uint32_t gy, uint32_t gz,
                             uint32_t width, uint32_t read_mask) {
-  (void)kernel, (void)ids, (void)count, (void)params, (void)gx, (void)gy, (void)gz;
-  (void)width, (void)read_mask;
+  (void)count, (void)params, (void)gx, (void)gy, (void)gz, (void)width, (void)read_mask;
+  if (ids[0] == IO)
+    embed = kernel;
   ++op_count;
   return 0;
 }
@@ -94,14 +96,22 @@ const qd_bound_tensor *qd_weights_tensor(const qd_weights *w, uint32_t i) {
 // ---- Requests ---------------------------------------------------------------
 static const qd_adapter_ops *const ops = &qd_muse_glimmer_adapter_ops;
 
-static mg15_engine *engine(void) {
+static mg15_engine *engine(int affine) {
   mg15_engine *e = calloc(1, sizeof *e);
   assert(e && !mg15_ops_register());
   e->g.cfg = (mg15_config){
-      .hidden = 256, .intermediate = 256, .vocab = VOCAB, .layers = 1, .heads = 2, .kv_heads = 2,
+      .hidden = 512, .intermediate = 512, .vocab = VOCAB, .layers = 1, .heads = 4, .kv_heads = 2,
       .head_dim = 128, .sliding_window = 2048, .max_positions = CAP, .group_size = 256,
       .rms_norm_eps = 1e-5f, .post_norm_eps = 1e-8f, .qk_scale_factor = 1.0f,
       .output_multiplier = 1.0f, .final_logit_softcapping = 20.0f};
+  if (affine) {
+    const qd_affine q4 = {.bits = 4, .table = QD_TYPE_BF16, .group = 64};
+    e->g.cfg.affine = 1;
+    e->g.cfg.embed = e->g.cfg.head = q4;
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w)
+      e->g.cfg.projection[0][w] = q4;
+  }
+  mg15_graph_formats(&e->g);
   e->g.capacity = CAP;
   e->g.io_ids = IO, e->g.logits = LOGITS, e->g.token = TOKEN;
   e->g.layers[0].slots = CAP;
@@ -125,8 +135,8 @@ static int stream(mg15_engine *e, const uint32_t *ids, uint32_t count, uint32_t 
   return ops->stream((qd_adapter *)e, &q, r);
 }
 
-int main(void) {
-  mg15_engine *e = engine();
+static void check(int affine) {
+  mg15_engine *e = engine(affine);
   const qd_engine_sampling sampling = {.temperature = 1.0f, .top_p = 1.0f, .repetition = 1.1f};
   uint32_t ids[6] = {0, 1, 2, 3, 4, VOCAB - 1}, out[1];
   qd_engine_result r;
@@ -134,6 +144,7 @@ int main(void) {
   // The last ID of the vocabulary is valid and reaches the GPU.
   assert(!stream(e, ids, 6, 1, NULL, &r));
   assert(r.generated == 1 && runs == 2 && largest_id == VOCAB - 1);
+  assert(!strcmp(embed, affine ? "mg15_affine_embed" : "mg15_q4_embed"));
 
   // An ID past it is refused at every position, before any GPU work and
   // without dropping the conversation held for the next request.
@@ -162,7 +173,13 @@ int main(void) {
   assert(stream(e, ids, 6, 3, NULL, &r) && runs == 2);
   assert(strstr(ops->error((qd_adapter *)e), "invalid replacement ID"));
 
+  next_id = 0;
   ops->close((qd_adapter *)e);
+}
+
+int main(void) {
+  check(0); // packed INT4
+  check(1); // MLX affine
   puts("Glimmer requests: token IDs outside the vocabulary never reach the GPU");
   return 0;
 }

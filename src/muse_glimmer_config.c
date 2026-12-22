@@ -54,14 +54,62 @@ static int req_pos_float(const json_t *obj, const char *key, float *out,
   return 0;
 }
 
+mg15_projection mg15_layer_projection(const mg15_config *c, uint32_t which) {
+  uint32_t H = c->hidden, FF = c->intermediate;
+  uint32_t Q = mg15_q_dim(c), KV = mg15_kv_dim(c);
+  switch (which) {
+  case MG15_Q: return (mg15_projection){"self_attn.q_proj", Q, H};
+  case MG15_K: return (mg15_projection){"self_attn.k_proj", KV, H};
+  case MG15_V: return (mg15_projection){"self_attn.v_proj", KV, H};
+  case MG15_GATE: return (mg15_projection){"self_attn.gate_proj", Q, H};
+  case MG15_O: return (mg15_projection){"self_attn.o_proj", H, Q};
+  case MG15_MLP_GATE: return (mg15_projection){"mlp.gate_proj", FF, H};
+  case MG15_MLP_UP: return (mg15_projection){"mlp.up_proj", FF, H};
+  default: return (mg15_projection){"mlp.down_proj", H, FF};
+  }
+}
+
+// Entries of "quantization" are named after mlx-vlm's modules, with or
+// without the leading "language_model.".
+static int module_format(const json_t *quant, const char *module, qd_affine *out,
+                         char *error, size_t size) {
+  const char *bare = module + sizeof "language_model." - 1;
+  const char *key = !json_object_get(quant, module) && json_object_get(quant, bare)
+                        ? bare : module;
+  return qd_affine_parse(quant, module, key, out, error, size);
+}
+
+static int parse_formats(const json_t *quant, mg15_config *c, char *error,
+                         size_t size) {
+  if (module_format(quant, "language_model.model.embed_tokens", &c->embed, error, size) ||
+      module_format(quant, "language_model.lm_head", &c->head, error, size))
+    return -1;
+  for (uint32_t i = 0; i < c->layers; ++i)
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w) {
+      char module[96];
+      snprintf(module, sizeof module, "language_model.model.layers.%u.%s", i,
+               mg15_layer_projection(c, w).name);
+      if (module_format(quant, module, &c->projection[i][w], error, size))
+        return -1;
+    }
+  return 0;
+}
+
 static int check_quant(const json_t *root, mg15_config *c, char *error,
                        size_t size) {
+  // MLX writes its settings as "quantization", usually copied to
+  // quantization_config. The formats need the layer count: parse_formats.
+  const json_t *mlx = json_object_get(root, "quantization");
+  if (mlx && !json_is_null(mlx)) {
+    c->affine = 1;
+    return 0;
+  }
   const json_t *qc = json_object_get(root, "quantization_config");
   if (!json_is_object(qc))
     return fail(error, size,
                 "config.json: missing quantization_config; Quench supports "
-                "Muse Glimmer 1.5 fractional_q4 packed INT4 checkpoints "
-                "(e.g. meta-models/Muse-Glimmer-1.5-30B-INT4)");
+                "Muse Glimmer 1.5 as fractional_q4 packed INT4 "
+                "(meta-models/Muse-Glimmer-1.5-30B-INT4) or as " QD_AFFINE_SUPPORTED);
   const char *method = json_string_value(json_object_get(qc, "quant_method"));
   if (!method || strcmp(method, "fractional_q4"))
     return fail(error, size,
@@ -175,12 +223,14 @@ int mg15_parse_config(const char *directory, mg15_config *c, char *error,
          c->head_dim, (unsigned)MG15_HEAD_DIM);
     goto done;
   }
-  if (c->hidden % MG15_GROUP_SIZE != 0 ||
-      c->intermediate % MG15_GROUP_SIZE != 0 ||
+  // The affine kernels read their inputs in steps of 512.
+  const uint32_t step = c->affine ? 512u : MG15_GROUP_SIZE;
+  if (c->hidden % step != 0 ||
+      c->intermediate % step != 0 ||
       c->vocab % 64u != 0 ||
       c->heads % c->kv_heads != 0 ||
       c->heads / c->kv_heads > 32u ||
-      ((uint64_t)c->heads * c->head_dim) % MG15_GROUP_SIZE != 0 ||
+      ((uint64_t)c->heads * c->head_dim) % step != 0 ||
       ((uint64_t)c->kv_heads * c->head_dim) % MG15_GROUP_SIZE != 0) {
     fail(error, error_size,
          "config.json: unsupported Muse Glimmer dimensions "
@@ -188,6 +238,10 @@ int mg15_parse_config(const char *directory, mg15_config *c, char *error,
          c->hidden, c->intermediate, c->vocab, c->heads, c->kv_heads, c->head_dim);
     goto done;
   }
+
+  if (c->affine &&
+      parse_formats(json_object_get(root, "quantization"), c, error, error_size))
+    goto done;
 
   const json_t *types = json_object_get(text, "layer_types");
   const json_t *thetas = json_object_get(text, "layer_rope_theta");
@@ -248,6 +302,7 @@ typedef struct {
   uint64_t rows, cols;
   uint8_t rank, dtype;
   uint8_t align8;
+  qd_affine *format; // of an MLX affine matrix, else NULL
 } expect_item;
 
 typedef struct {
@@ -255,20 +310,21 @@ typedef struct {
   uint32_t count, cap;
 } expect_list;
 
-static int push_expect(expect_list *list, char *name, uint64_t rows,
-                       uint64_t cols, uint8_t rank, uint8_t dtype,
-                       uint8_t align8) {
+// Takes ownership of item.name, which is NULL when formatting it failed.
+static int push_expect(expect_list *list, expect_item item) {
+  if (!item.name)
+    return -1;
   if (list->count == list->cap) {
     uint32_t cap = list->cap ? list->cap * 2 : 512;
     expect_item *g = realloc(list->items, cap * sizeof *g);
     if (!g) {
-      free(name);
+      free((void *)item.name);
       return -1;
     }
     list->items = g;
     list->cap = cap;
   }
-  list->items[list->count++] = (expect_item){name, rows, cols, rank, dtype, align8};
+  list->items[list->count++] = item;
   return 0;
 }
 
@@ -283,25 +339,50 @@ static char *fmt_name(const char *fmt, ...) {
   return strdup(buf);
 }
 
-static int push_q4(expect_list *list, const char *prefix, uint32_t n,
-                   uint32_t k) {
-  char *p = fmt_name("%s.weight_packed", prefix);
-  char *s = fmt_name("%s.weight_scale", prefix);
-  char *o = fmt_name("%s.weight_offset", prefix);
-  if (!p || !s || !o) {
-    free(p), free(s), free(o);
-    return -1;
-  }
-  if (push_expect(list, p, n, k / 2u, 2, QD_TYPE_U8, 1) ||
-      push_expect(list, s, n, k / MG15_GROUP_SIZE, 2, QD_TYPE_F16, 0) ||
-      push_expect(list, o, n, k / MG15_GROUP_SIZE, 2, QD_TYPE_F16, 0))
-    return -1;
-  return 0;
+// The three tensors of a [n, k] matrix, packed INT4 or in *format.
+static int push_matrix(expect_list *list, const mg15_config *c, const char *module,
+                       uint32_t n, uint32_t k, qd_affine *format) {
+#define TENSOR(LEAF, COLUMNS, DTYPE, ALIGN8, FORMAT)                            \
+  push_expect(list, (expect_item){fmt_name("%s." LEAF, module), n, COLUMNS, 2,   \
+                                  DTYPE, ALIGN8, FORMAT})
+  if (!c->affine)
+    return TENSOR("weight_packed", k / 2u, QD_TYPE_U8, 1, NULL) ||
+           TENSOR("weight_scale", k / MG15_GROUP_SIZE, QD_TYPE_F16, 0, NULL) ||
+           TENSOR("weight_offset", k / MG15_GROUP_SIZE, QD_TYPE_F16, 0, NULL);
+  format->table = 0;
+  return TENSOR("weight", qd_affine_words(*format, k), QD_TYPE_U32, 0, format) ||
+         TENSOR("scales", qd_affine_groups(*format, k), QD_TYPE_OTHER, 0, format) ||
+         TENSOR("biases", qd_affine_groups(*format, k), QD_TYPE_OTHER, 0, format);
+#undef TENSOR
 }
 
-static int push_norm(expect_list *list, const char *name, uint32_t dim) {
-  char *s = strdup(name);
-  return s ? push_expect(list, s, dim, 0, 1, QD_TYPE_BF16, 0) : -1;
+static int push_norm(expect_list *list, char *name, uint32_t dim) {
+  return push_expect(list, (expect_item){name, dim, 0, 1, QD_TYPE_BF16, 0, NULL});
+}
+
+static int push_text(expect_list *list, mg15_config *c) {
+  static const char *const norms[] = {
+      "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
+      "post_feedforward_layernorm"};
+  uint32_t H = c->hidden;
+  char module[160];
+  snprintf(module, sizeof module, "%sembed_tokens", c->text);
+  if (push_matrix(list, c, module, c->vocab, H, &c->embed) ||
+      push_matrix(list, c, c->head_name, c->vocab, H, &c->head) ||
+      push_norm(list, fmt_name("%snorm.weight", c->text), H))
+    return -1;
+  for (uint32_t i = 0; i < c->layers; ++i) {
+    for (size_t j = 0; j < sizeof norms / sizeof *norms; ++j)
+      if (push_norm(list, fmt_name("%slayers.%u.%s.weight", c->text, i, norms[j]), H))
+        return -1;
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w) {
+      mg15_projection p = mg15_layer_projection(c, w);
+      snprintf(module, sizeof module, "%slayers.%u.%s", c->text, i, p.name);
+      if (push_matrix(list, c, module, p.rows, p.columns, &c->projection[i][w]))
+        return -1;
+    }
+  }
+  return 0;
 }
 
 static int cmp_expect(const void *a, const void *b) {
@@ -314,50 +395,91 @@ static void free_expects(expect_list *list) {
   free(list->items);
 }
 
-int mg15_check_tensors(const mg15_config *c, const qd_checkpoint *ckpt,
-                       char *error, size_t error_size) {
-  uint32_t H = c->hidden, FF = c->intermediate, V = c->vocab;
-  uint32_t Q = mg15_q_dim(c), KV = mg15_kv_dim(c);
+// Packed INT4 keeps Hugging Face's names. MLX converters rename the text
+// tower to their own module tree and some leave the head at the top level.
+static void find_names(mg15_config *c, const qd_checkpoint *ckpt) {
+  static const char *const text[] = {"language_model.model.", "model.",
+                                     "model.language_model."};
+  static const char *const head[] = {"language_model.lm_head", "lm_head"};
+  c->text = c->affine ? text[0] : "model.language_model.";
+  c->head_name = c->affine ? head[0] : "lm_head";
+  if (!c->affine)
+    return;
+  for (uint32_t i = 0; i < qd_checkpoint_count(ckpt); ++i) {
+    const char *name = qd_checkpoint_tensor(ckpt, i)->name;
+    char want[64];
+    for (size_t j = 0; j < sizeof text / sizeof *text; ++j) {
+      snprintf(want, sizeof want, "%sembed_tokens.weight", text[j]);
+      if (!strcmp(name, want))
+        c->text = text[j];
+    }
+    for (size_t j = 0; j < sizeof head / sizeof *head; ++j) {
+      snprintf(want, sizeof want, "%s.weight", head[j]);
+      if (!strcmp(name, want))
+        c->head_name = head[j];
+    }
+  }
+}
+
+static const char *type_name(uint8_t dtype) {
+  switch (dtype) {
+  case QD_TYPE_BF16: return "BF16";
+  case QD_TYPE_I64: return "I64";
+  case QD_TYPE_U32: return "U32";
+  case QD_TYPE_F32: return "F32";
+  case QD_TYPE_U8: return "U8";
+  case QD_TYPE_E4M3: return "F8_E4M3";
+  case QD_TYPE_F16: return "F16";
+  default: return "another type";
+  }
+}
+
+static const char *shape_name(char text[64], uint32_t rank, uint64_t rows,
+                              uint64_t cols) {
+  if (rank == 1)
+    snprintf(text, 64, "[%llu]", (unsigned long long)rows);
+  else
+    snprintf(text, 64, "[%llu, %llu%s]", (unsigned long long)rows,
+             (unsigned long long)cols, rank > 2 ? ", ..." : "");
+  return text;
+}
+
+// The scales and biases of a matrix are BF16 or F16, both alike. Record which.
+static int matches(const qd_tensor *t, const expect_item *e) {
+  if (t->rank != e->rank || t->rows != e->rows || (e->rank == 2 && t->columns != e->cols))
+    return 0;
+  if (e->dtype != QD_TYPE_OTHER)
+    return t->dtype == e->dtype;
+  if (!e->format->table && (t->dtype == QD_TYPE_BF16 || t->dtype == QD_TYPE_F16))
+    e->format->table = t->dtype;
+  return e->format->table && t->dtype == e->format->table;
+}
+
+static int mismatch(const qd_tensor *t, const expect_item *e, char *error, size_t size) {
+  char got[64], want[64], format[96] = "";
+  const char *type = e->dtype != QD_TYPE_OTHER ? type_name(e->dtype)
+                     : e->format->table        ? type_name(e->format->table)
+                                               : "BF16 or F16";
+  if (e->format)
+    snprintf(format, sizeof format, " (config.json: %u-bit codes in groups of %u)",
+             e->format->bits, e->format->group);
+  return fail(error, size, "%s is %s %s; expected %s %s%s", t->name, type_name(t->dtype),
+              shape_name(got, t->rank, t->rows, t->columns), type,
+              shape_name(want, e->rank, e->rows, e->cols), format);
+}
+
+int mg15_check_tensors(mg15_config *c, const qd_checkpoint *ckpt, char *error,
+                       size_t error_size) {
   expect_list ex = {0};
+  uint8_t *seen = NULL;
   int status = -1;
-  if (push_q4(&ex, "model.language_model.embed_tokens", V, H) ||
-      push_q4(&ex, "lm_head", V, H) ||
-      push_norm(&ex, "model.language_model.norm.weight", H)) {
+  find_names(c, ckpt);
+  if (push_text(&ex, c) || !(seen = calloc(ex.count, 1))) {
     fail(error, error_size, "out of memory");
     goto done;
   }
-  for (uint32_t i = 0; i < c->layers; ++i) {
-    char p[160];
-    snprintf(p, sizeof p, "model.language_model.layers.%u.input_layernorm.weight", i);
-    if (push_norm(&ex, p, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.post_attention_layernorm.weight", i);
-    if (push_norm(&ex, p, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.pre_feedforward_layernorm.weight", i);
-    if (push_norm(&ex, p, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.post_feedforward_layernorm.weight", i);
-    if (push_norm(&ex, p, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.self_attn.q_proj", i);
-    if (push_q4(&ex, p, Q, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.self_attn.k_proj", i);
-    if (push_q4(&ex, p, KV, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.self_attn.v_proj", i);
-    if (push_q4(&ex, p, KV, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.self_attn.gate_proj", i);
-    if (push_q4(&ex, p, Q, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.self_attn.o_proj", i);
-    if (push_q4(&ex, p, H, Q)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.mlp.gate_proj", i);
-    if (push_q4(&ex, p, FF, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.mlp.up_proj", i);
-    if (push_q4(&ex, p, FF, H)) goto oom;
-    snprintf(p, sizeof p, "model.language_model.layers.%u.mlp.down_proj", i);
-    if (push_q4(&ex, p, H, FF)) goto oom;
-  }
   qsort(ex.items, ex.count, sizeof *ex.items, cmp_expect);
 
-  uint8_t *seen = calloc(ex.count, 1);
-  if (!seen)
-    goto oom;
   uint32_t total = qd_checkpoint_count(ckpt);
   for (uint32_t i = 0; i < total; ++i) {
     const qd_tensor *t = qd_checkpoint_tensor(ckpt, i);
@@ -367,55 +489,47 @@ int mg15_check_tensors(const mg15_config *c, const qd_checkpoint *ckpt,
     expect_item *e = bsearch(&key, ex.items, ex.count, sizeof *ex.items, cmp_expect);
     if (!e) {
       fail(error, error_size, "unexpected backbone tensor %s", t->name);
-      free(seen);
       goto done;
     }
     seen[e - ex.items] = 1;
-    if (t->dtype != e->dtype || t->rank != e->rank || t->rows != e->rows ||
-        (e->rank == 2 && t->columns != e->cols)) {
-      fail(error, error_size,
-           "%s: unexpected dtype/shape (got rank=%u [%llu,%llu] dtype=%u, "
-           "expected rank=%u [%llu,%llu] dtype=%u)",
-           t->name, t->rank, (unsigned long long)t->rows,
-           (unsigned long long)t->columns, t->dtype, e->rank,
-           (unsigned long long)e->rows, (unsigned long long)e->cols, e->dtype);
-      free(seen);
+    if (!matches(t, e)) {
+      mismatch(t, e, error, error_size);
       goto done;
     }
     if (e->align8 && (t->offset % 8u) != 0) {
       fail(error, error_size,
            "%s: file offset %llu is not 8-byte aligned",
            t->name, (unsigned long long)t->offset);
-      free(seen);
       goto done;
     }
   }
   for (uint32_t i = 0; i < ex.count; ++i) {
     if (!seen[i]) {
       fail(error, error_size, "missing backbone tensor %s", ex.items[i].name);
-      free(seen);
       goto done;
     }
   }
-  free(seen);
   status = 0;
-  goto done;
-oom:
-  fail(error, error_size, "out of memory");
 done:
+  free(seen);
   free_expects(&ex);
   return status;
+}
+
+int mg15_read_checkpoint(const char *directory, mg15_config *c, char *error,
+                         size_t error_size) {
+  if (mg15_parse_config(directory, c, error, error_size))
+    return -1;
+  qd_checkpoint *ckpt = qd_checkpoint_open(directory, error, error_size);
+  if (!ckpt)
+    return -1;
+  int st = mg15_check_tensors(c, ckpt, error, error_size);
+  qd_checkpoint_close(ckpt);
+  return st;
 }
 
 int mg15_validate_checkpoint(const char *directory, char *error,
                              size_t error_size) {
   mg15_config c;
-  if (mg15_parse_config(directory, &c, error, error_size))
-    return -1;
-  qd_checkpoint *ckpt = qd_checkpoint_open(directory, error, error_size);
-  if (!ckpt)
-    return -1;
-  int st = mg15_check_tensors(&c, ckpt, error, error_size);
-  qd_checkpoint_close(ckpt);
-  return st;
+  return mg15_read_checkpoint(directory, &c, error, error_size);
 }

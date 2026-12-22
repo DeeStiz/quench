@@ -1,5 +1,6 @@
 // Muse Glimmer 1.5 text adapter (QD_ARCH_MUSE_GLIMMER) for Meta's official
-// fractional_q4 packed INT4 checkpoints (meta-models/Muse-Glimmer-1.5-30B-INT4).
+// fractional_q4 packed INT4 checkpoints (meta-models/Muse-Glimmer-1.5-30B-INT4)
+// and MLX affine conversions with 4, 5, 6 or 8 bits per module.
 //
 // Text only, BF16 KV cache (linear for global NoPE layers, ring-buffered for
 // sliding-window RoPE layers). Supports fixed-token greedy generation, seeded
@@ -109,42 +110,38 @@ static int find_handle(mg15_engine *e, uint32_t *out, const char *fmt, ...) {
   return EFAIL(e, "missing bound tensor %s", name);
 }
 
-static int bind_q4(mg15_engine *e, mg15_q4 *out, const char *fmt, ...) {
-  char stem[224];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(stem, sizeof stem, fmt, ap);
-  va_end(ap);
-  return find_handle(e, &out->packed, "%s.weight_packed", stem) ||
-         find_handle(e, &out->scale, "%s.weight_scale", stem) ||
-         find_handle(e, &out->offset, "%s.weight_offset", stem);
+static int bind_matrix(mg15_engine *e, mg15_matrix *out, const char *module) {
+  int affine = out->format.bits != 0;
+  return find_handle(e, &out->packed, affine ? "%s.weight" : "%s.weight_packed", module) ||
+         find_handle(e, &out->scale, affine ? "%s.scales" : "%s.weight_scale", module) ||
+         find_handle(e, &out->offset, affine ? "%s.biases" : "%s.weight_offset", module);
 }
 
 static int bind_roles(mg15_engine *e) {
   mg15_graph *g = &e->g;
-  if (bind_q4(e, &g->embed, "model.language_model.embed_tokens") ||
-      bind_q4(e, &g->head, "lm_head") ||
-      find_handle(e, &g->final_norm, "model.language_model.norm.weight"))
+  const char *text = g->cfg.text;
+  char module[192];
+  mg15_graph_formats(g);
+  snprintf(module, sizeof module, "%sembed_tokens", text);
+  if (bind_matrix(e, &g->embed, module) || bind_matrix(e, &g->head, g->cfg.head_name) ||
+      find_handle(e, &g->final_norm, "%snorm.weight", text))
     return -1;
   for (uint32_t i = 0; i < g->cfg.layers; ++i) {
     mg15_layer_handles *l = &g->layers[i];
-    if (find_handle(e, &l->input_norm,
-                    "model.language_model.layers.%u.input_layernorm.weight", i) ||
-        find_handle(e, &l->post_attn_norm,
-                    "model.language_model.layers.%u.post_attention_layernorm.weight", i) ||
-        find_handle(e, &l->pre_ff_norm,
-                    "model.language_model.layers.%u.pre_feedforward_layernorm.weight", i) ||
-        find_handle(e, &l->post_ff_norm,
-                    "model.language_model.layers.%u.post_feedforward_layernorm.weight", i) ||
-        bind_q4(e, &l->q, "model.language_model.layers.%u.self_attn.q_proj", i) ||
-        bind_q4(e, &l->k, "model.language_model.layers.%u.self_attn.k_proj", i) ||
-        bind_q4(e, &l->v, "model.language_model.layers.%u.self_attn.v_proj", i) ||
-        bind_q4(e, &l->gate, "model.language_model.layers.%u.self_attn.gate_proj", i) ||
-        bind_q4(e, &l->o, "model.language_model.layers.%u.self_attn.o_proj", i) ||
-        bind_q4(e, &l->mlp_gate, "model.language_model.layers.%u.mlp.gate_proj", i) ||
-        bind_q4(e, &l->mlp_up, "model.language_model.layers.%u.mlp.up_proj", i) ||
-        bind_q4(e, &l->mlp_down, "model.language_model.layers.%u.mlp.down_proj", i))
+    if (find_handle(e, &l->input_norm, "%slayers.%u.input_layernorm.weight", text, i) ||
+        find_handle(e, &l->post_attn_norm, "%slayers.%u.post_attention_layernorm.weight",
+                    text, i) ||
+        find_handle(e, &l->pre_ff_norm, "%slayers.%u.pre_feedforward_layernorm.weight",
+                    text, i) ||
+        find_handle(e, &l->post_ff_norm, "%slayers.%u.post_feedforward_layernorm.weight",
+                    text, i))
       return -1;
+    for (uint32_t w = 0; w < MG15_PROJECTIONS; ++w) {
+      snprintf(module, sizeof module, "%slayers.%u.%s", text, i,
+               mg15_layer_projection(&g->cfg, w).name);
+      if (bind_matrix(e, mg15_layer_matrix(l, w), module))
+        return -1;
+    }
   }
   return 0;
 }
@@ -755,9 +752,11 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   r->chunks = chunks;
   r->chunk_seconds = e->chunk_s;
 
-  // Build a fresh map from this prompt only, including after a rewind.
+  // Build a fresh map from this prompt only, including after a rewind. Only
+  // the packed INT4 head has kernels that score a subset of its rows.
   draft->shortlist = 0;
-  if (e->g.draft && q->count >= 4096u && q->max_tokens > 2u && draft->verify_rows > 2u) {
+  if (e->g.draft && !e->g.head.format.bits && q->count >= 4096u &&
+      q->max_tokens > 2u && draft->verify_rows > 2u) {
     map = stage_data(draft->channels);
     draft->shortlist = mgdf_channels(q->ids, q->count, map);
     if (draft->shortlist == MGDF_VOCAB)
@@ -1046,7 +1045,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
                                     options->dflash_max_rows > MGDF_MAX_VERIFY))) {
     fail_msg(error, error_size,
              "Muse Glimmer 1.5 requires BF16 KV, plain decoding or its INT4 "
-             "DFlash-2 assistant (verification width 2-8)");
+             "DFlash-2 assistant (verification width 2-16)");
     return NULL;
   }
   mg15_engine *e = calloc(1, sizeof *e);
@@ -1079,8 +1078,7 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
     return NULL;
   }
 
-  if (mg15_parse_config(directory, &e->g.cfg, e->g.error, sizeof e->g.error) ||
-      mg15_validate_checkpoint(directory, e->g.error, sizeof e->g.error)) {
+  if (mg15_read_checkpoint(directory, &e->g.cfg, e->g.error, sizeof e->g.error)) {
     fail_msg(error, error_size, "%s", e->g.error);
     mg15_close((qd_adapter *)e);
     return NULL;
@@ -1153,12 +1151,8 @@ static qd_adapter *mg15_open(const char *directory, const char *metallib,
   }
   if (options->prewarm) {
     double tp = now();
-    uint32_t nk = 0;
-    const char *const *kernels = mg15_ops_kernels(&nk);
-    uint32_t nd = 0;
-    const char *const *extra = mgdf_ops_kernels(&nd);
-    if (stage_compile_pipelines(kernels, nk) ||
-        (draft && stage_compile_pipelines(extra, nd)) ||
+    const char *kernels[MG15_MAX_KERNELS];
+    if (stage_compile_pipelines(kernels, mg15_graph_kernels(&e->g, kernels)) ||
         stage_warm_residency() < 0) {
       fail_msg(error, error_size, "cannot compile Muse Glimmer pipelines");
       mg15_close((qd_adapter *)e);
