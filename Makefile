@@ -1,19 +1,21 @@
+PYTHON ?= python3.15
+
 # Opt in per machine. Route the complete request once, even with multiple goals.
 # The inner Make and unconfigured hosts use the ordinary dependency graph.
 ifneq ($(and $(wildcard $(HOME)/.config/build-router/quench),$(if $(QUENCH_ROUTED),,yes)),)
 requested := $(or $(MAKECMDGOALS),all)
-# A worker's copy lacks most guides, so their links are checked on this side.
-export QUENCH_GOALS := $(requested) $(if $(filter portable-test,$(requested)),docs-link-test)
+export QUENCH_GOALS := $(requested)
 export MODEL
 .PHONY: $(requested) route-quench
 $(requested): route-quench
+# A worker's copy lacks most guides, so their links are checked here first.
 route-quench:
+	$(if $(filter portable-test,$(requested)),@$(PYTHON) tests/docs_link_test.py)
 	@quench-build make
 else
 
 .DELETE_ON_ERROR:
 CC = clang
-PYTHON ?= python3.15
 QUENCH_VERSION ?= $(or $(strip $(shell cat VERSION 2>/dev/null)),0.0.0-dev)
 QUENCH_GIT_SHA ?= $(strip $(shell git rev-parse --short=12 HEAD 2>/dev/null))
 CPPFLAGS += -Iinclude -DQUENCH_VERSION=\"$(QUENCH_VERSION)\"
