@@ -46,7 +46,7 @@ release:
 	@mkdir -p "$(RELEASE_DIR)/docs/assets"
 	@cp $(RELEASE_BINS) build/stages.metallib VERSION LICENSE THIRD_PARTY_NOTICES.md "$(RELEASE_DIR)/"
 	@$(PYTHON) tools/release_files.py readme "$(RELEASE_DIR)/README.md"
-	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png "$(RELEASE_DIR)/docs/assets/"
+	@cp docs/assets/quench-logo-dark.svg docs/assets/quench-logo-light.svg docs/assets/quench-mark.svg docs/assets/quench-icon-1024.png docs/assets/quench-run.svg "$(RELEASE_DIR)/docs/assets/"
 	@if [ '$(RELEASE_METAL41)' = '1' ]; then \
 		mkdir -p "$(RELEASE_DIR)/metal41"; \
 		cp build/metal41/stages.metallib "$(RELEASE_DIR)/metal41/"; \
