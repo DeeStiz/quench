@@ -666,7 +666,7 @@ static int run_request(lfm3_engine *e, const qd_engine_request *q, uint32_t *out
            .start = now()};
   if (q->sampling && q->sampling->temperature > 0.f)
     j.sampling = q->sampling;
-  if (j.sampling && qs_begin(&e->sampler, e->g.c.vocab, j.sampling))
+  if (j.sampling && qs_begin(&e->sampler, e->g.c.vocab, j.sampling, q->ids, q->count))
     return EFAIL(e, "invalid sampling parameters or allocation failure");
   e->failed = 1;
   memcpy(e->history, q->ids, (size_t)q->count * sizeof *e->history);
@@ -704,7 +704,7 @@ static int lfm3_stream(qd_adapter *a, const qd_engine_request *q, qd_engine_resu
            .sampling = ts->has_sampling ? &ts->sampling : NULL, .copies = e->copier.gram != 0,
            .start = now(), .gpu_base = ts->decode_gpu_s};
   if (j.sampling && qs_restore(&e->sampler, e->g.c.vocab, j.sampling, ts->sampler_rng,
-                               ts->ids + ts->prompt_count, ts->generated))
+                               ts->ids, ts->prompt_count, ts->generated))
     return EFAIL(e, "cannot restore LFM3 sampler");
   e->failed = 1;
   e->reusing = 0;

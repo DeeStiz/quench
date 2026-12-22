@@ -69,7 +69,8 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--queue-keepalive S` | 0 (off) | Send a waiting streaming request the event-stream head and a comment every S seconds. Changes how a later queue timeout is reported |
 | `--parallel N` | 1, or 4 with media or Decision lanes | Threads accepting connections, 1–8. Each connection gets its own thread, so this matters only [past the thread limit](#request-queue) |
 | `--kv-cache [NAME=]bf16\|nvfp4` | bf16 | KV precision for Qwen4, Inkling and Nemotron-H. Qwen3.5 takes NVFP4 only as the primary or when named (`NAME=nvfp4`). A server-wide `nvfp4` leaves Qwen3.5 alternates on BF16. Qwen3.5 with NVFP4 decodes without copies. Gemma 4 uses BF16. NVFP4 shrinks K/V storage. Other state and parked snapshots have separate costs. |
-| `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see Sampling | Sampling for requests that leave it out |
+| `--temperature`, `--top-p`, `--top-k`, `--presence-penalty` | see [Sampling](#sampling) | Sampling for requests that leave it out |
+| `--repetition-penalty X` | 1.1 for LFM3, else off | [Repetition penalty](#repetition-penalty) for requests that leave it out; 1 turns it off |
 | `--metallib PATH` | beside the executable | Metal library |
 
 For the earlier Qwen4 BF16 configuration, setup took about 1–3 s. The process footprint at full capacity is about 5–6 GiB on top of the mapped checkpoint, plus parked conversations. Only one engine fits on the GPU at a time.
@@ -127,6 +128,19 @@ The lane coordinator admits and evicts LLM slots using the cached planner total 
 build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --dflash Qwen4-35B-A3B-Dflash2 --capacity 131072 --plan
 build/quench-server gemma-4-26b-a4b-it-4bit --plan --plan-memory-gib 24 --plan-gpu-family 10
 ```
+
+### Sampling
+
+A request's own `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty` and `seed` win over the server's options, which win over the family's defaults in [`src/provider_policy.c`](../src/provider_policy.c). Temperature 0 is greedy.
+
+#### Repetition penalty
+
+`repetition_penalty` divides the logit of every token already in the prompt or the reply by this number, or multiplies it when the logit is negative. It must be at least 1, and 1 turns it off. A token counts once however often it occurs. It is applied before the presence penalty, which counts the reply only.
+
+- LFM3, Muse Glimmer, Gemma 4, Nemotron-H and Qwen3.5 apply it and list `repetition_penalty` in their `quench.capabilities`. Qwen4, Inkling and NemoChonk ignore it.
+- Only [LFM3](lfm3.md) has it on by default, at 1.1.
+- At temperature 0 the reply takes the best token after the penalty.
+- Setting both penalties without a `top_k` takes about 13 ms a token on a 152K vocabulary, because every token is then sorted.
 
 ### Running as a macOS LaunchAgent
 

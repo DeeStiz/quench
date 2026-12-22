@@ -294,6 +294,19 @@ Tokens per second are over the same [16 prompts](lfm3.md#speed), greedy then sam
 
 Not tried: 4-bit weights expanded to half in a 16 × 32 tile as in Glimmer, a shorter vocabulary for the draft's head (0.95 ms of its 2.7), and starting the next draft while the target verifies.
 
+## December 22, 2026: repetition penalty for LFM3
+
+4-bit LFM3 could reason about a coding request without ever answering. The checkpoint asks for a repetition penalty of 1.1, which Quench did not have for chat models.
+
+| Check | Result | Decision |
+| --- | --- | --- |
+| Is it Quench? | Eight prompts, two seeds, 5,000 tokens, 4-bit: Quench left 3 of 16 unfinished and mlx-vlm 4 of 16, all on the two coding prompts. mlx-vlm with the penalty left none. | A missing setting, not a wrong logit. |
+| Penalty of 1.1, same prompts | Unfinished replies went from 3 to 2 of 16 on 4-bit and from 0 to 1 of 8 on BF16. Two of those three had reached the answer. | The limit was too low to judge by. |
+| Penalty of 1.1, four coding prompts, 12,000 tokens | [Unfinished](lfm3.md) 5 → 1 of 16 on 4-bit and 1 → 0 of 8 on BF16, with 30% and 44% fewer new tokens. Decoding was 8% and 15% slower. | On for LFM3, off elsewhere. |
+| Agreement with mlx-vlm | Of 7,241 greedy penalized IDs, plain and drafted, 7,173 were mlx-vlm's first choice for the same history and the rest were within 0.18 of it. Scored without the penalty, 433 were more than 0.5 away. | Kept. |
+
+Not tried: applying the penalty to the draft's own scores, which could win back some of the accepted proposals.
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

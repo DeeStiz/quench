@@ -72,7 +72,7 @@ static const qd_model_family k_families[] = {
         .name = "nemotron_h",
         .display_name = "Nemotron-H",
         MATCHES({"nemotron_h", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_NEMOTRON_H,
     },
@@ -82,7 +82,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Qwen3.5",
         MATCHES({"qwen3_5", NULL}, {"qwen3_5_text", NULL},
                 {NULL, "qwen3_5_text"}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE |
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_REUSE |
                         QD_CAP_PARK | QD_CAP_IMAGE | QD_CAP_LOOP_DEPTH | QD_CAP_COPIES |
                         QD_CAP_NVFP4,
     },
@@ -92,7 +92,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Gemma 4",
         MATCHES({"gemma4_unified", "gemma4_unified_text"},
                 {"gemma4", "gemma4_text"}, {"gemma4_text", QD_ABSENT}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_COPIES |
+        .capabilities = QD_CAP_CHAT | QD_CAP_SAMPLING | QD_CAP_REPETITION | QD_CAP_COPIES |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_IMAGE |
                         QD_CAP_AUDIO | QD_CAP_VIDEO | QD_CAP_TOOLS,
         .tokenizer_quirks = QD_TOK_GEMMA_BPE,
@@ -118,7 +118,7 @@ static const qd_model_family k_families[] = {
         .display_name = "Muse Glimmer 1.5",
         MATCHES({"muse_glimmer", "muse_glimmer_text"},
                 {"muse_glimmer_text", QD_ABSENT}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
         .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
         .dflash_min_rows = 2,
@@ -131,7 +131,7 @@ static const qd_model_family k_families[] = {
         .name = "lfm3",
         .display_name = "LFM3",
         MATCHES({"lfm3_vl", "lfm3"}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES |
                         QD_CAP_DFLASH | QD_CAP_IMAGE,
         .dflash_min_rows = 2,

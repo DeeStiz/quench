@@ -159,6 +159,9 @@ int qd_engine_generate(qd_engine *e, const uint32_t *ids, uint32_t count,
 // receives, and generation continues from the replacement.
 typedef struct {
   float temperature, top_p, min_p, presence;
+  // At least 1; 0 or 1 for none. Scales down IDs in the prompt or the reply so
+  // far. Only families with QD_CAP_REPETITION apply it.
+  float repetition;
   uint32_t top_k;
   uint64_t seed;
 } qd_engine_sampling;

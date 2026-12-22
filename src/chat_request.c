@@ -91,6 +91,8 @@ const char *qc_request_error(const json_t *body) {
     return "top_p and min_p must be numbers in [0, 1]";
   if (!number_in(setting(body, "presence_penalty"), -FLT_MAX, FLT_MAX))
     return "presence_penalty must be a finite float";
+  if (!number_in(setting(body, "repetition_penalty"), 1, FLT_MAX))
+    return "repetition_penalty must be a finite float of at least 1";
   v = setting(body, "seed");
   if (v && !json_is_integer(v))
     return "seed must be an integer";

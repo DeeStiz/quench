@@ -14,6 +14,9 @@ typedef struct {
   uint32_t id;
 } cand;
 
+// Where a stream ID has occurred (qs_sampler.count).
+enum { SEEN_REPLY = 1u, SEEN_PROMPT = 2u };
+
 struct qs_sampler {
   uint32_t vocab;
   qd_engine_sampling options;
@@ -24,8 +27,26 @@ struct qs_sampler {
   double *memo;    // lazy exp(score - best) per score key, valid where
   uint32_t *stamp; // stamp[key] == epoch
   uint32_t epoch;
-  cand *merge;     // per-bank group lists when a presence penalty splits keys
+  cand *merge;     // per-bank group lists when a penalty splits keys
 };
+
+// Whether seen IDs score differently from the rest.
+static inline int penalized(const qd_engine_sampling *o) {
+  return o->presence != 0 || o->repetition != 1;
+}
+
+// With both penalties, prompt-only IDs form a third group of scores, so the
+// paths that keep one extra group per logit value do not apply.
+static inline int two_groups(const qd_engine_sampling *o) {
+  return o->presence == 0 || o->repetition == 1;
+}
+
+// The logit of an ID that has occurred. It never rises when presence >= 0.
+static inline float penalize(const qd_engine_sampling *o, float l, uint32_t seen) {
+  if (o->repetition != 1)
+    l = l < 0 ? l * o->repetition : l / o->repetition;
+  return seen & SEEN_REPLY ? l - o->presence : l;
+}
 
 qs_sampler *qs_open(uint32_t vocab) {
   qs_sampler *s = calloc(1, sizeof *s);
@@ -115,11 +136,10 @@ static inline int16_t max_code32(const uint16_t *p) {
 
 // The stream score of one finite logit, exactly as the reference loop in
 // sample() computes it (no allowed mask, no windowed penalty).
-// A zero presence leaves l unchanged (up to the sign of zero, which no
-// comparison or exp below can observe), so skip the count lookup.
+// Without a penalty l is unchanged, so skip the count lookup.
 static inline float stream_score(const qs_sampler *s, float l, uint32_t id) {
-  if (s->options.presence != 0 && s->count[id])
-    l -= s->options.presence;
+  if (penalized(&s->options) && s->count[id])
+    l = penalize(&s->options, l, s->count[id]);
   float t = s->options.temperature;
   return t == 1 ? l : l / t; // l / 1 == l exactly
 }
@@ -198,8 +218,8 @@ static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
   int32_t limit = skip_limit(s->c[0].p, t, logits[s->c[0].id]);
   while (id < s->vocab) {
     // Skip blocks whose largest logit cannot beat the root. With
-    // presence >= 0, (l - presence) / t <= max / t for every l <= max
-    // (IEEE subtraction and division are monotonic). An all-negative block
+    // presence >= 0, penalize(l) / t <= max / t for every l <= max
+    // (IEEE arithmetic is monotonic and repetition >= 1). An all-negative block
     // scores <= -0. Positive NaN or infinity codes exceed the limit and
     // fall through to the exact loop.
     while (s->vocab - id >= 32 && max_code32(logits + id) <= limit)
@@ -230,15 +250,15 @@ static size_t stream_topk(qs_sampler *s, const uint16_t *logits, size_t k,
 
 enum { BF16_VALUES = 1u << 16 };
 
-// BF16 logits repeat heavily on large vocabularies. A presence penalty can
+// BF16 logits repeat heavily on large vocabularies. A penalty can
 // split each BF16 value into two distinct scores. Visit each distinct key
 // once for temperature, exp and sorting.
 static uint32_t score_key(const qs_sampler *s, const uint16_t *logits, uint32_t id) {
-  return logits[id] | (s->options.presence != 0 && s->count[id] ? BF16_VALUES : 0u);
+  return logits[id] | (penalized(&s->options) && s->count[id] ? BF16_VALUES : 0u);
 }
 
 // exp(score - best) is a function of the score key alone (BF16 bits plus
-// the presence flag), so an unfiltered row computes it once per distinct key.
+// the seen flag), so an unfiltered row computes it once per distinct key.
 // The values and the summation order are unchanged.
 static int memo_begin(qs_sampler *s) {
   if (!s->memo) {
@@ -267,8 +287,8 @@ static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *all
     return -1;
   // Penalty: counts over the last `window` history IDs.
   size_t first = p->window && history_count > p->window ? history_count - p->window : 0;
-  const int penalize = p->penalty != 1.0f && p->window && history_count;
-  if (penalize)
+  const int windowed = p->penalty != 1.0f && p->window && history_count;
+  if (windowed)
     for (size_t i = first; i < history_count; ++i)
       if (history[i] < s->vocab)
         ++s->count[history[i]];
@@ -285,8 +305,8 @@ static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *all
       if (!isfinite(l))
         continue;
       if (stream && s->count[id])
-        l -= s->options.presence;
-      if (penalize && s->count[id]) {
+        l = penalize(&s->options, l, s->count[id]);
+      if (windowed && s->count[id]) {
         float m = powf(p->penalty, (float)s->count[id]);
         l = l < 0 ? l * m : l / m;
       }
@@ -298,7 +318,7 @@ static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *all
       ++n;
     }
   }
-  if (penalize)
+  if (windowed)
     for (size_t i = first; i < history_count; ++i)
       if (history[i] < s->vocab)
         s->count[history[i]] = 0;
@@ -324,7 +344,7 @@ static int64_t sample(qs_sampler *s, const uint16_t *logits, const uint32_t *all
   }
   if (stream) {
     size_t n_valid = 0;
-    if (!allowed && keep >= 4096 && memo_begin(s)) {
+    if (!allowed && keep >= 4096 && two_groups(&s->options) && memo_begin(s)) {
       const uint32_t epoch = s->epoch;
       for (size_t i = 0; i < keep; ++i) {
         cand c = s->c[i];
@@ -405,10 +425,12 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
   return sample(s, logits, allowed, p, history, history_count, rng, 0);
 }
 
-int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p) {
+int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p,
+             const uint32_t *prompt, uint32_t prompt_count) {
   if (!slot || !vocab || !p || !isfinite(p->temperature) || p->temperature <= 0 ||
       !(p->top_p >= 0 && p->top_p <= 1) || !(p->min_p >= 0 && p->min_p <= 1) ||
-      !isfinite(p->presence))
+      !isfinite(p->presence) || !isfinite(p->repetition) ||
+      (p->repetition != 0 && p->repetition < 1) || (prompt_count && !prompt))
     return -1;
   if (!*slot)
     *slot = qs_open(vocab);
@@ -417,25 +439,31 @@ int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p) {
     return -1;
   memset(s->count, 0, (size_t)vocab * sizeof *s->count);
   s->options = *p;
+  if (p->repetition == 0)
+    s->options.repetition = 1;
+  if (s->options.repetition != 1)
+    for (uint32_t i = 0; i < prompt_count; ++i)
+      if (prompt[i] < vocab)
+        s->count[prompt[i]] = SEEN_PROMPT;
   s->rng = p->seed;
   return 0;
 }
 
 void qs_record(qs_sampler *s, uint32_t id) {
   if (s && id < s->vocab)
-    s->count[id] = 1;
+    s->count[id] |= SEEN_REPLY;
 }
 
 uint64_t qs_rng(const qs_sampler *s) { return s ? s->rng : 0; }
 
 int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *p,
-               uint64_t rng, const uint32_t *seen_ids, uint32_t seen_count) {
-  if (qs_begin(slot, vocab, p))
+               uint64_t rng, const uint32_t *ids, uint32_t prompt_count,
+               uint32_t generated) {
+  if (qs_begin(slot, vocab, p, ids, prompt_count))
     return -1;
   qs_sampler *s = *slot;
-  for (uint32_t i = 0; i < seen_count; ++i)
-    if (seen_ids[i] < vocab)
-      s->count[seen_ids[i]] = 1;
+  for (uint32_t i = 0; i < generated; ++i)
+    qs_record(s, ids[prompt_count + i]);
   s->rng = rng;
   return 0;
 }
@@ -448,7 +476,7 @@ static int64_t tied_token(qs_sampler *s, const uint16_t *logits, size_t first,
   size_t last = first;
   while (last + 1 < groups && s->c[last + 1].p == s->c[first].p)
     ++last;
-  if (last == first && s->c[first].id < BF16_VALUES && s->options.presence == 0) {
+  if (last == first && s->c[first].id < BF16_VALUES && !penalized(&s->options)) {
     // One plain BF16 code: count matches 32 IDs at a time.
     const uint16_t code = (uint16_t)s->c[first].id;
     uint32_t id = 0;
@@ -575,7 +603,7 @@ static size_t enumerate_bank(const qs_sampler *s, uint32_t bank, code_range r,
         continue;
       float l = bf16((uint16_t)code);
       if (bank)
-        l -= o->presence;
+        l = penalize(o, l, SEEN_REPLY);
       l /= o->temperature;
       double p = exp((double)l - best); // in double, as sample() does
       if (!(p >= o->min_p))
@@ -598,7 +626,7 @@ static size_t enumerate_bank(const qs_sampler *s, uint32_t bank, code_range r,
 }
 
 static size_t order_groups(qs_sampler *s, const code_range *range, float best) {
-  if (s->options.presence == 0)
+  if (!penalized(&s->options))
     return enumerate_bank(s, 0, range[0], best, s->c);
   if (!s->merge) {
     s->merge = malloc((size_t)s->vocab * sizeof *s->merge);
@@ -629,7 +657,7 @@ static int64_t draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rn
   if (!s->bins)
     return -1; // fall back to sorting tokens
   uint32_t *bins = s->bins;
-  memset(bins, 0, (o->presence != 0 ? 2u : 1u) * BF16_VALUES * sizeof *bins);
+  memset(bins, 0, (penalized(o) ? 2u : 1u) * BF16_VALUES * sizeof *bins);
   float best = -INFINITY;
   code_range range[2] = {{0x7fff, 0, 0xffff, 0x8000}, {0x7fff, 0, 0xffff, 0x8000}};
   for (uint32_t id = 0; id < s->vocab; ++id) {
@@ -649,7 +677,7 @@ static int64_t draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rn
       r->pos_hi = code > r->pos_hi ? code : r->pos_hi;
     }
     if (key >= BF16_VALUES)
-      l -= o->presence;
+      l = penalize(o, l, SEEN_REPLY);
     l /= o->temperature;
     if (l > best)
       best = l;
@@ -661,11 +689,11 @@ static int64_t draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rn
     // exp was not monotonic here: rank the distinct keys by sorting.
     groups = 0;
     for (uint32_t key = 0; key < 2u * BF16_VALUES; ++key) {
-      if (!bins[key] || (key >= BF16_VALUES && o->presence == 0))
+      if (!bins[key] || (key >= BF16_VALUES && !penalized(o)))
         continue;
       float l = bf16((uint16_t)key);
       if (key >= BF16_VALUES)
-        l -= o->presence;
+        l = penalize(o, l, SEEN_REPLY);
       l /= o->temperature;
       cand c = {exp((double)l - best), key};
       if (c.p >= o->min_p)
@@ -707,7 +735,7 @@ static int64_t draw_by_score(qs_sampler *s, const uint16_t *logits, uint64_t *rn
 int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed) {
   const qd_engine_sampling *o = &s->options;
   qs_params p = {o->temperature, o->top_k, o->top_p != 0 ? o->top_p : 1, 1, 0};
-  if (logits && !allowed && !p.top_k && p.top_p > 0 && p.top_p < 1 &&
+  if (logits && !allowed && !p.top_k && p.top_p > 0 && p.top_p < 1 && two_groups(o) &&
       s->vocab >= 4096 && s->vocab < UINT32_MAX) {
     uint64_t rng = s->rng;
     int64_t result = draw_by_score(s, logits, &rng);

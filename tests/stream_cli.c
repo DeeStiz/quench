@@ -225,6 +225,7 @@ int main(void) {
           .top_k = (uint32_t)json_integer_value(json_object_get(sj, "top_k")),
           .min_p = (float)json_number_value(json_object_get(sj, "min_p")),
           .presence = (float)json_number_value(json_object_get(sj, "presence")),
+          .repetition = (float)json_number_value(json_object_get(sj, "repetition")),
           .seed = (uint64_t)json_integer_value(json_object_get(sj, "seed"))};
       if (sj)
         q.sampling = &sampling;

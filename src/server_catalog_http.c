@@ -34,6 +34,7 @@ static json_t *describe_model(server *s, const model_slot *m, const qs_model_pla
   static const struct { uint32_t flag; const char *key;
   } features[] = {{QD_CAP_CHAT, "chat"},
                   {QD_CAP_SAMPLING, "sampling"},
+                  {QD_CAP_REPETITION, "repetition_penalty"},
                   {QD_CAP_REUSE, "prefix_reuse"},
                   {QD_CAP_PARK, "parking"},
                   {QD_CAP_NVFP4, "nvfp4"},

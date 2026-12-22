@@ -54,6 +54,7 @@ typedef struct {
   uint32_t think_top_k;
   float plain_temp, plain_top_p, plain_presence;
   uint32_t plain_top_k;
+  float repetition; // default repetition penalty; 0 for none
 } qd_provider_policy;
 
 // Policy by family. Always non-NULL: QD_ARCH_UNKNOWN (an alternate whose

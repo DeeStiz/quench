@@ -618,7 +618,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
     sampling = ts->has_sampling;
     samp = &ts->sampling;
     if (sampling && qs_restore(&e->sampler, vocab, samp, ts->sampler_rng,
-                               ts->ids + ts->prompt_count, ts->generated))
+                               ts->ids, ts->prompt_count, ts->generated))
       return EFAIL(e, "cannot restore Glimmer sampler");
     reset_state(e);
     if (need_dev)
@@ -655,7 +655,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
 
   sampling = q->sampling && q->sampling->temperature > 0.0f;
   samp = q->sampling;
-  if (sampling && qs_begin(&e->sampler, vocab, samp))
+  if (sampling && qs_begin(&e->sampler, vocab, samp, q->ids, q->count))
     return EFAIL(e, "invalid sampling parameters");
   prompt_count = q->count;
   max_tokens = q->max_tokens;

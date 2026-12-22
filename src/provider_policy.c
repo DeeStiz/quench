@@ -187,8 +187,8 @@ static const qd_provider_policy k_policies[] = {
         .plain_presence = 0.0f,
     },
     {
-        // Liquid LFM3-VL: temperature and top_k of generation_config.json.
-        // Its repetition penalty of 1.1 has no server-wide default here.
+        // Liquid LFM3-VL: generation_config.json. Without the penalty the 4-bit
+        // model can reason about a coding request until it runs out of tokens.
         .arch = QD_ARCH_LFM3,
         .display_name = "LFM3",
         .prefill_progress_sse = 1,
@@ -203,6 +203,7 @@ static const qd_provider_policy k_policies[] = {
         .plain_temp = 0.1f,
         .plain_top_p = 1.0f,
         .plain_top_k = 50u,
+        .repetition = 1.1f,
     },
 };
 

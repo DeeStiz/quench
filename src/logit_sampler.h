@@ -38,14 +38,18 @@ int64_t qs_sample(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed
                   const qs_params *p, const uint32_t *history, size_t history_count,
                   uint64_t *rng);
 
-// Stream draws use an additive presence penalty on previously emitted IDs.
+// Stream draws use an additive presence penalty on previously emitted IDs and a
+// repetition penalty on IDs in the prompt or the reply: a seen ID's logit is
+// divided by it once, or multiplied when negative, before the presence penalty.
 // A request resets the RNG and seen set. Record the ID after the emit callback.
-int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options);
+int qs_begin(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options,
+             const uint32_t *prompt, uint32_t prompt_count);
 int64_t qs_draw(qs_sampler *s, const uint16_t *logits, const uint32_t *allowed);
 void qs_record(qs_sampler *s, uint32_t id);
 uint64_t qs_rng(const qs_sampler *s);
 int qs_restore(qs_sampler **slot, uint32_t vocab, const qd_engine_sampling *options,
-               uint64_t rng, const uint32_t *seen_ids, uint32_t seen_count);
+               uint64_t rng, const uint32_t *ids, uint32_t prompt_count,
+               uint32_t generated); // ids: the prompt, then the reply so far
 
 // SplitMix64 uniform in [0, 1) (53 bits).
 double qs_uniform(uint64_t *rng);
