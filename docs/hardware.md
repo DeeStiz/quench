@@ -53,7 +53,7 @@ QUENCH_GPU_FAMILY=9 build/quench hardware     # "unverified", simulated
 QUENCH_GPU_FAMILY=6 build/quench check MODEL  # refused, exit 1
 ```
 
-It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
+It only lowers the family. A value at or above the device's own, or anything that is not a positive number, is ignored, so it cannot carry a GPU past a refusal. It changes which defaults apply and nothing about the kernels: the simulated run still executes on the real GPU. On December 22, 2026, 16 installed models from every chat family ran this way as family 9. Fifteen copied the text they were asked to copy, and NemoChonk went wrong at the same two tokens as on family 10. `quench check --gpu-family N`, usually with `--memory-gib G`, plans for another Mac without this variable and accepts any family. That Mac's macOS version and Metal limits are unknown, so only the family is judged.
 
 ## What depends on the chip
 
@@ -75,7 +75,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
-- **Long GPU work.** macOS stops GPU work that keeps the display waiting. An MLX user met this on an M2 Pro while training a model, with the display on ([report](https://github.com/ml-explore/mlx/issues/3267)). Quench reads a prompt in steps of up to 2,048 tokens, which take longest on a small GPU. `--chunk 256` shortens each step.
+- **Long GPU work.** macOS stops GPU work that keeps the display waiting. An MLX user met this on an M2 Pro while training a model, with the display on ([report](https://github.com/ml-explore/mlx/issues/3267)). Quench reads a prompt in steps of up to 2,048 tokens, which take longest on a small GPU. On December 22, 2026 the M5 Max ran a step of 14.6 seconds to its end with the display on (macOS 27.3), but an M1 may need longer than that, and no other Mac or macOS version was tried. `--chunk 256` shortens each step.
 - **Memory fit.** The planner's arithmetic does not depend on the chip, but its calibration was done on one machine ([memory planning](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)). On a 16 GiB Mac most registered models do not fit; `quench check` says which do.
 
 ### Kernels with tensor operations
@@ -91,12 +91,28 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 | Nemotron-H | `staged`, `kv_attention` | Prompts | Up to 8 rows at a time |
 | Inkling-2 | `staged`, `kv_attention`, `inkling2`, `quant_decode` | Prompts, and the vocabulary projection of every token | Up to 8 rows at a time, none for the vocabulary |
 | NemoChonk | `staged`, `nemochonk_moe` | Prompts | None |
-| Gemma 4 | `staged`, `gemma4` | Prompts | Up to 15 rows at a time |
+| Gemma 4 | `staged`, `gemma4` | Prompts | Up to 15 rows at a time, 8 for the 26B-A4B |
 | LFM3 | `staged`, `muse_glimmer`, `dflash` | Prompts | Up to 8 rows at a time |
 | Muse Glimmer | `muse_glimmer` | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft |
 | Draft models | `dflash`, `dspark`, `muse_glimmer`, `ple`, `quant_decode`, `vocabulary` | Every drafted block | None. Decode without a draft |
 
-A row is one token. The kernels for a few rows are the ones that write replies, and `--chunk` with that number makes them read a whole prompt.
+A row is one token. The kernels for a few rows are the ones that write replies, and `--chunk` with that number makes them read a whole prompt. That is slow: on the M5 Max a 2,048-token prompt took 6 to 24 times as long as with tensor operations, except Qwen3.5 with its row kernels (4 to 5 times).
+
+**Estimated cost.** On the M5 Max, tensor kernels took 63% to 99% of the GPU time of a 2,048-token prompt on seven models, and 22% on NemoChonk. The estimates below scale that share by how much slower [llama.cpp](https://github.com/ggml-org/llama.cpp/discussions/4167) reads prompts on each chip, and the rest by how much slower it writes replies. They assume that `matmul2d` without matrix units is as fast as llama.cpp's own kernels, which nobody has checked.
+
+| Chip (GPU cores) | Prompt time, M5 Max = 1 | Reply time, M5 Max = 1 |
+| --- | ---: | ---: |
+| M1 (8) | 13 to 27 | 8.5 |
+| M2 (10) | 8 to 18 | 5.5 |
+| M3 (10) | 8 to 17 | 5.6 |
+| M4 (10) | 7 to 14 | 5.0 |
+| M4 Pro (20) | 3.5 to 7 | 2.4 |
+| M1 Max (32) | 3 to 6 | 2.0 |
+| M2 Max (38) | 2.5 to 5 | 1.8 |
+| M3 Max (40) | 2.3 to 4 | 1.8 |
+| M4 Max (40) | 1.9 to 3.6 | 1.4 |
+
+By the same estimate, Qwen3.5's matrix-unit kernels would also beat its row kernels on these chips. The [test for other Macs](testing-other-macs.md) measures both, and the default stays until someone has.
 
 ## Discovery: what the engine uses
 
