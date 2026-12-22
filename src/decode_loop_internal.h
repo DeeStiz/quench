@@ -103,6 +103,7 @@ struct qd_decoder {
   const qd_dflash *dflash;
   uint32_t dflash_ids, dflash_proj_h, dflash_topk_vals, dflash_topk_ids,
       dflash_topk_meta;
+  int dflash_shortlist; // the draft in flight scored the shortlist
   float dflash_q_probs[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
   uint32_t dflash_cand_ids[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
   // Batched verification.

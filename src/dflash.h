@@ -18,6 +18,10 @@ enum {
   QD_DFLASH_TOPK = 16,
   QD_DFLASH_RANK = 256,
   QD_DFLASH_WINDOW = 2048,
+  // Proposal shortlist: the first head rows, then the special IDs at the end.
+  QD_DFLASH_SHORT = 98304,
+  QD_DFLASH_TAIL = 288,
+  QD_DFLASH_SHORT_WINDOW = 64,
 };
 
 // What config.json fixes for the loader.
@@ -43,6 +47,12 @@ void qd_dflash_free(qd_dflash *df);
 
 // Bind all DFlash2 GPU weights onto m and configure m's tap layer IDs.
 int qd_dflash_bind(qd_model *m, const qd_dflash *df);
+
+// Whether to draft from the shortlist: none of the last QD_DFLASH_SHORT_WINDOW
+// IDs of the conversation lies outside it.
+int qd_dflash_use_shortlist(const uint32_t *ids, uint32_t count);
+// The vocabulary ID of a shortlist row.
+uint32_t qd_dflash_shortlist_id(uint32_t row);
 
 uint32_t qd_dflash_mask_token(const qd_dflash *df);
 const uint32_t *qd_dflash_tap_layers(const qd_dflash *df);

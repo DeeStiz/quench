@@ -65,5 +65,20 @@ int main(void) {
   float tail[7] = {.6f, .6f, .4f, 1, 1, 1, 1};
   for (unsigned n = 4; n <= 8; ++n)
     assert(qd_dflash_choose_rows(tail, n, 3, 1) == 3);
+  // The shortlist: one ID outside it in the last 64 selects the whole head.
+  uint32_t ids[100] = {0};
+  assert(qd_dflash_use_shortlist(ids, 0) && qd_dflash_use_shortlist(ids, 100));
+  ids[36] = QD_DFLASH_SHORT;
+  assert(!qd_dflash_use_shortlist(ids, 100) && !qd_dflash_use_shortlist(ids, 37));
+  assert(qd_dflash_use_shortlist(ids, 36));
+  ids[36] = 0, ids[35] = QD_DFLASH_SHORT;
+  assert(qd_dflash_use_shortlist(ids, 100));
+  ids[99] = Q4_VOCAB_IDS - QD_DFLASH_TAIL;
+  assert(qd_dflash_use_shortlist(ids, 100));
+  ids[99] -= 1;
+  assert(!qd_dflash_use_shortlist(ids, 100));
+  assert(qd_dflash_shortlist_id(QD_DFLASH_SHORT - 1) == QD_DFLASH_SHORT - 1);
+  assert(qd_dflash_shortlist_id(QD_DFLASH_SHORT) == Q4_VOCAB_IDS - QD_DFLASH_TAIL);
+  assert(qd_dflash_shortlist_id(QD_DFLASH_SHORT + QD_DFLASH_TAIL - 1) == Q4_VOCAB_IDS - 1);
   puts("sampled width: 9000/10000, independent of draw and suffix");
 }

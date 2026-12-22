@@ -1066,10 +1066,11 @@ int qd_decoder_prewarm(qd_decoder *d, uint32_t depth, uint32_t vocab_limit,
       return -1;
     b.commit_rows = 0;
     b.do_draft = 1, b.draft_prefix = 0;
-    if (!qd_build_dflash_block(m, &b, d->ops, MAX_OPS, &count, starts,
-                               &segments) &&
-        warm(d, starts, segments, count))
-      return -1;
+    for (b.shortlist = 0; b.shortlist < 2; ++b.shortlist)
+      if (!qd_build_dflash_block(m, &b, d->ops, MAX_OPS, &count, starts,
+                                 &segments) &&
+          warm(d, starts, segments, count))
+        return -1;
     return 0;
   }
   // Copied drafts verify up to limit + 1 rows and fold the pending row too.
