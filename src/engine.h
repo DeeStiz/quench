@@ -44,6 +44,7 @@ typedef struct {
                           // repeat (with depth and batch_verify); 0 for off
   uint32_t copy_limit;    // copied drafts per block, 1-7; 0 for
                           // QD_ENGINE_COPY_LIMIT
+  int bulk_copy;          // Qwen4 with DFlash2: long copied runs in prefill chunks
   int prime_parts;        // prime the draft head in eight-row folds
   int masked_attention;   // sparse rows take MLX's masked plan and the
                           // 256-thread block selection (the reference's

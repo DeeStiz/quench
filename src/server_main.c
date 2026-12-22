@@ -634,6 +634,7 @@ static int reopen(server *s) {
                          .park_bytes = (uint64_t)(m->cache.park_gib * (1ull << 30)),
                          .kv_cache_q4 = m->cache.kv_cache_q4,
                          .no_dspark = s->cfg->no_dspark,
+                         .bulk_copy = s->cfg->bulk_copy && m->arch == QD_ARCH_QWEN4 && m->dflash[0],
                          .dflash_max_rows = m->dflash_max_rows,
                          .dflash_dir = m->dflash[0] ? m->dflash : NULL,
                          .mtp_optional = 1};
@@ -1852,6 +1853,7 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     const char *value = i + 1 < argc ? argv[i + 1] : NULL;
     if (!strcmp(a, "--early-prefix-mark")) { cfg.early_mark = 1; continue; }
+    if (!strcmp(a, "--bulk-copy")) { cfg.bulk_copy = 1; continue; }
     if (!strcmp(a, "--preempt")) { cfg.preempt = 1; continue; }
     if (!strcmp(a, "--no-preempt")) { cfg.preempt = 0; continue; }
     if (!strcmp(a, "--preempt-slice-s")) {

@@ -27,6 +27,8 @@ enum {
   VARIANTS = 256, // decode, MTP and prefill chunk shapes
   SEGMENTS = 6, // rollback, delta flush, fold and up to three drafts
   MAX_DEPTH = 3, // chained head drafts
+  BULK_ROWS = 128,  // most rows of a bulk copy block, a multiple of 64
+  BULK_AFTER = 3,   // full copy blocks in a row before a bulk one
   MAX_COPY = QD_VERIFY_ROWS - 1, // copied drafts in one verification
   HEADS = QD_PLE_HEADS,   // n-gram heads; the first PLE_PAIRS hash token pairs
   PLE_PAIRS = 8,
@@ -103,6 +105,7 @@ struct qd_decoder {
   const qd_dflash *dflash;
   uint32_t dflash_ids, dflash_proj_h, dflash_topk_vals, dflash_topk_ids,
       dflash_topk_meta;
+  int bulk_copy; // verify long copied runs with the prefill kernels
   int dflash_shortlist; // the draft in flight scored the shortlist
   float dflash_q_probs[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
   uint32_t dflash_cand_ids[QD_DFLASH_SLOTS * QD_DFLASH_TOPK];
@@ -188,6 +191,8 @@ int qd_dl_submit_segments(qd_decoder *d, const uint32_t *starts,
                           uint32_t segments, uint32_t count,
                           int (*ready)(void *), double start,
                           int skip_first_barrier);
+int qd_dl_chunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows);
+int qd_dl_row_picks(qd_decoder *d, uint32_t row);
 int qd_dl_trunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows,
                      int verify, uint32_t *next);
 int qd_dl_trunk_advance(qd_decoder *d, const uint32_t *tokens, uint32_t rows,

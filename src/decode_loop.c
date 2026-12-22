@@ -704,6 +704,52 @@ int qd_decoder_dflash(qd_decoder *d, const qd_dflash *df, uint32_t max_rows) {
   return 0;
 }
 
+// Append rows tokens with the prefill kernels and no vocabulary head. The
+// rows' final hidden states stay in io.mixed for qd_dl_row_picks.
+int qd_dl_chunk_rows(qd_decoder *d, const uint32_t *tokens, uint32_t rows) {
+  double t0 = qd_dl_now();
+  if (qd_dl_ple_plan(d, tokens, rows) || qd_dl_ple_start(d))
+    return -1;
+  uint32_t count;
+  int status = qd_build_prefill(d->model, d->position, d->bank, rows, 0, d->ops,
+                                MAX_OPS, &count);
+  uint32_t *ids = stage_data(d->ids);
+  int32_t *positions = stage_data(d->positions);
+  if (status || !ids || !positions) {
+    qd_dl_fail(d, status ? qd_error(d->model) : "unmapped input buffer");
+    qd_dl_ple_finish(d);
+    return -1;
+  }
+  for (uint32_t r = 0; r < rows; ++r) {
+    ids[r] = tokens[r];
+    positions[r] = (int32_t)qv_position(d->vision, d->position + r);
+  }
+  double t1 = qd_dl_now();
+  d->phases[0] += t1 - t0;
+  status = submit(d, count, qd_dl_ple_finish, t1);
+  if (status) {
+    if (status == -1)
+      qd_dl_ple_finish(d);
+    return -1;
+  }
+  qd_dl_advance_history(d, d->history, tokens, rows);
+  d->position += rows;
+  d->bank = 1 - d->bank;
+  return 0;
+}
+
+// Score rows row..row+7 of the last chunk. Results land where an eight-row
+// verification leaves them.
+int qd_dl_row_picks(qd_decoder *d, uint32_t row) {
+  double t0 = qd_dl_now();
+  uint32_t count;
+  if (qd_build_row_picks(d->model, row, d->ops, MAX_OPS, &count))
+    return qd_dl_fail(d, qd_error(d->model));
+  double t1 = qd_dl_now();
+  d->phases[0] += t1 - t0;
+  return submit(d, count, NULL, t1);
+}
+
 static int dflash_commit_chunk(qd_decoder *d, uint32_t position, uint32_t rows) {
   double t0 = qd_dl_now();
   uint32_t count;
