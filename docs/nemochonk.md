@@ -355,28 +355,29 @@ The oracle run took 684 s (6 threads, `nice -n 10`) with a peak footprint of 5.0
 Below 2,048 positions the indexer selects every key, so the gates above never run the sparse path. `tests/nemochonk_long_test.py` does. It prefills a 3,584-ID prompt in two chunks (2,048 + 1,536) and decodes 128 IDs greedily from position 3,584. So the last 1,536 prefill rows and every decode step attend only to the indexer's top 2,048 keys.
 
 - **Prompt:** `docs/nemochonk.md` as merged in [#249](https://github.com/DeeStiz/quench/commit/25fcaf109c21ff8202b4e0bd64bdd6f0614d9bd4) (`git show 25fcaf1:docs/nemochonk.md`), from character 3,200, cut to 3,584 IDs. The test asserts its sha256.
+- **Runs:** the results below are from December 22, 2026, on the engine at `4369bd1`. The first run, on December 18, used the text from before the repository's history was rewritten for release, which differs by one word (ID 3,049). It passed the same gates, with mean KL 0.00230 and top-1 97.7%, and did not apply the selection gate either.
 - **Oracle:** Quench's CPU oracle through the `Converted` policy, as above, with `fp8_index_keys` on to match the engine's FP8 E4M3 indexer-key cache. It is teacher-forced on the prompt plus the engine's continuation. A second, dense variant of the same sequence (top-k past the length, so every key is attended) shows how much the selection moves the logits.
 - **Gates:** committed in 7660eac before the engine or the oracle ran. The thresholds are those of the gates below 2,048. The self-checks accept a differing argmax only for an engine tie within 0.25 logits, the case the code step 50 bisection found. The selection gate (engine closer to the sparse oracle than the dense one) applies only when the dense oracle is at least KL 0.01 from the sparse one.
 
 | Gate (fixed beforehand) | Result |
 | --- | --- |
-| Mean KL(oracle ‖ engine) ≤ 0.03, 128 positions | pass, 0.00230 (max 0.0139, p95 0.0063) |
-| Top-1 ≥ 95% | pass, 97.7% (125/128; greedy prefix 1) |
-| Every disagreement a near tie (oracle gap < 1.5 logits, engine margin ≤ 0.25) | pass; steps 1, 50 and 123, worst oracle gap 0.026, worst engine margin 0.125 |
+| Mean KL(oracle ‖ engine) ≤ 0.03, 128 positions | pass, 0.00216 (max 0.0089, p95 0.0054) |
+| Top-1 ≥ 95% | pass, 98.4% (126/128; greedy prefix 12) |
+| Every disagreement a near tie (oracle gap < 1.5 logits, engine margin ≤ 0.25) | pass; steps 12 and 67, worst oracle gap 0.040, worst engine margin 0.125 |
 | Reset: a short prompt after the long request repeats its IDs and logits bit for bit | pass |
 | Prompt split at 1,024 and 3,000 (three chunks) against chunks of 2,048: KL ≤ 0.01, same argmax or an engine tie within 0.25 | pass, identical bits |
-| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax or an engine tie within 0.25 | pass, KL 4.9e-7, same argmax, largest logit difference 0.28 |
-| Negative control, the oracle one position later: fails mean KL by 10× and top-1 | pass (fails as it should), KL 9.25, top-1 0% |
-| Selection: engine closer to the sparse oracle than the dense one, when dense is ≥ KL 0.01 from sparse | not applied: dense is KL 0.0022 from sparse |
+| Prefill of prompt + 32 IDs against decode step 32: KL ≤ 0.01, same argmax or an engine tie within 0.25 | pass, KL 0.0019, same argmax, largest logit difference 0.16 |
+| Negative control, the oracle one position later: fails mean KL by 10× and top-1 | pass (fails as it should), KL 8.64, top-1 0% |
+| Selection: engine closer to the sparse oracle than the dense one, when dense is ≥ KL 0.01 from sparse | not applied: dense is KL 0.0017 from sparse |
 
-**The logits barely see the selection.** On this prompt the dense oracle is KL 0.0022 from the sparse one, with 94.5% top-1 agreement. That is about the engine's own distance from the sparse oracle (0.0023). The engine is 0.0029 from the dense one, slightly farther, but the difference is inside the noise, so the gate was not applied. A logit-level pass therefore does not show that the engine selects the right keys. It does show that sparse decoding past 2,048 positions keeps the oracle's output.
+**The logits barely see the selection.** On this prompt the dense oracle is KL 0.0017 from the sparse one, with 98.4% top-1 agreement. That is less than the engine's own distance from the sparse oracle (0.0022). The engine is 0.0023 from the dense one, slightly farther, but the difference is inside the noise, so the gate was not applied. A logit-level pass therefore does not show that the engine selects the right keys. It does show that sparse decoding past 2,048 positions keeps the oracle's output.
 
 Position by position (`compare` prints these as `REPORT` lines), the logits do not settle it either:
 
-- **Closer per position.** The engine is closer to the sparse oracle at 71 of 128 positions.
-- **Where the oracles differ most.** Over the 16 positions where sparse and dense differ most, its mean KL is 0.0047 to sparse and 0.0077 to dense.
-- **Where the argmaxes differ** (steps 1, 50, 58, 68, 82, 87 and 123), the engine chose the sparse oracle's token four times and the dense oracle's three times.
-- **The three disagreements.** The engine's three disagreements with the sparse oracle (steps 1, 50 and 123) are all among the positions where dense attention flips the sparse oracle's near tie.
+- **Closer per position.** The engine is closer to the sparse oracle at 65 of 128 positions.
+- **Where the oracles differ most.** Over the 16 positions where sparse and dense differ most, its mean KL is 0.0043 to sparse and 0.0045 to dense.
+- **Where the argmaxes differ** (steps 12 and 30), the engine chose the dense oracle's token at 12 and the sparse oracle's at 30.
+- **The two disagreements.** At step 12 dense attention flips the sparse oracle's near tie. At step 67 both oracles agree with each other and the engine differs.
 
 **Block-level evidence (reported, not gated).** The engine's per-block taps at position 3,583, the last prompt row, were compared with both oracles. Two engine paths were tapped:
 
@@ -387,22 +388,23 @@ The number is the RMS of the difference over the RMS of the oracle's row:
 
 | Block (attention unless noted) | Prefill vs sparse | Prefill vs dense | Decode vs sparse | Decode vs dense | Sparse vs dense |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3 | 0.0034 | 0.0036 | 0.0034 | 0.0036 | 0.0012 |
-| 7 | 0.0036 | 0.0068 | 0.0034 | 0.0067 | 0.0058 |
-| 12 | 0.0051 | 0.0081 | 0.0048 | 0.0078 | 0.0067 |
-| 17 | 0.016 | 0.023 | 0.016 | 0.023 | 0.018 |
-| 22 | 0.084 | 0.087 | 0.025 | 0.035 | 0.031 |
-| 27 | 0.079 | 0.080 | 0.065 | 0.034 | 0.070 |
-| 32 | 0.067 | 0.064 | 0.055 | 0.038 | 0.062 |
-| 36 | 0.070 | 0.059 | 0.061 | 0.043 | 0.065 |
-| 39 (last, GDP + dense) | 0.061 | 0.055 | 0.095 | 0.089 | 0.055 |
+| 3 | 0.0027 | 0.0029 | 0.0027 | 0.0029 | 0.0012 |
+| 7 | 0.0032 | 0.0078 | 0.0032 | 0.0078 | 0.0071 |
+| 12 | 0.0056 | 0.0092 | 0.0057 | 0.0093 | 0.0076 |
+| 17 | 0.022 | 0.056 | 0.021 | 0.056 | 0.054 |
+| 22 | 0.030 | 0.046 | 0.030 | 0.047 | 0.043 |
+| 27 | 0.028 | 0.024 | 0.028 | 0.024 | 0.025 |
+| 32 | 0.039 | 0.036 | 0.039 | 0.036 | 0.027 |
+| 36 | 0.044 | 0.041 | 0.044 | 0.041 | 0.030 |
+| 39 (last, GDP + dense) | 0.042 | 0.043 | 0.042 | 0.044 | 0.034 |
 
-- **Blocks 7, 12 and 17.** Here sparse and dense differ by more than the engine's rounding (block 3's 0.0034 against 0.0012). Both engine paths sit with the sparse oracle, at about half the distance.
-- **Blocks 22–39.** Routing near ties move every path by 3–9%: decode and prefill differ from each other by 5–8% there. These blocks say nothing about the selection: decode is closer to dense at 27–36, and prefill at 32–39.
+- **Blocks 7, 12, 17 and 22.** Here sparse and dense differ by more than the engine differs from the sparse oracle. Both engine paths sit with the sparse oracle, at 0.4 to 0.7 times their distance from the dense one.
+- **Blocks 27–39.** The engine is 2–4% from both oracles, about as far as they are from each other or farther. These blocks say nothing about the selection: both paths are slightly closer to dense at 27–36, and about level at 39.
+- **Decode against prefill.** The two engine paths stay within 0.8% of each other in every block of the table.
 
 This is one row of one prompt.
 
-**Cost.** The engine phase took one GPU window (open 8.9 s, the 3,584-ID prefill 6.3 s, 128 IDs in 2.0 s), and the decode taps a second. The oracle ran both variants over 3,711 positions in 715 s (6 threads, `nice -n 10`), with a peak footprint of 6.4 GiB. The live server's `/health` was `ok` after the window.
+**Cost.** Both engine phases took 82 s in one GPU window (open 8.5 s, the 3,584-ID prefill 5.5 s, 128 IDs in 2.1 s). The oracle ran both variants over 3,711 positions in 678 s (6 threads, `nice -n 10`), with a peak footprint of 6.5 GiB. The live server's `/health` was `ok` after the window.
 
 ### Speed
 
@@ -417,7 +419,7 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 
 † Past 2,048 positions the sparse indexer path runs (top-2,048 selection, the extra five ops an attention block); the [long-context gates](#long-context-gates-past-2048-positions) cover it.
 
-**Rerun, December 18 (thermal state 1).** The same build ran `build/quench-generate MODEL --ids-stdin --tokens N --chunk 2048` on prompts cut from or repeating the long-context gates' 3,584 IDs, two fresh processes each. The `engine-taps` phase of `tests/nemochonk_long_test.py` now repeats these runs:
+**Rerun, December 18 (thermal state 1).** The same build ran `build/quench-generate MODEL --ids-stdin --tokens N --chunk 2048` on prompts cut from or repeating the 3,584 IDs of the gates' first run, two fresh processes each. The `engine-taps` phase of `tests/nemochonk_long_test.py` now repeats these runs:
 
 | Prompt IDs | Decode IDs | Chunks | First ID (s) | Decode (IDs/s) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -425,7 +427,7 @@ Measured with `build/quench-generate` (64 output IDs, chunk 2,048, capacity = pr
 | 3,584 | 128 | 2 | 6.28–6.57 | 65.7–66.2 |
 | 8,192 | 64 | 4 | 16.0–19.2 | 63.3–63.8 |
 
-This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (fc54e64) and the merge, the engine sources changed only in 61e0d4b, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over the gates' 128 steps. The 3,584-ID runs generated the same 128 IDs as the gate run. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
+This supersedes the 2,048 and 8,192 rows of the table above: their 34.3 and 36.6 IDs/s were not reproduced. The cause was not found. Between that table (fc54e64) and the merge, the engine sources changed only in 61e0d4b, which adds debug taps that record no ops when off. The earlier run used the 854-ID long prompt's IDs. `build/qwen35_cli` agrees with the rerun: 63 IDs/s over that gate run's 128 steps. The 3,584-ID runs generated the same 128 IDs as it did. A 2,048-ID prompt decodes entirely past position 2,048, so its decode rate is the sparse path's. No evictions. Opening took 0.7–0.8 s with warm pipelines and page cache, and 9.8 s (all prewarm) the first time.
 
 ### Sparse attention on the M5 Max
 
