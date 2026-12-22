@@ -22,7 +22,7 @@ Qwen3.5 4B on the same Mac, shown at real speed and including the time to load t
 
 ## Quickstart
 
-You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M1 to M4 and macOS 26 should work but are [unverified](docs/hardware.md).
+You need an Apple silicon Mac with macOS 26.2 or later. Quench is tested on an M5 Max with macOS 27. M1 to M4 and macOS 26 should work but are [unverified](docs/hardware.md). If you have one, [a 15-minute test](docs/testing-other-macs.md) would tell us.
 
 **1. Install it** with [Homebrew](https://brew.sh), together with `hf`, which downloads models from Hugging Face. Homebrew asks once whether you trust a formula from outside its own collection.
 
@@ -83,7 +83,7 @@ quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
 - **Long prompts.** The server remembers what it has read. On a cool M5 Max, Qwen4 began to answer a 65,532-token prompt after 11.5 seconds, and after 0.12 seconds when the [same prompt came again](docs/archive/engine-audit.md#final-build). It can also [keep prompts on disk](docs/server.md#keep-the-prompt-cache-across-restarts) for the next start.
 - **Copied drafts.** When a reply repeats part of the prompt, Quench proposes the next words from it, as Splash and llama.cpp can too. In a test that [renamed a variable in a file](docs/experiments.md#december-22-2026-seven-models-on-one-4096-token-prompt), that took Gemma 4 26B from 98 to 248 tokens per second. Four other models gained little or nothing.
 - **Memory check.** `quench check MODEL` says whether a downloaded model fits and how long a conversation can get, without loading it. Add `--memory-gib 16` to ask about [another Mac](docs/memory-planning.md).
-- **Speed test.** `quench bench MODEL` [measures a model on your Mac](docs/commands.md#measure-a-model), checks its output and prints a report. Reports from an M1 to M4 or macOS 26 are especially useful.
+- **Speed test.** `quench bench MODEL` [measures a model on your Mac](docs/commands.md#measure-a-model), checks its output and prints a report.
 - **Speech, images, video and embeddings** need a [build from source](#build-from-source). See the guides for [speech](docs/speech.md), [images](docs/image.md), [video](docs/media.md) and [embeddings](docs/server-lanes.md#local-text-embeddings) (macOS 27 only).
 
 Quench is written in C23, Metal 4 and Objective-C.

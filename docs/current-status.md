@@ -75,5 +75,5 @@ This is the only list of open work. When an item ships or is dropped, delete it 
 ### Memory and hardware
 
 - **Planner calibration.** Measure Qwen4's scratch for every tail width on the real checkpoint, and at full 64K and 128K contexts. Add `plan_probe` rows for Qwen3-TTS and Nemotron Decision ([calibration](memory-planning.md#calibration-m5-max-48-gib-december-20-2026)).
-- **Other Macs.** Run the [checklist](roadmap-models.md#m1m4-and-1632-gib-mac-portability-checklist) on M1–M4 and M6, then choose a calibration and a fallback from the measured speed.
+- **Other Macs.** Get the [test](testing-other-macs.md) run on M1–M4 and M6. Then choose Qwen3.5's prompt kernels from the speeds it reports, not from the chip's family, and decide whether other models need [prompt kernels without tensor operations](hardware.md#kernels-with-tensor-operations).
 - **Not measured yet.** The FP8 indexer cache for Qwen4, SSD KV spill and [oQ6](qwen4.md#what-oq6-could-fit-on-48-gib) have no recorded run. Keep them out of supported configurations until they do.

@@ -127,4 +127,5 @@ cli-test
 bench-test
 options-doc-test
 shader-version-test
+older-gpu-test
 lfm3-config-test
