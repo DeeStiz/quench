@@ -336,6 +336,7 @@ Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 M
 | Look for thread groups that an M1 cannot run | 29 kernels are dispatched with 512 or 1,024 threads. By the registers in the compiled code, an M1 or M2 allows at least that many for each. | They fit, so no narrower versions. |
 | Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. | Still the default below family 10, until someone measures both on such a chip. |
 | Choose between the two by timing them on the user's Mac | Not built. It would delay the first start to settle a question that [one report per chip](testing-other-macs.md) answers. | Left open. |
+| Pick Gemma 4's greedy token before the logit cap | Near its limit of 30 the BF16 cap gives one value to raw logits from 87.5 to 103.5, so a tie would go to the smallest ID. Leaving the cap out did not change a wrong copy on the 26B-A4B or the 12B: the logits there were far below the limit, and mlx-lm went wrong at the same tokens. | Not changed. |
 | `xcrun metal` in place of `xcrun -sdk macosx metal` | On this Mac the second reports a missing Metal Toolchain although it is installed. The first finds it. | Changed, so a build from source works without `METALC`. |
 
 ## December 21, 2026: ideas from Strata 0.2.37
