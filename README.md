@@ -8,7 +8,49 @@
 
 Quench runs local LLMs and multimodal lanes directly on Apple Silicon. Pure **C23** drives inference, memory planning, tokenization, and HTTP serving; **Metal 4** executes the GPU kernels; **Objective-C** bridges Apple frameworks. Python is strictly limited to tests, reference oracles, and offline tooling.
 
-[Quickstart](#build-and-run) · [Performance](#measured-performance) · [Entry points](#entry-points) · [Supported models](#supported-models-and-lanes) · [Repository layout](#repository-layout) · [For agents](#for-agents-and-contributors) · [Current status](docs/current-status.md) · [Docs index](docs/README.md) · [Contributing](CONTRIBUTING.md)
+[Quickstart](#quickstart) · [Performance](#measured-performance) · [Entry points](#entry-points) · [Supported models](#supported-models-and-lanes) · [Repository layout](#repository-layout) · [For agents](#for-agents-and-contributors) · [Current status](docs/current-status.md) · [Docs index](docs/README.md) · [Contributing](CONTRIBUTING.md)
+
+---
+
+## Quickstart
+
+You need an Apple silicon Mac with macOS 26.2 or later and Xcode. Quench is tested on an M5. M1 to M4 should work but are [unverified](docs/hardware.md).
+
+**1. Build it.** If the Metal compiler is missing, run `xcodebuild -downloadComponent MetalToolchain` first.
+
+```sh
+brew install pkgconf jansson hf
+git clone https://github.com/DeeStiz/quench.git && cd quench
+make all build/stages.metallib
+```
+
+**2. Download a model.** This one is 3 GB and suits most Macs.
+
+```sh
+hf download mlx-community/Qwen3.5-4B-4bit --local-dir ~/.quench/models/Qwen3.5-4B-4bit
+```
+
+**3. Ask it something.** Leave out the question to chat.
+
+```sh
+build/quench run Qwen3.5-4B-4bit "Why is the sky blue?"
+```
+
+**4. Connect your apps.** Start the server, then point any OpenAI-compatible app at `http://127.0.0.1:8090/v1` with the model name `Qwen3.5-4B-4bit`. Anthropic-compatible apps [work too](docs/server-api.md).
+
+```sh
+build/quench serve Qwen3.5-4B-4bit
+```
+
+`build/quench list` shows your models and whether each fits your Mac. The [command guide](docs/commands.md) covers the rest.
+
+**A larger model.** Qwen4 35B with a draft model is the main setup measured below, on a Mac with 48 GB. `run` and `serve` find the draft on their own. The model is a 35 GB download, and its publisher asks you to accept terms on [its page](https://huggingface.co/TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp) and sign in with `hf auth login`. It is an "abliterated" variant, meaning its refusals were removed.
+
+```sh
+hf download TokenAI-zer/Qwen4-35B-A3B-abliterated-oQ4-mtp --local-dir ~/.quench/models/Qwen4-35B-A3B-abliterated-oQ4-mtp
+hf download audreyt/Qwen4-35B-A3B-DFlash2-r12 --local-dir ~/.quench/models/Qwen4-35B-A3B-DFlash2-r12
+build/quench serve Qwen4-35B-A3B-abliterated-oQ4-mtp
+```
 
 ---
 
@@ -69,7 +111,7 @@ All measurements below were recorded on a **48 GiB M5 Max** (macOS 26.2+, nomina
 
 **Dependencies (macOS):** Apple Clang (`-std=c23`), Metal 4 compiler, Make, `pkg-config`, and Jansson (`brew install pkgconf jansson`). Portable tests also use Python 3.15 + NumPy (or Python 3 + NumPy on Linux).
 
-### Quickstart
+### Check a build and a checkpoint
 
 ```sh
 # 1. Build executables and the Metal 4.0 shader library
@@ -140,6 +182,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 
 | Binary / Target | Purpose | Guide |
 | --- | --- | --- |
+| `build/quench list` / `run` / `serve` | See your models, chat with one, or start the server with suitable settings | [Commands](docs/commands.md) |
 | `build/quench-server` | Multi-lane OpenAI / Anthropic HTTP server (`--gpu-budget-gib`, `/v1/quench/progress/:id`) | [Server](docs/server.md) · [API](docs/server-api.md) |
 | `build/quench-generate` | Deterministic greedy fixed-token CLI across all seven chat adapters | [Fixed-token generation](docs/fixed-token-generation.md) |
 | `build/quench check` | Family, capabilities, planned GPU memory, and max fitting context (headers only) | [Memory planning](docs/memory-planning.md) |
@@ -236,6 +279,7 @@ Browse the [complete docs index](docs/README.md) separating living guides from h
 | [Current status](docs/current-status.md) | What runs, correctness checks, measured performance, next steps |
 | [Supported models and runtime design](docs/runtime.md) | Canonical compatibility matrix, modular architecture, hardware scope |
 | [Adding a model](docs/adding-a-model.md) | Family registry, adapter, chat, tokenizer, policy and planner checklist |
+| [Commands](docs/commands.md) | `quench list`, `run`, `serve` and the other subcommands |
 | [Chat server](docs/server.md) · [API](docs/server-api.md) · [Lanes](docs/server-lanes.md) | Multi-lane APIs, GPU budget coordination, request queue, LaunchAgent setup |
 | [Fixed-token generation](docs/fixed-token-generation.md) | `quench-generate` options, per-adapter draft defaults, verification |
 | [Hardware](docs/hardware.md) · [Memory planning](docs/memory-planning.md) · [Tuning](docs/tuning.md) | Capability verdicts, `quench check`, `quench hardware` / `tune` profiles |

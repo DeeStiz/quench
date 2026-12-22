@@ -6,6 +6,8 @@ For [spoken replies](speech.md), use `build/quench-speech --gemma input.wav outp
 
 ## Run
 
+[`quench serve MODEL`](commands.md#start-the-server) starts this server with a matching draft model and a context that fits. Call `quench-server` directly to choose everything yourself. `quench-server --help` groups the same options.
+
 For a standalone instance on a free GPU, use the following commands. If a background service already holds the GPU, follow the [GPU procedure](../AGENTS.md) before launching a second process.
 
 ```sh
@@ -35,6 +37,7 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--embedding-model [NAME=]FILE` | none | Register one [EmbeddingGemma 2 text encoder](server-lanes.md#local-text-embeddings). The ID defaults to the filename. |
 | `--embedding-lane-lib PATH` | beside the executable | Override the path to `quench_embed_lane.dylib` |
 | `--image-lane-lib`, `--voice-lane-lib`, `--media-bin` | beside the executable | Override paths to `quench_image_lane.dylib`, `quench_voice_lane.dylib`, and `quench-media` |
+| `--plan-memory-gib GIB`, `--plan-gpu-family N` | this Mac | With `--plan`, plan for a Mac with this much memory or this [Apple GPU family](hardware.md) |
 | `--no-dspark` | off | Skip the Inkling sidecar and keep copy drafts enabled |
 | `--strict-model` | off | Reject unregistered chat model names before switching or rendering |
 | `--cache-tokenizers` | off | Retain a tokenizer per successfully loaded model until shutdown |
@@ -46,10 +49,17 @@ build/quench-server Qwen4-35B-A3B-abliterated-oQ4-mtp --port 8090
 | `--bulk-copy` | off | On Qwen4 models with DFlash2, verify [long copied runs](copy-drafts.md#bulk-copies-with-dflash2) 64 or 128 IDs at a time. Greedy text can differ from plain decoding at near ties. |
 | `--omlx-tool-descriptions` | off | Fill absent descriptions on top-level Qwen4 tool parameters with an empty string for the [pinned tool test](dflash-performance.md) |
 | `--no-reuse` | reuse on | Start every request with an [empty prefix](native-engine.md#empty-prefix-resets) |
+| `--chunk N` | 2,048, or tuned for Qwen4 | Prompt tokens processed per step, up to 2,048 |
+| `--no-autotune` | tuning on | Ignore saved [tuning](tuning.md) profiles and skip calibration |
+| `--explain` | off | Print the settings tuning applied |
 | `--optimize MODE` | `auto` | Tuning objective: `auto`, `latency`, `throughput` or `memory` ([tuning](tuning.md)) |
 | `--park N`, `--park-gib [NAME=]GIB` | 8, 8 | Conversations kept in host memory when another takes the caches over, and the memory they may use; `--park 0` turns it off |
+| `--early-prefix-mark` | off | Save a [reusable point](server-api.md#experimental-early-prefix-checkpoint) early in a long prompt, so a request that changes only the end starts sooner |
+| `--park-dir DIR`, `--park-disk-gib GIB` | off | Save prompt prefixes to an absolute directory, so they survive a restart, up to this much disk space. Works with every chat family. Prompt IDs and KV data are stored unencrypted. Needs `--early-prefix-mark`, reuse and parking, and excludes the Glimmer pair below |
 | `--glimmer-prefix-dir DIR`, `--glimmer-prefix-gib GIB` | off | Save [Glimmer restart checkpoints](muse-glimmer.md#restart-checkpoints) with unencrypted prompt IDs and KV data in a private directory |
 | `--keep-warm S` | 300 | During the first S idle seconds, submit a small GPU dispatch every 750 ms to reduce [wake-up delays](server-lanes.md#idle-wake-up). Use 0 to turn it off |
+| `--adaptive-reasoning`, `--step-reasoning` | off | Default to the `auto` or `steps` [reasoning budget](server-api.md#experimental-qwen4-reasoning-budgets) on Qwen4, which shortens reasoning on routine requests |
+| `--compact-opencode-tools` | off | Shorten OpenCode's known [tool descriptions](server-api.md#experimental-opencode-tool-descriptions) for Qwen4 and Muse Glimmer |
 | `--defer-opencode-background` | off | Let foreground requests pass queued OpenCode titles and checkpoints for a named Glimmer model. See [request queue](#request-queue) |
 | `--preempt`, `--no-preempt` | off | Pause a running text generation at a completed verification block when another client waits on the same model, then resume with identical output IDs (`qd_turn_state`). Background requests yield immediately to foreground arrivals; foreground requests yield after `--preempt-slice-s` |
 | `--preempt-slice-s S` | 0.5 | Minimum run slice in seconds (0.05–60) before a foreground request yields to another client waiting on the same model |

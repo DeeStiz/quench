@@ -9,6 +9,7 @@ Living guides are grouped first, followed by model guides, modality lanes, curre
 | [current-status.md](current-status.md) | What runs today, verification summary, measured performance and next items |
 | [runtime.md](runtime.md) | Canonical model compatibility matrix, modular architecture and design goals |
 | [adding-a-model.md](adding-a-model.md) | Checklist for adding a checkpoint export or a new architecture family |
+| [commands.md](commands.md) | The `quench` command: `list`, `run`, `serve` and the rest |
 | [server.md](server.md) | Multi-lane OpenAI/Anthropic HTTP server, LaunchAgent setup, request queue, memory pressure and tests |
 | [server-api.md](server-api.md) | Chat/streaming/tool APIs, explicit model switching, directory discovery and OpenCode catalog |
 | [server-lanes.md](server-lanes.md) | Local text embeddings, Qwen4/Qwen3.5 image input, idle wake-up and Qwen4 behaviour/limits |

@@ -5,7 +5,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 struct qd_engine {
   const qd_adapter_ops *ops;
@@ -21,22 +20,6 @@ static int fail(char *error, size_t size, const char *format, ...) {
     va_end(args);
   }
   return -1;
-}
-
-
-const char *qd_model_dir(const char *arg, char *out, size_t size) {
-  struct stat st;
-  if (strchr(arg, '/') || (stat(arg, &st) == 0 && S_ISDIR(st.st_mode))) {
-    snprintf(out, size, "%s", arg);
-    return out;
-  }
-  const char *base = getenv("QUENCH_MODELS");
-  if (base && base[0])
-    snprintf(out, size, "%s/%s", base, arg);
-  else
-    snprintf(out, size, "%s/.quench/models/%s",
-             getenv("HOME") ? getenv("HOME") : "", arg);
-  return out;
 }
 
 // One engine per family, indexed by arch. A family without a row here is

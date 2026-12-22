@@ -150,8 +150,8 @@ static json_t *batch_jobs(const char *file, ltx_job jobs[LTX_MAX_JOBS],
   return list;
 }
 
-static int usage(void) {
-  fprintf(stderr,
+static void usage_to(FILE *out) {
+  fprintf(out,
           "usage: quench-media --model flux3-klein|ltx-2.5 --prompt TEXT\n"
           "  [--weights DIR] [--image FILE] [--width W --height H] [--seed N]\n"
           "  [--seconds 1..4] [--cache-image] [--buffered-weights] [--no-prompt-cache] "
@@ -160,12 +160,16 @@ static int usage(void) {
           "| --dry-run)\n"
           "  or: quench-media --model ltx-2.5 --batch JOBS.json "
           "[--prompt DEFAULT] [--seed N] [--dry-run] [LTX options]\n");
+}
+
+static int usage(void) {
+  usage_to(stderr);
   return 2;
 }
 
 int main(int argc, char **argv) {
-  if (argc == 2 && !strcmp(argv[1], "--help")) {
-    usage();
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
     return 0;
   }
   const char *model = NULL, *prompt = NULL, *dir = NULL, *out = NULL,

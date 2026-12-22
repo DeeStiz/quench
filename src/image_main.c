@@ -12,10 +12,14 @@ static void mlx_error_message(const char *message, void *user) {
   fprintf(stderr, "MLX: %s\n", message);
 }
 
-static int usage(void) {
-  fprintf(stderr, "usage: quench-image --prompt TEXT [--model flux2-klein | "
+static void usage_to(FILE *out) {
+  fprintf(out, "usage: quench-image --prompt TEXT [--model flux2-klein | "
                   "DIR] [--seed N] [--width W --height H] [--image INPUT] "
                   "(--output NEW.png | --dry-run)\n");
+}
+
+static int usage(void) {
+  usage_to(stderr);
   return 2;
 }
 static uint64_t number(const char *str) {
@@ -80,6 +84,10 @@ static bool router_configured(const char *home) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
+    return 0;
+  }
   const char *prompt = NULL, *out = NULL, *image = NULL, *model = "flux2-klein";
   uint64_t seed = 42;
   int w = 512, h = 512;

@@ -23,12 +23,14 @@
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
-static void usage(void) {
-  fprintf(stderr,
+static void usage_to(FILE *out) {
+  fprintf(out,
           "usage: quench-decode --model DIR --latent FILE -o OUT.wav [--pcm16 | --pcm24] [--fast-decoder]\n"
           "                     [--start-sample N] [--metallib build/stages.metallib]\n"
           "       quench-decode --model DIR --check\n");
 }
+
+static void usage(void) { usage_to(stderr); }
 
 // Reads a .npy ('<f4', C order, [frames, channels]) or raw F32 file.
 static float *read_latent(const char *path, uint32_t channels, uint32_t *frames) {
@@ -100,6 +102,10 @@ static int sink(void *context, const float *stereo, size_t samples) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
+    return 0;
+  }
   const char *model = NULL, *latent_path = NULL, *out = NULL;
   const char *metallib = "build/stages.metallib";
   int fast_decoder = 0;

@@ -24,17 +24,8 @@ char *read_key(const char *path) {
 }
 
 int usage_exit(const char *message) {
-  fprintf(stderr,
-          "%s\nusage: quench-server MODEL [--host 127.0.0.1] [--port 8090] "
-          "[--model-name NAME] [--models-dir DIR] [--alt-model [NAME=]MODEL] [--decision-model [NAME=]DIR] [--decision-device metal|cpu] [--embedding-model [NAME=]FILE] [--embedding-lane-lib PATH] [--image-model [NAME=]DIR] [--tts-model [NAME=]DIR] [--tts-voice WAV] [--asr-model [NAME=]DIR] [--video-model [NAME=]DIR] [--image-staged] [--gpu-budget-gib GIB] [--allow-overcommit] [--plan [--plan-memory-gib GIB] [--plan-gpu-family N]] [--image-lane-lib PATH] [--voice-lane-lib PATH] [--media-bin PATH] [--strict-model] [--cache-tokenizers] [--no-dspark] "
-          "[--api-key KEY | --api-key-file PATH] "
-          "[--adaptive-reasoning] [--step-reasoning] [--compact-opencode-tools] [--defer-opencode-background] [--bulk-copy] [--early-prefix-mark] [--preempt] [--no-preempt] [--preempt-slice-s S] [--preempt-max-gib GIB] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--chunk N] [--parallel N] [--queue-depth N] [--queue-wait S] [--queue-keepalive S] [--capacity [NAME=]N] [--no-reuse] [--park N] [--park-gib [NAME=]GIB] [--park-dir DIR --park-disk-gib GIB] [--glimmer-prefix-dir DIR --glimmer-prefix-gib GIB] [--keep-warm S] "
-          "[--kv-cache [NAME=]bf16|nvfp4] [--dflash DIR] [--alt-dflash NAME=DIR] "
-          "[--dflash-max-rows [NAME=]N] [--omlx-tool-descriptions] "
-          "[--temperature T] [--top-p P] [--top-k K] [--presence-penalty X] "
-          "[--metallib PATH]\n"
-          "       quench-server --version\n",
-          message);
+  fprintf(stderr, "%s\nusage: quench-server MODEL [options]\n"
+                  "Run quench-server --help for the options.\n", message);
   return 2;
 }
 

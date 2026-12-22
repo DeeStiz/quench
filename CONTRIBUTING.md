@@ -66,6 +66,7 @@ Note that this repository does not use GitHub Actions CI. Run the applicable che
 - **Shared runtime interfaces.** Include [`src/stage_device.h`](src/stage_device.h), [`src/graph_ir.h`](src/graph_ir.h), and [`src/weights_bind.h`](src/weights_bind.h) instead of redeclaring internal prototypes. Use `qd_graph_cache` ([`src/graph_cache.h`](src/graph_cache.h)) and the shared scratch pool ([`src/scratch_pool.h`](src/scratch_pool.h)) where applicable.
 - **Adding a model or export.** Follow the checklist in [docs/adding-a-model.md](docs/adding-a-model.md) so the family registry (`src/model_family.c`), adapter, chat parser, tokenizer, provider policy, memory planner, and tests stay in sync. Verify with `make model-family-test`.
 - **Correctness first.** Preserve exact token and state semantics, including rollback, prefix reuse, parking, and token-plus-history PLE lookup. Do not generalize parity or performance claims beyond the tested model, quantization, and hardware.
+- **Options.** Name every new command-line option in the tool's `--help` and its guide. `make options-doc-test` fails otherwise.
 - **Docs.** Keep living guides accurate when behavior changes, add new guides to [docs/README.md](docs/README.md), and run `make docs-link-test`.
 
 ## Benchmarks

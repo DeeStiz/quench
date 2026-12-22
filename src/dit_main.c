@@ -63,8 +63,8 @@ enum { LATENT = 128 };
 
 static double now(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
-static void usage(void) {
-  fprintf(stderr,
+static void usage_to(FILE *out) {
+  fprintf(out,
           "usage: quench-dit --model DIR --request REQ.json -o OUT.npy [--fast-dit] [--metallib PATH]\n"
           "                  [--noise FILE] [--reference FILE] [--trace DIR] [--text DIR]\n"
           "       quench-dit --model DIR --request REQ.json --teacher STATES.npy --times "
@@ -73,6 +73,8 @@ static void usage(void) {
           "                  [--hidden H.npy --range FIRST:LAST] -o RESIDUALS.npy\n"
           "       quench-dit --model DIR --check\n");
 }
+
+static void usage(void) { usage_to(stderr); }
 
 // ---- .npy ('<f4', C order) ------------------------------------------------------
 
@@ -343,6 +345,10 @@ static int write_trace(const char *dir, const trace_buf *t) {
 // ---- Main -------------------------------------------------------------------------
 
 int main(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
+    return 0;
+  }
   const char *model = NULL, *request = NULL, *out = NULL, *metallib = "build/stages.metallib";
   const char *noise_path = NULL, *reference_path = NULL, *trace_dir = NULL, *text_dir = NULL;
   const char *teacher = NULL, *times_path = NULL;

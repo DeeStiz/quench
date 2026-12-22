@@ -84,7 +84,7 @@ $(OBJ)/tests/%.o: tests/%.c Makefile | $(OBJ)/tests
 $(OBJ)/tests/stdbit_test.o $(OBJ)/src/inspect.o: STRICT = $(CFLAGS)
 $(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o: VERSION
 
-build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/gguf.o $(CHECKPOINT) $(PLAN)
+build/quench: $(OBJ)/src/inspect.o $(OBJ)/src/cli.o $(OBJ)/src/gguf.o $(CHECKPOINT) $(PLAN)
 build/tokenizer_cli: $(OBJ)/tests/tokenizer_cli.o $(TOKENIZER)
 build/chat_cli: $(OBJ)/tests/chat_cli.o $(CHAT)
 build/loop_test: $(OBJ)/tests/loop_test.o $(CHAT)

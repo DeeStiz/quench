@@ -113,19 +113,27 @@ static int stream_audio(const float *pcm, size_t samples, void *ctx) {
   return 0;
 }
 
-static int usage(void) {
-  fprintf(stderr,
+static void usage_to(FILE *out) {
+  fprintf(out,
           "usage: quench-tts MODEL --text TEXT --out OUT|- [--format wav|pcm] [--stream]\n"
           "                  [--ref VOICE.wav] [--speaker NAME] [--language NAME|auto]\n"
           "                  [--seed N] [--greedy] [--temperature T] [--top-k K]\n"
           "                  [--max-frames N]\n"
           "Base checkpoints need --ref (a clip of the voice, 3-20 s); CustomVoice ones --speaker.\n"
-          "--out - writes audio to stdout and the JSON timing line to stderr; otherwise prints\n"
+          "--out - writes audio to stdout and the JSON timing line to out; otherwise prints\n"
           "the JSON timing line to stdout. --stream writes PCM16 blocks as they are decoded.\n");
+}
+
+static int usage(void) {
+  usage_to(stderr);
   return 2;
 }
 
 int main(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
+    return 0;
+  }
   if (argc < 2)
     return usage();
   const char *model = argv[1], *text = NULL, *out = NULL, *ref = NULL, *speaker = NULL,

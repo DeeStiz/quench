@@ -48,15 +48,46 @@ static uint64_t peak_footprint(void) {
 }
 
 static int usage(const char *message) {
-  fprintf(stderr,
-          "%s\nusage: quench-generate MODEL (--ids ID... | --ids-stdin) [--tokens N] "
-          "[--chunk N] [--omlx-prefill-schedule] [--mtp DEPTH] [--dflash DIR] [--dflash-max-rows N] "
-          "[--experimental-batch-verify] [--copy-drafts [GRAM]] [--copy-limit N] [--bulk-copy] [--prime-parts] [--masked-attention] [--experimental-draft-vocab SIZE] "
-          "[--kv-cache bf16|nvfp4] [--no-prewarm] [--no-overlap] [--scratch-limit-gib GIB] "
-          "[--metallib PATH] [--no-autotune] [--optimize auto|latency|throughput|memory] [--explain] [--loop-depth N]\n"
-          "       quench-generate --version\n",
-          message);
+  fprintf(stderr, "%s\nusage: quench-generate MODEL (--ids ID... | --ids-stdin) [options]\n"
+                  "Run quench-generate --help for the options.\n", message);
   return 2;
+}
+
+static int help(void) {
+  puts("usage: quench-generate MODEL (--ids ID... | --ids-stdin) [options]\n\n"
+       "Runs one greedy request from token IDs and prints JSON, for tests and\n"
+       "measurements. To ask a question in text, use quench run MODEL \"question\".\n"
+       "Details: docs/fixed-token-generation.md\n\n"
+       "Request\n"
+       "  --ids ID...                    Prompt token IDs\n"
+       "  --ids-stdin                    Read the prompt as a JSON array\n"
+       "  --tokens N                     Tokens to generate (8)\n"
+       "  --kv-cache bf16|nvfp4          Context precision (bf16)\n"
+       "  --loop-depth N                 LoopRes depth for Sabi-Noema\n\n"
+       "Drafting\n"
+       "  --mtp DEPTH                    Draft with the model's own head; 0 is off\n"
+       "  --dflash DIR                   Draft with a DFlash2 model\n"
+       "  --dflash-max-rows N            Tokens checked per draft step (8)\n"
+       "  --copy-drafts [GRAM]           Draft by copying repeated text\n"
+       "  --copy-limit N                 Most tokens copied per step\n"
+       "  --bulk-copy                    Copy long passages in large steps\n"
+       "  --no-dspark                    Ignore Inkling's draft sidecar\n"
+       "  --experimental-batch-verify    Check --mtp drafts in one batch\n"
+       "  --experimental-draft-vocab N   Draft from the first N token IDs\n\n"
+       "Tuning and diagnostics\n"
+       "  --chunk N                      Prompt tokens per step (2048)\n"
+       "  --optimize MODE                auto, latency, throughput or memory\n"
+       "  --no-autotune                  Ignore saved quench tune settings\n"
+       "  --explain                      Print the settings tuning chose\n"
+       "  --metallib PATH                Metal shader library\n"
+       "  --scratch-limit-gib GIB        Limit graph scratch memory\n"
+       "  --prime-parts                  Time the parts of the first step\n"
+       "  --masked-attention             Use the reference attention plan\n"
+       "  --no-prewarm                   Skip warming the GPU caches\n"
+       "  --no-overlap                   Wait for each step before the next\n"
+       "  --omlx-prefill-schedule        Split the prompt as oMLX does\n"
+       "  --version                      Print the version");
+  return 0;
 }
 
 static int number(const char *s, uint32_t *out) {
@@ -74,7 +105,9 @@ int main(int argc, char **argv) {
     quench_print_version("quench-generate");
     return 0;
   }
-  if (argc < 2)
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")))
+    return help();
+  if (argc < 2 || argv[1][0] == '-')
     return usage("missing model (a folder, or a name in ~/.quench/models)");
   char model_dir[PATH_MAX], dflash_dir[PATH_MAX];
   const char *model = qd_model_dir(argv[1], model_dir, sizeof model_dir);

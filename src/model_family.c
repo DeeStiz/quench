@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -306,4 +307,20 @@ qd_arch qd_detect_arch(const char *directory, char *error, size_t error_size) {
   }
   json_decref(root);
   return f ? f->arch : QD_ARCH_UNKNOWN;
+}
+
+const char *qd_model_dir(const char *arg, char *out, size_t size) {
+  struct stat st;
+  int found = stat(arg, &st) == 0 && S_ISDIR(st.st_mode);
+  const char *base = getenv("QUENCH_MODELS"), *home = getenv("HOME");
+  if (found || arg[0] == '/' || arg[0] == '.')
+    snprintf(out, size, "%s", arg);
+  else if (base && base[0])
+    snprintf(out, size, "%s/%s", base, arg);
+  else
+    snprintf(out, size, "%s/.quench/models/%s", home ? home : "", arg);
+  // publisher/name may be in the models folder; any other path stays as given.
+  if (!found && strchr(arg, '/') && stat(out, &st))
+    snprintf(out, size, "%s", arg);
+  return out;
 }

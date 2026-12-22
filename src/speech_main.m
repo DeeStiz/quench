@@ -15,9 +15,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int usage(void) {
+static void usage_to(FILE *out) {
   fprintf(
-      stderr,
+      out,
       "usage: quench-speech --listen [--headphones] [--think | --no-think]\n"
       "       quench-speech (--qwen | --model ID | --gemma | --fish DIR) "
       "INPUT.wav "
@@ -25,7 +25,7 @@ static int usage(void) {
       "       quench-speech --encoder DIR INPUT.wav\n"
       "       quench-speech --check DIR\n"
       "       quench-speech --transcribe ASR_DIR INPUT.wav\n");
-  fprintf(stderr, "       quench-speech (--qwen | --model ID | --gemma | "
+  fprintf(out, "       quench-speech (--qwen | --model ID | --gemma | "
                   "--fish DIR) [--metal] [--s2 "
                   "DIR | --fast-voice DIR | --system] --listen [--headphones]\n"
                   "       Chat options: --asr DIR, --think, --no-think. Gemma: "
@@ -34,6 +34,10 @@ static int usage(void) {
                   "DIR or --system "
                   "before INPUT.wav. Use --text-only to omit OUTPUT.wav.\n"
                   "       quench-speech --mic-check [--headphones]\n");
+}
+
+static int usage(void) {
+  usage_to(stderr);
   return 2;
 }
 
@@ -243,6 +247,10 @@ static NSString *transcribe(qwen_asr *asr, NSData *pcm, _Atomic bool *cancel) {
 }
 
 static int run(int argc, char **argv) {
+  if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+    usage_to(stdout);
+    return 0;
+  }
   if (argc < 2)
     return usage();
   if (!strcmp(argv[1], "--transcribe")) {

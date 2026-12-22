@@ -1,0 +1,1052 @@
+// The everyday commands: quench list, quench serve and quench run. They pick
+// a matching DFlash2 draft and a context that fits this Mac, then hand over to
+// quench-server; inference itself never runs in this process.
+#include "cli.h"
+
+#include "hardware.h"
+#include "model_family.h"
+#include "model_plan.h"
+#include "provider_policy.h"
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <jansson.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+enum { DEFAULT_PORT = 8090, MIN_CONTEXT = 4096, MAX_FOUND = 256 };
+
+void quench_help(FILE *out) {
+  fputs("Quench runs language models on Apple silicon.\n\n"
+        "usage: quench COMMAND [options]\n\n"
+        "  list                       Show the models you have and whether they fit this Mac\n"
+        "  run MODEL [PROMPT]         Ask one question, or chat when there is no prompt\n"
+        "  serve MODEL [options]      Start the OpenAI- and Anthropic-compatible server\n"
+        "  check MODEL [options]      Show a model's memory use and longest context\n"
+#ifdef __APPLE__
+        "  tune [options]             Measure this Mac and save faster Qwen4 settings\n"
+        "  hardware                   Print this Mac's GPU details as JSON\n"
+#endif
+        "  inspect CHECKPOINT         Validate a checkpoint's files and print its sizes\n"
+        "  backbone-manifest CHECKPOINT  Print where each backbone tensor is stored\n"
+        "  version                    Print the version\n\n"
+        "MODEL is a folder, or the name of one in ~/.quench/models ($QUENCH_MODELS\n"
+        "overrides that folder). Add --help to a command for its options.\n",
+        out);
+}
+
+static int run_usage(FILE *out, int status) {
+  fputs("usage: quench run MODEL [PROMPT] [options]\n\n"
+        "Without a prompt it starts a chat, or reads the prompt from a pipe. It uses\n"
+        "a Quench server that already has the model, or starts one and stops it after.\n\n"
+        "  --think            Make the model reason first, and show the reasoning\n"
+        "  --no-think         Answer without reasoning first\n"
+        "  --system TEXT      Set a system message\n"
+        "  --max-tokens N     Limit the reply's length\n"
+        "  --temperature T    0 for the most likely reply; higher varies more\n"
+        "  --port N           Port to look for a running server on (default 8090)\n"
+        "  --dflash DIR       Use this draft model\n"
+        "  --no-draft         Do not look for a draft model\n\n"
+        "Set QUENCH_API_KEY if the running server needs a key.\n",
+        out);
+  return status;
+}
+
+static int serve_usage(FILE *out, int status) {
+  fputs("usage: quench serve MODEL [options]\n\n"
+        "Starts quench-server with a matching draft model when you have one, and a\n"
+        "context that fits this Mac. It listens on http://127.0.0.1:8090/v1.\n\n"
+        "  --port N           Listen on another port\n"
+        "  --capacity N       Set the context length, prompt plus reply\n"
+        "  --dflash DIR       Use this draft model\n"
+        "  --no-draft         Do not look for a draft model\n"
+        "  --dry-run          Print the quench-server command and exit\n\n"
+        "Every quench-server option works too. See quench-server --help.\n",
+        out);
+  return status;
+}
+
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+// ---- Installed models ----
+
+static void models_root(char *out, size_t size) {
+  const char *base = getenv("QUENCH_MODELS"), *home = getenv("HOME");
+  if (base && base[0])
+    snprintf(out, size, "%s", base);
+  else
+    snprintf(out, size, "%s/.quench/models", home ? home : "");
+}
+
+static int has_file(const char *dir, const char *name) {
+  char path[PATH_MAX];
+  struct stat st;
+  return snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path &&
+         stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int by_name(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+// Checkpoint folders in root and, for publisher/name layouts, one level down,
+// sorted. The names are relative to root.
+static uint32_t find_checkpoints(const char *root, char **names, uint32_t count, const char *sub) {
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof dir, "%s%s%s", root, sub ? "/" : "", sub ? sub : "");
+  DIR *d = opendir(dir);
+  if (!d)
+    return count;
+  for (struct dirent *e; count < MAX_FOUND && (e = readdir(d));) {
+    if (e->d_name[0] == '.')
+      continue;
+    char name[PATH_MAX], path[PATH_MAX];
+    struct stat st;
+    if (snprintf(name, sizeof name, "%s%s%s", sub ? sub : "", sub ? "/" : "", e->d_name) >=
+            (int)sizeof name ||
+        snprintf(path, sizeof path, "%s/%s", root, name) >= (int)sizeof path || stat(path, &st) ||
+        !S_ISDIR(st.st_mode))
+      continue;
+    if (has_file(path, "config.json") || has_file(path, "params.json")) {
+      if ((names[count] = strdup(name)))
+        ++count;
+    } else if (!sub) {
+      count = find_checkpoints(root, names, count, name);
+    }
+  }
+  closedir(d);
+  if (!sub)
+    qsort(names, count, sizeof *names, by_name);
+  return count;
+}
+
+static json_t *load_config(const char *dir) {
+  char path[PATH_MAX];
+  if (snprintf(path, sizeof path, "%s/config.json", dir) >= (int)sizeof path)
+    return NULL;
+  return json_load_file(path, 0, NULL);
+}
+
+static json_int_t config_int(const json_t *config, const char *key) {
+  const json_t *v = json_object_get(config, key);
+  if (!v)
+    v = json_object_get(json_object_get(config, "text_config"), key);
+  return json_integer_value(v);
+}
+
+static int is_draft(const char *dir) {
+  json_t *config = load_config(dir);
+  int draft = json_is_object(json_object_get(config, "dflash_config"));
+  json_decref(config);
+  return draft;
+}
+
+// ---- Choosing settings ----
+
+typedef struct {
+  char draft[PATH_MAX]; // empty for none
+  uint32_t others;      // further drafts that match
+  uint32_t capacity;    // 0 keeps the server's default
+  qd_arch arch;
+} settings;
+
+// The newest DFlash2 draft beside the target or in the models folder that has
+// the target's shape and that the planner accepts. A draft only proposes
+// tokens, so a poor match costs speed and never changes what the target picks.
+static void find_draft(const char *target, qd_plan_context *plan, const qd_hardware *hw,
+                       settings *s) {
+  const qd_provider_policy *pol = qd_provider_policy_for_arch(s->arch);
+  json_t *config = qd_policy_has(pol, QD_CAP_DFLASH) ? load_config(target) : NULL;
+  json_int_t hidden = config_int(config, "hidden_size"), vocab = config_int(config, "vocab_size");
+  json_decref(config);
+  if (!hidden || !vocab)
+    return;
+  char roots[2][PATH_MAX], real[2][PATH_MAX];
+  models_root(roots[0], sizeof roots[0]);
+  snprintf(roots[1], sizeof roots[1], "%s", target);
+  size_t end = strlen(roots[1]);
+  while (end > 1 && roots[1][end - 1] == '/')
+    roots[1][--end] = 0;
+  char *slash = strrchr(roots[1], '/');
+  if (slash)
+    slash[slash == roots[1]] = 0;
+  else
+    snprintf(roots[1], sizeof roots[1], ".");
+  int same = realpath(roots[0], real[0]) && realpath(roots[1], real[1]) && !strcmp(real[0], real[1]);
+  time_t newest = 0;
+  uint32_t found = 0;
+  for (int r = 0; r < (same ? 1 : 2); ++r) {
+    char *names[MAX_FOUND];
+    uint32_t count = find_checkpoints(roots[r], names, 0, NULL);
+    for (uint32_t i = 0; i < count; ++i) {
+      char dir[PATH_MAX], file[PATH_MAX], error[512];
+      struct stat st;
+      int ok = snprintf(dir, sizeof dir, "%s/%s", roots[r], names[i]) < (int)sizeof dir &&
+               snprintf(file, sizeof file, "%s/model.safetensors", dir) < (int)sizeof file &&
+               !stat(file, &st);
+      free(names[i]);
+      if (!ok)
+        continue;
+      json_t *draft = load_config(dir);
+      ok = json_is_object(json_object_get(draft, "dflash_config")) &&
+           config_int(draft, "hidden_size") == hidden && config_int(draft, "vocab_size") == vocab;
+      json_decref(draft);
+      qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .dflash_dir = dir, .hardware = hw};
+      qd_memory_plan p;
+      if (!ok || qd_plan_eval(plan, &o, &p, error, sizeof error) ||
+          (hw && qd_plan_fit(&p, hw) == QD_FIT_NO))
+        continue;
+      ++found;
+      if (st.st_mtime > newest) {
+        newest = st.st_mtime;
+        snprintf(s->draft, sizeof s->draft, "%s", dir);
+      }
+    }
+  }
+  s->others = found ? found - 1 : 0;
+}
+
+// Fills the settings the user left open. 0, or an exit status with a message.
+static int choose(const char *dir, int want_draft, int want_capacity, settings *s) {
+  *s = (settings){0};
+  char error[1024];
+  s->arch = qd_detect_arch(dir, error, sizeof error);
+  if (s->arch == QD_ARCH_UNKNOWN) {
+    fprintf(stderr, "%s\n", error);
+    return 1;
+  }
+  qd_plan_context *plan = qd_plan_open(dir, error, sizeof error);
+  if (!plan)
+    return 0; // no planner for this checkpoint: the server decides
+  qd_hardware hw;
+  const qd_hardware *known = qd_hardware_probe(&hw) ? NULL : &hw;
+  if (want_draft)
+    find_draft(dir, plan, known, s);
+  if (want_capacity && known) {
+    qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .hardware = known,
+                         .dflash_dir = s->draft[0] ? s->draft : NULL};
+    qd_memory_plan p;
+    if (!qd_plan_eval(plan, &o, &p, error, sizeof error) && qd_plan_fit(&p, known) == QD_FIT_NO) {
+      s->capacity = qd_plan_max_capacity(plan, &o, known, QD_FIT_YES);
+      if (s->capacity < MIN_CONTEXT)
+        s->capacity = qd_plan_max_capacity(plan, &o, known, QD_FIT_TIGHT);
+      if (s->capacity < MIN_CONTEXT) {
+        fprintf(stderr,
+                "This model needs more memory than this Mac can give its GPU.\n"
+                "Run `quench check %s` for the figures, or choose a smaller model.\n", dir);
+        qd_plan_close(plan);
+        return 1;
+      }
+    }
+  }
+  qd_plan_close(plan);
+  return 0;
+}
+
+static const char *base_name(const char *path) {
+  const char *slash = strrchr(path, '/');
+  return slash && slash[1] ? slash + 1 : path;
+}
+
+// The model's folder, without a trailing slash. 0 when it exists; otherwise
+// 1 after a message with what is installed.
+static int find_model(const char *arg, char *dir, size_t size) {
+  struct stat st;
+  qd_model_dir(arg, dir, size);
+  size_t n = strlen(dir);
+  while (n > 1 && dir[n - 1] == '/')
+    dir[--n] = 0;
+  if (!stat(dir, &st) && S_ISDIR(st.st_mode))
+    return 0;
+  char root[PATH_MAX], *names[MAX_FOUND];
+  models_root(root, sizeof root);
+  fprintf(stderr, "No model at %s.\n", dir);
+  uint32_t count = find_checkpoints(root, names, 0, NULL), shown = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    char path[PATH_MAX], error[256];
+    if (snprintf(path, sizeof path, "%s/%s", root, names[i]) < (int)sizeof path &&
+        qd_detect_arch(path, error, sizeof error) != QD_ARCH_UNKNOWN)
+      fprintf(stderr, "%s  %s\n", shown++ ? "" : "Installed models:\n", names[i]);
+    free(names[i]);
+  }
+  if (!shown)
+    fprintf(stderr, "Download one first. This one is 3 GB and runs on most Macs:\n"
+                    "  hf download mlx-community/Qwen3.5-4B-4bit --local-dir %s/Qwen3.5-4B-4bit\n",
+            root);
+  return 1;
+}
+
+// ---- quench list ----
+
+static uint64_t folder_bytes(const char *dir) {
+  uint64_t bytes = 0;
+  DIR *d = opendir(dir);
+  for (struct dirent *e; d && (e = readdir(d));) {
+    char path[PATH_MAX];
+    struct stat st;
+    if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) < (int)sizeof path &&
+        !stat(path, &st) && S_ISREG(st.st_mode))
+      bytes += (uint64_t)st.st_size;
+  }
+  if (d)
+    closedir(d);
+  return bytes;
+}
+
+static int list_main(int argc, char **argv) {
+  if (argc > 2) {
+    int help = argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"));
+    fputs("usage: quench list\n\n"
+          "Shows the chat models in ~/.quench/models ($QUENCH_MODELS overrides that folder)\n"
+          "and whether each fits this Mac at the server's default context.\n",
+          help ? stdout : stderr);
+    return help ? 0 : 2;
+  }
+  char root[PATH_MAX], *names[MAX_FOUND];
+  models_root(root, sizeof root);
+  uint32_t count = find_checkpoints(root, names, 0, NULL), shown = 0, drafts = 0, rest = 0;
+  qd_hardware hw;
+  int known = !qd_hardware_probe(&hw);
+  int width = 5;
+  for (uint32_t i = 0; i < count; ++i)
+    if ((int)strlen(names[i]) > width)
+      width = (int)strlen(names[i]);
+  for (uint32_t i = 0; i < count; ++i) {
+    char dir[PATH_MAX], error[1024], fits[64] = "unknown";
+    if (snprintf(dir, sizeof dir, "%s/%s", root, names[i]) >= (int)sizeof dir) {
+      free(names[i]);
+      continue;
+    }
+    qd_arch arch = qd_detect_arch(dir, error, sizeof error);
+    qd_plan_context *plan = arch == QD_ARCH_UNKNOWN ? NULL : qd_plan_open(dir, error, sizeof error);
+    if (!plan) {
+      if (is_draft(dir))
+        ++drafts;
+      else
+        ++rest;
+      free(names[i]);
+      continue;
+    }
+    qd_plan_options o = {.kv_nvfp4 = -1, .mtp_depth = -1, .hardware = known ? &hw : NULL};
+    qd_memory_plan p;
+    if (known && !qd_plan_eval(plan, &o, &p, error, sizeof error)) {
+      qd_fit fit = qd_plan_fit(&p, &hw);
+      uint32_t most = fit == QD_FIT_NO ? qd_plan_max_capacity(plan, &o, &hw, QD_FIT_TIGHT) : 0;
+      if (fit != QD_FIT_NO)
+        snprintf(fits, sizeof fits, "%s", fit == QD_FIT_YES ? "yes" : "tightly");
+      else if (most >= MIN_CONTEXT)
+        snprintf(fits, sizeof fits, "up to %u tokens", most);
+      else
+        snprintf(fits, sizeof fits, "no");
+    }
+    qd_plan_close(plan);
+    if (!shown++)
+      printf("%-*s  %-20s %9s  %s\n", width, "MODEL", "FAMILY", "SIZE", "FITS THIS MAC");
+    printf("%-*s  %-20s %6.1f GB  %s\n", width, names[i],
+           qd_provider_policy_for_arch(arch)->display_name, (double)folder_bytes(dir) / 1e9, fits);
+    free(names[i]);
+  }
+  if (!shown) {
+    printf("No chat models in %s.\nDownload one first. This one is 3 GB and runs on most Macs:\n"
+           "  hf download mlx-community/Qwen3.5-4B-4bit --local-dir %s/Qwen3.5-4B-4bit\n", root, root);
+    return 0;
+  }
+  if (drafts)
+    printf("\n%u draft model%s found. quench run and quench serve use a matching one.\n", drafts,
+           drafts == 1 ? "" : "s");
+  if (rest)
+    printf("%s%u other folder%s not supported for chat.\n", drafts ? "" : "\n", rest,
+           rest == 1 ? " is" : "s are");
+  return 0;
+}
+
+// ---- Starting the server ----
+
+static int server_path(char *out, size_t size) {
+#ifdef __APPLE__
+  uint32_t n = (uint32_t)size;
+  if (_NSGetExecutablePath(out, &n))
+    return -1;
+#else
+  ssize_t n = readlink("/proc/self/exe", out, size - 1);
+  if (n <= 0)
+    return -1;
+  out[n] = 0;
+#endif
+  char *slash = strrchr(out, '/');
+  if (!slash || (size_t)(slash + 1 - out) + sizeof "quench-server" > size)
+    return -1;
+  memcpy(slash + 1, "quench-server", sizeof "quench-server");
+  return 0;
+}
+
+// Prints what was chosen and appends it to args. Returns the new count.
+static int add_settings(const settings *s, const char **args, int n, int set_rows, char *capacity,
+                        size_t size) {
+  if (s->draft[0]) {
+    fprintf(stderr, "Draft model: %s", base_name(s->draft));
+    if (s->others)
+      fprintf(stderr, " (newest of %u; choose with --dflash)", s->others + 1);
+    fputc('\n', stderr);
+    args[n++] = "--dflash";
+    args[n++] = s->draft;
+    // The measured best limit for Glimmer (docs/muse-glimmer.md).
+    if (s->arch == QD_ARCH_MUSE_GLIMMER && set_rows) {
+      args[n++] = "--dflash-max-rows";
+      args[n++] = "5";
+    }
+  }
+  if (s->capacity) {
+    fprintf(stderr, "Context: %u tokens, the most that fits this Mac\n", s->capacity);
+    snprintf(capacity, size, "%u", s->capacity);
+    args[n++] = "--capacity";
+    args[n++] = capacity;
+  }
+  return n;
+}
+
+static int serve_main(int argc, char **argv) {
+  if (argc < 3)
+    return serve_usage(stderr, 2);
+  int want_draft = 1, want_capacity = 1, set_rows = 1, dry = 0;
+  for (int i = 2; i < argc; ++i) {
+    if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
+      return serve_usage(stdout, 0);
+    if (!strcmp(argv[i], "--dflash") || !strcmp(argv[i], "--no-draft"))
+      want_draft = 0;
+    if (!strcmp(argv[i], "--capacity"))
+      want_capacity = 0;
+    if (!strcmp(argv[i], "--dflash-max-rows"))
+      set_rows = 0;
+    if (!strcmp(argv[i], "--dry-run"))
+      dry = 1;
+  }
+  if (argv[2][0] == '-') {
+    fputs("Name the model first.\n\n", stderr);
+    return serve_usage(stderr, 2);
+  }
+  char dir[PATH_MAX], server[PATH_MAX], capacity[16];
+  settings s;
+  if (find_model(argv[2], dir, sizeof dir))
+    return 1;
+  int status = choose(dir, want_draft, want_capacity, &s);
+  if (status)
+    return status;
+  if (server_path(server, sizeof server)) {
+    fputs("cannot locate quench-server\n", stderr);
+    return 1;
+  }
+  const char **args = calloc((size_t)argc + 8, sizeof *args);
+  if (!args)
+    return 1;
+  int n = 0;
+  args[n++] = server;
+  args[n++] = dir;
+  n = add_settings(&s, args, n, set_rows, capacity, sizeof capacity);
+  for (int i = 3; i < argc; ++i)
+    if (strcmp(argv[i], "--no-draft") && strcmp(argv[i], "--dry-run"))
+      args[n++] = argv[i];
+  if (dry) {
+    for (int i = 0; i < n; ++i)
+      printf("%s%s", i ? " " : "", args[i]);
+    putchar('\n');
+    free(args);
+    return 0;
+  }
+  execv(server, (char *const *)(uintptr_t)args);
+  fprintf(stderr, "cannot start %s: %s (build it with make all)\n", server, strerror(errno));
+  free(args);
+  return 1;
+}
+
+// ---- quench run ----
+
+typedef struct {
+  int fd;
+  char data[16384];
+  size_t at, size;
+} reader;
+
+static int dial(int port) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+                          .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return -1;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  if (connect(fd, (struct sockaddr *)&a, sizeof a)) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static int next_byte(reader *r) {
+  if (r->at == r->size) {
+    ssize_t n;
+    do
+      n = recv(r->fd, r->data, sizeof r->data, 0);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0)
+      return -1;
+    r->at = 0;
+    r->size = (size_t)n;
+  }
+  return (unsigned char)r->data[r->at++];
+}
+
+// One line without its line break, in a buffer the caller frees; NULL at the end.
+static char *next_line(reader *r) {
+  size_t n = 0, room = 256;
+  char *line = malloc(room);
+  for (int c; line;) {
+    c = next_byte(r);
+    if (c < 0 && !n) {
+      free(line);
+      return NULL;
+    }
+    if (c < 0 || c == '\n') {
+      line[n - (n && line[n - 1] == '\r')] = 0;
+      return line;
+    }
+    line[n++] = (char)c;
+    if (n == room) {
+      char *more = realloc(line, room *= 2);
+      if (!more)
+        free(line);
+      line = more;
+    }
+  }
+  return NULL;
+}
+
+// Sends a request and reads past the response head. The HTTP status, or -1.
+// Quench closes each connection after its response, so a body ends at EOF.
+static int request(reader *r, int port, const char *path, const char *body, int seconds) {
+  const char *key = getenv("QUENCH_API_KEY");
+  char head[2048];
+  *r = (reader){.fd = dial(port)};
+  if (r->fd < 0)
+    return -1;
+  struct timeval limit = {.tv_sec = seconds};
+  if (seconds)
+    setsockopt(r->fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+  int n = snprintf(head, sizeof head,
+                   "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n%s%s%s"
+                   "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n",
+                   body ? "POST" : "GET", path, port, key ? "Authorization: Bearer " : "",
+                   key ? key : "", key ? "\r\n" : "", body ? strlen(body) : 0);
+  const char *parts[] = {head, body};
+  size_t sizes[] = {(size_t)n, body ? strlen(body) : 0};
+  int status = n > 0 && n < (int)sizeof head ? 0 : -1;
+  for (int i = 0; i < 2 && !status; ++i)
+    for (size_t sent = 0; sent < sizes[i] && !status;) {
+      ssize_t w = send(r->fd, parts[i] + sent, sizes[i] - sent, 0);
+      if (w > 0)
+        sent += (size_t)w;
+      else if (errno != EINTR)
+        status = -1;
+    }
+  char *line = status ? NULL : next_line(r);
+  if (!line || sscanf(line, "HTTP/1.%*d %d", &status) != 1)
+    status = -1;
+  while (line && line[0]) {
+    free(line);
+    line = next_line(r);
+  }
+  free(line);
+  if (status <= 0) {
+    close(r->fd);
+    return -1;
+  }
+  return status;
+}
+
+static json_t *read_json(reader *r) {
+  char *text = NULL;
+  size_t n = 0, room = 0;
+  for (int c; (c = next_byte(r)) >= 0;) {
+    if (n + 1 >= room) {
+      char *more = realloc(text, room = room ? room * 2 : 4096);
+      if (!more)
+        break;
+      text = more;
+    }
+    text[n++] = (char)c;
+  }
+  json_t *v = text ? json_loadb(text, n, 0, NULL) : NULL;
+  free(text);
+  return v;
+}
+
+static volatile sig_atomic_t child;
+
+static void stop_child(void) {
+  pid_t pid = (pid_t)child;
+  if (pid <= 0)
+    return;
+  child = 0;
+  kill(pid, SIGTERM);
+  waitpid(pid, NULL, 0);
+}
+
+static void on_signal(int number) {
+  if (child > 0)
+    kill((pid_t)child, SIGTERM);
+  _exit(128 + number);
+}
+
+static void print_tail(const char *path) {
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return;
+  if (!fseek(f, 0, SEEK_END) && ftell(f) > 2000)
+    fseek(f, -2000, SEEK_END);
+  else
+    rewind(f);
+  for (int c; (c = fgetc(f)) != EOF;)
+    fputc(c, stderr);
+  fclose(f);
+}
+
+// Starts a private server on a free port and waits until it answers. The
+// port, or -1 after a message.
+static int start_server(const char *dir, const settings *s) {
+  char server[PATH_MAX], capacity[16], number[16], log[PATH_MAX];
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+  socklen_t size = sizeof a;
+  int probe = socket(AF_INET, SOCK_STREAM, 0);
+  if (probe < 0 || bind(probe, (struct sockaddr *)&a, sizeof a) ||
+      getsockname(probe, (struct sockaddr *)&a, &size) || server_path(server, sizeof server)) {
+    fputs("cannot start quench-server\n", stderr);
+    if (probe >= 0)
+      close(probe);
+    return -1;
+  }
+  close(probe);
+  int port = ntohs(a.sin_port);
+  snprintf(number, sizeof number, "%d", port);
+  const char *temp = getenv("TMPDIR");
+  snprintf(log, sizeof log, "%s/quench-run-XXXXXX", temp && temp[0] ? temp : "/tmp");
+  int out = mkstemp(log);
+  if (out < 0) {
+    fprintf(stderr, "cannot create %s: %s\n", log, strerror(errno));
+    return -1;
+  }
+  const char *args[16];
+  int n = 0;
+  args[n++] = server;
+  args[n++] = dir;
+  args[n++] = "--port";
+  args[n++] = number;
+  n = add_settings(s, args, n, 1, capacity, sizeof capacity);
+  args[n] = NULL;
+  fprintf(stderr, "Loading %s...\n", base_name(dir));
+  struct sigaction stop = {.sa_handler = on_signal};
+  sigemptyset(&stop.sa_mask);
+  sigset_t held, before;
+  sigemptyset(&held);
+  static const int k_signals[] = {SIGINT, SIGTERM, SIGHUP};
+  for (int i = 0; i < 3; ++i)
+    sigaddset(&held, k_signals[i]);
+  // Held until child is set, so a Ctrl-C here cannot leave the server behind.
+  sigprocmask(SIG_BLOCK, &held, &before);
+  pid_t pid = fork();
+  if (!pid) {
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    int in = open("/dev/null", O_RDONLY);
+    dup2(in, 0);
+    dup2(out, 1);
+    dup2(out, 2);
+    execv(server, (char *const *)(uintptr_t)args);
+    dprintf(2, "cannot start %s: %s (build it with make all)\n", server, strerror(errno));
+    _exit(127);
+  }
+  if (pid > 0) {
+    child = pid;
+    atexit(stop_child);
+    for (int i = 0; i < 3; ++i)
+      sigaction(k_signals[i], &stop, NULL);
+  }
+  sigprocmask(SIG_SETMASK, &before, NULL);
+  close(out);
+  int ready = 0;
+  while (pid > 0 && !ready) {
+    reader r;
+    if (waitpid(pid, NULL, WNOHANG) == pid) {
+      child = 0;
+      break;
+    }
+    if (request(&r, port, "/health", NULL, 2) == 200) {
+      close(r.fd);
+      ready = 1;
+    } else {
+      nanosleep(&(struct timespec){.tv_nsec = 100000000}, NULL);
+    }
+  }
+  if (!ready) {
+    fputs("The server stopped before it was ready:\n", stderr);
+    print_tail(log);
+  }
+  unlink(log);
+  return ready ? port : -1;
+}
+
+typedef struct {
+  const char *model, *system;
+  double temperature; // negative keeps the server's default
+  long max_tokens;    // 0 keeps the server's default
+  int think, port;    // think: -1 the model's default (hidden), 0 off, 1 on and shown
+} chat;
+
+// Sends the conversation and prints the reply as it arrives. Returns the
+// reply for the history, or NULL after a message.
+static json_t *ask(const chat *c, const json_t *messages) {
+  json_t *body = json_pack("{s:s,s:O,s:b,s:{s:b}}", "model", c->model, "messages", messages,
+                           "stream", 1, "stream_options", "include_usage", 1);
+  if (c->think >= 0)
+    json_object_set_new(body, "enable_thinking", json_boolean(c->think));
+  if (c->temperature >= 0)
+    json_object_set_new(body, "temperature", json_real(c->temperature));
+  if (c->max_tokens)
+    json_object_set_new(body, "max_tokens", json_integer(c->max_tokens));
+  char *text = json_dumps(body, JSON_COMPACT);
+  json_decref(body);
+  if (!text)
+    return NULL;
+  reader r;
+  int status = request(&r, c->port, "/v1/chat/completions", text, 0);
+  free(text);
+  if (status != 200) {
+    json_t *e = status > 0 ? read_json(&r) : NULL;
+    const char *why = json_string_value(json_object_get(json_object_get(e, "error"), "message"));
+    fprintf(stderr, "%s\n", why ? why : "The server did not answer.");
+    json_decref(e);
+    if (status > 0)
+      close(r.fd);
+    return NULL;
+  }
+  int color = isatty(2), thinking = 0, done = 0, failed = 0;
+  json_int_t tokens = 0;
+  double first = 0;
+  char *reply = NULL, last = 0;
+  size_t used = 0, room = 0;
+  for (char *line; !done && !failed && (line = next_line(&r)); free(line)) {
+    if (strncmp(line, "data: ", 6))
+      continue;
+    if (!strcmp(line + 6, "[DONE]")) {
+      done = 1;
+      continue;
+    }
+    json_t *event = json_loads(line + 6, 0, NULL);
+    json_t *error = json_object_get(event, "error");
+    json_t *delta = json_object_get(
+        json_array_get(json_object_get(event, "choices"), 0), "delta");
+    json_t *usage = json_object_get(event, "usage");
+    const char *thought = json_string_value(json_object_get(delta, "reasoning_content"));
+    const char *piece = json_string_value(json_object_get(delta, "content"));
+    if (error) {
+      const char *why = json_string_value(json_object_get(error, "message"));
+      fprintf(stderr, "\n%s\n", why ? why : "The server stopped with an error.");
+      failed = 1;
+    }
+    if (json_is_object(usage))
+      tokens = json_integer_value(json_object_get(usage, "completion_tokens"));
+    if (((thought && *thought) || (piece && *piece)) && first == 0)
+      first = now();
+    if (thought && *thought) {
+      int shown = c->think == 1;
+      if (!thinking && color)
+        fputs(shown ? "\033[2m" : "\033[2m(thinking)", stderr);
+      if (shown)
+        fputs(thought, stderr);
+      if (shown || color)
+        thinking = 1;
+    }
+    if (piece && *piece) {
+      if (thinking == 1) {
+        fputs(color ? "\033[0m\n\n" : "\n\n", stderr);
+        thinking = 2;
+      }
+      size_t n = strlen(piece);
+      fwrite(piece, 1, n, stdout);
+      fflush(stdout);
+      last = piece[n - 1];
+      if (used + n + 1 > room) {
+        char *more = realloc(reply, room = (used + n + 1) * 2);
+        if (!more)
+          failed = 1;
+        else
+          reply = more;
+      }
+      if (!failed) {
+        memcpy(reply + used, piece, n + 1);
+        used += n;
+      }
+    }
+    json_decref(event);
+  }
+  close(r.fd);
+  if (thinking == 1)
+    fputs(color ? "\033[0m\n" : "\n", stderr);
+  if (used && last != '\n')
+    putchar('\n');
+  fflush(stdout);
+  double seconds = now() - first;
+  if (!done && !failed) {
+    fputs("The server closed the connection early.\n", stderr);
+    failed = 1;
+  }
+  if (!failed && tokens > 1 && color && first > 0 && seconds > 0)
+    fprintf(stderr, "\033[2m%lld tokens, %.0f per second\033[0m\n", (long long)tokens,
+            (double)(tokens - 1) / seconds);
+  json_t *answer = failed ? NULL : json_string(reply ? reply : "");
+  free(reply);
+  return answer;
+}
+
+static void add_message(json_t *messages, const char *role, const char *text) {
+  json_array_append_new(messages, json_pack("{s:s,s:s}", "role", role, "content", text));
+}
+
+static json_t *new_conversation(const chat *c) {
+  json_t *messages = json_array();
+  if (c->system)
+    add_message(messages, "system", c->system);
+  return messages;
+}
+
+static int converse(const chat *c) {
+  fputs("Type a message. /new starts over and /exit leaves.\n", stderr);
+  json_t *messages = new_conversation(c);
+  char *line = NULL;
+  size_t room = 0;
+  for (;;) {
+    fputs("\n> ", stderr);
+    ssize_t n = getline(&line, &room, stdin);
+    if (n < 0)
+      break;
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+      line[--n] = 0;
+    if (!n)
+      continue;
+    if (!strcmp(line, "/exit") || !strcmp(line, "/quit"))
+      break;
+    if (!strcmp(line, "/new")) {
+      json_decref(messages);
+      messages = new_conversation(c);
+      fputs("New conversation.\n", stderr);
+      continue;
+    }
+    json_t *question = json_pack("{s:s,s:s}", "role", "user", "content", line);
+    if (!question) {
+      fputs("That line is not valid UTF-8 text.\n", stderr);
+      continue;
+    }
+    json_array_append_new(messages, question);
+    json_t *answer = ask(c, messages);
+    if (answer)
+      add_message(messages, "assistant", json_string_value(answer));
+    else
+      json_array_remove(messages, json_array_size(messages) - 1);
+    json_decref(answer);
+  }
+  fputc('\n', stderr);
+  free(line);
+  json_decref(messages);
+  return 0;
+}
+
+// The model's ID on a Quench server at port: 1 found, 0 no server there, -1
+// after a message when a server is there without the model.
+static int on_server(int port, const char *name) {
+  reader r;
+  int status = request(&r, port, "/v1/models", NULL, 10);
+  if (status < 0) {
+    int fd = dial(port);
+    if (fd < 0)
+      return 0;
+    close(fd);
+    fprintf(stderr, "Port %d is in use, but it did not answer as a Quench server.\n"
+                    "Choose another with --port.\n", port);
+    return -1;
+  }
+  if (status == 401) {
+    close(r.fd);
+    fprintf(stderr, "The server on port %d needs a key. Set QUENCH_API_KEY.\n", port);
+    return -1;
+  }
+  json_t *list = read_json(&r), *entry;
+  close(r.fd);
+  json_t *data = json_object_get(list, "data");
+  size_t i;
+  int found = 0;
+  json_array_foreach(data, i, entry) {
+    const char *id = json_string_value(json_object_get(entry, "id"));
+    found |= id && !strcmp(id, name);
+  }
+  if (!found) {
+    // A second engine rarely fits beside the first, so do not start one.
+    fprintf(stderr, "A server is already running on port %d without %s.\n", port, name);
+    if (json_array_size(data)) {
+      fputs("It has:\n", stderr);
+      json_array_foreach(data, i, entry) {
+        const char *id = json_string_value(json_object_get(entry, "id"));
+        fprintf(stderr, "  %s\n", id ? id : "?");
+      }
+    }
+    fputs("Use one of those, or stop that server and try again.\n", stderr);
+  }
+  json_decref(list);
+  return found ? 1 : -1;
+}
+
+static char *read_stdin(void) {
+  char *text = NULL;
+  size_t n = 0, room = 0, got;
+  do {
+    if (room - n < 4096) {
+      char *more = realloc(text, room = room ? room * 2 : 8192);
+      if (!more) {
+        free(text);
+        return NULL;
+      }
+      text = more;
+    }
+    n += got = fread(text + n, 1, room - n - 1, stdin);
+  } while (got);
+  while (n && (text[n - 1] == '\n' || text[n - 1] == '\r'))
+    --n;
+  text[n] = 0;
+  return text;
+}
+
+static int run_main(int argc, char **argv) {
+  if (argc < 3)
+    return run_usage(stderr, 2);
+  chat c = {.temperature = -1, .think = -1, .port = DEFAULT_PORT};
+  const char *model = NULL, *prompt = NULL, *dflash = NULL;
+  int want_draft = 1;
+  for (int i = 2; i < argc; ++i) {
+    const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
+    char *end = NULL;
+    int bad = 0;
+    if (!strcmp(a, "--help") || !strcmp(a, "-h"))
+      return run_usage(stdout, 0);
+    if (!strcmp(a, "--think")) {
+      c.think = 1;
+    } else if (!strcmp(a, "--no-think")) {
+      c.think = 0;
+    } else if (!strcmp(a, "--no-draft")) {
+      want_draft = 0;
+    } else if (!strcmp(a, "--system") && v) {
+      c.system = v;
+      ++i;
+    } else if (!strcmp(a, "--dflash") && v) {
+      dflash = v;
+      ++i;
+    } else if (!strcmp(a, "--max-tokens") && v) {
+      c.max_tokens = strtol(v, &end, 10);
+      bad = !*v || *end || c.max_tokens < 1;
+      ++i;
+    } else if (!strcmp(a, "--port") && v) {
+      long port = strtol(v, &end, 10);
+      bad = !*v || *end || port < 1 || port > 65535;
+      c.port = (int)port;
+      ++i;
+    } else if (!strcmp(a, "--temperature") && v) {
+      c.temperature = strtod(v, &end);
+      bad = !*v || *end || !(c.temperature >= 0 && c.temperature <= 100);
+      ++i;
+    } else if (a[0] == '-' && a[1]) {
+      fprintf(stderr, "Unknown option or missing value: %s\n\n", a);
+      return run_usage(stderr, 2);
+    } else if (!model) {
+      model = a;
+    } else if (!prompt) {
+      prompt = a;
+    } else {
+      fputs("Put the prompt in quotes.\n\n", stderr);
+      return run_usage(stderr, 2);
+    }
+    if (bad) {
+      fprintf(stderr, "Invalid value for %s: %s\n\n", a, v);
+      return run_usage(stderr, 2);
+    }
+  }
+  if (!model)
+    return run_usage(stderr, 2);
+  char *piped = NULL;
+  if (prompt ? !strcmp(prompt, "-") : !isatty(0)) {
+    prompt = piped = read_stdin();
+    if (!prompt || !*prompt) {
+      free(piped);
+      fputs("The prompt is empty.\n", stderr);
+      return 2;
+    }
+  }
+  signal(SIGPIPE, SIG_IGN);
+  char dir[PATH_MAX];
+  int status = 1;
+  // A running server may know the model by a name that is not a folder here.
+  int found = on_server(c.port, base_name(model));
+  c.model = base_name(model);
+  if (!found && !find_model(model, dir, sizeof dir)) {
+    settings s;
+    if (!choose(dir, want_draft && !dflash, 1, &s)) {
+      if (dflash)
+        qd_model_dir(dflash, s.draft, sizeof s.draft);
+      c.model = base_name(dir);
+      c.port = start_server(dir, &s);
+      found = c.port > 0;
+    }
+  }
+  if (found > 0 && prompt) {
+    json_t *messages = new_conversation(&c);
+    json_t *question = json_pack("{s:s,s:s}", "role", "user", "content", prompt);
+    if (question) {
+      json_array_append_new(messages, question);
+      json_t *answer = ask(&c, messages);
+      status = !answer;
+      json_decref(answer);
+    } else {
+      fputs("The prompt is not valid UTF-8 text.\n", stderr);
+    }
+    json_decref(messages);
+  } else if (found > 0) {
+    status = converse(&c);
+  }
+  free(piped);
+  stop_child();
+  return status;
+}
+
+int quench_cli_main(int argc, char **argv) {
+  if (argc < 2)
+    return -1;
+  if (!strcmp(argv[1], "list"))
+    return list_main(argc, argv);
+  if (!strcmp(argv[1], "serve"))
+    return serve_main(argc, argv);
+  if (!strcmp(argv[1], "run"))
+    return run_main(argc, argv);
+  return -1;
+}

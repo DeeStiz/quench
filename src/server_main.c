@@ -1821,8 +1821,11 @@ int main(int argc, char **argv) {
     quench_print_version("quench-server");
     return 0;
   }
-  if (argc < 2)
-    return usage_exit("missing model (a folder, or a name in ~/.quench/models)");
+  for (int i = 1; i < argc; ++i)
+    if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
+      return server_help();
+  if (argc < 2 || argv[1][0] == '-')
+    return usage_exit("name the model first (a folder, or a name in ~/.quench/models)");
   const char *alt_drafts[MAX_MODELS - 1];
   const char *row_limits[MAX_MODELS];
   uint32_t draft_count = 0, limit_count = 0;
@@ -1946,8 +1949,11 @@ int main(int argc, char **argv) {
       cfg.image_resident = 0;
       continue;
     }
-    if (!value)
-      return usage_exit("missing value");
+    if (!value) {
+      char message[256];
+      snprintf(message, sizeof message, "unknown option or missing value: %s", a);
+      return usage_exit(message);
+    }
     ++i;
     if (!strcmp(a, "--models-dir")) {
       if (models_dir || !*value)
@@ -2129,7 +2135,11 @@ int main(int argc, char **argv) {
         return usage_exit("too many --alt-dflash entries");
       alt_drafts[draft_count++] = value;
     } else
-      return usage_exit("unknown option");
+{
+      char message[256];
+      snprintf(message, sizeof message, "unknown option %s", a);
+      return usage_exit(message);
+    }
   }
   // A positional Decision checkpoint can also serve alone without opening Metal.
   if (decision_is_checkpoint(cfg.models[0].dir)) {
