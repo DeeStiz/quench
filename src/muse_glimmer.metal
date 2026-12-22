@@ -1151,9 +1151,6 @@ MGDF_VERIFY(2)
 MGDF_VERIFY(3)
 MGDF_VERIFY(4)
 MGDF_VERIFY(5)
-MGDF_VERIFY(6)
-MGDF_VERIFY(7)
-MGDF_VERIFY(8)
 #undef MGDF_VERIFY
 
 #define MGDF_SHORT(WIDTH)                                                      \
@@ -1170,8 +1167,6 @@ MGDF_SHORT(2)
 MGDF_SHORT(3)
 MGDF_SHORT(4)
 MGDF_SHORT(5)
-MGDF_SHORT(6)
-MGDF_SHORT(7)
 #undef MGDF_SHORT
 
 // Pack a target layer's input residual into one column group of the FC input.
@@ -1206,4 +1201,97 @@ kernel void mg15_draft_parts(device const B *q, device const B *k,
                              device const B *v, device float *parts, MG_P,
                              MG_GROUP, MG_LANE) {
   mg_prefill<true, true>(q, k, v, nullptr, p, g, lane, parts);
+}
+
+// Wider batches use the matrix units. One SIMD group computes 16 rows by 32
+// output channels, and 6 rows cost about as much as 16. Weights expand to
+// half, which keeps three more bits than the BF16 used for prefill, so the
+// scores stay close to the single-row kernel without matching every bit.
+// Rows past M repeat the last one and are not stored. N may end mid-tile.
+template <bool SHORT>
+inline void mgdf_tile(device const B *x, device const ushort *codes,
+                      device const half *scales, device const half *offsets,
+                      device B *out, device const uint *channels,
+                      constant uint *p, uint g, uint lane) {
+  constexpr auto spec =
+      matmul2d_descriptor(16, 32, 16, false, true, true,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<spec, execution_simdgroup> op;
+  auto left = op.get_left_input_cooperative_tensor<B, half, float>();
+  auto right = op.get_right_input_cooperative_tensor<B, half, float>();
+  auto acc = mpp_accumulator(op, left, right);
+  uint k = p[0], n = p[1], m = p[2];
+  uint col = g * 32u;
+  uint2 at = kv_patch(lane);
+  uint xi[2], wi[4];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 2u; ++i)
+    xi[i] = min(at.y + i * 8u, m - 1u) * k + at.x;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 4u; ++i) {
+    uint c = min(col + at.y + i * 8u, n - 1u);
+    wi[i] = (SHORT ? channels[c >> 2] + (c & 3u) : c) * k + at.x;
+  }
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 16u; ++i)
+    acc[i] = 0.0f;
+#pragma clang loop unroll(disable)
+  for (uint start = 0; start < k; start += 128u) {
+    float scale[4], offset[4];
+#pragma clang loop unroll(full)
+    for (uint i = 0; i < 4u; ++i) {
+      uint index = (wi[i] + start) >> 8;
+      scale[i] = float(scales[index]);
+      offset[i] = float(offsets[index]);
+    }
+#pragma clang loop unroll(full)
+    for (uint delta = 0; delta < 128u; delta += 16u) {
+      uint s = start + delta;
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 4u; ++i) {
+        uint packed = codes[(wi[i] + s) >> 2];
+#pragma clang loop unroll(full)
+        for (uint j = 0; j < 4u; ++j)
+          right[i * 4u + j] =
+              half((float((packed >> (4u * j)) & 15u) + offset[i]) * scale[i]);
+      }
+      B8 a = kv_load_dev(x + xi[0] + s, x + xi[1] + s);
+#pragma clang loop unroll(full)
+      for (uint i = 0; i < 8u; ++i)
+        left[i] = a[i];
+      op.run(left, right, acc);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (uint h = 0; h < 2u; ++h) {
+    uint y = at.y + h * 8u;
+    if (y >= m)
+      continue;
+#pragma clang loop unroll(full)
+    for (uint v = 0; v < 2u; ++v) {
+      uint c = col + at.x + 16u * v;
+      if (c >= n)
+        continue;
+      B4 result;
+#pragma clang loop unroll(full)
+      for (uint j = 0; j < 4u; ++j)
+        result[j] = B(acc[8u * v + 4u * h + j]);
+      *(device B4 *)(out + y * n + c) = result;
+    }
+  }
+}
+
+// p: K, N, M. Grid (ceil(N / 32), 1, 1), width 32.
+kernel void mg15_tile_q4(device const B *x, device const ushort *codes,
+                         device const half *scales, device const half *offsets,
+                         device B *out, MG_P,
+                         uint g [[threadgroup_position_in_grid]], MG_LANE) {
+  mgdf_tile<false>(x, codes, scales, offsets, out, nullptr, p, g, lane);
+}
+
+kernel void mg15_tile_short(device const B *x, device const ushort *codes,
+                            device const half *scales, device const half *offsets,
+                            device B *out, device const uint *channels, MG_P,
+                            uint g [[threadgroup_position_in_grid]], MG_LANE) {
+  mgdf_tile<true>(x, codes, scales, offsets, out, channels, p, g, lane);
 }

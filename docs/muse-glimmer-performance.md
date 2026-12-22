@@ -601,6 +601,57 @@ of the two coding paths has six turns. All 13,178 target draws including
 the first ID of each turn matched their reference before feedback.
 Pressure was normal, thermal state reached fair and swapouts were unchanged.
 
+## Sixteen-row verification
+
+December 22, 2026, M5 Max. The vector kernels compute each verified row
+separately, so eight rows cost almost three times as much as two. From six
+rows, target projections now use the matrix units. One SIMD group computes
+16 rows by 32 outputs from the packed weights, expanded to half precision.
+The row limit went from 8 to 16. Attention keeps the single-row kernels.
+
+Median milliseconds per target step, new kernels from six rows up:
+
+| Rows | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 12 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000–6,000 positions | 34.3 | 37.4 | 45.6 | 55.1 | 56.0 | 57.4 | 59.2 | 61.1 | 63.4 |
+| 39,764 positions | 36.8 | 41.2 | 47.2 | 58.2 | 64.7 | 70.5 | 75.3 | 83.6 | 93.9 |
+
+**Accuracy.** Blocks of up to five rows still match plain decoding bit for
+bit. Wider blocks round differently. Over 640 recorded positions, always
+verified 16 rows at a time, the mean KL divergence from plain decoding was
+0.00032 and the largest 0.0114. The top token matched at all 640, and the
+mean negative log likelihood was 0.3424 against 0.3415. Near-ties can still
+change a sampled ID: 40 of 3,600 seeded draws differed over the four
+recordings below, 31 of them in the essay.
+
+**Choosing the width.** The assistant is overconfident except near certainty.
+In 781 recorded blocks, proposals with a confidence near 0.75 were accepted
+45% of the time and those near 0.86 47%. The scheduler now uses
+`0.65 p + 0.34 p^48` as the chance of acceptance, with the step costs above.
+Fitting the curve on three recordings and scoring the fourth gave the same
+shape each time. It also asks for 4 proposals instead of 15 while the running
+mean of accepted proposals is below one a block. Without that, the essay ran
+3.5% slower than before.
+
+**Speed.** Decode IDs/s, two passes each in alternating order, following the
+same recorded output. "Before" is `6861da3` at its five-row setting.
+
+| Recording | Before | After |
+| --- | ---: | ---: |
+| Find bugs in a C file | 79.7, 59.4 | 109.8, 99.5 |
+| Rewrite a file with comments | 80.0, 60.0 | 97.6, 88.2 |
+| Write a file with a tool | 82.7, 62.1 | 141.3, 126.7 |
+| Essay, after a minute idle | 43.2, 43.2 | 44.4, 44.5 |
+| 20 OpenCode steps, 5,768 IDs, up to 60,504 prompt IDs | 34.1, 33.2 | 34.1, 33.9 |
+
+Thermal state reached fair, and each build was faster in its first pass of the
+three coding recordings. The OpenCode steps were rebuilt from the text,
+reasoning and tool arguments of two local sessions, so their token boundaries
+can differ from the original output. They gained about 1%. Most of their
+output is reasoning, where the target accepts about one proposal a block, so
+wide blocks are rarely chosen. The gain is large only when the reply writes
+out code or repeats its input.
+
 ## Assistant cost before the first token
 
 Use the 43,205-ID final prompt by itself on 8232bfd, with 22 prefill

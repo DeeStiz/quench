@@ -265,6 +265,28 @@ At the first rejected proposal, the target's ID was the draft's second choice 33
 | [Bulk copies](copy-drafts.md#bulk-copies-with-dflash2) | Copied runs verified 64 or 128 rows at a time with the prefill kernels: +52 to +174% on replies that copy a file, no gain elsewhere. An earlier trial of 9–16-row copy blocks used the verification kernels, at about 2 ms a row. At 8,192 IDs a prefill chunk averaged 59 ms for 64 rows, 74 for 128 and 108 for 256, so 32 rows gain little and 256 cost more when rejected. | Kept as `--bulk-copy`, off by default because near ties can change greedy text. |
 | 8-bit activations in prefill | Not built. MLX's kernel ([ml-explore/mlx#4802](https://github.com/ml-explore/mlx/pull/4802)) reports 1.18–1.23× on 4-bit and about 1.2× on 8-bit projections on an M5 Max from 256 rows. Those products took about 56% of a 2,048-row Qwen4 chunk in the December 10 trace, which bounds prefill near +10%. oMLX reports +15–24% on its own kernels ([jundot/omlx#5945](https://github.com/jundot/omlx/pull/5945)), not reproduced here. | Closed for now. The gain is small and lossy, and MLX later turned its version off by default over precision. |
 
+## December 22, 2026: wider verification for Muse Glimmer
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| [Matrix-unit verification of 6–16 rows](muse-glimmer-performance.md#sixteen-row-verification) | Sixteen rows cost 63 ms against 55 for five. Coding replies decoded 33–85% faster, 20 real OpenCode steps about 1%. | On by default, limit 16. `--dflash-max-rows 5` restores exact agreement with plain decoding. |
+| Raw or lightly discounted confidence for the width | The first schedule gained as much on code but slowed the essay, because the assistant is overconfident. Using raw confidence was worse still. | Replaced with a fitted acceptance curve. |
+| Always drafting 15 proposals | About 1.6 ms a block over drafting four, inferred from the essay's 3.5% loss at equal acceptance. | Short drafts while fewer than one proposal a block is accepted. |
+| Exact codes with per-group scaling in the tile | 88 ms for all projections against 45 for the half tile. | Dropped. |
+
+## December 21, 2026: ideas from Strata 0.2.37
+
+[Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Copy drafts from file reads without their line numbers | OpenCode prefixes each line it reads with `30: `, so a quoted block stops matching at every line. Of 113 recorded edits of three or more lines, 19 quoted text found verbatim in earlier output and 66 did once the numbers were stripped. A CPU replay of 92 local OpenCode sessions (3,086,666 generated IDs, seven-ID copies, match length 8) added the stripped text to the copy index. Copied IDs went from 15.3% to 15.4% overall and from 52.0% to 53.0% in edits. Modelled time was unchanged overall and 1.2% lower in edits, which are 1.7% of the output. | Not built. A copy already restarts eight IDs into each line. |
+| Screened vocabulary head | Strata bounds each row with 4-bit weights and computes only the rows that can win. Our Qwen4 head takes 5.3–6.1% of a six-row verification ([Q1](speedup-candidates.md#qwen4)). Reading 4 bits instead of 6 could save about 2% of it at best, and the bound gives a greedy winner only, not the scores sampling needs. | Not built. |
+| On-disk pipeline cache | Strata cut its start from 9.4 to 0.56 s. `qd_engine_open` already takes 0.50 s on Qwen4 ([O3](speedup-candidates.md#other-adapters-and-the-server)). | Nothing to gain. |
+| CPU workers for experts that do not fit, and 64 parallel requests | They help models larger than GPU memory and servers with many users. | Outside Quench's single-user target. |
+
+Strata's M5 Max figures (246 IDs/s on structured output, 295 on code edits) use a GGUF checkpoint and its own prompts, so they are not comparable with ours.
+
 ## Early stage gates
 
 These reports preserve the order of decisions. A hold in a report applies to that build. The [acceptance rules](benchmarks.md#kernel-gate) allowed a loading route as well as a compute route.

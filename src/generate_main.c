@@ -67,7 +67,7 @@ static int help(void) {
        "Drafting\n"
        "  --mtp DEPTH                    Draft with the model's own head; 0 is off\n"
        "  --dflash DIR                   Draft with a DFlash2 model\n"
-       "  --dflash-max-rows N            Tokens checked per draft step (8)\n"
+       "  --dflash-max-rows N            Most tokens checked per draft step\n"
        "  --copy-drafts [GRAM]           Draft by copying repeated text\n"
        "  --copy-limit N                 Most tokens copied per step\n"
        "  --bulk-copy                    Copy long passages in large steps\n"
@@ -169,9 +169,8 @@ int main(int argc, char **argv) {
         return usage("invalid --mtp");
       depth_set = 1;
     } else if (!strcmp(a, "--dflash-max-rows") && i + 1 < argc) {
-      if (number(argv[++i], &o.dflash_max_rows) || o.dflash_max_rows < 2 ||
-          o.dflash_max_rows > 8)
-        return usage("invalid --dflash-max-rows (2 to 8, minimum 3 for Qwen4)");
+      if (number(argv[++i], &o.dflash_max_rows) || !o.dflash_max_rows)
+        return usage("invalid --dflash-max-rows");
     } else if (!strcmp(a, "--dflash") && i + 1 < argc) {
       o.dflash_dir = qd_model_dir(argv[++i], dflash_dir, sizeof dflash_dir);
     } else if (!strcmp(a, "--experimental-draft-vocab") && i + 1 < argc) {
@@ -236,9 +235,14 @@ int main(int argc, char **argv) {
     free(ids);
     return 1;
   }
-  if (o.dflash_max_rows == 2 && arch != QD_ARCH_MUSE_GLIMMER) {
+  const qd_model_family *family = qd_family(arch);
+  if (o.dflash_max_rows && (o.dflash_max_rows < family->dflash_min_rows ||
+                            o.dflash_max_rows > family->dflash_max_rows)) {
+    char message[96];
+    snprintf(message, sizeof message, "invalid --dflash-max-rows (%u to %u for %s)",
+             family->dflash_min_rows, family->dflash_max_rows, family->display_name);
     free(ids);
-    return usage("invalid --dflash-max-rows (minimum 3 outside Muse Glimmer)");
+    return usage(message);
   }
   int copy_only = qd_generate_copy_only(arch);
   char option_err[256];
@@ -290,7 +294,8 @@ int main(int argc, char **argv) {
   printf("], \"prompt_ids\": %u, \"chunk\": %u, \"prefill_chunks\": %u, "
          "\"mtp_depth\": %u, ",
          count, o.chunk, r.chunks,
-         o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows - 1 : 7u) : o.depth);
+         o.dflash_dir ? (o.dflash_max_rows ? o.dflash_max_rows : family->dflash_max_rows) - 1u
+                      : o.depth);
   int has_draft = o.depth || o.dflash_dir || (copy_only && o.copy_gram);
   if (has_draft)
     printf(

@@ -453,7 +453,7 @@ static int propose(mg15_engine *e, uint32_t pos, uint32_t anchor,
   qd_dflash_walk(MGDF_VOCAB, codebook(d->predecessor), codebook(d->successor),
                  slots, anchor, stage_data(d->top_ids), stage_data(d->top_logits),
                  MGDF_TOP, stage_data(d->proj), 1, 1.0f, NULL, out, NULL, confidence);
-  *width = mgdf_verify_rows(confidence, *width);
+  *width = mgdf_verify_rows(confidence, *width, pos);
   *pre_width_io = *width;
   if (*slot1_ready && *width != guess_w) {
     stage_discard_slot(1);
@@ -599,6 +599,7 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
   uint32_t pos = 0, generated = 0, step = 0, tok = 0;
   double first_id_s = -1.0;
   uint32_t batch[MGDF_MAX_VERIFY], cursor = 0, pending = 0;
+  float recent = 4.0f; // running mean of accepted proposals per block
   uint32_t last_verify_w = e->g.draft ? e->g.draft->verify_rows : 0u;
   int single_pre_ready = 0;
   uint32_t single_pre_slot = 0, single_pre_pos = 0, single_cur_slot = 0;
@@ -831,6 +832,12 @@ static int run_request(mg15_engine *e, const qd_engine_request *q,
       {
         uint32_t left = max_tokens - generated;
         uint32_t width = verify_width(e, pos, left);
+        // Scoring 15 proposals takes about 1.6 ms longer than scoring four.
+        // Ask for a short draft while the target accepts less than one a block.
+        if (pending)
+          recent += 0.25f * ((float)cursor - recent);
+        if (recent < 1.0f && width >= MGDF_TILE)
+          width = MGDF_TILE - 1u;
         batch[0] = tok;
         int slot1_ready = 0;
         if (width > 1u) {

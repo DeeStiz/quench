@@ -55,6 +55,8 @@ static const qd_model_family k_families[] = {
                         QD_CAP_IMAGE,
         // For tokenizer.json exports (mlx-lm); tiktoken.model needs none.
         .tokenizer_quirks = QD_TOK_TIKTOKEN,
+        .dflash_min_rows = 3,
+        .dflash_max_rows = 8,
     },
     {
         .arch = QD_ARCH_INKLING2,
@@ -119,6 +121,8 @@ static const qd_model_family k_families[] = {
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
         .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
+        .dflash_min_rows = 2,
+        .dflash_max_rows = 16,
     },
     {
         // Liquid LFM3-VL (docs/lfm3.md): original BF16 and MLX affine text
@@ -130,6 +134,8 @@ static const qd_model_family k_families[] = {
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES |
                         QD_CAP_DFLASH | QD_CAP_IMAGE,
+        .dflash_min_rows = 2,
+        .dflash_max_rows = 16, // LFM3_VERIFY_ROWS
         .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
     },
 };
