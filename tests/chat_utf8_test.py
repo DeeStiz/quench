@@ -1,8 +1,8 @@
 """Model output that is not UTF-8, through the chat parsers, on synthetic models.
 
-Byte tokens can spell any bytes, and JSON takes only UTF-8. An invalid byte in
-the text or in a tool call becomes U+FFFD, as Python decodes it, and the rest
-of the reply survives.
+Byte tokens can spell any bytes, and JSON takes only UTF-8. Every invalid byte
+in the text or in a tool call becomes U+FFFD, and the rest of the reply
+survives.
 
     $PY tests/chat_utf8_test.py build/chat_cli
 """

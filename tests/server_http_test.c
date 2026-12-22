@@ -388,6 +388,7 @@ static void threads(void) {
   CHECK(!sc_busy(&pool));
   shutdown(d.listener, SHUT_RDWR);
   close(d.listener);
+  CHECK(!pthread_join(keeper, NULL)); // sc_accept ends with its listener
 }
 
 int main(void) {

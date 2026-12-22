@@ -1697,7 +1697,7 @@ static int keyless(const request *r, const char *path) {
           (!strcmp(path, "/favicon.svg") || !strcmp(path, "/favicon.ico")));
 }
 
-static void route(server *s, connection *c, const request *r, const char *path) {
+static void route(server *s, connection *c, request *r, const char *path) {
   if (!strcmp(r->method, "OPTIONS")) {
     respond_preflight(c);
   } else if (!strcmp(path, "/health")) {
@@ -1789,7 +1789,8 @@ static void handle(void *context, int fd, sc_place *place) {
   if (!status && !refuse_access(s, &c, &r) && (open_to_all || !refuse_key(s, &c, &r))) {
     if (!open_to_all)
       status = read_body(&c, &r);
-    if (!status && (!place || !sc_arrived(place)))
+    // A request that needs no key never holds a thread another client needs.
+    if (!status && (open_to_all || !place || !sc_arrived(place)))
       route(s, &c, &r, path);
   }
   if (status > 0)

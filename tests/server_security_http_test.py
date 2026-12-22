@@ -123,21 +123,23 @@ def without_the_key(binary, model):
 
 
 def silent_clients(binary, model):
-    with Server(binary, model, "--queue-depth", "1", token_ms=5) as server, contextlib.ExitStack() as silent:
-        holder = server.hold()
-        for i in range(100):  # more than the server has threads
-            sock = silent.enter_context(contextlib.closing(
-                socket.create_connection(("127.0.0.1", server.port), timeout=10)))
-            if i % 2:
-                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{")
-        for path in "/health", "/v1/models", "/v1/quench/queue":
-            status, _, _, seconds = ask(server, "GET", path, timeout=20)
-            check(f"{path} beside 100 silent clients", status == 200 and seconds < 5, (status, seconds))
-        check("the reply being written goes on", server.queue()["running"], server.queue())
-        server.release(holder)
-        status, _, body, _ = ask(server, "POST", "/v1/chat/completions", json.dumps(chat("hi", 3)).encode(),
-                                 timeout=20)
-        check("a question beside them", status == 200, (status, body))
+    part = b"POST %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n{"
+    for kind, sent in {"silent clients": (b"", part % b"/v1/chat/completions"),
+                       "answered clients that owe a body": (part % b"/health",)}.items():
+        with Server(binary, model, "--queue-depth", "1", token_ms=5) as server, contextlib.ExitStack() as silent:
+            holder = server.hold()
+            for i in range(100):  # more than the server has threads
+                sock = silent.enter_context(contextlib.closing(
+                    socket.create_connection(("127.0.0.1", server.port), timeout=10)))
+                sock.sendall(sent[i % len(sent)])
+            for path in "/health", "/v1/models", "/v1/quench/queue":
+                status, _, _, seconds = ask(server, "GET", path, timeout=20)
+                check(f"{path} beside 100 {kind}", status == 200 and seconds < 1, (status, seconds))
+            check("the reply being written goes on", server.queue()["running"], server.queue())
+            server.release(holder)
+            status, _, body, _ = ask(server, "POST", "/v1/chat/completions", json.dumps(chat("hi", 3)).encode(),
+                                     timeout=20)
+            check("a question beside them", status == 200, (status, body))
 
 
 def broken_output(binary, model, tmp):
