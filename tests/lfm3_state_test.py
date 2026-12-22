@@ -139,6 +139,14 @@ def main(model, draft, cli, metallib, tokens="256"):
         out = rest["out"] if len(rest["out"]) >= len(first["out"]) else paused["out"] + rest["out"]
         check(f"{label} pause at {len(paused['out'])} and resume", a, out, fresh["edit"][0]["out"])
         engine.close()
+
+    # Replies that end on the last position: no drafted row may go past it.
+    engine = Engine(cli, **base, dflash=draft, capacity=512, chunk=512)
+    for n in (2, 3, 17, 40):
+        ids = cases["edit"][:513 - n]
+        got, want = (e.send(ids=ids, max_tokens=n)["out"] for e in (engine, plain))
+        check(f"dflash2 {n} IDs to the end of the context", ids, got, want)
+    engine.close()
     plain.close()
     sys.exit(bool(failed))
 

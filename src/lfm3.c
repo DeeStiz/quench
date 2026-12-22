@@ -612,8 +612,9 @@ static int decode(lfm3_engine *e, const job *j, const qd_turn_state *ts) {
     copied = drafts != 0;
     if (most > e->max_drafts)
       most = e->max_drafts;
-    if (most > j->max_tokens - n)
-      most = j->max_tokens - n;
+    // The last ID of a reply is never consumed, so it needs no row.
+    if (most > j->max_tokens - n - 1u)
+      most = j->max_tokens - n - 1u;
     if (!drafts && e->g.draft && most) {
       int proposed = propose(e, id, most, block + 1);
       if (proposed < 0)
