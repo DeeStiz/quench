@@ -72,6 +72,7 @@ scratch-pool-test
 nemochonk-convert-test
 server-queue-test
 server-queue-http-test
+reply-form-http-test
 server-catalog-test
 server-embedding-test
 graph-scratch-test
