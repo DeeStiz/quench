@@ -70,8 +70,8 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ## What is unverified on other chips
 
-- **Any run at all.** No token has been produced on families 7–9 or 11. Apple's offline compiler does turn the 480 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 73 for any GPU, the M5 included.
-- **Tensor operations.** 73 of the 553 kernels, in 18 of the 31 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
+- **Any run at all.** No token has been produced on families 7–9 or 11. Apple's offline compiler does turn the 511 kernels without tensor operations into machine code for M1, M2, M3 and M4 (`make older-gpu-test`). It cannot translate the other 93 for any GPU, the M5 included.
+- **Tensor operations.** 93 of the 604 kernels, in 18 of the 32 stage shaders (`STAGE_AIR`), reach Metal Performance Primitives `matmul2d`. Apple's tables list tensors and machine-learning encoding from family 7, and the operation is resolved by the OS for the GPU at pipeline build time. Chips before the M5 run it without matrix units, more slowly ([which kernels, and the cost](#kernels-with-tensor-operations)).
 - **Thread groups.** Some Qwen4, NemoChonk, Nemotron-H and Gemma 4 kernels are dispatched with 512 or 1,024 threads in a group, and an M1 or M2 allows fewer when a kernel needs many registers. On December 22, 2026 the offline compiler's register counts put all 29 of them within the limit there. If one did not fit, the engine would stop with the kernel's name and both numbers.
 - **Token parity.** The layout of a cooperative tensor and the accumulation order inside `matmul2d` are the implementation's. Outputs on another family can differ in the last bits, and a greedy token can flip. Parity claims in the other documents are for the M5 Max.
 - **Speed and thermals.** Chunk sizes, row limits, fusion choices and thread-group shapes were chosen on the M5 Max.
@@ -80,7 +80,7 @@ All can be set explicitly on any chip (`--capacity`, `--chunk`, the other [tunin
 
 ### Kernels with tensor operations
 
-An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 73 kernels that use it. The engine runs 62 of them:
+An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its shader cores do the work. `python tools/older_gpu_kernels.py --list` names the 93 kernels that use it. The engine can run 82 of them, 20 only with MLX files for Muse Glimmer:
 
 | Model | Shaders | When they run | Kernels without them |
 | --- | --- | --- | --- |
@@ -93,7 +93,7 @@ An M5 or M6 GPU runs `matmul2d` on matrix units. An M1 to M4 has none, so its sh
 | NemoChonk | `staged`, `nemochonk_moe` | Prompts | None |
 | Gemma 4 | `staged`, `gemma4` | Prompts | Up to 15 rows at a time, 8 for the 26B-A4B |
 | LFM3 | `staged`, `muse_glimmer`, `dflash` | Prompts | Up to 8 rows at a time |
-| Muse Glimmer | `muse_glimmer` | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft |
+| Muse Glimmer | `muse_glimmer`, and `staged` and `ple` for [MLX files](muse-glimmer.md#mlx-affine-checkpoints) | Prompts, and checking 6 or more tokens at once with a draft | Up to 15 rows at a time, 5 with a draft or an MLX file |
 | Draft models | `dflash`, `dspark`, `muse_glimmer`, `ple`, `quant_decode`, `vocabulary` | Every drafted block | None. Decode without a draft |
 
 A row is one token. The kernels for a few rows are the ones that write replies, and `--chunk` with that number makes them read a whole prompt. That is slow: on the M5 Max a 2,048-token prompt took 6 to 24 times as long as with tensor operations, except Qwen3.5 with its row kernels (4 to 5 times).

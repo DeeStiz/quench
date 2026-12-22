@@ -332,7 +332,7 @@ Nobody has run Quench on these chips yet. These results are from the 48 GiB M5 M
 | Idea | Result | Decision |
 | --- | --- | --- |
 | Name the oldest macOS when linking the shaders | Every library built so far, 0.1.1 included, was marked as needing macOS 27.3, because the link named no version. Marked for 26.2, it gave the same IDs on Qwen3.5 4B and Inkling-2 at 512 and 8,192 tokens. | Fixed. `make shader-version-test` checks the finished library. |
-| Compile the kernels for M1 to M4 on this Mac | Apple's offline compiler, `metal-tt`, translates all 480 kernels without tensor operations for M1, M2, M3, M4 and M5 Max. It refuses the other 73 for every GPU. | `make older-gpu-test`. |
+| Compile the kernels for M1 to M4 on this Mac | Apple's offline compiler, `metal-tt`, translates all 511 kernels without tensor operations for M1, M2, M3, M4 and M5 Max. It refuses the other 93 for every GPU. | `make older-gpu-test`. |
 | Look for thread groups that an M1 cannot run | 29 kernels are dispatched with 512 or 1,024 threads. By the registers in the compiled code, an M1 or M2 allows at least that many for each. | They fit, so no narrower versions. |
 | Qwen3.5 prompts without matrix units | On Qwen3.5 4B the row kernels took 4.3 to 4.5 times as long to the first token at 512, 2,048 and 8,192 tokens, with the same IDs. | Still the default below family 10, until someone measures both on such a chip. |
 | Run every model with the defaults of an M3 or M4 (`QUENCH_GPU_FAMILY=9`) | Of 16 models at 512 and 2,048 tokens, 15 copied the expected text and NemoChonk went wrong at the same tokens as on family 10. The stage, fusion, shortlist and verification tests passed too. | No fix needed. |
