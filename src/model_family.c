@@ -53,8 +53,6 @@ static const qd_model_family k_families[] = {
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_NVFP4 |
                         QD_CAP_COPIES | QD_CAP_MTP | QD_CAP_DFLASH |
                         QD_CAP_IMAGE,
-        // For tokenizer.json exports (mlx-lm); tiktoken.model needs none.
-        .tokenizer_quirks = QD_TOK_TIKTOKEN,
         .dflash_min_rows = 3,
         .dflash_max_rows = 8,
     },
@@ -106,13 +104,14 @@ static const qd_model_family k_families[] = {
         .name = "mistral_large5",
         .display_name = "Mistral 5 NemoChonk",
         MATCHES({"mistral_large5", NULL}),
-        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_COPIES,
+        .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REUSE |
+                        QD_CAP_PARK | QD_CAP_COPIES,
         .tokenizer_quirks = QD_TOK_TEKKEN,
         .consolidated = 1,
     },
     {
-        // Meta Muse Glimmer 1.5 (30B dense multimodal): native fractional_q4
-        // (INT4 gs=256) text engine; vision and DFlash-2 are separate follow-ups.
+        // Meta Muse Glimmer 1.5 (30B dense multimodal): text engine for the
+        // publisher's INT4 file and MLX affine conversions, with DFlash-2.
         .arch = QD_ARCH_MUSE_GLIMMER,
         .name = "muse_glimmer",
         .display_name = "Muse Glimmer 1.5",
@@ -120,7 +119,6 @@ static const qd_model_family k_families[] = {
                 {"muse_glimmer_text", QD_ABSENT}),
         .capabilities = QD_CAP_CHAT | QD_CAP_TOOLS | QD_CAP_SAMPLING | QD_CAP_REPETITION |
                         QD_CAP_REUSE | QD_CAP_PARK | QD_CAP_DFLASH,
-        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
         .dflash_min_rows = 2,
         .dflash_max_rows = 16,
     },
@@ -136,7 +134,6 @@ static const qd_model_family k_families[] = {
                         QD_CAP_DFLASH | QD_CAP_IMAGE,
         .dflash_min_rows = 2,
         .dflash_max_rows = 16, // LFM3_VERIFY_ROWS
-        .tokenizer_quirks = QD_TOK_IGNORE_MERGES,
     },
 };
 

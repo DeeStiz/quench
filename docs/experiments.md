@@ -325,6 +325,78 @@ Plain decoding is slower than mlx-lm on the 4B, the 27B, Gemma 4 12B and Cascade
 
 Every setting repeated its own IDs in all rounds. Copied drafts changed one reply, on Gemma 4 12B from output 62. They pay off where the reply repeats the prompt: Gemma 4 copied 209 of 210 and 216 of 223 proposed tokens, the other models at most 25. The Glimmer adapter has no copied drafts.
 
+## December 22, 2026: split rules from the tokenizer file
+
+A byte-level `tokenizer.json` without NFC used to get the o200k split rules, or Nemotron-H's, whatever the file said. Quench now reads the pattern and `ignore_merges` from the file. It has code for the five patterns that the installed checkpoints use and refuses any other.
+
+| Tokenizer | Before | Now |
+| --- | --- | --- |
+| LFM3 | 38 of 5,327 lines had wrong tokens. `JavaScript` became two. | 0 of 7,965 |
+| Inkling-2 | 2 of 5,363 lines, because `ignore_merges` was ignored | 0 of 7,997 |
+| The 21 other installed `tokenizer.json` files | Not measured again | 0 of about 8,000 each |
+
+The reference is Hugging Face `tokenizers`. "Before" used lines of this repository. "Now" adds random strings of accents, digits, blanks and CJK text. `make tokenizer-reference-test` repeats it on the Mac.
+
+## December 22, 2026: speech recognition for clips over 30 s
+
+The server accepted recordings up to 120 s, but Qwen3-ASR takes 30 s, so anything in between failed. It now [cuts them at pauses](speech.md#how-long-recordings-are-transcribed). Supertonic 2 spoke a 215-word story, and the voice library built from this change transcribed it on the 48 GiB M5 Max CPU. Each clip ran once in its own process, the story twice with the same text.
+
+| Recording | Wrong words | Time | Peak memory |
+| --- | --- | ---: | ---: |
+| Story, 79.2 s | none | 7.8 and 8.6 s | 4.2 GiB |
+| Every pause cut to 30 ms, 58.7 s | none (one "grey" for "gray") | 7.3 s | 4.2 GiB |
+| Noise 20 dB below the speech, 79.2 s | none (one "harbour" for "harbor") | 8.0 s | 3.9 GiB |
+| Story and the start of a repeat, 119.5 s | one "of" too many, and one "harbour" | 11.4 s | 3.9 GiB |
+| Digital silence, 40 s | "The. The.", one made-up word for each part | 1.7 s | 1.6 GiB |
+
+The library from before the change refused the 79.2 s story.
+
+These rows all start from one reading of the story, and Supertonic speaks it a little differently each time. Six readings had 0, 0, 1, 1, 2 and 3 of 215 words wrong or missing, such as "hole" for "hull" and a lost "rocked once". The four readings whose cuts were checked were all cut in silence, so the cutting did not cause those errors. This is one synthetic voice reading clear sentences, so it says nothing about accents, several speakers or real rooms.
+
+**Not compared: the whole recording in one pass.** The trial raised the recognizer's limits to 2,048 rows, 1,024 tokens and 120 s, but the audio features have a 30 s limit of their own (`FISH_MAX_SECONDS`), so it was refused before decoding. One pass would also copy a longer attention cache for every token.
+
+## December 22, 2026: MLX files for Muse Glimmer
+
+[`mlx-community/Muse-Glimmer-1.5-30B-oQ4e`](https://huggingface.co/mlx-community/Muse-Glimmer-1.5-30B-oQ4e/tree/a1db109ecb5c61a0d95db69aa093311d5c7a0165) on the 48 GiB M5 Max. Its text model has 315 matrices at 4 bits, 98 at 5 and 5 at 6.
+
+- **Accuracy.** Four prompts of 153 to 2,727 IDs, scored against an FP32 pass on the CPU over the first 32 IDs of each reply: mean KL 0.00025, against 0.00024 for mlx-lm 0.32.3.dev8 on the same file. Both chose FP32's top ID at 127 of 128 positions. Prefill chunks of 256 and 2,048 gave the same bytes.
+- **Greedy replies of 256 IDs.** Two of the four equal mlx-lm's. The others part at IDs 49 and 55, where FP32 prefers mlx-lm's ID by 0.18 and 0.07.
+- **Drafting with Meta's INT4 assistant.** Over 22 turns, row limits of 2, 4 and 5 reproduced plain IDs and logits. At 6 and 16 the final scores were at most 0.016 and 0.018 (KL) from plain decoding, and 12 and 13 of 353 draws differed.
+- **Speed.** That test decoded at 27.5 IDs/s without a draft and 55.7 at 16 rows. The INT4 file ran it at 24.9 to 27.5 and 54.5 in separate sessions, so the two are about equal.
+
+| Idea | Result | Decision |
+| --- | --- | --- |
+| Existing affine kernels, with 5 and 6-bit codes and F16 scales added | Against exact products, 1 to 16 rows are as close as rounding the result to BF16 allows. The kernels for more rows round the weights to BF16 first, for 1.39 to 1.48 times that error. A row gets the same bytes in batches of 1 to 5. | Row kernels up to 5 rows, `affine_short_nax_fast` up to 16, staged tiles above. |
+| Gate and up projection in one pass with the existing `_glu` kernels | Their BF16 sigmoid raises the error of `silu(gate) * up` on random inputs, from 0.00237 to 0.00326 with small gates (standard deviation 0.5) and from 0.00235 to 0.00261 at 2. | New `_swiglu` kernels with an FP32 sigmoid. They need gate and up in the same format. |
+| Overflow in `affine_short_nax_fast`, which multiplies raw codes in relaxed precision | None. With one input of 10,000 and code sums up to 2.5 million, the error stays at BF16 rounding for 4 to 8 bits. The largest input times code in this file was 9,238. | Kept as it is. |
+| Groups of 128, as in `Uncensored-QAD-Q4-MLX` | The kernels pass the same tests at 128. No such file has been run. | Refused for now. |
+| [Shorter vocabulary](muse-glimmer.md#native-dflash-2) for the assistant | It gathers rows of a packed head. | Off for MLX files. Its cost was not measured. |
+
+**Meta's INT4 file exceeds the draft test's limit from 6 rows.** `tests/muse_glimmer_draft_gpu.py` read each BF16 score with its bytes swapped, so its limit for wide blocks (KL 0.03 from plain decoding) never applied. Read correctly, the MLX file passes and the INT4 file does not. `main` runs the same operations with the same kernels on that file, so MLX support did not cause this.
+
+| Turns of the test, INT4 file | Up to 5 rows | 6 rows | 16 rows |
+| --- | --- | --- | --- |
+| 500-ID prompt, 4 IDs | same as plain | KL 0.367 | KL 0.367 |
+| 2,041-ID prompt, 5 IDs | same as plain | last ID differs | last ID differs |
+| 2,041-ID prompt, 39 IDs | same as plain | KL 0.031 | KL 0.014 |
+| The other 19 | same as plain | KL 0.013 or less | KL 0.013 or less |
+
+On the 500-ID prompt the top ID stays the same but gets 71% instead of 33%. Of 353 draws, 7 differ at 6 rows and 8 at 16, within the test's limit of 5%. The cause is open. An FP32 pass over these turns is under way, to show which side is right.
+
+## December 22, 2026: NemoChonk copies a ledger wrongly
+
+`quench bench` gives a model the start of a copy, so the right reply is known. NemoChonk's was wrong at two of three lengths. The same prompts went through the CPU reference (`tools/nemochonk_reference.py`), with the converted weights and with Mistral's release. All sides read the same tokens up to the engine's first mistake.
+
+| Prompt, reply token | Engine: its choice, right token | Reference, converted weights | Reference, Mistral's release |
+| --- | --- | --- | --- |
+| 512, 33rd | 21.5, below 11.25 | same wrong token: 19.3, 8.5 | same wrong token: 18.2, 4.7 |
+| 2,048, 54th | 16.9, 11.4 | right token: 16.6, 18.2 | right token: 3.7, 28.7 |
+| 2,048, 49th, right on all sides | five leading scores | within 0.8 | not comparable |
+
+- **512 tokens:** the model does this, not the engine or the conversion. Given the right reply so far at each step, the reference picks 121 of 128 tokens correctly with the converted weights and 118 with the release. The reference is Quench's own reading of the architecture, so an error in that reading would show on both sides.
+- **2,048 tokens:** the engine is probably at fault. It puts the wrong token 5.5 above the right one, and the reference puts it 1.6 below. The [engine gates](nemochonk.md#logit-gates-against-the-oracle) allow 0.25 and 1.5. The converted weights make this token less certain than the release does, so a small error is enough to turn it.
+- **Ruled out:** the kernels chosen for the M5 (with the defaults of an M3 or M4 it goes wrong at the same tokens), prompt steps of 8 and 64, and decode against prefill, which agree. The cause is [open work](current-status.md#models-and-features).
+
 ## December 21, 2026: ideas from Strata 0.2.37
 
 [Strata 0.2.37](https://github.com/Niko1221/Strata/releases/tag/v0.2.37) (MIT) reworked its Qwen4 engine. No code was taken from it.

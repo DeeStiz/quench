@@ -235,6 +235,7 @@ Hosts with `~/.config/build-router/quench` opt into `quench-build`; other hosts 
 | `build/quench-server` | Multi-lane OpenAI / Anthropic HTTP server (`--gpu-budget-gib`, `/v1/quench/progress/:id`) | [Server](docs/server.md) · [API](docs/server-api.md) |
 | `build/quench-generate` | Deterministic greedy fixed-token CLI for every chat adapter | [Fixed-token generation](docs/fixed-token-generation.md) |
 | `build/quench check` | Family, capabilities, planned GPU memory, and max fitting context (headers only) | [Memory planning](docs/memory-planning.md) |
+| `build/quench bench` | A model's speed on this Mac and whether its output is right, as a report to paste | [Commands](docs/commands.md#measure-a-model) |
 | `build/quench inspect` | Validate checkpoint index, headers, and byte ranges without inference | [Build and run](#build-and-run) |
 | `build/quench hardware` / `tune` | Local GPU measurements, cached Qwen4 profiles, and manual overrides | [Tuning](docs/tuning.md) |
 | `build/quench-decision` | Nemotron 3.5 Decision 8B NVFP4 evidence classifier / scorer (Metal or CPU) | [Decision](docs/decision.md) |
@@ -262,7 +263,7 @@ See [supported models](docs/runtime.md#running-a-model) for the canonical compat
 | **Qwen3.5** | Plain 0.8B and 4B, Qwen3.8 27B, [Sandflow Dust 9B](docs/server-api.md#sandflow-dust-9b) and [Sabi-Noema 1.5 LoopRes](docs/sabi.md); text and images; copied drafts; BF16 or NVFP4 KV | [server-api.md](docs/server-api.md#qwen35-text-chat) |
 | **Gemma 4** | 12B Unified, 26B-A4B MoE and 31B Dense (31B kernels tested only); text, images, audio and video (audio and video on 12B only); copied drafts; BF16 KV | [google-models.md](docs/google-models.md) |
 | **Mistral 5 NemoChonk** | Converted KS-33mg checkpoints; text; copied drafts; BF16 KV | [nemochonk.md](docs/nemochonk.md) |
-| **Muse Glimmer 1.5** | Native `fractional_q4` INT4, `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
+| **Muse Glimmer 1.5** | Native `fractional_q4` INT4 or [MLX 4 to 8-bit](docs/muse-glimmer.md#mlx-affine-checkpoints), `o200k_base` tokenizer, ATEM tools, optional [DFlash-2](docs/muse-glimmer.md#native-dflash-2) and restart checkpoints | [muse-glimmer.md](docs/muse-glimmer.md) |
 | **LFM3** | LFM3-VL 2B in BF16 or MLX 4-bit; text and images; DFlash2 or copied drafts; BF16 KV | [lfm3.md](docs/lfm3.md) |
 
 <!-- end families -->
@@ -347,7 +348,7 @@ The [docs index](docs/README.md) lists every guide.
 | [Qwen4](docs/qwen4.md) · [dimensions](docs/qwen4-dimensions.md) · [Swift](docs/swift-qwen4.md) · [oQ3h/oQ4h trellis](docs/trellis.md) | Qwen4 architecture, config limits, alternate checkpoints, packed trellis inference |
 | [Gemma 4](docs/google-models.md) | 12B Unified, 26B-A4B MoE and 31B Dense adapters, ViT/audio/video inputs, parking |
 | [Mistral 5 NemoChonk](docs/nemochonk.md) · [kernels](docs/nemochonk-kernels.md) · [studies](docs/nemochonk-studies.md) | Consolidated reader, tekken tokenizer, converter, engine, sparse attention, server path |
-| [Muse Glimmer 1.5](docs/muse-glimmer.md) · [OpenCode replays](docs/muse-glimmer-performance.md) · [engine comparisons](docs/muse-glimmer-engines.md) | Native `fractional_q4` INT4, `o200k_base`, ATEM tools, DFlash-2, INT8 quality check |
+| [Muse Glimmer 1.5](docs/muse-glimmer.md) · [OpenCode replays](docs/muse-glimmer-performance.md) · [engine comparisons](docs/muse-glimmer-engines.md) | Native `fractional_q4` INT4, MLX conversions, `o200k_base`, ATEM tools, DFlash-2, INT8 quality check |
 | [Sabi-Noema 1.5](docs/sabi.md) · [Nemotron Decision](docs/decision.md) · [Quench 3D](docs/studio.md) | Qwen3.5 LoopRes, Decision 8B NVFP4 (`/v1/systemone`), Sandflow Dust 9B macOS app |
 | [Image](docs/image.md) · [FLUX.3 & LTX-2.5](docs/media.md) · [Speech](docs/speech.md) · [Qwen3-TTS](docs/qwen3-tts.md) | FLUX.2 Klein 4B, LTX-2.5 MLX C audio-video + I2V, Supertonic/ASR/Fish, Qwen3-TTS cloning |
 | [ACE-Music](docs/ace-music.md) · [flow](docs/ace-flow.md) · [DiT](docs/ace-dit.md) · [decoder](docs/audio.md) | Experimental music pipeline, stage sessions, validation levels |

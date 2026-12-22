@@ -14,8 +14,6 @@ RELEASE_DIR := build/release/$(RELEASE_NAME)
 RELEASE_TARBALL := build/release/$(RELEASE_NAME).tar.gz
 RELEASE_SHA256 := $(RELEASE_TARBALL).sha256
 RELEASE_BINS := build/quench build/quench-generate build/quench-server build/quench-tune build/quench-decision
-RELEASE_VERSION_OBJS := $(OBJ)/src/inspect.o $(OBJ)/src/generate_main.o $(OBJ)/src/server_main.o \
-  $(OBJ)/src/tune_main.o $(OBJ)/src/decision_main.o
 RELEASE_STATIC_JANSSON ?= 1
 RELEASE_METAL41 ?= 0
 
@@ -40,7 +38,7 @@ release:
 		fi; \
 		json_libs="$$static_lib"; \
 	fi; \
-	rm -f $(RELEASE_BINS) $(RELEASE_VERSION_OBJS) $(RELEASE_METALLIBS); \
+	rm -f $(RELEASE_BINS) $(VERSION_OBJECTS) $(RELEASE_METALLIBS); \
 	$(MAKE) QUENCH_ROUTED=1 JSON_LIBS="$$json_libs" $(RELEASE_BINS) $(RELEASE_METALLIBS)
 	@rm -rf "$(RELEASE_DIR)" "$(RELEASE_TARBALL)" "$(RELEASE_SHA256)"
 	@mkdir -p "$(RELEASE_DIR)/docs/assets"

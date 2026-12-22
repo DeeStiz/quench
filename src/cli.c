@@ -3,6 +3,7 @@
 // quench-server; inference itself never runs in this process.
 #include "cli.h"
 
+#include "bench.h"
 #include "hardware.h"
 #include "model_family.h"
 #include "model_plan.h"
@@ -35,6 +36,7 @@ void quench_help(FILE *out) {
         "  run MODEL [PROMPT]         Ask one question, or chat when there is no prompt\n"
         "  serve MODEL [options]      Start the OpenAI- and Anthropic-compatible server\n"
         "  check MODEL [options]      Show a model's memory use and longest context\n"
+        "  bench MODEL [options]      Measure a model's speed, check its output and print a report\n"
 #ifdef __APPLE__
         "  tune [options]             Measure this Mac and save faster Qwen4 settings\n"
         "  hardware                   Print this Mac's GPU details as JSON\n"
@@ -78,7 +80,7 @@ static int serve_usage(FILE *out, int status) {
   return status;
 }
 
-static double now(void) {
+double cli_now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
@@ -279,7 +281,7 @@ static const char *base_name(const char *path) {
 
 // The model's folder, without a trailing slash. 0 when it exists; otherwise
 // 1 after a message with what is installed.
-static int find_model(const char *arg, char *dir, size_t size) {
+int cli_find_model(const char *arg, char *dir, size_t size) {
   struct stat st;
   qd_model_dir(arg, dir, size);
   size_t n = strlen(dir);
@@ -307,7 +309,7 @@ static int find_model(const char *arg, char *dir, size_t size) {
 
 // ---- quench list ----
 
-static uint64_t folder_bytes(const char *dir) {
+uint64_t cli_folder_bytes(const char *dir) {
   uint64_t bytes = 0;
   DIR *d = opendir(dir);
   for (struct dirent *e; d && (e = readdir(d));) {
@@ -372,7 +374,7 @@ static int list_main(int argc, char **argv) {
     if (!shown++)
       printf("%-*s  %-20s %9s  %s\n", width, "MODEL", "FAMILY", "SIZE", "FITS THIS MAC");
     printf("%-*s  %-20s %6.1f GB  %s\n", width, names[i],
-           qd_provider_policy_for_arch(arch)->display_name, (double)folder_bytes(dir) / 1e9, fits);
+           qd_provider_policy_for_arch(arch)->display_name, (double)cli_folder_bytes(dir) / 1e9, fits);
     free(names[i]);
   }
   if (!shown) {
@@ -437,7 +439,7 @@ static int serve_main(int argc, char **argv) {
   }
   char dir[PATH_MAX], server[PATH_MAX], capacity[16];
   settings s;
-  if (find_model(argv[2], dir, sizeof dir))
+  if (cli_find_model(argv[2], dir, sizeof dir))
     return 1;
   // Plan with the options that change memory, as the server will read them. It
   // reports a bad value itself.
@@ -514,6 +516,13 @@ static int dial(int port) {
     return -1;
   }
   return fd;
+}
+
+int cli_port_in_use(int port) {
+  int fd = dial(port);
+  if (fd >= 0)
+    close(fd);
+  return fd >= 0;
 }
 
 static int next_byte(reader *r) {
@@ -808,7 +817,7 @@ static json_t *ask(const chat *c, const json_t *messages) {
     if (json_is_object(usage))
       tokens = json_integer_value(json_object_get(usage, "completion_tokens"));
     if (((thought && *thought) || (piece && *piece)) && first == 0)
-      first = now();
+      first = cli_now();
     if (thought && *thought) {
       int shown = c->think == 1;
       if (append(&reasoning, thought))
@@ -838,7 +847,7 @@ static json_t *ask(const chat *c, const json_t *messages) {
   if (reply.used && reply.text[reply.used - 1] != '\n')
     putchar('\n');
   fflush(stdout);
-  double seconds = now() - first;
+  double seconds = cli_now() - first;
   if (!done && !failed) {
     fputs("The server closed the connection early.\n", stderr);
     failed = 1;
@@ -1046,7 +1055,7 @@ static int run_main(int argc, char **argv) {
   // A running server may know the model by a name that is not a folder here.
   int found = on_server(c.port, base_name(model));
   c.model = base_name(model);
-  if (!found && !find_model(model, dir, sizeof dir)) {
+  if (!found && !cli_find_model(model, dir, sizeof dir)) {
     settings s;
     char draft[PATH_MAX];
     qd_plan_options given = k_defaults;
@@ -1089,5 +1098,7 @@ int quench_cli_main(int argc, char **argv) {
     return serve_main(argc, argv);
   if (!strcmp(argv[1], "run"))
     return run_main(argc, argv);
+  if (!strcmp(argv[1], "bench"))
+    return quench_bench_main(argc, argv);
   return -1;
 }

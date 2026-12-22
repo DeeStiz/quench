@@ -23,11 +23,29 @@ build/quench-server-stub: $(OBJ)/tests/server_main_stub.o $(OBJ)/tests/server_st
 	  -framework CoreGraphics -framework ImageIO -framework MetalPerformanceShaders \
 	  -framework Accelerate -framework AVFoundation -framework CoreMedia -o $@
 
+# Linux cannot link the server, but it can compile it: every server source above
+# except server_media.c, which draws with CoreGraphics. An error that would stop
+# the Mac build then fails `make portable-test`. Linux finds the two Mach headers
+# server_main.c includes in tests/apple_headers; the Mac uses its own. A new
+# server source also needs its line in mk/portable-files.
+.PHONY: server-compile-test
+server-compile-test: $(filter-out $(OBJ)/src/server_media.o,$(filter $(OBJ)/src/server_%.o,$(SERVER_STUB_PARTS))) \
+  $(OBJ)/src/server_main.o $(OBJ)/tests/server_stub_engine.o
+portable-test: server-compile-test
+ifeq ($(shell uname -s),Linux)
+$(OBJ)/src/server_main.o: CPPFLAGS += -Itests/apple_headers
+endif
+
 # The queue through the real HTTP path: service order across clients, health
 # and status while a request runs, limits, a client that leaves, keep-alives.
 .PHONY: server-queue-http-test
 server-queue-http-test: build/quench-server-stub
 	$(PYTHON) tests/server_queue_http_test.py build/quench-server-stub
+
+# Forms of reply the server cannot promise get a 400 that names the field.
+.PHONY: reply-form-http-test
+reply-form-http-test: build/quench-server-stub
+	$(PYTHON) tests/reply_form_http_test.py build/quench-server-stub
 
 .PHONY: server-catalog-test
 server-catalog-test: build/quench-server-stub

@@ -1,4 +1,4 @@
-"""Single-row vs DFlash-2 checks for the released INT4 Glimmer model.
+"""Single-row vs DFlash-2 checks for a Glimmer 1.5 model (packed INT4 or MLX).
 
 Blocks of up to EXACT rows must reproduce plain decoding bit for bit. Wider
 blocks use the matrix kernels, so they follow the plain run's IDs and must keep
@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 
@@ -20,7 +21,10 @@ MAX_DRAWS = 0.05  # share of target draws that may differ from plain decoding
 
 
 def log_softmax(text):
+    # stream_cli prints each BF16 score with its high byte first.
     bits = array.array("H", bytes.fromhex(text))
+    if sys.byteorder == "little":
+        bits.byteswap()
     wide = array.array("I", (b << 16 for b in bits))
     scores = array.array("f", wide.tobytes())
     top = max(scores)

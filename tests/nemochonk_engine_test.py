@@ -45,6 +45,9 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 CONVERTED = os.path.expanduser("~/models/NemoChonk-95B-A7B-KS33mg-quench")
 ORIGINAL = os.path.expanduser("~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL")
 STEPS = 64
+# The long prompt opens docs/nemochonk.md at this commit, which fixed the gates before
+# the first comparison. It is read from Git so later edits to the guide do not move it.
+PROMPT_REV = "f94e8070e9d696069b30c3e38833fb9917295484"
 
 # ---- Gates, fixed before the first comparison --------------------------------
 # For scale: the converted checkpoint against the unmodified model (the
@@ -75,7 +78,8 @@ LONG_SPLITS = [256, 512]     # the long prompt's prefill crosses three chunks
 
 def prompts(tok):
     import nemochonk_reference as R
-    long_text = open(os.path.join(REPO, "docs", "nemochonk.md")).read()[:3200]
+    long_text = subprocess.run(["git", "-C", REPO, "show", f"{PROMPT_REV}:docs/nemochonk.md"], check=True,
+                               capture_output=True, text=True).stdout[:3200]
     rows = [
         ("prose", R.text_tokens(tok, "The history of the printing press begins in")),
         ("code", R.text_tokens(tok, 'def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n')),
